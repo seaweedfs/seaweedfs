@@ -152,7 +152,7 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 			SavedName:           fh.savedName,
 			IsDeleted:           fh.isDeleted,
 			DeleteEpoch:         fh.deleteEpoch,
-			IsRenamed:           fh.isRenamed,
+			IsRenamed:           fh.isRenamed.Load(),
 			NameTaken:           fh.nameTaken,
 			LinkRefresh:         fh.linkRefresh,
 			ContentType:         fh.contentType,
@@ -313,7 +313,8 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	}
 	fh.savedDir, fh.savedName = rec.SavedDir, rec.SavedName
 	fh.isDeleted, fh.deleteEpoch = rec.IsDeleted, rec.DeleteEpoch
-	fh.isRenamed, fh.nameTaken = rec.IsRenamed, rec.NameTaken
+	fh.isRenamed.Store(rec.IsRenamed)
+	fh.nameTaken = rec.NameTaken
 	fh.linkRefresh = rec.LinkRefresh
 	fh.contentType = rec.ContentType
 	fh.dirtyMetadata, fh.dirtyContent = rec.DirtyMetadata, rec.DirtyContent

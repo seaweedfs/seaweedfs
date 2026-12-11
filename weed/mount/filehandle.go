@@ -56,7 +56,10 @@ type FileHandle struct {
 	// handle's flush lock. A caller that raised it and then found it had
 	// nothing to delete after all can tell its own mark from a later one.
 	deleteEpoch uint64
-	isRenamed   bool // set by Rename before waiting for async flush; skips old-path metadata flush
+	// isRenamed is set by a rename whose outcome the mount could not read:
+	// the filer may have moved the file, so the deferred flush skips the
+	// name the mount still has. A rename that moves the file clears it.
+	isRenamed atomic.Bool
 	// nameTaken is set when another mount's rename took the name of this
 	// unpublished create; its publication is refused from then on.
 	nameTaken bool

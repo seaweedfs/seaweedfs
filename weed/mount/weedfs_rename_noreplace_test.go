@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"errors"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func renameWithFlags(wfs *WFS, dirInode uint64, oldName, newName string, flags uint32) fuse.Status {
@@ -224,13 +226,13 @@ func TestRenameOutcomeDecidesSourceMark(t *testing.T) {
 	}{
 		{"target exists", RenameNoReplace, "b", nil, fuse.Status(syscall.EEXIST), false},
 		{"source gone at the filer", 0, "c", func(f *renameRaceFiler) {
-			f.refuseRename = status.Error(codes.NotFound, "/checkpoints/a not found")
+			f.refuseRename = status.Error(codes.Unknown, "/checkpoints/a not found: "+filer_pb.ErrNotFound.Error())
 		}, fuse.Status(syscall.ENOENT), false},
 		{"target directory not empty", 0, "c", func(f *renameRaceFiler) {
-			f.refuseRename = status.Error(codes.FailedPrecondition, "/checkpoints/c not empty")
+			f.refuseRename = status.Error(codes.Unknown, "/checkpoints/c is not empty")
 		}, fuse.Status(syscall.ENOTEMPTY), false},
 		{"target not a directory", 0, "c", func(f *renameRaceFiler) {
-			f.refuseRename = status.Error(codes.FailedPrecondition, "/checkpoints/c not directory")
+			f.refuseRename = status.Error(codes.Unknown, "/checkpoints/c is not directory")
 		}, fuse.ENOTDIR, false},
 		{"moved", 0, "c", nil, fuse.OK, false},
 		{"reply without the checked field", RenameNoReplace, "c", func(f *renameRaceFiler) { f.uncheckedReply = true }, fuse.EIO, false},
@@ -249,8 +251,168 @@ func TestRenameOutcomeDecidesSourceMark(t *testing.T) {
 			if got := renameWithFlags(wfs, dir, "a", tc.target, tc.flags); got != tc.want {
 				t.Fatalf("rename = %v, want %v", got, tc.want)
 			}
-			if fh.isRenamed != tc.wantMarked {
-				t.Fatalf("source handle marked renamed = %v, want %v", fh.isRenamed, tc.wantMarked)
+			if fh.isRenamed.Load() != tc.wantMarked {
+				t.Fatalf("source handle marked renamed = %v, want %v", fh.isRenamed.Load(), tc.wantMarked)
+			}
+		})
+	}
+}
+
+// openWritebackHandle opens the stored file at p as a writeback handle.
+func openWritebackHandle(t *testing.T, wfs *WFS, fake *renameRaceFiler, p util.FullPath, inode uint64) *FileHandle {
+	t.Helper()
+	wfs.option.WritebackCache = true
+	wfs.inodeToPath.Lookup(p, time.Now().Unix(), false, false, inode, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, fake.stored(p), 0, 0, false)
+	fh.RememberPath(p)
+	fh.writebackContentError = new(atomic.Bool)
+	return fh
+}
+
+// changeAndClose changes the handle's mode and runs the deferred flush of its
+// close.
+func changeAndClose(wfs *WFS, fh *FileHandle) {
+	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 })
+	fh.dirtyMetadata = true
+	wfs.completeAsyncFlush(fh)
+}
+
+// A failure the mount could not read leaves the handle marked; a retry that
+// moves the file settles the mark, so the change made after it is published
+// under the new name.
+func TestRenameRetryAfterUnreadableFailureKeepsWritebackFlush(t *testing.T) {
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+	fh := openWritebackHandle(t, wfs, fake, "/checkpoints/a", 11)
+	fake.mu.Lock()
+	fake.failRenames = true
+	fake.mu.Unlock()
+	if got := renameWithFlags(wfs, dir, "a", "c", 0); got != fuse.EIO {
+		t.Fatalf("rename with a failed store write = %v, want EIO", got)
+	}
+	fake.mu.Lock()
+	fake.failRenames = false
+	fake.mu.Unlock()
+	if got := renameWithFlags(wfs, dir, "a", "c", 0); got != fuse.OK {
+		t.Fatalf("retried rename = %v, want OK", got)
+	}
+	changeAndClose(wfs, fh)
+	if c := fake.stored("/checkpoints/c"); c.GetAttributes().GetFileMode() != 0o600 {
+		t.Fatalf("c after the deferred flush = %v, want mode 0600: the retried rename left the handle marked", c.GetAttributes())
+	}
+}
+
+// Renames of two names of one open file, in different directories, are at
+// the filer together and both refused. Neither leaves the handle marked,
+// whichever answer comes first.
+func TestRefusedConcurrentRenamesKeepWritebackFlush(t *testing.T) {
+	wfs, fake, checkpoints, final := newRenameRaceWFS(t)
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
+	file := func(name string, inode uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 123, Gid: 456, Mtime: 1, Crtime: 1, Inode: inode}}
+	}
+	fake.mu.Lock()
+	for _, dir := range []util.FullPath{"/checkpoints", "/final"} {
+		fake.entries[dir.Child("a")] = file("a", 11)
+		fake.entries[dir.Child("b")] = file("b", 22)
+	}
+	fake.mu.Unlock()
+	fh := openWritebackHandle(t, wfs, fake, "/checkpoints/a", 11)
+	wfs.inodeToPath.Lookup("/final/a", time.Now().Unix(), false, true, 11, true)
+
+	results := make(chan fuse.Status, 2)
+	var releases []func()
+	for _, dir := range []uint64{checkpoints, final} {
+		arrived, release := fake.holdRename(t)
+		go func() { results <- renameWithFlags(wfs, dir, "a", "b", RenameNoReplace) }()
+		waitFor(t, "a rename at the filer", arrived)
+		releases = append(releases, release)
+	}
+	for _, release := range releases {
+		release()
+		if got := waitStatus(t, "a refused rename", results); got != fuse.Status(syscall.EEXIST) {
+			t.Fatalf("RENAME_NOREPLACE onto b = %v, want EEXIST", got)
+		}
+	}
+	changeAndClose(wfs, fh)
+	if a := fake.stored("/checkpoints/a"); a.GetAttributes().GetFileMode() != 0o600 {
+		t.Fatalf("a after the deferred flush = %v, want mode 0600: a refused rename left the handle marked", a.GetAttributes())
+	}
+}
+
+// A deferred flush that starts while a rename of the file is at the filer
+// waits for it, then publishes under the name it left. After a failure the
+// mount cannot read, it publishes nothing.
+func TestDeferredFlushDuringRenameWaitsForItsOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		flags    uint32
+		target   string
+		fail     bool
+		want     fuse.Status
+		at       util.FullPath
+		wantMode uint32
+	}{
+		{"moved", 0, "c", false, fuse.OK, "/checkpoints/c", 0o600},
+		{"refused", RenameNoReplace, "b", false, fuse.Status(syscall.EEXIST), "/checkpoints/a", 0o600},
+		{"store write failed", 0, "c", true, fuse.EIO, "/checkpoints/a", 0o644},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+			fake.mu.Lock()
+			fake.failRenames = tc.fail
+			fake.mu.Unlock()
+			fh := openWritebackHandle(t, wfs, fake, "/checkpoints/a", 11)
+			arrived, release := fake.holdRename(t)
+			renamed := make(chan fuse.Status, 1)
+			go func() { renamed <- renameWithFlags(wfs, dir, "a", tc.target, tc.flags) }()
+			waitFor(t, "the rename at the filer", arrived)
+			flushed := make(chan fuse.Status, 1)
+			go func() {
+				changeAndClose(wfs, fh)
+				flushed <- fuse.OK
+			}()
+			if !stillWaiting(flushed) {
+				t.Fatal("the deferred flush finished while the rename was at the filer")
+			}
+			release()
+			if got := waitStatus(t, "the rename", renamed); got != tc.want {
+				t.Fatalf("rename = %v, want %v", got, tc.want)
+			}
+			waitStatus(t, "the deferred flush", flushed)
+			if e := fake.stored(tc.at); e.GetAttributes().GetFileMode() != tc.wantMode {
+				t.Fatalf("%s after the deferred flush = %v, want mode %o", tc.at, e.GetAttributes(), tc.wantMode)
+			}
+		})
+	}
+}
+
+// Refusals are read from the filer's words about the path they name, not from
+// the same words in a path that a transport error quotes.
+func TestRenameRefusalNamesItsPath(t *testing.T) {
+	rename := func(oldDir, oldName, newName string) *filer_pb.StreamRenameEntryRequest {
+		return &filer_pb.StreamRenameEntryRequest{OldDirectory: oldDir, OldName: oldName, NewDirectory: oldDir, NewName: newName}
+	}
+	lost := "receive: rpc error: code = Unavailable desc = connection reset"
+	for _, tc := range []struct {
+		name    string
+		request *filer_pb.StreamRenameEntryRequest
+		err     string
+		want    fuse.Status
+	}{
+		{"source gone", rename("/www", "a", "b"), "rpc error: code = Unknown desc = /www/a not found: " + filer_pb.ErrNotFound.Error(), fuse.Status(syscall.ENOENT)},
+		{"source gone under the root", rename("/", "a", "b"), "rpc error: code = Unknown desc = //a not found: " + filer_pb.ErrNotFound.Error(), fuse.Status(syscall.ENOENT)},
+		{"source gone before the move", rename("/www", "a", "b"), "rpc error: code = Unknown desc = " + filer_pb.ErrNotFound.Error(), fuse.Status(syscall.ENOENT)},
+		{"target exists", rename("/www", "a", "b"), "rpc error: code = AlreadyExists desc = /www/b: " + filer_pb.ErrEntryAlreadyExists.Error(), fuse.Status(syscall.EEXIST)},
+		{"target not empty", rename("/www", "d", "e"), "/www/e is not empty", fuse.Status(syscall.ENOTEMPTY)},
+		{"target not a directory", rename("/www", "d", "e"), "/www/e is not directory", fuse.ENOTDIR},
+		{"lost reply, source named not found", rename("/www", "404 not found.html", "x.html"), "dir Rename /www/404 not found.html => /www/x.html " + lost, fuse.EIO},
+		{"lost reply, target named after the source", rename("/www", "a", "a not found"), "dir Rename /www/a => /www/a not found " + lost, fuse.EIO},
+		{"lost reply, source named after the target", rename("/www", "e is not empty", "e"), "dir Rename /www/e is not empty => /www/e " + lost, fuse.EIO},
+		{"failed store write naming the words", rename("/not found", "a", "b"), "rpc error: code = Unknown desc = /not found/a move error: store write failed", fuse.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := renameRefusal(errors.New(tc.err), tc.request); got != tc.want {
+				t.Fatalf("renameRefusal(%q) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
