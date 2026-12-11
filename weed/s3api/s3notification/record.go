@@ -18,6 +18,9 @@ const (
 	EventObjectCreatedCompleteMultipartUpload = "s3:ObjectCreated:CompleteMultipartUpload"
 	EventObjectRemovedDelete                  = "s3:ObjectRemoved:Delete"
 	EventObjectRemovedDeleteMarkerCreated     = "s3:ObjectRemoved:DeleteMarkerCreated"
+	EventMultipartUploadPartUploaded          = "s3:MultipartUpload:PartUploaded"
+	EventMultipartUploadPartCopied            = "s3:MultipartUpload:PartCopied"
+	EventMultipartUploadAborted               = "s3:MultipartUpload:Aborted"
 	EventTest                                 = "s3:TestEvent"
 
 	recordEventVersion = "2.7"
@@ -113,6 +116,12 @@ type Event struct {
 	RequestID   string
 	// LogTsNs is the filer's stamp of the commit; it orders one key's events.
 	LogTsNs int64
+
+	// UploadID names a multipart upload; the part fields describe one of its parts.
+	UploadID   string
+	PartNumber int32
+	PartSize   int64
+	PartETag   string
 }
 
 // RecordValue is the event's record for the rule configurationID. Unknown
@@ -132,12 +141,19 @@ func (e *Event) RecordValue(configurationID string) *schema_pb.RecordValue {
 	setString(r, ColumnBucketOwner, e.BucketOwner)
 	setString(r, ColumnBucketARN, "arn:aws:s3:::"+e.Bucket)
 	setString(r, ColumnObjectKey, e.Key)
-	if !strings.HasPrefix(e.Name, "s3:ObjectRemoved:") {
+	// a removal has no object left, and a part event no object yet
+	if !strings.HasPrefix(e.Name, "s3:ObjectRemoved:") && !strings.HasPrefix(e.Name, "s3:MultipartUpload:") {
 		r.Fields[ColumnObjectSize] = &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: e.Size}}
 		setString(r, ColumnObjectETag, strings.Trim(e.ETag, `"`))
 	}
 	setString(r, ColumnObjectVersionID, e.VersionID)
 	r.Fields[ColumnSequencer] = &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: e.LogTsNs}}
+	setString(r, ColumnUploadID, e.UploadID)
+	if e.PartNumber > 0 {
+		r.Fields[ColumnPartNumber] = &schema_pb.Value{Kind: &schema_pb.Value_Int32Value{Int32Value: e.PartNumber}}
+		r.Fields[ColumnPartSize] = &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: e.PartSize}}
+		setString(r, ColumnPartETag, strings.Trim(e.PartETag, `"`))
+	}
 	return r
 }
 
@@ -192,6 +208,15 @@ type RecordS3 struct {
 	ConfigurationID string       `json:"configurationId"`
 	Bucket          RecordBucket `json:"bucket"`
 	Object          RecordObject `json:"object"`
+	// MultipartUpload is set for the events of a multipart upload.
+	MultipartUpload *RecordMultipartUpload `json:"multipartUploadEventData,omitempty"`
+}
+
+type RecordMultipartUpload struct {
+	UploadID   string `json:"uploadId"`
+	PartNumber int32  `json:"partNumber,omitempty"`
+	PartSize   *int64 `json:"partSize,omitempty"`
+	PartETag   string `json:"partETag,omitempty"`
 }
 
 type RecordBucket struct {
@@ -289,9 +314,24 @@ func renderRecord(r *schema_pb.RecordValue) Record {
 				OwnerIdentity: Identity{PrincipalID: stringField(r, ColumnBucketOwner)},
 				ARN:           stringField(r, ColumnBucketARN),
 			},
-			Object: object,
+			Object:          object,
+			MultipartUpload: renderMultipartUpload(r),
 		},
 	}
+}
+
+func renderMultipartUpload(r *schema_pb.RecordValue) *RecordMultipartUpload {
+	uploadID := stringField(r, ColumnUploadID)
+	if uploadID == "" {
+		return nil
+	}
+	m := &RecordMultipartUpload{UploadID: uploadID, PartETag: stringField(r, ColumnPartETag)}
+	if number, ok := r.Fields[ColumnPartNumber]; ok {
+		m.PartNumber = number.GetInt32Value()
+		size := r.Fields[ColumnPartSize].GetInt64Value()
+		m.PartSize = &size
+	}
+	return m
 }
 
 func stringField(r *schema_pb.RecordValue, column string) string {
