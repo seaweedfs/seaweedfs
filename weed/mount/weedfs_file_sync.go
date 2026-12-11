@@ -652,19 +652,23 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 		}
 		return e
 	}
+	bareBy := func(e *filer_pb.Entry) bool {
+		return slices.ContainsFunc(mark.bareSends, func(s *filer_pb.Entry) bool { return storedAttributesBySend(e, s, s) })
+	}
 	sentBy := func(e *filer_pb.Entry) bool {
 		for _, s := range sends {
 			if storedBySend(e, s, unfold(s)) {
 				return true
 			}
 		}
-		return false
+		// A send kept without its chunks: they are among those the handle sent.
+		return bareBy(e) && mark.sent.holdsAll(e.GetChunks())
 	}
 	unfolded := unfold(stored)
 	if sentBy(unfolded) {
 		return stored
 	}
-	if !slices.ContainsFunc(sends, func(s *filer_pb.Entry) bool { return storedAttributesBySend(unfolded, s, unfold(s)) }) {
+	if !slices.ContainsFunc(sends, func(s *filer_pb.Entry) bool { return storedAttributesBySend(unfolded, s, unfold(s)) }) && !bareBy(unfolded) {
 		return nil
 	}
 	// The filer may have folded the chunks into a manifest of its own.

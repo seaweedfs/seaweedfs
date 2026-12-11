@@ -266,7 +266,7 @@ func TestCreateWhoseAnswerWasLostInAnEarlierFlushSucceeds(t *testing.T) {
 // Flushes of more data each failed while the filer did not answer, one of
 // them after the filer stored its create and lost the answer. Each failed
 // flush retries its send. The handle still knows the stored send when the
-// filer answers again.
+// filer answers again, unless a peer rewrote it since.
 func TestCreateWhoseAnswerWasLostAmongFailedFlushesSucceeds(t *testing.T) {
 	oldSleep := metadataFlushSleep
 	metadataFlushSleep = func(context.Context, time.Duration) {}
@@ -274,15 +274,27 @@ func TestCreateWhoseAnswerWasLostAmongFailedFlushesSucceeds(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
 		storedBy, flushes int
+		peerRewrite       bool
 	}{
-		{"by the first flush", 0, maxFailedFolds + 1},
-		{"by a later flush", 1, 3},
+		{"by the first flush", 0, maxFailedFolds + 1, false},
+		{"by a later flush", 1, 3, false},
+		{"by a flush the newest pushed out", 1, maxFailedFolds + 1, false},
+		{"by a flush the newest pushed out, rewritten by a peer since", 1, maxFailedFolds + 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chunks := []*filer_pb.FileChunk{lostCreateChunk(1)}
 			fake := newLostCreateFiler(nil)
 			fake.stalled.Store(true)
-			fake.afterLost = func(s *lostCreateFiler) { s.stalled.Store(true) }
+			fake.afterLost = func(s *lostCreateFiler) {
+				s.stalled.Store(true)
+				if tc.peerRewrite {
+					// In place: the same size, a chunk the handle never sent.
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					s.entry = proto.Clone(s.entry).(*filer_pb.Entry)
+					s.entry.Chunks[0].Fid.FileKey = 66
+				}
+			}
 			wfs, fh := newLostCreate(t, fake, chunks, nil)
 			for flush := 0; flush < tc.flushes; flush++ {
 				if flush > 0 {
@@ -304,7 +316,14 @@ func TestCreateWhoseAnswerWasLostAmongFailedFlushesSucceeds(t *testing.T) {
 			fake.stalled.Store(false)
 			fh.dirtyMetadata = true
 
-			if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+			code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
+			if tc.peerRewrite {
+				if code == fuse.OK || fh.baseEntry.Load() != nil {
+					t.Fatalf("flush = %v over a peer's rewrite %v", code, fake.stored())
+				}
+				return
+			}
+			if code != fuse.OK {
 				t.Fatalf("flush = %v, want OK: flush %d stored the create", code, tc.storedBy)
 			}
 			requirePublished(t, wfs, fake, fh, chunks, filer.TotalSize(chunks))
@@ -631,8 +650,9 @@ func TestStoredBySend(t *testing.T) {
 	}
 }
 
-// A failed flush of an unpublished create keeps a copy of the entry it sent,
-// the newest few of them; one over a published base keeps none. (Which flush
+// A failed flush of an unpublished create keeps a copy of the entry it sent:
+// the first and the newest few whole, the others without their chunks; one
+// over a published base keeps none. (Which flush
 // counts as failed, mayStore, is the end-to-end tests' to show.)
 func TestFailedFlushKeepsTheEntryOfAnUnpublishedCreate(t *testing.T) {
 	wfs := newInvalidateTestWFS(t)
@@ -653,12 +673,18 @@ func TestFailedFlushKeepsTheEntryOfAnUnpublishedCreate(t *testing.T) {
 	for size := uint64(3); size <= maxFailedFolds+1; size++ {
 		want = append(want, size)
 	}
-	var kept []uint64
+	var kept, bare []uint64
 	for _, e := range fh.markSince(nil).sends {
 		kept = append(kept, e.Attributes.FileSize)
 	}
 	if !reflect.DeepEqual(kept, want) {
 		t.Fatalf("kept sends of sizes %v, want the first and the newest: %v", kept, want)
+	}
+	for _, e := range fh.markSince(nil).bareSends {
+		bare = append(bare, e.Attributes.FileSize)
+	}
+	if !reflect.DeepEqual(bare, []uint64{1, 2}) {
+		t.Fatalf("sends kept without chunks of sizes %v, want the others: [1 2]", bare)
 	}
 	base := &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{Inode: 42}}
 	fh.baseEntry.Store(base)
