@@ -1794,7 +1794,9 @@ func remoteWriteEntry(entry *filer_pb.Entry, storageClass string) *filer_pb.Entr
 // the object goes here, while it is still the one remoteEntry describes. Events
 // on one path are serialized, so a later write to dest waits for this one; a
 // nil client is a stamp that describes no object of its own (a delete marker),
-// and releases nothing.
+// and releases nothing. remote.unmount drops the mount before its purge
+// deletes the entries, and the purge keeps the remote objects, so the object
+// goes only while the live mount table still maps the entry to dest.
 func updateLocalEntry(filerClient filer_pb.FilerClient, dir string, entry *filer_pb.Entry, remoteEntry *filer_pb.RemoteEntry, client remote_storage.RemoteStorageClient, dest *remote_pb.RemoteStorageLocation) error {
 	remoteEntry = proto.Clone(remoteEntry).(*filer_pb.RemoteEntry)
 	remoteEntry.LastLocalSyncTsNs = time.Now().UnixNano()
@@ -1819,6 +1821,14 @@ func updateLocalEntry(filerClient filer_pb.FilerClient, dir string, entry *filer
 	if isEntryGone(err) {
 		glog.Errorf("skipping stamp of %s: deleted since the event was logged: %v", util.NewFullPath(dir, entry.Name), err)
 		if client == nil {
+			return nil
+		}
+		mappings, readErr := readMountMappings(filerClient)
+		if readErr != nil {
+			return readErr
+		}
+		if mountDir, loc, _ := filer.FindMountedRemoteMapping(mappings, dir); loc == nil || !sameMountLocation(toRemoteStorageLocation(util.FullPath(mountDir), util.NewFullPath(dir, entry.Name), loc), dest) {
+			glog.V(0).Infof("keep %s: its mount ended before the entry was deleted", remote_storage.FormatLocation(dest))
 			return nil
 		}
 		glog.V(0).Infof("delete %s: its entry was deleted before the upload was stamped", remote_storage.FormatLocation(dest))

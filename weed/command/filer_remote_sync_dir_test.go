@@ -1737,9 +1737,21 @@ func TestUpdateLocalEntryReleasesTheObjectOfADeletedEntry(t *testing.T) {
 	remoteWith := func(etag string, mtime int64) *recordingRemote {
 		return &recordingRemote{objects: map[string][]byte{dest.Path: []byte("content")}, statETag: etag, statMtime: mtime}
 	}
-	stamp := func(remote *recordingRemote, updateErr error) error {
-		filerClient := &stubFilerClient{updateErr: updateErr}
+	mountTable := func(mappings map[string]*remote_pb.RemoteStorageLocation) map[string]*filer_pb.Entry {
+		content, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: mappings})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return map[string]*filer_pb.Entry{
+			filer.DirectoryEtcRemote + "/" + filer.REMOTE_STORAGE_MOUNT_FILE: {Name: filer.REMOTE_STORAGE_MOUNT_FILE, Content: content},
+		}
+	}
+	mounted := mountTable(map[string]*remote_pb.RemoteStorageLocation{"/buckets/b": {Name: "gcs", Bucket: "bucket", Path: "/"}})
+	stampIn := func(filerClient *stubFilerClient, remote *recordingRemote) error {
 		return updateLocalEntry(filerClient, dir, entryWith("state.db", nil, chunk("3,01", "e1")), uploaded, remote, dest)
+	}
+	stamp := func(remote *recordingRemote, updateErr error) error {
+		return stampIn(&stubFilerClient{entries: mounted, updateErr: updateErr}, remote)
 	}
 
 	t.Run("the uploaded object of a deleted entry is deleted", func(t *testing.T) {
@@ -1770,6 +1782,32 @@ func TestUpdateLocalEntryReleasesTheObjectOfADeletedEntry(t *testing.T) {
 		remote := &recordingRemote{objects: map[string][]byte{}}
 		if err := stamp(remote, gone); err != nil {
 			t.Errorf("err = %v, want nil", err)
+		}
+	})
+
+	t.Run("an entry purged by remote.unmount keeps its object", func(t *testing.T) {
+		for name, entries := range map[string]map[string]*filer_pb.Entry{
+			"unmounted":         mountTable(map[string]*remote_pb.RemoteStorageLocation{}),
+			"no mount table":    {},
+			"mounted elsewhere": mountTable(map[string]*remote_pb.RemoteStorageLocation{"/buckets/b": {Name: "gcs", Bucket: "other", Path: "/"}}),
+		} {
+			remote := remoteWith(`"e1"`, 100)
+			if err := stampIn(&stubFilerClient{entries: entries, updateErr: gone}, remote); err != nil {
+				t.Fatalf("%s: err = %v, want nil", name, err)
+			}
+			if len(remote.deletes) != 0 {
+				t.Errorf("%s: deletes = %v, want the object kept", name, remote.deletes)
+			}
+		}
+	})
+
+	t.Run("an unreadable mount table deletes nothing", func(t *testing.T) {
+		remote := remoteWith(`"e1"`, 100)
+		if err := stampIn(&stubFilerClient{err: status.Error(codes.Unavailable, "filer is shutting down"), updateErr: gone}, remote); err == nil {
+			t.Error("err = nil, want the mount table read failure")
+		}
+		if len(remote.deletes) != 0 {
+			t.Errorf("deletes = %v, want none", remote.deletes)
 		}
 	})
 
