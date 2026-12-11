@@ -349,6 +349,10 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 					for key, value := range tagSet {
 						entry.Extended[S3TAG_PREFIX+key] = []byte(value)
 					}
+					// A marker keeps its user metadata like any object: file-system
+					// clients such as s3fs store a directory's mode, owner and
+					// times there.
+					storeObjectHeaders(entry.Extended, r.Header)
 
 					storeSSEMetadata(entry, sseResult)
 
@@ -1103,29 +1107,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		entry.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
 	}
 
-	// Copy user metadata and standard headers. An empty user metadata value is
-	// kept, as S3 does and as CreateMultipartUpload and CopyObject already do.
-	for k, v := range r.Header {
-		if len(v) > 0 && (len(v[0]) > 0 || strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix)) {
-			if strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix) {
-				// Go's HTTP server canonicalizes headers (e.g., x-amz-meta-foo → X-Amz-Meta-Foo)
-				// We store them as they come in (after canonicalization) to preserve the user's intent
-				entry.Extended[k] = []byte(v[0])
-			} else {
-				switch k {
-				case "Cache-Control", "Expires", "Content-Disposition", "Content-Language":
-					entry.Extended[k] = []byte(v[0])
-				case "Content-Encoding":
-					if ce := storedContentEncoding(v); ce != "" {
-						entry.Extended[k] = []byte(ce)
-					}
-				}
-			}
-			if k == "Response-Content-Disposition" {
-				entry.Extended["Content-Disposition"] = []byte(v[0])
-			}
-		}
-	}
+	storeObjectHeaders(entry.Extended, r.Header)
 
 	// Store the storage class validated before the chunk upload
 	if storageClass != "" {
@@ -3434,4 +3416,32 @@ func (s3a *S3ApiServer) getStorageClassFromExtended(extended map[string][]byte) 
 		}
 	}
 	return "STANDARD"
+}
+
+// storeObjectHeaders keeps what a PUT stores with an object from its request
+// headers: the user metadata and the standard headers S3 returns on GET and
+// HEAD. An empty user metadata value is kept, as S3 does and as
+// CreateMultipartUpload and CopyObject already do.
+func storeObjectHeaders(extended map[string][]byte, h http.Header) {
+	for k, v := range h {
+		if len(v) > 0 && (len(v[0]) > 0 || strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix)) {
+			if strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix) {
+				// Go's HTTP server canonicalizes headers (e.g., x-amz-meta-foo → X-Amz-Meta-Foo)
+				// We store them as they come in (after canonicalization) to preserve the user's intent
+				extended[k] = []byte(v[0])
+			} else {
+				switch k {
+				case "Cache-Control", "Expires", "Content-Disposition", "Content-Language":
+					extended[k] = []byte(v[0])
+				case "Content-Encoding":
+					if ce := storedContentEncoding(v); ce != "" {
+						extended[k] = []byte(ce)
+					}
+				}
+			}
+			if k == "Response-Content-Disposition" {
+				extended["Content-Disposition"] = []byte(v[0])
+			}
+		}
+	}
 }

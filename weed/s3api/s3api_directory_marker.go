@@ -26,6 +26,13 @@ import (
 // to tell what a directory stands for, and a bucket made of directory markers costs
 // the same to list versioned as unversioned.
 
+// isDirectoryMarkerEntry reports whether a directory entry holds the marker of
+// "<dir>/". The object "dir" (a prefix object), a file promoted to a directory
+// and data kept only remotely belong to the key without the slash instead.
+func isDirectoryMarkerEntry(entry *filer_pb.Entry) bool {
+	return entry != nil && entry.IsDirectory && !entry.IsPrefixObject() && len(entry.GetChunks()) == 0 && !entry.IsInRemoteOnly()
+}
+
 // deleteDirectoryMarker removes the key "<dir>/". Callers hold the object write lock,
 // so the entry this decides about cannot change between the read and the delete.
 func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object string) s3err.ErrorCode {
@@ -173,7 +180,7 @@ func (s3a *S3ApiServer) checkDirectoryMarker(entry *filer_pb.Entry, bucket, obje
 	switch {
 	case s3a.isVersionFileKey(strings.TrimSuffix(strings.TrimPrefix(object, "/"), "/"), entry.Extended):
 		return false, s3err.ErrAccessDenied
-	case !entry.IsDirectory || entry.IsPrefixObject() || len(entry.GetChunks()) > 0 || entry.IsInRemoteOnly():
+	case !isDirectoryMarkerEntry(entry):
 		// The object "dir", or a file promoted to a directory: "dir/" does not name its data.
 		glog.V(2).Infof("deleteDirectoryMarker: %s/%s holds uploaded data, leaving it alone", bucket, object)
 		return false, s3err.ErrNone

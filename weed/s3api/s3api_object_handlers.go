@@ -601,6 +601,14 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 		}
 	}
 	w.Header().Set("Content-Type", contentType)
+	// A marker answers with what it stores for its readers, like any object:
+	// file-system clients such as s3fs read a directory's mode, owner and times
+	// from it. The metadata of a prefix object or a promoted file belongs to the
+	// key without the slash, and the directories that hold uploads and versions
+	// are not markers.
+	if isDirectoryMarkerEntry(entry) && !inReservedDirectory(strings.Trim(object, "/")) {
+		setStoredObjectHeaders(w, directoryMarkerHeaders(entry))
+	}
 
 	contentLength := int64(len(content))
 	if r.Method == http.MethodHead && len(entry.Chunks) > 0 {
@@ -2499,6 +2507,61 @@ func objectContentType(entry *filer_pb.Entry) string {
 	return mimeType
 }
 
+// directoryMarkerHeaders keeps of a directory entry what a marker PUT or copy
+// stores for readers: the user metadata, the standard headers, the storage
+// class and the tags.
+// The entry can carry other keys, of the filer, a mount or a remote mount,
+// which are not the marker's.
+func directoryMarkerHeaders(entry *filer_pb.Entry) *filer_pb.Entry {
+	marker := &filer_pb.Entry{Extended: make(map[string][]byte)}
+	for k, v := range entry.Extended {
+		switch k {
+		case "Cache-Control", "Expires", "Content-Disposition", "Content-Language", "Content-Encoding", s3_constants.AmzStorageClass:
+			marker.Extended[k] = v
+		default:
+			if hasPrefixFold(k, s3_constants.AmzUserMetaPrefix) || strings.HasPrefix(k, s3_constants.AmzObjectTagging+"-") {
+				marker.Extended[k] = v
+			}
+		}
+	}
+	return marker
+}
+
+// setStoredObjectHeaders answers with what the object keeps in entry.Extended
+// for its readers: the user metadata, the standard headers stored with it and
+// the count of its tags.
+func setStoredObjectHeaders(w http.ResponseWriter, entry *filer_pb.Entry) {
+	if entry.Extended == nil {
+		return
+	}
+	// Use direct map assignment to preserve original header casing (matches proxy behavior)
+	extAmzPrefixLower := strings.ToLower(s3_constants.ExtAmzPrefix)
+	taggingPrefixLower := strings.ToLower(s3_constants.AmzObjectTaggingPrefix)
+	tagCount := 0
+	for k, v := range entry.Extended {
+		if strings.HasPrefix(k, s3_constants.AmzObjectTagging+"-") {
+			tagCount++
+		}
+		// Skip internal SeaweedFS headers, and the stored tag/ACL/lock
+		// metadata that belongs behind its own API (GetObjectTagging,
+		// GetObjectAcl, GetObjectRetention) instead of every reader.
+		lowerKey := strings.ToLower(k)
+		if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, extAmzPrefixLower) || strings.HasPrefix(lowerKey, taggingPrefixLower) || s3_constants.IsSeaweedFSInternalHeader(lowerKey) {
+			continue
+		}
+		// AWS sends user metadata all lowercase, and some SDKs match the
+		// x-amz-meta- prefix case-sensitively and drop anything else.
+		headerKey := k
+		if strings.HasPrefix(lowerKey, "x-amz-meta-") {
+			headerKey = lowerKey
+		}
+		w.Header()[headerKey] = []string{string(v)}
+	}
+	if tagCount > 0 {
+		w.Header().Set(s3_constants.AmzTagCount, strconv.Itoa(tagCount))
+	}
+}
+
 // setResponseHeaders sets all standard HTTP response headers from entry metadata
 func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, totalSize int64) {
 	// Safety check: entry must be valid
@@ -2531,28 +2594,7 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 
 	w.Header().Set("Content-Type", objectContentType(entry))
 
-	// Set custom headers from entry.Extended (user metadata)
-	// Use direct map assignment to preserve original header casing (matches proxy behavior)
-	if entry.Extended != nil {
-		extAmzPrefixLower := strings.ToLower(s3_constants.ExtAmzPrefix)
-		taggingPrefixLower := strings.ToLower(s3_constants.AmzObjectTaggingPrefix)
-		for k, v := range entry.Extended {
-			// Skip internal SeaweedFS headers, and the stored tag/ACL/lock
-			// metadata that belongs behind its own API (GetObjectTagging,
-			// GetObjectAcl, GetObjectRetention) instead of every reader.
-			lowerKey := strings.ToLower(k)
-			if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, extAmzPrefixLower) || strings.HasPrefix(lowerKey, taggingPrefixLower) || s3_constants.IsSeaweedFSInternalHeader(lowerKey) {
-				continue
-			}
-			// AWS sends user metadata all lowercase, and some SDKs match the
-			// x-amz-meta- prefix case-sensitively and drop anything else.
-			headerKey := k
-			if strings.HasPrefix(lowerKey, "x-amz-meta-") {
-				headerKey = lowerKey
-			}
-			w.Header()[headerKey] = []string{string(v)}
-		}
-	}
+	setStoredObjectHeaders(w, entry)
 
 	// The target goes out as user metadata, the one place AWS has for an
 	// object's own fields. It is not followed: it names a path on the client
@@ -2560,19 +2602,6 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 	// key under encoding-type=url.
 	if isSymlink {
 		w.Header()[s3_constants.AmzMetaSymlinkTarget] = []string{urlPathEscape(entry.Attributes.GetSymlinkTarget())}
-	}
-
-	// Set tag count header (matches filer logic)
-	if entry.Extended != nil {
-		tagCount := 0
-		for k := range entry.Extended {
-			if strings.HasPrefix(k, s3_constants.AmzObjectTagging+"-") {
-				tagCount++
-			}
-		}
-		if tagCount > 0 {
-			w.Header().Set(s3_constants.AmzTagCount, strconv.Itoa(tagCount))
-		}
 	}
 
 	// Set checksum header if stored in metadata, but only when:
