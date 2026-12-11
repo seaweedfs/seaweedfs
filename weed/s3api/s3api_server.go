@@ -865,7 +865,7 @@ func (s3a *S3ApiServer) recheckPolicyForKeyWithLookup(r *http.Request, method, b
 		return s3err.ErrAccessDenied
 	}
 	entry, err := s3a.resolveCopySourceEntry(bucket, object, versionId, versioningState)
-	entry = prefixObjectSource(entry)
+	entry = prefixObjectSource(entry, object)
 	if err != nil || entry == nil {
 		return s3err.ErrAccessDenied
 	}
