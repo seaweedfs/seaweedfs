@@ -468,6 +468,30 @@ func TestRenameReplayMovesTheSourceInodeThisMountHas(t *testing.T) {
 	}
 }
 
+// With NFS export the table keeps the path of a forgotten inode, so a file
+// handle can still reach it. The replay moves that path too, as the rename's
+// own events would.
+func TestRenameReplayMovesAForgottenSource(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, lostRenameFile("tmp", lostRenameInode))
+	wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
+	wfs.inodeToPath.Forget(lostRenameInode, 1, nil, nil)
+	if path, ok := wfs.inodeToPath.GetForgottenPath(lostRenameInode); !ok || path != "/tmp" {
+		t.Fatalf("forgotten path = %q (%v), want /tmp", path, ok)
+	}
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if path, ok := wfs.inodeToPath.GetForgottenPath(lostRenameInode); !ok || path != "/final" {
+		t.Fatalf("forgotten path = %q (%v), want /final", path, ok)
+	}
+}
+
 // renameOutcome asks again by itself and within its bound: a filer that
 // refuses connections must not add RetryOnError's sleeps of a second and
 // more to a rename that is already late.
