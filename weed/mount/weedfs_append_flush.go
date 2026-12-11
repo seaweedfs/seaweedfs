@@ -185,13 +185,16 @@ func (wfs *WFS) appendFlushBase(fh *FileHandle) (*filer_pb.Entry, bool) {
 func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, name string, commit *commitBudget, publication *contentPublication) (handled bool, err error) {
 	path := util.NewFullPath(dir, name)
 	if fh.appendUnsettled {
-		return wfs.settleAppend(ctx, fh, path)
+		return wfs.settleAppend(ctx, fh, path, commit)
 	}
 	base, ok := wfs.appendFlushBase(fh)
 	if !ok {
 		return false, nil
 	}
-	if !wfs.filerHasCapability(ctx, filer_pb.CapabilityAppendConditions) {
+	capCtx, end := commit.begin(ctx)
+	hasConditions := wfs.filerHasCapability(capCtx, filer_pb.CapabilityAppendConditions)
+	end()
+	if !hasConditions {
 		// A filer that does not check must_exist would create a deleted file
 		// again: flush as before.
 		return false, nil
@@ -265,7 +268,9 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	if err != nil {
 		glog.Errorf("append %s fh %d through the filer, outcome unknown: %v", path, fh.fh, err)
 	}
-	stored, version, lookupErr := wfs.lookupAppendedEntry(ctx, path, base)
+	lookupCtx, end := commit.begin(ctx)
+	stored, version, lookupErr := wfs.lookupAppendedEntry(lookupCtx, path, base)
+	end()
 	if lookupErr != nil {
 		// The handle's chunks past its base are not known to be the file's:
 		// they leave its entry, and every flush reads the stored entry first
@@ -350,9 +355,11 @@ func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending u
 // handle no longer knows, and no flush of this handle stores a chunk below the
 // stored end. Attribute changes are put back over the adopted entry; handled
 // is false when the ordinary flush is to publish them now.
-func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.FullPath) (handled bool, err error) {
+func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.FullPath, commit *commitBudget) (handled bool, err error) {
 	base := fh.baseEntry.Load()
-	stored, version, err := wfs.lookupAppendedEntry(ctx, path, base)
+	lookupCtx, end := commit.begin(ctx)
+	stored, version, err := wfs.lookupAppendedEntry(lookupCtx, path, base)
+	end()
 	if err != nil {
 		return true, &appendOutcomeError{err: err}
 	}

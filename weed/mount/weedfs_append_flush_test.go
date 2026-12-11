@@ -36,6 +36,7 @@ type appendFiler struct {
 	creates         atomic.Int32
 	dropAppendReply bool
 	failLookups     atomic.Bool // lookups fail as a lost connection
+	hangLookups     atomic.Bool // lookups answer only when their caller gives up
 	capabilities    []string
 	uncheckedReply  bool
 	lastAppend      *filer_pb.AppendToEntryRequest
@@ -59,6 +60,10 @@ func (s *appendFiler) GetFilerConfiguration(ctx context.Context, req *filer_pb.G
 func (s *appendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	if s.failLookups.Load() {
 		return nil, status.Error(codes.Unavailable, "connection reset")
+	}
+	if s.hangLookups.Load() {
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	entry := s.entry()
 	if entry == nil {
@@ -761,4 +766,28 @@ func TestAppendDoesNotAdoptReplacementFile(t *testing.T) {
 	if chunks := fake.entry().GetChunks(); len(chunks) != 1 {
 		t.Fatalf("the replacement's chunks = %v, want its own only", chunks)
 	}
+}
+
+// The read after the append is charged to the flush's budget: a filer that
+// does not answer it holds the handle's lock no longer than the budget, and
+// the handle is left to settle on the next flush.
+func TestAppendReadbackStopsAtFlushBudget(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.hangLookups.Store(true)
+	start := time.Now()
+	got := wfs.doFlush(context.Background(), fh, 0, 0, false, time.Second)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("flush took %v with a one-second budget", elapsed)
+	}
+	if got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO", got)
+	}
+	if !fh.appendUnsettled {
+		t.Fatal("the handle was not left to settle")
+	}
+	fake.hangLookups.Store(false)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("flush after the filer answered = %v, want OK", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake)
 }
