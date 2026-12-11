@@ -2504,7 +2504,8 @@ func versionPointerGraceLeft(versionsEntry *filer_pb.Entry) time.Duration {
 func (s3a *S3ApiServer) conditionalUpdateEntryRouted(bucket, object, directory string, entry, expected *filer_pb.Entry) error {
 	owner := s3a.routableWriteOwner(bucket, object)
 	if owner == "" {
-		return s3a.conditionalUpdateEntry(directory, entry, expected)
+		_, err := s3a.conditionalUpdateEntry(directory, entry, expected)
+		return err
 	}
 	setExtended := make(map[string][]byte)
 	for k, v := range entry.Extended {
@@ -2552,8 +2553,9 @@ func (s3a *S3ApiServer) conditionalUpdateEntryRouted(bucket, object, directory s
 // committing between the caller's snapshot and this update fails the
 // precondition instead of being rolled back. FailedPrecondition and NotFound
 // are authoritative replies, not transport failures — they return without
-// retrying or marking the filer down.
-func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected *filer_pb.Entry) error {
+// retrying or marking the filer down. It returns the filer's commit stamp of
+// the update.
+func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected *filer_pb.Entry) (logTsNs int64, err error) {
 	req := &filer_pb.UpdateEntryRequest{
 		Directory: directory,
 		Entry:     entry,
@@ -2564,13 +2566,16 @@ func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected
 	}
 	var conditionErr error
 	update := func(client filer_pb.SeaweedFilerClient) error {
-		err := filer_pb.UpdateEntry(context.Background(), client, req)
+		resp, err := filer_pb.UpdateEntryWithResponse(context.Background(), client, req)
 		if wrapped := errors.Unwrap(err); wrapped != nil {
 			// The helper wraps the RPC error ("UpdateEntry: %w"); unwrap so
 			// the status code below survives the wrapping.
 			err = wrapped
 		}
 		switch status.Code(err) {
+		case codes.OK:
+			logTsNs = resp.GetLogTsNs()
+			return nil
 		case codes.FailedPrecondition, codes.NotFound:
 			conditionErr = err
 			return nil
@@ -2579,9 +2584,9 @@ func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected
 		}
 	}
 	if err := s3a.WithFilerClient(false, update); err != nil {
-		return err
+		return 0, err
 	}
-	return conditionErr
+	return logTsNs, conditionErr
 }
 
 // getLatestVersionEntryFromDirectoryEntry creates a logical entry for list operations using cached metadata

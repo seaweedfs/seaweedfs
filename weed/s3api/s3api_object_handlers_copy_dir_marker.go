@@ -67,7 +67,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 	parentDir, _ := util.FullPath(s3a.bucketDir(bucket) + "/" + key).DirAndName()
 
 	var etag string
-	var size int64
+	var size, logTsNs int64
 	changeChecked := false
 	// The same lock the marker's PUT and DELETE take. A write under another key
 	// can still change the directory entry (an object "dir" turns it into a
@@ -158,7 +158,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 			updated.Attributes.Mime = s3_constants.FolderMimeType
 		}
 		updated.Attributes.Mtime = t.Unix()
-		if err := s3a.conditionalUpdateEntry(parentDir, updated, current); err != nil {
+		if logTsNs, err = s3a.conditionalUpdateEntry(parentDir, updated, current); err != nil {
 			switch status.Code(err) {
 			case codes.FailedPrecondition:
 				return s3err.ErrConditionalRequestConflict
@@ -185,7 +185,7 @@ func (s3a *S3ApiServer) copyDirectoryMarkerOntoItself(w http.ResponseWriter, r, 
 	}
 	s3a.publishObjectEvent(r, s3notification.Event{
 		Name: s3notification.EventObjectCreatedCopy, Bucket: bucket, Key: object,
-		Size: size, ETag: etag,
+		Size: size, ETag: etag, LogTsNs: logTsNs,
 	})
 	setEtag(w, etag)
 	writeSuccessResponseXML(w, r, CopyObjectResult{

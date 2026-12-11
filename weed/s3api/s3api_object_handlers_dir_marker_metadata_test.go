@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/s3_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -262,6 +263,7 @@ type casUpdateFiler struct {
 	beforeFirstUpdate func(entries map[string]*filer_pb.Entry)
 	beforeEveryUpdate func(entries map[string]*filer_pb.Entry)
 	commitFirstUpdate bool
+	stamp             int64
 	updates           int
 }
 
@@ -287,6 +289,9 @@ func (f *casUpdateFiler) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEn
 	resp, err := f.ambiguousPutFiler.UpdateEntry(ctx, req)
 	if first && f.commitFirstUpdate {
 		return nil, status.Error(codes.FailedPrecondition, "precondition failed")
+	}
+	if resp != nil {
+		resp.LogTsNs = f.stamp
 	}
 	return resp, err
 }
@@ -678,5 +683,62 @@ func TestCopySSECDirectoryMarkerOntoItself(t *testing.T) {
 			require.Equal(t, key.KeyMD5, string(marker.Extended[s3_constants.AmzServerSideEncryptionCustomerKeyMD5]))
 			require.Equal(t, s3_constants.SSEAlgorithmAES256, string(marker.Extended[s3_constants.AmzServerSideEncryptionCustomerAlgorithm]))
 		})
+	}
+}
+
+// The copy's notification carries the filer's commit stamp, so the key's events
+// are ordered by the filer's clock rather than by the gateway that served each.
+func TestCopyDirectoryMarkerOntoItselfEventCarriesTheFilerStamp(t *testing.T) {
+	s3a, filer := newCASDirMarkerServer(t)
+	publisher := withNotifications(t, s3a, &BucketConfig{})
+	putDirectoryMarker(t, s3a, "in/dir/", s3fsDirectoryHeaders)
+	filer.stamp = 1796970000123456789
+
+	rr := copyOntoItself(s3a, "in/dir/", map[string]string{
+		s3_constants.AmzUserMetaDirective: DirectiveReplace,
+		"X-Amz-Meta-Mode":                 "16832",
+	})
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	var copies []int64
+	for _, m := range publisher.published() {
+		if strings.HasSuffix(m.Value.Fields[s3notification.ColumnEventName].GetStringValue(), "ObjectCreated:Copy") {
+			copies = append(copies, m.Value.Fields[s3notification.ColumnSequencer].GetInt64Value())
+		}
+	}
+	require.Equal(t, []int64{filer.stamp}, copies)
+}
+
+// A GET whose range the marker cannot satisfy answers 416 without the marker's
+// stored headers, which would describe a body the error does not have; an
+// accepted range answers them.
+func TestGetDirectoryMarkerRangeErrorCarriesNoStoredHeaders(t *testing.T) {
+	s3a, filer, _ := newHeaderTestServer(t, "")
+	filer.mu.Lock()
+	filer.entries["/buckets/b/dir"] = &filer_pb.Entry{Name: "dir", IsDirectory: true, Content: []byte("hello"),
+		Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755), Mime: "application/x-directory", FileSize: 5},
+		Extended:   map[string][]byte{"Content-Encoding": []byte("gzip"), "X-Amz-Meta-Mode": []byte("16877")}}
+	filer.mu.Unlock()
+
+	for _, tt := range []struct {
+		rng    string
+		code   int
+		stored bool
+	}{
+		{"bytes=100-200", http.StatusRequestedRangeNotSatisfiable, false},
+		{"bytes=0-1", http.StatusPartialContent, true},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/b/dir/", nil)
+		req.Header.Set("Range", tt.rng)
+		req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "dir/"})
+		rr := httptest.NewRecorder()
+		s3a.GetObjectHandler(rr, req)
+		require.Equal(t, tt.code, rr.Code, rr.Body.String())
+		if tt.stored {
+			require.Equal(t, "gzip", rr.Header().Get("Content-Encoding"))
+			require.Equal(t, []string{"16877"}, userMetadata(rr, "x-amz-meta-mode"))
+			continue
+		}
+		require.Empty(t, rr.Header().Get("Content-Encoding"), "the range error carries the marker's Content-Encoding")
+		require.Nil(t, userMetadata(rr, "x-amz-meta-mode"))
 	}
 }

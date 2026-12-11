@@ -601,14 +601,6 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 		}
 	}
 	w.Header().Set("Content-Type", contentType)
-	// A marker answers with what it stores for its readers, like any object:
-	// file-system clients such as s3fs read a directory's mode, owner and times
-	// from it. The metadata of a prefix object or a promoted file belongs to the
-	// key without the slash, and the directories that hold uploads and versions
-	// are not markers.
-	if isDirectoryMarkerEntry(entry) && !inReservedDirectory(strings.Trim(object, "/")) {
-		setStoredObjectHeaders(w, directoryMarkerHeaders(entry))
-	}
 
 	contentLength := int64(len(content))
 	if r.Method == http.MethodHead && len(entry.Chunks) > 0 {
@@ -633,6 +625,15 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 		}
 	}
 	w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
+	// A marker answers with what it stores for its readers, like any object:
+	// file-system clients such as s3fs read a directory's mode, owner and times
+	// from it. The metadata of a prefix object or a promoted file belongs to the
+	// key without the slash, and the directories that hold uploads and versions
+	// are not markers. Set once the range is accepted, so an error answer
+	// carries none of them.
+	if isDirectoryMarkerEntry(entry) && !inReservedDirectory(strings.Trim(object, "/")) {
+		setStoredObjectHeaders(w, directoryMarkerHeaders(entry))
+	}
 
 	// Set last modified
 	w.Header().Set("Last-Modified", time.Unix(entry.Attributes.Mtime, 0).UTC().Format(http.TimeFormat))
