@@ -43,15 +43,19 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 }
 
 // doRenameAt tries the streaming mux first, falling back to unary on transport errors.
+// A retry refused after the stream attempt failed keeps that failure in its
+// error: the first attempt may have moved the entry the retry finds gone.
 func (wfs *WFS) doRenameAt(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, handle func(*filer_pb.StreamRenameEntryResponse) error) error {
+	var streamErr error
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		err := wfs.streamMutate.Rename(ctx, request, handle)
 		if err == nil || !errors.Is(err, ErrStreamTransport) {
 			return err // success or application error
 		}
 		glog.V(1).Infof("Rename %s => %s: stream failed, falling back to unary: %v", oldPath, newPath, err)
+		streamErr = err
 	}
-	return wfs.WithFilerClient(true, func(client filer_pb.SeaweedFilerClient) error {
+	err := wfs.WithFilerClient(true, func(client filer_pb.SeaweedFilerClient) error {
 		// The stream is dedicated to this attempt, so cancelling its context
 		// abandons just this rename. Bound the silence between events the way
 		// the mutation mux does: a filer that accepts the stream then stalls
@@ -100,6 +104,10 @@ func (wfs *WFS) doRenameAt(ctx context.Context, request *filer_pb.StreamRenameEn
 		}
 		return nil
 	})
+	if err != nil && streamErr != nil {
+		return fmt.Errorf("%w; retried: %v", streamErr, err)
+	}
+	return err
 }
 
 /** Rename a file
@@ -533,6 +541,9 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 // instead of raw errno to stay portable across platforms (errno values differ
 // between Linux and macOS).
 func renameRefusal(err error, request *filer_pb.StreamRenameEntryRequest) fuse.Status {
+	if errors.Is(err, ErrStreamTransport) {
+		return fuse.EIO
+	}
 	msg := err.Error()
 	source := request.OldDirectory + "/" + request.OldName // as the filer names it
 	target := string(util.NewFullPath(request.NewDirectory, request.NewName))
