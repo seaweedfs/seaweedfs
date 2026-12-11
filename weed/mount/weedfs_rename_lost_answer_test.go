@@ -1167,3 +1167,50 @@ func TestRenameReplayFollowsTheFileThroughLaterRenames(t *testing.T) {
 		})
 	}
 }
+
+// As above with no handle open: the kernel still holds the moved inode and
+// reaches the file through it, so the inode follows the file to the name it
+// went to rather than staying on the vacated one.
+func TestRenameReplayMovesAnInodeWithNoHandleAfterItsFile(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.CommitTsNs = 5000
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wireLostRenameView(t, wfs, nil, source)
+	inode, _ := wfs.inodeToPath.GetInode("/tmp")
+	var once sync.Once
+	fake.afterLookup = func(r *filer_pb.LookupDirectoryEntryRequest) {
+		if r.Name != "final" {
+			return
+		}
+		once.Do(func() {
+			elsewhere := lostRenameFile("elsewhere", lostRenameInode)
+			elsewhere.CommitTsNs = 6000
+			if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+				Directory: "/",
+				TsNs:      6000,
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      lostRenameFile("final", lostRenameInode),
+					NewEntry:      elsewhere,
+					NewParentPath: "/",
+				},
+			}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Errorf("apply the other client's rename: %v", err)
+			}
+			wfs.metaCache.WaitForEntryInvalidations()
+		})
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK: the move landed", code)
+	}
+	wfs.metaCache.WaitForEntryInvalidations()
+	if got, ok := wfs.inodeToPath.GetInode("/elsewhere"); !ok || got != inode {
+		t.Fatalf("/elsewhere maps to %d (%v), want the moved file's inode %d", got, ok, inode)
+	}
+	if got, ok := wfs.inodeToPath.GetInode("/final"); ok {
+		t.Fatalf("/final still maps to inode %d, want the vacated name dropped", got)
+	}
+}

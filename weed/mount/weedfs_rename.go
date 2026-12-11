@@ -208,7 +208,8 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 // handle's inode gives the name up; or its file's removal, as the tombstone
 // there keeps it: an unlink marks the handle deleted, a rename away moves it
 // after the file, and what the cache holds at that name since then follows
-// in turn. A removal that does not say which file it took may be of another
+// in turn. An inode with no handle open follows a rename away the same way,
+// or the kernel would reach the file by a name it no longer has. A removal that does not say which file it took may be of another
 // put at the name since and is left alone; the handle's next flush then finds
 // the name gone and reports the conflict. The kernel is not told: this runs
 // inside the rename it waits on, and it asks for the name again once its
@@ -224,9 +225,12 @@ func (wfs *WFS) catchUpMovedHandle(path util.FullPath, inode uint64, replayTsNs 
 		if !removed || removal.FileInode() == 0 {
 			return
 		}
-		wfs.invalidateOpenFileHandle(removal)
+		handled, _, _ := wfs.invalidateOpenFileHandle(removal)
 		if removal.RenamedTo == "" {
 			return
+		}
+		if !handled {
+			wfs.inodeToPath.MovePath(path, removal.RenamedTo, inode)
 		}
 		if at, found := wfs.inodeToPath.GetInode(removal.RenamedTo); !found || at != inode {
 			return
