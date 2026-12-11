@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path"
 	"testing"
 	"time"
@@ -294,9 +295,12 @@ func TestAnonymousObjectACLBackslashKeyIdentity(t *testing.T) {
 			s3_constants.SetAllowBackslashInObjectKey(allowBackslash)
 			t.Cleanup(func() { s3_constants.SetAllowBackslashInObjectKey(false) })
 			require.NoError(t, s3a.policyEngine.engine.SetBucketPolicy("b", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject*","Resource":"arn:aws:s3:::b/folder/"}]}`))
+			// The key "folder/" with a body: a directory marker, stored on the
+			// directory entry itself.
 			slash := anonymousReadEntry([]byte(`[]`))
 			slash.Name = "folder"
-			slash.MarkPrefixObject()
+			slash.IsDirectory = true
+			slash.Attributes.FileMode = uint32(os.ModeDir | 0755)
 			f.entries["/buckets/b/folder"] = slash
 			backslash := anonymousReadEntry([]byte(`[]`))
 			backslash.Name = `folder\`

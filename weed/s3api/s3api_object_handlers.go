@@ -745,6 +745,13 @@ func (s3a *S3ApiServer) handleDirectoryObjectRequest(w http.ResponseWriter, r *h
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return true // Request was handled (with error)
 	} else if dirEntry != nil {
+		if !isDirectoryMarkerEntry(dirEntry) {
+			// The entry holds the object "dir" (a prefix object, a promoted file
+			// or data kept remotely); "dir/" is the directory its other keys
+			// live in and answers as one, not with that object's data.
+			dirEntry = &filer_pb.Entry{Name: dirEntry.Name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{
+				Mtime: dirEntry.GetAttributes().GetMtime(), FileMode: dirEntry.GetAttributes().GetFileMode()}}
+		}
 		if errCode := s3a.recheckPolicyWithObjectEntry(r, bucket, object, string(s3_constants.ACTION_READ), dirEntry.Extended, handlerName); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return true // Request was handled (denied)
