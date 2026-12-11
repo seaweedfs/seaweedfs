@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -163,6 +164,12 @@ func (wfs *WFS) appendFlushBase(fh *FileHandle) (*filer_pb.Entry, bool) {
 	// The filer appends to chunks only: not to inline content nor to a file
 	// whose content is only in remote storage.
 	if base == nil || len(base.GetContent()) > 0 || base.IsInRemoteOnly() || len(base.GetHardLinkId()) > 0 {
+		return nil, false
+	}
+	// A base sized past its chunks holds bytes the handle published the size
+	// of but not yet the chunk: the filer would append after that size and
+	// leave them a hole. The ordinary flush stores them where they were written.
+	if base.GetAttributes().GetFileSize() > filer.TotalSize(base.GetChunks()) {
 		return nil, false
 	}
 	if fh.GetEntry().sseType() != filer_pb.SSEType_NONE {

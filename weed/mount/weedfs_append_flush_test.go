@@ -906,3 +906,31 @@ func TestAppendFlushUploadsAWriteThatLandedAfterTheDrain(t *testing.T) {
 	}
 	wantFileOfThreeRecords(t, fh, fake)
 }
+
+// An ordinary flush published the size of a record still buffered (written
+// after its page upload), so the stored entry ends past its chunks. Appending
+// after that size would leave the record's bytes a hole: the flush stores the
+// record where it was written.
+func TestAppendFlushFillsSizePublishedAheadOfItsChunk(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	fake := attachAppendFiler(t, wfs)
+	base := appendBaseEntry()
+	base.Attributes.FileSize += uint64(len(ownRecord))
+	fake.mu.Lock()
+	fake.stored = proto.Clone(base).(*filer_pb.Entry)
+	fake.mu.Unlock()
+	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, proto.Clone(base).(*filer_pb.Entry), 4000, 0, true)
+	fh.setAuthoritativeBase(base)
+	t.Cleanup(func() { wfs.ReleaseHandle(fh.fh) })
+	writeOwnRecord(t, fh)
+
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	stored := fake.entry()
+	size := uint64(len(firstRecord) + len(ownRecord))
+	if stored.Attributes.FileSize != size || len(stored.Chunks) != 2 || stored.Chunks[1].Offset != int64(len(firstRecord)) {
+		t.Fatalf("stored size %d chunks %v, want the record at %d and size %d", stored.Attributes.FileSize, stored.Chunks, len(firstRecord), size)
+	}
+}
