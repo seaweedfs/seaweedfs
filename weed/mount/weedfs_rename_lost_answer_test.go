@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -489,6 +490,53 @@ func TestRenameReplayMovesAForgottenSource(t *testing.T) {
 	}
 	if path, ok := wfs.inodeToPath.GetForgottenPath(lostRenameInode); !ok || path != "/final" {
 		t.Fatalf("forgotten path = %q (%v), want /final", path, ok)
+	}
+}
+
+// A source the table had forgotten leaves the replay no live name to move. A
+// name it maps at the old name now was looked up during the rename: here a
+// directory a peer created there in the same second, so with the source's
+// stored number. It stays.
+func TestRenameReplayLeavesANameLookedUpDuringTheRename(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, lostRenameFile("tmp", lostRenameInode))
+	wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
+	wfs.inodeToPath.Forget(lostRenameInode, 1, nil, nil)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	dir := &filer_pb.Entry{Name: "tmp", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{
+		FileMode: uint32(os.ModeDir | 0o755), Mtime: 100, Crtime: 100, Inode: lostRenameInode,
+	}}
+	var once sync.Once
+	fake.afterLookup = func(r *filer_pb.LookupDirectoryEntryRequest) {
+		if r.Name != "tmp" {
+			return
+		}
+		once.Do(func() {
+			store.mu.Lock()
+			store.entries["/tmp"] = proto.Clone(dir).(*filer_pb.Entry)
+			store.mu.Unlock()
+			if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+				Directory:         "/",
+				TsNs:              5500,
+				EventNotification: &filer_pb.EventNotification{NewEntry: dir, NewParentPath: "/"},
+			}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Errorf("apply the peer's mkdir: %v", err)
+			}
+			wfs.inodeToPath.Lookup("/tmp", dir.Attributes.Crtime, true, false, dir.Attributes.Inode, true)
+		})
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if got, ok := wfs.inodeToPath.GetInode("/tmp"); !ok || got != lostRenameInode {
+		t.Fatalf("/tmp maps %d (%v), want the directory looked up there", got, ok)
+	}
+	if got, ok := wfs.inodeToPath.GetInode("/final"); ok && got == lostRenameInode {
+		t.Fatal("the replay moved the directory's name to /final")
 	}
 }
 

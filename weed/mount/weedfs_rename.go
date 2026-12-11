@@ -27,7 +27,7 @@ import (
 // rename, nil if unknown: when an attempt lost its answer and the rename then
 // fails, it tells whether that attempt moved the file after all.
 // sourceInode is the inode this mount had for the old name when the rename
-// began, the stored one if the table had forgotten it, 0 if neither.
+// began, 0 if none.
 func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, sourceInode uint64, newPathLock **cluster.LiveLock) error {
 	var answerLost atomic.Bool
 	err := wfs.sendRename(ctx, request, oldPath, newPath, newPathLock, &answerLost)
@@ -176,9 +176,14 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	// The local move goes by the inode this mount had for the source, which
 	// can differ from the stored one: the table numbers apart two files it
 	// knows that were created at one path in one second. A file put at the
-	// old name since has another number and stays.
+	// old name since has another number and stays. Without one, a name the
+	// table maps now was looked up during the rename and can be another
+	// file's that got the stored number; only a forgotten source's retained
+	// path moves.
 	if sourceInode != 0 {
 		wfs.moveRenamedLocally(oldPath, newPath, request.NewName, sourceInode, newPath, newPathLock)
+	} else {
+		wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode())
 	}
 	glog.V(0).Infof("Rename %s => %s: an attempt whose answer was lost moved the file; %s is gone and %s holds it", oldPath, newPath, oldPath, newPath)
 	return true
@@ -564,6 +569,10 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	//   2. writebackCache — close() triggered async flush, handle released.
 	// The filer rename will fail with ENOENT unless we flush/wait first.
 	sourceInode, sourceMapped := wfs.inodeToPath.GetInode(oldPath)
+	var mappedSourceInode uint64
+	if sourceMapped {
+		mappedSourceInode = sourceInode
+	}
 	if sourceMapped {
 		// Case 1: handle still open with deferred metadata — flush synchronously
 		// BEFORE any async flush interference.
@@ -629,7 +638,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// after the drains above, which wait for flushes that take them.
 	err := func() error {
 		defer wfs.lockRenamePublication(oldPath, newPath)()
-		err := wfs.doRename(context.Background(), request, oldPath, newPath, oldEntry, sourceInode, &newPathLock)
+		err := wfs.doRename(context.Background(), request, oldPath, newPath, oldEntry, mappedSourceInode, &newPathLock)
 		if err == nil && markTarget != nil {
 			// Under the publication locks: a flush of the destination that
 			// waited for the rename sees the mark and leaves the new content
