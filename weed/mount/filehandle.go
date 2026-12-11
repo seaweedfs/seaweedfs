@@ -364,12 +364,15 @@ type baseMark struct {
 	// refused create is the handle's own when the filer holds one of them.
 	// Past maxFailedFolds, bareSends keeps a send without its chunks, which
 	// sent holds.
-	sends     []*filer_pb.Entry
+	sends []*filer_pb.Entry
+	// visible digests each of sends as bareSend does, taken while the
+	// flush's own fold is at hand: past maxFailedFolds the mark keeps none.
+	visible   [][sha256.Size]byte
 	bareSends []bareSend
 }
 
 // bareSend is a send without its chunks, and the digest of those a read of
-// it takes (see visibleChunks).
+// it takes with its fold undone (see visibleChunks).
 type bareSend struct {
 	entry   *filer_pb.Entry
 	visible [sha256.Size]byte
@@ -403,9 +406,15 @@ func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk, 
 			// so the first is the likeliest on it: keep it, and the newest.
 			// Any other may be the stored one too.
 			m.sends = append(m.sends[:len(m.sends):len(m.sends)], proto.Clone(entry).(*filer_pb.Entry))
+			unfolded := f.unfold(entry)
+			for _, kept := range m.folds {
+				unfolded = kept.unfold(unfolded)
+			}
+			m.visible = append(m.visible[:len(m.visible):len(m.visible)], visibleChunks(unfolded.GetChunks()))
 			if len(m.sends) > maxFailedFolds {
-				m.bareSends = append(m.bareSends[:len(m.bareSends):len(m.bareSends)], withoutChunks(m.sends[1], m.folds))
+				m.bareSends = append(m.bareSends[:len(m.bareSends):len(m.bareSends)], bareSend{entry: withoutChunks(m.sends[1]), visible: m.visible[1]})
 				m.sends = append(m.sends[:1:1], m.sends[2:]...)
+				m.visible = append(m.visible[:1:1], m.visible[2:]...)
 			}
 		}
 		if m.sent == nil {
@@ -428,17 +437,13 @@ func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk, 
 	})
 }
 
-// withoutChunks is e with no chunks, its size kept, and the chunks a read of
-// it takes with the folds undone.
-func withoutChunks(e *filer_pb.Entry, folds []*chunkFold) bareSend {
+// withoutChunks is e with no chunks, its size kept.
+func withoutChunks(e *filer_pb.Entry) *filer_pb.Entry {
 	bare := &filer_pb.Entry{Attributes: proto.Clone(e.GetAttributes()).(*filer_pb.FuseAttributes), Content: e.Content, Extended: e.Extended}
 	if bare.Attributes != nil {
 		bare.Attributes.FileSize = filer.FileSize(e)
 	}
-	for _, f := range folds {
-		e = f.unfold(e)
-	}
-	return bareSend{entry: bare, visible: visibleChunks(e.GetChunks())}
+	return bare
 }
 
 // holdsAll reports whether every chunk is one the failed flushes sent.
