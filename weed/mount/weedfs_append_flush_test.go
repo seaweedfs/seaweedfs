@@ -1,0 +1,287 @@
+package mount
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
+)
+
+// appendFiler keeps one stored entry, /dir/file. A create with a condition
+// that the entry is unchanged is refused when it changed; AppendToEntry places
+// its chunks at the stored end, as the filer does. With dropAppendReply the
+// append is stored and its reply lost.
+type appendFiler struct {
+	slowDataFiler
+	mu              sync.Mutex
+	stored          *filer_pb.Entry
+	appends         atomic.Int32
+	creates         atomic.Int32
+	dropAppendReply bool
+}
+
+func (s *appendFiler) entry() *filer_pb.Entry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return proto.Clone(s.stored).(*filer_pb.Entry)
+}
+
+func (s *appendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: s.entry(), LogTsNs: 5000}, nil
+}
+
+func (s *appendFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	s.creates.Add(1)
+	s.mu.Lock()
+	for _, c := range req.GetCondition().GetClauses() {
+		if c.Kind == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !sameChunkIds(c.ExpectedEntry, s.stored) {
+			s.mu.Unlock()
+			return &filer_pb.CreateEntryResponse{Error: "entry changed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+		}
+	}
+	s.stored = proto.Clone(req.Entry).(*filer_pb.Entry)
+	s.mu.Unlock()
+	return s.fakeFilerServer.CreateEntry(ctx, req)
+}
+
+func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+	s.appends.Add(1)
+	s.mu.Lock()
+	appendChunks(s.stored, req.Chunks...)
+	s.mu.Unlock()
+	if s.dropAppendReply {
+		return nil, status.Error(codes.Unavailable, "connection reset after the request was sent")
+	}
+	return &filer_pb.AppendToEntryResponse{}, nil
+}
+
+// appendChunks places chunks, each from offset 0, at entry's end.
+func appendChunks(entry *filer_pb.Entry, chunks ...*filer_pb.FileChunk) {
+	end := int64(filer.FileSize(entry))
+	for _, c := range chunks {
+		c = proto.Clone(c).(*filer_pb.FileChunk)
+		c.Offset += end
+		end += int64(c.Size)
+		entry.Chunks = append(entry.Chunks, c)
+	}
+	entry.Attributes.FileSize = uint64(end)
+}
+
+func sameChunkIds(a, b *filer_pb.Entry) bool {
+	if len(a.GetChunks()) != len(b.GetChunks()) {
+		return false
+	}
+	for i := range a.GetChunks() {
+		if a.Chunks[i].GetFileIdString() != b.Chunks[i].GetFileIdString() || a.Chunks[i].Offset != b.Chunks[i].Offset {
+			return false
+		}
+	}
+	return true
+}
+
+var (
+	firstRecord  = []byte("record 0 by a\n")
+	peerRecord   = []byte("record 1 by b\n")
+	ownRecord    = []byte("record 2 by a\n")
+	peerChunkFid = "5,01637037d6"
+)
+
+// newAppendFlush opens /dir/file holding firstRecord, with O_APPEND when
+// appendMode, lets another mount append peerRecord at the filer, then writes
+// ownRecord at the end the handle knows, as the kernel does for an O_APPEND
+// write.
+func newAppendFlush(t *testing.T, appendMode bool) (*WFS, *FileHandle, *appendFiler) {
+	t.Helper()
+	wfs := newInvalidateTestWFS(t)
+	wfs.option.ConcurrentWriters = 4
+	wfs.option.uniqueCacheDirForWrite = t.TempDir()
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+
+	base := &filer_pb.Entry{
+		Name:       "file",
+		Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(firstRecord)), FileMode: 0100644},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "4,01637037d6", Offset: 0, Size: uint64(len(firstRecord)), ModifiedTsNs: 1}},
+	}
+	fake := &appendFiler{slowDataFiler: slowDataFiler{volume: newVolumeStub(t)}, stored: proto.Clone(base).(*filer_pb.Entry)}
+	startFakeFiler(t, wfs, fake)
+	wfs.option.VolumeServerAccess = "direct"
+	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
+
+	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, proto.Clone(base).(*filer_pb.Entry), 4000, 0, appendMode)
+	fh.setAuthoritativeBase(proto.Clone(base).(*filer_pb.Entry))
+	t.Cleanup(func() { wfs.ReleaseHandle(fh.fh) })
+
+	fake.mu.Lock()
+	appendChunks(fake.stored, &filer_pb.FileChunk{FileId: peerChunkFid, Size: uint64(len(peerRecord)), ModifiedTsNs: 2})
+	fake.mu.Unlock()
+
+	offset := int64(len(firstRecord))
+	if _, err := fh.dirtyPages.AddPage(offset, ownRecord, true, time.Now().UnixNano()); err != nil {
+		t.Fatalf("AddPage: %v", err)
+	}
+	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileSize = uint64(offset) + uint64(len(ownRecord)) })
+	fh.dirtyMetadata, fh.dirtyContent = true, true
+	return wfs, fh, fake
+}
+
+func flushAppendHandle(wfs *WFS, fh *FileHandle) fuse.Status {
+	return wfs.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: fh.inode}, Fh: uint64(fh.fh)})
+}
+
+// wantFileOfThreeRecords checks the stored file holds the first record, the
+// peer's, then this mount's, each once, and the handle holds the same.
+func wantFileOfThreeRecords(t *testing.T, fh *FileHandle, fake *appendFiler) {
+	t.Helper()
+	stored := fake.entry()
+	want := []int64{0, int64(len(firstRecord)), int64(len(firstRecord) + len(peerRecord))}
+	if len(stored.Chunks) != len(want) {
+		t.Fatalf("stored chunks = %v, want three records", stored.Chunks)
+	}
+	for i, c := range stored.Chunks {
+		if c.Offset != want[i] {
+			t.Fatalf("stored chunk %d at %d, want %d: %v", i, c.Offset, want[i], stored.Chunks)
+		}
+	}
+	if stored.Chunks[1].GetFileIdString() != peerChunkFid {
+		t.Fatalf("the peer's record moved: %v", stored.Chunks)
+	}
+	size := uint64(len(firstRecord) + len(peerRecord) + len(ownRecord))
+	if got := stored.Attributes.FileSize; got != size {
+		t.Fatalf("stored size = %d, want %d", got, size)
+	}
+	held := fh.GetEntry().GetEntry()
+	if !sameChunkIds(held, stored) || held.GetAttributes().GetFileSize() != size {
+		t.Fatalf("handle holds %v (size %d), the filer %v", held.GetChunks(), held.GetAttributes().GetFileSize(), stored.Chunks)
+	}
+	if fh.dirtyMetadata {
+		t.Fatal("handle still dirty: a later flush would append the record again")
+	}
+}
+
+// Two mounts append to one file: the second's close lands its record after
+// the first's. The entry-equal commit refused it (EIO, the record lost), and
+// with the merge option placed it at the offset its kernel chose, over the
+// other's.
+func TestAppendFlushPlacesRecordAfterAnotherMounts(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	}
+	if got := fake.creates.Load(); got != 0 {
+		t.Fatalf("CreateEntry calls = %d, want 0", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+}
+
+// Without O_APPEND a write is not an append, however sequential: the flush is
+// the entry-equal commit, refused when the file changed.
+func TestWriterWithoutAppendFlagKeepsEntryEqualFlush(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, false)
+
+	if got := flushAppendHandle(wfs, fh); got == fuse.OK {
+		t.Fatal("close = OK, want the refusal the entry-equal commit gives")
+	}
+	if got := fake.appends.Load(); got != 0 {
+		t.Fatalf("AppendToEntry calls = %d, want 0", got)
+	}
+	if got := fake.creates.Load(); got == 0 {
+		t.Fatal("no CreateEntry: the ordinary flush did not run")
+	}
+}
+
+// The filer stores the append and the reply is lost: the writer gets an
+// error, the record is in the file once, and no later flush sends it again.
+func TestAppendWithLostReplyIsNeverSentAgain(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.dropAppendReply = true
+
+	if got := flushAppendHandle(wfs, fh); got == fuse.OK {
+		t.Fatal("fsync = OK, want an error: the outcome is not known")
+	}
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close after the error = %v, want OK with nothing left to publish", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1: a second send places the record twice", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+}
+
+// After an append the filer may have placed the record past the offset the
+// kernel wrote it at: the kernel's cached pages of the file are dropped, so a
+// read through this mount returns the peer's record, then this one.
+func TestAppendFlushDropsKernelPages(t *testing.T) {
+	wfs, fh, _ := newAppendFlush(t, true)
+	dropped := make(chan uint64, 4)
+	old := kernelInodeNotify
+	kernelInodeNotify = func(_ *fuse.Server, inode uint64) fuse.Status {
+		dropped <- inode
+		return fuse.OK
+	}
+	t.Cleanup(func() { kernelInodeNotify = old })
+	wfs.fuseServer = &fuse.Server{}
+
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	select {
+	case inode := <-dropped:
+		if inode != fh.inode {
+			t.Fatalf("dropped the pages of inode %d, want %d", inode, fh.inode)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the kernel's pages of the file were not dropped")
+	}
+}
+
+// Under -dlm an O_APPEND open takes no handle lock: AppendToEntry takes one of
+// the same name at the filer, which the handle's own lock would hold until the
+// close that waits for it. Nothing serves locks here, so an open that asked
+// for one would fail; the open succeeds and the close returns.
+func TestAppendOpenUnderDlmTakesNoHandleLock(t *testing.T) {
+	wfs, _, fake := newAppendFlush(t, true)
+	wfs.option.DefaultPermissions = true
+	wfs.lockClient = cluster.NewLockClient(nil, "127.0.0.1:1")
+
+	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), false, false, 0, false)
+	fake.mu.Lock()
+	fake.stored.Name = "other"
+	fake.mu.Unlock()
+	done := make(chan struct{})
+	var fh *FileHandle
+	var st fuse.Status
+	go func() {
+		defer close(done)
+		fh, _, st = wfs.AcquireHandle(context.Background(), inode, syscall.O_WRONLY|syscall.O_APPEND, 0, 0)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("O_APPEND open under -dlm did not return")
+	}
+	if st != fuse.OK {
+		t.Fatalf("open = %v, want OK", st)
+	}
+	defer wfs.ReleaseHandle(fh.fh)
+	if fh.dlmLock != nil {
+		t.Fatal("O_APPEND open took the handle lock")
+	}
+}
