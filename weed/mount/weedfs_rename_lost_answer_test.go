@@ -1,0 +1,547 @@
+package mount
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// lostRenameFiler serves renames from a renameRaceFiler's entries, which
+// stand for the store all filers of a cluster share. A rename it is told to
+// lose goes silent and never answers, as one does on a filer whose replies sit
+// behind a saturated link; with moveLost it commits the move first, as the
+// filer commits a file rename before it answers. A missing source gets the
+// answer the filer gives: the store's not-found text.
+type lostRenameFiler struct {
+	*renameRaceFiler
+	lose     atomic.Int32 // renames still to lose
+	moveLost bool         // a lost rename moves the entry before it goes silent
+	// onLost runs when a rename goes silent, after any move: another client's
+	// change between the lost attempt and the next one.
+	onLost func()
+	// beforeRename runs as each rename arrives, before it is served.
+	beforeRename func()
+	// stallLookups makes lookups wait for the caller to give up, as they do
+	// on the filer whose answers stopped; stallFirstLookups does it for that
+	// many lookups only.
+	stallLookups      bool
+	stallFirstLookups int32
+	// refuseLookups answers every lookup with a failure of the filer's own.
+	refuseLookups bool
+	// firstEventOnly makes a rename lost on the mux deliver its first event,
+	// the entry under the new name, before it goes silent.
+	firstEventOnly bool
+
+	renames atomic.Int32
+	lookups atomic.Int32
+}
+
+// silentRenameStream drops what a lost rename sends.
+type silentRenameStream struct {
+	filer_pb.SeaweedFiler_StreamRenameEntryServer
+}
+
+func (silentRenameStream) Send(*filer_pb.StreamRenameEntryResponse) error { return nil }
+
+func (s *lostRenameFiler) loseRename(r *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) bool {
+	if s.lose.Add(-1) < 0 {
+		return false
+	}
+	if s.moveLost {
+		_ = s.renameRaceFiler.StreamRenameEntry(r, silentRenameStream{stream})
+	}
+	if s.onLost != nil {
+		s.onLost()
+	}
+	return true
+}
+
+func (s *lostRenameFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
+	s.renames.Add(1)
+	if s.beforeRename != nil {
+		s.beforeRename()
+	}
+	if s.loseRename(r, stream) {
+		<-stream.Context().Done()
+		return stream.Context().Err()
+	}
+	if s.stored(util.NewFullPath(r.OldDirectory, r.OldName)) == nil {
+		return errors.New(filer_pb.ErrNotFound.Error())
+	}
+	return s.renameRaceFiler.StreamRenameEntry(r, stream)
+}
+
+// StreamMutateEntry serves the mutation mux: it loses the renames it is told
+// to and keeps the stream open without a word, which is what the mux sees of
+// a stalled filer. Any other request is refused, so a test that leans on more
+// of the mux fails visibly.
+func (s *lostRenameFiler) StreamMutateEntry(stream filer_pb.SeaweedFiler_StreamMutateEntryServer) error {
+	for {
+		req, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		if r := req.GetRenameRequest(); r != nil {
+			s.renames.Add(1)
+			if s.beforeRename != nil {
+				s.beforeRename()
+			}
+			if s.loseRename(r, nil) {
+				if s.firstEventOnly {
+					moved := s.stored(util.NewFullPath(r.NewDirectory, r.NewName))
+					if err := stream.Send(&filer_pb.StreamMutateEntryResponse{
+						RequestId: req.RequestId,
+						Response: &filer_pb.StreamMutateEntryResponse_RenameResponse{RenameResponse: &filer_pb.StreamRenameEntryResponse{
+							Directory: r.OldDirectory,
+							EventNotification: &filer_pb.EventNotification{
+								OldEntry:      &filer_pb.Entry{Name: r.OldName},
+								NewEntry:      moved,
+								NewParentPath: r.NewDirectory,
+							},
+							TsNs: time.Now().UnixNano(),
+						}},
+					}); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+		}
+		if err := stream.Send(&filer_pb.StreamMutateEntryResponse{RequestId: req.RequestId, IsLast: true, Error: "not served by this fake"}); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *lostRenameFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	n := s.lookups.Add(1)
+	if s.refuseLookups {
+		return nil, status.Error(codes.PermissionDenied, "lookups refused")
+	}
+	if s.stallLookups || n <= s.stallFirstLookups {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	resp, err := s.renameRaceFiler.LookupDirectoryEntry(ctx, r)
+	if resp != nil {
+		resp.LogTsNs = time.Now().UnixNano()
+	}
+	return resp, err
+}
+
+const lostRenameInode = 777
+
+func lostRenameFile(name string, inode uint64) *filer_pb.Entry {
+	return &filer_pb.Entry{
+		Name:    name,
+		Content: []byte("candidate"),
+		Attributes: &filer_pb.FuseAttributes{
+			FileMode: 0o644, FileSize: 9, Uid: 123, Gid: 456,
+			Mtime: 100, Crtime: 100, Inode: inode,
+		},
+	}
+}
+
+// newLostRenameWFS serves the mount root, which the mount has listed, from
+// the given filers. Each entry goes to the filers' store and to the mount's
+// local view, and each name is looked up as the kernel would have, so the
+// test can see both views move.
+func newLostRenameWFS(t *testing.T, store *renameRaceFiler, filers []*lostRenameFiler, entries ...*filer_pb.Entry) *WFS {
+	t.Helper()
+	wfs, _ := newCreateTestWFS(t)
+	wfs.filerCallTimeout = 200 * time.Millisecond
+	wfs.option.FilerAddresses = nil
+	for _, f := range filers {
+		wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, listenFiler(t, f))
+	}
+	ctx := context.Background()
+	for _, entry := range entries {
+		store.entries[util.NewFullPath("/", entry.Name)] = proto.Clone(entry).(*filer_pb.Entry)
+		if err := wfs.metaCache.InsertEntry(ctx, filer.FromPbEntry("/", entry), 0); err != nil {
+			t.Fatalf("seed %s: %v", entry.Name, err)
+		}
+		wfs.inodeToPath.Lookup(util.NewFullPath("/", entry.Name), entry.Attributes.Crtime, entry.IsDirectory, false, entry.Attributes.Inode, true)
+	}
+	return wfs
+}
+
+func newLostRenameStore() *renameRaceFiler {
+	return &renameRaceFiler{entries: map[util.FullPath]*filer_pb.Entry{}}
+}
+
+// checkMovedLocally checks that the mount's own view moved the file from
+// oldName to newName under the root, as the rename's events move it.
+func checkMovedLocally(t *testing.T, wfs *WFS, oldName, newName string, inode uint64) {
+	t.Helper()
+	ctx := context.Background()
+	if entry, _, err := wfs.metaCache.FindEntry(ctx, util.NewFullPath("/", newName)); err != nil || entry == nil {
+		t.Fatalf("local view lacks /%s after the rename: %v", newName, err)
+	} else if entry.Inode != inode {
+		t.Fatalf("local /%s has inode %d, want %d", newName, entry.Inode, inode)
+	}
+	if entry, _, err := wfs.metaCache.FindEntry(ctx, util.NewFullPath("/", oldName)); err == nil && entry != nil {
+		t.Fatalf("local view still holds /%s after the rename", oldName)
+	}
+	if got, ok := wfs.inodeToPath.GetInode(util.NewFullPath("/", newName)); !ok || got != inode {
+		t.Fatalf("inode of /%s = %d (%v), want %d", newName, got, ok, inode)
+	}
+	if _, ok := wfs.inodeToPath.GetInode(util.NewFullPath("/", oldName)); ok {
+		t.Fatalf("/%s still maps to an inode after the rename", oldName)
+	}
+}
+
+// The zhongwei case: one filer address, the rename goes out on the mutation
+// mux to a filer that commits it and then stalls. The mux gives up, the unary
+// fallback reaches the store again and finds no source. The rename happened,
+// so it succeeds, and the mount's view moves as the lost events would have
+// moved it.
+func TestRenameWhoseAnswerTheMuxLostSucceeds(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, lostRenameFile(".done.json.tmp", lostRenameInode))
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+
+	if code := renameFile(wfs, 1, 1, ".done.json.tmp", "done.json"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK: the first attempt moved the file", code)
+	}
+	if got := fake.renames.Load(); got != 2 {
+		t.Fatalf("renames sent = %d, want 2 (the lost one over the mux, then unary)", got)
+	}
+	if moved := store.stored("/done.json"); moved == nil || moved.Attributes.Inode != lostRenameInode {
+		t.Fatalf("store /done.json = %v, want the renamed file", moved)
+	}
+	checkMovedLocally(t, wfs, ".done.json.tmp", "done.json", lostRenameInode)
+}
+
+// Two filers on one store, no mux: the first commits and stalls, the walk
+// moves on to the second, which finds no source.
+func TestRenameWhoseAnswerAFilerLostSucceedsOnTheNext(t *testing.T) {
+	store := newLostRenameStore()
+	stalled := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	stalled.lose.Store(1)
+	healthy := &lostRenameFiler{renameRaceFiler: store}
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{stalled, healthy}, lostRenameFile("tmp7h5so0d3", lostRenameInode))
+
+	if code := renameFile(wfs, 1, 1, "tmp7h5so0d3", "mesh.glb"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if stalled.renames.Load() != 1 || healthy.renames.Load() != 1 {
+		t.Fatalf("renames stalled=%d healthy=%d, want 1 and 1", stalled.renames.Load(), healthy.renames.Load())
+	}
+	checkMovedLocally(t, wfs, "tmp7h5so0d3", "mesh.glb", lostRenameInode)
+}
+
+// roundRobinProxy forwards each new connection to the next backend in turn,
+// as a Kubernetes Service spreads connections over the filer pods: one
+// address, a filer per connection.
+func roundRobinProxy(t *testing.T, backends ...pb.ServerAddress) pb.ServerAddress {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	var next atomic.Int32
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			backend := backends[int(next.Add(1)-1)%len(backends)]
+			go func() {
+				defer conn.Close()
+				upstream, err := net.Dial("tcp", backend.ToGrpcAddress())
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(upstream, conn); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(conn, upstream); done <- struct{}{} }()
+				<-done
+			}()
+		}
+	}()
+	return pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
+}
+
+// The zhongwei shape in full: the mount knows one address, a Service that
+// hands each connection to a filer in turn. The rename goes out on the mux to
+// the first filer, which commits it and then answers nothing, lookups
+// included; the unary fallback reaches the other filer and finds no source.
+// The outcome is read over new connections until one reaches a filer that
+// answers: a cached channel to the stalled filer would never get there.
+func TestRenameWhoseAnswerWasLostBehindOneServiceAddress(t *testing.T) {
+	store := newLostRenameStore()
+	stalled := &lostRenameFiler{renameRaceFiler: store, moveLost: true, stallLookups: true}
+	stalled.lose.Store(1)
+	healthy := &lostRenameFiler{renameRaceFiler: store}
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{stalled, healthy}, lostRenameFile("generation.json.tmp", lostRenameInode))
+	wfs.option.FilerAddresses = []pb.ServerAddress{roundRobinProxy(t, wfs.option.FilerAddresses...)}
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+
+	if code := renameFile(wfs, 1, 1, "generation.json.tmp", "generation.json"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if stalled.renames.Load() != 1 || healthy.renames.Load() != 1 {
+		t.Fatalf("renames stalled=%d healthy=%d, want 1 and 1", stalled.renames.Load(), healthy.renames.Load())
+	}
+	if stalled.lookups.Load() == 0 {
+		t.Fatalf("no outcome lookup reached the stalled filer: the test did not exercise asking again")
+	}
+	checkMovedLocally(t, wfs, "generation.json.tmp", "generation.json", lostRenameInode)
+}
+
+// The lost attempt got its first event through before it went silent: the
+// mount already moved the file locally. Applying the move again when the
+// outcome shows it landed must leave the same view.
+func TestRenameWhoseAnswerWasLostAfterItsFirstEvent(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true, firstEventOnly: true}
+	fake.lose.Store(1)
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, lostRenameFile(".request.json.tmp", lostRenameInode))
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+
+	if code := renameFile(wfs, 1, 1, ".request.json.tmp", "request.json"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	checkMovedLocally(t, wfs, ".request.json.tmp", "request.json", lostRenameInode)
+}
+
+// renameOutcome asks again by itself and within its bound: a filer that
+// refuses connections must not add RetryOnError's sleeps of a second and
+// more to a rename that is already late.
+func TestRenameOutcomeStaysWithinItsBound(t *testing.T) {
+	const timeout = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name  string
+		filer func(t *testing.T) pb.ServerAddress
+		bound time.Duration
+	}{
+		// Nothing listens on port 1: every attempt fails at once, so the
+		// three take no time at all.
+		{"refused", func(t *testing.T) pb.ServerAddress { return pb.NewServerAddressWithGrpcPort("127.0.0.1:1", 1) }, 500 * time.Millisecond},
+		{"stalled", func(t *testing.T) pb.ServerAddress {
+			return listenFiler(t, &lostRenameFiler{renameRaceFiler: newLostRenameStore(), stallLookups: true})
+		}, renameOutcomeAttempts*timeout + 500*time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.filerCallTimeout = timeout
+			wfs.option.FilerAddresses = []pb.ServerAddress{tc.filer(t)}
+			start := time.Now()
+			moved := wfs.renameOutcome(context.Background(), &filer_pb.StreamRenameEntryRequest{
+				OldDirectory: "/", OldName: "tmp", NewDirectory: "/", NewName: "final",
+			})
+			if moved != nil {
+				t.Fatalf("renameOutcome = %v without an answer", moved)
+			}
+			if elapsed := time.Since(start); elapsed > tc.bound {
+				t.Fatalf("renameOutcome took %v, want at most %v", elapsed, tc.bound)
+			}
+		})
+	}
+}
+
+// The walk over several filer addresses runs the lookups once per filer, and
+// the last filer of the walk speaks for the attempt: one filer's own failure
+// earlier in the walk must not end the asking when the filer after it merely
+// did not answer, and answers the next time.
+func TestRenameOutcomeAsksAgainAfterAWalkEndingUnanswered(t *testing.T) {
+	store := newLostRenameStore()
+	store.entries["/final"] = lostRenameFile("final", lostRenameInode)
+	refusing := &lostRenameFiler{renameRaceFiler: store, refuseLookups: true}
+	slow := &lostRenameFiler{renameRaceFiler: store, stallFirstLookups: 1}
+	wfs := newInvalidateTestWFS(t)
+	wfs.filerCallTimeout = 200 * time.Millisecond
+	wfs.option.FilerAddresses = []pb.ServerAddress{listenFiler(t, refusing), listenFiler(t, slow)}
+
+	moved := wfs.renameOutcome(context.Background(), &filer_pb.StreamRenameEntryRequest{
+		OldDirectory: "/", OldName: "tmp", NewDirectory: "/", NewName: "final",
+	})
+	if moved.GetAttributes().GetInode() != lostRenameInode {
+		t.Fatalf("renameOutcome = %v, want the entry at /final from the second walk", moved)
+	}
+}
+
+// The failure stands whenever the destination does not prove the move.
+func TestRenameWhoseAnswerWasLostKeepsTheFailureWithoutProof(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		moveLost bool
+		source   *filer_pb.Entry
+		// onLost is another client's change after the lost attempt.
+		onLost func(store *renameRaceFiler)
+	}{{
+		// The lost attempt never committed; someone deleted the source.
+		name:   "source deleted, nothing moved",
+		source: lostRenameFile("tmp", lostRenameInode),
+		onLost: func(store *renameRaceFiler) {
+			store.mu.Lock()
+			delete(store.entries, "/tmp")
+			store.mu.Unlock()
+		},
+	}, {
+		// The move landed, then another client renamed its own file over the
+		// destination: this rename's file is gone, which is not its success
+		// to claim.
+		name:     "destination replaced since",
+		moveLost: true,
+		source:   lostRenameFile("tmp", lostRenameInode),
+		onLost: func(store *renameRaceFiler) {
+			store.mu.Lock()
+			store.entries["/final"] = lostRenameFile("final", lostRenameInode+1)
+			store.mu.Unlock()
+		},
+	}, {
+		// Nothing moved: the source is still there, and the next attempt
+		// fails on a store that cannot write. A copy of the file at the
+		// destination does not make the rename done.
+		name:   "source still there, a copy at the destination",
+		source: lostRenameFile("tmp", lostRenameInode),
+		onLost: func(store *renameRaceFiler) {
+			store.mu.Lock()
+			store.entries["/final"] = lostRenameFile("final", lostRenameInode)
+			store.failRenames = true
+			store.mu.Unlock()
+		},
+	}, {
+		// An entry stored without an inode (written through S3) proves
+		// nothing, even where the move did land: another empty marker of the
+		// same second would look the same.
+		name:     "inodeless file",
+		moveLost: true,
+		source:   lostRenameFile("tmp", 0),
+	}, {
+		// A directory's children moved with it; one lookup cannot replay
+		// their events, so a directory keeps the failure.
+		name:     "directory",
+		moveLost: true,
+		source: &filer_pb.Entry{
+			Name:        "tmp",
+			IsDirectory: true,
+			Attributes:  &filer_pb.FuseAttributes{FileMode: uint32(0o755 | 1<<31), Uid: 123, Gid: 456, Crtime: 100, Inode: lostRenameInode},
+		},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newLostRenameStore()
+			fake := &lostRenameFiler{renameRaceFiler: store, moveLost: tc.moveLost}
+			if tc.onLost != nil {
+				fake.onLost = func() { tc.onLost(store) }
+			}
+			fake.lose.Store(1)
+			wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, tc.source)
+			wfs.streamMutate = newStreamMutateMux(wfs)
+			t.Cleanup(wfs.streamMutate.Close)
+
+			if code := renameFile(wfs, 1, 1, "tmp", "final"); code == fuse.OK {
+				t.Fatalf("rename = OK, want the failure: nothing shows this rename moved the file")
+			}
+			if _, ok := wfs.inodeToPath.GetInode("/final"); ok {
+				t.Fatalf("/final maps to an inode after a failed rename")
+			}
+		})
+	}
+}
+
+// A rename the filer answers keeps its answer, and costs no lookup: only a
+// lost answer leaves anything to find out.
+func TestRenameAnsweredNotFoundLooksNothingUp(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store}
+	var lookupsAtRename atomic.Int32
+	fake.beforeRename = func() {
+		lookupsAtRename.Store(fake.lookups.Load())
+		// Another client renamed the source away just before.
+		store.mu.Lock()
+		store.entries["/final"] = store.entries["/tmp"]
+		delete(store.entries, "/tmp")
+		store.mu.Unlock()
+	}
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, lostRenameFile("tmp", lostRenameInode))
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code == fuse.OK {
+		t.Fatalf("rename = OK, want the filer's answer")
+	}
+	if got, at := fake.lookups.Load(), lookupsAtRename.Load(); got != at {
+		t.Fatalf("lookups after the answered rename = %d, want none", got-at)
+	}
+}
+
+func TestSameRenamedFile(t *testing.T) {
+	file := func(edit func(*filer_pb.Entry)) *filer_pb.Entry {
+		entry := lostRenameFile("f", lostRenameInode)
+		if edit != nil {
+			edit(entry)
+		}
+		return entry
+	}
+	inodeless := func(edit func(*filer_pb.Entry)) *filer_pb.Entry {
+		return file(func(e *filer_pb.Entry) {
+			e.Attributes.Inode = 0
+			if edit != nil {
+				edit(e)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name          string
+		source, moved *filer_pb.Entry
+		want          bool
+	}{
+		{"same file", file(nil), file(nil), true},
+		{"content changed since, same inode", file(nil), file(func(e *filer_pb.Entry) { e.Content = []byte("rewritten") }), true},
+		{"other inode", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.Inode++ }), false},
+		{"other creation time", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.Crtime++ }), false},
+		{"inode on one side only", inodeless(nil), file(nil), false},
+		{"symlink at the destination", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.FileMode |= uint32(1 << 27) }), false},
+		{"other hard link", file(func(e *filer_pb.Entry) { e.HardLinkId = []byte("a") }), file(func(e *filer_pb.Entry) { e.HardLinkId = []byte("b") }), false},
+		{"inodeless", inodeless(nil), inodeless(nil), false},
+		{"directory", file(func(e *filer_pb.Entry) { e.IsDirectory = true }), file(func(e *filer_pb.Entry) { e.IsDirectory = true }), false},
+		{"nothing at the destination", file(nil), nil, false},
+		{"no attributes", file(nil), &filer_pb.Entry{Name: "f"}, false},
+	} {
+		if got := sameRenamedFile(tc.source, tc.moved); got != tc.want {
+			t.Errorf("%s: sameRenamedFile = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestRenameAnswerLost(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"no status", errors.New("connection reset"), true},
+		{"unavailable", status.Error(codes.Unavailable, "filer x: call timed out"), true},
+		{"client connection closing", status.Error(codes.Canceled, "grpc: the client connection is closing"), true},
+		{"reset stream", status.Error(codes.Internal, "stream terminated by RST_STREAM"), true},
+		{"filer's not found", status.Error(codes.Unknown, filer_pb.ErrNotFound.Error()), false},
+		{"filer's not empty", status.Error(codes.Unknown, "/a is not empty"), false},
+		{"filer's not found status", status.Error(codes.NotFound, "/a not found"), false},
+	} {
+		if got := renameAnswerLost(tc.err); got != tc.want {
+			t.Errorf("%s: renameAnswerLost = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

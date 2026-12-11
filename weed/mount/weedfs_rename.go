@@ -1,10 +1,12 @@
 package mount
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -17,10 +19,26 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
 )
 
-// doRename tries the streaming mux first, falling back to unary on transport errors.
-func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, newPathLock **cluster.LiveLock) error {
+// doRename tries the streaming mux first, falling back to unary on transport
+// errors. source is the entry being renamed as the mount knew it before the
+// rename, nil if unknown: when an attempt lost its answer and the rename then
+// fails, it tells whether that attempt moved the file after all.
+func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, newPathLock **cluster.LiveLock) error {
+	var answerLost atomic.Bool
+	err := wfs.sendRename(ctx, request, oldPath, newPath, newPathLock, &answerLost)
+	if err != nil && answerLost.Load() && wfs.renameLandedEarlier(ctx, request, oldPath, newPath, source, newPathLock) {
+		return nil
+	}
+	return err
+}
+
+// sendRename runs the rename on the filer, the mux first and unary after a
+// transport error, and sets answerLost when an attempt failed without the
+// filer's answer: such an attempt may have moved the entry all the same.
+func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, newPathLock **cluster.LiveLock, answerLost *atomic.Bool) error {
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		err := wfs.streamMutate.Rename(ctx, request, func(resp *filer_pb.StreamRenameEntryResponse) error {
 			return wfs.handleRenameResponse(ctx, resp, newPath, newPathLock)
@@ -28,6 +46,7 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 		if err == nil || !errors.Is(err, ErrStreamTransport) {
 			return err // success or application error
 		}
+		answerLost.Store(true)
 		glog.V(1).Infof("Rename %s => %s: stream failed, falling back to unary: %v", oldPath, newPath, err)
 	}
 	return wfs.WithFilerClient(true, func(client filer_pb.SeaweedFilerClient) error {
@@ -54,6 +73,9 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 
 		stream, streamErr := client.StreamRenameEntry(streamCtx, request)
 		if streamErr != nil {
+			if renameAnswerLost(streamErr) {
+				answerLost.Store(true)
+			}
 			return fmt.Errorf("dir AtomicRenameEntry %s => %s : %v", oldPath, newPath, streamErr)
 		}
 		for {
@@ -63,7 +85,11 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 					break
 				}
 				if ctx.Err() == nil && streamCtx.Err() != nil {
+					answerLost.Store(true)
 					return fmt.Errorf("dir Rename %s => %s: no event for %s", oldPath, newPath, wfs.filerRPCWait())
+				}
+				if renameAnswerLost(recvErr) {
+					answerLost.Store(true)
 				}
 				return fmt.Errorf("dir Rename %s => %s receive: %v", oldPath, newPath, recvErr)
 			}
@@ -79,6 +105,145 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 		}
 		return nil
 	})
+}
+
+// renameAnswerLost reports whether a rename attempt failed without the filer's
+// answer about the rename: the connection broke, was cancelled or reset, or
+// the filer was out of resources. A failure the filer chose to send, such as
+// "not found" or "not empty", is its answer.
+func renameAnswerLost(err error) bool {
+	st, ok := util.ServerStatus(err)
+	if !ok {
+		return true
+	}
+	switch st.Code() {
+	case codes.Unavailable, codes.Canceled, codes.DeadlineExceeded, codes.Internal, codes.ResourceExhausted:
+		return true
+	}
+	return false
+}
+
+// renameLandedEarlier reports whether a rename attempt whose answer was lost
+// moved the file after all, and if so applies the move to the local view as
+// that attempt's events would have.
+//
+// A filer commits a file rename before it answers. An answer lost to a stalled
+// filer or a dropped connection can therefore leave the move done, and the
+// next attempt, on another filer, finds no source and fails a rename that
+// happened. It did happen when the source name is gone and the destination
+// holds the file source was: a rename carries an entry over whole, so the
+// destination has its stored inode and creation time (see sameRenamedFile).
+//
+// Anything else keeps the failure: a directory, whose children's events one
+// lookup cannot rebuild; a filer that does not answer the lookups; or a
+// destination that another client has replaced or removed since.
+func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, newPathLock **cluster.LiveLock) bool {
+	if source == nil || source.IsDirectory {
+		return false
+	}
+	moved := wfs.renameOutcome(ctx, request)
+	if !sameRenamedFile(source, moved) {
+		return false
+	}
+	// The two events the filer sends for a file rename: the entry under its
+	// new name, then the old name's removal. They carry no log position: the
+	// lookups' positions come from whichever filer answered, whose clock the
+	// versions of the local view need not share.
+	for _, resp := range []*filer_pb.StreamRenameEntryResponse{{
+		Directory: request.OldDirectory,
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: request.OldName},
+			NewEntry:      moved,
+			NewParentPath: request.NewDirectory,
+		},
+	}, {
+		Directory:         request.OldDirectory,
+		EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: request.OldName}},
+	}} {
+		if err := wfs.handleRenameResponse(ctx, resp, newPath, newPathLock); err != nil {
+			glog.Warningf("Rename %s => %s: apply the landed move: %v", oldPath, newPath, err)
+		}
+	}
+	glog.V(0).Infof("Rename %s => %s: an attempt whose answer was lost moved the file; %s is gone and %s holds it", oldPath, newPath, oldPath, newPath)
+	return true
+}
+
+// renameOutcomeAttempts bounds how often renameOutcome asks again after an
+// attempt got no answer.
+const renameOutcomeAttempts = 3
+
+// errRenameOutcomeUnanswered ends an outcome lookup that got no answer. It is
+// not transient on purpose: renameOutcome asks again itself, on a new
+// connection and within its own bound, rather than through RetryOnError's
+// sleeps.
+var errRenameOutcomeUnanswered = errors.New("rename outcome: the filer did not answer")
+
+// renameOutcome reads both names of a rename from one filer and returns the
+// entry at the destination when the filer answered that the source is gone;
+// nil when the source is still there, nothing is at the destination, or no
+// filer answered. Each attempt runs over a connection of its own, as the
+// rename's unary fallback does: behind a load balancer such as a Kubernetes
+// Service, a new connection can reach another filer, where the cached channel
+// stays pinned to the one that stopped answering. An attempt that gets no
+// answer within the call bound asks again on a new connection, so the whole
+// takes at most renameOutcomeAttempts call bounds.
+func (wfs *WFS) renameOutcome(ctx context.Context, request *filer_pb.StreamRenameEntryRequest) *filer_pb.Entry {
+	ctx, cancel := context.WithTimeout(ctx, renameOutcomeAttempts*wfs.filerRPCWait())
+	defer cancel()
+	for attempt := 1; attempt <= renameOutcomeAttempts && ctx.Err() == nil; attempt++ {
+		var answered bool
+		var moved *filer_pb.Entry
+		_ = wfs.withFilerClient(ctx, true, 0, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			// The walk over the filer addresses runs this once per filer; the
+			// last one to run speaks for the attempt.
+			answered, moved = false, nil
+			attemptCtx, cancelAttempt := context.WithTimeout(ctx, wfs.filerRPCWait())
+			defer cancelAttempt()
+			_, err := filer_pb.LookupEntry(attemptCtx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.OldDirectory, Name: request.OldName})
+			if errors.Is(err, filer_pb.ErrNotFound) {
+				var resp *filer_pb.LookupDirectoryEntryResponse
+				resp, err = filer_pb.LookupEntry(attemptCtx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.NewDirectory, Name: request.NewName})
+				if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
+					answered, moved = true, resp.GetEntry()
+					return nil
+				}
+			}
+			if err == nil {
+				answered = true // the source is still there
+				return nil
+			}
+			if attemptCtx.Err() != nil || util.IsTransientError(err) {
+				return errRenameOutcomeUnanswered
+			}
+			answered = true // the filer's own failure; asking again would not change it
+			return err
+		})
+		if answered {
+			return moved
+		}
+	}
+	return nil
+}
+
+// sameRenamedFile reports whether moved, found at a rename's destination, is
+// the file source was. A rename keeps an entry's attributes, so the stored
+// inode and creation time tell the file apart from one put there by anyone
+// else; only a file created at the same path in the same second, with the
+// source gone for another reason, could pass for it. An entry stored without
+// an inode, as S3 and the HTTP API write them, proves nothing: its creation
+// time has one-second steps, and small files of one job, empty markers above
+// all, share their content.
+func sameRenamedFile(source, moved *filer_pb.Entry) bool {
+	if source == nil || moved == nil || source.IsDirectory || moved.IsDirectory {
+		return false
+	}
+	a, b := source.GetAttributes(), moved.GetAttributes()
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Inode != 0 && a.Inode == b.Inode && a.Crtime == b.Crtime &&
+		os.FileMode(a.FileMode)&os.ModeType == os.FileMode(b.FileMode)&os.ModeType &&
+		bytes.Equal(source.HardLinkId, moved.HardLinkId)
 }
 
 /** Rename a file
@@ -446,7 +611,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// after the drains above, which wait for flushes that take them.
 	err := func() error {
 		defer wfs.lockRenamePublication(oldPath, newPath)()
-		err := wfs.doRename(context.Background(), request, oldPath, newPath, &newPathLock)
+		err := wfs.doRename(context.Background(), request, oldPath, newPath, oldEntry, &newPathLock)
 		if err == nil && markTarget != nil {
 			// Under the publication locks: a flush of the destination that
 			// waited for the rename sees the mark and leaves the new content
