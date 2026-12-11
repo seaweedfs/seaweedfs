@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"reflect"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -266,33 +267,50 @@ func TestCreateWhoseAnswerWasLostInAnEarlierFlushSucceeds(t *testing.T) {
 // Flushes of more data each failed while the filer did not answer, one of
 // them after the filer stored its create and lost the answer. Each failed
 // flush retries its send. The handle still knows the stored send when the
-// filer answers again, unless a peer rewrote it since.
+// filer answers again, unless a peer changed it since.
 func TestCreateWhoseAnswerWasLostAmongFailedFlushesSucceeds(t *testing.T) {
 	oldSleep := metadataFlushSleep
 	metadataFlushSleep = func(context.Context, time.Duration) {}
 	t.Cleanup(func() { metadataFlushSleep = oldSleep })
+	hidden := lostCreateChunk(1)
+	hidden.Fid.FileKey, hidden.ModifiedTsNs = 50, 0
 	for _, tc := range []struct {
 		name              string
 		storedBy, flushes int
-		peerRewrite       bool
+		first             []*filer_pb.FileChunk
+		// since changes what the filer stored, keeping its attributes.
+		since   func(e *filer_pb.Entry)
+		refused bool
 	}{
-		{"by the first flush", 0, maxFailedFolds + 1, false},
-		{"by a later flush", 1, 3, false},
-		{"by a flush the newest pushed out", 1, maxFailedFolds + 1, false},
-		{"by a flush the newest pushed out, rewritten by a peer since", 1, maxFailedFolds + 1, true},
+		{name: "by the first flush", storedBy: 0, flushes: maxFailedFolds + 1},
+		{name: "by a later flush", storedBy: 1, flushes: 3},
+		{name: "by a flush the newest pushed out", storedBy: 1, flushes: maxFailedFolds + 1},
+		{name: "by a flush the newest pushed out, rewritten by a peer since", storedBy: 1, flushes: maxFailedFolds + 1,
+			since: func(e *filer_pb.Entry) { e.Chunks[0].Fid.FileKey = 66 }, refused: true},
+		{name: "by a flush the newest pushed out, a chunk cut by a peer since", storedBy: 1, flushes: maxFailedFolds + 1,
+			since: func(e *filer_pb.Entry) { e.Chunks = e.Chunks[1:] }, refused: true},
+		{name: "by a flush the newest pushed out, a chunk moved by a peer since", storedBy: 1, flushes: maxFailedFolds + 1,
+			since: func(e *filer_pb.Entry) { e.Chunks[0].Offset += 10 }, refused: true},
+		{name: "by a flush the newest pushed out, a hidden chunk dropped by the filer", storedBy: 1, flushes: maxFailedFolds + 1,
+			first: []*filer_pb.FileChunk{hidden, lostCreateChunk(1)},
+			since: func(e *filer_pb.Entry) {
+				e.Chunks = slices.DeleteFunc(e.Chunks, func(c *filer_pb.FileChunk) bool { return c.Fid.FileKey == hidden.Fid.FileKey })
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chunks := []*filer_pb.FileChunk{lostCreateChunk(1)}
+			if tc.first != nil {
+				chunks = tc.first
+			}
 			fake := newLostCreateFiler(nil)
 			fake.stalled.Store(true)
 			fake.afterLost = func(s *lostCreateFiler) {
 				s.stalled.Store(true)
-				if tc.peerRewrite {
-					// In place: the same size, a chunk the handle never sent.
+				if tc.since != nil {
 					s.mu.Lock()
 					defer s.mu.Unlock()
 					s.entry = proto.Clone(s.entry).(*filer_pb.Entry)
-					s.entry.Chunks[0].Fid.FileKey = 66
+					tc.since(s.entry)
 				}
 			}
 			wfs, fh := newLostCreate(t, fake, chunks, nil)
@@ -317,15 +335,17 @@ func TestCreateWhoseAnswerWasLostAmongFailedFlushesSucceeds(t *testing.T) {
 			fh.dirtyMetadata = true
 
 			code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
-			if tc.peerRewrite {
+			if tc.refused {
 				if code == fuse.OK || fh.baseEntry.Load() != nil {
-					t.Fatalf("flush = %v over a peer's rewrite %v", code, fake.stored())
+					t.Fatalf("flush = %v over a peer's change %v", code, fake.stored())
 				}
 				return
 			}
 			if code != fuse.OK {
 				t.Fatalf("flush = %v, want OK: flush %d stored the create", code, tc.storedBy)
 			}
+			// The flush drops a hidden chunk from the handle as it sends it.
+			chunks = slices.DeleteFunc(slices.Clone(chunks), func(c *filer_pb.FileChunk) bool { return c == hidden })
 			requirePublished(t, wfs, fake, fh, chunks, filer.TotalSize(chunks))
 		})
 	}
@@ -680,8 +700,8 @@ func TestFailedFlushKeepsTheEntryOfAnUnpublishedCreate(t *testing.T) {
 	if !reflect.DeepEqual(kept, want) {
 		t.Fatalf("kept sends of sizes %v, want the first and the newest: %v", kept, want)
 	}
-	for _, e := range fh.markSince(nil).bareSends {
-		bare = append(bare, e.Attributes.FileSize)
+	for _, s := range fh.markSince(nil).bareSends {
+		bare = append(bare, s.entry.Attributes.FileSize)
 	}
 	if !reflect.DeepEqual(bare, []uint64{1, 2}) {
 		t.Fatalf("sends kept without chunks of sizes %v, want the others: [1 2]", bare)

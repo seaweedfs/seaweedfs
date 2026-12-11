@@ -3,12 +3,14 @@ package mount
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -653,8 +655,17 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 		}
 		return e
 	}
-	bareBy := func(e *filer_pb.Entry) bool {
-		return slices.ContainsFunc(mark.bareSends, func(s *filer_pb.Entry) bool { return storedAttributesBySend(e, s, s) })
+	bareBy := func(e *filer_pb.Entry, withChunks bool) bool {
+		if len(mark.bareSends) == 0 {
+			return false
+		}
+		var visible [sha256.Size]byte
+		if withChunks {
+			visible = visibleChunks(e.GetChunks())
+		}
+		return slices.ContainsFunc(mark.bareSends, func(s bareSend) bool {
+			return storedAttributesBySend(e, s.entry, s.entry) && (!withChunks || s.visible == visible)
+		})
 	}
 	sentBy := func(e *filer_pb.Entry) bool {
 		for _, s := range sends {
@@ -662,14 +673,15 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 				return true
 			}
 		}
-		// A send kept without its chunks: they are among those the handle sent.
-		return bareBy(e) && mark.sent.holdsAll(e.GetChunks())
+		// A send kept without its chunks: a read takes the chunks it took, and
+		// the others are among those the handle sent.
+		return bareBy(e, true) && mark.sent.holdsAll(e.GetChunks())
 	}
 	unfolded := unfold(stored)
 	if sentBy(unfolded) {
 		return stored
 	}
-	if !slices.ContainsFunc(sends, func(s *filer_pb.Entry) bool { return storedAttributesBySend(unfolded, s, unfold(s)) }) && !bareBy(unfolded) {
+	if !slices.ContainsFunc(sends, func(s *filer_pb.Entry) bool { return storedAttributesBySend(unfolded, s, unfold(s)) }) && !bareBy(unfolded, false) {
 		return nil
 	}
 	// The filer may have folded the chunks into a manifest of its own.
@@ -726,6 +738,22 @@ func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 		delete(sentChunks, contentChunkKey(c))
 	}
 	return len(sentChunks) == 0
+}
+
+// visibleChunks digests the chunks a read of chunks takes: the manifests, and
+// the plain chunks newer plain ones do not hide all of. The filer may drop the
+// others.
+func visibleChunks(chunks []*filer_pb.FileChunk) [sha256.Size]byte {
+	manifests, plain := filer.SeparateManifestChunks(chunks)
+	if compacted, _, err := filer.CompactFileChunks(context.Background(), nil, plain); err == nil {
+		plain = compacted
+	}
+	keys := make([]string, 0, len(manifests)+len(plain))
+	for _, c := range slices.Concat(manifests, plain) {
+		keys = append(keys, fmt.Sprintf("%s#%d", contentChunkKey(c), c.ModifiedTsNs))
+	}
+	slices.Sort(keys)
+	return sha256.Sum256([]byte(strings.Join(keys, "\n")))
 }
 
 // storedAttributesBySend reports whether stored holds what storedBySend
