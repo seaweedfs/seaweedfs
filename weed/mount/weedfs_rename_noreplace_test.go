@@ -124,6 +124,30 @@ func TestNoReplaceRenameReplyWithoutCheckedFieldFails(t *testing.T) {
 	}
 }
 
+// The unchecked rename of a directory across parents ran, so the parents'
+// subdirectory counts move with it, as for a checked one.
+func TestNoReplaceRenameReplyWithoutCheckedFieldMovesSubdirCounts(t *testing.T) {
+	wfs, fake, checkpoints, final := newRenameRaceWFS(t)
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
+	fake.uncheckedReply = true
+	fake.mu.Lock()
+	fake.entries["/checkpoints/d"] = &filer_pb.Entry{Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(0o755 | 1<<31), Uid: 123, Gid: 456, Mtime: 1, Crtime: 1, Inode: 33}}
+	fake.mu.Unlock()
+	wfs.inodeToPath.SetSubdirCount("/checkpoints", 1)
+	wfs.inodeToPath.SetSubdirCount("/final", 0)
+	got := wfs.Rename(make(chan struct{}), &fuse.RenameIn{
+		InHeader: fuse.InHeader{NodeId: checkpoints, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}},
+		Newdir:   final,
+		Flags:    RenameNoReplace,
+	}, "d", "d")
+	if got != fuse.EIO {
+		t.Fatalf("RENAME_NOREPLACE with an unchecked reply = %v, want EIO", got)
+	}
+	if from, to := wfs.inodeToPath.GetSubdirCount("/checkpoints"), wfs.inodeToPath.GetSubdirCount("/final"); from != 0 || to != 1 {
+		t.Fatalf("subdirectory counts /checkpoints=%d /final=%d, want 0 and 1", from, to)
+	}
+}
+
 // An unflagged rename asks for no check and needs no capability.
 func TestPlainRenameAsksForNoCheck(t *testing.T) {
 	wfs, fake, dir := newNoReplaceRename(t)
