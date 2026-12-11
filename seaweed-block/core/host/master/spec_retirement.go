@@ -178,8 +178,10 @@ func (h *Host) reconcileDeletedSpecVolumes(ctx context.Context, paced bool, now 
 			skip(id, "head_not_deleting_or_deleted", fmt.Errorf("HEAD state=%q", state))
 			continue
 		}
-		h.noWork.Store(id, state)
-		h.noWorkChanges.Add(1)
+		// A paced re-read of a volume still deleting finds the same proof.
+		if prev, known := h.noWork.Swap(id, state); !known || prev != state {
+			h.noWorkChanges.Add(1)
+		}
 		h.workspaceMu.Lock()
 		retire := h.specDesired != nil && !h.specDesired[id] && state == layout.StateDeleted
 		if retire {
