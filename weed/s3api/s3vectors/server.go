@@ -41,6 +41,7 @@ type Server struct {
 	region           string
 	accountID        string
 	limit            func(http.HandlerFunc, string) http.HandlerFunc
+	limitBucket      func(*http.Request, string, string) (func(), s3err.ErrorCode)
 	requestSlots     *semaphore.Weighted
 	requestBytes     *semaphore.Weighted
 	requestByteLimit int64

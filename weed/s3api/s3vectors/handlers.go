@@ -190,6 +190,11 @@ func catalogErrCode(err error) string {
 }
 
 func catalogErr(w http.ResponseWriter, err error) {
+	var limitErr *limitError
+	if errors.As(err, &limitErr) {
+		writeError(w, limitErr.status, limitErr.code, limitErr.message)
+		return
+	}
 	var apiErr *s3tables.S3TablesError
 	if !errors.As(err, &apiErr) {
 		glog.Errorf("S3 Vectors: catalog: %v", err)
@@ -312,6 +317,8 @@ func (s *Server) handleCreateVectorBucket(w http.ResponseWriter, r *http.Request
 		catalogErr(w, errVectorDenied)
 		return
 	}
+	// The create grant is not scoped to the name, which may already be
+	// another caller's bucket, so only the global limits apply here.
 	var resp map[string]interface{}
 	err := s.internal.Execute(r.Context(), s.filerClient, "CreateTableBucket",
 		&s3tables.CreateTableBucketRequest{
@@ -920,7 +927,7 @@ func (s *Server) checkVectorPolicyDoc(r *http.Request, action, bucket string, re
 		return errVectorDenied
 	}
 	authorizeRequest(r, bucket, "")
-	return nil
+	return limitAuthorized(r, bucket)
 }
 
 // authorizeVector grants the request's own vector operation — not a catalog
@@ -973,6 +980,9 @@ func (s *Server) authorizeVectorPolicy(ctx context.Context, r *http.Request, act
 			Message: fmt.Sprintf("vector bucket %s not found", bucket)}
 	}
 	authorizeRequest(r, bucket, index)
+	if err := limitAuthorized(r, bucket); err != nil {
+		return nil, "", err
+	}
 	return record, policy, nil
 }
 
@@ -1139,7 +1149,7 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	// The create grant is exercised before any write: a denied caller must not
 	// leave even the implicit namespace behind.
-	bucketRecord, err := s.authorizeVectorTags(r.Context(), r, "s3vectors:CreateIndex", arns.bucket, arns.index, setTags(req.Tags))
+	bucketRecord, err := s.authorizeVectorTags(r.Context(), limitAfterLaterCheck(r, len(req.Tags) > 0), "s3vectors:CreateIndex", arns.bucket, arns.index, setTags(req.Tags))
 	if err != nil {
 		catalogErr(w, err)
 		return
@@ -2236,11 +2246,12 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:QueryVectors", arns.bucket, arns.index); err != nil {
+	readsVectors := len(req.QueryTexts) > 0 || len(req.Filter) > 0 || req.ReturnMetadata
+	if _, err := s.authorizeVector(r.Context(), limitAfterLaterCheck(r, readsVectors), "s3vectors:QueryVectors", arns.bucket, arns.index); err != nil {
 		catalogErr(w, err)
 		return
 	}
-	if len(req.QueryTexts) > 0 || len(req.Filter) > 0 || req.ReturnMetadata {
+	if readsVectors {
 		if _, err := s.authorizeVector(r.Context(), r, "s3vectors:GetVectors", arns.bucket, arns.index); err != nil {
 			catalogErr(w, err)
 			return
