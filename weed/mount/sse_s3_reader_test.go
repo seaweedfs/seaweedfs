@@ -14,7 +14,7 @@ import (
 
 func gatewayReader(t *testing.T, bucketPath string, endpoints ...string) *SSES3Reader {
 	t.Helper()
-	reader, err := NewSSES3Reader(context.Background(), bucketPath, nil, nil, nil)
+	reader, err := NewSSES3Reader(context.Background(), bucketPath, "https://gateway.test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +148,58 @@ func TestSSES3GatewayReadAtNullVersion(t *testing.T) {
 				t.Fatalf("versionId requests = %q, want %q", got, tc.wantRequests)
 			}
 		})
+	}
+}
+
+// The reader sends its signed requests only to the gateway the mount was
+// configured with.
+func TestNewSSES3ReaderUsesConfiguredEndpoint(t *testing.T) {
+	for _, endpoint := range []string{"", "s3.internal:8333", "ftp://a:21", "https://user@c:8443", "https://c:8443/?x=1"} {
+		if _, err := NewSSES3Reader(context.Background(), "/buckets/bucket", endpoint); err == nil {
+			t.Errorf("endpoint %q accepted", endpoint)
+		}
+	}
+	reader, err := NewSSES3Reader(context.Background(), "/buckets/bucket", "https://s3.internal:8333")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, endpoint, err := reader.gatewayClient(context.Background(), "")
+	if err != nil || endpoint != "https://s3.internal:8333" || aws.ToString(client.Options().BaseEndpoint) != endpoint {
+		t.Fatalf("gateway = %q, %v; want the configured endpoint", endpoint, err)
+	}
+	if _, _, err := reader.gatewayClient(context.Background(), endpoint); !errors.Is(err, errNoS3Gateway) {
+		t.Fatalf("retry after the configured gateway failed = %v; want no other gateway", err)
+	}
+}
+
+// A reader built by NewSSES3Reader reads through the configured gateway.
+func TestNewSSES3ReaderReadsThroughConfiguredEndpoint(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "local-test-reader")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "local-test-secret")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_REGION", "us-east-1")
+	configured := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/bucket/a" || !strings.HasPrefix(req.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+			t.Errorf("unexpected request for %q", req.URL.Path)
+		}
+		w.Header().Set("ETag", `"fixture"`)
+		w.Header().Set("Content-Range", "bytes 0-2/3")
+		w.Header().Set("Content-Length", "3")
+		w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("abc"))
+	}))
+	defer configured.Close()
+
+	reader, err := NewSSES3Reader(context.Background(), "/buckets/bucket", configured.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 3)
+	for range 5 {
+		if n, err := reader.readAt(context.Background(), "/buckets/bucket/a", `"fixture"`, "", 3, buf, 0); err != nil || string(buf[:n]) != "abc" {
+			t.Fatalf("read = %d, %v, bytes %q", n, err, buf)
+		}
 	}
 }
 

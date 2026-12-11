@@ -39,6 +39,7 @@ type MountOptions struct {
 	nonempty             *bool
 	volumeServerAccess   *string
 	sseS3Read            *bool
+	sseS3ReadEndpoint    *string
 	uidMap               *string
 	gidMap               *string
 	readOnly             *bool
@@ -135,7 +136,8 @@ func init() {
 	mountOptions.umaskString = cmdMount.Flag.String("umask", "022", "octal umask, e.g., 022, 0111")
 	mountOptions.nonempty = cmdMount.Flag.Bool("nonempty", false, "allows the mounting over a non-empty directory")
 	mountOptions.volumeServerAccess = cmdMount.Flag.String("volumeServerAccess", "direct", "access volume servers by [direct|publicUrl|filerProxy]")
-	mountOptions.sseS3Read = cmdMount.Flag.Bool("sseS3Read", false, "read SSE-S3 objects through a registered S3 gateway using the mount user's AWS credentials (single-user, read-only bucket mount); uses plain HTTP when no HTTPS gateway is registered")
+	mountOptions.sseS3Read = cmdMount.Flag.Bool("sseS3Read", false, "read SSE-S3 objects through the S3 gateway set by -sseS3Read.endpoint using the mount user's AWS credentials (single-user, read-only bucket mount)")
+	mountOptions.sseS3ReadEndpoint = cmdMount.Flag.String("sseS3Read.endpoint", "", "URL of the S3 gateway -sseS3Read sends its signed requests to, e.g. https://s3.internal:8333; required with -sseS3Read")
 	mountOptions.uidMap = cmdMount.Flag.String("map.uid", "", "map local uid to uid on filer, comma-separated <local_uid>:<filer_uid>")
 	mountOptions.gidMap = cmdMount.Flag.String("map.gid", "", "map local gid to gid on filer, comma-separated <local_gid>:<filer_gid>")
 	mountOptions.readOnly = cmdMount.Flag.Bool("readOnly", false, "read only")

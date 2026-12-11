@@ -17,21 +17,16 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
-	"google.golang.org/grpc"
 
-	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
-	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
 var (
 	errSSES3Permission = errors.New("S3 gateway denied object read")
-	errNoS3Gateway     = errors.New("no S3 gateway is registered with the masters")
+	errNoS3Gateway     = errors.New("no S3 gateway is configured")
 )
 
 // SSES3Reader makes signed range requests for one mounted bucket. The S3
@@ -47,67 +42,36 @@ type SSES3Reader struct {
 	endpoint   string
 }
 
-// NewSSES3Reader reads through the S3 gateways the filer's masters list for
-// its filer group.
-func NewSSES3Reader(ctx context.Context, bucketPath string, filers []pb.ServerAddress, grpcDialOption grpc.DialOption, filerTokenSource security.FilerTokenSource) (*SSES3Reader, error) {
+// NewSSES3Reader reads through the S3 gateway at endpoint. The endpoint comes
+// from the mount's own configuration, not from cluster registrations, because
+// the mount signs its requests with the user's AWS credentials.
+func NewSSES3Reader(ctx context.Context, bucketPath string, endpoint string) (*SSES3Reader, error) {
+	if !validGatewayEndpoint(endpoint) {
+		return nil, fmt.Errorf("invalid S3 gateway endpoint %q, want an http or https URL", endpoint)
+	}
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithDefaultRegion("us-east-1"))
 	if err != nil {
 		return nil, err
 	}
 	return &SSES3Reader{
 		cfg: cfg,
-		endpoints: func(ctx context.Context) ([]string, error) {
-			return listS3Endpoints(ctx, filers, grpcDialOption, filerTokenSource)
+		endpoints: func(context.Context) ([]string, error) {
+			return []string{endpoint}, nil
 		},
 		root:   bucketPath + "/",
 		bucket: path.Base(bucketPath),
 	}, nil
 }
 
-// listS3Endpoints asks a filer for its masters with the mount's filer token,
-// then the masters for the gateways; the master calls carry no filer token.
-func listS3Endpoints(ctx context.Context, filers []pb.ServerAddress, grpcDialOption grpc.DialOption, filerTokenSource security.FilerTokenSource) ([]string, error) {
-	var masters []string
-	var filerGroup string
-	if err := pb.WithOneOfGrpcFilerClients(false, filers, grpcDialOption, filerTokenSource, func(client filer_pb.SeaweedFilerClient) error {
-		resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
-		if err != nil {
-			return err
-		}
-		masters, filerGroup = resp.Masters, resp.FilerGroup
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	var endpoints []string
-	var err error
-	// Only the leader lists the gateways, so a follower answers with none.
-	for _, master := range masters {
-		err = pb.WithMasterClient(ctx, false, pb.ServerAddress(master), grpcDialOption, false, func(client master_pb.SeaweedClient) error {
-			resp, err := client.ListClusterNodes(ctx, &master_pb.ListClusterNodesRequest{ClientType: cluster.S3Type, FilerGroup: filerGroup})
-			if err != nil {
-				return err
-			}
-			for _, node := range resp.ClusterNodes {
-				if node.S3Endpoint != "" {
-					endpoints = append(endpoints, node.S3Endpoint)
-				}
-			}
-			return nil
-		})
-		if len(endpoints) > 0 {
-			return endpoints, nil
-		}
-	}
-	if err != nil {
-		return nil, err
-	}
-	return nil, errNoS3Gateway
+func validGatewayEndpoint(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && u.Fragment == ""
 }
 
-// gatewayClient picks one of the registered gateways other than failed, using
-// HTTPS whenever an HTTPS gateway is registered, and keeps it until a request
-// cannot reach it.
+// gatewayClient returns a client for the configured gateway, unless it is the
+// one that just failed, and keeps it until a request cannot reach it. The mount
+// configures a single endpoint; the HTTPS preference and random pick only apply
+// when r.endpoints returns several, as the tests do.
 func (r *SSES3Reader) gatewayClient(ctx context.Context, failed string) (*s3.Client, string, error) {
 	r.clientLock.Lock()
 	defer r.clientLock.Unlock()
@@ -118,10 +82,7 @@ func (r *SSES3Reader) gatewayClient(ctx context.Context, failed string) (*s3.Cli
 	if err != nil {
 		return nil, "", err
 	}
-	endpoints = slices.DeleteFunc(endpoints, func(endpoint string) bool {
-		u, err := url.Parse(endpoint)
-		return err != nil || u.Scheme != "https" && u.Scheme != "http" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != ""
-	})
+	endpoints = slices.DeleteFunc(endpoints, func(endpoint string) bool { return !validGatewayEndpoint(endpoint) })
 	isHTTPS := func(endpoint string) bool {
 		u, err := url.Parse(endpoint)
 		return err == nil && u.Scheme == "https"
@@ -135,7 +96,7 @@ func (r *SSES3Reader) gatewayClient(ctx context.Context, failed string) (*s3.Cli
 	}
 	endpoint := endpoints[rand.IntN(len(endpoints))]
 	if !isHTTPS(endpoint) {
-		glog.Warningf("-sseS3Read: no HTTPS S3 gateway is registered, reading %s over plain HTTP", endpoint)
+		glog.Warningf("-sseS3Read: reading %s over plain HTTP", endpoint)
 	}
 	r.client = s3.NewFromConfig(r.cfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(endpoint)
@@ -145,8 +106,9 @@ func (r *SSES3Reader) gatewayClient(ctx context.Context, failed string) (*s3.Cli
 	return r.client, endpoint, nil
 }
 
-// getObject retries once on another gateway when the current one cannot be
-// reached.
+// getObject drops the client when the gateway cannot be reached. With the
+// single configured endpoint there is no other gateway to retry on, so the
+// error is returned and the next read reconnects to the same endpoint.
 func (r *SSES3Reader) getObject(ctx context.Context, req *s3.GetObjectInput) (*s3.GetObjectOutput, error) {
 	client, endpoint, err := r.gatewayClient(ctx, "")
 	if err != nil {

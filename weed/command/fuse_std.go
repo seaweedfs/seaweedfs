@@ -237,6 +237,8 @@ func runFuse(cmd *Command, args []string) bool {
 			} else {
 				panic(fmt.Errorf("sseS3Read: %s", err))
 			}
+		case "sseS3Read.endpoint":
+			mountOptions.sseS3ReadEndpoint = &parameter.value
 		case "map.uid":
 			mountOptions.uidMap = &parameter.value
 		case "map.gid":
