@@ -41,9 +41,8 @@ type appendFiler struct {
 	capabilities    []string
 	uncheckedReply  bool
 	lastAppend      *filer_pb.AppendToEntryRequest
-	// replaceAfterAppend replaces the file with another, of another inode,
-	// right after the next append is placed: a delete and create by a peer.
-	replaceAfterAppend *filer_pb.Entry
+	// replaceAfterAppend: another file takes the name once an append is stored
+	replaceAfterAppend bool
 }
 
 func (s *appendFiler) entry() *filer_pb.Entry {
@@ -68,7 +67,7 @@ func (s *appendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.Lo
 	}
 	if s.hangLookups.Load() {
 		<-ctx.Done()
-		return nil, status.FromContextError(ctx.Err()).Err()
+		return nil, ctx.Err()
 	}
 	entry := s.entry()
 	if entry == nil {
@@ -111,8 +110,10 @@ func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 	if len(req.Chunks) > 0 {
 		s.stored.Attributes.Mtime = time.Now().Unix() // as the filer does
 	}
-	if s.replaceAfterAppend != nil {
-		s.stored, s.replaceAfterAppend = s.replaceAfterAppend, nil
+	if s.replaceAfterAppend {
+		s.stored = appendBaseEntry()
+		s.stored.Attributes.Inode = appendFileInode + 1
+		s.stored.Chunks[0].FileId = "6,01637037d6"
 	}
 	s.mu.Unlock()
 	if s.dropAppendReply {
@@ -581,40 +582,6 @@ func TestAppendFlushDropsKernelPages(t *testing.T) {
 	}
 }
 
-// Under -dlm an O_APPEND open takes no handle lock: AppendToEntry takes one of
-// the same name at the filer, which the handle's own lock would hold until the
-// close that waits for it. Nothing serves locks here, so an open that asked
-// for one would fail; the open succeeds and the close returns.
-func TestAppendOpenUnderDlmTakesNoHandleLock(t *testing.T) {
-	wfs, _, fake := newAppendFlush(t, true)
-	wfs.option.DefaultPermissions = true
-	wfs.lockClient = cluster.NewLockClient(nil, "127.0.0.1:1")
-
-	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), false, false, 0, false)
-	fake.mu.Lock()
-	fake.stored.Name = "other"
-	fake.mu.Unlock()
-	done := make(chan struct{})
-	var fh *FileHandle
-	var st fuse.Status
-	go func() {
-		defer close(done)
-		fh, _, st = wfs.AcquireHandle(context.Background(), inode, syscall.O_WRONLY|syscall.O_APPEND, 0, 0)
-	}()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("O_APPEND open under -dlm did not return")
-	}
-	if st != fuse.OK {
-		t.Fatalf("open = %v, want OK", st)
-	}
-	defer wfs.ReleaseHandle(fh.fh)
-	if fh.dlmLock != nil {
-		t.Fatal("O_APPEND open took the handle lock")
-	}
-}
-
 type grantingLockFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 }
@@ -623,29 +590,33 @@ func (grantingLockFiler) DistributedLock(ctx context.Context, req *filer_pb.Lock
 	return &filer_pb.LockResponse{RenewToken: "token", LockOwner: req.Owner}, nil
 }
 
-// Against a filer that does not check the append conditions the flush of an
-// O_APPEND handle is the ordinary one, so under -dlm the open still takes the
-// handle lock that orders it after the other mounts' writers.
-func TestAppendOpenUnderDlmWithoutConditionsTakesHandleLock(t *testing.T) {
-	wfs, _, fake := newAppendFlush(t, true)
+// Under -dlm an O_APPEND open takes the handle lock like any write open, even
+// against a filer that checks the append conditions: a truncate, a fallocate,
+// a copy_file_range or inline content turns its flush into the ordinary one,
+// which only the lock orders after the other mounts' writers. With the lock
+// held the flush is the ordinary one.
+func TestAppendOpenUnderDlmTakesHandleLock(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
 	wfs.option.DefaultPermissions = true
-	fake.capabilities = nil
 	filers := wfs.option.FilerAddresses
 	startFakeFiler(t, wfs, grantingLockFiler{})
 	wfs.lockClient = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0])
 	wfs.option.FilerAddresses = filers
 
-	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), false, false, 0, false)
-	fake.mu.Lock()
-	fake.stored.Name = "other"
-	fake.mu.Unlock()
-	fh, _, st := wfs.AcquireHandle(context.Background(), inode, syscall.O_WRONLY|syscall.O_APPEND, 0, 0)
+	opened, openFh, st := wfs.AcquireHandle(context.Background(), fh.inode, syscall.O_WRONLY|syscall.O_APPEND, 0, 0)
 	if st != fuse.OK {
 		t.Fatalf("open = %v, want OK", st)
 	}
-	defer wfs.ReleaseHandle(fh.fh)
+	defer wfs.ReleaseHandle(openFh)
+	if opened != fh {
+		t.Fatal("the open did not attach to the file's handle")
+	}
 	if fh.dlmLock == nil {
-		t.Fatal("O_APPEND open against a filer without the append conditions took no handle lock")
+		t.Fatal("O_APPEND open under -dlm took no handle lock")
+	}
+	flushAppendHandle(wfs, fh)
+	if n := fake.appends.Load(); n != 0 {
+		t.Fatalf("the flush under the handle lock sent %d appends, want the ordinary flush", n)
 	}
 }
 
@@ -770,4 +741,57 @@ func TestAppendToRemoteOnlyFileTakesOrdinaryFlush(t *testing.T) {
 	if got := fake.creates.Load(); got == 0 {
 		t.Fatal("no CreateEntry: the ordinary flush did not run")
 	}
+}
+
+// Another file takes the name between the append and the read after it: the
+// handle does not take it for its own, and its next record does not go into
+// the replacement.
+func TestAppendDoesNotAdoptReplacementFile(t *testing.T) {
+	shortFilerRetry(t)
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.replaceAfterAppend = true
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO", got)
+	}
+	fake.replaceAfterAppend = false
+	if inode := fh.GetEntry().GetEntry().GetAttributes().GetInode(); inode != appendFileInode {
+		t.Fatalf("handle inode = %d, want %d: the replacement was adopted", inode, appendFileInode)
+	}
+	if _, err := fh.dirtyPages.AddPage(int64(len(firstRecord)), laterRecord, true, time.Now().UnixNano()); err != nil {
+		t.Fatalf("AddPage: %v", err)
+	}
+	fh.dirtyMetadata, fh.dirtyContent = true, true
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("flush with another file at the name = %v, want EIO", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	}
+	if chunks := fake.entry().GetChunks(); len(chunks) != 1 {
+		t.Fatalf("the replacement's chunks = %v, want its own only", chunks)
+	}
+}
+
+// The read after the append is charged to the flush's budget: a filer that
+// does not answer it holds the handle's lock no longer than the budget, and
+// the handle is left to settle on the next flush.
+func TestAppendReadbackStopsAtFlushBudget(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.hangLookups.Store(true)
+	start := time.Now()
+	got := wfs.doFlush(context.Background(), fh, 0, 0, false, time.Second)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("flush took %v with a one-second budget", elapsed)
+	}
+	if got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO", got)
+	}
+	if !fh.appendUnsettled {
+		t.Fatal("the handle was not left to settle")
+	}
+	fake.hangLookups.Store(false)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("flush after the filer answered = %v, want OK", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake)
 }

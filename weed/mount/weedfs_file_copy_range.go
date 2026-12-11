@@ -200,11 +200,10 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 			fhOut.pageWrites.Add(1)
 			totalCopied += buffered
 			fhOut.dirtyContent = true
-			fhOut.entry.ClearContentDigest()
 			// Copied bytes land where they were copied, not at the stored
-			// end: marked with the first bytes buffered, as a copy that
-			// stops partway keeps them.
+			// end, whichever exit the copy takes.
 			fhOut.nonAppendWrite = true
+			fhOut.entry.ClearContentDigest()
 		}
 		if err != nil {
 			glog.Errorf("AddPage error: %v", err)

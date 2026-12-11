@@ -185,28 +185,25 @@ func (wfs *WFS) appendFlushBase(fh *FileHandle) (*filer_pb.Entry, bool) {
 func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, name string, commit *commitBudget, publication *contentPublication) (handled bool, err error) {
 	path := util.NewFullPath(dir, name)
 	if fh.appendUnsettled {
-		// Attribute changes kept across the unknown outcome go out through
-		// the ordinary flush, over the entry the settle adopted.
-		publish, err := wfs.settleAppend(ctx, fh, path)
-		return !publish, err
+		return wfs.settleAppend(ctx, fh, path, commit)
 	}
 	base, ok := wfs.appendFlushBase(fh)
 	if !ok {
 		return false, nil
 	}
-	capCtx, endCap := commit.begin(ctx)
-	capable, capErr := wfs.filerHasCapability(capCtx, filer_pb.CapabilityAppendConditions)
-	endCap()
+	capCtx, end := commit.begin(ctx)
+	hasConditions, capErr := wfs.filerHasCapability(capCtx, filer_pb.CapabilityAppendConditions)
+	end()
 	if status.Code(capErr) == codes.Unimplemented {
 		// A filer without the call has no capabilities to advertise.
-		capable, capErr = false, nil
+		hasConditions, capErr = false, nil
 	}
 	if capErr != nil {
 		// Whether the filer checks the conditions is not known: neither path
 		// is safe, so the flush fails with the handle keeping its bytes.
 		return true, &appendRefusedError{err: fmt.Errorf("read the filer's capabilities: %w", capErr)}
 	}
-	if !capable {
+	if !hasConditions {
 		// A filer that does not check must_exist would create a deleted file
 		// again: flush as before.
 		return false, nil
@@ -280,45 +277,33 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	if err != nil {
 		glog.Errorf("append %s fh %d through the filer, outcome unknown: %v", path, fh.fh, err)
 	}
-	// The record may be placed: the read gets its own time, not what the
-	// budget has left.
-	readCtx, endRead := context.WithTimeout(ctx, appendReadbackWait)
-	stored, version, lookupErr := wfs.lookupFilerEntry(readCtx, path)
-	endRead()
+	lookupCtx, end := commit.begin(ctx)
+	stored, version, lookupErr := wfs.lookupAppendedEntry(lookupCtx, path, base)
+	end()
 	if lookupErr != nil {
 		// The handle's chunks past its base are not known to be the file's:
 		// they leave its entry, and every flush reads the stored entry first
 		// until one is adopted. The handle stays dirty so that the next flush,
-		// with or without writes since, gets there; attribute changes stay
-		// pending for that settle, which publishes them over the entry it
-		// adopts.
-		backToBase(fh, base)
+		// with or without writes since, gets there.
+		fh.UpdateEntry(func(e *filer_pb.Entry) {
+			e.Chunks = proto.Clone(base).(*filer_pb.Entry).Chunks
+			e.Attributes.FileSize = base.GetAttributes().GetFileSize()
+		})
 		fh.appendUnsettled = true
 		fh.dirtyMetadata = true
-		keepPendingAttrs(fh, pending)
+		fh.pendingAttrs = pending
+		fh.chunkViewStale.Store(true)
 		if err == nil {
 			err = lookupErr
 		}
 		return true, &appendOutcomeError{err: err}
-	}
-	if replacedSince(base, stored) {
-		// Another file is at the name now. The handle keeps the identity of
-		// the file it opened, so its next append is refused by
-		// expected_inode, and reports the append's own result: a placed
-		// record reported as failed would be sent again.
-		backToBase(fh, base)
-		keepPendingAttrs(fh, pending)
-		if err != nil {
-			return true, &appendOutcomeError{err: err}
-		}
-		return true, nil
 	}
 	wfs.adoptAppendedEntry(fh, path, stored, version)
 	if pending != 0 {
 		// Attribute changes made since the base go out after the record:
 		// the ordinary flush publishes them over the adopted entry, with no
 		// chunk of its own to place.
-		reapplyPendingAttrs(fh, entry, base, pending)
+		reapplyPendingAttrs(fh, base, entry, pending)
 		if err == nil {
 			return false, nil
 		}
@@ -329,49 +314,16 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	return true, nil
 }
 
-// appendReadbackWait bounds the read of the stored entry after an append: the
-// record may be placed, so the read gets its own time, not what the flush's
-// budget has left, and a read that does not answer in it leaves the outcome
-// unknown.
-var appendReadbackWait = 10 * time.Second
-
 // pendingXattr marks, in FileHandle.pendingAttrs, an extended attribute
 // changed while the handle was dirty.
 const pendingXattr uint32 = 1 << 31
 
-// backToBase drops from fh's entry the chunks past base, which are not known
-// to be the file's, and the size they gave it.
-func backToBase(fh *FileHandle, base *filer_pb.Entry) {
-	fh.UpdateEntry(func(e *filer_pb.Entry) {
-		e.Chunks = proto.Clone(base).(*filer_pb.Entry).Chunks
-		e.Attributes.FileSize = base.GetAttributes().GetFileSize()
-	})
-	fh.chunkViewStale.Store(true)
-}
-
-// keepPendingAttrs leaves the attribute changes pending names, still in the
-// handle's entry, dirty after the append dropped its bytes.
-func keepPendingAttrs(fh *FileHandle, pending uint32) {
-	if pending != 0 {
-		fh.pendingAttrs = pending
-		fh.dirtyMetadata = true
-	}
-}
-
-// replacedSince says whether stored is another file than base, the file the
-// handle opened: a delete and create at the name gives it another inode. An
-// entry without an inode is not compared.
-func replacedSince(base, stored *filer_pb.Entry) bool {
-	inode := base.GetAttributes().GetInode()
-	return inode != 0 && stored.GetAttributes().GetInode() != inode
-}
-
 // reapplyPendingAttrs puts the attribute changes pending names back from
 // wanted, the handle's entry before the append, onto the adopted entry, and
-// leaves the handle dirty for the ordinary flush that publishes them. Of the
-// extended attributes only the keys the handle changed from base go back:
-// the rest are as the adopted entry has them, with a peer's changes.
-func reapplyPendingAttrs(fh *FileHandle, wanted, base *filer_pb.Entry, pending uint32) {
+// leaves the handle dirty for the ordinary flush that publishes them. Only the
+// extended attributes wanted changed over base are put back, so a peer's
+// changes to the others stay.
+func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending uint32) {
 	w := wanted.GetAttributes()
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		if pending&fuse.FATTR_MODE != 0 {
@@ -387,68 +339,64 @@ func reapplyPendingAttrs(fh *FileHandle, wanted, base *filer_pb.Entry, pending u
 			e.Attributes.Mtime, e.Attributes.MtimeNs = w.GetMtime(), w.GetMtimeNs()
 		}
 		if pending&pendingXattr != 0 {
-			e.Extended = changedXattrs(e.GetExtended(), base.GetExtended(), wanted.GetExtended())
+			for k, v := range wanted.GetExtended() {
+				if old, found := base.GetExtended()[k]; !found || !bytes.Equal(old, v) {
+					if e.Extended == nil {
+						e.Extended = make(map[string][]byte)
+					}
+					e.Extended[k] = bytes.Clone(v)
+				}
+			}
+			for k := range base.GetExtended() {
+				if _, found := wanted.GetExtended()[k]; !found {
+					delete(e.Extended, k)
+				}
+			}
 		}
 	})
 	fh.pendingAttrs = pending
 	fh.dirtyMetadata = true
 }
 
-// changedXattrs is stored with the keys wanted changed from base applied:
-// set where wanted adds or changes one, removed where wanted dropped one.
-func changedXattrs(stored, base, wanted map[string][]byte) map[string][]byte {
-	out := make(map[string][]byte, len(stored)+len(wanted))
-	for k, v := range stored {
-		out[k] = v
-	}
-	for k, v := range wanted {
-		if old, ok := base[k]; !ok || !bytes.Equal(old, v) {
-			out[k] = bytes.Clone(v)
-		}
-	}
-	for k := range base {
-		if _, ok := wanted[k]; !ok {
-			delete(out, k)
-		}
-	}
-	return out
-}
-
 // settleAppend reads the stored entry for a handle whose last append's outcome
-// is unknown and adopts it. Bytes written since, and a size set since (a
-// truncate, a growing fallocate, a copy), are given up with an error: they
-// were made over an entry the handle no longer knows, and no flush of this
-// handle stores a chunk below the stored end. Attribute changes alone are
-// kept: publish says the ordinary flush publishes them over the adopted
-// entry.
-func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.FullPath) (publish bool, err error) {
-	stored, version, err := wfs.lookupFilerEntry(ctx, path)
-	if err != nil {
-		return false, &appendOutcomeError{err: err}
-	}
+// is unknown and adopts it. Bytes written or a size set since are given up
+// with an error: they were placed at the kernel's offset over an entry the
+// handle no longer knows, and no flush of this handle stores a chunk below the
+// stored end. Attribute changes are put back over the adopted entry; handled
+// is false when the ordinary flush is to publish them now.
+func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.FullPath, commit *commitBudget) (handled bool, err error) {
 	base := fh.baseEntry.Load()
-	wrote := fh.dirtyContent || fh.nonAppendWrite
-	pending := fh.pendingAttrs
+	lookupCtx, end := commit.begin(ctx)
+	stored, version, err := wfs.lookupAppendedEntry(lookupCtx, path, base)
+	end()
+	if err != nil {
+		return true, &appendOutcomeError{err: err}
+	}
 	var wanted *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { wanted = proto.Clone(e).(*filer_pb.Entry) })
+	pending := fh.pendingAttrs
+	wrote := fh.dirtyContent || fh.nonAppendWrite
 	fh.ResetDirtyPages()
 	wfs.dropKernelFileCache(fh.inode)
-	if replacedSince(base, stored) {
-		// The file the handle opened is gone: it keeps that identity, and its
-		// next append is refused.
-		backToBase(fh, base)
-		fh.appendUnsettled = false
-		return false, &appendOutcomeError{err: errors.New("the file was replaced after an append of unknown outcome")}
-	}
 	wfs.adoptAppendedEntry(fh, path, stored, version)
-	if wrote {
-		return false, &appendOutcomeError{err: errors.New("changes made after an append of unknown outcome are given up")}
-	}
 	if pending != 0 {
-		reapplyPendingAttrs(fh, wanted, base, pending)
-		return true, nil
+		reapplyPendingAttrs(fh, base, wanted, pending)
 	}
-	return false, nil
+	if wrote {
+		return true, &appendOutcomeError{err: errors.New("bytes written after an append of unknown outcome are given up")}
+	}
+	return pending == 0, nil
+}
+
+// lookupAppendedEntry reads the entry at path after an append to base's file.
+// Another file at the name is not read: adopting it would point the handle's
+// next append at the replacement.
+func (wfs *WFS) lookupAppendedEntry(ctx context.Context, path util.FullPath, base *filer_pb.Entry) (*filer_pb.Entry, entryVersion, error) {
+	stored, version, err := wfs.lookupFilerEntry(ctx, path)
+	if err == nil && replacedByAnotherFile(stored, base) {
+		err = fmt.Errorf("%s is no longer the file appended to", path)
+	}
+	return stored, version, err
 }
 
 // adoptAppendedEntry installs the entry the filer holds after an append as
