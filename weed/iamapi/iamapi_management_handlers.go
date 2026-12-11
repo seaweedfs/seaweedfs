@@ -219,6 +219,27 @@ func (iama *IamApiServer) ListAccessKeys(s3cfg *iam_pb.S3ApiConfiguration, value
 	return resp
 }
 
+// GetAccessKeyLastUsed reports which user owns an access key. Key usage is not tracked,
+// so the last-use record always reads as never used.
+func (iama *IamApiServer) GetAccessKeyLastUsed(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *GetAccessKeyLastUsedResponse, err *IamError) {
+	resp = &GetAccessKeyLastUsedResponse{}
+	accessKeyId := values.Get("AccessKeyId")
+	if accessKeyId == "" {
+		return resp, &IamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("AccessKeyId is required")}
+	}
+	for _, ident := range s3cfg.Identities {
+		for _, cred := range ident.Credentials {
+			if cred.AccessKey == accessKeyId {
+				userName := ident.Name
+				resp.GetAccessKeyLastUsedResult.UserName = &userName
+				resp.GetAccessKeyLastUsedResult.AccessKeyLastUsed = iamlib.NewAccessKeyNeverUsed()
+				return resp, nil
+			}
+		}
+	}
+	return resp, &IamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the access key with id %s cannot be found", accessKeyId)}
+}
+
 func (iama *IamApiServer) CreateUser(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (resp *CreateUserResponse) {
 	resp = &CreateUserResponse{}
 	userName := values.Get("UserName")
@@ -1421,6 +1442,14 @@ func (iama *IamApiServer) DoActions(w http.ResponseWriter, r *http.Request) {
 	case "ListAccessKeys":
 		iama.handleImplicitUsername(r, values)
 		response = iama.ListAccessKeys(s3cfg, values)
+		changed = false
+	case "GetAccessKeyLastUsed":
+		var err *IamError
+		response, err = iama.GetAccessKeyLastUsed(s3cfg, values)
+		if err != nil {
+			writeIamErrorResponse(w, r, reqID, err)
+			return
+		}
 		changed = false
 	case "CreateUser":
 		response = iama.CreateUser(s3cfg, values)

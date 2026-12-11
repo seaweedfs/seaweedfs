@@ -334,6 +334,16 @@ type UpdateAccessKeyResponse struct {
 	CommonResponse
 }
 
+// GetAccessKeyLastUsedResponse is the response for GetAccessKeyLastUsed action.
+type GetAccessKeyLastUsedResponse struct {
+	XMLName                    xml.Name `xml:"https://iam.amazonaws.com/doc/2010-05-08/ GetAccessKeyLastUsedResponse"`
+	GetAccessKeyLastUsedResult struct {
+		AccessKeyLastUsed iam.AccessKeyLastUsed `xml:"AccessKeyLastUsed"`
+		UserName          *string               `xml:"UserName"`
+	} `xml:"GetAccessKeyLastUsedResult"`
+	CommonResponse
+}
+
 // ServiceAccountInfo contains service account details for API responses.
 type ServiceAccountInfo struct {
 	ServiceAccountId string  `xml:"ServiceAccountId"`

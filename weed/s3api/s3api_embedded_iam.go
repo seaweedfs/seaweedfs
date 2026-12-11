@@ -219,6 +219,7 @@ const (
 type (
 	iamListUsersResponse                = iamlib.ListUsersResponse
 	iamListAccessKeysResponse           = iamlib.ListAccessKeysResponse
+	iamGetAccessKeyLastUsedResponse     = iamlib.GetAccessKeyLastUsedResponse
 	iamDeleteAccessKeyResponse          = iamlib.DeleteAccessKeyResponse
 	iamCreatePolicyResponse             = iamlib.CreatePolicyResponse
 	iamDeletePolicyResponse             = iamlib.DeletePolicyResponse
@@ -458,6 +459,27 @@ func (e *EmbeddedIamApi) ListAccessKeys(s3cfg *iam_pb.S3ApiConfiguration, values
 		}
 	}
 	return resp
+}
+
+// GetAccessKeyLastUsed reports which user owns an access key. Key usage is not tracked,
+// so the last-use record always reads as never used.
+func (e *EmbeddedIamApi) GetAccessKeyLastUsed(s3cfg *iam_pb.S3ApiConfiguration, values url.Values) (*iamGetAccessKeyLastUsedResponse, *iamError) {
+	resp := &iamGetAccessKeyLastUsedResponse{}
+	accessKeyId := values.Get("AccessKeyId")
+	if accessKeyId == "" {
+		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("AccessKeyId is required")}
+	}
+	for _, ident := range s3cfg.Identities {
+		for _, cred := range ident.Credentials {
+			if cred.AccessKey == accessKeyId {
+				userName := ident.Name
+				resp.GetAccessKeyLastUsedResult.UserName = &userName
+				resp.GetAccessKeyLastUsedResult.AccessKeyLastUsed = iamlib.NewAccessKeyNeverUsed()
+				return resp, nil
+			}
+		}
+	}
+	return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the access key with id %s cannot be found", accessKeyId)}
 }
 
 // CreateUser creates a new IAM user.
@@ -2796,7 +2818,7 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 	action := values.Get("Action")
 	if e.readOnly {
 		switch action {
-		case "ListUsers", "ListAccessKeys", "GetUser", "GetUserPolicy", "ListUserPolicies", "ListAttachedUserPolicies", "ListPolicies", "GetPolicy", "ListPolicyVersions", "GetPolicyVersion", "ListServiceAccounts", "GetServiceAccount",
+		case "ListUsers", "ListAccessKeys", "GetAccessKeyLastUsed", "GetUser", "GetUserPolicy", "ListUserPolicies", "ListAttachedUserPolicies", "ListPolicies", "GetPolicy", "ListPolicyVersions", "GetPolicyVersion", "ListServiceAccounts", "GetServiceAccount",
 			"GetGroup", "ListGroups", "ListAttachedGroupPolicies", "GetGroupPolicy", "ListGroupPolicies", "ListGroupsForUser",
 			"ListUserTags",
 			actionListOpenIDConnectProviders, actionGetOpenIDConnectProvider,
@@ -2842,6 +2864,13 @@ func (e *EmbeddedIamApi) ExecuteAction(ctx context.Context, values url.Values, s
 		// Note: handleImplicitUsername requires request context which we don't have here for gRPC
 		// gRPC callers must provide UserName explicitly
 		response = e.ListAccessKeys(s3cfg, values)
+		changed = false
+	case "GetAccessKeyLastUsed":
+		var iamErr *iamError
+		response, iamErr = e.GetAccessKeyLastUsed(s3cfg, values)
+		if iamErr != nil {
+			return nil, iamErr
+		}
 		changed = false
 	case "CreateUser":
 		var iamErr *iamError

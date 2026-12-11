@@ -106,6 +106,39 @@ func TestListAccessKeys(t *testing.T) {
 	assert.Equal(t, http.StatusOK, response.Code)
 }
 
+func TestGetAccessKeyLastUsed(t *testing.T) {
+	srv := newIsolatedIamServer()
+	srv.s3ApiConfig.(*isolatedIamConfig).identities = []*iam_pb.Identity{
+		{Name: "Alice", Credentials: []*iam_pb.Credential{{AccessKey: "AKIAALICE0000000001", SecretKey: "secret1"}}},
+		{Name: "Bob", Credentials: []*iam_pb.Credential{{AccessKey: "AKIABOB000000000001", SecretKey: "secret2"}}},
+	}
+
+	req, _ := iam.New(session.New()).GetAccessKeyLastUsedRequest(&iam.GetAccessKeyLastUsedInput{AccessKeyId: aws.String("AKIABOB000000000001")})
+	_ = req.Build()
+	out := GetAccessKeyLastUsedResponse{}
+	response, err := executeRequestWith(srv, req.HTTPRequest, &out)
+	assert.NoError(t, err)
+	assert.Equal(t, http.StatusOK, response.Code)
+	assert.Equal(t, "Bob", aws.StringValue(out.GetAccessKeyLastUsedResult.UserName))
+	assert.Nil(t, out.GetAccessKeyLastUsedResult.AccessKeyLastUsed.LastUsedDate)
+	assert.Equal(t, "N/A", aws.StringValue(out.GetAccessKeyLastUsedResult.AccessKeyLastUsed.ServiceName))
+	assert.Equal(t, "N/A", aws.StringValue(out.GetAccessKeyLastUsedResult.AccessKeyLastUsed.Region))
+}
+
+func TestGetAccessKeyLastUsedUnknownKey(t *testing.T) {
+	srv := newIsolatedIamServer()
+	srv.s3ApiConfig.(*isolatedIamConfig).identities = []*iam_pb.Identity{
+		{Name: "Alice", Credentials: []*iam_pb.Credential{{AccessKey: "AKIAALICE0000000001", SecretKey: "secret1"}}},
+	}
+
+	req, _ := iam.New(session.New()).GetAccessKeyLastUsedRequest(&iam.GetAccessKeyLastUsedInput{AccessKeyId: aws.String("AKIANOBODY000000001")})
+	_ = req.Build()
+	response, _ := executeRequestWith(srv, req.HTTPRequest, nil)
+	assert.Equal(t, http.StatusNotFound, response.Code)
+	code, _ := extractErrorCodeAndMessage(response)
+	assert.Equal(t, iam.ErrCodeNoSuchEntityException, code)
+}
+
 func TestUpdateAccessKey(t *testing.T) {
 	svc := iam.New(session.New())
 

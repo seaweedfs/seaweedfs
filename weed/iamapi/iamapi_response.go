@@ -12,6 +12,7 @@ type (
 	CommonResponse                   = iamlib.CommonResponse
 	ListUsersResponse                = iamlib.ListUsersResponse
 	ListAccessKeysResponse           = iamlib.ListAccessKeysResponse
+	GetAccessKeyLastUsedResponse     = iamlib.GetAccessKeyLastUsedResponse
 	DeleteAccessKeyResponse          = iamlib.DeleteAccessKeyResponse
 	CreatePolicyResponse             = iamlib.CreatePolicyResponse
 	CreateUserResponse               = iamlib.CreateUserResponse

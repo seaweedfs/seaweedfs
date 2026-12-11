@@ -321,6 +321,77 @@ func TestEmbeddedIamListAccessKeys(t *testing.T) {
 	assert.Equal(t, http.StatusOK, response.Code)
 }
 
+func newGetAccessKeyLastUsedRequest(accessKeyId string) *http.Request {
+	req, _ := iam.New(session.New()).GetAccessKeyLastUsedRequest(&iam.GetAccessKeyLastUsedInput{AccessKeyId: aws.String(accessKeyId)})
+	_ = req.Build()
+	return req.HTTPRequest
+}
+
+// TestEmbeddedIamGetAccessKeyLastUsed covers clients that find which user owns an access key.
+func TestEmbeddedIamGetAccessKeyLastUsed(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	api.mockConfig = &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{
+			{Name: "Alice", Credentials: []*iam_pb.Credential{{AccessKey: "AKIAALICE0000000001", SecretKey: "secret1"}}},
+			{Name: "Bob", Credentials: []*iam_pb.Credential{
+				{AccessKey: "AKIABOB000000000001", SecretKey: "secret2"},
+				{AccessKey: "AKIABOB000000000002", SecretKey: "secret3"},
+			}},
+		},
+	}
+
+	out := iamGetAccessKeyLastUsedResponse{}
+	response, err := executeEmbeddedIamRequest(api, newGetAccessKeyLastUsedRequest("AKIABOB000000000002"), &out)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, response.Code)
+	assert.Equal(t, "Bob", aws.StringValue(out.GetAccessKeyLastUsedResult.UserName))
+
+	// Usage is not tracked, so the key reads as never used, the way AWS reports such a key.
+	lastUsed := out.GetAccessKeyLastUsedResult.AccessKeyLastUsed
+	assert.Nil(t, lastUsed.LastUsedDate)
+	assert.Equal(t, "N/A", aws.StringValue(lastUsed.ServiceName))
+	assert.Equal(t, "N/A", aws.StringValue(lastUsed.Region))
+	assert.Equal(t, response.Header().Get(request_id.AmzRequestIDHeader), out.ResponseMetadata.RequestId)
+}
+
+func TestEmbeddedIamGetAccessKeyLastUsedUnknownKey(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	api.mockConfig = &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{
+			{Name: "Alice", Credentials: []*iam_pb.Credential{{AccessKey: "AKIAALICE0000000001", SecretKey: "secret1"}}},
+		},
+	}
+
+	response, _ := executeEmbeddedIamRequest(api, newGetAccessKeyLastUsedRequest("AKIANOBODY000000001"), nil)
+	assert.Equal(t, http.StatusNotFound, response.Code)
+	code, _ := extractEmbeddedIamErrorCodeAndMessage(response)
+	assert.Equal(t, iam.ErrCodeNoSuchEntityException, code)
+}
+
+func TestEmbeddedIamGetAccessKeyLastUsedRequiresAccessKeyId(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+
+	_, iamErr := api.ExecuteAction(context.Background(), url.Values{"Action": {"GetAccessKeyLastUsed"}}, false, "")
+	require.NotNil(t, iamErr)
+	assert.Equal(t, iam.ErrCodeInvalidInputException, iamErr.Code)
+}
+
+func TestEmbeddedIamGetAccessKeyLastUsedReadOnly(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	api.readOnly = true
+	api.mockConfig = &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{
+			{Name: "Alice", Credentials: []*iam_pb.Credential{{AccessKey: "AKIAALICE0000000001", SecretKey: "secret1"}}},
+		},
+	}
+
+	out := iamGetAccessKeyLastUsedResponse{}
+	response, err := executeEmbeddedIamRequest(api, newGetAccessKeyLastUsedRequest("AKIAALICE0000000001"), &out)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, response.Code)
+	assert.Equal(t, "Alice", aws.StringValue(out.GetAccessKeyLastUsedResult.UserName))
+}
+
 // TestEmbeddedIamGetUser tests getting a user via the embedded IAM API
 func TestEmbeddedIamGetUser(t *testing.T) {
 	api := NewEmbeddedIamApiForTest()
