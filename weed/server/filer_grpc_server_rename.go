@@ -12,6 +12,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // acquireRenamePathLocks holds both paths across commit and notification so a
@@ -156,6 +158,11 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 
 	defer fs.acquireRenamePathLocks("StreamRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))()
 	fs.filer.FetchMissingRemoteParents(ctx, newParent.Child(req.NewName))
+	if req.FailIfTargetExists {
+		// Set here, after the forward above: a rename the owner makes is
+		// marked by the owner, which may not check.
+		stream = checkedRenameStream{stream}
+	}
 
 	afterCommitCtx := context.Background()
 	if scopeKeepOnly(ctx) {
@@ -170,6 +177,17 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
 			return false, fmt.Errorf("%s/%s not found: %v", req.OldDirectory, req.OldName, err)
+		}
+		if req.FailIfTargetExists {
+			// Under the rename's path locks and inside its transaction, so no
+			// create of the target on this filer lands between the check and
+			// the move.
+			target := newParent.Child(req.NewName)
+			if _, err := fs.filer.FindEntry(ctx, target); err == nil {
+				return false, status.Errorf(codes.AlreadyExists, "%s: %v", target, filer_pb.ErrEntryAlreadyExists)
+			} else if err != filer_pb.ErrNotFound {
+				return false, err
+			}
 		}
 		if err := fs.checkScopeWorm(ctx, string(oldParent.Child(req.OldName))); err != nil {
 			return false, err
@@ -796,4 +814,15 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 
 	return nil
 
+}
+
+// checkedRenameStream marks every response of a rename whose
+// fail_if_target_exists this filer checked.
+type checkedRenameStream struct {
+	filer_pb.SeaweedFiler_StreamRenameEntryServer
+}
+
+func (s checkedRenameStream) Send(resp *filer_pb.StreamRenameEntryResponse) error {
+	resp.FailIfTargetExistsChecked = true
+	return s.SeaweedFiler_StreamRenameEntryServer.Send(resp)
 }

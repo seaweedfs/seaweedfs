@@ -19,12 +19,33 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-// doRename tries the streaming mux first, falling back to unary on transport errors.
+// errRenameNotChecked fails a RENAME_NOREPLACE whose filer answered without
+// saying it checked the target (downgraded or swapped since its capabilities
+// were read): the rename ran, and may have replaced the target.
+var errRenameNotChecked = errors.New("the filer did not check that the rename target is free")
+
+// doRename renames at the filer and applies its responses here. A
+// RENAME_NOREPLACE answered without fail_if_target_exists_checked still has its
+// responses applied (the rename ran, and this mount's own changes do not come
+// back through the subscription), then fails with errRenameNotChecked.
 func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, newPathLock **cluster.LiveLock) error {
+	unchecked := false
+	err := wfs.doRenameAt(ctx, request, oldPath, newPath, func(resp *filer_pb.StreamRenameEntryResponse) error {
+		if request.FailIfTargetExists && !resp.GetFailIfTargetExistsChecked() {
+			unchecked = true
+		}
+		return wfs.handleRenameResponse(ctx, resp, newPath, newPathLock)
+	})
+	if err == nil && unchecked {
+		return errRenameNotChecked
+	}
+	return err
+}
+
+// doRenameAt tries the streaming mux first, falling back to unary on transport errors.
+func (wfs *WFS) doRenameAt(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, handle func(*filer_pb.StreamRenameEntryResponse) error) error {
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
-		err := wfs.streamMutate.Rename(ctx, request, func(resp *filer_pb.StreamRenameEntryResponse) error {
-			return wfs.handleRenameResponse(ctx, resp, newPath, newPathLock)
-		})
+		err := wfs.streamMutate.Rename(ctx, request, handle)
 		if err == nil || !errors.Is(err, ErrStreamTransport) {
 			return err // success or application error
 		}
@@ -68,7 +89,7 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 				return fmt.Errorf("dir Rename %s => %s receive: %v", oldPath, newPath, recvErr)
 			}
 			inHandler.Store(true)
-			err := wfs.handleRenameResponse(ctx, resp, newPath, newPathLock)
+			err := handle(resp)
 			inHandler.Store(false)
 			if err != nil {
 				return err
@@ -231,6 +252,11 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
+	// RENAME_NOREPLACE is the filer's check, under its locks; a filer that
+	// does not make it would replace the target, so nothing is sent to one.
+	if in.Flags == RenameNoReplace && !wfs.filerHasCapability(ctx, filer_pb.CapabilityRenameNoReplace) {
+		return fuse.EINVAL
+	}
 	oldEntry, _, status := wfs.maybeLoadEntry(ctx, oldPath)
 	if status != fuse.OK {
 		return status
@@ -432,11 +458,12 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	// update remote filer
 	request := &filer_pb.StreamRenameEntryRequest{
-		OldDirectory: string(oldDir),
-		OldName:      oldName,
-		NewDirectory: string(newDir),
-		NewName:      newName,
-		Signatures:   []int32{wfs.signature},
+		OldDirectory:       string(oldDir),
+		OldName:            oldName,
+		NewDirectory:       string(newDir),
+		NewName:            newName,
+		Signatures:         []int32{wfs.signature},
+		FailIfTargetExists: in.Flags == RenameNoReplace,
 	}
 
 	// This mount's own flushes and attribute changes of either name wait for
@@ -461,6 +488,13 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		// instead of raw errno to stay portable across platforms (errno
 		// numeric values differ between Linux and macOS).
 		msg := err.Error()
+		if errors.Is(err, errRenameNotChecked) {
+			// The rename ran: EINVAL would say nothing happened.
+			return fuse.EIO
+		}
+		if strings.Contains(msg, filer_pb.ErrEntryAlreadyExists.Error()) {
+			return fuse.Status(syscall.EEXIST) // RENAME_NOREPLACE onto an existing name
+		}
 		if strings.Contains(msg, "not found") || strings.Contains(msg, filer_pb.ErrNotFound.Error()) {
 			return fuse.Status(syscall.ENOENT)
 		} else if strings.Contains(msg, "not empty") {

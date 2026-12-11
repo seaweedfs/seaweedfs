@@ -187,6 +187,9 @@ type WFS struct {
 	// follow https://github.com/hanwen/go-fuse/blob/master/fuse/api.go
 	fuse.RawFileSystem
 	mount_pb.UnimplementedSeaweedMountServer
+	// filerCaps is what the filer's GetFilerConfiguration advertised; nil
+	// until a read succeeds (see filerHasCapability).
+	filerCaps             atomic.Pointer[[]string]
 	option                *Option
 	metaCache             *meta_cache.MetaCache
 	stats                 statsCache
