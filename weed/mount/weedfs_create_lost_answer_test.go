@@ -410,6 +410,7 @@ func TestStoredBySend(t *testing.T) {
 			rewritten.Fid.FileKey = 66
 			e.Chunks[1] = rewritten
 		}), false},
+		{"a chunk made newer by another", with(func(e *filer_pb.Entry) { e.Chunks[0].ModifiedTsNs = 50 }), false},
 		{"another inode", with(func(e *filer_pb.Entry) { e.Attributes.Inode++ }), false},
 		{"another creation time", with(func(e *filer_pb.Entry) { e.Attributes.Crtime++ }), false},
 		{"another mode", with(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 }), false},

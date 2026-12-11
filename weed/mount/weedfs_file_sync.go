@@ -698,15 +698,17 @@ func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 	if mime := a.GetMime(); b.GetMime() != mime && (b.GetMime() != "" || mime != "application/octet-stream") {
 		return false
 	}
-	sentChunks := make(map[string]bool, len(unfolded.GetChunks()))
+	// A chunk's time decides which of two overlapping chunks a read takes.
+	sentChunks := make(map[string]int64, len(unfolded.GetChunks()))
 	for _, c := range unfolded.GetChunks() {
-		sentChunks[contentChunkKey(c)] = true
+		sentChunks[contentChunkKey(c)] = c.ModifiedTsNs
 	}
 	for _, c := range stored.GetChunks() {
-		if !sentChunks[contentChunkKey(c)] {
+		key := contentChunkKey(c)
+		if ts, ok := sentChunks[key]; !ok || ts != c.ModifiedTsNs {
 			return false
 		}
-		delete(sentChunks, contentChunkKey(c))
+		delete(sentChunks, key)
 	}
 	if len(sentChunks) == 0 {
 		return true
