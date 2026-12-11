@@ -1798,7 +1798,9 @@ func remoteWriteEntry(entry *filer_pb.Entry, storageClass string) *filer_pb.Entr
 // nil client is a stamp that describes no object of its own (a delete marker),
 // and releases nothing. remote.unmount drops the mount before its purge
 // deletes the entries, and the purge keeps the remote objects, so the object
-// goes only while the live mount table still maps the entry to dest.
+// goes only while the live mount table still maps the entry to dest. An entry
+// with no local data keeps it: its content is only on the remote, and a rename
+// may have taken it to a name that still reads this object.
 func updateLocalEntry(filerClient filer_pb.FilerClient, dir string, entry *filer_pb.Entry, remoteEntry *filer_pb.RemoteEntry, client remote_storage.RemoteStorageClient, dest *remote_pb.RemoteStorageLocation) error {
 	remoteEntry = proto.Clone(remoteEntry).(*filer_pb.RemoteEntry)
 	remoteEntry.LastLocalSyncTsNs = time.Now().UnixNano()
@@ -1822,7 +1824,7 @@ func updateLocalEntry(filerClient filer_pb.FilerClient, dir string, entry *filer
 	}
 	if isEntryGone(err) {
 		glog.Errorf("skipping stamp of %s: deleted since the event was logged: %v", util.NewFullPath(dir, entry.Name), err)
-		if client == nil {
+		if client == nil || !filer.HasData(expected) {
 			return nil
 		}
 		mappings, readErr := readMountMappings(filerClient)

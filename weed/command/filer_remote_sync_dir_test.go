@@ -1833,6 +1833,20 @@ func TestUpdateLocalEntryReleasesTheObjectOfADeletedEntry(t *testing.T) {
 		}
 	})
 
+	t.Run("a remote-only entry keeps its object", func(t *testing.T) {
+		// a rename-in copy whose entry was renamed on before its stamp: the
+		// new name's marker still reads the content this copy holds
+		remote := remoteWith(`"e1"`, 100)
+		pending := entryWith("state.db", &filer_pb.RemoteEntry{StorageName: "gcs", RemoteSize: 7})
+		pending.Extended = map[string][]byte{filer.ExtRemoteRenameSourceKey: []byte("/buckets/b/vol/old.db")}
+		if err := updateLocalEntry(&stubFilerClient{entries: mounted, updateErr: gone}, dir, pending, uploaded, remote, dest); err != nil {
+			t.Fatalf("err = %v, want nil", err)
+		}
+		if len(remote.deletes) != 0 {
+			t.Errorf("deletes = %v, want the object kept", remote.deletes)
+		}
+	})
+
 	t.Run("a stamp with no client releases nothing", func(t *testing.T) {
 		if err := updateLocalEntry(&stubFilerClient{updateErr: gone}, dir, entryWith("state.db", nil, chunk("3,01", "e1")), uploaded, nil, nil); err != nil {
 			t.Errorf("err = %v, want nil", err)
