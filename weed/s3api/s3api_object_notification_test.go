@@ -302,21 +302,29 @@ func routedNotificationServer(t *testing.T, versioning string) (*S3ApiServer, *s
 	return s3a, filerImpl, publisher
 }
 
+// skewedOwnerServer is a gateway whose default filer's clock runs an hour
+// behind the owner filer its writes to bucket b route to.
+func skewedOwnerServer(t *testing.T, versioning string) (s3a *S3ApiServer, owner, other *stampingFiler, publisher *fakeNotificationPublisher) {
+	t.Helper()
+	util_http.InitGlobalHttpClient()
+	owner = newStampingFiler(t)
+	other = newStampingFiler(t)
+	other.volume = owner.volume
+	other.skew = time.Hour
+	ownerAddr := startFakeFiler(t, owner)
+	s3a = newPutTestServer(t, startFakeFiler(t, other))
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
+	publisher = withNotifications(t, s3a, &BucketConfig{Versioning: versioning, Ownership: s3_constants.OwnershipObjectWriter})
+	return s3a, owner, other, publisher
+}
+
 // A suspended delete's marker is written to the gateway's default filer,
 // whose clock here runs an hour behind the owner's. The delete's sequencer
 // must still follow the PUT's, so it comes from the owner.
 func TestSuspendedDeleteIsSequencedOnTheOwner(t *testing.T) {
-	util_http.InitGlobalHttpClient()
-	owner := newStampingFiler(t)
-	other := newStampingFiler(t)
-	other.volume = owner.volume
-	other.skew = time.Hour
-	ownerAddr := startFakeFiler(t, owner)
-	s3a := newPutTestServer(t, startFakeFiler(t, other))
-	s3a.iam = &IdentityAccessManagement{}
-	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
-	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
-	publisher := withNotifications(t, s3a, &BucketConfig{Versioning: s3_constants.VersioningSuspended, Ownership: s3_constants.OwnershipObjectWriter})
+	s3a, owner, other, publisher := skewedOwnerServer(t, s3_constants.VersioningSuspended)
 	for _, f := range []*stampingFiler{owner, other} {
 		f.entries["/buckets/b/in/x"+s3_constants.VersionsFolder] = &filer_pb.Entry{
 			Name: "x" + s3_constants.VersionsFolder, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{},
@@ -614,6 +622,25 @@ func TestPutObjectAclHandlerPublishesOnlyAChange(t *testing.T) {
 		s3a.PutObjectAclHandler(w, r)
 		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 		require.Equal(t, want, countAcl(), "after PutObjectAcl %d", i+1)
+	}
+}
+
+func TestPutObjectAclIsSequencedOnTheOwner(t *testing.T) {
+	for _, versioning := range []string{"", s3_constants.VersioningEnabled} {
+		t.Run("versioning="+versioning, func(t *testing.T) {
+			s3a, owner, _, publisher := skewedOwnerServer(t, versioning)
+			putObjectThroughHandler(t, s3a, "meta/a", "acl")
+
+			r := objectRequest(http.MethodPut, "meta/a", "acl", "")
+			r.Body = http.NoBody
+			r.Header.Set(s3_constants.AmzCannedAcl, "authenticated-read")
+			w := httptest.NewRecorder()
+			s3a.PutObjectAclHandler(w, r)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			record := publishedRecords(t, publisher)["changes"]
+			require.Equal(t, "ObjectAcl:Put", record.Name)
+			require.Equal(t, owner.lastStamp(), record.Sequencer, "the ACL update's stamp comes from the owner")
+		})
 	}
 }
 
