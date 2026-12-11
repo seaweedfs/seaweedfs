@@ -1214,3 +1214,48 @@ func TestRenameReplayMovesAnInodeWithNoHandleAfterItsFile(t *testing.T) {
 		t.Fatalf("/final still maps to inode %d, want the vacated name dropped", got)
 	}
 }
+
+// TestRenameReplayDoesNotMoveAnInodeAfterAnotherFile: another client unlinks
+// the moved file, puts another at its name and renames that one away, all
+// before the replay. The rename away there is the other file's, so the moved
+// file's inode stays out of its way.
+func TestRenameReplayDoesNotMoveAnInodeAfterAnotherFile(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.CommitTsNs = 5000
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wireLostRenameView(t, wfs, nil, source)
+	inode, _ := wfs.inodeToPath.GetInode("/tmp")
+	var once sync.Once
+	fake.afterLookup = func(r *filer_pb.LookupDirectoryEntryRequest) {
+		if r.Name != "final" {
+			return
+		}
+		once.Do(func() {
+			other := lostRenameFile("final", lostRenameInode+1)
+			other.CommitTsNs = 5600
+			elsewhere := lostRenameFile("elsewhere", lostRenameInode+1)
+			elsewhere.CommitTsNs = 6000
+			for _, event := range []*filer_pb.SubscribeMetadataResponse{
+				{Directory: "/", TsNs: 5500, EventNotification: &filer_pb.EventNotification{OldEntry: lostRenameFile("final", lostRenameInode)}},
+				{Directory: "/", TsNs: 5600, EventNotification: &filer_pb.EventNotification{NewEntry: other, NewParentPath: "/"}},
+				{Directory: "/", TsNs: 6000, EventNotification: &filer_pb.EventNotification{OldEntry: other, NewEntry: elsewhere, NewParentPath: "/"}},
+			} {
+				if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), event, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+					t.Errorf("apply the other client's event at %d: %v", event.TsNs, err)
+				}
+			}
+			wfs.metaCache.WaitForEntryInvalidations()
+		})
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK: the move landed", code)
+	}
+	wfs.metaCache.WaitForEntryInvalidations()
+	if got, ok := wfs.inodeToPath.GetInode("/elsewhere"); ok && got == inode {
+		t.Fatalf("/elsewhere maps to the moved file's inode %d, want it left to the other file", got)
+	}
+}

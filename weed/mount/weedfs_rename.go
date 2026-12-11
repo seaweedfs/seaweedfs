@@ -180,7 +180,7 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	// the old name and mark it deleted.
 	if sourceInode != 0 {
 		wfs.moveRenamedLocally(oldPath, newPath, request.NewName, sourceInode, newPath, newPathLock)
-		wfs.catchUpMovedHandle(newPath, sourceInode, moved.GetCommitTsNs())
+		wfs.catchUpMovedHandle(newPath, sourceInode, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	} else {
 		wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode())
 	}
@@ -209,12 +209,13 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 // there keeps it: an unlink marks the handle deleted, a rename away moves it
 // after the file, and what the cache holds at that name since then follows
 // in turn. An inode with no handle open follows a rename away the same way,
-// or the kernel would reach the file by a name it no longer has. A removal that does not say which file it took may be of another
-// put at the name since and is left alone; the handle's next flush then finds
-// the name gone and reports the conflict. The kernel is not told: this runs
-// inside the rename it waits on, and it asks for the name again once its
-// lookup times out.
-func (wfs *WFS) catchUpMovedHandle(path util.FullPath, inode uint64, replayTsNs int64) {
+// or the kernel would reach the file by a name it no longer has. Only a
+// removal of the file stored as fileInode counts: one that names another file,
+// or none, may be of another put at the name since and is left alone; the
+// handle's next flush then finds the name gone and reports the conflict.
+// The kernel is not told: this runs inside the rename it waits on, and it
+// asks for the name again once its lookup times out.
+func (wfs *WFS) catchUpMovedHandle(path util.FullPath, inode, fileInode uint64, replayTsNs int64) {
 	for {
 		if cached, version, found := wfs.cachedEntrySince(path, replayTsNs+1); found {
 			entry := cached.ToProtoEntry()
@@ -222,7 +223,7 @@ func (wfs *WFS) catchUpMovedHandle(path util.FullPath, inode uint64, replayTsNs 
 			return
 		}
 		removal, removed := wfs.metaCache.RemovedSince(context.Background(), path, replayTsNs+1)
-		if !removed || removal.FileInode() == 0 {
+		if !removed || removal.FileInode() == 0 || removal.FileInode() != fileInode {
 			return
 		}
 		handled, _, _ := wfs.invalidateOpenFileHandle(removal)
