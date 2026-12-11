@@ -44,10 +44,13 @@ func TestCountReplicaIssues(t *testing.T) {
 		t.Fatalf("got %d under-replicated and %d misplaced, want 1 and 1", under, misplaced)
 	}
 
-	// volume 2 also has EC shards. Once its collection holds the full set, its
-	// read-only replicas belong to the encoder and it is no longer counted. A
-	// partial set, like a failed encode's leftovers, shards of the same id in
-	// another collection, or a writable replica leave it counted.
+	// volume 2 also has EC shards beside read-only replicas. Once its
+	// collection holds the full set they belong to the encoder and it is no
+	// longer counted. A partial set, like a failed encode's leftovers, shards
+	// of the same id in another collection, or a writable replica leave it
+	// counted.
+	dc1.VolumeInfos[1].ReadOnly = true
+	dc2.VolumeInfos[1].ReadOnly = true
 	dc1.EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{Id: 2, EcIndexBits: 0x3ff}}
 	if under, _ = countReplicaIssues(topo); under != 1 {
 		t.Fatalf("partial EC shard set: got %d under-replicated, want 1", under)
@@ -57,12 +60,11 @@ func TestCountReplicaIssues(t *testing.T) {
 		t.Fatalf("EC shards in another collection: got %d under-replicated, want 1", under)
 	}
 	dc1.EcShardInfos[0].Collection = ""
-	if under, _ = countReplicaIssues(topo); under != 1 {
-		t.Fatalf("full EC shard set beside a writable replica: got %d under-replicated, want 1", under)
-	}
-	dc1.VolumeInfos[1].ReadOnly = true
-	dc2.VolumeInfos[1].ReadOnly = true
 	if under, _ = countReplicaIssues(topo); under != 0 {
 		t.Fatalf("full EC shard set beside read-only replicas: got %d under-replicated, want 0", under)
+	}
+	dc2.VolumeInfos[1].ReadOnly = false
+	if under, _ = countReplicaIssues(topo); under != 1 {
+		t.Fatalf("full EC shard set beside a writable replica: got %d under-replicated, want 1", under)
 	}
 }
