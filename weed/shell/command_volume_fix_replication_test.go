@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -1005,6 +1006,55 @@ func TestDeleteOneVolumeTrimsTheNextCandidateWhenThePickIsShort(t *testing.T) {
 				if got := server.deletes.Load(); got != tc.wantDeletes[i] {
 					t.Errorf("replica %d: VolumeDelete calls=%d, want %d", i, got, tc.wantDeletes[i])
 				}
+			}
+		})
+	}
+}
+
+func TestReplicasCoveredByEc(t *testing.T) {
+	live := func(key types.NeedleId) needle_map.NeedleValue {
+		return needle_map.NeedleValue{Key: key, Offset: types.ToOffset(int64(key) * 8), Size: 4}
+	}
+	for _, tc := range []struct {
+		name        string
+		ecx         []needle_map.NeedleValue
+		replicas    [][]needle_map.NeedleValue
+		noShards    bool
+		wantCovered bool
+	}{
+		{
+			name:        "every needle in the .ecx",
+			ecx:         []needle_map.NeedleValue{live(1), live(2)},
+			replicas:    [][]needle_map.NeedleValue{{live(1), live(2)}, {live(1)}},
+			wantCovered: true,
+		},
+		{
+			name:     "a replica took a write after the encode",
+			ecx:      []needle_map.NeedleValue{live(1), live(2)},
+			replicas: [][]needle_map.NeedleValue{{live(1), live(2)}, {live(1), live(2), live(3)}},
+		},
+		{
+			name:     "no shard holder to read the .ecx from",
+			ecx:      []needle_map.NeedleValue{live(1)},
+			replicas: [][]needle_map.NeedleValue{{live(1)}},
+			noShards: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			holder := startConfigureReplicationTestVolumeServer(t, &trimTestVolumeServer{index: trimTestIndex(tc.ecx...)})
+			if !tc.noShards {
+				holder.DiskInfos[""].EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{Id: 1, EcIndexBits: 1<<erasure_coding.TotalShardsCount - 1}}
+			}
+			var replicas []*VolumeReplica
+			for _, index := range tc.replicas {
+				dn := startConfigureReplicationTestVolumeServer(t, &trimTestVolumeServer{index: trimTestIndex(index...)}, 1)
+				replicas = append(replicas, &VolumeReplica{location: &location{dataNode: dn}, info: dn.DiskInfos[""].VolumeInfos[0]})
+			}
+			commandEnv, topologyInfo := configureReplicationTestEnv(holder)
+
+			err := replicasCoveredByEc(commandEnv, topologyInfo, replicas)
+			if covered := err == nil; covered != tc.wantCovered {
+				t.Fatalf("covered=%v (%v), want %v", covered, err, tc.wantCovered)
 			}
 		})
 	}

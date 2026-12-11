@@ -11,7 +11,8 @@ import (
 // countReplicaIssues counts the volumes volume.fix.replication would repair:
 // under-replicated ones, missing a copy or not spread as their placement
 // asks, and misplaced ones. Like it, it leaves out a volume with all its EC
-// shards.
+// shards and only read-only replicas, though it cannot also check, as the
+// shell does, that the shards hold every needle of those replicas.
 func countReplicaIssues(topologyInfo *master_pb.TopologyInfo) (underReplicated, misplaced int) {
 	replicas := make(map[uint32][]balancer.Replica)
 	placements := make(map[uint32]uint32)
