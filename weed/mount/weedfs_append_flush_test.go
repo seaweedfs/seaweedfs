@@ -566,40 +566,6 @@ func TestAppendFlushDropsKernelPages(t *testing.T) {
 	}
 }
 
-// Under -dlm an O_APPEND open takes no handle lock: AppendToEntry takes one of
-// the same name at the filer, which the handle's own lock would hold until the
-// close that waits for it. Nothing serves locks here, so an open that asked
-// for one would fail; the open succeeds and the close returns.
-func TestAppendOpenUnderDlmTakesNoHandleLock(t *testing.T) {
-	wfs, _, fake := newAppendFlush(t, true)
-	wfs.option.DefaultPermissions = true
-	wfs.lockClient = cluster.NewLockClient(nil, "127.0.0.1:1")
-
-	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), false, false, 0, false)
-	fake.mu.Lock()
-	fake.stored.Name = "other"
-	fake.mu.Unlock()
-	done := make(chan struct{})
-	var fh *FileHandle
-	var st fuse.Status
-	go func() {
-		defer close(done)
-		fh, _, st = wfs.AcquireHandle(context.Background(), inode, syscall.O_WRONLY|syscall.O_APPEND, 0, 0)
-	}()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("O_APPEND open under -dlm did not return")
-	}
-	if st != fuse.OK {
-		t.Fatalf("open = %v, want OK", st)
-	}
-	defer wfs.ReleaseHandle(fh.fh)
-	if fh.dlmLock != nil {
-		t.Fatal("O_APPEND open took the handle lock")
-	}
-}
-
 type grantingLockFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 }
@@ -608,29 +574,33 @@ func (grantingLockFiler) DistributedLock(ctx context.Context, req *filer_pb.Lock
 	return &filer_pb.LockResponse{RenewToken: "token", LockOwner: req.Owner}, nil
 }
 
-// Against a filer that does not check the append conditions the flush of an
-// O_APPEND handle is the ordinary one, so under -dlm the open still takes the
-// handle lock that orders it after the other mounts' writers.
-func TestAppendOpenUnderDlmWithoutConditionsTakesHandleLock(t *testing.T) {
-	wfs, _, fake := newAppendFlush(t, true)
+// Under -dlm an O_APPEND open takes the handle lock like any write open, even
+// against a filer that checks the append conditions: a truncate, a fallocate,
+// a copy_file_range or inline content turns its flush into the ordinary one,
+// which only the lock orders after the other mounts' writers. With the lock
+// held the flush is the ordinary one.
+func TestAppendOpenUnderDlmTakesHandleLock(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
 	wfs.option.DefaultPermissions = true
-	fake.capabilities = nil
 	filers := wfs.option.FilerAddresses
 	startFakeFiler(t, wfs, grantingLockFiler{})
 	wfs.lockClient = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0])
 	wfs.option.FilerAddresses = filers
 
-	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), false, false, 0, false)
-	fake.mu.Lock()
-	fake.stored.Name = "other"
-	fake.mu.Unlock()
-	fh, _, st := wfs.AcquireHandle(context.Background(), inode, syscall.O_WRONLY|syscall.O_APPEND, 0, 0)
+	opened, openFh, st := wfs.AcquireHandle(context.Background(), fh.inode, syscall.O_WRONLY|syscall.O_APPEND, 0, 0)
 	if st != fuse.OK {
 		t.Fatalf("open = %v, want OK", st)
 	}
-	defer wfs.ReleaseHandle(fh.fh)
+	defer wfs.ReleaseHandle(openFh)
+	if opened != fh {
+		t.Fatal("the open did not attach to the file's handle")
+	}
 	if fh.dlmLock == nil {
-		t.Fatal("O_APPEND open against a filer without the append conditions took no handle lock")
+		t.Fatal("O_APPEND open under -dlm took no handle lock")
+	}
+	flushAppendHandle(wfs, fh)
+	if n := fake.appends.Load(); n != 0 {
+		t.Fatalf("the flush under the handle lock sent %d appends, want the ordinary flush", n)
 	}
 }
 
