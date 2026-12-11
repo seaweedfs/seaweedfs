@@ -668,10 +668,10 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // storedBySend reports whether stored is what a create that sent leaves on
 // the filer, and nothing since: the same file, a regular one with the inode
 // and creation time the create stamped; the mode, owner, modification time,
-// size, user xattrs and inline content it sent; and only chunks it sent (the
-// filer drops the ones later chunks cover). A change by anyone since, a
-// chmod, a truncate, a write or an xattr, makes it another entry, which the
-// create must not be published over.
+// size, user xattrs and inline content it sent; and the chunks it sent,
+// less only those later chunks hide (the filer drops them). A change by
+// anyone since, a chmod, a truncate, a write or an xattr, makes it another
+// entry, which the create must not be published over.
 //
 // Another file has the same inode and creation time only if it was created at
 // the same path in the same second (see AllocateInode), and then holds the
@@ -701,8 +701,21 @@ func storedBySend(stored, sent *filer_pb.Entry) bool {
 		if !sentChunks[contentChunkKey(c)] {
 			return false
 		}
+		delete(sentChunks, contentChunkKey(c))
 	}
-	return true
+	if len(sentChunks) == 0 {
+		return true
+	}
+	// The filer drops only the plain chunks newer ones hide.
+	_, plain := filer.SeparateManifestChunks(sent.GetChunks())
+	_, covered, err := filer.CompactFileChunks(context.Background(), nil, plain)
+	if err != nil {
+		return false
+	}
+	for _, c := range covered {
+		delete(sentChunks, contentChunkKey(c))
+	}
+	return len(sentChunks) == 0
 }
 
 // sameUserXattrs reports whether a and b hold the same extended attributes a

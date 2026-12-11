@@ -403,7 +403,7 @@ func TestStoredBySend(t *testing.T) {
 			e.Attributes.Ctime, e.Attributes.Atime = 9, 9
 			e.Extended["filer-internal"] = []byte("x")
 		}), true},
-		{"a chunk the filer dropped as covered", with(func(e *filer_pb.Entry) { e.Chunks = e.Chunks[1:] }), true},
+		{"a chunk dropped that nothing covers", with(func(e *filer_pb.Entry) { e.Chunks = e.Chunks[1:] }), false},
 		{"a chunk not sent", with(func(e *filer_pb.Entry) { e.Chunks = append(e.Chunks, lostCreateChunk(6)) }), false},
 		{"a chunk rewritten in place by another", with(func(e *filer_pb.Entry) {
 			rewritten := lostCreateChunk(2)
@@ -432,6 +432,13 @@ func TestStoredBySend(t *testing.T) {
 		if got := storedBySend(tc.stored, sent); got != tc.want {
 			t.Errorf("%s: storedBySend = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+	covering := lostCreateChunk(3)
+	covering.Offset = 0
+	overwritten := with(func(e *filer_pb.Entry) { e.Chunks = append(e.Chunks, covering) })
+	compacted := with(func(e *filer_pb.Entry) { e.Chunks = []*filer_pb.FileChunk{e.Chunks[1], covering} })
+	if !storedBySend(compacted, overwritten) {
+		t.Error("a chunk the filer dropped as covered made the create another's")
 	}
 	inodeless := with(func(e *filer_pb.Entry) { e.Attributes.Inode = 0 })
 	if storedBySend(inodeless, inodeless) {
