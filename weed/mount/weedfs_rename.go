@@ -254,8 +254,15 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	defer cancelFunc()
 	// RENAME_NOREPLACE is the filer's check, under its locks; a filer that
 	// does not make it would replace the target, so nothing is sent to one.
-	if in.Flags == RenameNoReplace && !wfs.filerHasCapability(ctx, filer_pb.CapabilityRenameNoReplace) {
-		return fuse.EINVAL
+	// A filer that cannot be asked is not one without the check: EINVAL would
+	// send the caller to a lookup-then-rename fallback.
+	if in.Flags == RenameNoReplace {
+		if checks, err := wfs.filerHasCapability(ctx, filer_pb.CapabilityRenameNoReplace); err != nil {
+			glog.V(0).Infof("Rename %s => %s: read the filer's capabilities: %v", oldPath, newPath, err)
+			return fuse.EIO
+		} else if !checks {
+			return fuse.EINVAL
+		}
 	}
 	oldEntry, _, status := wfs.maybeLoadEntry(ctx, oldPath)
 	if status != fuse.OK {
@@ -483,29 +490,32 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		}
 		return err
 	}()
-	// An unchecked RENAME_NOREPLACE ran: its bookkeeping below runs too,
-	// then it fails with EIO (EINVAL would say nothing happened).
-	notChecked := errors.Is(err, errRenameNotChecked)
-	if err != nil && !notChecked {
+	if err != nil {
 		glog.V(0).Infof("Rename %s => %s: %v", oldPath, newPath, err)
+	}
+	if err != nil && !errors.Is(err, errRenameNotChecked) {
 		// Map error strings to FUSE status codes. String matching is used
 		// instead of raw errno to stay portable across platforms (errno
 		// numeric values differ between Linux and macOS).
 		msg := err.Error()
+		var refused fuse.Status
 		if strings.Contains(msg, filer_pb.ErrEntryAlreadyExists.Error()) {
-			// RENAME_NOREPLACE onto an existing name: nothing moved, so the
-			// source's handle publishes under its name again.
-			unmarkSource()
-			return fuse.Status(syscall.EEXIST)
-		}
-		if strings.Contains(msg, "not found") || strings.Contains(msg, filer_pb.ErrNotFound.Error()) {
-			return fuse.Status(syscall.ENOENT)
+			refused = fuse.Status(syscall.EEXIST) // RENAME_NOREPLACE onto an existing name
+		} else if strings.Contains(msg, "not found") || strings.Contains(msg, filer_pb.ErrNotFound.Error()) {
+			refused = fuse.Status(syscall.ENOENT)
 		} else if strings.Contains(msg, "not empty") {
-			return fuse.Status(syscall.ENOTEMPTY)
+			refused = fuse.Status(syscall.ENOTEMPTY)
 		} else if strings.Contains(msg, "not directory") {
-			return fuse.ENOTDIR
+			refused = fuse.ENOTDIR
+		} else {
+			// A transport error or a lost reply: the rename may have run, so
+			// the source's handles stay marked.
+			return fuse.EIO
 		}
-		return fuse.EIO
+		// The filer refused: nothing moved, so the source's handles publish
+		// under its name again.
+		unmarkSource()
+		return refused
 	}
 	wfs.inodeToPath.TouchDirectory(oldDir)
 	wfs.inodeToPath.TouchDirectory(newDir)
@@ -521,8 +531,9 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	if oldEntry != nil && oldEntry.IsDirectory && wfs.dirTimes != nil {
 		wfs.dirTimes.moved(oldPath, newPath)
 	}
-	if notChecked {
-		glog.V(0).Infof("Rename %s => %s: %v", oldPath, newPath, err)
+	if err != nil {
+		// errRenameNotChecked: the rename ran, so EINVAL would say nothing
+		// happened.
 		return fuse.EIO
 	}
 
