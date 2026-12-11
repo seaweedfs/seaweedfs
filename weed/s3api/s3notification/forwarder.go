@@ -136,7 +136,7 @@ func newDestination(t *Target) destination {
 }
 
 // closeDestination releases what a destination holds open, such as a Kafka
-// producer; a send still in flight finishes first.
+// producer.
 func closeDestination(dest destination) {
 	if c, ok := dest.(io.Closer); ok {
 		if err := c.Close(); err != nil {
@@ -251,7 +251,6 @@ func (tf *targetForwarder) settings() *forwardSettings {
 // lock through reclaimWait.
 func (tf *targetForwarder) run(ctx context.Context) {
 	defer close(tf.done)
-	// runs after the lead ends, so no send is in flight
 	defer func() { closeDestination(tf.settings().dest) }()
 	lock := tf.f.startLock(ForwarderLockPrefix + tf.name)
 	defer func() {

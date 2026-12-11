@@ -44,6 +44,12 @@ func (p *fakeProducer) SendMessages(msgs []*sarama.ProducerMessage) error {
 	return nil
 }
 
+func (p *fakeProducer) isClosed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.closed
+}
+
 func (p *fakeProducer) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -140,7 +146,7 @@ func TestKafkaReturnsAFailedProduce(t *testing.T) {
 
 // Closing a destination whose send is in flight waits for it, since closing a
 // sarama producer under a send panics; a later send is refused.
-func TestKafkaCloseWaitsForTheSendInFlight(t *testing.T) {
+func TestKafkaCloseLeavesTheProducerToTheSendInFlight(t *testing.T) {
 	producer := &fakeProducer{release: make(chan struct{}), entered: make(chan struct{})}
 	k := kafkaWith(producer)
 	sent := make(chan error, 1)
@@ -154,16 +160,18 @@ func TestKafkaCloseWaitsForTheSendInFlight(t *testing.T) {
 	}()
 	select {
 	case <-closed:
-		t.Fatal("Close returned while a send was in flight")
-	case <-time.After(50 * time.Millisecond):
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close waited for the send in flight")
+	}
+	if producer.isClosed() {
+		t.Fatal("the producer was closed under a send")
 	}
 	close(producer.release)
 	if err := <-sent; err != nil {
 		t.Fatalf("Send = %v", err)
 	}
-	<-closed
-	if !producer.closed {
-		t.Fatal("the producer was not closed")
+	if !producer.isClosed() {
+		t.Fatal("the producer was not closed as the send ended")
 	}
 	producer.entered = nil
 	if err := k.Send(context.Background(), []*schema_pb.RecordValue{namedRecord("b")}); !errors.Is(err, errDestinationClosed) {
@@ -171,8 +179,40 @@ func TestKafkaCloseWaitsForTheSendInFlight(t *testing.T) {
 	}
 }
 
-// The producer a target gets acks only once every in-sync replica holds the
-// message, against a broker speaking the Kafka protocol.
+// A send that ctx ends returns at once, and the next one waits for the
+// abandoned produce, so an object's messages are never produced out of order.
+func TestKafkaSendReturnsWhenItsContextEnds(t *testing.T) {
+	producer := &fakeProducer{release: make(chan struct{}), entered: make(chan struct{})}
+	k := kafkaWith(producer)
+	ctx, cancel := context.WithCancel(context.Background())
+	sent := make(chan error, 1)
+	go func() { sent <- k.Send(ctx, []*schema_pb.RecordValue{namedRecord("a")}) }()
+	<-producer.entered
+	cancel()
+	select {
+	case err := <-sent:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Send = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Send did not return when its context ended")
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer waitCancel()
+	if err := k.Send(waitCtx, []*schema_pb.RecordValue{namedRecord("b")}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Send during the abandoned produce = %v, want it to wait for its turn", err)
+	}
+	producer.entered = nil
+	close(producer.release)
+	if err := k.Send(context.Background(), []*schema_pb.RecordValue{namedRecord("c")}); err != nil {
+		t.Fatalf("Send = %v", err)
+	}
+	if got := producer.keys(); !slices.Equal(got, []string{"photos/a", "photos/c"}) {
+		t.Fatalf("produced keys %v", got)
+	}
+}
+
 func TestKafkaProducerWaitsForAllReplicas(t *testing.T) {
 	broker := sarama.NewMockBroker(t, 1)
 	defer broker.Close()

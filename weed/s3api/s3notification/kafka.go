@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/Shopify/sarama"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/notification/kafka"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 )
@@ -21,7 +22,9 @@ type kafkaDestination struct {
 	render      func(records ...*schema_pb.RecordValue) ([]byte, error)
 	newProducer func() (sarama.SyncProducer, error)
 
-	// mu covers a whole send, so Close waits for one in flight
+	// turn is held for a whole produce, so produces never overlap and the
+	// producer is closed only between them
+	turn     chan struct{}
 	mu       sync.Mutex
 	producer sarama.SyncProducer
 	closed   bool
@@ -32,6 +35,7 @@ func newKafka(t *Target) *kafkaDestination {
 	return &kafkaDestination{
 		topic:  t.Topic,
 		render: Render,
+		turn:   make(chan struct{}, 1),
 		newProducer: func() (sarama.SyncProducer, error) {
 			config := sarama.NewConfig()
 			config.ClientID = "seaweedfs-s3-notification"
@@ -70,32 +74,82 @@ func (k *kafkaDestination) Send(ctx context.Context, records []*schema_pb.Record
 		return unrenderable
 	}
 
+	select {
+	case k.turn <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.closed {
+	closed, producer := k.closed, k.producer
+	k.mu.Unlock()
+	if closed {
+		k.endTurn()
 		return errDestinationClosed
 	}
 	if err := ctx.Err(); err != nil {
+		k.endTurn()
 		return err
 	}
+	done := make(chan error, 1)
+	go func() {
+		defer k.endTurn()
+		done <- k.produce(producer, messages)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		// a sarama send cannot be called off; it keeps the turn until it ends
+		return ctx.Err()
+	}
+}
+
+func (k *kafkaDestination) produce(producer sarama.SyncProducer, messages []*sarama.ProducerMessage) error {
 	// built on first use, so a cluster that is down at startup is retried like a failed send
-	if k.producer == nil {
-		producer, err := k.newProducer()
-		if err != nil {
+	if producer == nil {
+		var err error
+		if producer, err = k.newProducer(); err != nil {
 			return fmt.Errorf("connect to kafka: %w", err)
 		}
+		k.mu.Lock()
 		k.producer = producer
+		k.mu.Unlock()
 	}
-	if err := k.producer.SendMessages(messages); err != nil {
+	if err := producer.SendMessages(messages); err != nil {
 		return fmt.Errorf("produce to kafka topic %s: %w", k.topic, err)
 	}
 	return nil
 }
 
+// endTurn gives the turn back, closing the producer first once Close ran.
+func (k *kafkaDestination) endTurn() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.closed {
+		if err := k.closeProducer(); err != nil {
+			glog.V(1).Infof("close kafka producer for topic %s: %v", k.topic, err)
+		}
+	}
+	<-k.turn
+}
+
+// Close refuses later sends and closes the producer, or leaves that to a send
+// in flight as it ends, so a stalled broker does not hold up a shutdown.
 func (k *kafkaDestination) Close() error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.closed = true
+	select {
+	case k.turn <- struct{}{}:
+		defer func() { <-k.turn }()
+		return k.closeProducer()
+	default:
+		return nil
+	}
+}
+
+// closeProducer runs under mu.
+func (k *kafkaDestination) closeProducer() error {
 	if k.producer == nil {
 		return nil
 	}
