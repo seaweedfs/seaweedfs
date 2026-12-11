@@ -469,6 +469,73 @@ func TestCreateWhoseAnswerWasLostReadsOnlyItsOwnManifests(t *testing.T) {
 	}
 }
 
+// A send past maxFailedFolds keeps no fold in the mark. Pushed out of the kept
+// sends, the entry it stored is still the create's own, read through its
+// manifest; one whose manifest holds a peer's change is not.
+func TestCreateWhoseAnswerWasLostPastTheFoldCapSucceeds(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unchanged", true: "a chunk in its manifest moved by a peer"}[moved], func(t *testing.T) {
+			testCreateWhoseAnswerWasLostPastTheFoldCap(t, moved)
+		})
+	}
+}
+
+func testCreateWhoseAnswerWasLostPastTheFoldCap(t *testing.T, moved bool) {
+	members := []*filer_pb.FileChunk{lostCreateChunk(1), lostCreateChunk(2)}
+	manifestOf := func(key uint64) *filer_pb.FileChunk {
+		m := lostCreateChunk(key)
+		m.IsChunkManifest, m.Offset, m.Size = true, 0, 200
+		return m
+	}
+	held := members
+	if moved {
+		held = []*filer_pb.FileChunk{members[0], proto.Clone(members[1]).(*filer_pb.FileChunk)}
+		held[1].Offset -= 10
+	}
+	saved := truncateManifestResolver
+	t.Cleanup(func() { truncateManifestResolver = saved })
+	truncateManifestResolver = func(context.Context, *WFS, *filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
+		return held, nil
+	}
+	fake := newLostCreateFiler(nil)
+	wfs, fh := newLostCreate(t, fake, members, nil)
+	send := func(n int64, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		e := proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry)
+		e.Chunks, e.Attributes.Mtime = chunks, n
+		return e
+	}
+	foldOf := func(m *filer_pb.FileChunk) *chunkFold {
+		return &chunkFold{manifests: map[string]bool{contentChunkKey(m): true}, members: members}
+	}
+	for i := range maxFailedFolds {
+		m := manifestOf(uint64(20 + i))
+		fh.noteFailedFlush(foldOf(m), members, send(int64(i), m))
+	}
+	manifest := manifestOf(9)
+	stored := send(maxFailedFolds, manifest)
+	fh.noteFailedFlush(foldOf(manifest), members, stored)
+	for i := range 3 {
+		fh.noteFailedFlush(nil, members, send(int64(maxFailedFolds+1+i), members...))
+	}
+	if !slices.ContainsFunc(fh.markSince(nil).bareSends, func(s bareSend) bool { return s.entry.Attributes.Mtime == maxFailedFolds }) {
+		t.Fatal("the stored send is not among those kept without chunks")
+	}
+	fake.put(stored)
+	fh.dirtyMetadata = true
+
+	code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
+	if moved {
+		if code == fuse.OK || fh.baseEntry.Load() != nil {
+			t.Fatalf("flush = %v over a peer's change %v", code, fake.stored())
+		}
+		return
+	}
+	if code != fuse.OK {
+		t.Fatalf("flush = %v over the entry a send of the create stored", code)
+	}
+	requirePublished(t, wfs, fake, fh, members, filer.TotalSize(members))
+}
+
 // One Service address, a filer per connection. The create's answer is lost
 // on the filer that stored it, and the cached channel stays on that filer: it
 // answers the retry, but no lookup since. The lookup runs on connections of
