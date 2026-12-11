@@ -59,7 +59,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 		}
 	}
 	if err := fs.filer.CanRename(ctx, oldParent, newParent, req.OldName); err != nil {
-		if routed && err == filer_pb.ErrNotFound && !req.IsMoved && !scopeKeepOnly(ctx) && fs.ownerKeepsOwnStore(entryRouteKey(oldPath)) {
+		if routed && err == filer_pb.ErrNotFound && !req.IsMoved && fs.ownerKeepsOwnStore(entryRouteKey(oldPath)) {
 			if resp, handled, forwardErr := fs.forwardAtomicRenameEntry(ctx, req, oldPath); handled {
 				return resp, forwardErr
 			}
@@ -144,9 +144,9 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	if err := fs.filer.CanRename(ctx, oldParent, newParent, req.OldName); err != nil {
 		// Exclusive and conditional creates land on the write owner, so a
 		// source missing here may only not have replicated yet: the owner
-		// renames it. A scoped rename stays local, since the owner would skip
-		// the scope's checks.
-		if routed && err == filer_pb.ErrNotFound && !req.IsMoved && !scopeKeepOnly(ctx) && fs.ownerKeepsOwnStore(entryRouteKey(oldPath)) {
+		// renames it. A scoped rename goes there with the caller's token, and
+		// the owner runs the scope's checks again.
+		if routed && err == filer_pb.ErrNotFound && !req.IsMoved && fs.ownerKeepsOwnStore(entryRouteKey(oldPath)) {
 			if handled, forwardErr := fs.forwardStreamRenameEntry(req, stream, oldPath); handled {
 				return forwardErr
 			}

@@ -7,8 +7,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -44,44 +42,42 @@ func scopedForwardUpdateRequest(p util.FullPath, expected *filer_pb.Entry, value
 	}
 }
 
-func TestScopedConditionalWritesRefuseRemoteOwner(t *testing.T) {
+// A scoped conditional write whose key the other filer owns goes there like an
+// unscoped one, marked moved; the owner's own scope checks are covered with
+// real tokens in filer_grpc_scope_moved_forward_test.go.
+func TestScopedConditionalWritesForwardToRemoteOwner(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		call  func(*twoFilers, util.FullPath) error
+		call  func(*twoFilers, util.FullPath) (moved bool, err error)
 		check func(*testing.T, *twoFilers, util.FullPath)
 	}{
 		{
 			name: "create",
-			call: func(c *twoFilers, p util.FullPath) error {
+			call: func(c *twoFilers, p util.FullPath) (bool, error) {
 				req := scopedForwardCreateRequest(p)
 				_, err := c.fsA.CreateEntry(withScopeKeepOnly(context.Background()), req)
-				if req.IsMoved {
-					return status.Error(codes.Internal, "scoped create marked itself moved before refusal")
-				}
-				return err
+				return req.IsMoved, err
 			},
 			check: func(t *testing.T, c *twoFilers, p util.FullPath) {
-				if _, err := c.store.FindEntry(context.Background(), p); err == nil {
-					t.Fatal("refused scoped create changed the shared store")
-				}
-				if updates, _ := c.callsB.counts(); updates != 0 {
-					t.Fatalf("refused scoped create reached the owner %d time(s)", updates)
+				if _, err := c.store.FindEntry(context.Background(), p); err != nil {
+					t.Fatalf("forwarded scoped create was not stored: %v", err)
 				}
 			},
 		},
 		{
 			name: "update",
-			call: func(c *twoFilers, p util.FullPath) error {
+			call: func(c *twoFilers, p util.FullPath) (bool, error) {
 				expected := c.seed(t, p)
-				_, err := c.fsA.UpdateEntry(withScopeKeepOnly(context.Background()), scopedForwardUpdateRequest(p, expected, "changed"))
-				return err
+				req := scopedForwardUpdateRequest(p, expected, "changed")
+				_, err := c.fsA.UpdateEntry(withScopeKeepOnly(context.Background()), req)
+				return req.IsMoved, err
 			},
 			check: func(t *testing.T, c *twoFilers, p util.FullPath) {
-				if got := c.stored(t, p); got != "seed" {
-					t.Fatalf("refused scoped update changed the shared store to %q", got)
+				if got := c.stored(t, p); got != "changed" {
+					t.Fatalf("forwarded scoped update stored %q, want changed", got)
 				}
-				if updates, _ := c.callsB.counts(); updates != 0 {
-					t.Fatalf("refused scoped update reached the owner %d time(s)", updates)
+				if updates, moved := c.callsB.counts(); updates != 1 || moved != 1 {
+					t.Fatalf("owner received %d updates (%d moved), want one forwarded update", updates, moved)
 				}
 			},
 		},
@@ -90,9 +86,9 @@ func TestScopedConditionalWritesRefuseRemoteOwner(t *testing.T) {
 			c := newTwoFilers(t)
 			sharedWriteRing(c)
 			p := c.keyOwnedBy(t, c.addrB, c.addrB)
-			err := tc.call(c, p)
-			if status.Code(err) != codes.PermissionDenied {
-				t.Fatalf("scoped remote %s error = %v, want PermissionDenied", tc.name, err)
+			moved, err := tc.call(c, p)
+			if err != nil || !moved {
+				t.Fatalf("scoped remote %s: moved=%v error=%v, want forwarded", tc.name, moved, err)
 			}
 			tc.check(t, c, p)
 		})

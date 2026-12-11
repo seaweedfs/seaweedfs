@@ -98,7 +98,9 @@ func TestPeerRequireCreateDeleteForwarding(t *testing.T) {
 					resp, err = client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: dir, Name: name, ExpectedExtended: map[string][]byte{"v": []byte("seed")}})
 					responseError = resp.GetError()
 				}
-				denied := tc.scoped && tc.remote
+				// A scoped write owned by the other filer is forwarded with the
+				// caller's token and applied there after the owner's scope checks.
+				denied := false
 				want := codes.OK
 				if denied {
 					want = codes.PermissionDenied
@@ -146,30 +148,32 @@ func TestRequireModeUnscopedConditionalUpdateForwardsCaller(t *testing.T) {
 	}
 }
 
-func TestRequireModeScopedConditionalUpdateRefusesRemoteOwner(t *testing.T) {
+// A scoped conditional update whose key another filer owns goes there with the
+// caller's own token; the owner admits the hop from a ring member, checks the
+// scope again and applies the update under its own lock.
+func TestRequireModeScopedConditionalUpdateForwardsToRemoteOwner(t *testing.T) {
 	c, key := newPeerFilers(t)
 	p := c.keyOwnedBy(t, c.addrB, c.addrB)
 	expected := c.seed(t, p)
 	dir, _ := p.DirAndName()
 	entry := proto.Clone(expected).(*filer_pb.Entry)
-	entry.Extended = map[string][]byte{"v": []byte("must-refuse")}
+	entry.Extended = map[string][]byte{"v": []byte("forwarded")}
 
 	client := peerClient(t, c, c.addrA, peerScopedWriteToken(key))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
+	if _, err := client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
 		Directory:        dir,
 		Entry:            entry,
 		ExpectedExtended: map[string][]byte{"v": []byte("seed")},
-	})
-	if status.Code(err) != codes.PermissionDenied {
-		t.Fatalf("scoped remote update error=%v, want PermissionDenied", err)
+	}); err != nil {
+		t.Fatalf("scoped remote update: %v", err)
 	}
-	if got := c.stored(t, p); got != "seed" {
-		t.Fatalf("refused update changed the entry to %q", got)
+	if got := c.stored(t, p); got != "forwarded" {
+		t.Fatalf("forwarded update stored %q, want forwarded", got)
 	}
-	if updates, _ := c.callsB.counts(); updates != 0 {
-		t.Fatalf("refused update reached the owner %d time(s)", updates)
+	if updates, _ := c.callsB.counts(); updates != 1 {
+		t.Fatalf("forwarded update reached the owner %d time(s), want 1", updates)
 	}
 }
 
@@ -218,7 +222,9 @@ func TestRequireModeUnscopedPosixForwardCarriesCaller(t *testing.T) {
 	}
 }
 
-func TestRequireModeScopedPosixForwardRefusesBeforeOwner(t *testing.T) {
+// A scoped POSIX lock whose key another filer owns is forwarded with the
+// caller's token and granted in the owner's table.
+func TestRequireModeScopedPosixForwardsToOwner(t *testing.T) {
 	c, key := newPeerFilers(t)
 	c.fsA.posixLocks = posixlock.NewManager()
 	c.fsB.posixLocks = posixlock.NewManager()
@@ -235,11 +241,14 @@ func TestRequireModeScopedPosixForwardRefusesBeforeOwner(t *testing.T) {
 		Op:   filer_pb.PosixLockOp_TRY_LOCK,
 		Lock: &filer_pb.PosixLockRange{Start: 0, End: 99, Type: posixlock.Write, Sid: 2, Owner: 2, Pid: 2},
 	})
-	if status.Code(err) != codes.PermissionDenied {
-		t.Fatalf("scoped forwarded POSIX lock error=%v response=%v, want PermissionDenied", err, resp)
+	if err != nil || !resp.GetGranted() {
+		t.Fatalf("scoped forwarded POSIX lock error=%v response=%v, want granted", err, resp)
 	}
-	if locks := c.fsB.posixLocks.Snapshot()[lockKey]; len(locks) != 0 {
-		t.Fatal("scoped POSIX refusal reached the owner")
+	if locks := c.fsB.posixLocks.Snapshot()[lockKey]; len(locks) != 1 {
+		t.Fatalf("owner holds %d lock(s) for the forwarded request, want 1", len(locks))
+	}
+	if locks := c.fsA.posixLocks.Snapshot()[lockKey]; len(locks) != 0 {
+		t.Fatal("the forwarding filer kept a lock of its own")
 	}
 }
 
