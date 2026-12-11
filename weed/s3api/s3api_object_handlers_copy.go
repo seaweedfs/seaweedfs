@@ -1370,14 +1370,14 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	// Inline-Content sources have no chunks for the raw-byte path to copy;
-	// the plaintext stream serves their range instead.
 	publishPartCopied := func(etag string, size, logTsNs int64) {
 		s3a.publishObjectEvent(r, s3notification.Event{
 			Name: s3notification.EventMultipartUploadPartCopied, Bucket: dstBucket, Key: dstObject, LogTsNs: logTsNs,
 			UploadID: uploadID, PartNumber: int32(partID), PartSize: size, PartETag: etag,
 		})
 	}
+	// Inline-Content sources have no chunks for the raw-byte path to copy;
+	// the plaintext stream serves their range instead.
 	if uploadEntryHasSSE(uploadEntry) || sourceEntryIsEncrypted(entry) || uploadEntryHasChecksum(uploadEntry) || len(entry.Content) > 0 {
 		r, commit := withObjectCommit(r)
 		etag, sseMetadata, errCode := copyPartReencrypt(s3a, r, entry, startOffset, endOffset, dstBucket, dstObject, uploadID, partID, uploadEntry)
