@@ -755,28 +755,30 @@ func TestAppendToRemoteOnlyFileTakesOrdinaryFlush(t *testing.T) {
 // handle does not take it for its own, and its next record does not go into
 // the replacement.
 func TestAppendDoesNotAdoptReplacementFile(t *testing.T) {
-	shortFilerRetry(t)
 	wfs, fh, fake := newAppendFlush(t, true)
 	fake.replaceAfterAppend = true
-	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
-		t.Fatalf("fsync = %v, want EIO", got)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("fsync = %v, want OK: the record was placed", got)
 	}
 	fake.replaceAfterAppend = false
 	if inode := fh.GetEntry().GetEntry().GetAttributes().GetInode(); inode != appendFileInode {
 		t.Fatalf("handle inode = %d, want %d: the replacement was adopted", inode, appendFileInode)
 	}
-	if _, err := fh.dirtyPages.AddPage(int64(len(firstRecord)), laterRecord, true, time.Now().UnixNano()); err != nil {
-		t.Fatalf("AddPage: %v", err)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close without writes = %v, want OK", got)
 	}
-	fh.dirtyMetadata, fh.dirtyContent = true, true
+	writeRecordAt(t, fh, int64(len(firstRecord)+len(peerRecord)+len(ownRecord)), laterRecord)
 	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
 		t.Fatalf("flush with another file at the name = %v, want EIO", got)
 	}
-	if got := fake.appends.Load(); got != 1 {
-		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	if got := fake.lastAppend.GetExpectedInode(); got != appendFileInode {
+		t.Fatalf("later append expected inode %d, want %d", got, appendFileInode)
 	}
 	if chunks := fake.entry().GetChunks(); len(chunks) != 1 {
 		t.Fatalf("the replacement's chunks = %v, want its own only", chunks)
+	}
+	if !fh.dirtyContent {
+		t.Fatal("the refused record's bytes were given up")
 	}
 }
 

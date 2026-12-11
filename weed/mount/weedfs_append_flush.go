@@ -282,17 +282,24 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	end()
 	if lookupErr != nil {
 		// The handle's chunks past its base are not known to be the file's:
-		// they leave its entry, and every flush reads the stored entry first
-		// until one is adopted. The handle stays dirty so that the next flush,
-		// with or without writes since, gets there.
+		// they leave its entry.
 		fh.UpdateEntry(func(e *filer_pb.Entry) {
 			e.Chunks = proto.Clone(base).(*filer_pb.Entry).Chunks
 			e.Attributes.FileSize = base.GetAttributes().GetFileSize()
 		})
+		fh.chunkViewStale.Store(true)
+		if err == nil && pending == 0 && errors.Is(lookupErr, errAppendedFileReplaced) {
+			// The record is placed, in the file the handle opened, which
+			// another file has replaced at the name since. The handle keeps
+			// its base, so its next append is refused.
+			return true, nil
+		}
+		// Every flush reads the stored entry first until one is adopted. The
+		// handle stays dirty so that the next flush, with or without writes
+		// since, gets there.
 		fh.appendUnsettled = true
 		fh.dirtyMetadata = true
 		fh.pendingAttrs = pending
-		fh.chunkViewStale.Store(true)
 		if err == nil {
 			err = lookupErr
 		}
@@ -388,13 +395,15 @@ func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.Full
 	return pending == 0, nil
 }
 
+var errAppendedFileReplaced = errors.New("another file has the name appended to")
+
 // lookupAppendedEntry reads the entry at path after an append to base's file.
 // Another file at the name is not read: adopting it would point the handle's
 // next append at the replacement.
 func (wfs *WFS) lookupAppendedEntry(ctx context.Context, path util.FullPath, base *filer_pb.Entry) (*filer_pb.Entry, entryVersion, error) {
 	stored, version, err := wfs.lookupFilerEntry(ctx, path)
 	if err == nil && replacedByAnotherFile(stored, base) {
-		err = fmt.Errorf("%s is no longer the file appended to", path)
+		err = fmt.Errorf("%s: %w", path, errAppendedFileReplaced)
 	}
 	return stored, version, err
 }
