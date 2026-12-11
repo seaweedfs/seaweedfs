@@ -76,7 +76,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	effects, err := fs.runRenameTransaction(ctx, fmt.Sprintf("%s/%s", req.OldDirectory, req.OldName), func(ctx context.Context, effects *renameEffects) (bool, error) {
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
-			return false, fmt.Errorf("%s/%s not found: %v", req.OldDirectory, req.OldName, err)
+			return false, renameSourceLookupError(oldParent.Child(req.OldName), err)
 		}
 		if err := fs.checkScopeWorm(ctx, string(oldParent.Child(req.OldName))); err != nil {
 			return false, err
@@ -169,7 +169,7 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		held = nil
 		oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
 		if err != nil {
-			return false, fmt.Errorf("%s/%s not found: %v", req.OldDirectory, req.OldName, err)
+			return false, renameSourceLookupError(oldParent.Child(req.OldName), err)
 		}
 		if err := fs.checkScopeWorm(ctx, string(oldParent.Child(req.OldName))); err != nil {
 			return false, err
@@ -469,6 +469,17 @@ func deleteRenamedRemoteObject(f *filer.Filer, ctx context.Context, entry *filer
 			glog.WarningfCtx(ctx, "delete remote object of renamed %s: %v", entry.FullPath, err)
 		}
 	}
+}
+
+// renameSourceLookupError reports a failed read of a rename's source. Only a
+// source that is gone is "not found", which clients answer with ENOENT; a
+// store that could not answer, a timeout or a TiKV region miss, is a failure
+// of the store, and rename(2) reports it as EIO.
+func renameSourceLookupError(source util.FullPath, err error) error {
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return fmt.Errorf("%s not found: %w", source, err)
+	}
+	return fmt.Errorf("look up %s: %w", source, err)
 }
 
 func (fs *FilerServer) moveEntry(ctx context.Context, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, oldParent util.FullPath, entry *filer.Entry, newParent util.FullPath, newName string, signatures []int32, skipTargetLookup bool, metadataEvents *[]metadataEvent, pendingChunkDeletes *[]*filer_pb.FileChunk, pendingRemoteCopies *[]*pendingRemoteCopy) error {
