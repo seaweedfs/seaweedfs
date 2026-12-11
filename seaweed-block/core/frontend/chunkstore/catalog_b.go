@@ -246,6 +246,9 @@ func (c *BCatalog) DeleteVolume(ctx context.Context, v VolumeRef, auth layout.De
 	if err != nil {
 		return nil, err
 	}
+	if owners, err = c.withRecordedSource(ctx, auth, h.VolumeID, owners); err != nil {
+		return nil, err
+	}
 	var sources []layout.HeadStore
 	for _, o := range owners {
 		ss, err := c.Store(o)
@@ -266,6 +269,35 @@ func (c *BCatalog) DeleteVolume(ctx context.Context, v VolumeRef, auth layout.De
 // restore target).
 type RecordedSource interface {
 	RecordedSource(ctx context.Context) (src VolumeRef, ok bool, err error)
+}
+
+// withRecordedSource adds to owners the restore source that auth's record
+// names, so the delete releases the volume from it whether or not a root
+// still references its chunks (a target restored from a snapshot with no
+// data references none). A source without HEAD has nothing to release.
+func (c *BCatalog) withRecordedSource(ctx context.Context, auth layout.DeleteAuthority, self layout.VolumeID, owners []VolumeRef) ([]VolumeRef, error) {
+	rs, ok := auth.(RecordedSource)
+	if !ok {
+		return owners, nil
+	}
+	src, ok, err := rs.RecordedSource(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("chunkstore: the volume's recorded restore source: %w", err)
+	}
+	if !ok || src.ID == self {
+		return owners, nil
+	}
+	for _, o := range owners {
+		if o.ID == src.ID {
+			return owners, nil
+		}
+	}
+	if _, found, err := c.ReadHead(ctx, src); err != nil {
+		return nil, err
+	} else if !found {
+		return owners, nil
+	}
+	return append(owners, src), nil
 }
 
 // foreignOwners returns the volumes, other than h's own, whose chunks a
