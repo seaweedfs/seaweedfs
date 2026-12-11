@@ -97,6 +97,10 @@ var ErrClosed = errors.New("metadata cache is shut down")
 type MetadataResponseApplyOptions struct {
 	NotifyDirectories bool
 	InvalidateEntries bool
+	// renamedTo is where a rename moved its file when the event is the delete
+	// half split off it (see splitRenameDestination): alone, the half reads as
+	// an unlink.
+	renamedTo util.FullPath
 }
 
 var (
@@ -114,6 +118,8 @@ type directoryBuildState struct {
 	// removals the rebuild wipe declined as being of another file than the
 	// one cached; the replay checks them again against what it finds
 	declinedRemovals map[*filer_pb.SubscribeMetadataResponse]struct{}
+	// where the rename went of each delete half split off one
+	renamedTo map[*filer_pb.SubscribeMetadataResponse]util.FullPath
 	// discarded is set when the listing can no longer be trusted, for example
 	// after the mount's filer grant narrowed: the build must not publish it
 	discarded bool
@@ -1205,6 +1211,15 @@ func (inv EntryInvalidation) identifiedBy(entry *filer_pb.Entry) EntryInvalidati
 	return inv
 }
 
+// movedTo makes the unlink a rename's split-off delete half reports into the
+// rename away to dest it was; with no dest it is unchanged.
+func (inv EntryInvalidation) movedTo(dest util.FullPath) EntryInvalidation {
+	if dest != "" && inv.Deleted {
+		inv.Deleted, inv.RenamedTo, inv.LiveHardLinkId = false, dest, nil
+	}
+	return inv
+}
+
 // FileInode is the inode number of the file the event is about, or zero when
 // the event cannot tell it: no number recorded, or a hard link.
 func (inv EntryInvalidation) FileInode() uint64 {
@@ -1235,7 +1250,7 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 
 	var immediateErr error
 	for _, immediateEvent := range immediateEvents {
-		if immediateErr = mc.applyMetadataResponseDirect(ctx, immediateEvent, MetadataResponseApplyOptions{}, false); immediateErr != nil {
+		if immediateErr = mc.applyMetadataResponseDirect(ctx, immediateEvent, MetadataResponseApplyOptions{renamedTo: splitRenameDestination(resp, immediateEvent)}, false); immediateErr != nil {
 			break
 		}
 	}
@@ -1255,6 +1270,14 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 			continue
 		}
 		state.bufferedEvents = append(state.bufferedEvents, events...)
+		for _, event := range events {
+			if renamedTo := splitRenameDestination(resp, event); renamedTo != "" {
+				if state.renamedTo == nil {
+					state.renamedTo = make(map[*filer_pb.SubscribeMetadataResponse]util.FullPath)
+				}
+				state.renamedTo[event] = renamedTo
+			}
+		}
 		for _, declined := range mc.vacateDuringWipe(ctx, events) {
 			if state.declinedRemovals == nil {
 				state.declinedRemovals = make(map[*filer_pb.SubscribeMetadataResponse]struct{})
@@ -1368,7 +1391,9 @@ func (mc *MetaCache) applyMetadataSideEffects(resp *filer_pb.SubscribeMetadataRe
 		sideEffects.dirsToNotify = collectDirectoryNotifications(resp)
 	}
 	if options.InvalidateEntries {
-		sideEffects.invalidations = collectEntryInvalidations(resp)
+		for _, invalidation := range collectEntryInvalidations(resp) {
+			sideEffects.invalidations = append(sideEffects.invalidations, invalidation.movedTo(options.renamedTo))
+		}
 	}
 	for _, dirPath := range sideEffects.dirsToNotify {
 		mc.noteDirectoryUpdate(dirPath)
@@ -1491,7 +1516,7 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 	}
 	var removal EntryInvalidation
 	if oldPath != "" {
-		removal = removalBy(resp)
+		removal = removalBy(resp).movedTo(options.renamedTo)
 	}
 	err := mc.atomicUpdateEntryFromFilerLocked(ctx, oldPath, newEntry, allowUncachedInsert, resp.TsNs, removal)
 	if err == nil && hideNewPath {
@@ -1596,7 +1621,7 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		if snapshotTsNs != 0 && event.TsNs != 0 && event.TsNs <= snapshotTsNs {
 			continue
 		}
-		if err := mc.applyMetadataResponseDirect(ctx, event, MetadataResponseApplyOptions{}, true); err != nil {
+		if err := mc.applyMetadataResponseDirect(ctx, event, MetadataResponseApplyOptions{renamedTo: state.renamedTo[event]}, true); err != nil {
 			return err
 		}
 	}
@@ -1613,7 +1638,7 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		if event.TsNs < snapshotTsNs {
 			event.TsNs = snapshotTsNs
 		}
-		mc.applyMetadataSideEffects(event, MetadataResponseApplyOptions{InvalidateEntries: true})
+		mc.applyMetadataSideEffects(event, MetadataResponseApplyOptions{InvalidateEntries: true, renamedTo: state.renamedTo[event]})
 	}
 	return nil
 }
@@ -1697,6 +1722,20 @@ func metadataDeleteFragment(resp *filer_pb.SubscribeMetadataResponse) *filer_pb.
 		},
 		TsNs: resp.TsNs,
 	}
+}
+
+// splitRenameDestination returns where resp, a rename, moved its file when
+// half is the delete half routeMetadataResponse split off it; empty for any
+// other event.
+func splitRenameDestination(resp, half *filer_pb.SubscribeMetadataResponse) util.FullPath {
+	if half == resp || half.GetEventNotification().GetNewEntry() != nil {
+		return ""
+	}
+	newDir, hasNew := metadataNewParentDir(resp)
+	if !hasNew {
+		return ""
+	}
+	return newDir.Child(resp.EventNotification.NewEntry.Name)
 }
 
 func metadataCreateFragment(resp *filer_pb.SubscribeMetadataResponse) *filer_pb.SubscribeMetadataResponse {
