@@ -1572,10 +1572,14 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 	entry.Chunks = append(entry.GetChunks(), req.Chunks...)
 	if len(req.Chunks) > 0 {
 		entry.ClearContentDigest()
-		// New content moves the mtime, as a write does; one ahead of this
-		// filer's clock is not moved back.
-		if now := time.Now(); now.After(entry.Attr.Mtime) {
+		// New content moves the mtime and ctime, as a write does; one ahead of
+		// this filer's clock is not moved back.
+		now := time.Now()
+		if now.After(entry.Attr.Mtime) {
 			entry.Attr.Mtime = now
+		}
+		if now.After(entry.Attr.Ctime) {
+			entry.Attr.Ctime = now
 		}
 	}
 	so, err := fs.applyStorageDefaultsToEntry(ctx, entry)
