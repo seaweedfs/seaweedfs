@@ -254,8 +254,15 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	defer cancelFunc()
 	// RENAME_NOREPLACE is the filer's check, under its locks; a filer that
 	// does not make it would replace the target, so nothing is sent to one.
-	if in.Flags == RenameNoReplace && !wfs.filerHasCapability(ctx, filer_pb.CapabilityRenameNoReplace) {
-		return fuse.EINVAL
+	// A filer that cannot be asked is not one without the check: EINVAL would
+	// send the caller to a lookup-then-rename fallback.
+	if in.Flags == RenameNoReplace {
+		if checks, err := wfs.filerHasCapability(ctx, filer_pb.CapabilityRenameNoReplace); err != nil {
+			glog.V(0).Infof("Rename %s => %s: read the filer's capabilities: %v", oldPath, newPath, err)
+			return fuse.EIO
+		} else if !checks {
+			return fuse.EINVAL
+		}
 	}
 	oldEntry, _, status := wfs.maybeLoadEntry(ctx, oldPath)
 	if status != fuse.OK {

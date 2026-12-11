@@ -4,17 +4,15 @@ import (
 	"context"
 	"slices"
 
-	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 // filerHasCapability says whether the filer advertises name in
 // GetFilerConfigurationResponse.capabilities. The list is read on the first
-// call that needs it and kept for the mount's life; a failed read is not kept,
-// and answers false (the caller takes its path for an older filer), so the
-// next call reads again. A filer swapped or downgraded after the read is
-// caught by the *_checked field its replies must carry.
-func (wfs *WFS) filerHasCapability(ctx context.Context, name string) bool {
+// call that needs it and kept for the mount's life; a failed read is not kept
+// and is returned, so the next call reads again. A filer swapped or downgraded
+// after the read is caught by the *_checked field its replies must carry.
+func (wfs *WFS) filerHasCapability(ctx context.Context, name string) (bool, error) {
 	caps := wfs.filerCaps.Load()
 	if caps == nil {
 		var got []string
@@ -27,11 +25,10 @@ func (wfs *WFS) filerHasCapability(ctx context.Context, name string) bool {
 			return nil
 		})
 		if err != nil {
-			glog.V(0).Infof("read the filer's capabilities: %v", err)
-			return false
+			return false, err
 		}
 		wfs.filerCaps.Store(&got)
 		caps = &got
 	}
-	return slices.Contains(*caps, name)
+	return slices.Contains(*caps, name), nil
 }

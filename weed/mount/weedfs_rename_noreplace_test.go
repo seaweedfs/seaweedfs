@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
@@ -70,6 +72,23 @@ func TestNoReplaceRenameToFilerWithoutCheckIsRefusedBeforeSending(t *testing.T) 
 	}
 	if b := fake.stored("/checkpoints/b"); b.GetAttributes().GetInode() != 22 {
 		t.Fatalf("b = %v, want it as it was", b)
+	}
+}
+
+// A filer whose capabilities cannot be read is not one without the check:
+// EIO, not the EINVAL that sends the caller to a lookup-then-rename fallback.
+func TestNoReplaceRenameWhenCapabilitiesCannotBeReadFails(t *testing.T) {
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+	fake.capabilitiesErr = status.Error(codes.Internal, "configuration read failed")
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.EIO {
+		t.Fatalf("RENAME_NOREPLACE with unreadable capabilities = %v, want EIO", got)
+	}
+	if got := fake.renames.Load(); got != 0 {
+		t.Fatalf("renames sent = %d, want 0", got)
+	}
+	fake.capabilitiesErr = nil
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.OK {
+		t.Fatalf("RENAME_NOREPLACE once the capabilities read = %v, want OK", got)
 	}
 }
 
