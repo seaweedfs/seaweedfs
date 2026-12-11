@@ -20,10 +20,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
-// appendFiler keeps one stored entry, /dir/file. A create with a condition
-// that the entry is unchanged is refused when it changed; AppendToEntry places
-// its chunks at the stored end, as the filer does. With dropAppendReply the
-// append is stored and its reply lost.
+// appendFiler keeps one stored entry, /dir/file (nil: deleted). A create with
+// a condition that the entry is unchanged is refused when it changed;
+// AppendToEntry checks must_exist and expected_inode and places its chunks at
+// the stored end, as the filer does. With dropAppendReply the append is stored
+// and its reply lost. capabilities is what GetFilerConfiguration advertises;
+// with uncheckedReply the append does not say it checked the conditions, as a
+// filer that ignores them.
 type appendFiler struct {
 	slowDataFiler
 	mu              sync.Mutex
@@ -32,19 +35,33 @@ type appendFiler struct {
 	creates         atomic.Int32
 	dropAppendReply bool
 	failLookups     atomic.Bool // lookups fail as a lost connection
+	capabilities    []string
+	uncheckedReply  bool
+	lastAppend      *filer_pb.AppendToEntryRequest
 }
 
 func (s *appendFiler) entry() *filer_pb.Entry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stored == nil {
+		return nil
+	}
 	return proto.Clone(s.stored).(*filer_pb.Entry)
+}
+
+func (s *appendFiler) GetFilerConfiguration(ctx context.Context, req *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{Capabilities: s.capabilities}, nil
 }
 
 func (s *appendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	if s.failLookups.Load() {
 		return nil, status.Error(codes.Unavailable, "connection reset")
 	}
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: s.entry(), LogTsNs: 5000}, nil
+	entry := s.entry()
+	if entry == nil {
+		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: entry, LogTsNs: 5000}, nil
 }
 
 func (s *appendFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -64,12 +81,26 @@ func (s *appendFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntry
 func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
 	s.appends.Add(1)
 	s.mu.Lock()
+	s.lastAppend = proto.Clone(req).(*filer_pb.AppendToEntryRequest)
+	if req.MustExist && s.stored == nil {
+		s.mu.Unlock()
+		return nil, status.Error(codes.NotFound, "no entry to append to")
+	}
+	if req.ExpectedInode != 0 && s.stored.GetAttributes().GetInode() != req.ExpectedInode {
+		s.mu.Unlock()
+		return nil, status.Error(codes.FailedPrecondition, "stale inode")
+	}
+	if s.stored == nil {
+		// without must_exist the filer creates the entry, with a new inode
+		s.stored = &filer_pb.Entry{Name: req.EntryName, Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: appendFileInode + 100}}
+	}
 	appendChunks(s.stored, req.Chunks...)
 	s.mu.Unlock()
 	if s.dropAppendReply {
 		return nil, status.Error(codes.Unavailable, "connection reset after the request was sent")
 	}
-	return &filer_pb.AppendToEntryResponse{}, nil
+	checked := (req.MustExist || req.ExpectedInode != 0) && !s.uncheckedReply
+	return &filer_pb.AppendToEntryResponse{ConditionsChecked: checked}, nil
 }
 
 // appendChunks places chunks, each from offset 0, at entry's end.
@@ -104,6 +135,8 @@ var (
 	peerChunkFid = "5,01637037d6"
 )
 
+const appendFileInode = 77
+
 // newAppendFlush opens /dir/file holding firstRecord, with O_APPEND when
 // appendMode, lets another mount append peerRecord at the filer, then writes
 // ownRecord at the end the handle knows, as the kernel does for an O_APPEND
@@ -117,10 +150,11 @@ func newAppendFlush(t *testing.T, appendMode bool) (*WFS, *FileHandle, *appendFi
 
 	base := &filer_pb.Entry{
 		Name:       "file",
-		Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(firstRecord)), FileMode: 0100644},
+		Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(firstRecord)), FileMode: 0100644, Inode: appendFileInode},
 		Chunks:     []*filer_pb.FileChunk{{FileId: "4,01637037d6", Offset: 0, Size: uint64(len(firstRecord)), ModifiedTsNs: 1}},
 	}
-	fake := &appendFiler{slowDataFiler: slowDataFiler{volume: newVolumeStub(t)}, stored: proto.Clone(base).(*filer_pb.Entry)}
+	fake := &appendFiler{slowDataFiler: slowDataFiler{volume: newVolumeStub(t)}, stored: proto.Clone(base).(*filer_pb.Entry),
+		capabilities: []string{filer_pb.CapabilityAppendConditions}}
 	startFakeFiler(t, wfs, fake)
 	wfs.option.VolumeServerAccess = "direct"
 	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
