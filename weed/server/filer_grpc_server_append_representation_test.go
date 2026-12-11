@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/require"
@@ -382,4 +383,44 @@ func TestAppendToEntryAppendsAfterSparseTail(t *testing.T) {
 	var got bytes.Buffer
 	require.NoError(t, stream(&got))
 	require.Equal(t, []byte("old-\x00\x00\x00\x00\x00\x00new-"), got.Bytes(), "appended bytes must follow the sparse tail")
+}
+
+func TestAppendToEntryClearsContentMd5(t *testing.T) {
+	md5 := []byte("0123456789abcdef")
+	for _, tc := range []struct {
+		name    string
+		req     *filer_pb.AppendToEntryRequest
+		keepMd5 bool
+	}{
+		{name: "append", req: appendRepresentationRequest("/data", "append.txt")},
+		{name: "empty append", req: &filer_pb.AppendToEntryRequest{Directory: "/data", EntryName: "append.txt"}, keepMd5: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, store := newAppendLockServer(t)
+			close(store.release)
+			entry := newFileEntry(appendRepresentationPath, 1)
+			entry.Chunks = []*filer_pb.FileChunk{{FileId: "1,01637037d6", Size: 4}}
+			entry.FileSize = 4
+			entry.Md5 = md5
+			entry.Extended = map[string][]byte{
+				s3_constants.ExtETagKey:       []byte("30313233343536373839616263646566"),
+				s3_constants.ExtChecksumValue: []byte("AAAAAA=="),
+			}
+			store.entries[appendRepresentationPath] = entry
+
+			_, err := fs.AppendToEntry(context.Background(), tc.req)
+			require.NoError(t, err)
+
+			stored, err := fs.filer.FindEntry(context.Background(), appendRepresentationPath)
+			require.NoError(t, err)
+			if tc.keepMd5 {
+				require.Equal(t, md5, stored.Md5)
+				require.Contains(t, stored.Extended, s3_constants.ExtETagKey)
+			} else {
+				require.Nil(t, stored.Md5, "the MD5 of the content before the append")
+				require.NotContains(t, stored.Extended, s3_constants.ExtETagKey, "the S3 ETag of the content before the append")
+				require.NotContains(t, stored.Extended, s3_constants.ExtChecksumValue)
+			}
+		})
+	}
 }

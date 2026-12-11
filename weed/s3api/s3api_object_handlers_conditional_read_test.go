@@ -261,6 +261,32 @@ func TestRemoteObjectETagLocalChanges(t *testing.T) {
 	}
 }
 
+func TestRemoteObjectETagCutAndGrownBack(t *testing.T) {
+	s3a := &S3ApiServer{}
+	entry := &filer_pb.Entry{
+		Attributes:  &filer_pb.FuseAttributes{FileSize: 2048, Mtime: 101},
+		RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 2048, RemoteMtime: 100, RemoteETag: "old-origin"},
+	}
+	entry.MarkRemoteCut()
+	if got := s3a.getObjectETag(entry); got == `"old-origin"` {
+		t.Errorf("cut entry retained remote ETag")
+	}
+	r := httptest.NewRequest(http.MethodHead, "/bucket/object", nil)
+	r.Header.Set(s3_constants.IfNoneMatch, `"old-origin"`)
+	headers, code := parseConditionalHeaders(r)
+	if code != s3err.ErrNone {
+		t.Fatal(code)
+	}
+	if got := s3a.validateConditionalHeadersForReads(r, headers, entry, "bucket", "object"); got.ErrorCode != s3err.ErrNone {
+		t.Errorf("cut entry read: %v", got.ErrorCode)
+	}
+
+	entry.RemoteEntry.RemoteETag = "new-origin"
+	if got := s3a.getObjectETag(entry); got != `"new-origin"` {
+		t.Errorf("restamped entry ETag = %q", got)
+	}
+}
+
 func TestRemoteObjectETagFallback(t *testing.T) {
 	s3a := &S3ApiServer{}
 	entry := &filer_pb.Entry{

@@ -849,6 +849,50 @@ func TestDeleteChunkFromHoldersRenewsPerHolder(t *testing.T) {
 	}
 }
 
+// A holder that sends the headers of its answer to the cleanup delete and
+// then stalls the body holds the cleanup for cleanupDeleteTimeout only, and
+// the holders after it are still asked.
+func TestDeleteChunkFromHoldersDoesNotWaitOnAStalledHolder(t *testing.T) {
+	defer func(d time.Duration) { cleanupDeleteTimeout = d }(cleanupDeleteTimeout)
+	cleanupDeleteTimeout = 200 * time.Millisecond
+
+	release := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer stalled.Close()
+	defer close(release)
+	var deletes int32
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			atomic.AddInt32(&deletes, 1)
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer healthy.Close()
+
+	done := make(chan struct{})
+	go func() {
+		deleteChunkFromHolders(
+			[]string{strings.TrimPrefix(stalled.URL, "http://"), strings.TrimPrefix(healthy.URL, "http://")},
+			"1,0a0b0c0d",
+			"",
+			&ChunkedUploadOption{},
+		)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cleanup still waits on the stalled holder after 5s")
+	}
+	if got := atomic.LoadInt32(&deletes); got != 1 {
+		t.Fatalf("the holder after the stalled one got %d deletes, want 1", got)
+	}
+}
+
 // TestUploadChunkToHoldersMarksClientSource verifies that the gateway's own
 // fan-out writes are tagged as client traffic, so a volume server can tell
 // them apart from a primary-to-replica forward.

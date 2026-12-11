@@ -24,6 +24,7 @@ type fakeLifecycleClient struct {
 
 type scriptedResp struct {
 	outcome s3_lifecycle_pb.LifecycleDeleteOutcome
+	reason  string
 	err     error
 }
 
@@ -37,7 +38,7 @@ func (c *fakeLifecycleClient) LifecycleDelete(_ context.Context, _ *s3_lifecycle
 	if r.err != nil {
 		return nil, r.err
 	}
-	return &s3_lifecycle_pb.LifecycleDeleteResponse{Outcome: r.outcome}, nil
+	return &s3_lifecycle_pb.LifecycleDeleteResponse{Outcome: r.outcome, Reason: r.reason}, nil
 }
 
 func sampleMatch() router.Match {
@@ -56,7 +57,8 @@ func dispatchWithRetryFast(t *testing.T, ctx context.Context, c LifecycleClient,
 	// We can't override the package-private constants, but every test
 	// path here uses small attempt counts so even the production
 	// backoff is fine.
-	return dispatchWithRetry(ctx, c, nil, m, 0)
+	resp, err := dispatchWithRetry(ctx, c, nil, m, 0)
+	return resp.GetOutcome(), err
 }
 
 func TestDispatch_FirstAttemptSucceeds(t *testing.T) {

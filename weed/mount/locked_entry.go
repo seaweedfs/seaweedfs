@@ -4,7 +4,6 @@ import (
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 type LockedEntry struct {
@@ -16,7 +15,6 @@ type LockedEntry struct {
 
 // Native reads cannot decrypt S3 objects. Check the entry once per metadata
 // change so reads of ordinary files do not repeatedly scan their chunk list.
-// Any type other than SSE-S3 wins, since no mount option can read it.
 func (le *LockedEntry) sseType() filer_pb.SSEType {
 	le.RLock()
 	defer le.RUnlock()
@@ -25,43 +23,9 @@ func (le *LockedEntry) sseType() filer_pb.SSEType {
 
 func (le *LockedEntry) sseTypeLocked() filer_pb.SSEType {
 	le.sseCheck.Do(func() {
-		metadata := le.Entry.GetExtended()
-		algorithm := string(metadata[s3_constants.AmzServerSideEncryption])
-		_, sseC := metadata[s3_constants.SeaweedFSSSEIV]
-		_, sseKMS := metadata[s3_constants.SeaweedFSSSEKMSKey]
-		_, sseS3 := metadata[s3_constants.SeaweedFSSSES3Key]
-		switch {
-		case sseC && metadata[s3_constants.AmzServerSideEncryptionCustomerAlgorithm] != nil:
-			le.sse = filer_pb.SSEType_SSE_C
-		case sseKMS && algorithm == s3_constants.SSEAlgorithmKMS:
-			le.sse = filer_pb.SSEType_SSE_KMS
-		case sseS3 && algorithm == s3_constants.SSEAlgorithmAES256:
-			le.sse = filer_pb.SSEType_SSE_S3
-		default:
-			le.sse = filer_pb.SSEType_NONE
-		}
-		for _, chunk := range le.Entry.GetChunks() {
-			if t := chunk.GetSseType(); t != filer_pb.SSEType_NONE && (le.sse == filer_pb.SSEType_NONE || le.sse == filer_pb.SSEType_SSE_S3) {
-				le.sse = t
-			}
-		}
+		le.sse = le.Entry.SSEType()
 	})
 	return le.sse
-}
-
-// A file cut to zero bytes no longer holds the object's encrypted payload.
-func clearS3Encryption(entry *filer_pb.Entry) {
-	for _, key := range []string{
-		s3_constants.SeaweedFSSSEIV,
-		s3_constants.AmzServerSideEncryptionCustomerAlgorithm,
-		s3_constants.AmzServerSideEncryptionCustomerKeyMD5,
-		s3_constants.SeaweedFSSSEKMSKey,
-		s3_constants.AmzServerSideEncryptionAwsKmsKeyId,
-		s3_constants.SeaweedFSSSES3Key,
-		s3_constants.AmzServerSideEncryption,
-	} {
-		delete(entry.Extended, key)
-	}
 }
 
 func (le *LockedEntry) GetEntry() *filer_pb.Entry {
@@ -85,6 +49,14 @@ func (le *LockedEntry) UpdateEntry(fn func(entry *filer_pb.Entry)) *filer_pb.Ent
 	fn(le.Entry)
 	le.sseCheck = sync.Once{}
 	return le.Entry
+}
+
+// ClearContentDigest takes the entry lock: getxattr and listxattr read the
+// Extended map under it while a write drops the S3 digests from it.
+func (le *LockedEntry) ClearContentDigest() {
+	le.Lock()
+	defer le.Unlock()
+	le.Entry.ClearContentDigest()
 }
 
 func (le *LockedEntry) GetChunks() []*filer_pb.FileChunk {

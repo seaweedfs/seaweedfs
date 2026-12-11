@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"context"
 	"syscall"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func TestResolveDotNameForgottenInode(t *testing.T) {
 		inode := wfs.inodeToPath.Lookup(file, 1, false, false, 0, true)
 		wfs.inodeToPath.Forget(inode, 1, nil, nil)
 
-		path, gotInode, status := wfs.resolveDotName(inode, ".")
+		path, gotInode, status := wfs.resolveDotName(context.Background(), inode, ".")
 		if !retain {
 			if status != fuse.Status(syscall.ESTALE) {
 				t.Fatalf("without retention: status %v, want ESTALE", status)
@@ -57,7 +58,7 @@ func TestResolveDotNameForgottenPathTakenByAnotherInode(t *testing.T) {
 		t.Fatalf("test setup: path kept inode %d", inode)
 	}
 
-	if _, _, status := wfs.resolveDotName(inode, "."); status != fuse.Status(syscall.ESTALE) {
+	if _, _, status := wfs.resolveDotName(context.Background(), inode, "."); status != fuse.Status(syscall.ESTALE) {
 		t.Fatalf("status %v, want ESTALE", status)
 	}
 }
@@ -75,7 +76,7 @@ func TestResolveDotNameParent(t *testing.T) {
 		{top, "/buckets"},
 		{1, "/buckets"},
 	} {
-		path, possibleInode, status := wfs.resolveDotName(tc.inode, "..")
+		path, possibleInode, status := wfs.resolveDotName(context.Background(), tc.inode, "..")
 		if status != fuse.OK || path != tc.want || possibleInode != 0 {
 			t.Errorf("resolveDotName(%d, ..) = %q, %d, %v; want %q, 0, OK", tc.inode, path, possibleInode, status, tc.want)
 		}
@@ -159,7 +160,7 @@ func TestMovePathMovesAForgottenInode(t *testing.T) {
 	inode := table.Lookup("/a.txt", 1, false, false, 0, true)
 	table.Forget(inode, 1, nil, nil)
 
-	table.MovePath("/a.txt", "/b.txt")
+	table.MovePath("/a.txt", "/b.txt", 0)
 	if path, _ := table.GetForgottenPath(inode); path != "/b.txt" {
 		t.Fatalf("retained path %q, want /b.txt", path)
 	}
@@ -180,7 +181,7 @@ func TestLookupHandleRefusesAPathRenamedAway(t *testing.T) {
 	table.RetainForgotten(nfsExportForgottenInodes)
 	inode := table.Lookup("/a.txt", 1, false, false, 0, true)
 	table.Forget(inode, 1, nil, nil)
-	table.MovePath("/a.txt", "/b.txt")
+	table.MovePath("/a.txt", "/b.txt", 0)
 
 	if table.LookupHandle("/a.txt", inode, false) {
 		t.Fatal("LookupHandle registered the path the inode was renamed away from")
@@ -200,7 +201,7 @@ func TestMovePathOfAForgottenInodeDropsTheReplacedTarget(t *testing.T) {
 	table.Forget(inode, 1, nil, nil)
 	replaced := table.Lookup("/b.txt", 1, false, false, 0, true)
 
-	if source, target := table.MovePath("/a.txt", "/b.txt"); source != 0 || target != replaced {
+	if source, target := table.MovePath("/a.txt", "/b.txt", 0); source != 0 || target != replaced {
 		t.Fatalf("MovePath = %d, %d; want 0, %d", source, target, replaced)
 	}
 	if _, found := table.GetInode("/b.txt"); found {
@@ -210,7 +211,7 @@ func TestMovePathOfAForgottenInodeDropsTheReplacedTarget(t *testing.T) {
 		t.Fatal("LookupHandle refused the moved inode at the target")
 	}
 
-	if source, target := table.MovePath("/a.txt", "/b.txt"); source != 0 || target != 0 {
+	if source, target := table.MovePath("/a.txt", "/b.txt", 0); source != 0 || target != 0 {
 		t.Fatalf("redelivered MovePath = %d, %d; want 0, 0", source, target)
 	}
 	if got, _ := table.GetInode("/b.txt"); got != inode {

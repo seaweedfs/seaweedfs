@@ -4,10 +4,12 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path"
 	"sync"
 
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -87,6 +89,31 @@ func (s *FileStore) loadUsers() error {
 	if err := json.Unmarshal(data, &users); err != nil {
 		return fmt.Errorf("failed to parse user store file: %w", err)
 	}
+	var ids []struct{ Uid, Gid *uint32 }
+	if err := json.Unmarshal(data, &ids); err != nil {
+		return fmt.Errorf("failed to parse user store file: %w", err)
+	}
+
+	taken := make(map[uint32]bool)
+	for idx, user := range users {
+		if ids[idx].Uid != nil {
+			taken[user.Uid] = true
+		}
+	}
+	for idx, user := range users {
+		// An omitted Uid must not decode to 0, which grants root access.
+		if ids[idx].Uid == nil {
+			uid, ok := usernameUid(user.Username, taken)
+			if !ok {
+				return fmt.Errorf("no free Uid for sftp user %s, set one in the user store file", user.Username)
+			}
+			user.Uid = uid
+			glog.V(0).Infof("sftp user %s has no Uid, using %d", user.Username, user.Uid)
+		}
+		if ids[idx].Gid == nil {
+			user.Gid = user.Uid
+		}
+	}
 
 	// Clear existing users and add the loaded ones
 	s.users = make(map[string]*User)
@@ -109,6 +136,22 @@ func (s *FileStore) loadUsers() error {
 	}
 
 	return nil
+}
+
+// usernameUid picks an id in NewUser's range that stays the same across loads
+// and is not already taken by another account.
+func usernameUid(username string, taken map[uint32]bool) (uint32, bool) {
+	h := fnv.New32a()
+	h.Write([]byte(username))
+	n := h.Sum32() % 59000
+	for i := uint32(0); i < 59000; i++ {
+		uid := 1000 + (n+i)%59000
+		if !taken[uid] {
+			taken[uid] = true
+			return uid, true
+		}
+	}
+	return 0, false
 }
 
 // saveUsers saves users to the JSON file

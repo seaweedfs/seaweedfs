@@ -927,6 +927,9 @@ func TestObjectTransactionForwardsToOwner(t *testing.T) {
 	if err != nil || resp.Error != "" {
 		t.Fatalf("forwarded txn failed: err=%v resp=%q", err, resp.Error)
 	}
+	if resp.LogTsNs == 0 {
+		t.Errorf("forwarded txn should carry the owner's log_ts_ns")
+	}
 	if string(ownerStore.entries["/buckets/b/obj"].Extended["X-Amz-Meta-k"]) != "v" {
 		t.Errorf("owner should have applied the forwarded mutation: %v", ownerStore.entries["/buckets/b/obj"].Extended)
 	}
@@ -1211,5 +1214,187 @@ func TestObjectTransactionConditionPreferAltHonorsNullIsLatest(t *testing.T) {
 	}
 	if store.entries["/buckets/bkt/obj"] == nil {
 		t.Fatal("mutation did not apply over a null-is-latest .versions")
+	}
+}
+
+// A committed transaction returns the log position stamped under its lock,
+// ordered after an earlier write to the same path; a refused one returns 0.
+func TestObjectTransactionLogTsNs(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	fs, _ := newTxnTestServer(t, map[string]*filer.Entry{
+		"/buckets/b/obj": {
+			Attr:     filer.Attr{Inode: 1, Mtime: now, Crtime: now, Mode: 0644},
+			Extended: map[string][]byte{s3_constants.ExtETagKey: []byte("abc")},
+		},
+	})
+	ctx := context.Background()
+
+	upd, err := fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
+		Directory: "/buckets/b",
+		Entry: &filer_pb.Entry{
+			Name:       "obj",
+			Attributes: &filer_pb.FuseAttributes{Mtime: now.Unix() + 5, FileMode: 0644, Inode: 1},
+			Extended:   map[string][]byte{s3_constants.ExtETagKey: []byte("abc")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateEntry: %v", err)
+	}
+	if upd.LogTsNs == 0 {
+		t.Fatal("UpdateEntry returned no log_ts_ns")
+	}
+
+	txn := func(etag, mutationEtag string) *filer_pb.ObjectTransactionRequest {
+		m := &filer_pb.ObjectMutation{
+			Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/buckets/b", Name: "obj",
+			SetExtended: map[string][]byte{"X-Amz-Meta-k": []byte("v")},
+		}
+		if mutationEtag != "" {
+			m.Condition = one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{mutationEtag}})
+		}
+		return &filer_pb.ObjectTransactionRequest{
+			LockKey:   "/buckets/b/obj",
+			Condition: one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{etag}}),
+			Mutations: []*filer_pb.ObjectMutation{m},
+		}
+	}
+
+	resp, err := fs.ObjectTransaction(ctx, txn(`"abc"`, ""))
+	if err != nil || resp.Error != "" {
+		t.Fatalf("conditional txn: err=%v resp=%q", err, resp.GetError())
+	}
+	if resp.LogTsNs <= upd.LogTsNs {
+		t.Fatalf("txn log_ts_ns %d not after the preceding update's %d", resp.LogTsNs, upd.LogTsNs)
+	}
+
+	refused, err := fs.ObjectTransaction(ctx, txn(`"zzz"`, ""))
+	if err != nil {
+		t.Fatalf("refused txn: %v", err)
+	}
+	if refused.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED || refused.LogTsNs != 0 {
+		t.Fatalf("refused txn: code %v log_ts_ns %d, want PRECONDITION_FAILED and 0", refused.ErrorCode, refused.LogTsNs)
+	}
+
+	refused, err = fs.ObjectTransaction(ctx, txn(`"abc"`, `"zzz"`))
+	if err != nil {
+		t.Fatalf("refused mutation: %v", err)
+	}
+	if refused.FailedMutation == nil || refused.LogTsNs != 0 {
+		t.Fatalf("refused mutation: failed_mutation %v log_ts_ns %d, want set and 0", refused.FailedMutation, refused.LogTsNs)
+	}
+}
+
+// With the wall clock behind stamps already issued, each transaction's stamp
+// still follows its own event and the previous transaction's stamp.
+func TestObjectTransactionLogTsNsClockBehind(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	fs, store := newTxnTestServer(t, map[string]*filer.Entry{
+		"/buckets/b/obj": {Attr: filer.Attr{Inode: 1, Mtime: now, Crtime: now, Mode: 0644}},
+	})
+	prev := time.Now().Add(time.Hour).UnixNano()
+	fs.filer.LocalDeliveredThroughTsNs(prev)
+
+	for i := 0; i < 2; i++ {
+		resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+			LockKey: "/buckets/b/obj",
+			Mutations: []*filer_pb.ObjectMutation{{
+				Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/buckets/b", Name: "obj",
+				SetExtended: map[string][]byte{"X-Amz-Meta-k": []byte(strconv.Itoa(i))},
+			}},
+		})
+		if err != nil || resp.Error != "" {
+			t.Fatalf("txn %d: err=%v resp=%q", i, err, resp.GetError())
+		}
+		event := store.entries["/buckets/b/obj"].CommitTsNs
+		if event <= prev || resp.LogTsNs <= event {
+			t.Fatalf("txn %d: previous %d, event %d, log_ts_ns %d; want increasing", i, prev, event, resp.LogTsNs)
+		}
+		prev = resp.LogTsNs
+	}
+}
+
+// stepMetaLogClockBack leaves the wall clock d behind the filer's log history,
+// as after a backwards clock step: an issued claim ahead of now is a floor the
+// log's stamps must stay above.
+func stepMetaLogClockBack(f *filer.Filer, d time.Duration) int64 {
+	ahead := time.Now().Add(d).UnixNano()
+	f.LocalDeliveredThroughTsNs(ahead)
+	return ahead
+}
+
+// CreateEntry and UpdateEntry fence before their write: with the wall clock
+// behind the log, each fence is above the previous write's event on the key
+// and below its own.
+func TestCreateUpdateEntryLogTsNsAcrossClockStep(t *testing.T) {
+	fs, _ := newTxnTestServer(t, nil)
+	entry := func(mtime int64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileMode: 0644, Inode: 1}}
+	}
+
+	floor := stepMetaLogClockBack(fs.filer, time.Hour)
+	created, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/buckets/bkt", Entry: entry(1700000000)})
+	if err != nil || created.Error != "" {
+		t.Fatalf("CreateEntry: err=%v resp=%q", err, created.GetError())
+	}
+	createEv := created.MetadataEvent
+	if createEv == nil {
+		t.Fatal("CreateEntry logged no event")
+	}
+	if created.LogTsNs <= floor || created.LogTsNs >= createEv.TsNs {
+		t.Fatalf("CreateEntry log_ts_ns %d not between the log floor %d and its event %d", created.LogTsNs, floor, createEv.TsNs)
+	}
+
+	stepMetaLogClockBack(fs.filer, 2*time.Hour)
+	updated, err := fs.UpdateEntry(context.Background(), &filer_pb.UpdateEntryRequest{Directory: "/buckets/bkt", Entry: entry(1700000005)})
+	if err != nil {
+		t.Fatalf("UpdateEntry: %v", err)
+	}
+	updateEv := updated.MetadataEvent
+	if updateEv == nil {
+		t.Fatal("UpdateEntry logged no event")
+	}
+	if updated.LogTsNs <= createEv.TsNs || updated.LogTsNs >= updateEv.TsNs {
+		t.Fatalf("UpdateEntry log_ts_ns %d not between the create's event %d and its own %d", updated.LogTsNs, createEv.TsNs, updateEv.TsNs)
+	}
+}
+
+// A lookup's fence covers every event the returned entry reflects, also with
+// the wall clock behind the log, for found and missing entries alike.
+func TestLookupFenceAcrossClockStep(t *testing.T) {
+	fs, _ := newTxnTestServer(t, nil)
+	stepMetaLogClockBack(fs.filer, time.Hour)
+	created, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+		Directory: "/buckets/bkt",
+		Entry:     &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{Mtime: 1700000000, FileMode: 0644, Inode: 1}},
+	})
+	if err != nil || created.Error != "" || created.MetadataEvent == nil {
+		t.Fatalf("CreateEntry: err=%v resp=%q event=%v", err, created.GetError(), created.GetMetadataEvent())
+	}
+	createTsNs := created.MetadataEvent.TsNs
+
+	found, err := fs.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/bkt", Name: "obj"})
+	if err != nil {
+		t.Fatalf("LookupDirectoryEntry: %v", err)
+	}
+	if found.LogTsNs < createTsNs {
+		t.Fatalf("lookup fence %d below the create event %d its entry reflects", found.LogTsNs, createTsNs)
+	}
+
+	missing, err := fs.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/bkt", Name: "gone"})
+	if err != filer_pb.ErrNotFound {
+		t.Fatalf("missing lookup: %v", err)
+	}
+	if missing.LogTsNs < createTsNs {
+		t.Fatalf("missing lookup fence %d below the latest event %d", missing.LogTsNs, createTsNs)
+	}
+
+	batch, err := fs.LookupDirectoryEntries(context.Background(), &filer_pb.LookupDirectoryEntriesRequest{
+		Requests: []*filer_pb.LookupDirectoryEntryRequest{{Directory: "/buckets/bkt", Name: "obj"}},
+	})
+	if err != nil || len(batch.Results) != 1 || !batch.Results[0].Found {
+		t.Fatalf("LookupDirectoryEntries: err=%v resp=%v", err, batch)
+	}
+	if batch.Results[0].LogTsNs < createTsNs {
+		t.Fatalf("batch lookup fence %d below the create event %d its entry reflects", batch.Results[0].LogTsNs, createTsNs)
 	}
 }

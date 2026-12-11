@@ -165,8 +165,8 @@ func (at *ActiveTopology) GetAvailableDisks(taskType TaskType, excludeNodeID str
 	var available []*DiskInfo
 
 	for _, disk := range at.disks {
-		if disk.NodeID == excludeNodeID {
-			continue // Skip excluded node
+		if disk.NodeID == excludeNodeID || at.inMaintenanceUnsafe(disk) {
+			continue
 		}
 
 		if at.isDiskAvailable(disk, taskType) {

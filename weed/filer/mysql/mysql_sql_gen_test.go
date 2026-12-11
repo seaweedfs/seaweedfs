@@ -1,13 +1,17 @@
 package mysql
 
 import (
+	"reflect"
+	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer/abstract_sql"
 )
 
 func TestDefaultUpsertQueryUsesOnDuplicateKey(t *testing.T) {
 	gen := &SqlGenMysql{UpsertQueryTemplate: DefaultUpsertQuery}
-	got := gen.GetSqlInsert("filemeta")
+	got, _ := gen.GetSqlInsert("filemeta", abstract_sql.RowKey{}, nil)
 	if !strings.Contains(got, "ON DUPLICATE KEY UPDATE") {
 		t.Fatalf("expected ON DUPLICATE KEY UPDATE in default upsert, got: %s", got)
 	}
@@ -32,7 +36,7 @@ func TestDefaultCreateTableQueryRendersValidSql(t *testing.T) {
 
 func TestEmptyUpsertTemplateFallsBackToPlainInsert(t *testing.T) {
 	gen := &SqlGenMysql{}
-	got := gen.GetSqlInsert("filemeta")
+	got, _ := gen.GetSqlInsert("filemeta", abstract_sql.RowKey{}, nil)
 	if strings.Contains(got, "ON DUPLICATE KEY UPDATE") {
 		t.Fatalf("plain INSERT path should not contain ON DUPLICATE KEY UPDATE, got: %s", got)
 	}
@@ -40,7 +44,7 @@ func TestEmptyUpsertTemplateFallsBackToPlainInsert(t *testing.T) {
 
 func TestListSqlDefaultOrderingFollowsColumn(t *testing.T) {
 	gen := &SqlGenMysql{}
-	for _, got := range []string{gen.GetSqlListExclusive("filemeta"), gen.GetSqlListInclusive("filemeta")} {
+	for _, got := range listQueries(gen) {
 		if strings.Contains(got, "BINARY") {
 			t.Fatalf("default list query should not force BINARY, got: %s", got)
 		}
@@ -52,7 +56,7 @@ func TestListSqlDefaultOrderingFollowsColumn(t *testing.T) {
 
 func TestListSqlBinaryOrderingOnNonBinaryColumn(t *testing.T) {
 	gen := &SqlGenMysql{ForceBinaryCollation: true}
-	for _, got := range []string{gen.GetSqlListExclusive("filemeta"), gen.GetSqlListInclusive("filemeta")} {
+	for _, got := range listQueries(gen) {
 		if !strings.Contains(got, "ORDER BY BINARY `name` ASC") {
 			t.Fatalf("expected BINARY ordering, got: %s", got)
 		}
@@ -67,7 +71,7 @@ func TestListSqlBinaryOrderingOnNonBinaryColumn(t *testing.T) {
 
 func TestListSqlEscapesLikeWildcards(t *testing.T) {
 	gen := &SqlGenMysql{}
-	for _, got := range []string{gen.GetSqlListExclusive("filemeta"), gen.GetSqlListInclusive("filemeta")} {
+	for _, got := range listQueries(gen) {
 		if !strings.Contains(got, "LIKE ? ESCAPE '!'") {
 			t.Fatalf("list query must declare the escape char matching LikePattern, got: %s", got)
 		}
@@ -85,6 +89,55 @@ func TestIsBinaryCollation(t *testing.T) {
 	for _, c := range ci {
 		if isBinaryCollation(c) {
 			t.Fatalf("expected %q to be treated as non-binary", c)
+		}
+	}
+}
+
+func listQueries(gen *SqlGenMysql) []string {
+	exclusive, _ := gen.GetSqlListExclusive("filemeta", "/dir", "", "%", 10)
+	inclusive, _ := gen.GetSqlListInclusive("filemeta", "/dir", "", "%", 10)
+	return []string{exclusive, inclusive}
+}
+
+func TestStatementArguments(t *testing.T) {
+	key := abstract_sql.EntryRowKey("/dir", "name")
+	other := abstract_sql.EntryRowKey("/other", "file")
+	meta := []byte("meta")
+	column := map[string]interface{}{"dirhash": key.DirHash, "name": key.Name, "directory": key.Directory, "meta": meta}
+	plain, upsert := &SqlGenMysql{}, &SqlGenMysql{UpsertQueryTemplate: DefaultUpsertQuery}
+	type statement struct {
+		sql  string
+		args []interface{}
+	}
+	stmt := func(sql string, args []interface{}) statement { return statement{sql, args} }
+	for name, tc := range map[string]struct {
+		got  statement
+		want []interface{}
+	}{
+		"insert":          {stmt(plain.GetSqlInsert("t", key, meta)), []interface{}{key.DirHash, "name", "/dir", meta}},
+		"upsert":          {stmt(upsert.GetSqlInsert("t", key, meta)), []interface{}{key.DirHash, "name", "/dir", meta}},
+		"update":          {stmt(plain.GetSqlUpdate("t", key, meta)), []interface{}{meta, key.DirHash, "name", "/dir"}},
+		"find":            {stmt(plain.GetSqlFind("t", key)), []interface{}{key.DirHash, "name", "/dir"}},
+		"find batch":      {stmt(plain.GetSqlFindBatch("t", []abstract_sql.RowKey{key, other})), []interface{}{key.DirHash, "name", "/dir", other.DirHash, "file", "/other"}},
+		"delete":          {stmt(plain.GetSqlDelete("t", key)), []interface{}{key.DirHash, "name", "/dir"}},
+		"delete children": {stmt(plain.GetSqlDeleteFolderChildren("t", "/dir")), []interface{}{key.DirHash, "/dir"}},
+		"list exclusive":  {stmt(plain.GetSqlListExclusive("t", "/dir", "start", "p%", 10)), []interface{}{key.DirHash, "start", "/dir", "p%", int64(10)}},
+		"list inclusive":  {stmt(plain.GetSqlListInclusive("t", "/dir", "start", "p%", 10)), []interface{}{key.DirHash, "start", "/dir", "p%", int64(10)}},
+		"scan page":       {stmt(plain.GetSqlScanPage("t", key, 10)), []interface{}{key.DirHash, key.DirHash, "name", 10}},
+	} {
+		if !reflect.DeepEqual(tc.got.args, tc.want) {
+			t.Errorf("%s: args %v, want %v", name, tc.got.args, tc.want)
+		}
+		if n := strings.Count(tc.got.sql, "?"); n != len(tc.got.args) {
+			t.Errorf("%s: %d placeholders for %d args in %s", name, n, len(tc.got.args), tc.got.sql)
+		}
+		if name == "find batch" {
+			continue
+		}
+		for i, m := range regexp.MustCompile("(?:`(\\w+)` = )?\\?").FindAllStringSubmatch(tc.got.sql, -1) {
+			if want, ok := column[m[1]]; ok && i < len(tc.got.args) && !reflect.DeepEqual(tc.got.args[i], want) {
+				t.Errorf("%s: `%s` bound to %v, want %v", name, m[1], tc.got.args[i], want)
+			}
 		}
 	}
 }

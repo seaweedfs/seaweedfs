@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"net/http"
-	"strconv"
 	"sync"
 	"time"
 
@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 )
 
 var bufPool = sync.Pool{
@@ -30,22 +31,15 @@ var bufPool = sync.Pool{
 }
 
 func (fs *FilerServer) uploadRequestToChunks(ctx context.Context, w http.ResponseWriter, r *http.Request, reader io.Reader, chunkSize int32, fileName, contentType string, contentLength int64, so *operation.StorageOption) (fileChunks []*filer_pb.FileChunk, md5Hash hash.Hash, chunkOffset int64, uploadErr error, smallContent []byte) {
-	query := r.URL.Query()
-
 	isAppend := isAppend(r)
-	if query.Has("offset") {
-		offset := query.Get("offset")
-		offsetInt, err := strconv.ParseInt(offset, 10, 64)
-		if err != nil || offsetInt < 0 {
-			err = fmt.Errorf("invalid 'offset': '%s'", offset)
-			return nil, nil, 0, err, nil
-		}
-		if isAppend && offsetInt > 0 {
-			err = fmt.Errorf("cannot set offset when op=append")
-			return nil, nil, 0, err, nil
-		}
-		chunkOffset = offsetInt
+	offset, err := requestOffset(r)
+	if err != nil {
+		return nil, nil, 0, err, nil
 	}
+	if isAppend && offset > 0 {
+		return nil, nil, 0, fmt.Errorf("%s: cannot set offset when op=append", constants.ErrMsgInvalidOffset), nil
+	}
+	chunkOffset = offset
 
 	if isAppend && !so.SaveInside {
 		fullPath := fs.fixFilePath(ctx, r, fileName)
@@ -54,11 +48,15 @@ func (fs *FilerServer) uploadRequestToChunks(ctx context.Context, w http.Respons
 			return nil, nil, 0, fmt.Errorf("find entry for append %q: %w", fullPath, findErr), nil
 		}
 		if findErr == nil && entry != nil && !entry.IsDirectory() && entry.Remote == nil && len(entry.HardLinkId) == 0 && len(entry.GetChunks()) == 0 && (len(entry.Content) > 0 || entry.FileSize == 0) {
-			if entry.FileSize > uint64(len(entry.Content)) {
-				return nil, nil, 0, fmt.Errorf("inline file %q has inconsistent size: metadata=%d content=%d", fullPath, entry.FileSize, len(entry.Content)), nil
+			// The append starts at the file's size, which a truncate or setstat
+			// may have moved away from the content's length.
+			if entry.FileSize > math.MaxInt64 {
+				return nil, nil, 0, fmt.Errorf("inline file %q is too large to append to: size=%d", fullPath, entry.FileSize), nil
 			}
-
-			remainingInlineBudget := fs.option.SaveToFilerLimit - int64(len(entry.Content))
+			var remainingInlineBudget int64
+			if fs.option.SaveToFilerLimit > 0 && entry.FileSize < uint64(fs.option.SaveToFilerLimit) {
+				remainingInlineBudget = fs.option.SaveToFilerLimit - int64(entry.FileSize)
+			}
 			if remainingInlineBudget > 0 {
 				// Read at most the remaining inline budget. Reaching the limit means
 				// the resulting file must be chunked, even if this is also EOF.

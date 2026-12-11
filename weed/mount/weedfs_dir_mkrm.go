@@ -195,7 +195,10 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		if filer.IsNonEmptyFolderError(err) {
 			return fuse.Status(syscall.ENOTEMPTY)
 		}
-		return fuse.ENOENT
+		// The filer answers the delete of a missing entry as done, so the
+		// directory may still be there: not ENOENT, which rm -rf takes for
+		// a directory someone else removed.
+		return fuse.EIO
 	}
 
 	event := metadataDeleteEvent(string(dirFullPath), name, true)
@@ -212,8 +215,19 @@ func (wfs *WFS) Rmdir(cancel <-chan struct{}, header *fuse.InHeader, name string
 		targetEntry = proto.Clone(oldEntry).(*filer_pb.Entry)
 		wfs.mapPbIdFromFilerToLocal(targetEntry)
 	}
+	// The directory's change waiting for its save is not saved now. An open
+	// directory keeps showing its times.
+	var unsaved time.Time
+	if inode, found := wfs.inodeToPath.GetInode(entryFullPath); found && wfs.dirTimes != nil {
+		unsaved, _ = wfs.dirTimes.latest(inode)
+		wfs.dirTimes.drop(inode)
+	}
 	wfs.inodeToPath.RemovePath(entryFullPath, func(inode uint64) {
 		if targetEntry != nil {
+			if !unsaved.IsZero() && changedBefore(targetEntry, unsaved) {
+				targetEntry.Attributes.Mtime, targetEntry.Attributes.MtimeNs = unsaved.Unix(), int32(unsaved.Nanosecond())
+				targetEntry.Attributes.Ctime, targetEntry.Attributes.CtimeNs = unsaved.Unix(), int32(unsaved.Nanosecond())
+			}
 			wfs.rememberRemovedDir(inode, targetEntry)
 		}
 	})

@@ -54,9 +54,6 @@ func (fs *FilerServer) ownerKeepsOwnStore(key string) bool {
 func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest, fullpath util.FullPath) (*filer_pb.DeleteEntryResponse, bool, error) {
 	var ownerResp *filer_pb.DeleteEntryResponse
 	handled, err := fs.forwardToWriteOwner(ctx, entryRouteKey(fullpath), func(owner pb.ServerAddress) error {
-		if scopeKeepOnly(ctx) {
-			return status.Error(codes.PermissionDenied, "filer: scoped DeleteEntry cannot be forwarded to the write owner")
-		}
 		glog.V(2).InfofCtx(ctx, "DeleteEntry %s: forwarding to owner %s", fullpath, owner)
 		req.IsMoved = true
 		return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
@@ -64,6 +61,7 @@ func (fs *FilerServer) forwardDeleteEntry(ctx context.Context, req *filer_pb.Del
 			if e != nil {
 				return e
 			}
+			fs.awaitOwnerEvents(ctx, owner, forwardedWriteTsNs(forwarded.GetMetadataEvent(), 0))
 			ownerResp = forwarded
 			return nil
 		})
@@ -112,36 +110,41 @@ func (fs *FilerServer) forwardStreamRenameEntry(req *filer_pb.StreamRenameEntryR
 	ctx := stream.Context()
 	return fs.forwardToWriteOwner(ctx, entryRouteKey(oldPath), func(owner pb.ServerAddress) error {
 		glog.V(2).InfofCtx(ctx, "StreamRenameEntry %s: forwarding to owner %s", oldPath, owner)
-		req.IsMoved = true
-		return pb.WithFilerClient(true, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
-			forwarded, err := client.StreamRenameEntry(withCallerAuthContext(ctx), req)
-			if err != nil {
-				return err
-			}
-			var lastEventTsNs int64
-			for {
-				resp, recvErr := forwarded.Recv()
-				if recvErr == io.EOF {
-					fs.awaitOwnerEvents(ctx, owner, lastEventTsNs)
-					return nil
-				}
-				if recvErr != nil {
-					return recvErr
-				}
-				if resp.EventNotification == nil {
-					lastEventTsNs = resp.TsNs
-					continue
-				}
-				if sendErr := stream.Send(resp); sendErr != nil {
-					return sendErr
-				}
-			}
-		})
+		return fs.relayStreamRenameEntry(ctx, req, stream, owner)
 	})
 }
 
-// ownerEventsCatchUpCap bounds how long a forwarded rename waits for this
-// filer to replay the owner's events; past it the rename is answered anyway.
+// relayStreamRenameEntry has target apply the rename and relays its responses.
+func (fs *FilerServer) relayStreamRenameEntry(ctx context.Context, req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, target pb.ServerAddress) error {
+	req.IsMoved = true
+	return pb.WithFilerClient(true, 0, target, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+		forwarded, err := client.StreamRenameEntry(withCallerAuthContext(ctx), req)
+		if err != nil {
+			return err
+		}
+		var lastEventTsNs int64
+		for {
+			resp, recvErr := forwarded.Recv()
+			if recvErr == io.EOF {
+				fs.awaitOwnerEvents(ctx, target, lastEventTsNs)
+				return nil
+			}
+			if recvErr != nil {
+				return recvErr
+			}
+			if resp.EventNotification == nil {
+				lastEventTsNs = resp.TsNs
+				continue
+			}
+			if sendErr := stream.Send(resp); sendErr != nil {
+				return sendErr
+			}
+		}
+	})
+}
+
+// ownerEventsCatchUpCap bounds how long a forwarded write waits for this
+// filer to replay the owner's events; past it the write is answered anyway.
 const ownerEventsCatchUpCap = 5 * time.Second
 
 // ownerEventsPollInterval re-checks the owner's watermark, which can rise
@@ -150,12 +153,12 @@ const ownerEventsCatchUpCap = 5 * time.Second
 const ownerEventsPollInterval = 10 * time.Millisecond
 
 // awaitOwnerEvents waits until this filer has replayed the owner's metadata
-// log through tsNs. A forwarded rename stores its target on the owner only,
-// and a follow-up request for that target that this filer handles itself,
-// an unlink of a name it owns, would otherwise find nothing.
+// log through tsNs. A forwarded write lands on the owner only, and a
+// follow-up request this filer handles itself, the caller's next lookup or an
+// unlink of a name it owns, would otherwise find the entry missing or stale.
 func (fs *FilerServer) awaitOwnerEvents(ctx context.Context, owner pb.ServerAddress, tsNs int64) {
 	ma := fs.filer.MetaAggregator
-	if ma == nil || tsNs <= 0 {
+	if ma == nil || tsNs <= 0 || ma.SharesStore(owner) {
 		return
 	}
 	deadline := time.NewTimer(ownerEventsCatchUpCap)
@@ -173,10 +176,16 @@ func (fs *FilerServer) awaitOwnerEvents(ctx context.Context, owner pb.ServerAddr
 		case <-ctx.Done():
 			return
 		case <-deadline.C:
-			glog.WarningfCtx(ctx, "%s not replayed through %d after %v, answering the forwarded rename anyway", owner, tsNs, ownerEventsCatchUpCap)
+			glog.WarningfCtx(ctx, "%s not replayed through %d after %v, answering the forwarded write anyway", owner, tsNs, ownerEventsCatchUpCap)
 			return
 		}
 	}
+}
+
+// forwardedWriteTsNs is the owner's log position a forwarded write's answer
+// reflects: its event, or the fence of a write that logged none.
+func forwardedWriteTsNs(event *filer_pb.SubscribeMetadataResponse, logTsNs int64) int64 {
+	return max(event.GetTsNs(), logTsNs)
 }
 
 // forwardToWriteOwner sends the request to key's write owner so a single filer's

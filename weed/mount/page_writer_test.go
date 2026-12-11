@@ -14,14 +14,14 @@ type stubDirtyPages struct {
 	dirty     map[int64]bool
 }
 
-func (s *stubDirtyPages) ReadDirtyDataAt(data []byte, startOffset int64, tsNs int64) (maxStop int64) {
+func (s *stubDirtyPages) ReadDirtyDataAt(data []byte, startOffset int64, tsNs int64) (maxStop int64, err error) {
 	if !s.dirty[startOffset/s.chunkSize] {
-		return 0
+		return 0, nil
 	}
 	for i := range data {
 		data[i] = 'x'
 	}
-	return startOffset + int64(len(data))
+	return startOffset + int64(len(data)), nil
 }
 
 func TestPageWriterReadDirtyDataAtAcrossChunks(t *testing.T) {
@@ -47,7 +47,7 @@ func TestPageWriterReadDirtyDataAtAcrossChunks(t *testing.T) {
 				chunkSize:    chunkSize,
 				randomWriter: &stubDirtyPages{chunkSize: chunkSize, dirty: tt.dirty},
 			}
-			if got := pw.ReadDirtyDataAt(make([]byte, tt.size), tt.offset, 0); got != tt.want {
+			if got, err := pw.ReadDirtyDataAt(make([]byte, tt.size), tt.offset, 0); err != nil || got != tt.want {
 				t.Errorf("ReadDirtyDataAt(offset=%d, size=%d) = %d, want %d", tt.offset, tt.size, got, tt.want)
 			}
 		})

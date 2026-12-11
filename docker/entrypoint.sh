@@ -1,14 +1,5 @@
 #!/bin/sh
 
-# Enable FIPS 140-3 mode by default (Go 1.24+)
-# To disable: docker run -e GODEBUG=fips140=off ...
-# For strict mode: docker run -e GODEBUG=fips140=only ...
-# The default goes first: Go applies the last of repeated GODEBUG settings, so
-# the caller's fips140 value wins.
-# Transparent huge pages are a host-wide setting this image cannot change; to
-# turn them off for this process only, append GODEBUG=disablethp=1.
-export GODEBUG="fips140=on${GODEBUG:+,$GODEBUG}"
-
 # Fix permissions for mounted volumes
 # If /data is mounted from host, it might have different ownership
 # Fix this by ensuring seaweed user owns the directory
@@ -37,9 +28,53 @@ if [ "$(id -u)" = "0" ]; then
     fi
   fi
   
+  # A restrictive Docker daemon umask can leave these 0600, and the resolver
+  # then falls back to a nameserver on localhost once privileges are dropped.
+  for f in /etc/resolv.conf /etc/hosts; do
+    if [ -f "$f" ] && ! su-exec seaweed test -r "$f"; then
+      chmod a+r "$f" 2>/dev/null
+    fi
+  done
+
   # Use su-exec to drop privileges and run as seaweed user
   exec su-exec seaweed "$0" "$@"
 fi
+
+# FIPS 140-3 mode is on by default, for the Go processes and the Rust
+# binaries alike. To pick another mode: docker run -e WEED_FIPS_MODE=off (or
+# strict). A fips.mode in security.toml alone cannot change it, since Go
+# processes would still get this mode's fips140 and refuse to start.
+# WEED_FIPS_MODE_DEFAULT is the mode when nothing else sets one; set it empty
+# to leave every process in its own default (fips140=off for Go, off for Rust).
+# A fips140 the caller puts in GODEBUG still picks the mode, for the Rust
+# binaries as well, unless WEED_FIPS_MODE is set, but is deprecated and warns;
+# a Go process refuses to start when its fips140 differs from WEED_FIPS_MODE or
+# fips.mode.
+# Transparent huge pages are a host-wide setting this image cannot change; to
+# turn them off for this process only, append GODEBUG=disablethp=1.
+export WEED_FIPS_MODE_DEFAULT="${WEED_FIPS_MODE_DEFAULT-on}"
+godebug_fips140="$(printf '%s\n' "$GODEBUG" | tr ',' '\n' | sed -n 's/^fips140=/=/p' | tail -n 1)"
+case "$godebug_fips140" in
+  =off | =) WEED_FIPS_MODE_DEFAULT=off ;;
+  =on | =debug) WEED_FIPS_MODE_DEFAULT=on ;;
+  =only) WEED_FIPS_MODE_DEFAULT=strict ;;
+esac
+if [ -n "$godebug_fips140" ] && [ -z "$WEED_FIPS_MODE" ]; then
+  echo "Warning: choosing the FIPS mode with GODEBUG=fips140 is deprecated; set WEED_FIPS_MODE=off, on or strict, which also covers the Rust binaries when they start without this entrypoint." >&2
+fi
+case "${WEED_FIPS_MODE:-$WEED_FIPS_MODE_DEFAULT}" in
+  off) fips140=off ;;
+  on) fips140=on ;;
+  strict) fips140=only ;;
+  *) fips140= ;;
+esac
+export GODEBUG="${fips140:+fips140=$fips140}${fips140:+${GODEBUG:+,}}${GODEBUG}"
+
+for f in /etc/resolv.conf /etc/hosts; do
+  if [ -f "$f" ] && [ ! -r "$f" ]; then
+    echo "Warning: $f is not readable by uid $(id -u), so host name lookups may fail. Make it world-readable (0644)." >&2
+  fi
+done
 
 isArgPassed() {
   # Match both `-flag` and `--flag` (and their `=value` forms): the Go fla9

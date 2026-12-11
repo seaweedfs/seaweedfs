@@ -2,13 +2,18 @@ package weed_server
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"math"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +22,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/buffered_writer"
 	"golang.org/x/net/webdav"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -27,6 +34,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
@@ -113,13 +121,55 @@ func (h basicAuthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // putOutcomeKey carries the putOutcome a PUT's WebDavFileSystem calls fill
 type putOutcomeKey struct{}
 
-// putOutcome records whether OpenFile replaced an existing entry, so the PUT
+// putOutcome records whether the PUT replaced an existing entry (decided by
+// the create at open, or at Close for a file the open found), so the PUT
 // can answer 204 instead of 201, and the ETag of what Close committed:
 // webdav.Handler takes the ETag from a Stat made before Close
 type putOutcome struct {
 	replaced  bool
 	committed bool
 	etag      string
+	// mtime is the modification time the client sent in X-OC-Mtime (Unix
+	// seconds), 0 when it sent none; it replaces the upload time
+	mtime int64
+	// bodyErr is what cut the request body short: webdav.Handler closes the
+	// file even then, and Close must not take the upload for a finished one
+	bodyErr error
+}
+
+// putBody records in its outcome a request body that ended early
+type putBody struct {
+	io.ReadCloser
+	outcome *putOutcome
+}
+
+func (b putBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		b.outcome.bodyErr = err
+	}
+	return n, err
+}
+
+// putMtime is the X-OC-Mtime of the PUT behind ctx, or now when there is none
+func putMtime(ctx context.Context) int64 {
+	if outcome, ok := ctx.Value(putOutcomeKey{}).(*putOutcome); ok && outcome.mtime > 0 {
+		return outcome.mtime
+	}
+	return time.Now().Unix()
+}
+
+// parseOCMtime reads X-OC-Mtime as ownCloud and Nextcloud clients send it:
+// Unix seconds, possibly with a fraction; anything else is ignored
+func parseOCMtime(v string) int64 {
+	if v == "" {
+		return 0
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || !(f > 0 && f <= math.MaxInt32*4) {
+		return 0
+	}
+	return int64(f)
 }
 
 // putOutcomeWriter turns the 201 of a PUT that replaced a file into 204,
@@ -132,6 +182,11 @@ type putOutcomeWriter struct {
 }
 
 func (w *putOutcomeWriter) WriteHeader(code int) {
+	// the X-OC-Mtime was applied when the entry was created or its content
+	// committed
+	if code == http.StatusCreated && w.outcome.mtime > 0 {
+		w.Header().Set("X-OC-Mtime", "accepted")
+	}
 	if code == http.StatusCreated && w.outcome.committed {
 		if w.outcome.etag != "" {
 			w.Header().Set("ETag", `"`+w.outcome.etag+`"`)
@@ -155,7 +210,9 @@ func (w *putOutcomeWriter) Write(b []byte) (int, error) {
 
 // an overwriting MOVE or COPY removes the destination before reading the
 // source, so a destination that contains the source removes it too; a
-// destination under the source copies itself unless the copy is shallow
+// destination under the source copies itself unless the copy is shallow.
+// It also refuses PROPFIND Depth infinity on a collection, reads a missing
+// PROPFIND Depth as 1, and fixes up PUT and MOVE defaults.
 type copyMoveGuardHandler struct {
 	fs   webdav.FileSystem
 	next http.Handler
@@ -282,23 +339,134 @@ func (h copyMoveGuardHandler) moveHandler(r *http.Request) http.Handler {
 	return &inner
 }
 
+// contentTypeHandler answers a GET with the Content-Type PROPFIND reports as
+// DAV:getcontenttype (RFC 4918 15.5); webdav.Handler leaves it to
+// http.ServeContent, which guesses from the extension or the first bytes.
+func (h copyMoveGuardHandler) contentTypeHandler(w http.ResponseWriter, r *http.Request) http.Handler {
+	next, ok := h.next.(*webdav.Handler)
+	if !ok {
+		return h.next
+	}
+	inner := *next
+	failed := new(error)
+	inner.FileSystem = contentTypeFS{FileSystem: inner.FileSystem, header: w.Header(), read: r.Method != http.MethodHead, failed: failed}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inner.ServeHTTP(&remoteFailureWriter{ResponseWriter: w, r: r, failed: failed}, r)
+	})
+}
+
+type contentTypeFS struct {
+	webdav.FileSystem
+	header http.Header
+	read   bool   // the request reads the content, which may download it first
+	failed *error // why that download failed
+}
+
+func (f contentTypeFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	file, err := f.FileSystem.OpenFile(ctx, name, flag, perm)
+	wf, ok := file.(*WebDavFile)
+	if !ok || wf.info == nil || wf.info.IsDir() {
+		return file, err
+	}
+	// the entry Read serves, so the type, size and ETag belong to the bytes sent
+	entry, _, _, err := filer_pb.GetEntry(ctx, wf.fs, util.FullPath(wf.name))
+	if err != nil || entry == nil {
+		wf.Close()
+		if err == nil || err == filer_pb.ErrNotFound {
+			return nil, os.ErrNotExist
+		}
+		return nil, err
+	}
+	wf.entry = entry
+	// a file only its remote store holds is served as the entry the filer
+	// cached; HEAD answers from the remote object without downloading it
+	if f.read {
+		if err := wf.loadEntry(); err != nil {
+			wf.Close()
+			*f.failed = err
+			return nil, err
+		}
+		entry = wf.entry
+	}
+	served := servedFile{WebDavFile: wf, fi: toFileInfo(util.FullPath(wf.name), entry)}
+	if !served.fi.IsDir() {
+		f.header.Set("Content-Type", served.fi.contentType())
+	}
+	return served, nil
+}
+
+// servedFile answers Stat and Seek from the entry Read serves; WebDavFile
+// looks the path up again for each.
+type servedFile struct {
+	*WebDavFile
+	fi *FileInfo
+}
+
+func (f servedFile) Stat() (os.FileInfo, error) {
+	return f.fi, nil
+}
+
+func (f servedFile) Seek(offset int64, whence int) (int64, error) {
+	if whence == io.SeekEnd {
+		f.off = f.fi.Size() + offset
+		return f.off, nil
+	}
+	return f.WebDavFile.Seek(offset, whence)
+}
+
 func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a PUT that replaces a file answers 204 (RFC 9110 9.3.4); webdav.Handler
 	// always answers 201, so OpenFile reports a replace on the request
 	// context and the writer rewrites the status it sends
 	if r.Method == "PUT" {
-		outcome := &putOutcome{}
+		outcome := &putOutcome{mtime: parseOCMtime(r.Header.Get("X-OC-Mtime"))}
 		w = &putOutcomeWriter{ResponseWriter: w, outcome: outcome}
 		r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, outcome))
+		r.Body = putBody{ReadCloser: r.Body, outcome: outcome}
 	}
 	// RFC 4918 10.6: a missing Overwrite header means T, but webdav.Handler
 	// only overwrites on MOVE when it is set (golang/go#66059)
 	if r.Method == "MOVE" && len(r.Header.Values("Overwrite")) == 0 {
 		r.Header.Set("Overwrite", "T")
 	}
+	// webdav.Handler answers Depth infinity, and a PROPFIND without Depth,
+	// with the whole subtree in one response. Refuse infinity on a
+	// collection as RFC 4918 9.1 allows; a missing Depth, infinity in the
+	// RFC, lists one level instead so clients that leave it out keep working
+	if r.Method == "PROPFIND" {
+		switch r.Header.Get("Depth") {
+		case "infinity":
+			fi, err := h.fs.Stat(r.Context(), r.URL.Path)
+			if err == nil && fi.IsDir() {
+				w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?>`+"\n"+`<D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>`)
+				return
+			}
+			if err != nil && !os.IsNotExist(err) {
+				glog.V(1).Infof("webdav PROPFIND %s: %v", r.URL.Path, err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			// infinity on a file is Depth 0; never pass infinity on, in case
+			// the path has become a collection since the Stat above
+			r.Header.Set("Depth", "0")
+		case "":
+			r.Header.Set("Depth", "1")
+		}
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodPost:
+		if h.refuseEncryptedRead(w, r) {
+			return
+		}
+	}
 	next := h.next
 	if r.Method == "MOVE" {
 		next = h.moveHandler(r)
+	}
+	if r.Method == "GET" || r.Method == "HEAD" || r.Method == "POST" {
+		next = h.contentTypeHandler(w, r)
 	}
 	if r.Method == "MOVE" || r.Method == "COPY" {
 		// a foreign-host Destination is another server's problem: the webdav
@@ -326,6 +494,9 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			} else {
 				w.WriteHeader(http.StatusInternalServerError)
 			}
+			return
+		}
+		if r.Method == "COPY" && h.refuseEncryptedCopy(w, r, fi) {
 			return
 		}
 		// a file copied onto a collection URL ("dir/") is created without the
@@ -357,6 +528,12 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				}
 			}
 		}
+		// a COPY that will not overwrite an existing destination answers 412,
+		// and one with a Depth other than 0 or infinity 400, without reading
+		// the source
+		if d := r.Header.Get("Depth"); r.Method == "COPY" && (d == "" || d == "0" || d == "infinity") && !h.copyRefusedByOverwrite(r) && h.cacheRemoteSource(w, r, fi) {
+			return
+		}
 	}
 	next.ServeHTTP(w, r)
 }
@@ -377,7 +554,11 @@ type FileInfo struct {
 	mode         os.FileMode
 	modifiedTime time.Time
 	etag         string
+	md5          []byte // content MD5 when the filer has it
+	mimeType     string // Content-Type stored by S3 or filer uploads
 	isDirectory  bool
+	encrypted    bool // an S3 server-side encrypted file: the stored bytes are ciphertext
+	remoteOnly   bool // only a remote store holds the content; a read downloads it
 }
 
 func (fi *FileInfo) Name() string       { return fi.name }
@@ -395,6 +576,29 @@ func (fi *FileInfo) ETag(ctx context.Context) (string, error) {
 	return `"` + fi.etag + `"`, nil
 }
 
+// contentType picks Content-Type the way filer GET does.
+func (fi *FileInfo) contentType() string {
+	if fi.mimeType != "" {
+		return fi.mimeType
+	}
+	if ctype := mime.TypeByExtension(path.Ext(fi.name)); ctype != "" {
+		return ctype
+	}
+	return "application/octet-stream"
+}
+
+// ContentType is DAV:getcontenttype. Without it, webdav reads the first 512
+// bytes of every listed file whose extension it does not know, to sniff a
+// type. webdav puts the value into the PROPFIND XML as is, and the stored type
+// is whatever header the uploader sent, so it comes back XML-escaped.
+func (fi *FileInfo) ContentType(ctx context.Context) (string, error) {
+	var escaped strings.Builder
+	if err := xml.EscapeText(&escaped, []byte(fi.contentType())); err != nil {
+		return "", err
+	}
+	return escaped.String(), nil
+}
+
 type WebDavFile struct {
 	fs               *WebDavFileSystem
 	name             string
@@ -405,8 +609,20 @@ type WebDavFile struct {
 	reader           *filer.ChunkReadAt
 	bufWriter        *buffered_writer.BufferedWriteCloser
 	ctx              context.Context
-	created          bool  // this open created or replaced the entry, so a failed upload removes it
-	createdTsNs      int64 // commit stamp of that entry; a version another writer stored is kept
+	info             *FileInfo // what OpenFile found, for DeadProps; nil for created files
+	created          bool      // this open created the entry, so a failed upload removes it
+	replacing        bool      // Close replaces the file this open found with entry
+	createdTsNs      int64     // commit stamp of that entry; a version another writer stored is kept
+	// a file this open created or replaces, written front to back, is hashed
+	// as it is written, so its content MD5 can be stored; any other write
+	// leaves the MD5 unknown
+	hasher     hash.Hash
+	hashed     int64
+	hashBroken bool
+	writeErr   error                 // a write failed, so the upload is incomplete
+	saved      []*filer_pb.FileChunk // chunks this open uploaded
+	committing bool                  // Close got past its last flush
+	keptOver   *filer_pb.Entry       // the placeholder a cut-short upload is kept over
 }
 
 func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
@@ -531,6 +747,11 @@ func (fs *WebDavFileSystem) checkParentDir(ctx context.Context, dir string) erro
 	return nil
 }
 
+// createRetriedKey marks an OpenFile that already found its create's name
+// taken after a lookup saw it missing, so lookups and creates that keep
+// disagreeing end in os.ErrExist instead of another retry
+type createRetriedKey struct{}
+
 func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, flag int, perm os.FileMode) (webdav.File, error) {
 	glog.V(2).Infof("WebDavFileSystem.OpenFile %v %x", fullFilePath, flag)
 
@@ -548,8 +769,38 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		if err := fs.checkParentDir(ctx, dir); err != nil {
 			return nil, err
 		}
-		if err := fs.checkWritable(ctx, fullFilePath); err != nil {
+		old, err := fs.getEntry(ctx, fullFilePath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
+		}
+		if old != nil && !old.IsDirectory {
+			if err := fs.checkEntryProtected(ctx, fullFilePath, old); err != nil {
+				return nil, err
+			}
+		}
+		entry := &filer_pb.Entry{
+			Name:        name,
+			IsDirectory: perm&os.ModeDir > 0,
+			Attributes: &filer_pb.FuseAttributes{
+				Mtime:    putMtime(ctx),
+				Crtime:   time.Now().Unix(),
+				FileMode: uint32(perm),
+				Uid:      fs.option.Uid,
+				Gid:      fs.option.Gid,
+				TtlSec:   0,
+			},
+		}
+		// a file is replaced only when Close stores its successor, so an
+		// upload cut short leaves it as it was
+		if old != nil && !old.IsDirectory && flag&(os.O_TRUNC|os.O_EXCL) == os.O_TRUNC {
+			return &WebDavFile{
+				fs:        fs,
+				name:      fullFilePath,
+				entry:     entry,
+				bufWriter: buffered_writer.NewBufferedWriteCloser(fs.option.MaxMB * 1024 * 1024),
+				ctx:       ctx,
+				replacing: true,
+			}, nil
 		}
 
 		var resp *filer_pb.CreateEntryResponse
@@ -557,23 +808,16 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			var err error
 			resp, err = filer_pb.CreateEntryWithResponse(context.Background(), client, &filer_pb.CreateEntryRequest{
 				Directory: dir,
-				Entry: &filer_pb.Entry{
-					Name:        name,
-					IsDirectory: perm&os.ModeDir > 0,
-					Attributes: &filer_pb.FuseAttributes{
-						Mtime:    time.Now().Unix(),
-						Crtime:   time.Now().Unix(),
-						FileMode: uint32(perm),
-						Uid:      fs.option.Uid,
-						Gid:      fs.option.Gid,
-						TtlSec:   0,
-					},
-				},
-				OExcl:      flag&os.O_EXCL != 0,
+				Entry:     entry,
+				// a file stored since the lookup is replaced at Close instead
+				OExcl:      flag&os.O_EXCL != 0 || old == nil,
 				Signatures: []int32{fs.signature},
 			})
 			return err
 		})
+		if old == nil && flag&os.O_EXCL == 0 && errors.Is(err, filer_pb.ErrEntryAlreadyExists) && ctx.Value(createRetriedKey{}) == nil {
+			return fs.OpenFile(context.WithValue(ctx, createRetriedKey{}, true), fullFilePath, flag, perm)
+		}
 		if err != nil {
 			// a taken name — an exclusive create, or a file landing on a
 			// directory — is the os.ErrExist x/net/webdav answers 405 for
@@ -612,12 +856,14 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		fullFilePath += "/"
 	}
 
+	info, _ := fi.(*FileInfo)
 	return &WebDavFile{
 		fs:          fs,
 		name:        fullFilePath,
 		isDirectory: false,
 		bufWriter:   buffered_writer.NewBufferedWriteCloser(fs.option.MaxMB * 1024 * 1024),
 		ctx:         ctx,
+		info:        info,
 	}, nil
 
 }
@@ -761,8 +1007,20 @@ func (fs *WebDavFileSystem) stat(ctx context.Context, fullFilePath string) (os.F
 // contentETag is the filer ETag when it tells contents apart: one built from
 // chunks stored without a digest is shared by every file with as many chunks,
 // and one for inline content by every inline file, so those are tagged by the
-// inline bytes or by where the chunks are stored.
+// inline bytes or by where the chunks are stored. Inline content of another
+// size than the file (an SFTP setstat changes only the size) is tagged with
+// the size as well, which changes what is read; an MD5 stored with it may be
+// of the content alone.
 func contentETag(entry *filer_pb.Entry) string {
+	if isDroppedLocalCopy(entry) {
+		return remoteObjectETag(entry.RemoteEntry)
+	}
+	if inlineContentResized(entry) {
+		h := util.NewMd5()
+		fmt.Fprintf(h, "%d;", filer.FileSize(entry))
+		h.Write(entry.Content)
+		return fmt.Sprintf("resized-%x", h.Sum(nil))
+	}
 	if entry.Attributes == nil || entry.Attributes.Md5 == nil {
 		if len(entry.Content) > 0 {
 			return util.Md5String(entry.Content)
@@ -774,6 +1032,12 @@ func contentETag(entry *filer_pb.Entry) string {
 		}
 	}
 	return filer.ETag(entry)
+}
+
+// inlineContentResized reports whether entry is a file stored inline whose
+// size is not its content's: it reads cut, or followed by zeros.
+func inlineContentResized(entry *filer_pb.Entry) bool {
+	return len(entry.Content) > 0 && len(entry.GetChunks()) == 0 && filer.FileSize(entry) != uint64(len(entry.Content))
 }
 
 // chunkLayoutETag tags chunks by their file ids and placement: rewritten
@@ -796,7 +1060,11 @@ func toFileInfo(fullpath util.FullPath, entry *filer_pb.Entry) *FileInfo {
 		mode:         os.FileMode(entry.Attributes.FileMode),
 		modifiedTime: time.Unix(entry.Attributes.Mtime, 0),
 		etag:         contentETag(entry),
+		md5:          contentMd5(entry),
+		mimeType:     entry.Attributes.Mime,
 		isDirectory:  entry.IsDirectory,
+		encrypted:    !entry.IsDirectory && entry.SSEType() != filer_pb.SSEType_NONE,
+		remoteOnly:   !entry.IsDirectory && isDroppedLocalCopy(entry),
 	}
 
 	if fp == "/" {
@@ -838,6 +1106,11 @@ func (f *WebDavFile) saveDataAsChunk(reader io.Reader, name string, offset int64
 func (f *WebDavFile) Write(buf []byte) (int, error) {
 
 	glog.V(2).Infof("WebDavFileSystem.Write %v", f.name)
+	if f.writeErr != nil {
+		// the upload this write belongs to failed: flushing the buffer
+		// again would leave a gap where the failed write's bytes belong
+		return 0, f.writeErr
+	}
 
 	fullPath := util.FullPath(f.name)
 	dir, _ := fullPath.DirAndName()
@@ -874,13 +1147,23 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 
 			f.entry.Content = nil
 			f.entry.Chunks = append(f.entry.GetChunks(), chunk)
+			f.saved = append(f.saved, chunk)
 
 			return flushErr
 		}
 		f.bufWriter.CloseFunc = func() error {
+			f.committing = true
 
+			var manifests []*filer_pb.FileChunk
+			saveManifest := func(reader io.Reader, name string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
+				chunk, err := f.saveDataAsChunk(reader, name, offset, tsNs, size)
+				if err == nil {
+					manifests = append(manifests, chunk)
+				}
+				return chunk, err
+			}
 			// no chunk deleter here: a failed fold reports the blobs it saved
-			manifestedChunks, manifestErr := filer.MaybeManifestize(f.saveDataAsChunk, nil, f.entry.GetChunks())
+			manifestedChunks, manifestErr := filer.MaybeManifestize(saveManifest, nil, f.entry.GetChunks())
 			if manifestErr != nil {
 				// not good, but should be ok
 				glog.V(0).Infof("file %s close MaybeManifestize: %v", f.name, manifestErr)
@@ -888,11 +1171,42 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 				f.entry.Chunks = manifestedChunks
 			}
 
-			if err := f.fs.checkWritable(ctx, f.name); err != nil {
+			// checked after the manifest uploads, so a lock taken during
+			// them still refuses the commit
+			err := f.fs.checkWritable(ctx, f.name)
+			if err == nil && f.replacing {
+				// the create below would bring back a folder deleted meanwhile
+				err = f.fs.checkParentDir(ctx, dir)
+			}
+			if err != nil {
+				f.fs.deleteChunks(append(f.saved, manifests...))
 				return err
 			}
+
 			flushErr := f.fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-				f.entry.Attributes.Mtime = time.Now().Unix()
+				f.entry.Attributes.Mtime = putMtime(f.requestContext())
+				f.entry.Attributes.Md5 = f.contentMd5()
+
+				if f.replacing {
+					// as the create at open would have: the filer decides
+					// under its path lock whether this replaced a file
+					resp, err := filer_pb.CreateEntryWithResponse(ctx, client, &filer_pb.CreateEntryRequest{
+						Directory:  dir,
+						Entry:      f.entry,
+						Signatures: []int32{f.fs.signature},
+					})
+					if err != nil {
+						if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+							// refused before anything was stored
+							f.fs.deleteChunks(append(f.saved, manifests...))
+						}
+						return fmt.Errorf("create %s: %w", f.name, err)
+					}
+					if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok {
+						outcome.replaced = resp.GetMetadataEvent().GetEventNotification().GetOldEntry() != nil
+					}
+					return nil
+				}
 
 				request := &filer_pb.UpdateEntryRequest{
 					Directory:  dir,
@@ -900,7 +1214,20 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 					Signatures: []int32{f.fs.signature},
 				}
 
+				if f.keptOver != nil {
+					// a file stored over the placeholder since the check is not overwritten
+					request.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+						Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+						ExpectedEntry: f.keptOver,
+					}}}
+				}
 				if _, err := client.UpdateEntry(ctx, request); err != nil {
+					if f.keptOver != nil {
+						switch status.Code(err) {
+						case codes.FailedPrecondition, codes.NotFound:
+							f.fs.deleteChunks(append(f.saved, manifests...))
+						}
+					}
 					return fmt.Errorf("update %s: %v", f.name, err)
 				}
 
@@ -910,7 +1237,12 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 		}
 	}
 
+	f.hashWrite(buf)
 	written, err := f.bufWriter.Write(buf)
+	if err != nil || written != len(buf) {
+		f.hashBroken = true
+		f.writeErr = err
+	}
 
 	if err == nil {
 		f.entry.Attributes.FileSize = uint64(max(f.off+int64(written), int64(f.entry.Attributes.FileSize)))
@@ -930,10 +1262,21 @@ func (f *WebDavFile) Close() error {
 	if f.bufWriter == nil {
 		return nil
 	}
-	err := f.bufWriter.Close()
+	outcome, _ := f.requestContext().Value(putOutcomeKey{}).(*putOutcome)
+	if f.writeErr != nil || (f.created || f.replacing) && outcome != nil && outcome.bodyErr != nil {
+		return f.closeCutShort(outcome)
+	}
+	if f.replacing {
+		// sets up the upload when nothing was written: an empty body
+		// replaces the file too
+		if _, err := f.Write(nil); err != nil {
+			return err
+		}
+	}
+	err := f.closeUpload()
 
 	if f.entry != nil {
-		if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok && err == nil {
+		if outcome != nil && err == nil {
 			outcome.committed = true
 			outcome.etag = contentETag(f.entry)
 		}
@@ -944,30 +1287,125 @@ func (f *WebDavFile) Close() error {
 	return err
 }
 
+// closeCutShort ends a PUT whose body did not arrive or could not be stored
+// in full. A PUT truncates, so a file it replaces is kept as it was. A failed
+// upload keeps nothing: the flush removed the file this open created, and
+// committing would store over whatever another writer put at the path since.
+// A file it created whose body ended early keeps the bytes that arrived (a
+// body arrives in order, so they have no gap) unless another writer stored
+// over it since, and without the client's X-OC-Mtime, which describes the
+// finished file.
+func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
+	cause := f.writeErr
+	if cause == nil {
+		cause = outcome.bodyErr
+	}
+	if f.replacing {
+		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping the old file", f.name, f.off, cause)
+		f.fs.deleteChunks(f.saved)
+		return cause
+	}
+	if f.writeErr != nil {
+		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping nothing of it", f.name, f.off, cause)
+		f.fs.deleteChunks(f.saved)
+		return cause
+	}
+	stored, err := f.fs.getEntry(context.Background(), f.name)
+	if err != nil || stored.CommitTsNs != f.createdTsNs {
+		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): the path changed meanwhile, keeping it as it is", f.name, f.off, cause)
+		f.fs.deleteChunks(f.saved)
+		return cause
+	}
+	outcome.mtime = 0
+	f.keptOver = stored
+	_, err = f.Write(nil) // sets up the upload when nothing arrived
+	if err == nil {
+		err = f.closeUpload()
+	}
+	if err != nil {
+		glog.Errorf("webdav: PUT %s ended after %d bytes (%v): keeping them failed: %v", f.name, f.off, cause, err)
+	} else {
+		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping them", f.name, f.off, cause)
+	}
+	return cause
+}
+
+// closeUpload flushes what is buffered and commits the upload; a flush that
+// fails leaves the chunks this open saved to no entry
+func (f *WebDavFile) closeUpload() error {
+	err := f.bufWriter.Close()
+	if err != nil && !f.committing {
+		f.fs.deleteChunks(f.saved)
+	}
+	return err
+}
+
+// deleteChunks removes chunks an upload saved that no entry refers to
+func (fs *WebDavFileSystem) deleteChunks(chunks []*filer_pb.FileChunk) {
+	var fileIds []string
+	for _, chunk := range chunks {
+		fileIds = append(fileIds, chunk.GetFileIdString())
+	}
+	if len(fileIds) == 0 {
+		return
+	}
+	// the request may be gone, but Close holds the path's lock meanwhile
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	lookup := func(vids []string) (map[string]*operation.LookupResult, error) {
+		results := make(map[string]*operation.LookupResult)
+		err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.LookupVolume(ctx, &filer_pb.LookupVolumeRequest{VolumeIds: vids})
+			if err != nil {
+				return err
+			}
+			for vid, locs := range resp.LocationsMap {
+				result := &operation.LookupResult{VolumeOrFileId: vid}
+				for _, loc := range locs.Locations {
+					result.Locations = append(result.Locations, operation.Location{
+						Url:        loc.Url,
+						PublicUrl:  loc.PublicUrl,
+						DataCenter: loc.DataCenter,
+						GrpcPort:   int(loc.GrpcPort),
+					})
+				}
+				results[vid] = result
+			}
+			return nil
+		})
+		return results, err
+	}
+	for _, result := range operation.DeleteFileIdsWithLookupVolumeId(ctx, fs.option.GrpcDialOption, fileIds, false, lookup) {
+		if result.Error != "" {
+			glog.Warningf("webdav: delete unstored chunk %s: %s", result.FileId, result.Error)
+		}
+	}
+}
+
 func (f *WebDavFile) Read(p []byte) (readSize int, err error) {
 
 	glog.V(2).Infof("WebDavFileSystem.Read %v", f.name)
 
-	if f.entry == nil {
-		f.entry, _, _, err = filer_pb.GetEntry(context.Background(), f.fs, util.FullPath(f.name))
-	}
-	if f.entry == nil {
-		return 0, err
-	}
-	if err != nil {
+	if err = f.loadEntry(); err != nil {
 		return 0, err
 	}
 	fileSize := int64(filer.FileSize(f.entry))
-	if fileSize == 0 {
+	if f.off >= fileSize {
 		return 0, io.EOF
 	}
-	if len(f.entry.Content) > 0 {
-		if f.off >= int64(len(f.entry.Content)) {
-			return 0, io.EOF
-		}
-		readSize = copy(p, f.entry.Content[f.off:])
+	// Inline content is the file's first bytes, up to its size (a size-only
+	// shrink leaves the content); a larger size reads as zeros after it, from
+	// the chunk reader below.
+	if content := f.entry.Content; f.off < int64(len(content)) {
+		readSize = copy(p, content[f.off:min(int64(len(content)), fileSize)])
 		f.off += int64(readSize)
 		return readSize, nil
+	} else if len(content) > 0 && len(f.entry.GetChunks()) > 0 {
+		// Content next to chunks means different things to different
+		// writers: the chunks after it (a mount), or stale chunks a rewrite
+		// of the content left behind (filer.SaveInsideFiler). Serve the
+		// content alone, as before.
+		return 0, io.EOF
 	}
 	if f.visibleIntervals == nil {
 		f.visibleIntervals, err = filer.NonOverlappingVisibleIntervals(f.ctx, f.fs.filerClient.GetLookupFileIdFunction(), f.entry.GetChunks(), 0, fileSize)
@@ -992,6 +1430,31 @@ func (f *WebDavFile) Read(p []byte) (readSize int, err error) {
 
 	return
 
+}
+
+// loadEntry looks up the entry a read serves, refusing an encrypted one, and
+// has the filer cache content only a remote store holds.
+func (f *WebDavFile) loadEntry() (err error) {
+	if f.entry == nil {
+		f.entry, _, _, err = filer_pb.GetEntry(context.Background(), f.fs, util.FullPath(f.name))
+	}
+	if f.entry == nil {
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	if f.entry.SSEType() != filer_pb.SSEType_NONE {
+		return errEncryptedContent
+	}
+	if isDroppedLocalCopy(f.entry) {
+		cached, err := f.fs.cacheRemoteContent(f.requestContext(), f.name, f.entry)
+		if err != nil {
+			return err
+		}
+		f.entry = cached
+	}
+	return nil
 }
 
 func (f *WebDavFile) Readdir(count int) (ret []os.FileInfo, err error) {
@@ -1044,25 +1507,35 @@ func (f *WebDavFile) Seek(offset int64, whence int) (int64, error) {
 
 	ctx := f.requestContext()
 
-	var err error
+	base := f.off
 	switch whence {
 	case io.SeekStart:
-		f.off = 0
+		base = 0
+	case io.SeekCurrent:
 	case io.SeekEnd:
-		if fi, err := f.fs.stat(ctx, f.name); err != nil {
-			return 0, err
-		} else {
-			f.off = fi.Size()
+		fi, err := f.fs.stat(ctx, f.name)
+		if err != nil {
+			return f.off, err
 		}
+		base = fi.Size()
+	default:
+		return f.off, fmt.Errorf("seek %s: invalid whence %d", f.name, whence)
 	}
-	f.off += offset
-	return f.off, err
+	if base < 0 || offset < -base || offset > math.MaxInt64-base {
+		return f.off, fmt.Errorf("seek %s: position %d%+d is out of range", f.name, base, offset)
+	}
+	f.off = base + offset
+	return f.off, nil
 }
 
 func (f *WebDavFile) Stat() (os.FileInfo, error) {
 
 	glog.V(2).Infof("WebDavFile.Stat %v", f.name)
 
+	if f.replacing && f.entry != nil {
+		// what Close stores, whether or not the file it replaces is still there
+		return toFileInfo(util.FullPath(f.name), f.entry), nil
+	}
 	return f.fs.stat(f.requestContext(), f.name)
 }
 

@@ -28,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	s3remote "github.com/seaweedfs/seaweedfs/weed/remote_storage/s3"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/util/netguard"
 )
 
 // stubLookup returns a resolver func that maps the supplied hostnames to
@@ -48,10 +49,10 @@ func stubLookup(t *testing.T, mapping map[string][]net.IP) func(ctx context.Cont
 }
 
 func TestValidateRemoteEndpoint(t *testing.T) {
-	originalLookup := lookupIPAddrFunc
-	t.Cleanup(func() { lookupIPAddrFunc = originalLookup })
+	originalLookup := netguard.LookupIPAddr
+	t.Cleanup(func() { netguard.LookupIPAddr = originalLookup })
 
-	lookupIPAddrFunc = stubLookup(t, map[string][]net.IP{
+	netguard.LookupIPAddr = stubLookup(t, map[string][]net.IP{
 		"s3.us-east-1.amazonaws.com": {net.ParseIP("52.216.10.10")},
 		"internal.example.com":       {net.ParseIP("127.0.0.1")},
 		"linklocal.example.com":      {net.ParseIP("169.254.10.20")},
@@ -269,11 +270,11 @@ func TestValidateRemoteEndpoint(t *testing.T) {
 }
 
 func TestValidateRemoteEndpointResolverFailure(t *testing.T) {
-	originalLookup := lookupIPAddrFunc
-	t.Cleanup(func() { lookupIPAddrFunc = originalLookup })
+	originalLookup := netguard.LookupIPAddr
+	t.Cleanup(func() { netguard.LookupIPAddr = originalLookup })
 
 	resolveErr := errors.New("simulated DNS failure")
-	lookupIPAddrFunc = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+	netguard.LookupIPAddr = func(_ context.Context, _ string) ([]net.IPAddr, error) {
 		return nil, resolveErr
 	}
 
@@ -292,14 +293,14 @@ func TestValidateRemoteEndpointResolverFailure(t *testing.T) {
 // dial time). The dial path must refuse the loopback answer instead of
 // connecting to it.
 func TestGuardedDialerRebind(t *testing.T) {
-	originalLookup := lookupIPAddrFunc
-	t.Cleanup(func() { lookupIPAddrFunc = originalLookup })
+	originalLookup := netguard.LookupIPAddr
+	t.Cleanup(func() { netguard.LookupIPAddr = originalLookup })
 
 	const host = "rebind.example.com"
 	endpoint := "https://" + host + "/"
 
 	var calls atomic.Int32
-	lookupIPAddrFunc = func(_ context.Context, name string) ([]net.IPAddr, error) {
+	netguard.LookupIPAddr = func(_ context.Context, name string) ([]net.IPAddr, error) {
 		if name != host {
 			return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
 		}
@@ -399,10 +400,10 @@ func TestRemoteEndpointGuardCoversAzure(t *testing.T) {
 // host:port, since a scheme, path or query would move the upload to a different
 // URL through the format string.
 func TestValidateReplicaTarget(t *testing.T) {
-	originalLookup := lookupIPAddrFunc
-	t.Cleanup(func() { lookupIPAddrFunc = originalLookup })
+	originalLookup := netguard.LookupIPAddr
+	t.Cleanup(func() { netguard.LookupIPAddr = originalLookup })
 
-	lookupIPAddrFunc = stubLookup(t, map[string][]net.IP{
+	netguard.LookupIPAddr = stubLookup(t, map[string][]net.IP{
 		"peer.example.com":      {net.ParseIP("10.0.0.7")},
 		"loop.example.com":      {net.ParseIP("127.0.0.1")},
 		"linklocal.example.com": {net.ParseIP("169.254.169.254")},
@@ -497,9 +498,9 @@ func TestGuardedRemoteClientAzureBuildsGuardedClient(t *testing.T) {
 // inline gcs credentials is the endpoint the guard validates, so a loopback
 // token_uri is refused while the Google default passes.
 func TestGuardedRemoteClientGuardsGcsTokenURL(t *testing.T) {
-	originalLookup := lookupIPAddrFunc
-	t.Cleanup(func() { lookupIPAddrFunc = originalLookup })
-	lookupIPAddrFunc = stubLookup(t, map[string][]net.IP{
+	originalLookup := netguard.LookupIPAddr
+	t.Cleanup(func() { netguard.LookupIPAddr = originalLookup })
+	netguard.LookupIPAddr = stubLookup(t, map[string][]net.IP{
 		"oauth2.googleapis.com": {net.ParseIP("142.250.72.10")},
 	})
 
@@ -568,9 +569,9 @@ func TestCheckGcsCredentials(t *testing.T) {
 // TestGuardedDialerLiteralBlocked confirms that a literal blocked IP target
 // is refused without any DNS lookup.
 func TestGuardedDialerLiteralBlocked(t *testing.T) {
-	originalLookup := lookupIPAddrFunc
-	t.Cleanup(func() { lookupIPAddrFunc = originalLookup })
-	lookupIPAddrFunc = func(_ context.Context, name string) ([]net.IPAddr, error) {
+	originalLookup := netguard.LookupIPAddr
+	t.Cleanup(func() { netguard.LookupIPAddr = originalLookup })
+	netguard.LookupIPAddr = func(_ context.Context, name string) ([]net.IPAddr, error) {
 		t.Fatalf("resolver should not be called for IP literal target, got lookup of %q", name)
 		return nil, nil
 	}
@@ -588,14 +589,14 @@ func TestGuardedDialerLiteralBlocked(t *testing.T) {
 
 // TestGuardedReplicaDialerRebind confirms the replica upload's dial-time guard
 // refuses a hostname that rebinds to loopback after validateReplicaTarget, yet
-// keeps letting private peers through (allowPrivate).
+// keeps letting private peers through (netguard.Private).
 func TestGuardedReplicaDialerRebind(t *testing.T) {
-	originalLookup := lookupIPAddrFunc
-	t.Cleanup(func() { lookupIPAddrFunc = originalLookup })
+	originalLookup := netguard.LookupIPAddr
+	t.Cleanup(func() { netguard.LookupIPAddr = originalLookup })
 
 	const host = "replica.example.com"
 	var calls atomic.Int32
-	lookupIPAddrFunc = func(_ context.Context, name string) ([]net.IPAddr, error) {
+	netguard.LookupIPAddr = func(_ context.Context, name string) ([]net.IPAddr, error) {
 		if name != host {
 			return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
 		}
@@ -610,7 +611,7 @@ func TestGuardedReplicaDialerRebind(t *testing.T) {
 		t.Fatalf("public replica target should validate, got %v", err)
 	}
 	// The dial then re-resolves to loopback and must refuse it.
-	dial := guardedDialerPolicy(host+":8080", true)
+	dial := netguard.DialContext(host+":8080", netguard.Private)
 	conn, err := dial(context.Background(), "tcp", host+":8080")
 	if conn != nil {
 		conn.Close()
@@ -624,7 +625,7 @@ func TestGuardedReplicaDialerRebind(t *testing.T) {
 	// fails on the already-cancelled context) rather than blocked as private.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, perr := guardedDialerPolicy("10.0.0.5:80", true)(ctx, "tcp", "10.0.0.5:80"); perr != nil && strings.Contains(perr.Error(), "private") {
+	if _, perr := netguard.DialContext("10.0.0.5:80", netguard.Private)(ctx, "tcp", "10.0.0.5:80"); perr != nil && strings.Contains(perr.Error(), "private") {
 		t.Fatalf("private peer must be allowed by the replica dialer, got %v", perr)
 	}
 }
@@ -998,11 +999,11 @@ func guardedCacheTest(t *testing.T, ips map[string][]net.IP) *atomic.Int64 {
 	t.Helper()
 	remote_storage.ResetRemoteStorageClients()
 	t.Cleanup(remote_storage.ResetRemoteStorageClients)
-	original := lookupIPAddrFunc
-	t.Cleanup(func() { lookupIPAddrFunc = original })
+	original := netguard.LookupIPAddr
+	t.Cleanup(func() { netguard.LookupIPAddr = original })
 	var lookups atomic.Int64
 	stub := stubLookup(t, ips)
-	lookupIPAddrFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	netguard.LookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
 		lookups.Add(1)
 		return stub(ctx, host)
 	}

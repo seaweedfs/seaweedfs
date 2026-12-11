@@ -292,3 +292,71 @@ func TestEnsureCleanEcStartClearsHolderOutsidePlanViaMaster(t *testing.T) {
 	_, statusErr := holderClient.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: volumeID})
 	require.NoError(t, statusErr, "the plain replica must survive the cleanup")
 }
+
+// cancelOnUnfencedTeardownServer has no EC shards mounted and cancels the
+// attempt as soon as an unfenced teardown reaches it.
+type cancelOnUnfencedTeardownServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	cancelTask context.CancelFunc
+
+	mu              sync.Mutex
+	unfencedDeletes int
+	markedWritable  int
+}
+
+func (f *cancelOnUnfencedTeardownServer) VolumeEcShardsUnmount(ctx context.Context, req *volume_server_pb.VolumeEcShardsUnmountRequest) (*volume_server_pb.VolumeEcShardsUnmountResponse, error) {
+	if req.EncodeTsNs == 0 {
+		f.cancelTask()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return &volume_server_pb.VolumeEcShardsUnmountResponse{}, nil
+}
+
+func (f *cancelOnUnfencedTeardownServer) VolumeEcShardsDelete(_ context.Context, req *volume_server_pb.VolumeEcShardsDeleteRequest) (*volume_server_pb.VolumeEcShardsDeleteResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if req.EncodeTsNs == 0 {
+		f.unfencedDeletes++
+	}
+	return &volume_server_pb.VolumeEcShardsDeleteResponse{FullTeardownDone: true}, nil
+}
+
+func (f *cancelOnUnfencedTeardownServer) VolumeEcShardsInfo(_ context.Context, req *volume_server_pb.VolumeEcShardsInfoRequest) (*volume_server_pb.VolumeEcShardsInfoResponse, error) {
+	return nil, fmt.Errorf("EC volume %d not found", req.VolumeId)
+}
+
+func (f *cancelOnUnfencedTeardownServer) VolumeMarkWritable(_ context.Context, _ *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.markedWritable++
+	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
+}
+
+// Once the attempt is cancelled a replacement may install newer shards, so the
+// rollback's unfenced teardown must stop rather than finish on a fresh context.
+func TestRollbackDistributeStopsUnfencedTeardownOnCancel(t *testing.T) {
+	taskCtx, cancelTask := context.WithCancel(context.Background())
+	defer cancelTask()
+	server := &cancelOnUnfencedTeardownServer{cancelTask: cancelTask}
+	lis, port := listenLoopback(t)
+	grpcServer := grpc.NewServer()
+	volume_server_pb.RegisterVolumeServerServer(grpcServer, server)
+	go grpcServer.Serve(lis)
+	t.Cleanup(grpcServer.Stop)
+
+	node := string(pb.NewServerAddressFromLocation(&master_pb.Location{Url: fmt.Sprintf("127.0.0.1:%d", port), GrpcPort: uint32(port)}))
+	task := newMasterHolderCleanupTask(nil, node, 147, "ec", node)
+	task.encodeTsNs = time.Now().UnixNano()
+	task.readonlyReplicas = []pb.ServerAddress{pb.ServerAddress(node)}
+
+	task.rollbackDistribute(taskCtx)
+
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	require.Zero(t, server.unfencedDeletes, "the cancelled attempt must not finish the unfenced teardown")
+	require.Zero(t, server.markedWritable, "the source stays readonly for the next encode")
+}

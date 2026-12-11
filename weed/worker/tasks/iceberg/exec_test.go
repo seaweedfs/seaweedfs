@@ -42,6 +42,12 @@ type fakeFilerServer struct {
 	entries      map[string]map[string]*filer_pb.Entry // dir → name → entry
 	beforeUpdate func(*fakeFilerServer, *filer_pb.UpdateEntryRequest) error
 	beforeLookup func(*fakeFilerServer, *filer_pb.LookupDirectoryEntryRequest)
+	// runs before a delete applies, without the lock, so it can change entries
+	beforeDelete func(*fakeFilerServer, *filer_pb.DeleteEntryRequest)
+	// runs before a create applies, without the lock, so it can change entries
+	beforeCreate func(*fakeFilerServer, *filer_pb.CreateEntryRequest)
+	// applies the next update but answers with an error, as a lost reply does
+	loseUpdateReply bool
 
 	// Set by enableAssign to serve AssignVolume against a fake volume server.
 	assignVolumeServer string
@@ -145,7 +151,11 @@ func (f *fakeFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream g
 func (f *fakeFilerServer) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	f.mu.Lock()
 	f.createCalls++
+	beforeCreate := f.beforeCreate
 	f.mu.Unlock()
+	if beforeCreate != nil {
+		beforeCreate(f, req)
+	}
 
 	f.putEntry(req.Directory, req.Entry.Name, req.Entry)
 	return &filer_pb.CreateEntryResponse{}, nil
@@ -189,10 +199,20 @@ func (f *fakeFilerServer) UpdateEntry(_ context.Context, req *filer_pb.UpdateEnt
 	}
 
 	dirEntries[req.Entry.Name] = req.Entry
+	if f.loseUpdateReply {
+		f.loseUpdateReply = false
+		return nil, status.Error(codes.Unavailable, "connection reset after the update applied")
+	}
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
 
 func (f *fakeFilerServer) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	f.mu.Lock()
+	beforeDelete := f.beforeDelete
+	f.mu.Unlock()
+	if beforeDelete != nil {
+		beforeDelete(f, req)
+	}
 	f.mu.Lock()
 	f.deleteCalls++
 
@@ -233,13 +253,13 @@ func (f *fakeFilerServer) Ping(_ context.Context, _ *filer_pb.PingRequest) (*fil
 }
 
 // startFakeFiler starts a gRPC server and returns a connected client.
-func startFakeFiler(t *testing.T) (*fakeFilerServer, filer_pb.SeaweedFilerClient) {
+func startFakeFiler(t testing.TB) (*fakeFilerServer, filer_pb.SeaweedFilerClient) {
 	t.Helper()
 	fakeServer, client, _ := startFakeFilerWithAddress(t)
 	return fakeServer, client
 }
 
-func startFakeFilerWithAddress(t *testing.T) (*fakeFilerServer, filer_pb.SeaweedFilerClient, string) {
+func startFakeFilerWithAddress(t testing.TB) (*fakeFilerServer, filer_pb.SeaweedFilerClient, string) {
 	t.Helper()
 	fakeServer := newFakeFilerServer()
 
@@ -317,6 +337,8 @@ type tableSetup struct {
 	// commit as the delete files (sequence number 2) is one they must not
 	// delete from.
 	DataSequenceNumbers map[string]int64
+	// Properties are the table's properties.
+	Properties iceberg.Properties
 }
 
 func (ts tableSetup) tablePath() string {
@@ -341,10 +363,10 @@ func (ts tableSetup) fileRef(elem ...string) string {
 // populateTable creates the directory hierarchy and metadata entries in the
 // fake filer for a table, writes manifest files referenced by snapshots,
 // and returns the built metadata.
-func populateTable(t *testing.T, fs *fakeFilerServer, setup tableSetup) table.Metadata {
+func populateTable(t testing.TB, fs *fakeFilerServer, setup tableSetup) table.Metadata {
 	t.Helper()
 
-	meta := buildTestMetadata(t, setup.Snapshots, setup.Refs, setup.Age, nil, setup.Schema, setup.Spec)
+	meta := buildTestMetadata(t, setup.Snapshots, setup.Refs, setup.Age, setup.Properties, setup.Schema, setup.Spec)
 	fullMetadataJSON, err := json.Marshal(meta)
 	if err != nil {
 		t.Fatalf("marshal metadata: %v", err)
@@ -1211,7 +1233,25 @@ func dropManifestListFormatVersion(t *testing.T, fs *fakeFilerServer, dir, name 
 
 func TestRewriteManifestsExecution(t *testing.T) {
 	fs, client := startFakeFiler(t)
+	setup := populateSmallManifests(t, fs)
 
+	handler := NewHandler(nil)
+	config := Config{
+		MinInputFiles:    3, // threshold to trigger rewrite (5 >= 3)
+		MaxCommitRetries: 3,
+	}
+
+	result, _, err := handler.rewriteManifests(context.Background(), client, setup.BucketName, setup.tablePath(), config)
+	if err != nil {
+		t.Fatalf("rewriteManifests failed: %v", err)
+	}
+	checkRewrittenManifests(t, fs, client, setup, result)
+}
+
+// populateSmallManifests makes a table whose one snapshot lists five small
+// manifests, so a manifest rewrite has something to merge.
+func populateSmallManifests(t *testing.T, fs *fakeFilerServer) tableSetup {
+	t.Helper()
 	now := time.Now().UnixMilli()
 
 	// Create a table with a single snapshot — we'll add extra small manifests
@@ -1282,18 +1322,11 @@ func TestRewriteManifestsExecution(t *testing.T) {
 		Attributes: &filer_pb.FuseAttributes{Mtime: time.Now().Unix()},
 		Content:    mlBuf.Bytes(),
 	})
+	return setup
+}
 
-	handler := NewHandler(nil)
-	config := Config{
-		MinInputFiles:    3, // threshold to trigger rewrite (5 >= 3)
-		MaxCommitRetries: 3,
-	}
-
-	result, _, err := handler.rewriteManifests(context.Background(), client, setup.BucketName, setup.tablePath(), config)
-	if err != nil {
-		t.Fatalf("rewriteManifests failed: %v", err)
-	}
-
+func checkRewrittenManifests(t *testing.T, fs *fakeFilerServer, client filer_pb.SeaweedFilerClient, setup tableSetup, result string) {
+	t.Helper()
 	if !strings.Contains(result, "rewrote 5 manifests into 1") {
 		t.Errorf("expected '5 manifests into 1', got %q", result)
 	}
@@ -2212,6 +2245,56 @@ func TestPersistPlanningIndexUsesMetadataXattrCASGuard(t *testing.T) {
 	}
 }
 
+// A plan that retries after losing a race merges the sections stored then,
+// not ones it copied from the entry that lost.
+func TestPersistPlanningIndexRetryKeepsTheNewerSection(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{
+		BucketName: "test-bucket",
+		Namespace:  "analytics",
+		TableName:  "events",
+		Snapshots: []table.Snapshot{
+			{SnapshotID: 1, TimestampMs: time.Now().UnixMilli(), ManifestList: "metadata/snap-1.avro", SequenceNumber: 1},
+		},
+	}
+	populateTable(t, fs, setup)
+	tableDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath())
+	plan := func(compaction string) *planningIndex {
+		index := &planningIndex{SnapshotID: 1, ManifestList: "metadata/snap-1.avro", UpdatedAtMs: time.Now().UnixMilli()}
+		if compaction != "" {
+			index.Compaction = &planningIndexCompaction{ConfigHash: compaction}
+		} else {
+			index.RewriteManifests = &planningIndexRewriteManifests{Threshold: 2}
+		}
+		return index
+	}
+	stored := func() *planningIndex {
+		entry := fs.getEntry(path.Dir(tableDir), path.Base(tableDir))
+		state, err := parseTableMetadataEnvelope(entry.Extended[s3tables.ExtendedKeyMetadata], setup.BucketName, setup.tablePath())
+		if err != nil {
+			t.Fatalf("parse stored metadata: %v", err)
+		}
+		return state.PlanningIndex
+	}
+	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("older")); err != nil {
+		t.Fatalf("seed planning index: %v", err)
+	}
+
+	fs.beforeUpdate = func(_ *fakeFilerServer, _ *filer_pb.UpdateEntryRequest) error {
+		return persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("newer"))
+	}
+	if err := persistPlanningIndex(context.Background(), client, setup.BucketName, setup.tablePath(), plan("")); err != nil {
+		t.Fatalf("persistPlanningIndex: %v", err)
+	}
+	got := stored()
+	if got.Compaction == nil || got.Compaction.ConfigHash != "newer" {
+		t.Fatalf("compaction section %+v, want the racing writer's", got.Compaction)
+	}
+	if got.RewriteManifests == nil {
+		t.Fatal("the retried plan's own section was not written")
+	}
+}
+
 func TestDetectDoesNotScheduleManifestRewriteFromDeleteManifestsOnly(t *testing.T) {
 	fs, client := startFakeFiler(t)
 
@@ -2446,7 +2529,7 @@ func TestMetadataVersionCAS(t *testing.T) {
 
 	// The table xattr has metadataVersion=1. Try updating with wrong expected version.
 	tableDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath())
-	err := updateTableMetadataXattr(context.Background(), client, tableDir, 99, []byte(`{}`), "metadata/v100.metadata.json")
+	err := updateTableMetadataXattr(context.Background(), client, tableDir, 99, []byte(`{}`), "metadata/v100.metadata.json", "")
 	if err == nil {
 		t.Fatal("expected version conflict error")
 	}
@@ -2455,7 +2538,7 @@ func TestMetadataVersionCAS(t *testing.T) {
 	}
 
 	// Correct expected version should succeed
-	err = updateTableMetadataXattr(context.Background(), client, tableDir, 1, []byte(`{}`), "metadata/v2.metadata.json")
+	err = updateTableMetadataXattr(context.Background(), client, tableDir, 1, []byte(`{}`), "metadata/v2.metadata.json", "")
 	if err != nil {
 		t.Fatalf("expected success with correct version, got: %v", err)
 	}
@@ -2521,12 +2604,34 @@ func TestMetadataVersionCASDetectsConcurrentUpdate(t *testing.T) {
 		return nil
 	}
 
-	err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, []byte(`{}`), "metadata/v2.metadata.json")
+	err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, []byte(`{}`), "metadata/v2.metadata.json", "")
 	if err == nil {
 		t.Fatal("expected version conflict error")
 	}
 	if !strings.Contains(err.Error(), "metadata version conflict") {
 		t.Fatalf("expected metadata version conflict, got %q", err)
+	}
+}
+
+func TestMetadataXattrRefusesReplacedTable(t *testing.T) {
+	fs, client := startFakeFiler(t)
+	setup := tableSetup{BucketName: "test-bucket", Namespace: "ns", TableName: "tbl"}
+	meta := populateTable(t, fs, setup)
+	tableDir := path.Join(s3tables.TablesPath, setup.BucketName, setup.tablePath())
+	before := fs.getEntry(path.Dir(tableDir), path.Base(tableDir)).Extended[s3tables.ExtendedKeyMetadata]
+
+	other := []byte(`{"format-version":2,"table-uuid":"00000000-0000-0000-0000-000000000001"}`)
+	err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, other, "metadata/v2.metadata.json", "")
+	if err == nil || errors.Is(err, errMetadataVersionConflict) || errors.Is(err, errCommitOutcomeUnknown) {
+		t.Fatalf("update with another table's metadata: got %v, want a refusal", err)
+	}
+	if after := fs.getEntry(path.Dir(tableDir), path.Base(tableDir)).Extended[s3tables.ExtendedKeyMetadata]; !bytes.Equal(after, before) {
+		t.Fatal("refused update changed the table entry")
+	}
+
+	same := []byte(fmt.Sprintf(`{"format-version":2,"table-uuid":%q}`, strings.ToUpper(meta.TableUUID().String())))
+	if err := updateTableMetadataXattr(context.Background(), client, tableDir, 1, same, "metadata/v2.metadata.json", ""); err != nil {
+		t.Fatalf("update with the table's own metadata: %v", err)
 	}
 }
 
@@ -3232,7 +3337,27 @@ func TestCompactDataFilesLeavesOutTotalsParentNeverRecorded(t *testing.T) {
 
 func TestRewritePositionDeleteFilesRecordsSnapshotTotals(t *testing.T) {
 	fs, client := startFakeFiler(t)
+	setup := populateTwoPositionDeleteFiles(t, fs)
 
+	handler := NewHandler(nil)
+	if _, _, err := handler.rewritePositionDeleteFiles(context.Background(), client, setup.BucketName, setup.tablePath(), twoDeleteFilesRewriteConfig); err != nil {
+		t.Fatalf("rewritePositionDeleteFiles: %v", err)
+	}
+	checkTwoDeleteFilesRewriteTotals(t, client, setup)
+}
+
+var twoDeleteFilesRewriteConfig = Config{
+	DeleteTargetFileSizeBytes:   64 * 1024 * 1024,
+	DeleteMinInputFiles:         2,
+	DeleteMaxFileGroupSizeBytes: 128 * 1024 * 1024,
+	DeleteMaxOutputFiles:        4,
+	MaxCommitRetries:            3,
+}
+
+// populateTwoPositionDeleteFiles makes a table with one data file and two
+// position-delete files a rewrite merges into one.
+func populateTwoPositionDeleteFiles(t *testing.T, fs *fakeFilerServer) tableSetup {
+	t.Helper()
 	setup := tableSetup{
 		BucketName: "tb", Namespace: "ns", TableName: "tbl",
 		SnapshotSummary: map[string]string{
@@ -3273,19 +3398,11 @@ func TestRewritePositionDeleteFilesRecordsSnapshotTotals(t *testing.T) {
 		},
 		nil,
 	)
+	return setup
+}
 
-	handler := NewHandler(nil)
-	config := Config{
-		DeleteTargetFileSizeBytes:   64 * 1024 * 1024,
-		DeleteMinInputFiles:         2,
-		DeleteMaxFileGroupSizeBytes: 128 * 1024 * 1024,
-		DeleteMaxOutputFiles:        4,
-		MaxCommitRetries:            3,
-	}
-	if _, _, err := handler.rewritePositionDeleteFiles(context.Background(), client, setup.BucketName, setup.tablePath(), config); err != nil {
-		t.Fatalf("rewritePositionDeleteFiles: %v", err)
-	}
-
+func checkTwoDeleteFilesRewriteTotals(t *testing.T, client filer_pb.SeaweedFilerClient, setup tableSetup) {
+	t.Helper()
 	props := snapshotSummaryProps(t, client, setup)
 	requireSummaryValue(t, props, "added-delete-files", "1")
 	requireSummaryValue(t, props, "removed-delete-files", "2")

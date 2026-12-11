@@ -53,12 +53,15 @@ The client will write the messages for this segment to the selected brokers.
 
 The broker leader does not contain any state. If it fails, the masters will select a different broker.
 
-For a segment, if any one of the selected brokers is down, the remaining brokers should try to write received messages
-to the filer, and close the segment to the clients.
+A partition's files are written only by the broker holding the partition's fence, so a broker that lost its
+leadership cannot add to them. When that broker fails, the partition is assigned to another broker, which takes the
+fence at a new epoch and continues from the files.
 
-Then the clients should start a new segment. The masters should assign other healthy brokers to handle the new segment.
-
-So any brokers can go down without losing data.
+Each partition has a leader and a follower on two brokers. The leader acknowledges a message once the follower holds
+it, and the follower keeps what the leader has not flushed yet in memory. If either is lost, the survivor writes what
+it holds, seals the fence and reports the generation ended; the balancer then assigns a new pair at the next epoch,
+and publishers resend what was not acknowledged. A partition placed while only one broker is live has no follower,
+and messages it acknowledged but had not flushed yet are lost when that broker fails.
 
 ## Auto Split or Merge
 

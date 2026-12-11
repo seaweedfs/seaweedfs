@@ -9,6 +9,25 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// A volume server in maintenance mode refuses every shard copy, so it has no
+// free shard slots whatever its disks report.
+func TestCountFreeShardSlotsMaintenance(t *testing.T) {
+	dn := &master_pb.DataNodeInfo{
+		Id:          "n1",
+		Maintenance: true,
+		DiskInfos: map[string]*master_pb.DiskInfo{
+			"": {MaxVolumeCount: 100},
+		},
+	}
+	if got := CountFreeShardSlots(dn, types.HardDriveType); got != 0 {
+		t.Errorf("maintenance node free shard slots = %d, want 0", got)
+	}
+	dn.Maintenance = false
+	if got := CountFreeShardSlots(dn, types.HardDriveType); got <= 0 {
+		t.Errorf("free shard slots after maintenance off = %d, want > 0", got)
+	}
+}
+
 // countFreeShardSlots must report zero for a physically near-full disk even
 // though its slot math (MaxVolumeCount - VolumeCount) says it has room, so EC
 // placement never piles shards onto a full disk. Mirrors the volume #10160 gate.

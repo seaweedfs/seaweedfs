@@ -41,12 +41,20 @@ func TestCompactRefusesTieredVolume(t *testing.T) {
 	loc := &DiskLocation{Directory: dir, volumes: map[needle.VolumeId]*Volume{}}
 	loc.SetVolume(vid, v)
 	s := &Store{Locations: []*DiskLocation{loc}}
-	ratio, _, err := s.CheckCompactVolume(vid)
+	ratio, _, _, err := s.CheckCompactVolume(vid)
 	require.NoError(t, err)
 	// volume.tier.compact reads this ratio while the volume is still remote to
 	// decide whether to download and compact it; vacuum selection skips tiered
 	// volumes by their remote storage name instead.
 	require.Equal(t, garbage, ratio, "a tiered volume reports its real garbage ratio")
+
+	// A live tier-up of a single-copy volume leaves the same delete-only
+	// flags load() gives every tiered volume; they must not read as a
+	// compactable readonlyCanDelete mark.
+	require.True(t, v.MarkTieredDeletable())
+	_, _, canDeleteMark, err := s.CheckCompactVolume(vid)
+	require.NoError(t, err)
+	require.False(t, canDeleteMark, "a tiered volume takes deletes but cannot be compacted in place")
 }
 
 // A volume tiered while its compaction copy ran (keeping the local .dat) must

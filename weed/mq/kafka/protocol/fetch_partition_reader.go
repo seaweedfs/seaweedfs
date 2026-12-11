@@ -2,11 +2,13 @@ package protocol
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 )
 
 // partitionReader maintains a persistent connection to a single topic-partition
@@ -173,7 +175,8 @@ func (pr *partitionReader) serveFetchRequest(ctx context.Context, req *partition
 	pr.bufferMu.Unlock()
 
 	// Fetch on-demand - no pre-fetching to avoid overwhelming the broker
-	recordBatch, newOffset := pr.readRecords(ctx, req.requestedOffset, req.maxBytes, req.maxWaitMs, hwm)
+	recordBatch, newOffset, readErr := pr.readRecords(ctx, req.requestedOffset, req.maxBytes, req.maxWaitMs, hwm)
+	result.errorCode = fetchErrorCode(readErr)
 
 	// When HWM was unknown, derive a reasonable value from the fetch result
 	// so the client sees a meaningful high water mark instead of MaxInt64.
@@ -204,8 +207,8 @@ func (pr *partitionReader) serveFetchRequest(ctx context.Context, req *partition
 	}
 }
 
-// readRecords reads records forward using the multi-batch fetcher
-func (pr *partitionReader) readRecords(ctx context.Context, fromOffset int64, maxBytes int32, maxWaitMs int32, highWaterMark int64) ([]byte, int64) {
+// readRecords reads records forward using the multi-batch fetcher, returning the read error when it finds none.
+func (pr *partitionReader) readRecords(ctx context.Context, fromOffset int64, maxBytes int32, maxWaitMs int32, highWaterMark int64) ([]byte, int64, error) {
 	fetchStartTime := time.Now()
 
 	// Create context with timeout based on Kafka fetch request's MaxWaitTime
@@ -246,7 +249,7 @@ func (pr *partitionReader) readRecords(ctx context.Context, fromOffset int64, ma
 		glog.V(4).Infof("[%s] Multi-batch fetch for %s[%d]: %d batches, %d bytes, offset %d -> %d (duration: %v)",
 			pr.connCtx.ConnectionID, pr.topicName, pr.partitionID,
 			fetchResult.BatchCount, fetchResult.TotalSize, fromOffset, fetchResult.NextOffset, fetchDuration)
-		return fetchResult.RecordBatches, fetchResult.NextOffset
+		return fetchResult.RecordBatches, fetchResult.NextOffset, nil
 	}
 
 	// Multi-batch failed - try single batch with a fresh timeout
@@ -268,7 +271,7 @@ func (pr *partitionReader) readRecords(ctx context.Context, fromOffset int64, ma
 		// Budget exhausted — skip the fallback entirely.
 		glog.V(2).Infof("[%s] No remaining budget for fallback on %s[%d] (maxWait=%dms, elapsed=%v)",
 			pr.connCtx.ConnectionID, pr.topicName, pr.partitionID, maxWaitMs, time.Since(fetchStartTime))
-		return []byte{}, fromOffset
+		return []byte{}, fromOffset, err
 	}
 	// Clamp: floor of 2s so disk reads via gRPC have a realistic chance,
 	// but never exceed 10s to bound data-plane blocking.
@@ -282,7 +285,7 @@ func (pr *partitionReader) readRecords(ctx context.Context, fromOffset int64, ma
 	fallbackCtx, fallbackCancel := context.WithTimeout(ctx, fallbackTimeout)
 	defer fallbackCancel()
 	fallbackStartTime := time.Now()
-	smqRecords, err := pr.handler.seaweedMQHandler.GetStoredRecords(fallbackCtx, pr.topicName, pr.partitionID, fromOffset, 10)
+	smqRecords, fallbackErr := pr.handler.seaweedMQHandler.GetStoredRecords(fallbackCtx, pr.topicName, pr.partitionID, fromOffset, 10)
 	fallbackDuration := time.Since(fallbackStartTime)
 
 	if fallbackDuration > 2*time.Second {
@@ -290,24 +293,38 @@ func (pr *partitionReader) readRecords(ctx context.Context, fromOffset int64, ma
 			pr.connCtx.ConnectionID, pr.topicName, pr.partitionID, fromOffset, fallbackDuration.Seconds())
 	}
 
-	if err != nil {
+	if fallbackErr != nil {
 		glog.Errorf("[%s] CRITICAL: Both multi-batch AND fallback failed for %s[%d] offset=%d: %v",
-			pr.connCtx.ConnectionID, pr.topicName, pr.partitionID, fromOffset, err)
-		return []byte{}, fromOffset
+			pr.connCtx.ConnectionID, pr.topicName, pr.partitionID, fromOffset, fallbackErr)
+		// keep the first read's storage error, so a failed fallback cannot hide it
+		return []byte{}, fromOffset, errors.Join(err, fallbackErr)
 	}
 
 	if len(smqRecords) > 0 {
 		recordBatch := pr.handler.constructRecordBatchFromSMQ(pr.topicName, fromOffset, smqRecords)
-		nextOffset := fromOffset + int64(len(smqRecords))
+		nextOffset := smqRecords[len(smqRecords)-1].GetOffset() + 1
 		glog.V(3).Infof("[%s] Fallback succeeded: got %d records for %s[%d] offset %d -> %d (total: %v)",
 			pr.connCtx.ConnectionID, len(smqRecords), pr.topicName, pr.partitionID, fromOffset, nextOffset, time.Since(fetchStartTime))
-		return recordBatch, nextOffset
+		return recordBatch, nextOffset, nil
 	}
 
 	// No records available
 	glog.V(3).Infof("[%s] No records available for %s[%d] offset=%d after multi-batch and fallback (total: %v)",
 		pr.connCtx.ConnectionID, pr.topicName, pr.partitionID, fromOffset, time.Since(fetchStartTime))
-	return []byte{}, fromOffset
+	return []byte{}, fromOffset, err
+}
+
+// fetchErrorCode answers records the broker could not read with KAFKA_STORAGE_ERROR, so the client
+// retries at the same offset instead of taking an empty fetch for the end of the partition, and an
+// offset below retention with OFFSET_OUT_OF_RANGE, so the client resets its position.
+func fetchErrorCode(err error) int16 {
+	switch {
+	case errors.Is(err, integration.ErrOffsetOutOfRange):
+		return ErrorCodeOffsetOutOfRange
+	case errors.Is(err, integration.ErrKafkaStorageError):
+		return ErrorCodeKafkaStorageError
+	}
+	return ErrorCodeNone
 }
 
 // close signals the reader to shut down

@@ -78,7 +78,7 @@ func (at *ActiveTopology) GetEffectiveAvailableEcShardSlots(nodeID string, diskI
 
 	diskKey := fmt.Sprintf("%s:%d", nodeID, diskID)
 	disk, exists := at.disks[diskKey]
-	if !exists || disk.DiskInfo == nil || disk.DiskInfo.DiskInfo == nil {
+	if !exists || disk.DiskInfo == nil || disk.DiskInfo.DiskInfo == nil || at.inMaintenanceUnsafe(disk) {
 		return 0
 	}
 
@@ -284,7 +284,7 @@ func (at *ActiveTopology) CanAccommodateTask(nodeID string, diskID uint32, taskT
 
 // getPlanningCapacityUnsafe considers both pending and active tasks for planning
 func (at *ActiveTopology) getPlanningCapacityUnsafe(disk *activeDisk) StorageSlotChange {
-	if disk.DiskInfo == nil || disk.DiskInfo.DiskInfo == nil {
+	if disk.DiskInfo == nil || disk.DiskInfo.DiskInfo == nil || at.inMaintenanceUnsafe(disk) {
 		return StorageSlotChange{}
 	}
 
@@ -358,7 +358,7 @@ func (at *ActiveTopology) getEffectiveCapacityUnsafe(disk *activeDisk) StorageSl
 
 // getEffectiveAvailableCapacityUnsafe returns detailed available capacity as StorageSlotChange
 func (at *ActiveTopology) getEffectiveAvailableCapacityUnsafe(disk *activeDisk) StorageSlotChange {
-	if disk.DiskInfo == nil || disk.DiskInfo.DiskInfo == nil {
+	if disk.DiskInfo == nil || disk.DiskInfo.DiskInfo == nil || at.inMaintenanceUnsafe(disk) {
 		return StorageSlotChange{}
 	}
 

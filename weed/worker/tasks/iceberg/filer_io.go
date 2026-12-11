@@ -497,9 +497,22 @@ const (
 	filerFileChunkSize = 8 * 1024 * 1024
 )
 
+// saveOptions say how saveFilerFile writes.
+type saveOptions struct {
+	// durable fsyncs the volume upload, whatever the path's storage rule
+	// says, and the filer entry before either replies.
+	durable bool
+	// requireNoTtl fails the write when the path resolves to a TTL.
+	requireNoTtl bool
+}
+
 // saveFilerFile saves a file to the filer, inline when it is small and as
 // volume chunks when it is not.
 func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, fileName string, content []byte) error {
+	return saveFilerFileWith(ctx, client, dir, fileName, content, saveOptions{})
+}
+
+func saveFilerFileWith(ctx context.Context, client filer_pb.SeaweedFilerClient, dir, fileName string, content []byte, opts saveOptions) error {
 	entry := &filer_pb.Entry{
 		Name: fileName,
 		Attributes: &filer_pb.FuseAttributes{
@@ -512,7 +525,7 @@ func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir,
 	if len(content) <= inlineContentLimit {
 		entry.Content = content
 	} else {
-		chunks, err := uploadFilerChunks(ctx, client, path.Join(dir, fileName), content)
+		chunks, err := uploadFilerChunks(ctx, client, path.Join(dir, fileName), content, opts)
 		if err != nil {
 			return fmt.Errorf("upload %s/%s: %w", dir, fileName, err)
 		}
@@ -520,32 +533,44 @@ func saveFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, dir,
 	}
 
 	resp, err := client.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
-		Directory: dir,
-		Entry:     entry,
+		Directory:    dir,
+		Entry:        entry,
+		Fsync:        opts.durable,
+		RequireNoTtl: opts.requireNoTtl,
 	})
 	if err != nil {
 		return fmt.Errorf("create entry %s/%s: %w", dir, fileName, err)
 	}
-	if resp.Error != "" {
-		return fmt.Errorf("create entry %s/%s: %s", dir, fileName, resp.Error)
+	if resp.Error != "" || resp.ErrorCode != filer_pb.FilerError_OK {
+		return fmt.Errorf("create entry %s/%s: %w", dir, fileName, filerResponseError(resp.ErrorCode, resp.Error))
 	}
 	return nil
 }
 
+// filerResponseError is the error a filer response carries, wrapping the
+// sentinel of its code.
+func filerResponseError(code filer_pb.FilerError, msg string) error {
+	if sentinel := filer_pb.FilerErrorToSentinel(code); sentinel != nil {
+		return fmt.Errorf("%w%s", sentinel, strings.TrimPrefix(": "+msg, ": "+sentinel.Error()))
+	}
+	return errors.New(msg)
+}
+
 // uploadFilerChunks writes content to volume servers, assigning through the
 // filer so the entry's storage rules apply.
-func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, fullPath string, content []byte) ([]*filer_pb.FileChunk, error) {
+func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, fullPath string, content []byte, opts saveOptions) ([]*filer_pb.FileChunk, error) {
 	assignFn := func(ctx context.Context, count int, expectedDataSize uint64) (*operation.VolumeAssignRequest, *operation.AssignResult, error) {
 		resp, err := client.AssignVolume(ctx, &filer_pb.AssignVolumeRequest{
 			Count:            int32(count),
 			Path:             fullPath,
 			ExpectedDataSize: expectedDataSize,
+			RequireNoTtl:     opts.requireNoTtl,
 		})
 		if err != nil {
 			return nil, nil, err
 		}
-		if resp.Error != "" {
-			return nil, nil, errors.New(resp.Error)
+		if err := filer_pb.AssignVolumeResponseError(resp); err != nil {
+			return nil, nil, err
 		}
 		if resp.Location == nil || resp.FileId == "" {
 			return nil, nil, fmt.Errorf("assign volume returned no location")
@@ -556,7 +581,7 @@ func uploadFilerChunks(ctx context.Context, client filer_pb.SeaweedFilerClient, 
 			PublicUrl: resp.Location.PublicUrl,
 			Count:     uint64(count),
 			Auth:      security.EncodedJwt(resp.Auth),
-			Fsync:     resp.Fsync,
+			Fsync:     resp.Fsync || opts.durable,
 		}, nil
 	}
 
@@ -593,29 +618,54 @@ func deleteFilerFile(ctx context.Context, client filer_pb.SeaweedFilerClient, di
 }
 
 // updateTableMetadataXattr updates the table entry's metadata xattr with
-// the new Iceberg metadata. It verifies the stored metadataVersion before
-// writing and passes the previous metadata xattr back to the filer as a
-// server-side precondition so concurrent writers fail with a retryable
-// metadata version conflict.
+// the new Iceberg metadata through the catalog's one mutation. The stored
+// metadataVersion must still be expectedVersion; a concurrent writer fails
+// it with a retryable metadata version conflict.
 // newMetadataLocation is the absolute location of the new metadata file
 // (e.g. "s3://bucket/ns/table/metadata/v3.metadata.json"), matching the form
-// the S3 Tables catalog stores.
-func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, newFullMetadata []byte, newMetadataLocation string) error {
-	tableName := path.Base(tableDir)
-	parentDir := path.Dir(tableDir)
+// the S3 Tables catalog stores. A table entry carrying fence, when set, is
+// refused, and so is one gaining it before the update lands.
+func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, newFullMetadata []byte, newMetadataLocation, fence string) error {
+	return updateTableMetadataXattrWith(ctx, client, tableDir, expectedVersion, newFullMetadata, newMetadataLocation, commitOptions{fence: fence})
+}
 
-	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-		Directory: parentDir,
-		Name:      tableName,
+// updateTableMetadataXattrWith is updateTableMetadataXattr fenced by
+// opts.fence, under the table lock opts.held, when set, also applying
+// opts.catalog to the entry in the same write. A held lock the filer no
+// longer honors fails it unretried.
+func updateTableMetadataXattrWith(ctx context.Context, client filer_pb.SeaweedFilerClient, tableDir string, expectedVersion int, newFullMetadata []byte, newMetadataLocation string, opts commitOptions) error {
+	var mutateErr error
+	held := opts.held
+	fence := opts.fence
+	err := s3tables.MutateCatalogEntry(ctx, client, tableDir, held, func(entry *filer_pb.Entry) error {
+		if _, fenced := entry.Extended[fence]; fence != "" && fenced {
+			mutateErr = fmt.Errorf("table %s carries %s: %w", tableDir, fence, errTopicTableMarkedLeft)
+			return mutateErr
+		}
+		mutateErr = setTableMetadata(entry, expectedVersion, newFullMetadata, newMetadataLocation)
+		if mutateErr == nil && opts.catalog != nil {
+			mutateErr = opts.catalog(entry)
+		}
+		return mutateErr
 	})
-	if err != nil {
-		return fmt.Errorf("lookup table entry: %w", err)
+	switch {
+	case err == nil:
+		return nil
+	case mutateErr != nil && errors.Is(err, mutateErr):
+		return err
+	case held != nil && (errors.Is(err, filer_pb.ErrLockNotHeld) || errors.Is(err, s3tables.ErrTableLockMismatch)):
+		return fmt.Errorf("%w: %w", errTableLockLost, err)
+	case errors.Is(err, s3tables.ErrConcurrentUpdate), errors.Is(err, filer_pb.ErrLockNotHeld), errors.Is(err, s3tables.ErrTableLockMismatch):
+		return fmt.Errorf("%w: table metadata changed during update: %v", errMetadataVersionConflict, err)
+	case errors.Is(err, filer_pb.ErrNotFound):
+		return fmt.Errorf("table entry not found: %w", err)
 	}
-	if resp == nil || resp.Entry == nil {
-		return fmt.Errorf("table entry not found")
-	}
+	return fmt.Errorf("update table entry: %w: %w", errCommitOutcomeUnknown, err)
+}
 
-	existingXattr, ok := resp.Entry.Extended[s3tables.ExtendedKeyMetadata]
+// setTableMetadata is updateTableMetadataXattr's change to the entry.
+func setTableMetadata(entry *filer_pb.Entry, expectedVersion int, newFullMetadata []byte, newMetadataLocation string) error {
+	existingXattr, ok := entry.Extended[s3tables.ExtendedKeyMetadata]
 	if !ok {
 		return fmt.Errorf("no metadata xattr on table entry")
 	}
@@ -626,8 +676,6 @@ func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerC
 		return fmt.Errorf("unmarshal existing xattr: %w", err)
 	}
 
-	// Verify the stored metadataVersion matches what we expect before issuing
-	// the conditional UpdateEntry request below.
 	versionRaw, ok := internalMeta["metadataVersion"]
 	if !ok {
 		return fmt.Errorf("%w: metadataVersion field missing from xattr", errMetadataVersionConflict)
@@ -648,6 +696,9 @@ func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerC
 		}
 	} else {
 		metadataObj = make(map[string]json.RawMessage)
+	}
+	if stored, staged := storedTableUUID(metadataObj), icebergTableUUID(newFullMetadata); stored != "" && staged != "" && !s3tables.SameTableUUID(stored, staged) {
+		return fmt.Errorf("table %s is now table %s, not %s", entry.Name, stored, staged)
 	}
 	metadataObj["fullMetadata"] = newFullMetadata
 	metadataJSON, err := json.Marshal(metadataObj)
@@ -677,25 +728,34 @@ func updateTableMetadataXattr(ctx context.Context, client filer_pb.SeaweedFilerC
 	if err != nil {
 		return fmt.Errorf("marshal updated xattr: %w", err)
 	}
-
-	// Assert the whole attribute set, not just the version: this rewrites the
-	// entry from the snapshot above, so a narrower precondition would delete an
-	// attribute a concurrent writer created, such as a maintenance configuration.
-	expectedExtended := s3tables.SnapshotExtended(resp.Entry.Extended)
-	resp.Entry.Extended[s3tables.ExtendedKeyMetadata] = updatedXattr
-	resp.Entry.Extended[s3tables.ExtendedKeyMetadataVersion] = metadataVersionXattr(newVersion)
-	_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-		Directory:        parentDir,
-		Entry:            resp.Entry,
-		ExpectedExtended: expectedExtended,
-	})
-	if err != nil {
-		if status.Code(err) == codes.FailedPrecondition {
-			return fmt.Errorf("%w: table metadata changed during update", errMetadataVersionConflict)
-		}
-		return fmt.Errorf("update table entry: %w", err)
-	}
+	entry.Extended[s3tables.ExtendedKeyMetadata] = updatedXattr
+	entry.Extended[s3tables.ExtendedKeyMetadataVersion] = metadataVersionXattr(newVersion)
 	return nil
+}
+
+// storedTableUUID is the UUID of the table a catalog record's metadata
+// object describes, or "" when it records none.
+func storedTableUUID(metadataObj map[string]json.RawMessage) string {
+	if id := icebergTableUUID(metadataObj["fullMetadata"]); id != "" {
+		return id
+	}
+	var iceberg struct {
+		TableUUID string `json:"tableUuid"`
+	}
+	if raw, ok := metadataObj["iceberg"]; ok && json.Unmarshal(raw, &iceberg) == nil {
+		return iceberg.TableUUID
+	}
+	return ""
+}
+
+func icebergTableUUID(fullMetadata []byte) string {
+	var meta struct {
+		TableUUID string `json:"table-uuid"`
+	}
+	if len(fullMetadata) == 0 || json.Unmarshal(fullMetadata, &meta) != nil {
+		return ""
+	}
+	return meta.TableUUID
 }
 
 func metadataVersionXattr(version int) []byte {

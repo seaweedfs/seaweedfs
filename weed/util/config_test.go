@@ -45,6 +45,21 @@ func TestViperProxySerializesMapReadsAgainstWrites(t *testing.T) {
 	assert.Contains(t, got, "a")
 }
 
+// A list of tables set from code, rather than read from a file, must come back as a copy too.
+func TestGetStringMapCopiesListsOfTables(t *testing.T) {
+	p := NewViperProxy(viper.New())
+	p.Set("kms.keys", []map[string]interface{}{{"key_id": "a"}})
+
+	keys, ok := p.GetStringMap("kms")["keys"].([]map[string]interface{})
+	if !assert.True(t, ok) {
+		return
+	}
+	keys[0]["key_id"] = "b"
+
+	again := p.GetStringMap("kms")["keys"].([]map[string]interface{})
+	assert.Equal(t, "a", again[0]["key_id"])
+}
+
 // A proxy over its own viper serves the wrapped instance, for configuration
 // loaded from a source other than the shared one.
 func TestNewViperProxyWrapsGivenViper(t *testing.T) {

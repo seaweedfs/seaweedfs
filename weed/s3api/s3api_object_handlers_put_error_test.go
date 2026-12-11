@@ -39,6 +39,18 @@ func TestMapChunkedUploadErrorToS3Error(t *testing.T) {
 			want: s3err.ErrInvalidDigest,
 		},
 		{
+			// A signed aws-chunked stream with a missing or wrong chunk or
+			// trailer signature, as UploadReaderInChunks wraps it.
+			name: "chunk signature mismatch maps to SignatureDoesNotMatch",
+			err:  fmt.Errorf("read chunk at offset %d (got %d bytes): %w", 0, 0, errors.New(s3err.ErrMsgChunkSignatureMismatch)),
+			want: s3err.ErrSignatureDoesNotMatch,
+		},
+		{
+			name: "oversized trailer maps to InvalidRequest",
+			err:  fmt.Errorf("read chunk at offset %d (got %d bytes): %w", 0, 0, errTrailerTooLong),
+			want: s3err.ErrInvalidRequest,
+		},
+		{
 			name: "other errors map to InternalError",
 			err:  errors.New("assign volume: no free volumes"),
 			want: s3err.ErrInternalError,

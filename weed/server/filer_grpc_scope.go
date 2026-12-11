@@ -332,10 +332,12 @@ func scopeHasEntryEqual(condition *filer_pb.WriteCondition) bool {
 }
 
 // checkClientEntry admits retained chunks or chunks with valid assignment proofs.
-// A hard-link id may be retained there, or a fresh id may be introduced by an
-// update of an existing unlinked entry. Attaching another path's id is refused.
+// A hard-link id may be retained there; introducing one is refused. The
+// second name of a link can never be created under a scope (it has no stored
+// entry to retain the id from), so a fresh id would only leave the source
+// sharing a link nobody else holds, and unwritable under the scope.
 // Client signatures stay allowed so mounts can filter their own events.
-func (s *filerGrpcScope) checkClientEntry(ctx context.Context, sc *scope, method, p string, e *filer_pb.Entry, condition *filer_pb.WriteCondition, chunkAuth map[string]string, allowNewHardLink bool) error {
+func (s *filerGrpcScope) checkClientEntry(ctx context.Context, sc *scope, method, p string, e *filer_pb.Entry, condition *filer_pb.WriteCondition, chunkAuth map[string]string) error {
 	if err := scopeCheckEntryShape(e); err != nil {
 		return sc.deny(method, err.Error())
 	}
@@ -375,7 +377,9 @@ func (s *filerGrpcScope) checkClientEntry(ctx context.Context, sc *scope, method
 		if err := scopeCheckSSEState(stored, e, method == "AppendToEntry"); err != nil {
 			return sc.deny(method, err.Error())
 		}
-		if err := scopeRetainsData(stored, e, s.proofVerifier(ctx, sc, chunkAuth, p)); err != nil {
+		// The chunks held by the stored manifests a request drops are read
+		// under the handler's path lock, not here.
+		if err := scopeRetainsData(stored, e, method == "AppendToEntry", s.proofVerifier(ctx, sc, chunkAuth, p), nil); err != nil {
 			return sc.deny(method, err.Error())
 		}
 		if method == "AppendToEntry" {
@@ -399,25 +403,15 @@ func (s *filerGrpcScope) checkClientEntry(ctx context.Context, sc *scope, method
 	if stored != nil && bytes.Equal(stored.HardLinkId, e.HardLinkId) {
 		return nil
 	}
-	if !allowNewHardLink || stored == nil || len(stored.HardLinkId) > 0 || !scopeLooksLikeNewHardLinkId(e.HardLinkId) {
-		return sc.deny(method, fmt.Sprintf("hard link %x cannot be attached to %s", e.HardLinkId, p))
-	}
-	value, kvErr := s.backend.scopeKvGet(ctx, e.HardLinkId)
-	if kvErr != nil {
-		return sc.deny(method, fmt.Sprintf("hard link registry unavailable: %v", kvErr))
-	}
-	if len(value) > 0 {
-		return sc.deny(method, fmt.Sprintf("hard link %s already exists elsewhere", hex.EncodeToString(e.HardLinkId)))
-	}
-	return nil
+	return sc.deny(method, fmt.Sprintf("hard link %x cannot be attached to %s", e.HardLinkId, p))
 }
 
 func (s *filerGrpcScope) checkCreate(ctx context.Context, sc *scope, m string, req *filer_pb.CreateEntryRequest) error {
 	if req.GetEntry() == nil || req.GetEntry().GetName() == "" {
 		return sc.deny(m, "a named entry is required")
 	}
-	if req.GetIsFromOtherCluster() || req.GetIsMoved() {
-		return sc.deny(m, "is_from_other_cluster and is_moved are not allowed")
+	if err := sc.checkNotFromOtherCluster(m, req.GetIsFromOtherCluster()); err != nil {
+		return err
 	}
 	if scopeNamesRemoteRenameSource(req.GetCondition(), nil) {
 		return sc.deny(m, "remote rename source is filer-owned")
@@ -434,15 +428,15 @@ func (s *filerGrpcScope) checkCreate(ctx context.Context, sc *scope, m string, r
 	// CreateEntry reports precondition refusals in its coded response, also on
 	// StreamMutateEntry. Leave this check to the locked handler so mount clients
 	// recognize the verdict and fence writeback publication.
-	return s.checkClientEntry(ctx, sc, m, p, req.GetEntry(), nil, req.GetChunkAuth(), false)
+	return s.checkClientEntry(ctx, sc, m, p, req.GetEntry(), nil, req.GetChunkAuth())
 }
 
 func (s *filerGrpcScope) checkUpdate(ctx context.Context, sc *scope, m string, req *filer_pb.UpdateEntryRequest) error {
 	if req.GetEntry() == nil || req.GetEntry().GetName() == "" {
 		return sc.deny(m, "a named entry is required")
 	}
-	if req.GetIsFromOtherCluster() || req.GetIsMoved() {
-		return sc.deny(m, "is_from_other_cluster and is_moved are not allowed")
+	if err := sc.checkNotFromOtherCluster(m, req.GetIsFromOtherCluster()); err != nil {
+		return err
 	}
 	if scopeNamesRemoteRenameSource(req.GetCondition(), req.GetExpectedExtended()) {
 		return sc.deny(m, "remote rename source is filer-owned")
@@ -451,7 +445,7 @@ func (s *filerGrpcScope) checkUpdate(ctx context.Context, sc *scope, m string, r
 	if err != nil {
 		return err
 	}
-	return s.checkClientEntry(ctx, sc, m, p, req.GetEntry(), req.GetCondition(), req.GetChunkAuth(), true)
+	return s.checkClientEntry(ctx, sc, m, p, req.GetEntry(), req.GetCondition(), req.GetChunkAuth())
 }
 
 func (s *filerGrpcScope) checkAppend(ctx context.Context, sc *scope, m string, req *filer_pb.AppendToEntryRequest) error {
@@ -462,7 +456,7 @@ func (s *filerGrpcScope) checkAppend(ctx context.Context, sc *scope, m string, r
 	if err := s.checkAncestors(ctx, sc, m, p); err != nil {
 		return err
 	}
-	return s.checkClientEntry(ctx, sc, m, p, &filer_pb.Entry{Name: req.GetEntryName(), Chunks: req.GetChunks()}, nil, req.GetChunkAuth(), false)
+	return s.checkClientEntry(ctx, sc, m, p, &filer_pb.Entry{Name: req.GetEntryName(), Chunks: req.GetChunks()}, nil, req.GetChunkAuth())
 }
 
 // checkAncestors refuses a write at p that would make an ancestor outside the
@@ -487,9 +481,23 @@ func (s *filerGrpcScope) checkAncestors(ctx context.Context, sc *scope, m, p str
 	return nil
 }
 
+// checkNotFromOtherCluster refuses is_from_other_cluster on a scoped
+// mutation: it is the replication marker, and it suppresses the write's own
+// side effects. is_moved is admitted: a handler acts on it only as the key's
+// write owner (checkForwardedWrite, checkMovedMarker), so a scoped write that
+// a ring member forwarded with the caller's token gets every scope check here,
+// at the owner, and a client that sets the marker itself gets the same checks
+// and, on any other filer, the handler's refusal.
+func (sc *scope) checkNotFromOtherCluster(m string, fromOtherCluster bool) error {
+	if fromOtherCluster {
+		return sc.deny(m, "is_from_other_cluster is not allowed")
+	}
+	return nil
+}
+
 func (sc *scope) checkDelete(m string, req *filer_pb.DeleteEntryRequest) error {
-	if req.GetIsFromOtherCluster() || req.GetIsMoved() {
-		return sc.deny(m, "is_from_other_cluster and is_moved are not allowed")
+	if err := sc.checkNotFromOtherCluster(m, req.GetIsFromOtherCluster()); err != nil {
+		return err
 	}
 	if scopeNamesRemoteRenameSource(nil, req.GetExpectedExtended()) {
 		return sc.deny(m, "remote rename source is filer-owned")
@@ -523,7 +531,9 @@ func (s *filerGrpcScope) checkRename(ctx context.Context, sc *scope, m, oldDir, 
 // the registry knows (their ids are random, so a holder only has those it
 // read from an entry; a lock serializes, it reads nothing).
 func (s *filerGrpcScope) checkPosixLock(ctx context.Context, sc *scope, m string, req *filer_pb.PosixLockRequest) error {
-	if req.GetIsMoved() || req.GetCoolingProbe() {
+	// is_moved is admitted as on the entry mutations (checkNotFromOtherCluster);
+	// the cooling probe stays filer-internal.
+	if req.GetCoolingProbe() {
 		return sc.deny(m, "internal lock flags are not allowed")
 	}
 	// Only GET_LK is a read: the sid is client-supplied, so a read grant must

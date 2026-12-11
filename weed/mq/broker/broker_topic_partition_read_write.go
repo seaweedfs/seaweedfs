@@ -32,13 +32,13 @@ func (b *MessageQueueBroker) genLogFlushFunc(t topic.Topic, p topic.Partition, f
 
 		startTime, stopTime = startTime.UTC(), stopTime.UTC()
 
-		targetFile := fmt.Sprintf("%s/%s", partitionDir, topic.LogFileName(startTime, minOffset))
+		targetFile := fmt.Sprintf("%s/%s", partitionDir, topic.LogFileName(fence.LogFileTime(startTime), minOffset))
 
 		ctx := b.flushCtx
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		if err := b.writeLogFile(ctx, fence, targetFile, buf, minOffset, maxOffset); err != nil {
+		if err := b.writeLogFile(ctx, fence, targetFile, startTime, stopTime, buf, minOffset, maxOffset); err != nil {
 			// Once cancelled or fenced, every later window drops too, so neither the
 			// watermark nor the follower's flush notice passes a dropped window.
 			logBuffer.NoteFlushDropped(len(buf))
@@ -54,8 +54,8 @@ func (b *MessageQueueBroker) genLogFlushFunc(t topic.Topic, p topic.Partition, f
 
 		b.accessLock.Lock()
 		defer b.accessLock.Unlock()
-		if localPartition := b.localTopicManager.GetLocalPartition(t, p); localPartition != nil {
-			localPartition.NotifyLogFlushed(logBuffer.GetLastFlushTsNs())
+		if localPartition := b.localTopicManager.GetLocalPartition(t, p); localPartition != nil && sameGeneration(t, localPartition.Partition, p) {
+			localPartition.NotifyLogFlushed(maxOffset)
 		}
 
 		glog.V(0).Infof("flushing at %d to %s size %d from buffer %s (offsets %d-%d)", logBuffer.GetLastFlushTsNs(), targetFile, len(buf), logBuffer.GetName(), minOffset, maxOffset)

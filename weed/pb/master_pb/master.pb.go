@@ -378,7 +378,12 @@ type HeartbeatResponse struct {
 	MaxVolumeId uint32 `protobuf:"varint,10,opt,name=max_volume_id,json=maxVolumeId,proto3" json:"max_volume_id,omitempty"`
 	// The leader's cluster identity; a different value reported back later
 	// means the master's state was rebuilt.
-	TopologyId    string `protobuf:"bytes,11,opt,name=topology_id,json=topologyId,proto3" json:"topology_id,omitempty"`
+	TopologyId string `protobuf:"bytes,11,opt,name=topology_id,json=topologyId,proto3" json:"topology_id,omitempty"`
+	// While it leads, the master sends a response on the stream at least this
+	// often (milliseconds), however long it takes over a heartbeat, so a server
+	// that hears nothing for a few of these can take the master as gone and
+	// look for the leader. Older masters leave it zero.
+	PulsePeriodMs uint32 `protobuf:"varint,12,opt,name=pulse_period_ms,json=pulsePeriodMs,proto3" json:"pulse_period_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -488,6 +493,13 @@ func (x *HeartbeatResponse) GetTopologyId() string {
 		return x.TopologyId
 	}
 	return ""
+}
+
+func (x *HeartbeatResponse) GetPulsePeriodMs() uint32 {
+	if x != nil {
+		return x.PulsePeriodMs
+	}
+	return 0
 }
 
 type VolumeInformationMessage struct {
@@ -1047,7 +1059,9 @@ type KeepConnectedRequest struct {
 	// Port an S3 gateway serves its Lance Namespace on, or 0 when it serves none.
 	LancePort uint32 `protobuf:"varint,10,opt,name=lance_port,json=lancePort,proto3" json:"lance_port,omitempty"`
 	// URL an S3 gateway serves the S3 API on, or empty when it advertises none.
-	S3Endpoint    string `protobuf:"bytes,11,opt,name=s3_endpoint,json=s3Endpoint,proto3" json:"s3_endpoint,omitempty"`
+	S3Endpoint string `protobuf:"bytes,11,opt,name=s3_endpoint,json=s3Endpoint,proto3" json:"s3_endpoint,omitempty"`
+	// Whether the Lance Namespace port speaks HTTPS.
+	LanceTls      bool `protobuf:"varint,12,opt,name=lance_tls,json=lanceTls,proto3" json:"lance_tls,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1152,6 +1166,13 @@ func (x *KeepConnectedRequest) GetS3Endpoint() string {
 	return ""
 }
 
+func (x *KeepConnectedRequest) GetLanceTls() bool {
+	if x != nil {
+		return x.LanceTls
+	}
+	return false
+}
+
 type VolumeLocation struct {
 	state                 protoimpl.MessageState `protogen:"open.v1"`
 	Url                   string                 `protobuf:"bytes,1,opt,name=url,proto3" json:"url,omitempty"`
@@ -1166,8 +1187,11 @@ type VolumeLocation struct {
 	RemoteVids            []uint32               `protobuf:"varint,10,rep,packed,name=remote_vids,json=remoteVids,proto3" json:"remote_vids,omitempty"`
 	ReadOnlyVids          []uint32               `protobuf:"varint,11,rep,packed,name=read_only_vids,json=readOnlyVids,proto3" json:"read_only_vids,omitempty"`
 	ReadOnlyCanDeleteVids []uint32               `protobuf:"varint,12,rep,packed,name=read_only_can_delete_vids,json=readOnlyCanDeleteVids,proto3" json:"read_only_can_delete_vids,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// volumes the master stopped or resumed assigning writes to
+	UnwritableVids []uint32 `protobuf:"varint,13,rep,packed,name=unwritable_vids,json=unwritableVids,proto3" json:"unwritable_vids,omitempty"`
+	WritableVids   []uint32 `protobuf:"varint,14,rep,packed,name=writable_vids,json=writableVids,proto3" json:"writable_vids,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *VolumeLocation) Reset() {
@@ -1280,6 +1304,20 @@ func (x *VolumeLocation) GetReadOnlyVids() []uint32 {
 func (x *VolumeLocation) GetReadOnlyCanDeleteVids() []uint32 {
 	if x != nil {
 		return x.ReadOnlyCanDeleteVids
+	}
+	return nil
+}
+
+func (x *VolumeLocation) GetUnwritableVids() []uint32 {
+	if x != nil {
+		return x.UnwritableVids
+	}
+	return nil
+}
+
+func (x *VolumeLocation) GetWritableVids() []uint32 {
+	if x != nil {
+		return x.WritableVids
 	}
 	return nil
 }
@@ -2779,7 +2817,8 @@ type DataNodeInfo struct {
 	DiskInfos       map[string]*DiskInfo   `protobuf:"bytes,2,rep,name=diskInfos,proto3" json:"diskInfos,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	GrpcPort        uint32                 `protobuf:"varint,3,opt,name=grpc_port,json=grpcPort,proto3" json:"grpc_port,omitempty"`
 	LastHeartbeatNs int64                  `protobuf:"varint,5,opt,name=last_heartbeat_ns,json=lastHeartbeatNs,proto3" json:"last_heartbeat_ns,omitempty"`
-	Address         string                 `protobuf:"bytes,4,opt,name=address,proto3" json:"address,omitempty"` // ip:port for connecting to the volume server
+	Address         string                 `protobuf:"bytes,4,opt,name=address,proto3" json:"address,omitempty"`          // ip:port for connecting to the volume server
+	Maintenance     bool                   `protobuf:"varint,6,opt,name=maintenance,proto3" json:"maintenance,omitempty"` // the volume server refuses new data while set
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -2847,6 +2886,13 @@ func (x *DataNodeInfo) GetAddress() string {
 		return x.Address
 	}
 	return ""
+}
+
+func (x *DataNodeInfo) GetMaintenance() bool {
+	if x != nil {
+		return x.Maintenance
+	}
+	return false
 }
 
 type RackInfo struct {
@@ -3645,8 +3691,10 @@ type VolumeMarkReadonlyRequest struct {
 	Ttl              uint32                 `protobuf:"varint,8,opt,name=ttl,proto3" json:"ttl,omitempty"`
 	DiskType         string                 `protobuf:"bytes,9,opt,name=disk_type,json=diskType,proto3" json:"disk_type,omitempty"`
 	IsReadonly       bool                   `protobuf:"varint,10,opt,name=is_readonly,json=isReadonly,proto3" json:"is_readonly,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// set with is_readonly: whether the mark still takes deletes
+	CanDelete     *bool `protobuf:"varint,11,opt,name=can_delete,json=canDelete,proto3,oneof" json:"can_delete,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *VolumeMarkReadonlyRequest) Reset() {
@@ -3738,6 +3786,13 @@ func (x *VolumeMarkReadonlyRequest) GetDiskType() string {
 func (x *VolumeMarkReadonlyRequest) GetIsReadonly() bool {
 	if x != nil {
 		return x.IsReadonly
+	}
+	return false
+}
+
+func (x *VolumeMarkReadonlyRequest) GetCanDelete() bool {
+	if x != nil && x.CanDelete != nil {
+		return *x.CanDelete
 	}
 	return false
 }
@@ -5089,6 +5144,7 @@ type ListClusterNodesResponse_ClusterNode struct {
 	S3Endpoint    string                 `protobuf:"bytes,8,opt,name=s3_endpoint,json=s3Endpoint,proto3" json:"s3_endpoint,omitempty"`
 	DataCenter    string                 `protobuf:"bytes,5,opt,name=data_center,json=dataCenter,proto3" json:"data_center,omitempty"`
 	Rack          string                 `protobuf:"bytes,6,opt,name=rack,proto3" json:"rack,omitempty"`
+	LanceTls      bool                   `protobuf:"varint,9,opt,name=lance_tls,json=lanceTls,proto3" json:"lance_tls,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5170,6 +5226,13 @@ func (x *ListClusterNodesResponse_ClusterNode) GetRack() string {
 		return x.Rack
 	}
 	return ""
+}
+
+func (x *ListClusterNodesResponse_ClusterNode) GetLanceTls() bool {
+	if x != nil {
+		return x.LanceTls
+	}
+	return false
 }
 
 type RaftListClusterServersResponse_ClusterServers struct {
@@ -5293,7 +5356,7 @@ const file_master_proto_rawDesc = "" +
 	"\x12DiskFreeBytesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01B\x10\n" +
-	"\x0e_volume_digest\"\x81\x04\n" +
+	"\x0e_volume_digest\"\xa9\x04\n" +
 	"\x11HeartbeatResponse\x12*\n" +
 	"\x11volume_size_limit\x18\x01 \x01(\x04R\x0fvolumeSizeLimit\x12\x16\n" +
 	"\x06leader\x18\x02 \x01(\tR\x06leader\x12'\n" +
@@ -5307,7 +5370,8 @@ const file_master_proto_rawDesc = "" +
 	"\rmax_volume_id\x18\n" +
 	" \x01(\rR\vmaxVolumeId\x12\x1f\n" +
 	"\vtopology_id\x18\v \x01(\tR\n" +
-	"topologyId\"\xe2\x04\n" +
+	"topologyId\x12&\n" +
+	"\x0fpulse_period_ms\x18\f \x01(\rR\rpulsePeriodMs\"\xe2\x04\n" +
 	"\x18VolumeInformationMessage\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x12\n" +
 	"\x04size\x18\x02 \x01(\x04R\x04size\x12\x1e\n" +
@@ -5375,7 +5439,7 @@ const file_master_proto_rawDesc = "" +
 	"\x04data\x18\x01 \x01(\rR\x04data\x12\x16\n" +
 	"\x06parity\x18\x02 \x01(\rR\x06parity\x12\x1d\n" +
 	"\n" +
-	"volume_ids\x18\x03 \x03(\rR\tvolumeIds\"\xd9\x02\n" +
+	"volume_ids\x18\x03 \x03(\rR\tvolumeIds\"\xf6\x02\n" +
 	"\x14KeepConnectedRequest\x12\x1f\n" +
 	"\vclient_type\x18\x01 \x01(\tR\n" +
 	"clientType\x12%\n" +
@@ -5392,7 +5456,8 @@ const file_master_proto_rawDesc = "" +
 	"lance_port\x18\n" +
 	" \x01(\rR\tlancePort\x12\x1f\n" +
 	"\vs3_endpoint\x18\v \x01(\tR\n" +
-	"s3Endpoint\"\x9e\x03\n" +
+	"s3Endpoint\x12\x1b\n" +
+	"\tlance_tls\x18\f \x01(\bR\blanceTls\"\xec\x03\n" +
 	"\x0eVolumeLocation\x12\x10\n" +
 	"\x03url\x18\x01 \x01(\tR\x03url\x12\x1d\n" +
 	"\n" +
@@ -5409,7 +5474,9 @@ const file_master_proto_rawDesc = "" +
 	" \x03(\rR\n" +
 	"remoteVids\x12$\n" +
 	"\x0eread_only_vids\x18\v \x03(\rR\freadOnlyVids\x128\n" +
-	"\x19read_only_can_delete_vids\x18\f \x03(\rR\x15readOnlyCanDeleteVids\"\xa6\x01\n" +
+	"\x19read_only_can_delete_vids\x18\f \x03(\rR\x15readOnlyCanDeleteVids\x12'\n" +
+	"\x0funwritable_vids\x18\r \x03(\rR\x0eunwritableVids\x12#\n" +
+	"\rwritable_vids\x18\x0e \x03(\rR\fwritableVids\"\xa6\x01\n" +
 	"\x11ClusterNodeUpdate\x12\x1b\n" +
 	"\tnode_type\x18\x01 \x01(\tR\bnodeType\x12\x18\n" +
 	"\aaddress\x18\x02 \x01(\tR\aaddress\x12\x15\n" +
@@ -5548,13 +5615,14 @@ const file_master_proto_rawDesc = "" +
 	"\x0fdisk_free_bytes\x18\r \x01(\x04R\rdiskFreeBytes\x1aG\n" +
 	"\x19MaxVolumeCountByDiskEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"\x9a\x02\n" +
+	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"\xbc\x02\n" +
 	"\fDataNodeInfo\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12D\n" +
 	"\tdiskInfos\x18\x02 \x03(\v2&.master_pb.DataNodeInfo.DiskInfosEntryR\tdiskInfos\x12\x1b\n" +
 	"\tgrpc_port\x18\x03 \x01(\rR\bgrpcPort\x12*\n" +
 	"\x11last_heartbeat_ns\x18\x05 \x01(\x03R\x0flastHeartbeatNs\x12\x18\n" +
-	"\aaddress\x18\x04 \x01(\tR\aaddress\x1aQ\n" +
+	"\aaddress\x18\x04 \x01(\tR\aaddress\x12 \n" +
+	"\vmaintenance\x18\x06 \x01(\bR\vmaintenance\x1aQ\n" +
 	"\x0eDiskInfosEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12)\n" +
 	"\x05value\x18\x02 \x01(\v2\x13.master_pb.DiskInfoR\x05value:\x028\x01\"\xf0\x01\n" +
@@ -5624,7 +5692,7 @@ const file_master_proto_rawDesc = "" +
 	"\x15DisableVacuumResponse\"2\n" +
 	"\x13EnableVacuumRequest\x12\x1b\n" +
 	"\tby_plugin\x18\x01 \x01(\bR\bbyPlugin\"\x16\n" +
-	"\x14EnableVacuumResponse\"\x93\x02\n" +
+	"\x14EnableVacuumResponse\"\xc6\x02\n" +
 	"\x19VolumeMarkReadonlyRequest\x12\x0e\n" +
 	"\x02ip\x18\x01 \x01(\tR\x02ip\x12\x12\n" +
 	"\x04port\x18\x02 \x01(\rR\x04port\x12\x1b\n" +
@@ -5638,7 +5706,10 @@ const file_master_proto_rawDesc = "" +
 	"\tdisk_type\x18\t \x01(\tR\bdiskType\x12\x1f\n" +
 	"\vis_readonly\x18\n" +
 	" \x01(\bR\n" +
-	"isReadonly\"\x1c\n" +
+	"isReadonly\x12\"\n" +
+	"\n" +
+	"can_delete\x18\v \x01(\bH\x00R\tcanDelete\x88\x01\x01B\r\n" +
+	"\v_can_delete\"\x1c\n" +
 	"\x1aVolumeMarkReadonlyResponse\"\x1f\n" +
 	"\x1dGetMasterConfigurationRequest\"\xe0\x03\n" +
 	"\x1eGetMasterConfigurationResponse\x12'\n" +
@@ -5656,9 +5727,9 @@ const file_master_proto_rawDesc = "" +
 	"clientType\x12\x1f\n" +
 	"\vfiler_group\x18\x02 \x01(\tR\n" +
 	"filerGroup\x12\x14\n" +
-	"\x05limit\x18\x04 \x01(\x05R\x05limit\"\xcd\x02\n" +
+	"\x05limit\x18\x04 \x01(\x05R\x05limit\"\xea\x02\n" +
 	"\x18ListClusterNodesResponse\x12T\n" +
-	"\rcluster_nodes\x18\x01 \x03(\v2/.master_pb.ListClusterNodesResponse.ClusterNodeR\fclusterNodes\x1a\xda\x01\n" +
+	"\rcluster_nodes\x18\x01 \x03(\v2/.master_pb.ListClusterNodesResponse.ClusterNodeR\fclusterNodes\x1a\xf7\x01\n" +
 	"\vClusterNode\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\"\n" +
@@ -5669,7 +5740,8 @@ const file_master_proto_rawDesc = "" +
 	"s3Endpoint\x12\x1f\n" +
 	"\vdata_center\x18\x05 \x01(\tR\n" +
 	"dataCenter\x12\x12\n" +
-	"\x04rack\x18\x06 \x01(\tR\x04rack\"\xc5\x01\n" +
+	"\x04rack\x18\x06 \x01(\tR\x04rack\x12\x1b\n" +
+	"\tlance_tls\x18\t \x01(\bR\blanceTls\"\xc5\x01\n" +
 	"\x16LeaseAdminTokenRequest\x12%\n" +
 	"\x0eprevious_token\x18\x01 \x01(\x03R\rpreviousToken\x12,\n" +
 	"\x12previous_lock_time\x18\x02 \x01(\x03R\x10previousLockTime\x12\x1b\n" +
@@ -5980,6 +6052,7 @@ func file_master_proto_init() {
 		return
 	}
 	file_master_proto_msgTypes[1].OneofWrappers = []any{}
+	file_master_proto_msgTypes[48].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

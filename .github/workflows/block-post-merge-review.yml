@@ -1,0 +1,146 @@
+name: Block post-merge-review paths
+
+# A PR labelled "post-merge-review" may merge before its full review only if
+# every changed file is allowed by .github/post-merge-review-allow.txt.
+# This check fails such a PR otherwise; without the label it passes.
+#
+# pull_request_target: the workflow, the allow list and the script all come
+# from the base branch, so a PR cannot change its own check. The PR's code is
+# never checked out or run: only its commit is fetched, for the file list.
+on:
+  pull_request_target:
+    paths:
+      - "seaweed-block/**"
+      - ".github/workflows/block-*.yml"
+      - ".github/block/**"
+      - ".github/dockerfiles/block-*.Dockerfile"
+    # edited: a retarget changes the base, and with it the diff.
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
+
+defaults:
+  run:
+    working-directory: seaweed-block
+
+permissions:
+  contents: read
+
+concurrency:
+  group: block-post-merge-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  paths:
+    name: post-merge-review paths
+    # GitHub-hosted: on the self-hosted runners this job ended in 'Set up
+    # job' with no log on every runner (2026-11-29), while spec trace, on the
+    # same runners, passes. Unlabelled PRs only echo here, so the hosted
+    # queue costs little; the merge gate does not wait for it unless the PR
+    # is labelled.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Runner free space
+        working-directory: ${{ runner.temp }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import shutil
+          import sys
+          required = 10_000_000_000
+          for path in dict.fromkeys((os.environ["GITHUB_WORKSPACE"], os.environ["RUNNER_TEMP"])):
+              try:
+                  free = shutil.disk_usage(path).free
+              except OSError as err:
+                  print(f"runner_disk_check_failed path={path!r} error={err}")
+                  sys.exit(75)
+              if free < required:
+                  print(f"runner_disk_low path={path!r} free_bytes={free} required_bytes={required}")
+                  sys.exit(75)
+              print(f"runner_disk_ok path={path!r} free_bytes={free} required_bytes={required}")
+          PY
+
+      - name: Not labelled
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'post-merge-review') }}
+        working-directory: ${{ github.workspace }}
+        run: echo "no post-merge-review label; nothing to check"
+
+      - name: Checkout base
+        if: ${{ contains(github.event.pull_request.labels.*.name, 'post-merge-review') }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check changed paths
+        if: ${{ contains(github.event.pull_request.labels.*.name, 'post-merge-review') }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/post-merge-review-check-test.sh
+          git -c fetch.fsckObjects=true fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head"
+          bash ../.github/block/scripts/post-merge-review-changed.sh "$BASE" "$HEAD" >changed.bin
+          # The allow list speaks for the module only: any host file keeps the full review.
+          git -C .. diff -z --name-only --no-renames "$BASE...$HEAD" -- . ':(exclude)seaweed-block/' \
+            ':(exclude).github/workflows/block-*.yml' ':(exclude).github/dockerfiles/block-*.Dockerfile' ':(exclude).github/block/**' >host.bin
+          host=0
+          while IFS= read -r -d '' path; do
+            printf 'DENY host %q (outside seaweed-block)\n' "$path"
+            host=1
+          done <host.bin
+          bash .github/scripts/post-merge-review-check.sh .github/post-merge-review-allow.txt <changed.bin
+          exit "$host"
+
+      - name: Clean job workspace
+        # Hosted runners are disposable; their setup-go cache upload runs in
+        # a post action and still needs the checkout. Persistent runners do not
+        # upload that cache, and must release their checkout/build files here.
+        if: always() && runner.environment == 'self-hosted'
+        working-directory: ${{ runner.temp }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          from pathlib import Path
+          import shutil
+          import sys
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          # Refuse aliases rather than resolving them. Open EVERY component without
+          # following symlinks, then keep cleanup anchored to the verified directory fd.
+          if not root.is_absolute() or ".." in root.parts or root == Path(root.anchor) or root.name != root.parent.name or root == Path(os.environ["RUNNER_TEMP"]):
+              print(f"runner_workspace_cleanup_refused path={str(root)!r}")
+              sys.exit(1)
+          flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+          fd = os.open(root.anchor, flags)
+          previous = os.open(".", flags)
+          errors = []
+          try:
+              for part in root.parts[1:]:
+                  child = os.open(part, flags, dir_fd=fd)
+                  os.close(fd)
+                  fd = child
+              if not shutil.rmtree.avoids_symlink_attacks:
+                  raise OSError("descriptor-safe directory removal is unavailable")
+              os.fchdir(fd)
+              for entry in os.scandir("."):
+                  try:
+                      if entry.is_dir(follow_symlinks=False):
+                          shutil.rmtree(entry.name)
+                      else:
+                          os.unlink(entry.name)
+                  except OSError as err:
+                      errors.append(f"{entry.name}: {err}")
+          except OSError as err:
+              print(f"runner_workspace_cleanup_refused path={str(root)!r} error={err}")
+              sys.exit(1)
+          finally:
+              os.fchdir(previous)
+              os.close(previous)
+              os.close(fd)
+          if errors:
+              print("runner_workspace_cleanup_failed " + "; ".join(errors))
+              sys.exit(1)
+          print(f"runner_workspace_clean path={str(root)!r}")
+          PY

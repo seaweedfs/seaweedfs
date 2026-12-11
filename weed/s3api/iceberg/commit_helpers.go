@@ -103,6 +103,10 @@ type icebergRequestError struct {
 	message string
 }
 
+func (e *icebergRequestError) Error() string {
+	return fmt.Sprintf("%s: %s", e.errType, e.message)
+}
+
 type createOnCommitInput struct {
 	bucketARN         string
 	markerBucket      string
@@ -128,6 +132,19 @@ func isS3TablesConflict(err error) bool {
 	}
 	var tableErr *s3tables.S3TablesError
 	return errors.As(err, &tableErr) && tableErr.Type == s3tables.ErrCodeConflict
+}
+
+// commitConflictMessage is the reason a commit conflict reports: rows the
+// table admitted are still pending, or the version token is stale.
+func commitConflictMessage(err error) string {
+	var tableErr *s3tables.S3TablesError
+	if errors.As(err, &tableErr) && strings.Contains(tableErr.Message, s3tables.ErrRowsPending.Error()) {
+		return tableErr.Message
+	}
+	if errors.Is(err, s3tables.ErrRowsPending) {
+		return err.Error()
+	}
+	return "Version token mismatch"
 }
 
 func isS3TablesNotFound(err error) bool {

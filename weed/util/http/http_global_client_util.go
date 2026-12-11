@@ -135,6 +135,11 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 
 	if response.StatusCode >= 400 {
 		retryable := response.StatusCode >= 500
+		if response.StatusCode == http.StatusNotFound {
+			// same text as before; errors.Is(err, ErrNotFound) now holds, as
+			// it does on the unencrypted read paths
+			return nil, retryable, notFoundError{StatusError(url, response)}
+		}
 		return nil, retryable, StatusError(url, response)
 	}
 
@@ -183,8 +188,10 @@ func maybeAddAuth(req *http.Request, jwt string) {
 	}
 }
 
-func Delete(url string, jwt string) error {
-	req, err := http.NewRequest(http.MethodDelete, url, nil)
+// Delete sends a DELETE to url. The request, its answer included, ends when
+// ctx does.
+func Delete(ctx context.Context, url string, jwt string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
 	if err != nil {
 		return err
 	}
@@ -214,8 +221,10 @@ func Delete(url string, jwt string) error {
 	return errors.New(string(body))
 }
 
-func DeleteProxied(url string, jwt string) (body []byte, httpStatus int, err error) {
-	req, err := http.NewRequest(http.MethodDelete, url, nil)
+// DeleteProxied sends a DELETE to url and returns the answer's body and
+// status. The request, its answer included, ends when ctx does.
+func DeleteProxied(ctx context.Context, url string, jwt string) (body []byte, httpStatus int, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
 	if err != nil {
 		return
 	}
@@ -504,7 +513,11 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte, isContentCompressed bool, isFullChunk bool, offset int64, size int, fn func(data []byte), progress *chunkProgress) (bool, error) {
 	encryptedData, retryable, err := getAuthenticated(ctx, fileUrl, jwt, progress)
 	if err != nil {
-		return retryable, fmt.Errorf("fetch %s: %v", fileUrl, err)
+		if errors.Is(err, ErrNotFound) {
+			// as on the plain read: another location may hold the needle
+			retryable = true
+		}
+		return retryable, fmt.Errorf("fetch %s: %w", fileUrl, err)
 	}
 	decryptedData, err := util.Decrypt(encryptedData, util.CipherKey(cipherKey))
 	if err != nil {
@@ -566,6 +579,23 @@ func ReadUrlAsReaderCloser(fileUrl string, jwt string, rangeHeader string) (*htt
 
 	return r, reader, nil
 }
+
+// NotFoundEverywhere keeps a chunk read's last error as ErrNotFound only when
+// no other location of the same pass failed differently: a 404 from one
+// replica while another is down or answering 5xx does not mean the chunk is
+// gone. It returns last unchanged otherwise.
+func NotFoundEverywhere(last, other error) error {
+	if last == nil || other == nil || !errors.Is(last, ErrNotFound) {
+		return last
+	}
+	return fmt.Errorf("%v; another location: %w", last, other)
+}
+
+// notFoundError is a 404's StatusError that also matches ErrNotFound, keeping
+// the status line and the server's message as its text.
+type notFoundError struct{ error }
+
+func (e notFoundError) Unwrap() []error { return []error{e.error, ErrNotFound} }
 
 // StatusError adds the message a server writes into the body of a failed
 // request, such as a volume server CRC mismatch, to the status line. It waits

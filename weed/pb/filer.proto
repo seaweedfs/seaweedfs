@@ -19,6 +19,11 @@ service SeaweedFiler {
     rpc ListEntries (ListEntriesRequest) returns (stream ListEntriesResponse) {
     }
 
+    // Lists every entry below a directory in path order, for stores that hold
+    // a subtree in one ordered range. Unimplemented when the store cannot.
+    rpc ListEntriesRecursive (ListEntriesRecursiveRequest) returns (stream ListEntriesRecursiveResponse) {
+    }
+
     rpc CreateEntry (CreateEntryRequest) returns (CreateEntryResponse) {
     }
 
@@ -150,6 +155,20 @@ message ListEntriesResponse {
     int64 snapshot_ts_ns = 2;
 }
 
+message ListEntriesRecursiveRequest {
+    string directory = 1;
+    // a path prefix below the directory, which may hold "/"
+    string prefix = 2;
+    // a full path; the entries after it are listed
+    string start_from = 3;
+    uint32 limit = 4;
+}
+
+message ListEntriesRecursiveResponse {
+    string directory = 1;
+    Entry entry = 2;
+}
+
 message RemoteEntry {
     string storage_name = 1;
     int64 last_local_sync_ts_ns = 2;
@@ -269,6 +288,14 @@ message CreateEntryRequest {
     map<string, string> chunk_auth = 10;
     // The store write must be durable before the reply, as for ?fsync=true.
     bool fsync = 9;
+    // Refuse with TTL_NOT_ALLOWED when the entry's TTL, after path rules
+    // resolve, is not zero.
+    bool require_no_ttl = 11;
+    // Apply only while lock_token's acquisition holds the distributed lock
+    // lock_name. The write goes to the lock's primary, which applies it
+    // inside that lock's critical section; LOCK_NOT_HELD otherwise.
+    string lock_name = 12;
+    string lock_token = 13;
 }
 
 // WriteCondition is the precondition the filer evaluates against the existing
@@ -338,6 +365,9 @@ enum FilerError {
     ENTRY_ALREADY_EXISTS  = 5; // O_EXCL and entry already exists
     PRECONDITION_FAILED   = 6; // WriteCondition not satisfied
     READ_ONLY             = 7; // path matches a read-only storage rule (e.g. bucket over quota)
+    TTL_NOT_ALLOWED       = 8; // require_no_ttl and the path resolves to a TTL
+    LOCK_NOT_HELD         = 9; // lock_token does not hold lock_name
+    STORE_NOT_SHARED      = 10; // a lock_name write while a lock ring peer may run on another store
 }
 
 // ObjectMutation is one entry-level change applied by ObjectTransaction. All
@@ -416,6 +446,9 @@ message ObjectTransactionResponse {
     string error = 1;
     FilerError error_code = 2;
     optional int32 failed_mutation = 3;  // index of the mutation that failed (its condition or its apply); unset when the request-level condition failed
+    // filer log position stamped under the lock after the last mutation
+    // committed; 0 when the transaction was refused or failed
+    int64 log_ts_ns = 4;
 }
 
 // PosixLockRange is one advisory byte-range lock. Owner identity is (sid, owner):
@@ -502,6 +535,10 @@ message UpdateEntryRequest {
     WriteCondition condition = 6;
     bool is_moved = 7;             // set on a forwarded request so the owner applies it locally
     map<string, string> chunk_auth = 8; // see CreateEntryRequest.chunk_auth
+    // Apply under this lock, as CreateEntryRequest.lock_name; a write to an
+    // entry marked lock-required must name its lock.
+    string lock_name = 9;
+    string lock_token = 10;
 }
 message UpdateEntryResponse {
     SubscribeMetadataResponse metadata_event = 1;
@@ -547,6 +584,8 @@ message DeleteEntryRequest {
     // entry's owner filer for the check to be authoritative.
     map<string, bytes> expected_extended = 12;
     bool is_moved = 13;             // set on a forwarded request so the owner applies it locally
+    string lock_name = 14; // see UpdateEntryRequest.lock_name
+    string lock_token = 15;
 }
 
 message DeleteEntryResponse {
@@ -567,6 +606,8 @@ message AtomicRenameEntryRequest {
     // Set on a rename forwarded to the source's write owner, so it is not
     // forwarded again.
     bool is_moved = 7;
+    string lock_name = 8; // see UpdateEntryRequest.lock_name
+    string lock_token = 9;
 }
 
 message AtomicRenameEntryResponse {
@@ -584,6 +625,8 @@ message StreamRenameEntryRequest {
     // Set on a rename forwarded to the source's write owner, so it is not
     // forwarded again.
     bool is_moved = 6;
+    string lock_name = 7; // see UpdateEntryRequest.lock_name
+    string lock_token = 8;
 }
 message StreamRenameEntryResponse {
     string directory = 1;
@@ -601,6 +644,9 @@ message AssignVolumeRequest {
     string data_node = 9;
     string disk_type = 8;
     uint64 expected_data_size = 10; // hint for size-aware volume selection
+    // Refuse with TTL_NOT_ALLOWED when the TTL, after path rules resolve, is
+    // not zero.
+    bool require_no_ttl = 11;
 }
 
 message AssignVolumeResponse {
@@ -704,6 +750,7 @@ message GetFilerConfigurationResponse {
     int32 major_version = 14;
     int32 minor_version = 15;
     string digest = 16; // "md5" or "sha256": the hash behind ETags and chunk digests
+    repeated string capabilities = 17; // guarantees a caller may require of the filer, such as "lock-required-mark"
 }
 
 message SubscribeMetadataRequest {
@@ -872,6 +919,10 @@ message LockRequest {
     string renew_token = 3;
     bool is_moved = 4;
     string owner = 5;
+    // wait_ms, on a new acquisition, asks the lock server to hold an attempt
+    // that finds the lock owned up to this long, answering once it grants
+    // the lock at its release. Zero answers at once.
+    int64 wait_ms = 6;
 }
 message LockResponse {
     string renew_token = 1;

@@ -106,15 +106,30 @@ func (scanner *VolumeFileScanner4Export) ReadNeedleBody() bool {
 	return true
 }
 
-func (scanner *VolumeFileScanner4Export) VisitNeedle(n *needle.Needle, offset int64, needleHeader, needleBody []byte) error {
-	needleMap := scanner.needleMap
-	vid := scanner.vid
-
-	nv, ok := needleMap.Get(n.Id)
+func (scanner *VolumeFileScanner4Export) selectNeedle(n *needle.Needle, offset int64) (selected, found bool) {
+	nv, ok := scanner.needleMap.Get(n.Id)
 	glog.V(3).Infof("key %d offset %d size %d disk_size %d compressed %v ok %v nv %+v",
 		n.Id, offset, n.Size, n.DiskSize(scanner.version), n.IsCompressed(), ok, nv)
-	if *showDeleted && n.Size > 0 || ok && nv.Size.IsValid() && nv.Offset.ToActualOffset() == offset {
-		if newerThanUnix >= 0 && n.HasLastModifiedDate() && n.LastModified < uint64(newerThanUnix) {
+	return *showDeleted && n.Size > 0 || ok && nv.Size.IsValid() && nv.Offset.ToActualOffset() == offset, ok
+}
+
+func (scanner *VolumeFileScanner4Export) RequiresNeedleBody(n *needle.Needle, offset int64) bool {
+	if tarOutputFile == nil || (*limit > 0 && scanner.counter >= *limit) {
+		return false
+	}
+	selected, _ := scanner.selectNeedle(n, offset)
+	return selected && !beforeExportCutoff(n)
+}
+
+func beforeExportCutoff(n *needle.Needle) bool {
+	return newerThanUnix >= 0 && n.HasLastModifiedDate() && n.LastModified < uint64(newerThanUnix)
+}
+
+func (scanner *VolumeFileScanner4Export) VisitNeedle(n *needle.Needle, offset int64, needleHeader, needleBody []byte) error {
+	vid := scanner.vid
+	selected, found := scanner.selectNeedle(n, offset)
+	if selected {
+		if beforeExportCutoff(n) {
 			glog.V(3).Infof("Skipping this file, as it's old enough: LastModified %d vs %d",
 				n.LastModified, newerThanUnix)
 			return nil
@@ -130,7 +145,7 @@ func (scanner *VolumeFileScanner4Export) VisitNeedle(n *needle.Needle, offset in
 			return nil
 		}
 	}
-	if !ok {
+	if !found {
 		if *showDeleted && tarOutputFile == nil {
 			if n.DataSize > 0 {
 				printNeedle(vid, n, scanner.version, true, offset, n.DiskSize(scanner.version))
@@ -219,6 +234,7 @@ func runExport(cmd *Command, args []string) bool {
 	err = storage.ScanVolumeFile(*export.dir, *export.collection, vid, storage.NeedleMapInMemory, volumeFileScanner)
 	if err != nil && err != io.EOF {
 		glog.Errorf("Export Volume File [ERROR] %s\n", err)
+		SetCommandExitStatus(1)
 	}
 	return true
 }

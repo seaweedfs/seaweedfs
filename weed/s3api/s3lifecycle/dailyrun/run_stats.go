@@ -56,7 +56,9 @@ type RunSummary struct {
 	EventsScanned int64
 	// LifecycleDelete outcomes keyed by the dispatch_total outcome label.
 	// They count RPC results, not reclaimed space.
-	Outcomes    map[string]int64
+	Outcomes map[string]int64
+	// NOOP_RESOLVED outcomes keyed by the server's reason.
+	NoopReasons map[string]int64
 	ShardErrors int
 	// Shards whose replay stopped on an unresolved delete; their due
 	// events wait for a later pass.
@@ -79,6 +81,7 @@ type RunStats struct {
 	buckets      map[string]bucketState
 	failures     []BucketFailure
 	outcomes     map[string]int64
+	noopReasons  map[string]int64
 	shardErrors  int
 	shardsHalted int
 	deferred     int
@@ -185,6 +188,18 @@ func (s *RunStats) recordOutcome(outcome string) {
 	s.mu.Unlock()
 }
 
+func (s *RunStats) recordNoopReason(reason string) {
+	if s == nil || reason == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.noopReasons == nil {
+		s.noopReasons = map[string]int64{}
+	}
+	s.noopReasons[reason]++
+	s.mu.Unlock()
+}
+
 func (s *RunStats) setShardErrors(n int) {
 	if s == nil {
 		return
@@ -240,6 +255,12 @@ func (s *RunStats) Summary() RunSummary {
 		out.Outcomes = make(map[string]int64, len(s.outcomes))
 		for k, v := range s.outcomes {
 			out.Outcomes[k] = v
+		}
+	}
+	if len(s.noopReasons) > 0 {
+		out.NoopReasons = make(map[string]int64, len(s.noopReasons))
+		for k, v := range s.noopReasons {
+			out.NoopReasons[k] = v
 		}
 	}
 	out.ShardErrors = s.shardErrors

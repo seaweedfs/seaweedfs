@@ -175,6 +175,7 @@ impl Store {
         )?;
         loc.load_guard = self.load_guard.clone();
         loc.store_dirs = self.store_dirs.clone();
+        loc.remove_stale_staging_files();
         loc.load_existing_volumes(self.needle_map_kind)?;
 
         // Check for duplicate volume IDs across existing locations
@@ -2108,6 +2109,11 @@ pub(crate) fn save_vif_volume_info(path: &str, info: &VifVolumeInfo) -> Result<(
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
+    // The rename already committed the new content; a failed dir fsync only
+    // risks the rename across a crash, so callers keep the new state.
+    if let Err(e) = crate::storage::volume::fsync_dir(path) {
+        tracing::warn!(path, error = %e, "volume info saved but not crash-durable");
+    }
     Ok(())
 }
 
@@ -2285,6 +2291,45 @@ mod tests {
             .unwrap();
         assert_eq!(store.locations.len(), 1);
         assert_eq!(store.max_volume_count(), 10);
+    }
+
+    #[test]
+    fn test_staging_sweep_runs_only_at_add_location() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let staged = tmp.path().join("7.dat.tmp");
+        let write_stale = || {
+            std::fs::write(&staged, b"x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&staged)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600),
+                )
+                .unwrap();
+        };
+
+        write_stale();
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                10,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(0.0),
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(!staged.exists(), "startup must remove the stale staging file");
+
+        write_stale();
+        store.load_new_volumes();
+        assert!(
+            staged.exists(),
+            "a reload must not sweep while operations may be in flight"
+        );
     }
 
     #[test]
@@ -3708,9 +3753,10 @@ mod tests {
         let (committed, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (_, vol) = store.read().unwrap().find_volume(vid).unwrap();
+            let claim = vol.claim_compaction();
             let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
             let _lease = vol.instance().write_lock();
-            let _ = committed.send(vol.commit_compact_held());
+            let _ = committed.send(claim.and_then(|claim| vol.commit_compact_held(&claim)));
         });
         result
     }
@@ -3805,6 +3851,39 @@ mod tests {
     #[test]
     fn test_read_plan_waits_out_a_commit_swap_window_redb() {
         check_read_plan_waits_out_a_commit_swap_window(NeedleMapKind::Redb, VolumeId(83));
+    }
+
+    /// The heartbeat reads every volume of the server in turn, so while a
+    /// commit holds the volume it reports the status the commit started from,
+    /// rather than an empty volume or one it has to wait out the reload for.
+    #[test]
+    fn test_status_during_a_commit_is_the_status_it_started_from() {
+        let vid = VolumeId(1365);
+        let tmp = TempDir::new().unwrap();
+        let store =
+            store_ready_to_commit(tmp.path().to_str().unwrap(), vid, NeedleMapKind::InMemory);
+        let (_, vol) = store.read().unwrap().find_volume(vid).unwrap();
+        let before = vol.collect_status();
+        assert_eq!(before.file_count, 1);
+        let footprint = vol.disk_footprint();
+        let (_hook, in_window, release) = hold_commit_in_swap_window(vid);
+        let commit = commit_like_the_rpc(store.clone(), vid);
+        in_window
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the commit never reached its swap window");
+
+        let during = vol.collect_status();
+        let footprint_during = vol.disk_footprint();
+        release.send(()).unwrap();
+        commit
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the commit never finished")
+            .unwrap();
+        assert_eq!(during, before);
+        assert_eq!(footprint_during, footprint);
+        let after = vol.collect_status();
+        assert_eq!(after.file_count, 1);
+        assert!(after.dat_file_size > 0);
     }
 
     /// A plan on a handle an unmount closed looks the volume up again and
@@ -3930,7 +4009,7 @@ mod tests {
         assert!(store.begin_compact_volume(vid, 0).unwrap().is_none());
         assert!(store.unmount_volume(vid).is_err());
         assert!(store.delete_volume(vid, false, false, false).is_err());
-        store.delete_collection("").unwrap();
+        assert!(store.delete_collection("").is_err());
         assert!(store.cleanup_compact_volume(vid).is_err());
         let (_, v) = store.find_volume(vid).unwrap();
         assert!(v.relocate_index_to(other.path().to_str().unwrap()).is_err());
@@ -3947,6 +4026,62 @@ mod tests {
         let (_, v) = store.find_volume(vid).unwrap();
         assert_eq!(v.super_block().compaction_revision, revision + 1);
         assert!(store.unmount_volume(vid).unwrap());
+    }
+
+    /// A .dat that cannot be unlinked loads again on restart, so the delete
+    /// must fail and leave the volume registered rather than report it gone.
+    #[cfg(unix)]
+    #[test]
+    fn test_delete_volume_fails_when_dat_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = make_test_store(&[dir]);
+        let vid = VolumeId(5);
+        store
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        write_test_needle(&mut store, vid, 1, b"keep");
+        let dat_path = store.find_volume(vid).unwrap().1.file_name(".dat");
+
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = tmp.path().join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("directory permissions are not enforced here");
+            return;
+        }
+        let failed = store.delete_volume(vid, false, false, false);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            failed.is_err(),
+            "delete reported success with the .dat on disk"
+        );
+        assert!(std::path::Path::new(&dat_path).exists());
+        let (_, v) = store
+            .find_volume(vid)
+            .expect("failed delete unregistered the volume");
+        assert!(v.is_read_only());
+        assert!(v.unavailable_error().is_some());
+        let mut n = Needle {
+            id: NeedleId(2),
+            cookie: Cookie(2),
+            data_size: 1,
+            data: b"x".to_vec(),
+            ..Needle::default()
+        };
+        assert!(store.write_volume_needle(vid, &mut n, true).is_err());
+        assert!(read_test_needle(&store, vid, 1).is_err());
+
+        store.delete_volume(vid, false, false, false).unwrap();
+        assert!(store.find_volume(vid).is_none());
+        for ext in [".dat", ".idx", ".vif"] {
+            let base = volume_file_name(dir, "", vid);
+            assert!(
+                !std::path::Path::new(&format!("{base}{ext}")).exists(),
+                "{ext} survived"
+            );
+        }
     }
 
     /// Writes, overwrites and deletes that land while the copy is parked

@@ -50,6 +50,12 @@ type Volume struct {
 	// released so readers of this volume do not wait on it.
 	dataFileSyncLock     sync.Mutex
 	superBlockAccessLock sync.Mutex
+	// statusLock orders a compaction commit's start against status reads, so
+	// that while commitStatus is set no read queues behind the commit's
+	// exclusive dataFileAccessLock.
+	statusLock      sync.Mutex
+	commitStatus    *volumeStatus
+	commitFootprint uint64
 
 	// The batch worker exists only once the volume takes a durable write. Most
 	// never do -- read-only, remote-tiered, or written without fsync -- and a
@@ -236,20 +242,32 @@ func (v *Volume) FileStat() (datSize uint64, idxSize uint64, modTime time.Time) 
 	return // -1 causes integer overflow and the volume to become unwritable.
 }
 
-// datAllocatedSize returns the disk space held by the .dat file, or 0 when it is unknown.
-func (v *Volume) datAllocatedSize() uint64 {
+// diskFootprint is the .dat and .idx bytes UnUsedSpace counts against the
+// volume, a preallocated .dat in full. While a commit holds the volume it is
+// the footprint the commit started from.
+func (v *Volume) diskFootprint() uint64 {
+	v.statusLock.Lock()
+	if v.commitStatus != nil {
+		defer v.statusLock.Unlock()
+		return v.commitFootprint
+	}
 	v.dataFileAccessLock.RLock()
+	v.statusLock.Unlock()
 	defer v.dataFileAccessLock.RUnlock()
 
-	df, ok := v.DataBackend.(*backend.DiskFile)
-	if !ok {
+	if v.DataBackend == nil {
 		return 0
 	}
-	fi, err := df.File.Stat()
-	if err != nil {
-		return 0
+	var datSize, idxSize uint64
+	if datFileSize, _, e := v.DataBackend.GetStat(); e == nil {
+		datSize, idxSize = uint64(datFileSize), v.nm.IndexFileSize()
 	}
-	return AllocatedSize(fi)
+	if df, ok := v.DataBackend.(*backend.DiskFile); ok {
+		if fi, err := df.File.Stat(); err == nil {
+			datSize = max(datSize, AllocatedSize(fi))
+		}
+	}
+	return datSize + idxSize
 }
 
 func (v *Volume) ContentSize() uint64 {
@@ -494,23 +512,74 @@ func (v *Volume) expiredLongEnough(maxDelayMinutes uint32) bool {
 	return false
 }
 
-func (v *Volume) collectStatus() (maxFileKey types.NeedleId, datFileSize int64, modTime time.Time, fileCount, deletedCount, deletedSize uint64, ok bool) {
+// volumeStatus is what collectStatus reports about a loaded volume.
+type volumeStatus struct {
+	maxFileKey      types.NeedleId
+	datFileSize     int64
+	modTime         time.Time
+	fileCount       uint64
+	deletedCount    uint64
+	deletedSize     uint64
+	compactRevision uint16
+}
+
+func (v *Volume) collectStatus() (status volumeStatus, ok bool) {
+	v.statusLock.Lock()
+	if pinned := v.commitStatus; pinned != nil {
+		v.statusLock.Unlock()
+		return *pinned, true
+	}
 	v.dataFileAccessLock.RLock()
+	v.statusLock.Unlock()
 	defer v.dataFileAccessLock.RUnlock()
 
 	if v.nm == nil || v.DataBackend == nil {
 		return
 	}
 
-	ok = true
+	status.maxFileKey = v.nm.MaxFileKey()
+	status.datFileSize, status.modTime, _ = v.DataBackend.GetStat()
+	status.fileCount = uint64(v.nm.FileCount())
+	status.deletedCount = uint64(v.nm.DeletedCount())
+	status.deletedSize = v.nm.DeletedSize()
+	status.compactRevision = v.SuperBlock.CompactionRevision
+	return status, true
+}
 
-	maxFileKey = v.nm.MaxFileKey()
-	datFileSize, modTime, _ = v.DataBackend.GetStat()
-	fileCount = uint64(v.nm.FileCount())
-	deletedCount = uint64(v.nm.DeletedCount())
-	deletedSize = v.nm.DeletedSize()
+// holdStatusForCommit pins what collectStatus reports to the volume's status
+// as a compaction commit starts. The commit holds dataFileAccessLock across
+// makeupDiff and the reload, which on a large volume outlasts the master's
+// heartbeat timeout, and the heartbeat reads every volume of the server in
+// turn. The returned func lets status reads see the live volume again.
+func (v *Volume) holdStatusForCommit() (release func()) {
+	status, ok := v.collectStatus()
+	if !ok {
+		return func() {}
+	}
+	footprint := v.diskFootprint()
+	v.statusLock.Lock()
+	v.commitStatus, v.commitFootprint = &status, footprint
+	v.statusLock.Unlock()
+	return func() {
+		v.statusLock.Lock()
+		v.commitStatus = nil
+		v.statusLock.Unlock()
+	}
+}
 
-	return
+// dataFileMissing confirms a missing .dat while holding the compaction claim:
+// a commit on Windows removes the .dat before it renames the compacted one in.
+// settled is false when a compaction holds the claim and the check must wait.
+func (v *Volume) dataFileMissing() (missing, settled bool) {
+	if _, err := os.Stat(v.FileName(".dat")); !os.IsNotExist(err) {
+		return false, true
+	}
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return false, false
+	}
+	defer v.isCompactionInProgress.Store(false)
+	_, err := os.Stat(v.FileName(".dat"))
+	return os.IsNotExist(err), true
 }
 
 // ToVolumeInformationMessage fills into with what the master is told about this
@@ -518,7 +587,7 @@ func (v *Volume) collectStatus() (maxFileKey types.NeedleId, datFileSize int64, 
 // the volumes it reports fills the same message for all the rest.
 func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMessage) (types.NeedleId, *master_pb.VolumeInformationMessage) {
 
-	maxFileKey, volumeSize, modTime, fileCount, deletedCount, deletedSize, ok := v.collectStatus()
+	status, ok := v.collectStatus()
 
 	if !ok {
 		glog.Warningf("Volume %d: needle map or data file is closed - not reporting to master", v.Id)
@@ -531,15 +600,18 @@ func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMes
 	// legitimately lives in cloud storage. Only a present .dat is cached for 30s; a
 	// missing one is re-checked every heartbeat so the volume stays suppressed until
 	// the file returns.
-	if fileCount > 0 && !v.HasRemoteFile() {
+	if status.fileCount > 0 && !v.HasRemoteFile() {
 		const diskCheckIntervalNs = 30 * int64(time.Second)
 		now := time.Now().UnixNano()
 		if now-v.lastDiskCheckNs.Load() > diskCheckIntervalNs {
-			if _, err := os.Stat(v.FileName(".dat")); os.IsNotExist(err) {
+			missing, settled := v.dataFileMissing()
+			if missing {
 				glog.Warningf("Volume %d: data file %s missing (held open as deleted FD) - not reporting to master", v.Id, v.FileName(".dat"))
 				return 0, nil
 			}
-			v.lastDiskCheckNs.Store(now)
+			if settled {
+				v.lastDiskCheckNs.Store(now)
+			}
 		}
 	}
 
@@ -548,22 +620,22 @@ func (v *Volume) ToVolumeInformationMessage(into *master_pb.VolumeInformationMes
 		volumeInfo = &master_pb.VolumeInformationMessage{}
 	}
 	volumeInfo.Id = uint32(v.Id)
-	volumeInfo.Size = uint64(volumeSize)
+	volumeInfo.Size = uint64(status.datFileSize)
 	volumeInfo.Collection = v.Collection
-	volumeInfo.FileCount = fileCount
-	volumeInfo.DeleteCount = deletedCount
-	volumeInfo.DeletedByteCount = deletedSize
-	volumeInfo.ReadOnly, _, volumeInfo.ReadOnlyCanDelete, _ = v.ReadOnlyReasons()
+	volumeInfo.FileCount = status.fileCount
+	volumeInfo.DeleteCount = status.deletedCount
+	volumeInfo.DeletedByteCount = status.deletedSize
+	volumeInfo.ReadOnly, volumeInfo.ReadOnlyCanDelete = v.reportedReadOnly()
 	volumeInfo.ReplicaPlacement = uint32(v.ReplicaPlacement.Byte())
 	volumeInfo.Version = uint32(v.Version())
 	volumeInfo.Ttl = v.Ttl.ToUint32()
-	volumeInfo.CompactRevision = uint32(v.SuperBlock.CompactionRevision)
-	volumeInfo.ModifiedAtSecond = modTime.Unix()
+	volumeInfo.CompactRevision = uint32(status.compactRevision)
+	volumeInfo.ModifiedAtSecond = status.modTime.Unix()
 	volumeInfo.DiskType = string(v.location.DiskType)
 	volumeInfo.DiskId = v.diskId
 	volumeInfo.RemoteStorageName, volumeInfo.RemoteStorageKey = v.RemoteStorageNameKey()
 
-	return maxFileKey, volumeInfo
+	return status.maxFileKey, volumeInfo
 }
 
 func (v *Volume) RemoteStorageNameKey() (storageName, storageKey string) {
@@ -581,6 +653,19 @@ func (v *Volume) IsReadOnly() bool {
 	return readOnly
 }
 
+// CheckWritable is the up-front refusal WriteVolumeNeedle applies before it
+// touches the volume: it returns an error wrapping ErrorReadOnly when the volume
+// refuses writes (read-only flags, unavailable I/O or a low disk), nil otherwise.
+// Callers that act before the write, such as a replica fan-out, use it to refuse
+// a write the local volume is bound to reject. The volume can still turn
+// read-only after this returns, so the write itself re-checks.
+func (v *Volume) CheckWritable() error {
+	if v.IsReadOnly() {
+		return fmt.Errorf("volume %d is %w", v.Id, ErrorReadOnly)
+	}
+	return nil
+}
+
 // ReadOnlyReasons reports whether the volume refuses writes and why, reading the
 // flags once so the reasons cannot disagree with the verdict.
 func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete, diskSpaceLow bool) {
@@ -594,6 +679,13 @@ func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete,
 	// after NewVolume hands it back.
 	diskSpaceLow = v.location != nil && v.location.isDiskSpaceLow.Load()
 	return noWriteOrDelete || noWriteCanDelete || diskSpaceLow, noWriteOrDelete, noWriteCanDelete, diskSpaceLow
+}
+
+// reportedReadOnly is what the master is told: low disk space still lets
+// deletes through, only noWriteOrDelete refuses them.
+func (v *Volume) reportedReadOnly() (readOnly, readOnlyCanDelete bool) {
+	readOnly, noWriteOrDelete, _, _ := v.ReadOnlyReasons()
+	return readOnly, readOnly && !noWriteOrDelete
 }
 
 var errVolumeUnavailable = errors.New("volume unavailable")

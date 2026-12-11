@@ -140,6 +140,9 @@ func (h *S3TablesHandler) mutateEntryAsserting(
 	absent []string,
 	mutate func(entry *filer_pb.Entry) error,
 ) error {
+	if isCatalogEntryPath(path) {
+		return mutateCatalogEntry(ctx, client, path, nil, absent, mutate)
+	}
 	dir, name := splitPath(path)
 
 	for attempt := 0; attempt < extendedAttributeUpdateAttempts; attempt++ {
@@ -159,21 +162,8 @@ func (h *S3TablesHandler) mutateEntryAsserting(
 		if err := mutate(entry); err != nil {
 			return err
 		}
-
-		_, err = client.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
-			Directory:        dir,
-			Entry:            entry,
-			ExpectedExtended: expected,
-		})
-		if err == nil {
-			return nil
-		}
-		// The filer answers an entry removed since the lookup with
-		// codes.NotFound; report it as the lookup's own miss.
-		if status.Code(err) == codes.NotFound {
-			return fmt.Errorf("%w: %s", filer_pb.ErrNotFound, path)
-		}
-		if status.Code(err) != codes.FailedPrecondition {
+		// Only a catalog entry takes a lock, so a lock refusal is final here.
+		if retry, err := updateEntryIfUnchanged(ctx, client, path, entry, expected); !retry || err != nil {
 			return err
 		}
 	}
@@ -214,7 +204,8 @@ func (h *S3TablesHandler) removeExtendedAttributes(ctx context.Context, client f
 // catalogRecordKeys are the attributes that make a directory a catalog record.
 var catalogRecordKeys = []string{
 	ExtendedKeyMetadata, ExtendedKeyMetadataVersion, ExtendedKeyPolicy, ExtendedKeyTags, ExtendedKeyEntryType,
-	ExtendedKeyMaintenance, ExtendedKeyMaintenanceStatus, ExtendedKeyDeleting, ExtendedKeyMoving,
+	ExtendedKeyMaintenance, ExtendedKeyMaintenanceStatus, ExtendedKeyDeleting, ExtendedKeyMoving, ExtendedKeyIngest,
+	ExtendedKeyTopicDetached,
 }
 
 // removeExtendedAttributesIf drops the given attributes only while they still
@@ -268,10 +259,13 @@ func claimExtended(extended map[string][]byte, path string, attrs map[string][]b
 		}
 	} else {
 		for _, key := range s3tablesExtendedKeys {
-			if _, ok := extended[key]; ok {
+			if _, ok := extended[key]; ok && key != ExtendedKeyIngest {
 				return fmt.Errorf("%w: %s set on %s", ErrNameTaken, key, path)
 			}
 		}
+		// An ingest attribute without a record is what a delete by an
+		// older release leaves; the incarnation it names is over.
+		delete(extended, ExtendedKeyIngest)
 	}
 	for key, data := range attrs {
 		extended[key] = data
@@ -342,14 +336,51 @@ func (h *S3TablesHandler) releaseCatalogRecord(
 	expected map[string][]byte,
 ) error {
 	return h.mutateEntryExtended(ctx, client, path, func(extended map[string][]byte) error {
-		for key, want := range expected {
-			if !bytes.Equal(extended[key], want) {
-				return fmt.Errorf("%w: %s changed on %s", ErrConcurrentUpdate, key, path)
-			}
+		if err := claimedRecordHeld(extended, expected, path); err != nil {
+			return err
 		}
 		delete(extended, ExtendedKeyDeleting)
 		return nil
 	})
+}
+
+// removeClaimedAttributesIf is removeExtendedAttributesIf for a record a
+// delete or rename claimed as claimed, checked by claimedRecordHeld.
+func (h *S3TablesHandler) removeClaimedAttributesIf(
+	ctx context.Context,
+	client filer_pb.SeaweedFilerClient,
+	path string,
+	claimed map[string][]byte,
+	keys ...string,
+) error {
+	return h.mutateEntryExtended(ctx, client, path, func(extended map[string][]byte) error {
+		if err := claimedRecordHeld(extended, claimed, path); err != nil {
+			return err
+		}
+		for _, key := range keys {
+			delete(extended, key)
+		}
+		return nil
+	})
+}
+
+// claimedRecordHeld checks that extended still holds the record claimed
+// captures. A claim can outlast its fence, which RecoverFence then finishes,
+// so the ingest attribute may differ in its fence alone, at no later epoch.
+func claimedRecordHeld(extended, claimed map[string][]byte, path string) error {
+	for key, want := range claimed {
+		if key == ExtendedKeyIngest && want != nil {
+			now, nowErr := DecodeIngestState(extended[key])
+			was, wasErr := DecodeIngestState(want)
+			if nowErr == nil && wasErr == nil && sameIncarnation(now, was) && now.Watermark == was.Watermark && now.Fence.Epoch <= was.Fence.Epoch {
+				continue
+			}
+		}
+		if !bytes.Equal(extended[key], want) {
+			return fmt.Errorf("%w: %s changed on %s", ErrConcurrentUpdate, key, path)
+		}
+	}
+	return nil
 }
 
 // updateExtendedAttribute applies mutate to the current value of key and writes
@@ -387,6 +418,8 @@ var s3tablesExtendedKeys = []string{
 	ExtendedKeyDeleting,
 	ExtendedKeyMoving,
 	ExtendedKeyVectorPolicy,
+	ExtendedKeyIngest,
+	ExtendedKeyTopicDetached,
 }
 
 // SnapshotExtended captures an entry's attributes as an UpdateEntry
@@ -417,24 +450,20 @@ func snapshotExtended(extended map[string][]byte, keys ...string) map[string][]b
 
 // getExtendedAttribute gets an extended attribute from an entry
 func (h *S3TablesHandler) getExtendedAttribute(ctx context.Context, client filer_pb.SeaweedFilerClient, path, key string) ([]byte, error) {
-	dir, name := splitPath(path)
-	resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-		Directory: dir,
-		Name:      name,
-	})
+	entry, err := h.lookupEntry(ctx, client, path)
 	if err != nil {
 		return nil, err
 	}
+	return extendedAttr(entry, key)
+}
 
-	if resp.Entry.Extended == nil {
-		return nil, fmt.Errorf("%w: %s", ErrAttributeNotFound, key)
-	}
-
-	data, ok := resp.Entry.Extended[key]
+// extendedAttr is getExtendedAttribute on an entry already looked up, so a
+// caller needing several attributes of one entry reads it once.
+func extendedAttr(entry *filer_pb.Entry, key string) ([]byte, error) {
+	data, ok := entry.Extended[key]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrAttributeNotFound, key)
 	}
-
 	return data, nil
 }
 
@@ -448,6 +477,12 @@ func (h *S3TablesHandler) readNamespaceMetadataAttr(ctx context.Context, client 
 	if err != nil {
 		return nil, err
 	}
+	return namespaceMetadataAttr(entry, namespacePath)
+}
+
+// namespaceMetadataAttr is readNamespaceMetadataAttr on the entry already
+// looked up at namespacePath.
+func namespaceMetadataAttr(entry *filer_pb.Entry, namespacePath string) ([]byte, error) {
 	data, ok := entry.Extended[ExtendedKeyMetadata]
 	if !ok || isUnfinishedCreate(entry.Extended) {
 		return nil, fmt.Errorf("%w: %s", filer_pb.ErrNotFound, namespacePath)
@@ -461,36 +496,40 @@ func isFinishedNamespaceEntry(entry *filer_pb.Entry) bool {
 	return isNamespaceEntry(entry) && !isUnfinishedCreate(entry.Extended)
 }
 
-// loadNamespaceMetadata resolves a namespace to its metadata. A directory that
-// carries no namespace metadata is not a namespace, so a missing attribute
-// reports the same absence as a missing entry and every caller tests one
-// condition instead of forgetting the second.
-func (h *S3TablesHandler) loadNamespaceMetadata(ctx context.Context, filerClient FilerClient, bucketName, namespaceName string) (*namespaceMetadata, error) {
-	var metadata namespaceMetadata
+// loadNamespaceMetadata resolves a namespace to its metadata, and returns the
+// entry it read it from. A directory that carries no namespace metadata is not
+// a namespace, so a missing attribute reports the same absence as a missing
+// entry and every caller tests one condition instead of forgetting the second.
+func (h *S3TablesHandler) loadNamespaceMetadata(ctx context.Context, filerClient FilerClient, bucketName, namespaceName string) (*namespaceMetadata, *filer_pb.Entry, error) {
+	var metadata *namespaceMetadata
+	var entry *filer_pb.Entry
 	err := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		data, err := h.readNamespaceMetadataAttr(ctx, client, GetNamespacePath(bucketName, namespaceName))
-		if err != nil {
+		namespacePath := GetNamespacePath(bucketName, namespaceName)
+		var err error
+		if entry, err = h.lookupEntry(ctx, client, namespacePath); err != nil {
 			return err
 		}
-		if err := json.Unmarshal(data, &metadata); err != nil {
-			return fmt.Errorf("failed to unmarshal namespace metadata: %w", err)
-		}
-		return nil
+		metadata, err = namespaceMetadataFromEntry(entry, namespacePath)
+		return err
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return metadata, entry, nil
+}
+
+// namespaceMetadataFromEntry is loadNamespaceMetadata on the entry already
+// looked up at namespacePath.
+func namespaceMetadataFromEntry(entry *filer_pb.Entry, namespacePath string) (*namespaceMetadata, error) {
+	data, err := namespaceMetadataAttr(entry, namespacePath)
 	if err != nil {
 		return nil, err
 	}
-	return &metadata, nil
-}
-
-// readTableMetadataAttr returns the table-metadata xattr at tablePath. A
-// directory without it is not a table, so its absence reads as a missing entry.
-func (h *S3TablesHandler) readTableMetadataAttr(ctx context.Context, client filer_pb.SeaweedFilerClient, tablePath string) ([]byte, error) {
-	data, err := h.getExtendedAttribute(ctx, client, tablePath, ExtendedKeyMetadata)
-	if errors.Is(err, ErrAttributeNotFound) {
-		return nil, fmt.Errorf("%w: %s", filer_pb.ErrNotFound, tablePath)
+	var metadata namespaceMetadata
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal namespace metadata: %w", err)
 	}
-	return data, err
+	return &metadata, nil
 }
 
 // lookupEntry returns the filer entry at the given path.
@@ -522,14 +561,23 @@ func (h *S3TablesHandler) deleteDirectory(ctx context.Context, client filer_pb.S
 // text, which that helper reads as a completed delete.
 func (h *S3TablesHandler) deleteDirectoryIfMatches(ctx context.Context, client filer_pb.SeaweedFilerClient, path string, expected *filer_pb.Entry) error {
 	dir, name := splitPath(path)
-	resp, err := client.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{
+	req := &filer_pb.DeleteEntryRequest{
 		Directory:            dir,
 		Name:                 name,
 		IsDeleteData:         true,
 		IsRecursive:          true,
 		IgnoreRecursiveError: true,
 		ExpectedExtended:     snapshotExtended(expected.Extended),
-	})
+	}
+	release, err := nameTableLock(ctx, client, req, expected)
+	if err != nil {
+		return err
+	}
+	defer release()
+	resp, err := client.DeleteEntry(ctx, req)
+	if coded := filer_pb.FilerErrorFromStatus(err); errors.Is(coded, filer_pb.ErrLockNotHeld) || errors.Is(coded, filer_pb.ErrStoreNotShared) {
+		return fmt.Errorf("delete %s: %w", path, coded)
+	}
 	if status.Code(err) == codes.FailedPrecondition {
 		return fmt.Errorf("%w: %s", ErrConcurrentUpdate, path)
 	}
@@ -781,7 +829,7 @@ func (h *S3TablesHandler) mutateCatalogRecord(
 // settings into a conflict.
 func requireTableCreatedAt(extended map[string][]byte, path string, createdAt time.Time) error {
 	var current tableMetadataInternal
-	if json.Unmarshal(extended[ExtendedKeyMetadata], &current) != nil || !current.CreatedAt.Equal(createdAt) {
+	if EntryType(extended) == EntryTypeView || json.Unmarshal(extended[ExtendedKeyMetadata], &current) != nil || !current.CreatedAt.Equal(createdAt) {
 		return fmt.Errorf("%w: %s holds another table", ErrConcurrentUpdate, path)
 	}
 	return nil
@@ -903,6 +951,16 @@ type markRemovalWrites struct {
 func (w *markRemovalWrites) UpdateEntry(ctx context.Context, in *filer_pb.UpdateEntryRequest, opts ...grpc.CallOption) (*filer_pb.UpdateEntryResponse, error) {
 	resp, err := w.SeaweedFilerClient.UpdateEntry(ctx, in, opts...)
 	if code := status.Code(err); code != codes.FailedPrecondition && code != codes.NotFound {
+		w.uncertain = true
+	}
+	return resp, err
+}
+
+// CreateEntry is UpdateEntry for a catalog entry, which is written by a
+// conditional create: a reply that refuses the write changed nothing.
+func (w *markRemovalWrites) CreateEntry(ctx context.Context, in *filer_pb.CreateEntryRequest, opts ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
+	resp, err := w.SeaweedFilerClient.CreateEntry(ctx, in, opts...)
+	if err != nil || resp.GetErrorCode() == filer_pb.FilerError_OK {
 		w.uncertain = true
 	}
 	return resp, err
@@ -1093,36 +1151,43 @@ func CatalogRecordRoots(ctx context.Context, client filer_pb.SeaweedFilerClient,
 	for _, namespace := range namespaces {
 		namespacePath := GetNamespacePath(bucketName, namespace)
 		if err := eachDirEntry(ctx, client, namespacePath, func(entry *filer_pb.Entry) bool {
-			if _, ok := entry.Extended[ExtendedKeyMetadata]; !ok || !entry.IsDirectory {
-				return true
-			}
-			recordPath := path.Join(namespacePath, entry.Name)
-			for _, key := range []string{ExtendedKeyMetadata, ExtendedKeyMoving} {
-				data, ok := entry.Extended[key]
-				if !ok {
-					continue
-				}
-				var record struct {
-					MetadataLocation  string `json:"metadataLocation"`
-					WarehouseLocation string `json:"warehouseLocation"`
-				}
-				_ = json.Unmarshal(data, &record)
-				roots[recordPath] = append(roots[recordPath], CatalogRecordRoot(bucketName, recordPath, record.MetadataLocation, record.WarehouseLocation))
-			}
+			AppendCatalogRecordRoots(roots, bucketName, namespacePath, entry)
 			return true
 		}); err != nil {
 			return nil, err
 		}
 	}
-	if err := addStagedRoots(ctx, client, bucketName, roots); err != nil {
+	if err := AddStagedRoots(ctx, client, bucketName, roots); err != nil {
 		return nil, err
 	}
 	return roots, nil
 }
 
-// addStagedRoots adds every live Iceberg stage-create to roots, under its
+// AppendCatalogRecordRoots adds the roots of entry, listed under namespacePath,
+// to roots if it is a catalog record: the one its metadata gives it and, while
+// an update moves it, the one it moves to.
+func AppendCatalogRecordRoots(roots map[string][]string, bucketName, namespacePath string, entry *filer_pb.Entry) {
+	if _, ok := entry.Extended[ExtendedKeyMetadata]; !ok || !entry.IsDirectory {
+		return
+	}
+	recordPath := path.Join(namespacePath, entry.Name)
+	for _, key := range []string{ExtendedKeyMetadata, ExtendedKeyMoving} {
+		data, ok := entry.Extended[key]
+		if !ok {
+			continue
+		}
+		var record struct {
+			MetadataLocation  string `json:"metadataLocation"`
+			WarehouseLocation string `json:"warehouseLocation"`
+		}
+		_ = json.Unmarshal(data, &record)
+		roots[recordPath] = append(roots[recordPath], CatalogRecordRoot(bucketName, recordPath, record.MetadataLocation, record.WarehouseLocation))
+	}
+}
+
+// AddStagedRoots adds every live Iceberg stage-create to roots, under its
 // marker: its location and the record its commit would write.
-func addStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string, roots map[string][]string) error {
+func AddStagedRoots(ctx context.Context, client filer_pb.SeaweedFilerClient, bucketName string, roots map[string][]string) error {
 	stagedDir := path.Join(GetTableBucketPath(bucketName), StagedTablesDirName)
 	var namespaceKeys []string
 	if err := eachDirEntry(ctx, client, stagedDir, func(entry *filer_pb.Entry) bool {

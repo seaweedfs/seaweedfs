@@ -1,0 +1,48 @@
+# Replicated volumes in v1.x: a preview
+
+Replicated volumes (`replication_factor` above 1, standalone and Kubernetes RF3) ship in v1.0 and v1.1.x as a preview. The
+single-replica volume is the supported configuration. In the acknowledging modes (`sync-quorum`, `sync-all`),
+acknowledged writes read back intact in every run behind this note. A volume in the default `best-effort` is not
+failed over automatically: blockmaster holds it, and only the operator's forced failover (`sw-block ops failover`)
+moves it, which may lose the writes acknowledged last.
+v1.x has two designs: the single-replica volume with the object store (`walstore-chunk`: snapshots, restore,
+moves, object-store copy), and replicated volumes on local stores, which have none of those (`walstore-chunk`
+refuses replication at start and on any assignment with replica slots). The limits are about availability under a
+writing guest:
+
+1. **A replica that misses writes is not caught up by itself.** Under steady writes the primary retains only a few
+   log entries beyond its checkpoint; a replica that falls behind (restarted, or fenced by a failover) needs a
+   rebuild, and a rebuild onto its retained data is refused in v1. It stays degraded until the operator removes that
+   volume's own files from its data directory (in a data directory that holds this volume only: see the operator guide) and re-adds it, after confirming from the primary's status which server it is; never on the
+   primary's host (not a tested procedure in this preview; an interrupted re-add needs another wipe).
+   `--wal-retention-lsns` does not help in this release. On Kubernetes there is no remedy in this preview.
+2. **A durability shortfall reaches the guest as an immediate I/O error.** When the required replicas cannot
+   acknowledge (`sync-quorum`: a quorum, `sync-all`: all), the write fails at once (`EIO`). With three replicas and
+   `sync-quorum`, one left-out replica plus one more fault loses the quorum; one failover can be enough.
+3. **`sync-all` refuses writes while any replica is down.**
+4. **No path failover.** A target that is no longer the primary answers with a status the guest does not retry, so
+   the guest is started again on the new primary. No path failover in a standalone setup or the default Kubernetes
+   install; Kubernetes iSCSI ALUA/dm-multipath mounted failover is gated, supported in the lab only
+   ([capabilities](capabilities.md)).
+5. **Under `best-effort`, a replica can fall behind while it shows `healthy`.** A `best-effort` write waits for no
+   replica, so a replica whose connection dropped can keep showing `healthy` while it misses writes. Use `sync-quorum`
+   when the replicas must hold the data.
+6. **An operator failover can be undone by an automatic rebalance.** With `sync-all`, or `sync-quorum` and two
+   replicas, a rebalance blockmaster decided just before `sw-block ops failover` can still be applied after it and move
+   the primary again. No acknowledged write is lost. After a failover, read the line with
+   `sw-block ops volumes --master-api <addr> -o json`, and if the primary moved, repeat the failover against it. A
+   read shows the line at that moment only: blockmaster applies the queued rebalance when its assignment queue reaches
+   it, not at a fixed time, so the primary can still move after any read, and the guest is then started again on the
+   new primary (item 4). Fixed in v1.1.2: blockmaster refuses a queued rebalance or failover when the volume's line
+   moved after it was decided.
+
+**Planned for a later release.** Supported replicated volumes are planned for a later release; v1.1.x keeps every replicated
+configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped
+by a lease and may serve stale reads to a guest still connected to it; do not use replicated volumes for data you
+cannot lose.
+
+**Carrying over.** No change to the store format is planned for the release that lifts the preview, so a replicated
+volume created under it is expected to carry over without re-creating it. That release's design is still under
+review, so this is a plan, not a guarantee.
+
+What to do: see [replicated volumes (preview)](../operator-guide.md#replicated-volumes-preview) in the operator guide.

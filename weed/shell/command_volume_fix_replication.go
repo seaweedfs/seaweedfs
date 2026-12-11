@@ -14,7 +14,10 @@ import (
 
 	"slices"
 
+	"github.com/seaweedfs/seaweedfs/weed/ec"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
@@ -118,6 +121,7 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 		// find all volumes that needs replication
 		// collect all data nodes
 		volumeReplicas, allLocations := collectVolumeReplicaLocations(topologyInfo)
+		erasureCoded := ec.ErasureCodedVolumes(topologyInfo)
 
 		if *verbose {
 			fmt.Fprintf(writer, "collected topology: %d locations, %d volumes to check\n", len(allLocations), len(volumeReplicas))
@@ -136,7 +140,6 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 			if !c.collectionMatcher.Matches(replica.info.Collection) {
 				continue
 			}
-
 			replicaPlacement, _ := super_block.NewReplicaPlacementFromByte(byte(replica.info.ReplicaPlacement))
 
 			// build locations list for optional verbose output
@@ -149,7 +152,19 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 				fmt.Fprintf(writer, "checking volume %d replication %s has %d replicas [%s]\n", replica.info.Id, replicaPlacement, len(replicas), strings.Join(locations, ", "))
 			}
 
-			switch classifyReplicaSet(replicaPlacement, replicas) {
+			fix := classifyReplicaSet(replicaPlacement, replicas)
+			if fix != replicaFixNothing && erasureCoded[ec.EcVolumeKey{VolumeId: vid, Collection: replica.info.Collection}] {
+				if err := replicasCoveredByEc(commandEnv, topologyInfo, replicas); err == nil {
+					if *verbose {
+						fmt.Fprintf(writer, "volume %d has all its EC shards, which hold every needle of its replicas; they are left to the EC encoder\n", vid)
+					}
+					continue
+				} else if *verbose {
+					fmt.Fprintf(writer, "volume %d has all its EC shards, but its replicas still need repair: %v\n", vid, err)
+				}
+			}
+
+			switch fix {
 			case replicaFixAddOne:
 				underReplicatedVolumeIds = append(underReplicatedVolumeIds, vid)
 				fmt.Fprintf(writer, "volume %d replication %s, but under replicated %+d\n", replica.info.Id, replicaPlacement, len(replicas))
@@ -331,10 +346,38 @@ func checkOneVolume(a *VolumeReplica, b *VolumeReplica, writer io.Writer, comman
 	if err := vcd.readIndexDatabase(bDB, b.info.Collection, b.info.Id, pb.NewServerAddressFromDataNode(b.location.dataNode)); err != nil {
 		return fmt.Errorf("readIndexDatabase %s volume %d: %v", b.location.dataNode, b.info.Id, err)
 	}
-	if _, err = vcd.doVolumeCheckDisk(aDB, bDB, a, b, false, 0); err != nil {
+	if _, err = vcd.doVolumeCheckDisk(aDB, bDB, a, b, false, 0, 0); err != nil {
 		return fmt.Errorf("doVolumeCheckDisk source:%s target:%s volume %d: %v", a.location.dataNode.Id, b.location.dataNode.Id, a.info.Id, err)
 	}
 	return
+}
+
+// replicasCoveredByEc returns an error unless the volume's EC shards hold
+// every live needle of each plain replica. Only then does the erasure_coding
+// detection remove the replicas; a replica holding writes the shards lack is
+// kept, and needs the redundancy a repair gives.
+func replicasCoveredByEc(commandEnv *CommandEnv, topologyInfo *master_pb.TopologyInfo, replicas []*VolumeReplica) error {
+	vid, collection := replicas[0].info.Id, replicas[0].info.Collection
+	ecx := &ec.EcxReader{
+		Holders:    ec.LargestEcGenerationHolders(topologyInfo, vid, collection),
+		VolumeId:   vid,
+		Collection: collection,
+		DialOption: commandEnv.option.GrpcDialOption,
+	}
+	for _, r := range replicas {
+		server := pb.NewServerAddressFromDataNode(r.location.dataNode)
+		err := operation.WithVolumeServerClient(false, server, commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+			missing, err := ec.NeedlesMissingFromEc(context.Background(), client, vid, collection, ecx)
+			if err == nil && missing > 0 {
+				err = fmt.Errorf("%d needles are missing from the EC volume", missing)
+			}
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("replica on %s: %w", server, err)
+		}
+	}
+	return nil
 }
 
 // countUncoveredNeedles counts the needles live on doomed that would be left

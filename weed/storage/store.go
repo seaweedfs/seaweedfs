@@ -163,7 +163,6 @@ func NewStore(
 	for i, dir := range dirnames {
 		storeDirs[i] = util.ResolvePath(dir)
 	}
-	var wg sync.WaitGroup
 	for i := 0; i < len(dirnames); i++ {
 		var tags []string
 		if i < len(diskTags) {
@@ -205,12 +204,25 @@ func NewStore(
 				glog.V(2).Infof("NewEcShardsChan full during startup for shard %d.%d, will be reported in heartbeat", vid, shardId)
 			}
 		}
+	}
 
+	// Locations can share one -dir.idx, so every sweep finishes before any
+	// loader starts writing index rebuilds there.
+	var wg sync.WaitGroup
+	for _, location := range s.Locations {
+		wg.Add(1)
+		go func(diskLoc *DiskLocation) {
+			defer wg.Done()
+			diskLoc.removeStaleStagingFiles()
+		}(location)
+	}
+	wg.Wait()
+	for i, location := range s.Locations {
 		wg.Add(1)
 		go func(id uint32, diskLoc *DiskLocation) {
 			defer wg.Done()
 			diskLoc.loadExistingVolumesWithId(needleMapKind, ldbTimeout, id)
-		}(diskId, location)
+		}(uint32(i), location)
 	}
 	wg.Wait()
 
@@ -305,7 +317,7 @@ func (s *Store) DeleteCollection(collection string) (e error) {
 		// volume grown and destroyed between two of them was never reported at
 		// all, so nothing else would ever tell the master its slot came free.
 		for _, v := range deleted {
-			readOnly, _, readOnlyCanDelete, _ := v.ReadOnlyReasons()
+			readOnly, readOnlyCanDelete := v.reportedReadOnly()
 			s.DeletedVolumesChan <- &master_pb.VolumeShortInformationMessage{
 				Id:                uint32(v.Id),
 				Collection:        v.Collection,
@@ -447,7 +459,7 @@ func (s *Store) addVolume(vid needle.VolumeId, collection string, needleMapKind 
 			volume.diskId = diskId // Set the disk ID
 			location.SetVolume(vid, volume)
 			glog.V(0).Infof("add volume %d on disk ID %d", vid, diskId)
-			readOnly, _, readOnlyCanDelete, _ := volume.ReadOnlyReasons()
+			readOnly, readOnlyCanDelete := volume.reportedReadOnly()
 			s.NewVolumesChan <- &master_pb.VolumeShortInformationMessage{
 				Id:                uint32(vid),
 				Collection:        collection,
@@ -542,7 +554,7 @@ func collectStatsForOneLocation(location *DiskLocation) (stats []*VolumeInfo) {
 
 func collectStatForOneVolume(vid needle.VolumeId, v *Volume) (s *VolumeInfo) {
 
-	readOnly, _, readOnlyCanDelete, _ := v.ReadOnlyReasons()
+	readOnly, readOnlyCanDelete := v.reportedReadOnly()
 	s = &VolumeInfo{
 		Id:               vid,
 		Collection:       v.Collection,
@@ -991,8 +1003,7 @@ func (s *Store) Close() {
 
 func (s *Store) WriteVolumeNeedle(i needle.VolumeId, n *needle.Needle, checkCookie bool, fsync bool) (isUnchanged bool, err error) {
 	if v := s.findVolume(i); v != nil {
-		if v.IsReadOnly() {
-			err = fmt.Errorf("volume %d is %w", i, ErrorReadOnly)
+		if err = v.CheckWritable(); err != nil {
 			return
 		}
 		_, _, isUnchanged, err = v.writeNeedle2(n, checkCookie, fsync, s.isStopping.Load())
@@ -1064,6 +1075,12 @@ func (s *Store) MarkVolumeReadonly(i needle.VolumeId, canDelete bool, persist bo
 		}
 	}
 	v.noWriteLock.Lock()
+	if canDelete && !persist && v.noWriteOrDelete {
+		// a transient canDelete mark (the master's quarantine) must not
+		// relax a strict freeze, such as an encode's, that it raced
+		v.noWriteLock.Unlock()
+		return nil
+	}
 	prevNoWriteOrDelete := v.noWriteOrDelete
 	prevNoWriteCanDelete := v.noWriteCanDelete
 	v.noWriteOrDelete = !canDelete
@@ -1091,7 +1108,11 @@ func (s *Store) MarkVolumeReadonly(i needle.VolumeId, canDelete bool, persist bo
 	return nil
 }
 
-func (s *Store) MarkVolumeWritable(i needle.VolumeId) error {
+var ErrVolumeStrictReadOnly = fmt.Errorf("volume is read-only and refuses deletes")
+
+// MarkVolumeWritable lifts the read-only mark. With onlyCanDelete a mark that
+// refuses deletes too stays, and ErrVolumeStrictReadOnly reports it.
+func (s *Store) MarkVolumeWritable(i needle.VolumeId, onlyCanDelete bool) error {
 	v := s.findVolume(i)
 	if v == nil {
 		return fmt.Errorf("volume %d not found", i)
@@ -1110,6 +1131,10 @@ func (s *Store) MarkVolumeWritable(i needle.VolumeId) error {
 	if v.ioUnavailable {
 		v.noWriteLock.Unlock()
 		return fmt.Errorf("volume %d cannot be marked writable: %w", i, v.UnavailableError())
+	}
+	if onlyCanDelete && v.noWriteOrDelete {
+		v.noWriteLock.Unlock()
+		return ErrVolumeStrictReadOnly
 	}
 	prevNoWriteOrDelete := v.noWriteOrDelete
 	prevNoWriteCanDelete := v.noWriteCanDelete
@@ -1173,7 +1198,7 @@ func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad bool,
 					return err
 				}
 			}
-			readOnly, _, readOnlyCanDelete, _ := v.ReadOnlyReasons()
+			readOnly, readOnlyCanDelete := v.reportedReadOnly()
 			s.NewVolumesChan <- &master_pb.VolumeShortInformationMessage{
 				Id:                uint32(v.Id),
 				Collection:        v.Collection,
@@ -1205,7 +1230,7 @@ func (s *Store) UnmountVolume(i needle.VolumeId) error {
 		if !found {
 			continue
 		}
-		readOnly, _, readOnlyCanDelete, _ := v.ReadOnlyReasons()
+		readOnly, readOnlyCanDelete := v.reportedReadOnly()
 		message := master_pb.VolumeShortInformationMessage{
 			Id:                uint32(v.Id),
 			Collection:        v.Collection,
@@ -1269,30 +1294,40 @@ func RenameOrCopyFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-	if err != nil {
+	// Copy under a temp name so a crash never leaves a partial dst, which the
+	// loader would prefer over the complete src. Any failure also drops an
+	// older dst, so only src remains and two divergent copies never coexist.
+	tmp := dst + ".tmp"
+	fail := func(err error) error {
+		os.Remove(tmp)
+		if rmErr := os.Remove(dst); rmErr != nil && !os.IsNotExist(rmErr) {
+			return errors.Join(err, rmErr)
+		}
 		return err
+	}
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return fail(err)
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
-		os.Remove(dst)
-		return err
+		return fail(err)
 	}
 	if err := out.Sync(); err != nil {
 		out.Close()
-		os.Remove(dst)
-		return err
+		return fail(err)
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(dst)
-		return err
+		return fail(err)
 	}
-	// Roll the copy back if the source cannot be removed, so a failure never
-	// leaves two divergent copies (the loader would keep using the data-dir one
-	// while the idx-dir orphan goes stale).
+	if err := os.Rename(tmp, dst); err != nil {
+		return fail(err)
+	}
+	if err := util.FsyncDir(filepath.Dir(dst)); err != nil {
+		return fail(err)
+	}
 	if err := os.Remove(src); err != nil {
-		os.Remove(dst)
-		return err
+		return fail(err)
 	}
 	return nil
 }
@@ -1311,7 +1346,7 @@ func (s *Store) DeleteVolume(i needle.VolumeId, onlyEmpty bool, onlyGarbage bool
 		if !found {
 			continue
 		}
-		readOnly, _, readOnlyCanDelete, _ := v.ReadOnlyReasons()
+		readOnly, readOnlyCanDelete := v.reportedReadOnly()
 		message := master_pb.VolumeShortInformationMessage{
 			Id:                uint32(v.Id),
 			Collection:        v.Collection,
@@ -1391,7 +1426,7 @@ func (s *Store) deleteVolumeGuarded(i needle.VolumeId, onlyEmpty bool, onlyGarba
 	var deletedMessages []*master_pb.VolumeShortInformationMessage
 	for _, location := range lockedLocations {
 		v := location.volumes[i]
-		readOnly, _, readOnlyCanDelete, _ := v.ReadOnlyReasons()
+		readOnly, readOnlyCanDelete := v.reportedReadOnly()
 		message := &master_pb.VolumeShortInformationMessage{
 			Id:                uint32(v.Id),
 			Collection:        v.Collection,

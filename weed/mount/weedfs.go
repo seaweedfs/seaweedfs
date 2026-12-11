@@ -4,17 +4,20 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
@@ -38,7 +41,10 @@ import (
 )
 
 type Option struct {
-	filerIndex                  int32 // align memory for atomic read/write
+	filerIndex int32 // align memory for atomic read/write
+	// Takeover is set for a process that takes a live mount over from another
+	// one: it gets cache directories of its own.
+	Takeover                    bool
 	FilerAddresses              []pb.ServerAddress
 	MountDirectory              string
 	GrpcDialOption              grpc.DialOption
@@ -98,6 +104,14 @@ type Option struct {
 	// skips its own redundant permission checks (and the group lookups behind
 	// them) on those hot paths.
 	DefaultPermissions bool
+	// KernelMountFlags (the generic flags: ro, nosuid, nodev, noexec, ...,
+	// sorted), KernelAllowOther and KernelDefaultPermissions are the kernel's
+	// mount options as the command line sets them, by flag or by -o. The
+	// mount does not act on them; a handover compares them, as a successor
+	// cannot change them.
+	KernelMountFlags         []string
+	KernelAllowOther         bool
+	KernelDefaultPermissions bool
 
 	// Periodic metadata flush interval in seconds (0 to disable)
 	// This protects chunks from being purged by volume.fsck for long-running writes
@@ -187,6 +201,7 @@ type WFS struct {
 	copyBufferPool        sync.Pool
 	concurrentCopiersSem  chan struct{}
 	inodeToPath           *InodeToPath
+	exportedHandles       *exportedHandles
 	fhMap                 *FileHandleToInode
 	dhMap                 *DirectoryHandleToInode
 	fuseServer            *fuse.Server
@@ -200,7 +215,14 @@ type WFS struct {
 	posixHint         *posixLockHint     // local fcntl-lock hint for routed mode
 	posixOwn          *posixlock.Manager // mirror of locks this mount holds, re-asserted via keepalive
 	posixLostKeys     sync.Map           // keys whose lock loss was already reported, see notePosixLockLoss
-	fhLocks           fhLockOwners       // non-flock lock owners per open fh, drained at release
+	// routedLockWaiters counts SetLkw calls polling the filer for a routed lock.
+	routedLockWaiters atomic.Int64
+	// asyncCreates counts file creates being sent to the filer in the background.
+	asyncCreates atomic.Int64
+	// handoverMetaTsNs, set by ImportHandoverState, is the log position the
+	// metadata subscription resumes from instead of the start time.
+	handoverMetaTsNs  int64
+	fhLocks           fhLockOwners // non-flock lock owners per open fh, drained at release
 	peerRegistrar     *PeerRegistrar
 	peerDirectory     *PeerDirectory
 	peerGrpcServer    *PeerGrpcServer
@@ -221,6 +243,10 @@ type WFS struct {
 	attrValidSec      uint64                     // kernel FUSE attr cache TTL in seconds
 	dirIdleEvict      time.Duration
 
+	// dirTimes saves the new times of changed directories to the filer in the
+	// background; nil for a WFS not made by NewSeaweedFileSystem.
+	dirTimes *dirTimes
+
 	metadataPublicationOnce  sync.Once
 	metadataPublicationLocks *util.LockTable[util.FullPath]
 
@@ -235,14 +261,40 @@ type WFS struct {
 	// asyncFlushWg tracks pending background flush work items for writebackCache mode.
 	// Must be waited on before unmount cleanup to prevent data loss.
 	asyncFlushWg sync.WaitGroup
+	// shuttingDown refuses changes an open handle would hold in memory once
+	// the shutdown flush has begun.
+	shuttingDown atomic.Bool
 
-	// metaFollowWg tracks the metadata subscription goroutine and
-	// metaFollowCancel ends it. Unmount closes the meta cache the follow writes
-	// into, so it has to be joined first: an event that lands after the cache
-	// is closed is the mount aborting on its own way out.
+	// metaFollowCancel ends the metadata subscription goroutine and
+	// metaFollowDone is closed once it has returned. Unmount closes the meta
+	// cache the follow writes into, so it has to be joined first: an event that
+	// lands after the cache is closed is the mount aborting on its own way out.
+	// Each subscription has a done channel of its own, so the next one, started
+	// after a rolled back handover, never shares a join with a stop that gave
+	// up waiting on the last one.
 	metaFollowMu     sync.Mutex
 	metaFollowCancel context.CancelFunc
-	metaFollowWg     sync.WaitGroup
+	metaFollowDone   chan struct{}
+	// metaFollowClosed is set by the unmount's stopMetadataFollow: no
+	// subscription starts after it, a rolled back handover's included.
+	metaFollowClosed bool
+	// metaFollowers counts the running subscription goroutines, for a caller
+	// that must not wait: a handover exports only at zero.
+	metaFollowers atomic.Int32
+	// metaFollowResuming is set while a rolled back handover waits to start
+	// the subscription again (see resumeMetadataFollowLater).
+	metaFollowResuming atomic.Bool
+	// metaFollower is the filer.conf follower the subscription was started
+	// with, kept so ResumeMetadataFollow can start it again.
+	metaFollower *meta_cache.MetadataFollower
+	// resumeFollowHook replaces the subscription start in tests.
+	resumeFollowHook func(start time.Time, follower *meta_cache.MetadataFollower)
+	// subscribeHook replaces the subscription's body in tests, run by the
+	// same start and stop as the filer subscription.
+	subscribeHook func(ctx context.Context)
+	// background is the gate of the writers that start flushes on their own,
+	// see handover_quiesce.go.
+	background backgroundGate
 
 	// entryChanged is notified of every applied metadata event, for a front
 	// end that has to push invalidations to its own client.
@@ -269,6 +321,11 @@ type WFS struct {
 	// lockClient is the DLM client for cross-mount write coordination.
 	// Non-nil only when EnableDistributedLock is true.
 	lockClient *cluster.LockClient
+
+	// storeRefusedListings bounds the listings read through while the local
+	// store refuses writes; see readDirectoryDirectStoreRefused.
+	storeRefusedListings     *semaphore.Weighted
+	storeRefusedListingsOnce sync.Once
 }
 
 const defaultDirIdleEvict = 10 * time.Minute
@@ -330,6 +387,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	if option.FilerTokenSource != nil {
 		wfs.chunkProofs = newChunkProofs(chunkProofLimit)
 	}
+	wfs.dirTimes = newDirTimes(wfs.saveDirTimes, dirTimesDelay)
 
 	// With writeback caching, this mount is the single writer. Increase kernel
 	// FUSE cache TTLs so the kernel doesn't re-issue Lookup/GetAttr for every
@@ -339,16 +397,17 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		wfs.attrValidSec = 10
 	}
 
-	if option.NfsExport {
-		wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
-	}
-
 	if option.EnableDistributedLock && !option.WritebackCache && len(option.FilerAddresses) > 0 {
 		wfs.lockClient = cluster.NewLockClient(option.GrpcDialOption, option.FilerAddresses[0])
 		wfs.lockClient.TokenSource = option.FilerTokenSource
 		glog.V(0).Infof("distributed lock manager enabled for mount")
 	} else if option.EnableDistributedLock && option.WritebackCache {
 		glog.V(0).Infof("distributed lock manager disabled: writeback cache implies single-writer mode")
+	}
+
+	if option.NfsExport {
+		wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
+		wfs.exportedHandles = wfs.newExportedHandles()
 	}
 
 	if option.AccessReport {
@@ -382,30 +441,44 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 		//
 		// Use a timeout to avoid hanging on Ctrl-C if the filer is
 		// unreachable: writeback flushes retry until it answers.
-		// If the timeout expires, skip the write-cache removal so that
-		// still-running goroutines can finish reading swap files.
+		// If the timeout expires, keep the cache dirs, which by default
+		// hold the write cache, so that still-running goroutines can finish
+		// reading swap files, and leave the meta cache open: its
+		// invalidations wait for the handle locks those flushes hold.
+		// Open files are flushed first: their buffered writes would otherwise
+		// die with the process.
 		asyncDrained := true
-		if wfs.option.WritebackCache {
-			done := make(chan struct{})
-			go func() {
-				wfs.asyncFlushWg.Wait()
-				close(done)
-			}()
-			select {
-			case <-done:
-				glog.V(0).Infof("all async flushes completed before shutdown")
-			case <-time.After(30 * time.Second):
-				glog.Warningf("timed out waiting for async flushes — swap files preserved for in-flight uploads")
-				asyncDrained = false
+		if wfs.dirTimes != nil {
+			// Requests are still served: changes from now on save their own.
+			wfs.dirTimes.stop()
+		}
+		done := make(chan struct{})
+		go func() {
+			if !wfs.flushOpenFiles() {
+				glog.Warningf("some open files failed to flush before shutdown")
 			}
+			wfs.asyncFlushWg.Wait()
+			if wfs.dirTimes != nil {
+				// bounded by the wait below
+				wfs.dirTimes.saveNow(context.Background())
+			}
+			close(done)
+		}()
+		select {
+		case <-done:
+			glog.V(0).Infof("all flushes completed before shutdown")
+		case <-time.After(30 * time.Second):
+			glog.Warningf("timed out waiting for flushes — swap files preserved for in-flight uploads")
+			asyncDrained = false
 		}
 		// End the metadata follow before closing the cache it writes into.
 		wfs.stopMetadataFollow()
-		wfs.metaCache.Shutdown()
 		if asyncDrained {
+			wfs.metaCache.Shutdown()
+			wfs.chunkCache.Shutdown() // before its directory goes, as in ClearCacheDir
 			os.RemoveAll(option.getUniqueCacheDirForWrite())
+			os.RemoveAll(option.getUniqueCacheDirForRead())
 		}
-		os.RemoveAll(option.getUniqueCacheDirForRead())
 		if wfs.accessReporter != nil {
 			wfs.accessReporter.stop()
 		}
@@ -542,40 +615,117 @@ func (wfs *WFS) StartBackgroundTasks() error {
 	if wfs.lockClient != nil {
 		wfs.followLockRing()
 	}
-
-	follower, err := wfs.subscribeFilerConfEvents()
-	if err != nil {
-		return err
-	}
-
-	startTime := time.Now()
-	wfs.followMetadataUpdates(startTime, follower)
-	go wfs.loopCheckQuota()
-	go wfs.loopFlushDirtyMetadata()
-	go wfs.loopEvictIdleDirCache()
-	go wfs.loopProactiveFlush()
+	// First: a successor holds routed locks the predecessor took, whose
+	// filer leases end unless they are renewed, and what follows may wait
+	// on the filer.
 	if wfs.crossMountLocks() {
 		go wfs.loopRenewPosixLeases()
 	}
 
+	if err := wfs.PrepareBackgroundTasks(); err != nil {
+		return err
+	}
+	if wfs.option.Takeover {
+		// The configuration was read before the predecessor paused. A change
+		// that it applied since does not come again with the subscription,
+		// which starts where the predecessor stopped: read it once more,
+		// before the subscription starts, so that this read cannot land on
+		// top of a newer event. On failure the one read before stays.
+		var err error
+		for attempt := 1; attempt <= 3; attempt++ {
+			if err = wfs.loadFilerConf(); err == nil {
+				break
+			}
+			if attempt < 3 {
+				time.Sleep(time.Duration(attempt) * time.Second)
+			}
+		}
+		if err != nil {
+			glog.Warningf("read the filer configuration again after the takeover, keeping the one read before it until its next change: %v", err)
+		}
+	}
+	wfs.metaFollowMu.Lock()
+	follower := wfs.metaFollower
+	wfs.metaFollowMu.Unlock()
+	wfs.followMetadataUpdates(wfs.metadataFollowStart(), follower)
+	go wfs.loopCheckQuota()
+	go wfs.loopFlushDirtyMetadata()
+	go wfs.loopEvictIdleDirCache()
+	go wfs.loopProactiveFlush()
+
 	return nil
+}
+
+// PrepareBackgroundTasks does what can fail in StartBackgroundTasks: it reads
+// the filer configuration and builds the follower of its changes. A process
+// that takes a mount over calls it before the running mount pauses, since
+// once that mount has handed over there is nothing to give back; afterwards
+// StartBackgroundTasks finds it done.
+func (wfs *WFS) PrepareBackgroundTasks() error {
+	wfs.metaFollowMu.Lock()
+	prepared := wfs.metaFollower != nil
+	wfs.metaFollowMu.Unlock()
+	if prepared {
+		return nil
+	}
+	follower, err := wfs.subscribeFilerConfEvents()
+	if err != nil {
+		return err
+	}
+	wfs.metaFollowMu.Lock()
+	wfs.metaFollower = follower
+	wfs.metaFollowMu.Unlock()
+	return nil
+}
+
+// metadataFollowStart is where the metadata subscription starts: now, or the
+// position a predecessor process handed over. It is also recorded as the
+// subscription's position, so a mount that hands over before its first event
+// passes on where it started rather than nothing: its successor would
+// otherwise start at its own start time and miss the events in between.
+func (wfs *WFS) metadataFollowStart() time.Time {
+	startTime := time.Now()
+	if wfs.handoverMetaTsNs > 0 {
+		startTime = time.Unix(0, wfs.handoverMetaTsNs)
+		// The client id is the predecessor's too (the signature crossed): its
+		// subscription may not be gone from the filer yet, and the filer
+		// replaces a subscription only for a higher epoch. Seconds since the
+		// epoch grow with every generation and every reconnect adds only one.
+		wfs.metaCache.SetSubscriptionEpoch(int32(time.Now().Unix()))
+	}
+	wfs.metaCache.NoteSubscribedTsNs(startTime.UnixNano())
+	return startTime
 }
 
 // followMetadataUpdates starts the subscription that keeps the meta cache
 // current, tracked so unmount can end it. See stopMetadataFollow.
 func (wfs *WFS) followMetadataUpdates(startTime time.Time, follower *meta_cache.MetadataFollower) {
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 
-	// Publish the handle and bump the counter under one lock: stopMetadataFollow
-	// waits only on the counter it read, so an Add that lands after its Wait
-	// would let the join report success with the follow still running.
+	// Publish the handle with its done channel and bump the counter under one
+	// lock, so stopMetadataFollow waits for the subscription it cancels. One
+	// subscription starts at a time: the mount's, and ResumeMetadataFollow's
+	// once the one it waited on has ended. None starts after the unmount
+	// stopped the follow.
 	wfs.metaFollowMu.Lock()
+	if wfs.metaFollowClosed {
+		wfs.metaFollowMu.Unlock()
+		cancel()
+		return
+	}
 	wfs.metaFollowCancel = cancel
-	wfs.metaFollowWg.Add(1)
+	wfs.metaFollowDone = done
+	wfs.metaFollowers.Add(1)
 	wfs.metaFollowMu.Unlock()
 
 	go func() {
-		defer wfs.metaFollowWg.Done()
+		defer close(done)
+		defer wfs.metaFollowers.Add(-1)
+		if wfs.subscribeHook != nil {
+			wfs.subscribeHook(ctx)
+			return
+		}
 		meta_cache.SubscribeMetaEvents(ctx, wfs.metaCache, wfs.signature, wfs, wfs.metadataLogLookupFn(), wfs.option.FilerMountRootPath, startTime.UnixNano(), wfs.option.WritebackCache, wfs.subscriptionCredentials(), func(lastTsNs int64, err error) {
 			glog.Warningf("meta events follow retry from %v: %v", time.Unix(0, lastTsNs), err)
 			// A subscription gap may have dropped events.
@@ -600,31 +750,45 @@ func (wfs *WFS) distrustCachedListings() {
 
 // metadataFollowStopWait bounds the unmount wait for the metadata follow to
 // unwind. A subscriber stuck in a read against an unreachable filer must not
-// hold up an unmount; the closed-cache path covers the event it misses.
-const metadataFollowStopWait = 5 * time.Second
+// hold up an unmount; the closed-cache path covers the event it misses. A test
+// may shorten it.
+var metadataFollowStopWait = 5 * time.Second
 
-// stopMetadataFollow ends the metadata subscription and waits for its
-// goroutine, so nothing is left writing into the meta cache when it closes.
-// Safe to call more than once and before the follow ever started.
+// stopMetadataFollow ends the metadata subscription for good and waits for
+// its goroutine, so nothing is left writing into the meta cache when it
+// closes. Safe to call more than once and before the follow ever started.
 func (wfs *WFS) stopMetadataFollow() {
 	wfs.metaFollowMu.Lock()
-	cancel := wfs.metaFollowCancel
+	wfs.metaFollowClosed = true
+	wfs.metaFollowMu.Unlock()
+	wfs.stopMetadataFollowWait()
+}
+
+// stopMetadataFollowWait cancels the metadata subscription and tells whether
+// its goroutine ended within metadataFollowStopWait. It waits for the last
+// subscription started even when an earlier stop already cancelled it, as a
+// handover that gave up on it did: that one may still be running.
+func (wfs *WFS) stopMetadataFollowWait() bool {
+	wfs.metaFollowMu.Lock()
+	cancel, done := wfs.metaFollowCancel, wfs.metaFollowDone
 	wfs.metaFollowCancel = nil
 	wfs.metaFollowMu.Unlock()
-	if cancel == nil {
-		return
+	if cancel != nil {
+		cancel()
 	}
-	cancel()
+	if done == nil {
+		// Never started, or a cancel installed without its goroutine.
+		return true
+	}
 
-	stopped := make(chan struct{})
-	go func() {
-		wfs.metaFollowWg.Wait()
-		close(stopped)
-	}()
+	// Wait here, not in a goroutine of its own: one that gave up would still
+	// be waiting when the next subscription starts.
 	select {
-	case <-stopped:
+	case <-done:
+		return true
 	case <-time.After(metadataFollowStopWait):
 		glog.Warningf("metadata subscriber did not stop within %v", metadataFollowStopWait)
+		return false
 	}
 }
 
@@ -678,6 +842,11 @@ func (wfs *WFS) maybeReadEntry(ctx context.Context, inode uint64) (path util.Ful
 		return "", nil, nil, wfs.pathlessInodeStatus(inode, status)
 	}
 	entry, _, status = wfs.maybeLoadEntry(ctx, path)
+	if status == fuse.ENOENT {
+		// The filer no longer has the inode's name: the kernel looks the name
+		// up again on ESTALE.
+		status = wfs.pathlessInodeStatus(inode, status)
+	}
 	return
 }
 
@@ -1106,7 +1275,14 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// open.
 	handled, replacedInode, detached := wfs.invalidateOpenFileHandle(invalidation)
 	if !handled && invalidation.RenamedTo != "" {
-		_, replacedInode = wfs.inodeToPath.MovePath(invalidation.Path, invalidation.RenamedTo)
+		// Only the file this mount's own rename moved: a later file at the old
+		// name stays. A peer's rename names a file by a number another file
+		// here may hold, so it moves the source as before.
+		fileInode := uint64(0)
+		if wfs.ownEvent(invalidation) {
+			fileInode = invalidation.FileInode()
+		}
+		_, replacedInode = wfs.inodeToPath.MovePath(invalidation.Path, invalidation.RenamedTo, fileInode)
 	} else if !handled && invalidation.Deleted && len(invalidation.LiveHardLinkId) > 0 {
 		// Otherwise the next open by nodeid resolves to the deleted name. A
 		// newer stored entry means something has taken the name since.
@@ -1201,6 +1377,14 @@ func (wfs *WFS) MountRoot() util.FullPath {
 	return util.FullPath(wfs.option.FilerMountRootPath)
 }
 
+// ownEvent reports an event this mount caused, which reaches it after the
+// local apply. Creation times compare only within this mount's clock: a
+// peer's file, or one moved in from another name, may be older and still
+// take the name.
+func (wfs *WFS) ownEvent(invalidation meta_cache.EntryInvalidation) bool {
+	return slices.Contains(invalidation.Signatures, wfs.signature)
+}
+
 // invalidateOpenFileHandle applies one event to the handle that has the entry
 // open, reporting whether it found one: a handle owns its inode's rename
 // bookkeeping, and the caller moves the table only for inodes without one. Any
@@ -1234,6 +1418,24 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		return
 	}
 
+	// An event about another file that had this name is not about the one the
+	// handle holds. A writer that renames tmp files into place recreates the
+	// name every few seconds, and a delayed event about the earlier file, this
+	// mount's own included, finds the next one here: moving it to the earlier
+	// file's new name, or giving the name up to the earlier file, left its
+	// flush publishing under the wrong name or not at all. A rename or a
+	// delete names the file it moved or removed; any other event is skipped
+	// only when it is this mount's own and about an earlier file (another
+	// inode number, created before the one held), so a file a peer put at the
+	// name still reaches the handle.
+	if invalidation.RenamedTo != "" || invalidation.Deleted {
+		if fh.holdsAnotherFileThan(invalidation) {
+			return
+		}
+	} else if wfs.ownEvent(invalidation) && fh.holdsLaterFileThan(invalidation) {
+		return
+	}
+
 	// A rename changes which name the inode answers to, not which version of
 	// its content the handle holds, so it is applied ahead of the version fence
 	// below - a fence that skipped it would strand the inode and the handle on
@@ -1241,7 +1443,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// still ours to move, which is what makes a replayed rename a no-op here.
 	moved := false
 	if invalidation.RenamedTo != "" {
-		if sourceInode, replaced := wfs.inodeToPath.MovePath(filePath, invalidation.RenamedTo); sourceInode != 0 {
+		if sourceInode, replaced := wfs.inodeToPath.MovePath(filePath, invalidation.RenamedTo, inode); sourceInode != 0 {
 			moved = true
 			if replaced != inode {
 				replacedInode = replaced
@@ -1322,6 +1524,8 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	if candidate.Attributes != nil {
 		candidate.Attributes.FileSize = filer.FileSize(candidate)
 	}
+	// An event's chunks come without id strings, which the base holds.
+	filer_pb.AfterEntryDeserialization(candidate.Chunks)
 	// Already reflected — an under-fenced re-delivery (a fence is a lower
 	// bound). Judged against the base, not the live entry: local writes move
 	// the live entry, and a re-delivered base must not discard them.
@@ -1448,6 +1652,9 @@ func (wfs *WFS) ClearCacheDir() {
 	// event still in flight cannot land on a closed store.
 	wfs.stopMetadataFollow()
 	wfs.metaCache.Shutdown()
+	// Stop the chunk cache before its directory goes: giving disk space back
+	// resets and reopens files in it.
+	wfs.chunkCache.Shutdown()
 	os.RemoveAll(wfs.option.getUniqueCacheDirForWrite())
 	os.RemoveAll(wfs.option.getUniqueCacheDirForRead())
 }
@@ -1468,19 +1675,53 @@ func (wfs *WFS) loopEvictIdleDirCache() {
 	ticker := time.NewTicker(wfs.dirIdleEvict / 2)
 	defer ticker.Stop()
 	for range ticker.C {
+		if !wfs.beginBackgroundWork() {
+			continue
+		}
 		dirs := wfs.inodeToPath.CollectEvictableDirs(time.Now(), wfs.dirIdleEvict)
 		for _, dir := range dirs {
 			wfs.purgeDirectoryCache(dir)
 		}
+		wfs.endBackgroundWork()
 	}
 }
 
 func (option *Option) setupUniqueCacheDirectory() {
 	cacheUniqueId := util.Md5String([]byte(option.MountDirectory + string(option.FilerAddresses[0]) + option.FilerMountRootPath + version.Version()))[0:8]
+	if option.Takeover {
+		// The process handing the mount over is still using the directory of
+		// the same id, and a takeover within one version computes that very
+		// id: this process gets its own. The pid alone does not tell two
+		// processes apart that each run as pid 1 of a container sharing the
+		// cache base. The chunk cache therefore starts cold after a handover;
+		// reusing the predecessor's is a later change.
+		cacheUniqueId = fmt.Sprintf("%s%s%d-%08x", cacheUniqueId, takeoverCacheSuffix, os.Getpid(), rand.Uint32())
+	} else {
+		// A normal start has unmounted whatever was there: the directories of
+		// takeover generations that crashed are stale.
+		option.removeStaleTakeoverCacheDirs(cacheUniqueId)
+	}
 	option.uniqueCacheDirForRead = path.Join(option.CacheDirForRead, cacheUniqueId)
 	os.MkdirAll(option.uniqueCacheDirForRead, os.FileMode(0777)&^option.Umask)
 	option.uniqueCacheDirForWrite = filepath.Join(path.Join(option.CacheDirForWrite, cacheUniqueId), "swap")
 	os.MkdirAll(option.uniqueCacheDirForWrite, os.FileMode(0777)&^option.Umask)
+}
+
+// takeoverCacheSuffix separates the instance of a process that took a mount
+// over from the base cache directory id: <id>.t<pid>.
+const takeoverCacheSuffix = ".t"
+
+func (option *Option) removeStaleTakeoverCacheDirs(id string) {
+	for _, base := range []string{option.CacheDirForRead, option.CacheDirForWrite} {
+		if base == "" {
+			continue
+		}
+		stale, _ := filepath.Glob(filepath.Join(base, id+takeoverCacheSuffix+"*"))
+		for _, dir := range stale {
+			glog.V(0).Infof("remove stale cache directory %s of a mount taken over earlier", dir)
+			os.RemoveAll(dir)
+		}
+	}
 }
 
 func (option *Option) getUniqueCacheDirForWrite() string {

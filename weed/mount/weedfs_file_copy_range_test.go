@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
@@ -416,11 +418,6 @@ func TestStreamingCopyMarksOnlyAcceptedContentDirty(t *testing.T) {
 func TestStreamingCopyReportsPartlyBufferedCopy(t *testing.T) {
 	wfs := newCopyRangeTestWFS()
 	wfs.option.ConcurrentWriters = 1
-	notADir := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(notADir, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	wfs.option.uniqueCacheDirForWrite = filepath.Join(notADir, "swap")
 	srcInode := wfs.inodeToPath.Lookup(util.FullPath("/src.txt"), 1, false, false, 0, true)
 	dstInode := wfs.inodeToPath.Lookup(util.FullPath("/dst.txt"), 1, false, false, 0, true)
 	srcHandle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, srcInode, &filer_pb.Entry{
@@ -433,8 +430,10 @@ func TestStreamingCopyReportsPartlyBufferedCopy(t *testing.T) {
 		Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: dstInode},
 	}, 0, 0)
 	t.Cleanup(dstHandle.dirtyPages.Destroy)
+	// Chunks are 1024 bytes: the dirty pages keep the first chunk only.
+	dstHandle.dirtyPages.randomWriter = &refusingDirtyPages{DirtyPages: dstHandle.dirtyPages.randomWriter, limit: 1024}
 
-	// The destination range crosses into a second chunk, which needs the swap file.
+	// The destination range crosses into the second chunk, which is refused.
 	written, status := wfs.CopyFileRange(make(chan struct{}), &fuse.CopyFileRangeIn{
 		FhIn:   uint64(srcHandle.fh),
 		FhOut:  uint64(dstHandle.fh),
@@ -538,4 +537,88 @@ func TestServerSideCopyNeedsASigningKeyWithAFilerTokenFile(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Two copies in opposite directions between the same pair of files must not
+// wait on each other's handle locks. The test holds the lower handle's lock so
+// that the first copy queues for it and the second copy has to take its
+// handle locks while the first one is still waiting for its own: with the
+// destination locked before the source, each copy then holds its destination
+// and waits for its source.
+func TestCopyFileRangeInOppositeDirectionsDoesNotDeadlock(t *testing.T) {
+	wfs := newCopyRangeTestWFS()
+	var handles [2]*FileHandle
+	for i, name := range []string{"a.txt", "b.txt"} {
+		path := util.FullPath("/" + name)
+		inode := wfs.inodeToPath.Lookup(path, 1, false, false, 0, true)
+		handle, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{
+			Name:       name,
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, FileSize: 5, Inode: inode},
+			Content:    []byte("hello"),
+		}, 0, 0)
+		handle.RememberPath(path)
+		t.Cleanup(handle.dirtyPages.Destroy)
+		handles[i] = handle
+	}
+	low, high := handles[0], handles[1]
+	if high.fh < low.fh {
+		low, high = high, low
+	}
+
+	copyFromTo := func(src, dst *FileHandle) <-chan fuse.Status {
+		done := make(chan fuse.Status, 1)
+		go func() {
+			_, status := wfs.CopyFileRange(make(chan struct{}), &fuse.CopyFileRangeIn{
+				FhIn:  uint64(src.fh),
+				FhOut: uint64(dst.fh),
+				Len:   5,
+			})
+			done <- status
+		}()
+		return done
+	}
+
+	held := wfs.fhLockTable.AcquireLock("test", low.fh, util.ExclusiveLock)
+	intoLow := copyFromTo(high, low)
+	waitForBlockedCopyFileRange(t, 1)
+	intoHigh := copyFromTo(low, high)
+	waitForBlockedCopyFileRange(t, 2)
+	wfs.fhLockTable.ReleaseLock(low.fh, held)
+
+	for name, done := range map[string]<-chan fuse.Status{"into low": intoLow, "into high": intoHigh} {
+		select {
+		case status := <-done:
+			if status != fuse.OK {
+				t.Errorf("CopyFileRange (%s) status = %v, want OK", name, status)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("CopyFileRange (%s) did not finish: the two copies hold each other's handle locks", name)
+		}
+	}
+}
+
+// waitForBlockedCopyFileRange waits until n CopyFileRange calls are parked in
+// a handle lock queue, which the lock table does not otherwise expose.
+func waitForBlockedCopyFileRange(t *testing.T, n int) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		size := runtime.Stack(buf, true)
+		if size == len(buf) { // the dump was cut short: look at all of it
+			buf = make([]byte, 2*len(buf))
+			continue
+		}
+		blocked := 0
+		for _, stack := range strings.Split(string(buf[:size]), "\n\n") {
+			if strings.Contains(stack, "mount.(*WFS).CopyFileRange(") && strings.Contains(stack, "sync.(*Cond).Wait") {
+				blocked++
+			}
+		}
+		if blocked >= n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("%d CopyFileRange calls never blocked on a handle lock", n)
 }

@@ -722,6 +722,7 @@ async fn batch_delete_file_ids(
                 file_ids: batch.clone(),
                 skip_cookie_check: true,
                 fsync: false,
+                skip_replica_check: false,
             })
             .await
             .map_err(|e| format!("batch delete {}: {}", grpc_addr, e))?
@@ -740,6 +741,47 @@ async fn batch_delete_file_ids(
         }
     }
 
+    Ok(())
+}
+
+/// Mirrors Go's checkDeleteReplicas: refuses a delete the master cannot route
+/// to every replica, as the HTTP delete path does, so an offline replica does
+/// not keep the needle once it returns.
+pub(crate) async fn check_delete_replicas(
+    state: &VolumeServerState,
+    vid: u32,
+) -> Result<(), String> {
+    let copy_count = {
+        let store = state.store.read().unwrap();
+        match store.find_volume(VolumeId(vid)) {
+            Some((_, v)) => v.super_block().replica_placement.get_copy_count() as u32,
+            None => return Ok(()),
+        }
+    };
+    if copy_count <= 1 {
+        return Ok(());
+    }
+    let (locations, min_writable_copies) = lookup_volume(
+        state.outgoing_grpc_tls.as_ref(),
+        &state.current_master().await,
+        vid,
+    )
+    .await
+    .map_err(|e| format!("replicating lookup failed for {}: {}", vid, e))?;
+    let copy_count = match min_writable_copies {
+        n if n > 0 && n < copy_count => n,
+        _ => copy_count,
+    };
+    let deletable = locations
+        .iter()
+        .filter(|loc| !loc.read_only || loc.read_only_can_delete)
+        .count();
+    if deletable < copy_count as usize {
+        return Err(format!(
+            "replication locations [{}] is less than volume {} replication copy count [{}]",
+            deletable, vid, copy_count
+        ));
+    }
     Ok(())
 }
 
@@ -784,6 +826,41 @@ fn replica_request_timeout(body_len: usize) -> std::time::Duration {
         + std::time::Duration::from_millis(
             (body_len as u64).saturating_mul(1000) / REPLICA_MIN_BYTES_PER_SEC,
         )
+}
+
+/// How a pooled connection the peer has closed fails a request, depending on
+/// when its close reached this side. Mirrors Go's inner resend in
+/// `upload_content`.
+fn is_stale_connection_error(err: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(err);
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            )
+        {
+            return true;
+        }
+        source = e.source();
+    }
+    false
+}
+
+/// Sends a replica forward, once more on a new connection when the first
+/// attempt rode a pooled connection the peer had closed.
+async fn send_replica_request(
+    request: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    let resend = request.try_clone();
+    let sent = request.send().await;
+    match resend {
+        Some(resend) if sent.as_ref().is_err_and(is_stale_connection_error) => {
+            tracing::debug!("resend replica request: {:?}", sent.err());
+            resend.send().await
+        }
+        _ => sent,
+    }
 }
 
 fn replica_request(
@@ -936,7 +1013,7 @@ async fn do_replicated_request(
         }
 
         futures.push(async move {
-            match req_builder.send().await {
+            match send_replica_request(req_builder).await {
                 Ok(r)
                     if r.status().is_success()
                         || (allow_delete && r.status() == StatusCode::NOT_FOUND) =>
@@ -3275,12 +3352,14 @@ pub async fn post_handler(
     let original_data_size = uncompressed_data.len() as u32;
 
     // Only compute and validate Content-MD5 when the client provided one
-    // (Go only computes MD5 when Content-MD5 header/field is present)
+    // (Go only computes MD5 when Content-MD5 header/field is present).
+    // Under fips.mode strict no MD5 is computed: the client's value is kept
+    // unchecked, as Go does under GODEBUG=fips140=only.
     let content_md5 = content_md5.or(parsed_content_md5);
-    let original_content_md5 = if content_md5.is_some() {
-        Some(compute_md5_base64(&uncompressed_data))
-    } else {
-        None
+    let original_content_md5 = match &content_md5 {
+        Some(expected) if strict_fips_mode() => Some(expected.clone()),
+        Some(_) => Some(compute_md5_base64(&uncompressed_data)),
+        None => None,
     };
     if let (Some(expected_md5), Some(actual_md5)) = (&content_md5, &original_content_md5)
         && expected_md5 != actual_md5
@@ -3509,10 +3588,19 @@ pub async fn post_handler(
             .is_some_and(|(_, v)| v.super_block().replica_placement.get_copy_count() > 1)
     };
 
+    // A local volume that already refuses writes is refused before the
+    // fan-out, so no replica keeps a needle nothing references.
+    let local_refusal = if needs_replication {
+        let vol = state.store.read().unwrap().writable_volume(vid);
+        vol.and_then(|v| v.check_writable()).err()
+    } else {
+        None
+    };
+
     // The fan-out runs concurrently with the local needle write, like Go's
     // ReplicatedWrite: replicas get the stored bytes with their compression
     // state, so they keep it instead of re-deriving it. The ack waits for both.
-    let replication = if needs_replication {
+    let replication = if needs_replication && local_refusal.is_none() {
         let state_clone = state.clone();
         let path_clone = path.clone();
         let query_clone = match replica_jwt {
@@ -3585,12 +3673,14 @@ pub async fn post_handler(
         None
     };
 
-    let (write_result, refused_before_append) =
-        match write_upload_needle(&state, vid, n, fsync).await {
+    let (write_result, refused_before_append) = match local_refusal {
+        Some(refused) => (Err(refused), true),
+        None => match write_upload_needle(&state, vid, n, fsync).await {
             Ok(Ok(written)) => (Ok(written), false),
             Ok(Err(refused)) => (Err(refused), true),
             Err(error) => (Err(error), false),
-        };
+        },
+    };
 
     // No leader-known gate: when the lookup cannot run, the write must fail
     // rather than be acknowledged on fewer copies than required. The local
@@ -5324,6 +5414,12 @@ fn check_content_crc32c(expected: &str, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether this process runs under `fips.mode = strict`, where it computes no
+/// MD5.
+fn strict_fips_mode() -> bool {
+    seaweed_common::fips::process_mode() == seaweed_common::fips::FipsMode::Strict
+}
+
 fn compute_md5_base64(data: &[u8]) -> String {
     use base64::Engine;
     use md5::{Digest, Md5};
@@ -5436,7 +5532,7 @@ fn parse_content_disposition_filename(value: &str) -> Option<String> {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A replica that reads the forward and never answers. Each request's
@@ -5644,6 +5740,46 @@ mod tests {
             took >= bound && took < bound + std::time::Duration::from_secs(5),
             "{took:?}"
         );
+    }
+
+    /// A replica that resets the connection mid-body, as one closing a
+    /// pooled connection at its idle timeout does, gets the forward once more.
+    #[tokio::test]
+    async fn test_replicated_write_resends_after_a_connection_reset() {
+        use tokio::io::AsyncReadExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let (received, mut receipts) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = vec![0u8; 1024];
+            let _ = socket.read(&mut head).await;
+            socket.set_zero_linger().unwrap();
+            drop(socket);
+            let app = axum::Router::new()
+                .fallback(move |body: bytes::Bytes| {
+                    let _ = received.send(body.len());
+                    async { StatusCode::CREATED }
+                })
+                .layer(axum::extract::DefaultBodyLimit::disable());
+            axum::serve(listener, app).await.unwrap();
+        });
+        let state = remote_manifest_state(&tmp, spawn_lookup(peer).await);
+        let body = bytes::Bytes::from(vec![7u8; 8 << 20]);
+        let sent = do_replicated_request(
+            &state,
+            1,
+            axum::http::Method::POST,
+            "/1,01ab",
+            "",
+            &axum::http::HeaderMap::new(),
+            Some(body.clone()),
+            None,
+        )
+        .await;
+        sent.expect("the resend reaches the replica on a new connection");
+        assert_eq!(receipts.try_recv(), Ok(body.len()));
     }
 
     /// A peer that accepts the connection but never answers (a silent
@@ -6421,7 +6557,7 @@ mod tests {
 
     /// Serve `answer` as the master's gRPC LookupVolume. The returned address
     /// carries an unused HTTP port, so a lookup over HTTP would fail.
-    async fn spawn_lookup_master(
+    pub(crate) async fn spawn_lookup_master(
         answer: impl Fn(&str) -> Result<master_pb::LookupVolumeResponse, tonic::Status>
         + Send
         + Sync
@@ -6437,7 +6573,7 @@ mod tests {
         format!("127.0.0.1:1.{}", port)
     }
 
-    fn lookup_answer(
+    pub(crate) fn lookup_answer(
         volume_id: &str,
         locations: Vec<master_pb::Location>,
         error: &str,
@@ -9669,7 +9805,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_local_refusal_after_replica_append_is_not_marked() {
+    async fn http_replicated_write_refusal_is_not_marked() {
         for local_read_only in [true, false] {
             use crate::storage::super_block::ReplicaPlacement;
             use tower::ServiceExt;
@@ -9742,18 +9878,18 @@ mod tests {
                 }
             );
             assert!(response.headers().get("x-seaweed-write-outcome").is_none());
-            let (refused, written) = if local_read_only {
-                (&volume, &peer_volume)
-            } else {
-                (&peer_volume, &volume)
-            };
-            assert_eq!(refused.dat_file_size().unwrap(), before);
+            assert_eq!(peer_volume.dat_file_size().unwrap(), before);
+            if local_read_only {
+                assert_eq!(volume.dat_file_size().unwrap(), before);
+                peer_server.abort();
+                continue;
+            }
             let mut stored = Needle {
                 id: NeedleId(id),
                 cookie: Cookie(TEST_COOKIE),
                 ..Needle::default()
             };
-            written.read_needle(&mut stored).unwrap();
+            volume.read_needle(&mut stored).unwrap();
             assert_eq!(stored.data, payload);
             peer_server.abort();
         }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -35,7 +36,7 @@ func (b *MessageQueueBroker) LookupTopicBrokers(ctx context.Context, request *mq
 
 	// Use cached topic config to avoid expensive filer reads (26% CPU overhead!)
 	// getTopicConfFromCache also validates broker assignments on cache miss (saves 14% CPU)
-	conf, err := b.getTopicConfFromCache(t)
+	conf, err := b.getTopicConfFromCache(ctx, t)
 	if err != nil {
 		glog.V(0).Infof("lookup topic %s conf: %v", request.Topic, err)
 		return ret, err
@@ -44,6 +45,11 @@ func (b *MessageQueueBroker) LookupTopicBrokers(ctx context.Context, request *mq
 	// Note: Assignment validation is now done inside getTopicConfFromCache on cache misses
 	// This avoids 14% CPU overhead from validating on EVERY lookup
 	ret.BrokerPartitionAssignments = conf.BrokerPartitionAssignments
+	if request.IncludeRetired {
+		if ret.RetiredPartitions, err = b.listRetiredPartitions(ctx, t, conf); err != nil {
+			return ret, fmt.Errorf("list retired partitions of %s: %w", t, err)
+		}
+	}
 
 	return ret, nil
 }
@@ -84,89 +90,13 @@ func (b *MessageQueueBroker) ListTopics(ctx context.Context, request *mq_pb.List
 	defer filerCancel()
 
 	glog.V(4).Infof("📋 ListTopics scanning filer for persisted topics (2s timeout)")
-	err = b.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		// List all namespaces under /topics
-		glog.V(4).Infof("📋 ListTopics calling ListEntries for %s", filer.TopicsDir)
-		stream, err := client.ListEntries(filerCtx, &filer_pb.ListEntriesRequest{
-			Directory: filer.TopicsDir,
-			Limit:     1000,
-		})
-		if err != nil {
-			glog.V(0).Infof("list namespaces in %s: %v", filer.TopicsDir, err)
-			return err
+	// callers get what could be listed; the failure is only logged
+	stored, err := b.listStoredTopics(filerCtx)
+	for _, t := range stored {
+		if _, exists := topicMap[t.String()]; !exists {
+			topicMap[t.String()] = t.ToPbTopic()
 		}
-		glog.V(4).Infof("📋 ListTopics got ListEntries stream, processing namespaces...")
-
-		// Process each namespace
-		for {
-			resp, err := stream.Recv()
-			if err != nil {
-				if err.Error() == "EOF" {
-					break
-				}
-				return err
-			}
-
-			if resp.Entry == nil || !resp.Entry.IsDirectory {
-				continue
-			}
-
-			namespaceName := resp.Entry.Name
-			namespacePath := fmt.Sprintf("%s/%s", filer.TopicsDir, namespaceName)
-
-			// List all topics in this namespace
-			topicStream, err := client.ListEntries(filerCtx, &filer_pb.ListEntriesRequest{
-				Directory: namespacePath,
-				Limit:     1000,
-			})
-			if err != nil {
-				glog.V(0).Infof("list topics in namespace %s: %v", namespacePath, err)
-				continue
-			}
-
-			// Process each topic in the namespace
-			for {
-				topicResp, err := topicStream.Recv()
-				if err != nil {
-					if err.Error() == "EOF" {
-						break
-					}
-					glog.V(0).Infof("error reading topic stream in namespace %s: %v", namespaceName, err)
-					break
-				}
-
-				if topicResp.Entry == nil || !topicResp.Entry.IsDirectory {
-					continue
-				}
-
-				topicName := topicResp.Entry.Name
-
-				// Check if topic.conf exists
-				topicPath := fmt.Sprintf("%s/%s", namespacePath, topicName)
-				confResp, err := client.LookupDirectoryEntry(filerCtx, &filer_pb.LookupDirectoryEntryRequest{
-					Directory: topicPath,
-					Name:      filer.TopicConfFile,
-				})
-				if err != nil {
-					glog.V(0).Infof("lookup topic.conf in %s: %v", topicPath, err)
-					continue
-				}
-
-				if confResp.Entry != nil {
-					// This is a valid persisted topic - add to map if not already present
-					topicKey := fmt.Sprintf("%s.%s", namespaceName, topicName)
-					if _, exists := topicMap[topicKey]; !exists {
-						topicMap[topicKey] = &schema_pb.Topic{
-							Namespace: namespaceName,
-							Name:      topicName,
-						}
-					}
-				}
-			}
-		}
-
-		return nil
-	})
+	}
 
 	// Convert map to slice for response (combines in-memory and persisted topics)
 	for _, topic := range topicMap {
@@ -181,6 +111,59 @@ func (b *MessageQueueBroker) ListTopics(ctx context.Context, request *mq_pb.List
 	}
 
 	return ret, nil
+}
+
+var storedTopicsListTimeout = 30 * time.Second
+
+// listStoredTopics lists the topics that have a topic.conf. It lists all it can and
+// reports every listing or lookup that failed, so a sweep over it knows whether it
+// saw every topic.
+func (b *MessageQueueBroker) listStoredTopics(ctx context.Context) (topics []topic.Topic, err error) {
+	// a filer that accepts the listing and stops answering must not hold the repair or retention loop
+	ctx, cancel := context.WithTimeout(ctx, storedTopicsListTimeout)
+	defer cancel()
+	err = b.fca.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		topics = topics[:0]
+		var errs []error
+		namespaces, err := listSubdirectories(ctx, client, filer.TopicsDir)
+		if err != nil {
+			return err
+		}
+		for _, namespace := range namespaces {
+			names, err := listSubdirectories(ctx, client, filer.TopicsDir+"/"+namespace)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			for _, name := range names {
+				t := topic.NewTopic(namespace, name)
+				_, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: t.Dir(), Name: filer.TopicConfFile})
+				if errors.Is(err, filer_pb.ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					errs = append(errs, fmt.Errorf("look up %s/%s: %w", t.Dir(), filer.TopicConfFile, err))
+					continue
+				}
+				topics = append(topics, t)
+			}
+		}
+		return errors.Join(errs...)
+	})
+	return topics, err
+}
+
+func listSubdirectories(ctx context.Context, client filer_pb.SeaweedFilerClient, dir string) (names []string, err error) {
+	err = filer_pb.SeaweedList(ctx, client, dir, "", func(entry *filer_pb.Entry, isLast bool) error {
+		if entry.IsDirectory {
+			names = append(names, entry.Name)
+		}
+		return nil
+	}, "", false, math.MaxInt32) // the filer pages through the directory itself
+	if err != nil {
+		return nil, fmt.Errorf("list %s: %w", dir, err)
+	}
+	return names, nil
 }
 
 // TopicExists checks if a topic exists in memory or filer
@@ -287,19 +270,29 @@ func (b *MessageQueueBroker) GetTopicConfiguration(ctx context.Context, request 
 
 	t := topic.FromPbTopic(request.Topic)
 	var conf *mq_pb.ConfigureTopicResponse
-	var createdAtNs, modifiedAtNs int64
+	var entry *filer_pb.Entry
 
-	if conf, createdAtNs, modifiedAtNs, err = b.fca.ReadTopicConfFromFilerWithMetadata(t); err != nil {
-		glog.V(0).Infof("get topic configuration %s: %v", request.Topic, err)
-		return nil, fmt.Errorf("failed to read topic configuration: %w", err)
-	}
-
-	// Ensure topic assignments are active
-	err = b.ensureTopicActiveAssignments(t, conf)
+	ctx, unlock, err := b.lockTopicConf(ctx)
 	if err != nil {
-		glog.V(0).Infof("ensure topic active assignments %s: %v", request.Topic, err)
-		return nil, fmt.Errorf("failed to ensure topic assignments: %w", err)
+		return nil, err
 	}
+	defer unlock()
+	if err = retryTopicConfChange(t, func() (err error) {
+		if conf, entry, err = b.fca.ReadTopicConfFromFilerWithMetadata(ctx, t); err != nil {
+			glog.V(0).Infof("get topic configuration %s: %v", request.Topic, err)
+			return fmt.Errorf("failed to read topic configuration: %w", err)
+		}
+		// Ensure topic assignments are active
+		if err = b.ensureTopicActiveAssignments(ctx, t, conf, entry); err != nil {
+			glog.V(0).Infof("ensure topic active assignments %s: %v", request.Topic, err)
+			return fmt.Errorf("failed to ensure topic assignments: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	createdAtNs := entry.GetAttributes().GetCrtime() * 1e9
+	modifiedAtNs := entry.GetAttributes().GetMtime() * 1e9
 
 	// Build the response with complete configuration including metadata
 	ret := &mq_pb.GetTopicConfigurationResponse{
@@ -311,6 +304,7 @@ func (b *MessageQueueBroker) GetTopicConfiguration(ctx context.Context, request 
 		CreatedAtNs:                createdAtNs,
 		LastUpdatedNs:              modifiedAtNs,
 		Retention:                  conf.Retention,
+		Table:                      conf.Table,
 	}
 
 	return ret, nil
@@ -334,7 +328,7 @@ func (b *MessageQueueBroker) GetTopicPublishers(ctx context.Context, request *mq
 
 	// Get topic configuration to find partition assignments
 	var conf *mq_pb.ConfigureTopicResponse
-	if conf, _, _, err = b.fca.ReadTopicConfFromFilerWithMetadata(t); err != nil {
+	if conf, err = b.fca.ReadTopicConfFromFiler(ctx, t); err != nil {
 		glog.V(0).Infof("get topic configuration for publishers %s: %v", request.Topic, err)
 		return nil, fmt.Errorf("failed to read topic configuration: %w", err)
 	}
@@ -388,7 +382,7 @@ func (b *MessageQueueBroker) GetTopicSubscribers(ctx context.Context, request *m
 
 	// Get topic configuration to find partition assignments
 	var conf *mq_pb.ConfigureTopicResponse
-	if conf, _, _, err = b.fca.ReadTopicConfFromFilerWithMetadata(t); err != nil {
+	if conf, err = b.fca.ReadTopicConfFromFiler(ctx, t); err != nil {
 		glog.V(0).Infof("get topic configuration for subscribers %s: %v", request.Topic, err)
 		return nil, fmt.Errorf("failed to read topic configuration: %w", err)
 	}

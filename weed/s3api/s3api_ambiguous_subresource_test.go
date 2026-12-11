@@ -25,6 +25,7 @@ func TestAmbiguousSubresource(t *testing.T) {
 		"tagging=&versionId=abc",
 		"retention=&versionId=abc",
 		"uploadId=xyz&partNumber=3",
+		"part=&partNumber=3&uploadId=xyz",
 		"attributes=&partNumber=3&versionId=abc",
 		"versions=&prefix=a&delimiter=/",
 		"uploads=&prefix=a&x-id=CreateMultipartUpload",
@@ -48,6 +49,7 @@ func TestAmbiguousSubresource(t *testing.T) {
 		"policy=&cors=",
 		"delete=&policy=",
 		"uploads=&uploadId=xyz",
+		"part=&uploadId=xyz&tagging=",
 		"policy=&tagging=&cors=",
 		"list-type=2&ownershipControls=",
 		"list-type=2&tagging=",
@@ -115,10 +117,10 @@ func TestListTypeOwnershipControlsRejectedBeforeHandler(t *testing.T) {
 // authorizes as one operation while the router serves another.
 func TestRouteQueryKeysAreClassified(t *testing.T) {
 	// Action selects STS routes on the root router, id narrows a config
-	// subresource, partNumber accompanies uploadId; none select an S3
+	// subresource, part and partNumber accompany uploadId; none select an S3
 	// operation on their own.
 	modifiers := map[string]bool{
-		"Action": true, "id": true, "partNumber": true,
+		"Action": true, "id": true, "part": true, "partNumber": true,
 	}
 
 	router := mux.NewRouter()

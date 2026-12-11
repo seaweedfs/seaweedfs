@@ -244,6 +244,9 @@ func buildBalancerTopology(topoInfo *master_pb.TopologyInfo, config *Config, all
 				}
 
 				node := topo.AddNode(dn.Id, dc.Id, rackKey, freeSlots)
+				if dn.GetMaintenance() {
+					node.SetNoReceive()
+				}
 				// Group servers sharing a host so a volume's shards spread across
 				// machines, not just nodes (servers on one host are one fault domain).
 				node.SetHost(pb.NewServerAddressFromDataNode(dn).ToHost())

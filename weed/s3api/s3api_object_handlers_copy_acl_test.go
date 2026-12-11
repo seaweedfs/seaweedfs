@@ -65,7 +65,7 @@ func TestRoutedSelfCopyBusinessErrors(t *testing.T) {
 			peerAddress := startFakeFiler(t, peer)
 			s3a := newPutTestServer(t, peerAddress)
 			current := &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode}}
-			err := s3a.routedSelfCopy(context.Background(), ownerAddress, "b", "obj", current, proto.Clone(current).(*filer_pb.Entry))
+			_, err := s3a.routedSelfCopy(context.Background(), ownerAddress, "b", "obj", current, proto.Clone(current).(*filer_pb.Entry))
 			require.Equal(t, code, status.Code(err), "a peer transport error must not mask the owner's business rejection")
 			require.Equal(t, int32(1), owner.calls.Load())
 			require.Zero(t, peer.calls.Load(), "rejected commits must not be replayed")

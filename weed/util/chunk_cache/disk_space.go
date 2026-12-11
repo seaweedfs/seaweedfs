@@ -3,6 +3,8 @@ package chunk_cache
 import (
 	"errors"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,9 +20,10 @@ var diskStatusOf = stats.DiskUsage
 // diskSpaceGuard keeps the disk cache from taking the disk that holds it
 // under a minimum free space, which the mount's metadata cache and write swap
 // files share with it. It sizes the cache to fit above that floor when the
-// cache opens, lets each new cache file preallocate only what the disk holds
-// above the floor, and lets a chunk write take new disk space only while the
-// space above the floor covers it. A nil guard limits nothing.
+// cache opens, lets a chunk write take new disk space only while the space
+// above the floor covers it, and tells how far under the floor the disk is,
+// so the cache can give back space that something else needs. A nil guard
+// limits nothing.
 type diskSpaceGuard struct {
 	dir          string
 	minFreeSpace util.MinFreeSpace
@@ -76,18 +79,24 @@ func (g *diskSpaceGuard) capacity(size int64) int64 {
 	return int64(budget)
 }
 
-// preallocation is how much of want a new cache file may reserve: no more
-// than the disk holds above the floor now, so the files of one cache, or of
-// several caches opening on the same disk, stop reserving at the floor.
-func (g *diskSpaceGuard) preallocation(want int64) int64 {
-	if g == nil || want <= 0 {
-		return want
+// shortfall is how many bytes the disk is under the floor. The cache's own
+// writes stop at the floor, so whatever took the disk under it wrote outside
+// the cache: the mount's metadata or write swap, another mount, or another
+// program on the same disk.
+func (g *diskSpaceGuard) shortfall() (uint64, error) {
+	status, err := diskStatusOf(g.dir)
+	if err != nil {
+		return 0, err
 	}
-	available, err := g.available()
-	if err != nil || uint64(want) <= available {
-		return want
+	if status.All == 0 {
+		return 0, errDiskSizeUnknown
 	}
-	return int64(available)
+	// On a whole empty disk, everything but the floor is available.
+	floor := status.All - g.minFreeSpace.AvailableSpace(status.All, status.All)
+	if status.Free >= floor {
+		return 0, nil
+	}
+	return floor - status.Free, nil
 }
 
 // take reports whether a chunk write may take n more bytes of the disk and
@@ -114,6 +123,34 @@ func (g *diskSpaceGuard) take(n int64) bool {
 		}
 	}
 	return ok
+}
+
+// removeFilesFrom removes the files of a layer numbered first and up that an
+// earlier cache left in the directory, such as a larger one before a cache
+// cut to fit above the floor after an unclean exit: the layer opens none of
+// them, so it would neither read them nor give their disk space back.
+func (g *diskSpaceGuard) removeFilesFrom(namePrefix string, first int) {
+	if g == nil {
+		return
+	}
+	entries, err := os.ReadDir(g.dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		ext := filepath.Ext(name)
+		number, ok := strings.CutPrefix(strings.TrimSuffix(name, ext), namePrefix+"_")
+		if !ok || (ext != ".dat" && ext != ".idx" && ext != ".ldb") {
+			continue
+		}
+		if i, err := strconv.Atoi(number); err != nil || i < first {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(g.dir, name)); err != nil {
+			glog.Warningf("chunk cache %s: remove unused %s: %v", g.dir, name, err)
+		}
+	}
 }
 
 // cacheFilesSize adds up the disk the files of the disk layers already in dir

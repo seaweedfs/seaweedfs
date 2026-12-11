@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
@@ -75,8 +76,9 @@ func (s3a *S3ApiServer) latestPointerRecompute(bucket, object string, useInverte
 // into .versions in the same transaction, so the recompute's scan sees it even
 // when the gateway's own filer is not the owner; otherwise the version file is
 // already written on the owner. latestGuard, when set, must hold on the
-// .versions directory entry under the same lock.
-func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionEntry *filer_pb.Entry, latestGuard *filer_pb.WriteCondition) s3err.ErrorCode {
+// .versions directory entry under the same lock. It returns the commit's
+// filer stamp.
+func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionEntry *filer_pb.Entry, latestGuard *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
 	mutations := []*filer_pb.ObjectMutation{s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true)}
 	if versionEntry != nil {
 		mutations = append([]*filer_pb.ObjectMutation{{
@@ -98,14 +100,14 @@ func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, 
 	switch {
 	case err != nil:
 		glog.Errorf("routedVersionedFinalize: %s/%s on %s: %v", bucket, object, owner, err)
-		return s3err.ErrInternalError
+		return 0, s3err.ErrInternalError
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
-		return s3err.ErrPreconditionFailed
+		return 0, s3err.ErrPreconditionFailed
 	case resp.Error != "":
 		glog.Errorf("routedVersionedFinalize: %s/%s: %s", bucket, object, resp.Error)
-		return s3err.ErrInternalError
+		return 0, s3err.ErrInternalError
 	default:
-		return s3err.ErrNone
+		return resp.LogTsNs, s3err.ErrNone
 	}
 }
 
@@ -140,8 +142,9 @@ func uploadExistsCondition(uploadDirectory string) (string, *filer_pb.WriteCondi
 // coexists with a leftover .uploads directory that s3.clean.uploads would purge
 // with data. cond is the request's write condition, checked against the object
 // (its latest version when the slot at the object path is empty) under the same
-// lock; the upload directory rides the PUT as a mutation precondition.
-func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionDir, versionFileName string, chunks []*filer_pb.FileChunk, decorate func(*filer_pb.Entry), uploadID string, cond *filer_pb.WriteCondition) s3err.ErrorCode {
+// lock; the upload directory rides the PUT as a mutation precondition. It
+// returns the commit's filer stamp.
+func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionDir, versionFileName string, chunks []*filer_pb.FileChunk, decorate func(*filer_pb.Entry), uploadID string, cond *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
 	now := time.Now().Unix()
 	versionEntry := &filer_pb.Entry{
 		Name: versionFileName,
@@ -166,7 +169,7 @@ func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, 
 	// putCondition, so on upgrade the guard degrades to this gateway-side
 	// check — the same window the pre-transaction code had.
 	if exists, err := s3a.uploadFiler(bucket, object).exists(s3a.genUploadsFolder(bucket), uploadID, true); err == nil && !exists {
-		return s3err.ErrNoSuchUpload
+		return 0, s3err.ErrNoSuchUpload
 	}
 	putConditionKey, putCondition := uploadExistsCondition(s3a.genUploadsFolder(bucket) + "/" + uploadID)
 	resp, err := s3a.routedPut(owner, routeKey, s3a.toFilerPath(bucket, object), versionDir+"/"+versionFileName, versionEntry, cond, "", versionDir, true, putCondition, putConditionKey, []*filer_pb.ObjectMutation{
@@ -176,17 +179,17 @@ func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, 
 	switch {
 	case err != nil:
 		glog.Errorf("routedMultipartFinalize: %s/%s upload %s on %s: %v", bucket, object, uploadID, owner, err)
-		return s3err.ErrInternalError
+		return 0, s3err.ErrInternalError
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 		if resp.FailedMutation == nil {
-			return s3err.ErrPreconditionFailed
+			return 0, s3err.ErrPreconditionFailed
 		}
-		return s3err.ErrNoSuchUpload
+		return 0, s3err.ErrNoSuchUpload
 	case resp.Error != "":
 		glog.Errorf("routedMultipartFinalize: %s/%s upload %s: %s", bucket, object, uploadID, resp.Error)
-		return s3err.ErrInternalError
+		return 0, s3err.ErrInternalError
 	default:
-		return s3err.ErrNone
+		return resp.LogTsNs, s3err.ErrNone
 	}
 }
 
@@ -218,13 +221,77 @@ func wormDeleteCondition(worm, bypass bool) *filer_pb.WriteCondition {
 // alone, since it can point at an older version than a re-derive would pick, or
 // at nothing, as when a suspended bucket's null write cleared it while the null
 // object stays current. ifMatch, when set, guards the version under the same
-// lock and fails before anything applies.
-func (s3a *S3ApiServer) routedDeleteSpecificVersion(owner pb.ServerAddress, bucket, object, versionId string, worm, bypass, metadataOnly bool, ifMatch *filer_pb.WriteCondition) s3err.ErrorCode {
+// lock and fails before anything applies. It returns the commit's filer stamp.
+func (s3a *S3ApiServer) routedDeleteSpecificVersion(owner pb.ServerAddress, bucket, object, versionId string, worm, bypass, metadataOnly bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
 	if !isValidVersionID(versionId) {
-		return s3err.ErrInvalidRequest
+		return 0, s3err.ErrInvalidRequest
 	}
+	return s3a.routedDeleteVersionFile(owner, bucket, object, versionId, isNewFormatVersionId(versionId), worm, bypass, metadataOnly, ifMatch)
+}
+
+// routedDeleteNullMarker deletes a suspended delete's null marker, a .versions
+// file, on the owner. Its id carries no format, so the repoint takes the name
+// order that reaches the newest version in the owner's own listing. When the
+// owner cannot list them, or the versions mix id formats and neither end of the
+// name order is the newest, the delete is left unsettled for the lock path,
+// which ranks them by time.
+func (s3a *S3ApiServer) routedDeleteNullMarker(owner pb.ServerAddress, bucket, object string, bypass bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode, bool) {
+	if s3a.ownerRecentlyUnreachable(owner) {
+		return 0, s3err.ErrNone, false
+	}
+	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
+	markerName := s3a.getVersionFileName("null")
+	var first, last, newest *filer_pb.Entry
+	var newestId string
+	ctx, answered, cancel := s3a.routedLookupContext(owner)()
+	defer cancel()
+	err := pb.WithGrpcFilerClient(false, 0, owner, s3a.option.GrpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
+		for startFrom := ""; ; {
+			var listed uint32
+			if err := filer_pb.SeaweedList(ctx, answeringClient{client, answered}, versionsPath, "", func(entry *filer_pb.Entry, _ bool) error {
+				listed++
+				startFrom = entry.Name
+				if entry.Name == markerName {
+					return nil
+				}
+				id := versionIdFromEntry(entry)
+				if id == "" {
+					return nil
+				}
+				if first == nil {
+					first = entry
+				}
+				last = entry
+				if newest == nil || compareVersionIds(id, newestId) < 0 {
+					newest, newestId = entry, id
+				}
+				return nil
+			}, startFrom, false, filer.PaginationSize); err != nil {
+				return err
+			}
+			if listed < filer.PaginationSize {
+				return nil
+			}
+		}
+	})
+	if err != nil {
+		glog.V(1).Infof("routedDeleteNullMarker: list %s on owner %s: %v", versionsPath, owner, err)
+		return 0, s3err.ErrNone, false
+	}
+	useInvertedFormat := true
+	if newest != first {
+		if newest != last {
+			return 0, s3err.ErrNone, false
+		}
+		useInvertedFormat = false
+	}
+	logTsNs, code := s3a.routedDeleteVersionFile(owner, bucket, object, "null", useInvertedFormat, false, bypass, false, ifMatch)
+	return logTsNs, code, true
+}
+
+func (s3a *S3ApiServer) routedDeleteVersionFile(owner pb.ServerAddress, bucket, object, versionId string, useInvertedFormat, worm, bypass, metadataOnly bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
 	versionFileName := s3a.getVersionFileName(versionId)
-	recompute := s3a.latestPointerRecompute(bucket, object, isNewFormatVersionId(versionId), versionFileName, false)
+	recompute := s3a.latestPointerRecompute(bucket, object, useInvertedFormat, versionFileName, false)
 	recompute.GetRecompute().OnlyIfCurrentName = versionFileName
 	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	if ifMatch != nil {
@@ -245,18 +312,18 @@ func (s3a *S3ApiServer) routedDeleteSpecificVersion(owner pb.ServerAddress, buck
 	switch {
 	case err != nil:
 		glog.Errorf("routedDeleteSpecificVersion: %s/%s %s on %s: %v", bucket, object, versionId, owner, err)
-		return s3err.ErrInternalError
+		return 0, s3err.ErrInternalError
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 		if resp.FailedMutation != nil {
-			return s3err.ErrPreconditionFailed
+			return 0, s3err.ErrPreconditionFailed
 		}
 		// Legal hold or retention in force on the version.
-		return s3err.ErrAccessDenied
+		return 0, s3err.ErrAccessDenied
 	case resp.Error != "":
 		glog.Errorf("routedDeleteSpecificVersion: %s/%s %s: %s", bucket, object, versionId, resp.Error)
-		return s3err.ErrInternalError
+		return 0, s3err.ErrInternalError
 	default:
-		return s3err.ErrNone
+		return resp.LogTsNs, s3err.ErrNone
 	}
 }
 
@@ -269,8 +336,9 @@ func (s3a *S3ApiServer) routedDeleteSpecificVersion(owner pb.ServerAddress, buck
 // ifMatch, when set, guards the delete itself and keeps the whole decision on
 // the owner: the lock path does not exclude routed deletes, so a nested entry
 // is stripped there under the same guard, and any other failure settles as
-// one, since the transaction may have committed.
-func (s3a *S3ApiServer) routedDeleteNullVersion(owner pb.ServerAddress, bucket, object string, worm, bypass, metadataOnly bool, ifMatch *filer_pb.WriteCondition) (s3err.ErrorCode, bool) {
+// one, since the transaction may have committed. The first return is the
+// commit's filer stamp.
+func (s3a *S3ApiServer) routedDeleteNullVersion(owner pb.ServerAddress, bucket, object string, worm, bypass, metadataOnly bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode, bool) {
 	fullpath := util.NewFullPath(s3a.bucketDir(bucket), object)
 	dir, name := fullpath.DirAndName()
 	guard, star := nullVersionCondition(ifMatch)
@@ -285,27 +353,29 @@ func (s3a *S3ApiServer) routedDeleteNullVersion(owner pb.ServerAddress, bucket, 
 	switch {
 	case err != nil && ifMatch != nil:
 		glog.Errorf("routedDeleteNullVersion: %s/%s on %s: %v", bucket, object, owner, err)
-		return s3err.ErrInternalError, true
+		return 0, s3err.ErrInternalError, true
 	case err != nil:
 		glog.Warningf("routedDeleteNullVersion: %s/%s on %s, falling back to lock: %v", bucket, object, owner, err)
-		return s3err.ErrNone, false
+		return 0, s3err.ErrNone, false
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && resp.FailedMutation == nil:
-		return s3err.ErrAccessDenied, true
+		return 0, s3err.ErrAccessDenied, true
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && star:
 		// A filer that predates IF_OBJECT_EXISTS fails it closed.
-		return s3a.routedDemoteNullVersion(owner, bucket, object, worm, bypass, metadataOnly, ifMatch), true
+		logTsNs, code := s3a.routedDemoteNullVersion(owner, bucket, object, worm, bypass, metadataOnly, ifMatch)
+		return logTsNs, code, true
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
-		return s3err.ErrPreconditionFailed, true
+		return 0, s3err.ErrPreconditionFailed, true
 	case resp.Error != "" && ifMatch != nil && ownerRefusedNonEmpty(resp):
-		return s3a.routedDemoteNullVersion(owner, bucket, object, worm, bypass, metadataOnly, ifMatch), true
+		logTsNs, code := s3a.routedDemoteNullVersion(owner, bucket, object, worm, bypass, metadataOnly, ifMatch)
+		return logTsNs, code, true
 	case resp.Error != "" && ifMatch != nil:
 		glog.Errorf("routedDeleteNullVersion: %s/%s on %s returned %q", bucket, object, owner, resp.Error)
-		return s3err.ErrInternalError, true
+		return 0, s3err.ErrInternalError, true
 	case resp.Error != "":
 		glog.Warningf("routedDeleteNullVersion: %s/%s returned %q, falling back to lock", bucket, object, resp.Error)
-		return s3err.ErrNone, false
+		return 0, s3err.ErrNone, false
 	default:
-		return s3err.ErrNone, true
+		return resp.LogTsNs, s3err.ErrNone, true
 	}
 }
 
@@ -313,19 +383,20 @@ func (s3a *S3ApiServer) routedDeleteNullVersion(owner pb.ServerAddress, bucket, 
 // the owner: a directory, which other keys may be nested under, is stripped as
 // the lock path's demote does, and a file is deleted. The write is guarded by
 // ifMatch and by the entry it was derived from, so once the last nested key is
-// gone a concurrent routed delete cannot pass the same check.
-func (s3a *S3ApiServer) routedDemoteNullVersion(owner pb.ServerAddress, bucket, object string, worm, bypass, metadataOnly bool, ifMatch *filer_pb.WriteCondition) s3err.ErrorCode {
+// gone a concurrent routed delete cannot pass the same check. It returns the
+// commit's filer stamp.
+func (s3a *S3ApiServer) routedDemoteNullVersion(owner pb.ServerAddress, bucket, object string, worm, bypass, metadataOnly bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
 	fullpath := util.NewFullPath(s3a.bucketDir(bucket), object)
 	dir, name := fullpath.DirAndName()
 	entry, err := s3a.lookupEntryOnFiler(context.Background(), owner, dir, name)
 	switch {
 	case errors.Is(err, filer_pb.ErrNotFound):
-		return s3err.ErrPreconditionFailed
+		return 0, s3err.ErrPreconditionFailed
 	case err != nil:
 		glog.Errorf("routedDemoteNullVersion: %s/%s on %s: %v", bucket, object, owner, err)
-		return s3err.ErrInternalError
+		return 0, s3err.ErrInternalError
 	case entry.IsDirectory && !entry.IsDirectoryKeyObject():
-		return s3err.ErrPreconditionFailed
+		return 0, s3err.ErrPreconditionFailed
 	}
 	guard := &filer_pb.WriteCondition{Clauses: append(slices.Clone(ifMatch.GetClauses()),
 		&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: proto.Clone(entry).(*filer_pb.Entry)})}
@@ -343,17 +414,17 @@ func (s3a *S3ApiServer) routedDemoteNullVersion(owner pb.ServerAddress, bucket, 
 	switch {
 	case err != nil:
 		glog.Errorf("routedDemoteNullVersion: %s/%s on %s: %v", bucket, object, owner, err)
-		return s3err.ErrInternalError
+		return 0, s3err.ErrInternalError
 	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 		if resp.FailedMutation != nil {
-			return s3err.ErrPreconditionFailed
+			return 0, s3err.ErrPreconditionFailed
 		}
-		return s3err.ErrAccessDenied
+		return 0, s3err.ErrAccessDenied
 	case resp.Error != "":
 		glog.Errorf("routedDemoteNullVersion: %s/%s on %s returned %q", bucket, object, owner, resp.Error)
-		return s3err.ErrInternalError
+		return 0, s3err.ErrInternalError
 	default:
-		return s3err.ErrNone
+		return resp.LogTsNs, s3err.ErrNone
 	}
 }
 

@@ -69,7 +69,6 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 	if !found {
 		return nil, nil
 	}
-
 	relPath := strings.TrimPrefix(string(p), string(mountDir))
 	if relPath != "" && !strings.HasPrefix(relPath, "/") {
 		relPath = "/" + relPath
@@ -84,16 +83,23 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 	}
 
 	type lazyFetchResult struct {
-		entry *Entry
+		entry      *Entry
+		needsWrite bool
 	}
 
+	// A caller that may not write only stats, in a flight of its own, so a
+	// miss on the remote is still answered once for all concurrent lookups.
+	noWrites := ctx.Value(lookupWritesContextKey{}) != nil
 	key := string(p)
+	if noWrites {
+		key = "stat:" + key
+	}
 	val, err, _ := f.lazyFetchGroup.Do(key, func() (interface{}, error) {
 		buildCtx := context.WithoutCancel(ctx)
 		client, clientErr := f.buildRemoteStorageClient(buildCtx, remoteConf)
 		if clientErr != nil {
 			glog.V(1).InfofCtx(ctx, "maybeLazyFetchFromRemote: reject %s: %v", p, clientErr)
-			return lazyFetchResult{nil}, nil
+			return lazyFetchResult{}, nil
 		}
 		remoteEntry, statErr := client.StatFile(objectLoc)
 		if statErr != nil {
@@ -102,11 +108,14 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 			} else {
 				glog.Warningf("maybeLazyFetchFromRemote: stat %s failed: %v", p, statErr)
 			}
-			return lazyFetchResult{nil}, nil
+			return lazyFetchResult{}, nil
 		}
 		if remoteEntry == nil {
 			glog.V(3).InfofCtx(ctx, "maybeLazyFetchFromRemote: %s StatFile returned nil entry", p)
-			return lazyFetchResult{nil}, nil
+			return lazyFetchResult{}, nil
+		}
+		if noWrites {
+			return lazyFetchResult{needsWrite: true}, nil
 		}
 
 		mtime := time.Unix(remoteEntry.RemoteMtime, 0)
@@ -129,7 +138,7 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 		// the fetched object cannot resurrect a path whose delete is pending.
 		if f.isRemoteDeletionPending(persistCtx, p, mountDir) {
 			glog.V(2).InfofCtx(ctx, "maybeLazyFetchFromRemote: %s deleted during remote stat", p)
-			return lazyFetchResult{nil}, nil
+			return lazyFetchResult{}, nil
 		}
 		if ctx.Value(lazyParentsContextKey{}) == nil {
 			f.fetchMissingRemoteParents(persistBaseCtx, mountDir, p)
@@ -138,7 +147,7 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 		if saveErr != nil {
 			glog.Warningf("maybeLazyFetchFromRemote: failed to persist filer entry for %s: %v", p, saveErr)
 			f.lazyFetchGroup.Forget(key)
-			return lazyFetchResult{entry}, nil
+			return lazyFetchResult{entry: entry}, nil
 		}
 
 		// A delete records its tombstone before removing the entry, so a
@@ -148,10 +157,10 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 			glog.V(2).InfofCtx(ctx, "maybeLazyFetchFromRemote: %s deleted while persisting", p)
 			f.lazyFetchGroup.Forget(key)
 			f.retractLazyRemoteEntry(persistCtx, entry)
-			return lazyFetchResult{nil}, nil
+			return lazyFetchResult{}, nil
 		}
 
-		return lazyFetchResult{entry}, nil
+		return lazyFetchResult{entry: entry}, nil
 	})
 	if err != nil {
 		return nil, err
@@ -161,7 +170,21 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 	if !ok {
 		return nil, fmt.Errorf("maybeLazyFetchFromRemote: unexpected singleflight result type %T for %s", val, p)
 	}
+	if result.needsWrite {
+		return nil, ErrLookupNeedsWrite
+	}
 	return result.entry, nil
+}
+
+// FetchMissingRemoteParents fetches p's missing parents from the remote mount
+// holding p, if any.
+func (f *Filer) FetchMissingRemoteParents(ctx context.Context, p util.FullPath) {
+	if f.RemoteStorage == nil {
+		return
+	}
+	if mountDir, remoteLoc := f.RemoteStorage.FindMountDirectory(p); remoteLoc != nil {
+		f.fetchMissingRemoteParents(ctx, mountDir, p)
+	}
 }
 
 // fetchMissingRemoteParents looks up p's missing parents under mountDir, top

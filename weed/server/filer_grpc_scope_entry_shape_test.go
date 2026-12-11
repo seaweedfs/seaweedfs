@@ -1,11 +1,17 @@
 package weed_server
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestScopeEntryShapeRejectsUnadmittedChunkForms(t *testing.T) {
@@ -18,7 +24,6 @@ func TestScopeEntryShapeRejectsUnadmittedChunkForms(t *testing.T) {
 		{name: "source fid", entry: &filer_pb.Entry{Name: "source", Chunks: []*filer_pb.FileChunk{{FileId: "1,a", SourceFid: &filer_pb.FileId{VolumeId: 1}}}}},
 		{name: "missing file id", entry: &filer_pb.Entry{Name: "missing", Chunks: []*filer_pb.FileChunk{{Size: 1}}}},
 		{name: "nil file chunk", entry: &filer_pb.Entry{Name: "nil", Chunks: []*filer_pb.FileChunk{nil}}},
-		{name: "manifest chunk", entry: &filer_pb.Entry{Name: "manifest", Chunks: []*filer_pb.FileChunk{{FileId: "1,a", IsChunkManifest: true}}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -149,33 +154,58 @@ func TestScopeKeepOnlyHardLinkRules(t *testing.T) {
 		return err
 	})
 
-	newID := append([]byte("0123456789abcdef"), scopeHardLinkMarker)
-	h.fake.put(aliceWS+"/unlinked", entryWith("unlinked"))
-	beforeLookups := h.fake.kvLookups()
-	expectScopeForwarded(t, h, "UpdateEntry", "attach a fresh hard link to an existing unlinked target", func() error {
-		_, err := c.UpdateEntry(scopeCtx(t), &filer_pb.UpdateEntryRequest{
-			Directory: aliceWS,
-			Entry:     &filer_pb.Entry{Name: "unlinked", HardLinkId: newID},
+	// A scope never introduces a hard-link id: the second name could not be
+	// created under it anyway, and the source would be left sharing a link.
+	for _, tc := range []struct {
+		name, what string
+		id         []byte
+	}{
+		{"unlinked", "attach a fresh hard link to an existing unlinked target", append([]byte("0123456789abcdef"), '\x01')},
+		{"registered", "attach a registered hard link", append([]byte("fedcba9876543210"), '\x01')},
+	} {
+		h.fake.put(aliceWS+"/"+tc.name, entryWith(tc.name))
+		if tc.name == "registered" {
+			h.fake.putKV(tc.id, []byte("/somewhere-else"))
+		}
+		beforeLookups := h.fake.kvLookups()
+		expectScopeDenied(t, h, "UpdateEntry", tc.what, func() error {
+			_, err := c.UpdateEntry(scopeCtx(t), &filer_pb.UpdateEntryRequest{
+				Directory: aliceWS,
+				Entry:     &filer_pb.Entry{Name: tc.name, HardLinkId: tc.id},
+			})
+			return err
 		})
-		return err
-	})
-	if got := h.fake.kvLookups(); got != beforeLookups+1 {
-		t.Fatalf("fresh hard-link registry lookups=%d, want %d", got, beforeLookups+1)
+		if got := h.fake.kvLookups(); got != beforeLookups {
+			t.Fatalf("%s: hard-link registry lookups=%d, want none", tc.what, got-beforeLookups)
+		}
 	}
+}
 
-	registeredID := append([]byte("fedcba9876543210"), scopeHardLinkMarker)
-	h.fake.put(aliceWS+"/registered", entryWith("registered"))
-	h.fake.putKV(registeredID, []byte("/somewhere-else"))
-	beforeLookups = h.fake.kvLookups()
-	expectScopeDenied(t, h, "UpdateEntry", "attach a registered hard link", func() error {
-		_, err := c.UpdateEntry(scopeCtx(t), &filer_pb.UpdateEntryRequest{
-			Directory: aliceWS,
-			Entry:     &filer_pb.Entry{Name: "registered", HardLinkId: registeredID},
+// Through the real handler: a scoped UpdateEntry that gives a stored file a
+// new hard-link id is refused and the stored entry keeps no id.
+func TestScopeRefusesNewHardLinkIdAndLeavesEntryUnchanged(t *testing.T) {
+	store := newRenameTestStore()
+	path := scopeJoin(aliceWS, "src")
+	store.entries[path] = &filer.Entry{FullPath: util.FullPath(path), Attr: filer.Attr{Mode: 0644, Mtime: time.Unix(1, 0), Crtime: time.Unix(1, 0)}}
+	fs, scope := newScopeRetentionServer(t, store)
+	req := &filer_pb.UpdateEntryRequest{Directory: aliceWS, Entry: &filer_pb.Entry{
+		Name:            "src",
+		Attributes:      &filer_pb.FuseAttributes{FileMode: 0644, Mtime: 2, Crtime: 1},
+		HardLinkId:      filer.NewHardLinkId(),
+		HardLinkCounter: 2,
+	}}
+	called := false
+	_, err := scope.unary(scopedRetentionContext(), req, &grpc.UnaryServerInfo{FullMethod: scopeFilerMethodPrefix + "UpdateEntry"},
+		func(ctx context.Context, r any) (any, error) {
+			called = true
+			return fs.UpdateEntry(ctx, r.(*filer_pb.UpdateEntryRequest))
 		})
-		return err
-	})
-	if got := h.fake.kvLookups(); got != beforeLookups+1 {
-		t.Fatalf("registered hard-link registry lookups=%d, want %d", got, beforeLookups+1)
+	if status.Code(err) != codes.PermissionDenied || called {
+		t.Fatalf("scoped new hard-link id: err=%v handler called=%v, want a scope refusal", err, called)
+	}
+	got, findErr := store.FindEntry(context.Background(), util.FullPath(path))
+	if findErr != nil || len(got.HardLinkId) != 0 || got.HardLinkCounter != 0 || got.Attr.Mtime.Unix() != 1 {
+		t.Fatalf("refused update changed the entry: got=%+v err=%v", got, findErr)
 	}
 }
 

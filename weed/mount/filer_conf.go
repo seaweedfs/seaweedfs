@@ -18,9 +18,52 @@ func (wfs *WFS) subscribeFilerConfEvents() (*meta_cache.MetadataFollower, error)
 	confName := filer.FilerConfName
 	confFullName := filepath.Join(filer.DirectoryEtcSeaweedFS, filer.FilerConfName)
 
-	// read current conf
+	if err := wfs.loadFilerConf(); err != nil {
+		return nil, err
+	}
+
+	processEventFn := func(resp *filer_pb.SubscribeMetadataResponse) error {
+		if !isFilerConfUpdateEvent(resp, confDir, confName) {
+			return nil
+		}
+
+		content := resp.EventNotification.NewEntry.Content
+		fc := filer.NewFilerConf()
+		if len(content) > 0 {
+			if err := fc.LoadFromBytes(content); err != nil {
+				// An error here ends the metadata subscription, and with it the
+				// mount, through FatalOnError. Keep the rules in hand, as the
+				// filer does, until a version that parses arrives.
+				glog.Errorf("parse %s, keeping the rules read before: %v", confFullName, err)
+				return nil
+			}
+		}
+
+		wfs.FilerConf = fc
+
+		return nil
+	}
+	return &meta_cache.MetadataFollower{
+		PathPrefixToWatch: confFullName,
+		ProcessEventFn:    processEventFn,
+	}, nil
+}
+
+// loadFilerConf reads the filer configuration as it is now. A filer without
+// one leaves the mount without one.
+func (wfs *WFS) loadFilerConf() error {
+	confDir := filer.DirectoryEtcSeaweedFS
+	confName := filer.FilerConfName
+	confFullName := filepath.Join(filer.DirectoryEtcSeaweedFS, filer.FilerConfName)
+
 	err := wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		content, err := filer.ReadInsideFiler(ctx, client, confDir, confName)
+		if errors.Is(err, filer.ErrDataInChunks) {
+			// Answered here: failover would replace it with another filer's error.
+			glog.Warningf("fuse filer conf %s: %v", confFullName, err)
+			wfs.FilerConf = nil
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -39,32 +82,13 @@ func (wfs *WFS) subscribeFilerConfEvents() (*meta_cache.MetadataFollower, error)
 	if err != nil {
 		if errors.Is(err, filer_pb.ErrNotFound) {
 			glog.V(0).Infof("fuse filer conf %s not found", confFullName)
-		} else {
-			return nil, err
-		}
-	}
-
-	processEventFn := func(resp *filer_pb.SubscribeMetadataResponse) error {
-		if !isFilerConfUpdateEvent(resp, confDir, confName) {
+			// One read earlier, before a takeover, may have found one.
+			wfs.FilerConf = nil
 			return nil
 		}
-
-		content := resp.EventNotification.NewEntry.Content
-		fc := filer.NewFilerConf()
-		if len(content) > 0 {
-			if err = fc.LoadFromBytes(content); err != nil {
-				return fmt.Errorf("parse %s: %v", confFullName, err)
-			}
-		}
-
-		wfs.FilerConf = fc
-
-		return nil
+		return err
 	}
-	return &meta_cache.MetadataFollower{
-		PathPrefixToWatch: confFullName,
-		ProcessEventFn:    processEventFn,
-	}, nil
+	return nil
 }
 
 func isFilerConfUpdateEvent(resp *filer_pb.SubscribeMetadataResponse, confDir, confName string) bool {

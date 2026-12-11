@@ -18,11 +18,11 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/notification"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
-	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 func (f *Filer) NotifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry, deleteChunks, isFromOtherCluster bool, signatures []int32) {
@@ -114,6 +114,23 @@ type metaLogInflight struct {
 func (t *metaLogInflight) stamp() int64 {
 	t.Lock()
 	defer t.Unlock()
+	tsNs := t.nextLocked()
+	if t.stamped == nil {
+		t.stamped = make(map[int64]int)
+	}
+	t.stamped[tsNs]++
+	return tsNs
+}
+
+// fence draws from the same increasing sequence as stamp without registering
+// an event: everything stamped before it is below it, everything after above.
+func (t *metaLogInflight) fence() int64 {
+	t.Lock()
+	defer t.Unlock()
+	return t.nextLocked()
+}
+
+func (t *metaLogInflight) nextLocked() int64 {
 	floor := t.lastStampNs
 	if t.lastClaimNs > floor {
 		floor = t.lastClaimNs
@@ -123,11 +140,18 @@ func (t *metaLogInflight) stamp() int64 {
 		tsNs = floor + 1
 	}
 	t.lastStampNs = tsNs
-	if t.stamped == nil {
-		t.stamped = make(map[int64]int)
-	}
-	t.stamped[tsNs]++
 	return tsNs
+}
+
+// delivered keeps later stamps and fences above a position the buffer
+// assigned: it renumbers an event appended out of stamp order past the
+// last position, which can be past every stamp issued so far.
+func (t *metaLogInflight) delivered(positionNs int64) {
+	t.Lock()
+	defer t.Unlock()
+	if positionNs > t.lastStampNs {
+		t.lastStampNs = positionNs
+	}
 }
 
 // done removes a stamp once the event has been appended to the buffer.
@@ -256,6 +280,13 @@ func (f *Filer) ReleaseEntryCommitTsNs(tsNs int64) {
 	f.metaLogInflight.release(tsNs)
 }
 
+// LogFenceTsNs returns a stamp above every event stamped so far; every later
+// event stamps above it, even after the wall clock steps back. It registers
+// nothing in flight, so it never holds back a claim.
+func (f *Filer) LogFenceTsNs() int64 {
+	return f.metaLogInflight.fence()
+}
+
 // stampOf returns the event's timestamp: the entry's in-flight stamp, or a
 // fresh one for events with no newly stamped entry (deletes).
 func (f *Filer) stampOf(newEntry *Entry) int64 {
@@ -317,6 +348,9 @@ func (f *Filer) logMetaEvent(ctx context.Context, event *filer_pb.SubscribeMetad
 		glog.Errorf("failed to add data to log buffer for %s: %v", event.Directory, err)
 		return
 	}
+	// Before a locked writer releases its path, so a fenced read of that path
+	// lands above the position its event was delivered at.
+	f.metaLogInflight.delivered(tsNs)
 	notifyRenameTarget(f.LocalMetaLogBuffer, event)
 	// The in-memory copy now carries the position the stream assigns it, the
 	// same value subscribers will see delivered.
@@ -378,6 +412,7 @@ func (f *Filer) logFlushFunc(logBuffer *log_buffer.LogBuffer, startTime, stopTim
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	whole := buf
 	for len(buf) > 0 {
 		piece := nextLogPiece(buf, limit)
 		if err := f.appendToFile(ctx, targetFile, piece); err != nil {
@@ -390,7 +425,12 @@ func (f *Filer) logFlushFunc(logBuffer *log_buffer.LogBuffer, startTime, stopTim
 			select {
 			case <-ctx.Done():
 				logBuffer.NoteFlushDropped(len(buf))
-				glog.V(0).Infof("metadata log flush abandoned during shutdown, %d bytes left for %s: %v", len(buf), targetFile, ctx.Err())
+				unflushed := whole[lastLogRecordEnd(whole, len(whole)-len(buf)):]
+				if keepErr := f.keepUnflushedMetaLog(unflushed); keepErr != nil {
+					glog.V(0).Infof("metadata log flush abandoned during shutdown, %d bytes left for %s: %v; not kept: %v", len(unflushed), targetFile, ctx.Err(), keepErr)
+				} else {
+					glog.V(0).Infof("metadata log flush abandoned during shutdown, %d bytes for %s kept for the next start", len(unflushed), targetFile)
+				}
 				return
 			case <-time.After(737 * time.Millisecond):
 			}
@@ -398,6 +438,7 @@ func (f *Filer) logFlushFunc(logBuffer *log_buffer.LogBuffer, startTime, stopTim
 		}
 		buf = buf[len(piece):]
 	}
+	f.noteMetaLogFlushed(stopTime.UnixNano())
 }
 
 // nextLogPiece returns the leading piece of a flushed log buffer, at most
@@ -441,7 +482,7 @@ func isChunkNotFoundError(err error) bool {
 		return false
 	}
 	// "volume N not found" without an answer says nothing about the volume.
-	if errors.Is(err, wdclient.ErrLookupUnanswered) {
+	if errors.Is(err, pb.ErrLookupUnanswered) {
 		return false
 	}
 	if errors.Is(err, util_http.ErrNotFound) || errors.Is(err, nethttp.ErrMissingFile) {
@@ -451,6 +492,51 @@ func isChunkNotFoundError(err error) bool {
 	return volumeNotFoundPattern.MatchString(errMsg) ||
 		chunkNotFoundPattern.MatchString(errMsg) ||
 		httpNotFoundPattern.MatchString(errMsg)
+}
+
+// logVolumeMissGrace is how long reads from a log chunk's volume must keep
+// failing with not found before the rest of the log file is skipped. A master
+// answers not found for a live volume until its server reports, which can be
+// well after the master's warm-up when both restarted, so a single answer
+// does not tell a deleted volume from one that is coming back.
+var logVolumeMissGrace = 5 * time.Minute
+
+type logVolumeMiss struct{ first, last time.Time }
+
+type logVolumeMisses struct {
+	mu    sync.Mutex
+	since map[string]logVolumeMiss
+}
+
+// missingLogVolumes is shared by every replay, so the grace runs from the
+// first failed read, not once per subscriber.
+var missingLogVolumes = &logVolumeMisses{since: make(map[string]logVolumeMiss)}
+
+// settled records a not-found read from key and reports whether reads from it
+// have kept failing for logVolumeMissGrace, with no pause that long between.
+func (m *logVolumeMisses) settled(key string, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, miss := range m.since {
+		if now.Sub(miss.last) >= logVolumeMissGrace {
+			delete(m.since, k)
+		}
+	}
+	miss, seen := m.since[key]
+	if !seen {
+		miss.first = now
+	}
+	miss.last = now
+	m.since[key] = miss
+	return now.Sub(miss.first) >= logVolumeMissGrace
+}
+
+func (m *logVolumeMisses) found(keys ...string) {
+	m.mu.Lock()
+	for _, key := range keys {
+		delete(m.since, key)
+	}
+	m.mu.Unlock()
 }
 
 // persistedLogReplayLimit caps concurrent legacy replays; decodes are shared

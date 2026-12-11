@@ -99,3 +99,55 @@ func TestEmptyVifReplicationLeavesSuperBlockAlone(t *testing.T) {
 		t.Errorf("replication after reload = %q, want the superblock's 010 to stand", got)
 	}
 }
+
+// Older releases saved the replication string given to ConfigureVolume as is,
+// including strings the parser now rejects. Such a .vif must not stop the volume
+// from loading after an upgrade.
+func TestVifReplicationFromOlderReleasesStillLoads(t *testing.T) {
+	cases := []struct {
+		stored string
+		want   string
+	}{
+		// Older releases read only the first three characters.
+		{stored: "0011", want: "001"},
+		// Nothing valid to fall back on in the string: the superblock stands.
+		{stored: "00a", want: "010"},
+		{stored: "0a01", want: "010"},
+	}
+	for i, tc := range cases {
+		t.Run(tc.stored, func(t *testing.T) {
+			dir := t.TempDir()
+			vid := needle.VolumeId(10 + i)
+
+			created, err := super_block.NewReplicaPlacementFromString("010")
+			if err != nil {
+				t.Fatal(err)
+			}
+			v, err := NewVolume(dir, dir, "", vid, NeedleMapInMemory, created, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("create volume: %v", err)
+			}
+			v.Close()
+
+			vifFile := filepath.Join(dir, vid.String()+".vif")
+			info, _, _, err := volume_info.MaybeLoadVolumeInfo(vifFile)
+			if err != nil {
+				t.Fatalf("load vif: %v", err)
+			}
+			info.Replication = tc.stored
+			if err := volume_info.SaveVolumeInfo(vifFile, info); err != nil {
+				t.Fatalf("save vif: %v", err)
+			}
+
+			reopened, err := NewVolume(dir, dir, "", vid, NeedleMapInMemory, nil, nil, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume with replication %q in its .vif failed to load: %v", tc.stored, err)
+			}
+			defer reopened.Close()
+
+			if got := reopened.SuperBlock.ReplicaPlacement.String(); got != tc.want {
+				t.Errorf("replication after reload = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

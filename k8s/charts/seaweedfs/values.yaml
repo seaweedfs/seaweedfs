@@ -1096,6 +1096,9 @@ filer:
     port: 8333
     # add additional https port
     httpsPort: 0
+    # Message queue broker beside the gateway, see s3.mqBroker
+    mqBroker: auto
+    mqBrokerPort: 17777
     # Suffix of the host name, {bucket}.{domainName}
     domainName: ""
     # Seconds the gateway keeps serving after SIGTERM while its health checks
@@ -1186,6 +1189,13 @@ s3:
   # Lance Namespace port; weed serves 9101 by default, 0 disables it
   # (and the worker's Lance container)
   lancePort: 9101
+  # Message queue broker beside the gateway: auto runs it only with
+  # global.seaweedfs.enableSecurity, which gives it mTLS; true runs it either
+  # way, without TLS when security is off; false never does.
+  mqBroker: auto
+  # Its gRPC port, 0 turns it off. Clients and other brokers find the broker
+  # through the master and dial the pod IP, so no Service carries this port.
+  mqBrokerPort: 17777
   loggingOverrideLevel: null
   # enable user & permission to s3 (need to inject to all services)
   enableAuth: false
@@ -1886,7 +1896,7 @@ worker:
   # Worker job types - categories or comma-separated list of names/aliases
   # Categories: all, default, heavy
   #   default: vacuum, volume_balance, ec_balance, admin_script
-  #   heavy: erasure_coding, iceberg_maintenance
+  #   heavy: erasure_coding, iceberg_maintenance, mq_topic_table
   #   all: every registered job type
   # Examples: "all", "default", "heavy", "default,iceberg" (default+iceberg), "vacuum,volume_balance"
   # Refer: https://github.com/seaweedfs/seaweedfs/wiki/Worker
@@ -2060,6 +2070,8 @@ allInOne:
     enabled: false  # Whether to enable S3 gateway
     port: null  # S3 gateway port (null inherits from s3.port)
     httpsPort: null  # S3 gateway HTTPS port (null inherits from s3.httpsPort)
+    mqBroker: null  # Message queue broker: auto, true or false (null inherits from s3.mqBroker)
+    mqBrokerPort: null  # Message queue broker gRPC port (null inherits from s3.mqBrokerPort, 0 turns the broker off)
     domainName: null  # Suffix of the host name (null inherits from s3.domainName)
     enableAuth: false  # Enable user & permission to S3
     # Set to the name of an existing kubernetes Secret with the s3 json config file
@@ -2293,7 +2305,7 @@ allInOne:
 # For more information, visit: https://container-object-storage-interface.github.io/docs/deployment-guide
 cosi:
   enabled: false
-  image: "ghcr.io/seaweedfs/seaweedfs-cosi-driver:v0.1.2"
+  image: "ghcr.io/seaweedfs/seaweedfs-cosi-driver:v0.5.0"
   driverName: "seaweedfs.objectstorage.k8s.io"
   bucketClassName: "seaweedfs"
   # Optional parameters to pass to the default BucketClass (e.g., diskType for tiered storage)
@@ -2520,4 +2532,32 @@ networkPolicy:
   #           ports:
   #             - protocol: TCP
   #               port: 5432
+  #
+  # Rules only ever add access. To restrict a component to the sources you
+  # list, set allowReleasePods: false on it: its policy then drops the rule
+  # admitting every pod of the release and keeps only the global and its own
+  # extraIngress (none at all denies all ingress). Re-admit any peers it still
+  # needs - workers, for example, dial admin's gRPC port (and legacyPort +
+  # 10000 while legacyPort is set):
+  #
+  #   components:
+  #     admin:
+  #       allowReleasePods: false
+  #       extraIngress:
+  #         - from:
+  #             - podSelector:
+  #                 matchLabels:
+  #                   app.kubernetes.io/name: oauth2-proxy
+  #           ports:
+  #             - protocol: TCP
+  #               port: 12535
+  #         - from:
+  #             - podSelector:
+  #                 matchLabels:
+  #                   app.kubernetes.io/component: worker
+  #           ports:
+  #             - protocol: TCP
+  #               port: 22535
+  #             - protocol: TCP
+  #               port: 33646
   components: {}

@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path"
 	"strconv"
 	"strings"
 
 	"github.com/apache/iceberg-go"
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -76,17 +76,22 @@ func tableLocationFromMetadataLocation(metadataLocation string) string {
 	return trimmed
 }
 
-// tableLocation is where the table GetTable answered for keeps its files: the
-// directory of its metadata, else the one assigned when it was created
-// without a location, else its name path.
-func tableLocation(getResp s3tables.GetTableResponse, bucketName string, namespace []string, tableName string) string {
-	if location := tableLocationFromMetadataLocation(getResp.MetadataLocation); location != "" {
-		return location
+// legacyTableUUID stands in for the UUID of a table whose record carries
+// neither one nor metadata. It is derived from the table's location, so every
+// load and commit sees the same table until a commit stores it.
+func legacyTableUUID(location string) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceURL, []byte(location))
+}
+
+// legacyTableSchema is the schema a record without metadata declares, kept by
+// CreateTable before it built metadata from it; nil when it declares none or
+// one that does not parse.
+func legacyTableSchema(getResp s3tables.GetTableResponse) *iceberg.Schema {
+	schema, err := getResp.Metadata.IcebergSchema()
+	if err != nil {
+		return nil
 	}
-	if location := strings.TrimSuffix(getResp.WarehouseLocation, "/"); location != "" {
-		return location
-	}
-	return fmt.Sprintf("s3://%s/%s", bucketName, path.Join(flattenNamespacePath(namespace), tableName))
+	return schema
 }
 
 // accessDelegationHeader is how a client asks the catalog to hand back storage
@@ -311,8 +316,14 @@ func classifyManagerError(err error) (int, string, string) {
 }
 
 func writeManagerError(w http.ResponseWriter, err error) {
+	reqErr := managerRequestError(err)
+	writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+}
+
+// managerRequestError is the answer classifyManagerError gives err.
+func managerRequestError(err error) *icebergRequestError {
 	status, typ, msg := classifyManagerError(err)
-	writeError(w, status, typ, msg)
+	return &icebergRequestError{status, typ, msg}
 }
 
 // A storage-layer error the catalog answers with a 4xx (access denied, not

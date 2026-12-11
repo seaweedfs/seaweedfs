@@ -158,6 +158,9 @@ func (s3a *S3ApiServer) bucketVisibleToIdentity(r *http.Request, bucket, owner s
 	if !s3a.iam.isEnabled() {
 		return true
 	}
+	if !identity.allowsPermissionBoundary(r, s3_constants.ACTION_LIST, bucket, "") {
+		return false
+	}
 	if isBucketOwnedByIdentity(owner, identity) {
 		return true
 	}
@@ -1400,7 +1403,7 @@ func (s3a *S3ApiServer) GetBucketLocationHandler(w http.ResponseWriter, r *http.
 		return
 	}
 
-	writeSuccessResponseXML(w, r, CreateBucketConfiguration{})
+	writeSuccessResponseXML(w, r, LocationConstraint{})
 }
 
 // GetBucketRequestPaymentHandler Get bucket request payment

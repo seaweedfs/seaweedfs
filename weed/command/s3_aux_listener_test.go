@@ -43,7 +43,7 @@ func TestAuxListenerBindFailureIsNonFatal(t *testing.T) {
 	}
 	s3a := &s3api.S3ApiServer{}
 
-	if s := s3opt.startIcebergServer(s3a, false); s != nil {
+	if s := s3opt.startIcebergServer(s3a, false, nil); s != nil {
 		s.Close()
 		t.Error("startIcebergServer on an occupied port should return nil")
 	}

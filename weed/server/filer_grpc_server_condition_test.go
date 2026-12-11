@@ -294,6 +294,17 @@ func TestStoredEntryETag(t *testing.T) {
 	if got := storedEntryETag(remoteOnly); got != "remote-etag" {
 		t.Errorf("remote etag: got %q", got)
 	}
+	remoteCut := &filer.Entry{
+		Attr:   filer.Attr{FileSize: 10},
+		Remote: &filer_pb.RemoteEntry{RemoteETag: `"remote-etag"`, RemoteSize: 10},
+	}
+	remoteCut.Extended = map[string][]byte{filer_pb.ExtRemoteCutKey: []byte(`"remote-etag":0:10`)}
+	if !filer_pb.IsRemoteCut(remoteCut.Extended, remoteCut.Remote) {
+		t.Fatal("test entry does not carry the cut mark")
+	}
+	if got := storedEntryETag(remoteCut); got == "remote-etag" {
+		t.Errorf("cut and grown back: got the remote etag %q", got)
+	}
 	remoteStale := &filer.Entry{
 		Attr:   filer.Attr{FileSize: 10, Md5: []byte{0xab}},
 		Remote: &filer_pb.RemoteEntry{RemoteETag: `"remote-etag"`, RemoteSize: 99},
@@ -301,11 +312,11 @@ func TestStoredEntryETag(t *testing.T) {
 	if got := storedEntryETag(remoteStale); got != "ab" {
 		t.Errorf("stale remote size falls to md5: got %q", got)
 	}
-	if got := storedEntryETag(&filer.Entry{}); got != "d41d8cd98f00b204e9800998ecf8427e" {
+	if got := storedEntryETag(&filer.Entry{}); got != util.Md5String(nil) {
 		t.Errorf("empty entry: got %q", got)
 	}
 	inline := &filer.Entry{Attr: filer.Attr{FileSize: 5}, Content: []byte("hello")}
-	if got := storedEntryETag(inline); got != "5d41402abc4b2a76b9719d911017c592" {
+	if got := storedEntryETag(inline); got != util.Md5String([]byte("hello")) {
 		t.Errorf("inline content: got %q", got)
 	}
 	if got := storedEntryETag(&filer.Entry{Attr: filer.Attr{FileSize: 4096}}); got != "" {
@@ -317,11 +328,12 @@ func TestStoredEntryETag(t *testing.T) {
 // ETag the gateway answers for it (the MD5 of nothing) must hold.
 func TestETagMatchOnEntryWithoutChunks(t *testing.T) {
 	empty := &filer.Entry{FullPath: "/buckets/b/empty"}
-	match := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{`"d41d8cd98f00b204e9800998ecf8427e"`}})
+	emptyETag := `"` + util.Md5String(nil) + `"`
+	match := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: []string{emptyETag}})
 	if !writeConditionSatisfied(match, empty) {
 		t.Error("If-Match with the MD5 of nothing must hold for an empty file")
 	}
-	noneMatch := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_NOT_MATCH, Etags: []string{`"d41d8cd98f00b204e9800998ecf8427e"`}})
+	noneMatch := one(&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_NOT_MATCH, Etags: []string{emptyETag}})
 	if writeConditionSatisfied(noneMatch, empty) {
 		t.Error("If-None-Match with the MD5 of nothing must fail for an empty file")
 	}

@@ -680,6 +680,11 @@ type CreateBucketConfiguration struct {
 	LocationConstraint string `xml:"LocationConstraint"`
 }
 
+type LocationConstraint struct {
+	XMLName xml.Name `xml:"http://s3.amazonaws.com/doc/2006-03-01/ LocationConstraint"`
+	Value   string   `xml:",chardata"`
+}
+
 type CreateBucketResponse struct {
 	CreateBucketReturn CreateBucketResult `xml:"CreateBucketReturn"`
 }
@@ -1144,6 +1149,8 @@ type ListEntry struct {
 	Size         int64          `xml:"Size"`
 	Owner        *CanonicalUser `xml:"Owner,omitempty"`
 	StorageClass StorageClass   `xml:"StorageClass"`
+	// UserMetadata is filled by ListObjectsV2 with metadata=true.
+	UserMetadata *ListUserMetadata `xml:"UserMetadata,omitempty"`
 }
 
 func (t *ListEntry) MarshalXML(e *xml.Encoder, start xml.StartElement) error {

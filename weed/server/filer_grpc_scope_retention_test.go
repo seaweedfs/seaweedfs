@@ -59,7 +59,7 @@ func TestScopeRetainsData(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := scopeRetainsData(tc.stored, tc.requested, nil)
+			err := scopeRetainsData(tc.stored, tc.requested, false, nil, nil)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("scopeRetainsData err=%v, wantErr=%v", err, tc.wantErr)
 			}

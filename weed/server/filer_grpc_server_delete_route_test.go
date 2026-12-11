@@ -104,10 +104,16 @@ func TestDeleteEntryMissAsksOwnerOnlyOnSeparateStore(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		sharesStore bool
+		scope       *scope // nil: an unscoped caller
 		forwards    int32
 	}{
-		{"shared store", true, 0},
-		{"separate store", false, 1},
+		{"shared store", true, nil, 0},
+		{"separate store", false, nil, 1},
+		// A scoped caller's token goes along, and the owner checks it again.
+		{"separate store scoped", false, &scope{}, 1},
+		// The hop is a DeleteEntry call, which this token may not make: the
+		// delete it sent through StreamMutateEntry keeps the local answer.
+		{"separate store stream-only token", false, &scope{methods: []string{"StreamMutateEntry"}}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, _ := createRouteServer(t)
@@ -145,7 +151,11 @@ func TestDeleteEntryMissAsksOwnerOnlyOnSeparateStore(t *testing.T) {
 			}
 
 			name := peerOwnedName(t, fs)
-			resp, err := fs.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: "/test", Name: name})
+			ctx := context.Background()
+			if tc.scope != nil {
+				ctx = (&filerGrpcScope{}).withWriteAuthority(ctx, tc.scope)
+			}
+			resp, err := fs.DeleteEntry(ctx, &filer_pb.DeleteEntryRequest{Directory: "/test", Name: name})
 			if err != nil || resp.GetError() != "" {
 				t.Fatalf("delete of an absent entry: resp=%v err=%v", resp, err)
 			}
@@ -153,18 +163,6 @@ func TestDeleteEntryMissAsksOwnerOnlyOnSeparateStore(t *testing.T) {
 				t.Fatalf("owner received %d forwarded deletes, want %d", got, tc.forwards)
 			}
 		})
-	}
-}
-
-// A scoped delete is checked against this filer only, so it is never
-// forwarded: the owner would apply it without the scope's checks.
-func TestScopedDeleteEntryMissStaysLocal(t *testing.T) {
-	fs, _ := createRouteServer(t)
-	name := peerOwnedName(t, fs)
-	req := &filer_pb.DeleteEntryRequest{Directory: "/test", Name: name}
-	resp, err := fs.DeleteEntry(withScopeKeepOnly(context.Background()), req)
-	if err != nil || resp.GetError() != "" || req.IsMoved {
-		t.Fatalf("scoped delete of an absent entry: resp=%v err=%v forwarded=%v", resp, err, req.IsMoved)
 	}
 }
 

@@ -42,7 +42,7 @@ func TestFileHandleFullPathUsesSavedRenamePathAfterForget(t *testing.T) {
 	}
 	fh.RememberPath(oldPath)
 
-	wfs.inodeToPath.MovePath(oldPath, newPath)
+	wfs.inodeToPath.MovePath(oldPath, newPath, 0)
 	fh.RememberPath(newPath)
 	wfs.inodeToPath.Forget(inode, 1, nil, nil)
 

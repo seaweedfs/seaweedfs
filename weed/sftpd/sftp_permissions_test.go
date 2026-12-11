@@ -3,6 +3,7 @@ package sftpd
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path"
@@ -113,7 +114,7 @@ func TestNewFileWriterChecksTargetFile(t *testing.T) {
 	}
 
 	write := func(path string) error {
-		w, err := fs.newFileWriter(&sftp.Request{Filepath: path})
+		w, err := fs.newFileWriter(uploadRequest(path))
 		if writer, ok := w.(*SeaweedSftpFileWriter); ok {
 			_ = os.Remove(writer.tmpFile.Name())
 			_ = writer.tmpFile.Close()
@@ -199,7 +200,7 @@ func TestRequireParentDirEnforced(t *testing.T) {
 		t.Error("mkdir under an existing parent did not create the entry")
 	}
 
-	w, err := fs.newFileWriter(&sftp.Request{Filepath: "/d/f.txt"})
+	w, err := fs.newFileWriter(uploadRequest("/d/f.txt"))
 	if err != nil {
 		t.Fatalf("open upload under an existing parent: %v", err)
 	}
@@ -255,6 +256,64 @@ func TestMakeDirExistingPath(t *testing.T) {
 	}
 	if filer.entries["/home/alice/a.t"].IsDirectory {
 		t.Error("existing file was overwritten by a directory")
+	}
+}
+
+// A request naming a path that is not valid UTF-8 fails without touching the
+// entry under the "_"-substituted name.
+func TestInvalidUTF8NameRejected(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
+		"/":               {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
+		"/home":           {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
+		"/home/alice":     {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0755}},
+		"/home/alice/a.t": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
+		"/home/alice/b_":  {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: 0644}},
+	}}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
+	go func() { _ = grpcServer.Serve(lis) }()
+	t.Cleanup(grpcServer.Stop)
+
+	_, port, _ := net.SplitHostPort(lis.Addr().String())
+	fs := &SftpServer{
+		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		user: &user.User{
+			Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice",
+			Permissions: map[string][]string{
+				"/home/alice": {"*"},
+			},
+		},
+	}
+
+	rename := sftp.NewRequest("Rename", "/a.t")
+	rename.Target = "/a\xfe"
+	for name, call := range map[string]func() error{
+		"Mkdir":   func() error { return fs.Filecmd(sftp.NewRequest("Mkdir", "/d\xfe")) },
+		"Rename":  func() error { return fs.Filecmd(rename) },
+		"Setstat": func() error { return fs.Filecmd(sftp.NewRequest("Setstat", "/b\xfe")) },
+		"Put": func() error {
+			w, err := fs.Filewrite(sftp.NewRequest("Put", "/f\xfe"))
+			if err == nil {
+				err = w.(io.Closer).Close()
+			}
+			return err
+		},
+		"Stat": func() error {
+			_, err := fs.Filelist(sftp.NewRequest("Stat", "/b\xfe"))
+			return err
+		},
+	} {
+		if err := call(); !errors.Is(err, sftp.ErrSSHFxBadMessage) {
+			t.Errorf("%s: got %v, want %v", name, err, sftp.ErrSSHFxBadMessage)
+		}
+	}
+	if len(filer.entries) != 5 || filer.entries["/home/alice/a.t"] == nil {
+		t.Errorf("filer entries changed: %v", filer.entries)
 	}
 }
 
@@ -698,5 +757,110 @@ func TestRenameEntryRejectsConcurrentTarget(t *testing.T) {
 	}
 	if err := fs.renameEntry("/home/alice/free.txt", "/home/alice/taken.txt"); err == nil {
 		t.Error("expected rename to fail when the target appears concurrently and the user lacks delete access")
+	}
+}
+
+// A directory that still holds the target of a symlink it replaced is checked
+// as itself, and a dangling symlink is refused instead of panicking.
+func TestCheckFilePermissionFollowsOnlySymlinks(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	filer := &permissionTestFiler{entries: map[string]*filer_pb.Entry{
+		"/":             {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
+		"/data":         {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0755}},
+		"/data/secret":  {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 2000, FileMode: uint32(os.ModeDir | 0700)}},
+		"/data/dir":     {IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: uint32(os.ModeDir | 0771), SymlinkTarget: "/data/secret"}},
+		"/data/link":    {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "/data/secret"}},
+		"/data/dangles": {Attributes: &filer_pb.FuseAttributes{Uid: 1000, FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "/data/missing"}},
+	}}
+	grpcServer := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(grpcServer, filer)
+	go func() { _ = grpcServer.Serve(lis) }()
+	t.Cleanup(grpcServer.Stop)
+
+	_, port, _ := net.SplitHostPort(lis.Addr().String())
+	fs := &SftpServer{
+		filerAddr:      pb.ServerAddress("127.0.0.1:0." + port),
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		user:           &user.User{Username: "alice", Uid: 1000, Gid: 1000, HomeDir: "/home/alice"},
+	}
+
+	if err := fs.CheckFilePermission("/data/dir", PermList); err != nil {
+		t.Errorf("directory checked as its stale target: %v", err)
+	}
+	if err := fs.CheckFilePermission("/data/link", PermList); err == nil {
+		t.Error("symlink not checked as its target")
+	}
+	if err := fs.CheckFilePermission("/data/dangles", PermRead); err == nil {
+		t.Error("dangling symlink allowed")
+	}
+}
+
+// Reading a folder must fail, not look like an empty file: clients that don't
+// stat first would otherwise save an empty download.
+func TestReadFolderFails(t *testing.T) {
+	fs := newCopyTestServer(t, "", map[string]*filer_pb.Entry{
+		"/home/dir": {Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+	})
+	fs.user.Permissions = map[string][]string{"/": {"*"}}
+	if _, err := fs.readFile(sftp.NewRequest("Get", "/home/dir")); err == nil {
+		t.Fatal("reading a folder succeeded, want an error")
+	}
+}
+
+// A symlink stores no content, and the read does not follow it, so it would
+// download as an empty file too.
+func TestReadSymlinkFails(t *testing.T) {
+	fs := newCopyTestServer(t, "", map[string]*filer_pb.Entry{
+		"/home/link": {Name: "link", Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeSymlink | 0777), SymlinkTarget: "/home/file"}},
+		"/home/file": {Name: "file", Content: []byte("data"), Attributes: &filer_pb.FuseAttributes{FileSize: 4}},
+	})
+	fs.user.Permissions = map[string][]string{"/": {"*"}}
+	if _, err := fs.readFile(sftp.NewRequest("Get", "/home/link")); !errors.Is(err, sftp.ErrSSHFxOpUnsupported) {
+		t.Fatalf("reading a symlink: got %v, want OP_UNSUPPORTED", err)
+	}
+}
+
+// Clients such as rclone tell a refusal from a transient failure by the
+// status code, so every permission denial has to reach them as
+// PERMISSION_DENIED.
+func TestPermissionDenialsAnswerPermissionDenied(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		perms string
+		op    func(*sftp.Client) error
+	}{
+		{"remove", PermRead, func(c *sftp.Client) error { return c.Remove("/b/rw.txt") }},
+		{"mkdir", PermRead, func(c *sftp.Client) error { return c.Mkdir("/b/dir") }},
+		{"rename", PermRead, func(c *sftp.Client) error { return c.Rename("/b/rw.txt", "/b/moved.txt") }},
+		{"chmod", PermRead, func(c *sftp.Client) error { return c.Chmod("/b/rw.txt", 0o600) }},
+		{"create", PermRead, func(c *sftp.Client) error {
+			_, err := c.OpenFile("/b/new.txt", os.O_WRONLY|os.O_CREATE)
+			return err
+		}},
+		{"open for read", PermWrite, func(c *sftp.Client) error {
+			_, err := c.Open("/b/rw.txt")
+			return err
+		}},
+		{"read on a read-write handle", PermWrite, func(c *sftp.Client) error {
+			f, err := c.OpenFile("/b/rw.txt", os.O_RDWR)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			_, err = f.ReadAt(make([]byte, 2), 0)
+			return err
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rw := newRWTest(t, c.perms)
+			// The client reports PERMISSION_DENIED as os.ErrPermission and
+			// any other status as a *sftp.StatusError.
+			if err := c.op(rw.client); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("got %#v, want PERMISSION_DENIED", err)
+			}
+		})
 	}
 }

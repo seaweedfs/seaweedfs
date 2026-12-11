@@ -15,6 +15,7 @@ pub mod segments;
 pub mod table;
 #[cfg(test)]
 mod testing;
+pub mod text_search;
 #[cfg(test)]
 mod verify;
 

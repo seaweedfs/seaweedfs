@@ -26,6 +26,9 @@
 {{-     if and $https (gt (int $https) 0) }}
 {{-       $ports = append $ports $https }}
 {{-     end }}
+{{-     with (include "seaweedfs.mqBroker" (list $ "allInOne") | fromJson).port }}
+{{-       $ports = append $ports (int .) }}
+{{-     end }}
 {{-   end }}
 {{-   if .Values.allInOne.sftp.enabled }}
 {{-     $ports = append $ports (.Values.allInOne.sftp.port | default .Values.sftp.port) }}
@@ -62,6 +65,9 @@
 {{-     if and .Values.filer.s3.httpsPort (gt (int .Values.filer.s3.httpsPort) 0) }}
 {{-       $ports = append $ports .Values.filer.s3.httpsPort }}
 {{-     end }}
+{{-     with (include "seaweedfs.mqBroker" (list $ "filer") | fromJson).port }}
+{{-       $ports = append $ports (int .) }}
+{{-     end }}
 {{-   end }}
 {{-   $targets = append $targets (dict "component" "filer" "ports" $ports) }}
 {{- end }}
@@ -75,6 +81,9 @@
 {{-   end }}
 {{-   if .Values.s3.lancePort }}
 {{-     $ports = append $ports .Values.s3.lancePort }}
+{{-   end }}
+{{-   with (include "seaweedfs.mqBroker" (list $ "s3") | fromJson).port }}
+{{-     $ports = append $ports (int .) }}
 {{-   end }}
 {{-   if .Values.s3.metricsPort }}
 {{-     $ports = append $ports .Values.s3.metricsPort }}
@@ -204,17 +213,18 @@ spec:
 {{- end }}
   ingress:
 {{- $extraIngress := concat ($np.extraIngress | default list) ($override.extraIngress | default list) }}
-{{- if and (not $target.ports) (not $extraIngress) }}
+{{- $releasePorts := ternary (list) $target.ports (eq $override.allowReleasePods false) }}
+{{- if and (not $releasePorts) (not $extraIngress) }}
     []
 {{- end }}
-{{- if $target.ports }}
+{{- if $releasePorts }}
     - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: {{ include "seaweedfs.name" $ | quote }}
               app.kubernetes.io/instance: {{ $.Release.Name | quote }}
       ports:
-{{- range $port := $target.ports }}
+{{- range $port := $releasePorts }}
         - protocol: TCP
           port: {{ $port }}
 {{- end }}

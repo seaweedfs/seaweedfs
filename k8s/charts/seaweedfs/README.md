@@ -267,6 +267,18 @@ filer:
     enabled: true
 ```
 
+### Message queue broker
+
+An S3 gateway can run a message queue broker beside it, on gRPC port 17777 by default. `s3.mqBroker`, `filer.s3.mqBroker` and `allInOne.s3.mqBroker` choose it:
+
+- `auto` (the default) runs it only with `global.seaweedfs.enableSecurity`, where the chart gives it mutual TLS through `[grpc.msg_broker]` in security.toml.
+- `true` runs it either way. Without `enableSecurity` it then accepts any client that can reach the port.
+- `false` never runs it.
+
+`s3.mqBrokerPort`, `filer.s3.mqBrokerPort` and `allInOne.s3.mqBrokerPort` set the port, and 0 also turns the broker off. The `allInOne.s3` values inherit the `s3` ones when null. The container port and NetworkPolicy entry appear only when the broker runs.
+
+Brokers register with the master under the pod IP, and clients and other brokers find them there and dial that address, so the port is deliberately left off the Services; a LoadBalancer or NodePort Service would only publish it outside the cluster. With `networkPolicy.enabled` the chart admits the port from the release's own pods; publishers and subscribers elsewhere need an `extraIngress` rule for it.
+
 ### Enabling Authentication to S3
 
 To enable authentication for S3, you have two options:
@@ -373,9 +385,16 @@ filer:
   apply without a restart. Other files in the Secret, such as an audit log config, still
   need one, and so do changes to the values the chart generates its own Secret from, such
   as `s3.credentials`.
-- Every reload also re-creates the KMS providers configured in the identities file. The
-  `local` provider keeps its keys in memory, so a reload replaces them, as a restart does;
-  use another provider for objects that must stay readable.
+- Every reload also re-creates the KMS providers configured in the identities file, and
+  drops the ones it no longer lists. A file whose identities don't parse changes neither.
+  A provider that fails to load keeps its previous instance, unless it's the one S3 uses,
+  which fails the KMS reload. S3 uses `default_provider`, or the first provider by name
+  when it isn't set, so set it when you list more than one, as adding a provider whose
+  name sorts first would switch S3 to it. The `local` provider reads its `keys` list
+  again, so objects encrypted under those keys stay readable. The keys it generates in
+  memory are lost on a reload, as on a restart, so list every key that protects objects
+  you need to keep, and give the alias `aws/s3` to the one that should serve requests
+  naming no key.
 - The pod shares its process namespace (see [Sharing the process namespace](#sharing-the-process-namespace)),
   so the sidecar can see SeaweedFS. It uses the component's image and container security
   context, because it must run as the same user as SeaweedFS to signal it. If it can't
@@ -702,6 +721,53 @@ global:
 The chart does not enable `runAsNonRoot` by default because its default `hostPath` storage may be owned by root. To enforce the Kubernetes `restricted` Pod Security Standard, use storage that is writable by a non-root user and configure `runAsNonRoot` or use the OpenShift overrides below.
 
 Security contexts configured for a component also apply to the chart-managed helper containers for that component. User-provided init containers and sidecars must define their own container security context and writable mounts.
+
+### Run as a non-root user with PVC storage
+
+The standard SeaweedFS image creates a `seaweed` user and group with UID/GID `1000`. Configure the pod security context so kubelet gives that user access to the mounted volumes. kubelet applies `fsGroup` to claims and `emptyDir`, but not to `hostPath`, which the master, volume and filer data and logs use by default, so move those off `hostPath` as well:
+
+```yaml
+master:
+  data:
+    type: "persistentVolumeClaim"
+    size: "1Gi"
+  logs:
+    type: "emptyDir"
+  podSecurityContext:
+    enabled: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    fsGroup: 1000
+
+volume:
+  dataDirs:
+    - name: data1
+      type: "persistentVolumeClaim"
+      size: "100Gi"
+      maxVolumes: 0
+  podSecurityContext:
+    enabled: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    fsGroup: 1000
+
+filer:
+  data:
+    type: "persistentVolumeClaim"
+    size: "25Gi"
+  logs:
+    type: "emptyDir"
+  podSecurityContext:
+    enabled: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    runAsNonRoot: true
+    fsGroup: 1000
+```
+
+Apply the same `podSecurityContext` to every other enabled workload, such as `s3`, `admin`, `worker`, or `sftp`, and set `s3.logs` and `sftp.logs` to `emptyDir`; for an all-in-one deployment, use the `allInOne` values key. If you use a custom image with a different UID/GID, replace `1000` with the values for that image. Storage classes that do not support `fsGroup` may need permissions adjusted on the storage backend. A release that already runs on `hostPath` cannot switch its claims in place; see [Master data](#master-data-hostpath-vs-a-claim).
 
 ## OpenShift Support
 

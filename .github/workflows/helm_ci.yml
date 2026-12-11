@@ -37,7 +37,7 @@ jobs:
         with:
           version: v3.18.4
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
 
@@ -1957,6 +1957,33 @@ jobs:
                             "appear together")
           else:
               print("volume-resize-hook policy tracks its Job rather than rendering always")
+
+          # allowReleasePods: false drops only that component's release-pod rule;
+          # true must render exactly what leaving it unset does.
+          def release_rule(policy):
+              return [r for r in policy["spec"].get("ingress") or []
+                      if any("podSelector" in f and "namespaceSelector" not in f
+                             and f["podSelector"].get("matchLabels", {}).get("app.kubernetes.io/instance") == "test"
+                             for f in r.get("from") or [])]
+
+          base = policies(render(on))
+          if policies(render(dict(on, **{"networkPolicy.components.admin.allowReleasePods": "true"}))) != base:
+              failed.append("admin.allowReleasePods=true changes the rendered policies")
+          extra = {"networkPolicy.components.admin.allowReleasePods": "false",
+                   "networkPolicy.components.admin.extraIngress[0].ports[0].port": "12535"}
+          closed = policies(render(dict(on, **extra)))
+          if release_rule(closed["admin"]):
+              failed.append("admin.allowReleasePods=false: release-pod rule still rendered")
+          if closed["admin"]["spec"].get("ingress") != [{"ports": [{"port": 12535}]}]:
+              failed.append(f"admin.allowReleasePods=false: extraIngress not kept: {closed['admin']['spec'].get('ingress')}")
+          for comp, pol in closed.items():
+              if comp != "admin" and pol != base[comp]:
+                  failed.append(f"admin.allowReleasePods=false changed the {comp} policy")
+          shut = policies(render(dict(on, **{"networkPolicy.components.admin.allowReleasePods": "false"})))
+          if shut["admin"]["spec"].get("ingress") != [] or "Ingress" not in shut["admin"]["spec"]["policyTypes"]:
+              failed.append(f"admin.allowReleasePods=false without extraIngress must deny all: {shut['admin']['spec']}")
+          if not failed:
+              print("allowReleasePods=false drops only that component's release-pod rule")
 
           # A components key that names nothing reads as "these rules are applied"
           # and silently does not apply them.

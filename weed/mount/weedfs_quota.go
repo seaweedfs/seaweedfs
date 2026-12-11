@@ -133,10 +133,12 @@ func (wfs *WFS) checkQuotaOnce() {
 		glog.V(4).Infof("read quota usage: %+v", resp)
 
 		// Update the stats cache with latest filer data
+		wfs.stats.Lock()
 		wfs.stats.UsedSize = resp.UsedSize
 		wfs.stats.TotalSize = resp.TotalSize
 		wfs.stats.LogicalUsedSize = resp.LogicalUsedSize
 		wfs.stats.LogicalTotalSize = resp.LogicalTotalSize
+		wfs.stats.Unlock()
 
 		// Reset uncommitted counter since we now have fresh data from filer
 		wfs.ResetUncommittedBytes()

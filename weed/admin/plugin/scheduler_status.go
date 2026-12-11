@@ -51,6 +51,7 @@ type SchedulerJobTypeStatus struct {
 	DetectionInFlight        bool       `json:"detection_in_flight"`
 	NextDetectionAt          *time.Time `json:"next_detection_at,omitempty"`
 	DetectionIntervalMinutes int32      `json:"detection_interval_minutes,omitempty"`
+	DetectionIntervalSeconds int32      `json:"detection_interval_seconds,omitempty"`
 	LastDetectedAt           *time.Time `json:"last_detected_at,omitempty"`
 	LastDetectedCount        int        `json:"last_detected_count,omitempty"`
 	LastDetectionError       string     `json:"last_detection_error,omitempty"`
@@ -411,6 +412,7 @@ func (r *Plugin) GetLaneSchedulerStatus(lane SchedulerLane) SchedulerStatus {
 			DetectionInFlight:        state.DetectionInFlight,
 			NextDetectionAt:          state.NextDetectionAt,
 			DetectionIntervalMinutes: state.DetectionIntervalMinutes,
+			DetectionIntervalSeconds: state.DetectionIntervalSeconds,
 		}
 		r.populateSchedulerCooldown(&jobStatus)
 		if !info.lastDetectedAt.IsZero() {
@@ -501,6 +503,7 @@ func (r *Plugin) GetSchedulerStatus() SchedulerStatus {
 			DetectionInFlight:        state.DetectionInFlight,
 			NextDetectionAt:          state.NextDetectionAt,
 			DetectionIntervalMinutes: state.DetectionIntervalMinutes,
+			DetectionIntervalSeconds: state.DetectionIntervalSeconds,
 		}
 		r.populateSchedulerCooldown(&jobStatus)
 		if !info.lastDetectedAt.IsZero() {

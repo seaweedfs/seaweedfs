@@ -20,11 +20,16 @@ const (
 	BrokerErrorTopicAlreadyExists   int32 = 36
 	BrokerErrorInvalidPartitions    int32 = 37
 	BrokerErrorInvalidConfig        int32 = 40
+	BrokerErrorStorageError         int32 = 56
+	// Kafka's code 1, which here is BrokerErrorUnknownServerError
+	BrokerErrorOffsetOutOfRange int32 = 104
 
 	// Publisher/connection errors
 	BrokerErrorPublisherNotFound        int32 = 100
 	BrokerErrorConnectionFailed         int32 = 101
 	BrokerErrorFollowerConnectionFailed int32 = 102
+	// the partition's leader/follower pair broke; publishers look it up again and resend
+	BrokerErrorGenerationEnded int32 = 103
 )
 
 // BrokerErrorInfo contains metadata about a broker error
@@ -43,7 +48,7 @@ var BrokerErrors = map[int32]BrokerErrorInfo{
 	},
 	BrokerErrorUnknownServerError: {
 		Code: BrokerErrorUnknownServerError, Name: "UNKNOWN_SERVER_ERROR",
-		Description: "Unknown server error", KafkaCode: 1,
+		Description: "Unknown server error", KafkaCode: -1,
 	},
 	BrokerErrorTopicNotFound: {
 		Code: BrokerErrorTopicNotFound, Name: "TOPIC_NOT_FOUND",
@@ -93,13 +98,25 @@ var BrokerErrors = map[int32]BrokerErrorInfo{
 		Code: BrokerErrorInvalidConfig, Name: "INVALID_CONFIG",
 		Description: "Invalid configuration", KafkaCode: 40,
 	},
+	BrokerErrorStorageError: {
+		Code: BrokerErrorStorageError, Name: "KAFKA_STORAGE_ERROR",
+		Description: "Stored messages could not be read", KafkaCode: 56,
+	},
+	BrokerErrorOffsetOutOfRange: {
+		Code: BrokerErrorOffsetOutOfRange, Name: "OFFSET_OUT_OF_RANGE",
+		Description: "Offset is below the earliest retained offset", KafkaCode: 1,
+	},
 	BrokerErrorPublisherNotFound: {
 		Code: BrokerErrorPublisherNotFound, Name: "PUBLISHER_NOT_FOUND",
-		Description: "Publisher not found", KafkaCode: 1, // UNKNOWN_SERVER_ERROR
+		Description: "Publisher not found", KafkaCode: -1, // UNKNOWN_SERVER_ERROR
 	},
 	BrokerErrorConnectionFailed: {
 		Code: BrokerErrorConnectionFailed, Name: "CONNECTION_FAILED",
 		Description: "Connection failed", KafkaCode: 13, // NETWORK_EXCEPTION
+	},
+	BrokerErrorGenerationEnded: {
+		Code: BrokerErrorGenerationEnded, Name: "GENERATION_ENDED",
+		Description: "Partition generation ended; look up its new leader", KafkaCode: 6,
 	},
 	BrokerErrorFollowerConnectionFailed: {
 		Code: BrokerErrorFollowerConnectionFailed, Name: "FOLLOWER_CONNECTION_FAILED",
@@ -113,7 +130,7 @@ func GetBrokerErrorInfo(code int32) BrokerErrorInfo {
 		return info
 	}
 	return BrokerErrorInfo{
-		Code: code, Name: "UNKNOWN", Description: "Unknown broker error code", KafkaCode: 1,
+		Code: code, Name: "UNKNOWN", Description: "Unknown broker error code", KafkaCode: -1,
 	}
 }
 

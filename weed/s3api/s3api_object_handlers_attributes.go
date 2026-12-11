@@ -169,7 +169,7 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 			if versionsErr == nil && versionsEntry != nil {
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
-					s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+					s3err.WriteErrorResponse(w, r, classifyCopySourceError(nil, err))
 					return
 				}
 			} else if errors.Is(versionsErr, filer_pb.ErrNotFound) {
@@ -184,7 +184,7 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 			} else {
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
-					s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+					s3err.WriteErrorResponse(w, r, classifyCopySourceError(nil, err))
 					return
 				}
 			}
@@ -244,11 +244,7 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 	// Evaluate conditional headers against the resolved entry (after version resolution)
 	// This ensures conditions are checked against the correct version, not always the latest
 	if s3a.hasConditionalHeaders(r) {
-		headers, errCode := parseConditionalHeaders(r)
-		if errCode != s3err.ErrNone {
-			s3err.WriteErrorResponse(w, r, errCode)
-			return
-		}
+		headers := parseConditionalHeadersForReads(r)
 		result := s3a.validateConditionalHeadersForReads(r, headers, entry, bucket, object)
 		if result.ErrorCode != s3err.ErrNone {
 			glog.V(3).Infof("GetObjectAttributesHandler: Conditional header check failed for %s/%s with error %v", bucket, object, result.ErrorCode)

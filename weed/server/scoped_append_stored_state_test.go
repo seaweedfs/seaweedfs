@@ -81,7 +81,7 @@ func TestScopeRetainsDataRefusesMalformedStoredRangesWithoutRequestedChunks(t *t
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			stored := &filer_pb.Entry{Chunks: tc.chunks}
-			if err := scopeRetainsData(stored, &filer_pb.Entry{}, nil); err == nil {
+			if err := scopeRetainsData(stored, &filer_pb.Entry{}, true, nil, nil); err == nil {
 				t.Fatalf("retention check accepted malformed stored range: %v", tc.chunks)
 			}
 		})
@@ -161,13 +161,6 @@ func TestScopedAppendRefusesUnsafeStoredStatesUnderPathLock(t *testing.T) {
 			},
 		},
 		{
-			name: "stored manifest",
-			mutate: func(entry *filer.Entry) {
-				entry.Chunks = []*filer_pb.FileChunk{{FileId: "5,0c00000072", Offset: 0, Size: 10, IsChunkManifest: true}}
-				entry.FileSize = 10
-			},
-		},
-		{
 			name: "negative stored offset",
 			mutate: func(entry *filer.Entry) {
 				entry.Chunks = []*filer_pb.FileChunk{scopedAppendStateChunk("5,0c00000073", -1, 1)}
@@ -231,13 +224,6 @@ func TestScopedAppendRefusesUnsafeStoredStatesAtAdmission(t *testing.T) {
 			name: "sparse tail",
 			mutate: func(entry *filer.Entry) {
 				entry.FileSize = 100
-			},
-		},
-		{
-			name: "stored manifest",
-			mutate: func(entry *filer.Entry) {
-				entry.Chunks = []*filer_pb.FileChunk{{FileId: "5,0c00000086", Offset: 0, Size: 10, IsChunkManifest: true}}
-				entry.FileSize = 10
 			},
 		},
 		{
@@ -457,5 +443,22 @@ func TestScopedAppendRechecksSharedHardLinkCountUnderPathLock(t *testing.T) {
 	}
 	if !proto.Equal(normalizedScopedAppendEntry(got.ToProtoEntry()), normalizedScopedAppendEntry(expected)) {
 		t.Fatalf("stored hard-link entry changed after refusal: got=%v want=%v", got.ToProtoEntry(), expected)
+	}
+}
+
+// An append keeps every stored chunk and drops no manifest, so it does not
+// read the stored manifests: one that cannot be read does not refuse it.
+func TestScopedAppendDoesNotReadStoredManifests(t *testing.T) {
+	entry := newFileEntry(appendLockTestPath, 1)
+	manifest := &filer_pb.FileChunk{FileId: "5,0c00000072", Offset: 0, Size: 10, IsChunkManifest: true}
+	entry.Chunks = []*filer_pb.FileChunk{manifest}
+	entry.FileSize = 10
+	err, got, _ := runScopedAppendState(t, entry, []*filer_pb.FileChunk{scopedAppendStateChunk("5,0c00000070", 0, 10)}, nil)
+	if err != nil {
+		t.Fatalf("scoped append error = %v, want admitted without reading the manifest", err)
+	}
+	chunks := got.GetChunks()
+	if len(chunks) != 2 || !scopeSameChunk(chunks[0], manifest) || chunks[1].GetFileIdString() != "5,0c00000070" || chunks[1].GetOffset() != 10 {
+		t.Fatalf("stored chunks = %v, want the manifest then the appended chunk at offset 10", chunks)
 	}
 }

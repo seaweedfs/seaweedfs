@@ -27,6 +27,11 @@ const watermarkBatchSize = 10000
 
 var watermarkKey = []byte("idx_entry_watermark")
 
+// counters as of a close, tagged with the .idx size and mtime they describe
+var metricSnapshotKey = []byte("idx_metric_snapshot")
+
+const metricSnapshotSize = 8 * 8
+
 type LevelDbNeedleMap struct {
 	baseNeedleMapper
 	dbFileName    string
@@ -38,21 +43,23 @@ type LevelDbNeedleMap struct {
 	accessFlag  int64
 	ldbTimeout  int64
 	recordCount uint64
+	version     needle.Version
+	metricStale bool
 }
 
 func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Options, ldbTimeout int64, version needle.Version) (m *LevelDbNeedleMap, err error) {
-	m = &LevelDbNeedleMap{dbFileName: dbFileName}
+	m = &LevelDbNeedleMap{dbFileName: dbFileName, version: version}
 	m.indexFile = indexFile
 	if !isLevelDbFresh(dbFileName, indexFile) {
 		glog.V(1).Infof("Start to Generate %s from %s", dbFileName, indexFile.Name())
 		generateLevelDbFile(dbFileName, indexFile)
 		glog.V(1).Infof("Finished Generating %s from %s", dbFileName, indexFile.Name())
 	}
-	if stat, err := indexFile.Stat(); err != nil {
+	idxStat, err := indexFile.Stat()
+	if err != nil {
 		glog.Fatalf("stat file %s: %v", indexFile.Name(), err)
-	} else {
-		m.indexFileOffset = stat.Size()
 	}
+	m.indexFileOffset = idxStat.Size()
 	glog.V(1).Infof("Opening %s...", dbFileName)
 
 	if m.ldbTimeout == 0 {
@@ -73,9 +80,12 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 			return
 		}
 	}
-	mm, indexLoadError := newNeedleMapMetricFromIndexFile(indexFile, version)
-	if indexLoadError != nil {
-		return nil, indexLoadError
+	mm, ok := takeMetricSnapshot(m.db, idxStat)
+	if !ok {
+		var indexLoadError error
+		if mm, indexLoadError = newNeedleMapMetricFromIndexFile(indexFile, version); indexLoadError != nil {
+			return nil, indexLoadError
+		}
 	}
 	m.mapMetric = *mm
 	m.ldbTimeout = ldbTimeout
@@ -174,11 +184,12 @@ func (m *LevelDbNeedleMap) Put(key NeedleId, offset Offset, size Size) error {
 	if oldNeedle, ok := m.getFromDb(key); ok {
 		oldSize = oldNeedle.Size
 	}
-	m.logPut(key, oldSize, size)
 	// write to index file first
 	if err := m.appendToIndexFile(key, offset, size); err != nil {
 		return fmt.Errorf("cannot write to indexfile %s: %v", m.indexFile.Name(), err)
 	}
+	m.logPut(key, oldSize, size)
+	m.MaybeSetMaxNeedleEnd(offset, size, m.version)
 	m.recordCount++
 	if m.recordCount%watermarkBatchSize != 0 {
 		watermark = 0
@@ -194,7 +205,72 @@ func (m *LevelDbNeedleMap) truncateIndex(offset int64) error {
 		return err
 	}
 	m.recordCount = uint64(offset / NeedleMapEntrySize)
+	m.metricStale = true
 	return nil
+}
+
+// caller must keep writes out so the counters match the .idx it stats
+func (m *LevelDbNeedleMap) saveMetricSnapshot() {
+	if m.metricStale || m.db == nil || m.indexFile == nil {
+		return
+	}
+	if err := m.indexFile.Sync(); err != nil {
+		glog.Warningf("sync %s before saving counters: %v", m.indexFile.Name(), err)
+		return
+	}
+	stat, err := m.indexFile.Stat()
+	if err != nil {
+		glog.Warningf("stat %s before saving counters: %v", m.indexFile.Name(), err)
+		return
+	}
+	// a failed append can leave part of a row the counters never saw
+	if stat.Size() != m.indexFileOffset {
+		return
+	}
+	buf := make([]byte, metricSnapshotSize)
+	for i, v := range []uint64{
+		uint64(stat.Size()),
+		uint64(stat.ModTime().UnixNano()),
+		uint64(m.FileCount()),
+		uint64(m.DeletedCount()),
+		m.ContentSize(),
+		m.DeletedSize(),
+		uint64(m.MaxFileKey()),
+		uint64(m.MaxNeedleEnd()),
+	} {
+		util.Uint64toBytes(buf[i*8:], v)
+	}
+	if err := m.db.Put(metricSnapshotKey, buf, nil); err != nil {
+		glog.Warningf("save counters for %s: %v", m.dbFileName, err)
+	}
+}
+
+// consumed on open so a crash later in the session leaves nothing to trust
+func takeMetricSnapshot(db *leveldb.DB, idxStat os.FileInfo) (*mapMetric, bool) {
+	data, err := db.Get(metricSnapshotKey, nil)
+	if err != nil {
+		return nil, false
+	}
+	if err = db.Delete(metricSnapshotKey, nil); err != nil {
+		glog.Warningf("drop saved counters: %v", err)
+		return nil, false
+	}
+	if len(data) != metricSnapshotSize {
+		return nil, false
+	}
+	field := func(i int) uint64 { return util.BytesToUint64(data[i*8 : i*8+8]) }
+	if int64(field(0)) != idxStat.Size() || int64(field(1)) != idxStat.ModTime().UnixNano() {
+		glog.V(1).Infof("saved counters do not match %s (size %d, mtime %v); recounting", idxStat.Name(), idxStat.Size(), idxStat.ModTime())
+		return nil, false
+	}
+	return &mapMetric{
+		FileCounter:         uint32(field(2)),
+		DeletionCounter:     uint32(field(3)),
+		FileByteCounter:     field(4),
+		DeletionByteCounter: field(5),
+		MaximumFileKey:      field(6),
+		MaximumNeedleEnd:    int64(field(7)),
+	}, true
 }
 
 func getWatermark(db *leveldb.DB) uint64 {
@@ -248,12 +324,11 @@ func (m *LevelDbNeedleMap) Delete(key NeedleId, offset Offset) error {
 	if !found || oldNeedle.Size.IsDeleted() {
 		return nil
 	}
-	m.logDelete(oldNeedle.Size)
-
 	// write to index file first
 	if err := m.appendToIndexFile(key, offset, TombstoneFileSize); err != nil {
 		return err
 	}
+	m.logDelete(oldNeedle.Size)
 	m.recordCount++
 	if m.recordCount%watermarkBatchSize != 0 {
 		watermark = 0
@@ -264,6 +339,9 @@ func (m *LevelDbNeedleMap) Delete(key NeedleId, offset Offset) error {
 }
 
 func (m *LevelDbNeedleMap) Close() {
+	m.ldbAccessLock.Lock()
+	m.saveMetricSnapshot()
+	m.ldbAccessLock.Unlock()
 	if m.indexFile != nil {
 		indexFileName := m.indexFile.Name()
 		if err := m.indexFile.Sync(); err != nil {
@@ -355,6 +433,7 @@ func (m *LevelDbNeedleMap) DoOffsetLoading(v *Volume, indexFile *os.File, startF
 	if v != nil {
 		version = v.Version()
 	}
+	m.version = version
 	dbFileName := v.FileName(".cpldb")
 	db, dbErr := leveldb.OpenFile(dbFileName, nil)
 	defer func() {
@@ -376,6 +455,7 @@ func (m *LevelDbNeedleMap) DoOffsetLoading(v *Volume, indexFile *os.File, startF
 	}
 
 	err = idx.WalkIndexFile(indexFile, startFrom, func(key NeedleId, offset Offset, size Size) (e error) {
+		m.mapMetric.MaybeSetMaxFileKey(key)
 		m.mapMetric.MaybeSetMaxNeedleEnd(offset, size, version)
 		bytes := make([]byte, NeedleIdSize)
 		NeedleIdToBytes(bytes[0:NeedleIdSize], key)
@@ -470,6 +550,8 @@ func unloadLdb(m *LevelDbNeedleMap) (err error) {
 	defer m.ldbAccessLock.Unlock()
 	if m.db != nil {
 		glog.V(1).Infof("reached max idle count, unload leveldb, %s", m.dbFileName)
+		// a write reloads the db, so a close finding it unloaded relies on this
+		m.saveMetricSnapshot()
 		m.db.Close()
 		m.db = nil
 	}

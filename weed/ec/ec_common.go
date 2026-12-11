@@ -358,7 +358,7 @@ func CountShards(ecShardInfos []*master_pb.VolumeEcShardInformationMessage) (cou
 }
 
 func CountFreeShardSlots(dn *master_pb.DataNodeInfo, diskType types.DiskType) (count int) {
-	if dn.DiskInfos == nil {
+	if dn.DiskInfos == nil || dn.GetMaintenance() {
 		return 0
 	}
 	diskInfo := dn.DiskInfos[string(diskType)]
@@ -1174,7 +1174,7 @@ func toBalancerTopology(ecNodes []*EcNode, collections []string, diskType types.
 	for _, en := range ecNodes {
 		rackKey := string(en.DC) + ":" + string(en.Rack)
 		node := topo.AddNode(en.Info.Id, string(en.DC), rackKey, en.FreeEcSlot)
-		if noReceiveTargets[en.Info.Id] {
+		if noReceiveTargets[en.Info.Id] || en.Info.GetMaintenance() {
 			node.SetNoReceive()
 		}
 		// Group by physical machine (host) so shards spread across machines, not just
@@ -1463,10 +1463,100 @@ func (ecb *ecBalancer) applyShardMoveRPC(src, dst *EcNode, collection string, vi
 // separates generations living on different disks; same-disk mixing is prevented
 // upstream by the pre-encode artifact wipe and the cross-run read guard.
 func CountExistingEcShardsForVolume(topologyInfo *master_pb.TopologyInfo, volumeID uint32, collection string) int {
-	if topologyInfo == nil {
-		return 0
+	key := EcVolumeKey{VolumeId: volumeID, Collection: collection}
+	return CountExistingEcShardsForVolumes(topologyInfo, map[EcVolumeKey]struct{}{key: {}})[key]
+}
+
+// EcVolumeKey names an EC volume by id and collection.
+type EcVolumeKey struct {
+	VolumeId   uint32
+	Collection string
+}
+
+// CountExistingEcShardsForVolumes is CountExistingEcShardsForVolume for many
+// volumes in one topology walk.
+func CountExistingEcShardsForVolumes(topologyInfo *master_pb.TopologyInfo, volumes map[EcVolumeKey]struct{}) map[EcVolumeKey]int {
+	counts := make(map[EcVolumeKey]int, len(volumes))
+	for key, generations := range ecShardGenerations(topologyInfo, volumes) {
+		for _, gen := range generations {
+			if c := gen.bits.Count(); c > counts[key] {
+				counts[key] = c
+			}
+		}
 	}
-	perGeneration := make(map[int64]erasure_coding.ShardBits)
+	return counts
+}
+
+// ErasureCodedVolumes lists the volumes whose largest EC generation holds every
+// shard, the state in which the erasure_coding detection takes over their plain
+// replicas and removes them once read-only and covered by the .ecx. A replica
+// repair must leave covered ones alone (see NeedlesMissingFromEc): a volume
+// server does not load a .dat beside a valid EC volume, so a copy made there
+// vanishes on the next restart. A partial shard set, such as a failed encode's
+// leftovers, does not make the volume encoded, nor does a writable plain
+// replica: a failed encode rolls its sources back to writable, they may take
+// writes the shards lack, and the detection keeps them.
+func ErasureCodedVolumes(topologyInfo *master_pb.TopologyInfo) map[EcVolumeKey]bool {
+	volumes := make(map[EcVolumeKey]struct{})
+	writable := make(map[EcVolumeKey]bool)
+	for _, dc := range topologyInfo.GetDataCenterInfos() {
+		for _, rack := range dc.GetRackInfos() {
+			for _, dn := range rack.GetDataNodeInfos() {
+				for _, disk := range dn.GetDiskInfos() {
+					for _, shards := range disk.GetEcShardInfos() {
+						volumes[EcVolumeKey{VolumeId: shards.Id, Collection: shards.Collection}] = struct{}{}
+					}
+					for _, v := range disk.GetVolumeInfos() {
+						if !v.ReadOnly {
+							writable[EcVolumeKey{VolumeId: v.Id, Collection: v.Collection}] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	encoded := make(map[EcVolumeKey]bool)
+	for key, count := range CountExistingEcShardsForVolumes(topologyInfo, volumes) {
+		if count >= erasure_coding.TotalShardsCount && !writable[key] {
+			encoded[key] = true
+		}
+	}
+	return encoded
+}
+
+// LargestEcGenerationHolders returns the addresses of the nodes holding shards
+// of the generation CountExistingEcShardsForVolume counts, or nil when no
+// generation is strictly largest and so none can be named the EC volume.
+func LargestEcGenerationHolders(topologyInfo *master_pb.TopologyInfo, volumeID uint32, collection string) []pb.ServerAddress {
+	key := EcVolumeKey{VolumeId: volumeID, Collection: collection}
+	var largest *ecShardGeneration
+	tied := false
+	for _, gen := range ecShardGenerations(topologyInfo, map[EcVolumeKey]struct{}{key: {}})[key] {
+		switch {
+		case largest == nil || gen.bits.Count() > largest.bits.Count():
+			largest, tied = gen, false
+		case gen.bits.Count() == largest.bits.Count():
+			tied = true
+		}
+	}
+	if largest == nil || tied {
+		return nil
+	}
+	return largest.holders
+}
+
+type ecShardGeneration struct {
+	bits    erasure_coding.ShardBits
+	holders []pb.ServerAddress
+}
+
+// ecShardGenerations groups the shards of the given volumes in the topology
+// by encode generation, recording each generation's shard bits and holders.
+func ecShardGenerations(topologyInfo *master_pb.TopologyInfo, volumes map[EcVolumeKey]struct{}) map[EcVolumeKey]map[int64]*ecShardGeneration {
+	if topologyInfo == nil || len(volumes) == 0 {
+		return nil
+	}
+	found := make(map[EcVolumeKey]map[int64]*ecShardGeneration)
 	for _, dc := range topologyInfo.DataCenterInfos {
 		for _, rack := range dc.RackInfos {
 			for _, node := range rack.DataNodeInfos {
@@ -1478,22 +1568,31 @@ func CountExistingEcShardsForVolume(topologyInfo *master_pb.TopologyInfo, volume
 						if ecShardInfo == nil {
 							continue
 						}
-						if ecShardInfo.Id != volumeID || ecShardInfo.Collection != collection {
+						key := EcVolumeKey{VolumeId: ecShardInfo.Id, Collection: ecShardInfo.Collection}
+						if _, want := volumes[key]; !want {
 							continue
 						}
-						perGeneration[ecShardInfo.EncodeTsNs] |= erasure_coding.ShardBits(ecShardInfo.EcIndexBits)
+						perGeneration := found[key]
+						if perGeneration == nil {
+							perGeneration = make(map[int64]*ecShardGeneration)
+							found[key] = perGeneration
+						}
+						gen := perGeneration[ecShardInfo.EncodeTsNs]
+						if gen == nil {
+							gen = &ecShardGeneration{}
+							perGeneration[ecShardInfo.EncodeTsNs] = gen
+						}
+						bits := erasure_coding.ShardBits(ecShardInfo.EcIndexBits)
+						gen.bits |= bits
+						if holder := pb.NewServerAddressFromDataNode(node); bits.Count() > 0 && !slices.Contains(gen.holders, holder) {
+							gen.holders = append(gen.holders, holder)
+						}
 					}
 				}
 			}
 		}
 	}
-	best := 0
-	for _, bits := range perGeneration {
-		if c := bits.Count(); c > best {
-			best = c
-		}
-	}
-	return best
+	return found
 }
 
 // ParseVolumeIdsFlag parses a comma-separated -volumeIds flag value, dropping

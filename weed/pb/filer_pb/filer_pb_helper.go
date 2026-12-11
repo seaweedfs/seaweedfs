@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/viant/ptrie"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -21,7 +22,109 @@ import (
 const cutoffTimeNewEmptyDir = 3
 
 func (entry *Entry) IsInRemoteOnly() bool {
-	return len(entry.GetChunks()) == 0 && entry.RemoteEntry != nil && entry.RemoteEntry.RemoteSize > 0
+	return len(entry.GetChunks()) == 0 && entry.RemoteEntry != nil && entry.RemoteEntry.RemoteSize > 0 &&
+		!IsRemoteCut(entry.Extended, entry.RemoteEntry)
+}
+
+// IsInlineFile reports whether all of the file's data is its content: a size
+// past the content reads as zeros, as no chunk or remote object follows it.
+func (entry *Entry) IsInlineFile() bool {
+	return len(entry.GetContent()) > 0 && len(entry.GetChunks()) == 0 && !entry.IsInRemoteOnly()
+}
+
+// ExtRemoteCutKey names the remote stamp a truncate to zero cut: while the
+// entry still carries that stamp, its content is local and empty or zeros,
+// not the remote object.
+const ExtRemoteCutKey = "Seaweed-X-Remote-Cut"
+
+func remoteStampId(remote *RemoteEntry) []byte {
+	return fmt.Appendf(nil, "%s:%d:%d", remote.RemoteETag, remote.RemoteMtime, remote.RemoteSize)
+}
+
+func IsRemoteCut(extended map[string][]byte, remote *RemoteEntry) bool {
+	cut, found := extended[ExtRemoteCutKey]
+	return found && remote != nil && string(cut) == string(remoteStampId(remote))
+}
+
+// MarkRemoteCut records that the entry's local copy was cut, so a later
+// grow back to the remote size is not read as a dropped local copy.
+func (entry *Entry) MarkRemoteCut() {
+	if entry.RemoteEntry == nil || entry.RemoteEntry.RemoteSize == 0 {
+		return
+	}
+	if entry.Extended == nil {
+		entry.Extended = make(map[string][]byte)
+	}
+	entry.Extended[ExtRemoteCutKey] = remoteStampId(entry.RemoteEntry)
+}
+
+// SSEType reports which S3 server-side encryption the stored bytes use,
+// from the object metadata or any chunk, or SSEType_NONE for plain data.
+// Only the S3 gateway holds the keys, so other readers must not serve the
+// bytes of an encrypted entry. An algorithm header without its key is a
+// leftover and means plain data. Any type other than SSE-S3 wins, since
+// only SSE-S3 has a reader outside S3 (a mount's -sseS3Read).
+func (entry *Entry) SSEType() SSEType {
+	metadata := entry.GetExtended()
+	algorithm := string(metadata[s3_constants.AmzServerSideEncryption])
+	_, sseC := metadata[s3_constants.SeaweedFSSSEIV]
+	_, sseKMS := metadata[s3_constants.SeaweedFSSSEKMSKey]
+	_, sseS3 := metadata[s3_constants.SeaweedFSSSES3Key]
+	sse := SSEType_NONE
+	switch {
+	case sseC && metadata[s3_constants.AmzServerSideEncryptionCustomerAlgorithm] != nil:
+		sse = SSEType_SSE_C
+	case sseKMS && algorithm == s3_constants.SSEAlgorithmKMS:
+		sse = SSEType_SSE_KMS
+	case sseS3 && algorithm == s3_constants.SSEAlgorithmAES256:
+		sse = SSEType_SSE_S3
+	}
+	for _, chunk := range entry.GetChunks() {
+		if t := chunk.GetSseType(); t != SSEType_NONE && (sse == SSEType_NONE || sse == SSEType_SSE_S3) {
+			sse = t
+		}
+	}
+	return sse
+}
+
+// ClearSSE drops the S3 encryption markers. Call it when the encrypted
+// payload is gone, such as a truncate to zero, so the plain data written
+// afterwards is not taken for ciphertext.
+func (entry *Entry) ClearSSE() {
+	for _, key := range []string{
+		s3_constants.SeaweedFSSSEIV,
+		s3_constants.AmzServerSideEncryptionCustomerAlgorithm,
+		s3_constants.AmzServerSideEncryptionCustomerKeyMD5,
+		s3_constants.SeaweedFSSSEKMSKey,
+		s3_constants.AmzServerSideEncryptionAwsKmsKeyId,
+		s3_constants.SeaweedFSSSES3Key,
+		s3_constants.AmzServerSideEncryption,
+	} {
+		delete(entry.Extended, key)
+	}
+}
+
+// S3ContentDigestKeys are the extended attributes in which the S3 gateway
+// stores digests of the object's bytes: the ETag it reports ahead of
+// Attributes.Md5, and an additional checksum (CRC32, SHA256, ...).
+var S3ContentDigestKeys = []string{
+	s3_constants.ExtETagKey,
+	s3_constants.ExtChecksumAlgorithm,
+	s3_constants.ExtChecksumValue,
+	s3_constants.ExtChecksumType,
+}
+
+// ClearContentDigest drops every stored digest of the entry's content: the
+// whole-content MD5 and the S3 ETag and checksum. Call it when the bytes
+// change. The S3 ETag is read before Attributes.Md5 (s3api objectETag), so
+// clearing only the MD5 left S3 reporting the old content's ETag.
+func (entry *Entry) ClearContentDigest() {
+	if entry.Attributes != nil {
+		entry.Attributes.Md5 = nil
+	}
+	for _, key := range S3ContentDigestKeys {
+		delete(entry.Extended, key)
+	}
 }
 
 func (entry *Entry) IsDirectoryKeyObject() bool {
@@ -46,7 +149,10 @@ func (entry *Entry) IsPrefixObject() bool {
 func (entry *Entry) MarkPrefixObject() {
 	entry.IsDirectory = true
 	if entry.Attributes != nil {
-		entry.Attributes.FileMode |= uint32(os.ModeDir) | 0111
+		// No type bit but the directory's: a copied symlink landing on a
+		// directory would otherwise make a mount show it as a regular file.
+		entry.Attributes.FileMode = entry.Attributes.FileMode&^uint32(os.ModeType) | uint32(os.ModeDir) | 0111
+		entry.Attributes.SymlinkTarget = ""
 	}
 	if entry.Extended == nil {
 		entry.Extended = make(map[string][]byte)
@@ -264,6 +370,9 @@ var (
 	ErrEntryAlreadyExists  = errors.New("entry already exists")
 	ErrReadOnly            = errors.New("read only")
 	ErrPreconditionFailed  = errors.New("precondition failed")
+	ErrTtlNotAllowed       = errors.New("ttl not allowed")
+	ErrLockNotHeld         = errors.New("lock not held")
+	ErrStoreNotShared      = errors.New("store not shared")
 )
 
 // FilerErrorToSentinel maps a proto FilerError code to its sentinel error.
@@ -284,6 +393,12 @@ func FilerErrorToSentinel(code FilerError) error {
 		return ErrReadOnly
 	case FilerError_PRECONDITION_FAILED:
 		return ErrPreconditionFailed
+	case FilerError_TTL_NOT_ALLOWED:
+		return ErrTtlNotAllowed
+	case FilerError_LOCK_NOT_HELD:
+		return ErrLockNotHeld
+	case FilerError_STORE_NOT_SHARED:
+		return ErrStoreNotShared
 	default:
 		return nil
 	}
@@ -331,6 +446,24 @@ func LegacyReadOnlyError(msg string) error {
 
 // codedError is a filer error message paired with the sentinel of the code
 // sent alongside it (nil for OK or an unknown code).
+// FilerErrorFromStatus returns err unwrapping to the sentinel of the FilerError
+// a filer named as the reason of a gRPC status, for RPCs whose responses carry
+// no error code, or err itself otherwise.
+func FilerErrorFromStatus(err error) error {
+	st, ok := util.ServerStatus(err)
+	if !ok {
+		return err
+	}
+	for _, d := range st.Details() {
+		if info, ok := d.(*errdetails.ErrorInfo); ok && info.GetDomain() == "seaweedfs" {
+			if sentinel := FilerErrorToSentinel(FilerError(FilerError_value[info.GetReason()])); sentinel != nil {
+				return &codedError{msg: st.Message(), sentinel: sentinel}
+			}
+		}
+	}
+	return err
+}
+
 type codedError struct {
 	msg      string
 	sentinel error

@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -28,6 +29,8 @@ type FileHandle struct {
 	// Nested handle lock order: wfs.fhLockTable[fh.fh] -> entryLock ->
 	// LockedEntry.RWMutex. Paths may use a subset, but must never acquire an
 	// earlier lock while holding a later one. Release in reverse order.
+	// Only CopyFileRange holds the fhLockTable locks of two handles at once; it
+	// takes them in ascending FileHandleId order.
 	entryLock       sync.RWMutex
 	entryChunkGroup *filer.ChunkGroup
 	inode           uint64
@@ -146,6 +149,9 @@ func (fh *FileHandle) RememberPath(fullPath util.FullPath) {
 		return
 	}
 	fh.savedDir, fh.savedName = fullPath.DirAndName()
+	if fh.wfs != nil {
+		fh.wfs.exportedHandles.RememberPath(fh.inode, fullPath)
+	}
 }
 
 func (fh *FileHandle) GetEntry() *LockedEntry {
@@ -173,6 +179,9 @@ func (fh *FileHandle) entrySnapshot(dir string) *filer.Entry {
 
 func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 	if entry != nil {
+		// Readers under different locks call GetFileIdString, which writes a
+		// missing id string, so the chunks get theirs before they are shared.
+		filer_pb.AfterEntryDeserialization(entry.Chunks)
 		fileSize := filer.FileSize(entry)
 		entry.Attributes.FileSize = fileSize
 		if fh.entryChunkGroup != nil {
@@ -230,6 +239,7 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 		inSent[contentChunkKey(c)] = true
 	}
 	merged = proto.Clone(merged).(*filer_pb.Entry)
+	filer_pb.AfterEntryDeserialization(merged.Chunks)
 	fh.wfs.readAuth.Track(fh.FullPath(), merged.Chunks)
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		chunks := merged.Chunks
@@ -477,6 +487,57 @@ func (fh *FileHandle) markSince(base *filer_pb.Entry) baseMark {
 // setAuthoritativeBase installs the base snapshot a local ack acknowledged.
 func (fh *FileHandle) setAuthoritativeBase(base *filer_pb.Entry) {
 	fh.baseEntry.Store(base)
+}
+
+// installCreated puts the handle in the state Create leaves it in: a deferred
+// create dirty with no filer base, an eager one clean on the entry the filer
+// acknowledged. The caller holds the handle's lock, or has not exposed the
+// handle yet.
+func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool) {
+	fh.dirtyMetadata = deferred
+	if deferred {
+		// A local placeholder, not an acknowledged filer base.
+		fh.baseEntry.Store(nil)
+		return
+	}
+	fh.setAuthoritativeBase(proto.Clone(entry).(*filer_pb.Entry))
+}
+
+// fileIdentity is the inode number, creation time and hard link mark of the
+// file the handle holds, as its entry records them.
+func (fh *FileHandle) fileIdentity() (inode uint64, crtime int64, hardLink bool) {
+	fh.entry.RLock()
+	defer fh.entry.RUnlock()
+	if e := fh.entry.Entry; e != nil {
+		if a := e.Attributes; a != nil {
+			inode, crtime = a.Inode, a.Crtime
+		}
+		hardLink = len(e.HardLinkId) > 0
+	}
+	return
+}
+
+// holdsAnotherFileThan reports whether the handle holds a file other than the
+// one the event is about.
+func (fh *FileHandle) holdsAnotherFileThan(inv meta_cache.EntryInvalidation) bool {
+	heldInode, _, heldHardLink := fh.fileIdentity()
+	return anotherFile(inv, heldInode, heldHardLink)
+}
+
+// holdsLaterFileThan reports whether the event is about an earlier file of
+// the name than the one the handle holds: another file, created before it.
+func (fh *FileHandle) holdsLaterFileThan(inv meta_cache.EntryInvalidation) bool {
+	heldInode, heldCrtime, heldHardLink := fh.fileIdentity()
+	return inv.Crtime != 0 && anotherFile(inv, heldInode, heldHardLink) && inv.Crtime < heldCrtime
+}
+
+// anotherFile reports whether the event is about another file than the one
+// numbered heldInode: both carry an inode number from their creators and the
+// numbers differ. Zero says nothing, and a hard link is known by its link
+// record instead.
+func anotherFile(inv meta_cache.EntryInvalidation, heldInode uint64, heldHardLink bool) bool {
+	eventInode := inv.FileInode()
+	return eventInode != 0 && !heldHardLink && heldInode != 0 && heldInode != eventInode
 }
 
 // unpublishedCreate reports a file this mount created whose deferred create

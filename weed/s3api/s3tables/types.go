@@ -173,6 +173,7 @@ type DeleteNamespaceRequest struct {
 // Table types
 
 type IcebergSchemaField struct {
+	ID       int    `json:"id,omitempty"`
 	Name     string `json:"name"`
 	Type     string `json:"type"`
 	Required bool   `json:"required,omitempty"`
@@ -260,6 +261,12 @@ type GetTableResponse struct {
 	Metadata         *TableMetadata `json:"metadata,omitempty"`
 	// WarehouseLocation is set on tables created without a location.
 	WarehouseLocation string `json:"warehouseLocation,omitempty"`
+}
+
+type GetTableMetadataLocationResponse struct {
+	VersionToken      string `json:"versionToken"`
+	MetadataLocation  string `json:"metadataLocation,omitempty"`
+	WarehouseLocation string `json:"warehouseLocation"`
 }
 
 type ListTablesRequest struct {
@@ -596,6 +603,19 @@ type UntagResourceRequest struct {
 	TagKeys     []string `json:"tagKeys"`
 }
 
+// Row ingestion types
+
+type PutRowsResponse struct {
+	AcceptedRows int64 `json:"acceptedRows"`
+}
+
+type GetChannelResponse struct {
+	State                           string `json:"state"`
+	ApproximateNumberOfBufferedRows int64  `json:"approximateNumberOfBufferedRows"`
+	ErrorCode                       string `json:"errorCode,omitempty"`
+	ErrorMessage                    string `json:"errorMessage,omitempty"`
+}
+
 // Error types
 
 type S3TablesError struct {
@@ -671,4 +691,14 @@ const (
 	ErrCodeInternalError          = "InternalError"
 	ErrCodeNoSuchPolicy           = "NoSuchPolicy"
 	ErrCodeConflict               = "Conflict"
+)
+
+// Error codes the PutRows and GetChannel models declare.
+const (
+	ErrCodeBadRequestException          = "BadRequestException"
+	ErrCodeAccessDeniedException        = "AccessDeniedException"
+	ErrCodeNotFoundException            = "NotFoundException"
+	ErrCodeTooManyRequestsException     = "TooManyRequestsException"
+	ErrCodeInternalServerErrorException = "InternalServerErrorException"
+	ErrCodeServiceUnavailableException  = "ServiceUnavailableException"
 )

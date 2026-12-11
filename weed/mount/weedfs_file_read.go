@@ -3,9 +3,11 @@ package mount
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
+	"github.com/seaweedfs/seaweedfs/weed/mount/page_writer"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -52,7 +54,9 @@ func (wfs *WFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buff []byte) (fuse
 
 	offset := int64(in.Offset)
 	totalRead, err := readDataByFileHandleWithContext(ctx, buff, fh, offset)
-	if err != nil && err != errNativeSSERead && err != errSSES3Permission && ctx.Err() == nil {
+	// A failed read of buffered dirty data is not retried after a refresh: the
+	// filer entry has no say over bytes that are only in the swap file.
+	if err != nil && err != errNativeSSERead && err != errSSES3Permission && !errors.Is(err, page_writer.ErrDirtyDataUnreadable) && ctx.Err() == nil {
 		// The chunk views a read resolves can name data a concurrent overwrite
 		// already replaced: the filer queues replaced file ids for deletion at
 		// commit while this handle only learns the new list when the metadata
@@ -112,7 +116,12 @@ func readDataByFileHandle(buff []byte, fhIn *FileHandle, offset int64) (int64, e
 
 	n, tsNs, err := fhIn.readFromChunks(buff, offset)
 	if err == nil || err == io.EOF {
-		maxStop := fhIn.readFromDirtyPages(buff, offset, tsNs)
+		maxStop, dirtyErr := fhIn.readFromDirtyPages(buff, offset, tsNs)
+		if dirtyErr != nil {
+			// Buffered bytes of this range cannot be read back: the read
+			// must fail rather than return the stored chunks or zeros.
+			return 0, dirtyErr
+		}
 		n = max(maxStop-offset, n)
 	}
 	if err == io.EOF {
@@ -129,7 +138,12 @@ func readDataByFileHandleWithContext(ctx context.Context, buff []byte, fhIn *Fil
 
 	n, tsNs, err := fhIn.readFromChunksWithContext(ctx, buff, offset)
 	if err == nil || err == io.EOF {
-		maxStop := fhIn.readFromDirtyPages(buff, offset, tsNs)
+		maxStop, dirtyErr := fhIn.readFromDirtyPages(buff, offset, tsNs)
+		if dirtyErr != nil {
+			// Buffered bytes of this range cannot be read back: the read
+			// must fail rather than return the stored chunks or zeros.
+			return 0, dirtyErr
+		}
 		n = max(maxStop-offset, n)
 	}
 	if err == io.EOF {

@@ -61,3 +61,49 @@ func TestReplicaPlacementHasReplication(t *testing.T) {
 		})
 	}
 }
+
+func TestNewReplicaPlacementFromString(t *testing.T) {
+	testCases := []struct {
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{input: "", want: "000"},
+		{input: "1", want: "001"},
+		{input: "01", want: "001"},
+		{input: "010", want: "010"},
+		{input: "200", want: "200"},
+		{input: "255", want: "255"},
+		{input: "256", wantErr: true},
+		{input: "x", wantErr: true},
+		{input: "00a", wantErr: true},
+		{input: "00:", wantErr: true},
+		{input: "0-1", wantErr: true},
+		{input: " 01", wantErr: true},
+		{input: "0011", wantErr: true},
+		{input: "1000", wantErr: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.input, func(t *testing.T) {
+			rp, err := NewReplicaPlacementFromString(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("NewReplicaPlacementFromString(%q) = %q, want an error", tc.input, rp.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NewReplicaPlacementFromString(%q): %v", tc.input, err)
+			}
+			if got := rp.String(); got != tc.want {
+				t.Errorf("NewReplicaPlacementFromString(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			// The superblock stores the placement as one byte; it must read back unchanged.
+			back, _ := NewReplicaPlacementFromByte(rp.Byte())
+			if !back.Equals(rp) {
+				t.Errorf("NewReplicaPlacementFromString(%q) = %q, but byte %d reads back as %q", tc.input, rp.String(), rp.Byte(), back.String())
+			}
+		})
+	}
+}

@@ -1,0 +1,188 @@
+syntax = "proto3";
+
+package mount_handover_pb;
+
+import "filer.proto";
+
+option go_package = "github.com/seaweedfs/seaweedfs/weed/pb/mount_handover_pb";
+option java_package = "seaweedfs.client";
+option java_outer_classname = "MountHandoverProto";
+
+// The in-memory state a new `weed mount` process needs to take over a live
+// FUSE connection from the old one (see weed/mount/handover_state.go).
+//
+// The stream is a small raw header (magic, format version) followed by
+// length-delimited HandoverFrame messages, one record each, so a table of
+// millions of inodes is neither encoded nor decoded as a whole. The last frame
+// is End, carrying the CRC-32 of all frames before it. Fields are only ever
+// added; a reader ignores fields and frame bodies it does not know, so a newer
+// build imports what an older one exported.
+
+message HandoverFrame {
+    oneof body {
+        Identity identity = 1;
+        Inode inode = 2;
+        NameFixup name_fixup = 3;
+        Forgotten forgotten = 4;
+        FileHandle file_handle = 5;
+        DirHandle dir_handle = 6;
+        LockSet lock_set = 7;
+        LockOwners fh_lock_owners = 8;
+        LockOwners lock_hint = 9;
+        RoutedKey routed_key = 10;
+        NfsRecord nfs_record = 11;
+        InodeTime atime = 12;
+        InodeTime dir_mtime = 13;
+        RemovedDir removed_dir = 14;
+        ContentError content_error = 15;
+        End end = 100;
+    }
+}
+
+message Identity {
+    string mount_root = 1;
+    bool writeback = 2;
+    bool nfs_export = 3;
+    // the id this mount stamps on its filer mutations
+    int32 signature = 4;
+    // the session id of its routed (-dlm) locks
+    uint64 posix_sid = 5;
+    // ts_ns of the last metadata event processed; the subscription resumes there
+    int64 meta_resume_ts_ns = 6;
+    // advisory locks are held on the filer (-dlm without writeback cache), not in
+    // the mount's own table; a successor must keep them where they are
+    bool routed_locks = 7;
+    // the owner its nfs export registrations are stored under (-nfsExport)
+    uint32 nfs_owner = 8;
+}
+
+message Inode {
+    uint64 inode = 1;
+    uint64 nlookup = 2;
+    string path = 3;          // empty: the last name was removed, the kernel still holds the inode
+    repeated string extra = 4; // other names of a hard link
+    bool is_dir = 5;
+    int32 subdirs = 6;
+}
+
+message NameFixup {
+    string path = 1;
+    uint64 inode = 2; // 0: the name maps to no inode
+}
+
+message Forgotten {
+    uint64 inode = 1;
+    string path = 2;
+}
+
+message OpenFh {
+    uint64 fh = 1;
+    bool append = 2;
+}
+
+message BaseMark {
+    int64 truncated_to = 1;
+    bool rewrote = 2;
+}
+
+message FileHandle {
+    uint64 fh = 1;
+    uint64 inode = 2;
+    int64 counter = 3;
+    repeated OpenFh opens = 4;
+    filer_pb.Entry entry = 5;
+    filer_pb.Entry base = 6;
+    int64 version_ts_ns = 7;
+    int32 version_signature = 8;
+    string saved_dir = 9;
+    string saved_name = 10;
+    bool is_deleted = 11;
+    uint64 delete_epoch = 12;
+    bool is_renamed = 13;
+    bool name_taken = 14;
+    bytes link_refresh = 15;
+    string content_type = 16;
+    BaseMark mark = 17;
+    // only an unlinked file's handle can still be dirty at export
+    bool dirty_metadata = 18;
+    bool dirty_content = 19;
+    bool pending_append = 20;
+    uint64 pending_append_offset = 21;
+}
+
+message StreamEntry {
+    string dir = 1;
+    filer_pb.Entry entry = 2;
+}
+
+message DirHandle {
+    uint64 fh = 1;
+    uint64 entry_stream_offset = 2;
+    bool is_finished = 3;
+    string last_listed_name = 4;
+    int64 snapshot_ts_ns = 5;
+    repeated StreamEntry entries = 6;
+}
+
+message Lock {
+    uint64 start = 1;
+    uint64 end = 2;
+    uint32 typ = 3;
+    uint64 owner = 4;
+    uint32 pid = 5;
+    bool is_flock = 6;
+}
+
+message LockSet {
+    uint64 inode = 1;
+    repeated Lock locks = 2;
+}
+
+// owners per open fh (fh_lock_owners) or per inode (lock_hint)
+message LockOwners {
+    uint64 key = 1;
+    repeated uint64 owners = 2;
+}
+
+message RoutedRange {
+    uint64 start = 1;
+    uint64 end = 2;
+    uint32 type = 3;
+    uint64 sid = 4;
+    uint64 owner = 5;
+    uint32 pid = 6;
+    bool is_flock = 7;
+    string principal = 8;
+}
+
+message RoutedKey {
+    string key = 1;
+    repeated RoutedRange ranges = 2;
+}
+
+message NfsRecord {
+    uint64 inode = 1;
+    string path = 2;
+    int64 opens = 3;
+    bool pending_removal = 4;
+    bool dirty = 5;
+}
+
+message InodeTime {
+    uint64 inode = 1;
+    int64 unix_nanos = 2;
+}
+
+message RemovedDir {
+    uint64 inode = 1;
+    filer_pb.Entry entry = 2;
+}
+
+message ContentError {
+    uint64 inode = 1;
+}
+
+message End {
+    uint32 crc32 = 1; // IEEE, over every frame before this one
+    uint64 frames = 2;
+}

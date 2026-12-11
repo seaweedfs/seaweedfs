@@ -115,7 +115,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	resp := &filer_pb.CacheRemoteObjectToLocalClusterResponse{LogTsNs: logTsNs, LogSignature: fs.filer.Signature}
 
 	// Early return if not a remote-only object or already cached
-	if entry.Remote == nil || entry.Remote.RemoteSize == 0 {
+	if entry.Remote == nil || entry.Remote.RemoteSize == 0 || filer_pb.IsRemoteCut(entry.Extended, entry.Remote) {
 		resp.Entry = entry.ToProtoEntry()
 		return resp, nil
 	}
@@ -326,8 +326,10 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	commitLock := fs.entryLockTable.AcquireLock("CacheRemoteObjectToLocalCluster", lockPath, util.ExclusiveLock)
 	defer fs.entryLockTable.ReleaseLock(lockPath, commitLock)
 
-	commitLogTsNs := time.Now().UnixNano()
 	current, err := fs.filer.FindEntry(ctx, lockPath)
+	// After the re-read, which can import the object from the remote and log
+	// that event itself.
+	commitLogTsNs := fs.filer.LogFenceTsNs()
 	if err != nil {
 		fs.filer.DeleteUncommittedChunks(ctx, chunks)
 		if err == filer_pb.ErrNotFound {

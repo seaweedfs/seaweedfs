@@ -1,99 +1,169 @@
 package sftpd
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 
+	"github.com/pkg/sftp"
+	"golang.org/x/sync/semaphore"
+
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	filer_pb "github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/sftpd/utils"
+	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
-type SeaweedFileReaderAt struct {
-	fs         *SftpServer
-	entry      *filer_pb.Entry
-	reader     io.ReadSeeker
-	mu         sync.Mutex
-	bufferSize int
-	cache      *utils.LruCache
-	fileSize   int64
+// downloads is what all downloads share, as in the FUSE mount: volume
+// lookups that can be invalidated, and one memory budget (the mount's
+// default -readerCacheSizeMB) for every open file's read buffers.
+type downloads struct {
+	filerClient *wdclient.FilerClient
+	budget      *filer.ReaderCacheBudget
+	hashing     sync.Map // username -> *semaphore.Weighted
 }
 
-func NewSeaweedFileReaderAt(fs *SftpServer, entry *filer_pb.Entry) *SeaweedFileReaderAt {
-	return &SeaweedFileReaderAt{
-		fs:         fs,
-		entry:      entry,
-		bufferSize: 5 * 1024 * 1024,       // 5MB
-		cache:      utils.NewLRUCache(10), // Max 10 chunks = ~50MB
-		fileSize:   int64(entry.Attributes.FileSize),
-	}
+func newDownloads(options *SFTPServiceOptions) *downloads {
+	fc := wdclient.NewFilerClient([]pb.ServerAddress{options.Filer}, options.GrpcDialOption, options.DataCenter, &wdclient.FilerClientOption{
+		FilerTokenSource: security.FilerAdminToken,
+	})
+	return &downloads{filerClient: fc, budget: filer.NewReaderCacheBudget(256 << 20)}
 }
 
-func (ra *SeaweedFileReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
-	ra.mu.Lock()
-	defer ra.mu.Unlock()
+// hashTurn waits until none of the user's other md5sum or sha1sum commands
+// is reading content. A hash reads the whole file on the server and sends
+// back only the digest, and a file grown with setstat stores nothing, so
+// without turns every channel a user opens could keep a CPU busy.
+func (dl *downloads) hashTurn(ctx context.Context, username string) (release func(), err error) {
+	v, _ := dl.hashing.LoadOrStore(username, semaphore.NewWeighted(1))
+	turn := v.(*semaphore.Weighted)
+	if err := turn.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	return func() { turn.Release(1) }, nil
+}
 
-	if off >= ra.fileSize {
+// errEncryptedContent refuses the content of an object S3 stored with
+// server-side encryption: only the S3 gateway holds the keys, so the filer
+// would hand out ciphertext. A mount refuses these reads too; its -sseS3Read
+// option borrows one set of S3 credentials, which SFTP's many accounts don't
+// have. SFTP also refuses writes that start from the stored bytes, and size
+// changes, since both would mix plain bytes into the ciphertext.
+var errEncryptedContent = fmt.Errorf("S3 server-side encrypted object: only S3 can access its content: %w", sftp.ErrSSHFxOpUnsupported)
+
+// newFileReaderAt reads FileSize bytes of the file, with zeros where no
+// chunk or inline content stores data.
+func (fs *SftpServer) newFileReaderAt(ctx context.Context, absPath string, entry *filer_pb.Entry) (io.ReaderAt, error) {
+	if entry.SSEType() != filer_pb.SSEType_NONE {
+		return nil, errEncryptedContent
+	}
+	if isDroppedLocalCopy(entry) {
+		var err error
+		if entry, err = fs.downloadRemoteEntry(ctx, absPath); err != nil {
+			return nil, err
+		}
+		// The filer returns the path's current entry, which S3 may have
+		// replaced with an encrypted object since the lookup.
+		if entry.SSEType() != filer_pb.SSEType_NONE {
+			return nil, errEncryptedContent
+		}
+	}
+	size := int64(entry.GetAttributes().GetFileSize())
+	if len(entry.GetChunks()) == 0 {
+		return inlineReaderAt{entry.Content, size}, nil
+	}
+	if fs.downloads == nil {
+		return nil, fmt.Errorf("read %s: downloads are not set up", absPath)
+	}
+	// Like a mount's file handle: 64 MiB sections keep each read's chunk
+	// lookup short however large the file is.
+	dl := fs.downloads
+	lookup := dl.filerClient.GetLookupFileIdFunction()
+	// Resolve manifests here, under the request context and recursively.
+	chunks, _, err := filer.ResolveChunkManifest(ctx, lookup, entry.GetChunks(), 0, math.MaxInt64, dl.filerClient, true)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", absPath, err)
+	}
+	group, err := filer.NewChunkGroup(lookup, (*chunk_cache.TieredChunkCache)(nil), chunks, 0, dl.filerClient, nil, dl.budget)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", absPath, err)
+	}
+	return chunkReaderAt{ctx, group, size}, nil
+}
+
+// isDroppedLocalCopy reports an entry whose content only its remote object
+// holds. A truncate drops the local chunks too but moves the size off the
+// object's, as filer.remote.sync tells them apart, and then reads as zeros.
+func isDroppedLocalCopy(entry *filer_pb.Entry) bool {
+	return !filer.HasData(entry) && entry.IsInRemoteOnly() && entry.GetAttributes().GetFileSize() == uint64(entry.RemoteEntry.RemoteSize)
+}
+
+// downloadRemoteEntry has the filer copy content only a remote store holds
+// into the cluster, as a mount's read does, and returns the cached entry.
+func (fs *SftpServer) downloadRemoteEntry(ctx context.Context, absPath string) (*filer_pb.Entry, error) {
+	dir, name := util.FullPath(absPath).DirAndName()
+	var entry *filer_pb.Entry
+	err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.CacheRemoteObjectToLocalCluster(ctx, &filer_pb.CacheRemoteObjectToLocalClusterRequest{Directory: dir, Name: name})
+		entry = resp.GetEntry()
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("download %s from its remote store: %w", absPath, err)
+	}
+	if entry == nil || entry.IsInRemoteOnly() {
+		return nil, fmt.Errorf("content of %s is not readable", absPath)
+	}
+	return entry, nil
+}
+
+type chunkReaderAt struct {
+	ctx   context.Context
+	group *filer.ChunkGroup
+	size  int64
+}
+
+func (r chunkReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("negative offset %d", off)
+	}
+	n, _, err := r.group.ReadDataAt(r.ctx, r.size, p, off)
+	if err == nil && n < len(p) {
+		if off+int64(n) < r.size {
+			return n, io.ErrUnexpectedEOF
+		}
+		err = io.EOF
+	}
+	return n, err
+}
+
+func (r chunkReaderAt) Close() error { return r.group.Close() }
+
+// inlineReaderAt reads inline content up to size, then zeros.
+type inlineReaderAt struct {
+	content []byte
+	size    int64
+}
+
+func (r inlineReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("negative offset %d", off)
+	}
+	if off >= r.size {
 		return 0, io.EOF
 	}
-
-	remaining := len(p)
-	readOffset := off
-	totalRead := 0
-
-	for remaining > 0 && readOffset < ra.fileSize {
-		bufferKey := (readOffset / int64(ra.bufferSize)) * int64(ra.bufferSize)
-		bufferOffset := int(readOffset - bufferKey)
-
-		buffer, ok := ra.cache.Get(bufferKey)
-		if !ok {
-			readSize := ra.bufferSize
-			if bufferKey+int64(readSize) > ra.fileSize {
-				readSize = int(ra.fileSize - bufferKey)
-			}
-
-			if ra.reader == nil {
-				r := filer.NewFileReader(ra.fs, ra.entry)
-				if rs, ok := r.(io.ReadSeeker); ok {
-					ra.reader = rs
-				} else {
-					return 0, fmt.Errorf("reader is not seekable")
-				}
-			}
-
-			if _, err := ra.reader.Seek(bufferKey, io.SeekStart); err != nil {
-				return 0, fmt.Errorf("seek error: %w", err)
-			}
-
-			buffer = make([]byte, readSize)
-			readBytes, err := io.ReadFull(ra.reader, buffer)
-			if err != nil && err != io.ErrUnexpectedEOF {
-				return 0, fmt.Errorf("read error: %w", err)
-			}
-			buffer = buffer[:readBytes]
-			ra.cache.Put(bufferKey, buffer)
-		}
-
-		toCopy := len(buffer) - bufferOffset
-		if toCopy > remaining {
-			toCopy = remaining
-		}
-		if toCopy <= 0 {
-			break
-		}
-
-		copy(p[totalRead:], buffer[bufferOffset:bufferOffset+toCopy])
-		totalRead += toCopy
-		readOffset += int64(toCopy)
-		remaining -= toCopy
+	n := int(min(int64(len(p)), r.size-off))
+	clear(p[:n])
+	if off < int64(len(r.content)) {
+		copy(p[:n], r.content[off:])
 	}
-
-	if totalRead == 0 {
-		return 0, io.EOF
+	if n < len(p) {
+		return n, io.EOF
 	}
-	if totalRead < len(p) {
-		return totalRead, io.EOF
-	}
-	return totalRead, nil
+	return n, nil
 }

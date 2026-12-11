@@ -53,6 +53,16 @@ type Entry struct {
 	CommitTsNs int64
 }
 
+// ClearContentDigest drops the stored digests of the entry's content (the
+// whole-content MD5 and the S3 ETag and checksum); see the filer_pb.Entry
+// method of the same name.
+func (entry *Entry) ClearContentDigest() {
+	entry.Md5 = nil
+	for _, key := range filer_pb.S3ContentDigestKeys {
+		delete(entry.Extended, key)
+	}
+}
+
 func (entry *Entry) Size() uint64 {
 	return maxUint64(maxUint64(TotalSize(entry.GetChunks()), entry.FileSize), uint64(len(entry.Content)))
 }
@@ -160,6 +170,13 @@ func maxUint64(x, y uint64) uint64 {
 	return y
 }
 
+// IsDirectoryKeyObject mirrors filer_pb.Entry.IsDirectoryKeyObject, so a
+// promoted file's data is kept.
+func (entry *Entry) IsDirectoryKeyObject() bool {
+	_, isPrefixObject := entry.Extended[s3_constants.SeaweedFSPrefixObject]
+	return entry.IsDirectory() && (entry.Mime != "" || len(entry.GetChunks()) > 0 || len(entry.Content) > 0 || entry.IsInRemoteOnly() || isPrefixObject)
+}
+
 func (entry *Entry) IsExpireS3Enabled() (exist bool) {
 	if entry.Extended != nil {
 		_, exist = entry.Extended[s3_constants.SeaweedFSExpiresS3]
@@ -227,6 +244,22 @@ func (entry *Entry) IsS3Versioning() (exist bool) {
 		_, exist = entry.Extended[s3_constants.ExtVersionIdKey]
 	}
 	return exist
+}
+
+// ExpiresAt is when listings start leaving entry out; ok is false for an
+// entry they never leave out: a directory, one with no TTL, and a version of
+// a versioned S3 object.
+func (entry *Entry) ExpiresAt() (expiresAt time.Time, ok bool) {
+	if entry.TtlSec <= 0 || entry.IsDirectory() {
+		return time.Time{}, false
+	}
+	if entry.IsExpireS3Enabled() {
+		if entry.IsS3Versioning() {
+			return time.Time{}, false
+		}
+		return entry.GetS3ExpireTime(), true
+	}
+	return entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second), true
 }
 
 func (entry *Entry) GetS3ExpireTime() (expireTime time.Time) {

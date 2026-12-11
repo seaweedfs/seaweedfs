@@ -355,6 +355,20 @@ func ringServesCursor(cursorTsNs int64, earliest time.Time, lastEvictedTsNs, new
 // state on a cluster that keeps writing, hence the quiet stop.
 var errHeldByPeerWatermark = fmt.Errorf("held by aggregated peer watermark: %w", log_buffer.StopReadingError)
 
+// aggMemoryHoldResumeTsNs is where a ring read held at heldAtTsNs resumes. The
+// ring reads gapResumeCursorOffset cursors inclusively (ts >= cursor), so a
+// rewind to the last delivered entry sends it again: on a cluster that keeps
+// writing, an aggregated subscriber holds on almost every event and so gets
+// almost every event twice. A cursor equal to a sealed window's last entry
+// skips that window, though, so resuming at the held entry loses it when its
+// window seals during the hold. Ring timestamps are unique and increasing:
+// resume one before the held entry, which re-sends a delivered entry only when
+// the two are adjacent, and never below deliveredUpToTsNs (the gap machinery's
+// intentional skips raise it to the cursor).
+func aggMemoryHoldResumeTsNs(deliveredUpToTsNs, heldAtTsNs int64) int64 {
+	return max(deliveredUpToTsNs, heldAtTsNs-1)
+}
+
 // resolveAggReadHoldTsNs bounds how far an aggregated subscriber may read: a
 // cursor that passes T before every source has provably made T visible loses
 // whatever arrives late. The hold is the peers' low-watermark (delivery for
@@ -656,6 +670,9 @@ func (p *gapPass) resolve(ctx context.Context, cursor *log_buffer.MessagePositio
 		}
 		return p.park(ctx, cursor, latch, p.dataChan, "no readable in-memory entries yet")
 	}
+	// Memory serves the cursor: a park for entries the ring lacked ends only
+	// here, and its clock left running gives up the next gap at once.
+	p.gapStall.resumed()
 	return gapProceed
 }
 
@@ -1095,9 +1112,9 @@ func (fs *FilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest,
 				if preMemDeliveryLowTsNs > diskAnchorTsNs {
 					diskAnchorTsNs = preMemDeliveryLowTsNs
 				}
-				// The cursor already advanced onto the held entry; rewind to
-				// the last delivered entry so nothing in between is skipped.
-				lastReadTime = log_buffer.NewMessagePosition(deliveredUpToTsNs, gapResumeCursorOffset)
+				// The cursor already advanced onto the held entry; resume just
+				// before it (see aggMemoryHoldResumeTsNs).
+				lastReadTime = log_buffer.NewMessagePosition(aggMemoryHoldResumeTsNs(deliveredUpToTsNs, heldAtTsNs), gapResumeCursorOffset)
 				readInMemoryLogErr = nil
 				if !waitHeld("memory", deliveryChan) {
 					return nil

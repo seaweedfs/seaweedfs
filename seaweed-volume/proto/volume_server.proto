@@ -148,6 +148,7 @@ message BatchDeleteRequest {
     repeated string file_ids = 1;
     bool skip_cookie_check = 2;
     bool fsync = 3;
+    bool skip_replica_check = 4; // the caller updates the other copies itself
 }
 
 message BatchDeleteResponse {
@@ -170,6 +171,7 @@ message VacuumVolumeCheckRequest {
 message VacuumVolumeCheckResponse {
     double garbage_ratio = 1;
     bool disk_space_low = 4; // the volume is read-only solely because its disk is low on space — a cause compaction itself reclaims
+    bool can_delete_mark = 5; // the volume is read-only through a readonlyCanDelete mark and nothing that refuses deletes — compaction only reclaims what the mark lets go
 }
 
 message VacuumVolumeCompactRequest {
@@ -294,6 +296,8 @@ message VolumeMarkReadonlyResponse {
 
 message VolumeMarkWritableRequest {
     uint32 volume_id = 1;
+    // lift only a read-only mark that takes deletes, keeping a stricter one
+    bool only_can_delete = 2;
 }
 message VolumeMarkWritableResponse {
 }
@@ -631,6 +635,8 @@ message VolumeInfo {
     bool read_only = 7;
     EcShardConfig ec_shard_config = 8; // EC shard configuration (optional, null = use default 10+4)
     bool read_only_can_delete = 9; // with read_only: writes are rejected but deletes still land
+    uint64 vacuumed_max_file_key = 12; // largest needle id the volume's vacuums could have erased; 0 = not known
+    uint32 vacuumed_compaction_revision = 13; // compaction revision the vacuum that wrote vacuumed_max_file_key produced; the record holds only while it equals the volume's
 }
 
 // EcShardConfig specifies erasure coding shard configuration

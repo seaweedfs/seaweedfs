@@ -74,7 +74,7 @@ func TestAmbiguousRouteRecoveryCreatesMissingParent(t *testing.T) {
 		addr := s3a.option.Filers[0]
 		f.put("/buckets/b/d", &filer_pb.Entry{Name: "o", Chunks: []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 55}}})
 		entryCreated := false
-		code := s3a.createAfterAmbiguousRoute("/buckets/b/d/o", "b", "d/o", addr, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, chunksAlive,
+		code := s3a.createAfterAmbiguousRoute("/buckets/b/d/o", "b", "d/o", addr, &filer_pb.Entry{Name: "o"}, uploaded, nil, &entryCreated, new(int64), chunksAlive,
 			func(*filer_pb.WriteCondition) s3err.ErrorCode {
 				t.Fatal("re-committed an entry the route already stored")
 				return s3err.ErrNone
@@ -118,8 +118,11 @@ func TestConfirmCreateLandedCreatesMissingParent(t *testing.T) {
 		f := newParentFailFiler()
 		f.mkdirFails = mkdirFails
 		s3a := parentRecoveryServer(t, f)
-		f.put("/buckets/b/d", &filer_pb.Entry{Name: "o", Chunks: []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 55}}})
-		landed, absent := s3a.confirmCreateLanded("/buckets/b/d/o", "b", "d/o", "d/o", &filer_pb.Entry{Name: "o"}, uploaded, nil)
+		f.put("/buckets/b/d", &filer_pb.Entry{Name: "o", Chunks: []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 55}}, CommitTsNs: 1234})
+		landed, absent, commitLogTsNs := s3a.confirmCreateLanded("/buckets/b/d/o", "b", "d/o", "d/o", &filer_pb.Entry{Name: "o"}, uploaded, nil)
+		if landed && commitLogTsNs != 1234 {
+			t.Fatalf("commit stamp %d, want the stored entry's 1234", commitLogTsNs)
+		}
 		if absent || landed == mkdirFails || f.isDir("/buckets/b", "d") == mkdirFails {
 			t.Fatalf("mkdirFails=%v: landed=%v absent=%v dir=%v", mkdirFails, landed, absent, f.isDir("/buckets/b", "d"))
 		}

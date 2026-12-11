@@ -379,7 +379,7 @@ func createTopicData(masterAddr, filerAddr, namespace, topicName string,
 	}
 
 	// Create publisher
-	publisher, err := pub_client.NewTopicPublisher(config)
+	publisher, err := pub_client.NewTopicPublisher(context.Background(), config)
 	if err != nil {
 		return fmt.Errorf("failed to create publisher: %v", err)
 	}
@@ -397,7 +397,7 @@ func createTopicData(masterAddr, filerAddr, namespace, topicName string,
 		}
 
 		// Publish structured record
-		err = publisher.PublishRecord([]byte(fmt.Sprintf("key-%d", i)), recordValue)
+		_, err = publisher.PublishRecord([]byte(fmt.Sprintf("key-%d", i)), recordValue)
 		if err != nil {
 			log.Printf("Error publishing message %d: %v", i+1, err)
 			continue

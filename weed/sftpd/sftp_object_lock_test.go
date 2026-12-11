@@ -25,6 +25,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type lockTestFiler struct {
@@ -35,14 +36,26 @@ type lockTestFiler struct {
 	renames []*filer_pb.AtomicRenameEntryRequest
 	updates int
 	volume  string
+	// remote holds what CacheRemoteObjectToLocalCluster stores for a path
+	remote map[string]*filer_pb.Entry
 
 	lastUpdate *filer_pb.UpdateEntryRequest
+	updateErr  error
+	// beforeUpdate runs under mu as an update arrives, before its
+	// condition is checked: another client's write landing in between.
+	beforeUpdate func()
+	// afterLookup runs under mu once a lookup of key has been answered.
+	afterLookup func(key string)
 }
 
 func (f *lockTestFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if entry, ok := f.entries[req.Directory+"/"+req.Name]; ok {
+	key := req.Directory + "/" + req.Name
+	if f.afterLookup != nil {
+		defer f.afterLookup(key)
+	}
+	if entry, ok := f.entries[key]; ok {
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
 	}
 	return nil, status.Error(codes.NotFound, "no entry is found")
@@ -228,6 +241,18 @@ func TestRenameRefusesProtectedSourceAndTarget(t *testing.T) {
 func (f *lockTestFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.updateErr != nil {
+		return nil, f.updateErr
+	}
+	if f.beforeUpdate != nil {
+		f.beforeUpdate()
+	}
+	for _, c := range req.GetCondition().GetClauses() {
+		current := f.entries[req.Directory+"/"+req.Entry.GetName()]
+		if c.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL || !proto.Equal(current, c.ExpectedEntry) {
+			return nil, status.Error(codes.FailedPrecondition, "condition not met")
+		}
+	}
 	f.updates++
 	f.lastUpdate = req
 	return &filer_pb.UpdateEntryResponse{}, nil
@@ -250,18 +275,51 @@ func TestWriteAndSetstatRefuseProtectedEntries(t *testing.T) {
 			}
 			t.Fatalf("overwrite of %s: got %v, want os.ErrPermission", p, err)
 		}
-		if err := fs.setFileStatWithRequest("/buckets"+p, sftp.NewRequest("Setstat", p)); !errors.Is(err, os.ErrPermission) {
+		if err := fs.setFileStat("/buckets"+p, sftp.FileAttrFlags{}, &sftp.FileStat{}); !errors.Is(err, os.ErrPermission) {
 			t.Fatalf("setstat of %s: got %v, want os.ErrPermission", p, err)
 		}
 	}
 	if fake.updates != 0 {
 		t.Fatalf("setstat of a protected entry reached the filer")
 	}
-	if err := fs.setFileStatWithRequest("/buckets/b/unlocked", sftp.NewRequest("Setstat", "/b/unlocked")); err != nil {
+	if err := fs.setFileStat("/buckets/b/unlocked", sftp.FileAttrFlags{}, &sftp.FileStat{}); err != nil {
 		t.Fatalf("setstat of an unprotected entry: %v", err)
 	}
 	if _, ok := fake.lastUpdate.ExpectedExtended[s3_constants.ExtLegalHoldKey]; !ok {
 		t.Fatalf("setstat is not pinned to the Object Lock state it checked")
+	}
+}
+
+// Caching a remote-only file before a resize returns the path's current
+// entry, which another client may have locked or replaced with an encrypted
+// object since setstat checked the one it read.
+func TestResizeRechecksDownloadedEntry(t *testing.T) {
+	encrypted := sseEntries()["sse-s3.bin"]
+	for name, c := range map[string]struct {
+		cached *filer_pb.Entry
+		want   error
+	}{
+		"locked":    {lockedEntry("remote", map[string]string{s3_constants.ExtLegalHoldKey: s3_constants.LegalHoldOn}), os.ErrPermission},
+		"encrypted": {encrypted, sftp.ErrSSHFxOpUnsupported},
+	} {
+		t.Run(name, func(t *testing.T) {
+			remote := &filer_pb.RemoteEntry{RemoteSize: 6}
+			fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+				"/buckets/b":        {Name: "b", IsDirectory: true},
+				"/buckets/b/remote": {Name: "remote", Attributes: &filer_pb.FuseAttributes{FileSize: 6, FileMode: 0o644}, RemoteEntry: remote},
+			})
+			cached := c.cached
+			cached.Name, cached.Content, cached.RemoteEntry = "remote", nil, remote
+			cached.Attributes = &filer_pb.FuseAttributes{FileSize: 6, FileMode: 0o644}
+			cached.Chunks = []*filer_pb.FileChunk{fileChunk("3,01", 0, 6)}
+			fake.remote = map[string]*filer_pb.Entry{"/buckets/b/remote": cached}
+			if err := fs.setFileStat("/buckets/b/remote", sftp.FileAttrFlags{Size: true}, &sftp.FileStat{Size: 9}); !errors.Is(err, c.want) {
+				t.Fatalf("grow after the download: got %v, want %v", err, c.want)
+			}
+			if fake.updates != 0 {
+				t.Fatalf("resized the downloaded entry: %v", fake.lastUpdate.Entry)
+			}
+		})
 	}
 }
 
@@ -315,9 +373,12 @@ func TestUploadRechecksTargetAtClose(t *testing.T) {
 		t.Fatalf("upload onto a directory was accepted")
 	}
 
-	w, err := fs.newFileWriter(sftp.NewRequest("Put", "/b/f"))
+	w, err := fs.newFileWriter(uploadRequest("/b/f"))
 	if err != nil {
 		t.Fatalf("open: %v", err)
+	}
+	if _, err := w.WriteAt([]byte("x"), 0); err != nil {
+		t.Fatalf("write: %v", err)
 	}
 	fake.mu.Lock()
 	fake.entries["/buckets/b/f"] = lockedEntry("f", map[string]string{s3_constants.ExtLegalHoldKey: s3_constants.LegalHoldOn})
@@ -423,7 +484,7 @@ func TestPutFileAppliesBucketDefaultRetention(t *testing.T) {
 		fs.bucketsDir = bucketsDir
 		for _, tt := range tests {
 			gotHeader = nil
-			if err := fs.putFile(tt.path, strings.NewReader("data"), nil); err != nil {
+			if err := fs.putFile(tt.path, strings.NewReader("data"), nil, 0644, nil); err != nil {
 				t.Fatalf("putFile %s: %v", tt.path, err)
 			}
 			mode := gotHeader[s3_constants.ExtObjectLockModeKey]
@@ -445,6 +506,30 @@ func TestPutFileAppliesBucketDefaultRetention(t *testing.T) {
 			if err != nil || sec < tt.retainUntil.Unix()-5 || sec > tt.retainUntil.Unix()+5 {
 				t.Errorf("%s: retain-until %s, want about %d", tt.path, until[0], tt.retainUntil.Unix())
 			}
+		}
+	}
+}
+
+// chmod sends only permission bits: the stored type must stay, or the filer
+// refuses to turn a folder into a file.
+func TestChmodKeepsEntryType(t *testing.T) {
+	fs, fake := newLockTestServer(t, map[string]*filer_pb.Entry{
+		"/buckets/d": {Name: "d", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0o700)}},
+		"/buckets/f": {Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644}},
+	})
+	for _, c := range []struct {
+		path string
+		sent uint32
+		want os.FileMode
+	}{
+		{"/buckets/d", 0o1750, os.ModeDir | os.ModeSticky | 0o750},
+		{"/buckets/f", 0o600, 0o600},
+	} {
+		if err := fs.setFileStat(c.path, sftp.FileAttrFlags{Permissions: true}, &sftp.FileStat{Mode: c.sent}); err != nil {
+			t.Fatalf("chmod %s: %v", c.path, err)
+		}
+		if got := os.FileMode(fake.lastUpdate.GetEntry().GetAttributes().GetFileMode()); got != c.want {
+			t.Errorf("chmod %s stored mode %v, want %v", c.path, got, c.want)
 		}
 	}
 }

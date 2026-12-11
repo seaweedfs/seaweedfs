@@ -1,6 +1,7 @@
 package sub_coordinator
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -29,7 +30,7 @@ func NewConsumerGroup(t *schema_pb.Topic, reblanceSeconds int32, filerClientAcce
 		filerClientAccessor:    filerClientAccessor,
 		stopCh:                 make(chan struct{}),
 	}
-	if conf, err := cg.filerClientAccessor.ReadTopicConfFromFiler(cg.topic); err == nil {
+	if conf, err := cg.filerClientAccessor.ReadTopicConfFromFiler(context.Background(), cg.topic); err == nil {
 		var partitions []topic.Partition
 		for _, assignment := range conf.BrokerPartitionAssignments {
 			partitions = append(partitions, topic.FromPbPartition(assignment.Partition))
@@ -50,7 +51,7 @@ func NewConsumerGroup(t *schema_pb.Topic, reblanceSeconds int32, filerClientAcce
 					continue
 				}
 				if adjustment.isAssign {
-					if conf, err := cg.filerClientAccessor.ReadTopicConfFromFiler(cg.topic); err == nil {
+					if conf, err := cg.filerClientAccessor.ReadTopicConfFromFiler(context.Background(), cg.topic); err == nil {
 						for _, assignment := range conf.BrokerPartitionAssignments {
 							if adjustment.partition.Equals(topic.FromPbPartition(assignment.Partition)) {
 								cgi.ResponseChan <- &mq_pb.SubscriberToSubCoordinatorResponse{

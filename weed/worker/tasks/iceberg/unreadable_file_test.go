@@ -247,7 +247,7 @@ func TestMergeFailsOnACorruptPageNamingTheFile(t *testing.T) {
 	noPanic(t, func() {
 		_, _, err = mergeParquetFilesInto(context.Background(), client, "test-bucket", "ns/tbl",
 			[]iceberg.ManifestEntry{schemaFileEntry(t, "data/corrupt.parquet", 1)},
-			nil, nil, newTestSchema(), 0, false, nil)
+			nil, nil, nil, newTestSchema(), 0, false, nil)
 	})
 	if err == nil || !strings.Contains(err.Error(), "corrupt.parquet") {
 		t.Fatalf("err = %v, want an error naming corrupt.parquet", err)

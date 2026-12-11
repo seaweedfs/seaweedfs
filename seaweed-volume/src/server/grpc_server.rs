@@ -435,6 +435,7 @@ impl VolumeGrpcService {
         &self,
         info: &MasterVolumeInfo,
         is_readonly: bool,
+        can_delete: bool,
     ) -> Result<(), Status> {
         // VolumeMarkReadonly mutates raft-replicated master topology, so it must
         // reach the leader the heartbeat confirmed. On "Not current leader",
@@ -448,7 +449,7 @@ impl VolumeGrpcService {
             return Err(Status::unavailable("no master leader known"));
         }
         match self
-            .volume_mark_readonly_on_master(&master_url, info, is_readonly)
+            .volume_mark_readonly_on_master(&master_url, info, is_readonly, can_delete)
             .await
         {
             Err(e) if is_not_leader_status(&e) => {
@@ -463,7 +464,7 @@ impl VolumeGrpcService {
                         master_url
                     ))
                 })?;
-                self.volume_mark_readonly_on_master(&leader, info, is_readonly)
+                self.volume_mark_readonly_on_master(&leader, info, is_readonly, can_delete)
                     .await
             }
             result => result,
@@ -475,6 +476,7 @@ impl VolumeGrpcService {
         master_url: &str,
         info: &MasterVolumeInfo,
         is_readonly: bool,
+        can_delete: bool,
     ) -> Result<(), Status> {
         let grpc_addr = parse_grpc_address(master_url).map_err(|e| {
             Status::internal(format!("invalid master address {}: {}", master_url, e))
@@ -497,6 +499,7 @@ impl VolumeGrpcService {
                 ttl: info.ttl,
                 disk_type: info.disk_type.clone(),
                 is_readonly,
+                can_delete: is_readonly.then_some(can_delete),
                 ..Default::default()
             })
             .await
@@ -539,7 +542,8 @@ impl VolumeGrpcService {
         };
 
         // Step 1: stop master from redirecting traffic here
-        self.notify_master_volume_readonly(&info, true).await?;
+        self.notify_master_volume_readonly(&info, true, can_delete)
+            .await?;
 
         // Step 2: mark local volume readonly; Go's MarkVolumeReadonly errors
         // when the volume left the store during the step-1 master round trip.
@@ -562,7 +566,8 @@ impl VolumeGrpcService {
         self.state.volume_state_notify.notify_one();
 
         // Step 3: notify master again to cover heartbeat race
-        self.notify_master_volume_readonly(&info, true).await?;
+        self.notify_master_volume_readonly(&info, true, can_delete)
+            .await?;
         Ok(())
     }
 
@@ -1141,6 +1146,8 @@ impl VolumeServer for VolumeGrpcService {
         self.state.check_maintenance()?;
         let req = request.into_inner();
         let mut results = Vec::new();
+        let mut replica_errs: std::collections::HashMap<u32, Result<(), String>> =
+            std::collections::HashMap::new();
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1161,6 +1168,23 @@ impl VolumeServer for VolumeGrpcService {
                     continue;
                 }
             };
+
+            let vid = file_id.volume_id.0;
+            if !req.skip_replica_check && !replica_errs.contains_key(&vid) {
+                let checked =
+                    crate::server::handlers::check_delete_replicas(&self.state, vid).await;
+                replica_errs.insert(vid, checked);
+            }
+            if let Some(Err(e)) = replica_errs.get(&vid) {
+                results.push(volume_server_pb::DeleteResult {
+                    file_id: fid_str.clone(),
+                    status: 503,
+                    error: e.clone(),
+                    size: 0,
+                    version: 0,
+                });
+                continue;
+            }
 
             let mut n = Needle {
                 id: file_id.key,
@@ -1453,15 +1477,21 @@ impl VolumeServer for VolumeGrpcService {
     ) -> Result<Response<volume_server_pb::VacuumVolumeCheckResponse>, Status> {
         let vid = VolumeId(request.into_inner().volume_id);
         let store = self.state.store.read().unwrap();
-        let (garbage_ratio, disk_space_low) = match store.find_volume(vid) {
+        let (garbage_ratio, disk_space_low, can_delete_mark) = match store.find_volume(vid) {
             Some((_, vol)) => {
                 // disk_space_low only counts when it is the sole read-only
                 // cause — an operator mark or I/O quarantine still shields
                 // the volume.
                 let (_, no_write_or_delete, no_write_can_delete, is_low) = vol.read_only_reasons();
+                // A readonlyCanDelete mark keeps taking deletes, so compacting
+                // their space away stays within it; a mark that refuses
+                // deletes or an I/O quarantine still wins. A remote-tiered
+                // volume carries the same flag but cannot be compacted in
+                // place.
                 (
                     vol.garbage_level(),
                     is_low && !no_write_or_delete && !no_write_can_delete,
+                    no_write_can_delete && !no_write_or_delete && !vol.has_remote_file(),
                 )
             }
             None => {
@@ -1471,6 +1501,7 @@ impl VolumeServer for VolumeGrpcService {
         Ok(Response::new(volume_server_pb::VacuumVolumeCheckResponse {
             garbage_ratio,
             disk_space_low,
+            can_delete_mark,
         }))
     }
 
@@ -1526,16 +1557,16 @@ impl VolumeServer for VolumeGrpcService {
             };
             match vol {
                 None => Err(crate::storage::volume::VolumeError::VolumeNotFound(vid)),
-                Some(vol) => {
+                Some(vol) => vol.claim_compaction().and_then(|claim| {
                     // Go's CommitCompact waits out leased readers under
                     // dataFileAccessLock — do it without holding the store
                     // guard, so a slow download stalls only this vacuum.
                     let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
                     let _lease = vol.instance().write_lock();
                     let is_read_only = vol.is_read_only();
-                    vol.commit_compact_held()
+                    vol.commit_compact_held(&claim)
                         .map(|_| (is_read_only, vol.dat_file_size().unwrap_or(0)))
-                }
+                }),
             }
         };
         crate::metrics::VACUUMING_HISTOGRAM
@@ -2174,7 +2205,7 @@ impl VolumeServer for VolumeGrpcService {
                 .find_volume(vid)
                 .ok_or_else(|| Status::not_found(format!("volume {} not found", vid)))
                 .and_then(|(_, vol)| {
-                    vol.set_writable()
+                    vol.set_writable(req.only_can_delete)
                         .map_err(|e| Status::internal(e.to_string()))
                 });
             if res.is_ok() {
@@ -2184,9 +2215,16 @@ impl VolumeServer for VolumeGrpcService {
         };
 
         // Step 2: Go returns early if marking failed (L198-200), before notifying master.
-        mark_result?;
+        if !mark_result? {
+            // the master's quarantine lift raced a newer freeze, such as an encode's
+            tracing::info!("volume {} keeps its strict read-only mark", vid);
+            return Ok(Response::new(
+                volume_server_pb::VolumeMarkWritableResponse {},
+            ));
+        }
         // Step 3: enable master to redirect traffic here
-        self.notify_master_volume_readonly(&info, false).await?;
+        self.notify_master_volume_readonly(&info, false, false)
+            .await?;
         Ok(Response::new(
             volume_server_pb::VolumeMarkWritableResponse {},
         ))
@@ -2685,11 +2723,16 @@ impl VolumeServer for VolumeGrpcService {
         // Held while an EC .ecj is received, through the cleanup of a partial
         // file below. Declared before the file so it is dropped after it.
         let mut ecj_write: Option<crate::storage::erasure_coding::ecj_registry::EcjWrite> = None;
+        let mut receiving_ec_file: Option<ReceivingEcFile> = None;
         // tokio::fs + BufWriter, as `drain_copy_stream_to_file` below already
         // does: the chunk writes and the final fsync are disk I/O and must not
         // run on the runtime worker that is also driving this stream.
         let mut target_file: Option<tokio::io::BufWriter<tokio::fs::File>> = None;
         let mut file_path: Option<String> = None;
+        // A received EC file other than .ecj is written to file_path,
+        // <final_path>.<seq>.copying, and renamed to final_path only once it
+        // is complete and synced.
+        let mut final_path: Option<String> = None;
         let mut bytes_written: u64 = 0;
         let mut resp_error: Option<String> = None;
 
@@ -2697,6 +2740,10 @@ impl VolumeServer for VolumeGrpcService {
             while let Some(req) = stream.message().await? {
                 match req.data {
                     Some(volume_server_pb::receive_file_request::Data::Info(info)) => {
+                        if file_path.is_some() {
+                            resp_error = Some("file info must be sent only once".to_string());
+                            break;
+                        }
                         if let Err(e) = check_volume_file_extension(&info.ext) {
                             resp_error = Some(e);
                             break;
@@ -2837,6 +2884,31 @@ impl VolumeServer for VolumeGrpcService {
                             }
                         };
 
+                        // The staged copy is created in the task that owns its
+                        // guard, so a cancelled RPC cannot create it after the
+                        // guard has removed it.
+                        let (path, staged_file) = if info.is_ec_volume && info.ext != ".ecj" {
+                            let staging = {
+                                let path = path.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let staging = ReceivingEcFile::begin(&path);
+                                    std::fs::File::create(&staging.staged).map(|f| (staging, f))
+                                })
+                            };
+                            let (staging, f) = staging
+                                .await
+                                .map_err(|e| Status::internal(format!("stage {}: {}", path, e)))?
+                                .map_err(|e| {
+                                    Status::internal(format!("failed to create file: {}", e))
+                                })?;
+                            let staged = staging.staged.clone();
+                            receiving_ec_file = Some(staging);
+                            final_path = Some(path);
+                            (staged, Some(tokio::fs::File::from_std(f)))
+                        } else {
+                            (path, None)
+                        };
+
                         // The mounted check above runs once; a volume can still
                         // mount on this journal while the stream writes it.
                         // Registered as a writer before the file is created,
@@ -2851,9 +2923,12 @@ impl VolumeServer for VolumeGrpcService {
                             );
                         }
 
-                        let f = tokio::fs::File::create(&path).await.map_err(|e| {
-                            Status::internal(format!("failed to create file: {}", e))
-                        })?;
+                        let f = match staged_file {
+                            Some(f) => f,
+                            None => tokio::fs::File::create(&path).await.map_err(|e| {
+                                Status::internal(format!("failed to create file: {}", e))
+                            })?,
+                        };
                         target_file = Some(tokio::io::BufWriter::new(f));
                         file_path = Some(path);
                     }
@@ -2899,6 +2974,26 @@ impl VolumeServer for VolumeGrpcService {
                         resp_error = Some(format!("failed to flush file: {}", e));
                     } else if let Err(e) = f.get_ref().sync_all().await {
                         resp_error = Some(format!("failed to sync file: {}", e));
+                    }
+                }
+                if resp_error.is_none()
+                    && let (Some(staged), Some(fin)) = (&file_path, &final_path)
+                {
+                    drop(target_file.take());
+                    let synced = fin.clone();
+                    if let Err(e) = tokio::fs::rename(staged, fin).await {
+                        resp_error = Some(format!("rename {} to {}: {}", staged, fin, e));
+                    } else if let Err(e) = {
+                        if let Some(r) = receiving_ec_file.as_mut() {
+                            r.committed = true;
+                        }
+                        tokio::task::spawn_blocking(move || {
+                            crate::storage::volume::fsync_dir(&synced)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                    } {
+                        resp_error = Some(format!("fsync dir of {}: {}", fin, e));
                     }
                 }
                 // Protocol-level errors are returned in the response body, not
@@ -3402,6 +3497,7 @@ impl VolumeServer for VolumeGrpcService {
                 let _ = std::fs::remove_file(format!("{}.ec{:02}", base, i));
             }
             let _ = std::fs::remove_file(format!("{}.ecx", base));
+            let _ = std::fs::remove_file(format!("{}.ecx.tmp", base));
             let _ = std::fs::remove_file(
                 crate::storage::erasure_coding::ec_bitrot::bitrot_sidecar_path(&base, 0),
             );
@@ -4017,6 +4113,10 @@ impl VolumeServer for VolumeGrpcService {
         let vid = VolumeId(req.volume_id);
 
         if req.full_teardown {
+            // Both teardowns hold the lifecycle lock that copies, mounts and rebuilds
+            // of this vid hold, so a fenced teardown's generation check and removal
+            // cannot straddle the install of a newer generation.
+            let _lifecycle = self.state.ec_lifecycle_lock(vid).lock_owned().await;
             if req.encode_ts_ns == 0 {
                 // Blanket teardown (shell pre-encode cleanup / pre-upgrade caller): evict
                 // the volume and wipe every EC artifact for it on every disk, not just the
@@ -4026,7 +4126,6 @@ impl VolumeServer for VolumeGrpcService {
                 //
                 // Unload every disk holding the vid (Go's Store.UnloadEcVolume):
                 // each registration returns its descriptors and ec_shards gauge.
-                let _lifecycle = self.state.ec_lifecycle_lock(vid).lock_owned().await;
                 {
                     let mut store = self.state.store.write().unwrap();
                     store.unload_ec_volume(vid);
@@ -5003,9 +5102,17 @@ impl VolumeServer for VolumeGrpcService {
                             )));
                         }
 
+                        // The .vif rename must be durable before the local .dat goes.
+                        let dat = vol.dat_path();
+                        if let Err(e) = crate::storage::volume::fsync_dir(&dat) {
+                            return Err(Status::internal(format!(
+                                "volume {} fsync dir for {} after saving remote file info: {}",
+                                vid, dat, e
+                            )));
+                        }
+
                         // Optionally remove local .dat file from disk
                         if !keep_local {
-                            let dat = vol.dat_path();
                             let _ = std::fs::remove_file(&dat);
                         }
                     }
@@ -7309,6 +7416,75 @@ async fn ping_filer_target(
 // call site.
 use super::grpc_client::parse_grpc_address;
 
+/// Staging copies of EC files that receive_file is writing.
+static RECEIVING_EC_FILES: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Numbers each received EC file's staging copy.
+static RECEIVE_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A staging path for a received EC file that no other writer shares. Unless
+/// it was renamed into place, dropping it removes the copy, also when the RPC
+/// is cancelled mid-stream.
+struct ReceivingEcFile {
+    staged: String,
+    committed: bool,
+}
+
+impl ReceivingEcFile {
+    /// Copies of `final_path` that interrupted receives left behind are
+    /// removed, as Go's stageReceivedEcFile does.
+    fn begin(final_path: &str) -> Self {
+        let seq = RECEIVE_FILE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let staged = format!("{}.{}.copying", final_path, seq);
+        receiving_ec_files().insert(staged.clone());
+
+        let path = std::path::Path::new(final_path);
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        {
+            let prefix = format!("{}.", name);
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let Ok(entry_name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let Some(seq) = entry_name
+                    .strip_prefix(&prefix)
+                    .and_then(|rest| rest.strip_suffix(".copying"))
+                else {
+                    continue;
+                };
+                if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let leftover = format!("{}.{}.copying", final_path, seq);
+                let live = receiving_ec_files();
+                if !live.contains(&leftover) {
+                    let _ = std::fs::remove_file(&leftover);
+                }
+            }
+        }
+        Self {
+            staged,
+            committed: false,
+        }
+    }
+}
+
+impl Drop for ReceivingEcFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.staged);
+        }
+        receiving_ec_files().remove(&self.staged);
+    }
+}
+
+fn receiving_ec_files() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
+    RECEIVING_EC_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Records a file volume_ec_shards_copy is about to add, so a failed copy
 /// removes it; a file already on the disk is left out.
 fn track_ec_copy_created(created: &mut Vec<crate::server::store_ec::RemoveIncomplete>, path: &str) {
@@ -8331,19 +8507,6 @@ impl EcDecodeJob {
             .map_err(|e| Status::internal(format!("WriteIdxFileFromEcIndex: {}", e)))?;
         }
 
-        // The EC generation is gone; a stale .ecsum must not pass for the
-        // protection of a later re-encode.
-        let mut sidecar_dirs = vec![&dat_dir];
-        if ecx_dir != dat_dir {
-            sidecar_dirs.push(&ecx_dir);
-        }
-        for dir in sidecar_dirs {
-            let base = crate::storage::volume::volume_file_name(dir, &collection, vid);
-            if let Err(e) = ec_bitrot::remove_bitrot_sidecars(&base) {
-                tracing::warn!(volume_id = vid.0, error = %e, "remove bitrot sidecars of {base}");
-            }
-        }
-
         // Drop the deleted needles — without the store lock, which must not
         // be held through this rewrite: on a slow or large volume it would
         // stall every store writer (journal appends, mounts) for unrelated
@@ -8374,6 +8537,20 @@ impl EcDecodeJob {
             }
             tracing::error!(volume_id = vid.0, error = %e, "compact decoded volume");
         }
+
+        // The EC generation is gone; a stale .ecsum must not pass for the
+        // protection of a later re-encode.
+        let mut sidecar_dirs = vec![&dat_dir];
+        if ecx_dir != dat_dir {
+            sidecar_dirs.push(&ecx_dir);
+        }
+        for dir in sidecar_dirs {
+            let base = crate::storage::volume::volume_file_name(dir, &collection, vid);
+            if let Err(e) = ec_bitrot::remove_bitrot_sidecars(&base) {
+                tracing::warn!(volume_id = vid.0, error = %e, "remove bitrot sidecars of {base}");
+            }
+        }
+
         Ok(())
     }
 }
@@ -10325,6 +10502,49 @@ mod tests {
         let _ = s3.shutdown.send(());
     }
 
+    // A directory it may write and search but not read: the .vif rename
+    // succeeds and the directory sync cannot open the directory.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_tier_move_to_remote_keeps_local_dat_when_vif_rename_is_not_durable() {
+        use std::os::unix::fs::PermissionsExt;
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let set_mode = |mode| {
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o300);
+        let readable = std::fs::File::open(tmp.path()).is_ok();
+        set_mode(0o755);
+        if readable {
+            // Root opens it regardless; nothing to test.
+            return;
+        }
+        let mut s3 = spawn_multipart_s3_server();
+        register_tier_backend("s3.tier_up_unsynced", s3.endpoint.clone());
+
+        let stream = start_parked_tier_move(&service, &mut s3, "s3.tier_up_unsynced", false).await;
+        set_mode(0o300);
+        s3.release.add_permits(1);
+        let terminal = tier_move_error(stream).await;
+        set_mode(0o755);
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.tier_up_unsynced");
+
+        let err = terminal.expect("the tier move must fail when the .vif is not durable");
+        assert_eq!(err.code(), tonic::Code::Internal, "{err:?}");
+        assert!(tmp.path().join("1.dat").exists());
+        assert_eq!(
+            s3.delete_count.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the .vif names the remote object, so it must stay"
+        );
+        let vif = std::fs::read_to_string(tmp.path().join("1.vif")).unwrap();
+        assert!(vif.contains("tier_up_unsynced"), "{vif}");
+        let _ = s3.shutdown.send(());
+    }
+
     // A tier move that lands while the copy runs leaves a compaction that
     // must not be committed: the reload would read the remote object, which
     // keeps the pre-compaction layout, through the compacted .idx.
@@ -11037,6 +11257,39 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), handler)
             .await
             .expect("full teardown did not finish after the copy released the lifecycle lock")
+            .ok();
+    }
+
+    // A generation-fenced full teardown waits out an in-flight copy too: the
+    // copy may be installing a newer generation the fence must see.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_ec_fenced_full_teardown_waits_for_in_flight_copy() {
+        let (dest, _dest_tmp, _dir) = ec_copy_destination().await;
+        let lifecycle = dest
+            .state
+            .ec_lifecycle_lock(VolumeId(65))
+            .lock_owned()
+            .await;
+        let handler = dest.volume_ec_shards_delete(Request::new(
+            volume_server_pb::VolumeEcShardsDeleteRequest {
+                volume_id: 65,
+                collection: "col".to_string(),
+                full_teardown: true,
+                encode_ts_ns: 1_700_000_000_000_000_000,
+                ..Default::default()
+            },
+        ));
+        tokio::pin!(handler);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut handler)
+                .await
+                .is_err(),
+            "fenced teardown ran while a copy of the same volume held its lifecycle lock"
+        );
+        drop(lifecycle);
+        tokio::time::timeout(std::time::Duration::from_secs(10), handler)
+            .await
+            .expect("fenced teardown did not finish after the copy released the lifecycle lock")
             .ok();
     }
 
@@ -11902,6 +12155,382 @@ mod tests {
             "file on disk is a different length than the payload"
         );
         assert_eq!(written, payload, "file on disk does not match the payload");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn receive_file_stages_ec_shard_until_complete() {
+        for cut in [false, true] {
+            let (service, tmp) = make_local_service_with_volume("", None);
+            let dir = tmp.path().to_str().unwrap().to_string();
+            let (port, _shutdown) = serve_source(service).await;
+            let final_path = format!("{}/6.ec03", dir);
+            // volume_ec_shards_copy stages the same shard at <final>.copying.
+            let other_staging = b"another writer's staging".to_vec();
+            std::fs::write(format!("{}.copying", final_path), &other_staging).unwrap();
+            let first = vec![1u8; 64 * 1024];
+            let second = vec![2u8; 100];
+
+            let mut client = volume_server_pb::volume_server_client::VolumeServerClient::connect(
+                format!("http://127.0.0.1:{}", port),
+            )
+            .await
+            .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let call = tokio::spawn(async move {
+                client
+                    .receive_file(tokio_stream::wrappers::ReceiverStream::new(rx))
+                    .await
+            });
+            let send = |data| volume_server_pb::ReceiveFileRequest { data: Some(data) };
+            tx.send(send(volume_server_pb::receive_file_request::Data::Info(
+                volume_server_pb::ReceiveFileInfo {
+                    volume_id: 6,
+                    ext: ".ec03".to_string(),
+                    is_ec_volume: true,
+                    shard_id: 3,
+                    file_size: (first.len() + second.len()) as u64,
+                    ..Default::default()
+                },
+            )))
+            .await
+            .unwrap();
+            tx.send(send(
+                volume_server_pb::receive_file_request::Data::FileContent(first.clone()),
+            ))
+            .await
+            .unwrap();
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while staged_receives(&final_path)
+                .first()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map_or(0, |m| m.len())
+                < first.len() as u64
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "first chunk never reached the staged file"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(
+                !std::path::Path::new(&final_path).exists(),
+                "shard exists at its final name mid-stream"
+            );
+
+            if cut {
+                tx.send(volume_server_pb::ReceiveFileRequest { data: None })
+                    .await
+                    .unwrap();
+            } else {
+                tx.send(send(
+                    volume_server_pb::receive_file_request::Data::FileContent(second.clone()),
+                ))
+                .await
+                .unwrap();
+            }
+            drop(tx);
+            let response = call.await.unwrap().unwrap().into_inner();
+            assert_eq!(
+                staged_receives(&final_path),
+                Vec::<String>::new(),
+                "staged file left behind"
+            );
+            assert_eq!(
+                std::fs::read(format!("{}.copying", final_path)).unwrap(),
+                other_staging,
+                "another writer's staging file changed"
+            );
+            if cut {
+                assert_ne!(response.error, "", "a broken stream reported success");
+                assert!(
+                    !std::path::Path::new(&final_path).exists(),
+                    "a broken stream left a shard at its final name"
+                );
+            } else {
+                assert_eq!(response.error, "", "ReceiveFile reported an error");
+                let mut want = first;
+                want.extend_from_slice(&second);
+                assert_eq!(std::fs::read(&final_path).unwrap(), want);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn receive_file_rejects_a_second_info() {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let dir = tmp.path().to_str().unwrap().to_string();
+        let (port, _shutdown) = serve_source(service).await;
+        let mut client = volume_server_pb::volume_server_client::VolumeServerClient::connect(
+            format!("http://127.0.0.1:{}", port),
+        )
+        .await
+        .unwrap();
+        let info = |ext: &str| volume_server_pb::ReceiveFileRequest {
+            data: Some(volume_server_pb::receive_file_request::Data::Info(
+                volume_server_pb::ReceiveFileInfo {
+                    volume_id: 6,
+                    ext: ext.to_string(),
+                    is_ec_volume: true,
+                    ..Default::default()
+                },
+            )),
+        };
+        let content = |b: &[u8]| volume_server_pb::ReceiveFileRequest {
+            data: Some(volume_server_pb::receive_file_request::Data::FileContent(
+                b.to_vec(),
+            )),
+        };
+        let reqs = vec![
+            info(".ec03"),
+            content(b"shard"),
+            info(".ecj"),
+            content(b"journal"),
+        ];
+        let response = client
+            .receive_file(tokio_stream::iter(reqs))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_ne!(response.error, "", "a second info was accepted");
+        assert_eq!(
+            staged_receives(&format!("{}/6.ec03", dir)),
+            Vec::<String>::new()
+        );
+        for p in ["6.ec03", "6.ecj"] {
+            assert!(
+                !std::path::Path::new(&format!("{}/{}", dir, p)).exists(),
+                "{} left behind",
+                p
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn receive_file_reclaims_only_abandoned_staged_copies() {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let dir = tmp.path().to_str().unwrap().to_string();
+        let (port, _shutdown) = serve_source(service).await;
+        let final_path = format!("{}/6.ec03", dir);
+        let abandoned = format!(
+            "{}.{}.copying",
+            final_path,
+            RECEIVE_FILE_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+        );
+        std::fs::write(&abandoned, b"interrupted receive").unwrap();
+        let mut client = volume_server_pb::volume_server_client::VolumeServerClient::connect(
+            format!("http://127.0.0.1:{}", port),
+        )
+        .await
+        .unwrap();
+        let info = || volume_server_pb::ReceiveFileRequest {
+            data: Some(volume_server_pb::receive_file_request::Data::Info(
+                volume_server_pb::ReceiveFileInfo {
+                    volume_id: 6,
+                    ext: ".ec03".to_string(),
+                    is_ec_volume: true,
+                    shard_id: 3,
+                    ..Default::default()
+                },
+            )),
+        };
+        let content = |b: &[u8]| volume_server_pb::ReceiveFileRequest {
+            data: Some(volume_server_pb::receive_file_request::Data::FileContent(
+                b.to_vec(),
+            )),
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let outer = tokio::spawn({
+            let mut client = client.clone();
+            async move {
+                client
+                    .receive_file(tokio_stream::wrappers::ReceiverStream::new(rx))
+                    .await
+            }
+        });
+        tx.send(info()).await.unwrap();
+        tx.send(content(b"outer")).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let live = loop {
+            let staged = staged_receives(&final_path);
+            if staged.len() == 1 && staged[0] != abandoned {
+                break staged[0].clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "staged files after the first info: {:?}",
+                staged
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+
+        let inner = client
+            .receive_file(tokio_stream::iter(vec![info(), content(b"inner")]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(inner.error, "", "second receive failed");
+        assert!(
+            std::path::Path::new(&live).exists(),
+            "a concurrent receive removed a live staged copy"
+        );
+
+        drop(tx);
+        let response = outer.await.unwrap().unwrap().into_inner();
+        assert_eq!(response.error, "", "receive failed");
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"outer");
+        assert_eq!(staged_receives(&final_path), Vec::<String>::new());
+    }
+
+    // tonic drops the handler future when the client cancels; the staged copy
+    // must still go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn receive_file_cancelled_mid_stream_removes_staged_copy() {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let final_path = format!("{}/6.ec03", tmp.path().to_str().unwrap());
+        let mut body = Vec::new();
+        for data in [
+            volume_server_pb::receive_file_request::Data::Info(volume_server_pb::ReceiveFileInfo {
+                volume_id: 6,
+                ext: ".ec03".to_string(),
+                is_ec_volume: true,
+                shard_id: 3,
+                ..Default::default()
+            }),
+            volume_server_pb::receive_file_request::Data::FileContent(vec![1u8; 64 * 1024]),
+        ] {
+            let message = prost::Message::encode_to_vec(&volume_server_pb::ReceiveFileRequest {
+                data: Some(data),
+            });
+            body.push(0u8);
+            body.extend_from_slice(&(message.len() as u32).to_be_bytes());
+            body.extend_from_slice(&message);
+        }
+        let stream = tonic::Streaming::new_request(
+            tonic_prost::ProstDecoder::<volume_server_pb::ReceiveFileRequest>::default(),
+            FailAfterFrame(Some(body.into()), true),
+            None,
+            None,
+        );
+        let call = tokio::spawn(async move { service.receive_file(Request::new(stream)).await });
+
+        // The chunk lands only once the handler holds the staging guard; the
+        // copy alone can exist while the blocking task still owns it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !staged_receives(&final_path)
+            .iter()
+            .any(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == 64 * 1024))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "receive never wrote the chunk to its staged copy"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert_eq!(staged_receives(&final_path), Vec::<String>::new());
+        assert!(!std::path::Path::new(&final_path).exists());
+    }
+
+    // A cancel can also land while the staged copy is still being created on
+    // the blocking pool. With one blocking thread, a held task queues that
+    // work behind it: first before the receive starts staging, then right
+    // after its staging guard exists.
+    #[test]
+    fn receive_file_cancelled_while_staging_removes_staged_copy() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for hold_before_receive in [true, false] {
+                let (service, tmp) = make_local_service_with_volume("", None);
+                let final_path = format!("{}/6.ec03", tmp.path().to_str().unwrap());
+                let staging_registered = || {
+                    receiving_ec_files()
+                        .iter()
+                        .any(|s| s.starts_with(&format!("{}.", final_path)))
+                };
+                let message =
+                    prost::Message::encode_to_vec(&volume_server_pb::ReceiveFileRequest {
+                        data: Some(volume_server_pb::receive_file_request::Data::Info(
+                            volume_server_pb::ReceiveFileInfo {
+                                volume_id: 6,
+                                ext: ".ec03".to_string(),
+                                is_ec_volume: true,
+                                shard_id: 3,
+                                ..Default::default()
+                            },
+                        )),
+                    });
+                let mut body = vec![0u8];
+                body.extend_from_slice(&(message.len() as u32).to_be_bytes());
+                body.extend_from_slice(&message);
+                let stream = tonic::Streaming::new_request(
+                    tonic_prost::ProstDecoder::<volume_server_pb::ReceiveFileRequest>::default(),
+                    FailAfterFrame(Some(body.into()), true),
+                    None,
+                    None,
+                );
+
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let (started, holding) = tokio::sync::oneshot::channel::<()>();
+                let hold = move || {
+                    let _ = started.send(());
+                    let _ = held.recv();
+                };
+                let receive = move || {
+                    tokio::spawn(async move { service.receive_file(Request::new(stream)).await })
+                };
+                let (holder, call) = if hold_before_receive {
+                    let holder = tokio::task::spawn_blocking(hold);
+                    holding.await.unwrap();
+                    (holder, receive())
+                } else {
+                    let call = receive();
+                    while !staging_registered() {
+                        tokio::task::yield_now().await;
+                    }
+                    let holder = tokio::task::spawn_blocking(hold);
+                    holding.await.unwrap();
+                    (holder, call)
+                };
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                call.abort();
+                assert!(call.await.unwrap_err().is_cancelled());
+
+                release.send(()).unwrap();
+                holder.await.unwrap();
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                assert_eq!(staged_receives(&final_path), Vec::<String>::new());
+                assert!(!staging_registered());
+                assert!(!std::path::Path::new(&final_path).exists());
+            }
+        });
+    }
+
+    /// The `<final>.<seq>.copying` files receive_file staged for `final`.
+    fn staged_receives(final_path: &str) -> Vec<String> {
+        let path = std::path::Path::new(final_path);
+        let prefix = format!("{}.", path.file_name().unwrap().to_str().unwrap());
+        let mut staged: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().into_string().ok())
+            .filter_map(|n| {
+                let seq = n
+                    .strip_prefix(&prefix)
+                    .and_then(|rest| rest.strip_suffix(".copying"))?;
+                (!seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| format!("{}.{}.copying", final_path, seq))
+            })
+            .collect();
+        staged.sort();
+        staged
     }
 
     /// A volume that mounts on a journal ReceiveFile is still writing must not
@@ -15032,6 +15661,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .unwrap()
@@ -15051,6 +15681,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check: true,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .expect_err("a server in maintenance mode must refuse a batch delete");
@@ -15102,6 +15733,120 @@ mod tests {
         );
     }
 
+    /// Go's TestBatchDelete_WaitsForEveryReplica: a replica the master no
+    /// longer lists would miss the delete, so the delete waits for it.
+    #[tokio::test]
+    async fn test_batch_delete_waits_for_every_replica() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        {
+            let mut store = service.state.store.write().unwrap();
+            store
+                .add_volume(
+                    VolumeId(2),
+                    DiskType::HardDrive,
+                    &VolumeSpec {
+                        replica_placement: Some(
+                            crate::storage::super_block::ReplicaPlacement::from_string("001")
+                                .unwrap(),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let mut n = Needle {
+                id: NeedleId(1),
+                cookie: Cookie(0x3344),
+                data: b"hello".to_vec(),
+                data_size: 5,
+                ..Needle::default()
+            };
+            store
+                .write_volume_needle(VolumeId(2), &mut n, false)
+                .unwrap();
+            for id in [2, 3] {
+                let mut n = Needle {
+                    id: NeedleId(id),
+                    cookie: Cookie(0x3344),
+                    data: b"hello".to_vec(),
+                    data_size: 5,
+                    ..Needle::default()
+                };
+                store
+                    .write_volume_needle(VolumeId(2), &mut n, false)
+                    .unwrap();
+            }
+        }
+
+        let urls = Arc::new(std::sync::Mutex::new(vec!["127.0.0.1:1"]));
+        let min_writable_copies = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        *service.state.current_master_url.write().await =
+            crate::server::handlers::tests::spawn_lookup_master({
+                let urls = urls.clone();
+                let min_writable_copies = min_writable_copies.clone();
+                move |vid| {
+                    let locations = urls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|url| master_pb::Location {
+                            url: url.to_string(),
+                            ..Default::default()
+                        })
+                        .collect();
+                    let mut answer =
+                        crate::server::handlers::tests::lookup_answer(vid, locations, "");
+                    answer.volume_id_locations[0].min_writable_copies =
+                        min_writable_copies.load(std::sync::atomic::Ordering::SeqCst);
+                    Ok(answer)
+                }
+            })
+            .await;
+
+        let service = &service;
+        let delete = |id: u64| async move {
+            let fid = needle::FileId::new(VolumeId(2), NeedleId(id), Cookie(0x3344)).to_string();
+            let resp = service
+                .batch_delete(Request::new(volume_server_pb::BatchDeleteRequest {
+                    file_ids: vec![fid],
+                    skip_cookie_check: true,
+                    fsync: false,
+                    skip_replica_check: id == 3,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(resp.results.len(), 1, "{:?}", resp.results);
+            (resp.results[0].status, resp.results[0].error.clone())
+        };
+
+        let (status, error) = delete(1).await;
+        assert_eq!(status, 503, "{error}");
+        assert!(error.contains("replication copy count"), "{error}");
+        {
+            let store = service.state.store.read().unwrap();
+            let (_, v) = store.find_volume(VolumeId(2)).unwrap();
+            let mut n = Needle {
+                id: NeedleId(1),
+                ..Needle::default()
+            };
+            v.read_needle(&mut n)
+                .expect("needle deleted while a replica was offline");
+        }
+
+        let (status, error) = delete(3).await;
+        assert_eq!(status, 202, "a delete skipping the replica check: {error}");
+
+        urls.lock().unwrap().push("127.0.0.2:8080");
+        let (status, error) = delete(1).await;
+        assert_eq!(status, 202, "{error}");
+
+        // a volume grown degraded is complete with the copies the master asks for
+        urls.lock().unwrap().pop();
+        min_writable_copies.store(1, std::sync::atomic::Ordering::SeqCst);
+        let (status, error) = delete(2).await;
+        assert_eq!(status, 202, "{error}");
+    }
+
     /// Go's TestBatchDeleteFsyncsOnlyWhenAsked.
     #[tokio::test]
     async fn test_batch_delete_fsyncs_only_when_asked() {
@@ -15133,6 +15878,7 @@ mod tests {
                     file_ids: vec![fid.to_string()],
                     skip_cookie_check: true,
                     fsync,
+                    skip_replica_check: false,
                 }))
                 .await
                 .unwrap()
@@ -16320,6 +17066,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check: false,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .unwrap()
@@ -16403,6 +17150,7 @@ mod tests {
                 file_ids: vec![fid.to_string()],
                 skip_cookie_check: false,
                 fsync: false,
+                skip_replica_check: false,
             }))
             .await
             .unwrap()
@@ -16899,21 +17647,22 @@ mod tests {
         // The .idx sits beside the .dat. It keeps the .ecx rows the .dat holds
         // and tombstones each journaled one once, however often it was journaled.
         let mut expected_idx = ecx[..2 * NEEDLE_MAP_ENTRY_SIZE].to_vec();
-        crate::storage::idx::write_index_entry(
-            &mut expected_idx,
-            NeedleId(1),
-            Offset::default(),
-            TOMBSTONE_FILE_SIZE,
-        )
-        .unwrap();
+        for id in [1, 3] {
+            crate::storage::idx::write_index_entry(
+                &mut expected_idx,
+                NeedleId(id),
+                Offset::default(),
+                TOMBSTONE_FILE_SIZE,
+            )
+            .unwrap();
+        }
         assert_eq!(
             std::fs::read(format!("{data}/1.idx")).unwrap(),
             expected_idx
         );
         assert!(!std::path::Path::new(&format!("{idx}/1.idx")).exists());
 
-        // Needle 1 is still in the .dat, so it counts as garbage; needle 3 is not.
-        assert_decoded_volume(&service, (2, 1), &[2], &[1, 3]);
+        assert_decoded_volume(&service, (2, 2), &[2], &[1, 3]);
     }
 
     /// Collected journals land in the idx dir even when the .ecx is beside the
@@ -16933,13 +17682,21 @@ mod tests {
             size_before_needle_3
         );
         assert_decoded_volume(&service, (2, 0), &[1, 2], &[3]);
+
+        // the cut tail needle is the largest id the decode erased
+        let store = service.state.store.read().unwrap();
+        let vi = store.find_volume(VolumeId(1)).unwrap().1.volume_info();
+        assert_eq!(
+            (vi.vacuumed_max_file_key, vi.vacuumed_compaction_revision),
+            (3, 1)
+        );
     }
 
     /// A tail needle tombstoned in the .ecx itself (Go's RebuildEcxFile) is cut
-    /// from the .dat the same way, so its row must not survive either, even
-    /// when compaction fails.
+    /// from the .dat the same way, so its row loses its offset too, even when
+    /// compaction fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_volume_ec_shards_to_volume_drops_sealed_tail_tombstone() {
+    async fn test_volume_ec_shards_to_volume_cuts_sealed_tail_tombstone() {
         let (service, _tmp, data, idx, size_before_needle_3) =
             make_split_idx_ec_decode_service(&[], false).await;
         let ecx_path = format!("{idx}/1.ecx");
@@ -16959,11 +17716,19 @@ mod tests {
             std::fs::metadata(format!("{data}/1.dat")).unwrap().len(),
             size_before_needle_3
         );
+        let mut expected_idx = ecx[..2 * NEEDLE_MAP_ENTRY_SIZE].to_vec();
+        crate::storage::idx::write_index_entry(
+            &mut expected_idx,
+            NeedleId(3),
+            Offset::default(),
+            TOMBSTONE_FILE_SIZE,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read(format!("{data}/1.idx")).unwrap(),
-            ecx[..2 * NEEDLE_MAP_ENTRY_SIZE]
+            expected_idx
         );
-        assert_decoded_volume(&service, (2, 0), &[1, 2], &[3]);
+        assert_decoded_volume(&service, (2, 1), &[1, 2], &[3]);
     }
 
     /// Go compacts the decoded volume (CompactVolumeFiles), so needles deleted
@@ -17002,7 +17767,35 @@ mod tests {
             [2, 3]
         );
         assert!(idx_rows.iter().all(|(_, size)| !size.is_deleted()));
-        assert_eq!(vifs(), vifs_before, "the EC .vif is left alone");
+        // the compaction is a vacuum: it records what it could erase
+        let vif_fields = |vifs: [Option<Vec<u8>>; 2]| {
+            vifs.map(|vif| {
+                vif.map(|vif| {
+                    let mut v: serde_json::Value = serde_json::from_slice(&vif).unwrap();
+                    let obj = v.as_object_mut().unwrap();
+                    let record = (
+                        obj.remove("vacuumedMaxFileKey"),
+                        obj.remove("vacuumedCompactionRevision"),
+                    );
+                    obj.remove("bytesOffset");
+                    (v, record)
+                })
+            })
+        };
+        let (after, before) = (vif_fields(vifs()), vif_fields(vifs_before));
+        for (after, before) in after.iter().zip(before.iter()) {
+            assert_eq!(
+                after.as_ref().map(|(v, _)| v),
+                before.as_ref().map(|(v, _)| v),
+                "the EC .vif is left alone"
+            );
+            if let Some((_, record)) = after {
+                assert_eq!(
+                    record,
+                    &(Some(serde_json::json!("3")), Some(serde_json::json!(1)))
+                );
+            }
+        }
 
         assert_decoded_volume(&service, (2, 0), &[2, 3], &[1]);
     }
@@ -17525,6 +18318,7 @@ mod tests {
                 file_ids: vec!["1,b00003344".to_string()],
                 skip_cookie_check: false,
                 fsync: false,
+                skip_replica_check: false,
             })
         };
 
@@ -17575,6 +18369,7 @@ mod tests {
                     file_ids: vec!["2,b00003344".to_string()],
                     skip_cookie_check,
                     fsync: false,
+                    skip_replica_check: false,
                 }))
                 .await
                 .unwrap()

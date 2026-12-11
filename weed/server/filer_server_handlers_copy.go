@@ -20,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -156,6 +157,11 @@ func (fs *FilerServer) copy(ctx context.Context, w http.ResponseWriter, r *http.
 			writeJsonError(w, r, http.StatusConflict, err)
 			return
 		}
+		if fs.filer.FilerConf.WormEnforced(string(finalDstPath), dstEntry.WORMEnforcedAtTsNs) {
+			err = fmt.Errorf("cannot copy over write-once entry '%s': %s", finalDstPath, constants.ErrMsgOperationNotPermitted)
+			writeJsonError(w, r, http.StatusForbidden, err)
+			return
+		}
 	}
 	if err = validateCopyDestinationPreconditions(preconditions, existingDstEntry); err != nil {
 		writeJsonError(w, r, http.StatusPreconditionFailed, err)
@@ -196,6 +202,10 @@ func (fs *FilerServer) copy(ctx context.Context, w http.ResponseWriter, r *http.
 	// Pass o_excl = !overwrite so the default copy refuses to replace an
 	// existing destination, while overwrite=true updates the pre-created target.
 	if createErr := fs.filer.CreateEntry(ctx, newEntry, nil, !overwrite, false, nil, false, fs.filer.MaxFilenameLength); createErr != nil {
+		// The copied chunks are kept. CreateEntry can fail after it stored the
+		// entry (the entry stays when only its parent folders could not be
+		// created), and a lookup of the destination now cannot tell an entry
+		// that was never stored from one that was stored and renamed since.
 		err = fmt.Errorf("failed to create copied entry from '%s' to '%s': %w", src, dst, createErr)
 		writeJsonError(w, r, http.StatusInternalServerError, err)
 		return
@@ -517,16 +527,6 @@ func (fs *FilerServer) copyChunks(ctx context.Context, srcChunks []*filer_pb.Fil
 		return nil, fmt.Errorf("failed to lookup volume locations: %w", err)
 	}
 
-	// Parallel chunk copying with concurrency control using errgroup
-	const maxConcurrentChunks = 8 // Match SeaweedFS standard for parallel operations
-
-	// Pre-allocate result slice to maintain order
-	newChunks := make([]*filer_pb.FileChunk, len(srcChunks))
-
-	// Use errgroup for cleaner concurrency management
-	g, gCtx := errgroup.WithContext(ctx)
-	g.SetLimit(maxConcurrentChunks) // Limit concurrent goroutines
-
 	// Validate that all chunk locations are available before starting any concurrent work
 	for _, chunk := range srcChunks {
 		volumeId := chunk.Fid.VolumeId
@@ -536,50 +536,104 @@ func (fs *FilerServer) copyChunks(ctx context.Context, srcChunks []*filer_pb.Fil
 		}
 	}
 
-	glog.V(2).InfofCtx(ctx, "FilerServer.copyChunks: starting parallel copy of %d chunks with max concurrency %d", len(srcChunks), maxConcurrentChunks)
+	glog.V(2).InfofCtx(ctx, "FilerServer.copyChunks: starting parallel copy of %d chunks with max concurrency %d", len(srcChunks), maxConcurrentChunkCopies)
 
-	// Launch goroutines for each chunk
-	for i, srcChunk := range srcChunks {
-		// Capture loop variables for goroutine closure
-		chunkIndex := i
-		chunk := srcChunk
-		chunkLocations := volumeLocationsMap[srcChunk.Fid.VolumeId]
+	newChunks, err := fs.copyChunksInParallel(ctx, len(srcChunks), func(ctx context.Context, chunkIndex int) (*filer_pb.FileChunk, error) {
+		chunk := srcChunks[chunkIndex]
+		glog.V(3).InfofCtx(ctx, "FilerServer.copyChunks: copying chunk %d/%d, size=%d", chunkIndex+1, len(srcChunks), chunk.Size)
 
-		g.Go(func() error {
-			glog.V(3).InfofCtx(gCtx, "FilerServer.copyChunks: copying chunk %d/%d, size=%d", chunkIndex+1, len(srcChunks), chunk.Size)
-
-			// Use streaming copy to avoid loading entire chunk into memory
-			newChunk, err := fs.streamCopyChunk(gCtx, chunk, so, client, chunkLocations)
-			if err != nil {
-				return fmt.Errorf("failed to copy chunk %d (%s): %w", chunkIndex+1, chunk.GetFileIdString(), err)
-			}
-
-			// Store result at correct index to maintain order
-			newChunks[chunkIndex] = newChunk
-
-			glog.V(4).InfofCtx(gCtx, "FilerServer.copyChunks: successfully copied chunk %d/%d", chunkIndex+1, len(srcChunks))
-			return nil
-		})
-	}
-
-	// Wait for all chunks to complete and return first error (if any)
-	if err := g.Wait(); err != nil {
-		return nil, err
-	}
-
-	// Verify all chunks were copied (shouldn't happen if no errors, but safety check)
-	for i, chunk := range newChunks {
-		if chunk == nil {
-			return nil, fmt.Errorf("chunk %d was not copied (internal error)", i)
+		// Use streaming copy to avoid loading entire chunk into memory
+		newChunk, err := fs.streamCopyChunk(ctx, chunk, so, client, volumeLocationsMap[chunk.Fid.VolumeId])
+		if err != nil {
+			return nil, fmt.Errorf("failed to copy chunk %d (%s): %w", chunkIndex+1, chunk.GetFileIdString(), err)
 		}
+
+		glog.V(4).InfofCtx(ctx, "FilerServer.copyChunks: successfully copied chunk %d/%d", chunkIndex+1, len(srcChunks))
+		return newChunk, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	glog.V(2).InfofCtx(ctx, "FilerServer.copyChunks: successfully completed parallel copy of %d chunks", len(srcChunks))
 	return newChunks, nil
 }
 
+// maxConcurrentChunkCopies bounds the chunk copies one request runs at once.
+const maxConcurrentChunkCopies = 8
+
+// copyChunksInParallel runs copyOne for chunk indexes 0..n-1, at most
+// maxConcurrentChunkCopies at a time, and returns the copied chunks in index
+// order.
+//
+// The first failure cancels the copies still running and starts no further
+// one, and so does the end of the request, which fails the copy even when it
+// comes after the last chunk. Once the copies have all returned, the chunks
+// they wrote are deleted, since the failed request leaves no entry that holds
+// them.
+func (fs *FilerServer) copyChunksInParallel(ctx context.Context, n int, copyOne func(ctx context.Context, chunkIndex int) (*filer_pb.FileChunk, error)) ([]*filer_pb.FileChunk, error) {
+	// Pre-allocate result slice to maintain order
+	newChunks := make([]*filer_pb.FileChunk, n)
+
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(maxConcurrentChunkCopies)
+
+	started := 0
+	for ; started < n && gCtx.Err() == nil; started++ {
+		chunkIndex := started
+		g.Go(func() error {
+			// g.Go may have waited for a free slot until after the failure
+			if gCtx.Err() != nil {
+				return context.Cause(gCtx)
+			}
+			newChunk, err := copyOne(gCtx, chunkIndex)
+			if err != nil {
+				return err
+			}
+			if newChunk == nil {
+				return fmt.Errorf("chunk %d was not copied (internal error)", chunkIndex)
+			}
+			// Store result at correct index to maintain order
+			newChunks[chunkIndex] = newChunk
+			return nil
+		})
+	}
+
+	// Wait for every started copy and return the first error (if any)
+	err := g.Wait()
+	if err == nil && (started < n || ctx.Err() != nil) {
+		// The request ended: some copies were never started, or every copy is
+		// done and no entry will be written for them
+		err = fmt.Errorf("copied %d of %d chunks: %w", started, n, context.Cause(ctx))
+	}
+	if err != nil {
+		fs.deleteCopiedChunks(ctx, newChunks)
+		return nil, err
+	}
+	return newChunks, nil
+}
+
+// deleteCopiedChunks removes chunks a copy wrote for an entry that was never
+// written. It is best-effort: the deletions are queued like those of any
+// replaced chunk, and never change the error the client is answered with.
+func (fs *FilerServer) deleteCopiedChunks(ctx context.Context, chunks []*filer_pb.FileChunk) {
+	written := make([]*filer_pb.FileChunk, 0, len(chunks))
+	for _, chunk := range chunks {
+		if chunk != nil {
+			written = append(written, chunk)
+		}
+	}
+	if len(written) == 0 {
+		return
+	}
+	glog.V(1).InfofCtx(ctx, "copy failed, deleting %d chunks it wrote", len(written))
+	// A client that gave up is the usual reason a copy fails, and resolving a
+	// manifest chunk must not fail along with its request.
+	fs.filer.DeleteUncommittedChunks(context.WithoutCancel(ctx), written)
+}
+
 // copyChunksWithManifest handles copying chunks that include manifest chunks
-func (fs *FilerServer) copyChunksWithManifest(ctx context.Context, srcChunks []*filer_pb.FileChunk, so *operation.StorageOption, client *http.Client) ([]*filer_pb.FileChunk, error) {
+func (fs *FilerServer) copyChunksWithManifest(ctx context.Context, srcChunks []*filer_pb.FileChunk, so *operation.StorageOption, client *http.Client) (_ []*filer_pb.FileChunk, err error) {
 	if len(srcChunks) == 0 {
 		return nil, nil
 	}
@@ -590,6 +644,13 @@ func (fs *FilerServer) copyChunksWithManifest(ctx context.Context, srcChunks []*
 	manifestChunks, nonManifestChunks := filer.SeparateManifestChunks(srcChunks)
 
 	var newChunks []*filer_pb.FileChunk
+	// A step that fails leaves the chunks of the steps before it with no entry
+	// to hold them.
+	defer func() {
+		if err != nil {
+			fs.deleteCopiedChunks(ctx, newChunks)
+		}
+	}()
 
 	// First, copy all non-manifest chunks directly
 	if len(nonManifestChunks) > 0 {
@@ -627,6 +688,8 @@ func (fs *FilerServer) copyChunksWithManifest(ctx context.Context, srcChunks []*
 		// Create a new manifest chunk that references the copied data chunks
 		newManifestChunk, err := fs.createManifestChunk(ctx, newResolvedChunks, manifestChunk, so, client)
 		if err != nil {
+			// No manifest lists these yet, so they are deleted on their own.
+			fs.deleteCopiedChunks(ctx, newResolvedChunks)
 			return nil, fmt.Errorf("failed to create new manifest chunk: %w", err)
 		}
 
@@ -668,6 +731,7 @@ func (fs *FilerServer) createManifestChunk(ctx context.Context, dataChunks []*fi
 		// Upload the manifest data
 		err = fs.uploadData(ctx, reader, urlLocation, string(auth), client)
 		if err != nil {
+			fs.deleteCopiedChunks(ctx, []*filer_pb.FileChunk{{FileId: fileId}})
 			return nil, fmt.Errorf("failed to upload manifest data: %w", err)
 		}
 
@@ -788,17 +852,26 @@ func (fs *FilerServer) streamCopyChunk(ctx context.Context, srcChunk *filer_pb.F
 
 		// Success - create chunk metadata
 		newChunk := &filer_pb.FileChunk{
-			FileId: fileId,
-			Offset: srcChunk.Offset,
-			Size:   srcChunk.Size,
-			ETag:   srcChunk.ETag,
+			FileId:       fileId,
+			Offset:       srcChunk.Offset,
+			Size:         srcChunk.Size,
+			ETag:         srcChunk.ETag,
+			ModifiedTsNs: srcChunk.ModifiedTsNs,
+			CipherKey:    srcChunk.CipherKey,
+			// a plain gzip needle arrives decompressed; ciphertext is copied as stored
+			IsCompressed: srcChunk.IsCompressed && len(srcChunk.CipherKey) > 0,
+			SseType:      srcChunk.SseType,
+			SseMetadata:  srcChunk.SseMetadata,
 		}
 
 		glog.V(4).InfofCtx(ctx, "FilerServer.streamCopyChunk: successfully streamed %d bytes", srcChunk.Size)
 		return newChunk, nil
 	}
 
-	// All locations failed
+	// All locations failed. A write that failed can still have stored the needle:
+	// a volume server answers 5xx after its local write when a replica fails, and
+	// a cancelled request loses the answer. Nothing will reference this file id.
+	fs.deleteCopiedChunks(ctx, []*filer_pb.FileChunk{{FileId: fileId}})
 	return nil, fmt.Errorf("failed to stream copy chunk from any location: %w", lastErr)
 }
 
@@ -837,7 +910,11 @@ func (fs *FilerServer) performStreamCopy(ctx context.Context, srcUrl, srcAuth, d
 	if err != nil {
 		return fmt.Errorf("failed to create destination request: %v", err)
 	}
+	// A ciphertext needle is longer than the chunk's clear size.
 	dstReq.ContentLength = int64(expectedSize)
+	if resp.ContentLength >= 0 {
+		dstReq.ContentLength = resp.ContentLength
+	}
 
 	// Set authorization header if provided
 	if auth != "" {

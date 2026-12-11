@@ -24,18 +24,18 @@ func TestLoadNamespaceMetadataTreatsMissingAttributeAsAbsent(t *testing.T) {
 	// A stray directory where a namespace would live, with no metadata on it.
 	filer.Put(GetTableBucketPath("bkt"), "stray", nil)
 
-	if _, err := handler.loadNamespaceMetadata(ctx, client, "bkt", "stray"); !errors.Is(err, filer_pb.ErrNotFound) {
+	if _, _, err := handler.loadNamespaceMetadata(ctx, client, "bkt", "stray"); !errors.Is(err, filer_pb.ErrNotFound) {
 		t.Fatalf("loadNamespaceMetadata on a directory without metadata = %v, want ErrNotFound", err)
 	}
 
-	if _, err := handler.loadNamespaceMetadata(ctx, client, "bkt", "absent"); !errors.Is(err, filer_pb.ErrNotFound) {
+	if _, _, err := handler.loadNamespaceMetadata(ctx, client, "bkt", "absent"); !errors.Is(err, filer_pb.ErrNotFound) {
 		t.Fatalf("loadNamespaceMetadata on a missing directory = %v, want ErrNotFound", err)
 	}
 
 	filer.Put(GetTableBucketPath("bkt"), "real", map[string][]byte{
 		ExtendedKeyMetadata: []byte(`{"namespace":["real"],"ownerAccountId":"000000000000"}`),
 	})
-	metadata, err := handler.loadNamespaceMetadata(ctx, client, "bkt", "real")
+	metadata, _, err := handler.loadNamespaceMetadata(ctx, client, "bkt", "real")
 	if err != nil {
 		t.Fatalf("loadNamespaceMetadata on a real namespace: %v", err)
 	}

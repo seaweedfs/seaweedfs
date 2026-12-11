@@ -60,7 +60,10 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 			writeJsonError(w, r, util.HttpStatusCancelled, err)
 		case strings.HasSuffix(errStr, "is a file") || strings.HasSuffix(errStr, "already exists"):
 			writeJsonError(w, r, http.StatusConflict, err)
-		case errStr == constants.ErrMsgBadDigest,
+		case strings.HasPrefix(errStr, constants.ErrMsgSaveInsideTooLarge):
+			writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)
+		case strings.HasPrefix(errStr, constants.ErrMsgInvalidOffset),
+			errStr == constants.ErrMsgBadDigest,
 			errStr == constants.ErrMsgAppendSaveInsideChunked,
 			errStr == constants.ErrMsgAppendInlineMode,
 			errStr == constants.ErrMsgOffsetWriteInline,
@@ -103,20 +106,7 @@ func (fs *FilerServer) doPostAutoChunk(ctx context.Context, w http.ResponseWrite
 	}
 
 	if so.SaveInside {
-		buf := bufPool.Get().(*bytes.Buffer)
-		buf.Reset()
-		if _, err := buf.ReadFrom(part1); err != nil {
-			bufPool.Put(buf)
-			return nil, nil, fmt.Errorf("read input: %w", err)
-		}
-		md5bytes = util.Md5(buf.Bytes())
-		if contentMd5Mismatch(util.BodyMd5Of(md5bytes, buf.Bytes()), r.Header.Get("Content-Md5")) {
-			bufPool.Put(buf)
-			return nil, nil, errors.New(constants.ErrMsgBadDigest)
-		}
-		filerResult, replyerr, _ = fs.saveMetaData(ctx, r, fileName, contentType, so, chunkSize, md5bytes, nil, int64(buf.Len()), buf.Bytes())
-		bufPool.Put(buf)
-		return
+		return fs.saveInsideEntry(ctx, r, part1, fileName, contentType, so, chunkSize)
 	}
 
 	fileChunks, md5Hash, chunkOffset, err, smallContent := fs.uploadRequestToChunks(ctx, w, r, part1, chunkSize, fileName, contentType, contentLength, so)
@@ -150,6 +140,10 @@ func (fs *FilerServer) doPutAutoChunk(ctx context.Context, w http.ResponseWriter
 		return nil, nil, err
 	}
 
+	if so.SaveInside {
+		return fs.saveInsideEntry(ctx, r, r.Body, fileName, contentType, so, chunkSize)
+	}
+
 	fileChunks, md5Hash, chunkOffset, err, smallContent := fs.uploadRequestToChunks(ctx, w, r, r.Body, chunkSize, fileName, contentType, contentLength, so)
 
 	if err != nil {
@@ -168,6 +162,50 @@ func (fs *FilerServer) doPutAutoChunk(ctx context.Context, w http.ResponseWriter
 	}
 
 	return
+}
+
+// saveInsideMaxBytes bounds a body stored as inline content, which is held in
+// memory whole; config files are far smaller.
+const saveInsideMaxBytes = 16 << 20
+
+// saveInsideEntry stores the whole body as the entry's inline content, as
+// /etc files and saveInside=true uploads are kept, with no chunks.
+func (fs *FilerServer) saveInsideEntry(ctx context.Context, r *http.Request, body io.Reader, fileName, contentType string, so *operation.StorageOption, chunkSize int32) (filerResult *FilerPostResult, md5bytes []byte, replyerr error) {
+	// Inline content is always written whole, so an offset into it cannot be honoured.
+	if offset, err := requestOffset(r); err != nil {
+		return nil, nil, err
+	} else if offset > 0 {
+		return nil, nil, errors.New(constants.ErrMsgOffsetWriteInline)
+	}
+	buf := bufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer bufPool.Put(buf)
+	if _, err := buf.ReadFrom(io.LimitReader(body, saveInsideMaxBytes+1)); err != nil {
+		return nil, nil, fmt.Errorf("read input: %w", err)
+	}
+	if buf.Len() > saveInsideMaxBytes {
+		return nil, nil, fmt.Errorf("%s: over %d bytes", constants.ErrMsgSaveInsideTooLarge, saveInsideMaxBytes)
+	}
+	md5bytes = util.Md5(buf.Bytes())
+	if contentMd5Mismatch(util.BodyMd5Of(md5bytes, buf.Bytes()), r.Header.Get("Content-Md5")) {
+		return nil, nil, errors.New(constants.ErrMsgBadDigest)
+	}
+	filerResult, replyerr, _ = fs.saveMetaData(ctx, r, fileName, contentType, so, chunkSize, md5bytes, nil, int64(buf.Len()), buf.Bytes())
+	return
+}
+
+// requestOffset parses ?offset, which when present must be a non-negative integer.
+func requestOffset(r *http.Request) (int64, error) {
+	query := r.URL.Query()
+	if !query.Has("offset") {
+		return 0, nil
+	}
+	offset := query.Get("offset")
+	n, err := strconv.ParseInt(offset, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s: '%s'", constants.ErrMsgInvalidOffset, offset)
+	}
+	return n, nil
 }
 
 func isAppend(r *http.Request) bool {
@@ -334,81 +372,85 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 				replyerr = errors.New(constants.ErrMsgAppendInlineMode)
 				return
 			}
-			if entry.FileSize > uint64(len(entry.Content)) {
-				replyerr = fmt.Errorf("inline file %q has inconsistent size: metadata=%d content=%d", path, entry.FileSize, len(entry.Content))
+			entry.Mtime = time.Now()
+			// An empty append changes no content and keeps its digests.
+			if chunkOffset > 0 {
+				entry.ClearContentDigest()
+			}
+			// The append starts at the file's size. A truncate or setstat may
+			// have changed it without rewriting the content: content past the
+			// size is cut off, and a gap after the content reads as zeros.
+			if entry.FileSize > math.MaxInt64 || chunkOffset > math.MaxInt64-int64(entry.FileSize) {
+				replyerr = fmt.Errorf("inline file %q is too large to append to: size=%d append=%d", path, entry.FileSize, chunkOffset)
 				return
 			}
-
-			entry.Mtime = time.Now()
-			entry.Md5 = nil
-			oldContentSize := int64(len(entry.Content))
+			fileSize := int64(entry.FileSize)
+			fileContent := entry.Content
+			if int64(len(fileContent)) > fileSize {
+				fileContent = fileContent[:fileSize]
+			}
 
 			switch {
+			case content != nil && (int64(len(content)) != chunkOffset || len(fileChunks) != 0):
+				replyerr = fmt.Errorf("invalid buffered inline append: size=%d offset=%d chunks=%d", len(content), chunkOffset, len(fileChunks))
+				return
+			case chunkOffset == 0 && len(fileChunks) == 0:
+				// An empty append must not migrate an inline file, even if the
+				// current threshold is disabled or lower than the file's size.
+				if int64(len(entry.Content)) == fileSize {
+					entry.Md5 = util.Md5(entry.Content)
+				}
+				newChunks = nil
+				inlineAppendHandled = true
+			case content != nil && fs.option.SaveToFilerLimit > 0 && chunkOffset < fs.option.SaveToFilerLimit-fileSize:
+				combinedContent := make([]byte, fileSize+chunkOffset)
+				copy(combinedContent, fileContent)
+				copy(combinedContent[fileSize:], content)
+				entry.Content = combinedContent
+				entry.Chunks = nil
+				entry.FileSize = uint64(len(combinedContent))
+				entry.Md5 = util.Md5(combinedContent)
+				newChunks = nil
+				inlineAppendHandled = true
 			case content != nil:
-				if int64(len(content)) != chunkOffset || len(fileChunks) != 0 {
-					replyerr = fmt.Errorf("invalid buffered inline append: size=%d offset=%d chunks=%d", len(content), chunkOffset, len(fileChunks))
+				// The file grew after the upload path chose inline buffering.
+				// Store this append as chunks, then convert the file as below.
+				if chunkSize <= 0 {
+					replyerr = fmt.Errorf("invalid chunk size %d for inline append promotion", chunkSize)
 					return
 				}
-				combinedSize := oldContentSize + int64(len(content))
-				if len(content) == 0 || (fs.option.SaveToFilerLimit > 0 && combinedSize < fs.option.SaveToFilerLimit) {
-					combinedContent := make([]byte, 0, combinedSize)
-					combinedContent = append(combinedContent, entry.Content...)
-					combinedContent = append(combinedContent, content...)
-					entry.Content = combinedContent
-					entry.Chunks = nil
-					entry.FileSize = uint64(combinedSize)
-					entry.Md5 = util.Md5(combinedContent)
-					newChunks = nil
-					inlineAppendHandled = true
-				} else {
-					// The file grew after the upload path chose inline buffering. Promote
-					// the complete current file and this append as one chunk stream.
-					combinedContent := make([]byte, 0, combinedSize)
-					combinedContent = append(combinedContent, entry.Content...)
-					combinedContent = append(combinedContent, content...)
-					fileChunks, _, chunkOffset, replyerr, _ = fs.uploadReaderToChunks(ctx, r, bytes.NewReader(combinedContent), 0, chunkSize, fileName, contentType, true, so)
-					if replyerr != nil {
-						return
-					}
-					if chunkOffset != combinedSize {
-						uncommittedChunks = fileChunks
-						replyerr = fmt.Errorf("promoted inline append size mismatch: uploaded=%d expected=%d", chunkOffset, combinedSize)
-						return
-					}
-					entry.Content = nil
-					entry.FileSize = uint64(chunkOffset)
-					newChunks = fileChunks
-					uncommittedChunks = fileChunks
-					inlineAppendHandled = true
-					inlineAppendConverted = true
+				var uploadErr error
+				fileChunks, _, chunkOffset, uploadErr, _ = fs.uploadReaderToChunks(ctx, r, bytes.NewReader(content), 0, chunkSize, fileName, contentType, true, so)
+				if uploadErr != nil {
+					replyerr = uploadErr
+					return
 				}
+				uncommittedChunks = fileChunks
+				if chunkOffset != int64(len(content)) {
+					replyerr = fmt.Errorf("promoted inline append size mismatch: uploaded=%d expected=%d", chunkOffset, len(content))
+					return
+				}
+				fallthrough
 			case len(fileChunks) > 0:
-				prefixChunks, _, prefixOffset, uploadErr, _ := fs.uploadReaderToChunks(ctx, r, bytes.NewReader(entry.Content), 0, chunkSize, fileName, contentType, true, so)
+				prefixChunks, _, prefixOffset, uploadErr, _ := fs.uploadReaderToChunks(ctx, r, bytes.NewReader(fileContent), 0, chunkSize, fileName, contentType, true, so)
 				if uploadErr != nil {
 					replyerr = uploadErr
 					return
 				}
 				uncommittedChunks = append(append([]*filer_pb.FileChunk(nil), fileChunks...), prefixChunks...)
-				if prefixOffset != oldContentSize {
-					replyerr = fmt.Errorf("converted inline content size mismatch: uploaded=%d expected=%d", prefixOffset, oldContentSize)
+				if prefixOffset != int64(len(fileContent)) {
+					replyerr = fmt.Errorf("converted inline content size mismatch: uploaded=%d expected=%d", prefixOffset, len(fileContent))
 					return
 				}
 				for _, chunk := range fileChunks {
-					chunk.Offset += oldContentSize
+					chunk.Offset += fileSize
 				}
 				newChunks = append(append([]*filer_pb.FileChunk(nil), prefixChunks...), fileChunks...)
 				entry.Content = nil
-				entry.FileSize = uint64(oldContentSize) + uint64(chunkOffset)
+				entry.FileSize = uint64(fileSize) + uint64(chunkOffset)
 				inlineAppendHandled = true
 				inlineAppendConverted = true
 				uncommittedChunks = newChunks
-			case chunkOffset == 0:
-				// An empty append must not migrate an inline file, even if the
-				// current threshold is disabled or lower than the file's size.
-				entry.FileSize = uint64(oldContentSize)
-				entry.Md5 = util.Md5(entry.Content)
-				newChunks = nil
-				inlineAppendHandled = true
 			default:
 				replyerr = fmt.Errorf("inline append has no content or uploaded chunks")
 				return
@@ -417,7 +459,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 
 		if !inlineAppendHandled {
 			entry.Mtime = time.Now()
-			entry.Md5 = nil
+			if chunkOffset > 0 {
+				entry.ClearContentDigest()
+			}
 			// New request chunks start at offset zero; append them after the
 			// existing chunk-backed file.
 			if isAppend {
@@ -479,7 +523,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	}
 	entry.Chunks = mergedChunks
 	if isOffsetWrite {
-		entry.Md5 = nil
+		entry.ClearContentDigest()
 		entry.FileSize = entry.Size()
 	}
 

@@ -140,7 +140,7 @@ func (opt *FastPathOptimizer) CollectDataSourcesWithTimeFilter(ctx context.Conte
 
 		// Count live log files (excluding those converted to parquet)
 		parquetSources := opt.engine.extractParquetSourceFiles(dataSources.ParquetFiles[partitionPath])
-		liveLogCount, liveLogErr := opt.engine.countLiveLogRowsExcludingParquetSources(ctx, partitionPath, parquetSources)
+		liveLogCount, liveLogErr := opt.engine.countLiveLogRowsExcludingParquetSources(ctx, hybridScanner, partitionPath, parquetSources)
 		if liveLogErr != nil {
 			return dataSources, DataSourceError{
 				Source: "live_log_count",
@@ -174,7 +174,7 @@ func (opt *FastPathOptimizer) CollectDataSourcesWithTimeFilter(ctx context.Conte
 				if hybridScanner.brokerClient != nil {
 					entries, err := hybridScanner.brokerClient.GetUnflushedMessages(ctx, hybridScanner.topic.Namespace, hybridScanner.topic.Name, partition, 0)
 					if err == nil {
-						dataSources.BrokerUnflushedCount += int64(len(entries))
+						dataSources.BrokerUnflushedCount += hybridScanner.countRows(entries)
 						if isDebugMode(ctx) {
 							fmt.Printf("  Found %d unflushed broker messages\n", len(entries))
 						}
@@ -682,6 +682,10 @@ func (e *SQLEngine) tryFastParquetAggregationWithPlan(ctx context.Context, hybri
 	// Step 1: Determine strategy
 	strategy := optimizer.DetermineStrategy(aggregations)
 	if !strategy.CanUseFastPath {
+		return nil, false
+	}
+	// the statistics are of partition-directory parquet and logs, which hold none of a table's rows
+	if table, err := hybridScanner.topicTable(ctx); err != nil || table != nil {
 		return nil, false
 	}
 

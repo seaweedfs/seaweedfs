@@ -63,6 +63,32 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 		fsync = true
 	}
 
+	// localWriteFailure is the error of a refused or failed local write. A
+	// read-only refusal with no replica and no fsync is proof nothing was appended.
+	localWriteFailure := func(localErr error) error {
+		if errors.Is(localErr, storage.ErrorReadOnly) && len(remoteLocations) == 0 && !fsync && r.FormValue("type") != "replicate" {
+			localErr = fmt.Errorf("%w: %w", ErrorWriteRefused, localErr)
+		}
+		return localErr
+	}
+
+	// A local volume that already refuses writes would fail the local leg while
+	// the replicas, running concurrently, kept a needle nothing references. Refuse
+	// before the fan-out starts. A replicate request is the primary's forward and
+	// goes on to the write, which refuses the same way.
+	if vol != nil && r.FormValue("type") != "replicate" {
+		start := time.Now()
+		if refusal := vol.CheckWritable(); refusal != nil {
+			// Counted like the local write it replaces, which observed the
+			// refusal in the request histogram and the error counter.
+			stats.VolumeServerRequestHistogram.WithLabelValues(stats.WriteToLocalDisk).Observe(time.Since(start).Seconds())
+			stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorWriteToLocalDisk).Inc()
+			refusal = fmt.Errorf("failed to write to local disk: %w", refusal)
+			glog.V(0).Infoln(refusal)
+			return false, localWriteFailure(refusal)
+		}
+	}
+
 	replicaCount := len(remoteLocations)
 
 	if replicaCount > 0 {
@@ -207,10 +233,7 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 	wg.Wait()
 
 	if localErr != nil {
-		if errors.Is(localErr, storage.ErrorReadOnly) && replicaCount == 0 && !fsync && r.FormValue("type") != "replicate" {
-			localErr = fmt.Errorf("%w: %w", ErrorWriteRefused, localErr)
-		}
-		return false, localErr
+		return false, localWriteFailure(localErr)
 	}
 	if remoteErr != nil {
 		return false, remoteErr
@@ -236,6 +259,12 @@ func replicateTo(ctx context.Context, uploader *operation.Uploader, data []byte,
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	_, err := uploader.UploadData(ctx, data, option)
+	return replicaDeadlineError(ctx, bound, err)
+}
+
+// replicaDeadlineError reports the failure of a forward that ran into its
+// bound as a deadline, also when the transport words it otherwise.
+func replicaDeadlineError(ctx context.Context, bound time.Duration, err error) error {
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("%w after %v: %v", context.DeadlineExceeded, bound, err)
 	}
@@ -288,8 +317,9 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 	stats.VolumeServerReplicationTargets.Observe(float64(replicaCount))
 
 	if replicaCount > 0 { //send to other replica locations
+		bound := replicaRequestTimeout
 		// background, not r.Context(): a client disconnect must not orphan replica deletes
-		if err = DistributedOperation(context.Background(), remoteLocations, func(ctx context.Context, location operation.Location) error {
+		if err = DistributedOperation(context.Background(), remoteLocations, func(_ context.Context, location operation.Location) error {
 			query := "?type=replicate"
 			if fsync {
 				query += "&fsync=true"
@@ -301,7 +331,14 @@ func ReplicatedDelete(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOp
 			if jwt != "" && (!strings.HasPrefix(url, "https://") || !util_http.GetGlobalHttpClient().IsTLSVerified()) {
 				return fmt.Errorf("refusing to forward delete authorization to %s without HTTPS", location.Url)
 			}
-			return util_http.Delete(url, string(jwt))
+			// Bounded as a write forward is, so a peer that never answers
+			// does not hold the delete for the transport's header timeout.
+			// Not derived from DistributedOperation's context, which ends
+			// when another replica fails: the needle is gone here already,
+			// so each replica must still be asked to drop its copy.
+			ctx, cancel := context.WithTimeout(context.Background(), bound)
+			defer cancel()
+			return replicaDeadlineError(ctx, bound, util_http.Delete(ctx, url, string(jwt)))
 		}); err != nil {
 			reason := classifyReplicationError(err)
 			stats.VolumeServerReplicationFailures.WithLabelValues(stats.ReplicationOpDelete, reason).Inc()

@@ -27,6 +27,10 @@ var errStalePlan = errors.New("stale plan: table head changed since planning")
 // concurrent metadata version change (compare-and-swap failure).
 var errMetadataVersionConflict = errors.New("metadata version conflict")
 
+// errCommitOutcomeUnknown is an update of the table entry that failed without
+// an answer, which the filer may still have applied.
+var errCommitOutcomeUnknown = errors.New("commit outcome unknown")
+
 // ---------------------------------------------------------------------------
 // Operation: Expire Snapshots
 // ---------------------------------------------------------------------------
@@ -533,10 +537,10 @@ func (h *Handler) rewriteManifests(
 		dir, fileName string
 	}
 	var writtenArtifacts []artifact
-	committed := false
+	keepArtifacts := false
 
 	defer func() {
-		if committed || len(writtenArtifacts) == 0 {
+		if keepArtifacts || len(writtenArtifacts) == 0 {
 			return
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -637,10 +641,12 @@ func (h *Handler) rewriteManifests(
 		)
 	})
 	if err != nil {
+		// a commit that may have landed references what was written, so orphan removal decides
+		keepArtifacts = errors.Is(err, errCommitOutcomeUnknown)
 		return "", nil, fmt.Errorf("commit manifest rewrite: %w", err)
 	}
 
-	committed = true
+	keepArtifacts = true
 	metrics := map[string]int64{
 		MetricManifestsRewritten: manifestsRewritten,
 		MetricEntriesTotal:       int64(totalEntries),
@@ -661,6 +667,37 @@ func (h *Handler) commitWithRetry(
 	filerClient filer_pb.SeaweedFilerClient,
 	bucketName, tablePath, currentMetadataFileName string,
 	config Config,
+	mutate func(currentMeta table.Metadata, builder *table.MetadataBuilder) error,
+) error {
+	return h.commitWithOptions(ctx, filerClient, bucketName, tablePath, currentMetadataFileName, config, commitOptions{}, mutate)
+}
+
+// commitOptions adjust commitWithRetry for one caller.
+type commitOptions struct {
+	// save is how the metadata file is written
+	save saveOptions
+	// beforeUpdate runs once the metadata file is saved, right before the
+	// table update; its error stops the commit
+	beforeUpdate func() error
+	// fence is an attribute of the table entry that refuses the update
+	fence string
+	// held is the table lock the caller holds for the whole commit
+	held s3tables.TableLock
+	// catalog changes the catalog entry in the same write as the metadata
+	// pointer; its error stops the commit
+	catalog func(entry *filer_pb.Entry) error
+}
+
+// errTableLockLost is a table update the filer refused because the caller's
+// table lock is no longer held; nothing was written.
+var errTableLockLost = errors.New("table lock lost")
+
+func (h *Handler) commitWithOptions(
+	ctx context.Context,
+	filerClient filer_pb.SeaweedFilerClient,
+	bucketName, tablePath, currentMetadataFileName string,
+	config Config,
+	opts commitOptions,
 	mutate func(currentMeta table.Metadata, builder *table.MetadataBuilder) error,
 ) error {
 	maxRetries := config.MaxCommitRetries
@@ -728,21 +765,32 @@ func (h *Handler) commitWithRetry(
 
 		// Save new metadata file
 		metaDir := path.Join(s3tables.TablesPath, bucketName, dataPath, "metadata")
-		if err := saveFilerFile(ctx, filerClient, metaDir, newMetadataFileName, metadataBytes); err != nil {
+		if err := saveFilerFileWith(ctx, filerClient, metaDir, newMetadataFileName, metadataBytes, opts.save); err != nil {
 			return fmt.Errorf("save metadata file (attempt %d): %w", attempt, err)
+		}
+		if opts.beforeUpdate != nil {
+			if err := opts.beforeUpdate(); err != nil {
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = deleteFilerFile(cleanupCtx, filerClient, metaDir, newMetadataFileName)
+				cleanupCancel()
+				return fmt.Errorf("before table update (attempt %d): %w", attempt, err)
+			}
 		}
 
 		// Update the table entry's xattr with new metadata (CAS on version)
 		tableDir := path.Join(s3tables.TablesPath, bucketName, tablePath)
 		newMetadataLocation := absoluteIcebergPath(bucketName, dataPath, "metadata", newMetadataFileName)
-		err = updateTableMetadataXattr(ctx, filerClient, tableDir, currentVersion, metadataBytes, newMetadataLocation)
+		err = updateTableMetadataXattrWith(ctx, filerClient, tableDir, currentVersion, metadataBytes, newMetadataLocation, opts)
 		if err != nil {
 			// Use a detached context for cleanup so staged files are removed
 			// even if the original context was canceled.
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			if !errors.Is(err, errMetadataVersionConflict) {
 				// Non-conflict error (permissions, transport, etc.): fail immediately.
-				_ = deleteFilerFile(cleanupCtx, filerClient, metaDir, newMetadataFileName)
+				// An update that may have landed points at the file, so it stays.
+				if !errors.Is(err, errCommitOutcomeUnknown) {
+					_ = deleteFilerFile(cleanupCtx, filerClient, metaDir, newMetadataFileName)
+				}
 				cleanupCancel()
 				return fmt.Errorf("update table xattr (attempt %d): %w", attempt, err)
 			}

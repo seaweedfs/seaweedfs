@@ -62,7 +62,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: ${{ runner.environment == 'github-hosted' }}
@@ -168,6 +168,63 @@ jobs:
       - name: Run Rust unit tests
         run: cd seaweed-volume && cargo test
 
+  rust-unit-tests-fips:
+    name: Rust Unit Tests (fips feature)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      # aws-lc-fips-sys builds the AWS-LC FIPS module with CMake and Go.
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fingerprint build toolchain
+        id: toolchain
+        run: echo "fingerprint=$(getconf GNU_LIBC_VERSION | tr ' ' '-')-rustc-$(rustc -V | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo registry and target
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            seaweed-volume/target
+          key: rust-fips-${{ steps.toolchain.outputs.fingerprint }}-${{ hashFiles('seaweed-volume/Cargo.lock', 'seaweed-common/Cargo.lock') }}
+          restore-keys: |
+            rust-fips-${{ steps.toolchain.outputs.fingerprint }}-
+
+      - name: Run shared-crate unit tests
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/seaweed-volume/target
+        run: cd seaweed-common && cargo test --features fips
+
+      - name: Run Rust unit tests
+        run: cd seaweed-volume && cargo test --features fips
+
+      - name: Start in FIPS mode on the validated module
+        run: |
+          cd seaweed-volume
+          cargo build --features fips
+          mkdir -p "$RUNNER_TEMP/vol"
+          status=0
+          WEED_FIPS_MODE=strict timeout 5 target/debug/weed-volume -dir="$RUNNER_TEMP/vol" -port=18580 -master=localhost:19333 > "$RUNNER_TEMP/vol.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/vol.log"
+          if [ "$status" -ne 124 ]; then
+            echo "weed-volume exited with status $status before the 5s timeout"
+            exit 1
+          fi
+          grep -q "the cryptographic module is AWS-LC FIPS" "$RUNNER_TEMP/vol.log"
+
   rust-unit-tests-windows:
     name: Rust Unit Tests (Windows)
     runs-on: windows-latest
@@ -216,7 +273,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: ${{ runner.environment == 'github-hosted' }}
@@ -281,7 +338,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: 'go.mod'
           cache: ${{ runner.environment == 'github-hosted' }}

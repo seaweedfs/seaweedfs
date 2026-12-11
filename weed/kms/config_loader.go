@@ -3,6 +3,8 @@ package kms
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -41,90 +43,122 @@ func (loader *ConfigLoader) LoadConfigurations() error {
 		return nil
 	}
 
-	// Get the KMS configuration section
-	kmsConfig := loader.viper.GetStringMap("kms")
-
-	// Load global KMS settings
-	if err := loader.loadGlobalKMSSettings(kmsConfig); err != nil {
-		return fmt.Errorf("failed to load global KMS settings: %w", err)
+	// Viper lowercases table names but not string values, so the values that name a provider
+	// are lowercased to match.
+	settings, err := parseKMSSettings(loader.viper.GetStringMap("kms"), strings.ToLower)
+	if err != nil {
+		return err
 	}
+	return loader.load(settings)
+}
 
-	// Load KMS providers
-	if providersConfig, exists := kmsConfig["providers"]; exists {
-		if providers, ok := providersConfig.(map[string]interface{}); ok {
-			if err := loader.loadKMSProviders(providers); err != nil {
-				return fmt.Errorf("failed to load KMS providers: %w", err)
-			}
+func (loader *ConfigLoader) load(s *kmsSettings) error {
+	// S3 wraps and unwraps data keys with the default provider alone, so it comes from this
+	// config.
+	if _, listed := s.providers[s.defaultProvider]; s.defaultProvider != "" && !listed {
+		return fmt.Errorf("default KMS provider %s isn't listed under providers", s.defaultProvider)
+	}
+	if s.defaultProvider == "" && len(s.names) > 0 {
+		s.defaultProvider = s.names[0]
+		if len(s.names) > 1 {
+			glog.Warningf("KMS default_provider isn't set, so S3 uses %s, the first provider by name. Adding a provider whose name sorts first would switch S3 to it, and objects encrypted before would be unreadable until default_provider names %s", s.defaultProvider, s.defaultProvider)
 		}
 	}
 
-	// Set default provider after all providers are loaded
-	if err := loader.setDefaultProvider(); err != nil {
-		return fmt.Errorf("failed to set default KMS provider: %w", err)
+	if err := loader.manager.load(s); err != nil {
+		return fmt.Errorf("failed to load KMS providers: %w", err)
 	}
-
-	// Initialize global KMS provider for backwards compatibility
-	if err := loader.initializeGlobalKMSProvider(); err != nil {
-		glog.Warningf("Failed to initialize global KMS provider: %v", err)
-	}
-
-	// Load bucket-specific KMS configurations
-	if bucketsConfig, exists := kmsConfig["buckets"]; exists {
-		if buckets, ok := bucketsConfig.(map[string]interface{}); ok {
-			if err := loader.loadBucketKMSConfigurations(buckets); err != nil {
-				return fmt.Errorf("failed to load bucket KMS configurations: %w", err)
-			}
-		}
-	}
-
 	glog.V(1).Infof("KMS configuration loaded successfully")
-	return nil
+	return loader.ValidateConfiguration()
 }
 
-// loadGlobalKMSSettings loads global KMS settings
-func (loader *ConfigLoader) loadGlobalKMSSettings(kmsConfig map[string]interface{}) error {
-	// Set default KMS provider if specified
-	if defaultProvider, exists := kmsConfig["default_provider"]; exists {
-		if providerName, ok := defaultProvider.(string); ok {
-			// We'll set this after providers are loaded
-			glog.V(2).Infof("Default KMS provider will be set to: %s", providerName)
-		}
+type kmsSettings struct {
+	// providers holds each provider's entry as given, parsed when it's built, so an invalid
+	// one fails the load only if it's the default provider, like one that fails to build.
+	providers       map[string]interface{}
+	names           []string
+	defaultProvider string
+	buckets         map[string]string
+}
+
+func parseKMSSettings(kmsConfig map[string]interface{}, providerName func(string) string) (*kmsSettings, error) {
+	s := &kmsSettings{providers: make(map[string]interface{}), buckets: make(map[string]string)}
+
+	providers, err := section(kmsConfig, "providers")
+	if err != nil {
+		return nil, err
 	}
+	for name, raw := range providers {
+		if name == "" {
+			glog.Errorf("Skipping a KMS provider with an empty name")
+			continue
+		}
+		s.providers[name] = raw
+		s.names = append(s.names, name)
+	}
+	sort.Strings(s.names)
 
-	return nil
-}
-
-// loadKMSProviders loads individual KMS provider configurations
-func (loader *ConfigLoader) loadKMSProviders(providers map[string]interface{}) error {
-	for providerName, providerConfigInterface := range providers {
-		providerConfig, ok := providerConfigInterface.(map[string]interface{})
+	switch defaultProvider := kmsConfig["default_provider"].(type) {
+	case nil:
+	case string:
+		s.defaultProvider = providerName(defaultProvider)
+	default:
+		return nil, fmt.Errorf("default_provider must be a string, got %T", defaultProvider)
+	}
+	buckets, err := section(kmsConfig, "buckets")
+	if err != nil {
+		return nil, err
+	}
+	for bucket, raw := range buckets {
+		if bucket == "" {
+			glog.Errorf("Skipping a KMS bucket mapping with an empty bucket name")
+			continue
+		}
+		fields, ok := raw.(map[string]interface{})
 		if !ok {
-			glog.Warningf("Invalid configuration for KMS provider %s", providerName)
+			glog.Errorf("Invalid KMS configuration for bucket %s, skipping the mapping", bucket)
 			continue
 		}
-
-		if err := loader.loadSingleKMSProvider(providerName, providerConfig); err != nil {
-			glog.Errorf("Failed to load KMS provider %s: %v", providerName, err)
+		provider, exists := fields["provider"]
+		if !exists {
 			continue
 		}
-
-		glog.V(1).Infof("Loaded KMS provider: %s", providerName)
+		name, ok := provider.(string)
+		if !ok {
+			glog.Errorf("KMS provider for bucket %s must be a string, got %T, skipping the mapping", bucket, provider)
+			continue
+		}
+		s.buckets[bucket] = providerName(name)
 	}
-
-	return nil
+	return s, nil
 }
 
-// loadSingleKMSProvider loads a single KMS provider configuration
-func (loader *ConfigLoader) loadSingleKMSProvider(providerName string, config map[string]interface{}) error {
+func section(config map[string]interface{}, key string) (map[string]interface{}, error) {
+	switch table := config[key].(type) {
+	case nil:
+		return nil, nil
+	case map[string]interface{}:
+		return table, nil
+	default:
+		return nil, fmt.Errorf("invalid KMS %s configuration", key)
+	}
+}
+
+func kmsProviderConfig(providerName string, raw interface{}) (*KMSConfig, error) {
+	config, ok := raw.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("invalid configuration for KMS provider %s", providerName)
+	}
+
 	// Get provider type
 	providerType, exists := config["type"]
 	if !exists {
-		return fmt.Errorf("provider type not specified for %s", providerName)
+		return nil, fmt.Errorf("provider type not specified for %s", providerName)
 	}
 
 	providerTypeStr, ok := providerType.(string)
 	if !ok {
-		return fmt.Errorf("invalid provider type for %s", providerName)
+		return nil, fmt.Errorf("invalid provider type for %s", providerName)
 	}
 
 	// Get provider-specific configuration
@@ -136,127 +170,35 @@ func (loader *ConfigLoader) loadSingleKMSProvider(providerName string, config ma
 	}
 
 	// Set default cache settings if not specified
-	if _, exists := providerConfig["cache_enabled"]; !exists {
-		providerConfig["cache_enabled"] = true
+	settings := &configAdapter{config: providerConfig}
+	settings.SetDefault("cache_enabled", true)
+	settings.SetDefault("cache_ttl", "1h")
+	settings.SetDefault("max_cache_size", DefaultDataKeyCacheSize)
+
+	cacheEnabled, err := typed[bool](settings, "cache_enabled")
+	if err != nil {
+		return nil, fmt.Errorf("invalid configuration for KMS provider %s: %w", providerName, err)
+	}
+	ttl, err := typed[string](settings, "cache_ttl")
+	if err != nil {
+		return nil, fmt.Errorf("invalid configuration for KMS provider %s: %w", providerName, err)
+	}
+	cacheTTL, err := time.ParseDuration(ttl)
+	if err != nil {
+		return nil, fmt.Errorf("invalid configuration for KMS provider %s: cache_ttl: %w", providerName, err)
+	}
+	maxCacheSize, err := typed[int](settings, "max_cache_size")
+	if err != nil {
+		return nil, fmt.Errorf("invalid configuration for KMS provider %s: %w", providerName, err)
 	}
 
-	if _, exists := providerConfig["cache_ttl"]; !exists {
-		providerConfig["cache_ttl"] = "1h"
-	}
-
-	if _, exists := providerConfig["max_cache_size"]; !exists {
-		providerConfig["max_cache_size"] = 1000
-	}
-
-	// Parse cache TTL
-	cacheTTL := time.Hour // default
-	if ttlStr, exists := providerConfig["cache_ttl"]; exists {
-		if ttlStrValue, ok := ttlStr.(string); ok {
-			if parsed, err := time.ParseDuration(ttlStrValue); err == nil {
-				cacheTTL = parsed
-			}
-		}
-	}
-
-	// Create KMS configuration
-	kmsConfig := &KMSConfig{
+	return &KMSConfig{
 		Provider:     providerTypeStr,
 		Config:       providerConfig,
-		CacheEnabled: getBoolFromConfig(providerConfig, "cache_enabled", true),
+		CacheEnabled: cacheEnabled,
 		CacheTTL:     cacheTTL,
-		MaxCacheSize: getIntFromConfig(providerConfig, "max_cache_size", 1000),
-	}
-
-	// Add the provider to the KMS manager
-	if err := loader.manager.AddKMSProvider(providerName, kmsConfig); err != nil {
-		return err
-	}
-
-	// Test the provider with a health check
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	health := loader.manager.GetKMSHealth(ctx)
-	if providerHealth, exists := health[providerName]; exists && providerHealth != nil {
-		glog.Warningf("KMS provider %s health check failed: %v", providerName, providerHealth)
-	}
-
-	return nil
-}
-
-// loadBucketKMSConfigurations loads bucket-specific KMS configurations
-func (loader *ConfigLoader) loadBucketKMSConfigurations(buckets map[string]interface{}) error {
-	for bucketName, bucketConfigInterface := range buckets {
-		bucketConfig, ok := bucketConfigInterface.(map[string]interface{})
-		if !ok {
-			glog.Warningf("Invalid KMS configuration for bucket %s", bucketName)
-			continue
-		}
-
-		// Get provider for this bucket
-		if provider, exists := bucketConfig["provider"]; exists {
-			if providerName, ok := provider.(string); ok {
-				if err := loader.manager.SetBucketKMSProvider(bucketName, providerName); err != nil {
-					glog.Errorf("Failed to set KMS provider for bucket %s: %v", bucketName, err)
-					continue
-				}
-				glog.V(2).Infof("Set KMS provider for bucket %s to %s", bucketName, providerName)
-			}
-		}
-	}
-
-	return nil
-}
-
-// setDefaultProvider sets the default KMS provider after all providers are loaded
-func (loader *ConfigLoader) setDefaultProvider() error {
-	kmsConfig := loader.viper.GetStringMap("kms")
-	if defaultProvider, exists := kmsConfig["default_provider"]; exists {
-		if providerName, ok := defaultProvider.(string); ok {
-			if err := loader.manager.SetDefaultKMSProvider(providerName); err != nil {
-				return fmt.Errorf("failed to set default KMS provider: %w", err)
-			}
-			glog.V(1).Infof("Set default KMS provider to: %s", providerName)
-		}
-	}
-	return nil
-}
-
-// initializeGlobalKMSProvider initializes the global KMS provider for backwards compatibility
-func (loader *ConfigLoader) initializeGlobalKMSProvider() error {
-	// Get the default provider from the manager
-	defaultProviderName := ""
-	kmsConfig := loader.viper.GetStringMap("kms")
-	if defaultProvider, exists := kmsConfig["default_provider"]; exists {
-		if providerName, ok := defaultProvider.(string); ok {
-			defaultProviderName = providerName
-		}
-	}
-
-	if defaultProviderName == "" {
-		// If no default provider, try to use the first available provider
-		providers := loader.manager.ListKMSProviders()
-		if len(providers) > 0 {
-			defaultProviderName = providers[0]
-		}
-	}
-
-	if defaultProviderName == "" {
-		glog.V(2).Infof("No KMS providers configured, skipping global KMS initialization")
-		return nil
-	}
-
-	// Get the provider from the manager
-	provider, err := loader.manager.GetKMSProviderByName(defaultProviderName)
-	if err != nil {
-		return fmt.Errorf("failed to get KMS provider %s: %w", defaultProviderName, err)
-	}
-
-	// Set as global KMS provider
-	SetGlobalKMSProvider(provider)
-	glog.V(1).Infof("Initialized global KMS provider: %s", defaultProviderName)
-
-	return nil
+		MaxCacheSize: maxCacheSize,
+	}, nil
 }
 
 // ValidateConfiguration validates the KMS configuration
@@ -290,119 +232,21 @@ func (loader *ConfigLoader) ValidateConfiguration() error {
 	return nil
 }
 
-// LoadKMSFromConfig loads KMS configuration directly from parsed JSON data
+// LoadKMSFromConfig loads KMS configuration directly from parsed JSON data. A nil section,
+// which is what a missing or null one in the JSON gives, loads as empty and drops the providers.
 func LoadKMSFromConfig(kmsConfig interface{}) error {
+	if kmsConfig == nil {
+		kmsConfig = map[string]interface{}{}
+	}
 	kmsMap, ok := kmsConfig.(map[string]interface{})
 	if !ok {
 		return fmt.Errorf("invalid KMS configuration format")
 	}
 
-	// Create a direct config adapter that doesn't use Viper
-	// Wrap the KMS config under a "kms" key as expected by LoadConfigurations
-	wrappedConfig := map[string]interface{}{
-		"kms": kmsMap,
-	}
-	adapter := &directConfigAdapter{config: wrappedConfig}
-	loader := NewConfigLoader(adapter)
-
-	if err := loader.LoadConfigurations(); err != nil {
+	settings, err := parseKMSSettings(kmsMap, func(name string) string { return name })
+	if err != nil {
 		return err
 	}
-
-	return loader.ValidateConfiguration()
-}
-
-// directConfigAdapter implements ViperConfig interface for direct map access
-type directConfigAdapter struct {
-	config map[string]interface{}
-}
-
-func (d *directConfigAdapter) GetStringMap(key string) map[string]interface{} {
-	if val, exists := d.config[key]; exists {
-		if mapVal, ok := val.(map[string]interface{}); ok {
-			return mapVal
-		}
-	}
-	return make(map[string]interface{})
-}
-
-func (d *directConfigAdapter) GetString(key string) string {
-	if val, exists := d.config[key]; exists {
-		if strVal, ok := val.(string); ok {
-			return strVal
-		}
-	}
-	return ""
-}
-
-func (d *directConfigAdapter) GetBool(key string) bool {
-	if val, exists := d.config[key]; exists {
-		if boolVal, ok := val.(bool); ok {
-			return boolVal
-		}
-	}
-	return false
-}
-
-func (d *directConfigAdapter) GetInt(key string) int {
-	if val, exists := d.config[key]; exists {
-		switch v := val.(type) {
-		case int:
-			return v
-		case float64:
-			return int(v)
-		}
-	}
-	return 0
-}
-
-func (d *directConfigAdapter) GetStringSlice(key string) []string {
-	if val, exists := d.config[key]; exists {
-		if sliceVal, ok := val.([]interface{}); ok {
-			result := make([]string, len(sliceVal))
-			for i, item := range sliceVal {
-				if strItem, ok := item.(string); ok {
-					result[i] = strItem
-				}
-			}
-			return result
-		}
-		if strSlice, ok := val.([]string); ok {
-			return strSlice
-		}
-	}
-	return []string{}
-}
-
-func (d *directConfigAdapter) SetDefault(key string, value interface{}) {
-	// For direct config adapter, we don't need to set defaults
-	// as the configuration is already parsed
-}
-
-func (d *directConfigAdapter) IsSet(key string) bool {
-	_, exists := d.config[key]
-	return exists
-}
-
-// Helper functions
-
-func getBoolFromConfig(config map[string]interface{}, key string, defaultValue bool) bool {
-	if value, exists := config[key]; exists {
-		if boolValue, ok := value.(bool); ok {
-			return boolValue
-		}
-	}
-	return defaultValue
-}
-
-func getIntFromConfig(config map[string]interface{}, key string, defaultValue int) int {
-	if value, exists := config[key]; exists {
-		if intValue, ok := value.(int); ok {
-			return intValue
-		}
-		if floatValue, ok := value.(float64); ok {
-			return int(floatValue)
-		}
-	}
-	return defaultValue
+	loader := &ConfigLoader{manager: GetKMSManager()}
+	return loader.load(settings)
 }

@@ -331,6 +331,7 @@ pub struct VifEcShardConfig {
 /// Serde-compatible representation of OldVersionVolumeInfo for legacy .vif JSON deserialization.
 /// Matches Go's protobuf OldVersionVolumeInfo where `DestroyTime` maps to `expire_at_sec`.
 #[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct OldVersionVifVolumeInfo {
     #[serde(default)]
     pub files: Vec<VifRemoteFile>,
@@ -371,6 +372,8 @@ impl OldVersionVifVolumeInfo {
             read_only: self.read_only,
             ec_shard_config: None,
             read_only_can_delete: false,
+            vacuumed_max_file_key: 0,
+            vacuumed_compaction_revision: 0,
         }
     }
 }
@@ -401,6 +404,10 @@ pub struct VifVolumeInfo {
     pub ec_shard_config: Option<VifEcShardConfig>,
     #[serde(default, rename = "readOnlyCanDelete")]
     pub read_only_can_delete: bool,
+    #[serde(default, rename = "vacuumedMaxFileKey", with = "string_or_u64")]
+    pub vacuumed_max_file_key: u64,
+    #[serde(default, rename = "vacuumedCompactionRevision")]
+    pub vacuumed_compaction_revision: u32,
 }
 
 impl VifVolumeInfo {
@@ -433,6 +440,8 @@ impl VifVolumeInfo {
                 block_size: c.block_size,
             }),
             read_only_can_delete: pb.read_only_can_delete,
+            vacuumed_max_file_key: pb.vacuumed_max_file_key,
+            vacuumed_compaction_revision: pb.vacuumed_compaction_revision,
         }
     }
 
@@ -467,6 +476,8 @@ impl VifVolumeInfo {
                 }
             }),
             read_only_can_delete: self.read_only_can_delete,
+            vacuumed_max_file_key: self.vacuumed_max_file_key,
+            vacuumed_compaction_revision: self.vacuumed_compaction_revision,
         }
     }
 }
@@ -1035,8 +1046,36 @@ fn vacuum_ttl_expired(
     n.last_modified > 0 && now_secs >= n.last_modified + (ttl_minutes as u64) * 60
 }
 
+/// What the heartbeat reports about a loaded volume's files.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VolumeStatus {
+    pub max_file_key: NeedleId,
+    pub dat_file_size: u64,
+    pub dat_file_mod_time: u64,
+    pub file_count: i64,
+    pub deleted_count: i64,
+    pub deleted_size: u64,
+    pub compaction_revision: u16,
+}
+
+/// What a compaction commit pins for status reads while it holds the volume.
+#[derive(Clone, Copy)]
+struct CommitStatus {
+    status: VolumeStatus,
+    disk_footprint: u64,
+}
+
+/// Lets `collect_status` read the live volume again once a commit is done.
+struct CommitStatusHold<'a>(&'a Mutex<Option<CommitStatus>>);
+
+impl Drop for CommitStatusHold<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
 /// Holds `Volume::is_compacting` set; dropping it clears the flag.
-struct CompactionClaim(Arc<AtomicBool>);
+pub(crate) struct CompactionClaim(Arc<AtomicBool>);
 
 impl CompactionClaim {
     fn try_claim(flag: &Arc<AtomicBool>) -> Option<Self> {
@@ -1746,6 +1785,11 @@ pub struct Volume {
     /// Shared with an in-flight `CompactionJob`, which runs off the store lock.
     is_compacting: Arc<AtomicBool>,
 
+    /// Go's statusLock and commitStatus: while a compaction commit holds the
+    /// volume, `collect_status` answers with the status it started from
+    /// instead of waiting out the reload.
+    commit_status: Mutex<Option<CommitStatus>>,
+
     /// Set by `close` under the write lease: the handle is detached from the
     /// store. An `Arc<Volume>` outliving its mount (unmount, delete, or a
     /// remount that published a replacement) must fail closed instead of
@@ -1899,6 +1943,7 @@ impl Volume {
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
+            commit_status: Mutex::new(None),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -1956,6 +2001,7 @@ impl Volume {
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
+            commit_status: Mutex::new(None),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -1984,6 +2030,21 @@ impl Volume {
     /// Returns true if the volume is currently being compacted.
     pub fn is_compacting(&self) -> bool {
         self.is_compacting.load(Ordering::Acquire)
+    }
+
+    /// Confirms a missing `.dat` while holding the compaction claim: a commit
+    /// on Windows removes the `.dat` before it renames the compacted one in.
+    /// `settled` is false when a compaction holds the claim and the check must
+    /// wait. Mirrors Go's dataFileMissing.
+    pub fn data_file_missing(&self) -> (bool, bool) {
+        let dat = self.file_name(".dat");
+        if Path::new(&dat).exists() {
+            return (false, true);
+        }
+        let Some(_claim) = CompactionClaim::try_claim(&self.is_compacting) else {
+            return (false, false);
+        };
+        (!Path::new(&dat).exists(), true)
     }
 
     /// True once `close` ran: this handle is detached and any operation that
@@ -2197,11 +2258,7 @@ impl Volume {
                         "failed to read remote super block during load"
                     );
                     remote_super_block_failed = true;
-                    let replication = self.volume_info.read().unwrap().replication.clone();
-                    if !replication.is_empty() {
-                        self.super_block.write().unwrap().replica_placement =
-                            ReplicaPlacement::from_string(&replication)?;
-                    }
+                    self.apply_vif_replication(false)?;
                 }
                 Err(e) => return Err(e),
             }
@@ -2747,13 +2804,46 @@ impl Volume {
 
         *self.super_block.write().unwrap() = SuperBlock::from_bytes(&full_buf)?;
 
-        // Match Go: if volumeInfo.Replication is set, override super block's ReplicaPlacement
-        let replication = self.volume_info.read().unwrap().replication.clone();
-        if !replication.is_empty() {
-            let rp = ReplicaPlacement::from_string(&replication)?;
-            self.super_block.write().unwrap().replica_placement = rp;
-        }
+        self.apply_vif_replication(true)
+    }
 
+    /// A .vif replication string overrides the superblock's placement. Older
+    /// releases saved strings the parser now refuses: past three characters only
+    /// the first three counted, and anything else leaves the superblock's
+    /// placement in place, or fails the load when no superblock was read.
+    fn apply_vif_replication(&self, super_block_read: bool) -> Result<(), VolumeError> {
+        let stored = self.volume_info.read().unwrap().replication.clone();
+        if stored.is_empty() {
+            return Ok(());
+        }
+        let mut parsed = ReplicaPlacement::from_string(&stored);
+        if parsed.is_err()
+            && stored.len() > 3
+            && let Some(legacy) = stored
+                .get(..3)
+                .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|p| ReplicaPlacement::from_string(p).ok())
+        {
+            warn!(
+                volume_id = self.id.0,
+                "replication {:?} in .vif is too long, using {} as older releases did",
+                stored,
+                legacy
+            );
+            parsed = Ok(legacy);
+        }
+        let mut sb = self.super_block.write().unwrap();
+        match parsed {
+            Ok(rp) => sb.replica_placement = rp,
+            Err(e) if !super_block_read => return Err(e.into()),
+            Err(e) => warn!(
+                volume_id = self.id.0,
+                "ignoring replication {:?} in .vif: {}; keeping {} from the superblock",
+                stored,
+                e,
+                sb.replica_placement
+            ),
+        }
         Ok(())
     }
 
@@ -3403,7 +3493,7 @@ impl Volume {
         Ok(Some(offset))
     }
 
-    fn check_writable(&self) -> Result<(), VolumeError> {
+    pub(crate) fn check_writable(&self) -> Result<(), VolumeError> {
         if self.is_closed() {
             return Err(VolumeError::NotFound);
         }
@@ -4229,6 +4319,13 @@ impl Volume {
         self.no_write_flags().1
     }
 
+    /// What the master is told: low disk space still lets deletes through,
+    /// only no_write_or_delete refuses them. Mirrors Go's reportedReadOnly.
+    pub fn reported_read_only(&self) -> (bool, bool) {
+        let (read_only, no_write_or_delete, _, _) = self.read_only_reasons();
+        (read_only, read_only && !no_write_or_delete)
+    }
+
     pub fn last_compact_revision(&self) -> u16 {
         self.io.read().unwrap().last_compact_revision
     }
@@ -4953,6 +5050,11 @@ impl Volume {
             // A detached handle must not write .vif for its replacement.
             return Err(VolumeError::NotFound);
         }
+        if can_delete && !persist && self.no_write_flags().0 {
+            // a transient canDelete mark (the master's quarantine) must not
+            // relax a strict freeze, such as an encode's, that it raced
+            return Ok(());
+        }
         if can_delete && !self.has_remote_file() {
             // deletes append tombstones to .idx; a read-only boot attached no writer
             // Go's reopenIdxForWrite holds dataFileAccessLock: the idx swap must
@@ -5018,13 +5120,19 @@ impl Volume {
     /// silently skip the on-disk append and only mutate in-memory state —
     /// surviving until the next restart, then vanishing. Re-attach a writer
     /// here so writes persist again.
-    pub fn set_writable(&self) -> Result<(), VolumeError> {
+    ///
+    /// With `only_can_delete` a mark that refuses deletes too stays, and the
+    /// result is false.
+    pub fn set_writable(&self, only_can_delete: bool) -> Result<bool, VolumeError> {
         if let Some(e) = self.unavailable_error() {
             return Err(e);
         }
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _guard = self.data_file_access_control.write_lock();
         let (was_no_write_or_delete, was_no_write_can_delete) = self.no_write_flags();
+        if only_can_delete && was_no_write_or_delete {
+            return Ok(false);
+        }
         // A remote-tiered volume keeps the delete-only mode a load derives: its
         // .dat cannot take appends, so "writable" resolves to can-delete rather
         // than advertising writable with no local data file.
@@ -5058,7 +5166,7 @@ impl Volume {
             return Err(e);
         }
         self.reset_io_error_state();
-        Ok(())
+        Ok(true)
     }
 
     /// The steps that must all succeed before a volume can be left marked
@@ -5243,8 +5351,11 @@ impl Volume {
             if content.trim().is_empty() {
                 return Ok(false);
             }
-            // Try protobuf-JSON (Go-compatible VolumeInfo via VifVolumeInfo)
-            if let Ok(vif_info) = serde_json::from_str::<VifVolumeInfo>(&content) {
+            // VifVolumeInfo ignores unknown fields, so an old-format file would
+            // parse as it too and lose its DestroyTime.
+            if serde_json::from_str::<OldVersionVifVolumeInfo>(&content).is_err()
+                && let Ok(vif_info) = serde_json::from_str::<VifVolumeInfo>(&content)
+            {
                 let pb_info = vif_info.to_pb();
                 if pb_info.read_only {
                     if pb_info.read_only_can_delete {
@@ -5354,10 +5465,7 @@ impl Volume {
             VifVolumeInfo::from_pb(&vi)
         };
 
-        let content = serde_json::to_string_pretty(&vif)
-            .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?;
-        fs::write(&vif_path, content)?;
-        Ok(())
+        crate::storage::store::save_vif_volume_info(&vif_path, &vif)
     }
 
     /// Save full VolumeInfo to .vif file (for tiered storage).
@@ -5378,18 +5486,7 @@ impl Volume {
             }
             VifVolumeInfo::from_pb(&vi)
         };
-        let content = serde_json::to_string_pretty(&vif)
-            .map_err(|e| VolumeError::Io(io::Error::other(e.to_string())))?;
-        // fsync the .vif so a tiered volume's remote reference is durable before the
-        // caller acts on it, e.g. deletes the remote object (matches Go util.WriteFile).
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(self.vif_path())?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
+        crate::storage::store::save_vif_volume_info(&self.vif_path(), &vif)
     }
 
     /// Get the remote storage backend name and key from this volume .vif.
@@ -6004,10 +6101,13 @@ impl Volume {
     /// exceeds the file size when the file was preallocated with
     /// `FALLOC_FL_KEEP_SIZE`.
     pub fn dat_allocated_size(&self) -> u64 {
+        Self::dat_allocated_size_io(&self.io.read().unwrap())
+    }
+
+    fn dat_allocated_size_io(io: &VolumeIo) -> u64 {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let io = self.io.read().unwrap();
             io.dat_file
                 .as_ref()
                 .and_then(|f| f.metadata().ok())
@@ -6015,13 +6115,72 @@ impl Volume {
         }
         #[cfg(not(unix))]
         {
+            let _ = io;
             0
         }
     }
 
     /// Get the modification time of the .dat file as Unix seconds.
     pub fn dat_file_mod_time(&self) -> u64 {
+        Self::dat_file_mod_time_io(&self.io.read().unwrap())
+    }
+
+    /// What the heartbeat reports about the volume's files. Mirrors Go's
+    /// collectStatus.
+    pub fn collect_status(&self) -> VolumeStatus {
+        let held = self.commit_status.lock().unwrap();
+        if let Some(pinned) = *held {
+            return pinned.status;
+        }
         let io = self.io.read().unwrap();
+        drop(held);
+        let nm = io.nm.as_ref();
+        VolumeStatus {
+            max_file_key: nm.map_or(NeedleId(0), |nm| nm.max_file_key()),
+            dat_file_size: self.current_dat_file_size_io(&io).unwrap_or(0),
+            dat_file_mod_time: Self::dat_file_mod_time_io(&io),
+            file_count: nm.map_or(0, |nm| nm.file_count()),
+            deleted_count: nm.map_or(0, |nm| nm.deleted_count()),
+            deleted_size: nm.map_or(0, |nm| nm.deleted_size()),
+            compaction_revision: self.super_block.read().unwrap().compaction_revision,
+        }
+    }
+
+    /// Pins what `collect_status` reports to the status a compaction commit
+    /// starts from, until the returned guard drops. The commit closes the
+    /// files and reloads the compacted ones under the `io` write lock, which
+    /// on a large volume outlasts the master's heartbeat timeout, and the
+    /// heartbeat reads every volume of the server in turn. Mirrors Go's
+    /// holdStatusForCommit.
+    fn hold_status_for_commit(&self) -> CommitStatusHold<'_> {
+        let status = self.collect_status();
+        let disk_footprint = self.disk_footprint();
+        *self.commit_status.lock().unwrap() = Some(CommitStatus {
+            status,
+            disk_footprint,
+        });
+        CommitStatusHold(&self.commit_status)
+    }
+
+    /// The .dat and .idx bytes `DiskLocation::unused_space` counts against
+    /// the volume, a preallocated .dat in full. While a commit holds the
+    /// volume it is the footprint the commit started from. Mirrors Go's
+    /// diskFootprint.
+    pub fn disk_footprint(&self) -> u64 {
+        let held = self.commit_status.lock().unwrap();
+        if let Some(pinned) = *held {
+            return pinned.disk_footprint;
+        }
+        let io = self.io.read().unwrap();
+        drop(held);
+        let dat_size = self
+            .current_dat_file_size_io(&io)
+            .unwrap_or(0)
+            .max(Self::dat_allocated_size_io(&io));
+        dat_size + io.nm.as_ref().map_or(0, |nm| nm.index_file_size())
+    }
+
+    fn dat_file_mod_time_io(io: &VolumeIo) -> u64 {
         if let Some(dat_file) = io.dat_file.as_ref() {
             dat_file
                 .metadata()
@@ -6134,6 +6293,7 @@ impl Volume {
     /// Commit a previously completed compaction: swap .cpd/.cpx to .dat/.idx and reload.
     /// Matches Go's isCompactionInProgress CompareAndSwap guard.
     pub fn commit_compact(&self) -> Result<(), VolumeError> {
+        let claim = self.claim_compaction()?;
         // Go parity: CommitCompact holds dataFileAccessLock, so the swap waits
         // out leased readers (a fast-read stream leases for its whole body).
         // Try-lock for callers that hold the store write lock; blocking there
@@ -6156,21 +6316,24 @@ impl Volume {
                 COMMIT_WAITS_FOR_READS,
             )));
         };
-        self.commit_compact_held()
+        self.commit_compact_held(&claim)
     }
 
-    /// `commit_compact` for callers already holding `data_file_sync_lock`
-    /// and the write lease — the swap must not land between a durable
-    /// write's append and its publish.
-    pub(crate) fn commit_compact_held(&self) -> Result<(), VolumeError> {
+    /// Claims the volume for a commit before its locks are taken, as Go's
+    /// CommitCompact does, so a delete refuses it instead of waiting it out.
+    pub(crate) fn claim_compaction(&self) -> Result<CompactionClaim, VolumeError> {
+        CompactionClaim::try_claim(&self.is_compacting).ok_or_else(|| self.compacting_error())
+    }
+
+    /// `commit_compact` for callers already holding the claim,
+    /// `data_file_sync_lock` and the write lease — the swap must not land
+    /// between a durable write's append and its publish.
+    pub(crate) fn commit_compact_held(&self, _claim: &CompactionClaim) -> Result<(), VolumeError> {
         // A handle detached between lookup and lease must not swap compacted
         // files over the ones its remounted replacement now owns.
         if self.is_closed() {
             return Err(VolumeError::NotFound);
         }
-        let Some(_claim) = CompactionClaim::try_claim(&self.is_compacting) else {
-            return Err(self.compacting_error());
-        };
         // The reload would read the remote object through the compacted .idx.
         if self.has_remote_file() {
             let _ = fs::remove_file(self.file_name(".cpd"));
@@ -6184,6 +6347,7 @@ impl Volume {
     }
 
     fn do_commit_compact(&self) -> Result<(), VolumeError> {
+        let _status_hold = self.hold_status_for_commit();
         // A duplicate commit must fail before it closes the live files.
         self.check_compact_files()?;
         if let Err(e) = self.makeup_diff() {
@@ -6197,8 +6361,9 @@ impl Volume {
         }
 
         // Close current files
-        {
+        let vacuum_record = {
             let mut io = self.io.write().unwrap();
+            let vacuum_record = self.vacuum_record_to_keep(io.nm.as_ref());
             if let Some(ref mut nm) = io.nm {
                 nm.close();
             }
@@ -6208,7 +6373,8 @@ impl Volume {
             }
             io.dat_file = None;
             io.remote_dat_file = None;
-        }
+            vacuum_record
+        };
         #[cfg(test)]
         commit_swap_hook::fire(self.id);
 
@@ -6220,6 +6386,9 @@ impl Volume {
         // compacts to empty.
         self.write_compact_commit_marker()?;
         self.apply_compact_swap()?;
+        if let Some((max_key, revision)) = vacuum_record {
+            self.record_vacuumed_max_file_key(max_key, revision);
+        }
 
         // The write watermark already equals what recover_last_modified_ts
         // would rescan, so keep the clock instead of paying for the scan
@@ -6241,6 +6410,41 @@ impl Volume {
         Ok(())
     }
 
+    /// The largest needle id this vacuum could erase, live or deleted, and the
+    /// compaction revision it produces. None once a vacuum of the volume went
+    /// unrecorded: its erased ids are unknown.
+    fn vacuum_record_to_keep(&self, nm: Option<&NeedleMap>) -> Option<(u64, u32)> {
+        let nm = nm?;
+        let revision = self.super_block.read().unwrap().compaction_revision;
+        let vi = self.volume_info.read().unwrap();
+        let mut max_key: u64 = nm.max_file_key().into();
+        if revision > 0 {
+            if vi.vacuumed_compaction_revision != revision as u32 {
+                return None;
+            }
+            max_key = max_key.max(vi.vacuumed_max_file_key);
+        }
+        Some((max_key, revision.wrapping_add(1) as u32))
+    }
+
+    /// Saved after the swap: a record that misses the swap keeps the old
+    /// revision, and volume.check.disk trusts it only at the live one.
+    fn record_vacuumed_max_file_key(&self, max_key: u64, revision: u32) {
+        {
+            let mut vi = self.volume_info.write().unwrap();
+            vi.vacuumed_max_file_key = max_key;
+            vi.vacuumed_compaction_revision = revision;
+        }
+        if let Err(e) = self.save_vif() {
+            warn!(
+                "volume {}: record the vacuumed needle ids in {}: {}",
+                self.id,
+                self.vif_path(),
+                e
+            );
+        }
+    }
+
     /// Write and fsync the .cpc marker, then fsync the directory so the marker
     /// survives a crash before apply_compact_swap.
     fn write_compact_commit_marker(&self) -> Result<(), VolumeError> {
@@ -6252,7 +6456,7 @@ impl Volume {
             .open(&marker_path)?;
         f.sync_all()?;
         drop(f);
-        fsync_dir(&marker_path)?;
+        fsync_dir_if_openable(&marker_path)?;
         Ok(())
     }
 
@@ -6311,9 +6515,9 @@ impl Volume {
             fs::rename(self.file_name(".cpx"), &idx_path)?;
         }
         if cpd_exists || cpx_exists {
-            fsync_dir(&dat_path)?;
+            fsync_dir_if_openable(&dat_path)?;
             if self.dir != *self.dir_idx.read().unwrap() {
-                fsync_dir(&idx_path)?;
+                fsync_dir_if_openable(&idx_path)?;
             }
             let _ = fs::remove_dir_all(self.file_name(".ldb"));
             let _ = fs::remove_file(self.file_name(".rdb"));
@@ -6327,7 +6531,7 @@ impl Volume {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        fsync_dir(&marker_path)?;
+        fsync_dir_if_openable(&marker_path)?;
         Ok(())
     }
 
@@ -6671,8 +6875,12 @@ impl Volume {
     ) -> Result<(), VolumeError> {
         // Go's Destroy holds dataFileAccessLock: file unlinking must exclude
         // in-flight I/O from a shared handle, not just borrow exclusivity.
+        // Callers hold the store write guard and a commit claims the volume
+        // before it waits out leased readers, so claim first and refuse it.
+        let claim = self.claim_compaction()?;
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _guard = self.data_file_access_control.write_lock();
+        drop(claim);
         // Either enabled check may pass: a volume with no live data qualifies
         // whether it reads empty or as all garbage. Byte counters, not counts:
         // index rows and live tallies drift apart on reload.
@@ -6719,8 +6927,15 @@ impl Volume {
         // regular volume does not strip the EC volume's info file.
         let keep_vif = self.shares_vif_with_ec_volume();
         self.close_locked();
-        remove_volume_files(&self.data_file_name(), keep_vif);
-        remove_volume_files(&self.index_file_name(), keep_vif);
+        let removed = remove_volume_files(&self.data_file_name(), keep_vif)
+            .and_then(|()| remove_volume_files(&self.index_file_name(), keep_vif));
+        if let Err(e) = removed {
+            // What is left can load again on restart, so the volume stays
+            // registered: closed, refusing I/O, and open to a retried delete.
+            self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
+            self.io_unavailable.set(e.to_string());
+            return Err(VolumeError::Io(e));
+        }
         Ok(())
     }
 
@@ -6772,6 +6987,12 @@ impl Volume {
     #[cfg(test)]
     pub(crate) fn io_read_for_test(&self) -> std::sync::RwLockReadGuard<'_, VolumeIo> {
         self.io.read().unwrap()
+    }
+
+    /// Holds `io` the way a compaction commit's reload does.
+    #[cfg(test)]
+    pub(crate) fn io_write_for_test(&self) -> std::sync::RwLockWriteGuard<'_, VolumeIo> {
+        self.io.write().unwrap()
     }
 
     /// Holds the lock a write waits on behind another write's fsync.
@@ -6923,19 +7144,23 @@ fn rename_or_copy(src: &str, dst: &str) -> io::Result<()> {
         Err(e) if e.raw_os_error() != Some(libc::EXDEV) => return Err(e),
         Err(_) => {}
     }
-    fs::copy(src, dst)?;
-    // fsync the destination before dropping the source, matching Go's out.Sync().
-    if let Err(e) = OpenOptions::new()
-        .write(true)
-        .open(dst)
+    // Copy under a temp name so a crash never leaves a partial dst. Any
+    // failure also drops an older dst, so only src remains.
+    let tmp = format!("{}.tmp", dst);
+    let moved = fs::copy(src, &tmp)
+        .and_then(|_| OpenOptions::new().write(true).open(&tmp))
         .and_then(|f| f.sync_all())
-    {
-        let _ = fs::remove_file(dst);
-        return Err(e);
-    }
-    if let Err(e) = fs::remove_file(src) {
-        let _ = fs::remove_file(dst);
-        return Err(e);
+        .and_then(|()| fs::rename(&tmp, dst))
+        .and_then(|()| fsync_dir(dst))
+        .and_then(|()| fs::remove_file(src));
+    if let Err(e) = moved {
+        let _ = fs::remove_file(&tmp);
+        return match fs::remove_file(dst) {
+            Err(rm) if rm.kind() != io::ErrorKind::NotFound => {
+                Err(io::Error::new(e.kind(), format!("{e}; remove {dst}: {rm}")))
+            }
+            _ => Err(e),
+        };
     }
     Ok(())
 }
@@ -6949,14 +7174,30 @@ fn get_append_at_ns(last: u64) -> u64 {
     if now <= last { last + 1 } else { now }
 }
 
-/// Remove all files associated with a volume.
-/// .dat/.idx removals log at info level so destructive calls are traceable.
-/// fsync the parent directory of `path` so a rename/create/unlink inside it is
-/// durable, propagating a sync failure so the commit path can abort rather than
-/// proceed with an undurable rename or marker. A path with no openable parent is
-/// tolerated; directory fsync is unsupported on Windows, so it is a no-op there
-/// (matching the Go fsyncDir helper, which skips it too).
+/// fsync the directory holding `path` so a rename, create or unlink in it is
+/// durable. A directory that cannot be opened is an error: a rename needs only
+/// write and search permission, so it can succeed where the open fails. A
+/// no-op on Windows, like Go's `util.FsyncDir`.
 pub(crate) fn fsync_dir(path: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let _ = path;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = match Path::new(path).parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        File::open(dir)?.sync_all()
+    }
+}
+
+/// `fsync_dir` that skips a directory it cannot open, like Go's storage
+/// `fsyncDir`: the compaction commit calls it after closing the needle map,
+/// and failing there would leave the volume without its files.
+pub(crate) fn fsync_dir_if_openable(path: &str) -> io::Result<()> {
     #[cfg(windows)]
     {
         let _ = path;
@@ -6973,7 +7214,13 @@ pub(crate) fn fsync_dir(path: &str) -> io::Result<()> {
     }
 }
 
-pub(crate) fn remove_volume_files(base: &str, keep_vif: bool) {
+/// Remove all files associated with a volume, stopping at the first .dat,
+/// .idx or .vif that cannot be removed: a reload finds a volume by those, and
+/// stopping in order leaves either the whole volume or no .dat, never a .dat
+/// stripped of its index. The other files are derived or temporary, so a
+/// failed removal there is ignored.
+/// .dat/.idx removals log at info level so destructive calls are traceable.
+pub(crate) fn remove_volume_files(base: &str, keep_vif: bool) -> io::Result<()> {
     for ext in &[
         ".dat",
         ".idx",
@@ -6991,13 +7238,27 @@ pub(crate) fn remove_volume_files(base: &str, keep_vif: bool) {
         }
         let path = format!("{}{}", base, ext);
         let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let existed = fs::remove_file(&path).is_ok();
-        if existed && (*ext == ".dat" || *ext == ".idx") {
-            tracing::info!("removed volume file {} (size={})", path, size);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                if *ext == ".dat" || *ext == ".idx" {
+                    tracing::info!("removed volume file {} (size={})", path, size);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::info!("failed to remove volume file {}: {}", path, e);
+                if matches!(*ext, ".dat" | ".idx" | ".vif") {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("remove volume file {path}: {e}"),
+                    ));
+                }
+            }
         }
     }
     // leveldb uses a directory
     let _ = fs::remove_dir_all(format!("{}.ldb", base));
+    Ok(())
 }
 
 // ============================================================================
@@ -8411,7 +8672,7 @@ mod tests {
             Err(VolumeError::Unavailable(_))
         ));
         assert!(
-            v.set_writable().is_err(),
+            v.set_writable(false).is_err(),
             "a manual writable transition must not bypass quarantine"
         );
         assert!(v.unavailable_error().is_some());
@@ -10544,6 +10805,94 @@ mod tests {
         );
     }
 
+    /// A temp dir and a /dev/shm dir on another filesystem, if the host has one.
+    #[cfg(unix)]
+    fn cross_device_dirs() -> Option<(TempDir, TempDir)> {
+        let shm = tempfile::Builder::new()
+            .prefix("rename-or-copy-")
+            .tempdir_in("/dev/shm")
+            .ok()?;
+        let dir = TempDir::new().unwrap();
+        let probe = dir.path().join("probe");
+        fs::write(&probe, b"").unwrap();
+        if fs::rename(&probe, shm.path().join("probe")).is_ok() {
+            return None;
+        }
+        Some((dir, shm))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_or_copy_across_filesystems_failure_drops_dst() {
+        let Some((dir, shm)) = cross_device_dirs() else {
+            return;
+        };
+        let src = dir.path().join("a.idx");
+        let dst = shm.path().join("a.idx");
+        fs::write(&src, b"index-bytes").unwrap();
+        fs::write(&dst, b"stale").unwrap();
+        fs::create_dir(shm.path().join("a.idx.tmp")).unwrap();
+
+        assert!(rename_or_copy(src.to_str().unwrap(), dst.to_str().unwrap()).is_err());
+
+        assert_eq!(fs::read(&src).unwrap(), b"index-bytes");
+        assert!(!dst.exists(), "stale dst survived a failed move");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_or_copy_across_filesystems_reports_unremovable_dst() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores directory permissions
+        }
+        let Some((dir, shm)) = cross_device_dirs() else {
+            return;
+        };
+        let src = dir.path().join("a.idx");
+        let dst_dir = shm.path().join("ro");
+        let dst = dst_dir.join("a.idx");
+        fs::write(&src, b"index-bytes").unwrap();
+        fs::create_dir(&dst_dir).unwrap();
+        fs::write(&dst, b"stale").unwrap();
+        fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = rename_or_copy(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap_err();
+        fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            err.to_string()
+                .contains(&format!("remove {}", dst.display())),
+            "{err}"
+        );
+        assert_eq!(fs::read(&src).unwrap(), b"index-bytes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rename_or_copy_across_filesystems_replaces_dst() {
+        use std::os::unix::fs::MetadataExt;
+        let Some((dir, shm)) = cross_device_dirs() else {
+            return;
+        };
+        let src = dir.path().join("a.idx");
+        let dst = shm.path().join("a.idx");
+        fs::write(&src, b"index-bytes").unwrap();
+        fs::write(&dst, b"stale").unwrap();
+        let before = fs::metadata(&dst).unwrap().ino();
+
+        rename_or_copy(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap();
+
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"index-bytes");
+        assert_ne!(
+            fs::metadata(&dst).unwrap().ino(),
+            before,
+            "dst rewritten in place"
+        );
+        assert!(!shm.path().join("a.idx.tmp").exists());
+    }
+
     #[test]
     fn test_relocate_index_to_moves_index_and_serves_reads() {
         let root = TempDir::new().unwrap();
@@ -11058,6 +11407,163 @@ mod tests {
 
         // Cleanup should be a no-op
         v.cleanup_compact().unwrap();
+    }
+
+    fn write_ids(v: &Volume, ids: &[u64]) {
+        for &id in ids {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(id as u32),
+                data: format!("data-{}", id).into_bytes(),
+                data_size: format!("data-{}", id).len() as u32,
+                ..Needle::default()
+            };
+            v.write_needle(&mut n, true, false).unwrap();
+        }
+    }
+
+    fn delete_ids(v: &Volume, ids: &[u64]) {
+        for &id in ids {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(id as u32),
+                ..Needle::default()
+            };
+            v.delete_needle(&mut n, false).unwrap();
+        }
+    }
+
+    fn vacuum(v: &Volume) {
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.commit_compact().unwrap();
+    }
+
+    fn vacuum_record_on_disk(v: &Volume) -> (u64, u32) {
+        let vif: VifVolumeInfo =
+            serde_json::from_str(&fs::read_to_string(v.vif_path()).unwrap()).unwrap();
+        (vif.vacuumed_max_file_key, vif.vacuumed_compaction_revision)
+    }
+
+    fn assert_vacuum_record(v: &Volume, want: (u64, u32), when: &str) {
+        let vi = v.volume_info();
+        assert_eq!(
+            (vi.vacuumed_max_file_key, vi.vacuumed_compaction_revision),
+            want,
+            "{}: in memory",
+            when
+        );
+        assert_eq!(vacuum_record_on_disk(v), want, "{}: in the .vif", when);
+    }
+
+    #[test]
+    fn test_vacuum_records_largest_needle_id_it_could_have_erased() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        assert_eq!(v.volume_info().vacuumed_max_file_key, 0);
+
+        write_ids(&v, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        delete_ids(&v, &[8, 9, 10]);
+        vacuum(&v);
+        for id in 8..=10u64 {
+            let mut n = Needle {
+                id: NeedleId(id),
+                ..Needle::default()
+            };
+            assert!(v.read_needle(&mut n).is_err(), "id {} survived", id);
+        }
+        assert_vacuum_record(&v, (10, 1), "after the first vacuum");
+
+        write_ids(&v, &[11, 12]);
+        delete_ids(&v, &[12]);
+        vacuum(&v);
+        assert_vacuum_record(&v, (12, 2), "after the second vacuum");
+
+        delete_ids(&v, &[11]);
+        vacuum(&v);
+        assert_vacuum_record(&v, (12, 3), "after a vacuum of smaller ids");
+
+        v.close();
+        drop(v);
+        let v = make_test_volume(dir);
+        assert_vacuum_record(&v, (12, 3), "after a reload");
+    }
+
+    #[test]
+    fn test_vacuum_after_unrecorded_vacuum_records_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        write_ids(&v, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        delete_ids(&v, &[9]);
+        vacuum(&v);
+        assert_vacuum_record(&v, (9, 1), "after the first vacuum");
+
+        // as a vacuum that kept no record leaves it: the revision moved on
+        v.volume_info.write().unwrap().vacuumed_compaction_revision = 0;
+        v.save_vif().unwrap();
+
+        delete_ids(&v, &[8]);
+        vacuum(&v);
+        assert_eq!(v.super_block().compaction_revision, 2);
+        assert_vacuum_record(&v, (9, 0), "after a vacuum past an unrecorded one");
+    }
+
+    #[test]
+    fn test_vif_saves_replace_the_file_instead_of_rewriting_it() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        v.save_vif().unwrap();
+        let vif = v.vif_path();
+        let before = format!("{}.before", vif);
+
+        let check = |key: u64, save: &dyn Fn(&Volume) -> Result<(), VolumeError>| {
+            let _ = std::fs::remove_file(&before);
+            std::fs::hard_link(&vif, &before).unwrap();
+            let old = std::fs::read(&before).unwrap();
+            v.volume_info.write().unwrap().vacuumed_max_file_key = key;
+            save(&v).unwrap();
+
+            assert_eq!(std::fs::read(&before).unwrap(), old, "key {}", key);
+            let saved = std::fs::read_to_string(&vif).unwrap();
+            let want = format!("\"vacuumedMaxFileKey\": \"{}\"", key);
+            assert!(saved.contains(&want), "{}", saved);
+        };
+        check(7, &|v| v.save_vif());
+        check(8, &|v| v.save_volume_info());
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".vif.tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{:?}", leftovers);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_fsync_dir_fails_when_directory_cannot_be_opened() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("1.vif");
+        assert!(fsync_dir(file.to_str().unwrap()).is_ok());
+        let missing = tmp.path().join("gone").join("1.vif");
+        assert!(fsync_dir(missing.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn test_vif_vacuum_record_round_trips_go_json() {
+        let go = r#"{"files":[],"version":3,"replication":"000","bytesOffset":4,"datFileSize":"0","expireAtSec":"0","readOnly":false,"readOnlyCanDelete":false,"vacuumedMaxFileKey":"12","vacuumedCompactionRevision":3}"#;
+        let pb = serde_json::from_str::<VifVolumeInfo>(go).unwrap().to_pb();
+        assert_eq!(pb.vacuumed_max_file_key, 12);
+        assert_eq!(pb.vacuumed_compaction_revision, 3);
+        let back = serde_json::to_string(&VifVolumeInfo::from_pb(&pb)).unwrap();
+        assert!(back.contains(r#""vacuumedMaxFileKey":"12""#), "{}", back);
+        assert!(
+            back.contains(r#""vacuumedCompactionRevision":3"#),
+            "{}",
+            back
+        );
     }
 
     /// Guards the copy-phase integrity check against regressing into
@@ -11905,7 +12411,7 @@ mod tests {
             .unwrap();
         assert!(v.is_no_write_or_delete());
 
-        v.set_writable().unwrap();
+        v.set_writable(false).unwrap();
 
         assert!(v.is_read_only());
         assert!(!v.no_write_flags().0);
@@ -12260,7 +12766,7 @@ mod tests {
             &VolumeSpec::default(),
         );
         let marked = loaded.map(|v| {
-            let r = v.set_writable();
+            let r = v.set_writable(false);
             (
                 v.no_write_flags().0,
                 v.is_read_only(),
@@ -12614,7 +13120,7 @@ mod tests {
             })
         })
         .unwrap();
-        v.set_writable().unwrap();
+        v.set_writable(false).unwrap();
 
         assert!(v.is_read_only());
         assert!(!v.no_write_flags().0);
@@ -12662,7 +13168,7 @@ mod tests {
             "read-only load should search the on-disk .sdx"
         );
 
-        v.set_writable().unwrap();
+        v.set_writable(false).unwrap();
         assert!(!v.is_read_only());
         assert!(
             !matches!(v.io.read().unwrap().nm, Some(NeedleMap::SortedFile(_))),
@@ -12806,7 +13312,7 @@ mod tests {
         assert!(!v.no_write_flags().1);
 
         // -writable clears the state again.
-        v.set_writable().unwrap();
+        v.set_writable(false).unwrap();
         assert!(!v.is_read_only());
         let mut n = Needle {
             id: NeedleId(5),
@@ -12888,6 +13394,40 @@ mod tests {
 
         let v = reopen();
         assert_eq!(counters(&v), after_deletes);
+    }
+
+    // The master's transient canDelete mark arriving after a strict freeze
+    // keeps the freeze; a persisted canDelete mark still relaxes it.
+    #[test]
+    fn test_transient_can_delete_keeps_strict_freeze() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+
+        v.set_read_only_persist(false, false).unwrap();
+        v.set_read_only_persist(true, false).unwrap();
+        assert_eq!(v.no_write_flags(), (true, false));
+
+        v.set_read_only_persist(true, true).unwrap();
+        assert_eq!(v.no_write_flags(), (false, true));
+
+        v.set_writable(false).unwrap();
+        v.set_read_only_persist(true, false).unwrap();
+        assert_eq!(
+            v.no_write_flags(),
+            (false, true),
+            "a transient canDelete mark still applies to a writable volume"
+        );
+
+        v.set_read_only_persist(false, false).unwrap();
+        assert!(
+            !v.set_writable(true).unwrap(),
+            "the master's quarantine lift keeps a strict freeze"
+        );
+        assert_eq!(v.no_write_flags(), (true, false));
+        v.set_read_only_persist(true, false).unwrap();
+        v.set_read_only_persist(true, true).unwrap();
+        assert!(v.set_writable(true).unwrap());
+        assert_eq!(v.no_write_flags(), (false, false));
     }
 
     // Upgrading a volume that booted plain persisted-readonly to canDelete
@@ -13018,6 +13558,57 @@ mod tests {
         // Superblock version (3) overrides the .vif version (2)
         assert_eq!(v.volume_info().version, VERSION_3.0 as u32);
         assert_eq!(v.version(), VERSION_3);
+    }
+
+    #[test]
+    fn test_vif_replication_from_older_releases_still_loads() {
+        for (stored, want) in [
+            ("0011", "001"),
+            ("00a", "010"),
+            ("0a01", "010"),
+            ("00 a", "010"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            {
+                let _v = Volume::new(
+                    dir,
+                    dir,
+                    VolumeId(1),
+                    NeedleMapKind::InMemory,
+                    &VolumeSpec {
+                        replica_placement: Some(ReplicaPlacement::from_string("010").unwrap()),
+                        ..VolumeSpec::default()
+                    },
+                )
+                .unwrap();
+            }
+            let vif = VifVolumeInfo {
+                version: Version::current().0 as u32,
+                bytes_offset: OFFSET_SIZE as u32,
+                replication: stored.to_string(),
+                ..VifVolumeInfo::default()
+            };
+            std::fs::write(
+                format!("{}/1.vif", dir),
+                serde_json::to_string_pretty(&vif).unwrap(),
+            )
+            .unwrap();
+
+            let v = Volume::new(
+                dir,
+                dir,
+                VolumeId(1),
+                NeedleMapKind::InMemory,
+                &VolumeSpec::default(),
+            )
+            .unwrap_or_else(|e| panic!("replication {stored:?} in .vif failed to load: {e}"));
+            assert_eq!(
+                v.super_block().replica_placement.to_string(),
+                want,
+                "replication {stored:?} in .vif"
+            );
+        }
     }
 
     #[test]
@@ -13745,5 +14336,79 @@ mod tests {
         };
         v.read_needle(&mut n1).unwrap();
         assert_eq!(n1.data, b"data-1");
+    }
+
+    /// A directory it may write and search but not read: the commit closes the
+    /// needle map before the marker's directory sync, so that sync must not
+    /// fail the commit and strand the volume without its files.
+    #[cfg(unix)]
+    #[test]
+    fn test_commit_compact_in_unreadable_directory_keeps_volume_loaded() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let set_mode =
+            |mode| fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode)).unwrap();
+        set_mode(0o300);
+        let readable = File::open(tmp.path()).is_ok();
+        set_mode(0o755);
+        if readable {
+            // Root opens it regardless; nothing to test.
+            return;
+        }
+        let v = make_test_volume(dir);
+        let needle = |i: u64| Needle {
+            id: NeedleId(i),
+            cookie: Cookie(i as u32),
+            data: format!("data-{}", i).into_bytes(),
+            data_size: format!("data-{}", i).len() as u32,
+            ..Needle::default()
+        };
+        for i in 1..=3u64 {
+            v.write_needle(&mut needle(i), true, false).unwrap();
+        }
+        v.compact_by_index(0, 0, |_| true).unwrap();
+
+        set_mode(0o300);
+        let committed = v.commit_compact();
+        set_mode(0o755);
+
+        committed.unwrap();
+        assert!(!Path::new(&v.file_name(".cpc")).exists());
+        let mut n1 = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        v.read_needle(&mut n1).unwrap();
+        assert_eq!(n1.data, b"data-1");
+    }
+
+    #[test]
+    fn test_load_vif_reads_the_old_format_destroy_time() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        {
+            let _v = make_test_volume(dir);
+            std::fs::write(
+                format!("{}/1.vif", dir),
+                format!(
+                    r#"{{"files":[],"version":3,"replication":"000","BytesOffset":{},"datFileSize":"0","DestroyTime":"4102444800","readOnly":true}}"#,
+                    OFFSET_SIZE
+                ),
+            )
+            .unwrap();
+        }
+
+        let v = Volume::new(
+            dir,
+            dir,
+            VolumeId(1),
+            NeedleMapKind::InMemory,
+            &VolumeSpec::default(),
+        )
+        .unwrap();
+
+        assert_eq!(v.volume_info().expire_at_sec, 4102444800);
+        assert!(v.volume_info().read_only);
     }
 }

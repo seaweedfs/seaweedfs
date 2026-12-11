@@ -85,10 +85,31 @@ func TestMarkVolumeReadonlyCanDelete(t *testing.T) {
 	require.Error(t, err, "plain readonly must reject deletes")
 
 	// -writable clears the state again.
-	require.NoError(t, store2.MarkVolumeWritable(vid))
+	require.NoError(t, store2.MarkVolumeWritable(vid, false))
 	require.False(t, v2.IsReadOnly())
-	_, err = store2.WriteVolumeNeedle(vid, newRandomNeedle(5), true, false)
+	n5 := newRandomNeedle(5)
+	_, err = store2.WriteVolumeNeedle(vid, n5, true, false)
 	require.NoError(t, err)
+
+	// The master's transient canDelete mark keeps a strict freeze it raced,
+	// but still applies to a writable volume.
+	require.NoError(t, store2.MarkVolumeReadonly(vid, false, false))
+	require.NoError(t, store2.MarkVolumeReadonly(vid, true, false))
+	require.True(t, v2.noWriteOrDelete)
+	require.False(t, v2.noWriteCanDelete)
+	_, err = store2.DeleteVolumeNeedle(vid, n5, false)
+	require.Error(t, err, "the strict freeze must keep rejecting deletes")
+	require.NoError(t, store2.MarkVolumeWritable(vid, false))
+	require.NoError(t, store2.MarkVolumeReadonly(vid, true, false))
+	require.False(t, v2.noWriteOrDelete)
+	require.True(t, v2.noWriteCanDelete)
+
+	// The master's quarantine lift clears that mark but keeps a strict freeze.
+	require.NoError(t, store2.MarkVolumeWritable(vid, true))
+	require.False(t, v2.IsReadOnly())
+	require.NoError(t, store2.MarkVolumeReadonly(vid, false, false))
+	require.ErrorIs(t, store2.MarkVolumeWritable(vid, true), ErrVolumeStrictReadOnly)
+	require.True(t, v2.noWriteOrDelete)
 	store2.Close()
 }
 
@@ -151,6 +172,30 @@ func TestMountVolumeAnnouncesReadOnlyState(t *testing.T) {
 			require.Equal(t, tc.canDelete, message.ReadOnlyCanDelete)
 		})
 	}
+}
+
+func TestLowDiskVolumeReportsCanDelete(t *testing.T) {
+	store := newSingleDirStore(t, t.TempDir())
+	defer store.Close()
+	const vid = needle.VolumeId(14)
+	require.NoError(t, store.AddVolume(vid, "", NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
+	v := store.GetVolume(vid)
+	n := newRandomNeedle(1)
+	_, err := store.WriteVolumeNeedle(vid, n, true, false)
+	require.NoError(t, err)
+
+	store.Locations[0].isDiskSpaceLow.Store(true)
+	_, message := v.ToVolumeInformationMessage(nil)
+	require.True(t, message.ReadOnly)
+	require.True(t, message.ReadOnlyCanDelete)
+	require.Equal(t, message.ReadOnlyCanDelete, store.CollectHeartbeat().Volumes[0].ReadOnlyCanDelete)
+	_, err = store.DeleteVolumeNeedle(vid, n, false)
+	require.NoError(t, err)
+
+	require.NoError(t, store.MarkVolumeReadonly(vid, false, false))
+	_, message = v.ToVolumeInformationMessage(nil)
+	require.True(t, message.ReadOnly)
+	require.False(t, message.ReadOnlyCanDelete)
 }
 
 // After a restart a canDelete volume is served from .sdx; its deletes must

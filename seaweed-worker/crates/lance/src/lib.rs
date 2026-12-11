@@ -13,15 +13,18 @@ pub mod admin_cluster;
 pub mod catalog;
 pub mod cluster;
 pub mod dataset;
+pub mod digest;
 pub mod direct_read;
 pub mod drop_guard;
 pub mod grpc_tls;
 pub mod jobs;
 pub mod metadata_index;
 pub mod metrics;
+pub mod page_lease;
 pub mod preview;
 pub mod security;
 pub mod sse;
+pub mod text_index;
 pub mod tls;
 pub mod vector_index;
 

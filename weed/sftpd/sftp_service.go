@@ -19,11 +19,22 @@ import (
 	"google.golang.org/grpc"
 )
 
+// pkg/sftp advertises hardlink and statvfs by default, which weed does not
+// implement. The list is package-level state in pkg/sftp; weed's SFTP server is
+// its only user in this binary, so set it once before any session starts.
+// posix-rename is served as a plain rename.
+func init() {
+	if err := sftp.SetSFTPExtensions("posix-rename@openssh.com"); err != nil {
+		glog.Errorf("sftp: set advertised extensions: %v", err)
+	}
+}
+
 // SFTPService holds configuration for the SFTP service.
 type SFTPService struct {
 	options     SFTPServiceOptions
 	userStore   user.Store
 	authManager *auth.Manager
+	downloads   *downloads
 }
 
 // SFTPServiceOptions contains all configuration options for the SFTP service.
@@ -60,7 +71,7 @@ type SFTPServiceOptions struct {
 
 // NewSFTPService creates a new service instance.
 func NewSFTPService(options *SFTPServiceOptions) *SFTPService {
-	service := SFTPService{options: *options}
+	service := SFTPService{options: *options, downloads: newDownloads(options)}
 
 	// Initialize user store
 	userStore, err := user.NewFileStore(options.UserStoreFile)
@@ -218,6 +229,7 @@ func (s *SFTPService) handleSSHConnection(conn net.Conn, config *ssh.ServerConfi
 		s.options.FilerSigningExpiresAfter,
 		s.options.BucketsDir,
 	)
+	userFs.downloads = s.downloads
 
 	// Ensure home directory exists with proper permissions
 	if err := userFs.EnsureHomeDirectory(); err != nil {
@@ -228,7 +240,7 @@ func (s *SFTPService) handleSSHConnection(conn net.Conn, config *ssh.ServerConfi
 	// Handle SSH requests and channels
 	go ssh.DiscardRequests(reqs)
 	for newChannel := range chans {
-		go s.handleChannel(newChannel, &userFs)
+		go s.handleChannel(ctx, newChannel, &userFs)
 	}
 }
 
@@ -268,7 +280,7 @@ func (s *SFTPService) monitorConnection(ctx context.Context, sshConn *ssh.Server
 }
 
 // handleChannel handles a single SSH channel.
-func (s *SFTPService) handleChannel(newChannel ssh.NewChannel, fs *SftpServer) {
+func (s *SFTPService) handleChannel(ctx context.Context, newChannel ssh.NewChannel, fs *SftpServer) {
 	if newChannel.ChannelType() != "session" {
 		_ = newChannel.Reject(ssh.UnknownChannelType, "unknown channel type")
 		return
@@ -281,16 +293,36 @@ func (s *SFTPService) handleChannel(newChannel ssh.NewChannel, fs *SftpServer) {
 	}
 
 	go func(in <-chan *ssh.Request) {
+		// in closes when the client closes the channel, which ends this
+		// channel's exec even while the connection stays open
+		channelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		// a channel runs one command or one SFTP session, as with OpenSSH
+		started := false
 		for req := range in {
 			switch req.Type {
 			case "subsystem":
-				// Check that the subsystem is "sftp".
-				if string(req.Payload[4:]) == "sftp" {
+				var sub subsystemRequest
+				if !started && ssh.Unmarshal(req.Payload, &sub) == nil && sub.Name == "sftp" {
+					started = true
 					_ = req.Reply(true, nil)
-					s.handleSFTP(channel, fs)
+					if err := handleSFTP(channel, fs); err != nil {
+						glog.Errorf("SFTP server finished with error: %v", err)
+					} else {
+						glog.V(0).Info("SFTP client exited session.")
+					}
 				} else {
 					_ = req.Reply(false, nil)
 				}
+			case "exec":
+				var exec execRequest
+				if started || ssh.Unmarshal(req.Payload, &exec) != nil {
+					_ = req.Reply(false, nil)
+					continue
+				}
+				started = true
+				_ = req.Reply(true, nil)
+				go s.handleExec(channelCtx, channel, fs, exec.Command)
 			default:
 				_ = req.Reply(false, nil)
 			}
@@ -298,23 +330,20 @@ func (s *SFTPService) handleChannel(newChannel ssh.NewChannel, fs *SftpServer) {
 	}(requests)
 }
 
-// handleSFTP starts the SFTP server on the SSH channel.
-func (s *SFTPService) handleSFTP(channel ssh.Channel, fs *SftpServer) {
+// handleSFTP serves one SFTP session on rw until the client disconnects.
+func handleSFTP(rw io.ReadWriteCloser, fs *SftpServer) error {
 	// Start at virtual root "/" - toAbsolutePath translates this to the user's HomeDir
-	serverOptions := sftp.WithStartDirectory("/")
-	server := sftp.NewRequestServer(channel, sftp.Handlers{
+	server := sftp.NewRequestServer(rw, sftp.Handlers{
 		FileGet:  fs,
 		FilePut:  fs,
 		FileCmd:  fs,
 		FileList: fs,
-	}, serverOptions)
-
-	if err := server.Serve(); err == io.EOF {
-		server.Close()
-		glog.V(0).Info("SFTP client exited session.")
-	} else if err != nil {
-		glog.Errorf("SFTP server finished with error: %v", err)
+	}, sftp.WithStartDirectory("/"))
+	defer server.Close()
+	if err := server.Serve(); err != nil && err != io.EOF {
+		return err
 	}
+	return nil
 }
 
 // Reload reloads the user store from disk, useful for HUP signal handling

@@ -104,11 +104,15 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	// For deferred creates, bypass AcquireHandle (which calls maybeReadEntry
 	// and would fail since the entry is not yet on the filer or in the meta cache).
 	// We already have the entry from createRegularFile, so create the handle directly.
+	// A deferred create is dirty, so its filer create happens on Flush even if
+	// the file is closed without any writes; an eager create has already
+	// persisted the entry, so its handle starts clean. A new handle is in that
+	// state before anything can find it.
 	var fileHandle *FileHandle
 	var openFh FileHandleId
 	var existed, draining bool
 	for {
-		fileHandle, openFh, existed, draining = wfs.fhMap.AcquireFileHandle(wfs, inode, newEntry, 0, 0, in.Flags&syscall.O_APPEND != 0)
+		fileHandle, openFh, existed, draining = wfs.fhMap.AcquireCreatedFileHandle(wfs, inode, newEntry, deferCreate, in.Flags&syscall.O_APPEND != 0)
 		if !draining {
 			break
 		}
@@ -118,21 +122,19 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 			return fuse.EINTR
 		}
 	}
+	createHandleVisible(fileHandle)
 	if existed {
 		// A create is authoritative for the entry it just made, so it takes
 		// effect even on a handle that outlived a previous incarnation.
+		// Installed under the handle's lock, as events install theirs.
+		fhActiveLock := wfs.fhLockTable.AcquireLock("Create", fileHandle.fh, util.ExclusiveLock)
 		fileHandle.SetEntry(newEntry)
+		fileHandle.installCreated(newEntry, deferCreate)
+		wfs.fhLockTable.ReleaseLock(fileHandle.fh, fhActiveLock)
 	}
 	fileHandle.RememberPath(entryFullPath)
-	// Mark dirty so the deferred filer create happens on Flush, even if the
-	// file is closed without any writes. An eager create has already
-	// persisted the entry, so its handle starts clean.
-	fileHandle.dirtyMetadata = deferCreate
-	if deferCreate {
-		// This is a local placeholder, not an acknowledged filer base.
-		fileHandle.baseEntry.Store(nil)
-	} else {
-		fileHandle.setAuthoritativeBase(proto.Clone(newEntry).(*filer_pb.Entry))
+	if !existed {
+		wfs.exportedHandles.AcquireHandle(inode, entryFullPath)
 	}
 
 	// Create bypasses AcquireHandle, so attach the lock acquired above.
@@ -152,9 +154,13 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	return fuse.OK
 }
 
+// createHandleVisible runs as soon as Create's handle can be found by other
+// threads. A hook for tests.
+var createHandleVisible = func(fh *FileHandle) {}
+
 // openExistingForCreate answers a create whose name already exists: an
 // exclusive create fails, any other opens the entry, truncating it if asked.
-func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, entryFullPath util.FullPath, entry *filer_pb.Entry, out *fuse.CreateOut) fuse.Status {
+func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, entryFullPath util.FullPath, entry *filer_pb.Entry, out *fuse.CreateOut) (code fuse.Status) {
 	if entry == nil || entry.Attributes == nil {
 		return fuse.EIO
 	}
@@ -164,6 +170,12 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		return fuse.Status(syscall.EEXIST)
 	}
 	inode := wfs.inodeToPath.Lookup(entryFullPath, entry.Attributes.Crtime, false, len(entry.HardLinkId) > 0, entry.Attributes.Inode, true)
+	defer func() {
+		// The kernel gets no entry with an error, so it never forgets this lookup.
+		if code != fuse.OK {
+			wfs.Forget(inode, 1)
+		}
+	}()
 	fileHandle, openFh, status := wfs.AcquireHandle(ctx, inode, in.Flags, in.Uid, in.Gid)
 	if status != fuse.OK {
 		return status
@@ -175,9 +187,15 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 		}
 		entry = fileHandle.GetEntry().GetEntry()
 	}
+	// As Open, after the truncate, which drops an encryption with the content.
+	openFlags, sseStatus := wfs.encryptedOpenFlags(fileHandle, in.Flags)
+	if sseStatus != fuse.OK {
+		wfs.ReleaseHandle(openFh)
+		return sseStatus
+	}
 	wfs.outputPbEntry(&out.EntryOut, inode, entry)
 	out.Fh = uint64(openFh)
-	out.OpenFlags = 0
+	out.OpenFlags = openFlags
 	wfs.reportOpenPath(in.Flags, entryFullPath, entry)
 	return fuse.OK
 }
@@ -608,7 +626,9 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 	requestEntry := proto.Clone(entry).(*filer_pb.Entry)
 	dir := string(dirFullPath)
 	entryPath := dirFullPath.Child(entry.Name)
+	wfs.asyncCreates.Add(1)
 	go func() {
+		defer wfs.asyncCreates.Add(-1)
 		wfs.mapPbIdFromLocalToFiler(requestEntry)
 		request := &filer_pb.CreateEntryRequest{
 			Directory:                dir,
@@ -657,7 +677,9 @@ func (wfs *WFS) truncateEntry(ctx context.Context, entryFullPath util.FullPath, 
 		next.Content = nil
 		next.Chunks = nil
 		next.Attributes.FileSize = 0
-		clearS3Encryption(next)
+		next.ClearContentDigest()
+		next.MarkRemoteCut()
+		next.ClearSSE()
 		truncNow := time.Now()
 		next.Attributes.Mtime = truncNow.Unix()
 		next.Attributes.MtimeNs = int32(truncNow.Nanosecond())

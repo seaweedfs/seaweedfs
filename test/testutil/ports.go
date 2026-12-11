@@ -185,8 +185,9 @@ func MiniAdminArgs(adminPort int) []string {
 
 // AllocatePortSet atomically allocates miniCount master-style port pairs (each
 // with port and port+GrpcPortOffset reserved) plus regularCount additional
-// distinct ports. All listeners are held open until the entire batch is
-// allocated, so a mini gRPC port cannot be recycled as a regular port mid-batch.
+// distinct ports, all below linuxEphemeralPortFloor. All listeners are held
+// open until the entire batch is allocated, so a mini gRPC port cannot be
+// recycled as a regular port mid-batch.
 func AllocatePortSet(miniCount, regularCount int) (mini []int, regular []int, err error) {
 	const (
 		minPort = miniPortMin
@@ -231,13 +232,26 @@ func AllocatePortSet(miniCount, regularCount int) (mini []int, regular []int, er
 	}
 
 	regular = make([]int, 0, regularCount)
-	for i := 0; i < regularCount; i++ {
-		l, lErr := net.Listen("tcp", ":0")
-		if lErr != nil {
-			return nil, nil, lErr
+	for idx := 0; idx < regularCount; idx++ {
+		found := false
+		for i := 0; i < 1000; i++ {
+			port := minPort + rand.Intn(linuxEphemeralPortFloor-minPort)
+			if reserved[port] {
+				continue
+			}
+			l, lErr := net.Listen("tcp", fmt.Sprintf(":%d", port))
+			if lErr != nil {
+				continue
+			}
+			listeners = append(listeners, l)
+			reserved[port] = true
+			regular = append(regular, port)
+			found = true
+			break
 		}
-		listeners = append(listeners, l)
-		regular = append(regular, l.Addr().(*net.TCPAddr).Port)
+		if !found {
+			return nil, nil, fmt.Errorf("failed to allocate regular port %d of %d", idx+1, regularCount)
+		}
 	}
 
 	return mini, regular, nil

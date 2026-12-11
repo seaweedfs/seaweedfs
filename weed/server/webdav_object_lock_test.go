@@ -35,7 +35,11 @@ type webDavLockFiler struct {
 func (f *webDavLockFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if entry, ok := f.entries[strings.TrimSuffix(req.Directory, "/")+"/"+req.Name]; ok {
+	key := strings.TrimSuffix(req.Directory, "/") + "/" + req.Name
+	if req.Name == "" {
+		key = req.Directory // a lookup of "dir/" names the collection itself
+	}
+	if entry, ok := f.entries[key]; ok {
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: entry}, nil
 	}
 	return nil, status.Error(codes.NotFound, "no entry is found")
@@ -117,6 +121,7 @@ func newWebDavLockFS(t *testing.T, entries map[string]*filer_pb.Entry) (*WebDavF
 	return &WebDavFileSystem{option: &WebDavOption{
 		Filer:          startFakeWebDavFiler(t, fake),
 		GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		MaxMB:          1,
 	}}, fake
 }
 
@@ -280,10 +285,15 @@ func TestWebDavOpenFileRefusesToReplaceProtectedEntries(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || creates != 1 {
-				t.Fatalf("put: got %v with %d filer creates, want one", err, creates)
+			if err != nil || creates != 0 {
+				t.Fatalf("put: got %v with %d filer creates, want none before close", err, creates)
 			}
-			f.Close()
+			if err := f.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			if _, _, creates := fake.counts(); creates != 1 {
+				t.Fatalf("close: %d filer creates, want one", creates)
+			}
 		})
 	}
 }
@@ -307,16 +317,16 @@ func TestWebDavUploadRechecksTargetAtClose(t *testing.T) {
 		}
 		err = f.Close()
 		fake.mu.Lock()
-		updates := fake.updates
+		creates := fake.creates
 		fake.mu.Unlock()
 		if locked {
-			if !errors.Is(err, os.ErrPermission) || len(updates) != 0 {
-				t.Fatalf("close after a hold was set: got %v with %d filer updates, want os.ErrPermission and none", err, len(updates))
+			if !errors.Is(err, os.ErrPermission) || len(creates) != 0 {
+				t.Fatalf("close after a hold was set: got %v with %d filer creates, want os.ErrPermission and none", err, len(creates))
 			}
 			continue
 		}
-		if err != nil || len(updates) != 1 || updates[0].ExpectedExtended != nil {
-			t.Fatalf("close: got %v with %d filer updates, want one without a precondition", err, len(updates))
+		if err != nil || len(creates) != 1 || creates[0].Condition != nil {
+			t.Fatalf("close: got %v with %d filer creates, want one without a precondition", err, len(creates))
 		}
 	}
 }

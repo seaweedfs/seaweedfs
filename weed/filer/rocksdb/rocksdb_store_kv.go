@@ -24,13 +24,12 @@ func (store *RocksDBStore) KvPut(ctx context.Context, key []byte, value []byte) 
 func (store *RocksDBStore) KvGet(ctx context.Context, key []byte) (value []byte, err error) {
 
 	value, err = store.db.GetBytes(store.ro, key)
+	if err != nil {
+		return nil, fmt.Errorf("kv get: %w", err)
+	}
 
 	if value == nil {
 		return nil, filer.ErrKvNotFound
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("kv get: %w", err)
 	}
 
 	return

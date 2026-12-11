@@ -149,8 +149,12 @@ func TestBucketHooksSkipInvalidBucketNames(t *testing.T) {
 
 type listGen struct{ SqlGenerator }
 
-func (listGen) GetSqlListExclusive(string) string { return "SELECT name, meta" }
-func (listGen) GetSqlListInclusive(string) string { return "SELECT name, meta" }
+func (listGen) GetSqlListExclusive(string, string, string, string, int64) (string, []interface{}) {
+	return "SELECT name, meta", nil
+}
+func (listGen) GetSqlListInclusive(string, string, string, string, int64) (string, []interface{}) {
+	return "SELECT name, meta", nil
+}
 
 // A listing that loses its connection partway through must report the error,
 // not return the rows read so far as if the directory ended there.
@@ -220,8 +224,10 @@ func TestListDirectoryEntriesStoppedByCallbackWithCanceledContext(t *testing.T) 
 
 type writeGen struct{ SqlGenerator }
 
-func (writeGen) GetSqlInsert(string) string { return "INSERT entry" }
-func (writeGen) GetSqlDelete(string) string { return "DELETE entry" }
+func (writeGen) GetSqlInsert(string, RowKey, []byte) (string, []interface{}) {
+	return "INSERT entry", nil
+}
+func (writeGen) GetSqlDelete(string, RowKey) (string, []interface{}) { return "DELETE entry", nil }
 
 // What IsolatesTransactions declares: an entry write, an entry delete and a KV
 // write under a transaction's context all go through that transaction, the KV
@@ -331,7 +337,7 @@ func (r *busyRows) Next(dest []driver.Value) error {
 
 type findGen struct{ listGen }
 
-func (findGen) GetSqlFind(string) string { return "SELECT meta" }
+func (findGen) GetSqlFind(string, RowKey) (string, []interface{}) { return "SELECT meta", nil }
 
 // A transaction has one connection, so a listing in one (a directory rename)
 // must close its rows before the callback reads a hard link on it.
@@ -364,5 +370,35 @@ func TestListDirectoryEntriesInTransactionClosesRowsBeforeCallback(t *testing.T)
 	}
 	if want := []string{"a.txt", "b.txt"}; !reflect.DeepEqual(listed, want) {
 		t.Errorf("listed %v, want %v", listed, want)
+	}
+}
+
+type kvTableGen struct{ SqlGenerator }
+
+func (kvTableGen) GetSqlInsert(table string, key RowKey, meta []byte) (string, []interface{}) {
+	return "INSERT kv " + table, key.Args(meta)
+}
+func (kvTableGen) GetSqlFind(table string, key RowKey) (string, []interface{}) {
+	return "SELECT kv " + table, key.Args()
+}
+
+func TestKvRecordsGoToTheirOwnTable(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectExec("INSERT kv filemeta_kv").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT kv filemeta_kv").WillReturnRows(sqlmock.NewRows([]string{"meta"}).AddRow([]byte("v")))
+
+	store := &AbstractSqlStore{SqlGenerator: writeGen{}, KvSqlGenerator: kvTableGen{}, KvTable: "filemeta_kv", DB: db}
+	if err := store.KvPut(context.Background(), []byte("key"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := store.KvGet(context.Background(), []byte("key")); err != nil || string(v) != "v" {
+		t.Fatalf("KvGet = %q, %v", v, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Error(err)
 	}
 }

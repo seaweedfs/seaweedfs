@@ -3,12 +3,15 @@ package sftpd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -28,6 +31,11 @@ type SftpServer struct {
 	filerSigningKey          []byte
 	filerSigningExpiresAfter int
 	bucketsDir               string
+
+	downloads *downloads // shared by all sessions
+
+	uploadsMu sync.Mutex
+	uploads   map[string][]*SeaweedSftpFileWriter
 }
 
 // NewSftpServer constructs the server.
@@ -50,6 +58,10 @@ func NewSftpServer(filerAddr pb.ServerAddress, grpcDialOption grpc.DialOption, d
 // This implements chroot-like behavior where the user's home directory
 // becomes their root.
 func (fs *SftpServer) toAbsolutePath(userPath string) (string, error) {
+	// util.FullPath would turn invalid bytes into "_" and act on another entry
+	if !utf8.ValidString(userPath) {
+		return "", fmt.Errorf("%w: path %q is not valid UTF-8", sftp.ErrSSHFxBadMessage, userPath)
+	}
 	// If user has root as home directory, no translation needed
 	if fs.user.HomeDir == "" || fs.user.HomeDir == "/" {
 		return path.Clean(userPath), nil
@@ -75,6 +87,47 @@ func (fs *SftpServer) Fileread(req *sftp.Request) (io.ReaderAt, error) {
 // Filewrite is invoked for “put” requests.
 func (fs *SftpServer) Filewrite(req *sftp.Request) (io.WriterAt, error) {
 	return fs.newFileWriter(req)
+}
+
+// OpenFile is invoked for opens that ask to read and write. Without it
+// pkg/sftp gives such an open a write-only handle and serves each read on it
+// as a write of the empty read buffer, which overwrites the file with zeros.
+// An open that only reads and creates also lands here; on an existing file it
+// is a read, as open(2) makes it, and needs no write permission.
+func (fs *SftpServer) OpenFile(req *sftp.Request) (sftp.WriterAtReaderAt, error) {
+	if flags := req.Pflags(); !flags.Write && !flags.Append && !flags.Trunc && !flags.Excl {
+		absPath, err := fs.toAbsolutePath(req.Filepath)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := fs.getEntry(absPath); !errors.Is(err, os.ErrNotExist) {
+			r, err := fs.readFile(req)
+			if err == nil {
+				return readOnlyFile{r}, nil
+			}
+			// A file removed since the lookup fails the read with not-exist,
+			// or with the parent's read permission: create it instead.
+			if _, lookupErr := fs.getEntry(absPath); !errors.Is(lookupErr, os.ErrNotExist) {
+				return nil, err
+			}
+		}
+	}
+	w, err := fs.newFileWriter(req)
+	if err != nil {
+		return nil, err
+	}
+	return w.(*SeaweedSftpFileWriter), nil
+}
+
+type readOnlyFile struct{ io.ReaderAt }
+
+func (readOnlyFile) WriteAt([]byte, int64) (int, error) { return 0, errPermissionDenied }
+
+func (f readOnlyFile) Close() error {
+	if c, ok := f.ReaderAt.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
 }
 
 // Filecmd handles Remove, Rename, Mkdir, Rmdir, etc.
@@ -103,7 +156,7 @@ func (fs *SftpServer) EnsureHomeDirectory() error {
 			dir, _ := util.FullPath(fs.user.HomeDir).DirAndName()
 			entry.Attributes.Uid = fs.user.Uid
 			entry.Attributes.Gid = fs.user.Gid
-			return fs.updateEntry(dir, entry)
+			return fs.updateEntry(dir, entry, nil)
 		}
 		return nil
 	}

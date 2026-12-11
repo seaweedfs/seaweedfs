@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::digest::ContentDigest;
 use anyhow::{Context, bail};
 use base64::prelude::{BASE64_STANDARD, Engine};
 use bytes::Bytes;
@@ -21,7 +22,6 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use lance::io::WrappingObjectStore;
-use md5::{Digest, Md5};
 use object_store::path::Path;
 use object_store::{Attribute, Attributes, PutMode, UploadPart};
 use object_store::{
@@ -54,6 +54,15 @@ const OCTET_STREAM: &str = "application/octet-stream";
 const FILE_MODE: u32 = 0o660;
 /// Chunk size when the filer names none.
 const DEFAULT_CHUNK_SIZE: usize = 4 << 20;
+
+/// Chunks a copy reads and writes at a time.
+const COPY_PART_CHUNKS: usize = 4;
+
+/// The bytes a copy reads at once: a few chunks, within what one read may
+/// span.
+fn copy_part(chunk_size: usize) -> u64 {
+    ((chunk_size.max(1) * COPY_PART_CHUNKS) as u64).min(sw_client::MAX_READ_BYTES)
+}
 /// The S3 Tables record of a table bucket, on the bucket's entry.
 const TABLE_BUCKET_METADATA: &str = "s3tables.metadata";
 
@@ -349,13 +358,9 @@ impl Source for Filers {
         data: Bytes,
     ) -> anyhow::Result<FileChunk> {
         let name = path.rsplit('/').next().unwrap_or(path).to_string();
-        let digest = BASE64_STANDARD.encode(Md5::digest(&data));
-        let mut chunk = self
-            .writer
+        self.writer
             .upload_assigned_chunk_bytes(assignment, &name, offset as i64, data)
-            .await?;
-        chunk.e_tag = digest;
-        Ok(chunk)
+            .await
     }
 
     async fn create(&self, dir: &str, entry: Entry, exclusive: bool) -> anyhow::Result<()> {
@@ -436,6 +441,9 @@ struct Shared {
     chunk_size: usize,
     /// Chunks are encrypted for the volume servers, as the cluster asks.
     cipher: bool,
+    /// The digest ETags and chunk digests are written in, as the filer reports
+    /// it.
+    digest: ContentDigest,
     /// The filer group, which prefixes a bucket's collection as the gateway
     /// names it.
     filer_group: String,
@@ -530,6 +538,11 @@ impl DirectReads {
                 Box::pin(async move { c.get_configuration().await })
             })
             .await?;
+        let digest = ContentDigest::for_filer(
+            &conn.filers.join(","),
+            &config.digest,
+            seaweed_common::fips::process_mode(),
+        )?;
         let kek_file = filers
             .lookup(KEK_PATH.0, KEK_PATH.1)
             .await
@@ -546,6 +559,7 @@ impl DirectReads {
             let shared = Arc::get_mut(&mut reads.shared).expect("just created");
             shared.chunk_size = chunk_size;
             shared.cipher = config.cipher;
+            shared.digest = digest;
             shared.filer_group = if conn.filer_group.is_empty() {
                 config.filer_group.clone()
             } else {
@@ -568,6 +582,7 @@ impl DirectReads {
                 keys,
                 chunk_size: DEFAULT_CHUNK_SIZE,
                 cipher: false,
+                digest: ContentDigest::default(),
                 filer_group: String::new(),
                 objects: moka::sync::Cache::builder()
                     .max_capacity(OBJECT_CACHE_ENTRIES)
@@ -779,8 +794,8 @@ fn bare_directory(entry: &Entry) -> bool {
 
 /// The object's ETag as the gateway reports it: its stored S3 ETag, else the
 /// remote ETag while the entry holds the remote bytes, else the entry's md5,
-/// else derived from the chunks', quoted.
-fn etag(entry: &Entry) -> Option<String> {
+/// else derived from the chunks' in the cluster's `digest`, quoted.
+fn etag(entry: &Entry, digest: ContentDigest) -> Option<String> {
     let quoted = |etag: String| {
         if etag.starts_with('"') {
             etag
@@ -828,7 +843,7 @@ fn etag(entry: &Entry) -> Option<String> {
         [] => None,
         [one] => Some(quoted(hex::encode(one))),
         many => {
-            let joined = Md5::digest(many.concat());
+            let joined = digest.sum(&many.concat());
             Some(quoted(format!("{}-{}", hex::encode(joined), many.len())))
         }
     }
@@ -842,7 +857,7 @@ fn generic(err: anyhow::Error) -> Error {
     }
 }
 
-/// Lance commits with a conditional put and never copies or renames.
+/// Lance commits with a conditional put and never renames.
 fn not_implemented(operation: &str) -> Error {
     Error::NotImplemented {
         operation: operation.to_string(),
@@ -968,7 +983,7 @@ impl DirectStore {
             .map_err(generic)?;
         Ok(Arc::new(Object {
             size: file_size(&entry, &chunks),
-            etag: etag(&entry),
+            etag: etag(&entry, self.reads.digest),
             entry,
             chunks,
             decoder,
@@ -1009,7 +1024,7 @@ impl DirectStore {
             )
             .unwrap_or_default(),
             size: entry_size(entry),
-            e_tag: etag(entry),
+            e_tag: etag(entry, self.reads.digest),
             version: None,
         }
     }
@@ -1107,7 +1122,7 @@ impl ObjectStore for DirectStore {
         };
         let upload = Upload::start(self.clone(), location.clone(), &opts.attributes)?;
         let data: Bytes = payload.into();
-        let md5 = Md5::digest(&data);
+        let md5 = self.reads.digest.sum(&data);
         if let Err(err) = upload.put(data).await {
             if let Err(discard) = upload.discard_all().await {
                 tracing::warn!("{location}: discarding after a failed upload: {discard:#}");
@@ -1233,8 +1248,43 @@ impl ObjectStore for DirectStore {
         Ok(result)
     }
 
-    async fn copy_opts(&self, _from: &Path, _to: &Path, _options: CopyOptions) -> Result<()> {
-        Err(not_implemented("copy"))
+    /// Reads and writes through this store a part at a time, so the copy
+    /// is encrypted as any other write is and holds one part in memory.
+    /// Merging an inverted index's shards copies its partition files.
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        let object = self.open(from).await?;
+        let mut attributes = Attributes::new();
+        let (mime, md5) = object
+            .entry
+            .attributes
+            .as_ref()
+            .map(|a| (a.mime.clone(), a.md5.clone()))
+            .unwrap_or_default();
+        if !mime.is_empty() {
+            attributes.insert(Attribute::ContentType, mime.into());
+        }
+        let upload = Upload::start(self.clone(), to.clone(), &attributes)?;
+        let part = copy_part(self.reads.chunk_size);
+        let mut offset = 0;
+        while offset < object.size {
+            let end = object.size.min(offset + part);
+            let copied = match self.read(from, &object, offset..end).await {
+                Ok(bytes) => upload.put(bytes).await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = copied {
+                if let Err(discard) = upload.discard_all().await {
+                    tracing::warn!("{to}: discarding after a failed copy: {discard:#}");
+                }
+                return Err(err);
+            }
+            offset = end;
+        }
+        let exclusive = matches!(options.mode, object_store::CopyMode::Create);
+        upload
+            .finish(exclusive, (!md5.is_empty()).then_some(md5))
+            .await
+            .map(|_| ())
     }
 
     async fn rename_opts(&self, _from: &Path, _to: &Path, _options: RenameOptions) -> Result<()> {
@@ -1275,9 +1325,14 @@ impl fmt::Debug for Upload {
 impl Upload {
     fn start(store: DirectStore, location: Path, attributes: &Attributes) -> Result<Self> {
         let path = store.filer_path(&location);
-        let encoder = EntryEncoder::new(store.reads.keys.clone(), store.sse_s3, store.reads.cipher)
-            .with_context(|| format!("encoding {path}"))
-            .map_err(generic)?;
+        let encoder = EntryEncoder::new(
+            store.reads.keys.clone(),
+            store.sse_s3,
+            store.reads.cipher,
+            store.reads.digest,
+        )
+        .with_context(|| format!("encoding {path}"))
+        .map_err(generic)?;
         let collection = match store.reads.filer_group.as_str() {
             "" => String::new(),
             group => format!("{group}_{}", store.bucket),
@@ -1345,6 +1400,7 @@ impl Upload {
                     }
                 };
                 chunk.size = size;
+                chunk.e_tag = encoded.e_tag;
                 chunk.cipher_key = encoded.cipher_key;
                 chunk.sse_type = encoded.sse_type;
                 chunk.sse_metadata = encoded.sse_metadata;
@@ -1405,7 +1461,7 @@ impl Upload {
         }
         let attributes = self.encoder.attributes().map_err(generic)?;
         entry.extended.extend(attributes);
-        let e_tag = etag(&entry);
+        let e_tag = etag(&entry, self.store.reads.digest);
         let created = self.store.reads.source.create(dir, entry, exclusive).await;
         if let Err(err) = created {
             // A create the filer took and never answered may still be applied,
@@ -1670,8 +1726,16 @@ impl VolumeTransport for JwtTransport {
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
+    #[test]
+    fn a_copy_part_stays_within_one_read() {
+        assert_eq!(super::copy_part(16 << 20), 64 << 20);
+        assert_eq!(super::copy_part(512 << 20), sw_client::MAX_READ_BYTES);
+        assert_eq!(super::copy_part(0), COPY_PART_CHUNKS as u64);
+    }
+
     use super::*;
     use futures::TryStreamExt;
+    use md5::{Digest, Md5};
     use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
     use std::collections::HashMap;
@@ -2667,6 +2731,101 @@ mod tests {
         assert_eq!(got, Bytes::from_static(b"again"));
     }
 
+    #[tokio::test]
+    async fn copies_read_and_write_through_the_store() {
+        let fake = Arc::new(Fake::default());
+        let store = writing_store(fake.clone(), no_keys(), 4096, false, false);
+        let from = Path::from("vector/idx/_indices/u/part_0_tokens.lance");
+        let to = Path::from("vector/idx/_indices/u/tokens.lance");
+        let body = Bytes::from(vec![7u8; 10_000]);
+        store.put(&from, body.clone().into()).await.unwrap();
+        store.copy(&from, &to).await.unwrap();
+        assert_eq!(store.get(&to).await.unwrap().bytes().await.unwrap(), body);
+        assert_eq!(
+            entry_of(&fake, "vector/idx/_indices/u/tokens.lance")
+                .chunks
+                .len(),
+            3
+        );
+        let exists = store.copy_if_not_exists(&from, &to).await.unwrap_err();
+        assert!(matches!(exists, Error::AlreadyExists { .. }), "{exists}");
+        let large = Bytes::from((0..40_000u32).map(|i| i as u8).collect::<Vec<u8>>());
+        store.put(&from, large.clone().into()).await.unwrap();
+        store.copy(&from, &to).await.unwrap();
+        assert_eq!(store.get(&to).await.unwrap().bytes().await.unwrap(), large);
+        assert_eq!(
+            entry_of(&fake, "vector/idx/_indices/u/tokens.lance")
+                .chunks
+                .len(),
+            10
+        );
+        assert!(matches!(
+            store
+                .copy(&Path::from("vector/idx/missing"), &to)
+                .await
+                .unwrap_err(),
+            Error::NotFound { .. }
+        ));
+    }
+
+    /// A store writing through `fake` into a cluster whose digest is `digest`,
+    /// with 4096-byte chunks.
+    fn writing_store_in(fake: Arc<Fake>, digest: ContentDigest) -> Arc<dyn ObjectStore> {
+        let mut reads = DirectReads::new(fake, "", no_keys());
+        {
+            let shared = Arc::get_mut(&mut reads.shared).unwrap();
+            shared.chunk_size = 4096;
+            shared.digest = digest;
+        }
+        reads
+            .encrypting(false)
+            .wrap("s3$vb", Arc::new(InMemory::new()))
+    }
+
+    /// In a sha256 cluster the entry's digest, its chunks' ETags and a
+    /// multipart ETag are SHA-256 cut to 16 bytes, as Go's writers write them.
+    #[tokio::test]
+    async fn writes_follow_a_sha256_digest() {
+        let fake = Arc::new(Fake::default());
+        let store = writing_store_in(fake.clone(), ContentDigest::Sha256);
+        let sum = |data: &[u8]| ContentDigest::Sha256.sum(data);
+        let body = Bytes::from(vec![9u8; 5000]);
+        let path = Path::from("vector/idx/_versions/1.manifest");
+        let result = store
+            .put_opts(&path, body.clone().into(), PutMode::Create.into())
+            .await
+            .unwrap();
+        let whole = hex::encode(sum(&body));
+        assert_eq!(
+            result.e_tag.as_deref(),
+            Some(format!("\"{whole}\"").as_str())
+        );
+        let entry = entry_of(&fake, "vector/idx/_versions/1.manifest");
+        assert_eq!(hex::encode(&entry.attributes.as_ref().unwrap().md5), whole);
+        let tags: Vec<String> = entry.chunks.iter().map(|c| c.e_tag.clone()).collect();
+        let want: Vec<String> = [&body[..4096], &body[4096..]]
+            .iter()
+            .map(|piece| BASE64_STANDARD.encode(sum(piece)))
+            .collect();
+        assert_eq!(tags, want);
+
+        let mut upload = store
+            .put_multipart(&Path::from("vector/idx/data/ef.lance"))
+            .await
+            .unwrap();
+        let parts = [vec![1u8; 3000], vec![2u8; 1000]];
+        for part in &parts {
+            upload
+                .put_part(Bytes::from(part.clone()).into())
+                .await
+                .unwrap();
+        }
+        let result = upload.complete().await.unwrap();
+        let digests: Vec<u8> = parts.iter().flat_map(|p| sum(p)).collect();
+        let want = format!("\"{}-2\"", hex::encode(sum(&digests)));
+        assert_eq!(result.e_tag.as_deref(), Some(want.as_str()));
+    }
+
     /// A multipart upload's parts become chunks in order, its ETag derives
     /// from them as the gateway's does, and an abort leaves no needle behind.
     #[tokio::test]
@@ -2743,6 +2902,12 @@ mod tests {
                 let plain =
                     &body[chunk.offset as usize..chunk.offset as usize + chunk.size as usize];
                 assert_ne!(needle, plain, "cipher {cipher} sse {sse_s3}");
+                // The ETag digests the bytes before the volume encryption.
+                if !cipher {
+                    assert_eq!(chunk.e_tag, BASE64_STANDARD.encode(Md5::digest(needle)));
+                } else if !sse_s3 {
+                    assert_eq!(chunk.e_tag, BASE64_STANDARD.encode(Md5::digest(plain)));
+                }
                 assert_eq!(!chunk.cipher_key.is_empty(), cipher);
                 assert_eq!(chunk.sse_type == SSE_S3_TYPE, sse_s3);
             }

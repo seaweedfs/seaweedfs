@@ -50,6 +50,8 @@ var (
 	ErrBufferCorrupted = fmt.Errorf("log buffer is corrupted")
 	// ErrBufferStopped indicates that shutdown has closed write admission.
 	ErrBufferStopped = fmt.Errorf("log buffer is stopping")
+	// ErrOffsetOutOfRange is a read below the earliest offset still stored.
+	ErrOffsetOutOfRange = fmt.Errorf("offset out of range")
 )
 
 type dataToFlush struct {
@@ -173,6 +175,7 @@ type LogBuffer struct {
 	curWindowMaxOriginalTsNs int64 // max pre-bump ts in the open window, under the write lock
 	offset                   int64
 	bufferStartOffset        int64
+	logStartOffset           int64 // earliest offset still stored, raised as old files are purged
 	minOffset                int64
 	maxOffset                int64
 	flushInterval            time.Duration
@@ -204,7 +207,7 @@ type LogBuffer struct {
 	// advance the flushed watermark or wake subscribers as if it had landed.
 	flushDroppedBytes atomic.Int64
 	loopsDone         sync.WaitGroup // loopFlush and loopInterval signal exit
-	isAllFlushed      bool
+	isAllFlushed      atomic.Bool
 	flushChan         chan *dataToFlush
 	flushBudget       *flushBudget
 	flushSeq          uint64     // seal counter, assigned under the write lock
@@ -443,7 +446,7 @@ func (logBuffer *LogBuffer) InitializeOffsetFromExistingData(getHighestOffsetFn 
 
 	highestOffset, err := getHighestOffsetFn()
 	if err != nil {
-		return nil // Continue with offset 0 if we can't read existing data
+		return fmt.Errorf("read the highest stored offset: %w", err)
 	}
 
 	if highestOffset >= 0 {
@@ -470,7 +473,8 @@ func (logBuffer *LogBuffer) AddToBuffer(message *mq_pb.DataMessage) error {
 	return logBuffer.AddDataToBuffer(message.Key, message.Value, message.TsNs)
 }
 
-// AddLogEntryToBuffer directly adds a LogEntry to the buffer, preserving offset information
+// AddLogEntryToBuffer appends an entry. An entry with a negative Offset is given the
+// next offset; an assigned one is kept and moves the next offset past it.
 func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) error {
 	if len(logEntry.Data) > BufferSize {
 		logBuffer.flushBudget.waitForRoom(len(logEntry.Data))
@@ -512,6 +516,11 @@ func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) err
 		logBuffer.LastTsNs.Store(processingTsNs)
 	}
 
+	// A negative offset asks the buffer to assign the next one, in append order.
+	if logEntry.Offset < 0 {
+		logEntry.Offset = logBuffer.offset
+	}
+
 	// Size is computed without allocating; the entry is marshaled straight into
 	// the buffer below via MarshalToSizedBufferVT.
 	size := logEntry.SizeVT()
@@ -520,23 +529,6 @@ func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) err
 		logBuffer.startTime = ts
 		// Reset offset tracking for new buffer
 		logBuffer.hasOffsets = false
-	}
-
-	// Track offset ranges for Kafka integration
-	// Use >= 0 to include offset 0 (first message in a topic)
-	if logEntry.Offset >= 0 {
-		if !logBuffer.hasOffsets {
-			logBuffer.minOffset = logEntry.Offset
-			logBuffer.maxOffset = logEntry.Offset
-			logBuffer.hasOffsets = true
-		} else {
-			if logEntry.Offset < logBuffer.minOffset {
-				logBuffer.minOffset = logEntry.Offset
-			}
-			if logEntry.Offset > logBuffer.maxOffset {
-				logBuffer.maxOffset = logEntry.Offset
-			}
-		}
 	}
 
 	if logBuffer.startTime.Add(logBuffer.flushInterval).Before(ts) || len(logBuffer.buf)-logBuffer.pos < size+4 {
@@ -579,8 +571,25 @@ func (logBuffer *LogBuffer) AddLogEntryToBuffer(logEntry *filer_pb.LogEntry) err
 		logBuffer.curWindowMaxOriginalTsNs = originalTsNs
 	}
 
-	logBuffer.offset++
+	logBuffer.trackWindowOffset(logEntry.Offset)
+	if logEntry.Offset >= logBuffer.offset {
+		logBuffer.offset = logEntry.Offset + 1
+	}
 	return nil
+}
+
+// trackWindowOffset widens the current window's offset range. It runs after a
+// rollover has sealed the previous window, so each window claims only its own entries.
+func (logBuffer *LogBuffer) trackWindowOffset(offset int64) {
+	if offset < 0 {
+		return
+	}
+	if !logBuffer.hasOffsets {
+		logBuffer.minOffset, logBuffer.maxOffset, logBuffer.hasOffsets = offset, offset, true
+		return
+	}
+	logBuffer.minOffset = min(logBuffer.minOffset, offset)
+	logBuffer.maxOffset = max(logBuffer.maxOffset, offset)
 }
 
 func (logBuffer *LogBuffer) AddDataToBuffer(partitionKey, data []byte, processingTsNs int64) error {
@@ -662,21 +671,6 @@ func (logBuffer *LogBuffer) AddDataToBufferAndGetTs(partitionKey, data []byte, p
 		logBuffer.hasOffsets = false
 	}
 
-	// Track offset ranges for Kafka integration
-	// Track the current offset being written
-	if !logBuffer.hasOffsets {
-		logBuffer.minOffset = logBuffer.offset
-		logBuffer.maxOffset = logBuffer.offset
-		logBuffer.hasOffsets = true
-	} else {
-		if logBuffer.offset < logBuffer.minOffset {
-			logBuffer.minOffset = logBuffer.offset
-		}
-		if logBuffer.offset > logBuffer.maxOffset {
-			logBuffer.maxOffset = logBuffer.offset
-		}
-	}
-
 	if logBuffer.startTime.Add(logBuffer.flushInterval).Before(ts) || len(logBuffer.buf)-logBuffer.pos < size+4 {
 		toFlush = logBuffer.copyToFlush()
 		logBuffer.startTime = ts
@@ -717,6 +711,7 @@ func (logBuffer *LogBuffer) AddDataToBufferAndGetTs(partitionKey, data []byte, p
 		logBuffer.curWindowMaxOriginalTsNs = originalTsNs
 	}
 
+	logBuffer.trackWindowOffset(logEntry.Offset)
 	logBuffer.offset++
 	return logEntry.TsNs, nil
 }
@@ -761,11 +756,19 @@ func (logBuffer *LogBuffer) beginWrite() bool {
 	return true
 }
 
-// ShutdownLogBuffer flushes the buffer and stops the log buffer
+// ShutdownLogBuffer stops writes before returning and queues every accepted
+// window for flushing in the background, so a caller holding a lock a flush
+// callback needs cannot deadlock on a full queue. WaitForShutdown waits for
+// the flushes to land.
 func (logBuffer *LogBuffer) ShutdownLogBuffer() {
-	isAlreadyStopped := logBuffer.isStopping.Swap(true)
-	if isAlreadyStopped {
-		return
+	if logBuffer.stopWrites() {
+		go logBuffer.queueFinalFlush()
+	}
+}
+
+func (logBuffer *LogBuffer) stopWrites() bool {
+	if logBuffer.isStopping.Swap(true) {
+		return false
 	}
 	// Wake any subscribers blocked in awaitNotificationOrTimeout so they can
 	// notice IsStopping() and exit promptly, even on an idle buffer where no
@@ -774,6 +777,10 @@ func (logBuffer *LogBuffer) ShutdownLogBuffer() {
 	// Wake oversized writers waiting for room; they will observe shutdown
 	// before appending. Already admitted writes must finish their handoff.
 	logBuffer.flushBudget.close()
+	return true
+}
+
+func (logBuffer *LogBuffer) queueFinalFlush() {
 	logBuffer.writeMu.Lock()
 	defer logBuffer.writeMu.Unlock()
 	logBuffer.Lock()
@@ -788,7 +795,7 @@ func (logBuffer *LogBuffer) ShutdownLogBuffer() {
 }
 
 // WaitForShutdown waits for pending flushes and background loops to finish.
-// Call ShutdownLogBuffer first, after stopping producers.
+// Call ShutdownLogBuffer first.
 func (logBuffer *LogBuffer) WaitForShutdown() {
 	logBuffer.loopsDone.Wait()
 }
@@ -801,9 +808,14 @@ func (logBuffer *LogBuffer) NoteFlushDropped(n int) {
 	logBuffer.flushDroppedBytes.Add(int64(n))
 }
 
+// GetLastFlushedOffset returns the highest offset a landed flush stored, or -1.
+func (logBuffer *LogBuffer) GetLastFlushedOffset() int64 {
+	return logBuffer.lastFlushedOffset.Load()
+}
+
 // IsAllFlushed returns true if all data in the buffer has been flushed, after calling ShutdownLogBuffer().
 func (logBuffer *LogBuffer) IsAllFlushed() bool {
-	return logBuffer.isAllFlushed
+	return logBuffer.isAllFlushed.Load()
 }
 
 // queueFlush hands a sealed window to loopFlush. The caller holds writeMu
@@ -857,7 +869,7 @@ func (logBuffer *LogBuffer) loopFlush() {
 			close(d.done)
 		}
 	}
-	logBuffer.isAllFlushed = true
+	logBuffer.isAllFlushed.Store(true)
 }
 
 func (logBuffer *LogBuffer) loopInterval() {

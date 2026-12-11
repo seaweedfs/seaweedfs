@@ -40,7 +40,9 @@ import (
 )
 
 var (
-	s3StandaloneOptions S3Options
+	s3StandaloneOptions         S3Options
+	s3StandaloneMqBrokerOptions MessageQueueBrokerOptions
+	s3StandaloneStartMqBroker   *bool
 )
 
 // S3Options holds CLI flags for the S3 gateway.
@@ -114,6 +116,12 @@ type S3Options struct {
 	icebergBound atomic.Bool
 	lanceBound   atomic.Bool
 	lanceServer  *lance.Server
+	// lanceWorkerKey is set by mini for the weed-worker it starts when the
+	// cluster has no jwt.filer_signing.key; not a flag.
+	lanceWorkerKey security.SigningKey
+	// mqBroker, when set by the command, is the message queue broker started
+	// beside this gateway once the filer is reached; not a flag.
+	mqBroker *MessageQueueBrokerOptions
 }
 
 func init() {
@@ -166,6 +174,30 @@ func init() {
 	s3StandaloneOptions.routedLookupTimeout = cmdS3.Flag.Duration("routedLookupTimeout", defaultS3RoutedLookupTimeout, s3RoutedLookupTimeoutUsage)
 	s3StandaloneOptions.unreachableOwnerTTL = cmdS3.Flag.Duration("unreachableOwnerTTL", defaultS3UnreachableOwnerTTL, s3UnreachableOwnerTTLUsage)
 	s3StandaloneOptions.volumeLookupTimeout = cmdS3.Flag.Duration("volumeLookupTimeout", defaultS3VolumeLookupTimeout, s3VolumeLookupTimeoutUsage)
+	s3StandaloneStartMqBroker = cmdS3.Flag.Bool("mq.broker", false, mqBrokerBesideS3Usage)
+	s3StandaloneMqBrokerOptions.port = cmdS3.Flag.Int("mq.broker.port", defaultMqBrokerPort, "message queue broker gRPC listen port")
+}
+
+const mqBrokerBesideS3Usage = "start a message queue broker beside the S3 gateway, on its own gRPC port; it joins the cluster like any other broker. When not set, it starts only if grpc.msg_broker has a cert and key in security.toml"
+
+// mqBrokerTLSConfigured reports whether security.toml gives the broker a
+// server cert and key. Without them the broker serves any peer.
+func mqBrokerTLSConfigured() bool {
+	v := util.GetViper()
+	return v.GetString("grpc.msg_broker.cert") != "" && v.GetString("grpc.msg_broker.key") != ""
+}
+
+// wantsMqBrokerBesideS3 decides the broker beside a gateway: a flag given on
+// the command line wins, and an unset one starts it only with TLS.
+func wantsMqBrokerBesideS3(flagName string, value, passed bool) bool {
+	if passed {
+		return value
+	}
+	if mqBrokerTLSConfigured() {
+		return true
+	}
+	glog.V(0).Infof("message queue broker beside the S3 gateway is off: grpc.msg_broker TLS is not configured; -%s=true runs it without TLS", flagName)
+	return false
 }
 
 var cmdS3 = &Command{
@@ -256,6 +288,13 @@ var cmdS3 = &Command{
 	and no configuration is available from the filer. This provides a simple way
 	to get started without requiring configuration files.
 
+	When grpc.msg_broker has a cert and key in security.toml, the gateway
+	also runs a message queue broker on -mq.broker.port (17777), a separate
+	gRPC server that finds the masters through the filer and joins the
+	cluster like any other broker. -mq.broker=true runs it without TLS too,
+	and -mq.broker=false never runs it. If the broker cannot start, for
+	example because the port is taken, the gateway logs it and keeps serving.
+
 `,
 }
 
@@ -274,6 +313,13 @@ func runS3(cmd *Command, args []string) bool {
 		*s3StandaloneOptions.metricsHttpIp = *s3StandaloneOptions.bindIp
 	}
 	go stats_collect.StartMetricsServer(*s3StandaloneOptions.metricsHttpIp, *s3StandaloneOptions.metricsHttpPort)
+
+	if wantsMqBrokerBesideS3("mq.broker", *s3StandaloneStartMqBroker, isFlagExplicitlySet(cmdS3, "mq.broker")) {
+		s3StandaloneOptions.mqBroker = s3StandaloneOptions.brokerBeside(&s3StandaloneMqBrokerOptions)
+		if err := s3StandaloneOptions.checkMqBrokerPort("mq.broker.port", isFlagExplicitlySet(cmdS3, "mq.broker.port")); err != nil {
+			glog.Fatalf("%v", err)
+		}
+	}
 
 	return s3StandaloneOptions.startS3Server()
 
@@ -364,6 +410,7 @@ func (s3opt *S3Options) startS3Server() bool {
 		}
 	}
 	adoptFilerDigest(*s3opt.filer, filerDigest)
+	s3opt.startMqBroker(masterAddresses, filerGroup)
 
 	go stats_collect.LoopPushingMetric("s3", stats_collect.SourceName(uint32(*s3opt.port)), metricsAddress, metricsIntervalSec)
 
@@ -444,7 +491,9 @@ func (s3opt *S3Options) startS3Server() bool {
 		AllowUntrustedRemoteEndpoints: *s3opt.allowUntrustedRemoteEndpoints,
 		AllowBackslashInKey:           *s3opt.allowBackslashInKey,
 		LancePort:                     s3opt.lancePort(),
+		LanceTLS:                      s3opt.catalogTLS(),
 		S3Endpoint:                    s3opt.s3Endpoint(),
+		MqBroker:                      s3opt.mqBroker.boundAddress(),
 		IamSelfServiceRequiresGrant:   *s3opt.iamSelfServiceRequiresGrant,
 		RoutedLookupTimeout:           *s3opt.routedLookupTimeout,
 		UnreachableOwnerTTL:           *s3opt.unreachableOwnerTTL,
@@ -455,13 +504,15 @@ func (s3opt *S3Options) startS3Server() bool {
 	}
 
 	var httpServers []*http.Server
+	tlsConfig := s3opt.serverTLSConfig()
+	catalogTLSConfig := s3opt.catalogTLSConfig(tlsConfig)
 
 	// Once, before either catalog serves a request that reads it.
 	s3opt.setCredentialRole(s3ApiServer)
 
 	// Start Iceberg REST Catalog server if enabled
 	if *s3opt.portIceberg > 0 {
-		if httpS := s3opt.startIcebergServer(s3ApiServer, listenOnLocalhost); httpS != nil {
+		if httpS := s3opt.startIcebergServer(s3ApiServer, listenOnLocalhost, catalogTLSConfig); httpS != nil {
 			httpServers = append(httpServers, httpS)
 		}
 	}
@@ -470,7 +521,7 @@ func (s3opt *S3Options) startS3Server() bool {
 	// whether or not the catalog's own port is served.
 	s3opt.lanceServer = s3opt.newLanceServer(s3ApiServer)
 	if lanceListener != nil {
-		httpServers = append(httpServers, s3opt.startLanceServer(lanceListener, lanceLocalListener))
+		httpServers = append(httpServers, s3opt.startLanceServer(lanceListener, lanceLocalListener, catalogTLSConfig))
 	}
 
 	// The Vectors API rides the main -port listener whenever a weed-vector
@@ -533,31 +584,6 @@ func (s3opt *S3Options) startS3Server() bool {
 			glog.Fatalf("S3 API Server error: -s3.port.https (%d) cannot be the same as -s3.port (%d)", *s3opt.portHttps, *s3opt.port)
 		}
 
-		getCert, certProvider, err := security.NewReloadingServerCertificate(*s3opt.tlsCertificate, *s3opt.tlsPrivateKey)
-		if err != nil {
-			glog.Fatalf("S3 API Server failed to load HTTPS certificate: %v", err)
-		}
-		grace.OnInterrupt(certProvider.Close)
-
-		caCertPool, err := loadClientCAPool(*s3opt.tlsCACertificate)
-		if err != nil {
-			glog.Fatalf("%v", err)
-		}
-
-		clientAuth := tls.NoClientCert
-		if *s3opt.tlsVerifyClientCert {
-			clientAuth = tls.RequireAndVerifyClientCert
-		}
-
-		tlsConfig := &tls.Config{
-			GetCertificate: getCert,
-			ClientAuth:     clientAuth,
-			ClientCAs:      caCertPool,
-		}
-		err = security.FixTlsConfig(util.GetViper(), tlsConfig)
-		if err != nil {
-			glog.Fatalf("error with tls config: %v", err)
-		}
 		if *s3opt.portHttps == 0 {
 			glog.V(0).Infof("Start Seaweed S3 API Server %s at https port %d", version.Version(), *s3opt.port)
 			if s3ApiLocalListener != nil {
@@ -625,6 +651,105 @@ func (s3opt *S3Options) startS3Server() bool {
 
 	return true
 
+}
+
+// gatewayPorts lists the ports the gateway binds itself, the derived gRPC
+// port included.
+func (s3opt *S3Options) gatewayPorts() []int {
+	ports := []int{*s3opt.port}
+	grpcPort := 10000 + *s3opt.port
+	if s3opt.portGrpc != nil && *s3opt.portGrpc != 0 {
+		grpcPort = *s3opt.portGrpc
+	}
+	ports = append(ports, grpcPort)
+	if s3opt.tlsPrivateKey != nil && *s3opt.tlsPrivateKey != "" && s3opt.portHttps != nil && *s3opt.portHttps > 0 {
+		ports = append(ports, *s3opt.portHttps)
+	}
+	for _, p := range []*int{s3opt.portIceberg, s3opt.portLance, s3opt.metricsHttpPort} {
+		if p != nil && *p > 0 {
+			ports = append(ports, *p)
+		}
+	}
+	return ports
+}
+
+// checkMqBrokerPort keeps the broker off the gateway's own ports and off
+// processPorts, those of the servers started with it: the broker can bind
+// first, and a server exits when its port is taken. A default port that
+// clashes drops the broker; a port given as flagName is an error.
+func (s3opt *S3Options) checkMqBrokerPort(flagName string, explicit bool, processPorts ...int) error {
+	b := s3opt.mqBroker
+	if b == nil {
+		return nil
+	}
+	for _, port := range append(s3opt.gatewayPorts(), processPorts...) {
+		if port != *b.port {
+			continue
+		}
+		if explicit {
+			return fmt.Errorf("-%s=%d is also a port of the S3 gateway or a server started with it", flagName, port)
+		}
+		glog.Warningf("not starting the message queue broker: its default port %d is a port of the S3 gateway or a server started with it; set -%s to run it", port, flagName)
+		s3opt.mqBroker = nil
+		return nil
+	}
+	return nil
+}
+
+// brokerBeside points b at the address this gateway binds and advertises.
+// Call it before startS3Server, which rewrites an empty -ip.bind.
+func (s3opt *S3Options) brokerBeside(b *MessageQueueBrokerOptions) *MessageQueueBrokerOptions {
+	advertised := (&s3api.S3ApiServerOption{Ip: *s3opt.ip, BindIp: *s3opt.bindIp}).AdvertisedHost()
+	bindIp := *s3opt.bindIp
+	listenOnLocalhost := bindIp == ""
+	if s3opt.listenOnLocalhost != nil {
+		listenOnLocalhost = *s3opt.listenOnLocalhost
+	}
+	b.ip = &advertised
+	b.ipBind = &bindIp
+	b.listenOnLocalhost = &listenOnLocalhost
+	b.dataCenter = s3opt.dataCenter
+	if b.rack == nil {
+		b.rack = new(string)
+	}
+	if b.logFlushInterval == nil {
+		flushInterval := defaultMqBrokerLogFlushInterval
+		b.logFlushInterval = &flushInterval
+	}
+	return b
+}
+
+// startMqBroker starts the gateway's broker on its own port and lifecycle. A
+// broker that cannot start is logged and the gateway keeps serving.
+func (s3opt *S3Options) startMqBroker(masters []pb.ServerAddress, filerGroup string) {
+	b := s3opt.mqBroker
+	if b == nil {
+		return
+	}
+	if len(masters) == 0 {
+		glog.Warningf("S3 gateway not starting its message queue broker: filers %s reported no masters", *s3opt.filer)
+		return
+	}
+	b.masters = make(map[string]pb.ServerAddress, len(masters))
+	for _, master := range masters {
+		b.masters[string(master)] = master
+	}
+	b.filerGroup = &filerGroup
+	b.shutdownCtx = s3opt.shutdownCtx
+	// Bind here, before the gateway serves, so once the S3 port answers
+	// b.bound is final, as for the auxiliary catalogs.
+	grpcL, localL, err := b.listenQueueServer()
+	if err != nil {
+		glog.Errorf("S3 gateway continues without its message queue broker: %v", err)
+		return
+	}
+	done := trackMiniClient()
+	go func() {
+		defer done()
+		if err := b.serveQueueServer(grpcL, localL); err != nil {
+			glog.Errorf("S3 gateway continues without its message queue broker: %v", err)
+		}
+	}()
 }
 
 func (s3opt *S3Options) newShutdown(stopGrpc func(), s3ApiServer *s3api.S3ApiServer, httpServers []*http.Server) func() {
@@ -696,8 +821,70 @@ func (s3opt *S3Options) setCredentialRole(s3ApiServer *s3api.S3ApiServer) {
 	}
 }
 
+// serverTLSConfig is the HTTPS configuration of the S3 port, which the catalog
+// ports share, or nil when -s3.key.file is not set.
+func (s3opt *S3Options) serverTLSConfig() *tls.Config {
+	if *s3opt.tlsPrivateKey == "" {
+		return nil
+	}
+	getCert, certProvider, err := security.NewReloadingServerCertificate(*s3opt.tlsCertificate, *s3opt.tlsPrivateKey)
+	if err != nil {
+		glog.Fatalf("S3 API Server failed to load HTTPS certificate: %v", err)
+	}
+	grace.OnInterrupt(certProvider.Close)
+
+	caCertPool, err := loadClientCAPool(*s3opt.tlsCACertificate)
+	if err != nil {
+		glog.Fatalf("%v", err)
+	}
+
+	clientAuth := tls.NoClientCert
+	if *s3opt.tlsVerifyClientCert {
+		clientAuth = tls.RequireAndVerifyClientCert
+	}
+
+	tlsConfig := &tls.Config{
+		GetCertificate: getCert,
+		ClientAuth:     clientAuth,
+		ClientCAs:      caCertPool,
+	}
+	err = security.FixTlsConfig(util.GetViper(), tlsConfig)
+	if err != nil {
+		glog.Fatalf("error with tls config: %v", err)
+	}
+	return tlsConfig
+}
+
+// catalogTLS reports whether the catalog ports speak TLS. They follow -s3.port,
+// which stays plain HTTP when -s3.port.https serves TLS beside it.
+func (s3opt *S3Options) catalogTLS() bool {
+	return *s3opt.tlsPrivateKey != "" && *s3opt.portHttps == 0
+}
+
+func (s3opt *S3Options) catalogTLSConfig(tlsConfig *tls.Config) *tls.Config {
+	if !s3opt.catalogTLS() {
+		return nil
+	}
+	return tlsConfig
+}
+
+func schemeOf(tlsConfig *tls.Config) string {
+	if tlsConfig != nil {
+		return "https"
+	}
+	return "http"
+}
+
+// serveHttp serves l over TLS when httpS has a TLS configuration.
+func serveHttp(httpS *http.Server, l net.Listener) error {
+	if httpS.TLSConfig != nil {
+		return httpS.ServeTLS(l, "", "")
+	}
+	return httpS.Serve(l)
+}
+
 // startIcebergServer starts the Iceberg REST Catalog server on a separate port.
-func (s3opt *S3Options) startIcebergServer(s3ApiServer *s3api.S3ApiServer, listenOnLocalhost bool) *http.Server {
+func (s3opt *S3Options) startIcebergServer(s3ApiServer *s3api.S3ApiServer, listenOnLocalhost bool, tlsConfig *tls.Config) *http.Server {
 	icebergRouter := mux.NewRouter().SkipClean(true)
 	// warehouse/parent query values may legally contain ';', which Go's
 	// url.ParseQuery would otherwise drop
@@ -723,19 +910,19 @@ func (s3opt *S3Options) startIcebergServer(s3ApiServer *s3api.S3ApiServer, liste
 	}
 	s3opt.icebergBound.Store(true)
 
-	glog.V(0).Infof("Start Iceberg REST Catalog Server at http://%s", listenAddress)
+	glog.V(0).Infof("Start Iceberg REST Catalog Server at %s://%s", schemeOf(tlsConfig), listenAddress)
 
-	httpS := newHttpServer(icebergRouter, nil)
+	httpS := newHttpServer(icebergRouter, tlsConfig)
 	// Serve on localhost as well if we're bound to a different interface
 	if icebergLocalListener != nil {
 		go func() {
-			if err := httpS.Serve(icebergLocalListener); err != nil && err != http.ErrServerClosed {
+			if err := serveHttp(httpS, icebergLocalListener); err != nil && err != http.ErrServerClosed {
 				glog.V(0).Infof("Iceberg localhost listener error: %v", err)
 			}
 		}()
 	}
 	go func() {
-		if err := httpS.Serve(icebergListener); err != nil && err != http.ErrServerClosed {
+		if err := serveHttp(httpS, icebergListener); err != nil && err != http.ErrServerClosed {
 			glog.Errorf("Iceberg REST Catalog Server Fail to serve: %v", err)
 		}
 	}()
@@ -748,7 +935,16 @@ func (s3opt *S3Options) startIcebergServer(s3ApiServer *s3api.S3ApiServer, liste
 func (s3opt *S3Options) newLanceServer(s3ApiServer *s3api.S3ApiServer) *lance.Server {
 	lanceServer := lance.NewServer(s3ApiServer, s3ApiServer)
 	lanceServer.SetCredentialValidator(s3ApiServer)
-	lanceServer.SetSigningKey(s3ApiServer.FilerSigningKey)
+	signingKey := s3ApiServer.FilerSigningKey
+	if workerKey := s3opt.lanceWorkerKey; len(workerKey) > 0 {
+		signingKey = func() security.SigningKey {
+			if key := s3ApiServer.FilerSigningKey(); len(key) > 0 {
+				return key
+			}
+			return workerKey
+		}
+	}
+	lanceServer.SetSigningKey(signingKey)
 	if s3opt.vendsCredentials() {
 		lanceServer.SetCredentialVendor(lanceCredentialVendor{s3ApiServer})
 	}
@@ -783,24 +979,24 @@ func (s3opt *S3Options) listenLance(listenOnLocalhost bool) (lanceListener, lanc
 }
 
 // startLanceServer serves the Lance Namespace catalog on its own port.
-func (s3opt *S3Options) startLanceServer(lanceListener, lanceLocalListener net.Listener) *http.Server {
+func (s3opt *S3Options) startLanceServer(lanceListener, lanceLocalListener net.Listener, tlsConfig *tls.Config) *http.Server {
 	lanceRouter := mux.NewRouter().SkipClean(true)
 	lanceRouter.Use(util_http.EscapeSemicolonsInQuery)
 	s3opt.lanceServer.RegisterRoutes(lanceRouter)
 
 	listenAddress := fmt.Sprintf("%s:%d", *s3opt.bindIp, *s3opt.portLance)
-	glog.V(0).Infof("Start Lance Namespace Server at http://%s", listenAddress)
+	glog.V(0).Infof("Start Lance Namespace Server at %s://%s", schemeOf(tlsConfig), listenAddress)
 
-	httpS := newHttpServer(lanceRouter, nil)
+	httpS := newHttpServer(lanceRouter, tlsConfig)
 	if lanceLocalListener != nil {
 		go func() {
-			if err := httpS.Serve(lanceLocalListener); err != nil && err != http.ErrServerClosed {
+			if err := serveHttp(httpS, lanceLocalListener); err != nil && err != http.ErrServerClosed {
 				glog.V(0).Infof("Lance localhost listener error: %v", err)
 			}
 		}()
 	}
 	go func() {
-		if err := httpS.Serve(lanceListener); err != nil && err != http.ErrServerClosed {
+		if err := serveHttp(httpS, lanceListener); err != nil && err != http.ErrServerClosed {
 			glog.Errorf("Lance Namespace Server Fail to serve: %v", err)
 		}
 	}()

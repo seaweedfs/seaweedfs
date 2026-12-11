@@ -23,6 +23,10 @@ type DataNode struct {
 	LastSeen      int64 // unix time in seconds
 	Counter       int   // in race condition, the previous dataNode was not dead
 	IsTerminating bool
+	// retiredFromWarmup is set, under Topology.warmupLock, as the node is
+	// unregistered: nothing reported through it counts for a warm-up from
+	// then on, since its volumes leave the topology.
+	retiredFromWarmup bool
 
 	// maintenanceMode mirrors the volume server's own flag, reported over the
 	// heartbeat. A server in maintenance is being drained: the master places
@@ -392,6 +396,21 @@ func (dn *DataNode) ServerAddress() pb.ServerAddress {
 	return pb.NewServerAddress(dn.Ip, dn.Port, dn.GrpcPort)
 }
 
+// ToVolumeLocation starts a volume location message for dn, reading its
+// address under the rack lock a re-registering server changes it under.
+func (dn *DataNode) ToVolumeLocation() *master_pb.VolumeLocation {
+	if rack, ok := dn.Parent().(*NodeImpl); ok {
+		rack.RLock()
+		defer rack.RUnlock()
+	}
+	return &master_pb.VolumeLocation{
+		Url:        dn.Url(),
+		PublicUrl:  dn.PublicUrl,
+		DataCenter: dn.GetDataCenterId(),
+		GrpcPort:   uint32(dn.GrpcPort),
+	}
+}
+
 type DataNodeInfo struct {
 	Url       string `json:"Url"`
 	PublicUrl string `json:"PublicUrl"`
@@ -408,11 +427,14 @@ func (dn *DataNode) ToInfo() (info DataNodeInfo) {
 	// aggregated volume info
 	var volumeCount, ecShardCount, maxVolumeCount int64
 	var volumeIds string
+	dn.diskUsages.RLock()
 	for _, diskUsage := range dn.diskUsages.usages {
-		volumeCount += diskUsage.volumeCount
-		ecShardCount += diskUsage.ecShardCount
-		maxVolumeCount += diskUsage.maxVolumeCount
+		usage := diskUsage.snapshot()
+		volumeCount += usage.volumeCount
+		ecShardCount += usage.ecShardCount
+		maxVolumeCount += usage.maxVolumeCount
 	}
+	dn.diskUsages.RUnlock()
 
 	for _, disk := range dn.Children() {
 		d := disk.(*Disk)
@@ -449,6 +471,7 @@ func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo 
 		Address:   dn.Url(), // ip:port for connecting to the volume server
 	}
 	m.LastHeartbeatNs = dn.lastHeartbeatNs.Load()
+	m.Maintenance = dn.InMaintenanceMode()
 	if m.DiskInfos == nil {
 		m.DiskInfos = make(map[string]*master_pb.DiskInfo)
 	}

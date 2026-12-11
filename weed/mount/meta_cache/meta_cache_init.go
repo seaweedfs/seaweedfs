@@ -24,6 +24,48 @@ func (e *DirectoryTooLargeError) Error() string {
 	return fmt.Sprintf("directory %s is too large to cache locally", e.Path)
 }
 
+// LocalStoreError reports a directory build the local store refused: a write
+// to the cache disk failed, typically because the disk is full. The directory
+// reads through to the filer, the way an oversized one does, until the store
+// takes writes again.
+type LocalStoreError struct {
+	Path util.FullPath
+	Err  error
+}
+
+func (e *LocalStoreError) Error() string {
+	return fmt.Sprintf("local store cannot cache directory %s: %v", e.Path, e.Err)
+}
+
+func (e *LocalStoreError) Unwrap() error {
+	return e.Err
+}
+
+// storeRefusalBackoff is how long directories read through after the store
+// refused a build before a build is tried again. A build on a full disk lists
+// the directory from the filer only to fail at its first write.
+var storeRefusalBackoff = 10 * time.Second
+
+var errStoreRefusing = errors.New("it refused a write moments ago")
+
+// noteStoreRefusal starts the backoff after a build the store refused. It logs
+// once per backoff, not once per listing.
+func (mc *MetaCache) noteStoreRefusal(path util.FullPath, err error) {
+	now := time.Now()
+	if previous := mc.storeRefusedUntil.Swap(now.Add(storeRefusalBackoff).UnixNano()); previous <= now.UnixNano() {
+		glog.Warningf("local store cannot cache %s, listing directories from the filer for %v: %v", path, storeRefusalBackoff, err)
+	}
+}
+
+// storeRefusal is errStoreRefusing while the backoff after a refused build
+// lasts, nil otherwise.
+func (mc *MetaCache) storeRefusal() error {
+	if time.Now().UnixNano() < mc.storeRefusedUntil.Load() {
+		return errStoreRefusing
+	}
+	return nil
+}
+
 // maxCacheableEntries is the directory size above which a build gives up, or 0
 // to cache everything.
 func EnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerClient, dirPath util.FullPath, maxCacheableEntries int) error {
@@ -57,6 +99,11 @@ func EnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerClie
 
 	if len(uncachedPaths) == 0 {
 		return nil
+	}
+
+	// A build the store refused moments ago would be refused again.
+	if err := mc.storeRefusal(); err != nil {
+		return &LocalStoreError{Path: dirPath, Err: err}
 	}
 
 	// Fetch all uncached directories in parallel with context for cancellation
@@ -161,7 +208,7 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 				sections = sectionBoundsCollector{}
 				var batch []*filer.Entry // reset on retry, allow GC of previous entries
 				if err := mc.deleteFolderChildrenForRebuild(buildCtx, path); err != nil {
-					return fmt.Errorf("clear existing entries for %s: %w", path, err)
+					return &LocalStoreError{Path: path, Err: fmt.Errorf("clear existing entries: %w", err)}
 				}
 				var listErr error
 				snapshotTsNs, listErr = filer_pb.ReadDirAllEntriesWithSnapshot(buildCtx, client, path, "", func(pbEntry *filer_pb.Entry, isLast bool) error {
@@ -180,7 +227,7 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 					// flush by size, not isLast: hidden entries can return early
 					if len(batch) >= batchInsertSize {
 						if err := mc.doBatchInsertEntries(buildCtx, batch); err != nil {
-							return fmt.Errorf("batch insert for %s: %w", path, err)
+							return &LocalStoreError{Path: path, Err: fmt.Errorf("batch insert: %w", err)}
 						}
 						batch = make([]*filer.Entry, 0, batchInsertSize)
 					}
@@ -191,7 +238,7 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 				}
 				if len(batch) > 0 {
 					if err := mc.doBatchInsertEntries(buildCtx, batch); err != nil {
-						return fmt.Errorf("batch insert remaining for %s: %w", path, err)
+						return &LocalStoreError{Path: path, Err: fmt.Errorf("batch insert remaining: %w", err)}
 					}
 				}
 				return nil
@@ -199,8 +246,18 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 			return entryCount, snapshotTsNs, sections, err
 		}
 
+		// noteIfRefused starts the store backoff when a build failed on the
+		// store rather than on the filer.
+		noteIfRefused := func(err error) {
+			var refused *LocalStoreError
+			if errors.As(err, &refused) {
+				mc.noteStoreRefusal(path, refused.Err)
+			}
+		}
+
 		entryCount, snapshotTsNs, sections, fetchErr := reloadFromFiler()
 		if fetchErr != nil {
+			noteIfRefused(fetchErr)
 			var tooLarge *DirectoryTooLargeError
 			if errors.As(fetchErr, &tooLarge) {
 				// Remember the refusal so the next visit fails fast instead of
@@ -230,6 +287,7 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 				}
 			}
 			if entryCount, snapshotTsNs, sections, fetchErr = reloadFromFiler(); fetchErr != nil {
+				noteIfRefused(fetchErr)
 				cleanupBuild("failed")
 				return nil, fmt.Errorf("confirm empty list %s: %w", path, fetchErr)
 			}
@@ -240,6 +298,12 @@ func doEnsureVisited(ctx context.Context, mc *MetaCache, client filer_pb.FilerCl
 
 		if err := mc.CompleteDirectoryBuild(context.Background(), path, snapshotTsNs, sections.bounds); err != nil {
 			cleanupBuild("unreplayed")
+			if !errors.Is(err, ErrClosed) && !errors.Is(err, ErrDirectoryBuildDiscarded) {
+				// Otherwise completing fails only on writing the events
+				// buffered during the listing to the store.
+				err = &LocalStoreError{Path: path, Err: fmt.Errorf("replay buffered events: %w", err)}
+				noteIfRefused(err)
+			}
 			return nil, fmt.Errorf("complete build for %s: %w", path, err)
 		}
 		cleanupDone = true // Prevent deferred cleanup after successful publish

@@ -3,7 +3,7 @@ package weed_server
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
+	"crypto/fips140"
 	"errors"
 	"fmt"
 	"io"
@@ -143,7 +143,8 @@ func TestFilerInlineAppendEmptyKeepsInlineContent(t *testing.T) {
 			Crtime:   time.Unix(1, 0),
 			FileSize: uint64(len(oldContent)),
 		},
-		Content: append([]byte(nil), oldContent...),
+		Content:  append([]byte(nil), oldContent...),
+		Extended: contentDigestKeys(),
 	}); err != nil {
 		t.Fatalf("insert inline entry: %v", err)
 	}
@@ -176,6 +177,24 @@ func TestFilerInlineAppendEmptyKeepsInlineContent(t *testing.T) {
 	}
 	if !bytes.Equal(updated.Content, oldContent) || len(updated.Chunks) != 0 || updated.FileSize != uint64(len(oldContent)) {
 		t.Fatalf("empty append changed storage representation: content=%q chunks=%d size=%d", updated.Content, len(updated.Chunks), updated.FileSize)
+	}
+	requireContentDigestKeys(t, updated)
+}
+
+func contentDigestKeys() map[string][]byte {
+	extended := map[string][]byte{}
+	for _, key := range filer_pb.S3ContentDigestKeys {
+		extended[key] = []byte("stored")
+	}
+	return extended
+}
+
+func requireContentDigestKeys(t *testing.T, entry *filer.Entry) {
+	t.Helper()
+	for _, key := range filer_pb.S3ContentDigestKeys {
+		if string(entry.Extended[key]) != "stored" {
+			t.Fatalf("empty append dropped %s: %q", key, entry.Extended[key])
+		}
 	}
 }
 
@@ -258,8 +277,8 @@ func TestFilerInlineAppendMultipartPostStaysInline(t *testing.T) {
 	if result == nil || result.Size != int64(len(oldContent)+len(appendContent)) {
 		t.Fatalf("result = %#v, want size %d", result, len(oldContent)+len(appendContent))
 	}
-	wantMD5 := md5.Sum(appendContent)
-	if !bytes.Equal(requestMD5, wantMD5[:]) {
+	wantMD5 := util.Md5(appendContent)
+	if !bytes.Equal(requestMD5, wantMD5) {
 		t.Fatalf("request MD5 = %x, want %x", requestMD5, wantMD5)
 	}
 	updated, err := f.FindEntry(ctx, util.FullPath(filePath))
@@ -300,8 +319,8 @@ func TestFilerSaveInsideMultipartPostRecordsSize(t *testing.T) {
 	if result == nil || result.Size != int64(len(content)) {
 		t.Fatalf("result = %#v, want size %d", result, len(content))
 	}
-	wantMD5 := md5.Sum(content)
-	if !bytes.Equal(requestMD5, wantMD5[:]) {
+	wantMD5 := util.Md5(content)
+	if !bytes.Equal(requestMD5, wantMD5) {
 		t.Fatalf("request MD5 = %x, want %x", requestMD5, wantMD5)
 	}
 	saved, err := f.FindEntry(ctx, "/identity.json")
@@ -311,7 +330,7 @@ func TestFilerSaveInsideMultipartPostRecordsSize(t *testing.T) {
 	if !bytes.Equal(saved.Content, content) || saved.FileSize != uint64(len(content)) {
 		t.Fatalf("saved entry: content=%q size=%d, want %q size %d", saved.Content, saved.FileSize, content, len(content))
 	}
-	if !bytes.Equal(saved.Md5, wantMD5[:]) {
+	if !bytes.Equal(saved.Md5, wantMD5) {
 		t.Fatalf("saved MD5 = %x, want %x", saved.Md5, wantMD5)
 	}
 }
@@ -336,6 +355,9 @@ func saveInsideMultipartRequest(t *testing.T, target, fileName string, content [
 }
 
 func TestFilerSaveInsideMultipartPostRejectsBadDigest(t *testing.T) {
+	if fips140.Enforced() {
+		t.Skip("GODEBUG=fips140=only refuses MD5")
+	}
 	ctx := context.Background()
 	content := []byte(`{"identities":[]}`)
 	store := newRenameTestStore()
@@ -559,6 +581,9 @@ func (r *inlineAppendReadError) Read(p []byte) (int, error) {
 }
 
 func TestFilerInlineAppendBadDigestKeepsOriginalEntry(t *testing.T) {
+	if fips140.Enforced() {
+		t.Skip("GODEBUG=fips140=only refuses MD5")
+	}
 	ctx := context.Background()
 	const filePath = "/append.txt"
 	oldContent := []byte("old-")
@@ -631,6 +656,41 @@ func TestFilerChunkAppendStillOffsetsNewChunks(t *testing.T) {
 	}
 }
 
+func TestFilerChunkAppendEmptyKeepsContentDigests(t *testing.T) {
+	ctx := context.Background()
+	const filePath = "/chunked.txt"
+	md5 := util.Md5([]byte("old-"))
+	store := newRenameTestStore()
+	f := newRenameTestFiler(t, store)
+	if err := store.InsertEntry(ctx, &filer.Entry{
+		FullPath: util.FullPath(filePath),
+		Attr: filer.Attr{
+			Mtime:    time.Unix(1, 0),
+			Crtime:   time.Unix(1, 0),
+			FileSize: 4,
+			Md5:      md5,
+		},
+		Chunks:   []*filer_pb.FileChunk{{FileId: "1,00000001", Offset: 0, Size: 4}},
+		Extended: contentDigestKeys(),
+	}); err != nil {
+		t.Fatalf("insert chunk-backed entry: %v", err)
+	}
+
+	fs := &FilerServer{filer: f, option: &FilerOption{SaveToFilerLimit: 12, MaxMB: 1}}
+	r := httptest.NewRequest(http.MethodPut, filePath+"?op=append", bytes.NewReader(nil))
+	if _, err, _ := fs.saveMetaData(ctx, r, "chunked.txt", "", &operation.StorageOption{}, 4, nil, nil, 0, nil); err != nil {
+		t.Fatalf("empty append to chunk-backed entry: %v", err)
+	}
+	updated, err := f.FindEntry(ctx, util.FullPath(filePath))
+	if err != nil {
+		t.Fatalf("find updated entry: %v", err)
+	}
+	if !bytes.Equal(updated.Md5, md5) {
+		t.Fatalf("empty append dropped the MD5: %x", updated.Md5)
+	}
+	requireContentDigestKeys(t, updated)
+}
+
 func TestFilerInlineAppendPromotesAtLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -684,8 +744,8 @@ func TestFilerInlineAppendPromotesAtLimit(t *testing.T) {
 			if chunkOffset != int64(len(appendContent)) {
 				t.Fatalf("append size = %d, want %d", chunkOffset, len(appendContent))
 			}
-			wantAppendMD5 := md5.Sum(appendContent)
-			if got := md5Hash.Sum(nil); !bytes.Equal(got, wantAppendMD5[:]) {
+			wantAppendMD5 := util.Md5(appendContent)
+			if got := md5Hash.Sum(nil); !bytes.Equal(got, wantAppendMD5) {
 				t.Fatalf("append MD5 = %x, want %x", got, wantAppendMD5)
 			}
 
@@ -950,8 +1010,8 @@ func TestFilerInlineAppendKeepsETag(t *testing.T) {
 		t.Fatalf("find updated entry: %v", err)
 	}
 	wantContent := append(append([]byte(nil), oldContent...), appendContent...)
-	wantMD5 := md5.Sum(wantContent)
-	if !bytes.Equal(updated.Md5, wantMD5[:]) {
+	wantMD5 := util.Md5(wantContent)
+	if !bytes.Equal(updated.Md5, wantMD5) {
 		t.Fatalf("entry MD5 = %x, want %x", updated.Md5, wantMD5)
 	}
 	if got, want := filer.ETagEntry(updated), fmt.Sprintf("%x", wantMD5); got != want {

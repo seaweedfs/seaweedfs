@@ -8,10 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -302,7 +302,8 @@ func streamCanceled(ctx context.Context, err error) bool {
 // shared lookup canceled by another request both cancel it while the client is
 // still connected, and returning silently would send that client an empty 200.
 // A client that has gone away never sees the write; it is answered
-// ClientDisconnected so that an aborted download does not count as a 5xx.
+// ClientDisconnected so that an aborted download does not count as a 5xx. A
+// KMS refusal to decrypt gets its KMS error, as PUT and CopyObject answer it.
 func writeStreamErrorResponse(w http.ResponseWriter, r *http.Request, err error) {
 	var streamErr *StreamError
 	if errors.As(err, &streamErr) && streamErr.ResponseWritten {
@@ -316,7 +317,7 @@ func writeStreamErrorResponse(w http.ResponseWriter, r *http.Request, err error)
 		s3err.WriteErrorResponse(w, r, s3err.ErrClientDisconnected)
 		return
 	}
-	s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+	s3err.WriteErrorResponse(w, r, MapKMSErrorToS3Error(err))
 }
 
 // logCanceledStream logs a canceled stream at V(3) when the request context is
@@ -693,7 +694,7 @@ func (s3a *S3ApiServer) decryptDirectoryContent(r *http.Request, entry *filer_pb
 	}
 	if err != nil {
 		glog.Errorf("decryptDirectoryContent: %v", err)
-		return nil, s3err.ErrInternalError
+		return nil, MapKMSErrorToS3Error(err)
 	}
 	content, readErr := io.ReadAll(reader)
 	if readErr != nil {
@@ -871,6 +872,17 @@ func (s3a *S3ApiServer) processConditionalHeaders(w http.ResponseWriter, r *http
 // missing-key answer still carries the delete marker's headers when the
 // condition failed against one, so a resuming client can tell a deleted key
 // from one that never existed.
+// writeLatestVersionLookupError answers NoSuchKey only when the object is
+// missing; a lookup that failed answers a server error the client can retry.
+func (s3a *S3ApiServer) writeLatestVersionLookupError(w http.ResponseWriter, r *http.Request, bucket string, err error) {
+	code := classifyCopySourceError(nil, err)
+	if code == s3err.ErrNoSuchKey {
+		s3a.writeAnonymousAwareNotFound(w, r, bucket, code)
+		return
+	}
+	s3err.WriteErrorResponse(w, r, code)
+}
+
 func (s3a *S3ApiServer) writeConditionalCheckError(w http.ResponseWriter, r *http.Request, bucket, object, handlerName string, result ConditionalHeaderResult) {
 	if result.ErrorCode == s3err.ErrNoSuchKey && result.DeleteMarker != nil {
 		s3a.writeDeleteMarkerResponse(w, r, bucket, object, handlerName, result.DeleteMarker, "", "")
@@ -1040,7 +1052,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("GetObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			} else if errors.Is(versionsErr, filer_pb.ErrNotFound) {
@@ -1063,7 +1075,7 @@ func (s3a *S3ApiServer) GetObjectHandler(w http.ResponseWriter, r *http.Request)
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("GetObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			}
@@ -1246,46 +1258,27 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 	rangeParseTime = time.Since(tRangeParse)
 
 	// For small files stored inline in entry.Content - validate BEFORE setting headers
-	if len(entry.Content) > 0 && totalSize == int64(len(entry.Content)) {
-		if isRangeRequest {
-			// Safely convert int64 to int for slice indexing - validate BEFORE WriteHeader
-			// Use MaxInt32 for portability across 32-bit and 64-bit platforms
-			if offset < 0 || offset > int64(math.MaxInt32) || size < 0 || size > int64(math.MaxInt32) {
-				// Early validation error: write S3-compliant error response
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
-				return newStreamErrorWithResponse(fmt.Errorf("range too large for platform: offset=%d, size=%d", offset, size))
-			}
-			start := int(offset)
-			end := start + int(size)
+	if len(entry.Content) > 0 && (totalSize == int64(len(entry.Content)) || entry.IsInlineFile()) {
+		if !isRangeRequest {
+			offset, size = 0, totalSize
+		} else if offset < 0 || size < 0 || offset > totalSize-size {
 			// Bounds check (should already be validated, but double-check) - BEFORE WriteHeader
-			if start < 0 || start > len(entry.Content) || end > len(entry.Content) || end < start {
-				// Early validation error: write S3-compliant error response
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
-				return newStreamErrorWithResponse(fmt.Errorf("invalid range for inline content: start=%d, end=%d, len=%d", start, end, len(entry.Content)))
-			}
-			// Validation passed - now set headers and write
-			s3a.setResponseHeaders(w, r, entry, totalSize)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
+			return newStreamErrorWithResponse(fmt.Errorf("invalid range for inline content: offset=%d, size=%d, total=%d", offset, size, totalSize))
+		}
+		s3a.setResponseHeaders(w, r, entry, totalSize)
+		if isRangeRequest {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+size-1, totalSize))
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 			w.WriteHeader(http.StatusPartialContent)
-			written, err := w.Write(entry.Content[start:end])
-			if written > 0 {
-				BucketTrafficSent(int64(written), r)
-			}
-			if err != nil {
-				BucketReadAborted(err, r)
-				return newStreamErrorWithResponse(err)
-			}
-			return nil
+		} else {
+			w.WriteHeader(http.StatusOK)
 		}
-		// Non-range request for inline content
-		s3a.setResponseHeaders(w, r, entry, totalSize)
-		w.WriteHeader(http.StatusOK)
-		written, err := w.Write(entry.Content)
-		if written > 0 {
-			BucketTrafficSent(int64(written), r)
+		cw := &countingWriter{w: w}
+		err := filer.WriteInlineContent(cw, entry.Content, offset, size)
+		if cw.written > 0 {
+			BucketTrafficSent(cw.written, r)
 		}
 		if err != nil {
 			BucketReadAborted(err, r)
@@ -1362,18 +1355,14 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				s3err.WriteErrorResponse(w, r, s3err.ErrServiceUnavailable)
 				return newStreamErrorWithResponse(fmt.Errorf("remote object not cached yet, will be available on retry"))
 			}
-		} else if totalSize > 0 && len(entry.Content) == 0 {
-			// Not a remote entry but has size without content - this is a data integrity issue
-			glog.Errorf("streamFromVolumeServers: Data integrity error - entry reports size %d but has no content or chunks", totalSize)
-			// Write S3-compliant XML error response
-			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-			return newStreamErrorWithResponse(fmt.Errorf("data integrity error: size %d reported but no content available", totalSize))
-		} else {
+		} else if totalSize <= 0 || len(entry.Content) > 0 {
 			// Empty object - set headers and write status
 			s3a.setResponseHeaders(w, r, entry, totalSize)
 			w.WriteHeader(http.StatusOK)
 			return nil
 		}
+		// A sparse file, truncated up or cut and grown back: the chunk reader
+		// serves its zeros, as the mount and the filer do.
 	}
 
 	// Log chunk details (verbose only - high frequency)
@@ -1532,7 +1521,8 @@ func (s3a *S3ApiServer) shouldFallBackToRemote(entry *filer_pb.Entry, totalSize 
 		return false
 	}
 	remote := entry.GetRemoteEntry()
-	return totalSize > 0 && remote != nil && remote.GetRemoteSize() == totalSize
+	return totalSize > 0 && remote != nil && remote.GetRemoteSize() == totalSize &&
+		!filer_pb.IsRemoteCut(entry.Extended, remote)
 }
 
 // the context-honoring read of filer.ChunkReadAt, so probeReadable can bound it
@@ -1771,8 +1761,10 @@ func (s3a *S3ApiServer) streamFromVolumeServersWithSSE(w http.ResponseWriter, r 
 	// Full Range Optimization: Use ViewFromChunks to only fetch/decrypt needed chunks
 	tDecryptSetup := time.Now()
 
-	// Use range-aware chunk resolution (like filer does)
-	if isRangeRequest {
+	// Use range-aware chunk resolution (like filer does). It also zero-fills a
+	// sparse entry, such as a copy of one, which holds no ciphertext at all.
+	sparse := totalSize > 0 && len(entry.GetChunks()) == 0 && len(entry.Content) == 0 && !entry.IsInRemoteOnly()
+	if isRangeRequest || sparse {
 		glog.V(2).Infof("Using range-aware SSE decryption for offset=%d size=%d", offset, size)
 		streamFetchTime = 0 // No full stream fetch in range-aware path
 		written, err := s3a.streamDecryptedRangeFromChunks(r.Context(), body, entry, offset, size, sseType, decryptionKey)
@@ -2487,6 +2479,26 @@ func (s3a *S3ApiServer) addSSEResponseHeadersFromEntry(w http.ResponseWriter, r 
 	}
 }
 
+// objectContentType is the Content-Type GET and HEAD send for entry, and a
+// metadata=true listing shows: the stored type, else inode/symlink for a
+// symlink, else one guessed from the name.
+func objectContentType(entry *filer_pb.Entry) string {
+	mimeType := entry.GetAttributes().GetMime()
+	if mimeType == "" && os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0 {
+		// The name says nothing about an empty body; call it what file(1) does.
+		mimeType = s3_constants.SymlinkContentType
+	}
+	if mimeType == "" && entry.GetName() != "" {
+		if ext := filepath.Ext(entry.GetName()); ext != "" {
+			mimeType = mime.TypeByExtension(ext)
+		}
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	return mimeType
+}
+
 // setResponseHeaders sets all standard HTTP response headers from entry metadata
 func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, totalSize int64) {
 	// Safety check: entry must be valid
@@ -2513,25 +2525,11 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 		w.Header().Set("Last-Modified", modTime.Format(http.TimeFormat))
 	}
 
-	// Set Content-Type
-	mimeType := ""
-	if entry.Attributes != nil && entry.Attributes.Mime != "" {
-		mimeType = entry.Attributes.Mime
-	}
-	if mimeType == "" {
-		// Try to detect from entry name
-		if entry.Name != "" {
-			ext := filepath.Ext(entry.Name)
-			if ext != "" {
-				mimeType = mime.TypeByExtension(ext)
-			}
-		}
-	}
-	if mimeType != "" {
-		w.Header().Set("Content-Type", mimeType)
-	} else {
-		w.Header().Set("Content-Type", "application/octet-stream")
-	}
+	// A symlink made through a mount holds no data, so it reads as an empty
+	// object; its type and target below tell it apart from an empty file.
+	isSymlink := os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0
+
+	w.Header().Set("Content-Type", objectContentType(entry))
 
 	// Set custom headers from entry.Extended (user metadata)
 	// Use direct map assignment to preserve original header casing (matches proxy behavior)
@@ -2546,20 +2544,22 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 			if strings.HasPrefix(lowerKey, "xattr-") || strings.HasPrefix(lowerKey, extAmzPrefixLower) || strings.HasPrefix(lowerKey, taggingPrefixLower) || s3_constants.IsSeaweedFSInternalHeader(lowerKey) {
 				continue
 			}
-			// Support backward compatibility: migrate old non-canonical format to canonical format
-			// OLD: "x-amz-meta-foo" → NEW: "X-Amz-Meta-foo" (preserving suffix case)
+			// AWS sends user metadata all lowercase, and some SDKs match the
+			// x-amz-meta- prefix case-sensitively and drop anything else.
 			headerKey := k
-			if len(k) >= 11 && strings.EqualFold(k[:11], "x-amz-meta-") {
-				// Normalize to AWS S3 format: "X-Amz-Meta-" prefix with lowercase suffix
-				// AWS S3 returns user metadata with the suffix in lowercase
-				suffix := k[len("x-amz-meta-"):]
-				headerKey = s3_constants.AmzUserMetaPrefix + strings.ToLower(suffix)
-				if glog.V(4) && k != headerKey {
-					glog.Infof("Normalizing user metadata header %q to %q in response", k, headerKey)
-				}
+			if strings.HasPrefix(lowerKey, "x-amz-meta-") {
+				headerKey = lowerKey
 			}
 			w.Header()[headerKey] = []string{string(v)}
 		}
+	}
+
+	// The target goes out as user metadata, the one place AWS has for an
+	// object's own fields. It is not followed: it names a path on the client
+	// that made it. A target may hold any byte but NUL, so it is escaped like a
+	// key under encoding-type=url.
+	if isSymlink {
+		w.Header()[s3_constants.AmzMetaSymlinkTarget] = []string{urlPathEscape(entry.Attributes.GetSymlinkTarget())}
 	}
 
 	// Set tag count header (matches filer logic)
@@ -2740,7 +2740,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("HeadObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			} else if errors.Is(versionsErr, filer_pb.ErrNotFound) {
@@ -2763,7 +2763,7 @@ func (s3a *S3ApiServer) HeadObjectHandler(w http.ResponseWriter, r *http.Request
 				entry, err = s3a.getLatestObjectVersion(bucket, object)
 				if err != nil {
 					glog.Errorf("HeadObject: Failed to get latest version for %s/%s: %v", bucket, object, err)
-					s3a.writeAnonymousAwareNotFound(w, r, bucket, s3err.ErrNoSuchKey)
+					s3a.writeLatestVersionLookupError(w, r, bucket, err)
 					return
 				}
 			}
@@ -3245,7 +3245,7 @@ func buildMultipartSSEKMSReader(chunks []*filer_pb.FileChunk, fetchChunk func(*f
 				glog.V(4).Infof("Decrypting SSE-KMS chunk %s with KeyID=%s", fileId, kmsKey.KeyID)
 				dec, decErr := CreateSSEKMSDecryptedReader(raw, kmsKey)
 				if decErr != nil {
-					return nil, fmt.Errorf("failed to decrypt chunk: %v", decErr)
+					return nil, fmt.Errorf("failed to decrypt chunk: %w", decErr)
 				}
 				return dec, nil
 			},

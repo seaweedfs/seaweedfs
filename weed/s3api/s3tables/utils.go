@@ -95,6 +95,11 @@ func parseTableFromARN(arn string) (bucketName, namespace, tableName string, err
 	return bucketName, namespace, tableNameUnescaped, nil
 }
 
+// ParseTableFromARN is a wrapper to parse a table ARN for other packages.
+func ParseTableFromARN(arn string) (bucketName, namespace, tableName string, err error) {
+	return parseTableFromARN(arn)
+}
+
 // Path helpers
 
 // GetTableBucketPath returns the filer path for a table bucket
@@ -128,6 +133,30 @@ func TableDataDirFromMetadataLocation(metadataLocation string) string {
 	return path.Join(TablesPath, loc)
 }
 
+// TableLocation is where the table GetTable answered for keeps its files: the
+// directory of its metadata, else the one assigned when it was created
+// without a location, else its name path. A bucket root holds every table's
+// files, so like CatalogRecordRoot it is never taken as one table's.
+func TableLocation(getResp GetTableResponse, bucketName string, namespace []string, tableName string) string {
+	location := strings.TrimSuffix(getResp.MetadataLocation, "/")
+	if idx := strings.LastIndex(location, "/metadata/"); idx != -1 {
+		location = location[:idx]
+	}
+	if isBucketRoot(location) {
+		location = strings.TrimSuffix(getResp.WarehouseLocation, "/")
+	}
+	if isBucketRoot(location) {
+		location = fmt.Sprintf("s3://%s/%s", bucketName, path.Join(flattenNamespace(namespace), tableName))
+	}
+	return location
+}
+
+// isBucketRoot reports whether an s3:// location names no path below its
+// bucket, including an empty location.
+func isBucketRoot(location string) bool {
+	return !strings.Contains(strings.TrimPrefix(location, "s3://"), "/")
+}
+
 // ValidateMetadataLocation checks that an s3:// metadata location stays within
 // the authorized table bucket and inside the caller's own namespace subtree,
 // the boundary per-tenant policies are delegated on. Without the namespace
@@ -145,6 +174,10 @@ func ValidateMetadataLocation(metadataLocation, bucketName, namespace string) er
 	}
 	if !strings.HasPrefix(tablePath, namespace+"/") {
 		return fmt.Errorf("metadata location must be within namespace %s", namespace)
+	}
+	// files at the namespace's own directory would hold every other record's
+	if TableDataDirFromMetadataLocation(metadataLocation) == path.Join(GetTableBucketPath(bucketName), namespace) {
+		return fmt.Errorf("metadata location must be a directory within namespace %s", namespace)
 	}
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -54,13 +55,18 @@ func TestIsEmptyVolumeDeleteCandidate(t *testing.T) {
 
 type fakeVolumeDeleteServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
-	mu      sync.Mutex
-	deletes []*volume_server_pb.VolumeDeleteRequest
+	mu       sync.Mutex
+	deletes  []*volume_server_pb.VolumeDeleteRequest
+	failures int
 }
 
 func (f *fakeVolumeDeleteServer) VolumeDelete(ctx context.Context, req *volume_server_pb.VolumeDeleteRequest) (*volume_server_pb.VolumeDeleteResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failures > 0 {
+		f.failures--
+		return nil, errors.New("volume server busy")
+	}
 	f.deletes = append(f.deletes, req)
 	return &volume_server_pb.VolumeDeleteResponse{}, nil
 }
@@ -208,6 +214,175 @@ func TestDeleteEmptyVolumesSkipsVidWithLiveReplica(t *testing.T) {
 	defer fake.mu.Unlock()
 	if len(fake.deletes) != 0 {
 		t.Fatalf("VolumeDelete calls = %d, want 0 (a live sibling keeps the whole vid)", len(fake.deletes))
+	}
+}
+
+func TestDeleteEmptyVolumesSkipsUnderReplicatedVid(t *testing.T) {
+	fake := &fakeVolumeDeleteServer{}
+	grpcPort, dialOption := startFakeVolumeServer(t, fake)
+
+	topo := NewTopology("weedfs", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	dn := topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("127.0.0.1", 8080, grpcPort, "127.0.0.1", "dn-online", map[string]uint32{"": 10})
+	rp, err := super_block.NewReplicaPlacementFromString("001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := storage.VolumeInfo{
+		Id:                needle.VolumeId(1),
+		Collection:        "c",
+		ModifiedAtSecond:  time.Now().Unix() - 7200,
+		Version:           needle.GetCurrentVersion(),
+		ReplicaPlacement:  rp,
+		Ttl:               needle.EMPTY_TTL,
+		ReadOnly:          true,
+		ReadOnlyCanDelete: true,
+	}
+	dn.UpdateVolumes([]storage.VolumeInfo{v})
+	topo.RegisterVolumeLayout(v, dn)
+
+	ll := NewVolumeLocationList()
+	ll.list = append(ll.list, dn)
+	todo := map[needle.VolumeId]*VolumeLocationList{v.Id: ll}
+
+	vl := topo.GetVolumeLayout("c", rp, needle.EMPTY_TTL, types.ToDiskType(""))
+	topo.deleteEmptyVolumes(dialOption, vl, todo, time.Hour)
+
+	if _, ok := todo[v.Id]; !ok {
+		t.Fatal("vid left the sweep map while a replica is missing")
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.deletes) != 0 {
+		t.Fatalf("VolumeDelete calls = %d, want 0 (the missing replica may still hold data)", len(fake.deletes))
+	}
+}
+
+// A delete that removed one copy and failed on the other leaves the vid with
+// fewer copies than its replica placement; the next sweep must still finish
+// it instead of treating it as a volume with a replica offline.
+func TestDeleteEmptyVolumesFinishesPartialDelete(t *testing.T) {
+	okFake := &fakeVolumeDeleteServer{}
+	okPort, dialOption := startFakeVolumeServer(t, okFake)
+	flakyFake := &fakeVolumeDeleteServer{failures: 1}
+	flakyPort, _ := startFakeVolumeServer(t, flakyFake)
+
+	topo := NewTopology("weedfs", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	rack := topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1")
+	okDn := rack.GetOrCreateDataNode("127.0.0.1", 8080, okPort, "127.0.0.1", "dn-ok", map[string]uint32{"": 10})
+	flakyDn := rack.GetOrCreateDataNode("127.0.0.1", 8081, flakyPort, "127.0.0.1", "dn-flaky", map[string]uint32{"": 10})
+	rp, err := super_block.NewReplicaPlacementFromString("001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := storage.VolumeInfo{
+		Id:               needle.VolumeId(1),
+		Collection:       "c",
+		ModifiedAtSecond: time.Now().Unix() - 7200,
+		Version:          needle.GetCurrentVersion(),
+		ReplicaPlacement: rp,
+		Ttl:              needle.EMPTY_TTL,
+	}
+	for _, dn := range []*DataNode{okDn, flakyDn} {
+		dn.UpdateVolumes([]storage.VolumeInfo{v})
+		topo.RegisterVolumeLayout(v, dn)
+	}
+	vl := topo.GetVolumeLayout("c", rp, needle.EMPTY_TTL, types.ToDiskType(""))
+
+	sweep := func() map[needle.VolumeId]*VolumeLocationList {
+		vl.accessLock.RLock()
+		todo := map[needle.VolumeId]*VolumeLocationList{}
+		for vid, ll := range vl.vid2location {
+			todo[vid] = ll.Copy()
+		}
+		vl.accessLock.RUnlock()
+		topo.deleteEmptyVolumes(dialOption, vl, todo, time.Hour)
+		return todo
+	}
+
+	if todo := sweep(); todo[v.Id] == nil {
+		t.Fatal("vid left the sweep map while a copy delete failed")
+	}
+	if !vl.IsMarkedDeleting(v.Id) {
+		t.Fatal("partly deleted vid lost its deleting mark")
+	}
+	if todo := sweep(); todo[v.Id] != nil {
+		t.Fatal("next sweep left the partly deleted vid behind")
+	}
+	if vl.IsMarkedDeleting(v.Id) {
+		t.Error("fully deleted vid kept its deleting mark")
+	}
+	flakyFake.mu.Lock()
+	defer flakyFake.mu.Unlock()
+	if len(flakyFake.deletes) != 1 {
+		t.Fatalf("VolumeDelete on the flaky copy = %d, want 1 after the retry", len(flakyFake.deletes))
+	}
+}
+
+// A survivor that turns read-only between sweeps only postpones the cleanup;
+// once it is deletable again the next sweep must still finish the vid.
+func TestDeleteEmptyVolumesResumesAfterReadOnlySurvivor(t *testing.T) {
+	okFake := &fakeVolumeDeleteServer{}
+	okPort, dialOption := startFakeVolumeServer(t, okFake)
+	flakyFake := &fakeVolumeDeleteServer{failures: 1}
+	flakyPort, _ := startFakeVolumeServer(t, flakyFake)
+
+	topo := NewTopology("weedfs", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	rack := topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1")
+	okDn := rack.GetOrCreateDataNode("127.0.0.1", 8080, okPort, "127.0.0.1", "dn-ok", map[string]uint32{"": 10})
+	flakyDn := rack.GetOrCreateDataNode("127.0.0.1", 8081, flakyPort, "127.0.0.1", "dn-flaky", map[string]uint32{"": 10})
+	rp, err := super_block.NewReplicaPlacementFromString("001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := storage.VolumeInfo{
+		Id:               needle.VolumeId(1),
+		Collection:       "c",
+		ModifiedAtSecond: time.Now().Unix() - 7200,
+		Version:          needle.GetCurrentVersion(),
+		ReplicaPlacement: rp,
+		Ttl:              needle.EMPTY_TTL,
+	}
+	for _, dn := range []*DataNode{okDn, flakyDn} {
+		dn.UpdateVolumes([]storage.VolumeInfo{v})
+		topo.RegisterVolumeLayout(v, dn)
+	}
+	vl := topo.GetVolumeLayout("c", rp, needle.EMPTY_TTL, types.ToDiskType(""))
+
+	sweep := func() map[needle.VolumeId]*VolumeLocationList {
+		vl.accessLock.RLock()
+		todo := map[needle.VolumeId]*VolumeLocationList{}
+		for vid, ll := range vl.vid2location {
+			todo[vid] = ll.Copy()
+		}
+		vl.accessLock.RUnlock()
+		topo.deleteEmptyVolumes(dialOption, vl, todo, time.Hour)
+		return todo
+	}
+
+	sweep()
+	if !vl.IsMarkedDeleting(v.Id) {
+		t.Fatal("partly deleted vid lost its deleting mark")
+	}
+
+	readOnly := v
+	readOnly.ReadOnly = true
+	flakyDn.UpdateVolumes([]storage.VolumeInfo{readOnly})
+	if todo := sweep(); todo[v.Id] == nil {
+		t.Fatal("read-only survivor was deleted")
+	}
+	if !vl.IsMarkedDeleting(v.Id) {
+		t.Fatal("read-only survivor dropped the deleting mark")
+	}
+
+	flakyDn.UpdateVolumes([]storage.VolumeInfo{v})
+	if todo := sweep(); todo[v.Id] != nil {
+		t.Fatal("sweep left the vid behind once the survivor was deletable again")
+	}
+	flakyFake.mu.Lock()
+	defer flakyFake.mu.Unlock()
+	if len(flakyFake.deletes) != 1 {
+		t.Fatalf("VolumeDelete on the survivor = %d, want 1 after it was deletable again", len(flakyFake.deletes))
 	}
 }
 
@@ -436,6 +611,72 @@ func TestVacuumReadOnlyDiskLowVolume(t *testing.T) {
 		if !want[vid] {
 			t.Errorf("volume %d vacuum-committed unexpectedly", vid)
 		}
+	}
+}
+
+// A sweep also compacts a read-only replica the volume server reports as held
+// by a readonlyCanDelete mark, unless the master pushed that mark itself for
+// a duplicate-id quarantine. The compacted replica stays out of the writables.
+func TestVacuumReadOnlyCanDeleteMarkedVolume(t *testing.T) {
+	fake := &fakeVacuumServer{
+		checks: map[uint32]*volume_server_pb.VacuumVolumeCheckResponse{
+			1: {GarbageRatio: 0.9, CanDeleteMark: true},
+			2: {GarbageRatio: 0.9, CanDeleteMark: true},
+			3: {GarbageRatio: 0.1, CanDeleteMark: true},
+			4: {GarbageRatio: 0.9},
+		},
+	}
+	grpcPort, dialOption := startFakeVolumeServer(t, fake)
+
+	topo := NewTopology("weedfs", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	dn := topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("127.0.0.1", 8080, grpcPort, "127.0.0.1", "dn", map[string]uint32{"": 10})
+
+	vl := topo.GetVolumeLayout("c", &super_block.ReplicaPlacement{}, needle.EMPTY_TTL, types.ToDiskType(""))
+	var volumes []storage.VolumeInfo
+	for vid := needle.VolumeId(1); vid <= 4; vid++ {
+		volumes = append(volumes, storage.VolumeInfo{
+			Id:                vid,
+			Size:              1 << 20,
+			Collection:        "c",
+			ReadOnly:          true,
+			ReadOnlyCanDelete: true,
+			ModifiedAtSecond:  time.Now().Unix(),
+			Version:           needle.GetCurrentVersion(),
+			ReplicaPlacement:  &super_block.ReplicaPlacement{},
+			Ttl:               needle.EMPTY_TTL,
+		})
+	}
+	dn.UpdateVolumes(volumes)
+	for _, v := range volumes {
+		topo.RegisterVolumeLayout(v, dn)
+	}
+	// Registration starts async duplicate-id checks, which release a record
+	// they find no conflict for; let them finish before planting one.
+	topo.duplicateFlagChecks.Wait()
+	topo.quarantinedVolumeIds.Store(quarantinedVolume{dn.Id(), 2}, quarantinedVolumeState{reported: true, enforced: true})
+	c := NewCollection("c", topo.volumeSizeLimit, false)
+
+	for vid := needle.VolumeId(1); vid <= 4; vid++ {
+		vl.accessLock.RLock()
+		ll := vl.vid2location[vid].Copy()
+		vl.accessLock.RUnlock()
+		topo.vacuumOneVolumeId(dialOption, vl, c, 0.3, ll, vid, 0, true)
+	}
+
+	fake.mu.Lock()
+	committed := append([]uint32(nil), fake.committed...)
+	fake.mu.Unlock()
+	// 2 is the master's own quarantine, 3 is below the threshold, and 4 is
+	// read-only by a mark that refuses deletes.
+	if want := []uint32{1}; !slices.Equal(committed, want) {
+		t.Fatalf("vacuum-committed %v, want %v", committed, want)
+	}
+	vl.accessLock.RLock()
+	_, writable := vl.writableMembers[1]
+	vl.accessLock.RUnlock()
+	if writable {
+		t.Fatal("the compacted read-only replica must stay out of the writables")
 	}
 }
 

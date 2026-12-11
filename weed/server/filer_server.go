@@ -45,6 +45,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/postgres"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/postgres2"
+	_ "github.com/seaweedfs/seaweedfs/weed/filer/postgres_flat"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/redis"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/redis2"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/redis3"
@@ -115,6 +116,7 @@ type FilerOption struct {
 	// RemoteCacheEvictThreshold is the disk usage fraction at which the filer
 	// evicts remote-mounted cached chunks; 0 disables eviction.
 	RemoteCacheEvictThreshold float64
+	AssignBatch               bool
 }
 
 type FilerServer struct {
@@ -323,6 +325,9 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	// Peer metadata replay takes the same per-path locks, so a replayed change
 	// cannot split a local mutation's read-modify-write.
 	fs.entryLockTable = fs.filer.EntryLockTable
+	if option.AssignBatch {
+		fs.filer.InitAssignPool()
+	}
 	fs.filer.Cipher = option.Cipher
 	fs.filer.DefaultDiskType = option.DiskType
 	fs.filer.BuildGuardedRemoteClient = BuildGuardedRemoteStorageClient
@@ -342,6 +347,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	fs.basicAuth.Store(basicAuth)
 	fs.basicAuthFile = basicAuthFile
 	fs.volumeGuard = security.NewGuard([]string{}, volumeSigningKey, volumeExpiresAfterSec, volumeReadSigningKey, volumeReadExpiresAfterSec, "", "")
+	fs.filer.SetVolumeGuard(fs.volumeGuard)
 
 	fs.loadGrpcScopeConfig(v)
 	fs.grpcScope = newFilerGrpcScope(scopeConfig{
@@ -496,27 +502,35 @@ func (fs *FilerServer) s3GrpcDialOption() grpc.DialOption {
 	return fs.grpcDialOption
 }
 
+// checkWithMaster reads the masters' configuration from the first master that
+// answers. A master that is down or still starting must not hold up startup.
 func (fs *FilerServer) checkWithMaster() {
-
-	isConnected := false
-	for !isConnected {
+	for {
 		fs.option.Masters.RefreshBySrvIfAvailable()
 		for _, master := range fs.option.Masters.GetInstances() {
-			readErr := operation.WithMasterServerClient(context.Background(), false, master, fs.masterGrpcDialOption(), func(masterClient master_pb.SeaweedClient) error {
-				resp, err := masterClient.GetMasterConfiguration(context.Background(), &master_pb.GetMasterConfigurationRequest{})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			readErr := operation.WithMasterServerClient(ctx, false, master, fs.masterGrpcDialOption(), func(masterClient master_pb.SeaweedClient) error {
+				resp, err := masterClient.GetMasterConfiguration(ctx, &master_pb.GetMasterConfigurationRequest{})
 				if err != nil {
-					return fmt.Errorf("get master %s configuration: %v", master, err)
+					return fmt.Errorf("get master %s configuration: %w", master, err)
 				}
 				fs.metricsAddress, fs.metricsIntervalSec = resp.MetricsAddress, int(resp.MetricsIntervalSeconds)
+				fs.filer.SetVolumeSizeLimit(uint64(resp.VolumeSizeLimitMB) << 20)
 				return nil
 			})
+			cancel()
 			if readErr == nil {
-				isConnected = true
-			} else {
-				time.Sleep(7 * time.Second)
+				return
 			}
+			glog.V(0).Infof("checkWithMaster %s: %v", master, readErr)
 		}
+		time.Sleep(7 * time.Second)
 	}
+}
+
+// FlushMetadataLog persists the metadata events logged so far.
+func (fs *FilerServer) FlushMetadataLog() {
+	fs.filer.LocalMetaLogBuffer.ForceFlush()
 }
 
 // Shutdown gracefully shuts down the filer server by waiting for in-flight uploads to complete.

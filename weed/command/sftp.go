@@ -3,6 +3,8 @@ package command
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/user"
 	"runtime"
 	"time"
 
@@ -42,6 +44,7 @@ type SftpOptions struct {
 	metricsHttpPort       *int
 	metricsHttpIp         *string
 	localSocket           *string
+	stdio                 bool
 }
 
 // cmdSftp defines the SFTP command similar to the S3 command.
@@ -53,6 +56,16 @@ var cmdSftp = &Command{
 Instead of reading from or writing to a local filesystem, all file operations
 are routed through the filer (filer_pb) gRPC API. This allows you to centralize
 your file management in SeaweedFS.
+
+When OpenSSH sshd runs it as the sftp Subsystem, it serves that one session on
+stdin/stdout instead of listening, and the SSH options are ignored:
+
+	Subsystem sftp /usr/local/bin/weed sftp -filer=filer:8888
+
+sshd authenticates, and the session belongs to the logged-in OS user. With
+-userStoreFile that user must be in the store, which the user must be able to
+read (keep passwords and keys out of it), and its home and permissions apply;
+without a store the session can reach the whole filer.
 	`,
 }
 
@@ -80,6 +93,9 @@ func init() {
 	sftpOptionsStandalone.localSocket = cmdSftp.Flag.String("localSocket", "", "default to /tmp/seaweedfs-sftp-<port>.sock")
 }
 
+// stdioFilerWait bounds how long an sshd subsystem session waits for the filer.
+const stdioFilerWait = 30 * time.Second
+
 // runSftp is the command entry point.
 func runSftp(cmd *Command, args []string) bool {
 	sftpOptionsStandalone.resolvePaths()
@@ -93,7 +109,10 @@ func runSftp(cmd *Command, args []string) bool {
 	case *sftpOptionsStandalone.bindIp != "":
 		*sftpOptionsStandalone.metricsHttpIp = *sftpOptionsStandalone.bindIp
 	}
-	go stats_collect.StartMetricsServer(*sftpOptionsStandalone.metricsHttpIp, *sftpOptionsStandalone.metricsHttpPort)
+	sftpOptionsStandalone.stdio = launchedAsSshSubsystem()
+	if !sftpOptionsStandalone.stdio {
+		go stats_collect.StartMetricsServer(*sftpOptionsStandalone.metricsHttpIp, *sftpOptionsStandalone.metricsHttpPort)
+	}
 
 	return sftpOptionsStandalone.startSftpServer()
 }
@@ -136,9 +155,18 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 	var digest string
 
 	// Connect to the filer service and try to retrieve basic configuration.
+	// The listener waits for the filer; a subsystem session is one login, so it
+	// gives up instead of holding the process for the whole outage.
+	stdio := sftpOpt.stdio
+	discoveryCtx := context.Background()
+	if stdio {
+		var cancel context.CancelFunc
+		discoveryCtx, cancel = context.WithTimeout(discoveryCtx, stdioFilerWait)
+		defer cancel()
+	}
 	for {
 		err := pb.WithGrpcFilerClient(false, 0, filerAddress, grpcDialOption, security.FilerAdminToken, func(client filer_pb.SeaweedFilerClient) error {
-			resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+			resp, err := client.GetFilerConfiguration(discoveryCtx, &filer_pb.GetFilerConfigurationRequest{})
 			if err != nil {
 				return fmt.Errorf("get filer %s configuration: %v", filerAddress, err)
 			}
@@ -150,6 +178,11 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 			return nil
 		})
 		if err != nil {
+			if discoveryCtx.Err() != nil {
+				glog.Errorf("sftp subsystem: filer %s unreachable: %v", filerAddress.ToGrpcAddress(), err)
+				SetCommandExitStatus(1)
+				return true
+			}
 			glog.V(0).Infof("Waiting to connect to filer %s grpc address %s...", *sftpOpt.filer, filerAddress.ToGrpcAddress())
 			time.Sleep(time.Second)
 		} else {
@@ -158,6 +191,22 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 		}
 	}
 	adoptFilerDigest(*sftpOpt.filer, digest)
+
+	if stdio {
+		if err := sftpOpt.serveStdio(&sftpd.SFTPServiceOptions{
+			GrpcDialOption:           grpcDialOption,
+			DataCenter:               *sftpOpt.dataCenter,
+			FilerGroup:               filerGroup,
+			Filer:                    filerAddress,
+			FilerSigningKey:          []byte(filerSigningKey),
+			FilerSigningExpiresAfter: filerSigningExpiresAfter,
+			BucketsDir:               bucketsDir,
+		}); err != nil {
+			glog.Errorf("sftp subsystem: %v", err)
+			SetCommandExitStatus(1)
+		}
+		return true
+	}
 
 	go stats_collect.LoopPushingMetric("sftp", stats_collect.SourceName(uint32(*sftpOpt.port)), metricsAddress, metricsIntervalSec)
 
@@ -231,4 +280,31 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 	}
 
 	return true
+}
+
+// serveStdio serves one SFTP session on stdin/stdout for the OS user running
+// the command, which sshd has already authenticated
+func (sftpOpt *SftpOptions) serveStdio(options *sftpd.SFTPServiceOptions) error {
+	osUser, err := user.Current()
+	if err != nil {
+		return fmt.Errorf("current user: %w", err)
+	}
+	u, err := sftpd.StdioUser(*sftpOpt.userStoreFile, osUser.Username, uint32(os.Getuid()), uint32(os.Getgid()))
+	if err != nil {
+		return err
+	}
+	glog.V(0).Infof("SFTP session on stdio for %s", u.Username)
+	return sftpd.ServeStdio(options, u, sftpd.Stdio{})
+}
+
+// launchedAsSshSubsystem reports whether sshd started this process as its sftp
+// Subsystem: sshd sets SSH_CONNECTION and wires stdin and stdout to the channel,
+// while a listener has a terminal, /dev/null or a file there.
+func launchedAsSshSubsystem() bool {
+	return os.Getenv("SSH_CONNECTION") != "" && isPipeOrSocket(os.Stdin) && isPipeOrSocket(os.Stdout)
+}
+
+func isPipeOrSocket(f *os.File) bool {
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&(os.ModeNamedPipe|os.ModeSocket) != 0
 }

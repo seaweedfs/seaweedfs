@@ -39,7 +39,7 @@ pub use read::{
 };
 pub use transport::{
     CommitAmbiguous, HttpTransport, HttpsTls, NotWritten, VolumeTransport, VolumeWriteReceipt,
-    install_crypto_provider, is_not_written,
+    https_client, install_crypto_provider, is_not_written,
 };
 pub use wbuf::{SealPiece, StreamingWriteBuffer};
 pub use write::{Writer, flush_file, now_ns, now_unix, upload_pieces, upload_pieces_with_options};

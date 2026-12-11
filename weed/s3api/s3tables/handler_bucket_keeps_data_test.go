@@ -295,9 +295,9 @@ func TestCreateNamespaceStopsAtAFailedBucketCheck(t *testing.T) {
 
 	t.Run("the bucket could not be read", func(t *testing.T) {
 		fs, m := startEmptyBucket(t)
-		// The create reads the bucket three times for its authorization; the
-		// fourth read is the check before the write.
-		client := &failNthLookupClient{SeaweedFilerClient: fs.Client, target: bucketPath, nth: 4}
+		// The create reads the bucket once for its authorization; the second
+		// read is the check before the write.
+		client := &failNthLookupClient{SeaweedFilerClient: fs.Client, target: bucketPath, nth: 2}
 
 		code, resp := runHandler(t, m, client, "CreateNamespace", createNamespaceNsRequest(t))
 

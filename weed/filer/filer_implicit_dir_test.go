@@ -117,3 +117,41 @@ func waitForDirectoryCreateWaiter(t *testing.T, done chan error) {
 	}
 	t.Fatal("the directory create neither waited nor finished")
 }
+
+// A missing parent takes the permission bits of the entry created under it,
+// never its type: the parents of a symlink made in a new directory are plain
+// directories, not entries a mount shows as regular files.
+func TestImplicitParentOfSymlinkIsPlainDirectory(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	ctx := context.Background()
+	link := &Entry{FullPath: "/buckets/bkt/cold/env/bin/python", Attr: Attr{Mode: os.ModeSymlink | 0o660, SymlinkTarget: "python3.10"}}
+	require.NoError(t, f.CreateEntry(ctx, link, nil, false, false, nil, false, f.MaxFilenameLength))
+
+	for _, p := range []util.FullPath{"/buckets/bkt", "/buckets/bkt/cold", "/buckets/bkt/cold/env", "/buckets/bkt/cold/env/bin"} {
+		dir, err := stub.FindEntry(ctx, p)
+		require.NoError(t, err, p)
+		assert.Equal(t, os.ModeDir|0o771, dir.Mode, "%s", p)
+	}
+	stored, err := stub.FindEntry(ctx, link.FullPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.ModeSymlink|0o660, stored.Mode)
+	assert.Equal(t, "python3.10", stored.SymlinkTarget)
+}
+
+// A symlink that gets a key nested under it is promoted to a directory. It
+// keeps its permission bits but not the symlink type, or a mount shows the
+// directory as a regular file and cannot reach the nested key.
+func TestPromotedSymlinkIsPlainDirectory(t *testing.T) {
+	f, stub := newTestFilerWithStubStore(t)
+	ctx := context.Background()
+	link := &Entry{FullPath: "/buckets/bkt/cold/link", Attr: Attr{Mode: os.ModeSymlink | 0o660, SymlinkTarget: "elsewhere"}}
+	require.NoError(t, f.CreateEntry(ctx, link, nil, false, false, nil, false, f.MaxFilenameLength))
+	child := &Entry{FullPath: "/buckets/bkt/cold/link/child", Attr: Attr{Mode: 0o660}}
+	require.NoError(t, f.CreateEntry(ctx, child, nil, false, false, nil, false, f.MaxFilenameLength))
+
+	promoted, err := stub.FindEntry(ctx, link.FullPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.ModeDir|0o771, promoted.Mode)
+	assert.Empty(t, promoted.SymlinkTarget)
+	assert.Equal(t, []byte("true"), promoted.Extended[s3_constants.SeaweedFSPrefixObject])
+}

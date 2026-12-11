@@ -3,11 +3,13 @@ package protocol
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/compression"
+	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/integration"
 	"github.com/seaweedfs/seaweedfs/weed/mq/kafka/schema"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"google.golang.org/protobuf/proto"
@@ -135,7 +137,7 @@ func (h *Handler) handleProduceV0V1(ctx context.Context, correlationID uint32, a
 						if h.isSchemaValidationError(err) {
 							time.Sleep(200 * time.Millisecond) // Brief delay for schema validation failures
 						}
-						errorCode = 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
+						errorCode = produceErrorCode(err)
 					} else {
 						baseOffset = offset
 					}
@@ -167,6 +169,15 @@ func (h *Handler) handleProduceV0V1(ctx context.Context, correlationID uint32, a
 
 	// Even for acks=0, kafka-go expects a minimal response structure
 	return response, nil
+}
+
+// produceErrorCode answers a publish that lost or could not reach its partition leader with
+// NOT_LEADER_OR_FOLLOWER, so the client refreshes metadata and retries.
+func produceErrorCode(err error) uint16 {
+	if errors.Is(err, integration.ErrNotLeaderOrFollower) {
+		return uint16(ErrorCodeNotLeaderOrFollower)
+	}
+	return 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
 }
 
 // parseRecordSet parses a Kafka record set using the enhanced record batch parser
@@ -713,7 +724,7 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 								if h.isSchemaValidationError(prodErr) {
 									time.Sleep(200 * time.Millisecond) // Brief delay for schema validation failures
 								}
-								errorCode = 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
+								errorCode = produceErrorCode(prodErr)
 								break
 							}
 
@@ -729,7 +740,7 @@ func (h *Handler) handleProduceV2Plus(ctx context.Context, correlationID uint32,
 						for idx, kv := range records {
 							offsetProduced, prodErr := h.produceSchemaBasedRecord(ctx, topicName, int32(partitionID), kv.Key, kv.Value)
 							if prodErr != nil {
-								errorCode = 0xFFFF // UNKNOWN_SERVER_ERROR (-1 as uint16)
+								errorCode = produceErrorCode(prodErr)
 								break
 							}
 							if idx == 0 {

@@ -187,10 +187,11 @@ func (i *InodeToPath) RetainForgotten(n int) {
 }
 
 // moveForgotten keeps a forgotten inode's retained path current across a
-// rename, reporting whether it moved one. Requires the table lock.
-func (i *InodeToPath) moveForgotten(sourcePath, targetPath util.FullPath) bool {
+// rename, reporting whether it moved one. A fileInode that is not zero names
+// the file the rename moved, as for MovePath. Requires the table lock.
+func (i *InodeToPath) moveForgotten(sourcePath, targetPath util.FullPath, fileInode uint64) bool {
 	inode, found := i.forgottenInodes[sourcePath]
-	if !found {
+	if !found || (fileInode != 0 && inode != fileInode) {
 		return false
 	}
 	delete(i.forgottenInodes, sourcePath)
@@ -200,6 +201,24 @@ func (i *InodeToPath) moveForgotten(sourcePath, targetPath util.FullPath) bool {
 	i.forgotten.Add(inode, targetPath)
 	i.forgottenInodes[targetPath] = inode
 	return true
+}
+
+// RememberForgotten retains path as that of a forgotten inode, one an earlier
+// mount handed out, unless the table already knows the inode or the path.
+func (i *InodeToPath) RememberForgotten(inode uint64, path util.FullPath) {
+	i.Lock()
+	defer i.Unlock()
+	if i.forgotten == nil || i.forgotten.Contains(inode) {
+		return
+	}
+	if _, live := i.inode2path[inode]; live {
+		return
+	}
+	if _, taken := i.forgottenInodes[path]; taken {
+		return
+	}
+	i.forgotten.Add(inode, path)
+	i.forgottenInodes[path] = inode
 }
 
 // GetForgottenPath returns the path of an inode the kernel forgot, if retained.
@@ -781,11 +800,24 @@ func (i *InodeToPath) removePathFromInode2Path(inode uint64, path util.FullPath)
 	}
 }
 
-func (i *InodeToPath) MovePath(sourcePath, targetPath util.FullPath) (sourceInode, targetInode uint64) {
+// MovePath moves the inode at sourcePath to targetPath, reporting it and the
+// inode it displaced there. fileInode, when not zero, is the inode number the
+// moved file's creator stored, as this mount's own rename event reports it. A
+// source that maps to, or retains, another inode holds another file, one the
+// rename did not move, and stays: a delayed event about an earlier file of the
+// name finds a later one there when a writer recreates the name, as one
+// renaming tmp files into place does every few seconds. The table need not
+// know fileInode any more: the kernel forgets the earlier file once the next
+// rename displaces it, and the events a mount replays after a takeover come
+// that late.
+func (i *InodeToPath) MovePath(sourcePath, targetPath util.FullPath, fileInode uint64) (sourceInode, targetInode uint64) {
 	i.Lock()
 	defer i.Unlock()
 	sourceInode, sourceFound := i.path2inode[sourcePath]
-	if !sourceFound && !i.moveForgotten(sourcePath, targetPath) {
+	if sourceFound && fileInode != 0 && sourceInode != fileInode {
+		return 0, 0
+	}
+	if !sourceFound && !i.moveForgotten(sourcePath, targetPath, fileInode) {
 		// Nothing of ours to move: the source was never visited here, or a
 		// redelivery already moved it. Whatever sits at the target is not ours
 		// to take apart on the strength of an absent source, and deciding that

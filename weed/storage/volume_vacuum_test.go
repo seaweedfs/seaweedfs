@@ -13,12 +13,14 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -329,7 +331,7 @@ func TestCommitCompactWithoutTempFilesKeepsVolumeLoaded(t *testing.T) {
 	if err := v.CommitCompact(); err == nil {
 		t.Fatal("second commit succeeded without .cpd/.cpx")
 	}
-	if _, _, _, _, _, _, ok := v.collectStatus(); !ok {
+	if _, ok := v.collectStatus(); !ok {
 		t.Fatal("volume dropped out of the heartbeat after the refused commit")
 	}
 	if _, err := os.Stat(v.FileName(".cpc")); !os.IsNotExist(err) {
@@ -371,7 +373,7 @@ func TestCommitCompactMakeupDiffFailureKeepsVolumeLoaded(t *testing.T) {
 	if err := v.CommitCompact(); err == nil {
 		t.Fatal("commit succeeded with a mismatched compaction revision")
 	}
-	if _, _, _, _, _, _, ok := v.collectStatus(); !ok {
+	if _, ok := v.collectStatus(); !ok {
 		t.Fatal("volume dropped out of the heartbeat after a failed makeupDiff")
 	}
 	for i, want := range written {
@@ -1108,5 +1110,427 @@ func TestCompactByIndexChecksTtlVolume(t *testing.T) {
 		if _, err := v.readNeedle(&needle.Needle{Id: types.Uint64ToNeedleId(uint64(i))}, nil, nil); err != nil {
 			t.Fatalf("read needle %d after compaction: %v", i, err)
 		}
+	}
+}
+
+// A read-only volume reloads into a sorted map after its compaction, so the
+// compacted map goes unused: it must not stay in memory, and its .cpldb must
+// not seed the leveldb map of a later compaction with needles deleted since.
+func TestCommitCompactReadOnlyDropsTmpNeedleMap(t *testing.T) {
+	for _, kind := range []NeedleMapKind{NeedleMapInMemory, NeedleMapLevelDb} {
+		t.Run(fmt.Sprint(kind), func(t *testing.T) {
+			dir := t.TempDir()
+			store := newSingleDirStore(t, dir)
+			defer store.Close()
+			const vid = needle.VolumeId(5)
+			v, err := NewVolume(dir, dir, "", vid, kind, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			store.Locations[0].SetVolume(vid, v)
+			var needles []*needle.Needle
+			for i := uint64(1); i <= 6; i++ {
+				n := newRandomNeedle(i)
+				if _, err := store.WriteVolumeNeedle(vid, n, true, false); err != nil {
+					t.Fatalf("write needle %d: %v", i, err)
+				}
+				needles = append(needles, n)
+			}
+			compact := func() {
+				t.Helper()
+				if err := store.CompactVolume(vid, 0, 0, nil); err != nil {
+					t.Fatalf("compact: %v", err)
+				}
+				if _, _, err := store.CommitCompactVolume(vid); err != nil {
+					t.Fatalf("commit: %v", err)
+				}
+			}
+			deleteNeedle := func(n *needle.Needle) {
+				t.Helper()
+				if _, err := store.DeleteVolumeNeedle(vid, n, false); err != nil {
+					t.Fatalf("delete needle %d: %v", n.Id, err)
+				}
+			}
+
+			if err := store.MarkVolumeReadonly(vid, true, false); err != nil {
+				t.Fatalf("mark readonly: %v", err)
+			}
+			deleteNeedle(needles[0])
+			compact()
+			if v.tmpNm != nil {
+				t.Fatalf("the compacted map of a read-only volume is still held: %T", v.tmpNm)
+			}
+			if _, err := os.Stat(v.FileName(".cpldb")); !os.IsNotExist(err) {
+				t.Fatalf(".cpldb left after a read-only commit: %v", err)
+			}
+
+			deleteNeedle(needles[1])
+			if err := store.MarkVolumeWritable(vid, false); err != nil {
+				t.Fatalf("mark writable: %v", err)
+			}
+			deleteNeedle(needles[2])
+			compact()
+			for i, n := range needles {
+				_, err := store.ReadVolumeNeedle(vid, newEmptyNeedle(uint64(n.Id)), nil, nil)
+				if i < 3 && !errors.Is(err, ErrorNotFound) {
+					t.Fatalf("deleted needle %d: got %v, want not found", n.Id, err)
+				}
+				if i >= 3 && err != nil {
+					t.Fatalf("read needle %d: %v", n.Id, err)
+				}
+			}
+		})
+	}
+}
+
+// A vacuum erases deleted needles and their delete markers. What it records is
+// the largest id among everything the index held, the erased ones included:
+// volume.check.disk takes a needle with a larger id that the volume lacks for
+// one never written to it.
+func TestVacuumRecordsLargestNeedleIdItCouldHaveErased(t *testing.T) {
+	for _, kind := range []NeedleMapKind{NeedleMapInMemory, NeedleMapLevelDb} {
+		t.Run(fmt.Sprint(kind), func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, kind, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			write := func(ids ...uint64) {
+				t.Helper()
+				for _, id := range ids {
+					if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+						t.Fatalf("write %d: %v", id, err)
+					}
+				}
+			}
+			remove := func(ids ...uint64) {
+				t.Helper()
+				for _, id := range ids {
+					if _, err := v.deleteNeedle2(newEmptyNeedle(id), false); err != nil {
+						t.Fatalf("delete %d: %v", id, err)
+					}
+				}
+			}
+			vacuum := func() {
+				t.Helper()
+				if err := v.CompactByIndex(nil); err != nil {
+					t.Fatalf("compact: %v", err)
+				}
+				if err := v.CommitCompact(); err != nil {
+					t.Fatalf("commit compact: %v", err)
+				}
+			}
+			recorded := func(want uint64, when string) {
+				t.Helper()
+				revision := uint32(v.SuperBlock.CompactionRevision)
+				if got := v.volumeInfo.VacuumedMaxFileKey; got != want {
+					t.Fatalf("%s: recorded id %d, want %d", when, got, want)
+				}
+				if got := v.volumeInfo.VacuumedCompactionRevision; got != revision {
+					t.Fatalf("%s: recorded for revision %d, the volume is at %d", when, got, revision)
+				}
+				onDisk, _, _, err := volume_info.MaybeLoadVolumeInfo(v.FileName(".vif"))
+				if err != nil {
+					t.Fatalf("%s: read .vif: %v", when, err)
+				}
+				if onDisk.VacuumedMaxFileKey != want || onDisk.VacuumedCompactionRevision != revision {
+					t.Fatalf("%s: the .vif records id %d at revision %d, want %d at %d", when, onDisk.VacuumedMaxFileKey, onDisk.VacuumedCompactionRevision, want, revision)
+				}
+			}
+
+			recorded(0, "before any vacuum")
+
+			// the three largest ids are deleted: the vacuum erases every trace
+			// of them, and the largest id left in the index is 7
+			write(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+			remove(8, 9, 10)
+			vacuum()
+			for id := uint64(8); id <= 10; id++ {
+				if nv, found := v.nm.Get(types.Uint64ToNeedleId(id)); found {
+					t.Fatalf("id %d still has an index entry after the vacuum: %+v", id, nv)
+				}
+			}
+			recorded(10, "after the first vacuum")
+
+			write(11, 12)
+			remove(12)
+			vacuum()
+			recorded(12, "after the second vacuum")
+
+			// a vacuum that finds only smaller ids keeps the record
+			remove(11)
+			vacuum()
+			recorded(12, "after a vacuum of smaller ids")
+
+			v.Close()
+			v, err = NewVolume(dir, dir, "", 1, kind, nil, nil, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("reload: %v", err)
+			}
+			defer v.Close()
+			recorded(12, "after a reload")
+		})
+	}
+}
+
+// A vacuum by a volume server that does not keep the record (an older one, or
+// one that lacks it) may erase larger ids than the record names, and leaves the
+// .vif as it was. The record names the revision it was written for, so it is
+// no longer trusted, and no later vacuum takes it up again.
+func TestVacuumOfVolumeWithUnrecordedVacuumsRecordsNothing(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer func() { v.Close() }()
+	vacuum := func() {
+		t.Helper()
+		if err := v.CompactByIndex(nil); err != nil {
+			t.Fatalf("compact: %v", err)
+		}
+		if err := v.CommitCompact(); err != nil {
+			t.Fatalf("commit compact: %v", err)
+		}
+	}
+	for id := uint64(1); id <= 9; id++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+			t.Fatalf("write %d: %v", id, err)
+		}
+	}
+	vacuum()
+	if v.volumeInfo.VacuumedMaxFileKey != 9 || v.volumeInfo.VacuumedCompactionRevision != 1 {
+		t.Fatalf("first vacuum recorded id %d at revision %d, want 9 at 1", v.volumeInfo.VacuumedMaxFileKey, v.volumeInfo.VacuumedCompactionRevision)
+	}
+	staleVif, err := os.ReadFile(v.FileName(".vif"))
+	if err != nil {
+		t.Fatalf("read .vif: %v", err)
+	}
+
+	// id 10 is written and deleted, and a vacuum that keeps no record erases it
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(10), true, false, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := v.deleteNeedle2(newEmptyNeedle(10), false); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	vacuum()
+	if err := os.WriteFile(v.FileName(".vif"), staleVif, 0644); err != nil {
+		t.Fatalf("restore .vif: %v", err)
+	}
+	v.Close()
+	if v, err = NewVolume(dir, dir, "", 1, NeedleMapInMemory, nil, nil, 0, needle.GetCurrentVersion(), 0, 0); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if got := v.SuperBlock.CompactionRevision; got != 2 {
+		t.Fatalf("revision %d after two vacuums", got)
+	}
+	if _, ok := v.vacuumedMaxFileKey(); ok {
+		t.Fatalf("the record of revision 1 is trusted at revision 2: id 10 could come back")
+	}
+
+	if _, err := v.deleteNeedle2(newEmptyNeedle(8), false); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	vacuum()
+	if got := v.volumeInfo.VacuumedCompactionRevision; got == uint32(v.SuperBlock.CompactionRevision) {
+		t.Fatalf("a vacuum took up a record broken by an unrecorded vacuum: revision %d", got)
+	}
+}
+
+// The volume server reports the largest needle id it holds to the master, which
+// keeps its id sequence above it. A vacuum must not make a volume forget the
+// ids it still holds, whatever its index is kept in.
+func TestVacuumKeepsLargestNeedleId(t *testing.T) {
+	for _, kind := range []NeedleMapKind{NeedleMapInMemory, NeedleMapLevelDb} {
+		// 0 writes nothing while the vacuum copies; 9 is replayed by the commit
+		for _, duringCopy := range []uint64{0, 9} {
+			t.Run(fmt.Sprintf("kind%d/write%d", kind, duringCopy), func(t *testing.T) {
+				dir := t.TempDir()
+				v, err := NewVolume(dir, dir, "", 1, kind, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+				if err != nil {
+					t.Fatalf("volume creation: %v", err)
+				}
+				defer v.Close()
+				for id := uint64(1); id <= 7; id++ {
+					if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+						t.Fatalf("write %d: %v", id, err)
+					}
+				}
+				if _, err := v.deleteNeedle2(newEmptyNeedle(2), false); err != nil {
+					t.Fatalf("delete: %v", err)
+				}
+				if err := v.CompactByIndex(nil); err != nil {
+					t.Fatalf("compact: %v", err)
+				}
+				if duringCopy != 0 {
+					if _, _, _, err := v.writeNeedle2(newRandomNeedle(duringCopy), true, false, false); err != nil {
+						t.Fatalf("write %d: %v", duringCopy, err)
+					}
+				}
+				if err := v.CommitCompact(); err != nil {
+					t.Fatalf("commit compact: %v", err)
+				}
+				if got, want := v.MaxFileKey(), types.NeedleId(max(7, duringCopy)); got != want {
+					t.Fatalf("largest needle id after the vacuum: %d, want %d", got, want)
+				}
+			})
+		}
+	}
+}
+
+// The heartbeat reads every volume of the server in turn, so one that waits
+// out a long commit stalls the whole heartbeat until the master drops the
+// server.
+func TestCommitCompactDoesNotBlockStatus(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	v.location = &DiskLocation{}
+	for i := uint64(1); i <= 3; i++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(i), true, false, false); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if _, err := v.deleteNeedle2(newEmptyNeedle(1), false); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	footprint := v.diskFootprint()
+
+	// A reader the commit has to wait out keeps its exclusive lock pending,
+	// which queues every later RLock behind it.
+	v.dataFileAccessLock.RLock()
+	committed := make(chan error, 1)
+	go func() { committed <- v.CommitCompact() }()
+	for v.dataFileAccessLock.TryRLock() {
+		v.dataFileAccessLock.RUnlock()
+		time.Sleep(time.Millisecond)
+	}
+
+	type status struct {
+		message   *master_pb.VolumeInformationMessage
+		footprint uint64
+	}
+	reported := make(chan status, 1)
+	go func() {
+		// MaybeAdjustVolumeMax reads the footprint just before each heartbeat.
+		f := v.diskFootprint()
+		_, m := v.ToVolumeInformationMessage(nil)
+		reported <- status{m, f}
+	}()
+	var during status
+	select {
+	case during = <-reported:
+	case <-time.After(5 * time.Second):
+		v.dataFileAccessLock.RUnlock()
+		<-committed
+		t.Fatal("status read waited for the commit")
+	}
+	v.dataFileAccessLock.RUnlock()
+	if err := <-committed; err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if m := during.message; m == nil || m.FileCount != 3 || m.DeleteCount != 1 || m.CompactRevision != 0 {
+		t.Fatalf("status during the commit = %+v, want the volume as the commit started", m)
+	}
+	if during.footprint != footprint {
+		t.Fatalf("footprint during the commit = %d, want %d", during.footprint, footprint)
+	}
+	_, m := v.ToVolumeInformationMessage(nil)
+	if m == nil || m.FileCount != 2 || m.DeleteCount != 0 || m.CompactRevision != 1 {
+		t.Fatalf("status after the commit = %+v, want the compacted volume", m)
+	}
+}
+
+// The heartbeat deletes an expired TTL volume under the location's volumes
+// lock, so a delete that waits out a commit stalls the heartbeat with it.
+func TestDeleteVolumeDoesNotWaitForCommit(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	loc := &DiskLocation{volumes: map[needle.VolumeId]*Volume{v.Id: v}}
+	v.location = loc
+	for i := uint64(1); i <= 2; i++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(i), true, false, false); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if _, err := v.deleteNeedle2(newEmptyNeedle(1), false); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	v.dataFileAccessLock.RLock()
+	committed := make(chan error, 1)
+	go func() { committed <- v.CommitCompact() }()
+	for v.dataFileAccessLock.TryRLock() {
+		v.dataFileAccessLock.RUnlock()
+		time.Sleep(time.Millisecond)
+	}
+
+	deleted := make(chan error, 1)
+	go func() {
+		_, err := loc.deleteVolumeById(v.Id, false, false, false)
+		deleted <- err
+	}()
+	var deleteErr error
+	select {
+	case deleteErr = <-deleted:
+	case <-time.After(5 * time.Second):
+		v.dataFileAccessLock.RUnlock()
+		<-committed
+		t.Fatal("delete waited for the commit")
+	}
+	v.dataFileAccessLock.RUnlock()
+	if err := <-committed; err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if deleteErr == nil {
+		t.Fatal("deleted a volume mid-commit")
+	}
+	if _, ok := loc.volumes[v.Id]; !ok {
+		t.Fatal("the refused delete dropped the volume")
+	}
+}
+
+// The status a commit pins keeps the volume reported while the commit runs,
+// so the missing-.dat check must not drop it in the gap of a Windows swap.
+func TestCompactingVolumeIsNotTakenForPhantom(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	v.location = &DiskLocation{}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	dat := v.FileName(".dat")
+	if err := os.Rename(dat, dat+".swapping"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	defer os.Rename(dat+".swapping", dat)
+
+	v.isCompactionInProgress.Store(true)
+	_, during := v.ToVolumeInformationMessage(nil)
+	v.isCompactionInProgress.Store(false)
+	if during == nil {
+		t.Fatal("a compacting volume was dropped from the report")
+	}
+	if _, m := v.ToVolumeInformationMessage(nil); m != nil {
+		t.Fatal("a volume whose .dat is missing was reported")
 	}
 }
