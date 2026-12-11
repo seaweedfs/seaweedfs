@@ -5,8 +5,11 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -492,6 +495,78 @@ func TestRenameReplayMovesAForgottenSource(t *testing.T) {
 	}
 }
 
+// A source the table had forgotten leaves the replay no live name to move. A
+// name it maps at the old name now was looked up during the rename: here a
+// directory a peer created there in the same second, so with the source's
+// stored number. It stays.
+func TestRenameReplayLeavesANameLookedUpDuringTheRename(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, lostRenameFile("tmp", lostRenameInode))
+	wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
+	wfs.inodeToPath.Forget(lostRenameInode, 1, nil, nil)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	dir := &filer_pb.Entry{Name: "tmp", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{
+		FileMode: uint32(os.ModeDir | 0o755), Mtime: 100, Crtime: 100, Inode: lostRenameInode,
+	}}
+	var once sync.Once
+	fake.afterLookup = func(r *filer_pb.LookupDirectoryEntryRequest) {
+		if r.Name != "tmp" {
+			return
+		}
+		once.Do(func() {
+			store.mu.Lock()
+			store.entries["/tmp"] = proto.Clone(dir).(*filer_pb.Entry)
+			store.mu.Unlock()
+			if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+				Directory:         "/",
+				TsNs:              5500,
+				EventNotification: &filer_pb.EventNotification{NewEntry: dir, NewParentPath: "/"},
+			}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Errorf("apply the peer's mkdir: %v", err)
+			}
+			wfs.inodeToPath.Lookup("/tmp", dir.Attributes.Crtime, true, false, dir.Attributes.Inode, true)
+		})
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if got, ok := wfs.inodeToPath.GetInode("/tmp"); !ok || got != lostRenameInode {
+		t.Fatalf("/tmp maps %d (%v), want the directory looked up there", got, ok)
+	}
+	if got, ok := wfs.inodeToPath.GetInode("/final"); ok && got == lostRenameInode {
+		t.Fatal("the replay moved the directory's name to /final")
+	}
+}
+
+// A forgotten source the table numbered apart from its stored inode keeps its
+// retained path: the replay cannot tell it from an earlier file at the old
+// name, whose handles must not reach the moved one.
+func TestRenameReplayLeavesAForgottenPathNumberedApart(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, lostRenameFile("saved", lostRenameInode), lostRenameFile("tmp", lostRenameInode))
+	local, ok := wfs.inodeToPath.GetInode("/tmp")
+	if !ok || local == lostRenameInode {
+		t.Fatalf("/tmp maps %d (%v): the test needs a number apart from the stored %d", local, ok, lostRenameInode)
+	}
+	wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
+	wfs.inodeToPath.Forget(local, 1, nil, nil)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if path, ok := wfs.inodeToPath.GetForgottenPath(local); !ok || path != "/tmp" {
+		t.Fatalf("forgotten path = %q (%v), want /tmp", path, ok)
+	}
+}
+
 // renameOutcome asks again by itself and within its bound: a filer that
 // refuses connections must not add RetryOnError's sleeps of a second and
 // more to a rename that is already late.
@@ -688,6 +763,13 @@ func TestSameRenamedFile(t *testing.T) {
 	}{
 		{"same file", file(nil), file(nil), true},
 		{"content changed since, same inode", file(nil), file(func(e *filer_pb.Entry) { e.Content = []byte("rewritten") }), true},
+		// The same path in the same second: inode and creation time match.
+		{"written at another time", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.Mtime++ }), false},
+		{"written at another time within the second", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.MtimeNs = 1 }), false},
+		{"another size", file(nil), file(func(e *filer_pb.Entry) {
+			e.Content = []byte("other")
+			e.Attributes.FileSize = 5
+		}), false},
 		{"other inode", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.Inode++ }), false},
 		{"other creation time", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.Crtime++ }), false},
 		{"inode on one side only", inodeless(nil), file(nil), false},
@@ -722,4 +804,188 @@ func TestRenameAnswerLost(t *testing.T) {
 			t.Errorf("%s: renameAnswerLost = %v, want %v", tc.name, got, tc.want)
 		}
 	}
+}
+
+// wireLostRenameView gives wfs a local view that hands its entry invalidations
+// to the mount's handles, as a running mount's does and the test default's
+// does not, and reports each directory update it applies to onUpdate. The
+// entries go into it as newLostRenameWFS put them into the one it replaces.
+func wireLostRenameView(t *testing.T, wfs *WFS, onUpdate func(util.FullPath), entries ...*filer_pb.Entry) {
+	t.Helper()
+	mapper, err := meta_cache.NewUidGidMapper("", "")
+	if err != nil {
+		t.Fatalf("uid/gid mapper: %v", err)
+	}
+	wfs.metaCache.Shutdown()
+	// newCreateTestWFS shuts down whichever view wfs has at the end.
+	wfs.metaCache = meta_cache.NewMetaCache(filepath.Join(t.TempDir(), "wired"), mapper, util.FullPath("/"), false,
+		func(path util.FullPath) { wfs.inodeToPath.MarkChildrenCached(path) },
+		func(path util.FullPath) bool { return wfs.inodeToPath.IsChildrenCached(path) },
+		wfs.onEntryInvalidation, onUpdate)
+	for _, entry := range entries {
+		if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", entry), 0); err != nil {
+			t.Fatalf("seed %s: %v", entry.Name, err)
+		}
+	}
+}
+
+// The replay moves the file and its handle before the old name goes, as the
+// filer's own events come. A removal applied while a listing of the old
+// directory is being built is replayed with entry invalidations when the
+// listing completes; one that found the handle still at the old name would
+// mark it deleted, and the handle's later writes would never be published.
+func TestRenameReplayMovesTheHandleBeforeTheOldNameGoes(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	source := lostRenameFile("tmp", lostRenameInode)
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	var mu sync.Mutex
+	var mappedAtUpdate []bool
+	wireLostRenameView(t, wfs, func(dir util.FullPath) {
+		if dir != "/" {
+			return
+		}
+		_, mapped := wfs.inodeToPath.GetInode("/tmp")
+		mu.Lock()
+		mappedAtUpdate = append(mappedAtUpdate, mapped)
+		mu.Unlock()
+	}, source)
+	inode, _ := wfs.inodeToPath.GetInode("/tmp")
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, proto.Clone(source).(*filer_pb.Entry), 0, 0)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	mu.Lock()
+	mappedAtUpdate = nil
+	mu.Unlock()
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	mu.Lock()
+	updates := append([]bool(nil), mappedAtUpdate...)
+	mu.Unlock()
+	// The last update of the directory is the old name's removal.
+	if len(updates) == 0 || updates[len(updates)-1] {
+		t.Fatalf("/tmp still had its inode when its removal was applied (mapped at each update: %v)", updates)
+	}
+	wfs.metaCache.WaitForEntryInvalidations()
+	if fh.isDeleted {
+		t.Fatal("the moved handle is marked deleted")
+	}
+	checkMovedLocally(t, wfs, "tmp", "final", inode)
+}
+
+// Another client puts its own file at the new name while the mount reads the
+// rename's outcome. The event reaches the mount while no inode here has the
+// name, so no handle; the replay then moves the source's handle there. The
+// handle takes the name's newer entry from the replay as from the event: its
+// inode gives the name up to the other file, so a lookup reaches that one,
+// and the handle, whose file has no name left, is marked as a replaced
+// rename target's is.
+func TestRenameReplayGivesANameTakenSinceToTheOtherFile(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.CommitTsNs = 5000
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wireLostRenameView(t, wfs, nil, source)
+	inode, _ := wfs.inodeToPath.GetInode("/tmp")
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, proto.Clone(source).(*filer_pb.Entry), 0, 0)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	other := lostRenameFile("final", lostRenameInode+5)
+	other.Content = []byte("another client's")
+	other.Attributes.FileSize = uint64(len(other.Content))
+	other.CommitTsNs = 6000
+	var once sync.Once
+	fake.afterLookup = func(r *filer_pb.LookupDirectoryEntryRequest) {
+		if r.Name != "final" {
+			return
+		}
+		once.Do(func() {
+			if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+				Directory: "/",
+				TsNs:      other.CommitTsNs,
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      &filer_pb.Entry{Name: "final"},
+					NewEntry:      other,
+					NewParentPath: "/",
+				},
+			}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Errorf("apply the other client's create: %v", err)
+			}
+			wfs.metaCache.WaitForEntryInvalidations()
+		})
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK: the move landed", code)
+	}
+	wfs.metaCache.WaitForEntryInvalidations()
+	if got, ok := wfs.inodeToPath.GetInode("/final"); ok && got == inode {
+		t.Fatalf("/final maps the moved file's inode %d, whose handle answers for it with the moved file", inode)
+	}
+	if !fh.isDeleted {
+		t.Fatal("the moved file's handle is not marked: its flush would publish over the other file")
+	}
+	if _, ok := wfs.inodeToPath.GetInode("/tmp"); ok {
+		t.Fatal("/tmp still maps an inode after the rename")
+	}
+	if local, _, err := wfs.metaCache.FindEntry(context.Background(), "/final"); err != nil || local == nil || local.Inode != lostRenameInode+5 {
+		t.Fatalf("local /final = %v (%v), want the other client's file", local, err)
+	}
+}
+
+// The lost attempt never reached the store. Meanwhile another client deleted
+// the old name, created a file there in the same second, which gets the same
+// inode and creation time, and renamed that one to the new name. The retry
+// finds no source and the destination holds a file that looks like it, but
+// was written at its own time: the rename keeps its failure.
+func TestRenameReplayDoesNotTakeAFileRecreatedInTheSameSecond(t *testing.T) {
+	store := newLostRenameStore()
+	stalled := &lostRenameFiler{renameRaceFiler: store}
+	stalled.lose.Store(1)
+	healthy := &lostRenameFiler{renameRaceFiler: store}
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.Attributes.MtimeNs = 1000
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{stalled, healthy}, source)
+	stalled.onLost = func() {
+		recreated := lostRenameFile("final", lostRenameInode)
+		recreated.Attributes.MtimeNs = 2000
+		store.mu.Lock()
+		delete(store.entries, "/tmp")
+		store.entries["/final"] = recreated
+		store.mu.Unlock()
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.Status(syscall.ENOENT) {
+		t.Fatalf("rename = %v, want ENOENT: the file at the new name is another's", code)
+	}
+	if got, ok := wfs.inodeToPath.GetInode("/final"); ok && got == lostRenameInode {
+		t.Fatal("the source's inode was moved to the other client's file")
+	}
+}
+
+// A file written since it was read: the rename publishes it before it sends
+// the rename, so what the filer moves is the published entry, not the one the
+// rename read first. The replay knows the moved file by the published one.
+func TestRenameWhoseAnswerWasLostSucceedsForAFileItPublishedFirst(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake})
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	out := createDeferredFile(t, wfs, 1, "tmp")
+	markWritten(wfs, out, 9)
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK: the first attempt moved the file", code)
+	}
+	if moved := store.stored("/final"); moved == nil || moved.Attributes.FileSize != 9 {
+		t.Fatalf("store /final = %v, want the published file", moved)
+	}
+	checkMovedLocally(t, wfs, "tmp", "final", out.NodeId)
 }
