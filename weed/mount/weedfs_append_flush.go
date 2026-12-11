@@ -279,10 +279,13 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	if lookupErr != nil {
 		// The handle's chunks past its base are not known to be the file's:
 		// they leave its entry, and every flush reads the stored entry first
-		// until one is adopted. Attribute changes stay pending for the
-		// settle, which publishes them over the entry it adopts.
+		// until one is adopted. The handle stays dirty so that the next flush,
+		// with or without writes since, gets there; attribute changes stay
+		// pending for that settle, which publishes them over the entry it
+		// adopts.
 		backToBase(fh, base)
 		fh.appendUnsettled = true
+		fh.dirtyMetadata = true
 		keepPendingAttrs(fh, pending)
 		if err == nil {
 			err = lookupErr

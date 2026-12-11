@@ -207,9 +207,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		}
 	}
 
-	// An append of unknown outcome is settled by the next flush, with or
-	// without changes since.
-	if !fh.dirtyMetadata && !fh.appendUnsettled {
+	if !fh.dirtyMetadata {
 		return fuse.OK
 	}
 
@@ -310,7 +308,7 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	// flush queued behind another one finds its changes already published.
 	// Sending the entry again would rewrite the stored copy for nothing, and
 	// a rename moving the file at that moment fails on that write.
-	if !fh.dirtyMetadata && !fh.appendUnsettled {
+	if !fh.dirtyMetadata {
 		return nil
 	}
 	if fh.linkRefresh != nil {

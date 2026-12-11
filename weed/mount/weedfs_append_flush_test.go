@@ -611,6 +611,40 @@ func TestAppendOpenUnderDlmTakesNoHandleLock(t *testing.T) {
 	}
 }
 
+type grantingLockFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+}
+
+func (grantingLockFiler) DistributedLock(ctx context.Context, req *filer_pb.LockRequest) (*filer_pb.LockResponse, error) {
+	return &filer_pb.LockResponse{RenewToken: "token", LockOwner: req.Owner}, nil
+}
+
+// Against a filer that does not check the append conditions the flush of an
+// O_APPEND handle is the ordinary one, so under -dlm the open still takes the
+// handle lock that orders it after the other mounts' writers.
+func TestAppendOpenUnderDlmWithoutConditionsTakesHandleLock(t *testing.T) {
+	wfs, _, fake := newAppendFlush(t, true)
+	wfs.option.DefaultPermissions = true
+	fake.capabilities = nil
+	filers := wfs.option.FilerAddresses
+	startFakeFiler(t, wfs, grantingLockFiler{})
+	wfs.lockClient = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0])
+	wfs.option.FilerAddresses = filers
+
+	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), false, false, 0, false)
+	fake.mu.Lock()
+	fake.stored.Name = "other"
+	fake.mu.Unlock()
+	fh, _, st := wfs.AcquireHandle(context.Background(), inode, syscall.O_WRONLY|syscall.O_APPEND, 0, 0)
+	if st != fuse.OK {
+		t.Fatalf("open = %v, want OK", st)
+	}
+	defer wfs.ReleaseHandle(fh.fh)
+	if fh.dlmLock == nil {
+		t.Fatal("O_APPEND open against a filer without the append conditions took no handle lock")
+	}
+}
+
 // The reply is lost and the read after it fails too: the handle does not know
 // whether its record is in the file. A write after that and a flush, with the
 // merge option on, store nothing: the merging flush would place the given-up
@@ -672,6 +706,35 @@ func TestUnsettledAppendFailsWhileEntryUnreadable(t *testing.T) {
 	}
 	if got := fake.creates.Load() + fake.appends.Load(); got != 1 {
 		t.Fatalf("filer writes = %d, want only the first append", got)
+	}
+}
+
+// Once the stored entry can be read again, the next flush settles the handle
+// with nothing written since: until then the handle shows the base and blocks
+// a handover, whose flush must not skip it.
+func TestUnsettledAppendSettlesOnFlushWithoutWrites(t *testing.T) {
+	shortFilerRetry(t)
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.dropAppendReply = true
+	fake.failLookups.Store(true)
+
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO", got)
+	}
+	fake.dropAppendReply = false
+	fake.failLookups.Store(false)
+	if !wfs.hasUnflushedState(fh) {
+		t.Fatal("the unsettled handle has nothing to flush: a handover flush skips it")
+	}
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("flush after the filer came back = %v, want OK", got)
+	}
+	if fh.appendUnsettled {
+		t.Fatal("the flush did not settle the handle")
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1", got)
 	}
 }
 

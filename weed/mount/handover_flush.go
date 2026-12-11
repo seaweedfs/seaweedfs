@@ -139,7 +139,7 @@ func (wfs *WFS) flushForHandover(ctx context.Context) error {
 func (wfs *WFS) hasUnflushedState(fh *FileHandle) bool {
 	lock := wfs.fhLockTable.AcquireLock("FlushForHandover", fh.fh, util.SharedLock)
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
-	return fh.dirtyMetadata || fh.dirtyContent || fh.appendUnsettled || fh.dirtyPages.HasPendingUploads()
+	return fh.dirtyMetadata || fh.dirtyContent || fh.dirtyPages.HasPendingUploads()
 }
 
 // isOpen reports whether fh is still the handle of its inode with an open left.

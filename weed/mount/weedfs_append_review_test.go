@@ -156,27 +156,6 @@ func TestDeferredChownNotesMode(t *testing.T) {
 	}
 }
 
-// After an append of unknown outcome and a failed read, a flush with nothing
-// new to write still reads and adopts the stored entry: the handle does not
-// stay unsettled until its next write.
-func TestUnsettledCleanHandleSettlesOnFlush(t *testing.T) {
-	shortFilerRetry(t)
-	wfs, fh, fake := newAppendFlush(t, true)
-	fake.dropAppendReply = true
-	fake.failLookups.Store(true)
-	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
-		t.Fatalf("close = %v, want EIO", got)
-	}
-	fake.dropAppendReply = false
-	fake.failLookups.Store(false)
-	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
-		t.Fatalf("flush = %v, want OK", got)
-	}
-	if fh.appendUnsettled {
-		t.Fatal("the flush left the handle unsettled")
-	}
-}
-
 // An unsettled handle has work for a handover: it is not idle.
 func TestUnsettledHandleHasUnflushedState(t *testing.T) {
 	shortFilerRetry(t)
