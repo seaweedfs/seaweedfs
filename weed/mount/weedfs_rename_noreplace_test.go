@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -144,19 +145,44 @@ func TestUncheckedNoReplaceRenameKeepsParentCounts(t *testing.T) {
 	}
 }
 
-// A RENAME_NOREPLACE the filer refuses moved nothing: an open handle of the
-// source is not left marked renamed, which would make its later deferred
-// flush skip publishing what it wrote.
-func TestRefusedNoReplaceRenameLeavesSourceHandleUnmarked(t *testing.T) {
-	wfs, _, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+// With the writeback cache, a change made through a handle is published by
+// the deferred flush after close. A RENAME_NOREPLACE the filer refused
+// before the change moved nothing, so that flush still publishes the change
+// under the name: read back through the filer.
+func TestRefusedNoReplaceRenameKeepsWritebackFlush(t *testing.T) {
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+	wfs.option.WritebackCache = true
 	inode := wfs.inodeToPath.Lookup("/checkpoints/a", time.Now().Unix(), false, false, 11, true)
-	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: "a",
-		Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 123, Gid: 456, Inode: 11}}, 0, 0, false)
-	t.Cleanup(func() { wfs.ReleaseHandle(fh.fh) })
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, fake.stored("/checkpoints/a"), 0, 0, false)
+	fh.RememberPath("/checkpoints/a")
+	fh.writebackContentError = new(atomic.Bool)
 	if got := renameWithFlags(wfs, dir, "a", "b", RenameNoReplace); got != fuse.Status(syscall.EEXIST) {
 		t.Fatalf("RENAME_NOREPLACE onto b = %v, want EEXIST", got)
 	}
-	if fh.isRenamed {
-		t.Fatal("the source handle is marked renamed after a refused rename: its next deferred flush would not publish")
+	// Changed after the refusal: the rename's own flush did not carry it.
+	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 })
+	fh.dirtyMetadata = true
+	wfs.completeAsyncFlush(fh)
+	if a := fake.stored("/checkpoints/a"); a.GetAttributes().GetFileMode() != 0o600 {
+		t.Fatalf("a at the filer after the deferred flush = %v, want mode 0600: the flush after the refused rename published nothing", a.GetAttributes())
+	}
+	if b := fake.stored("/checkpoints/b"); b.GetAttributes().GetInode() != 22 {
+		t.Fatalf("b = %v, want it as it was", b)
+	}
+}
+
+// Only a refusal the filer confirms puts the mark back: a reply without the
+// checked field says the rename may have run, so the handle stays marked.
+func TestUncheckedNoReplaceRenameKeepsSourceMark(t *testing.T) {
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+	fake.uncheckedReply = true
+	inode := wfs.inodeToPath.Lookup("/checkpoints/a", time.Now().Unix(), false, false, 11, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, fake.stored("/checkpoints/a"), 0, 0, false)
+	fh.RememberPath("/checkpoints/a")
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.EIO {
+		t.Fatalf("RENAME_NOREPLACE with an unchecked reply = %v, want EIO", got)
+	}
+	if !fh.isRenamed {
+		t.Fatal("the source handle lost its mark after a rename that ran")
 	}
 }
