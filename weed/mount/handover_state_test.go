@@ -108,7 +108,7 @@ func populateForHandover(t *testing.T, wfs *WFS) handoverFixture {
 	_, openB, _, _ := wfs.fhMap.AcquireFileHandle(wfs, fx.file, nil, 0, 0, true)
 	fx.openA, fx.openB = openA, openB
 	fhA.contentType = "text/x-test"
-	fhA.isRenamed = true
+	fhA.isRenamed.Store(true)
 	fhA.nameTaken = true
 	fhA.linkRefresh = []byte("link-id")
 	fhA.deleteEpoch = 3
@@ -237,7 +237,7 @@ func requireSameFileHandles(t *testing.T, src, dst *WFS) {
 			t.Fatalf("inode %d: entry version differs", inode)
 		}
 		if got.savedDir != want.savedDir || got.savedName != want.savedName || got.contentType != want.contentType ||
-			got.isDeleted != want.isDeleted || got.deleteEpoch != want.deleteEpoch || got.isRenamed != want.isRenamed ||
+			got.isDeleted != want.isDeleted || got.deleteEpoch != want.deleteEpoch || got.isRenamed.Load() != want.isRenamed.Load() ||
 			got.nameTaken != want.nameTaken || !bytes.Equal(got.linkRefresh, want.linkRefresh) ||
 			got.dirtyMetadata != want.dirtyMetadata || got.dirtyContent != want.dirtyContent ||
 			got.pendingAppend != want.pendingAppend || got.pendingAppendOffset != want.pendingAppendOffset ||

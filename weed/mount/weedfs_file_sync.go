@@ -304,6 +304,12 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 		glog.V(3).Infof("flushMetadataToFiler %s fh %d: file was unlinked, skipping", fileFullPath, fh.fh)
 		return nil
 	}
+	// Rename marks under these locks too, so a deferred flush that waited
+	// for a rename reads how it ended.
+	if publication.deferred && fh.isRenamed.Load() {
+		glog.V(3).Infof("flushMetadataToFiler %s fh %d: a rename's outcome is unknown, skipping", fileFullPath, fh.fh)
+		return nil
+	}
 	// The callers look at the flag before they wait for these locks, so a
 	// flush queued behind another one finds its changes already published.
 	// Sending the entry again would rewrite the stored copy for nothing, and
