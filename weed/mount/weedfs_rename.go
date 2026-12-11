@@ -43,8 +43,9 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 }
 
 // doRenameAt tries the streaming mux first, falling back to unary on transport errors.
-// A retry refused after the stream attempt failed keeps that failure in its
-// error: the first attempt may have moved the entry the retry finds gone.
+// A retry refused after an attempt that sent the rename and failed without a
+// refusal keeps that failure in its error: the earlier attempt may have moved
+// the entry the retry finds gone.
 func (wfs *WFS) doRenameAt(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, handle func(*filer_pb.StreamRenameEntryResponse) error) error {
 	var streamErr error
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
@@ -55,7 +56,8 @@ func (wfs *WFS) doRenameAt(ctx context.Context, request *filer_pb.StreamRenameEn
 		glog.V(1).Infof("Rename %s => %s: stream failed, falling back to unary: %v", oldPath, newPath, err)
 		streamErr = err
 	}
-	err := wfs.WithFilerClient(true, func(client filer_pb.SeaweedFilerClient) error {
+	var lostReply error
+	err := wfs.WithFilerClient(true, func(client filer_pb.SeaweedFilerClient) (err error) {
 		// The stream is dedicated to this attempt, so cancelling its context
 		// abandons just this rename. Bound the silence between events the way
 		// the mutation mux does: a filer that accepts the stream then stalls
@@ -81,6 +83,11 @@ func (wfs *WFS) doRenameAt(ctx context.Context, request *filer_pb.StreamRenameEn
 		if streamErr != nil {
 			return fmt.Errorf("dir AtomicRenameEntry %s => %s : %v", oldPath, newPath, streamErr)
 		}
+		defer func() {
+			if err != nil && renameRefusal(err, request) == fuse.EIO {
+				lostReply = err
+			}
+		}()
 		for {
 			resp, recvErr := stream.Recv()
 			if recvErr != nil {
@@ -104,6 +111,9 @@ func (wfs *WFS) doRenameAt(ctx context.Context, request *filer_pb.StreamRenameEn
 		}
 		return nil
 	})
+	if err != nil && lostReply != nil && renameRefusal(err, request) != fuse.EIO {
+		err = fmt.Errorf("%w: %v; retried: %v", ErrStreamTransport, lostReply, err)
+	}
 	if err != nil && streamErr != nil {
 		return fmt.Errorf("%w; retried: %v", streamErr, err)
 	}
