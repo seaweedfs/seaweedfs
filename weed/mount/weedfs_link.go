@@ -196,15 +196,25 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		// refuses the file a second id. The stream reduces that refusal to
 		// EIO; the unary RPC keeps it apart from an I/O failure.
 		update := func() error {
-			return wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			var refused error
+			err := wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 				var updateErr error
 				updateResp, updateErr = client.UpdateEntry(ctx, updateOldEntryRequest)
-				if grpcstatus.Code(updateErr) == codes.FailedPrecondition {
+				switch grpcstatus.Code(updateErr) {
+				case codes.FailedPrecondition:
 					// the filer's verdict: no other filer's error replaces it
 					return errors.Join(filer_pb.ErrPreconditionFailed, updateErr)
+				case codes.PermissionDenied:
+					// every filer refuses it alike; end the walk on this answer
+					refused = updateErr
+					return nil
 				}
 				return updateErr
 			})
+			if refused != nil {
+				return refused
+			}
+			return err
 		}
 		if err = update(); errors.Is(err, filer_pb.ErrPreconditionFailed) {
 			// link under the id the file has by now
@@ -286,6 +296,13 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 
 	if err != nil {
 		glog.V(0).Infof("Link %v -> %s: %v", oldEntryPath, newEntryPath, err)
+		// A filer that does not let this client link the file (a scoped
+		// token never introduces a hard-link id) is a refusal, not an I/O
+		// failure: link(2) reports EPERM, and callers such as git and uv
+		// fall back to a copy or rename.
+		if grpcstatus.Code(err) == codes.PermissionDenied {
+			return fuse.EPERM
+		}
 		return entryCreateErrorToFuseStatus(err)
 	}
 
