@@ -227,6 +227,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	}
 
+	modeBefore := entry.GetAttributes().GetFileMode()
 	if code := wfs.applySetAttr(path, input, entry); code != fuse.OK {
 		return code
 	}
@@ -245,6 +246,10 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	if fh != nil {
 		fh.pendingAttrs |= input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME)
+		if entry.GetAttributes().GetFileMode() != modeBefore {
+			// a chown that cleared the set-id bits
+			fh.pendingAttrs |= fuse.FATTR_MODE
+		}
 		fh.dirtyMetadata = true
 		if includeSize {
 			fh.dirtyContent = true

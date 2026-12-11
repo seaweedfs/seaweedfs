@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -177,5 +178,36 @@ func TestAppendWithSetxattrKeepsPeerXattrChanges(t *testing.T) {
 	}
 	if _, found := got[gone]; found {
 		t.Fatalf("stored xattrs = %v: the one the peer removed came back", got)
+	}
+}
+
+// Where a chown by a user clears the set-id bits itself, a group change made
+// through the handle goes out with the cleared mode, not over the stored one.
+func TestAppendWithChgrpKeepsSetIdCleared(t *testing.T) {
+	if !chownKillsSetId(runtime.GOOS, 1000, false) {
+		t.Skip("the kernel sends the cleared mode with the chown here")
+	}
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.mu.Lock()
+	fake.stored.Attributes.FileMode = 0102755
+	fake.mu.Unlock()
+	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0102755 })
+	base := proto.Clone(fh.baseEntry.Load()).(*filer_pb.Entry)
+	base.Attributes.FileMode = 0102755
+	fh.setAuthoritativeBase(base)
+
+	in := &fuse.SetAttrIn{}
+	in.NodeId, in.Valid, in.Gid = fh.inode, fuse.FATTR_GID, 2000
+	in.Caller.Uid = 1000
+	if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
+		t.Fatalf("fchown = %v", code)
+	}
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+	stored := fake.entry().GetAttributes()
+	if stored.GetGid() != 2000 || stored.GetFileMode()&0o6000 != 0 {
+		t.Fatalf("stored gid %d mode %o, want gid 2000 without the set-id bits", stored.GetGid(), stored.GetFileMode())
 	}
 }
