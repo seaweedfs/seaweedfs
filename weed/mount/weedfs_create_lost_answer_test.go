@@ -34,9 +34,12 @@ type lostCreateFiler struct {
 	keepChannel  bool
 	stalled      atomic.Bool
 	stallLookups bool
-	afterLost    func(s *lostCreateFiler)
-	creates      atomic.Int32
-	lookups      atomic.Int32
+	// stallFirstLookup stalls one lookup, as a filer that answers again
+	// after a pause.
+	stallFirstLookup atomic.Bool
+	afterLost        func(s *lostCreateFiler)
+	creates          atomic.Int32
+	lookups          atomic.Int32
 }
 
 func (s *lostCreateFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -63,7 +66,7 @@ func (s *lostCreateFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEnt
 
 func (s *lostCreateFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	s.lookups.Add(1)
-	if s.stallLookups {
+	if s.stallLookups || s.stallFirstLookup.CompareAndSwap(true, false) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -343,6 +346,32 @@ func TestCreateWhoseAnswerWasLostFitsItsLookupInTheFlushBudget(t *testing.T) {
 		t.Fatalf("lookups on the stalled filer %d, on the healthy one %d: the test did not run the path it models", lookupStalled.lookups.Load(), healthy.lookups.Load())
 	}
 	requirePublished(t, wfs, stalled, fh, chunks, filer.TotalSize(chunks))
+}
+
+// Each of three filer addresses stalls its first lookup and answers the next.
+// A walk over them takes no more than an attempt's share of the lookup's time,
+// so a second attempt still runs and reaches a filer that answers now.
+func TestCreateWhoseAnswerWasLostAsksEachFilerAgain(t *testing.T) {
+	store := &contentFlushConditionFiler{}
+	filers := []*lostCreateFiler{newLostCreateFiler(store), newLostCreateFiler(store), newLostCreateFiler(store)}
+	filers[0].lose.Store(1)
+	chunks := []*filer_pb.FileChunk{lostCreateChunk(1)}
+	wfs, fh := newLostCreate(t, filers[0], chunks, nil)
+	wfs.option.FilerAddresses = nil
+	for _, f := range filers {
+		f.stallFirstLookup.Store(true)
+		wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, listenFiler(t, f))
+	}
+
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+		t.Fatalf("flush = %v, want OK", code)
+	}
+	for i, f := range filers {
+		if f.stallFirstLookup.Load() {
+			t.Fatalf("filer %d stalled no lookup: the test did not run the path it models", i)
+		}
+	}
+	requirePublished(t, wfs, filers[0], fh, chunks, filer.TotalSize(chunks))
 }
 
 // A create refused at its first send never reached the filer: the entry is

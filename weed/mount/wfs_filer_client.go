@@ -102,11 +102,11 @@ var errNoAnswer = errors.New("the filer did not answer")
 // filer's answer, or the failure the filer gave; a transport error, or an
 // attempt that outlasts the call bound, is no answer, and askAfresh asks again
 // on a new connection, so the whole takes at most askAgainAttempts call
-// bounds. Under a deadline of the caller's (a flush's commit budget) each
-// attempt takes at most its share of the time left, so that a filer that does
-// not answer cannot use up the time the next connection needs. The walk over
-// the filer addresses runs ask once per filer and the
-// last one to run speaks for the attempt, so ask resets whatever it sets.
+// bounds. Each attempt takes at most its share of the time left, split over
+// the filer addresses its walk asks, so that filers that do not answer cannot
+// use up the time the next connection needs. The walk runs ask once per filer
+// and the last one to run speaks for the attempt, so ask resets whatever it
+// sets.
 // askAfresh reports whether a filer answered.
 func (wfs *WFS) askAfresh(ctx context.Context, ask func(ctx context.Context, client filer_pb.SeaweedFilerClient) error) bool {
 	ctx, cancel := context.WithTimeout(ctx, askAgainAttempts*wfs.filerRPCWait())
@@ -118,6 +118,9 @@ func (wfs *WFS) askAfresh(ctx context.Context, ask func(ctx context.Context, cli
 			if share := time.Until(deadline) / time.Duration(askAgainAttempts-attempt+1); share < wait {
 				wait = share
 			}
+		}
+		if n := len(wfs.option.FilerAddresses); n > 1 {
+			wait /= time.Duration(n)
 		}
 		_ = wfs.withFilerClient(ctx, true, 0, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 			answered = false
