@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 
+	"github.com/seaweedfs/seaweedfs/weed/notification/kafka"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
 
@@ -117,6 +118,9 @@ func (t *Target) validate() error {
 		if t.Topic == "" {
 			return missing("topic")
 		}
+		if err := t.kafkaSASLTLS().Validate(); err != nil {
+			return fmt.Errorf("target %s: %w", t.Name, err)
+		}
 	case TargetTypeAwsSqs:
 		if t.Region == "" {
 			return missing("region")
@@ -139,6 +143,20 @@ func (t *Target) validate() error {
 		return fmt.Errorf("target %s: unknown type %q", t.Name, t.Type)
 	}
 	return nil
+}
+
+func (t *Target) kafkaSASLTLS() kafka.SASLTLSConfig {
+	return kafka.SASLTLSConfig{
+		SASLEnabled:           t.SASLEnabled,
+		SASLMechanism:         t.SASLMechanism,
+		SASLUsername:          t.SASLUsername,
+		SASLPassword:          t.SASLPassword,
+		TLSEnabled:            t.TLSEnabled,
+		TLSCACert:             t.TLSCACert,
+		TLSClientCert:         t.TLSClientCert,
+		TLSClientKey:          t.TLSClientKey,
+		TLSInsecureSkipVerify: t.TLSInsecureSkipVerify,
+	}
 }
 
 // Registry is the parsed targets file. A nil Registry has no targets.

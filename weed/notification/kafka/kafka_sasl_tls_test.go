@@ -63,3 +63,29 @@ func TestConfigureSASLTLSConfiguresSCRAMSHA256(t *testing.T) {
 		t.Fatal("expected SCRAM client generator")
 	}
 }
+
+// Validate reads no files, so a target registry can check settings whose
+// certificate paths exist only on the gateways that send.
+func TestValidateChecksWithoutReadingFiles(t *testing.T) {
+	valid := []SASLTLSConfig{
+		{},
+		{SASLEnabled: true},
+		{SASLEnabled: true, SASLMechanism: "scram-sha-512"},
+		{TLSEnabled: true, TLSCACert: "/nonexistent/ca.pem", TLSClientCert: "/nonexistent/c.pem", TLSClientKey: "/nonexistent/k.pem"},
+		{TLSClientCert: "/nonexistent/c.pem"},
+	}
+	for _, cfg := range valid {
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("Validate(%+v) = %v, want nil", cfg, err)
+		}
+	}
+	invalid := []SASLTLSConfig{
+		{SASLEnabled: true, SASLMechanism: "GSSAPI"},
+		{TLSEnabled: true, TLSClientKey: "/nonexistent/k.pem"},
+	}
+	for _, cfg := range invalid {
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("Validate(%+v) = nil, want an error", cfg)
+		}
+	}
+}
