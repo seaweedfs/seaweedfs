@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -386,6 +387,47 @@ func TestSkippedTickRefreshesRestartedHolder(t *testing.T) {
 	}
 	if res.PublishedAsks == 0 {
 		t.Fatalf("the restarted holder of %s got no refresh: %+v", r.slots["node-0"][0].VolumeId, res)
+	}
+}
+
+// gateHookBindings runs hook on the first binding read, which in a reused
+// tick is the gate's, made without workspaceMu.
+type gateHookBindings struct {
+	*lifecycle.WorkspaceBindingStore
+	hook  func()
+	fired atomic.Bool
+}
+
+func (b *gateHookBindings) Get(volume string) ([]lifecycle.WorkspaceBinding, bool, error) {
+	if b.fired.CompareAndSwap(false, true) {
+		b.hook()
+	}
+	return b.WorkspaceBindingStore.Get(volume)
+}
+
+// A holder that restarts while a reused tick's gate runs unlocked is
+// refreshed by that same tick, as a full tick's second verify would.
+func TestSkippedTickRefreshesHolderRestartedDuringGate(t *testing.T) {
+	noShadow(t)
+	r := newIdleRig(t, 6, time.Minute)
+	r.settle(t)
+	bindings := &gateHookBindings{WorkspaceBindingStore: r.h.Lifecycle().WorkspaceBindings.(*lifecycle.WorkspaceBindingStore)}
+	bindings.hook = func() {
+		r.slots["node-0"][0].Incarnation = "restarted"
+		r.heartbeat(t, context.Background(), "node-0")
+	}
+	r.h.workspaceMu.Lock()
+	r.h.lifecycle.WorkspaceBindings = bindings
+	r.h.workspaceMu.Unlock()
+	res, err := r.h.RunLifecycleProductTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bindings.fired.Load() {
+		t.Fatal("the tick read no binding")
+	}
+	if res.PublishedAsks == 0 {
+		t.Fatalf("the holder of %s restarted during the gate got no refresh: %+v", r.slots["node-0"][0].VolumeId, res)
 	}
 }
 

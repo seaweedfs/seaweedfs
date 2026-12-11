@@ -157,9 +157,12 @@ func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
 	result.PromotionProbes += probeCount
 	result.PromotionBlocked += blockedCount
 	if skip && !acted {
-		return result, nil
+		if again, _ := h.productLoopInputsNow(stores); again == start {
+			return result, nil
+		}
 	}
-	// A skipped tick whose gate acted runs the rest in full; so does the next.
+	// A skipped tick whose gate acted, or whose inputs moved while the gate
+	// ran unlocked, runs the rest in full; so does the next.
 	verified = h.verifyPlacements(placements, stores.Nodes.ListNodes())
 	if submitted {
 		result.PublishedAsks++
