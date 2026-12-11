@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"reflect"
@@ -125,10 +126,23 @@ func NewForwarder(brokers func() []string, grpcDialOption grpc.DialOption, posit
 
 // newDestination is the destination of a target type that has a forwarder, or nil.
 func newDestination(t *Target) destination {
-	if t.Type == TargetTypeWebhook {
+	switch t.Type {
+	case TargetTypeWebhook:
 		return newWebhook(t)
+	case TargetTypeKafka:
+		return newKafka(t)
 	}
 	return nil
+}
+
+// closeDestination releases what a destination holds open, such as a Kafka
+// producer; a send still in flight finishes first.
+func closeDestination(dest destination) {
+	if c, ok := dest.(io.Closer); ok {
+		if err := c.Close(); err != nil {
+			glog.V(1).Infof("notification destination close: %v", err)
+		}
+	}
 }
 
 // Sync runs a forwarder for every enabled target in reg that has a destination,
@@ -169,7 +183,8 @@ func (f *Forwarder) Sync(reg *Registry) {
 			continue
 		}
 		if tf != nil {
-			tf.current.Store(&forwardSettings{target: t, dest: dest})
+			old := tf.current.Swap(&forwardSettings{target: t, dest: dest})
+			go closeDestination(old.dest)
 			continue
 		}
 		f.targets[name] = f.start(t, dest)
@@ -236,6 +251,8 @@ func (tf *targetForwarder) settings() *forwardSettings {
 // lock through reclaimWait.
 func (tf *targetForwarder) run(ctx context.Context) {
 	defer close(tf.done)
+	// runs after the lead ends, so no send is in flight
+	defer func() { closeDestination(tf.settings().dest) }()
 	lock := tf.f.startLock(ForwarderLockPrefix + tf.name)
 	defer func() {
 		if err := lock.Stop(); err != nil {
