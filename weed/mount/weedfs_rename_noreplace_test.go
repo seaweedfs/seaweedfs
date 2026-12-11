@@ -143,3 +143,20 @@ func TestUncheckedNoReplaceRenameKeepsParentCounts(t *testing.T) {
 		t.Fatalf("subdirectory counts /checkpoints=%d /final=%d, want 0 and 1: the directory moved", a, b)
 	}
 }
+
+// A RENAME_NOREPLACE the filer refuses moved nothing: an open handle of the
+// source is not left marked renamed, which would make its later deferred
+// flush skip publishing what it wrote.
+func TestRefusedNoReplaceRenameLeavesSourceHandleUnmarked(t *testing.T) {
+	wfs, _, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+	inode := wfs.inodeToPath.Lookup("/checkpoints/a", time.Now().Unix(), false, false, 11, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: "a",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 123, Gid: 456, Inode: 11}}, 0, 0, false)
+	t.Cleanup(func() { wfs.ReleaseHandle(fh.fh) })
+	if got := renameWithFlags(wfs, dir, "a", "b", RenameNoReplace); got != fuse.Status(syscall.EEXIST) {
+		t.Fatalf("RENAME_NOREPLACE onto b = %v, want EEXIST", got)
+	}
+	if fh.isRenamed {
+		t.Fatal("the source handle is marked renamed after a refused rename: its next deferred flush would not publish")
+	}
+}
