@@ -361,7 +361,10 @@ type baseMark struct {
 	sent        *sentChunks
 	// sends are the entries such flushes of an unpublished create sent: a
 	// refused create is the handle's own when the filer holds one of them.
-	sends []*filer_pb.Entry
+	// Past maxFailedFolds, bareSends keeps a send without its chunks, which
+	// sent holds.
+	sends     []*filer_pb.Entry
+	bareSends []*filer_pb.Entry
 }
 
 // sentChunks holds what the chunks such flushes sent add over base: the file
@@ -387,11 +390,14 @@ func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk, 
 		if f != nil && len(m.folds) < maxFailedFolds {
 			m.folds = append(m.folds[:len(m.folds):len(m.folds)], f)
 		}
-		if m.base == nil && entry != nil {
-			// The latest send is the likeliest on the filer: keep the newest.
+		if m.base == nil && entry != nil && (len(m.sends) == 0 || !proto.Equal(m.sends[len(m.sends)-1], entry)) {
+			// The filer refuses every send of the create after one it stored,
+			// so the first is the likeliest on it: keep it, and the newest.
+			// Any other may be the stored one too.
 			m.sends = append(m.sends[:len(m.sends):len(m.sends)], proto.Clone(entry).(*filer_pb.Entry))
 			if len(m.sends) > maxFailedFolds {
-				m.sends = m.sends[len(m.sends)-maxFailedFolds:]
+				m.bareSends = append(m.bareSends[:len(m.bareSends):len(m.bareSends)], withoutChunks(m.sends[1]))
+				m.sends = append(m.sends[:1:1], m.sends[2:]...)
 			}
 		}
 		if m.sent == nil {
@@ -412,6 +418,30 @@ func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk, 
 			}
 		}
 	})
+}
+
+// withoutChunks is e with no chunks, its size kept.
+func withoutChunks(e *filer_pb.Entry) *filer_pb.Entry {
+	bare := &filer_pb.Entry{Attributes: proto.Clone(e.GetAttributes()).(*filer_pb.FuseAttributes), Content: e.Content, Extended: e.Extended}
+	if bare.Attributes != nil {
+		bare.Attributes.FileSize = filer.FileSize(e)
+	}
+	return bare
+}
+
+// holdsAll reports whether every chunk is one the failed flushes sent.
+func (s *sentChunks) holdsAll(chunks []*filer_pb.FileChunk) bool {
+	if s == nil {
+		return false
+	}
+	s.Lock()
+	defer s.Unlock()
+	for _, c := range chunks {
+		if !s.ids[contentFileIdKey(c)] {
+			return false
+		}
+	}
+	return true
 }
 
 // unfoldOwn returns stored with the manifests of the handle's failed flushes

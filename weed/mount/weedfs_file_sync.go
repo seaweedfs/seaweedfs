@@ -5,9 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
-	"strings"
 	"syscall"
 	"time"
 
@@ -543,7 +544,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			return nil, nil, guardErr
 		}
 		request.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{guard}}
+		sends := 0
 		err = wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			sends++
 			var callErr error
 			resp, callErr = filer_pb.CreateEntryWithResponse(ctx, client, request)
 			if errors.Is(callErr, filer_pb.ErrPreconditionFailed) {
@@ -553,9 +556,12 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 				foldSends++
 				foldRefused = filer_pb.IsFilerVerdict(callErr)
 			}
-			mayStore = mayStore || callErr != nil && !filer_pb.IsFilerVerdict(callErr)
 			return callErr
 		})
+		// A send's answer is lost when it brought no verdict, or when the
+		// attempt's deadline dropped it: the walk then sends again, or ends
+		// without the verdict.
+		mayStore = mayStore || sends > 1 || sends == 1 && err != nil && !filer_pb.IsFilerVerdict(err)
 		if err == nil && request.Entry != sent {
 			merged = proto.Clone(request.Entry).(*filer_pb.Entry)
 			wfs.mapPbIdFromFilerToLocal(merged)
@@ -647,17 +653,24 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 		}
 		return e
 	}
+	bareBy := func(e *filer_pb.Entry) bool {
+		return slices.ContainsFunc(mark.bareSends, func(s *filer_pb.Entry) bool { return storedAttributesBySend(e, s, s) })
+	}
 	sentBy := func(e *filer_pb.Entry) bool {
 		for _, s := range sends {
 			if storedBySend(e, s, unfold(s)) {
 				return true
 			}
 		}
-		return false
+		// A send kept without its chunks: they are among those the handle sent.
+		return bareBy(e) && mark.sent.holdsAll(e.GetChunks())
 	}
 	unfolded := unfold(stored)
 	if sentBy(unfolded) {
 		return stored
+	}
+	if !slices.ContainsFunc(sends, func(s *filer_pb.Entry) bool { return storedAttributesBySend(unfolded, s, unfold(s)) }) && !bareBy(unfolded) {
+		return nil
 	}
 	// The filer may have folded the chunks into a manifest of its own.
 	if expanded := wfs.expandStoredManifests(ctx, util.FullPath(request.Directory).Child(request.Entry.Name), unfolded, nil, local); expanded != nil && sentBy(expanded) {
@@ -669,11 +682,12 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // storedBySend reports whether stored is what a create that sent leaves on
 // the filer, and nothing since: the same file or directory, of the type sent,
 // with the inode and creation time the create stamped; the mode, owner,
-// modification time, size, mime, user xattrs and inline content it sent; and
-// the chunks it sent, less only those later chunks hide (the filer drops
-// them). A change by anyone since, a chmod, a truncate, a write or an xattr,
-// makes it another entry, which the create must not be published over.
-// unfolded is sent with the handle's own manifests expanded, as stored comes.
+// modification time, size, mime, extended attributes and inline content it
+// sent; and the chunks it sent, less only those later chunks hide (the filer
+// drops them). A change by anyone since, a chmod, a truncate, a write, an xattr
+// or an S3 tag, makes it another entry, which the create must not be published
+// over. unfolded is sent with the handle's own manifests expanded, as stored
+// comes.
 //
 // Another file has the same inode and creation time only if it was created at
 // the same path in the same second (see AllocateInode). A create stamps its
@@ -683,21 +697,7 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // state a create without O_EXCL leaves anyway. An exclusive create takes
 // only an entry with its stamp for its own (ownExclusiveCreate).
 func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
-	if stored == nil || sent == nil || unfolded == nil || stored.IsDirectory != sent.IsDirectory || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil {
-		return false
-	}
-	a, b := sent.GetAttributes(), stored.GetAttributes()
-	if a.GetInode() == 0 || b.GetInode() != a.GetInode() || b.GetCrtime() != a.GetCrtime() ||
-		b.GetFileMode() != a.GetFileMode() || b.GetUid() != a.GetUid() || b.GetGid() != a.GetGid() ||
-		b.GetMtime() != a.GetMtime() || b.GetMtimeNs() != a.GetMtimeNs() || b.GetSymlinkTarget() != a.GetSymlinkTarget() ||
-		filer.FileSize(stored) != filer.FileSize(unfolded) {
-		return false
-	}
-	if !bytes.Equal(stored.Content, sent.Content) || !sameUserXattrs(stored, sent) {
-		return false
-	}
-	// The filer stores a file's application/octet-stream as no mime.
-	if mime := a.GetMime(); b.GetMime() != mime && (b.GetMime() != "" || mime != "application/octet-stream") {
+	if !storedAttributesBySend(stored, sent, unfolded) {
 		return false
 	}
 	// A chunk's time decides which of two overlapping chunks a read takes.
@@ -728,24 +728,39 @@ func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 	return len(sentChunks) == 0
 }
 
-// sameUserXattrs reports whether a and b hold the same extended attributes a
-// user set, leaving the filer's own entries out.
-func sameUserXattrs(a, b *filer_pb.Entry) bool {
-	count := 0
-	for k, v := range a.Extended {
-		if strings.HasPrefix(k, XATTR_PREFIX) {
-			count++
-			if w, ok := b.Extended[k]; !ok || !bytes.Equal(v, w) {
-				return false
-			}
-		}
+// storedAttributesBySend reports whether stored holds what storedBySend
+// compares besides the chunks, none of which a manifest changes.
+func storedAttributesBySend(stored, sent, unfolded *filer_pb.Entry) bool {
+	if stored == nil || sent == nil || unfolded == nil || stored.IsDirectory != sent.IsDirectory || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil {
+		return false
 	}
-	for k := range b.Extended {
-		if strings.HasPrefix(k, XATTR_PREFIX) {
-			count--
-		}
+	a, b := sent.GetAttributes(), stored.GetAttributes()
+	if a.GetInode() == 0 || b.GetInode() != a.GetInode() || b.GetCrtime() != a.GetCrtime() ||
+		b.GetFileMode() != a.GetFileMode() || b.GetUid() != a.GetUid() || b.GetGid() != a.GetGid() ||
+		b.GetMtime() != a.GetMtime() || b.GetMtimeNs() != a.GetMtimeNs() || b.GetSymlinkTarget() != a.GetSymlinkTarget() ||
+		filer.FileSize(stored) != filer.FileSize(unfolded) {
+		return false
 	}
-	return count == 0
+	// A chmod or chown to the same values changes only the ctime.
+	sentSec, sentNsec := storedCtime(a)
+	if sec, nsec := storedCtime(b); sec != sentSec || nsec != sentNsec {
+		return false
+	}
+	if !bytes.Equal(stored.Content, sent.Content) || !maps.EqualFunc(stored.Extended, sent.Extended, bytes.Equal) {
+		return false
+	}
+	// The filer stores a file's application/octet-stream as no mime.
+	mime := a.GetMime()
+	return b.GetMime() == mime || b.GetMime() == "" && mime == "application/octet-stream"
+}
+
+// storedCtime is the ctime the filer stores for attr: the one sent, or the
+// mtime when none is.
+func storedCtime(attr *filer_pb.FuseAttributes) (int64, int32) {
+	if attr.GetCtime() == 0 {
+		return attr.GetMtime(), attr.GetMtimeNs()
+	}
+	return attr.GetCtime(), attr.GetCtimeNs()
 }
 
 // expandStoredManifests returns stored with each manifest base and local lack
