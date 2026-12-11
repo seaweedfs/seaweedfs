@@ -39,6 +39,8 @@ type appendFiler struct {
 	capabilities    []string
 	uncheckedReply  bool
 	lastAppend      *filer_pb.AppendToEntryRequest
+	// replaceAfterAppend: another file takes the name once an append is stored
+	replaceAfterAppend bool
 }
 
 func (s *appendFiler) entry() *filer_pb.Entry {
@@ -98,6 +100,11 @@ func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 	appendChunks(s.stored, req.Chunks...)
 	if len(req.Chunks) > 0 {
 		s.stored.Attributes.Mtime = time.Now().Unix() // as the filer does
+	}
+	if s.replaceAfterAppend {
+		s.stored = appendBaseEntry()
+		s.stored.Attributes.Inode = appendFileInode + 1
+		s.stored.Chunks[0].FileId = "6,01637037d6"
 	}
 	s.mu.Unlock()
 	if s.dropAppendReply {
@@ -724,5 +731,34 @@ func TestAppendToRemoteOnlyFileTakesOrdinaryFlush(t *testing.T) {
 	}
 	if got := fake.creates.Load(); got == 0 {
 		t.Fatal("no CreateEntry: the ordinary flush did not run")
+	}
+}
+
+// Another file takes the name between the append and the read after it: the
+// handle does not take it for its own, and its next record does not go into
+// the replacement.
+func TestAppendDoesNotAdoptReplacementFile(t *testing.T) {
+	shortFilerRetry(t)
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.replaceAfterAppend = true
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO", got)
+	}
+	fake.replaceAfterAppend = false
+	if inode := fh.GetEntry().GetEntry().GetAttributes().GetInode(); inode != appendFileInode {
+		t.Fatalf("handle inode = %d, want %d: the replacement was adopted", inode, appendFileInode)
+	}
+	if _, err := fh.dirtyPages.AddPage(int64(len(firstRecord)), laterRecord, true, time.Now().UnixNano()); err != nil {
+		t.Fatalf("AddPage: %v", err)
+	}
+	fh.dirtyMetadata, fh.dirtyContent = true, true
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("flush with another file at the name = %v, want EIO", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	}
+	if chunks := fake.entry().GetChunks(); len(chunks) != 1 {
+		t.Fatalf("the replacement's chunks = %v, want its own only", chunks)
 	}
 }

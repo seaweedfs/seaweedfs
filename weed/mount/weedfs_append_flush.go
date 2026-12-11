@@ -265,7 +265,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	if err != nil {
 		glog.Errorf("append %s fh %d through the filer, outcome unknown: %v", path, fh.fh, err)
 	}
-	stored, version, lookupErr := wfs.lookupFilerEntry(ctx, path)
+	stored, version, lookupErr := wfs.lookupAppendedEntry(ctx, path, base)
 	if lookupErr != nil {
 		// The handle's chunks past its base are not known to be the file's:
 		// they leave its entry, and every flush reads the stored entry first
@@ -351,11 +351,11 @@ func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending u
 // stored end. Attribute changes are put back over the adopted entry; handled
 // is false when the ordinary flush is to publish them now.
 func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.FullPath) (handled bool, err error) {
-	stored, version, err := wfs.lookupFilerEntry(ctx, path)
+	base := fh.baseEntry.Load()
+	stored, version, err := wfs.lookupAppendedEntry(ctx, path, base)
 	if err != nil {
 		return true, &appendOutcomeError{err: err}
 	}
-	base := fh.baseEntry.Load()
 	var wanted *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { wanted = proto.Clone(e).(*filer_pb.Entry) })
 	pending := fh.pendingAttrs
@@ -370,6 +370,17 @@ func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.Full
 		return true, &appendOutcomeError{err: errors.New("bytes written after an append of unknown outcome are given up")}
 	}
 	return pending == 0, nil
+}
+
+// lookupAppendedEntry reads the entry at path after an append to base's file.
+// Another file at the name is not read: adopting it would point the handle's
+// next append at the replacement.
+func (wfs *WFS) lookupAppendedEntry(ctx context.Context, path util.FullPath, base *filer_pb.Entry) (*filer_pb.Entry, entryVersion, error) {
+	stored, version, err := wfs.lookupFilerEntry(ctx, path)
+	if err == nil && replacedByAnotherFile(stored, base) {
+		err = fmt.Errorf("%s is no longer the file appended to", path)
+	}
+	return stored, version, err
 }
 
 // adoptAppendedEntry installs the entry the filer holds after an append as
