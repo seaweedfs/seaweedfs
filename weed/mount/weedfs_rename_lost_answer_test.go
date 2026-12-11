@@ -433,6 +433,34 @@ func TestRenameReplayLeavesAFileCreatedAtTheOldNameSince(t *testing.T) {
 	}
 }
 
+// The table numbers a file apart from another it knows that was created at
+// the same path in the same second, so the source's inode here can differ
+// from its stored one. The replay moves the inode this mount has for the
+// source.
+func TestRenameReplayMovesTheSourceInodeThisMountHas(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	// Another file this mount knows holds the stored number first.
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, lostRenameFile("saved", lostRenameInode), lostRenameFile("tmp", lostRenameInode))
+	local, ok := wfs.inodeToPath.GetInode("/tmp")
+	if !ok || local == lostRenameInode {
+		t.Fatalf("/tmp maps %d (%v): the test needs a number apart from the stored %d", local, ok, lostRenameInode)
+	}
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if got, ok := wfs.inodeToPath.GetInode("/final"); !ok || got != local {
+		t.Fatalf("/final maps %d (%v), want the source's %d", got, ok, local)
+	}
+	if _, ok := wfs.inodeToPath.GetInode("/tmp"); ok {
+		t.Fatal("/tmp still maps an inode after the rename")
+	}
+}
+
 // renameOutcome asks again by itself and within its bound: a filer that
 // refuses connections must not add RetryOnError's sleeps of a second and
 // more to a rename that is already late.

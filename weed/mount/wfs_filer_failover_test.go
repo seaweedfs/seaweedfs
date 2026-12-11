@@ -199,7 +199,7 @@ func TestDoRenameFailsOverPastWedgedFiler(t *testing.T) {
 		OldName:      "f",
 		NewDirectory: "/b",
 		NewName:      "f",
-	}, util.FullPath("/a/f"), util.FullPath("/b/f"), nil, &newPathLock)
+	}, util.FullPath("/a/f"), util.FullPath("/b/f"), nil, 0, &newPathLock)
 	if err != nil {
 		t.Fatalf("doRename: %v", err)
 	}

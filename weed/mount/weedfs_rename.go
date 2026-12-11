@@ -26,10 +26,12 @@ import (
 // errors. source is the entry being renamed as the mount knew it before the
 // rename, nil if unknown: when an attempt lost its answer and the rename then
 // fails, it tells whether that attempt moved the file after all.
-func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, newPathLock **cluster.LiveLock) error {
+// sourceInode is the inode this mount had for the old name when the rename
+// began, 0 if none.
+func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, sourceInode uint64, newPathLock **cluster.LiveLock) error {
 	var answerLost atomic.Bool
 	err := wfs.sendRename(ctx, request, oldPath, newPath, newPathLock, &answerLost)
-	if err != nil && answerLost.Load() && wfs.renameLandedEarlier(ctx, request, oldPath, newPath, source, newPathLock) {
+	if err != nil && answerLost.Load() && wfs.renameLandedEarlier(ctx, request, oldPath, newPath, source, sourceInode, newPathLock) {
 		return nil
 	}
 	return err
@@ -137,7 +139,7 @@ func renameAnswerLost(err error) bool {
 // Anything else keeps the failure: a directory, whose children's events one
 // lookup cannot rebuild; a filer that does not answer the lookups; or a
 // destination that another client has replaced or removed since.
-func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, newPathLock **cluster.LiveLock) bool {
+func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, sourceInode uint64, newPathLock **cluster.LiveLock) bool {
 	if source == nil || source.IsDirectory {
 		return false
 	}
@@ -171,7 +173,14 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 			wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(request.OldDirectory))
 		}
 	}
-	wfs.moveRenamedLocally(oldPath, newPath, request.NewName, moved.GetAttributes().GetInode(), newPath, newPathLock)
+	// The local move goes by the inode this mount had for the source, which
+	// can differ from the stored one: the table numbers apart two files it
+	// knows that were created at one path in one second. A file put at the
+	// old name since has another number and stays; without one, the table
+	// holds nothing of the source to move.
+	if sourceInode != 0 {
+		wfs.moveRenamedLocally(oldPath, newPath, request.NewName, sourceInode, newPath, newPathLock)
+	}
 	glog.V(0).Infof("Rename %s => %s: an attempt whose answer was lost moved the file; %s is gone and %s holds it", oldPath, newPath, oldPath, newPath)
 	return true
 }
@@ -554,6 +563,10 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	//   2. writebackCache — close() triggered async flush, handle released.
 	// The filer rename will fail with ENOENT unless we flush/wait first.
 	sourceInode, sourceMapped := wfs.inodeToPath.GetInode(oldPath)
+	var mappedSourceInode uint64
+	if sourceMapped {
+		mappedSourceInode = sourceInode
+	}
 	if sourceMapped {
 		// Case 1: handle still open with deferred metadata — flush synchronously
 		// BEFORE any async flush interference.
@@ -619,7 +632,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// after the drains above, which wait for flushes that take them.
 	err := func() error {
 		defer wfs.lockRenamePublication(oldPath, newPath)()
-		err := wfs.doRename(context.Background(), request, oldPath, newPath, oldEntry, &newPathLock)
+		err := wfs.doRename(context.Background(), request, oldPath, newPath, oldEntry, mappedSourceInode, &newPathLock)
 		if err == nil && markTarget != nil {
 			// Under the publication locks: a flush of the destination that
 			// waited for the rename sees the mark and leaves the new content
