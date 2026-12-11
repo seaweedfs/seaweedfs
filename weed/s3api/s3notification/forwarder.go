@@ -719,7 +719,12 @@ func (tf *targetForwarder) deliver(ctx context.Context, lock forwarderLock, reco
 		if !lock.IsLocked() {
 			return false
 		}
-		err := tf.settings().dest.Send(ctx, records)
+		dest := tf.settings().dest
+		err := dest.Send(ctx, records)
+		if errors.Is(err, errDestinationClosed) && tf.settings().dest != dest {
+			// the target's settings changed under the send
+			continue
+		}
 		var unrenderable *unrenderableError
 		if errors.As(err, &unrenderable) {
 			keptRecords, keptOffsets := records[:0:0], offsets[:0:0]

@@ -320,3 +320,31 @@ func TestForwarderClosesTheDestinationsItReplaces(t *testing.T) {
 		t.Fatal("stopping the forwarder left its destination open")
 	}
 }
+
+// replacedDestination is a destination closed by a settings change right
+// before the send reached it.
+type replacedDestination struct {
+	tf   *targetForwarder
+	next destination
+}
+
+func (d replacedDestination) Send(context.Context, []*schema_pb.RecordValue) error {
+	d.tf.current.Store(&forwardSettings{target: d.tf.settings().target, dest: d.next})
+	return errDestinationClosed
+}
+
+func TestDeliverSendsToTheReplacingDestinationWithoutBackingOff(t *testing.T) {
+	tf := &targetForwarder{f: &Forwarder{minBackoff: time.Hour, maxBackoff: time.Hour}, name: "moving"}
+	producer := &fakeProducer{}
+	tf.current.Store(&forwardSettings{target: &Target{Name: "moving"}, dest: replacedDestination{tf: tf, next: kafkaWith(producer)}})
+	lock := &fakeLock{}
+	lock.held.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !tf.deliver(ctx, lock, []*schema_pb.RecordValue{namedRecord("a")}, []int64{0}) {
+		t.Fatal("deliver gave up instead of sending to the replacing destination")
+	}
+	if got := producer.keys(); !slices.Equal(got, []string{"photos/a"}) {
+		t.Fatalf("produced keys %v", got)
+	}
+}
