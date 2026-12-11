@@ -62,7 +62,8 @@ type Conn struct {
 	externalReadDeadline  bool
 	externalWriteDeadline bool
 	// handling counts the requests on this connection whose body has been
-	// read to its end and whose handler has not returned yet.
+	// read to its end and whose handler has not returned yet, or, over
+	// HTTP/2, has not started its answer yet.
 	handling int
 
 	readEndedByServer atomic.Bool
@@ -226,20 +227,30 @@ func ConnFromContext(ctx context.Context) net.Conn {
 // and every later request the client sends on the kept-alive connection,
 // then run with a canceled context.
 //
-// Only HTTP/1.x requests are paused. HTTP/2 has no background read: when
-// its connection carries nothing for the timeout, the frame reader's
-// deadline closes the connection, and no later request runs on it. That
-// deadline is also what ends a stream whose client stopped reading, since
-// such a stream waits for flow-control credit, not on the socket.
+// An HTTP/2 request is paused only until its answer starts: its first
+// Write of data, or a Flush, ends the pause. A status line alone does not:
+// HTTP/2 sends a final one only with data or a flush, and an interim (1xx)
+// one is not the answer. HTTP/2 has no
+// background read: when its connection carries nothing for the timeout,
+// the frame reader's deadline closes the connection and every stream on it.
+// Before a stream answers, that ended requests the server was still working
+// on, such as a listing that takes minutes. Once it answers, the deadline is
+// what ends a stream whose client stopped reading, since such a stream waits
+// for flow-control credit, not on the socket. While a stream of a connection
+// is paused, so are the connection's reads: a stalled stream beside it is
+// ended only after the paused one answers.
 func PauseIdleTimeoutWhileHandling(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tc, _ := r.Context().Value(connContextKey{}).(*Conn)
-		if tc == nil || tc.Timeout <= 0 || r.ProtoMajor != 1 {
+		if tc == nil || tc.Timeout <= 0 || (r.ProtoMajor != 1 && r.ProtoMajor != 2) {
 			h.ServeHTTP(w, r)
 			return
 		}
 		pause := &idleTimeoutPause{conn: tc}
 		defer pause.end()
+		if r.ProtoMajor == 2 {
+			w = &pauseUntilAnswer{ResponseWriter: w, pause: pause}
+		}
 		if r.Body == nil || r.Body == http.NoBody {
 			pause.begin()
 		} else {
@@ -249,13 +260,18 @@ func PauseIdleTimeoutWhileHandling(h http.Handler) http.Handler {
 			// the temporary files of a multipart form parsed on that Request
 			// only, so remove those of one parsed on the copy.
 			withBody := r.WithContext(r.Context())
-			withBody.Body = &pauseAtBodyEnd{ReadCloser: r.Body, pause: pause}
+			body := &pauseAtBodyEnd{ReadCloser: r.Body, pause: pause}
+			withBody.Body = body
 			defer func(orig *http.Request) {
 				if withBody.MultipartForm != nil && withBody.MultipartForm != orig.MultipartForm {
 					_ = withBody.MultipartForm.RemoveAll()
 				}
 			}(r)
 			r = withBody
+			if r.ProtoMajor == 2 && r.ContentLength == 0 {
+				// An HTTP/2 request has a Body even without one.
+				body.peekEnd()
+			}
 		}
 		h.ServeHTTP(w, r)
 	})
@@ -296,14 +312,103 @@ func (p *idleTimeoutPause) end() {
 type pauseAtBodyEnd struct {
 	io.ReadCloser
 	pause *idleTimeoutPause
+
+	// peeked is closed once the read peekEnd started has returned. Until then
+	// Read waits for it; then Read returns what it got before reading on.
+	peeked  chan struct{}
+	held    []byte
+	heldErr error
+}
+
+// peekEnd reads one byte ahead in the background, for an HTTP/2 request
+// that declared no body. When the client ended the stream with its headers,
+// that read returns io.EOF at once and the pause begins. A stream the client
+// left open is not paused, so the timeout still closes its connection if the
+// client sends nothing more. The handler does not wait for the read.
+func (b *pauseAtBodyEnd) peekEnd() {
+	b.peeked = make(chan struct{})
+	go func() {
+		defer close(b.peeked)
+		var one [1]byte
+		n, err := b.read(one[:])
+		b.held, b.heldErr = one[:n], err
+	}()
 }
 
 func (b *pauseAtBodyEnd) Read(p []byte) (int, error) {
+	if b.peeked != nil {
+		<-b.peeked
+		if len(b.held) > 0 {
+			n := copy(p, b.held)
+			b.held = b.held[n:]
+			return n, nil
+		}
+		if err := b.heldErr; err != nil {
+			b.heldErr = nil
+			return 0, err
+		}
+	}
+	return b.read(p)
+}
+
+func (b *pauseAtBodyEnd) read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if err == io.EOF {
 		b.pause.begin()
 	}
 	return n, err
+}
+
+// pauseUntilAnswer ends an HTTP/2 request's pause when its answer starts:
+// at its first Write of data or at a Flush. WriteHeader leaves the pause
+// alone: HTTP/2 sends a final status only with data or a flush, and an
+// interim one is not the answer.
+type pauseUntilAnswer struct {
+	http.ResponseWriter
+	pause    *idleTimeoutPause
+	answered sync.Once
+}
+
+func (w *pauseUntilAnswer) answer() {
+	w.answered.Do(w.pause.end)
+}
+
+func (w *pauseUntilAnswer) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		w.answer()
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *pauseUntilAnswer) WriteString(s string) (int, error) {
+	if len(s) > 0 {
+		w.answer()
+	}
+	return io.WriteString(w.ResponseWriter, s)
+}
+
+func (w *pauseUntilAnswer) Flush() {
+	_ = w.FlushError()
+}
+
+// FlushError lets http.ResponseController report a failed flush.
+func (w *pauseUntilAnswer) FlushError() error {
+	w.answer()
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+// Push keeps server push, which the HTTP/2 writer offers, available through
+// the wrapper.
+func (w *pauseUntilAnswer) Push(target string, opts *http.PushOptions) error {
+	if p, ok := w.ResponseWriter.(http.Pusher); ok {
+		return p.Push(target, opts)
+	}
+	return http.ErrNotSupported
+}
+
+// Unwrap lets http.ResponseController reach the writer's other methods.
+func (w *pauseUntilAnswer) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func NewListener(addr string, timeout time.Duration) (ipListener net.Listener, err error) {
