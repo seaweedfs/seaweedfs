@@ -204,6 +204,14 @@ func writeOwnRecord(t *testing.T, fh *FileHandle) {
 	fh.dirtyMetadata, fh.dirtyContent = true, true
 }
 
+// shortFilerRetry has a failed filer call tried once, after a one-second
+// wait, instead of over several seconds of backoff.
+func shortFilerRetry(t *testing.T) {
+	prev := util.RetryWaitTime
+	util.RetryWaitTime = 1100 * time.Millisecond
+	t.Cleanup(func() { util.RetryWaitTime = prev })
+}
+
 func flushAppendHandle(wfs *WFS, fh *FileHandle) fuse.Status {
 	return wfs.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: fh.inode}, Fh: uint64(fh.fh)})
 }
@@ -598,6 +606,7 @@ func TestAppendOpenUnderDlmTakesNoHandleLock(t *testing.T) {
 // record and the new one at the kernel's offsets, over the peer's record and
 // over the placed one.
 func TestUnsettledAppendNeverPublishesBelowStoredEnd(t *testing.T) {
+	shortFilerRetry(t)
 	wfs, fh, fake := newAppendFlush(t, true)
 	wfs.option.ConcurrentWriteMerge = true
 	fake.dropAppendReply = true
@@ -632,6 +641,7 @@ func TestUnsettledAppendNeverPublishesBelowStoredEnd(t *testing.T) {
 // While the stored entry cannot be read, a flush of the unsettled handle fails
 // and stores nothing.
 func TestUnsettledAppendFailsWhileEntryUnreadable(t *testing.T) {
+	shortFilerRetry(t)
 	wfs, fh, fake := newAppendFlush(t, true)
 	fake.dropAppendReply = true
 	fake.failLookups.Store(true)
