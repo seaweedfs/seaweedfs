@@ -281,6 +281,14 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	stored, version, lookupErr := wfs.lookupAppendedEntry(lookupCtx, path, base)
 	end()
 	if lookupErr != nil {
+		if err == nil && pending == 0 && errors.Is(lookupErr, errAppendedFileReplaced) {
+			// The record is placed, in the file the handle opened, which
+			// another file has replaced at the name since. The handle keeps
+			// reading its record where it wrote it and takes that as its
+			// base: its next append still names the old inode and is refused.
+			fh.setAuthoritativeBase(entry)
+			return true, nil
+		}
 		// The handle's chunks past its base are not known to be the file's:
 		// they leave its entry.
 		fh.UpdateEntry(func(e *filer_pb.Entry) {
@@ -288,12 +296,6 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 			e.Attributes.FileSize = base.GetAttributes().GetFileSize()
 		})
 		fh.chunkViewStale.Store(true)
-		if err == nil && pending == 0 && errors.Is(lookupErr, errAppendedFileReplaced) {
-			// The record is placed, in the file the handle opened, which
-			// another file has replaced at the name since. The handle keeps
-			// its base, so its next append is refused.
-			return true, nil
-		}
 		// Every flush reads the stored entry first until one is adopted. The
 		// handle stays dirty so that the next flush, with or without writes
 		// since, gets there.
