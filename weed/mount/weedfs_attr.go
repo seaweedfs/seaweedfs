@@ -244,7 +244,12 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	applyUnlinkedNlink(&out.Attr, path)
 
 	if fh != nil {
-		fh.pendingAttrs |= input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME)
+		noted := input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME)
+		if noted&(fuse.FATTR_UID|fuse.FATTR_GID) != 0 {
+			// A chown can clear the set-id bits: a mode change too.
+			noted |= fuse.FATTR_MODE
+		}
+		fh.pendingAttrs |= noted
 		fh.dirtyMetadata = true
 		if includeSize {
 			fh.dirtyContent = true
