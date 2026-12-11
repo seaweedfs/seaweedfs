@@ -271,8 +271,13 @@ func (s3a *S3ApiServer) directoryMarkerWriteError(r *http.Request, err error, bu
 	if !objectLockEnabled {
 		return s3err.ErrExistingObjectIsFile
 	}
-	if stored, readErr := s3a.getObjectScopedEntryRoutedByKey(bucket, strings.TrimSuffix(object, "/"), dir, name); readErr == nil && isSentDirectoryMarker(stored, sent) {
+	stored, readErr := s3a.getObjectScopedEntryRoutedByKey(bucket, strings.TrimSuffix(object, "/"), dir, name)
+	switch {
+	case readErr == nil && isSentDirectoryMarker(stored, sent):
 		return s3err.ErrNone
+	case readErr != nil && !errors.Is(readErr, filer_pb.ErrNotFound):
+		glog.Errorf("directoryMarkerWriteError: cannot read %s/%s: %v", bucket, object, readErr)
+		return s3err.ErrInternalError
 	}
 	if code := s3a.checkDirectoryMarkerWrite(r, bucket, object, dir, name, objectLockEnabled); code != s3err.ErrNone {
 		return code

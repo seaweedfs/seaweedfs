@@ -269,15 +269,19 @@ func TestPutDirectoryKeyWithObjectLock(t *testing.T) {
 // A marker create whose reply is lost is sent again to the next filer, and the
 // replay's lock guards meet the lock the first attempt stored with the marker.
 // That marker is the request's own, so the PUT succeeds; a lock someone else set
-// still refuses it (TestPutDirectoryKeyWithObjectLock).
+// still refuses it (TestPutDirectoryKeyWithObjectLock). When the marker cannot be
+// read back, the outcome is unknown rather than refused.
 func TestPutDirectoryKeyReplayKeepsItsOwnLock(t *testing.T) {
 	for _, tt := range []struct {
-		name      string
-		hold      bool
-		retention *DefaultRetention
+		name       string
+		hold       bool
+		retention  *DefaultRetention
+		readFails  bool
+		wantStatus int
 	}{
-		{name: "legal hold", hold: true},
-		{name: "default retention", retention: &DefaultRetention{Mode: s3_constants.RetentionModeGovernance, Days: 1, DaysSet: true}},
+		{name: "legal hold", hold: true, wantStatus: http.StatusOK},
+		{name: "default retention", retention: &DefaultRetention{Mode: s3_constants.RetentionModeGovernance, Days: 1, DaysSet: true}, wantStatus: http.StatusOK},
+		{name: "read back fails", hold: true, readFails: true, wantStatus: http.StatusInternalServerError},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			util_http.InitGlobalHttpClient()
@@ -291,10 +295,18 @@ func TestPutDirectoryKeyReplayKeepsItsOwnLock(t *testing.T) {
 			}
 			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled, ObjectLockConfig: lockConfig})
 			filer.mu.Lock()
-			creates := 0
+			creates, failedReads := 0, 0
 			filer.beforeCreate = func() {
 				if creates++; creates == 2 {
 					filer.createErr = nil
+				}
+			}
+			filer.beforeLookup = func(key string) {
+				filer.lookupErr = nil
+				// The read after the replay fails on both filers; later reads do not.
+				if tt.readFails && key == "/buckets/b/p" && creates == 2 && failedReads < 2 {
+					failedReads++
+					filer.lookupFailKey, filer.lookupErr = key, status.Error(codes.Unavailable, "read lost")
 				}
 			}
 			filer.mu.Unlock()
@@ -308,7 +320,7 @@ func TestPutDirectoryKeyReplayKeepsItsOwnLock(t *testing.T) {
 			rr := httptest.NewRecorder()
 			s3a.PutObjectHandler(rr, req)
 
-			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			require.Equal(t, tt.wantStatus, rr.Code, rr.Body.String())
 			filer.mu.Lock()
 			defer filer.mu.Unlock()
 			require.Equal(t, 2, creates, "the create was not replayed")
