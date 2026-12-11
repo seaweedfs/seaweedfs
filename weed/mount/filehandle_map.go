@@ -41,13 +41,18 @@ func (i *FileHandleToInode) FindFileHandle(inode uint64) (fh *FileHandle, found 
 
 // MarkInodeRenamed sets isRenamed on any file handle associated with the
 // given inode.  This prevents the async flush from recreating a renamed
-// file's metadata under its old path.
-func (i *FileHandleToInode) MarkInodeRenamed(inode uint64) {
+// file's metadata under its old path. The returned func puts back the mark
+// as it was, for a rename the filer refused.
+func (i *FileHandleToInode) MarkInodeRenamed(inode uint64) (undo func()) {
 	i.RLock()
 	defer i.RUnlock()
-	if fh, ok := i.inode2fh[inode]; ok {
-		fh.isRenamed = true
+	fh, ok := i.inode2fh[inode]
+	if !ok {
+		return func() {}
 	}
+	was := fh.isRenamed
+	fh.isRenamed = true
+	return func() { fh.isRenamed = was }
 }
 
 // AcquireFileHandle fully initializes a handle — entry and the log position it

@@ -407,6 +407,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	//   2. writebackCache — close() triggered async flush, handle released.
 	// The filer rename will fail with ENOENT unless we flush/wait first.
 	sourceInode, sourceMapped := wfs.inodeToPath.GetInode(oldPath)
+	unmarkSource := func() {}
 	if sourceMapped {
 		// Case 1: handle still open with deferred metadata — flush synchronously
 		// BEFORE any async flush interference.
@@ -423,13 +424,13 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		// Mark ALL handles for this inode as renamed so the async flush
 		// skips old-path metadata creation (which would re-insert the
 		// renamed entry into the meta cache after rename events clean it up).
-		wfs.fhMap.MarkInodeRenamed(sourceInode)
+		unmarkSource = wfs.fhMap.MarkInodeRenamed(sourceInode)
 		wfs.waitForPendingAsyncFlush(context.Background(), sourceInode)
 	} else if oldEntry != nil && oldEntry.Attributes != nil && oldEntry.Attributes.Inode != 0 {
 		// GetInode failed (Forget already removed the mapping), but the
 		// entry's stored inode can still identify pending async flushes.
 		sourceInode = oldEntry.Attributes.Inode
-		wfs.fhMap.MarkInodeRenamed(sourceInode)
+		unmarkSource = wfs.fhMap.MarkInodeRenamed(sourceInode)
 		wfs.waitForPendingAsyncFlush(context.Background(), sourceInode)
 	}
 
@@ -492,7 +493,10 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		// numeric values differ between Linux and macOS).
 		msg := err.Error()
 		if strings.Contains(msg, filer_pb.ErrEntryAlreadyExists.Error()) {
-			return fuse.Status(syscall.EEXIST) // RENAME_NOREPLACE onto an existing name
+			// RENAME_NOREPLACE onto an existing name: nothing moved, so the
+			// source's handle publishes under its name again.
+			unmarkSource()
+			return fuse.Status(syscall.EEXIST)
 		}
 		if strings.Contains(msg, "not found") || strings.Contains(msg, filer_pb.ErrNotFound.Error()) {
 			return fuse.Status(syscall.ENOENT)
