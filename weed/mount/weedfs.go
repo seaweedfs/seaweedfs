@@ -1298,7 +1298,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	}
 	// The kernel still resolves the name to the inode whose handle just lost
 	// it, for as long as it trusts its lookup. With that lookup dropped, a
-	// call by path reaches the file that has the name now.
+	// call by path reaches the file that has the name now, or none.
 	if detached {
 		wfs.invalidateKernelEntry(invalidation.Path)
 	}
@@ -1390,8 +1390,8 @@ func (wfs *WFS) ownEvent(invalidation meta_cache.EntryInvalidation) bool {
 // bookkeeping, and the caller moves the table only for inodes without one. Any
 // inode a rename destroyed comes back for the caller to mark, since marking it
 // here would hold two handle locks at once. detached reports that the handle's
-// inode gave the event's path up to another file, for the caller to tell the
-// kernel once the handle's locks are released.
+// inode gave the event's path up, to another file or to a delete, for the
+// caller to tell the kernel once the handle's locks are released.
 func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidation) (handled bool, replacedInode uint64, detached bool) {
 	filePath, eventEntry, eventTsNs := invalidation.Path, invalidation.Entry, invalidation.TsNs
 	inode, inodeFound := wfs.inodeToPath.GetInode(filePath)
@@ -1508,9 +1508,14 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			// The next flush reads the survivor's stored entry before
 			// publishing, so the version stays where it was.
 			if len(invalidation.LiveHardLinkId) > 0 && wfs.followSurvivingLink(fh, inode, filePath) {
+				detached = true
 				fh.linkRefresh = invalidation.LiveHardLinkId
 				return
 			}
+			// No name left here: the inode gives this one up, as after a
+			// local unlink. A file created at the name later is another
+			// file, and gets an inode and a handle of its own.
+			detached = wfs.inodeToPath.RemovePathOf(inode, filePath)
 			fh.isDeleted = true
 			fh.deleteEpoch++
 		}
@@ -1619,6 +1624,19 @@ func (wfs *WFS) followSurvivingLink(fh *FileHandle, owner uint64, removed util.F
 		wfs.readAuth.TrackHandle(survivor, fh)
 	}
 	return ok
+}
+
+// releaseDeletedName takes path off an inode whose open handle is marked
+// deleted. That handle's flushes are skipped, so a file created at the name
+// must not share it: the create then gets an inode and a handle of its own.
+func (wfs *WFS) releaseDeletedName(path util.FullPath) {
+	inode, found := wfs.inodeToPath.GetInode(path)
+	if !found {
+		return
+	}
+	if fh, open := wfs.fhMap.FindFileHandle(inode); open && wfs.handleDeleted(fh) {
+		wfs.inodeToPath.RemovePathOf(inode, path)
+	}
 }
 
 func (wfs *WFS) LookupFn() wdclient.LookupFileIdFunctionType {
