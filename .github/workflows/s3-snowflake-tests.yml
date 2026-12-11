@@ -17,6 +17,7 @@ on:
       - 'test/s3/snowflake/**'
       - 'go.mod'
       - 'go.sum'
+      - '.github/maven-settings.xml'
       - '.github/workflows/s3-snowflake-tests.yml'
   pull_request:
     branches: [ master ]
@@ -34,6 +35,7 @@ on:
       - 'test/s3/snowflake/**'
       - 'go.mod'
       - 'go.sum'
+      - '.github/maven-settings.xml'
       - '.github/workflows/s3-snowflake-tests.yml'
 
 concurrency:
@@ -87,7 +89,7 @@ jobs:
       - name: Run Snowflake S3Compat API tests
         timeout-minutes: 20
         env:
-          MAVEN_ARGS: -ntp -s ${{ github.workspace }}/test/s3/snowflake/maven-settings.xml
+          MAVEN_ARGS: -ntp -s ${{ github.workspace }}/.github/maven-settings.xml
         run: |
           # Starts weed server, creates the buckets/objects the suite needs,
           # clones the upstream suite, and runs mvn -Dtest=S3CompatApiTest.

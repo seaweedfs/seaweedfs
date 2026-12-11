@@ -1,7 +1,9 @@
 package s3api
 
 import (
+	"bytes"
 	"errors"
+	"maps"
 	"net/http"
 	"strings"
 
@@ -25,6 +27,13 @@ import (
 // demoted to a plain directory when children remain. Listings need no version lookup
 // to tell what a directory stands for, and a bucket made of directory markers costs
 // the same to list versioned as unversioned.
+
+// isDirectoryMarkerEntry reports whether a directory entry holds the marker of
+// "<dir>/". The object "dir" (a prefix object), a file promoted to a directory
+// and data kept only remotely belong to the key without the slash instead.
+func isDirectoryMarkerEntry(entry *filer_pb.Entry) bool {
+	return entry != nil && entry.IsDirectory && !entry.IsPrefixObject() && len(entry.GetChunks()) == 0 && !entry.IsInRemoteOnly()
+}
 
 // deleteDirectoryMarker removes the key "<dir>/". Callers hold the object write lock,
 // so the entry this decides about cannot change between the read and the delete.
@@ -173,7 +182,7 @@ func (s3a *S3ApiServer) checkDirectoryMarker(entry *filer_pb.Entry, bucket, obje
 	switch {
 	case s3a.isVersionFileKey(strings.TrimSuffix(strings.TrimPrefix(object, "/"), "/"), entry.Extended):
 		return false, s3err.ErrAccessDenied
-	case !entry.IsDirectory || entry.IsPrefixObject() || len(entry.GetChunks()) > 0 || entry.IsInRemoteOnly():
+	case !isDirectoryMarkerEntry(entry):
 		// The object "dir", or a file promoted to a directory: "dir/" does not name its data.
 		glog.V(2).Infof("deleteDirectoryMarker: %s/%s holds uploaded data, leaving it alone", bucket, object)
 		return false, s3err.ErrNone
@@ -188,4 +197,105 @@ func (s3a *S3ApiServer) checkDirectoryMarker(entry *filer_pb.Entry, bucket, obje
 		return false, s3err.ErrAccessDenied
 	}
 	return true, s3err.ErrNone
+}
+
+// checkDirectoryMarkerWrite decides, under the key's write lock, whether the
+// marker "<dir>/" may be written over the entry at dir/name. The write replaces
+// that entry, which may also hold the object "dir" (see isDirectoryMarkerEntry).
+// Replacing it would delete that object, so the marker is refused there as it is
+// over a plain file "dir". A lock recorded on the entry itself stands in the way
+// too -- not the latest version, which a versioned write of the key may add to.
+func (s3a *S3ApiServer) checkDirectoryMarkerWrite(r *http.Request, bucket, object, dir, name string, objectLockEnabled bool) s3err.ErrorCode {
+	// The create commits on the key's write owner (it carries a condition), so
+	// the check reads there too.
+	existing, err := s3a.getObjectScopedEntryRoutedByKey(bucket, strings.TrimSuffix(object, "/"), dir, name)
+	switch {
+	case errors.Is(err, filer_pb.ErrNotFound):
+	case err != nil:
+		glog.Errorf("checkDirectoryMarkerWrite: cannot read %s/%s: %v", bucket, object, err)
+		return s3err.ErrInternalError
+	case !isDirectoryMarkerEntry(existing):
+		return s3err.ErrExistingObjectIsFile
+	}
+	if !objectLockEnabled {
+		return s3err.ErrNone
+	}
+	// A legal hold is written through the default filer, which may not have
+	// passed it on to the owner yet, so the lock is checked on the entry there, as
+	// it was before the create moved to the owner. The create's condition checks
+	// the owner's entry when it commits.
+	local, err := s3a.getEntry(dir, name)
+	switch {
+	case errors.Is(err, filer_pb.ErrNotFound):
+		return s3err.ErrNone
+	case err != nil:
+		glog.Errorf("checkDirectoryMarkerWrite: cannot read %s/%s: %v", bucket, object, err)
+		return s3err.ErrInternalError
+	}
+	if lockErr := s3a.enforceObjectLockOnEntry(local, bucket, object, "", s3a.evaluateGovernanceBypassRequest(r, bucket, object)); lockErr != nil {
+		glog.V(2).Infof("checkDirectoryMarkerWrite: %s/%s is locked: %v", bucket, object, lockErr)
+		return s3err.ErrAccessDenied
+	}
+	return s3err.ErrNone
+}
+
+// directoryMarkerCondition is what a marker's create commits under on the owner:
+// the entry still holds no object data, with no prefix-object mark and no chunks
+// (the parts of isDirectoryMarkerEntry a write can add after the check), and in a
+// bucket with object lock no legal hold or retention the request cannot bypass.
+// So an object or a lock that reaches the entry after the check fails the create
+// rather than being replaced. An absent entry passes. Data kept only remotely has
+// no clause, and is caught by the check alone; neither tells an unmarked entry
+// holding inline content from a marker with a body, which DELETE of "dir/"
+// removes the same way.
+func (s3a *S3ApiServer) directoryMarkerCondition(r *http.Request, bucket, object string, objectLockEnabled bool) *filer_pb.WriteCondition {
+	cond := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+		{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: s3_constants.SeaweedFSPrefixObject, ExtValue: "true"},
+		{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL},
+	}}
+	if objectLockEnabled {
+		cond.Clauses = append(cond.Clauses, wormDeleteCondition(true, s3a.evaluateGovernanceBypassRequest(r, bucket, object)).Clauses...)
+	}
+	return cond
+}
+
+// directoryMarkerWriteError maps a failed marker create to its S3 error. A failed
+// condition means the entry came to hold an object or, with object lock, a lock.
+// The lock may be the marker's own: a create whose reply was lost is sent again,
+// and the replay meets the marker an attempt in sent stored. Otherwise running
+// the check again tells which; a lock it cannot see is the owner's.
+func (s3a *S3ApiServer) directoryMarkerWriteError(r *http.Request, err error, bucket, object, dir, name string, objectLockEnabled bool, sent []*filer_pb.Entry) s3err.ErrorCode {
+	if !errors.Is(err, filer_pb.ErrPreconditionFailed) {
+		return filerErrorToS3Error(err)
+	}
+	if !objectLockEnabled {
+		return s3err.ErrExistingObjectIsFile
+	}
+	stored, readErr := s3a.getObjectScopedEntryRoutedByKey(bucket, strings.TrimSuffix(object, "/"), dir, name)
+	switch {
+	case readErr == nil && isSentDirectoryMarker(stored, sent):
+		return s3err.ErrNone
+	case readErr != nil && !errors.Is(readErr, filer_pb.ErrNotFound):
+		glog.Errorf("directoryMarkerWriteError: cannot read %s/%s: %v", bucket, object, readErr)
+		return s3err.ErrInternalError
+	}
+	if code := s3a.checkDirectoryMarkerWrite(r, bucket, object, dir, name, objectLockEnabled); code != s3err.ErrNone {
+		return code
+	}
+	return s3err.ErrAccessDenied
+}
+
+// isSentDirectoryMarker reports whether stored is the marker one of the creates
+// in sent wrote, with the same body and metadata.
+func isSentDirectoryMarker(stored *filer_pb.Entry, sent []*filer_pb.Entry) bool {
+	if !isDirectoryMarkerEntry(stored) {
+		return false
+	}
+	for _, entry := range sent {
+		if bytes.Equal(stored.Content, entry.Content) && stored.GetAttributes().GetMime() == entry.GetAttributes().GetMime() &&
+			maps.EqualFunc(stored.Extended, entry.Extended, bytes.Equal) {
+			return true
+		}
+	}
+	return false
 }

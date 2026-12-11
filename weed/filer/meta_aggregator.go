@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -55,6 +56,10 @@ type MetaAggregator struct {
 	// started failing to connect; see notePeerUnreachable. Guarded by
 	// peerChansLock, so a removed peer's exiting loop cannot recreate it.
 	peerUnreachableSinceNs map[pb.ServerAddress]int64
+	// peerRelistedSeq counts master adds for peers already followed, so a
+	// membership lookup that raced one does not drop the peer. Guarded by
+	// peerChansLock.
+	peerRelistedSeq uint64
 	// peerSharesStore marks followed peers whose store signature matched this
 	// filer's when their subscription last connected. Guarded by peerChansLock.
 	peerSharesStore map[pb.ServerAddress]bool
@@ -89,6 +94,9 @@ type MetaAggregator struct {
 	// peerLogDirLister is replaceable so a test can serve a peer's log files
 	// without a live peer.
 	peerLogDirLister func(ctx context.Context, peer pb.ServerAddress, dir util.FullPath, startFileName string, inclusive bool) ([]*Entry, error)
+	// peerMembershipLister is replaceable so a test can answer for the master
+	// without a live one.
+	peerMembershipLister func(ctx context.Context) ([]*master_pb.ClusterNodeUpdate, error)
 	// stopped is set under peerChansLock by Shutdown; OnPeerUpdate then
 	// rejects adds so no subscription can outlive the shutdown wait and run
 	// against a store Filer.Shutdown has already closed.
@@ -113,6 +121,7 @@ func NewMetaAggregator(filer *Filer, self pb.ServerAddress, grpcDialOption grpc.
 	}
 	t.peerSubscribeLoop = t.loopSubscribeToOneFiler
 	t.peerLogDirLister = t.readPeerLogDir
+	t.peerMembershipLister = t.listMasterFilers
 	// nil notifyFn: aggregated subscribers wake through the buffer's
 	// subscriber channels, not a cond.
 	t.MetaLogBuffer = log_buffer.NewLogBuffer("aggr", LogFlushInterval, nil, nil, nil)
@@ -135,6 +144,9 @@ func (ma *MetaAggregator) OnPeerUpdate(update *master_pb.ClusterNodeUpdate, star
 		// the peer is already followed, restarting would only lose the events
 		// in between
 		if _, found := ma.peerChans[address]; found {
+			// the master lists the peer: a membership lookup that raced
+			// this add must not drop it
+			ma.peerRelistedSeq++
 			return
 		}
 		stopChan := make(chan struct{})
@@ -152,16 +164,21 @@ func (ma *MetaAggregator) OnPeerUpdate(update *master_pb.ClusterNodeUpdate, star
 			ma.peerSubscribeLoop(ma.filer, ma.self, address, startFrom, stopChan)
 		}()
 	} else {
-		if prevChan, found := ma.peerChans[address]; found {
-			close(prevChan)
-			delete(ma.peerChans, address)
-		}
-		delete(ma.peerUnreachableSinceNs, address)
-		delete(ma.peerSharesStore, address)
-		// Only mark: dropping the watermarks at once would let subscribers
-		// advance past a flapping peer's unflushed events (see peerRemovedAtNs).
-		ma.markPeerWatermarkRemoved(address)
+		ma.removePeerLocked(address)
 	}
+}
+
+// removePeerLocked stops following peer. Caller holds peerChansLock.
+func (ma *MetaAggregator) removePeerLocked(address pb.ServerAddress) {
+	if prevChan, found := ma.peerChans[address]; found {
+		close(prevChan)
+		delete(ma.peerChans, address)
+	}
+	delete(ma.peerUnreachableSinceNs, address)
+	delete(ma.peerSharesStore, address)
+	// Only mark: dropping the watermarks at once would let subscribers
+	// advance past a flapping peer's unflushed events (see peerRemovedAtNs).
+	ma.markPeerWatermarkRemoved(address)
 }
 
 // peerWatermarkRemovalGrace is how long a removed peer keeps participating
@@ -199,6 +216,76 @@ func (ma *MetaAggregator) notePeerUnreachable(peer pb.ServerAddress, stopChan <-
 		since = nowNs
 	}
 	return nowNs-since >= int64(peerUnreachableRemovalAfter) && ma.markPeerWatermarkRemoved(peer)
+}
+
+// dropPeerIfUnlisted stops following peer once it has been unreachable for
+// peerUnreachableRemovalAfter and the master leader this filer is connected
+// to no longer lists it. Its removal was lost, usually because the peer died
+// together with the leader that would have broadcast it, and the membership
+// a new leader sends on reconnect only adds the filers it has. A peer the
+// master still lists, such as one only partitioned from this filer, keeps
+// being followed. Reports whether it asked the master.
+func (ma *MetaAggregator) dropPeerIfUnlisted(peer pb.ServerAddress, stopChan <-chan struct{}, nowNs int64) bool {
+	ma.peerChansLock.Lock()
+	since, failing := ma.peerUnreachableSinceNs[peer]
+	followed := ma.peerChans[peer] == stopChan
+	relistedSeq := ma.peerRelistedSeq
+	ma.peerChansLock.Unlock()
+	if !followed || !failing || nowNs-since < int64(peerUnreachableRemovalAfter) {
+		return false
+	}
+
+	// cancelled on stopChan too, so a removal or shutdown does not wait out
+	// a lookup that is waiting for a master
+	ctx, cancel := context.WithTimeout(context.Background(), peerLookupTimeout)
+	go func() {
+		select {
+		case <-stopChan:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	nodes, err := ma.peerMembershipLister(ctx)
+	cancel()
+	if err != nil {
+		glog.V(1).Infof("ask the master whether unreachable peer %s is still a filer: %v", peer, err)
+		return true
+	}
+	selfListed := false
+	for _, node := range nodes {
+		address := pb.ServerAddress(node.Address)
+		if address.Equals(peer) {
+			return true
+		}
+		if address.Equals(ma.self) {
+			selfListed = true
+		}
+	}
+	// a leader that does not list this filer has not settled its membership
+	if !selfListed {
+		return true
+	}
+
+	ma.peerChansLock.Lock()
+	defer ma.peerChansLock.Unlock()
+	// a master add or a successful connection since the check keeps the peer
+	if current, still := ma.peerUnreachableSinceNs[peer]; ma.peerChans[peer] != stopChan || !still || current != since || ma.peerRelistedSeq != relistedSeq {
+		return true
+	}
+	glog.V(0).Infof("peer %s unreachable for %v and no longer listed by the master, treating it as removed", peer, time.Duration(nowNs-since).Round(time.Second))
+	ma.removePeerLocked(peer)
+	return true
+}
+
+// listMasterFilers lists the filers of this filer's group known to the
+// master leader it is connected to.
+func (ma *MetaAggregator) listMasterFilers(ctx context.Context) ([]*master_pb.ClusterNodeUpdate, error) {
+	mc := ma.filer.MasterClient
+	leader := mc.GetMaster(ctx)
+	if leader == "" {
+		return nil, fmt.Errorf("not connected to a master leader")
+	}
+	return cluster.ListExistingPeerUpdates(ctx, leader, ma.filer.masterGrpcDialOption(), mc.FilerGroup, cluster.FilerType)
 }
 
 // notePeerReachable tracks peer again after a successful connection, from a
@@ -638,6 +725,7 @@ func (ma *MetaAggregator) Shutdown() {
 
 func (ma *MetaAggregator) loopSubscribeToOneFiler(f *Filer, self pb.ServerAddress, peer pb.ServerAddress, startFrom time.Time, stopChan chan struct{}) {
 	lastTsNs := startFrom.UnixNano()
+	var membershipCheckedAt time.Time
 	for {
 		glog.V(0).Infof("loopSubscribeToOneFiler read %s start from %v %d", peer, time.Unix(0, lastTsNs), lastTsNs)
 		nextLastTsNs, err := ma.doSubscribeToOneFiler(f, self, peer, lastTsNs, stopChan)
@@ -656,8 +744,15 @@ func (ma *MetaAggregator) loopSubscribeToOneFiler(f *Filer, self pb.ServerAddres
 				errLvl = glog.Level(4)
 			}
 			glog.V(errLvl).Infof("subscribing remote %s meta change: %v", peer, err)
-			if errors.Is(err, errPeerUnreachable) && ma.notePeerUnreachable(peer, stopChan, time.Now().UnixNano()) {
-				glog.V(0).Infof("peer %s unreachable for %v, treating it as removed until it answers", peer, peerUnreachableRemovalAfter)
+			if errors.Is(err, errPeerUnreachable) {
+				now := time.Now()
+				if ma.notePeerUnreachable(peer, stopChan, now.UnixNano()) {
+					glog.V(0).Infof("peer %s unreachable for %v, treating it as removed until it answers", peer, peerUnreachableRemovalAfter)
+				}
+				// ask the master at most once per bound while the outage lasts
+				if now.Sub(membershipCheckedAt) >= peerUnreachableRemovalAfter && ma.dropPeerIfUnlisted(peer, stopChan, now.UnixNano()) {
+					membershipCheckedAt = now
+				}
 			}
 		}
 		if lastTsNs < nextLastTsNs {

@@ -256,30 +256,13 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		}
 		dirPath := s3a.toFilerPath(bucket, memberKey)
 		dirName, entryName := path.Dir(dirPath), path.Base(dirPath)
-		// mkdir replaces an existing marker outright, so a lock recorded on the
-		// entry itself is checked under the same lock the replacement takes,
-		// mirroring the explicit-directory branch of PutObjectHandler.
+		// The marker replaces the entry at the path, as in the explicit-directory
+		// branch of PutObjectHandler.
 		markerCode := s3a.withObjectWriteLock(bucket, memberKey, func() s3err.ErrorCode {
-			if !objectLockEnabled {
-				return s3err.ErrNone
-			}
-			// mkdir replaces the entry on the default filer, so the lock check
-			// must read there too — a routed read can miss a marker the owner
-			// has not received yet.
-			existing, existErr := s3a.getEntry(dirName, entryName)
-			if errors.Is(existErr, filer_pb.ErrNotFound) {
-				return s3err.ErrNone
-			}
-			if existErr != nil {
-				glog.Errorf("extractZipObject: cannot read existing marker %s/%s: %v", bucket, memberKey, existErr)
-				return s3err.ErrInternalError
-			}
-			if lockErr := s3a.enforceObjectLockOnEntry(existing, bucket, memberKey, "", s3a.evaluateGovernanceBypassRequest(r, bucket, memberKey)); lockErr != nil {
-				return s3err.ErrAccessDenied
-			}
-			return s3err.ErrNone
+			return s3a.checkDirectoryMarkerWrite(r, bucket, memberKey, dirName, entryName, objectLockEnabled)
 		}, func() s3err.ErrorCode {
-			mkErr := s3a.mkdir(dirName, entryName, func(entry *filer_pb.Entry) {
+			var sent []*filer_pb.Entry
+			mkErr := s3a.mkdirIf(dirName, entryName, s3a.directoryMarkerCondition(r, bucket, memberKey, objectLockEnabled), func(entry *filer_pb.Entry) {
 				entry.Attributes.Mime = s3_constants.FolderMimeType
 				if storageClass != "" {
 					if entry.Extended == nil {
@@ -292,8 +275,9 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 				if lockErr := s3a.extractObjectLockMetadataFromRequest(r, entry); lockErr != nil {
 					glog.Errorf("extractZipObject: object lock metadata for %s/%s: %v", bucket, memberKey, lockErr)
 				}
+				sent = append(sent, entry)
 			})
-			return filerErrorToS3Error(mkErr)
+			return s3a.directoryMarkerWriteError(r, mkErr, bucket, memberKey, dirName, entryName, objectLockEnabled, sent)
 		})
 		if markerCode != s3err.ErrNone {
 			result.Errors = append(result.Errors, memberKey+": "+s3err.GetAPIError(markerCode).Code)
