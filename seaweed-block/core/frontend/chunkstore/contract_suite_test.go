@@ -36,8 +36,10 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
@@ -135,6 +137,7 @@ var contractCells = []contractCell{
 	{"C_DeleteMissing", cellDeleteMissing},
 	{"CAS_ExpectedExtended", cellExpectedExtended},
 	{"E8_IfChunksEqual", cellIfChunksEqual},
+	{"CAS_RepairDeleteIntent", cellRepairDeleteIntent},
 	{"E1_LateFreeAfterDelete", cellLateFreeAfterDelete},
 	{"E1_LateFreeAfterDroppingUpdate", cellLateFreeAfterDroppingUpdate},
 	{"E5_CapacityRefusal", cellCapacityRefusal},
@@ -234,8 +237,8 @@ func memContractTargetWith(t *testing.T, degradedGrowth bool, assignMode string)
 				y.(interface{ SetCap(int64, int) }).SetCap(1<<20, 0)
 			}
 			tp := contractTopology{
-				blobs:          y.(interface{ Blobs() Blobs }).Blobs(),
-				copyRacks:      func(_ *testing.T, fid string, _ int) []string { return mt.CopyRacks(fid) },
+				blobs:     y.(interface{ Blobs() Blobs }).Blobs(),
+				copyRacks: func(_ *testing.T, fid string, _ int) []string { return mt.CopyRacks(fid) },
 				stopRackC: func(*testing.T) {
 					mt.SetTopology([]string{"rackA", "rackB"}, 3, degradedGrowth)
 					if assignMode == memAssignHangsAfterStop {
@@ -1429,4 +1432,122 @@ func cellSlotCapacityTwin(t *testing.T, tg contractTarget, dir string) {
 			others = append(others, err.Error())
 		}
 	}
+}
+
+func cellRepairDeleteIntent(t *testing.T, tg contractTarget, dir string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cat, err := NewBCatalog(tg.filer, tg.blobs, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat.ProbeChunkGuard(ctx)
+	if cat.MetadataGuard() != MetadataGuardChunks {
+		t.Fatal("repair needs an enforced chunk condition")
+	}
+	v := newRef(t, "repair")
+	if _, err := cat.CreateVolume(ctx, v, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
+		t.Fatal(err)
+	}
+	commitSnapshot(t, cat, v, make([]byte, 4096), "daily")
+	st, err := cat.Store(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, found, err := st.ReadHead(ctx)
+	if err != nil || !found {
+		t.Fatalf("snapshot HEAD: %v %v", found, err)
+	}
+	stamped, _, err := h.StampSnapshotGenerations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateHead(ctx, h.Gen, stamped, layout.CauseSnapshotUnchanged); err != nil {
+		t.Fatal(err)
+	}
+	op, err := st.AdmitSnapshotDeleteOperation(ctx, "repair-contract", "daily", SnapshotDeleteTarget(st, "daily", stamped.Snapshots["daily"].Gen))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done, err := cat.RunSnapshotDeleteOperation(ctx, v, op, nil); err != nil || done.State != "succeeded" {
+		t.Fatalf("publish intent: %+v %v", done, err)
+	}
+	h, found, err = st.ReadHead(ctx)
+	if err != nil || !found || h.List == nil {
+		t.Fatalf("intent HEAD: %v %v", found, err)
+	}
+	dir, name := intentPage(t, st, h)
+	stale, err := tg.filer.LookupEntry(ctx, dir, name)
+	if err != nil || len(stale.GetChunks()) != 1 {
+		t.Fatalf("published page must have one needle: %v %v", stale, err)
+	}
+	oldFID := stale.GetChunks()[0].GetFileId()
+	raw, err := tg.blobs.Get(ctx, oldFID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// L2: a stale, legacy metadata writer retained the old whole entry
+	// across deletion and recreation. Its tag-only conditional update
+	// reinstalls the old FID while the free queue reclaims the old needle.
+	if err := tg.filer.DeleteEntry(ctx, dir, name, nil); err != nil {
+		t.Fatal(err)
+	}
+	freshFID, err := tg.blobs.Put(ctx, raw)
+	if err != nil || freshFID == oldFID {
+		t.Fatalf("recreate with fresh needle: %q %v", freshFID, err)
+	}
+	fresh := proto.Clone(stale).(*filerpb.Entry)
+	fresh.Chunks[0].FileId = freshFID
+	if err := tg.filer.CreateEntry(ctx, dir, fresh, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := tg.filer.UpdateEntry(ctx, dir, stale, ctExp(layoutVolume, v.ID.String(), layoutSession, string(stale.Extended[layoutSession]))); err != nil {
+		t.Fatalf("legacy stale write: %v", err)
+	}
+	ctFreed(t, tg, oldFID)
+	gotPage, err := tg.filer.LookupEntry(ctx, dir, name)
+	if err != nil || !fidsEqual(entryFids(gotPage), []string{oldFID}) {
+		t.Fatalf("L2 must retain the entry pointing at the freed needle: %v %v", gotPage, err)
+	}
+	expect, err := layout.InspectDeleteIntent(ctx, st)
+	if err != nil || expect.Gen != h.Gen {
+		t.Fatalf("inspect: %+v %v", expect, err)
+	}
+	// A separate writer publishes after the final read but before the repair
+	// CAS reaches the filer. The actual filer must reject that stale CAS.
+	raced := &repairContractRace{Filer: st.f, beforeCAS: func() error {
+		return st.UpdateHead(ctx, h.Gen, h, layout.CauseSnapshotUnchanged)
+	}}
+	raceStore := *st
+	raceStore.f = raced
+	if _, err := layout.RunRepairDeleteIntent(ctx, &raceStore, expect); !errors.Is(err, layout.ErrPrecondition) {
+		t.Fatalf("stale CAS: %v", err)
+	}
+	expect, err = layout.InspectDeleteIntent(ctx, st)
+	if err != nil || expect.Gen != h.Gen+1 {
+		t.Fatalf("inspect after race: %+v %v", expect, err)
+	}
+	after, err := layout.RunRepairDeleteIntent(ctx, st, expect)
+	if err != nil || after.Gen != expect.Gen+1 || after.List != nil {
+		t.Fatalf("repair: %+v %v", after, err)
+	}
+	if _, err = layout.RunRepairDeleteIntent(ctx, st, expect); !errors.Is(err, layout.ErrPrecondition) {
+		t.Fatalf("stale replay: %v", err)
+	}
+	if got, err := st.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence); err != nil || got.State != "succeeded" {
+		t.Fatalf("delete receipt was changed: %+v %v", got, err)
+	}
+}
+
+type repairContractRace struct {
+	Filer
+	beforeCAS func() error
+}
+
+func (f *repairContractRace) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	if err := f.beforeCAS(); err != nil {
+		return fmt.Errorf("competing HEAD publication: %w", err)
+	}
+	return f.Filer.UpdateEntry(ctx, dir, e, expected)
 }

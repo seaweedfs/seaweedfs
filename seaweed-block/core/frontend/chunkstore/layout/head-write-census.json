@@ -21,7 +21,7 @@
     "version": "Head.Version (0 absent: the v1.0 format; 1: v1.1)",
     "current_bytes": "Head.CurrentBytes, the manifest size of Current (including nil: unknown)",
     "ext": "Head.Ext, the v1.1 extension object, written back verbatim by every writer that does not own an entry in it",
-    "list": "Head.List: admitted immutable chain context and current continuation; nil only after all page effects complete"
+    "list": "Head.List: admitted immutable chain context and current continuation; nil after all page effects complete or an explicit missing-page repair"
   },
   "notes": [
     "snapshots removal includes removal of its empty dependent list; snapshots with dependents cannot be removed.",
@@ -207,6 +207,13 @@
     },
     {
       "cause": "list-advance",
+      "kind": "update",
+      "may_change": [
+        "list"
+      ]
+    },
+    {
+      "cause": "repair-delete-intent",
       "kind": "update",
       "may_change": [
         "list"

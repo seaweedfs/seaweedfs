@@ -55,8 +55,8 @@ var ErrListPageMissing = errors.New("layout: list continuation is missing; work 
 var ErrIntentPageGone = errors.New("layout: the published delete intent's page is gone")
 
 // ListSlotRefusal refuses work that needs HEAD's list slot while h.List
-// holds a list. A snapshot delete intent whose page reads as missing (the
-// filer's not-found answer, as its consumption reads it) while HEAD, read
+// holds a list. A snapshot delete intent whose page reads as missing (a
+// definite absence of the filer entry or its sole needle) while HEAD, read
 // again after that answer, still names it at the same generation is
 // ErrIntentPageGone, naming the intent: cleaning removes a page only once
 // HEAD no longer reaches it. Anything else, a read error or a timeout

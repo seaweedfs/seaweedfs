@@ -97,7 +97,7 @@ func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunks
 
 func runOpsChunk(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return chunkFail("", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "expected cut|snapshot|snapshots|snapshot-delete|detach|show|usage|verify|volume-delete|restore|release|retain", false)
+		return chunkFail("", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "expected cut|snapshot|snapshots|snapshot-delete|detach|show|usage|verify|volume-delete|restore|release|retain|repair-intent", false)
 	}
 	switch args[0] {
 	case "cut":
@@ -108,6 +108,8 @@ func runOpsChunk(args []string, stdout, stderr io.Writer) int {
 		return chunkDetach(args[1:], stdout, stderr)
 	case "snapshots":
 		return chunkSnapshots(args[1:], stdout, stderr)
+	case "repair-intent":
+		return chunkRepairIntent(args[1:], stdout, stderr)
 	case "snapshot-delete":
 		return chunkSnapshotDelete(args[1:], stdout, stderr)
 	case "show":
