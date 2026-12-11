@@ -144,37 +144,59 @@ const appendFileInode = 77
 func newAppendFlush(t *testing.T, appendMode bool) (*WFS, *FileHandle, *appendFiler) {
 	t.Helper()
 	wfs := newInvalidateTestWFS(t)
-	wfs.option.ConcurrentWriters = 4
-	wfs.option.uniqueCacheDirForWrite = t.TempDir()
-	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	fake := attachAppendFiler(t, wfs)
 
-	base := &filer_pb.Entry{
+	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, appendBaseEntry(), 4000, 0, appendMode)
+	fh.setAuthoritativeBase(appendBaseEntry())
+	t.Cleanup(func() { wfs.ReleaseHandle(fh.fh) })
+
+	peerAppends(fake)
+	writeOwnRecord(t, fh)
+	return wfs, fh, fake
+}
+
+// appendBaseEntry is /dir/file holding firstRecord, as the filer acknowledged it.
+func appendBaseEntry() *filer_pb.Entry {
+	return &filer_pb.Entry{
 		Name:       "file",
 		Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(firstRecord)), FileMode: 0100644, Inode: appendFileInode},
 		Chunks:     []*filer_pb.FileChunk{{FileId: "4,01637037d6", Offset: 0, Size: uint64(len(firstRecord)), ModifiedTsNs: 1}},
 	}
-	fake := &appendFiler{slowDataFiler: slowDataFiler{volume: newVolumeStub(t)}, stored: proto.Clone(base).(*filer_pb.Entry),
+}
+
+// attachAppendFiler serves wfs's filer and volume calls from an appendFiler
+// holding appendBaseEntry, advertising the append conditions.
+func attachAppendFiler(t *testing.T, wfs *WFS) *appendFiler {
+	t.Helper()
+	wfs.option.ConcurrentWriters = 4
+	wfs.option.uniqueCacheDirForWrite = t.TempDir()
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	fake := &appendFiler{slowDataFiler: slowDataFiler{volume: newVolumeStub(t)}, stored: appendBaseEntry(),
 		capabilities: []string{filer_pb.CapabilityAppendConditions}}
 	startFakeFiler(t, wfs, fake)
 	wfs.option.VolumeServerAccess = "direct"
 	wfs.filerClient = wdclient.NewFilerClient(wfs.option.FilerAddresses, wfs.option.GrpcDialOption, "")
+	return fake
+}
 
-	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
-	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, proto.Clone(base).(*filer_pb.Entry), 4000, 0, appendMode)
-	fh.setAuthoritativeBase(proto.Clone(base).(*filer_pb.Entry))
-	t.Cleanup(func() { wfs.ReleaseHandle(fh.fh) })
-
+// peerAppends lets another mount append peerRecord at the filer.
+func peerAppends(fake *appendFiler) {
 	fake.mu.Lock()
 	appendChunks(fake.stored, &filer_pb.FileChunk{FileId: peerChunkFid, Size: uint64(len(peerRecord)), ModifiedTsNs: 2})
 	fake.mu.Unlock()
+}
 
+// writeOwnRecord writes ownRecord at the end fh knows, as the kernel does for
+// an O_APPEND write.
+func writeOwnRecord(t *testing.T, fh *FileHandle) {
+	t.Helper()
 	offset := int64(len(firstRecord))
 	if _, err := fh.dirtyPages.AddPage(offset, ownRecord, true, time.Now().UnixNano()); err != nil {
 		t.Fatalf("AddPage: %v", err)
 	}
 	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileSize = uint64(offset) + uint64(len(ownRecord)) })
 	fh.dirtyMetadata, fh.dirtyContent = true, true
-	return wfs, fh, fake
 }
 
 func flushAppendHandle(wfs *WFS, fh *FileHandle) fuse.Status {
