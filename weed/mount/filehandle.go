@@ -387,11 +387,12 @@ func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk, 
 		if f != nil && len(m.folds) < maxFailedFolds {
 			m.folds = append(m.folds[:len(m.folds):len(m.folds)], f)
 		}
-		if m.base == nil && entry != nil {
-			// The latest send is the likeliest on the filer: keep the newest.
+		if m.base == nil && entry != nil && (len(m.sends) == 0 || !proto.Equal(m.sends[len(m.sends)-1], entry)) {
+			// The filer refuses every send of the create after one it stored,
+			// so the first is the likeliest on it: keep it, and the newest.
 			m.sends = append(m.sends[:len(m.sends):len(m.sends)], proto.Clone(entry).(*filer_pb.Entry))
 			if len(m.sends) > maxFailedFolds {
-				m.sends = m.sends[len(m.sends)-maxFailedFolds:]
+				m.sends = append(m.sends[:1:1], m.sends[len(m.sends)-maxFailedFolds+1:]...)
 			}
 		}
 		if m.sent == nil {

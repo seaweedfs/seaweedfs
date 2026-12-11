@@ -263,6 +263,55 @@ func TestCreateWhoseAnswerWasLostInAnEarlierFlushSucceeds(t *testing.T) {
 	}
 }
 
+// Flushes of more data each failed while the filer did not answer, one of
+// them after the filer stored its create and lost the answer. Each failed
+// flush retries its send. The handle still knows the stored send when the
+// filer answers again.
+func TestCreateWhoseAnswerWasLostAmongFailedFlushesSucceeds(t *testing.T) {
+	oldSleep := metadataFlushSleep
+	metadataFlushSleep = func(context.Context, time.Duration) {}
+	t.Cleanup(func() { metadataFlushSleep = oldSleep })
+	for _, tc := range []struct {
+		name              string
+		storedBy, flushes int
+	}{
+		{"by the first flush", 0, maxFailedFolds + 1},
+		{"by a later flush", 1, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chunks := []*filer_pb.FileChunk{lostCreateChunk(1)}
+			fake := newLostCreateFiler(nil)
+			fake.stalled.Store(true)
+			fake.afterLost = func(s *lostCreateFiler) { s.stalled.Store(true) }
+			wfs, fh := newLostCreate(t, fake, chunks, nil)
+			for flush := 0; flush < tc.flushes; flush++ {
+				if flush > 0 {
+					chunks = append(chunks[:len(chunks):len(chunks)], lostCreateChunk(uint64(len(chunks)+1)))
+					fh.UpdateEntry(func(e *filer_pb.Entry) {
+						e.Chunks = chunks
+						e.Attributes.FileSize = filer.TotalSize(chunks)
+					})
+					fh.dirtyMetadata = true
+				}
+				if flush == tc.storedBy {
+					fake.lose.Store(1)
+					fake.stalled.Store(false)
+				}
+				if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code == fuse.OK {
+					t.Fatalf("flush %d succeeded; the test needs it to fail", flush)
+				}
+			}
+			fake.stalled.Store(false)
+			fh.dirtyMetadata = true
+
+			if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+				t.Fatalf("flush = %v, want OK: flush %d stored the create", code, tc.storedBy)
+			}
+			requirePublished(t, wfs, fake, fh, chunks, filer.TotalSize(chunks))
+		})
+	}
+}
+
 // Whatever does not prove the stored entry the handle's keeps the refusal.
 func TestCreateWhoseAnswerWasLostKeepsTheRefusalWithoutProof(t *testing.T) {
 	mine := []*filer_pb.FileChunk{lostCreateChunk(1), lostCreateChunk(2)}
@@ -540,12 +589,22 @@ func TestFailedFlushKeepsTheEntryOfAnUnpublishedCreate(t *testing.T) {
 	if sends := fh.markSince(nil).sends; len(sends) != 1 || sends[0].Attributes.Inode != 42 {
 		t.Fatalf("sends %v, want a copy of the entry sent", sends)
 	}
+	// Each flush retries its send.
 	for size := uint64(1); size <= maxFailedFolds+1; size++ {
-		fh.noteFailedFlush(nil, nil, &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{Inode: 42, FileSize: size}})
+		for range 2 {
+			fh.noteFailedFlush(nil, nil, &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{Inode: 42, FileSize: size}})
+		}
 	}
-	sends := fh.markSince(nil).sends
-	if len(sends) != maxFailedFolds || sends[len(sends)-1].Attributes.FileSize != maxFailedFolds+1 || sends[0].Attributes.FileSize != 2 {
-		t.Fatalf("kept %d sends from size %d to %d, want the newest %d", len(sends), sends[0].Attributes.FileSize, sends[len(sends)-1].Attributes.FileSize, maxFailedFolds)
+	want := []uint64{0}
+	for size := uint64(3); size <= maxFailedFolds+1; size++ {
+		want = append(want, size)
+	}
+	var kept []uint64
+	for _, e := range fh.markSince(nil).sends {
+		kept = append(kept, e.Attributes.FileSize)
+	}
+	if !reflect.DeepEqual(kept, want) {
+		t.Fatalf("kept sends of sizes %v, want the first and the newest: %v", kept, want)
 	}
 	base := &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{Inode: 42}}
 	fh.baseEntry.Store(base)
