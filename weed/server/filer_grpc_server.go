@@ -1477,7 +1477,35 @@ func mayReuseManifests(replaced *filer.Entry, newEntry *filer_pb.Entry) bool {
 		filer.HasChunkManifest(replaced.GetChunks())
 }
 
+// appendConditionRefused is an append that must_exist or expected_inode
+// refused before anything was stored.
+type appendConditionRefused struct{ st *status.Status }
+
+func (e *appendConditionRefused) Error() string { return e.st.Message() }
+
+// AppendToEntry appends chunks at the entry's end. With must_exist or
+// expected_inode set, NotFound and FailedPrecondition mean a refused condition
+// and nothing else, so the caller can tell "not placed" from an error whose
+// outcome it does not know: any other error that carries one of them is
+// reported as Aborted.
 func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
+	conditions := req.GetMustExist() || req.GetExpectedInode() != 0
+	resp, err := fs.appendToEntry(ctx, req)
+	if err == nil {
+		resp.ConditionsChecked = conditions
+		return resp, nil
+	}
+	var refused *appendConditionRefused
+	if errors.As(err, &refused) {
+		return nil, refused.st.Err()
+	}
+	if c := status.Code(err); conditions && (c == codes.NotFound || c == codes.FailedPrecondition) {
+		return nil, status.Errorf(codes.Aborted, "append to %s/%s: %v", req.GetDirectory(), req.GetEntryName(), err)
+	}
+	return resp, err
+}
+
+func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
 
 	glog.V(4).InfofCtx(ctx, "AppendToEntry %s/%s", req.GetDirectory(), req.GetEntryName())
 	fullpath := util.NewFullPath(req.Directory, req.EntryName)
@@ -1498,6 +1526,9 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 
 	var offset int64 = 0
 	entry, err := fs.filer.FindEntry(ctx, fullpath)
+	if err == filer_pb.ErrNotFound && req.GetMustExist() {
+		return nil, &appendConditionRefused{status.Newf(codes.NotFound, "append to %s: no entry", fullpath)}
+	}
 	if err == filer_pb.ErrNotFound {
 		entry = &filer.Entry{
 			FullPath: fullpath,
@@ -1511,6 +1542,9 @@ func (fs *FilerServer) AppendToEntry(ctx context.Context, req *filer_pb.AppendTo
 		}
 	} else if err != nil {
 		return nil, err
+	}
+	if inode := req.GetExpectedInode(); inode != 0 && entry.Attr.Inode != inode {
+		return nil, &appendConditionRefused{status.Newf(codes.FailedPrecondition, "stale inode for %s: expected %d, found %d", fullpath, inode, entry.Attr.Inode)}
 	}
 	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
 		return &filer_pb.AppendToEntryResponse{}, err
