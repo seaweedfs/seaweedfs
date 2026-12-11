@@ -38,7 +38,8 @@ import (
 //	                            the chunk list its uploads built, exists only in the handle.
 //	dirtyPages                  empty: unflushed data cannot be carried; a new page writer is built.
 //	appendUnsettled             empty: an append of unknown outcome is settled by this process first.
-//	nonAppendWrite              rebuilt: set, so the new process flushes the handle the ordinary way.
+//	nonAppendWrite              crosses as appends_only, its negation, so an absent word (an older
+//	                            sender) reads as set: not known, the ordinary flush.
 //	asyncFlushPending/Uid/Gid   empty: a deferred close flush has to finish first.
 //	dlmLock                     empty: a lease held by a live renewal goroutine of this process.
 //	entryChunkGroup, chunkViewStale, reader
@@ -164,6 +165,7 @@ func (wfs *WFS) exportFileHandles(e *handoverEncoder, handles []*FileHandle) err
 			DirtyContent:        fh.dirtyContent,
 			PendingAppend:       fh.pendingAppend,
 			PendingAppendOffset: fh.pendingAppendOffset,
+			AppendsOnly:         !fh.nonAppendWrite,
 		}
 		for id, appendMode := range fh.fhs {
 			rec.Opens = append(rec.Opens, &hpb.OpenFh{Fh: uint64(id), Append: appendMode})
@@ -322,8 +324,9 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	fh.contentType = rec.ContentType
 	fh.dirtyMetadata, fh.dirtyContent = rec.DirtyMetadata, rec.DirtyContent
 	fh.pendingAppend, fh.pendingAppendOffset = rec.PendingAppend, rec.PendingAppendOffset
-	// The record does not say which writes were appends: the ordinary flush.
-	fh.nonAppendWrite = true
+	// Only a positive word keeps the append path: a record without it does
+	// not say which writes were appends.
+	fh.nonAppendWrite = !rec.AppendsOnly
 	fh.entryVersionTsNs.Store(rec.VersionTsNs)
 	fh.entryVersionSignature.Store(rec.VersionSignature)
 	if wfs.option.WritebackCache {
