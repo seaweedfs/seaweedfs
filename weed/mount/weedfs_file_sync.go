@@ -666,22 +666,23 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 }
 
 // storedBySend reports whether stored is what a create that sent leaves on
-// the filer, and nothing since: the same file, a regular one with the inode
-// and creation time the create stamped; the mode, owner, modification time,
-// size, mime, user xattrs and inline content it sent; and the chunks it
-// sent, less only those later chunks hide (the filer drops them). A change
-// by anyone since, a chmod, a truncate, a write or an xattr, makes it
-// another entry, which the create must not be published over. unfolded is
-// sent with the handle's own manifests expanded, as stored comes.
+// the filer, and nothing since: the same file or directory, of the type sent,
+// with the inode and creation time the create stamped; the mode, owner,
+// modification time, size, mime, user xattrs and inline content it sent; and
+// the chunks it sent, less only those later chunks hide (the filer drops
+// them). A change by anyone since, a chmod, a truncate, a write or an xattr,
+// makes it another entry, which the create must not be published over.
+// unfolded is sent with the handle's own manifests expanded, as stored comes.
 //
 // Another file has the same inode and creation time only if it was created at
-// the same path in the same second (see AllocateInode), and then holds the
-// same attributes and content only if it is empty and made by the same user:
-// the state a create without O_EXCL leaves anyway. An O_EXCL create goes to
-// the filer at open, never through here, but in writeback mode, which assumes
-// one writer.
+// the same path in the same second (see AllocateInode). A create stamps its
+// modification time to the nanosecond (createStampNs), so another create's
+// entry differs from it there; one made without the stamp holds the same
+// attributes and content only if it is empty and made by the same user: the
+// state a create without O_EXCL leaves anyway. An exclusive create takes
+// only an entry with its stamp for its own (ownExclusiveCreate).
 func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
-	if stored == nil || sent == nil || unfolded == nil || stored.IsDirectory || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil {
+	if stored == nil || sent == nil || unfolded == nil || stored.IsDirectory != sent.IsDirectory || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil {
 		return false
 	}
 	a, b := sent.GetAttributes(), stored.GetAttributes()

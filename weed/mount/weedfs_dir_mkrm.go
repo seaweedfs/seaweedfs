@@ -33,7 +33,8 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		return s
 	}
 
-	now := time.Now().Unix()
+	createTime := time.Now()
+	now, nowNs := createTime.Unix(), createStampNs(createTime)
 
 	dirFullPath, code := wfs.inodeToPath.GetPath(in.NodeId)
 	if code != fuse.OK {
@@ -53,8 +54,10 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 		IsDirectory: true,
 		Attributes: &filer_pb.FuseAttributes{
 			Mtime:    now,
+			MtimeNs:  nowNs,
 			Crtime:   now,
 			Ctime:    now,
+			CtimeNs:  nowNs,
 			FileMode: uint32(os.ModeDir) | in.Mode,
 			Uid:      in.Uid,
 			Gid:      in.Gid,
@@ -89,6 +92,16 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 
 	glog.V(1).Infof("mkdir: %v", request)
 	resp, err := wfs.streamCreateEntry(context.Background(), request)
+	// A directory this mkdir stored before its answer was lost may hold what
+	// others put in it since: S3 and the filer's HTTP API create children
+	// without touching its times. It is not taken for empty below.
+	ownLost := false
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+		if stored, tsNs := wfs.ownExclusiveCreate(dirFullPath, newEntry); stored != nil {
+			glog.V(0).Infof("mkdir %s: %v, but the directory is this mkdir's own: its answer was lost", entryFullPath, err)
+			resp, err, ownLost = &filer_pb.CreateEntryResponse{MetadataEvent: ownCreateEvent(dirFullPath, stored, tsNs)}, nil, true
+		}
+	}
 	if err != nil {
 		glog.V(0).Infof("mkdir %s: %v", entryFullPath, err)
 	} else {
@@ -130,7 +143,9 @@ func (wfs *WFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out
 	// The newly created directory is guaranteed to be empty, so mark it as
 	// cached immediately to avoid a needless filer round-trip on the first
 	// Lookup or ReadDir inside this directory.
-	wfs.inodeToPath.MarkChildrenCached(entryFullPath)
+	if !ownLost {
+		wfs.inodeToPath.MarkChildrenCached(entryFullPath)
+	}
 
 	wfs.outputPbEntry(out, inode, newEntry)
 
