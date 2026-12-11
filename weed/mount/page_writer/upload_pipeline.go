@@ -1,9 +1,11 @@
 package page_writer
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,7 +30,8 @@ type UploadPipeline struct {
 	writableChunks      map[LogicChunkIndex]PageChunk
 	// sealedChunks holds, per logic chunk, the chunks sealed for upload and
 	// not yet unindexed, oldest first. A chunk sealed while an earlier one of
-	// the same index still uploads joins the list instead of replacing it.
+	// the same index still uploads joins the list instead of replacing it,
+	// and each leaves the list when its own upload is done.
 	sealedChunks        map[LogicChunkIndex][]*SealedChunk
 	activeReadChunks    map[LogicChunkIndex]int
 	readerCountCond     *sync.Cond
@@ -39,17 +42,22 @@ type UploadPipeline struct {
 type SealedChunk struct {
 	chunk            PageChunk
 	referenceCounter int // track uploading or reading processes
-	// uploaded is set, under chunksLock, once the upload has returned:
-	// saveToStorageFn has attached every interval it stored. An interval it
-	// failed to store is lost, and the error it records fails the file's
-	// later writes and flushes.
-	uploaded bool
+	// masked holds the file ranges that chunks sealed after this one wrote and
+	// have attached to the file while this one still uploads: a read takes
+	// those bytes from the stored chunks, not from this chunk's older copy.
+	// Guarded by chunksLock.
+	masked []fileRange
 	// accountant and chunkSize are captured when the chunk is sealed so
 	// FreeReference can release the global write-budget slot exactly once
 	// regardless of which code path triggers the final deref (normal
 	// upload completion or Shutdown).
 	accountant *WriteBufferAccountant
 	chunkSize  int64
+}
+
+// fileRange is a range of file offsets, [start, stop).
+type fileRange struct {
+	start, stop int64
 }
 
 func (sc *SealedChunk) FreeReference(messageOnFree string) {
@@ -289,8 +297,7 @@ func (up *UploadPipeline) memChunksAtCeiling() bool {
 // timestamp, and its swap slot is given back. The index keeps a single chunk:
 // a swap chunk sealed beside a new one in memory would upload the bytes the
 // refused write had overwritten under that write's timestamp, racing the
-// memory chunk's upload for them, and a later seal at the index would hide its
-// bytes from readers until it had uploaded.
+// memory chunk's upload for them.
 //
 // Like a new chunk, it first seals another chunk of the file while the file
 // holds more than swapRefusedWritableChunks, and one of its memory chunks at
@@ -356,7 +363,7 @@ func (up *UploadPipeline) MaybeReadDataAt(p []byte, off int64, tsNs int64) (maxS
 	// read from sealed chunks first, oldest first, so that bytes written
 	// again since an earlier seal come from the later chunk
 	for _, sealedChunk := range up.sealedChunks[logicChunkIndex] {
-		sealedMaxStop, readErr := sealedChunk.chunk.ReadDataAt(p, off, tsNs)
+		sealedMaxStop, readErr := sealedChunk.readUnmaskedAt(p, off, tsNs)
 		if readErr != nil {
 			return max(maxStop, sealedMaxStop), readErr
 		}
@@ -445,38 +452,83 @@ func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex Logic
 		// wait for readers
 		up.chunksLock.Lock()
 		defer up.chunksLock.Unlock()
-		sealedChunk.uploaded = true
 		for up.IsLocked(logicChunkIndex) {
 			up.readerCountCond.Wait()
 		}
 
-		// then remove from sealed chunks what has been uploaded, keeping
-		// the dirty pages of the chunks still uploading visible to readers
-		up.unindexUploadedLocked(logicChunkIndex)
+		// then remove from sealed chunks
+		up.unindexLocked(logicChunkIndex, sealedChunk)
 		sealedChunk.FreeReference(fmt.Sprintf("%s finished uploading chunk %d", up.filepath, logicChunkIndex))
 
 	})
 	up.chunksLock.Lock()
 }
 
-// unindexUploadedLocked drops the leading run of uploaded chunks from the
-// sealed chunks of logicChunkIndex. A chunk whose upload finished behind an
-// earlier one still uploading stays until that one is done: the earlier chunk
-// may hold older bytes of the same range, and a reader lays the sealed chunks
-// over the stored ones, so it would cover the newer bytes once only the stored
-// copy of them was left.
-func (up *UploadPipeline) unindexUploadedLocked(logicChunkIndex LogicChunkIndex) {
+// unindexLocked removes sealedChunk, whose upload is done, from the sealed
+// chunks of logicChunkIndex. The chunks sealed before it that still upload
+// stay readable, but their copies of the ranges it wrote are older than the
+// copy it has just attached, so a read must no longer take those from them.
+func (up *UploadPipeline) unindexLocked(logicChunkIndex LogicChunkIndex, sealedChunk *SealedChunk) {
 	sealed := up.sealedChunks[logicChunkIndex]
-	n := 0
-	for n < len(sealed) && sealed[n].uploaded {
-		sealed[n].FreeReference(fmt.Sprintf("%s unindex chunk %d", up.filepath, logicChunkIndex))
-		n++
+	pos := slices.Index(sealed, sealedChunk)
+	if pos < 0 {
+		return // Shutdown has dropped it
 	}
-	if n == len(sealed) {
+	if pos > 0 {
+		ranges := sealedChunk.chunk.writtenRanges()
+		for _, earlier := range sealed[:pos] {
+			earlier.addMasked(ranges)
+		}
+	}
+	sealedChunk.FreeReference(fmt.Sprintf("%s unindex chunk %d", up.filepath, logicChunkIndex))
+	if len(sealed) == 1 {
 		delete(up.sealedChunks, logicChunkIndex)
-	} else if n > 0 {
-		up.sealedChunks[logicChunkIndex] = append([]*SealedChunk(nil), sealed[n:]...)
+		return
 	}
+	up.sealedChunks[logicChunkIndex] = slices.Delete(slices.Clone(sealed), pos, pos+1)
+}
+
+// addMasked adds ranges to the chunk's masked ranges, which it keeps sorted
+// and merged.
+func (sc *SealedChunk) addMasked(ranges []fileRange) {
+	masked := append(sc.masked, ranges...)
+	slices.SortFunc(masked, func(a, b fileRange) int { return cmp.Compare(a.start, b.start) })
+	merged := masked[:0]
+	for _, r := range masked {
+		if n := len(merged); n > 0 && r.start <= merged[n-1].stop {
+			merged[n-1].stop = max(merged[n-1].stop, r.stop)
+			continue
+		}
+		merged = append(merged, r)
+	}
+	sc.masked = merged
+}
+
+// readUnmaskedAt lays the bytes the chunk holds over p, except in its masked
+// ranges, where p keeps what it has: the stored copy, written later.
+func (sc *SealedChunk) readUnmaskedAt(p []byte, off int64, tsNs int64) (maxStop int64, err error) {
+	stop := off + int64(len(p))
+	for _, r := range sc.masked {
+		if r.start <= off && stop <= r.stop {
+			return 0, nil // later chunks wrote all of it
+		}
+	}
+	type keptBytes struct {
+		at   int64
+		data []byte
+	}
+	var kept []keptBytes
+	for _, r := range sc.masked {
+		lo, hi := max(r.start, off), min(r.stop, stop)
+		if lo < hi {
+			kept = append(kept, keptBytes{lo, append([]byte(nil), p[lo-off:hi-off]...)})
+		}
+	}
+	maxStop, err = sc.chunk.ReadDataAt(p, off, tsNs)
+	for _, k := range kept {
+		copy(p[k.at-off:], k.data)
+	}
+	return maxStop, err
 }
 
 // EvictOneWritableChunk force-seals one writable chunk so the accountant's

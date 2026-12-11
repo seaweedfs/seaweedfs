@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/rand"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -41,8 +42,13 @@ func readAsMount(up *UploadPipeline, stored *storedFile, off int64, size int) ([
 	up.LockForRead(off, stop)
 	defer up.UnlockForRead(off, stop)
 
+	var intervals []storedInterval
 	stored.mu.Lock()
-	intervals := append([]storedInterval(nil), stored.intervals...)
+	for _, s := range stored.intervals {
+		if s.off < stop && off < s.off+int64(len(s.data)) {
+			intervals = append(intervals, s)
+		}
+	}
 	stored.mu.Unlock()
 	sort.SliceStable(intervals, func(i, j int) bool { return intervals[i].tsNs < intervals[j].tsNs })
 	for _, s := range intervals {
@@ -141,23 +147,13 @@ func waitSealedAt0(t *testing.T, up *UploadPipeline, want int) {
 	}
 }
 
-// waitUploadDoneAt0 waits until the sealed chunk at pos in index 0 has
-// finished its upload and dropped the upload's reference, keeping its slot.
-func waitUploadDoneAt0(t *testing.T, up *UploadPipeline, pos int) {
+func checkChunkKind(t *testing.T, up *UploadPipeline, inMemory bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		up.chunksLock.Lock()
-		sealed := up.sealedChunks[0]
-		done := len(sealed) > pos && sealed[pos].uploaded && sealed[pos].referenceCounter == 1
-		up.chunksLock.Unlock()
-		if done {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("sealed chunk %d of index 0 never finished its upload", pos)
-		}
-		time.Sleep(time.Millisecond)
+	up.chunksLock.Lock()
+	chunk := up.writableChunks[0]
+	up.chunksLock.Unlock()
+	if _, isMem := chunk.(*MemChunk); isMem != inMemory {
+		t.Fatalf("writable chunk is %T, want in memory = %v", chunk, inMemory)
 	}
 }
 
@@ -193,12 +189,9 @@ func TestMaybeReadDataAt_ReadsChunkSealedBeforeAnUploadingOne(t *testing.T) {
 
 	checkRead(t, up, saver, want)
 
-	// the later upload finishing first leaves both readable
+	// the later upload finishing first leaves the earlier chunk readable
 	saver.open(100)
-	waitUploadDoneAt0(t, up, 1)
-	if got := sealedAt0(up); got != 2 {
-		t.Fatalf("index 0 holds %d sealed chunks after the later upload, want 2", got)
-	}
+	waitSealedAt0(t, up, 1)
 	checkRead(t, up, saver, want)
 
 	saver.open(0)
@@ -206,19 +199,26 @@ func TestMaybeReadDataAt_ReadsChunkSealedBeforeAnUploadingOne(t *testing.T) {
 	checkRead(t, up, saver, want)
 }
 
-// Bytes written again after a seal come from the later chunk, also while the
-// later chunk is kept behind an earlier one that still uploads: were it
-// unindexed, the earlier chunk would lay its older bytes over the stored copy
-// of the newer ones.
+// Bytes written again after a seal come from the later chunk, also once the
+// later chunk's upload is done while the earlier one still uploads: the
+// earlier chunk must not lay its older copy over the stored newer one. Both
+// memory and swap chunks.
 func TestMaybeReadDataAt_LaterSealWinsOverlap(t *testing.T) {
+	t.Run("memory", func(t *testing.T) { testLaterSealWinsOverlap(t, true, "") })
+	t.Run("swap", func(t *testing.T) { testLaterSealWinsOverlap(t, false, t.TempDir()) })
+}
+
+func testLaterSealWinsOverlap(t *testing.T, inMemory bool, swapDir string) {
 	saver := newGatedSave(t, 0, 25)
-	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), 2*1024*1024, saver.save, 16, "", nil)
+	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), 2*1024*1024, saver.save, 16, swapDir, nil)
 	defer up.Shutdown()
 
-	up.SaveDataAt(bytes.Repeat([]byte{'a'}, 100), 0, true, 1)
+	up.SaveDataAt(bytes.Repeat([]byte{'a'}, 100), 0, inMemory, 1)
+	checkChunkKind(t, up, inMemory)
 	sealIndex0(up)
 	saver.waitStarted(t, 0)
-	up.SaveDataAt(bytes.Repeat([]byte{'b'}, 50), 25, true, 2)
+	up.SaveDataAt(bytes.Repeat([]byte{'b'}, 50), 25, inMemory, 2)
+	checkChunkKind(t, up, inMemory)
 	sealIndex0(up)
 	saver.waitStarted(t, 25)
 
@@ -226,15 +226,81 @@ func TestMaybeReadDataAt_LaterSealWinsOverlap(t *testing.T) {
 	checkRead(t, up, saver, want)
 
 	saver.open(25)
-	waitUploadDoneAt0(t, up, 1)
-	if got := sealedAt0(up); got != 2 {
-		t.Fatalf("the later chunk left the index before the earlier one: %d sealed chunks, want 2", got)
-	}
+	waitSealedAt0(t, up, 1)
 	checkRead(t, up, saver, want)
 
 	saver.open(0)
 	waitSealedAt0(t, up, 0)
 	checkRead(t, up, saver, want)
+}
+
+// Three seals of one index, each writing part of the one before again, with
+// the uploads finishing newest first: every read shows the latest version of
+// every byte, and each earlier chunk keeps the edges nobody wrote after it.
+func TestMaybeReadDataAt_ThreeSealsFinishingNewestFirst(t *testing.T) {
+	saver := newGatedSave(t, 0, 20, 40)
+	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(4), 2*1024*1024, saver.save, 16, "", nil)
+	defer up.Shutdown()
+
+	up.SaveDataAt(bytes.Repeat([]byte{'a'}, 100), 0, true, 1)
+	sealIndex0(up)
+	saver.waitStarted(t, 0)
+	up.SaveDataAt(bytes.Repeat([]byte{'b'}, 40), 20, true, 2)
+	sealIndex0(up)
+	saver.waitStarted(t, 20)
+	up.SaveDataAt(bytes.Repeat([]byte{'c'}, 40), 40, true, 3)
+	sealIndex0(up)
+	saver.waitStarted(t, 40)
+
+	want := []byte(strings.Repeat("a", 20) + strings.Repeat("b", 20) + strings.Repeat("c", 40) + strings.Repeat("a", 20))
+	checkRead(t, up, saver, want)
+	for i, off := range []int64{40, 20, 0} {
+		saver.open(off)
+		waitSealedAt0(t, up, 2-i)
+		checkRead(t, up, saver, want)
+	}
+}
+
+// A chunk whose upload is done frees its buffer, and the write budget it
+// holds, even while an earlier chunk of its index still uploads: what keeps
+// memory bounded is that every finished upload gives back what it sealed.
+func TestMoveToSealed_LaterUploadFreesItsChunkFirst(t *testing.T) {
+	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(2), 2*1024*1024, nil, 16, "", nil)
+	defer up.Shutdown()
+
+	first, second := newGatedChunk(), newGatedChunk()
+	t.Cleanup(func() {
+		select {
+		case <-first.gate:
+		default:
+			close(first.gate)
+		}
+	})
+	up.chunksLock.Lock()
+	up.moveToSealed(first, 0)
+	up.moveToSealed(second, 0)
+	up.chunksLock.Unlock()
+
+	close(second.gate)
+	waitForFree(t, second)
+	if got := first.freeCount.Load(); got != 0 {
+		t.Fatalf("the earlier chunk was freed %d times while it uploads", got)
+	}
+	up.chunksLock.Lock()
+	indexed := up.sealedChunks[0]
+	up.chunksLock.Unlock()
+	if len(indexed) != 1 || indexed[0].chunk != first {
+		t.Fatalf("index 0 should hold only the earlier chunk, got %v", indexed)
+	}
+
+	close(first.gate)
+	waitForFree(t, first)
+	if got := second.freeCount.Load(); got != 1 {
+		t.Errorf("the later chunk was freed %d times, want 1", got)
+	}
+	if got := first.freeCount.Load(); got != 1 {
+		t.Errorf("the earlier chunk was freed %d times, want 1", got)
+	}
 }
 
 // A reader sees every byte the writer was acknowledged, the latest version of
@@ -270,6 +336,7 @@ func TestReadWhileAppendSeesEveryAcknowledgedByte(t *testing.T) {
 	go func() { // appends, sometimes writing again the latest bytes
 		defer close(writerDone)
 		generation := 0
+		var lastTsNs int64
 		for {
 			handle.Lock()
 			if frontier >= total {
@@ -292,7 +359,10 @@ func TestReadWhileAppendSeesEveryAcknowledgedByte(t *testing.T) {
 			for i := range p {
 				p[i] = byte((int(off)+i+7*generation)%251) + 1
 			}
-			if _, err := up.SaveDataAt(p, off, true, time.Now().UnixNano()); err != nil {
+			// strictly increasing, so the stored copies of a range order as written
+			tsNs := max(time.Now().UnixNano(), lastTsNs+1)
+			lastTsNs = tsNs
+			if _, err := up.SaveDataAt(p, off, true, tsNs); err != nil {
 				handle.Unlock()
 				t.Errorf("write: %v", err)
 				return
