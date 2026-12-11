@@ -318,6 +318,8 @@ func (wfs *WFS) restoreFileHandle(rec *hpb.FileHandle) *FileHandle {
 	fh.contentType = rec.ContentType
 	fh.dirtyMetadata, fh.dirtyContent = rec.DirtyMetadata, rec.DirtyContent
 	fh.pendingAppend, fh.pendingAppendOffset = rec.PendingAppend, rec.PendingAppendOffset
+	// The record does not say which writes were appends: the ordinary flush.
+	fh.nonAppendWrite = true
 	fh.entryVersionTsNs.Store(rec.VersionTsNs)
 	fh.entryVersionSignature.Store(rec.VersionSignature)
 	if wfs.option.WritebackCache {

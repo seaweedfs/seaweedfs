@@ -98,7 +98,10 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 	// auto-renewal until the file handle is released (close).
 	// Use the filer path as the lock key since inode numbers are
 	// assigned per-mount and differ across mount instances.
-	if wfs.lockClient != nil && flags&fuse.O_ANYWRITE != 0 && fileHandle.dlmLock == nil {
+	// An O_APPEND open takes none: its flush goes through AppendToEntry, which
+	// takes a lock of the same name for the filer (the close would wait for
+	// its own handle's lock), and the filer orders the records.
+	if wfs.lockClient != nil && flags&fuse.O_ANYWRITE != 0 && flags&syscall.O_APPEND == 0 && fileHandle.dlmLock == nil {
 		owner := fmt.Sprintf("mount-%d", wfs.signature)
 		fileHandle.dlmLock = wfs.lockClient.NewBlockingLongLivedLock(
 			string(path), owner, lock_manager.LiveLockTTL,
