@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func renameWithFlags(wfs *WFS, dirInode uint64, oldName, newName string, flags uint32) fuse.Status {
@@ -249,8 +250,129 @@ func TestRenameOutcomeDecidesSourceMark(t *testing.T) {
 			if got := renameWithFlags(wfs, dir, "a", tc.target, tc.flags); got != tc.want {
 				t.Fatalf("rename = %v, want %v", got, tc.want)
 			}
-			if fh.isRenamed != tc.wantMarked {
-				t.Fatalf("source handle marked renamed = %v, want %v", fh.isRenamed, tc.wantMarked)
+			if fh.isRenamed.Load() != tc.wantMarked {
+				t.Fatalf("source handle marked renamed = %v, want %v", fh.isRenamed.Load(), tc.wantMarked)
+			}
+		})
+	}
+}
+
+// openWritebackHandle opens the stored file at p as a writeback handle.
+func openWritebackHandle(t *testing.T, wfs *WFS, fake *renameRaceFiler, p util.FullPath, inode uint64) *FileHandle {
+	t.Helper()
+	wfs.option.WritebackCache = true
+	wfs.inodeToPath.Lookup(p, time.Now().Unix(), false, false, inode, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, fake.stored(p), 0, 0, false)
+	fh.RememberPath(p)
+	fh.writebackContentError = new(atomic.Bool)
+	return fh
+}
+
+// changeAndClose changes the handle's mode and runs the deferred flush of its
+// close.
+func changeAndClose(wfs *WFS, fh *FileHandle) {
+	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 })
+	fh.dirtyMetadata = true
+	wfs.completeAsyncFlush(fh)
+}
+
+// A failure the mount could not read leaves the handle marked; a retry that
+// moves the file settles the mark, so the change made after it is published
+// under the new name.
+func TestRenameRetryAfterUnreadableFailureKeepsWritebackFlush(t *testing.T) {
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+	fh := openWritebackHandle(t, wfs, fake, "/checkpoints/a", 11)
+	fake.mu.Lock()
+	fake.failRenames = true
+	fake.mu.Unlock()
+	if got := renameWithFlags(wfs, dir, "a", "c", 0); got != fuse.EIO {
+		t.Fatalf("rename with a failed store write = %v, want EIO", got)
+	}
+	fake.mu.Lock()
+	fake.failRenames = false
+	fake.mu.Unlock()
+	if got := renameWithFlags(wfs, dir, "a", "c", 0); got != fuse.OK {
+		t.Fatalf("retried rename = %v, want OK", got)
+	}
+	changeAndClose(wfs, fh)
+	if c := fake.stored("/checkpoints/c"); c.GetAttributes().GetFileMode() != 0o600 {
+		t.Fatalf("c after the deferred flush = %v, want mode 0600: the retried rename left the handle marked", c.GetAttributes())
+	}
+}
+
+// Renames of two names of one open file, in different directories, are at
+// the filer together and both refused. Neither leaves the handle marked,
+// whichever answer comes first.
+func TestRefusedConcurrentRenamesKeepWritebackFlush(t *testing.T) {
+	wfs, fake, checkpoints, final := newRenameRaceWFS(t)
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
+	file := func(name string, inode uint64) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Uid: 123, Gid: 456, Mtime: 1, Crtime: 1, Inode: inode}}
+	}
+	fake.mu.Lock()
+	for _, dir := range []util.FullPath{"/checkpoints", "/final"} {
+		fake.entries[dir.Child("a")] = file("a", 11)
+		fake.entries[dir.Child("b")] = file("b", 22)
+	}
+	fake.mu.Unlock()
+	fh := openWritebackHandle(t, wfs, fake, "/checkpoints/a", 11)
+	wfs.inodeToPath.Lookup("/final/a", time.Now().Unix(), false, true, 11, true)
+
+	results := make(chan fuse.Status, 2)
+	var releases []func()
+	for _, dir := range []uint64{checkpoints, final} {
+		arrived, release := fake.holdRename(t)
+		go func() { results <- renameWithFlags(wfs, dir, "a", "b", RenameNoReplace) }()
+		waitFor(t, "a rename at the filer", arrived)
+		releases = append(releases, release)
+	}
+	for _, release := range releases {
+		release()
+		if got := waitStatus(t, "a refused rename", results); got != fuse.Status(syscall.EEXIST) {
+			t.Fatalf("RENAME_NOREPLACE onto b = %v, want EEXIST", got)
+		}
+	}
+	changeAndClose(wfs, fh)
+	if a := fake.stored("/checkpoints/a"); a.GetAttributes().GetFileMode() != 0o600 {
+		t.Fatalf("a after the deferred flush = %v, want mode 0600: a refused rename left the handle marked", a.GetAttributes())
+	}
+}
+
+// A deferred flush that starts while a rename of the file is at the filer
+// waits for it, then publishes under the name it left.
+func TestDeferredFlushDuringRenameWaitsForItsOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		flags  uint32
+		target string
+		want   fuse.Status
+		at     util.FullPath
+	}{
+		{"moved", 0, "c", fuse.OK, "/checkpoints/c"},
+		{"refused", RenameNoReplace, "b", fuse.Status(syscall.EEXIST), "/checkpoints/a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+			fh := openWritebackHandle(t, wfs, fake, "/checkpoints/a", 11)
+			arrived, release := fake.holdRename(t)
+			renamed := make(chan fuse.Status, 1)
+			go func() { renamed <- renameWithFlags(wfs, dir, "a", tc.target, tc.flags) }()
+			waitFor(t, "the rename at the filer", arrived)
+			flushed := make(chan fuse.Status, 1)
+			go func() {
+				changeAndClose(wfs, fh)
+				flushed <- fuse.OK
+			}()
+			if !stillWaiting(flushed) {
+				t.Fatal("the deferred flush finished while the rename was at the filer")
+			}
+			release()
+			if got := waitStatus(t, "the rename", renamed); got != tc.want {
+				t.Fatalf("rename = %v, want %v", got, tc.want)
+			}
+			waitStatus(t, "the deferred flush", flushed)
+			if e := fake.stored(tc.at); e.GetAttributes().GetFileMode() != 0o600 {
+				t.Fatalf("%s after the deferred flush = %v, want mode 0600", tc.at, e.GetAttributes())
 			}
 		})
 	}
