@@ -74,7 +74,7 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 			if deleted {
 				glog.V(3).Infof("completeAsyncFlush inode %d: file was unlinked, skipping metadata flush", fh.inode)
 			} else {
-				glog.V(3).Infof("completeAsyncFlush inode %d: file was renamed, skipping old-path metadata flush (Rename handles it)", fh.inode)
+				glog.V(3).Infof("completeAsyncFlush inode %d: a rename's outcome is unknown, skipping old-path metadata flush", fh.inode)
 			}
 		} else if savedInode, found := wfs.inodeToPath.GetInode(util.FullPath(fh.savedDir).Child(fh.savedName)); !fh.unpublishedCreate() && (!found || savedInode != fh.inode) {
 			// The saved path no longer maps to this inode — the file was
@@ -142,7 +142,7 @@ func isFilerUnreachable(err error) bool {
 // nothing else holds these references: like the writeback chunk uploads, it
 // keeps retrying for as long as the filer is unreachable.
 func (wfs *WFS) flushMetadataWithRetry(fh *FileHandle, dir, name string, fileFullPath util.FullPath) error {
-	publication := &contentPublication{failure: fh.writebackContentError, writes: fh.pageWrites.Load()}
+	publication := &contentPublication{failure: fh.writebackContentError, writes: fh.pageWrites.Load(), deferred: true}
 	attempts := 0
 	err := retryMetadataFlushUntil(context.Background(), func() error {
 		attempts++

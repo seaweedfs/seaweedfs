@@ -339,20 +339,27 @@ func TestRefusedConcurrentRenamesKeepWritebackFlush(t *testing.T) {
 }
 
 // A deferred flush that starts while a rename of the file is at the filer
-// waits for it, then publishes under the name it left.
+// waits for it, then publishes under the name it left. After a failure the
+// mount cannot read, it publishes nothing.
 func TestDeferredFlushDuringRenameWaitsForItsOutcome(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		flags  uint32
-		target string
-		want   fuse.Status
-		at     util.FullPath
+		name     string
+		flags    uint32
+		target   string
+		fail     bool
+		want     fuse.Status
+		at       util.FullPath
+		wantMode uint32
 	}{
-		{"moved", 0, "c", fuse.OK, "/checkpoints/c"},
-		{"refused", RenameNoReplace, "b", fuse.Status(syscall.EEXIST), "/checkpoints/a"},
+		{"moved", 0, "c", false, fuse.OK, "/checkpoints/c", 0o600},
+		{"refused", RenameNoReplace, "b", false, fuse.Status(syscall.EEXIST), "/checkpoints/a", 0o600},
+		{"store write failed", 0, "c", true, fuse.EIO, "/checkpoints/a", 0o644},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+			fake.mu.Lock()
+			fake.failRenames = tc.fail
+			fake.mu.Unlock()
 			fh := openWritebackHandle(t, wfs, fake, "/checkpoints/a", 11)
 			arrived, release := fake.holdRename(t)
 			renamed := make(chan fuse.Status, 1)
@@ -371,8 +378,8 @@ func TestDeferredFlushDuringRenameWaitsForItsOutcome(t *testing.T) {
 				t.Fatalf("rename = %v, want %v", got, tc.want)
 			}
 			waitStatus(t, "the deferred flush", flushed)
-			if e := fake.stored(tc.at); e.GetAttributes().GetFileMode() != 0o600 {
-				t.Fatalf("%s after the deferred flush = %v, want mode 0600", tc.at, e.GetAttributes())
+			if e := fake.stored(tc.at); e.GetAttributes().GetFileMode() != tc.wantMode {
+				t.Fatalf("%s after the deferred flush = %v, want mode %o", tc.at, e.GetAttributes(), tc.wantMode)
 			}
 		})
 	}
