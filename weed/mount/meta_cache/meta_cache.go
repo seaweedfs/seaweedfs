@@ -229,10 +229,12 @@ func (mc *MetaCache) doBatchInsertEntries(ctx context.Context, entries []*filer.
 func (mc *MetaCache) AtomicUpdateEntryFromFiler(ctx context.Context, oldPath util.FullPath, newEntry *filer.Entry) error {
 	mc.Lock()
 	defer mc.Unlock()
-	return mc.atomicUpdateEntryFromFilerLocked(ctx, oldPath, newEntry, false, 0)
+	return mc.atomicUpdateEntryFromFilerLocked(ctx, oldPath, newEntry, false, 0, EntryInvalidation{})
 }
 
-func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPath util.FullPath, newEntry *filer.Entry, allowUncachedInsert bool, versionTsNs int64) error {
+// removal is what the event reports about vacating oldPath, which its
+// tombstone keeps.
+func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPath util.FullPath, newEntry *filer.Entry, allowUncachedInsert bool, versionTsNs int64, removal EntryInvalidation) error {
 	entry, err := mc.localStore.FindEntry(ctx, oldPath)
 	if err != nil && err != filer_pb.ErrNotFound {
 		glog.Errorf("Metacache: find entry error: %v", err)
@@ -254,7 +256,7 @@ func (mc *MetaCache) atomicUpdateEntryFromFilerLocked(ctx context.Context, oldPa
 		// there would just accumulate.
 		oldDir, _ := oldPath.DirAndName()
 		if versionTsNs != 0 && (allowUncachedInsert || mc.isCachedFn(util.FullPath(oldDir))) {
-			mc.setEntryTombstoneLocked(ctx, oldPath, versionTsNs)
+			mc.setEntryTombstoneLocked(ctx, oldPath, versionTsNs, removal)
 		} else {
 			mc.clearEntryVersionLocked(ctx, oldPath)
 		}
@@ -515,6 +517,28 @@ func (mc *MetaCache) FindEntry(ctx context.Context, fp util.FullPath) (entry *fi
 	return entry, mc.entryVersionFloorLocked(fp, max(recordTsNs, entry.CommitTsNs)), nil
 }
 
+// RemovedSince returns the removal the cache records at fp, as its event
+// reported it, when no entry is there and that removal is at tsNs or later.
+func (mc *MetaCache) RemovedSince(ctx context.Context, fp util.FullPath, tsNs int64) (EntryInvalidation, bool) {
+	mc.RLock()
+	defer mc.RUnlock()
+	if mc.entryExistsLocked(ctx, fp) {
+		return EntryInvalidation{}, false
+	}
+	value, err := mc.localStore.KvGet(ctx, entryVersionKey(fp))
+	if err != nil || len(value) < 17 || value[8] != entryVersionTombstone {
+		return EntryInvalidation{}, false
+	}
+	removal := EntryInvalidation{
+		Path:      fp,
+		TsNs:      int64(util.BytesToUint64(value[:8])),
+		Inode:     util.BytesToUint64(value[9:17]),
+		RenamedTo: util.FullPath(value[17:]),
+	}
+	removal.Deleted = removal.RenamedTo == ""
+	return removal, removal.TsNs >= tsNs
+}
+
 // entryVersionKeyPrefix namespaces per-entry version records apart from entry
 // keys. Keys encode parent-NUL-name, so a directory's direct children form one
 // contiguous range: pruning scans exactly them, never a subtree.
@@ -627,18 +651,22 @@ func (mc *MetaCache) markEntryUnversionedLocked(ctx context.Context, fp util.Ful
 	}
 }
 
-// setEntryTombstoneLocked records a versioned deletion. The ninth byte marks
-// a tombstone, which fences even with no entry present.
+// setEntryTombstoneLocked records a versioned removal. The ninth byte marks
+// a tombstone, which fences even with no entry present. After it come the
+// inode number of the file removed, zero if unknown, and for a rename away
+// the name the file went to (see RemovedSince).
 //
 // Lifetime: a recreate at the same name overwrites the key, so repeating names
 // are self-limiting; distinct names (unique temp files, rotated logs) each keep
 // a record until the directory is rebuilt or evicted, which prunes everything
 // at or below the new snapshot. The ceiling is therefore the number of
 // distinct names deleted in a cached directory since its last listing.
-func (mc *MetaCache) setEntryTombstoneLocked(ctx context.Context, fp util.FullPath, tsNs int64) {
-	value := make([]byte, 9)
+func (mc *MetaCache) setEntryTombstoneLocked(ctx context.Context, fp util.FullPath, tsNs int64, removal EntryInvalidation) {
+	value := make([]byte, 17, 17+len(removal.RenamedTo))
 	util.Uint64toBytes(value, uint64(tsNs))
 	value[8] = entryVersionTombstone
+	util.Uint64toBytes(value[9:], removal.FileInode())
+	value = append(value, removal.RenamedTo...)
 	if err := mc.localStore.KvPut(ctx, entryVersionKey(fp), value); err != nil {
 		glog.V(1).Infof("set entry tombstone %s: %v", fp, err)
 	}
@@ -660,7 +688,7 @@ func (mc *MetaCache) entryVersionRecordLocked(ctx context.Context, fp util.FullP
 	if err != nil || len(value) < 8 {
 		return 0, false, false
 	}
-	if len(value) == 9 {
+	if len(value) >= 9 {
 		tombstone = value[8] == entryVersionTombstone
 		unversioned = value[8] == entryVersionUnversioned
 	}
@@ -740,7 +768,7 @@ func isTtlExpired(entry *filer.Entry) bool {
 func (mc *MetaCache) pruneSupersededTombstonesLocked(ctx context.Context, dirPath util.FullPath, snapshotTsNs int64) {
 	var superseded [][]byte
 	if err := mc.leveldbStore.VisitKvPrefix(ctx, entryVersionChildPrefix(dirPath), func(key, value []byte) error {
-		if len(value) != 9 || value[8] != entryVersionTombstone {
+		if len(value) < 9 || value[8] != entryVersionTombstone {
 			return nil
 		}
 		if int64(util.BytesToUint64(value[:8])) <= snapshotTsNs {
@@ -1461,7 +1489,11 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 			mc.noteSectionChangeLocked(newEntry.FullPath, now)
 		}
 	}
-	err := mc.atomicUpdateEntryFromFilerLocked(ctx, oldPath, newEntry, allowUncachedInsert, resp.TsNs)
+	var removal EntryInvalidation
+	if oldPath != "" {
+		removal = removalBy(resp)
+	}
+	err := mc.atomicUpdateEntryFromFilerLocked(ctx, oldPath, newEntry, allowUncachedInsert, resp.TsNs, removal)
 	if err == nil && hideNewPath {
 		if purgeErr := mc.purgeEntryLocked(ctx, newPath, message.NewEntry.IsDirectory); purgeErr != nil {
 			err = purgeErr
@@ -1847,6 +1879,17 @@ func collectEntryInvalidations(resp *filer_pb.SubscribeMetadataResponse) []Entry
 	}
 
 	return invalidations
+}
+
+// removalBy returns the invalidation resp makes at the name it vacates, by a
+// delete or a rename away; zero if it vacates none.
+func removalBy(resp *filer_pb.SubscribeMetadataResponse) EntryInvalidation {
+	for _, invalidation := range collectEntryInvalidations(resp) {
+		if invalidation.Deleted || invalidation.RenamedTo != "" {
+			return invalidation
+		}
+	}
+	return EntryInvalidation{}
 }
 
 // SetSubscriptionEpoch sets the client epoch the metadata subscription starts
