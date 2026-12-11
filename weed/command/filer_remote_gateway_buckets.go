@@ -315,7 +315,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			if isRewrittenVersion {
 				return nil
 			}
-			return updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry)
+			return updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry, client, dest)
 		}
 		if filer_pb.IsDelete(resp) {
 			if filer.IsMetadataOnlyDelete(message.OldEntry) {
@@ -425,7 +425,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 						if updated != nil {
 							remoteEntry = updated
 						}
-						return updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry)
+						return updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry, client, oldDest)
 					}
 					if isDroppedLocalCopy(message.NewEntry) {
 						// remote.uncache, eviction, or remote.meta.sync dropped
@@ -448,7 +448,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					if writeErr != nil {
 						return writeErr
 					}
-					return updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry)
+					return updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry, client, newDest)
 				}
 			}
 
@@ -545,7 +545,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 						return err
 					}
 				}
-				if err := updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry); err != nil {
+				if err := updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry, client, newDest); err != nil {
 					return err
 				}
 				return releaseGatewayRenamedSource(filerSource, option, message)
@@ -627,7 +627,7 @@ func gatewayRemoteOnlyRename(filerClient filer_pb.FilerClient, option *RemoteGat
 		if remote_storage.Describes(current.RemoteEntry, existing) {
 			glog.V(0).Infof("%s already holds the renamed content", remote_storage.FormatLocation(dest))
 			if len(current.Extended[filer.ExtRemoteRenameSourceKey]) > 0 {
-				if err := updateLocalEntry(filerClient, message.NewParentPath, current, existing); err != nil {
+				if err := updateLocalEntry(filerClient, message.NewParentPath, current, existing, client, dest); err != nil {
 					return err
 				}
 			}
@@ -660,7 +660,7 @@ func gatewayRemoteOnlyRename(filerClient filer_pb.FilerClient, option *RemoteGat
 	if err != nil {
 		return err
 	}
-	if err := updateLocalEntry(filerClient, message.NewParentPath, current, remoteEntry); err != nil {
+	if err := updateLocalEntry(filerClient, message.NewParentPath, current, remoteEntry, client, dest); err != nil {
 		return err
 	}
 	return deleteRenameSource(filerClient, srcClient, message.NewParentPath, current.Name, source, stamp)

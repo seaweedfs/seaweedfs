@@ -6,12 +6,14 @@ on:
     paths:
       - 'other/java/**'
       - 'weed/**'
+      - '.github/maven-settings.xml'
       - '.github/workflows/java_integration_tests.yml'
   pull_request:
     branches: [ master ]
     paths:
       - 'other/java/**'
       - 'weed/**'
+      - '.github/maven-settings.xml'
       - '.github/workflows/java_integration_tests.yml'
 
 concurrency:
@@ -44,6 +46,9 @@ jobs:
           java-version: ${{ matrix.java }}
           distribution: 'temurin'
           cache: ${{ runner.environment == 'github-hosted' && 'maven' || '' }}
+      
+      - name: Fall back to the Google Maven Central mirror
+        run: echo "MAVEN_ARGS=-ntp -s $GITHUB_WORKSPACE/.github/maven-settings.xml" >> "$GITHUB_ENV"
       
       - name: Build SeaweedFS
         run: |

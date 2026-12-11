@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"cloud.google.com/go/storage"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/stretchr/testify/require"
@@ -125,4 +126,31 @@ func TestGCSDeleteBucketOfAMissingBucketSucceeds(t *testing.T) {
 			require.Equal(t, tt.wantErr, err != nil, "DeleteBucket: %v", err)
 		})
 	}
+}
+
+// TestGCSWriteFileStampsTheUploadedGeneration: another writer replaces the
+// object right after the upload. The stamp still describes the upload, so a
+// delete guarded by it leaves the replacement alone.
+func TestGCSWriteFileStampsTheUploadedGeneration(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			_, _ = io.WriteString(w, `{"name":"dir/obj.bin","bucket":"bucket","size":"7","etag":"uploaded","generation":"1","updated":"2026-12-11T07:00:00Z"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"name":"dir/obj.bin","bucket":"bucket","size":"11","etag":"replacement","generation":"2","updated":"2026-12-11T07:00:01Z"}`)
+	}))
+	t.Cleanup(srv.Close)
+	client, err := storage.NewClient(context.Background(), option.WithEndpoint(srv.URL+"/storage/v1/"), option.WithoutAuthentication())
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Close() })
+	gcs := &gcsRemoteStorageClient{conf: &remote_pb.RemoteConf{Name: "test"}, client: client}
+
+	loc := &remote_pb.RemoteStorageLocation{Name: "test", Bucket: "bucket", Path: "/dir/obj.bin"}
+	entry := &filer_pb.Entry{Name: "obj.bin", Attributes: &filer_pb.FuseAttributes{FileSize: 7}}
+	remoteEntry, err := gcs.WriteFile(loc, entry, strings.NewReader("content"))
+	require.NoError(t, err)
+	require.Equal(t, "uploaded", remoteEntry.RemoteETag)
+	require.Equal(t, int64(7), remoteEntry.RemoteSize)
 }
