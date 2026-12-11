@@ -430,7 +430,7 @@ func TestStoredBySend(t *testing.T) {
 		{"a directory", with(func(e *filer_pb.Entry) { e.IsDirectory = true }), false},
 		{"nothing", nil, false},
 	} {
-		if got := storedBySend(tc.stored, sent); got != tc.want {
+		if got := storedBySend(tc.stored, sent, sent); got != tc.want {
 			t.Errorf("%s: storedBySend = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -438,18 +438,27 @@ func TestStoredBySend(t *testing.T) {
 	covering.Offset = 0
 	overwritten := with(func(e *filer_pb.Entry) { e.Chunks = append(e.Chunks, covering) })
 	compacted := with(func(e *filer_pb.Entry) { e.Chunks = []*filer_pb.FileChunk{e.Chunks[1], covering} })
-	if !storedBySend(compacted, overwritten) {
+	if !storedBySend(compacted, overwritten, overwritten) {
 		t.Error("a chunk the filer dropped as covered made the create another's")
 	}
+	manifest := lostCreateChunk(8)
+	manifest.IsChunkManifest, manifest.Offset, manifest.Size = true, 0, 200
+	hiding := lostCreateChunk(9)
+	hiding.Offset, hiding.Size = 0, 200
+	folded := with(func(e *filer_pb.Entry) { e.Chunks = []*filer_pb.FileChunk{manifest, e.Chunks[0]} })
+	unfolded := with(func(e *filer_pb.Entry) { e.Chunks = []*filer_pb.FileChunk{hiding, e.Chunks[0]} })
+	if storedBySend(with(func(e *filer_pb.Entry) { e.Chunks = []*filer_pb.FileChunk{hiding} }), folded, unfolded) {
+		t.Error("a chunk hidden only by a manifest's member passed for one the filer dropped")
+	}
 	octetStream := with(func(e *filer_pb.Entry) { e.Attributes.Mime = "application/octet-stream" })
-	if !storedBySend(with(nil), octetStream) {
+	if !storedBySend(with(nil), octetStream, octetStream) {
 		t.Error("the mime the filer stores application/octet-stream as made the create another's")
 	}
-	if storedBySend(octetStream, with(nil)) {
+	if storedBySend(octetStream, with(nil), with(nil)) {
 		t.Error("a mime set since passed for the create's")
 	}
 	inodeless := with(func(e *filer_pb.Entry) { e.Attributes.Inode = 0 })
-	if storedBySend(inodeless, inodeless) {
+	if storedBySend(inodeless, inodeless, inodeless) {
 		t.Error("an entry sent without an inode passed for the handle's")
 	}
 }

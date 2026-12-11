@@ -648,7 +648,7 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 	}
 	sentBy := func(e *filer_pb.Entry) bool {
 		for _, s := range sends {
-			if storedBySend(e, unfold(s)) {
+			if storedBySend(e, s, unfold(s)) {
 				return true
 			}
 		}
@@ -671,7 +671,8 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // size, mime, user xattrs and inline content it sent; and the chunks it
 // sent, less only those later chunks hide (the filer drops them). A change
 // by anyone since, a chmod, a truncate, a write or an xattr, makes it
-// another entry, which the create must not be published over.
+// another entry, which the create must not be published over. unfolded is
+// sent with the handle's own manifests expanded, as stored comes.
 //
 // Another file has the same inode and creation time only if it was created at
 // the same path in the same second (see AllocateInode), and then holds the
@@ -679,15 +680,15 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // the state a create without O_EXCL leaves anyway. An O_EXCL create goes to
 // the filer at open, never through here, but in writeback mode, which assumes
 // one writer.
-func storedBySend(stored, sent *filer_pb.Entry) bool {
-	if stored == nil || sent == nil || stored.IsDirectory || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil {
+func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
+	if stored == nil || sent == nil || unfolded == nil || stored.IsDirectory || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil {
 		return false
 	}
 	a, b := sent.GetAttributes(), stored.GetAttributes()
 	if a.GetInode() == 0 || b.GetInode() != a.GetInode() || b.GetCrtime() != a.GetCrtime() ||
 		b.GetFileMode() != a.GetFileMode() || b.GetUid() != a.GetUid() || b.GetGid() != a.GetGid() ||
 		b.GetMtime() != a.GetMtime() || b.GetMtimeNs() != a.GetMtimeNs() || b.GetSymlinkTarget() != a.GetSymlinkTarget() ||
-		filer.FileSize(stored) != filer.FileSize(sent) {
+		filer.FileSize(stored) != filer.FileSize(unfolded) {
 		return false
 	}
 	if !bytes.Equal(stored.Content, sent.Content) || !sameUserXattrs(stored, sent) {
@@ -697,8 +698,8 @@ func storedBySend(stored, sent *filer_pb.Entry) bool {
 	if mime := a.GetMime(); b.GetMime() != mime && (b.GetMime() != "" || mime != "application/octet-stream") {
 		return false
 	}
-	sentChunks := make(map[string]bool, len(sent.GetChunks()))
-	for _, c := range sent.GetChunks() {
+	sentChunks := make(map[string]bool, len(unfolded.GetChunks()))
+	for _, c := range unfolded.GetChunks() {
 		sentChunks[contentChunkKey(c)] = true
 	}
 	for _, c := range stored.GetChunks() {
@@ -710,7 +711,8 @@ func storedBySend(stored, sent *filer_pb.Entry) bool {
 	if len(sentChunks) == 0 {
 		return true
 	}
-	// The filer drops only the plain chunks newer ones hide.
+	// The filer drops only the plain chunks of the request that newer ones
+	// hide; a manifest's members hide none.
 	_, plain := filer.SeparateManifestChunks(sent.GetChunks())
 	_, covered, err := filer.CompactFileChunks(context.Background(), nil, plain)
 	if err != nil {
