@@ -227,18 +227,12 @@ func ConnFromContext(ctx context.Context) net.Conn {
 // and every later request the client sends on the kept-alive connection,
 // then run with a canceled context.
 //
-// An HTTP/2 request is paused only until its answer starts: its first
-// Write of data, or a Flush, ends the pause. A status line alone does not:
-// HTTP/2 sends a final one only with data or a flush, and an interim (1xx)
-// one is not the answer. HTTP/2 has no
-// background read: when its connection carries nothing for the timeout,
-// the frame reader's deadline closes the connection and every stream on it.
-// Before a stream answers, that ended requests the server was still working
-// on, such as a listing that takes minutes. Once it answers, the deadline is
-// what ends a stream whose client stopped reading, since such a stream waits
-// for flow-control credit, not on the socket. While a stream of a connection
-// is paused, so are the connection's reads: a stalled stream beside it is
-// ended only after the paused one answers.
+// An HTTP/2 request is paused only until its answer starts (see
+// pauseUntilAnswer): once it answers, the frame reader's deadline is what
+// ends a stream whose client stopped reading, since such a stream waits for
+// flow-control credit, not on the socket. While one stream is paused, so are
+// the connection's reads: a stalled stream beside it is ended only after the
+// paused one answers.
 func PauseIdleTimeoutWhileHandling(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tc, _ := r.Context().Value(connContextKey{}).(*Conn)
@@ -313,18 +307,16 @@ type pauseAtBodyEnd struct {
 	io.ReadCloser
 	pause *idleTimeoutPause
 
-	// peeked is closed once the read peekEnd started has returned. Until then
-	// Read waits for it; then Read returns what it got before reading on.
+	// peeked closes when peekEnd's read returns; Read waits for it and
+	// returns held and heldErr first.
 	peeked  chan struct{}
 	held    []byte
 	heldErr error
 }
 
-// peekEnd reads one byte ahead in the background, for an HTTP/2 request
-// that declared no body. When the client ended the stream with its headers,
-// that read returns io.EOF at once and the pause begins. A stream the client
-// left open is not paused, so the timeout still closes its connection if the
-// client sends nothing more. The handler does not wait for the read.
+// peekEnd reads one byte ahead in the background, for an HTTP/2 request that
+// declared no body: it gets io.EOF, and begins the pause, once the client has
+// ended the stream. A stream left open stays under the timeout.
 func (b *pauseAtBodyEnd) peekEnd() {
 	b.peeked = make(chan struct{})
 	go func() {
@@ -397,8 +389,6 @@ func (w *pauseUntilAnswer) FlushError() error {
 	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
-// Push keeps server push, which the HTTP/2 writer offers, available through
-// the wrapper.
 func (w *pauseUntilAnswer) Push(target string, opts *http.PushOptions) error {
 	if p, ok := w.ResponseWriter.(http.Pusher); ok {
 		return p.Push(target, opts)
