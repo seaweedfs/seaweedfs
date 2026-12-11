@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -45,6 +47,8 @@ type lostRenameFiler struct {
 	// firstEventOnly makes a rename lost on the mux deliver its first event,
 	// the entry under the new name, before it goes silent.
 	firstEventOnly bool
+	// afterLookup runs as each lookup is answered, before the answer leaves.
+	afterLookup func(r *filer_pb.LookupDirectoryEntryRequest)
 
 	renames atomic.Int32
 	lookups atomic.Int32
@@ -139,6 +143,9 @@ func (s *lostRenameFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.
 	resp, err := s.renameRaceFiler.LookupDirectoryEntry(ctx, r)
 	if resp != nil {
 		resp.LogTsNs = time.Now().UnixNano()
+	}
+	if s.afterLookup != nil {
+		s.afterLookup(r)
 	}
 	return resp, err
 }
@@ -325,6 +332,56 @@ func TestRenameWhoseAnswerWasLostAfterItsFirstEvent(t *testing.T) {
 		t.Fatalf("rename = %v, want OK", code)
 	}
 	checkMovedLocally(t, wfs, ".request.json.tmp", "request.json", lostRenameInode)
+}
+
+// The outcome lookup is a snapshot of the destination. A newer write to it
+// that reaches the mount between the lookup and the replay keeps its version:
+// the replay carries the moved entry's commit stamp, as the filer's own rename
+// events do, so the local view does not go back to the snapshot.
+func TestRenameReplayKeepsANewerWriteToTheDestination(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.CommitTsNs = 5000
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	var once sync.Once
+	fake.afterLookup = func(r *filer_pb.LookupDirectoryEntryRequest) {
+		if r.Name != "final" {
+			return
+		}
+		once.Do(func() {
+			newer := lostRenameFile("final", lostRenameInode)
+			newer.Content = []byte("a peer's later write")
+			newer.Attributes.FileSize = uint64(len(newer.Content))
+			newer.CommitTsNs = 6000
+			if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+				Directory: "/",
+				TsNs:      newer.CommitTsNs,
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      &filer_pb.Entry{Name: "final"},
+					NewEntry:      newer,
+					NewParentPath: "/",
+				},
+			}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Errorf("apply the peer's write: %v", err)
+			}
+		})
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	wfs.metaCache.WaitForEntryInvalidations()
+	local, _, err := wfs.metaCache.FindEntry(context.Background(), "/final")
+	if err != nil || local == nil {
+		t.Fatalf("local /final: %v", err)
+	}
+	if string(local.Content) != "a peer's later write" {
+		t.Fatalf("local /final holds %q: the replay overwrote the newer write", local.Content)
+	}
 }
 
 // renameOutcome asks again by itself and within its bound: a filer that

@@ -146,9 +146,11 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 		return false
 	}
 	// The two events the filer sends for a file rename: the entry under its
-	// new name, then the old name's removal. They carry no log position: the
-	// lookups' positions come from whichever filer answered, whose clock the
-	// versions of the local view need not share.
+	// new name, then the old name's removal. Like the filer's own, they carry
+	// the commit stamp of the entry they move: a later write to the
+	// destination that reached this mount since the lookup keeps its newer
+	// version, and an entry without a stamp applies unversioned.
+	tsNs := moved.GetCommitTsNs()
 	for _, resp := range []*filer_pb.StreamRenameEntryResponse{{
 		Directory: request.OldDirectory,
 		EventNotification: &filer_pb.EventNotification{
@@ -156,9 +158,11 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 			NewEntry:      moved,
 			NewParentPath: request.NewDirectory,
 		},
+		TsNs: tsNs,
 	}, {
 		Directory:         request.OldDirectory,
 		EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: request.OldName}},
+		TsNs:              tsNs,
 	}} {
 		if err := wfs.handleRenameResponse(ctx, resp, newPath, newPathLock); err != nil {
 			glog.Warningf("Rename %s => %s: apply the landed move: %v", oldPath, newPath, err)
