@@ -164,6 +164,13 @@ func (wfs *WFS) appendFlushBase(fh *FileHandle) (*filer_pb.Entry, bool) {
 	if fh.GetEntry().sseType() != filer_pb.SSEType_NONE {
 		return nil, false
 	}
+	// A truncate or a rewrite over the base is not a record: it publishes
+	// through the ordinary flush, as before. Once that flush is acknowledged
+	// the handle has a new base with nothing marked, and appends again (a
+	// logger whose file was truncated in place keeps the append path).
+	if m := fh.markSince(base); m.truncatedTo >= 0 || m.grew || m.rewrote {
+		return nil, false
+	}
 	return base, true
 }
 

@@ -356,12 +356,14 @@ func mergeKeepsBuffered(merged, local *filer_pb.Entry) bool {
 }
 
 // baseMark records what the handle did over base that its entry does not
-// show: the lowest size a truncate set (-1 for none), a whole-file rewrite of
-// its chunks, and what the flushes that failed over base sent where the filer
-// may have stored one (committed with its answer lost).
+// show: the lowest size a truncate set (-1 for none), a truncate that grew the
+// file, a whole-file rewrite of its chunks, and what the flushes that failed
+// over base sent where the filer may have stored one (committed with its
+// answer lost).
 type baseMark struct {
 	base        *filer_pb.Entry
 	truncatedTo int64
+	grew        bool
 	rewrote     bool
 	folds       []*chunkFold
 	sent        *sentChunks
@@ -463,6 +465,11 @@ func (fh *FileHandle) noteTruncate(size uint64) {
 			m.truncatedTo = int64(size)
 		}
 	})
+}
+
+// noteGrow records a truncate that grew the file over the current base.
+func (fh *FileHandle) noteGrow() {
+	fh.markBase(func(m *baseMark) { m.grew = true })
 }
 
 // noteRewrite records that the handle's chunks were rewritten from its view

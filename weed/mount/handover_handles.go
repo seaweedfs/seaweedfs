@@ -31,7 +31,9 @@ import (
 //	linkRefresh
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
-//	                            current base; empty of failed-flush folds and sent chunks.
+//	                            current base; empty of failed-flush folds and sent chunks. grew
+//	                            does not cross: a truncate makes the handle dirty, and a dirty
+//	                            handle does not cross (an unlinked file's never flushes).
 //	dirtyMetadata, dirtyContent, pendingAppend, pendingAppendOffset
 //	                            cross, but only an unlinked file's handle may carry them set: its
 //	                            flushes are skipped, so it stays dirty for good and its entry, with

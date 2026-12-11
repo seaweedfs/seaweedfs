@@ -396,6 +396,104 @@ func TestAppendThatCannotBePlacedFailsInsteadOfOverwriting(t *testing.T) {
 	}
 }
 
+// truncateHandleFile sets the size of fh's file through SetAttr, as
+// ftruncate(2) does on this mount.
+func truncateHandleFile(t *testing.T, wfs *WFS, fh *FileHandle, size uint64) {
+	t.Helper()
+	in := &fuse.SetAttrIn{}
+	in.NodeId = fh.inode
+	in.Valid = fuse.FATTR_SIZE
+	in.Size = size
+	if st := wfs.SetAttr(nil, in, &fuse.AttrOut{}); st != fuse.OK {
+		t.Fatalf("truncate to %d = %v", size, st)
+	}
+}
+
+// A logger's file truncated in place on this mount (copytruncate): the
+// truncate is not a record and publishes through the ordinary flush; the
+// handle then appends again, on the base that flush left.
+func TestTruncateOfAppendHandleIsPublishedAndHandleAppendsAgain(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("first flush = %v", got)
+	}
+	appends := fake.appends.Load()
+
+	truncateHandleFile(t, wfs, fh, 0)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("flush of the truncate = %v, want OK", got)
+	}
+	if got := fake.entry().GetAttributes().GetFileSize(); got != 0 {
+		t.Fatalf("stored size after the truncate = %d, want 0", got)
+	}
+	if got := fake.appends.Load(); got != appends {
+		t.Fatalf("the truncate went through AppendToEntry (%d calls)", got-appends)
+	}
+
+	writeRecordAt(t, fh, 0, laterRecord)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("flush of the record after the truncate = %v, want OK", got)
+	}
+	if got := fake.appends.Load(); got != appends+1 {
+		t.Fatalf("AppendToEntry calls after the truncate = %d, want 1: the handle is an appender again", got-appends)
+	}
+	stored := fake.entry()
+	if len(stored.Chunks) != 1 || stored.Chunks[0].Offset != 0 || stored.Chunks[0].Size != uint64(len(laterRecord)) {
+		t.Fatalf("stored chunks = %v, want the one record at 0", stored.Chunks)
+	}
+}
+
+// After the truncate is published, a peer's append reaches the handle as an
+// event and the handle writes at the end its kernel knew: the record is
+// placed after the peer's.
+func TestAppendAfterPublishedTruncateAndPeerEventIsPlacedAfterIt(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("first flush = %v", got)
+	}
+	truncateHandleFile(t, wfs, fh, 0)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("flush of the truncate = %v, want OK", got)
+	}
+	creates := fake.creates.Load()
+
+	peerAppendsRecord(fake, "6,01637037d6", peerRecord)
+	handled, _, _ := wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: util.FullPath("/dir/file"), Entry: fake.entry(), TsNs: 9000})
+	if !handled {
+		t.Fatal("the peer's event did not reach the handle")
+	}
+	writeRecordAt(t, fh, 0, laterRecord)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("flush = %v, want OK", got)
+	}
+	if got := fake.creates.Load(); got != creates {
+		t.Fatalf("CreateEntry calls = %d, want none after the truncate's", got-creates)
+	}
+	stored := fake.entry()
+	if len(stored.Chunks) != 2 || stored.Chunks[0].GetFileIdString() != "6,01637037d6" || stored.Chunks[1].Offset != int64(len(peerRecord)) {
+		t.Fatalf("stored chunks = %v, want the peer's record then this mount's", stored.Chunks)
+	}
+}
+
+// A truncate that grows the file, then a record at the new end: the hole is
+// the file's (this mount made it), so the flush publishes both through the
+// ordinary flush; placing the record at the old end would drop the hole.
+func TestGrowingTruncateThenRecordKeepsTheHole(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("first flush = %v", got)
+	}
+	size := fake.entry().GetAttributes().GetFileSize() + 100
+	truncateHandleFile(t, wfs, fh, size)
+	writeRecordAt(t, fh, int64(size), laterRecord)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("flush = %v, want OK", got)
+	}
+	if got, want := fake.entry().GetAttributes().GetFileSize(), size+uint64(len(laterRecord)); got != want {
+		t.Fatalf("stored size = %d, want %d (the hole, then the record)", got, want)
+	}
+}
+
 // Without O_APPEND a write is not an append, however sequential: the flush is
 // the entry-equal commit, refused when the file changed.
 func TestWriterWithoutAppendFlagKeepsEntryEqualFlush(t *testing.T) {
