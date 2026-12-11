@@ -554,22 +554,6 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// A directory promoted over an uploaded object still holds that object's
-	// chunks while entry.Content stays empty; GET streams them like a regular
-	// object so it delivers the bytes HEAD reports for this entry.
-	if r.Method != http.MethodHead && len(entry.Content) == 0 && len(entry.Chunks) > 0 {
-		sseType := s3a.detectPrimarySSEType(entry)
-		if err := s3a.streamFromVolumeServersWithSSE(w, r, entry, sseType, bucket, object, ""); err != nil {
-			if streamCanceled(r.Context(), err) {
-				logCanceledStream(r, "serveDirectoryContent", bucket, object, err)
-			} else {
-				glog.Errorf("serveDirectoryContent: failed to stream %s/%s: %v", bucket, object, err)
-			}
-			writeStreamErrorResponse(w, r, err)
-		}
-		return
-	}
-
 	// Set content type - use stored MIME type or default. A directory without a stored
 	// mime and without data of its own answers application/x-directory, the marker type
 	// Hadoop-style clients (e.g. flink-s3-fs-presto) require to classify the path as a
@@ -603,9 +587,6 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 	w.Header().Set("Content-Type", contentType)
 
 	contentLength := int64(len(content))
-	if r.Method == http.MethodHead && len(entry.Chunks) > 0 {
-		contentLength = int64(entry.Attributes.FileSize)
-	}
 	statusCode := http.StatusOK
 	if r.Header.Get("Range") != "" && requestedPartNumber(r) == 0 {
 		// A ranged request answers like the object path does: 206 with its
