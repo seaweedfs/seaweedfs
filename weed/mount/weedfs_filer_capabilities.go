@@ -3,10 +3,15 @@ package mount
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
+
+// capabilityRecheck is how long a capability list that lacks a capability is
+// trusted before it is read again.
+var capabilityRecheck = time.Minute
 
 // filerHasCapability says whether the filer advertises name in
 // GetFilerConfigurationResponse.capabilities. The list is read on the first

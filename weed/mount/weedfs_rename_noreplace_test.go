@@ -98,3 +98,21 @@ func TestPlainRenameAsksForNoCheck(t *testing.T) {
 		t.Fatal("a plain rename asked for fail_if_target_exists")
 	}
 }
+
+// A capability list read from an older filer is read again after a while: an
+// upgraded filer's check becomes usable without a remount, and until then the
+// rename is refused.
+func TestNoReplaceRenameAfterFilerUpgradeIsChecked(t *testing.T) {
+	prev := capabilityRecheck
+	capabilityRecheck = time.Millisecond
+	t.Cleanup(func() { capabilityRecheck = prev })
+	wfs, fake, dir := newNoReplaceRename(t)
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.EINVAL {
+		t.Fatalf("RENAME_NOREPLACE to a filer without the check = %v, want EINVAL", got)
+	}
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
+	time.Sleep(5 * time.Millisecond)
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.OK {
+		t.Fatalf("RENAME_NOREPLACE after the filer was upgraded = %v, want OK", got)
+	}
+}
