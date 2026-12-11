@@ -15,6 +15,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -103,12 +104,13 @@ func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 	return &filer_pb.AppendToEntryResponse{ConditionsChecked: checked}, nil
 }
 
-// appendChunks places chunks, each from offset 0, at entry's end.
+// appendChunks places chunks end to end at entry's end, in their order, as the
+// filer's AppendToEntry does: their own offsets are not read.
 func appendChunks(entry *filer_pb.Entry, chunks ...*filer_pb.FileChunk) {
 	end := int64(filer.FileSize(entry))
 	for _, c := range chunks {
 		c = proto.Clone(c).(*filer_pb.FileChunk)
-		c.Offset += end
+		c.Offset = end
 		end += int64(c.Size)
 		entry.Chunks = append(entry.Chunks, c)
 	}
@@ -250,6 +252,148 @@ func TestAppendFlushPlacesRecordAfterAnotherMounts(t *testing.T) {
 		t.Fatalf("CreateEntry calls = %d, want 0", got)
 	}
 	wantFileOfThreeRecords(t, fh, fake)
+}
+
+// deliverPeerEvent hands the filer's entry to wfs as the metadata event of the
+// peer's append, as the subscription does.
+func deliverPeerEvent(t *testing.T, wfs *WFS, fake *appendFiler) {
+	t.Helper()
+	handled, _, _ := wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: util.FullPath("/dir/file"), Entry: fake.entry(), TsNs: 5000})
+	if !handled {
+		t.Fatal("the peer's event did not reach the open handle")
+	}
+}
+
+// newMovedBaseAppend opens /dir/file holding firstRecord with O_APPEND, lets
+// another mount append peerRecord and delivers its event while the handle is
+// clean: the handle takes the peer's entry as its entry and base. The kernel
+// keeps the size it cached, so this mount's record is written at the old end,
+// over the peer's bytes in the handle's view.
+func newMovedBaseAppend(t *testing.T) (*WFS, *FileHandle, *appendFiler) {
+	t.Helper()
+	wfs := newInvalidateTestWFS(t)
+	fake := attachAppendFiler(t, wfs)
+	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, appendBaseEntry(), 4000, 0, true)
+	fh.setAuthoritativeBase(appendBaseEntry())
+	t.Cleanup(func() { wfs.ReleaseHandle(fh.fh) })
+
+	peerAppends(fake)
+	deliverPeerEvent(t, wfs, fake)
+	if got := len(fh.baseEntry.Load().GetChunks()); got != 2 {
+		t.Fatalf("base has %d chunks after the peer's event, want 2 (the event moves the base)", got)
+	}
+	writeOwnRecord(t, fh)
+	return wfs, fh, fake
+}
+
+// The peer's append reached the handle as an event before its write: its base
+// holds the peer's record past the offset the kernel wrote this mount's
+// record at. The record is still an append, placed after the peer's, never
+// over it.
+func TestAppendAfterPeerEventMovedBaseIsPlacedAfterIt(t *testing.T) {
+	wfs, fh, fake := newMovedBaseAppend(t)
+
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	if got := fake.creates.Load(); got != 0 {
+		t.Fatalf("CreateEntry calls = %d, want 0: the ordinary flush stores the record at the kernel's offset, over the peer's", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+}
+
+// writeRecordAt writes rec at offset, the end fh's kernel knows.
+func writeRecordAt(t *testing.T, fh *FileHandle, offset int64, rec []byte) {
+	t.Helper()
+	if _, err := fh.dirtyPages.AddPage(offset, rec, true, time.Now().UnixNano()); err != nil {
+		t.Fatalf("AddPage: %v", err)
+	}
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		if end := uint64(offset) + uint64(len(rec)); end > e.Attributes.FileSize {
+			e.Attributes.FileSize = end
+		}
+	})
+	fh.dirtyMetadata, fh.dirtyContent = true, true
+}
+
+// peerAppendsRecord lets another mount append rec, stored under fid.
+func peerAppendsRecord(fake *appendFiler, fid string, rec []byte) {
+	fake.mu.Lock()
+	appendChunks(fake.stored, &filer_pb.FileChunk{FileId: fid, Size: uint64(len(rec)), ModifiedTsNs: 3})
+	fake.mu.Unlock()
+}
+
+// Two of this mount's records with a peer's between them: the first written
+// at the end the kernel knew before the peer's event, the second past the
+// peer's records the event brought (a gap between the two). One flush places
+// both after every peer record, in the order they were written.
+func TestAppendRecordsAcrossPeerEventsArePlacedInWriteOrder(t *testing.T) {
+	wfs, fh, fake := newMovedBaseAppend(t)
+	wfs.option.ConcurrentWriteMerge = true // a dirty handle takes the peer's event too
+	if err := fh.dirtyPages.FlushData(); err != nil {
+		t.Fatalf("upload the first record: %v", err)
+	}
+	peerAppendsRecord(fake, "6,01637037d6", peerRecord)
+	peerAppendsRecord(fake, "7,01637037d6", peerRecord)
+	handled, _, _ := wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: util.FullPath("/dir/file"), Entry: fake.entry(), TsNs: 6000})
+	if !handled || len(fh.baseEntry.Load().GetChunks()) != 4 {
+		t.Fatalf("the peer's second event did not move the dirty handle's base: %v", fh.baseEntry.Load().GetChunks())
+	}
+	end := int64(fh.GetEntry().GetEntry().GetAttributes().GetFileSize())
+	writeRecordAt(t, fh, end, laterRecord)
+
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	if got := fake.creates.Load(); got != 0 {
+		t.Fatalf("CreateEntry calls = %d, want 0", got)
+	}
+	stored := fake.entry()
+	want := []string{"4,01637037d6", peerChunkFid, "6,01637037d6", "7,01637037d6", "", ""}
+	if len(stored.Chunks) != len(want) {
+		t.Fatalf("stored chunks = %v, want %d", stored.Chunks, len(want))
+	}
+	at := int64(0)
+	for i, c := range stored.Chunks {
+		if c.Offset != at {
+			t.Fatalf("stored chunk %d at %d, want %d: %v", i, c.Offset, at, stored.Chunks)
+		}
+		at += int64(c.Size)
+		if want[i] != "" && c.GetFileIdString() != want[i] {
+			t.Fatalf("stored chunk %d is %s, want %s: %v", i, c.GetFileIdString(), want[i], stored.Chunks)
+		}
+	}
+	if stored.Chunks[4].Size != uint64(len(ownRecord)) || stored.Chunks[5].Size != uint64(len(laterRecord)) {
+		t.Fatalf("this mount's two records are not last, in order: %v", stored.Chunks)
+	}
+}
+
+// A handle on the append path whose bytes cannot be an append (here two of
+// its chunks overlap: the kernel's end went back) fails the flush; it never
+// takes the ordinary flush, which would store them at the kernel's offsets.
+func TestAppendThatCannotBePlacedFailsInsteadOfOverwriting(t *testing.T) {
+	wfs, fh, fake := newMovedBaseAppend(t)
+	if err := fh.dirtyPages.FlushData(); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	writeRecordAt(t, fh, int64(len(firstRecord))+4, laterRecord) // over its own first record
+
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("close = %v, want EIO", got)
+	}
+	if got := fake.creates.Load(); got != 0 {
+		t.Fatalf("CreateEntry calls = %d, want 0: the ordinary flush overwrites", got)
+	}
+	if got := fake.appends.Load(); got != 0 {
+		t.Fatalf("AppendToEntry calls = %d, want 0", got)
+	}
+	if !fh.dirtyMetadata {
+		t.Fatal("the handle gave its bytes up")
+	}
 }
 
 // Without O_APPEND a write is not an append, however sequential: the flush is
