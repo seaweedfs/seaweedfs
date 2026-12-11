@@ -417,3 +417,40 @@ func TestRenameRefusalNamesItsPath(t *testing.T) {
 		})
 	}
 }
+
+// A close's deferred flush that starts while the retry of a rename that
+// failed unreadably is at the filer waits for the retry, then publishes under
+// the name it left.
+func TestDeferredFlushDuringRenameRetryWaitsForItsOutcome(t *testing.T) {
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+	fh := openWritebackHandle(t, wfs, fake, "/checkpoints/a", 11)
+	fake.mu.Lock()
+	fake.failRenames = true
+	fake.mu.Unlock()
+	if got := renameWithFlags(wfs, dir, "a", "c", 0); got != fuse.EIO {
+		t.Fatalf("rename with a failed store write = %v, want EIO", got)
+	}
+	fake.mu.Lock()
+	fake.failRenames = false
+	fake.mu.Unlock()
+	arrived, release := fake.holdRename(t)
+	renamed := make(chan fuse.Status, 1)
+	go func() { renamed <- renameWithFlags(wfs, dir, "a", "c", 0) }()
+	waitFor(t, "the retry at the filer", arrived)
+	flushed := make(chan fuse.Status, 1)
+	go func() {
+		changeAndClose(wfs, fh)
+		flushed <- fuse.OK
+	}()
+	if !stillWaiting(flushed) {
+		t.Fatal("the deferred flush finished while the retry was at the filer")
+	}
+	release()
+	if got := waitStatus(t, "the retry", renamed); got != fuse.OK {
+		t.Fatalf("retried rename = %v, want OK", got)
+	}
+	waitStatus(t, "the deferred flush", flushed)
+	if c := fake.stored("/checkpoints/c"); c.GetAttributes().GetFileMode() != 0o600 {
+		t.Fatalf("c after the deferred flush = %v, want mode 0600", c.GetAttributes())
+	}
+}
