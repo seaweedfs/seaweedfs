@@ -70,12 +70,11 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 		// handle.  In that case the filer entry is already gone and
 		// flushing would recreate it.  The uploaded chunks become orphans
 		// and are cleaned up by volume.fsck.
-		if deleted := wfs.handleDeleted(fh); deleted || fh.isRenamed.Load() {
-			if deleted {
-				glog.V(3).Infof("completeAsyncFlush inode %d: file was unlinked, skipping metadata flush", fh.inode)
-			} else {
-				glog.V(3).Infof("completeAsyncFlush inode %d: a rename's outcome is unknown, skipping old-path metadata flush", fh.inode)
-			}
+		//
+		// A rename whose outcome is unknown is read under the publication
+		// lock instead: a retry at the filer may still settle it.
+		if wfs.handleDeleted(fh) {
+			glog.V(3).Infof("completeAsyncFlush inode %d: file was unlinked, skipping metadata flush", fh.inode)
 		} else if savedInode, found := wfs.inodeToPath.GetInode(util.FullPath(fh.savedDir).Child(fh.savedName)); !fh.unpublishedCreate() && (!found || savedInode != fh.inode) {
 			// The saved path no longer maps to this inode — the file was
 			// renamed (or deleted and recreated). Flushing metadata under
