@@ -1493,9 +1493,12 @@ func CountExistingEcShardsForVolumes(topologyInfo *master_pb.TopologyInfo, volum
 // repair must leave those alone: a volume server does not load a .dat beside a
 // valid EC volume, so a copy made there vanishes on the next restart. A partial
 // shard set, such as a failed encode's leftovers, does not make the volume
-// encoded.
+// encoded, nor does a writable plain replica: a failed encode rolls its sources
+// back to writable, they may take writes the shards lack, and the detection
+// keeps them.
 func ErasureCodedVolumes(topologyInfo *master_pb.TopologyInfo) map[EcVolumeKey]bool {
 	volumes := make(map[EcVolumeKey]struct{})
+	writable := make(map[EcVolumeKey]bool)
 	for _, dc := range topologyInfo.GetDataCenterInfos() {
 		for _, rack := range dc.GetRackInfos() {
 			for _, dn := range rack.GetDataNodeInfos() {
@@ -1503,13 +1506,18 @@ func ErasureCodedVolumes(topologyInfo *master_pb.TopologyInfo) map[EcVolumeKey]b
 					for _, shards := range disk.GetEcShardInfos() {
 						volumes[EcVolumeKey{VolumeId: shards.Id, Collection: shards.Collection}] = struct{}{}
 					}
+					for _, v := range disk.GetVolumeInfos() {
+						if !v.ReadOnly {
+							writable[EcVolumeKey{VolumeId: v.Id, Collection: v.Collection}] = true
+						}
+					}
 				}
 			}
 		}
 	}
 	encoded := make(map[EcVolumeKey]bool)
 	for key, count := range CountExistingEcShardsForVolumes(topologyInfo, volumes) {
-		if count >= erasure_coding.TotalShardsCount {
+		if count >= erasure_coding.TotalShardsCount && !writable[key] {
 			encoded[key] = true
 		}
 	}
