@@ -668,10 +668,10 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // storedBySend reports whether stored is what a create that sent leaves on
 // the filer, and nothing since: the same file, a regular one with the inode
 // and creation time the create stamped; the mode, owner, modification time,
-// size, user xattrs and inline content it sent; and the chunks it sent,
-// less only those later chunks hide (the filer drops them). A change by
-// anyone since, a chmod, a truncate, a write or an xattr, makes it another
-// entry, which the create must not be published over.
+// size, mime, user xattrs and inline content it sent; and the chunks it
+// sent, less only those later chunks hide (the filer drops them). A change
+// by anyone since, a chmod, a truncate, a write or an xattr, makes it
+// another entry, which the create must not be published over.
 //
 // Another file has the same inode and creation time only if it was created at
 // the same path in the same second (see AllocateInode), and then holds the
@@ -691,6 +691,10 @@ func storedBySend(stored, sent *filer_pb.Entry) bool {
 		return false
 	}
 	if !bytes.Equal(stored.Content, sent.Content) || !sameUserXattrs(stored, sent) {
+		return false
+	}
+	// The filer stores a file's application/octet-stream as no mime.
+	if mime := a.GetMime(); b.GetMime() != mime && (b.GetMime() != "" || mime != "application/octet-stream") {
 		return false
 	}
 	sentChunks := make(map[string]bool, len(sent.GetChunks()))

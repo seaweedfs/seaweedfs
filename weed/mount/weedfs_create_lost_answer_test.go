@@ -421,6 +421,7 @@ func TestStoredBySend(t *testing.T) {
 		{"another modification time within the second", with(func(e *filer_pb.Entry) { e.Attributes.MtimeNs++ }), false},
 		{"another size", with(func(e *filer_pb.Entry) { e.Attributes.FileSize = 300 }), false},
 		{"other inline content", with(func(e *filer_pb.Entry) { e.Content = []byte("x") }), false},
+		{"another mime", with(func(e *filer_pb.Entry) { e.Attributes.Mime = "text/plain" }), false},
 		{"another user xattr value", with(func(e *filer_pb.Entry) { e.Extended[XATTR_PREFIX+"user.a"] = []byte("2") }), false},
 		{"a user xattr more", with(func(e *filer_pb.Entry) { e.Extended[XATTR_PREFIX+"user.b"] = []byte("1") }), false},
 		{"a user xattr less", with(func(e *filer_pb.Entry) { delete(e.Extended, XATTR_PREFIX+"user.a") }), false},
@@ -439,6 +440,13 @@ func TestStoredBySend(t *testing.T) {
 	compacted := with(func(e *filer_pb.Entry) { e.Chunks = []*filer_pb.FileChunk{e.Chunks[1], covering} })
 	if !storedBySend(compacted, overwritten) {
 		t.Error("a chunk the filer dropped as covered made the create another's")
+	}
+	octetStream := with(func(e *filer_pb.Entry) { e.Attributes.Mime = "application/octet-stream" })
+	if !storedBySend(with(nil), octetStream) {
+		t.Error("the mime the filer stores application/octet-stream as made the create another's")
+	}
+	if storedBySend(octetStream, with(nil)) {
+		t.Error("a mime set since passed for the create's")
 	}
 	inodeless := with(func(e *filer_pb.Entry) { e.Attributes.Inode = 0 })
 	if storedBySend(inodeless, inodeless) {
