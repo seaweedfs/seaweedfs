@@ -344,6 +344,9 @@ func TestCreateWhoseAnswerWasLostKeepsTheRefusalWithoutProof(t *testing.T) {
 			e.Chunks = []*filer_pb.FileChunk{e.Chunks[0], rewritten}
 		}},
 		{name: "a peer's chmod since", replace: func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 }},
+		{name: "a peer's chmod to the same mode since", replace: func(e *filer_pb.Entry) {
+			e.Attributes.Ctime, e.Attributes.CtimeNs = e.Attributes.Mtime+1, 5
+		}},
 		{name: "a peer's truncate since", replace: func(e *filer_pb.Entry) {
 			e.Chunks = e.Chunks[:1]
 			e.Attributes.FileSize = filer.TotalSize(e.Chunks)
@@ -515,9 +518,12 @@ func TestStoredBySend(t *testing.T) {
 		want   bool
 	}{
 		{"what was sent", with(nil), true},
+		{"as the filer stores it", filer.FromPbEntry("/", sent).ToProtoEntry(), true},
 		{"with the filer's stamps", with(func(e *filer_pb.Entry) {
 			e.CommitTsNs = 99
-			e.Attributes.Ctime, e.Attributes.Atime = 9, 9
+			// The filer takes the mtime for a ctime a create does not send.
+			e.Attributes.Ctime, e.Attributes.CtimeNs = e.Attributes.Mtime, e.Attributes.MtimeNs
+			e.Attributes.Atime = 9
 		}), true},
 		{"a chunk dropped that nothing covers", with(func(e *filer_pb.Entry) { e.Chunks = e.Chunks[1:] }), false},
 		{"a chunk not sent", with(func(e *filer_pb.Entry) { e.Chunks = append(e.Chunks, lostCreateChunk(6)) }), false},
@@ -536,6 +542,7 @@ func TestStoredBySend(t *testing.T) {
 		{"another group", with(func(e *filer_pb.Entry) { e.Attributes.Gid++ }), false},
 		{"another modification time", with(func(e *filer_pb.Entry) { e.Attributes.Mtime++ }), false},
 		{"another modification time within the second", with(func(e *filer_pb.Entry) { e.Attributes.MtimeNs++ }), false},
+		{"another change time", with(func(e *filer_pb.Entry) { e.Attributes.Ctime = 9 }), false},
 		{"another size", with(func(e *filer_pb.Entry) { e.Attributes.FileSize = 300 }), false},
 		{"other inline content", with(func(e *filer_pb.Entry) { e.Content = []byte("x") }), false},
 		{"another mime", with(func(e *filer_pb.Entry) { e.Attributes.Mime = "text/plain" }), false},

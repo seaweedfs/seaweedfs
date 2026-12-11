@@ -696,6 +696,11 @@ func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 		filer.FileSize(stored) != filer.FileSize(unfolded) {
 		return false
 	}
+	// A chmod or chown to the same values changes only the ctime.
+	sentSec, sentNsec := storedCtime(a)
+	if sec, nsec := storedCtime(b); sec != sentSec || nsec != sentNsec {
+		return false
+	}
 	if !bytes.Equal(stored.Content, sent.Content) || !maps.EqualFunc(stored.Extended, sent.Extended, bytes.Equal) {
 		return false
 	}
@@ -729,6 +734,15 @@ func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 		delete(sentChunks, contentChunkKey(c))
 	}
 	return len(sentChunks) == 0
+}
+
+// storedCtime is the ctime the filer stores for attr: the one sent, or the
+// mtime when none is.
+func storedCtime(attr *filer_pb.FuseAttributes) (int64, int32) {
+	if attr.GetCtime() == 0 {
+		return attr.GetMtime(), attr.GetMtimeNs()
+	}
+	return attr.GetCtime(), attr.GetCtimeNs()
 }
 
 // expandStoredManifests returns stored with each manifest base and local lack
