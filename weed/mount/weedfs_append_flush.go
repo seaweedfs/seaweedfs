@@ -216,17 +216,18 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	// doFlush uploaded the pages before taking these locks; a write that
 	// landed since is in no chunk yet, or still uploading. With the handle
 	// lock held no write lands from here on: buffered pages are uploaded
-	// here, as the chunk merge does. An upload in flight is waited for within
-	// the flush's budget (an upload adds its chunk under the entry lock, which
-	// is not held here).
-	if fh.dirtyPages.HasPendingUploads() {
-		if err := waitForUploads(ctx, fh, commit); err != nil {
-			return true, &appendRefusedError{err: err}
-		}
-	}
+	// here, as the chunk merge does, which also waits for the uploads in
+	// flight. With no write since, an upload in flight is waited for within
+	// the flush's budget (an upload adds its chunk under the entry lock,
+	// which is not held here). Waiting first would wait out the budget on
+	// buffered pages no upload has taken.
 	if fh.pageWrites.Load() != publication.writes {
 		if err := fh.dirtyPages.FlushData(); err != nil {
 			return true, &pageUploadError{err: err}
+		}
+	} else if fh.dirtyPages.HasPendingUploads() {
+		if err := waitForUploads(ctx, fh, commit); err != nil {
+			return true, &appendRefusedError{err: err}
 		}
 	}
 	var entry *filer_pb.Entry

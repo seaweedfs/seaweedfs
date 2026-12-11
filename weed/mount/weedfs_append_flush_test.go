@@ -888,3 +888,21 @@ func TestAppendReadbackStopsAtFlushBudget(t *testing.T) {
 	}
 	wantFileOfThreeRecords(t, fh, fake)
 }
+
+// A write that lands after doFlush uploaded the pages, before the flush takes
+// the handle's lock, is still buffered: the append uploads and places it
+// instead of waiting out its budget for an upload that never started.
+func TestAppendFlushUploadsAWriteThatLandedAfterTheDrain(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	publication := &contentPublication{writes: fh.pageWrites.Load()}
+	fh.pageWrites.Add(1)
+
+	start := time.Now()
+	if err := wfs.flushMetadataToFiler(context.Background(), fh, "/dir", "file", 0, 0, &commitBudget{left: 3 * time.Second}, publication); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("flush took %v: it waited for the buffered write instead of uploading it", took)
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+}
