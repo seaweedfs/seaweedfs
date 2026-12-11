@@ -347,6 +347,12 @@ func (a *VolumeReplicaAdapter) Diagnostics() Diagnostics {
 	}
 }
 
+// RebuildRefusal is the typed reason the executor refused to rebuild
+// replicaID for its current need, "" when no rebuild was refused.
+func (a *VolumeReplicaAdapter) RebuildRefusal(replicaID string) string {
+	return ""
+}
+
 // CommandLog returns all commands executed so far (for testing).
 func (a *VolumeReplicaAdapter) CommandLog() []string {
 	a.mu.Lock()

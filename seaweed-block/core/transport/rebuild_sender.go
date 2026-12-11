@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -10,6 +11,19 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/recovery"
 )
+
+// ErrLegacyRebuildRefused is returned by a legacy (single-lane) executor
+// asked to rebuild a replica.
+var ErrLegacyRebuildRefused = errors.New("transport: legacy rebuild refused")
+
+// LegacyRebuildRefusedReason is the typed reason RebuildRefusal reports.
+const LegacyRebuildRefusedReason = "legacy_rebuild_refused"
+
+// RebuildRefusal is the typed reason this executor refuses every rebuild,
+// "" when it rebuilds.
+func (e *BlockExecutor) RebuildRefusal() string {
+	return ""
+}
 
 // StartRebuild streams every base block from primary to replica when
 // the replica is too far behind for a WAL-window catch-up. Runs
