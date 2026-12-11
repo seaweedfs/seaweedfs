@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -338,11 +339,12 @@ func (s3a *S3ApiServer) getObjectRetention(bucket, object, versionId string) (*O
 	return retention, nil
 }
 
-// setObjectRetention sets object retention configuration
-func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, retention *ObjectRetention, bypassGovernance bool) (*filer_pb.Entry, error) {
+// setObjectRetention sets object retention configuration on the owner the
+// object's writes route to, and returns the entry and the filer's stamp of the update.
+func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, retention *ObjectRetention, bypassGovernance bool) (*filer_pb.Entry, int64, error) {
 	entry, entryPath, err := s3a.getObjectEntryForUpdate(bucket, object, versionId)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	// Check if object is already under retention
@@ -353,12 +355,12 @@ func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, ret
 				// Attempting to change retention mode
 				if string(existingMode) == s3_constants.RetentionModeCompliance {
 					// Cannot change compliance mode retention without bypass
-					return nil, ErrComplianceModeActive
+					return nil, 0, ErrComplianceModeActive
 				}
 
 				if string(existingMode) == s3_constants.RetentionModeGovernance && !bypassGovernance {
 					// Cannot change governance mode retention without bypass
-					return nil, ErrGovernanceModeActive
+					return nil, 0, ErrGovernanceModeActive
 				}
 			}
 
@@ -371,12 +373,12 @@ func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, ret
 						// Attempting to decrease retention period
 						if string(existingMode) == s3_constants.RetentionModeCompliance {
 							// Cannot decrease compliance mode retention without bypass
-							return nil, ErrComplianceModeActive
+							return nil, 0, ErrComplianceModeActive
 						}
 
 						if string(existingMode) == s3_constants.RetentionModeGovernance && !bypassGovernance {
 							// Cannot decrease governance mode retention without bypass
-							return nil, ErrGovernanceModeActive
+							return nil, 0, ErrGovernanceModeActive
 						}
 					}
 
@@ -411,10 +413,19 @@ func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, ret
 	// overwrite each other's Extended map changes.
 	dir, name := util.NewFullPath(s3a.bucketDir(bucket), entryPath).DirAndName()
 	entry.Name = name
-	if err := s3a.updateEntry(dir, entry); err != nil {
-		return nil, err
+	var logTsNs int64
+	err = s3a.withWriteOwnerFilerClient(s3a.routableWriteOwner(bucket, object), func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := filer_pb.UpdateEntryWithResponse(context.Background(), client, &filer_pb.UpdateEntryRequest{Directory: dir, Entry: entry})
+		if err != nil {
+			return err
+		}
+		logTsNs = resp.GetLogTsNs()
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
 	}
-	return entry, nil
+	return entry, logTsNs, nil
 }
 
 // ====================================================================

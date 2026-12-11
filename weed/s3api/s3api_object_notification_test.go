@@ -645,7 +645,7 @@ func TestPutObjectAclIsSequencedOnTheOwner(t *testing.T) {
 }
 
 func TestPutObjectRetentionHandlerPublishesRetention(t *testing.T) {
-	s3a, _, publisher := routedNotificationServer(t, s3_constants.VersioningEnabled)
+	s3a, owner, _, publisher := skewedOwnerServer(t, s3_constants.VersioningEnabled)
 	config, _ := s3a.bucketConfigCache.Get("b")
 	config.ObjectLockConfig = &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}
 	putObjectThroughHandler(t, s3a, "meta/r", "locked")
@@ -660,6 +660,7 @@ func TestPutObjectRetentionHandlerPublishesRetention(t *testing.T) {
 	require.Equal(t, "meta/r", record.Key)
 	require.Equal(t, int64(len("locked")), *record.Size)
 	require.NotEmpty(t, record.VersionID)
+	require.Equal(t, owner.lastStamp(), record.Sequencer, "the retention update's stamp comes from the owner")
 }
 
 // AtomicRenameEntry moves the entry within the fake's map.
