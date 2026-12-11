@@ -698,6 +698,35 @@ func TestUnsettledAppendFailsWhileEntryUnreadable(t *testing.T) {
 	}
 }
 
+// Once the stored entry can be read again, the next flush settles the handle
+// with nothing written since: until then the handle shows the base and blocks
+// a handover, whose flush must not skip it.
+func TestUnsettledAppendSettlesOnFlushWithoutWrites(t *testing.T) {
+	shortFilerRetry(t)
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.dropAppendReply = true
+	fake.failLookups.Store(true)
+
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO", got)
+	}
+	fake.dropAppendReply = false
+	fake.failLookups.Store(false)
+	if !wfs.hasUnflushedState(fh) {
+		t.Fatal("the unsettled handle has nothing to flush: a handover flush skips it")
+	}
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("flush after the filer came back = %v, want OK", got)
+	}
+	if fh.appendUnsettled {
+		t.Fatal("the flush did not settle the handle")
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	}
+}
+
 // A file whose content is only in remote storage has no chunk to append
 // after: the filer refuses the append with a code the mount reads as an
 // unknown outcome. The flush is the ordinary one.

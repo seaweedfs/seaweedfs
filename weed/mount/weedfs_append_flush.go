@@ -268,12 +268,14 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	if lookupErr != nil {
 		// The handle's chunks past its base are not known to be the file's:
 		// they leave its entry, and every flush reads the stored entry first
-		// until one is adopted.
+		// until one is adopted. The handle stays dirty so that the next flush,
+		// with or without writes since, gets there.
 		fh.UpdateEntry(func(e *filer_pb.Entry) {
 			e.Chunks = proto.Clone(base).(*filer_pb.Entry).Chunks
 			e.Attributes.FileSize = base.GetAttributes().GetFileSize()
 		})
 		fh.appendUnsettled = true
+		fh.dirtyMetadata = true
 		fh.chunkViewStale.Store(true)
 		if err == nil {
 			err = lookupErr
