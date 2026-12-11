@@ -18,7 +18,7 @@ func (wfs *WFS) filerHasCapability(ctx context.Context, name string) bool {
 	caps := wfs.filerCaps.Load()
 	if caps == nil {
 		var got []string
-		err := wfs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 			resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 			if err != nil {
 				return err
