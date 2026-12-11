@@ -703,18 +703,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	}()
 	if err != nil {
 		glog.V(0).Infof("Rename %s => %s: %v", oldPath, newPath, err)
-		// Map error strings to FUSE status codes. String matching is used
-		// instead of raw errno to stay portable across platforms (errno
-		// numeric values differ between Linux and macOS).
-		msg := err.Error()
-		if strings.Contains(msg, "not found") || strings.Contains(msg, filer_pb.ErrNotFound.Error()) {
-			return fuse.Status(syscall.ENOENT)
-		} else if strings.Contains(msg, "not empty") {
-			return fuse.Status(syscall.ENOTEMPTY)
-		} else if strings.Contains(msg, "not directory") {
-			return fuse.ENOTDIR
-		}
-		return fuse.EIO
+		return renameErrorToFuseStatus(err)
 	}
 	wfs.inodeToPath.TouchDirectory(oldDir)
 	wfs.inodeToPath.TouchDirectory(newDir)
@@ -733,6 +722,26 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	return fuse.OK
 
+}
+
+// renameErrorToFuseStatus maps a failed rename to the status returned to the
+// kernel. Only a missing entry is ENOENT, known by the filer's sentinel or by
+// its text, which is all that is left of it over gRPC: a store error can say
+// "not found" on its own (TiKV's "region not found for key"), and rename(2)
+// callers take ENOENT for a source that is gone. String matching is used
+// instead of raw errno to stay portable across platforms (errno numeric
+// values differ between Linux and macOS).
+func renameErrorToFuseStatus(err error) fuse.Status {
+	msg := err.Error()
+	switch {
+	case errors.Is(err, filer_pb.ErrNotFound), strings.Contains(msg, filer_pb.ErrNotFound.Error()):
+		return fuse.Status(syscall.ENOENT)
+	case strings.Contains(msg, "not empty"):
+		return fuse.Status(syscall.ENOTEMPTY)
+	case strings.Contains(msg, "not directory"):
+		return fuse.ENOTDIR
+	}
+	return fuse.EIO
 }
 
 // lockRenamePublication takes the publication locks of both names in path
