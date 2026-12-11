@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
@@ -150,10 +151,7 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	// The destination half of the filer's rename events, at the commit stamp
 	// of the entry it moves, as the filer's own carry it: a write to the
 	// destination that reached this mount since the lookup keeps its newer
-	// version. That stamp may be of a write after the move, so the old name
-	// does not go with it: it goes only while this mount still holds the
-	// source there, at the version it holds it at; a file put there since is
-	// another's and stays.
+	// version.
 	if err := wfs.applyLocalMetadataEvent(ctx, &filer_pb.SubscribeMetadataResponse{
 		Directory: request.NewDirectory,
 		EventNotification: &filer_pb.EventNotification{
@@ -165,6 +163,28 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 		glog.Warningf("Rename %s => %s: apply the landed move: %v", oldPath, newPath, err)
 		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(request.NewDirectory))
 	}
+	// The local move goes by the inode this mount had for the source, which
+	// can differ from the stored one: the table numbers apart two files it
+	// knows that were created at one path in one second. A file put at the
+	// old name since has another number and stays. Without one, a name the
+	// table maps now was looked up during the rename and can be another
+	// file's that got the stored number; only a forgotten source's retained
+	// path moves.
+	//
+	// The move comes before the old name's removal, as the filer's own events
+	// come: the removal, replayed with entry invalidations when a listing of
+	// the directory is being built, would otherwise find the handle still at
+	// the old name and mark it deleted.
+	if sourceInode != 0 {
+		wfs.moveRenamedLocally(oldPath, newPath, request.NewName, sourceInode, newPath, newPathLock)
+		wfs.catchUpMovedHandle(newPath, moved.GetCommitTsNs())
+	} else {
+		wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode())
+	}
+	// The destination's stamp may be of a write after the move, so the old
+	// name does not go with it: it goes only while this mount still holds the
+	// source there, at the version it holds it at; a file put there since is
+	// another's and stays.
 	if cached, version, err := wfs.metaCache.FindEntry(ctx, oldPath); err == nil && cached != nil && sameRenamedFile(cached.ToProtoEntry(), moved) {
 		removal := metadataDeleteEvent(request.OldDirectory, request.OldName, false)
 		removal.TsNs = version
@@ -173,20 +193,25 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 			wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(request.OldDirectory))
 		}
 	}
-	// The local move goes by the inode this mount had for the source, which
-	// can differ from the stored one: the table numbers apart two files it
-	// knows that were created at one path in one second. A file put at the
-	// old name since has another number and stays. Without one, a name the
-	// table maps now was looked up during the rename and can be another
-	// file's that got the stored number; only a forgotten source's retained
-	// path moves.
-	if sourceInode != 0 {
-		wfs.moveRenamedLocally(oldPath, newPath, request.NewName, sourceInode, newPath, newPathLock)
-	} else {
-		wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode())
-	}
 	glog.V(0).Infof("Rename %s => %s: an attempt whose answer was lost moved the file; %s is gone and %s holds it", oldPath, newPath, oldPath, newPath)
 	return true
+}
+
+// catchUpMovedHandle gives the handle a replayed rename moved to path what
+// the cache holds there when it is newer than the replay's own entry,
+// stamped replayTsNs: an event about the name applied while no inode here had
+// it reached no handle. The handle takes it as from any event, a later
+// version of its file, or another file put at the name since, to which the
+// handle's inode gives the name up. The kernel is not told: this runs inside
+// the rename it waits on, and it asks for the name again once its lookup
+// times out.
+func (wfs *WFS) catchUpMovedHandle(path util.FullPath, replayTsNs int64) {
+	cached, version, found := wfs.cachedEntrySince(path, replayTsNs+1)
+	if !found {
+		return
+	}
+	entry := cached.ToProtoEntry()
+	wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: entry, TsNs: version})
 }
 
 // renameOutcomeAttempts bounds how often renameOutcome asks again after an
