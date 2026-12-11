@@ -941,7 +941,7 @@ func TestNullVersionLockWritesToPlainEntry(t *testing.T) {
 	s3a := newRetentionTestServer(t, f)
 
 	retainUntil := time.Now().Add(24 * time.Hour).Truncate(time.Second)
-	err := s3a.setObjectRetention("b", "key", "null", &ObjectRetention{
+	_, _, err := s3a.setObjectRetention("b", "key", "null", &ObjectRetention{
 		Mode:            s3_constants.RetentionModeCompliance,
 		RetainUntilDate: &retainUntil,
 	}, false)
@@ -1219,7 +1219,7 @@ func TestLegalHoldOnDeleteMarkerIsNoSuchKey(t *testing.T) {
 	}
 
 	retainUntil := time.Now().Add(time.Hour)
-	err := s3a.setObjectRetention("b", "key", "", &ObjectRetention{Mode: s3_constants.RetentionModeGovernance, RetainUntilDate: &retainUntil}, false)
+	_, _, err := s3a.setObjectRetention("b", "key", "", &ObjectRetention{Mode: s3_constants.RetentionModeGovernance, RetainUntilDate: &retainUntil}, false)
 	if !errors.Is(err, ErrLatestVersionNotFound) {
 		t.Fatalf("setObjectRetention on a deleted key = %v, want ErrLatestVersionNotFound", err)
 	}

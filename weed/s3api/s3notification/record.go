@@ -29,6 +29,14 @@ const (
 	eventTimeLayout    = "2006-01-02T15:04:05.000Z"
 )
 
+// Events for a change to an existing object's tags, ACL or retention.
+const (
+	EventObjectTaggingPut    = "s3:ObjectTagging:Put"
+	EventObjectTaggingDelete = "s3:ObjectTagging:Delete"
+	EventObjectAclPut        = "s3:ObjectAcl:Put"
+	EventObjectRetentionPut  = "s3:ObjectRetention:Put"
+)
+
 // Columns of a notification topic's records.
 const (
 	ColumnEventVersion    = "event_version"

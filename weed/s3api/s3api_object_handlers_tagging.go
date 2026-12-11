@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -212,7 +213,8 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 			return
 		}
 
-		if err = s3a.setTags(s3a.routableWriteOwner(bucket, object), dir, name, tags); err != nil {
+		updated, logTsNs, err := s3a.setTags(s3a.routableWriteOwner(bucket, object), dir, name, tags)
+		if err != nil {
 			if err == filer_pb.ErrNotFound {
 				glog.Errorf("PutObjectTaggingHandler setTags %s: %v", r.URL, err)
 				s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
@@ -223,6 +225,7 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 			return
 		}
 
+		s3a.publishObjectUpdate(r, s3notification.EventObjectTaggingPut, bucket, object, versionId, updated, logTsNs)
 		w.WriteHeader(http.StatusOK)
 		s3err.PostLog(r, http.StatusOK, s3err.ErrNone)
 		return
@@ -257,15 +260,18 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 	}
 
 	// Update the entry with tags, on the owner the read resolved it from
+	var logTsNs int64
 	err = s3a.withWriteOwnerFilerClient(s3a.routableWriteOwner(bucket, object), func(client filer_pb.SeaweedFilerClient) error {
 		request := &filer_pb.UpdateEntryRequest{
 			Directory: updateDirectory,
 			Entry:     entry,
 		}
 
-		if _, err := client.UpdateEntry(context.Background(), request); err != nil {
+		resp, err := client.UpdateEntry(context.Background(), request)
+		if err != nil {
 			return err
 		}
+		logTsNs = resp.GetLogTsNs()
 		return nil
 	})
 
@@ -276,6 +282,7 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 	}
 
 	glog.V(3).Infof("PutObjectTaggingHandler: Successfully updated tags for %s/%s", bucket, object)
+	s3a.publishObjectUpdate(r, s3notification.EventObjectTaggingPut, bucket, object, versionId, entry, logTsNs)
 	setTaggingVersionIdHeader(w, versionId, entry)
 	w.WriteHeader(http.StatusOK)
 	s3err.PostLog(r, http.StatusOK, s3err.ErrNone)
@@ -353,7 +360,7 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 			return
 		}
 
-		err := s3a.rmTags(s3a.routableWriteOwner(bucket, object), dir, name)
+		updated, logTsNs, err := s3a.rmTags(s3a.routableWriteOwner(bucket, object), dir, name)
 		if err != nil {
 			if err == filer_pb.ErrNotFound {
 				glog.Errorf("DeleteObjectTaggingHandler %s: %v", r.URL, err)
@@ -365,6 +372,9 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 			return
 		}
 
+		if updated != nil {
+			s3a.publishObjectUpdate(r, s3notification.EventObjectTaggingDelete, bucket, object, versionId, updated, logTsNs)
+		}
 		w.WriteHeader(http.StatusNoContent)
 		s3err.PostLog(r, http.StatusNoContent, s3err.ErrNone)
 		return
@@ -402,15 +412,18 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 	}
 
 	// Update the entry on the owner the read resolved it from
+	var logTsNs int64
 	err = s3a.withWriteOwnerFilerClient(s3a.routableWriteOwner(bucket, object), func(client filer_pb.SeaweedFilerClient) error {
 		request := &filer_pb.UpdateEntryRequest{
 			Directory: updateDirectory,
 			Entry:     entry,
 		}
 
-		if _, err := client.UpdateEntry(context.Background(), request); err != nil {
+		resp, err := client.UpdateEntry(context.Background(), request)
+		if err != nil {
 			return err
 		}
+		logTsNs = resp.GetLogTsNs()
 		return nil
 	})
 
@@ -421,6 +434,7 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 	}
 
 	glog.V(3).Infof("DeleteObjectTaggingHandler: Successfully deleted tags for %s/%s", bucket, object)
+	s3a.publishObjectUpdate(r, s3notification.EventObjectTaggingDelete, bucket, object, versionId, entry, logTsNs)
 	setTaggingVersionIdHeader(w, versionId, entry)
 	w.WriteHeader(http.StatusNoContent)
 	s3err.PostLog(r, http.StatusNoContent, s3err.ErrNone)
