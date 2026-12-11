@@ -184,7 +184,7 @@ func (wfs *WFS) appendFlushBase(fh *FileHandle) (*filer_pb.Entry, bool) {
 func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, name string, commit *commitBudget, publication *contentPublication) (handled bool, err error) {
 	path := util.NewFullPath(dir, name)
 	if fh.appendUnsettled {
-		return true, wfs.settleAppend(ctx, fh, path)
+		return wfs.settleAppend(ctx, fh, path)
 	}
 	base, ok := wfs.appendFlushBase(fh)
 	if !ok {
@@ -276,6 +276,7 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 		})
 		fh.appendUnsettled = true
 		fh.dirtyMetadata = true
+		fh.pendingAttrs = pending
 		fh.chunkViewStale.Store(true)
 		if err == nil {
 			err = lookupErr
@@ -329,22 +330,30 @@ func reapplyPendingAttrs(fh *FileHandle, wanted *filer_pb.Entry, pending uint32)
 }
 
 // settleAppend reads the stored entry for a handle whose last append's outcome
-// is unknown and adopts it. Bytes written since are given up with an error:
-// they were written at the kernel's offset over an entry the handle no longer
-// knows, and no flush of this handle stores a chunk below the stored end.
-func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.FullPath) error {
+// is unknown and adopts it. Bytes written or a size set since are given up
+// with an error: they were placed at the kernel's offset over an entry the
+// handle no longer knows, and no flush of this handle stores a chunk below the
+// stored end. Attribute changes are put back over the adopted entry; handled
+// is false when the ordinary flush is to publish them now.
+func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.FullPath) (handled bool, err error) {
 	stored, version, err := wfs.lookupFilerEntry(ctx, path)
 	if err != nil {
-		return &appendOutcomeError{err: err}
+		return true, &appendOutcomeError{err: err}
 	}
-	wrote := fh.dirtyContent
+	var wanted *filer_pb.Entry
+	fh.UpdateEntry(func(e *filer_pb.Entry) { wanted = proto.Clone(e).(*filer_pb.Entry) })
+	pending := fh.pendingAttrs
+	wrote := fh.dirtyContent || fh.nonAppendWrite
 	fh.ResetDirtyPages()
 	wfs.dropKernelFileCache(fh.inode)
 	wfs.adoptAppendedEntry(fh, path, stored, version)
-	if wrote {
-		return &appendOutcomeError{err: errors.New("bytes written after an append of unknown outcome are given up")}
+	if pending != 0 {
+		reapplyPendingAttrs(fh, wanted, pending)
 	}
-	return nil
+	if wrote {
+		return true, &appendOutcomeError{err: errors.New("bytes written after an append of unknown outcome are given up")}
+	}
+	return pending == 0, nil
 }
 
 // adoptAppendedEntry installs the entry the filer holds after an append as
