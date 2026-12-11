@@ -622,7 +622,7 @@ func TestFilerLookupsOnTheSyncPathCarryADeadline(t *testing.T) {
 		t.Errorf("retriedWriteFile = %v on an unanswered supersession lookup; want the lookup error, not an upload", writeErr)
 	}
 	stamp := &blockingFilerClient{}
-	if stampErr := updateLocalEntry(stamp, dir, event, &filer_pb.RemoteEntry{StorageName: "b2"}); stamp.updates != 1 || !errors.Is(stampErr, context.DeadlineExceeded) {
+	if stampErr := updateLocalEntry(stamp, dir, event, &filer_pb.RemoteEntry{StorageName: "b2"}, nil, nil); stamp.updates != 1 || !errors.Is(stampErr, context.DeadlineExceeded) {
 		t.Errorf("updateLocalEntry = %v after %d updates on an unanswered stamp; want deadline exceeded after 1", stampErr, stamp.updates)
 	}
 	if elapsed := time.Since(started); elapsed > 5*time.Second {
@@ -1664,7 +1664,7 @@ func TestUpdateLocalEntryLeavesTheEventEntryAlone(t *testing.T) {
 	event := entryWith("state.db", nil, chunk("3,01", "e1"))
 	event.Extended = map[string][]byte{filer.ExtRemoteRenameSourceKey: []byte("src")}
 	filerClient := &stubFilerClient{updateErr: status.Error(codes.Unavailable, "filer is shutting down")}
-	if err := updateLocalEntry(filerClient, dir, event, &filer_pb.RemoteEntry{StorageName: "gcs", RemoteSize: 7}); err == nil {
+	if err := updateLocalEntry(filerClient, dir, event, &filer_pb.RemoteEntry{StorageName: "gcs", RemoteSize: 7}, nil, nil); err == nil {
 		t.Fatal("err = nil, want the transient failure")
 	}
 	if event.RemoteEntry != nil || len(event.Extended[filer.ExtRemoteRenameSourceKey]) == 0 {
@@ -1688,21 +1688,21 @@ func TestUpdateLocalEntrySkipsDeletedEntry(t *testing.T) {
 
 	t.Run("plain not found from the filer", func(t *testing.T) {
 		filerClient := &stubFilerClient{updateErr: fmt.Errorf("not found %s: %w", dir+"/state.db", filer_pb.ErrNotFound)}
-		if err := updateLocalEntry(filerClient, dir, entryWith("state.db", nil, chunk("3,01", "e1")), remoteEntry); err != nil {
+		if err := updateLocalEntry(filerClient, dir, entryWith("state.db", nil, chunk("3,01", "e1")), remoteEntry, nil, nil); err != nil {
 			t.Errorf("err = %v, want nil", err)
 		}
 	})
 
 	t.Run("not found over grpc", func(t *testing.T) {
 		filerClient := &stubFilerClient{updateErr: status.Error(codes.Unknown, "not found "+dir+"/state.db: "+filer_pb.ErrNotFound.Error())}
-		if err := updateLocalEntry(filerClient, dir, entryWith("state.db", nil, chunk("3,01", "e1")), remoteEntry); err != nil {
+		if err := updateLocalEntry(filerClient, dir, entryWith("state.db", nil, chunk("3,01", "e1")), remoteEntry, nil, nil); err != nil {
 			t.Errorf("err = %v, want nil", err)
 		}
 	})
 
 	t.Run("typed not found from the filer", func(t *testing.T) {
 		filerClient := &stubFilerClient{updateErr: status.Errorf(codes.NotFound, "not found %s/state.db: %v", dir, filer_pb.ErrNotFound)}
-		if err := updateLocalEntry(filerClient, dir, entryWith("state.db", nil, chunk("3,01", "e1")), remoteEntry); err != nil {
+		if err := updateLocalEntry(filerClient, dir, entryWith("state.db", nil, chunk("3,01", "e1")), remoteEntry, nil, nil); err != nil {
 			t.Errorf("err = %v, want nil", err)
 		}
 	})
@@ -1710,15 +1710,94 @@ func TestUpdateLocalEntrySkipsDeletedEntry(t *testing.T) {
 	t.Run("the sentinel inside the path is not a missing entry", func(t *testing.T) {
 		name := filer_pb.ErrNotFound.Error()
 		filerClient := &stubFilerClient{updateErr: status.Error(codes.Unknown, "not found "+dir+"/"+name+": database unavailable")}
-		if err := updateLocalEntry(filerClient, dir, entryWith(name, nil, chunk("3,01", "e1")), remoteEntry); err == nil {
+		if err := updateLocalEntry(filerClient, dir, entryWith(name, nil, chunk("3,01", "e1")), remoteEntry, nil, nil); err == nil {
 			t.Error("err = nil, want the store failure: the stamp must be retried, not dropped")
 		}
 	})
 
 	t.Run("other failure still fails", func(t *testing.T) {
 		filerClient := &stubFilerClient{updateErr: status.Error(codes.Unavailable, "filer is shutting down")}
-		if err := updateLocalEntry(filerClient, dir, entryWith("state.db", nil, chunk("3,01", "e1")), remoteEntry); err == nil {
+		if err := updateLocalEntry(filerClient, dir, entryWith("state.db", nil, chunk("3,01", "e1")), remoteEntry, nil, nil); err == nil {
 			t.Error("err = nil, want the update failure")
+		}
+	})
+}
+
+// TestUpdateLocalEntryReleasesTheObjectOfADeletedEntry: an entry deleted
+// while its upload was in flight takes no stamp, and its delete's event then
+// carries none, so that delete keeps the object (StillCurrent of a nil stamp)
+// and it outlives the entry for good. The upload's own stamp still describes
+// the object, so the stamp step deletes it, unless the object at the key has
+// changed since.
+func TestUpdateLocalEntryReleasesTheObjectOfADeletedEntry(t *testing.T) {
+	const dir = "/buckets/b/vol"
+	dest := &remote_pb.RemoteStorageLocation{Name: "gcs", Bucket: "bucket", Path: "/vol/state.db"}
+	uploaded := &filer_pb.RemoteEntry{StorageName: "gcs", RemoteETag: `"e1"`, RemoteSize: 7, RemoteMtime: 100}
+	gone := status.Errorf(codes.NotFound, "not found %s/state.db: %v", dir, filer_pb.ErrNotFound)
+	remoteWith := func(etag string, mtime int64) *recordingRemote {
+		return &recordingRemote{objects: map[string][]byte{dest.Path: []byte("content")}, statETag: etag, statMtime: mtime}
+	}
+	stamp := func(remote *recordingRemote, updateErr error) error {
+		filerClient := &stubFilerClient{updateErr: updateErr}
+		return updateLocalEntry(filerClient, dir, entryWith("state.db", nil, chunk("3,01", "e1")), uploaded, remote, dest)
+	}
+
+	t.Run("the uploaded object of a deleted entry is deleted", func(t *testing.T) {
+		remote := remoteWith(`"e1"`, 100)
+		if err := stamp(remote, gone); err != nil {
+			t.Fatalf("err = %v, want nil", err)
+		}
+		if len(remote.deletes) != 1 || remote.deletes[0].Path != dest.Path {
+			t.Errorf("deletes = %v, want %s", remote.deletes, dest.Path)
+		}
+	})
+
+	t.Run("an object written over the key since is kept", func(t *testing.T) {
+		for name, remote := range map[string]*recordingRemote{
+			"newer":         remoteWith(`"e1"`, 200),
+			"other content": remoteWith(`"e2"`, 100),
+		} {
+			if err := stamp(remote, gone); err != nil {
+				t.Fatalf("%s: err = %v, want nil", name, err)
+			}
+			if len(remote.deletes) != 0 {
+				t.Errorf("%s: deletes = %v, want the object kept", name, remote.deletes)
+			}
+		}
+	})
+
+	t.Run("an object already gone is no failure", func(t *testing.T) {
+		remote := &recordingRemote{objects: map[string][]byte{}}
+		if err := stamp(remote, gone); err != nil {
+			t.Errorf("err = %v, want nil", err)
+		}
+	})
+
+	t.Run("a stale stamp deletes nothing", func(t *testing.T) {
+		// the entry was rewritten: the event that superseded this one
+		// uploads over the key
+		remote := remoteWith(`"e1"`, 100)
+		if err := stamp(remote, status.Error(codes.FailedPrecondition, "precondition failed: "+dir+"/state.db")); err != nil {
+			t.Fatalf("err = %v, want nil", err)
+		}
+		if len(remote.deletes) != 0 {
+			t.Errorf("deletes = %v, want none", remote.deletes)
+		}
+	})
+
+	t.Run("a filer failure deletes nothing", func(t *testing.T) {
+		remote := remoteWith(`"e1"`, 100)
+		if err := stamp(remote, status.Error(codes.Unavailable, "filer is shutting down")); err == nil {
+			t.Error("err = nil, want the update failure")
+		}
+		if len(remote.deletes) != 0 {
+			t.Errorf("deletes = %v, want none", remote.deletes)
+		}
+	})
+
+	t.Run("a stamp with no client releases nothing", func(t *testing.T) {
+		if err := updateLocalEntry(&stubFilerClient{updateErr: gone}, dir, entryWith("state.db", nil, chunk("3,01", "e1")), uploaded, nil, nil); err != nil {
+			t.Errorf("err = %v, want nil", err)
 		}
 	})
 }
