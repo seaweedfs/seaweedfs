@@ -354,6 +354,10 @@ func TestCreateWhoseAnswerWasLostKeepsTheRefusalWithoutProof(t *testing.T) {
 		{name: "a peer's xattr since", replace: func(e *filer_pb.Entry) {
 			e.Extended = map[string][]byte{XATTR_PREFIX + "user.tag": []byte("theirs")}
 		}},
+		// S3 tagging changes no time.
+		{name: "an S3 tag since", replace: func(e *filer_pb.Entry) {
+			e.Extended = map[string][]byte{"X-Amz-Tagging-team": []byte("theirs")}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newLostCreateFiler(nil)
@@ -514,7 +518,6 @@ func TestStoredBySend(t *testing.T) {
 		{"with the filer's stamps", with(func(e *filer_pb.Entry) {
 			e.CommitTsNs = 99
 			e.Attributes.Ctime, e.Attributes.Atime = 9, 9
-			e.Extended["filer-internal"] = []byte("x")
 		}), true},
 		{"a chunk dropped that nothing covers", with(func(e *filer_pb.Entry) { e.Chunks = e.Chunks[1:] }), false},
 		{"a chunk not sent", with(func(e *filer_pb.Entry) { e.Chunks = append(e.Chunks, lostCreateChunk(6)) }), false},
@@ -539,6 +542,7 @@ func TestStoredBySend(t *testing.T) {
 		{"another user xattr value", with(func(e *filer_pb.Entry) { e.Extended[XATTR_PREFIX+"user.a"] = []byte("2") }), false},
 		{"a user xattr more", with(func(e *filer_pb.Entry) { e.Extended[XATTR_PREFIX+"user.b"] = []byte("1") }), false},
 		{"a user xattr less", with(func(e *filer_pb.Entry) { delete(e.Extended, XATTR_PREFIX+"user.a") }), false},
+		{"an S3 tag", with(func(e *filer_pb.Entry) { e.Extended["X-Amz-Tagging-k"] = []byte("v") }), false},
 		{"a hard link", with(func(e *filer_pb.Entry) { e.HardLinkId = []byte("h") }), false},
 		{"a remote object", with(func(e *filer_pb.Entry) { e.RemoteEntry = &filer_pb.RemoteEntry{} }), false},
 		{"a directory", with(func(e *filer_pb.Entry) { e.IsDirectory = true }), false},

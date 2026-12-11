@@ -5,9 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sort"
-	"strings"
 	"syscall"
 	"time"
 
@@ -673,10 +673,10 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // storedBySend reports whether stored is what a create that sent leaves on
 // the filer, and nothing since: the same file, a regular one with the inode
 // and creation time the create stamped; the mode, owner, modification time,
-// size, mime, user xattrs and inline content it sent; and the chunks it
-// sent, less only those later chunks hide (the filer drops them). A change
-// by anyone since, a chmod, a truncate, a write or an xattr, makes it
-// another entry, which the create must not be published over. unfolded is
+// size, mime, extended attributes and inline content it sent; and the chunks
+// it sent, less only those later chunks hide (the filer drops them). A change
+// by anyone since, a chmod, a truncate, a write, an xattr or an S3 tag, makes
+// it another entry, which the create must not be published over. unfolded is
 // sent with the handle's own manifests expanded, as stored comes.
 //
 // Another file has the same inode and creation time only if it was created at
@@ -696,7 +696,7 @@ func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 		filer.FileSize(stored) != filer.FileSize(unfolded) {
 		return false
 	}
-	if !bytes.Equal(stored.Content, sent.Content) || !sameUserXattrs(stored, sent) {
+	if !bytes.Equal(stored.Content, sent.Content) || !maps.EqualFunc(stored.Extended, sent.Extended, bytes.Equal) {
 		return false
 	}
 	// The filer stores a file's application/octet-stream as no mime.
@@ -729,26 +729,6 @@ func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 		delete(sentChunks, contentChunkKey(c))
 	}
 	return len(sentChunks) == 0
-}
-
-// sameUserXattrs reports whether a and b hold the same extended attributes a
-// user set, leaving the filer's own entries out.
-func sameUserXattrs(a, b *filer_pb.Entry) bool {
-	count := 0
-	for k, v := range a.Extended {
-		if strings.HasPrefix(k, XATTR_PREFIX) {
-			count++
-			if w, ok := b.Extended[k]; !ok || !bytes.Equal(v, w) {
-				return false
-			}
-		}
-	}
-	for k := range b.Extended {
-		if strings.HasPrefix(k, XATTR_PREFIX) {
-			count--
-		}
-	}
-	return count == 0
 }
 
 // expandStoredManifests returns stored with each manifest base and local lack
