@@ -328,6 +328,18 @@ func (f *fencingFiler) putLogFile(start time.Time, minOffset, maxOffset int64, f
 	return name
 }
 
+// listenGrpc listens on a free localhost port, dropping any cached gRPC
+// connection an earlier test left for that port.
+func listenGrpc(t *testing.T) net.Listener {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb.InvalidateGrpcConnection(listener.Addr().String())
+	return listener
+}
+
 func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
 	f := &fencingFiler{entries: map[string]*filer_pb.Entry{}, outcome: map[string]*filer_pb.ObjectTransactionResponse{}, chunks: map[string][]byte{}}
 	f.volume = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -357,10 +369,7 @@ func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
 	}))
 	t.Cleanup(f.volume.Close)
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := listenGrpc(t)
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, f)
 	go server.Serve(listener)
