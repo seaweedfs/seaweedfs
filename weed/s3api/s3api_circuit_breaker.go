@@ -80,7 +80,7 @@ func (cb *CircuitBreaker) loadCircuitBreakerConfig(cfg *s3_pb.S3CircuitBreakerCo
 	globalEnabled := false
 	globalOptions := cfg.Global
 	limitations := make(map[string]int64)
-	if globalOptions != nil && globalOptions.Enabled && len(globalOptions.Actions) > 0 {
+	if globalOptions != nil && globalOptions.Enabled {
 		globalEnabled = globalOptions.Enabled
 		for action, limit := range globalOptions.Actions {
 			limitations[action] = limit
@@ -97,7 +97,9 @@ func (cb *CircuitBreaker) loadCircuitBreakerConfig(cfg *s3_pb.S3CircuitBreakerCo
 	}
 
 	cb.Lock()
-	cb.Enabled = globalEnabled
+	// Bucket limits need the global switch on, not a global limit; with no
+	// limit set anywhere there is nothing to check.
+	cb.Enabled = globalEnabled && len(limitations) > 0
 	cb.limitations = limitations
 	cb.Unlock()
 	return nil

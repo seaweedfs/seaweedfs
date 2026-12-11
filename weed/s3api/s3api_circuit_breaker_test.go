@@ -645,6 +645,51 @@ func TestDeletingTheCircuitBreakerConfigResetsIt(t *testing.T) {
 	}
 }
 
+// "s3.circuitBreaker -global" enables the global config without a global
+// limit, and that is enough for the bucket limits to apply.
+func TestBucketLimitsNeedOnlyTheGlobalSwitch(t *testing.T) {
+	s3a := &S3ApiServer{cb: &CircuitBreaker{counters: make(map[string]*int64), limitations: make(map[string]int64)}}
+	entry := &filer_pb.Entry{
+		Name: s3_constants.CircuitBreakerConfigFile,
+		// As the shell writes it after "-buckets b -type Count -actions Write -values 1" and "-global".
+		Content: []byte(`{"global": {"enabled": true, "actions": {}}, "buckets": {"b": {"enabled": true, "actions": {"Write:Count": "1"}}}}`),
+	}
+	if err := s3a.onCircuitBreakerConfigChange(s3_constants.CircuitBreakerConfigDir, nil, entry); err != nil {
+		t.Fatal(err)
+	}
+
+	var h http.HandlerFunc
+	put := func(bucket string) int {
+		r := mux.SetURLVars(httptest.NewRequest(http.MethodPut, "/"+bucket+"/k", nil), map[string]string{"bucket": bucket})
+		w := httptest.NewRecorder()
+		h(w, r)
+		return w.Code
+	}
+	var nested bool
+	var toB, toOther int
+	h, _ = s3a.cb.Limit(func(w http.ResponseWriter, r *http.Request) {
+		if nested {
+			return
+		}
+		// This write holds the only slot of bucket b.
+		nested = true
+		toB, toOther = put("b"), put("other")
+	}, s3_constants.ACTION_WRITE)
+
+	if code := put("b"); code != http.StatusOK {
+		t.Fatalf("first write to b: %d", code)
+	}
+	if toB != http.StatusServiceUnavailable {
+		t.Errorf("second write to b: %d, want %d", toB, http.StatusServiceUnavailable)
+	}
+	if toOther != http.StatusOK {
+		t.Errorf("write to another bucket: %d, want %d", toOther, http.StatusOK)
+	}
+	if code := put("b"); code != http.StatusOK {
+		t.Errorf("write to b after the first one ended: %d", code)
+	}
+}
+
 // Config changes and deletes swap the limits while requests read them.
 func TestCircuitBreakerConfigChangesDuringRequests(t *testing.T) {
 	s3a := &S3ApiServer{cb: &CircuitBreaker{counters: make(map[string]*int64), limitations: make(map[string]int64)}}
