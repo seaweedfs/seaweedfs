@@ -39,8 +39,9 @@ type FileHandle struct {
 	// cache file has been written to
 	pendingAppend       bool
 	pendingAppendOffset uint64
-	// nonAppendWrite: a write without O_APPEND reached the handle; its
-	// flushes never publish through AppendToEntry again.
+	// nonAppendWrite: a write without O_APPEND, a copy_file_range into the
+	// file or a fallocate that grew it reached the handle; its flushes never
+	// publish through AppendToEntry again.
 	nonAppendWrite bool
 	// appendUnsettled: an append went out and the entry after it could not be
 	// read; until one is adopted, no flush appends the handle's chunks again.
