@@ -482,16 +482,15 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		}
 		return err
 	}()
-	if err != nil {
+	// An unchecked RENAME_NOREPLACE ran: its bookkeeping below runs too,
+	// then it fails with EIO (EINVAL would say nothing happened).
+	notChecked := errors.Is(err, errRenameNotChecked)
+	if err != nil && !notChecked {
 		glog.V(0).Infof("Rename %s => %s: %v", oldPath, newPath, err)
 		// Map error strings to FUSE status codes. String matching is used
 		// instead of raw errno to stay portable across platforms (errno
 		// numeric values differ between Linux and macOS).
 		msg := err.Error()
-		if errors.Is(err, errRenameNotChecked) {
-			// The rename ran: EINVAL would say nothing happened.
-			return fuse.EIO
-		}
 		if strings.Contains(msg, filer_pb.ErrEntryAlreadyExists.Error()) {
 			return fuse.Status(syscall.EEXIST) // RENAME_NOREPLACE onto an existing name
 		}
@@ -517,6 +516,10 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	}
 	if oldEntry != nil && oldEntry.IsDirectory && wfs.dirTimes != nil {
 		wfs.dirTimes.moved(oldPath, newPath)
+	}
+	if notChecked {
+		glog.V(0).Infof("Rename %s => %s: %v", oldPath, newPath, err)
+		return fuse.EIO
 	}
 
 	return fuse.OK
