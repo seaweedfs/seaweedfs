@@ -195,8 +195,17 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 		return false, nil
 	}
 	capCtx, endCap := commit.begin(ctx)
-	capable := wfs.filerHasCapability(capCtx, filer_pb.CapabilityAppendConditions)
+	capable, capErr := wfs.filerHasCapability(capCtx, filer_pb.CapabilityAppendConditions)
 	endCap()
+	if status.Code(capErr) == codes.Unimplemented {
+		// A filer without the call has no capabilities to advertise.
+		capable, capErr = false, nil
+	}
+	if capErr != nil {
+		// Whether the filer checks the conditions is not known: neither path
+		// is safe, so the flush fails with the handle keeping its bytes.
+		return true, &appendRefusedError{err: fmt.Errorf("read the filer's capabilities: %w", capErr)}
+	}
 	if !capable {
 		// A filer that does not check must_exist would create a deleted file
 		// again: flush as before.

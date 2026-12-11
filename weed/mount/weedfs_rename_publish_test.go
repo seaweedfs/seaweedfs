@@ -38,17 +38,23 @@ type renameRaceFiler struct {
 
 	// failRenames refuses every rename, as a store that cannot write does.
 	failRenames bool
+	// refuseRename, when set, is the filer's refusal of every rename.
+	refuseRename error
 
 	// capabilities is what GetFilerConfiguration advertises. A rename with
 	// fail_if_target_exists onto an existing name is refused; one that moves
 	// says on each response it checked, unless uncheckedReply.
-	capabilities   []string
-	uncheckedReply bool
-	renames        atomic.Int32
-	lastRename     *filer_pb.StreamRenameEntryRequest
+	capabilities    []string
+	capabilitiesErr error
+	uncheckedReply  bool
+	renames         atomic.Int32
+	lastRename      *filer_pb.StreamRenameEntryRequest
 }
 
 func (s *renameRaceFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	if s.capabilitiesErr != nil {
+		return nil, s.capabilitiesErr
+	}
 	return &filer_pb.GetFilerConfigurationResponse{Capabilities: s.capabilities}, nil
 }
 
@@ -157,6 +163,10 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 		return status.Errorf(codes.AlreadyExists, "%s: %v", newPath, filer_pb.ErrEntryAlreadyExists)
 	}
 	checked := r.FailIfTargetExists && !s.uncheckedReply
+	if s.refuseRename != nil {
+		s.mu.Unlock()
+		return s.refuseRename
+	}
 	if s.failRenames {
 		s.mu.Unlock()
 		return status.Error(codes.Internal, "store write failed")

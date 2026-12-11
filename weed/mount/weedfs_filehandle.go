@@ -103,8 +103,12 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 	// for the filer (the close would wait for its own handle's lock), and the
 	// filer orders the records. Against any other filer the flush is the
 	// ordinary one, which needs the handle lock as before.
-	if wfs.lockClient != nil && flags&fuse.O_ANYWRITE != 0 && fileHandle.dlmLock == nil &&
-		(flags&syscall.O_APPEND == 0 || !wfs.filerHasCapability(ctx, filer_pb.CapabilityAppendConditions)) {
+	appendChecked := false
+	if wfs.lockClient != nil && flags&syscall.O_APPEND != 0 {
+		// A capability list that cannot be read takes the lock.
+		appendChecked, _ = wfs.filerHasCapability(ctx, filer_pb.CapabilityAppendConditions)
+	}
+	if wfs.lockClient != nil && flags&fuse.O_ANYWRITE != 0 && fileHandle.dlmLock == nil && !appendChecked {
 		owner := fmt.Sprintf("mount-%d", wfs.signature)
 		fileHandle.dlmLock = wfs.lockClient.NewBlockingLongLivedLock(
 			string(path), owner, lock_manager.LiveLockTTL,

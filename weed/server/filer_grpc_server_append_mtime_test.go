@@ -42,3 +42,21 @@ func TestAppendDoesNotMoveMtimeBack(t *testing.T) {
 		t.Fatalf("mtime after the append = %v, moved back from %v", after, ahead)
 	}
 }
+
+// The append's ctime moves with its mtime, as a write through the mount does:
+// a ctime left behind the mtime hides the change from tools that compare it.
+func TestAppendMovesCtime(t *testing.T) {
+	fs, store := newAppendConditionServer(t, false)
+	entry := store.entries[appendLockTestPath]
+	entry.Attr.Ctime = entry.Attr.Mtime
+	if _, err := conditionalAppend(fs, true, 5); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	after, err := store.renameTestStore.FindEntry(context.Background(), appendLockTestPath)
+	if err != nil {
+		t.Fatalf("FindEntry: %v", err)
+	}
+	if after.Attr.Ctime.Before(after.Attr.Mtime) {
+		t.Fatalf("ctime %v behind mtime %v after the append", after.Attr.Ctime, after.Attr.Mtime)
+	}
+}

@@ -1,12 +1,15 @@
 package mount
 
 import (
+	"context"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -218,4 +221,53 @@ func TestPartialCopyFileRangeLeavesAppendPath(t *testing.T) {
 		t.Fatalf("setup: the copy buffered nothing (%d, %v)", written, code)
 	}
 	wantNoAppendCall(t, wfs, fh, fake, "a copy_file_range that stopped partway")
+}
+
+// Whether the filer checks the append's conditions cannot be read: the flush
+// neither appends nor takes the ordinary path, and the handle keeps its bytes
+// for a later flush.
+func TestAppendFlushWithUnreadableCapabilitiesKeepsBytes(t *testing.T) {
+	shortFilerRetry(t)
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.failConfig.Store(true)
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("close with the capabilities unreadable = %v, want EIO", got)
+	}
+	if a, c := fake.appends.Load(), fake.creates.Load(); a != 0 || c != 0 {
+		t.Fatalf("AppendToEntry calls = %d, CreateEntry calls = %d, want none", a, c)
+	}
+	if !fh.dirtyContent {
+		t.Fatal("the handle gave its bytes up")
+	}
+	fake.failConfig.Store(false)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("flush once the capabilities read = %v, want OK", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+}
+
+// Under -dlm, an O_APPEND open whose filer capabilities cannot be read takes
+// the handle lock: without it, its flush may go the ordinary way unlocked.
+func TestAppendOpenUnderDlmWithUnreadableCapabilitiesTakesHandleLock(t *testing.T) {
+	shortFilerRetry(t)
+	wfs, _, fake := newAppendFlush(t, true)
+	wfs.option.DefaultPermissions = true
+	fake.failConfig.Store(true)
+	filers := wfs.option.FilerAddresses
+	startFakeFiler(t, wfs, grantingLockFiler{})
+	wfs.lockClient = cluster.NewLockClient(wfs.option.GrpcDialOption, wfs.option.FilerAddresses[0])
+	wfs.option.FilerAddresses = filers
+
+	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/other"), time.Now().Unix(), false, false, 0, false)
+	fake.mu.Lock()
+	fake.stored.Name = "other"
+	fake.mu.Unlock()
+	fh, _, st := wfs.AcquireHandle(context.Background(), inode, syscall.O_WRONLY|syscall.O_APPEND, 0, 0)
+	if st != fuse.OK {
+		t.Fatalf("open = %v, want OK", st)
+	}
+	defer wfs.ReleaseHandle(fh.fh)
+	if fh.dlmLock == nil {
+		t.Fatal("O_APPEND open with the filer's capabilities unreadable took no handle lock")
+	}
 }

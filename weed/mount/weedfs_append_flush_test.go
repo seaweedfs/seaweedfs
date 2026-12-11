@@ -37,6 +37,7 @@ type appendFiler struct {
 	dropAppendReply bool
 	failLookups     atomic.Bool // lookups fail as a lost connection
 	hangLookups     atomic.Bool // lookups answer only when their caller gives up
+	failConfig      atomic.Bool // GetFilerConfiguration fails
 	capabilities    []string
 	uncheckedReply  bool
 	lastAppend      *filer_pb.AppendToEntryRequest
@@ -55,6 +56,9 @@ func (s *appendFiler) entry() *filer_pb.Entry {
 }
 
 func (s *appendFiler) GetFilerConfiguration(ctx context.Context, req *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	if s.failConfig.Load() {
+		return nil, status.Error(codes.Internal, "configuration unavailable")
+	}
 	return &filer_pb.GetFilerConfigurationResponse{Capabilities: s.capabilities}, nil
 }
 
