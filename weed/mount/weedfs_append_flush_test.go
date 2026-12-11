@@ -96,6 +96,9 @@ func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 		s.stored = &filer_pb.Entry{Name: req.EntryName, Attributes: &filer_pb.FuseAttributes{FileMode: 0100644, Inode: appendFileInode + 100}}
 	}
 	appendChunks(s.stored, req.Chunks...)
+	if len(req.Chunks) > 0 {
+		s.stored.Attributes.Mtime = time.Now().Unix() // as the filer does
+	}
 	s.mu.Unlock()
 	if s.dropAppendReply {
 		return nil, status.Error(codes.Unavailable, "connection reset after the request was sent")
