@@ -203,18 +203,24 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 // catchUpMovedHandle gives the handle a replayed rename moved to path what
 // the cache holds there when it is newer than the replay's own entry,
 // stamped replayTsNs: an event about the name applied while no inode here had
-// it reached no handle. The handle takes it as from any event, a later
-// version of its file, or another file put at the name since, to which the
-// handle's inode gives the name up. The kernel is not told: this runs inside
+// it reached no handle. The handle takes it as from any event: a later
+// version of its file; another file put at the name since, to which the
+// handle's inode gives the name up; or a removal of the name, which marks the
+// handle deleted as an unlink does. The kernel is not told: this runs inside
 // the rename it waits on, and it asks for the name again once its lookup
 // times out.
 func (wfs *WFS) catchUpMovedHandle(path util.FullPath, replayTsNs int64) {
-	cached, version, found := wfs.cachedEntrySince(path, replayTsNs+1)
-	if !found {
+	if cached, version, found := wfs.cachedEntrySince(path, replayTsNs+1); found {
+		entry := cached.ToProtoEntry()
+		wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: entry, TsNs: version})
 		return
 	}
-	entry := cached.ToProtoEntry()
-	wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: entry, TsNs: version})
+	if dir, _ := path.DirAndName(); !wfs.metaCache.IsDirectoryCached(util.FullPath(dir)) {
+		return
+	}
+	if removedTsNs, removed := wfs.metaCache.RemovedSince(context.Background(), path, replayTsNs+1); removed {
+		wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, TsNs: removedTsNs, Deleted: true})
+	}
 }
 
 // renameOutcome reads both names of a rename from one filer, as askAfresh

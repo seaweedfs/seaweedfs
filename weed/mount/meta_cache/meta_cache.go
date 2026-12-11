@@ -515,6 +515,21 @@ func (mc *MetaCache) FindEntry(ctx context.Context, fp util.FullPath) (entry *fi
 	return entry, mc.entryVersionFloorLocked(fp, max(recordTsNs, entry.CommitTsNs)), nil
 }
 
+// RemovedSince returns the log position of the removal the cache records at
+// fp when no entry is there and that removal is at tsNs or later.
+func (mc *MetaCache) RemovedSince(ctx context.Context, fp util.FullPath, tsNs int64) (int64, bool) {
+	mc.RLock()
+	defer mc.RUnlock()
+	if mc.entryExistsLocked(ctx, fp) {
+		return 0, false
+	}
+	recordTsNs, tombstone, _ := mc.entryVersionRecordLocked(ctx, fp)
+	if !tombstone || recordTsNs < tsNs {
+		return 0, false
+	}
+	return recordTsNs, true
+}
+
 // entryVersionKeyPrefix namespaces per-entry version records apart from entry
 // keys. Keys encode parent-NUL-name, so a directory's direct children form one
 // contiguous range: pruning scans exactly them, never a subtree.
