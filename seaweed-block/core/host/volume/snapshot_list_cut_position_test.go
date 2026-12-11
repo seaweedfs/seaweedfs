@@ -3,6 +3,7 @@ package volume
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -14,10 +15,17 @@ import (
 // cut LSN is the position recorded with the name and the state is active. The
 // generation and epoch are those recorded with the snapshot: an operation's
 // generation and epoch when it has one; otherwise the generation that
-// published the name, and epoch 0 (unknown: nothing per snapshot records it).
+// published the name (stamped on a version-1 HEAD; 0, unknown, on a legacy
+// version-0 HEAD), and epoch 0 (unknown: nothing per snapshot records it).
 // Never the current HEAD's, which later commits move. Before this, the list
 // left all four zero, so every snapshot listed at cutLSN 0.
 func TestSnapshotListReportsTheCutAsCreated(t *testing.T) {
+	for _, version := range []int{0, layout.HeadVersion1} {
+		t.Run(fmt.Sprintf("head v%d", version), func(t *testing.T) { snapshotListCutAsCreated(t, version) })
+	}
+}
+
+func snapshotListCutAsCreated(t *testing.T, version int) {
 	ctx := context.Background()
 	f := &adapterManifestFiler{Filer: chunkstore.NewMemFiler(), blobs: map[string][]byte{}}
 	cat, err := chunkstore.NewBCatalog(f, f, "/chunks")
@@ -32,6 +40,16 @@ func TestSnapshotListReportsTheCutAsCreated(t *testing.T) {
 	s, err := cat.Store(ref)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if version != 0 {
+		h0, _, err := cat.ReadHead(ctx, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h0.Version = version
+		if err := s.UpdateHead(ctx, h0.Gen, h0, layout.CauseCommit); err != nil {
+			t.Fatal(err)
+		}
 	}
 	me := layout.HolderID{Epoch: 1, Holder: "s/r", ClaimID: "k"}
 	if _, err := layout.Start(ctx, s, listClaimLease{}, layout.HolderID{Epoch: 1, Holder: "s/r"}, layout.LocalRoot{Geometry: layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}, ClaimID: "k", Fresh: true, CanStartFrom: func(layout.Head) error { return nil }}); err != nil {
@@ -102,8 +120,15 @@ func TestSnapshotListReportsTheCutAsCreated(t *testing.T) {
 	if got.State != chunkstore.SnapActive {
 		t.Errorf("state %q, want %q", got.State, chunkstore.SnapActive)
 	}
-	if got.HeadGen != created.HeadGen {
-		t.Errorf("headGen %d, the create answer said %d (current HEAD %d)", got.HeadGen, created.HeadGen, now.Gen)
+	if now.Version != version {
+		t.Fatalf("HEAD version %d, want %d", now.Version, version)
+	}
+	wantGen := created.HeadGen // stamped with the name: the HEAD that published it
+	if version == 0 {
+		wantGen = 0 // a legacy name records no generation: unknown
+	}
+	if got.HeadGen != wantGen || got.HeadGen == now.Gen {
+		t.Errorf("headGen %d, want %d (the create answer said %d, current HEAD %d)", got.HeadGen, wantGen, created.HeadGen, now.Gen)
 	}
 	if got.HeadEpoch != 0 {
 		t.Errorf("headEpoch %d for a snapshot that records no epoch; want 0 (unknown), never the current HEAD's", got.HeadEpoch)

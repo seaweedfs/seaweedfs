@@ -1121,9 +1121,18 @@ func (c *chunkControl) ListSnapshots(ctx context.Context, volumeID string, opts 
 	out := make([]chunkstore.SnapshotInfo, 0, len(names))
 	for _, name := range names {
 		sn := h.Snapshots[name]
-		info := chunkstore.SnapshotInfo{VolumeID: volumeID, Name: name, Root: sn.Root.String(), Dependents: sn.Dependents, CreatedNs: sn.Meta.CreatedNs, Class: sn.Meta.Class, ExpiresAtNs: sn.Meta.ExpiresNs, Labels: maps.Clone(sn.Meta.Labels), ManifestBytes: sn.ManifestBytes}
-		if sn.Meta.Operation != nil {
-			info.OperationID = sn.Meta.Operation.ID
+		// The cut as created: the position recorded with the name, and the
+		// generation and epoch recorded with the snapshot, never the current
+		// HEAD's (later commits move those). An operation records both. A
+		// snapshot without one records the generation that published it
+		// (zero for a legacy name, not stamped) and no epoch: epoch 0 is
+		// reported, meaning unknown.
+		info := chunkstore.SnapshotInfo{VolumeID: volumeID, Name: name, Root: sn.Root.String(), Dependents: sn.Dependents,
+			CutLSN: sn.Position, HeadGen: sn.Gen, State: chunkstore.SnapActive,
+			CreatedNs: sn.Meta.CreatedNs, Class: sn.Meta.Class, ExpiresAtNs: sn.Meta.ExpiresNs, Labels: maps.Clone(sn.Meta.Labels), ManifestBytes: sn.ManifestBytes}
+		if b := sn.Meta.Operation; b != nil {
+			info.OperationID = b.ID
+			info.HeadGen, info.HeadEpoch = b.Generation, b.Epoch
 		}
 		out = append(out, info)
 	}
