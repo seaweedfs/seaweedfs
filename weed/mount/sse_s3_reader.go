@@ -46,8 +46,8 @@ type SSES3Reader struct {
 // from the mount's own configuration, not from cluster registrations, because
 // the mount signs its requests with the user's AWS credentials.
 func NewSSES3Reader(ctx context.Context, bucketPath string, endpoint string) (*SSES3Reader, error) {
-	if !validGatewayEndpoint(endpoint) {
-		return nil, fmt.Errorf("invalid S3 gateway endpoint %q, want an http or https URL", endpoint)
+	if err := CheckSSES3ReadEndpoint(endpoint); err != nil {
+		return nil, err
 	}
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithDefaultRegion("us-east-1"))
 	if err != nil {
@@ -61,6 +61,17 @@ func NewSSES3Reader(ctx context.Context, bucketPath string, endpoint string) (*S
 		root:   bucketPath + "/",
 		bucket: path.Base(bucketPath),
 	}, nil
+}
+
+// CheckSSES3ReadEndpoint reports why endpoint cannot serve -sseS3Read, if it cannot.
+func CheckSSES3ReadEndpoint(endpoint string) error {
+	if endpoint == "" {
+		return errors.New("-sseS3Read requires -sseS3Read.endpoint")
+	}
+	if !validGatewayEndpoint(endpoint) {
+		return fmt.Errorf("invalid S3 gateway endpoint %q, want an http or https URL", endpoint)
+	}
+	return nil
 }
 
 func validGatewayEndpoint(endpoint string) bool {

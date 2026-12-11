@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mount"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
@@ -338,6 +339,11 @@ func runFuse(cmd *Command, args []string) bool {
 	// its signal, so a bad value has to fail here.
 	if _, err := parseCacheMinFreeSpace(&mountOptions); err != nil {
 		panic(err)
+	}
+	if *mountOptions.sseS3Read {
+		if err := mount.CheckSSES3ReadEndpoint(*mountOptions.sseS3ReadEndpoint); err != nil {
+			panic(err)
+		}
 	}
 
 	util_http.InitGlobalHttpClient()
