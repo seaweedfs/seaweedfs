@@ -9,10 +9,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
@@ -109,6 +111,8 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 	clientToken := r.Header.Get(s3_constants.AmzClientToken)
 	renameSource := r.Header.Get(s3_constants.AmzRenameSource)
 
+	var renamed *filer_pb.Entry
+	var renamedTsNs int64
 	errCode = s3a.withRenameWriteLocks(bucket, srcObject, dstObject, func() s3err.ErrorCode {
 		// The move runs on the default filer, so the source is read there too —
 		// a routed read could miss an entry the rename can still reach.
@@ -149,13 +153,27 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		if clientToken != "" {
 			s3a.stampRenameToken(bucket, srcObject, dstObject, entry, clientToken, renameSource, keyHoldsNestedKeys)
 		}
-		return s3a.renameObjectEntry(r.Context(), bucket, srcObject, dstObject, entry, keyHoldsNestedKeys)
+		errCode = s3a.renameObjectEntry(r.Context(), bucket, srcObject, dstObject, entry, keyHoldsNestedKeys)
+		if errCode == s3err.ErrNone {
+			renamed, renamedTsNs = entry, time.Now().UnixNano()
+		}
+		return errCode
 	})
 	if errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 
+	// a retry answered from the rename that already happened publishes nothing;
+	// the move returns no filer stamp, so the events take the gateway's clock,
+	// read under the rename's locks
+	if renamed != nil {
+		s3a.publishObjectEvent(r,
+			s3notification.Event{Name: s3notification.EventObjectRemovedDelete, Bucket: bucket, Key: srcObject, LogTsNs: renamedTsNs},
+			s3notification.Event{Name: s3notification.EventObjectCreatedPut, Bucket: bucket, Key: dstObject,
+				Size: int64(filer.FileSize(renamed)), ETag: s3a.getObjectETag(renamed), LogTsNs: renamedTsNs},
+		)
+	}
 	stats_collect.RecordBucketActiveTime(bucket)
 	writeSuccessResponseEmpty(w, r)
 }

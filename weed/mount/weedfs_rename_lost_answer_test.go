@@ -443,6 +443,40 @@ func TestRenameReplayLeavesAFileCreatedAtTheOldNameSince(t *testing.T) {
 	}
 }
 
+// The mount holds the source as content no log position describes, as a
+// write applied without a stamp leaves it. The replay removes the old name at
+// the source's own commit all the same: unstamped, the removal would take what
+// an event queued ahead of it put at the name since, and a delayed copy of the
+// source's own write would bring the name back.
+func TestRenameReplayRemovesAnUnversionedSourceAtItsStamp(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.CommitTsNs = 5000
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	ctx := context.Background()
+	if _, version, err := wfs.metaCache.FindEntry(ctx, "/tmp"); err != nil || version != 0 {
+		t.Fatalf("seeded /tmp at version %d (%v), want it unversioned", version, err)
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if err := wfs.metaCache.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
+		Directory:         "/",
+		TsNs:              source.CommitTsNs,
+		EventNotification: &filer_pb.EventNotification{NewEntry: source, NewParentPath: "/"},
+	}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+		t.Fatalf("apply the delayed write: %v", err)
+	}
+	if local, _, err := wfs.metaCache.FindEntry(ctx, "/tmp"); err == nil && local != nil {
+		t.Fatal("a delayed copy of the source's write brought the old name back")
+	}
+}
+
 // The table numbers a file apart from another it knows that was created at
 // the same path in the same second, so the source's inode here can differ
 // from its stored one. The replay moves the inode this mount has for the
@@ -492,6 +526,52 @@ func TestRenameReplayMovesAForgottenSource(t *testing.T) {
 	}
 	if path, ok := wfs.inodeToPath.GetForgottenPath(lostRenameInode); !ok || path != "/final" {
 		t.Fatalf("forgotten path = %q (%v), want /final", path, ok)
+	}
+}
+
+// Another client renames the new name away while the mount reads the
+// rename's outcome, before the replay moves the forgotten source's retained
+// path there. The path follows the file on, or an NFS handle of it would find
+// the name it left and fail stale.
+func TestRenameReplayFollowsAForgottenSourceThroughALaterRename(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.CommitTsNs = 5000
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
+	wfs.inodeToPath.Forget(lostRenameInode, 1, nil, nil)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	var once sync.Once
+	fake.afterLookup = func(r *filer_pb.LookupDirectoryEntryRequest) {
+		if r.Name != "final" {
+			return
+		}
+		once.Do(func() {
+			moved := lostRenameFile("elsewhere", lostRenameInode)
+			moved.CommitTsNs = 6000
+			if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+				Directory: "/",
+				TsNs:      moved.CommitTsNs,
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      lostRenameFile("final", lostRenameInode),
+					NewEntry:      moved,
+					NewParentPath: "/",
+				},
+			}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Errorf("apply the other client's rename: %v", err)
+			}
+			wfs.metaCache.WaitForEntryInvalidations()
+		})
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if path, ok := wfs.inodeToPath.GetForgottenPath(lostRenameInode); !ok || path != "/elsewhere" {
+		t.Fatalf("forgotten path = %q (%v), want /elsewhere", path, ok)
 	}
 }
 
@@ -748,6 +828,14 @@ func TestSameRenamedFile(t *testing.T) {
 		}
 		return entry
 	}
+	symlink := func(target string) *filer_pb.Entry {
+		return file(func(e *filer_pb.Entry) {
+			e.Content = nil
+			e.Attributes.FileSize = 0
+			e.Attributes.FileMode = uint32(os.FileMode(0o777) | os.ModeSymlink)
+			e.Attributes.SymlinkTarget = target
+		})
+	}
 	inodeless := func(edit func(*filer_pb.Entry)) *filer_pb.Entry {
 		return file(func(e *filer_pb.Entry) {
 			e.Attributes.Inode = 0
@@ -774,6 +862,9 @@ func TestSameRenamedFile(t *testing.T) {
 		{"other creation time", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.Crtime++ }), false},
 		{"inode on one side only", inodeless(nil), file(nil), false},
 		{"symlink at the destination", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.FileMode |= uint32(1 << 27) }), false},
+		{"same symlink", symlink("a"), symlink("a"), true},
+		// Another mount's symlink made at the same path in the same second.
+		{"symlink to another target", symlink("a"), symlink("b"), false},
 		{"other hard link", file(func(e *filer_pb.Entry) { e.HardLinkId = []byte("a") }), file(func(e *filer_pb.Entry) { e.HardLinkId = []byte("b") }), false},
 		{"inodeless", inodeless(nil), inodeless(nil), false},
 		{"directory", file(func(e *filer_pb.Entry) { e.IsDirectory = true }), file(func(e *filer_pb.Entry) { e.IsDirectory = true }), false},

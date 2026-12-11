@@ -2,6 +2,7 @@ package meta_cache
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -505,10 +506,17 @@ func TestRenameFragmentsKeepSignatures(t *testing.T) {
 // in two halves, and the delete half alone reads as an unlink. The name it
 // vacates keeps where the file went, in its tombstone and in the invalidation
 // the listing's completion sends again: taken for an unlink, it marks a handle
-// that has the name deleted, and that handle's writes are dropped.
+// that has the name deleted, and that handle's writes are dropped. It keeps
+// which file went as well, from the moved entry when the event names only the
+// one that left, as a rename's own answer does: a handle on a file put at the
+// name since is another's and stays.
 func TestSplitRenameDeleteHalfKeepsItsDestination(t *testing.T) {
-	for _, building := range []util.FullPath{"/dst", "/src"} {
-		t.Run(string(building), func(t *testing.T) {
+	for _, c := range []struct {
+		building util.FullPath
+		nameOnly bool
+	}{{"/dst", false}, {"/src", false}, {"/dst", true}, {"/src", true}} {
+		building, nameOnly := c.building, c.nameOnly
+		t.Run(fmt.Sprintf("%s/nameOnly=%v", building, nameOnly), func(t *testing.T) {
 			mapper, err := NewUidGidMapper("", "")
 			if err != nil {
 				t.Fatalf("uid/gid mapper: %v", err)
@@ -541,11 +549,15 @@ func TestSplitRenameDeleteHalfKeepsItsDestination(t *testing.T) {
 			if err := mc.BeginDirectoryBuild(ctx, building); err != nil {
 				t.Fatalf("begin build: %v", err)
 			}
+			left := file("a")
+			if nameOnly {
+				left = &filer_pb.Entry{Name: "a"}
+			}
 			if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
 				Directory: "/src",
 				TsNs:      200,
 				EventNotification: &filer_pb.EventNotification{
-					OldEntry:      file("a"),
+					OldEntry:      left,
 					NewEntry:      file("b"),
 					NewParentPath: "/dst",
 				},
@@ -567,8 +579,8 @@ func TestSplitRenameDeleteHalfKeepsItsDestination(t *testing.T) {
 				t.Fatal("no invalidation vacating /src/a")
 			}
 			for _, inv := range atSource {
-				if inv.Deleted || inv.RenamedTo != "/dst/b" {
-					t.Errorf("invalidation at /src/a = %+v, want the rename to /dst/b", inv)
+				if inv.Deleted || inv.RenamedTo != "/dst/b" || inv.FileInode() != 77 {
+					t.Errorf("invalidation at /src/a = %+v, want the rename to /dst/b of inode 77", inv)
 				}
 			}
 		})

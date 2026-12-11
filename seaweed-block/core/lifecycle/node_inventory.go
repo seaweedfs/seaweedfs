@@ -65,6 +65,8 @@ type NodeRegistration struct {
 
 // NodeInventoryStore persists one JSON registration record per server.
 type NodeInventoryStore struct {
+	// rev counts committed changes (Revision).
+	rev                  changeCount
 	mu                   sync.Mutex
 	dir                  string
 	writeErr             error // failed persistence requires reopen before another mutation
@@ -120,6 +122,7 @@ func OpenNodeInventoryStore(dir string) (*NodeInventoryStore, error) {
 	}
 	for id, rec := range s.records {
 		s.published.Store(id, copyNodeRegistration(rec))
+		s.rev.bump()
 	}
 	return s, nil
 }
@@ -166,6 +169,7 @@ func (s *NodeInventoryStore) RegisterNode(reg NodeRegistration) (NodeRegistratio
 	}
 	s.records[reg.ServerID] = reg
 	s.published.Store(reg.ServerID, copyNodeRegistration(reg)) // committed: the file is in place
+	s.rev.bump()
 	return copyNodeRegistration(reg), nil
 }
 
@@ -190,6 +194,7 @@ func (s *NodeInventoryStore) RemoveNode(serverID string) error {
 	}
 	delete(s.records, serverID)
 	s.published.Delete(serverID) // committed: the file is gone
+	s.rev.bump()
 	return nil
 }
 
@@ -399,6 +404,7 @@ func (s *NodeInventoryStore) ImportNodes(nodes []NodeRegistration) error {
 		reg := changed[id]
 		s.records[id] = reg
 		s.published.Store(id, copyNodeRegistration(reg))
+		s.rev.bump()
 	}
 	return nil
 }

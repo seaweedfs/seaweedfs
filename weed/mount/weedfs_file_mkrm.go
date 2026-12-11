@@ -62,10 +62,15 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	var dlmLock *cluster.LiveLock
 	if wfs.lockClient != nil {
 		owner := fmt.Sprintf("mount-%d", wfs.signature)
-		dlmLock = wfs.lockClient.NewBlockingLongLivedLock(
-			string(entryFullPath), owner, lock_manager.LiveLockTTL,
+		var err error
+		dlmLock, err = wfs.lockClient.NewBlockingLongLivedLockContext(ctx,
+			string(entryFullPath), owner, lock_manager.LiveLockTTL, 0,
 		)
-		if dlmLock == nil {
+		if err != nil {
+			if ctx.Err() != nil {
+				return fuse.EINTR
+			}
+			glog.Warningf("create lock %s: %v", entryFullPath, err)
 			return fuse.Status(syscall.EAGAIN)
 		}
 		// A deferred create does not ask the filer, so find a file the

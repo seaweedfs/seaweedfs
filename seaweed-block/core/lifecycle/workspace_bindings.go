@@ -26,6 +26,8 @@ type WorkspaceBinding struct {
 }
 
 type WorkspaceBindingStore struct {
+	// rev counts committed changes (Revision).
+	rev       changeCount
 	mu        sync.Mutex
 	dir       string
 	records   map[string][]WorkspaceBinding
@@ -306,6 +308,7 @@ func (s *WorkspaceBindingStore) update(change func(map[string][]WorkspaceBinding
 	}
 	if err = os.Rename(f.Name(), filepath.Join(s.dir, "bindings.json")); err != nil {
 		s.uncertain = true
+		s.rev.bump()
 		return err
 	}
 	d, err := os.Open(s.dir)
@@ -315,8 +318,10 @@ func (s *WorkspaceBindingStore) update(change func(map[string][]WorkspaceBinding
 	}
 	if err != nil {
 		s.uncertain = true
+		s.rev.bump()
 		return err
 	}
 	s.records = all
+	s.rev.bump()
 	return nil
 }

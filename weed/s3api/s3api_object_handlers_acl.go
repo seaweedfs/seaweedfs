@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -298,6 +300,7 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	}
 
 	// Store ACL in object metadata
+	previousACL := append([]byte(nil), entry.Extended[s3_constants.ExtAmzAclKey]...)
 	if errCode := AssembleEntryWithAcp(entry, objectOwner, grants); errCode != s3err.ErrNone {
 		glog.Errorf("PutObjectAclHandler: failed to assemble entry with ACP: %v", errCode)
 		s3err.WriteErrorResponse(w, r, errCode)
@@ -306,16 +309,19 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 
 	updateDirectory := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
 
-	// Update the object with new ACL metadata
-	err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	// Update the object with new ACL metadata, on the owner its writes route to
+	var logTsNs int64
+	err = s3a.withWriteOwnerFilerClient(s3a.routableWriteOwner(bucket, object), func(client filer_pb.SeaweedFilerClient) error {
 		request := &filer_pb.UpdateEntryRequest{
 			Directory: updateDirectory,
 			Entry:     entry,
 		}
 
-		if _, err := client.UpdateEntry(context.Background(), request); err != nil {
+		resp, err := client.UpdateEntry(context.Background(), request)
+		if err != nil {
 			return err
 		}
+		logTsNs = resp.GetLogTsNs()
 		return nil
 	})
 
@@ -326,6 +332,10 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	}
 
 	glog.V(3).Infof("PutObjectAclHandler: Successfully updated ACL for %s/%s by user %s", bucket, object, amzAccountId)
+	// AWS sends ObjectAcl:Put only when the ACL changed
+	if !bytes.Equal(previousACL, entry.Extended[s3_constants.ExtAmzAclKey]) {
+		s3a.publishObjectUpdate(r, s3notification.EventObjectAclPut, bucket, object, versionId, entry, logTsNs)
+	}
 	writeSuccessResponseEmpty(w, r)
 }
 

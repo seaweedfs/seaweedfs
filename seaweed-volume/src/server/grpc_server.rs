@@ -1614,17 +1614,21 @@ impl VolumeServer for VolumeGrpcService {
     ) -> Result<Response<volume_server_pb::DeleteCollectionResponse>, Status> {
         self.check_grpc_admin_auth(&request)?;
         let collection = &request.into_inner().collection;
-        {
-            let mut store = self.state.store.write().unwrap();
-            store.delete_collection(collection).map_err(|e| {
-                crate::server::status_with_context(&format!("delete collection {collection}"), e)
-            })?;
-        }
+        let deleted = self
+            .state
+            .store
+            .write()
+            .unwrap()
+            .delete_collection(collection);
         // The delta the notify path derives is the only thing that tells the
         // master these slots came free: a heartbeat carries the whole list only
         // when the master asks, and a volume grown and destroyed between two of
-        // them was never in one at all.
+        // them was never in one at all. A failed delete may still have removed
+        // the collection's volumes on other disks.
         self.state.volume_state_notify.notify_one();
+        deleted.map_err(|e| {
+            crate::server::status_with_context(&format!("delete collection {collection}"), e)
+        })?;
         Ok(Response::new(volume_server_pb::DeleteCollectionResponse {}))
     }
 

@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
 	"github.com/seaweedfs/seaweedfs/test/volume_server/matrix"
 	"github.com/seaweedfs/seaweedfs/weed/admin/topology"
+	"github.com/seaweedfs/seaweedfs/weed/ec"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
@@ -411,13 +412,13 @@ func TestOrphanSourceSightingKeepsCustomRatioShardSet(t *testing.T) {
 	require.True(t, replica.wasDeleted(), "a sighting of a complete custom-ratio shard set must survive the prune")
 }
 
-// A holder that stalls mid-read is given up on after orphanSourceIndexReadTimeout
+// A holder that stalls mid-read is given up on after ec.IndexReadTimeout
 // and the .ecx is read from the next holder instead.
 func TestCleanupOrphanReadsEcxPastStalledHolder(t *testing.T) {
 	const volumeID = uint32(959)
-	saved := orphanSourceIndexReadTimeout
-	orphanSourceIndexReadTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { orphanSourceIndexReadTimeout = saved })
+	saved := ec.IndexReadTimeout
+	ec.IndexReadTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { ec.IndexReadTimeout = saved })
 
 	ecx := indexBytes(indexEntry{key: 1, size: 100})
 	replica := &fakeOrphanServer{files: map[string][]byte{".idx": ecx}}

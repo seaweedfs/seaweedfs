@@ -181,17 +181,22 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	if sourceInode != 0 {
 		wfs.moveRenamedLocally(oldPath, newPath, request.NewName, sourceInode, newPath, newPathLock)
 		wfs.catchUpMovedHandle(newPath, sourceInode, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
-	} else {
-		wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode())
+	} else if wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode()) {
+		wfs.catchUpMovedHandle(newPath, 0, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	}
 	// The destination's stamp may be of a write after the move, so the old
 	// name does not go with it: it goes only while this mount still holds the
-	// source there, at the version it holds it at; a file put there since is
+	// source there, at the version it holds it at, or at the source's own
+	// commit for content no log position describes. The cache checks the
+	// source again as it applies the removal, which may carry no stamp at
+	// all: a file put there since, by an event queued ahead of it as well, is
 	// another's and stays.
 	if cached, version, err := wfs.metaCache.FindEntry(ctx, oldPath); err == nil && cached != nil && sameRenamedFile(cached.ToProtoEntry(), moved) {
 		removal := metadataDeleteEvent(request.OldDirectory, request.OldName, false)
-		removal.TsNs = version
-		if err := wfs.applyLocalMetadataEvent(ctx, removal); err != nil {
+		removal.TsNs = max(version, cached.CommitTsNs)
+		options := meta_cache.LocalMetadataResponseApplyOptions
+		options.OldEntryIs = func(entry *filer_pb.Entry) bool { return sameRenamedFile(entry, moved) }
+		if err := wfs.metaCache.ApplyMetadataResponseOwned(ctx, removal, options); err != nil {
 			glog.Warningf("Rename %s => %s: remove the moved name: %v", oldPath, newPath, err)
 			wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(request.OldDirectory))
 		}
@@ -209,32 +214,41 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 // there keeps it: an unlink marks the handle deleted, a rename away moves it
 // after the file, and what the cache holds at that name since then follows
 // in turn. An inode with no handle open follows a rename away the same way,
-// or the kernel would reach the file by a name it no longer has. Only a
-// removal of the file stored as fileInode counts: one that names another file,
-// or none, may be of another put at the name since and is left alone; the
-// handle's next flush then finds the name gone and reports the conflict.
+// or the kernel would reach the file by a name it no longer has, and so does
+// a forgotten one's retained path, given inode 0, which NFS file handles
+// resolve by. Only a removal of the file stored as fileInode counts: one that
+// names another file, or none, may be of another put at the name since and is
+// left alone; the handle's next flush then finds the name gone and reports
+// the conflict.
 // The kernel is not told: this runs inside the rename it waits on, and it
 // asks for the name again once its lookup times out.
 func (wfs *WFS) catchUpMovedHandle(path util.FullPath, inode, fileInode uint64, replayTsNs int64) {
 	for {
 		if cached, version, found := wfs.cachedEntrySince(path, replayTsNs+1); found {
-			entry := cached.ToProtoEntry()
-			wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: entry, TsNs: version})
+			if inode != 0 {
+				wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: cached.ToProtoEntry(), TsNs: version})
+			}
 			return
 		}
 		removal, removed := wfs.metaCache.RemovedSince(context.Background(), path, replayTsNs+1)
 		if !removed || removal.FileInode() == 0 || removal.FileInode() != fileInode {
 			return
 		}
-		handled, _, _ := wfs.invalidateOpenFileHandle(removal)
-		if removal.RenamedTo == "" {
-			return
-		}
-		if !handled {
-			wfs.inodeToPath.MovePath(path, removal.RenamedTo, inode)
-		}
-		if at, found := wfs.inodeToPath.GetInode(removal.RenamedTo); !found || at != inode {
-			return
+		if inode == 0 {
+			if removal.RenamedTo == "" || !wfs.inodeToPath.MoveForgotten(path, removal.RenamedTo, fileInode) {
+				return
+			}
+		} else {
+			handled, _, _ := wfs.invalidateOpenFileHandle(removal)
+			if removal.RenamedTo == "" {
+				return
+			}
+			if !handled {
+				wfs.inodeToPath.MovePath(path, removal.RenamedTo, inode)
+			}
+			if at, found := wfs.inodeToPath.GetInode(removal.RenamedTo); !found || at != inode {
+				return
+			}
 		}
 		path, replayTsNs = removal.RenamedTo, removal.TsNs
 	}
@@ -267,8 +281,9 @@ func (wfs *WFS) renameOutcome(ctx context.Context, request *filer_pb.StreamRenam
 // inode and creation time tell the file apart from one put there by anyone
 // else, but for one created at the same path in the same second, which gets
 // the same two; its own write time, to the nanosecond, and size tell that one
-// apart. A destination written since the move fails the test as well, and the
-// rename keeps its failure. An entry stored without an inode proves nothing:
+// apart. A symlink is stamped to the second only, so its target does. A
+// destination written since the move fails the test as well, and the rename
+// keeps its failure. An entry stored without an inode proves nothing:
 // its creation time has one-second steps, and small files of one job, empty
 // markers above all, share their content.
 func sameRenamedFile(source, moved *filer_pb.Entry) bool {
@@ -282,7 +297,8 @@ func sameRenamedFile(source, moved *filer_pb.Entry) bool {
 	return a.Inode != 0 && a.Inode == b.Inode && a.Crtime == b.Crtime &&
 		os.FileMode(a.FileMode)&os.ModeType == os.FileMode(b.FileMode)&os.ModeType &&
 		bytes.Equal(source.HardLinkId, moved.HardLinkId) &&
-		a.Mtime == b.Mtime && a.MtimeNs == b.MtimeNs && filer.FileSize(source) == filer.FileSize(moved)
+		a.Mtime == b.Mtime && a.MtimeNs == b.MtimeNs && filer.FileSize(source) == filer.FileSize(moved) &&
+		a.SymlinkTarget == b.SymlinkTarget
 }
 
 // renameSource is the entry a rename of oldPath moves, as this mount knows it

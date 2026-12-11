@@ -93,3 +93,23 @@ func TestDeleteCollectionKeepsAVolumeItCannotRemove(t *testing.T) {
 		t.Fatal("failed collection delete told the master the volume is gone")
 	}
 }
+
+func TestDeleteCollectionGoesOnPastADiskItCannotRemove(t *testing.T) {
+	store := newTestStore(t, 2)
+	mountCollectionVolume(t, store.Locations[0], 1, "books")
+	mountCollectionVolume(t, store.Locations[1], 2, "books")
+
+	lockDir(t, store.Locations[0].Directory)
+	if err := store.DeleteCollection("books"); err == nil {
+		t.Fatal("collection delete reported success with a volume's files on disk")
+	}
+	if _, found := store.Locations[0].FindVolume(1); !found {
+		t.Fatal("failed collection delete unregistered the volume")
+	}
+	if _, found := store.Locations[1].FindVolume(2); found {
+		t.Fatal("a failing disk stopped the delete on the next one")
+	}
+	if len(store.DeletedVolumesChan) != 1 {
+		t.Fatalf("collection delete sent %d deletions, want 1", len(store.DeletedVolumesChan))
+	}
+}
