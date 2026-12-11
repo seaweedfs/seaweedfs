@@ -97,6 +97,11 @@ var ErrClosed = errors.New("metadata cache is shut down")
 type MetadataResponseApplyOptions struct {
 	NotifyDirectories bool
 	InvalidateEntries bool
+	// OldEntryIs, when set, has the event vacate its old path only while the
+	// entry cached there passes it, checked under the lock the removal runs
+	// under: a removal no log position gates would otherwise take a file
+	// another event put at the path since.
+	OldEntryIs func(cached *filer_pb.Entry) bool
 	// renamedTo is where a rename moved its file when the event is the delete
 	// half split off it (see splitRenameDestination): alone, the half reads as
 	// an unlink.
@@ -1501,6 +1506,11 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 					mc.noteSectionChangeLocked(droppedPath, time.Now())
 				}
 			}
+		}
+	}
+	if oldPath != "" && options.OldEntryIs != nil {
+		if cached, err := mc.localStore.FindEntry(ctx, oldPath); err != nil || cached == nil || !options.OldEntryIs(cached.ToProtoEntry()) {
+			oldPath = ""
 		}
 	}
 	// Only foreign churn counts toward section invalidation: this mount's own

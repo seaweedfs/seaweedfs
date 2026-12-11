@@ -187,12 +187,16 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	// The destination's stamp may be of a write after the move, so the old
 	// name does not go with it: it goes only while this mount still holds the
 	// source there, at the version it holds it at, or at the source's own
-	// commit for content no log position describes; a file put there since,
-	// by an event queued ahead of this removal as well, is another's and stays.
+	// commit for content no log position describes. The cache checks the
+	// source again as it applies the removal, which may carry no stamp at
+	// all: a file put there since, by an event queued ahead of it as well, is
+	// another's and stays.
 	if cached, version, err := wfs.metaCache.FindEntry(ctx, oldPath); err == nil && cached != nil && sameRenamedFile(cached.ToProtoEntry(), moved) {
 		removal := metadataDeleteEvent(request.OldDirectory, request.OldName, false)
 		removal.TsNs = max(version, cached.CommitTsNs)
-		if err := wfs.applyLocalMetadataEvent(ctx, removal); err != nil {
+		options := meta_cache.LocalMetadataResponseApplyOptions
+		options.OldEntryIs = func(entry *filer_pb.Entry) bool { return sameRenamedFile(entry, moved) }
+		if err := wfs.metaCache.ApplyMetadataResponseOwned(ctx, removal, options); err != nil {
 			glog.Warningf("Rename %s => %s: remove the moved name: %v", oldPath, newPath, err)
 			wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(request.OldDirectory))
 		}

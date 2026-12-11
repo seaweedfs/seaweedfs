@@ -93,3 +93,59 @@ func TestRemovalOlderThanTheRecordStillFences(t *testing.T) {
 		t.Errorf("a removal older than the entry's record deleted it: %v", err)
 	}
 }
+
+// A removal built from what the cache held, with no log position to gate it,
+// is checked against the entry there again as it applies: a file an event
+// queued ahead of it put at the name since stays.
+func TestRemovalLeavesAFilePutAtTheNameSince(t *testing.T) {
+	mc, _, _, _ := newTestMetaCache(t, map[util.FullPath]bool{"/": true, "/dir": true})
+	defer mc.Shutdown()
+	ctx := context.Background()
+
+	file := func(mtimeNs int32) *filer_pb.Entry {
+		return &filer_pb.Entry{
+			Name:       "src",
+			Attributes: &filer_pb.FuseAttributes{Crtime: 1, Mtime: 1, MtimeNs: mtimeNs, FileMode: 0100644, FileSize: 3, Inode: 42},
+		}
+	}
+	source, other := file(1), file(2)
+	removal := func() error {
+		options := LocalMetadataResponseApplyOptions
+		options.OldEntryIs = func(cached *filer_pb.Entry) bool {
+			return cached.GetAttributes().GetMtimeNs() == source.Attributes.MtimeNs
+		}
+		return mc.ApplyMetadataResponseOwned(ctx, &filer_pb.SubscribeMetadataResponse{
+			Directory:         "/dir",
+			EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: "src"}},
+		}, options)
+	}
+	put := func(entry *filer_pb.Entry, tsNs int64) {
+		t.Helper()
+		if err := mc.ApplyMetadataResponse(ctx, &filer_pb.SubscribeMetadataResponse{
+			Directory:         "/dir",
+			TsNs:              tsNs,
+			EventNotification: &filer_pb.EventNotification{NewEntry: entry, NewParentPath: "/dir"},
+		}, SubscriberMetadataResponseApplyOptions); err != nil {
+			t.Fatalf("put %s: %v", entry.Name, err)
+		}
+	}
+
+	put(source, 5000)
+	put(other, 6000)
+	if err := removal(); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if entry, _, err := mc.FindEntry(ctx, "/dir/src"); err != nil || entry == nil {
+		t.Fatalf("the removal took the file put at the name since: %v", err)
+	} else if entry.Attr.Mtime.Nanosecond() != int(other.Attributes.MtimeNs) {
+		t.Fatalf("/dir/src has mtime ns %d, want the other file's %d", entry.Attr.Mtime.Nanosecond(), other.Attributes.MtimeNs)
+	}
+
+	put(source, 7000)
+	if err := removal(); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if entry, _, err := mc.FindEntry(ctx, "/dir/src"); err == nil && entry != nil {
+		t.Fatal("the removal left the file it names in place")
+	}
+}
