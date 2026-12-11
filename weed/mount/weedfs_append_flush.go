@@ -406,6 +406,7 @@ func (wfs *WFS) adoptAppendedEntry(fh *FileHandle, path util.FullPath, stored *f
 	wfs.readAuth.Track(path, stored.Chunks)
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		e.Attributes, e.Extended, e.Content, e.Chunks = stored.Attributes, stored.Extended, stored.Content, stored.Chunks
+		e.HardLinkId, e.HardLinkCounter = stored.HardLinkId, stored.HardLinkCounter
 		err := fh.entryChunkGroup.SetChunks(e.Chunks)
 		if err != nil {
 			glog.Warningf("append %s: resolve chunks: %v", path, err)

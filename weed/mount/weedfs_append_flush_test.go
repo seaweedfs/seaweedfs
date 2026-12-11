@@ -43,6 +43,8 @@ type appendFiler struct {
 	lastAppend      *filer_pb.AppendToEntryRequest
 	// replaceAfterAppend: another file takes the name once an append is stored
 	replaceAfterAppend bool
+	// linkAfterAppend: a peer makes a hard link of the file once an append is stored
+	linkAfterAppend bool
 }
 
 func (s *appendFiler) entry() *filer_pb.Entry {
@@ -115,6 +117,9 @@ func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 		s.stored.Attributes.Inode = appendFileInode + 1
 		s.stored.Chunks[0].FileId = "6,01637037d6"
 	}
+	if s.linkAfterAppend {
+		s.stored.HardLinkId, s.stored.HardLinkCounter = []byte(appendHardLinkId), 2
+	}
 	s.mu.Unlock()
 	if s.dropAppendReply {
 		return nil, status.Error(codes.Unavailable, "connection reset after the request was sent")
@@ -156,7 +161,10 @@ var (
 	peerChunkFid = "5,01637037d6"
 )
 
-const appendFileInode = 77
+const (
+	appendFileInode  = 77
+	appendHardLinkId = "hard-link-of-file"
+)
 
 // newAppendFlush opens /dir/file holding firstRecord, with O_APPEND when
 // appendMode, lets another mount append peerRecord at the filer, then writes
@@ -769,6 +777,32 @@ func TestAppendDoesNotAdoptReplacementFile(t *testing.T) {
 	}
 	if chunks := fake.entry().GetChunks(); len(chunks) != 1 {
 		t.Fatalf("the replacement's chunks = %v, want its own only", chunks)
+	}
+}
+
+// A peer makes the file's first hard link between the append and its read
+// back. The handle takes the link with the stored entry: its next flush, the
+// ordinary one for a linked file, keeps the name on the shared file.
+func TestAppendAdoptsHardLinkMadeBeforeReadback(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.linkAfterAppend = true
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	fake.linkAfterAppend = false
+	if id := string(fh.GetEntry().GetEntry().GetHardLinkId()); id != appendHardLinkId {
+		t.Fatalf("handle hard link = %q, want %q", id, appendHardLinkId)
+	}
+	writeRecordAt(t, fh, int64(len(firstRecord)+len(peerRecord)+len(ownRecord)), laterRecord)
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("flush of the linked file = %v, want OK", got)
+	}
+	if got := fake.creates.Load(); got != 1 {
+		t.Fatalf("CreateEntry calls = %d, want 1 (the ordinary flush of a linked file)", got)
+	}
+	stored := fake.entry()
+	if id := string(stored.GetHardLinkId()); id != appendHardLinkId || stored.GetHardLinkCounter() != 2 {
+		t.Fatalf("stored hard link = %q (counter %d), want %q (2): the name left the shared file", id, stored.GetHardLinkCounter(), appendHardLinkId)
 	}
 }
 
