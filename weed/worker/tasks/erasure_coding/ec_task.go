@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/ec"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -1037,7 +1038,7 @@ var (
 // the volume; a deleted copy unregisters with its server's next heartbeat. A
 // server first listed now is deleted like any copy outside the plan, and a
 // copy still listed after the wait fails the task.
-func (t *ErasureCodingTask) confirmNoRegularCopies(ctx context.Context, deleted []string, ecx *ecxReader) error {
+func (t *ErasureCodingTask) confirmNoRegularCopies(ctx context.Context, deleted []string, ecx *ec.EcxReader) error {
 	if len(t.masterAddresses) == 0 {
 		return nil
 	}
@@ -1111,14 +1112,14 @@ func unplannedReplicas(planned []string, current []pb.ServerAddress) []string {
 // readonly first and kept, failing the task, while it holds needles the EC
 // volume lacks. The mark is not persisted on a shard holder: persisting
 // rewrites <base>.vif, which a disk holding shards shares with the EC volume.
-func (t *ErasureCodingTask) deleteUnplannedReplica(ctx context.Context, server string, ecx *ecxReader) error {
-	persist := !slices.ContainsFunc(ecx.holders, pb.ServerAddress(server).Equals)
+func (t *ErasureCodingTask) deleteUnplannedReplica(ctx context.Context, server string, ecx *ec.EcxReader) error {
+	persist := !slices.ContainsFunc(ecx.Holders, pb.ServerAddress(server).Equals)
 	return operation.WithVolumeServerClient(false, pb.ServerAddress(server), t.grpcDialOption,
 		func(client volume_server_pb.VolumeServerClient) error {
 			if _, err := client.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: t.volumeID, Persist: persist}); err != nil {
 				return err
 			}
-			missing, err := needlesMissingFromEc(ctx, client, t.volumeID, t.collection, ecx)
+			missing, err := ec.NeedlesMissingFromEc(ctx, client, t.volumeID, t.collection, ecx)
 			if err != nil {
 				return err
 			}
@@ -1139,14 +1140,14 @@ func (t *ErasureCodingTask) deleteUnplannedReplica(ctx context.Context, server s
 }
 
 // newEcxReader reads the .ecx this task distributed from its shard targets.
-func (t *ErasureCodingTask) newEcxReader() *ecxReader {
+func (t *ErasureCodingTask) newEcxReader() *ec.EcxReader {
 	var holders []pb.ServerAddress
 	for _, target := range t.targets {
 		if target != nil && target.Node != "" && !slices.Contains(holders, pb.ServerAddress(target.Node)) {
 			holders = append(holders, pb.ServerAddress(target.Node))
 		}
 	}
-	return &ecxReader{holders: holders, volumeID: t.volumeID, collection: t.collection, dialOption: t.grpcDialOption}
+	return &ec.EcxReader{Holders: holders, VolumeId: t.volumeID, Collection: t.collection, DialOption: t.grpcDialOption}
 }
 
 // sweepEmptyReplicas deletes any original replica that is an empty 0-byte stub
