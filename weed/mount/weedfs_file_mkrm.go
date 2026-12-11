@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -503,8 +504,9 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 	}
 
 	glog.V(1).Infof("createFile: %s", entryFullPath)
-	resp, err := wfs.streamCreateEntry(context.Background(), request)
-	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+	var answerLost atomic.Bool
+	resp, err := wfs.streamCreateEntry(context.Background(), request, &answerLost)
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) && answerLost.Load() {
 		if stored, tsNs := wfs.ownExclusiveCreate(dirFullPath, newEntry); stored != nil {
 			glog.V(0).Infof("createFile %s: %v, but the file is this create's own: its answer was lost", entryFullPath, err)
 			resp, err = &filer_pb.CreateEntryResponse{MetadataEvent: ownCreateEvent(dirFullPath, stored, tsNs)}, nil
@@ -688,7 +690,7 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			SkipCheckParentDirectory: true,
 		}
 		err := retryMetadataFlush(context.Background(), func() error {
-			resp, createErr := wfs.streamCreateEntry(context.Background(), request)
+			resp, createErr := wfs.streamCreateEntry(context.Background(), request, nil)
 			if createErr != nil {
 				return createErr
 			}

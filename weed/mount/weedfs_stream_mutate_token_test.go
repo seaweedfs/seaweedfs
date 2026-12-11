@@ -129,7 +129,7 @@ func createThroughMount(wfs *WFS, name string) error {
 	_, err := wfs.streamCreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
 		Directory: "/dir",
 		Entry:     &filer_pb.Entry{Name: name},
-	})
+	}, nil)
 	return err
 }
 

@@ -27,6 +27,9 @@ type lostExclusiveCreate struct {
 	lost        bool
 	afterStore  func(f *lostExclusiveCreate, stored *filer_pb.Entry)
 	lookupFails bool
+	// refused answers the first send with the refusal instead of losing it,
+	// as when another create stored the same entry first.
+	refused bool
 }
 
 func (s *lostExclusiveCreate) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -43,6 +46,9 @@ func (s *lostExclusiveCreate) CreateEntry(ctx context.Context, r *filer_pb.Creat
 	}
 	if s.afterStore != nil {
 		s.afterStore(s, s.stored(util.FullPath("/").Child(s.name)))
+	}
+	if s.refused {
+		return &filer_pb.CreateEntryResponse{Error: "entry already exists", ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
 	}
 	st, _ := status.New(codes.Unavailable, "answer lost after commit").WithDetails(&errdetails.ErrorInfo{Reason: "ANSWER_LOST"})
 	return nil, st.Err()
@@ -194,6 +200,25 @@ func TestExclusiveCreateWhoseAnswerWasLostIsRefusedOverAnotherEntry(t *testing.T
 			}
 		})
 	}
+}
+
+// A refusal of the create's only send is the filer's answer: what holds the
+// name is another create's, however alike, and the create keeps EEXIST.
+func TestExclusiveCreateRefusedOnItsOnlySendKeepsEEXIST(t *testing.T) {
+	t.Run("mkdir", func(t *testing.T) {
+		fake := &lostExclusiveCreate{exclusiveCreateFiler: newExclusiveCreateFiler(), name: "out", refused: true}
+		wfs := lostExclusiveCreateMount(t, fake)
+		if st := wfs.Mkdir(make(chan struct{}), mkdirIn(), "out", &fuse.EntryOut{}); st != fuse.Status(syscall.EEXIST) {
+			t.Fatalf("Mkdir = %v, want EEXIST", st)
+		}
+	})
+	t.Run("create", func(t *testing.T) {
+		fake := &lostExclusiveCreate{exclusiveCreateFiler: newExclusiveCreateFiler(), name: "index.lock", refused: true}
+		wfs := lostExclusiveCreateMount(t, fake)
+		if st := wfs.Create(make(chan struct{}), createIn(syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL), "index.lock", &fuse.CreateOut{}); st != fuse.Status(syscall.EEXIST) {
+			t.Fatalf("Create = %v, want EEXIST", st)
+		}
+	})
 }
 
 // A create's stamp is never 0, which is how an entry made without one looks.
