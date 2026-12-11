@@ -242,17 +242,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		}
 	}
 	if err == nil {
-		updateEvent := updateResp.GetMetadataEvent()
-		if updateEvent == nil {
-			updateEvent = metadataUpdateEvent(oldParentPath, updateOldEntryRequest.Entry)
-			if updateEvent != nil {
-				updateEvent.TsNs = ackVersionTsNs(updateResp)
-			}
-		}
-		if applyErr := wfs.applyLocalMetadataEvent(context.Background(), updateEvent); applyErr != nil {
-			glog.Warningf("link %s: best-effort metadata apply failed: %v", oldEntryPath, applyErr)
-			wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(oldParentPath))
-		}
+		wfs.applyLinkSourceUpdate(oldParentPath, updateOldEntryRequest.Entry, updateResp)
 	}
 	newEntryPath := newParentPath.Child(name)
 	var linkVersionTsNs int64
@@ -299,8 +289,10 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 				Entry:      oldEntry,
 				Signatures: []int32{wfs.signature},
 			}
-			if _, rollbackErr := wfs.streamUpdateEntry(context.Background(), rollbackReq); rollbackErr != nil {
+			if rollbackResp, rollbackErr := wfs.streamUpdateEntry(context.Background(), rollbackReq); rollbackErr != nil {
 				glog.Warningf("link rollback %s: %v", oldEntryPath, rollbackErr)
+			} else {
+				wfs.applyLinkSourceUpdate(oldParentPath, rollbackReq.Entry, rollbackResp)
 			}
 		}
 		if err == nil {
@@ -350,6 +342,23 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	wfs.outputPbEntry(out, sourceInode, request.Entry)
 
 	return fuse.OK
+}
+
+// applyLinkSourceUpdate applies the filer's answer to an update of a link's
+// source to the local meta cache. The subscription skips the mount's own
+// events under -writebackCache.
+func (wfs *WFS) applyLinkSourceUpdate(dir string, entry *filer_pb.Entry, resp *filer_pb.UpdateEntryResponse) {
+	event := resp.GetMetadataEvent()
+	if event == nil {
+		event = metadataUpdateEvent(dir, entry)
+		if event != nil {
+			event.TsNs = ackVersionTsNs(resp)
+		}
+	}
+	if err := wfs.applyLocalMetadataEvent(context.Background(), event); err != nil {
+		glog.Warningf("link %s: best-effort metadata apply failed: %v", util.NewFullPath(dir, entry.GetName()), err)
+		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dir))
+	}
 }
 
 // storedLink reads path back after the create of a hard link there, a name

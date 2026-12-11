@@ -226,6 +226,11 @@ func TestLinkFailsOnNameAnotherMountCreated(t *testing.T) {
 	if got := fake.stored("/src"); len(got.GetHardLinkId()) != 0 || got.GetHardLinkCounter() != 0 {
 		t.Fatalf("source stored as link %x counted %d, want the plain file back", got.GetHardLinkId(), got.GetHardLinkCounter())
 	}
+	// No subscription runs here, as none brings back the mount's own events
+	// under -writebackCache: the rollback itself has to reach the cache.
+	if cached, _, err := wfs.metaCache.FindEntry(context.Background(), "/src"); err != nil || len(cached.HardLinkId) != 0 || cached.HardLinkCounter != 0 {
+		t.Fatalf("cached source %v (err %v), want the plain file back", cached, err)
+	}
 	if wfs.inodeToPath.IsChildrenCached("/") {
 		t.Fatal("the parent's cached listing should be dropped, so a lookup finds the peer's file")
 	}
