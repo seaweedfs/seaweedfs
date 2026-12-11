@@ -225,6 +225,22 @@ func TestAbortAfterCompleteAnswersNoSuchUpload(t *testing.T) {
 	}
 }
 
+// With no owner, an upload a concurrent abort already removed is not freed
+// again.
+func TestRemoveGoneUploadFreesNothing(t *testing.T) {
+	f := &fakeAbortFiler{}
+	s3a := newAbortTestServer(t, f)
+
+	freed, code := s3a.routedUploadDirDelete("b", "up1", "a.bin")
+
+	if code != s3err.ErrNone || freed {
+		t.Fatalf("code = %v freed = %v, want ErrNone and not freed", code, freed)
+	}
+	if f.deleteReq != nil {
+		t.Fatalf("delete issued for a removed upload: %+v", f.deleteReq)
+	}
+}
+
 // A failed .versions listing is undecidable the same way a failed object
 // lookup is: refuse instead of guessing.
 func TestAbortVersionsListErrorRefuses(t *testing.T) {

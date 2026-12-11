@@ -1490,7 +1490,8 @@ func (s3a *S3ApiServer) removeUploadDir(bucket, uploadId, object string) (freed 
 // fails its upload-exists precondition afterwards or has already stamped the
 // object — the condition then rejects the data delete and it falls back to
 // metadata-only. With no owner there is no routed commit to exclude, and the
-// caller's object write lock already serializes the mkFile fallback.
+// caller's object write lock already serializes the mkFile fallback. An upload
+// a concurrent abort already removed is not freed again.
 func (s3a *S3ApiServer) routedUploadDirDelete(bucket, uploadId, object string) (freed bool, code s3err.ErrorCode) {
 	uploadsFolder := s3a.genUploadsFolder(bucket)
 	rmUploadDir := func(isDeleteData bool) (bool, s3err.ErrorCode) {
@@ -1500,11 +1501,19 @@ func (s3a *S3ApiServer) routedUploadDirDelete(bucket, uploadId, object string) (
 		}
 		return isDeleteData, s3err.ErrNone
 	}
-	if object == "" {
-		return rmUploadDir(true)
+	var owner pb.ServerAddress
+	if object != "" {
+		owner = s3a.objectWriteOwner(bucket, object)
 	}
-	owner := s3a.objectWriteOwner(bucket, object)
 	if owner == "" {
+		entry, err := s3a.uploadFiler(bucket, object).getEntry(uploadsFolder, uploadId)
+		if err != nil && !isFilerNotFound(err) {
+			glog.Errorf("bucket %s abort upload %s: %v", bucket, uploadId, err)
+			return false, s3err.ErrInternalError
+		}
+		if entry == nil {
+			return false, s3err.ErrNone
+		}
 		return rmUploadDir(true)
 	}
 	commitPath, err := s3a.uploadCommitPath(bucket, object)
@@ -1527,6 +1536,9 @@ func (s3a *S3ApiServer) routedUploadDirDelete(bucket, uploadId, object string) (
 			Name:         uploadId,
 			IsDeleteData: true,
 			IsRecursive:  true,
+			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind: filer_pb.WriteCondition_IF_EXISTS,
+			}}},
 		}},
 	})
 	if err != nil {
@@ -1534,6 +1546,9 @@ func (s3a *S3ApiServer) routedUploadDirDelete(bucket, uploadId, object string) (
 		return false, s3err.ErrInternalError
 	}
 	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
+		if resp.FailedMutation != nil {
+			return false, s3err.ErrNone
+		}
 		return rmUploadDir(false)
 	}
 	if resp.Error != "" {

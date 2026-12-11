@@ -564,6 +564,32 @@ func TestAbortOfCompletedUploadPublishesNothing(t *testing.T) {
 	require.NotNil(t, filerImpl.entries["/buckets/b/parts/done"], "the completed object stays")
 }
 
+// A second abort that read the upload before the first one removed it still
+// answers 204, but publishes no second Aborted.
+func TestConcurrentAbortsPublishOneAborted(t *testing.T) {
+	s3a, filerImpl, publisher := routedNotificationServer(t, "")
+	out, code := s3a.createMultipartUpload(objectRequest(http.MethodPost, "parts/twice", "uploads", ""),
+		&s3.CreateMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("parts/twice")})
+	require.Equal(t, s3err.ErrNone, code)
+	uploadID := *out.UploadId
+	uploadPath := "/buckets/b/" + s3_constants.MultipartUploadsFolder + "/" + uploadID
+	uploadEntry := filerImpl.entries[uploadPath]
+	require.NotNil(t, uploadEntry)
+
+	abort := func() {
+		w := httptest.NewRecorder()
+		s3a.AbortMultipartUploadHandler(w, objectRequest(http.MethodDelete, "parts/twice", "uploadId="+uploadID, ""))
+		require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+	}
+	abort()
+	require.Len(t, multipartRecords(publisher), 1)
+
+	filerImpl.entries[uploadPath] = uploadEntry
+	filerImpl.txnCheck = func(*filer_pb.ObjectTransactionRequest) { delete(filerImpl.entries, uploadPath) }
+	abort()
+	require.Len(t, multipartRecords(publisher), 1, "the upload was aborted once")
+}
+
 func TestRemovedEventName(t *testing.T) {
 	marker := deleteMutationResult{versionId: "m1", deleteMarker: true, logTsNs: 7}
 	require.Equal(t, s3notification.EventObjectRemovedDeleteMarkerCreated, removedEvent("b", "k", "", marker).Name)
