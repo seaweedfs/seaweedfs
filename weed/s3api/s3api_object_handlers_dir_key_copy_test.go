@@ -117,3 +117,21 @@ func TestCopyBesideDirectoryKeysStillWorks(t *testing.T) {
 		filer.mu.Unlock()
 	}
 }
+
+// The directory p holds the object p once keys are nested under it. "p/" names
+// the directory, not that object, so a copy from "p/" has no source to copy.
+func TestCopyFromDirectoryKeyOfAPrefixObjectIsNoSuchKey(t *testing.T) {
+	s3a, filer, _ := newHeaderTestServer(t, "")
+	filer.mu.Lock()
+	filer.entries["/buckets/b/p"] = &filer_pb.Entry{Name: "p", IsDirectory: true, Content: []byte("object p"),
+		Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755), FileSize: 8, Mime: "text/plain"},
+		Extended:   map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")}}
+	filer.mu.Unlock()
+
+	rr := copyInBucketB(s3a, "p/", "r")
+
+	requireS3Error(t, rr, s3err.ErrNoSuchKey)
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.NotContains(t, filer.entries, "/buckets/b/r")
+}
