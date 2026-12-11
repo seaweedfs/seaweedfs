@@ -44,10 +44,15 @@ func TestCountReplicaIssues(t *testing.T) {
 		t.Fatalf("got %d under-replicated and %d misplaced, want 1 and 1", under, misplaced)
 	}
 
-	// volume 2 also has EC shards in its collection: its replicas belong to
-	// the encoder, so it is no longer counted. Shards of the same id in
-	// another collection belong to another volume.
-	dc1.EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{Id: 2, Collection: "other", EcIndexBits: 0x3fff}}
+	// volume 2 also has EC shards. Once its collection holds the full set, its
+	// replicas belong to the encoder and it is no longer counted. A partial
+	// set, like a failed encode's leftovers, or shards of the same id in
+	// another collection leave it counted.
+	dc1.EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{Id: 2, EcIndexBits: 0x3ff}}
+	if under, _ = countReplicaIssues(topo); under != 1 {
+		t.Fatalf("partial EC shard set: got %d under-replicated, want 1", under)
+	}
+	dc1.EcShardInfos[0] = &master_pb.VolumeEcShardInformationMessage{Id: 2, Collection: "other", EcIndexBits: 0x3fff}
 	if under, _ = countReplicaIssues(topo); under != 1 {
 		t.Fatalf("EC shards in another collection: got %d under-replicated, want 1", under)
 	}

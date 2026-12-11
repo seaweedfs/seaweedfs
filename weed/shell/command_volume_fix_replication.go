@@ -14,6 +14,7 @@ import (
 
 	"slices"
 
+	"github.com/seaweedfs/seaweedfs/weed/ec"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -118,7 +119,7 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 		// find all volumes that needs replication
 		// collect all data nodes
 		volumeReplicas, allLocations := collectVolumeReplicaLocations(topologyInfo)
-		erasureCoded := balancer.ErasureCodedVolumes(topologyInfo)
+		erasureCoded := ec.ErasureCodedVolumes(topologyInfo)
 
 		if *verbose {
 			fmt.Fprintf(writer, "collected topology: %d locations, %d volumes to check\n", len(allLocations), len(volumeReplicas))
@@ -137,9 +138,9 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 			if !c.collectionMatcher.Matches(replica.info.Collection) {
 				continue
 			}
-			if erasureCoded[balancer.VolumeKey{Collection: replica.info.Collection, Id: vid}] {
+			if erasureCoded[ec.EcVolumeKey{VolumeId: vid, Collection: replica.info.Collection}] {
 				if *verbose {
-					fmt.Fprintf(writer, "volume %d has EC shards; its replicas are left to the EC encoder\n", vid)
+					fmt.Fprintf(writer, "volume %d has all its EC shards; its replicas are left to the EC encoder\n", vid)
 				}
 				continue
 			}

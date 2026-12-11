@@ -1,6 +1,7 @@
 package dash
 
 import (
+	"github.com/seaweedfs/seaweedfs/weed/ec"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
@@ -9,7 +10,8 @@ import (
 
 // countReplicaIssues counts the volumes volume.fix.replication would repair:
 // under-replicated ones, missing a copy or not spread as their placement
-// asks, and misplaced ones. Like it, it leaves out a volume with EC shards.
+// asks, and misplaced ones. Like it, it leaves out a volume with all its EC
+// shards.
 func countReplicaIssues(topologyInfo *master_pb.TopologyInfo) (underReplicated, misplaced int) {
 	replicas := make(map[uint32][]balancer.Replica)
 	placements := make(map[uint32]uint32)
@@ -35,9 +37,9 @@ func countReplicaIssues(topologyInfo *master_pb.TopologyInfo) (underReplicated, 
 			}
 		}
 	}
-	erasureCoded := balancer.ErasureCodedVolumes(topologyInfo)
+	erasureCoded := ec.ErasureCodedVolumes(topologyInfo)
 	for vid, rs := range replicas {
-		if erasureCoded[balancer.VolumeKey{Collection: collections[vid], Id: vid}] {
+		if erasureCoded[ec.EcVolumeKey{VolumeId: vid, Collection: collections[vid]}] {
 			continue
 		}
 		rp, _ := super_block.NewReplicaPlacementFromByte(byte(placements[vid]))
