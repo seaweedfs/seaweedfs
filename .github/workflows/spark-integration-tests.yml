@@ -6,12 +6,14 @@ on:
       - 'test/java/spark/**'
       - 'other/java/hdfs3/**'
       - 'other/java/client/**'
+      - '.github/maven-settings.xml'
       - '.github/workflows/spark-integration-tests.yml'
   pull_request:
     paths:
       - 'test/java/spark/**'
       - 'other/java/hdfs3/**'
       - 'other/java/client/**'
+      - '.github/maven-settings.xml'
       - '.github/workflows/spark-integration-tests.yml'
   workflow_dispatch:
 
@@ -43,6 +45,9 @@ jobs:
         java-version: '11'
         distribution: 'temurin'
         cache: ${{ runner.environment == 'github-hosted' && 'maven' || '' }}
+
+    - name: Fall back to the Google Maven Central mirror
+      run: echo "MAVEN_ARGS=-ntp -s $GITHUB_WORKSPACE/.github/maven-settings.xml" >> "$GITHUB_ENV"
 
     - name: Set up Go
       uses: actions/setup-go@v7.1.0
