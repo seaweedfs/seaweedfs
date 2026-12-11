@@ -517,6 +517,9 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		unmarkSource()
 		return refused
 	}
+	// The move is applied here too: a later flush of a source handle still
+	// open resolves the new name, and the mark would drop its metadata.
+	unmarkSource()
 	wfs.inodeToPath.TouchDirectory(oldDir)
 	wfs.inodeToPath.TouchDirectory(newDir)
 	wfs.touchDirMtimeCtimeBest(oldDir)
