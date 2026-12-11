@@ -731,3 +731,121 @@ func TestRegisterOfAnExistingName(t *testing.T) {
 		}
 	})
 }
+
+// renameRefused asserts a rename is refused with the given status, error code
+// and message, and that the table it named is still where it was.
+func (h *testHarness) renameRefused(t *testing.T, table, body string, status, code int, message string) {
+	t.Helper()
+	before := h.mustDo(t, http.MethodPost, "/v1/table/"+table+"/describe", `{}`, http.StatusOK).Body.String()
+	got := decode[errorResponse](t, h.mustDo(t, http.MethodPost, "/v1/table/"+table+"/rename", body, status))
+	if got.Code != code || !strings.Contains(got.Error, message) {
+		t.Fatalf("rename %s with %s = code %d %q, want code %d containing %q", table, body, got.Code, got.Error, code, message)
+	}
+	after := h.mustDo(t, http.MethodPost, "/v1/table/"+table+"/describe", `{}`, http.StatusOK).Body.String()
+	if after != before {
+		t.Fatalf("a refused rename changed %s: %s, was %s", table, after, before)
+	}
+}
+
+// A rename names its destination the way the Lance Namespace spec does:
+// new_table_name, plus new_namespace_id when the table also moves. It is what
+// every spec client sends, Spark's ALTER TABLE ... RENAME TO among them.
+func TestRenameTableFollowsTheSpec(t *testing.T) {
+	h := newTestHarness(t)
+	h.createBucket(t, "analytics", s3tables.FormatLance)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$archive/create", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK)
+	location := decode[DescribeTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/describe", `{}`, http.StatusOK)).Location
+
+	// Without new_namespace_id the table stays in its namespace.
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/rename",
+		`{"new_table_name":"orders_v2"}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/exists", `{}`, http.StatusNotFound)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders_v2/exists", `{}`, http.StatusOK)
+
+	// new_namespace_id is named from the root, so the bucket leads it.
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders_v2/rename",
+		`{"new_table_name":"orders_2024","new_namespace_id":["analytics","archive"]}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders_v2/exists", `{}`, http.StatusNotFound)
+	moved := decode[DescribeTableResponse](t,
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$archive$orders_2024/describe", `{}`, http.StatusOK))
+
+	// Only the catalog entry moves; the dataset stays where it was written.
+	if moved.Location != location {
+		t.Fatalf("renamed table's location = %q, want %q", moved.Location, location)
+	}
+
+	for _, tc := range []struct{ name, body, message string }{
+		{"no destination", `{}`, "new_table_name is required"},
+		{"another bucket", `{"new_table_name":"x","new_namespace_id":["elsewhere","sales"]}`, "a table cannot move between table buckets"},
+		{"a bucket with no namespace", `{"new_table_name":"x","new_namespace_id":["analytics"]}`, "rename destination: table identifier needs a bucket, a namespace and a name"},
+		// [] is given, so it is not "stay put": it names the root, where no table lives.
+		{"the root namespace", `{"new_table_name":"x","new_namespace_id":[]}`, "rename destination: table identifier needs a bucket, a namespace and a name"},
+		// new_id is not in the spec, and no longer read.
+		{"new_id", `{"new_id":["analytics","archive","x"]}`, "new_table_name is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.renameRefused(t, "analytics$archive$orders_2024", tc.body, http.StatusBadRequest, codeInvalidInput, tc.message)
+		})
+	}
+}
+
+// The refusals a rename had before it followed the spec, kept as they were.
+func TestRenameTableRefusals(t *testing.T) {
+	h := newTestHarness(t)
+	// Undeclared, so the bucket can hold an Iceberg table next to Lance ones.
+	h.createBucket(t, "analytics", "")
+	h.mustDo(t, http.MethodPost, "/v1/namespace/analytics$sales/create", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$orders/declare", `{}`, http.StatusOK)
+	h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$taken/declare", `{}`, http.StatusOK)
+	var created s3tables.CreateTableResponse
+	err := h.admin.Execute(s3tables.WithCatalogAssignedLocation(t.Context()), s3tables.NewManagerClient(h.filer.Client), "CreateTable", &s3tables.CreateTableRequest{
+		TableBucketARN:   h.bucketARN(t, "analytics"),
+		Namespace:        []string{"sales"},
+		Name:             "ledger",
+		Format:           s3tables.FormatIceberg,
+		MetadataLocation: "s3://analytics/sales/ledger/metadata/v1.metadata.json",
+	}, &created, "")
+	if err != nil {
+		t.Fatalf("create iceberg table: %v", err)
+	}
+
+	t.Run("a missing table", func(t *testing.T) {
+		got := decode[errorResponse](t, h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$nope/rename",
+			`{"new_table_name":"x"}`, http.StatusNotFound))
+		if got.Code != codeTableNotFound {
+			t.Fatalf("error code = %d, want %d", got.Code, codeTableNotFound)
+		}
+	})
+	t.Run("onto a taken name", func(t *testing.T) {
+		h.renameRefused(t, "analytics$sales$orders", `{"new_table_name":"taken"}`,
+			http.StatusConflict, codeTableAlreadyExists, "already exists")
+		h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$taken/exists", `{}`, http.StatusOK)
+	})
+	t.Run("an iceberg table", func(t *testing.T) {
+		got := decode[errorResponse](t, h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales$ledger/rename",
+			`{"new_table_name":"y"}`, http.StatusNotFound))
+		if got.Code != codeTableNotFound {
+			t.Fatalf("error code = %d, want %d", got.Code, codeTableNotFound)
+		}
+		var loaded s3tables.GetTableResponse
+		if err := h.admin.Execute(t.Context(), s3tables.NewManagerClient(h.filer.Client), "GetTable", &s3tables.GetTableRequest{
+			TableBucketARN: h.bucketARN(t, "analytics"), Namespace: []string{"sales"}, Name: "ledger",
+		}, &loaded, ""); err != nil {
+			t.Fatalf("the iceberg table is gone after a refused rename: %v", err)
+		}
+	})
+	t.Run("a body naming another table", func(t *testing.T) {
+		h.renameRefused(t, "analytics$sales$orders", `{"id":["analytics","sales","other"],"new_table_name":"z"}`,
+			http.StatusBadRequest, codeInvalidInput, "does not match")
+	})
+	t.Run("a route naming no table", func(t *testing.T) {
+		got := decode[errorResponse](t, h.mustDo(t, http.MethodPost, "/v1/table/analytics$sales/rename",
+			`{"new_table_name":"x"}`, http.StatusBadRequest))
+		if got.Code != codeInvalidInput {
+			t.Fatalf("error code = %d, want %d", got.Code, codeInvalidInput)
+		}
+	})
+}

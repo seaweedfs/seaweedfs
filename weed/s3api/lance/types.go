@@ -141,9 +141,12 @@ type DropTableResponse struct {
 	Properties map[string]string `json:"properties"`
 }
 
+// RenameTableRequest names the destination as the spec does: the new table
+// name, and the namespace when the table also moves.
 type RenameTableRequest struct {
-	ID    []string `json:"id,omitempty"`
-	NewID []string `json:"new_id"`
+	ID             []string `json:"id,omitempty"`
+	NewTableName   string   `json:"new_table_name,omitempty"`
+	NewNamespaceID []string `json:"new_namespace_id,omitempty"`
 }
 
 type RenameTableResponse struct{}
