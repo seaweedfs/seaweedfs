@@ -197,6 +197,8 @@ type Topology struct {
 	// fileKeyReporters are the volume servers that reported to this master
 	// since the leader last changed
 	fileKeyReporters sync.Map
+	// ignoredFileKeys is the last out-of-range key each server reported
+	ignoredFileKeys sync.Map
 }
 
 type quarantinedVolume struct {
@@ -1015,7 +1017,7 @@ func (t *Topology) nextFileId(count uint64) (uint64, error) {
 	for {
 		ceiling, own := t.fileIdCeiling.Load(), t.ownFileIdCeiling.Load()
 		id := t.Sequence.NextFileId(count)
-		if id > math.MaxUint64-2*count-fileIdCeilingStep {
+		if id > fileIdLimit-2*count-fileIdCeilingStep {
 			return 0, fmt.Errorf("file ids are used up at %d", id)
 		}
 		if own != 0 && own == ceiling && id+count <= ceiling && t.ownFileIdCeiling.Load() == own {
@@ -1071,6 +1073,11 @@ func (t *Topology) RaiseFileIdCeiling(ceiling uint64, by string) {
 	if ceiling == 0 {
 		return
 	}
+	if ceiling > fileIdLimit {
+		// recorded by a master that followed an out-of-range report
+		glog.Warningf("ignore file id ceiling %d recorded by %q: past %d", ceiling, by, uint64(fileIdLimit))
+		return
+	}
 	others := by == "" || by != t.fileIdCeilingBy
 	// before the ceiling is published, so no draw under it comes from below
 	if others || t.ownFileIdCeiling.Load() != ceiling {
@@ -1095,6 +1102,12 @@ func raiseFileIdCeiling(v *atomic.Uint64, ceiling uint64) {
 // goes on when the id shows that file ids were handed out without a record.
 const unrecordedFileIdMargin = 1 << 24
 
+// fileIdLimit is where the file ids a master hands out end. Neither sequencer
+// gets there: snowflake ids are positive int64s, and counting to it takes
+// centuries. A needle id at or past it was written under a fid the client made
+// up, or read from a corrupt index, and following it would use the ids up.
+const fileIdLimit = 1 << 63
+
 // ReportMaxFileKey takes the largest needle id a volume server holds. One at
 // or past the recorded ceiling was handed out by a master that kept no record,
 // as the masters did before the ceiling existed, and so may others above it
@@ -1103,11 +1116,18 @@ const unrecordedFileIdMargin = 1 << 24
 // recorded count: the one this master recorded since may already have passed
 // ids that a master in between, or before it took over, handed out.
 func (t *Topology) ReportMaxFileKey(reporter string, key uint64) {
+	// following one this close to the limit would leave no ids to hand out
+	if limit := uint64(fileIdLimit - unrecordedFileIdMargin - 2*fileIdCeilingStep); key >= limit {
+		if prev, seen := t.ignoredFileKeys.Swap(reporter, key); !seen || prev.(uint64) != key {
+			glog.Warningf("ignore max file key %d reported by volume server %s: past %d, a needle id no master hands out", key, reporter, limit)
+		}
+		return
+	}
 	ceiling := t.fileIdCeiling.Load()
 	if _, known := t.fileKeyReporters.LoadOrStore(reporter, struct{}{}); !known {
 		ceiling = t.othersFileIdCeiling.Load()
 	}
-	if key > 0 && key >= ceiling && key < math.MaxUint64-unrecordedFileIdMargin {
+	if key > 0 && key >= ceiling {
 		key += unrecordedFileIdMargin
 	}
 	t.Sequence.SetMax(key)
