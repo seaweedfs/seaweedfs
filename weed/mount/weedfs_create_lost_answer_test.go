@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -38,8 +39,10 @@ type lostCreateFiler struct {
 	// after a pause.
 	stallFirstLookup atomic.Bool
 	afterLost        func(s *lostCreateFiler)
-	creates          atomic.Int32
-	lookups          atomic.Int32
+	// afterAnswered runs before a stored create is answered.
+	afterAnswered func(s *lostCreateFiler)
+	creates       atomic.Int32
+	lookups       atomic.Int32
 }
 
 func (s *lostCreateFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
@@ -60,6 +63,9 @@ func (s *lostCreateFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEnt
 			return nil, st.Err()
 		}
 		return nil, status.Error(codes.Unavailable, "connection lost after commit")
+	}
+	if err == nil && resp.GetError() == "" && s.afterAnswered != nil {
+		s.afterAnswered(s)
 	}
 	return resp, err
 }
@@ -190,6 +196,35 @@ func TestCreateWhoseAnswerWasLostSucceeds(t *testing.T) {
 			requirePublished(t, wfs, fake, fh, tc.chunks, size)
 		})
 	}
+}
+
+// The filer stores the create and answers in time, but the mount reads the
+// answer only after the attempt's deadline, which drops it. The walk sends
+// the create again and is refused over the entry the first send stored.
+func TestCreateWhoseAnswerTheDeadlineDroppedSucceeds(t *testing.T) {
+	fake := newLostCreateFiler(nil)
+	chunks := []*filer_pb.FileChunk{lostCreateChunk(1)}
+	wfs, fh := newLostCreate(t, fake, chunks, nil)
+	// The mount releases a chunk's proof once it reads a create's answer:
+	// the proofs' lock holds the answer past the deadline.
+	wfs.option.FilerTokenSource = func(context.Context) (security.EncodedJwt, error) { return "", nil }
+	wfs.chunkProofs = newChunkProofs(chunkProofLimit)
+	wfs.chunkProofs.held[chunks[0].GetFileIdString()] = chunkProof{auth: "proof"}
+	var held atomic.Bool
+	fake.afterAnswered = func(*lostCreateFiler) {
+		if held.CompareAndSwap(false, true) {
+			wfs.chunkProofs.mu.Lock()
+			time.AfterFunc(wfs.filerCallTimeout*3/2, wfs.chunkProofs.mu.Unlock)
+		}
+	}
+
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+		t.Fatalf("flush = %v, want OK: the first send stored the create", code)
+	}
+	if got := fake.creates.Load(); got != 3 {
+		t.Fatalf("creates sent = %d, want 3 (answer dropped, refused, published over it)", got)
+	}
+	requirePublished(t, wfs, fake, fh, chunks, filer.TotalSize(chunks))
 }
 
 // The flush whose create was stored and lost failed (the filer stopped

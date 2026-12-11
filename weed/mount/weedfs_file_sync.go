@@ -543,7 +543,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			return nil, nil, guardErr
 		}
 		request.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{guard}}
+		sends := 0
 		err = wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			sends++
 			var callErr error
 			resp, callErr = filer_pb.CreateEntryWithResponse(ctx, client, request)
 			if errors.Is(callErr, filer_pb.ErrPreconditionFailed) {
@@ -553,9 +555,12 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 				foldSends++
 				foldRefused = filer_pb.IsFilerVerdict(callErr)
 			}
-			mayStore = mayStore || callErr != nil && !filer_pb.IsFilerVerdict(callErr)
 			return callErr
 		})
+		// A send's answer is lost when it brought no verdict, or when the
+		// attempt's deadline dropped it: the walk then sends again, or ends
+		// without the verdict.
+		mayStore = mayStore || sends > 1 || sends == 1 && err != nil && !filer_pb.IsFilerVerdict(err)
 		if err == nil && request.Entry != sent {
 			merged = proto.Clone(request.Entry).(*filer_pb.Entry)
 			wfs.mapPbIdFromFilerToLocal(merged)
