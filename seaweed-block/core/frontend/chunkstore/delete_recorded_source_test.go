@@ -130,3 +130,90 @@ func TestBCatalog_DeleteLeavesARecordedSourceThatDoesNotListIt(t *testing.T) {
 		t.Fatalf("delete the real source's snapshot: %v; want ErrHasDependents", err)
 	}
 }
+
+// A target whose every block was overwritten names no chunk of its source
+// either; the delete releases it from the recorded source.
+func TestBCatalog_DeleteReleasesTheRecordedSourceOfAnOverwrittenRestore(t *testing.T) {
+	ctx := context.Background()
+	c, err := NewBCatalog(newFakeFiler(), newFakeBlobs(), "/blocks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, tgt := newRef(t, "src"), newRef(t, "t")
+	if _, err := c.CreateVolume(ctx, src, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
+		t.Fatal(err)
+	}
+	commitSnapshot(t, c, src, []byte("source data"), "daily")
+	if _, err := c.Restore(ctx, src, "daily", tgt); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	overwriteTarget(t, c, tgt, []byte("target data"))
+	if _, err := c.DeleteVolume(ctx, tgt, recordedAuthority{src: src}); err != nil {
+		t.Fatalf("delete the target: %v", err)
+	}
+	if _, err := c.DeleteSnapshot(ctx, src, "daily"); err != nil {
+		t.Fatalf("delete the source's snapshot after its overwritten target's delete: %v; want released", err)
+	}
+}
+
+// overwriteTarget replaces tgt's only chunk, restored from its source, with
+// one of its own, as a holder's commit does.
+func overwriteTarget(t *testing.T, c *BCatalog, tgt VolumeRef, data []byte) {
+	t.Helper()
+	ctx := context.Background()
+	ts, err := c.Store(tgt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	me := layout.HolderID{Epoch: 1, Holder: "s/r", ClaimID: "k"}
+	if _, err := layout.Start(ctx, ts, okClaimLease{}, layout.HolderID{Epoch: 1, Holder: "s/r"}, layout.LocalRoot{Geometry: layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}, ClaimID: "k", Fresh: true, CanStartFrom: anyStart}); err != nil {
+		t.Fatal(err)
+	}
+	h, _, err := ts.ReadHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := layout.RunBegin(ctx, ts, me, "s2"); err != nil {
+		t.Fatal(err)
+	}
+	img, err := layout.NewReader("/blocks", tgt.Dir(), ts.Fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	im, err := img.Open(ctx, *h.Current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, _, err := im.Resolve(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref.OwnerID == tgt.ID {
+		t.Fatalf("the restored chunk is the target's own; want the source's")
+	}
+	ch := layout.NameChunk(1, data)
+	if err := layout.EnsureObject(ctx, ts, ch.Path(), data, "s2"); err != nil {
+		t.Fatal(err)
+	}
+	prev := map[uint64]layout.Ref{1: ref}
+	next := map[uint64]layout.Ref{1: {Owner: tgt.Name, OwnerID: tgt.ID, Chunk: ch}}
+	root, segs, err := layout.Build(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n, b := range segs {
+		if err := layout.EnsureObject(ctx, ts, n.Path(), b, "s2"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rn, rb, err := layout.NameRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := layout.EnsureObject(ctx, ts, rn.Path(), rb, "s2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := layout.RunCommit(ctx, ts, ts, tgt.Name, me, layout.CommitRequest{Session: "s2", Prev: prev, Next: next, Position: 2}, layout.CauseCommit); err != nil {
+		t.Fatalf("overwrite the target: %v", err)
+	}
+}
