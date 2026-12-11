@@ -277,12 +277,39 @@ func (f *ambiguousPutFiler) CreateEntry(_ context.Context, req *filer_pb.CreateE
 }
 
 // putConditionSatisfied mirrors the filer's clauseSatisfied for the condition
-// kinds the ambiguous-route recovery emits.
+// kinds the ambiguous-route recovery and the directory marker write emit.
 func putConditionSatisfied(cond *filer_pb.WriteCondition, current *filer_pb.Entry) bool {
 	for _, c := range cond.GetClauses() {
 		switch c.Kind {
 		case filer_pb.WriteCondition_IF_NOT_EXISTS:
 			if current != nil {
+				return false
+			}
+		case filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL:
+			if v, ok := current.GetExtended()[c.ExtKey]; ok && string(v) == c.ExtValue {
+				return false
+			}
+		case filer_pb.WriteCondition_IF_EXTENDED_TIME_ELAPSED:
+			if current == nil || c.GateKey != "" && string(current.GetExtended()[c.GateKey]) != c.GateValue {
+				continue
+			}
+			if v, ok := current.GetExtended()[c.ExtKey]; ok {
+				if deadline, err := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64); err != nil || deadline > time.Now().Unix() {
+					return false
+				}
+			}
+		case filer_pb.WriteCondition_IF_CHUNKS_EQUAL:
+			counts := map[string]int{}
+			for _, fid := range c.Fids {
+				counts[fid]++
+			}
+			for _, chunk := range current.GetChunks() {
+				if counts[chunk.GetFileIdString()] == 0 {
+					return false
+				}
+				counts[chunk.GetFileIdString()]--
+			}
+			if len(current.GetChunks()) != len(c.Fids) {
 				return false
 			}
 		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
