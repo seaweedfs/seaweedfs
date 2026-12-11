@@ -820,6 +820,25 @@ func TestAppendToReplacedFileIsReadWhereFilerPlacedIt(t *testing.T) {
 	}
 }
 
+// A peer's append the handle did not see came before its own and another file
+// took the name after it: the append's event brings the entry the filer
+// stored, and the handle reads its record where the filer placed it.
+func TestAppendToReplacedFileTakesTheAppendsEvent(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.replaceAfterAppend = true
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK: the record was placed", got)
+	}
+	stored := appendBaseEntry()
+	appendChunks(stored, &filer_pb.FileChunk{FileId: peerChunkFid, Size: uint64(len(peerRecord)), ModifiedTsNs: 2}, fake.lastAppend.GetChunks()[0])
+	if handled, _, _ := wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: util.FullPath("/dir/file"), Entry: stored, TsNs: 6000}); !handled {
+		t.Fatal("the append's event did not reach the open handle")
+	}
+	if held := fh.GetEntry().GetEntry(); !sameChunkIds(held, stored) || held.GetAttributes().GetFileSize() != stored.Attributes.FileSize {
+		t.Fatalf("handle holds %v (size %d), the filer stored %v", held.GetChunks(), held.GetAttributes().GetFileSize(), stored.Chunks)
+	}
+}
+
 // A peer makes the file's first hard link between the append and its read
 // back. The handle takes the link with the stored entry: its next flush, the
 // ordinary one for a linked file, keeps the name on the shared file.
