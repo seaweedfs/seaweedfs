@@ -31,7 +31,8 @@ import (
 //	linkRefresh
 //	contentType                 crosses: the mime the next flush stamps.
 //	sinceBase                   crosses its scalars (truncatedTo, rewrote) when it still marks the
-//	                            current base; empty of failed-flush folds and sent chunks.
+//	                            current base; empty of failed-flush folds, sent chunks and sent
+//	                            entries.
 //	dirtyMetadata, dirtyContent, pendingAppend, pendingAppendOffset
 //	                            cross, but only an unlinked file's handle may carry them set: its
 //	                            flushes are skipped, so it stays dirty for good and its entry, with
@@ -65,7 +66,7 @@ func (fh *FileHandle) handoverBlocker() string {
 		return fmt.Sprintf("%s: unflushed changes", name)
 	}
 	if m := fh.sinceBase.Load(); m != nil && m.base == fh.baseEntry.Load() {
-		if len(m.folds) > 0 || m.sent.size() > 0 {
+		if len(m.folds) > 0 || m.sent.size() > 0 || len(m.sends) > 0 {
 			return fmt.Sprintf("%s: a failed flush left state over its base", name)
 		}
 	}

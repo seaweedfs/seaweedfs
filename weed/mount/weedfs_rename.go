@@ -254,63 +254,26 @@ func (wfs *WFS) catchUpMovedHandle(path util.FullPath, inode, fileInode uint64, 
 	}
 }
 
-// renameOutcomeAttempts bounds how often renameOutcome asks again after an
-// attempt got no answer.
-const renameOutcomeAttempts = 3
-
-// errRenameOutcomeUnanswered ends an outcome lookup that got no answer. It is
-// not transient on purpose: renameOutcome asks again itself, on a new
-// connection and within its own bound, rather than through RetryOnError's
-// sleeps.
-var errRenameOutcomeUnanswered = errors.New("rename outcome: the filer did not answer")
-
-// renameOutcome reads both names of a rename from one filer and returns the
-// entry at the destination when the filer answered that the source is gone;
-// nil when the source is still there, nothing is at the destination, or no
-// filer answered. Each attempt runs over a connection of its own, as the
-// rename's unary fallback does: behind a load balancer such as a Kubernetes
-// Service, a new connection can reach another filer, where the cached channel
-// stays pinned to the one that stopped answering. An attempt that gets no
-// answer within the call bound asks again on a new connection, so the whole
-// takes at most renameOutcomeAttempts call bounds.
+// renameOutcome reads both names of a rename from one filer, as askAfresh
+// asks, and returns the entry at the destination when the filer answered that
+// the source is gone; nil when the source is still there, nothing is at the
+// destination, or no filer answered.
 func (wfs *WFS) renameOutcome(ctx context.Context, request *filer_pb.StreamRenameEntryRequest) *filer_pb.Entry {
-	ctx, cancel := context.WithTimeout(ctx, renameOutcomeAttempts*wfs.filerRPCWait())
-	defer cancel()
-	for attempt := 1; attempt <= renameOutcomeAttempts && ctx.Err() == nil; attempt++ {
-		var answered bool
-		var moved *filer_pb.Entry
-		_ = wfs.withFilerClient(ctx, true, 0, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-			// The walk over the filer addresses runs this once per filer; the
-			// last one to run speaks for the attempt.
-			answered, moved = false, nil
-			attemptCtx, cancelAttempt := context.WithTimeout(ctx, wfs.filerRPCWait())
-			defer cancelAttempt()
-			_, err := filer_pb.LookupEntry(attemptCtx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.OldDirectory, Name: request.OldName})
-			if errors.Is(err, filer_pb.ErrNotFound) {
-				var resp *filer_pb.LookupDirectoryEntryResponse
-				resp, err = filer_pb.LookupEntry(attemptCtx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.NewDirectory, Name: request.NewName})
-				if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
-					answered, moved = true, resp.GetEntry()
-					return nil
-				}
-			}
-			if err == nil {
-				answered = true // the source is still there
-				return nil
-			}
-			// A filer that saw the deadline pass first sends DeadlineExceeded
-			// before attemptCtx expires here.
-			if attemptCtx.Err() != nil || renameAnswerLost(err) || util.IsTransientError(err) {
-				return errRenameOutcomeUnanswered
-			}
-			answered = true // the filer's own failure; asking again would not change it
-			return err
-		})
-		if answered {
-			return moved
+	var moved *filer_pb.Entry
+	wfs.askAfresh(ctx, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		moved = nil
+		_, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.OldDirectory, Name: request.OldName})
+		if !errors.Is(err, filer_pb.ErrNotFound) {
+			return err // nil: the source is still there
 		}
-	}
-	return nil
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: request.NewDirectory, Name: request.NewName})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		moved = resp.GetEntry()
+		return err
+	})
+	return moved
 }
 
 // sameRenamedFile reports whether moved, found at a rename's destination, is

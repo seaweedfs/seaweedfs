@@ -662,7 +662,7 @@ func TestRenameOutcomeStaysWithinItsBound(t *testing.T) {
 		{"refused", func(t *testing.T) pb.ServerAddress { return pb.NewServerAddressWithGrpcPort("127.0.0.1:1", 1) }, 500 * time.Millisecond},
 		{"stalled", func(t *testing.T) pb.ServerAddress {
 			return listenFiler(t, &lostRenameFiler{renameRaceFiler: newLostRenameStore(), stallLookups: true})
-		}, renameOutcomeAttempts*timeout + 500*time.Millisecond},
+		}, askAgainAttempts*timeout + 500*time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
