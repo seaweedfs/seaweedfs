@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -37,6 +38,18 @@ type renameRaceFiler struct {
 
 	// failRenames refuses every rename, as a store that cannot write does.
 	failRenames bool
+
+	// capabilities is what GetFilerConfiguration advertises. A rename with
+	// fail_if_target_exists onto an existing name is refused; one that moves
+	// says on each response it checked, unless uncheckedReply.
+	capabilities   []string
+	uncheckedReply bool
+	renames        atomic.Int32
+	lastRename     *filer_pb.StreamRenameEntryRequest
+}
+
+func (s *renameRaceFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{Capabilities: s.capabilities}, nil
 }
 
 type renameRaceWrite struct {
@@ -136,7 +149,14 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 	}
 
 	oldPath, newPath := util.NewFullPath(r.OldDirectory, r.OldName), util.NewFullPath(r.NewDirectory, r.NewName)
+	s.renames.Add(1)
 	s.mu.Lock()
+	s.lastRename = proto.Clone(r).(*filer_pb.StreamRenameEntryRequest)
+	if r.FailIfTargetExists && s.entries[newPath] != nil {
+		s.mu.Unlock()
+		return status.Errorf(codes.AlreadyExists, "%s: %v", newPath, filer_pb.ErrEntryAlreadyExists)
+	}
+	checked := r.FailIfTargetExists && !s.uncheckedReply
 	if s.failRenames {
 		s.mu.Unlock()
 		return status.Error(codes.Internal, "store write failed")
@@ -159,14 +179,16 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 			NewEntry:      proto.Clone(moved).(*filer_pb.Entry),
 			NewParentPath: r.NewDirectory,
 		},
-		TsNs: time.Now().UnixNano(),
+		TsNs:                      time.Now().UnixNano(),
+		FailIfTargetExistsChecked: checked,
 	}); err != nil {
 		return err
 	}
 	return stream.Send(&filer_pb.StreamRenameEntryResponse{
-		Directory:         r.OldDirectory,
-		EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: r.OldName}},
-		TsNs:              time.Now().UnixNano(),
+		Directory:                 r.OldDirectory,
+		EventNotification:         &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: r.OldName}},
+		TsNs:                      time.Now().UnixNano(),
+		FailIfTargetExistsChecked: checked,
 	})
 }
 
