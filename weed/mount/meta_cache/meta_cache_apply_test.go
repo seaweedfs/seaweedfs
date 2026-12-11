@@ -739,7 +739,7 @@ func TestBuildCompletionPrunesSupersededTombstones(t *testing.T) {
 
 	// A deeper descendant's tombstone belongs to its own directory's floor.
 	mc.Lock()
-	mc.setEntryTombstoneLocked(context.Background(), util.FullPath("/dir/sub/x"), 1000)
+	mc.setEntryTombstoneLocked(context.Background(), util.FullPath("/dir/sub/x"), 1000, EntryInvalidation{})
 	mc.Unlock()
 
 	if err := mc.BeginDirectoryBuild(context.Background(), util.FullPath("/dir")); err != nil {

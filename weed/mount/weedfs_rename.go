@@ -203,22 +203,24 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 // catchUpMovedHandle gives the handle a replayed rename moved to path what
 // the cache holds there when it is newer than the replay's own entry,
 // stamped replayTsNs: an event about the name applied while no inode here had
-// it reached no handle. The handle takes it as from any event, a later
-// version of its file, or another file put at the name since, to which the
-// handle's inode gives the name up. A newer tombstone there is left alone: an
-// unlink leaves one and so does a rename away, and the cache keeps neither
-// which nor where the file went, so the handle could not follow a rename;
-// marked deleted, it would drop its writes. Its next flush finds the name
-// gone and reports the conflict instead. The kernel is not told: this runs
-// inside the rename it waits on, and it asks for the name again once its
-// lookup times out.
+// it reached no handle. The handle takes it as from any event: a later
+// version of its file; another file put at the name since, to which the
+// handle's inode gives the name up; or its file's removal, as the tombstone
+// there keeps it: an unlink marks the handle deleted, a rename away moves it
+// after the file. A removal that does not say which file it took may be of
+// another put at the name since and is left alone; the handle's next flush
+// then finds the name gone and reports the conflict. The kernel is not told:
+// this runs inside the rename it waits on, and it asks for the name again
+// once its lookup times out.
 func (wfs *WFS) catchUpMovedHandle(path util.FullPath, replayTsNs int64) {
-	cached, version, found := wfs.cachedEntrySince(path, replayTsNs+1)
-	if !found {
+	if cached, version, found := wfs.cachedEntrySince(path, replayTsNs+1); found {
+		entry := cached.ToProtoEntry()
+		wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: entry, TsNs: version})
 		return
 	}
-	entry := cached.ToProtoEntry()
-	wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: entry, TsNs: version})
+	if removal, removed := wfs.metaCache.RemovedSince(context.Background(), path, replayTsNs+1); removed && removal.FileInode() != 0 {
+		wfs.invalidateOpenFileHandle(removal)
+	}
 }
 
 // renameOutcomeAttempts bounds how often renameOutcome asks again after an
