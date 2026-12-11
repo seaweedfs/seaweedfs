@@ -201,6 +201,40 @@ flowchart LR
 | any authority line, stores still awaited (stage 1) | DeleteReserved without the holder's acknowledgement | the master's record is marked first, durably and in the lock that ends the store wait; the mark freezes the record in stage 1 (the wait never ends after it, so the primary, whose assignment keeps awaiting the stores, never serves); the reservation then skips the live-lease refusal. Deleting HEAD waits out the lease as above. Past stage 1, also while the end of creation is unrecorded (the volume may be serving), the live-lease refusal stays | `core/host/master/volume_delete_authority.go` `Reserve`; `core/host/master/store_attestation.go` `markDeleteWithoutAck`, `awaited`; `core/authority/workspace_delete_reservation.go` `ReserveNeverCreatedWorkspaceDeletion` | `INV-WS-DELETE-WITHOUT-ACK-001` |
 | DeleteReserved, removed from the desired spec | Retired metadata (reservation permanent) | no live lease, then a fresh bounded HEAD read proves deleted or absent; unread/live/deleting keeps the records. Remove authority durably, then placement and bindings, then the volume record; a crash retries the remaining removals. One host-owned paced worker retries after lease barriers and read failures, also without the product loop; serving and product ticks perform none of this scan's remote reads. A pass with pending eligible records reports start/end, eligible records, reads, timeouts, retirements and skip reasons; an idle pass logs nothing. One inventory snapshot per pass, a fair cursor and a freshness-window delay W between passes bound the next eligible visit by two passes plus W (at most 2 E x 5 s + W of remote reads and timers for E pending records, plus local processing). The store and its resweep inputs are untouched | `core/host/master/spec_retirement.go` `reconcileDeletedSpecVolumes`, `startRetirementWorker`; `core/authority/workspace_retirement.go` `RetireDeletedWorkspace` | `INV-SPEC-DELETE-RETIRE-001`, `INV-SPEC-DELETE-RETRY-001` |
 
+**Product loop tick, per tick** (`core/host/master/product_loop.go` `RunLifecycleProductTick`).
+
+A tick reuses the placement pass of the last full tick that changed and asked
+nothing (the reuse point), or runs it in full. The full pass decides; a reused
+tick skips only work that pass would repeat. Each count of the key moves under
+the lock its data is written under, or after that write.
+
+```mermaid
+flowchart LR
+  Tick[Tick] --> Key{Reuse point valid, counts equal, inside the bound, no deadline or prune due?}
+  Key -->|no| Full[Full pass: reconcile, ready placements, verify]
+  Key -->|yes| Reuse[Reuse the cached ready placements and verification]
+  Full --> Gate[Gate, run unlocked]
+  Reuse --> Gate
+  Gate --> Changed{Ready placements changed?}
+  Changed -->|yes| Drop[End the tick and drop the reuse point]
+  Changed -->|no| Quiet{Reused, gate did not act, counts unchanged?}
+  Quiet -->|yes| End[End the tick]
+  Quiet -->|no| Rest[Verify again and ask: RF1 binds and restarted-holder refreshes]
+  Rest --> Record{Full pass, counts unchanged, gate did not act, nothing asked, no failed reconcile write?}
+  Record -->|yes| Point[Record the reuse point]
+  Record -->|no| End
+```
+
+| From | To | Event and guard | Enforced in | Protects |
+|---|---|---|---|---|
+| Tick start | Reused pass | the reuse point is valid; every count equals its key; less than a quarter freshness window since the last full pass; no observation deadline or format-read prune is due | `core/host/master/product_loop_skip.go` `productLoopSkipNow`, `productLoopInputsNow`, `productLoopFullEvery` | `INV-MASTER-LOOP-SKIP-001`, `INV-MASTER-LOOP-SKIP-BOUND-001` |
+| Tick start | Full pass | any guard of the reused pass fails, or a count cannot be read | `core/host/master/product_loop_skip.go` `productLoopSkipNow` | `INV-MASTER-LOOP-SKIP-001`, `INV-MASTER-LOOP-SKIP-BOUND-001` |
+| Reused or full pass, after the gate | Ended (reuse point dropped) | the ready placements differ from the ones the tick captured | `core/host/master/product_loop.go` `RunLifecycleProductTick` | `INV-MASTER-LOOP-SKIP-GATE-002` |
+| Reused pass, after the gate | Ended | the gate did not act and every count is as at tick start | `core/host/master/product_loop.go` `RunLifecycleProductTick` | `INV-MASTER-LOOP-SKIP-GATE-001` |
+| Reused pass, after the gate | Verify and ask | the gate acted (the reuse point is dropped), or a count moved while it ran: the rest runs as in a full pass, including the refresh ask of a restarted holder | `core/host/master/product_loop.go` `RunLifecycleProductTick`, `restartedHolderRefresh` | `INV-MASTER-LOOP-SKIP-GATE-001` |
+| Full pass, after the gate | Verify and ask | always | `core/host/master/product_loop.go` `RunLifecycleProductTick` | `INV-MASTER-LOOP-SKIP-001` |
+| Verify and ask (full pass) | Reuse point recorded | every count readable and unchanged since tick start; the gate did not act; nothing asked; no reconcile write failed; the earliest format-read prune is recorded | `core/host/master/product_loop.go` `RunLifecycleProductTick`; `core/host/master/product_loop_skip.go` `reconcileWriteFailed`, `productLoopPruneAt` | `INV-MASTER-LOOP-SKIP-001` |
+
 **Controller ask, per volume (between the promotion gate and the publisher).**
 
 The topology controller turns a supported snapshot into at most one ask per volume. The publisher drains the controller's queue one ask at a time (its `Run` loop, between two calls of `next`). A fenced replace decided by the supported gate is submitted with the replaced primary's slot unacceptable, whatever the gate's reason, so the controller's own acceptability predicate never keeps that primary. An ask is pending while it is queued or held by the publisher; an identical ask is deduplicated only while it is pending.
