@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -96,5 +97,92 @@ func TestPlainRenameAsksForNoCheck(t *testing.T) {
 	}
 	if fake.lastRename.GetFailIfTargetExists() {
 		t.Fatal("a plain rename asked for fail_if_target_exists")
+	}
+}
+
+// A capability list read from an older filer is read again after a while: an
+// upgraded filer's check becomes usable without a remount, and until then the
+// rename is refused.
+func TestNoReplaceRenameAfterFilerUpgradeIsChecked(t *testing.T) {
+	prev := capabilityRecheck
+	capabilityRecheck = time.Millisecond
+	t.Cleanup(func() { capabilityRecheck = prev })
+	wfs, fake, dir := newNoReplaceRename(t)
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.EINVAL {
+		t.Fatalf("RENAME_NOREPLACE to a filer without the check = %v, want EINVAL", got)
+	}
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
+	time.Sleep(5 * time.Millisecond)
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.OK {
+		t.Fatalf("RENAME_NOREPLACE after the filer was upgraded = %v, want OK", got)
+	}
+}
+
+// An unchecked RENAME_NOREPLACE ran, so the mount's bookkeeping of a completed
+// rename runs too before the EIO: a directory moved across parents changes
+// both parents' subdirectory counts.
+func TestUncheckedNoReplaceRenameKeepsParentCounts(t *testing.T) {
+	wfs, fake, src, dst := newRenameRaceWFS(t)
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
+	fake.uncheckedReply = true
+	fake.mu.Lock()
+	fake.entries["/checkpoints/sub"] = &filer_pb.Entry{Name: "sub", IsDirectory: true,
+		Attributes: &filer_pb.FuseAttributes{FileMode: uint32(0o755 | 1<<31), Uid: 123, Gid: 456, Mtime: 1, Crtime: 1, Inode: 33}}
+	fake.mu.Unlock()
+	wfs.inodeToPath.Lookup("/checkpoints/sub", time.Now().Unix(), true, false, 33, true)
+	wfs.inodeToPath.SetSubdirCount("/checkpoints", 1)
+	wfs.inodeToPath.SetSubdirCount("/final", 0)
+	got := wfs.Rename(make(chan struct{}), &fuse.RenameIn{
+		InHeader: fuse.InHeader{NodeId: src, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}},
+		Newdir:   dst,
+		Flags:    RenameNoReplace,
+	}, "sub", "sub")
+	if got != fuse.EIO {
+		t.Fatalf("RENAME_NOREPLACE with an unchecked reply = %v, want EIO", got)
+	}
+	if a, b := wfs.inodeToPath.GetSubdirCount("/checkpoints"), wfs.inodeToPath.GetSubdirCount("/final"); a != 0 || b != 1 {
+		t.Fatalf("subdirectory counts /checkpoints=%d /final=%d, want 0 and 1: the directory moved", a, b)
+	}
+}
+
+// With the writeback cache, a change made through a handle is published by
+// the deferred flush after close. A RENAME_NOREPLACE the filer refused
+// before the change moved nothing, so that flush still publishes the change
+// under the name: read back through the filer.
+func TestRefusedNoReplaceRenameKeepsWritebackFlush(t *testing.T) {
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+	wfs.option.WritebackCache = true
+	inode := wfs.inodeToPath.Lookup("/checkpoints/a", time.Now().Unix(), false, false, 11, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, fake.stored("/checkpoints/a"), 0, 0, false)
+	fh.RememberPath("/checkpoints/a")
+	fh.writebackContentError = new(atomic.Bool)
+	if got := renameWithFlags(wfs, dir, "a", "b", RenameNoReplace); got != fuse.Status(syscall.EEXIST) {
+		t.Fatalf("RENAME_NOREPLACE onto b = %v, want EEXIST", got)
+	}
+	// Changed after the refusal: the rename's own flush did not carry it.
+	fh.UpdateEntry(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 })
+	fh.dirtyMetadata = true
+	wfs.completeAsyncFlush(fh)
+	if a := fake.stored("/checkpoints/a"); a.GetAttributes().GetFileMode() != 0o600 {
+		t.Fatalf("a at the filer after the deferred flush = %v, want mode 0600: the flush after the refused rename published nothing", a.GetAttributes())
+	}
+	if b := fake.stored("/checkpoints/b"); b.GetAttributes().GetInode() != 22 {
+		t.Fatalf("b = %v, want it as it was", b)
+	}
+}
+
+// Only a refusal the filer confirms puts the mark back: a reply without the
+// checked field says the rename may have run, so the handle stays marked.
+func TestUncheckedNoReplaceRenameKeepsSourceMark(t *testing.T) {
+	wfs, fake, dir := newNoReplaceRename(t, filer_pb.CapabilityRenameNoReplace)
+	fake.uncheckedReply = true
+	inode := wfs.inodeToPath.Lookup("/checkpoints/a", time.Now().Unix(), false, false, 11, true)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, fake.stored("/checkpoints/a"), 0, 0, false)
+	fh.RememberPath("/checkpoints/a")
+	if got := renameWithFlags(wfs, dir, "a", "c", RenameNoReplace); got != fuse.EIO {
+		t.Fatalf("RENAME_NOREPLACE with an unchecked reply = %v, want EIO", got)
+	}
+	if !fh.isRenamed {
+		t.Fatal("the source handle lost its mark after a rename that ran")
 	}
 }
