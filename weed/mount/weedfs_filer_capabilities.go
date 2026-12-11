@@ -5,32 +5,32 @@ import (
 	"slices"
 	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
-// capabilityRecheck is how long a capability list that lacks a capability is
-// trusted before it is read again.
-var capabilityRecheck = time.Minute
+// filerCapsRecheck is how long a capability list that lacks the asked-for
+// name is trusted: a filer upgraded under a running mount, or a failover to a
+// newer one, is picked up after it.
+const filerCapsRecheck = time.Minute
 
-// filerCapabilities is a capability list and when it was read.
 type filerCapabilities struct {
 	names  []string
 	readAt time.Time
 }
 
 // filerHasCapability says whether the filer advertises name in
-// GetFilerConfigurationResponse.capabilities. The list is read on the first
-// call that needs it and kept; a list that lacks name is read again once it
-// is older than capabilityRecheck, so an upgraded filer is used without a
-// remount. A failed read is not kept, and answers false (the caller takes its
-// path for an older filer), so the next call reads again. A filer swapped or
-// downgraded after the read is caught by the *_checked field its replies
-// must carry.
-func (wfs *WFS) filerHasCapability(ctx context.Context, name string) bool {
-	caps := wfs.filerCaps.Load()
-	if caps != nil && (slices.Contains(caps.names, name) || time.Since(caps.readAt) < capabilityRecheck) {
-		return slices.Contains(caps.names, name)
+// GetFilerConfigurationResponse.capabilities. A list that has name is kept for
+// the mount's life: a filer swapped or downgraded after the read is caught by
+// the *_checked field its replies must carry. One without it is read again
+// after filerCapsRecheck. A failed read is not kept and is returned.
+func (wfs *WFS) filerHasCapability(ctx context.Context, name string) (bool, error) {
+	if caps := wfs.filerCaps.Load(); caps != nil {
+		if slices.Contains(caps.names, name) {
+			return true, nil
+		}
+		if time.Since(caps.readAt) < filerCapsRecheck {
+			return false, nil
+		}
 	}
 	var got []string
 	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
@@ -42,9 +42,8 @@ func (wfs *WFS) filerHasCapability(ctx context.Context, name string) bool {
 		return nil
 	})
 	if err != nil {
-		glog.V(0).Infof("read the filer's capabilities: %v", err)
-		return false
+		return false, err
 	}
 	wfs.filerCaps.Store(&filerCapabilities{names: got, readAt: time.Now()})
-	return slices.Contains(got, name)
+	return slices.Contains(got, name), nil
 }
