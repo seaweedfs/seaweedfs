@@ -660,6 +660,7 @@ func TestRenameObjectHandlerPublishesRemovedAndCreated(t *testing.T) {
 	r := objectRequest(http.MethodPut, "in/to", "renameObject", "")
 	r.Header.Set(s3_constants.AmzRenameSource, "in/from")
 	w := httptest.NewRecorder()
+	before := time.Now().UnixNano()
 	s3a.RenameObjectHandler(w, r)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
@@ -673,4 +674,6 @@ func TestRenameObjectHandlerPublishesRemovedAndCreated(t *testing.T) {
 	require.Equal(t, int64(len("moved")), *created.Size)
 	sum := md5.Sum([]byte("moved"))
 	require.Equal(t, hex.EncodeToString(sum[:]), created.ETag)
+	require.GreaterOrEqual(t, created.Sequencer, before)
+	require.Equal(t, created.Sequencer, records["removed"].Sequencer, "both events take the stamp read under the rename's locks")
 }
