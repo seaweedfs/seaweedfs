@@ -41,14 +41,14 @@ func (c *gatedChunk) SaveContent(saveFn SaveToStorageFunc) {
 // Sealing the same index twice must not free the first chunk: freeing it
 // returns a live buffer to the slot pool and the in-flight upload then ships
 // whatever the next NewMemChunk writes there.
-func TestMoveToSealed_ReplaceKeepsUploadReference(t *testing.T) {
+func TestMoveToSealed_ResealKeepsUploadReference(t *testing.T) {
 	up := NewUploadPipeline(util.NewLimitedConcurrentExecutor(2), 2*1024*1024, nil, 16, "", nil)
 
 	first, second := newGatedChunk(), newGatedChunk()
 
 	up.chunksLock.Lock()
 	up.moveToSealed(first, 0)
-	up.moveToSealed(second, 0) // takes over index 0 while first is uploading
+	up.moveToSealed(second, 0) // joins index 0 while first is uploading
 	up.chunksLock.Unlock()
 
 	// both seals are done, so any premature free has already happened
@@ -67,8 +67,8 @@ func TestMoveToSealed_ReplaceKeepsUploadReference(t *testing.T) {
 	up.chunksLock.Lock()
 	indexed := up.sealedChunks[0]
 	up.chunksLock.Unlock()
-	if indexed == nil || indexed.chunk != second {
-		t.Errorf("index 0 should still hold the second chunk, got %v", indexed)
+	if len(indexed) != 1 || indexed[0].chunk != second {
+		t.Errorf("index 0 should hold only the second chunk, got %v", indexed)
 	}
 
 	close(second.gate)
