@@ -80,7 +80,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 			}
 		}
 		var err error
-		sseReader, err = mount.NewSSES3Reader(context.Background(), bucketPath, filerAddresses, grpcDialOption, mountFilerTokenSource(option))
+		sseReader, err = mount.NewSSES3Reader(context.Background(), bucketPath, *option.sseS3ReadEndpoint)
 		if err != nil {
 			glog.Errorf("configure SSE-S3 reads: %v", err)
 			return false
