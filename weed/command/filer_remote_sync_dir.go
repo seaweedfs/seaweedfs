@@ -1414,8 +1414,10 @@ func renameInSource(
 func readMountMappings(filerClient filer_pb.FilerClient) (mappings *remote_pb.RemoteStorageMapping, err error) {
 	var content []byte
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		ctx, cancel := lookupContext()
+		defer cancel()
 		var readErr error
-		content, readErr = filer.ReadInsideFiler(context.Background(), client, filer.DirectoryEtcRemote, filer.REMOTE_STORAGE_MOUNT_FILE)
+		content, readErr = filer.ReadInsideFiler(ctx, client, filer.DirectoryEtcRemote, filer.REMOTE_STORAGE_MOUNT_FILE)
 		return readErr
 	})
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
