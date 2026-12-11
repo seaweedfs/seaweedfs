@@ -296,6 +296,12 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	return true, nil
 }
 
+// appendReadbackWait bounds the read of the stored entry after an append: the
+// record may be placed, so the read gets its own time, not what the flush's
+// budget has left, and a read that does not answer in it leaves the outcome
+// unknown.
+var appendReadbackWait = 10 * time.Second
+
 // pendingXattr marks, in FileHandle.pendingAttrs, an extended attribute
 // changed while the handle was dirty.
 const pendingXattr uint32 = 1 << 31

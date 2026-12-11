@@ -36,9 +36,13 @@ type appendFiler struct {
 	creates         atomic.Int32
 	dropAppendReply bool
 	failLookups     atomic.Bool // lookups fail as a lost connection
+	hangLookups     atomic.Bool // lookups answer only when their caller gives up
 	capabilities    []string
 	uncheckedReply  bool
 	lastAppend      *filer_pb.AppendToEntryRequest
+	// replaceAfterAppend replaces the file with another, of another inode,
+	// right after the next append is placed: a delete and create by a peer.
+	replaceAfterAppend *filer_pb.Entry
 }
 
 func (s *appendFiler) entry() *filer_pb.Entry {
@@ -57,6 +61,10 @@ func (s *appendFiler) GetFilerConfiguration(ctx context.Context, req *filer_pb.G
 func (s *appendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	if s.failLookups.Load() {
 		return nil, status.Error(codes.Unavailable, "connection reset")
+	}
+	if s.hangLookups.Load() {
+		<-ctx.Done()
+		return nil, status.FromContextError(ctx.Err()).Err()
 	}
 	entry := s.entry()
 	if entry == nil {
@@ -98,6 +106,9 @@ func (s *appendFiler) AppendToEntry(ctx context.Context, req *filer_pb.AppendToE
 	appendChunks(s.stored, req.Chunks...)
 	if len(req.Chunks) > 0 {
 		s.stored.Attributes.Mtime = time.Now().Unix() // as the filer does
+	}
+	if s.replaceAfterAppend != nil {
+		s.stored, s.replaceAfterAppend = s.replaceAfterAppend, nil
 	}
 	s.mu.Unlock()
 	if s.dropAppendReply {
