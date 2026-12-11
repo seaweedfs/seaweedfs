@@ -790,6 +790,36 @@ func TestAppendDoesNotAdoptReplacementFile(t *testing.T) {
 	}
 }
 
+// The handle saw the peer's record (its kernel wrote over it) and another file
+// took the name after the append: the handle reads its record after the
+// peer's, where the filer placed it, not at the offset its kernel wrote it at.
+func TestAppendToReplacedFileIsReadWhereFilerPlacedIt(t *testing.T) {
+	wfs, fh, fake := newMovedBaseAppend(t)
+	fake.replaceAfterAppend = true
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK: the record was placed", got)
+	}
+	held := fh.GetEntry().GetEntry()
+	want := []int64{0, int64(len(firstRecord)), int64(len(firstRecord) + len(peerRecord))}
+	if len(held.GetChunks()) != len(want) {
+		t.Fatalf("handle holds %v, want three records", held.GetChunks())
+	}
+	for i, c := range held.GetChunks() {
+		if c.Offset != want[i] {
+			t.Fatalf("handle chunk %d at %d, want %d: %v", i, c.Offset, want[i], held.GetChunks())
+		}
+	}
+	if held.Chunks[1].GetFileIdString() != peerChunkFid {
+		t.Fatalf("the peer's record moved: %v", held.GetChunks())
+	}
+	if size, end := held.GetAttributes().GetFileSize(), uint64(len(firstRecord)+len(peerRecord)+len(ownRecord)); size != end {
+		t.Fatalf("handle size = %d, want %d", size, end)
+	}
+	if !sameChunkIds(fh.baseEntry.Load(), held) {
+		t.Fatalf("base %v, want the entry the handle reads", fh.baseEntry.Load().GetChunks())
+	}
+}
+
 // A peer makes the file's first hard link between the append and its read
 // back. The handle takes the link with the stored entry: its next flush, the
 // ordinary one for a linked file, keeps the name on the shared file.

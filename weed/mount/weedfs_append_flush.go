@@ -283,10 +283,20 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	if lookupErr != nil {
 		if err == nil && pending == 0 && errors.Is(lookupErr, errAppendedFileReplaced) {
 			// The record is placed, in the file the handle opened, which
-			// another file has replaced at the name since. The handle keeps
-			// reading its record where it wrote it and takes that as its
-			// base: its next append still names the old inode and is refused.
-			fh.setAuthoritativeBase(entry)
+			// another file has replaced at the name since. The handle reads
+			// it at its base's end, where the filer put it unless a peer's
+			// append the handle has not seen came first (the reply carries no
+			// offset; that append's event brings the stored entry), and takes
+			// that as its base: its next append still names the old inode and
+			// is refused.
+			placed := proto.Clone(entry).(*filer_pb.Entry)
+			placed.Chunks = proto.Clone(base).(*filer_pb.Entry).Chunks
+			appendAt(placed, int64(base.GetAttributes().GetFileSize()), tail)
+			fh.UpdateEntry(func(e *filer_pb.Entry) {
+				e.Chunks, e.Attributes.FileSize = placed.Chunks, placed.Attributes.FileSize
+				fh.chunkViewStale.Store(fh.entryChunkGroup.SetChunks(e.Chunks) != nil)
+			})
+			fh.setAuthoritativeBase(placed)
 			return true, nil
 		}
 		// The handle's chunks past its base are not known to be the file's:
@@ -400,6 +410,18 @@ func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.Full
 		return true, &appendOutcomeError{err: errors.New("bytes written after an append of unknown outcome are given up")}
 	}
 	return pending == 0, nil
+}
+
+// appendAt places tail's chunks end to end from offset in entry, as the
+// filer's AppendToEntry does.
+func appendAt(entry *filer_pb.Entry, offset int64, tail []*filer_pb.FileChunk) {
+	for _, c := range tail {
+		c = proto.Clone(c).(*filer_pb.FileChunk)
+		c.Offset = offset
+		offset += int64(c.Size)
+		entry.Chunks = append(entry.Chunks, c)
+	}
+	entry.Attributes.FileSize = uint64(offset)
 }
 
 var errAppendedFileReplaced = errors.New("another file has the name appended to")
