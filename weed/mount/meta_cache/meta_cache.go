@@ -1714,10 +1714,18 @@ func metadataDeleteFragment(resp *filer_pb.SubscribeMetadataResponse) *filer_pb.
 	if resp.GetEventNotification() == nil || resp.EventNotification.OldEntry == nil {
 		return nil
 	}
+	oldEntry := proto.Clone(resp.EventNotification.OldEntry).(*filer_pb.Entry)
+	// A rename's own answer names only the entry that left; the moved one
+	// keeps its attributes, so it says which file the half removes, as it
+	// does for the whole event (see collectEntryInvalidations).
+	if moved := resp.EventNotification.NewEntry; oldEntry.Attributes == nil && moved.GetAttributes() != nil {
+		oldEntry.Attributes = proto.Clone(moved.Attributes).(*filer_pb.FuseAttributes)
+		oldEntry.HardLinkId = moved.HardLinkId
+	}
 	return &filer_pb.SubscribeMetadataResponse{
 		Directory: resp.Directory,
 		EventNotification: &filer_pb.EventNotification{
-			OldEntry:   proto.Clone(resp.EventNotification.OldEntry).(*filer_pb.Entry),
+			OldEntry:   oldEntry,
 			Signatures: resp.EventNotification.Signatures,
 		},
 		TsNs: resp.TsNs,
