@@ -46,6 +46,7 @@ func TestAggregatedSubscriberNotHeldByPeerThatDiedUnnoticed(t *testing.T) {
 	masterPort, filer1Port, filer2Port := ports[0], ports[1], ports[2]
 	master := pb.ServerAddress(fmt.Sprintf("127.0.0.1:%d", masterPort))
 	filer1Address := fmt.Sprintf("127.0.0.1:%d", filer1Port)
+	filer1Log := filepath.Join(testDir, "filer1.log")
 
 	masterArgs := []string{"master",
 		"-ip=127.0.0.1",
@@ -107,6 +108,10 @@ func TestAggregatedSubscriberNotHeldByPeerThatDiedUnnoticed(t *testing.T) {
 		createPeerEntry(t, filer1Address, name)
 		if waitArrival(name, 10*time.Second) {
 			t.Logf("%s delivered promptly %v after the peer died", name, time.Since(diedAt).Round(time.Second))
+			// the new master does not list filer2, so filer1 stops following
+			// it instead of retrying its address forever
+			require.NoError(t, waitForLog(filer1Log, "stop subscribing peer "+filer2Address, 2*time.Minute),
+				"filer1 still follows filer2, which the master no longer lists")
 			return
 		}
 		if time.Since(diedAt) > 6*time.Minute {
