@@ -43,4 +43,16 @@ func TestCountReplicaIssues(t *testing.T) {
 	if under != 1 || misplaced != 1 {
 		t.Fatalf("got %d under-replicated and %d misplaced, want 1 and 1", under, misplaced)
 	}
+
+	// volume 2 also has EC shards in its collection: its replicas belong to
+	// the encoder, so it is no longer counted. Shards of the same id in
+	// another collection belong to another volume.
+	dc1.EcShardInfos = []*master_pb.VolumeEcShardInformationMessage{{Id: 2, Collection: "other", EcIndexBits: 0x3fff}}
+	if under, _ = countReplicaIssues(topo); under != 1 {
+		t.Fatalf("EC shards in another collection: got %d under-replicated, want 1", under)
+	}
+	dc1.EcShardInfos[0].Collection = ""
+	if under, _ = countReplicaIssues(topo); under != 0 {
+		t.Fatalf("EC shards in its collection: got %d under-replicated, want 0", under)
+	}
 }

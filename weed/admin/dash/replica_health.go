@@ -9,10 +9,11 @@ import (
 
 // countReplicaIssues counts the volumes volume.fix.replication would repair:
 // under-replicated ones, missing a copy or not spread as their placement
-// asks, and misplaced ones.
+// asks, and misplaced ones. Like it, it leaves out a volume with EC shards.
 func countReplicaIssues(topologyInfo *master_pb.TopologyInfo) (underReplicated, misplaced int) {
 	replicas := make(map[uint32][]balancer.Replica)
 	placements := make(map[uint32]uint32)
+	collections := make(map[uint32]string)
 	for _, dc := range topologyInfo.GetDataCenterInfos() {
 		for _, rack := range dc.RackInfos {
 			for _, dn := range rack.DataNodeInfos {
@@ -26,6 +27,7 @@ func countReplicaIssues(topologyInfo *master_pb.TopologyInfo) (underReplicated, 
 					for _, v := range disk.VolumeInfos {
 						if _, found := placements[v.Id]; !found {
 							placements[v.Id] = v.ReplicaPlacement
+							collections[v.Id] = v.Collection
 						}
 						replicas[v.Id] = append(replicas[v.Id], balancer.Replica{Location: loc})
 					}
@@ -33,7 +35,11 @@ func countReplicaIssues(topologyInfo *master_pb.TopologyInfo) (underReplicated, 
 			}
 		}
 	}
+	erasureCoded := balancer.ErasureCodedVolumes(topologyInfo)
 	for vid, rs := range replicas {
+		if erasureCoded[balancer.VolumeKey{Collection: collections[vid], Id: vid}] {
+			continue
+		}
 		rp, _ := super_block.NewReplicaPlacementFromByte(byte(placements[vid]))
 		locs := make([]balancer.Location, len(rs))
 		for i, r := range rs {

@@ -118,6 +118,7 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 		// find all volumes that needs replication
 		// collect all data nodes
 		volumeReplicas, allLocations := collectVolumeReplicaLocations(topologyInfo)
+		erasureCoded := balancer.ErasureCodedVolumes(topologyInfo)
 
 		if *verbose {
 			fmt.Fprintf(writer, "collected topology: %d locations, %d volumes to check\n", len(allLocations), len(volumeReplicas))
@@ -134,6 +135,12 @@ func (c *commandVolumeFixReplication) Do(args []string, commandEnv *CommandEnv, 
 
 			// Filter here so the termination counter matches what gets fixed; else -apply loops forever.
 			if !c.collectionMatcher.Matches(replica.info.Collection) {
+				continue
+			}
+			if erasureCoded[balancer.VolumeKey{Collection: replica.info.Collection, Id: vid}] {
+				if *verbose {
+					fmt.Fprintf(writer, "volume %d has EC shards; its replicas are left to the EC encoder\n", vid)
+				}
 				continue
 			}
 
