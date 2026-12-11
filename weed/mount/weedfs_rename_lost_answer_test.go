@@ -540,6 +540,31 @@ func TestRenameReplayLeavesANameLookedUpDuringTheRename(t *testing.T) {
 	}
 }
 
+// A forgotten source the table numbered apart from its stored inode keeps its
+// retained path: the replay cannot tell it from an earlier file at the old
+// name, whose handles must not reach the moved one.
+func TestRenameReplayLeavesAForgottenPathNumberedApart(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, lostRenameFile("saved", lostRenameInode), lostRenameFile("tmp", lostRenameInode))
+	local, ok := wfs.inodeToPath.GetInode("/tmp")
+	if !ok || local == lostRenameInode {
+		t.Fatalf("/tmp maps %d (%v): the test needs a number apart from the stored %d", local, ok, lostRenameInode)
+	}
+	wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
+	wfs.inodeToPath.Forget(local, 1, nil, nil)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if path, ok := wfs.inodeToPath.GetForgottenPath(local); !ok || path != "/tmp" {
+		t.Fatalf("forgotten path = %q (%v), want /tmp", path, ok)
+	}
+}
+
 // renameOutcome asks again by itself and within its bound: a filer that
 // refuses connections must not add RetryOnError's sleeps of a second and
 // more to a rename that is already late.
