@@ -92,8 +92,9 @@ func (k *kafkaDestination) Send(ctx context.Context, records []*schema_pb.Record
 	}
 	done := make(chan error, 1)
 	go func() {
-		defer k.endTurn()
-		done <- k.produce(producer, messages)
+		err := k.produce(producer, messages)
+		k.endTurn()
+		done <- err
 	}()
 	select {
 	case err := <-done:
