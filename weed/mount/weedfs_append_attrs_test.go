@@ -3,6 +3,7 @@ package mount
 import (
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/protobuf/proto"
@@ -36,6 +37,24 @@ func TestAppendWithChmodKeepsRecordAndMode(t *testing.T) {
 	wantNoOrdinaryRecord(t, fake)
 	if mode := fake.entry().GetAttributes().GetFileMode() & 0777; mode != 0600 {
 		t.Fatalf("stored mode = %o, want 600", mode)
+	}
+}
+
+// The filer's append does not move a ctime ahead of its clock back, and
+// neither does the replay of a chmod made on a mount whose clock is ahead.
+func TestAppendWithChmodKeepsLaterCtime(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	fchmodAppendHandle(t, wfs, fh, 0600)
+	ahead := time.Now().Add(time.Hour)
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Attributes.Ctime, e.Attributes.CtimeNs = ahead.Unix(), int32(ahead.Nanosecond())
+	})
+	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
+		t.Fatalf("close = %v, want OK", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+	if a := fake.entry().GetAttributes(); a.GetCtime() != ahead.Unix() || a.GetCtimeNs() != int32(ahead.Nanosecond()) {
+		t.Fatalf("stored ctime = %d.%09d, want the chmod's %d.%09d", a.GetCtime(), a.GetCtimeNs(), ahead.Unix(), ahead.Nanosecond())
 	}
 }
 

@@ -345,6 +345,11 @@ func reapplyPendingAttrs(fh *FileHandle, base, wanted *filer_pb.Entry, pending u
 		if pending&fuse.FATTR_MTIME != 0 {
 			e.Attributes.Mtime, e.Attributes.MtimeNs = w.GetMtime(), w.GetMtimeNs()
 		}
+		// The change's ctime is not moved back, as the filer's append keeps
+		// one ahead of its clock.
+		if fuseTime(w.GetCtime(), w.GetCtimeNs()).After(fuseTime(e.Attributes.Ctime, e.Attributes.CtimeNs)) {
+			e.Attributes.Ctime, e.Attributes.CtimeNs = w.GetCtime(), w.GetCtimeNs()
+		}
 		if pending&pendingXattr != 0 {
 			for k, v := range wanted.GetExtended() {
 				if old, found := base.GetExtended()[k]; !found || !bytes.Equal(old, v) {
