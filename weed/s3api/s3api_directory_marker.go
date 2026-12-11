@@ -1,7 +1,9 @@
 package s3api
 
 import (
+	"bytes"
 	"errors"
+	"maps"
 	"net/http"
 	"strings"
 
@@ -259,16 +261,36 @@ func (s3a *S3ApiServer) directoryMarkerCondition(r *http.Request, bucket, object
 
 // directoryMarkerWriteError maps a failed marker create to its S3 error. A failed
 // condition means the entry came to hold an object or, with object lock, a lock.
-// Running the check again tells which; a lock it cannot see is the owner's.
-func (s3a *S3ApiServer) directoryMarkerWriteError(r *http.Request, err error, bucket, object, dir, name string, objectLockEnabled bool) s3err.ErrorCode {
+// The lock may be the marker's own: a create whose reply was lost is sent again,
+// and the replay meets the marker an attempt in sent stored. Otherwise running
+// the check again tells which; a lock it cannot see is the owner's.
+func (s3a *S3ApiServer) directoryMarkerWriteError(r *http.Request, err error, bucket, object, dir, name string, objectLockEnabled bool, sent []*filer_pb.Entry) s3err.ErrorCode {
 	if !errors.Is(err, filer_pb.ErrPreconditionFailed) {
 		return filerErrorToS3Error(err)
 	}
 	if !objectLockEnabled {
 		return s3err.ErrExistingObjectIsFile
 	}
+	if stored, readErr := s3a.getObjectScopedEntryRoutedByKey(bucket, strings.TrimSuffix(object, "/"), dir, name); readErr == nil && isSentDirectoryMarker(stored, sent) {
+		return s3err.ErrNone
+	}
 	if code := s3a.checkDirectoryMarkerWrite(r, bucket, object, dir, name, objectLockEnabled); code != s3err.ErrNone {
 		return code
 	}
 	return s3err.ErrAccessDenied
+}
+
+// isSentDirectoryMarker reports whether stored is the marker one of the creates
+// in sent wrote, with the same body and metadata.
+func isSentDirectoryMarker(stored *filer_pb.Entry, sent []*filer_pb.Entry) bool {
+	if !isDirectoryMarkerEntry(stored) {
+		return false
+	}
+	for _, entry := range sent {
+		if bytes.Equal(stored.Content, entry.Content) && stored.GetAttributes().GetMime() == entry.GetAttributes().GetMime() &&
+			maps.EqualFunc(stored.Extended, entry.Extended, bytes.Equal) {
+			return true
+		}
+	}
+	return false
 }

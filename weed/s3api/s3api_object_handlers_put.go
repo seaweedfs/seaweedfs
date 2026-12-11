@@ -306,6 +306,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		markerCode := s3a.withObjectWriteLock(bucket, object, func() s3err.ErrorCode {
 			return s3a.checkDirectoryMarkerWrite(r, bucket, object, fullDirPath, entryName, objectLockEnabled)
 		}, func() s3err.ErrorCode {
+			var sent []*filer_pb.Entry
 			if err := s3a.mkdirIf(
 				fullDirPath, entryName, s3a.directoryMarkerCondition(r, bucket, object, objectLockEnabled),
 				func(entry *filer_pb.Entry) {
@@ -339,8 +340,9 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 					if lockErr := s3a.extractObjectLockMetadataFromRequest(r, entry); lockErr != nil {
 						glog.Errorf("PutObjectHandler: failed to extract object lock metadata for %s/%s: %v", bucket, object, lockErr)
 					}
+					sent = append(sent, entry)
 				}); err != nil {
-				return s3a.directoryMarkerWriteError(r, err, bucket, object, fullDirPath, entryName, objectLockEnabled)
+				return s3a.directoryMarkerWriteError(r, err, bucket, object, fullDirPath, entryName, objectLockEnabled, sent)
 			}
 			return s3err.ErrNone
 		})

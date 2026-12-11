@@ -14,7 +14,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -259,6 +262,64 @@ func TestPutDirectoryKeyWithObjectLock(t *testing.T) {
 				want = tt.atSecondLookup
 			}
 			require.Equal(t, want.String(), stored.String(), "the locked marker or the object was replaced")
+		})
+	}
+}
+
+// A marker create whose reply is lost is sent again to the next filer, and the
+// replay's lock guards meet the lock the first attempt stored with the marker.
+// That marker is the request's own, so the PUT succeeds; a lock someone else set
+// still refuses it (TestPutDirectoryKeyWithObjectLock).
+func TestPutDirectoryKeyReplayKeepsItsOwnLock(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		hold      bool
+		retention *DefaultRetention
+	}{
+		{name: "legal hold", hold: true},
+		{name: "default retention", retention: &DefaultRetention{Mode: s3_constants.RetentionModeGovernance, Days: 1, DaysSet: true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			util_http.InitGlobalHttpClient()
+			filer := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{},
+				createErr: status.Error(codes.Unavailable, "reply lost")}
+			s3a := newPutTestServer(t, startFakeFiler(t, filer), startFakeFiler(t, filer))
+			s3a.iam = &IdentityAccessManagement{}
+			lockConfig := &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}
+			if tt.retention != nil {
+				lockConfig.Rule = &ObjectLockRule{DefaultRetention: tt.retention}
+			}
+			s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", Versioning: s3_constants.VersioningEnabled, ObjectLockConfig: lockConfig})
+			filer.mu.Lock()
+			creates := 0
+			filer.beforeCreate = func() {
+				if creates++; creates == 2 {
+					filer.createErr = nil
+				}
+			}
+			filer.mu.Unlock()
+
+			req := httptest.NewRequest(http.MethodPut, "/b/p/", nil)
+			req.Header.Set("Content-Type", "application/x-directory")
+			if tt.hold {
+				req.Header.Set(s3_constants.AmzObjectLockLegalHold, s3_constants.LegalHoldOn)
+			}
+			req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "p/"})
+			rr := httptest.NewRecorder()
+			s3a.PutObjectHandler(rr, req)
+
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.Equal(t, 2, creates, "the create was not replayed")
+			require.Equal(t, 1, filer.stores)
+			stored := filer.entries["/buckets/b/p"]
+			require.NotNil(t, stored)
+			if tt.hold {
+				require.Equal(t, s3_constants.LegalHoldOn, string(stored.Extended[s3_constants.ExtLegalHoldKey]))
+			} else {
+				require.NotEmpty(t, stored.Extended[s3_constants.ExtRetentionUntilDateKey])
+			}
 		})
 	}
 }

@@ -261,6 +261,7 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 		markerCode := s3a.withObjectWriteLock(bucket, memberKey, func() s3err.ErrorCode {
 			return s3a.checkDirectoryMarkerWrite(r, bucket, memberKey, dirName, entryName, objectLockEnabled)
 		}, func() s3err.ErrorCode {
+			var sent []*filer_pb.Entry
 			mkErr := s3a.mkdirIf(dirName, entryName, s3a.directoryMarkerCondition(r, bucket, memberKey, objectLockEnabled), func(entry *filer_pb.Entry) {
 				entry.Attributes.Mime = s3_constants.FolderMimeType
 				if storageClass != "" {
@@ -274,8 +275,9 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 				if lockErr := s3a.extractObjectLockMetadataFromRequest(r, entry); lockErr != nil {
 					glog.Errorf("extractZipObject: object lock metadata for %s/%s: %v", bucket, memberKey, lockErr)
 				}
+				sent = append(sent, entry)
 			})
-			return s3a.directoryMarkerWriteError(r, mkErr, bucket, memberKey, dirName, entryName, objectLockEnabled)
+			return s3a.directoryMarkerWriteError(r, mkErr, bucket, memberKey, dirName, entryName, objectLockEnabled, sent)
 		})
 		if markerCode != s3err.ErrNone {
 			result.Errors = append(result.Errors, memberKey+": "+s3err.GetAPIError(markerCode).Code)
