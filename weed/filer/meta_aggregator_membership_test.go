@@ -168,3 +168,42 @@ func TestMembershipCheckOnlyForTheFollowedUnreachablePeer(t *testing.T) {
 		t.Fatal("a removed subscription must not be checked")
 	}
 }
+
+// A master add for a followed peer invalidates a lookup but keeps the peer's
+// outage clock: listPeerLogDir still leaves out a peer unreachable past the
+// bound once its removal mark has expired.
+func TestRelistedPeerKeepsItsOutageClock(t *testing.T) {
+	ma, _, peer, stopPeer := newMembershipTestAggregator(t)
+	t0 := time.Now().UnixNano()
+	ma.notePeerUnreachable(peer, stopPeer, t0)
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(peer), IsAdd: true}, time.Now())
+	if since, found := ma.peerUnreachableSinceNs[peer]; !found || since != t0 {
+		t.Fatalf("a master add reset the outage clock: since=%d found=%v want %d", since, found, t0)
+	}
+}
+
+// Removing the peer, or shutting down, ends a lookup still waiting for a
+// master instead of waiting out peerLookupTimeout.
+func TestMembershipLookupEndsWhenThePeerStops(t *testing.T) {
+	ma, _, peer, stopPeer := newMembershipTestAggregator(t)
+	started := make(chan struct{})
+	ma.peerMembershipLister = func(ctx context.Context) ([]*master_pb.ClusterNodeUpdate, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	t0 := time.Now().UnixNano()
+	ma.notePeerUnreachable(peer, stopPeer, t0)
+	done := make(chan struct{})
+	go func() {
+		ma.dropPeerIfUnlisted(peer, stopPeer, t0+int64(peerUnreachableRemovalAfter))
+		close(done)
+	}()
+	<-started
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(peer), IsAdd: false}, time.Now())
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the lookup kept waiting after the peer was removed")
+	}
+}

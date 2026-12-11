@@ -56,6 +56,10 @@ type MetaAggregator struct {
 	// started failing to connect; see notePeerUnreachable. Guarded by
 	// peerChansLock, so a removed peer's exiting loop cannot recreate it.
 	peerUnreachableSinceNs map[pb.ServerAddress]int64
+	// peerRelistedSeq counts master adds for peers already followed, so a
+	// membership lookup that raced one does not drop the peer. Guarded by
+	// peerChansLock.
+	peerRelistedSeq uint64
 	// peerSharesStore marks followed peers whose store signature matched this
 	// filer's when their subscription last connected. Guarded by peerChansLock.
 	peerSharesStore map[pb.ServerAddress]bool
@@ -140,9 +144,9 @@ func (ma *MetaAggregator) OnPeerUpdate(update *master_pb.ClusterNodeUpdate, star
 		// the peer is already followed, restarting would only lose the events
 		// in between
 		if _, found := ma.peerChans[address]; found {
-			// the master lists the peer: restart its outage clock, so a
-			// membership check that raced this add does not drop it
-			delete(ma.peerUnreachableSinceNs, address)
+			// the master lists the peer: a membership lookup that raced
+			// this add must not drop it
+			ma.peerRelistedSeq++
 			return
 		}
 		stopChan := make(chan struct{})
@@ -225,12 +229,22 @@ func (ma *MetaAggregator) dropPeerIfUnlisted(peer pb.ServerAddress, stopChan <-c
 	ma.peerChansLock.Lock()
 	since, failing := ma.peerUnreachableSinceNs[peer]
 	followed := ma.peerChans[peer] == stopChan
+	relistedSeq := ma.peerRelistedSeq
 	ma.peerChansLock.Unlock()
 	if !followed || !failing || nowNs-since < int64(peerUnreachableRemovalAfter) {
 		return false
 	}
 
+	// cancelled on stopChan too, so a removal or shutdown does not wait out
+	// a lookup that is waiting for a master
 	ctx, cancel := context.WithTimeout(context.Background(), peerLookupTimeout)
+	go func() {
+		select {
+		case <-stopChan:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	nodes, err := ma.peerMembershipLister(ctx)
 	cancel()
 	if err != nil {
@@ -255,7 +269,7 @@ func (ma *MetaAggregator) dropPeerIfUnlisted(peer pb.ServerAddress, stopChan <-c
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
 	// a master add or a successful connection since the check keeps the peer
-	if current, still := ma.peerUnreachableSinceNs[peer]; ma.peerChans[peer] != stopChan || !still || current != since {
+	if current, still := ma.peerUnreachableSinceNs[peer]; ma.peerChans[peer] != stopChan || !still || current != since || ma.peerRelistedSeq != relistedSeq {
 		return true
 	}
 	glog.V(0).Infof("peer %s unreachable for %v and no longer listed by the master, treating it as removed", peer, time.Duration(nowNs-since).Round(time.Second))
