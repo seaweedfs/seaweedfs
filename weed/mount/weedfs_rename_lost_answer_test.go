@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -1051,8 +1050,8 @@ func TestRenameReplayDoesNotTakeAFileRecreatedInTheSameSecond(t *testing.T) {
 		store.mu.Unlock()
 	}
 
-	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.Status(syscall.ENOENT) {
-		t.Fatalf("rename = %v, want ENOENT: the file at the new name is another's", code)
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.EIO {
+		t.Fatalf("rename = %v, want EIO: the lost attempt may have run, and the file at the new name is another's", code)
 	}
 	if got, ok := wfs.inodeToPath.GetInode("/final"); ok && got == lostRenameInode {
 		t.Fatal("the source's inode was moved to the other client's file")

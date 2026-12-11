@@ -3126,6 +3126,16 @@ func (m *StreamRenameEntryRequest) MarshalToSizedBufferVT(dAtA []byte) (int, err
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.FailIfTargetExists {
+		i--
+		if m.FailIfTargetExists {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x48
+	}
 	if len(m.LockToken) > 0 {
 		i -= len(m.LockToken)
 		copy(dAtA[i:], m.LockToken)
@@ -3231,6 +3241,16 @@ func (m *StreamRenameEntryResponse) MarshalToSizedBufferVT(dAtA []byte) (int, er
 	if m.unknownFields != nil {
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
+	}
+	if m.FailIfTargetExistsChecked {
+		i--
+		if m.FailIfTargetExistsChecked {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x20
 	}
 	if m.TsNs != 0 {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.TsNs))
@@ -8248,6 +8268,9 @@ func (m *StreamRenameEntryRequest) SizeVT() (n int) {
 	if l > 0 {
 		n += 1 + l + protohelpers.SizeOfVarint(uint64(l))
 	}
+	if m.FailIfTargetExists {
+		n += 2
+	}
 	n += len(m.unknownFields)
 	return n
 }
@@ -8268,6 +8291,9 @@ func (m *StreamRenameEntryResponse) SizeVT() (n int) {
 	}
 	if m.TsNs != 0 {
 		n += 1 + protohelpers.SizeOfVarint(uint64(m.TsNs))
+	}
+	if m.FailIfTargetExistsChecked {
+		n += 2
 	}
 	n += len(m.unknownFields)
 	return n
@@ -18927,6 +18953,26 @@ func (m *StreamRenameEntryRequest) UnmarshalVT(dAtA []byte) error {
 			}
 			m.LockToken = string(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
+		case 9:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field FailIfTargetExists", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.FailIfTargetExists = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])
@@ -19065,6 +19111,26 @@ func (m *StreamRenameEntryResponse) UnmarshalVT(dAtA []byte) error {
 					break
 				}
 			}
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field FailIfTargetExistsChecked", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.FailIfTargetExistsChecked = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := protohelpers.Skip(dAtA[iNdEx:])

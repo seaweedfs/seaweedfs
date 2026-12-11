@@ -15,9 +15,10 @@ import (
 // A failed rename is ENOENT only for a missing entry, whose text survives the
 // trip over gRPC. A store error that says "not found" on its own, as TiKV's
 // region misses do, is EIO, also when the filer put it under "not found".
-func TestRenameErrorToFuseStatus(t *testing.T) {
+func TestRenameRefusalNotFound(t *testing.T) {
 	missing := fmt.Sprintf("/d/a not found: %v", filer_pb.ErrNotFound)
 	regionMiss := `region not found for key "d/a"`
+	request := &filer_pb.StreamRenameEntryRequest{OldDirectory: "/d", OldName: "a", NewDirectory: "/d", NewName: "b"}
 	cases := []struct {
 		name string
 		err  error
@@ -35,8 +36,8 @@ func TestRenameErrorToFuseStatus(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := renameErrorToFuseStatus(tc.err); got != tc.want {
-				t.Fatalf("renameErrorToFuseStatus(%v) = %v, want %v", tc.err, got, tc.want)
+			if got := renameRefusal(tc.err, request); got != tc.want {
+				t.Fatalf("renameRefusal(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}

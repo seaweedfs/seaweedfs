@@ -54,7 +54,7 @@ func (wfs *WFS) processAsyncFlushItem(item *asyncFlushItem) {
 // while the actual I/O happens concurrently in the background.
 func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 	glog.V(4).Infof("completeAsyncFlush inode %d fh %d saved=%s/%s dirtyMetadata=%v isRenamed=%v",
-		fh.inode, fh.fh, fh.savedDir, fh.savedName, fh.dirtyMetadata, fh.isRenamed)
+		fh.inode, fh.fh, fh.savedDir, fh.savedName, fh.dirtyMetadata, fh.isRenamed.Load())
 
 	// Phase 1: Flush dirty pages — seals writable chunks, uploads to volume servers, and waits.
 	// Writeback uploads retry transient errors until they succeed, so a failure here
@@ -70,12 +70,11 @@ func (wfs *WFS) completeAsyncFlush(fh *FileHandle) {
 		// handle.  In that case the filer entry is already gone and
 		// flushing would recreate it.  The uploaded chunks become orphans
 		// and are cleaned up by volume.fsck.
-		if deleted := wfs.handleDeleted(fh); deleted || fh.isRenamed {
-			if deleted {
-				glog.V(3).Infof("completeAsyncFlush inode %d: file was unlinked, skipping metadata flush", fh.inode)
-			} else {
-				glog.V(3).Infof("completeAsyncFlush inode %d: file was renamed, skipping old-path metadata flush (Rename handles it)", fh.inode)
-			}
+		//
+		// A rename whose outcome is unknown is read under the publication
+		// lock instead: a retry at the filer may still settle it.
+		if wfs.handleDeleted(fh) {
+			glog.V(3).Infof("completeAsyncFlush inode %d: file was unlinked, skipping metadata flush", fh.inode)
 		} else if savedInode, found := wfs.inodeToPath.GetInode(util.FullPath(fh.savedDir).Child(fh.savedName)); !fh.unpublishedCreate() && (!found || savedInode != fh.inode) {
 			// The saved path no longer maps to this inode — the file was
 			// renamed (or deleted and recreated). Flushing metadata under
@@ -142,7 +141,7 @@ func isFilerUnreachable(err error) bool {
 // nothing else holds these references: like the writeback chunk uploads, it
 // keeps retrying for as long as the filer is unreachable.
 func (wfs *WFS) flushMetadataWithRetry(fh *FileHandle, dir, name string, fileFullPath util.FullPath) error {
-	publication := &contentPublication{failure: fh.writebackContentError, writes: fh.pageWrites.Load()}
+	publication := &contentPublication{failure: fh.writebackContentError, writes: fh.pageWrites.Load(), deferred: true}
 	attempts := 0
 	err := retryMetadataFlushUntil(context.Background(), func() error {
 		attempts++

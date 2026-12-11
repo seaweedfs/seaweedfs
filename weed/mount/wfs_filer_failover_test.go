@@ -5,10 +5,14 @@ import (
 	"errors"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -208,5 +212,77 @@ func TestDoRenameFailsOverPastWedgedFiler(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&wfs.option.filerIndex); got != 1 {
 		t.Fatalf("filerIndex = %d, want 1 (the live filer)", got)
+	}
+}
+
+// movedLostReplyFiler takes a streamed rename and never answers it, as a
+// filer that moved the entry and then lost the connection. The unary retry
+// then finds the source gone.
+type movedLostReplyFiler struct {
+	wedgedFiler
+}
+
+func (s *movedLostReplyFiler) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
+	return status.Error(codes.Unknown, string(util.NewFullPath(req.OldDirectory, req.OldName))+" not found: "+filer_pb.ErrNotFound.Error())
+}
+
+// A retry refused after the streamed attempt lost its reply may be refused by
+// that attempt's own move, so the rename's outcome stays unknown.
+func TestRenameRetryRefusedAfterLostStreamReplyIsUnknown(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	wfs.filerCallTimeout = 200 * time.Millisecond
+	wfs.option.FilerAddresses = []pb.ServerAddress{listenFiler(t, &movedLostReplyFiler{})}
+	atomic.StoreInt32(&wfs.option.filerIndex, 0)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	defer wfs.streamMutate.Close()
+
+	request := &filer_pb.StreamRenameEntryRequest{OldDirectory: "/a", OldName: "f", NewDirectory: "/b", NewName: "f"}
+	var newPathLock *cluster.LiveLock
+	err := wfs.doRename(context.Background(), request, util.FullPath("/a/f"), util.FullPath("/b/f"), nil, 0, &newPathLock)
+	if err == nil {
+		t.Fatal("doRename succeeded, want the refused retry")
+	}
+	if got := renameRefusal(err, request); got != fuse.EIO {
+		t.Fatalf("renameRefusal(%v) = %v, want EIO", err, got)
+	}
+}
+
+// The unary walk retries on the next filer too. An attempt that sent the
+// rename and lost its reply leaves a later refusal unknown; one that never
+// reached its filer does not.
+func TestRenameRetryRefusedAfterLostUnaryReplyIsUnknown(t *testing.T) {
+	unreachable := func(t *testing.T) pb.ServerAddress {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		_ = listener.Close()
+		return pb.NewServerAddressWithGrpcPort("127.0.0.1:1", port)
+	}
+	for _, tc := range []struct {
+		name  string
+		first func(t *testing.T) pb.ServerAddress
+		want  fuse.Status
+	}{
+		{"lost reply", func(t *testing.T) pb.ServerAddress { return listenFiler(t, &wedgedFiler{}) }, fuse.EIO},
+		{"unreachable", unreachable, fuse.Status(syscall.ENOENT)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.filerCallTimeout = 200 * time.Millisecond
+			wfs.option.FilerAddresses = []pb.ServerAddress{tc.first(t), listenFiler(t, &movedLostReplyFiler{})}
+			atomic.StoreInt32(&wfs.option.filerIndex, 0)
+
+			request := &filer_pb.StreamRenameEntryRequest{OldDirectory: "/a", OldName: "f", NewDirectory: "/b", NewName: "f"}
+			var newPathLock *cluster.LiveLock
+			err := wfs.doRename(context.Background(), request, util.FullPath("/a/f"), util.FullPath("/b/f"), nil, 0, &newPathLock)
+			if err == nil {
+				t.Fatal("doRename succeeded, want the refusal")
+			}
+			if got := renameRefusal(err, request); got != tc.want {
+				t.Fatalf("renameRefusal(%v) = %v, want %v", err, got, tc.want)
+			}
+		})
 	}
 }

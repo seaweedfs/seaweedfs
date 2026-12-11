@@ -25,18 +25,35 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// errRenameNotChecked fails a RENAME_NOREPLACE whose filer answered without
+// saying it checked the target (downgraded or swapped since its capabilities
+// were read): the rename ran, and may have replaced the target.
+var errRenameNotChecked = errors.New("the filer did not check that the rename target is free")
+
 // doRename tries the streaming mux first, falling back to unary on transport
-// errors. source is the entry being renamed as the mount knew it when the
-// rename was sent (see renameSource), nil if unknown: when an attempt lost
-// its answer and the rename then fails, it tells whether that attempt moved
-// the file after all.
+// errors, and applies the filer's responses here. source is the entry being
+// renamed as the mount knew it when the rename was sent (see renameSource),
+// nil if unknown: when an attempt lost its answer and the rename then fails,
+// it tells whether that attempt moved the file after all.
 // sourceInode is the inode this mount had for the old name when the rename
 // began, 0 if none.
+// A RENAME_NOREPLACE answered without fail_if_target_exists_checked still has
+// its responses applied (the rename ran, and this mount's own changes do not
+// come back through the subscription), then fails with errRenameNotChecked.
 func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, source *filer_pb.Entry, sourceInode uint64, newPathLock **cluster.LiveLock) error {
 	var answerLost atomic.Bool
-	err := wfs.sendRename(ctx, request, oldPath, newPath, newPathLock, &answerLost)
+	unchecked := false
+	err := wfs.sendRename(ctx, request, oldPath, newPath, &answerLost, func(resp *filer_pb.StreamRenameEntryResponse) error {
+		if request.FailIfTargetExists && !resp.GetFailIfTargetExistsChecked() {
+			unchecked = true
+		}
+		return wfs.handleRenameResponse(ctx, resp, newPath, newPathLock)
+	})
 	if err != nil && answerLost.Load() && wfs.renameLandedEarlier(ctx, request, oldPath, newPath, source, sourceInode, newPathLock) {
 		return nil
+	}
+	if err == nil && unchecked {
+		return errRenameNotChecked
 	}
 	return err
 }
@@ -44,18 +61,22 @@ func (wfs *WFS) doRename(ctx context.Context, request *filer_pb.StreamRenameEntr
 // sendRename runs the rename on the filer, the mux first and unary after a
 // transport error, and sets answerLost when an attempt failed without the
 // filer's answer: such an attempt may have moved the entry all the same.
-func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, newPathLock **cluster.LiveLock, answerLost *atomic.Bool) error {
+// A retry refused after an attempt that sent the rename and failed without a
+// refusal keeps that failure in its error: the earlier attempt may have moved
+// the entry the retry finds gone.
+func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEntryRequest, oldPath, newPath util.FullPath, answerLost *atomic.Bool, handle func(*filer_pb.StreamRenameEntryResponse) error) error {
+	var streamErr error
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
-		err := wfs.streamMutate.Rename(ctx, request, func(resp *filer_pb.StreamRenameEntryResponse) error {
-			return wfs.handleRenameResponse(ctx, resp, newPath, newPathLock)
-		})
+		err := wfs.streamMutate.Rename(ctx, request, handle)
 		if err == nil || !errors.Is(err, ErrStreamTransport) {
 			return err // success or application error
 		}
 		answerLost.Store(true)
 		glog.V(1).Infof("Rename %s => %s: stream failed, falling back to unary: %v", oldPath, newPath, err)
+		streamErr = err
 	}
-	return wfs.WithFilerClient(true, func(client filer_pb.SeaweedFilerClient) error {
+	var lostReply error
+	err := wfs.WithFilerClient(true, func(client filer_pb.SeaweedFilerClient) (err error) {
 		// The stream is dedicated to this attempt, so cancelling its context
 		// abandons just this rename. Bound the silence between events the way
 		// the mutation mux does: a filer that accepts the stream then stalls
@@ -84,6 +105,11 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 			}
 			return fmt.Errorf("dir AtomicRenameEntry %s => %s : %v", oldPath, newPath, streamErr)
 		}
+		defer func() {
+			if err != nil && renameRefusal(err, request) == fuse.EIO {
+				lostReply = err
+			}
+		}()
 		for {
 			resp, recvErr := stream.Recv()
 			if recvErr != nil {
@@ -100,7 +126,7 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 				return fmt.Errorf("dir Rename %s => %s receive: %v", oldPath, newPath, recvErr)
 			}
 			inHandler.Store(true)
-			err := wfs.handleRenameResponse(ctx, resp, newPath, newPathLock)
+			err := handle(resp)
 			inHandler.Store(false)
 			if err != nil {
 				return err
@@ -111,6 +137,13 @@ func (wfs *WFS) sendRename(ctx context.Context, request *filer_pb.StreamRenameEn
 		}
 		return nil
 	})
+	if err != nil && lostReply != nil && renameRefusal(err, request) != fuse.EIO {
+		err = fmt.Errorf("%w: %v; retried: %v", ErrStreamTransport, lostReply, err)
+	}
+	if err != nil && streamErr != nil {
+		return fmt.Errorf("%w; retried: %v", streamErr, err)
+	}
+	return err
 }
 
 // renameAnswerLost reports whether a rename attempt failed without the filer's
@@ -472,6 +505,18 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
+	// RENAME_NOREPLACE is the filer's check, under its locks; a filer that
+	// does not make it would replace the target, so nothing is sent to one.
+	// A filer that cannot be asked is not one without the check: EINVAL would
+	// send the caller to a lookup-then-rename fallback.
+	if in.Flags == RenameNoReplace {
+		if checks, err := wfs.filerHasCapability(ctx, filer_pb.CapabilityRenameNoReplace); err != nil {
+			glog.V(0).Infof("Rename %s => %s: read the filer's capabilities: %v", oldPath, newPath, err)
+			return fuse.EIO
+		} else if !checks {
+			return fuse.EINVAL
+		}
+	}
 	oldEntry, _, status := wfs.maybeLoadEntry(ctx, oldPath)
 	if status != fuse.OK {
 		return status
@@ -638,17 +683,14 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 				return flushStatus
 			}
 		}
-		// Case 2: handle already released, async flush may be in flight.
-		// Mark ALL handles for this inode as renamed so the async flush
-		// skips old-path metadata creation (which would re-insert the
-		// renamed entry into the meta cache after rename events clean it up).
-		wfs.fhMap.MarkInodeRenamed(sourceInode)
+		// Case 2: handle already released, async flush may be in flight. It
+		// publishes under the old name before the rename takes the locks
+		// below, which a later flush waits for.
 		wfs.waitForPendingAsyncFlush(context.Background(), sourceInode)
 	} else if oldEntry != nil && oldEntry.Attributes != nil && oldEntry.Attributes.Inode != 0 {
 		// GetInode failed (Forget already removed the mapping), but the
 		// entry's stored inode can still identify pending async flushes.
 		sourceInode = oldEntry.Attributes.Inode
-		wfs.fhMap.MarkInodeRenamed(sourceInode)
 		wfs.waitForPendingAsyncFlush(context.Background(), sourceInode)
 	}
 
@@ -677,11 +719,12 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	// update remote filer
 	request := &filer_pb.StreamRenameEntryRequest{
-		OldDirectory: string(oldDir),
-		OldName:      oldName,
-		NewDirectory: string(newDir),
-		NewName:      newName,
-		Signatures:   []int32{wfs.signature},
+		OldDirectory:       string(oldDir),
+		OldName:            oldName,
+		NewDirectory:       string(newDir),
+		NewName:            newName,
+		Signatures:         []int32{wfs.signature},
+		FailIfTargetExists: in.Flags == RenameNoReplace,
 	}
 
 	// This mount's own flushes and attribute changes of either name wait for
@@ -689,6 +732,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// fails (TiKV refuses the later commit). The locks cover the local move
 	// too, so a waiter then publishes under the name the rename left. Taken
 	// after the drains above, which wait for flushes that take them.
+	var failed fuse.Status
 	err := func() error {
 		defer wfs.lockRenamePublication(oldPath, newPath)()
 		source := wfs.renameSource(oldPath, mappedSourceInode, oldEntry)
@@ -699,11 +743,22 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			// alone; after a refused rename it publishes.
 			markTarget()
 		}
+		// Also under the locks, so a flush of the source that waited for
+		// them reads the mark this rename left. A refusal moved nothing and
+		// leaves it as it was.
+		if err == nil || errors.Is(err, errRenameNotChecked) {
+			wfs.fhMap.MarkInodeRenamed(sourceInode, false)
+		} else if failed = renameRefusal(err, request); failed == fuse.EIO {
+			// A transport error or a lost reply: the rename may have run.
+			wfs.fhMap.MarkInodeRenamed(sourceInode, true)
+		}
 		return err
 	}()
 	if err != nil {
 		glog.V(0).Infof("Rename %s => %s: %v", oldPath, newPath, err)
-		return renameErrorToFuseStatus(err)
+	}
+	if err != nil && !errors.Is(err, errRenameNotChecked) {
+		return failed
 	}
 	wfs.inodeToPath.TouchDirectory(oldDir)
 	wfs.inodeToPath.TouchDirectory(newDir)
@@ -719,26 +774,43 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	if oldEntry != nil && oldEntry.IsDirectory && wfs.dirTimes != nil {
 		wfs.dirTimes.moved(oldPath, newPath)
 	}
+	if err != nil {
+		// errRenameNotChecked: the rename ran, so EINVAL would say nothing
+		// happened.
+		return fuse.EIO
+	}
 
 	return fuse.OK
 
 }
 
-// renameErrorToFuseStatus maps a failed rename to the status returned to the
-// kernel. Only a missing entry is ENOENT, known by the filer's sentinel or by
-// its text, which is all that is left of it over gRPC: a store error can say
-// "not found" on its own (TiKV's "region not found for key"), and rename(2)
-// callers take ENOENT for a source that is gone. String matching is used
-// instead of raw errno to stay portable across platforms (errno numeric
-// values differ between Linux and macOS).
-func renameErrorToFuseStatus(err error) fuse.Status {
+// renameRefusal maps the filer's refusal of request to its status, or to EIO
+// when err is not one: the rename may have run. A refusal names the path it
+// is about, and transport errors quote both paths, so words count only after
+// that path, and only when neither path holds them. Error strings are matched
+// instead of raw errno to stay portable across platforms (errno values differ
+// between Linux and macOS). Only a missing entry is ENOENT, known by the
+// filer's sentinel or its text: a store error can say "not found" on its own
+// (TiKV's "region not found for key"), and rename(2) callers take ENOENT for a
+// source that is gone.
+func renameRefusal(err error, request *filer_pb.StreamRenameEntryRequest) fuse.Status {
+	if errors.Is(err, ErrStreamTransport) {
+		return fuse.EIO
+	}
 	msg := err.Error()
+	source := request.OldDirectory + "/" + request.OldName // as the filer names it
+	target := string(util.NewFullPath(request.NewDirectory, request.NewName))
+	said := func(words string) bool {
+		return strings.Contains(msg, words) && !strings.Contains(source, words) && !strings.Contains(target, words)
+	}
 	switch {
-	case errors.Is(err, filer_pb.ErrNotFound), strings.Contains(msg, filer_pb.ErrNotFound.Error()):
+	case said(target + ": " + filer_pb.ErrEntryAlreadyExists.Error()):
+		return fuse.Status(syscall.EEXIST) // RENAME_NOREPLACE onto an existing name
+	case errors.Is(err, filer_pb.ErrNotFound), said(filer_pb.ErrNotFound.Error()):
 		return fuse.Status(syscall.ENOENT)
-	case strings.Contains(msg, "not empty"):
+	case said(target + " is not empty"):
 		return fuse.Status(syscall.ENOTEMPTY)
-	case strings.Contains(msg, "not directory"):
+	case said(target + " is not directory"):
 		return fuse.ENOTDIR
 	}
 	return fuse.EIO
