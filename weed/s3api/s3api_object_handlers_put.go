@@ -307,7 +307,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			return s3a.checkDirectoryMarkerWrite(r, bucket, object, fullDirPath, entryName, objectLockEnabled)
 		}, func() s3err.ErrorCode {
 			if err := s3a.mkdirIf(
-				fullDirPath, entryName, directoryMarkerCondition(),
+				fullDirPath, entryName, s3a.directoryMarkerCondition(r, bucket, object, objectLockEnabled),
 				func(entry *filer_pb.Entry) {
 					if objectContentType == "" {
 						objectContentType = s3_constants.FolderMimeType
@@ -340,7 +340,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 						glog.Errorf("PutObjectHandler: failed to extract object lock metadata for %s/%s: %v", bucket, object, lockErr)
 					}
 				}); err != nil {
-				return directoryMarkerWriteError(err)
+				return s3a.directoryMarkerWriteError(r, err, bucket, object, fullDirPath, entryName, objectLockEnabled)
 			}
 			return s3err.ErrNone
 		})

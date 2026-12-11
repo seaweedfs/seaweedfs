@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -103,7 +105,7 @@ func TestPutDirectoryKeyKeepsTheObjectTheEntryHolds(t *testing.T) {
 			require.True(t, stored.IsDirectory)
 			require.Equal(t, "application/x-directory", stored.Attributes.Mime)
 			require.Len(t, filer.conds, 1)
-			require.True(t, proto.Equal(directoryMarkerCondition(), filer.conds[0]), "condition sent: %v", filer.conds[0])
+			require.True(t, proto.Equal(s3a.directoryMarkerCondition(nil, "b", "p/", false), filer.conds[0]), "condition sent: %v", filer.conds[0])
 		})
 	}
 }
@@ -169,4 +171,94 @@ func TestExtractZipDirectoryMemberKeepsThePrefixObject(t *testing.T) {
 	defer filerImpl.mu.Unlock()
 	require.Equal(t, prefixObjectEntry().String(), filerImpl.entries["/buckets/b/p"].String(), "the object the entry holds was changed")
 	require.Contains(t, filerImpl.entries, "/buckets/b/p/x.txt")
+}
+
+// In a bucket with object lock the create also carries the lock guards, which the
+// owner checks as it commits: a hold or retention that reaches the marker after
+// the check refuses the write as one the check saw does, and an object stored
+// there meanwhile is still told apart from a lock. A hold the default filer has
+// (where retention and holds are written) refuses before any create.
+func TestPutDirectoryKeyWithObjectLock(t *testing.T) {
+	marker := func() *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "p", IsDirectory: true, Extended: map[string][]byte{},
+			Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755), Mime: "application/x-directory"}}
+	}
+	held := func(e *filer_pb.Entry) *filer_pb.Entry {
+		e.Extended[s3_constants.ExtLegalHoldKey] = []byte(s3_constants.LegalHoldOn)
+		return e
+	}
+	retained := func(e *filer_pb.Entry) *filer_pb.Entry {
+		e.Extended[s3_constants.ExtObjectLockModeKey] = []byte(s3_constants.RetentionModeGovernance)
+		e.Extended[s3_constants.ExtRetentionUntilDateKey] = []byte(strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+		return e
+	}
+	for _, tt := range []struct {
+		name string
+		// atCreate replaces the entry right before the create is evaluated;
+		// atSecondLookup does so before the second lookup of it (the read of the
+		// default filer, after the one on the owner); lookupsSee is what every
+		// lookup reads, a copy that misses what the owner holds at the create.
+		atCreate, atSecondLookup, lookupsSee *filer_pb.Entry
+		want                                 s3err.ErrorCode
+		creates                              int
+	}{
+		{name: "unlocked marker", want: s3err.ErrNone, creates: 1},
+		{name: "held meanwhile", atCreate: held(marker()), want: s3err.ErrAccessDenied, creates: 1},
+		{name: "retained meanwhile", atCreate: retained(marker()), want: s3err.ErrAccessDenied, creates: 1},
+		{name: "object stored meanwhile", atCreate: prefixObjectEntry(), want: s3err.ErrExistingObjectIsFile, creates: 1},
+		{name: "held on the default filer", atSecondLookup: held(marker()), want: s3err.ErrAccessDenied, creates: 0},
+		{name: "held on the owner only", lookupsSee: marker(), atCreate: held(marker()), want: s3err.ErrAccessDenied, creates: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s3a, filer, _ := newHeaderTestServer(t, s3_constants.VersioningEnabled)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{
+				Name:             "b",
+				Versioning:       s3_constants.VersioningEnabled,
+				ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled},
+			})
+			filer.mu.Lock()
+			filer.entries["/buckets/b/p"] = marker()
+			lookups := 0
+			filer.beforeLookup = func(key string) {
+				if key == "/buckets/b/p" {
+					if lookups++; lookups == 2 && tt.atSecondLookup != nil {
+						filer.entries[key] = tt.atSecondLookup
+					}
+					if tt.lookupsSee != nil {
+						filer.entries[key] = tt.lookupsSee
+					}
+				}
+			}
+			filer.beforeCreate = func() {
+				if tt.atCreate != nil {
+					filer.entries["/buckets/b/p"] = tt.atCreate
+				}
+			}
+			filer.mu.Unlock()
+
+			rr := putDirKey(s3a, "p/")
+
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.Len(t, filer.conds, tt.creates)
+			stored := filer.entries["/buckets/b/p"]
+			if tt.want == s3err.ErrNone {
+				require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+				require.Len(t, filer.conds[0].GetClauses(), 4, "the lock guards ride with the create")
+				return
+			}
+			apiErr := s3err.GetAPIError(tt.want)
+			require.Equal(t, apiErr.HTTPStatusCode, rr.Code, rr.Body.String())
+			require.Contains(t, rr.Body.String(), "<Code>"+apiErr.Code+"</Code>")
+			require.Zero(t, filer.stores, "the refused create was applied")
+			if tt.lookupsSee != nil {
+				return
+			}
+			want := tt.atCreate
+			if want == nil {
+				want = tt.atSecondLookup
+			}
+			require.Equal(t, want.String(), stored.String(), "the locked marker or the object was replaced")
+		})
+	}
 }

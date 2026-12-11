@@ -289,6 +289,15 @@ func putConditionSatisfied(cond *filer_pb.WriteCondition, current *filer_pb.Entr
 			if v, ok := current.GetExtended()[c.ExtKey]; ok && string(v) == c.ExtValue {
 				return false
 			}
+		case filer_pb.WriteCondition_IF_EXTENDED_TIME_ELAPSED:
+			if current == nil || c.GateKey != "" && string(current.GetExtended()[c.GateKey]) != c.GateValue {
+				continue
+			}
+			if v, ok := current.GetExtended()[c.ExtKey]; ok {
+				if deadline, err := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64); err != nil || deadline > time.Now().Unix() {
+					return false
+				}
+			}
 		case filer_pb.WriteCondition_IF_CHUNKS_EQUAL:
 			counts := map[string]int{}
 			for _, fid := range c.Fids {
