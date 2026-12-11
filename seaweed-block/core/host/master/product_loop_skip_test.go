@@ -431,6 +431,38 @@ func TestSkippedTickRefreshesHolderRestartedDuringGate(t *testing.T) {
 	}
 }
 
+// A reused tick whose ready placements change while its gate runs unlocked
+// ends after the gate: its captured placements are neither verified again
+// nor asked for. The next tick runs in full.
+func TestSkippedTickEndsWhenPlacementsChangeDuringGate(t *testing.T) {
+	noShadow(t)
+	r := newIdleRig(t, 6, time.Minute)
+	r.settle(t)
+	placements := r.h.Lifecycle().Placements
+	bindings := &gateHookBindings{WorkspaceBindingStore: r.h.Lifecycle().WorkspaceBindings.(*lifecycle.WorkspaceBindingStore)}
+	bindings.hook = func() {
+		if err := placements.DeletePlacement(r.vols[len(r.vols)-1]); err != nil {
+			t.Error(err)
+		}
+	}
+	r.h.workspaceMu.Lock()
+	r.h.lifecycle.WorkspaceBindings = bindings
+	r.h.workspaceMu.Unlock()
+	res, err := r.h.RunLifecycleProductTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bindings.fired.Load() {
+		t.Fatal("the tick read no binding")
+	}
+	if res.SkippedCurrent != 0 || res.SkippedUnverified != 0 || res.PublishedAsks != 0 {
+		t.Fatalf("the tick went past its gate after the placements changed: %+v", res)
+	}
+	if !r.fullTick(t) {
+		t.Fatal("the tick after the placements changed reused the pass")
+	}
+}
+
 // Live heartbeats refresh timestamps only: the loop keeps reusing its pass
 // and runs it in full only at the safety bound (a quarter window), not on
 // every heartbeat or tick.
