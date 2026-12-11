@@ -119,7 +119,7 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		srcDir, srcName := util.FullPath(s3a.toFilerPath(bucket, srcObject)).DirAndName()
 		entry, err := s3a.getEntry(srcDir, srcName)
 		srcIsPrefixObject := entry.IsPrefixObject()
-		entry = prefixObjectSource(entry)
+		entry = prefixObjectSource(entry, srcObject)
 		srcErrCode := classifyCopySourceError(entry, err)
 
 		dstEntry, errCode := s3a.lookupRenameDestination(bucket, dstObject)
