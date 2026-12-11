@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -523,8 +524,9 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 	}
 	sent := request.Entry
 	// A failed flush the filer may have stored keeps what it sent, to tell it
-	// from a peer's chunks. Only the first request carries the flush's fold:
-	// unless the filer refused its only send, the filer may hold its manifests.
+	// from a peer's chunks. Only the flush's own request carries its fold (a
+	// merge sends another entry): unless the filer refused its only send, the
+	// filer may hold its manifests.
 	foldSends, foldRefused, mayStore := 0, false, false
 	defer func() {
 		if err == nil || !mayStore {
@@ -534,7 +536,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 		if foldSends == 1 && foldRefused {
 			kept = nil
 		}
-		fh.noteFailedFlush(kept, fold.unfoldChunks(sent.Chunks))
+		fh.noteFailedFlush(kept, fold.unfoldChunks(sent.Chunks), sent)
 	}()
 	for attempt := 0; ; attempt++ {
 		if guardErr := wfs.checkContentPublication(fh, guard.ExpectedEntry); guardErr != nil {
@@ -547,7 +549,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			if errors.Is(callErr, filer_pb.ErrPreconditionFailed) {
 				publication.refused = true
 			}
-			if attempt == 0 {
+			if request.Entry == sent {
 				foldSends++
 				foldRefused = filer_pb.IsFilerVerdict(callErr)
 			}
@@ -558,8 +560,22 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			merged = proto.Clone(request.Entry).(*filer_pb.Entry)
 			wfs.mapPbIdFromFilerToLocal(merged)
 		}
-		if err == nil || base == nil || attempt >= maxContentFlushMerges || !errors.Is(err, filer_pb.ErrPreconditionFailed) {
+		if err == nil || attempt >= maxContentFlushMerges || !errors.Is(err, filer_pb.ErrPreconditionFailed) {
 			return resp, merged, err
+		}
+		if base == nil {
+			// An unpublished create expects no entry at its name. One that a
+			// send of this create stored, its answer lost, is the create
+			// done: publish the handle's entry over it.
+			stored := wfs.ownLostCreate(ctx, fh, request, sent, local, fold, mayStore)
+			if stored == nil {
+				return resp, merged, err
+			}
+			glog.V(0).Infof("content flush %s/%s: a send of this create whose answer was lost stored it; publishing over it", request.Directory, request.Entry.Name)
+			// The refusal was over the create's own entry, no one else's.
+			publication.refused = false
+			guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
+			continue
 		}
 		stored := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
 		if stored == nil {
@@ -598,6 +614,115 @@ func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (store
 		return err
 	})
 	return stored
+}
+
+// ownLostCreate returns the entry that refused an unpublished create when a
+// send of the create itself stored it and lost its answer: the filer commits
+// a create before it answers, so such a send fails, or is sent again and
+// refused over its own entry. The candidates are this flush's request when a
+// send of it may have been stored (mayStore), and the requests of earlier
+// flushes of the handle that failed that way, which its mark keeps. nil when
+// there is none, when no filer answers the lookup, or when the entry is not
+// what one of them stored (see storedBySend). The lookup runs as askAfresh
+// asks: the filer that lost the answer may still not answer.
+func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *filer_pb.CreateEntryRequest, sent, local *filer_pb.Entry, fold *chunkFold, mayStore bool) *filer_pb.Entry {
+	mark := fh.markSince(nil)
+	sends := mark.sends
+	if mayStore {
+		sends = append(sends[:len(sends):len(sends)], sent)
+	}
+	if len(sends) == 0 {
+		return nil
+	}
+	stored := wfs.lookupAfresh(ctx, request.Directory, request.Entry.Name)
+	if stored == nil {
+		return nil
+	}
+	// The manifests of the handle's own folds are no content of another's.
+	unfold := func(e *filer_pb.Entry) *filer_pb.Entry {
+		e = fold.unfold(e)
+		for _, f := range mark.folds {
+			e = f.unfold(e)
+		}
+		return e
+	}
+	sentBy := func(e *filer_pb.Entry) bool {
+		for _, s := range sends {
+			if storedBySend(e, unfold(s)) {
+				return true
+			}
+		}
+		return false
+	}
+	unfolded := unfold(stored)
+	if sentBy(unfolded) {
+		return stored
+	}
+	// The filer may have folded the chunks into a manifest of its own.
+	if expanded := wfs.expandStoredManifests(ctx, util.FullPath(request.Directory).Child(request.Entry.Name), unfolded, nil, local); expanded != nil && sentBy(expanded) {
+		return stored
+	}
+	return nil
+}
+
+// storedBySend reports whether stored is what a create that sent leaves on
+// the filer, and nothing since: the same file, a regular one with the inode
+// and creation time the create stamped; the mode, owner, modification time,
+// size, user xattrs and inline content it sent; and only chunks it sent (the
+// filer drops the ones later chunks cover). A change by anyone since, a
+// chmod, a truncate, a write or an xattr, makes it another entry, which the
+// create must not be published over.
+//
+// Another file has the same inode and creation time only if it was created at
+// the same path in the same second (see AllocateInode), and then holds the
+// same attributes and content only if it is empty and made by the same user:
+// the state a create without O_EXCL leaves anyway. An O_EXCL create goes to
+// the filer at open, never through here, but in writeback mode, which assumes
+// one writer.
+func storedBySend(stored, sent *filer_pb.Entry) bool {
+	if stored == nil || sent == nil || stored.IsDirectory || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil {
+		return false
+	}
+	a, b := sent.GetAttributes(), stored.GetAttributes()
+	if a.GetInode() == 0 || b.GetInode() != a.GetInode() || b.GetCrtime() != a.GetCrtime() ||
+		b.GetFileMode() != a.GetFileMode() || b.GetUid() != a.GetUid() || b.GetGid() != a.GetGid() ||
+		b.GetMtime() != a.GetMtime() || b.GetMtimeNs() != a.GetMtimeNs() || b.GetSymlinkTarget() != a.GetSymlinkTarget() ||
+		filer.FileSize(stored) != filer.FileSize(sent) {
+		return false
+	}
+	if !bytes.Equal(stored.Content, sent.Content) || !sameUserXattrs(stored, sent) {
+		return false
+	}
+	sentChunks := make(map[string]bool, len(sent.GetChunks()))
+	for _, c := range sent.GetChunks() {
+		sentChunks[contentChunkKey(c)] = true
+	}
+	for _, c := range stored.GetChunks() {
+		if !sentChunks[contentChunkKey(c)] {
+			return false
+		}
+	}
+	return true
+}
+
+// sameUserXattrs reports whether a and b hold the same extended attributes a
+// user set, leaving the filer's own entries out.
+func sameUserXattrs(a, b *filer_pb.Entry) bool {
+	count := 0
+	for k, v := range a.Extended {
+		if strings.HasPrefix(k, XATTR_PREFIX) {
+			count++
+			if w, ok := b.Extended[k]; !ok || !bytes.Equal(v, w) {
+				return false
+			}
+		}
+	}
+	for k := range b.Extended {
+		if strings.HasPrefix(k, XATTR_PREFIX) {
+			count--
+		}
+	}
+	return count == 0
 }
 
 // expandStoredManifests returns stored with each manifest base and local lack

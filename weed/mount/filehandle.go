@@ -359,6 +359,9 @@ type baseMark struct {
 	rewrote     bool
 	folds       []*chunkFold
 	sent        *sentChunks
+	// sends are the entries such flushes of an unpublished create sent: a
+	// refused create is the handle's own when the filer holds one of them.
+	sends []*filer_pb.Entry
 }
 
 // sentChunks holds what the chunks such flushes sent add over base: the file
@@ -378,11 +381,18 @@ type sentChunks struct {
 const maxFailedFolds = 4
 
 // noteFailedFlush records a flush that failed over the current base: its
-// fold, and the chunks it sent.
-func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk) {
+// fold, the chunks it sent, and, for an unpublished create, the entry it sent.
+func (fh *FileHandle) noteFailedFlush(f *chunkFold, sent []*filer_pb.FileChunk, entry *filer_pb.Entry) {
 	fh.markBase(func(m *baseMark) {
 		if f != nil && len(m.folds) < maxFailedFolds {
 			m.folds = append(m.folds[:len(m.folds):len(m.folds)], f)
+		}
+		if m.base == nil && entry != nil {
+			// The latest send is the likeliest on the filer: keep the newest.
+			m.sends = append(m.sends[:len(m.sends):len(m.sends)], proto.Clone(entry).(*filer_pb.Entry))
+			if len(m.sends) > maxFailedFolds {
+				m.sends = m.sends[len(m.sends)-maxFailedFolds:]
+			}
 		}
 		if m.sent == nil {
 			m.sent = &sentChunks{ids: make(map[string]bool, len(sent))}

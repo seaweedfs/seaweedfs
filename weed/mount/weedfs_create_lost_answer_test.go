@@ -1,0 +1,467 @@
+package mount
+
+import (
+	"bytes"
+	"context"
+	"reflect"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+// lostCreateFiler stores creates as contentFlushConditionFiler does. A create
+// it is told to lose is stored and then answered like a dropped connection,
+// so the mount sends it again; afterLost runs right after, for another
+// client's change. With stalled set, every create fails without a verdict,
+// as a filer whose store does not answer.
+type lostCreateFiler struct {
+	*contentFlushConditionFiler
+	lose atomic.Int32
+	// keepChannel loses a create's answer as an Unavailable that carries
+	// details: retried, but read as the peer answering over a working
+	// channel, so the client's cached channel stays on this filer.
+	keepChannel  bool
+	stalled      atomic.Bool
+	stallLookups bool
+	afterLost    func(s *lostCreateFiler)
+	creates      atomic.Int32
+	lookups      atomic.Int32
+}
+
+func (s *lostCreateFiler) CreateEntry(ctx context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	s.creates.Add(1)
+	if s.stalled.Load() {
+		return nil, status.Error(codes.Internal, "store stalled")
+	}
+	resp, err := s.contentFlushConditionFiler.CreateEntry(ctx, r)
+	if err == nil && resp.GetError() == "" && s.lose.Add(-1) >= 0 {
+		if s.afterLost != nil {
+			s.afterLost(s)
+		}
+		if s.keepChannel {
+			st, err := status.New(codes.Unavailable, "answer lost after commit").WithDetails(&errdetails.ErrorInfo{Reason: "ANSWER_LOST"})
+			if err != nil {
+				return nil, err
+			}
+			return nil, st.Err()
+		}
+		return nil, status.Error(codes.Unavailable, "connection lost after commit")
+	}
+	return resp, err
+}
+
+func (s *lostCreateFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	s.lookups.Add(1)
+	if s.stallLookups {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.contentFlushConditionFiler.LookupDirectoryEntry(ctx, r)
+}
+
+// newLostCreateFiler serves store, which other fake filers may share as the
+// filers of one cluster share theirs.
+func newLostCreateFiler(store *contentFlushConditionFiler) *lostCreateFiler {
+	if store == nil {
+		store = &contentFlushConditionFiler{}
+	}
+	return &lostCreateFiler{contentFlushConditionFiler: store}
+}
+
+// put replaces what the filer stores, as another client's write does.
+func (s *lostCreateFiler) put(entry *filer_pb.Entry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entry = entry
+}
+
+func (s *lostCreateFiler) stored() *filer_pb.Entry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.entry == nil {
+		return nil
+	}
+	return proto.Clone(s.entry).(*filer_pb.Entry)
+}
+
+func lostCreateChunk(key uint64) *filer_pb.FileChunk {
+	return &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: key, Cookie: 1}, Offset: int64(key-1) * 100, Size: 100, ModifiedTsNs: int64(key)}
+}
+
+// newLostCreate opens an unpublished create of /file on a mount whose root is
+// listed, with the local placeholder Create leaves (no content yet), and
+// gives the handle the chunks or inline content it is about to publish.
+func newLostCreate(t *testing.T, fake *lostCreateFiler, chunks []*filer_pb.FileChunk, content []byte) (*WFS, *FileHandle) {
+	t.Helper()
+	wfs := newInvalidateTestWFS(t)
+	wfs.filerCallTimeout = 200 * time.Millisecond
+	startFakeFiler(t, wfs, fake)
+	wfs.inodeToPath.MarkChildrenCached("/")
+	fh, _ := openUnpublishedCreate(t, wfs, util.FullPath("/file"), nil)
+	placeholder := proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry)
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/", placeholder), 0); err != nil {
+		t.Fatalf("insert placeholder: %v", err)
+	}
+	fh.UpdateEntry(func(e *filer_pb.Entry) {
+		e.Chunks = chunks
+		e.Content = content
+		e.Attributes.FileSize = uint64(len(content))
+		if len(chunks) > 0 {
+			e.Attributes.FileSize = filer.TotalSize(chunks)
+		}
+	})
+	return wfs, fh
+}
+
+// requirePublished checks that the flush published the handle's entry: the
+// filer holds its chunks and size, the handle took that entry as its base and
+// is clean, and the mount's own view shows the file whole, not the empty
+// placeholder of the create.
+func requirePublished(t *testing.T, wfs *WFS, fake *lostCreateFiler, fh *FileHandle, chunks []*filer_pb.FileChunk, size uint64) {
+	t.Helper()
+	stored := fake.stored()
+	if stored == nil {
+		t.Fatal("nothing stored")
+	}
+	content := fh.GetEntry().GetEntry().Content
+	if !bytes.Equal(stored.Content, content) {
+		t.Fatalf("stored content %q, want %q", stored.Content, content)
+	}
+	if got, want := referenceCounts(stored.Chunks), referenceCounts(chunks); !reflect.DeepEqual(got, want) {
+		t.Fatalf("stored chunks %v, want %v", got, want)
+	}
+	if stored.Attributes.FileSize != size {
+		t.Fatalf("stored size %d, want %d", stored.Attributes.FileSize, size)
+	}
+	if base := fh.baseEntry.Load(); base == nil || base.Attributes.FileSize != size {
+		t.Fatalf("handle base %v, want the published entry", base)
+	}
+	if fh.dirtyMetadata {
+		t.Fatal("the handle is still dirty")
+	}
+	local, _, err := wfs.metaCache.FindEntry(context.Background(), util.FullPath("/file"))
+	if err != nil || local == nil {
+		t.Fatalf("local view of /file: %v", err)
+	}
+	if local.FileSize != size || !bytes.Equal(local.Content, content) {
+		t.Fatalf("local view of /file has size %d and content %q, want %d and %q", local.FileSize, local.Content, size, content)
+	}
+}
+
+// The filer stores the create and its answer is lost; the mount sends it
+// again and is refused over the entry it stored itself. The create happened:
+// close succeeds, and the mount shows the file whole.
+func TestCreateWhoseAnswerWasLostSucceeds(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		chunks  []*filer_pb.FileChunk
+		content []byte
+	}{
+		{"chunks", []*filer_pb.FileChunk{lostCreateChunk(1), lostCreateChunk(2)}, nil},
+		{"inline content", nil, []byte("generation")},
+		{"empty, as touch leaves it", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newLostCreateFiler(nil)
+			fake.lose.Store(1)
+			wfs, fh := newLostCreate(t, fake, tc.chunks, tc.content)
+			size := fh.GetEntry().GetEntry().Attributes.FileSize
+
+			if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+				t.Fatalf("flush = %v, want OK: the first send stored the create", code)
+			}
+			if got := fake.creates.Load(); got != 3 {
+				t.Fatalf("creates sent = %d, want 3 (lost, refused, published over it)", got)
+			}
+			requirePublished(t, wfs, fake, fh, tc.chunks, size)
+		})
+	}
+}
+
+// The flush whose create was stored and lost failed (the filer stopped
+// answering), and a later flush, Release's say, is refused at once. The
+// handle remembers what the failed flush sent: the entry is its own, also
+// when the handle has written more since.
+func TestCreateWhoseAnswerWasLostInAnEarlierFlushSucceeds(t *testing.T) {
+	for _, more := range []bool{false, true} {
+		t.Run(map[bool]string{false: "nothing written since", true: "written since"}[more], func(t *testing.T) {
+			first := []*filer_pb.FileChunk{lostCreateChunk(1), lostCreateChunk(2)}
+			fake := newLostCreateFiler(nil)
+			fake.lose.Store(1)
+			fake.afterLost = func(s *lostCreateFiler) { s.stalled.Store(true) }
+			wfs, fh := newLostCreate(t, fake, first, nil)
+
+			if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code == fuse.OK {
+				t.Fatal("the first flush succeeded; the test needs it to fail after its lost create")
+			}
+			fake.stalled.Store(false)
+			chunks := first
+			if more {
+				chunks = append(append([]*filer_pb.FileChunk{}, first...), lostCreateChunk(3))
+				fh.UpdateEntry(func(e *filer_pb.Entry) {
+					e.Chunks = chunks
+					e.Attributes.FileSize = filer.TotalSize(chunks)
+				})
+			}
+			size := fh.GetEntry().GetEntry().Attributes.FileSize
+			fh.dirtyMetadata = true
+
+			if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+				t.Fatalf("second flush = %v, want OK: the first flush stored the create", code)
+			}
+			requirePublished(t, wfs, fake, fh, chunks, size)
+		})
+	}
+}
+
+// Whatever does not prove the stored entry the handle's keeps the refusal.
+func TestCreateWhoseAnswerWasLostKeepsTheRefusalWithoutProof(t *testing.T) {
+	mine := []*filer_pb.FileChunk{lostCreateChunk(1), lostCreateChunk(2)}
+	for _, tc := range []struct {
+		name    string
+		content []byte
+		// replace turns what the lost create stored into another client's
+		// file before the mount sends the create again.
+		replace func(stored *filer_pb.Entry)
+	}{
+		{name: "another file", replace: func(e *filer_pb.Entry) {
+			e.Attributes.Inode++
+			e.Chunks = []*filer_pb.FileChunk{lostCreateChunk(9)}
+		}},
+		{name: "another creation time", replace: func(e *filer_pb.Entry) { e.Attributes.Crtime++ }},
+		// The same path in the same second gives the same inode and
+		// creation time; a chunk the handle never sent is another's.
+		{name: "a chunk the handle never sent", replace: func(e *filer_pb.Entry) {
+			e.Chunks = append(e.Chunks, lostCreateChunk(9))
+		}},
+		{name: "other inline content of the same size", content: []byte("mine"), replace: func(e *filer_pb.Entry) {
+			e.Content = []byte("mind")
+		}},
+		{name: "a directory", replace: func(e *filer_pb.Entry) { e.IsDirectory = true }},
+		// The create landed and another client changed the file since: the
+		// handle's entry must not be published over the change.
+		{name: "a peer's rewrite in place since, same size and second", replace: func(e *filer_pb.Entry) {
+			rewritten := lostCreateChunk(2)
+			rewritten.Fid.FileKey = 66
+			e.Chunks = []*filer_pb.FileChunk{e.Chunks[0], rewritten}
+		}},
+		{name: "a peer's chmod since", replace: func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 }},
+		{name: "a peer's truncate since", replace: func(e *filer_pb.Entry) {
+			e.Chunks = e.Chunks[:1]
+			e.Attributes.FileSize = filer.TotalSize(e.Chunks)
+			e.Attributes.Mtime++
+		}},
+		{name: "a peer's utimes since", replace: func(e *filer_pb.Entry) { e.Attributes.Mtime += 60 }},
+		{name: "a peer's utimes since, within the second", replace: func(e *filer_pb.Entry) { e.Attributes.MtimeNs += 1000 }},
+		{name: "a peer's xattr since", replace: func(e *filer_pb.Entry) {
+			e.Extended = map[string][]byte{XATTR_PREFIX + "user.tag": []byte("theirs")}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newLostCreateFiler(nil)
+			fake.lose.Store(1)
+			fake.afterLost = func(s *lostCreateFiler) {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				s.entry = proto.Clone(s.entry).(*filer_pb.Entry)
+				tc.replace(s.entry)
+			}
+			chunks := mine
+			if tc.content != nil {
+				chunks = nil
+			}
+			wfs, fh := newLostCreate(t, fake, chunks, tc.content)
+
+			if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code == fuse.OK {
+				t.Fatalf("flush = OK over another client's entry %v", fake.stored())
+			}
+			if fh.baseEntry.Load() != nil {
+				t.Fatal("the handle took another client's entry as its base")
+			}
+		})
+	}
+}
+
+// One Service address, a filer per connection. The create's answer is lost
+// on the filer that stored it, and the cached channel stays on that filer: it
+// answers the retry, but no lookup since. The lookup runs on connections of
+// its own, and the next one reaches a filer that answers.
+func TestCreateWhoseAnswerWasLostBehindOneServiceAddress(t *testing.T) {
+	store := &contentFlushConditionFiler{}
+	stalled, healthy := newLostCreateFiler(store), newLostCreateFiler(store)
+	stalled.lose.Store(1)
+	stalled.keepChannel = true
+	stalled.stallLookups = true
+	chunks := []*filer_pb.FileChunk{lostCreateChunk(1), lostCreateChunk(2)}
+	wfs, fh := newLostCreate(t, stalled, chunks, nil)
+	wfs.option.FilerAddresses = []pb.ServerAddress{roundRobinProxy(t, listenFiler(t, stalled), listenFiler(t, healthy))}
+	size := fh.GetEntry().GetEntry().Attributes.FileSize
+
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code != fuse.OK {
+		t.Fatalf("flush = %v, want OK", code)
+	}
+	if stalled.creates.Load() < 2 || healthy.creates.Load() != 0 || healthy.lookups.Load() == 0 {
+		t.Fatalf("creates on the stalled filer %d and on the healthy one %d, lookups on the healthy one %d: the test did not run the path it models",
+			stalled.creates.Load(), healthy.creates.Load(), healthy.lookups.Load())
+	}
+	requirePublished(t, wfs, stalled, fh, chunks, size)
+}
+
+// A close's commit budget is what the lookup has left after the lost answer
+// and the resend, here less than one call bound. The lookup splits what
+// remains over its attempts, so a new connection that reaches a filer still
+// answers in time after one that reached a stalled filer.
+func TestCreateWhoseAnswerWasLostFitsItsLookupInTheFlushBudget(t *testing.T) {
+	store := &contentFlushConditionFiler{}
+	stalled, lookupStalled, healthy := newLostCreateFiler(store), newLostCreateFiler(store), newLostCreateFiler(store)
+	stalled.lose.Store(1)
+	stalled.keepChannel = true
+	stalled.stallLookups = true
+	lookupStalled.stallLookups = true
+	chunks := []*filer_pb.FileChunk{lostCreateChunk(1)}
+	wfs, fh := newLostCreate(t, stalled, chunks, nil)
+	wfs.filerCallTimeout = 2 * time.Second
+	wfs.option.FilerAddresses = []pb.ServerAddress{roundRobinProxy(t, listenFiler(t, stalled), listenFiler(t, lookupStalled), listenFiler(t, healthy))}
+
+	// The resend waits RetryOnError's first second; 1.2 s of the budget
+	// remain for the lookup, less than the 2 s call bound.
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 2200*time.Millisecond); code != fuse.OK {
+		t.Fatalf("flush = %v, want OK within the budget", code)
+	}
+	if lookupStalled.lookups.Load() == 0 || healthy.lookups.Load() == 0 {
+		t.Fatalf("lookups on the stalled filer %d, on the healthy one %d: the test did not run the path it models", lookupStalled.lookups.Load(), healthy.lookups.Load())
+	}
+	requirePublished(t, wfs, stalled, fh, chunks, filer.TotalSize(chunks))
+}
+
+// A create refused at its first send never reached the filer: the entry is
+// another's whatever it looks like, and nothing is looked up.
+func TestCreateRefusedWithoutALostAnswerLooksNothingUp(t *testing.T) {
+	fake := newLostCreateFiler(nil)
+	wfs, fh := newLostCreate(t, fake, nil, nil)
+	// An empty file at the same path from the same second: it would pass for
+	// the handle's by its identity.
+	lookalike := proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry)
+	fake.put(lookalike)
+
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code == fuse.OK {
+		t.Fatal("flush = OK over an entry no send of this create stored")
+	}
+	if got := fake.lookups.Load(); got != 0 {
+		t.Fatalf("lookups = %d, want none", got)
+	}
+}
+
+// A filer that does not answer the lookup keeps the refusal, within the
+// lookup's bound.
+func TestCreateWhoseAnswerWasLostKeepsTheRefusalWhenNoFilerAnswers(t *testing.T) {
+	fake := newLostCreateFiler(nil)
+	fake.stallLookups = true
+	fake.lose.Store(1)
+	wfs, fh := newLostCreate(t, fake, []*filer_pb.FileChunk{lostCreateChunk(1)}, nil)
+	start := time.Now()
+	if code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0); code == fuse.OK {
+		t.Fatal("flush = OK although no filer answered the lookup")
+	}
+	// The resend after the lost answer waits a second in RetryOnError; the
+	// lookup adds at most askAgainAttempts call bounds.
+	if elapsed, bound := time.Since(start), 6*time.Second+askAgainAttempts*wfs.filerCallTimeout; elapsed > bound {
+		t.Fatalf("flush took %v, want at most %v", elapsed, bound)
+	}
+}
+
+func TestStoredBySend(t *testing.T) {
+	sent := &filer_pb.Entry{Name: "f", Chunks: []*filer_pb.FileChunk{lostCreateChunk(1), lostCreateChunk(2)},
+		Extended:   map[string][]byte{XATTR_PREFIX + "user.a": []byte("1")},
+		Attributes: &filer_pb.FuseAttributes{Inode: 42, Crtime: 7, Mtime: 8, FileMode: 0o644, Uid: 2000, Gid: 20, FileSize: 200}}
+	with := func(edit func(*filer_pb.Entry)) *filer_pb.Entry {
+		e := proto.Clone(sent).(*filer_pb.Entry)
+		if edit != nil {
+			edit(e)
+		}
+		return e
+	}
+	for _, tc := range []struct {
+		name   string
+		stored *filer_pb.Entry
+		want   bool
+	}{
+		{"what was sent", with(nil), true},
+		{"with the filer's stamps", with(func(e *filer_pb.Entry) {
+			e.CommitTsNs = 99
+			e.Attributes.Ctime, e.Attributes.Atime = 9, 9
+			e.Extended["filer-internal"] = []byte("x")
+		}), true},
+		{"a chunk the filer dropped as covered", with(func(e *filer_pb.Entry) { e.Chunks = e.Chunks[1:] }), true},
+		{"a chunk not sent", with(func(e *filer_pb.Entry) { e.Chunks = append(e.Chunks, lostCreateChunk(6)) }), false},
+		{"a chunk rewritten in place by another", with(func(e *filer_pb.Entry) {
+			rewritten := lostCreateChunk(2)
+			rewritten.Fid.FileKey = 66
+			e.Chunks[1] = rewritten
+		}), false},
+		{"another inode", with(func(e *filer_pb.Entry) { e.Attributes.Inode++ }), false},
+		{"another creation time", with(func(e *filer_pb.Entry) { e.Attributes.Crtime++ }), false},
+		{"another mode", with(func(e *filer_pb.Entry) { e.Attributes.FileMode = 0o600 }), false},
+		{"a symlink", with(func(e *filer_pb.Entry) { e.Attributes.FileMode |= uint32(1 << 27) }), false},
+		{"another symlink target", with(func(e *filer_pb.Entry) { e.Attributes.SymlinkTarget = "/elsewhere" }), false},
+		{"another owner", with(func(e *filer_pb.Entry) { e.Attributes.Uid++ }), false},
+		{"another group", with(func(e *filer_pb.Entry) { e.Attributes.Gid++ }), false},
+		{"another modification time", with(func(e *filer_pb.Entry) { e.Attributes.Mtime++ }), false},
+		{"another modification time within the second", with(func(e *filer_pb.Entry) { e.Attributes.MtimeNs++ }), false},
+		{"another size", with(func(e *filer_pb.Entry) { e.Attributes.FileSize = 300 }), false},
+		{"other inline content", with(func(e *filer_pb.Entry) { e.Content = []byte("x") }), false},
+		{"another user xattr value", with(func(e *filer_pb.Entry) { e.Extended[XATTR_PREFIX+"user.a"] = []byte("2") }), false},
+		{"a user xattr more", with(func(e *filer_pb.Entry) { e.Extended[XATTR_PREFIX+"user.b"] = []byte("1") }), false},
+		{"a user xattr less", with(func(e *filer_pb.Entry) { delete(e.Extended, XATTR_PREFIX+"user.a") }), false},
+		{"a hard link", with(func(e *filer_pb.Entry) { e.HardLinkId = []byte("h") }), false},
+		{"a remote object", with(func(e *filer_pb.Entry) { e.RemoteEntry = &filer_pb.RemoteEntry{} }), false},
+		{"a directory", with(func(e *filer_pb.Entry) { e.IsDirectory = true }), false},
+		{"nothing", nil, false},
+	} {
+		if got := storedBySend(tc.stored, sent); got != tc.want {
+			t.Errorf("%s: storedBySend = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	inodeless := with(func(e *filer_pb.Entry) { e.Attributes.Inode = 0 })
+	if storedBySend(inodeless, inodeless) {
+		t.Error("an entry sent without an inode passed for the handle's")
+	}
+}
+
+// A failed flush of an unpublished create keeps a copy of the entry it sent,
+// the newest few of them; one over a published base keeps none. (Which flush
+// counts as failed, mayStore, is the end-to-end tests' to show.)
+func TestFailedFlushKeepsTheEntryOfAnUnpublishedCreate(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	fh, _ := openUnpublishedCreate(t, wfs, util.FullPath("/file"), nil)
+	entry := &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{Inode: 42}}
+	fh.noteFailedFlush(nil, nil, entry)
+	entry.Attributes.Inode = 43
+	if sends := fh.markSince(nil).sends; len(sends) != 1 || sends[0].Attributes.Inode != 42 {
+		t.Fatalf("sends %v, want a copy of the entry sent", sends)
+	}
+	for size := uint64(1); size <= maxFailedFolds+1; size++ {
+		fh.noteFailedFlush(nil, nil, &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{Inode: 42, FileSize: size}})
+	}
+	sends := fh.markSince(nil).sends
+	if len(sends) != maxFailedFolds || sends[len(sends)-1].Attributes.FileSize != maxFailedFolds+1 || sends[0].Attributes.FileSize != 2 {
+		t.Fatalf("kept %d sends from size %d to %d, want the newest %d", len(sends), sends[0].Attributes.FileSize, sends[len(sends)-1].Attributes.FileSize, maxFailedFolds)
+	}
+	base := &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{Inode: 42}}
+	fh.baseEntry.Store(base)
+	fh.noteFailedFlush(nil, nil, entry)
+	if sends := fh.markSince(base).sends; len(sends) != 0 {
+		t.Fatalf("sends over a published base %v, want none", sends)
+	}
+}
