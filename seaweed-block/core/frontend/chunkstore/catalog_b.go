@@ -261,6 +261,13 @@ func (c *BCatalog) DeleteVolume(ctx context.Context, v VolumeRef, auth layout.De
 	return skipped, s.deleteSnapshotOperations(ctx)
 }
 
+// RecordedSource is a delete authority that also names the restore source
+// the volume's durable record holds (ok false for a volume that is not a
+// restore target).
+type RecordedSource interface {
+	RecordedSource(ctx context.Context) (src VolumeRef, ok bool, err error)
+}
+
 // foreignOwners returns the volumes, other than h's own, whose chunks a
 // root in h names, from the references themselves.
 //

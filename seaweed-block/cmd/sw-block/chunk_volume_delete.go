@@ -80,6 +80,11 @@ type masterAuthority struct {
 	req *control.MarkVolumeDeletingRequest
 }
 
+// RecordedSource names the restore source of the volume's master record.
+func (m *masterAuthority) RecordedSource(ctx context.Context) (chunkstore.VolumeRef, bool, error) {
+	return chunkstore.VolumeRef{}, false, nil
+}
+
 func (m *masterAuthority) Reserve(ctx context.Context) error {
 	_, err := m.lc.ReserveVolumeDeletion(ctx, m.req)
 	return authorityErr(err)
