@@ -105,6 +105,14 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
 		return fuse.OK
 	}
+	if _, ok := input.GetSize(); ok && fh != nil {
+		// A truncate publishes through the ordinary flush: under -dlm the
+		// handle takes its lock first. Before the handle's locks: it flushes.
+		if st := wfs.lockAppendHandleForChange(fh, input.Uid, input.Gid); st != fuse.OK {
+			return st
+		}
+		entry = fh.GetEntry().GetEntry()
+	}
 	if size, ok := input.GetSize(); ok && fh != nil && fh.dirtyPages.HasWrites() && size < filer.FileSize(entry) {
 		// The truncation below trims chunks; dirty pages it cannot see. Left
 		// alone, pages beyond the new size come back with the next flush and

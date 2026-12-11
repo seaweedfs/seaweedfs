@@ -31,6 +31,13 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 		return fuse.EBADF
 	}
 
+	if in.Mode&FALLOC_FL_KEEP_SIZE == 0 {
+		// A fallocate that grows the file publishes through the ordinary
+		// flush: under -dlm the handle takes its lock first.
+		if st := wfs.lockAppendHandleForChange(fh, in.Uid, in.Gid); st != fuse.OK {
+			return st
+		}
+	}
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Fallocate", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	if wfs.shuttingDown.Load() {
