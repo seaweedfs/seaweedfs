@@ -229,7 +229,9 @@ func (wfs *WFS) renameOutcome(ctx context.Context, request *filer_pb.StreamRenam
 				answered = true // the source is still there
 				return nil
 			}
-			if attemptCtx.Err() != nil || util.IsTransientError(err) {
+			// A filer that saw the deadline pass first sends DeadlineExceeded
+			// before attemptCtx expires here.
+			if attemptCtx.Err() != nil || renameAnswerLost(err) || util.IsTransientError(err) {
 				return errRenameOutcomeUnanswered
 			}
 			answered = true // the filer's own failure; asking again would not change it

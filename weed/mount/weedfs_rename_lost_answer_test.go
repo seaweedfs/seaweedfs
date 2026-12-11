@@ -42,6 +42,10 @@ type lostRenameFiler struct {
 	// many lookups only.
 	stallLookups      bool
 	stallFirstLookups int32
+	// expireFirstLookups answers that many lookups at once with the
+	// DeadlineExceeded a filer sends when the call's deadline passes there
+	// before it does at the caller.
+	expireFirstLookups int32
 	// refuseLookups answers every lookup with a failure of the filer's own.
 	refuseLookups bool
 	// firstEventOnly makes a rename lost on the mux deliver its first event,
@@ -139,6 +143,9 @@ func (s *lostRenameFiler) LookupDirectoryEntry(ctx context.Context, r *filer_pb.
 	if s.stallLookups || n <= s.stallFirstLookups {
 		<-ctx.Done()
 		return nil, ctx.Err()
+	}
+	if n <= s.expireFirstLookups {
+		return nil, status.Error(codes.DeadlineExceeded, "context deadline exceeded")
 	}
 	resp, err := s.renameRaceFiler.LookupDirectoryEntry(ctx, r)
 	if resp != nil {
@@ -501,19 +508,32 @@ func TestRenameOutcomeStaysWithinItsBound(t *testing.T) {
 // earlier in the walk must not end the asking when the filer after it merely
 // did not answer, and answers the next time.
 func TestRenameOutcomeAsksAgainAfterAWalkEndingUnanswered(t *testing.T) {
-	store := newLostRenameStore()
-	store.entries["/final"] = lostRenameFile("final", lostRenameInode)
-	refusing := &lostRenameFiler{renameRaceFiler: store, refuseLookups: true}
-	slow := &lostRenameFiler{renameRaceFiler: store, stallFirstLookups: 1}
-	wfs := newInvalidateTestWFS(t)
-	wfs.filerCallTimeout = 200 * time.Millisecond
-	wfs.option.FilerAddresses = []pb.ServerAddress{listenFiler(t, refusing), listenFiler(t, slow)}
+	for _, tc := range []struct {
+		name string
+		slow func(store *renameRaceFiler) *lostRenameFiler
+	}{
+		{"stalled", func(store *renameRaceFiler) *lostRenameFiler {
+			return &lostRenameFiler{renameRaceFiler: store, stallFirstLookups: 1}
+		}},
+		{"expired at the filer", func(store *renameRaceFiler) *lostRenameFiler {
+			return &lostRenameFiler{renameRaceFiler: store, expireFirstLookups: 1}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newLostRenameStore()
+			store.entries["/final"] = lostRenameFile("final", lostRenameInode)
+			refusing := &lostRenameFiler{renameRaceFiler: store, refuseLookups: true}
+			wfs := newInvalidateTestWFS(t)
+			wfs.filerCallTimeout = 200 * time.Millisecond
+			wfs.option.FilerAddresses = []pb.ServerAddress{listenFiler(t, refusing), listenFiler(t, tc.slow(store))}
 
-	moved := wfs.renameOutcome(context.Background(), &filer_pb.StreamRenameEntryRequest{
-		OldDirectory: "/", OldName: "tmp", NewDirectory: "/", NewName: "final",
-	})
-	if moved.GetAttributes().GetInode() != lostRenameInode {
-		t.Fatalf("renameOutcome = %v, want the entry at /final from the second walk", moved)
+			moved := wfs.renameOutcome(context.Background(), &filer_pb.StreamRenameEntryRequest{
+				OldDirectory: "/", OldName: "tmp", NewDirectory: "/", NewName: "final",
+			})
+			if moved.GetAttributes().GetInode() != lostRenameInode {
+				t.Fatalf("renameOutcome = %v, want the entry at /final from the second walk", moved)
+			}
+		})
 	}
 }
 
