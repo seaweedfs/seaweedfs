@@ -824,12 +824,7 @@ func (i *InodeToPath) MovePath(sourcePath, targetPath util.FullPath, fileInode u
 		// outside this lock would race a concurrent move to the same target.
 		return 0, 0
 	}
-	targetInode, targetFound := i.path2inode[targetPath]
-	if targetFound {
-		i.removePathFromInode2Path(targetInode, targetPath)
-		delete(i.path2inode, targetPath)
-		i.dropDirPath(targetInode)
-	}
+	targetInode = i.dropMovedOver(targetPath)
 	if !sourceFound {
 		return 0, targetInode
 	}
@@ -855,6 +850,32 @@ func (i *InodeToPath) MovePath(sourcePath, targetPath util.FullPath, fileInode u
 		glog.Errorf("MovePath %s to %s: sourceInode %d not found", sourcePath, targetPath, sourceInode)
 	}
 	return
+}
+
+// MoveForgotten moves the retained path of fileInode, forgotten at sourcePath,
+// to targetPath, as MovePath does for a source the table no longer maps. A
+// name the table maps at sourcePath stays, whatever its number.
+func (i *InodeToPath) MoveForgotten(sourcePath, targetPath util.FullPath, fileInode uint64) bool {
+	i.Lock()
+	defer i.Unlock()
+	if _, live := i.path2inode[sourcePath]; live || fileInode == 0 || !i.moveForgotten(sourcePath, targetPath, fileInode) {
+		return false
+	}
+	i.dropMovedOver(targetPath)
+	return true
+}
+
+// dropMovedOver drops the name a rename moved over, returning its inode, 0 if
+// the table did not map it. Requires the table lock.
+func (i *InodeToPath) dropMovedOver(targetPath util.FullPath) uint64 {
+	targetInode, targetFound := i.path2inode[targetPath]
+	if !targetFound {
+		return 0
+	}
+	i.removePathFromInode2Path(targetInode, targetPath)
+	delete(i.path2inode, targetPath)
+	i.dropDirPath(targetInode)
+	return targetInode
 }
 
 // Forget drops nlookup references. onRelease, if given, runs at the moment the
