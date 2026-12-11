@@ -748,6 +748,14 @@ func TestSameRenamedFile(t *testing.T) {
 		}
 		return entry
 	}
+	symlink := func(target string) *filer_pb.Entry {
+		return file(func(e *filer_pb.Entry) {
+			e.Content = nil
+			e.Attributes.FileSize = 0
+			e.Attributes.FileMode = uint32(os.FileMode(0o777) | os.ModeSymlink)
+			e.Attributes.SymlinkTarget = target
+		})
+	}
 	inodeless := func(edit func(*filer_pb.Entry)) *filer_pb.Entry {
 		return file(func(e *filer_pb.Entry) {
 			e.Attributes.Inode = 0
@@ -774,6 +782,9 @@ func TestSameRenamedFile(t *testing.T) {
 		{"other creation time", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.Crtime++ }), false},
 		{"inode on one side only", inodeless(nil), file(nil), false},
 		{"symlink at the destination", file(nil), file(func(e *filer_pb.Entry) { e.Attributes.FileMode |= uint32(1 << 27) }), false},
+		{"same symlink", symlink("a"), symlink("a"), true},
+		// Another mount's symlink made at the same path in the same second.
+		{"symlink to another target", symlink("a"), symlink("b"), false},
 		{"other hard link", file(func(e *filer_pb.Entry) { e.HardLinkId = []byte("a") }), file(func(e *filer_pb.Entry) { e.HardLinkId = []byte("b") }), false},
 		{"inodeless", inodeless(nil), inodeless(nil), false},
 		{"directory", file(func(e *filer_pb.Entry) { e.IsDirectory = true }), file(func(e *filer_pb.Entry) { e.IsDirectory = true }), false},

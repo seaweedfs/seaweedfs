@@ -304,8 +304,9 @@ func (wfs *WFS) renameOutcome(ctx context.Context, request *filer_pb.StreamRenam
 // inode and creation time tell the file apart from one put there by anyone
 // else, but for one created at the same path in the same second, which gets
 // the same two; its own write time, to the nanosecond, and size tell that one
-// apart. A destination written since the move fails the test as well, and the
-// rename keeps its failure. An entry stored without an inode proves nothing:
+// apart. A symlink is stamped to the second only, so its target does. A
+// destination written since the move fails the test as well, and the rename
+// keeps its failure. An entry stored without an inode proves nothing:
 // its creation time has one-second steps, and small files of one job, empty
 // markers above all, share their content.
 func sameRenamedFile(source, moved *filer_pb.Entry) bool {
@@ -319,7 +320,8 @@ func sameRenamedFile(source, moved *filer_pb.Entry) bool {
 	return a.Inode != 0 && a.Inode == b.Inode && a.Crtime == b.Crtime &&
 		os.FileMode(a.FileMode)&os.ModeType == os.FileMode(b.FileMode)&os.ModeType &&
 		bytes.Equal(source.HardLinkId, moved.HardLinkId) &&
-		a.Mtime == b.Mtime && a.MtimeNs == b.MtimeNs && filer.FileSize(source) == filer.FileSize(moved)
+		a.Mtime == b.Mtime && a.MtimeNs == b.MtimeNs && filer.FileSize(source) == filer.FileSize(moved) &&
+		a.SymlinkTarget == b.SymlinkTarget
 }
 
 // renameSource is the entry a rename of oldPath moves, as this mount knows it
