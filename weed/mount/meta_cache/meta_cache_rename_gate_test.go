@@ -236,3 +236,62 @@ func TestBufferedRemovalLeavesAFilePutAtTheNameSince(t *testing.T) {
 		})
 	}
 }
+
+// A file put at the name between the replay's check of a buffered removal and
+// its apply is refused by the apply, and the build must not then report it
+// removed.
+func TestBufferedRemovalRefusedAsItAppliesInvalidatesNothing(t *testing.T) {
+	mc, _, _, invalidations := newTestMetaCache(t, map[util.FullPath]bool{"/": true})
+	defer mc.Shutdown()
+	ctx := context.Background()
+
+	entry := func(mtimeNs int32) *filer.Entry {
+		return &filer.Entry{FullPath: "/dir/src", Attr: filer.Attr{Crtime: time.Unix(1, 0), Mtime: time.Unix(1, int64(mtimeNs)), Mode: 0100644, FileSize: 3, Inode: 42}}
+	}
+	const sourceMtimeNs, otherMtimeNs = 1, 2
+	if err := mc.BeginDirectoryBuild(ctx, "/dir"); err != nil {
+		t.Fatalf("begin build: %v", err)
+	}
+	replaced := false
+	options := LocalMetadataResponseApplyOptions
+	options.OldEntryIs = func(cached *filer_pb.Entry) bool {
+		if cached.GetAttributes().GetMtimeNs() != sourceMtimeNs {
+			return false
+		}
+		if !replaced {
+			replaced = true
+			if err := mc.localStore.InsertEntry(ctx, entry(otherMtimeNs)); err != nil {
+				t.Errorf("put the other file: %v", err)
+			}
+		}
+		return true
+	}
+	if err := mc.ApplyMetadataResponseOwned(ctx, &filer_pb.SubscribeMetadataResponse{
+		Directory:         "/dir",
+		EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: "src"}},
+	}, options); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if err := mc.doBatchInsertEntries(ctx, []*filer.Entry{entry(sourceMtimeNs)}); err != nil {
+		t.Fatalf("listing insert: %v", err)
+	}
+
+	mc.WaitForEntryInvalidations()
+	invalidatedBefore := len(invalidations.paths())
+	if err := mc.CompleteDirectoryBuild(ctx, "/dir", 0, nil); err != nil {
+		t.Fatalf("complete build: %v", err)
+	}
+	mc.WaitForEntryInvalidations()
+
+	if !replaced {
+		t.Fatal("the replay never checked the removal's source")
+	}
+	if found, _, _ := mc.FindEntry(ctx, "/dir/src"); found == nil || found.Attr.Mtime.Nanosecond() != otherMtimeNs {
+		t.Fatalf("the removal took the file put at the name since: %+v", found)
+	}
+	for _, path := range invalidations.paths()[invalidatedBefore:] {
+		if path == "/dir/src" {
+			t.Errorf("the build invalidated %s for a removal its apply refused", path)
+		}
+	}
+}

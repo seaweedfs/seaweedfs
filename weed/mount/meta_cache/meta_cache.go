@@ -1248,7 +1248,7 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 
 	immediateEvents, bufferedEvents := mc.routeMetadataResponse(resp)
 	if len(bufferedEvents) == 0 {
-		err := mc.applyMetadataResponseDirect(ctx, resp, options, false)
+		_, err := mc.applyMetadataResponseDirect(ctx, resp, options, false)
 		if err != nil {
 			mc.dropListingsOf(resp, options)
 		}
@@ -1257,7 +1257,7 @@ func (mc *MetaCache) applyMetadataResponseNow(ctx context.Context, resp *filer_p
 
 	var immediateErr error
 	for _, immediateEvent := range immediateEvents {
-		if immediateErr = mc.applyMetadataResponseDirect(ctx, immediateEvent, replayOptionsOf(resp, immediateEvent, options), false); immediateErr != nil {
+		if _, immediateErr = mc.applyMetadataResponseDirect(ctx, immediateEvent, replayOptionsOf(resp, immediateEvent, options), false); immediateErr != nil {
 			break
 		}
 	}
@@ -1394,12 +1394,17 @@ func isCachedFile(old *filer_pb.Entry, cached *filer.Entry) bool {
 	return attributes.Crtime == 0 || attributes.Crtime == cached.Attr.Crtime.Unix()
 }
 
-func (mc *MetaCache) applyMetadataResponseDirect(ctx context.Context, resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions, allowUncachedInsert bool) error {
-	if _, err := mc.applyMetadataResponseLocked(ctx, resp, options, allowUncachedInsert); err != nil {
-		return err
+// applyMetadataResponseDirect returns the event as it applied: resp, or what
+// is left of it once the store refused its removal.
+func (mc *MetaCache) applyMetadataResponseDirect(ctx context.Context, resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions, allowUncachedInsert bool) (*filer_pb.SubscribeMetadataResponse, error) {
+	applied, err := mc.applyMetadataResponseLocked(ctx, resp, options, allowUncachedInsert)
+	if err != nil {
+		return nil, err
 	}
-	mc.applyMetadataSideEffects(resp, options)
-	return nil
+	if applied != nil {
+		mc.applyMetadataSideEffects(applied, options)
+	}
+	return applied, nil
 }
 
 func (mc *MetaCache) applyMetadataSideEffects(resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions) {
@@ -1464,11 +1469,12 @@ func (mc *MetaCache) WaitForEntryInvalidationsWithin(timeout time.Duration) bool
 	}
 }
 
-func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions, allowUncachedInsert bool) (metadataResponseSideEffects, error) {
+func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *filer_pb.SubscribeMetadataResponse, options MetadataResponseApplyOptions, allowUncachedInsert bool) (*filer_pb.SubscribeMetadataResponse, error) {
 	message := resp.GetEventNotification()
 	if message == nil {
-		return metadataResponseSideEffects{}, nil
+		return resp, nil
 	}
+	applied := resp
 
 	var oldPath util.FullPath
 	var newPath util.FullPath
@@ -1523,6 +1529,7 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 	if oldPath != "" && options.OldEntryIs != nil {
 		if cached, err := mc.localStore.FindEntry(ctx, oldPath); err != nil || cached == nil || !options.OldEntryIs(cached.ToProtoEntry()) {
 			oldPath = ""
+			applied = metadataCreateFragment(resp)
 		}
 	}
 	// Only foreign churn counts toward section invalidation: this mount's own
@@ -1561,9 +1568,9 @@ func (mc *MetaCache) applyMetadataResponseLocked(ctx context.Context, resp *file
 	}
 	mc.Unlock()
 	if err != nil {
-		return metadataResponseSideEffects{}, err
+		return nil, err
 	}
-	return metadataResponseSideEffects{}, nil
+	return applied, nil
 }
 
 func (mc *MetaCache) beginDirectoryBuildNow(dirPath util.FullPath) error {
@@ -1646,9 +1653,11 @@ func (mc *MetaCache) completeDirectoryBuildNow(ctx context.Context, dirPath util
 		if snapshotTsNs != 0 && event.TsNs != 0 && event.TsNs <= snapshotTsNs {
 			continue
 		}
-		if err := mc.applyMetadataResponseDirect(ctx, event, replayOptions, true); err != nil {
+		applied, err := mc.applyMetadataResponseDirect(ctx, event, replayOptions, true)
+		if err != nil {
 			return err
 		}
+		state.bufferedEvents[i] = applied
 	}
 
 	mc.markCachedFn(dirPath)
