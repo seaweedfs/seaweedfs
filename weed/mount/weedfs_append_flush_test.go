@@ -31,6 +31,7 @@ type appendFiler struct {
 	appends         atomic.Int32
 	creates         atomic.Int32
 	dropAppendReply bool
+	failLookups     atomic.Bool // lookups fail as a lost connection
 }
 
 func (s *appendFiler) entry() *filer_pb.Entry {
@@ -40,6 +41,9 @@ func (s *appendFiler) entry() *filer_pb.Entry {
 }
 
 func (s *appendFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if s.failLookups.Load() {
+		return nil, status.Error(codes.Unavailable, "connection reset")
+	}
 	return &filer_pb.LookupDirectoryEntryResponse{Entry: s.entry(), LogTsNs: 5000}, nil
 }
 
@@ -96,6 +100,7 @@ var (
 	firstRecord  = []byte("record 0 by a\n")
 	peerRecord   = []byte("record 1 by b\n")
 	ownRecord    = []byte("record 2 by a\n")
+	laterRecord  = []byte("record 3 by a\n")
 	peerChunkFid = "5,01637037d6"
 )
 
@@ -213,8 +218,8 @@ func TestAppendWithLostReplyIsNeverSentAgain(t *testing.T) {
 	wfs, fh, fake := newAppendFlush(t, true)
 	fake.dropAppendReply = true
 
-	if got := flushAppendHandle(wfs, fh); got == fuse.OK {
-		t.Fatal("fsync = OK, want an error: the outcome is not known")
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO: the outcome is not known, and EAGAIN would invite a retry that finds nothing left", got)
 	}
 	if got := flushAppendHandle(wfs, fh); got != fuse.OK {
 		t.Fatalf("close after the error = %v, want OK with nothing left to publish", got)
@@ -283,5 +288,67 @@ func TestAppendOpenUnderDlmTakesNoHandleLock(t *testing.T) {
 	defer wfs.ReleaseHandle(fh.fh)
 	if fh.dlmLock != nil {
 		t.Fatal("O_APPEND open took the handle lock")
+	}
+}
+
+// The reply is lost and the read after it fails too: the handle does not know
+// whether its record is in the file. A write after that and a flush, with the
+// merge option on, store nothing: the merging flush would place the given-up
+// record and the new one at the kernel's offsets, over the peer's record and
+// over the placed one.
+func TestUnsettledAppendNeverPublishesBelowStoredEnd(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	wfs.option.ConcurrentWriteMerge = true
+	fake.dropAppendReply = true
+	fake.failLookups.Store(true)
+
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO", got)
+	}
+	fake.dropAppendReply = false
+	fake.failLookups.Store(false)
+	offset := int64(len(firstRecord) + len(ownRecord))
+	if _, err := fh.dirtyPages.AddPage(offset, laterRecord, true, time.Now().UnixNano()); err != nil {
+		t.Fatalf("AddPage: %v", err)
+	}
+	fh.dirtyMetadata, fh.dirtyContent = true, true
+
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("flush after the unknown outcome = %v, want EIO: the bytes written since are given up", got)
+	}
+	if got := fake.creates.Load(); got != 0 {
+		t.Fatalf("CreateEntry calls = %d, want 0: the ordinary flush ran", got)
+	}
+	if got := fake.appends.Load(); got != 1 {
+		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	}
+	wantFileOfThreeRecords(t, fh, fake)
+	if fh.appendUnsettled {
+		t.Fatal("the handle did not adopt the stored entry")
+	}
+}
+
+// While the stored entry cannot be read, a flush of the unsettled handle fails
+// and stores nothing.
+func TestUnsettledAppendFailsWhileEntryUnreadable(t *testing.T) {
+	wfs, fh, fake := newAppendFlush(t, true)
+	fake.dropAppendReply = true
+	fake.failLookups.Store(true)
+
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("fsync = %v, want EIO", got)
+	}
+	if size := fh.GetEntry().GetEntry().GetAttributes().GetFileSize(); size != uint64(len(firstRecord)) {
+		t.Fatalf("handle size = %d, want the base's %d: the given-up chunks stayed", size, len(firstRecord))
+	}
+	if _, err := fh.dirtyPages.AddPage(int64(len(firstRecord)), laterRecord, true, time.Now().UnixNano()); err != nil {
+		t.Fatalf("AddPage: %v", err)
+	}
+	fh.dirtyMetadata, fh.dirtyContent = true, true
+	if got := flushAppendHandle(wfs, fh); got != fuse.EIO {
+		t.Fatalf("flush with the entry unreadable = %v, want EIO", got)
+	}
+	if got := fake.creates.Load() + fake.appends.Load(); got != 1 {
+		t.Fatalf("filer writes = %d, want only the first append", got)
 	}
 }

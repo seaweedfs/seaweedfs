@@ -36,8 +36,11 @@ import (
 // not conditional, so across filers a lapse of its cluster lock still goes
 // unnoticed.
 
-// appendOutcomeError fails a flush whose append went out: the reply did not
-// come back, or the entry could not be read after it. The record may or may
+// appendOutcomeError fails a flush whose append went out: the filer answered
+// with an error or the reply did not come back, or the entry could not be read
+// after it. It reaches the application as EIO whatever it wraps (an
+// Unavailable maps to EAGAIN elsewhere, and a writer that retries on EAGAIN
+// would take the next, empty, flush for its record's). The record may or may
 // not be in the file, and it is never sent again (AppendToEntry has no request
 // id, so a second send after a lost reply places it twice): the handle gives
 // its appended bytes up and takes the stored entry. A reader that must tell a
@@ -101,7 +104,7 @@ func appendedChunks(base, entry *filer_pb.Entry) (tail []*filer_pb.FileChunk, ok
 // appendFlushBase is the acknowledged entry fh's flush appends to, when the
 // flush is an append through the filer. The caller holds the handle's lock.
 func (wfs *WFS) appendFlushBase(fh *FileHandle) (*filer_pb.Entry, bool) {
-	if wfs.option.WritebackCache || fh.dlmLock != nil || fh.nonAppendWrite || fh.appendUnsettled || !wfs.fhMap.hasAppendOpen(fh) {
+	if wfs.option.WritebackCache || fh.dlmLock != nil || fh.nonAppendWrite || !wfs.fhMap.hasAppendOpen(fh) {
 		return nil, false
 	}
 	base := fh.baseEntry.Load()
@@ -119,17 +122,29 @@ func (wfs *WFS) appendFlushBase(fh *FileHandle) (*filer_pb.Entry, bool) {
 // not an append through the filer, and the caller flushes as before. The
 // caller holds the handle's and the publication's locks.
 func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, name string, commit *commitBudget, publication *contentPublication) (handled bool, err error) {
+	path := util.NewFullPath(dir, name)
+	if fh.appendUnsettled {
+		return true, wfs.settleAppend(ctx, fh, path)
+	}
 	base, ok := wfs.appendFlushBase(fh)
 	if !ok {
 		return false, nil
 	}
-	// doFlush uploaded the pages before taking these locks. A write that
-	// landed since is in no chunk yet, or still uploading, and a writeback
-	// upload retries until storage recovers: rather than wait for it under
-	// the handle lock, this flush goes the ordinary way. With the lock held
-	// no write lands from here on.
-	if fh.pageWrites.Load() != publication.writes || fh.dirtyPages.HasPendingUploads() {
+	// doFlush uploaded the pages before taking these locks; a write that
+	// landed since is in no chunk yet, or still uploading. With the handle
+	// lock held no write lands from here on: buffered pages are uploaded
+	// here, as the chunk merge does. An upload in flight is not waited for
+	// under the lock (a writeback upload retries until storage recovers), and
+	// that flush goes the ordinary way. This is the one window where an
+	// O_APPEND record can reach the entry-equal flush, refused or, with the
+	// merge option, placed at the kernel's offset.
+	if fh.dirtyPages.HasPendingUploads() {
 		return false, nil
+	}
+	if fh.pageWrites.Load() != publication.writes {
+		if err := fh.dirtyPages.FlushData(); err != nil {
+			return true, &pageUploadError{err: err}
+		}
 	}
 	var entry *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { entry = proto.Clone(e).(*filer_pb.Entry) })
@@ -137,7 +152,6 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	if !ok {
 		return false, nil
 	}
-	path := util.NewFullPath(dir, name)
 	request := &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name, Chunks: tail}
 	callCtx, end := commit.begin(ctx)
 	err = wfs.appendToEntryOnce(callCtx, request)
@@ -146,15 +160,12 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 		// A filer without the call placed nothing: flush as before.
 		return false, nil
 	}
-	if filer_pb.IsFilerVerdict(err) {
-		// Refused, nothing placed: the handle keeps its bytes for a later
-		// flush, as an ordinary flush the filer refused does.
-		glog.Errorf("append %s fh %d through the filer: %v", path, fh.fh, err)
-		return true, err
-	}
 
-	// From here the record may be in the file: the bytes are given up
-	// whatever happens below, or a later flush would append them again.
+	// From here the record may be in the file. AppendToEntryResponse carries
+	// no error code, so a refusal (WORM, scope, a lost lock) cannot be told
+	// from a lost reply, and every error is an unknown outcome. The bytes
+	// are given up whatever happens below, or a later flush would publish
+	// them again. The chunks of a record that was never placed are orphans.
 	fh.ResetDirtyPages()
 	wfs.dropKernelFileCache(fh.inode)
 	if err != nil {
@@ -162,8 +173,13 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	}
 	stored, version, lookupErr := wfs.lookupFilerEntry(ctx, path)
 	if lookupErr != nil {
-		// The chunks the handle holds past its base are not known to be the
-		// file's: until an entry is adopted, no flush appends them.
+		// The handle's chunks past its base are not known to be the file's:
+		// they leave its entry, and every flush reads the stored entry first
+		// until one is adopted.
+		fh.UpdateEntry(func(e *filer_pb.Entry) {
+			e.Chunks = proto.Clone(base).(*filer_pb.Entry).Chunks
+			e.Attributes.FileSize = base.GetAttributes().GetFileSize()
+		})
 		fh.appendUnsettled = true
 		fh.chunkViewStale.Store(true)
 		if err == nil {
@@ -171,6 +187,35 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 		}
 		return true, &appendOutcomeError{err: err}
 	}
+	wfs.adoptAppendedEntry(fh, path, stored, version)
+	if err != nil {
+		return true, &appendOutcomeError{err: err}
+	}
+	return true, nil
+}
+
+// settleAppend reads the stored entry for a handle whose last append's outcome
+// is unknown and adopts it. Bytes written since are given up with an error:
+// they were written at the kernel's offset over an entry the handle no longer
+// knows, and no flush of this handle stores a chunk below the stored end.
+func (wfs *WFS) settleAppend(ctx context.Context, fh *FileHandle, path util.FullPath) error {
+	stored, version, err := wfs.lookupFilerEntry(ctx, path)
+	if err != nil {
+		return &appendOutcomeError{err: err}
+	}
+	wrote := fh.dirtyContent
+	fh.ResetDirtyPages()
+	wfs.dropKernelFileCache(fh.inode)
+	wfs.adoptAppendedEntry(fh, path, stored, version)
+	if wrote {
+		return &appendOutcomeError{err: errors.New("bytes written after an append of unknown outcome are given up")}
+	}
+	return nil
+}
+
+// adoptAppendedEntry installs the entry the filer holds after an append as
+// the handle's entry and base.
+func (wfs *WFS) adoptAppendedEntry(fh *FileHandle, path util.FullPath, stored *filer_pb.Entry, version entryVersion) {
 	filer_pb.AfterEntryDeserialization(stored.Chunks)
 	wfs.readAuth.Track(path, stored.Chunks)
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
@@ -184,10 +229,6 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	fh.setAuthoritativeBase(proto.Clone(stored).(*filer_pb.Entry))
 	fh.advanceEntryVersion(version.tsNs, version.signature)
 	fh.appendUnsettled = false
-	if err != nil {
-		return true, &appendOutcomeError{err: err}
-	}
-	return true, nil
 }
 
 // appendToEntryOnce sends request to one filer, once: withFilerClient retries

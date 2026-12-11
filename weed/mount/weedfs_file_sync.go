@@ -269,6 +269,9 @@ func flushErrorToFuseStatus(err error) fuse.Status {
 	if errors.As(err, &upload) {
 		return writeErrorToFuseStatus(upload.err)
 	}
+	if isAppendOutcomeError(err) {
+		return fuse.EIO
+	}
 	return grpcErrorToFuseStatus(err)
 }
 
