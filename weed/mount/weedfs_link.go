@@ -181,6 +181,11 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		},
 		Signatures:               []int32{wfs.signature},
 		SkipCheckParentDirectory: true,
+		// link(2) fails on a name that exists. Without OExcl the filer stores
+		// a duplicate as an update: a file another mount created there, which
+		// this mount has not seen yet, would become the link, and the filer
+		// would delete the file's data.
+		OExcl: true,
 	}
 
 	// apply changes to the filer, and also apply to local metaCache
@@ -249,13 +254,43 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(oldParentPath))
 		}
 	}
+	newEntryPath := newParentPath.Child(name)
 	var linkVersionTsNs int64
 	var linkSignature int32
 	var linkedEntry *filer_pb.Entry
 	if err == nil {
 		var createResp *filer_pb.CreateEntryResponse
+		var createEvent *filer_pb.SubscribeMetadataResponse
 		createResp, err = wfs.streamCreateEntry(context.Background(), request)
-		if err != nil {
+		if err == nil {
+			linkVersionTsNs = ackVersionTsNs(createResp)
+			linkSignature = createResp.GetLogSignature()
+			createEvent = createResp.GetMetadataEvent()
+			if createEvent == nil {
+				createEvent = metadataCreateEvent(string(newParentPath), request.Entry)
+				if createEvent != nil {
+					createEvent.TsNs = linkVersionTsNs
+				}
+			}
+		} else if stored, tsNs, signature, known := wfs.storedLink(newEntryPath, request.Entry.HardLinkId, err); stored != nil {
+			// The create stored the link and its answer was lost: the retry
+			// was refused over the name it had stored, or nothing answered.
+			glog.V(0).Infof("Link %v -> %s: %v, but the name holds the link", oldEntryPath, newEntryPath, err)
+			err = nil
+			linkVersionTsNs, linkSignature = tsNs, signature
+			createEvent = metadataCreateEvent(string(newParentPath), stored)
+			if createEvent != nil {
+				createEvent.TsNs = tsNs
+			}
+		} else if !known {
+			// The source keeps the count that includes the name: one link too
+			// many keeps the data past the last unlink, one too few deletes it
+			// while the name still holds it.
+			glog.Warningf("Link %v -> %s: %v, and whether the name holds the link is unknown: the link count stays", oldEntryPath, newEntryPath, err)
+			err = fmt.Errorf("link %s: %v", newEntryPath, err)
+			// The name may hold the link: the next lookup asks the filer.
+			wfs.inodeToPath.InvalidateChildrenCache(newParentPath)
+		} else {
 			// Rollback: restore original HardLinkId/Counter on the source entry
 			oldEntry.HardLinkId = origHardLinkId
 			oldEntry.HardLinkCounter = origHardLinkCounter
@@ -267,29 +302,19 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 			if _, rollbackErr := wfs.streamUpdateEntry(context.Background(), rollbackReq); rollbackErr != nil {
 				glog.Warningf("link rollback %s: %v", oldEntryPath, rollbackErr)
 			}
-		} else {
-			linkVersionTsNs = ackVersionTsNs(createResp)
-			linkSignature = createResp.GetLogSignature()
-			createEvent := createResp.GetMetadataEvent()
-			if createEvent == nil {
-				createEvent = metadataCreateEvent(string(newParentPath), request.Entry)
-				if createEvent != nil {
-					createEvent.TsNs = linkVersionTsNs
-				}
-			}
+		}
+		if err == nil {
 			if stored := createEvent.GetEventNotification().GetNewEntry(); stored != nil {
 				linkedEntry = proto.Clone(stored).(*filer_pb.Entry)
 				linkedEntry.Name = oldEntry.Name
 			}
 			if applyErr := wfs.applyLocalMetadataEvent(context.Background(), createEvent); applyErr != nil {
-				glog.Warningf("link %s: best-effort metadata apply failed: %v", newParentPath.Child(name), applyErr)
+				glog.Warningf("link %s: best-effort metadata apply failed: %v", newEntryPath, applyErr)
 				wfs.inodeToPath.InvalidateChildrenCache(newParentPath)
 			}
 			wfs.touchDirMtimeCtimeBest(newParentPath)
 		}
 	}
-
-	newEntryPath := newParentPath.Child(name)
 
 	// Map back to local uid/gid before writing attributes to the kernel.
 	wfs.mapPbIdFromFilerToLocal(request.Entry)
@@ -302,6 +327,10 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 		// fall back to a copy or rename.
 		if grpcstatus.Code(err) == codes.PermissionDenied {
 			return fuse.EPERM
+		}
+		if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+			// See Mkdir: the next lookup must fetch the entry holding the name.
+			wfs.inodeToPath.InvalidateChildrenCache(newParentPath)
 		}
 		return entryCreateErrorToFuseStatus(err)
 	}
@@ -321,6 +350,34 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	wfs.outputPbEntry(out, sourceInode, request.Entry)
 
 	return fuse.OK
+}
+
+// storedLink reads path back after the create of a hard link there, a name
+// for the file whose link id is hardLinkId, failed with createErr. A create
+// whose answer was lost may have stored the name: its retry is then refused
+// over that very name, or no attempt answers at all. A name that holds the
+// link id is returned, in filer ids, with its log position; known reports
+// whether the filer showed what the name holds. A refusal that leaves the
+// name as it was needs no read.
+//
+// A name that holds the link id is a name of this file. Another mount that
+// linked the same file to the same name meanwhile stored it too; the link
+// then succeeds on both, and the count errs high, which keeps the data.
+func (wfs *WFS) storedLink(path util.FullPath, hardLinkId []byte, createErr error) (stored *filer_pb.Entry, tsNs int64, signature int32, known bool) {
+	if len(hardLinkId) == 0 || (!errors.Is(createErr, filer_pb.ErrEntryAlreadyExists) && !isRetryableFilerError(createErr)) {
+		return nil, 0, 0, true
+	}
+	// Not the request's context: an interrupted link still has to learn
+	// whether the source's count may go back.
+	entry, tsNs, signature, err := filer_pb.GetEntry(context.Background(), wfs, path)
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		glog.V(0).Infof("link %s: read back: %v", path, err)
+		return nil, 0, 0, false
+	}
+	if entry == nil || !bytes.Equal(entry.GetHardLinkId(), hardLinkId) {
+		return nil, 0, 0, true
+	}
+	return entry, tsNs, signature, true
 }
 
 // cacheRemoteOnlyEntry has the filer download the remote object of the entry

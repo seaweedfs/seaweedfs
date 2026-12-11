@@ -88,11 +88,15 @@ func writeErrorToFuseStatus(err error) fuse.Status {
 }
 
 // entryCreateErrorToFuseStatus maps a failed mkdir, symlink or link create to
-// the status returned to the kernel. Only the read-only verdict gets its own
-// errno. Everything else stays the EIO these calls have always returned.
+// the status returned to the kernel. The read-only verdict and a name that
+// exists get their own errno. Everything else stays the EIO these calls have
+// always returned.
 func entryCreateErrorToFuseStatus(err error) fuse.Status {
 	if errors.Is(err, filer_pb.ErrReadOnly) {
 		return readOnlyStatus
+	}
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+		return fuse.Status(syscall.EEXIST)
 	}
 	return fuse.EIO
 }
