@@ -387,6 +387,49 @@ func TestCreateWhoseAnswerWasLostKeepsTheRefusalWithoutProof(t *testing.T) {
 	}
 }
 
+// The filer holds the create's chunks in a manifest: one of its own, read to
+// prove the entry the create's, or another file's, which nothing reads.
+func TestCreateWhoseAnswerWasLostReadsOnlyItsOwnManifests(t *testing.T) {
+	for _, other := range []bool{false, true} {
+		t.Run(map[bool]string{false: "its own", true: "another file's"}[other], func(t *testing.T) {
+			chunks := []*filer_pb.FileChunk{lostCreateChunk(1), lostCreateChunk(2)}
+			manifest := lostCreateChunk(9)
+			manifest.IsChunkManifest, manifest.Offset, manifest.Size = true, 0, 200
+			saved := truncateManifestResolver
+			t.Cleanup(func() { truncateManifestResolver = saved })
+			var reads atomic.Int32
+			truncateManifestResolver = func(context.Context, *WFS, *filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
+				reads.Add(1)
+				return chunks, nil
+			}
+			fake := newLostCreateFiler(nil)
+			fake.lose.Store(1)
+			fake.afterLost = func(s *lostCreateFiler) {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				s.entry = proto.Clone(s.entry).(*filer_pb.Entry)
+				s.entry.Chunks = []*filer_pb.FileChunk{manifest}
+				if other {
+					s.entry.Attributes.Inode++
+				}
+			}
+			wfs, fh := newLostCreate(t, fake, chunks, nil)
+
+			code := wfs.doFlush(context.Background(), fh, 0, 0, false, 0)
+			if other {
+				if code == fuse.OK || reads.Load() != 0 {
+					t.Fatalf("flush = %v after %d manifest reads, want the refusal and no read", code, reads.Load())
+				}
+				return
+			}
+			if code != fuse.OK || reads.Load() != 1 {
+				t.Fatalf("flush = %v after %d manifest reads, want OK after one", code, reads.Load())
+			}
+			requirePublished(t, wfs, fake, fh, chunks, filer.TotalSize(chunks))
+		})
+	}
+}
+
 // One Service address, a filer per connection. The create's answer is lost
 // on the filer that stored it, and the cached channel stays on that filer: it
 // answers the retry, but no lookup since. The lookup runs on connections of

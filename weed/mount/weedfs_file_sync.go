@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"sort"
 	"syscall"
 	"time"
@@ -663,6 +664,9 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 	if sentBy(unfolded) {
 		return stored
 	}
+	if !slices.ContainsFunc(sends, func(s *filer_pb.Entry) bool { return storedAttributesBySend(unfolded, s, unfold(s)) }) {
+		return nil
+	}
 	// The filer may have folded the chunks into a manifest of its own.
 	if expanded := wfs.expandStoredManifests(ctx, util.FullPath(request.Directory).Child(request.Entry.Name), unfolded, nil, local); expanded != nil && sentBy(expanded) {
 		return stored
@@ -686,26 +690,7 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 // the filer at open, never through here, but in writeback mode, which assumes
 // one writer.
 func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
-	if stored == nil || sent == nil || unfolded == nil || stored.IsDirectory || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil {
-		return false
-	}
-	a, b := sent.GetAttributes(), stored.GetAttributes()
-	if a.GetInode() == 0 || b.GetInode() != a.GetInode() || b.GetCrtime() != a.GetCrtime() ||
-		b.GetFileMode() != a.GetFileMode() || b.GetUid() != a.GetUid() || b.GetGid() != a.GetGid() ||
-		b.GetMtime() != a.GetMtime() || b.GetMtimeNs() != a.GetMtimeNs() || b.GetSymlinkTarget() != a.GetSymlinkTarget() ||
-		filer.FileSize(stored) != filer.FileSize(unfolded) {
-		return false
-	}
-	// A chmod or chown to the same values changes only the ctime.
-	sentSec, sentNsec := storedCtime(a)
-	if sec, nsec := storedCtime(b); sec != sentSec || nsec != sentNsec {
-		return false
-	}
-	if !bytes.Equal(stored.Content, sent.Content) || !maps.EqualFunc(stored.Extended, sent.Extended, bytes.Equal) {
-		return false
-	}
-	// The filer stores a file's application/octet-stream as no mime.
-	if mime := a.GetMime(); b.GetMime() != mime && (b.GetMime() != "" || mime != "application/octet-stream") {
+	if !storedAttributesBySend(stored, sent, unfolded) {
 		return false
 	}
 	// A chunk's time decides which of two overlapping chunks a read takes.
@@ -734,6 +719,32 @@ func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 		delete(sentChunks, contentChunkKey(c))
 	}
 	return len(sentChunks) == 0
+}
+
+// storedAttributesBySend reports whether stored holds what storedBySend
+// compares besides the chunks, none of which a manifest changes.
+func storedAttributesBySend(stored, sent, unfolded *filer_pb.Entry) bool {
+	if stored == nil || sent == nil || unfolded == nil || stored.IsDirectory || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil {
+		return false
+	}
+	a, b := sent.GetAttributes(), stored.GetAttributes()
+	if a.GetInode() == 0 || b.GetInode() != a.GetInode() || b.GetCrtime() != a.GetCrtime() ||
+		b.GetFileMode() != a.GetFileMode() || b.GetUid() != a.GetUid() || b.GetGid() != a.GetGid() ||
+		b.GetMtime() != a.GetMtime() || b.GetMtimeNs() != a.GetMtimeNs() || b.GetSymlinkTarget() != a.GetSymlinkTarget() ||
+		filer.FileSize(stored) != filer.FileSize(unfolded) {
+		return false
+	}
+	// A chmod or chown to the same values changes only the ctime.
+	sentSec, sentNsec := storedCtime(a)
+	if sec, nsec := storedCtime(b); sec != sentSec || nsec != sentNsec {
+		return false
+	}
+	if !bytes.Equal(stored.Content, sent.Content) || !maps.EqualFunc(stored.Extended, sent.Extended, bytes.Equal) {
+		return false
+	}
+	// The filer stores a file's application/octet-stream as no mime.
+	mime := a.GetMime()
+	return b.GetMime() == mime || b.GetMime() == "" && mime == "application/octet-stream"
 }
 
 // storedCtime is the ctime the filer stores for attr: the one sent, or the
