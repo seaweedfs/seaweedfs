@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"errors"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -225,13 +226,13 @@ func TestRenameOutcomeDecidesSourceMark(t *testing.T) {
 	}{
 		{"target exists", RenameNoReplace, "b", nil, fuse.Status(syscall.EEXIST), false},
 		{"source gone at the filer", 0, "c", func(f *renameRaceFiler) {
-			f.refuseRename = status.Error(codes.NotFound, "/checkpoints/a not found")
+			f.refuseRename = status.Error(codes.Unknown, "/checkpoints/a not found: "+filer_pb.ErrNotFound.Error())
 		}, fuse.Status(syscall.ENOENT), false},
 		{"target directory not empty", 0, "c", func(f *renameRaceFiler) {
-			f.refuseRename = status.Error(codes.FailedPrecondition, "/checkpoints/c not empty")
+			f.refuseRename = status.Error(codes.Unknown, "/checkpoints/c is not empty")
 		}, fuse.Status(syscall.ENOTEMPTY), false},
 		{"target not a directory", 0, "c", func(f *renameRaceFiler) {
-			f.refuseRename = status.Error(codes.FailedPrecondition, "/checkpoints/c not directory")
+			f.refuseRename = status.Error(codes.Unknown, "/checkpoints/c is not directory")
 		}, fuse.ENOTDIR, false},
 		{"moved", 0, "c", nil, fuse.OK, false},
 		{"reply without the checked field", RenameNoReplace, "c", func(f *renameRaceFiler) { f.uncheckedReply = true }, fuse.EIO, false},
@@ -380,6 +381,38 @@ func TestDeferredFlushDuringRenameWaitsForItsOutcome(t *testing.T) {
 			waitStatus(t, "the deferred flush", flushed)
 			if e := fake.stored(tc.at); e.GetAttributes().GetFileMode() != tc.wantMode {
 				t.Fatalf("%s after the deferred flush = %v, want mode %o", tc.at, e.GetAttributes(), tc.wantMode)
+			}
+		})
+	}
+}
+
+// Refusals are read from the filer's words about the path they name, not from
+// the same words in a path that a transport error quotes.
+func TestRenameRefusalNamesItsPath(t *testing.T) {
+	rename := func(oldDir, oldName, newName string) *filer_pb.StreamRenameEntryRequest {
+		return &filer_pb.StreamRenameEntryRequest{OldDirectory: oldDir, OldName: oldName, NewDirectory: oldDir, NewName: newName}
+	}
+	lost := "receive: rpc error: code = Unavailable desc = connection reset"
+	for _, tc := range []struct {
+		name    string
+		request *filer_pb.StreamRenameEntryRequest
+		err     string
+		want    fuse.Status
+	}{
+		{"source gone", rename("/www", "a", "b"), "rpc error: code = Unknown desc = /www/a not found: " + filer_pb.ErrNotFound.Error(), fuse.Status(syscall.ENOENT)},
+		{"source gone under the root", rename("/", "a", "b"), "rpc error: code = Unknown desc = //a not found: " + filer_pb.ErrNotFound.Error(), fuse.Status(syscall.ENOENT)},
+		{"source gone before the move", rename("/www", "a", "b"), "rpc error: code = Unknown desc = " + filer_pb.ErrNotFound.Error(), fuse.Status(syscall.ENOENT)},
+		{"target exists", rename("/www", "a", "b"), "rpc error: code = AlreadyExists desc = /www/b: " + filer_pb.ErrEntryAlreadyExists.Error(), fuse.Status(syscall.EEXIST)},
+		{"target not empty", rename("/www", "d", "e"), "/www/e is not empty", fuse.Status(syscall.ENOTEMPTY)},
+		{"target not a directory", rename("/www", "d", "e"), "/www/e is not directory", fuse.ENOTDIR},
+		{"lost reply, source named not found", rename("/www", "404 not found.html", "x.html"), "dir Rename /www/404 not found.html => /www/x.html " + lost, fuse.EIO},
+		{"lost reply, target named after the source", rename("/www", "a", "a not found"), "dir Rename /www/a => /www/a not found " + lost, fuse.EIO},
+		{"lost reply, source named after the target", rename("/www", "e is not empty", "e"), "dir Rename /www/e is not empty => /www/e " + lost, fuse.EIO},
+		{"failed store write naming the words", rename("/not found", "a", "b"), "rpc error: code = Unknown desc = /not found/a move error: store write failed", fuse.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := renameRefusal(errors.New(tc.err), tc.request); got != tc.want {
+				t.Fatalf("renameRefusal(%q) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}

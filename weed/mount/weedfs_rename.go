@@ -490,7 +490,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		// leaves it as it was.
 		if err == nil || errors.Is(err, errRenameNotChecked) {
 			wfs.fhMap.MarkInodeRenamed(sourceInode, false)
-		} else if failed = renameRefusal(err); failed == fuse.EIO {
+		} else if failed = renameRefusal(err, request); failed == fuse.EIO {
 			// A transport error or a lost reply: the rename may have run.
 			wfs.fhMap.MarkInodeRenamed(sourceInode, true)
 		}
@@ -526,19 +526,27 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 }
 
-// renameRefusal maps the filer's refusal of a rename to its status, or to
-// EIO when err is not one. Error strings are matched instead of raw errno to
-// stay portable across platforms (errno values differ between Linux and macOS).
-func renameRefusal(err error) fuse.Status {
+// renameRefusal maps the filer's refusal of request to its status, or to EIO
+// when err is not one: the rename may have run. A refusal names the path it
+// is about, and transport errors quote both paths, so words count only after
+// that path, and only when neither path holds them. Error strings are matched
+// instead of raw errno to stay portable across platforms (errno values differ
+// between Linux and macOS).
+func renameRefusal(err error, request *filer_pb.StreamRenameEntryRequest) fuse.Status {
 	msg := err.Error()
+	source := request.OldDirectory + "/" + request.OldName // as the filer names it
+	target := string(util.NewFullPath(request.NewDirectory, request.NewName))
+	said := func(words string) bool {
+		return strings.Contains(msg, words) && !strings.Contains(source, words) && !strings.Contains(target, words)
+	}
 	switch {
-	case strings.Contains(msg, filer_pb.ErrEntryAlreadyExists.Error()):
+	case said(target + ": " + filer_pb.ErrEntryAlreadyExists.Error()):
 		return fuse.Status(syscall.EEXIST) // RENAME_NOREPLACE onto an existing name
-	case strings.Contains(msg, "not found") || strings.Contains(msg, filer_pb.ErrNotFound.Error()):
+	case said(source + " not found"), said(filer_pb.ErrNotFound.Error()):
 		return fuse.Status(syscall.ENOENT)
-	case strings.Contains(msg, "not empty"):
+	case said(target + " is not empty"):
 		return fuse.Status(syscall.ENOTEMPTY)
-	case strings.Contains(msg, "not directory"):
+	case said(target + " is not directory"):
 		return fuse.ENOTDIR
 	}
 	return fuse.EIO
