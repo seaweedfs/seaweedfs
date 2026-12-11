@@ -116,3 +116,30 @@ func TestNoReplaceRenameAfterFilerUpgradeIsChecked(t *testing.T) {
 		t.Fatalf("RENAME_NOREPLACE after the filer was upgraded = %v, want OK", got)
 	}
 }
+
+// An unchecked RENAME_NOREPLACE ran, so the mount's bookkeeping of a completed
+// rename runs too before the EIO: a directory moved across parents changes
+// both parents' subdirectory counts.
+func TestUncheckedNoReplaceRenameKeepsParentCounts(t *testing.T) {
+	wfs, fake, src, dst := newRenameRaceWFS(t)
+	fake.capabilities = []string{filer_pb.CapabilityRenameNoReplace}
+	fake.uncheckedReply = true
+	fake.mu.Lock()
+	fake.entries["/checkpoints/sub"] = &filer_pb.Entry{Name: "sub", IsDirectory: true,
+		Attributes: &filer_pb.FuseAttributes{FileMode: uint32(0o755 | 1<<31), Uid: 123, Gid: 456, Mtime: 1, Crtime: 1, Inode: 33}}
+	fake.mu.Unlock()
+	wfs.inodeToPath.Lookup("/checkpoints/sub", time.Now().Unix(), true, false, 33, true)
+	wfs.inodeToPath.SetSubdirCount("/checkpoints", 1)
+	wfs.inodeToPath.SetSubdirCount("/final", 0)
+	got := wfs.Rename(make(chan struct{}), &fuse.RenameIn{
+		InHeader: fuse.InHeader{NodeId: src, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}},
+		Newdir:   dst,
+		Flags:    RenameNoReplace,
+	}, "sub", "sub")
+	if got != fuse.EIO {
+		t.Fatalf("RENAME_NOREPLACE with an unchecked reply = %v, want EIO", got)
+	}
+	if a, b := wfs.inodeToPath.GetSubdirCount("/checkpoints"), wfs.inodeToPath.GetSubdirCount("/final"); a != 0 || b != 1 {
+		t.Fatalf("subdirectory counts /checkpoints=%d /final=%d, want 0 and 1: the directory moved", a, b)
+	}
+}
