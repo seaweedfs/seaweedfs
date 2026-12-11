@@ -2,11 +2,13 @@ package mount
 
 import (
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // The append names the entry it extends: it must exist, with the inode the
@@ -98,5 +100,22 @@ func TestAppendReplyWithoutCheckedFieldIsUnknownOutcome(t *testing.T) {
 	}
 	if got := fake.appends.Load(); got != 1 {
 		t.Fatalf("AppendToEntry calls = %d, want 1", got)
+	}
+}
+
+// A limit, not a guarantee: the inode a mount gives a new file is
+// hash(path) + 37 x the creation second, moved on only past numbers this
+// mount holds. A file removed and created again at the name within the same
+// second, by a mount that no longer holds the old number, gets the same
+// inode, and expected_inode does not tell the two files apart.
+func TestInodeOfRecreateInTheSameSecondRepeats(t *testing.T) {
+	paths := NewInodeToPath(util.FullPath("/"), 0)
+	now := time.Now().Unix()
+	first := paths.AllocateInode("/dir/file", now)
+	if second := paths.AllocateInode("/dir/file", now); second != first {
+		t.Fatalf("second create in the same second got inode %d, the first %d: the limit no longer holds, update the append's doc", second, first)
+	}
+	if later := paths.AllocateInode("/dir/file", now+1); later == first {
+		t.Fatalf("a create one second later got the same inode %d", later)
 	}
 }

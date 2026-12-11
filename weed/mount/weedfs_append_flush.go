@@ -30,7 +30,16 @@ import (
 // filer acknowledged (a rewrite, a truncate, a manifest), under the writeback
 // cache, under a -dlm handle lock (AppendToEntry takes a lock of the same
 // name), for an unpublished create, inline content, a hard link or an
-// encrypted object, and with a filer that has no AppendToEntry.
+// encrypted object, and with a filer that has no AppendToEntry or does not
+// advertise the append conditions.
+//
+// The append names the file it extends (must_exist, and the inode the handle
+// read): a file deleted, or deleted and created again, while open for append
+// is not written to; the flush is EIO and the handle keeps its bytes. The
+// inode is not a full identity: a mount gives a new file hash(path) + 37 x
+// the creation second (util.FullPath.AsInode), so a file created again at the
+// name within the same second as the first, by a mount that no longer holds
+// the old number, gets the same inode and takes the record.
 //
 // The condition this rests on: one filer. AppendToEntry's own store write is
 // not conditional, so across filers a lapse of its cluster lock still goes
@@ -56,6 +65,23 @@ func (e *appendOutcomeError) Unwrap() error { return e.err }
 
 func isAppendOutcomeError(err error) bool {
 	var a *appendOutcomeError
+	return errors.As(err, &a)
+}
+
+// appendRefusedError fails a flush whose append the filer refused before
+// storing anything: the file was deleted, or deleted and created again, since
+// the handle read it. The record is not in the file and the handle keeps its
+// bytes; every later flush is refused the same way. It reaches the
+// application as EIO and is not retried.
+type appendRefusedError struct{ err error }
+
+func (e *appendRefusedError) Error() string {
+	return "append through the filer refused, nothing placed: " + e.err.Error()
+}
+func (e *appendRefusedError) Unwrap() error { return e.err }
+
+func isAppendRefusedError(err error) bool {
+	var a *appendRefusedError
 	return errors.As(err, &a)
 }
 
@@ -152,18 +178,39 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	if !ok {
 		return false, nil
 	}
-	request := &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name, Chunks: tail}
-	callCtx, end := commit.begin(ctx)
-	err = wfs.appendToEntryOnce(callCtx, request)
-	end()
-	if status.Code(err) == codes.Unimplemented {
-		// A filer without the call placed nothing: flush as before.
+	if !wfs.filerHasCapability(ctx, filer_pb.CapabilityAppendConditions) {
+		// A filer that does not check must_exist would create a deleted file
+		// again: flush as before.
 		return false, nil
 	}
+	// The append names the file it extends: it must exist, and with the inode
+	// the handle read (a delete and create at the name gets a new one). An
+	// entry without an inode is checked for existence only.
+	request := &filer_pb.AppendToEntryRequest{Directory: dir, EntryName: name, Chunks: tail,
+		MustExist: true, ExpectedInode: base.GetAttributes().GetInode()}
+	callCtx, end := commit.begin(ctx)
+	resp, err := wfs.appendToEntryOnce(callCtx, request)
+	end()
+	switch status.Code(err) {
+	case codes.Unimplemented:
+		// A filer without the call placed nothing: flush as before.
+		return false, nil
+	case codes.NotFound, codes.FailedPrecondition:
+		// With conditions set the filer gives these codes for a refused
+		// condition only, before anything is stored.
+		glog.Errorf("append %s fh %d through the filer refused: %v", path, fh.fh, err)
+		return true, &appendRefusedError{err: err}
+	}
+	if err == nil && !resp.GetConditionsChecked() {
+		// A filer that advertised the check and did not make it (downgraded or
+		// swapped since) may have created the file: the outcome is unknown.
+		err = errors.New("the filer did not check the append's conditions")
+	}
 
-	// From here the record may be in the file. AppendToEntryResponse carries
-	// no error code, so a refusal (WORM, scope, a lost lock) cannot be told
-	// from a lost reply, and every error is an unknown outcome. The bytes
+	// From here the record may be in the file. Apart from the two condition
+	// codes above, AppendToEntryResponse carries no error code, so a refusal
+	// (WORM, scope, a lost lock) cannot be told from a lost reply, and every
+	// other error is an unknown outcome. The bytes
 	// are given up whatever happens below, or a later flush would publish
 	// them again. The chunks of a record that was never placed are orphans.
 	fh.ResetDirtyPages()
@@ -234,13 +281,15 @@ func (wfs *WFS) adoptAppendedEntry(fh *FileHandle, path util.FullPath, stored *f
 // appendToEntryOnce sends request to one filer, once: withFilerClient retries
 // a transport error and moves on to the next filer, and a lost reply would
 // place the record twice.
-func (wfs *WFS) appendToEntryOnce(ctx context.Context, request *filer_pb.AppendToEntryRequest) error {
+func (wfs *WFS) appendToEntryOnce(ctx context.Context, request *filer_pb.AppendToEntryRequest) (*filer_pb.AppendToEntryResponse, error) {
 	i := atomic.LoadInt32(&wfs.option.filerIndex)
 	address := wfs.option.FilerAddresses[int(i)%len(wfs.option.FilerAddresses)].ToGrpcAddress()
-	return wfs.callFiler(ctx, false, wfs.filerRPCWait(), address, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
-		_, err := client.AppendToEntry(ctx, request)
+	var resp *filer_pb.AppendToEntryResponse
+	err := wfs.callFiler(ctx, false, wfs.filerRPCWait(), address, func(ctx context.Context, client filer_pb.SeaweedFilerClient) (err error) {
+		resp, err = client.AppendToEntry(ctx, request)
 		return err
 	})
+	return resp, err
 }
 
 // dropKernelFileCache drops the kernel's cached pages and attributes of inode
