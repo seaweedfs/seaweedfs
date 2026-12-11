@@ -369,7 +369,8 @@ func (w *pauseUntilAnswer) Write(p []byte) (int, error) {
 	if len(p) > 0 {
 		w.answer()
 	}
-	return w.ResponseWriter.Write(p)
+	var out io.Writer = w.ResponseWriter
+	return out.Write(p)
 }
 
 func (w *pauseUntilAnswer) WriteString(s string) (int, error) {
