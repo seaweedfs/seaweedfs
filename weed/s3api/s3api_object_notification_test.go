@@ -535,6 +535,35 @@ func TestAbortMultipartUploadPublishesAborted(t *testing.T) {
 	require.Len(t, multipartRecords(publisher), 1)
 }
 
+// An abort that found the upload before a completion removed it lands on
+// the completed object: it answers 204 but publishes no Aborted.
+func TestAbortOfCompletedUploadPublishesNothing(t *testing.T) {
+	s3a, filerImpl, publisher := routedNotificationServer(t, "")
+	out, code := s3a.createMultipartUpload(objectRequest(http.MethodPost, "parts/done", "uploads", ""),
+		&s3.CreateMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("parts/done")})
+	require.Equal(t, s3err.ErrNone, code)
+	uploadID := *out.UploadId
+	uploadPath := "/buckets/b/" + s3_constants.MultipartUploadsFolder + "/" + uploadID
+	uploadEntry := filerImpl.entries[uploadPath]
+	require.NotNil(t, uploadEntry)
+
+	w := httptest.NewRecorder()
+	s3a.PutObjectPartHandler(w, objectRequest(http.MethodPut, "parts/done", "partNumber=1&uploadId="+uploadID, "part"))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	body := `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>` + w.Header()["ETag"][0] + `</ETag></Part></CompleteMultipartUpload>`
+	w = httptest.NewRecorder()
+	s3a.CompleteMultipartUploadHandler(w, objectRequest(http.MethodPost, "parts/done", "uploadId="+uploadID, body))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Len(t, multipartRecords(publisher), 2)
+
+	filerImpl.entries[uploadPath] = uploadEntry
+	w = httptest.NewRecorder()
+	s3a.AbortMultipartUploadHandler(w, objectRequest(http.MethodDelete, "parts/done", "uploadId="+uploadID, ""))
+	require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+	require.Len(t, multipartRecords(publisher), 2, "a completed upload was not aborted")
+	require.NotNil(t, filerImpl.entries["/buckets/b/parts/done"], "the completed object stays")
+}
+
 func TestRemovedEventName(t *testing.T) {
 	marker := deleteMutationResult{versionId: "m1", deleteMarker: true, logTsNs: 7}
 	require.Equal(t, s3notification.EventObjectRemovedDeleteMarkerCreated, removedEvent("b", "k", "", marker).Name)

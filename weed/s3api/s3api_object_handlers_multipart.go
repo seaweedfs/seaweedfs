@@ -269,7 +269,7 @@ func (s3a *S3ApiServer) AbortMultipartUploadHandler(w http.ResponseWriter, r *ht
 		return
 	}
 
-	response, errCode := s3a.abortMultipartUpload(&s3.AbortMultipartUploadInput{
+	freed, errCode := s3a.abortMultipartUpload(&s3.AbortMultipartUploadInput{
 		Bucket:   aws.String(bucket),
 		Key:      objectKey(aws.String(object)),
 		UploadId: aws.String(uploadID),
@@ -280,11 +280,14 @@ func (s3a *S3ApiServer) AbortMultipartUploadHandler(w http.ResponseWriter, r *ht
 		return
 	}
 
-	glog.V(3).Info("AbortMultipartUploadHandler", string(s3err.EncodeXMLResponse(response)))
-	// removing the upload directory returns no filer stamp, so the event takes the gateway's clock
-	s3a.publishObjectEvent(r, s3notification.Event{
-		Name: s3notification.EventMultipartUploadAborted, Bucket: bucket, Key: object, UploadID: uploadID,
-	})
+	glog.V(3).Infof("AbortMultipartUploadHandler %s/%s upload %s freed %v", bucket, object, uploadID, freed)
+	// an upload a racing completion committed was not aborted; removing the
+	// upload directory returns no filer stamp, so the event takes the gateway's clock
+	if freed {
+		s3a.publishObjectEvent(r, s3notification.Event{
+			Name: s3notification.EventMultipartUploadAborted, Bucket: bucket, Key: object, UploadID: uploadID,
+		})
+	}
 
 	//https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html
 	s3err.WriteEmptyResponse(w, r, http.StatusNoContent)

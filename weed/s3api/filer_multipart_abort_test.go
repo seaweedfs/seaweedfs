@@ -107,10 +107,10 @@ func TestAbortCompletedUploadDeletesMetadataOnly(t *testing.T) {
 	}
 	s3a := newAbortTestServer(t, f)
 
-	_, code := s3a.abortMultipartUpload(abortInput("up1"))
+	freed, code := s3a.abortMultipartUpload(abortInput("up1"))
 
-	if code != s3err.ErrNone {
-		t.Fatalf("code = %v, want ErrNone", code)
+	if code != s3err.ErrNone || freed {
+		t.Fatalf("code = %v freed = %v, want ErrNone and not freed", code, freed)
 	}
 	if f.deleteReq == nil || f.deleteReq.IsDeleteData {
 		t.Fatalf("deleteReq = %+v, want IsDeleteData=false", f.deleteReq)
@@ -163,10 +163,10 @@ func TestAbortOpenUploadDeletesData(t *testing.T) {
 	}
 	s3a := newAbortTestServer(t, f)
 
-	_, code := s3a.abortMultipartUpload(abortInput("up1"))
+	freed, code := s3a.abortMultipartUpload(abortInput("up1"))
 
-	if code != s3err.ErrNone {
-		t.Fatalf("code = %v, want ErrNone", code)
+	if code != s3err.ErrNone || !freed {
+		t.Fatalf("code = %v freed = %v, want ErrNone and freed", code, freed)
 	}
 	if f.deleteReq == nil || !f.deleteReq.IsDeleteData {
 		t.Fatalf("deleteReq = %+v, want IsDeleteData=true", f.deleteReq)
