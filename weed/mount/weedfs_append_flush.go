@@ -159,7 +159,9 @@ func (wfs *WFS) appendFlushBase(fh *FileHandle) (*filer_pb.Entry, bool) {
 		return nil, false
 	}
 	base := fh.baseEntry.Load()
-	if base == nil || len(base.GetContent()) > 0 || len(base.GetHardLinkId()) > 0 {
+	// The filer appends to chunks only: not to inline content nor to a file
+	// whose content is only in remote storage.
+	if base == nil || len(base.GetContent()) > 0 || base.IsInRemoteOnly() || len(base.GetHardLinkId()) > 0 {
 		return nil, false
 	}
 	if fh.GetEntry().sseType() != filer_pb.SSEType_NONE {
