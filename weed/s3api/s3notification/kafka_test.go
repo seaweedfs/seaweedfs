@@ -170,9 +170,7 @@ func TestKafkaCloseLeavesTheProducerToTheSendInFlight(t *testing.T) {
 	if err := <-sent; err != nil {
 		t.Fatalf("Send = %v", err)
 	}
-	if !producer.isClosed() {
-		t.Fatal("the producer was not closed as the send ended")
-	}
+	waitUntil(t, "the producer closed as the send ended", producer.isClosed)
 	producer.entered = nil
 	if err := k.Send(context.Background(), []*schema_pb.RecordValue{namedRecord("b")}); !errors.Is(err, errDestinationClosed) {
 		t.Fatalf("Send after Close = %v, want errDestinationClosed", err)
@@ -316,9 +314,7 @@ func TestForwarderClosesTheDestinationsItReplaces(t *testing.T) {
 		t.Fatal("the destination in use was closed")
 	}
 	f.Close()
-	if !isClosed(1) {
-		t.Fatal("stopping the forwarder left its destination open")
-	}
+	waitUntil(t, "stopping the forwarder closed its destination", func() bool { return isClosed(1) })
 }
 
 // replacedDestination is a destination closed by a settings change right

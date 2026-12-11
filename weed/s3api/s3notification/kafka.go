@@ -127,9 +127,7 @@ func (k *kafkaDestination) endTurn() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.closed {
-		if err := k.closeProducer(); err != nil {
-			glog.V(1).Infof("close kafka producer for topic %s: %v", k.topic, err)
-		}
+		k.closeProducer()
 	}
 	<-k.turn
 }
@@ -142,19 +140,24 @@ func (k *kafkaDestination) Close() error {
 	k.closed = true
 	select {
 	case k.turn <- struct{}{}:
-		defer func() { <-k.turn }()
-		return k.closeProducer()
+		k.closeProducer()
+		<-k.turn
 	default:
-		return nil
 	}
+	return nil
 }
 
-// closeProducer runs under mu.
-func (k *kafkaDestination) closeProducer() error {
-	if k.producer == nil {
-		return nil
+// closeProducer runs under mu and the turn. It closes in the background,
+// since a sarama close waits out a metadata refresh in flight.
+func (k *kafkaDestination) closeProducer() {
+	producer := k.producer
+	if producer == nil {
+		return
 	}
-	err := k.producer.Close()
 	k.producer = nil
-	return err
+	go func() {
+		if err := producer.Close(); err != nil {
+			glog.V(1).Infof("close kafka producer for topic %s: %v", k.topic, err)
+		}
+	}()
 }
