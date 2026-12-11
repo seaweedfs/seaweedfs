@@ -653,3 +653,33 @@ func TestUnsettledAppendFailsWhileEntryUnreadable(t *testing.T) {
 		t.Fatalf("filer writes = %d, want only the first append", got)
 	}
 }
+
+// A file whose content is only in remote storage has no chunk to append
+// after: the filer refuses the append with a code the mount reads as an
+// unknown outcome. The flush is the ordinary one.
+func TestAppendToRemoteOnlyFileTakesOrdinaryFlush(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	fake := attachAppendFiler(t, wfs)
+	remoteOnly := func() *filer_pb.Entry {
+		e := appendBaseEntry()
+		e.Chunks = nil
+		e.RemoteEntry = &filer_pb.RemoteEntry{RemoteSize: int64(len(firstRecord))}
+		return e
+	}
+	fake.mu.Lock()
+	fake.stored = remoteOnly()
+	fake.mu.Unlock()
+	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, remoteOnly(), 4000, 0, true)
+	fh.setAuthoritativeBase(remoteOnly())
+	t.Cleanup(func() { wfs.ReleaseHandle(fh.fh) })
+	writeOwnRecord(t, fh)
+
+	flushAppendHandle(wfs, fh)
+	if got := fake.appends.Load(); got != 0 {
+		t.Fatalf("AppendToEntry calls = %d, want 0 for a remote-only file", got)
+	}
+	if got := fake.creates.Load(); got == 0 {
+		t.Fatal("no CreateEntry: the ordinary flush did not run")
+	}
+}
