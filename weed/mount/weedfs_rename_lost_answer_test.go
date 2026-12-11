@@ -529,6 +529,52 @@ func TestRenameReplayMovesAForgottenSource(t *testing.T) {
 	}
 }
 
+// Another client renames the new name away while the mount reads the
+// rename's outcome, before the replay moves the forgotten source's retained
+// path there. The path follows the file on, or an NFS handle of it would find
+// the name it left and fail stale.
+func TestRenameReplayFollowsAForgottenSourceThroughALaterRename(t *testing.T) {
+	store := newLostRenameStore()
+	fake := &lostRenameFiler{renameRaceFiler: store, moveLost: true}
+	fake.lose.Store(1)
+	source := lostRenameFile("tmp", lostRenameInode)
+	source.CommitTsNs = 5000
+	wfs := newLostRenameWFS(t, store, []*lostRenameFiler{fake}, source)
+	wfs.inodeToPath.RetainForgotten(nfsExportForgottenInodes)
+	wfs.inodeToPath.Forget(lostRenameInode, 1, nil, nil)
+	wfs.streamMutate = newStreamMutateMux(wfs)
+	t.Cleanup(wfs.streamMutate.Close)
+	var once sync.Once
+	fake.afterLookup = func(r *filer_pb.LookupDirectoryEntryRequest) {
+		if r.Name != "final" {
+			return
+		}
+		once.Do(func() {
+			moved := lostRenameFile("elsewhere", lostRenameInode)
+			moved.CommitTsNs = 6000
+			if err := wfs.metaCache.ApplyMetadataResponse(context.Background(), &filer_pb.SubscribeMetadataResponse{
+				Directory: "/",
+				TsNs:      moved.CommitTsNs,
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      lostRenameFile("final", lostRenameInode),
+					NewEntry:      moved,
+					NewParentPath: "/",
+				},
+			}, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
+				t.Errorf("apply the other client's rename: %v", err)
+			}
+			wfs.metaCache.WaitForEntryInvalidations()
+		})
+	}
+
+	if code := renameFile(wfs, 1, 1, "tmp", "final"); code != fuse.OK {
+		t.Fatalf("rename = %v, want OK", code)
+	}
+	if path, ok := wfs.inodeToPath.GetForgottenPath(lostRenameInode); !ok || path != "/elsewhere" {
+		t.Fatalf("forgotten path = %q (%v), want /elsewhere", path, ok)
+	}
+}
+
 // A source the table had forgotten leaves the replay no live name to move. A
 // name it maps at the old name now was looked up during the rename: here a
 // directory a peer created there in the same second, so with the source's

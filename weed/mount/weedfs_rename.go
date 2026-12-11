@@ -181,8 +181,8 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	if sourceInode != 0 {
 		wfs.moveRenamedLocally(oldPath, newPath, request.NewName, sourceInode, newPath, newPathLock)
 		wfs.catchUpMovedHandle(newPath, sourceInode, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
-	} else {
-		wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode())
+	} else if wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode()) {
+		wfs.catchUpMovedHandle(newPath, 0, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	}
 	// The destination's stamp may be of a write after the move, so the old
 	// name does not go with it: it goes only while this mount still holds the
@@ -210,32 +210,41 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 // there keeps it: an unlink marks the handle deleted, a rename away moves it
 // after the file, and what the cache holds at that name since then follows
 // in turn. An inode with no handle open follows a rename away the same way,
-// or the kernel would reach the file by a name it no longer has. Only a
-// removal of the file stored as fileInode counts: one that names another file,
-// or none, may be of another put at the name since and is left alone; the
-// handle's next flush then finds the name gone and reports the conflict.
+// or the kernel would reach the file by a name it no longer has, and so does
+// a forgotten one's retained path, given inode 0, which NFS file handles
+// resolve by. Only a removal of the file stored as fileInode counts: one that
+// names another file, or none, may be of another put at the name since and is
+// left alone; the handle's next flush then finds the name gone and reports
+// the conflict.
 // The kernel is not told: this runs inside the rename it waits on, and it
 // asks for the name again once its lookup times out.
 func (wfs *WFS) catchUpMovedHandle(path util.FullPath, inode, fileInode uint64, replayTsNs int64) {
 	for {
 		if cached, version, found := wfs.cachedEntrySince(path, replayTsNs+1); found {
-			entry := cached.ToProtoEntry()
-			wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: entry, TsNs: version})
+			if inode != 0 {
+				wfs.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: cached.ToProtoEntry(), TsNs: version})
+			}
 			return
 		}
 		removal, removed := wfs.metaCache.RemovedSince(context.Background(), path, replayTsNs+1)
 		if !removed || removal.FileInode() == 0 || removal.FileInode() != fileInode {
 			return
 		}
-		handled, _, _ := wfs.invalidateOpenFileHandle(removal)
-		if removal.RenamedTo == "" {
-			return
-		}
-		if !handled {
-			wfs.inodeToPath.MovePath(path, removal.RenamedTo, inode)
-		}
-		if at, found := wfs.inodeToPath.GetInode(removal.RenamedTo); !found || at != inode {
-			return
+		if inode == 0 {
+			if removal.RenamedTo == "" || !wfs.inodeToPath.MoveForgotten(path, removal.RenamedTo, fileInode) {
+				return
+			}
+		} else {
+			handled, _, _ := wfs.invalidateOpenFileHandle(removal)
+			if removal.RenamedTo == "" {
+				return
+			}
+			if !handled {
+				wfs.inodeToPath.MovePath(path, removal.RenamedTo, inode)
+			}
+			if at, found := wfs.inodeToPath.GetInode(removal.RenamedTo); !found || at != inode {
+				return
+			}
 		}
 		path, replayTsNs = removal.RenamedTo, removal.TsNs
 	}
