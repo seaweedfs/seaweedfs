@@ -3,10 +3,11 @@ package mount
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"sync/atomic"
+	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -85,46 +86,69 @@ func isAppendRefusedError(err error) bool {
 	return errors.As(err, &a)
 }
 
-// appendedChunks are the chunks entry holds past base, rebased to start at 0,
-// when entry is base with only bytes appended at its end: every base chunk
-// still there, the others contiguous from base's size to entry's, none a
-// manifest. Otherwise ok is false.
-func appendedChunks(base, entry *filer_pb.Entry) (tail []*filer_pb.FileChunk, ok bool) {
-	baseSize := filer.FileSize(base)
+// appendedChunks are the chunks an append-only handle's entry holds past its
+// base, laid end to end from 0 in the order they were written: the bytes to
+// append. empty is true when entry holds base and nothing more; err says why
+// the chunks cannot be an append.
+//
+// A chunk of entry that is not in base can only be the handle's own: a peer's
+// event changes the entry and the base together, under the handle's lock
+// (invalidateOpenFileHandle), so a peer's chunk is in both. Their offsets are
+// the kernel's, written at the end it knew at the time; a peer's event moves
+// the base past that end (the kernel keeps the size it cached), so an offset
+// says nothing about the file and carries one fact, the order of the writes.
+// That order holds while the kernel's end only grew: own chunks that overlap,
+// or whose offsets and write times disagree, say it went back (a peer's
+// truncate), and are refused.
+func appendedChunks(base, entry *filer_pb.Entry) (tail []*filer_pb.FileChunk, empty bool, err error) {
 	inBase := make(map[string]bool, len(base.GetChunks()))
 	for _, c := range base.GetChunks() {
 		inBase[contentFileIdKey(c)] = true
 	}
 	held := 0
+	end := int64(0)
 	var added []*filer_pb.FileChunk
 	for _, c := range entry.GetChunks() {
+		end = max(end, c.Offset+int64(c.Size))
 		if inBase[contentFileIdKey(c)] {
 			held++
 			continue
 		}
 		if c.GetIsChunkManifest() {
-			return nil, false
+			return nil, false, errors.New("a manifest chunk among the handle's own")
+		}
+		if c.Size == 0 {
+			return nil, false, errors.New("an empty chunk among the handle's own")
 		}
 		added = append(added, c)
 	}
-	if held != len(base.GetChunks()) || len(added) == 0 {
-		return nil, false
+	if held != len(base.GetChunks()) {
+		return nil, false, errors.New("a chunk of the base left the handle's entry")
+	}
+	if len(added) == 0 {
+		return nil, true, nil
+	}
+	if entry.GetAttributes().GetFileSize() != uint64(end) {
+		return nil, false, fmt.Errorf("the handle's size %d is not its chunks' end %d", entry.GetAttributes().GetFileSize(), end)
 	}
 	sort.SliceStable(added, func(i, j int) bool { return added[i].Offset < added[j].Offset })
-	at := int64(baseSize)
-	for _, c := range added {
-		if c.Offset != at || c.Size == 0 {
-			return nil, false
+	at := int64(0)
+	for i, c := range added {
+		if i > 0 {
+			prev := added[i-1]
+			if c.Offset < prev.Offset+int64(prev.Size) {
+				return nil, false, fmt.Errorf("the handle's own chunks at %d and %d overlap", prev.Offset, c.Offset)
+			}
+			if c.ModifiedTsNs < prev.ModifiedTsNs {
+				return nil, false, fmt.Errorf("the handle's chunk at %d was written before the one at %d", c.Offset, prev.Offset)
+			}
 		}
-		at += int64(c.Size)
 		r := proto.Clone(c).(*filer_pb.FileChunk)
-		r.Offset -= int64(baseSize)
+		r.Offset = at
+		at += int64(c.Size)
 		tail = append(tail, r)
 	}
-	if uint64(at) != entry.GetAttributes().GetFileSize() {
-		return nil, false
-	}
-	return tail, true
+	return tail, false, nil
 }
 
 // appendFlushBase is the acknowledged entry fh's flush appends to, when the
@@ -156,16 +180,26 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	if !ok {
 		return false, nil
 	}
+	if !wfs.filerHasCapability(ctx, filer_pb.CapabilityAppendConditions) {
+		// A filer that does not check must_exist would create a deleted file
+		// again: flush as before.
+		return false, nil
+	}
+	// From here the handle is on the append path, and no exit takes the
+	// ordinary flush: it stores the handle's chunks at the kernel's offsets,
+	// over another mount's records, with fsync ok. A flush that cannot append
+	// fails, the handle keeping its bytes.
+	//
 	// doFlush uploaded the pages before taking these locks; a write that
 	// landed since is in no chunk yet, or still uploading. With the handle
 	// lock held no write lands from here on: buffered pages are uploaded
-	// here, as the chunk merge does. An upload in flight is not waited for
-	// under the lock (a writeback upload retries until storage recovers), and
-	// that flush goes the ordinary way. This is the one window where an
-	// O_APPEND record can reach the entry-equal flush, refused or, with the
-	// merge option, placed at the kernel's offset.
+	// here, as the chunk merge does. An upload in flight is waited for within
+	// the flush's budget (an upload adds its chunk under the entry lock, which
+	// is not held here).
 	if fh.dirtyPages.HasPendingUploads() {
-		return false, nil
+		if err := waitForUploads(ctx, fh, commit); err != nil {
+			return true, &appendRefusedError{err: err}
+		}
 	}
 	if fh.pageWrites.Load() != publication.writes {
 		if err := fh.dirtyPages.FlushData(); err != nil {
@@ -174,14 +208,15 @@ func (wfs *WFS) flushAppendToFiler(ctx context.Context, fh *FileHandle, dir, nam
 	}
 	var entry *filer_pb.Entry
 	fh.UpdateEntry(func(e *filer_pb.Entry) { entry = proto.Clone(e).(*filer_pb.Entry) })
-	tail, ok := appendedChunks(base, entry)
-	if !ok {
+	tail, empty, err := appendedChunks(base, entry)
+	if empty {
+		// Nothing past the base: no bytes to place, only attributes, which
+		// the ordinary flush publishes against the base.
 		return false, nil
 	}
-	if !wfs.filerHasCapability(ctx, filer_pb.CapabilityAppendConditions) {
-		// A filer that does not check must_exist would create a deleted file
-		// again: flush as before.
-		return false, nil
+	if err != nil {
+		glog.Errorf("append %s fh %d cannot be placed: %v", path, fh.fh, err)
+		return true, &appendRefusedError{err: err}
 	}
 	// The append names the file it extends: it must exist, and with the inode
 	// the handle read (a delete and create at the name gets a new one). An
@@ -303,4 +338,19 @@ func (wfs *WFS) dropKernelFileCache(inode uint64) {
 		return
 	}
 	go kernelInodeNotify(server, inode)
+}
+
+// waitForUploads waits, within what is left of the flush's budget, for the
+// handle's uploads in flight to finish.
+func waitForUploads(ctx context.Context, fh *FileHandle, commit *commitBudget) error {
+	waitCtx, end := commit.begin(ctx)
+	defer end()
+	for fh.dirtyPages.HasPendingUploads() {
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("an upload of the handle's bytes is still in flight: %w", waitCtx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return nil
 }
