@@ -60,10 +60,7 @@ func TestStoppingBrokerAbandonsAFailingFlush(t *testing.T) {
 		"stalled": stalledAssignFiler{},
 	} {
 		t.Run(name, func(t *testing.T) {
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
+			listener := listenGrpc(t)
 			server := grpc.NewServer()
 			filer_pb.RegisterSeaweedFilerServer(server, filer)
 			go server.Serve(listener)

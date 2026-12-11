@@ -193,7 +193,8 @@ func TestRetryMetadataFlushIfStopsOnReadOnly(t *testing.T) {
 	}
 }
 
-// mkdir, symlink and link name the read-only verdict and keep EIO for the rest.
+// mkdir, symlink and link name the read-only verdict and a name that exists,
+// and keep EIO for the rest.
 func TestEntryCreateErrorToFuseStatus(t *testing.T) {
 	cases := []struct {
 		name string
@@ -202,6 +203,7 @@ func TestEntryCreateErrorToFuseStatus(t *testing.T) {
 	}{
 		{"read_only", fmt.Errorf("CreateEntry /buckets/b/d: %w", filer_pb.ErrReadOnly), fuse.Status(syscall.EDQUOT)},
 		{"read_only_from_older_filer", fmt.Errorf("CreateEntry /buckets/b/d: %w", filer_pb.LegacyReadOnlyError("read only: /buckets/b/ (e.g. bucket over quota)")), fuse.Status(syscall.EDQUOT)},
+		{"exists", fmt.Errorf("CreateEntry /d/n: %w", filer_pb.ErrEntryAlreadyExists), fuse.Status(syscall.EEXIST)},
 		{"other", &streamMutateError{msg: "store unavailable", errno: syscall.EIO}, fuse.EIO},
 		{"unavailable", status.Error(codes.Unavailable, "connection refused"), fuse.EIO},
 	}

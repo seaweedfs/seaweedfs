@@ -174,7 +174,8 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 	moved := s.entries[oldPath]
 	if moved == nil {
 		s.mu.Unlock()
-		return status.Errorf(codes.NotFound, "%s not found", oldPath)
+		// in the filer's words: a client knows a missing source by them
+		return fmt.Errorf("%s not found: %w", oldPath, filer_pb.ErrNotFound)
 	}
 	moved = proto.Clone(moved).(*filer_pb.Entry)
 	moved.Name = r.NewName

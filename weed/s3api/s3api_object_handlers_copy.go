@@ -89,9 +89,10 @@ func hasPrefixFold(s, prefix string) bool {
 // prefixObjectSource presents the object stored on a key that other keys are nested
 // under as the plain object that key names. The entry itself stays a directory - it
 // is where those keys live - so a caller that copies or moves the object works off
-// this view and leaves the directory, and everything under it, alone.
-func prefixObjectSource(entry *filer_pb.Entry) *filer_pb.Entry {
-	if entry == nil || !entry.IsPrefixObject() {
+// this view and leaves the directory, and everything under it, alone. The "dir/"
+// key names the directory itself, not that object.
+func prefixObjectSource(entry *filer_pb.Entry, object string) *filer_pb.Entry {
+	if entry == nil || !entry.IsPrefixObject() || strings.HasSuffix(object, "/") {
 		return entry
 	}
 	flattened := proto.Clone(entry).(*filer_pb.Entry)
@@ -281,7 +282,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	entry, err := s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
-	entry = prefixObjectSource(entry)
+	entry = prefixObjectSource(entry, srcObject)
 	if errCode := classifyCopySourceError(entry, err); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -290,6 +291,14 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 
 	if errCode := s3a.recheckCopySourcePolicy(r, srcBucket, srcObject, srcVersionId, entry.Extended, "CopyObjectHandler"); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
+	// A "dir/" key is kept as the directory's own entry, which holds a marker's
+	// inline body but not an object's data: a copy onto one came out an empty
+	// directory, and the chunks copied for it were left unreferenced.
+	if strings.HasSuffix(dstObject, "/") {
+		s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
 		return
 	}
 
@@ -389,7 +398,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			} else {
 				rawEntry, currentErr = s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
 			}
-			currentEntry := prefixObjectSource(rawEntry)
+			currentEntry := prefixObjectSource(rawEntry, srcObject)
 			if errCode := classifyCopySourceError(currentEntry, currentErr); errCode != s3err.ErrNone {
 				return errCode
 			}

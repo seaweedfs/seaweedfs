@@ -1700,16 +1700,9 @@ func startDeleteRecordingVolume(t *testing.T, filer *uploadFiler) *deleteRecordi
 // serveDeleteRecordingVolume serves a deleteRecordingVolume on a free port
 func serveDeleteRecordingVolume(t *testing.T) (*deleteRecordingVolume, uint32) {
 	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	volume := &deleteRecordingVolume{}
-	srv := grpc.NewServer()
-	volume_server_pb.RegisterVolumeServerServer(srv, volume)
-	go srv.Serve(lis)
-	t.Cleanup(srv.Stop)
-	return volume, uint32(lis.Addr().(*net.TCPAddr).Port)
+	port := serveGrpc(t, func(srv *grpc.Server) { volume_server_pb.RegisterVolumeServerServer(srv, volume) })
+	return volume, uint32(port)
 }
 
 // x/net closes the file after a failed write too; what the buffer still

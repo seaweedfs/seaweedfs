@@ -85,6 +85,79 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 
 }
 
+// askAgainAttempts bounds how often askAfresh asks again after an attempt got
+// no answer.
+const askAgainAttempts = 3
+
+// errNoAnswer ends an askAfresh attempt that got no answer. It is not
+// transient on purpose: askAfresh asks again itself, on a new connection and
+// within its own bound, rather than through RetryOnError's sleeps.
+var errNoAnswer = errors.New("the filer did not answer")
+
+// askAfresh runs ask on a filer over a connection of its own, the way a
+// rename's unary fallback reaches a filer, to read what a request whose answer
+// was lost left behind. Behind a load balancer such as a Kubernetes Service a
+// new connection can reach another filer, where the cached channel stays
+// pinned to the one that stopped answering. ask returns nil once it has the
+// filer's answer, or the failure the filer gave; a transport error, or an
+// attempt that outlasts the call bound, is no answer, and askAfresh asks again
+// on a new connection, so the whole takes at most askAgainAttempts call
+// bounds. Each attempt takes at most its share of the time left, split over
+// the filer addresses its walk asks, so that filers that do not answer cannot
+// use up the time the next connection needs. The walk runs ask once per filer
+// and the last one to run speaks for the attempt, so ask resets whatever it
+// sets.
+// askAfresh reports whether a filer answered.
+func (wfs *WFS) askAfresh(ctx context.Context, ask func(ctx context.Context, client filer_pb.SeaweedFilerClient) error) bool {
+	ctx, cancel := context.WithTimeout(ctx, askAgainAttempts*wfs.filerRPCWait())
+	defer cancel()
+	for attempt := 1; attempt <= askAgainAttempts && ctx.Err() == nil; attempt++ {
+		var answered bool
+		wait := wfs.filerRPCWait()
+		if deadline, ok := ctx.Deadline(); ok {
+			if share := time.Until(deadline) / time.Duration(askAgainAttempts-attempt+1); share < wait {
+				wait = share
+			}
+		}
+		if n := len(wfs.option.FilerAddresses); n > 1 {
+			wait /= time.Duration(n)
+		}
+		_ = wfs.withFilerClient(ctx, true, 0, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			answered = false
+			attemptCtx, cancelAttempt := context.WithTimeout(ctx, wait)
+			defer cancelAttempt()
+			err := ask(attemptCtx, client)
+			// A filer that saw the deadline pass first sends DeadlineExceeded
+			// before attemptCtx expires here.
+			if err != nil && (attemptCtx.Err() != nil || renameAnswerLost(err) || util.IsTransientError(err)) {
+				return errNoAnswer
+			}
+			answered = true
+			return err
+		})
+		if answered {
+			return true
+		}
+	}
+	return false
+}
+
+// lookupAfresh reads dir/name as askAfresh asks: the entry, or nil when the
+// filer answered that nothing is there or no filer answered.
+func (wfs *WFS) lookupAfresh(ctx context.Context, dir, name string) *filer_pb.Entry {
+	var found *filer_pb.Entry
+	wfs.askAfresh(ctx, func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		found = nil
+		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
+		found = resp.GetEntry()
+		return err
+	})
+	return found
+}
+
 // filerRPCWait bounds one filer call when the callers' RPCs carry no deadline
 // of their own. filerCallTimeout is only settable on the WFS for tests.
 func (wfs *WFS) filerRPCWait() time.Duration {
