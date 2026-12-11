@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -45,7 +46,7 @@ func (s *fsMvTestFilerServer) AtomicRenameEntry(_ context.Context, req *filer_pb
 
 func TestFsMvMovesIntoExistingDestinationDirectory(t *testing.T) {
 	filerServer := &fsMvTestFilerServer{}
-	commandEnv, cleanup := newFsMvTestCommandEnv(t, filerServer)
+	commandEnv, cleanup := newFsTestCommandEnv(t, filerServer)
 	defer cleanup()
 
 	var output bytes.Buffer
@@ -68,7 +69,9 @@ func TestFsMvMovesIntoExistingDestinationDirectory(t *testing.T) {
 	}
 }
 
-func newFsMvTestCommandEnv(t *testing.T, filerServer filer_pb.SeaweedFilerServer) (*CommandEnv, func()) {
+var fsTestEnvs atomic.Int32
+
+func newFsTestCommandEnv(t *testing.T, filerServer filer_pb.SeaweedFilerServer) (*CommandEnv, func()) {
 	t.Helper()
 
 	socketDir, err := os.MkdirTemp("", "swmv-")
@@ -89,7 +92,9 @@ func newFsMvTestCommandEnv(t *testing.T, filerServer filer_pb.SeaweedFilerServer
 		_ = grpcServer.Serve(listener)
 	}()
 
-	grpcPort := 47000 + os.Getpid()%1000
+	// Each env gets an address of its own: the gRPC connection to an address is
+	// cached, and one left over from an env whose server stopped would be reused.
+	grpcPort := 47000 + int(fsTestEnvs.Add(1))
 	pb.RegisterLocalGrpcSocket("127.0.0.1", grpcPort, socketPath)
 
 	cleanup := func() {

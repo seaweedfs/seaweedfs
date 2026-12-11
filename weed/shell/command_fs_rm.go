@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -30,7 +31,11 @@ func (c *commandFsRm) Help() string {
 	fs.rm /dir
 
 	The option "-r" can be recursive.
-	The option "-f" can be ignored by recursive error.
+	The option "-f" can be ignored by recursive error, and an entry that does
+	not exist is not an error with it.
+
+	An entry that cannot be removed is reported and the others are still
+	removed; the command then fails.
 `
 }
 
@@ -65,11 +70,21 @@ func (c *commandFsRm) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 		return fmt.Errorf("need to have arguments")
 	}
 
-	commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	// Each entry is attempted; one that cannot be removed is reported and fails
+	// the command once the others are done.
+	failed := 0
+	var first error
+	fail := func(path string, err error) {
+		fmt.Fprintf(writer, "rm: %s: %v\n", path, err)
+		if failed++; first == nil {
+			first = fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	err = commandEnv.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		for _, entry := range entries {
 			targetPath, err := commandEnv.parseUrl(entry)
 			if err != nil {
-				fmt.Fprintf(writer, "rm: %s: %v\n", targetPath, err)
+				fail(entry, err)
 				continue
 			}
 
@@ -81,7 +96,12 @@ func (c *commandFsRm) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 			}
 			_, err = filer_pb.LookupEntry(context.Background(), client, lookupRequest)
 			if err != nil {
-				fmt.Fprintf(writer, "rm: %s: %v\n", targetPath, err)
+				if ignoreRecursiveError && errors.Is(err, filer_pb.ErrNotFound) {
+					// As with rm -f, a missing entry is nothing to remove.
+					fmt.Fprintf(writer, "rm: %s: %v\n", targetPath, err)
+					continue
+				}
+				fail(targetPath, err)
 				continue
 			}
 
@@ -95,15 +115,18 @@ func (c *commandFsRm) Do(args []string, commandEnv *CommandEnv, writer io.Writer
 				Signatures:           nil,
 			}
 			if resp, err := client.DeleteEntry(context.Background(), request); err != nil {
-				fmt.Fprintf(writer, "rm: %s: %v\n", targetPath, err)
-			} else {
-				if resp.Error != "" {
-					fmt.Fprintf(writer, "rm: %s: %v\n", targetPath, resp.Error)
-				}
+				fail(targetPath, err)
+			} else if resp.Error != "" {
+				fail(targetPath, errors.New(resp.Error))
 			}
 		}
 		return nil
 	})
-
-	return
+	if err != nil {
+		return err
+	}
+	if failed > 0 {
+		return fmt.Errorf("could not remove %d of %d entries, the first %w", failed, len(entries), first)
+	}
+	return nil
 }

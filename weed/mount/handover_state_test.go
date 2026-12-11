@@ -422,7 +422,7 @@ func TestHandoverExportRefusals(t *testing.T) {
 			return func() { wfs.fhLockTable.ReleaseLock(fh.fh, lock) }
 		}, "an operation on it is in flight"},
 		{"failed flush left state", func(t *testing.T, wfs *WFS) func() {
-			open(wfs, "/failed").noteFailedFlush(&chunkFold{}, []*filer_pb.FileChunk{{FileId: "9,1"}})
+			open(wfs, "/failed").noteFailedFlush(&chunkFold{}, []*filer_pb.FileChunk{{FileId: "9,1"}}, nil)
 			return func() {}
 		}, "failed flush left state"},
 		{"blocked lock waiter", func(t *testing.T, wfs *WFS) func() {

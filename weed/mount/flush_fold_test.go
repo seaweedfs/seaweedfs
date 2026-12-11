@@ -161,7 +161,7 @@ func TestMergeTakesAFailedFlushsFoldForItsOwn(t *testing.T) {
 
 	fh := &FileHandle{}
 	fh.baseEntry.Store(base)
-	fh.noteFailedFlush(fold, nil)
+	fh.noteFailedFlush(fold, nil, nil)
 	mark := fh.markSince(base)
 	require.Len(t, mark.folds, 1)
 	merged, ok := mergeContentEntry(mark.unfoldOwn(stored, local), base, local, local, 0, false)
