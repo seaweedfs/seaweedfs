@@ -201,6 +201,12 @@ func (sc *SwapFileChunk) LastWriteTsNs() int64 {
 	return sc.lastWriteTsNs.Load()
 }
 
+func (sc *SwapFileChunk) writtenRanges() []fileRange {
+	sc.RLock()
+	defer sc.RUnlock()
+	return sc.usage.fileRanges(int64(sc.logicChunkIndex) * sc.swapfile.chunkSize)
+}
+
 // copyWrittenTo reads back what the chunk holds and writes it into dst, each
 // written range under its own timestamp.
 func (sc *SwapFileChunk) copyWrittenTo(dst *MemChunk) error {

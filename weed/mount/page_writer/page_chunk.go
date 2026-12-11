@@ -25,4 +25,6 @@ type PageChunk interface {
 	WrittenSize() int64
 	LastWriteTsNs() int64
 	SaveContent(saveFn SaveToStorageFunc)
+	// writtenRanges returns the file ranges written to the chunk.
+	writtenRanges() []fileRange
 }
