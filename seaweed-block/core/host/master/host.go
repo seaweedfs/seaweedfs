@@ -36,6 +36,8 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"github.com/seaweedfs/seaweed-block/core/storeident"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Config holds the master host construction inputs. Flag parsing
@@ -215,7 +217,13 @@ type Host struct {
 	// survivors refuse the primary, so the gate keeps trying to heal it.
 	fencePending map[string]uint64
 	cancel       context.CancelFunc
-	wg           sync.WaitGroup
+	// streams is cancelled by Close before the gRPC server stops: every
+	// stream handler's context ends with it, so a handler waiting for its next
+	// message returns and does not hold GracefulStop. A Send blocked on a
+	// client that stopped reading still holds it, until Close's deadline.
+	streams    context.Context
+	endStreams context.CancelFunc
+	wg         sync.WaitGroup
 
 	started atomic.Bool
 }
@@ -468,7 +476,10 @@ func New(cfg Config) (*Host, error) {
 			WriteTimeout: statusWriteTimeout, IdleTimeout: statusIdleTimeout}
 	}
 
-	grpcSrv := link.NewServer(serverAuth(cfg.Auth), cfg.ServerOptions...)
+	h.streams, h.endStreams = context.WithCancel(context.Background())
+	grpcCfg := serverAuth(cfg.Auth)
+	grpcCfg.Stream = append([]grpc.StreamServerInterceptor{endWithHost(h.streams)}, grpcCfg.Stream...)
+	grpcSrv := link.NewServer(grpcCfg, cfg.ServerOptions...)
 	svc := newServices(h)
 	control.RegisterObservationServiceServer(grpcSrv, svc)
 	control.RegisterAssignmentServiceServer(grpcSrv, svc)
@@ -699,6 +710,9 @@ func (h *Host) Close(ctx context.Context) error {
 	if h.cancel != nil {
 		h.cancel()
 	}
+	if h.endStreams != nil {
+		h.endStreams()
+	}
 	if h.frontendRuntimeHTTP != nil {
 		_ = h.frontendRuntimeHTTP.Shutdown(ctx)
 	}
@@ -724,6 +738,32 @@ func (h *Host) Close(ctx context.Context) error {
 	h.boot.Publisher.CloseWorkspaceExtenders()
 	return errors.Join(statusErr, h.boot.Close())
 }
+
+// endWithHost ends a stream handler's context when host ends. A handler
+// waiting on its context returns as it does when its client goes away, so the
+// client sees the stream end cleanly (a holder resubscribes at once, to the
+// next master). Only the context changes: a Send already blocked by flow
+// control waits for the transport, which Close's deadline stops. A stream
+// opened after host ended is refused as unavailable, so the holder backs off
+// rather than resubscribing here in a loop until GracefulStop.
+func endWithHost(host context.Context) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if host.Err() != nil {
+			return status.Error(codes.Unavailable, "blockmaster is closing")
+		}
+		ctx, cancel := context.WithCancel(ss.Context())
+		defer cancel()
+		defer context.AfterFunc(host, cancel)()
+		return handler(srv, hostStream{ServerStream: ss, ctx: ctx})
+	}
+}
+
+type hostStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s hostStream) Context() context.Context { return s.ctx }
 
 // Status endpoint connection bounds.
 const (
