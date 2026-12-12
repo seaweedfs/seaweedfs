@@ -353,6 +353,9 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	glog.V(3).Infof("PutObjectAclHandler: Successfully updated ACL for %s/%s by user %s", bucket, object, amzAccountId)
 	// AWS sends ObjectAcl:Put only when the ACL changed
 	if !bytes.Equal(previousACL, updated.Extended[s3_constants.ExtAmzAclKey]) {
+		// The entry written is the one read again from the filer: a version file that
+		// predates the version-id attribute has its id only from the resolution above.
+		updated = attachResolvedVersionId(updated, resolvedSourceVersionId(versionId, entry))
 		s3a.publishObjectUpdate(r, s3notification.EventObjectAclPut, bucket, object, versionId, updated, logTsNs)
 	}
 	writeSuccessResponseEmpty(w, r)

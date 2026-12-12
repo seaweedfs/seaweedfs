@@ -344,7 +344,7 @@ func (s3a *S3ApiServer) getObjectRetention(bucket, object, versionId string) (*O
 // update. check refuses an entry the update reads, as the checks of the
 // retention itself do.
 func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, retention *ObjectRetention, bypassGovernance bool, check func(entry *filer_pb.Entry) error) (*filer_pb.Entry, int64, error) {
-	_, entryPath, nullVersion, err := s3a.getObjectEntryForUpdate(bucket, object, versionId)
+	resolved, entryPath, nullVersion, err := s3a.getObjectEntryForUpdate(bucket, object, versionId)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -369,7 +369,9 @@ func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, ret
 	if err != nil {
 		return nil, 0, objectUpdateMiss(err, bucket, object)
 	}
-	return entry, logTsNs, nil
+	// The entry written is the one read again from the filer: a version file that
+	// predates the version-id attribute has its id only from the resolution above.
+	return attachResolvedVersionId(entry, resolvedSourceVersionId(versionId, resolved)), logTsNs, nil
 }
 
 // applyObjectRetention checks retention against the one the entry has, and sets it.

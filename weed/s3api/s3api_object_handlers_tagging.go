@@ -269,6 +269,9 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 	}
 
 	glog.V(3).Infof("PutObjectTaggingHandler: Successfully updated tags for %s/%s", bucket, object)
+	// The entry written is the one read again from the filer: a version file that
+	// predates the version-id attribute has its id only from the resolution above.
+	updated = attachResolvedVersionId(updated, resolvedSourceVersionId(versionId, entry))
 	s3a.publishObjectUpdate(r, s3notification.EventObjectTaggingPut, bucket, object, versionId, updated, logTsNs)
 	setTaggingVersionIdHeader(w, versionId, updated)
 	w.WriteHeader(http.StatusOK)
@@ -397,6 +400,7 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 
 	if updated != nil {
 		glog.V(3).Infof("DeleteObjectTaggingHandler: Successfully deleted tags for %s/%s", bucket, object)
+		updated = attachResolvedVersionId(updated, resolvedSourceVersionId(versionId, entry))
 		s3a.publishObjectUpdate(r, s3notification.EventObjectTaggingDelete, bucket, object, versionId, updated, logTsNs)
 		entry = updated
 	}
