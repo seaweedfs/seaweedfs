@@ -4,7 +4,10 @@ package main_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -74,6 +77,17 @@ func startRF3SyncQuorum(t *testing.T, offset int) *rf3Cluster {
 			"--nvme-listen", b.nvme, "--nvme-subsysnqn", plannedHandoffNQN}
 		b.d = c.h.start(t, "blockvolume-"+b.id, c.bins.volume, b.args...)
 	}
+	// A failed run says why: the tails of every process's log (the logs
+	// are in the test's temporary directory, removed after it).
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		t.Logf("blockmaster log tail:\n%s", c.master.tail(40))
+		for _, b := range c.hosts {
+			t.Logf("%s log tail:\n%s", b.rid, b.d.tail(40))
+		}
+	})
 	return c
 }
 
@@ -172,6 +186,47 @@ func (c *rf3Cluster) evidenceBehind(primary, p, q *rf3Host) (gateEvidence, gateE
 		return found
 	})
 	return pe, qe
+}
+
+// peersHealthyWithin reports whether the primary at statusAddr lists every
+// replica in rids healthy at epoch within d (waitPeersHealthyAt without the
+// failure), and the last /status/peers answer.
+func peersHealthyWithin(statusAddr string, epoch uint64, d time.Duration, rids ...string) (bool, string) {
+	c := &http.Client{Timeout: 5 * time.Second}
+	var last string
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		resp, err := c.Get("http://" + statusAddr + "/status/peers?volume=v1")
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		last = string(body)
+		var st struct {
+			Peers []struct {
+				ReplicaID string
+				State     string
+				Epoch     uint64
+			}
+		}
+		if json.Unmarshal(body, &st) != nil {
+			continue
+		}
+		healthy := map[string]bool{}
+		for _, p := range st.Peers {
+			if p.State == "healthy" && p.Epoch == epoch {
+				healthy[p.ReplicaID] = true
+			}
+		}
+		all := true
+		for _, r := range rids {
+			all = all && healthy[r]
+		}
+		if all {
+			return true, last
+		}
+	}
+	return false, last
 }
 
 // logDecision logs the master's promotion decisions on epoch from the line
@@ -318,6 +373,11 @@ func TestFigureEightKeepsAnInheritedEntryAcknowledgedAfterAPromotion(t *testing.
 		if o != p3 {
 			r3 = o
 		}
+	}
+	// The Sync needs the other survivor caught up behind the epoch-3 primary
+	// (K = 1 of 2 peers, the third is down): wait for it, bounded.
+	if ok, last := peersHealthyWithin(p3.status, 3, 60*time.Second, r3.rid); !ok {
+		t.Logf("%s is not healthy behind %s at epoch 3 after 60s (last: %.300s)", r3.rid, p3.rid, last)
 	}
 	cp := dialNVMe(t, p3.nvme, plannedHandoffNQN)
 	read := cp.read(t, 0, 4096)
