@@ -107,14 +107,11 @@ func AcquireStoreLock(storeDir string) (*StoreLock, error) {
 		return nil, fmt.Errorf("authority: acquire lock: %w", err)
 	}
 
-	// Write our PID for diagnosis. Truncate first so stale PIDs
-	// from prior crashed owners don't bleed through. The OS lock
-	// is already held by this point, so nobody else can observe
-	// a partial write.
+	// The PID is best-effort diagnostic text and can be lost on a crash.
+	// Exclusivity comes from the held OS lock.
 	if _, err := f.Seek(0, 0); err == nil {
 		_ = f.Truncate(0)
 		_, _ = f.WriteString(strconv.Itoa(os.Getpid()))
-		_ = f.Sync()
 	}
 
 	return &StoreLock{f: f, path: path}, nil

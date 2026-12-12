@@ -67,8 +67,11 @@ func OpenPlacementIntentStore(dir string) (*PlacementIntentStore, error) {
 		return nil, fmt.Errorf("lifecycle: mkdir placement intent %q: %w", dir, err)
 	}
 	// INV-LIFECYCLE-STORE-DURABLE-001: existence does not prove durability.
-	syncStoreAncestors(dir)
+	syncStoreAncestors(dir, syncBindingParent)
+	return loadPlacementIntentStore(dir)
+}
 
+func loadPlacementIntentStore(dir string) (*PlacementIntentStore, error) {
 	s := &PlacementIntentStore{
 		dir:     dir,
 		records: make(map[string]PlacementIntent),
