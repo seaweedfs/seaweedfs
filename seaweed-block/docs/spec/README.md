@@ -100,6 +100,7 @@ Two kinds of config are **expected to violate**:
 | `RetentionGCMulti.tla` | `cfg/S9b_*` | |
 | `ForkDelete.tla` | `cfg/ForkDelete_*` | snapshot delete in any order with forks |
 | `RestoreIndependence.tla` | `cfg/RestoreIndependence_*` | independent restore |
+| `PromoSelect.tla` | `cfg/PromoSelect_*` | which replica a failover may promote: (last data epoch, LSN) and acknowledgement only through an own-epoch entry |
 
 Each `.cfg` names its spec on its first line.
 
