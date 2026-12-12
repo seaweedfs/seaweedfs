@@ -781,15 +781,23 @@ A deleted name is never created again. To delete the restored volume `v2`:
      inactive|failed)
        root=$(sudo systemd-run --quiet --wait --pipe --collect --uid=sw-block --gid=sw-block \
          --property=EnvironmentFile=/etc/sw-block/volumes/v2.env /usr/bin/printenv SWB_DURABLE_ROOT) &&
-       test -n "$root" && sudo test -d "$root/v2-<id8>" &&
-       sudo rm -rf --one-file-system -- "$root/v2-<id8>" && sudo rm /etc/sw-block/volumes/v2.env ||
-       echo "not removed: check $root/v2-<id8>" ;;
+       test -n "$root" &&
+       dir="$root/v2-<id8>" &&
+       {
+         if sudo test -d "$dir" && sudo test ! -L "$dir"; then
+           sudo rm -rf --one-file-system -- "$dir"
+         else
+           sudo test ! -e "$dir" && sudo test ! -L "$dir"
+         fi
+       } && sudo rm /etc/sw-block/volumes/v2.env ||
+       echo "cleanup incomplete: check the data directory and /etc/sw-block/volumes/v2.env" ;;
      *) echo "unit is $state: nothing removed" ;;
    esac
    ```
 
    The transient unit reads `SWB_DURABLE_ROOT` with the same `EnvironmentFile` quoting rules as the holder. The
-   settings file goes only after the directory is removed. If either is left, fix the cause and run the snippet again.
+   settings file goes only after the directory is gone. If removing the settings file fails after the directory is
+   gone, fix the cause and rerun the snippet. It skips the absent directory and retries removing the settings file.
 
    Never remove a directory the answer did not name: another volume's directory beside it is live data.
    `ops workspace show` answers `volume is being deleted` for `v2` until blockmaster retires the volume (step 3;
