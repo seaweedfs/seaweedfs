@@ -32,8 +32,9 @@ Contents:
 8. [Isolation: one I/O share per process](#8-isolation-one-io-share-per-process)
 9. [Monitoring](#9-monitoring)
 10. [Typed errors and what to do](#10-typed-errors-and-what-to-do)
-11. [Known limitations](#11-known-limitations)
-12. [Remove everything](#12-remove-everything)
+11. [Waits an operator meets](#11-waits-an-operator-meets)
+12. [Known limitations](#12-known-limitations)
+13. [Remove everything](#13-remove-everything)
 
 Appendix A. [Build from source](#appendix-a-build-from-source)
 
@@ -762,6 +763,10 @@ A deleted name is never created again. To delete the restored volume `v2`:
      from status, and `ops workspace show` no longer knowing the name): the committed reservation stays after
      retirement, and the delete's `"state":"deleted"` answer comes before it.
 
+   **Before step 4, if the volume was restored from a snapshot:** check that its source snapshot no longer lists it,
+   and release it if it does (section 11, "After deleting a restored volume"). Once blockmaster retires the volume
+   after step 4, nothing can release it, and the source snapshot stays undeletable.
+
 4. **Remove the volume from the cluster spec** (edit it as root, as in section 2), restart blockmaster, and remove the
    settings file on the host that runs the volume now. On a host the volume moved away from (appendix B step 3), the
    file is already gone. If it was the last volume, leave the `volumes:` key with no entries (`volumes: []`):
@@ -770,7 +775,7 @@ A deleted name is never created again. To delete the restored volume `v2`:
    sudo rm /etc/sw-block/volumes/v2.env
    ```
 
-5. **(v1.1.0 only) Remove the leftover list pages** (section 11). From v1.1.1 the delete removes them itself. On
+5. **(v1.1.0 only) Remove the leftover list pages** (section 12). From v1.1.1 the delete removes them itself. On
    v1.1.0 this step is needed only if a snapshot of the volume was deleted; otherwise there is nothing to remove,
    and the command answers the same way (HTTP 204). The `v2-<id8>`
    value is the directory from the delete's answer:
@@ -1173,7 +1178,81 @@ Exit codes differ per command, and each command's `--help` states them. Most com
 - **75** transient (retry);
 - **78** final (do not retry).
 
-## 11. Known limitations
+## 11. Waits an operator meets
+
+Three waits in v1.1.x look like a failure but are not. None of them loses data. Each entry says what you see and what
+to do.
+
+### Before a volume delete: the lease horizon
+
+`ops chunk volume-delete` waits until the volume's last lease can no longer be live: its expiry plus
+`--workspace-max-clock-skew` (default `20s`). With default flags that is at most about 65 seconds after the holder
+stopped.
+
+**What you see:** the delete answers `not_admitted` with `live until <T>`, and deletes nothing. The `retryable` field
+says which case applies:
+
+- `retryable: false`, exit 1, `stop the volume first`: blockmaster did not admit the delete, and nothing was
+  persisted. If the holder still serves, stop it first (section 6, steps 1 and 2). If you already stopped it with a
+  signal, this is the same wait: keep it stopped.
+- `retryable: true`, exit 75: the delete is admitted, and its final lease barrier has not passed yet.
+
+**What you do:** keep the holder stopped, and disable its unit so it cannot restart: a restarted holder renews the
+lease and moves `<T>` later. Do not start or move the volume while you wait. At or after `<T>`, run the same command
+with the same `--request-id`, and repeat it until it answers `"state":"deleted"`. The full procedure, including a
+holder stopped by a signal, is in [volume lifecycle](volume-lifecycle.md).
+
+### After a holder restart: cleaning waits for the first cut
+
+When a holder restarts with changes it had not published yet (after a crash, or a stop by a signal), its first
+cleaning pass waits for the volume's first cut attempt, or one `--chunk-maintenance-interval` (default 1 h),
+whichever comes first. Until then the space of deleted snapshots is not reclaimed. With the default
+`--chunk-capture-interval 0` no cut runs on its own, so that is one interval after every such restart.
+
+**What you see:** a snapshot delete completes, but its space is not reclaimed. The holder logs
+`durable: maintenance volume=<volume>: waiting for first cut attempt (startup interval remaining <duration>)`. A
+second snapshot delete on the same volume answers `layout_busy` until that pass (section 10).
+
+**What you do:** while the holder logs that line, run a cut on the volume, for example
+`sw-block ops chunk cut --volume v1 --status-addr 127.0.0.1:9203`. A cut that publishes, finds nothing to publish,
+fails or aborts ends the wait, and the pending cleaning pass runs. A snapshot deleted before the restart starts no
+pass, so a cut does not reclaim its space; the next scheduled pass does, but none runs with
+`--chunk-maintenance-interval 0` (no pass at all), and a pass cleans nothing with `--chunk-maintenance-gc=false`. A
+cut that is refused (for example while the
+volume reconciles) does not end it; the pass then runs when the interval ends. Or wait for the interval.
+
+### After deleting a restored volume: its source snapshot keeps the dependent
+
+Deleting a restored volume releases it from its source snapshot only when the volume still names some of the
+source's chunks. A volume restored from an empty snapshot, or one whose every block was overwritten, names none, so
+its delete does not release it.
+
+**What you see:** the volume delete answers `"state":"deleted"`, but `ops chunk snapshot-delete` of the source
+snapshot keeps answering `snapshot_has_dependents` (exit 1). Right after the delete, `ops chunk snapshots --volume
+v1 --master 127.0.0.1:9180 --chunk-filer 127.0.0.1:18888` still lists the deleted volume as `v2-<id8>` under the
+source snapshot's `dependents`.
+
+**What you do:** check this right after the volume delete, and release the deleted volume from its source before
+you remove it from the cluster spec (section 6, step 4). From v1.1.1, after that step's restart, once its lease
+floor has passed (about 50 seconds with the default lease settings), blockmaster retires the volume and no longer
+knows its name, and the release answers `volume_not_found`:
+
+```sh
+sw-block ops chunk release --master 127.0.0.1:9180 --source v1 --target v2 --chunk-filer 127.0.0.1:18888
+```
+
+It answers `"state":"released"`. Then run the snapshot delete again with the same request id.
+
+Once blockmaster has retired the volume, no `sw-block` command can release it: `release` and `volume-delete` both
+look the name up at blockmaster. Until then (`ops workspace show --volume v2` still answers `volume is being
+deleted`) the release still works. Adding the name back to the spec does not help: blockmaster gives the new volume a
+new layout id, and `release` then acts on the new volume, not on the old dependent. The source snapshot stays
+undeletable and keeps its chunks.
+
+This step is needed until the volume delete also releases the source named in the volume's master record; once it
+does, the step is needed only with a blockmaster older than that change.
+
+## 12. Known limitations
 
 As released in v1.1.0 ([release notes](https://github.com/seaweedfs/seaweed-block/releases/tag/v1.1.0)); the items
 marked "v1.1.0 only" are lifted in v1.1.1 ([v1.1.1 notes](releases/v1.1.1.md)):
@@ -1261,7 +1340,7 @@ In every v1.1.x:
 - **Unauthenticated chunk control endpoint.** Keep `--chunk-control-endpoint` on loopback.
 - **Cleaning is on by default.** Space returns only after the next maintenance pass and a SeaweedFS vacuum.
 
-## 12. Remove everything
+## 13. Remove everything
 
 **Only for the dedicated single-host installation this manual built**: its own `seaweedfs` unit with data in
 `/data/weed`, and blockmaster and every volume on this one host. It deletes every volume's data, blockmaster's state
@@ -1565,13 +1644,13 @@ the master and filer remain on A. Keep the same volume size, replica id and chun
 
 **Teardown on two hosts**, in the root shell, with its `sw-block` commands run without `sudo` (as above):
 
-1. **On B, while blockmaster on A still runs:** unmount and disconnect the guest. Then run section 12 step 1
+1. **On B, while blockmaster on A still runs:** unmount and disconnect the guest. Then run section 13 step 1
    (`sw-block volume stop v1`), which releases the lease through blockmaster on A, and steps 2 and 3, without the
    SeaweedFS block.
-2. **On A:** skip section 12 step 1 for `v1`. The move made it B's: A's instance was revoked, its unit is inactive
+2. **On A:** skip section 13 step 1 for `v1`. The move made it B's: A's instance was revoked, its unit is inactive
    and disabled, and its settings file is gone, so `volume stop v1` would answer `settings: ... no such file or
-   directory` (exit 2). Check that no holder runs on A (section 12 step 2's check must print `nothing runs`). Then run
-   section 12 step 2, and step 3 with the SeaweedFS block.
+   directory` (exit 2). Check that no holder runs on A (section 13 step 2's check must print `nothing runs`). Then run
+   section 13 step 2, and step 3 with the SeaweedFS block.
 
-Section 12's removal also removes the per-instance TLS override (`/etc/systemd/system/sw-blockvolume@*.service.d`).
+Section 13's removal also removes the per-instance TLS override (`/etc/systemd/system/sw-blockvolume@*.service.d`).
 Remove `/etc/sw-block/tls` with `/etc/sw-block`, and keep the CA key where it is.
