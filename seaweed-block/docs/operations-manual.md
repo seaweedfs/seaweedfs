@@ -1287,7 +1287,8 @@ With 16 targets across the volume's snapshots, the middle reads `the volume's sn
 the answer says. Do not start a restore with a new request id. To free a target:
 
 - delete it (section 11, "Before a volume delete"), then release it from its source, before you remove it from the
-  cluster spec (section 6, step 4): after that no command can release it (see "After deleting a restored volume"):
+  cluster spec (section 6, step 4). Once blockmaster retires it (from v1.1.1), no command can release it (see
+  "After deleting a restored volume"):
 
   ```sh
   sw-block ops chunk release --master 127.0.0.1:9180 --source v1 --target v2 --chunk-filer 127.0.0.1:18888
