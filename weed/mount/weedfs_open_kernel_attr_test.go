@@ -942,3 +942,94 @@ func BenchmarkNoteKernelAttrNewFiles(b *testing.B) {
 		})
 	}
 }
+
+// failingPageFilerServer serves the first page of a directory and fails the
+// listing of the next.
+type failingPageFilerServer struct {
+	listingFilerServer
+}
+
+func (s *failingPageFilerServer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	if req.StartFromFileName != "" {
+		return status.Error(codes.Internal, "listing failed")
+	}
+	return s.listingFilerServer.ListEntries(req, stream)
+}
+
+// plusSink collects the node ids of READDIRPLUS entries, accepting at most
+// limit of them when limit is set, the way a kernel reply buffer does.
+type plusSink struct {
+	limit   int
+	inodes  []uint64
+	lastOff uint64
+}
+
+func (s *plusSink) AddEntry(entry fuse.DirEntry) bool {
+	return s.AddEntryPlus(entry) != nil
+}
+
+func (s *plusSink) AddEntryPlus(entry fuse.DirEntry) *fuse.EntryOut {
+	if s.limit > 0 && len(s.inodes) >= s.limit {
+		return nil
+	}
+	s.inodes = append(s.inodes, entry.Ino)
+	s.lastOff = entry.Off
+	return &fuse.EntryOut{}
+}
+
+func (s *plusSink) TakesLookupRef() bool { return false }
+
+// A READDIRPLUS that fails after filling entries sends the kernel none of
+// them: their attributes must not count as what it holds.
+func TestFailedReadDirPlusLeavesAttrRecordsUnknown(t *testing.T) {
+	dir := util.FullPath("/d")
+	var names []string
+	for i := 0; i < batchSize; i++ {
+		names = append(names, fmt.Sprintf("f%05d", i))
+	}
+	wfs := newPagingWFS(t, dir, nil, 0)
+	now := time.Unix(1_700_000_000, 0)
+	wfs.kernelAttrNow = func() time.Time { return now }
+	startFakeFiler(t, wfs, &failingPageFilerServer{listingFilerServer{names: names}})
+	dirInode, _ := wfs.inodeToPath.GetInode(dir)
+	if !wfs.inodeToPath.MarkDirectoryReadThrough(dir, time.Now()) {
+		t.Fatal("directory did not enter read-through mode")
+	}
+	dhid, _ := wfs.AcquireDirectoryHandle()
+	defer wfs.ReleaseDirectoryHandle(dhid)
+	readDirPlus := func(sink *plusSink, offset uint64) fuse.Status {
+		return wfs.doReadDirectory(context.Background(), &fuse.ReadIn{
+			InHeader: fuse.InHeader{NodeId: dirInode},
+			Fh:       uint64(dhid),
+			Offset:   offset,
+			Size:     1 << 20,
+		}, sink, true)
+	}
+
+	// The first reply takes part of the page; the second takes the rest and
+	// then fails listing the next page.
+	sent := &plusSink{limit: 10}
+	if code := readDirPlus(sent, 0); code != fuse.OK {
+		t.Fatalf("first readdirplus: %v", code)
+	}
+	failed := &plusSink{}
+	if code := readDirPlus(failed, sent.lastOff); code == fuse.OK {
+		t.Fatal("second readdirplus succeeded, want the next page to fail it")
+	}
+	if len(failed.inodes) == 0 {
+		t.Fatal("the failed readdirplus filled no entries")
+	}
+
+	wfs.openMtimeMu.Lock()
+	defer wfs.openMtimeMu.Unlock()
+	for _, inode := range sent.inodes {
+		if record := wfs.kernelAttrRecordOf(inode); record != nil && record.unknown {
+			t.Fatalf("the record of inode %d from a reply that was sent is unknown", inode)
+		}
+	}
+	for _, inode := range failed.inodes {
+		if record := wfs.kernelAttrRecordOf(inode); record != nil && !record.unknown {
+			t.Fatalf("the record of inode %d counts the failed reply as sent", inode)
+		}
+	}
+}
