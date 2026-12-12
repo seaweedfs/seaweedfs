@@ -1291,40 +1291,64 @@ func TestDoListFilerEntries_FullPageTruncatesWithPendingDir(t *testing.T) {
 	assert.Equal(t, []string{"/buckets/b/a/x"}, seen)
 }
 
-// A directory that is also a plain object lists "a" at the name position and
-// does not repeat it when the marker is the object itself.
-func TestDoListFilerEntries_PrefixObjectKeepsNamePosition(t *testing.T) {
-	s3a := &S3ApiServer{}
-	dirObj := func(name string) *filer_pb.Entry {
+// prefixObjectVariants are the directory entries holding the object of their own
+// name: marked, as a promotion is now, with the object's chunks or
+// with no data (an empty object), and promoted before, with its chunks only.
+var prefixObjectVariants = []struct {
+	name  string
+	entry func(name string) *filer_pb.Entry
+}{
+	{"marked", func(name string) *filer_pb.Entry {
 		e := &filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0644)}}
 		e.MarkPrefixObject()
 		return e
-	}
-	file := func(name string) *filer_pb.Entry {
-		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{}}
-	}
-	client := &testFilerClient{
-		entriesByDir: map[string][]*filer_pb.Entry{
-			"/buckets/b":   {dirObj("a"), file("a.txt")},
-			"/buckets/b/a": {file("b")},
-		},
-	}
+	}},
+	{"marked with chunks", func(name string) *filer_pb.Entry {
+		e := &filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0644), FileSize: 8},
+			Chunks: []*filer_pb.FileChunk{{FileId: "3,01", Size: 8}}}
+		e.MarkPrefixObject()
+		return e
+	}},
+	{"unmarked with chunks", func(name string) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0644), FileSize: 8},
+			Chunks: []*filer_pb.FileChunk{{FileId: "3,01", Size: 8}}}
+	}},
+}
 
-	collect := func(marker string) []string {
-		cursor := &ListingCursor{maxKeys: 1000}
-		var seen []string
-		_, err := s3a.doListFilerEntries(context.Background(), client, listDirectoryRequest{dir: "/buckets/b", marker: marker, bucket: "b"}, cursor, func(dir string, entry *filer_pb.Entry) {
-			seen = append(seen, dir+"/"+entry.Name)
-			cursor.maxKeys--
+// A directory that is also a plain object lists "a" at the name position and
+// does not repeat it when the marker is the object itself.
+func TestDoListFilerEntries_PrefixObjectKeepsNamePosition(t *testing.T) {
+	for _, variant := range prefixObjectVariants {
+		t.Run(variant.name, func(t *testing.T) {
+			s3a := &S3ApiServer{}
+			dirObj := variant.entry
+			file := func(name string) *filer_pb.Entry {
+				return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{}}
+			}
+			client := &testFilerClient{
+				entriesByDir: map[string][]*filer_pb.Entry{
+					"/buckets/b":   {dirObj("a"), file("a.txt")},
+					"/buckets/b/a": {file("b")},
+				},
+			}
+
+			collect := func(marker string) []string {
+				cursor := &ListingCursor{maxKeys: 1000}
+				var seen []string
+				_, err := s3a.doListFilerEntries(context.Background(), client, listDirectoryRequest{dir: "/buckets/b", marker: marker, bucket: "b"}, cursor, func(dir string, entry *filer_pb.Entry) {
+					seen = append(seen, dir+"/"+entry.Name)
+					cursor.maxKeys--
+				})
+				assert.NoError(t, err)
+				return seen
+			}
+
+			assert.Equal(t, []string{"/buckets/b/a", "/buckets/b/a.txt", "/buckets/b/a/b"}, collect(""))
+			// the marker is the object "a" itself: excluded, but "a.txt" and the
+			// "a/" block still follow
+			assert.Equal(t, []string{"/buckets/b/a.txt", "/buckets/b/a/b"}, collect("a"))
 		})
-		assert.NoError(t, err)
-		return seen
 	}
-
-	assert.Equal(t, []string{"/buckets/b/a", "/buckets/b/a.txt", "/buckets/b/a/b"}, collect(""))
-	// the marker is the object "a" itself: excluded, but "a.txt" and the
-	// "a/" block still follow
-	assert.Equal(t, []string{"/buckets/b/a.txt", "/buckets/b/a/b"}, collect("a"))
 }
 
 // A marker that lands inside a directory's "<name>/" block — the continuation
@@ -1406,51 +1430,51 @@ func TestDoListFilerEntries_DelimitedDirResumesAtBlockBoundary(t *testing.T) {
 // the name position: it must not outrank "a.txt" on a full page nor repeat on
 // the next one.
 func TestDoListFilerEntries_PrefixObjectDefersCommonPrefix(t *testing.T) {
-	s3a := &S3ApiServer{}
-	dirObj := func(name string) *filer_pb.Entry {
-		e := &filer_pb.Entry{Name: name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0644)}}
-		e.MarkPrefixObject()
-		return e
-	}
-	file := func(name string) *filer_pb.Entry {
-		return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{}}
-	}
-	client := &testFilerClient{
-		entriesByDir: map[string][]*filer_pb.Entry{
-			"/buckets/b":   {dirObj("a"), file("a.txt")},
-			"/buckets/b/a": {file("b")},
-		},
-	}
+	for _, variant := range prefixObjectVariants {
+		t.Run(variant.name, func(t *testing.T) {
+			s3a := &S3ApiServer{}
+			dirObj := variant.entry
+			file := func(name string) *filer_pb.Entry {
+				return &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{}}
+			}
+			client := &testFilerClient{
+				entriesByDir: map[string][]*filer_pb.Entry{
+					"/buckets/b":   {dirObj("a"), file("a.txt")},
+					"/buckets/b/a": {file("b")},
+				},
+			}
 
-	// Page one holds the plain key "a" and "a.txt"; the "a/" block sort after
-	// both, so the page truncates at "a.txt" without touching it.
-	cursor := &ListingCursor{maxKeys: 2}
-	var seen []string
-	var sawPrefixObject bool
-	nextMarker, err := s3a.doListFilerEntries(context.Background(), client, listDirectoryRequest{dir: "/buckets/b", delimiter: "/", bucket: "b"}, cursor, func(dir string, entry *filer_pb.Entry) {
-		seen = append(seen, entry.Name)
-		sawPrefixObject = sawPrefixObject || entry.IsPrefixObject()
-		cursor.maxKeys--
-	})
-	assert.NoError(t, err)
-	assert.Equal(t, []string{"a", "a.txt"}, seen)
-	assert.True(t, sawPrefixObject, "the name-position emission is the plain object")
-	assert.True(t, cursor.isTruncated)
-	assert.Equal(t, "a.txt", nextMarker)
+			// Page one holds the plain key "a" and "a.txt"; the "a/" block sort after
+			// both, so the page truncates at "a.txt" without touching it.
+			cursor := &ListingCursor{maxKeys: 2}
+			var seen []string
+			var sawPrefixObject bool
+			nextMarker, err := s3a.doListFilerEntries(context.Background(), client, listDirectoryRequest{dir: "/buckets/b", delimiter: "/", bucket: "b"}, cursor, func(dir string, entry *filer_pb.Entry) {
+				seen = append(seen, entry.Name)
+				sawPrefixObject = sawPrefixObject || entry.IsPrefixObject()
+				cursor.maxKeys--
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, []string{"a", "a.txt"}, seen)
+			assert.True(t, sawPrefixObject, "the name-position emission is the plain object")
+			assert.True(t, cursor.isTruncated)
+			assert.Equal(t, "a.txt", nextMarker)
 
-	// Page two emits the deferred block once, as a plain directory fold.
-	cursor = &ListingCursor{maxKeys: 2}
-	seen = nil
-	sawPrefixObject = false
-	_, err = s3a.doListFilerEntries(context.Background(), client, listDirectoryRequest{dir: "/buckets/b", marker: nextMarker, delimiter: "/", bucket: "b"}, cursor, func(dir string, entry *filer_pb.Entry) {
-		seen = append(seen, entry.Name)
-		sawPrefixObject = sawPrefixObject || entry.IsPrefixObject()
-		cursor.maxKeys--
-	})
-	assert.NoError(t, err)
-	assert.Equal(t, []string{"a"}, seen)
-	assert.False(t, sawPrefixObject, "the block emission is the \"<name>/\" fold, not the plain key again")
-	assert.False(t, cursor.isTruncated)
+			// Page two emits the deferred block once, as a plain directory fold.
+			cursor = &ListingCursor{maxKeys: 2}
+			seen = nil
+			sawPrefixObject = false
+			_, err = s3a.doListFilerEntries(context.Background(), client, listDirectoryRequest{dir: "/buckets/b", marker: nextMarker, delimiter: "/", bucket: "b"}, cursor, func(dir string, entry *filer_pb.Entry) {
+				seen = append(seen, entry.Name)
+				sawPrefixObject = sawPrefixObject || entry.IsPrefixObject()
+				cursor.maxKeys--
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, []string{"a"}, seen)
+			assert.False(t, sawPrefixObject, "the block emission is the \"<name>/\" fold, not the plain key again")
+			assert.False(t, cursor.isTruncated)
+		})
+	}
 }
 
 // A directory key object that spends the page's last slot still reports

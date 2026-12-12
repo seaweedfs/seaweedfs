@@ -135,13 +135,17 @@ func (entry *Entry) IsDirectoryKeyObject() bool {
 }
 
 // IsPrefixObject reports whether the directory entry also holds the object named by its
-// path without a trailing slash, which an empty object leaves no other trace of.
+// path without a trailing slash. The entry is marked, as an empty object leaves no other
+// trace; a file promoted to a directory before promotions were marked is recognized by
+// its data in chunks, which a directory never has of its own.
 func (entry *Entry) IsPrefixObject() bool {
 	if entry == nil || !entry.IsDirectory {
 		return false
 	}
-	_, marked := entry.Extended[s3_constants.SeaweedFSPrefixObject]
-	return marked
+	if _, marked := entry.Extended[s3_constants.SeaweedFSPrefixObject]; marked {
+		return true
+	}
+	return len(entry.GetChunks()) > 0
 }
 
 // MarkPrefixObject turns a file entry into the directory entry that stores it, so keys
