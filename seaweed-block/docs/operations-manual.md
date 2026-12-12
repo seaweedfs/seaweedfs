@@ -1231,6 +1231,9 @@ sw-block ops chunk release --master 127.0.0.1:9180 --source v1 --target v2 --chu
 
 It answers `"state":"released"`. Then run the snapshot delete again with the same request id.
 
+This step is needed until the volume delete also releases the source named in the volume's master record; once it
+does, the step is needed only with a blockmaster older than that change.
+
 ## 12. Known limitations
 
 As released in v1.1.0 ([release notes](https://github.com/seaweedfs/seaweed-block/releases/tag/v1.1.0)); the items
