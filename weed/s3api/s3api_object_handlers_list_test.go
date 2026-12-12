@@ -1292,7 +1292,7 @@ func TestDoListFilerEntries_FullPageTruncatesWithPendingDir(t *testing.T) {
 }
 
 // prefixObjectVariants are the directory entries holding the object of their own
-// name: marked, as a promotion has been since #10912, with the object's chunks or
+// name: marked, as a promotion is now, with the object's chunks or
 // with no data (an empty object), and promoted before, with its chunks only.
 var prefixObjectVariants = []struct {
 	name  string

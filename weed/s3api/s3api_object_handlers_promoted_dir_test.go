@@ -19,7 +19,7 @@ import (
 
 // A file promoted to a directory by a write of a key under it, before promotions
 // were marked: promotedFileEntry, its data in chunks and no prefix-object mark.
-// Since #10912 a promotion is marked; these tests hold the two alike.
+// A promotion is marked now; these tests hold the two alike.
 
 const promotedFid = "3,0123456789"
 
