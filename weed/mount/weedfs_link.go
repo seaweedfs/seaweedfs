@@ -251,7 +251,7 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	if err == nil {
 		var createResp *filer_pb.CreateEntryResponse
 		var createEvent *filer_pb.SubscribeMetadataResponse
-		createResp, err = wfs.streamCreateEntry(context.Background(), request)
+		createResp, err = wfs.streamCreateEntry(context.Background(), request, nil)
 		if err == nil {
 			linkVersionTsNs = ackVersionTsNs(createResp)
 			linkSignature = createResp.GetLogSignature()

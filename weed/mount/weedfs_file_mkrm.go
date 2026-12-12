@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -444,7 +445,8 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 		}
 	}
 	fileMode := toOsFileMode(mode)
-	now := time.Now().Unix()
+	createTime := time.Now()
+	now, nowNs := createTime.Unix(), createStampNs(createTime)
 	inode = wfs.inodeToPath.AllocateInode(entryFullPath, now)
 
 	newEntry = &filer_pb.Entry{
@@ -452,8 +454,10 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 		IsDirectory: false,
 		Attributes: &filer_pb.FuseAttributes{
 			Mtime:    now,
+			MtimeNs:  nowNs,
 			Crtime:   now,
 			Ctime:    now,
+			CtimeNs:  nowNs,
 			FileMode: uint32(fileMode),
 			Uid:      uid,
 			Gid:      gid,
@@ -505,7 +509,14 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 	}
 
 	glog.V(1).Infof("createFile: %s", entryFullPath)
-	resp, err := wfs.streamCreateEntry(context.Background(), request)
+	var answerLost atomic.Bool
+	resp, err := wfs.streamCreateEntry(context.Background(), request, &answerLost)
+	if errors.Is(err, filer_pb.ErrEntryAlreadyExists) && answerLost.Load() {
+		if stored, tsNs := wfs.ownExclusiveCreate(dirFullPath, newEntry); stored != nil {
+			glog.V(0).Infof("createFile %s: %v, but the file is this create's own: its answer was lost", entryFullPath, err)
+			resp, err = &filer_pb.CreateEntryResponse{MetadataEvent: ownCreateEvent(dirFullPath, stored, tsNs)}, nil
+		}
+	}
 	if err != nil {
 		glog.V(0).Infof("createFile %s: %v", entryFullPath, err)
 	} else {
@@ -533,6 +544,49 @@ func (wfs *WFS) createRegularFile(ctx context.Context, dirFullPath util.FullPath
 	}
 
 	return inode, wfs.ackedBase(resp, newEntry), fuse.OK
+}
+
+// createStampNs is the nanoseconds of a create's time, never 0, which the
+// create stamps on its entry's modification and change times. Another create
+// of the same path in the same second gets the same inode and creation time
+// (AllocateInode), but its own nanoseconds, so a create whose answer was lost
+// can tell its own entry from that one (ownExclusiveCreate). A clock that
+// does not resolve nanoseconds leaves two such creates apart only by as much
+// as it resolves.
+func createStampNs(t time.Time) int32 {
+	if ns := int32(t.Nanosecond()); ns != 0 {
+		return ns
+	}
+	return 1
+}
+
+// ownExclusiveCreate reads the name sent, in filer ids, created in dir after
+// the exclusive create of it was refused as a name that exists, and returns
+// the entry there, in filer ids, with its log position, when it is the one
+// that create stored: the create's answer was lost, and its retry was
+// refused over its own entry. The entry is the create's own when it is still
+// what the create sent (storedBySend), down to the nanoseconds the create
+// stamped; an entry without the stamp could be another create's of the same
+// second. The read takes the cached channel: the refusal it follows came over
+// one that works. A read that does not finish within one filer call keeps the
+// refusal.
+func (wfs *WFS) ownExclusiveCreate(dir util.FullPath, sent *filer_pb.Entry) (stored *filer_pb.Entry, tsNs int64) {
+	if sent.GetAttributes().GetInode() == 0 || sent.GetAttributes().GetMtimeNs() == 0 {
+		return nil, 0
+	}
+	entry, tsNs := wfs.lookupRefusedEntry(context.Background(), string(dir), sent.GetName())
+	if !storedBySend(entry, sent, sent) {
+		return nil, 0
+	}
+	return entry, tsNs
+}
+
+// ownCreateEvent is the event of the create that stored entry in dir, at the
+// log position the entry was read at.
+func ownCreateEvent(dir util.FullPath, entry *filer_pb.Entry, tsNs int64) *filer_pb.SubscribeMetadataResponse {
+	event := metadataCreateEvent(string(dir), entry)
+	event.TsNs = tsNs
+	return event
 }
 
 // markHandleDeleted flags the inode's open handle so its flushes stop writing
@@ -642,7 +696,7 @@ func (wfs *WFS) asyncCreateEntry(dirFullPath util.FullPath, entry *filer_pb.Entr
 			SkipCheckParentDirectory: true,
 		}
 		err := retryMetadataFlush(context.Background(), func() error {
-			resp, createErr := wfs.streamCreateEntry(context.Background(), request)
+			resp, createErr := wfs.streamCreateEntry(context.Background(), request, nil)
 			if createErr != nil {
 				return createErr
 			}
