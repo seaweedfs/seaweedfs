@@ -575,3 +575,11 @@ read-only: a replay of a `sw-block ops chunk snapshot` that used a relative `--e
 absolute expiry as `--expires-at-ns` (the value the first run printed, or this entry's `expiresAtNs` when its
 `operationID` is the request id). A replay that repeats the relative `--expires` is refused as a changed
 request (`operation_conflict`, exit 1); the CLI neither reads this list nor resends.
+
+Each `GET /chunk/snapshots` entry reports the snapshot's cut as created, never the current HEAD's
+generation or epoch: `cutLSN` is the position recorded with the name and `state` is `active`. For a
+snapshot an operation published, `headGen` and `headEpoch` are the values that operation recorded, the
+same as its create answer and every replay. For one named without an operation, `headGen` is the
+generation stamped on the name and `headEpoch` is `0`, meaning unknown. A name published before v1.1
+lists `headGen: 0` until the first v1.1 HEAD write stamps it, and that write's generation after.
+Releases up to v1.1.3 list `cutLSN`, `headGen` and `headEpoch` as `0` and `state` empty for every entry.
