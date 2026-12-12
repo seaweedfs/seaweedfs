@@ -122,8 +122,9 @@ func restoreWithData(t *testing.T, m *restoreMaster) chunkstore.VolumeRef {
 	return chunkstore.VolumeRef{Name: "vol-r", ID: m.ids["vol-r"]}
 }
 
-// Without a recorded source (a master older than the lookup, or a record
-// that names none) the delete releases the sources its references name, as
+// Without a recorded source (a master older than the lookup, a record that
+// names none, or one naming a source the master no longer knows) the delete
+// releases the sources its references name, as
 // before.
 func TestOpsChunkVolumeDeleteFallsBackToTheReferencesFound(t *testing.T) {
 	for _, c := range []struct {
@@ -133,6 +134,7 @@ func TestOpsChunkVolumeDeleteFallsBackToTheReferencesFound(t *testing.T) {
 	}{
 		{"master without GetVolume", []grpc.ServerOption{getVolumeAnswers("", codes.Unimplemented)}, false},
 		{"record without a source", nil, true},
+		{"source the master no longer knows", []grpc.ServerOption{getVolumeAnswers("vol-a", codes.NotFound)}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			m, addr := serveRestoreMaster(t, c.option...)

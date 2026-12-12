@@ -235,16 +235,16 @@ func TestBCatalog_DeleteWritesNothingToASourceCreatedAgainUnderItsName(t *testin
 	if _, err := c.CreateVolume(ctx, again, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
 		t.Fatal(err)
 	}
-	before, beforeGen, found, err := c.ReadHeadObserved(ctx, again)
+	before, found, err := c.ReadHead(ctx, again)
 	if err != nil || !found {
 		t.Fatalf("new source HEAD: %v %v", found, err)
 	}
 	if _, err := c.DeleteVolume(ctx, tgt, recordedAuthority{src: again}); err != nil {
 		t.Fatalf("delete the target: %v", err)
 	}
-	after, afterGen, found, err := c.ReadHeadObserved(ctx, again)
-	if err != nil || !found || afterGen != beforeGen || !reflect.DeepEqual(after, before) {
-		t.Fatalf("new source HEAD written by the target's delete: gen %d -> %d, %+v -> %+v (%v)", beforeGen, afterGen, before, after, err)
+	after, found, err := c.ReadHead(ctx, again)
+	if err != nil || !found || after.Gen != before.Gen || !reflect.DeepEqual(after, before) {
+		t.Fatalf("new source HEAD written by the target's delete: gen %d -> %d, %+v -> %+v (%v)", before.Gen, after.Gen, before, after, err)
 	}
 }
 
@@ -282,16 +282,16 @@ func TestBCatalog_DeleteOfTargetAndSourceInEitherOrder(t *testing.T) {
 		if _, err := layout.RunMarkDeleting(ctx, ss, okDeleteAuthority{}); err != nil {
 			t.Fatalf("mark the source deleting: %v", err)
 		}
-		before, beforeGen, _, err := c.ReadHeadObserved(ctx, src)
+		before, _, err := c.ReadHead(ctx, src)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := c.DeleteVolume(ctx, tgt, recordedAuthority{src: src}); err != nil {
 			t.Fatalf("target delete while its source is deleting: %v", err)
 		}
-		after, afterGen, _, err := c.ReadHeadObserved(ctx, src)
-		if err != nil || afterGen != beforeGen || !reflect.DeepEqual(after, before) {
-			t.Fatalf("deleting source HEAD written by the target's delete: gen %d -> %d (%v)", beforeGen, afterGen, err)
+		after, _, err := c.ReadHead(ctx, src)
+		if err != nil || after.Gen != before.Gen || !reflect.DeepEqual(after, before) {
+			t.Fatalf("deleting source HEAD written by the target's delete: gen %d -> %d (%v)", before.Gen, after.Gen, err)
 		}
 		if _, err := c.DeleteVolume(ctx, src, okDeleteAuthority{}); err != nil {
 			t.Fatalf("finish the source delete: %v", err)
@@ -300,4 +300,37 @@ func TestBCatalog_DeleteOfTargetAndSourceInEitherOrder(t *testing.T) {
 			t.Fatalf("source HEAD: %q %v; want deleted", h.State, err)
 		}
 	})
+}
+
+// An ordinary restore target both references its source's chunks and has
+// it recorded: the delete releases the source once, one HEAD write, and a
+// second release of it writes nothing.
+func TestBCatalog_DeleteReleasesASourceFoundTwiceOnce(t *testing.T) {
+	ctx := context.Background()
+	c, err := NewBCatalog(newFakeFiler(), newFakeBlobs(), "/blocks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, tgt := newRef(t, "src"), newRef(t, "t")
+	if _, err := c.CreateVolume(ctx, src, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
+		t.Fatal(err)
+	}
+	commitSnapshot(t, c, src, []byte("source data"), "daily")
+	if _, err := c.Restore(ctx, src, "daily", tgt); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	before, _, err := c.ReadHead(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.DeleteVolume(ctx, tgt, recordedAuthority{src: src}); err != nil {
+		t.Fatalf("delete the target: %v", err)
+	}
+	h, _, err := c.ReadHead(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Gen != before.Gen+1 || len(h.Snapshots["daily"].Dependents) != 0 {
+		t.Fatalf("source HEAD gen %d -> %d with dependents %v; want one write releasing the target", before.Gen, h.Gen, h.Snapshots["daily"].Dependents)
+	}
 }
