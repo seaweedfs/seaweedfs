@@ -3059,7 +3059,8 @@ mod tests {
     /// nothing, without closing the stream, as a stopped process does; a zero
     /// period is an older master, which answers only when something changes.
     /// `Mute` takes the stream and sends nothing at all, not even the headers;
-    /// `HeadersOnly` sends the headers after `after_ms`, and nothing more.
+    /// `HeadersOnly` notes in `taken` when it takes the stream, sends the
+    /// headers `after_ms` later, and nothing more.
     #[derive(Clone, Copy)]
     enum Silent {
         Pulses {
@@ -3069,6 +3070,7 @@ mod tests {
         Mute,
         HeadersOnly {
             after_ms: u64,
+            taken: &'static std::sync::OnceLock<tokio::time::Instant>,
         },
     }
 
@@ -3127,7 +3129,8 @@ mod tests {
         ) -> Self::Future {
             let silent = self.0;
             Box::pin(async move {
-                if let Silent::HeadersOnly { after_ms } = silent {
+                if let Silent::HeadersOnly { after_ms, taken } = silent {
+                    let _ = taken.set(tokio::time::Instant::now());
                     tokio::time::sleep(Duration::from_millis(after_ms)).await;
                     let mut heartbeats = request.into_inner();
                     tokio::spawn(
@@ -3658,24 +3661,29 @@ mod tests {
 
     // The headers and the first answer share one deadline: a master that sends
     // the headers shortly before it and then nothing is left at the deadline,
-    // not a whole window after the headers.
+    // not a whole window after the headers. Timed from when the master takes
+    // the stream, so the connect and the volume collection before it don't count.
     #[tokio::test]
     async fn test_heartbeat_times_the_headers_and_the_first_answer_together() {
-        let started = tokio::time::Instant::now();
+        static TAKEN: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
         let ended = heartbeat_to_silent_master(
-            Silent::HeadersOnly { after_ms: 500 },
+            Silent::HeadersOnly {
+                after_ms: 500,
+                taken: &TAKEN,
+            },
             Duration::from_millis(200),
             Duration::from_secs(5),
         )
         .await;
-        let elapsed = started.elapsed();
+        let left = tokio::time::Instant::now();
         match ended {
             Some(Err(e)) => assert!(e.contains(MASTER_SILENT_MESSAGE), "{}", e),
             other => panic!("want a silent master, the stream ended with {:?}", other),
         }
+        let elapsed = left - *TAKEN.get().expect("the master never took the stream");
         assert!(
             elapsed < Duration::from_millis(900),
-            "left the master after {:?}, want about the 600ms first-answer window",
+            "left the master {:?} after it took the stream, want within the 600ms first-answer window",
             elapsed
         );
     }
