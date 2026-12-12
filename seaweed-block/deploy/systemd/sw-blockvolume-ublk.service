@@ -24,9 +24,6 @@ Type=simple
 # Per-volume cgroup ceiling, not a host-wide budget. The default Go soft
 # limit is 90%: 1843 MiB here. Size each holder and the host's total separately.
 MemoryMax=2G
-# The SeaweedFS TLS keys are empty unless the settings set them: only a
-# volume with TLS has them, and systemd warns on an unset variable.
-Environment=SWB_CHUNK_TLS_CERT= SWB_CHUNK_TLS_KEY= SWB_CHUNK_CA=
 EnvironmentFile=/etc/sw-block/blockvolume.env
 EnvironmentFile=/etc/sw-block/blockvolume-ublk.env
 # Root-owned state, separate from every other unit's.
@@ -68,9 +65,6 @@ ExecStart=/usr/local/bin/blockvolume \
   --chunk-path=${SWB_CHUNK_PATH} \
   --chunk-collection=${SWB_CHUNK_COLLECTION} \
   --chunk-replication=${SWB_CHUNK_REPLICATION} \
-  --chunk-tls-cert=${SWB_CHUNK_TLS_CERT} \
-  --chunk-tls-key=${SWB_CHUNK_TLS_KEY} \
-  --chunk-ca=${SWB_CHUNK_CA} \
   --chunk-capture-interval=${SWB_CHUNK_CAPTURE_INTERVAL} \
   --chunk-snapshot-schedule=${SWB_CHUNK_SNAPSHOT_SCHEDULE} \
   --chunk-upload-concurrency=${SWB_CHUNK_UPLOAD_CONCURRENCY} \

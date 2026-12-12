@@ -432,13 +432,12 @@ volume or prove frontend readiness.
 | `SWB_CHUNK_FILER` | `--chunk-filer` | empty | SeaweedFS filer gRPC address; required with `walstore-chunk` |
 | `SWB_CHUNK_PATH` | `--chunk-path` | `/swblock/chunks` | Filer directory, one directory per volume |
 | `SWB_CHUNK_COLLECTION`, `SWB_CHUNK_REPLICATION` | `--chunk-collection`, `--chunk-replication` | empty (filer default) | Placement of chunk needles |
-| `SWB_CHUNK_TLS_CERT`, `SWB_CHUNK_TLS_KEY`, `SWB_CHUNK_CA` | `--chunk-tls-cert`, `--chunk-tls-key`, `--chunk-ca` | empty (plaintext) | SeaweedFS gRPC TLS: a certificate from the cluster's CA, its key, and that CA; all three or none |
 | `SWB_CHUNK_CAPTURE_INTERVAL` | `--chunk-capture-interval` | `0` (no timer) | Automatic cut interval, e.g. `15m` |
 | `SWB_CHUNK_SNAPSHOT_SCHEDULE` | `--chunk-snapshot-schedule` | `daily:7` | Scheduled named snapshots: `daily:N` or `weekly:N` (one per period on a stable per-volume grid, the newest N kept), or `off` |
 | `SWB_CHUNK_UPLOAD_CONCURRENCY` | `--chunk-upload-concurrency` | `8` | Parallel chunk uploads (1..64) |
 | `SWB_CHUNK_CONTROL_ENDPOINT` | `--chunk-control-endpoint` | `false` | `/chunk/*` routes on the status listener |
 | `SWB_WORKSPACE_LEASE` | `--workspace-lease` | `false` | Required for walstore-chunk: require a master lease; fail closed without one |
-| `SWB_VOLUME_EXTRA_ARGS` | any | empty | Other flags (Kubernetes gate and source-gated flags) |
+| `SWB_VOLUME_EXTRA_ARGS` | any | empty | Other flags (Kubernetes gate and source-gated flags; SeaweedFS gRPC TLS: `--chunk-tls-cert`, `--chunk-tls-key`, `--chunk-ca`) |
 
 The `--chunk-*` and `--workspace-lease` flags are refused unless
 `--durable-impl=walstore-chunk`; leave them at their defaults otherwise.

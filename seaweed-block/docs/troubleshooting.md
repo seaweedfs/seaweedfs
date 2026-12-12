@@ -67,11 +67,11 @@ this moment only.
 **Fix:** run one filer for the block store's group. A volume host checks this at start, so restart the volume hosts
 after the change.
 
-**With SeaweedFS gRPC TLS:** the check also fails when sw-block's TLS files do not fit the cluster. After the wait it
-reports the filer or a master unavailable, with the handshake error in the message:
-`x509: certificate signed by unknown authority` (`--chunk-ca` is not the cluster's `grpc.ca`),
-`remote error: tls: unknown certificate authority` (the cluster's CA did not sign `--chunk-tls-cert`), or
-`error reading server preface: EOF` (no TLS files for a cluster with TLS on). See
+**With SeaweedFS gRPC TLS:** the check also fails when sw-block's TLS files do not fit the cluster, and the message
+names the handshake error: `x509: certificate signed by unknown authority` (`--chunk-ca` is not the cluster's
+`grpc.ca`), `remote error: tls: unknown certificate authority` (the cluster's CA did not sign `--chunk-tls-cert`), or
+`error reading server preface: EOF` (no TLS files for a cluster with TLS on). A master's certificate refusal ends the
+check at once as `not_authorized`; at the filer, the refusal shows after the wait, as the filer unavailable. See
 [SeaweedFS gRPC TLS](operations-manual.md#seaweedfs-grpc-tls).
 
 ## host.heartbeat

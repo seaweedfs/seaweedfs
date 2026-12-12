@@ -68,8 +68,9 @@ var blockvolumeEnvDefaults = map[string]string{
 }
 
 // env is the unit's settings file for v: every key of the shipped
-// defaults, with the spec's values over them. The layout id has no key of
-// its own: it goes in SWB_VOLUME_EXTRA_ARGS.
+// defaults, with the spec's values over them. The layout id and the
+// SeaweedFS TLS files have no keys of their own: they go in
+// SWB_VOLUME_EXTRA_ARGS (extraArgs).
 func (v volumeSpec) env() map[string]string {
 	e := make(map[string]string, len(blockvolumeEnvDefaults))
 	for k, val := range blockvolumeEnvDefaults {
@@ -86,19 +87,43 @@ func (v volumeSpec) env() map[string]string {
 		set["SWB_DURABLE_IMPL"] = "walstore-chunk"
 		set["SWB_DURABLE_BLOCKSIZE"] = strconv.Itoa(v.BlockSize)
 		set["SWB_CHUNK_FILER"], set["SWB_CHUNK_PATH"] = v.ChunkFiler, v.ChunkPath
-		// Only a volume with SeaweedFS TLS has these keys (the units default
-		// them to empty): a volume without keeps the settings an earlier
-		// release wrote, so the same volume start finds them unchanged.
-		if v.ChunkTLS.Enabled() {
-			set["SWB_CHUNK_TLS_CERT"], set["SWB_CHUNK_TLS_KEY"], set["SWB_CHUNK_CA"] = v.ChunkTLS.Cert, v.ChunkTLS.Key, v.ChunkTLS.CA
-		}
 		set["SWB_CHUNK_CONTROL_ENDPOINT"], set["SWB_WORKSPACE_LEASE"] = "true", "true"
-		set["SWB_VOLUME_EXTRA_ARGS"] = "--layout-id " + v.LayoutID
+		set["SWB_VOLUME_EXTRA_ARGS"] = v.extraArgs()
 	}
 	for k, val := range set {
 		e[k] = val
 	}
 	return e
+}
+
+// extraArgs is a walstore-chunk volume's SWB_VOLUME_EXTRA_ARGS: its layout
+// id and, with SeaweedFS TLS, the TLS files. The units pass these words after
+// their own flags, so a volume without TLS keeps the settings an earlier
+// release wrote, and the units stay those an earlier blockvolume runs with.
+func (v volumeSpec) extraArgs() string {
+	a := "--layout-id " + v.LayoutID
+	if t := v.ChunkTLS; t.Enabled() {
+		a += " --chunk-tls-cert " + t.Cert + " --chunk-tls-key " + t.Key + " --chunk-ca " + t.CA
+	}
+	return a
+}
+
+// settingsChunkTLS is the SeaweedFS TLS files a volume's settings name in
+// SWB_VOLUME_EXTRA_ARGS (extraArgs); zero when they name none.
+func settingsChunkTLS(e map[string]string) link.TLSFiles {
+	var t link.TLSFiles
+	w := strings.Fields(e["SWB_VOLUME_EXTRA_ARGS"])
+	for i := 0; i+1 < len(w); i++ {
+		switch w[i] {
+		case "--chunk-tls-cert":
+			t.Cert = w[i+1]
+		case "--chunk-tls-key":
+			t.Key = w[i+1]
+		case "--chunk-ca":
+			t.CA = w[i+1]
+		}
+	}
+	return t
 }
 
 // renderEnv is a settings file: KEY=VALUE lines in key order, each value

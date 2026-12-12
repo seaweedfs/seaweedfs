@@ -232,6 +232,8 @@ func parseVolumeStart(args []string, stderr io.Writer) (volumeSpec, startOpts, e
 			return bad("--chunk-tls-cert, --chunk-tls-key and --chunk-ca go together, with --chunk-filer")
 		case !filepath.IsAbs(t.Cert) || !filepath.IsAbs(t.Key) || !filepath.IsAbs(t.CA):
 			return bad("--chunk-tls-cert, --chunk-tls-key and --chunk-ca: absolute paths (the unit does not run in this directory)")
+		case strings.ContainsAny(t.Cert+t.Key+t.CA, " \t\r\n"):
+			return bad("--chunk-tls-cert, --chunk-tls-key and --chunk-ca: paths without spaces (the unit splits its extra arguments on them)")
 		}
 		if err := t.Check(); err != nil {
 			return bad("--chunk-tls-cert/--chunk-tls-key/--chunk-ca: " + err.Error())

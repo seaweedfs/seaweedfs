@@ -163,11 +163,10 @@ When SeaweedFS's gRPC has TLS on (`[grpc]` in its `security.toml`), each Seaweed
 `[grpc.<component>]` certificate requires a client certificate signed by `grpc.ca`. Give sw-block one, with its key
 and that CA, all three or none. These are SeaweedFS's CA and a certificate it signed, not the files of sw-block's own
 mutual TLS toward blockmaster (`--master-tls-*`, `SW_BLOCK_TLS_*`):
-- `blockmaster` and `blockvolume`: `--chunk-tls-cert`, `--chunk-tls-key` and `--chunk-ca`, loaded at start. In the
-  units these are `SWB_CHUNK_TLS_CERT`, `SWB_CHUNK_TLS_KEY` and `SWB_CHUNK_CA` in a volume's settings, and the three
-  flags in `SWB_MASTER_EXTRA_ARGS`.
-- `sw-block volume start`: the same three flags, as absolute paths, written to the volume's settings. `volume restore`
-  and its `--abort` use the source's.
+- `blockmaster` and `blockvolume`: `--chunk-tls-cert`, `--chunk-tls-key` and `--chunk-ca`, loaded at start. With the
+  units they go in `SWB_MASTER_EXTRA_ARGS`, and in a volume's `SWB_VOLUME_EXTRA_ARGS`.
+- `sw-block volume start`: the same three flags, as absolute paths without spaces, which it writes to the volume's
+  `SWB_VOLUME_EXTRA_ARGS`. `volume restore` and its `--abort` use the source's.
 - The commands that read the store directly (`sw-block ops chunk ...`): the same three flags, by default
   `SW_BLOCK_CHUNK_TLS_CERT`, `SW_BLOCK_CHUNK_TLS_KEY` and `SW_BLOCK_CHUNK_TLS_CA`. `sw-block shell` with `-filer`
   (its checks and `log.collect`) reads only the variables. `sudo` drops them unless told to keep them.

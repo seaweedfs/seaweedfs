@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/auth/authtest"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
@@ -701,7 +702,6 @@ func TestVolumeRestoreCreatesPlacesAndStarts(t *testing.T) {
 	src, _ := readEnvFile(filepath.Join(env.EtcDir, "vol-a.env"))
 	for k, want := range map[string]string{"SWB_VOLUME_ID": "vol-r", "SWB_DURABLE_IMPL": "walstore-chunk", "SWB_DURABLE_BLOCKS": "262144",
 		"SWB_MASTER_ADDR": src["SWB_MASTER_ADDR"], "SWB_CHUNK_FILER": src["SWB_CHUNK_FILER"], "SWB_CHUNK_PATH": src["SWB_CHUNK_PATH"],
-		"SWB_CHUNK_TLS_CERT": src["SWB_CHUNK_TLS_CERT"], "SWB_CHUNK_TLS_KEY": src["SWB_CHUNK_TLS_KEY"], "SWB_CHUNK_CA": src["SWB_CHUNK_CA"],
 		"SWB_SERVER_ID": src["SWB_SERVER_ID"], "SWB_REPLICA_ID": "r9", "SWB_VOLUME_EXTRA_ARGS": "--layout-id " + m.ids["vol-r"].String()} {
 		if e[k] != want {
 			t.Errorf("%s = %q, want %q", k, e[k], want)
@@ -830,13 +830,40 @@ func TestVolumeRestoreAbortUsesADerivedDeleteID(t *testing.T) {
 	}
 }
 
-// The abort reaches the store with the source's SeaweedFS TLS files, from
-// its settings: the caller's environment (which sudo drops) names others.
-func TestVolumeRestoreAbortDialsWithTheSourcesTLSFiles(t *testing.T) {
-	h, env, _, _ := restoreSetup(t)
-	if code, _, errs := runRestore(env, restoreArgs(h)...); code != 0 {
-		t.Fatal(errs)
+// A restore takes the source's SeaweedFS TLS files, loaded before anything
+// is created, into the new volume's settings; its --abort reaches the store
+// with them, not with the caller's environment (which sudo drops).
+func TestVolumeRestoreCarriesTheSourcesTLSFiles(t *testing.T) {
+	h, env, m, _ := restoreSetup(t)
+	ca := authtest.NewCA(t, "seaweedfs-ca")
+	dir := t.TempDir()
+	caPath := ca.WriteCA(t, dir)
+	cert, key := ca.Issue(t, "s7", time.Now().Add(time.Hour)).WriteFiles(t, dir, "client")
+	src, err := readEnvFile(filepath.Join(env.EtcDir, "vol-a.env"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	writeSource := func(tls link.TLSFiles) {
+		v := testSpecs()["walstore-chunk"]
+		v.Master, v.StatusAddr, v.ChunkTLS = src["SWB_MASTER_ADDR"], src["SWB_STATUS_ADDR"], tls
+		if err := os.WriteFile(filepath.Join(env.EtcDir, "vol-a.env"), []byte(renderEnv("# test\n", v.env())), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSource(link.TLSFiles{Cert: cert, Key: key, CA: filepath.Join(dir, "missing")})
+	if code, _, errs := runRestore(env, restoreArgs(h)...); code == 0 || !strings.Contains(errs, "SeaweedFS TLS files") || m.creates != 0 {
+		t.Fatalf("a source whose TLS file is gone: %d %s (creates %d); want a refusal before the master is asked", code, errs, m.creates)
+	}
+	want := link.TLSFiles{Cert: cert, Key: key, CA: caPath}
+	writeSource(want)
+	if code, _, errs := runRestore(env, restoreArgs(h)...); code != 0 {
+		t.Fatalf("restore: %d %s", code, errs)
+	}
+	e, err := readEnvFile(filepath.Join(env.EtcDir, "vol-r.env"))
+	if err != nil || settingsChunkTLS(e) != want {
+		t.Fatalf("vol-r's settings name TLS files %+v (%v); want the source's %+v", settingsChunkTLS(e), err, want)
+	}
+
 	t.Setenv(envChunkTLSCert, "/env/c.pem")
 	t.Setenv(envChunkTLSKey, "/env/k.pem")
 	t.Setenv(envChunkTLSCA, "/env/ca.pem")
@@ -850,7 +877,6 @@ func TestVolumeRestoreAbortDialsWithTheSourcesTLSFiles(t *testing.T) {
 	if code, _, errs := runRestore(env, "vol-a", "--snapshot", "s1", "--as", "vol-r", "--abort"); code != 0 {
 		t.Fatalf("abort: %d %s", code, errs)
 	}
-	want := testSpecs()["walstore-chunk"].ChunkTLS
 	if len(got) == 0 {
 		t.Fatal("the abort did not dial the store")
 	}
@@ -1137,6 +1163,9 @@ func TestVolumeRestoreAbortRefusesAnotherLocalInstallation(t *testing.T) {
 		}, "active", "is another installation"},
 		{"master override in the extra arguments", func(master, id string) string {
 			return "SWB_VOLUME_ID=vol-r\nSWB_MASTER_ADDR=" + master + "\nSWB_VOLUME_EXTRA_ARGS=\"--layout-id " + id + " --master 10.9.9.9:9180\"\n"
+		}, "active", "is another installation"},
+		{"master override after TLS files", func(master, id string) string {
+			return "SWB_VOLUME_ID=vol-r\nSWB_MASTER_ADDR=" + master + "\nSWB_VOLUME_EXTRA_ARGS=\"--layout-id " + id + " --chunk-tls-cert /c --chunk-tls-key /k --chunk-ca /ca --master 10.9.9.9:9180\"\n"
 		}, "active", "is another installation"},
 		{"running unit, no settings", nil, "active", "has no settings, so it cannot be confirmed"},
 	} {

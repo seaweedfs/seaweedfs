@@ -74,10 +74,11 @@ func testSpecs() map[string]volumeSpec {
 		DurableRoot: "/var/lib/sw-block-volume/vol-a", Blocks: 262144, NVMeListen: "10.0.0.7:4420", NQN: "nqn.2026-05.io.seaweedfs:vol-a"}
 	chunk := base
 	chunk.Chunk, chunk.BlockSize, chunk.ChunkFiler, chunk.ChunkPath, chunk.LayoutID = true, 4096, "10.0.0.2:18888", "/swblock/chunks", "00112233445566778899aabbccddeeff"
-	chunk.ChunkTLS = link.TLSFiles{Cert: "/etc/sw-block/tls/swfs.crt", Key: "/etc/sw-block/tls/swfs.key", CA: "/etc/sw-block/tls/swfs-ca.crt"}
 	iscsi := chunk
 	iscsi.ISCSIListen, iscsi.IQN = "10.0.0.7:3260", "iqn.2026-05.io.seaweedfs:vol-a"
-	return map[string]volumeSpec{"walstore": base, "walstore-chunk": chunk, "with-iscsi": iscsi}
+	withTLS := chunk
+	withTLS.ChunkTLS = link.TLSFiles{Cert: "/etc/sw-block/tls/swfs.crt", Key: "/etc/sw-block/tls/swfs.key", CA: "/etc/sw-block/tls/swfs-ca.crt"}
+	return map[string]volumeSpec{"walstore": base, "walstore-chunk": chunk, "with-iscsi": iscsi, "with-tls": withTLS}
 }
 
 // What volume start writes, passed through the shipped unit, is the flags
@@ -639,9 +640,10 @@ func TestVolumeStartFlags(t *testing.T) {
 }
 
 // --chunk-tls-cert, --chunk-tls-key and --chunk-ca go together with
-// --chunk-filer, are absolute paths (the unit does not run in the caller's
-// directory) and load before anything is written. A volume without them
-// writes no TLS keys: the settings an earlier release wrote for it.
+// --chunk-filer, are absolute paths without spaces (the unit does not run in
+// the caller's directory, and splits its extra arguments on spaces) and load
+// before anything is written. They go in SWB_VOLUME_EXTRA_ARGS after the
+// layout id; a volume without them has the settings an earlier release wrote.
 func TestVolumeStartTLSFlags(t *testing.T) {
 	ca := authtest.NewCA(t, "seaweedfs-ca")
 	dir := t.TempDir()
@@ -662,49 +664,23 @@ func TestVolumeStartTLSFlags(t *testing.T) {
 		"no filer": {append(append([]string{}, ok[:len(ok)-2]...), "--chunk-tls-cert", cert, "--chunk-tls-key", key, "--chunk-ca", caPath), "go together, with --chunk-filer"},
 		"no file":  {with("--chunk-tls-cert", filepath.Join(dir, "missing"), "--chunk-tls-key", key, "--chunk-ca", caPath), "--chunk-tls-cert/--chunk-tls-key/--chunk-ca"},
 		"relative": {with("--chunk-tls-cert", "client.crt", "--chunk-tls-key", "client.key", "--chunk-ca", "ca.crt"), "absolute paths"},
+		"spaces":   {with("--chunk-tls-cert", "/tls dir/client.crt", "--chunk-tls-key", key, "--chunk-ca", caPath), "paths without spaces"},
 	} {
 		if _, _, err := parseVolumeStart(c.args, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v; want a refusal naming %q", name, err, c.want)
 		}
 	}
-	if e := renderEnv("", v.env()); !strings.Contains(e, "SWB_CHUNK_TLS_CERT="+cert) || !strings.Contains(e, "SWB_CHUNK_CA="+caPath) {
-		t.Fatalf("the settings of a volume with TLS lack its files:\n%s", e)
+	v.LayoutID = "00112233445566778899aabbccddeeff"
+	if got := settingsChunkTLS(v.env()); got != v.ChunkTLS {
+		t.Fatalf("the settings name TLS files %+v; want %+v", got, v.ChunkTLS)
 	}
 	plain, _, err := parseVolumeStart(ok, &bytes.Buffer{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"SWB_CHUNK_TLS_CERT", "SWB_CHUNK_TLS_KEY", "SWB_CHUNK_CA"} {
-		if _, has := plain.env()[k]; has {
-			t.Errorf("a volume without TLS writes %s: its settings from an earlier release would no longer match", k)
-		}
-	}
-}
-
-// Every variable the template unit passes is a key of the shipped settings
-// or defaulted by the unit (Environment=): systemd warns when it expands an
-// unset one, and a settings file may leave the TLS keys out.
-func TestTheUnitDefaultsTheVariablesTheSettingsMayLeaveOut(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "systemd", "sw-blockvolume@.service"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defaulted := map[string]bool{}
-	for _, line := range strings.Split(string(raw), "\n") {
-		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "Environment="); ok {
-			for _, kv := range strings.Fields(rest) {
-				k, _, _ := strings.Cut(kv, "=")
-				defaulted[k] = true
-			}
-		}
-	}
-	for _, m := range regexp.MustCompile(`\$\{?([A-Z0-9_]+)\}?`).FindAllStringSubmatch(string(raw), -1) {
-		if _, shipped := blockvolumeEnvDefaults[m[1]]; !shipped && !defaulted[m[1]] {
-			t.Errorf("the unit passes $%s, which the settings may leave out and the unit does not default", m[1])
-		}
-	}
-	if !defaulted["SWB_CHUNK_TLS_CERT"] {
-		t.Fatal("control: the unit's TLS defaults were not read")
+	plain.LayoutID = v.LayoutID
+	if got := plain.env()["SWB_VOLUME_EXTRA_ARGS"]; got != "--layout-id "+plain.LayoutID {
+		t.Fatalf("a volume without TLS has SWB_VOLUME_EXTRA_ARGS %q; want only its layout id, as an earlier release wrote", got)
 	}
 }
 
