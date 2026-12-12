@@ -343,7 +343,7 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
 		case errors.Is(err, errObjectWrittenDuringUpdate):
 			glog.V(1).Infof("PutObjectAclHandler: %s/%s: %v", bucket, object, err)
-			s3err.WriteErrorResponse(w, r, s3err.ErrConditionalRequestConflict)
+			s3err.WriteErrorResponse(w, r, s3err.ErrOperationAborted)
 		default:
 			glog.Errorf("PutObjectAclHandler: failed to update entry: %v", err)
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)

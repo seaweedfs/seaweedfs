@@ -422,7 +422,7 @@ func tagUpdateError(handlerName string, r *http.Request, err error) s3err.ErrorC
 		return s3err.ErrExistingObjectIsFile
 	case errors.Is(err, errObjectWrittenDuringUpdate):
 		glog.V(1).Infof("%s %s: %v", handlerName, r.URL, err)
-		return s3err.ErrConditionalRequestConflict
+		return s3err.ErrOperationAborted
 	}
 	glog.Errorf("%s %s: %v", handlerName, r.URL, err)
 	return s3err.ErrInternalError

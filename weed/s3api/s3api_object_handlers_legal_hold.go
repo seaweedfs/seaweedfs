@@ -60,7 +60,7 @@ func (s3a *S3ApiServer) PutObjectLegalHoldHandler(w http.ResponseWriter, r *http
 		}
 
 		if errors.Is(err, errObjectWrittenDuringUpdate) {
-			s3err.WriteErrorResponse(w, r, s3err.ErrConditionalRequestConflict)
+			s3err.WriteErrorResponse(w, r, s3err.ErrOperationAborted)
 			return
 		}
 

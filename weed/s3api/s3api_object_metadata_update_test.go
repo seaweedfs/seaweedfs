@@ -178,7 +178,7 @@ func TestObjectMetadataUpdatesKeepAnObjectWrittenMeanwhile(t *testing.T) {
 	})
 }
 
-// An object written again on every attempt gets ConditionalRequestConflict, and
+// An object written again on every attempt gets OperationAborted, and
 // keeps what the last write stored.
 func TestObjectMetadataUpdateOfAnObjectKeptBeingWritten(t *testing.T) {
 	forEachMetadataUpdate(t, []string{"object lock"}, func(t *testing.T, s3a *S3ApiServer, filer *ambiguousPutFiler, i int) {
@@ -193,7 +193,7 @@ func TestObjectMetadataUpdateOfAnObjectKeptBeingWritten(t *testing.T) {
 
 		rr := metadataUpdates[i].send(s3a, nil)
 
-		requireS3Error(t, rr, s3err.ErrConditionalRequestConflict)
+		requireS3Error(t, rr, s3err.ErrOperationAborted)
 		filer.mu.Lock()
 		defer filer.mu.Unlock()
 		require.Equal(t, objectUpdateAttempts, updates)
@@ -404,7 +404,7 @@ func TestPutObjectAclOfAnObjectWrittenByAnotherOwnerMeanwhile(t *testing.T) {
 
 	rr := metadataUpdates[2].send(s3a, nil)
 
-	requireS3Error(t, rr, s3err.ErrConditionalRequestConflict)
+	requireS3Error(t, rr, s3err.ErrOperationAborted)
 	filer.mu.Lock()
 	defer filer.mu.Unlock()
 	stored := filer.entries["/buckets/b/o"]
