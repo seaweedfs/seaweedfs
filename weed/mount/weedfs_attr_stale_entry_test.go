@@ -59,8 +59,8 @@ func staleTruncate(wfs *WFS, size uint64) fuse.Status {
 	return wfs.SetAttr(nil, in, &fuse.AttrOut{})
 }
 
-// wantStoredContent fails unless the filer still holds want's chunks, content
-// and size, and every update that reached it carried a write condition.
+// wantStoredContent fails unless the filer still holds the chunks, content and
+// size of want, and every update that reached it carried a write condition.
 func wantStoredContent(t *testing.T, fake *attributeCASFiler, want *filer_pb.Entry) {
 	t.Helper()
 	if fake.unconditional != 0 {
