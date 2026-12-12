@@ -91,7 +91,7 @@ func (m *masterAuthority) RecordedSource(ctx context.Context) (chunkstore.Volume
 		return chunkstore.VolumeRef{}, false, nil
 	}
 	if err != nil {
-		return chunkstore.VolumeRef{}, false, err
+		return chunkstore.VolumeRef{}, false, fmt.Errorf("read volume %q at the master: %w", m.req.GetVolumeId(), err)
 	}
 	name := rec.GetSourceVolume()
 	if name == "" {
@@ -102,7 +102,7 @@ func (m *masterAuthority) RecordedSource(ctx context.Context) (chunkstore.Volume
 		return chunkstore.VolumeRef{}, false, nil
 	}
 	if err != nil {
-		return chunkstore.VolumeRef{}, false, err
+		return chunkstore.VolumeRef{}, false, fmt.Errorf("resolve the restore source %q at the master: %w", name, err)
 	}
 	return chunkstore.VolumeRef{Name: name, ID: id}, true, nil
 }

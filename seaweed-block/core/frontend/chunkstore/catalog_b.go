@@ -224,7 +224,8 @@ func (c *BCatalog) ReleaseTarget(ctx context.Context, src, target VolumeRef) (la
 
 // DeleteVolume deletes the volume in the kernel's order. The sources it is
 // released from are the volumes its roots name chunks of (read from its
-// references, never from a name given); its objects are every pool,
+// references) and the restore source the delete authority's record names
+// (RecordedSource), released only if it lists this volume's id; its objects are every pool,
 // segment and root entry in its directory, listed after HEAD is deleting.
 // A re-run on a deleted volume sweeps any object that landed late, and a
 // re-run after an interruption at any step completes it. It returns the
