@@ -76,7 +76,7 @@ func recordKernelNotifies(t *testing.T) *kernelNotifies {
 	t.Helper()
 	n := &kernelNotifies{}
 	old := kernelInodeNotify
-	kernelInodeNotify = func(_ *fuse.Server, inode uint64) fuse.Status {
+	kernelInodeNotify = func(_ *fuse.Server, inode uint64, _, _ int64) fuse.Status {
 		n.mu.Lock()
 		n.inodes = append(n.inodes, inode)
 		n.mu.Unlock()

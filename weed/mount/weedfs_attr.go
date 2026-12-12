@@ -114,6 +114,13 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			return flushStatus
 		}
 	}
+	// A failure from here on can come after the reply's attributes were
+	// recorded: the kernel never gets them and keeps the ones it has.
+	defer func() {
+		if code != fuse.OK {
+			wfs.distrustKernelAttr(input.NodeId)
+		}
+	}()
 	if fh != nil {
 		if _, ok := input.GetSize(); ok && path != "" && (!wfs.option.WritebackCache || wfs.option.NfsExport) {
 			// A size change is stored before the reply, as it is without an
@@ -393,6 +400,7 @@ func (wfs *WFS) setAttrByPbEntry(out *fuse.Attr, inode uint64, entry *filer_pb.E
 	out.Uid = entry.Attributes.Uid
 	out.Gid = entry.Attributes.Gid
 	out.Rdev = entry.Attributes.Rdev
+	wfs.noteKernelAttr(inode, out)
 }
 
 func (wfs *WFS) setAttrByFilerEntry(out *fuse.Attr, inode uint64, entry *filer.Entry) {
@@ -425,6 +433,7 @@ func (wfs *WFS) setAttrByFilerEntry(out *fuse.Attr, inode uint64, entry *filer.E
 	out.Uid = entry.Attr.Uid
 	out.Gid = entry.Attr.Gid
 	out.Rdev = entry.Attr.Rdev
+	wfs.noteKernelAttr(inode, out)
 }
 
 func (wfs *WFS) outputPbEntry(out *fuse.EntryOut, inode uint64, entry *filer_pb.Entry) {
