@@ -2,6 +2,7 @@ package needle
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
@@ -21,6 +22,19 @@ func (n *Needle) checkDataSize() error {
 	return nil
 }
 
+// checkRecordSize refuses a record whose Size, with the header, checksum and
+// timestamp around it, overflows the int32 PaddingLength computes in.
+func (n *Needle) checkRecordSize(version Version) error {
+	fixed := int64(NeedleHeaderSize + NeedleChecksumSize)
+	if version == Version3 {
+		fixed += TimestampSize
+	}
+	if len(n.Data) > math.MaxInt32 || n.Size < 0 || fixed+int64(n.Size) > math.MaxInt32 {
+		return fmt.Errorf("needle %s has %d data bytes, too many for a record", n.Id, len(n.Data))
+	}
+	return nil
+}
+
 func (n *Needle) Append(w backend.BackendStorageFile, version Version) (offset uint64, size Size, actualSize int64, err error) {
 	end, _, e := w.GetStat()
 	if e != nil {
@@ -30,9 +44,6 @@ func (n *Needle) Append(w backend.BackendStorageFile, version Version) (offset u
 	offset = uint64(end)
 	if offset >= MaxPossibleVolumeSize && len(n.Data) != 0 {
 		err = fmt.Errorf("Volume Size %d Exceeded %d", offset, MaxPossibleVolumeSize)
-		return
-	}
-	if err = n.checkDataSize(); err != nil {
 		return
 	}
 	bytesBuffer := buffer_pool.SyncPoolGetBuffer()

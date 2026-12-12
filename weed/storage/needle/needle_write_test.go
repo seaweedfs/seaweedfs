@@ -145,11 +145,27 @@ func TestAppendRefusesDataOverMaxNeedleDataSize(t *testing.T) {
 	if err := n.checkDataSize(); err != nil {
 		t.Fatalf("checkDataSize at the limit: %v", err)
 	}
-	// Past the limit the record Size wraps negative, or PaddingLength
-	// overflows into a padding wider than the footer buffer.
-	for _, dataSize := range []int{MaxNeedleDataSize + 1, math.MaxInt32 - 75, math.MaxInt32 - 40, math.MaxInt32} {
-		n.Data = big[:dataSize]
-		for _, version := range []Version{Version2, Version3} {
+	n.Data = big[:MaxNeedleDataSize+1]
+	if err := n.checkDataSize(); err == nil {
+		t.Fatalf("checkDataSize accepted %d data bytes", len(n.Data))
+	}
+
+	// Records already stored over the upload limit still fit, so compaction
+	// and tail replay can copy them. Past the largest record the Size wraps
+	// negative, or PaddingLength overflows into a padding wider than the
+	// footer buffer.
+	fields := 4 + 1 + (1 + len(n.Name)) + (1 + len(n.Mime)) + LastModifiedBytesLength
+	for _, version := range []Version{Version2, Version3} {
+		largestRecord := math.MaxInt32 - types.NeedleHeaderSize - NeedleChecksumSize - fields
+		if version == Version3 {
+			largestRecord -= types.TimestampSize
+		}
+		n.Size = types.Size(largestRecord + fields)
+		if err := n.checkRecordSize(version); err != nil {
+			t.Fatalf("%s checkRecordSize of %d data bytes: %v", versionString(version), largestRecord, err)
+		}
+		for _, dataSize := range []int{largestRecord + 1, math.MaxInt32 - 20, math.MaxInt32} {
+			n.Data = big[:dataSize]
 			datBackend := backend.NewDiskFile(createTempDat(t))
 			if _, _, _, err := n.Append(datBackend, version); err == nil {
 				t.Fatalf("%s Append accepted %d data bytes", versionString(version), dataSize)
