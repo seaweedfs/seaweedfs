@@ -85,38 +85,42 @@ func LoadSecurityConfigurationOrError() error {
 func LoadConfigurationOrError(configFileName string) (loaded bool, err error) {
 	vp.Lock()
 	defer vp.Unlock()
+	if candidate, denied := configurationSearchDenied(configFileName); denied {
+		return false, fmt.Errorf("%s exists but cannot be read or parsed", candidate)
+	}
 	setConfigurationPaths(viper.GetViper(), configFileName)
 	mergeErr := viper.MergeInConfig()
 	if mergeErr == nil {
 		return true, nil
 	}
 	var notFound viper.ConfigFileNotFoundError
-	if errors.As(mergeErr, &notFound) && !configurationSearchDenied(configFileName) {
+	if errors.As(mergeErr, &notFound) {
 		return false, nil
 	}
-	file := viper.ConfigFileUsed()
-	if file == "" {
-		file = configFileName + ".toml"
-	}
-	return false, fmt.Errorf("%s exists but cannot be read or parsed", file)
+	return false, fmt.Errorf("%s exists but cannot be read or parsed", viper.ConfigFileUsed())
 }
 
-// configurationSearchDenied reports whether a candidate configFileName file
-// could not be confirmed absent: its check failed for a reason other than the
-// file, or a directory on its path, not existing (lack of permission, a symlink
-// loop). Viper's search treats any such failure as absence, which would hide a
-// file the process cannot read.
-func configurationSearchDenied(configFileName string) bool {
+// configurationSearchDenied returns the first configFileName candidate, in
+// search order and before any regular file, that is present but not a file
+// Viper can select: a directory, or a path whose check failed for a reason
+// other than it, or a directory on its path, not existing (lack of
+// permission, a symlink loop). Viper's search skips such a candidate as
+// absent, which would hide it or select a lower-priority file instead.
+func configurationSearchDenied(configFileName string) (candidate string, denied bool) {
 	for _, dir := range configurationPaths() {
 		dir = os.ExpandEnv(dir)
 		for _, ext := range viper.SupportedExts {
-			_, err := os.Stat(filepath.Join(dir, configFileName+"."+ext))
-			if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-				return true
+			candidate = filepath.Join(dir, configFileName+"."+ext)
+			info, err := os.Stat(candidate)
+			if err == nil && !info.IsDir() {
+				return "", false
+			}
+			if err == nil || (!errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)) {
+				return candidate, true
 			}
 		}
 	}
-	return false
+	return "", false
 }
 
 func LoadConfiguration(configFileName string, required bool) (loaded bool) {

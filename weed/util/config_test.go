@@ -197,6 +197,45 @@ func TestLoadConfigurationOrErrorRefusesAMalformedFile(t *testing.T) {
 	}
 }
 
+func TestLoadConfigurationOrErrorRefusesACandidateViperWouldSkip(t *testing.T) {
+	dir, home := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	saved := ConfigurationFileDirectory
+	ConfigurationFileDirectory = DirectoryValueType(dir)
+	t.Cleanup(func() { ConfigurationFileDirectory = saved })
+
+	candidate := filepath.Join(dir, "skip_test.toml")
+	if err := os.Mkdir(candidate, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigurationOrError("skip_test"); err == nil {
+		t.Fatal("a directory in place of the file was treated as absent")
+	}
+	if err := os.Remove(candidate); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(home, ".seaweedfs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".seaweedfs", "skip_test.toml"), []byte("[skip_test]\nmarker = \"lower\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(candidate, candidate); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := LoadConfigurationOrError("skip_test"); err == nil {
+		t.Fatal("a higher-priority file that cannot be checked gave way to a lower-priority one")
+	}
+	if err := os.Remove(candidate); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadConfigurationOrError("skip_test")
+	if !loaded || err != nil {
+		t.Fatalf("lower-priority file with nothing ahead of it: loaded=%v err=%v", loaded, err)
+	}
+}
+
 func TestLoadSecurityConfigurationOrErrorRefusesADirectoryItCannotSearch(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can search any directory")
