@@ -108,9 +108,9 @@ func TestVectorLimitsIgnoreUnrelatedResourceFields(t *testing.T) {
 			s.SetLimiter(func(next http.HandlerFunc, action string) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
 					called = true
-					// The body-named bucket is charged only after authorization.
-					if got := mux.Vars(r)["bucket"]; got != "" {
-						t.Fatalf("limited bucket %q, want none", got)
+					// With no bucket limiter set, the limiter charges the bucket.
+					if got := mux.Vars(r)["bucket"]; got != tc.bucket {
+						t.Fatalf("limited bucket %q, want %q", got, tc.bucket)
 					}
 					next(w, r)
 				}

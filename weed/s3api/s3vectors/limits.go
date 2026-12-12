@@ -96,7 +96,7 @@ func (s *Server) limitRequest(handler http.HandlerFunc, w http.ResponseWriter, r
 		action = s3_constants.ACTION_READ
 	}
 	limited := r
-	if arns.bucket != "" {
+	if arns.bucket != "" && s.limitBucket != nil {
 		// The bucket comes from the request body, so the limiter here charges
 		// only the global limits (and the upload slot). The bucket's own
 		// limits are charged once the handler has authorized the caller on
@@ -148,7 +148,7 @@ type bucketCharge struct {
 }
 
 func (c *bucketCharge) acquire(r *http.Request, bucket string) error {
-	if c.charged || c.s.limitBucket == nil {
+	if c.charged {
 		return nil
 	}
 	c.charged = true
