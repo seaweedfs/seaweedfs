@@ -216,8 +216,9 @@ type Host struct {
 	fencePending map[string]uint64
 	cancel       context.CancelFunc
 	// streams is cancelled by Close before the gRPC server stops: every
-	// stream handler's context ends with it, so a holder's long-lived streams
-	// do not hold GracefulStop, which then waits only for unary calls.
+	// stream handler's context ends with it, so a handler waiting for its next
+	// message returns and does not hold GracefulStop. A Send blocked on a
+	// client that stopped reading still holds it, until Close's deadline.
 	streams    context.Context
 	endStreams context.CancelFunc
 	wg         sync.WaitGroup
@@ -736,9 +737,11 @@ func (h *Host) Close(ctx context.Context) error {
 	return errors.Join(statusErr, h.boot.Close())
 }
 
-// endWithHost ends a stream handler's context when host ends. The handler
-// returns as it does when its client goes away, so the client sees the
-// stream end cleanly (a holder resubscribes at once, to the next master).
+// endWithHost ends a stream handler's context when host ends. A handler
+// waiting on its context returns as it does when its client goes away, so the
+// client sees the stream end cleanly (a holder resubscribes at once, to the
+// next master). Only the context changes: a Send already blocked by flow
+// control waits for the transport, which Close's deadline stops.
 func endWithHost(host context.Context) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		ctx, cancel := context.WithCancel(ss.Context())

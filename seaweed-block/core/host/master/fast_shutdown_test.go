@@ -2,6 +2,8 @@ package master
 
 import (
 	"context"
+	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -57,12 +59,16 @@ func TestStreamContextEndsWithTheHost(t *testing.T) {
 	wait("host closed", byHost)
 }
 
-// A holder's long-lived streams end when the master closes, so Close does not
-// wait its whole deadline for them; a unary call in flight at Close still
-// completes with its own result.
+// A holder's long-lived streams end cleanly (end of stream, so the holder
+// resubscribes without back-off) when the master closes, so Close does not wait
+// its whole deadline for them; a unary call in flight at Close still completes
+// with its own result.
 func TestCloseEndsHolderStreamsAndLetsUnaryCallsFinish(t *testing.T) {
 	var hold atomic.Bool
 	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHeld := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseHeld)
 	holdHeartbeat := grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if info.FullMethod == control.ObservationService_ReportHeartbeat_FullMethodName && hold.CompareAndSwap(true, false) {
 			close(entered)
@@ -108,14 +114,16 @@ func TestCloseEndsHolderStreamsAndLetsUnaryCallsFinish(t *testing.T) {
 		"probe rounds":   func() error { _, err := rounds.Recv(); return err },
 		"cluster events": func() error { _, err := events.Recv(); return err },
 	}
-	var ended sync.WaitGroup
+	type end struct {
+		name string
+		err  error
+	}
+	ended := make(chan end, len(streams))
 	for name, recv := range streams {
-		ended.Add(1)
 		go func() {
-			defer ended.Done()
 			for {
 				if err := recv(); err != nil {
-					t.Logf("%s stream ended: %v", name, err)
+					ended <- end{name, err}
 					return
 				}
 			}
@@ -128,7 +136,11 @@ func TestCloseEndsHolderStreamsAndLetsUnaryCallsFinish(t *testing.T) {
 		_, err := r.obs.ReportHeartbeat(r.ctx, beat)
 		unary <- err
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the heartbeat never reached the server")
+	}
 
 	r.closed = true
 	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -141,15 +153,34 @@ func TestCloseEndsHolderStreamsAndLetsUnaryCallsFinish(t *testing.T) {
 		t.Fatalf("Close returned (%v) with a unary call still in flight", err)
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(release)
-	if err := <-closed; err != nil {
-		t.Fatalf("close: %v", err)
+	releaseHeld()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return")
 	}
 	if took := time.Since(start); took > 500*time.Millisecond {
 		t.Fatalf("Close took %v with holder streams open, want under 500ms", took)
 	}
-	if err := <-unary; err != nil {
-		t.Fatalf("the heartbeat in flight at Close: %v, want its own result", err)
+	select {
+	case err := <-unary:
+		if err != nil {
+			t.Fatalf("the heartbeat in flight at Close: %v, want its own result", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the heartbeat in flight at Close never returned")
 	}
-	ended.Wait()
+	for range streams {
+		select {
+		case e := <-ended:
+			if !errors.Is(e.err, io.EOF) {
+				t.Errorf("%s stream ended with %v, want a clean end of stream", e.name, e.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a stream did not end")
+		}
+	}
 }
