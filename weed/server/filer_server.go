@@ -301,7 +301,11 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		glog.Fatal("master list is required!")
 	}
 
-	if !util.LoadConfiguration("filer", false) {
+	loaded, err := util.LoadConfigurationOrError("filer")
+	if err != nil {
+		glog.Fatalf("%v; fix it, since starting without it would serve from a new local store instead of the configured one", err)
+	}
+	if !loaded {
 		v.SetDefault("leveldb2.enabled", true)
 		v.SetDefault("leveldb2.dir", option.DefaultLevelDbDir)
 		_, err := os.Stat(option.DefaultLevelDbDir)
