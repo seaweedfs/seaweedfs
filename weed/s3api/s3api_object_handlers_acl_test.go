@@ -40,9 +40,12 @@ func TestObjectMetadataUpdateDirectory(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := s3a.objectMetadataUpdateDirectory(bucket, tt.object, tt.versioningConfigured, tt.versionId, tt.entry)
+			got, versionFile := s3a.objectMetadataUpdateDirectory(bucket, tt.object, tt.versioningConfigured, tt.versionId, tt.entry)
 			if got != tt.want {
 				t.Errorf("objectMetadataUpdateDirectory(%q) = %q, want %q", tt.object, got, tt.want)
+			}
+			if wantVersionFile := tt.want == bucketDir+"/"+tt.object+s3_constants.VersionsFolder; versionFile != wantVersionFile {
+				t.Errorf("objectMetadataUpdateDirectory(%q) version file = %v, want %v", tt.object, versionFile, wantVersionFile)
 			}
 		})
 	}

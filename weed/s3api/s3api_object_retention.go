@@ -355,7 +355,7 @@ func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, ret
 	// each entry the update reads (see updateObjectEntry), so a concurrent write of
 	// the object or of its legal hold is not overwritten.
 	dir, name := util.NewFullPath(s3a.bucketDir(bucket), entryPath).DirAndName()
-	entry, logTsNs, err := s3a.updateObjectEntry(s3a.routableWriteOwner(bucket, object), dir, name, func(entry *filer_pb.Entry) (bool, error) {
+	entry, logTsNs, err := s3a.updateObjectEntry(s3a.routableWriteOwner(bucket, object), dir, name, entryPath != object, func(entry *filer_pb.Entry) (bool, error) {
 		if nullVersion {
 			if err := nullVersionGone(entry, object); err != nil {
 				return false, err
@@ -484,7 +484,7 @@ func (s3a *S3ApiServer) setObjectLegalHold(bucket, object, versionId string, leg
 
 	// Update legal hold metadata in place, on the owner the object's writes route to
 	dir, name := util.NewFullPath(s3a.bucketDir(bucket), entryPath).DirAndName()
-	_, _, err = s3a.updateObjectEntry(s3a.routableWriteOwner(bucket, object), dir, name, func(entry *filer_pb.Entry) (bool, error) {
+	_, _, err = s3a.updateObjectEntry(s3a.routableWriteOwner(bucket, object), dir, name, entryPath != object, func(entry *filer_pb.Entry) (bool, error) {
 		if nullVersion {
 			if err := nullVersionGone(entry, object); err != nil {
 				return false, err

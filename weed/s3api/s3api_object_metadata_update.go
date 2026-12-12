@@ -3,7 +3,6 @@ package s3api
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -12,7 +11,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
@@ -69,12 +67,12 @@ func refusal(code s3err.ErrorCode) error {
 // the update, or nil when there was nothing to write; an entry gone, or a delete
 // marker, is filer_pb.ErrNotFound.
 //
-// A version file under the object's .versions directory is written once, and
-// nothing replaces its data in place, so its update stays unconditioned, on
-// the object's owner, as before. A condition would be evaluated by the filer the
-// version file's own path routes to, which need not have the version yet.
-func (s3a *S3ApiServer) updateObjectEntry(owner pb.ServerAddress, dir, name string, change func(entry *filer_pb.Entry) (bool, error)) (entry *filer_pb.Entry, logTsNs int64, err error) {
-	versionFile := strings.HasSuffix(dir, s3_constants.VersionsFolder)
+// A version file under the object's .versions directory (versionFile, as the
+// caller resolved it) is written once, and nothing replaces its data in place, so
+// its update stays unconditioned, on the object's owner, as before. A condition
+// would be evaluated by the filer the version file's own path routes to, which
+// need not have the version yet.
+func (s3a *S3ApiServer) updateObjectEntry(owner pb.ServerAddress, dir, name string, versionFile bool, change func(entry *filer_pb.Entry) (bool, error)) (entry *filer_pb.Entry, logTsNs int64, err error) {
 	err = s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
 		for attempt := 1; ; attempt++ {
 			resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{

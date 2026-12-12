@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -309,12 +308,12 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	updateDirectory := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
+	updateDirectory, versionFile := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
 
 	// Update the object with new ACL metadata, on the owner its writes route to
 	var previousACL []byte
-	nullVersion := versioningConfigured && !strings.HasSuffix(updateDirectory, s3_constants.VersionsFolder)
-	updated, logTsNs, err := s3a.updateObjectEntry(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, func(current *filer_pb.Entry) (bool, error) {
+	nullVersion := versioningConfigured && !versionFile
+	updated, logTsNs, err := s3a.updateObjectEntry(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, versionFile, func(current *filer_pb.Entry) (bool, error) {
 		if nullVersion {
 			if err := nullVersionGone(current, object); err != nil {
 				return false, err
@@ -360,13 +359,14 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 }
 
 // objectMetadataUpdateDirectory returns the filer directory holding the entry an in-place
-// metadata update (ACL or tags) must target. A regular object lives under its full key's
+// metadata update (ACL or tags) must target, and whether that entry is a version file
+// under the object's .versions directory. A regular object lives under its full key's
 // parent directory, so a nested key must not fall back to the bucket root, which would
 // rewrite a different object sharing the same basename.
-func (s3a *S3ApiServer) objectMetadataUpdateDirectory(bucket, object string, versioningConfigured bool, versionId string, entry *filer_pb.Entry) string {
+func (s3a *S3ApiServer) objectMetadataUpdateDirectory(bucket, object string, versioningConfigured bool, versionId string, entry *filer_pb.Entry) (dir string, versionFile bool) {
 	if versioningConfigured {
 		if versionId != "" && versionId != "null" {
-			return s3a.bucketDir(bucket) + "/" + object + s3_constants.VersionsFolder
+			return s3a.bucketDir(bucket) + "/" + object + s3_constants.VersionsFolder, true
 		}
 		var actualVersionId string
 		if entry.Extended != nil {
@@ -375,9 +375,9 @@ func (s3a *S3ApiServer) objectMetadataUpdateDirectory(bucket, object string, ver
 			}
 		}
 		if actualVersionId != "null" && actualVersionId != "" {
-			return s3a.bucketDir(bucket) + "/" + object + s3_constants.VersionsFolder
+			return s3a.bucketDir(bucket) + "/" + object + s3_constants.VersionsFolder, true
 		}
 	}
-	dir, _ := util.NewFullPath(s3a.bucketDir(bucket), object).DirAndName()
-	return dir
+	dir, _ = util.NewFullPath(s3a.bucketDir(bucket), object).DirAndName()
+	return dir, false
 }

@@ -501,3 +501,35 @@ func TestObjectMetadataUpdateOfANullVersionDeletedMeanwhile(t *testing.T) {
 		require.Equal(t, bare.String(), filer.entries["/buckets/b/o"].String())
 	})
 }
+
+// A key whose directory is only named like a .versions directory, such as
+// "r.versions/o", is an ordinary object: its update keeps the condition.
+func TestObjectMetadataUpdateOfAKeyInADirectoryNamedLikeVersions(t *testing.T) {
+	for _, versioning := range []string{"", s3_constants.VersioningSuspended} {
+		t.Run("versioning="+versioning, func(t *testing.T) {
+			s3a, filer, _ := newHeaderTestServer(t, versioning)
+			filer.mu.Lock()
+			filer.entries["/buckets/b/r.versions/o"] = objectWithData("3,0100000001", "e1", "owner")
+			updates := 0
+			filer.beforeUpdate = func() {
+				if updates == 0 {
+					filer.entries["/buckets/b/r.versions/o"] = objectWithData("3,0200000002", "e2", "owner")
+				}
+				updates++
+			}
+			filer.mu.Unlock()
+
+			req := httptest.NewRequest(http.MethodPut, "/b/r.versions/o?tagging", strings.NewReader(dirKeyTagSet))
+			req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "r.versions/o"})
+			rr := httptest.NewRecorder()
+			s3a.PutObjectTaggingHandler(rr, req)
+
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.Equal(t, 2, updates)
+			require.NotNil(t, filer.updateConds[0], "the update was sent without its condition")
+			require.Equal(t, []string{"3,0200000002"}, chunkFids(filer.entries["/buckets/b/r.versions/o"]))
+		})
+	}
+}

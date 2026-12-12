@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
@@ -223,7 +222,7 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 		}
 
 		// Each entry the update reads is checked again, as the one above was.
-		updated, logTsNs, err := s3a.setTags(s3a.routableWriteOwner(bucket, object), dir, name, tags, func(entry *filer_pb.Entry) error {
+		updated, logTsNs, err := s3a.setTags(s3a.routableWriteOwner(bucket, object), dir, name, tags, false, func(entry *filer_pb.Entry) error {
 			if err := checkTaggedEntry(entry, object); err != nil {
 				return err
 			}
@@ -252,11 +251,11 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 	// For versioned objects, resolve the directory holding the entry to update. A null
 	// version lives under its full key's parent directory, so a nested key must not fall
 	// back to the bucket root and rewrite a different object sharing the same basename.
-	updateDirectory := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
+	updateDirectory, versionFile := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
 
 	// Update the entry with tags, on the owner the read resolved it from
-	nullVersion := !strings.HasSuffix(updateDirectory, s3_constants.VersionsFolder)
-	updated, logTsNs, err := s3a.setTags(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, tags, func(entry *filer_pb.Entry) error {
+	nullVersion := !versionFile
+	updated, logTsNs, err := s3a.setTags(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, tags, versionFile, func(entry *filer_pb.Entry) error {
 		if nullVersion {
 			if err := nullVersionGone(entry, object); err != nil {
 				return err
@@ -348,7 +347,7 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 			return
 		}
 
-		updated, logTsNs, err := s3a.rmTags(s3a.routableWriteOwner(bucket, object), dir, name, func(entry *filer_pb.Entry) error {
+		updated, logTsNs, err := s3a.rmTags(s3a.routableWriteOwner(bucket, object), dir, name, false, func(entry *filer_pb.Entry) error {
 			if err := checkTaggedEntry(entry, object); err != nil {
 				return err
 			}
@@ -379,11 +378,11 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 	// For versioned objects, resolve the directory holding the entry to update. A null
 	// version lives under its full key's parent directory, so a nested key must not fall
 	// back to the bucket root and rewrite a different object sharing the same basename.
-	updateDirectory := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
+	updateDirectory, versionFile := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
 
 	// Remove all tags, on the owner the read resolved the entry from
-	nullVersion := !strings.HasSuffix(updateDirectory, s3_constants.VersionsFolder)
-	updated, logTsNs, err := s3a.rmTags(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, func(entry *filer_pb.Entry) error {
+	nullVersion := !versionFile
+	updated, logTsNs, err := s3a.rmTags(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, versionFile, func(entry *filer_pb.Entry) error {
 		if nullVersion {
 			if err := nullVersionGone(entry, object); err != nil {
 				return err
