@@ -185,13 +185,17 @@ func TestAdapter_RebuildRefusalClearedInSync(t *testing.T) {
 	// up through another path): the probe finds it at the primary's head.
 	inSync := behind
 	inSync.ReplicaFlushedLSN, inSync.PrimaryHeadLSN = 30, 30
+	exec.mockExecutor.mu.Lock()
 	exec.probeResults["r1"] = inSync
+	exec.mockExecutor.mu.Unlock()
 	a.OnProbeResult(inSync)
 	waitFor(t, func() bool { return a.Projection().Mode == engine.ModeHealthy }, "replica in sync")
 	if need, ok := refusedNeed(a, "r1"); ok {
 		t.Fatalf("refusal record %+v kept in sync", need)
 	}
+	exec.mockExecutor.mu.Lock()
 	exec.probeResults["r1"] = behind
+	exec.mockExecutor.mu.Unlock()
 	behind.PrimaryTailLSN, behind.PrimaryHeadLSN = 40, 60
 	a.OnProbeResult(behind)
 	if got := exec.degradedWith(reason); got != 2 {
