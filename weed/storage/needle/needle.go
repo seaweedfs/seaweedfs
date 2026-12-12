@@ -116,7 +116,10 @@ func CreateNeedleFromRequest(r *http.Request, fixJpgOrientation bool, sizeLimit 
 		fid = r.URL.Path[commaSep+1 : dotSep]
 	}
 
-	e = n.ParsePath(fid)
+	if e = n.ParsePath(fid); e != nil {
+		return
+	}
+	e = n.checkDataSize()
 
 	return
 }

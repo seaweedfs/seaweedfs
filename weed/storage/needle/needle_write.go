@@ -10,6 +10,17 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/buffer_pool"
 )
 
+// MaxNeedleDataSize leaves room under the int32 record Size for a needle's
+// name, mime, pairs and fixed fields at their largest.
+const MaxNeedleDataSize = 1<<31 - 1<<20
+
+func (n *Needle) checkDataSize() error {
+	if len(n.Data) > MaxNeedleDataSize {
+		return fmt.Errorf("needle %s has %d data bytes, over the %d a needle can hold", n.Id, len(n.Data), MaxNeedleDataSize)
+	}
+	return nil
+}
+
 func (n *Needle) Append(w backend.BackendStorageFile, version Version) (offset uint64, size Size, actualSize int64, err error) {
 	end, _, e := w.GetStat()
 	if e != nil {
@@ -19,6 +30,9 @@ func (n *Needle) Append(w backend.BackendStorageFile, version Version) (offset u
 	offset = uint64(end)
 	if offset >= MaxPossibleVolumeSize && len(n.Data) != 0 {
 		err = fmt.Errorf("Volume Size %d Exceeded %d", offset, MaxPossibleVolumeSize)
+		return
+	}
+	if err = n.checkDataSize(); err != nil {
 		return
 	}
 	bytesBuffer := buffer_pool.SyncPoolGetBuffer()
