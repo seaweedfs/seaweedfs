@@ -228,29 +228,47 @@ func TestStaleEntryUpdateOfAReplacedNameIsRefused(t *testing.T) {
 	}
 }
 
-// The first update of a truncate up is stored but its answer lost: the resend
-// is refused and replays on the grown entry, which grows nothing. The growth
-// is still charged.
+// A truncate up whose stored update lost its answer, or met a peer's same
+// growth, is refused and replays on the grown entry, which grows nothing. The
+// growth is still charged.
 func TestTruncateByPathChargesGrowthWhoseAnswerWasLost(t *testing.T) {
-	atomic.StoreInt64(&uncommittedBytes, 0)
-	t.Cleanup(func() { atomic.StoreInt64(&uncommittedBytes, 0) })
-	remembered := attributeAppendEntry(1) // 256 bytes
-	wfs, fake := staleEntryMount(t, remembered, proto.Clone(remembered).(*filer_pb.Entry))
-	wfs.option.Quota = 100 << 20
-	fake.beforeUpdate = func(n int, e *filer_pb.Entry) {
-		if n == 1 {
-			e.Attributes.FileSize = 1024
-		}
-	}
-	if code := staleTruncate(wfs, 1024); code != fuse.OK {
-		t.Fatalf("truncate: %v", code)
-	}
-	fake.mu.Lock()
-	defer fake.mu.Unlock()
-	if fake.entry.Attributes.FileSize != 1024 || fake.conflicts != 1 {
-		t.Fatalf("stored size %d, conflicts %d; want 1024 after one refusal", fake.entry.Attributes.FileSize, fake.conflicts)
-	}
-	if got := wfs.GetUncommittedBytes(); got != 1024-256 {
-		t.Fatalf("uncommitted bytes: got %d, want %d", got, 1024-256)
+	for _, tc := range []struct {
+		name          string
+		prepare       func(*attributeCASFiler)
+		wantUpdates   int
+		wantConflicts int
+	}{
+		// The first update is refused for the cached entry, the second is
+		// stored and its answer lost, and its resend is refused.
+		{"answer lost", func(s *attributeCASFiler) { s.lostAnswers = 1 }, 4, 2},
+		{"refused on the grown entry", func(s *attributeCASFiler) {
+			s.beforeUpdate = func(n int, e *filer_pb.Entry) {
+				if n == 1 {
+					e.Attributes.FileSize = 1024
+				}
+			}
+		}, 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			atomic.StoreInt64(&uncommittedBytes, 0)
+			t.Cleanup(func() { atomic.StoreInt64(&uncommittedBytes, 0) })
+			remembered := attributeAppendEntry(1) // 256 bytes
+			wfs, fake := staleEntryMount(t, remembered, proto.Clone(remembered).(*filer_pb.Entry))
+			wfs.option.Quota = 100 << 20
+			fake.mu.Lock()
+			tc.prepare(fake)
+			fake.mu.Unlock()
+			if code := staleTruncate(wfs, 1024); code != fuse.OK {
+				t.Fatalf("truncate: %v", code)
+			}
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			if fake.entry.Attributes.FileSize != 1024 || fake.conflicts != tc.wantConflicts || fake.updates != tc.wantUpdates {
+				t.Fatalf("stored size %d, conflicts %d, updates %d; want 1024, %d, %d", fake.entry.Attributes.FileSize, fake.conflicts, fake.updates, tc.wantConflicts, tc.wantUpdates)
+			}
+			if got := wfs.GetUncommittedBytes(); got != 1024-256 {
+				t.Fatalf("uncommitted bytes: got %d, want %d", got, 1024-256)
+			}
+		})
 	}
 }
