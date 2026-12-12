@@ -360,9 +360,6 @@ func (wfs *WFS) setAttrByPbEntry(out *fuse.Attr, inode uint64, entry *filer_pb.E
 	if entry == nil {
 		return
 	}
-	if entry.Attributes != nil && entry.Attributes.Inode != 0 {
-		out.Ino = entry.Attributes.Inode
-	}
 	if calculateSize {
 		out.Size = filer.FileSize(entry)
 	}
