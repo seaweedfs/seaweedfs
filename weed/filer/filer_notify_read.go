@@ -510,6 +510,9 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 			iter = newLogFileQueueIterator(c.f.MasterClient, c.f.persistedLogCache, util.NewQueue[*LogFileEntry](), c.startTsNs, c.stopTsNs)
 			v.perFilerIteratorMap[filerId] = iter
 			freshFilerIds[filerId] = hourMinuteEntry.Name()
+		} else if iter.drained {
+			iter.drained = false
+			freshFilerIds[filerId] = hourMinuteEntry.Name()
 		}
 		iter.q.Enqueue(&LogFileEntry{
 			TsNs:      t.UnixNano(),
@@ -557,6 +560,9 @@ type LogFileQueueIterator struct {
 	startTsNs           int64
 	stopTsNs            int64
 	currentFileIterator *LogFileIterator
+	// drained is set once getNext ran out of queued files: the iterator has
+	// left the visitor's queue, and files queued after that must put it back.
+	drained bool
 }
 
 func newLogFileQueueIterator(masterClient *wdclient.MasterClient, cache *persistedLogCache, q *util.Queue[*LogFileEntry], startTsNs, stopTsNs int64) *LogFileQueueIterator {
@@ -616,6 +622,7 @@ func (iter *LogFileQueueIterator) getNext(v *OrderedLogVisitor) (logEntry *filer
 
 		// advance to the next file
 		if iter.q.Len() == 0 {
+			iter.drained = true
 			return nil, io.EOF
 		}
 		t := iter.q.Dequeue()

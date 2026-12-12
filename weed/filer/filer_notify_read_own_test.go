@@ -3,6 +3,7 @@ package filer
 import (
 	"context"
 	"fmt"
+	"sort"
 	"testing"
 	"time"
 
@@ -155,34 +156,61 @@ func TestLocalLogReadOnOwnStoreKeepsAllFiles(t *testing.T) {
 	}
 }
 
+// addSharedLogTestFile adds a log file holding one event at tsNs, named for
+// its minute and the filer with id.
+func addSharedLogTestFile(t *testing.T, f *Filer, id int32, tsNs int64) {
+	t.Helper()
+	store := f.Store.(*FilerStoreWrapper).defaultStore.(*stubFilerStore)
+	ts := time.Unix(0, tsNs).UTC()
+	day := peerTestLogDay(ts.Format("2006-01-02"))
+	store.entries[string(day.FullPath)] = day
+	fileId := fmt.Sprintf("9,%d", tsNs)
+	file := &Entry{
+		FullPath: util.NewFullPath(string(day.FullPath), fmt.Sprintf("%s.%08x", ts.Format("15-04"), id)),
+		Chunks:   []*filer_pb.FileChunk{{FileId: fileId, Size: 10}},
+	}
+	store.entries[string(file.FullPath)] = file
+	prevLoad := loadLogFileEntriesFn
+	loadLogFileEntriesFn = func(mc *wdclient.MasterClient, chunk *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
+		if chunk.FileId == fileId {
+			return []*filer_pb.LogEntry{{TsNs: tsNs}}, true, nil
+		}
+		return prevLoad(mc, chunk)
+	}
+	t.Cleanup(func() { loadLogFileEntriesFn = prevLoad })
+}
+
 // TestLocalLogReadCrossesADayOfOtherFilersFiles: a day that holds only the
 // files a local read skips must not end the read before the days after it.
 func TestLocalLogReadCrossesADayOfOtherFilersFiles(t *testing.T) {
 	filers, _ := newSharedLogTestFilers(t)
 	f := filers[0]
 	store := f.Store.(*FilerStoreWrapper).defaultStore.(*stubFilerStore)
-	own := fmt.Sprintf("%08x", f.UniqueFilerId)
 	for minute := 29; minute <= 31; minute++ {
-		delete(store.entries, fmt.Sprintf("%s/2026-10-25/12-%02d.%s", SystemLogDir, minute, own))
+		delete(store.entries, fmt.Sprintf("%s/2026-10-25/12-%02d.%08x", SystemLogDir, minute, f.UniqueFilerId))
 	}
-	nextDay := peerTestLogDay("2026-10-26")
-	store.entries[string(nextDay.FullPath)] = nextDay
-	file := &Entry{
-		FullPath: util.NewFullPath(string(nextDay.FullPath), "00-05."+own),
-		Chunks:   []*filer_pb.FileChunk{{FileId: "9,00", Size: 10}},
-	}
-	store.entries[string(file.FullPath)] = file
 	nextDayTsNs := time.Date(2026, 10, 26, 0, 5, 10, 0, time.UTC).UnixNano()
-	prevLoad := loadLogFileEntriesFn
-	loadLogFileEntriesFn = func(mc *wdclient.MasterClient, chunk *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
-		if chunk.FileId == "9,00" {
-			return []*filer_pb.LogEntry{{TsNs: nextDayTsNs}}, true, nil
-		}
-		return prevLoad(mc, chunk)
-	}
-	t.Cleanup(func() { loadLogFileEntriesFn = prevLoad })
+	addSharedLogTestFile(t, f, f.UniqueFilerId, nextDayTsNs)
 
 	if got := readPersistedLogTsNs(t, f, WithOwnLogFiles(context.Background())); fmt.Sprint(got) != fmt.Sprint([]int64{nextDayTsNs}) {
 		t.Fatalf("local read delivered %v, want the next day's own event %d", got, nextDayTsNs)
+	}
+}
+
+// TestLogReadKeepsAFilerPastADayItWroteNothing: a filer that wrote no log file
+// one day while another did still has its files of the days after read.
+func TestLogReadKeepsAFilerPastADayItWroteNothing(t *testing.T) {
+	filers, written := newSharedLogTestFilers(t)
+	f := filers[0]
+	want := append(append([]int64(nil), written[sharedLogTestFilerIds[0]]...), written[sharedLogTestFilerIds[1]]...)
+	otherTsNs := time.Date(2026, 10, 26, 0, 5, 10, 0, time.UTC).UnixNano()
+	ownTsNs := time.Date(2026, 10, 27, 0, 5, 10, 0, time.UTC).UnixNano()
+	addSharedLogTestFile(t, f, sharedLogTestFilerIds[1], otherTsNs)
+	addSharedLogTestFile(t, f, sharedLogTestFilerIds[0], ownTsNs)
+	want = append(want, otherTsNs, ownTsNs)
+	sort.Slice(want, func(i, j int) bool { return want[i] < want[j] })
+
+	if got := readPersistedLogTsNs(t, f, context.Background()); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("read delivered %v, want %v", got, want)
 	}
 }
