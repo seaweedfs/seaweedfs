@@ -1121,9 +1121,20 @@ func (c *chunkControl) ListSnapshots(ctx context.Context, volumeID string, opts 
 	out := make([]chunkstore.SnapshotInfo, 0, len(names))
 	for _, name := range names {
 		sn := h.Snapshots[name]
-		info := chunkstore.SnapshotInfo{VolumeID: volumeID, Name: name, Root: sn.Root.String(), Dependents: sn.Dependents, CreatedNs: sn.Meta.CreatedNs, Class: sn.Meta.Class, ExpiresAtNs: sn.Meta.ExpiresNs, Labels: maps.Clone(sn.Meta.Labels), ManifestBytes: sn.ManifestBytes}
-		if sn.Meta.Operation != nil {
-			info.OperationID = sn.Meta.Operation.ID
+		// The cut as created: the position recorded with the name, and the
+		// generation and epoch recorded with the snapshot, never the current
+		// HEAD's (later commits move those). An operation records both. A
+		// snapshot without one records its stamped generation and no epoch
+		// (epoch 0 is reported, meaning unknown). The stamped generation is
+		// the publishing one for a name a v1.1 writer published; a legacy
+		// name lists 0 until the first v1.1 HEAD write stamps it, and from
+		// then on that write's generation, not its original publication's.
+		info := chunkstore.SnapshotInfo{VolumeID: volumeID, Name: name, Root: sn.Root.String(), Dependents: sn.Dependents,
+			CutLSN: sn.Position, HeadGen: sn.Gen, State: chunkstore.SnapActive,
+			CreatedNs: sn.Meta.CreatedNs, Class: sn.Meta.Class, ExpiresAtNs: sn.Meta.ExpiresNs, Labels: maps.Clone(sn.Meta.Labels), ManifestBytes: sn.ManifestBytes}
+		if b := sn.Meta.Operation; b != nil {
+			info.OperationID = b.ID
+			info.HeadGen, info.HeadEpoch = b.Generation, b.Epoch
 		}
 		out = append(out, info)
 	}

@@ -715,3 +715,68 @@ func TestCircuitBreakerConfigChangesDuringRequests(t *testing.T) {
 		}
 	}
 }
+
+// LimitBucketOnly charges a bucket's own limits and none of the global ones,
+// which the caller already charged through Limit without a bucket.
+func TestLimitBucketOnlyChargesOnlyTheBucket(t *testing.T) {
+	cb := newUploadLimitedCircuitBreaker(&S3ApiServerOption{})
+	cb.s3a.cb = cb
+	cb.Enabled = true
+	bucketKey := s3_constants.Concat("b", s3_constants.ACTION_READ, s3_constants.LimitTypeCount)
+	globalKey := s3_constants.Concat(s3_constants.ACTION_READ, s3_constants.LimitTypeCount)
+	cb.limitations[bucketKey] = 1
+	cb.limitations[globalKey] = 1
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+
+	release, errCode := cb.s3a.LimitBucketOnly(r, "b", s3_constants.ACTION_READ)
+	if errCode != s3err.ErrNone {
+		t.Fatalf("first charge: %v", errCode)
+	}
+	if n := atomic.LoadInt64(cb.counters[bucketKey]); n != 1 {
+		t.Fatalf("bucket counter %d, want 1", n)
+	}
+	if c := cb.counters[globalKey]; c != nil && atomic.LoadInt64(c) != 0 {
+		t.Fatalf("global counter %d, want 0", atomic.LoadInt64(c))
+	}
+	second, errCode := cb.s3a.LimitBucketOnly(r, "b", s3_constants.ACTION_READ)
+	second()
+	if errCode != s3err.ErrTooManyRequest {
+		t.Fatalf("second charge: %v, want ErrTooManyRequest", errCode)
+	}
+	release()
+	if n := atomic.LoadInt64(cb.counters[bucketKey]); n != 0 {
+		t.Fatalf("bucket counter after release %d, want 0", n)
+	}
+}
+
+// The bucket's byte limit is charged with the request's size, again without
+// the global one.
+func TestLimitBucketOnlyChargesTheBucketBytes(t *testing.T) {
+	cb := newUploadLimitedCircuitBreaker(&S3ApiServerOption{})
+	cb.s3a.cb = cb
+	cb.Enabled = true
+	bucketKey := s3_constants.Concat("b", s3_constants.ACTION_WRITE, s3_constants.LimitTypeBytes)
+	globalKey := s3_constants.Concat(s3_constants.ACTION_WRITE, s3_constants.LimitTypeBytes)
+	cb.limitations[bucketKey] = 10
+	cb.limitations[globalKey] = 10
+
+	release, errCode := cb.s3a.LimitBucketOnly(putRequest(context.Background(), 8), "b", s3_constants.ACTION_WRITE)
+	if errCode != s3err.ErrNone {
+		t.Fatalf("first charge: %v", errCode)
+	}
+	if n := atomic.LoadInt64(cb.counters[bucketKey]); n != 8 {
+		t.Fatalf("bucket bytes %d, want 8", n)
+	}
+	if c := cb.counters[globalKey]; c != nil && atomic.LoadInt64(c) != 0 {
+		t.Fatalf("global bytes %d, want 0", atomic.LoadInt64(c))
+	}
+	second, errCode := cb.s3a.LimitBucketOnly(putRequest(context.Background(), 8), "b", s3_constants.ACTION_WRITE)
+	second()
+	if errCode != s3err.ErrRequestBytesExceed {
+		t.Fatalf("second charge: %v, want ErrRequestBytesExceed", errCode)
+	}
+	release()
+	if n := atomic.LoadInt64(cb.counters[bucketKey]); n != 0 {
+		t.Fatalf("bucket bytes after release %d, want 0", n)
+	}
+}

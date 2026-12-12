@@ -248,7 +248,7 @@ This section is the replication engine as a core component. Kubernetes volumes u
 
 **Catch-up and rebuild.** The engine decides per peer (`core/engine/state.go` `RecoveryDecision`):
 - **catch-up** when the gap is still in the primary's WAL: replay WAL entries;
-- **rebuild** when it is not: a dual-lane session copies the base image while also feeding live WAL entries, and the receiver arbitrates per LBA with a bitmap ("WAL has won base") (`core/recovery/doc.go`). While a rebuild is active, the primary's checkpoint is clamped to the session's pin floor so the WAL it needs is retained (`walstore.go` `persistCheckpointReleasing`).
+- **rebuild** when it is not: a dual-lane session copies the base image while also feeding live WAL entries, and the receiver arbitrates per LBA with a bitmap ("WAL has won base") (`core/recovery/doc.go`). After the base lane finishes, the seal before the barrier sends every write readable in the primary's store, or refuses and fails the session, and the barrier's close takes that sealed cut as its witness (`core/transport/wal_shipper.go` `SealSession`). While a rebuild is active, the primary's checkpoint is clamped to the session's pin floor so the WAL it needs is retained (`walstore.go` `persistCheckpointReleasing`).
 
 **Promotion.** A replica is promotion-ready only if it is a member, reachable, caught up, has completed its fence at the current epoch, and has delivered the post-rebuild durable acknowledgement (`core/engine/promotion_ready.go` `BuildPromotionReadyFact`).
 

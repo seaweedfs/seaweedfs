@@ -182,7 +182,19 @@ type objectWriteLock interface {
 
 const (
 	objectWriteLockTTL = 15 * time.Second
+	// Writes to one object hold its lock for milliseconds, so a waiter is
+	// granted the lock at its release instead of polling once a second.
+	objectWriteLockContendedPause = 20 * time.Millisecond
+	objectWriteLockReleaseWait    = time.Second
 )
+
+func newObjectWriteLockClient(option *S3ApiServerOption) *cluster.LockClient {
+	lc := cluster.NewLockClient(option.GrpcDialOption, option.Filers[0])
+	lc.TokenSource = security.FilerAdminToken
+	lc.ContendedPause = objectWriteLockContendedPause
+	lc.ReleaseWait = objectWriteLockReleaseWait
+	return lc
+}
 
 func NewS3ApiServer(router *mux.Router, option *S3ApiServerOption) (s3ApiServer *S3ApiServer, err error) {
 	return NewS3ApiServerWithStore(router, option, "")
@@ -262,8 +274,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		// it once per connect). The masterClient already filters updates to this
 		// server's filer group.
 		if len(option.Filers) > 0 {
-			objectWriteLockClient = cluster.NewLockClient(option.GrpcDialOption, option.Filers[0])
-			objectWriteLockClient.TokenSource = security.FilerAdminToken
+			objectWriteLockClient = newObjectWriteLockClient(option)
 			masterClient.SetOnLockRingUpdateFn(func(update *master_pb.LockRingUpdate) {
 				servers := make([]pb.ServerAddress, 0, len(update.Servers))
 				for _, s := range update.Servers {
@@ -404,8 +415,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		// Reuse the lock client built in the masters block (already subscribed to
 		// ring updates); create a plain one when no masters are configured.
 		if objectWriteLockClient == nil {
-			objectWriteLockClient = cluster.NewLockClient(option.GrpcDialOption, option.Filers[0])
-			objectWriteLockClient.TokenSource = security.FilerAdminToken
+			objectWriteLockClient = newObjectWriteLockClient(option)
 		}
 		s3ApiServer.objectWriteLockClient = objectWriteLockClient
 		s3ApiServer.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
