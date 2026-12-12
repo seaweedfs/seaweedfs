@@ -67,6 +67,12 @@ func gateRebuild(t *testing.T, base storage.LogicalStorage, replica storage.Logi
 	t.Cleanup(stop)
 	const rid = "r1"
 	exec := NewBlockExecutorWithDualLane(base, "127.0.0.1:0", addr, recovery.NewPeerShipCoordinator(), recovery.ReplicaID(rid))
+	t.Cleanup(func() {
+		if pause != nil {
+			pause.unblock()
+		}
+		exec.Stop()
+	})
 	started := make(chan adapter.SessionStartResult, 1)
 	closed := make(chan adapter.SessionCloseResult, 1)
 	exec.SetOnSessionStart(func(r adapter.SessionStartResult) { started <- r })
