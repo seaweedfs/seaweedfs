@@ -121,10 +121,10 @@ def main(args):
         run = successful_run(batch, current)
         for pr in prs: local_checks(pr, current)
         if api("git/ref/heads/master")["object"]["sha"] != current: raise ValueError("master moved; recheck")
-        for pr in prs + [batch]: recheck_pr(pr)
         tree = api("git/commits/" + manifest["head"])["tree"]["sha"]
         # A rerun can invalidate the earlier success while local checks execute.
         run = successful_run(batch, current)
+        for pr in prs + [batch]: recheck_pr(pr)
         print(json.dumps({"ready": True, "base": current, "head": manifest["head"], "run": run["id"], "tree": tree, "order": [p["number"] for p in prs]}))
         return
     if len(args) != 1 or not args[0].isdecimal(): raise ValueError("expected PR, --batch MANIFEST or --verify-tree TREE")
@@ -132,9 +132,9 @@ def main(args):
     run = successful_run(pr, current)
     local_checks(pr, current)
     if api("git/ref/heads/master")["object"]["sha"] != current: raise ValueError("master moved; recheck")
-    recheck_pr(pr)
     # Refresh the latest run and both jobs after every potentially slow check.
     run = successful_run(pr, current)
+    recheck_pr(pr)
     print(json.dumps({"ready": True, "head": pr["head"]["sha"], "base": current, "run": run["id"], "merge_mode": "squash"}))
 
 

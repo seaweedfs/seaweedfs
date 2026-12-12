@@ -440,11 +440,8 @@ class PortTests(unittest.TestCase):
                             self.assertTrue(json.loads(output.getvalue())["ready"])
                         else:
                             self.assertNotIn('"ready": true', output.getvalue())
-                        if outcome == "label_added":
-                            self.assertNotIn(("run", True), observations)
-                        else:
-                            self.assertIn(("run", True), observations)
-                            self.assertIn(("jobs", True), observations)
+                        self.assertIn(("run", True), observations)
+                        self.assertIn(("jobs", True), observations)
 
     def test_batch_preserves_pinned_base_heads_order_and_evidence(self):
         spec = importlib.util.spec_from_file_location("safe_merge", HERE / "safe-merge-check.py")
