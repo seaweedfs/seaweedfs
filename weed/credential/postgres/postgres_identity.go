@@ -275,6 +275,11 @@ func (store *PostgresStore) SaveConfiguration(ctx context.Context, config *iam_p
 	if _, err := tx.ExecContext(ctx, "DELETE FROM service_accounts WHERE NOT (id = ANY($1))", serviceAccountIds); err != nil {
 		return fmt.Errorf("failed to prune service accounts: %w", err)
 	}
+	// Release the kept accounts' keys first, so accounts that swap keys do
+	// not collide on the unique access_key index.
+	if _, err := tx.ExecContext(ctx, "UPDATE service_accounts SET access_key = NULL"); err != nil {
+		return fmt.Errorf("failed to release service account access keys: %w", err)
+	}
 	for _, sa := range config.ServiceAccounts {
 		if sa.Id == "" {
 			return fmt.Errorf("service account ID is required")
