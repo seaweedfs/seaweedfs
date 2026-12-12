@@ -51,10 +51,12 @@ func setupReplica(t *testing.T) (*storage.BlockStore, *transport.ReplicaListener
 }
 
 // newExecutor is a dual-lane executor from primary to the replica at addr
-// (its dual-lane port at dualLaneAddr).
-func newExecutor(primary storage.LogicalStorage, addr, dualLaneAddr string) *transport.BlockExecutor {
-	return transport.NewBlockExecutorWithDualLane(primary, addr, dualLaneAddr,
+// (its dual-lane port at dualLaneAddr), stopped when the test ends.
+func newExecutor(t *testing.T, primary storage.LogicalStorage, addr, dualLaneAddr string) *transport.BlockExecutor {
+	exec := transport.NewBlockExecutorWithDualLane(primary, addr, dualLaneAddr,
 		recovery.NewPeerShipCoordinator(), recovery.ReplicaID("r1"))
+	t.Cleanup(exec.Stop)
+	return exec
 }
 
 func writeBlocks(store *storage.BlockStore, lbas []uint32, tag byte) {
@@ -140,7 +142,7 @@ func TestHandoff_OldPrimaryToNewPrimary_Converges(t *testing.T) {
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1, 2}, 0xAA)
 
-	execA := newExecutor(primaryA, ln.Addr(), dlAddr)
+	execA := newExecutor(t, primaryA, ln.Addr(), dlAddr)
 	adapterA := adapter.NewVolumeReplicaAdapter(execA)
 
 	adapterA.OnAssignment(adapter.AssignmentInfo{
@@ -162,7 +164,7 @@ func TestHandoff_OldPrimaryToNewPrimary_Converges(t *testing.T) {
 	primaryB := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryB, []uint32{0, 1, 2, 3}, 0xBB)
 
-	execB := newExecutor(primaryB, ln.Addr(), dlAddr)
+	execB := newExecutor(t, primaryB, ln.Addr(), dlAddr)
 	adapterB := adapter.NewVolumeReplicaAdapter(execB)
 
 	adapterB.OnAssignment(adapter.AssignmentInfo{
@@ -193,7 +195,7 @@ func TestHandoff_StaleOldPrimaryTraffic_Rejected(t *testing.T) {
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1}, 0xAA)
 
-	execA := newExecutor(primaryA, ln.Addr(), dlAddr)
+	execA := newExecutor(t, primaryA, ln.Addr(), dlAddr)
 	adapterA := adapter.NewVolumeReplicaAdapter(execA)
 	adapterA.OnAssignment(adapter.AssignmentInfo{
 		VolumeID: "vol1", ReplicaID: "r1",
@@ -210,7 +212,7 @@ func TestHandoff_StaleOldPrimaryTraffic_Rejected(t *testing.T) {
 	primaryB := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryB, []uint32{0, 1, 2, 3}, 0xBB)
 
-	execB := newExecutor(primaryB, ln.Addr(), dlAddr)
+	execB := newExecutor(t, primaryB, ln.Addr(), dlAddr)
 	adapterB := adapter.NewVolumeReplicaAdapter(execB)
 	adapterB.OnAssignment(adapter.AssignmentInfo{
 		VolumeID: "vol1", ReplicaID: "r1",
@@ -264,7 +266,7 @@ func TestHandoff_RejoinAfterNewPrimary_DataConsistent(t *testing.T) {
 	// A writes a subset.
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1, 2, 3, 4}, 0xAA)
-	execA := newExecutor(primaryA, ln.Addr(), dlAddr)
+	execA := newExecutor(t, primaryA, ln.Addr(), dlAddr)
 	adapterA := adapter.NewVolumeReplicaAdapter(execA)
 	adapterA.OnAssignment(adapter.AssignmentInfo{
 		VolumeID: "vol1", ReplicaID: "r1",
@@ -276,7 +278,7 @@ func TestHandoff_RejoinAfterNewPrimary_DataConsistent(t *testing.T) {
 	// B writes a different, larger set.
 	primaryB := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryB, []uint32{0, 1, 2, 3, 4, 5, 6, 7}, 0xBB)
-	execB := newExecutor(primaryB, ln.Addr(), dlAddr)
+	execB := newExecutor(t, primaryB, ln.Addr(), dlAddr)
 	adapterB := adapter.NewVolumeReplicaAdapter(execB)
 	adapterB.OnAssignment(adapter.AssignmentInfo{
 		VolumeID: "vol1", ReplicaID: "r1",
@@ -321,9 +323,10 @@ func TestHandoff_OldPrimaryDemoted_NoResurrection(t *testing.T) {
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1, 2, 3}, 0xAA)
 	held := &heldRead{LogicalStorage: primaryA, at: 2, entered: make(chan struct{}), release: make(chan struct{})}
-	t.Cleanup(held.unblock)
 
-	execA := &recordingExecutor{BlockExecutor: newExecutor(held, ln.Addr(), dlAddr)}
+	execA := &recordingExecutor{BlockExecutor: newExecutor(t, held, ln.Addr(), dlAddr)}
+	// Runs before the executor's Stop, which waits for the held base lane.
+	t.Cleanup(held.unblock)
 	adapterA := adapter.NewVolumeReplicaAdapter(execA)
 
 	adapterA.OnAssignment(adapter.AssignmentInfo{
