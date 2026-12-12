@@ -28,7 +28,7 @@ func TestRebuildSnapshotErrorNeverShipsPartialImage(t *testing.T) {
 	closed := make(chan adapter.SessionCloseResult, 1)
 	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closed <- r })
 	before := replica.NextLSN()
-	if err := exec.StartRebuild("r1", 1, 1, 1, 1); err != nil {
+	if err := startLegacyRebuild(exec, "r1", 1, 1, 1, 1); err != nil {
 		t.Fatal(err)
 	}
 	select {

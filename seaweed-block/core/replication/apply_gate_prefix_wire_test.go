@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
+	"github.com/seaweedfs/seaweed-block/core/engine"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/transport"
 )
@@ -30,7 +31,10 @@ func (g *observedPrefixGate) CertifyRecoveryPrefix(l transport.RecoveryLineage) 
 // Real primary engine/adapter/executor -> role-gated replica -> shared gate.
 func TestApplyGate_HealthyRecoveryPublishesWirePrefix(t *testing.T) {
 	t.Run("catchup_from_certified_base", func(t *testing.T) { runHealthyRecoveryPrefix(t, true) })
-	t.Run("full_base", func(t *testing.T) { runHealthyRecoveryPrefix(t, false) })
+	// An empty replica needs a full BASE. Only the legacy rebuild sent one
+	// to this listener, and a legacy executor now refuses it: the replica
+	// stays uncertified and keeps its per-LBA history.
+	t.Run("full_base_refused", func(t *testing.T) { runHealthyRecoveryPrefix(t, false) })
 }
 func runHealthyRecoveryPrefix(t *testing.T, seeded bool) {
 	primary := storage.NewBlockStore(64, blockSize)
@@ -70,6 +74,20 @@ func runHealthyRecoveryPrefix(t *testing.T, seeded bool) {
 	a := adapter.NewVolumeReplicaAdapter(executor)
 	a.OnAssignment(adapter.AssignmentInfo{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: listener.Addr()})
 	var certified transport.RecoveryLineage
+	if !seeded {
+		select {
+		case result := <-gate.certified:
+			t.Fatalf("a refused rebuild certified a prefix: %+v err=%v", result.lineage, result.err)
+		case <-time.After(time.Second):
+		}
+		if got := gate.CertifiedPrefix(); got != 0 {
+			t.Fatalf("certified prefix=%d after a refused rebuild, want 0", got)
+		}
+		if mode := a.Projection().Mode; mode == engine.ModeHealthy {
+			t.Fatalf("mode %s after a refused rebuild, want not healthy", mode)
+		}
+		return
+	}
 	select {
 	case result := <-gate.certified:
 		if result.err != nil {

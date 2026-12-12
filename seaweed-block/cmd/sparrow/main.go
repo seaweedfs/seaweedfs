@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/engine"
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/recovery"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/transport"
 )
@@ -272,7 +273,20 @@ func runValidationPass(state *ops.State, volumeID string, pubOpts ...authority.P
 	defer replicaListener2.Stop()
 	replicaAddr2 := replicaListener2.Addr()
 	primaryStore.AdvanceWALTail(primaryStore.NextLSN())
-	exec3 := transport.NewBlockExecutor(primaryStore, replicaAddr2)
+	// A rebuild runs only dual-lane: the new replica's dual-lane port.
+	dualLane2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("replica 2 dual-lane listener: %w", err)
+	}
+	dualLane2Ctx, dualLane2Cancel := context.WithCancel(pubCtx)
+	dualLane2Done := make(chan struct{})
+	go func() {
+		defer close(dualLane2Done)
+		recovery.NewReplicaBridge(replicaStore2).AcceptDualLaneLoop(dualLane2Ctx, dualLane2)
+	}()
+	defer func() { dualLane2Cancel(); _ = dualLane2.Close(); <-dualLane2Done }()
+	exec3 := transport.NewBlockExecutorWithDualLane(primaryStore, replicaAddr2, dualLane2.Addr().String(),
+		recovery.NewPeerShipCoordinator(), recovery.ReplicaID("r1"))
 	adpt3 := adapter.NewVolumeReplicaAdapter(exec3)
 	state.Update("rebuild", adpt3)
 
