@@ -49,7 +49,7 @@ func fencingRoundHeal(t *testing.T, rejoin bool) {
 	var nodes, placements strings.Builder
 	for i := range hosts {
 		id := fmt.Sprintf("s%d", i+1)
-		hosts[i] = &host{id: id, data: handoffAddress(t), ctrl: handoffAddress(t), status: handoffAddress(t), nvme: handoffAddress(t), root: filepath.Join(h.dir, "vol-"+id)}
+		hosts[i] = &host{id: id, data: handoffDualLaneAddress(t), ctrl: handoffAddress(t), status: handoffAddress(t), nvme: handoffAddress(t), root: filepath.Join(h.dir, "vol-"+id)}
 		fmt.Fprintf(&nodes, "  - server_id: %s\n    data_addr: %s\n    ctrl_addr: %s\n", id, hosts[i].data, hosts[i].ctrl)
 		fmt.Fprintf(&placements, "      - server_id: %s\n        replica_id: r%d\n", id, i+1)
 	}
@@ -73,7 +73,7 @@ func fencingRoundHeal(t *testing.T, rejoin bool) {
 		b.args = []string{"--volume-lock-dir-test-only", lockDir, "--master", h.masterAddr, "--server-id", b.id, "--volume-id", "v1",
 			"--replica-id", fmt.Sprintf("r%d", i+1), "--data-addr", b.data, "--ctrl-addr", b.ctrl, "--status-addr", b.status,
 			"--durable-root", b.root, "--durable-impl", "walstore", "--durable-blocks", "65536", "--durable-blocksize", "4096",
-			"--heartbeat-interval", "200ms", "--t1-readiness", "--replication-ack", "sync-quorum",
+			"--heartbeat-interval", "200ms", "--t1-readiness", "--replication-ack", "sync-quorum", "--recovery-mode", "dual-lane",
 			"--nvme-listen", b.nvme, "--nvme-subsysnqn", plannedHandoffNQN}
 		b.d = h.start(t, "blockvolume-"+b.id, bins.volume, b.args...)
 		// Registered after the daemon's own cleanup, so it runs first: a

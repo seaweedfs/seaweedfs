@@ -66,6 +66,9 @@ func newHarness() (*harness, error) {
 
 // close tears down the transport. Safe to call in a defer.
 func (h *harness) close() {
+	if h.executor != nil {
+		h.executor.Stop()
+	}
 	if h.listener != nil {
 		h.listener.Stop()
 	}

@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -526,18 +527,46 @@ func handoffAddress(t *testing.T) string {
 	for i := 0; i < 500; i++ {
 		lo, hi := testPortSpan(rlo, rhi)
 		p := lo + rand.Intn(hi-lo)
-		if handoffPorts.used[p] || !claimHostPort(p) {
-			continue
-		}
-		addr := fmt.Sprintf("%s:%d", testListenHost(), p)
-		if ln, err := net.Listen("tcp", addr); err == nil {
-			ln.Close()
-			handoffPorts.used[p] = true
-			return addr
+		if reserveHandoffPort(p) {
+			return fmt.Sprintf("%s:%d", testListenHost(), p)
 		}
 	}
 	t.Fatal("no free port below the ephemeral range on " + testListenHost())
 	return ""
+}
+
+// handoffDualLaneAddress is a handoffAddress whose next port is reserved too:
+// a --recovery-mode dual-lane daemon binds its second lane at data port + 1.
+func handoffDualLaneAddress(t *testing.T) string {
+	t.Helper()
+	for i := 0; i < 50; i++ {
+		addr := handoffAddress(t)
+		_, port, _ := net.SplitHostPort(addr)
+		p, _ := strconv.Atoi(port)
+		handoffPorts.Lock()
+		ok := reserveHandoffPort(p + 1)
+		handoffPorts.Unlock()
+		if ok {
+			return addr
+		}
+	}
+	t.Fatal("no free port pair below the ephemeral range on " + testListenHost())
+	return ""
+}
+
+// reserveHandoffPort takes p for this test when it is free; the caller holds
+// handoffPorts.
+func reserveHandoffPort(p int) bool {
+	if handoffPorts.used[p] || !claimHostPort(p) {
+		return false
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", testListenHost(), p))
+	if err != nil {
+		return false
+	}
+	ln.Close()
+	handoffPorts.used[p] = true
+	return true
 }
 
 // daemon is one started child: its log file and its exit.

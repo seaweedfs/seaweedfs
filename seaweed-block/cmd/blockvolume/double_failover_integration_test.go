@@ -22,9 +22,10 @@ import (
 //  1. r1 serves at epoch 1; block A is written and flushed (acknowledged).
 //  2. r1 is killed. The gate fences the two survivors at 2 and promotes one
 //     of them (P2); block B is written and flushed on P2.
-//  3. r1 restarts and rejoins P2 at epoch 2 as a healthy replica. At RF3
-//     sync_quorum a fenced decision needs two survivors, so without the
-//     rejoin the second failover could not be decided.
+//  3. r1 restarts and rejoins P2 at epoch 2 as a healthy replica (a rebuild,
+//     so every host runs --recovery-mode dual-lane). At RF3 sync_quorum a
+//     fenced decision needs two survivors, so without the rejoin the second
+//     failover could not be decided.
 //  4. P2 is killed. The gate fences the two survivors at 3 and promotes one
 //     of them (P3); block C is written and flushed on P3.
 //  5. A, B and C all read back on P3.
@@ -41,7 +42,7 @@ func TestDoubleFailoverReadsBackEveryAckedWrite(t *testing.T) {
 	var nodes, placements strings.Builder
 	for i := range hosts {
 		id := fmt.Sprintf("s%d", i+1)
-		hosts[i] = &host{id: id, rid: fmt.Sprintf("r%d", i+1), data: handoffAddress(t), ctrl: handoffAddress(t), status: handoffAddress(t), nvme: handoffAddress(t), root: filepath.Join(h.dir, "vol-"+id)}
+		hosts[i] = &host{id: id, rid: fmt.Sprintf("r%d", i+1), data: handoffDualLaneAddress(t), ctrl: handoffAddress(t), status: handoffAddress(t), nvme: handoffAddress(t), root: filepath.Join(h.dir, "vol-"+id)}
 		fmt.Fprintf(&nodes, "  - server_id: %s\n    data_addr: %s\n    ctrl_addr: %s\n", id, hosts[i].data, hosts[i].ctrl)
 		fmt.Fprintf(&placements, "      - server_id: %s\n        replica_id: %s\n", id, hosts[i].rid)
 	}
@@ -62,7 +63,7 @@ func TestDoubleFailoverReadsBackEveryAckedWrite(t *testing.T) {
 		b.args = []string{"--volume-lock-dir-test-only", lockDir, "--master", h.masterAddr, "--server-id", b.id, "--volume-id", "v1",
 			"--replica-id", b.rid, "--data-addr", b.data, "--ctrl-addr", b.ctrl, "--status-addr", b.status,
 			"--durable-root", b.root, "--durable-impl", "walstore", "--durable-blocks", "65536", "--durable-blocksize", "4096",
-			"--heartbeat-interval", "200ms", "--t1-readiness", "--replication-ack", "sync-quorum",
+			"--heartbeat-interval", "200ms", "--t1-readiness", "--replication-ack", "sync-quorum", "--recovery-mode", "dual-lane",
 			"--nvme-listen", b.nvme, "--nvme-subsysnqn", plannedHandoffNQN}
 		b.d = h.start(t, "blockvolume-"+b.id, bins.volume, b.args...)
 	}
