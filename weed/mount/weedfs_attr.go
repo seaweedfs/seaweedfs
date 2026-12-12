@@ -98,15 +98,17 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		var grown uint64
 		entry, status = wfs.saveEntryAttributes(ctx, path, snapshot, input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID), func(next *filer_pb.Entry) fuse.Status {
 			wfs.keepDirMtime(input, next)
-			grown = 0
 			// An S3-encrypted file that long already has nothing to cut.
 			if size, ok := input.GetSize(); ok && (size == 0 || !isSSEAtSize(nil, next, size)) {
 				if wormEnforced, _ := wfs.wormEnforcedForEntry(path, next); wormEnforced {
 					return fuse.EPERM
 				}
-				var code fuse.Status
-				if grown, code = wfs.resizeEntry(ctx, input.NodeId, path, nil, next, size); code != fuse.OK {
+				g, code := wfs.resizeEntry(ctx, input.NodeId, path, nil, next, size)
+				if code != fuse.OK {
 					return code
+				}
+				if g > grown {
+					grown = g
 				}
 			}
 			return wfs.applySetAttr(path, input, next)
@@ -116,7 +118,8 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		if status != fuse.OK {
 			return status
 		}
-		// Charged once, for the growth of the entry the filer accepted.
+		// Charged once, the most any attempt grew: a resend whose first answer
+		// was lost replays on the entry it already grew.
 		wfs.AddUncommittedBytes(int64(grown))
 		if atime, ok := input.GetATime(); ok {
 			wfs.setAtime(input.NodeId, atime)

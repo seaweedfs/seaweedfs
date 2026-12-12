@@ -4,6 +4,7 @@ package mount
 
 import (
 	"context"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -224,5 +225,32 @@ func TestStaleEntryUpdateOfAReplacedNameIsRefused(t *testing.T) {
 				t.Fatalf("updates=%d conflicts=%d unconditional=%d, want only the refused one", fake.updates, fake.conflicts, fake.unconditional)
 			}
 		})
+	}
+}
+
+// The first update of a truncate up is stored but its answer lost: the resend
+// is refused and replays on the grown entry, which grows nothing. The growth
+// is still charged.
+func TestTruncateByPathChargesGrowthWhoseAnswerWasLost(t *testing.T) {
+	atomic.StoreInt64(&uncommittedBytes, 0)
+	t.Cleanup(func() { atomic.StoreInt64(&uncommittedBytes, 0) })
+	remembered := attributeAppendEntry(1) // 256 bytes
+	wfs, fake := staleEntryMount(t, remembered, proto.Clone(remembered).(*filer_pb.Entry))
+	wfs.option.Quota = 100 << 20
+	fake.beforeUpdate = func(n int, e *filer_pb.Entry) {
+		if n == 1 {
+			e.Attributes.FileSize = 1024
+		}
+	}
+	if code := staleTruncate(wfs, 1024); code != fuse.OK {
+		t.Fatalf("truncate: %v", code)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if fake.entry.Attributes.FileSize != 1024 || fake.conflicts != 1 {
+		t.Fatalf("stored size %d, conflicts %d; want 1024 after one refusal", fake.entry.Attributes.FileSize, fake.conflicts)
+	}
+	if got := wfs.GetUncommittedBytes(); got != 1024-256 {
+		t.Fatalf("uncommitted bytes: got %d, want %d", got, 1024-256)
 	}
 }
