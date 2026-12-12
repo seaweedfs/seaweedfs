@@ -7,6 +7,7 @@ package chunkstore
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
@@ -216,4 +217,87 @@ func overwriteTarget(t *testing.T, c *BCatalog, tgt VolumeRef, data []byte) {
 	if _, err := layout.RunCommit(ctx, ts, ts, tgt.Name, me, layout.CommitRequest{Session: "s2", Prev: prev, Next: next, Position: 2}, layout.CauseCommit); err != nil {
 		t.Fatalf("overwrite the target: %v", err)
 	}
+}
+
+// A source deleted and created again under its name has a new layout id:
+// the target's delete resolves the name to the new volume, which does not
+// list the target, and writes nothing to it.
+func TestBCatalog_DeleteWritesNothingToASourceCreatedAgainUnderItsName(t *testing.T) {
+	ctx := context.Background()
+	c, src, tgt := emptyRestore(t)
+	if _, err := c.ReleaseTarget(ctx, src, tgt); err != nil {
+		t.Fatalf("operator release of the empty target: %v", err)
+	}
+	if _, err := c.DeleteVolume(ctx, src, okDeleteAuthority{}); err != nil {
+		t.Fatalf("delete the old source: %v", err)
+	}
+	again := newRef(t, src.Name)
+	if _, err := c.CreateVolume(ctx, again, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
+		t.Fatal(err)
+	}
+	before, beforeGen, found, err := c.ReadHeadObserved(ctx, again)
+	if err != nil || !found {
+		t.Fatalf("new source HEAD: %v %v", found, err)
+	}
+	if _, err := c.DeleteVolume(ctx, tgt, recordedAuthority{src: again}); err != nil {
+		t.Fatalf("delete the target: %v", err)
+	}
+	after, afterGen, found, err := c.ReadHeadObserved(ctx, again)
+	if err != nil || !found || afterGen != beforeGen || !reflect.DeepEqual(after, before) {
+		t.Fatalf("new source HEAD written by the target's delete: gen %d -> %d, %+v -> %+v (%v)", beforeGen, afterGen, before, after, err)
+	}
+}
+
+// The source's own delete and the target's, in either order, both finish.
+// A source that still lists the target refuses its delete (ErrHasDependents)
+// until the target's delete releases it. A source can only be deleting once
+// it no longer lists the target: the target's delete then writes nothing to
+// it and the source's delete still finishes.
+func TestBCatalog_DeleteOfTargetAndSourceInEitherOrder(t *testing.T) {
+	ctx := context.Background()
+	t.Run("source first", func(t *testing.T) {
+		c, src, tgt := emptyRestore(t)
+		if _, err := c.DeleteVolume(ctx, src, okDeleteAuthority{}); !errors.Is(err, layout.ErrHasDependents) {
+			t.Fatalf("source delete while it lists the target: %v; want ErrHasDependents", err)
+		}
+		if h, _, err := c.ReadHead(ctx, src); err != nil || h.State != layout.StateLive {
+			t.Fatalf("source HEAD after the refused delete: %q %v; want live", h.State, err)
+		}
+		if _, err := c.DeleteVolume(ctx, tgt, recordedAuthority{src: src}); err != nil {
+			t.Fatalf("target delete: %v", err)
+		}
+		if _, err := c.DeleteVolume(ctx, src, okDeleteAuthority{}); err != nil {
+			t.Fatalf("source delete after the target's: %v", err)
+		}
+	})
+	t.Run("source deleting while the target is deleted", func(t *testing.T) {
+		c, src, tgt := emptyRestore(t)
+		if _, err := c.ReleaseTarget(ctx, src, tgt); err != nil {
+			t.Fatalf("operator release of the empty target: %v", err)
+		}
+		ss, err := c.Store(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := layout.RunMarkDeleting(ctx, ss, okDeleteAuthority{}); err != nil {
+			t.Fatalf("mark the source deleting: %v", err)
+		}
+		before, beforeGen, _, err := c.ReadHeadObserved(ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.DeleteVolume(ctx, tgt, recordedAuthority{src: src}); err != nil {
+			t.Fatalf("target delete while its source is deleting: %v", err)
+		}
+		after, afterGen, _, err := c.ReadHeadObserved(ctx, src)
+		if err != nil || afterGen != beforeGen || !reflect.DeepEqual(after, before) {
+			t.Fatalf("deleting source HEAD written by the target's delete: gen %d -> %d (%v)", beforeGen, afterGen, err)
+		}
+		if _, err := c.DeleteVolume(ctx, src, okDeleteAuthority{}); err != nil {
+			t.Fatalf("finish the source delete: %v", err)
+		}
+		if h, _, err := c.ReadHead(ctx, src); err != nil || h.State != layout.StateDeleted {
+			t.Fatalf("source HEAD: %q %v; want deleted", h.State, err)
+		}
+	})
 }
