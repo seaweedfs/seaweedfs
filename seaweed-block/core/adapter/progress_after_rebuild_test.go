@@ -175,11 +175,11 @@ func TestAdapter_ProgressAfterRebuild_StaleAcksAfterHealthy(t *testing.T) {
 	took := c.inSync(t, "after stale acks", progressBound)
 
 	after := c.a.CommandLog()[before:]
-	froms := c.exec.catchUpFroms()
+	fromLSNs := c.exec.catchUpFromLSNs()
 	extraRebuilds := countKind(after, "StartRebuild")
 	t.Logf("rebuilt at %d; catch-ups from %v; extra rebuilds %d; in sync after %s; commands %s",
-		rebuiltAt, froms, extraRebuilds, took, strings.Join(after, ","))
-	for _, f := range froms {
+		rebuiltAt, fromLSNs, extraRebuilds, took, strings.Join(after, ","))
+	for _, f := range fromLSNs {
 		if f <= rebuiltAt {
 			t.Errorf("a catch-up started at %d, at or below the rebuilt LSN %d", f, rebuiltAt)
 		}
@@ -243,17 +243,17 @@ func TestAdapter_ProgressAfterRebuild_StaleAcksInTheWindow(t *testing.T) {
 			took, synced := c.reachesSync(t, progressBound)
 
 			after := c.a.CommandLog()[before:]
-			froms := c.exec.catchUpFroms()
+			fromLSNs := c.exec.catchUpFromLSNs()
 			failed := c.exec.catchUpsFailed()
 			extraRebuilds := countKind(after, "StartRebuild")
-			t.Logf("PROGRESS rebuilt_at=%d stale_ack=%d first_asked=%v catchup_froms=%v catchups_failed=%d extra_rebuilds=%d in_sync=%t after=%s mode=%s commands=%s",
-				rebuiltAt, stale, asked, froms, failed, extraRebuilds, synced, took, c.a.Projection().Mode, strings.Join(after, ","))
+			t.Logf("PROGRESS rebuilt_at=%d stale_ack=%d first_asked=%v catchup_from_lsns=%v catchups_failed=%d extra_rebuilds=%d in_sync=%t after=%s mode=%s commands=%s",
+				rebuiltAt, stale, asked, fromLSNs, failed, extraRebuilds, synced, took, c.a.Projection().Mode, strings.Join(after, ","))
 			if !synced {
 				t.Errorf("not in sync within %s after a rebuild at %d and a stale ack %d", progressBound, rebuiltAt, stale)
 			}
 			if extraRebuilds != 0 {
 				t.Errorf("extra rebuilds = %d after a rebuild at %d, want 0 (stale ack %d; catch-ups from %v, %d failed)",
-					extraRebuilds, rebuiltAt, stale, froms, failed)
+					extraRebuilds, rebuiltAt, stale, fromLSNs, failed)
 			}
 		})
 	}
@@ -264,7 +264,7 @@ func TestAdapter_ProgressAfterRebuild_StaleAcksInTheWindow(t *testing.T) {
 type progressExecutor struct {
 	*transport.BlockExecutor
 	mu       sync.Mutex
-	froms    []uint64
+	fromLSNs []uint64
 	catchUps map[uint64]bool // sessionID -> catch-up
 	failed   int
 	rebuilt  int
@@ -273,7 +273,7 @@ type progressExecutor struct {
 
 func (e *progressExecutor) StartCatchUp(replicaID string, sessionID, epoch, endpointVersion, fromLSN, frontierHint uint64) error {
 	e.mu.Lock()
-	e.froms = append(e.froms, fromLSN)
+	e.fromLSNs = append(e.fromLSNs, fromLSN)
 	if e.catchUps == nil {
 		e.catchUps = make(map[uint64]bool)
 	}
@@ -313,10 +313,10 @@ func (e *progressExecutor) holdAcks(on bool) {
 	e.mu.Unlock()
 }
 
-func (e *progressExecutor) catchUpFroms() []uint64 {
+func (e *progressExecutor) catchUpFromLSNs() []uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return append([]uint64(nil), e.froms...)
+	return append([]uint64(nil), e.fromLSNs...)
 }
 
 func (e *progressExecutor) catchUpsFailed() int {
