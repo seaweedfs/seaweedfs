@@ -80,16 +80,35 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		// ciphertext chunks. Other sizes are refused under the lock below.
 		input.Valid &^= fuse.FATTR_SIZE
 	}
-	if input.Valid&fuse.FATTR_SIZE == 0 && path != "" {
+	// Without an open handle a size change is saved like the other attributes:
+	// the remembered entry may be one the filer no longer holds.
+	_, sizeSet := input.GetSize()
+	if (!sizeSet || fh == nil) && path != "" {
 		var unlock func()
 		if path, fh, entry, unlock, status = wfs.lockNodePublication(ctx, input.NodeId, path, fh, entry); status != fuse.OK || entry == nil {
 			return status
 		}
-		defer unlock()
+		if sizeSet && fh != nil {
+			unlock() // opened while this waited: the handle's flush takes the lock
+		} else {
+			defer unlock()
+		}
 	}
-	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && input.Valid&fuse.FATTR_SIZE == 0 && path != "" {
+	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && (!sizeSet || fh == nil) && path != "" {
+		var grown uint64
 		entry, status = wfs.saveEntryAttributes(ctx, path, snapshot, input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID), func(next *filer_pb.Entry) fuse.Status {
 			wfs.keepDirMtime(input, next)
+			grown = 0
+			// An S3-encrypted file that long already has nothing to cut.
+			if size, ok := input.GetSize(); ok && (size == 0 || !isSSEAtSize(nil, next, size)) {
+				if wormEnforced, _ := wfs.wormEnforcedForEntry(path, next); wormEnforced {
+					return fuse.EPERM
+				}
+				var code fuse.Status
+				if grown, code = wfs.resizeEntry(ctx, input.NodeId, path, nil, next, size); code != fuse.OK {
+					return code
+				}
+			}
 			return wfs.applySetAttr(path, input, next)
 		}, func(live, acked *filer_pb.Entry) {
 			retainSetAttr(input, live, acked)
@@ -97,6 +116,8 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		if status != fuse.OK {
 			return status
 		}
+		// Charged once, for the growth of the entry the filer accepted.
+		wfs.AddUncommittedBytes(int64(grown))
 		if atime, ok := input.GetATime(); ok {
 			wfs.setAtime(input.NodeId, atime)
 		}
@@ -149,79 +170,14 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	}
 
 	if size, ok := input.GetSize(); ok {
-		glog.V(4).Infof("%v setattr set size=%v chunks=%d", path, size, len(entry.GetChunks()))
-		// Cutting an S3 object's ciphertext, or padding it with plain zeros,
-		// corrupts it: S3 keeps the key metadata. Size 0 drops the
-		// encryption with the content.
-		if size != 0 && entry.SSEType() != filer_pb.SSEType_NONE {
-			return fuse.ENOTSUP
+		grown, resized := wfs.resizeEntry(ctx, input.NodeId, path, fh, entry, size)
+		if resized != fuse.OK {
+			return resized
 		}
-		// Refused before anything changes: the flush would refuse it after.
-		if current := filer.FileSize(entry); size > current && wfs.isOverQuotaAfter(size-current) {
-			return fuse.Status(syscall.ENOSPC)
-		}
-		// Invalidate the open-mtime cache so the next Open does not set
-		// FOPEN_KEEP_CACHE with stale kernel page cache data.
-		wfs.invalidateOpenMtimeCache(input.NodeId)
-		// Content inside the entry is cut to the new size, or stored as a
-		// chunk when the file grows past it.
-		if chunked, err := resizeInlineContent(entry, size, time.Now().UnixNano(), wfs.option.ChunkSizeLimit, wfs.saveDataAsChunk(path)); err != nil {
-			glog.Errorf("setattr %v size=%v: %v", path, size, err)
-			return writeErrorToFuseStatus(err)
-		} else if chunked && fh != nil {
-			fh.wfs.readAuth.Track(fh.FullPath(), entry.Chunks)
-			fh.entryChunkGroup.SetChunks(entry.Chunks)
-		}
-		oldFileSize := filer.FileSize(entry)
-		if size < oldFileSize {
-			// A manifest the cut goes through is cut as the chunks it holds.
-			cut, expanded, err := wfs.cutThroughManifests(ctx, path, entry.GetChunks(), int64(size))
-			if err != nil {
-				if ctx.Err() != nil {
-					return fuse.EINTR
-				}
-				glog.Warningf("%v truncate to %d: %v", path, size, err)
-				return fuse.EIO
-			}
-			if fh != nil {
-				fh.noteTruncate(size)
-				if expanded {
-					// Its chunks are not in the handle's base: a merge would take
-					// them for writes of this handle and put back the ones a
-					// peer's truncate dropped. Like a rewrite, they cannot go over
-					// a peer's chunk change.
-					fh.noteRewrite()
-				}
-			}
-			chunks := filer.CutChunksAt(cut, int64(size))
-			// set the new chunks and reset entry cache
-			entry.Chunks = chunks
-			if fh != nil {
-				fh.wfs.readAuth.Track(fh.FullPath(), chunks)
-				fh.entryChunkGroup.SetChunks(chunks)
-			}
-		}
-		truncNow := time.Now()
-		entry.Attributes.Mtime = truncNow.Unix()
-		entry.Attributes.MtimeNs = int32(truncNow.Nanosecond())
-		if size != oldFileSize {
-			entry.ClearContentDigest()
-		}
-		entry.Attributes.FileSize = size
-		if size == 0 {
-			entry.MarkRemoteCut()
-			entry.ClearSSE()
-			if fh != nil {
-				fh.entry.sseCheck = sync.Once{}
-			}
-		}
-		if size > oldFileSize {
-			// The writes that fill the range will not grow the file, so they
-			// charge nothing; the growth is counted here or the quota never
-			// sees it. Matches Write and Fallocate.
-			wfs.AddUncommittedBytes(int64(size - oldFileSize))
-		}
-
+		// The writes that fill the range will not grow the file, so they
+		// charge nothing; the growth is counted here or the quota never
+		// sees it. Matches Write and Fallocate.
+		wfs.AddUncommittedBytes(int64(grown))
 	}
 
 	if code := wfs.applySetAttr(path, input, entry); code != fuse.OK {
@@ -247,14 +203,87 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 		return fuse.OK
 	}
-	if path == "" {
-		// removed while open: the remembered entry is all there is to update
-		wfs.rememberRemovedDir(input.NodeId, entry)
-		return fuse.OK
+	// A directory removed while open: an entry with a name and no handle was
+	// saved above. The remembered entry is all there is to update.
+	wfs.rememberRemovedDir(input.NodeId, entry)
+	return fuse.OK
+
+}
+
+// resizeEntry makes entry size bytes long. fh is the open handle entry belongs
+// to; without one entry is a copy that is saved by path. grown is the growth
+// the caller charges to the quota once the size is kept.
+func (wfs *WFS) resizeEntry(ctx context.Context, inode uint64, path util.FullPath, fh *FileHandle, entry *filer_pb.Entry, size uint64) (grown uint64, code fuse.Status) {
+	glog.V(4).Infof("%v setattr set size=%v chunks=%d", path, size, len(entry.GetChunks()))
+	// Cutting an S3 object's ciphertext, or padding it with plain zeros,
+	// corrupts it: S3 keeps the key metadata. Size 0 drops the
+	// encryption with the content.
+	if size != 0 && entry.SSEType() != filer_pb.SSEType_NONE {
+		return 0, fuse.ENOTSUP
 	}
-
-	return wfs.saveEntry(path, entry, false)
-
+	// Refused before anything changes: the flush would refuse it after.
+	if current := filer.FileSize(entry); size > current && wfs.isOverQuotaAfter(size-current) {
+		return 0, fuse.Status(syscall.ENOSPC)
+	}
+	// Invalidate the open-mtime cache so the next Open does not set
+	// FOPEN_KEEP_CACHE with stale kernel page cache data.
+	wfs.invalidateOpenMtimeCache(inode)
+	// Content inside the entry is cut to the new size, or stored as a
+	// chunk when the file grows past it.
+	if chunked, err := resizeInlineContent(entry, size, time.Now().UnixNano(), wfs.option.ChunkSizeLimit, wfs.saveDataAsChunk(path)); err != nil {
+		glog.Errorf("setattr %v size=%v: %v", path, size, err)
+		return 0, writeErrorToFuseStatus(err)
+	} else if chunked && fh != nil {
+		fh.wfs.readAuth.Track(fh.FullPath(), entry.Chunks)
+		fh.entryChunkGroup.SetChunks(entry.Chunks)
+	}
+	oldFileSize := filer.FileSize(entry)
+	if size < oldFileSize {
+		// A manifest the cut goes through is cut as the chunks it holds.
+		cut, expanded, err := wfs.cutThroughManifests(ctx, path, entry.GetChunks(), int64(size))
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, fuse.EINTR
+			}
+			glog.Warningf("%v truncate to %d: %v", path, size, err)
+			return 0, fuse.EIO
+		}
+		if fh != nil {
+			fh.noteTruncate(size)
+			if expanded {
+				// Its chunks are not in the handle's base: a merge would take
+				// them for writes of this handle and put back the ones a
+				// peer's truncate dropped. Like a rewrite, they cannot go over
+				// a peer's chunk change.
+				fh.noteRewrite()
+			}
+		}
+		chunks := filer.CutChunksAt(cut, int64(size))
+		// set the new chunks and reset entry cache
+		entry.Chunks = chunks
+		if fh != nil {
+			fh.wfs.readAuth.Track(fh.FullPath(), chunks)
+			fh.entryChunkGroup.SetChunks(chunks)
+		}
+	}
+	truncNow := time.Now()
+	entry.Attributes.Mtime = truncNow.Unix()
+	entry.Attributes.MtimeNs = int32(truncNow.Nanosecond())
+	if size != oldFileSize {
+		entry.ClearContentDigest()
+	}
+	entry.Attributes.FileSize = size
+	if size == 0 {
+		entry.MarkRemoteCut()
+		entry.ClearSSE()
+		if fh != nil {
+			fh.entry.sseCheck = sync.Once{}
+		}
+	}
+	if size > oldFileSize {
+		grown = size - oldFileSize
+	}
+	return grown, fuse.OK
 }
 
 func retainSetAttr(input *fuse.SetAttrIn, live, acked *filer_pb.Entry) {

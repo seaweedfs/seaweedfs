@@ -128,6 +128,9 @@ func TestTruncateThroughManifestCutsItsChunks(t *testing.T) {
 			wfs.readAuth = newReadAuth(wfs)
 			current, fixture := manifestFileEntry()
 			fake := &attributeCASFiler{entry: proto.Clone(current).(*filer_pb.Entry)}
+			// The fake compares whole chunks, the filer their fids: store them
+			// as the mount's cache hands them out, for the truncate to be kept.
+			filer_pb.AfterEntryDeserialization(fake.entry.Chunks)
 			startFakeFiler(t, wfs, fake)
 			path := util.FullPath("/dir/file")
 			wfs.inodeToPath.Lookup(util.FullPath("/dir"), 1, true, false, 0, false)
