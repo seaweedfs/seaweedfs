@@ -640,8 +640,9 @@ func TestVolumeStartFlags(t *testing.T) {
 }
 
 // --chunk-tls-cert, --chunk-tls-key and --chunk-ca go together with
-// --chunk-filer, are absolute paths without spaces (the unit does not run in
-// the caller's directory, and splits its extra arguments on spaces) and load
+// --chunk-filer, are absolute paths without spaces, quotes or backslashes (the
+// unit does not run in the caller's directory, splits its extra arguments on
+// spaces and removes quotes and backslashes) and load
 // before anything is written. They go in SWB_VOLUME_EXTRA_ARGS after the
 // layout id; a volume without them has the settings an earlier release wrote.
 func TestVolumeStartTLSFlags(t *testing.T) {
@@ -652,6 +653,18 @@ func TestVolumeStartTLSFlags(t *testing.T) {
 	ok := []string{"vol-a", "--server-id", "s1", "--replica-id", "r1", "--data-addr", "a:1", "--ctrl-addr", "a:2", "--status-addr", "127.0.0.1:3",
 		"--size", "1GiB", "--nvme-listen", "a:4420", "--chunk-filer", "f:18888"}
 	with := func(extra ...string) []string { return append(append([]string{}, ok...), extra...) }
+	// The certificate under a name the unit would not pass on intact.
+	odd := func(name string) string {
+		b, err := os.ReadFile(cert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
 	v, _, err := parseVolumeStart(with("--chunk-tls-cert", cert, "--chunk-tls-key", key, "--chunk-ca", caPath), &bytes.Buffer{})
 	if err != nil || v.ChunkTLS != (link.TLSFiles{Cert: cert, Key: key, CA: caPath}) {
 		t.Fatalf("parse with SeaweedFS TLS: %+v %v", v.ChunkTLS, err)
@@ -660,11 +673,15 @@ func TestVolumeStartTLSFlags(t *testing.T) {
 		args []string
 		want string
 	}{
-		"no CA":    {with("--chunk-tls-cert", cert, "--chunk-tls-key", key), "go together, with --chunk-filer"},
-		"no filer": {append(append([]string{}, ok[:len(ok)-2]...), "--chunk-tls-cert", cert, "--chunk-tls-key", key, "--chunk-ca", caPath), "go together, with --chunk-filer"},
-		"no file":  {with("--chunk-tls-cert", filepath.Join(dir, "missing"), "--chunk-tls-key", key, "--chunk-ca", caPath), "--chunk-tls-cert/--chunk-tls-key/--chunk-ca"},
-		"relative": {with("--chunk-tls-cert", "client.crt", "--chunk-tls-key", "client.key", "--chunk-ca", "ca.crt"), "absolute paths"},
-		"spaces":   {with("--chunk-tls-cert", "/tls dir/client.crt", "--chunk-tls-key", key, "--chunk-ca", caPath), "paths without spaces"},
+		"no CA":          {with("--chunk-tls-cert", cert, "--chunk-tls-key", key), "go together, with --chunk-filer"},
+		"no filer":       {append(append([]string{}, ok[:len(ok)-2]...), "--chunk-tls-cert", cert, "--chunk-tls-key", key, "--chunk-ca", caPath), "go together, with --chunk-filer"},
+		"no file":        {with("--chunk-tls-cert", filepath.Join(dir, "missing"), "--chunk-tls-key", key, "--chunk-ca", caPath), "--chunk-tls-cert/--chunk-tls-key/--chunk-ca"},
+		"relative":       {with("--chunk-tls-cert", "client.crt", "--chunk-tls-key", "client.key", "--chunk-ca", "ca.crt"), "absolute paths"},
+		"spaces":         {with("--chunk-tls-cert", "/tls dir/client.crt", "--chunk-tls-key", key, "--chunk-ca", caPath), "paths without spaces"},
+		"no-break space": {with("--chunk-tls-cert", odd("client\u00a0one.crt"), "--chunk-tls-key", key, "--chunk-ca", caPath), "paths without spaces"},
+		"quotes":         {with("--chunk-tls-cert", odd(`client"one".crt`), "--chunk-tls-key", key, "--chunk-ca", caPath), "paths without spaces"},
+		"backslash":      {with("--chunk-tls-cert", odd(`client\one.crt`), "--chunk-tls-key", key, "--chunk-ca", caPath), "paths without spaces"},
+		"control":        {with("--chunk-tls-cert", odd("client\x01.crt"), "--chunk-tls-key", key, "--chunk-ca", caPath), "paths without spaces"},
 	} {
 		if _, _, err := parseVolumeStart(c.args, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v; want a refusal naming %q", name, err, c.want)

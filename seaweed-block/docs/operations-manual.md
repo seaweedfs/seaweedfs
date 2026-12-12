@@ -165,8 +165,8 @@ and that CA, all three or none. These are SeaweedFS's CA and a certificate it si
 mutual TLS toward blockmaster (`--master-tls-*`, `SW_BLOCK_TLS_*`):
 - `blockmaster` and `blockvolume`: `--chunk-tls-cert`, `--chunk-tls-key` and `--chunk-ca`, loaded at start. With the
   units they go in `SWB_MASTER_EXTRA_ARGS`, and in a volume's `SWB_VOLUME_EXTRA_ARGS`.
-- `sw-block volume start`: the same three flags, as absolute paths without spaces, which it writes to the volume's
-  `SWB_VOLUME_EXTRA_ARGS`. `volume restore` and its `--abort` use the source's.
+- `sw-block volume start`: the same three flags, as absolute paths without spaces, quotes or backslashes, which it
+  writes to the volume's `SWB_VOLUME_EXTRA_ARGS`. `volume restore` and its `--abort` use the source's.
 - The commands that read the store directly (`sw-block ops chunk ...`): the same three flags, by default
   `SW_BLOCK_CHUNK_TLS_CERT`, `SW_BLOCK_CHUNK_TLS_KEY` and `SW_BLOCK_CHUNK_TLS_CA`. `sw-block shell` with `-filer`
   (its checks and `log.collect`) reads only the variables. `sudo` drops them unless told to keep them.

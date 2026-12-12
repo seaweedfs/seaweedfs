@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/ops"
@@ -232,8 +233,8 @@ func parseVolumeStart(args []string, stderr io.Writer) (volumeSpec, startOpts, e
 			return bad("--chunk-tls-cert, --chunk-tls-key and --chunk-ca go together, with --chunk-filer")
 		case !filepath.IsAbs(t.Cert) || !filepath.IsAbs(t.Key) || !filepath.IsAbs(t.CA):
 			return bad("--chunk-tls-cert, --chunk-tls-key and --chunk-ca: absolute paths (the unit does not run in this directory)")
-		case strings.ContainsAny(t.Cert+t.Key+t.CA, " \t\r\n"):
-			return bad("--chunk-tls-cert, --chunk-tls-key and --chunk-ca: paths without spaces (the unit splits its extra arguments on them)")
+		case strings.ContainsFunc(t.Cert+t.Key+t.CA, func(r rune) bool { return unicode.IsSpace(r) || !strconv.IsPrint(r) || strings.ContainsRune(`"'\`, r) }):
+			return bad("--chunk-tls-cert, --chunk-tls-key and --chunk-ca: paths without spaces, quotes, backslashes or control characters (the unit splits its extra arguments on spaces and removes quotes and backslashes)")
 		}
 		if err := t.Check(); err != nil {
 			return bad("--chunk-tls-cert/--chunk-tls-key/--chunk-ca: " + err.Error())
