@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -10,6 +11,26 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/recovery"
 )
+
+// ErrLegacyRebuildRefused is returned by a legacy (single-lane) executor
+// asked to rebuild a replica. The legacy rebuild reads its base from the
+// primary's live disk with no pin and skips all-zero blocks, so a replica it
+// rebuilt could answer an LSN with bytes the primary never had there, or keep
+// old bytes in a block the primary has zeroed. Only the dual-lane recovery
+// rebuilds (--recovery-mode dual-lane).
+var ErrLegacyRebuildRefused = errors.New("transport: legacy rebuild refused: a replica rebuilds only with --recovery-mode dual-lane")
+
+// LegacyRebuildRefusedReason is the typed reason RebuildRefusal reports.
+const LegacyRebuildRefusedReason = "legacy_rebuild_refused"
+
+// RebuildRefusal is the typed reason this executor refuses every rebuild,
+// "" when it rebuilds.
+func (e *BlockExecutor) RebuildRefusal() string {
+	if e.dualLane == nil {
+		return LegacyRebuildRefusedReason
+	}
+	return ""
+}
 
 // StartRebuild streams every base block from primary to replica when
 // the replica is too far behind for a WAL-window catch-up. Runs
@@ -20,6 +41,9 @@ import (
 // MsgRebuildBlock per LBA, then a terminal MsgRebuildDone whose
 // BarrierResponse carries the replica's actually achieved frontier.
 func (e *BlockExecutor) StartRebuild(replicaID string, sessionID, epoch, endpointVersion, frontierHint uint64) error {
+	if e.dualLane == nil {
+		return ErrLegacyRebuildRefused
+	}
 	if err := e.beginAsyncOperation(); err != nil {
 		return err
 	}
@@ -46,9 +70,20 @@ func (e *BlockExecutor) StartRebuildPinned(replicaID string, sessionID, epoch, e
 		return err
 	}
 	defer e.asyncWG.Done()
-	if e.dualLane != nil {
-		return e.startRebuildDualLane(replicaID, sessionID, epoch, endpointVersion, basePinLSN, frontierHint)
+	if e.dualLane == nil {
+		return ErrLegacyRebuildRefused
 	}
+	return e.startRebuildDualLane(replicaID, sessionID, epoch, endpointVersion, basePinLSN, frontierHint)
+}
+
+// startLegacyRebuildPinned is the refused legacy (single-lane) rebuild. No
+// production path reaches it; the replica's install of a legacy BASE stream
+// is still exercised through it by this package's tests.
+func (e *BlockExecutor) startLegacyRebuildPinned(replicaID string, sessionID, epoch, endpointVersion, basePinLSN, frontierHint uint64) error {
+	if err := e.beginAsyncOperation(); err != nil {
+		return err
+	}
+	defer e.asyncWG.Done()
 	lineage := RecoveryLineage{
 		SessionID:       sessionID,
 		Epoch:           epoch,

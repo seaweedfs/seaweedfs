@@ -155,7 +155,8 @@ type flags struct {
 	degradedProbeCooldownCap  time.Duration
 
 	// Recovery mode selector. "legacy" (default) keeps the single-lane
-	// core/transport rebuild path. "dual-lane" routes StartRebuild
+	// core/transport catch-up and refuses a rebuild (the replica stays
+	// degraded, legacy_rebuild_refused). "dual-lane" routes StartRebuild
 	// through core/recovery's PrimaryBridge, binding a separate
 	// listener at port=data-addr-port+1.
 	//
@@ -299,7 +300,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 			"Ignored when --degraded-probe-interval=0.")
 	fs.StringVar(&f.recoveryMode, "recovery-mode", "legacy",
 		"recovery path. \"legacy\" (default) = single-lane "+
-			"core/transport rebuild. \"dual-lane\" = core/recovery PrimaryBridge "+
+			"core/transport catch-up; a replica that needs a rebuild is refused and stays degraded. \"dual-lane\" = core/recovery PrimaryBridge "+
 			"with separate listener at data-addr port+1. Default flip is a "+
 			"separate change after dual-lane is GREEN in CI/hardware.")
 	fs.StringVar(&f.replicationAck, "replication-ack", "best-effort",

@@ -164,6 +164,10 @@ func (p *PeerCommandExecutor) StartCatchUp(replicaID string, sessionID, epoch, e
 	return p.inner.StartCatchUp(replicaID, sessionID, epoch, endpointVersion, fromLSN, frontierHint)
 }
 
+// RebuildRefusal forwards the transport's typed refusal of every rebuild
+// (a legacy single-lane executor), so the adapter records it once per need.
+func (p *PeerCommandExecutor) RebuildRefusal() string { return p.inner.RebuildRefusal() }
+
 func (p *PeerCommandExecutor) StartRebuild(replicaID string, sessionID, epoch, endpointVersion, frontierHint uint64) error {
 	return p.inner.StartRebuild(replicaID, sessionID, epoch, endpointVersion, frontierHint)
 }
