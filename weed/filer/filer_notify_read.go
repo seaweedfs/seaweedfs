@@ -215,7 +215,7 @@ func (f *Filer) CollectLogFileRefs(ctx context.Context, startPosition log_buffer
 				continue
 			}
 			filerId := getFilerId(hmEntry.Name())
-			if filerId == "" {
+			if filerId == "" || f.skipsLogFile(ctx, filerId, t.UnixNano()) {
 				continue
 			}
 
@@ -388,6 +388,16 @@ func getFilerId(name string) string {
 	return name[idx+1:]
 }
 
+// skipsLogFile reports whether a read under WithOwnLogFiles leaves a log file
+// out: one another filer wrote to a store this filer shares with a peer. Files
+// named before this process started stay: an earlier run may have written them.
+func (f *Filer) skipsLogFile(ctx context.Context, filerId string, fileTsNs int64) bool {
+	if !readsOwnLogFiles(ctx) || f.MetaAggregator == nil || !f.MetaAggregator.storeShared.Load() {
+		return false
+	}
+	return fileTsNs >= f.startedTsNs && filerId != fmt.Sprintf("%08x", f.UniqueFilerId)
+}
+
 // logDayListStart returns where a pass lists the log directory of day from.
 // On the scan's start day the files before its start minute are skipped
 // anyway, so listing from that minute keeps a pass from reading the whole
@@ -490,6 +500,9 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 		if filerId == "" {
 			glog.Warningf("Invalid log file name format: %s", hourMinuteEntry.Name())
 			continue // Skip files with invalid format
+		}
+		if c.f.skipsLogFile(c.ctx, filerId, t.UnixNano()) {
+			continue
 		}
 		iter, found := v.perFilerIteratorMap[filerId]
 		if !found {
