@@ -1265,6 +1265,24 @@ func (h *Host) applyFact(fact *control.AssignmentFact) {
 		h.shipPrepared = true
 		h.selfFenceMu.Unlock()
 	}
+	// PromoSelect W2: the first entry of this epoch is in the log, locally
+	// durable, before any guest write or Sync is admitted (a Sync is then
+	// acknowledged only once it is on K replicas).
+	if w, ok := rv.(interface {
+		WriteEpochStart(context.Context, uint64) (uint64, error)
+	}); ok && rv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), epochStartTimeout)
+		lsn, err := w.WriteEpochStart(ctx, info.Epoch)
+		cancel()
+		if err != nil {
+			h.log.Printf("blockvolume: volume %s could not write its epoch %d start entry: %v — NOT applying to adapter (fail-closed)",
+				h.cfg.VolumeID, info.Epoch, err)
+			return
+		}
+		if lsn > 0 {
+			h.log.Printf("blockvolume: volume %s epoch %d start entry at lsn=%d", h.cfg.VolumeID, info.Epoch, lsn)
+		}
+	}
 	if h.cfg.RF1Only != "" && !h.admitRF1(fact.Epoch) {
 		h.log.Printf("blockvolume: volume %s RF1 assignment at epoch %d overtaken by a newer refusal — NOT applying to adapter",
 			h.cfg.VolumeID, fact.Epoch)
@@ -1344,3 +1362,8 @@ func (h *Host) ReplicaStoreRecord(ctx context.Context) (*control.GetReplicaStore
 	return control.NewLifecycleServiceClient(h.conn).GetReplicaStore(ctx, &control.GetReplicaStoreRequest{
 		ServerId: h.cfg.ServerID, VolumeId: h.cfg.VolumeID, ReplicaId: h.cfg.ReplicaID})
 }
+
+// epochStartTimeout bounds a primary's epoch-start entry at admission: the
+// local read, write and sync of LBA 0 and handing the entry to the peers'
+// ship order (WriteEpochStart). It does not wait for peer acknowledgements.
+const epochStartTimeout = 10 * time.Second

@@ -130,6 +130,12 @@ type ReplicationVolume struct {
 
 	orderMu     sync.Mutex
 	nextShipLSN uint64
+
+	// epochStartLSN is the own-epoch entry the primary wrote before it
+	// served (WriteEpochStart); no Sync is acknowledged below it.
+	// epochStartEpoch is the epoch it was written for.
+	epochStartLSN, epochStartEpoch uint64
+
 	inflightLSN uint64
 	pending     map[uint64]*orderedLocalWrite
 	draining    bool
@@ -276,6 +282,87 @@ func (v *ReplicationVolume) LocalPrimaryEvidence() (EpochTableStatus, uint64, er
 	return st, end, err
 }
 
+// WriteEpochStart writes the primary's first entry of its own epoch before
+// it serves (PromoSelect W2). A guest Sync must not be acknowledged through
+// inherited entries alone: an inherited entry acknowledged before any entry
+// of this epoch can be outranked, at the next failover, by another
+// survivor's longer tail of a later failed epoch (Raft's figure 8). Every
+// Sync targets at least this entry (Sync), so an acknowledgement implies an
+// entry of this epoch on K replicas.
+//
+// There is no WAL entry without guest data, so the entry rewrites LBA 0
+// with its current bytes (zeros when it was never written or is trimmed):
+// the guest's data is unchanged, and it ships as an ordinary entry of this
+// epoch, which creates the epoch's row on the replicas. It is skipped when
+// the epoch already has an entry at or below the durable end (a restart
+// into the same epoch after it wrote; that entry becomes the Sync floor) or
+// was written for this epoch by this process. A row reserved above the end
+// (a crash between the row and its entry) gets the entry at that LSN, or the
+// admission is refused. It returns the entry's LSN (0 when skipped); the entry is
+// locally durable when it returns. A peer that cannot take it now is not an
+// error here: the entry is in the log and a Sync needs it on K replicas.
+// Caller: the host's primary admission, before any guest write or Sync is
+// admitted.
+func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (uint64, error) {
+	end, err := v.store.Sync()
+	if err != nil {
+		return 0, fmt.Errorf("replication: epoch %d start: local sync: %w", epoch, err)
+	}
+	v.mu.Lock()
+	t, done := v.epochs, v.epochStartEpoch == epoch
+	v.mu.Unlock()
+	if done {
+		return 0, nil
+	}
+	// The row is made durable before its entries (EpochTable.Note), so a
+	// crash can leave this epoch's row reserved above the recovered end
+	// with no entry: the entry is then written at the reserved LSN. A row at
+	// or below the end has an entry of this epoch; it is not written again,
+	// but every Sync still has to cover it.
+	var reserved uint64
+	if t != nil {
+		for _, r := range t.Rows() {
+			if r.Epoch != epoch {
+				continue
+			}
+			if r.FirstLSN <= end {
+				v.mu.Lock()
+				if r.FirstLSN > v.epochStartLSN {
+					v.epochStartLSN = r.FirstLSN
+				}
+				v.epochStartEpoch = epoch
+				v.mu.Unlock()
+				return 0, nil
+			}
+			reserved = r.FirstLSN
+		}
+	}
+	data, err := v.store.Read(0)
+	if err != nil {
+		return 0, fmt.Errorf("replication: epoch %d start: read LBA 0: %w", epoch, err)
+	}
+	lsn, err := v.store.Write(0, data)
+	if err != nil {
+		return 0, fmt.Errorf("replication: epoch %d start: write LBA 0: %w", epoch, err)
+	}
+	if reserved != 0 && lsn != reserved {
+		return 0, fmt.Errorf("replication: epoch %d start: the entry took lsn %d, not the epoch's reserved first lsn %d", epoch, lsn, reserved)
+	}
+	if err := v.Observe(ctx, 0, lsn, data); err != nil {
+		log.Printf("replication: volume %s epoch %d start entry lsn=%d not shipped now: %v (it is in the log; a Sync needs it on K replicas)", v.volumeID, epoch, lsn, err)
+	}
+	if _, err := v.store.Sync(); err != nil {
+		return 0, fmt.Errorf("replication: epoch %d start: local sync of lsn %d: %w", epoch, lsn, err)
+	}
+	v.mu.Lock()
+	if lsn > v.epochStartLSN {
+		v.epochStartLSN = lsn
+	}
+	v.epochStartEpoch = epoch
+	v.mu.Unlock()
+	return lsn, nil
+}
+
 // reconcilePeer asks the peer for its (last data epoch, end) in a barrier
 // to this node's frontier and answers from the epoch table: in sync, diverged
 // (entries this primary never had), or neither (behind, or no answer).
@@ -328,6 +415,13 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 		return err
 	}
 	start := time.Now()
+	// A Sync covers the primary's own-epoch entry: its barrier reaches at
+	// least that entry on K replicas before anything is acknowledged.
+	v.mu.Lock()
+	if targetLSN < v.epochStartLSN {
+		targetLSN = v.epochStartLSN
+	}
+	v.mu.Unlock()
 	orderStart := time.Now()
 	if err := v.waitUntilShipped(ctx, targetLSN); err != nil {
 		return err
