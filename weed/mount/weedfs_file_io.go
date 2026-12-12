@@ -3,6 +3,7 @@ package mount
 import (
 	"container/list"
 	"context"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -97,7 +98,7 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 		// OPEN carries no attributes: the kernel reads this entry under the
 		// size it has cached for the node id, another file's once a peer
 		// replaced it. With writeback caching the kernel keeps its own size.
-		if in.Flags&fuse.O_ANYWRITE == 0 && wfs.fuseServer != nil && !wfs.option.WritebackCache {
+		if in.Flags&fuse.O_ANYWRITE == 0 && wfs.fuseServer != nil && !wfs.option.WritebackCache && openMayNotifyKernel(runtime.GOOS) {
 			wfs.refreshKernelAttr(in.NodeId, wfs.handleKernelAttr(fileHandle))
 		}
 	}
@@ -173,6 +174,13 @@ func (wfs *WFS) distrustKernelAttr(inode uint64) {
 	wfs.openMtimeMu.Unlock()
 }
 
+// openMayNotifyKernel reports whether an open handler may send the kernel a
+// notify before its reply. Only on Linux, where that was tested: FreeBSD holds
+// the file's vnode across an open, and takes it for any inode notify.
+func openMayNotifyKernel(goos string) bool {
+	return goos == "linux"
+}
+
 const kernelAttrsMaxSize = 8192
 
 // kernelAttrMargin is added to attrValidSec for the time a reply takes to
@@ -195,11 +203,15 @@ type kernelAttrRecord struct {
 	// inode is the key in kernelAttrs, for a record reached from the order.
 	inode uint64
 	at    time.Time
+	// reply numbers the last of them (kernelAttrReplies): a notify retires the
+	// record it was sent for, and not one a later reply renewed.
+	reply uint64
 	// mixed: two replies differed. The kernel keeps the one it applies first
 	// and drops one it asked for before that, so it may hold either.
 	mixed bool
-	// unknown: this mount changed the file since. The kernel may have kept
-	// its attributes all the same, so an open refreshes; a reply starts over.
+	// unknown: this mount changed the file since, or a notify for it is on
+	// its way. The kernel may hold its attributes all the same, so an open
+	// refreshes; a reply starts over.
 	unknown bool
 }
 
@@ -250,17 +262,18 @@ func (wfs *WFS) noteKernelAttr(inode uint64, out *fuse.Attr) {
 	// The clock is read under the lock: kernelAttrOrder is in the order of the
 	// times the records carry.
 	now := wfs.kernelAttrClock()
+	wfs.kernelAttrReplies++
 	if element, found := wfs.kernelAttrs[inode]; found {
 		// A reply the kernel stopped trusting, or one before a change through
 		// this mount, does not make the record of a differing one mixed.
 		record := element.Value.(*kernelAttrRecord)
 		mixed := !record.unknown && wfs.kernelAttrTrusted(record.at, now) && (record.mixed || record.kernelAttr != sent)
-		*record = kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, mixed: mixed}
+		*record = kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: wfs.kernelAttrReplies, mixed: mixed}
 		wfs.kernelAttrOrder.MoveToBack(element)
 		return
 	}
 	wfs.makeKernelAttrRoom(now)
-	wfs.kernelAttrs[inode] = wfs.kernelAttrOrder.PushBack(&kernelAttrRecord{kernelAttr: sent, inode: inode, at: now})
+	wfs.kernelAttrs[inode] = wfs.kernelAttrOrder.PushBack(&kernelAttrRecord{kernelAttr: sent, inode: inode, at: now, reply: wfs.kernelAttrReplies})
 }
 
 // makeKernelAttrRoom frees a slot of a full kernelAttrs, under openMtimeMu:
@@ -329,12 +342,13 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	// With no reply it trusts the kernel asks by itself, unless the record of
 	// one it does trust had to be evicted.
 	stale := wfs.kernelAttrTrusted(wfs.kernelAttrsEvictedAt, now)
+	covered := uint64(0)
 	if trusted {
 		stale = record.mixed || record.unknown || record.kernelAttr != current
-	}
-	if stale || !trusted {
-		// Dropped before the notify, so the record starts over with the
-		// replies the kernel may apply after it.
+		// Kept, as unknown, until the kernel has the notify: an open that
+		// comes before that sends one too, where no record would send none.
+		record.unknown, covered = stale, record.reply
+	} else {
 		wfs.dropKernelAttr(inode)
 	}
 	wfs.openMtimeMu.Unlock()
@@ -343,7 +357,15 @@ func (wfs *WFS) refreshKernelAttr(inode uint64, current kernelAttr) {
 	}
 	if status := kernelInodeNotify(server, inode, -1, 0); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
 		glog.V(4).Infof("invalidate kernel attributes of inode %d: %v", inode, status)
+		return // the record stays unknown: the next open tries again
 	}
+	// The kernel trusts no reply from before the notify. A reply recorded
+	// since may reach it after the notify, so the record it renewed stays.
+	wfs.openMtimeMu.Lock()
+	if record := wfs.kernelAttrRecordOf(inode); record != nil && record.reply == covered {
+		wfs.dropKernelAttr(inode)
+	}
+	wfs.openMtimeMu.Unlock()
 }
 
 func (wfs *WFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {

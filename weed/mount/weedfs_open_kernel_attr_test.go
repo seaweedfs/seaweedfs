@@ -3,6 +3,7 @@ package mount
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -34,6 +35,10 @@ type kernelAttrTest struct {
 	mu       sync.Mutex
 	now      time.Time
 	notifies []kernelAttrNotify
+	// duringNotify runs once, inside the next notify: after the mount decided
+	// to send it and before the kernel has it. notifyStatus is what it returns.
+	duringNotify func()
+	notifyStatus fuse.Status
 }
 
 type kernelAttrNotify struct {
@@ -57,8 +62,13 @@ func newKernelAttrTest(t *testing.T) *kernelAttrTest {
 	kernelInodeNotify = func(_ *fuse.Server, inode uint64, off, length int64) fuse.Status {
 		k.mu.Lock()
 		k.notifies = append(k.notifies, kernelAttrNotify{inode: inode, off: off, length: length})
+		during, status := k.duringNotify, k.notifyStatus
+		k.duringNotify = nil
 		k.mu.Unlock()
-		return fuse.OK
+		if during != nil {
+			during()
+		}
+		return status
 	}
 	t.Cleanup(func() { kernelInodeNotify = old })
 
@@ -113,6 +123,9 @@ func (k *kernelAttrTest) getAttr() fuse.Attr {
 // open answers an OPEN and releases the handle, returning the reply's flags.
 func (k *kernelAttrTest) open(flags uint32) uint32 {
 	k.t.Helper()
+	if !openMayNotifyKernel(runtime.GOOS) {
+		k.t.Skip("an open notifies the kernel on Linux only")
+	}
 	out := &fuse.OpenOut{}
 	if status := k.wfs.Open(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: k.inode}, Flags: flags}, out); status != fuse.OK {
 		k.t.Fatalf("Open: %v", status)
@@ -778,6 +791,129 @@ func TestOpenAfterFailedSetAttrInvalidates(t *testing.T) {
 	k.wantNoNotify("failed SetAttr")
 	k.open(syscall.O_RDONLY)
 	k.wantAttrNotify("open after a failed SetAttr")
+}
+
+// resizeFiler answers the flush of a resized handle. during runs first, with
+// the entry the flush sends: the SetAttr that flushes has yet to return.
+type resizeFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	during func(flushed *filer_pb.Entry)
+	refuse bool
+}
+
+func (f *resizeFiler) CreateEntry(_ context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	if f.during != nil {
+		f.during(r.Entry)
+	}
+	if f.refuse {
+		return nil, status.Error(codes.PermissionDenied, "refused")
+	}
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+// A SetAttr that resizes an open file records its reply, then flushes the size
+// after the handle's locks. The kernel has the reply only once SetAttr returns:
+// an open that serves the new size before that must not take it for sent.
+func TestOpenDuringResizingSetAttrInvalidates(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		open, refuse bool
+	}{
+		{name: "open during the flush", open: true},
+		{name: "open during a refused flush", open: true, refuse: true},
+		{name: "no open meanwhile"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := newKernelAttrTest(t)
+			fake := &resizeFiler{refuse: tc.refuse}
+			if tc.open {
+				// What an open does that read the handle's entry before the
+				// flush took the handle's lock, and compares it now.
+				fake.during = func(flushed *filer_pb.Entry) {
+					k.wfs.refreshKernelAttr(k.inode, kernelAttrOf(flushed))
+				}
+			}
+			startFakeFiler(t, k.wfs, fake)
+			k.store(100, 1000, 0)
+			k.getAttr()
+			held := &fuse.OpenOut{}
+			if code := k.wfs.Open(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: k.inode}, Flags: syscall.O_RDWR}, held); code != fuse.OK {
+				t.Fatalf("Open: %v", code)
+			}
+			defer k.wfs.ReleaseHandle(FileHandleId(held.Fh))
+
+			in := &fuse.SetAttrIn{}
+			in.NodeId, in.Valid, in.Size = k.inode, fuse.FATTR_SIZE, 50
+			if code := k.wfs.SetAttr(nil, in, &fuse.AttrOut{}); (code == fuse.OK) == tc.refuse {
+				t.Fatalf("SetAttr: %v with a filer that refuses the entry: %t", code, tc.refuse)
+			}
+			if tc.open {
+				k.wantAttrNotify("open before the SetAttr replied")
+			}
+			if !tc.refuse {
+				// The kernel has the reply now, and its record says so.
+				k.open(syscall.O_RDONLY)
+				k.wantNoNotify("open after the SetAttr replied")
+			}
+		})
+	}
+}
+
+// A notify reaches the kernel some time after the mount decided to send it.
+// Until then the record stays, as unknown, for what happens meanwhile.
+func TestOpenWhileNotifyIsOnItsWay(t *testing.T) {
+	changed := func(t *testing.T) *kernelAttrTest {
+		k := newKernelAttrTest(t)
+		k.store(100, 1000, 0)
+		k.getAttr()
+		k.store(200, 1001, 0)
+		return k
+	}
+	// The kernel answers the second open under the size it still trusts,
+	// unless that open sends a notify of its own.
+	t.Run("another open", func(t *testing.T) {
+		k := changed(t)
+		k.duringNotify = func() { k.open(syscall.O_RDONLY) }
+		k.open(syscall.O_RDONLY)
+		if sent := k.fileNotifies(); len(sent) != 2 || sent[0].off != -1 || sent[1].off != -1 {
+			t.Fatalf("notifies %+v, want one of each open with offset -1", sent)
+		}
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("open after both notifies reached the kernel")
+	})
+	// The reply may reach the kernel after the notify: its record stays.
+	t.Run("attribute reply", func(t *testing.T) {
+		k := changed(t)
+		k.duringNotify = func() { k.getAttr() }
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open of the changed entry")
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("open of the entry replied during the notify")
+		k.store(300, 1002, 0)
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open after the entry changed again")
+	})
+	t.Run("failed notify", func(t *testing.T) {
+		k := changed(t)
+		k.notifyStatus = fuse.EIO
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open of the changed entry")
+		k.notifyStatus = fuse.OK
+		k.open(syscall.O_RDONLY)
+		k.wantAttrNotify("open after a notify that failed")
+		k.open(syscall.O_RDONLY)
+		k.wantNoNotify("open after the notify reached the kernel")
+	})
+}
+
+// A handler sends the notify before its reply, while the kernel waits for the
+// reply: only where the kernel was shown to take no lock that open holds.
+func TestOpenMayNotifyKernelOnLinuxOnly(t *testing.T) {
+	for goos, want := range map[string]bool{"linux": true, "freebsd": false, "darwin": false, "windows": false} {
+		if got := openMayNotifyKernel(goos); got != want {
+			t.Errorf("openMayNotifyKernel(%q) = %t, want %t", goos, got, want)
+		}
+	}
 }
 
 // BenchmarkNoteKernelAttrNewFiles records replies for new regular files at a

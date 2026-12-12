@@ -265,6 +265,9 @@ type WFS struct {
 	// kernelAttrOrder holds the records, each a *kernelAttrRecord, in the order
 	// of their last reply: the first to expire, and to be evicted, is in front.
 	kernelAttrOrder list.List
+	// kernelAttrReplies counts the replies recorded, under openMtimeMu: each
+	// record carries the number of its last one.
+	kernelAttrReplies uint64
 	// kernelAttrsEvictedAt is when a full kernelAttrs last gave up a record the
 	// kernel may still trust.
 	kernelAttrsEvictedAt time.Time

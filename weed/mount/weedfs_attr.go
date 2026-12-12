@@ -115,10 +115,14 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 	}
 	// A failure from here on can come after the reply's attributes were
-	// recorded: the kernel never gets them and keeps the ones it has.
+	// recorded: the kernel never gets them and keeps the ones it has. Those
+	// of a resize stay unknown until all of it succeeded, and count from then.
+	resized := false
 	defer func() {
 		if code != fuse.OK {
 			wfs.distrustKernelAttr(input.NodeId)
+		} else if resized {
+			wfs.noteKernelAttr(input.NodeId, &out.Attr)
 		}
 	}()
 	if fh != nil {
@@ -246,6 +250,12 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	wfs.setAttrByPbEntry(&out.Attr, input.NodeId, entry, !includeSize)
 	wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
 	applyUnlinkedNlink(&out.Attr, path)
+	if includeSize {
+		// The flush or the save of the new size comes after the handle's
+		// locks: an open meanwhile serves it, and the kernel has the old one.
+		wfs.distrustKernelAttr(input.NodeId)
+		resized = true
+	}
 
 	if fh != nil {
 		fh.dirtyMetadata = true
