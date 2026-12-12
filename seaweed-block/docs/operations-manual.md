@@ -765,11 +765,22 @@ A deleted name is never created again. To delete the restored volume `v2`:
 
 4. **Remove the volume from the cluster spec** (edit it as root, as in section 2), restart blockmaster, and remove the
    settings file on the host that runs the volume now. On a host the volume moved away from (appendix B step 3), the
-   file is already gone. If it was the last volume, leave the `volumes:` key with no entries (`volumes: []`):
+   file is already gone. If it was the last volume, leave the `volumes:` key with no entries (`volumes: []`).
+
+   First, on that host, remove the volume's local data. The delete removes the volume from SeaweedFS only: its
+   holder's directory `<durable root>/v2-<id8>` stays on the host, about the volume's size. Remove exactly the
+   directory the delete's answer names (`"volume":"v2-<id8>"`), and only while the unit is not running:
 
    ```sh
+   root=$(sudo sed -n 's/^SWB_DURABLE_ROOT=//p' /etc/sw-block/volumes/v2.env)
+   state=$(systemctl is-active sw-blockvolume@v2)
+   case "$state" in inactive|failed) test -n "$root" && sudo rm -rf --one-file-system -- "$root/v2-<id8>" ;; *) echo "unit is $state: not removed" ;; esac
    sudo rm /etc/sw-block/volumes/v2.env
    ```
+
+   Never remove a directory the answer did not name: another volume's directory beside it is live data. Until the
+   blockmaster restart in this step, `ops workspace show` still answers `volume is being deleted` for `v2`; that
+   does not stop this removal.
 
 5. **(v1.1.0 only) Remove the leftover list pages** (section 12). From v1.1.1 the delete removes them itself. On
    v1.1.0 this step is needed only if a snapshot of the volume was deleted; otherwise there is nothing to remove,
@@ -1260,6 +1271,13 @@ the answer says. Do not start a restore with a new request id. To free a target:
 - or, for a target you keep, release it once it no longer names any of the source's chunks (every block it reads
   from the source has been copied into its own chunks). Until then the release answers `target_live` and changes
   nothing.
+
+The refused restore has already created its target in blockmaster (`created, store not ready`), but the target is
+not yet a restore target of the snapshot: it does not count toward the limit (`ops chunk snapshots` still lists the
+other 4), and `ops workspace show` for it answers `workspace: created, store not ready`. Run the same restore with
+the same `--request-id` once a target is free; it then answers with the target's directory as usual. If you no longer
+want that restore, `volume-delete` cannot remove the target (it answers `volume_not_found`: its storage was never
+created); leave it, as for a restore target you never restored into (section 6).
 
 ### After a blockmaster restart: holders keep serving if it answers in time
 
