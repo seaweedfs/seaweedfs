@@ -184,6 +184,8 @@ const (
 	// An AccessControlPolicy body that does not validate against the S3
 	// schema, such as a grant whose Permission is missing or unknown.
 	ErrMalformedACL
+	// An in-place update of an object met another write of it on every attempt.
+	ErrOperationAborted
 )
 
 // Error message constants for checksum validation
@@ -627,6 +629,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrConditionalRequestConflict: {
 		Code:           "ConditionalRequestConflict",
 		Description:    "A conflicting conditional operation is currently in progress against this resource. Please try again.",
+		HTTPStatusCode: http.StatusConflict,
+	},
+	ErrOperationAborted: {
+		Code:           "OperationAborted",
+		Description:    "A conflicting conditional operation is currently in progress against this resource. Try again.",
 		HTTPStatusCode: http.StatusConflict,
 	},
 	ErrNotModified: {
