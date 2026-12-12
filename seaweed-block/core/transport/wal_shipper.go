@@ -537,11 +537,12 @@ func (s *WalShipper) driveCaseADebtFillLocked(upTo uint64) error {
 	// ErrWALRecycled past retention. Callback runs UNDER our
 	// already-held shipMu — does NOT re-acquire (deadlock).
 	var hardErr error
+	var last uint64
 	scanErr := s.substrate.ScanLBAs(s.cursor, func(e storage.RecoveryEntry) error {
 		if s.mode == ModeIdle {
 			return errStopScan
 		}
-		if e.LSN <= s.cursor {
+		if s.sentLocked(e.LSN, last) {
 			return nil // already-emitted boundary
 		}
 		if e.LSN > upTo {
@@ -551,7 +552,7 @@ func (s *WalShipper) driveCaseADebtFillLocked(upTo uint64) error {
 			hardErr = fmt.Errorf("walshipper: drive CASE A emit lsn=%d: %w", e.LSN, err)
 			return err
 		}
-		s.cursor = e.LSN
+		s.cursor, last = e.LSN, e.LSN
 		s.updateLagLocked()
 		return nil
 	})
@@ -581,6 +582,14 @@ func (s *WalShipper) driveCaseADebtFillLocked(upTo uint64) error {
 		}
 	}
 	return nil
+}
+
+// sentLocked reports whether a scanned entry at lsn was already sent; last is
+// the LSN the scan itself last emitted. A state-convergence store gives every
+// entry of a scan the store's head LSN, so an entry at the cursor is still
+// unsent while the scan is delivering that LSN. Caller holds shipMu.
+func (s *WalShipper) sentLocked(lsn, last uint64) bool {
+	return lsn < s.cursor || (lsn == s.cursor && lsn != last)
 }
 
 // drainOpportunity is the timer/nudge entry into drive(). Wraps
@@ -713,9 +722,10 @@ func (s *WalShipper) SealSession() error {
 // emitted. Caller holds shipMu.
 func (s *WalShipper) sealResumeLocked(upTo uint64) error {
 	var hardErr error
+	var last uint64
 	resumed := false
 	scanErr := s.substrate.ScanLBAs(s.cursor+1, func(e storage.RecoveryEntry) error {
-		if e.LSN <= s.cursor {
+		if s.sentLocked(e.LSN, last) {
 			return nil
 		}
 		if e.LSN > upTo {
@@ -729,7 +739,7 @@ func (s *WalShipper) sealResumeLocked(upTo uint64) error {
 			hardErr = fmt.Errorf("walshipper: seal resume emit lsn=%d: %w", e.LSN, err)
 			return err
 		}
-		s.cursor = e.LSN
+		s.cursor, last = e.LSN, e.LSN
 		s.updateLagLocked()
 		return nil
 	})
