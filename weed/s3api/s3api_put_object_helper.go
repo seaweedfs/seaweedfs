@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"net/http"
@@ -70,6 +71,10 @@ func isAwsChunkedUpload(r *http.Request) bool {
 // X-Amz-Decoded-Content-Length declared.
 var errDecodedLengthExceeded = errors.New("aws-chunked body is longer than its X-Amz-Decoded-Content-Length")
 
+// errDecodedLengthShort: an aws-chunked body ended before the length its
+// X-Amz-Decoded-Content-Length declared, as a short Content-Length body does.
+var errDecodedLengthShort = fmt.Errorf("aws-chunked body is shorter than its X-Amz-Decoded-Content-Length: %w", io.ErrUnexpectedEOF)
+
 // decodedContentLength is the X-Amz-Decoded-Content-Length an aws-chunked
 // request declares, when it carries a valid one.
 func decodedContentLength(r *http.Request) (int64, bool) {
@@ -84,10 +89,11 @@ func decodedContentLength(r *http.Request) (int64, bool) {
 	return decoded, true
 }
 
-// decodedLengthLimiter stops an aws-chunked body at its declared decoded
+// decodedLengthLimiter holds an aws-chunked body to its declared decoded
 // length. The upload budget charges a request of unknown Content-Length by that
 // header, so a body that ran past it would hold bytes nobody reserved; it fails
-// instead.
+// instead. A body that ends short fails too, since the object's size is taken
+// from that header before the body is read.
 type decodedLengthLimiter struct {
 	reader    io.ReadCloser
 	remaining int64
@@ -108,6 +114,9 @@ func (l *decodedLengthLimiter) Read(p []byte) (int, error) {
 	}
 	n, err := l.reader.Read(p)
 	l.remaining -= int64(n)
+	if err == io.EOF && l.remaining > 0 {
+		err = errDecodedLengthShort
+	}
 	return n, err
 }
 

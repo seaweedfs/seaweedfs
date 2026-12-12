@@ -187,6 +187,24 @@ func TestPutObjectLifecycleTTLUsesDecodedSize(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("aws-chunked shorter than declared", func(t *testing.T) {
+		s3a, store, _ := newHeaderTestServer(t, "")
+		s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", LifecycleTTL: mustResolver(t, rule)})
+		req := unsignedChunkedRequest(string(bytes.Repeat([]byte("x"), 1024)), "1025")
+		req.URL.Path = "/b/o"
+		req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "o"})
+		w := httptest.NewRecorder()
+		s3a.PutObjectHandler(w, req)
+		if w.Code != http.StatusBadRequest || !bytes.Contains(w.Body.Bytes(), []byte("IncompleteBody")) {
+			t.Fatalf("PUT: %d %s, want 400 IncompleteBody", w.Code, w.Body.String())
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		if entry := store.entries["/buckets/b/o"]; entry != nil {
+			t.Fatalf("a short body was stored: %v", entry)
+		}
+	})
 }
 
 func TestResolve_NilReceiverReturnsZero(t *testing.T) {

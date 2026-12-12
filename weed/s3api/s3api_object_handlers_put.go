@@ -2048,7 +2048,7 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		return s3err.ErrInvalidDigest
 	case strings.Contains(err.Error(), s3err.ErrMsgChunkSignatureMismatch):
 		return s3err.ErrSignatureDoesNotMatch
-	case errors.Is(err, operation.ErrTruncatedBody):
+	case errors.Is(err, operation.ErrTruncatedBody), errors.Is(err, errDecodedLengthShort):
 		return s3err.ErrIncompleteBody
 	case errors.Is(err, errDecodedLengthExceeded), errors.Is(err, errTrailerTooLong):
 		return s3err.ErrInvalidRequest
