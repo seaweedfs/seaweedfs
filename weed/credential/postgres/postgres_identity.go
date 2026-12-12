@@ -288,17 +288,13 @@ func (store *PostgresStore) SaveConfiguration(ctx context.Context, config *iam_p
 		if err != nil {
 			return fmt.Errorf("failed to marshal service account %s: %w", sa.Id, err)
 		}
-		accessKey := ""
-		if sa.Credential != nil {
-			accessKey = sa.Credential.AccessKey
-		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO service_accounts (id, access_key, content) VALUES ($1, $2, $3)
 			 ON CONFLICT (id) DO UPDATE SET
 				access_key = EXCLUDED.access_key,
 				content = EXCLUDED.content,
 				updated_at = CURRENT_TIMESTAMP`,
-			sa.Id, accessKey, jsonbParam(data)); err != nil {
+			sa.Id, serviceAccountAccessKey(sa), jsonbParam(data)); err != nil {
 			return fmt.Errorf("failed to upsert service account %s: %w", sa.Id, err)
 		}
 	}
