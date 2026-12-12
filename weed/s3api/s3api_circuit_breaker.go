@@ -293,20 +293,7 @@ func (cb *CircuitBreaker) limitBucket(bucket, action string, requestBytes int64)
 }
 
 func (cb *CircuitBreaker) limitBytes(bucket string, action string, requestBytes int64) (rollback []func(), errCode s3err.ErrorCode) {
-	//bucket simultaneous request count
-	bucketCountRollBack, errCode := cb.loadCounterAndCompare(s3_constants.Concat(bucket, action, s3_constants.LimitTypeCount), 1, s3err.ErrTooManyRequest)
-	if bucketCountRollBack != nil {
-		rollback = append(rollback, bucketCountRollBack)
-	}
-	if errCode != s3err.ErrNone {
-		return
-	}
-
-	//bucket simultaneous request content bytes
-	bucketContentLengthRollBack, errCode := cb.loadCounterAndCompare(s3_constants.Concat(bucket, action, s3_constants.LimitTypeBytes), requestBytes, s3err.ErrRequestBytesExceed)
-	if bucketContentLengthRollBack != nil {
-		rollback = append(rollback, bucketContentLengthRollBack)
-	}
+	rollback, errCode = cb.limitBucketOnly(bucket, action, requestBytes)
 	if errCode != s3err.ErrNone {
 		return
 	}
@@ -327,6 +314,26 @@ func (cb *CircuitBreaker) limitBytes(bucket string, action string, requestBytes 
 	}
 	if errCode != s3err.ErrNone {
 		return
+	}
+	return
+}
+
+// limitBucketOnly charges bucket's own count and bytes limits, not the
+// global ones.
+func (cb *CircuitBreaker) limitBucketOnly(bucket string, action string, requestBytes int64) (rollback []func(), errCode s3err.ErrorCode) {
+	//bucket simultaneous request count
+	bucketCountRollBack, errCode := cb.loadCounterAndCompare(s3_constants.Concat(bucket, action, s3_constants.LimitTypeCount), 1, s3err.ErrTooManyRequest)
+	if bucketCountRollBack != nil {
+		rollback = append(rollback, bucketCountRollBack)
+	}
+	if errCode != s3err.ErrNone {
+		return
+	}
+
+	//bucket simultaneous request content bytes
+	bucketContentLengthRollBack, errCode := cb.loadCounterAndCompare(s3_constants.Concat(bucket, action, s3_constants.LimitTypeBytes), requestBytes, s3err.ErrRequestBytesExceed)
+	if bucketContentLengthRollBack != nil {
+		rollback = append(rollback, bucketContentLengthRollBack)
 	}
 	return
 }
@@ -372,4 +379,30 @@ func (s3a *S3ApiServer) Limit(handler http.HandlerFunc, action string) http.Hand
 	}
 	limited, _ := s3a.cb.Limit(handler, action)
 	return limited
+}
+
+// LimitBucketOnly charges only bucket's own limits for r, for a route that ran
+// Limit without a bucket (which charged the global limits and the upload
+// slot) and learns the bucket only once the caller is authorized on it. Like
+// Limit it checks nothing unless the breaker is enabled. The caller runs
+// release once the request ends.
+func (s3a *S3ApiServer) LimitBucketOnly(r *http.Request, bucket, action string) (release func(), errCode s3err.ErrorCode) {
+	release = func() {}
+	cb := s3a.cb
+	if cb == nil {
+		return release, s3err.ErrNone
+	}
+	cb.RLock()
+	enabled := cb.Enabled
+	cb.RUnlock()
+	if !enabled {
+		return release, s3err.ErrNone
+	}
+	requestBytes := util.CountedUploadSize(declaredUploadSize(r), int64(s3a.uploadChunkSize()))
+	rollback, errCode := cb.limitBucketOnly(bucket, action, requestBytes)
+	return func() {
+		for _, rf := range rollback {
+			rf()
+		}
+	}, errCode
 }
