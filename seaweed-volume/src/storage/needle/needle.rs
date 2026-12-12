@@ -632,6 +632,42 @@ pub fn check_needle_data_size(n: &Needle) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses a record whose size, with the header, checksum and timestamp around
+/// it, overflows the i32 the size is stored in (Go checkRecordSize).
+pub fn check_needle_record_size(n: &Needle, version: Version) -> Result<(), String> {
+    let mut size: i64 = 0;
+    if !n.data.is_empty() {
+        size = 4 + n.data.len() as i64 + 1;
+        if n.has_name() {
+            size += 1 + n.name.len().min(255) as i64;
+        }
+        if n.has_mime() {
+            size += 1 + (n.mime.len() as u8) as i64;
+        }
+        if n.has_last_modified_date() {
+            size += LAST_MODIFIED_BYTES_LENGTH as i64;
+        }
+        if n.has_ttl() {
+            size += TTL_BYTES_LENGTH as i64;
+        }
+        if n.has_pairs() {
+            size += 2 + n.pairs_size as i64;
+        }
+    }
+    let mut fixed = (NEEDLE_HEADER_SIZE + NEEDLE_CHECKSUM_SIZE) as i64;
+    if version == VERSION_3 {
+        fixed += TIMESTAMP_SIZE as i64;
+    }
+    if n.data.len() > i32::MAX as usize || fixed + size > i32::MAX as i64 {
+        return Err(format!(
+            "needle {} has {} data bytes, too many for a record",
+            n.id,
+            n.data.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a wire-supplied needle body size before any `as usize` cast.
 /// Rejects negative/deleted sizes and bodies larger than the gRPC max message.
 /// Size(0) is allowed: empty/anomalous entries and tombstones read as size 0
@@ -1007,13 +1043,23 @@ mod tests {
             MAX_NEEDLE_DATA_SIZE + largest_fields
                 <= i32::MAX as usize - NEEDLE_HEADER_SIZE - NEEDLE_CHECKSUM_SIZE - TIMESTAMP_SIZE
         );
+
+        // One allocation, only ever truncated: growing it would double it.
+        let fields = 4 + 1;
+        let largest_record =
+            i32::MAX as usize - NEEDLE_HEADER_SIZE - NEEDLE_CHECKSUM_SIZE - TIMESTAMP_SIZE - fields;
         let mut n = Needle {
-            data: vec![0u8; MAX_NEEDLE_DATA_SIZE],
+            data: vec![0u8; largest_record + 1],
             ..Needle::default()
         };
-        assert!(check_needle_data_size(&n).is_ok());
-        n.data.push(0);
+        assert!(check_needle_record_size(&n, VERSION_3).is_err());
+        assert!(check_needle_record_size(&n, VERSION_2).is_ok());
+        n.data.truncate(largest_record);
+        assert!(check_needle_record_size(&n, VERSION_3).is_ok());
+        n.data.truncate(MAX_NEEDLE_DATA_SIZE + 1);
         assert!(check_needle_data_size(&n).is_err());
+        n.data.truncate(MAX_NEEDLE_DATA_SIZE);
+        assert!(check_needle_data_size(&n).is_ok());
     }
 
     #[test]
