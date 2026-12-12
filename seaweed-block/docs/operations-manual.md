@@ -1209,9 +1209,10 @@ whichever comes first. Until then the space of deleted snapshots is not reclaime
 `durable: maintenance volume=<volume>: waiting for first cut attempt (startup interval remaining <duration>)`. A
 second snapshot delete on the same volume answers `layout_busy` until that pass (section 10).
 
-**What you do:** run a cut on the volume, for example
+**What you do:** while the holder logs that line, run a cut on the volume, for example
 `sw-block ops chunk cut --volume v1 --status-addr 127.0.0.1:9203`. A cut that publishes, finds nothing to publish,
-fails or aborts ends the wait, and the pending cleaning pass runs. A cut that is refused (for example while the
+fails or aborts ends the wait, and the pending cleaning pass runs. A snapshot deleted before the restart starts no
+pass, so a cut does not reclaim its space; the next scheduled pass does. A cut that is refused (for example while the
 volume reconciles) does not end it; the pass then runs when the interval ends. Or wait for the interval.
 
 ### After deleting a restored volume: its source snapshot keeps the dependent
@@ -1221,15 +1222,23 @@ source's chunks. A volume restored from an empty snapshot, or one whose every bl
 its delete does not release it.
 
 **What you see:** the volume delete answers `"state":"deleted"`, but `ops chunk snapshot-delete` of the source
-snapshot keeps answering `snapshot_has_dependents` (exit 1).
+snapshot keeps answering `snapshot_has_dependents` (exit 1). Right after the delete, `ops chunk snapshots --volume
+v1` still lists the deleted volume as `v2-<id8>` under the source snapshot's `dependents`.
 
-**What you do:** release the deleted volume from its source:
+**What you do:** check this right after the volume delete, and release the deleted volume from its source before
+you remove it from the cluster spec (section 6, step 4). After that step blockmaster retires the volume and no longer
+knows its name, and the release answers `volume_not_found`:
 
 ```sh
 sw-block ops chunk release --master 127.0.0.1:9180 --source v1 --target v2 --chunk-filer 127.0.0.1:18888
 ```
 
 It answers `"state":"released"`. Then run the snapshot delete again with the same request id.
+
+Once the volume is out of the cluster spec, no `sw-block` command can release it: `release` and `volume-delete` both
+look the name up at blockmaster. Adding the name back to the spec does not help: blockmaster gives the new volume a
+new layout id, and `release` then acts on the new volume, not on the old dependent. The source snapshot stays
+undeletable and keeps its chunks.
 
 This step is needed until the volume delete also releases the source named in the volume's master record; once it
 does, the step is needed only with a blockmaster older than that change.
@@ -1634,5 +1643,5 @@ the master and filer remain on A. Keep the same volume size, replica id and chun
    directory` (exit 2). Check that no holder runs on A (section 13 step 2's check must print `nothing runs`). Then run
    section 13 step 2, and step 3 with the SeaweedFS block.
 
-Section 12's removal also removes the per-instance TLS override (`/etc/systemd/system/sw-blockvolume@*.service.d`).
+Section 13's removal also removes the per-instance TLS override (`/etc/systemd/system/sw-blockvolume@*.service.d`).
 Remove `/etc/sw-block/tls` with `/etc/sw-block`, and keep the CA key where it is.
