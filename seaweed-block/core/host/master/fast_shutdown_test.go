@@ -28,14 +28,20 @@ func (s fakeServerStream) Context() context.Context { return s.ctx }
 // client's, and keeps the client's values (the caller's identity).
 func TestStreamContextEndsWithTheHost(t *testing.T) {
 	run := func(host, client context.Context) <-chan any {
-		got := make(chan any, 1)
+		got, running := make(chan any, 1), make(chan struct{})
 		go func() {
 			_ = endWithHost(host)(nil, fakeServerStream{ctx: client}, &grpc.StreamServerInfo{}, func(_ any, ss grpc.ServerStream) error {
+				close(running)
 				<-ss.Context().Done()
 				got <- ss.Context().Value(keyT{})
 				return nil
 			})
 		}()
+		select {
+		case <-running:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the handler never ran")
+		}
 		return got
 	}
 	wait := func(what string, got <-chan any) {
@@ -76,7 +82,15 @@ func TestCloseEndsHolderStreamsAndLetsUnaryCallsFinish(t *testing.T) {
 		}
 		return handler(ctx, req)
 	})
-	r := startIsolationRig(t, false, t.TempDir(), t.TempDir(), &masterStore, holdHeartbeat)
+	admitted := make(chan struct{}, 8)
+	countStreams := grpc.ChainStreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		select {
+		case admitted <- struct{}{}:
+		default:
+		}
+		return handler(srv, ss)
+	})
+	r := startIsolationRig(t, false, t.TempDir(), t.TempDir(), &masterStore, holdHeartbeat, countStreams)
 	r.createVolume(t, "w1")
 	if _, err := r.m.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "w1", DesiredRF: 1,
 		Candidates: []lifecycle.PlacementCandidate{{VolumeID: "w1", ServerID: "node-a", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
@@ -128,6 +142,14 @@ func TestCloseEndsHolderStreamsAndLetsUnaryCallsFinish(t *testing.T) {
 				}
 			}
 		}()
+	}
+
+	for range streams {
+		select {
+		case <-admitted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the master never admitted a holder stream")
+		}
 	}
 
 	hold.Store(true)
