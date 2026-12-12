@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
@@ -78,6 +79,32 @@ func chunkVolumeDelete(args []string, stdout, realStderr io.Writer) int {
 type masterAuthority struct {
 	lc  control.LifecycleServiceClient
 	req *control.MarkVolumeDeletingRequest
+}
+
+// RecordedSource names the restore source of the volume's master record,
+// resolved to its layout id at the master. A plain volume, one the master
+// does not know, and a source it no longer knows name none; so does a
+// master without the lookup, leaving the delete to the references it finds.
+func (m *masterAuthority) RecordedSource(ctx context.Context) (chunkstore.VolumeRef, bool, error) {
+	rec, err := m.lc.GetVolume(ctx, &control.GetLifecycleVolumeRequest{VolumeId: m.req.GetVolumeId()})
+	if c := status.Code(err); c == codes.NotFound || c == codes.Unimplemented {
+		return chunkstore.VolumeRef{}, false, nil
+	}
+	if err != nil {
+		return chunkstore.VolumeRef{}, false, fmt.Errorf("read volume %q at the master: %w", m.req.GetVolumeId(), err)
+	}
+	name := rec.GetSourceVolume()
+	if name == "" {
+		return chunkstore.VolumeRef{}, false, nil
+	}
+	id, err := lifecycleclient.ResolveVolume(ctx, m.lc, name)
+	if status.Code(err) == codes.NotFound {
+		return chunkstore.VolumeRef{}, false, nil
+	}
+	if err != nil {
+		return chunkstore.VolumeRef{}, false, fmt.Errorf("resolve the restore source %q at the master: %w", name, err)
+	}
+	return chunkstore.VolumeRef{Name: name, ID: id}, true, nil
 }
 
 func (m *masterAuthority) Reserve(ctx context.Context) error {
