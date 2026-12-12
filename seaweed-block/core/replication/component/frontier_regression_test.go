@@ -2,8 +2,10 @@ package component_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/replication/component"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 // PARTIAL PIN — round-41 architect note:
@@ -46,8 +48,10 @@ func TestComponent_CatchupFromBelowReplicaLSN_NoFrontierRegression(t *testing.T)
 			lsn := c.PrimaryWrite(uint32(i), data)
 			primeReplicaLive(t, c, uint32(i), data, lsn)
 		}
-		// Sync replica to advance its R.
+		// Sync replica to advance its R, and let its flusher checkpoint
+		// the primed LSNs so their LBAs leave the WAL dirty map.
 		c.Replica(0).Store.Sync()
+		waitReplicaCheckpoint(t, c, 5)
 
 		_, _, replicaH_before := c.Replica(0).Store.Boundaries()
 		if replicaH_before == 0 {
@@ -117,4 +121,19 @@ func TestComponent_RepeatedReshipping_FrontierStable(t *testing.T) {
 				h1, h2, h3)
 		}
 	})
+}
+
+func waitReplicaCheckpoint(t *testing.T, c *component.Cluster, lsn uint64) {
+	t.Helper()
+	s, ok := c.Replica(0).Store.(*storage.WALStore)
+	if !ok {
+		return
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for s.CheckpointLSN() < lsn {
+		if time.Now().After(deadline) {
+			t.Fatalf("replica checkpoint stuck at %d, want >= %d", s.CheckpointLSN(), lsn)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
