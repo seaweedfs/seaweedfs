@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -190,5 +191,68 @@ func TestWalShipperSealResumeNeverSkipsTheNextLSN(t *testing.T) {
 	}
 	if got := len(emit.Snapshot()); got != sent {
 		t.Fatalf("the refused seal sent %d records", got-sent)
+	}
+}
+
+// inclusiveAboveStore refuses a scan that starts at or below baseAt (as the
+// v3 store does at an installed BASE) and scans inclusively above it.
+type inclusiveAboveStore struct {
+	*memorywal.Store
+	baseAt uint64
+}
+
+func (r *inclusiveAboveStore) ScanLBAs(fromLSN uint64, fn func(storage.RecoveryEntry) error) error {
+	if fromLSN <= r.baseAt {
+		return storage.ErrWALRecycled
+	}
+	return r.Store.ScanLBAs(fromLSN-1, fn)
+}
+
+// A write that lands in the store after the seal read the head is not in the
+// sealed cut. Both seal passes ship up to that head and no further, so a
+// failure to ship the later write does not refuse a fully sent cut.
+func TestWalShipperSealStopsAtTheSampledHead(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		store func(*memorywal.Store) storage.LogicalStorage
+	}{
+		{"drain", func(m *memorywal.Store) storage.LogicalStorage { return m }},
+		{"resume", func(m *memorywal.Store) storage.LogicalStorage { return &inclusiveAboveStore{Store: m} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := memorywal.NewStore(8, 64)
+			head := &fixedHeadSource{}
+			emit := newRecordingEmit()
+			cfg := DefaultWalShipperConfig()
+			cfg.IdleSleep = time.Hour
+			s := NewWalShipperWithOptions("r1", head, tc.store(inner), emit.Func(), cfg)
+			defer s.Stop()
+			if err := s.StartSession(0); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DrainBacklog(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			cut, err := inner.Write(0, bytes.Repeat([]byte{1}, 64))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := inner.Write(1, bytes.Repeat([]byte{2}, 64)); err != nil {
+				t.Fatal(err)
+			}
+			head.Set(cut)
+			emit.mu.Lock()
+			emit.failAt, emit.failWith = 2, errors.New("emit failed")
+			emit.mu.Unlock()
+			if err := s.SealSession(); err != nil {
+				t.Fatalf("seal refused the fully sent cut %d: %v", cut, err)
+			}
+			if got := s.Cursor(); got != cut {
+				t.Fatalf("seal cursor=%d, want the sampled head %d", got, cut)
+			}
+			if sent := emit.Snapshot(); len(sent) != 1 || sent[0].LSN != cut {
+				t.Fatalf("seal sent %d records, want only LSN %d", len(sent), cut)
+			}
+		})
 	}
 }
