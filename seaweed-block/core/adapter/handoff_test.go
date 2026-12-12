@@ -2,12 +2,14 @@ package adapter_test
 
 import (
 	"bytes"
+	"context"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
 	"github.com/seaweedfs/seaweed-block/core/engine"
+	"github.com/seaweedfs/seaweed-block/core/recovery"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/transport"
 )
@@ -22,7 +24,7 @@ import (
 // the lower institutions (lineage gate, session lifecycle, data
 // sync) compose into a working handoff mechanism.
 
-func setupReplica(t *testing.T) (*storage.BlockStore, *transport.ReplicaListener) {
+func setupReplica(t *testing.T) (*storage.BlockStore, *transport.ReplicaListener, string) {
 	t.Helper()
 	replica := storage.NewBlockStore(64, 4096)
 	ln, err := transport.NewReplicaListener("127.0.0.1:0", replica)
@@ -31,7 +33,27 @@ func setupReplica(t *testing.T) (*storage.BlockStore, *transport.ReplicaListener
 	}
 	ln.Serve()
 	t.Cleanup(func() { ln.Stop() })
-	return replica, ln
+	// The replica's dual-lane port: a legacy executor refuses rebuilds,
+	// and every handoff here starts with one (the replica is empty).
+	dl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		recovery.NewReplicaBridge(replica).AcceptDualLaneLoop(ctx, dl)
+	}()
+	t.Cleanup(func() { cancel(); _ = dl.Close(); <-done })
+	return replica, ln, dl.Addr().String()
+}
+
+// newExecutor is a dual-lane executor from primary to the replica at addr
+// (its dual-lane port at dualLaneAddr).
+func newExecutor(primary storage.LogicalStorage, addr, dualLaneAddr string) *transport.BlockExecutor {
+	return transport.NewBlockExecutorWithDualLane(primary, addr, dualLaneAddr,
+		recovery.NewPeerShipCoordinator(), recovery.ReplicaID("r1"))
 }
 
 func writeBlocks(store *storage.BlockStore, lbas []uint32, tag byte) {
@@ -111,13 +133,13 @@ func waitRecoveredHealthy(t *testing.T, a *adapter.VolumeReplicaAdapter, replica
 // This does NOT test stale-traffic interleaving (that's the next
 // test); it proves the happy path of the handoff mechanism.
 func TestHandoff_OldPrimaryToNewPrimary_Converges(t *testing.T) {
-	replica, ln := setupReplica(t)
+	replica, ln, dlAddr := setupReplica(t)
 
 	// --- Primary A (epoch=1) ---
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1, 2}, 0xAA)
 
-	execA := transport.NewBlockExecutor(primaryA, ln.Addr())
+	execA := newExecutor(primaryA, ln.Addr(), dlAddr)
 	adapterA := adapter.NewVolumeReplicaAdapter(execA)
 
 	adapterA.OnAssignment(adapter.AssignmentInfo{
@@ -139,7 +161,7 @@ func TestHandoff_OldPrimaryToNewPrimary_Converges(t *testing.T) {
 	primaryB := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryB, []uint32{0, 1, 2, 3}, 0xBB)
 
-	execB := transport.NewBlockExecutor(primaryB, ln.Addr())
+	execB := newExecutor(primaryB, ln.Addr(), dlAddr)
 	adapterB := adapter.NewVolumeReplicaAdapter(execB)
 
 	adapterB.OnAssignment(adapter.AssignmentInfo{
@@ -164,13 +186,13 @@ func TestHandoff_OldPrimaryToNewPrimary_Converges(t *testing.T) {
 // rejected at the data plane. No stale data can leak into the
 // replica's state after the epoch bump.
 func TestHandoff_StaleOldPrimaryTraffic_Rejected(t *testing.T) {
-	replica, ln := setupReplica(t)
+	replica, ln, dlAddr := setupReplica(t)
 
 	// Primary A writes and replicates at epoch=1.
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1}, 0xAA)
 
-	execA := transport.NewBlockExecutor(primaryA, ln.Addr())
+	execA := newExecutor(primaryA, ln.Addr(), dlAddr)
 	adapterA := adapter.NewVolumeReplicaAdapter(execA)
 	adapterA.OnAssignment(adapter.AssignmentInfo{
 		VolumeID: "vol1", ReplicaID: "r1",
@@ -187,7 +209,7 @@ func TestHandoff_StaleOldPrimaryTraffic_Rejected(t *testing.T) {
 	primaryB := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryB, []uint32{0, 1, 2, 3}, 0xBB)
 
-	execB := transport.NewBlockExecutor(primaryB, ln.Addr())
+	execB := newExecutor(primaryB, ln.Addr(), dlAddr)
 	adapterB := adapter.NewVolumeReplicaAdapter(execB)
 	adapterB.OnAssignment(adapter.AssignmentInfo{
 		VolumeID: "vol1", ReplicaID: "r1",
@@ -236,12 +258,12 @@ func TestHandoff_StaleOldPrimaryTraffic_Rejected(t *testing.T) {
 // "rejoin convergence" claim — everything the new primary has is
 // on the replica, and nothing stale from the old primary leaked.
 func TestHandoff_RejoinAfterNewPrimary_DataConsistent(t *testing.T) {
-	replica, ln := setupReplica(t)
+	replica, ln, dlAddr := setupReplica(t)
 
 	// A writes a subset.
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1, 2, 3, 4}, 0xAA)
-	execA := transport.NewBlockExecutor(primaryA, ln.Addr())
+	execA := newExecutor(primaryA, ln.Addr(), dlAddr)
 	adapterA := adapter.NewVolumeReplicaAdapter(execA)
 	adapterA.OnAssignment(adapter.AssignmentInfo{
 		VolumeID: "vol1", ReplicaID: "r1",
@@ -253,7 +275,7 @@ func TestHandoff_RejoinAfterNewPrimary_DataConsistent(t *testing.T) {
 	// B writes a different, larger set.
 	primaryB := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryB, []uint32{0, 1, 2, 3, 4, 5, 6, 7}, 0xBB)
-	execB := transport.NewBlockExecutor(primaryB, ln.Addr())
+	execB := newExecutor(primaryB, ln.Addr(), dlAddr)
 	adapterB := adapter.NewVolumeReplicaAdapter(execB)
 	adapterB.OnAssignment(adapter.AssignmentInfo{
 		VolumeID: "vol1", ReplicaID: "r1",
@@ -290,14 +312,14 @@ func TestHandoff_RejoinAfterNewPrimary_DataConsistent(t *testing.T) {
 // session, and the late callbacks arrive AFTER the removal. Both
 // must be rejected by the engine's session-ID mismatch guard.
 func TestHandoff_OldPrimaryDemoted_NoResurrection(t *testing.T) {
-	_, ln := setupReplica(t)
+	_, ln, dlAddr := setupReplica(t)
 
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1, 2, 3}, 0xAA)
 
 	// Use a mock-like executor that does NOT auto-start or auto-close,
 	// so we can control the callback timing manually.
-	execA := transport.NewBlockExecutor(primaryA, ln.Addr())
+	execA := newExecutor(primaryA, ln.Addr(), dlAddr)
 	execA.SetStepDelay(200 * time.Millisecond) // slow the rebuild so removal lands mid-session
 	adapterA := adapter.NewVolumeReplicaAdapter(execA)
 

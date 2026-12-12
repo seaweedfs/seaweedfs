@@ -90,3 +90,14 @@ func TestLegacyRebuildIsRefused(t *testing.T) {
 		t.Fatalf("RebuildRefusal() = %q, want %q", got, LegacyRebuildRefusedReason)
 	}
 }
+
+// startLegacyRebuild drives the refused legacy rebuild directly, as
+// StartRebuild did before the refusal (the pin is a local sync), so the
+// replica's install of a legacy BASE stream stays under test.
+func startLegacyRebuild(e *BlockExecutor, replicaID string, sessionID, epoch, endpointVersion, frontierHint uint64) error {
+	pin, err := e.primaryStore.Sync()
+	if err != nil {
+		return err
+	}
+	return e.startLegacyRebuildPinned(replicaID, sessionID, epoch, endpointVersion, pin, frontierHint)
+}

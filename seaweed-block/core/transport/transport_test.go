@@ -143,7 +143,7 @@ func TestTransport_Rebuild_StreamsAndAdvancesFrontier(t *testing.T) {
 	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closeCh <- r })
 
 	_, _, pH := primary.Boundaries()
-	if err := exec.StartRebuild("r1", 1, 1, 1, pH); err != nil {
+	if err := startLegacyRebuild(exec, "r1", 1, 1, 1, pH); err != nil {
 		t.Fatal(err)
 	}
 
@@ -185,7 +185,7 @@ func TestTransport_Rebuild_RecordsTerminalSessionStatus(t *testing.T) {
 
 	exec := NewBlockExecutor(primary, listener.Addr())
 	_, _, pH := primary.Boundaries()
-	if err := exec.StartRebuild("r1", 44, 1, 1, pH); err != nil {
+	if err := startLegacyRebuild(exec, "r1", 44, 1, 1, pH); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.After(5 * time.Second)
@@ -260,7 +260,7 @@ func TestTransport_Rebuild_DoesNotCorruptLBA0(t *testing.T) {
 	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closeCh <- r })
 
 	_, _, pH := primary.Boundaries()
-	exec.StartRebuild("r1", 1, 1, 1, pH)
+	startLegacyRebuild(exec, "r1", 1, 1, 1, pH)
 
 	select {
 	case r := <-closeCh:
@@ -288,7 +288,7 @@ func TestTransport_Rebuild_InvalidatedSessionStopsWithoutCallback(t *testing.T) 
 	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closeCh <- r })
 
 	_, _, pH := primary.Boundaries()
-	if err := exec.StartRebuild("r1", 7, 1, 1, pH); err != nil {
+	if err := startLegacyRebuild(exec, "r1", 7, 1, 1, pH); err != nil {
 		t.Fatal(err)
 	}
 
@@ -435,7 +435,7 @@ func TestTransport_Rebuild_InvalidateInterruptsBlockedAckRead(t *testing.T) {
 	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closeCh <- r })
 
 	_, _, pH := primary.Boundaries()
-	if err := exec.StartRebuild("r1", 9, 1, 1, pH); err != nil {
+	if err := startLegacyRebuild(exec, "r1", 9, 1, 1, pH); err != nil {
 		t.Fatal(err)
 	}
 

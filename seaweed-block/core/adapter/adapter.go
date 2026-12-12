@@ -64,6 +64,13 @@ type VolumeReplicaAdapter struct {
 	// sessionIDs is the replica's session order, shared with the live
 	// lane when the executor carries it (SessionIDSource).
 	sessionIDs *SessionIDs
+
+	// rebuildRefused: the need (replicaID, epoch, endpointVersion; the
+	// fence lineage key) for which the executor's rebuild refusal was
+	// recorded. The engine asks for the rebuild again after every probe
+	// that still finds the replica behind; the refusal is recorded once
+	// per need and no session is prepared for it.
+	rebuildRefused map[string]fenceKey
 }
 
 // fenceKey is the lineage key for fence dedupe. Two fence attempts
@@ -350,7 +357,38 @@ func (a *VolumeReplicaAdapter) Diagnostics() Diagnostics {
 // RebuildRefusal is the typed reason the executor refused to rebuild
 // replicaID for its current need, "" when no rebuild was refused.
 func (a *VolumeReplicaAdapter) RebuildRefusal(replicaID string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	need, ok := a.rebuildRefused[replicaID]
+	if !ok || need.epoch != a.state.Identity.Epoch || need.endpointVersion != a.state.Identity.EndpointVersion {
+		return ""
+	}
+	return a.executorRebuildRefusal()
+}
+
+// executorRebuildRefusal is the executor's typed reason for refusing every
+// rebuild (a legacy single-lane transport), "" when it rebuilds.
+func (a *VolumeReplicaAdapter) executorRebuildRefusal() string {
+	if r, ok := a.executor.(interface{ RebuildRefusal() string }); ok {
+		return r.RebuildRefusal()
+	}
 	return ""
+}
+
+// refuseRebuild records a refused rebuild for one need. The first refusal
+// of a need publishes the replica degraded with the reason; a repeat of the
+// same need is dropped. Called under a.mu.
+func (a *VolumeReplicaAdapter) refuseRebuild(replicaID string, epoch, endpointVersion uint64, reason string) []queuedCommand {
+	need := fenceKey{replicaID: replicaID, epoch: epoch, endpointVersion: endpointVersion}
+	if a.rebuildRefused[replicaID] == need {
+		return nil
+	}
+	if a.rebuildRefused == nil {
+		a.rebuildRefused = make(map[string]fenceKey)
+	}
+	a.rebuildRefused[replicaID] = need
+	stdlog.Printf("adapter: replica %s needs a rebuild at epoch=%d EV=%d; refused: %s", replicaID, epoch, endpointVersion, reason)
+	return []queuedCommand{{cmd: engine.PublishDegraded{ReplicaID: replicaID, Reason: reason}}}
 }
 
 // CommandLog returns all commands executed so far (for testing).
@@ -471,6 +509,10 @@ func (a *VolumeReplicaAdapter) prepareQueuedCommands(cmds []engine.Command) ([]e
 			)
 			queued = append(queued, queuedCommand{cmd: cmd, sessionID: sid})
 		case engine.StartRebuild:
+			if reason := a.executorRebuildRefusal(); reason != "" {
+				queued = append(queued, a.refuseRebuild(c.ReplicaID, c.Epoch, c.EndpointVersion, reason)...)
+				continue
+			}
 			sid := a.sessionIDs.Next()
 			events = append(events,
 				NormalizeSessionPrepared(c.ReplicaID, sid, engine.SessionRebuild, c.EffectiveFrontierHint()),
@@ -489,11 +531,15 @@ func (a *VolumeReplicaAdapter) prepareQueuedCommands(cmds []engine.Command) ([]e
 			//   wal_delta   → SessionCatchUp
 			//   full_extent → SessionRebuild
 			//   partial_lba → SessionRebuild (Stage 2 placeholder)
-			sid := a.sessionIDs.Next()
 			sessionKind := engine.SessionCatchUp
 			if c.ContentKind != engine.RecoveryContentWALDelta {
 				sessionKind = engine.SessionRebuild
+				if reason := a.executorRebuildRefusal(); reason != "" {
+					queued = append(queued, a.refuseRebuild(c.ReplicaID, c.Epoch, c.EndpointVersion, reason)...)
+					continue
+				}
 			}
+			sid := a.sessionIDs.Next()
 			events = append(events,
 				NormalizeSessionPrepared(c.ReplicaID, sid, sessionKind, c.EffectiveFrontierHint()),
 			)
@@ -516,6 +562,10 @@ func (a *VolumeReplicaAdapter) prepareQueuedCommands(cmds []engine.Command) ([]e
 			// construct the ProbeReq's RecoveryLineage.
 			sid := a.sessionIDs.Next()
 			queued = append(queued, queuedCommand{cmd: cmd, sessionID: sid})
+		case engine.PublishHealthy:
+			// In sync: the need a rebuild refusal was recorded for has ended.
+			delete(a.rebuildRefused, c.ReplicaID)
+			queued = append(queued, queuedCommand{cmd: cmd})
 		default:
 			queued = append(queued, queuedCommand{cmd: cmd})
 		}
@@ -748,6 +798,9 @@ func replicaIDFromCommand(cmd engine.Command) string {
 // are invalidated, recovery is cleared, and the publication state
 // is withdrawn. This is the old primary's demotion path.
 func (a *VolumeReplicaAdapter) OnRemoval(replicaID, reason string) ApplyLog {
+	a.mu.Lock()
+	delete(a.rebuildRefused, replicaID) // the need ends with the peer
+	a.mu.Unlock()
 	return a.applyBatchAndExecute([]engine.Event{
 		engine.ReplicaRemoved{ReplicaID: replicaID, Reason: reason},
 	}, "ReplicaRemoved")

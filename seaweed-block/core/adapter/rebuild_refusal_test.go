@@ -1,9 +1,14 @@
 package adapter
 
 import (
+	"bytes"
+	"log"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/engine"
 )
 
 // refusingExecutor is an executor that cannot rebuild a replica (a legacy
@@ -48,13 +53,18 @@ func TestAdapter_RebuildRefusalOncePerNeed(t *testing.T) {
 	behind := ProbeResult{ReplicaID: "r1", Success: true, EndpointVersion: 1, TransportEpoch: 1,
 		ReplicaFlushedLSN: 4, PrimaryTailLSN: 5, PrimaryHeadLSN: 30}
 	exec.probeResults["r1"] = behind
+	logs := captureLog(t)
 	a := NewVolumeReplicaAdapter(exec)
 	a.OnAssignment(AssignmentInfo{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1,
 		DataAddr: "data", CtrlAddr: "ctrl"})
 	for i := 0; i < 8; i++ {
 		a.OnProbeResult(behind)
+		requireRefusedView(t, a, exec)
 	}
 	waitForProbes(t, exec, 1)
+	if got := logs.count("refused: " + reason); got != 1 {
+		t.Fatalf("refusal logged %d times for one need, want 1", got)
+	}
 
 	if got := countStarts(exec.mockExecutor, "StartRebuild"); got != 0 {
 		t.Fatalf("a refused rebuild reached the executor %d times; commands=%v", got, exec.getCommands())
@@ -76,9 +86,16 @@ func TestAdapter_RebuildRefusalOncePerNeed(t *testing.T) {
 		DataAddr: "data", CtrlAddr: "ctrl"})
 	for i := 0; i < 8; i++ {
 		a.OnProbeResult(behind)
+		requireRefusedView(t, a, exec)
 	}
 	if got := countStarts(exec.mockExecutor, "StartRebuild"); got != 0 {
 		t.Fatalf("a refused rebuild reached the executor %d times after the new epoch", got)
+	}
+	if got := logs.count("refused: " + reason); got != 2 {
+		t.Fatalf("refusal logged %d times across two needs, want 2", got)
+	}
+	if n := len(a.rebuildRefused); n != 1 {
+		t.Fatalf("refusal latch holds %d entries for one replica, want 1", n)
 	}
 	if sid := preparedSessionID(a); sid != 0 {
 		t.Fatalf("a refused rebuild prepared session %d after the new epoch", sid)
@@ -107,4 +124,121 @@ func preparedSessionID(a *VolumeReplicaAdapter) uint64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.state.Session.SessionID
+}
+
+// requireRefusedView: while its rebuild is refused, the replica is degraded,
+// never recovering (no session) and never published healthy.
+func requireRefusedView(t *testing.T, a *VolumeReplicaAdapter, exec *refusingExecutor) {
+	t.Helper()
+	if mode := a.Projection().Mode; mode != engine.ModeDegraded {
+		t.Fatalf("refused replica projected %q, want degraded; trace=%v", mode, a.Trace())
+	}
+	for _, c := range exec.getCommands() {
+		if c == "PublishHealthy" {
+			t.Fatalf("refused replica was published healthy; commands=%v", exec.getCommands())
+		}
+	}
+}
+
+// The latch ends with the need: a removed peer, re-added under the same
+// identity and still behind, is refused (and recorded) once more.
+func TestAdapter_RebuildRefusalClearedOnRemoval(t *testing.T) {
+	const reason = "legacy_rebuild_refused"
+	exec := &refusingExecutor{mockExecutor: newMockExecutor(), reason: reason}
+	behind := ProbeResult{ReplicaID: "r1", Success: true, EndpointVersion: 1, TransportEpoch: 1,
+		ReplicaFlushedLSN: 4, PrimaryTailLSN: 5, PrimaryHeadLSN: 30}
+	exec.probeResults["r1"] = behind
+	a := NewVolumeReplicaAdapter(exec)
+	assign := AssignmentInfo{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: "data", CtrlAddr: "ctrl"}
+	a.OnAssignment(assign)
+	a.OnProbeResult(behind)
+	if got := exec.degradedWith(reason); got != 1 {
+		t.Fatalf("first need: refusal published %d times, want 1", got)
+	}
+	a.OnRemoval("r1", "test")
+	if got := a.RebuildRefusal("r1"); got != "" {
+		t.Fatalf("RebuildRefusal after removal = %q, want empty", got)
+	}
+	a.OnAssignment(assign)
+	a.OnProbeResult(behind)
+	if got := exec.degradedWith(reason); got != 2 {
+		t.Fatalf("need after re-add: refusal published %d times in all, want 2", got)
+	}
+}
+
+// The latch ends with the need: a replica that reaches in sync (published
+// healthy) and later falls behind again under the same identity is a second
+// need, refused and recorded once more.
+func TestAdapter_RebuildRefusalClearedInSync(t *testing.T) {
+	const reason = "legacy_rebuild_refused"
+	exec := &refusingExecutor{mockExecutor: newMockExecutor(), reason: reason}
+	behind := ProbeResult{ReplicaID: "r1", Success: true, EndpointVersion: 1, TransportEpoch: 1,
+		ReplicaFlushedLSN: 4, PrimaryTailLSN: 5, PrimaryHeadLSN: 30}
+	exec.probeResults["r1"] = behind
+	a := NewVolumeReplicaAdapter(exec)
+	a.OnAssignment(AssignmentInfo{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: "data", CtrlAddr: "ctrl"})
+	a.OnProbeResult(behind)
+	if got := exec.degradedWith(reason); got != 1 {
+		t.Fatalf("first need: refusal published %d times, want 1", got)
+	}
+	// The replica is in sync (say, re-created empty by an operator and caught
+	// up through another path): the probe finds it at the primary's head.
+	inSync := behind
+	inSync.ReplicaFlushedLSN, inSync.PrimaryHeadLSN = 30, 30
+	exec.probeResults["r1"] = inSync
+	a.OnProbeResult(inSync)
+	waitFor(t, func() bool { return a.Projection().Mode == engine.ModeHealthy }, "replica in sync")
+	if got := a.RebuildRefusal("r1"); got != "" {
+		t.Fatalf("RebuildRefusal in sync = %q, want empty", got)
+	}
+	exec.probeResults["r1"] = behind
+	behind.PrimaryTailLSN, behind.PrimaryHeadLSN = 40, 60
+	a.OnProbeResult(behind)
+	if got := exec.degradedWith(reason); got != 2 {
+		t.Fatalf("second need: refusal published %d times in all, want 2", got)
+	}
+}
+
+func waitFor(t *testing.T, ok func() bool, what string) {
+	t.Helper()
+	for i := 0; i < 400; i++ {
+		if ok() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting for %s", what)
+}
+
+type logLines struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *logLines) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *logLines) count(sub string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, line := range strings.Split(l.buf.String(), "\n") {
+		if strings.Contains(line, sub) {
+			n++
+		}
+	}
+	return n
+}
+
+// captureLog sends the standard logger to a buffer for this test.
+func captureLog(t *testing.T) *logLines {
+	t.Helper()
+	l := &logLines{}
+	prev := log.Writer()
+	log.SetOutput(l)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return l
 }

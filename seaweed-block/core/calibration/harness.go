@@ -1,11 +1,14 @@
 package calibration
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
 	"github.com/seaweedfs/seaweed-block/core/engine"
+	"github.com/seaweedfs/seaweed-block/core/recovery"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/transport"
 )
@@ -21,6 +24,7 @@ type harness struct {
 	primaryStore *storage.BlockStore
 	replicaStore *storage.BlockStore
 	listener     *transport.ReplicaListener
+	stopDualLane func()
 	executor     *transport.BlockExecutor
 	adapter      *adapter.VolumeReplicaAdapter
 }
@@ -34,12 +38,27 @@ func newHarness() (*harness, error) {
 		return nil, fmt.Errorf("replica listener: %w", err)
 	}
 	ln.Serve()
-	exec := transport.NewBlockExecutor(primary, ln.Addr())
+	// Rebuilds run only dual-lane: the replica's dual-lane port.
+	dl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		ln.Stop()
+		return nil, fmt.Errorf("replica dual-lane listener: %w", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		recovery.NewReplicaBridge(replica).AcceptDualLaneLoop(ctx, dl)
+	}()
+	stop := func() { cancel(); _ = dl.Close(); <-done }
+	exec := transport.NewBlockExecutorWithDualLane(primary, ln.Addr(), dl.Addr().String(),
+		recovery.NewPeerShipCoordinator(), recovery.ReplicaID("r1"))
 	a := adapter.NewVolumeReplicaAdapter(exec)
 	return &harness{
 		primaryStore: primary,
 		replicaStore: replica,
 		listener:     ln,
+		stopDualLane: stop,
 		executor:     exec,
 		adapter:      a,
 	}, nil
@@ -49,6 +68,9 @@ func newHarness() (*harness, error) {
 func (h *harness) close() {
 	if h.listener != nil {
 		h.listener.Stop()
+	}
+	if h.stopDualLane != nil {
+		h.stopDualLane()
 	}
 }
 
