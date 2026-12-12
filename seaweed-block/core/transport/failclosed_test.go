@@ -114,7 +114,7 @@ func TestFailClosed_PrimaryHalfCrash_NextSessionConverges(t *testing.T) {
 	closeCh := make(chan adapter.SessionCloseResult, 1)
 	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closeCh <- r })
 
-	if err := exec.StartRebuild("r1",
+	if err := startLegacyRebuild(exec, "r1",
 		second.SessionID, second.Epoch, second.EndpointVersion, second.TargetLSN); err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestFailClosed_ReplicaHalfCrash_NoFalseSuccess(t *testing.T) {
 	closeCh := make(chan adapter.SessionCloseResult, 1)
 	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closeCh <- r })
 
-	if err := exec.StartRebuild("r1", 7, 1, 1, 50); err != nil {
+	if err := startLegacyRebuild(exec, "r1", 7, 1, 1, 50); err != nil {
 		t.Fatal(err)
 	}
 

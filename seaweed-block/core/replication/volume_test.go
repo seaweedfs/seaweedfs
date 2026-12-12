@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/recovery"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/transport"
 )
@@ -145,14 +146,38 @@ func TestReplicationVolume_StartRuntimeRecovery_ValidatesPeerLineage(t *testing.
 }
 
 func TestReplicationVolume_RuntimeRecoveryStatus_ReportsTerminalFrontier(t *testing.T) {
-	addr, _ := replicaHarness(t, "r1")
-	v := volumeHarness(t, "vol1")
+	addr, replicaStore := replicaHarness(t, "r1")
+	// A rebuild runs only dual-lane: the replica's dual-lane port, and a
+	// volume whose peers are built with it.
+	dl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		recovery.NewReplicaBridge(replicaStore).AcceptDualLaneLoop(ctx, dl)
+	}()
+	t.Cleanup(func() { cancel(); _ = dl.Close(); <-done })
+	// The dual-lane base reads the primary's store, so it holds the write.
+	primary := storage.NewBlockStore(64, 4096)
+	v := NewReplicationVolume("vol1", primary)
+	t.Cleanup(func() { _ = v.Close() })
+	coord := recovery.NewPeerShipCoordinator()
+	v.SetDualLaneExecutorFactory(func(s storage.LogicalStorage, replicaAddr, replicaID string) *transport.BlockExecutor {
+		return transport.NewBlockExecutorWithDualLane(s, replicaAddr, dl.Addr().String(), coord, recovery.ReplicaID(replicaID))
+	})
 	if err := v.UpdateReplicaSet(42, []ReplicaTarget{targetFor("r1", addr, 3, 2)}); err != nil {
 		t.Fatalf("UpdateReplicaSet: %v", err)
 	}
 	data := make([]byte, 4096)
 	data[0] = 0x42
-	if err := v.OnLocalWrite(context.Background(), LocalWrite{LBA: 1, Data: data, LSN: 1}); err != nil {
+	lsn, err := primary.Write(1, data)
+	if err != nil || lsn != 1 {
+		t.Fatalf("primary write (%d, %v), want LSN 1", lsn, err)
+	}
+	if err := v.OnLocalWrite(context.Background(), LocalWrite{LBA: 1, Data: data, LSN: lsn}); err != nil {
 		t.Fatalf("OnLocalWrite: %v", err)
 	}
 	// Recovery must supersede this run's live session, not a fixed process-wide ID.

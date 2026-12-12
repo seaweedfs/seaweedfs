@@ -101,7 +101,7 @@ func TestLegacyRebuildClose_EmitsPostCloseDurableAck(t *testing.T) {
 	writeTestBlocks(primary, 5)
 	_, _, pH := primary.Boundaries()
 	startCh, evCh := recordCloseAndAck(exec)
-	if err := exec.StartRebuild("r1", 7, 1, 1, pH); err != nil {
+	if err := startLegacyRebuild(exec, "r1", 7, 1, 1, pH); err != nil {
 		t.Fatal(err)
 	}
 	waitStart(t, startCh)

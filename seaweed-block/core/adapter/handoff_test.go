@@ -2,12 +2,15 @@ package adapter_test
 
 import (
 	"bytes"
+	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
 	"github.com/seaweedfs/seaweed-block/core/engine"
+	"github.com/seaweedfs/seaweed-block/core/recovery"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/transport"
 )
@@ -22,7 +25,7 @@ import (
 // the lower institutions (lineage gate, session lifecycle, data
 // sync) compose into a working handoff mechanism.
 
-func setupReplica(t *testing.T) (*storage.BlockStore, *transport.ReplicaListener) {
+func setupReplica(t *testing.T) (*storage.BlockStore, *transport.ReplicaListener, string) {
 	t.Helper()
 	replica := storage.NewBlockStore(64, 4096)
 	ln, err := transport.NewReplicaListener("127.0.0.1:0", replica)
@@ -31,7 +34,29 @@ func setupReplica(t *testing.T) (*storage.BlockStore, *transport.ReplicaListener
 	}
 	ln.Serve()
 	t.Cleanup(func() { ln.Stop() })
-	return replica, ln
+	// The replica's dual-lane port: a legacy executor refuses rebuilds,
+	// and every handoff here starts with one (the replica is empty).
+	dl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		recovery.NewReplicaBridge(replica).AcceptDualLaneLoop(ctx, dl)
+	}()
+	t.Cleanup(func() { cancel(); _ = dl.Close(); <-done })
+	return replica, ln, dl.Addr().String()
+}
+
+// newExecutor is a dual-lane executor from primary to the replica at addr
+// (its dual-lane port at dualLaneAddr), stopped when the test ends.
+func newExecutor(t *testing.T, primary storage.LogicalStorage, addr, dualLaneAddr string) *transport.BlockExecutor {
+	exec := transport.NewBlockExecutorWithDualLane(primary, addr, dualLaneAddr,
+		recovery.NewPeerShipCoordinator(), recovery.ReplicaID("r1"))
+	t.Cleanup(exec.Stop)
+	return exec
 }
 
 func writeBlocks(store *storage.BlockStore, lbas []uint32, tag byte) {
@@ -111,13 +136,13 @@ func waitRecoveredHealthy(t *testing.T, a *adapter.VolumeReplicaAdapter, replica
 // This does NOT test stale-traffic interleaving (that's the next
 // test); it proves the happy path of the handoff mechanism.
 func TestHandoff_OldPrimaryToNewPrimary_Converges(t *testing.T) {
-	replica, ln := setupReplica(t)
+	replica, ln, dlAddr := setupReplica(t)
 
 	// --- Primary A (epoch=1) ---
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1, 2}, 0xAA)
 
-	execA := transport.NewBlockExecutor(primaryA, ln.Addr())
+	execA := newExecutor(t, primaryA, ln.Addr(), dlAddr)
 	adapterA := adapter.NewVolumeReplicaAdapter(execA)
 
 	adapterA.OnAssignment(adapter.AssignmentInfo{
@@ -139,7 +164,7 @@ func TestHandoff_OldPrimaryToNewPrimary_Converges(t *testing.T) {
 	primaryB := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryB, []uint32{0, 1, 2, 3}, 0xBB)
 
-	execB := transport.NewBlockExecutor(primaryB, ln.Addr())
+	execB := newExecutor(t, primaryB, ln.Addr(), dlAddr)
 	adapterB := adapter.NewVolumeReplicaAdapter(execB)
 
 	adapterB.OnAssignment(adapter.AssignmentInfo{
@@ -164,13 +189,13 @@ func TestHandoff_OldPrimaryToNewPrimary_Converges(t *testing.T) {
 // rejected at the data plane. No stale data can leak into the
 // replica's state after the epoch bump.
 func TestHandoff_StaleOldPrimaryTraffic_Rejected(t *testing.T) {
-	replica, ln := setupReplica(t)
+	replica, ln, dlAddr := setupReplica(t)
 
 	// Primary A writes and replicates at epoch=1.
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1}, 0xAA)
 
-	execA := transport.NewBlockExecutor(primaryA, ln.Addr())
+	execA := newExecutor(t, primaryA, ln.Addr(), dlAddr)
 	adapterA := adapter.NewVolumeReplicaAdapter(execA)
 	adapterA.OnAssignment(adapter.AssignmentInfo{
 		VolumeID: "vol1", ReplicaID: "r1",
@@ -187,7 +212,7 @@ func TestHandoff_StaleOldPrimaryTraffic_Rejected(t *testing.T) {
 	primaryB := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryB, []uint32{0, 1, 2, 3}, 0xBB)
 
-	execB := transport.NewBlockExecutor(primaryB, ln.Addr())
+	execB := newExecutor(t, primaryB, ln.Addr(), dlAddr)
 	adapterB := adapter.NewVolumeReplicaAdapter(execB)
 	adapterB.OnAssignment(adapter.AssignmentInfo{
 		VolumeID: "vol1", ReplicaID: "r1",
@@ -236,12 +261,12 @@ func TestHandoff_StaleOldPrimaryTraffic_Rejected(t *testing.T) {
 // "rejoin convergence" claim — everything the new primary has is
 // on the replica, and nothing stale from the old primary leaked.
 func TestHandoff_RejoinAfterNewPrimary_DataConsistent(t *testing.T) {
-	replica, ln := setupReplica(t)
+	replica, ln, dlAddr := setupReplica(t)
 
 	// A writes a subset.
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1, 2, 3, 4}, 0xAA)
-	execA := transport.NewBlockExecutor(primaryA, ln.Addr())
+	execA := newExecutor(t, primaryA, ln.Addr(), dlAddr)
 	adapterA := adapter.NewVolumeReplicaAdapter(execA)
 	adapterA.OnAssignment(adapter.AssignmentInfo{
 		VolumeID: "vol1", ReplicaID: "r1",
@@ -253,7 +278,7 @@ func TestHandoff_RejoinAfterNewPrimary_DataConsistent(t *testing.T) {
 	// B writes a different, larger set.
 	primaryB := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryB, []uint32{0, 1, 2, 3, 4, 5, 6, 7}, 0xBB)
-	execB := transport.NewBlockExecutor(primaryB, ln.Addr())
+	execB := newExecutor(t, primaryB, ln.Addr(), dlAddr)
 	adapterB := adapter.NewVolumeReplicaAdapter(execB)
 	adapterB.OnAssignment(adapter.AssignmentInfo{
 		VolumeID: "vol1", ReplicaID: "r1",
@@ -288,17 +313,20 @@ func TestHandoff_RejoinAfterNewPrimary_DataConsistent(t *testing.T) {
 //
 // This is the real resurrection test: the removal happens mid-
 // session, and the late callbacks arrive AFTER the removal. Both
-// must be rejected by the engine's session-ID mismatch guard.
+// must be rejected by the engine's session-ID mismatch guard. The
+// session is held mid-base (its read of one LBA waits) so the removal
+// cannot race its completion, and the late callbacks carry the ID of
+// the session that was actually running.
 func TestHandoff_OldPrimaryDemoted_NoResurrection(t *testing.T) {
-	_, ln := setupReplica(t)
+	_, ln, dlAddr := setupReplica(t)
 
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1, 2, 3}, 0xAA)
+	held := &heldRead{LogicalStorage: primaryA, at: 2, entered: make(chan struct{}), release: make(chan struct{})}
 
-	// Use a mock-like executor that does NOT auto-start or auto-close,
-	// so we can control the callback timing manually.
-	execA := transport.NewBlockExecutor(primaryA, ln.Addr())
-	execA.SetStepDelay(200 * time.Millisecond) // slow the rebuild so removal lands mid-session
+	execA := &recordingExecutor{BlockExecutor: newExecutor(t, held, ln.Addr(), dlAddr)}
+	// Runs before the executor's Stop, which waits for the held base lane.
+	t.Cleanup(held.unblock)
 	adapterA := adapter.NewVolumeReplicaAdapter(execA)
 
 	adapterA.OnAssignment(adapter.AssignmentInfo{
@@ -307,39 +335,41 @@ func TestHandoff_OldPrimaryDemoted_NoResurrection(t *testing.T) {
 		DataAddr: ln.Addr(), CtrlAddr: ln.Addr(),
 	})
 
-	// Wait for the session to be at least starting (probe + facts
-	// trigger a rebuild which takes time because of stepDelay).
-	time.Sleep(300 * time.Millisecond)
-	p := adapterA.Projection()
-	if p.SessionPhase != engine.PhaseRunning && p.SessionPhase != engine.PhaseStarting {
-		// If already healthy (fast machine), write more data to force recovery.
-		t.Logf("session phase=%s at removal; test assumes active session", p.SessionPhase)
+	// The replica is empty: the probe starts a rebuild, and its base
+	// lane stops at LBA 2 until released.
+	select {
+	case <-held.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the rebuild's base never reached the held LBA")
+	}
+	active := execA.started()
+	if active == 0 {
+		t.Fatal("no session started before the base read")
+	}
+	if p := adapterA.Projection(); p.SessionPhase != engine.PhaseRunning && p.SessionPhase != engine.PhaseStarting {
+		t.Fatalf("session phase=%s with the base held, want an active session", p.SessionPhase)
 	}
 
-	// Capture the session ID before removal.
-	projBefore := adapterA.Projection()
-	// Some adapters may have already completed — that's OK if the
-	// machine is fast. The real assertion is: late callbacks for the
-	// OLD session can't resurrect after removal.
-
-	// Master removes A while the session may still be running.
+	// Master removes A while session `active` is running.
 	adapterA.OnRemoval("r1", "reassigned")
 	time.Sleep(50 * time.Millisecond)
+	if got := execA.invalidated(); len(got) != 1 || got[0] != active {
+		t.Fatalf("removal invalidated sessions %v, want [%d]", got, active)
+	}
 
-	p = adapterA.Projection()
+	p := adapterA.Projection()
 	if p.Mode == engine.ModeHealthy {
 		t.Fatal("removed adapter must not stay healthy")
 	}
+	held.unblock()
 
-	// Now inject late callbacks as if the old executor just finished.
-	// These must be rejected because ReplicaRemoved cleared the
-	// session (SessionID is now 0 in engine state).
-	_ = projBefore // session ID was set by the adapter's internal counter
-
-	// Inject a late SessionStarted for a plausible old session ID.
+	// Now inject late callbacks for the session that was running, as if
+	// the old executor just finished it. These must be rejected because
+	// ReplicaRemoved cleared the session (SessionID is now 0 in engine
+	// state).
 	adapterA.OnSessionStart(adapter.SessionStartResult{
 		ReplicaID: "r1",
-		SessionID: 1, // any old session ID
+		SessionID: active,
 	})
 	p = adapterA.Projection()
 	if p.SessionPhase == engine.PhaseRunning {
@@ -352,7 +382,7 @@ func TestHandoff_OldPrimaryDemoted_NoResurrection(t *testing.T) {
 	// Inject a late SessionClosedCompleted for the same old session.
 	adapterA.OnSessionClose(adapter.SessionCloseResult{
 		ReplicaID:   "r1",
-		SessionID:   1,
+		SessionID:   active,
 		Success:     true,
 		AchievedLSN: 100,
 	})
@@ -363,4 +393,67 @@ func TestHandoff_OldPrimaryDemoted_NoResurrection(t *testing.T) {
 	if p.SessionPhase == engine.PhaseCompleted {
 		t.Fatal("late OnSessionClose(success) after removal set completed phase")
 	}
+}
+
+// heldRead holds the read of one LBA until released, so a test can act
+// while a rebuild's base lane is mid-way.
+type heldRead struct {
+	storage.LogicalStorage
+	at          uint32
+	entered     chan struct{}
+	release     chan struct{}
+	enterOnce   sync.Once
+	releaseOnce sync.Once
+}
+
+func (s *heldRead) Read(lba uint32) ([]byte, error) {
+	if lba == s.at {
+		s.enterOnce.Do(func() {
+			close(s.entered)
+			<-s.release
+		})
+	}
+	return s.LogicalStorage.Read(lba)
+}
+
+func (s *heldRead) unblock() { s.releaseOnce.Do(func() { close(s.release) }) }
+
+// recordingExecutor records the session IDs the executor reports started
+// and the ones the adapter invalidates.
+type recordingExecutor struct {
+	*transport.BlockExecutor
+	mu         sync.Mutex
+	startIDs   []uint64
+	invalidIDs []uint64
+}
+
+func (e *recordingExecutor) SetOnSessionStart(fn adapter.OnSessionStart) {
+	e.BlockExecutor.SetOnSessionStart(func(r adapter.SessionStartResult) {
+		e.mu.Lock()
+		e.startIDs = append(e.startIDs, r.SessionID)
+		e.mu.Unlock()
+		fn(r)
+	})
+}
+
+func (e *recordingExecutor) InvalidateSession(replicaID string, sessionID uint64, reason string) {
+	e.mu.Lock()
+	e.invalidIDs = append(e.invalidIDs, sessionID)
+	e.mu.Unlock()
+	e.BlockExecutor.InvalidateSession(replicaID, sessionID, reason)
+}
+
+func (e *recordingExecutor) started() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.startIDs) == 0 {
+		return 0
+	}
+	return e.startIDs[len(e.startIDs)-1]
+}
+
+func (e *recordingExecutor) invalidated() []uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]uint64(nil), e.invalidIDs...)
 }
