@@ -348,6 +348,67 @@ class PortTests(unittest.TestCase):
                 check.local_checks({"number": 1, "body": "body", "title": "title", "head": {"sha": "head"}}, "base")
             self.assertEqual(run.call_count, 1) # fetch only; no checker certification
 
+    def test_local_merge_gate_records_success_and_failure(self):
+        spec = importlib.util.spec_from_file_location("safe_merge", HERE / "safe-merge-check.py")
+        check = importlib.util.module_from_spec(spec); spec.loader.exec_module(check)
+        pr = {"number": 123, "body": "body-marker-one ```\nbody-marker-two",
+              "title": "title-marker-one `\ntitle-marker-two",
+              "head": {"sha": "b" * 40}, "labels": [{"name": "post-merge-review"}]}
+        base = "a" * 40
+        for rc in (0, 1):
+            with self.subTest(rc=rc), tempfile.TemporaryDirectory() as tmp:
+                logs = Path(tmp)
+                calls = []
+
+                def execute(cmd, **kwargs):
+                    calls.append(cmd)
+                    if cmd[0] == "bash":
+                        self.assertEqual(cmd[2:4], [base, pr["head"]["sha"]])
+                        self.assertEqual(Path(cmd[4]).read_text(), pr["body"])
+                        self.assertEqual(Path(cmd[5]).read_text(), pr["title"])
+                        self.assertEqual(cmd[-1], "post-merge-review")
+                        kwargs["stdout"].write(b"validator output stays local")
+                        return subprocess.CompletedProcess(cmd, rc)
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                with patch.object(check, "fetch_review_head", return_value=pr["head"]["sha"]), \
+                     patch.object(check.subprocess, "run", side_effect=execute):
+                    if rc:
+                        with self.assertRaises(subprocess.CalledProcessError) as failure:
+                            check.local_checks(pr, base, logs)
+                        self.assertEqual(failure.exception.returncode, rc)
+                    else:
+                        check.local_checks(pr, base, logs)
+
+                [log] = list(logs.glob("block-merge/*.log"))
+                self.assertEqual(log.read_bytes(), b"validator output stays local")
+                validator, publish = calls
+                self.assertEqual(publish[:5], ["gh", "api", "--method", "POST", "repos/seaweedfs/seaweedfs/issues/123/comments"])
+                comment = publish[publish.index("-f") + 1]
+                self.assertIn(f"Exit status: `{rc}`", comment)
+                self.assertIn(f"block-merge/{log.name}", comment)
+                self.assertIn(base, comment)
+                self.assertIn(pr["head"]["sha"], comment)
+                self.assertIn("post-merge-review", comment)
+                for local in (str(logs), validator[4], validator[5], "validator output stays local",
+                              "body-marker-one", "body-marker-two", "title-marker-one", "title-marker-two"):
+                    self.assertNotIn(local, comment)
+
+    def test_local_merge_gate_cli_selects_recording_mode(self):
+        import contextlib
+        import io
+        spec = importlib.util.spec_from_file_location("safe_merge", HERE / "safe-merge-check.py")
+        check = importlib.util.module_from_spec(spec); spec.loader.exec_module(check)
+        pr = {"number": 123, "head": {"sha": "head"}, "labels": []}
+        answers = {"git/ref/heads/master": {"object": {"sha": "base"}}, "pulls/123": pr}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(check, "api", side_effect=answers.__getitem__), \
+             patch.object(check, "successful_run", return_value={"id": 1}), \
+             patch.object(check, "local_checks") as local, contextlib.redirect_stdout(io.StringIO()):
+            check.main(["123"])
+            check.main(["--record", tmp, "123"])
+            self.assertEqual([c.args for c in local.call_args_list],
+                             [(pr, "base", None), (pr, "base", Path(tmp).resolve())])
+
     def test_control_path_diff_refuses_multiple_merge_bases(self):
         spec = importlib.util.spec_from_file_location("safe_merge", HERE / "safe-merge-check.py")
         check = importlib.util.module_from_spec(spec); spec.loader.exec_module(check)

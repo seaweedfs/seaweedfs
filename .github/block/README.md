@@ -2,11 +2,11 @@
 
 The block module stays in `seaweed-block/` with its own `go.mod` and unchanged module path. Root `block-*.yml` workflows run shell commands there; action inputs name the subdirectory explicitly. The imported subtree is unchanged: every port file lives under root `.github/`. Existing module scripts and data remain base-owned inputs; only the Git adapters, unit-group coordinator and relative documentation link check live in root `.github/block/scripts/`. The existing nested workflows are inert because GitHub only discovers root workflows.
 
-PR and master-push workflows select `seaweed-block/**` and their root block workflow files. All jobs default to `ubuntu-latest`. Set the repository variable `BLOCK_RUNNER_LABEL` only after the corresponding dedicated runner label is registered and available; same-repository/trusted events of the test, spec-trace and known-bugs jobs then use that label. The post-merge-review paths check and the release always run hosted. Fork PRs always use GitHub-hosted runners. GitHub Actions cannot fall back after requesting an unavailable label, so an unset variable is the explicit safe default. Unset it again if the registered pool is withdrawn. Runner discovery would require runner-management API access that the read-only workflow token does not have; no new credential is requested.
+PR and master-push workflows select `seaweed-block/**` and their root block workflow files. All jobs default to `ubuntu-latest`. Set the repository variable `BLOCK_RUNNER_LABEL` only after the corresponding dedicated runner label is registered and available; same-repository/trusted events of the test and known-bugs jobs then use that label. The advisory spec-trace and post-merge-review jobs and the release always run hosted. The current workflows select hosted runners for fork PRs. Review workflow changes before approving runs that require approval. GitHub Actions cannot fall back after requesting an unavailable label, so an unset variable is the explicit safe default. Unset it again if the registered pool is withdrawn. Runner discovery would require runner-management API access that the read-only workflow token does not have; no new credential is requested.
 
 The unit check keeps `go test (linux)` and `process-level tests (real binaries)` under workflow `Block Test`. Module-relative diff/blob adapters preserve the block model map and allow list. Root block workflow/Docker recipe changes still pass the block trace/public-text checks; unrelated host code is excluded. No imported module paths or product formats change.
 
-## Read-only merge checks
+## Local merge checks
 
 From a trusted current master checkout, run inside the module:
 
@@ -14,7 +14,20 @@ From a trusted current master checkout, run inside the module:
 python3 ../.github/block/scripts/safe-merge-check.py 123
 ```
 
-It requires an open, ready, mergeable PR, the latest successful `Block Test` run at its exact head against current master, both successful named jobs, and the base-owned spec-trace/public-text checks. It rechecks head/base after inspection. It never merges or comments. The manager performs the authorized squash merge with `--match-head-commit`.
+It requires an open, ready, mergeable PR, the latest successful `Block Test` run at its exact head against current master, both successful named jobs, and the base-owned spec-trace/public-text checks. It rechecks head/base after inspection. The read-only invocation leaves the PR untouched. To publish the local validator result as part of the merge procedure:
+
+```sh
+python3 ../.github/block/scripts/safe-merge-check.py --record "$MERGE_EVIDENCE_DIR" 123
+```
+
+Use `--record "$MERGE_EVIDENCE_DIR" --batch batch.json` for a batch. Recording
+captures the validator's output under `block-merge/` in that directory and
+posts its command, exit status, and relative log path to the PR. The
+receipt records the exact base and head. A failed validation still records
+its result and blocks readiness. The active GitHub CLI account in the
+operator's environment posts the public comment and needs permission to
+comment. Each recorded rerun posts another receipt.
+The manager performs the authorized squash merge with `--match-head-commit`.
 
 For a batch, preserve its builder's exact order in a local manifest:
 
