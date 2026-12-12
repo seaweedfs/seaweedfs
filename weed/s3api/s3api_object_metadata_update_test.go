@@ -580,3 +580,55 @@ func TestObjectMetadataUpdateOfAKeyUnderADotVersionsDirectory(t *testing.T) {
 		})
 	})
 }
+
+// A version file written before the version-id attribute existed gets its id from
+// the latest-version pointer when a request resolves it, not from its own entry.
+// The metadata updates write back the entry they read again from the filer, and
+// still report the version the request resolved, in the response and the event.
+func TestMetadataUpdatesOfAVersionWithoutItsIdReportTheVersion(t *testing.T) {
+	s3a, filerImpl, publisher := routedNotificationServer(t, s3_constants.VersioningEnabled)
+	config, _ := s3a.bucketConfigCache.Get("b")
+	config.ObjectLockConfig = &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled}
+	putObjectThroughHandler(t, s3a, "meta/v", "versioned")
+	var versionId string
+	filerImpl.mu.Lock()
+	for key, entry := range filerImpl.entries {
+		if strings.HasPrefix(key, "/buckets/b/meta/v"+s3_constants.VersionsFolder+"/") {
+			versionId = string(entry.Extended[s3_constants.ExtVersionIdKey])
+			delete(entry.Extended, s3_constants.ExtVersionIdKey)
+		}
+	}
+	filerImpl.mu.Unlock()
+	require.NotEmpty(t, versionId)
+
+	tagging := `<Tagging><TagSet><Tag><Key>color</Key><Value>red</Value></Tag></TagSet></Tagging>`
+	w := httptest.NewRecorder()
+	s3a.PutObjectTaggingHandler(w, objectRequest(http.MethodPut, "meta/v", "tagging", tagging))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, versionId, w.Header().Get("x-amz-version-id"))
+	require.Equal(t, versionId, publishedRecords(t, publisher)["changes"].VersionID)
+
+	w = httptest.NewRecorder()
+	s3a.DeleteObjectTaggingHandler(w, objectRequest(http.MethodDelete, "meta/v", "tagging", ""))
+	require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+	require.Equal(t, versionId, w.Header().Get("x-amz-version-id"))
+	require.Equal(t, versionId, publishedRecords(t, publisher)["changes"].VersionID)
+
+	r := objectRequest(http.MethodPut, "meta/v", "acl", "")
+	r.Body = http.NoBody
+	r.Header.Set(s3_constants.AmzCannedAcl, "authenticated-read")
+	w = httptest.NewRecorder()
+	s3a.PutObjectAclHandler(w, r)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	record := publishedRecords(t, publisher)["changes"]
+	require.Equal(t, "ObjectAcl:Put", record.Name)
+	require.Equal(t, versionId, record.VersionID)
+
+	until := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	w = httptest.NewRecorder()
+	s3a.PutObjectRetentionHandler(w, objectRequest(http.MethodPut, "meta/v", "retention", `<Retention><Mode>GOVERNANCE</Mode><RetainUntilDate>`+until+`</RetainUntilDate></Retention>`))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	record = publishedRecords(t, publisher)["changes"]
+	require.Equal(t, "ObjectRetention:Put", record.Name)
+	require.Equal(t, versionId, record.VersionID)
+}
