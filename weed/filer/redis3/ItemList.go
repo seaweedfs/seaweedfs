@@ -350,14 +350,14 @@ func (nl *ItemList) ListNames(startFrom string, visitNamesFn func(name string) b
 	}
 
 	if prevNode != nil {
-		if !nl.NodeScanInclusiveAfter(prevNode.Reference(), startFrom, visitNamesFn) {
-			return nil
+		if more, err := nl.NodeScanInclusiveAfter(prevNode.Reference(), startFrom, visitNamesFn); err != nil || !more {
+			return err
 		}
 	}
 
 	for nextNode != nil {
-		if !nl.NodeScanInclusiveAfter(nextNode.Reference(), startFrom, visitNamesFn) {
-			return nil
+		if more, err := nl.NodeScanInclusiveAfter(nextNode.Reference(), startFrom, visitNamesFn); err != nil || !more {
+			return err
 		}
 		nextNode, err = nl.skipList.LoadElement(nextNode.Next[0])
 		if err != nil {
@@ -479,23 +479,26 @@ func (nl *ItemList) NodeMin(node *skiplist.SkipListElementReference, after strin
 	return slice[0], nil
 }
 
-func (nl *ItemList) NodeScanInclusiveAfter(node *skiplist.SkipListElementReference, startFrom string, visitNamesFn func(name string) bool) bool {
+func (nl *ItemList) NodeScanInclusiveAfter(node *skiplist.SkipListElementReference, startFrom string, visitNamesFn func(name string) bool) (bool, error) {
 	key := fmt.Sprintf("%s%dm", nl.prefix, node.ElementPointer)
 	if startFrom == "" {
 		startFrom = "-"
 	} else {
 		startFrom = "[" + startFrom
 	}
-	names := nl.client.ZRangeByLex(context.Background(), key, &redis.ZRangeBy{
+	names, err := nl.client.ZRangeByLex(context.Background(), key, &redis.ZRangeBy{
 		Min: startFrom,
 		Max: "+",
-	}).Val()
+	}).Result()
+	if err != nil {
+		return false, err
+	}
 	for _, n := range names {
 		if !visitNamesFn(n) {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 func (nl *ItemList) NodeRangeBeforeExclusive(node *skiplist.SkipListElementReference, stopAt string) ([]string, error) {
