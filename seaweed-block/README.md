@@ -123,7 +123,7 @@ the connect step, and SeaweedFS's `weed` binary, tested with SeaweedFS 4.53 (fro
 one `weed` binary).
 
 ```bash
-TAG=v1.1.2
+TAG=v1.1.3
 curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/sw-block-$TAG-linux-amd64.tar.gz
 curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz
@@ -208,7 +208,7 @@ and tested for; "Preview" has the stated limits. No production SLO is claimed.
 | Templates, instant fork | Not in v1.1.x |
 
 Use tagged releases only: `main` is unreleased work. Each release's conditions are in the
-[capabilities](docs/releases/capabilities.md) table and the [release notes](docs/releases/README.md).
+[capabilities](docs/releases/capabilities.md) table and the [v1.1.3 release notes](docs/releases/v1.1.3.md).
 
 ## Vision
 
