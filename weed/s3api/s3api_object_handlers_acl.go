@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -312,7 +313,13 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 
 	// Update the object with new ACL metadata, on the owner its writes route to
 	var previousACL []byte
+	nullVersion := versioningConfigured && !strings.HasSuffix(updateDirectory, s3_constants.VersionsFolder)
 	updated, logTsNs, err := s3a.updateObjectEntry(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, func(current *filer_pb.Entry) (bool, error) {
+		if nullVersion {
+			if err := nullVersionGone(current, object); err != nil {
+				return false, err
+			}
+		}
 		if string(current.GetExtended()[s3_constants.ExtAmzOwnerKey]) != storedOwner {
 			// Written since by another owner: not the object the grants were checked for.
 			return false, errObjectWrittenDuringUpdate

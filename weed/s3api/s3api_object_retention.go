@@ -250,41 +250,42 @@ func missAs(err, sentinel error) error {
 // getObjectEntryForUpdate resolves the entry a metadata update targets and the
 // filer path it is written under. It applies the same version resolution as
 // getSpecificObjectVersion - "null" names the plain pre-versioning entry, not a
-// .versions file - so the write lands on the entry that was read.
-func (s3a *S3ApiServer) getObjectEntryForUpdate(bucket, object, versionId string) (entry *filer_pb.Entry, entryPath string, err error) {
+// .versions file - so the write lands on the entry that was read. nullVersion
+// tells that the entry was resolved as a bucket's null version.
+func (s3a *S3ApiServer) getObjectEntryForUpdate(bucket, object, versionId string) (entry *filer_pb.Entry, entryPath string, nullVersion bool, err error) {
 	entryPath = object
 	if versionId != "" {
 		entry, err = s3a.getSpecificObjectVersion(bucket, object, versionId)
 		if err != nil {
-			return nil, "", fmt.Errorf("failed to get version %s for object %s/%s: %w", versionId, bucket, object, missAs(err, ErrVersionNotFound))
+			return nil, "", false, fmt.Errorf("failed to get version %s for object %s/%s: %w", versionId, bucket, object, missAs(err, ErrVersionNotFound))
 		}
 		if isDeleteMarkerEntry(entry) {
-			return nil, "", fmt.Errorf("version %s of object %s/%s is a delete marker: %w", versionId, bucket, object, ErrVersionNotFound)
+			return nil, "", false, fmt.Errorf("version %s of object %s/%s is a delete marker: %w", versionId, bucket, object, ErrVersionNotFound)
 		}
 		if versionId != "null" {
 			entryPath = object + ".versions/" + s3a.getVersionFileName(versionId)
 		}
-		return entry, entryPath, nil
+		return entry, entryPath, versionId == "null", nil
 	}
 
 	versioningEnabled, vErr := s3a.isVersioningEnabled(bucket)
 	if vErr != nil {
-		return nil, "", fmt.Errorf("error checking versioning: %w", vErr)
+		return nil, "", false, fmt.Errorf("error checking versioning: %w", vErr)
 	}
 	if !versioningEnabled {
 		entry, err = s3a.fetchObjectEntryRequired(bucket, object)
 		if err != nil {
-			return nil, "", fmt.Errorf("failed to get object %s/%s: %w", bucket, object, missAs(err, ErrObjectNotFound))
+			return nil, "", false, fmt.Errorf("failed to get object %s/%s: %w", bucket, object, missAs(err, ErrObjectNotFound))
 		}
-		return entry, entryPath, nil
+		return entry, entryPath, false, nil
 	}
 
 	entry, err = s3a.getLatestObjectVersion(bucket, object)
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to get latest version for object %s/%s: %w", bucket, object, missAs(err, ErrLatestVersionNotFound))
+		return nil, "", false, fmt.Errorf("failed to get latest version for object %s/%s: %w", bucket, object, missAs(err, ErrLatestVersionNotFound))
 	}
 	if isDeleteMarkerEntry(entry) {
-		return nil, "", fmt.Errorf("latest version of object %s/%s is a delete marker: %w", bucket, object, ErrLatestVersionNotFound)
+		return nil, "", false, fmt.Errorf("latest version of object %s/%s is a delete marker: %w", bucket, object, ErrLatestVersionNotFound)
 	}
 	if entry.Extended != nil {
 		if versionIdBytes, exists := entry.Extended[s3_constants.ExtVersionIdKey]; exists {
@@ -293,7 +294,7 @@ func (s3a *S3ApiServer) getObjectEntryForUpdate(bucket, object, versionId string
 			}
 		}
 	}
-	return entry, entryPath, nil
+	return entry, entryPath, entryPath == object, nil
 }
 
 // ====================================================================
@@ -343,7 +344,7 @@ func (s3a *S3ApiServer) getObjectRetention(bucket, object, versionId string) (*O
 // update. check refuses an entry the update reads, as the checks of the
 // retention itself do.
 func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, retention *ObjectRetention, bypassGovernance bool, check func(entry *filer_pb.Entry) error) (*filer_pb.Entry, int64, error) {
-	_, entryPath, err := s3a.getObjectEntryForUpdate(bucket, object, versionId)
+	_, entryPath, nullVersion, err := s3a.getObjectEntryForUpdate(bucket, object, versionId)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -355,6 +356,11 @@ func (s3a *S3ApiServer) setObjectRetention(bucket, object, versionId string, ret
 	// the object or of its legal hold is not overwritten.
 	dir, name := util.NewFullPath(s3a.bucketDir(bucket), entryPath).DirAndName()
 	entry, logTsNs, err := s3a.updateObjectEntry(s3a.routableWriteOwner(bucket, object), dir, name, func(entry *filer_pb.Entry) (bool, error) {
+		if nullVersion {
+			if err := nullVersionGone(entry, object); err != nil {
+				return false, err
+			}
+		}
 		if err := check(entry); err != nil {
 			return false, err
 		}
@@ -471,7 +477,7 @@ func (s3a *S3ApiServer) getObjectLegalHold(bucket, object, versionId string) (*O
 // setObjectLegalHold sets object legal hold configuration. check refuses an entry
 // the update reads.
 func (s3a *S3ApiServer) setObjectLegalHold(bucket, object, versionId string, legalHold *ObjectLegalHold, check func(entry *filer_pb.Entry) error) error {
-	_, entryPath, err := s3a.getObjectEntryForUpdate(bucket, object, versionId)
+	_, entryPath, nullVersion, err := s3a.getObjectEntryForUpdate(bucket, object, versionId)
 	if err != nil {
 		return err
 	}
@@ -479,6 +485,11 @@ func (s3a *S3ApiServer) setObjectLegalHold(bucket, object, versionId string, leg
 	// Update legal hold metadata in place, on the owner the object's writes route to
 	dir, name := util.NewFullPath(s3a.bucketDir(bucket), entryPath).DirAndName()
 	_, _, err = s3a.updateObjectEntry(s3a.routableWriteOwner(bucket, object), dir, name, func(entry *filer_pb.Entry) (bool, error) {
+		if nullVersion {
+			if err := nullVersionGone(entry, object); err != nil {
+				return false, err
+			}
+		}
 		if err := check(entry); err != nil {
 			return false, err
 		}

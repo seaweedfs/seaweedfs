@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // objectWithData is the object o as a PUT stores it: its data in a chunk, its
@@ -430,4 +432,72 @@ func TestObjectMetadataUpdateDoesNotRetryANamedRefusal(t *testing.T) {
 	filer.mu.Lock()
 	defer filer.mu.Unlock()
 	require.Equal(t, 1, updates)
+}
+
+// A version file is written once and its data never replaced in place, so its
+// update stays unconditioned: a condition would be evaluated on the filer the
+// version file's own path routes to, which need not have the version yet.
+func TestObjectMetadataUpdateOfAVersionFileStaysUnconditioned(t *testing.T) {
+	for _, op := range []struct {
+		name, target, body string
+		serve              func(*S3ApiServer, http.ResponseWriter, *http.Request)
+		check              func(t *testing.T, entry *filer_pb.Entry)
+	}{
+		{name: "PutObjectTagging", target: "/b/o?tagging&versionId=v1", body: dirKeyTagSet, serve: (*S3ApiServer).PutObjectTaggingHandler,
+			check: func(t *testing.T, entry *filer_pb.Entry) {
+				require.Equal(t, "dirkey", string(entry.Extended[S3TAG_PREFIX+"k"]))
+			}},
+		{name: "PutObjectRetention", target: "/b/o?retention&versionId=v1", serve: (*S3ApiServer).PutObjectRetentionHandler,
+			body: `<Retention xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Mode>GOVERNANCE</Mode><RetainUntilDate>` + retainUntil.Format(time.RFC3339) + `</RetainUntilDate></Retention>`,
+			check: func(t *testing.T, entry *filer_pb.Entry) {
+				require.Equal(t, s3_constants.RetentionModeGovernance, string(entry.Extended[s3_constants.ExtObjectLockModeKey]))
+			}},
+	} {
+		t.Run(op.name, func(t *testing.T) {
+			s3a, filer := newMetadataUpdateServer(t, metadataUpdateBuckets[2].config)
+			version := objectWithData("3,0100000001", "e1", "owner")
+			version.Name = "v_v1"
+			version.Extended[s3_constants.ExtVersionIdKey] = []byte("v1")
+			filer.mu.Lock()
+			filer.entries["/buckets/b/o.versions/v_v1"] = version
+			filer.mu.Unlock()
+
+			rr := sendInBucketB(s3a, nil, http.MethodPut, op.target, op.body, nil, op.serve)
+
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.Equal(t, []*filer_pb.WriteCondition{nil}, filer.updateConds)
+			op.check(t, filer.entries["/buckets/b/o.versions/v_v1"])
+		})
+	}
+}
+
+// Deleting a null version that other keys are nested under leaves its path to
+// a bare directory. An update that meets it on a new read answers NoSuchKey, as
+// the first read would have, rather than writing to the directory.
+func TestObjectMetadataUpdateOfANullVersionDeletedMeanwhile(t *testing.T) {
+	prefixObject := func() *filer_pb.Entry {
+		entry := prefixObjectEntry()
+		entry.Name = "o"
+		entry.Extended[s3_constants.ExtAmzOwnerKey] = []byte("owner")
+		entry.Extended[S3TAG_PREFIX+"written"] = []byte("p")
+		return entry
+	}
+	bare := &filer_pb.Entry{Name: "o", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
+	forEachMetadataUpdate(t, []string{"object lock"}, func(t *testing.T, s3a *S3ApiServer, filer *ambiguousPutFiler, i int) {
+		filer.mu.Lock()
+		filer.entries["/buckets/b/o"] = prefixObject()
+		filer.beforeUpdate = func() {
+			filer.entries["/buckets/b/o"] = proto.Clone(bare).(*filer_pb.Entry)
+		}
+		filer.mu.Unlock()
+
+		rr := metadataUpdates[i].send(s3a, nil)
+
+		requireS3Error(t, rr, s3err.ErrNoSuchKey)
+		filer.mu.Lock()
+		defer filer.mu.Unlock()
+		require.Equal(t, bare.String(), filer.entries["/buckets/b/o"].String())
+	})
 }

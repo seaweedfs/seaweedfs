@@ -3,6 +3,7 @@ package s3api
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
@@ -39,6 +41,16 @@ func (c s3ErrorCode) Error() string {
 	return s3err.GetAPIError(s3err.ErrorCode(c)).Code
 }
 
+// nullVersionGone refuses an entry an update of a null version reads that no
+// longer holds that version: deleting a null version other keys are nested
+// under leaves its directory behind.
+func nullVersionGone(entry *filer_pb.Entry, object string) error {
+	if isNullVersionObject(entry, object) {
+		return nil
+	}
+	return filer_pb.ErrNotFound
+}
+
 // refusal is the error a check on the entry an update reads refuses it with,
 // for the S3 error code the check answers; nil for ErrNone.
 func refusal(code s3err.ErrorCode) error {
@@ -56,7 +68,13 @@ func refusal(code s3err.ErrorCode) error {
 // anything to write. It returns the entry as written with the filer's stamp of
 // the update, or nil when there was nothing to write; an entry gone, or a delete
 // marker, is filer_pb.ErrNotFound.
+//
+// A version file under the object's .versions directory is written once, and
+// nothing replaces its data in place, so its update stays unconditioned, on
+// the object's owner, as before. A condition would be evaluated by the filer the
+// version file's own path routes to, which need not have the version yet.
 func (s3a *S3ApiServer) updateObjectEntry(owner pb.ServerAddress, dir, name string, change func(entry *filer_pb.Entry) (bool, error)) (entry *filer_pb.Entry, logTsNs int64, err error) {
+	versionFile := strings.HasSuffix(dir, s3_constants.VersionsFolder)
 	err = s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
 		for attempt := 1; ; attempt++ {
 			resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
@@ -69,17 +87,20 @@ func (s3a *S3ApiServer) updateObjectEntry(owner pb.ServerAddress, dir, name stri
 			if isDeleteMarkerEntry(resp.Entry) {
 				return filer_pb.ErrNotFound
 			}
-			read := proto.Clone(resp.Entry).(*filer_pb.Entry)
+			var condition *filer_pb.WriteCondition
+			if !versionFile {
+				condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+					Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+					ExpectedEntry: proto.Clone(resp.Entry).(*filer_pb.Entry),
+				}}}
+			}
 			if write, err := change(resp.Entry); err != nil || !write {
 				return err
 			}
 			updated, err := filer_pb.UpdateEntryWithResponse(context.Background(), client, &filer_pb.UpdateEntryRequest{
 				Directory: dir,
 				Entry:     resp.Entry,
-				Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
-					Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
-					ExpectedEntry: read,
-				}}},
+				Condition: condition,
 			})
 			switch status.Code(err) {
 			case codes.OK:

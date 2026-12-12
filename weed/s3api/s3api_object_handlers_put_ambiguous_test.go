@@ -235,6 +235,7 @@ type ambiguousPutFiler struct {
 	beforeAssign func()
 	stores       int
 	conds        []*filer_pb.WriteCondition
+	updateConds  []*filer_pb.WriteCondition
 }
 
 func (f *ambiguousPutFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
@@ -596,6 +597,7 @@ func (f *ambiguousPutFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateE
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key := req.Directory + "/" + req.Entry.Name
+	f.updateConds = append(f.updateConds, req.Condition)
 	if f.beforeUpdate != nil {
 		f.beforeUpdate()
 	}

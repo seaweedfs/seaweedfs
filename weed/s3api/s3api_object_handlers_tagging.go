@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
@@ -254,7 +255,13 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 	updateDirectory := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
 
 	// Update the entry with tags, on the owner the read resolved it from
+	nullVersion := !strings.HasSuffix(updateDirectory, s3_constants.VersionsFolder)
 	updated, logTsNs, err := s3a.setTags(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, tags, func(entry *filer_pb.Entry) error {
+		if nullVersion {
+			if err := nullVersionGone(entry, object); err != nil {
+				return err
+			}
+		}
 		return refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, putAction, entry.Extended, "PutObjectTaggingHandler"))
 	})
 	if err != nil {
@@ -375,7 +382,13 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 	updateDirectory := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
 
 	// Remove all tags, on the owner the read resolved the entry from
+	nullVersion := !strings.HasSuffix(updateDirectory, s3_constants.VersionsFolder)
 	updated, logTsNs, err := s3a.rmTags(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, func(entry *filer_pb.Entry) error {
+		if nullVersion {
+			if err := nullVersionGone(entry, object); err != nil {
+				return err
+			}
+		}
 		return refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, deleteAction, entry.Extended, "DeleteObjectTaggingHandler"))
 	})
 	if err != nil {
