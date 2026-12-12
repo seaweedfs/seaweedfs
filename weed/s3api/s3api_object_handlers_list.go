@@ -1271,11 +1271,13 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 		}
 		// A prefix object's plain key is emitted at the name position or not at
 		// all; the block emits only its "<name>/" fold, so the callback sees a
-		// plain directory.
+		// plain directory: without the mark, and without the chunks an unmarked
+		// prefix object is recognized by.
 		emitEntry := e
 		if e.IsPrefixObject() {
 			emitEntry = proto.Clone(e).(*filer_pb.Entry)
 			delete(emitEntry.Extended, s3_constants.SeaweedFSPrefixObject)
+			emitEntry.Chunks = nil
 		}
 		isKeyObject := e.IsDirectoryKeyObject() && !e.IsPrefixObject()
 		if delimiter != "/" || cursor.prefixEndsOnDelimiter {
