@@ -38,13 +38,13 @@ func TestComponent_CatchupFromBelowReplicaLSN_NoFrontierRegression(t *testing.T)
 		c.WithReplicas(1).WithApplyGate().Start()
 
 		// Stage 1: prime replica with LBAs 0..4 at LSNs 1..5.
-		// (Use ReplicaApply to install state directly — bypasses
-		// catch-up so we control the replica's starting R.)
+		// (Applied through the gate's live lane — bypasses catch-up
+		// so we control the replica's starting R.)
 		for i := 0; i < 5; i++ {
 			data := make([]byte, component.DefaultBlockSize)
 			data[0] = byte(i + 1)
 			lsn := c.PrimaryWrite(uint32(i), data)
-			c.ReplicaApply(0, uint32(i), data, lsn)
+			primeReplicaLive(t, c, uint32(i), data, lsn)
 		}
 		// Sync replica to advance its R.
 		c.Replica(0).Store.Sync()
