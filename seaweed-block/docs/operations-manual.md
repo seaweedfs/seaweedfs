@@ -776,18 +776,20 @@ A deleted name is never created again. To delete the restored volume `v2`:
    directory the delete's answer names (`"volume":"v2-<id8>"`), and only while the unit is not running:
 
    ```sh
-   root=$(sudo sed -n 's/^SWB_DURABLE_ROOT=//p' /etc/sw-block/volumes/v2.env)
    state=$(systemctl is-active sw-blockvolume@v2)
    case "$state" in
-     inactive|failed) test -n "$root" && sudo test -d "$root/v2-<id8>" &&
+     inactive|failed)
+       root=$(sudo systemd-run --quiet --wait --pipe --collect --uid=sw-block --gid=sw-block \
+         --property=EnvironmentFile=/etc/sw-block/volumes/v2.env /usr/bin/printenv SWB_DURABLE_ROOT) &&
+       test -n "$root" && sudo test -d "$root/v2-<id8>" &&
        sudo rm -rf --one-file-system -- "$root/v2-<id8>" && sudo rm /etc/sw-block/volumes/v2.env ||
        echo "not removed: check $root/v2-<id8>" ;;
      *) echo "unit is $state: nothing removed" ;;
    esac
    ```
 
-   The settings file goes only after the directory: it is where `SWB_DURABLE_ROOT` is recorded. If either is left,
-   fix the cause and run the snippet again.
+   The transient unit reads `SWB_DURABLE_ROOT` with the same `EnvironmentFile` quoting rules as the holder. The
+   settings file goes only after the directory is removed. If either is left, fix the cause and run the snippet again.
 
    Never remove a directory the answer did not name: another volume's directory beside it is live data.
    `ops workspace show` answers `volume is being deleted` for `v2` until blockmaster retires the volume (step 3;
@@ -1283,8 +1285,9 @@ outcome_unknown: rpc error: code = Unavailable desc = create volume: created, st
 
 With 16 targets across the volume's snapshots, the middle reads `the volume's snapshots have 16` instead.
 
-**What you do:** free one target of that snapshot, then run the same restore again with the same `--request-id`, as
-the answer says. Do not start a restore with a new request id. To free a target:
+**What you do:** if the snapshot has 4 targets, free one from that snapshot. If the volume has 16 targets across
+its snapshots, free one from any snapshot of that volume. Then run the same restore again with the same
+`--request-id`. To free a target:
 
 - delete it (section 11, "Before a volume delete"), then release it from its source, before you remove it from the
   cluster spec (section 6, step 4). Once blockmaster retires it (from v1.1.1), no command can release it (see
