@@ -475,6 +475,7 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 		return fmt.Errorf("fail to list log %s by day: %v", dayEntry.Name(), listHourMinuteErr)
 	}
 	freshFilerIds := make(map[string]string)
+	queued := false
 	for _, hourMinuteEntry := range hourMinuteEntries {
 		// println("checking hh-mm", hourMinuteEntry.FullPath)
 		hourMinute := util.FileNameBase(hourMinuteEntry.Name())
@@ -514,6 +515,7 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 			TsNs:      t.UnixNano(),
 			FileEntry: hourMinuteEntry,
 		})
+		queued = true
 	}
 
 	// fill the pq with the next log entry if it is a new filer
@@ -538,6 +540,11 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 		}
 	}
 
+	if !queued {
+		// A day that queues nothing, such as one holding only files a local
+		// read skips, must not end the read before the days after it.
+		return c.collectMore(v)
+	}
 	return nil
 }
 
