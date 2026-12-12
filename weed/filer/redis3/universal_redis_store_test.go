@@ -130,6 +130,25 @@ func TestRemovingTheLastChildDropsTheListing(t *testing.T) {
 	}
 }
 
+func TestDeleteFolderChildrenFailingADeleteKeepsTheListing(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	for _, name := range []string{"a", "b", "c"} {
+		insertTestEntry(t, store, dir.Child(name), time.Now(), 0)
+	}
+	// a's value and child listing go through, then deleting b's value fails.
+	failing := &failingCommands{name: "del"}
+	failing.skip.Store(2)
+	failing.left.Store(1)
+	store.Client.AddHook(failing)
+	if err := store.DeleteFolderChildren(ctx, dir); err == nil {
+		t.Fatalf("DeleteFolderChildren succeeded although deleting a child failed")
+	}
+	if names := listNames(t, store, dir); fmt.Sprint(names) != "[b c]" {
+		t.Errorf("listed %v after the failed delete, want [b c]", names)
+	}
+}
+
 // A configured keyPrefix must scope every key the store writes: entry values,
 // directory listings (and their skiplist nodes and locks), and Kv keys. The
 // raw-key assertions below would still pass a round-trip check if reads and
