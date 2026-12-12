@@ -226,18 +226,22 @@ var errNoObjectTransaction = errors.New("the filer has no object transactions")
 // removeDirectoryMarker deletes the marker read as marker, in a transaction on the
 // filer behind client, under the entry's path lock there, which the completion of
 // a multipart upload of "dir" on its owner also takes. It commits only while guard
-// holds: the entry still holds no object, and in a bucket with object lock no lock
-// the request cannot bypass. The unconditioned delete removed an object stored on
-// the entry after the check, with its data. A marker other keys are nested under
-// is demoted instead, under the same guard and only while the entry is the one
-// read.
+// holds, the entry still holding no object and, in a bucket with object lock, no
+// lock the request cannot bypass, and only on the entry as read. The unconditioned
+// delete removed an object stored on the entry after the check, with its data.
+// The entry read also keeps a filer without it, such as the owner a transaction is
+// passed on to from a failover filer that read it, from deleting nothing and
+// reporting success. A marker other keys are nested under is demoted instead,
+// under the same condition.
 func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_pb.SeaweedFilerClient, routeKey, dir, name string, marker *filer_pb.Entry, guard *filer_pb.WriteCondition) error {
 	lockKey := string(util.NewFullPath(dir, name))
+	asRead := &filer_pb.WriteCondition{Clauses: append(slices.Clone(guard.GetClauses()),
+		&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: marker})}
 	resp, err := sendObjectTransaction(ctx, client, &filer_pb.ObjectTransactionRequest{
 		RequestId: uuid.NewString(),
 		LockKey:   lockKey,
 		RouteKey:  routeKey,
-		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true, Condition: guard}},
+		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true, Condition: asRead}},
 	})
 	switch {
 	case err != nil:
@@ -261,9 +265,7 @@ func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_
 		RequestId: uuid.NewString(),
 		LockKey:   lockKey,
 		RouteKey:  routeKey,
-		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: demoted,
-			Condition: &filer_pb.WriteCondition{Clauses: append(slices.Clone(guard.GetClauses()),
-				&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: marker})}}},
+		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: demoted, Condition: asRead}},
 	})
 	switch {
 	case err != nil:

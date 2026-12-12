@@ -255,3 +255,30 @@ func TestDeleteDirectoryKeyRetriesATransientFailure(t *testing.T) {
 	require.Equal(t, ids[0], ids[1], "the transaction was sent again under another request id")
 	require.NotContains(t, filer.entries, "/buckets/b/m")
 }
+
+// The delete reads the marker on one filer, and its transaction may commit on
+// another: the owner a failover filer passes it on to. A filer without the marker
+// deletes nothing there, and the request does not answer 204 for it.
+func TestDeleteDirectoryKeyIsNotReportedDoneOnAFilerWithoutTheMarker(t *testing.T) {
+	s3a, filer, _ := newHeaderTestServer(t, "")
+	filer.mu.Lock()
+	filer.entries["/buckets/b/m"] = markerM()
+	txns := 0
+	filer.beforeLookup = func(key string) {
+		if key == "/buckets/b/m" {
+			filer.entries[key] = markerM() // the filer the delete reads holds the marker
+		}
+	}
+	filer.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+		txns++
+		delete(filer.entries, "/buckets/b/m") // the filer the transaction reaches does not
+	}
+	filer.mu.Unlock()
+
+	rr := deleteInBucketB(s3a, "m/")
+
+	requireS3Error(t, rr, s3err.ErrInternalError)
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.Equal(t, directoryMarkerRemoveAttempts, txns, "each attempt reads the marker again")
+}
