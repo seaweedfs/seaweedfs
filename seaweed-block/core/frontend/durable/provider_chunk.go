@@ -1363,11 +1363,18 @@ func (k *kickedFirstCut) start(p *DurableProvider, ctx context.Context, volumeID
 	// The check above and the capture lock are two steps, and a cut queues
 	// for the lock: the capture gate rechecks under the lock, so an attempt
 	// that queued behind another one is refused instead of cutting again.
+	// Only a cut holding the capture lock moves the counters, so once the
+	// recheck passes it holds for the rest of this attempt's admissions.
 	attempts := first.attempts
+	var admitted atomic.Bool
 	cutCtx = context.WithValue(cutCtx, captureGuardKey{}, func() error {
+		if admitted.Load() {
+			return nil
+		}
 		if cutAttempts(layer.Stats()) != attempts {
 			return errFirstCutAttempted
 		}
+		admitted.Store(true)
 		return nil
 	})
 	k.done, k.cancel = make(chan struct{}), cancel
