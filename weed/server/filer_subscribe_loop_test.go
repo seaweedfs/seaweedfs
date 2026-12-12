@@ -280,12 +280,16 @@ func (h *subscribeHarness) flushToStore(lb *log_buffer.LogBuffer, startTime, sto
 	if h.stopped {
 		return
 	}
+	h.appendLogFile(testFilerIdSuffix, startTime, buf)
+}
 
+// appendLogFile writes a flushed window the way the filer with that id does.
+func (h *subscribeHarness) appendLogFile(filerId string, startTime time.Time, buf []byte) {
 	// The same file naming and append shape as logFlushFunc, against the fake
 	// volumes: one chunk per flushed window, named for the window start minute.
-	startTime, stopTime = startTime.UTC(), stopTime.UTC()
+	startTime = startTime.UTC()
 	targetFile := fmt.Sprintf("%s/%04d-%02d-%02d/%02d-%02d.%s", filer.SystemLogDir,
-		startTime.Year(), startTime.Month(), startTime.Day(), startTime.Hour(), startTime.Minute(), testFilerIdSuffix)
+		startTime.Year(), startTime.Month(), startTime.Day(), startTime.Hour(), startTime.Minute(), filerId)
 	data := append([]byte(nil), buf...)
 	fileId := h.vol.put(data)
 

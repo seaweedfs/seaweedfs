@@ -31,3 +31,11 @@ func SetLogReadHooksForTesting(
 		loadLogFileEntriesFn, newLogFileStreamReader, lookupLogChunkFn = prevLoad, prevStream, prevLookup
 	}
 }
+
+// ShareStoreForTesting makes f a filer that started at startedTsNs and has
+// seen a peer on its store, as a connected peer stream records it. Test
+// support only.
+func (f *Filer) ShareStoreForTesting(startedTsNs int64) {
+	f.startedTsNs = startedTsNs
+	f.MetaAggregator.storeShared.Store(true)
+}

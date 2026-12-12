@@ -90,3 +90,20 @@ func readsPeerLogFiles(ctx context.Context) bool {
 	peers, _ := ctx.Value(peerLogFilesKey{}).(bool)
 	return peers
 }
+
+type ownLogFilesKey struct{}
+
+// WithOwnLogFiles makes persisted-log reads under ctx skip the log files other
+// filers wrote to a shared store. The local stream needs it: a peer follows
+// every filer's local stream, and each already carries its own filer's files.
+func WithOwnLogFiles(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownLogFilesKey{}, true)
+}
+
+func readsOwnLogFiles(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	own, _ := ctx.Value(ownLogFilesKey{}).(bool)
+	return own
+}
