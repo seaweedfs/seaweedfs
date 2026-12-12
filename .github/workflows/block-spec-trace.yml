@@ -54,6 +54,9 @@ jobs:
       - name: Checkout base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # An event base that predates the validators can fail here or miss
+          # an advisory result. Rebase, or run the local gate against the
+          # current trusted base and the exact proposed head.
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
           persist-credentials: false
@@ -97,8 +100,8 @@ jobs:
       - name: Invariants ledger anchors (report only)
         # Every code and test anchor of docs/design/invariants.md must exist at
         # the PR's commit (git objects only; nothing from the PR is run). It
-        # reports and does not fail the check while the known imprecise
-        # anchors are being corrected.
+        # reports only. Any future merge requirement belongs in
+        # check-pr-base.sh.
         continue-on-error: true
         env:
           HEAD: ${{ github.event.pull_request.head.sha }}
