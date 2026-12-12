@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -252,6 +253,7 @@ type WalShipper struct {
 	// from any non-Idle mode back to Idle in current API.
 	sessionActive bool
 	sessionSealed bool
+	sealedCut     uint64 // the store's head a successful seal drained to
 	fromLSN       uint64 // session entry watermark (post-rewind cursor anchor)
 
 	// Saturation observability (R2). lagSample updated on every emit
@@ -472,7 +474,7 @@ func (s *WalShipper) drive(in driveInput) error {
 	// terminates. Even invoked from NotifyAppend, this is BACKLOG-
 	// CLASS work (consensus §13 alignment): the wire kind tag is
 	// EmitKindBacklog because we're filling debt from substrate.
-	if err := s.driveCaseADebtFillLocked(); err != nil {
+	if err := s.driveCaseADebtFillLocked(math.MaxUint64); err != nil {
 		return err
 	}
 
@@ -511,8 +513,8 @@ func (s *WalShipper) drive(in driveInput) error {
 
 // driveCaseADebtFillLocked implements §6.3 CASE A: scan substrate
 // from cursor, emit each entry as backlog kind, advance cursor, loop
-// until cursor == head OR scan returns no progress / error. Caller
-// MUST hold shipMu.
+// until cursor == head OR scan returns no progress / error. Nothing
+// above upTo is emitted. Caller MUST hold shipMu.
 //
 // The emit kind is EmitKindBacklog regardless of which caller path
 // invoked drive() — when CASE A fires, by definition we are filling
@@ -524,9 +526,9 @@ func (s *WalShipper) drive(in driveInput) error {
 // On R1 caught-up (cursor reaches head) under ModeBacklog session,
 // the assertCaughtUpAndEnableTailShipLocked transition runs as part
 // of this call's tail.
-func (s *WalShipper) driveCaseADebtFillLocked() error {
+func (s *WalShipper) driveCaseADebtFillLocked(upTo uint64) error {
 	head := s.head.Head()
-	if s.cursor >= head {
+	if s.cursor >= head || s.cursor >= upTo {
 		return nil
 	}
 
@@ -542,6 +544,9 @@ func (s *WalShipper) driveCaseADebtFillLocked() error {
 		if e.LSN <= s.cursor {
 			return nil // already-emitted boundary
 		}
+		if e.LSN > upTo {
+			return errStopScan
+		}
 		if err := s.emit(EmitKindBacklog, e.LBA, e.LSN, e.Data); err != nil {
 			hardErr = fmt.Errorf("walshipper: drive CASE A emit lsn=%d: %w", e.LSN, err)
 			return err
@@ -555,7 +560,7 @@ func (s *WalShipper) driveCaseADebtFillLocked() error {
 	}
 	if scanErr != nil {
 		if errors.Is(scanErr, errStopScan) {
-			// Mode flipped to Idle mid-scan — clean stop.
+			// Mode flipped to Idle mid-scan, or reached upTo — clean stop.
 			return nil
 		}
 		if errors.Is(scanErr, storage.ErrWALRecycled) {
@@ -663,6 +668,14 @@ func (s *WalShipper) StartSession(fromLSN uint64) error {
 // SealSession establishes the atomic pre-barrier cut under the same
 // serializer used by NotifyAppend and the timer drain. It is legal only
 // after backlog drain has reached Realtime.
+//
+// The seal waits until the log lane has sent every write readable in the
+// store. The store makes a write readable before the shipper is told of it
+// (NotifyAppend runs after the store's Write returns), and the base lane
+// reads the live store, so a write the base may carry can still be unsent
+// here. The sender seals after the base lane has finished, so every such
+// write is at or below the store's head now: the seal drains to that head
+// first, and refuses if it cannot reach it (WAL recycled under the cursor).
 func (s *WalShipper) SealSession() error {
 	s.shipMu.Lock()
 	defer s.shipMu.Unlock()
@@ -672,7 +685,60 @@ func (s *WalShipper) SealSession() error {
 	if s.mode != ModeRealtime {
 		return fmt.Errorf("walshipper: SealSession in mode %s (want Realtime)", s.mode)
 	}
+	head := s.head.Head()
+	if s.cursor < head {
+		if err := s.driveCaseADebtFillLocked(head); err != nil {
+			return fmt.Errorf("walshipper: SealSession drain to head %d: %w", head, err)
+		}
+	}
+	if s.cursor < head {
+		if err := s.sealResumeLocked(head); err != nil {
+			return fmt.Errorf("walshipper: SealSession drain to head %d: %w", head, err)
+		}
+	}
+	if s.cursor < head {
+		return fmt.Errorf("walshipper: SealSession with cursor %d below the store's head %d", s.cursor, head)
+	}
 	s.sessionSealed = true
+	s.sealedCut = head
+	return nil
+}
+
+// sealResumeLocked asks the store for the first unsent LSN (cursor+1). An
+// inclusive store (the v3 WALStore) refuses a scan that starts at an
+// installed BASE, which the cursor can be, although the next LSN is
+// retained. The pass is accepted only if it resumes at cursor+1, so a store
+// whose scan skips its lower bound never drops that LSN; anything else
+// leaves the cursor where it is and the seal refuses. Nothing above upTo is
+// emitted. Caller holds shipMu.
+func (s *WalShipper) sealResumeLocked(upTo uint64) error {
+	var hardErr error
+	resumed := false
+	scanErr := s.substrate.ScanLBAs(s.cursor+1, func(e storage.RecoveryEntry) error {
+		if e.LSN <= s.cursor {
+			return nil
+		}
+		if e.LSN > upTo {
+			return errStopScan
+		}
+		if !resumed && e.LSN != s.cursor+1 {
+			return errStopScan // did not resume at the first unsent LSN
+		}
+		resumed = true
+		if err := s.emit(EmitKindBacklog, e.LBA, e.LSN, e.Data); err != nil {
+			hardErr = fmt.Errorf("walshipper: seal resume emit lsn=%d: %w", e.LSN, err)
+			return err
+		}
+		s.cursor = e.LSN
+		s.updateLagLocked()
+		return nil
+	})
+	if hardErr != nil {
+		return hardErr
+	}
+	if scanErr != nil && !errors.Is(scanErr, errStopScan) && !errors.Is(scanErr, storage.ErrWALRecycled) {
+		return scanErr
+	}
 	return nil
 }
 
@@ -951,11 +1017,12 @@ func (s *WalShipper) SessionActive() bool {
 // ProbeBarrierEligibility takes a single consistent snapshot of the
 // §IV.2.1 PrimaryWalLegOk inputs under shipMu:
 //
-//	debtZero  = (cursor == head observed at this moment)
+//	debtZero  = (cursor reached head; once sealed, head is the sealed cut)
 //	liveTail  = at least one EmitKindLive frame emitted in this session
 //	walLegOk  = debtZero ∨ liveTail
 //	cursor    = last-emitted LSN
-//	head      = primary's head LSN at the snapshot moment
+//	head      = primary's head LSN at the snapshot moment, or the
+//	            sealed cut once the session is sealed
 //
 // Slice marker-only stage (§8.2.6 hardware oracle contract): callers
 // observe these values and log them in the `barrier prepare` marker
@@ -973,8 +1040,18 @@ func (s *WalShipper) ProbeBarrierEligibility() (debtZero, liveTail, walLegOk boo
 	s.shipMu.Lock()
 	defer s.shipMu.Unlock()
 	cursor = s.cursor
-	head = s.head.Head()
-	debtZero = cursor == head
+	if s.sessionSealed {
+		// What the seal accepted, the close accepts: a sealed session's
+		// barrier covers the cut the seal drained to, every write readable
+		// in the store when it began. The head is not read again: a write
+		// after the seal is not in the base (it finished before the seal)
+		// and goes by the steady stream.
+		head = s.sealedCut
+		debtZero = cursor >= head
+	} else {
+		head = s.head.Head()
+		debtZero = cursor == head
+	}
 	liveTail = s.firstLiveEmitted.Load()
 	walLegOk = debtZero || liveTail
 	return
