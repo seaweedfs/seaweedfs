@@ -50,3 +50,27 @@ func TestSessionFailureLeavesTheDurableAck(t *testing.T) {
 		t.Fatalf("a failed session moved DurableAckR %d -> %d", before, st.Recovery.DurableAckR)
 	}
 }
+
+// The completion is a durable ack for recovery decisions only: it is not
+// the post-close acknowledgement. A replica completed by a rebuild stays
+// unpublished until an ack it sends after the close arrives.
+func TestSessionCompletionIsNotThePostCloseAck(t *testing.T) {
+	st := &ReplicaState{}
+	assignAndProbe(st)
+	Apply(st, RecoveryFactsObserved{ReplicaID: "r1", R: 0, S: 1, H: 100})
+	Apply(st, SessionPrepared{ReplicaID: "r1", SessionID: 1, Kind: SessionRebuild, FrontierHint: 100, TargetLSN: 100})
+	Apply(st, SessionStarted{ReplicaID: "r1", SessionID: 1})
+	r := Apply(st, SessionClosedCompleted{ReplicaID: "r1", SessionID: 1, AchievedLSN: 100})
+	assertNoCommand(t, r, "PublishHealthy")
+	assertTraceContains(t, r, "publish_healthy_held")
+	if r.Projection.Mode == ModeHealthy {
+		t.Fatal("published healthy on the completion alone")
+	}
+	if st.Recovery.PostCloseDurableAckKnown {
+		t.Fatal("the completion was taken as the post-close ack")
+	}
+
+	r = Apply(st, DurableAckObserved{ReplicaID: "r1", EndpointVersion: 1, TransportEpoch: 1,
+		DurableLSN: 100, PrimaryTailLSN: 50, PrimaryHeadLSN: 100})
+	assertHasCommand(t, r, "PublishHealthy")
+}
