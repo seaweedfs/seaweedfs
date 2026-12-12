@@ -33,6 +33,13 @@ func NewUser(userName string) iam.User {
 	return iam.User{UserName: &userName, Arn: &arn, Path: &path}
 }
 
+// NewAccessKeyNeverUsed builds the last-use record AWS returns for a key with no recorded use.
+// SeaweedFS does not track key usage, so every key is reported this way.
+func NewAccessKeyNeverUsed() iam.AccessKeyLastUsed {
+	notApplicable := "N/A"
+	return iam.AccessKeyLastUsed{ServiceName: &notApplicable, Region: &notApplicable}
+}
+
 // GenerateRandomString generates a cryptographically secure random string.
 // Uses crypto/rand for security-sensitive credential generation.
 func GenerateRandomString(length int, charset string) (string, error) {
