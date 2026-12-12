@@ -183,11 +183,23 @@ func (efc *EmptyFolderCleaner) OnDeleteEvent(directory string, entryName string,
 		return
 	}
 
+	bucketPath, _ := util.ExtractBucketPath(efc.bucketPath, directory, true)
+
 	efc.mu.Lock()
 	defer efc.mu.Unlock()
 
 	// Check enabled inside lock to avoid race with Stop()
 	if !efc.enabled {
+		return
+	}
+
+	// The processor would only pop this folder to drop it. An unknown or expired
+	// policy still queues, which is how it gets reloaded. Tracking stops as well,
+	// since a count that sees creates but not deletes would drift upwards.
+	if policy, found := efc.bucketCleanupPolicies[bucketPath]; found && !policy.autoRemove &&
+		time.Since(policy.lastCheck) <= efc.cacheExpiry {
+		glog.V(4).Infof("EmptyFolderCleaner: not queueing %s, bucket %s keeps empty folders", directory, bucketPath)
+		delete(efc.folderCounts, directory)
 		return
 	}
 
