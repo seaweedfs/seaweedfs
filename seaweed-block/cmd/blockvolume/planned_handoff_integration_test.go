@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -514,6 +513,20 @@ var handoffPorts struct {
 // it again, and below the 20000-49999 range startWorkspaceWeed draws from.
 func handoffAddress(t *testing.T) string {
 	t.Helper()
+	return fmt.Sprintf("%s:%d", testListenHost(), drawHandoffPorts(t, 1))
+}
+
+// handoffDualLaneAddress is a handoffAddress whose next port is reserved too:
+// a --recovery-mode dual-lane daemon binds its second lane at data port + 1.
+func handoffDualLaneAddress(t *testing.T) string {
+	t.Helper()
+	return fmt.Sprintf("%s:%d", testListenHost(), drawHandoffPorts(t, 2))
+}
+
+// drawHandoffPorts reserves n consecutive free ports that all lie inside this
+// shard's span of handoffRange and returns the first.
+func drawHandoffPorts(t *testing.T, n int) int {
+	t.Helper()
 	handoffPorts.Lock()
 	defer handoffPorts.Unlock()
 	if handoffPorts.used == nil {
@@ -524,34 +537,19 @@ func handoffAddress(t *testing.T) string {
 	if !ok {
 		t.Fatalf("no handoff port range below this host's ephemeral range (from %d)", eph)
 	}
-	for i := 0; i < 500; i++ {
-		lo, hi := testPortSpan(rlo, rhi)
-		p := lo + rand.Intn(hi-lo)
-		if reserveHandoffPort(p) {
-			return fmt.Sprintf("%s:%d", testListenHost(), p)
+	lo, hi := testPortSpan(rlo, rhi)
+	for i := 0; i < 500 && hi-lo >= n; i++ {
+		p := lo + rand.Intn(hi-lo-n+1)
+		q := p
+		for q < p+n && reserveHandoffPort(q) {
+			q++
+		}
+		if q == p+n {
+			return p
 		}
 	}
-	t.Fatal("no free port below the ephemeral range on " + testListenHost())
-	return ""
-}
-
-// handoffDualLaneAddress is a handoffAddress whose next port is reserved too:
-// a --recovery-mode dual-lane daemon binds its second lane at data port + 1.
-func handoffDualLaneAddress(t *testing.T) string {
-	t.Helper()
-	for i := 0; i < 50; i++ {
-		addr := handoffAddress(t)
-		_, port, _ := net.SplitHostPort(addr)
-		p, _ := strconv.Atoi(port)
-		handoffPorts.Lock()
-		ok := reserveHandoffPort(p + 1)
-		handoffPorts.Unlock()
-		if ok {
-			return addr
-		}
-	}
-	t.Fatal("no free port pair below the ephemeral range on " + testListenHost())
-	return ""
+	t.Fatalf("no %d free consecutive ports below the ephemeral range on %s", n, testListenHost())
+	return 0
 }
 
 // reserveHandoffPort takes p for this test when it is free; the caller holds
