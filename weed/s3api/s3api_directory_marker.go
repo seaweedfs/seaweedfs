@@ -2,11 +2,14 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -14,6 +17,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // An explicit directory marker - the key "dir/" created by PutObject on a
@@ -36,9 +42,17 @@ func isDirectoryMarkerEntry(entry *filer_pb.Entry) bool {
 }
 
 // deleteDirectoryMarker removes the key "<dir>/". Callers hold the object write lock,
-// so the entry this decides about cannot change between the read and the delete.
+// but completing a multipart upload of the object "dir" on its write owner does not
+// take it, and stores the object on the same directory entry: the removal commits on
+// the filer only while that entry is still the marker it decided about (see
+// removeDirectoryMarker).
 func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object string) s3err.ErrorCode {
 	governanceBypassAllowed := s3a.evaluateGovernanceBypassRequest(r, bucket, object)
+	objectLockEnabled, err := s3a.isObjectLockEnabled(bucket)
+	if err != nil {
+		glog.Errorf("deleteDirectoryMarker: cannot read the object lock of %s: %v", bucket, err)
+		return s3err.ErrInternalError
+	}
 
 	trimmedObject := strings.TrimSuffix(strings.TrimPrefix(object, "/"), "/")
 	markerDir := s3a.bucketDir(bucket) + "/" + trimmedObject
@@ -139,22 +153,44 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 	// applies it without these checks.
 	refused := s3err.ErrNone
 	missed := false
-	deleteMarker := func(client filer_pb.SeaweedFilerClient) error {
-		resp, lookupErr := filer_pb.LookupEntry(r.Context(), client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
-		switch {
-		case errors.Is(lookupErr, filer_pb.ErrNotFound):
-			missed = true
-			return nil
-		case lookupErr != nil:
-			return lookupErr
+	guard := s3a.directoryMarkerCondition(r, bucket, object, objectLockEnabled)
+	// routeKey is the key's on its write owner, so a transaction that fails over to
+	// another filer is passed on to it, and empty on a prior owner or without a ring.
+	deleteMarker := func(routeKey string) func(client filer_pb.SeaweedFilerClient) error {
+		return func(client filer_pb.SeaweedFilerClient) error {
+			for attempt := 1; ; attempt++ {
+				resp, lookupErr := filer_pb.LookupEntry(r.Context(), client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
+				switch {
+				case errors.Is(lookupErr, filer_pb.ErrNotFound):
+					// After the first read, the entry was deleted here meanwhile.
+					missed = attempt == 1
+					return nil
+				case lookupErr != nil:
+					return lookupErr
+				}
+				if remove, code := s3a.checkDirectoryMarker(resp.Entry, bucket, object, governanceBypassAllowed); !remove {
+					refused = code
+					return nil
+				}
+				err := s3a.removeDirectoryMarker(r.Context(), client, routeKey, dir, name, resp.Entry, guard)
+				switch {
+				case errors.Is(err, errNoObjectTransaction):
+					// A filer that predates transactions commits no write off the object
+					// write lock either: those writes are transactions too.
+					return s3a.deleteUnversionedObjectWithClient(r.Context(), client, bucket, object, false)
+				case errors.Is(err, errDirectoryMarkerChanged) && attempt < directoryMarkerRemoveAttempts:
+					// The entry changed after the check; the next one decides again.
+					continue
+				}
+				return err
+			}
 		}
-		if remove, code := s3a.checkDirectoryMarker(resp.Entry, bucket, object, governanceBypassAllowed); !remove {
-			refused = code
-			return nil
-		}
-		return s3a.deleteUnversionedObjectWithClient(r.Context(), client, bucket, object, false)
 	}
-	if err := s3a.withWriteOwnerFilerClient(owner, deleteMarker); err != nil {
+	ownerRouteKey := ""
+	if owner != "" {
+		ownerRouteKey = s3a.objectRouteKey(bucket, trimmedObject)
+	}
+	if err := s3a.withWriteOwnerFilerClient(owner, deleteMarker(ownerRouteKey)); err != nil {
 		glog.Errorf("deleteDirectoryMarker: failed to delete %s/%s: %v", bucket, object, err)
 		return s3err.ErrInternalError
 	}
@@ -169,11 +205,97 @@ func (s3a *S3ApiServer) deleteDirectoryMarker(r *http.Request, bucket, object st
 		}
 		return s3err.ErrNone
 	}
-	if err := pb.WithGrpcFilerClient(false, 0, priorOwner, s3a.option.GrpcDialOption, security.FilerAdminToken, deleteMarker); err != nil {
+	if err := pb.WithGrpcFilerClient(false, 0, priorOwner, s3a.option.GrpcDialOption, security.FilerAdminToken, deleteMarker("")); err != nil {
 		glog.Errorf("deleteDirectoryMarker: failed to delete %s/%s on prior owner %s: %v", bucket, object, priorOwner, err)
 		return s3err.ErrInternalError
 	}
 	return refused
+}
+
+// directoryMarkerRemoveAttempts bounds the reads one delete of a marker makes of
+// an entry that keeps changing.
+const directoryMarkerRemoveAttempts = 3
+
+// errDirectoryMarkerChanged answers a removal whose guard failed: the entry is no
+// longer the marker as it was read.
+var errDirectoryMarkerChanged = errors.New("the directory entry changed after it was read")
+
+// errNoObjectTransaction answers a removal on a filer without ObjectTransaction.
+var errNoObjectTransaction = errors.New("the filer has no object transactions")
+
+// removeDirectoryMarker deletes the marker read as marker, in a transaction on the
+// filer behind client, under the entry's path lock there, which the completion of
+// a multipart upload of "dir" on its owner also takes. It commits only while guard
+// holds: the entry still holds no object, and in a bucket with object lock no lock
+// the request cannot bypass. The unconditioned delete removed an object stored on
+// the entry after the check, with its data. A marker other keys are nested under
+// is demoted instead, under the same guard and only while the entry is the one
+// read.
+func (s3a *S3ApiServer) removeDirectoryMarker(ctx context.Context, client filer_pb.SeaweedFilerClient, routeKey, dir, name string, marker *filer_pb.Entry, guard *filer_pb.WriteCondition) error {
+	lockKey := string(util.NewFullPath(dir, name))
+	resp, err := sendObjectTransaction(ctx, client, &filer_pb.ObjectTransactionRequest{
+		RequestId: uuid.NewString(),
+		LockKey:   lockKey,
+		RouteKey:  routeKey,
+		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true, Condition: guard}},
+	})
+	switch {
+	case err != nil:
+		return err
+	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
+		return errDirectoryMarkerChanged
+	case ownerRefusedNonEmpty(resp):
+		if !marker.IsDirectoryKeyObject() {
+			// A plain directory: there is no marker metadata to remove.
+			return nil
+		}
+	case resp.Error != "":
+		return errors.New(resp.Error)
+	default:
+		return nil
+	}
+
+	demoted := proto.Clone(marker).(*filer_pb.Entry)
+	clearDirectoryMarkerMetadata(demoted)
+	resp, err = sendObjectTransaction(ctx, client, &filer_pb.ObjectTransactionRequest{
+		RequestId: uuid.NewString(),
+		LockKey:   lockKey,
+		RouteKey:  routeKey,
+		Mutations: []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PUT, Directory: dir, Entry: demoted,
+			Condition: &filer_pb.WriteCondition{Clauses: append(slices.Clone(guard.GetClauses()),
+				&filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: marker})}}},
+	})
+	switch {
+	case err != nil:
+		return err
+	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
+		return errDirectoryMarkerChanged
+	case resp.Error != "":
+		return errors.New(resp.Error)
+	}
+	return nil
+}
+
+// sendObjectTransaction sends req on client, and sends it again after a transient
+// failure, as the delete it replaces retried. The request keeps its id, so a filer
+// that applied it before its reply was lost answers with the recorded outcome
+// rather than applying it again. A filer without ObjectTransaction answers
+// errNoObjectTransaction, at once.
+func sendObjectTransaction(ctx context.Context, client filer_pb.SeaweedFilerClient, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	var resp *filer_pb.ObjectTransactionResponse
+	unimplemented := false
+	err := retryFilerOp(ctx, "transaction on "+req.LockKey, func() error {
+		var callErr error
+		resp, callErr = client.ObjectTransaction(ctx, req)
+		if unimplemented = status.Code(callErr) == codes.Unimplemented; unimplemented {
+			return nil
+		}
+		return callErr
+	})
+	if unimplemented {
+		return nil, errNoObjectTransaction
+	}
+	return resp, err
 }
 
 // checkDirectoryMarker reports whether entry is a "<dir>/" marker the delete may
