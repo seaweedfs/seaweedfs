@@ -575,7 +575,10 @@ func TestWorkspaceDisplacedClaimUsesAssignedEpoch(t *testing.T) {
 		{"higher epoch foreign holder", 4, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			// A safety cap only: the claim has no timed wait (the grant is
+			// the lease proof), so this bounds local recovery and fsync on
+			// a loaded host, as the other Start tests here do.
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			id, err := layout.NewVolumeID()
 			if err != nil {
