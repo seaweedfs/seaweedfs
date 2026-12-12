@@ -65,6 +65,9 @@ func (s *services) WatchClusterEvents(req *control.WatchClusterEventsRequest, st
 	for {
 		events, err := s.host.events.waitAfter(stream.Context(), "", cursor)
 		if err != nil {
+			if stream.Context().Err() != nil {
+				return nil // the caller left or the master closes: a clean end
+			}
 			return err
 		}
 		for _, event := range events {
