@@ -148,6 +148,59 @@ def main():
     print(f"direct read of {location} -> {direct_count} rows")
     check(direct_count == 4, f"direct read got {direct_count} rows, want 4")
 
+    # 8. Rename. The connector sends the spec's new_table_name, and
+    #    new_namespace_id when the table moves. The new name is written
+    #    unqualified, or from the bucket: with the catalog's own name in front,
+    #    the connector forwards that name as part of the namespace.
+    renamed = f"{ns}.{args.table}_renamed"
+    spark.sql(f"ALTER TABLE {table} RENAME TO {args.table}_renamed")
+    tables = [row[1] for row in spark.sql(f"SHOW TABLES IN {ns}").collect()]
+    print(f"SHOW TABLES after rename -> {tables}")
+    check(any(name.endswith(f"{args.table}_renamed") for name in tables), f"the new name is not listed: {tables}")
+    check(not any(name.endswith(f"${args.table}") for name in tables), f"the old name is still listed: {tables}")
+
+    count = spark.sql(f"SELECT count(*) FROM {renamed}").collect()[0][0]
+    check(count == 4, f"the renamed table reads {count} rows, want 4")
+    rows = spark.sql(f"SELECT id FROM {renamed} WHERE id >= 2 ORDER BY id").collect()
+    check([r[0] for r in rows] == [2, 3, 4], f"a filter on the renamed table returned {rows}")
+    vector = spark.table(renamed).schema["vector"].dataType
+    check(
+        isinstance(vector, ArrayType) and isinstance(vector.elementType, FloatType),
+        f"the renamed table's vector reads as {vector.simpleString()}",
+    )
+
+    spark.sql(f"INSERT INTO {renamed} VALUES (5, 'five', array(5.0f, 6.0f, 7.0f))")
+    count = spark.sql(f"SELECT count(*) FROM {renamed}").collect()[0][0]
+    check(count == 5, f"after writing to the renamed table, {count} rows, want 5")
+
+    # Named after the source, so it is another namespace whatever --namespace is.
+    archive_ns = f"{args.namespace}_archive"
+    archive = f"lance.`{args.bucket}`.{archive_ns}"
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {archive}")
+    spark.sql(f"ALTER TABLE {renamed} RENAME TO `{args.bucket}`.{archive_ns}.{args.table}_moved")
+    count = spark.sql(f"SELECT count(*) FROM {archive}.{args.table}_moved").collect()[0][0]
+    check(count == 5, f"the table moved to another namespace reads {count} rows, want 5")
+    left = [row[1] for row in spark.sql(f"SHOW TABLES IN {ns}").collect()]
+    # SHOW TABLES gives the namespace's identifiers; the table name is the last part.
+    check(
+        f"{args.table}_renamed" not in [name.split("$")[-1] for name in left],
+        f"the moved table is still listed in {ns}: {left}",
+    )
+
+    # Only the catalog entry moved: the dataset is where it was written.
+    moved_count = (
+        spark.read.format("lance")
+        .option("aws_endpoint", args.s3_endpoint)
+        .option("allow_http", "true")
+        .option("aws_access_key_id", args.access_key)
+        .option("aws_secret_access_key", args.secret_key)
+        .option("aws_region", "us-east-1")
+        .load(location)
+        .count()
+    )
+    print(f"after both renames, direct read of {location} -> {moved_count} rows")
+    check(moved_count == 5, f"direct read after the renames got {moved_count} rows, want 5")
+
     spark.stop()
     print("PASS")
     return 0

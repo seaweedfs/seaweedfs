@@ -595,9 +595,19 @@ func (s *Server) handleRenameTable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, codeInvalidInput, err.Error())
 		return
 	}
-	destBucket, destNS, destName, err := identifier(req.NewID).table()
+	if req.NewTableName == "" {
+		writeError(w, r, http.StatusBadRequest, codeInvalidInput, "new_table_name is required")
+		return
+	}
+	// Without new_namespace_id the table stays in its namespace. An empty one
+	// is given, and names the root, which the destination check refuses.
+	dest := append(identifier{bucket}, ns...)
+	if req.NewNamespaceID != nil {
+		dest = append(identifier{}, req.NewNamespaceID...)
+	}
+	destBucket, destNS, destName, err := append(dest, req.NewTableName).table()
 	if err != nil {
-		writeError(w, r, http.StatusBadRequest, codeInvalidInput, "new_id: "+err.Error())
+		writeError(w, r, http.StatusBadRequest, codeInvalidInput, "rename destination: "+err.Error())
 		return
 	}
 	if destBucket != bucket {

@@ -42,15 +42,16 @@ func newIsolationRig(t *testing.T, strict bool, authorityDir, lifecycleDir strin
 }
 
 // startIsolationRig starts the rig's master; self, when not nil, replaces the
-// identity the master sampled from its authority store.
-func startIsolationRig(t *testing.T, strict bool, authorityDir, lifecycleDir string, self *storeident.Identity) *isolationRig {
+// identity the master sampled from its authority store; opts are added to its
+// gRPC server.
+func startIsolationRig(t *testing.T, strict bool, authorityDir, lifecycleDir string, self *storeident.Identity, opts ...grpc.ServerOption) *isolationRig {
 	t.Helper()
 	logs := &syncBuffer{}
 	m, err := New(Config{Listen: "127.0.0.1:0", AuthorityStoreDir: authorityDir, LifecycleStoreDir: lifecycleDir, WorkspaceRPC: true, LifecycleProductLoop: true, LayoutCreateVolume: testLayoutCreateVolume,
 		StrictJournalIsolation: strict, Logger: log.New(logs, "", 0),
 		WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) {
 			return authority.WorkspaceHead{Gen: 9, Epoch: 1, Holder: "node-a/r1", RemoteLSN: 42, Detached: true}, nil
-		}})
+		}, ServerOptions: opts})
 	if err != nil {
 		t.Fatal(err)
 	}
