@@ -195,6 +195,10 @@ func TestOpenAfterPeerRecreateOfOpenFileIsPublished(t *testing.T) {
 			if reopened == old || reopened.isDeleted {
 				t.Errorf("the open shares the removed file's handle (%v) or is marked deleted (%v)", reopened == old, reopened.isDeleted)
 			}
+			attr := &fuse.AttrOut{}
+			if code := wfs.GetAttr(make(chan struct{}), &fuse.GetAttrIn{InHeader: fuse.InHeader{NodeId: found.NodeId}}, attr); code != fuse.OK || attr.Ino != found.NodeId || found.Attr.Ino != found.NodeId {
+				t.Errorf("node id %d: lookup inode number %d, getattr %v inode number %d", found.NodeId, found.Attr.Ino, code, attr.Ino)
+			}
 			if code := appendAndFlush(t, wfs, reopened, 6); code != fuse.OK {
 				t.Fatalf("flush of the append: %v", code)
 			}
