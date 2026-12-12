@@ -16,6 +16,178 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
+// rf3Host is one blockvolume of an RF3 sync-quorum cluster.
+type rf3Host struct {
+	id, rid, data, ctrl, status, nvme, root string
+	d                                       *daemon
+	args                                    []string
+}
+
+// rf3Cluster is an RF3 sync-quorum volume v1 on three blockvolumes and one
+// blockmaster, production binaries.
+type rf3Cluster struct {
+	t      *testing.T
+	h      *plannedHandoffHarness
+	bins   l2bins
+	master *daemon
+	hosts  []*rf3Host
+}
+
+// startRF3SyncQuorum starts the cluster. Ports are random loopback ones, or
+// 16 consecutive ones from SWB_SF_PORT_BASE + offset when the host reserves
+// a range for these tests.
+func startRF3SyncQuorum(t *testing.T, offset int) *rf3Cluster {
+	t.Helper()
+	nextPort := handoffAddress
+	if base, err := strconv.Atoi(os.Getenv("SWB_SF_PORT_BASE")); err == nil && base > 0 {
+		n := base + offset
+		nextPort = func(*testing.T) string { n++; return fmt.Sprintf("127.0.0.1:%d", n-1) }
+	}
+	c := &rf3Cluster{t: t, bins: buildG54Binaries(t), h: &plannedHandoffHarness{dir: t.TempDir(), t: t}}
+	c.h.masterAddr = nextPort(t)
+	c.hosts = make([]*rf3Host, 3)
+	var nodes, placements strings.Builder
+	for i := range c.hosts {
+		id := fmt.Sprintf("s%d", i+1)
+		c.hosts[i] = &rf3Host{id: id, rid: fmt.Sprintf("r%d", i+1), data: nextPort(t), ctrl: nextPort(t), status: nextPort(t), nvme: nextPort(t), root: filepath.Join(c.h.dir, "vol-"+id)}
+		fmt.Fprintf(&nodes, "  - server_id: %s\n    data_addr: %s\n    ctrl_addr: %s\n", id, c.hosts[i].data, c.hosts[i].ctrl)
+		fmt.Fprintf(&placements, "      - server_id: %s\n        replica_id: %s\n", id, c.hosts[i].rid)
+	}
+	spec := filepath.Join(c.h.dir, "cluster-spec.yaml")
+	if err := os.WriteFile(spec, []byte("nodes:\n"+nodes.String()+"volumes:\n  - id: v1\n    size_bytes: 268435456\n    replication_factor: 3\n    placements:\n"+placements.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c.master = c.h.start(t, "blockmaster", c.bins.master,
+		"--authority-store", filepath.Join(c.h.dir, "master", "authority"), "--lifecycle-store", filepath.Join(c.h.dir, "master", "lifecycle"),
+		"--cluster-spec", spec, "--expected-slots-per-volume", "3", "--lifecycle-product-loop-interval", "200ms",
+		"--freshness-window", "2s", "--launcher-replication-ack", "sync-quorum", "--listen", c.h.masterAddr)
+	c.master.waitLog(t, 30*time.Second, "blockmaster: lock acquired")
+	for _, b := range c.hosts {
+		lockDir := b.root + ".locks"
+		if err := os.MkdirAll(lockDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		b.args = []string{"--volume-lock-dir-test-only", lockDir, "--master", c.h.masterAddr, "--server-id", b.id, "--volume-id", "v1",
+			"--replica-id", b.rid, "--data-addr", b.data, "--ctrl-addr", b.ctrl, "--status-addr", b.status,
+			"--durable-root", b.root, "--durable-impl", "walstore", "--durable-blocks", "65536", "--durable-blocksize", "4096",
+			"--heartbeat-interval", "200ms", "--t1-readiness", "--replication-ack", "sync-quorum",
+			"--nvme-listen", b.nvme, "--nvme-subsysnqn", plannedHandoffNQN}
+		b.d = c.h.start(t, "blockvolume-"+b.id, c.bins.volume, b.args...)
+	}
+	return c
+}
+
+func (c *rf3Cluster) others(p *rf3Host) []*rf3Host {
+	var out []*rf3Host
+	for _, b := range c.hosts {
+		if b != p {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// promotedAmong waits for one of cands to serve as primary at epoch.
+func (c *rf3Cluster) promotedAmong(epoch uint64, cands []*rf3Host) *rf3Host {
+	var got *rf3Host
+	poll(c.t, 120*time.Second, fmt.Sprintf("no survivor became primary at epoch %d", epoch), func() bool {
+		for _, b := range cands {
+			if statusIsPrimaryAt(b.status, epoch) {
+				got = b
+				return true
+			}
+		}
+		return false
+	})
+	return got
+}
+
+func (c *rf3Cluster) restart(p *rf3Host) {
+	p.d = c.h.start(c.t, "blockvolume-"+p.id+"-restart", c.bins.volume, p.args...)
+}
+
+// writeUnshipped writes n blocks of fill at LBA 0 into a stopped host's own
+// store with the product's WAL writer and syncs them: the state of a
+// primary that made its writes durable locally and died before shipping
+// them. It returns the store's end.
+func (c *rf3Cluster) writeUnshipped(p *rf3Host, fill byte, n int) uint64 {
+	c.t.Helper()
+	ws, err := storage.OpenWALStore(filepath.Join(p.root, "v1.bin"))
+	if err != nil {
+		c.t.Fatalf("open %s's store: %v", p.rid, err)
+	}
+	if _, err := ws.Recover(); err != nil {
+		c.t.Fatalf("recover %s's store: %v", p.rid, err)
+	}
+	for i := 0; i < n; i++ {
+		if _, err := ws.Write(0, bytes.Repeat([]byte{fill}, 4096)); err != nil {
+			c.t.Fatalf("write %s's unshipped entry: %v", p.rid, err)
+		}
+	}
+	if _, err := ws.Sync(); err != nil {
+		c.t.Fatalf("sync %s's store: %v", p.rid, err)
+	}
+	_, _, head := ws.Boundaries()
+	if err := ws.Close(); err != nil {
+		c.t.Fatalf("close %s's store: %v", p.rid, err)
+	}
+	return head
+}
+
+// gateEvidence is a candidate's answer in the gate's log line: ready,
+// durable end, data epoch, valid table.
+type gateEvidence struct {
+	ready      bool
+	lsn, epoch uint64
+	valid      bool
+}
+
+func parseGateEvidence(line, rid string) (gateEvidence, bool) {
+	re := regexp.MustCompile(`\{` + rid + ` (true|false) (\d+) (\d+) .*? (\d+) (\d+) (true|false) (true|false) \[`)
+	m := re.FindStringSubmatch(line)
+	if m == nil {
+		return gateEvidence{}, false
+	}
+	lsn, _ := strconv.ParseUint(m[3], 10, 64)
+	epoch, _ := strconv.ParseUint(m[4], 10, 64)
+	return gateEvidence{ready: m[1] == "true", lsn: lsn, epoch: epoch, valid: m[7] == "true"}, true
+}
+
+// evidenceBehind waits until the gate's probe of primary reads p from its
+// store (a valid table) and returns p's and q's answers on that line.
+func (c *rf3Cluster) evidenceBehind(primary, p, q *rf3Host) (gateEvidence, gateEvidence) {
+	var pe, qe gateEvidence
+	poll(c.t, 90*time.Second, "the gate never read "+p.rid+" from its store behind "+primary.rid, func() bool {
+		data, _ := os.ReadFile(c.master.log)
+		found := false
+		for _, l := range strings.Split(string(data), "\n") {
+			if !strings.Contains(l, "promotion gate volume=v1 current="+primary.rid) {
+				continue
+			}
+			if e, ok := parseGateEvidence(l, p.rid); ok && e.valid {
+				pe, found = e, true
+				qe, _ = parseGateEvidence(l, q.rid)
+			}
+		}
+		return found
+	})
+	return pe, qe
+}
+
+// logDecision logs the master's promotion decisions on epoch from the line
+// of primary (everything but keep_current).
+func (c *rf3Cluster) logDecision(primary *rf3Host, epoch uint64) {
+	data, err := os.ReadFile(c.master.log)
+	if err != nil {
+		return
+	}
+	for _, l := range strings.Split(string(data), "\n") {
+		if strings.Contains(l, "volume=v1") && (strings.Contains(l, fmt.Sprintf("fencing round at %d", epoch)) || strings.Contains(l, "current="+primary.rid+" ") && strings.Contains(l, "decision=")) && !strings.Contains(l, "keep_current") {
+			c.t.Logf("master: %s", l)
+		}
+	}
+}
+
 // TestSecondFailoverKeepsTheWriteAcknowledgedAtTheSameLSN: a primary's
 // local writes that were never shipped must not win a later failover over
 // an acknowledged write at the same LSN. RF3 sync-quorum, production
@@ -43,85 +215,19 @@ func TestSecondFailoverKeepsTheWriteAcknowledgedAtTheSameLSN(t *testing.T) {
 }
 
 func secondFailoverUnshipped(t *testing.T, unshipped int) {
-	bins := buildG54Binaries(t)
-	// Ports: random loopback ones, or consecutive ones from
-	// SWB_SF_PORT_BASE when the host reserves a range for this test.
-	nextPort := handoffAddress
-	if base, err := strconv.Atoi(os.Getenv("SWB_SF_PORT_BASE")); err == nil && base > 0 {
-		n := base + 20*(unshipped-1) // each run its own 16 ports
-		nextPort = func(*testing.T) string { n++; return fmt.Sprintf("127.0.0.1:%d", n-1) }
-	}
-	h := &plannedHandoffHarness{dir: t.TempDir(), t: t}
-	h.masterAddr = nextPort(t)
-	type host struct {
-		id, rid, data, ctrl, status, nvme, root string
-		d                                       *daemon
-		args                                    []string
-	}
-	hosts := make([]*host, 3)
-	var nodes, placements strings.Builder
-	for i := range hosts {
-		id := fmt.Sprintf("s%d", i+1)
-		hosts[i] = &host{id: id, rid: fmt.Sprintf("r%d", i+1), data: nextPort(t), ctrl: nextPort(t), status: nextPort(t), nvme: nextPort(t), root: filepath.Join(h.dir, "vol-"+id)}
-		fmt.Fprintf(&nodes, "  - server_id: %s\n    data_addr: %s\n    ctrl_addr: %s\n", id, hosts[i].data, hosts[i].ctrl)
-		fmt.Fprintf(&placements, "      - server_id: %s\n        replica_id: %s\n", id, hosts[i].rid)
-	}
-	spec := filepath.Join(h.dir, "cluster-spec.yaml")
-	if err := os.WriteFile(spec, []byte("nodes:\n"+nodes.String()+"volumes:\n  - id: v1\n    size_bytes: 268435456\n    replication_factor: 3\n    placements:\n"+placements.String()), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	master := h.start(t, "blockmaster", bins.master,
-		"--authority-store", filepath.Join(h.dir, "master", "authority"), "--lifecycle-store", filepath.Join(h.dir, "master", "lifecycle"),
-		"--cluster-spec", spec, "--expected-slots-per-volume", "3", "--lifecycle-product-loop-interval", "200ms",
-		"--freshness-window", "2s", "--launcher-replication-ack", "sync-quorum", "--listen", h.masterAddr)
-	master.waitLog(t, 30*time.Second, "blockmaster: lock acquired")
-	for _, b := range hosts {
-		lockDir := b.root + ".locks"
-		if err := os.MkdirAll(lockDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		b.args = []string{"--volume-lock-dir-test-only", lockDir, "--master", h.masterAddr, "--server-id", b.id, "--volume-id", "v1",
-			"--replica-id", b.rid, "--data-addr", b.data, "--ctrl-addr", b.ctrl, "--status-addr", b.status,
-			"--durable-root", b.root, "--durable-impl", "walstore", "--durable-blocks", "65536", "--durable-blocksize", "4096",
-			"--heartbeat-interval", "200ms", "--t1-readiness", "--replication-ack", "sync-quorum",
-			"--nvme-listen", b.nvme, "--nvme-subsysnqn", plannedHandoffNQN}
-		b.d = h.start(t, "blockvolume-"+b.id, bins.volume, b.args...)
-	}
-	others := func(p *host) []*host {
-		var out []*host
-		for _, b := range hosts {
-			if b != p {
-				out = append(out, b)
-			}
-		}
-		return out
-	}
-	promotedAmong := func(epoch uint64, cands []*host) *host {
-		var got *host
-		poll(t, 120*time.Second, fmt.Sprintf("no survivor became primary at epoch %d", epoch), func() bool {
-			for _, b := range cands {
-				if statusIsPrimaryAt(b.status, epoch) {
-					got = b
-					return true
-				}
-			}
-			return false
-		})
-		return got
-	}
+	c := startRF3SyncQuorum(t, 20*(unshipped-1))
 
 	// 1. r1 serves at epoch 1 with both replicas healthy.
-	p := hosts[0]
-	h.waitPrimaryAt(t, p.status, 1)
-	waitPeersHealthyAt(t, p.status, 1, others(p)[0].rid, others(p)[1].rid)
+	p := c.hosts[0]
+	c.h.waitPrimaryAt(t, p.status, 1)
+	waitPeersHealthyAt(t, p.status, 1, c.others(p)[0].rid, c.others(p)[1].rid)
 
-	// 2. r1 is killed.
+	// 2. r1 is killed; A is promoted at 2 among the two survivors; B is
+	// acknowledged.
 	p.d.kill(t)
-
-	// A is promoted at 2 among the two survivors; B is acknowledged.
-	a := promotedAmong(2, others(p))
-	var b *host
-	for _, o := range others(p) {
+	a := c.promotedAmong(2, c.others(p))
+	var b *rf3Host
+	for _, o := range c.others(p) {
 		if o != a {
 			b = o
 		}
@@ -136,78 +242,110 @@ func secondFailoverUnshipped(t *testing.T, unshipped int) {
 	}
 	ca.close()
 
-	// 3. r1's unshipped epoch-1 entries, written into its store while it is
-	// down: what a primary that synced locally and died before shipping holds.
-	stale := bytes.Repeat([]byte{0xee}, 4096)
-	ws, err := storage.OpenWALStore(filepath.Join(p.root, "v1.bin"))
-	if err != nil {
-		t.Fatalf("open r1's store: %v", err)
-	}
-	if _, err := ws.Recover(); err != nil {
-		t.Fatalf("recover r1's store: %v", err)
-	}
-	for i := 0; i < unshipped; i++ {
-		if _, err := ws.Write(0, stale); err != nil {
-			t.Fatalf("write r1's unshipped entry: %v", err)
-		}
-	}
-	if _, err := ws.Sync(); err != nil {
-		t.Fatalf("sync r1's store: %v", err)
-	}
-	_, _, head := ws.Boundaries()
-	if err := ws.Close(); err != nil {
-		t.Fatalf("close r1's store: %v", err)
-	}
+	// 3. r1's unshipped epoch-1 entries.
+	head := c.writeUnshipped(p, 0xee, unshipped)
 	t.Logf("r1's store now ends at LSN %d (%d unshipped epoch-1 entries)", head, unshipped)
 
-	// 4. r1 returns as a replica of A with its unshipped epoch-1 entries.
-	// Wait until the gate's probe of A reads r1 from its store (a valid
-	// table): its answer is the evidence the next decision would use. The
-	// scenario needs r1 holding an epoch-1 entry at or above A's write;
-	// otherwise this run proves nothing and fails as not reached.
-	p.d = h.start(t, "blockvolume-"+p.id+"-restart", bins.volume, p.args...)
-	ev := regexp.MustCompile(`\{` + p.rid + ` (true|false) (\d+) (\d+) .*? (\d+) (\d+) (true|false) (true|false) \[`)
-	bev := regexp.MustCompile(`\{` + b.rid + ` (true|false) (\d+) (\d+) .*? (\d+) (\d+) (true|false) (true|false) \[`)
-	var seen []string
-	var bseen []string
-	poll(t, 90*time.Second, "the gate never read r1 from its store behind "+a.rid, func() bool {
-		data, _ := os.ReadFile(master.log)
-		for _, l := range strings.Split(string(data), "\n") {
-			if !strings.Contains(l, "promotion gate volume=v1 current="+a.rid) {
-				continue
-			}
-			if m := ev.FindStringSubmatch(l); m != nil && m[7] == "true" {
-				seen = m
-				bseen = bev.FindStringSubmatch(l)
-			}
-		}
-		return seen != nil
-	})
-	t.Logf("behind %s, r1 answers ready=%s durable_lsn=%s last_data_epoch=%s table_valid=%s; %s answers %v", a.rid, seen[1], seen[3], seen[4], seen[7], b.rid, bseen)
-	pLSN, _ := strconv.ParseUint(seen[3], 10, 64)
-	pEpoch, _ := strconv.ParseUint(seen[4], 10, 64)
-	var bLSN uint64
-	if bseen != nil {
-		bLSN, _ = strconv.ParseUint(bseen[3], 10, 64)
-	}
-	if pEpoch != 1 || pLSN == 0 || pLSN < bLSN {
-		t.Fatalf("scenario not reached: r1 holds durable_lsn=%d at data epoch %d (want an epoch-1 entry at or above %s's %d)", pLSN, pEpoch, b.rid, bLSN)
+	// 4. r1 returns as a replica of A. The scenario needs r1 holding an
+	// epoch-1 entry at or above B's end; otherwise this run proves nothing
+	// and fails as not reached.
+	c.restart(p)
+	pe, be := c.evidenceBehind(a, p, b)
+	t.Logf("behind %s, r1 answers %+v; %s answers %+v", a.rid, pe, b.rid, be)
+	if pe.epoch != 1 || pe.lsn == 0 || pe.lsn < be.lsn {
+		t.Fatalf("scenario not reached: r1 holds durable_lsn=%d at data epoch %d (want an epoch-1 entry at or above %s's %d)", pe.lsn, pe.epoch, b.rid, be.lsn)
 	}
 
 	// 5. A is killed: whoever is promoted at 3 must hold B.
 	a.d.kill(t)
-	p3 := promotedAmong(3, []*host{p, b})
+	p3 := c.promotedAmong(3, []*rf3Host{p, b})
 	t.Logf("promoted at epoch 3: %s", p3.rid)
-	if data, err := os.ReadFile(master.log); err == nil {
-		for _, l := range strings.Split(string(data), "\n") {
-			if strings.Contains(l, "volume=v1") && (strings.Contains(l, "fencing round at 3") || strings.Contains(l, "current="+a.rid+" ") && strings.Contains(l, "decision=")) && !strings.Contains(l, "keep_current") {
-				t.Logf("master: %s", l)
-			}
-		}
-	}
+	c.logDecision(a, 3)
 	c3 := dialNVMe(t, p3.nvme, plannedHandoffNQN)
 	defer c3.close()
 	if got := c3.read(t, 0, len(acked)); !bytes.Equal(got, acked) {
 		t.Fatalf("the write acknowledged at epoch 2 is lost on %s (LBA 0 reads %#x, want %#x)", p3.rid, got[0], acked[0])
+	}
+}
+
+// TestFigureEightKeepsAnInheritedEntryAcknowledgedAfterAPromotion is Raft's
+// figure 8 on RF3 sync-quorum: an entry of an earlier epoch that a primary
+// inherited and acknowledged before any entry of its own epoch. Ranking
+// survivors by (data epoch, end) alone does not keep it: another survivor's
+// longer tail of a later, failed epoch outranks the replica that took the
+// acknowledgement. The primary must write an entry of its own epoch, on K
+// replicas, before it acknowledges anything.
+//
+//  1. r1 serves at epoch 1 and is killed; one block 0xe1 is written at LBA 0
+//     into its store while it is down (unshipped, epoch 1).
+//  2. Y is promoted at 2 among the other two and killed at once; two blocks
+//     0x22 are written at LBA 0 into its store while it is down (unshipped,
+//     epoch 2).
+//  3. r1 restarts; the epoch-3 round fences r1 and Z. On the epoch-3
+//     primary, LBA 0 is read and a guest Sync (no new write) is issued.
+//  4. If that Sync is acknowledged, what was read is acknowledged. The
+//     epoch-3 primary is killed and Y restarts; whoever is promoted at 4
+//     must read the same bytes at LBA 0. A refused Sync acknowledged
+//     nothing (and is logged).
+func TestFigureEightKeepsAnInheritedEntryAcknowledgedAfterAPromotion(t *testing.T) {
+	c := startRF3SyncQuorum(t, 40)
+
+	// 1. r1 at epoch 1, killed, with an unshipped epoch-1 entry.
+	r1 := c.hosts[0]
+	c.h.waitPrimaryAt(t, r1.status, 1)
+	waitPeersHealthyAt(t, r1.status, 1, c.others(r1)[0].rid, c.others(r1)[1].rid)
+	r1.d.kill(t)
+	t.Logf("r1's store now ends at LSN %d (one unshipped epoch-1 entry)", c.writeUnshipped(r1, 0xe1, 1))
+
+	// 2. Y promoted at 2, killed at once, with two unshipped epoch-2 entries.
+	y := c.promotedAmong(2, c.others(r1))
+	var z *rf3Host
+	for _, o := range c.others(r1) {
+		if o != y {
+			z = o
+		}
+	}
+	y.d.kill(t)
+	t.Logf("%s's store now ends at LSN %d (two unshipped epoch-2 entries)", y.rid, c.writeUnshipped(y, 0x22, 2))
+
+	// 3. r1 restarts; the epoch-3 round fences r1 and Z.
+	c.restart(r1)
+	p3 := c.promotedAmong(3, []*rf3Host{r1, z})
+	t.Logf("promoted at epoch 3: %s", p3.rid)
+	c.logDecision(y, 3)
+	var r3 *rf3Host
+	for _, o := range []*rf3Host{r1, z} {
+		if o != p3 {
+			r3 = o
+		}
+	}
+	cp := dialNVMe(t, p3.nvme, plannedHandoffNQN)
+	read := cp.read(t, 0, 4096)
+	synced := make(chan error, 1)
+	go func() { synced <- cp.tryFlush() }()
+	var syncErr error
+	select {
+	case syncErr = <-synced:
+	case <-time.After(30 * time.Second):
+		syncErr = fmt.Errorf("no answer in 30s")
+	}
+	cp.close()
+	if syncErr != nil {
+		t.Logf("the epoch-3 Sync on %s was not acknowledged (%v): nothing was acknowledged through the inherited entry", p3.rid, syncErr)
+		return
+	}
+	t.Logf("the epoch-3 Sync on %s was acknowledged with LBA 0 = %#x (the other survivor: %s)", p3.rid, read[0], r3.rid)
+
+	// 4. The epoch-3 primary is killed and Y restarts: the epoch-4 primary
+	// must hold what the epoch-3 Sync acknowledged.
+	p3.d.kill(t)
+	c.restart(y)
+	p4 := c.promotedAmong(4, []*rf3Host{r3, y})
+	t.Logf("promoted at epoch 4: %s", p4.rid)
+	c.logDecision(p3, 4)
+	c4 := dialNVMe(t, p4.nvme, plannedHandoffNQN)
+	defer c4.close()
+	if got := c4.read(t, 0, 4096); !bytes.Equal(got, read) {
+		t.Fatalf("what the epoch-3 Sync acknowledged is lost on %s (LBA 0 reads %#x, want %#x)", p4.rid, got[0], read[0])
 	}
 }
