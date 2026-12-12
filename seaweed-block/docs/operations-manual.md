@@ -1229,12 +1229,13 @@ its delete does not release it.
 
 **What you see:** the volume delete answers `"state":"deleted"`, but `ops chunk snapshot-delete` of the source
 snapshot keeps answering `snapshot_has_dependents` (exit 1). Right after the delete, `ops chunk snapshots --volume
-v1` still lists the deleted volume as `v2-<id8>` under the source snapshot's `dependents`.
+v1 --master 127.0.0.1:9180 --chunk-filer 127.0.0.1:18888` still lists the deleted volume as `v2-<id8>` under the
+source snapshot's `dependents`.
 
 **What you do:** check this right after the volume delete, and release the deleted volume from its source before
-you remove it from the cluster spec (section 6, step 4). After that step's restart, once its lease floor has passed
-(about 50 seconds with the default lease settings), blockmaster retires the volume and no longer knows its name, and
-the release answers `volume_not_found`:
+you remove it from the cluster spec (section 6, step 4). From v1.1.1, after that step's restart, once its lease
+floor has passed (about 50 seconds with the default lease settings), blockmaster retires the volume and no longer
+knows its name, and the release answers `volume_not_found`:
 
 ```sh
 sw-block ops chunk release --master 127.0.0.1:9180 --source v1 --target v2 --chunk-filer 127.0.0.1:18888
