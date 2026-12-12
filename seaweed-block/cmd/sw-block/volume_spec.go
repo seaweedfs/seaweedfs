@@ -109,33 +109,40 @@ func (v volumeSpec) extraArgs() string {
 }
 
 // settingsChunkTLS is the SeaweedFS TLS files a volume's settings name in
-// SWB_VOLUME_EXTRA_ARGS (extraArgs, or a hand edit in any form blockvolume's
-// flags accept: -name or --name, then =value or the next word); zero when
-// they name none.
+// SWB_VOLUME_EXTRA_ARGS (extraArgs, or a hand edit), read as blockvolume's
+// stdlib flags read them: -name or --name, then =value or, unless the flag is
+// a bool, the next word; parsing ends at "--" or the first word that is not a
+// flag. Zero when they name none.
 func settingsChunkTLS(e map[string]string) link.TLSFiles {
 	var t link.TLSFiles
 	files := map[string]*string{"chunk-tls-cert": &t.Cert, "chunk-tls-key": &t.Key, "chunk-ca": &t.CA}
 	w := strings.Fields(e["SWB_VOLUME_EXTRA_ARGS"])
 	for i := 0; i < len(w); i++ {
 		name, ok := strings.CutPrefix(w[i], "-")
-		if !ok {
-			continue
+		if !ok || name == "" || name == "-" {
+			break
 		}
 		name, val, eq := strings.Cut(strings.TrimPrefix(name, "-"), "=")
-		p := files[name]
-		if p == nil {
-			continue
-		}
-		if !eq {
+		if !eq && !blockvolumeBoolFlags[name] {
 			if i+1 == len(w) {
 				break
 			}
 			i++
 			val = w[i]
 		}
-		*p = val
+		if p := files[name]; p != nil {
+			*p = val
+		}
 	}
 	return t
+}
+
+var blockvolumeBoolFlags = map[string]bool{
+	"allow-external-iscsi-bind": true, "allow-external-nvme-bind": true, "allow-external-status-bind": true,
+	"chunk-control-endpoint": true, "chunk-detach-plain-supported": true, "chunk-detach-precopy": true,
+	"chunk-maintenance-gc": true, "durable-wal-multiblock-records": true, "durable-wal-recovery-test-disable-flusher": true,
+	"runtime-rebuild-endpoint": true, "status-recovery": true, "t0-print-ready": true, "t1-readiness": true,
+	"version": true, "workspace-lease": true,
 }
 
 // renderEnv is a settings file: KEY=VALUE lines in key order, each value

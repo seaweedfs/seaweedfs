@@ -7,6 +7,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -712,18 +715,69 @@ func TestSettingsChunkTLSReadsWhatBlockvolumeReads(t *testing.T) {
 		"--layout-id L --chunk-tls-cert=/c --chunk-tls-key=/k --chunk-ca=/a",
 		"-layout-id=L -chunk-tls-cert /c -chunk-tls-key=/k --chunk-ca /a",
 		"--layout-id L --chunk-tls-cert /old --chunk-tls-key /k --chunk-ca=/a --chunk-tls-cert=/c",
+		"--layout-id L --chunk-tls-cert /c --chunk-tls-key /k --chunk-ca /a -- --chunk-tls-cert=/unused",
+		"--layout-id L --chunk-collection --chunk-tls-cert=/unused",
+		"--layout-id L --log-level debug --chunk-tls-cert /c --chunk-tls-key /k --chunk-ca /a",
+		"--layout-id L --status-recovery --chunk-tls-cert /c --chunk-tls-key /k --chunk-ca /a",
+		"--layout-id L --status-recovery=true --chunk-tls-cert=/c --chunk-tls-key=/k --chunk-ca=/a",
+		"--layout-id L --status-recovery true --chunk-tls-cert /c --chunk-tls-key /k --chunk-ca /a",
+		"--layout-id L - --chunk-tls-cert /c --chunk-tls-key /k --chunk-ca /a",
 	} {
 		fs := flag.NewFlagSet("blockvolume", flag.ContinueOnError)
-		var filer, path, collection, replication, layoutID string
+		fs.SetOutput(io.Discard)
+		var filer, path, collection, replication, layoutID, logLevel string
 		var want link.TLSFiles
 		chunkstore.RegisterSWFSFlags(fs, &filer, &path, &collection, &replication, &want)
 		fs.StringVar(&layoutID, "layout-id", "", "")
-		if err := fs.Parse(strings.Fields(extra)); err != nil || fs.NArg() != 0 {
-			t.Fatalf("blockvolume's flags refuse %q: %v %v", extra, err, fs.Args())
+		fs.StringVar(&logLevel, "log-level", "", "")
+		for name := range blockvolumeBoolFlags {
+			fs.Bool(name, false, "")
+		}
+		if err := fs.Parse(strings.Fields(extra)); err != nil {
+			t.Fatalf("blockvolume's flags refuse %q: %v", extra, err)
 		}
 		if got := settingsChunkTLS(map[string]string{"SWB_VOLUME_EXTRA_ARGS": extra}); got != want {
 			t.Errorf("%q: settings name TLS files %+v; blockvolume reads %+v", extra, got, want)
 		}
+	}
+}
+
+// settingsChunkTLS knows which of blockvolume's flags take no value word.
+func TestBlockvolumeBoolFlagsAreBlockvolumes(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("..", "blockvolume", "*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	fset := token.NewFileSet()
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || (sel.Sel.Name != "Bool" && sel.Sel.Name != "BoolVar") {
+				return true
+			}
+			for _, a := range call.Args {
+				if lit, ok := a.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					got[strings.Trim(lit.Value, "\"`")] = true
+					break
+				}
+			}
+			return true
+		})
+	}
+	if len(got) == 0 || fmt.Sprint(got) != fmt.Sprint(blockvolumeBoolFlags) {
+		t.Fatalf("blockvolume's bool flags %v; settingsChunkTLS knows %v", got, blockvolumeBoolFlags)
 	}
 }
 
