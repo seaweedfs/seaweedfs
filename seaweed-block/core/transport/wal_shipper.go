@@ -884,11 +884,11 @@ func (s *WalShipper) DrainBacklog(ctx context.Context) error {
 		// holds).
 		var emitted bool
 		var hardErr error
-		var iterEmitCount uint64
+		var iterEmitCount, last uint64
 		scanErr := s.substrate.ScanLBAs(cursor, func(e storage.RecoveryEntry) error {
 			s.shipMu.Lock()
 			defer s.shipMu.Unlock()
-			if s.mode != ModeBacklog || e.LSN <= s.cursor {
+			if s.mode != ModeBacklog || s.sentLocked(e.LSN, last) {
 				return nil // mode flipped or already-emitted; skip
 			}
 			if err := s.emit(EmitKindBacklog, e.LBA, e.LSN, e.Data); err != nil {
@@ -896,7 +896,7 @@ func (s *WalShipper) DrainBacklog(ctx context.Context) error {
 				hardErr = fmt.Errorf("walshipper: backlog emit lsn=%d: %w", e.LSN, err)
 				return err
 			}
-			s.cursor = e.LSN
+			s.cursor, last = e.LSN, e.LSN
 			s.updateLagLocked()
 			emitted = true
 			iterEmitCount++
