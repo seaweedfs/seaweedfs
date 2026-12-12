@@ -426,7 +426,7 @@ volume or prove frontend readiness.
 | `SW_BLOCK_ISCSI_CHAP_USERNAME`, `SW_BLOCK_ISCSI_CHAP_SECRET` | `--iscsi-chap-username`, `--iscsi-chap-secret` | empty | Target-side CHAP; requires `--iscsi-listen` |
 | `SWB_REPLICATION_ACK` | `--replication-ack` | `best-effort` | `best-effort`, `sync-quorum` or `sync-all` |
 | `SWB_WAL_RETENTION_LSNS` | `--wal-retention-lsns` | `0` | walstore: WAL kept past the checkpoint for catch-up |
-| `SWB_RECOVERY_MODE` | `--recovery-mode` | `legacy` | `dual-lane` rebuilds a replica that fell behind the primary's WAL; `legacy` refuses that rebuild and the replica stays degraded (`legacy_rebuild_refused`) |
+| `SWB_RECOVERY_MODE` | `--recovery-mode` | `legacy` | `dual-lane` rebuilds a replica that fell behind the primary's WAL; `legacy` refuses that rebuild and the replica stays degraded (`legacy_rebuild_refused`). Set `dual-lane` on the primary and on its replicas: a dual-lane replica also listens on its data port + 1, which the primary must reach |
 | `SWB_DEGRADED_PROBE_INTERVAL` | `--degraded-probe-interval` | `0` (off) | Degraded-peer probe interval |
 | `SWB_DEGRADED_PROBE_COOLDOWN_BASE` / `_CAP` | `--degraded-probe-cooldown-base` / `-cap` | `5s` / `60s` | Per-peer probe backoff |
 | `SWB_CHUNK_FILER` | `--chunk-filer` | empty | SeaweedFS filer gRPC address; required with `walstore-chunk` |
