@@ -193,6 +193,11 @@ func TestCancelledAdmissionsLeaveAtMostOneProjectionRead(t *testing.T) {
 			t.Fatalf("admission %d: %v; want context.Canceled", i, a.err)
 		}
 	}
+	select { // the read's goroutine may enter the view after every admission ended
+	case <-v.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("read 1 never started")
+	}
 	if got := v.most.Load(); got != 1 {
 		t.Fatalf("%d projection reads in progress at once; want 1", got)
 	}
