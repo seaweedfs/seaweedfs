@@ -763,6 +763,10 @@ A deleted name is never created again. To delete the restored volume `v2`:
      from status, and `ops workspace show` no longer knowing the name): the committed reservation stays after
      retirement, and the delete's `"state":"deleted"` answer comes before it.
 
+   **Before step 4, if the volume was restored from a snapshot:** check that its source snapshot no longer lists it,
+   and release it if it does (section 11, "After deleting a restored volume"). Once blockmaster retires the volume
+   after step 4, nothing can release it, and the source snapshot stays undeletable.
+
 4. **Remove the volume from the cluster spec** (edit it as root, as in section 2), restart blockmaster, and remove the
    settings file on the host that runs the volume now. On a host the volume moved away from (appendix B step 3), the
    file is already gone. If it was the last volume, leave the `volumes:` key with no entries (`volumes: []`):
@@ -1212,7 +1216,9 @@ second snapshot delete on the same volume answers `layout_busy` until that pass 
 **What you do:** while the holder logs that line, run a cut on the volume, for example
 `sw-block ops chunk cut --volume v1 --status-addr 127.0.0.1:9203`. A cut that publishes, finds nothing to publish,
 fails or aborts ends the wait, and the pending cleaning pass runs. A snapshot deleted before the restart starts no
-pass, so a cut does not reclaim its space; the next scheduled pass does. A cut that is refused (for example while the
+pass, so a cut does not reclaim its space; the next scheduled pass does, but none runs with
+`--chunk-maintenance-interval 0` (no pass at all), and a pass cleans nothing with `--chunk-maintenance-gc=false`. A
+cut that is refused (for example while the
 volume reconciles) does not end it; the pass then runs when the interval ends. Or wait for the interval.
 
 ### After deleting a restored volume: its source snapshot keeps the dependent
@@ -1226,8 +1232,9 @@ snapshot keeps answering `snapshot_has_dependents` (exit 1). Right after the del
 v1` still lists the deleted volume as `v2-<id8>` under the source snapshot's `dependents`.
 
 **What you do:** check this right after the volume delete, and release the deleted volume from its source before
-you remove it from the cluster spec (section 6, step 4). After that step blockmaster retires the volume and no longer
-knows its name, and the release answers `volume_not_found`:
+you remove it from the cluster spec (section 6, step 4). After that step's restart, once its lease floor has passed
+(about 50 seconds with the default lease settings), blockmaster retires the volume and no longer knows its name, and
+the release answers `volume_not_found`:
 
 ```sh
 sw-block ops chunk release --master 127.0.0.1:9180 --source v1 --target v2 --chunk-filer 127.0.0.1:18888
@@ -1235,8 +1242,9 @@ sw-block ops chunk release --master 127.0.0.1:9180 --source v1 --target v2 --chu
 
 It answers `"state":"released"`. Then run the snapshot delete again with the same request id.
 
-Once the volume is out of the cluster spec, no `sw-block` command can release it: `release` and `volume-delete` both
-look the name up at blockmaster. Adding the name back to the spec does not help: blockmaster gives the new volume a
+Once blockmaster has retired the volume, no `sw-block` command can release it: `release` and `volume-delete` both
+look the name up at blockmaster. Until then (`ops workspace show --volume v2` still answers `volume is being
+deleted`) the release still works. Adding the name back to the spec does not help: blockmaster gives the new volume a
 new layout id, and `release` then acts on the new volume, not on the old dependent. The source snapshot stays
 undeletable and keeps its chunks.
 
