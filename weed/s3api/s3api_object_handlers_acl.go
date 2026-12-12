@@ -78,6 +78,13 @@ func (s3a *S3ApiServer) GetObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	} else {
 		// Handle regular (non-versioned) object ACL retrieval
 		entry, err = s3a.fetchObjectEntryRequired(bucket, object)
+		if err == nil {
+			if err = checkKeyEntry(entry, object); errors.Is(err, errDirectoryKeyHoldsObject) {
+				// "dir/" is the directory the object "dir" has other keys under,
+				// with no ACL of its own, as its HEAD shows.
+				entry, err = bareDirectoryView(entry), nil
+			}
+		}
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) {
 				s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
@@ -198,9 +205,16 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	} else {
 		// Handle regular (non-versioned) object ACL modification
 		entry, err = s3a.fetchObjectEntryRequired(bucket, object)
+		if err == nil {
+			err = checkKeyEntry(entry, object)
+		}
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) {
 				s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+				return
+			}
+			if errors.Is(err, errDirectoryKeyHoldsObject) {
+				s3err.WriteErrorResponse(w, r, s3err.ErrExistingObjectIsFile)
 				return
 			}
 			glog.Errorf("PutObjectAclHandler: error checking object %s/%s: %v", bucket, object, err)
@@ -314,8 +328,13 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	var previousACL []byte
 	nullVersion := versioningConfigured && !versionFile
 	updated, logTsNs, err := s3a.updateObjectEntry(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, versionFile, func(current *filer_pb.Entry) (bool, error) {
-		if nullVersion {
+		switch {
+		case nullVersion:
 			if err := nullVersionGone(current, object); err != nil {
+				return false, err
+			}
+		case !versioningConfigured:
+			if err := checkKeyEntry(current, object); err != nil {
 				return false, err
 			}
 		}
@@ -340,6 +359,8 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 			s3err.WriteErrorResponse(w, r, s3err.ErrorCode(refused))
 		case errors.Is(err, filer_pb.ErrNotFound):
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+		case errors.Is(err, errDirectoryKeyHoldsObject):
+			s3err.WriteErrorResponse(w, r, s3err.ErrExistingObjectIsFile)
 		case errors.Is(err, errObjectWrittenDuringUpdate):
 			glog.V(1).Infof("PutObjectAclHandler: %s/%s: %v", bucket, object, err)
 			s3err.WriteErrorResponse(w, r, s3err.ErrOperationAborted)

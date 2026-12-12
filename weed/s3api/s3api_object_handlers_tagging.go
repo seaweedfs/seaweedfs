@@ -77,10 +77,10 @@ func (s3a *S3ApiServer) GetObjectTaggingHandler(w http.ResponseWriter, r *http.R
 		// Handle regular (non-versioned) object tagging retrieval
 		entry, err = s3a.getObjectEntryRoutedByKey(bucket, object)
 		if err == nil {
-			if err = checkTaggedEntry(entry, object); errors.Is(err, errDirectoryKeyHoldsObject) {
+			if err = checkKeyEntry(entry, object); errors.Is(err, errDirectoryKeyHoldsObject) {
 				// "dir/" is the directory the object "dir" has other keys under,
 				// with no tags of its own, as its HEAD shows.
-				entry, err = &filer_pb.Entry{Name: entry.Name, IsDirectory: true}, nil
+				entry, err = bareDirectoryView(entry), nil
 			}
 		}
 		if err != nil {
@@ -223,7 +223,7 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 
 		// Each entry the update reads is checked again, as the one above was.
 		updated, logTsNs, err := s3a.setTags(s3a.routableWriteOwner(bucket, object), dir, name, tags, false, func(entry *filer_pb.Entry) error {
-			if err := checkTaggedEntry(entry, object); err != nil {
+			if err := checkKeyEntry(entry, object); err != nil {
 				return err
 			}
 			return refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, putAction, entry.Extended, "PutObjectTaggingHandler"))
@@ -348,7 +348,7 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 		}
 
 		updated, logTsNs, err := s3a.rmTags(s3a.routableWriteOwner(bucket, object), dir, name, false, func(entry *filer_pb.Entry) error {
-			if err := checkTaggedEntry(entry, object); err != nil {
+			if err := checkKeyEntry(entry, object); err != nil {
 				return err
 			}
 			return refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, deleteAction, entry.Extended, "DeleteObjectTaggingHandler"))

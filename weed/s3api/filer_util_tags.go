@@ -36,37 +36,11 @@ func (s3a *S3ApiServer) getTags(parentDirectoryPath string, entryName string) (t
 	return
 }
 
-// errDirectoryKeyHoldsObject answers a tagging request on a "dir/" key whose
-// directory entry holds the object "dir" (see isDirectoryMarkerEntry) rather
-// than a marker: the entry's tags are that object's, and "dir/" has none there.
-var errDirectoryKeyHoldsObject = errors.New("the directory entry holds the object named without the trailing slash")
-
-// checkTaggedEntry reports whether entry, which the key object resolved to, keeps
-// that key's tags. A "dir/" key keeps them on its directory marker: a file "dir"
-// means the key does not exist, and a directory holding the object "dir" keeps
-// none for it. A key without the slash names no object on a bare directory, whose
-// tags are the marker's.
-func checkTaggedEntry(entry *filer_pb.Entry, object string) error {
-	if !strings.HasSuffix(object, "/") {
-		if isBareDirectory(entry) {
-			return filer_pb.ErrNotFound
-		}
-		return nil
-	}
-	switch {
-	case !entry.IsDirectory:
-		return filer_pb.ErrNotFound
-	case !isDirectoryMarkerEntry(entry):
-		return errDirectoryKeyHoldsObject
-	}
-	return nil
-}
-
 // setTags replaces the tags kept on the entry parentDirectoryPath/entryName and
 // returns the entry as updated, with the filer's stamp of the update. check, run
 // on every entry the update reads (see updateObjectEntry), refuses an entry: a
 // "dir/" key whose entry holds the object "dir" gets errDirectoryKeyHoldsObject
-// from checkTaggedEntry, and the entry is left alone.
+// from checkKeyEntry, and the entry is left alone.
 func (s3a *S3ApiServer) setTags(owner pb.ServerAddress, parentDirectoryPath string, entryName string, tags map[string]string, versionFile bool, check func(entry *filer_pb.Entry) error) (entry *filer_pb.Entry, logTsNs int64, err error) {
 	return s3a.updateTags(owner, parentDirectoryPath, entryName, versionFile, check, func(extended map[string][]byte) bool {
 		for k := range extended {
