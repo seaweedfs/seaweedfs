@@ -773,15 +773,20 @@ A deleted name is never created again. To delete the restored volume `v2`:
 
    First, on that host, remove the volume's local data. The delete removes the volume from SeaweedFS only: its
    holder's directory `<durable root>/v2-<id8>` stays on the host, about the volume's size. Remove exactly the
-   directory the delete's answer names (`"volume":"v2-<id8>"`), and only while the unit is not running:
+   directory the delete's answer names (`"volume":"v2-<id8>"`), and only while the unit is not running. Set
+   `expected_mount` to the mount point configured for the durable filesystem at setup (section 0, step 3). Use `/`
+   only if you configured the volume to use the root filesystem.
 
    ```sh
+   expected_mount='<configured mount point>'
    state=$(systemctl is-active sw-blockvolume@v2)
    case "$state" in
      inactive|failed)
        root=$(sudo systemd-run --quiet --wait --pipe --collect --uid=sw-block --gid=sw-block \
          --property=EnvironmentFile=/etc/sw-block/volumes/v2.env /usr/bin/printenv SWB_DURABLE_ROOT) &&
-       test -n "$root" &&
+       test -n "$root" && sudo test -d "$root" &&
+       mounted_at=$(sudo findmnt --noheadings --list --output TARGET --target "$root") &&
+       test "$mounted_at" = "$expected_mount" &&
        dir="$root/v2-<id8>" &&
        {
          if sudo test -d "$dir" && sudo test ! -L "$dir"; then
@@ -790,14 +795,15 @@ A deleted name is never created again. To delete the restored volume `v2`:
            sudo test ! -e "$dir" && sudo test ! -L "$dir"
          fi
        } && sudo rm /etc/sw-block/volumes/v2.env ||
-       echo "cleanup incomplete: check the data directory and /etc/sw-block/volumes/v2.env" ;;
+       echo "cleanup incomplete: check the expected mount, the data directory and /etc/sw-block/volumes/v2.env" ;;
      *) echo "unit is $state: nothing removed" ;;
    esac
    ```
 
    The transient unit reads `SWB_DURABLE_ROOT` with the same `EnvironmentFile` quoting rules as the holder. The
-   settings file goes only after the directory is gone. If removing the settings file fails after the directory is
-   gone, fix the cause and rerun the snippet. It skips the absent directory and retries removing the settings file.
+   snippet checks that the durable root is on the expected mount before removing anything. If the filesystem is
+   missing, mount it and rerun. If removing the settings file fails after the directory is gone, fix the cause and
+   rerun. With the expected filesystem mounted, the snippet skips the absent directory and retries the settings file.
 
    Never remove a directory the answer did not name: another volume's directory beside it is live data.
    `ops workspace show` answers `volume is being deleted` for `v2` until blockmaster retires the volume (step 3;
