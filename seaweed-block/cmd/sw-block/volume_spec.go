@@ -109,19 +109,31 @@ func (v volumeSpec) extraArgs() string {
 }
 
 // settingsChunkTLS is the SeaweedFS TLS files a volume's settings name in
-// SWB_VOLUME_EXTRA_ARGS (extraArgs); zero when they name none.
+// SWB_VOLUME_EXTRA_ARGS (extraArgs, or a hand edit in any form blockvolume's
+// flags accept: -name or --name, then =value or the next word); zero when
+// they name none.
 func settingsChunkTLS(e map[string]string) link.TLSFiles {
 	var t link.TLSFiles
+	files := map[string]*string{"chunk-tls-cert": &t.Cert, "chunk-tls-key": &t.Key, "chunk-ca": &t.CA}
 	w := strings.Fields(e["SWB_VOLUME_EXTRA_ARGS"])
-	for i := 0; i+1 < len(w); i++ {
-		switch w[i] {
-		case "--chunk-tls-cert":
-			t.Cert = w[i+1]
-		case "--chunk-tls-key":
-			t.Key = w[i+1]
-		case "--chunk-ca":
-			t.CA = w[i+1]
+	for i := 0; i < len(w); i++ {
+		name, ok := strings.CutPrefix(w[i], "-")
+		if !ok {
+			continue
 		}
+		name, val, eq := strings.Cut(strings.TrimPrefix(name, "-"), "=")
+		p := files[name]
+		if p == nil {
+			continue
+		}
+		if !eq {
+			if i+1 == len(w) {
+				break
+			}
+			i++
+			val = w[i]
+		}
+		*p = val
 	}
 	return t
 }

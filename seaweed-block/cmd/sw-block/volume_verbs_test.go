@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/auth/authtest"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
@@ -698,6 +700,30 @@ func TestVolumeStartTLSFlags(t *testing.T) {
 	plain.LayoutID = v.LayoutID
 	if got := plain.env()["SWB_VOLUME_EXTRA_ARGS"]; got != "--layout-id "+plain.LayoutID {
 		t.Fatalf("a volume without TLS has SWB_VOLUME_EXTRA_ARGS %q; want only its layout id, as an earlier release wrote", got)
+	}
+}
+
+// A hand-edited SWB_VOLUME_EXTRA_ARGS names the TLS files to restore and its
+// abort as blockvolume's own flags read them, in every form they accept.
+func TestSettingsChunkTLSReadsWhatBlockvolumeReads(t *testing.T) {
+	for _, extra := range []string{
+		"--layout-id L",
+		"--layout-id L --chunk-tls-cert /c --chunk-tls-key /k --chunk-ca /a",
+		"--layout-id L --chunk-tls-cert=/c --chunk-tls-key=/k --chunk-ca=/a",
+		"-layout-id=L -chunk-tls-cert /c -chunk-tls-key=/k --chunk-ca /a",
+		"--layout-id L --chunk-tls-cert /old --chunk-tls-key /k --chunk-ca=/a --chunk-tls-cert=/c",
+	} {
+		fs := flag.NewFlagSet("blockvolume", flag.ContinueOnError)
+		var filer, path, collection, replication, layoutID string
+		var want link.TLSFiles
+		chunkstore.RegisterSWFSFlags(fs, &filer, &path, &collection, &replication, &want)
+		fs.StringVar(&layoutID, "layout-id", "", "")
+		if err := fs.Parse(strings.Fields(extra)); err != nil || fs.NArg() != 0 {
+			t.Fatalf("blockvolume's flags refuse %q: %v %v", extra, err, fs.Args())
+		}
+		if got := settingsChunkTLS(map[string]string{"SWB_VOLUME_EXTRA_ARGS": extra}); got != want {
+			t.Errorf("%q: settings name TLS files %+v; blockvolume reads %+v", extra, got, want)
+		}
 	}
 }
 
