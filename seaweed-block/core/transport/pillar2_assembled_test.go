@@ -407,6 +407,7 @@ func TestPillar2B_LiveWrites_HighPressure_BarrierIntegrity(t *testing.T) {
 	// replication that follows the session (when the base lane and seal
 	// finish before the first push, every push is refused); an accepted
 	// push past the cut breaks the atomic-seal contract.
+	atOrBelowCut := 0
 	for lba, lsn := range pushLSN {
 		_, accepted := acceptedLBA[lba]
 		if lsn > res.AchievedLSN {
@@ -415,6 +416,7 @@ func TestPillar2B_LiveWrites_HighPressure_BarrierIntegrity(t *testing.T) {
 			}
 			continue
 		}
+		atOrBelowCut++
 		pd, err := primary.Read(lba)
 		if err != nil {
 			t.Fatalf("primary.Read lba=%d: %v", lba, err)
@@ -435,6 +437,9 @@ func TestPillar2B_LiveWrites_HighPressure_BarrierIntegrity(t *testing.T) {
 		t.Errorf("post-session coord.Phase=%s want Idle", got)
 	}
 
-	t.Logf("§6.3 Path B pillar2-B (serialized): backlog=%d totalPushes=%d accepted=%d rejected=%d achievedLSN=%d replica.H=%d",
-		backlogN, totalPushes, len(acceptedLBA), rejectedN, res.AchievedLSN, replicaH)
+	if atOrBelowCut == 0 {
+		t.Logf("no push at or below the cut: this run checked no live write, only the backlog")
+	}
+	t.Logf("§6.3 Path B pillar2-B (serialized): backlog=%d totalPushes=%d atOrBelowCut=%d accepted=%d rejected=%d achievedLSN=%d replica.H=%d",
+		backlogN, totalPushes, atOrBelowCut, len(acceptedLBA), rejectedN, res.AchievedLSN, replicaH)
 }
