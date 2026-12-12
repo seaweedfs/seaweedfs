@@ -130,6 +130,73 @@ func TestListObjectVersionsNestedListError(t *testing.T) {
 	}
 }
 
+// A null object's reads of its .versions sibling decide whether it is listed and
+// whether it is latest, so a failed read must not list it as if the sibling were absent.
+func TestListObjectVersionsNullObjectSiblingReadError(t *testing.T) {
+	unavailable := status.Error(codes.Unavailable, "filer unavailable")
+	plainFile := &filer_pb.Entry{Name: "a", Attributes: &filer_pb.FuseAttributes{}}
+	versionedFile := &filer_pb.Entry{Name: "a", Attributes: &filer_pb.FuseAttributes{},
+		Extended: map[string][]byte{s3_constants.ExtVersionIdKey: []byte("null")}}
+	cases := []struct {
+		name      string
+		file      *filer_pb.Entry
+		lookupErr bool
+		siblingNo bool
+	}{
+		{name: "lookup", file: plainFile, lookupErr: true},
+		{name: "version list", file: plainFile},
+		{name: "latest scan", file: versionedFile, siblingNo: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, readErr := range []error{unavailable, filer_pb.ErrNotFound} {
+				sibling := versionedDir("a", "a1")
+				if tc.siblingNo {
+					sibling = versionedDir("a", "")
+				}
+				failedSiblingList := false
+				var versions []interface{}
+				vc := &versionCollector{
+					s3a:              &S3ApiServer{option: &S3ApiServerOption{BucketsPath: "/buckets"}},
+					bucket:           "b",
+					processedObjects: map[string]bool{},
+					seenVersionIds:   map[string]bool{},
+					allVersions:      &versions,
+					list: func(dir, prefix, start string, inclusive bool, limit uint32) ([]*filer_pb.Entry, bool, error) {
+						switch dir {
+						case "/buckets/b":
+							return []*filer_pb.Entry{tc.file, sibling}, true, nil
+						case "/buckets/b/a.versions":
+							if !tc.lookupErr && !failedSiblingList {
+								failedSiblingList = true
+								return nil, false, readErr
+							}
+							return []*filer_pb.Entry{versionFile("a1", false)}, true, nil
+						}
+						t.Fatalf("unexpected list of %s", dir)
+						return nil, false, nil
+					},
+					getEntry: func(dir, name string) (*filer_pb.Entry, error) {
+						require.Equal(t, "a.versions", name)
+						if tc.lookupErr {
+							return nil, readErr
+						}
+						return sibling, nil
+					},
+				}
+				err := vc.collectVersions("/buckets/b", "")
+				if readErr == unavailable {
+					require.ErrorIs(t, err, unavailable)
+					continue
+				}
+				require.NoError(t, err)
+				require.NotEmpty(t, versions)
+				require.Equal(t, "null", versions[0].(*VersionEntry).VersionId)
+			}
+		})
+	}
+}
+
 func itemId(item versionListItem) string {
 	return item.key + ":" + item.versionId
 }

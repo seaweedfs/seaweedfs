@@ -853,23 +853,23 @@ func (vc *versionCollector) processExplicitDirectory(entryPath string, entry *fi
 }
 
 // processRegularFile handles a regular file entry (pre-versioning or suspended-versioning object)
-func (vc *versionCollector) processRegularFile(currentPath, entryPath string, entry *filer_pb.Entry) {
+func (vc *versionCollector) processRegularFile(currentPath, entryPath string, entry *filer_pb.Entry) error {
 	objectKey := entryPath
 	normalizedObjectKey := s3_constants.NormalizeObjectKey(objectKey)
 
 	// Skip files before keyMarker
 	if vc.shouldSkipObjectForMarker(normalizedObjectKey) {
-		return
+		return nil
 	}
 
 	// For keyMarker match, skip if this null version was already returned
 	if vc.shouldSkipVersionForMarker(normalizedObjectKey, "null") {
-		return
+		return nil
 	}
 
 	// Skip if already processed via .versions directory
 	if vc.processedObjects[objectKey] || vc.processedObjects[normalizedObjectKey] {
-		return
+		return nil
 	}
 
 	// Check if this file has version metadata
@@ -878,17 +878,21 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 	// Check if a .versions directory exists for this object
 	versionsEntryName := entry.Name + s3_constants.VersionsFolder
 	versionsDirEntry, versionsErr := vc.getEntry(currentPath, versionsEntryName)
+	if versionsErr != nil && !isFilerNotFound(versionsErr) {
+		return versionsErr
+	}
 	if versionsErr == nil && !hasVersionMeta {
 		// .versions exists but file has no version metadata - check for null version in .versions
 		versions, err := vc.getObjectVersionList(normalizedObjectKey, versionsDirEntry)
-		if err == nil {
-			for _, v := range versions {
-				if v.VersionId == "null" {
-					// Null version exists in .versions, skip this file
-					vc.processedObjects[objectKey] = true
-					vc.processedObjects[normalizedObjectKey] = true
-					return
-				}
+		if err != nil && !isFilerNotFound(err) {
+			return err
+		}
+		for _, v := range versions {
+			if v.VersionId == "null" {
+				// Null version exists in .versions, skip this file
+				vc.processedObjects[objectKey] = true
+				vc.processedObjects[normalizedObjectKey] = true
+				return nil
 			}
 		}
 	}
@@ -896,7 +900,7 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 	// Check for duplicate
 	versionKey := normalizedObjectKey + ":null"
 	if vc.seenVersionIds[versionKey] {
-		return
+		return nil
 	}
 	vc.seenVersionIds[versionKey] = true
 
@@ -910,7 +914,11 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 		if len(versionsDirEntry.Extended[s3_constants.ExtLatestVersionIdKey]) > 0 {
 			isLatest = false
 		} else if !nullVersionIsLatest(versionsDirEntry) {
-			if latestVersion, _, _, _, scanErr := scanLatestVersionEntry(vc.list, currentPath+"/"+versionsEntryName); scanErr == nil && latestVersion != nil && !nullObjectWins(entry, latestVersion) {
+			latestVersion, _, _, _, scanErr := scanLatestVersionEntry(vc.list, currentPath+"/"+versionsEntryName)
+			if scanErr != nil && !isFilerNotFound(scanErr) {
+				return scanErr
+			}
+			if latestVersion != nil && !nullObjectWins(entry, latestVersion) {
 				isLatest = false
 			}
 		}
@@ -928,6 +936,7 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 		StorageClass: StorageClass(vc.s3a.getStorageClassFromExtended(entry.Extended)),
 	}
 	*vc.allVersions = append(*vc.allVersions, versionEntry)
+	return nil
 }
 
 // findVersionsRecursively searches for .versions directories and regular files recursively
@@ -1031,7 +1040,9 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 						// entry. A prefix object is also a key of its own, and that key
 						// carries no trailing slash, so it does not roll up with them.
 						if entry.IsPrefixObject() {
-							vc.processPrefixObject(currentPath, entryPath, entry)
+							if err := vc.processPrefixObject(currentPath, entryPath, entry); err != nil {
+								return err
+							}
 						}
 
 						// Skip further processing (recursion or addition) for this entry
@@ -1045,8 +1056,8 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 				if err := vc.processDirectory(currentPath, entryPath, entry); err != nil {
 					return err
 				}
-			} else {
-				vc.processRegularFile(currentPath, entryPath, entry)
+			} else if err := vc.processRegularFile(currentPath, entryPath, entry); err != nil {
+				return err
 			}
 		}
 
@@ -1062,15 +1073,15 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 // needs the same reconciliation against a .versions sibling - but the directory it is
 // stored on is walked as an ancestor of the requested prefix, which its own key does
 // not have to match.
-func (vc *versionCollector) processPrefixObject(currentPath, entryPath string, entry *filer_pb.Entry) {
+func (vc *versionCollector) processPrefixObject(currentPath, entryPath string, entry *filer_pb.Entry) error {
 	if !strings.HasPrefix(entryPath, vc.prefix) {
-		return
+		return nil
 	}
 	if vc.delimiter != "" && strings.Contains(entryPath[len(vc.prefix):], vc.delimiter) {
 		// The key folds into the same CommonPrefix its nested keys do.
-		return
+		return nil
 	}
-	vc.processRegularFile(currentPath, entryPath, entry)
+	return vc.processRegularFile(currentPath, entryPath, entry)
 }
 
 // processDirectory handles directory entries
@@ -1080,7 +1091,9 @@ func (vc *versionCollector) processDirectory(currentPath, entryPath string, entr
 	// an SDK PutObject of "dir/" carries a default Content-Type, so the two
 	// listings must agree on what counts as a directory key.
 	if entry.IsPrefixObject() {
-		vc.processPrefixObject(currentPath, entryPath, entry)
+		if err := vc.processPrefixObject(currentPath, entryPath, entry); err != nil {
+			return err
+		}
 	} else if entry.IsDirectoryKeyObject() {
 		vc.processExplicitDirectory(entryPath, entry)
 	}
