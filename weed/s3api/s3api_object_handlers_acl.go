@@ -2,7 +2,6 @@ package s3api
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"net/http"
 
@@ -79,6 +78,13 @@ func (s3a *S3ApiServer) GetObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	} else {
 		// Handle regular (non-versioned) object ACL retrieval
 		entry, err = s3a.fetchObjectEntryRequired(bucket, object)
+		if err == nil {
+			if err = checkKeyEntry(entry, object); errors.Is(err, errDirectoryKeyHoldsObject) {
+				// "dir/" is the directory the object "dir" has other keys under,
+				// with no ACL of its own, as its HEAD shows.
+				entry, err = bareDirectoryView(entry), nil
+			}
+		}
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) {
 				s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
@@ -199,9 +205,16 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	} else {
 		// Handle regular (non-versioned) object ACL modification
 		entry, err = s3a.fetchObjectEntryRequired(bucket, object)
+		if err == nil {
+			err = checkKeyEntry(entry, object)
+		}
 		if err != nil {
 			if errors.Is(err, filer_pb.ErrNotFound) {
 				s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+				return
+			}
+			if errors.Is(err, errDirectoryKeyHoldsObject) {
+				s3err.WriteErrorResponse(w, r, s3err.ErrExistingObjectIsFile)
 				return
 			}
 			glog.Errorf("PutObjectAclHandler: error checking object %s/%s: %v", bucket, object, err)
@@ -299,54 +312,85 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Store ACL in object metadata
-	previousACL := append([]byte(nil), entry.Extended[s3_constants.ExtAmzAclKey]...)
+	// Store ACL in object metadata. The grants were checked against the owner
+	// read here; the write-back re-applies them to each entry it reads, which
+	// must still have that owner.
+	storedOwner := string(entry.Extended[s3_constants.ExtAmzOwnerKey])
 	if errCode := AssembleEntryWithAcp(entry, objectOwner, grants); errCode != s3err.ErrNone {
 		glog.Errorf("PutObjectAclHandler: failed to assemble entry with ACP: %v", errCode)
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 
-	updateDirectory := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
+	updateDirectory, versionFile := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
 
 	// Update the object with new ACL metadata, on the owner its writes route to
-	var logTsNs int64
-	err = s3a.withWriteOwnerFilerClient(s3a.routableWriteOwner(bucket, object), func(client filer_pb.SeaweedFilerClient) error {
-		request := &filer_pb.UpdateEntryRequest{
-			Directory: updateDirectory,
-			Entry:     entry,
+	var previousACL []byte
+	nullVersion := versioningConfigured && !versionFile
+	updated, logTsNs, err := s3a.updateObjectEntry(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, versionFile, func(current *filer_pb.Entry) (bool, error) {
+		switch {
+		case nullVersion:
+			if err := nullVersionGone(current, object); err != nil {
+				return false, err
+			}
+		case !versioningConfigured:
+			if err := checkKeyEntry(current, object); err != nil {
+				return false, err
+			}
 		}
-
-		resp, err := client.UpdateEntry(context.Background(), request)
-		if err != nil {
-			return err
+		if string(current.GetExtended()[s3_constants.ExtAmzOwnerKey]) != storedOwner {
+			// Written since by another owner: not the object the grants were checked for.
+			return false, errObjectWrittenDuringUpdate
 		}
-		logTsNs = resp.GetLogTsNs()
-		return nil
+		if err := refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, putAction, current.Extended, "PutObjectAclHandler")); err != nil {
+			return false, err
+		}
+		previousACL = append([]byte(nil), current.GetExtended()[s3_constants.ExtAmzAclKey]...)
+		if errCode := AssembleEntryWithAcp(current, objectOwner, grants); errCode != s3err.ErrNone {
+			return false, s3ErrorCode(errCode)
+		}
+		return true, nil
 	})
 
 	if err != nil {
-		glog.Errorf("PutObjectAclHandler: failed to update entry: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		var refused s3ErrorCode
+		switch {
+		case errors.As(err, &refused):
+			s3err.WriteErrorResponse(w, r, s3err.ErrorCode(refused))
+		case errors.Is(err, filer_pb.ErrNotFound):
+			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+		case errors.Is(err, errDirectoryKeyHoldsObject):
+			s3err.WriteErrorResponse(w, r, s3err.ErrExistingObjectIsFile)
+		case errors.Is(err, errObjectWrittenDuringUpdate):
+			glog.V(1).Infof("PutObjectAclHandler: %s/%s: %v", bucket, object, err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrOperationAborted)
+		default:
+			glog.Errorf("PutObjectAclHandler: failed to update entry: %v", err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		}
 		return
 	}
 
 	glog.V(3).Infof("PutObjectAclHandler: Successfully updated ACL for %s/%s by user %s", bucket, object, amzAccountId)
 	// AWS sends ObjectAcl:Put only when the ACL changed
-	if !bytes.Equal(previousACL, entry.Extended[s3_constants.ExtAmzAclKey]) {
-		s3a.publishObjectUpdate(r, s3notification.EventObjectAclPut, bucket, object, versionId, entry, logTsNs)
+	if !bytes.Equal(previousACL, updated.Extended[s3_constants.ExtAmzAclKey]) {
+		// The entry written is the one read again from the filer: a version file that
+		// predates the version-id attribute has its id only from the resolution above.
+		updated = attachResolvedVersionId(updated, resolvedSourceVersionId(versionId, entry))
+		s3a.publishObjectUpdate(r, s3notification.EventObjectAclPut, bucket, object, versionId, updated, logTsNs)
 	}
 	writeSuccessResponseEmpty(w, r)
 }
 
 // objectMetadataUpdateDirectory returns the filer directory holding the entry an in-place
-// metadata update (ACL or tags) must target. A regular object lives under its full key's
+// metadata update (ACL or tags) must target, and whether that entry is a version file
+// under the object's .versions directory. A regular object lives under its full key's
 // parent directory, so a nested key must not fall back to the bucket root, which would
 // rewrite a different object sharing the same basename.
-func (s3a *S3ApiServer) objectMetadataUpdateDirectory(bucket, object string, versioningConfigured bool, versionId string, entry *filer_pb.Entry) string {
+func (s3a *S3ApiServer) objectMetadataUpdateDirectory(bucket, object string, versioningConfigured bool, versionId string, entry *filer_pb.Entry) (dir string, versionFile bool) {
 	if versioningConfigured {
 		if versionId != "" && versionId != "null" {
-			return s3a.bucketDir(bucket) + "/" + object + s3_constants.VersionsFolder
+			return s3a.bucketDir(bucket) + "/" + object + s3_constants.VersionsFolder, true
 		}
 		var actualVersionId string
 		if entry.Extended != nil {
@@ -355,9 +399,9 @@ func (s3a *S3ApiServer) objectMetadataUpdateDirectory(bucket, object string, ver
 			}
 		}
 		if actualVersionId != "null" && actualVersionId != "" {
-			return s3a.bucketDir(bucket) + "/" + object + s3_constants.VersionsFolder
+			return s3a.bucketDir(bucket) + "/" + object + s3_constants.VersionsFolder, true
 		}
 	}
-	dir, _ := util.NewFullPath(s3a.bucketDir(bucket), object).DirAndName()
-	return dir
+	dir, _ = util.NewFullPath(s3a.bucketDir(bucket), object).DirAndName()
+	return dir, false
 }
