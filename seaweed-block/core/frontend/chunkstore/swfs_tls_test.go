@@ -123,3 +123,77 @@ func TestCheckSingleFilerRefusesAMasterFromAnotherCA(t *testing.T) {
 		t.Fatalf("after %s: policy=%+v check=%v error=%v; want not_authorized at once", time.Since(start), got, check, err)
 	}
 }
+
+// A filer's certificate refusal is as terminal as a master's: the census
+// reads the filer's configuration without waiting for the connection, on a
+// connection of its own each time, so it answers not_authorized at once
+// instead of waiting out the window as an unavailable filer. That holds when
+// another CA signed the filer's certificate, also if the filer starts only
+// after the census began, and when the filer refuses sw-block's certificate.
+func TestCheckSingleFilerRefusesAFilerFromAnotherCA(t *testing.T) {
+	ca := authtest.NewCA(t, "seaweedfs-ca")
+	dir := t.TempDir()
+	caPath := ca.WriteCA(t, dir)
+	filerCert, filerKey := ca.Issue(t, "filer", time.Now().Add(time.Hour)).WriteFiles(t, dir, "filer")
+	cliCert, cliKey := ca.Issue(t, "sw-block", time.Now().Add(time.Hour)).WriteFiles(t, dir, "client")
+	other := authtest.NewCA(t, "other-ca")
+	odir := t.TempDir()
+	otherFilerCert, otherFilerKey := other.Issue(t, "filer", time.Now().Add(time.Hour)).WriteFiles(t, odir, "filer")
+	otherCliCert, otherCliKey := other.Issue(t, "sw-block", time.Now().Add(time.Hour)).WriteFiles(t, odir, "client")
+	for _, tc := range []struct {
+		name     string
+		filer    link.TLSFiles
+		client   link.TLSFiles
+		starting bool
+	}{
+		{"filer certificate from another CA", link.TLSFiles{Cert: otherFilerCert, Key: otherFilerKey, CA: caPath}, link.TLSFiles{Cert: cliCert, Key: cliKey, CA: caPath}, false},
+		{"filer from another CA starts after the census began", link.TLSFiles{Cert: otherFilerCert, Key: otherFilerKey, CA: caPath}, link.TLSFiles{Cert: cliCert, Key: cliKey, CA: caPath}, true},
+		{"our certificate from another CA", link.TLSFiles{Cert: filerCert, Key: filerKey, CA: caPath}, link.TLSFiles{Cert: otherCliCert, Key: otherCliKey, CA: caPath}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shortBounds(t)
+			singleFilerWait = 10 * time.Second
+			creds, err := link.ServerCredentials(tc.filer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			filer := lis.Addr().String()
+			serve := func(lis net.Listener) {
+				srv := grpc.NewServer(creds)
+				filerpb.RegisterSeaweedFilerServer(srv, &configFiler{group: "g1", masters: []string{"127.0.0.1:9333"}})
+				go func() { _ = srv.Serve(lis) }()
+				t.Cleanup(srv.Stop)
+			}
+			if !tc.starting {
+				serve(lis)
+			} else if err := lis.Close(); err != nil {
+				t.Fatal(err)
+			}
+			c, err := DialSWFS(SWFSConfig{FilerGRPC: filer, TLS: tc.client})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			start := time.Now()
+			result := make(chan error, 1)
+			go func() { result <- c.CheckSingleFiler(context.Background()) }()
+			if tc.starting {
+				time.Sleep(300 * time.Millisecond)
+				lis, err := net.Listen("tcp", filer)
+				if err != nil {
+					t.Fatal(err)
+				}
+				serve(lis)
+			}
+			err = <-result
+			got, check := answer.PolicyOf(err)
+			if !errors.Is(err, ErrNotSingleFiler) || check != nil || got.Code != "not_authorized" || got.Retryable || time.Since(start) > singleFilerWait/2 {
+				t.Fatalf("after %s: policy=%+v check=%v error=%v; want not_authorized at once", time.Since(start), got, check, err)
+			}
+		})
+	}
+}

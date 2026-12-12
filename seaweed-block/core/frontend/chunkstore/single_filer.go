@@ -33,8 +33,8 @@ var ErrNotSingleFiler = errors.New("chunkstore: block metadata needs exactly one
 var ErrSingleFilerWindowExpired = errors.New("chunkstore: single-filer internal window elapsed")
 
 // singleFilerWait bounds the whole check; singleFilerRetry spaces the
-// rounds; singleFilerAttempt bounds one master call within the remaining
-// time (vars for tests). A filer registers with the master only some
+// rounds and the filer's configuration reads; singleFilerAttempt bounds one
+// master call within the remaining time (vars for tests). A filer registers with the master only some
 // seconds after it serves (14 s measured with a fresh filer), so "the
 // target is not listed yet" is retried until the bound.
 var (
@@ -65,10 +65,9 @@ func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
 }
 
 func (c *SWFS) checkSingleFiler(ctx context.Context) error {
-	// The dial is lazy and the filer may still be starting: wait for it, within the bound.
-	cfg, err := c.fc.GetFilerConfiguration(ctx, &filerpb.GetFilerConfigurationRequest{}, grpc.WaitForReady(true))
+	cfg, err := c.filerConfiguration(ctx)
 	if err != nil {
-		return fmt.Errorf("%w: filer %s configuration: %w", ErrNotSingleFiler, c.cfg.FilerGRPC, err)
+		return err
 	}
 	if len(cfg.GetMasters()) == 0 {
 		return fmt.Errorf("%w: filer %s reports no master, cannot list its group", ErrNotSingleFiler, c.cfg.FilerGRPC)
@@ -101,6 +100,42 @@ func (c *SWFS) checkSingleFiler(ctx context.Context) error {
 		case <-time.After(singleFilerRetry):
 		}
 	}
+}
+
+// filerConfiguration reads the filer's masters and filer group. The filer
+// may still be starting, so a read that never reached it is sent again
+// within the bound; any other failure ends the census. Each read fails fast
+// on a connection of its own, as the master calls do, so a refused
+// certificate (the filer's or ours) is this read's own handshake failure and
+// ends the census at once. A connection kept across reads would report an
+// earlier handshake's failure instead, which says nothing about the
+// certificate the filer serves now.
+func (c *SWFS) filerConfiguration(ctx context.Context) (*filerpb.GetFilerConfigurationResponse, error) {
+	for {
+		cfg, err := readFilerConfiguration(ctx, c.cfg.FilerGRPC, c.tls)
+		if err == nil {
+			return cfg, nil
+		}
+		err = fmt.Errorf("%w: filer %s configuration: %w", ErrNotSingleFiler, c.cfg.FilerGRPC, err)
+		if policy, check := answer.PolicyOf(err); check != nil || policy.Retry != answer.Resend || ctx.Err() != nil {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(singleFilerRetry):
+		}
+	}
+}
+
+// readFilerConfiguration is one fail-fast read on a new connection.
+func readFilerConfiguration(ctx context.Context, addr string, tls grpc.DialOption) (*filerpb.GetFilerConfigurationResponse, error) {
+	conn, err := link.DialSeaweedFS(addr, tls)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return filerpb.NewSeaweedFilerClient(conn).GetFilerConfiguration(ctx, &filerpb.GetFilerConfigurationRequest{})
 }
 
 // singleFilerRound requires all configured masters to answer and agree.

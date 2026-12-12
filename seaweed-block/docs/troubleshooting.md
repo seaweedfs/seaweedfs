@@ -70,9 +70,9 @@ after the change.
 **With SeaweedFS gRPC TLS:** the check also fails when sw-block's TLS files do not fit the cluster, and the message
 names the handshake error: `x509: certificate signed by unknown authority` (`--chunk-ca` is not the cluster's
 `grpc.ca`), `remote error: tls: unknown certificate authority` (the cluster's CA did not sign `--chunk-tls-cert`), or
-`error reading server preface: EOF` (no TLS files for a cluster with TLS on). A master's certificate refusal ends the
-check at once as `not_authorized`; at the filer, the refusal shows after the wait, as the filer unavailable. See
-[SeaweedFS gRPC TLS](operations-manual.md#seaweedfs-grpc-tls).
+`error reading server preface: EOF` (no TLS files for a cluster with TLS on). The first two end the check at once as
+`not_authorized`, whether the filer or a master refuses. The third looks like a server that does not answer, so it
+shows after the wait, as the filer unavailable. See [SeaweedFS gRPC TLS](operations-manual.md#seaweedfs-grpc-tls).
 
 ## host.heartbeat
 
