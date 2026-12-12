@@ -101,3 +101,39 @@ func TestWalShipperSealRefusesBelowAnUnreachableHead(t *testing.T) {
 		t.Fatal("a refused seal left the session sealed")
 	}
 }
+
+// The barrier's eligibility after a successful seal is the sealed cut's:
+// a write after the seal (not in the base, which finished before it) leaves
+// a fully sent cut eligible even with no live frame in the session.
+func TestWalShipperSealKeepsEligibilityAfterALaterWrite(t *testing.T) {
+	primary := memorywal.NewStore(8, 64)
+	emit := newRecordingEmit()
+	cfg := DefaultWalShipperConfig()
+	cfg.IdleSleep = time.Hour
+	s := NewWalShipperWithOptions("r1", HeadSourceFromStorage(primary), primary, emit.Func(), cfg)
+	defer s.Stop()
+	if err := s.StartSession(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DrainBacklog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cut, err := primary.Write(0, bytes.Repeat([]byte{1}, 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SealSession(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Cursor(); got != cut {
+		t.Fatalf("seal cursor=%d, want the sealed cut %d", got, cut)
+	}
+	later, err := primary.Write(1, bytes.Repeat([]byte{2}, 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, live, eligible, cursor, head := s.ProbeBarrierEligibility()
+	if !eligible {
+		t.Fatalf("write %d after the seal vetoed the sent cut %d: cursor=%d head=%d liveTail=%t", later, cut, cursor, head, live)
+	}
+}
