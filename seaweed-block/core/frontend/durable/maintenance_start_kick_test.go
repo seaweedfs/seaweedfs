@@ -292,28 +292,38 @@ func TestDirtyStartKickAttemptIsJoinedWhenTheLoopEnds(t *testing.T) {
 
 // A route kick when the wait has nothing left to wait for (an attempt is
 // already counted, or the interval has passed) starts no cut, and the pass
-// runs.
+// runs. In a bubble: synctest.Wait lets any attempt the kick started reach
+// Cut before the count is read.
 func TestDirtyStartKickAfterTheWaitStartsNoCut(t *testing.T) {
 	for _, over := range []string{"attempt counted", "deadline passed"} {
 		t.Run(over, func(t *testing.T) {
-			c := &countingPass{n: make(chan int, 8)}
-			p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: c.run}}
-			layer := &kickStartLayer{counts: true}
-			start := &maintenanceStart{attempts: cutAttempts(layer.Stats()), deadline: time.Now().Add(time.Hour)}
-			if over == "attempt counted" {
-				layer.done.Add(1) // an attempt counted before the kick
-			} else {
-				start.deadline = time.Now().Add(-time.Second)
-			}
-			kick := make(chan struct{}, 1)
-			runStartLoopFrom(t, p, layer, kick, start)
-			kickNow(kick)
-			if n := c.next(t, startKickBound); n != 1 {
-				t.Fatalf("pass %d; want 1", n)
-			}
-			if n := layer.calls.Load(); n != 0 {
-				t.Errorf("%d cut attempts; want 0", n)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				var passes atomic.Int32
+				p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: func(context.Context, string) error { passes.Add(1); return nil }}}
+				layer := &kickStartLayer{counts: true}
+				start := &maintenanceStart{attempts: cutAttempts(layer.Stats()), deadline: time.Now().Add(time.Hour)}
+				if over == "attempt counted" {
+					layer.done.Add(1) // an attempt counted before the kick
+				} else {
+					start.deadline = time.Now().Add(-time.Second)
+				}
+				kick := make(chan struct{}, 1)
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start)
+				}()
+				defer func() { cancel(); <-done }()
+				kickNow(kick)
+				synctest.Wait()
+				if n := passes.Load(); n != 1 {
+					t.Fatalf("%d passes; want 1", n)
+				}
+				if n := layer.calls.Load(); n != 0 {
+					t.Errorf("%d cut attempts; want 0", n)
+				}
+			})
 		})
 	}
 }
