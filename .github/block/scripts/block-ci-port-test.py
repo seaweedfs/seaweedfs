@@ -351,7 +351,8 @@ class PortTests(unittest.TestCase):
     def test_local_merge_gate_records_success_and_failure(self):
         spec = importlib.util.spec_from_file_location("safe_merge", HERE / "safe-merge-check.py")
         check = importlib.util.module_from_spec(spec); spec.loader.exec_module(check)
-        pr = {"number": 123, "body": "body remains local", "title": "title remains local",
+        pr = {"number": 123, "body": "body-marker-one ```\nbody-marker-two",
+              "title": "title-marker-one `\ntitle-marker-two",
               "head": {"sha": "b" * 40}, "labels": [{"name": "post-merge-review"}]}
         base = "a" * 40
         for rc in (0, 1):
@@ -364,6 +365,7 @@ class PortTests(unittest.TestCase):
                     if cmd[0] == "bash":
                         self.assertEqual(cmd[2:4], [base, pr["head"]["sha"]])
                         self.assertEqual(Path(cmd[4]).read_text(), pr["body"])
+                        self.assertEqual(Path(cmd[5]).read_text(), pr["title"])
                         self.assertEqual(cmd[-1], "post-merge-review")
                         kwargs["stdout"].write(b"validator output stays local")
                         return subprocess.CompletedProcess(cmd, rc)
@@ -388,7 +390,8 @@ class PortTests(unittest.TestCase):
                 self.assertIn(base, comment)
                 self.assertIn(pr["head"]["sha"], comment)
                 self.assertIn("post-merge-review", comment)
-                for local in (str(logs), validator[4], pr["body"], "validator output stays local"):
+                for local in (str(logs), validator[4], validator[5], "validator output stays local",
+                              "body-marker-one", "body-marker-two", "title-marker-one", "title-marker-two"):
                     self.assertNotIn(local, comment)
 
     def test_local_merge_gate_cli_selects_recording_mode(self):

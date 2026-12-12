@@ -24,7 +24,9 @@ Use `--record "$MERGE_EVIDENCE_DIR" --batch batch.json` for a batch. Recording
 captures the validator's output under `block-merge/` in that directory and
 posts its command, exit status, and relative log path to the PR. The
 receipt records the exact base and head. A failed validation still records
-its result and blocks readiness. Recording requires permission to comment.
+its result and blocks readiness. The active GitHub CLI account in the
+operator's environment posts the public comment and needs permission to
+comment. Each recorded rerun posts another receipt.
 The manager performs the authorized squash merge with `--match-head-commit`.
 
 For a batch, preserve its builder's exact order in a local manifest:
