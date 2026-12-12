@@ -144,6 +144,19 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "sw-block ops chunk verify: %v\n", err)
 		return chunkExitFailed
 	}
+
+	if !res.Complete {
+		failure := cliJSONGuard("readout_unproven", res.Incomplete, answer.ChunkVerify, chunkExitFailed)
+		if res.ConfirmationError != nil {
+			selected, detail := chunkAnswerFor(withCause(res.ConfirmationError), answer.ChunkVerify)
+			failure = newCLIJSONError(selected, detail, chunkExitFailed)
+		}
+		out, err = appendCLIJSONError(out, failure)
+		if err != nil {
+			fmt.Fprintf(stderr, "sw-block ops chunk verify: %v\n", err)
+			return chunkExitFailed
+		}
+	}
 	if err := writeAll(stdout, out); err != nil {
 		fmt.Fprintf(stderr, "sw-block ops chunk verify: write the result: %v\n", err)
 		return chunkExitFailed
@@ -294,6 +307,7 @@ func verifyIncomplete(res layout.VerifyResult, err error, stdout, stderr io.Writ
 	}{Verify: res}
 	policy, detail := chunkAnswerFor(err, answer.ChunkVerify)
 	body.Code, body.Message, body.Retryable = policy.Code, detail, policy.Retryable
+	body.Error = newCLIJSONError(policy, detail, policy.Exit)
 	fmt.Fprintf(stderr, "sw-block ops chunk verify: %s: %s (incomplete)\n", body.Code, body.Message)
 	chunkResult("verify", body, nil, stdout, stderr)
 	return policy.Exit

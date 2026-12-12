@@ -240,7 +240,7 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 		}
 		return ops.VolumeStatusExitOK
 	}
-	var e chunkErrBody
+	var e chunkErrorReply
 	if json.Unmarshal(out, &e) != nil || e.Code == "" {
 		return responseFailure(fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(out))))
 	}
@@ -251,6 +251,10 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 		return chunkWriteFailure(name, stdout, stderr, policy.Exit, policy.Code, check.Error()+"; "+policy.Cure, false)
 	}
 	fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, e.Code, policy.Cure)
+	out, err = appendCLIJSONError(out, newCLIJSONError(policy, e.Message, policy.Exit))
+	if err != nil {
+		return chunkWriteFailure(name, stdout, stderr, chunkExitFailed, codeInternalCLI, err.Error(), false)
+	}
 	if err := writeAll(stdout, out); err != nil {
 		fmt.Fprintf(stderr, "sw-block ops chunk %s: write the error: %v\n", name, err)
 		return chunkExitFailed
@@ -417,8 +421,7 @@ func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 	}
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(v); err != nil {
-		fmt.Fprintf(stderr, "sw-block ops chunk %s: %v\n", name, err)
-		return chunkExitFailed
+		return chunkWriteFailure(name, stdout, stderr, chunkExitFailed, codeInternalCLI, err.Error(), false)
 	}
 	if err := writeAll(stdout, buf.Bytes()); err != nil {
 		fmt.Fprintf(stderr, "sw-block ops chunk %s: write the result: %v\n", name, err)
@@ -439,10 +442,21 @@ const (
 	codeDetachAbortedCLI = "detach_aborted"
 )
 
-type chunkErrBody struct {
+// chunkErrorReply is the input contract. Unknown extensions, including a
+// legacy error string, must not participate in typed refusal decoding.
+type chunkErrorReply struct {
 	Code      string `json:"code"`
 	Message   string `json:"message"`
 	Retryable bool   `json:"retryable"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// chunkErrBody is output-only; its additive error is never decoded from HTTP.
+type chunkErrBody struct {
+	Error     *cliJSONError `json:"error,omitempty"`
+	Code      string        `json:"code"`
+	Message   string        `json:"message"`
+	Retryable bool          `json:"retryable"`
 	// Reason is the master's typed refusal reason, when it gave one (for
 	// example VOLUME_ID_RESERVED from a restore's create).
 	Reason string `json:"reason,omitempty"`
@@ -470,7 +484,7 @@ func chunkWriteFailureWithReason(name string, stdout, stderr io.Writer, exit int
 		prefix += " " + name
 	}
 	fmt.Fprintf(stderr, "%s: %s: %s\n", prefix, code, message)
-	body, _ := json.Marshal(chunkErrBody{Code: code, Message: message, Retryable: retryable, Reason: reason})
+	body, _ := json.Marshal(chunkErrBody{Code: code, Message: message, Retryable: retryable, Reason: reason, Error: newCLIJSONError(answer.Policy{Code: code, Retryable: retryable}, message, exit)})
 	if err := writeAll(stdout, append(body, '\n')); err != nil {
 		fmt.Fprintf(stderr, "%s: write the error: %v\n", prefix, err)
 	}

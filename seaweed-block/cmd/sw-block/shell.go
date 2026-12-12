@@ -46,7 +46,11 @@ func runShell(args []string, input io.Reader, stdout, stderr io.Writer) int {
 	fs.DurationVar(&s.timeout, "timeout", 10*time.Second, "bound for each command")
 	fs.DurationVar(&s.maxClockSkew, "max-clock-skew", 20*time.Second, "master's configured workspace skew bound")
 	fs.StringVar(&command, "c", "", "one command instead of reading stdin")
+	jsonMode := inspectionJSONRequested(selectedStringOption(fs, args, "c", ""))
 	if fs.Parse(args) != nil || fs.NArg() != 0 || s.master == "" || s.timeout <= 0 || s.maxClockSkew <= 0 {
+		if jsonMode {
+			writeCLIJSONError(stdout, stderr, cliJSONGuard("bad_request", "invalid shell arguments or missing master", answer.Shell, 2))
+		}
 		fmt.Fprintln(stderr, "usage: sw-block shell -master ADDR [-filer ADDR] [-status-addr ADDR ... -server-id ID] [-c 'cluster.status -o json']")
 		return 2
 	}
@@ -131,7 +135,7 @@ func inspectionWords(line string) ([]string, error) {
 		active = true
 	}
 	if quote != 0 || escaped {
-		return nil, errors.New("unfinished quote or escape")
+		return words, errors.New("unfinished quote or escape")
 	}
 	if active {
 		words = append(words, word.String())
@@ -139,9 +143,23 @@ func inspectionWords(line string) ([]string, error) {
 	return words, nil
 }
 
-func (s inspectionShell) execute(line string, stdout, stderr io.Writer) int {
+func (s inspectionShell) execute(line string, stdout, stderr io.Writer) (exitCode int) {
+	format := "text"
+	delegated, outputStarted := false, false
+	var failure *cliJSONError
+	defer func() {
+		if exitCode != 0 && format == "json" && !delegated && !outputStarted {
+			if failure == nil {
+				failure = cliJSONGuard("bad_request", "invalid inspection command or arguments", answer.Shell, exitCode)
+			}
+			writeCLIJSONError(stdout, stderr, failure)
+		}
+	}()
 	words, err := inspectionWords(line)
 	if err != nil {
+		if inspectionJSONRequested(line) {
+			format = "json"
+		}
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
@@ -156,7 +174,6 @@ func (s inspectionShell) execute(line string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "cluster.status, cluster.check [volume], volume.list, volume.status <volume>, volume.explain <volume>, snapshot.list <volume>, store.show <volume>, store.usage <volume>, volume.verify <volume>, log.collect -out DIR; each supports -o json; quit")
 		return 0
 	}
-	format := "text"
 	var positional []string
 	for i := 0; i < len(args); i++ {
 		if args[i] == "-o" {
@@ -182,6 +199,7 @@ func (s inspectionShell) execute(line string, stdout, stderr io.Writer) int {
 		if len(positional) == 1 {
 			volume = positional[0]
 		}
+		delegated = true
 		return s.check(volume, format, stdout, stderr)
 	}
 	if name == "snapshot.list" || name == "store.show" || name == "store.usage" || name == "volume.verify" {
@@ -190,6 +208,7 @@ func (s inspectionShell) execute(line string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		run := map[string]func([]string, io.Writer, io.Writer) int{"snapshot.list": chunkSnapshots, "store.show": chunkShow, "store.usage": chunkUsage, "volume.verify": chunkVerify}[name]
+		delegated = true
 		return run([]string{"--master", s.master, "--chunk-filer", s.filer, "--chunk-path", s.chunkPath, "--timeout", s.timeout.String(), "--volume", positional[0]}, stdout, stderr)
 	}
 	if name != "cluster.status" && name != "volume.list" && name != "volume.status" && name != "volume.explain" {
@@ -209,6 +228,7 @@ func (s inspectionShell) execute(line string, stdout, stderr io.Writer) int {
 	cluster, err := readMasterClusterEvidence(ctx, s.master)
 	if err != nil {
 		policy, detail := operatorAnswer(err, answer.Shell)
+		failure = newCLIJSONError(policy, detail.Error(), policy.Exit)
 		fmt.Fprintf(stderr, "%s: %v\n", name, detail)
 		return policy.Exit
 	}
@@ -228,11 +248,13 @@ func (s inspectionShell) execute(line string, stdout, stderr io.Writer) int {
 			}
 		}
 		if !found {
+			failure = cliJSONGuard("volume_not_found", fmt.Sprintf("volume %q not found", positional[0]), answer.Shell, 1)
 			fmt.Fprintf(stderr, "volume %q not found\n", positional[0])
 			return 1
 		}
 	}
 	if format == "json" {
+		outputStarted = true
 		if err := json.NewEncoder(stdout).Encode(value); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1

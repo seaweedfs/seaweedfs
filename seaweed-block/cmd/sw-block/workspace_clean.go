@@ -8,13 +8,14 @@ import (
 	"io"
 	"time"
 
+	policy "github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/wsclient"
 )
 
 // M2 Acked -> Moved (clean), INV-WS-CLEAN-MOVE-001: encode only; do not
 // synthesize a seal/ACK, release a lease or start the target here.
-func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) int {
+func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) (exitCode int) {
 	fs := flag.NewFlagSet("sw-block ops workspace move", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var q control.WorkspaceMove
@@ -24,6 +25,9 @@ func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) int {
 	answer := workspaceCleanMoveAnswer{Code: "InvalidArgument"}
 	defer func() {
 		if jsonOutput {
+			if exitCode != 0 && answer.Error == nil {
+				answer.Error = cliJSONGuard("bad_request", "invalid workspace move request or confirmation", policy.Workspace, exitCode)
+			}
 			if err := json.NewEncoder(stdout).Encode(answer); err != nil {
 				fmt.Fprintf(stderr, "workspace move: JSON output: %v\n", err)
 			}
@@ -42,7 +46,7 @@ func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) int {
 	// Declared for parsing and help only; the mode is read from the arguments
 	// as a whole, so a bad option in any position cannot half-parse it.
 	fs.Bool("json", false, "print the typed answer: issued, refusal code and reason, issued move")
-	jsonOutput = jsonRequested(args)
+	jsonOutput = jsonRequestedFor(fs, args)
 	if err := fs.Parse(args); err != nil {
 		return wsExitRefusedLocally
 	}
@@ -54,6 +58,7 @@ func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) int {
 	c, err := workspaceDial(master)
 	if err != nil {
 		fmt.Fprintf(stderr, "workspace move: refused locally, nothing sent: %v\n", err)
+		answer.Error = cliJSONFailure(err, policy.Workspace, workspaceErrorExit(err))
 		return workspaceErrorExit(err)
 	}
 	defer c.Close()
@@ -65,6 +70,10 @@ func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "workspace move: %v\n", err)
 		if wsclient.OutcomeOf(err) == wsclient.OutcomeUnknown {
 			fmt.Fprintf(stderr, "workspace move: outcome unknown; rerun with the SAME --request-id %s\n", q.RequestId)
+		}
+		answer.Error = cliJSONFailure(err, policy.Workspace, workspaceErrorExit(err))
+		if wsclient.OutcomeOf(err) == wsclient.OutcomeUnknown {
+			answer.Error.Message += fmt.Sprintf("; rerun with the SAME --request-id %s", q.RequestId)
 		}
 		return workspaceErrorExit(err)
 	}
@@ -84,11 +93,12 @@ func runWorkspaceCleanMove(args []string, stdout, stderr io.Writer) int {
 // (for example BINARY_TOO_OLD when the target's binary does not read the
 // cluster's format level).
 type workspaceCleanMoveAnswer struct {
-	Issued     bool    `json:"issued"`
-	Code       string  `json:"code"`
-	Reason     string  `json:"reason,omitempty"`
-	MoveID     string  `json:"move_id,omitempty"`
-	NewEpoch   *uint64 `json:"new_epoch,omitempty"`
-	NewHost    string  `json:"new_host,omitempty"`
-	NewReplica string  `json:"new_replica,omitempty"`
+	Error      *cliJSONError `json:"error,omitempty"`
+	Issued     bool          `json:"issued"`
+	Code       string        `json:"code"`
+	Reason     string        `json:"reason,omitempty"`
+	MoveID     string        `json:"move_id,omitempty"`
+	NewEpoch   *uint64       `json:"new_epoch,omitempty"`
+	NewHost    string        `json:"new_host,omitempty"`
+	NewReplica string        `json:"new_replica,omitempty"`
 }

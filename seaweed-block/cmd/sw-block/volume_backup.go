@@ -629,7 +629,7 @@ func volumeRestoreAbort(ctx context.Context, env verbEnv, o restoreOpts, stdout,
 func runChunkStep(cmd func(args []string, stdout, stderr io.Writer) int, args []string) (int, string, string) {
 	var out, errb bytes.Buffer
 	code := cmd(args, &out, &errb)
-	var e chunkErrBody
+	var e chunkErrorReply
 	if code != 0 {
 		_ = json.Unmarshal(bytes.TrimSpace(out.Bytes()), &e)
 	}

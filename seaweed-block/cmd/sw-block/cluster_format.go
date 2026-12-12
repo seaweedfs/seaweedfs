@@ -100,6 +100,7 @@ const (
 // with no report, a host with no report, an old process holding no volume),
 // on a refusal and on a finalize alike.
 type finalizeAnswer struct {
+	Error       *cliJSONError  `json:"error,omitempty"`
 	Result      string         `json:"result"`
 	Reason      string         `json:"reason"`
 	Hosts       []finalizeHost `json:"hosts"`
@@ -127,11 +128,14 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int
 	// arguments as a whole, read before parsing, so a bad option in any
 	// position cannot leave it half-parsed.
 	fs.Bool("json", false, "print the typed answer as JSON: result, reason, hosts, listed, format_level, message")
-	jsonMode := jsonRequested(args)
+	jsonMode := jsonRequestedFor(fs, args)
 	jsonOut := &jsonMode
 	answer := finalizeAnswer{Hosts: []finalizeHost{}, Listed: []finalizeHost{}}
 	defer func() {
 		if *jsonOut {
+			if code != 0 && answer.Error == nil {
+				answer.Error = cliJSONGuard("bad_request", answer.Message, policy.Cluster, code)
+			}
 			if err := json.NewEncoder(stdout).Encode(answer); err != nil {
 				fmt.Fprintln(stderr, "sw-block: cluster finalize-format: JSON output:", err)
 				if code == finalizeExitOK {
@@ -140,7 +144,12 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int
 			}
 		}
 	}()
-	fail := func(result, reason, msg string, code int) int {
+	fail := func(result, reason, msg string, code int, canonical ...policy.Policy) int {
+		if len(canonical) != 0 {
+			answer.Error = newCLIJSONError(canonical[0], msg, code)
+		} else {
+			answer.Error = cliJSONGuard("internal", msg, policy.Cluster, code)
+		}
 		answer.Result, answer.Reason, answer.Message = result, reason, msg
 		fmt.Fprintln(stderr, "sw-block: cluster finalize-format:", msg)
 		return code
@@ -153,7 +162,7 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int
 	c, closeFn, err := clusterLifecycleDial(*master)
 	if err != nil {
 		p, detail := operatorAnswer(err, policy.Cluster)
-		return fail("failed", p.Code, detail.Error(), p.Exit)
+		return fail("failed", p.Code, detail.Error(), p.Exit, p)
 	}
 	defer closeFn()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
@@ -173,7 +182,7 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int
 			answer.Hosts = metadataHosts(md, lifecycleclient.HostMetadataPrefix)
 			answer.Listed = metadataHosts(md, lifecycleclient.UnconfirmedMetadataPrefix)
 		}
-		return fail(clusterPolicyResult(p), reason, msg+"; "+p.Cure, p.Exit)
+		return fail(clusterPolicyResult(p), reason, msg+"; "+p.Cure, p.Exit, p)
 	}
 	answer.FormatLevel = resp.GetFormatLevel()
 	for _, u := range resp.GetUnconfirmed() {
@@ -196,36 +205,6 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int
 	return finalizeExitOK
 }
 
-// jsonRequested says whether args ask for JSON output (-json, --json, or
-// either with =true), read before flag parsing; the last one counts, and
-// nothing after a "--" terminator does.
-func jsonRequested(args []string) bool {
-	want := false
-	for _, a := range args {
-		if a == "--" {
-			break
-		}
-		name := strings.TrimLeft(a, "-")
-		if name == a {
-			continue // not an option
-		}
-		val := ""
-		if i := strings.IndexByte(name, '='); i >= 0 {
-			name, val = name[:i], name[i+1:]
-		}
-		if name != "json" {
-			continue
-		}
-		switch val {
-		case "", "1", "t", "T", "true", "TRUE", "True":
-			want = true
-		default:
-			want = false
-		}
-	}
-	return want
-}
-
 // metadataHosts reads the hosts keyed by prefix from the refusal's typed
 // metadata, sorted by server id.
 func metadataHosts(md map[string]string, prefix string) []finalizeHost {
@@ -244,11 +223,12 @@ func metadataHosts(md map[string]string, prefix string) []finalizeHost {
 // typed reason (or the gRPC code, "" on success); Volumes the volumes the
 // host still holds when the retire is refused for them (empty otherwise).
 type retireAnswer struct {
-	Result  string   `json:"result"`
-	Reason  string   `json:"reason"`
-	Server  string   `json:"server"`
-	Volumes []string `json:"volumes"`
-	Message string   `json:"message"`
+	Error   *cliJSONError `json:"error,omitempty"`
+	Result  string        `json:"result"`
+	Reason  string        `json:"reason"`
+	Server  string        `json:"server"`
+	Volumes []string      `json:"volumes"`
+	Message string        `json:"message"`
 }
 
 // runClusterRetireHost removes a registered host from the node inventory.
@@ -265,10 +245,13 @@ func runClusterRetireHost(args []string, stdout, stderr io.Writer) (code int) {
 	// Declared for parsing and help only; the mode is read from the
 	// arguments as a whole, so a bad option in any position cannot half-parse it.
 	fs.Bool("json", false, "print the typed answer as JSON: result, reason, server, volumes, message")
-	jsonMode := jsonRequested(args)
+	jsonMode := jsonRequestedFor(fs, args)
 	answer := retireAnswer{Volumes: []string{}}
 	defer func() {
 		if jsonMode {
+			if code != 0 && answer.Error == nil {
+				answer.Error = cliJSONGuard("bad_request", answer.Message, policy.Cluster, code)
+			}
 			if err := json.NewEncoder(stdout).Encode(answer); err != nil {
 				fmt.Fprintln(stderr, "sw-block: cluster retire-host: JSON output:", err)
 				if code == finalizeExitOK {
@@ -277,7 +260,12 @@ func runClusterRetireHost(args []string, stdout, stderr io.Writer) (code int) {
 			}
 		}
 	}()
-	fail := func(result, reason, msg string, code int) int {
+	fail := func(result, reason, msg string, code int, canonical ...policy.Policy) int {
+		if len(canonical) != 0 {
+			answer.Error = newCLIJSONError(canonical[0], msg, code)
+		} else {
+			answer.Error = cliJSONGuard("internal", msg, policy.Cluster, code)
+		}
 		answer.Result, answer.Reason, answer.Message = result, reason, msg
 		fmt.Fprintln(stderr, "sw-block: cluster retire-host:", msg)
 		return code
@@ -291,7 +279,7 @@ func runClusterRetireHost(args []string, stdout, stderr io.Writer) (code int) {
 	c, closeFn, err := clusterLifecycleDial(*master)
 	if err != nil {
 		p, detail := operatorAnswer(err, policy.Cluster)
-		return fail("failed", p.Code, detail.Error(), p.Exit)
+		return fail("failed", p.Code, detail.Error(), p.Exit, p)
 	}
 	defer closeFn()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
@@ -309,7 +297,7 @@ func runClusterRetireHost(args []string, stdout, stderr io.Writer) (code int) {
 		if p.Code == "not_admitted" {
 			answer.Volumes = retireVolumes(md)
 		}
-		return fail(clusterPolicyResult(p), reason, msg+"; "+p.Cure, p.Exit)
+		return fail(clusterPolicyResult(p), reason, msg+"; "+p.Cure, p.Exit, p)
 	}
 	answer.Result, answer.Message = "retired", "host retired from the node inventory"
 	if !jsonMode {

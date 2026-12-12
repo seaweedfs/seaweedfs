@@ -58,6 +58,10 @@ type Finding struct {
 // VerifyResult is one pass. Complete is false when the pass could not read
 // what it needed; Incomplete says why. Findings are sorted by path.
 type VerifyResult struct {
+	// ConfirmationError retains a failed final mutable HEAD read for output
+	// projection. It is diagnostic-only, omitted from JSON, and never changes
+	// the pass's completion, findings, or existing returned error.
+	ConfirmationError     error `json:"-"`
 	Complete              bool
 	Incomplete            string
 	Roots, Segments       int

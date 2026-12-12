@@ -57,12 +57,13 @@ var ErrConfirmation = errors.New("forced move confirmation")
 
 // Error carries a classified failure.
 type Error struct {
-	PolicyExit int // shared projection; zero for older local outcome-only errors
-	Outcome    Outcome
-	Code       string // original gRPC status code, when a remote call supplied one
-	Reason     string // the master's typed refusal reason (its ErrorInfo detail), when it sent one
-	Op         string
-	Err        error
+	selectedPolicy *answer.Policy // already selected; presentation must not reclassify it
+	PolicyExit     int            // shared projection; zero for older local outcome-only errors
+	Outcome        Outcome
+	Code           string // original gRPC status code, when a remote call supplied one
+	Reason         string // the master's typed refusal reason (its ErrorInfo detail), when it sent one
+	Op             string
+	Err            error
 }
 
 func (e *Error) Error() string { return e.Op + ": " + e.Err.Error() }
@@ -87,6 +88,17 @@ func ExitOf(err error) (int, bool) {
 		return e.PolicyExit, true
 	}
 	return 0, false
+}
+
+// PolicyOf returns the shared policy already selected by this client. The
+// returned value is a copy; callers can render it without reclassifying a
+// local readout check as an opaque transport failure.
+func PolicyOf(err error) (answer.Policy, bool) {
+	var e *Error
+	if errors.As(err, &e) && e.selectedPolicy != nil {
+		return *e.selectedPolicy, true
+	}
+	return answer.Policy{}, false
 }
 
 // CodeOf preserves a remote status even when the operator-facing error text
@@ -176,7 +188,7 @@ func policyError(op string, err error, policy answer.Policy, code string, defini
 	case 75:
 		outcome = OutcomeUnsent
 	}
-	return &Error{PolicyExit: policy.Exit, Outcome: outcome, Code: code, Op: op, Err: fmt.Errorf("%w; %s", err, policy.Cure)}
+	return &Error{selectedPolicy: &policy, PolicyExit: policy.Exit, Outcome: outcome, Code: code, Op: op, Err: fmt.Errorf("%w; %s", err, policy.Cure)}
 }
 
 // ParseConfirmation checks that confirm is exactly "<volume>@<epoch>" for

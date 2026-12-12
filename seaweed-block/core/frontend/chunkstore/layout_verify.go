@@ -111,6 +111,7 @@ func VerifyLayout(ctx context.Context, f Filer, base, vol string, opts layout.Ve
 		if heads[p].Gen == 0 || !found || readErr != nil || head.Gen == 0 || head.Gen != heads[p].Gen || head.VolumeID != heads[p].VolumeID {
 			why = fmt.Sprintf("HEAD changed or generation unavailable: %s", p)
 			if readErr != nil {
+				res.ConfirmationError = readErr
 				why += ": " + readErr.Error()
 			}
 			break

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 const bundleSourceLimit = 4 << 20
@@ -184,11 +186,21 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 	fs.Var(&files, "log-file", "local daemon log file; repeatable")
 	fs.Var(&units, "unit", "local journal service unit; repeatable")
 	fs.Var(&pids, "pid", "local process whose startup arguments to include; repeatable")
+	jsonMode := stringJSONRequested(fs, args)
+	var failure *cliJSONError
+	defer func() {
+		if jsonMode && failure != nil {
+			writeCLIJSONError(stdout, stderr, failure)
+		}
+	}()
+
 	if fs.Parse(args) != nil || fs.NArg() != 0 || dir == "" || *since <= 0 || *since > 24*time.Hour || len(files)+len(units)+len(pids) > 32 || !validBundleLocalSources(units, pids) || (*format != "text" && *format != "json") {
+		failure = cliJSONGuard("bad_request", "invalid log collection arguments", answer.Shell, 2)
 		fmt.Fprintln(stderr, "usage: log.collect -out NEW_DIR [-since 15m] [-log-file PATH ...] [-unit UNIT ...] [-pid PID ...]")
 		return 2
 	}
 	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		failure = cliJSONGuard("bad_request", "bundle output must not exist", answer.Shell, 2)
 		fmt.Fprintln(stderr, "bundle output must not exist")
 		return 2
 	}
@@ -217,6 +229,7 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 	}
 	b.collectStatus(ctx, s)
 	if err := b.write(dir); err != nil {
+		failure = cliJSONGuard("internal", "cannot write bundle", answer.Shell, 1)
 		fmt.Fprintln(stderr, "cannot write bundle")
 		return 1
 	}
@@ -226,7 +239,9 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 			skipped[i] = b.redactor.redactText(name)
 		}
 		if *format == "json" {
-			_ = json.NewEncoder(stdout).Encode(map[string]any{"bundle_written": true, "complete": false, "redaction": "not_proven", "skipped": skipped, "manifest": "manifest.json"})
+			if err := json.NewEncoder(stdout).Encode(map[string]any{"bundle_written": true, "complete": false, "redaction": "not_proven", "skipped": skipped, "manifest": "manifest.json"}); err != nil {
+				fmt.Fprintf(stderr, "JSON output: %v\n", err)
+			}
 		} else {
 			named := skipped
 			if len(named) > 8 {
@@ -243,7 +258,9 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 		}
 	}
 	if *format == "json" {
-		_ = json.NewEncoder(stdout).Encode(map[string]any{"bundle_written": true, "complete": complete, "manifest": "manifest.json"})
+		if err := json.NewEncoder(stdout).Encode(map[string]any{"bundle_written": true, "complete": complete, "manifest": "manifest.json"}); err != nil {
+			fmt.Fprintf(stderr, "JSON output: %v\n", err)
+		}
 	} else if complete {
 		fmt.Fprintln(stdout, "bundle written; collection complete (not a health verdict)")
 	} else {

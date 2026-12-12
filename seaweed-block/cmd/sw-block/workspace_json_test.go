@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -38,7 +40,7 @@ func TestWorkspaceForceMoveJSONGoldenAnswers(t *testing.T) {
 				extra = append(extra, "--dry-run")
 			}
 			code, out, errs := runCLI(forceMoveArgs(addr, extra...))
-			if code != tc.exit || out != tc.want {
+			if code != tc.exit || !workspaceJSONMatches(t, out, tc.want, code) {
 				t.Fatalf("exit=%d stdout=%q stderr=%q; want exit=%d stdout=%q", code, out, errs, tc.exit, tc.want)
 			}
 			if tc.dry && f.n("MoveWorkspace") != 0 {
@@ -74,7 +76,7 @@ func TestWorkspaceForceMoveJSONDoesNotGuessAdmission(t *testing.T) {
 				extra = append(extra, "--dry-run")
 			}
 			code, out, errs := runCLI(forceMoveArgs(addr, extra...))
-			if code != tc.exit || out != tc.want {
+			if code != tc.exit || !workspaceJSONMatches(t, out, tc.want, code) {
 				t.Fatalf("exit=%d out=%q stderr=%q; want %d %q", code, out, errs, tc.exit, tc.want)
 			}
 		})
@@ -89,11 +91,11 @@ func TestWorkspaceForceMoveJSONKeepsLocalConfirmationAndIssuedReadoutExits(t *te
 	}}
 	addr, dials := startFakeWorkspace(t, f)
 	code, out, _ := runCLI(forceMoveArgs(addr, "--json"))
-	if code != 2 || out != `{"admitted":false,"until":"","code":"InvalidArgument"}`+"\n" || *dials != 0 || f.total() != 0 {
+	if code != 2 || !workspaceJSONMatches(t, out, `{"admitted":false,"until":"","code":"InvalidArgument"}`+"\n", code) || *dials != 0 || f.total() != 0 {
 		t.Fatalf("local confirmation: %d %q dials=%d calls=%d", code, out, *dials, f.total())
 	}
 	code, out, _ = runCLI(forceMoveArgs(addr, "--json", "--confirm-forced", "vol@3"))
-	if code != 4 || out != `{"admitted":true,"until":"","code":"DataLoss","move_id":"req-1","new_epoch":4,"new_host":"node-b","new_replica":"r1","kept_gen":9,"kept_lsn":42,"lost_range":{"proven":false}}`+"\n" {
+	if code != 4 || !workspaceJSONMatches(t, out, `{"admitted":true,"until":"","code":"DataLoss","move_id":"req-1","new_epoch":4,"new_host":"node-b","new_replica":"r1","kept_gen":9,"kept_lsn":42,"lost_range":{"proven":false}}`+"\n", code) {
 		t.Fatalf("issued but unproven readout: %d %q", code, out)
 	}
 }
@@ -127,7 +129,7 @@ func TestWorkspaceForceMoveJSONBindsLossEvidenceToTheValidatedGrant(t *testing.T
 			}}
 			addr, _ := startFakeWorkspace(t, f)
 			code, out, errs := runCLI(forceMoveArgs(addr, "--json", "--confirm-forced", "vol@3"))
-			if code != tc.exit || out != tc.want {
+			if code != tc.exit || !workspaceJSONMatches(t, out, tc.want, code) {
 				t.Fatalf("exit=%d out=%q stderr=%q; want %d %q", code, out, errs, tc.exit, tc.want)
 			}
 			if f.n("PreviewWorkspaceMove") != 0 {
@@ -135,4 +137,49 @@ func TestWorkspaceForceMoveJSONBindsLossEvidenceToTheValidatedGrant(t *testing.T
 			}
 		})
 	}
+}
+
+// Compare every old field as raw JSON so 64-bit frontier values stay exact.
+// Independently pin the additive policy, without calling the classifier.
+func workspaceJSONMatches(t *testing.T, got, legacy string, exit int) bool {
+	t.Helper()
+	var old, actual map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(legacy), &old); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(got), &actual); err != nil {
+		t.Fatalf("JSON: %v: %s", err, got)
+	}
+	nested := actual["error"]
+	delete(actual, "error")
+	if !reflect.DeepEqual(actual, old) {
+		return false
+	}
+	if exit == 0 {
+		if len(nested) != 0 {
+			t.Fatalf("successful/advisory result gained an error: %s", got)
+		}
+		return true
+	}
+	var e struct {
+		Code      string `json:"code"`
+		Retryable bool   `json:"retryable"`
+		Message   string `json:"message"`
+		Exit      int    `json:"exit_code"`
+	}
+	if err := json.Unmarshal(nested, &e); err != nil {
+		t.Fatalf("missing error object: %s", got)
+	}
+	var wire string
+	if err := json.Unmarshal(old["code"], &wire); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"InvalidArgument": "bad_request", "FailedPrecondition": "not_admitted", "NotFound": "not_found", "DataLoss": "readout_unproven", "Unknown": "outcome_unknown", "Unavailable": "outcome_unknown"}[wire]
+	if want == "" {
+		t.Fatalf("unlisted golden class %q", wire)
+	}
+	if e.Code != want || e.Exit != exit || e.Message == "" || e.Retryable != (want == "outcome_unknown") {
+		t.Fatalf("canonical error=%+v want class=%s exit=%d; %s", e, want, exit, got)
+	}
+	return true
 }
