@@ -137,3 +137,58 @@ func TestWalShipperSealKeepsEligibilityAfterALaterWrite(t *testing.T) {
 		t.Fatalf("write %d after the seal vetoed the sent cut %d: cursor=%d head=%d liveTail=%t", later, cut, cursor, head, live)
 	}
 }
+
+// skippingStore refuses a scan that starts at or below cursorAt (as an
+// inclusive store does at an installed BASE) and, above it, skips its lower
+// bound (as an exclusive store does).
+type skippingStore struct {
+	*memorywal.Store
+	on       bool
+	cursorAt uint64
+}
+
+func (r *skippingStore) ScanLBAs(fromLSN uint64, fn func(storage.RecoveryEntry) error) error {
+	if r.on && fromLSN <= r.cursorAt {
+		return storage.ErrWALRecycled
+	}
+	return r.Store.ScanLBAs(fromLSN, fn) // exclusive: LSN fromLSN itself is skipped
+}
+
+// The seal's resume from the first unsent LSN is accepted only if the scan
+// starts there: a store that skips it leaves a gap, and the seal refuses
+// without sending anything past the cursor.
+func TestWalShipperSealResumeNeverSkipsTheNextLSN(t *testing.T) {
+	inner := memorywal.NewStore(8, 64)
+	if _, err := inner.Write(0, bytes.Repeat([]byte{1}, 64)); err != nil {
+		t.Fatal(err)
+	}
+	primary := &skippingStore{Store: inner}
+	emit := newRecordingEmit()
+	cfg := DefaultWalShipperConfig()
+	cfg.IdleSleep = time.Hour
+	s := NewWalShipperWithOptions("r1", HeadSourceFromStorage(primary), primary, emit.Func(), cfg)
+	defer s.Stop()
+	if err := s.StartSession(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DrainBacklog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	sent := len(emit.Snapshot())
+	cursor := s.Cursor()
+	primary.on, primary.cursorAt = true, cursor
+	for lba := uint32(1); lba < 3; lba++ {
+		if _, err := inner.Write(lba, bytes.Repeat([]byte{byte(lba + 1)}, 64)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SealSession(); err == nil {
+		t.Fatalf("sealed although LSN %d was skipped by the store's scan (cursor now %d)", cursor+1, s.Cursor())
+	}
+	if got := s.Cursor(); got != cursor {
+		t.Fatalf("cursor moved %d -> %d past an unsent LSN", cursor, got)
+	}
+	if got := len(emit.Snapshot()); got != sent {
+		t.Fatalf("the refused seal sent %d records", got-sent)
+	}
+}

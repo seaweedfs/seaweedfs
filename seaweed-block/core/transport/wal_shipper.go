@@ -252,6 +252,7 @@ type WalShipper struct {
 	// from any non-Idle mode back to Idle in current API.
 	sessionActive bool
 	sessionSealed bool
+	sealedCut     uint64 // the store's head a successful seal drained to
 	fromLSN       uint64 // session entry watermark (post-rewind cursor anchor)
 
 	// Saturation observability (R2). lagSample updated on every emit
@@ -687,9 +688,49 @@ func (s *WalShipper) SealSession() error {
 		}
 	}
 	if s.cursor < head {
+		if err := s.sealResumeLocked(); err != nil {
+			return fmt.Errorf("walshipper: SealSession drain to head %d: %w", head, err)
+		}
+	}
+	if s.cursor < head {
 		return fmt.Errorf("walshipper: SealSession with cursor %d below the store's head %d", s.cursor, head)
 	}
 	s.sessionSealed = true
+	s.sealedCut = head
+	return nil
+}
+
+// sealResumeLocked asks the store for the first unsent LSN (cursor+1). An
+// inclusive store (the v3 WALStore) refuses a scan that starts at an
+// installed BASE, which the cursor can be, although the next LSN is
+// retained. The pass is accepted only if it resumes at cursor+1, so a store
+// whose scan skips its lower bound never drops that LSN; anything else
+// leaves the cursor where it is and the seal refuses. Caller holds shipMu.
+func (s *WalShipper) sealResumeLocked() error {
+	var hardErr error
+	resumed := false
+	scanErr := s.substrate.ScanLBAs(s.cursor+1, func(e storage.RecoveryEntry) error {
+		if e.LSN <= s.cursor {
+			return nil
+		}
+		if !resumed && e.LSN != s.cursor+1 {
+			return errStopScan // did not resume at the first unsent LSN
+		}
+		resumed = true
+		if err := s.emit(EmitKindBacklog, e.LBA, e.LSN, e.Data); err != nil {
+			hardErr = fmt.Errorf("walshipper: seal resume emit lsn=%d: %w", e.LSN, err)
+			return err
+		}
+		s.cursor = e.LSN
+		s.updateLagLocked()
+		return nil
+	})
+	if hardErr != nil {
+		return hardErr
+	}
+	if scanErr != nil && !errors.Is(scanErr, errStopScan) && !errors.Is(scanErr, storage.ErrWALRecycled) {
+		return scanErr
+	}
 	return nil
 }
 
@@ -968,11 +1009,12 @@ func (s *WalShipper) SessionActive() bool {
 // ProbeBarrierEligibility takes a single consistent snapshot of the
 // §IV.2.1 PrimaryWalLegOk inputs under shipMu:
 //
-//	debtZero  = (cursor == head observed at this moment)
+//	debtZero  = (cursor reached head; once sealed, head is the sealed cut)
 //	liveTail  = at least one EmitKindLive frame emitted in this session
 //	walLegOk  = debtZero ∨ liveTail
 //	cursor    = last-emitted LSN
-//	head      = primary's head LSN at the snapshot moment
+//	head      = primary's head LSN at the snapshot moment, or the
+//	            sealed cut once the session is sealed
 //
 // Slice marker-only stage (§8.2.6 hardware oracle contract): callers
 // observe these values and log them in the `barrier prepare` marker
@@ -990,8 +1032,18 @@ func (s *WalShipper) ProbeBarrierEligibility() (debtZero, liveTail, walLegOk boo
 	s.shipMu.Lock()
 	defer s.shipMu.Unlock()
 	cursor = s.cursor
-	head = s.head.Head()
-	debtZero = cursor == head
+	if s.sessionSealed {
+		// What the seal accepted, the close accepts: a sealed session's
+		// barrier covers the cut the seal drained to, every write readable
+		// in the store when it began. The head is not read again: a write
+		// after the seal is not in the base (it finished before the seal)
+		// and goes by the steady stream.
+		head = s.sealedCut
+		debtZero = cursor >= head
+	} else {
+		head = s.head.Head()
+		debtZero = cursor == head
+	}
 	liveTail = s.firstLiveEmitted.Load()
 	walLegOk = debtZero || liveTail
 	return
