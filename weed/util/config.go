@@ -2,6 +2,7 @@ package util
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -69,36 +70,57 @@ var errSecurityConfigUnreadable = errors.New("security.toml exists but cannot be
 // LoadSecurityConfigurationOrError is LoadConfiguration("security", false) for
 // clients that must not start without the settings a present security.toml
 // holds: a missing file is fine, an unreadable or malformed one is an error.
-// The file is read once, and its parser error is not logged because it can
-// quote configuration values.
 func LoadSecurityConfigurationOrError() error {
-	vp.Lock()
-	defer vp.Unlock()
-	setConfigurationPaths(viper.GetViper(), "security")
-	err := viper.MergeInConfig()
-	var notFound viper.ConfigFileNotFoundError
-	if err == nil || (errors.As(err, &notFound) && !configurationSearchDenied("security")) {
-		return nil
+	if _, err := LoadConfigurationOrError("security"); err != nil {
+		return errSecurityConfigUnreadable
 	}
-	return errSecurityConfigUnreadable
+	return nil
 }
 
-// configurationSearchDenied reports whether a candidate configFileName file
-// could not be confirmed absent: its check failed for a reason other than the
-// file, or a directory on its path, not existing (lack of permission, a symlink
-// loop). Viper's search treats any such failure as absence, which would hide a
-// file the process cannot read.
-func configurationSearchDenied(configFileName string) bool {
+// LoadConfigurationOrError is LoadConfiguration(configFileName, false) for
+// callers that must not run without the settings a present file holds: a
+// missing file is not loaded, an unreadable or malformed one is an error.
+// The file is read once, and its parser error is left out because it can
+// quote configuration values.
+func LoadConfigurationOrError(configFileName string) (loaded bool, err error) {
+	vp.Lock()
+	defer vp.Unlock()
+	if candidate, denied := configurationSearchDenied(configFileName); denied {
+		return false, fmt.Errorf("%s exists but cannot be read or parsed", candidate)
+	}
+	setConfigurationPaths(viper.GetViper(), configFileName)
+	mergeErr := viper.MergeInConfig()
+	if mergeErr == nil {
+		return true, nil
+	}
+	var notFound viper.ConfigFileNotFoundError
+	if errors.As(mergeErr, &notFound) {
+		return false, nil
+	}
+	return false, fmt.Errorf("%s exists but cannot be read or parsed", viper.ConfigFileUsed())
+}
+
+// configurationSearchDenied returns the first configFileName candidate, in
+// search order and before any regular file, that is present but not a file
+// Viper can select: a directory, or a path whose check failed for a reason
+// other than it, or a directory on its path, not existing (lack of
+// permission, a symlink loop). Viper's search skips such a candidate as
+// absent, which would hide it or select a lower-priority file instead.
+func configurationSearchDenied(configFileName string) (candidate string, denied bool) {
 	for _, dir := range configurationPaths() {
 		dir = os.ExpandEnv(dir)
 		for _, ext := range viper.SupportedExts {
-			_, err := os.Stat(filepath.Join(dir, configFileName+"."+ext))
-			if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-				return true
+			candidate = filepath.Join(dir, configFileName+"."+ext)
+			info, err := os.Stat(candidate)
+			if err == nil && !info.IsDir() {
+				return "", false
+			}
+			if err == nil || (!errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)) {
+				return candidate, true
 			}
 		}
 	}
-	return false
+	return "", false
 }
 
 func LoadConfiguration(configFileName string, required bool) (loaded bool) {

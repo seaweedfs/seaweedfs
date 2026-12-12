@@ -157,6 +157,85 @@ func TestLoadSecurityConfigurationOrErrorRefusesAnUnreadableFile(t *testing.T) {
 	}
 }
 
+func TestLoadConfigurationOrErrorRefusesAMalformedFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	saved := ConfigurationFileDirectory
+	ConfigurationFileDirectory = DirectoryValueType(dir)
+	t.Cleanup(func() { ConfigurationFileDirectory = saved })
+
+	loaded, err := LoadConfigurationOrError("load_or_error_test")
+	if loaded || err != nil {
+		t.Fatalf("missing file: loaded=%v err=%v", loaded, err)
+	}
+
+	const secret = "parser-must-not-echo-this"
+	file := filepath.Join(dir, "load_or_error_test.toml")
+	if err := os.WriteFile(file, []byte("[postgres2]\nenabled = true\npassword = \""+secret), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = LoadConfigurationOrError("load_or_error_test")
+	if loaded || err == nil {
+		t.Fatalf("torn file: loaded=%v err=%v", loaded, err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatal("the error quotes the configuration")
+	}
+	if !strings.Contains(err.Error(), file) {
+		t.Fatalf("the error does not name the file: %v", err)
+	}
+
+	if err := os.WriteFile(file, []byte("[load_or_error_test]\nmarker = \"merged\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = LoadConfigurationOrError("load_or_error_test")
+	if !loaded || err != nil {
+		t.Fatalf("readable file: loaded=%v err=%v", loaded, err)
+	}
+	if got := GetViper().GetString("load_or_error_test.marker"); got != "merged" {
+		t.Fatalf("settings of the checked file were not merged: %q", got)
+	}
+}
+
+func TestLoadConfigurationOrErrorRefusesACandidateViperWouldSkip(t *testing.T) {
+	dir, home := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	saved := ConfigurationFileDirectory
+	ConfigurationFileDirectory = DirectoryValueType(dir)
+	t.Cleanup(func() { ConfigurationFileDirectory = saved })
+
+	candidate := filepath.Join(dir, "skip_test.toml")
+	if err := os.Mkdir(candidate, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigurationOrError("skip_test"); err == nil {
+		t.Fatal("a directory in place of the file was treated as absent")
+	}
+	if err := os.Remove(candidate); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(home, ".seaweedfs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".seaweedfs", "skip_test.toml"), []byte("[skip_test]\nmarker = \"lower\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(candidate, candidate); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := LoadConfigurationOrError("skip_test"); err == nil {
+		t.Fatal("a higher-priority file that cannot be checked gave way to a lower-priority one")
+	}
+	if err := os.Remove(candidate); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadConfigurationOrError("skip_test")
+	if !loaded || err != nil {
+		t.Fatalf("lower-priority file with nothing ahead of it: loaded=%v err=%v", loaded, err)
+	}
+}
+
 func TestLoadSecurityConfigurationOrErrorRefusesADirectoryItCannotSearch(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can search any directory")
