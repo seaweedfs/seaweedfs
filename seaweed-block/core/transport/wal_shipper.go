@@ -663,6 +663,14 @@ func (s *WalShipper) StartSession(fromLSN uint64) error {
 // SealSession establishes the atomic pre-barrier cut under the same
 // serializer used by NotifyAppend and the timer drain. It is legal only
 // after backlog drain has reached Realtime.
+//
+// The seal waits until the log lane has sent every write readable in the
+// store. The store makes a write readable before the shipper is told of it
+// (NotifyAppend runs after the store's Write returns), and the base lane
+// reads the live store, so a write the base may carry can still be unsent
+// here. The sender seals after the base lane has finished, so every such
+// write is at or below the store's head now: the seal drains to that head
+// first, and refuses if it cannot reach it (WAL recycled under the cursor).
 func (s *WalShipper) SealSession() error {
 	s.shipMu.Lock()
 	defer s.shipMu.Unlock()
@@ -671,6 +679,15 @@ func (s *WalShipper) SealSession() error {
 	}
 	if s.mode != ModeRealtime {
 		return fmt.Errorf("walshipper: SealSession in mode %s (want Realtime)", s.mode)
+	}
+	head := s.head.Head()
+	if s.cursor < head {
+		if err := s.driveCaseADebtFillLocked(); err != nil {
+			return fmt.Errorf("walshipper: SealSession drain to head %d: %w", head, err)
+		}
+	}
+	if s.cursor < head {
+		return fmt.Errorf("walshipper: SealSession with cursor %d below the store's head %d", s.cursor, head)
 	}
 	s.sessionSealed = true
 	return nil

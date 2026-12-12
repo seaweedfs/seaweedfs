@@ -3,9 +3,11 @@ package transport
 import (
 	"bytes"
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/storage/memorywal"
 )
 
@@ -52,5 +54,50 @@ func TestWalShipperSealDrainsToTheStoresHead(t *testing.T) {
 	sent := emit.Snapshot()
 	if len(sent) == 0 || sent[len(sent)-1].LSN != lsn || !bytes.Equal(sent[len(sent)-1].Data, data) {
 		t.Fatalf("the seal did not ship the store's write %d before sealing; sent %d records", lsn, len(sent))
+	}
+}
+
+// recyclingStore scans normally until recycled is set, then reports the
+// WAL recycled under any cursor.
+type recyclingStore struct {
+	*memorywal.Store
+	recycled atomic.Bool
+}
+
+func (r *recyclingStore) ScanLBAs(fromLSN uint64, fn func(storage.RecoveryEntry) error) error {
+	if r.recycled.Load() {
+		return storage.ErrWALRecycled
+	}
+	return r.Store.ScanLBAs(fromLSN, fn)
+}
+
+// A seal that cannot reach the store's head (the WAL was recycled under the
+// cursor) refuses: the session fails instead of answering below the store.
+func TestWalShipperSealRefusesBelowAnUnreachableHead(t *testing.T) {
+	primary := &recyclingStore{Store: memorywal.NewStore(8, 64)}
+	if _, err := primary.Write(0, bytes.Repeat([]byte{1}, 64)); err != nil {
+		t.Fatal(err)
+	}
+	emit := newRecordingEmit()
+	cfg := DefaultWalShipperConfig()
+	cfg.IdleSleep = time.Hour
+	s := NewWalShipperWithOptions("r1", HeadSourceFromStorage(primary), primary, emit.Func(), cfg)
+	defer s.Stop()
+	if err := s.StartSession(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DrainBacklog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := primary.Write(1, bytes.Repeat([]byte{2}, 64)); err != nil {
+		t.Fatal(err)
+	}
+	primary.recycled.Store(true)
+	if err := s.SealSession(); err == nil {
+		t.Fatalf("sealed with cursor %d below a head it could not reach", s.Cursor())
+	}
+	// Not sealed: a later NotifyAppend is not refused as sealed.
+	if err := s.NotifyAppend(1, 2, bytes.Repeat([]byte{2}, 64)); err == ErrWalShipperSessionSealed {
+		t.Fatal("a refused seal left the session sealed")
 	}
 }
