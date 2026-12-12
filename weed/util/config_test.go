@@ -157,6 +157,46 @@ func TestLoadSecurityConfigurationOrErrorRefusesAnUnreadableFile(t *testing.T) {
 	}
 }
 
+func TestLoadConfigurationOrErrorRefusesAMalformedFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	saved := ConfigurationFileDirectory
+	ConfigurationFileDirectory = DirectoryValueType(dir)
+	t.Cleanup(func() { ConfigurationFileDirectory = saved })
+
+	loaded, err := LoadConfigurationOrError("load_or_error_test")
+	if loaded || err != nil {
+		t.Fatalf("missing file: loaded=%v err=%v", loaded, err)
+	}
+
+	const secret = "parser-must-not-echo-this"
+	file := filepath.Join(dir, "load_or_error_test.toml")
+	if err := os.WriteFile(file, []byte("[postgres2]\nenabled = true\npassword = \""+secret), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = LoadConfigurationOrError("load_or_error_test")
+	if loaded || err == nil {
+		t.Fatalf("torn file: loaded=%v err=%v", loaded, err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatal("the error quotes the configuration")
+	}
+	if !strings.Contains(err.Error(), file) {
+		t.Fatalf("the error does not name the file: %v", err)
+	}
+
+	if err := os.WriteFile(file, []byte("[load_or_error_test]\nmarker = \"merged\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = LoadConfigurationOrError("load_or_error_test")
+	if !loaded || err != nil {
+		t.Fatalf("readable file: loaded=%v err=%v", loaded, err)
+	}
+	if got := GetViper().GetString("load_or_error_test.marker"); got != "merged" {
+		t.Fatalf("settings of the checked file were not merged: %q", got)
+	}
+}
+
 func TestLoadSecurityConfigurationOrErrorRefusesADirectoryItCannotSearch(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can search any directory")

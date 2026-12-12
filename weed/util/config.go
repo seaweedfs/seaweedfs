@@ -2,6 +2,7 @@ package util
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -69,18 +70,35 @@ var errSecurityConfigUnreadable = errors.New("security.toml exists but cannot be
 // LoadSecurityConfigurationOrError is LoadConfiguration("security", false) for
 // clients that must not start without the settings a present security.toml
 // holds: a missing file is fine, an unreadable or malformed one is an error.
-// The file is read once, and its parser error is not logged because it can
-// quote configuration values.
 func LoadSecurityConfigurationOrError() error {
+	if _, err := LoadConfigurationOrError("security"); err != nil {
+		return errSecurityConfigUnreadable
+	}
+	return nil
+}
+
+// LoadConfigurationOrError is LoadConfiguration(configFileName, false) for
+// callers that must not run without the settings a present file holds: a
+// missing file is not loaded, an unreadable or malformed one is an error.
+// The file is read once, and its parser error is left out because it can
+// quote configuration values.
+func LoadConfigurationOrError(configFileName string) (loaded bool, err error) {
 	vp.Lock()
 	defer vp.Unlock()
-	setConfigurationPaths(viper.GetViper(), "security")
-	err := viper.MergeInConfig()
-	var notFound viper.ConfigFileNotFoundError
-	if err == nil || (errors.As(err, &notFound) && !configurationSearchDenied("security")) {
-		return nil
+	setConfigurationPaths(viper.GetViper(), configFileName)
+	mergeErr := viper.MergeInConfig()
+	if mergeErr == nil {
+		return true, nil
 	}
-	return errSecurityConfigUnreadable
+	var notFound viper.ConfigFileNotFoundError
+	if errors.As(mergeErr, &notFound) && !configurationSearchDenied(configFileName) {
+		return false, nil
+	}
+	file := viper.ConfigFileUsed()
+	if file == "" {
+		file = configFileName + ".toml"
+	}
+	return false, fmt.Errorf("%s exists but cannot be read or parsed", file)
 }
 
 // configurationSearchDenied reports whether a candidate configFileName file
