@@ -615,6 +615,23 @@ pub fn get_actual_size(size: Size, version: Version) -> i64 {
     NEEDLE_HEADER_SIZE as i64 + needle_body_length(size, version)
 }
 
+/// Leaves room under the i32 record size for a needle's name, mime, pairs and
+/// fixed fields at their largest (Go MaxNeedleDataSize).
+pub const MAX_NEEDLE_DATA_SIZE: usize = (1 << 31) - (1 << 20);
+
+/// Refuses needle data a record's i32 size cannot hold (Go checkDataSize).
+pub fn check_needle_data_size(n: &Needle) -> Result<(), String> {
+    if n.data.len() > MAX_NEEDLE_DATA_SIZE {
+        return Err(format!(
+            "needle {} has {} data bytes, over the {} a needle can hold",
+            n.id,
+            n.data.len(),
+            MAX_NEEDLE_DATA_SIZE
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a wire-supplied needle body size before any `as usize` cast.
 /// Rejects negative/deleted sizes and bodies larger than the gRPC max message.
 /// Size(0) is allowed: empty/anomalous entries and tombstones read as size 0
@@ -975,6 +992,28 @@ mod tests {
             assert_eq!(actual_v2 % 8, 0, "V2 size {} not aligned", size_val);
             assert_eq!(actual_v3 % 8, 0, "V3 size {} not aligned", size_val);
         }
+    }
+
+    #[test]
+    fn max_needle_data_size_keeps_the_record_size_in_range() {
+        let largest_fields = 4
+            + 1
+            + (1 + 255)
+            + (1 + 255)
+            + LAST_MODIFIED_BYTES_LENGTH
+            + TTL_BYTES_LENGTH
+            + (2 + 65535);
+        assert!(
+            MAX_NEEDLE_DATA_SIZE + largest_fields
+                <= i32::MAX as usize - NEEDLE_HEADER_SIZE - NEEDLE_CHECKSUM_SIZE - TIMESTAMP_SIZE
+        );
+        let mut n = Needle {
+            data: vec![0u8; MAX_NEEDLE_DATA_SIZE],
+            ..Needle::default()
+        };
+        assert!(check_needle_data_size(&n).is_ok());
+        n.data.push(0);
+        assert!(check_needle_data_size(&n).is_err());
     }
 
     #[test]
