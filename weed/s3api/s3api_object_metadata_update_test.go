@@ -53,7 +53,7 @@ func sendInBucketB(s3a *S3ApiServer, identity *Identity, method, target, body st
 	for k, v := range header {
 		req.Header.Set(k, v)
 	}
-	req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "o"})
+	req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": strings.TrimPrefix(req.URL.Path, "/b/")})
 	if identity != nil {
 		req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), identity))
 	}
@@ -72,41 +72,41 @@ var metadataUpdates = []struct {
 	action string
 	lock   bool
 	ok     int
-	send   func(s3a *S3ApiServer, identity *Identity) *httptest.ResponseRecorder
+	send   func(s3a *S3ApiServer, identity *Identity, key string) *httptest.ResponseRecorder
 	check  func(t *testing.T, entry *filer_pb.Entry)
 }{
 	{name: "PutObjectTagging", action: "s3:PutObjectTagging", ok: http.StatusOK,
-		send: func(s3a *S3ApiServer, identity *Identity) *httptest.ResponseRecorder {
-			return sendInBucketB(s3a, identity, http.MethodPut, "/b/o?tagging", dirKeyTagSet, nil, (*S3ApiServer).PutObjectTaggingHandler)
+		send: func(s3a *S3ApiServer, identity *Identity, key string) *httptest.ResponseRecorder {
+			return sendInBucketB(s3a, identity, http.MethodPut, "/b/"+key+"?tagging", dirKeyTagSet, nil, (*S3ApiServer).PutObjectTaggingHandler)
 		}, check: func(t *testing.T, entry *filer_pb.Entry) {
 			require.Equal(t, "dirkey", string(entry.Extended[S3TAG_PREFIX+"k"]))
 			require.NotContains(t, entry.Extended, S3TAG_PREFIX+"written")
 		}},
 	{name: "DeleteObjectTagging", action: "s3:DeleteObjectTagging", ok: http.StatusNoContent,
-		send: func(s3a *S3ApiServer, identity *Identity) *httptest.ResponseRecorder {
-			return sendInBucketB(s3a, identity, http.MethodDelete, "/b/o?tagging", "", nil, (*S3ApiServer).DeleteObjectTaggingHandler)
+		send: func(s3a *S3ApiServer, identity *Identity, key string) *httptest.ResponseRecorder {
+			return sendInBucketB(s3a, identity, http.MethodDelete, "/b/"+key+"?tagging", "", nil, (*S3ApiServer).DeleteObjectTaggingHandler)
 		}, check: func(t *testing.T, entry *filer_pb.Entry) {
 			require.NotContains(t, entry.Extended, S3TAG_PREFIX+"written")
 		}},
 	{name: "PutObjectAcl", action: "s3:PutObjectAcl", ok: http.StatusOK,
-		send: func(s3a *S3ApiServer, identity *Identity) *httptest.ResponseRecorder {
-			return sendInBucketB(s3a, identity, http.MethodPut, "/b/o?acl", "", map[string]string{s3_constants.AmzCannedAcl: "private"}, (*S3ApiServer).PutObjectAclHandler)
+		send: func(s3a *S3ApiServer, identity *Identity, key string) *httptest.ResponseRecorder {
+			return sendInBucketB(s3a, identity, http.MethodPut, "/b/"+key+"?acl", "", map[string]string{s3_constants.AmzCannedAcl: "private"}, (*S3ApiServer).PutObjectAclHandler)
 		}, check: func(t *testing.T, entry *filer_pb.Entry) {
 			require.NotEmpty(t, entry.Extended[s3_constants.ExtAmzAclKey])
 		}},
 	{name: "PutObjectRetention", action: "s3:PutObjectRetention", lock: true, ok: http.StatusOK,
-		send: func(s3a *S3ApiServer, identity *Identity) *httptest.ResponseRecorder {
+		send: func(s3a *S3ApiServer, identity *Identity, key string) *httptest.ResponseRecorder {
 			body := `<Retention xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Mode>GOVERNANCE</Mode><RetainUntilDate>` +
 				retainUntil.Format(time.RFC3339) + `</RetainUntilDate></Retention>`
-			return sendInBucketB(s3a, identity, http.MethodPut, "/b/o?retention", body, nil, (*S3ApiServer).PutObjectRetentionHandler)
+			return sendInBucketB(s3a, identity, http.MethodPut, "/b/"+key+"?retention", body, nil, (*S3ApiServer).PutObjectRetentionHandler)
 		}, check: func(t *testing.T, entry *filer_pb.Entry) {
 			require.Equal(t, s3_constants.RetentionModeGovernance, string(entry.Extended[s3_constants.ExtObjectLockModeKey]))
 			require.Equal(t, strconv.FormatInt(retainUntil.Unix(), 10), string(entry.Extended[s3_constants.ExtRetentionUntilDateKey]))
 		}},
 	{name: "PutObjectLegalHold", action: "s3:PutObjectLegalHold", lock: true, ok: http.StatusOK,
-		send: func(s3a *S3ApiServer, identity *Identity) *httptest.ResponseRecorder {
+		send: func(s3a *S3ApiServer, identity *Identity, key string) *httptest.ResponseRecorder {
 			body := `<LegalHold xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>ON</Status></LegalHold>`
-			return sendInBucketB(s3a, identity, http.MethodPut, "/b/o?legal-hold", body, nil, (*S3ApiServer).PutObjectLegalHoldHandler)
+			return sendInBucketB(s3a, identity, http.MethodPut, "/b/"+key+"?legal-hold", body, nil, (*S3ApiServer).PutObjectLegalHoldHandler)
 		}, check: func(t *testing.T, entry *filer_pb.Entry) {
 			require.Equal(t, s3_constants.LegalHoldOn, string(entry.Extended[s3_constants.ExtLegalHoldKey]))
 		}},
@@ -165,7 +165,7 @@ func TestObjectMetadataUpdatesKeepAnObjectWrittenMeanwhile(t *testing.T) {
 		}
 		filer.mu.Unlock()
 
-		rr := op.send(s3a, nil)
+		rr := op.send(s3a, nil, "o")
 
 		require.Equal(t, op.ok, rr.Code, rr.Body.String())
 		filer.mu.Lock()
@@ -191,7 +191,7 @@ func TestObjectMetadataUpdateOfAnObjectKeptBeingWritten(t *testing.T) {
 		}
 		filer.mu.Unlock()
 
-		rr := metadataUpdates[i].send(s3a, nil)
+		rr := metadataUpdates[i].send(s3a, nil, "o")
 
 		requireS3Error(t, rr, s3err.ErrOperationAborted)
 		filer.mu.Lock()
@@ -229,7 +229,7 @@ func TestObjectMetadataUpdatesCheckThePolicyOnTheObjectWritten(t *testing.T) {
 		}
 		filer.mu.Unlock()
 
-		rr := op.send(s3a, identity)
+		rr := op.send(s3a, identity, "o")
 
 		requireS3Error(t, rr, s3err.ErrAccessDenied)
 		filer.mu.Lock()
@@ -257,7 +257,7 @@ func TestObjectMetadataUpdateOfAnObjectDeletedMeanwhile(t *testing.T) {
 				}
 				filer.mu.Unlock()
 
-				rr := metadataUpdates[i].send(s3a, nil)
+				rr := metadataUpdates[i].send(s3a, nil, "o")
 
 				requireS3Error(t, rr, s3err.ErrNoSuchKey)
 				filer.mu.Lock()
@@ -383,7 +383,7 @@ func TestPutObjectRetentionChecksARetentionSetMeanwhile(t *testing.T) {
 	}
 	filer.mu.Unlock()
 
-	rr := metadataUpdates[3].send(s3a, nil)
+	rr := metadataUpdates[3].send(s3a, nil, "o")
 
 	requireS3Error(t, rr, s3err.ErrAccessDenied)
 	filer.mu.Lock()
@@ -402,7 +402,7 @@ func TestPutObjectAclOfAnObjectWrittenByAnotherOwnerMeanwhile(t *testing.T) {
 	}
 	filer.mu.Unlock()
 
-	rr := metadataUpdates[2].send(s3a, nil)
+	rr := metadataUpdates[2].send(s3a, nil, "o")
 
 	requireS3Error(t, rr, s3err.ErrOperationAborted)
 	filer.mu.Lock()
@@ -493,7 +493,7 @@ func TestObjectMetadataUpdateOfANullVersionDeletedMeanwhile(t *testing.T) {
 		}
 		filer.mu.Unlock()
 
-		rr := metadataUpdates[i].send(s3a, nil)
+		rr := metadataUpdates[i].send(s3a, nil, "o")
 
 		requireS3Error(t, rr, s3err.ErrNoSuchKey)
 		filer.mu.Lock()
@@ -532,4 +532,51 @@ func TestObjectMetadataUpdateOfAKeyInADirectoryNamedLikeVersions(t *testing.T) {
 			require.Equal(t, []string{"3,0200000002"}, chunkFids(filer.entries["/buckets/b/r.versions/o"]))
 		})
 	}
+}
+
+// "r.versions/o" is an object whose parent only looks like a version history:
+// its update is conditioned and rechecks its null version like any other key's.
+func TestObjectMetadataUpdateOfAKeyUnderADotVersionsDirectory(t *testing.T) {
+	const key, path = "r.versions/o", "/buckets/b/r.versions/o"
+	t.Run("written meanwhile", func(t *testing.T) {
+		forEachMetadataUpdate(t, []string{"unversioned", "suspended", "object lock"}, func(t *testing.T, s3a *S3ApiServer, filer *ambiguousPutFiler, i int) {
+			filer.mu.Lock()
+			filer.entries[path] = objectWithData("3,0100000001", "e1", "owner")
+			updates := 0
+			filer.beforeUpdate = func() {
+				if updates == 0 {
+					filer.entries[path] = objectWithData("3,0200000002", "e2", "owner")
+				}
+				updates++
+			}
+			filer.mu.Unlock()
+
+			rr := metadataUpdates[i].send(s3a, nil, key)
+
+			require.Equal(t, metadataUpdates[i].ok, rr.Code, rr.Body.String())
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.Equal(t, 2, updates)
+			require.Equal(t, []string{"3,0200000002"}, chunkFids(filer.entries[path]), "the object written meanwhile lost its data")
+			metadataUpdates[i].check(t, filer.entries[path])
+		})
+	})
+	t.Run("null version deleted meanwhile", func(t *testing.T) {
+		bare := &filer_pb.Entry{Name: "o", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
+		forEachMetadataUpdate(t, []string{"object lock"}, func(t *testing.T, s3a *S3ApiServer, filer *ambiguousPutFiler, i int) {
+			filer.mu.Lock()
+			filer.entries[path] = objectWithData("3,0100000001", "e1", "owner")
+			filer.beforeUpdate = func() {
+				filer.entries[path] = proto.Clone(bare).(*filer_pb.Entry)
+			}
+			filer.mu.Unlock()
+
+			rr := metadataUpdates[i].send(s3a, nil, key)
+
+			requireS3Error(t, rr, s3err.ErrNoSuchKey)
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.Equal(t, bare.String(), filer.entries[path].String())
+		})
+	})
 }
