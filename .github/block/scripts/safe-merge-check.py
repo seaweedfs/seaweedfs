@@ -1,4 +1,4 @@
-"""Block merge readiness check. Run from a trusted master checkout.
+"""Block merge readiness check. Run from a clean, trusted master checkout.
 
 Usage (inside seaweed-block/):
     python3 ../.github/block/scripts/safe-merge-check.py PR
@@ -64,6 +64,8 @@ def check_control_paths(base, head):
 def fetch_review_head(pr, current):
     if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != current:
         raise ValueError("run from trusted current master checkout")
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], text=True).strip():
+        raise ValueError("run from a clean master checkout: tracked files are modified")
     subprocess.run(["git", "-c", "fetch.fsckObjects=true", "fetch", "--no-tags", "origin", "+refs/pull/" + str(pr["number"]) + "/head:refs/remotes/block-review/head"], check=True)
     actual = subprocess.check_output(["git", "rev-parse", "refs/remotes/block-review/head"], text=True).strip()
     if actual != pr["head"]["sha"]: raise ValueError("PR head moved; recheck")

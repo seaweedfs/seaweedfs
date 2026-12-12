@@ -343,7 +343,7 @@ class PortTests(unittest.TestCase):
                 check.check_control_paths(master, head)
                 with self.assertRaisesRegex(ValueError, "workflow_review_required"):
                     check.check_control_paths(head, master)
-        with patch.object(check, "check_control_paths", side_effect=ValueError("workflow_review_required")), patch.object(check.subprocess, "check_output", side_effect=["base", "head"]), patch.object(check.subprocess, "run") as run:
+        with patch.object(check, "check_control_paths", side_effect=ValueError("workflow_review_required")), patch.object(check.subprocess, "check_output", side_effect=["base", "", "head"]), patch.object(check.subprocess, "run") as run:
             with self.assertRaisesRegex(ValueError, "workflow_review_required"):
                 check.local_checks({"number": 1, "body": "body", "title": "title", "head": {"sha": "head"}}, "base")
             self.assertEqual(run.call_count, 1) # fetch only; no checker certification
@@ -408,6 +408,36 @@ class PortTests(unittest.TestCase):
             check.main(["--record", tmp, "123"])
             self.assertEqual([c.args for c in local.call_args_list],
                              [(pr, "base", None), (pr, "base", Path(tmp).resolve())])
+
+    def test_local_merge_gate_refuses_modified_checkout(self):
+        spec = importlib.util.spec_from_file_location("safe_merge", HERE / "safe-merge-check.py")
+        check = importlib.util.module_from_spec(spec); spec.loader.exec_module(check)
+        real_output = subprocess.check_output
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def git(*args): return real_output(["git", *args], cwd=root, timeout=15)
+            git("init", "-b", "master"); git("config", "user.name", "Example"); git("config", "user.email", "example@example.invalid"); git("config", "commit.gpgsign", "false")
+            (root / "post-merge-review-allow.txt").write_text("!core/authority/*\n")
+            git("add", "."); git("commit", "-m", "base")
+            base = git("rev-parse", "HEAD").decode().strip()
+            git("update-ref", "refs/remotes/block-review/head", base)
+            pr = {"number": 1, "head": {"sha": base}}
+            (root / "block-merge").mkdir(); (root / "block-merge/pr-1.log").write_text("evidence")
+            real_run, fetches = subprocess.run, []
+            def run(cmd, **kw):
+                if "fetch" in cmd:
+                    fetches.append(cmd); return subprocess.CompletedProcess(cmd, 0)
+                return real_run(cmd, **kw)
+            with patch.object(check.subprocess, "check_output", side_effect=lambda args, **kw: real_output(args, cwd=root, **kw)), \
+                 patch.object(check.subprocess, "run", side_effect=run):
+                self.assertEqual(check.fetch_review_head(pr, base), base)
+                (root / "post-merge-review-allow.txt").write_text("")
+                with self.assertRaisesRegex(ValueError, "tracked files are modified"):
+                    check.fetch_review_head(pr, base)
+                git("add", ".")
+                with self.assertRaisesRegex(ValueError, "tracked files are modified"):
+                    check.fetch_review_head(pr, base)
+            self.assertEqual(len(fetches), 1)
 
     def test_control_path_diff_refuses_multiple_merge_bases(self):
         spec = importlib.util.spec_from_file_location("safe_merge", HERE / "safe-merge-check.py")

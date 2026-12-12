@@ -8,7 +8,7 @@ The unit check keeps `go test (linux)` and `process-level tests (real binaries)`
 
 ## Local merge checks
 
-From a trusted current master checkout, run inside the module:
+From a trusted current master checkout with no tracked-file changes, run inside the module:
 
 ```sh
 python3 ../.github/block/scripts/safe-merge-check.py 123
