@@ -580,6 +580,9 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		COWSpillLimit:       p.cfg.ChunkCOWSpillLimit,
 		COWSpillFree:        spillFree(p.cfg.StorageRoot),
 		CaptureAllowed: func(ctx context.Context) error {
+			if err := captureGuard(ctx); err != nil {
+				return err
+			}
 			cur, err := p.projectionWithin(ctx)
 			if err != nil {
 				return err
@@ -1333,6 +1336,77 @@ type maintenanceStart struct {
 	deadline time.Time
 }
 
+// kickedFirstCut is the first cut attempt a kick starts during the startup
+// wait. After a restart with dirty chunks, cleaning waits for the first cut
+// attempt or one interval. With background capture off no cut comes on its
+// own, so a kick through KickMaintenance (a snapshot delete on the holder's
+// route; a probe's noticed deletion does not) attempts it now. The attempt
+// runs beside the wait, which still ends when the attempt counters move or
+// the interval passes, and also when this attempt returns, whatever its
+// result (a refused or yielded attempt moves no counter). At most one is started; none while a
+// cut is running, whoever started it (that cut is the first attempt).
+type kickedFirstCut struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+}
+
+func (k *kickedFirstCut) start(p *DurableProvider, ctx context.Context, volumeID string, layer storage.ChunkLayer, current func() bool, first *maintenanceStart) {
+	if k.done != nil || p.cfg.ChunkCaptureInterval > 0 {
+		return
+	}
+	st := layer.Stats()
+	if cutAttempts(st) != first.attempts || !time.Now().Before(first.deadline) || st.CurrentCut != nil || layer.Fenced() || !current() {
+		return
+	}
+	log.Printf("durable: maintenance volume=%s: kicked during the startup wait: attempting the first cut now", volumeID)
+	cutCtx, cancel := p.chunkCutContext(ctx)
+	// The check above and the capture lock are two steps, and a cut queues
+	// for the lock: the capture gate rechecks under the lock, so an attempt
+	// that queued behind another one is refused instead of cutting again.
+	// Only a cut holding the capture lock moves the counters, so once the
+	// recheck passes it holds for the rest of this attempt's admissions.
+	attempts := first.attempts
+	var admitted atomic.Bool
+	cutCtx = context.WithValue(cutCtx, captureGuardKey{}, func() error {
+		if admitted.Load() {
+			return nil
+		}
+		if cutAttempts(layer.Stats()) != attempts {
+			return errFirstCutAttempted
+		}
+		admitted.Store(true)
+		return nil
+	})
+	k.done, k.cancel = make(chan struct{}), cancel
+	go func(done chan struct{}) {
+		defer close(done)
+		defer cancel()
+		_, err := layer.Cut(cutCtx)
+		log.Printf("durable: maintenance volume=%s: first cut attempt after the kick returned (err=%v)", volumeID, err)
+	}(k.done)
+}
+
+type captureGuardKey struct{}
+
+var errFirstCutAttempted = errors.New("durable: the first cut was already attempted")
+
+// captureGuard runs the check a cut's context carries, if any. The capture
+// gate calls it with the capture lock held.
+func captureGuard(ctx context.Context) error {
+	if check, ok := ctx.Value(captureGuardKey{}).(func() error); ok {
+		return check()
+	}
+	return nil
+}
+
+// join cancels and waits for the attempt when the loop ends.
+func (k *kickedFirstCut) join() {
+	if k.done != nil {
+		k.cancel()
+		<-k.done
+	}
+}
+
 func cutAttempts(st storage.ChunkLayerStats) uint64 {
 	return st.CutsOK + st.CutsNoop + st.CutsFailed
 }
@@ -1371,7 +1445,10 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 		seen = observed
 	}
 	kicked := false
+	var firstCut kickedFirstCut
+	defer firstCut.join()
 	for {
+		routeKick := false // this turn's kick came through KickMaintenance (a snapshot delete), not the probe
 		select {
 		case <-ctx.Done():
 			return
@@ -1411,7 +1488,7 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 				}
 			}
 		case <-kick:
-			kicked = true
+			kicked, routeKick = true, true
 			if !timer.Stop() {
 				select {
 				case <-timer.C:
@@ -1420,17 +1497,30 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 			}
 		}
 		if firstAttempt != nil {
+			if routeKick {
+				firstCut.start(p, ctx, volumeID, layer, current, firstAttempt)
+			}
 			// The engine counters cover request cuts too, not just these workers.
 			// One interval bounds this scheduling wait; HEAD still decides safety.
 			if cutAttempts(layer.Stats()) == firstAttempt.attempts && time.Now().Before(firstAttempt.deadline) {
 				log.Printf("durable: maintenance volume=%s: waiting for first cut attempt (startup interval remaining %s)", volumeID, time.Until(firstAttempt.deadline))
 			}
+		wait:
 			for cutAttempts(layer.Stats()) == firstAttempt.attempts && time.Now().Before(firstAttempt.deadline) && !layer.Fenced() && current() {
 				pause := time.NewTimer(min(chunkSchedulePoll, time.Until(firstAttempt.deadline)))
 				select {
 				case <-ctx.Done():
 					pause.Stop()
 					return
+				case <-firstCut.done:
+					// The kick's attempt returned, whatever its result (a refused
+					// or yielded attempt moves no counter): the wait is over.
+					pause.Stop()
+					break wait
+				case <-kick:
+					pause.Stop()
+					kicked = true
+					firstCut.start(p, ctx, volumeID, layer, current, firstAttempt)
 				case <-pause.C:
 				}
 			}
