@@ -40,11 +40,11 @@ var restoreCreateRPC = func(ctx context.Context, master string, req *control.Cre
 // writes first passes the single-filer start check, then runs the chunk
 // condition probe; each runs within timeout. It returns exit -1 on success,
 // else the exit code after reporting.
-func bCatalog(name, filer, base string, writes bool, timeout time.Duration, stdout, stderr io.Writer) (*chunkstore.BCatalog, func() error, int) {
+func bCatalog(name, filer string, tls link.TLSFiles, base string, writes bool, timeout time.Duration, stdout, stderr io.Writer) (*chunkstore.BCatalog, func() error, int) {
 	if filer == "" {
 		return nil, nil, chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--chunk-filer is required", false)
 	}
-	f, closeFn, err := dialChunkFiler(filer)
+	f, closeFn, err := dialChunkFiler(filer, tls)
 	if err != nil {
 		if knownChunkFailure(err) && status.Code(err) != codes.NotFound {
 			return nil, nil, chunkResult(name, nil, err, stdout, stderr)
@@ -117,12 +117,14 @@ func (v volumeFlags) ref(flagName string) (chunkstore.VolumeRef, error) {
 }
 
 // bCommand parses a catalog command's flags (with --chunk-filer,
-// --chunk-path and --timeout) and opens the catalog.
+// --chunk-path, the SeaweedFS TLS identity and --timeout) and opens the
+// catalog.
 type bCommand struct {
 	parent              context.Context
 	growing             bool // volume-delete bounds each sweep, not the whole growing operation
 	fs                  *flag.FlagSet
 	filer, base, master string
+	tls                 link.TLSFiles
 	timeout             time.Duration
 	stdout, stderr      io.Writer
 }
@@ -131,6 +133,7 @@ func newBCommand(name string, timeout time.Duration, stdout, stderr io.Writer) *
 	c := &bCommand{fs: chunkFlagSet(name, stderr), stdout: stdout, stderr: stderr}
 	c.fs.StringVar(&c.filer, "chunk-filer", "", "SeaweedFS filer gRPC address host:port")
 	c.fs.StringVar(&c.base, "chunk-path", defaultChunkPathCLI, "filer directory holding one directory per volume")
+	chunkTLSFlags(c.fs, &c.tls)
 	c.fs.DurationVar(&c.timeout, "timeout", timeout, "filer timeout")
 	c.fs.StringVar(&c.master, "master", "", "blockmaster gRPC address (resolves each volume's layout id)")
 	return c
@@ -160,7 +163,7 @@ func (c *bCommand) run(args []string, writes bool, refs func() error, do func(co
 		}
 		return chunkFail(name, c.stdout, c.stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
-	cat, closeFn, exit := bCatalog(name, c.filer, c.base, writes, c.timeout, c.stdout, c.stderr)
+	cat, closeFn, exit := bCatalog(name, c.filer, c.tls, c.base, writes, c.timeout, c.stdout, c.stderr)
 	if exit >= 0 {
 		return exit
 	}

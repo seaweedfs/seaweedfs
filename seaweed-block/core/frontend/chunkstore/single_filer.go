@@ -33,8 +33,8 @@ var ErrNotSingleFiler = errors.New("chunkstore: block metadata needs exactly one
 var ErrSingleFilerWindowExpired = errors.New("chunkstore: single-filer internal window elapsed")
 
 // singleFilerWait bounds the whole check; singleFilerRetry spaces the
-// rounds; singleFilerAttempt bounds one master call within the remaining
-// time (vars for tests). A filer registers with the master only some
+// rounds and the filer's configuration reads; singleFilerAttempt bounds one
+// master call within the remaining time (vars for tests). A filer registers with the master only some
 // seconds after it serves (14 s measured with a fresh filer), so "the
 // target is not listed yet" is retried until the bound.
 var (
@@ -65,10 +65,9 @@ func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
 }
 
 func (c *SWFS) checkSingleFiler(ctx context.Context) error {
-	// The dial is lazy and the filer may still be starting: wait for it, within the bound.
-	cfg, err := c.fc.GetFilerConfiguration(ctx, &filerpb.GetFilerConfigurationRequest{}, grpc.WaitForReady(true))
+	cfg, err := c.filerConfiguration(ctx)
 	if err != nil {
-		return fmt.Errorf("%w: filer %s configuration: %w", ErrNotSingleFiler, c.cfg.FilerGRPC, err)
+		return err
 	}
 	if len(cfg.GetMasters()) == 0 {
 		return fmt.Errorf("%w: filer %s reports no master, cannot list its group", ErrNotSingleFiler, c.cfg.FilerGRPC)
@@ -103,6 +102,42 @@ func (c *SWFS) checkSingleFiler(ctx context.Context) error {
 	}
 }
 
+// filerConfiguration reads the filer's masters and filer group. The filer
+// may still be starting, so a read that never reached it is sent again
+// within the bound; any other failure ends the census. Each read fails fast
+// on a connection of its own, as the master calls do, so a refused
+// certificate (the filer's or ours) is this read's own handshake failure and
+// ends the census at once. A connection kept across reads would report an
+// earlier handshake's failure instead, which says nothing about the
+// certificate the filer serves now.
+func (c *SWFS) filerConfiguration(ctx context.Context) (*filerpb.GetFilerConfigurationResponse, error) {
+	for {
+		cfg, err := readFilerConfiguration(ctx, c.cfg.FilerGRPC, c.tls)
+		if err == nil {
+			return cfg, nil
+		}
+		err = fmt.Errorf("%w: filer %s configuration: %w", ErrNotSingleFiler, c.cfg.FilerGRPC, err)
+		if policy, check := answer.PolicyOf(err); check != nil || policy.Retry != answer.Resend || ctx.Err() != nil {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(singleFilerRetry):
+		}
+	}
+}
+
+// readFilerConfiguration is one fail-fast read on a new connection.
+func readFilerConfiguration(ctx context.Context, addr string, tls grpc.DialOption) (*filerpb.GetFilerConfigurationResponse, error) {
+	conn, err := link.DialSeaweedFS(addr, tls)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return filerpb.NewSeaweedFilerClient(conn).GetFilerConfiguration(ctx, &filerpb.GetFilerConfigurationRequest{})
+}
+
 // singleFilerRound requires all configured masters to answer and agree.
 // A follower's list cannot confirm or refuse the census: only the leader
 // owns the registered filer list. Unknown views retry, never admit.
@@ -121,8 +156,11 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 			continue
 		}
 		actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
-		reported, err := masterLeader(actx, addr)
+		reported, err := masterLeader(actx, addr, c.tls)
 		cancel()
+		if certificateFailure(err) {
+			return false, fmt.Errorf("%w: master %s: %w", ErrNotSingleFiler, addr, err)
+		}
 		if err != nil {
 			*observationErr = err
 			*tried = append(*tried, fmt.Sprintf("%s: leader report: %v", addr, err))
@@ -144,8 +182,11 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 	// A seed list can omit the elected leader. It must answer for itself too.
 	if _, ok := reports[leader]; !ok {
 		actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
-		own, err := masterLeader(actx, leader)
+		own, err := masterLeader(actx, leader, c.tls)
 		cancel()
+		if certificateFailure(err) {
+			return false, fmt.Errorf("%w: leader %s: %w", ErrNotSingleFiler, leader, err)
+		}
 		if err != nil || own != leader {
 			if err != nil {
 				*observationErr = err
@@ -155,8 +196,11 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 		}
 	}
 	actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
-	nodes, err := listFilers(actx, leader, cfg.GetFilerGroup())
+	nodes, err := listFilers(actx, leader, cfg.GetFilerGroup(), c.tls)
 	cancel()
+	if certificateFailure(err) {
+		return false, fmt.Errorf("%w: leader %s list: %w", ErrNotSingleFiler, leader, err)
+	}
 	if err != nil || ctx.Err() != nil {
 		if err != nil {
 			*observationErr = err
@@ -168,8 +212,11 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 	// answering. Confirm after the observation; a changed or unknown report
 	// can only make us retry, never admit from a stale list.
 	actx, cancel = context.WithTimeout(ctx, singleFilerAttempt)
-	confirmed, err := masterLeader(actx, leader)
+	confirmed, err := masterLeader(actx, leader, c.tls)
 	cancel()
+	if certificateFailure(err) {
+		return false, fmt.Errorf("%w: leader %s: %w", ErrNotSingleFiler, leader, err)
+	}
 	if err != nil || confirmed != leader || ctx.Err() != nil {
 		if err != nil {
 			*observationErr = err
@@ -190,10 +237,22 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 	}
 }
 
+// certificateFailure reports a TLS refusal (the master's certificate, or
+// ours) or a local credential failure: retrying the census cannot change it.
+func certificateFailure(err error) bool {
+	kind, _ := answer.ErrorKind(err)
+	switch kind.Name {
+	case answer.Certificate.Name, answer.Trust.Name, answer.Name.Name, answer.Credential.Name:
+		return true
+	}
+	return false
+}
+
 // masterLeader reads SeaweedFS GetMasterConfigurationResponse.leader (field 5).
 // The master derives this from its own Raft topology, not from filer lists.
-func masterLeader(ctx context.Context, addr string) (string, error) {
-	conn, err := link.Dial(addr)
+// tls is the cluster's transport (nil: plaintext), as for the filer.
+func masterLeader(ctx context.Context, addr string, tls grpc.DialOption) (string, error) {
+	conn, err := link.DialSeaweedFS(addr, tls)
 	if err != nil {
 		return "", err
 	}
@@ -245,8 +304,8 @@ func (c *SWFS) isTarget(ctx context.Context, listed string) bool {
 	return false
 }
 
-func listFilers(ctx context.Context, addr, group string) ([]string, error) {
-	conn, err := link.Dial(addr)
+func listFilers(ctx context.Context, addr, group string, tls grpc.DialOption) ([]string, error) {
+	conn, err := link.DialSeaweedFS(addr, tls)
 	if err != nil {
 		return nil, err
 	}

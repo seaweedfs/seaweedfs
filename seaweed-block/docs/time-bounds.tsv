@@ -155,6 +155,7 @@ core/frontend/chunkstore/maintenance_request.go	maintenanceMutation	context.With
 core/frontend/chunkstore/memfiler.go	MemFiler.dropChunksLocked	time.Now().Add	1	control-timer	NONE: no model row maps this file yet	the in-memory fake filer's delayed chunk free (SetFreeDelay): a due time for a test double, not a wait
 core/frontend/chunkstore/single_filer.go	SWFS.CheckSingleFiler	context.WithTimeoutCause	1	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/chunkstore/single_filer.go	SWFS.checkSingleFiler	time.After	1	control-timer	NONE: no model row maps this file yet	single-filer check retry pause
+core/frontend/chunkstore/single_filer.go	SWFS.filerConfiguration	time.After	1	control-timer	NONE: no model row maps this file yet	single-filer check filer read retry pause
 core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	2	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	3	per-call	NONE: no model row maps this file yet	one RPC or request

@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 // volumeSpec is one blockvolume's settings, the one source of both forms
@@ -20,7 +22,8 @@ type volumeSpec struct {
 	Blocks                                uint64
 	BlockSize                             int // 0: blockvolume's default (walstore)
 	Chunk                                 bool
-	ChunkFiler, ChunkPath, LayoutID       string // with Chunk
+	ChunkFiler, ChunkPath, LayoutID       string        // with Chunk
+	ChunkTLS                              link.TLSFiles // with Chunk: SeaweedFS gRPC TLS; zero: plaintext
 	NVMeListen, NQN                       string
 	ISCSIListen, IQN                      string // optional (volume start)
 }
@@ -35,6 +38,9 @@ func (v volumeSpec) args() []string {
 	} else {
 		a = append(a, "--durable-impl", "walstore-chunk", "--durable-blocks", blocks, "--durable-blocksize", strconv.Itoa(v.BlockSize),
 			"--chunk-filer", v.ChunkFiler, "--chunk-path", v.ChunkPath, "--chunk-control-endpoint", "--workspace-lease", "--layout-id", v.LayoutID)
+		if v.ChunkTLS.Enabled() {
+			a = append(a, "--chunk-tls-cert", v.ChunkTLS.Cert, "--chunk-tls-key", v.ChunkTLS.Key, "--chunk-ca", v.ChunkTLS.CA)
+		}
 	}
 	a = append(a, "--nvme-listen", v.NVMeListen, "--nvme-subsysnqn", v.NQN)
 	if v.ISCSIListen != "" {
@@ -62,8 +68,9 @@ var blockvolumeEnvDefaults = map[string]string{
 }
 
 // env is the unit's settings file for v: every key of the shipped
-// defaults, with the spec's values over them. The layout id has no key of
-// its own: it goes in SWB_VOLUME_EXTRA_ARGS.
+// defaults, with the spec's values over them. The layout id and the
+// SeaweedFS TLS files have no keys of their own: they go in
+// SWB_VOLUME_EXTRA_ARGS (extraArgs).
 func (v volumeSpec) env() map[string]string {
 	e := make(map[string]string, len(blockvolumeEnvDefaults))
 	for k, val := range blockvolumeEnvDefaults {
@@ -81,12 +88,61 @@ func (v volumeSpec) env() map[string]string {
 		set["SWB_DURABLE_BLOCKSIZE"] = strconv.Itoa(v.BlockSize)
 		set["SWB_CHUNK_FILER"], set["SWB_CHUNK_PATH"] = v.ChunkFiler, v.ChunkPath
 		set["SWB_CHUNK_CONTROL_ENDPOINT"], set["SWB_WORKSPACE_LEASE"] = "true", "true"
-		set["SWB_VOLUME_EXTRA_ARGS"] = "--layout-id " + v.LayoutID
+		set["SWB_VOLUME_EXTRA_ARGS"] = v.extraArgs()
 	}
 	for k, val := range set {
 		e[k] = val
 	}
 	return e
+}
+
+// extraArgs is a walstore-chunk volume's SWB_VOLUME_EXTRA_ARGS: its layout
+// id and, with SeaweedFS TLS, the TLS files. The units pass these words after
+// their own flags, so a volume without TLS keeps the settings an earlier
+// release wrote, and the units stay those an earlier blockvolume runs with.
+func (v volumeSpec) extraArgs() string {
+	a := "--layout-id " + v.LayoutID
+	if t := v.ChunkTLS; t.Enabled() {
+		a += " --chunk-tls-cert " + t.Cert + " --chunk-tls-key " + t.Key + " --chunk-ca " + t.CA
+	}
+	return a
+}
+
+// settingsChunkTLS is the SeaweedFS TLS files a volume's settings name in
+// SWB_VOLUME_EXTRA_ARGS (extraArgs, or a hand edit), read as blockvolume's
+// stdlib flags read them: -name or --name, then =value or, unless the flag is
+// a bool, the next word; parsing ends at "--" or the first word that is not a
+// flag. Zero when they name none.
+func settingsChunkTLS(e map[string]string) link.TLSFiles {
+	var t link.TLSFiles
+	files := map[string]*string{"chunk-tls-cert": &t.Cert, "chunk-tls-key": &t.Key, "chunk-ca": &t.CA}
+	w := strings.Fields(e["SWB_VOLUME_EXTRA_ARGS"])
+	for i := 0; i < len(w); i++ {
+		name, ok := strings.CutPrefix(w[i], "-")
+		if !ok || name == "" || name == "-" {
+			break
+		}
+		name, val, eq := strings.Cut(strings.TrimPrefix(name, "-"), "=")
+		if !eq && !blockvolumeBoolFlags[name] {
+			if i+1 == len(w) {
+				break
+			}
+			i++
+			val = w[i]
+		}
+		if p := files[name]; p != nil {
+			*p = val
+		}
+	}
+	return t
+}
+
+var blockvolumeBoolFlags = map[string]bool{
+	"allow-external-iscsi-bind": true, "allow-external-nvme-bind": true, "allow-external-status-bind": true,
+	"chunk-control-endpoint": true, "chunk-detach-plain-supported": true, "chunk-detach-precopy": true,
+	"chunk-maintenance-gc": true, "durable-wal-multiblock-records": true, "durable-wal-recovery-test-disable-flusher": true,
+	"runtime-rebuild-endpoint": true, "status-recovery": true, "t0-print-ready": true, "t1-readiness": true,
+	"version": true, "workspace-lease": true,
 }
 
 // renderEnv is a settings file: KEY=VALUE lines in key order, each value

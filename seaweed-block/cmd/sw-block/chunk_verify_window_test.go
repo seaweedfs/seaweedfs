@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 // runVerifyBounded runs verify and fails the test if it has not returned
@@ -122,7 +123,7 @@ func TestOpsChunk_VerifyTimeoutIsANoProgressWindow(t *testing.T) {
 		t.Run(depth, func(t *testing.T) {
 			mem, _ := verifyCLIFixture(t)
 			store := slowStore{manifestFixtureFiler: mem, delay: 60 * time.Millisecond}
-			dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+			dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
 				return store, func() error { return nil }, nil
 			}
 			const window = 150 * time.Millisecond
@@ -144,7 +145,7 @@ func TestOpsChunk_VerifyTimeoutIsANoProgressWindow(t *testing.T) {
 func TestOpsChunk_VerifyStopsAfterAWindowWithoutProgress(t *testing.T) {
 	mem, chunk1 := verifyCLIFixture(t)
 	store := slowStore{manifestFixtureFiler: mem, stall: chunk1}
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
 		return store, func() error { return nil }, nil
 	}
 	code, out, errs := runVerifyBounded(t, 5*time.Second, "--volume", "v1", "--master", "m:1", "--chunk-filer", "filer:18888", "--depth", "data", "--timeout", "200ms")
@@ -158,7 +159,7 @@ func TestOpsChunk_VerifyStopsAfterAWindowWithoutProgress(t *testing.T) {
 func TestOpsChunk_VerifyDeadlineBoundsAProgressingPass(t *testing.T) {
 	mem, _ := verifyCLIFixture(t)
 	store := slowStore{manifestFixtureFiler: mem, delay: 60 * time.Millisecond}
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
 		return store, func() error { return nil }, nil
 	}
 	code, out, errs := runVerifyBounded(t, 5*time.Second, "--volume", "v1", "--master", "m:1", "--chunk-filer", "filer:18888", "--timeout", "10s", "--deadline", "100ms")
@@ -225,7 +226,9 @@ func withListStore(t *testing.T, s listStore) {
 	if s.mu == nil {
 		s.mu, s.headLookup = &sync.Mutex{}, new(int)
 	}
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return s, func() error { return nil }, nil }
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
+		return s, func() error { return nil }, nil
+	}
 }
 
 // Each orphan-scan page renews the window: a scan whose pages each answer
@@ -286,7 +289,9 @@ func TestOpsChunk_VerifyDeadlineBoundsTheStartCheck(t *testing.T) {
 	mem := chunkstore.NewMemFiler()
 	prevDial, prevCheck := dialChunkFiler, checkSingleFiler
 	t.Cleanup(func() { dialChunkFiler, checkSingleFiler = prevDial, prevCheck })
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return mem, func() error { return nil }, nil }
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
+		return mem, func() error { return nil }, nil
+	}
 	checkSingleFiler = func(ctx context.Context, _ chunkstore.Filer) error {
 		select {
 		case <-ctx.Done():

@@ -120,6 +120,47 @@ func ClientCredentials(f TLSFiles, serverName string) (grpc.DialOption, error) {
 	return clientTLSOption{DialOption: grpc.WithTransportCredentials(creds), credentials: creds}, nil
 }
 
+// SeaweedFSCredentials is a client of a SeaweedFS cluster whose gRPC has TLS
+// on (security.toml [grpc]): it presents f.Cert, which SeaweedFS servers
+// require and verify against their grpc.ca, and verifies the server's
+// certificate chain against f.CA. Like SeaweedFS's own gRPC clients
+// (advancedtls CertVerification unless verify_server_host is set), it does
+// not match the dialed host against the server's certificate: sw-block
+// dials the masters at the addresses the filer reports, which SeaweedFS
+// certificates need not name.
+func SeaweedFSCredentials(f TLSFiles) (grpc.DialOption, error) {
+	if err := f.Check(); err != nil {
+		return nil, err
+	}
+	pool, err := f.pool()
+	if err != nil {
+		return nil, err
+	}
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		// Only the host name check is skipped: VerifyConnection verifies
+		// the chain.
+		InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			opts := x509.VerifyOptions{
+				Roots:         pool,
+				Intermediates: x509.NewCertPool(),
+				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			}
+			for _, cert := range cs.PeerCertificates[1:] {
+				opts.Intermediates.AddCert(cert)
+			}
+			_, err := cs.PeerCertificates[0].Verify(opts)
+			return err
+		},
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return f.loadPair()
+		},
+	}
+	creds := credentials.NewTLS(cfg)
+	return clientTLSOption{DialOption: grpc.WithTransportCredentials(creds), credentials: creds}, nil
+}
+
 type clientTLSOption struct {
 	grpc.DialOption
 	credentials credentials.TransportCredentials
@@ -158,8 +199,18 @@ func ConnectionAge(age time.Duration) grpc.ServerOption {
 
 // DialMaster opens a lazy connection to blockmaster: mutual TLS when tls is
 // non-nil (ClientCredentials), plaintext otherwise (development mode); opts
-// follow. SeaweedFS filer links keep Dial: they are not master links.
+// follow. SeaweedFS links use DialSeaweedFS: they are not master links.
 func DialMaster(target string, tls grpc.DialOption, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
+	if tls == nil {
+		return Dial(target, opts...)
+	}
+	return DialWith(target, append([]grpc.DialOption{tls}, opts...)...)
+}
+
+// DialSeaweedFS opens a lazy connection to a SeaweedFS filer or master: TLS
+// when tls is non-nil (SeaweedFSCredentials), plaintext otherwise; opts
+// follow.
+func DialSeaweedFS(target string, tls grpc.DialOption, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
 	if tls == nil {
 		return Dial(target, opts...)
 	}

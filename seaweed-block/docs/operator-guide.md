@@ -233,10 +233,12 @@ node's certificate must have the viewer role; check the role file (the chart ref
 named like an admin client's or blockmaster's, but it cannot see a certificate's role).
 `scripts/k8s-alpha-certs.sh` issues all four for a trial.
 
-**SeaweedFS is not authenticated.** sw-block reaches the filer over gRPC without TLS and the volume servers over
-plain HTTP, with no SeaweedFS credentials of its own (it only passes on the write token the filer returns with each
-assignment, when SeaweedFS signs them); `--chunk-filer`, `--chunk-path`, `--chunk-collection` and `--chunk-replication`
-are its only SeaweedFS flags. Run SeaweedFS on a trusted network; mTLS covers the blockmaster control API only.
+**SeaweedFS transport.** sw-block reaches the filer, and the masters its start check asks, over gRPC: in plaintext,
+or with mutual TLS when SeaweedFS's gRPC has TLS on (`--chunk-tls-cert`, `--chunk-tls-key` and `--chunk-ca`; see
+[SeaweedFS gRPC TLS](operations-manual.md#seaweedfs-grpc-tls)). It reaches the volume servers over plain HTTP, with no
+SeaweedFS credentials of its own (it only passes on the write token the filer returns with each assignment, when
+SeaweedFS signs them); HTTPS volume servers (`[https.volume]` in SeaweedFS's `security.toml`) are not supported. Run
+SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API only.
 
 ## Size a host
 

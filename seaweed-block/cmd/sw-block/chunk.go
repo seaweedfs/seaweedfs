@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 const (
@@ -36,9 +38,37 @@ const (
 	chunkResponseLimit  = 64 << 20
 )
 
-// dialChunkFiler opens the filer for the direct commands; tests replace it.
-var dialChunkFiler = func(addr string) (chunkstore.Filer, func() error, error) {
-	c, err := chunkstore.DialSWFS(chunkstore.SWFSConfig{FilerGRPC: addr})
+// The environment variables that default the direct commands' SeaweedFS
+// TLS identity (--chunk-tls-cert, --chunk-tls-key, --chunk-ca) for a
+// cluster whose gRPC has TLS on: a certificate the cluster's CA signed, its
+// key, and that CA. All three, or none (plaintext).
+const (
+	envChunkTLSCert = "SW_BLOCK_CHUNK_TLS_CERT"
+	envChunkTLSKey  = "SW_BLOCK_CHUNK_TLS_KEY"
+	envChunkTLSCA   = "SW_BLOCK_CHUNK_TLS_CA"
+)
+
+// chunkTLSFromEnv is the SeaweedFS TLS identity the environment names.
+func chunkTLSFromEnv() link.TLSFiles {
+	return link.TLSFiles{Cert: os.Getenv(envChunkTLSCert), Key: os.Getenv(envChunkTLSKey), CA: os.Getenv(envChunkTLSCA)}
+}
+
+// chunkTLSFlags registers a direct command's SeaweedFS TLS identity, by
+// default the environment's.
+func chunkTLSFlags(fs *flag.FlagSet, tls *link.TLSFiles) {
+	*tls = chunkTLSFromEnv()
+	fs.StringVar(&tls.Cert, "chunk-tls-cert", tls.Cert, "certificate (PEM) for a SeaweedFS cluster whose gRPC has TLS on (default $SW_BLOCK_CHUNK_TLS_CERT); with --chunk-tls-key and --chunk-ca")
+	fs.StringVar(&tls.Key, "chunk-tls-key", tls.Key, "the key of --chunk-tls-cert (PEM; default $SW_BLOCK_CHUNK_TLS_KEY)")
+	fs.StringVar(&tls.CA, "chunk-ca", tls.CA, "CA (PEM) the SeaweedFS servers' certificates must verify against (default $SW_BLOCK_CHUNK_TLS_CA)")
+}
+
+// dialChunkFiler opens the filer for the direct commands, over TLS when tls
+// names files; tests replace it.
+var dialChunkFiler = func(addr string, tls link.TLSFiles) (chunkstore.Filer, func() error, error) {
+	if err := tls.Check(); err != nil {
+		return nil, nil, fmt.Errorf("--chunk-tls-cert/--chunk-tls-key/--chunk-ca (or %s/%s/%s): %w", envChunkTLSCert, envChunkTLSKey, envChunkTLSCA, err)
+	}
+	c, err := chunkstore.DialSWFS(chunkstore.SWFSConfig{FilerGRPC: addr, TLS: tls})
 	if err != nil {
 		return nil, nil, err
 	}

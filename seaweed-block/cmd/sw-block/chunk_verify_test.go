@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 // verifyCLIFixture is volume v1 on the content-named layout (VOLUME, HEAD,
@@ -24,7 +25,7 @@ func verifyCLIFixture(t *testing.T) (*manifestFixtureFiler, string) {
 	ctx := context.Background()
 	mem := newManifestFixtureFiler(chunkstore.NewMemFiler())
 	prev := dialChunkFiler
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
 		return mem, func() error { return nil }, nil
 	}
 	t.Cleanup(func() { dialChunkFiler = prev })
@@ -171,7 +172,7 @@ func (s unreadableStore) LookupEntry(ctx context.Context, dir, name string) (*fi
 func TestOpsChunk_VerifyReadErrorIsIncomplete(t *testing.T) {
 	mem, chunk1 := verifyCLIFixture(t)
 	store := unreadableStore{mem, chunk1}
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
 		return store, func() error { return nil }, nil
 	}
 	code, out, errs := runChunk("verify", "--volume", "v1", "--master", "m:1", "--chunk-filer", "filer:18888", "--depth", "data", "--timeout", "10s")
@@ -187,7 +188,9 @@ func TestOpsChunk_VerifyRunsTheSingleFilerCheck(t *testing.T) {
 	mem := chunkstore.NewMemFiler()
 	prevDial, prevCheck := dialChunkFiler, checkSingleFiler
 	t.Cleanup(func() { dialChunkFiler, checkSingleFiler = prevDial, prevCheck })
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return mem, func() error { return nil }, nil }
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
+		return mem, func() error { return nil }, nil
+	}
 	checks := 0
 	checkSingleFiler = func(context.Context, chunkstore.Filer) error {
 		checks++
@@ -217,7 +220,9 @@ func TestOpsChunk_VerifyStartCheckIsBoundedByTheTimeout(t *testing.T) {
 	mem := chunkstore.NewMemFiler()
 	prevDial, prevCheck := dialChunkFiler, checkSingleFiler
 	t.Cleanup(func() { dialChunkFiler, checkSingleFiler = prevDial, prevCheck })
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return mem, func() error { return nil }, nil }
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
+		return mem, func() error { return nil }, nil
+	}
 	checkSingleFiler = func(ctx context.Context, _ chunkstore.Filer) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -241,7 +246,7 @@ func TestOpsChunk_VerifyStartCheckIsBoundedByTheTimeout(t *testing.T) {
 func TestOpsChunkVerifyRefusesUnsupportedFlagsBeforeDial(t *testing.T) {
 	old := dialChunkFiler
 	dials := 0
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
 		dials++
 		return nil, nil, fmt.Errorf("unexpected dial")
 	}

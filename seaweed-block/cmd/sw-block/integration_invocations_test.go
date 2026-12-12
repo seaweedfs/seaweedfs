@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 // The process-level integration tests (cmd/blockvolume, behind build tags)
@@ -132,7 +133,7 @@ func TestIntegrationInvocationChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	resolveVolumeID = func(context.Context, string, string) (layout.VolumeID, error) { return layout.VolumeID{1}, nil }
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return nil, nil, errGuardPast }
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) { return nil, nil, errGuardPast }
 	restoreCreateRPC = func(context.Context, string, *control.CreateVolumeRequest) (*control.CreateVolumeResponse, error) {
 		return nil, errGuardPast
 	}
