@@ -1176,8 +1176,8 @@ Exit codes differ per command, and each command's `--help` states them. Most com
 
 ## 11. Waits an operator meets
 
-Three waits in v1.1.x look like a failure but are not. None of them loses data. Each entry says what you see and what
-to do.
+These waits and limits in v1.1.x look like a failure but are not. None of them loses data. Each entry says what you
+see and what to do.
 
 ### Before a volume delete: the lease horizon
 
@@ -1233,6 +1233,49 @@ It answers `"state":"released"`. Then run the snapshot delete again with the sam
 
 This step is needed until the volume delete also releases the source named in the volume's master record; once it
 does, the step is needed only with a blockmaster older than that change.
+
+### Before a restore: at most 4 restore targets per snapshot
+
+A snapshot keeps at most 4 restore targets, and all snapshots of one volume together at most 16. A target counts
+until it is released from its source.
+
+**What you see:** the next `ops chunk restore` from that snapshot answers:
+
+```text
+outcome_unknown: rpc error: code = Unavailable desc = create volume: created, store not ready; retry: layout store not ready: layout: snapshot has the most restore targets: snapshot "snapA" has 4; delete a restore target, or make it independent (release it), first; recover the same operation by its replay key or poll its existing handle; do not start another operation
+```
+
+With 16 targets across the volume's snapshots, the middle reads `the volume's snapshots have 16` instead.
+
+**What you do:** free one target of that snapshot, then run the same restore again with the same `--request-id`, as
+the answer says. Do not start a restore with a new request id. To free a target:
+
+- delete it (section 11, "Before a volume delete"), then release it from its source:
+
+  ```sh
+  sw-block ops chunk release --master 127.0.0.1:9180 --source v1 --target v2 --chunk-filer 127.0.0.1:18888
+  ```
+
+  It answers `"state":"released"`.
+- or, for a target you keep, release it once it no longer names any of the source's chunks (every block it reads
+  from the source has been copied into its own chunks). Until then the release answers `target_live` and changes
+  nothing.
+
+### After a blockmaster restart: holders keep serving if it answers in time
+
+A holder renews its volume's lease with blockmaster. Between renewals it sleeps a third of the time its lease has
+left, at least 50 ms and at most 10 s, and it does the same after a renewal that failed. It stops serving (fences)
+when the lease runs out without a successful renewal: with the default settings, 20 s after the start of its last
+successful renewal. So blockmaster must serve again and answer before then. The budget, and what changes it, is
+"The restart budget" in section 2.
+
+**What you see:** while blockmaster is away, holders log failed renewals and keep serving. Once it serves again,
+each holder renews at its next wake. Until a volume's holder has renewed, `ops workspace show` reports
+blockmaster's own lease deadline for it, set when blockmaster loaded its state (that time plus the 30 s lease), not
+the deadline the holder works to.
+
+**What you do:** nothing, if blockmaster serves again within the budget. A holder that fenced exits 75 and its unit
+starts it again 5 s later (section 2).
 
 ## 12. Known limitations
 
