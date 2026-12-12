@@ -67,13 +67,28 @@ def fetch_review_head(pr, current):
     return actual
 
 
+def post_merge_review_requested(pr):
+    return any(label["name"].casefold() == "post-merge-review" for label in pr["labels"])
+
+
 def local_checks(pr, current):
     actual = fetch_review_head(pr, current)
     with tempfile.TemporaryDirectory() as tmp:
         body, title = Path(tmp) / "body", Path(tmp) / "title"
         body.write_text(pr["body"] or "", encoding="utf-8")
         title.write_text(pr["title"], encoding="utf-8")
-        subprocess.run(["bash", str(Path(__file__).resolve().with_name("check-pr-base.sh")), current, actual, str(body), str(title)], check=True)
+        cmd = ["bash", str(Path(__file__).resolve().with_name("check-pr-base.sh")), current, actual, str(body), str(title)]
+        if post_merge_review_requested(pr):
+            cmd.append("post-merge-review")
+        subprocess.run(cmd, check=True)
+
+
+def recheck_pr(pr):
+    latest = api("pulls/" + str(pr["number"]))
+    if latest["head"]["sha"] != pr["head"]["sha"]:
+        raise ValueError("head moved; recheck")
+    if post_merge_review_requested(latest) != post_merge_review_requested(pr):
+        raise ValueError("post-merge-review label changed; recheck")
 
 
 def validate_batch(manifest, prs, current):
@@ -106,21 +121,20 @@ def main(args):
         run = successful_run(batch, current)
         for pr in prs: local_checks(pr, current)
         if api("git/ref/heads/master")["object"]["sha"] != current: raise ValueError("master moved; recheck")
-        for pr in prs + [batch]:
-            if api("pulls/" + str(pr["number"]))["head"]["sha"] != pr["head"]["sha"]: raise ValueError("head moved; recheck")
         tree = api("git/commits/" + manifest["head"])["tree"]["sha"]
         # A rerun can invalidate the earlier success while local checks execute.
         run = successful_run(batch, current)
+        for pr in prs + [batch]: recheck_pr(pr)
         print(json.dumps({"ready": True, "base": current, "head": manifest["head"], "run": run["id"], "tree": tree, "order": [p["number"] for p in prs]}))
         return
     if len(args) != 1 or not args[0].isdecimal(): raise ValueError("expected PR, --batch MANIFEST or --verify-tree TREE")
     pr = api("pulls/" + args[0])
     run = successful_run(pr, current)
     local_checks(pr, current)
-    if api("git/ref/heads/master")["object"]["sha"] != current or api("pulls/" + args[0])["head"]["sha"] != pr["head"]["sha"]:
-        raise ValueError("base or head moved; recheck")
+    if api("git/ref/heads/master")["object"]["sha"] != current: raise ValueError("master moved; recheck")
     # Refresh the latest run and both jobs after every potentially slow check.
     run = successful_run(pr, current)
+    recheck_pr(pr)
     print(json.dumps({"ready": True, "head": pr["head"]["sha"], "base": current, "run": run["id"], "merge_mode": "squash"}))
 
 

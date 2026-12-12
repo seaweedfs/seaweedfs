@@ -30,9 +30,12 @@ class PortTests(unittest.TestCase):
         for name in ("test", "spec-trace", "post-merge-review", "known-bugs"):
             text = (ROOT / (".github/workflows/block-" + name + ".yml")).read_text()
             self.assertIn("working-directory: seaweed-block", text)
-            if name == "post-merge-review":
+            if name in ("spec-trace", "post-merge-review"):
                 self.assertIn("runs-on: ubuntu-latest", text)
                 self.assertNotIn("BLOCK_RUNNER_LABEL", text)
+                self.assertIn("\n  pull_request:\n", text)
+                self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", text)
+                self.assertIn("persist-credentials: false", text)
             else:
                 self.assertIn("vars.BLOCK_RUNNER_LABEL", text)
                 self.assertIn("|| 'ubuntu-latest'", text)
@@ -81,6 +84,63 @@ class PortTests(unittest.TestCase):
                 out = check("seaweed-block/docs/a.md", host)
                 self.assertEqual(out.returncode, 1, out)
                 self.assertEqual([l for l in out.stdout.splitlines() if l.startswith(b"DENY")], [b"DENY host " + host.encode() + b" (outside seaweed-block)"])
+
+    def test_local_gate_enforces_post_merge_review_label(self):
+        spec = importlib.util.spec_from_file_location("safe_merge", HERE / "safe-merge-check.py")
+        check = importlib.util.module_from_spec(spec); spec.loader.exec_module(check)
+        real_run = subprocess.run
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            module = root / "seaweed-block"
+            trusted = root / ".github/block/scripts"
+            shutil.copytree(HERE, trusted)
+            shutil.copytree(ROOT / "seaweed-block/.github", module / ".github")
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, timeout=15).decode().strip()
+
+            git("init", "-b", "master")
+            git("config", "user.name", "Example")
+            git("config", "user.email", "example@example.invalid")
+            git("config", "commit.gpgsign", "false")
+            git("add", ".")
+            git("commit", "-m", "base")
+            base = git("rev-parse", "HEAD")
+
+            for path, denied in (
+                ("seaweed-block/core/authority/review_probe_test.go", b"DENY A core/authority/"),
+                ("weed/review_probe_test.go", b"DENY host weed/"),
+                ("seaweed-block/core/status/review_probe_test.go", None),
+            ):
+                with self.subTest(path=path):
+                    target = root / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("package example\n")
+                    git("add", "--", path)
+                    git("commit", "-m", "add a review probe")
+                    head = git("rev-parse", "HEAD")
+                    git("-c", "advice.detachedHead=false", "-c", "advice.objectNameWarning=false", "checkout", "-q", "--detach", base)
+                    pr = {
+                        "body": "Feature: Review probe\nMachine/INV: TEST\nModel: NONE: Test fixture only.\nRed-first: A path refused by the allow list.\n",
+                        "title": "Review probe",
+                        "labels": [],
+                    }
+
+                    def run(args, **kwargs):
+                        return real_run(args, cwd=module, capture_output=True, timeout=20, **kwargs)
+
+                    with patch.object(check, "__file__", str(trusted / "safe-merge-check.py")), \
+                         patch.object(check, "fetch_review_head", return_value=head), \
+                         patch.object(check.subprocess, "run", side_effect=run):
+                        check.local_checks(pr, base)
+                        pr["labels"] = [{"name": "post-merge-review"}]
+                        if denied is None:
+                            check.local_checks(pr, base)
+                        else:
+                            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                                check.local_checks(pr, base)
+                            self.assertEqual(failure.exception.returncode, 1)
+                            self.assertIn(denied, failure.exception.stdout)
 
     def test_known_bugs_use_the_module_verdict_helper(self):
         text = (ROOT / ".github/workflows/block-known-bugs.yml").read_text()
@@ -317,7 +377,7 @@ class PortTests(unittest.TestCase):
 
     def test_fork_runner_guard_is_required_not_only_the_fallback(self):
         expected = "${{ (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && vars.BLOCK_RUNNER_LABEL || 'ubuntu-latest' }}"
-        for name in ("test", "spec-trace", "known-bugs"):
+        for name in ("test", "known-bugs"):
             text = (ROOT / (".github/workflows/block-" + name + ".yml")).read_text()
             lines = [line.strip() for line in text.splitlines() if line.strip().startswith("runs-on:")]
             self.assertEqual(lines, ["runs-on: " + expected])
@@ -330,7 +390,7 @@ class PortTests(unittest.TestCase):
         check = importlib.util.module_from_spec(spec); spec.loader.exec_module(check)
         def pr(number):
             return {"number": number, "state": "open", "draft": False, "mergeable": True,
-                    "base": {"ref": "master"}, "head": {"sha": str(number)}}
+                    "base": {"ref": "master"}, "head": {"sha": str(number)}, "labels": []}
         with tempfile.TemporaryDirectory() as tmp:
             evidence = Path(tmp) / "acceptance"; evidence.write_text("accepted")
             members = [pr(1), pr(2)]
@@ -338,14 +398,18 @@ class PortTests(unittest.TestCase):
                         "prs": [{"number": n, "head": str(n), "evidence": str(evidence)} for n in (1, 2)]}
             path = Path(tmp) / "batch.json"; path.write_text(json.dumps(manifest))
             for batch in (False, True):
-                for outcome in ("in_progress", "failed_run", "failed_job", "new_run", "success"):
+                for outcome in ("in_progress", "failed_run", "failed_job", "new_run", "label_added", "success"):
                     with self.subTest(batch=batch, outcome=outcome):
                         changed = False
                         observations = []
                         number = 3 if batch else 1
                         def api(endpoint):
                             if endpoint == "git/ref/heads/master": return {"object": {"sha": "base"}}
-                            if endpoint.startswith("pulls/"): return pr(int(endpoint.split("/")[-1]))
+                            if endpoint.startswith("pulls/"):
+                                latest = pr(int(endpoint.split("/")[-1]))
+                                if changed and outcome == "label_added" and latest["number"] == 1:
+                                    latest["labels"] = [{"name": "post-merge-review"}]
+                                return latest
                             if endpoint == "git/commits/3": return {"tree": {"sha": "tree"}}
                             observations.append(("run", changed))
                             run = {"id": 10, "run_attempt": 2 if changed else 1, "created_at": "1",
