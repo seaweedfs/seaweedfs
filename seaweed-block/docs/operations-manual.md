@@ -767,7 +767,12 @@ A deleted name is never created again. To delete the restored volume `v2`:
    settings file on the host that runs the volume now. On a host the volume moved away from (appendix B step 3), the
    file is already gone. If it was the last volume, leave the `volumes:` key with no entries (`volumes: []`).
 
-   First, on that host, remove the volume's local data. The delete removes the volume from SeaweedFS only: its
+   For a restored volume, check before you edit the spec that the delete released it from its source: `sw-block ops
+   chunk snapshots --volume v1 --master 127.0.0.1:9180 --chunk-filer 127.0.0.1:18888` must not list `v2-<id8>` under
+   any snapshot's `dependents`. If it does, release it now (section 11, "After deleting a restored volume"). Once `v2`
+   is out of the spec, no command can release it, and its source snapshot can never be deleted.
+
+   Then, on that host, remove the volume's local data. The delete removes the volume from SeaweedFS only: its
    holder's directory `<durable root>/v2-<id8>` stays on the host, about the volume's size. Remove exactly the
    directory the delete's answer names (`"volume":"v2-<id8>"`), and only while the unit is not running:
 
