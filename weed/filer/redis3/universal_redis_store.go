@@ -225,7 +225,7 @@ func (store *UniversalRedis3Store) ListDirectoryEntries(ctx context.Context, dir
 		}
 	}()
 
-	var callbackErr error
+	var visitErr error
 	err = listChildren(ctx, store, dirListKey, startFileName, func(fileName string) bool {
 		if startFileName != "" {
 			if !includeStartFile && startFileName == fileName {
@@ -242,6 +242,8 @@ func (store *UniversalRedis3Store) ListDirectoryEntries(ctx context.Context, dir
 				orphans = append(orphans, fileName)
 				return true
 			}
+			visitErr = err
+			return false
 		} else {
 			if isLogicallyExpired(entry) {
 				if store.deleteExpiredEntry(ctx, path) {
@@ -254,7 +256,7 @@ func (store *UniversalRedis3Store) ListDirectoryEntries(ctx context.Context, dir
 			resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
 			if resEachEntryFuncErr != nil {
 				glog.V(0).InfofCtx(ctx, "failed to process eachEntryFunc for entry %q: %v", fileName, resEachEntryFuncErr)
-				callbackErr = resEachEntryFuncErr
+				visitErr = fmt.Errorf("failed to process eachEntryFunc for dir %q, entry %q: %w", dirPath, fileName, resEachEntryFuncErr)
 				return false
 			}
 
@@ -269,11 +271,8 @@ func (store *UniversalRedis3Store) ListDirectoryEntries(ctx context.Context, dir
 		return true
 	})
 
-	if callbackErr != nil {
-		return lastFileName, fmt.Errorf(
-			"failed to process eachEntryFunc for dir %q, entry %q: %w",
-			dirPath, lastFileName, callbackErr,
-		)
+	if visitErr != nil {
+		return lastFileName, visitErr
 	}
 
 	return lastFileName, err
