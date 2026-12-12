@@ -228,6 +228,45 @@ func TestListingExpiryKeepsRecreatedEntry(t *testing.T) {
 	}
 }
 
+type failingEval struct {
+	redis.UniversalClient
+}
+
+func (c *failingEval) Eval(ctx context.Context, script string, keys []string, args ...interface{}) *redis.Cmd {
+	cmd := redis.NewCmd(ctx)
+	cmd.SetErr(errors.New("eval refused"))
+	return cmd
+}
+
+// The cleanup of an expired entry is best effort: the entry is not listed, and
+// a later listing retries the delete.
+func TestListingExpiryCleanupFailureKeepsListing(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	old := time.Now().Add(-2 * time.Hour)
+	if err := store.InsertEntry(ctx, &filer.Entry{
+		FullPath: dir.Child("expired"),
+		Attr:     filer.Attr{Crtime: old, Mtime: old, Mode: 0644, TtlSec: 3600},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	insertTestEntry(t, store, dir.Child("live"))
+
+	client := store.Client
+	store.Client = &failingEval{UniversalClient: client}
+	if names := listNames(t, store, dir); !slices.Equal(names, []string{"live"}) {
+		t.Fatalf("listed %v, want [live]", names)
+	}
+
+	store.Client = client
+	if names := listNames(t, store, dir); !slices.Equal(names, []string{"live"}) {
+		t.Fatalf("listed %v, want [live]", names)
+	}
+	if _, err := store.FindEntry(ctx, dir.Child("expired")); err != filer_pb.ErrNotFound {
+		t.Fatalf("expired entry after a retried cleanup: %v, want it removed", err)
+	}
+}
+
 func TestRemoveOrphanedDirectoryListMemberKeepsRecreatedEntry(t *testing.T) {
 	store, dir := newTestStore(t)
 

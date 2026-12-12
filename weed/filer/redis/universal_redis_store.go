@@ -214,9 +214,8 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 				cleanupCtx := context.WithoutCancel(ctx)
 				gone, deleteErr := store.Client.Eval(cleanupCtx, deleteIfUnchangedScript, []string{string(path)}, value).Int()
 				if deleteErr != nil {
-					return lastFileName, fmt.Errorf("expire %s: %w", path, deleteErr)
-				}
-				if gone != 0 {
+					glog.V(0).InfofCtx(ctx, "expire %s: %v", path, deleteErr)
+				} else if gone != 0 {
 					store.removeOrphanedDirectoryListMember(cleanupCtx, dirPath, fileName)
 				}
 				continue
