@@ -774,9 +774,16 @@ A deleted name is never created again. To delete the restored volume `v2`:
    ```sh
    root=$(sudo sed -n 's/^SWB_DURABLE_ROOT=//p' /etc/sw-block/volumes/v2.env)
    state=$(systemctl is-active sw-blockvolume@v2)
-   case "$state" in inactive|failed) test -n "$root" && sudo rm -rf --one-file-system -- "$root/v2-<id8>" ;; *) echo "unit is $state: not removed" ;; esac
-   sudo rm /etc/sw-block/volumes/v2.env
+   case "$state" in
+     inactive|failed) test -n "$root" && sudo test -d "$root/v2-<id8>" &&
+       sudo rm -rf --one-file-system -- "$root/v2-<id8>" && sudo rm /etc/sw-block/volumes/v2.env ||
+       echo "not removed: check $root/v2-<id8>" ;;
+     *) echo "unit is $state: nothing removed" ;;
+   esac
    ```
+
+   The settings file goes only after the directory: it is where `SWB_DURABLE_ROOT` is recorded. If either is left,
+   fix the cause and run the snippet again.
 
    Never remove a directory the answer did not name: another volume's directory beside it is live data. Until the
    blockmaster restart in this step, `ops workspace show` still answers `volume is being deleted` for `v2`; that
