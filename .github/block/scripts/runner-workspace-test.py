@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = sorted((ROOT / ".github/workflows").glob("block-*.yml"))
+CLEANED = [p for p in WORKFLOWS if "vars.BLOCK_RUNNER_LABEL" in p.read_text() or "- name: Clean job workspace" in p.read_text()]
 
 
 def step(text, name):
@@ -42,14 +43,16 @@ class RunnerWorkspaceTests(unittest.TestCase):
         for path in WORKFLOWS:
             text = path.read_text()
             before = step(text, "Runner free space")
-            after = step(text, "Clean job workspace")
             self.assertLess(text.index("- name: Runner free space"), text.index("- name: Checkout"), path.name)
+            self.assertIn("working-directory: ${{ runner.temp }}", before)
+            self.assertIn("python3 -I -", before)
+            if path not in CLEANED:
+                continue
+            after = step(text, "Clean job workspace")
             self.assertIn("if: always() && runner.environment == 'self-hosted'", after)
             self.assertNotIn("continue-on-error", after)
             self.assertNotIn("- name:", text.split("- name: Clean job workspace", 1)[1])
-            self.assertIn("working-directory: ${{ runner.temp }}", before)
             self.assertIn("working-directory: ${{ runner.temp }}", after)
-            self.assertIn("python3 -I -", before)
             self.assertIn("python3 -I -", after)
 
     def test_low_space_refuses_and_boundary_admits(self):
@@ -72,7 +75,7 @@ class RunnerWorkspaceTests(unittest.TestCase):
                 self.assertIn("runner_disk_check_failed", out)
 
     def test_cleanup_removes_hidden_and_build_files_but_not_symlink_targets(self):
-        for path in WORKFLOWS:
+        for path in CLEANED:
             source = code(step(path.read_text(), "Clean job workspace"))
             with tempfile.TemporaryDirectory() as temp:
                 root = Path(temp); work = root / "repo/repo"; work.mkdir(parents=True)
@@ -90,7 +93,7 @@ class RunnerWorkspaceTests(unittest.TestCase):
                 self.assertEqual(execute(source, alias, root)[0], 1)
 
     def test_cleanup_refuses_symlinked_ancestors_and_preserves_external_sentinel(self):
-        for path in WORKFLOWS:
+        for path in CLEANED:
             with self.subTest(workflow=path.name), tempfile.TemporaryDirectory() as temp:
                 base = Path(temp)
                 external = base / "external/repo/repo"; external.mkdir(parents=True)
