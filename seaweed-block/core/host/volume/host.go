@@ -1267,10 +1267,12 @@ func (h *Host) applyFact(fact *control.AssignmentFact) {
 	}
 	// PromoSelect W2: the first entry of this epoch is in the log, locally
 	// durable, before any guest write or Sync is admitted (a Sync is then
-	// acknowledged only once it is on K replicas).
+	// acknowledged only once it is on K replicas). Only a replicated line
+	// has peers to fail over to; a single-replica line writes nothing here
+	// (its chunk root may still be fresh, and no promotion can outrank it).
 	if w, ok := rv.(interface {
 		WriteEpochStart(context.Context, uint64) (uint64, error)
-	}); ok && rv != nil {
+	}); ok && rv != nil && len(fact.Peers) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), epochStartTimeout)
 		lsn, err := w.WriteEpochStart(ctx, info.Epoch)
 		cancel()
