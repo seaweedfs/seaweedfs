@@ -13,6 +13,50 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+type keyT struct{}
+
+type fakeServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s fakeServerStream) Context() context.Context { return s.ctx }
+
+// A stream handler's context ends with the host's and still ends with the
+// client's, and keeps the client's values (the caller's identity).
+func TestStreamContextEndsWithTheHost(t *testing.T) {
+	run := func(host, client context.Context) <-chan any {
+		got := make(chan any, 1)
+		go func() {
+			_ = endWithHost(host)(nil, fakeServerStream{ctx: client}, &grpc.StreamServerInfo{}, func(_ any, ss grpc.ServerStream) error {
+				<-ss.Context().Done()
+				got <- ss.Context().Value(keyT{})
+				return nil
+			})
+		}()
+		return got
+	}
+	wait := func(what string, got <-chan any) {
+		t.Helper()
+		select {
+		case v := <-got:
+			if v != "node-a" {
+				t.Fatalf("%s: the handler's context lost the caller's value: %v", what, v)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the handler's context did not end", what)
+		}
+	}
+	host, endHost := context.WithCancel(context.Background())
+	client, endClient := context.WithCancel(context.WithValue(context.Background(), keyT{}, "node-a"))
+	byClient := run(host, client)
+	endClient()
+	wait("client gone", byClient)
+	byHost := run(host, context.WithValue(context.Background(), keyT{}, "node-a"))
+	endHost()
+	wait("host closed", byHost)
+}
+
 // A holder's long-lived streams end when the master closes, so Close does not
 // wait its whole deadline for them; a unary call in flight at Close still
 // completes with its own result.
