@@ -71,6 +71,8 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 		return writeErrorToFuseStatus(err)
 	}
 	entry.Attributes.FileSize = newFileSize
+	// The size it sets is not a record: the flush is the ordinary one.
+	fh.nonAppendWrite = true
 	fh.GetEntry().ClearContentDigest()
 	// The writes that fill the range will not grow the file, so they charge
 	// nothing; the growth is counted here or the quota never sees it.

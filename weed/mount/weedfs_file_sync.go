@@ -235,7 +235,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	if err := retryMetadataFlushIf(ctx, func() error {
 		return wfs.flushMetadataToFiler(ctx, fh, dir, name, uid, gid, commit, publication)
 	}, func(err error) bool {
-		return !commit.spent() && !isPageUploadError(err) && isRetryableFilerError(err)
+		return !commit.spent() && !isPageUploadError(err) && !isAppendOutcomeError(err) && !isAppendRefusedError(err) && isRetryableFilerError(err)
 	}, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
 		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d/%d) after %v: %v",
 			fileFullPath, fh.fh, nextAttempt, totalAttempts, backoff, err)
@@ -272,6 +272,9 @@ func flushErrorToFuseStatus(err error) fuse.Status {
 	var upload *pageUploadError
 	if errors.As(err, &upload) {
 		return writeErrorToFuseStatus(upload.err)
+	}
+	if isAppendOutcomeError(err) || isAppendRefusedError(err) {
+		return fuse.EIO
 	}
 	return grpcErrorToFuseStatus(err)
 }
@@ -325,6 +328,9 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 		if err != nil {
 			return err
 		}
+	}
+	if handled, err := wfs.flushAppendToFiler(ctx, fh, dir, name, commit, publication); handled {
+		return err
 	}
 
 	entry := fh.GetEntry()
@@ -467,6 +473,7 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 
 	if err == nil && fh.pageWrites.Load() == publication.writes {
 		fh.pendingAppend = false
+		fh.pendingAttrs = 0
 		fh.dirtyMetadata = false
 		fh.dirtyContent = false
 	}
