@@ -123,6 +123,9 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 		actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
 		reported, err := masterLeader(actx, addr, c.tls)
 		cancel()
+		if certificateFailure(err) {
+			return false, fmt.Errorf("%w: master %s: %w", ErrNotSingleFiler, addr, err)
+		}
 		if err != nil {
 			*observationErr = err
 			*tried = append(*tried, fmt.Sprintf("%s: leader report: %v", addr, err))
@@ -146,6 +149,9 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 		actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
 		own, err := masterLeader(actx, leader, c.tls)
 		cancel()
+		if certificateFailure(err) {
+			return false, fmt.Errorf("%w: leader %s: %w", ErrNotSingleFiler, leader, err)
+		}
 		if err != nil || own != leader {
 			if err != nil {
 				*observationErr = err
@@ -157,6 +163,9 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 	actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
 	nodes, err := listFilers(actx, leader, cfg.GetFilerGroup(), c.tls)
 	cancel()
+	if certificateFailure(err) {
+		return false, fmt.Errorf("%w: leader %s list: %w", ErrNotSingleFiler, leader, err)
+	}
 	if err != nil || ctx.Err() != nil {
 		if err != nil {
 			*observationErr = err
@@ -170,6 +179,9 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 	actx, cancel = context.WithTimeout(ctx, singleFilerAttempt)
 	confirmed, err := masterLeader(actx, leader, c.tls)
 	cancel()
+	if certificateFailure(err) {
+		return false, fmt.Errorf("%w: leader %s: %w", ErrNotSingleFiler, leader, err)
+	}
 	if err != nil || confirmed != leader || ctx.Err() != nil {
 		if err != nil {
 			*observationErr = err
@@ -188,6 +200,17 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 		*tried = append(*tried, leader+": lists no filer in group "+strconv.Quote(cfg.GetFilerGroup())+" yet")
 		return false, nil
 	}
+}
+
+// certificateFailure reports a TLS refusal (the master's certificate, or
+// ours) or a local credential failure: retrying the census cannot change it.
+func certificateFailure(err error) bool {
+	kind, _ := answer.ErrorKind(err)
+	switch kind.Name {
+	case answer.Certificate.Name, answer.Trust.Name, answer.Name.Name, answer.Credential.Name:
+		return true
+	}
+	return false
 }
 
 // masterLeader reads SeaweedFS GetMasterConfigurationResponse.leader (field 5).
