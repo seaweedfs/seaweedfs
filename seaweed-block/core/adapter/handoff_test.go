@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -310,17 +311,19 @@ func TestHandoff_RejoinAfterNewPrimary_DataConsistent(t *testing.T) {
 //
 // This is the real resurrection test: the removal happens mid-
 // session, and the late callbacks arrive AFTER the removal. Both
-// must be rejected by the engine's session-ID mismatch guard.
+// must be rejected by the engine's session-ID mismatch guard. The
+// session is held mid-base (its read of one LBA waits) so the removal
+// cannot race its completion, and the late callbacks carry the ID of
+// the session that was actually running.
 func TestHandoff_OldPrimaryDemoted_NoResurrection(t *testing.T) {
 	_, ln, dlAddr := setupReplica(t)
 
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1, 2, 3}, 0xAA)
+	held := &heldRead{LogicalStorage: primaryA, at: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(held.unblock)
 
-	// Use a mock-like executor that does NOT auto-start or auto-close,
-	// so we can control the callback timing manually.
-	execA := newExecutor(primaryA, ln.Addr(), dlAddr)
-	execA.SetStepDelay(200 * time.Millisecond) // slow the rebuild so removal lands mid-session
+	execA := &recordingExecutor{BlockExecutor: newExecutor(held, ln.Addr(), dlAddr)}
 	adapterA := adapter.NewVolumeReplicaAdapter(execA)
 
 	adapterA.OnAssignment(adapter.AssignmentInfo{
@@ -329,39 +332,41 @@ func TestHandoff_OldPrimaryDemoted_NoResurrection(t *testing.T) {
 		DataAddr: ln.Addr(), CtrlAddr: ln.Addr(),
 	})
 
-	// Wait for the session to be at least starting (probe + facts
-	// trigger a rebuild which takes time because of stepDelay).
-	time.Sleep(300 * time.Millisecond)
-	p := adapterA.Projection()
-	if p.SessionPhase != engine.PhaseRunning && p.SessionPhase != engine.PhaseStarting {
-		// If already healthy (fast machine), write more data to force recovery.
-		t.Logf("session phase=%s at removal; test assumes active session", p.SessionPhase)
+	// The replica is empty: the probe starts a rebuild, and its base
+	// lane stops at LBA 2 until released.
+	select {
+	case <-held.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the rebuild's base never reached the held LBA")
+	}
+	active := execA.started()
+	if active == 0 {
+		t.Fatal("no session started before the base read")
+	}
+	if p := adapterA.Projection(); p.SessionPhase != engine.PhaseRunning && p.SessionPhase != engine.PhaseStarting {
+		t.Fatalf("session phase=%s with the base held, want an active session", p.SessionPhase)
 	}
 
-	// Capture the session ID before removal.
-	projBefore := adapterA.Projection()
-	// Some adapters may have already completed — that's OK if the
-	// machine is fast. The real assertion is: late callbacks for the
-	// OLD session can't resurrect after removal.
-
-	// Master removes A while the session may still be running.
+	// Master removes A while session `active` is running.
 	adapterA.OnRemoval("r1", "reassigned")
 	time.Sleep(50 * time.Millisecond)
+	if got := execA.invalidated(); len(got) != 1 || got[0] != active {
+		t.Fatalf("removal invalidated sessions %v, want [%d]", got, active)
+	}
 
-	p = adapterA.Projection()
+	p := adapterA.Projection()
 	if p.Mode == engine.ModeHealthy {
 		t.Fatal("removed adapter must not stay healthy")
 	}
+	held.unblock()
 
-	// Now inject late callbacks as if the old executor just finished.
-	// These must be rejected because ReplicaRemoved cleared the
-	// session (SessionID is now 0 in engine state).
-	_ = projBefore // session ID was set by the adapter's internal counter
-
-	// Inject a late SessionStarted for a plausible old session ID.
+	// Now inject late callbacks for the session that was running, as if
+	// the old executor just finished it. These must be rejected because
+	// ReplicaRemoved cleared the session (SessionID is now 0 in engine
+	// state).
 	adapterA.OnSessionStart(adapter.SessionStartResult{
 		ReplicaID: "r1",
-		SessionID: 1, // any old session ID
+		SessionID: active,
 	})
 	p = adapterA.Projection()
 	if p.SessionPhase == engine.PhaseRunning {
@@ -374,7 +379,7 @@ func TestHandoff_OldPrimaryDemoted_NoResurrection(t *testing.T) {
 	// Inject a late SessionClosedCompleted for the same old session.
 	adapterA.OnSessionClose(adapter.SessionCloseResult{
 		ReplicaID:   "r1",
-		SessionID:   1,
+		SessionID:   active,
 		Success:     true,
 		AchievedLSN: 100,
 	})
@@ -385,4 +390,67 @@ func TestHandoff_OldPrimaryDemoted_NoResurrection(t *testing.T) {
 	if p.SessionPhase == engine.PhaseCompleted {
 		t.Fatal("late OnSessionClose(success) after removal set completed phase")
 	}
+}
+
+// heldRead holds the read of one LBA until released, so a test can act
+// while a rebuild's base lane is mid-way.
+type heldRead struct {
+	storage.LogicalStorage
+	at          uint32
+	entered     chan struct{}
+	release     chan struct{}
+	enterOnce   sync.Once
+	releaseOnce sync.Once
+}
+
+func (s *heldRead) Read(lba uint32) ([]byte, error) {
+	if lba == s.at {
+		s.enterOnce.Do(func() {
+			close(s.entered)
+			<-s.release
+		})
+	}
+	return s.LogicalStorage.Read(lba)
+}
+
+func (s *heldRead) unblock() { s.releaseOnce.Do(func() { close(s.release) }) }
+
+// recordingExecutor records the session IDs the executor reports started
+// and the ones the adapter invalidates.
+type recordingExecutor struct {
+	*transport.BlockExecutor
+	mu         sync.Mutex
+	startIDs   []uint64
+	invalidIDs []uint64
+}
+
+func (e *recordingExecutor) SetOnSessionStart(fn adapter.OnSessionStart) {
+	e.BlockExecutor.SetOnSessionStart(func(r adapter.SessionStartResult) {
+		e.mu.Lock()
+		e.startIDs = append(e.startIDs, r.SessionID)
+		e.mu.Unlock()
+		fn(r)
+	})
+}
+
+func (e *recordingExecutor) InvalidateSession(replicaID string, sessionID uint64, reason string) {
+	e.mu.Lock()
+	e.invalidIDs = append(e.invalidIDs, sessionID)
+	e.mu.Unlock()
+	e.BlockExecutor.InvalidateSession(replicaID, sessionID, reason)
+}
+
+func (e *recordingExecutor) started() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.startIDs) == 0 {
+		return 0
+	}
+	return e.startIDs[len(e.startIDs)-1]
+}
+
+func (e *recordingExecutor) invalidated() []uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]uint64(nil), e.invalidIDs...)
 }
