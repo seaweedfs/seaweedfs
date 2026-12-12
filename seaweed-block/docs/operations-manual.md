@@ -785,9 +785,9 @@ A deleted name is never created again. To delete the restored volume `v2`:
    The settings file goes only after the directory: it is where `SWB_DURABLE_ROOT` is recorded. If either is left,
    fix the cause and run the snippet again.
 
-   Never remove a directory the answer did not name: another volume's directory beside it is live data. Until the
-   blockmaster restart in this step, `ops workspace show` still answers `volume is being deleted` for `v2`; that
-   does not stop this removal.
+   Never remove a directory the answer did not name: another volume's directory beside it is live data.
+   `ops workspace show` answers `volume is being deleted` for `v2` until blockmaster retires the volume (step 3;
+   never in v1.1.0); that does not stop this removal.
 
 5. **(v1.1.0 only) Remove the leftover list pages** (section 12). From v1.1.1 the delete removes them itself. On
    v1.1.0 this step is needed only if a snapshot of the volume was deleted; otherwise there is nothing to remove,
