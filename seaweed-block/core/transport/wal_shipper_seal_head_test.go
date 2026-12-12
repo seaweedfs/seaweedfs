@@ -256,3 +256,107 @@ func TestWalShipperSealStopsAtTheSampledHead(t *testing.T) {
 		})
 	}
 }
+
+// refusingBlockStore refuses a scan that starts at or below refuseAt once on
+// (as the v3 store does at an installed BASE).
+type refusingBlockStore struct {
+	*storage.BlockStore
+	on       bool
+	refuseAt uint64
+}
+
+func (r *refusingBlockStore) ScanLBAs(fromLSN uint64, fn func(storage.RecoveryEntry) error) error {
+	if r.on && fromLSN <= r.refuseAt {
+		return storage.ErrWALRecycled
+	}
+	return r.BlockStore.ScanLBAs(fromLSN, fn)
+}
+
+// A state-convergence store (BlockStore) gives every entry of a scan the
+// store's head LSN. The backlog drain, the seal's drain and its resume send
+// every entry at that LSN, not only the first: otherwise the seal accepts a
+// cut whose blocks the replica does not hold.
+func TestWalShipperSendsEveryEntryAtTheFrontierLSN(t *testing.T) {
+	const blocks = 3
+	write := func(t *testing.T, store *storage.BlockStore) {
+		for lba := uint32(0); lba < blocks; lba++ {
+			if _, err := store.Write(lba, bytes.Repeat([]byte{byte(lba + 1)}, 64)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	sentEveryBlock := func(t *testing.T, store *storage.BlockStore, sent []emitRecord) {
+		t.Helper()
+		last := map[uint32][]byte{}
+		for _, r := range sent {
+			last[r.LBA] = r.Data
+		}
+		for lba := uint32(0); lba < blocks; lba++ {
+			want, err := store.Read(lba)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(last[lba], want) {
+				t.Fatalf("LBA %d was not sent; sent %d records for %d blocks", lba, len(sent), blocks)
+			}
+		}
+	}
+	cfg := DefaultWalShipperConfig()
+	cfg.IdleSleep = time.Hour
+
+	t.Run("backlog", func(t *testing.T) {
+		store := storage.NewBlockStore(8, 64)
+		write(t, store)
+		emit := newRecordingEmit()
+		s := NewWalShipperWithOptions("r1", HeadSourceFromStorage(store), store, emit.Func(), cfg)
+		defer s.Stop()
+		if err := s.StartSession(0); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DrainBacklog(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		sentEveryBlock(t, store, emit.Snapshot())
+	})
+
+	t.Run("seal", func(t *testing.T) {
+		store := storage.NewBlockStore(8, 64)
+		emit := newRecordingEmit()
+		s := NewWalShipperWithOptions("r1", HeadSourceFromStorage(store), store, emit.Func(), cfg)
+		defer s.Stop()
+		if err := s.StartSession(0); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DrainBacklog(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		write(t, store)
+		if err := s.SealSession(); err != nil {
+			t.Fatalf("SealSession: %v", err)
+		}
+		sentEveryBlock(t, store, emit.Snapshot())
+	})
+
+	t.Run("resume", func(t *testing.T) {
+		store := storage.NewBlockStore(8, 64)
+		write(t, store)
+		primary := &refusingBlockStore{BlockStore: store}
+		head := &fixedHeadSource{}
+		head.Set(blocks - 1)
+		emit := newRecordingEmit()
+		s := NewWalShipperWithOptions("r1", head, primary, emit.Func(), cfg)
+		defer s.Stop()
+		if err := s.StartSession(blocks - 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DrainBacklog(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		primary.on, primary.refuseAt = true, blocks-1
+		head.Set(blocks)
+		if err := s.SealSession(); err != nil {
+			t.Fatalf("SealSession: %v", err)
+		}
+		sentEveryBlock(t, store, emit.Snapshot())
+	})
+}
