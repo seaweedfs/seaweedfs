@@ -260,7 +260,7 @@ func TestAdapter_ProgressAfterRebuild_StaleAcksInTheWindow(t *testing.T) {
 }
 
 // progressExecutor records catch-up starts and session closes, and can hold
-// back the executor's own durable acks.
+// back the executor's own durable acks until the gate opens.
 type progressExecutor struct {
 	*transport.BlockExecutor
 	mu       sync.Mutex
@@ -269,6 +269,8 @@ type progressExecutor struct {
 	failed   int
 	rebuilt  int
 	hold     bool
+	held     []adapter.DurableAckResult
+	ackFn    adapter.OnDurableAck
 }
 
 func (e *progressExecutor) StartCatchUp(replicaID string, sessionID, epoch, endpointVersion, fromLSN, frontierHint uint64) error {
@@ -297,20 +299,36 @@ func (e *progressExecutor) SetOnSessionClose(fn adapter.OnSessionClose) {
 }
 
 func (e *progressExecutor) SetOnDurableAck(fn adapter.OnDurableAck) {
+	e.mu.Lock()
+	e.ackFn = fn
+	e.mu.Unlock()
 	e.BlockExecutor.SetOnDurableAck(func(r adapter.DurableAckResult) {
 		e.mu.Lock()
-		hold := e.hold
-		e.mu.Unlock()
-		if !hold {
-			fn(r)
+		if e.hold {
+			e.held = append(e.held, r)
+			e.mu.Unlock()
+			return
 		}
+		e.mu.Unlock()
+		fn(r)
 	})
 }
 
+// holdAcks(false) delivers the acks held back, in order: a session's
+// post-close ack is sent once, so dropping it would leave the replica
+// unpublished.
 func (e *progressExecutor) holdAcks(on bool) {
 	e.mu.Lock()
 	e.hold = on
+	var held []adapter.DurableAckResult
+	if !on {
+		held, e.held = e.held, nil
+	}
+	fn := e.ackFn
 	e.mu.Unlock()
+	for _, r := range held {
+		fn(r)
+	}
 }
 
 func (e *progressExecutor) catchUpFromLSNs() []uint64 {
