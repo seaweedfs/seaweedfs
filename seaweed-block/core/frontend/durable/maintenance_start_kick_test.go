@@ -183,3 +183,47 @@ func TestDirtyStartKicksDuringAnAttemptStartNoSecondCut(t *testing.T) {
 		t.Errorf("%d cut attempts; want 0", n)
 	}
 }
+
+// A kick during the wait, after a cut started elsewhere ended without
+// moving the counters (aborted), attempts the first cut then.
+func TestDirtyStartKickDuringTheWaitAttemptsTheCut(t *testing.T) {
+	c := &countingPass{n: make(chan int, 8)}
+	p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: c.run}}
+	layer := &kickStartLayer{}
+	layer.running.Store(true)
+	kick := make(chan struct{}, 1)
+	runStartLoop(t, p, layer, kick)
+	kickNow(kick)
+	time.Sleep(300 * time.Millisecond)
+	layer.running.Store(false) // ended without moving the counters
+	c.none(t, 300*time.Millisecond)
+	if n := layer.calls.Load(); n != 0 {
+		t.Fatalf("%d cut attempts before the second kick; want 0", n)
+	}
+	kickNow(kick)
+	if n := c.next(t, startKickBound); n != 1 {
+		t.Fatalf("pass %d; want 1", n)
+	}
+	if n := layer.calls.Load(); n != 1 {
+		t.Errorf("%d cut attempts; want 1", n)
+	}
+}
+
+// With background capture on, the capture loop makes the first attempt: a
+// kick starts none.
+func TestDirtyStartKickWithCaptureOnStartsNoCut(t *testing.T) {
+	c := &countingPass{n: make(chan int, 8)}
+	p := &DurableProvider{cfg: ProviderConfig{ChunkCaptureInterval: time.Hour, ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: c.run}}
+	layer := &kickStartLayer{counts: true}
+	kick := make(chan struct{}, 1)
+	runStartLoop(t, p, layer, kick)
+	kickNow(kick)
+	c.none(t, 400*time.Millisecond)
+	if n := layer.calls.Load(); n != 0 {
+		t.Fatalf("%d cut attempts with capture on; want 0", n)
+	}
+	layer.done.Add(1) // the capture loop's attempt
+	if n := c.next(t, startKickBound); n != 1 {
+		t.Fatalf("pass %d after the capture attempt; want 1", n)
+	}
+}
