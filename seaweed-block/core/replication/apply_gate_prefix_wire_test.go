@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
+	"github.com/seaweedfs/seaweed-block/core/engine"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/transport"
 )
@@ -82,8 +83,8 @@ func runHealthyRecoveryPrefix(t *testing.T, seeded bool) {
 		if got := gate.CertifiedPrefix(); got != 0 {
 			t.Fatalf("certified prefix=%d after a refused rebuild, want 0", got)
 		}
-		if reason := a.RebuildRefusal("r1"); reason == "" {
-			t.Fatal("the adapter did not record the refusal")
+		if mode := a.Projection().Mode; mode == engine.ModeHealthy {
+			t.Fatalf("mode %s after a refused rebuild, want not healthy", mode)
 		}
 		return
 	}

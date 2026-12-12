@@ -354,18 +354,6 @@ func (a *VolumeReplicaAdapter) Diagnostics() Diagnostics {
 	}
 }
 
-// RebuildRefusal is the typed reason the executor refused to rebuild
-// replicaID for its current need, "" when no rebuild was refused.
-func (a *VolumeReplicaAdapter) RebuildRefusal(replicaID string) string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	need, ok := a.rebuildRefused[replicaID]
-	if !ok || need.epoch != a.state.Identity.Epoch || need.endpointVersion != a.state.Identity.EndpointVersion {
-		return ""
-	}
-	return a.executorRebuildRefusal()
-}
-
 // executorRebuildRefusal is the executor's typed reason for refusing every
 // rebuild (a legacy single-lane transport), "" when it rebuilds.
 func (a *VolumeReplicaAdapter) executorRebuildRefusal() string {
@@ -438,6 +426,12 @@ func (a *VolumeReplicaAdapter) applyBatchAndExecute(events []engine.Event, event
 	for _, ev := range events {
 		var cmds []engine.Command
 		result := engine.Apply(&a.state, ev)
+		if rm, ok := ev.(engine.ReplicaRemoved); ok {
+			// The need ends with the peer, in the same step: a probe
+			// result applied before this event cannot leave a record
+			// that outlives the removal.
+			delete(a.rebuildRefused, rm.ReplicaID)
+		}
 		a.trace = append(a.trace, result.Trace...)
 		log.Projection = result.Projection
 		log.Trace = append(log.Trace, result.Trace...)
@@ -798,9 +792,6 @@ func replicaIDFromCommand(cmd engine.Command) string {
 // are invalidated, recovery is cleared, and the publication state
 // is withdrawn. This is the old primary's demotion path.
 func (a *VolumeReplicaAdapter) OnRemoval(replicaID, reason string) ApplyLog {
-	a.mu.Lock()
-	delete(a.rebuildRefused, replicaID) // the need ends with the peer
-	a.mu.Unlock()
 	return a.applyBatchAndExecute([]engine.Event{
 		engine.ReplicaRemoved{ReplicaID: replicaID, Reason: reason},
 	}, "ReplicaRemoved")

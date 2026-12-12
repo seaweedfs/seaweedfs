@@ -75,8 +75,8 @@ func TestAdapter_RebuildRefusalOncePerNeed(t *testing.T) {
 	if got := exec.degradedWith(reason); got != 1 {
 		t.Fatalf("refusal published %d times for one need, want 1", got)
 	}
-	if got := a.RebuildRefusal("r1"); got != reason {
-		t.Fatalf("RebuildRefusal(r1) = %q, want %q", got, reason)
+	if need, ok := refusedNeed(a, "r1"); !ok || need.epoch != 1 || need.endpointVersion != 1 {
+		t.Fatalf("refusal record = %+v (present %v), want epoch 1 EV 1", need, ok)
 	}
 
 	// A new epoch is a new need: recorded once more, still no session.
@@ -156,8 +156,8 @@ func TestAdapter_RebuildRefusalClearedOnRemoval(t *testing.T) {
 		t.Fatalf("first need: refusal published %d times, want 1", got)
 	}
 	a.OnRemoval("r1", "test")
-	if got := a.RebuildRefusal("r1"); got != "" {
-		t.Fatalf("RebuildRefusal after removal = %q, want empty", got)
+	if need, ok := refusedNeed(a, "r1"); ok {
+		t.Fatalf("refusal record %+v kept after removal", need)
 	}
 	a.OnAssignment(assign)
 	a.OnProbeResult(behind)
@@ -188,8 +188,8 @@ func TestAdapter_RebuildRefusalClearedInSync(t *testing.T) {
 	exec.probeResults["r1"] = inSync
 	a.OnProbeResult(inSync)
 	waitFor(t, func() bool { return a.Projection().Mode == engine.ModeHealthy }, "replica in sync")
-	if got := a.RebuildRefusal("r1"); got != "" {
-		t.Fatalf("RebuildRefusal in sync = %q, want empty", got)
+	if need, ok := refusedNeed(a, "r1"); ok {
+		t.Fatalf("refusal record %+v kept in sync", need)
 	}
 	exec.probeResults["r1"] = behind
 	behind.PrimaryTailLSN, behind.PrimaryHeadLSN = 40, 60
@@ -241,4 +241,55 @@ func captureLog(t *testing.T) *logLines {
 	log.SetOutput(l)
 	t.Cleanup(func() { log.SetOutput(prev) })
 	return l
+}
+
+// refusedNeed is the adapter's refusal record for replicaID.
+func refusedNeed(a *VolumeReplicaAdapter, replicaID string) (fenceKey, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	need, ok := a.rebuildRefused[replicaID]
+	return need, ok
+}
+
+// The recovery command whose content is not a WAL delta is a rebuild by
+// another name: on an executor that refuses rebuilds it prepares no session
+// and records the refusal once per need, like StartRebuild. A WAL-delta
+// recovery on the same executor is a catch-up and still prepares one.
+func TestAdapter_RebuildRefusalAtTheFullExtentRecovery(t *testing.T) {
+	const reason = "legacy_rebuild_refused"
+	exec := &refusingExecutor{mockExecutor: newMockExecutor(), reason: reason}
+	exec.autoStart = false
+	exec.autoClose = false
+	logs := captureLog(t)
+	a := NewVolumeReplicaAdapter(exec)
+	full := engine.StartRecovery{ReplicaID: "r1", Epoch: 1, EndpointVersion: 1,
+		FrontierHint: 30, ContentKind: engine.RecoveryContentFullExtent}
+	var published int
+	for i := 0; i < 3; i++ {
+		events, queued := a.prepareQueuedCommands([]engine.Command{full})
+		if len(events) != 0 {
+			t.Fatalf("refused full-extent recovery %d prepared %v", i, events)
+		}
+		for _, q := range queued {
+			if d, ok := q.cmd.(engine.PublishDegraded); !ok || d.Reason != reason || q.sessionID != 0 {
+				t.Fatalf("refused full-extent recovery %d queued %+v", i, q)
+			}
+			published++
+		}
+	}
+	if published != 1 {
+		t.Fatalf("refusal queued %d degraded publications for one need, want 1", published)
+	}
+	if got := logs.count("refused: " + reason); got != 1 {
+		t.Fatalf("refusal logged %d times for one need, want 1", got)
+	}
+	if need, ok := refusedNeed(a, "r1"); !ok || need.epoch != 1 || need.endpointVersion != 1 {
+		t.Fatalf("refusal record = %+v (present %v), want epoch 1 EV 1", need, ok)
+	}
+	delta := full
+	delta.ContentKind = engine.RecoveryContentWALDelta
+	events, queued := a.prepareQueuedCommands([]engine.Command{delta})
+	if len(events) != 1 || len(queued) != 1 || queued[0].sessionID == 0 {
+		t.Fatalf("WAL-delta recovery on a refusing executor: events=%v queued=%+v, want one prepared session", events, queued)
+	}
 }
