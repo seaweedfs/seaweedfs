@@ -683,6 +683,13 @@ func applySessionCompleted(st *ReplicaState, e SessionClosedCompleted, r *ApplyR
 	if e.AchievedLSN > st.Recovery.R {
 		st.Recovery.R = e.AchievedLSN // monotonic observed replica boundary
 	}
+	// The barrier's answer is a durable acknowledgement at the achieved
+	// LSN: an ack from before the session must not ask for recovery from
+	// below it (a second rebuild is refused by a replica holding a base).
+	if e.AchievedLSN > st.Recovery.DurableAckR {
+		st.Recovery.DurableAckR = e.AchievedLSN
+		st.Recovery.DurableAckKnown = true
+	}
 	// Retry-loop: success clears the attempt counter so a future
 	// independent recovery cycle starts with a fresh budget.
 	st.Recovery.Attempts = 0
