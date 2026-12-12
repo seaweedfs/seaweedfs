@@ -12,6 +12,8 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -63,6 +65,22 @@ func TestStreamContextEndsWithTheHost(t *testing.T) {
 	byHost := run(host, context.WithValue(context.Background(), keyT{}, "node-a"))
 	endHost()
 	wait("host closed", byHost)
+}
+
+// A stream opened after the host ended is refused as unavailable: ending it
+// cleanly would have the holder resubscribe at once, in a loop, until
+// GracefulStop closes the listener.
+func TestStreamOpenedAfterTheHostEndsIsRefused(t *testing.T) {
+	host, endHost := context.WithCancel(context.Background())
+	endHost()
+	called := false
+	err := endWithHost(host)(nil, fakeServerStream{ctx: context.Background()}, &grpc.StreamServerInfo{}, func(any, grpc.ServerStream) error {
+		called = true
+		return nil
+	})
+	if called || status.Code(err) != codes.Unavailable {
+		t.Fatalf("stream opened after the host ended: handler ran=%v, err=%v; want refused as Unavailable", called, err)
+	}
 }
 
 // A holder's long-lived streams end cleanly (end of stream, so the holder

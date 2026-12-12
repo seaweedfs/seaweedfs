@@ -36,6 +36,8 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"github.com/seaweedfs/seaweed-block/core/storeident"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Config holds the master host construction inputs. Flag parsing
@@ -741,9 +743,14 @@ func (h *Host) Close(ctx context.Context) error {
 // waiting on its context returns as it does when its client goes away, so the
 // client sees the stream end cleanly (a holder resubscribes at once, to the
 // next master). Only the context changes: a Send already blocked by flow
-// control waits for the transport, which Close's deadline stops.
+// control waits for the transport, which Close's deadline stops. A stream
+// opened after host ended is refused as unavailable, so the holder backs off
+// rather than resubscribing here in a loop until GracefulStop.
 func endWithHost(host context.Context) grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if host.Err() != nil {
+			return status.Error(codes.Unavailable, "blockmaster is closing")
+		}
 		ctx, cancel := context.WithCancel(ss.Context())
 		defer cancel()
 		defer context.AfterFunc(host, cancel)()
