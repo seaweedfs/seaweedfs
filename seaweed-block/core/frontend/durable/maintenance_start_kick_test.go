@@ -444,8 +444,7 @@ func TestDirtyStartKickQueuedBehindAnotherCutIsRefused(t *testing.T) {
 }
 
 // manyAdmitsLayer runs the capture guard once per chunk admission, as a
-// cut's copy does, and counts the Stats reads made during the cut (the
-// loop's own reads included).
+// cut's copy does, and counts the Stats reads made during the cut.
 type manyAdmitsLayer struct {
 	storage.ChunkLayer
 	inCut, reads atomic.Int32
@@ -475,21 +474,23 @@ func (l *manyAdmitsLayer) Cut(ctx context.Context) (storage.ChunkCutResult, erro
 // The guard reads the counters once: every later admission of the kicked
 // attempt runs under the same capture hold, where no other cut counts.
 func TestDirtyStartKickGuardReadsCountersOnce(t *testing.T) {
-	c := &countingPass{n: make(chan int, 8)}
-	p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: c.run}}
+	p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour}}
 	layer := &manyAdmitsLayer{done: make(chan error, 1)}
-	kick := make(chan struct{}, 1)
-	runStartLoop(t, p, layer, kick)
-	kickNow(kick)
-	select {
-	case err := <-layer.done:
-		if err != nil {
-			t.Fatalf("kicked attempt refused: %v", err)
-		}
-	case <-time.After(startKickBound):
+	var k kickedFirstCut
+	k.start(p, context.Background(), "v1", layer, func() bool { return true }, &maintenanceStart{attempts: cutAttempts(layer.Stats()), deadline: time.Now().Add(time.Hour)})
+	if k.done == nil {
 		t.Fatal("the kick started no cut attempt")
 	}
-	if n := layer.reads.Load(); n > 5 {
+	t.Cleanup(k.join)
+	select {
+	case <-k.done:
+	case <-time.After(startKickBound):
+		t.Fatal("the kicked attempt did not return")
+	}
+	if err := <-layer.done; err != nil {
+		t.Fatalf("kicked attempt refused: %v", err)
+	}
+	if n := layer.reads.Load(); n != 1 {
 		t.Errorf("Stats read %d times over 1000 admissions; want the guard to read once", n)
 	}
 }
