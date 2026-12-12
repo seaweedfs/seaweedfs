@@ -2,7 +2,9 @@ package needle
 
 import (
 	"bytes"
+	"math"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
@@ -123,4 +125,64 @@ func TestWriteNeedle_CompatibilityWithLegacy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAppendRefusesDataOverMaxNeedleDataSize(t *testing.T) {
+	largestFields := 4 + 1 + (1 + math.MaxUint8) + (1 + math.MaxUint8) + LastModifiedBytesLength + TtlBytesLength + (2 + math.MaxUint16)
+	if MaxNeedleDataSize+largestFields > math.MaxInt32-types.NeedleHeaderSize-NeedleChecksumSize-types.TimestampSize {
+		t.Fatalf("a record of %d data bytes can overflow PaddingLength", MaxNeedleDataSize)
+	}
+	if strconv.IntSize < 64 {
+		t.Skip("needs a slice near 2 GiB")
+	}
+	big := make([]byte, math.MaxInt32)
+	n := &Needle{Id: 7, Cookie: 9, Mime: []byte("application/octet-stream"), LastModified: 1}
+	n.SetHasName()
+	n.SetHasMime()
+	n.SetHasLastModifiedDate()
+
+	n.Data = big[:MaxNeedleDataSize]
+	if err := n.checkDataSize(); err != nil {
+		t.Fatalf("checkDataSize at the limit: %v", err)
+	}
+	n.Data = big[:MaxNeedleDataSize+1]
+	if err := n.checkDataSize(); err == nil {
+		t.Fatalf("checkDataSize accepted %d data bytes", len(n.Data))
+	}
+
+	// Records already stored over the upload limit still fit, so compaction
+	// and tail replay can copy them. Past the largest record the Size wraps
+	// negative, or PaddingLength overflows into a padding wider than the
+	// footer buffer.
+	fields := 4 + 1 + (1 + len(n.Name)) + (1 + len(n.Mime)) + LastModifiedBytesLength
+	for _, version := range []Version{Version2, Version3} {
+		largestRecord := math.MaxInt32 - types.NeedleHeaderSize - NeedleChecksumSize - fields
+		if version == Version3 {
+			largestRecord -= types.TimestampSize
+		}
+		n.Size = types.Size(largestRecord + fields)
+		if err := n.checkRecordSize(version); err != nil {
+			t.Fatalf("%s checkRecordSize of %d data bytes: %v", versionString(version), largestRecord, err)
+		}
+		for _, dataSize := range []int{largestRecord + 1, math.MaxInt32 - 20, math.MaxInt32} {
+			n.Data = big[:dataSize]
+			datBackend := backend.NewDiskFile(createTempDat(t))
+			if _, _, _, err := n.Append(datBackend, version); err == nil {
+				t.Fatalf("%s Append accepted %d data bytes", versionString(version), dataSize)
+			}
+			end, _, statErr := datBackend.GetStat()
+			datBackend.Close()
+			if statErr != nil || end != 0 {
+				t.Fatalf("%s Append of %d data bytes left %d bytes (%v)", versionString(version), dataSize, end, statErr)
+			}
+		}
+	}
+}
+
+func createTempDat(t *testing.T) *os.File {
+	f, err := os.CreateTemp(t.TempDir(), "*.dat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
 }

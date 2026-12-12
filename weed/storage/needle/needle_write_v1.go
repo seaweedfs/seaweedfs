@@ -13,6 +13,9 @@ func writeNeedleV1(n *Needle, offset uint64, bytesBuffer *bytes.Buffer) (size Si
 	CookieToBytes(header[0:CookieSize], n.Cookie)
 	NeedleIdToBytes(header[CookieSize:CookieSize+NeedleIdSize], n.Id)
 	n.Size = Size(len(n.Data))
+	if err = n.checkRecordSize(Version1); err != nil {
+		return
+	}
 	SizeToBytes(header[CookieSize+NeedleIdSize:CookieSize+NeedleIdSize+SizeSize], n.Size)
 	size = n.Size
 	actualSize = NeedleHeaderSize + int64(n.Size)

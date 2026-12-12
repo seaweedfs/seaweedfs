@@ -3526,6 +3526,9 @@ pub async fn post_handler(
         last_modified,
         ..Needle::default()
     };
+    if let Err(e) = crate::storage::needle::needle::check_needle_data_size(&n) {
+        return json_error_with_query(StatusCode::BAD_REQUEST, e, Some(&query));
+    }
     n.set_has_last_modified_date();
     if is_chunk_manifest {
         n.set_is_chunk_manifest();

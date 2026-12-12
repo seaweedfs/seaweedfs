@@ -3924,6 +3924,8 @@ impl Volume {
         n: &mut Needle,
     ) -> Result<(u64, Size, i64), VolumeError> {
         let version = self.version();
+        needle::check_needle_record_size(n, version)
+            .map_err(|e| VolumeError::Io(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
         let bytes = n.write_bytes(version);
         let actual_size = bytes.len() as i64;
 
@@ -11165,6 +11167,37 @@ mod tests {
         };
         assert_eq!(now.offset, stale_nv.offset);
         assert_eq!(now.size, stale_nv.size);
+    }
+
+    // Past the largest record the i32 record size wraps negative, so the needle
+    // would be acked and then read as deleted.
+    #[test]
+    fn test_write_needle_refuses_a_record_its_size_cannot_hold() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        let dat_size_before = v.dat_file_size().unwrap();
+
+        let mut fixed = NEEDLE_HEADER_SIZE + NEEDLE_CHECKSUM_SIZE;
+        if v.version() == VERSION_3 {
+            fixed += TIMESTAMP_SIZE;
+        }
+        let largest_record =
+            i32::MAX as usize - fixed - (4 + 1 + needle::LAST_MODIFIED_BYTES_LENGTH);
+        for data_size in [largest_record + 1, i32::MAX as usize] {
+            let mut n = Needle {
+                id: NeedleId(1),
+                cookie: Cookie(0x12345678),
+                data: vec![0u8; data_size],
+                data_size: data_size as u32,
+                ..Needle::default()
+            };
+            n.set_has_last_modified_date();
+            let err = v.write_needle(&mut n, true, false).unwrap_err();
+            assert!(matches!(err, VolumeError::Io(_)), "got {err:?}");
+            assert_eq!(v.dat_file_size().unwrap(), dat_size_before);
+        }
+        assert_eq!(v.file_count(), 0);
     }
 
     // A size disagreeing with the blob's own header indexes the needle at the wrong

@@ -2,6 +2,7 @@ package needle
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
@@ -9,6 +10,30 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/buffer_pool"
 )
+
+// MaxNeedleDataSize leaves room under the int32 record Size for a needle's
+// name, mime, pairs and fixed fields at their largest.
+const MaxNeedleDataSize = 1<<31 - 1<<20
+
+func (n *Needle) checkDataSize() error {
+	if len(n.Data) > MaxNeedleDataSize {
+		return fmt.Errorf("needle %s has %d data bytes, over the %d a needle can hold", n.Id, len(n.Data), MaxNeedleDataSize)
+	}
+	return nil
+}
+
+// checkRecordSize refuses a record whose Size, with the header, checksum and
+// timestamp around it, overflows the int32 PaddingLength computes in.
+func (n *Needle) checkRecordSize(version Version) error {
+	fixed := int64(NeedleHeaderSize + NeedleChecksumSize)
+	if version == Version3 {
+		fixed += TimestampSize
+	}
+	if len(n.Data) > math.MaxInt32 || n.Size < 0 || fixed+int64(n.Size) > math.MaxInt32 {
+		return fmt.Errorf("needle %s has %d data bytes, too many for a record", n.Id, len(n.Data))
+	}
+	return nil
+}
 
 func (n *Needle) Append(w backend.BackendStorageFile, version Version) (offset uint64, size Size, actualSize int64, err error) {
 	end, _, e := w.GetStat()
