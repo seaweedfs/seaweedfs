@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 // volumeSpec is one blockvolume's settings, the one source of both forms
@@ -20,7 +22,8 @@ type volumeSpec struct {
 	Blocks                                uint64
 	BlockSize                             int // 0: blockvolume's default (walstore)
 	Chunk                                 bool
-	ChunkFiler, ChunkPath, LayoutID       string // with Chunk
+	ChunkFiler, ChunkPath, LayoutID       string        // with Chunk
+	ChunkTLS                              link.TLSFiles // with Chunk: SeaweedFS gRPC TLS; zero: plaintext
 	NVMeListen, NQN                       string
 	ISCSIListen, IQN                      string // optional (volume start)
 }
@@ -35,6 +38,9 @@ func (v volumeSpec) args() []string {
 	} else {
 		a = append(a, "--durable-impl", "walstore-chunk", "--durable-blocks", blocks, "--durable-blocksize", strconv.Itoa(v.BlockSize),
 			"--chunk-filer", v.ChunkFiler, "--chunk-path", v.ChunkPath, "--chunk-control-endpoint", "--workspace-lease", "--layout-id", v.LayoutID)
+		if v.ChunkTLS.Enabled() {
+			a = append(a, "--chunk-tls-cert", v.ChunkTLS.Cert, "--chunk-tls-key", v.ChunkTLS.Key, "--chunk-ca", v.ChunkTLS.CA)
+		}
 	}
 	a = append(a, "--nvme-listen", v.NVMeListen, "--nvme-subsysnqn", v.NQN)
 	if v.ISCSIListen != "" {
@@ -80,6 +86,12 @@ func (v volumeSpec) env() map[string]string {
 		set["SWB_DURABLE_IMPL"] = "walstore-chunk"
 		set["SWB_DURABLE_BLOCKSIZE"] = strconv.Itoa(v.BlockSize)
 		set["SWB_CHUNK_FILER"], set["SWB_CHUNK_PATH"] = v.ChunkFiler, v.ChunkPath
+		// Only a volume with SeaweedFS TLS has these keys (the units default
+		// them to empty): a volume without keeps the settings an earlier
+		// release wrote, so the same volume start finds them unchanged.
+		if v.ChunkTLS.Enabled() {
+			set["SWB_CHUNK_TLS_CERT"], set["SWB_CHUNK_TLS_KEY"], set["SWB_CHUNK_CA"] = v.ChunkTLS.Cert, v.ChunkTLS.Key, v.ChunkTLS.CA
+		}
 		set["SWB_CHUNK_CONTROL_ENDPOINT"], set["SWB_WORKSPACE_LEASE"] = "true", "true"
 		set["SWB_VOLUME_EXTRA_ARGS"] = "--layout-id " + v.LayoutID
 	}

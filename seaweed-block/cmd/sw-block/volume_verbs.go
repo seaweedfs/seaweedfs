@@ -63,10 +63,10 @@ ends with: "` + stopRecoveryPoint + `".
 backup: a named snapshot of a running walstore-chunk volume (--name is
 required; the same command with the same --name resumes it, never a second).
 
-restore: the snapshot into a new volume on this host (same master and chunk
-filer as the source), then volume start for it. Interrupted anywhere, the
-same command finishes it; --abort undoes it (stops and deletes the new
-volume, releases the snapshot, removes its settings).`
+restore: the snapshot into a new volume on this host (same master, chunk
+filer and SeaweedFS TLS files as the source), then volume start for it.
+Interrupted anywhere, the same command finishes it; --abort undoes it (stops
+and deletes the new volume, releases the snapshot, removes its settings).`
 
 // volumeHelp is the usage, with the stop sentence's time shown as <time>.
 func volumeHelp() string { return strings.Replace(volumeUsage, "%s", "<time>", 1) }
@@ -197,6 +197,9 @@ func parseVolumeStart(args []string, stderr io.Writer) (volumeSpec, startOpts, e
 	fs.StringVar(&v.IQN, "iqn", "", "iSCSI target IQN (with --iscsi-listen)")
 	fs.StringVar(&v.ChunkFiler, "chunk-filer", "", "SeaweedFS filer gRPC address: walstore-chunk (snapshots, restore); without it walstore")
 	fs.StringVar(&v.ChunkPath, "chunk-path", "/swblock/chunks", "chunk store path on the filer")
+	fs.StringVar(&v.ChunkTLS.Cert, "chunk-tls-cert", "", "with --chunk-filer, when SeaweedFS's gRPC has TLS on: the certificate (PEM) the volume presents to the filer and masters")
+	fs.StringVar(&v.ChunkTLS.Key, "chunk-tls-key", "", "the key of --chunk-tls-cert (PEM)")
+	fs.StringVar(&v.ChunkTLS.CA, "chunk-ca", "", "CA (PEM) the SeaweedFS servers' certificates must verify against (security.toml [grpc] ca)")
 	fs.BoolVar(&o.Replace, "replace", false, "replace a different settings file (the unit must be stopped)")
 	fs.DurationVar(&o.Wait, "wait", 2*time.Minute, "how long to wait until the volume serves")
 	if err := fs.Parse(volumeArgsFirst(args)); err != nil {
@@ -222,6 +225,17 @@ func parseVolumeStart(args []string, stderr io.Writer) (volumeSpec, startOpts, e
 	}
 	if (v.ISCSIListen == "") != (v.IQN == "") {
 		return bad("--iscsi-listen and --iqn go together")
+	}
+	if t := v.ChunkTLS; t.Enabled() {
+		switch {
+		case t.Cert == "" || t.Key == "" || t.CA == "" || v.ChunkFiler == "":
+			return bad("--chunk-tls-cert, --chunk-tls-key and --chunk-ca go together, with --chunk-filer")
+		case !filepath.IsAbs(t.Cert) || !filepath.IsAbs(t.Key) || !filepath.IsAbs(t.CA):
+			return bad("--chunk-tls-cert, --chunk-tls-key and --chunk-ca: absolute paths (the unit does not run in this directory)")
+		}
+		if err := t.Check(); err != nil {
+			return bad("--chunk-tls-cert/--chunk-tls-key/--chunk-ca: " + err.Error())
+		}
 	}
 	b, err := parseSize(size)
 	if err != nil || b%4096 != 0 {

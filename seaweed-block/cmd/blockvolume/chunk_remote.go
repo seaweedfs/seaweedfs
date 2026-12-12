@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/hostlimit"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc"
 )
 
@@ -41,6 +42,7 @@ type chunkFlags struct {
 	path                string
 	collection          string
 	replication         string
+	tls                 link.TLSFiles // the SeaweedFS cluster's gRPC TLS; zero: plaintext
 	captureInterval     time.Duration
 	maintenanceInterval time.Duration
 	snapshotSchedule    snapshotSchedule
@@ -65,7 +67,7 @@ func validateChunkFlags(f flags) error {
 		return errors.New("--host-limit-* settings require --host-limit-dir")
 	}
 	if f.durableImpl != "walstore-chunk" {
-		if c.filer != "" || c.collection != "" || c.replication != "" || c.path != defaultChunkPath ||
+		if c.filer != "" || c.collection != "" || c.replication != "" || c.path != defaultChunkPath || c.tls.Enabled() ||
 			c.captureInterval != defaultChunkCaptureInterval || c.maintenanceInterval != defaultChunkMaintenanceInterval || c.snapshotSchedule != defaultSnapshotSchedule || c.automaticGC != defaultChunkMaintenanceGC ||
 			c.uploadConcurrency != 8 || c.hydrationWorkers != 2 || c.hydrationQueueDepth != 64 || c.controlEndpoint || c.detachPrecopy || c.hostLimit.Directory != "" {
 			return errors.New("--chunk-* flags require --durable-impl=walstore-chunk")
@@ -83,6 +85,9 @@ func validateChunkFlags(f flags) error {
 	}
 	if c.filer == "" {
 		return errors.New("--durable-impl=walstore-chunk requires --chunk-filer")
+	}
+	if err := c.tls.Check(); err != nil {
+		return fmt.Errorf("--chunk-tls-cert/--chunk-tls-key/--chunk-ca: %w", err)
 	}
 	if !path.IsAbs(c.path) || path.Clean(c.path) != c.path || c.path == "/" {
 		return fmt.Errorf("--chunk-path=%q must be a clean absolute filer directory other than /", c.path)
@@ -168,6 +173,7 @@ func newChunkWiring(c chunkFlags, masterTLS grpc.DialOption, master ...string) (
 		Collection:  c.collection,
 		Replication: c.replication,
 		AssignPath:  c.path,
+		TLS:         c.tls,
 	})
 	if err != nil {
 		return chunkWiring{}, err

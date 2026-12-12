@@ -423,6 +423,7 @@ func volumeRestore(ctx context.Context, env verbEnv, o restoreOpts, args []strin
 	v := o.New
 	v.Master, v.ServerID = master, src["SWB_SERVER_ID"] // the same host and master as the source
 	v.Chunk, v.BlockSize, v.ChunkFiler, v.ChunkPath = true, 4096, src["SWB_CHUNK_FILER"], src["SWB_CHUNK_PATH"]
+	v.ChunkTLS = link.TLSFiles{Cert: src["SWB_CHUNK_TLS_CERT"], Key: src["SWB_CHUNK_TLS_KEY"], CA: src["SWB_CHUNK_CA"]}
 
 	id := derivedID("restore", v.VolumeID, o.Source, o.Snapshot) // ops chunk restore's own default derivation
 	if err := env.step(stdout, "restore", fmt.Sprintf("restore %s's snapshot %s as %s at %s (request %s)", o.Source, shQuote(o.Snapshot), v.VolumeID, master, id)); err != nil {
@@ -521,7 +522,10 @@ func volumeRestoreAbort(ctx context.Context, env verbEnv, o restoreOpts, stdout,
 	if err != nil {
 		return fail("settings", fmt.Errorf("the source's settings: %w (the abort needs its master and chunk filer)", err))
 	}
-	master, filer := src["SWB_MASTER_ADDR"], []string{"--chunk-filer", src["SWB_CHUNK_FILER"], "--chunk-path", src["SWB_CHUNK_PATH"], "--timeout", o.Timeout.String()}
+	// The source's SeaweedFS TLS files, not the caller's environment (sudo
+	// drops it): the abort reaches the store as the source's unit does.
+	master, filer := src["SWB_MASTER_ADDR"], []string{"--chunk-filer", src["SWB_CHUNK_FILER"], "--chunk-path", src["SWB_CHUNK_PATH"],
+		"--chunk-tls-cert", src["SWB_CHUNK_TLS_CERT"], "--chunk-tls-key", src["SWB_CHUNK_TLS_KEY"], "--chunk-ca", src["SWB_CHUNK_CA"], "--timeout", o.Timeout.String()}
 	// Before anything changes: T must be this restore's target, by the
 	// master's durable record of it (source, snapshot and request id). Any
 	// other answer stops the abort with nothing done.

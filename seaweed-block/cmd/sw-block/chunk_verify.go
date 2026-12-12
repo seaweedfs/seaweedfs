@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 // chunkVerify: sw-block ops chunk verify --master master:9180 --volume v --chunk-filer host:port
@@ -38,6 +39,8 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&master, "master", "", "blockmaster gRPC address (resolves --volume name to its full layout identity)")
 	fs.StringVar(&filer, "chunk-filer", "", "SeaweedFS filer gRPC address host:port")
 	fs.StringVar(&base, "chunk-path", defaultChunkPathCLI, "filer directory holding one directory per volume")
+	var tls link.TLSFiles
+	chunkTLSFlags(fs, &tls)
 	fs.StringVar(&snapshot, "snapshot", "", "unsupported: every snapshot HEAD names is always checked")
 	fs.BoolVar(&allSnapshots, "all-snapshots", false, "unsupported: every snapshot HEAD names is always checked")
 	fs.StringVar(&depth, "depth", "bindings", "meta or bindings: named filer entries, sizes and needle HEAD; data: and every chunk's bytes hash to its name")
@@ -114,7 +117,7 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 		}
 		dir, opts.ExpectedID = layout.VolumeDir(volumeID, id), id
 	}
-	f, closeFn, err := dialChunkFiler(filer)
+	f, closeFn, err := dialChunkFiler(filer, tls)
 	if err != nil {
 		if knownChunkFailure(err) {
 			return verifyIncomplete(layout.VerifyResult{}, err, stdout, stderr)

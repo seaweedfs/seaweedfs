@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -23,7 +24,9 @@ func TestOpsChunk_WritingCommandsRunTheSingleFilerCheck(t *testing.T) {
 	mem := newMemChunkStore()
 	prevDial, prevCheck := dialChunkFiler, checkSingleFiler
 	t.Cleanup(func() { dialChunkFiler, checkSingleFiler = prevDial, prevCheck })
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return mem, func() error { return nil }, nil }
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
+		return mem, func() error { return nil }, nil
+	}
 	prevResolve := resolveVolumeID
 	t.Cleanup(func() { resolveVolumeID = prevResolve })
 	resolveVolumeID = func(context.Context, string, string) (layout.VolumeID, error) { return layout.VolumeID{1}, nil }
@@ -74,7 +77,7 @@ func TestOpsChunk_WritingCommandsRunTheSingleFilerCheck(t *testing.T) {
 func TestOpsChunkRestoreUsesOnlyMasterCreate(t *testing.T) {
 	prevDial, prevRestore := dialChunkFiler, restoreCreateRPC
 	t.Cleanup(func() { dialChunkFiler, restoreCreateRPC = prevDial, prevRestore })
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
 		t.Fatal("restore CLI contacted the filer")
 		return nil, nil, nil
 	}
@@ -120,7 +123,9 @@ func TestOpsChunk_StartCheckIsBoundedByTheTimeout(t *testing.T) {
 	prevDial, prevCheck, prevResolve := dialChunkFiler, checkSingleFiler, resolveVolumeID
 	t.Cleanup(func() { dialChunkFiler, checkSingleFiler, resolveVolumeID = prevDial, prevCheck, prevResolve })
 	resolveVolumeID = func(context.Context, string, string) (layout.VolumeID, error) { return layout.VolumeID{1}, nil }
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return mem, func() error { return nil }, nil }
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
+		return mem, func() error { return nil }, nil
+	}
 	checkSingleFiler = func(ctx context.Context, _ chunkstore.Filer) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -174,7 +179,7 @@ func TestOpsChunkWritingRefusesUnsupportedFilerBeforeCatalogAccess(t *testing.T)
 	prevDial, prevResolve := dialChunkFiler, resolveVolumeID
 	t.Cleanup(func() { dialChunkFiler, resolveVolumeID = prevDial, prevResolve })
 	closed := false
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
 		return mem, func() error { closed = true; return nil }, nil
 	}
 	resolveVolumeID = func(context.Context, string, string) (layout.VolumeID, error) { return layout.VolumeID{1}, nil }

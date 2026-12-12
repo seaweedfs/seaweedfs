@@ -9,6 +9,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -61,7 +62,9 @@ func TestSnapshotDeleteCLILostCommitReplyResumesSameRequest(t *testing.T) {
 			}
 			toVersion1(t, st)
 			fault := &cliDeleteCommitReplyStore{memChunkStore: mem, code: code, armed: true, targetDir: defaultChunkPathCLI + "/" + v.Dir()}
-			dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return fault, func() error { return nil }, nil }
+			dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
+				return fault, func() error { return nil }, nil
+			}
 			readClusterFormatLevel = func(context.Context, string) (uint32, error) { return 1, nil }
 			args := cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily", "--request-id", "delete-original"})
 			exit, out, logs := runChunk(args...)

@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -407,7 +408,9 @@ func serveRestoreMaster(t *testing.T, options ...grpc.ServerOption) (*restoreMas
 	}
 	prev := dialChunkFiler
 	assumeSingleFilerFixture(t)
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return store, func() error { return nil }, nil }
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
+		return store, func() error { return nil }, nil
+	}
 	t.Cleanup(func() { dialChunkFiler = prev })
 	m := &restoreMaster{vols: map[string]*restoreRec{}, ids: map[string]layout.VolumeID{}, cat: cat, src: cliVolume(t, store, "vol-a", "s1"),
 		bound: map[string]*control.WorkspaceBinding{}, placed: map[string]string{}, placedHost: map[string]string{}, published: map[string]bool{}}
@@ -698,6 +701,7 @@ func TestVolumeRestoreCreatesPlacesAndStarts(t *testing.T) {
 	src, _ := readEnvFile(filepath.Join(env.EtcDir, "vol-a.env"))
 	for k, want := range map[string]string{"SWB_VOLUME_ID": "vol-r", "SWB_DURABLE_IMPL": "walstore-chunk", "SWB_DURABLE_BLOCKS": "262144",
 		"SWB_MASTER_ADDR": src["SWB_MASTER_ADDR"], "SWB_CHUNK_FILER": src["SWB_CHUNK_FILER"], "SWB_CHUNK_PATH": src["SWB_CHUNK_PATH"],
+		"SWB_CHUNK_TLS_CERT": src["SWB_CHUNK_TLS_CERT"], "SWB_CHUNK_TLS_KEY": src["SWB_CHUNK_TLS_KEY"], "SWB_CHUNK_CA": src["SWB_CHUNK_CA"],
 		"SWB_SERVER_ID": src["SWB_SERVER_ID"], "SWB_REPLICA_ID": "r9", "SWB_VOLUME_EXTRA_ARGS": "--layout-id " + m.ids["vol-r"].String()} {
 		if e[k] != want {
 			t.Errorf("%s = %q, want %q", k, e[k], want)
@@ -823,6 +827,37 @@ func TestVolumeRestoreAbortUsesADerivedDeleteID(t *testing.T) {
 	want := "req=" + derivedID("abort", "vol-r", "vol-a", "s1")
 	if len(*order) != 2 || !strings.Contains((*order)[0], want) || !strings.Contains((*order)[1], want) {
 		t.Fatalf("deletes: %v", *order)
+	}
+}
+
+// The abort reaches the store with the source's SeaweedFS TLS files, from
+// its settings: the caller's environment (which sudo drops) names others.
+func TestVolumeRestoreAbortDialsWithTheSourcesTLSFiles(t *testing.T) {
+	h, env, _, _ := restoreSetup(t)
+	if code, _, errs := runRestore(env, restoreArgs(h)...); code != 0 {
+		t.Fatal(errs)
+	}
+	t.Setenv(envChunkTLSCert, "/env/c.pem")
+	t.Setenv(envChunkTLSKey, "/env/k.pem")
+	t.Setenv(envChunkTLSCA, "/env/ca.pem")
+	inner := dialChunkFiler
+	t.Cleanup(func() { dialChunkFiler = inner })
+	var got []link.TLSFiles
+	dialChunkFiler = func(addr string, tls link.TLSFiles) (chunkstore.Filer, func() error, error) {
+		got = append(got, tls)
+		return inner(addr, tls)
+	}
+	if code, _, errs := runRestore(env, "vol-a", "--snapshot", "s1", "--as", "vol-r", "--abort"); code != 0 {
+		t.Fatalf("abort: %d %s", code, errs)
+	}
+	want := testSpecs()["walstore-chunk"].ChunkTLS
+	if len(got) == 0 {
+		t.Fatal("the abort did not dial the store")
+	}
+	for _, tls := range got {
+		if tls != want {
+			t.Fatalf("the abort dialed with %+v; want the source's %+v", tls, want)
+		}
 	}
 }
 

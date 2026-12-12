@@ -18,7 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/auth/authtest"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 // --- the shared builder against the shipped unit ---
@@ -72,6 +74,7 @@ func testSpecs() map[string]volumeSpec {
 		DurableRoot: "/var/lib/sw-block-volume/vol-a", Blocks: 262144, NVMeListen: "10.0.0.7:4420", NQN: "nqn.2026-05.io.seaweedfs:vol-a"}
 	chunk := base
 	chunk.Chunk, chunk.BlockSize, chunk.ChunkFiler, chunk.ChunkPath, chunk.LayoutID = true, 4096, "10.0.0.2:18888", "/swblock/chunks", "00112233445566778899aabbccddeeff"
+	chunk.ChunkTLS = link.TLSFiles{Cert: "/etc/sw-block/tls/swfs.crt", Key: "/etc/sw-block/tls/swfs.key", CA: "/etc/sw-block/tls/swfs-ca.crt"}
 	iscsi := chunk
 	iscsi.ISCSIListen, iscsi.IQN = "10.0.0.7:3260", "iqn.2026-05.io.seaweedfs:vol-a"
 	return map[string]volumeSpec{"walstore": base, "walstore-chunk": chunk, "with-iscsi": iscsi}
@@ -632,6 +635,76 @@ func TestVolumeStartFlags(t *testing.T) {
 		if _, _, err := parseVolumeStart(args, &bytes.Buffer{}); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// --chunk-tls-cert, --chunk-tls-key and --chunk-ca go together with
+// --chunk-filer, are absolute paths (the unit does not run in the caller's
+// directory) and load before anything is written. A volume without them
+// writes no TLS keys: the settings an earlier release wrote for it.
+func TestVolumeStartTLSFlags(t *testing.T) {
+	ca := authtest.NewCA(t, "seaweedfs-ca")
+	dir := t.TempDir()
+	caPath := ca.WriteCA(t, dir)
+	cert, key := ca.Issue(t, "s1", time.Now().Add(time.Hour)).WriteFiles(t, dir, "client")
+	ok := []string{"vol-a", "--server-id", "s1", "--replica-id", "r1", "--data-addr", "a:1", "--ctrl-addr", "a:2", "--status-addr", "127.0.0.1:3",
+		"--size", "1GiB", "--nvme-listen", "a:4420", "--chunk-filer", "f:18888"}
+	with := func(extra ...string) []string { return append(append([]string{}, ok...), extra...) }
+	v, _, err := parseVolumeStart(with("--chunk-tls-cert", cert, "--chunk-tls-key", key, "--chunk-ca", caPath), &bytes.Buffer{})
+	if err != nil || v.ChunkTLS != (link.TLSFiles{Cert: cert, Key: key, CA: caPath}) {
+		t.Fatalf("parse with SeaweedFS TLS: %+v %v", v.ChunkTLS, err)
+	}
+	for name, c := range map[string]struct {
+		args []string
+		want string
+	}{
+		"no CA":    {with("--chunk-tls-cert", cert, "--chunk-tls-key", key), "go together, with --chunk-filer"},
+		"no filer": {append(append([]string{}, ok[:len(ok)-2]...), "--chunk-tls-cert", cert, "--chunk-tls-key", key, "--chunk-ca", caPath), "go together, with --chunk-filer"},
+		"no file":  {with("--chunk-tls-cert", filepath.Join(dir, "missing"), "--chunk-tls-key", key, "--chunk-ca", caPath), "--chunk-tls-cert/--chunk-tls-key/--chunk-ca"},
+		"relative": {with("--chunk-tls-cert", "client.crt", "--chunk-tls-key", "client.key", "--chunk-ca", "ca.crt"), "absolute paths"},
+	} {
+		if _, _, err := parseVolumeStart(c.args, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v; want a refusal naming %q", name, err, c.want)
+		}
+	}
+	if e := renderEnv("", v.env()); !strings.Contains(e, "SWB_CHUNK_TLS_CERT="+cert) || !strings.Contains(e, "SWB_CHUNK_CA="+caPath) {
+		t.Fatalf("the settings of a volume with TLS lack its files:\n%s", e)
+	}
+	plain, _, err := parseVolumeStart(ok, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"SWB_CHUNK_TLS_CERT", "SWB_CHUNK_TLS_KEY", "SWB_CHUNK_CA"} {
+		if _, has := plain.env()[k]; has {
+			t.Errorf("a volume without TLS writes %s: its settings from an earlier release would no longer match", k)
+		}
+	}
+}
+
+// Every variable the template unit passes is a key of the shipped settings
+// or defaulted by the unit (Environment=): systemd warns when it expands an
+// unset one, and a settings file may leave the TLS keys out.
+func TestTheUnitDefaultsTheVariablesTheSettingsMayLeaveOut(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "systemd", "sw-blockvolume@.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaulted := map[string]bool{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "Environment="); ok {
+			for _, kv := range strings.Fields(rest) {
+				k, _, _ := strings.Cut(kv, "=")
+				defaulted[k] = true
+			}
+		}
+	}
+	for _, m := range regexp.MustCompile(`\$\{?([A-Z0-9_]+)\}?`).FindAllStringSubmatch(string(raw), -1) {
+		if _, shipped := blockvolumeEnvDefaults[m[1]]; !shipped && !defaulted[m[1]] {
+			t.Errorf("the unit passes $%s, which the settings may leave out and the unit does not default", m[1])
+		}
+	}
+	if !defaulted["SWB_CHUNK_TLS_CERT"] {
+		t.Fatal("control: the unit's TLS defaults were not read")
 	}
 }
 

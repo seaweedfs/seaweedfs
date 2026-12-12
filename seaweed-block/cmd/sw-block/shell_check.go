@@ -185,7 +185,7 @@ func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObse
 	}
 	if s.filer != "" {
 		o.filerChecked = true
-		f, closeF, err := dialChunkFiler(s.filer)
+		f, closeF, err := dialChunkFiler(s.filer, chunkTLSFromEnv())
 		if err == nil {
 			err = checkSingleFiler(ctx, f)
 			_ = closeF()

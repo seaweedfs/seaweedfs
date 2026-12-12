@@ -121,7 +121,7 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 			continue
 		}
 		actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
-		reported, err := masterLeader(actx, addr)
+		reported, err := masterLeader(actx, addr, c.tls)
 		cancel()
 		if err != nil {
 			*observationErr = err
@@ -144,7 +144,7 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 	// A seed list can omit the elected leader. It must answer for itself too.
 	if _, ok := reports[leader]; !ok {
 		actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
-		own, err := masterLeader(actx, leader)
+		own, err := masterLeader(actx, leader, c.tls)
 		cancel()
 		if err != nil || own != leader {
 			if err != nil {
@@ -155,7 +155,7 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 		}
 	}
 	actx, cancel := context.WithTimeout(ctx, singleFilerAttempt)
-	nodes, err := listFilers(actx, leader, cfg.GetFilerGroup())
+	nodes, err := listFilers(actx, leader, cfg.GetFilerGroup(), c.tls)
 	cancel()
 	if err != nil || ctx.Err() != nil {
 		if err != nil {
@@ -168,7 +168,7 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 	// answering. Confirm after the observation; a changed or unknown report
 	// can only make us retry, never admit from a stale list.
 	actx, cancel = context.WithTimeout(ctx, singleFilerAttempt)
-	confirmed, err := masterLeader(actx, leader)
+	confirmed, err := masterLeader(actx, leader, c.tls)
 	cancel()
 	if err != nil || confirmed != leader || ctx.Err() != nil {
 		if err != nil {
@@ -192,8 +192,9 @@ func (c *SWFS) singleFilerRound(ctx context.Context, cfg *filerpb.GetFilerConfig
 
 // masterLeader reads SeaweedFS GetMasterConfigurationResponse.leader (field 5).
 // The master derives this from its own Raft topology, not from filer lists.
-func masterLeader(ctx context.Context, addr string) (string, error) {
-	conn, err := link.Dial(addr)
+// tls is the cluster's transport (nil: plaintext), as for the filer.
+func masterLeader(ctx context.Context, addr string, tls grpc.DialOption) (string, error) {
+	conn, err := link.DialSeaweedFS(addr, tls)
 	if err != nil {
 		return "", err
 	}
@@ -245,8 +246,8 @@ func (c *SWFS) isTarget(ctx context.Context, listed string) bool {
 	return false
 }
 
-func listFilers(ctx context.Context, addr, group string) ([]string, error) {
-	conn, err := link.Dial(addr)
+func listFilers(ctx context.Context, addr, group string, tls grpc.DialOption) ([]string, error) {
+	conn, err := link.DialSeaweedFS(addr, tls)
 	if err != nil {
 		return nil, err
 	}

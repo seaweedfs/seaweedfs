@@ -25,6 +25,9 @@ Type=simple
 MemoryMax=2G
 User=sw-block
 Group=sw-block
+# The SeaweedFS TLS keys are empty unless the settings set them: only a
+# volume with TLS has them, and systemd warns on an unset variable.
+Environment=SWB_CHUNK_TLS_CERT= SWB_CHUNK_TLS_KEY= SWB_CHUNK_CA=
 # per instance
 EnvironmentFile=/etc/sw-block/volumes/%i.env
 # systemd creates /var/lib/sw-block-volume/<volume> owned by User/Group;
@@ -69,6 +72,9 @@ ExecStart=/usr/local/bin/blockvolume \
   --chunk-path=${SWB_CHUNK_PATH} \
   --chunk-collection=${SWB_CHUNK_COLLECTION} \
   --chunk-replication=${SWB_CHUNK_REPLICATION} \
+  --chunk-tls-cert=${SWB_CHUNK_TLS_CERT} \
+  --chunk-tls-key=${SWB_CHUNK_TLS_KEY} \
+  --chunk-ca=${SWB_CHUNK_CA} \
   --chunk-capture-interval=${SWB_CHUNK_CAPTURE_INTERVAL} \
   --chunk-snapshot-schedule=${SWB_CHUNK_SNAPSHOT_SCHEDULE} \
   --chunk-upload-concurrency=${SWB_CHUNK_UPLOAD_CONCURRENCY} \

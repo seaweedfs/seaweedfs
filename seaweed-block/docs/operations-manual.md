@@ -157,6 +157,29 @@ Evidence level: measured for the filer, on SeaweedFS 4.56 with the default filer
 right after a HEAD update rolled the volume's HEAD back in 10 of 10 cuts without the fsync rule, and lost the
 snapshots confirmed in that span. With the rule, HEAD held in 10 of 10. The chunk-upload part is from the code.
 
+### SeaweedFS gRPC TLS
+
+When SeaweedFS's gRPC has TLS on (`[grpc]` in its `security.toml`), each SeaweedFS server with a
+`[grpc.<component>]` certificate requires a client certificate signed by `grpc.ca`. Give sw-block one, with its key
+and that CA, all three or none. These are SeaweedFS's CA and a certificate it signed, not the files of sw-block's own
+mutual TLS toward blockmaster (`--master-tls-*`, `SW_BLOCK_TLS_*`):
+- `blockmaster` and `blockvolume`: `--chunk-tls-cert`, `--chunk-tls-key` and `--chunk-ca`, loaded at start. In the
+  units these are `SWB_CHUNK_TLS_CERT`, `SWB_CHUNK_TLS_KEY` and `SWB_CHUNK_CA` in a volume's settings, and the three
+  flags in `SWB_MASTER_EXTRA_ARGS`.
+- `sw-block volume start`: the same three flags, as absolute paths, written to the volume's settings. `volume restore`
+  and its `--abort` use the source's.
+- The commands that read the store directly (`sw-block ops chunk ...`): the same three flags, by default
+  `SW_BLOCK_CHUNK_TLS_CERT`, `SW_BLOCK_CHUNK_TLS_KEY` and `SW_BLOCK_CHUNK_TLS_CA`. `sw-block shell` with `-filer`
+  (its checks and `log.collect`) reads only the variables. `sudo` drops them unless told to keep them.
+
+Put the files where the service user can read them, outside `/home` and `/root` (the units set `ProtectHome`). A
+server that admits clients by name (`allowed_commonNames`, `allowed_wildcard_domain`) must admit the certificate's
+CN. Like SeaweedFS's own gRPC clients by default, sw-block verifies the servers' certificate chain against the CA but
+not the names in it, since it dials the masters at the addresses the filer reports: any server certificate the CA
+signed is accepted. It has no counterpart of `verify_server_host` or `allowed_server_commonNames`. The CA file is read
+at start (a changed CA takes a restart); the certificate and key are read at each new connection. The volume servers
+stay on plain HTTP; sw-block does not support HTTPS volume servers (`[https.volume]`).
+
 ### SeaweedFS signing keys
 
 sw-block signs its chunk uploads when SeaweedFS has a write signing key (`jwt.signing.key`, the `key` of
@@ -349,14 +372,15 @@ API](operator-guide.md#authenticate-the-control-api)). The examples here run on 
 (viewer, operator, admin, node) when `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--role-file` and `--audit-log`
 are all set. The audit log records volume create and delete, failback, workspace binding registration, placement, move and
 revoke, format finalize and host retirement before they run, and refuses such a call when it cannot record it; other
-calls by people are recorded after they run, as far as the log allows. Without these flags blockmaster accepts only loopback connections. Nothing else is encrypted, and only
+calls by people are recorded after they run, as far as the log allows. Without these flags blockmaster accepts only loopback connections. Nothing else is encrypted except SeaweedFS's gRPC when it has TLS on, and only
 the iSCSI target authenticates its clients:
 - the volume host's status and chunk control HTTP endpoints have no authentication and listen on loopback unless
   `--allow-external-status-bind` is set, which a volume host that authenticates to blockmaster (`--master-tls-cert`)
   refuses;
 - the replication channel between replicas (replicated volumes, preview) has no authentication;
-- the connection to the SeaweedFS filer and volume servers has no authentication of its own: anyone who can reach
-  the filer can read or change any volume's metadata and chunks, which are stored unencrypted;
+- sw-block reaches the SeaweedFS filer and masters over gRPC, with mutual TLS only when SeaweedFS's gRPC has TLS on
+  ([SeaweedFS gRPC TLS](#seaweedfs-grpc-tls)), and the volume servers over plain HTTP: anyone who can reach SeaweedFS
+  past its own checks can read or change any volume's metadata and chunks, which are stored unencrypted;
 - the NVMe/TCP target has no authentication and listens on loopback unless `--allow-external-nvme-bind` is set;
 - the iSCSI target listens off loopback only with `--allow-external-iscsi-bind`, which requires CHAP
   (`--iscsi-chap-username`, `--iscsi-chap-secret`) for normal sessions; discovery sessions are not authenticated, so

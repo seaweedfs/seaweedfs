@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -26,7 +27,7 @@ func TestOpsChunkCatalogUnavailableIsTyped(t *testing.T) {
 	mem := newMemChunkStore()
 	useMemChunkStore(t, mem)
 	v := cliVolume(t, mem, "unreachable", "daily")
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
 		return unavailableCatalogRead{mem}, func() error { return nil }, nil
 	}
 	for _, command := range []string{"snapshots", "show"} {

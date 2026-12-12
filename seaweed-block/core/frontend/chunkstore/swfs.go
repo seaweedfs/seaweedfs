@@ -27,6 +27,10 @@ type SWFSConfig struct {
 	Replication string // replication for chunk needles (empty = filer default / storage rule)
 	AssignPath  string // path passed to AssignVolume so filer storage rules (fsync, collection) apply
 	HTTPTimeout time.Duration
+	// TLS is the client identity toward a SeaweedFS cluster whose gRPC has
+	// TLS on: the filer link and the masters the single-filer census asks
+	// (link.SeaweedFSCredentials). Zero: plaintext.
+	TLS link.TLSFiles
 }
 
 // SWFS is a minimal SeaweedFS client built for the chunkstore PoC:
@@ -39,6 +43,7 @@ type SWFS struct {
 	cfg  SWFSConfig
 	conn *grpc.ClientConn
 	fc   filerpb.SeaweedFilerClient
+	tls  grpc.DialOption // the filer's and masters' transport; nil: plaintext
 	http *http.Client
 
 	mu       sync.Mutex
@@ -61,7 +66,14 @@ func DialSWFS(cfg SWFSConfig) (*SWFS, error) {
 	if cfg.HTTPTimeout == 0 {
 		cfg.HTTPTimeout = 60 * time.Second
 	}
-	conn, err := link.Dial(cfg.FilerGRPC,
+	var tls grpc.DialOption
+	if cfg.TLS.Enabled() {
+		var err error
+		if tls, err = link.SeaweedFSCredentials(cfg.TLS); err != nil {
+			return nil, fmt.Errorf("chunkstore: filer %s TLS: %w", cfg.FilerGRPC, err)
+		}
+	}
+	conn, err := link.DialSeaweedFS(cfg.FilerGRPC, tls,
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20), grpc.MaxCallSendMsgSize(64<<20)))
 	if err != nil {
 		return nil, fmt.Errorf("chunkstore: dial filer %s: %w", cfg.FilerGRPC, err)
@@ -70,6 +82,7 @@ func DialSWFS(cfg SWFSConfig) (*SWFS, error) {
 		cfg:      cfg,
 		conn:     conn,
 		fc:       filerpb.NewSeaweedFilerClient(conn),
+		tls:      tls,
 		http:     newBlobHTTPClient(cfg.HTTPTimeout),
 		vidCache: map[string][]string{},
 	}, nil
