@@ -469,17 +469,14 @@ func (e *EmbeddedIamApi) GetAccessKeyLastUsed(s3cfg *iam_pb.S3ApiConfiguration, 
 	if accessKeyId == "" {
 		return resp, &iamError{Code: iam.ErrCodeInvalidInputException, Error: fmt.Errorf("AccessKeyId is required")}
 	}
-	for _, ident := range s3cfg.Identities {
-		for _, cred := range ident.Credentials {
-			if cred.AccessKey == accessKeyId {
-				userName := ident.Name
-				resp.GetAccessKeyLastUsedResult.UserName = &userName
-				resp.GetAccessKeyLastUsedResult.AccessKeyLastUsed = iamlib.NewAccessKeyNeverUsed()
-				return resp, nil
-			}
-		}
+	owner := iamlib.FindAccessKeyOwner(s3cfg, accessKeyId)
+	if owner == nil {
+		return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the access key with id %s cannot be found", accessKeyId)}
 	}
-	return resp, &iamError{Code: iam.ErrCodeNoSuchEntityException, Error: fmt.Errorf("the access key with id %s cannot be found", accessKeyId)}
+	userName := owner.UserName()
+	resp.GetAccessKeyLastUsedResult.UserName = &userName
+	resp.GetAccessKeyLastUsedResult.AccessKeyLastUsed = iamlib.NewAccessKeyNeverUsed()
+	return resp, nil
 }
 
 // CreateUser creates a new IAM user.

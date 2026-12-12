@@ -354,6 +354,21 @@ func TestEmbeddedIamGetAccessKeyLastUsed(t *testing.T) {
 	assert.Equal(t, response.Header().Get(request_id.AmzRequestIDHeader), out.ResponseMetadata.RequestId)
 }
 
+// A service-account key authenticates as its parent user, so it reports that user.
+func TestEmbeddedIamGetAccessKeyLastUsedServiceAccountKey(t *testing.T) {
+	api := NewEmbeddedIamApiForTest()
+	s3cfg := &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{Name: "Alice"}},
+		ServiceAccounts: []*iam_pb.ServiceAccount{
+			{Id: "sa-alice-ci", ParentUser: "Alice", Credential: &iam_pb.Credential{AccessKey: "AKIASAALICE00000001", SecretKey: "secret"}},
+		},
+	}
+
+	resp, iamErr := api.GetAccessKeyLastUsed(s3cfg, url.Values{"AccessKeyId": {"AKIASAALICE00000001"}})
+	require.Nil(t, iamErr)
+	assert.Equal(t, "Alice", aws.StringValue(resp.GetAccessKeyLastUsedResult.UserName))
+}
+
 func TestEmbeddedIamGetAccessKeyLastUsedUnknownKey(t *testing.T) {
 	api := NewEmbeddedIamApiForTest()
 	api.mockConfig = &iam_pb.S3ApiConfiguration{

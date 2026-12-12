@@ -125,6 +125,20 @@ func TestGetAccessKeyLastUsed(t *testing.T) {
 	assert.Equal(t, "N/A", aws.StringValue(out.GetAccessKeyLastUsedResult.AccessKeyLastUsed.Region))
 }
 
+func TestGetAccessKeyLastUsedServiceAccountKey(t *testing.T) {
+	srv := newIsolatedIamServer()
+	s3cfg := &iam_pb.S3ApiConfiguration{
+		Identities: []*iam_pb.Identity{{Name: "Alice"}},
+		ServiceAccounts: []*iam_pb.ServiceAccount{
+			{Id: "sa-alice-ci", ParentUser: "Alice", Credential: &iam_pb.Credential{AccessKey: "AKIASAALICE00000001", SecretKey: "secret"}},
+		},
+	}
+
+	resp, iamErr := srv.GetAccessKeyLastUsed(s3cfg, url.Values{"AccessKeyId": {"AKIASAALICE00000001"}})
+	require.Nil(t, iamErr)
+	assert.Equal(t, "Alice", aws.StringValue(resp.GetAccessKeyLastUsedResult.UserName))
+}
+
 func TestGetAccessKeyLastUsedUnknownKey(t *testing.T) {
 	srv := newIsolatedIamServer()
 	srv.s3ApiConfig.(*isolatedIamConfig).identities = []*iam_pb.Identity{
