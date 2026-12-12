@@ -580,6 +580,9 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		COWSpillLimit:       p.cfg.ChunkCOWSpillLimit,
 		COWSpillFree:        spillFree(p.cfg.StorageRoot),
 		CaptureAllowed: func(ctx context.Context) error {
+			if err := captureGuard(ctx); err != nil {
+				return err
+			}
 			cur, err := p.projectionWithin(ctx)
 			if err != nil {
 				return err
@@ -1357,6 +1360,16 @@ func (k *kickedFirstCut) start(p *DurableProvider, ctx context.Context, volumeID
 	}
 	log.Printf("durable: maintenance volume=%s: kicked during the startup wait: attempting the first cut now", volumeID)
 	cutCtx, cancel := p.chunkCutContext(ctx)
+	// The check above and the capture lock are two steps, and a cut queues
+	// for the lock: the capture gate rechecks under the lock, so an attempt
+	// that queued behind another one is refused instead of cutting again.
+	attempts := first.attempts
+	cutCtx = context.WithValue(cutCtx, captureGuardKey{}, func() error {
+		if cutAttempts(layer.Stats()) != attempts {
+			return errFirstCutAttempted
+		}
+		return nil
+	})
 	k.done, k.cancel = make(chan struct{}), cancel
 	go func(done chan struct{}) {
 		defer close(done)
@@ -1364,6 +1377,19 @@ func (k *kickedFirstCut) start(p *DurableProvider, ctx context.Context, volumeID
 		_, err := layer.Cut(cutCtx)
 		log.Printf("durable: maintenance volume=%s: first cut attempt after the kick returned (err=%v)", volumeID, err)
 	}(k.done)
+}
+
+type captureGuardKey struct{}
+
+var errFirstCutAttempted = errors.New("durable: the first cut was already attempted")
+
+// captureGuard runs the check a cut's context carries, if any. The capture
+// gate calls it with the capture lock held.
+func captureGuard(ctx context.Context) error {
+	if check, ok := ctx.Value(captureGuardKey{}).(func() error); ok {
+		return check()
+	}
+	return nil
 }
 
 // join cancels and waits for the attempt when the loop ends.

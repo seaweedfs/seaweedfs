@@ -379,3 +379,66 @@ func TestDirtyStartKickInsideTheWaitKeepsTheBusyRetry(t *testing.T) {
 		}
 	})
 }
+
+// queuedKickLayer holds the kicked attempt as if another cut held the
+// capture lock, then runs the provider's capture guard, as admit does once
+// the lock is taken. other counts that other cut's attempt.
+type queuedKickLayer struct {
+	storage.ChunkLayer
+	other, counted atomic.Int32
+	queued         chan struct{}
+	release        chan struct{}
+	refused        chan error
+}
+
+func (l *queuedKickLayer) Fenced() bool { return false }
+func (l *queuedKickLayer) Stats() storage.ChunkLayerStats {
+	return storage.ChunkLayerStats{DirtyChunks: 1, CutsOK: uint64(l.other.Load() + l.counted.Load())}
+}
+func (l *queuedKickLayer) Cut(ctx context.Context) (storage.ChunkCutResult, error) {
+	close(l.queued)
+	select {
+	case <-l.release:
+	case <-ctx.Done():
+		return storage.ChunkCutResult{}, ctx.Err()
+	}
+	if err := captureGuard(ctx); err != nil {
+		l.refused <- err
+		return storage.ChunkCutResult{}, err
+	}
+	l.counted.Add(1)
+	return storage.ChunkCutResult{}, nil
+}
+
+// A cut that took the capture lock between the kick's check and its own
+// attempt is the first attempt: the queued kicked attempt is refused under
+// the lock instead of cutting a second time.
+func TestDirtyStartKickQueuedBehindAnotherCutIsRefused(t *testing.T) {
+	c := &countingPass{n: make(chan int, 8)}
+	p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: c.run}}
+	layer := &queuedKickLayer{queued: make(chan struct{}), release: make(chan struct{}), refused: make(chan error, 1)}
+	kick := make(chan struct{}, 1)
+	runStartLoop(t, p, layer, kick)
+	kickNow(kick)
+	select {
+	case <-layer.queued:
+	case <-time.After(startKickBound):
+		t.Fatal("the kick started no cut attempt")
+	}
+	layer.other.Add(1)
+	close(layer.release)
+	select {
+	case err := <-layer.refused:
+		if !errors.Is(err, errFirstCutAttempted) {
+			t.Fatalf("refused with %v; want errFirstCutAttempted", err)
+		}
+	case <-time.After(startKickBound):
+		t.Fatal("the queued kicked attempt was not refused")
+	}
+	if n := c.next(t, startKickBound); n != 1 {
+		t.Fatalf("pass %d; want 1", n)
+	}
+	if n := layer.counted.Load(); n != 0 {
+		t.Errorf("the kicked attempt cut after another attempt counted (%d)", n)
+	}
+}
