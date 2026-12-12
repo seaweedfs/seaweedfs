@@ -23,7 +23,7 @@ import (
 // kickStartLayer is a dirty layer whose cut attempts are counted; release,
 // when set, holds an attempt until closed. running reports a cut someone
 // else runs (CurrentCut); counts makes a returned attempt count in the
-// store-attempt counters (an aborted one does not).
+// store-attempt counters (a refused or yielded one does not).
 type kickStartLayer struct {
 	storage.ChunkLayer
 	calls, done     atomic.Int32
@@ -129,14 +129,19 @@ func TestDirtyStartKickAttemptsTheFirstCutNow(t *testing.T) {
 	}
 }
 
-// (2) the attempt fails or aborts without moving the store-attempt counters
-// (an abort such as cow_capacity): the wait still ends and cleaning runs.
-func TestDirtyStartKickAbortedAttemptStillEndsTheWait(t *testing.T) {
-	for name, counts := range map[string]bool{"aborted (counters unmoved)": false, "failed (counted)": true} {
+// (2) whatever the attempt's result, the wait ends and cleaning runs: an
+// abort (such as cow_capacity) is counted as a failed attempt, and a refused
+// attempt moves no store-attempt counter at all.
+func TestDirtyStartKickAttemptEndsTheWaitWhateverItsResult(t *testing.T) {
+	for name, counts := range map[string]bool{"refused (counters unmoved)": false, "aborted (counted as failed)": true} {
 		t.Run(name, func(t *testing.T) {
 			c := &countingPass{n: make(chan int, 8)}
 			p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: c.run}}
-			layer := &kickStartLayer{counts: counts, err: errors.New("storage: cut aborted: cow_capacity")}
+			err := errors.New("storage: cut aborted: cow_capacity")
+			if !counts {
+				err = errors.New("storage: chunk capture refused")
+			}
+			layer := &kickStartLayer{counts: counts, err: err}
 			kick := make(chan struct{}, 1)
 			runStartLoop(t, p, layer, kick)
 			kickNow(kick)
@@ -196,7 +201,7 @@ func TestDirtyStartKicksDuringAnAttemptStartNoSecondCut(t *testing.T) {
 }
 
 // A kick during the wait, after a cut started elsewhere ended without
-// moving the counters (aborted), attempts the first cut then.
+// moving the counters (refused), attempts the first cut then.
 func TestDirtyStartKickDuringTheWaitAttemptsTheCut(t *testing.T) {
 	c := &countingPass{n: make(chan int, 8)}
 	p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: c.run}}
@@ -340,7 +345,7 @@ func TestDirtyStartKickInsideTheWaitKeepsTheBusyRetry(t *testing.T) {
 			}
 			return nil
 		}}}
-		layer := &kickStartLayer{err: errors.New("storage: cut aborted: cow_capacity")} // an abort: no counter moves
+		layer := &kickStartLayer{err: errors.New("storage: chunk capture refused")} // a refusal: no counter moves
 		kick := make(chan struct{}, 1)
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})

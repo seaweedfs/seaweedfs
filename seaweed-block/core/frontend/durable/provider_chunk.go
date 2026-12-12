@@ -1340,7 +1340,7 @@ type maintenanceStart struct {
 // route; a probe's noticed deletion does not) attempts it now. The attempt
 // runs beside the wait, which still ends when the attempt counters move or
 // the interval passes, and also when this attempt returns, whatever its
-// result (an abort moves no counter). At most one is started; none while a
+// result (a refused or yielded attempt moves no counter). At most one is started; none while a
 // cut is running, whoever started it (that cut is the first attempt).
 type kickedFirstCut struct {
 	done   chan struct{}
@@ -1480,8 +1480,8 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 					pause.Stop()
 					return
 				case <-firstCut.done:
-					// The kick's attempt returned, whatever its result (an abort
-					// moves no counter): the wait is over.
+					// The kick's attempt returned, whatever its result (a refused
+					// or yielded attempt moves no counter): the wait is over.
 					pause.Stop()
 					break wait
 				case <-kick:
