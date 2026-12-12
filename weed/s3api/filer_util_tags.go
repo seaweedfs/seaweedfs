@@ -5,9 +5,6 @@ import (
 	"errors"
 	"strings"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -65,29 +62,13 @@ func checkTaggedEntry(entry *filer_pb.Entry, object string) error {
 	return nil
 }
 
-// tagUpdateCondition is what a tag update of the key object commits under. A
-// write of the object "dir" can turn a marker's entry into that object's after
-// the read, so the update of a "dir/" key's tags commits only while the entry is
-// still a marker; it would otherwise put the marker back over the object.
-func tagUpdateCondition(object string) *filer_pb.WriteCondition {
-	if !strings.HasSuffix(object, "/") {
-		return nil
-	}
-	return directoryMarkerHoldsNoObject()
-}
-
-// tagUpdateAttempts bounds the reads of a "dir/" key's entry for one tag update.
-// An update that fails its condition met an entry changed since the read, and
-// the next read tells what changed it: the object "dir" stored there, or another
-// write to the marker.
-const tagUpdateAttempts = 3
-
-// setTags replaces the tags of the key object, kept on the entry
-// parentDirectoryPath/entryName, and returns the entry as updated, with the
-// filer's stamp of the update. A "dir/" key whose entry holds the object "dir"
-// gets errDirectoryKeyHoldsObject, and the entry is left alone.
-func (s3a *S3ApiServer) setTags(owner pb.ServerAddress, parentDirectoryPath string, entryName string, object string, tags map[string]string) (entry *filer_pb.Entry, logTsNs int64, err error) {
-	return s3a.updateTags(owner, parentDirectoryPath, entryName, object, func(extended map[string][]byte) bool {
+// setTags replaces the tags kept on the entry parentDirectoryPath/entryName and
+// returns the entry as updated, with the filer's stamp of the update. check, run
+// on every entry the update reads (see updateObjectEntry), refuses an entry: a
+// "dir/" key whose entry holds the object "dir" gets errDirectoryKeyHoldsObject
+// from checkTaggedEntry, and the entry is left alone.
+func (s3a *S3ApiServer) setTags(owner pb.ServerAddress, parentDirectoryPath string, entryName string, tags map[string]string, check func(entry *filer_pb.Entry) error) (entry *filer_pb.Entry, logTsNs int64, err error) {
+	return s3a.updateTags(owner, parentDirectoryPath, entryName, check, func(extended map[string][]byte) bool {
 		for k := range extended {
 			if strings.HasPrefix(k, S3TAG_PREFIX) {
 				delete(extended, k)
@@ -100,12 +81,12 @@ func (s3a *S3ApiServer) setTags(owner pb.ServerAddress, parentDirectoryPath stri
 	})
 }
 
-// rmTags removes the tags of the key object, kept on the entry
-// parentDirectoryPath/entryName, and returns the entry as updated, with the
-// filer's stamp of the update; entry is nil when there were no tags to remove,
-// which is also the case of a "dir/" key whose entry holds the object "dir".
-func (s3a *S3ApiServer) rmTags(owner pb.ServerAddress, parentDirectoryPath string, entryName string, object string) (entry *filer_pb.Entry, logTsNs int64, err error) {
-	entry, logTsNs, err = s3a.updateTags(owner, parentDirectoryPath, entryName, object, func(extended map[string][]byte) bool {
+// rmTags removes the tags kept on the entry parentDirectoryPath/entryName, once
+// check accepts it, and returns the entry as updated, with the filer's stamp of
+// the update; entry is nil when there were no tags to remove, which is also the
+// case of a "dir/" key whose entry holds the object "dir".
+func (s3a *S3ApiServer) rmTags(owner pb.ServerAddress, parentDirectoryPath string, entryName string, check func(entry *filer_pb.Entry) error) (entry *filer_pb.Entry, logTsNs int64, err error) {
+	entry, logTsNs, err = s3a.updateTags(owner, parentDirectoryPath, entryName, check, func(extended map[string][]byte) bool {
 		removed := false
 		for k := range extended {
 			if strings.HasPrefix(k, S3TAG_PREFIX) {
@@ -122,47 +103,18 @@ func (s3a *S3ApiServer) rmTags(owner pb.ServerAddress, parentDirectoryPath strin
 }
 
 // updateTags applies change to the extended attributes of the entry
-// parentDirectoryPath/entryName, once checkTaggedEntry finds that it keeps the
-// tags of the key object, and writes the entry back unless change reports
-// nothing to do. It returns the entry as updated, with the filer's stamp of the
-// update, or nil when nothing was written.
-func (s3a *S3ApiServer) updateTags(owner pb.ServerAddress, parentDirectoryPath, entryName, object string, change func(extended map[string][]byte) bool) (entry *filer_pb.Entry, logTsNs int64, err error) {
-	condition := tagUpdateCondition(object)
-	err = s3a.withWriteOwnerFilerClient(owner, func(client filer_pb.SeaweedFilerClient) error {
-		for attempt := 1; ; attempt++ {
-			resp, err := filer_pb.LookupEntry(context.Background(), client, &filer_pb.LookupDirectoryEntryRequest{
-				Directory: parentDirectoryPath,
-				Name:      entryName,
-			})
-			if err != nil {
-				return err
-			}
-			if err := checkTaggedEntry(resp.Entry, object); err != nil {
-				return err
-			}
-			if resp.Entry.Extended == nil {
-				resp.Entry.Extended = make(map[string][]byte)
-			}
-			if !change(resp.Entry.Extended) {
-				return nil
-			}
-
-			updated, err := filer_pb.UpdateEntryWithResponse(context.Background(), client, &filer_pb.UpdateEntryRequest{
-				Directory:          parentDirectoryPath,
-				Entry:              resp.Entry,
-				IsFromOtherCluster: false,
-				Signatures:         nil,
-				Condition:          condition,
-			})
-			if condition != nil && status.Code(err) == codes.FailedPrecondition && attempt < tagUpdateAttempts {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			entry, logTsNs = resp.Entry, updated.GetLogTsNs()
-			return nil
+// parentDirectoryPath/entryName, once check accepts the entry, and writes the
+// entry back unless change reports nothing to do (see updateObjectEntry). It
+// returns the entry as updated, with the filer's stamp of the update, or nil when
+// nothing was written.
+func (s3a *S3ApiServer) updateTags(owner pb.ServerAddress, parentDirectoryPath, entryName string, check func(entry *filer_pb.Entry) error, change func(extended map[string][]byte) bool) (*filer_pb.Entry, int64, error) {
+	return s3a.updateObjectEntry(owner, parentDirectoryPath, entryName, func(entry *filer_pb.Entry) (bool, error) {
+		if err := check(entry); err != nil {
+			return false, err
 		}
+		if entry.Extended == nil {
+			entry.Extended = make(map[string][]byte)
+		}
+		return change(entry.Extended), nil
 	})
-	return entry, logTsNs, err
 }

@@ -300,6 +300,7 @@ func putConditionSatisfied(cond *filer_pb.WriteCondition, current *filer_pb.Entr
 					return false
 				}
 			}
+		case filer_pb.WriteCondition_NONE:
 		case filer_pb.WriteCondition_IF_CHUNKS_EQUAL:
 			counts := map[string]int{}
 			for _, fid := range c.Fids {
@@ -602,9 +603,15 @@ func (f *ambiguousPutFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateE
 		return nil, f.updateErr
 	}
 	// The filer evaluates the condition against the stored entry under the
-	// path lock and answers FailedPrecondition.
-	if req.Condition != nil && !putConditionSatisfied(req.Condition, f.entries[key]) {
-		return nil, status.Errorf(codes.FailedPrecondition, "precondition failed: %s", key)
+	// path lock and answers FailedPrecondition, and an update of an entry that is
+	// gone NotFound. (Unconditioned updates here still create the entry.)
+	if req.Condition != nil {
+		if f.entries[key] == nil {
+			return nil, status.Errorf(codes.NotFound, "not found %s", key)
+		}
+		if !putConditionSatisfied(req.Condition, f.entries[key]) {
+			return nil, status.Errorf(codes.FailedPrecondition, "precondition failed: %s", key)
+		}
 	}
 	f.entries[key] = proto.Clone(req.Entry).(*filer_pb.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil

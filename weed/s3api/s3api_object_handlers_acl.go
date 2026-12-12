@@ -2,7 +2,6 @@ package s3api
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"net/http"
 
@@ -299,8 +298,10 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Store ACL in object metadata
-	previousACL := append([]byte(nil), entry.Extended[s3_constants.ExtAmzAclKey]...)
+	// Store ACL in object metadata. The grants were checked against the owner
+	// read here; the write-back re-applies them to each entry it reads, which
+	// must still have that owner.
+	storedOwner := string(entry.Extended[s3_constants.ExtAmzOwnerKey])
 	if errCode := AssembleEntryWithAcp(entry, objectOwner, grants); errCode != s3err.ErrNone {
 		glog.Errorf("PutObjectAclHandler: failed to assemble entry with ACP: %v", errCode)
 		s3err.WriteErrorResponse(w, r, errCode)
@@ -310,31 +311,43 @@ func (s3a *S3ApiServer) PutObjectAclHandler(w http.ResponseWriter, r *http.Reque
 	updateDirectory := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
 
 	// Update the object with new ACL metadata, on the owner its writes route to
-	var logTsNs int64
-	err = s3a.withWriteOwnerFilerClient(s3a.routableWriteOwner(bucket, object), func(client filer_pb.SeaweedFilerClient) error {
-		request := &filer_pb.UpdateEntryRequest{
-			Directory: updateDirectory,
-			Entry:     entry,
+	var previousACL []byte
+	updated, logTsNs, err := s3a.updateObjectEntry(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, func(current *filer_pb.Entry) (bool, error) {
+		if string(current.GetExtended()[s3_constants.ExtAmzOwnerKey]) != storedOwner {
+			// Written since by another owner: not the object the grants were checked for.
+			return false, errObjectWrittenDuringUpdate
 		}
-
-		resp, err := client.UpdateEntry(context.Background(), request)
-		if err != nil {
-			return err
+		if err := refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, putAction, current.Extended, "PutObjectAclHandler")); err != nil {
+			return false, err
 		}
-		logTsNs = resp.GetLogTsNs()
-		return nil
+		previousACL = append([]byte(nil), current.GetExtended()[s3_constants.ExtAmzAclKey]...)
+		if errCode := AssembleEntryWithAcp(current, objectOwner, grants); errCode != s3err.ErrNone {
+			return false, s3ErrorCode(errCode)
+		}
+		return true, nil
 	})
 
 	if err != nil {
-		glog.Errorf("PutObjectAclHandler: failed to update entry: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		var refused s3ErrorCode
+		switch {
+		case errors.As(err, &refused):
+			s3err.WriteErrorResponse(w, r, s3err.ErrorCode(refused))
+		case errors.Is(err, filer_pb.ErrNotFound):
+			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+		case errors.Is(err, errObjectWrittenDuringUpdate):
+			glog.V(1).Infof("PutObjectAclHandler: %s/%s: %v", bucket, object, err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrConditionalRequestConflict)
+		default:
+			glog.Errorf("PutObjectAclHandler: failed to update entry: %v", err)
+			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		}
 		return
 	}
 
 	glog.V(3).Infof("PutObjectAclHandler: Successfully updated ACL for %s/%s by user %s", bucket, object, amzAccountId)
 	// AWS sends ObjectAcl:Put only when the ACL changed
-	if !bytes.Equal(previousACL, entry.Extended[s3_constants.ExtAmzAclKey]) {
-		s3a.publishObjectUpdate(r, s3notification.EventObjectAclPut, bucket, object, versionId, entry, logTsNs)
+	if !bytes.Equal(previousACL, updated.Extended[s3_constants.ExtAmzAclKey]) {
+		s3a.publishObjectUpdate(r, s3notification.EventObjectAclPut, bucket, object, versionId, updated, logTsNs)
 	}
 	writeSuccessResponseEmpty(w, r)
 }

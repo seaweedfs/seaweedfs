@@ -1,7 +1,6 @@
 package s3api
 
 import (
-	"context"
 	"encoding/xml"
 	"errors"
 	"io"
@@ -222,21 +221,15 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 			return
 		}
 
-		updated, logTsNs, err := s3a.setTags(s3a.routableWriteOwner(bucket, object), dir, name, object, tags)
-		if err != nil {
-			switch {
-			case err == filer_pb.ErrNotFound:
-				glog.Errorf("PutObjectTaggingHandler setTags %s: %v", r.URL, err)
-				s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
-			case errors.Is(err, errDirectoryKeyHoldsObject):
-				// The tags would replace those of the object "dir", as a marker
-				// written there would replace the object.
-				glog.V(2).Infof("PutObjectTaggingHandler setTags %s: %v", r.URL, err)
-				s3err.WriteErrorResponse(w, r, s3err.ErrExistingObjectIsFile)
-			default:
-				glog.Errorf("PutObjectTaggingHandler setTags %s: %v", r.URL, err)
-				s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		// Each entry the update reads is checked again, as the one above was.
+		updated, logTsNs, err := s3a.setTags(s3a.routableWriteOwner(bucket, object), dir, name, tags, func(entry *filer_pb.Entry) error {
+			if err := checkTaggedEntry(entry, object); err != nil {
+				return err
 			}
+			return refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, putAction, entry.Extended, "PutObjectTaggingHandler"))
+		})
+		if err != nil {
+			s3err.WriteErrorResponse(w, r, tagUpdateError("PutObjectTaggingHandler", r, err))
 			return
 		}
 
@@ -260,45 +253,18 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 	// back to the bucket root and rewrite a different object sharing the same basename.
 	updateDirectory := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
 
-	// Remove old tags and add new ones
-	for k := range entry.Extended {
-		if len(k) > len(S3TAG_PREFIX) && k[:len(S3TAG_PREFIX)] == S3TAG_PREFIX {
-			delete(entry.Extended, k)
-		}
-	}
-
-	if entry.Extended == nil {
-		entry.Extended = make(map[string][]byte)
-	}
-	for k, v := range tags {
-		entry.Extended[S3TAG_PREFIX+k] = []byte(v)
-	}
-
 	// Update the entry with tags, on the owner the read resolved it from
-	var logTsNs int64
-	err = s3a.withWriteOwnerFilerClient(s3a.routableWriteOwner(bucket, object), func(client filer_pb.SeaweedFilerClient) error {
-		request := &filer_pb.UpdateEntryRequest{
-			Directory: updateDirectory,
-			Entry:     entry,
-		}
-
-		resp, err := client.UpdateEntry(context.Background(), request)
-		if err != nil {
-			return err
-		}
-		logTsNs = resp.GetLogTsNs()
-		return nil
+	updated, logTsNs, err := s3a.setTags(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, tags, func(entry *filer_pb.Entry) error {
+		return refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, putAction, entry.Extended, "PutObjectTaggingHandler"))
 	})
-
 	if err != nil {
-		glog.Errorf("PutObjectTaggingHandler: failed to update entry: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		s3err.WriteErrorResponse(w, r, tagUpdateError("PutObjectTaggingHandler", r, err))
 		return
 	}
 
 	glog.V(3).Infof("PutObjectTaggingHandler: Successfully updated tags for %s/%s", bucket, object)
-	s3a.publishObjectUpdate(r, s3notification.EventObjectTaggingPut, bucket, object, versionId, entry, logTsNs)
-	setTaggingVersionIdHeader(w, versionId, entry)
+	s3a.publishObjectUpdate(r, s3notification.EventObjectTaggingPut, bucket, object, versionId, updated, logTsNs)
+	setTaggingVersionIdHeader(w, versionId, updated)
 	w.WriteHeader(http.StatusOK)
 	s3err.PostLog(r, http.StatusOK, s3err.ErrNone)
 }
@@ -375,15 +341,14 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 			return
 		}
 
-		updated, logTsNs, err := s3a.rmTags(s3a.routableWriteOwner(bucket, object), dir, name, object)
-		if err != nil {
-			if err == filer_pb.ErrNotFound {
-				glog.Errorf("DeleteObjectTaggingHandler %s: %v", r.URL, err)
-				s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
-			} else {
-				glog.Errorf("DeleteObjectTaggingHandler %s: %v", r.URL, err)
-				s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		updated, logTsNs, err := s3a.rmTags(s3a.routableWriteOwner(bucket, object), dir, name, func(entry *filer_pb.Entry) error {
+			if err := checkTaggedEntry(entry, object); err != nil {
+				return err
 			}
+			return refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, deleteAction, entry.Extended, "DeleteObjectTaggingHandler"))
+		})
+		if err != nil {
+			s3err.WriteErrorResponse(w, r, tagUpdateError("DeleteObjectTaggingHandler", r, err))
 			return
 		}
 
@@ -409,50 +374,45 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 	// back to the bucket root and rewrite a different object sharing the same basename.
 	updateDirectory := s3a.objectMetadataUpdateDirectory(bucket, object, versioningConfigured, versionId, entry)
 
-	// Remove all tags
-	hasDeletion := false
-	for k := range entry.Extended {
-		if len(k) > len(S3TAG_PREFIX) && k[:len(S3TAG_PREFIX)] == S3TAG_PREFIX {
-			delete(entry.Extended, k)
-			hasDeletion = true
-		}
-	}
-
-	if !hasDeletion {
-		// No tags to delete - success
-		setTaggingVersionIdHeader(w, versionId, entry)
-		w.WriteHeader(http.StatusNoContent)
-		s3err.PostLog(r, http.StatusNoContent, s3err.ErrNone)
-		return
-	}
-
-	// Update the entry on the owner the read resolved it from
-	var logTsNs int64
-	err = s3a.withWriteOwnerFilerClient(s3a.routableWriteOwner(bucket, object), func(client filer_pb.SeaweedFilerClient) error {
-		request := &filer_pb.UpdateEntryRequest{
-			Directory: updateDirectory,
-			Entry:     entry,
-		}
-
-		resp, err := client.UpdateEntry(context.Background(), request)
-		if err != nil {
-			return err
-		}
-		logTsNs = resp.GetLogTsNs()
-		return nil
+	// Remove all tags, on the owner the read resolved the entry from
+	updated, logTsNs, err := s3a.rmTags(s3a.routableWriteOwner(bucket, object), updateDirectory, entry.Name, func(entry *filer_pb.Entry) error {
+		return refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, deleteAction, entry.Extended, "DeleteObjectTaggingHandler"))
 	})
-
 	if err != nil {
-		glog.Errorf("DeleteObjectTaggingHandler: failed to update entry: %v", err)
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		s3err.WriteErrorResponse(w, r, tagUpdateError("DeleteObjectTaggingHandler", r, err))
 		return
 	}
 
-	glog.V(3).Infof("DeleteObjectTaggingHandler: Successfully deleted tags for %s/%s", bucket, object)
-	s3a.publishObjectUpdate(r, s3notification.EventObjectTaggingDelete, bucket, object, versionId, entry, logTsNs)
+	if updated != nil {
+		glog.V(3).Infof("DeleteObjectTaggingHandler: Successfully deleted tags for %s/%s", bucket, object)
+		s3a.publishObjectUpdate(r, s3notification.EventObjectTaggingDelete, bucket, object, versionId, updated, logTsNs)
+		entry = updated
+	}
 	setTaggingVersionIdHeader(w, versionId, entry)
 	w.WriteHeader(http.StatusNoContent)
 	s3err.PostLog(r, http.StatusNoContent, s3err.ErrNone)
+}
+
+// tagUpdateError maps a failed tag update to its S3 error.
+func tagUpdateError(handlerName string, r *http.Request, err error) s3err.ErrorCode {
+	var refused s3ErrorCode
+	switch {
+	case errors.As(err, &refused):
+		return s3err.ErrorCode(refused)
+	case errors.Is(err, filer_pb.ErrNotFound):
+		glog.V(2).Infof("%s %s: %v", handlerName, r.URL, err)
+		return s3err.ErrNoSuchKey
+	case errors.Is(err, errDirectoryKeyHoldsObject):
+		// The tags would replace those of the object "dir", as a marker written
+		// there would replace the object.
+		glog.V(2).Infof("%s %s: %v", handlerName, r.URL, err)
+		return s3err.ErrExistingObjectIsFile
+	case errors.Is(err, errObjectWrittenDuringUpdate):
+		glog.V(1).Infof("%s %s: %v", handlerName, r.URL, err)
+		return s3err.ErrConditionalRequestConflict
+	}
+	glog.Errorf("%s %s: %v", handlerName, r.URL, err)
+	return s3err.ErrInternalError
 }
 
 // setTaggingVersionIdHeader reports the version the tagging request acted on,
