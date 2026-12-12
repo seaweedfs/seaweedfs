@@ -3,10 +3,13 @@ package durable
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
@@ -23,14 +26,15 @@ import (
 // store-attempt counters (an aborted one does not).
 type kickStartLayer struct {
 	storage.ChunkLayer
-	calls, done atomic.Int32
-	running     atomic.Bool
-	counts      bool
-	release     chan struct{}
-	err         error
+	calls, done     atomic.Int32
+	running, fenced atomic.Bool
+	counts          bool
+	release         chan struct{}
+	err             error
+	onReturn        func(ctxErr error) // called as an attempt returns
 }
 
-func (l *kickStartLayer) Fenced() bool { return false }
+func (l *kickStartLayer) Fenced() bool { return l.fenced.Load() }
 func (l *kickStartLayer) Stats() storage.ChunkLayerStats {
 	st := storage.ChunkLayerStats{DirtyChunks: 1}
 	if l.counts {
@@ -49,6 +53,9 @@ func (l *kickStartLayer) Cut(ctx context.Context) (storage.ChunkCutResult, error
 		case <-ctx.Done():
 		}
 	}
+	if l.onReturn != nil {
+		l.onReturn(ctx.Err())
+	}
 	l.done.Add(1)
 	return storage.ChunkCutResult{}, l.err
 }
@@ -57,9 +64,13 @@ func (l *kickStartLayer) Cut(ctx context.Context) (storage.ChunkCutResult, error
 // wait (an hour away), with capture off.
 func runStartLoop(t *testing.T, p *DurableProvider, layer storage.ChunkLayer, kick chan struct{}) {
 	t.Helper()
+	runStartLoopFrom(t, p, layer, kick, &maintenanceStart{attempts: cutAttempts(layer.Stats()), deadline: time.Now().Add(time.Hour)})
+}
+
+func runStartLoopFrom(t *testing.T, p *DurableProvider, layer storage.ChunkLayer, kick chan struct{}, start *maintenanceStart) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	start := &maintenanceStart{attempts: cutAttempts(layer.Stats()), deadline: time.Now().Add(time.Hour)}
 	go func() {
 		defer close(done)
 		p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start)
@@ -226,4 +237,130 @@ func TestDirtyStartKickWithCaptureOnStartsNoCut(t *testing.T) {
 	if n := c.next(t, startKickBound); n != 1 {
 		t.Fatalf("pass %d after the capture attempt; want 1", n)
 	}
+}
+
+// The loop ends while its attempt runs (its context cancelled, or the
+// volume fenced): the attempt's context is cancelled, and the loop returns
+// only after the attempt has returned.
+func TestDirtyStartKickAttemptIsJoinedWhenTheLoopEnds(t *testing.T) {
+	for _, how := range []string{"cancel", "fence"} {
+		t.Run(how, func(t *testing.T) {
+			var mu sync.Mutex
+			var order []string
+			note := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
+			p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: func(context.Context, string) error { return nil }}}
+			layer := &kickStartLayer{release: make(chan struct{}), counts: true} // never released: returns on its context
+			var cutErr error
+			layer.onReturn = func(err error) {
+				time.Sleep(50 * time.Millisecond) // a slow return: the loop must wait for it
+				cutErr = err
+				note("attempt returned")
+			}
+			kick := make(chan struct{}, 1)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan struct{})
+			start := &maintenanceStart{attempts: cutAttempts(layer.Stats()), deadline: time.Now().Add(time.Hour)}
+			go func() {
+				defer close(done)
+				p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start)
+				note("loop returned")
+			}()
+			kickNow(kick)
+			eventually(t, startKickBound, "the kick's cut attempt", func() bool { return layer.calls.Load() == 1 })
+			if how == "cancel" {
+				cancel()
+			} else {
+				layer.fenced.Store(true)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the loop did not end")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(order) != 2 || order[0] != "attempt returned" || order[1] != "loop returned" {
+				t.Fatalf("order %q; want the attempt to return before the loop", order)
+			}
+			if !errors.Is(cutErr, context.Canceled) {
+				t.Errorf("attempt context error %v; want canceled", cutErr)
+			}
+		})
+	}
+}
+
+// A route kick when the wait has nothing left to wait for (an attempt is
+// already counted, or the interval has passed) starts no cut, and the pass
+// runs.
+func TestDirtyStartKickAfterTheWaitStartsNoCut(t *testing.T) {
+	for _, over := range []string{"attempt counted", "deadline passed"} {
+		t.Run(over, func(t *testing.T) {
+			c := &countingPass{n: make(chan int, 8)}
+			p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: c.run}}
+			layer := &kickStartLayer{counts: true}
+			start := &maintenanceStart{attempts: cutAttempts(layer.Stats()), deadline: time.Now().Add(time.Hour)}
+			if over == "attempt counted" {
+				layer.done.Add(1) // an attempt counted before the kick
+			} else {
+				start.deadline = time.Now().Add(-time.Second)
+			}
+			kick := make(chan struct{}, 1)
+			runStartLoopFrom(t, p, layer, kick, start)
+			kickNow(kick)
+			if n := c.next(t, startKickBound); n != 1 {
+				t.Fatalf("pass %d; want 1", n)
+			}
+			if n := layer.calls.Load(); n != 0 {
+				t.Errorf("%d cut attempts; want 0", n)
+			}
+		})
+	}
+}
+
+// A turn that began with the timer, a kick taken inside the wait, then a
+// pass refused as busy: the kick is kept, so the next pass comes after the
+// short retry, not after the interval.
+func TestDirtyStartKickInsideTheWaitKeepsTheBusyRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var passes atomic.Int32
+		p := &DurableProvider{cfg: ProviderConfig{ChunkMaintenanceInterval: time.Hour, ChunkMaintenance: func(context.Context, string) error {
+			if passes.Add(1) == 1 {
+				return layout.ErrBusy
+			}
+			return nil
+		}}}
+		layer := &kickStartLayer{err: errors.New("storage: cut aborted: cow_capacity")} // an abort: no counter moves
+		kick := make(chan struct{}, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		start := &maintenanceStart{attempts: cutAttempts(layer.Stats()), deadline: time.Now().Add(3 * time.Hour)}
+		go func() {
+			defer close(done)
+			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, start)
+		}()
+		defer func() { cancel(); <-done }()
+		time.Sleep(time.Hour + time.Second) // the timer's turn: now in the wait
+		synctest.Wait()
+		if n := passes.Load(); n != 0 {
+			t.Fatalf("%d passes before the first attempt", n)
+		}
+		if n := layer.calls.Load(); n != 0 {
+			t.Fatalf("%d cut attempts on the timer's turn; want 0", n)
+		}
+		kickNow(kick) // taken inside the wait
+		time.Sleep(chunkSchedulePoll)
+		synctest.Wait()
+		if n := layer.calls.Load(); n != 1 {
+			t.Fatalf("%d cut attempts after the kick in the wait; want 1", n)
+		}
+		if n := passes.Load(); n != 1 {
+			t.Fatalf("%d passes after the attempt; want 1 (refused as busy)", n)
+		}
+		time.Sleep(maintenanceKickRetry + time.Second)
+		synctest.Wait()
+		if n := passes.Load(); n != 2 {
+			t.Fatalf("%d passes %s after the busy pass; want the kick's retry, not the interval", n, maintenanceKickRetry+time.Second)
+		}
+	})
 }
