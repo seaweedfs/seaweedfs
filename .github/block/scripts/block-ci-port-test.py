@@ -30,9 +30,12 @@ class PortTests(unittest.TestCase):
         for name in ("test", "spec-trace", "post-merge-review", "known-bugs"):
             text = (ROOT / (".github/workflows/block-" + name + ".yml")).read_text()
             self.assertIn("working-directory: seaweed-block", text)
-            if name == "post-merge-review":
+            if name in ("spec-trace", "post-merge-review"):
                 self.assertIn("runs-on: ubuntu-latest", text)
                 self.assertNotIn("BLOCK_RUNNER_LABEL", text)
+                self.assertIn("\n  pull_request:\n", text)
+                self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", text)
+                self.assertIn("persist-credentials: false", text)
             else:
                 self.assertIn("vars.BLOCK_RUNNER_LABEL", text)
                 self.assertIn("|| 'ubuntu-latest'", text)
@@ -317,7 +320,7 @@ class PortTests(unittest.TestCase):
 
     def test_fork_runner_guard_is_required_not_only_the_fallback(self):
         expected = "${{ (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && vars.BLOCK_RUNNER_LABEL || 'ubuntu-latest' }}"
-        for name in ("test", "spec-trace", "known-bugs"):
+        for name in ("test", "known-bugs"):
             text = (ROOT / (".github/workflows/block-" + name + ".yml")).read_text()
             lines = [line.strip() for line in text.splitlines() if line.strip().startswith("runs-on:")]
             self.assertEqual(lines, ["runs-on: " + expected])
