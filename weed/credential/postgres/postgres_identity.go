@@ -121,6 +121,15 @@ func (store *PostgresStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3Ap
 	if err != nil {
 		return nil, err
 	}
+	identities := make(map[string]*iam_pb.Identity, len(config.Identities))
+	for _, identity := range config.Identities {
+		identities[identity.Name] = identity
+	}
+	for _, sa := range config.ServiceAccounts {
+		if parent := identities[sa.ParentUser]; parent != nil {
+			parent.ServiceAccountIds = append(parent.ServiceAccountIds, sa.Id)
+		}
+	}
 
 	glog.V(0).Infof("credential postgres: LoadConfiguration loaded %d identities, %d groups, %d service accounts", len(config.Identities), len(config.Groups), len(config.ServiceAccounts))
 	return config, nil
