@@ -125,6 +125,12 @@ func (c *rf3Cluster) restart(p *rf3Host) {
 // primary that made its writes durable locally and died before shipping
 // them. It returns the store's end.
 func (c *rf3Cluster) writeUnshipped(p *rf3Host, fill byte, n int) uint64 {
+	return c.writeUnshippedTo(p, fill, n, 0)
+}
+
+// writeUnshippedTo is writeUnshipped writing at least n blocks and, past
+// them, as many as it takes to end at end (0: no end).
+func (c *rf3Cluster) writeUnshippedTo(p *rf3Host, fill byte, n int, end uint64) uint64 {
 	c.t.Helper()
 	ws, err := storage.OpenWALStore(filepath.Join(p.root, "v1.bin"))
 	if err != nil {
@@ -133,7 +139,10 @@ func (c *rf3Cluster) writeUnshipped(p *rf3Host, fill byte, n int) uint64 {
 	if _, err := ws.Recover(); err != nil {
 		c.t.Fatalf("recover %s's store: %v", p.rid, err)
 	}
-	for i := 0; i < n; i++ {
+	for i := 0; ; i++ {
+		if _, _, h := ws.Boundaries(); i >= n && h >= end {
+			break
+		}
 		if _, err := ws.Write(0, bytes.Repeat([]byte{fill}, 4096)); err != nil {
 			c.t.Fatalf("write %s's unshipped entry: %v", p.rid, err)
 		}
@@ -253,10 +262,11 @@ func (c *rf3Cluster) logDecision(primary *rf3Host, epoch uint64) {
 //  2. r1 is killed. The gate fences the two survivors at 2 and promotes
 //     one (A); block B is written at LBA 0 and acknowledged on A with the
 //     other survivor (B).
-//  3. While r1 is down, `unshipped` blocks are written at LBA 0 into r1's
-//     own store and synced: the state of a primary that made its writes
-//     durable locally and died before shipping them (an epoch-1 entry at
-//     A's LSN, and beyond it with two).
+//  3. While r1 is down, blocks are written at LBA 0 into r1's own store
+//     and synced: the state of a primary that made its writes durable
+//     locally and died before shipping them. Its end is set from B's
+//     durable end as the gate reads it: equal with one (a tie), one past
+//     it with two (a longer stale tail).
 //  4. r1 restarts and returns as a replica of A, holding those epoch-1
 //     entries.
 //  5. A is killed. The epoch-3 fenced round needs both other replicas.
@@ -297,9 +307,11 @@ func secondFailoverUnshipped(t *testing.T, unshipped int) {
 	}
 	ca.close()
 
-	// 3. r1's unshipped epoch-1 entries.
-	head := c.writeUnshipped(p, 0xee, unshipped)
-	t.Logf("r1's store now ends at LSN %d (%d unshipped epoch-1 entries)", head, unshipped)
+	// 3. r1's unshipped epoch-1 entries, ending at B's end (one) or one past
+	// it (two).
+	be0, _ := c.evidenceBehind(a, b, b)
+	head := c.writeUnshippedTo(p, 0xee, 1, be0.lsn+uint64(unshipped)-1)
+	t.Logf("r1's store now ends at LSN %d (unshipped epoch-1 entries; %s's end %d)", head, b.rid, be0.lsn)
 
 	// 4. r1 returns as a replica of A. The scenario needs r1 holding an
 	// epoch-1 entry at or above B's end; otherwise this run proves nothing
