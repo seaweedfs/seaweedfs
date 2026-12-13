@@ -142,7 +142,11 @@ func VolumeStatusReportIssues(r VolumeStatusReport) []string {
 	}
 	for _, p := range r.Replication.Peers {
 		if !p.Healthy {
-			issues = append(issues, fmt.Sprintf("peer %s healthy=false state=%s", p.ReplicaID, p.State))
+			issue := fmt.Sprintf("peer %s healthy=false state=%s", p.ReplicaID, p.State)
+			if p.RebuildRefused != "" {
+				issue += " rebuild_refused=" + p.RebuildRefused
+			}
+			issues = append(issues, issue)
 		}
 		if p.Closed {
 			issues = append(issues, fmt.Sprintf("peer %s closed=true", p.ReplicaID))

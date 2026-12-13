@@ -247,8 +247,9 @@ func legacyRejoinIsRefused(t *testing.T, primary *daemon, primaryRID, primarySta
 		t.Fatalf("%s did not refuse the rebuild %s needs with the documented line; got %q, want a match of %s", primaryRID, rid, line, want)
 	}
 	t.Logf("refusal line: %s", line)
-	poll(t, 30*time.Second, fmt.Sprintf("%s never listed %s degraded after refusing its rebuild", primaryRID, rid), func() bool {
-		return peerStateAt(primaryStatus, rid) == "degraded"
+	poll(t, 30*time.Second, fmt.Sprintf("%s never listed %s degraded with RebuildRefused=legacy_rebuild_refused after refusing its rebuild", primaryRID, rid), func() bool {
+		state, refused := peerStatusAt(primaryStatus, rid)
+		return state == "degraded" && refused == "legacy_rebuild_refused"
 	})
 }
 
@@ -287,29 +288,31 @@ func statusPrimaryEpoch(statusAddr string) (uint64, bool) {
 	return st.Epoch, true
 }
 
-// peerStateAt returns the state the primary at statusAddr lists for rid
-// ("" when it is not listed or the primary does not answer).
-func peerStateAt(statusAddr, rid string) string {
+// peerStatusAt returns the state and the rebuild refusal the primary at
+// statusAddr lists for rid (both "" when it is not listed or the primary
+// does not answer).
+func peerStatusAt(statusAddr, rid string) (state, rebuildRefused string) {
 	resp, err := (&http.Client{Timeout: 2 * time.Second}).Get("http://" + statusAddr + "/status/peers?volume=v1")
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	defer resp.Body.Close()
 	var st struct {
 		Peers []struct {
-			ReplicaID string
-			State     string
+			ReplicaID      string
+			State          string
+			RebuildRefused string
 		}
 	}
 	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&st) != nil {
-		return ""
+		return "", ""
 	}
 	for _, p := range st.Peers {
 		if p.ReplicaID == rid {
-			return p.State
+			return p.State, p.RebuildRefused
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // statusIsPrimaryAt reports whether the host at statusAddr serves as a

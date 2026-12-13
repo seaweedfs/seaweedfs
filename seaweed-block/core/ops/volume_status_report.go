@@ -99,6 +99,7 @@ type PeerReport struct {
 	ProbeInFlight   bool   `json:"probe_in_flight"`
 	Closed          bool   `json:"closed"`
 	LastError       string `json:"last_error"`
+	RebuildRefused  string `json:"rebuild_refused"`
 }
 
 type DurableReport struct {
@@ -267,6 +268,7 @@ func replicationSnapshot(local *hostvolume.StatusProjection, peers []replication
 			ProbeInFlight:   p.ProbeInFlight,
 			Closed:          p.Closed,
 			LastError:       Unavailable,
+			RebuildRefused:  p.RebuildRefused,
 		})
 	}
 	return s
