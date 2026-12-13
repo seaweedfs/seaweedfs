@@ -27,7 +27,8 @@ var epochTableWriters = []string{
 	"core/transport/replica.go: func BeginEpochRecovery .Invalidate",          // dual-lane session start: before its first data frame
 	"core/transport/replica.go: func CompleteEpochRecovery .CompleteRecovery", // dual-lane final barrier, only under its token
 	"core/transport/replica.go: func handleConn .Invalidate", // rebuild: before the first base byte
-	"core/transport/replica.go: func handleConn .InvalidateIf", // catch-up: at the recovery lane start, if the durable end matches its start
+	"core/transport/replica.go: func handleConn .BeginCatchUp", // catch-up: at the recovery lane start, if the durable end matches its start; invalidates unless at the table's last epoch
+	"core/transport/replica.go: func handleConn .InvalidateIf", // catch-up within the last epoch: its final barrier names another row for the epoch
 	"core/transport/replica.go: func handleConn .Note",       // live-lane entry, before the apply
 	"core/transport/replica.go: func handleConn .CompleteRecovery", // rebuild done, only by the mark's owner
 	"core/transport/replica.go: func handleConn .CompleteRecovery", // catch-up's final barrier, only by the mark's owner
@@ -149,7 +150,7 @@ func typedWritesIn(f *ast.File, rel string, info *types.Info) []string {
 	return out
 }
 
-var epochWriter = map[string]bool{"Note": true, "Replace": true, "TrimAbove": true, "Invalidate": true, "InvalidateIf": true, "CompleteRecovery": true}
+var epochWriter = map[string]bool{"Note": true, "Replace": true, "TrimAbove": true, "Invalidate": true, "InvalidateIf": true, "BeginCatchUp": true, "CompleteRecovery": true}
 
 func TestEpochTableHasExactlyItsListedWriters(t *testing.T) {
 	got := epochWrites(t, filepath.Join("..", ".."))

@@ -89,6 +89,12 @@ type EpochTable struct {
 	invalid  bool
 	owner    uint64
 	tookOver bool
+	// held is the token of a catch-up within the table's last epoch (memory
+	// only; 0 = none): the table stays valid, but only that catch-up's
+	// applies land until it ends (EndCatchUp) or an invalidation or Replace
+	// takes the store. Lost on a restart, when no catch-up connection
+	// survives.
+	held uint64
 }
 
 // LoadEpochTable reads the table at path; a missing record is an empty table.
@@ -164,6 +170,9 @@ func (t *EpochTable) Note(epoch, firstLSN uint64) error {
 	if t.invalid {
 		return errors.New("epoch table: invalid until the recovery in progress replaces it")
 	}
+	if t.held != 0 {
+		return errors.New("epoch table: a catch-up owns the store")
+	}
 	if n := len(t.rows); n > 0 {
 		last := t.rows[n-1]
 		switch {
@@ -208,12 +217,9 @@ func (t *EpochTable) InvalidateIf(check func() error) (token uint64, err error) 
 			return 0, err
 		}
 	}
-	var b [8]byte
-	for token == 0 {
-		if _, err := rand.Read(b[:]); err != nil {
-			return 0, fmt.Errorf("epoch table: recovery token: %w", err)
-		}
-		token = binary.BigEndian.Uint64(b[:])
+	token, err = newRecoveryToken()
+	if err != nil {
+		return 0, err
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -221,8 +227,79 @@ func (t *EpochTable) InvalidateIf(check func() error) (token uint64, err error) 
 	if err := t.persistLocked(nil, true, token, tookOver); err != nil {
 		return 0, err
 	}
-	t.rows, t.invalid, t.owner, t.tookOver = nil, true, token, tookOver
+	t.rows, t.invalid, t.owner, t.tookOver, t.held = nil, true, token, tookOver, 0
 	return token, nil
+}
+
+// errCatchUpKept ends InvalidateIf's check when a catch-up keeps the table.
+var errCatchUpKept = errors.New("epoch table: catch-up within the last epoch keeps the table")
+
+// BeginCatchUp is a catch-up's start at the session's epoch, with the
+// sender's rows from its lane start (nil = none sent): check runs under the
+// exclusive apply fence as in InvalidateIf. A valid table is kept (kept)
+// only if its last row is of epoch and is the sender's last row: then the
+// sender holds no later row, so every entry it ships above the replica's
+// end is of that epoch, which the last row already names. The catch-up then
+// holds the store under token (only its applies land, no live entry and no
+// row) until EndCatchUp. Otherwise (another epoch, a sender row the table
+// lacks, no rows sent, or already invalid) the table is invalidated as by
+// InvalidateIf and token owns the mark.
+func (t *EpochTable) BeginCatchUp(epoch uint64, sender []EpochRow, check func() error) (token uint64, kept bool, err error) {
+	if t == nil {
+		return 0, false, nil
+	}
+	var held uint64
+	token, err = t.InvalidateIf(func() error {
+		if check != nil {
+			if err := check(); err != nil {
+				return err
+			}
+		}
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.invalid || len(t.rows) == 0 || len(sender) == 0 {
+			return nil // nothing to keep, or nothing proven: invalidate
+		}
+		if last := t.rows[len(t.rows)-1]; last.Epoch != epoch || sender[len(sender)-1] != last {
+			return nil // crossing: invalidate
+		}
+		tok, err := newRecoveryToken()
+		if err != nil {
+			return err
+		}
+		t.held, held = tok, tok
+		return errCatchUpKept
+	})
+	if errors.Is(err, errCatchUpKept) {
+		return held, true, nil
+	}
+	return token, false, err
+}
+
+// EndCatchUp releases the store a catch-up within the table's last epoch
+// holds under token (BeginCatchUp); a later holder's or none is unchanged.
+func (t *EpochTable) EndCatchUp(token uint64) {
+	if t == nil || token == 0 {
+		return
+	}
+	t.mu.Lock()
+	if t.held == token {
+		t.held = 0
+	}
+	t.mu.Unlock()
+}
+
+// newRecoveryToken is a fresh nonzero random token.
+func newRecoveryToken() (uint64, error) {
+	var b [8]byte
+	for {
+		if _, err := rand.Read(b[:]); err != nil {
+			return 0, fmt.Errorf("epoch table: recovery token: %w", err)
+		}
+		if token := binary.BigEndian.Uint64(b[:]); token != 0 {
+			return token, nil
+		}
+	}
 }
 
 // CompleteRecovery makes rows the table and the table valid, at the end of
@@ -273,12 +350,12 @@ func (t *EpochTable) Replace(rows []EpochRow) error {
 	if err := t.persistLocked(next, false, 0, false); err != nil {
 		return err
 	}
-	t.rows, t.invalid, t.owner, t.tookOver = next, false, 0, false
+	t.rows, t.invalid, t.owner, t.tookOver, t.held = next, false, 0, false, 0
 	return nil
 }
 
 // ApplyUnder runs fn, one apply of a recovery's data, only while token owns
-// the table's invalid mark, holding the apply fence shared across fn: an
+// the table's invalid mark or holds the valid table (BeginCatchUp), holding the apply fence shared across fn: an
 // ownership change waits for it, and once the owner changed it is refused
 // (ErrNotRecoveryOwner; fn does not run). With no table it just runs fn.
 func (t *EpochTable) ApplyUnder(token uint64, fn func() error) error {
@@ -288,7 +365,7 @@ func (t *EpochTable) ApplyUnder(token uint64, fn func() error) error {
 	t.applyMu.RLock()
 	defer t.applyMu.RUnlock()
 	t.mu.Lock()
-	owned := token != 0 && t.invalid && t.owner == token
+	owned := token != 0 && (t.invalid && t.owner == token || !t.invalid && t.held == token)
 	t.mu.Unlock()
 	if !owned {
 		return fmt.Errorf("%w (recovery apply under token %d)", ErrNotRecoveryOwner, token)
@@ -297,8 +374,9 @@ func (t *EpochTable) ApplyUnder(token uint64, fn func() error) error {
 }
 
 // ApplyLiveUnder runs fn, one live entry's apply, holding the apply fence
-// shared and only while the table is valid: a recovery's Invalidate waits for
-// it, and while a recovery owns the store no live entry lands
+// shared and only while the table is valid and no catch-up holds it: a
+// recovery's Invalidate waits for it, and while a recovery owns the store no
+// live entry lands
 // (ErrNotRecoveryOwner; fn does not run). With no table it just runs fn.
 func (t *EpochTable) ApplyLiveUnder(fn func() error) error {
 	if t == nil {
@@ -307,9 +385,9 @@ func (t *EpochTable) ApplyLiveUnder(fn func() error) error {
 	t.applyMu.RLock()
 	defer t.applyMu.RUnlock()
 	t.mu.Lock()
-	invalid := t.invalid
+	owned := t.invalid || t.held != 0
 	t.mu.Unlock()
-	if invalid {
+	if owned {
 		return fmt.Errorf("%w (a live entry while a recovery owns the store)", ErrNotRecoveryOwner)
 	}
 	return fn()
@@ -321,6 +399,13 @@ func EncodeRecoveryLaneStart(l RecoveryLineage, from uint64) []byte {
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], from)
 	return append(EncodeLineage(l), b[:]...)
+}
+
+// EncodeRecoveryLaneStartWithRows is the lane start followed by the
+// sender's epoch rows. A replica reading only the first 40 bytes ignores
+// them; a lane start without them proves nothing about the shipped range.
+func EncodeRecoveryLaneStartWithRows(l RecoveryLineage, from uint64, rows []EpochRow) []byte {
+	return append(EncodeRecoveryLaneStart(l, from), EncodeEpochRows(rows)...)
 }
 
 // TrimAbove drops the rows whose first LSN is above next, the store's next
@@ -392,6 +477,17 @@ func (t *EpochTable) Invalid() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.invalid
+}
+
+// Holds is whether token is the hold of a catch-up within the valid table's
+// last epoch (BeginCatchUp).
+func (t *EpochTable) Holds(token uint64) bool {
+	if t == nil || token == 0 {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.invalid && t.held == token
 }
 
 // LastEpoch is the epoch of the last row; 0 = no rows.
@@ -475,6 +571,32 @@ func RowsThrough(rows []EpochRow, end uint64) []EpochRow {
 		}
 	}
 	return out
+}
+
+// catchUpCrossReason names why a catch-up start at epoch over a table with
+// rows table did not keep it, given the sender's rows: "no sender rows",
+// "session epoch crosses" or "sender holds another row".
+func catchUpCrossReason(epoch uint64, table, sender []EpochRow) string {
+	switch {
+	case len(sender) == 0:
+		return "no sender rows"
+	case table[len(table)-1].Epoch != epoch:
+		return "session epoch crosses"
+	default:
+		return "sender holds another row"
+	}
+}
+
+// lastRowAt is the last of rows whose first LSN is at or below end; the zero
+// row = none.
+func lastRowAt(rows []EpochRow, end uint64) EpochRow {
+	var last EpochRow
+	for _, r := range rows {
+		if r.FirstLSN <= end {
+			last = r
+		}
+	}
+	return last
 }
 
 // Rows is a copy of the table.

@@ -363,8 +363,17 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 	var install storage.InstallHandle
 	var installBase uint64
 	// recoveryToken is this connection's hold on the epoch table's invalid
-	// mark (0 = none): its recovery completes only under it.
+	// mark (0 = none): its recovery completes only under it. catchUpKept:
+	// the token instead holds a valid table for a catch-up within its last
+	// epoch; the hold ends with the catch-up's final barrier or this
+	// connection.
 	var recoveryToken uint64
+	var catchUpKept bool
+	defer func() {
+		if catchUpKept {
+			r.epochs.EndCatchUp(recoveryToken)
+		}
+	}()
 	beginInstall := func(hint uint64) error {
 		if install != nil {
 			if hint != installBase {
@@ -436,7 +445,9 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 				}
 				// The lane ships history whose epochs arrive only at its
 				// final barrier: invalid from before its first entry until
-				// that replace.
+				// that replace, unless the session's epoch is the table's
+				// last row's and the sender's last row is that row (then the
+				// table already names every entry to come and stays valid).
 				// The catch-up states the LSN it starts after (8 bytes after
 				// the lineage): under the exclusive fence the replica takes
 				// the mark only if its durable end is exactly that LSN, so
@@ -456,12 +467,33 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 					}
 					return nil
 				}
-				tok, err := r.epochs.InvalidateIf(check)
+				if catchUpKept {
+					r.epochs.EndCatchUp(recoveryToken)
+				}
+				// Rows after the 40 bytes: the sender's table, the proof
+				// that the shipped range stays in the table's last epoch.
+				var sender []EpochRow
+				if len(payload) > 40 {
+					if sender, err = DecodeEpochRows(payload[40:]); err != nil {
+						log.Printf("replica: recovery lane start epoch rows: %v", err)
+						return true
+					}
+				}
+				var before []EpochRow
+				wasValid := false
+				if r.epochs != nil {
+					before, wasValid = r.epochs.Rows(), !r.epochs.Invalid()
+				}
+				tok, kept, err := r.epochs.BeginCatchUp(lineage.Epoch, sender, check)
 				if err != nil {
 					log.Printf("replica: recovery lane epoch table: %v", err)
 					return true
 				}
-				recoveryToken = tok
+				if wasValid && !kept && len(before) > 0 {
+					log.Printf("replica: catch-up start invalidates the epoch table (%s): session epoch %d, table last row %v, sender last row %v, after lsn %d",
+						catchUpCrossReason(lineage.Epoch, before, sender), lineage.Epoch, before[len(before)-1], lastRowAt(sender, ^uint64(0)), from)
+				}
+				recoveryToken, catchUpKept = tok, kept
 				lane = mutationLaneRecovery
 				r.markPrefixEligibility(lineage, false)
 
@@ -687,11 +719,12 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 					return true
 				}
 				frontier, syncErr := r.store.Sync()
-				// A catch-up that took the table's invalid mark completes only
-				// with the primary's rows: a barrier without them would be
-				// acked over a table that stays invalid (fail closed).
+				// A catch-up completes only with the primary's rows: a barrier
+				// without them would be acked over a table that stays invalid,
+				// or, within the last epoch, unchecked against the primary's
+				// (fail closed).
 				if len(payload) <= 32 && lane == mutationLaneRecovery && recoveryToken != 0 {
-					log.Printf("replica: catch-up barrier without epoch rows over an invalid table: refused")
+					log.Printf("replica: catch-up barrier without epoch rows: refused")
 					return true
 				}
 				// A catch-up's final barrier carries the primary's rows:
@@ -707,7 +740,39 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 						log.Printf("replica: catch-up barrier epoch rows: %v", err)
 						return true
 					}
-					if r.epochs != nil {
+					if r.epochs != nil && lane == mutationLaneRecovery && catchUpKept {
+						// A catch-up within the table's last epoch kept the
+						// table: it is acked only while it still holds the
+						// table and the table names the primary's row at
+						// frontier; then the hold ends. Another row means the
+						// two lineages disagree for the epoch: the table is
+						// invalidated there (diverged), never left valid.
+						theirs := lastRowAt(RowsThrough(rows, frontier), frontier)
+						mismatch := false
+						if err := r.epochs.ApplyUnder(recoveryToken, func() error {
+							if mine := r.epochs.LastDataRowAt(frontier); mine != theirs {
+								mismatch = true
+								return fmt.Errorf("table row %v at %d, the primary's %v", mine, frontier, theirs)
+							}
+							return nil
+						}); err != nil {
+							if mismatch {
+								hold := recoveryToken
+								if _, ierr := r.epochs.InvalidateIf(func() error {
+									if !r.epochs.Holds(hold) {
+										return fmt.Errorf("the catch-up's hold ended before the invalidation")
+									}
+									return nil
+								}); ierr != nil {
+									log.Printf("replica: catch-up barrier within epoch: invalidate: %v", ierr)
+								}
+							}
+							log.Printf("replica: catch-up barrier within epoch: %v: refused", err)
+							return true
+						}
+						r.epochs.EndCatchUp(recoveryToken)
+						catchUpKept = false
+					} else if r.epochs != nil {
 						// A catch-up completes only over a table that was valid
 						// when it took the mark (otherwise a rebuild is needed).
 						if err := r.epochs.CompleteRecovery(RowsThrough(rows, frontier), recoveryToken, false); err != nil {
