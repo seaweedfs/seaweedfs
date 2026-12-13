@@ -27,6 +27,27 @@ func TestLogCollectArgumentHelper(t *testing.T) {
 		time.Sleep(time.Minute)
 	}
 }
+
+// waitForProcessArg waits until pid's command line holds arg: right after
+// a start, or while a wrapper has not yet exec'd, it can read empty or name
+// another program.
+func waitForProcessArg(t *testing.T, pid int, arg string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		for _, a := range strings.Split(string(raw), "\x00") {
+			if a == arg {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d command line never held %s: %q", pid, arg, raw)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestLogCollectFindsCredentialsInProcessArgsBeforeWritingLogs(t *testing.T) {
 	const secret = "process-planted-7a71d6e691"
 	exe, err := os.Executable()
@@ -43,6 +64,7 @@ func TestLogCollectFindsCredentialsInProcessArgsBeforeWritingLogs(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+	waitForProcessArg(t, child.Process.Pid, "--api-token")
 	addr, closeMaster := startInspectionMaster(t)
 	defer closeMaster()
 	dir := t.TempDir()
