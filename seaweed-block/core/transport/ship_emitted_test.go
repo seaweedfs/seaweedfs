@@ -72,3 +72,42 @@ func TestExecutor_FeedLiveWrite_EmittedOnlyWhenWritten(t *testing.T) {
 		t.Fatalf("lsn 6 after cursor 5: disposition=%v frames=%d, want emitted and one frame", disposition, frames.Load())
 	}
 }
+
+// An entry replaced after the shipper wrote the write (here from the
+// post-emit hook, the last step of the write) does not turn the written
+// write into a not-emitted one: the answer reads the instance that took it.
+func TestExecutor_FeedLiveWrite_EmittedReadsTheInstanceThatTookIt(t *testing.T) {
+	primary := storage.NewBlockStore(8, 4096)
+	exec := NewBlockExecutor(primary, "127.0.0.1:1")
+	lineage := shipTestLineage()
+	session, err := exec.registerSession(lineage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	session.conn = client
+	go func() {
+		for {
+			if _, _, err := ReadMsg(server); err != nil {
+				return
+			}
+		}
+	}()
+	_ = exec.WalShipperFor("r1")
+	exec.SetWalShipperPostEmitHook("r1", func(uint64) {
+		exec.walShipperMu.Lock()
+		exec.walShippers["r1"] = &walShipperEntry{}
+		exec.walShipperMu.Unlock()
+	})
+	disposition, err := exec.FeedLiveWrite("r1", lineage, true, 1, 1, make([]byte, 4096))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disposition != LiveWriteEmitted {
+		t.Fatalf("a written write whose entry was replaced after the write: disposition=%v, want LiveWriteEmitted", disposition)
+	}
+}
