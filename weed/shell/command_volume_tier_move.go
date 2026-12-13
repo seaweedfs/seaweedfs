@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"slices"
 	"sync"
 	"time"
 
@@ -668,22 +667,86 @@ func leavesRoomForRest(rp *super_block.ReplicaPlacement, replicas []*VolumeRepli
 	if !satisfyReplicaPlacement(rp, replicas, loc) {
 		return false
 	}
-	if rest == 0 {
-		return true
-	}
 	placed := append(replicas[:len(replicas):len(replicas)], &VolumeReplica{location: &loc})
-	// nodes on one rack are interchangeable here, so try each rack once
-	tried := make(map[string]bool)
-	for i, next := range spare {
-		if tried[next.Rack()] || slices.ContainsFunc(placed, func(r *VolumeReplica) bool { return r.location.dataNode.Id == next.dataNode.Id }) {
+	return rest == 0 || roomForReplicas(rp, placed, spare) >= rest
+}
+
+// roomForReplicas counts the copies satisfyReplicaPlacement admits one at a time
+// on spare nodes not already holding one. Only a top data center takes a second
+// copy, and it then stays the only top, so at most one data center grows past
+// one new copy; within it, the same holds for one rack. The count is the best
+// such data center and rack plus one copy per other rack and data center the
+// placement still has room for.
+func roomForReplicas(rp *super_block.ReplicaPlacement, placed []*VolumeReplica, spare []location) int {
+	held := make(map[string]bool)
+	dcCopies := make(map[string]int)
+	rackCopies := make(map[string]map[string]int)
+	for _, r := range placed {
+		held[r.location.dataNode.Id] = true
+		dcCopies[r.location.dc]++
+		if rackCopies[r.location.dc] == nil {
+			rackCopies[r.location.dc] = make(map[string]int)
+		}
+		rackCopies[r.location.dc][r.location.rack]++
+	}
+	free := make(map[string]map[string]int)
+	for _, l := range spare {
+		if held[l.dataNode.Id] {
 			continue
 		}
-		tried[next.Rack()] = true
-		if leavesRoomForRest(rp, placed, next, spare[i+1:], rest-1) {
-			return true
+		held[l.dataNode.Id] = true
+		if free[l.dc] == nil {
+			free[l.dc] = make(map[string]int)
+		}
+		free[l.dc][l.rack]++
+	}
+	var newDCs []string
+	for dc := range free {
+		if dcCopies[dc] == 0 {
+			newDCs = append(newDCs, dc)
 		}
 	}
-	return false
+	return roomAround(rp.DiffDataCenterCount, dcCopies, newDCs, func(dc string) int {
+		return roomInDataCenter(rp, rackCopies[dc], free[dc])
+	})
+}
+
+// roomInDataCenter is roomForReplicas within one data center that may take
+// copies: racks holds its copies per rack, free its spare nodes per rack.
+func roomInDataCenter(rp *super_block.ReplicaPlacement, racks, free map[string]int) int {
+	var newRacks []string
+	for rack := range free {
+		if racks[rack] == 0 {
+			newRacks = append(newRacks, rack)
+		}
+	}
+	return roomAround(rp.DiffRackCount, racks, newRacks, func(rack string) int {
+		return max(0, min(rp.SameRackCount+1-racks[rack], free[rack]))
+	})
+}
+
+// roomAround is one level of roomForReplicas: copies holds the copies per
+// group, fresh the groups without one that have a spare node, and grow how many
+// copies a group takes once it is the one that grows. diff+1 groups may hold
+// copies; a group with fewer copies than the top never takes another.
+func roomAround(diff int, copies map[string]int, fresh []string, grow func(string) int) int {
+	top := 0
+	for _, c := range copies {
+		top = max(top, c)
+	}
+	slots := max(0, diff+1-len(copies))
+	best := min(slots, len(fresh))
+	for g, c := range copies {
+		if c == top {
+			best = max(best, grow(g)+min(slots, len(fresh)))
+		}
+	}
+	if top <= 1 && slots > 0 {
+		for _, g := range fresh {
+			best = max(best, grow(g)+min(slots-1, len(fresh)-1))
+		}
+	}
+	return best
 }
 
 // replicasOnTargetTier returns the replicas on the target disk type, and in the

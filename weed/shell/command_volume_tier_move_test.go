@@ -3,6 +3,7 @@ package shell
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -413,4 +414,76 @@ func TestTierMoveExtraReplicaRoomCountsEveryNodeOfARack(t *testing.T) {
 	d2 := newLocation("dc1", "r1", coldNode("d2", 10))
 	// with d placed, x and d2 complete it; d itself must not use up rack r1's turn
 	assert.True(t, leavesRoomForRest(rp, []*VolumeReplica{{location: &moved}}, d, []location{x, d, d2}, 2))
+}
+
+// roomBySearch tries every order of picks, one node per rack per step: the
+// exhaustive answer roomForReplicas must match.
+func roomBySearch(rp *super_block.ReplicaPlacement, replicas []*VolumeReplica, loc location, spare []location, rest int) bool {
+	if !satisfyReplicaPlacement(rp, replicas, loc) {
+		return false
+	}
+	if rest == 0 {
+		return true
+	}
+	placed := append(replicas[:len(replicas):len(replicas)], &VolumeReplica{location: &loc})
+	tried := make(map[string]bool)
+	for i, next := range spare {
+		held := false
+		for _, r := range placed {
+			held = held || r.location.dataNode.Id == next.dataNode.Id
+		}
+		if tried[next.Rack()] || held {
+			continue
+		}
+		tried[next.Rack()] = true
+		if roomBySearch(rp, placed, next, spare[i+1:], rest-1) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestTierMoveExtraReplicaRoomMatchesTheSearch(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	for round := 0; round < 3000; round++ {
+		rp, err := super_block.NewReplicaPlacementFromString(fmt.Sprintf("%d%d%d", r.Intn(3), r.Intn(3), r.Intn(3)))
+		require.NoError(t, err)
+		var nodes []location
+		for dc := 0; dc <= r.Intn(3); dc++ {
+			for rack := 0; rack <= r.Intn(3); rack++ {
+				for n := r.Intn(4); n > 0; n-- {
+					nodes = append(nodes, newLocation(fmt.Sprintf("dc%d", dc), fmt.Sprintf("r%d", rack), coldNode(fmt.Sprintf("n%d", len(nodes)), 10)))
+				}
+			}
+		}
+		if len(nodes) < 2 {
+			continue
+		}
+		r.Shuffle(len(nodes), func(i, j int) { nodes[i], nodes[j] = nodes[j], nodes[i] })
+		cut := 1 + r.Intn(min(4, len(nodes)-1))
+		var replicas []*VolumeReplica
+		for i := range nodes[:cut] {
+			replicas = append(replicas, &VolumeReplica{location: &nodes[i]})
+		}
+		spare := nodes[cut:]
+		rest := r.Intn(5)
+		for _, loc := range spare {
+			want := roomBySearch(rp, replicas, loc, spare, rest)
+			require.Equal(t, want, leavesRoomForRest(rp, replicas, loc, spare, rest),
+				"round %d: %s, %d replicas, pick %s %s, %d spare, rest %d", round, rp, len(replicas), loc.Rack(), loc.dataNode.Id, len(spare), rest)
+		}
+	}
+}
+
+func TestTierMoveExtraReplicaRoomWithManyRacksAnswersAtOnce(t *testing.T) {
+	rp, err := super_block.NewReplicaPlacementFromString("099")
+	require.NoError(t, err)
+	moved := newLocation("dc1", "r0", coldNode("a", 10))
+	var spare []location
+	for i := 1; i <= 30; i++ {
+		spare = append(spare, newLocation("dc1", fmt.Sprintf("r%d", i), coldNode(fmt.Sprintf("n%d", i), 10)))
+	}
+	// 099 needs ten racks and ten copies on one of them; no rack has a second node
+	assert.False(t, leavesRoomForRest(rp, []*VolumeReplica{{location: &moved}}, spare[0], spare, 17))
+	assert.True(t, leavesRoomForRest(rp, []*VolumeReplica{{location: &moved}}, spare[0], spare, 8))
 }
