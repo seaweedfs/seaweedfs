@@ -446,6 +446,10 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 					return true
 				}
 				from := binary.BigEndian.Uint64(payload[32:40])
+				// The table's state for the log line is read inside the check,
+				// under the same fence as the invalidation.
+				var wasInvalid bool
+				var lastEpoch uint64
 				check := func() error {
 					end, err := r.store.Sync()
 					if err != nil {
@@ -454,11 +458,8 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 					if end != from {
 						return fmt.Errorf("catch-up starts after %d, the durable end is %d", from, end)
 					}
+					wasInvalid, lastEpoch = r.epochs.Invalid(), r.epochs.LastEpoch()
 					return nil
-				}
-				wasInvalid, lastEpoch := r.epochs.Invalid(), uint64(0)
-				if r.epochs != nil {
-					lastEpoch = r.epochs.LastEpoch()
 				}
 				tok, err := r.epochs.InvalidateIf(check)
 				if err != nil {
