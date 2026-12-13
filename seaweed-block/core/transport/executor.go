@@ -1000,6 +1000,17 @@ func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 			err = fmt.Errorf("transport: WalShipper for replica %s has unknown emit profile %s", replicaID, profile)
 		}
 		_ = conn.SetWriteDeadline(time.Time{})
+		if err != nil {
+			// A failed write may leave the stream mid-frame: no later
+			// frame may follow it there. Retire the connection; the
+			// shipper holds its cursor until a new one is installed.
+			entry.emitCtxMu.Lock()
+			if entry.emitConn == conn {
+				entry.emitConn = nil
+			}
+			entry.emitCtxMu.Unlock()
+			_ = conn.Close()
+		}
 		entry.writeMu.Unlock()
 
 		// C1 post-emit hook: on successful wire write, fire the
