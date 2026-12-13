@@ -169,25 +169,40 @@ func TestWALStoreV3RewriteBlockIsAtomicAgainstWrites(t *testing.T) {
 		b   byte
 	}
 	writes := make(chan entry, 512)
-	started := make(chan struct{})
+	first := make(chan error, 1)        // the writer's first write, its error included
+	firstRewrite := make(chan struct{}) // closed after the first rewrite
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		for i := 2; i < 300; i++ {
 			lsn, err := s.Write(0, bytes.Repeat([]byte{byte(i)}, 4096))
+			if i == 2 {
+				first <- err
+				if err != nil {
+					return
+				}
+				// At least one write lands on each side of a rewrite: the
+				// rest waits for the first rewrite, then runs concurrently.
+				<-firstRewrite
+			}
 			if err != nil {
 				t.Error(err)
 				return
 			}
 			writes <- entry{lsn, byte(i)}
-			if i == 2 {
-				close(started)
-			}
 		}
 	}()
 	defer wg.Wait() // the writer is joined on every exit, before the store closes
-	<-started       // the writer is running before the first rewrite
+	released := false
+	defer func() {
+		if !released {
+			close(firstRewrite)
+		}
+	}()
+	if err := <-first; err != nil {
+		t.Fatalf("the writer's first write: %v", err)
+	}
 	var rewrites []entry
 	for i := 0; i < 200; i++ {
 		lsn, data, err := s.RewriteBlock(context.Background(), 0, 0)
@@ -195,7 +210,10 @@ func TestWALStoreV3RewriteBlockIsAtomicAgainstWrites(t *testing.T) {
 			t.Fatal(err)
 		}
 		rewrites = append(rewrites, entry{lsn, data[0]})
-		time.Sleep(20 * time.Microsecond) // lets the writer in between rewrites
+		if i == 0 {
+			released = true
+			close(firstRewrite)
+		}
 	}
 	wg.Wait()
 	close(writes)

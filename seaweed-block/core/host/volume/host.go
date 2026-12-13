@@ -256,6 +256,15 @@ type Host struct {
 	readinessReplayMu   sync.Mutex
 	readinessReplayFact *control.AssignmentFact
 
+	// applySeq orders the facts applied: bumped by every applyFact that
+	// reaches the replica-set install. A refused epoch-start admission keeps
+	// its fact (epochStartRetryFact, taken at epochStartRetrySeq) and it is
+	// replayed only if nothing was applied since. Under epochStartRetryMu.
+	epochStartRetryMu   sync.Mutex
+	applySeq            uint64
+	epochStartRetryFact *control.AssignmentFact
+	epochStartRetrySeq  uint64
+
 	// lastOtherLine captures the most recent AssignmentFact that
 	// named a REPLICA OTHER than self for this host's VolumeID.
 	// Populated when the master's volume-scoped subscription
@@ -446,16 +455,6 @@ func (h *Host) setReplicationLocked(rv replicaSetUpdater) {
 	}
 }
 
-// clearLocalReadinessReplayFactThrough drops a kept fact at or below epoch:
-// a fact at that epoch was applied.
-func (h *Host) clearLocalReadinessReplayFactThrough(epoch uint64) {
-	h.readinessReplayMu.Lock()
-	if f := h.readinessReplayFact; f != nil && f.Epoch <= epoch {
-		h.readinessReplayFact = nil
-	}
-	h.readinessReplayMu.Unlock()
-}
-
 func (h *Host) storeLocalReadinessReplayFact(fact *control.AssignmentFact) {
 	if fact == nil {
 		return
@@ -466,21 +465,43 @@ func (h *Host) storeLocalReadinessReplayFact(fact *control.AssignmentFact) {
 	h.readinessReplayMu.Unlock()
 }
 
-// keepEpochStartRetryFact keeps a fact whose epoch-start admission was
-// refused, for its retry, unless a kept fact of a newer lineage (epoch, then
-// endpoint version) is there: two refused admissions finishing out of order
-// keep the newer one; a retry of the same fact replaces it.
-func (h *Host) keepEpochStartRetryFact(fact *control.AssignmentFact) {
-	if fact == nil {
-		return
+// noteApply takes the next apply sequence, unless expect is set and another
+// fact was applied since it (a replay of a kept fact that a newer one
+// superseded): then it reports false and nothing is applied.
+func (h *Host) noteApply(expect uint64) (uint64, bool) {
+	h.epochStartRetryMu.Lock()
+	defer h.epochStartRetryMu.Unlock()
+	if expect != 0 && h.applySeq != expect {
+		return 0, false
 	}
+	h.applySeq++
+	return h.applySeq, true
+}
+
+// retainEpochStartRetry keeps a fact whose epoch-start admission was refused
+// at apply sequence seq, for its retry, only if nothing was applied since:
+// an older attempt that finishes late does not replace what a newer fact
+// installed (its expected peer stores included).
+func (h *Host) retainEpochStartRetry(fact *control.AssignmentFact, seq uint64) {
 	cp := proto.Clone(fact).(*control.AssignmentFact)
-	h.readinessReplayMu.Lock()
-	if old := h.readinessReplayFact; old == nil || cp.Epoch > old.Epoch ||
-		(cp.Epoch == old.Epoch && cp.EndpointVersion >= old.EndpointVersion) {
-		h.readinessReplayFact = cp
+	h.epochStartRetryMu.Lock()
+	if h.applySeq == seq {
+		h.epochStartRetryFact, h.epochStartRetrySeq = cp, seq
 	}
-	h.readinessReplayMu.Unlock()
+	h.epochStartRetryMu.Unlock()
+}
+
+// retryEpochStart replays the kept fact of a refused epoch-start admission,
+// if nothing was applied since it was taken; the apply re-checks that at its
+// install point, so a newer fact applied meanwhile wins.
+func (h *Host) retryEpochStart() {
+	h.epochStartRetryMu.Lock()
+	f, seq := h.epochStartRetryFact, h.epochStartRetrySeq
+	h.epochStartRetryFact = nil
+	h.epochStartRetryMu.Unlock()
+	if f != nil {
+		h.applyFactAt(f, seq)
+	}
 }
 
 func (h *Host) replayLocalReadinessFactIfReady() {
@@ -542,7 +563,7 @@ func (h *Host) SetSelfFence(f selfFencer) error {
 	if err == nil {
 		// A primary admission refused before the fence and the epoch table
 		// were installed (its epoch-start entry) runs again now.
-		h.replayLocalReadinessFactIfReady()
+		h.retryEpochStart()
 	}
 	return err
 }
@@ -1094,7 +1115,11 @@ func (h *Host) streamOnce(ctx context.Context) error {
 // across packages. Without install-or-refuse, a window existed where
 // OnAssignment could flip the projection Healthy before peers were
 // installed, admitting local-only writes with zero fan-out.
-func (h *Host) applyFact(fact *control.AssignmentFact) {
+func (h *Host) applyFact(fact *control.AssignmentFact) { h.applyFactAt(fact, 0) }
+
+// applyFactAt is applyFact; a non-zero expect is the apply sequence a kept
+// fact was taken at, and the fact is not applied if another was since.
+func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	// Record the fact's epoch before it acts (see factEpochSeen).
 	h.selfFenceMu.Lock()
 	if fact.GetEpoch() > h.factEpochSeen {
@@ -1245,6 +1270,11 @@ func (h *Host) applyFact(fact *control.AssignmentFact) {
 	// the separate host-only decodeReplicaTargets path (not through
 	// AssignmentInfo), so the TestNoOtherAssignmentInfoConstruction
 	// AST fence stays green.
+	applySeq, current := h.noteApply(expect)
+	if !current {
+		h.log.Printf("blockvolume: volume %s kept epoch %d fact superseded by a newer apply — not replayed", h.cfg.VolumeID, fact.Epoch)
+		return
+	}
 	if rv != nil {
 		targets, gen := decodeReplicaTargets(fact)
 		if err := rv.UpdateReplicaSet(gen, targets); err != nil {
@@ -1313,13 +1343,12 @@ func (h *Host) applyFact(fact *control.AssignmentFact) {
 			// The master does not resend an unchanged fact on a stable
 			// stream: keep it and retry (also once the listener fence and
 			// the epoch table are installed, SetSelfFence).
-			h.keepEpochStartRetryFact(fact)
-			time.AfterFunc(epochStartRetry, h.replayLocalReadinessFactIfReady)
+			h.retainEpochStartRetry(fact, applySeq)
+			time.AfterFunc(epochStartRetry, h.retryEpochStart)
 			h.log.Printf("blockvolume: volume %s could not write its epoch %d start entry: %v — NOT applying to adapter (fail-closed; retrying)",
 				h.cfg.VolumeID, info.Epoch, err)
 			return
 		}
-		h.clearLocalReadinessReplayFactThrough(fact.Epoch)
 		if lsn > 0 {
 			h.log.Printf("blockvolume: volume %s epoch %d start entry at lsn=%d", h.cfg.VolumeID, info.Epoch, lsn)
 		}
