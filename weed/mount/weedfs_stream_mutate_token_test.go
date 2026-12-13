@@ -545,6 +545,7 @@ func TestStreamMutateSendTimeoutStopsRetiringStream(t *testing.T) {
 
 // fakeMutateClientStream is the client end of a mutation stream whose Send of
 // the named message blocks until unblock closes or the stream is cancelled.
+// With answer set, Recv returns answer's response to each request sent.
 type fakeMutateClientStream struct {
 	grpc.ClientStream
 	ctx     context.Context
@@ -552,13 +553,16 @@ type fakeMutateClientStream struct {
 	block   string
 	unblock chan struct{}
 	entered chan string
+	answer  func(*filer_pb.StreamMutateEntryRequest) *filer_pb.StreamMutateEntryResponse
+	answers chan *filer_pb.StreamMutateEntryResponse
 	mu      sync.Mutex
 	sent    []string
 }
 
 func newFakeMutateClientStream(block string) *fakeMutateClientStream {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &fakeMutateClientStream{ctx: ctx, cancel: cancel, block: block, unblock: make(chan struct{}), entered: make(chan string, 16)}
+	return &fakeMutateClientStream{ctx: ctx, cancel: cancel, block: block, unblock: make(chan struct{}), entered: make(chan string, 16),
+		answers: make(chan *filer_pb.StreamMutateEntryResponse, 16)}
 }
 
 func (s *fakeMutateClientStream) Send(req *filer_pb.StreamMutateEntryRequest) error {
@@ -577,12 +581,21 @@ func (s *fakeMutateClientStream) Send(req *filer_pb.StreamMutateEntryRequest) er
 	s.mu.Lock()
 	s.sent = append(s.sent, name)
 	s.mu.Unlock()
+	if s.answer != nil {
+		resp := s.answer(req)
+		resp.RequestId = req.RequestId
+		s.answers <- resp
+	}
 	return nil
 }
 
 func (s *fakeMutateClientStream) Recv() (*filer_pb.StreamMutateEntryResponse, error) {
-	<-s.ctx.Done()
-	return nil, s.ctx.Err()
+	select {
+	case resp := <-s.answers:
+		return resp, nil
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
+	}
 }
 
 func (s *fakeMutateClientStream) CloseSend() error { return nil }

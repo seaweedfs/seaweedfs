@@ -198,8 +198,8 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	} else {
 		// The file's first link, under a link id made up here. Another client
 		// may have linked the file since the entry was read, and the filer
-		// refuses the file a second id. The stream reduces that refusal to
-		// EIO; the unary RPC keeps it apart from an I/O failure.
+		// refuses the file a second id. The unary RPC carries that refusal in
+		// its status; over the stream the code is only recovered from text.
 		update := func() error {
 			var refused error
 			err := wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
