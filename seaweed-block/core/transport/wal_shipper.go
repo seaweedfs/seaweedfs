@@ -718,13 +718,14 @@ func (s *WalShipper) SealSession() error {
 // installed BASE, which the cursor can be, although the next LSN is
 // retained. The pass is accepted only if it resumes at cursor+1, so a store
 // whose scan skips its lower bound never drops that LSN; anything else
-// leaves the cursor where it is and the seal refuses. Nothing above upTo is
-// emitted. Caller holds shipMu.
+// leaves the cursor where it is and the seal refuses. ScanFrom refuses a
+// later gap, so nothing is sent above one. Nothing above upTo is emitted.
+// Caller holds shipMu.
 func (s *WalShipper) sealResumeLocked(upTo uint64) error {
 	var hardErr error
 	var last uint64
 	resumed := false
-	scanErr := s.substrate.ScanLBAs(s.cursor+1, func(e storage.RecoveryEntry) error {
+	scanErr := storage.ScanFrom(s.substrate, s.cursor+1, func(e storage.RecoveryEntry) error {
 		if s.sentLocked(e.LSN, last) {
 			return nil
 		}
