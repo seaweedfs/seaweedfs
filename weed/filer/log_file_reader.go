@@ -47,6 +47,7 @@ type LogFileIterator struct {
 	startTsNs int64
 	stopTsNs  int64
 	filePath  string
+	skipped   bool
 }
 
 // swapped in tests
@@ -126,7 +127,13 @@ func (iter *LogFileIterator) Next() (*filer_pb.LogEntry, error) {
 		return nil, fmt.Errorf("%s is skipped only once missing for %v: %w", iter.filePath, logVolumeMissGrace, err)
 	}
 	glog.Warningf("skipping rest of %s: %v", iter.filePath, err)
+	iter.skipped = true
 	return nil, io.EOF
+}
+
+// Skipped reports whether Next ended the file early, at a chunk that stayed missing.
+func (iter *LogFileIterator) Skipped() bool {
+	return iter.skipped
 }
 
 // getNext will return io.EOF when done

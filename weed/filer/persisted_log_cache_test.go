@@ -424,3 +424,25 @@ func TestPersistedLogCacheLoadLargerThanBudget(t *testing.T) {
 		t.Fatalf("oversized load: err=%v len=%d", err, len(e))
 	}
 }
+
+// Once the grace has passed, Next ends a file at a missing chunk and reports
+// it cut short, for a reader that must not leave records out.
+func TestLogFileIteratorReportsAFileItSkipped(t *testing.T) {
+	withLogVolumeMissGrace(t, 0)
+	prev := loadLogFileEntriesFn
+	loadLogFileEntriesFn = func(_ LogChunkLocator, _ *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
+		return nil, false, fmt.Errorf("volume 3 not found")
+	}
+	t.Cleanup(func() { loadLogFileEntriesFn = prev })
+
+	entry := logFileEntry(&filer_pb.FileChunk{FileId: "3,01", Size: 100})
+	iter := newLogFileIterator(nil, newPersistedLogCache(persistedLogCacheMaxBytes), string(entry.FullPath), entry.GetChunks(), 0, 0)
+	if _, err := iter.Next(); err != io.EOF || !iter.Skipped() {
+		t.Fatalf("Next = %v, skipped %v; want the file ended and reported skipped", err, iter.Skipped())
+	}
+
+	whole := newLogFileIterator(nil, newPersistedLogCache(persistedLogCacheMaxBytes), string(entry.FullPath), nil, 0, 0)
+	if _, err := whole.Next(); err != io.EOF || whole.Skipped() {
+		t.Errorf("an empty file: Next = %v, skipped %v", err, whole.Skipped())
+	}
+}

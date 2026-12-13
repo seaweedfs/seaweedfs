@@ -21,8 +21,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
-	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -529,90 +527,35 @@ func saveParquetFileToPartitionDir(filerClient filer_pb.FilerClient, sourceFile 
 	return nil
 }
 
+// iterateLogEntries reads every message of a log file, failing rather than
+// leaving out any it cannot read: the file is deleted once compacted.
 func iterateLogEntries(filerClient filer_pb.FilerClient, logFile *filer_pb.Entry, eachLogEntryFn func(entry *filer_pb.LogEntry) error) error {
-	lookupFn := filer.LookupFn(filerClient)
-	_, err := eachFile(logFile, lookupFn, func(logEntry *filer_pb.LogEntry) (isDone bool, err error) {
-		if err := eachLogEntryFn(logEntry); err != nil {
-			return true, err
-		}
-		return false, nil
-	})
-	return err
-}
-
-func eachFile(entry *filer_pb.Entry, lookupFileIdFn func(ctx context.Context, fileId string) (targetUrls []string, err error), eachLogEntryFn log_buffer.EachLogEntryFuncType) (processedTsNs int64, err error) {
-	if len(entry.Content) > 0 {
+	if len(logFile.Content) > 0 {
 		// skip .offset files
-		return
+		return nil
 	}
-	var urlStrings []string
-	for _, chunk := range entry.Chunks {
-		if chunk.Size == 0 {
-			continue
-		}
+	for _, chunk := range logFile.Chunks {
 		if chunk.IsChunkManifest {
-			return
+			return fmt.Errorf("%s: unexpected chunk manifest", logFile.Name)
 		}
-		urlStrings, err = lookupFileIdFn(context.Background(), chunk.FileId)
-		if err != nil {
-			err = fmt.Errorf("lookup %s: %v", chunk.FileId, err)
-			return
-		}
-		if len(urlStrings) == 0 {
-			err = fmt.Errorf("no url found for %s", chunk.FileId)
-			return
-		}
-
-		// try one of the urlString until util.Get(urlString) succeeds
-		var processed bool
-		for _, urlString := range urlStrings {
-			var data []byte
-			if data, _, err = util_http.Get(urlString); err == nil {
-				processed = true
-				if processedTsNs, err = eachChunk(data, eachLogEntryFn); err != nil {
-					return
-				}
-				break
+	}
+	iter := filer.NewLogFileIterator(filer.NewFilerChunkLocator(filerClient), logFile.Name, logFile.Chunks, 0, 0)
+	defer iter.Close()
+	for {
+		logEntry, err := iter.Next()
+		if err == io.EOF {
+			if iter.Skipped() {
+				return fmt.Errorf("%s has a chunk that stayed missing", logFile.Name)
 			}
+			return nil
 		}
-		if !processed {
-			err = fmt.Errorf("no data processed for %s %s", entry.Name, chunk.FileId)
-			return
+		if err != nil {
+			return err
 		}
-
+		if err := eachLogEntryFn(logEntry); err != nil {
+			return err
+		}
 	}
-	return
-}
-
-func eachChunk(buf []byte, eachLogEntryFn log_buffer.EachLogEntryFuncType) (processedTsNs int64, err error) {
-	for pos := 0; pos+4 < len(buf); {
-
-		size := util.BytesToUint32(buf[pos : pos+4])
-		if pos+4+int(size) > len(buf) {
-			err = fmt.Errorf("reach each log chunk: read [%d,%d) from [0,%d)", pos, pos+int(size)+4, len(buf))
-			return
-		}
-		entryData := buf[pos+4 : pos+4+int(size)]
-
-		logEntry := &filer_pb.LogEntry{}
-		if err = proto.Unmarshal(entryData, logEntry); err != nil {
-			pos += 4 + int(size)
-			err = fmt.Errorf("unexpected unmarshal mq_pb.Message: %w", err)
-			return
-		}
-
-		if _, err = eachLogEntryFn(logEntry); err != nil {
-			err = fmt.Errorf("process log entry %v: %w", logEntry, err)
-			return
-		}
-
-		processedTsNs = logEntry.TsNs
-
-		pos += 4 + int(size)
-
-	}
-
-	return
 }
 
 // getBufferStartFromLogFile extracts the buffer_start index from log file extended metadata
