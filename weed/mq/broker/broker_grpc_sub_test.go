@@ -14,9 +14,8 @@ import (
 	"google.golang.org/grpc"
 )
 
-// subscribeToTestPartition serves the fenced test partition and returns it
-// with the messages a streaming subscriber, acking each, receives from it.
-func subscribeToTestPartition(t *testing.T) (*topic.LocalPartition, <-chan *mq_pb.DataMessage) {
+// serveTestPartition serves the fenced test partition over gRPC.
+func serveTestPartition(t *testing.T) (*topic.LocalPartition, *MessageQueueBroker, string) {
 	t.Helper()
 	_, b := newFencingFiler(t)
 	b.offsetManager = &BrokerOffsetManager{} // the consumer group save on disconnect fails harmlessly
@@ -35,12 +34,19 @@ func subscribeToTestPartition(t *testing.T) (*topic.LocalPartition, <-chan *mq_p
 	mq_pb.RegisterSeaweedMessagingServer(server, b)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
+	return localPartition, b, listener.Addr().String()
+}
 
+// subscribeToTestPartition serves the fenced test partition and returns it
+// with the messages a streaming subscriber, acking each, receives from it.
+func subscribeToTestPartition(t *testing.T) (*topic.LocalPartition, <-chan *mq_pb.DataMessage) {
+	t.Helper()
+	localPartition, b, addr := serveTestPartition(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	received := make(chan *mq_pb.DataMessage, 1024)
 	go func() {
-		_ = pb.WithBrokerGrpcClient(true, listener.Addr().String(), b.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
+		_ = pb.WithBrokerGrpcClient(true, addr, b.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
 			stream, err := client.SubscribeMessage(ctx)
 			if err != nil {
 				return err
@@ -118,5 +124,65 @@ func TestBacklogOnOneKeyDrainsAtThePaceOfTheAcks(t *testing.T) {
 	}
 	if took := time.Since(start); took > 5*time.Second {
 		t.Fatalf("%d messages on one key took %v", backlog, took)
+	}
+}
+
+// A seek ends the read at the old position: nothing from there is sent once
+// the seek is asked for, and the seek's answer comes next.
+func TestSeekStopsSendingFromTheOldPosition(t *testing.T) {
+	localPartition, b, addr := serveTestPartition(t)
+	publishToTestPartition(t, localPartition, "k", "m0")
+	publishToTestPartition(t, localPartition, "k", "m1") // held until m0 is acked, which it never is
+	for i := 2; i < 10; i++ {
+		publishToTestPartition(t, localPartition, fmt.Sprintf("k%d", i), fmt.Sprintf("m%d", i))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := pb.WithBrokerGrpcClient(true, addr, b.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
+		stream, err := client.SubscribeMessage(ctx)
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(&mq_pb.SubscribeMessageRequest{Message: &mq_pb.SubscribeMessageRequest_Init{Init: &mq_pb.SubscribeMessageRequest_InitMessage{
+			ConsumerGroup: "g", ConsumerId: "c", Topic: fenceTestTopic.ToPbTopic(),
+			PartitionOffset:   &schema_pb.PartitionOffset{Partition: fenceTestPartition.ToPbPartition()},
+			OffsetType:        schema_pb.OffsetType_RESET_TO_EARLIEST,
+			SlidingWindowSize: 16,
+		}}}); err != nil {
+			return err
+		}
+		sought := false
+		for {
+			resp, err := stream.Recv()
+			if err != nil {
+				return err
+			}
+			if ctrl := resp.GetCtrl(); ctrl != nil {
+				if sought {
+					return nil
+				}
+				continue
+			}
+			data := resp.GetData()
+			if data == nil || len(data.Value) == 0 {
+				continue
+			}
+			if sought {
+				return fmt.Errorf("received %q from the old position after the seek", data.Value)
+			}
+			if string(data.Value) != "m0" {
+				return fmt.Errorf("received %q, want m0", data.Value)
+			}
+			if err := stream.Send(&mq_pb.SubscribeMessageRequest{Message: &mq_pb.SubscribeMessageRequest_Seek{Seek: &mq_pb.SubscribeMessageRequest_SeekMessage{
+				OffsetType: schema_pb.OffsetType_RESET_TO_LATEST,
+			}}}); err != nil {
+				return err
+			}
+			sought = true
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

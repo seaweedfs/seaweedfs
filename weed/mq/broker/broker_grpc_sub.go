@@ -156,10 +156,12 @@ subscribeLoop:
 				// The previous message with this key must be acked first; the
 				// ack wakes the wait, so a catch-up read is not paced by polling.
 				const maxWaitTime = 30 * time.Second
-				if !imt.WaitUntilAcked(subscribeCtx, logEntry.Key, maxWaitTime) {
-					if subscribeCtx.Err() != nil {
-						return false, nil
-					}
+				acked := imt.WaitUntilAcked(subscribeCtx, logEntry.Key, maxWaitTime)
+				if subscribeCtx.Err() != nil {
+					// a seek or disconnect ended this read; send nothing more from it
+					return true, nil
+				}
+				if !acked {
 					glog.Warningf("Subscriber %s: message with key %s has been in-flight for more than %v, sending the next one anyway",
 						clientName, string(logEntry.Key), maxWaitTime)
 				}
