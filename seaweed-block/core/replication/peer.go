@@ -657,6 +657,11 @@ func (p *ReplicaPeer) shipEntry(ctx context.Context, lineage transport.RecoveryL
 			targetID, lba, lsn)
 		return nil
 	}
+	if disposition == transport.LiveWriteNotEmitted {
+		log.Printf("replication: ship not emitted peer=%s lba=%d lsn=%d (the shipper wrote nothing; see the transport line)",
+			targetID, lba, lsn)
+		return nil
+	}
 	log.Printf("replication: ship ok peer=%s lba=%d lsn=%d",
 		targetID, lba, lsn)
 	return nil
