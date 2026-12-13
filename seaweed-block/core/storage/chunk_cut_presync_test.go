@@ -139,10 +139,22 @@ func TestALoadedCutWhileTheFlusherDrainsHasABoundedTail(t *testing.T) {
 	s.testBeforeSyncCache = func() {
 		if !l.paused { // a pre-barrier pass (this hook runs on the cut's goroutine): a flusher cycle lands in it
 			before, waits, held := extent(), s.extentHeldWaits.Load(), s.extentHeld.Load()
+			started := s.flusher.instr.cyclesStarted.Load()
 			s.flusher.Notify()
-			for deadline := time.Now().Add(20 * time.Millisecond); extent()-before < 1<<20 && time.Now().Before(deadline); {
+			// Wait for the cycle this Notify starts to reach the held pass (it
+			// is held) or to end, by the flusher's own counters rather than a
+			// fixed window, bounded so a flusher that never runs fails the
+			// setup instead of hanging it.
+			ended := func() bool {
+				i := &s.flusher.instr
+				return i.cyclesStarted.Load() > started && i.cyclesSucceeded.Load()+i.cyclesFailed.Load() >= i.cyclesStarted.Load()
+			}
+			for deadline := time.Now().Add(ctLocalBound); extent()-before < 1<<20 && time.Now().Before(deadline); {
 				if held && s.extentHeldWaits.Load() > waits {
 					overlapped.Add(1) // proof: the cycle reached the held pass and was held
+					break
+				}
+				if ended() {
 					break
 				}
 				time.Sleep(time.Millisecond)
