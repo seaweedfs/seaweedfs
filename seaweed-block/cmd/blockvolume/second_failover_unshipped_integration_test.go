@@ -136,6 +136,14 @@ func (c *rf3Cluster) promotedAmong(epoch uint64, cands []*rf3Host) *rf3Host {
 	return got
 }
 
+// waitCreated waits for the master to end the volume's creation: before
+// that, it decides no replacement, so a primary killed earlier is never
+// replaced.
+func (c *rf3Cluster) waitCreated(t *testing.T) {
+	t.Helper()
+	c.master.waitLog(t, 60*time.Second, "blockmaster: volume=v1 creation complete")
+}
+
 func (c *rf3Cluster) restart(p *rf3Host) {
 	p.d = c.h.start(c.t, "blockvolume-"+p.id+"-restart", c.bins.volume, p.args...)
 }
@@ -342,6 +350,7 @@ func secondFailoverUnshipped(t *testing.T, offset int, recoveryMode string, unsh
 	p := c.hosts[0]
 	c.h.waitPrimaryAt(t, p.status, 1)
 	waitPeersHealthyAt(t, p.status, 1, c.others(p)[0].rid, c.others(p)[1].rid)
+	c.waitCreated(t)
 
 	// 2. r1 is killed; A is promoted at 2 among the two survivors; B is
 	// acknowledged.
@@ -427,6 +436,7 @@ func TestFigureEightKeepsAnInheritedEntryAcknowledgedAfterAPromotion(t *testing.
 	r1 := c.hosts[0]
 	c.h.waitPrimaryAt(t, r1.status, 1)
 	waitPeersHealthyAt(t, r1.status, 1, c.others(r1)[0].rid, c.others(r1)[1].rid)
+	c.waitCreated(t)
 	r1.d.kill(t)
 	t.Logf("r1's store now ends at LSN %d (one unshipped epoch-1 entry)", c.writeUnshipped(r1, 0xe1, 1))
 
