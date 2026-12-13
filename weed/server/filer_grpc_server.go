@@ -303,8 +303,8 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	// A create that waited for a write of an ancestor may find its directory
 	// renamed or deleted. It makes its parents although asked to skip them, or
 	// no listing would show the entry; one that did not wait reads nothing more.
-	if waited && req.SkipCheckParentDirectory {
-		if err := checkScopeAncestors(ctx, string(fullpath)); err != nil {
+	if waited || !req.SkipCheckParentDirectory {
+		if err := checkScopeAncestors(ctx, "CreateEntry", string(fullpath)); err != nil {
 			return &filer_pb.CreateEntryResponse{}, err
 		}
 		req.SkipCheckParentDirectory = false

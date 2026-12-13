@@ -23,14 +23,15 @@ func scopeAllowsMethod(ctx context.Context, fullMethod string) bool {
 	return authority == nil || authority.sc == nil || authority.sc.methodAllowed(fullMethod)
 }
 
-// checkScopeAncestors is checkAncestors for a create that makes its parents
-// although the caller asked to skip them, which spared it the check on entry.
-func checkScopeAncestors(ctx context.Context, p string) error {
+// checkScopeAncestors is checkAncestors under a handler's path locks: the check
+// on entry ran before them, and a rename or delete it waited for may have
+// removed an ancestor the write would make again.
+func checkScopeAncestors(ctx context.Context, m, p string) error {
 	authority, _ := ctx.Value(scopeWriteAuthorityKey{}).(*scopeWriteAuthority)
 	if authority == nil || authority.sc == nil {
 		return nil
 	}
-	return authority.s.checkAncestors(ctx, authority.sc, "CreateEntry", p)
+	return authority.s.checkAncestors(ctx, authority.sc, m, p)
 }
 
 // scopeKeepOnlyContextKey marks a handler call admitted for a scoped token.

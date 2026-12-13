@@ -298,9 +298,9 @@ func TestCreateSkippingParentCheckReadsItsDirectoryOnlyAfterWaiting(t *testing.T
 	}
 }
 
-// A scoped caller that asks to skip its parents is not checked for them on
-// entry. Made to create them after waiting, it is checked then: the directory
-// a rename took away is not made again outside the token's grant.
+// A scoped create is checked for its parents under its locks: one checked on
+// entry, or asked to skip them, that waited for a rename does not make the
+// directory the rename took away again outside the token's grant.
 func TestScopedCreateThatWaitedCannotMakeAncestorsOutsideGrant(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -310,45 +310,51 @@ func TestScopedCreateThatWaitedCannotMakeAncestorsOutsideGrant(t *testing.T) {
 		{"the missing directory is outside the grant", "/data/proj/ws", true},
 		{"the missing directory is inside the grant", "/data", false},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			store := newRenameTestStore()
-			server, scope := newScopeRetentionServer(t, store)
-			for _, dir := range []string{"/data", "/data/proj", "/data/proj/ws"} {
-				insertScopeTestEntry(t, server, dir, os.ModeDir|0755, 0)
-			}
+	for _, pc := range parentChecks {
+		for _, tt := range tests {
+			t.Run(pc.name+"/"+tt.name, func(t *testing.T) {
+				testScopedCreateThatWaited(t, tt.grant, pc.skip, tt.refused)
+			})
+		}
+	}
+}
 
-			var create racingCall
-			var listings atomic.Int32
-			store.afterList = func(dir util.FullPath) {
-				if dir == "/data/proj" && raceTestHas(store, "/data/moved") && listings.Add(1) == 2 {
-					create.start(func() error {
-						return scopedCreate(t, server, scope, tt.grant, raceTestCreateRequest("/data/proj/ws/x", true))
-					})
-				}
-			}
-			err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
-				OldDirectory: "/data", OldName: "proj", NewDirectory: "/data", NewName: "moved",
-			}, &renameTestStream{})
-			if err != nil {
-				t.Fatalf("rename: %v", err)
-			}
-			create.wait(t)
-			if create.landed {
-				t.Errorf("the create ran while the rename was moving its directory")
-			}
+func testScopedCreateThatWaited(t *testing.T, grant string, skipParents, refused bool) {
+	store := newRenameTestStore()
+	server, scope := newScopeRetentionServer(t, store)
+	for _, dir := range []string{"/data", "/data/proj", "/data/proj/ws"} {
+		insertScopeTestEntry(t, server, dir, os.ModeDir|0755, 0)
+	}
 
-			requireNoOrphans(t, store)
-			if tt.refused {
-				if status.Code(create.err) != codes.PermissionDenied {
-					t.Fatalf("create err=%v, want PermissionDenied", create.err)
-				}
-				if raceTestHas(store, "/data/proj") || raceTestHas(store, "/data/proj/ws/x") {
-					t.Fatalf("the refused create stored entries")
-				}
-			} else if create.err != nil || !raceTestHas(store, "/data/proj/ws/x") {
-				t.Fatalf("create err=%v, want /data/proj/ws/x stored", create.err)
-			}
-		})
+	var create racingCall
+	var listings atomic.Int32
+	store.afterList = func(dir util.FullPath) {
+		if dir == "/data/proj" && raceTestHas(store, "/data/moved") && listings.Add(1) == 2 {
+			create.start(func() error {
+				return scopedCreate(t, server, scope, grant, raceTestCreateRequest("/data/proj/ws/x", skipParents))
+			})
+		}
+	}
+	err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+		OldDirectory: "/data", OldName: "proj", NewDirectory: "/data", NewName: "moved",
+	}, &renameTestStream{})
+	if err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	create.wait(t)
+	if create.landed {
+		t.Errorf("the create ran while the rename was moving its directory")
+	}
+
+	requireNoOrphans(t, store)
+	if refused {
+		if status.Code(create.err) != codes.PermissionDenied {
+			t.Fatalf("create err=%v, want PermissionDenied", create.err)
+		}
+		if raceTestHas(store, "/data/proj") || raceTestHas(store, "/data/proj/ws/x") {
+			t.Fatalf("the refused create stored entries")
+		}
+	} else if create.err != nil || !raceTestHas(store, "/data/proj/ws/x") {
+		t.Fatalf("create err=%v, want /data/proj/ws/x stored", create.err)
 	}
 }
