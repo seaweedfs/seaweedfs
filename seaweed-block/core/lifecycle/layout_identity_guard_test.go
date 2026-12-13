@@ -52,9 +52,10 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		"core/rpc/lifecycleclient/identity.go ResolveVolume": true,
 		// TestMiniChunkCommandsArePinned pins the layout id mini passes its blockvolume child.
 		"cmd/sw-block/mini.go miniVolumeSpec": true,
-		// TestVolumeSettingsThroughTheUnitAreMinisFlags: the layout id reaches blockvolume the same through mini's flags and the unit's settings.
-		"cmd/sw-block/volume_spec.go args": true,
-		"cmd/sw-block/volume_spec.go env":  true,
+		// TestVolumeSettingsThroughTheUnitAreMinisFlags: the layout id reaches blockvolume the same through mini's flags and the unit's settings
+		// (extraArgs writes it into SWB_VOLUME_EXTRA_ARGS; TestVolumeRestoreAbortRefusesAnotherLocalInstallation compares with it).
+		"cmd/sw-block/volume_spec.go args":      true,
+		"cmd/sw-block/volume_spec.go extraArgs": true,
 		// TestVolumeStartStartsTheUnitAndWaitsUntilItServes writes the resolved id; TestVolumeStartRefusals refuses an unresolvable one with no settings file.
 		"cmd/sw-block/volume_verbs.go volumeStart": true,
 		// TestVolumeRestoreRefusesAMalformedLayoutAnswer: a restore answer without a valid layout id is unknown, nothing placed or started.

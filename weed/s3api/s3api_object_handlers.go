@@ -482,6 +482,41 @@ func isNullVersionObject(entry *filer_pb.Entry, object string) bool {
 	return !isBareDirectory(entry)
 }
 
+// errDirectoryKeyHoldsObject answers a request on a "dir/" key whose directory
+// entry holds the object "dir" (see isDirectoryMarkerEntry) rather than a marker:
+// the entry's metadata is that object's, and "dir/" keeps none there.
+var errDirectoryKeyHoldsObject = errors.New("the directory entry holds the object named without the trailing slash")
+
+// checkKeyEntry reports whether entry, which the key object resolved to by its
+// filer path in an unversioned bucket, is that key's, as GET and HEAD of the key
+// tell. Both "dir" and "dir/" resolve to the filer path dir. A "dir/" key is the
+// directory: a file "dir" means the key does not exist, and a directory holding
+// the object "dir" is no marker, so "dir/" keeps no metadata there. A key without
+// the slash names no object on a bare directory, whose metadata is the marker's.
+func checkKeyEntry(entry *filer_pb.Entry, object string) error {
+	if !strings.HasSuffix(object, "/") {
+		if isBareDirectory(entry) {
+			return filer_pb.ErrNotFound
+		}
+		return nil
+	}
+	switch {
+	case !entry.IsDirectory:
+		return filer_pb.ErrNotFound
+	case !isDirectoryMarkerEntry(entry):
+		return errDirectoryKeyHoldsObject
+	}
+	return nil
+}
+
+// bareDirectoryView is how a "dir/" key over a directory holding the object "dir"
+// answers: the directory its other keys live in, as HEAD serves it, without the
+// object's data or metadata.
+func bareDirectoryView(entry *filer_pb.Entry) *filer_pb.Entry {
+	return &filer_pb.Entry{Name: entry.Name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{
+		Mtime: entry.GetAttributes().GetMtime(), FileMode: entry.GetAttributes().GetFileMode()}}
+}
+
 // checkDirectoryObject checks if the object is a directory object (ends with "/") and if it exists
 // Returns: (entry, isDirectoryObject, error)
 // - entry: the directory entry if found and is a directory
@@ -730,8 +765,7 @@ func (s3a *S3ApiServer) handleDirectoryObjectRequest(w http.ResponseWriter, r *h
 			// The entry holds the object "dir" (a prefix object, a promoted file
 			// or data kept remotely); "dir/" is the directory its other keys
 			// live in and answers as one, not with that object's data.
-			dirEntry = &filer_pb.Entry{Name: dirEntry.Name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{
-				Mtime: dirEntry.GetAttributes().GetMtime(), FileMode: dirEntry.GetAttributes().GetFileMode()}}
+			dirEntry = bareDirectoryView(dirEntry)
 		}
 		if errCode := s3a.recheckPolicyWithObjectEntry(r, bucket, object, string(s3_constants.ACTION_READ), dirEntry.Extended, handlerName); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)

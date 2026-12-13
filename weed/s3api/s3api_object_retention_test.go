@@ -944,7 +944,7 @@ func TestNullVersionLockWritesToPlainEntry(t *testing.T) {
 	_, _, err := s3a.setObjectRetention("b", "key", "null", &ObjectRetention{
 		Mode:            s3_constants.RetentionModeCompliance,
 		RetainUntilDate: &retainUntil,
-	}, false)
+	}, false, noEntryCheck)
 	if err != nil {
 		t.Fatalf("setObjectRetention: %v", err)
 	}
@@ -960,7 +960,7 @@ func TestNullVersionLockWritesToPlainEntry(t *testing.T) {
 	}
 
 	f.updates = nil
-	if err := s3a.setObjectLegalHold("b", "key", "null", &ObjectLegalHold{Status: "ON"}); err != nil {
+	if err := s3a.setObjectLegalHold("b", "key", "null", &ObjectLegalHold{Status: "ON"}, noEntryCheck); err != nil {
 		t.Fatalf("setObjectLegalHold: %v", err)
 	}
 	if len(f.updates) != 1 || f.updates[0] != "/buckets/b/key" {
@@ -1159,7 +1159,7 @@ func TestPutObjectLegalHoldFailedReadIsNotNoSuchKey(t *testing.T) {
 	}
 	s3a := newRetentionTestServer(t, f)
 
-	err := s3a.setObjectLegalHold("b", "key", "v1", &ObjectLegalHold{Status: "ON"})
+	err := s3a.setObjectLegalHold("b", "key", "v1", &ObjectLegalHold{Status: "ON"}, noEntryCheck)
 	if err == nil || errors.Is(err, ErrVersionNotFound) {
 		t.Fatalf("failed read must not report ErrVersionNotFound, got: %v", err)
 	}
@@ -1219,7 +1219,7 @@ func TestLegalHoldOnDeleteMarkerIsNoSuchKey(t *testing.T) {
 	}
 
 	retainUntil := time.Now().Add(time.Hour)
-	_, _, err := s3a.setObjectRetention("b", "key", "", &ObjectRetention{Mode: s3_constants.RetentionModeGovernance, RetainUntilDate: &retainUntil}, false)
+	_, _, err := s3a.setObjectRetention("b", "key", "", &ObjectRetention{Mode: s3_constants.RetentionModeGovernance, RetainUntilDate: &retainUntil}, false, noEntryCheck)
 	if !errors.Is(err, ErrLatestVersionNotFound) {
 		t.Fatalf("setObjectRetention on a deleted key = %v, want ErrLatestVersionNotFound", err)
 	}

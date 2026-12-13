@@ -158,6 +158,28 @@ Evidence level: measured for the filer, on SeaweedFS 4.56 with the default filer
 right after a HEAD update rolled the volume's HEAD back in 10 of 10 cuts without the fsync rule, and lost the
 snapshots confirmed in that span. With the rule, HEAD held in 10 of 10. The chunk-upload part is from the code.
 
+### SeaweedFS gRPC TLS
+
+When SeaweedFS's gRPC has TLS on (`[grpc]` in its `security.toml`), each SeaweedFS server with a
+`[grpc.<component>]` certificate requires a client certificate signed by `grpc.ca`. Give sw-block one, with its key
+and that CA, all three or none. These are SeaweedFS's CA and a certificate it signed, not the files of sw-block's own
+mutual TLS toward blockmaster (`--master-tls-*`, `SW_BLOCK_TLS_*`):
+- `blockmaster` and `blockvolume`: `--chunk-tls-cert`, `--chunk-tls-key` and `--chunk-ca`, loaded at start. With the
+  units they go in `SWB_MASTER_EXTRA_ARGS`, and in a volume's `SWB_VOLUME_EXTRA_ARGS`.
+- `sw-block volume start`: the same three flags, as absolute paths without spaces, quotes or backslashes, which it
+  writes to the volume's `SWB_VOLUME_EXTRA_ARGS`. `volume restore` and its `--abort` use the source's.
+- The commands that read the store directly (`sw-block ops chunk ...`): the same three flags, by default
+  `SW_BLOCK_CHUNK_TLS_CERT`, `SW_BLOCK_CHUNK_TLS_KEY` and `SW_BLOCK_CHUNK_TLS_CA`. `sw-block shell` with `-filer`
+  (its checks and `log.collect`) reads only the variables. `sudo` drops them unless told to keep them.
+
+Put the files where the service user can read them, outside `/home` and `/root` (the units set `ProtectHome`). A
+server that admits clients by name (`allowed_commonNames`, `allowed_wildcard_domain`) must admit the certificate's
+CN. Like SeaweedFS's own gRPC clients by default, sw-block verifies the servers' certificate chain against the CA but
+not the names in it, since it dials the masters at the addresses the filer reports: any server certificate the CA
+signed is accepted. It has no counterpart of `verify_server_host` or `allowed_server_commonNames`. The CA file is read
+at start (a changed CA takes a restart); the certificate and key are read at each new connection. The volume servers
+stay on plain HTTP; sw-block does not support HTTPS volume servers (`[https.volume]`).
+
 ### SeaweedFS signing keys
 
 sw-block signs its chunk uploads when SeaweedFS has a write signing key (`jwt.signing.key`, the `key` of
@@ -350,14 +372,15 @@ API](operator-guide.md#authenticate-the-control-api)). The examples here run on 
 (viewer, operator, admin, node) when `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--role-file` and `--audit-log`
 are all set. The audit log records volume create and delete, failback, workspace binding registration, placement, move and
 revoke, format finalize and host retirement before they run, and refuses such a call when it cannot record it; other
-calls by people are recorded after they run, as far as the log allows. Without these flags blockmaster accepts only loopback connections. Nothing else is encrypted, and only
+calls by people are recorded after they run, as far as the log allows. Without these flags blockmaster accepts only loopback connections. Nothing else is encrypted except SeaweedFS's gRPC when it has TLS on, and only
 the iSCSI target authenticates its clients:
 - the volume host's status and chunk control HTTP endpoints have no authentication and listen on loopback unless
   `--allow-external-status-bind` is set, which a volume host that authenticates to blockmaster (`--master-tls-cert`)
   refuses;
 - the replication channel between replicas (replicated volumes, preview) has no authentication;
-- the connection to the SeaweedFS filer and volume servers has no authentication of its own: anyone who can reach
-  the filer can read or change any volume's metadata and chunks, which are stored unencrypted;
+- sw-block reaches the SeaweedFS filer and masters over gRPC, with mutual TLS only when SeaweedFS's gRPC has TLS on
+  ([SeaweedFS gRPC TLS](#seaweedfs-grpc-tls)), and the volume servers over plain HTTP: anyone who can reach SeaweedFS
+  past its own checks can read or change any volume's metadata and chunks, which are stored unencrypted;
 - the NVMe/TCP target has no authentication and listens on loopback unless `--allow-external-nvme-bind` is set;
 - the iSCSI target listens off loopback only with `--allow-external-iscsi-bind`, which requires CHAP
   (`--iscsi-chap-username`, `--iscsi-chap-secret`) for normal sessions; discovery sessions are not authenticated, so
@@ -769,11 +792,45 @@ A deleted name is never created again. To delete the restored volume `v2`:
 
 4. **Remove the volume from the cluster spec** (edit it as root, as in section 2), restart blockmaster, and remove the
    settings file on the host that runs the volume now. On a host the volume moved away from (appendix B step 3), the
-   file is already gone. If it was the last volume, leave the `volumes:` key with no entries (`volumes: []`):
+   file is already gone. If it was the last volume, leave the `volumes:` key with no entries (`volumes: []`).
+
+   First, on that host, remove the volume's local data. The delete removes the volume from SeaweedFS only: its
+   holder's directory `<durable root>/v2-<id8>` stays on the host, about the volume's size. Remove exactly the
+   directory the delete's answer names (`"volume":"v2-<id8>"`), and only while the unit is not running. Set
+   `expected_mount` to the mount point configured for the durable filesystem at setup (section 0, step 3). Use `/`
+   only if you configured the volume to use the root filesystem.
 
    ```sh
-   sudo rm /etc/sw-block/volumes/v2.env
+   expected_mount='<configured mount point>'
+   state=$(systemctl is-active sw-blockvolume@v2)
+   case "$state" in
+     inactive|failed)
+       root=$(sudo systemd-run --quiet --wait --pipe --collect --uid=sw-block --gid=sw-block \
+         --property=EnvironmentFile=/etc/sw-block/volumes/v2.env /usr/bin/printenv SWB_DURABLE_ROOT) &&
+       test -n "$root" && sudo test -d "$root" &&
+       mounted_at=$(sudo findmnt --noheadings --list --output TARGET --target "$root") &&
+       test "$mounted_at" = "$expected_mount" &&
+       dir="$root/v2-<id8>" &&
+       {
+         if sudo test -d "$dir" && sudo test ! -L "$dir"; then
+           sudo rm -rf --one-file-system -- "$dir"
+         else
+           sudo test ! -e "$dir" && sudo test ! -L "$dir"
+         fi
+       } && sudo rm /etc/sw-block/volumes/v2.env ||
+       echo "cleanup incomplete: check the expected mount, the data directory and /etc/sw-block/volumes/v2.env" ;;
+     *) echo "unit is $state: nothing removed" ;;
+   esac
    ```
+
+   The transient unit reads `SWB_DURABLE_ROOT` with the same `EnvironmentFile` quoting rules as the holder. The
+   snippet checks that the durable root is on the expected mount before removing anything. If the filesystem is
+   missing, mount it and rerun. If removing the settings file fails after the directory is gone, fix the cause and
+   rerun. With the expected filesystem mounted, the snippet skips the absent directory and retries the settings file.
+
+   Never remove a directory the answer did not name: another volume's directory beside it is live data.
+   `ops workspace show` answers `volume is being deleted` for `v2` until blockmaster retires the volume (step 3;
+   never in v1.1.0); that does not stop this removal.
 
 5. **(v1.1.0 only) Remove the leftover list pages** (section 12). From v1.1.1 the delete removes them itself. On
    v1.1.0 this step is needed only if a snapshot of the volume was deleted; otherwise there is nothing to remove,
@@ -1180,8 +1237,8 @@ Exit codes differ per command, and each command's `--help` states them. Most com
 
 ## 11. Waits an operator meets
 
-Three waits in v1.1.x look like a failure but are not. None of them loses data. Each entry says what you see and what
-to do.
+These waits and limits in v1.1.x look like a failure but are not. None of them loses data. Each entry says what you
+see and what to do.
 
 ### Before a volume delete: the lease horizon
 
@@ -1251,6 +1308,59 @@ undeletable and keeps its chunks.
 
 This step is needed until the volume delete also releases the source named in the volume's master record; once it
 does, the step is needed only with a blockmaster older than that change.
+
+### Before a restore: at most 4 restore targets per snapshot
+
+A snapshot keeps at most 4 restore targets, and all snapshots of one volume together at most 16. A target counts
+until it is released from its source.
+
+**What you see:** the next `ops chunk restore` from that snapshot answers:
+
+```text
+outcome_unknown: rpc error: code = Unavailable desc = create volume: created, store not ready; retry: layout store not ready: layout: snapshot has the most restore targets: snapshot "snapA" has 4; delete a restore target, or make it independent (release it), first; recover the same operation by its replay key or poll its existing handle; do not start another operation
+```
+
+With 16 targets across the volume's snapshots, the middle reads `the volume's snapshots have 16` instead.
+
+**What you do:** if the snapshot has 4 targets, free one from that snapshot. If the volume has 16 targets across
+its snapshots, free one from any snapshot of that volume. Then run the same restore again with the same
+`--request-id`. To free a target:
+
+- delete it (section 11, "Before a volume delete"), then release it from its source, before you remove it from the
+  cluster spec (section 6, step 4). Once blockmaster retires it (from v1.1.1), no command can release it (see
+  "After deleting a restored volume"):
+
+  ```sh
+  sw-block ops chunk release --master 127.0.0.1:9180 --source v1 --target v2 --chunk-filer 127.0.0.1:18888
+  ```
+
+  It answers `"state":"released"`.
+- or, for a target you keep, release it once it no longer names any of the source's chunks (every block it reads
+  from the source has been copied into its own chunks). Until then the release answers `target_live` and changes
+  nothing.
+
+The refused restore has already created its target in blockmaster (`created, store not ready`), but the target is
+not yet a restore target of the snapshot: it does not count toward the limit (`ops chunk snapshots` still lists the
+other 4), and `ops workspace show` for it answers `workspace: created, store not ready`. Run the same restore with
+the same `--request-id` once a target is free; it then answers with the target's directory as usual. If you no longer
+want that restore, `volume-delete` cannot remove the target (it answers `volume_not_found`: its storage was never
+created); leave it, as for a restore target you never restored into (section 6).
+
+### After a blockmaster restart: holders keep serving if it answers in time
+
+A holder renews its volume's lease with blockmaster. Between renewals it sleeps a third of the time its lease has
+left, at least 50 ms and at most 10 s, and it does the same after a renewal that failed. It stops serving (fences)
+when the lease runs out without a successful renewal: with the default settings, 20 s after the start of its last
+successful renewal. So blockmaster must serve again and answer before then. The budget, and what changes it, is
+"The restart budget" in section 2.
+
+**What you see:** while blockmaster is away, holders log failed renewals and keep serving. Once it serves again,
+each holder renews at its next wake. Until a volume's holder has renewed, `ops workspace show` reports
+blockmaster's own lease deadline for it, set when blockmaster loaded its state (that time plus the 30 s lease), not
+the deadline the holder works to.
+
+**What you do:** nothing, if blockmaster serves again within the budget. A holder that fenced exits 75 and its unit
+starts it again 5 s later (section 2).
 
 ## 12. Known limitations
 

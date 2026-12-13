@@ -54,6 +54,9 @@ type AuthorityRebuildRuntime interface {
 	ExecuteRebuild(ctx context.Context, req AuthorityRebuildRuntimeRequest) (AuthorityRebuildRuntimeResult, error)
 }
 
+// FromLSN, when set, is the first LSN to send (the replica's durable end + 1,
+// as the engine emits it): the catch-up starts after FromLSN - 1, and a
+// replica with an epoch table refuses it unless its durable end is that LSN.
 type AuthorityRebuildRuntimeRequest struct {
 	VolumeName            string   `json:"volumeName"`
 	VolumeID              string   `json:"volumeID"`

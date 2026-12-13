@@ -114,6 +114,17 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			return flushStatus
 		}
 	}
+	// A failure from here on can come after the reply's attributes were
+	// recorded: the kernel never gets them and keeps the ones it has. Those
+	// of a resize stay unknown until all of it succeeded, and count from then.
+	resized := false
+	defer func() {
+		if code != fuse.OK {
+			wfs.distrustKernelAttr(input.NodeId)
+		} else if resized {
+			wfs.noteKernelAttr(input.NodeId, &out.Attr)
+		}
+	}()
 	if fh != nil {
 		if _, ok := input.GetSize(); ok && path != "" && (!wfs.option.WritebackCache || wfs.option.NfsExport) {
 			// A size change is stored before the reply, as it is without an
@@ -201,6 +212,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 				fh.entryChunkGroup.SetChunks(chunks)
 			}
 		}
+		if size > oldFileSize && fh != nil {
+			fh.noteGrow()
+		}
 		truncNow := time.Now()
 		entry.Attributes.Mtime = truncNow.Unix()
 		entry.Attributes.MtimeNs = int32(truncNow.Nanosecond())
@@ -224,6 +238,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 
 	}
 
+	modeBefore := entry.GetAttributes().GetFileMode()
 	if code := wfs.applySetAttr(path, input, entry); code != fuse.OK {
 		return code
 	}
@@ -239,8 +254,19 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	wfs.setAttrByPbEntry(&out.Attr, input.NodeId, entry, !includeSize)
 	wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
 	applyUnlinkedNlink(&out.Attr, path)
+	if includeSize {
+		// The flush or the save of the new size comes after the handle's
+		// locks: an open meanwhile serves it, and the kernel has the old one.
+		wfs.distrustKernelAttr(input.NodeId)
+		resized = true
+	}
 
 	if fh != nil {
+		fh.pendingAttrs |= input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME)
+		if entry.GetAttributes().GetFileMode() != modeBefore {
+			// a chown that cleared the set-id bits
+			fh.pendingAttrs |= fuse.FATTR_MODE
+		}
 		fh.dirtyMetadata = true
 		if includeSize {
 			fh.dirtyContent = true
@@ -360,9 +386,6 @@ func (wfs *WFS) setAttrByPbEntry(out *fuse.Attr, inode uint64, entry *filer_pb.E
 	if entry == nil {
 		return
 	}
-	if entry.Attributes != nil && entry.Attributes.Inode != 0 {
-		out.Ino = entry.Attributes.Inode
-	}
 	if calculateSize {
 		out.Size = filer.FileSize(entry)
 	}
@@ -393,6 +416,7 @@ func (wfs *WFS) setAttrByPbEntry(out *fuse.Attr, inode uint64, entry *filer_pb.E
 	out.Uid = entry.Attributes.Uid
 	out.Gid = entry.Attributes.Gid
 	out.Rdev = entry.Attributes.Rdev
+	wfs.noteKernelAttr(inode, out)
 }
 
 func (wfs *WFS) setAttrByFilerEntry(out *fuse.Attr, inode uint64, entry *filer.Entry) {
@@ -425,6 +449,7 @@ func (wfs *WFS) setAttrByFilerEntry(out *fuse.Attr, inode uint64, entry *filer.E
 	out.Uid = entry.Attr.Uid
 	out.Gid = entry.Attr.Gid
 	out.Rdev = entry.Attr.Rdev
+	wfs.noteKernelAttr(inode, out)
 }
 
 func (wfs *WFS) outputPbEntry(out *fuse.EntryOut, inode uint64, entry *filer_pb.Entry) {

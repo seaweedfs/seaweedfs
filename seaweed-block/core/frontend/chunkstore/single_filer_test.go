@@ -14,8 +14,6 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/connectivity"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
@@ -230,7 +228,7 @@ func refusedAtBound(t *testing.T, what string, c *SWFS) {
 
 // The configured filer passes only as the one filer of its group, listed by
 // a master, in a round where every master answered; also when it registers
-// only after a few rounds.
+// only after a few rounds, or serves only after the census began.
 func TestCheckSingleFilerPasses(t *testing.T) {
 	shortBounds(t)
 	c, ms := cluster(t, "g1", lists("self"))
@@ -248,6 +246,33 @@ func TestCheckSingleFilerPasses(t *testing.T) {
 	c, _ = cluster(t, "", lists("self"), lists("self"))
 	if err := c.CheckSingleFiler(context.Background()); err != nil {
 		t.Fatalf("two masters, both favourable: %v", err)
+	}
+	// The filer may still be starting: its configuration is read again
+	// until it serves.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	filer := lis.Addr().String()
+	_ = lis.Close()
+	_, port, _ := net.SplitHostPort(filer)
+	late := &configFiler{masters: []string{startMaster(t, &nodesMaster{filers: []string{"127.0.0.1:8888." + port}})}}
+	if c, err = DialSWFS(SWFSConfig{FilerGRPC: filer}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	result := make(chan error, 1)
+	go func() { result <- c.CheckSingleFiler(context.Background()) }()
+	time.Sleep(300 * time.Millisecond)
+	if lis, err = net.Listen("tcp", filer); err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	filerpb.RegisterSeaweedFilerServer(srv, late)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	if err := <-result; err != nil {
+		t.Fatalf("a filer that serves only after the census began: %v", err)
 	}
 	// Every configured master must answer; a healthy leader cannot hide
 	// an unreachable or partitioned former leader.
@@ -500,9 +525,11 @@ func TestCheckSingleFilerKeepsTransportCause(t *testing.T) {
 	shortBounds(t)
 	t.Run("configuration", func(t *testing.T) {
 		c, _ := startConfigFiler(t, &configFiler{err: status.Error(codes.Unavailable, "filer unavailable")})
+		start := time.Now()
 		err := c.CheckSingleFiler(context.Background())
-		if !errors.Is(err, ErrNotSingleFiler) || status.Code(err) != codes.Unavailable {
-			t.Fatalf("lost configuration failure provenance: %v", err)
+		// The filer answered: its own Unavailable is not read again.
+		if !errors.Is(err, ErrNotSingleFiler) || status.Code(err) != codes.Unavailable || time.Since(start) >= singleFilerWait {
+			t.Fatalf("lost configuration failure provenance: %v after %s; want the filer's answer at once", err, time.Since(start))
 		}
 	})
 	t.Run("master-round", func(t *testing.T) {
@@ -515,8 +542,15 @@ func TestCheckSingleFilerKeepsTransportCause(t *testing.T) {
 	})
 }
 
-// Use a real failed connection, not a health RPC returning a status code.
+// Use a real failed connection, not a health RPC returning a status code:
+// the census's own read of the filer fails (nothing can be dialed at the
+// address), then the caller's context or the internal window ends while the
+// census waits to read again.
 func TestCheckSingleFilerTransientFailureKeepsCallerCause(t *testing.T) {
+	retry := singleFilerRetry
+	singleFilerRetry = time.Minute
+	defer func() { singleFilerRetry = retry }()
+	const after = 100 * time.Millisecond
 	for _, mode := range []string{"cancel", "deadline", "marked progress window", "internal window"} {
 		t.Run(mode, func(t *testing.T) {
 			c, err := DialSWFS(SWFSConfig{FilerGRPC: deadAddress(t)})
@@ -524,38 +558,23 @@ func TestCheckSingleFilerTransientFailureKeepsCallerCause(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			wait, stop := context.WithTimeout(context.Background(), 5*time.Second)
-			defer stop()
-			c.conn.Connect()
-			for {
-				state := c.conn.GetState()
-				if state == connectivity.TransientFailure {
-					break
-				}
-				if !c.conn.WaitForStateChange(wait, state) {
-					t.Fatalf("connection never failed: %v", wait.Err())
-				}
-			}
-			ctx := context.Background()
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
 			var want error
 			switch mode {
 			case "cancel":
-				next, cancel := context.WithCancel(ctx)
-				cancel()
-				ctx = next
+				time.AfterFunc(after, func() { cancel(context.Canceled) })
 				want = context.Canceled
 			case "deadline":
-				next, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
-				defer cancel()
+				next, stop := context.WithTimeout(ctx, after)
+				defer stop()
 				ctx = next
 				want = context.DeadlineExceeded
 			case "marked progress window":
-				next, cancel := context.WithCancelCause(ctx)
-				cancel(ErrSingleFilerWindowExpired)
-				ctx = next
+				time.AfterFunc(after, func() { cancel(ErrSingleFilerWindowExpired) })
 			case "internal window":
 				old := singleFilerWait
-				singleFilerWait = time.Millisecond
+				singleFilerWait = after
 				defer func() { singleFilerWait = old }()
 			}
 			err = c.CheckSingleFiler(ctx)
@@ -592,36 +611,34 @@ func TestDialBCatalogKeepsCallerCause(t *testing.T) {
 	}
 }
 
-// Hold the actual gRPC dial in Connecting until after the configuration RPC
-// ends. No TransientFailure transition can rescue the classification.
+// Hold the census's own gRPC dial in Connecting until after the
+// configuration RPC ends: the filer accepts the TCP connection but never
+// sends its HTTP/2 preface, and the dial cannot fail before its 20 s connect
+// deadline. No TransientFailure transition can rescue the classification.
 func TestCheckSingleFilerSlowDialOrdering(t *testing.T) {
 	old := singleFilerWait
-	singleFilerWait = 40 * time.Millisecond
+	singleFilerWait = 400 * time.Millisecond
 	defer func() { singleFilerWait = old }()
 	for _, mode := range []string{"internal window", "progress window", "caller cancel", "caller deadline", "caller custom deadline"} {
 		t.Run(mode, func(t *testing.T) {
-			started := make(chan struct{}, 1)
-			conn, err := grpc.NewClient("passthrough:///held-dial:1", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-				select {
-				case started <- struct{}{}:
-				default:
-				}
-				<-ctx.Done()
-				return nil, ctx.Err()
-			}))
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer conn.Close()
-			c := &SWFS{cfg: SWFSConfig{FilerGRPC: "held-dial:1"}, conn: conn, fc: filerpb.NewSeaweedFilerClient(conn)}
+			defer lis.Close()
+			held := make(chan net.Conn, 1)
+			go func() {
+				if conn, err := lis.Accept(); err == nil {
+					held <- conn
+				}
+			}()
+			c, err := DialSWFS(SWFSConfig{FilerGRPC: lis.Addr().String()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
 			bound, stop := context.WithTimeout(context.Background(), 5*time.Second)
 			defer stop()
-			conn.Connect()
-			select {
-			case <-started:
-			case <-bound.Done():
-				t.Fatal("dial did not start")
-			}
 			ctx, cancel := context.WithCancelCause(context.Background())
 			defer cancel(nil)
 			var want error
@@ -631,13 +648,19 @@ func TestCheckSingleFilerSlowDialOrdering(t *testing.T) {
 				if mode == "caller custom deadline" {
 					cause = customDeadline
 				}
-				next, stop := context.WithTimeoutCause(ctx, 20*time.Millisecond, cause)
+				next, stop := context.WithTimeoutCause(ctx, 200*time.Millisecond, cause)
 				defer stop()
 				ctx = next
 				want = context.DeadlineExceeded
 			}
 			result := make(chan error, 1)
 			go func() { result <- c.CheckSingleFiler(ctx) }()
+			select {
+			case conn := <-held:
+				defer conn.Close()
+			case <-bound.Done():
+				t.Fatal("dial did not start")
+			}
 			switch mode {
 			case "progress window":
 				cancel(ErrSingleFilerWindowExpired)
@@ -649,9 +672,6 @@ func TestCheckSingleFilerSlowDialOrdering(t *testing.T) {
 			case err = <-result:
 			case <-bound.Done():
 				t.Fatal("configuration call did not end")
-			}
-			if state := conn.GetState(); state != connectivity.Connecting {
-				t.Fatalf("dial state=%v, want Connecting", state)
 			}
 			if !errors.Is(err, ErrNotSingleFiler) {
 				t.Fatalf("lost census refusal: %v", err)

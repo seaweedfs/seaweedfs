@@ -2935,11 +2935,20 @@ func (x *TouchAccessTimeResponse) GetUpdated() bool {
 }
 
 type AppendToEntryRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Directory     string                 `protobuf:"bytes,1,opt,name=directory,proto3" json:"directory,omitempty"`
-	EntryName     string                 `protobuf:"bytes,2,opt,name=entry_name,json=entryName,proto3" json:"entry_name,omitempty"`
-	Chunks        []*FileChunk           `protobuf:"bytes,3,rep,name=chunks,proto3" json:"chunks,omitempty"`
-	ChunkAuth     map[string]string      `protobuf:"bytes,4,rep,name=chunk_auth,json=chunkAuth,proto3" json:"chunk_auth,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // see CreateEntryRequest.chunk_auth
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Directory string                 `protobuf:"bytes,1,opt,name=directory,proto3" json:"directory,omitempty"`
+	EntryName string                 `protobuf:"bytes,2,opt,name=entry_name,json=entryName,proto3" json:"entry_name,omitempty"`
+	Chunks    []*FileChunk           `protobuf:"bytes,3,rep,name=chunks,proto3" json:"chunks,omitempty"`
+	ChunkAuth map[string]string      `protobuf:"bytes,4,rep,name=chunk_auth,json=chunkAuth,proto3" json:"chunk_auth,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // see CreateEntryRequest.chunk_auth
+	// Refuse the append, storing nothing, with NotFound when the entry does
+	// not exist (instead of creating it), or with FailedPrecondition when
+	// expected_inode is non-zero and the stored entry's inode differs (a
+	// delete and recreate at the name). With either field set, the handler
+	// returns these two codes for a refused condition only.
+	// A filer that checks them reports "append-conditions" in
+	// GetFilerConfigurationResponse.capabilities.
+	MustExist     bool   `protobuf:"varint,5,opt,name=must_exist,json=mustExist,proto3" json:"must_exist,omitempty"`
+	ExpectedInode uint64 `protobuf:"varint,6,opt,name=expected_inode,json=expectedInode,proto3" json:"expected_inode,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3002,10 +3011,26 @@ func (x *AppendToEntryRequest) GetChunkAuth() map[string]string {
 	return nil
 }
 
+func (x *AppendToEntryRequest) GetMustExist() bool {
+	if x != nil {
+		return x.MustExist
+	}
+	return false
+}
+
+func (x *AppendToEntryRequest) GetExpectedInode() uint64 {
+	if x != nil {
+		return x.ExpectedInode
+	}
+	return 0
+}
+
 type AppendToEntryResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Set when the filer checked must_exist and expected_inode.
+	ConditionsChecked bool `protobuf:"varint,1,opt,name=conditions_checked,json=conditionsChecked,proto3" json:"conditions_checked,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *AppendToEntryResponse) Reset() {
@@ -3036,6 +3061,13 @@ func (x *AppendToEntryResponse) ProtoReflect() protoreflect.Message {
 // Deprecated: Use AppendToEntryResponse.ProtoReflect.Descriptor instead.
 func (*AppendToEntryResponse) Descriptor() ([]byte, []int) {
 	return file_filer_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *AppendToEntryResponse) GetConditionsChecked() bool {
+	if x != nil {
+		return x.ConditionsChecked
+	}
+	return false
 }
 
 type DeleteEntryRequest struct {
@@ -8060,18 +8092,22 @@ const file_filer_proto_rawDesc = "" +
 	"\x0fclient_atime_ns\x18\x03 \x01(\x03R\rclientAtimeNs\"a\n" +
 	"\x17TouchAccessTimeResponse\x12,\n" +
 	"\x12persisted_atime_ns\x18\x01 \x01(\x03R\x10persistedAtimeNs\x12\x18\n" +
-	"\aupdated\x18\x02 \x01(\bR\aupdated\"\x8c\x02\n" +
+	"\aupdated\x18\x02 \x01(\bR\aupdated\"\xd2\x02\n" +
 	"\x14AppendToEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x1d\n" +
 	"\n" +
 	"entry_name\x18\x02 \x01(\tR\tentryName\x12+\n" +
 	"\x06chunks\x18\x03 \x03(\v2\x13.filer_pb.FileChunkR\x06chunks\x12L\n" +
 	"\n" +
-	"chunk_auth\x18\x04 \x03(\v2-.filer_pb.AppendToEntryRequest.ChunkAuthEntryR\tchunkAuth\x1a<\n" +
+	"chunk_auth\x18\x04 \x03(\v2-.filer_pb.AppendToEntryRequest.ChunkAuthEntryR\tchunkAuth\x12\x1d\n" +
+	"\n" +
+	"must_exist\x18\x05 \x01(\bR\tmustExist\x12%\n" +
+	"\x0eexpected_inode\x18\x06 \x01(\x04R\rexpectedInode\x1a<\n" +
 	"\x0eChunkAuthEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x17\n" +
-	"\x15AppendToEntryResponse\"\xae\x05\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"F\n" +
+	"\x15AppendToEntryResponse\x12-\n" +
+	"\x12conditions_checked\x18\x01 \x01(\bR\x11conditionsChecked\"\xae\x05\n" +
 	"\x12DeleteEntryRequest\x12\x1c\n" +
 	"\tdirectory\x18\x01 \x01(\tR\tdirectory\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12$\n" +

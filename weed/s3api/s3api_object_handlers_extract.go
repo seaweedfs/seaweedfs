@@ -132,6 +132,8 @@ func (s3a *S3ApiServer) extractZipObject(w http.ResponseWriter, r *http.Request,
 			s3err.WriteErrorResponse(w, r, s3err.ErrContentSHA256Mismatch)
 		} else if errors.Is(err, errDecodedLengthExceeded) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+		} else if errors.Is(err, errDecodedLengthShort) {
+			s3err.WriteErrorResponse(w, r, s3err.ErrIncompleteBody)
 		} else {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		}

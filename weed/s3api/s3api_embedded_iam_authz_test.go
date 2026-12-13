@@ -88,6 +88,19 @@ func TestAuthorizeIamActionDeniesUngrantedIdentity(t *testing.T) {
 		iam.AuthorizeIamAction(iamPostRequest(""), identity, "CreateUser", "victim"))
 }
 
+// GetAccessKeyLastUsed names no user, only a key that may belong to anyone, so it is
+// not self-service: it reveals a key's owner only to admins and explicit grantees.
+func TestAuthorizeIamActionGetAccessKeyLastUsedNeedsGrant(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	powerUser := &Identity{Name: "power_user", PolicyNames: []string{"PowerUserPolicy"}}
+	iamOperator := &Identity{Name: "iam_operator", PolicyNames: []string{"IamAdminPolicy"}}
+	admin := &Identity{Name: "admin", Actions: []Action{s3_constants.ACTION_ADMIN}}
+
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), powerUser, "GetAccessKeyLastUsed", ""))
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), iamOperator, "GetAccessKeyLastUsed", ""))
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), admin, "GetAccessKeyLastUsed", ""))
+}
+
 // A configured anonymous identity must not slip in through the self-service
 // carve-out, which would otherwise hand it the caller-implied user name.
 func TestAuthorizeIamActionDeniesAnonymous(t *testing.T) {
