@@ -197,14 +197,16 @@ func readBundleProcIdentity(pid string) (bundleProcIdentity, error) {
 	return bundleProcIdentity{start: fields[19], exe: exe}, nil
 }
 
-// bundleEnvSecrets returns, as JSON, the environment entries whose names
-// are credential keys (the iSCSI CHAP secret, for one), for discovery.
+// bundleEnvSecrets returns, as JSON, every value of the environment
+// entries whose names are credential keys (the iSCSI CHAP secret, for one),
+// for discovery. A name may appear more than once, and which value a
+// program takes depends on how it reads it: all are kept.
 func bundleEnvSecrets(raw []byte) []byte {
-	found := map[string]string{}
+	found := map[string][]string{}
 	for _, kv := range strings.Split(string(raw), "\x00") {
 		k, v, ok := strings.Cut(kv, "=")
 		if ok && v != "" && bundleSensitiveKey(k) {
-			found[k] = v
+			found[k] = append(found[k], v)
 		}
 	}
 	out, _ := json.Marshal(found)
