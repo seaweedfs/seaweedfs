@@ -853,13 +853,8 @@ func (p *ReplicaPeer) setState(next ReplicaState, healSeen *uint64) bool {
 	if healSeen != nil && *healSeen != p.degrades {
 		refused := p.rebuildRefused
 		p.mu.Unlock()
-		if refused != "" {
-			log.Printf("replication: peer %s heal dropped: its rebuild was refused (%s) after the heal began",
-				p.target.ReplicaID, refused)
-		} else {
-			log.Printf("replication: peer %s heal dropped: the peer moved to %s while the heal reconciled",
-				p.target.ReplicaID, prev)
-		}
+		log.Printf("replication: peer %s heal dropped: a degrade reached the peer after the heal began (now %s, rebuild refused %q)",
+			p.target.ReplicaID, prev, refused)
 		return false
 	}
 	if !replicaStateTransitionAllowed(prev, next) {
