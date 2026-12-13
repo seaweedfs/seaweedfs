@@ -35,6 +35,12 @@ git clone https://github.com/seaweedfs/seaweedfs && cd seaweedfs/seaweed-block
 git checkout <commit>   # the commit your binaries come from
 ```
 
+That is the SeaweedFS repository, which holds Seaweed Block from v1.1.2. For
+binaries from v1.1.1 or earlier (a commit of the standalone repository), use
+`git clone https://github.com/seaweedfs/seaweed-block && cd seaweed-block`
+instead, and `https://raw.githubusercontent.com/seaweedfs/seaweed-block/<full-commit-id>/`
+for the downloads below.
+
 `<commit>` is the commit in your image tag (`sha-<commit>`) or the one you
 built. Without git, download the same paths from
 `https://raw.githubusercontent.com/seaweedfs/seaweedfs/<full-commit-id>/seaweed-block/`

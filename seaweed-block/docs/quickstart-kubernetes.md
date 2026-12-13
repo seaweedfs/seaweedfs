@@ -84,7 +84,8 @@ iscsiadm: No active sessions.
 > blockvolume pod cannot start: it cannot create `/run/sw-block` as uid 65532,
 > and its node TLS Secret must also be found in the app's namespace. Use the
 > first release that contains both fixes; its release notes name them. This
-> procedure is validated only on that release.
+> procedure was validated on that release, v1.1.1; the later release the
+> example below names has not been run through it.
 
 Run everything from a checkout of the **release tag** you install, so the chart,
 the scripts and the images match. Set `TAG` to that release:
