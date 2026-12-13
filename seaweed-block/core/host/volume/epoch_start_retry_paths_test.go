@@ -429,12 +429,34 @@ func TestAStreamFactBetweenRecoveryAndReplicationIsNotLost(t *testing.T) {
 	r.h.replicationMu.Lock()
 	r.h.replication = nil // not yet published
 	r.h.replicationMu.Unlock()
-	r.h.BlockLocalReadiness("test: storage recovery pending")
+	r.h.BlockLocalReadiness("test: storage recovery pending")  // as the binary does at start with a durable root,
+	r.h.AwaitReplicationPublication()                          // with admission waiting for the publication
 	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xaa))) // parked on readiness
 	r.h.ClearLocalReadinessBlock()                             // the durable startup step: storage recovered
 	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xbb))) // the stream, before replication is published
 	r.h.SetReplicationVolume(r.rv)                             // publication; drains the readiness slot
 	if got, ok := r.rv.PeerExpectedStore("r2"); !ok || got != storage.StoreIDFromBytes(storeID(0xbb)) {
 		t.Fatalf("after replication was published, peer r2 store %x (present %v); want the newest fact's bb.. installed", got[:2], ok)
+	}
+}
+
+// The control: once replication is published (and readiness clear), a fact
+// installs at once; the publication gate does not hold it.
+func TestAFactAfterReplicationPublicationInstalls(t *testing.T) {
+	r := newRetryRig(t)
+	r.installTable(t)
+	r.h.replicationMu.Lock()
+	r.h.replication = nil
+	r.h.replicationMu.Unlock()
+	r.h.BlockLocalReadiness("test: storage recovery pending")
+	r.h.AwaitReplicationPublication()
+	r.h.ClearLocalReadinessBlock()
+	if blocked, reason := r.h.localReadinessBlock(); !blocked || reason != "awaiting replication publication" {
+		t.Fatalf("before the publication readiness is blocked=%v (%q); want blocked awaiting the publication", blocked, reason)
+	}
+	r.h.SetReplicationVolume(r.rv)
+	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xbb)))
+	if got, ok := r.rv.PeerExpectedStore("r2"); !ok || got != storage.StoreIDFromBytes(storeID(0xbb)) {
+		t.Fatalf("a fact after the publication installed %x (present %v); want bb..", got[:2], ok)
 	}
 }

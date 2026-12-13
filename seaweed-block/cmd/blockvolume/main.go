@@ -713,6 +713,11 @@ func runVolume(f flags, exits *processExit) int {
 	}
 	if f.durableRoot != "" {
 		h.BlockLocalReadiness("awaiting durable recovery")
+		// Admission also waits for the replication volume, published after
+		// recovery (SetReplicationVolume below): a fact accepted between the
+		// recovery clearing readiness and the publication is deferred, not
+		// applied with no replication volume.
+		h.AwaitReplicationPublication()
 	}
 	h.Start()
 

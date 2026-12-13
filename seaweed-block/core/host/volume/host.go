@@ -253,6 +253,10 @@ type Host struct {
 	assignmentEndpointWarning atomic.Value // diagnostic string; never an admission guard
 	localReadinessBlocked     atomic.Bool
 	localReadinessReason      atomic.Value // string
+	// awaitingReplication: durable admission stays blocked until
+	// SetReplicationVolume publishes the replication volume (see
+	// AwaitReplicationPublication).
+	awaitingReplication atomic.Bool
 	// localRecoveryReason is the typed reason local durable recovery
 	// failed (#133); empty when none or unclassified.
 	localRecoveryReason atomic.Value // string
@@ -428,8 +432,23 @@ func (h *Host) ClearLocalReadinessBlock() {
 	h.localRecoveryReason.Store("")
 }
 
+// AwaitReplicationPublication keeps durable admission (local readiness)
+// blocked until SetReplicationVolume publishes a replication volume, also
+// once ClearLocalReadinessBlock has run: a fact arriving before the
+// publication is deferred and drained after it, one arriving after it
+// installs its peers. A host that never publishes a replication volume (no
+// replication by design) does not call it, and readiness clears at once.
+func (h *Host) AwaitReplicationPublication() {
+	h.readinessReplayMu.Lock()
+	defer h.readinessReplayMu.Unlock()
+	h.awaitingReplication.Store(true)
+}
+
 func (h *Host) localReadinessBlock() (bool, string) {
 	if !h.localReadinessBlocked.Load() {
+		if h.awaitingReplication.Load() {
+			return true, "awaiting replication publication"
+		}
 		return false, ""
 	}
 	reason, _ := h.localReadinessReason.Load().(string)
@@ -463,6 +482,12 @@ func (h *Host) SetReplicationVolume(rv *replication.ReplicationVolume) {
 	}
 	h.setReplicationLocked(rv)
 	h.replicationMu.Unlock()
+	// Published: admission no longer waits for it. Cleared under
+	// readinessReplayMu (the section of an apply's readiness decision), then
+	// the slot is drained.
+	h.readinessReplayMu.Lock()
+	h.awaitingReplication.Store(false)
+	h.readinessReplayMu.Unlock()
 	h.replayLocalReadinessFactIfReady()
 }
 
