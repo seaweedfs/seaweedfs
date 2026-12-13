@@ -488,6 +488,13 @@ func (h *Host) noteApply(expect uint64) (uint64, bool) {
 	return h.applySeq, true
 }
 
+// staleApply reports whether a fact was applied since apply sequence expect.
+func (h *Host) staleApply(expect uint64) bool {
+	h.epochStartRetryMu.Lock()
+	defer h.epochStartRetryMu.Unlock()
+	return h.applySeq != expect
+}
+
 // retainEpochStartRetry keeps a fact whose epoch-start admission was refused
 // at apply sequence seq, for its retry, only if nothing was applied since:
 // an older attempt that finishes late does not replace what a newer fact
@@ -1139,6 +1146,13 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	// newer fact starts. No caller holds a host lock while calling.
 	h.applyMu.Lock()
 	defer h.applyMu.Unlock()
+	// A kept fact's replay is checked first, before anything is written: a
+	// stale one (another fact applied since it was kept) changes no gate
+	// (the ack profile, the store-readiness gate, the self assignment).
+	if expect != 0 && h.staleApply(expect) {
+		h.log.Printf("blockvolume: volume %s kept epoch %d fact superseded by a newer apply — not replayed", h.cfg.VolumeID, fact.Epoch)
+		return
+	}
 	// Record the fact's epoch before it acts (see factEpochSeen).
 	h.selfFenceMu.Lock()
 	if fact.GetEpoch() > h.factEpochSeen {

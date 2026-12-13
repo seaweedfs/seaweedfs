@@ -111,10 +111,17 @@ func retryPaths() []retryPath {
 		{"endpoint change", func(r *retryRig) *control.AssignmentFact {
 			return line(2, "r2", r.addrs[1], 2, storeID(0xaa))
 		}, func(t *testing.T, r *retryRig) {
+			found := false
 			for _, p := range r.rv.PeerStatuses() {
-				if p.ReplicaID == "r2" && (p.EndpointVersion != 2 || p.DataAddr != r.addrs[1]) {
-					t.Fatalf("r2 at endpoint version %d %s; want the newer 2 %s", p.EndpointVersion, p.DataAddr, r.addrs[1])
+				if p.ReplicaID == "r2" {
+					found = true
+					if p.EndpointVersion != 2 || p.DataAddr != r.addrs[1] {
+						t.Fatalf("r2 at endpoint version %d %s; want the newer 2 %s", p.EndpointVersion, p.DataAddr, r.addrs[1])
+					}
 				}
+			}
+			if !found {
+				t.Fatal("r2 is missing from the replica set")
 			}
 		}},
 		{"new replica set", func(r *retryRig) *control.AssignmentFact {
@@ -188,5 +195,32 @@ func TestAReplayPastItsCheckIsNotOvertakenByANewerFact(t *testing.T) {
 			}
 			path.check(t, r)
 		})
+	}
+}
+
+// A stale replay (another fact applied since it was kept) changes no gate: a
+// newer fact that set an ack-profile refusal and installed a replacement
+// peer store keeps both after the old fact's retry.
+func TestAStaleReplayLeavesTheAdmissionGates(t *testing.T) {
+	r := newRetryRig(t)
+	older := line(1, "r2", r.addrs[0], 1, storeID(0xaa)) // the host's own ack profile
+	r.h.applyFact(older)                                 // refused (no epoch table yet), kept
+	if r.h.epochStartRetryFact == nil {
+		t.Fatal("the refused fact was not kept")
+	}
+	r.installTable(t)
+	newer := line(1, "r2", r.addrs[0], 1, storeID(0xbb))
+	newer.AckProfile = "sync-quorum" // another profile than the host's: the line is refused service
+	r.h.applyFact(newer)
+	refusal := r.h.AckProfileRefusal()
+	if refusal == "" {
+		t.Fatal("the newer fact under another ack profile set no refusal")
+	}
+	r.h.retryEpochStart()
+	if got := r.h.AckProfileRefusal(); got != refusal {
+		t.Fatalf("the stale replay changed the ack-profile refusal to %q; want %q kept", got, refusal)
+	}
+	if got, _ := r.rv.PeerExpectedStore("r2"); got != storage.StoreIDFromBytes(storeID(0xbb)) {
+		t.Fatalf("the stale replay restored expected store %x; want the replacement bb..", got[:2])
 	}
 }
