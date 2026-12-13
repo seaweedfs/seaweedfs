@@ -239,8 +239,113 @@ func (f *timedBatchFiler) DeleteEntry(ctx context.Context, dir, name string, exp
 	return nil
 }
 
+// passCursor is what a cleaning pass left of the refusal history.
+type passCursor struct {
+	refusals uint8
+	stuck    cleanPosition
+}
+
+func passCursorOf(cat *BCatalog, v VolumeRef) passCursor {
+	cur := cat.cleaningCursor(v)
+	return passCursor{refusals: cur.refusals, stuck: cur.stuck}
+}
+
+// refusedPass reports whether a cleaning pass that ended with err was a
+// batch refused by a publication, which the next pass retries: the refusal
+// alone, counted by this pass.
+func refusedPass(err error, before, after passCursor) bool {
+	if !onlyRefusal(err) {
+		return false
+	}
+	// Each refusal is counted. Progress past the stuck page resets the count,
+	// so a pass may also end with a first refusal further on.
+	return after.refusals == before.refusals+1 ||
+		after.refusals == 1 && before.stuck.before(after.stuck)
+}
+
+// onlyRefusal reports whether every cause err carries is the refusal itself.
+func onlyRefusal(err error) bool {
+	if err == layout.ErrPrecondition {
+		return true
+	}
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok || len(joined.Unwrap()) == 0 {
+		return false
+	}
+	for _, e := range joined.Unwrap() {
+		if !onlyRefusal(e) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestRefusedPassIsOnlyACountedRefusal(t *testing.T) {
+	closeErr := errors.New("clean-end: filer unavailable")
+	at := func(refusals uint8, after string) passCursor {
+		return passCursor{refusals: refusals, stuck: cleanPosition{phase: 2, after: after}}
+	}
+	for _, tc := range []struct {
+		name          string
+		err           error
+		before, after passCursor
+		want          bool
+	}{
+		{"refusal counted by this pass", layout.ErrPrecondition, passCursor{}, at(1, "b"), true},
+		{"joined refusal counted by this pass", errors.Join(layout.ErrPrecondition, nil), at(1, "b"), at(2, "b"), true},
+		{"progress past the stuck page, then a refusal further on", layout.ErrPrecondition, at(1, "b"), at(1, "d"), true},
+		{"refusal whose close failed", errors.Join(layout.ErrPrecondition, closeErr), at(1, "b"), at(2, "b"), false},
+		{"refusal not counted by this pass", layout.ErrPrecondition, at(1, "b"), at(1, "b"), false},
+		{"close error alone", closeErr, at(1, "b"), at(2, "b"), false},
+		{"refusal wrapped with another cause", fmt.Errorf("%w: %w", layout.ErrPrecondition, closeErr), passCursor{}, at(1, "b"), false},
+	} {
+		if got := refusedPass(tc.err, tc.before, tc.after); got != tc.want {
+			t.Errorf("%s: refusedPass(%v, %+v, %+v) = %v, want %v", tc.name, tc.err, tc.before, tc.after, got, tc.want)
+		}
+	}
+}
+
+// intentBeforeBeginFiler lands a snapshot delete in the window between a pool
+// batch's HEAD read and its begin: the read returns first, so the batch is
+// prepared at the old generation and its begin finds the new one.
+type intentBeforeBeginFiler struct {
+	*timedBatchFiler
+	armed atomic.Bool
+	fired bool
+	land  func() error
+	err   error
+}
+
+func (f *intentBeforeBeginFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
+	if !f.fired && strings.Contains(dir, "/pool/") && strings.HasPrefix(name, "4-") {
+		f.armed.Store(true)
+	}
+	if name != layout.HeadName || !f.armed.Load() {
+		return f.timedBatchFiler.LookupEntry(ctx, dir, name)
+	}
+	// Candidate 4's tag read arms this; the next HEAD read is the batch's.
+	f.armed.Store(false)
+	e, err := f.timedBatchFiler.LookupEntry(ctx, dir, name)
+	if err != nil {
+		return nil, err
+	}
+	f.fired = true
+	f.err = f.land()
+	return e, nil
+}
+
 func TestMaintenanceFiveSecondBatchLetsSnapshotDeleteFinish(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { fiveSecondBatchSnapshotDelete(t, false) })
+}
+
+// A delete that lands between a batch's HEAD read and its begin refuses that
+// batch, and with it the pass; the next pass finishes the cleaning.
+func TestMaintenanceDeleteBeforeBatchBeginRefusesOnlyThatPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { fiveSecondBatchSnapshotDelete(t, true) })
+}
+
+func fiveSecondBatchSnapshotDelete(t *testing.T, beforeBegin bool) {
+	{
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		cat, ref, st, _ := cleanFixture(t)
@@ -267,6 +372,15 @@ func TestMaintenanceFiveSecondBatchLetsSnapshotDeleteFinish(t *testing.T) {
 		}
 		observed := &timedBatchFiler{Filer: cat.f, id: ref.ID}
 		cat.f = observed
+		var hook *intentBeforeBeginFiler
+		if beforeBegin {
+			admitted := op
+			hook = &intentBeforeBeginFiler{timedBatchFiler: observed, land: func() error {
+				_, err := cat.RunSnapshotDeleteOperation(ctx, ref, admitted, nil)
+				return err
+			}}
+			cat.f = hook
+		}
 		deleteDone := make(chan error, 1)
 		deleteCtx, deleteCancel := context.WithTimeout(ctx, 30*time.Second)
 		defer deleteCancel()
@@ -299,24 +413,42 @@ func TestMaintenanceFiveSecondBatchLetsSnapshotDeleteFinish(t *testing.T) {
 				}
 			}
 		}()
-		res, _, err := cleanVia(ctx, cat, ref, cleanHolder)
-		if err != nil {
-			t.Fatal(err)
+		// A publication between a batch's HEAD read and its begin refuses that
+		// batch with no effect and ends the pass; the next pass retries. Three
+		// refused passes then a held one bound it, so a fifth pass is a failure.
+		var res CleanResult
+		for pass := 1; ; pass++ {
+			before := passCursorOf(cat, ref)
+			got, _, err := cleanVia(ctx, cat, ref, cleanHolder)
+			res.Removed += got.Removed
+			res.Roots += got.Roots
+			res.Segments += got.Segments
+			res.Lists += got.Lists
+			if err == nil {
+				break
+			}
+			if after := passCursorOf(cat, ref); !refusedPass(err, before, after) || pass == 4 {
+				t.Fatalf("pass %d: %v (cursor %+v -> %+v)", pass, err, before, after)
+			}
+		}
+		if hook != nil && (!hook.fired || hook.err != nil) {
+			t.Fatalf("delete before the batch's begin: fired=%v err=%v", hook.fired, hook.err)
 		}
 		if err := <-deleteDone; err != nil {
 			t.Fatalf("concurrent snapshot delete: %v; max session hold=%v", err, observed.maxHold)
 		}
 		t.Logf("max session hold=%v; concurrent delete completed at=%v; slow removals=%d", observed.maxHold, deletedAt.Sub(started), observed.deletes)
-		if observed.maxHold > 5050*time.Millisecond || deletedAt.Sub(started) >= 30*time.Second || observed.deletes != 1000 || res.Removed != 1000 {
+		if observed.maxHold > 5050*time.Millisecond || deletedAt.Sub(started) >= 30*time.Second || observed.deletes != 1000 || res.Removed-res.Roots-res.Segments-res.Lists != 1000 {
 			// CleanResult has aggregate removals; all seeded slow deletions must
 			// finish even when a timer cuts a short final page into more batches.
+			// A rerun pass may also retire the delete's consumed intent list.
 			t.Fatalf("hold=%v delete at=%v slow removals=%d result=%+v", observed.maxHold, deletedAt.Sub(started), observed.deletes, res)
 		}
 		live := layout.NameChunk(1, bytes.Repeat([]byte{7}, 4096))
 		if !present(t, st, live) {
 			t.Fatal("live chunk removed")
 		}
-	})
+	}
 }
 
 // An adversarial publisher wins every optimistic pool-page preparation, across

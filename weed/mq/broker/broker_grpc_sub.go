@@ -138,16 +138,6 @@ func (b *MessageQueueBroker) SubscribeMessage(stream mq_pb.SeaweedMessaging_Subs
 		}
 	}()
 
-	// Create a goroutine to handle context cancellation and wake up the condition variable
-	// This is created ONCE per subscriber, not per callback invocation
-	go func() {
-		<-ctx.Done()
-		// Wake up the condition variable when context is cancelled
-		localTopicPartition.ListenersLock.Lock()
-		localTopicPartition.ListenersCond.Broadcast()
-		localTopicPartition.ListenersLock.Unlock()
-	}()
-
 	// Subscribe loop - can be restarted when seek is requested
 	currentPosition := startPosition
 subscribeLoop:
@@ -158,50 +148,22 @@ subscribeLoop:
 		// Start Subscribe in a goroutine so we can interrupt it with seek
 		subscribeDone := make(chan error, 1)
 		go func() {
+			// The log buffer waits for new data itself, woken by each append; this
+			// only says whether to keep going, as the filer's subscription does.
 			subscribeErr := localTopicPartition.Subscribe(clientName, currentPosition, func() bool {
-				// Check cancellation before waiting
-				if subscribeCtx.Err() != nil || !isConnected {
-					return false
-				}
-
-				// Wait for new data using condition variable (blocking, not polling)
-				localTopicPartition.ListenersLock.Lock()
-				localTopicPartition.ListenersCond.Wait()
-				localTopicPartition.ListenersLock.Unlock()
-
-				// After waking up, check if we should stop
 				return subscribeCtx.Err() == nil && isConnected
 			}, func(logEntry *filer_pb.LogEntry) (bool, error) {
-				// Wait for the message to be acknowledged with a timeout to prevent infinite loops
+				// The previous message with this key must be acked first; the
+				// ack wakes the wait, so a catch-up read is not paced by polling.
 				const maxWaitTime = 30 * time.Second
-				const checkInterval = 137 * time.Millisecond
-				startTime := time.Now()
-
-				for imt.IsInflight(logEntry.Key) {
-					// Check if we've exceeded the maximum wait time
-					if time.Since(startTime) > maxWaitTime {
-						glog.Warningf("Subscriber %s: message with key %s has been in-flight for more than %v, forcing acknowledgment",
-							clientName, string(logEntry.Key), maxWaitTime)
-						// Force remove the message from in-flight tracking to prevent infinite loop
-						imt.AcknowledgeMessage(logEntry.Key, logEntry.TsNs)
-						break
-					}
-
-					time.Sleep(checkInterval)
-
-					// Check if the client has disconnected by monitoring the context
-					select {
-					case <-subscribeCtx.Done():
-						err := subscribeCtx.Err()
-						if err == context.Canceled {
-							// Subscribe cancelled (seek or disconnect)
-							return false, nil
-						}
-						glog.V(0).Infof("Subscriber %s disconnected: %v", clientName, err)
-						return false, nil
-					default:
-						// Continue processing the request
-					}
+				acked := imt.WaitUntilAcked(subscribeCtx, logEntry.Key, maxWaitTime)
+				if subscribeCtx.Err() != nil {
+					// a seek or disconnect ended this read; send nothing more from it
+					return true, nil
+				}
+				if !acked {
+					glog.Warningf("Subscriber %s: message with key %s has been in-flight for more than %v, sending the next one anyway",
+						clientName, string(logEntry.Key), maxWaitTime)
 				}
 				if logEntry.Key != nil {
 					imt.EnflightMessage(logEntry.Key, logEntry.TsNs)

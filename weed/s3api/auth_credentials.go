@@ -63,6 +63,7 @@ type IdentityAccessManagement struct {
 	identityAnonymous *Identity
 	domain            string
 	externalHost      string // pre-computed host tried first during S3 signature verification (from ExternalUrl)
+	region            string // the only region an s3 signature may be scoped to; empty accepts any
 	isAuthEnabled     bool
 	credentialManager *credential.CredentialManager
 	filerClient       *wdclient.FilerClient
@@ -375,6 +376,7 @@ func NewIdentityAccessManagementWithStore(option *S3ApiServerOption, filerClient
 	iam := &IdentityAccessManagement{
 		domain:       option.DomainName,
 		externalHost: externalHost,
+		region:       option.Region,
 		hashes:       make(map[string]*sync.Pool),
 		hashCounters: make(map[string]*int32),
 		filerClient:  filerClient,
@@ -1786,6 +1788,10 @@ func (iam *IdentityAccessManagement) Auth(f http.HandlerFunc, action Action) htt
 	return func(w http.ResponseWriter, r *http.Request) {
 		scrubInternalHeaders(r)
 		if !iam.isEnabled() {
+			if errCode := iam.checkUnverifiedSigningRegion(r); errCode != s3err.ErrNone {
+				s3err.WriteErrorResponse(w, r, errCode)
+				return
+			}
 			f(w, r)
 			return
 		}
@@ -1813,6 +1819,10 @@ func (iam *IdentityAccessManagement) AuthPostPolicy(f http.HandlerFunc, action A
 	return func(w http.ResponseWriter, r *http.Request) {
 		scrubInternalHeaders(r)
 		if !iam.isEnabled() {
+			if errCode := iam.checkUnverifiedSigningRegion(r); errCode != s3err.ErrNone {
+				s3err.WriteErrorResponse(w, r, errCode)
+				return
+			}
 			f(w, r)
 			return
 		}

@@ -248,29 +248,36 @@ func TestCheckSingleFilerPasses(t *testing.T) {
 		t.Fatalf("two masters, both favourable: %v", err)
 	}
 	// The filer may still be starting: its configuration is read again
-	// until it serves.
+	// until it serves. The port stays held throughout, so no other process
+	// can take it; until the filer serves, each connection is closed at once.
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	gate := &startingListener{Listener: lis, serving: make(chan struct{})}
 	filer := lis.Addr().String()
-	_ = lis.Close()
+	if squatter, err := net.Listen("tcp", filer); err == nil {
+		_ = squatter.Close()
+		t.Fatalf("another process could bind the late filer's port %s", filer)
+	}
 	_, port, _ := net.SplitHostPort(filer)
 	late := &configFiler{masters: []string{startMaster(t, &nodesMaster{filers: []string{"127.0.0.1:8888." + port}})}}
+	srv := grpc.NewServer()
+	filerpb.RegisterSeaweedFilerServer(srv, late)
+	go func() { _ = srv.Serve(gate) }()
+	t.Cleanup(srv.Stop)
 	if c, err = DialSWFS(SWFSConfig{FilerGRPC: filer}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
 	result := make(chan error, 1)
 	go func() { result <- c.CheckSingleFiler(context.Background()) }()
-	time.Sleep(300 * time.Millisecond)
-	if lis, err = net.Listen("tcp", filer); err != nil {
-		t.Fatal(err)
+	for deadline := time.Now().Add(singleFilerWait); gate.closed.Load() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the census never reached the filer before it served")
+		}
 	}
-	srv := grpc.NewServer()
-	filerpb.RegisterSeaweedFilerServer(srv, late)
-	go func() { _ = srv.Serve(lis) }()
-	t.Cleanup(srv.Stop)
+	close(gate.serving)
 	if err := <-result; err != nil {
 		t.Fatalf("a filer that serves only after the census began: %v", err)
 	}
@@ -285,6 +292,32 @@ func TestCheckSingleFilerPasses(t *testing.T) {
 	f.mu.Unlock()
 	refusedAtBound(t, "dead first master", c)
 
+}
+
+// startingListener holds a filer's port while the filer is still starting:
+// until serving is closed it closes every connection it accepts, so a
+// client sees the filer as not yet serving, and no other process can bind
+// the port in the meantime.
+type startingListener struct {
+	net.Listener
+	serving chan struct{}
+	closed  atomic.Int32 // connections closed before serving
+}
+
+func (l *startingListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case <-l.serving:
+			return conn, nil
+		default:
+			l.closed.Add(1)
+			_ = conn.Close()
+		}
+	}
 }
 
 // Only the agreed leader's list decides, regardless of master order.

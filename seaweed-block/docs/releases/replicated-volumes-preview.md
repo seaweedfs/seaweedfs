@@ -16,9 +16,11 @@ writing guest:
    volume's own files from its data directory (in a data directory that holds this volume only: see the operator guide) and re-adds it, after confirming from the primary's status which server it is; never on the
    primary's host (not a tested procedure in this preview; an interrupted re-add needs another wipe).
    `--wal-retention-lsns` does not help in this release. On Kubernetes there is no remedy in this preview.
-2. **A durability shortfall reaches the guest as an immediate I/O error.** When the required replicas cannot
-   acknowledge (`sync-quorum`: a quorum, `sync-all`: all), the write fails at once (`EIO`). With three replicas and
-   `sync-quorum`, one left-out replica plus one more fault loses the quorum; one failover can be enough.
+2. **A durability shortfall reaches the guest as an I/O error once the host stops retrying.** When the required
+   replicas cannot acknowledge (`sync-quorum`: a quorum, `sync-all`: all), the target answers the write or flush not
+   ready, and the host retries it for its retry budget; if the replicas stay away, the I/O fails (`EIO`). Through
+   v1.1.3 the write failed at once. With three replicas and `sync-quorum`, one left-out replica plus one more fault
+   loses the quorum; one failover can be enough.
 3. **`sync-all` refuses writes while any replica is down.**
 4. **No path failover.** A target that is no longer the primary answers with a status the guest does not retry, so
    the guest is started again on the new primary. No path failover in a standalone setup or the default Kubernetes
