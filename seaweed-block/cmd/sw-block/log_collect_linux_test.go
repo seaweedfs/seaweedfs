@@ -58,7 +58,13 @@ func TestLogCollectFindsCredentialsInProcessArgsBeforeWritingLogs(t *testing.T) 
 	// so for a while its command line holds no --api-token: collecting
 	// then would miss the credential. The secret reaches the helper through
 	// the environment, never the shell's own arguments.
-	child := exec.Command("/bin/sh", "-c", `sleep 0.3; exec "$0" -test.run='^TestLogCollectArgumentHelper$' -- --api-token "$SWB_LOG_COLLECT_SECRET"`, exe)
+	// The helper runs under a product program's name: a selected process
+	// shows its credentials only once it runs a product program.
+	product := filepath.Join(t.TempDir(), "blockvolume")
+	if err := os.Symlink(exe, product); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command("/bin/sh", "-c", `sleep 0.3; exec "$0" -test.run='^TestLogCollectArgumentHelper$' -- --api-token "$SWB_LOG_COLLECT_SECRET"`, product)
 	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1", "SWB_LOG_COLLECT_SECRET="+secret)
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
@@ -424,4 +430,47 @@ func TestLogCollectQuietUnitIsOnlyUnavailable(t *testing.T) {
 	if raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log")); err != nil || !bytes.Contains(raw, []byte("local diagnostic")) {
 		t.Fatalf("a quiet unit withheld the bundle: %v %q", err, raw)
 	}
+}
+
+// A selected process whose command line does not show a product program
+// has not shown its credentials: a wrapper that has not exec'd yet holds
+// another program's arguments. Collecting then must not write a log that
+// carries the credential the product process will take.
+func TestLogCollectWrapperBeforeExecWithholdsEveryArtifact(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command("/bin/sh", "-c", `sleep 30; exec "$0" -test.run='^TestLogCollectArgumentHelper$' -- --api-token wrapper-planted-55c1`, exe)
+	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+	collectUnproven(t, "wrapper-planted-55c1", fmt.Sprintf("-pid %d", child.Process.Pid))
+}
+
+// A selected process whose command line reads empty (right after an exec,
+// or exited and not yet reaped) shows no credentials either.
+func TestLogCollectEmptyCommandLineWithholdsEveryArtifact(t *testing.T) {
+	child := exec.Command("/bin/true")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = child.Wait() }()
+	pid := child.Process.Pid
+	// Exited, not reaped: the process stays, with an empty command line.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if len(raw) == 0 && bytes.Contains(stat, []byte(") Z ")) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d did not become an unreaped exit: %q", pid, stat)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	collectUnproven(t, "empty-planted-8e02", fmt.Sprintf("-pid %d", pid))
 }
