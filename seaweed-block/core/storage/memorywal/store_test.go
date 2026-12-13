@@ -116,16 +116,16 @@ func TestScanLBAs_ThreeWritesSameLBA_EmitsThreeEntries(t *testing.T) {
 	}
 }
 
-// TestScanLBAs_FromLSNExclusive — fromLSN is exclusive: an entry
-// with LSN == fromLSN is NOT emitted.
-func TestScanLBAs_FromLSNExclusive(t *testing.T) {
+// TestScanLBAs_FromLSNInclusive — the range is [fromLSN, head): the
+// entry at fromLSN is emitted, the one before it is not.
+func TestScanLBAs_FromLSNInclusive(t *testing.T) {
 	s := NewStore(numBlocks, blockSize)
-	lsn1, _ := s.Write(0, mkBlock(0xA1))
+	_, _ = s.Write(0, mkBlock(0xA1))
 	lsn2, _ := s.Write(1, mkBlock(0xA2))
 	lsn3, _ := s.Write(2, mkBlock(0xA3))
 
 	var seen []uint64
-	err := s.ScanLBAs(lsn1, func(e storage.RecoveryEntry) error {
+	err := s.ScanLBAs(lsn2, func(e storage.RecoveryEntry) error {
 		seen = append(seen, e.LSN)
 		return nil
 	})
@@ -134,12 +134,12 @@ func TestScanLBAs_FromLSNExclusive(t *testing.T) {
 	}
 	want := []uint64{lsn2, lsn3}
 	if len(seen) != 2 || seen[0] != want[0] || seen[1] != want[1] {
-		t.Fatalf("seen=%v want %v (fromLSN exclusive)", seen, want)
+		t.Fatalf("seen=%v want %v (fromLSN inclusive)", seen, want)
 	}
 }
 
-// TestScanLBAs_AtHead_EmptyEmit — scanning from current head returns
-// no entries (scan exhaust, not error).
+// TestScanLBAs_AtHead_EmptyEmit — scanning from past the head (the
+// next LSN) returns no entries (scan exhaust, not error).
 func TestScanLBAs_AtHead_EmptyEmit(t *testing.T) {
 	s := NewStore(numBlocks, blockSize)
 	for i := 0; i < 3; i++ {
@@ -147,7 +147,7 @@ func TestScanLBAs_AtHead_EmptyEmit(t *testing.T) {
 	}
 	_, _, h := s.Boundaries()
 	calls := 0
-	err := s.ScanLBAs(h, func(e storage.RecoveryEntry) error {
+	err := s.ScanLBAs(h+1, func(e storage.RecoveryEntry) error {
 		calls++
 		return nil
 	})
@@ -196,15 +196,15 @@ func TestAdvanceWALTail_RecycledGate(t *testing.T) {
 
 	// Scanning from a non-recycled position still works.
 	count := 0
-	err = s.ScanLBAs(2, func(e storage.RecoveryEntry) error {
+	err = s.ScanLBAs(3, func(e storage.RecoveryEntry) error {
 		count++
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("ScanLBAs(2) after trim to 3: %v", err)
+		t.Fatalf("ScanLBAs(3) after trim to 3: %v", err)
 	}
 	if count != 1 {
-		t.Errorf("ScanLBAs(2) emitted %d, want 1 (only LSN=3)", count)
+		t.Errorf("ScanLBAs(3) emitted %d, want 1 (only LSN=3)", count)
 	}
 }
 

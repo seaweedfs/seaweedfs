@@ -138,7 +138,8 @@ func TestDurableAckObserved_BelowRetentionStartsRebuild(t *testing.T) {
 	st := &ReplicaState{}
 	assignAndProbe(st)
 
-	r := Apply(st, durableAckEvent(4, 5, 30))
+	// R = 3, S = 5: the next LSN (4) is no longer in the WAL.
+	r := Apply(st, durableAckEvent(3, 5, 30))
 
 	assertHasCommand(t, r, "StartRebuild")
 	if st.Recovery.Decision != DecisionRebuild {

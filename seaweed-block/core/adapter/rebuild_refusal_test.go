@@ -51,7 +51,7 @@ func TestAdapter_RebuildRefusalOncePerNeed(t *testing.T) {
 	const reason = "legacy_rebuild_refused"
 	exec := &refusingExecutor{mockExecutor: newMockExecutor(), reason: reason}
 	behind := ProbeResult{ReplicaID: "r1", Success: true, EndpointVersion: 1, TransportEpoch: 1,
-		ReplicaFlushedLSN: 4, PrimaryTailLSN: 5, PrimaryHeadLSN: 30}
+		ReplicaFlushedLSN: 3, PrimaryTailLSN: 5, PrimaryHeadLSN: 30}
 	exec.probeResults["r1"] = behind
 	logs := captureLog(t)
 	a := NewVolumeReplicaAdapter(exec)
@@ -155,7 +155,7 @@ func TestAdapter_RebuildRefusalClearedOnRemoval(t *testing.T) {
 	const reason = "legacy_rebuild_refused"
 	exec := &refusingExecutor{mockExecutor: newMockExecutor(), reason: reason}
 	behind := ProbeResult{ReplicaID: "r1", Success: true, EndpointVersion: 1, TransportEpoch: 1,
-		ReplicaFlushedLSN: 4, PrimaryTailLSN: 5, PrimaryHeadLSN: 30}
+		ReplicaFlushedLSN: 3, PrimaryTailLSN: 5, PrimaryHeadLSN: 30}
 	exec.probeResults["r1"] = behind
 	a := NewVolumeReplicaAdapter(exec)
 	assign := AssignmentInfo{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: "data", CtrlAddr: "ctrl"}
@@ -184,7 +184,7 @@ func TestAdapter_RebuildRefusalClearedInSync(t *testing.T) {
 	const reason = "legacy_rebuild_refused"
 	exec := &refusingExecutor{mockExecutor: newMockExecutor(), reason: reason}
 	behind := ProbeResult{ReplicaID: "r1", Success: true, EndpointVersion: 1, TransportEpoch: 1,
-		ReplicaFlushedLSN: 4, PrimaryTailLSN: 5, PrimaryHeadLSN: 30}
+		ReplicaFlushedLSN: 3, PrimaryTailLSN: 5, PrimaryHeadLSN: 30}
 	exec.probeResults["r1"] = behind
 	a := NewVolumeReplicaAdapter(exec)
 	a.OnAssignment(AssignmentInfo{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, DataAddr: "data", CtrlAddr: "ctrl"})

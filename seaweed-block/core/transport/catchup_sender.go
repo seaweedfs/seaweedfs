@@ -150,7 +150,7 @@ func (e *BlockExecutor) doCatchUp(replicaID string, session *activeSession, from
 		scanFromLSN = 1
 	}
 	var lastSent uint64
-	scanErr := e.primaryStore.ScanLBAs(scanFromLSN, func(entry storage.RecoveryEntry) error {
+	scanErr := storage.ScanFrom(e.primaryStore, scanFromLSN, func(entry storage.RecoveryEntry) error {
 		select {
 		case <-session.cancel:
 			return errSessionInvalidated
