@@ -149,6 +149,10 @@ type ReplicationVolume struct {
 	// running).
 	localSyncs atomic.Int64
 
+	// testAfterEpochStartPublish, when set (tests), runs right after an
+	// epoch start is published.
+	testAfterEpochStartPublish func()
+
 	// membershipSerial counts membership replacements, generation 0
 	// included; it moves when a replacement starts (before any peer is
 	// detached), so a barrier issued to the old membership is recognisable.
@@ -374,6 +378,15 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 			continue
 		}
 		if r.FirstLSN <= end {
+			// The hold is installed before the start is published (a release
+			// decides from the published start, without the start lock: one
+			// landing in between must find the hold to remove).
+			if !v.holdCheckpointBelow(epochStartHoldFor(r.FirstLSN)) {
+				// Already checkpointed: nothing to hold. The Sync floor
+				// still needs the entry on K replicas.
+				v.cancelCheckpointHold(r.FirstLSN)
+				log.Printf("replication: volume %s epoch %d start entry lsn=%d already checkpointed; no hold (a Sync still needs it on K replicas)", v.volumeID, epoch, r.FirstLSN)
+			}
 			v.mu.Lock()
 			if r.FirstLSN > v.epochStartLSN {
 				v.epochStartLSN = r.FirstLSN
@@ -381,11 +394,8 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 			v.epochStartEpoch = epoch
 			v.epochStartAcked = false
 			v.mu.Unlock()
-			if !v.holdCheckpointBelow(epochStartHoldFor(r.FirstLSN)) {
-				// Already checkpointed: nothing to hold. The Sync floor
-				// still needs the entry on K replicas.
-				v.cancelCheckpointHold(r.FirstLSN)
-				log.Printf("replication: volume %s epoch %d start entry lsn=%d already checkpointed; no hold (a Sync still needs it on K replicas)", v.volumeID, epoch, r.FirstLSN)
+			if h := v.testAfterEpochStartPublish; h != nil {
+				h()
 			}
 			v.startConfirm(epoch, r.FirstLSN)
 			return 0, nil
@@ -410,8 +420,10 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 		return 0, fmt.Errorf("replication: epoch %d start: the checkpoint is at or past the next lsn %d", epoch, next)
 	}
 	// One atomic store step: a guest write to LBA 0 lands before it (copied)
-	// or after it (newer), never between its read and its append.
-	lsn, data, err := rw.RewriteBlock(ctx, 0)
+	// or after it (newer), never between its read and its append. A reserved
+	// row is checked inside it: refused, with nothing appended, when a write
+	// took the reserved LSN since the check above.
+	lsn, data, err := rw.RewriteBlock(ctx, 0, reserved)
 	if err != nil {
 		v.cancelCheckpointHold(next) // nothing appended
 		return 0, fmt.Errorf("replication: epoch %d start: rewrite LBA 0: %w", epoch, err)
@@ -424,11 +436,6 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 	if err := v.Observe(ctx, 0, lsn, data); err != nil {
 		log.Printf("replication: volume %s epoch %d start entry lsn=%d not shipped now: %v (it is in the log; a Sync needs it on K replicas)", v.volumeID, epoch, lsn, err)
 	}
-	if reserved != 0 && lsn != reserved {
-		// Observed above, so the ship order has no gap; the admission is
-		// refused.
-		return 0, fmt.Errorf("replication: epoch %d start: the entry took lsn %d, not the epoch's reserved first lsn %d", epoch, lsn, reserved)
-	}
 	if _, err := v.store.Sync(); err != nil {
 		return 0, fmt.Errorf("replication: epoch %d start: local sync of lsn %d: %w", epoch, lsn, err)
 	}
@@ -439,6 +446,9 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 	v.epochStartEpoch = epoch
 	v.epochStartAcked = false
 	v.mu.Unlock()
+	if h := v.testAfterEpochStartPublish; h != nil {
+		h()
+	}
 	v.startConfirm(epoch, lsn)
 	return lsn, nil
 }
@@ -637,11 +647,11 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 // to targetLSN, if that acknowledgement counts: it covers the entry, a peer
 // took part (in a replicated mode), and the membership it went to is still
 // the current one, with no replacement in progress (a barrier issued to
-// the old peers proves nothing about the new). It is serialized with
-// WriteEpochStart.
+// the old peers proves nothing about the new). It does not wait for an epoch
+// start in progress (which holds startMu across store I/O): the decision is
+// taken under v.mu, and the release through the decided entry's LSN leaves
+// any later epoch's hold, set meanwhile, in place.
 func (v *ReplicationVolume) releaseAfterAck(targetLSN uint64, mode DurabilityMode, peerCount int, membership uint64) {
-	v.startMu.Lock()
-	defer v.startMu.Unlock()
 	v.mu.Lock()
 	epochStart := v.epochStartLSN
 	release := epochStart != 0 && targetLSN >= epochStart && !v.epochStartAcked &&
@@ -1351,11 +1361,12 @@ func (v *ReplicationVolume) Close() error {
 	v.updateMu.Lock()
 	defer v.updateMu.Unlock()
 
-	// Cancelled under startMu: an epoch start in progress finishes first
-	// (and registers its barrier before the join); a later one is refused.
-	v.startMu.Lock()
+	// Cancelled first (a later epoch start is refused); then an epoch start in
+	// progress is joined (it may register a barrier, which sees the cancelled
+	// lifecycle), then the barriers, before the borrowed store is released.
 	v.cancel()
-	v.startMu.Unlock()
+	v.startMu.Lock()
+	v.startMu.Unlock() //nolint:staticcheck // the empty section joins an epoch start in progress
 	v.confirmWG.Wait() // the background barriers end on the cancelled lifecycle
 	v.orderMu.Lock()
 	if !v.orderClosed {

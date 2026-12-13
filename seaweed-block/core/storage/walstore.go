@@ -531,15 +531,19 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 // Called by: the replication volume's epoch-start entry.
 //
 // Implements storage.BlockRewriter.
-func (s *WALStore) RewriteBlock(ctx context.Context, lba uint32) (uint64, []byte, error) {
+func (s *WALStore) RewriteBlock(ctx context.Context, lba uint32, expect uint64) (uint64, []byte, error) {
 	if v := s.v3; v != nil && v.layoutFresh.Load() {
 		return 0, nil, ErrLayoutFresh
 	}
 	deadline := s.writeAdmissionDeadline(ctx)
-	if err := s.acquireWriteLock(ctx, deadline, s.captureMu.TryLock, s.captureMu.Lock); err != nil {
+	if err := s.lockCaptureExclusive(ctx, deadline); err != nil {
 		return 0, nil, err
 	}
 	defer s.captureMu.Unlock()
+	// No write can take an LSN while the capture lock is held exclusively.
+	if next := s.NextLSN(); expect != 0 && next != expect {
+		return 0, nil, fmt.Errorf("%w: next %d, expected %d", ErrRewriteLSN, next, expect)
+	}
 	data, err := s.ReadContext(ctx, lba)
 	if err != nil {
 		return 0, nil, err
@@ -549,6 +553,42 @@ func (s *WALStore) RewriteBlock(ctx context.Context, lba uint32) (uint64, []byte
 		return 0, nil, err
 	}
 	return lsn, data, nil
+}
+
+// lockCaptureExclusive takes the capture lock exclusively with the
+// RWMutex's writer preference (a waiting Lock holds off new shared holders,
+// so a steady stream of writes cannot starve it, as a TryLock poll can),
+// bounded by ctx and deadline: an abandoned wait releases the lock if it is
+// acquired later.
+func (s *WALStore) lockCaptureExclusive(ctx context.Context, deadline time.Time) error {
+	if s.captureMu.TryLock() {
+		return nil
+	}
+	acquired, abandon := make(chan struct{}), make(chan struct{})
+	go func() {
+		s.captureMu.Lock()
+		select {
+		case acquired <- struct{}{}:
+		case <-abandon:
+			s.captureMu.Unlock()
+		}
+	}()
+	var expired <-chan time.Time
+	if !deadline.IsZero() {
+		t := time.NewTimer(time.Until(deadline))
+		defer t.Stop()
+		expired = t.C
+	}
+	select {
+	case <-acquired:
+		return nil
+	case <-ctx.Done():
+		close(abandon)
+		return ctx.Err()
+	case <-expired:
+		close(abandon)
+		return fmt.Errorf("storage: rewrite: capture lock not acquired by the write deadline")
+	}
 }
 
 // writeCaptured is Write after the capture lock is held (shared by Write,

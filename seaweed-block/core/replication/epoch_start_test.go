@@ -333,11 +333,11 @@ func (h *holdRecorder) CancelCheckpointHold(lsn uint64) bool {
 
 // RewriteBlock fails when failRewrite is set (an epoch start whose append
 // is refused), otherwise it is the BlockStore's.
-func (h *holdRecorder) RewriteBlock(ctx context.Context, lba uint32) (uint64, []byte, error) {
+func (h *holdRecorder) RewriteBlock(ctx context.Context, lba uint32, expect uint64) (uint64, []byte, error) {
 	if h.failRewrite {
 		return 0, nil, errors.New("rewrite refused")
 	}
-	return h.BlockStore.RewriteBlock(ctx, lba)
+	return h.BlockStore.RewriteBlock(ctx, lba, expect)
 }
 
 func (h *holdRecorder) publish() {
@@ -509,5 +509,86 @@ func TestARefusedEpochStartKeepsAnEarlierEpochsHold(t *testing.T) {
 	}
 	if got := store.hold.Load(); got != e {
 		t.Fatalf("hold %d after epoch 3's refused start; want epoch 2's unacknowledged hold %d kept", got, e)
+	}
+}
+
+// A Sync's release of the epoch-start hold does not wait for an epoch start
+// in progress (which holds the start lock across store I/O): the guest's
+// Sync returns on its own deadline.
+func TestReleasingTheHoldDoesNotWaitForAnEpochStartInProgress(t *testing.T) {
+	v, _ := epochStartVolume(t, 3, nil, []transport.EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 4}})
+	v.SetDurabilityMode(DurabilitySyncQuorum)
+	if _, err := v.WriteEpochStart(context.Background(), 2); err != nil {
+		t.Fatal(err)
+	}
+	v.mu.Lock()
+	membership := v.membershipSerial
+	v.mu.Unlock()
+	v.startMu.Lock() // an epoch start in progress, stalled in store I/O
+	defer v.startMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		v.releaseAfterAck(4, DurabilitySyncQuorum, 1, membership)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the release waited for the epoch start in progress")
+	}
+}
+
+// A release landing right after an epoch start is published must find its
+// hold (the hold is installed before the publication, on every path): no
+// hold is left at or below an acknowledged epoch start. The restart branch
+// (the epoch's entry already in the store) and the written entry.
+func TestAReleaseRightAfterThePublicationLeavesNoHold(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		rows []transport.EpochRow
+	}{
+		{"restart with the entry", []transport.EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 3}}},
+		{"entry written", []transport.EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 5}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store := &holdRecorder{BlockStore: storage.NewBlockStore(64, 4096)}
+			for i := 1; i <= 4; i++ {
+				if _, err := store.Write(uint32(i), bytes.Repeat([]byte{byte(i)}, 4096)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := store.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			table, _ := transport.LoadEpochTable("", "vol-epoch-publish")
+			if err := table.Replace(c.rows); err != nil {
+				t.Fatal(err)
+			}
+			v := NewReplicationVolume("vol-epoch-publish", store)
+			v.SetDurabilityMode(DurabilitySyncQuorum)
+			v.SetEpochTable(table)
+			t.Cleanup(func() { _ = v.Close() })
+			if err := v.RebaseShipToStore(); err != nil {
+				t.Fatal(err)
+			}
+			v.testAfterEpochStartPublish = func() {
+				v.mu.Lock()
+				start, serial := v.epochStartLSN, v.membershipSerial
+				v.mu.Unlock()
+				v.releaseAfterAck(start, DurabilitySyncQuorum, 1, serial) // an acknowledgement right now
+			}
+			if _, err := v.WriteEpochStart(context.Background(), 2); err != nil {
+				t.Fatal(err)
+			}
+			v.mu.Lock()
+			start, acked := v.epochStartLSN, v.epochStartAcked
+			v.mu.Unlock()
+			if !acked {
+				t.Fatal("the acknowledgement right after the publication did not count")
+			}
+			if got := store.hold.Load(); got != 0 && got <= start {
+				t.Fatalf("hold %d left at or below the acknowledged epoch start %d", got, start)
+			}
+		})
 	}
 }

@@ -289,6 +289,7 @@ core/storage/wal_admission.go	walAdmission.acquireContext	time.After	1	control-t
 core/storage/wal_write_hold.go	WithWALWriteHold	context.WithDeadline	1	availability-contract	WALHold.CapAnswer; WALHold.Stall	a held write's maximum hold, the guest's write budget
 core/storage/walstore.go	WALStore.admitExtentWrite	time.After	1	control-timer	WALHold.Admit	held extent write's hard-mark re-check
 core/storage/walstore.go	WALStore.tryCaptureLockWhileHeld	time.Now().Add	1	per-call	WALHold.Admit	the barrier's bounded try for its lock while the flusher hold is on
+core/storage/walstore.go	WALStore.lockCaptureExclusive	time.NewTimer	1	per-call	WALHold.Admit	the rewrite's wait for the exclusive capture lock, to the write deadline
 core/transport/barrier.go	sendBarrierReq	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/barrier.go	recvBarrierResp	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/catchup_sender.go	BlockExecutor.doCatchUp	SetDeadline	1	ruled-total	ReplicationPeer.CatchUp	docs/releases/v1.1.md: "one 5 s connection deadline around the whole catch-up stream"

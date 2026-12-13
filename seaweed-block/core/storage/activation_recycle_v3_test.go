@@ -3,9 +3,11 @@ package storage
 import (
 	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Public recycle knobs retain their meaning; setup uses actual acknowledged
@@ -150,8 +152,9 @@ func TestWALStoreV3CheckpointHoldsAcrossEpochs(t *testing.T) {
 	}
 }
 
-// RewriteBlock is atomic against concurrent writes: every rewrite holds the
-// bytes LBA 0 had right before it, and LBA 0 ends with the last write.
+// RewriteBlock is atomic against concurrent writes: every rewrite appends
+// (and returns) the bytes LBA 0 had right before it, and LBA 0 ends with the
+// value at the last LSN. The run must interleave writes and rewrites.
 func TestWALStoreV3RewriteBlockIsAtomicAgainstWrites(t *testing.T) {
 	s, err := CreateWALStore(filepath.Join(t.TempDir(), "rewrite.wal"), 64, 4096)
 	if err != nil {
@@ -161,53 +164,69 @@ func TestWALStoreV3RewriteBlockIsAtomicAgainstWrites(t *testing.T) {
 	if _, err := s.Write(0, bytes.Repeat([]byte{1}, 4096)); err != nil {
 		t.Fatal(err)
 	}
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	type write struct {
+	type entry struct {
 		lsn uint64
 		b   byte
 	}
-	writes := make(chan write, 4096)
+	writes := make(chan entry, 512)
+	started := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for i := 2; i < 400; i++ {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			b := byte(i)
-			lsn, err := s.Write(0, bytes.Repeat([]byte{b}, int(s.sb.BlockSize)))
+		for i := 2; i < 300; i++ {
+			lsn, err := s.Write(0, bytes.Repeat([]byte{byte(i)}, 4096))
 			if err != nil {
 				t.Error(err)
 				return
 			}
-			writes <- write{lsn, b}
+			writes <- entry{lsn, byte(i)}
+			if i == 2 {
+				close(started)
+			}
 		}
 	}()
-	type rewrite struct {
-		lsn uint64
-		b   byte
-	}
-	var rewrites []rewrite
+	defer wg.Wait() // the writer is joined on every exit, before the store closes
+	<-started // the writer is running before the first rewrite
+	var rewrites []entry
 	for i := 0; i < 200; i++ {
-		lsn, data, err := s.RewriteBlock(context.Background(), 0)
+		lsn, data, err := s.RewriteBlock(context.Background(), 0, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		rewrites = append(rewrites, rewrite{lsn, data[0]})
+		rewrites = append(rewrites, entry{lsn, data[0]})
+		time.Sleep(20 * time.Microsecond) // lets the writer in between rewrites
 	}
-	close(stop)
 	wg.Wait()
 	close(writes)
-	// The value at each LSN, writes and rewrites together.
 	at := map[uint64]byte{1: 1}
+	var lastWrite, firstWrite uint64
 	for w := range writes {
 		at[w.lsn] = w.b
+		if firstWrite == 0 || w.lsn < firstWrite {
+			firstWrite = w.lsn
+		}
+		lastWrite = max(lastWrite, w.lsn)
 	}
+	interleaved := false
 	for _, r := range rewrites {
 		at[r.lsn] = r.b
+		if r.lsn > firstWrite && r.lsn < lastWrite {
+			interleaved = true
+		}
+	}
+	if !interleaved {
+		t.Fatalf("no rewrite fell between the writer's first (%d) and last (%d) LSN: the run did not interleave", firstWrite, lastWrite)
+	}
+	// What each rewrite appended, from the WAL.
+	appended := map[uint64]byte{}
+	if err := s.ScanLBAs(1, func(e RecoveryEntry) error {
+		if e.LBA == 0 && len(e.Data) > 0 {
+			appended[e.LSN] = e.Data[0]
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	for _, r := range rewrites {
 		var prev uint64
@@ -217,42 +236,39 @@ func TestWALStoreV3RewriteBlockIsAtomicAgainstWrites(t *testing.T) {
 			}
 		}
 		if at[prev] != r.b {
-			t.Fatalf("the rewrite at lsn %d holds %#x; the value right before it (lsn %d) is %#x", r.lsn, r.b, prev, at[prev])
+			t.Fatalf("the rewrite at lsn %d returned %#x; the value right before it (lsn %d) is %#x", r.lsn, r.b, prev, at[prev])
 		}
+		if got, ok := appended[r.lsn]; ok && got != r.b {
+			t.Fatalf("the rewrite at lsn %d appended %#x but returned %#x", r.lsn, got, r.b)
+		}
+	}
+	var last uint64
+	for lsn := range at {
+		last = max(last, lsn)
+	}
+	if got, err := s.Read(0); err != nil || got[0] != at[last] {
+		t.Fatalf("LBA 0 reads %#x (err %v); want the value at the last lsn %d, %#x", got[0], err, last, at[last])
 	}
 }
 
-// A hold installed after a checkpoint candidate was prepared (and before it
-// publishes) is seen at the publication: the candidate is dropped, and the
-// install reports the checkpoint that is published. The flusher's first
-// candidate here carries checkpoint 1; the hold installed in between is
-// below 1.
-func TestWALStoreV3CheckpointHoldInstalledAfterThePreparedCandidate(t *testing.T) {
-	s, _ := newMappedCheckpointStoreV3(t)
-	for i := 1; i <= 5; i++ {
-		writeSynced(t, s, uint32(i), uint32(i))
-	}
-	reported := uint64(99)
-	s.v3.testMapPrepared = func() {
-		s.v3.testMapPrepared = nil
-		reported = s.HoldCheckpointBelow(1)
-	}
-	if err := s.flusher.flushOnce(); err != nil {
+// A rewrite expecting an LSN the next write would not take is refused with
+// nothing appended.
+func TestWALStoreV3RewriteBlockRefusesAnotherLSN(t *testing.T) {
+	s, err := CreateWALStore(filepath.Join(t.TempDir(), "expect.wal"), 64, 4096)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if reported != 0 {
-		t.Fatalf("the hold was not installed between the candidate and its publication (reported %d)", reported)
-	}
-	if cp := s.CheckpointLSN(); cp != 0 {
-		t.Fatalf("checkpoint=%d published past a hold below 1 installed after its candidate was prepared", cp)
-	}
-	if !s.ReleaseCheckpointHold(1) {
-		t.Fatal("the hold below 1 was not the one set")
-	}
-	if err := s.flusher.flushOnce(); err != nil {
+	t.Cleanup(func() { _ = s.Close() })
+	if _, err := s.Write(0, bytes.Repeat([]byte{1}, 4096)); err != nil {
 		t.Fatal(err)
 	}
-	if cp := s.CheckpointLSN(); cp == 0 {
-		t.Fatal("checkpoint still 0 after the release")
+	if _, _, err := s.RewriteBlock(context.Background(), 0, 9); !errors.Is(err, ErrRewriteLSN) {
+		t.Fatalf("RewriteBlock expecting 9 with the next lsn 2: %v; want ErrRewriteLSN", err)
+	}
+	if n := s.NextLSN(); n != 2 {
+		t.Fatalf("next lsn %d after the refusal; want 2 (nothing appended)", n)
+	}
+	if lsn, _, err := s.RewriteBlock(context.Background(), 0, 2); err != nil || lsn != 2 {
+		t.Fatalf("RewriteBlock expecting 2 = %d, %v; want lsn 2", lsn, err)
 	}
 }

@@ -466,6 +466,23 @@ func (h *Host) storeLocalReadinessReplayFact(fact *control.AssignmentFact) {
 	h.readinessReplayMu.Unlock()
 }
 
+// keepEpochStartRetryFact keeps a fact whose epoch-start admission was
+// refused, for its retry, unless a kept fact of a newer lineage (epoch, then
+// endpoint version) is there: two refused admissions finishing out of order
+// keep the newer one; a retry of the same fact replaces it.
+func (h *Host) keepEpochStartRetryFact(fact *control.AssignmentFact) {
+	if fact == nil {
+		return
+	}
+	cp := proto.Clone(fact).(*control.AssignmentFact)
+	h.readinessReplayMu.Lock()
+	if old := h.readinessReplayFact; old == nil || cp.Epoch > old.Epoch ||
+		(cp.Epoch == old.Epoch && cp.EndpointVersion >= old.EndpointVersion) {
+		h.readinessReplayFact = cp
+	}
+	h.readinessReplayMu.Unlock()
+}
+
 func (h *Host) replayLocalReadinessFactIfReady() {
 	if blocked, _ := h.localReadinessBlock(); blocked {
 		return
@@ -1296,7 +1313,7 @@ func (h *Host) applyFact(fact *control.AssignmentFact) {
 			// The master does not resend an unchanged fact on a stable
 			// stream: keep it and retry (also once the listener fence and
 			// the epoch table are installed, SetSelfFence).
-			h.storeLocalReadinessReplayFact(fact)
+			h.keepEpochStartRetryFact(fact)
 			time.AfterFunc(epochStartRetry, h.replayLocalReadinessFactIfReady)
 			h.log.Printf("blockvolume: volume %s could not write its epoch %d start entry: %v — NOT applying to adapter (fail-closed; retrying)",
 				h.cfg.VolumeID, info.Epoch, err)
