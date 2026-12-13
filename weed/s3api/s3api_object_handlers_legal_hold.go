@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
@@ -46,12 +47,26 @@ func (s3a *S3ApiServer) PutObjectLegalHoldHandler(w http.ResponseWriter, r *http
 	}
 
 	// Set legal hold on the object
-	if err := s3a.setObjectLegalHold(bucket, object, versionId, legalHold); err != nil {
+	// Each entry the update reads is checked again, as the one above was.
+	if err := s3a.setObjectLegalHold(bucket, object, versionId, legalHold, func(entry *filer_pb.Entry) error {
+		return refusal(s3a.recheckPolicyWithObjectEntry(r, bucket, object, s3_constants.ACTION_PUT_OBJECT_LEGAL_HOLD, entry.Extended, "PutObjectLegalHoldHandler"))
+	}); err != nil {
 		glog.Errorf("PutObjectLegalHoldHandler: failed to set legal hold: %v", err)
 
 		// Handle specific error cases
 		if errors.Is(err, ErrObjectNotFound) || errors.Is(err, ErrVersionNotFound) || errors.Is(err, ErrLatestVersionNotFound) {
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
+			return
+		}
+
+		if errors.Is(err, errObjectWrittenDuringUpdate) {
+			s3err.WriteErrorResponse(w, r, s3err.ErrOperationAborted)
+			return
+		}
+
+		var refused s3ErrorCode
+		if errors.As(err, &refused) {
+			s3err.WriteErrorResponse(w, r, s3err.ErrorCode(refused))
 			return
 		}
 

@@ -99,6 +99,9 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	}
 	fh.pageWrites.Add(1)
 
+	if !wfs.isAppendWrite(in) {
+		fh.nonAppendWrite = true
+	}
 	// Only an append past all locally owned bytes needs the stored EOF guard.
 	if in.Offset > entry.Attributes.FileSize && wfs.isAppendWrite(in) {
 		if !fh.pendingAppend || in.Offset < fh.pendingAppendOffset {

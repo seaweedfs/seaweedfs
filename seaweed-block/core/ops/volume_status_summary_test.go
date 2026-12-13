@@ -38,6 +38,7 @@ func TestVolumeStatusSummary_UnhealthyReport(t *testing.T) {
 	report.Authority.FrontendPrimaryReady = false
 	report.Replication.Peers[0].Healthy = false
 	report.Replication.Peers[0].State = "degraded"
+	report.Replication.Peers[0].RebuildRefused = "legacy_rebuild_refused"
 	report.Durable[0].Operational = false
 	report.Residue.HostInitiator.ISCSISessions = []string{"tcp: [1] 127.0.0.1:3260 iqn.2026-05.io.seaweedfs:v1"}
 
@@ -48,7 +49,7 @@ func TestVolumeStatusSummary_UnhealthyReport(t *testing.T) {
 	for _, want := range []string{
 		"status: unhealthy",
 		"- primary frontend_primary_ready=false",
-		"- peer r2 healthy=false state=degraded",
+		"- peer r2 healthy=false state=degraded rebuild_refused=legacy_rebuild_refused",
 		"- durable v1/r1 operational=false",
 		"- residue iscsi_sessions=1",
 	} {

@@ -1262,6 +1262,11 @@ func (fs *FilerServer) subscribeLocalMetadata(req *filer_pb.SubscribeMetadataReq
 	defer cancelSubscription()
 	defer func() { err = fs.endOfSubscription(stream.Context(), err) }()
 	peerAddress := findClientAddress(ctx, 0)
+	if upgradeOnRemotePeer == nil {
+		// A delegated SubscribeMetadata keeps reading every filer's log files:
+		// it stands in for the aggregated stream.
+		ctx = filer.WithOwnLogFiles(ctx)
+	}
 
 	// use negative client id to differentiate from addClient()/deleteClient() used in SubscribeMetadata()
 	req.ClientId = -req.ClientId

@@ -177,6 +177,7 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	}
 
 	if fh != nil {
+		fh.pendingAttrs |= pendingXattr
 		fh.dirtyMetadata = true
 		return fuse.OK
 	}
@@ -285,6 +286,7 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 	}
 
 	if fh != nil {
+		fh.pendingAttrs |= pendingXattr
 		fh.dirtyMetadata = true
 		return fuse.OK
 	}

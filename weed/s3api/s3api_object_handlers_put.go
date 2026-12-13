@@ -194,7 +194,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 	objectContentType := r.Header.Get("Content-Type")
 	var eventETag, eventVersionID string
 	isDirectoryMarker := strings.HasSuffix(object, "/")
-	if isDirectoryMarker && directoryMarkerBodySize(r) > maxDirectoryMarkerContentSize {
+	if isDirectoryMarker && putObjectBodySize(r) > maxDirectoryMarkerContentSize {
 		// Past what a marker holds, only a versioned write keeps the key whole.
 		// Otherwise the body is refused before any of it is read; one of unknown
 		// length is checked as it is read, below.
@@ -481,7 +481,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 				dataReader = mimeDetect(r, dataReader)
 			}
 
-			ttlSec := s3a.lifecycleTTLForObjectWrite(bucket, object, r.ContentLength)
+			ttlSec := s3a.lifecycleTTLForObjectWrite(bucket, object, putObjectBodySize(r))
 			etag, errCode, sseMetadata := s3a.putToFiler(r, filePath, dataReader, bucket, object, 1, ttlSec, nil, false, "")
 
 			if errCode != s3err.ErrNone {
@@ -516,10 +516,10 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 // would land on the object "dir/dir".
 const maxDirectoryMarkerContentSize = 1024
 
-// directoryMarkerBodySize is the length the body of a "dir/" PUT declares, or -1
+// putObjectBodySize is the length the body of a PUT declares, or -1
 // when it declares none. An aws-chunked body counts by its decoded length, which
 // getRequestDataReader holds it to, never by the encoded Content-Length.
-func directoryMarkerBodySize(r *http.Request) int64 {
+func putObjectBodySize(r *http.Request) int64 {
 	if isAwsChunkedUpload(r) {
 		if decoded, ok := decodedContentLength(r); ok {
 			return decoded
@@ -2048,7 +2048,7 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		return s3err.ErrInvalidDigest
 	case strings.Contains(err.Error(), s3err.ErrMsgChunkSignatureMismatch):
 		return s3err.ErrSignatureDoesNotMatch
-	case errors.Is(err, operation.ErrTruncatedBody):
+	case errors.Is(err, operation.ErrTruncatedBody), errors.Is(err, errDecodedLengthShort):
 		return s3err.ErrIncompleteBody
 	case errors.Is(err, errDecodedLengthExceeded), errors.Is(err, errTrailerTooLong):
 		return s3err.ErrInvalidRequest

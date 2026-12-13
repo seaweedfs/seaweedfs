@@ -155,6 +155,9 @@ type Filer struct {
 	// assignPool hands out the file ids of uploads, drawn from the master in
 	// batches. Nil until InitAssignPool.
 	assignPool *assignPool
+	// startedTsNs is when this process started. UniqueFilerId is new on every
+	// start, so log files named before it may be an earlier run's.
+	startedTsNs int64
 }
 
 func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb.ServerAddress, filerGroup string, collection string, replication string, dataCenter string, maxFilenameLength uint32, notifyFn func()) *Filer {
@@ -166,6 +169,7 @@ func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb
 		FilerConf:           NewFilerConf(),
 		RemoteStorage:       NewFilerRemoteStorage(),
 		UniqueFilerId:       util.RandomInt32(),
+		startedTsNs:         time.Now().UnixNano(),
 		Dlm:                 lock_manager.NewDistributedLockManager(filerHost),
 		MaxFilenameLength:   maxFilenameLength,
 		deletionQuit:        make(chan struct{}),

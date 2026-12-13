@@ -86,6 +86,7 @@ Replication peers of the served volume. Go type `volume.peersStatusBody`.
 | `Peers[].SessionID` | uint64 | the current recovery or shipping session; 0 when none |
 | `Peers[].ProbeInFlight` | bool | a reachability probe of the peer is running |
 | `Peers[].Closed` | bool | the peer handle was closed (it no longer ships) |
+| `Peers[].RebuildRefused` | string | the typed reason the primary refuses this peer's rebuild (legacy_rebuild_refused); "" when it does not |
 
 ### `GET /status/durable`
 
