@@ -115,7 +115,13 @@ func (e *BlockExecutor) doCatchUp(replicaID string, session *activeSession, from
 	if fromLSN > 0 {
 		after = fromLSN - 1
 	}
-	if err := WriteMsg(conn, MsgRecoveryLaneStart, EncodeRecoveryLaneStart(session.lineage, after)); err != nil {
+	// With a table, the lane start carries its rows: the replica keeps its own
+	// table only if they prove the range stays in its last epoch.
+	start := EncodeRecoveryLaneStart(session.lineage, after)
+	if e.epochs != nil {
+		start = EncodeRecoveryLaneStartWithRows(session.lineage, after, e.epochs.Rows())
+	}
+	if err := WriteMsg(conn, MsgRecoveryLaneStart, start); err != nil {
 		return 0, fmt.Errorf("catch-up recovery lane start: %w", err)
 	}
 

@@ -75,14 +75,30 @@ func newCatchUpRig(t *testing.T) *catchUpRig {
 // interruptedCatchUp ships the catch-up from R+1 = 6 to the frontier 10 at
 // epoch, waits until every entry has landed, and closes the connection
 // before the final barrier (the primary dies); it returns the replica's end.
-func (c *catchUpRig) interruptedCatchUp(t *testing.T, epoch uint64) uint64 {
+func (c *catchUpRig) interruptedCatchUp(t *testing.T, epoch uint64, sender []EpochRow) uint64 {
+	t.Helper()
+	conn, _, end := c.shipCatchUp(t, epoch, sender)
+	_ = conn.Close() // the primary dies before the final barrier
+	return end
+}
+
+// shipCatchUp ships the catch-up from R+1 = 6 to the frontier 10 at epoch,
+// its lane start carrying the sender's rows as the production sender's does
+// (nil = a sender without a table), and waits until every entry has landed
+// with the primary's data; it returns the open connection, the session's
+// lineage and the replica's end.
+func (c *catchUpRig) shipCatchUp(t *testing.T, epoch uint64, sender []EpochRow) (net.Conn, RecoveryLineage, uint64) {
 	t.Helper()
 	lineage := RecoveryLineage{SessionID: 3, Epoch: epoch, EndpointVersion: 1, FrontierHint: 10}
 	conn, err := net.Dial("tcp", c.listener.Addr())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteMsg(conn, MsgRecoveryLaneStart, EncodeRecoveryLaneStart(lineage, 5)); err != nil {
+	start := EncodeRecoveryLaneStart(lineage, 5)
+	if sender != nil {
+		start = EncodeRecoveryLaneStartWithRows(lineage, 5, sender)
+	}
+	if err := WriteMsg(conn, MsgRecoveryLaneStart, start); err != nil {
 		t.Fatal(err)
 	}
 	for lsn := uint64(6); lsn <= 10; lsn++ {
@@ -103,14 +119,13 @@ func (c *catchUpRig) interruptedCatchUp(t *testing.T, epoch uint64) uint64 {
 	if end != 10 {
 		t.Fatalf("the catch-up's entries did not all land: replica end %d, want 10", end)
 	}
-	_ = conn.Close() // the primary dies before the final barrier
 	for i := 6; i <= 10; i++ {
 		got, err := c.replica.Read(uint32(i))
 		if err != nil || !bytes.Equal(got, catchUpBlock(i)) {
 			t.Fatalf("replica LBA %d after the catch-up: err=%v; want the primary's block", i, err)
 		}
 	}
-	return end
+	return conn, lineage, end
 }
 
 func (c *catchUpRig) reloaded(t *testing.T) *EpochTable {
@@ -131,11 +146,32 @@ func (c *catchUpRig) reloaded(t *testing.T) *EpochTable {
 // Ready, so no promotion would count it).
 func TestACatchUpWithinTheTablesEpochSurvivesThePrimaryDyingBeforeTheFinalBarrier(t *testing.T) {
 	c := newCatchUpRig(t)
-	end := c.interruptedCatchUp(t, 1)
+	end := c.interruptedCatchUp(t, 1, []EpochRow{{Epoch: 1, FirstLSN: 1}})
 	want := EpochRow{Epoch: 1, FirstLSN: 1}
 	if tb := c.reloaded(t); tb.Invalid() || tb.LastDataRowAt(end) != want {
 		t.Fatalf("replica holding the primary's whole epoch-1 history to %d after the primary died: table invalid=%t row=%v; want valid, row %v",
 			end, tb.Invalid(), tb.LastDataRowAt(end), want)
+	}
+}
+
+// A catch-up within the table's last epoch whose final barrier names another
+// first LSN for that epoch: the replica's and the primary's lineage disagree
+// for the epoch, so the replica cannot prove its table. It must not ack, and
+// the table must end invalid (diverged), never left valid.
+func TestACatchUpBarrierWithAnotherFirstLSNForTheEpochInvalidatesTheTable(t *testing.T) {
+	c := newCatchUpRig(t)
+	conn, lineage, end := c.shipCatchUp(t, 1, []EpochRow{{Epoch: 1, FirstLSN: 1}})
+	defer conn.Close()
+	req := append(EncodeLineage(lineage), EncodeEpochRows([]EpochRow{{Epoch: 1, FirstLSN: 3}})...)
+	if err := WriteMsg(conn, MsgBarrierReq, req); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if typ, _, err := ReadMsg(conn); err == nil && typ == MsgBarrierResp {
+		t.Fatal("a barrier naming another first LSN for the table's epoch was acknowledged")
+	}
+	if tb := c.reloaded(t); !tb.Invalid() {
+		t.Fatalf("after a barrier naming epoch 1 at LSN 3 over the replica's (1, 1), to %d: table invalid=false row=%v; want invalid", end, tb.LastDataRowAt(end))
 	}
 }
 
@@ -146,9 +182,35 @@ func TestACatchUpWithinTheTablesEpochSurvivesThePrimaryDyingBeforeTheFinalBarrie
 // replica is not a survivor until a later recovery completes.
 func TestACatchUpCrossingIntoANewEpochStaysInvalidWhenInterrupted(t *testing.T) {
 	c := newCatchUpRig(t)
-	end := c.interruptedCatchUp(t, 2)
+	end := c.interruptedCatchUp(t, 2, []EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 6}})
 	if tb := c.reloaded(t); !tb.Invalid() || tb.LastDataRowAt(end) != (EpochRow{}) {
 		t.Fatalf("an interrupted crossing catch-up to %d: table invalid=%t row=%v; want invalid, no last data row", end, tb.Invalid(), tb.LastDataRowAt(end))
+	}
+}
+
+// A catch-up whose session carries the table's last epoch but whose sender's
+// table already holds a later row (epoch 2 from LSN 6): the shipped range
+// crosses into epoch 2 although the session epoch does not say so. The lane
+// start's rows show it, so the table is invalidated before the first entry;
+// interrupted before the final barrier, it stays invalid. A lane start
+// without rows (a sender without a table) proves nothing and invalidates
+// too.
+func TestACatchUpWhoseSenderHoldsALaterRowInvalidatesAtItsStart(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		sender []EpochRow
+	}{
+		{"sender row epoch 2 at 6", []EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 6}}},
+		{"sender row epoch 1 at 3", []EpochRow{{Epoch: 1, FirstLSN: 3}}},
+		{"no rows sent", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCatchUpRig(t)
+			end := c.interruptedCatchUp(t, 1, tc.sender)
+			if tb := c.reloaded(t); !tb.Invalid() {
+				t.Fatalf("an interrupted epoch-1 catch-up from a sender with rows %v, to %d: table valid, row %v; want invalid", tc.sender, end, tb.LastDataRowAt(end))
+			}
+		})
 	}
 }
 
@@ -165,6 +227,7 @@ func TestACompletedCatchUpLeavesTheTableValid(t *testing.T) {
 	}{
 		{"within epoch 1", 1, []EpochRow{{Epoch: 1, FirstLSN: 1}}, EpochRow{Epoch: 1, FirstLSN: 1}},
 		{"crossing into epoch 2", 2, []EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 6}}, EpochRow{Epoch: 2, FirstLSN: 6}},
+		{"session epoch 1, sender already in epoch 2", 1, []EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 6}}, EpochRow{Epoch: 2, FirstLSN: 6}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCatchUpRig(t)

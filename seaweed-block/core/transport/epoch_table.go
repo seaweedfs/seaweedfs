@@ -234,18 +234,21 @@ func (t *EpochTable) InvalidateIf(check func() error) (token uint64, err error) 
 // errCatchUpKept ends InvalidateIf's check when a catch-up keeps the table.
 var errCatchUpKept = errors.New("epoch table: catch-up within the last epoch keeps the table")
 
-// BeginCatchUp is a catch-up's start at the session's epoch: check runs
-// under the exclusive apply fence as in InvalidateIf. A valid table whose
-// last row is of epoch keeps its rows and stays valid (kept): epochs only
-// grow along the log, so every entry above the replica's end is of that
-// epoch, which the last row already names; the catch-up holds the store
-// under token (only its applies land, no live entry and no row) until
-// EndCatchUp. Otherwise (another epoch, no rows, or already invalid) the
-// table is invalidated as by InvalidateIf and token owns the mark.
-func (t *EpochTable) BeginCatchUp(epoch uint64, check func() error) (token uint64, kept bool, err error) {
+// BeginCatchUp is a catch-up's start at the session's epoch, with the
+// sender's rows from its lane start (nil = none sent): check runs under the
+// exclusive apply fence as in InvalidateIf. A valid table is kept (kept)
+// only if its last row is of epoch and is the sender's last row: then the
+// sender holds no later row, so every entry it ships above the replica's
+// end is of that epoch, which the last row already names. The catch-up then
+// holds the store under token (only its applies land, no live entry and no
+// row) until EndCatchUp. Otherwise (another epoch, a sender row the table
+// lacks, no rows sent, or already invalid) the table is invalidated as by
+// InvalidateIf and token owns the mark.
+func (t *EpochTable) BeginCatchUp(epoch uint64, sender []EpochRow, check func() error) (token uint64, kept bool, err error) {
 	if t == nil {
 		return 0, false, nil
 	}
+	var held uint64
 	token, err = t.InvalidateIf(func() error {
 		if check != nil {
 			if err := check(); err != nil {
@@ -254,20 +257,21 @@ func (t *EpochTable) BeginCatchUp(epoch uint64, check func() error) (token uint6
 		}
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		if t.invalid || len(t.rows) == 0 || t.rows[len(t.rows)-1].Epoch != epoch {
+		if t.invalid || len(t.rows) == 0 || len(sender) == 0 {
+			return nil // nothing to keep, or nothing proven: invalidate
+		}
+		if last := t.rows[len(t.rows)-1]; last.Epoch != epoch || sender[len(sender)-1] != last {
 			return nil // crossing: invalidate
 		}
-		held, err := newRecoveryToken()
+		tok, err := newRecoveryToken()
 		if err != nil {
 			return err
 		}
-		t.held = held
+		t.held, held = tok, tok
 		return errCatchUpKept
 	})
 	if errors.Is(err, errCatchUpKept) {
-		t.mu.Lock()
-		defer t.mu.Unlock()
-		return t.held, true, nil
+		return held, true, nil
 	}
 	return token, false, err
 }
@@ -397,6 +401,13 @@ func EncodeRecoveryLaneStart(l RecoveryLineage, from uint64) []byte {
 	return append(EncodeLineage(l), b[:]...)
 }
 
+// EncodeRecoveryLaneStartWithRows is the lane start followed by the
+// sender's epoch rows. A replica reading only the first 40 bytes ignores
+// them; a lane start without them proves nothing about the shipped range.
+func EncodeRecoveryLaneStartWithRows(l RecoveryLineage, from uint64, rows []EpochRow) []byte {
+	return append(EncodeRecoveryLaneStart(l, from), EncodeEpochRows(rows)...)
+}
+
 // TrimAbove drops the rows whose first LSN is above next, the store's next
 // LSN after its recovery, durably. Such a row names entries the store does
 // not hold (a tail lost before it was synced); kept, it would attribute the
@@ -468,16 +479,15 @@ func (t *EpochTable) Invalid() bool {
 	return t.invalid
 }
 
-// RecoveryOwnsStore is whether a recovery owns the store: the table is
-// invalid, or a catch-up within its last epoch holds it. No live entry lands
-// while it does.
-func (t *EpochTable) RecoveryOwnsStore() bool {
-	if t == nil {
+// Holds is whether token is the hold of a catch-up within the valid table's
+// last epoch (BeginCatchUp).
+func (t *EpochTable) Holds(token uint64) bool {
+	if t == nil || token == 0 {
 		return false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.invalid || t.held != 0
+	return !t.invalid && t.held == token
 }
 
 // LastEpoch is the epoch of the last row; 0 = no rows.
