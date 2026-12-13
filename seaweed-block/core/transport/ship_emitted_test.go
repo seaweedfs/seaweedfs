@@ -71,6 +71,16 @@ func TestExecutor_FeedLiveWrite_EmittedOnlyWhenWritten(t *testing.T) {
 	if disposition != LiveWriteEmitted || !written(1) {
 		t.Fatalf("lsn 6 after cursor 5: disposition=%v frames=%d, want emitted and one frame", disposition, frames.Load())
 	}
+
+	// The skipped entry offered again after a later one was written is
+	// still not written by this call.
+	disposition, err = exec.FeedLiveWrite("r1", lineage, true, 1, 3, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disposition == LiveWriteEmitted || !written(1) {
+		t.Fatalf("lsn 3 again after lsn 6: disposition=%v frames=%d, want not emitted and still one frame", disposition, frames.Load())
+	}
 }
 
 // An entry replaced after the shipper wrote the write (here from the
