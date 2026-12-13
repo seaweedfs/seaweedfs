@@ -866,12 +866,18 @@ func (wfs *WFS) publishHandlesBelow(dir util.FullPath) ([]util.FullPath, fuse.St
 		}
 		below = append(below, path)
 		// A file the filer already holds moves with the directory. A handle
-		// closed meanwhile is left to its queued flush, waited for below.
-		if wfs.deferredCreatePending(fh) && wfs.fhMap.isOpen(fh) {
-			glog.V(4).Infof("dir Rename %s: publishing %s before rename", dir, path)
-			if flushStatus := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, 0); flushStatus != fuse.OK {
-				glog.Warningf("dir Rename %s: flush of %s before rename failed: %v", dir, path, flushStatus)
-				return nil, flushStatus
+		// closed meanwhile is left to its queued flush, waited for below. The
+		// handle is held open across the flush, so a release meanwhile leaves
+		// it, or its drain, to this one.
+		if wfs.deferredCreatePending(fh) {
+			if held, open := wfs.fhMap.hold(fh); open {
+				glog.V(4).Infof("dir Rename %s: publishing %s before rename", dir, path)
+				flushStatus := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, 0)
+				wfs.ReleaseHandle(held)
+				if flushStatus != fuse.OK {
+					glog.Warningf("dir Rename %s: flush of %s before rename failed: %v", dir, path, flushStatus)
+					return nil, flushStatus
+				}
 			}
 		}
 		wfs.waitForPendingAsyncFlush(context.Background(), fh.inode)

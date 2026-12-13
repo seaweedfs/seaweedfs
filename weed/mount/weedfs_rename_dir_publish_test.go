@@ -169,3 +169,36 @@ func TestCreateBelowDirectoryDuringRenameLandsUnderNewName(t *testing.T) {
 	}
 	checkMovedWithDirectory(t, fake, 4096)
 }
+
+// A closed writeback file whose release has not run yet is still open when
+// the rename publishes it. The release that comes during that publication
+// must leave the handle to it instead of tearing it down under the upload.
+func TestRenameOfDirectoryKeepsHandleItPublishes(t *testing.T) {
+	wfs, fake, dirInode, _ := newRenameRaceWFS(t)
+	wfs.option.WritebackCache = true
+	runInode := addRenameRaceDir(wfs, fake, "/checkpoints/run")
+	out := createDeferredFile(t, wfs, runInode, "model.bin")
+	// The close defers its flush to the release.
+	if st := flushHandle(wfs, out); st != fuse.OK {
+		t.Fatalf("Flush = %v, want OK", st)
+	}
+	createArrived, releaseCreate := fake.holdCreate(t, "model.bin")
+
+	renamed := make(chan fuse.Status, 1)
+	go func() { renamed <- renameFile(wfs, dirInode, dirInode, "run", "run.done") }()
+	waitFor(t, "the rename's publication reaching the filer", createArrived)
+
+	wfs.ReleaseHandle(FileHandleId(out.Fh))
+	if _, found := wfs.fhMap.FindFileHandle(out.NodeId); !found {
+		t.Fatal("the release tore the handle down while the rename was publishing it")
+	}
+	releaseCreate()
+
+	if st := waitStatus(t, "Rename", renamed); st != fuse.OK {
+		t.Fatalf("Rename = %v, want OK", st)
+	}
+	if _, found := wfs.fhMap.FindFileHandle(out.NodeId); found {
+		t.Fatal("the handle outlived its last release")
+	}
+	checkMovedWithDirectory(t, fake, 0)
+}
