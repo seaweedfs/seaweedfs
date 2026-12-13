@@ -24,6 +24,16 @@ const (
 
 var unclassifiedBackendErrorTypes sync.Map // reflect.Type -> struct{}
 
+// TransientRefusal marks a backend error that refuses a command for a
+// condition expected to clear without operator action, such as a
+// replication quorum that is not met while a replica is down or catching
+// up. Such an error classifies as not ready (retryable), unless a
+// permanent cause is also present.
+type TransientRefusal interface {
+	error
+	TransientRefusal()
+}
+
 // ClassifyBackendError implements the shared backend-error classification rule (INV-FE-ERROR-RETRY-CLASS-001).
 // Call only for a non-nil backend error. Known permanent causes win across the
 // entire wrapped/joined tree. Deliberate frontend markers decide otherwise;
@@ -40,7 +50,7 @@ func ClassifyBackendError(ctx context.Context, err error) BackendErrorClass {
 		return BackendErrorStale
 	case errors.Is(err, ErrBackendClosed):
 		return BackendErrorClosed
-	case errors.Is(err, ErrNotReady), IsWriteDeadline(ctx, err):
+	case errors.Is(err, ErrNotReady), IsWriteDeadline(ctx, err), isTransientRefusal(err):
 		return BackendErrorNotReady
 	default:
 		// M1 marker-free completion: the error-classification rule retains the
@@ -48,6 +58,11 @@ func ClassifyBackendError(ctx context.Context, err error) BackendErrorClass {
 		logUnclassifiedBackendError(err)
 		return BackendErrorPermanent
 	}
+}
+
+func isTransientRefusal(err error) bool {
+	var refusal TransientRefusal
+	return errors.As(err, &refusal)
 }
 
 func hasPermanentBackendCause(err error) bool {
