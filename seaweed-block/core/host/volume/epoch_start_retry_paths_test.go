@@ -414,3 +414,27 @@ func TestAReadinessClearBetweenCheckAndDeferralIsNotLost(t *testing.T) {
 		t.Fatalf("readiness is clear but the fact was not applied: peer r2 store %x (present %v), fact parked in the readiness slot: %v", got[:2], ok, parked)
 	}
 }
+
+// The production startup order: the host blocks readiness, the durable
+// startup step clears it once storage is recovered (durable_startup.go),
+// and only then is the replication volume published (SetReplicationVolume,
+// which drains the readiness slot). A fact parked while readiness was
+// blocked (aa) and a stream fact delivered between the clear and the
+// publication (bb, applied with no replication volume: no peer installed,
+// no epoch start) must still leave the volume, once replication is
+// published, with the newest fact's peer installed.
+func TestAStreamFactBetweenRecoveryAndReplicationIsNotLost(t *testing.T) {
+	r := newRetryRig(t)
+	r.installTable(t)
+	r.h.replicationMu.Lock()
+	r.h.replication = nil // not yet published
+	r.h.replicationMu.Unlock()
+	r.h.BlockLocalReadiness("test: storage recovery pending")
+	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xaa))) // parked on readiness
+	r.h.ClearLocalReadinessBlock()                             // the durable startup step: storage recovered
+	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xbb))) // the stream, before replication is published
+	r.h.SetReplicationVolume(r.rv)                             // publication; drains the readiness slot
+	if got, ok := r.rv.PeerExpectedStore("r2"); !ok || got != storage.StoreIDFromBytes(storeID(0xbb)) {
+		t.Fatalf("after replication was published, peer r2 store %x (present %v); want the newest fact's bb.. installed", got[:2], ok)
+	}
+}
