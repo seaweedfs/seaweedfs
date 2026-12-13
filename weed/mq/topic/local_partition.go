@@ -13,12 +13,7 @@ import (
 )
 
 type LocalPartition struct {
-	ListenersWaits int64
-	AckTsNs        int64
-
-	// notifying clients
-	ListenersLock sync.Mutex
-	ListenersCond *sync.Cond
+	AckTsNs int64
 
 	Partition
 	LogBuffer   *log_buffer.LogBuffer
@@ -46,7 +41,6 @@ func NewLocalPartition(partition Partition, logFlushInterval int, logFlushFn log
 		Publishers:  NewLocalPartitionPublishers(),
 		Subscribers: NewLocalPartitionSubscribers(),
 	}
-	lp.ListenersCond = sync.NewCond(&lp.ListenersLock)
 	lp.lastActivityTime.Store(time.Now().UnixNano()) // Initialize with current time
 
 	// Ensure a minimum flush interval to prevent busy-loop when set to 0
@@ -57,11 +51,7 @@ func NewLocalPartition(partition Partition, logFlushInterval int, logFlushFn log
 	}
 
 	lp.LogBuffer = log_buffer.NewLogBuffer(fmt.Sprintf("%d/%04d-%04d", partition.UnixTimeNs, partition.RangeStart, partition.RangeStop),
-		flushInterval, logFlushFn, readFromDiskFn, func() {
-			if atomic.LoadInt64(&lp.ListenersWaits) > 0 {
-				lp.ListenersCond.Broadcast()
-			}
-		})
+		flushInterval, logFlushFn, readFromDiskFn, nil)
 	return lp
 }
 

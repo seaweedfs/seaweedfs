@@ -138,16 +138,6 @@ func (b *MessageQueueBroker) SubscribeMessage(stream mq_pb.SeaweedMessaging_Subs
 		}
 	}()
 
-	// Create a goroutine to handle context cancellation and wake up the condition variable
-	// This is created ONCE per subscriber, not per callback invocation
-	go func() {
-		<-ctx.Done()
-		// Wake up the condition variable when context is cancelled
-		localTopicPartition.ListenersLock.Lock()
-		localTopicPartition.ListenersCond.Broadcast()
-		localTopicPartition.ListenersLock.Unlock()
-	}()
-
 	// Subscribe loop - can be restarted when seek is requested
 	currentPosition := startPosition
 subscribeLoop:
@@ -158,18 +148,9 @@ subscribeLoop:
 		// Start Subscribe in a goroutine so we can interrupt it with seek
 		subscribeDone := make(chan error, 1)
 		go func() {
+			// The log buffer waits for new data itself, woken by each append; this
+			// only says whether to keep going, as the filer's subscription does.
 			subscribeErr := localTopicPartition.Subscribe(clientName, currentPosition, func() bool {
-				// Check cancellation before waiting
-				if subscribeCtx.Err() != nil || !isConnected {
-					return false
-				}
-
-				// Wait for new data using condition variable (blocking, not polling)
-				localTopicPartition.ListenersLock.Lock()
-				localTopicPartition.ListenersCond.Wait()
-				localTopicPartition.ListenersLock.Unlock()
-
-				// After waking up, check if we should stop
 				return subscribeCtx.Err() == nil && isConnected
 			}, func(logEntry *filer_pb.LogEntry) (bool, error) {
 				// Wait for the message to be acknowledged with a timeout to prevent infinite loops
