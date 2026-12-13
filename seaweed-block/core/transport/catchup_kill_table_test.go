@@ -1,0 +1,202 @@
+package transport
+
+import (
+	"bytes"
+	"net"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/adapter"
+	"github.com/seaweedfs/seaweed-block/core/storage"
+)
+
+// catchUpRig is a primary holding lsns 1..10 and a replica holding 1..5, on
+// real file-backed WAL stores, the replica served by a listener whose epoch
+// table [(1, 1)] is persisted at path.
+type catchUpRig struct {
+	primary, replica *storage.WALStore
+	listener         *ReplicaListener
+	theirs           *EpochTable
+	path             string
+}
+
+func catchUpBlock(i int) []byte { return bytes.Repeat([]byte{byte(0x10 + i)}, 4096) }
+
+func newCatchUpRig(t *testing.T) *catchUpRig {
+	t.Helper()
+	dir := t.TempDir()
+	primary, err := storage.CreateWALStore(filepath.Join(dir, "p.wal"), 64, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = primary.Close() })
+	primary.SetRecoveryRetentionLSNs(10)
+	replica, err := storage.CreateWALStore(filepath.Join(dir, "r.wal"), 64, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = replica.Close() })
+	for i := 1; i <= 10; i++ {
+		lsn, err := primary.Write(uint32(i), catchUpBlock(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i <= 5 {
+			if err := replica.ApplyEntry(uint32(i), catchUpBlock(i), lsn); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := primary.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := replica.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "v1.epoch-table")
+	theirs, err := LoadEpochTable(path, "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := theirs.Replace([]EpochRow{{Epoch: 1, FirstLSN: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := NewReplicaListener("127.0.0.1:0", replica)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.SetEpochTable(theirs)
+	listener.Serve()
+	t.Cleanup(func() { listener.Stop() })
+	return &catchUpRig{primary: primary, replica: replica, listener: listener, theirs: theirs, path: path}
+}
+
+// interruptedCatchUp ships the catch-up from R+1 = 6 to the frontier 10 at
+// epoch, waits until every entry has landed, and closes the connection
+// before the final barrier (the primary dies); it returns the replica's end.
+func (c *catchUpRig) interruptedCatchUp(t *testing.T, epoch uint64) uint64 {
+	t.Helper()
+	lineage := RecoveryLineage{SessionID: 3, Epoch: epoch, EndpointVersion: 1, FrontierHint: 10}
+	conn, err := net.Dial("tcp", c.listener.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteMsg(conn, MsgRecoveryLaneStart, EncodeRecoveryLaneStart(lineage, 5)); err != nil {
+		t.Fatal(err)
+	}
+	for lsn := uint64(6); lsn <= 10; lsn++ {
+		data, err := c.primary.Read(uint32(lsn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteMsg(conn, MsgShipEntry, EncodeShipEntry(ShipEntry{Lineage: lineage, LBA: uint32(lsn), LSN: lsn, Data: data})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var end uint64
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if end, err = c.replica.Sync(); err == nil && end == 10 {
+			break
+		}
+	}
+	if end != 10 {
+		t.Fatalf("the catch-up's entries did not all land: replica end %d, want 10", end)
+	}
+	_ = conn.Close() // the primary dies before the final barrier
+	for i := 6; i <= 10; i++ {
+		got, err := c.replica.Read(uint32(i))
+		if err != nil || !bytes.Equal(got, catchUpBlock(i)) {
+			t.Fatalf("replica LBA %d after the catch-up: err=%v; want the primary's block", i, err)
+		}
+	}
+	return end
+}
+
+func (c *catchUpRig) reloaded(t *testing.T) *EpochTable {
+	t.Helper()
+	tb, err := LoadEpochTable(c.path, "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tb
+}
+
+// A catch-up within the epoch the replica's table already ends in: every
+// entry after the replica's end belongs to that epoch, so the history is
+// known without the primary's final rows. The replica applies every entry up
+// to the session's frontier, then the primary dies before the final barrier.
+// The replica holds the primary's whole history and must stay a survivor:
+// its table valid, naming that epoch at its end (an invalid table is never
+// Ready, so no promotion would count it).
+func TestACatchUpWithinTheTablesEpochSurvivesThePrimaryDyingBeforeTheFinalBarrier(t *testing.T) {
+	c := newCatchUpRig(t)
+	end := c.interruptedCatchUp(t, 1)
+	want := EpochRow{Epoch: 1, FirstLSN: 1}
+	if tb := c.reloaded(t); tb.Invalid() || tb.LastDataRowAt(end) != want {
+		t.Fatalf("replica holding the primary's whole epoch-1 history to %d after the primary died: table invalid=%t row=%v; want valid, row %v",
+			end, tb.Invalid(), tb.LastDataRowAt(end), want)
+	}
+}
+
+// The crossing twin: a catch-up at an epoch above the table's last row may
+// ship entries of an epoch the table cannot name, so it invalidates the table
+// at its start; interrupted before the final barrier, the table stays invalid
+// (fail closed). This is the case the in-epoch rule does not cover: the
+// replica is not a survivor until a later recovery completes.
+func TestACatchUpCrossingIntoANewEpochStaysInvalidWhenInterrupted(t *testing.T) {
+	c := newCatchUpRig(t)
+	end := c.interruptedCatchUp(t, 2)
+	if tb := c.reloaded(t); !tb.Invalid() || tb.LastDataRowAt(end) != (EpochRow{}) {
+		t.Fatalf("an interrupted crossing catch-up to %d: table invalid=%t row=%v; want invalid, no last data row", end, tb.Invalid(), tb.LastDataRowAt(end))
+	}
+}
+
+// A completed catch-up, through the production executor, leaves the table
+// valid and naming the primary's row at the frontier: within the table's
+// epoch (the table is kept) and crossing into a new one (the table is
+// replaced by the primary's rows at the final barrier).
+func TestACompletedCatchUpLeavesTheTableValid(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		epoch uint64
+		rows  []EpochRow
+		want  EpochRow
+	}{
+		{"within epoch 1", 1, []EpochRow{{Epoch: 1, FirstLSN: 1}}, EpochRow{Epoch: 1, FirstLSN: 1}},
+		{"crossing into epoch 2", 2, []EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 6}}, EpochRow{Epoch: 2, FirstLSN: 6}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCatchUpRig(t)
+			own, _ := LoadEpochTable("", "v1")
+			if err := own.Replace(tc.rows); err != nil {
+				t.Fatal(err)
+			}
+			exec := NewBlockExecutor(c.primary, c.listener.Addr())
+			exec.SetEpochTable(own)
+			closeCh := make(chan adapter.SessionCloseResult, 1)
+			exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closeCh <- r })
+			if err := exec.StartCatchUp("r1", 3, tc.epoch, 1, 6, 10); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case r := <-closeCh:
+				if !r.Success {
+					t.Fatalf("catch-up failed: %+v", r)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("catch-up did not close")
+			}
+			end, err := c.replica.Sync()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if end != 10 {
+				t.Fatalf("replica end %d after the catch-up, want 10", end)
+			}
+			if tb := c.reloaded(t); tb.Invalid() || tb.LastDataRowAt(end) != tc.want {
+				t.Fatalf("after a completed catch-up to %d: table invalid=%t row=%v; want valid, row %v", end, tb.Invalid(), tb.LastDataRowAt(end), tc.want)
+			}
+		})
+	}
+}

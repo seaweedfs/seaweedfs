@@ -239,8 +239,9 @@ func TestReplicaAppliesALiveEntryOnlyAtItsNextLSN(t *testing.T) {
 	}
 }
 
-// While a recovery owns the store (its lane has started, the epoch table
-// is invalid), no live entry lands, also at the store's next LSN: the live
+// While a recovery owns the store (its lane has started; at the table's
+// last epoch the table stays valid but the catch-up holds it), no live entry
+// lands, also at the store's next LSN: the live
 // lane never runs ahead of a recovery, so the end the replica reports is
 // the one the recovery lane built.
 func TestReplicaAppliesNoLiveEntryWhileARecoveryOwnsTheStore(t *testing.T) {
@@ -260,7 +261,7 @@ func TestReplicaAppliesNoLiveEntryWhileARecoveryOwnsTheStore(t *testing.T) {
 				t.Fatal(err)
 			}
 			deadline := time.Now().Add(5 * time.Second)
-			for !r.epochs.Invalid() {
+			for !r.epochs.RecoveryOwnsStore() {
 				if time.Now().After(deadline) {
 					t.Fatal("the recovery lane never took the store")
 				}

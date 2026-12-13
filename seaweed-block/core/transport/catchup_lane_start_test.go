@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
@@ -124,17 +125,22 @@ func TestCatchUpRefusedWhenTheReplicaEndIsNotTheEnginesR(t *testing.T) {
 }
 
 // TestCatchUpWithoutTheSendersRowsIsNotAcked: a sender without an epoch
-// table sends a final barrier without rows. The replica's table stays
-// invalid from the lane start, so the replica must not acknowledge the
-// catch-up: an ack would count toward quorum while the replica refuses
-// live entries until a rebuild.
+// table sends a final barrier without rows, which the replica cannot check
+// against its table, so it must not acknowledge the catch-up. The catch-up is
+// within the table's last epoch (1), so the table stays valid with its row,
+// and the catch-up's hold on the store ends with the connection.
 func TestCatchUpWithoutTheSendersRowsIsNotAcked(t *testing.T) {
 	primary, _, listener, table := catchUpStores(t, 3)
 	exec := NewBlockExecutor(primary, listener.Addr()) // no epoch table
 	if r := runCatchUpFrom(t, exec, 4, 5); r.Success {
 		t.Fatalf("a catch-up whose barrier carried no epoch rows was acknowledged: %+v", r)
 	}
-	if !table.Invalid() {
-		t.Fatal("the replica's epoch table is valid after a catch-up without the primary's rows")
+	if table.Invalid() || table.LastDataRowAt(5) != (EpochRow{Epoch: 1, FirstLSN: 1}) {
+		t.Fatalf("after a refused catch-up within epoch 1: table invalid=%t row=%v; want valid, row {1 1}", table.Invalid(), table.LastDataRowAt(5))
+	}
+	for deadline := time.Now().Add(5 * time.Second); table.RecoveryOwnsStore(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the refused catch-up still holds the store after its connection closed")
+		}
 	}
 }
