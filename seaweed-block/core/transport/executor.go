@@ -953,11 +953,8 @@ func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 		lineage := entry.emitLineage
 		profile := entry.emitProfile
 		postEmit := entry.postEmit
-		retired := entry.emitErr
+		connErr := entry.connErrLocked(replicaID)
 		entry.emitCtxMu.Unlock()
-		if conn == nil && retired != nil {
-			return fmt.Errorf("transport: WalShipper for replica %s: emit connection retired: %w", replicaID, retired)
-		}
 		if conn == nil {
 			// No emit context yet (Ship hasn't run; recovery session
 			// hasn't installed session context). Drop silently — same
@@ -968,8 +965,9 @@ func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 			// session-bracket installation when callers inject live
 			// writes via PushLiveWrite during the WalShipperFor →
 			// sink.StartSession window. The shipper treats this as a
-			// success that wrote nothing.
-			return errEmitNoContext
+			// success that wrote nothing. A retired connection's
+			// failure is returned instead.
+			return connErr
 		}
 
 		// C1 (§6.8 #1 mechanical SINGLE-SERIALIZER): hold writeMu
@@ -1032,10 +1030,10 @@ func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 		return err
 	}
 	cfg := DefaultWalShipperConfig()
-	cfg.EmitReady = func() bool {
+	cfg.EmitReady = func() error {
 		entry.emitCtxMu.Lock()
 		defer entry.emitCtxMu.Unlock()
-		return entry.emitConn != nil
+		return entry.connErrLocked(replicaID)
 	}
 	if e.walShippersStopped {
 		cfg.DisableTimerDrain = true
@@ -1051,6 +1049,19 @@ func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 	entry.shipper = s
 	e.walShippers[replicaID] = entry
 	return entry
+}
+
+// connErrLocked is nil while a connection is installed; otherwise the
+// failure that retired the last one, or errEmitNoContext. Caller holds
+// emitCtxMu.
+func (entry *walShipperEntry) connErrLocked(replicaID string) error {
+	if entry.emitConn != nil {
+		return nil
+	}
+	if entry.emitErr != nil {
+		return fmt.Errorf("transport: WalShipper for replica %s: emit connection retired: %w", replicaID, entry.emitErr)
+	}
+	return errEmitNoContext
 }
 
 // AdvanceLiveShipCursor records that recovery has durably carried the
