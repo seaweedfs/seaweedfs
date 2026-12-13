@@ -168,14 +168,16 @@ func TestCheckSingleFilerRefusesAFilerFromAnotherCA(t *testing.T) {
 				go func() { _ = srv.Serve(lis) }()
 				t.Cleanup(srv.Stop)
 			}
+			// A starting filer holds its port and closes connections until it
+			// serves, as in TestCheckSingleFilerPasses.
+			gate := &startingListener{Listener: lis, serving: make(chan struct{})}
 			if !tc.starting {
 				serve(lis)
-			} else if err := lis.Close(); err != nil {
-				t.Fatal(err)
-			} else if squatter, err := net.Listen("tcp", filer); err != nil { // another process binds the freed port
-				t.Fatal(err)
+			} else if squatter, err := net.Listen("tcp", filer); err == nil {
+				_ = squatter.Close()
+				t.Fatalf("another process could bind the starting filer's port %s", filer)
 			} else {
-				t.Cleanup(func() { _ = squatter.Close() })
+				serve(gate)
 			}
 			c, err := DialSWFS(SWFSConfig{FilerGRPC: filer, TLS: tc.client})
 			if err != nil {
@@ -186,12 +188,12 @@ func TestCheckSingleFilerRefusesAFilerFromAnotherCA(t *testing.T) {
 			result := make(chan error, 1)
 			go func() { result <- c.CheckSingleFiler(context.Background()) }()
 			if tc.starting {
-				time.Sleep(300 * time.Millisecond)
-				lis, err := net.Listen("tcp", filer)
-				if err != nil {
-					t.Fatal(err)
+				for deadline := time.Now().Add(singleFilerWait); gate.closed.Load() == 0; time.Sleep(10 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatal("the census never reached the filer before it served")
+					}
 				}
-				serve(lis)
+				close(gate.serving)
 			}
 			err = <-result
 			got, check := answer.PolicyOf(err)
