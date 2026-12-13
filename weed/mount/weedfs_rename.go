@@ -872,7 +872,12 @@ func (wfs *WFS) publishHandlesBelow(dir util.FullPath) ([]util.FullPath, fuse.St
 		if wfs.deferredCreatePending(fh) {
 			if held, open := wfs.fhMap.hold(fh); open {
 				glog.V(4).Infof("dir Rename %s: publishing %s before rename", dir, path)
+				closed := fh.asyncFlushPending
 				flushStatus := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, 0)
+				if flushStatus != fuse.OK && closed {
+					// The close was told its flush would happen: leave it to the drain.
+					fh.asyncFlushPending = true
+				}
 				wfs.ReleaseHandle(held)
 				if flushStatus != fuse.OK {
 					glog.Warningf("dir Rename %s: flush of %s before rename failed: %v", dir, path, flushStatus)

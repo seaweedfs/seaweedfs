@@ -35,6 +35,7 @@ type renameRaceFiler struct {
 
 	holdCreateName               string
 	createArrived, createRelease chan struct{}
+	failCreate                   error
 
 	// failRenames refuses every rename, as a store that cannot write does.
 	failRenames bool
@@ -120,6 +121,9 @@ func (s *renameRaceFiler) CreateEntry(_ context.Context, r *filer_pb.CreateEntry
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failCreate != nil {
+		return nil, s.failCreate
+	}
 	s.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
 	return &filer_pb.CreateEntryResponse{}, nil
 }

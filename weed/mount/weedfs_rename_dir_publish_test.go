@@ -8,6 +8,8 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // addRenameRaceDir stores the directory dir on the fake filer and returns the
@@ -201,4 +203,39 @@ func TestRenameOfDirectoryKeepsHandleItPublishes(t *testing.T) {
 		t.Fatal("the handle outlived its last release")
 	}
 	checkMovedWithDirectory(t, fake, 0)
+}
+
+func TestRenameOfDirectoryLeavesFailedPublicationToTheDrain(t *testing.T) {
+	wfs, fake, dirInode, _ := newRenameRaceWFS(t)
+	wfs.option.WritebackCache = true
+	wfs.pendingAsyncFlush = map[uint64]chan struct{}{}
+	wfs.asyncFlushCh = make(chan *asyncFlushItem, 1)
+	runInode := addRenameRaceDir(wfs, fake, "/checkpoints/run")
+	out := createDeferredFile(t, wfs, runInode, "model.bin")
+	if st := flushHandle(wfs, out); st != fuse.OK {
+		t.Fatalf("Flush = %v, want OK", st)
+	}
+	createArrived, releaseCreate := fake.holdCreate(t, "model.bin")
+
+	renamed := make(chan fuse.Status, 1)
+	go func() { renamed <- renameFile(wfs, dirInode, dirInode, "run", "run.done") }()
+	waitFor(t, "the rename's publication reaching the filer", createArrived)
+
+	wfs.ReleaseHandle(FileHandleId(out.Fh))
+	fake.mu.Lock()
+	fake.failCreate = status.Error(codes.PermissionDenied, "refused")
+	fake.mu.Unlock()
+	releaseCreate()
+
+	if st := waitStatus(t, "Rename", renamed); st == fuse.OK {
+		t.Fatal("Rename = OK, want the publication's failure")
+	}
+	select {
+	case item := <-wfs.asyncFlushCh:
+		if item.fh.inode != out.NodeId {
+			t.Fatalf("drain got inode %d, want %d", item.fh.inode, out.NodeId)
+		}
+	default:
+		t.Fatal("the closed file was torn down instead of left to the drain")
+	}
 }
