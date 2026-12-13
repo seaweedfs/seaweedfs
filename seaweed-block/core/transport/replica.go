@@ -687,6 +687,13 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 					return true
 				}
 				frontier, syncErr := r.store.Sync()
+				// A catch-up that took the table's invalid mark completes only
+				// with the primary's rows: a barrier without them would be
+				// acked over a table that stays invalid (fail closed).
+				if len(payload) <= 32 && lane == mutationLaneRecovery && recoveryToken != 0 {
+					log.Printf("replica: catch-up barrier without epoch rows over an invalid table: refused")
+					return true
+				}
 				// A catch-up's final barrier carries the primary's rows:
 				// the entries up to frontier are now the primary's history,
 				// so its rows cut there replace this table before the ack.
