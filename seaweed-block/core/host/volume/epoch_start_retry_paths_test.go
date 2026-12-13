@@ -361,9 +361,10 @@ func TestAKeptFactRedeferredOnReadinessIsReplayedLater(t *testing.T) {
 
 // A lost readiness wake: an apply sees readiness blocked; before it saves
 // its deferral, startup clears readiness and SetReplicationVolume drains the
-// still-empty slot; the apply then saves the fact and returns. Nothing
-// replays it afterwards (an unchanged stream need not resend), so the fact
-// must still be applied once readiness is clear: its peer installed.
+// slot; if the drain could find the slot still empty, the apply would then
+// save the fact and return with nothing to replay it (an unchanged stream
+// need not resend). The fact must be applied once readiness is clear: its
+// peer installed.
 func TestAReadinessClearBetweenCheckAndDeferralIsNotLost(t *testing.T) {
 	r := newRetryRig(t)
 	r.installTable(t)
@@ -384,13 +385,27 @@ func TestAReadinessClearBetweenCheckAndDeferralIsNotLost(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the apply never reached its deferral")
 	}
-	r.h.ClearLocalReadinessBlock() // startup: readiness is clean
-	r.h.SetReplicationVolume(r.rv) // drains the slot, still empty
-	close(release)
+	// Startup clears readiness and drains the slot while the apply is between
+	// its readiness check and its store. The drain is not waited on before
+	// the apply resumes: it may complete at once (finding the slot empty) or
+	// wait for the deferral's section.
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		r.h.ClearLocalReadinessBlock()
+		r.h.SetReplicationVolume(r.rv)
+	}()
 	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the apply did not return")
+	case <-drained: // the drain ran to the end before the store
+	case <-time.After(2 * time.Second): // the drain waits for the deferral's section
+	}
+	close(release)
+	for name, ch := range map[string]chan struct{}{"apply": done, "drain": drained} {
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the %s did not return", name)
+		}
 	}
 	if got, ok := r.rv.PeerExpectedStore("r2"); !ok || got != storage.StoreIDFromBytes(storeID(0xaa)) {
 		r.h.readinessReplayMu.Lock()

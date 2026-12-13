@@ -281,7 +281,7 @@ type Host struct {
 	// after the apply-sequence check before the replica-set install.
 	testBeforeEpochStartRetain func()
 	testAfterApplySeqCheck     func()
-	testBeforeReadinessDefer   func() // tests: runs after the readiness check, before the deferral is saved
+	testBeforeReadinessDefer   func() // tests: runs inside the deferral section, after the readiness check, before the store
 
 	// lastOtherLine captures the most recent AssignmentFact that
 	// named a REPLICA OTHER than self for this host's VolumeID.
@@ -416,8 +416,13 @@ func (h *Host) BlockLocalReadiness(reason string) {
 }
 
 // ClearLocalReadinessBlock allows future assignment stream replays to enter
-// the adapter after local startup/recovery evidence is clean.
+// the adapter after local startup/recovery evidence is clean. It clears
+// under readinessReplayMu, the section of an apply's readiness decision and
+// deferral (deferIfReadinessBlocked): an apply deciding concurrently either
+// sees readiness clear or has already stored its deferral for the drain.
 func (h *Host) ClearLocalReadinessBlock() {
+	h.readinessReplayMu.Lock()
+	defer h.readinessReplayMu.Unlock()
 	h.localReadinessReason.Store("")
 	h.localReadinessBlocked.Store(false)
 	h.localRecoveryReason.Store("")
@@ -473,17 +478,26 @@ func (h *Host) setReplicationLocked(rv replicaSetUpdater) {
 	}
 }
 
-// storeLocalReadinessReplayFact keeps a fact deferred by local readiness
-// with the apply sequence it was accepted at: its replay is stale (not
-// applied) if another fact was applied since.
-func (h *Host) storeLocalReadinessReplayFact(fact *control.AssignmentFact, seq uint64) {
-	if fact == nil {
-		return
-	}
-	cp := proto.Clone(fact).(*control.AssignmentFact)
+// deferIfReadinessBlocked decides whether local readiness defers fact and,
+// if so, keeps it in the readiness slot with the apply sequence it was
+// accepted at (its replay is stale if another fact is applied since). The
+// decision and the store are one section under readinessReplayMu, the same
+// section in which the drain (replayLocalReadinessFactIfReady) reads
+// readiness and takes the slot: a readiness clear followed by a drain either
+// precedes the decision (the fact is not deferred) or finds the fact in the
+// slot. No wake is lost between the check and the store.
+func (h *Host) deferIfReadinessBlocked(fact *control.AssignmentFact, seq uint64) (bool, string) {
 	h.readinessReplayMu.Lock()
-	h.readinessReplayFact, h.readinessReplaySeq = cp, seq
-	h.readinessReplayMu.Unlock()
+	defer h.readinessReplayMu.Unlock()
+	blocked, reason := h.localReadinessBlock()
+	if !blocked {
+		return false, ""
+	}
+	if h.testBeforeReadinessDefer != nil {
+		h.testBeforeReadinessDefer()
+	}
+	h.readinessReplayFact, h.readinessReplaySeq = proto.Clone(fact).(*control.AssignmentFact), seq
+	return true, reason
 }
 
 // ErrReentrantApply is an apply started from inside an apply on the same
@@ -556,16 +570,19 @@ func (h *Host) retryEpochStart() {
 }
 
 func (h *Host) replayLocalReadinessFactIfReady() {
+	// Readiness is read and the slot taken in one section with the
+	// deferral's decision and store (deferIfReadinessBlocked).
+	h.readinessReplayMu.Lock()
 	if blocked, _ := h.localReadinessBlock(); blocked {
+		h.readinessReplayMu.Unlock()
 		return
 	}
-	// A kept epoch-start fact deferred by readiness runs after the stored
-	// fact (its apply sequence decides whether it still applies).
-	defer h.retryEpochStart()
-	h.readinessReplayMu.Lock()
 	fact, seq := h.readinessReplayFact, h.readinessReplaySeq
 	h.readinessReplayFact, h.readinessReplaySeq = nil, 0
 	h.readinessReplayMu.Unlock()
+	// A kept epoch-start fact deferred by readiness runs after the stored
+	// fact (its apply sequence decides whether it still applies).
+	defer h.retryEpochStart()
 	if fact == nil {
 		return
 	}
@@ -1247,8 +1264,7 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 		// unhealthy even if its local engine is otherwise caught up.
 		h.recordOtherLine(fact)
 		if info, ok := decodeSelfPeerAssignment(fact, h.cfg.ReplicaID); ok {
-			if blocked, reason := h.localReadinessBlock(); blocked {
-				h.storeLocalReadinessReplayFact(fact, applySeq)
+			if blocked, reason := h.deferIfReadinessBlocked(fact, applySeq); blocked {
 				h.log.Printf("blockvolume: volume %s local readiness blocked (%s); NOT admitting supporting replica %s at epoch=%d EV=%d",
 					h.cfg.VolumeID, reason, info.ReplicaID, info.Epoch, info.EndpointVersion)
 				return
@@ -1320,14 +1336,10 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	// The recovery watchdog runs from the primary assignment, before any
 	// admission step can fail (#128 rule 6).
 	h.wd.primaryAssigned(fact.Epoch)
-	if blocked, reason := h.localReadinessBlock(); blocked {
+	if blocked, reason := h.deferIfReadinessBlocked(fact, applySeq); blocked {
 		// Deferred at the sequence this apply took (a replay re-deferred
 		// included): replayed when readiness clears, stale if another fact
 		// is applied first.
-		if h.testBeforeReadinessDefer != nil {
-			h.testBeforeReadinessDefer()
-		}
-		h.storeLocalReadinessReplayFact(fact, applySeq)
 		h.log.Printf("blockvolume: volume %s local readiness blocked (%s); NOT applying primary assignment %s@%d to adapter",
 			h.cfg.VolumeID, reason, fact.ReplicaId, fact.Epoch)
 		return
