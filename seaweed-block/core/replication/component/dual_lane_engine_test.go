@@ -288,14 +288,31 @@ func TestDualLane_CoordReleasesPinFloorAfterSession(t *testing.T) {
 // end pins that the live LBA still reaches the replica.
 func TestDualLane_EngineDrivenRebuild_WithPushLiveDuringSession(t *testing.T) {
 	component.RunSubstrate(t, "memorywal", component.MemoryWAL, func(t *testing.T, c *component.Cluster) {
+		// The rebuild's base read of LBA 5 is held until the live write is
+		// routed and pushed: the session seals only after its base lane
+		// completes, so it stays open at that boundary instead of racing
+		// a 12-entry rebuild to its end.
+		hold := &staleBaseHold{lba: 5, captured: make(chan struct{}), release: make(chan struct{})}
+		releaseHold := sync.OnceFunc(func() { close(hold.release) })
+		// A defer, not t.Cleanup: it runs before the executor shutdown that
+		// Start registers, so a t.Fatal while the base read is held cannot
+		// deadlock that shutdown.
+		defer releaseHold()
+
 		c.WithReplicas(1).
 			WithEngineDrivenRecovery().
 			WithDualLaneRecovery().
+			WithPrimaryStorageWrap(func(inner storage.LogicalStorage) storage.LogicalStorage {
+				hold.LogicalStorage = inner
+				return hold
+			}).
 			Start()
 
 		const seedN = 12
 		c.PrimaryWriteN(seedN)
 		c.PrimarySync()
+		// Armed before the assignment: its own probe may start the rebuild.
+		hold.armed.Store(true)
 
 		a := c.Adapter(0)
 
@@ -327,15 +344,15 @@ func TestDualLane_EngineDrivenRebuild_WithPushLiveDuringSession(t *testing.T) {
 		// ("replica-0" post-Phase-0-Fix-#1). DualLanePrimaryBridge() returns the
 		// construction RID, which now agrees with the engine arg per
 		// INV-RID-UNIFIED-PER-SESSION.
-		// The assignment's own probe may already have queued the rebuild on
-		// the executor's goroutine (the driven probe then sees it starting
-		// and issues nothing), so the session can start after this returns.
-		startBy := time.Now().Add(5 * time.Second)
-		for c.Coord().Phase(coordRID) == recovery.PhaseIdle {
-			if time.Now().After(startBy) {
-				t.Fatal("coord still Idle 5s after rebuild dispatch — PushLiveWrite would fail")
-			}
-			time.Sleep(time.Millisecond)
+		// The session has started and cannot seal while its base read is
+		// held, so the coordinator cannot be Idle once the read is captured.
+		select {
+		case <-hold.captured:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the rebuild's base lane never read lba %d; cmd=%v trace=%v", hold.lba, a.CommandLog(), a.Trace())
+		}
+		if c.Coord().Phase(coordRID) == recovery.PhaseIdle {
+			t.Fatal("coord Idle while the rebuild's base lane is held — PushLiveWrite would fail")
 		}
 
 		liveLBA := uint32(55)
@@ -356,6 +373,7 @@ func TestDualLane_EngineDrivenRebuild_WithPushLiveDuringSession(t *testing.T) {
 				t.Fatalf("PushLiveWrite: %v", err)
 			}
 		}
+		releaseHold() // the session may complete now
 
 		deadline := time.Now().Add(8 * time.Second)
 		var sawStartRebuild bool
