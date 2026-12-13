@@ -1,22 +1,23 @@
 package empty_folder_cleanup
 
 import (
-	"container/list"
+	"container/heap"
 	"sync"
 	"time"
 )
 
 // CleanupQueue manages a deduplicated queue of folders pending cleanup.
-// It uses a doubly-linked list ordered by event time (oldest at front) and a map for O(1) deduplication.
+// It uses a min-heap ordered by event time (oldest at the top) and a map for O(1) deduplication.
 // Processing is triggered when:
 // - Queue size reaches maxSize, OR
 // - Oldest item exceeds maxAge
 type CleanupQueue struct {
 	mu       sync.Mutex
-	items    *list.List               // Linked list of *queueItem ordered by time (front = oldest)
-	itemsMap map[string]*list.Element // folder -> list element for O(1) lookup
-	maxSize  int                      // Max queue size before triggering cleanup
-	maxAge   time.Duration            // Max age before triggering cleanup
+	items    queueHeap             // Heap of *queueItem ordered by time (items[0] = oldest)
+	itemsMap map[string]*queueItem // folder -> heap item for O(1) lookup
+	nextSeq  uint64                // Sequence number of the next item added or moved
+	maxSize  int                   // Max queue size before triggering cleanup
+	maxAge   time.Duration         // Max age before triggering cleanup
 }
 
 // queueItem represents an item in the cleanup queue
@@ -24,20 +25,54 @@ type queueItem struct {
 	folder      string
 	triggeredBy string
 	queueTime   time.Time
+	seq         uint64 // Order in which queueTime was set, for items of equal time
+	index       int    // Position in the heap, kept by queueHeap
+}
+
+// queueHeap implements heap.Interface: oldest first, equal times in the order added
+type queueHeap []*queueItem
+
+func (h queueHeap) Len() int { return len(h) }
+
+func (h queueHeap) Less(i, j int) bool {
+	if !h[i].queueTime.Equal(h[j].queueTime) {
+		return h[i].queueTime.Before(h[j].queueTime)
+	}
+	return h[i].seq < h[j].seq
+}
+
+func (h queueHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+
+func (h *queueHeap) Push(x any) {
+	item := x.(*queueItem)
+	item.index = len(*h)
+	*h = append(*h, item)
+}
+
+func (h *queueHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = nil // Do not keep the item reachable from the backing array
+	*h = old[:n-1]
+	return item
 }
 
 // NewCleanupQueue creates a new CleanupQueue with the specified limits
 func NewCleanupQueue(maxSize int, maxAge time.Duration) *CleanupQueue {
 	return &CleanupQueue{
-		items:    list.New(),
-		itemsMap: make(map[string]*list.Element),
+		itemsMap: make(map[string]*queueItem),
 		maxSize:  maxSize,
 		maxAge:   maxAge,
 	}
 }
 
 // Add adds a folder to the queue with the specified event time.
-// The item is inserted in time-sorted order (oldest at front) to handle out-of-order events.
+// The item is placed in time order (oldest at front, after items of the same time) to handle out-of-order events.
 // If folder already exists with an older time, the time is updated and position adjusted.
 // Returns true if the folder was newly added, false if it was updated.
 func (q *CleanupQueue) Add(folder string, triggeredBy string, eventTime time.Time) bool {
@@ -45,44 +80,30 @@ func (q *CleanupQueue) Add(folder string, triggeredBy string, eventTime time.Tim
 	defer q.mu.Unlock()
 
 	// Check if folder already exists
-	if elem, exists := q.itemsMap[folder]; exists {
-		existingItem := elem.Value.(*queueItem)
+	if existingItem, exists := q.itemsMap[folder]; exists {
 		// Only update if new event is later
 		if eventTime.After(existingItem.queueTime) {
-			// Remove from current position
-			q.items.Remove(elem)
-			// Re-insert with new time in sorted position
-			newElem := q.insertSorted(folder, triggeredBy, eventTime)
-			q.itemsMap[folder] = newElem
+			// Move to the position of the new time, after items already at that time
+			existingItem.triggeredBy = triggeredBy
+			existingItem.queueTime = eventTime
+			existingItem.seq = q.nextSeq
+			q.nextSeq++
+			heap.Fix(&q.items, existingItem.index)
 		}
 		return false
 	}
 
 	// Insert new folder in sorted position
-	elem := q.insertSorted(folder, triggeredBy, eventTime)
-	q.itemsMap[folder] = elem
-	return true
-}
-
-// insertSorted inserts an item in the correct position to maintain time ordering (oldest at front)
-func (q *CleanupQueue) insertSorted(folder string, triggeredBy string, eventTime time.Time) *list.Element {
 	item := &queueItem{
 		folder:      folder,
 		triggeredBy: triggeredBy,
 		queueTime:   eventTime,
+		seq:         q.nextSeq,
 	}
-
-	// Find the correct position (insert before the first item with a later time)
-	for elem := q.items.Back(); elem != nil; elem = elem.Prev() {
-		existingItem := elem.Value.(*queueItem)
-		if !eventTime.Before(existingItem.queueTime) {
-			// Insert after this element
-			return q.items.InsertAfter(item, elem)
-		}
-	}
-
-	// This item is the oldest, insert at front
-	return q.items.PushFront(item)
+	q.nextSeq++
+	heap.Push(&q.items, item)
+	q.itemsMap[folder] = item
+	return true
 }
 
 // Remove removes a specific folder from the queue (e.g., when a file is created).
@@ -91,12 +112,12 @@ func (q *CleanupQueue) Remove(folder string) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	elem, exists := q.itemsMap[folder]
+	item, exists := q.itemsMap[folder]
 	if !exists {
 		return false
 	}
 
-	q.items.Remove(elem)
+	heap.Remove(&q.items, item.index)
 	delete(q.itemsMap, folder)
 	return true
 }
@@ -114,25 +135,17 @@ func (q *CleanupQueue) ShouldProcess() bool {
 
 // shouldProcessLocked checks if processing is needed (caller must hold lock)
 func (q *CleanupQueue) shouldProcessLocked() bool {
-	if q.items.Len() == 0 {
+	if len(q.items) == 0 {
 		return false
 	}
 
 	// Check if queue is full
-	if q.items.Len() >= q.maxSize {
+	if len(q.items) >= q.maxSize {
 		return true
 	}
 
 	// Check if oldest item exceeds max age
-	front := q.items.Front()
-	if front != nil {
-		item := front.Value.(*queueItem)
-		if time.Since(item.queueTime) > q.maxAge {
-			return true
-		}
-	}
-
-	return false
+	return time.Since(q.items[0].queueTime) > q.maxAge
 }
 
 // Pop removes and returns the oldest folder from the queue.
@@ -141,13 +154,11 @@ func (q *CleanupQueue) Pop() (string, string, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	front := q.items.Front()
-	if front == nil {
+	if len(q.items) == 0 {
 		return "", "", false
 	}
 
-	item := front.Value.(*queueItem)
-	q.items.Remove(front)
+	item := heap.Pop(&q.items).(*queueItem)
 	delete(q.itemsMap, item.folder)
 
 	return item.folder, item.triggeredBy, true
@@ -159,17 +170,16 @@ func (q *CleanupQueue) PopOlderThan(minAge time.Duration) (string, string, bool)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	front := q.items.Front()
-	if front == nil {
+	if len(q.items) == 0 {
 		return "", "", false
 	}
 
-	item := front.Value.(*queueItem)
+	item := q.items[0]
 	if time.Since(item.queueTime) <= minAge {
 		return "", "", false
 	}
 
-	q.items.Remove(front)
+	heap.Pop(&q.items)
 	delete(q.itemsMap, item.folder)
 	return item.folder, item.triggeredBy, true
 }
@@ -180,12 +190,11 @@ func (q *CleanupQueue) Peek() (folder string, triggeredBy string, queueTime time
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	front := q.items.Front()
-	if front == nil {
+	if len(q.items) == 0 {
 		return "", "", time.Time{}, false
 	}
 
-	item := front.Value.(*queueItem)
+	item := q.items[0]
 	return item.folder, item.triggeredBy, item.queueTime, true
 }
 
@@ -193,7 +202,7 @@ func (q *CleanupQueue) Peek() (folder string, triggeredBy string, queueTime time
 func (q *CleanupQueue) Len() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.items.Len()
+	return len(q.items)
 }
 
 // Contains checks if a folder is in the queue.
@@ -209,8 +218,8 @@ func (q *CleanupQueue) Clear() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	q.items.Init()
-	q.itemsMap = make(map[string]*list.Element)
+	q.items = nil
+	q.itemsMap = make(map[string]*queueItem)
 }
 
 // OldestAge returns the age of the oldest item in the queue, or 0 if empty.
@@ -218,11 +227,9 @@ func (q *CleanupQueue) OldestAge() time.Duration {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	front := q.items.Front()
-	if front == nil {
+	if len(q.items) == 0 {
 		return 0
 	}
 
-	item := front.Value.(*queueItem)
-	return time.Since(item.queueTime)
+	return time.Since(q.items[0].queueTime)
 }
