@@ -73,6 +73,34 @@ func TestItemListListsFromInsideAnEarlierNode(t *testing.T) {
 	}
 }
 
+func TestItemListReportsRangeReadFailure(t *testing.T) {
+	store, dir := newTestStore(t)
+	key := store.getKey(genDirectoryListKey(string(dir)))
+	for _, name := range []string{"a", "b", "c"} {
+		itemListOp(t, store, key, func(nl *ItemList) error { return nl.WriteName(name) })
+	}
+	failing := &failingCommands{name: "zrangebylex"}
+	store.Client.AddHook(failing)
+	itemListOp(t, store, key, func(nl *ItemList) error {
+		// The first scan starts at the head, the second inside a node.
+		for _, start := range []string{"", "b"} {
+			failing.left.Store(1)
+			if err := nl.ListNames(start, func(string) bool { return true }); err == nil {
+				t.Errorf("list from %q succeeded after a failed range read", start)
+			}
+		}
+		visited := 0
+		err := nl.ListNames("", func(string) bool {
+			visited++
+			return false
+		})
+		if err != nil || visited != 1 {
+			t.Fatalf("early stop: visited %d, err %v", visited, err)
+		}
+		return nil
+	})
+}
+
 func TestItemListContainsName(t *testing.T) {
 	store, dir := newTestStore(t)
 	key := store.getKey(genDirectoryListKey(string(dir)))

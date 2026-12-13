@@ -66,6 +66,7 @@ var headReaders = map[string]string{
 	"core/frontend/chunkstore/layout/remove.go removePlanned -> ReadHead":                         "refuses ErrHeadAbsent and writes nothing to chunks, roots or segments (probe LayoutRemoval)",
 	"core/frontend/chunkstore/layout/snapshots.go RunAddDependent -> ReadHead":                    "refuses ErrHeadAbsent before reading any root and writes nothing (probe LayoutAddDependent)",
 	"core/frontend/chunkstore/catalog_b.go DeleteVolume -> ReadHead":                              "refuses ErrHeadAbsent before any write (probe BCatalog)",
+	"core/frontend/chunkstore/catalog_b.go withRecordedSource -> ReadHead":                        "an absent recorded source has no dependent to release: the delete adds no source and writes none (probe TestBCatalog_DeleteGoesOnPastARecordedSourceWithoutHead)",
 	"core/frontend/chunkstore/catalog_b.go ReadHead -> ReadHead":                                  "found=false to the caller, which reports no HEAD (probe BCatalog)",
 	"core/frontend/chunkstore/retain_b.go Retain -> ReadHead":                                     "refuses ErrHeadAbsent, deletes nothing (probe BCatalog)",
 	"core/frontend/chunkstore/retain_b.go SetRetention -> ReadHead":                               "refuses ErrHeadAbsent, writes no policy (probe BCatalog)",
