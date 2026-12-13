@@ -254,7 +254,30 @@ func passCursorOf(cat *BCatalog, v VolumeRef) passCursor {
 // batch refused by a publication, which the next pass retries: the refusal
 // alone, counted by this pass.
 func refusedPass(err error, before, after passCursor) bool {
-	return errors.Is(err, layout.ErrPrecondition) && after.refusals != 0
+	if !onlyRefusal(err) {
+		return false
+	}
+	// Each refusal is counted. Progress past the stuck page resets the count,
+	// so a pass may also end with a first refusal further on.
+	return after.refusals == before.refusals+1 ||
+		after.refusals == 1 && before.stuck.before(after.stuck)
+}
+
+// onlyRefusal reports whether every cause err carries is the refusal itself.
+func onlyRefusal(err error) bool {
+	if err == layout.ErrPrecondition {
+		return true
+	}
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok || len(joined.Unwrap()) == 0 {
+		return false
+	}
+	for _, e := range joined.Unwrap() {
+		if !onlyRefusal(e) {
+			return false
+		}
+	}
+	return true
 }
 
 func TestRefusedPassIsOnlyACountedRefusal(t *testing.T) {
