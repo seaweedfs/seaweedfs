@@ -107,14 +107,17 @@ export PATH="$PWD:$PATH"
 sw-block --version
 ```
 
-**v1.1.1**, the release this procedure was validated on, is in the standalone repository: for it, use this clone and
-these two downloads instead, then the same checksum and unpack lines.
+**v1.1.1**, the release this procedure was validated on, is in the standalone repository. For it, run this instead of
+both blocks above:
 
 ```bash
 TAG=v1.1.1
 git clone --depth 1 --branch $TAG https://github.com/seaweedfs/seaweed-block && cd seaweed-block
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz
+export PATH="$PWD:$PATH"
+sw-block --version
 ```
 
 From v1.1.1 the archive holds `blockmaster`, `blockvolume` and `sw-block` at its top level, so it is extracted without
