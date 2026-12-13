@@ -467,10 +467,11 @@ func TestPeerQueueWindowRenewsAtADequeueForEveryWaiter(t *testing.T) {
 // and the queue stays open. (Both are ready at once on every iteration.)
 func TestPeerQueueCancelledWaiterNeverSaturates(t *testing.T) {
 	for iter := 0; iter < 50; iter++ {
-		gate := make(chan struct{})
+		gate, shipping := make(chan struct{}), make(chan struct{}, 4)
 		var invalidated atomic.Value
 		q := newPeerWorkQueueWithOps("r2", 1, peerWorkQueueOps{
 			ship: func(ctx context.Context, _ LocalWrite) (bool, error) {
+				shipping <- struct{}{}
 				select {
 				case <-gate:
 					return true, nil
@@ -483,29 +484,22 @@ func TestPeerQueueCancelledWaiterNeverSaturates(t *testing.T) {
 		q.noProgress = time.Nanosecond                                 // the window is over as soon as the wait begins
 		q.testBeforeSlotWait = func() { time.Sleep(time.Millisecond) } // ... and its timer has fired
 		results := make(chan peerWorkResult, 4)
-		for lsn := uint64(1); lsn <= 2; lsn++ { // the worker holds 1 (or will), 2 fills the buffer
-			for {
-				_, full, err := q.tryEnqueue(peerWork{kind: peerWorkWrite, write: LocalWrite{LSN: lsn}, result: results})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !full {
-					break
-				}
-				time.Sleep(time.Millisecond)
-			}
+		if _, _, err := q.tryEnqueue(peerWork{kind: peerWorkWrite, write: LocalWrite{LSN: 1}, result: results}); err != nil {
+			t.Fatal(err)
 		}
-		for q.hasRoom() { // the worker has taken 1: the queue is full
-			time.Sleep(time.Millisecond)
+		<-shipping // the worker took write 1 and published the dequeue
+		if _, full, err := q.tryEnqueue(peerWork{kind: peerWorkWrite, write: LocalWrite{LSN: 2}, result: results}); err != nil || full {
+			t.Fatalf("write 2: full=%v err=%v", full, err) // it fills the buffer
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		err := q.waitForSlot(ctx)
-		if !errors.Is(err, context.Canceled) || q.isTerminal() {
+		terminal := q.isTerminal()
+		if !errors.Is(err, context.Canceled) || terminal {
 			r, _ := invalidated.Load().(string)
 			close(gate)
 			q.closeAndWait()
-			t.Fatalf("iteration %d: a cancelled waiter with its window also over returned %v (queue terminal %v, invalidated %q); want context.Canceled and the queue open", iter, err, q.isTerminal(), r)
+			t.Fatalf("iteration %d: a cancelled waiter with its window also over returned %v (queue terminal %v, invalidated %q); want context.Canceled and the queue open", iter, err, terminal, r)
 		}
 		close(gate)
 		q.closeAndWait()
@@ -553,10 +547,12 @@ func TestPeerQueueRefillBeforeTheDequeueIsPublishedIsProgress(t *testing.T) {
 		})
 	}
 	waiting := make(chan struct{})
+	var waitStart time.Time
 	q.testBeforeSlotWait = func() {
 		select {
 		case <-waiting:
 		default:
+			waitStart = time.Now()
 			close(waiting)
 		}
 	}
@@ -571,7 +567,9 @@ func TestPeerQueueRefillBeforeTheDequeueIsPublishedIsProgress(t *testing.T) {
 	if _, full, err := q.tryEnqueue(peerWork{kind: peerWorkWrite, write: LocalWrite{LSN: 3}, result: results}); err != nil || full {
 		t.Fatalf("refilling the slot the worker freed: full=%v err=%v", full, err)
 	}
-	time.Sleep(3 * q.noProgress) // the waiter's window runs out before the dequeue is published
+	// The waiter's first window runs out before the dequeue is published; look
+	// before a second whole window (one with no progress at all) could end.
+	time.Sleep(time.Until(waitStart.Add(q.noProgress * 3 / 2)))
 	terminal := q.isTerminal()
 	close(publish)
 	if terminal {
