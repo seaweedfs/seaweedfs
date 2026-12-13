@@ -216,19 +216,26 @@ func (r *RecoverySink) SealBeforeBarrier() error {
 // the WalShipper with a steady (nil) emit context and produce a
 // confusing "no conn" error.
 func (r *RecoverySink) NotifyAppend(lba uint32, lsn uint64, data []byte) error {
+	_, err := r.NotifyAppendWrote(lba, lsn, data)
+	return err
+}
+
+// NotifyAppendWrote is NotifyAppend that also reports whether this call
+// wrote the entry (recovery.WalShipperWriteReporter).
+func (r *RecoverySink) NotifyAppendWrote(lba uint32, lsn uint64, data []byte) (bool, error) {
 	r.sealMu.Lock()
 	defer r.sealMu.Unlock()
 	if r.sealed {
 		if !r.ended {
-			return ErrSinkBarrierSealed
+			return false, ErrSinkBarrierSealed
 		}
-		return ErrSinkSealed
+		return false, ErrSinkSealed
 	}
-	_, _, err := r.e.notifyAppendRecorded(r.replicaID, lba, lsn, data)
+	wrote, err := r.e.WalShipperFor(r.replicaID).NotifyAppendWrote(lba, lsn, data)
 	if errors.Is(err, ErrWalShipperSessionSealed) {
-		return ErrSinkBarrierSealed
+		return false, ErrSinkBarrierSealed
 	}
-	return err
+	return wrote, err
 }
 
 // WriteMu returns the per-replica entry's writeMu so recovery.Sender

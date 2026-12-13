@@ -178,6 +178,14 @@ type WalShipperSink interface {
 	NotifyAppend(lba uint32, lsn uint64, data []byte) error
 }
 
+// WalShipperWriteReporter is an optional WalShipperSink extension:
+// NotifyAppendWrote is NotifyAppend that also reports whether this call
+// wrote the entry to a connection. The answer belongs to the call, so a
+// concurrent push of the same LSN cannot change it.
+type WalShipperWriteReporter interface {
+	NotifyAppendWrote(lba uint32, lsn uint64, data []byte) (bool, error)
+}
+
 // newSender is the private builder used by both sink-installing
 // constructors below. Sink is mandatory; legacy NewSender path is gone.
 // `conn` is the wire — typically a *net.TCPConn in production, or a
@@ -392,6 +400,19 @@ func NewSenderWithBacklogRelay(primaryStore storage.LogicalStorage, coordinator 
 // callers learn the session is closing.
 func (s *Sender) PushLiveWrite(lba uint32, lsn uint64, data []byte) error {
 	return s.sink.NotifyAppend(lba, lsn, data)
+}
+
+// PushLiveWriteWrote is PushLiveWrite that also reports whether this call
+// wrote the entry. A sink without WalShipperWriteReporter (the buffering
+// sink, which sends at its seal) answers true for an accepted entry.
+func (s *Sender) PushLiveWriteWrote(lba uint32, lsn uint64, data []byte) (bool, error) {
+	if r, ok := s.sink.(WalShipperWriteReporter); ok {
+		return r.NotifyAppendWrote(lba, lsn, data)
+	}
+	if err := s.sink.NotifyAppend(lba, lsn, data); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // LiveReady reports whether this sender can accept live WAL through

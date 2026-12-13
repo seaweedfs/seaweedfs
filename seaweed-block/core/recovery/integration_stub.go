@@ -423,6 +423,21 @@ func (b *PrimaryBridge) PushLiveWrite(replicaID ReplicaID, lba uint32, lsn uint6
 	return sender.PushLiveWrite(lba, lsn, data)
 }
 
+// PushLiveWriteWrote is PushLiveWrite that also reports whether this call
+// wrote the entry (Sender.PushLiveWriteWrote).
+func (b *PrimaryBridge) PushLiveWriteWrote(replicaID ReplicaID, lba uint32, lsn uint64, data []byte) (bool, error) {
+	b.mu.Lock()
+	sender, ok := b.senders[replicaID]
+	b.mu.Unlock()
+	if !ok {
+		return false, fmt.Errorf("%w for replica %q", ErrNoActiveSession, replicaID)
+	}
+	if !sender.LiveReady() {
+		return false, fmt.Errorf("%w for replica %q", ErrSessionNotLiveReady, replicaID)
+	}
+	return sender.PushLiveWriteWrote(lba, lsn, data)
+}
+
 // ReplicaBridge is the replica-side adapter. One bridge instance per
 // replica daemon; it accepts inbound recover-session connections and
 // drives a Receiver per connection.

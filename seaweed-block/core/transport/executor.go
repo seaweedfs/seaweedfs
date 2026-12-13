@@ -131,13 +131,6 @@ type walShipperEntry struct {
 	// so shipCursor advances atomically with emit. nil = no-op.
 	postEmit func(lsn uint64)
 
-	// lastCall is the last NotifyAppend through notifyAppendRecorded:
-	// its LSN and whether that call wrote it. FeedLiveWrite's recovery
-	// route reads it after the session sink took the write. Guarded by
-	// emitCtxMu.
-	lastCallLSN   uint64
-	lastCallWrote bool
-
 	// writeMu serializes conn.Write on the entry's emitConn across
 	// EmitFunc and any external writer that shares this conn (notably
 	// recovery.Sender's writeFrame during a dual-lane session). Without
@@ -1034,25 +1027,6 @@ func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 	entry.shipper = s
 	e.walShippers[replicaID] = entry
 	return entry
-}
-
-// notifyAppendRecorded feeds one write to replicaID's shipper and records
-// on its entry whether this call wrote it.
-func (e *BlockExecutor) notifyAppendRecorded(replicaID string, lba uint32, lsn uint64, data []byte) (*walShipperEntry, bool, error) {
-	entry := e.walShipperEntryFor(replicaID)
-	wrote, err := entry.shipper.NotifyAppendWrote(lba, lsn, data)
-	entry.emitCtxMu.Lock()
-	entry.lastCallLSN, entry.lastCallWrote = lsn, wrote
-	entry.emitCtxMu.Unlock()
-	return entry, wrote, err
-}
-
-// wroteLastCall reports whether the last recorded NotifyAppend was for lsn
-// and wrote it.
-func (entry *walShipperEntry) wroteLastCall(lsn uint64) bool {
-	entry.emitCtxMu.Lock()
-	defer entry.emitCtxMu.Unlock()
-	return entry.lastCallLSN == lsn && entry.lastCallWrote
 }
 
 // AdvanceLiveShipCursor records that recovery has durably carried the
