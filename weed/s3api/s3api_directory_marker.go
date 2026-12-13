@@ -249,14 +249,21 @@ func (s3a *S3ApiServer) checkDirectoryMarkerWrite(r *http.Request, bucket, objec
 // holding inline content from a marker with a body, which DELETE of "dir/"
 // removes the same way.
 func (s3a *S3ApiServer) directoryMarkerCondition(r *http.Request, bucket, object string, objectLockEnabled bool) *filer_pb.WriteCondition {
-	cond := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
-		{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: s3_constants.SeaweedFSPrefixObject, ExtValue: "true"},
-		{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL},
-	}}
+	cond := directoryMarkerHoldsNoObject()
 	if objectLockEnabled {
 		cond.Clauses = append(cond.Clauses, wormDeleteCondition(true, s3a.evaluateGovernanceBypassRequest(r, bucket, object)).Clauses...)
 	}
 	return cond
+}
+
+// directoryMarkerHoldsNoObject holds while an entry holds no object data: no
+// prefix-object mark and no chunks, the parts of isDirectoryMarkerEntry a write
+// can add after a check. An absent entry passes.
+func directoryMarkerHoldsNoObject() *filer_pb.WriteCondition {
+	return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+		{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: s3_constants.SeaweedFSPrefixObject, ExtValue: "true"},
+		{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL},
+	}}
 }
 
 // directoryMarkerWriteError maps a failed marker create to its S3 error. A failed

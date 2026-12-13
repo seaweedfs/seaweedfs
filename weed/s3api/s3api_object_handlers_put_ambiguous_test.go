@@ -225,10 +225,12 @@ type ambiguousPutFiler struct {
 	// txnResp, when set, is the transaction's answer and nothing is applied.
 	txnResp *filer_pb.ObjectTransactionResponse
 	// beforeCreate runs inside CreateEntry's lock, before the condition is
-	// evaluated, letting a test land a racing write at the worst moment.
+	// evaluated, letting a test land a racing write at the worst moment;
+	// beforeUpdate does the same inside UpdateEntry.
 	// beforeLookup runs inside LookupDirectoryEntry, letting a test delete a
 	// just-committed entry before recovery reads it.
 	beforeCreate func()
+	beforeUpdate func()
 	beforeLookup func(key string)
 	beforeAssign func()
 	stores       int
@@ -343,13 +345,16 @@ func (f *ambiguousPutFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteE
 func (f *ambiguousPutFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// The filer joins the name the way util.JoinPath does, so an empty name
+	// finds the directory itself.
+	key := string(util.JoinPath(req.Directory, req.Name))
 	if f.beforeLookup != nil {
-		f.beforeLookup(req.Directory + "/" + req.Name)
+		f.beforeLookup(key)
 	}
-	if f.lookupErr != nil && req.Directory+"/"+req.Name == f.lookupFailKey {
+	if f.lookupErr != nil && key == f.lookupFailKey {
 		return nil, f.lookupErr
 	}
-	if entry, ok := f.entries[req.Directory+"/"+req.Name]; ok {
+	if entry, ok := f.entries[key]; ok {
 		out := proto.Clone(entry).(*filer_pb.Entry)
 		filer_pb.AfterEntryDeserialization(out.Chunks)
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: out}, nil
@@ -590,8 +595,16 @@ func (f *ambiguousPutFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateE
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key := req.Directory + "/" + req.Entry.Name
+	if f.beforeUpdate != nil {
+		f.beforeUpdate()
+	}
 	if f.updateErr != nil && key == f.updateFailKey {
 		return nil, f.updateErr
+	}
+	// The filer evaluates the condition against the stored entry under the
+	// path lock and answers FailedPrecondition.
+	if req.Condition != nil && !putConditionSatisfied(req.Condition, f.entries[key]) {
+		return nil, status.Errorf(codes.FailedPrecondition, "precondition failed: %s", key)
 	}
 	f.entries[key] = proto.Clone(req.Entry).(*filer_pb.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil
