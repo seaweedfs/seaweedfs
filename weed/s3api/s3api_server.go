@@ -74,6 +74,7 @@ type S3ApiServerOption struct {
 	BindIp                    string
 	GrpcPort                  int
 	ExternalUrl               string // external URL clients use, tried first during signature verification behind a reverse proxy
+	Region                    string // region s3 signatures must be scoped to; empty accepts any
 	DefaultFileMode           uint32 // default file permission mode for S3 uploads (e.g. 0660, 0644)
 	CacheSizeMB               int64  // in-memory chunk cache capacity in MB for the shared ReaderCache; 0 disables
 	ReaderCacheSizeMB         int64  // memory budget in MiB for downloaded and in-flight reader buffers across all S3 GETs; 0 means unlimited
@@ -247,6 +248,8 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		domains := strings.Split(allowedOrigins, ",")
 		option.AllowedOrigins = domains
 	}
+
+	s3err.SetRegion(option.Region)
 
 	// Initialize basic/legacy IAM - filerClient not available yet, passed as nil
 	iam := NewIdentityAccessManagementWithStore(option, nil, explicitStore)
@@ -954,7 +957,7 @@ func (s3a *S3ApiServer) UnifiedPostHandler(w http.ResponseWriter, r *http.Reques
 	// unless the request was actually signed for s3.
 	r, reqID := request_id.Ensure(r)
 	writeQueryError := func(iamCode string, s3Code s3err.ErrorCode) {
-		if requestSigningService(r) == "s3" {
+		if _, service := requestSigningScope(r); service == "s3" {
 			s3err.WriteErrorResponse(w, r, s3Code)
 			return
 		}

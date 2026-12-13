@@ -27,18 +27,44 @@ func TestLogCollectArgumentHelper(t *testing.T) {
 		time.Sleep(time.Minute)
 	}
 }
+
+// waitForProcessArg waits until pid's command line holds arg: right after
+// a start, or while a wrapper has not yet exec'd, it can read empty or name
+// another program.
+func waitForProcessArg(t *testing.T, pid int, arg string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		for _, a := range strings.Split(string(raw), "\x00") {
+			if a == arg {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d command line never held %s: %q", pid, arg, raw)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestLogCollectFindsCredentialsInProcessArgsBeforeWritingLogs(t *testing.T) {
 	const secret = "process-planted-7a71d6e691"
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	child := exec.Command(exe, "-test.run=^TestLogCollectArgumentHelper$", "--", "--api-token", secret)
-	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1")
+	// The child starts as a shell that sleeps before it execs the helper,
+	// so for a while its command line holds no --api-token: collecting
+	// then would miss the credential. The secret reaches the helper through
+	// the environment, never the shell's own arguments.
+	child := exec.Command("/bin/sh", "-c", `sleep 0.3; exec "$0" -test.run='^TestLogCollectArgumentHelper$' -- --api-token "$SWB_LOG_COLLECT_SECRET"`, exe)
+	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1", "SWB_LOG_COLLECT_SECRET="+secret)
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+	waitForProcessArg(t, child.Process.Pid, "--api-token")
 	addr, closeMaster := startInspectionMaster(t)
 	defer closeMaster()
 	dir := t.TempDir()
