@@ -80,3 +80,28 @@ func TestPostPolicyWrongRegion(t *testing.T) {
 	_, errCode := iam.doesPolicySignatureV4Match(context.Background(), form)
 	assert.Equal(t, s3err.ErrAuthorizationQueryWrongRegion, errCode)
 }
+
+func TestOpenModeStillChecksSigningRegion(t *testing.T) {
+	iam := &IdentityAccessManagement{region: "eu-west-1"}
+	reached := 0
+	handler := iam.Auth(func(w http.ResponseWriter, r *http.Request) { reached++ }, "Read")
+
+	for _, tc := range []struct {
+		name   string
+		req    *http.Request
+		status int
+	}{
+		{"unsigned", httptest.NewRequest(http.MethodGet, "http://s3.example.com/pgbackup?location=", nil), http.StatusOK},
+		{"matching region", headerSignedForRegion(t, "eu-west-1"), http.StatusOK},
+		{"wrong region", headerSignedForRegion(t, "us-east-1"), http.StatusBadRequest},
+		{"presigned wrong region", presignedForRegion(t, "us-east-1"), http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := reached
+			rec := httptest.NewRecorder()
+			handler(rec, tc.req)
+			assert.Equal(t, tc.status, rec.Code)
+			assert.Equal(t, tc.status == http.StatusOK, reached > before)
+		})
+	}
+}

@@ -123,10 +123,10 @@ func normalizePayloadHash(payloadHashValue string) string {
 	return payloadHashValue
 }
 
-// requestSigningService extracts the service name from the SigV4 credential
-// scope (…/region/service/aws4_request) so a failed request can be answered in
-// that service's error envelope.
-func requestSigningService(r *http.Request) string {
+// requestSigningScope extracts the region and service from the SigV4
+// credential scope (…/region/service/aws4_request), so a failed request can be
+// answered in that service's error envelope.
+func requestSigningScope(r *http.Request) (region, service string) {
 	credential := r.URL.Query().Get("X-Amz-Credential")
 	if credential == "" {
 		v4Auth := strings.Replace(r.Header.Get("Authorization"), " ", "", -1)
@@ -139,9 +139,9 @@ func requestSigningService(r *http.Request) string {
 		}
 	}
 	if parts := strings.Split(credential, "/"); len(parts) == 5 {
-		return parts[3]
+		return parts[2], parts[3]
 	}
-	return ""
+	return "", ""
 }
 
 // signValues data type represents structured form of AWS Signature V4 header.
@@ -828,6 +828,16 @@ func (iam *IdentityAccessManagement) checkSigningRegion(region, service string, 
 		return s3err.ErrAuthorizationQueryWrongRegion
 	}
 	return s3err.ErrAuthorizationHeaderWrongRegion
+}
+
+// checkUnverifiedSigningRegion checks the region of a signature that open mode
+// does not verify, so a client signing for the wrong region still hears it.
+func (iam *IdentityAccessManagement) checkUnverifiedSigningRegion(r *http.Request) s3err.ErrorCode {
+	region, service := requestSigningScope(r)
+	if service == "" {
+		return s3err.ErrNone
+	}
+	return iam.checkSigningRegion(region, service, isRequestPresignedSignatureV4(r))
 }
 
 // credentialHeader data type represents structured form of Credential
