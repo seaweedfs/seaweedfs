@@ -627,9 +627,10 @@ snapshot lifetime; local persistence does not bypass it.
   EOF is not permanent evidence; local faults carry an integrity/I/O envelope;
   (b) otherwise a deliberate busy, not-ready, stale, closed or pure expired
   command-deadline marker decides; a transient refusal (an error implementing
-  frontend.TransientRefusal, such as a replication quorum not met) classifies
-  as not ready, so a write or flush refused for quorum is retryable (NVMe DNR
-  clear, SCSI NOT READY), never a medium error. Unknown causes under markers do not override
+  frontend.TransientRefusal: a sync_quorum quorum not met or a sync_all
+  barrier not acknowledged) classifies as not ready, so a write or flush a
+  replica did not acknowledge is retryable (NVMe DNR clear, SCSI NOT READY),
+  never a medium error. Unknown causes under markers do not override
   them; pressure/hydration/observer causes are not frontend classification atoms;
   (c) no marker and no known permanent cause retains the permanent default,
   logged once per unknown leaf error type. Backend owners must classify any

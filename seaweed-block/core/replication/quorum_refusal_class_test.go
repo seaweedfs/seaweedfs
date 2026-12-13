@@ -9,17 +9,31 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
-// A quorum refusal, as both of its producers return it, classifies as not
-// ready (retryable) at the frontends; a permanent storage fault joined to
-// it still classifies as permanent.
+// A sync_quorum refusal and a sync_all barrier refusal, as both of their
+// producers return them, classify as not ready (retryable) at the
+// frontends; a permanent storage fault joined to one still classifies as
+// permanent.
 func TestQuorumRefusalClassifiesRetryable(t *testing.T) {
 	ctx := context.Background()
-	peers := []*ReplicaPeer{newDeadPeer(t, "r-dead-1", 7, 3), newDeadPeer(t, "r-dead-2", 7, 3)}
-	_, coordErr := NewDurabilityCoordinator().SyncLocalAndReplicas(ctx, DurabilitySyncQuorum, 100, successSync, peers)
-	ackErr := durabilityAckError(ErrDurabilityQuorumLost, "sync target LSN 9", 1, 2, errors.New("peer r2 unreachable"))
-	for name, err := range map[string]error{"coordinator": coordErr, "ack wait": ackErr} {
-		if !errors.Is(err, ErrDurabilityQuorumLost) {
-			t.Fatalf("%s: got %v, want a quorum refusal", name, err)
+	coord := NewDurabilityCoordinator()
+	_, quorumErr := coord.SyncLocalAndReplicas(ctx, DurabilitySyncQuorum, 100, successSync,
+		[]*ReplicaPeer{newDeadPeer(t, "r-dead-1", 7, 3), newDeadPeer(t, "r-dead-2", 7, 3)})
+	_, barrierErr := coord.SyncLocalAndReplicas(ctx, DurabilitySyncAll, 100, successSync,
+		[]*ReplicaPeer{newDeadPeer(t, "r-dead-3", 7, 3)})
+	peerErr := errors.New("peer r2 unreachable")
+	for _, tc := range []struct {
+		name string
+		err  error
+		kind error
+	}{
+		{"sync_quorum coordinator", quorumErr, ErrDurabilityQuorumLost},
+		{"sync_quorum ack wait", durabilityAckError(ErrDurabilityQuorumLost, "sync target LSN 9", 1, 2, peerErr), ErrDurabilityQuorumLost},
+		{"sync_all coordinator", barrierErr, ErrDurabilityBarrierFailed},
+		{"sync_all ack wait", durabilityAckError(ErrDurabilityBarrierFailed, "sync target LSN 9", 2, 3, peerErr), ErrDurabilityBarrierFailed},
+	} {
+		name, err := tc.name, tc.err
+		if !errors.Is(err, tc.kind) {
+			t.Fatalf("%s: got %v, want %v", name, err, tc.kind)
 		}
 		if got := frontend.ClassifyBackendError(ctx, err); got != frontend.BackendErrorNotReady {
 			t.Fatalf("%s: class %d, want not ready (%d): %v", name, got, frontend.BackendErrorNotReady, err)

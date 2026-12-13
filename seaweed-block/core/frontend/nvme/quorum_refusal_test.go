@@ -13,13 +13,15 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
-// A replication quorum refusal answers namespace not ready with DNR clear on
+// A replication refusal (sync_quorum quorum not met, sync_all barrier not
+// acknowledged) answers namespace not ready with DNR clear on
 // a write, a flush and a FUA write, as the durable backend surfaces it (a
 // write wraps it in the acknowledgement sentinel, a sync returns it as is);
 // joined with a media fault it keeps DNR set.
 func TestQuorumRefusalClearsWireDNR(t *testing.T) {
 	quorum := fmt.Errorf("%w: write acknowledgements 1/2: %w", replication.ErrDurabilityQuorumLost, errors.New("peer r2 unreachable"))
 	ackRefusal := fmt.Errorf("%w: %w", durable.ErrReplicationAckUnavailable, quorum)
+	barrier := fmt.Errorf("%w: write acknowledgements 2/3: %w", replication.ErrDurabilityBarrierFailed, errors.New("peer r2 unreachable"))
 	for _, tc := range []struct {
 		name    string
 		err     error
@@ -30,6 +32,9 @@ func TestQuorumRefusalClearsWireDNR(t *testing.T) {
 		{name: "write", err: ackRefusal, cmd: IOCommand{Opcode: ioWrite, NSID: 1, NLB: 1, Data: make([]byte, 512)}, onWrite: true},
 		{name: "flush", err: quorum, cmd: IOCommand{Opcode: ioFlush, NSID: 1}},
 		{name: "fua-write", err: quorum, cmd: IOCommand{Opcode: ioWrite, NSID: 1, NLB: 1, FUA: true, Data: make([]byte, 512)}},
+		{name: "sync-all-write", err: fmt.Errorf("%w: %w", durable.ErrReplicationAckUnavailable, barrier), cmd: IOCommand{Opcode: ioWrite, NSID: 1, NLB: 1, Data: make([]byte, 512)}, onWrite: true},
+		{name: "sync-all-flush", err: barrier, cmd: IOCommand{Opcode: ioFlush, NSID: 1}},
+		{name: "sync-all-flush-with-media-fault", err: errors.Join(barrier, storage.ErrFsyncFailed), dnr: true, cmd: IOCommand{Opcode: ioFlush, NSID: 1}},
 		{name: "write-with-media-fault", err: errors.Join(ackRefusal, storage.ErrAppendFailed), dnr: true, cmd: IOCommand{Opcode: ioWrite, NSID: 1, NLB: 1, Data: make([]byte, 512)}, onWrite: true},
 		{name: "flush-with-media-fault", err: errors.Join(quorum, storage.ErrFsyncFailed), dnr: true, cmd: IOCommand{Opcode: ioFlush, NSID: 1}},
 	} {

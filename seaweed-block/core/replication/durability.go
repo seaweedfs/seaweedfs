@@ -2,7 +2,6 @@ package replication
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -48,8 +47,10 @@ func (m DurabilityMode) String() string {
 
 // ErrDurabilityBarrierFailed is returned by SyncLocalAndReplicas in
 // DurabilitySyncAll mode when any peer barrier fails. Mirrors V2
-// blockerr.ErrDurabilityBarrierFailed.
-var ErrDurabilityBarrierFailed = errors.New("replication: sync_all durability barrier failed")
+// blockerr.ErrDurabilityBarrierFailed. It is a transient refusal
+// (frontend.TransientRefusal), as ErrDurabilityQuorumLost is: the
+// replica that did not acknowledge may come back or catch up.
+var ErrDurabilityBarrierFailed error = &transientRefusal{msg: "replication: sync_all durability barrier failed"}
 
 // ErrDurabilityQuorumLost is returned by SyncLocalAndReplicas in
 // DurabilitySyncQuorum mode when fewer than quorum nodes are

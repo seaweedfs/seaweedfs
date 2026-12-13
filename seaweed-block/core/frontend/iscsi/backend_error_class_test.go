@@ -35,8 +35,9 @@ func (b classifiedErrorBackend) Sync(context.Context) error                     
 // INV-FE-ERROR-RETRY-CLASS-001: transient backend errors must never become a media failure. Both
 // protocol handlers consume the same backend condition; neither returns data.
 func TestBackendErrorClassesAcrossFrontends(t *testing.T) {
-	// A replication quorum refusal as the durable backend returns it from a sync.
+	// Replication refusals as the durable backend returns them from a sync.
 	quorumRefusal := fmt.Errorf("%w: write acknowledgements 1/2: %w", replication.ErrDurabilityQuorumLost, errors.New("peer r2 unreachable"))
+	barrierRefusal := fmt.Errorf("%w: write acknowledgements 2/3: %w", replication.ErrDurabilityBarrierFailed, errors.New("peer r2 unreachable"))
 	for _, tc := range []struct {
 		name                            string
 		err                             error
@@ -87,6 +88,9 @@ func TestBackendErrorClassesAcrossFrontends(t *testing.T) {
 		{name: "not-ready", err: frontend.ErrNotReady, status: 0x02, key: 0x02, asc: 0x04, ascq: 0x01, sct: 0, sc: 0x82},
 		{name: "quorum-refusal-write", err: fmt.Errorf("%w: %w", durable.ErrReplicationAckUnavailable, quorumRefusal), status: 0x02, key: 0x02, asc: 0x04, ascq: 0x01, sct: 0, sc: 0x82},
 		{name: "quorum-refusal-sync", err: quorumRefusal, status: 0x02, key: 0x02, asc: 0x04, ascq: 0x01, sct: 0, sc: 0x82},
+		{name: "sync-all-refusal-write", err: fmt.Errorf("%w: %w", durable.ErrReplicationAckUnavailable, barrierRefusal), status: 0x02, key: 0x02, asc: 0x04, ascq: 0x01, sct: 0, sc: 0x82},
+		{name: "sync-all-refusal-sync", err: barrierRefusal, status: 0x02, key: 0x02, asc: 0x04, ascq: 0x01, sct: 0, sc: 0x82},
+		{name: "sync-all-refusal-with-media-fault", err: errors.Join(barrierRefusal, storage.ErrFsyncFailed), status: 0x02, key: 0x03, asc: 0x11, sct: 0, sc: 6},
 		{name: "quorum-refusal-with-media-fault", err: errors.Join(quorumRefusal, storage.ErrFsyncFailed), status: 0x02, key: 0x03, asc: 0x11, sct: 0, sc: 6},
 		{name: "busy", err: frontend.ErrBackendBusy, status: 0x08, sct: 0, sc: 0x82},
 		{name: "stale", err: frontend.ErrStalePrimary, status: 0x02, key: 0x02, asc: 0x04, ascq: 0x0a, sct: 3, sc: 3},
