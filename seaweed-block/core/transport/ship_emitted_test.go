@@ -252,6 +252,29 @@ func TestExecutor_TickWithoutConnectionDoesNotPassTheEntry(t *testing.T) {
 	}
 }
 
+// Ticks while the shipper has entries to send and no connection do not
+// read the WAL: a scan would send nothing and stop at its first entry.
+func TestExecutor_TickWithoutConnectionDoesNotScan(t *testing.T) {
+	primary := &observedScanStore{LogicalStorage: storage.NewBlockStore(8, 4096)}
+	exec := NewBlockExecutor(primary, "127.0.0.1:1")
+	defer exec.Stop()
+	if _, err := primary.Write(1, make([]byte, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	shipper := exec.WalShipperFor("r1")
+	shipper.Stop() // the test drives the ticks
+	before := len(primary.fromLSNs)
+	for i := 0; i < 3; i++ {
+		shipper.drainOpportunity()
+	}
+	if n := len(primary.fromLSNs) - before; n != 0 {
+		t.Fatalf("%d WAL scans by ticks without a connection, want 0", n)
+	}
+	if c := shipper.Cursor(); c != 0 {
+		t.Fatalf("cursor=%d without a connection, want 0", c)
+	}
+}
+
 // The double-failover shape on real WAL stores at both ends: the promotion
 // seed creates the replica's shipper (cursor at the acknowledged end, no
 // connection yet), the primary appends, a timer tick runs before the first
