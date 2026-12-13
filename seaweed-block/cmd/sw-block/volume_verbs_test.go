@@ -5,7 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +22,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/auth/authtest"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 // --- the shared builder against the shipped unit ---
@@ -74,7 +81,9 @@ func testSpecs() map[string]volumeSpec {
 	chunk.Chunk, chunk.BlockSize, chunk.ChunkFiler, chunk.ChunkPath, chunk.LayoutID = true, 4096, "10.0.0.2:18888", "/swblock/chunks", "00112233445566778899aabbccddeeff"
 	iscsi := chunk
 	iscsi.ISCSIListen, iscsi.IQN = "10.0.0.7:3260", "iqn.2026-05.io.seaweedfs:vol-a"
-	return map[string]volumeSpec{"walstore": base, "walstore-chunk": chunk, "with-iscsi": iscsi}
+	withTLS := chunk
+	withTLS.ChunkTLS = link.TLSFiles{Cert: "/etc/sw-block/tls/swfs.crt", Key: "/etc/sw-block/tls/swfs.key", CA: "/etc/sw-block/tls/swfs-ca.crt"}
+	return map[string]volumeSpec{"walstore": base, "walstore-chunk": chunk, "with-iscsi": iscsi, "with-tls": withTLS}
 }
 
 // What volume start writes, passed through the shipped unit, is the flags
@@ -632,6 +641,143 @@ func TestVolumeStartFlags(t *testing.T) {
 		if _, _, err := parseVolumeStart(args, &bytes.Buffer{}); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// --chunk-tls-cert, --chunk-tls-key and --chunk-ca go together with
+// --chunk-filer, are absolute paths without spaces, quotes or backslashes (the
+// unit does not run in the caller's directory, splits its extra arguments on
+// spaces and removes quotes and backslashes) and load
+// before anything is written. They go in SWB_VOLUME_EXTRA_ARGS after the
+// layout id; a volume without them has the settings an earlier release wrote.
+func TestVolumeStartTLSFlags(t *testing.T) {
+	ca := authtest.NewCA(t, "seaweedfs-ca")
+	dir := t.TempDir()
+	caPath := ca.WriteCA(t, dir)
+	cert, key := ca.Issue(t, "s1", time.Now().Add(time.Hour)).WriteFiles(t, dir, "client")
+	ok := []string{"vol-a", "--server-id", "s1", "--replica-id", "r1", "--data-addr", "a:1", "--ctrl-addr", "a:2", "--status-addr", "127.0.0.1:3",
+		"--size", "1GiB", "--nvme-listen", "a:4420", "--chunk-filer", "f:18888"}
+	with := func(extra ...string) []string { return append(append([]string{}, ok...), extra...) }
+	// The certificate under a name the unit would not pass on intact.
+	odd := func(name string) string {
+		b, err := os.ReadFile(cert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	v, _, err := parseVolumeStart(with("--chunk-tls-cert", cert, "--chunk-tls-key", key, "--chunk-ca", caPath), &bytes.Buffer{})
+	if err != nil || v.ChunkTLS != (link.TLSFiles{Cert: cert, Key: key, CA: caPath}) {
+		t.Fatalf("parse with SeaweedFS TLS: %+v %v", v.ChunkTLS, err)
+	}
+	for name, c := range map[string]struct {
+		args []string
+		want string
+	}{
+		"no CA":          {with("--chunk-tls-cert", cert, "--chunk-tls-key", key), "go together, with --chunk-filer"},
+		"no filer":       {append(append([]string{}, ok[:len(ok)-2]...), "--chunk-tls-cert", cert, "--chunk-tls-key", key, "--chunk-ca", caPath), "go together, with --chunk-filer"},
+		"no file":        {with("--chunk-tls-cert", filepath.Join(dir, "missing"), "--chunk-tls-key", key, "--chunk-ca", caPath), "--chunk-tls-cert/--chunk-tls-key/--chunk-ca"},
+		"relative":       {with("--chunk-tls-cert", "client.crt", "--chunk-tls-key", "client.key", "--chunk-ca", "ca.crt"), "absolute paths"},
+		"spaces":         {with("--chunk-tls-cert", "/tls dir/client.crt", "--chunk-tls-key", key, "--chunk-ca", caPath), "paths without spaces"},
+		"no-break space": {with("--chunk-tls-cert", odd("client\u00a0one.crt"), "--chunk-tls-key", key, "--chunk-ca", caPath), "paths without spaces"},
+		"quotes":         {with("--chunk-tls-cert", odd(`client"one".crt`), "--chunk-tls-key", key, "--chunk-ca", caPath), "paths without spaces"},
+		"backslash":      {with("--chunk-tls-cert", odd(`client\one.crt`), "--chunk-tls-key", key, "--chunk-ca", caPath), "paths without spaces"},
+		"control":        {with("--chunk-tls-cert", odd("client\x01.crt"), "--chunk-tls-key", key, "--chunk-ca", caPath), "paths without spaces"},
+	} {
+		if _, _, err := parseVolumeStart(c.args, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v; want a refusal naming %q", name, err, c.want)
+		}
+	}
+	v.LayoutID = "00112233445566778899aabbccddeeff"
+	if got := settingsChunkTLS(v.env()); got != v.ChunkTLS {
+		t.Fatalf("the settings name TLS files %+v; want %+v", got, v.ChunkTLS)
+	}
+	plain, _, err := parseVolumeStart(ok, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain.LayoutID = v.LayoutID
+	if got := plain.env()["SWB_VOLUME_EXTRA_ARGS"]; got != "--layout-id "+plain.LayoutID {
+		t.Fatalf("a volume without TLS has SWB_VOLUME_EXTRA_ARGS %q; want only its layout id, as an earlier release wrote", got)
+	}
+}
+
+// A hand-edited SWB_VOLUME_EXTRA_ARGS names the TLS files to restore and its
+// abort as blockvolume's own flags read them, in every form they accept.
+func TestSettingsChunkTLSReadsWhatBlockvolumeReads(t *testing.T) {
+	for _, extra := range []string{
+		"--layout-id L",
+		"--layout-id L --chunk-tls-cert /c --chunk-tls-key /k --chunk-ca /a",
+		"--layout-id L --chunk-tls-cert=/c --chunk-tls-key=/k --chunk-ca=/a",
+		"-layout-id=L -chunk-tls-cert /c -chunk-tls-key=/k --chunk-ca /a",
+		"--layout-id L --chunk-tls-cert /old --chunk-tls-key /k --chunk-ca=/a --chunk-tls-cert=/c",
+		"--layout-id L --chunk-tls-cert /c --chunk-tls-key /k --chunk-ca /a -- --chunk-tls-cert=/unused",
+		"--layout-id L --chunk-collection --chunk-tls-cert=/unused",
+		"--layout-id L --log-level debug --chunk-tls-cert /c --chunk-tls-key /k --chunk-ca /a",
+		"--layout-id L --status-recovery --chunk-tls-cert /c --chunk-tls-key /k --chunk-ca /a",
+		"--layout-id L --status-recovery=true --chunk-tls-cert=/c --chunk-tls-key=/k --chunk-ca=/a",
+		"--layout-id L --status-recovery true --chunk-tls-cert /c --chunk-tls-key /k --chunk-ca /a",
+		"--layout-id L - --chunk-tls-cert /c --chunk-tls-key /k --chunk-ca /a",
+	} {
+		fs := flag.NewFlagSet("blockvolume", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var filer, path, collection, replication, layoutID, logLevel string
+		var want link.TLSFiles
+		chunkstore.RegisterSWFSFlags(fs, &filer, &path, &collection, &replication, &want)
+		fs.StringVar(&layoutID, "layout-id", "", "")
+		fs.StringVar(&logLevel, "log-level", "", "")
+		for name := range blockvolumeBoolFlags {
+			fs.Bool(name, false, "")
+		}
+		if err := fs.Parse(strings.Fields(extra)); err != nil {
+			t.Fatalf("blockvolume's flags refuse %q: %v", extra, err)
+		}
+		if got := settingsChunkTLS(map[string]string{"SWB_VOLUME_EXTRA_ARGS": extra}); got != want {
+			t.Errorf("%q: settings name TLS files %+v; blockvolume reads %+v", extra, got, want)
+		}
+	}
+}
+
+// settingsChunkTLS knows which of blockvolume's flags take no value word.
+func TestBlockvolumeBoolFlagsAreBlockvolumes(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("..", "blockvolume", "*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	fset := token.NewFileSet()
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || (sel.Sel.Name != "Bool" && sel.Sel.Name != "BoolVar") {
+				return true
+			}
+			for _, a := range call.Args {
+				if lit, ok := a.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					got[strings.Trim(lit.Value, "\"`")] = true
+					break
+				}
+			}
+			return true
+		})
+	}
+	if len(got) == 0 || fmt.Sprint(got) != fmt.Sprint(blockvolumeBoolFlags) {
+		t.Fatalf("blockvolume's bool flags %v; settingsChunkTLS knows %v", got, blockvolumeBoolFlags)
 	}
 }
 

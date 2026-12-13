@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 // A command that changes chunk metadata runs the chunk condition probe on
@@ -22,13 +23,15 @@ func TestOpsChunkWritingCatalogRunsTheChunkConditionProbe(t *testing.T) {
 	mem := newMemChunkStore()
 	prevDial, prevCheck := dialChunkFiler, checkSingleFiler
 	t.Cleanup(func() { dialChunkFiler, checkSingleFiler = prevDial, prevCheck })
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return mem, func() error { return nil }, nil }
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
+		return mem, func() error { return nil }, nil
+	}
 	checkSingleFiler = func(context.Context, chunkstore.Filer) error { return nil }
 	for _, tc := range []struct {
 		writes bool
 		guard  string
 	}{{true, chunkstore.MetadataGuardChunks}, {false, chunkstore.MetadataGuardReread}} {
-		cat, closeFn, exit := bCatalog("snapshot-delete", "filer:18888", "/blocks", tc.writes, time.Minute, io.Discard, io.Discard)
+		cat, closeFn, exit := bCatalog("snapshot-delete", "filer:18888", link.TLSFiles{}, "/blocks", tc.writes, time.Minute, io.Discard, io.Discard)
 		if exit >= 0 {
 			t.Fatalf("writes=%v: catalog open exited %d", tc.writes, exit)
 		}
@@ -62,12 +65,12 @@ func TestOpsChunkWritingCatalogProbeIsBoundedByTheTimeout(t *testing.T) {
 	mem := newMemChunkStore()
 	prevDial, prevCheck := dialChunkFiler, checkSingleFiler
 	t.Cleanup(func() { dialChunkFiler, checkSingleFiler = prevDial, prevCheck })
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
 		return stalledProbeFiler{mem}, func() error { return nil }, nil
 	}
 	checkSingleFiler = func(context.Context, chunkstore.Filer) error { return nil }
 	start := time.Now()
-	cat, closeFn, exit := bCatalog("snapshot-delete", "filer:18888", "/blocks", true, 200*time.Millisecond, io.Discard, io.Discard)
+	cat, closeFn, exit := bCatalog("snapshot-delete", "filer:18888", link.TLSFiles{}, "/blocks", true, 200*time.Millisecond, io.Discard, io.Discard)
 	if exit >= 0 {
 		t.Fatalf("a stalled probe refused the command: exit %d", exit)
 	}
@@ -125,9 +128,11 @@ func TestOpsChunkStaleCLIAdoptionDoesNotOverwriteARecreatedObject(t *testing.T) 
 			hooked := &betweenLookupAndUpdate{memChunkStore: mem}
 			prevDial, prevCheck := dialChunkFiler, checkSingleFiler
 			t.Cleanup(func() { dialChunkFiler, checkSingleFiler = prevDial, prevCheck })
-			dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return hooked, func() error { return nil }, nil }
+			dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
+				return hooked, func() error { return nil }, nil
+			}
 			checkSingleFiler = func(context.Context, chunkstore.Filer) error { return nil }
-			cat, closeFn, exit := bCatalog("snapshot-delete", "filer:18888", "/blocks", tc.writes, time.Minute, io.Discard, io.Discard)
+			cat, closeFn, exit := bCatalog("snapshot-delete", "filer:18888", link.TLSFiles{}, "/blocks", tc.writes, time.Minute, io.Discard, io.Discard)
 			if exit >= 0 {
 				t.Fatalf("catalog open exited %d", exit)
 			}
