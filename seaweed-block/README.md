@@ -6,6 +6,14 @@
 [![License](https://img.shields.io/github/license/seaweedfs/seaweedfs)](LICENSE)
 [![Status: Beta](https://img.shields.io/badge/status-beta-orange)](#project-status)
 
+**Local-first block storage for AI agents, VMs and sandboxes, on your SeaweedFS.**
+
+*Run locally. Persist incrementally. Resume anywhere.*
+
+<p align="center">
+  <img src="docs/assets/seaweed-block-lifecycle.svg" alt="The Seaweed Block lifecycle in checkpointed mode, with replicated mode below. Run locally: agent VMs on host A write to the host's local disk, where writes and fsync complete with no network round trip. Persist incrementally: checkpoints send only the changed 4 MiB chunks to your SeaweedFS in the background, and named snapshots share the unchanged chunks. Resume anywhere: host B restores a snapshot into a new volume, or takes a volume over in a planned move; it serves at once and fetches chunks on first read. Normal I/O to locally available data stays on the host. Below, smaller and labelled Preview, replicated mode: host A runs the primary and hosts B and C hold replicas; every write is sent to each replica; fsync completes when the primary's local disk has it and the replicas have answered (with sync-quorum, a majority); if the primary is lost, a replica can take over, within the preview's known limits." width="100%">
+</p>
+
 Seaweed Block gives a VM, sandbox or container its own disk, served over NVMe/TCP or iSCSI. The disk lives on the
 host, so writes and `fsync` complete on local storage, and the parts that changed are saved in the background to
 your [SeaweedFS](https://github.com/seaweedfs/seaweedfs) cluster. With those saved copies you can keep named
@@ -53,6 +61,11 @@ the guest's filesystem replays its journal, and data an application had not `fsy
 
 ## Choose a mode
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seaweed-block-mode-overview-dark.svg">
+  <img src="docs/assets/seaweed-block-mode-overview-light.svg" alt="Seaweed Block in two modes. One blockmaster per cluster issues epochs and leases and decides failover; the sw-block CLI talks to it. Left, checkpointed local block (supported): on a host, the guest writes over NVMe/TCP or iSCSI to blockvolume, which completes write and fsync on its local write-ahead log (later flushed to its extent) and checkpoints the changed 4 MiB chunks to SeaweedFS (master, volume servers and filer) in the background; blockmaster reads the HEAD records from the filer. Right, replicated network block (preview): the guest writes to the primary blockvolume, which sends every write to replica blockvolumes on other hosts; SeaweedFS is not used." width="100%">
+</picture>
+
 | | Checkpointed local block | Replicated network block |
 |---|---|---|
 | Status in v1.1.x | **Supported** within the Beta | **Preview**, with [known limits](#replicated-volumes-preview) |
@@ -65,6 +78,8 @@ the guest's filesystem replays its journal, and data an application had not `fsy
 | Use it for | Agent workspaces, sandboxes and VMs that need portable state | Trying online copies on other hosts, not for data you cannot lose |
 
 The two modes cannot be combined on one volume in v1.1.x.
+
+<a id="quick-start-explained"></a>
 
 ## Quick start
 
