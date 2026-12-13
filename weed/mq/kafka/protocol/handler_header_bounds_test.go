@@ -98,3 +98,20 @@ func TestParseGroupRequestsBoundCountsByData(t *testing.T) {
 		t.Fatalf("unexpected states filter: %+v", req)
 	}
 }
+
+func TestParseFetchRequestBoundsCountsByData(t *testing.T) {
+	h := &Handler{}
+	fixed := make([]byte, 12) // replica_id, max_wait, min_bytes
+	hugeTopics := append(append([]byte{}, fixed...), 0xff, 0xff, 0xff, 0xff)
+	hugePartitions := append(append([]byte{}, fixed...), 0, 0, 0, 1, 0, 1, 't', 0xff, 0xff, 0xff, 0xff)
+
+	for name, body := range map[string][]byte{"topics": hugeTopics, "partitions": hugePartitions} {
+		if grown := allocatedBytes(func() {
+			if _, err := h.parseFetchRequest(0, body); err == nil {
+				t.Errorf("%s: expected an error for a count larger than the request", name)
+			}
+		}); grown > 1<<20 {
+			t.Fatalf("%s: allocated %d bytes for a %d byte body", name, grown, len(body))
+		}
+	}
+}
