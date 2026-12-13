@@ -298,6 +298,9 @@ type SwBlockVolumeCRDNVMeStatus struct {
 	ReasonCode        string   `json:"reasonCode"`
 }
 
+// FromLSN, when set, is the first LSN to send (the replica's durable end + 1,
+// as the engine emits it): the catch-up starts after FromLSN - 1, and a
+// replica with an epoch table refuses it unless its durable end is that LSN.
 type SwBlockVolumeCRDReturnedReplica struct {
 	ReplicaID             string   `json:"replicaID"`
 	State                 string   `json:"state"`
