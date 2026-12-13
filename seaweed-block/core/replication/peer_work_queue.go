@@ -79,8 +79,11 @@ type peerWorkQueue struct {
 	// slotFreed is closed, and replaced, under mu each time the worker takes
 	// a job off jobs: a broadcast to every enqueue waiting on a full queue
 	// (the drainer, Sync and ShipEntry can all wait on one queue).
-	slotFreed  chan struct{}
-	dequeues   uint64 // jobs the worker took off jobs, under mu
+	slotFreed chan struct{}
+	// sent counts every job sent on jobs; every send happens under mu, so
+	// sent - len(jobs) is, under mu, exactly the jobs the worker has taken
+	// off jobs (published or not): the queue's progress.
+	sent       uint64
 	noProgress time.Duration
 	// testBeforeSlotWait (tests) runs in waitForSlot after the queue was
 	// found full and the window's timer started, before the wait.
@@ -174,6 +177,7 @@ func (q *peerWorkQueue) tryLearnStore(result chan<- peerWorkResult) bool {
 	}
 	select {
 	case q.jobs <- peerWork{kind: peerWorkLearnStore, result: result}:
+		q.sent++
 		return true
 	default:
 		return false
@@ -205,11 +209,15 @@ func (q *peerWorkQueue) tryEnqueue(work peerWork) (depth int, full bool, err err
 	}
 	select {
 	case q.jobs <- work:
+		q.sent++
 		return len(q.jobs), false, nil
 	default:
 		return 0, true, nil
 	}
 }
+
+// takenLocked is the number of jobs the worker has taken off jobs; q.mu held.
+func (q *peerWorkQueue) takenLocked() uint64 { return q.sent - uint64(len(q.jobs)) }
 
 // hasRoom reports whether an enqueue would not wait: a free slot, or a
 // terminal queue (whose enqueue returns its error at once).
@@ -234,7 +242,7 @@ func (q *peerWorkQueue) waitForSlot(ctx context.Context) error {
 		q.mu.Unlock()
 		return nil
 	}
-	freed, seen := q.slotFreed, q.dequeues
+	freed, seen := q.slotFreed, q.takenLocked()
 	q.mu.Unlock()
 	t := time.NewTimer(q.noProgress)
 	defer t.Stop()
@@ -251,22 +259,28 @@ func (q *peerWorkQueue) waitForSlot(ctx context.Context) error {
 	case <-q.ctx.Done():
 		return q.closedError()
 	case <-t.C:
-		return q.saturate(seen)
+		return q.saturate(ctx, seen)
 	}
 }
 
 // saturate makes a full queue terminal with ErrPeerQueueSaturated and
 // invalidates the peer, if the worker took no job since the waiter saw
-// dequeue count seen; a queue that made progress or has room by then, or is
-// already terminal, is left as it is.
-func (q *peerWorkQueue) saturate(seen uint64) error {
+// seen taken (takenLocked) and the waiter's caller has not given up: a
+// cancelled caller ends with ctx's error and never saturates; a queue that
+// made progress or has room by then, or is already terminal, is left as it
+// is. All of it is decided under mu, with every send.
+func (q *peerWorkQueue) saturate(ctx context.Context, seen uint64) error {
 	q.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		q.mu.Unlock()
+		return err
+	}
 	if q.closed {
 		err := q.closedErrorLocked()
 		q.mu.Unlock()
 		return err
 	}
-	if q.dequeues != seen || len(q.jobs) < cap(q.jobs) {
+	if q.takenLocked() != seen || len(q.jobs) < cap(q.jobs) {
 		q.mu.Unlock()
 		return nil
 	}
@@ -302,12 +316,30 @@ func (q *peerWorkQueue) closeAndWait() {
 func (q *peerWorkQueue) exchange(ctx context.Context, fn func(context.Context) (transport.BarrierAck, error)) (transport.BarrierAck, error) {
 	result := make(chan peerWorkResult, 1)
 	work := peerWork{kind: peerWorkExchange, ctx: ctx, exchange: fn, result: result}
-	select {
-	case <-ctx.Done():
-		return transport.BarrierAck{}, ctx.Err()
-	case <-q.stop:
-		return transport.BarrierAck{}, q.closedError()
-	case q.jobs <- work:
+	for queued := false; !queued; { // the send under mu, as every send (see sent)
+		q.mu.Lock()
+		if q.stopping {
+			q.mu.Unlock()
+			return transport.BarrierAck{}, q.closedError()
+		}
+		select {
+		case q.jobs <- work:
+			q.sent++
+			queued = true
+		default:
+		}
+		freed := q.slotFreed
+		q.mu.Unlock()
+		if queued {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return transport.BarrierAck{}, ctx.Err()
+		case <-q.stop:
+			return transport.BarrierAck{}, q.closedError()
+		case <-freed:
+		}
 	}
 	select {
 	case <-ctx.Done():
@@ -343,7 +375,6 @@ func (q *peerWorkQueue) run() {
 				q.testAfterDequeue()
 			}
 			q.mu.Lock() // a slot freed: wake every enqueue waiting on it
-			q.dequeues++
 			close(q.slotFreed)
 			q.slotFreed = make(chan struct{})
 			q.mu.Unlock()
