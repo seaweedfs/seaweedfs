@@ -140,3 +140,108 @@ func TestPeerQueueCloseDuringABlockedEnqueue(t *testing.T) {
 	}
 	close(gate)
 }
+
+// While the drainer waits for a slot on a full peer queue it holds no volume
+// lock: UpdateReplicaSet (a same-generation replay, which takes v.mu) and a
+// status read complete during the wait, and a Sync started during the wait
+// completes, as does every write, once the worker frees slots.
+func TestAWriteWaitingForASlotHoldsNoVolumeLock(t *testing.T) {
+	addr, _ := replicaHarness(t, "slot-wait")
+	v := volumeHarness(t, "slot-wait")
+	target := targetFor("slow", addr, 1, 1)
+	if err := v.UpdateReplicaSet(1, []ReplicaTarget{target}); err != nil {
+		t.Fatal(err)
+	}
+	step := make(chan struct{})
+	shipping := make(chan struct{}, 8)
+	v.mu.Lock()
+	oldQueue := v.peerQueues["slow"]
+	peer := v.peers["slow"]
+	v.mu.Unlock()
+	oldQueue.closeAndWait()
+	q := newPeerWorkQueueWithOps("slow", 1, peerWorkQueueOps{
+		ship: func(ctx context.Context, _ LocalWrite) (bool, error) {
+			shipping <- struct{}{}
+			select {
+			case <-step:
+				return true, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		},
+		barrier:    func(ctx context.Context, target uint64) (uint64, error) { return target, nil },
+		invalidate: peer.Invalidate,
+	})
+	v.mu.Lock()
+	v.peerQueues["slow"] = q
+	v.mu.Unlock()
+	t.Cleanup(func() { q.closeAndWait() })
+
+	write := func(lsn uint64) *orderedLocalWrite {
+		w, err := v.enqueueLocalWrite(LocalWrite{LBA: uint32(lsn), LSN: lsn, Data: make([]byte, 4096)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	w1 := write(1)
+	<-shipping // the worker holds write 1
+	w2 := write(2)
+	w3 := write(3) // the buffer holds write 2: the drainer waits for a slot
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		v.orderMu.Lock()
+		waiting := v.inflightLSN == 3
+		v.orderMu.Unlock()
+		if waiting && !q.hasRoom() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the drainer never reached write 3 with the queue full")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	within := func(name string, f func() error) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- f() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s while a write waits for a slot: %v", name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s did not complete while a write waits for a slot (a volume lock is held)", name)
+		}
+	}
+	within("UpdateReplicaSet", func() error { return v.UpdateReplicaSet(1, []ReplicaTarget{target}) })
+	within("a status read", func() error { _ = v.Stats(); _ = v.PeerStatuses(); return nil })
+	syncDone := make(chan error, 1)
+	go func() { syncDone <- v.Sync(context.Background(), 2) }()
+	select {
+	case r := <-w3.result:
+		t.Fatalf("write 3 completed (%v) while its queue was full", r)
+	default:
+	}
+
+	close(step) // the worker ships everything from now on
+	for i, w := range []*orderedLocalWrite{w1, w2, w3} {
+		select {
+		case err := <-w.result:
+			if err != nil {
+				t.Fatalf("write %d: %v", i+1, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("write %d did not complete after the worker progressed", i+1)
+		}
+	}
+	select {
+	case err := <-syncDone:
+		if err != nil {
+			t.Fatalf("Sync started during the wait: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Sync started during the wait did not complete")
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/transport"
 )
@@ -18,6 +19,14 @@ var (
 	// length its barrier reports.
 	ErrPeerNotInSync = errors.New("replication: peer is not in sync")
 )
+
+// peerQueueNoProgress is how long an enqueue to a full peer queue waits for
+// the worker to free a slot before the peer is invalidated
+// (ErrPeerQueueSaturated). It is a no-progress window: each slot the worker
+// frees renews it. It is longer than the longest legitimate job (a ship:
+// shipDialTimeout + shipWriteDeadline, 6 s), so a slow peer that keeps
+// shipping is never invalidated by a burst, and a stuck worker is.
+const peerQueueNoProgress = 10 * time.Second
 
 type peerWorkKind uint8
 
@@ -67,6 +76,10 @@ type peerWorkQueue struct {
 	done     chan struct{}
 	stop     chan struct{}
 	stopping bool
+	// freed is signalled (cap 1, never closed) each time the worker takes a
+	// job off jobs: a slot freed, for an enqueue waiting on a full queue.
+	freed      chan struct{}
+	noProgress time.Duration
 
 	mu          sync.Mutex
 	closed      bool
@@ -120,6 +133,9 @@ func newPeerWorkQueueWithOps(peerID string, depth int, ops peerWorkQueueOps) *pe
 		jobs:   make(chan peerWork, depth),
 		done:   make(chan struct{}),
 		stop:   make(chan struct{}),
+		freed:  make(chan struct{}, 1),
+
+		noProgress: peerQueueNoProgress,
 	}
 	go q.run()
 	return q
@@ -150,29 +166,96 @@ func (q *peerWorkQueue) tryLearnStore(result chan<- peerWorkResult) bool {
 	}
 }
 
+// enqueue queues work, waiting (no lock held) for a slot while the queue is
+// full; see waitForSlot. A caller holding a volume lock uses tryEnqueue.
 func (q *peerWorkQueue) enqueue(work peerWork) (int, error) {
+	for {
+		depth, full, err := q.tryEnqueue(work)
+		if !full {
+			return depth, err
+		}
+		if err := q.waitForSlot(); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// tryEnqueue queues work if there is a slot, without waiting: full reports a
+// full queue (nothing queued, no error). The send happens under q.mu with
+// closed checked, so a job never lands after the worker drained and exited.
+func (q *peerWorkQueue) tryEnqueue(work peerWork) (depth int, full bool, err error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return 0, false, q.closedErrorLocked()
+	}
+	select {
+	case q.jobs <- work:
+		return len(q.jobs), false, nil
+	default:
+		return 0, true, nil
+	}
+}
+
+// hasRoom reports whether an enqueue would not wait: a free slot, or a
+// terminal queue (whose enqueue returns its error at once).
+func (q *peerWorkQueue) hasRoom() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.closed || len(q.jobs) < cap(q.jobs)
+}
+
+// waitForSlot waits, holding no lock, until the queue has room (nil), the
+// queue closes (its terminal error), or the worker frees no slot for the
+// whole no-progress window: then the queue saturates (ErrPeerQueueSaturated,
+// the peer invalidated). Each freed slot ends the wait; a caller that finds
+// the queue full again waits a fresh window, so the window renews at each
+// dequeue.
+func (q *peerWorkQueue) waitForSlot() error {
+	select { // a stale signal from before this wait
+	case <-q.freed:
+	default:
+	}
+	if q.hasRoom() {
+		return nil
+	}
+	t := time.NewTimer(q.noProgress)
+	defer t.Stop()
+	select {
+	case <-q.freed:
+		return nil
+	case <-q.stop:
+		return q.closedError()
+	case <-q.ctx.Done():
+		return q.closedError()
+	case <-t.C:
+		return q.saturate()
+	}
+}
+
+// saturate makes a full queue terminal with ErrPeerQueueSaturated and
+// invalidates the peer; a queue that has room by then, or is already
+// terminal, is left as it is.
+func (q *peerWorkQueue) saturate() error {
 	q.mu.Lock()
 	if q.closed {
 		err := q.closedErrorLocked()
 		q.mu.Unlock()
-		return 0, err
+		return err
 	}
-	select {
-	case q.jobs <- work:
-		depth := len(q.jobs)
+	if len(q.jobs) < cap(q.jobs) {
 		q.mu.Unlock()
-		return depth, nil
-	default:
-		err := fmt.Errorf("%w: peer %s depth %d", ErrPeerQueueSaturated, q.peerID, cap(q.jobs))
-		q.closed = true
-		q.terminalErr = err
-		q.cancel()
-		q.mu.Unlock()
-		if q.ops.invalidate != nil {
-			q.ops.invalidate(err.Error())
-		}
-		return 0, err
+		return nil
 	}
+	err := fmt.Errorf("%w: peer %s depth %d", ErrPeerQueueSaturated, q.peerID, cap(q.jobs))
+	q.closed = true
+	q.terminalErr = err
+	q.cancel()
+	q.mu.Unlock()
+	if q.ops.invalidate != nil {
+		q.ops.invalidate(err.Error())
+	}
+	return err
 }
 
 func (q *peerWorkQueue) closeAndWait() {
@@ -233,6 +316,10 @@ func (q *peerWorkQueue) run() {
 		case <-q.stop:
 			return
 		case work := <-q.jobs:
+			select { // a slot freed, for an enqueue waiting on a full queue
+			case q.freed <- struct{}{}:
+			default:
+			}
 			select {
 			case <-q.stop:
 				q.complete(work, peerWorkResult{peerID: q.peerID, err: q.closedError()})

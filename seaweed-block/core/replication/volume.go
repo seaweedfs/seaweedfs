@@ -333,6 +333,10 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 		return err
 	}
 	v.syncOrderWait.Add(replicationDurationNanos(time.Since(orderStart)))
+	// A full peer queue is waited on here, before v.mu (see
+	// waitForPeerCapacity); the barrier still follows every write up to
+	// targetLSN, all of them dispatched before waitUntilShipped returned.
+	v.waitForPeerCapacity()
 	lockStart := time.Now()
 	v.mu.Lock()
 	v.syncOps.Add(1)
@@ -354,16 +358,15 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 
 	peerCount := len(v.peerQueues)
 	results := make(chan peerWorkResult, peerCount)
-	for _, q := range v.peerQueues {
-		depth, err := q.enqueueBarrier(targetLSN, results)
-		v.observeQueueDepth(depth)
-		if err != nil {
-			v.observeQueueError(err)
-			results <- peerWorkResult{peerID: q.peerID, err: err}
-			v.replaceTerminalPeerQueueLocked(q.peerID, q)
-		}
+	work := peerWork{kind: peerWorkBarrier, targetLSN: targetLSN, result: results}
+	onErr := func(q *peerWorkQueue, err error) { // under v.mu
+		v.observeQueueError(err)
+		results <- peerWorkResult{peerID: q.peerID, err: err}
+		v.replaceTerminalPeerQueueLocked(q.peerID, q)
 	}
+	full := v.tryEnqueueAllLocked(work, onErr)
 	v.mu.Unlock()
+	v.retryFullEnqueues(full, work, results, onErr)
 	defer func() {
 		v.syncDuration.Add(replicationDurationNanos(time.Since(start)))
 	}()
@@ -973,6 +976,10 @@ type writeAckSet struct {
 
 func (v *ReplicationVolume) dispatchLocalWrite(w LocalWrite) writeAckSet {
 	start := time.Now()
+	// The one drainer waits here for a full peer queue, before v.mu, so a
+	// slow peer delays this write without holding the volume (Sync,
+	// membership, status) behind it.
+	v.waitForPeerCapacity()
 	lockStart := time.Now()
 	v.mu.Lock()
 	v.writeOps.Add(1)
@@ -988,25 +995,27 @@ func (v *ReplicationVolume) dispatchLocalWrite(w LocalWrite) writeAckSet {
 	mode := v.durabilityMode
 	peerCount := len(v.peerQueues)
 	results := make(chan peerWorkResult, peerCount)
-	for _, q := range v.peerQueues {
-		depth, err := q.enqueueWrite(w, results)
-		v.observeQueueDepth(depth)
-		if err != nil {
-			v.observeQueueError(err)
-			results <- peerWorkResult{peerID: q.peerID, err: err}
-			replacement := v.replaceTerminalPeerQueueLocked(q.peerID, q)
-			if replacement != nil && replacement != q {
-				shadowDepth, shadowErr := replacement.enqueueWrite(w, nil)
-				v.observeQueueDepth(shadowDepth)
-				if shadowErr != nil {
-					v.observeQueueError(shadowErr)
-					log.Printf("replication: retained write enqueue failed peer=%s lsn=%d: %v",
-						q.peerID, w.LSN, shadowErr)
-				}
+	work := peerWork{kind: peerWorkWrite, write: w, result: results}
+	onErr := func(q *peerWorkQueue, err error) { // under v.mu
+		v.observeQueueError(err)
+		results <- peerWorkResult{peerID: q.peerID, err: err}
+		replacement := v.replaceTerminalPeerQueueLocked(q.peerID, q)
+		if replacement != nil && replacement != q {
+			shadowDepth, full, shadowErr := replacement.tryEnqueue(peerWork{kind: peerWorkWrite, write: w})
+			if full {
+				shadowErr = fmt.Errorf("%w: peer %s depth %d", ErrPeerQueueSaturated, q.peerID, v.peerQueueDepth)
+			}
+			v.observeQueueDepth(shadowDepth)
+			if shadowErr != nil {
+				v.observeQueueError(shadowErr)
+				log.Printf("replication: retained write enqueue failed peer=%s lsn=%d: %v",
+					q.peerID, w.LSN, shadowErr)
 			}
 		}
 	}
+	full := v.tryEnqueueAllLocked(work, onErr)
 	v.mu.Unlock()
+	v.retryFullEnqueues(full, work, results, onErr)
 
 	// No per-write log line here (#204): at RF=1 it filled the volume log under
 	// sustained writes. Per-write evidence is in the counters (Stats).
@@ -1016,6 +1025,87 @@ func (v *ReplicationVolume) dispatchLocalWrite(w LocalWrite) writeAckSet {
 		rf:        peerCount + 1,
 		peerCount: peerCount,
 		results:   results,
+	}
+}
+
+// waitForPeerCapacity waits, holding no volume lock, until every current
+// peer queue has a slot or is terminal (a queue whose worker frees no slot
+// for its no-progress window saturates: waitForSlot). Writes are enqueued by
+// the one drainer (drainOrderedWrites) and a barrier only after every write
+// up to its target was dispatched, so waiting here keeps each peer's order.
+func (v *ReplicationVolume) waitForPeerCapacity() {
+	for {
+		v.mu.Lock()
+		var full []*peerWorkQueue
+		for _, q := range v.peerQueues {
+			if !q.hasRoom() {
+				full = append(full, q)
+			}
+		}
+		v.mu.Unlock()
+		if len(full) == 0 {
+			return
+		}
+		for _, q := range full {
+			_ = q.waitForSlot() // a saturated queue is terminal: its enqueue reports it
+		}
+	}
+}
+
+type fullPeerEnqueue struct {
+	id string
+	q  *peerWorkQueue
+}
+
+// tryEnqueueAllLocked enqueues work to every peer queue without waiting
+// (v.mu held) and returns the queues that were full: a store-learning job
+// or an exchange, which do not take v.mu, took a slot after
+// waitForPeerCapacity. onErr handles a terminal queue, under v.mu.
+func (v *ReplicationVolume) tryEnqueueAllLocked(work peerWork, onErr func(*peerWorkQueue, error)) []fullPeerEnqueue {
+	var full []fullPeerEnqueue
+	for id, q := range v.peerQueues {
+		depth, isFull, err := q.tryEnqueue(work)
+		if isFull {
+			full = append(full, fullPeerEnqueue{id: id, q: q})
+			continue
+		}
+		v.observeQueueDepth(depth)
+		if err != nil {
+			onErr(q, err)
+		}
+	}
+	return full
+}
+
+// retryFullEnqueues enqueues work to the queues tryEnqueueAllLocked found
+// full: it waits for each outside v.mu, then enqueues to the same queue
+// under v.mu (the one drainer is the only writer, so the peer's order
+// holds). A peer whose queue was replaced or removed meanwhile, or a closed
+// volume, gets ErrPeerQueueClosed as its result.
+func (v *ReplicationVolume) retryFullEnqueues(full []fullPeerEnqueue, work peerWork, results chan<- peerWorkResult, onErr func(*peerWorkQueue, error)) {
+	for len(full) > 0 {
+		for _, f := range full {
+			_ = f.q.waitForSlot()
+		}
+		v.mu.Lock()
+		var again []fullPeerEnqueue
+		for _, f := range full {
+			if v.closed || v.peerQueues[f.id] != f.q {
+				results <- peerWorkResult{peerID: f.id, err: fmt.Errorf("%w: peer %s", ErrPeerQueueClosed, f.id)}
+				continue
+			}
+			depth, isFull, err := f.q.tryEnqueue(work)
+			if isFull {
+				again = append(again, f)
+				continue
+			}
+			v.observeQueueDepth(depth)
+			if err != nil {
+				onErr(f.q, err)
+			}
+		}
+		v.mu.Unlock()
+		full = again
 	}
 }
 
