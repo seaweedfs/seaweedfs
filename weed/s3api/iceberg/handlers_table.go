@@ -2,6 +2,7 @@ package iceberg
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -779,7 +780,7 @@ func (s *Server) buildFileIOConfig(r *http.Request, location string, canWrite fu
 
 	config["s3.endpoint"] = s.s3Endpoint
 	config["s3.path-style-access"] = "true"
-	config["s3.region"] = s3tables.DefaultRegion
+	config["s3.region"] = cmp.Or(s.s3Region, s3tables.DefaultRegion)
 	if vended == nil {
 		return config, nil
 	}
