@@ -2,9 +2,13 @@ package filer
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -77,5 +81,30 @@ func TestFilerChunkLocatorFindsAMovedVolume(t *testing.T) {
 	locator.InvalidateCache("3,0263703700")
 	if urls, err := lookup(context.Background(), "3,01637037d6"); err != nil || urls[0] != "http://new:8080/3,01637037d6" {
 		t.Errorf("after the volume moved and a read failed, lookup = %v, %v", urls, err)
+	}
+}
+
+// masterlessFiler answers a volume lookup as a filer whose master gave no
+// answer does: the gRPC status keeps only the error's text.
+type masterlessFiler struct{ unavailableFiler }
+
+func (masterlessFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest, _ ...grpc.CallOption) (*filer_pb.LookupVolumeResponse, error) {
+	err := errors.Join(fmt.Errorf("provider lookup failed: %w: %w", pb.ErrLookupUnanswered, errors.New("master not ready")), fmt.Errorf("volume %s not found", req.VolumeIds[0]))
+	return nil, status.Error(codes.Unknown, err.Error())
+}
+
+func (f masterlessFiler) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	return fn(f)
+}
+
+// A log file read through a filer whose master gave no answer is retried, not
+// skipped once the missing-volume grace has passed.
+func TestLogFileReadThroughAFilerWithoutMasterAnswerIsNotSkipped(t *testing.T) {
+	withLogVolumeMissGrace(t, 0)
+	chunks := []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 10}}
+	iter := newLogFileIterator(NewFilerChunkLocator(masterlessFiler{}), newPersistedLogCache(persistedLogCacheMaxBytes), "/topics/test/events/log", chunks, 0, 0)
+	defer iter.Close()
+	if _, err := iter.Next(); err == nil || err == io.EOF || iter.Skipped() {
+		t.Fatalf("Next = %v, skipped %v; want an error to retry on", err, iter.Skipped())
 	}
 }
