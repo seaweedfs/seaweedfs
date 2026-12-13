@@ -291,7 +291,7 @@ core/transport/barrier.go	recvBarrierResp	SetDeadline	1	per-call	NONE: no model 
 core/transport/catchup_sender.go	BlockExecutor.doCatchUp	SetDeadline	1	ruled-total	ReplicationPeer.CatchUp	docs/releases/v1.1.md: "one 5 s connection deadline around the whole catch-up stream"
 core/transport/catchup_sender.go	BlockExecutor.doCatchUp	SetDeadline	2	per-call	ReplicationPeer.CatchUp	catch-up final barrier exchange
 core/transport/executor.go	BlockExecutor.Probe	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
-core/transport/executor.go	BlockExecutor.WalShipperFor	SetWriteDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
+core/transport/executor.go	BlockExecutor.walShipperEntryFor	SetWriteDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/executor.go	BlockExecutor.PublishRecoveryPrefix	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/rebuild_sender.go	BlockExecutor.doRebuild	SetDeadline	1	per-call	ReplicationPeer.Rebuild	one connection exchange or frame
 core/transport/rebuild_sender.go	BlockExecutor.doRebuild	SetDeadline	2	per-call	ReplicationPeer.Rebuild	one connection exchange or frame
