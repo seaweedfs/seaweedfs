@@ -2,6 +2,7 @@ package mount
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -260,6 +261,21 @@ type WFS struct {
 	// predictable memory usage on mounts that touch many files.
 	openMtimeMu    sync.Mutex
 	openMtimeCache map[uint64][2]int64
+	// kernelAttrs maps the inode of a regular file -> what the attribute
+	// replies the kernel may still trust carried, under openMtimeMu. An open
+	// compares it with the entry it serves. At most kernelAttrsMaxSize records.
+	kernelAttrs map[uint64]*list.Element
+	// kernelAttrOrder holds the records, each a *kernelAttrRecord, in the order
+	// of their last reply: the first to expire, and to be evicted, is in front.
+	kernelAttrOrder list.List
+	// kernelAttrReplies counts the replies recorded, under openMtimeMu: each
+	// record carries the number of its last one.
+	kernelAttrReplies uint64
+	// kernelAttrsEvictedAt is when a full kernelAttrs last gave up a record the
+	// kernel may still trust.
+	kernelAttrsEvictedAt time.Time
+	// kernelAttrNow replaces time.Now for the records, in tests.
+	kernelAttrNow func() time.Time
 
 	// asyncFlushWg tracks pending background flush work items for writebackCache mode.
 	// Must be waited on before unmount cleanup to prevent data loss.
@@ -1277,6 +1293,13 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	// on addressing a moved inode by nodeid whether or not anything holds it
 	// open.
 	handled, replacedInode, detached := wfs.invalidateOpenFileHandle(invalidation)
+	// A peer changed a file no handle holds: the kernel asks for its
+	// attributes again, where a stat showed the previous ones for attrValidSec.
+	if entry := invalidation.Entry; !handled && entry != nil && !entry.IsDirectory && !wfs.ownEvent(invalidation) {
+		if inode, found := wfs.inodeToPath.GetInode(invalidation.Path); found {
+			wfs.refreshKernelAttr(inode, kernelAttrOf(entry))
+		}
+	}
 	if !handled && invalidation.RenamedTo != "" {
 		// Only the file this mount's own rename moved: a later file at the old
 		// name stays. A peer's rename names a file by a number another file
@@ -1301,7 +1324,7 @@ func (wfs *WFS) onEntryInvalidation(invalidation meta_cache.EntryInvalidation) {
 	}
 	// The kernel still resolves the name to the inode whose handle just lost
 	// it, for as long as it trusts its lookup. With that lookup dropped, a
-	// call by path reaches the file that has the name now.
+	// call by path reaches the file that has the name now, or none.
 	if detached {
 		wfs.invalidateKernelEntry(invalidation.Path)
 	}
@@ -1330,7 +1353,7 @@ func (wfs *WFS) invalidateKernelEntry(path util.FullPath) {
 // invalidateKernelDirListing drops the kernel's cached listing of the directory
 // holding path. Safe here because invalidations run on their own worker, never
 // on a thread serving a kernel request; notifying from a handler can deadlock
-// against the page it holds, which is why the file paths avoid InodeNotify.
+// against the page it holds, which is why a handler drops attributes at most.
 // A directory the kernel has not looked up has no inode here and nothing
 // cached, so it is skipped.
 func (wfs *WFS) invalidateKernelDirListing(path util.FullPath) {
@@ -1345,15 +1368,15 @@ func (wfs *WFS) invalidateKernelDirListing(path util.FullPath) {
 	}
 	// ENOENT is the kernel not holding the inode, ENOSYS a kernel without the
 	// notify; neither is worth a line.
-	if status := kernelInodeNotify(server, dirInode); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
+	if status := kernelInodeNotify(server, dirInode, 0, -1); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
 		glog.V(4).Infof("invalidate kernel listing of %s: %v", dir, status)
 	}
 }
 
-// kernelInodeNotify drops the kernel's cached data and attributes of an
-// inode. Tests replace it.
-var kernelInodeNotify = func(server *fuse.Server, inode uint64) fuse.Status {
-	return server.InodeNotify(inode, 0, -1)
+// kernelInodeNotify drops the kernel's cached attributes of an inode, and its
+// cached data in the range unless off is negative. Tests replace it.
+var kernelInodeNotify = func(server *fuse.Server, inode uint64, off, length int64) fuse.Status {
+	return server.InodeNotify(inode, off, length)
 }
 
 // invalidateKernelListings drops the listing the kernel keeps for every
@@ -1367,7 +1390,7 @@ func (wfs *WFS) invalidateKernelListings() {
 		return
 	}
 	for _, inode := range wfs.inodeToPath.DirectoryInodes() {
-		if status := kernelInodeNotify(server, inode); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
+		if status := kernelInodeNotify(server, inode, 0, -1); status != fuse.OK && status != fuse.ENOENT && status != fuse.ENOSYS {
 			glog.V(4).Infof("invalidate kernel listing of inode %d: %v", inode, status)
 		}
 	}
@@ -1393,8 +1416,8 @@ func (wfs *WFS) ownEvent(invalidation meta_cache.EntryInvalidation) bool {
 // bookkeeping, and the caller moves the table only for inodes without one. Any
 // inode a rename destroyed comes back for the caller to mark, since marking it
 // here would hold two handle locks at once. detached reports that the handle's
-// inode gave the event's path up to another file, for the caller to tell the
-// kernel once the handle's locks are released.
+// inode gave the event's path up, to another file or to a delete, for the
+// caller to tell the kernel once the handle's locks are released.
 func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidation) (handled bool, replacedInode uint64, detached bool) {
 	filePath, eventEntry, eventTsNs := invalidation.Path, invalidation.Entry, invalidation.TsNs
 	inode, inodeFound := wfs.inodeToPath.GetInode(filePath)
@@ -1511,9 +1534,14 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			// The next flush reads the survivor's stored entry before
 			// publishing, so the version stays where it was.
 			if len(invalidation.LiveHardLinkId) > 0 && wfs.followSurvivingLink(fh, inode, filePath) {
+				detached = true
 				fh.linkRefresh = invalidation.LiveHardLinkId
 				return
 			}
+			// No name left here: the inode gives this one up, as after a
+			// local unlink. A file created at the name later is another
+			// file, and gets an inode and a handle of its own.
+			detached = wfs.inodeToPath.RemovePathOf(inode, filePath)
 			fh.isDeleted = true
 			fh.deleteEpoch++
 		}
@@ -1622,6 +1650,19 @@ func (wfs *WFS) followSurvivingLink(fh *FileHandle, owner uint64, removed util.F
 		wfs.readAuth.TrackHandle(survivor, fh)
 	}
 	return ok
+}
+
+// releaseDeletedName takes path off an inode whose open handle is marked
+// deleted. That handle's flushes are skipped, so a file created at the name
+// must not share it: the create then gets an inode and a handle of its own.
+func (wfs *WFS) releaseDeletedName(path util.FullPath) {
+	inode, found := wfs.inodeToPath.GetInode(path)
+	if !found {
+		return
+	}
+	if fh, open := wfs.fhMap.FindFileHandle(inode); open && wfs.handleDeleted(fh) {
+		wfs.inodeToPath.RemovePathOf(inode, path)
+	}
 }
 
 func (wfs *WFS) LookupFn() wdclient.LookupFileIdFunctionType {

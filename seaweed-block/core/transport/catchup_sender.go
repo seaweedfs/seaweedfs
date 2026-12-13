@@ -109,13 +109,19 @@ func (e *BlockExecutor) doCatchUp(replicaID string, session *activeSession, from
 	}
 	// The lane start states the LSN the catch-up starts after: the replica
 	// takes its epoch-table mark only if its durable end is that LSN.
-	if err := WriteMsg(conn, MsgRecoveryLaneStart, EncodeRecoveryLaneStart(session.lineage, fromLSN)); err != nil {
+	// fromLSN is the first LSN to send (the engine's R + 1), so the catch-up
+	// starts after fromLSN - 1, the replica end the engine's probe saw.
+	after := uint64(0)
+	if fromLSN > 0 {
+		after = fromLSN - 1
+	}
+	if err := WriteMsg(conn, MsgRecoveryLaneStart, EncodeRecoveryLaneStart(session.lineage, after)); err != nil {
 		return 0, fmt.Errorf("catch-up recovery lane start: %w", err)
 	}
 
 	// Replica's flushed LSN is what catch-up streams from. The
-	// scan starts at fromLSN+1 (entries STRICTLY AFTER the replica's
-	// frontier). T4b probe handshake delivered the replica's R; the
+	// scan starts at fromLSN, inclusive: the first entry after the
+	// replica's frontier. T4b probe handshake delivered the replica's R; the
 	// engine's StartCatchUp command embeds H as the frontier hint.
 	// V2 used `runCatchUpTo(replicaFlushedLSN, targetLSN)` (line 845);
 	// V3's executor doesn't yet thread replicaFlushedLSN through
@@ -144,7 +150,7 @@ func (e *BlockExecutor) doCatchUp(replicaID string, session *activeSession, from
 		scanFromLSN = 1
 	}
 	var lastSent uint64
-	scanErr := e.primaryStore.ScanLBAs(scanFromLSN, func(entry storage.RecoveryEntry) error {
+	scanErr := storage.ScanFrom(e.primaryStore, scanFromLSN, func(entry storage.RecoveryEntry) error {
 		select {
 		case <-session.cancel:
 			return errSessionInvalidated

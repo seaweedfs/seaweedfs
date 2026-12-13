@@ -84,25 +84,30 @@ func (store *UniversalRedisStore) UpdateEntry(ctx context.Context, entry *filer.
 }
 
 func (store *UniversalRedisStore) FindEntry(ctx context.Context, fullpath util.FullPath) (entry *filer.Entry, err error) {
+	entry, _, err = store.findEntryWithValue(ctx, fullpath)
+	return entry, err
+}
 
+// Keep the exact stored bytes, including any compression, for conditional expiry.
+func (store *UniversalRedisStore) findEntryWithValue(ctx context.Context, fullpath util.FullPath) (*filer.Entry, string, error) {
 	data, err := store.Client.Get(ctx, string(fullpath)).Result()
 	if err == redis.Nil {
-		return nil, filer_pb.ErrNotFound
+		return nil, "", filer_pb.ErrNotFound
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("get %s : %v", fullpath, err)
+		return nil, "", fmt.Errorf("get %s : %v", fullpath, err)
 	}
 
-	entry = &filer.Entry{
+	entry := &filer.Entry{
 		FullPath: fullpath,
 	}
 	err = entry.DecodeAttributesAndChunks(util.MaybeDecompressData([]byte(data)))
 	if err != nil {
-		return entry, fmt.Errorf("decode %s : %v", entry.FullPath, err)
+		return entry, "", fmt.Errorf("decode %s : %v", entry.FullPath, err)
 	}
 
-	return entry, nil
+	return entry, data, nil
 }
 
 func (store *UniversalRedisStore) DeleteEntry(ctx context.Context, fullpath util.FullPath) (err error) {
@@ -184,6 +189,7 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 	})
 
 	var entry *filer.Entry
+	var value string
 	var count int64
 	// fetch entry meta
 	for _, fileName := range members {
@@ -191,7 +197,7 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 			break
 		}
 		path := util.NewFullPath(string(dirPath), fileName)
-		entry, err = store.FindEntry(ctx, path)
+		entry, value, err = store.findEntryWithValue(ctx, path)
 		lastFileName = fileName
 		if err != nil {
 			glog.V(0).InfofCtx(ctx, "list %s : %v", path, err)
@@ -203,8 +209,15 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 			break
 		} else {
 			if expiresAt, ok := entry.ExpiresAt(); ok && expiresAt.Before(time.Now()) {
-				store.Client.Del(ctx, string(path)).Result()
-				store.Client.SRem(ctx, dirListKey, fileName).Result()
+				// The value and parent index can be on different Redis Cluster slots.
+				// Only repair the index if the expired value is gone.
+				cleanupCtx := context.WithoutCancel(ctx)
+				gone, deleteErr := store.Client.Eval(cleanupCtx, deleteIfUnchangedScript, []string{string(path)}, value).Int()
+				if deleteErr != nil {
+					glog.V(0).InfofCtx(ctx, "expire %s: %v", path, deleteErr)
+				} else if gone != 0 {
+					store.removeOrphanedDirectoryListMember(cleanupCtx, dirPath, fileName)
+				}
 				continue
 			}
 
@@ -223,6 +236,17 @@ func (store *UniversalRedisStore) ListDirectoryEntries(ctx context.Context, dirP
 
 	return lastFileName, err
 }
+
+// -1 if Redis already expired the key, 0 if a writer replaced it, 1 if deleted.
+const deleteIfUnchangedScript = `
+local v = redis.call('GET', KEYS[1])
+if v == false then
+	return -1
+end
+if v == ARGV[1] then
+	return redis.call('DEL', KEYS[1])
+end
+return 0`
 
 // RemoveExpiredLeftover removes the directory list member of an entry whose
 // value redis expired; a lookup of that entry has nothing else to find it by.

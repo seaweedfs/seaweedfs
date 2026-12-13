@@ -111,6 +111,8 @@ func TestDualLane_LiveWritesDuringSession_AtomicSeal(t *testing.T) {
 	var (
 		pushedAccepted atomic.Int32
 		pushedRejected atomic.Int32
+		pushLSN        [writers * perWriter]uint64
+		pushOK         [writers * perWriter]bool
 	)
 	var pushersWG sync.WaitGroup
 	for w := 0; w < writers; w++ {
@@ -130,7 +132,9 @@ func TestDualLane_LiveWritesDuringSession_AtomicSeal(t *testing.T) {
 					t.Errorf("primary.Write lba=%d: %v", lba, err)
 					return
 				}
+				pushLSN[lba-backlogN] = lsn
 				if pushErr := bridge.PushLiveWrite(recovery.ReplicaID("r1"), lba, lsn, data); pushErr == nil {
+					pushOK[lba-backlogN] = true
 					pushedAccepted.Add(1)
 				} else {
 					pushedRejected.Add(1)
@@ -151,16 +155,23 @@ func TestDualLane_LiveWritesDuringSession_AtomicSeal(t *testing.T) {
 		t.Fatalf("session not Success; FailReason=%q", closeRes.FailReason)
 	}
 
-	// §6.3 Path B post-barrier convergence: every LBA that primary
-	// has must equal replica. This is the architect's "barrier 后整块
-	// replica.Read == primary.Read" contract. Iterates across the
-	// full LBA range any pusher could have written (backlog + push
-	// window).
+	// Post-barrier convergence at the session's cut: every LBA written at
+	// or below AchievedLSN must equal primary. A write that lands after
+	// the seal is past the cut and its push is refused, so it is left to
+	// the replication that follows the session; an accepted push past
+	// the cut breaks the atomic-seal contract.
 	maxLBA := uint32(backlogN + writers*perWriter)
 	if maxLBA > numBlocks {
 		maxLBA = numBlocks
 	}
 	for lba := uint32(0); lba < maxLBA; lba++ {
+		if lba >= backlogN && pushLSN[lba-backlogN] > closeRes.AchievedLSN {
+			if pushOK[lba-backlogN] {
+				t.Errorf("accepted push past the cut: lba=%d lsn=%d achieved=%d",
+					lba, pushLSN[lba-backlogN], closeRes.AchievedLSN)
+			}
+			continue
+		}
 		pd, err := primary.Read(lba)
 		if err != nil {
 			t.Fatalf("primary.Read lba=%d: %v", lba, err)
@@ -182,8 +193,8 @@ func TestDualLane_LiveWritesDuringSession_AtomicSeal(t *testing.T) {
 	}
 
 	t.Logf("§6.3 Path B atomic-seal: %d/%d pushes accepted (%d rejected); "+
-		"post-barrier replica == primary across LBA [0,%d)",
-		pushedAccepted.Load(), int32(writers*perWriter), pushedRejected.Load(), maxLBA)
+		"post-barrier replica == primary across LBA [0,%d) up to achieved=%d",
+		pushedAccepted.Load(), int32(writers*perWriter), pushedRejected.Load(), maxLBA, closeRes.AchievedLSN)
 }
 
 // TestDualLane_LiveWritesDuringSession_AchievedLSN — sanity:

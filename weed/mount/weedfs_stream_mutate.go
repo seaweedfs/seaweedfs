@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -24,12 +25,44 @@ import (
 // It is also used by helpers to distinguish application errors (don't retry
 // on unary fallback) from transport errors (do retry).
 type streamMutateError struct {
-	msg   string
-	errno syscall.Errno
+	msg    string
+	errno  syscall.Errno
+	status *status.Status // recovered from msg, nil when msg renders none
 }
 
 func (e *streamMutateError) Error() string        { return e.msg }
 func (e *streamMutateError) Errno() syscall.Errno { return e.errno }
+
+// GRPCStatus lets status.FromError find the recovered status, also through %w.
+// Without one it returns nil, which grpc-go reads as no status (codes.Unknown).
+func (e *streamMutateError) GRPCStatus() *status.Status { return e.status }
+
+// newFilerStreamError builds the error for text the filer sent. The filer
+// renders a refusal's gRPC status into that text; recovering it keeps the
+// refusal classified as over the unary RPC (NotFound is ENOENT, not retried).
+func newFilerStreamError(msg string, errno syscall.Errno) *streamMutateError {
+	return &streamMutateError{msg: msg, errno: errno, status: statusFromRendering(msg)}
+}
+
+// statusFromRendering recovers the status from text that is grpc-go's rendering
+// of one, "rpc error: code = <name> desc = ...", keeping the whole text as the
+// message. Text that only contains a rendering, or names no code, yields nil.
+func statusFromRendering(text string) *status.Status {
+	rest, ok := strings.CutPrefix(text, "rpc error: code = ")
+	if !ok {
+		return nil
+	}
+	name, _, ok := strings.Cut(rest, " desc = ")
+	if !ok {
+		return nil
+	}
+	for code := codes.Canceled; code <= codes.Unauthenticated; code++ {
+		if code.String() == name {
+			return status.New(code, text)
+		}
+	}
+	return nil
+}
 
 // hasCreateResponse reports whether resp carries a nested CreateEntryResponse to
 // unwrap. A create wrapper without one has no structured code to recover, and
@@ -136,19 +169,19 @@ func createEntryFromResponse(resp *filer_pb.StreamMutateEntryResponse, req *file
 		if sentinel := filer_pb.FilerErrorToSentinel(cr.ErrorCode); sentinel != nil {
 			return nil, fmt.Errorf("CreateEntry %s/%s: %w", req.Directory, req.Entry.Name, sentinel)
 		}
-		return nil, &streamMutateError{msg: cr.Error, errno: syscall.EIO}
+		return nil, newFilerStreamError(cr.Error, syscall.EIO)
 	}
 	if cr.Error != "" {
 		// An older filer sends a read-only verdict as bare text, without the code.
 		if readOnly := filer_pb.LegacyReadOnlyError(cr.Error); readOnly != nil {
 			return nil, fmt.Errorf("CreateEntry %s/%s: %w", req.Directory, req.Entry.Name, readOnly)
 		}
-		return nil, &streamMutateError{msg: cr.Error, errno: syscall.EIO}
+		return nil, newFilerStreamError(cr.Error, syscall.EIO)
 	}
 	if resp.Error != "" {
 		// The nested response explained nothing, so the top-level failure is all
 		// there is: reporting success here would lose the create's error entirely.
-		return nil, &streamMutateError{msg: resp.Error, errno: syscall.Errno(resp.Errno)}
+		return nil, newFilerStreamError(resp.Error, syscall.Errno(resp.Errno))
 	}
 	return cr, nil
 }
@@ -187,7 +220,7 @@ func (m *streamMutateMux) DeleteEntry(ctx context.Context, req *filer_pb.DeleteE
 	}
 	// Check nested error field.
 	if r.DeleteResponse.Error != "" {
-		return nil, &streamMutateError{msg: r.DeleteResponse.Error, errno: syscall.EIO}
+		return nil, newFilerStreamError(r.DeleteResponse.Error, syscall.EIO)
 	}
 	return r.DeleteResponse, nil
 }
@@ -267,10 +300,7 @@ func (m *streamMutateMux) Rename(ctx context.Context, req *filer_pb.StreamRename
 			}
 			if resp.IsLast {
 				if resp.Error != "" {
-					return &streamMutateError{
-						msg:   resp.Error,
-						errno: syscall.Errno(resp.Errno),
-					}
+					return newFilerStreamError(resp.Error, syscall.Errno(resp.Errno))
 				}
 				return nil
 			}
@@ -342,10 +372,7 @@ func (m *streamMutateMux) doUnary(ctx context.Context, req *filer_pb.StreamMutat
 		// the sentinel (entry-already-exists → EEXIST) survives instead of
 		// collapsing into the top-level generic errno.
 		if resp.Error != "" && !hasCreateResponse(resp) {
-			return nil, &streamMutateError{
-				msg:   resp.Error,
-				errno: syscall.Errno(resp.Errno),
-			}
+			return nil, newFilerStreamError(resp.Error, syscall.Errno(resp.Errno))
 		}
 		return resp, nil
 	case <-respTimer.C:

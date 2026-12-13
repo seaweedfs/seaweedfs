@@ -470,7 +470,7 @@ func decide(st *ReplicaState, r *ApplyResult, trace func(string, string)) {
 
 	// Sticky rebuild (INV-REPL-REBUILD-DECISION-STICKY): once a
 	// catch-up failure has escalated to rebuild (WALRecycled or
-	// retry exhaustion), a subsequent probe with R>=S MUST NOT
+	// retry exhaustion), a subsequent probe with R+1>=S MUST NOT
 	// downgrade back to catch_up. The rebuild stays pinned until
 	// it completes successfully (or identity resets).
 	if st.Recovery.RebuildPinned {
@@ -568,7 +568,7 @@ func decide(st *ReplicaState, r *ApplyResult, trace func(string, string)) {
 	case DecisionCatchUp:
 		st.Recovery.Decision = DecisionCatchUp
 		st.Recovery.DecisionReason = "gap_within_wal"
-		trace("decision", "catch_up (R >= S, R < H)")
+		trace("decision", "catch_up (R+1 >= S, R < H)")
 
 		if !hasActiveSession(st) {
 			// FromLSN = R + 1 — engine-owned "skip already-applied
@@ -591,7 +591,7 @@ func decide(st *ReplicaState, r *ApplyResult, trace func(string, string)) {
 	case DecisionRebuild:
 		st.Recovery.Decision = DecisionRebuild
 		st.Recovery.DecisionReason = "gap_beyond_wal"
-		trace("decision", "rebuild (R < S)")
+		trace("decision", "rebuild (R+1 < S)")
 
 		if !hasActiveSession(st) {
 			r.Commands = append(r.Commands, StartRebuild{
@@ -682,6 +682,16 @@ func applySessionCompleted(st *ReplicaState, e SessionClosedCompleted, r *ApplyR
 	st.Session.AchievedLSN = e.AchievedLSN
 	if e.AchievedLSN > st.Recovery.R {
 		st.Recovery.R = e.AchievedLSN // monotonic observed replica boundary
+	}
+	// The barrier's answer is a durable acknowledgement at the achieved
+	// LSN: an ack from before the session must not ask for recovery from
+	// below it (a second rebuild is refused by a replica holding a base).
+	// Only raised, never lowered: a completion below an ack already held
+	// keeps the higher one. It is not the post-close acknowledgement:
+	// publishing healthy still waits for an ack sent after the close.
+	if e.AchievedLSN > st.Recovery.DurableAckR {
+		st.Recovery.DurableAckR = e.AchievedLSN
+		st.Recovery.DurableAckKnown = true
 	}
 	// Retry-loop: success clears the attempt counter so a future
 	// independent recovery cycle starts with a fresh budget.

@@ -532,13 +532,13 @@ func (s *WalShipper) driveCaseADebtFillLocked(upTo uint64) error {
 		return nil
 	}
 
-	// Scan from current cursor. Substrate-specific behavior:
-	// memorywal exclusive lower; smartwal inclusive lower with
-	// ErrWALRecycled past retention. Callback runs UNDER our
+	// Scan from the first unsent LSN (cursor+1): stores scan from their
+	// argument inclusive and refuse it below their recycle floor, and
+	// ScanFrom refuses a gap after it. Callback runs UNDER our
 	// already-held shipMu — does NOT re-acquire (deadlock).
 	var hardErr error
 	var last uint64
-	scanErr := s.substrate.ScanLBAs(s.cursor, func(e storage.RecoveryEntry) error {
+	scanErr := storage.ScanFrom(s.substrate, s.cursor+1, func(e storage.RecoveryEntry) error {
 		if s.mode == ModeIdle {
 			return errStopScan
 		}
@@ -718,13 +718,14 @@ func (s *WalShipper) SealSession() error {
 // installed BASE, which the cursor can be, although the next LSN is
 // retained. The pass is accepted only if it resumes at cursor+1, so a store
 // whose scan skips its lower bound never drops that LSN; anything else
-// leaves the cursor where it is and the seal refuses. Nothing above upTo is
-// emitted. Caller holds shipMu.
+// leaves the cursor where it is and the seal refuses. ScanFrom refuses a
+// later gap, so nothing is sent above one. Nothing above upTo is emitted.
+// Caller holds shipMu.
 func (s *WalShipper) sealResumeLocked(upTo uint64) error {
 	var hardErr error
 	var last uint64
 	resumed := false
-	scanErr := s.substrate.ScanLBAs(s.cursor+1, func(e storage.RecoveryEntry) error {
+	scanErr := storage.ScanFrom(s.substrate, s.cursor+1, func(e storage.RecoveryEntry) error {
 		if s.sentLocked(e.LSN, last) {
 			return nil
 		}
@@ -878,14 +879,14 @@ func (s *WalShipper) DrainBacklog(ctx context.Context) error {
 			continue
 		}
 
-		// Pull-and-ship one scan cycle. ScanLBAs iterates entries
-		// with LSN > cursor; emit each under shipMu (so concurrent
-		// NotifyAppend serializes naturally and INV-NO-DOUBLE-LIVE
-		// holds).
+		// Pull-and-ship one scan cycle from the first unsent LSN
+		// (cursor+1), as sealResumeLocked does, refusing a gap after it;
+		// emit each under shipMu (so concurrent NotifyAppend serializes
+		// naturally and INV-NO-DOUBLE-LIVE holds).
 		var emitted bool
 		var hardErr error
 		var iterEmitCount, last uint64
-		scanErr := s.substrate.ScanLBAs(cursor, func(e storage.RecoveryEntry) error {
+		scanErr := storage.ScanFrom(s.substrate, cursor+1, func(e storage.RecoveryEntry) error {
 			s.shipMu.Lock()
 			defer s.shipMu.Unlock()
 			if s.mode != ModeBacklog || s.sentLocked(e.LSN, last) {

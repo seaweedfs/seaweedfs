@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	filerpb "github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 // opCountingStore counts every write attempt (a failed or torn one too)
@@ -47,7 +48,7 @@ func useCountingStore(t *testing.T, mem *memChunkStore, level uint32) *opCountin
 	t.Helper()
 	useMemChunkStore(t, mem)
 	counting := &opCountingStore{memChunkStore: mem}
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
 		return counting, func() error { return nil }, nil
 	}
 	readClusterFormatLevel = func(context.Context, string) (uint32, error) { return level, nil }

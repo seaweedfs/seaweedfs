@@ -29,7 +29,7 @@ func TestRebuildDoneReplacesTheEpochTableWithThePrimarysRows(t *testing.T) {
 	exec.SetEpochTable(own)
 	closeCh := make(chan adapter.SessionCloseResult, 1)
 	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closeCh <- r })
-	if err := exec.StartRebuild("r1", 2, 3, 1, 200); err != nil {
+	if err := startLegacyRebuild(exec, "r1", 2, 3, 1, 200); err != nil {
 		t.Fatal(err)
 	}
 	var end uint64
@@ -101,7 +101,7 @@ func TestRebuildDoneWithoutTheTableReplaceIsNotAcked(t *testing.T) {
 	exec.SetEpochTable(own)
 	closeCh := make(chan adapter.SessionCloseResult, 1)
 	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closeCh <- r })
-	if err := exec.StartRebuild("r1", 2, 2, 1, 200); err != nil {
+	if err := startLegacyRebuild(exec, "r1", 2, 2, 1, 200); err != nil {
 		t.Fatal(err)
 	}
 	select {

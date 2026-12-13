@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/masterpb"
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 type unansweredFiler struct {
@@ -63,7 +64,7 @@ func TestOpsChunk_StartCheckRefusesAnUnparsableMaster(t *testing.T) {
 	go func() { _ = fs.Serve(flis) }()
 	t.Cleanup(fs.Stop)
 
-	f, closeFiler, err := dialChunkFiler(filer)
+	f, closeFiler, err := dialChunkFiler(filer, link.TLSFiles{})
 	if err != nil {
 		t.Fatal(err)
 	}

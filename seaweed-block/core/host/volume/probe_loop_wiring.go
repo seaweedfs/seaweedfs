@@ -179,7 +179,7 @@ func productionProbeFn(router PeerAdapterRouter, prime func(peer *replication.Re
 		// Architect Batch #5 self-check #3 binding: backoff advances
 		// on TRANSPORT failure (return non-nil error). Engine's
 		// *semantic* classification of a successful wire probe (e.g.,
-		// "wire OK but R<S, rebuild needed") flows separately
+		// "wire OK but R+1<S, rebuild needed") flows separately
 		// through OnProbeResult and does NOT extend the loop's
 		// cooldown — mixing those signals would slow recovery
 		// dispatch. So:

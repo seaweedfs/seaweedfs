@@ -943,7 +943,7 @@ func (iam *IdentityAccessManagement) ReplaceS3ApiConfiguration(config *iam_pb.S3
 
 	// Load service accounts and add their credentials to the parent identity
 	for _, sa := range config.ServiceAccounts {
-		if sa.Credential == nil {
+		if sa.Credential == nil || sa.Credential.AccessKey == "" {
 			continue
 		}
 
@@ -1231,7 +1231,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 
 	// Process service accounts from dynamic config
 	for _, sa := range config.ServiceAccounts {
-		if sa.Credential == nil {
+		if sa.Credential == nil || sa.Credential.AccessKey == "" {
 			continue
 		}
 

@@ -332,9 +332,9 @@ func (s *Store) AllBlocks() (map[uint32][]byte, error) {
 }
 
 // ScanLBAs is V2-faithful: emits each retained WAL record with its
-// real write-time LSN. fromLSN is exclusive (LSN > fromLSN are
-// emitted). Returns storage.RecoveryFailure(Kind=WALRecycled) when
-// fromLSN is below the retention boundary.
+// real write-time LSN in [fromLSN, head), the LogicalStorage range.
+// Returns storage.RecoveryFailure(Kind=WALRecycled) when fromLSN is
+// below the retention boundary.
 func (s *Store) ScanLBAs(fromLSN uint64, fn func(storage.RecoveryEntry) error) error {
 	if fn == nil {
 		return nil
@@ -345,7 +345,7 @@ func (s *Store) ScanLBAs(fromLSN uint64, fn func(storage.RecoveryEntry) error) e
 	// installed an entry at LSN=100 with no prior writes, and
 	// fromLSN=0) is NOT recycled — there was simply nothing in
 	// 1..99 to begin with.
-	if s.recycleFloor > 0 && fromLSN+1 < s.recycleFloor {
+	if s.recycleFloor > 0 && fromLSN < s.recycleFloor {
 		floor := s.recycleFloor
 		s.mu.RUnlock()
 		return storage.NewWALRecycledFailure(nil,
@@ -356,7 +356,7 @@ func (s *Store) ScanLBAs(fromLSN uint64, fn func(storage.RecoveryEntry) error) e
 	s.mu.RUnlock()
 
 	for _, r := range snapshot {
-		if r.LSN <= fromLSN {
+		if r.LSN < fromLSN {
 			continue
 		}
 		cp := make([]byte, s.blockSize)

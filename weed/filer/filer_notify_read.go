@@ -215,7 +215,7 @@ func (f *Filer) CollectLogFileRefs(ctx context.Context, startPosition log_buffer
 				continue
 			}
 			filerId := getFilerId(hmEntry.Name())
-			if filerId == "" {
+			if filerId == "" || f.skipsLogFile(ctx, filerId, t.UnixNano()) {
 				continue
 			}
 
@@ -388,6 +388,16 @@ func getFilerId(name string) string {
 	return name[idx+1:]
 }
 
+// skipsLogFile reports whether a read under WithOwnLogFiles leaves a log file
+// out: one another filer wrote to a store this filer shares with a peer. Files
+// named before this process started stay: an earlier run may have written them.
+func (f *Filer) skipsLogFile(ctx context.Context, filerId string, fileTsNs int64) bool {
+	if !readsOwnLogFiles(ctx) || f.MetaAggregator == nil || !f.MetaAggregator.storeShared.Load() {
+		return false
+	}
+	return fileTsNs >= f.startedTsNs && filerId != fmt.Sprintf("%08x", f.UniqueFilerId)
+}
+
 // logDayListStart returns where a pass lists the log directory of day from.
 // On the scan's start day the files before its start minute are skipped
 // anyway, so listing from that minute keeps a pass from reading the whole
@@ -465,6 +475,7 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 		return fmt.Errorf("fail to list log %s by day: %v", dayEntry.Name(), listHourMinuteErr)
 	}
 	freshFilerIds := make(map[string]string)
+	queued := false
 	for _, hourMinuteEntry := range hourMinuteEntries {
 		// println("checking hh-mm", hourMinuteEntry.FullPath)
 		hourMinute := util.FileNameBase(hourMinuteEntry.Name())
@@ -491,16 +502,23 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 			glog.Warningf("Invalid log file name format: %s", hourMinuteEntry.Name())
 			continue // Skip files with invalid format
 		}
+		if c.f.skipsLogFile(c.ctx, filerId, t.UnixNano()) {
+			continue
+		}
 		iter, found := v.perFilerIteratorMap[filerId]
 		if !found {
 			iter = newLogFileQueueIterator(c.f.MasterClient, c.f.persistedLogCache, util.NewQueue[*LogFileEntry](), c.startTsNs, c.stopTsNs)
 			v.perFilerIteratorMap[filerId] = iter
+			freshFilerIds[filerId] = hourMinuteEntry.Name()
+		} else if iter.drained {
+			iter.drained = false
 			freshFilerIds[filerId] = hourMinuteEntry.Name()
 		}
 		iter.q.Enqueue(&LogFileEntry{
 			TsNs:      t.UnixNano(),
 			FileEntry: hourMinuteEntry,
 		})
+		queued = true
 	}
 
 	// fill the pq with the next log entry if it is a new filer
@@ -525,6 +543,11 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 		}
 	}
 
+	if !queued {
+		// A day that queues nothing, such as one holding only files a local
+		// read skips, must not end the read before the days after it.
+		return c.collectMore(v)
+	}
 	return nil
 }
 
@@ -537,6 +560,9 @@ type LogFileQueueIterator struct {
 	startTsNs           int64
 	stopTsNs            int64
 	currentFileIterator *LogFileIterator
+	// drained is set once getNext ran out of queued files: the iterator has
+	// left the visitor's queue, and files queued after that must put it back.
+	drained bool
 }
 
 func newLogFileQueueIterator(masterClient *wdclient.MasterClient, cache *persistedLogCache, q *util.Queue[*LogFileEntry], startTsNs, stopTsNs int64) *LogFileQueueIterator {
@@ -596,6 +622,7 @@ func (iter *LogFileQueueIterator) getNext(v *OrderedLogVisitor) (logEntry *filer
 
 		// advance to the next file
 		if iter.q.Len() == 0 {
+			iter.drained = true
 			return nil, io.EOF
 		}
 		t := iter.q.Dequeue()
