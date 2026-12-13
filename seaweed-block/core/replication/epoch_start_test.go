@@ -286,3 +286,68 @@ func TestASyncWithNoPeerAfterAnEpochStartIsRefused(t *testing.T) {
 		t.Fatal("a sync_quorum Sync with no peer was acknowledged after the epoch-start entry")
 	}
 }
+
+// An acknowledgement of a barrier issued to the old membership must not
+// release the epoch-start hold: not after a replacement (generation 0
+// included), and not while a replacement is in progress.
+func TestAnAcknowledgementFromAnOldMembershipKeepsTheHold(t *testing.T) {
+	store := &holdRecorder{BlockStore: storage.NewBlockStore(64, 4096)}
+	for i := 1; i <= 3; i++ {
+		if _, err := store.Write(uint32(i), bytes.Repeat([]byte{byte(i)}, 4096)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	table, _ := transport.LoadEpochTable("", "vol-epoch-membership")
+	if err := table.Replace([]transport.EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	v := NewReplicationVolume("vol-epoch-membership", store)
+	v.SetDurabilityMode(DurabilitySyncQuorum)
+	v.SetEpochTable(table)
+	t.Cleanup(func() { _ = v.Close() })
+	if err := v.RebaseShipToStore(); err != nil {
+		t.Fatal(err)
+	}
+	start, err := v.WriteEpochStart(context.Background(), 2)
+	if err != nil || start != 4 {
+		t.Fatalf("WriteEpochStart = %d, %v; want lsn 4", start, err)
+	}
+	v.mu.Lock()
+	old := v.membershipSerial
+	v.mu.Unlock()
+
+	// A replacement in progress (between its start and its end, while old
+	// peers are detached): the barrier that went to the old peers returns.
+	v.mu.Lock()
+	v.membershipUpdating = true
+	v.mu.Unlock()
+	v.releaseAfterAck(start, DurabilitySyncQuorum, 1, old)
+	if got := store.hold.Load(); got != start {
+		t.Fatalf("hold %d after an acknowledgement during a replacement; want %d kept", got, start)
+	}
+	v.mu.Lock()
+	v.membershipUpdating = false
+	v.mu.Unlock()
+
+	// A completed replacement at generation 0 (the peer cannot be reached;
+	// its admission does not matter here).
+	if err := v.UpdateReplicaSet(0, []ReplicaTarget{targetFor("r9", "127.0.0.1:1", 2, 1)}); err != nil {
+		t.Fatalf("UpdateReplicaSet: %v", err)
+	}
+	v.releaseAfterAck(start, DurabilitySyncQuorum, 1, old)
+	if got := store.hold.Load(); got != start {
+		t.Fatalf("hold %d after an acknowledgement from the membership before a generation-0 replacement; want %d kept", got, start)
+	}
+
+	// The control: an acknowledgement from the current membership releases.
+	v.mu.Lock()
+	current := v.membershipSerial
+	v.mu.Unlock()
+	v.releaseAfterAck(start, DurabilitySyncQuorum, 1, current)
+	if got := store.hold.Load(); got != 0 {
+		t.Fatalf("hold %d after an acknowledgement from the current membership; want released", got)
+	}
+}

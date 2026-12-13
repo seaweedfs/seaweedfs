@@ -144,6 +144,11 @@ type ReplicationVolume struct {
 	startMu   sync.Mutex
 	confirmWG sync.WaitGroup
 
+	// membershipSerial counts membership replacements, generation 0
+	// included; it moves when a replacement starts (before any peer is
+	// detached), so a barrier issued to the old membership is recognisable.
+	membershipSerial uint64
+
 	inflightLSN uint64
 	pending     map[uint64]*orderedLocalWrite
 	draining    bool
@@ -556,7 +561,7 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 		v.mu.Unlock()
 		return fmt.Errorf("replication: Sync: volume %s has no peer to acknowledge in %s", v.volumeID, mode)
 	}
-	generation := v.lastAppliedGeneration
+	membership := v.membershipSerial
 	localResult := make(chan localSyncResult, 1)
 	go func() {
 		_, err := v.store.Sync()
@@ -581,17 +586,24 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 	if err := waitForSyncAcks(ctx, mode, targetLSN, peerCount, localResult, results); err != nil {
 		return err
 	}
-	// The epoch-start entry is acknowledged: the checkpoint may pass it. The
-	// release is serialized with WriteEpochStart and bound to what issued
-	// it: the same entry, and the membership the barrier went to (a
-	// replacement in between proves nothing about the new peers). In a
-	// replicated mode only an acknowledgement a peer took part in counts.
+	v.releaseAfterAck(targetLSN, mode, peerCount, membership)
+	return nil
+}
+
+// releaseAfterAck releases the epoch-start hold after an acknowledged Sync
+// to targetLSN, if that acknowledgement counts: it covers the entry, a peer
+// took part (in a replicated mode), and the membership it went to is still
+// the current one, with no replacement in progress (a barrier issued to
+// the old peers proves nothing about the new). It is serialized with
+// WriteEpochStart.
+func (v *ReplicationVolume) releaseAfterAck(targetLSN uint64, mode DurabilityMode, peerCount int, membership uint64) {
 	v.startMu.Lock()
 	defer v.startMu.Unlock()
 	v.mu.Lock()
 	epochStart := v.epochStartLSN
 	release := epochStart != 0 && targetLSN >= epochStart && !v.epochStartAcked &&
-		(mode == DurabilityBestEffort || peerCount > 0) && v.lastAppliedGeneration == generation
+		(mode == DurabilityBestEffort || peerCount > 0) &&
+		v.membershipSerial == membership && !v.membershipUpdating
 	if release {
 		v.epochStartAcked = true
 	}
@@ -599,7 +611,6 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 	if release {
 		v.releaseCheckpointHold(epochStart)
 	}
-	return nil
 }
 
 // UpdateReplicaSet applies the authoritative replica set from a master
@@ -689,6 +700,9 @@ func (v *ReplicationVolume) UpdateReplicaSet(generation uint64, targets []Replic
 		}
 	}
 	v.membershipUpdating = membershipChanged
+	if membershipChanged {
+		v.membershipSerial++
+	}
 
 	// Detach removed and lineage-replaced peers while holding membership
 	// state, then stop their executors without v.mu. Replacements are not
