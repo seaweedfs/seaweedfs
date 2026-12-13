@@ -31,13 +31,13 @@ never a branch name such as `main`. Run every command on this page from the
 root of that checkout:
 
 ```bash
-git clone https://github.com/seaweedfs/seaweed-block && cd seaweed-block
+git clone https://github.com/seaweedfs/seaweedfs && cd seaweedfs/seaweed-block
 git checkout <commit>   # the commit your binaries come from
 ```
 
 `<commit>` is the commit in your image tag (`sha-<commit>`) or the one you
 built. Without git, download the same paths from
-`https://raw.githubusercontent.com/seaweedfs/seaweed-block/<full-commit-id>/`
+`https://raw.githubusercontent.com/seaweedfs/seaweedfs/<full-commit-id>/seaweed-block/`
 into a directory with the same layout (`deploy/config/`, `deploy/systemd/`)
 and run from there, with the binaries in that directory too. If your image's
 commit has no `deploy/` directory (images published before these files were

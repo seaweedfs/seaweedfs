@@ -90,8 +90,8 @@ Run everything from a checkout of the **release tag** you install, so the chart,
 the scripts and the images match. Set `TAG` to that release:
 
 ```bash
-TAG=v1.1.1                         # not v1.1.0, see above
-git clone --depth 1 --branch $TAG https://github.com/seaweedfs/seaweed-block && cd seaweed-block
+TAG=v1.1.3                         # not v1.1.0, see above; v1.1.1 is in github.com/seaweedfs/seaweed-block
+git clone --depth 1 --branch seaweed-block/$TAG https://github.com/seaweedfs/seaweedfs && cd seaweedfs/seaweed-block
 ```
 
 **The `sw-block` CLI.** Take it from the release tarball (see
@@ -99,8 +99,8 @@ git clone --depth 1 --branch $TAG https://github.com/seaweedfs/seaweed-block && 
 for the checksum step):
 
 ```bash
-curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
-curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
+curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/sw-block-$TAG-linux-amd64.tar.gz
+curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz
 export PATH="$PWD:$PATH"
 sw-block --version
