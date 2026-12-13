@@ -68,8 +68,8 @@ cmd/sw-block/cluster_format.go	runClusterRetireHost	context.WithTimeout	1	per-ca
 cmd/sw-block/cut_progress_poll.go	chunkObserveHandle	context.WithDeadline	1	no-progress-window	CutTime.CliGiveUp; CutTime.CliServerUnknown; CutTime.CliSilent; CutTime.HolderRestart; CutTime.Poll	one admission or read of the observed handle, bounded by the observation window (renewed only by that handle's sequence rise) or the explicit --deadline
 cmd/sw-block/failover.go	runOpsFailover	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/log_collect.go	inspectionShell.collectLogs	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
-cmd/sw-block/log_collect_local.go	readBundleProcessArgs	time.Now().Add	1	per-call	NONE: no model row maps this file yet	bundleArgsWait (2 s): how long a selected process may take to show a product program before its source is unproven
-cmd/sw-block/log_collect_local.go	readBundleProcessArgs	time.After	1	per-call	NONE: no model row maps this file yet	poll step while a selected process shows a product program (at most bundleArgsWait, 2 s, and the request's budget)
+cmd/sw-block/log_collect_local.go	readBundleProcess	time.Now().Add	1	per-call	NONE: no model row maps this file yet	bundleArgsWait (2 s): how long a selected process may take to show a product program before its source is unproven
+cmd/sw-block/log_collect_local.go	readBundleProcess	time.After	1	per-call	NONE: no model row maps this file yet	poll step while a selected process shows a product program (at most bundleArgsWait, 2 s, and the request's budget)
 cmd/sw-block/main.go	runOpsStatus	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/main.go	runOpsInventory	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/main.go	loadObservationCluster	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
