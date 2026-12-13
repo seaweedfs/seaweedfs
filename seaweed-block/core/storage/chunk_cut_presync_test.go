@@ -141,21 +141,20 @@ func TestALoadedCutWhileTheFlusherDrainsHasABoundedTail(t *testing.T) {
 			before, waits, held := extent(), s.extentHeldWaits.Load(), s.extentHeld.Load()
 			started := s.flusher.instr.cyclesStarted.Load()
 			s.flusher.Notify()
-			// Wait for the cycle this Notify starts to reach the held pass (it
-			// is held) or to end, by the flusher's own counters rather than a
-			// fixed window, bounded so a flusher that never runs fails the
-			// setup instead of hanging it.
-			ended := func() bool {
-				i := &s.flusher.instr
-				return i.cyclesStarted.Load() > started && i.cyclesSucceeded.Load()+i.cyclesFailed.Load() >= i.cyclesStarted.Load()
-			}
+			// While a flusher cycle runs, wait for it to reach the held pass
+			// (it is held) or to end, read from the flusher's own state
+			// rather than a fixed window, bounded so a stuck cycle fails the
+			// setup instead of hanging it. With no cycle running, give one
+			// 20 ms to start, as before.
+			i := &s.flusher.instr
+			grace := time.Now().Add(20 * time.Millisecond)
 			for deadline := time.Now().Add(ctLocalBound); extent()-before < 1<<20 && time.Now().Before(deadline); {
 				if held && s.extentHeldWaits.Load() > waits {
 					overlapped.Add(1) // proof: the cycle reached the held pass and was held
 					break
 				}
-				if ended() {
-					break
+				if i.cycleStartNanos.Load() == 0 && (i.cyclesStarted.Load() > started || time.Now().After(grace)) {
+					break // the cycle this Notify started has ended, or none started
 				}
 				time.Sleep(time.Millisecond)
 			}
