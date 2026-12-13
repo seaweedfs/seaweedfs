@@ -78,5 +78,5 @@ func TestPostPolicyWrongRegion(t *testing.T) {
 	form := http.Header{}
 	form.Set("X-Amz-Credential", regionTestAccessKey+"/"+time.Now().UTC().Format(yyyymmdd)+"/us-east-1/s3/aws4_request")
 	_, errCode := iam.doesPolicySignatureV4Match(context.Background(), form)
-	assert.Equal(t, s3err.ErrAuthorizationHeaderWrongRegion, errCode)
+	assert.Equal(t, s3err.ErrAuthorizationQueryWrongRegion, errCode)
 }

@@ -818,11 +818,13 @@ func (iam *IdentityAccessManagement) doesPresignedSignatureMatch(r *http.Request
 // configured one, as AWS does, so a client missing its region setting fails
 // here instead of only against AWS. IAM and STS signatures are left alone:
 // SDKs scope those to us-east-1 whatever the client's region.
-func (iam *IdentityAccessManagement) checkSigningRegion(region, service string, presigned bool) s3err.ErrorCode {
+// credentialParam is true when the scope came from an X-Amz-Credential query
+// or form field rather than the Authorization header.
+func (iam *IdentityAccessManagement) checkSigningRegion(region, service string, credentialParam bool) s3err.ErrorCode {
 	if iam.region == "" || service != "s3" || region == iam.region {
 		return s3err.ErrNone
 	}
-	if presigned {
+	if credentialParam {
 		return s3err.ErrAuthorizationQueryWrongRegion
 	}
 	return s3err.ErrAuthorizationHeaderWrongRegion
@@ -926,7 +928,7 @@ func (iam *IdentityAccessManagement) doesPolicySignatureV4Match(ctx context.Cont
 	if err != s3err.ErrNone {
 		return nil, err
 	}
-	if err = iam.checkSigningRegion(credHeader.scope.region, credHeader.scope.service, false); err != s3err.ErrNone {
+	if err = iam.checkSigningRegion(credHeader.scope.region, credHeader.scope.service, true); err != s3err.ErrNone {
 		return nil, err
 	}
 
