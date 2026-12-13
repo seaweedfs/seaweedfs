@@ -193,8 +193,8 @@ Do these steps before you start blockvolume:
 
    **Replicated volumes in this release** are a preview: under a writing guest
    a replica that misses writes is not caught up by itself, a durability
-   shortfall is an immediate I/O error, and `sync-all` refuses writes while any
-   replica is down (see
+   shortfall becomes an I/O error once the host's retries run out, and
+   `sync-all` refuses writes while any replica is down (see
    [replicated volumes (preview)](operator-guide.md#replicated-volumes-preview)).
    - **One replicated factor per cluster.** `--expected-slots-per-volume` is one
      number for the whole cluster, and blockmaster decides only replicated

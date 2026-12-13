@@ -514,10 +514,12 @@ acts. The limits, as they show on a running system:
     healthy, and the volume keeps serving while the remaining replicas meet the ack mode.
   - **If the re-add stops midway** (the rebuild is interrupted), the replica refuses every later rebuild: wipe it
     and add it again.
-- **A durability shortfall is an immediate I/O error, not a wait.** When the replicas that must acknowledge a write
-  cannot (`sync-quorum`: a quorum; `sync-all`: every replica), the write fails at once and the guest gets `EIO`.
-  With three replicas and `sync-quorum`, one replica left out as above plus one more fault loses the quorum; a
-  single failover can already leave too few replicas, depending on timing.
+- **A durability shortfall is retried by the guest's host, then fails.** When the replicas that must acknowledge a
+  write or flush cannot (`sync-quorum`: a quorum; `sync-all`: every replica), the target answers it not ready (NVMe
+  Namespace Not Ready with DNR clear, iSCSI NOT READY). The host retries it for its retry budget (NVMe retries, the
+  SCSI command timeout), and the guest gets `EIO` only if the replicas do not acknowledge within that budget. Through
+  v1.1.3 the write failed at once with `EIO`. With three replicas and `sync-quorum`, one replica left out as above
+  plus one more fault loses the quorum; a single failover can already leave too few replicas, depending on timing.
 - **`sync-all` refuses every write while any replica is down.** It needs every replica for each write.
 - **Under `best-effort` (the default), a replica can fall behind while it shows `healthy`.** A `best-effort` write
   waits for no replica, so a replica whose connection dropped can keep showing `healthy` in the primary's status
