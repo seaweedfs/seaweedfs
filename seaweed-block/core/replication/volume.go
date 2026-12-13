@@ -293,8 +293,11 @@ func (v *ReplicationVolume) LocalPrimaryEvidence() (EpochTableStatus, uint64, er
 // There is no WAL entry without guest data, so the entry rewrites LBA 0
 // with its current bytes (zeros when it was never written or is trimmed):
 // the guest's data is unchanged, and it ships as an ordinary entry of this
-// epoch, which creates the epoch's row on the replicas. It is skipped when
-// the epoch already has an entry at or below the durable end (a restart
+// epoch, which creates the epoch's row on the replicas. It is skipped on
+// an empty store (nothing is inherited, so the first guest write is this
+// epoch's first entry; a volume's creation writes nothing before its
+// replicas' stores are learned), when the epoch already has an entry at or
+// below the durable end (a restart
 // into the same epoch after it wrote; that entry becomes the Sync floor) or
 // was written for this epoch by this process. A row reserved above the end
 // (a crash between the row and its entry) gets the entry at that LSN, or the
@@ -307,6 +310,9 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 	end, err := v.store.Sync()
 	if err != nil {
 		return 0, fmt.Errorf("replication: epoch %d start: local sync: %w", epoch, err)
+	}
+	if end == 0 {
+		return 0, nil
 	}
 	v.mu.Lock()
 	t, done := v.epochs, v.epochStartEpoch == epoch

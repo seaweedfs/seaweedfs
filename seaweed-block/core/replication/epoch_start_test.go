@@ -68,6 +68,26 @@ func TestWriteEpochStartRewritesLBA0AtTheReservedRow(t *testing.T) {
 	}
 }
 
+// An empty store (a volume's creation) inherits nothing: nothing is
+// written, and no Sync floor is set, even with the epoch's row reserved at
+// LSN 1 (the first guest write takes it).
+func TestWriteEpochStartOnAnEmptyStoreWritesNothing(t *testing.T) {
+	v, store := epochStartVolume(t, 0, nil, []transport.EpochRow{{Epoch: 1, FirstLSN: 1}})
+	lsn, err := v.WriteEpochStart(context.Background(), 1)
+	if err != nil || lsn != 0 {
+		t.Fatalf("WriteEpochStart = %d, %v; want nothing written on an empty store", lsn, err)
+	}
+	if _, _, h := store.Boundaries(); h != 0 {
+		t.Fatalf("store head %d; want 0", h)
+	}
+	v.mu.Lock()
+	floor := v.epochStartLSN
+	v.mu.Unlock()
+	if floor != 0 {
+		t.Fatalf("Sync floor %d; want 0", floor)
+	}
+}
+
 // LBA 0 never written: the start entry writes zeros and LBA 0 still reads
 // zeros. (The store has no trim; a trimmed block is one that reads zeros.)
 func TestWriteEpochStartOnANeverWrittenLBA0WritesZeros(t *testing.T) {
