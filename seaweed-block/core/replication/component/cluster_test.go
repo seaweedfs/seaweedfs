@@ -157,8 +157,7 @@ func TestComponent_TwoReplicas_BothConverge(t *testing.T) {
 
 // TestComponent_PartialReplicaThenCatchUp — replica was already
 // caught up to LBA 0..4, primary writes more, catch-up brings it
-// the rest of the way. Demonstrates ReplicaApply for setting up
-// pre-existing replica state.
+// the rest of the way.
 func TestComponent_PartialReplicaThenCatchUp(t *testing.T) {
 	component.RunMatrix(t, func(t *testing.T, c *component.Cluster) {
 		c.WithReplicas(1).WithApplyGate().Start()
@@ -167,7 +166,7 @@ func TestComponent_PartialReplicaThenCatchUp(t *testing.T) {
 			data := make([]byte, component.DefaultBlockSize)
 			data[0] = byte(i + 1)
 			lsn := c.PrimaryWrite(uint32(i), data)
-			c.ReplicaApply(0, uint32(i), data, lsn)
+			primeReplicaLive(t, c, uint32(i), data, lsn)
 		}
 		// Stage 2: primary writes 5 more; replica is now behind.
 		for i := 5; i < 10; i++ {
