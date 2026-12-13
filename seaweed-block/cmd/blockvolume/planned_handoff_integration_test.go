@@ -547,6 +547,10 @@ func drawHandoffPorts(t *testing.T, n int) int {
 		if q == p+n {
 			return p
 		}
+		for r := p; r < q; r++ {
+			delete(handoffPorts.used, r)
+			releaseHostPort(r)
+		}
 	}
 	t.Fatalf("no %d free consecutive ports below the ephemeral range on %s", n, testListenHost())
 	return 0
@@ -560,6 +564,7 @@ func reserveHandoffPort(p int) bool {
 	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", testListenHost(), p))
 	if err != nil {
+		releaseHostPort(p)
 		return false
 	}
 	ln.Close()
