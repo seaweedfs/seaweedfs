@@ -28,16 +28,22 @@ From v1.0.0 to v1.0.1, follow [Upgrade from v1.0.0 to v1.0.1](upgrade-v1.0.1.md)
 The unit and settings files must come from the same commit as your
 binaries. Always pin a full commit id (or a release tag once one exists),
 never a branch name such as `main`. Run every command on this page from the
-root of that checkout:
+`seaweed-block` directory of that checkout:
 
 ```bash
-git clone https://github.com/seaweedfs/seaweed-block && cd seaweed-block
+git clone https://github.com/seaweedfs/seaweedfs && cd seaweedfs/seaweed-block
 git checkout <commit>   # the commit your binaries come from
 ```
 
+That is the SeaweedFS repository, which holds Seaweed Block from v1.1.2. For
+binaries from v1.1.1 or earlier (a commit of the standalone repository), use
+`git clone https://github.com/seaweedfs/seaweed-block && cd seaweed-block`
+instead, and `https://raw.githubusercontent.com/seaweedfs/seaweed-block/<full-commit-id>/`
+for the downloads below.
+
 `<commit>` is the commit in your image tag (`sha-<commit>`) or the one you
 built. Without git, download the same paths from
-`https://raw.githubusercontent.com/seaweedfs/seaweed-block/<full-commit-id>/`
+`https://raw.githubusercontent.com/seaweedfs/seaweedfs/<full-commit-id>/seaweed-block/`
 into a directory with the same layout (`deploy/config/`, `deploy/systemd/`)
 and run from there, with the binaries in that directory too. If your image's
 commit has no `deploy/` directory (images published before these files were
@@ -577,7 +583,7 @@ device; it only creates local backing files, a topology file and logs under
 [write test (scratch host only)](#write-test-scratch-host-only).
 
 Needs Linux, bash, `nvme-cli`, `ss` (iproute2), `lsblk`, `curl`, `sudo`, and
-the binaries from [Install](../README.md#install) in the current directory.
+the binaries from the [quick start's download](../README.md#quick-start-explained) in the current directory.
 Paste the blocks into one bash shell. A failed check returns an error instead
 of exiting your shell.
 
@@ -671,8 +677,8 @@ and `lsblk`, and stop it with `sudo kill $VPID`, since it runs as root.
 > VM that has no data you need and no other Seaweed Block NVMe target
 > connected.
 
-Use the self-checking script from a checkout, at the repository root, instead
-of typing destructive commands by hand:
+Use the self-checking script from a checkout, in its `seaweed-block` directory,
+instead of typing destructive commands by hand:
 
 ```bash
 SW_BLOCK_DURABLE_IMPL=walstore bash scripts/run-nvme-os-smoke.sh "$PWD"

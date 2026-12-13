@@ -1,9 +1,9 @@
 # Seaweed Block
 
-[![tag](https://img.shields.io/github/v/tag/seaweedfs/seaweed-block?sort=semver&label=release)](docs/releases/README.md)
-[![CI](https://github.com/seaweedfs/seaweed-block/actions/workflows/test.yml/badge.svg)](https://github.com/seaweedfs/seaweed-block/actions/workflows/test.yml)
-[![Go](https://img.shields.io/github/go-mod/go-version/seaweedfs/seaweed-block)](go.mod)
-[![License](https://img.shields.io/github/license/seaweedfs/seaweed-block)](LICENSE)
+[![tag](https://img.shields.io/github/v/tag/seaweedfs/seaweedfs?filter=seaweed-block%2F*&sort=semver&label=release)](docs/releases/README.md)
+[![CI](https://github.com/seaweedfs/seaweedfs/actions/workflows/block-test.yml/badge.svg)](https://github.com/seaweedfs/seaweedfs/actions/workflows/block-test.yml)
+[![Go](https://img.shields.io/github/go-mod/go-version/seaweedfs/seaweedfs?filename=seaweed-block%2Fgo.mod)](go.mod)
+[![License](https://img.shields.io/github/license/seaweedfs/seaweedfs)](LICENSE)
 [![Status: Beta](https://img.shields.io/badge/status-beta-orange)](#project-status)
 
 **Block storage for [SeaweedFS](https://github.com/seaweedfs/seaweedfs), in two modes.** **Beta:** v1.1.x is a
@@ -123,7 +123,7 @@ the connect step, and SeaweedFS's `weed` binary, tested with SeaweedFS 4.53 (fro
 one `weed` binary).
 
 ```bash
-TAG=v1.1.2
+TAG=v1.1.3
 curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/sw-block-$TAG-linux-amd64.tar.gz
 curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz
@@ -208,7 +208,8 @@ and tested for; "Preview" has the stated limits. No production SLO is claimed.
 | Templates, instant fork | Not in v1.1.x |
 
 Use tagged releases only: `main` is unreleased work. Each release's conditions are in the
-[capabilities](docs/releases/capabilities.md) table and the [release notes](docs/releases/README.md).
+[capabilities](docs/releases/capabilities.md) table and the [release notes](docs/releases/README.md); the newest is
+[v1.1.3](docs/releases/v1.1.3.md).
 
 ## Vision
 
@@ -237,6 +238,6 @@ Directions, not commitments; no dates.
 
 ## Community and license
 
-Questions and bug reports: [GitHub Issues](https://github.com/seaweedfs/seaweed-block/issues). To build and test:
+Questions and bug reports: [GitHub Issues](https://github.com/seaweedfs/seaweedfs/issues?q=label%3Aseaweed-block) (label `seaweed-block`). To build and test:
 `go build ./... && go vet ./... && go test -short ./...` (the unit checks; CI also runs the process-level suite).
 Seaweed Block builds on [SeaweedFS](https://github.com/seaweedfs/seaweedfs). License: Apache-2.0.

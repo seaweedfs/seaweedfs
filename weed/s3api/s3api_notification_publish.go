@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -215,7 +216,7 @@ func (s3a *S3ApiServer) publishObjectEvent(r *http.Request, events ...s3notifica
 		if len(matches) == 0 {
 			continue
 		}
-		event.Region = s3tables.DefaultRegion
+		event.Region = cmp.Or(s3a.option.Region, s3tables.DefaultRegion)
 		event.BucketOwner = config.Owner
 		event.Principal = notificationPrincipal(r)
 		event.SourceIP = s3err.RemoteIP(r)

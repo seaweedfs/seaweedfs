@@ -62,6 +62,7 @@ type Server struct {
 	credentialValidator CredentialValidator
 	credentialVendor    CredentialVendor
 	s3Endpoint          string // http(s):// URL advertised in LoadTable FileIO config
+	s3Region            string // region advertised beside s3Endpoint; empty means us-east-1
 }
 
 // NewServer creates a new Iceberg REST Catalog server.
@@ -106,6 +107,11 @@ func (s *Server) SetCredentialValidator(cv CredentialValidator) {
 // without separately discovering the S3 API address. See issue #9103.
 func (s *Server) SetS3Endpoint(endpoint string) {
 	s.s3Endpoint = endpoint
+}
+
+// SetS3Region configures the region advertised beside the S3 endpoint.
+func (s *Server) SetS3Region(region string) {
+	s.s3Region = region
 }
 
 // RegisterRoutes registers Iceberg REST API routes on the provided router.
