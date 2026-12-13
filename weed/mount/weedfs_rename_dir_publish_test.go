@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"syscall"
 	"testing"
 	"time"
 
@@ -124,6 +125,46 @@ func TestFlushBelowDirectoryDuringRenamePublishesUnderNewName(t *testing.T) {
 		t.Fatalf("Rename = %v, want OK", st)
 	}
 	if st := waitStatus(t, "Flush", flushed); st != fuse.OK {
+		t.Fatalf("Flush = %v, want OK", st)
+	}
+	checkMovedWithDirectory(t, fake, 4096)
+}
+
+// A file created in the directory while the filer moves it waits for the
+// rename and lands under the new name. Created under the old name, it was in
+// no publication of the rename, and its flush wrote where the rename had left
+// nothing.
+func TestCreateBelowDirectoryDuringRenameLandsUnderNewName(t *testing.T) {
+	wfs, fake, dirInode, _ := newRenameRaceWFS(t)
+	runInode := addRenameRaceDir(wfs, fake, "/checkpoints/run")
+	renameArrived, releaseRename := fake.holdRename(t)
+
+	renamed := make(chan fuse.Status, 1)
+	go func() { renamed <- renameFile(wfs, dirInode, dirInode, "run", "run.done") }()
+	waitFor(t, "the rename reaching the filer", renameArrived)
+
+	out := &fuse.CreateOut{}
+	created := make(chan fuse.Status, 1)
+	go func() {
+		created <- wfs.Create(make(chan struct{}), &fuse.CreateIn{
+			InHeader: fuse.InHeader{NodeId: runInode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}},
+			Flags:    syscall.O_RDWR | syscall.O_CREAT,
+			Mode:     0o600,
+		}, "model.bin", out)
+	}()
+	if !stillWaiting(created) {
+		t.Fatal("the create returned while the rename of its directory was in flight")
+	}
+	releaseRename()
+
+	if st := waitStatus(t, "Rename", renamed); st != fuse.OK {
+		t.Fatalf("Rename = %v, want OK", st)
+	}
+	if st := waitStatus(t, "Create", created); st != fuse.OK {
+		t.Fatalf("Create = %v, want OK", st)
+	}
+	markWritten(wfs, out, 4096)
+	if st := flushHandle(wfs, out); st != fuse.OK {
 		t.Fatalf("Flush = %v, want OK", st)
 	}
 	checkMovedWithDirectory(t, fake, 4096)

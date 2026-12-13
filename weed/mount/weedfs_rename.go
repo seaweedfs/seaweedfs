@@ -700,6 +700,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// under the old name. Those go first, and their names wait for the rename.
 	var below []util.FullPath
 	if oldEntry != nil && oldEntry.IsDirectory {
+		defer wfs.lockDirRename(oldPath)()
 		var flushStatus fuse.Status
 		if below, flushStatus = wfs.publishHandlesBelow(oldPath); flushStatus != fuse.OK {
 			return flushStatus
@@ -876,6 +877,41 @@ func (wfs *WFS) publishHandlesBelow(dir util.FullPath) ([]util.FullPath, fuse.St
 		wfs.waitForPendingAsyncFlush(context.Background(), fh.inode)
 	}
 	return below, fuse.OK
+}
+
+// lockDirRename holds dir against creates below it until the returned func:
+// a deferred create the filer does not hold moves only if publishHandlesBelow
+// finds its handle, so one in progress finishes first, and one after it waits
+// and makes its file under the directory's new name.
+func (wfs *WFS) lockDirRename(dir util.FullPath) func() {
+	unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "dir Rename", dir, "")
+	return unlock
+}
+
+// lockCreateDir resolves the directory of a deferred create of name and holds
+// it, and those above it, against a rename until the returned func, as
+// lockDirRename describes. A directory renamed while the create waited is
+// resolved again.
+func (wfs *WFS) lockCreateDir(dirInode uint64, name string) (util.FullPath, func(), fuse.Status) {
+	for attempt := 0; ; attempt++ {
+		dir, st := wfs.inodeToPath.GetPath(dirInode)
+		if st != fuse.OK {
+			return "", nil, st
+		}
+		unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "Create", "", dir.Child(name))
+		if now, st := wfs.inodeToPath.GetPath(dirInode); st == fuse.OK && now == dir {
+			return dir, unlock, fuse.OK
+		}
+		unlock()
+		if attempt == 3 {
+			return "", nil, fuse.Status(syscall.EAGAIN)
+		}
+	}
+}
+
+func (wfs *WFS) dirRenameTable() *util.LockTable[util.FullPath] {
+	wfs.dirRenameOnce.Do(func() { wfs.dirRenameLocks = util.NewLockTable[util.FullPath]() })
+	return wfs.dirRenameLocks
 }
 
 // deferredCreatePending reports whether the filer has no entry for fh yet. It
