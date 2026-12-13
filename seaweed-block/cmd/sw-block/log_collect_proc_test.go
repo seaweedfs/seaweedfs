@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -144,5 +145,46 @@ func TestReadBundleProcessDiscoversEveryValueOfARepeatedName(t *testing.T) {
 	out := r.redactText("first-planted second-planted")
 	if strings.Contains(out, "first-planted") || strings.Contains(out, "second-planted") {
 		t.Fatalf("a repeated name kept one value: %q", out)
+	}
+}
+
+// A discovered value's escapes are decoded as a double-quoted literal's
+// body: both forms are masked. A value that does not decode (an unescaped
+// quote, a malformed escape) is still masked as written.
+func TestBundleRedactorDecodesEscapedValues(t *testing.T) {
+	for _, c := range []struct{ text, decoded string }{
+		{`token="ab\"cd"`, `ab"cd`},
+		{`token="caf\u00e9-x"`, "café-x"},
+		{`token="t\x41b"`, "tAb"},
+	} {
+		r := &bundleRedactor{secrets: map[string]bool{}}
+		r.discoverText(c.text)
+		if out := r.redactText(c.decoded); out != bundleRedacted {
+			t.Fatalf("%s: decoded form %q not masked: %q", c.text, c.decoded, out)
+		}
+	}
+	for _, c := range []struct{ text, raw string }{
+		{`token='ab"cd'`, `ab"cd`},
+		{`token=ab\qcd`, `ab\qcd`},
+	} {
+		r := &bundleRedactor{secrets: map[string]bool{}}
+		r.discoverText(c.text)
+		if out := r.redactText(c.raw); out != bundleRedacted {
+			t.Fatalf("%s: raw value %q not masked: %q", c.text, c.raw, out)
+		}
+		if _, ok := bundleUnescape(c.raw); ok {
+			t.Fatalf("%q decoded; want it skipped", c.raw)
+		}
+	}
+}
+
+// bundleUnescape agrees with strconv.Unquote on a double-quoted literal.
+func TestBundleUnescapeMatchesUnquote(t *testing.T) {
+	for _, body := range []string{``, `plain`, `a\"b`, `\\`, `\n\t`, `\x41\101`, `\u00e9\U0001F600`, `é`, `a"b`, `a\qb`, `trail\`, "a\nb", `\xff`} {
+		want, werr := strconv.Unquote(`"` + body + `"`)
+		got, ok := bundleUnescape(body)
+		if ok != (werr == nil) || (ok && got != want) {
+			t.Fatalf("%q: bundleUnescape=%q,%v; Unquote=%q,%v", body, got, ok, want, werr)
+		}
 	}
 }

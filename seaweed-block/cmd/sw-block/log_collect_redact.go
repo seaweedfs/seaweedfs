@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const bundleRedacted = "[REDACTED]"
@@ -139,6 +140,31 @@ func (r *bundleRedactor) discoverValue(v any) {
 		r.discoverText(x)
 	}
 }
+
+// bundleUnescape decodes the escapes of a double-quoted string's body (\",
+// \n, \x41, \u00e9 ...), as strconv.Unquote decodes the literal "body". A
+// body it cannot decode (an unescaped quote or newline, a malformed escape)
+// is not decoded: ok is false.
+func bundleUnescape(body string) (string, bool) {
+	if strings.ContainsRune(body, '\n') {
+		return "", false
+	}
+	var b strings.Builder
+	for len(body) > 0 {
+		c, multibyte, tail, err := strconv.UnquoteChar(body, '"')
+		if err != nil {
+			return "", false
+		}
+		if c < utf8.RuneSelf || !multibyte {
+			b.WriteByte(byte(c))
+		} else {
+			b.WriteRune(c)
+		}
+		body = tail
+	}
+	return b.String(), true
+}
+
 func (r *bundleRedactor) discoverText(text string) {
 	matches := bundleSecretValue.FindAllStringSubmatch(text, 4097)
 	if len(matches) == 4097 {
@@ -153,7 +179,7 @@ func (r *bundleRedactor) discoverText(text string) {
 		}
 		for _, s := range m[2:] {
 			r.remember(s)
-			if decoded, e := strconv.Unquote(`"` + s + `"`); e == nil {
+			if decoded, ok := bundleUnescape(s); ok {
 				r.remember(decoded)
 			}
 		}
