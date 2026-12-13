@@ -272,13 +272,14 @@ func TestCheckSingleFilerPasses(t *testing.T) {
 	t.Cleanup(func() { _ = c.Close() })
 	result := make(chan error, 1)
 	go func() { result <- c.CheckSingleFiler(context.Background()) }()
-	time.Sleep(300 * time.Millisecond)
+	for deadline := time.Now().Add(singleFilerWait); gate.closed.Load() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the census never reached the filer before it served")
+		}
+	}
 	close(gate.serving)
 	if err := <-result; err != nil {
 		t.Fatalf("a filer that serves only after the census began: %v", err)
-	}
-	if gate.closed.Load() == 0 {
-		t.Fatal("the census never reached the filer before it served")
 	}
 	// Every configured master must answer; a healthy leader cannot hide
 	// an unreachable or partitioned former leader.
