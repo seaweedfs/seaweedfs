@@ -205,11 +205,13 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 					NewEntry:      proto.Clone(entry).(*filer_pb.Entry),
 					NewParentPath: toDir,
 				},
-				TsNs: time.Now().UnixNano(),
+				TsNs:                      time.Now().UnixNano(),
+				FailIfTargetExistsChecked: checked,
 			}, &filer_pb.StreamRenameEntryResponse{
-				Directory:         childDir,
-				EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: name}},
-				TsNs:              time.Now().UnixNano(),
+				Directory:                 childDir,
+				EventNotification:         &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: name}},
+				TsNs:                      time.Now().UnixNano(),
+				FailIfTargetExistsChecked: checked,
 			})
 		}
 	}
