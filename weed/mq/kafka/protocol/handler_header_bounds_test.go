@@ -115,3 +115,17 @@ func TestParseFetchRequestBoundsCountsByData(t *testing.T) {
 		}
 	}
 }
+
+func TestParseOffsetFetchRequestIgnoresWireCountForCapacity(t *testing.T) {
+	h := &Handler{}
+	body := []byte{0, 1, 'g', 0xff, 0xff, 0xff, 0xff, 0, 1, 't', 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 7}
+	var req *OffsetFetchRequest
+	if grown := allocatedBytes(func() {
+		req, _ = h.parseOffsetFetchRequest(body)
+	}); grown > 1<<20 {
+		t.Fatalf("allocated %d bytes for a %d byte body", grown, len(body))
+	}
+	if req == nil || len(req.Topics) != 1 || req.Topics[0].Name != "t" || len(req.Topics[0].Partitions) != 1 || req.Topics[0].Partitions[0] != 7 {
+		t.Fatalf("unexpected request: %+v", req)
+	}
+}

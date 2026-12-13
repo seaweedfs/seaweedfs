@@ -366,7 +366,7 @@ func (h *Handler) parseOffsetCommitRequest(data []byte, apiVersion uint16) (*Off
 		offset += 4
 	}
 
-	topics := make([]OffsetCommitTopic, 0, topicsCount)
+	topics := make([]OffsetCommitTopic, 0)
 
 	for i := uint32(0); i < topicsCount && offset < len(data); i++ {
 		// Parse topic name
@@ -389,7 +389,7 @@ func (h *Handler) parseOffsetCommitRequest(data []byte, apiVersion uint16) (*Off
 		partitionsCount := binary.BigEndian.Uint32(data[offset : offset+4])
 		offset += 4
 
-		partitions := make([]OffsetCommitPartition, 0, partitionsCount)
+		partitions := make([]OffsetCommitPartition, 0)
 
 		for j := uint32(0); j < partitionsCount && offset < len(data); j++ {
 			// Parse partition index (4 bytes)
@@ -475,7 +475,7 @@ func (h *Handler) parseOffsetFetchRequest(data []byte) (*OffsetFetchRequest, err
 	topicsCount := binary.BigEndian.Uint32(data[offset : offset+4])
 	offset += 4
 
-	topics := make([]OffsetFetchTopic, 0, topicsCount)
+	topics := make([]OffsetFetchTopic, 0)
 
 	for i := uint32(0); i < topicsCount && offset < len(data); i++ {
 		// Parse topic name (STRING: INT16 length + bytes)
@@ -498,7 +498,7 @@ func (h *Handler) parseOffsetFetchRequest(data []byte) (*OffsetFetchRequest, err
 		partitionsCount := binary.BigEndian.Uint32(data[offset : offset+4])
 		offset += 4
 
-		partitions := make([]int32, 0, partitionsCount)
+		partitions := make([]int32, 0)
 
 		// If partitionsCount is 0, it means "fetch all partitions"
 		if partitionsCount == 0 {

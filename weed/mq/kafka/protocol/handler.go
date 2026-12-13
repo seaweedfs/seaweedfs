@@ -1928,7 +1928,7 @@ func (h *Handler) parseMetadataTopics(requestBody []byte) []string {
 	if topicsCount == 0xFFFFFFFF {
 		return []string{}
 	}
-	topics := make([]string, 0, topicsCount)
+	topics := make([]string, 0)
 	for i := uint32(0); i < topicsCount && offset+2 <= len(requestBody); i++ {
 		nameLen := int(binary.BigEndian.Uint16(requestBody[offset : offset+2]))
 		offset += 2
@@ -2478,7 +2478,7 @@ func (h *Handler) handleCreateTopicsV2Plus(correlationID uint32, apiVersion uint
 		partitions  uint32
 		replication uint16
 	}
-	topics := make([]topicSpec, 0, topicsCount)
+	topics := make([]topicSpec, 0)
 
 	for i := uint32(0); i < topicsCount; i++ {
 		// Topic name (compact string)
