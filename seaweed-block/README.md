@@ -238,6 +238,6 @@ Directions, not commitments; no dates.
 
 ## Community and license
 
-Questions and bug reports: [GitHub Issues](https://github.com/seaweedfs/seaweed-block/issues). To build and test:
+Questions and bug reports: [GitHub Issues](https://github.com/seaweedfs/seaweedfs/issues?q=label%3Aseaweed-block) (label `seaweed-block`). To build and test:
 `go build ./... && go vet ./... && go test -short ./...` (the unit checks; CI also runs the process-level suite).
 Seaweed Block builds on [SeaweedFS](https://github.com/seaweedfs/seaweedfs). License: Apache-2.0.
