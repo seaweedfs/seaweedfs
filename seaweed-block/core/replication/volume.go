@@ -335,8 +335,11 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 	v.syncOrderWait.Add(replicationDurationNanos(time.Since(orderStart)))
 	// A full peer queue is waited on here, before v.mu (see
 	// waitForPeerCapacity); the barrier still follows every write up to
-	// targetLSN, all of them dispatched before waitUntilShipped returned.
-	v.waitForPeerCapacity()
+	// targetLSN, all of them dispatched before waitUntilShipped returned. The
+	// caller's cancellation ends the wait without degrading the peer.
+	if err := v.waitForPeerCapacity(ctx); err != nil {
+		return err
+	}
 	lockStart := time.Now()
 	v.mu.Lock()
 	v.syncOps.Add(1)
@@ -366,7 +369,7 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 	}
 	full := v.tryEnqueueAllLocked(work, onErr)
 	v.mu.Unlock()
-	v.retryFullEnqueues(full, work, results, onErr)
+	v.retryFullEnqueues(ctx, full, work, results, onErr)
 	defer func() {
 		v.syncDuration.Add(replicationDurationNanos(time.Since(start)))
 	}()
@@ -978,8 +981,10 @@ func (v *ReplicationVolume) dispatchLocalWrite(w LocalWrite) writeAckSet {
 	start := time.Now()
 	// The one drainer waits here for a full peer queue, before v.mu, so a
 	// slow peer delays this write without holding the volume (Sync,
-	// membership, status) behind it.
-	v.waitForPeerCapacity()
+	// membership, status) behind it; closing the volume ends the wait.
+	if err := v.waitForPeerCapacity(v.lifecycle); err != nil {
+		return writeAckSet{directErr: fmt.Errorf("replication: OnLocalWrite: volume %s: %w", v.volumeID, err)}
+	}
 	lockStart := time.Now()
 	v.mu.Lock()
 	v.writeOps.Add(1)
@@ -1015,7 +1020,7 @@ func (v *ReplicationVolume) dispatchLocalWrite(w LocalWrite) writeAckSet {
 	}
 	full := v.tryEnqueueAllLocked(work, onErr)
 	v.mu.Unlock()
-	v.retryFullEnqueues(full, work, results, onErr)
+	v.retryFullEnqueues(v.lifecycle, full, work, results, onErr)
 
 	// No per-write log line here (#204): at RF=1 it filled the volume log under
 	// sustained writes. Per-write evidence is in the counters (Stats).
@@ -1030,10 +1035,11 @@ func (v *ReplicationVolume) dispatchLocalWrite(w LocalWrite) writeAckSet {
 
 // waitForPeerCapacity waits, holding no volume lock, until every current
 // peer queue has a slot or is terminal (a queue whose worker frees no slot
-// for its no-progress window saturates: waitForSlot). Writes are enqueued by
-// the one drainer (drainOrderedWrites) and a barrier only after every write
-// up to its target was dispatched, so waiting here keeps each peer's order.
-func (v *ReplicationVolume) waitForPeerCapacity() {
+// for its no-progress window saturates: waitForSlot), or ctx ends: then it
+// returns ctx's error and degrades no peer. Writes are enqueued by the one
+// drainer (drainOrderedWrites) and a barrier only after every write up to
+// its target was dispatched, so waiting here keeps each peer's order.
+func (v *ReplicationVolume) waitForPeerCapacity(ctx context.Context) error {
 	for {
 		v.mu.Lock()
 		var full []*peerWorkQueue
@@ -1044,10 +1050,13 @@ func (v *ReplicationVolume) waitForPeerCapacity() {
 		}
 		v.mu.Unlock()
 		if len(full) == 0 {
-			return
+			return nil
 		}
 		for _, q := range full {
-			_ = q.waitForSlot() // a saturated queue is terminal: its enqueue reports it
+			_ = q.waitForSlot(ctx) // a saturated queue is terminal: its enqueue reports it
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -1081,11 +1090,18 @@ func (v *ReplicationVolume) tryEnqueueAllLocked(work peerWork, onErr func(*peerW
 // full: it waits for each outside v.mu, then enqueues to the same queue
 // under v.mu (the one drainer is the only writer, so the peer's order
 // holds). A peer whose queue was replaced or removed meanwhile, or a closed
-// volume, gets ErrPeerQueueClosed as its result.
-func (v *ReplicationVolume) retryFullEnqueues(full []fullPeerEnqueue, work peerWork, results chan<- peerWorkResult, onErr func(*peerWorkQueue, error)) {
+// volume, gets ErrPeerQueueClosed as its result; when ctx ends, every peer
+// still waiting gets ctx's error and no peer is degraded.
+func (v *ReplicationVolume) retryFullEnqueues(ctx context.Context, full []fullPeerEnqueue, work peerWork, results chan<- peerWorkResult, onErr func(*peerWorkQueue, error)) {
 	for len(full) > 0 {
 		for _, f := range full {
-			_ = f.q.waitForSlot()
+			_ = f.q.waitForSlot(ctx)
+		}
+		if err := ctx.Err(); err != nil {
+			for _, f := range full {
+				results <- peerWorkResult{peerID: f.id, err: err}
+			}
+			return
 		}
 		v.mu.Lock()
 		var again []fullPeerEnqueue

@@ -80,6 +80,7 @@ type peerWorkQueue struct {
 	// a job off jobs: a broadcast to every enqueue waiting on a full queue
 	// (the drainer, Sync and ShipEntry can all wait on one queue).
 	slotFreed  chan struct{}
+	dequeues   uint64 // jobs the worker took off jobs, under mu
 	noProgress time.Duration
 	// testBeforeSlotWait (tests) runs in waitForSlot after the queue was
 	// found full, before the wait.
@@ -146,11 +147,17 @@ func newPeerWorkQueueWithOps(peerID string, depth int, ops peerWorkQueueOps) *pe
 }
 
 func (q *peerWorkQueue) enqueueWrite(write LocalWrite, result chan<- peerWorkResult) (int, error) {
-	return q.enqueue(peerWork{kind: peerWorkWrite, write: write, result: result})
+	return q.enqueueWriteContext(context.Background(), write, result)
+}
+
+// enqueueWriteContext is enqueueWrite, and a wait for a slot ends with ctx's
+// error when ctx ends (the peer is not degraded).
+func (q *peerWorkQueue) enqueueWriteContext(ctx context.Context, write LocalWrite, result chan<- peerWorkResult) (int, error) {
+	return q.enqueue(ctx, peerWork{kind: peerWorkWrite, write: write, result: result})
 }
 
 func (q *peerWorkQueue) enqueueBarrier(targetLSN uint64, result chan<- peerWorkResult) (int, error) {
-	return q.enqueue(peerWork{kind: peerWorkBarrier, targetLSN: targetLSN, result: result})
+	return q.enqueue(context.Background(), peerWork{kind: peerWorkBarrier, targetLSN: targetLSN, result: result})
 }
 
 // tryLearnStore queues a store-learning job when there is room, and reports
@@ -172,13 +179,13 @@ func (q *peerWorkQueue) tryLearnStore(result chan<- peerWorkResult) bool {
 
 // enqueue queues work, waiting (no lock held) for a slot while the queue is
 // full; see waitForSlot. A caller holding a volume lock uses tryEnqueue.
-func (q *peerWorkQueue) enqueue(work peerWork) (int, error) {
+func (q *peerWorkQueue) enqueue(ctx context.Context, work peerWork) (int, error) {
 	for {
 		depth, full, err := q.tryEnqueue(work)
 		if !full {
 			return depth, err
 		}
-		if err := q.waitForSlot(); err != nil {
+		if err := q.waitForSlot(ctx); err != nil {
 			return 0, err
 		}
 	}
@@ -209,20 +216,22 @@ func (q *peerWorkQueue) hasRoom() bool {
 	return q.closed || len(q.jobs) < cap(q.jobs)
 }
 
-// waitForSlot waits, holding no lock, until the queue has room (nil), the
-// queue closes (its terminal error), or the worker frees no slot for the
-// whole no-progress window: then the queue saturates (ErrPeerQueueSaturated,
-// the peer invalidated). The room check and the slotFreed snapshot are taken
-// together under mu, so any dequeue after a full check wakes this waiter
-// (and every other); a caller that finds the queue full again waits a fresh
-// window, so the window renews at each dequeue.
-func (q *peerWorkQueue) waitForSlot() error {
+// waitForSlot waits, holding no lock, until the queue has room (nil), ctx
+// ends (ctx's error; the peer is not degraded), the queue closes (its
+// terminal error), or the worker frees no slot for the whole no-progress
+// window: then the queue saturates (ErrPeerQueueSaturated, the peer
+// invalidated). The room check, the slotFreed snapshot and the dequeue
+// count are taken together under mu, so any dequeue after a full check wakes
+// this waiter (and every other), and saturate refuses if one happened; a
+// caller that finds the queue full again waits a fresh window, so the window
+// renews at each dequeue.
+func (q *peerWorkQueue) waitForSlot(ctx context.Context) error {
 	q.mu.Lock()
 	if q.closed || len(q.jobs) < cap(q.jobs) {
 		q.mu.Unlock()
 		return nil
 	}
-	freed := q.slotFreed
+	freed, seen := q.slotFreed, q.dequeues
 	q.mu.Unlock()
 	if q.testBeforeSlotWait != nil {
 		q.testBeforeSlotWait()
@@ -232,26 +241,29 @@ func (q *peerWorkQueue) waitForSlot() error {
 	select {
 	case <-freed:
 		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-q.stop:
 		return q.closedError()
 	case <-q.ctx.Done():
 		return q.closedError()
 	case <-t.C:
-		return q.saturate()
+		return q.saturate(seen)
 	}
 }
 
 // saturate makes a full queue terminal with ErrPeerQueueSaturated and
-// invalidates the peer; a queue that has room by then, or is already
-// terminal, is left as it is.
-func (q *peerWorkQueue) saturate() error {
+// invalidates the peer, if the worker took no job since the waiter saw
+// dequeue count seen; a queue that made progress or has room by then, or is
+// already terminal, is left as it is.
+func (q *peerWorkQueue) saturate(seen uint64) error {
 	q.mu.Lock()
 	if q.closed {
 		err := q.closedErrorLocked()
 		q.mu.Unlock()
 		return err
 	}
-	if len(q.jobs) < cap(q.jobs) {
+	if q.dequeues != seen || len(q.jobs) < cap(q.jobs) {
 		q.mu.Unlock()
 		return nil
 	}
@@ -325,6 +337,7 @@ func (q *peerWorkQueue) run() {
 			return
 		case work := <-q.jobs:
 			q.mu.Lock() // a slot freed: wake every enqueue waiting on it
+			q.dequeues++
 			close(q.slotFreed)
 			q.slotFreed = make(chan struct{})
 			q.mu.Unlock()
