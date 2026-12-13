@@ -239,8 +239,47 @@ func (f *timedBatchFiler) DeleteEntry(ctx context.Context, dir, name string, exp
 	return nil
 }
 
+// intentBeforeBeginFiler lands a snapshot delete in the window between a pool
+// batch's HEAD read and its begin: the read returns first, so the batch is
+// prepared at the old generation and its begin finds the new one.
+type intentBeforeBeginFiler struct {
+	*timedBatchFiler
+	armed atomic.Bool
+	fired bool
+	land  func() error
+	err   error
+}
+
+func (f *intentBeforeBeginFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
+	if !f.fired && strings.Contains(dir, "/pool/") && strings.HasPrefix(name, "4-") {
+		f.armed.Store(true)
+	}
+	if name != layout.HeadName || !f.armed.Load() {
+		return f.timedBatchFiler.LookupEntry(ctx, dir, name)
+	}
+	// Candidate 4's tag read arms this; the next HEAD read is the batch's.
+	f.armed.Store(false)
+	e, err := f.timedBatchFiler.LookupEntry(ctx, dir, name)
+	if err != nil {
+		return nil, err
+	}
+	f.fired = true
+	f.err = f.land()
+	return e, nil
+}
+
 func TestMaintenanceFiveSecondBatchLetsSnapshotDeleteFinish(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { fiveSecondBatchSnapshotDelete(t, false) })
+}
+
+// A delete that lands between a batch's HEAD read and its begin refuses that
+// batch, and with it the pass; the next pass finishes the cleaning.
+func TestMaintenanceDeleteBeforeBatchBeginRefusesOnlyThatPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { fiveSecondBatchSnapshotDelete(t, true) })
+}
+
+func fiveSecondBatchSnapshotDelete(t *testing.T, beforeBegin bool) {
+	{
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		cat, ref, st, _ := cleanFixture(t)
@@ -267,6 +306,15 @@ func TestMaintenanceFiveSecondBatchLetsSnapshotDeleteFinish(t *testing.T) {
 		}
 		observed := &timedBatchFiler{Filer: cat.f, id: ref.ID}
 		cat.f = observed
+		var hook *intentBeforeBeginFiler
+		if beforeBegin {
+			admitted := op
+			hook = &intentBeforeBeginFiler{timedBatchFiler: observed, land: func() error {
+				_, err := cat.RunSnapshotDeleteOperation(ctx, ref, admitted, nil)
+				return err
+			}}
+			cat.f = hook
+		}
 		deleteDone := make(chan error, 1)
 		deleteCtx, deleteCancel := context.WithTimeout(ctx, 30*time.Second)
 		defer deleteCancel()
@@ -303,6 +351,9 @@ func TestMaintenanceFiveSecondBatchLetsSnapshotDeleteFinish(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if hook != nil && (!hook.fired || hook.err != nil) {
+			t.Fatalf("delete before the batch's begin: fired=%v err=%v", hook.fired, hook.err)
+		}
 		if err := <-deleteDone; err != nil {
 			t.Fatalf("concurrent snapshot delete: %v; max session hold=%v", err, observed.maxHold)
 		}
@@ -316,7 +367,7 @@ func TestMaintenanceFiveSecondBatchLetsSnapshotDeleteFinish(t *testing.T) {
 		if !present(t, st, live) {
 			t.Fatal("live chunk removed")
 		}
-	})
+	}
 }
 
 // An adversarial publisher wins every optimistic pool-page preparation, across
