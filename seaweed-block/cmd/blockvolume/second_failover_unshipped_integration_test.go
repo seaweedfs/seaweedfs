@@ -238,6 +238,34 @@ func peersHealthyWithin(statusAddr string, epoch uint64, d time.Duration, rids .
 	return false, last
 }
 
+// durableEndAt is the durable end (DurableLSN) the host at statusAddr reports
+// for v1 once its frontier is known.
+func durableEndAt(t *testing.T, statusAddr string) uint64 {
+	t.Helper()
+	c := &http.Client{Timeout: 5 * time.Second}
+	var end uint64
+	poll(t, 60*time.Second, "no known durable end at "+statusAddr, func() bool {
+		resp, err := c.Get("http://" + statusAddr + "/status/durable?volume=v1")
+		if err != nil {
+			return false
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		var st struct {
+			Volumes []struct {
+				FrontierKnown bool
+				DurableLSN    uint64
+			}
+		}
+		if json.Unmarshal(body, &st) != nil || len(st.Volumes) != 1 || !st.Volumes[0].FrontierKnown {
+			return false
+		}
+		end = st.Volumes[0].DurableLSN
+		return true
+	})
+	return end
+}
+
 // logDecision logs the master's promotion decisions on epoch from the line
 // of primary (everything but keep_current).
 func (c *rf3Cluster) logDecision(primary *rf3Host, epoch uint64) {
@@ -309,9 +337,9 @@ func secondFailoverUnshipped(t *testing.T, unshipped int) {
 
 	// 3. r1's unshipped epoch-1 entries, ending at B's end (one) or one past
 	// it (two).
-	be0, _ := c.evidenceBehind(a, b, b)
-	head := c.writeUnshippedTo(p, 0xee, 1, be0.lsn+uint64(unshipped)-1)
-	t.Logf("r1's store now ends at LSN %d (unshipped epoch-1 entries; %s's end %d)", head, b.rid, be0.lsn)
+	bEnd := durableEndAt(t, b.status)
+	head := c.writeUnshippedTo(p, 0xee, 1, bEnd+uint64(unshipped)-1)
+	t.Logf("r1's store now ends at LSN %d (unshipped epoch-1 entries; %s's durable end %d)", head, b.rid, bEnd)
 
 	// 4. r1 returns as a replica of A. The scenario needs r1 holding an
 	// epoch-1 entry at or above B's end; otherwise this run proves nothing
