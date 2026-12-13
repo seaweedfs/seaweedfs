@@ -228,7 +228,7 @@ core/host/volume/host.go	Host.runRoleRetry	time.After	1	control-timer	FormatGate
 core/host/volume/host.go	Host.runHeartbeat	context.WithTimeout	1	per-call	FormatGate.Downgrade; FormatGate.Upgrade	one RPC or request
 core/host/volume/host.go	Host.runSubscribe	time.After	1	control-timer	FormatGate.Downgrade; FormatGate.Upgrade	subscribe retry backoff
 core/host/volume/host.go	Host.applyFactAt	context.WithTimeout	1	per-call	FormatGate.Downgrade; FormatGate.Upgrade; PromoSelect.Write	one epoch-start write and its ship
-core/host/volume/host.go	Host.applyFactAt	time.AfterFunc	1	control-timer	FormatGate.Downgrade; FormatGate.Upgrade; PromoSelect.Write	epoch-start admission retry delay
+core/host/volume/host.go	Host.armEpochStartRetry	time.AfterFunc	1	control-timer	FormatGate.Downgrade; FormatGate.Upgrade; PromoSelect.Write	epoch-start admission retry delay (stopped by Close)
 core/host/volume/manual_cut.go	chunkControl.startManualCut	context.WithDeadline	1	availability-contract	CutTime.Admit	optional absolute deadline chosen by the caller, independent of the cut inactivity window
 core/host/volume/peer_command_executor.go	PeerCommandExecutor.afterSessionClose	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
 core/host/volume/peer_command_executor.go	PeerCommandExecutor.PublishHealthy	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request

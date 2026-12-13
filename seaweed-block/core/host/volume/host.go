@@ -268,7 +268,13 @@ type Host struct {
 	// reaches the replica-set install. A refused epoch-start admission keeps
 	// its fact (epochStartRetryFact, taken at epochStartRetrySeq) and it is
 	// replayed only if nothing was applied since. Under epochStartRetryMu.
-	epochStartRetryMu   sync.Mutex
+	epochStartRetryMu sync.Mutex
+	// epochStartRetryTimer is the armed retry of a refused epoch-start
+	// admission (under epochStartRetryMu); Close stops it.
+	epochStartRetryTimer *time.Timer
+	// applyClosed (under applyMu) refuses every apply once Close ran, so a
+	// retry that fires late never writes to the store the host borrowed.
+	applyClosed         bool
 	applySeq            uint64
 	seenEpoch           uint64 // the newest lineage a fact bumped applySeq at
 	seenEndpointVersion uint64
@@ -595,6 +601,17 @@ func (h *Host) retainEpochStartRetry(fact *control.AssignmentFact, seq uint64) {
 		h.epochStartRetryFact, h.epochStartRetrySeq = cp, seq
 	}
 	h.epochStartRetryMu.Unlock()
+}
+
+// armEpochStartRetry (re)arms the retry of a refused epoch-start admission;
+// Close stops it.
+func (h *Host) armEpochStartRetry() {
+	h.epochStartRetryMu.Lock()
+	defer h.epochStartRetryMu.Unlock()
+	if h.epochStartRetryTimer != nil {
+		h.epochStartRetryTimer.Stop()
+	}
+	h.epochStartRetryTimer = time.AfterFunc(epochStartRetry, h.retryEpochStart)
 }
 
 // retryEpochStart replays the kept fact of a refused epoch-start admission,
@@ -944,8 +961,20 @@ func (h *Host) Start() context.Context {
 	return ctx
 }
 
-// Close stops loops, closes the gRPC connection. Idempotent.
+// Close stops loops, closes the gRPC connection. Idempotent. It first
+// refuses every later apply and waits for one in flight (applyMu), and
+// stops a pending epoch-start retry, so nothing writes to the borrowed
+// store once Close returns.
 func (h *Host) Close() error {
+	h.applyMu.Lock()
+	h.applyClosed = true
+	h.applyMu.Unlock()
+	h.epochStartRetryMu.Lock()
+	if h.epochStartRetryTimer != nil {
+		h.epochStartRetryTimer.Stop()
+	}
+	h.epochStartRetryFact = nil
+	h.epochStartRetryMu.Unlock()
 	h.FenceWorkspaceLease()
 	if h.cancel != nil {
 		h.cancel()
@@ -1261,6 +1290,10 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 		h.applyHolder.Store(0)
 		h.applyMu.Unlock()
 	}()
+	if h.applyClosed {
+		h.log.Printf("blockvolume: volume %s closed: epoch %d fact not applied", h.cfg.VolumeID, fact.Epoch)
+		return
+	}
 	// A kept fact's replay is checked first, before anything is written: a
 	// stale one (another fact applied since it was kept) changes no gate
 	// (the ack profile, the store-readiness gate, the self assignment).
@@ -1506,7 +1539,7 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 				hook()
 			}
 			h.retainEpochStartRetry(fact, applySeq)
-			time.AfterFunc(epochStartRetry, h.retryEpochStart)
+			h.armEpochStartRetry()
 			h.log.Printf("blockvolume: volume %s could not write its epoch %d start entry: %v — NOT applying to adapter (fail-closed; retrying)",
 				h.cfg.VolumeID, info.Epoch, err)
 			return

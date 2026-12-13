@@ -602,11 +602,18 @@ func TestAKeptFactRetryAfterCloseWritesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := r.primary.NextLSN()
+	peersBefore := len(r.rv.PeerStatuses())
 	r.h.retryEpochStart() // the retry timer firing after Close
 	if after := r.primary.NextLSN(); after != before {
 		t.Fatalf("next lsn %d -> %d: a retry after Close wrote to the borrowed store", before, after)
 	}
-	if _, ok := r.rv.PeerExpectedStore("r2"); ok {
-		t.Fatal("a retry after Close installed its peer")
+	if got := len(r.rv.PeerStatuses()); got != peersBefore {
+		t.Fatalf("a retry after Close changed the replica set (%d -> %d peers)", peersBefore, got)
+	}
+	r.h.epochStartRetryMu.Lock()
+	timer := r.h.epochStartRetryTimer
+	r.h.epochStartRetryMu.Unlock()
+	if timer != nil && timer.Stop() {
+		t.Fatal("Close left the epoch-start retry timer armed")
 	}
 }
