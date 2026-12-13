@@ -258,7 +258,7 @@ stateDiagram-v2
   Unknown --> Healthy: probe, then a barrier whose (last data epoch, end) the primary's epoch table finds in sync
   Healthy --> Degraded: barrier or ship failure
   Healthy --> NeedsRebuild: seed barrier finds diverged history (another epoch at the same LSNs, or a tail above the frontier), via Degraded
-  Degraded --> CatchingUp: gap within the primary's WAL
+  Degraded --> CatchingUp: next LSN R + 1 at or above the WAL's first LSN S
   CatchingUp --> CatchingUp: identical recovery facts retain the prepared session
   CatchingUp --> CatchingUp: active session refuses promotion readiness
   Healthy --> Healthy: delayed probe retains completed durable R
@@ -267,7 +267,7 @@ stateDiagram-v2
   CatchingUp --> Degraded: catch-up fails
   Degraded --> Healthy: recovers and reconciles in sync by (epoch, LSN), never by length, with no rebuild refusal since the heal began
   Degraded --> NeedsRebuild: a heal's reconciliation finds diverged history
-  Degraded --> NeedsRebuild: gap beyond WAL retention or retries exhausted
+  Degraded --> NeedsRebuild: R + 1 below S (beyond WAL retention) or retries exhausted
   CatchingUp --> NeedsRebuild: WAL recycled
   NeedsRebuild --> [*]: terminal for this peer
 ```
@@ -281,7 +281,7 @@ stateDiagram-v2
   [*] --> Valid
   Valid --> Valid: live entry of a new epoch, row noted before the apply; primary role adopted at the next LSN; load drops rows above the next LSN
   Valid --> Invalid: catch-up lane start, rebuild's first base byte, or dual-lane SessionStart (Invalidate, new token)
-  Invalid --> Invalid: another recovery starts (new token takes the mark, marked "took over invalid"); a completion with another token, or a catch-up's that took over an invalid table, is refused
+  Invalid --> Invalid: another recovery starts (new token takes the mark, marked "took over invalid"); a completion with another token, a catch-up's that took over an invalid table, or a catch-up's final barrier without the primary's rows is refused (no ack)
   Invalid --> Valid: the token's recovery synced its data, then its final barrier or rebuild-done (dual-lane too) installs the primary's rows cut at its end
   Invalid --> Valid: primary role adopted over it: exactly [(epoch, next LSN)]
 ```

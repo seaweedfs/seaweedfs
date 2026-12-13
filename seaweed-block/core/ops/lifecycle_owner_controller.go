@@ -43,6 +43,9 @@ type SwBlockReplicaRebuildObject struct {
 	Status SwBlockReplicaRebuildCRDStatus `json:"status,omitempty"`
 }
 
+// FromLSN, when set, is the first LSN to send (the replica's durable end + 1,
+// as the engine emits it): the catch-up starts after FromLSN - 1, and a
+// replica with an epoch table refuses it unless its durable end is that LSN.
 type SwBlockReplicaRebuildSpec struct {
 	VolumeName      string `json:"volumeName,omitempty"`
 	VolumeID        string `json:"volumeID,omitempty"`

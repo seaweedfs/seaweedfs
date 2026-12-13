@@ -193,8 +193,9 @@ func (r *fenceRig) catchUp(t *testing.T) adapter.SessionCloseResult {
 	r.exec.SetOnSessionClose(func(res adapter.SessionCloseResult) { closed <- res })
 	end, _ := r.replica.Sync()
 	_, _, head := r.primary.Boundaries()
-	// The catch-up states the LSN it starts after: the replica's durable end.
-	if err := r.exec.StartCatchUp("r2", r.exec.SessionIDs().Next(), 2, 1, end, head); err != nil {
+	// FromLSN is the first LSN to send, as the engine emits it: the replica's
+	// durable end + 1 (the lane start then states the end it starts after).
+	if err := r.exec.StartCatchUp("r2", r.exec.SessionIDs().Next(), 2, 1, end+1, head); err != nil {
 		t.Fatal(err)
 	}
 	select {

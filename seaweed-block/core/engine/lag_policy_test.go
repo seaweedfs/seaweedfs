@@ -30,7 +30,7 @@ func TestLagPolicy_StalledWithinWALStartsCatchUp(t *testing.T) {
 
 func TestLagPolicy_BelowRetainedTailStartsRebuild(t *testing.T) {
 	facts := []ReplicaProgressFact{
-		progressFact(4, 5, 30),
+		progressFact(3, 5, 30), // the next LSN (4) is no longer in the WAL
 	}
 
 	got := EvaluateLagPolicy(LagPolicy{StalledSamples: 3}, facts)

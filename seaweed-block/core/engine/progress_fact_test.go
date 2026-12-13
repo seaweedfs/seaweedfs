@@ -51,9 +51,9 @@ func TestReplicaProgressFact_ClassifiesRecoveryNeed(t *testing.T) {
 			want: DecisionCatchUp,
 		},
 		{
-			name: "gap below primary retained tail needs rebuild",
+			name: "next LSN below primary retained tail needs rebuild",
 			fact: ReplicaProgressFact{
-				ReplicaR:           4,
+				ReplicaR:           3,
 				ReplicaRKnown:      true,
 				PrimaryS:           5,
 				PrimaryH:           10,

@@ -86,7 +86,10 @@ func (e DurableAckObserved) ProgressFact() ReplicaProgressFact {
 
 // ClassifyProgress maps a unified progress fact to the engine's recovery
 // class. Numeric R/S/H semantics are source-independent; source authority
-// is handled by helpers such as CanAdvanceRecyclePin.
+// is handled by helpers such as CanAdvanceRecyclePin. R is the replica's
+// last durable LSN, S the first LSN the primary's WAL holds and H the
+// primary's last LSN: a catch-up sends R + 1 onward, so it needs R + 1 in
+// the WAL (R + 1 >= S); a rebuild is needed only when R + 1 < S.
 func ClassifyProgress(f ReplicaProgressFact) RecoveryDecision {
 	if !f.PrimaryBoundsKnown {
 		return DecisionUnknown
@@ -97,7 +100,7 @@ func ClassifyProgress(f ReplicaProgressFact) RecoveryDecision {
 	switch {
 	case f.ReplicaR >= f.PrimaryH:
 		return DecisionNone
-	case f.ReplicaR < f.PrimaryS:
+	case f.ReplicaR+1 < f.PrimaryS:
 		return DecisionRebuild
 	default:
 		return DecisionCatchUp
