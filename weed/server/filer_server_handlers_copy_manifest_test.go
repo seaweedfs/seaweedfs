@@ -63,6 +63,13 @@ func (m *chunkCopyMaster) LookupVolume(_ context.Context, req *master_pb.LookupV
 // written to it, and returns a filer server whose store holds nothing yet.
 func startChunkCopyFixture(t *testing.T, ctx context.Context, chunks map[string][]byte) (*FilerServer, *renameTestStore, *wdclient.MasterClient) {
 	t.Helper()
+	return startChunkCopyFixtureWithUploadHook(t, ctx, chunks, nil)
+}
+
+// onUpload, when set, runs as the volume server receives a chunk upload,
+// before the upload is answered.
+func startChunkCopyFixtureWithUploadHook(t *testing.T, ctx context.Context, chunks map[string][]byte, onUpload func()) (*FilerServer, *renameTestStore, *wdclient.MasterClient) {
+	t.Helper()
 	operation.InvalidateVolumeIdLocationCache("1")
 	t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache("1") })
 	var mu sync.Mutex
@@ -84,6 +91,9 @@ func startChunkCopyFixture(t *testing.T, ctx context.Context, chunks map[string]
 				return
 			}
 			chunks[r.URL.Path] = data
+			if onUpload != nil {
+				onUpload()
+			}
 			w.WriteHeader(http.StatusCreated)
 		}
 	}))
