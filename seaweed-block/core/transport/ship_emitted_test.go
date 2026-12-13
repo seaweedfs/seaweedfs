@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -391,5 +392,53 @@ func TestExecutor_FailedWriteRetiresTheConnection(t *testing.T) {
 	}
 	if c := shipper.Cursor(); c != lsn {
 		t.Fatalf("cursor=%d after the fresh send, want %d", c, lsn)
+	}
+}
+
+// A timer write that fails on a recovery session's connection ends the
+// session's drain with that failure: the session never installs another
+// connection, so a drain that waited for one would never return.
+func TestExecutor_FailedWriteEndsTheRecoveryDrain(t *testing.T) {
+	primary := memorywal.NewStore(8, 64)
+	e := NewBlockExecutor(primary, "127.0.0.1:0")
+	defer e.Stop()
+	const replicaID = "r1"
+	data := bytes.Repeat([]byte{0x5a}, 64)
+	for lba := uint32(0); lba < 2; lba++ {
+		if _, err := primary.Write(lba, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := primary.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	broken, brokenPeer := net.Pipe()
+	steadyConn, steadyPeer := net.Pipe()
+	for _, c := range []net.Conn{broken, brokenPeer, steadyConn, steadyPeer} {
+		t.Cleanup(func() { _ = c.Close() })
+	}
+	for _, c := range []net.Conn{brokenPeer, steadyPeer} {
+		go func() { _, _ = io.Copy(io.Discard, c) }()
+	}
+	shipper := e.WalShipperFor(replicaID)
+	shipper.Stop() // the test drives the tick
+	sink := NewRecoverySink(e, replicaID,
+		&halfWriteConn{Conn: broken}, RecoveryLineage{SessionID: 77, Epoch: 1, EndpointVersion: 1, TargetLSN: 2},
+		steadyConn, RecoveryLineage{SessionID: 1, Epoch: 1, EndpointVersion: 1, TargetLSN: 1},
+	)
+	if err := sink.StartSession(0); err != nil {
+		t.Fatal(err)
+	}
+	defer sink.EndSession()
+	shipper.drainOpportunity() // half a frame on the session connection, then the error
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := sink.DrainBacklog(ctx)
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("drain after a failed write on the session connection: err=%v, want that write's failure", err)
+	}
+	if c := shipper.Cursor(); c != 0 {
+		t.Fatalf("cursor=%d after the failed write, want 0", c)
 	}
 }
