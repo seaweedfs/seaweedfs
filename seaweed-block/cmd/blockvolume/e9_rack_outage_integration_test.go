@@ -998,50 +998,67 @@ func e9GuestLoad(t *testing.T, env *handoffEnv, d time.Duration, img byte) strin
 	c := dialNVMe(t, env.hosts["s1"].nvme, plannedHandoffNQN)
 	defer c.close()
 	c.ioBound = e9IOBound // each command's own deadline (ioCmd), not the 60 s default
-	var writes, flushes []time.Duration
-	var errs, timeouts int
-	var firstErr error
+	write := func(n int) error {
+		ch, i := (n/cutCrashPer)%cutCrashChunks, n%cutCrashPer
+		lba := uint64(ch*ladderChunkBlocks + i)
+		return c.tryWrite(lba, cutCrashBlock(img, lba))
+	}
+	r := e9RunLoad(time.Now().Add(d), time.Now, time.Sleep, write, c.tryFlush)
+	return fmt.Sprintf("guest load %s: writes %s; flushes %s; errors %d (timeouts %d) first error %v",
+		d, e9Latency(r.writes), e9Latency(r.flushes), r.errs, r.timeouts, r.firstErr)
+}
+
+// e9LoadResult is what a guest load observed: the latency samples of the
+// writes and flushes that succeeded, the errors (timeouts among them), and
+// the results observed after the load's deadline (late: not samples).
+type e9LoadResult struct {
+	writes, flushes      []time.Duration
+	errs, timeouts, late int
+	firstErr             error
+}
+
+// e9RunLoad runs write(n) for n = 0, 1, ... and flush after every 8 writes
+// under the load's deadline, judged by now; a timeout ends the load.
+func e9RunLoad(deadline time.Time, now func() time.Time, sleep func(time.Duration), write func(n int) error, flush func() error) e9LoadResult {
+	var res e9LoadResult
 	op := func(f func() error) (time.Duration, error) {
-		start := time.Now()
+		start := now()
 		err := f()
-		return time.Since(start), err
+		return now().Sub(start), err
 	}
 	// The load's end bounds when a command is dispatched, not its answer
 	// (each command has its own ioBound), so every dispatched command is
 	// counted: the poll is handed its dispatch time.
 	n := 0
-	weedtest.BoundedPoll(time.Now().Add(d), time.Now, time.Sleep, func(time.Time) (time.Time, func() (bool, time.Duration)) {
-		dispatched := time.Now()
-		ch, i := (n/cutCrashPer)%cutCrashChunks, n%cutCrashPer
-		lba := uint64(ch*ladderChunkBlocks + i)
-		took, err := op(func() error { return c.tryWrite(lba, cutCrashBlock(img, lba)) })
+	weedtest.BoundedPoll(deadline, now, sleep, func(time.Time) (time.Time, func() (bool, time.Duration)) {
+		dispatched := now()
+		took, err := op(func() error { return write(n) })
 		if err == nil {
-			writes = append(writes, took)
+			res.writes = append(res.writes, took)
 		}
 		if err == nil && n%8 == 7 {
-			took, err = op(c.tryFlush)
+			took, err = op(flush)
 			if err == nil {
-				flushes = append(flushes, took)
+				res.flushes = append(res.flushes, took)
 			}
 		}
 		n++
 		return dispatched, func() (bool, time.Duration) {
 			if err != nil {
-				errs++
-				if firstErr == nil {
-					firstErr = err
+				res.errs++
+				if res.firstErr == nil {
+					res.firstErr = err
 				}
 				var ne interface{ Timeout() bool }
 				if errors.As(err, &ne) && ne.Timeout() {
-					timeouts++
+					res.timeouts++
 					return true, 0 // the connection is unusable
 				}
 			}
 			return false, 5 * time.Millisecond
 		}
 	})
-	return fmt.Sprintf("guest load %s: writes %s; flushes %s; errors %d (timeouts %d) first error %v",
-		d, e9Latency(writes), e9Latency(flushes), errs, timeouts, firstErr)
+	return res
 }
 
 func e9Latency(ds []time.Duration) string {

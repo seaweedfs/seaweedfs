@@ -7,6 +7,7 @@ package main_test
 // process is started: a local server or listener stands in for the holder.
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -126,29 +127,54 @@ func TestE9FirstAnswerAfterTheDeadlineIsNoAnswer(t *testing.T) {
 	}
 }
 
-// deadlineConn records the deadline last set on it.
+// deadlineConn records the deadline last set on it, moved by skew (a
+// defective command's deadline, for the check's control).
 type deadlineConn struct {
 	net.Conn
 	deadline time.Time
+	skew     time.Duration
 }
 
-func (c *deadlineConn) SetDeadline(t time.Time) error { c.deadline = t; return nil }
+func (c *deadlineConn) SetDeadline(t time.Time) error { c.deadline = t.Add(c.skew); return nil }
+
+// nvmeIODeadlineFault runs one I/O command on c, whose connection is rec,
+// and says why the deadline it set is not want from the command ("" when
+// it is).
+func nvmeIODeadlineFault(c *nvmeInitiator, rec *deadlineConn, want time.Duration) string {
+	t0 := time.Now()
+	c.ioCmd(0x1, 0, 1)
+	left := rec.deadline.Sub(t0)
+	if want < nvmeIODeadline && left > want+100*time.Millisecond || want >= nvmeIODeadline && left < want-time.Second {
+		return fmt.Sprintf("an I/O command got a deadline %s on; want %s", left, want)
+	}
+	return ""
+}
 
 // An initiator with a command bound sets it on each I/O command, not the
 // longer default; one without keeps the default.
 func TestNVMeIOCommandBound(t *testing.T) {
 	bounded := &deadlineConn{}
-	c := &nvmeInitiator{io: bounded, ioBound: 2 * time.Second}
-	t0 := time.Now()
-	c.ioCmd(0x1, 0, 1)
-	if left := bounded.deadline.Sub(t0); left > 2*time.Second+100*time.Millisecond {
-		t.Fatalf("an I/O command of a 2s-bounded initiator got %s; want at most 2s", left)
+	if f := nvmeIODeadlineFault(&nvmeInitiator{io: bounded, ioBound: 2 * time.Second}, bounded, 2*time.Second); f != "" {
+		t.Errorf("a 2s-bounded initiator: %s", f)
 	}
 	plain := &deadlineConn{}
-	d := &nvmeInitiator{io: plain}
-	d.ioCmd(0x1, 0, 1)
-	if left := plain.deadline.Sub(t0); left < nvmeIODeadline-time.Second {
-		t.Fatalf("an I/O command without a bound got %s; want the default %s", left, nvmeIODeadline)
+	if f := nvmeIODeadlineFault(&nvmeInitiator{io: plain}, plain, nvmeIODeadline); f != "" {
+		t.Errorf("an initiator without a bound: %s", f)
+	}
+}
+
+// The bound check's control: a deadline already past, or later than the
+// bound, fails it, for a bounded initiator and for the default.
+func TestNVMeIOCommandBoundRejectsADeadlineOffTheBound(t *testing.T) {
+	for _, skew := range []time.Duration{-time.Hour, time.Hour} {
+		bounded := &deadlineConn{skew: skew}
+		if f := nvmeIODeadlineFault(&nvmeInitiator{io: bounded, ioBound: 2 * time.Second}, bounded, 2*time.Second); f == "" {
+			t.Errorf("a 2s-bounded initiator's deadline moved %s passed the check", skew)
+		}
+		plain := &deadlineConn{skew: skew}
+		if f := nvmeIODeadlineFault(&nvmeInitiator{io: plain}, plain, nvmeIODeadline); f == "" {
+			t.Errorf("the default deadline moved %s passed the check", skew)
+		}
 	}
 }
 
@@ -188,6 +214,34 @@ func e9HandleServer(t *testing.T, read func(n int64, w http.ResponseWriter, runn
 // more than one read.
 func TestE9HandleReadsEndByTheDeadline(t *testing.T) {
 	addr, reads := e9HandleServer(t, func(_ int64, _ http.ResponseWriter, running func()) { running() })
+	e9ReadsEndByTheDeadline(t, addr, reads)
+}
+
+// A handle read still in flight at the deadline is no answer too: the
+// fixture holds the second read past the 2.5s deadline.
+func TestE9HandleReadInFlightAtTheDeadlineIsNoAnswer(t *testing.T) {
+	addr, reads := e9HandleServer(t, func(n int64, _ http.ResponseWriter, running func()) {
+		if n == 2 {
+			<-time.After(2 * time.Second)
+		}
+		running()
+	})
+	e9ReadsEndByTheDeadline(t, addr, reads)
+}
+
+// e9NoAnswerByTheDeadlineFault says why a call that ran to its 2.5s
+// deadline, taking took, did not end in no_answer by it ("" when it did).
+func e9NoAnswerByTheDeadlineFault(code, msg string, took time.Duration) string {
+	if code != "no_answer" || !strings.Contains(msg, "at the deadline") || took > 3*time.Second {
+		return fmt.Sprintf("%s %q after %s; want no_answer at the 2.5s deadline", code, msg, took)
+	}
+	return ""
+}
+
+// e9ReadsEndByTheDeadline runs a snapshot and a cut against addr, whose
+// operations never finish, under a 2.5s deadline each.
+func e9ReadsEndByTheDeadline(t *testing.T, addr string, reads *atomic.Int64) {
+	t.Helper()
 	for _, c := range []struct {
 		name string
 		call func(deadline time.Time) (code, message string)
@@ -201,12 +255,44 @@ func TestE9HandleReadsEndByTheDeadline(t *testing.T) {
 		reads.Store(0)
 		t0 := time.Now()
 		code, msg := c.call(t0.Add(2500 * time.Millisecond))
-		took := time.Since(t0)
-		if code != "no_answer" || !strings.Contains(msg, "at the deadline") || took > 3*time.Second {
-			t.Errorf("%s: %s %q after %s; want no_answer at the 2.5s deadline", c.name, code, msg, took)
+		if f := e9NoAnswerByTheDeadlineFault(code, msg, time.Since(t0)); f != "" {
+			t.Errorf("%s: %s", c.name, f)
 		}
 		if n := reads.Load(); n < 2 {
 			t.Errorf("%s: %d handle reads, want the read repeated", c.name, n)
+		}
+	}
+}
+
+// The fixture answers a handle read only for the operation it admitted
+// (cut c1, snapshot /h): a read of another cut, of another route or by
+// another method is 404 and not counted.
+func TestE9HandleServerAnswersOnlyTheAdmittedOperation(t *testing.T) {
+	addr, reads := e9HandleServer(t, func(_ int64, _ http.ResponseWriter, running func()) { running() })
+	for _, c := range []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodGet, "/chunk/cut?volumeID=v1&cutID=c2", http.StatusNotFound},
+		{http.MethodGet, "/chunk/cut?volumeID=v1", http.StatusNotFound},
+		{http.MethodGet, "/chunk/other?volumeID=v1&cutID=c1", http.StatusNotFound},
+		{http.MethodPut, "/h", http.StatusNotFound},
+		{http.MethodGet, "/chunk/cut?volumeID=v1&cutID=c1", http.StatusAccepted},
+		{http.MethodGet, "/h", http.StatusOK},
+	} {
+		before := reads.Load()
+		req, err := http.NewRequest(c.method, "http://"+addr+c.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		counted := reads.Load() - before
+		if resp.StatusCode != c.want || (c.want == http.StatusNotFound) != (counted == 0) {
+			t.Errorf("%s %s: HTTP %d, %d reads counted; want HTTP %d, counted only when answered", c.method, c.path, resp.StatusCode, counted, c.want)
 		}
 	}
 }
@@ -263,3 +349,80 @@ func TestE9LateHandleAnswerIsNoAnswer(t *testing.T) {
 		t.Errorf("cut: %+v, want no_answer naming the late handle answer", a)
 	}
 }
+
+// e9LoadClock is a load's clock: now reads cur and moves it by step;
+// sleep moves it by the pause.
+type e9LoadClock struct {
+	cur  time.Time
+	step time.Duration
+}
+
+func (c *e9LoadClock) now() time.Time {
+	t := c.cur
+	c.cur = c.cur.Add(c.step)
+	return t
+}
+
+func (c *e9LoadClock) sleep(d time.Duration) { c.cur = c.cur.Add(d) }
+
+// A write whose success is observed after the load's deadline is late:
+// not a latency sample, and it ends the load.
+func TestE9LoadExcludesALateWrite(t *testing.T) {
+	clk := &e9LoadClock{cur: time.Unix(1000, 0)}
+	deadline := clk.cur.Add(time.Second)
+	sent := 0
+	r := e9RunLoad(deadline, clk.now, clk.sleep, func(int) error { sent++; clk.cur = deadline.Add(time.Second); return nil }, func() error { return nil })
+	if len(r.writes) != 0 || r.late != 1 || sent != 1 {
+		t.Errorf("writes %v, late %d, %d sent; want no sample, one late, the load ended", r.writes, r.late, sent)
+	}
+}
+
+// A flush whose success is observed after the load's deadline is not a
+// latency sample.
+func TestE9LoadExcludesALateFlush(t *testing.T) {
+	clk := &e9LoadClock{cur: time.Unix(1000, 0)}
+	deadline := clk.cur.Add(time.Second)
+	sent := 0
+	r := e9RunLoad(deadline, clk.now, clk.sleep, func(int) error { sent++; clk.cur = clk.cur.Add(time.Millisecond); return nil },
+		func() error { clk.cur = deadline.Add(time.Second); return nil })
+	if len(r.flushes) != 0 || r.late != 1 || len(r.writes) != 8 || sent != 8 {
+		t.Errorf("flushes %v, %d write samples of %d sent, late %d; want no flush sample, the 8 writes, one late", r.flushes, len(r.writes), sent, r.late)
+	}
+}
+
+// No flush is dispatched at or after the load's deadline; the write
+// before it, answered by the deadline, still counts.
+func TestE9LoadDispatchesNoFlushAtTheDeadline(t *testing.T) {
+	clk := &e9LoadClock{cur: time.Unix(1000, 0)}
+	deadline := clk.cur.Add(time.Second)
+	sent, flushed := 0, 0
+	r := e9RunLoad(deadline, clk.now, clk.sleep, func(n int) error {
+		sent++
+		clk.cur = clk.cur.Add(time.Millisecond)
+		if n == 7 {
+			clk.cur = deadline
+		}
+		return nil
+	}, func() error { flushed++; return nil })
+	if flushed != 0 || len(r.writes) != 8 || sent != 8 {
+		t.Errorf("%d flushes, %d write samples of %d sent; want no flush and the 8 writes", flushed, len(r.writes), sent)
+	}
+}
+
+// A write whose dispatch time is past the load's deadline is not sent, so
+// every write sent has its outcome recorded, a timeout among them.
+func TestE9LoadSendsNoWriteAfterTheDeadline(t *testing.T) {
+	clk := &e9LoadClock{cur: time.Unix(1000, 0), step: time.Second} // each reading of the clock a second on
+	deadline := clk.cur.Add(time.Nanosecond)
+	sent := 0
+	r := e9RunLoad(deadline, clk.now, clk.sleep, func(int) error { sent++; return e9TimeoutErr{} }, func() error { return nil })
+	if sent != r.errs || sent != 0 {
+		t.Errorf("%d writes sent after the deadline, %d errors recorded; want none sent, each one sent recorded", sent, r.errs)
+	}
+}
+
+// e9TimeoutErr is a command's socket timeout.
+type e9TimeoutErr struct{}
+
+func (e9TimeoutErr) Error() string { return "i/o timeout" }
+func (e9TimeoutErr) Timeout() bool { return true }
