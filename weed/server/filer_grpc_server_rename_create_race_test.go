@@ -11,7 +11,9 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -356,5 +358,51 @@ func testScopedCreateThatWaited(t *testing.T, grant string, skipParents, refused
 		}
 	} else if create.err != nil || !raceTestHas(store, "/data/proj/ws/x") {
 		t.Fatalf("create err=%v, want /data/proj/ws/x stored", create.err)
+	}
+}
+
+// A scoped rename is checked for the destination's parents under its locks:
+// one that waited for a rename of an ancestor does not make the directory
+// that rename took away again outside the token's grant.
+func TestScopedRenameThatWaitedCannotMakeAncestorsOutsideGrant(t *testing.T) {
+	store := newRenameTestStore()
+	server, scope := newScopeRetentionServer(t, store)
+	for _, dir := range []string{"/safe", "/data", "/data/proj", "/data/proj/ws"} {
+		insertScopeTestEntry(t, server, dir, os.ModeDir|0755, 0)
+	}
+	insertScopeTestEntry(t, server, "/safe/f", 0644, 0)
+
+	var moveIn racingCall
+	var listings atomic.Int32
+	store.afterList = func(dir util.FullPath) {
+		if dir == "/data/proj" && raceTestHas(store, "/data/moved") && listings.Add(1) == 2 {
+			moveIn.start(func() error {
+				ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
+					"authorization", "Bearer "+scopedToken("ancestors", time.Hour, []string{"/safe", "/data/proj/ws"}, nil)))
+				_, err := scope.unary(ctx, &filer_pb.AtomicRenameEntryRequest{
+					OldDirectory: "/safe", OldName: "f", NewDirectory: "/data/proj/ws", NewName: "f",
+				}, &grpc.UnaryServerInfo{FullMethod: scopeFilerMethodPrefix + "AtomicRenameEntry"}, func(handlerCtx context.Context, req any) (any, error) {
+					return server.AtomicRenameEntry(handlerCtx, req.(*filer_pb.AtomicRenameEntryRequest))
+				})
+				return err
+			})
+		}
+	}
+	if err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+		OldDirectory: "/data", OldName: "proj", NewDirectory: "/data", NewName: "moved",
+	}, &renameTestStream{}); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	moveIn.wait(t)
+	if moveIn.landed {
+		t.Errorf("the rename into /data/proj/ws ran while /data/proj was being renamed")
+	}
+
+	requireNoOrphans(t, store)
+	if status.Code(moveIn.err) != codes.PermissionDenied {
+		t.Fatalf("rename err=%v, want PermissionDenied", moveIn.err)
+	}
+	if raceTestHas(store, "/data/proj") || !raceTestHas(store, "/safe/f") {
+		t.Fatalf("the refused rename changed the store")
 	}
 }

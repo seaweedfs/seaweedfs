@@ -68,6 +68,9 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	}
 
 	defer fs.acquireRenamePathLocks("AtomicRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))()
+	if err := checkScopeAncestors(ctx, "AtomicRenameEntry", string(newParent.Child(req.NewName))); err != nil {
+		return nil, err
+	}
 	fs.filer.FetchMissingRemoteParents(ctx, newParent.Child(req.NewName))
 
 	// a SQL store keeps the transaction in the context and refuses calls
@@ -155,6 +158,9 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	}
 
 	defer fs.acquireRenamePathLocks("StreamRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))()
+	if err := checkScopeAncestors(ctx, "StreamRenameEntry", string(newParent.Child(req.NewName))); err != nil {
+		return err
+	}
 	fs.filer.FetchMissingRemoteParents(ctx, newParent.Child(req.NewName))
 	if req.FailIfTargetExists {
 		// Set here, after the forward above: a rename the owner makes is
