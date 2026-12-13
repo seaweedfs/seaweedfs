@@ -533,12 +533,12 @@ func (s *WalShipper) driveCaseADebtFillLocked(upTo uint64) error {
 	}
 
 	// Scan from the first unsent LSN (cursor+1): stores scan from their
-	// argument inclusive and refuse it below their recycle floor.
-	// Callback runs UNDER our already-held shipMu — does NOT
-	// re-acquire (deadlock).
+	// argument inclusive and refuse it below their recycle floor, and
+	// ScanFrom refuses a gap after it. Callback runs UNDER our
+	// already-held shipMu — does NOT re-acquire (deadlock).
 	var hardErr error
 	var last uint64
-	scanErr := s.substrate.ScanLBAs(s.cursor+1, func(e storage.RecoveryEntry) error {
+	scanErr := storage.ScanFrom(s.substrate, s.cursor+1, func(e storage.RecoveryEntry) error {
 		if s.mode == ModeIdle {
 			return errStopScan
 		}
@@ -879,13 +879,13 @@ func (s *WalShipper) DrainBacklog(ctx context.Context) error {
 		}
 
 		// Pull-and-ship one scan cycle from the first unsent LSN
-		// (cursor+1), as sealResumeLocked does; emit each under shipMu
-		// (so concurrent NotifyAppend serializes naturally and
-		// INV-NO-DOUBLE-LIVE holds).
+		// (cursor+1), as sealResumeLocked does, refusing a gap after it;
+		// emit each under shipMu (so concurrent NotifyAppend serializes
+		// naturally and INV-NO-DOUBLE-LIVE holds).
 		var emitted bool
 		var hardErr error
 		var iterEmitCount, last uint64
-		scanErr := s.substrate.ScanLBAs(cursor+1, func(e storage.RecoveryEntry) error {
+		scanErr := storage.ScanFrom(s.substrate, cursor+1, func(e storage.RecoveryEntry) error {
 			s.shipMu.Lock()
 			defer s.shipMu.Unlock()
 			if s.mode != ModeBacklog || s.sentLocked(e.LSN, last) {
