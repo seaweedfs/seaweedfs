@@ -602,7 +602,7 @@ func (c *commandVolumeTierMove) ensureReplicationFulfilled(commandEnv *CommandEn
 	copiesMade := 0
 	for copiesMade < additionalCopiesNeeded {
 		dst, copyErr := c.placeReplica(topo, placement.PlacementPreference{
-			Source:   sourceAddress.String(),
+			Source:   movedDst.dataNode.Id,
 			DiskType: toDiskType,
 			Exclude:  taken,
 			Accept: func(dn *master_pb.DataNodeInfo, dc, rack string) bool {
