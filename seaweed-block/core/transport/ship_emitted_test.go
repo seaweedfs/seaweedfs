@@ -184,3 +184,59 @@ func TestRecoverySink_NotifyAppendRecordsWhetherItWrote(t *testing.T) {
 	}
 	sink.EndSession()
 }
+
+// A shipper's timer tick that runs before the first live write installs
+// the connection must not move the cursor over the entry it could not
+// send: the live write that follows would be skipped as already sent,
+// and the replica's barrier would stop below it.
+func TestExecutor_TickWithoutConnectionDoesNotPassTheEntry(t *testing.T) {
+	primary := storage.NewBlockStore(8, 4096)
+	exec := NewBlockExecutor(primary, "127.0.0.1:1")
+	lineage := shipTestLineage()
+	session, err := exec.registerSession(lineage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	session.conn = client
+	var frames atomic.Int32
+	go func() {
+		for {
+			msgType, _, err := ReadMsg(server)
+			if err != nil {
+				return
+			}
+			if msgType == MsgShipEntry {
+				frames.Add(1)
+			}
+		}
+	}()
+
+	data := make([]byte, 4096)
+	lsn, err := primary.Write(1, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The tick finds the appended entry before any emit context exists.
+	shipper := exec.WalShipperFor("r1")
+	shipper.drainOpportunity()
+	if c := shipper.Cursor(); c >= lsn {
+		t.Fatalf("tick without a connection moved the cursor to %d over unsent lsn %d", c, lsn)
+	}
+
+	disposition, err := exec.FeedLiveWrite("r1", lineage, true, 1, lsn, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for frames.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if disposition != LiveWriteEmitted || frames.Load() != 1 {
+		t.Fatalf("live write after the tick: disposition=%v frames=%d, want emitted and one frame", disposition, frames.Load())
+	}
+}
