@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,19 +28,30 @@ type racingCall struct {
 	landed bool
 }
 
-// start sends the call and gives it time to land: it does at once when
-// nothing holds it off, and waits for the stopped operation otherwise.
-func (c *racingCall) start(call func() error) {
+// start sends the call and returns once it has landed, or once it waits for
+// a path lock, which the stopped operation holds.
+func (c *racingCall) start(t *testing.T, call func() error) {
 	c.done = make(chan struct{})
 	go func() {
 		defer close(c.done)
 		c.err = call()
 	}()
-	select {
-	case <-c.done:
-		c.landed = true
-	case <-time.After(200 * time.Millisecond):
+	buf := make([]byte, 4<<20)
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		select {
+		case <-c.done:
+			c.landed = true
+			return
+		default:
+		}
+		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			header, _, _ := strings.Cut(g, "\n")
+			if strings.Contains(header, "[sync.Cond.Wait") && strings.Contains(g, "filer.LockEntryPaths(") {
+				return
+			}
+		}
 	}
+	t.Error("the racing call neither returned nor waited for a path lock")
 }
 
 // finish waits for the call and fails the test unless it succeeded.
@@ -149,7 +162,7 @@ func TestCreateBelowADirectoryBeingRenamedWaitsForTheRename(t *testing.T) {
 				var listings atomic.Int32
 				store.afterList = func(dir util.FullPath) {
 					if string(dir) == tt.listed && raceTestHas(store, tt.movedAs) && listings.Add(1) == tt.nth {
-						create.start(createOf(server, tt.create, parents.skip))
+						create.start(t, createOf(server, tt.create, parents.skip))
 					}
 				}
 
@@ -191,7 +204,7 @@ func TestCreateInADirectoryBeingDeletedWaitsForTheDelete(t *testing.T) {
 			var once sync.Once
 			store.afterDrop = func(dir util.FullPath) {
 				if dir == "/D" {
-					once.Do(func() { create.start(createOf(server, "/D/b", parents.skip)) })
+					once.Do(func() { create.start(t, createOf(server, "/D/b", parents.skip)) })
 				}
 			}
 
@@ -240,7 +253,7 @@ func TestRenameIntoADirectoryBeingRenamedWaitsForTheRename(t *testing.T) {
 			var listings atomic.Int32
 			store.afterList = func(dir util.FullPath) {
 				if dir == "/D" && raceTestHas(store, "/D.moved") && listings.Add(1) == tt.nth {
-					moveIn.start(func() error {
+					moveIn.start(t, func() error {
 						return server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
 							OldDirectory: "/E", OldName: "f", NewDirectory: "/D", NewName: "f",
 						}, &renameTestStream{})
@@ -286,7 +299,7 @@ func TestCreateSkippingParentCheckReadsItsDirectoryOnlyAfterWaiting(t *testing.T
 
 	held := server.entryLockTable.AcquireLock("test", "/D", util.ExclusiveLock)
 	var create racingCall
-	create.start(createOf(server, "/D/b", true))
+	create.start(t, createOf(server, "/D/b", true))
 	server.entryLockTable.ReleaseLock("/D", held)
 	create.finish(t)
 	if create.landed {
@@ -332,7 +345,7 @@ func testScopedCreateThatWaited(t *testing.T, grant string, skipParents, refused
 	var listings atomic.Int32
 	store.afterList = func(dir util.FullPath) {
 		if dir == "/data/proj" && raceTestHas(store, "/data/moved") && listings.Add(1) == 2 {
-			create.start(func() error {
+			create.start(t, func() error {
 				return scopedCreate(t, server, scope, grant, raceTestCreateRequest("/data/proj/ws/x", skipParents))
 			})
 		}
@@ -376,7 +389,7 @@ func TestScopedRenameThatWaitedCannotMakeAncestorsOutsideGrant(t *testing.T) {
 	var listings atomic.Int32
 	store.afterList = func(dir util.FullPath) {
 		if dir == "/data/proj" && raceTestHas(store, "/data/moved") && listings.Add(1) == 2 {
-			moveIn.start(func() error {
+			moveIn.start(t, func() error {
 				ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
 					"authorization", "Bearer "+scopedToken("ancestors", time.Hour, []string{"/safe", "/data/proj/ws"}, nil)))
 				_, err := scope.unary(ctx, &filer_pb.AtomicRenameEntryRequest{
