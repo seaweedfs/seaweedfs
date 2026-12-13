@@ -443,21 +443,28 @@ func (s *WalShipper) drive(in driveInput) error {
 	return s.driveLocked(in)
 }
 
-// errEmitNoContext is an EmitFunc's drop for want of a connection: success,
-// as before, but nothing was written.
+// errEmitNoContext is an EmitFunc's drop for want of a connection: not an
+// error, and not a send. The cursor stays below the entry, so the next
+// drive with a connection sends it.
 var errEmitNoContext = errors.New("walshipper: no emit connection")
 
-// emitTracked runs the EmitFunc and notes a write of the current
-// NotifyAppendWrote call's LSN. Caller holds shipMu.
-func (s *WalShipper) emitTracked(kind EmitKind, lba uint32, lsn uint64, data []byte) error {
-	err := s.emit(kind, lba, lsn, data)
+// emitTracked runs the EmitFunc. sent is false, with a nil error, when the
+// EmitFunc had no connection: the caller must then stop without moving the
+// cursor (a cursor moves only over an entry written or acknowledged). It
+// notes a write of the current NotifyAppendWrote call's LSN. Caller holds
+// shipMu.
+func (s *WalShipper) emitTracked(kind EmitKind, lba uint32, lsn uint64, data []byte) (sent bool, err error) {
+	err = s.emit(kind, lba, lsn, data)
 	if errors.Is(err, errEmitNoContext) {
-		return nil
+		return false, nil
 	}
-	if err == nil && s.callLSN != 0 && lsn == s.callLSN {
+	if err != nil {
+		return false, err
+	}
+	if s.callLSN != 0 && lsn == s.callLSN {
 		s.callWrote = true
 	}
-	return err
+	return true, nil
 }
 
 // driveLocked is drive's body. Caller holds shipMu.
@@ -487,7 +494,8 @@ func (s *WalShipper) driveLocked(in driveInput) error {
 	// input.lsn == cursor+1 AND head == input.lsn, so there is no
 	// gap — input IS the entire next-step debt.
 	if in.has && in.lsn == s.cursor+1 && head <= in.lsn {
-		if err := s.emitTracked(EmitKindLive, in.lba, in.lsn, in.data); err != nil {
+		sent, err := s.emitTracked(EmitKindLive, in.lba, in.lsn, in.data)
+		if err != nil || !sent {
 			return err
 		}
 		s.cursor = in.lsn
@@ -530,7 +538,8 @@ func (s *WalShipper) driveLocked(in driveInput) error {
 				s.replicaID, in.lsn, s.cursor)
 		}
 	}
-	if err := s.emitTracked(EmitKindLive, in.lba, in.lsn, in.data); err != nil {
+	sent, err := s.emitTracked(EmitKindLive, in.lba, in.lsn, in.data)
+	if err != nil || !sent {
 		return err
 	}
 	s.cursor = in.lsn
@@ -576,7 +585,11 @@ func (s *WalShipper) driveCaseADebtFillLocked(upTo uint64) error {
 		if e.LSN > upTo {
 			return errStopScan
 		}
-		if err := s.emitTracked(EmitKindBacklog, e.LBA, e.LSN, e.Data); err != nil {
+		sent, err := s.emitTracked(EmitKindBacklog, e.LBA, e.LSN, e.Data)
+		if err == nil && !sent {
+			return errStopScan // no connection: hold the cursor below e
+		}
+		if err != nil {
 			hardErr = fmt.Errorf("walshipper: drive CASE A emit lsn=%d: %w", e.LSN, err)
 			return err
 		}
@@ -764,7 +777,11 @@ func (s *WalShipper) sealResumeLocked(upTo uint64) error {
 			return errStopScan // did not resume at the first unsent LSN
 		}
 		resumed = true
-		if err := s.emitTracked(EmitKindBacklog, e.LBA, e.LSN, e.Data); err != nil {
+		sent, err := s.emitTracked(EmitKindBacklog, e.LBA, e.LSN, e.Data)
+		if err == nil && !sent {
+			return errStopScan // no connection: hold the cursor below e
+		}
+		if err != nil {
 			hardErr = fmt.Errorf("walshipper: seal resume emit lsn=%d: %w", e.LSN, err)
 			return err
 		}
@@ -932,7 +949,11 @@ func (s *WalShipper) DrainBacklog(ctx context.Context) error {
 			if s.mode != ModeBacklog || s.sentLocked(e.LSN, last) {
 				return nil // mode flipped or already-emitted; skip
 			}
-			if err := s.emitTracked(EmitKindBacklog, e.LBA, e.LSN, e.Data); err != nil {
+			sent, err := s.emitTracked(EmitKindBacklog, e.LBA, e.LSN, e.Data)
+			if err == nil && !sent {
+				return errStopScan // no connection: hold the cursor below e
+			}
+			if err != nil {
 				log.Printf("g7-debug: WalShipper.DrainBacklog emit err replica=%s lsn=%d err=%v", s.replicaID, e.LSN, err)
 				hardErr = fmt.Errorf("walshipper: backlog emit lsn=%d: %w", e.LSN, err)
 				return err
@@ -950,6 +971,9 @@ func (s *WalShipper) DrainBacklog(ctx context.Context) error {
 		log.Printf("g7-debug: WalShipper.DrainBacklog scan iter done replica=%s emitted=%t iterEmitCount=%d scanErr=%v", s.replicaID, emitted, iterEmitCount, scanErr)
 		if hardErr != nil {
 			return hardErr
+		}
+		if errors.Is(scanErr, errStopScan) {
+			scanErr = nil // held without a connection; retry after IdleSleep
 		}
 		if scanErr != nil {
 			if errors.Is(scanErr, storage.ErrWALRecycled) {
