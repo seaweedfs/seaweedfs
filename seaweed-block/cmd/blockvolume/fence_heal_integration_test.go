@@ -25,15 +25,23 @@ import (
 // published, and r1 does not answer the heal. When r1 resumes, the master
 // continues it at epoch 2 on its own evidence; a write after that reads back
 // with the one before it.
-func TestFencingRoundHealContinuesThePrimary(t *testing.T) { fencingRoundHeal(t, false) }
+func TestFencingRoundHealContinuesThePrimary(t *testing.T) { fencingRoundHeal(t, false, "dual-lane") }
 
 // TestFencingRoundSurvivorRejoins is the same scenario carried one step
 // further: once r3 can persist again, both replicas serve r1 as healthy
 // peers of the primary, even across a short host scheduling pause (at
 // epoch 2, or later when the pause made the gate fence r1 once more).
-func TestFencingRoundSurvivorRejoins(t *testing.T) { fencingRoundHeal(t, true) }
+func TestFencingRoundSurvivorRejoins(t *testing.T) { fencingRoundHeal(t, true, "dual-lane") }
 
-func fencingRoundHeal(t *testing.T, rejoin bool) {
+// TestFencingRoundLegacyRejoinLeavesTheSurvivorDegraded runs the rejoin in
+// the default recovery mode (legacy), which refuses a rebuild: r3, which
+// missed B while it could not persist, needs one to rejoin, so r1 refuses it
+// (legacy_rebuild_refused) and keeps serving with r2, and r3 serves nothing.
+func TestFencingRoundLegacyRejoinLeavesTheSurvivorDegraded(t *testing.T) {
+	fencingRoundHeal(t, true, "legacy")
+}
+
+func fencingRoundHeal(t *testing.T, rejoin bool, recoveryMode string) {
 	if isWindows() {
 		t.Skip("SIGSTOP: Linux only")
 	}
@@ -46,10 +54,14 @@ func fencingRoundHeal(t *testing.T, rejoin bool) {
 		args                               []string
 	}
 	hosts := make([]*host, 3)
+	dataAddress := handoffAddress
+	if recoveryMode == "dual-lane" {
+		dataAddress = handoffDualLaneAddress
+	}
 	var nodes, placements strings.Builder
 	for i := range hosts {
 		id := fmt.Sprintf("s%d", i+1)
-		hosts[i] = &host{id: id, data: handoffAddress(t), ctrl: handoffAddress(t), status: handoffAddress(t), nvme: handoffAddress(t), root: filepath.Join(h.dir, "vol-"+id)}
+		hosts[i] = &host{id: id, data: dataAddress(t), ctrl: handoffAddress(t), status: handoffAddress(t), nvme: handoffAddress(t), root: filepath.Join(h.dir, "vol-"+id)}
 		fmt.Fprintf(&nodes, "  - server_id: %s\n    data_addr: %s\n    ctrl_addr: %s\n", id, hosts[i].data, hosts[i].ctrl)
 		fmt.Fprintf(&placements, "      - server_id: %s\n        replica_id: r%d\n", id, i+1)
 	}
@@ -73,7 +85,7 @@ func fencingRoundHeal(t *testing.T, rejoin bool) {
 		b.args = []string{"--volume-lock-dir-test-only", lockDir, "--master", h.masterAddr, "--server-id", b.id, "--volume-id", "v1",
 			"--replica-id", fmt.Sprintf("r%d", i+1), "--data-addr", b.data, "--ctrl-addr", b.ctrl, "--status-addr", b.status,
 			"--durable-root", b.root, "--durable-impl", "walstore", "--durable-blocks", "65536", "--durable-blocksize", "4096",
-			"--heartbeat-interval", "200ms", "--t1-readiness", "--replication-ack", "sync-quorum",
+			"--heartbeat-interval", "200ms", "--t1-readiness", "--replication-ack", "sync-quorum", "--recovery-mode", recoveryMode,
 			"--nvme-listen", b.nvme, "--nvme-subsysnqn", plannedHandoffNQN}
 		b.d = h.start(t, "blockvolume-"+b.id, bins.volume, b.args...)
 		// Registered after the daemon's own cleanup, so it runs first: a
@@ -175,6 +187,28 @@ func fencingRoundHeal(t *testing.T, rejoin bool) {
 	}
 	// 5. r3 can persist again: both replicas rejoin r1 at epoch 2.
 	healFloor()
+	if recoveryMode == "legacy" {
+		// r3 missed B: its rejoin needs a rebuild, which r1 refuses. r1 keeps
+		// serving with r2, and r3 serves nothing.
+		legacyRejoinIsRefused(t, r1.d, "r1", r1.status, "r3", "[0-9]+")
+		if _, ok := statusPrimaryEpoch(r1.status); !ok {
+			t.Fatal("r1 stopped serving as primary after refusing r3's rebuild")
+		}
+		waitRejoinConverged(t, r1.status, 2, func() string {
+			return "r2 log tail:\n" + r2.d.tail(40)
+		}, "r2")
+		c = dialNVMe(t, r1.nvme, plannedHandoffNQN)
+		got := c.read(t, 0, 8192)
+		c.close()
+		if !bytes.Equal(got, append(append([]byte(nil), a...), b...)) {
+			t.Fatal("blocks A and B did not read back on r1 after it refused r3")
+		}
+		staleReplicaServesNothing(t, "r3", r3.status, r3.nvme)
+		if master.has("direct_reassign=r3") {
+			t.Fatal("the degraded r3 was promoted")
+		}
+		return
+	}
 	// A deterministic slow-host control: longer than the former 2s test
 	// window, but below the production freshness window. Do not mistake it
 	// for a second primary failure. Cleanup already resumes a stopped child.

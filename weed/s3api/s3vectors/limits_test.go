@@ -37,13 +37,22 @@ func TestVectorLimitsResolveResourcesAndPreserveBodies(t *testing.T) {
 			}
 			r := httptest.NewRequest(http.MethodPost, "/"+tc.op, bytes.NewReader(payload))
 			var called bool
+			var bucketCharged string
 			s.SetLimiter(func(next http.HandlerFunc, action string) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
-					if mux.Vars(r)["bucket"] != "embeddings" || action != tc.action {
+					// The body-named bucket is charged only after authorization.
+					if mux.Vars(r)["bucket"] != "" || action != tc.action {
 						t.Fatalf("limit target %v, action %s", mux.Vars(r), action)
 					}
 					next(w, r)
 				}
+			})
+			s.SetBucketLimiter(func(r *http.Request, bucket, action string) (func(), s3err.ErrorCode) {
+				if action != tc.action {
+					t.Fatalf("bucket limit action %s", action)
+				}
+				bucketCharged = bucket
+				return func() {}, s3err.ErrNone
 			})
 			s.instrument(func(w http.ResponseWriter, r *http.Request) {
 				s.limitRequest(func(w http.ResponseWriter, r *http.Request) {
@@ -52,10 +61,16 @@ func TestVectorLimitsResolveResourcesAndPreserveBodies(t *testing.T) {
 					if err := readJSON(r, &got); err != nil || !bytes.Equal(got, payload) {
 						t.Fatalf("handler body %s: %v", got, err)
 					}
+					if got := mux.Vars(r)["bucket"]; got != "embeddings" {
+						t.Fatalf("handler bucket %q", got)
+					}
+					if err := limitAuthorized(r, mux.Vars(r)["bucket"]); err != nil {
+						t.Fatal(err)
+					}
 				}, w, r)
 			})(httptest.NewRecorder(), r)
-			if !called {
-				t.Fatal("limited handler was not called")
+			if !called || bucketCharged != "embeddings" {
+				t.Fatalf("handler called %v, bucket charged %q", called, bucketCharged)
 			}
 		})
 	}
@@ -93,6 +108,7 @@ func TestVectorLimitsIgnoreUnrelatedResourceFields(t *testing.T) {
 			s.SetLimiter(func(next http.HandlerFunc, action string) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
 					called = true
+					// With no bucket limiter set, the limiter charges the bucket.
 					if got := mux.Vars(r)["bucket"]; got != tc.bucket {
 						t.Fatalf("limited bucket %q, want %q", got, tc.bucket)
 					}
@@ -101,7 +117,11 @@ func TestVectorLimitsIgnoreUnrelatedResourceFields(t *testing.T) {
 			})
 			r := httptest.NewRequest(http.MethodPost, "/"+tc.op, bytes.NewBufferString(tc.body))
 			s.instrument(func(w http.ResponseWriter, r *http.Request) {
-				s.limitRequest(func(http.ResponseWriter, *http.Request) {}, w, r)
+				s.limitRequest(func(w http.ResponseWriter, r *http.Request) {
+					if got := mux.Vars(r)["bucket"]; got != tc.bucket {
+						t.Fatalf("resolved bucket %q, want %q", got, tc.bucket)
+					}
+				}, w, r)
 			})(httptest.NewRecorder(), r)
 			if !called {
 				t.Fatal("limiter was not invoked")

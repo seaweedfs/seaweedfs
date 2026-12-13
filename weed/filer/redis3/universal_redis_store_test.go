@@ -278,6 +278,26 @@ func insertTestEntry(t *testing.T, store *UniversalRedis3Store, path util.FullPa
 	}
 }
 
+func TestListDirectoryEntriesStopsAtUnreadableMember(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	for _, name := range []string{"a", "b", "c"} {
+		insertTestEntry(t, store, dir.Child(name), time.Now(), 0)
+	}
+	// Keep b in the index but make its value undecodable.
+	if err := store.Client.Set(ctx, store.getKey(string(dir.Child("b"))), []byte{0xff}, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	last, err := store.ListDirectoryEntries(ctx, dir, "", true, 100, func(entry *filer.Entry) (bool, error) {
+		names = append(names, entry.Name())
+		return true, nil
+	})
+	if err == nil || last != "b" || fmt.Sprint(names) != "[a]" {
+		t.Fatalf("listed %v through %q, err %v, want [a] and an error at b", names, last, err)
+	}
+}
+
 func listingKeyExists(t *testing.T, store *UniversalRedis3Store, dir util.FullPath) bool {
 	t.Helper()
 	n, err := store.Client.Exists(context.Background(), store.getKey(genDirectoryListKey(string(dir)))).Result()

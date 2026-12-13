@@ -50,7 +50,7 @@ func TestVectorNamespaceIsReadOnlyOverLance(t *testing.T) {
 		{"repoint the index", idx + "/register", `{"location":"s3://vec/vector/elsewhere","mode":"overwrite"}`},
 		{"deregister", idx + "/deregister", `{}`},
 		{"drop", idx + "/drop", `{}`},
-		{"rename out", idx + "/rename", `{"new_id":["vec","other","moved"]}`},
+		{"rename out", idx + "/rename", `{"new_table_name":"moved","new_namespace_id":["vec","other"]}`},
 		{"drop the namespace", "/v1/namespace/vec$vector/drop", `{}`},
 		{"overwrite the namespace", "/v1/namespace/vec$vector/create", `{"mode":"overwrite"}`},
 	} {

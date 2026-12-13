@@ -3,6 +3,7 @@ package mount
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -11,16 +12,27 @@ import (
 
 // streamCreateEntry routes a CreateEntryRequest through the streaming mux
 // if available, falling back to a unary gRPC call on transport errors.
-func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+// answerLost, when not nil, is set when a send ended without the filer's
+// answer, or with one the attempt's deadline dropped: the filer may have
+// stored the entry all the same.
+func (wfs *WFS) streamCreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest, answerLost *atomic.Bool) (*filer_pb.CreateEntryResponse, error) {
 	if wfs.streamMutate != nil && wfs.streamMutate.IsAvailable() {
 		resp, err := wfs.streamMutate.CreateEntry(ctx, req)
 		if err == nil || !errors.Is(err, ErrStreamTransport) {
 			return resp, err // success or application error — don't retry
 		}
+		if answerLost != nil {
+			answerLost.Store(true)
+		}
 		glog.V(1).Infof("streamCreateEntry %s/%s: stream failed, falling back to unary: %v", req.Directory, req.Entry.Name, err)
 	}
 	var resp *filer_pb.CreateEntryResponse
+	var sends atomic.Int32
 	err := wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+		// The walk sends again only after a send that brought no verdict.
+		if sends.Add(1) > 1 && answerLost != nil {
+			answerLost.Store(true)
+		}
 		var err error
 		resp, err = filer_pb.CreateEntryWithResponse(ctx, client, req)
 		return err

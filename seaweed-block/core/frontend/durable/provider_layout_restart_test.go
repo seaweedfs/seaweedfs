@@ -49,7 +49,10 @@ func (s *heldRestartDetach) UpdateHead(ctx context.Context, gen uint64, next lay
 func TestLayoutRestartClosesActivityBeforeGuestWrites(t *testing.T) {
 	for _, abortFails := range []bool{false, true} {
 		t.Run(map[bool]string{false: "held detach", true: "Start closure failure"}[abortFails], func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			// A safety cap, not a wait: the subtest opens three local stores
+			// and recovers twice, and each open syncs to disk, which takes
+			// seconds on a host with slow sync writes.
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 			cat, err := chunkstore.NewBCatalog(chunkstore.NewMemFiler(), &layoutProviderBlobs{blobs: map[string][]byte{}}, "/restart")
 			if err != nil {

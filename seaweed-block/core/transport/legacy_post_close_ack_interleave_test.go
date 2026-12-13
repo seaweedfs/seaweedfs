@@ -29,8 +29,12 @@ func (x *closeHookExecutor) SetOnSessionClose(fn adapter.OnSessionClose) {
 // carries the session's lineage, so the engine refuses it as stale
 // instead of taking it as progress at the new identity.
 func TestLegacyPostCloseAck_IdentityChangeBetweenCallbacksIsStale(t *testing.T) {
-	primary, _, listener := setupPrimaryReplica(t)
+	primary, replica, listener := setupPrimaryReplica(t)
 	writeTestBlocks(primary, 5)
+	// The replica holds the primary's first record, so the recovery is a
+	// catch-up (a legacy executor refuses rebuilds); the post-close ack is
+	// the same for both.
+	writeTestBlocks(replica, 1)
 	x := &closeHookExecutor{BlockExecutor: NewBlockExecutor(primary, listener.Addr())}
 
 	var a *adapter.VolumeReplicaAdapter

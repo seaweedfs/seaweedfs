@@ -155,7 +155,8 @@ type flags struct {
 	degradedProbeCooldownCap  time.Duration
 
 	// Recovery mode selector. "legacy" (default) keeps the single-lane
-	// core/transport rebuild path. "dual-lane" routes StartRebuild
+	// core/transport catch-up and refuses a rebuild (the replica stays
+	// degraded, legacy_rebuild_refused). "dual-lane" routes StartRebuild
 	// through core/recovery's PrimaryBridge, binding a separate
 	// listener at port=data-addr-port+1.
 	//
@@ -261,7 +262,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.StringVar(&f.durableRoot, "durable-root", "", "directory for persistent storage files; empty = memback (non-durable)")
 	fs.StringVar(&f.durableImpl, "durable-impl", "", "LogicalStorage impl: empty (default) = auto: an existing volume opens with its on-disk format (a walstore-chunk root needs the explicit walstore-chunk selector), a new volume is created as walstore; or walstore, or opt-in walstore-chunk (walstore published to SeaweedFS; proof of concept); ignored unless --durable-root is set")
 	registerHostLimitFlags(fs, &f.chunk.hostLimit)
-	chunkstore.RegisterSWFSFlags(fs, &f.chunk.filer, &f.chunk.path, &f.chunk.collection, &f.chunk.replication)
+	chunkstore.RegisterSWFSFlags(fs, &f.chunk.filer, &f.chunk.path, &f.chunk.collection, &f.chunk.replication, &f.chunk.tls)
 	fs.Bool("chunk-detach-plain-supported", false, "capability: supports idle plain=true on /chunk/detach (no-op flag)")
 	fs.BoolVar(&f.chunk.detachPrecopy, "chunk-detach-precopy", false, "walstore-chunk: not supported in this release; blockvolume refuses to start when it is set")
 	fs.DurationVar(&f.chunk.captureInterval, "chunk-capture-interval", defaultChunkCaptureInterval, "walstore-chunk: periodic HEAD capture interval (default 0: off; when set, at least "+durable.MinCaptureInterval.String()+")")
@@ -299,7 +300,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 			"Ignored when --degraded-probe-interval=0.")
 	fs.StringVar(&f.recoveryMode, "recovery-mode", "legacy",
 		"recovery path. \"legacy\" (default) = single-lane "+
-			"core/transport rebuild. \"dual-lane\" = core/recovery PrimaryBridge "+
+			"core/transport catch-up; a replica that needs a rebuild is refused and stays degraded. \"dual-lane\" = core/recovery PrimaryBridge "+
 			"with separate listener at data-addr port+1. Default flip is a "+
 			"separate change after dual-lane is GREEN in CI/hardware.")
 	fs.StringVar(&f.replicationAck, "replication-ack", "best-effort",

@@ -151,7 +151,7 @@ func TestReplicaV3RebuildThroughTheBlockExecutor(t *testing.T) {
 	exec := NewBlockExecutor(primary, l.Addr())
 	closeCh := make(chan adapter.SessionCloseResult, 1)
 	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closeCh <- r })
-	if err := exec.StartRebuild("r1", 7, 1, 1, pH); err != nil {
+	if err := startLegacyRebuild(exec, "r1", 7, 1, 1, pH); err != nil {
 		t.Fatal(err)
 	}
 	select {
