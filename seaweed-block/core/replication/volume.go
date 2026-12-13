@@ -352,7 +352,7 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 				v.epochStartEpoch = epoch
 				v.epochStartAcked = false
 				v.mu.Unlock()
-				v.holdCheckpointBelow(max(r.FirstLSN-1, 1))
+				v.holdCheckpointBelow(epochStartHoldFor(r.FirstLSN))
 				go v.confirmEpochStart(epoch, r.FirstLSN)
 				return 0, nil
 			}
@@ -361,7 +361,7 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 	}
 	// Held before the write, so no flush can checkpoint past the inherited
 	// end between the write and the hold.
-	v.holdCheckpointBelow(max(v.store.NextLSN()-1, 1))
+	v.holdCheckpointBelow(epochStartHoldFor(v.store.NextLSN()))
 	data, err := v.store.Read(0)
 	if err != nil {
 		return 0, fmt.Errorf("replication: epoch %d start: read LBA 0: %w", epoch, err)
@@ -413,11 +413,24 @@ func (v *ReplicationVolume) confirmEpochStart(epoch, lsn uint64) {
 	}
 }
 
-// holdCheckpointBelow holds the store's checkpoint below lsn (0 releases),
-// when the store has a checkpoint.
+// epochStartHoldFor is the checkpoint hold for an epoch-start entry at
+// start: below the inherited end.
+func epochStartHoldFor(start uint64) uint64 { return max(start-1, 1) }
+
+// holdCheckpointBelow holds the store's checkpoint below lsn, when the store
+// has a checkpoint.
 func (v *ReplicationVolume) holdCheckpointBelow(lsn uint64) {
 	if h, ok := v.store.(storage.CheckpointHolder); ok {
 		h.HoldCheckpointBelow(lsn)
+	}
+}
+
+// releaseCheckpointHold releases the hold set for the epoch-start entry at
+// start, and only that one: a later epoch's hold, set after this release was
+// decided, stays (compare-and-clear in the store).
+func (v *ReplicationVolume) releaseCheckpointHold(start uint64) {
+	if h, ok := v.store.(storage.CheckpointHolder); ok {
+		h.ReleaseCheckpointHold(epochStartHoldFor(start))
 	}
 }
 
@@ -526,14 +539,15 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 	// replicated mode only an acknowledgement a peer took part in counts (with
 	// no peer attached, the count is vacuous).
 	v.mu.Lock()
-	release := v.epochStartLSN != 0 && targetLSN >= v.epochStartLSN && !v.epochStartAcked &&
+	epochStart := v.epochStartLSN
+	release := epochStart != 0 && targetLSN >= epochStart && !v.epochStartAcked &&
 		(mode == DurabilityBestEffort || peerCount > 0)
 	if release {
 		v.epochStartAcked = true
 	}
 	v.mu.Unlock()
 	if release {
-		v.holdCheckpointBelow(0)
+		v.releaseCheckpointHold(epochStart)
 	}
 	return nil
 }

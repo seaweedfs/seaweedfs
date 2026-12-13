@@ -1011,6 +1011,14 @@ func (s *WALStore) SetRecycleFloorSource(src RecycleFloorSource) {
 // Implements storage.CheckpointHolder.
 func (s *WALStore) HoldCheckpointBelow(lsn uint64) { s.ckptHoldBelow.Store(lsn) }
 
+// ReleaseCheckpointHold clears the hold only if it is still the one set at
+// lsn, and reports whether it did: a newer hold stays.
+//
+// Implements storage.CheckpointHolder.
+func (s *WALStore) ReleaseCheckpointHold(lsn uint64) bool {
+	return s.ckptHoldBelow.CompareAndSwap(lsn, 0)
+}
+
 func (s *WALStore) SetRecoveryRetentionLSNs(n uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

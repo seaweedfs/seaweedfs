@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -216,5 +217,61 @@ func TestWriteEpochStartCompletesOrRefusesAReservedRow(t *testing.T) {
 	w, _ := epochStartVolume(t, 3, nil, []transport.EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 9}})
 	if lsn, err := w.WriteEpochStart(context.Background(), 2); err == nil {
 		t.Fatalf("WriteEpochStart = %d with the row reserved at 9 and the next lsn 4; want a refusal", lsn)
+	}
+}
+
+// holdRecorder is a store with a checkpoint hold that can be read back.
+type holdRecorder struct {
+	*storage.BlockStore
+	hold atomic.Uint64
+}
+
+func (h *holdRecorder) HoldCheckpointBelow(lsn uint64) { h.hold.Store(lsn) }
+func (h *holdRecorder) ReleaseCheckpointHold(lsn uint64) bool {
+	return h.hold.CompareAndSwap(lsn, 0)
+}
+
+// A release decided for epoch e that runs after the same process started
+// e+1 (a fencing round that continues the primary at e+1) must not clear
+// e+1's hold: only the hold it set is released.
+func TestALateReleaseOfAnEpochStartHoldKeepsTheNextEpochsHold(t *testing.T) {
+	store := &holdRecorder{BlockStore: storage.NewBlockStore(64, 4096)}
+	for i := 1; i <= 3; i++ {
+		if _, err := store.Write(uint32(i), bytes.Repeat([]byte{byte(i)}, 4096)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	table, _ := transport.LoadEpochTable("", "vol-epoch-release")
+	if err := table.Replace([]transport.EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 4}, {Epoch: 3, FirstLSN: 5}}); err != nil {
+		t.Fatal(err)
+	}
+	v := NewReplicationVolume("vol-epoch-release", store)
+	v.SetDurabilityMode(DurabilitySyncQuorum) // no peer: the background barrier releases nothing
+	v.SetEpochTable(table)
+	t.Cleanup(func() { _ = v.Close() })
+	if err := v.RebaseShipToStore(); err != nil {
+		t.Fatal(err)
+	}
+	e, err := v.WriteEpochStart(context.Background(), 2)
+	if err != nil || e != 4 {
+		t.Fatalf("WriteEpochStart(2) = %d, %v; want lsn 4", e, err)
+	}
+	next, err := v.WriteEpochStart(context.Background(), 3)
+	if err != nil || next != 5 {
+		t.Fatalf("WriteEpochStart(3) = %d, %v; want lsn 5", next, err)
+	}
+	if got := store.hold.Load(); got != 4 {
+		t.Fatalf("hold %d after epoch 3's start entry; want 4 (below its inherited end)", got)
+	}
+	v.releaseCheckpointHold(e) // epoch 2's release, decided before epoch 3 started
+	if got := store.hold.Load(); got != 4 {
+		t.Fatalf("hold %d after epoch 2's late release; want epoch 3's hold 4 kept", got)
+	}
+	v.releaseCheckpointHold(next)
+	if got := store.hold.Load(); got != 0 {
+		t.Fatalf("hold %d after epoch 3's own release; want 0", got)
 	}
 }

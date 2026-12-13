@@ -96,4 +96,12 @@ func TestWALStoreV3CheckpointHoldBelow(t *testing.T) {
 	if cp := s.CheckpointLSN(); cp != 5 {
 		t.Fatalf("checkpoint=%d with a hold below 2 over a checkpoint of 5; want 5 (not lowered, not advanced)", cp)
 	}
+	// A release clears only the hold it names.
+	s.HoldCheckpointBelow(6)
+	if s.ReleaseCheckpointHold(2) {
+		t.Fatal("a release of hold 2 cleared hold 6")
+	}
+	if !s.ReleaseCheckpointHold(6) {
+		t.Fatal("the release of hold 6 did not clear it")
+	}
 }
