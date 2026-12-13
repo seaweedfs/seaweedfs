@@ -1454,7 +1454,7 @@ Notes:
 
 Notes:
 
-- `INV-CLI-BUNDLE-UNPROVEN-003` is bounded discovery from the selected process's observed command line and environment, with detected identity changes withheld. A same-PID exec of the same executable can leave start time and executable unchanged and is not detected. Credentials used before the snapshot, a child process's credentials, and the contents of key or config files (TLS keys, any secret given by path) are outside it: the product must not log those. Environment values are held in memory for redaction only; no environment content is written to the bundle or manifest. It relies on no credential rotating within one collection.
+- `INV-CLI-BUNDLE-UNPROVEN-003` is bounded discovery from the selected process's observed command line and environment, with detected identity changes withheld. An exec of the same executable keeps both the start time and the executable, so a re-exec of the process between its command-line and environment reads is not detected; that is harmless unless the re-exec changes the credentials (the rotation reliance below). Credentials used before the snapshot, a child process's credentials, and the contents of key or config files (TLS keys, any secret given by path) are outside it: the product must not log those. Environment values are held in memory for redaction only; no environment content is written to the bundle or manifest. It relies on no credential rotating within one collection.
 
 ### B.6 Workspace: chunk lifecycle, GC and delete
 
