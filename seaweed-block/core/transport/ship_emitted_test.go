@@ -243,3 +243,64 @@ func TestExecutor_TickWithoutConnectionDoesNotPassTheEntry(t *testing.T) {
 		t.Fatalf("live write after the tick: disposition=%v frames=%d, want emitted and one frame", disposition, frames.Load())
 	}
 }
+
+// The double-failover shape on real WAL stores at both ends: the promotion
+// seed creates the replica's shipper (cursor at the acknowledged end, no
+// connection yet), the primary appends, a timer tick runs before the first
+// live write, and the live write follows. The barrier must find the replica
+// at the new LSN.
+func TestPromotionSeededShipperTickBeforeFirstLiveWriteReachesTheReplica(t *testing.T) {
+	dir := t.TempDir()
+	primary, err := storage.CreateWALStore(dir+"/primary.wal", 64, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = primary.Close() })
+	replica, err := storage.CreateWALStore(dir+"/replica.wal", 64, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = replica.Close() })
+	listener, err := NewReplicaListener("127.0.0.1:0", replica)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.Serve()
+	t.Cleanup(listener.Stop)
+
+	e := NewBlockExecutor(primary, listener.Addr())
+	defer e.Stop()
+	lineage := shipTestLineage()
+	if err := e.registerShipSessionForTest(lineage); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := e.Barrier("r1", lineage, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Promotion seed: the cursor moves to the replica's acknowledged end.
+	e.AdvanceLiveShipCursor("r1", ack.AchievedLSN)
+
+	data := make([]byte, 4096)
+	data[0] = 0x5a
+	lsn, err := primary.Write(2, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.WalShipperFor("r1").drainOpportunity()
+
+	disposition, err := e.FeedLiveWrite("r1", lineage, true, 2, lsn, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disposition != LiveWriteEmitted {
+		t.Fatalf("live write after the tick: disposition=%v, want emitted", disposition)
+	}
+	ack, err = e.Barrier("r1", lineage, lsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ack.AchievedLSN < lsn {
+		t.Fatalf("replica barrier end %d below the live write's lsn %d", ack.AchievedLSN, lsn)
+	}
+}
