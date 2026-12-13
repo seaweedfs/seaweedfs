@@ -28,13 +28,8 @@ import (
 //     host completes it; with no guest Sync the volume's own barrier
 //     acknowledges the entry and the checkpoint passes it; a guest Sync is
 //     acknowledged too.
-//
-// Skipped until two separate changes land: the catch-up lane start (the
-// engine's FromLSN is the first LSN to send, the lane states the one before)
-// and the recovery classifier's boundary (with R + 1 retained, S = R + 1 is
-// a catch-up, not a rebuild).
+
 func TestAPeerAttachingAfterAFlushIsCaughtUpBehindTheEpochStartEntry(t *testing.T) {
-	t.Skip("parked: needs the catch-up lane start fix and the recovery classifier's retained-tail boundary (a survivor at R with S = R + 1 retained is caught up)")
 	const blockSize = 4096
 	dir := t.TempDir()
 	primary, err := storage.CreateWALStore(filepath.Join(dir, "p.wal"), 64, blockSize)
