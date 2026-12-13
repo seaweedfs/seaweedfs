@@ -37,3 +37,45 @@ func TestLookupGivesUpAtItsDeadlineDuringBackoff(t *testing.T) {
 		t.Errorf("the lookup took %v past a 200ms deadline", elapsed)
 	}
 }
+
+// movingFiler answers a volume lookup with wherever the volume is now.
+type movingFiler struct {
+	unavailableFiler
+	url     string
+	lookups int
+}
+
+func (f *movingFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest, _ ...grpc.CallOption) (*filer_pb.LookupVolumeResponse, error) {
+	f.lookups++
+	resp := &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{}}
+	for _, vid := range req.VolumeIds {
+		resp.LocationsMap[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: f.url}}}
+	}
+	return resp, nil
+}
+
+func (f *movingFiler) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	return fn(f)
+}
+
+// A volume's location is cached until a read has it forgotten, and then
+// found where the volume moved.
+func TestFilerChunkLocatorFindsAMovedVolume(t *testing.T) {
+	f := &movingFiler{url: "old:8080"}
+	locator := NewFilerChunkLocator(f)
+	lookup := locator.GetLookupFileIdFunction()
+	for range 2 {
+		if urls, err := lookup(context.Background(), "3,01637037d6"); err != nil || len(urls) != 1 || urls[0] != "http://old:8080/3,01637037d6" {
+			t.Fatalf("lookup = %v, %v", urls, err)
+		}
+	}
+	if f.lookups != 1 {
+		t.Fatalf("asked the filer %d times, want the location cached", f.lookups)
+	}
+
+	f.url = "new:8080"
+	locator.InvalidateCache("3,0263703700")
+	if urls, err := lookup(context.Background(), "3,01637037d6"); err != nil || urls[0] != "http://new:8080/3,01637037d6" {
+		t.Errorf("after the volume moved and a read failed, lookup = %v, %v", urls, err)
+	}
+}

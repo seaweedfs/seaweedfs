@@ -77,92 +77,112 @@ var _ = io.Closer(&ChunkReadAt{})
 //
 // Maximum recommended cache entries: ~10,000 volumes per process.
 // Beyond this, consider migrating to wdclient.FilerClient.
+func LookupFn(filerClient filer_pb.FilerClient) wdclient.LookupFileIdFunctionType {
+	return NewFilerChunkLocator(filerClient).GetLookupFileIdFunction()
+}
+
 // lookupVolumeRetryBudget is about what util.Retry waits between its attempts.
 const lookupVolumeRetryBudget = 8 * time.Second
 
-func LookupFn(filerClient filer_pb.FilerClient) wdclient.LookupFileIdFunctionType {
+// maxFilerChunkLocatorVolumes bounds a FilerChunkLocator's cache.
+const maxFilerChunkLocatorVolumes = 10000
 
-	vidCache := make(map[string]*filer_pb.Locations)
-	var vidCacheLock sync.RWMutex
-	cacheSize := 0
-	const maxCacheSize = 10000 // Simple bound to prevent unbounded growth
+// FilerChunkLocator looks chunk locations up through a filer and caches each
+// volume's, until a failed read has it forgotten.
+type FilerChunkLocator struct {
+	filerClient filer_pb.FilerClient
+	mu          sync.RWMutex
+	vidCache    map[string]*filer_pb.Locations
+	warnedFull  bool
+}
 
-	return func(ctx context.Context, fileId string) (targetUrls []string, err error) {
-		vid := VolumeId(fileId)
-		vidCacheLock.RLock()
-		locations, found := vidCache[vid]
-		vidCacheLock.RUnlock()
+func NewFilerChunkLocator(filerClient filer_pb.FilerClient) *FilerChunkLocator {
+	return &FilerChunkLocator{filerClient: filerClient, vidCache: make(map[string]*filer_pb.Locations)}
+}
 
-		if !found {
-			// the caller's ctx bounds the backoff too, not only each attempt
-			err = util.RetryWithBackoff(ctx, "lookup volume "+vid, lookupVolumeRetryBudget, util.IsTransientError, func() error {
-				return filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-					resp, err := client.LookupVolume(ctx, &filer_pb.LookupVolumeRequest{
-						VolumeIds: []string{vid},
-					})
-					if err != nil {
-						return err
-					}
+func (l *FilerChunkLocator) GetLookupFileIdFunction() wdclient.LookupFileIdFunctionType {
+	return l.lookup
+}
 
-					locations = resp.LocationsMap[vid]
-					if locations == nil || len(locations.Locations) == 0 {
-						glog.V(0).InfofCtx(ctx, "failed to locate %s", fileId)
-						return fmt.Errorf("failed to locate %s", fileId)
-					}
-					vidCacheLock.Lock()
-					// Simple size limit to prevent unbounded growth
-					// For proper cache management, use wdclient.FilerClient instead
-					if cacheSize < maxCacheSize {
-						vidCache[vid] = locations
-						cacheSize++
-					} else if cacheSize == maxCacheSize {
-						glog.Warningf("filer.LookupFn cache reached limit of %d volumes, not caching new entries. Consider migrating to wdclient.FilerClient for bounded cache management.", maxCacheSize)
-						cacheSize++ // Only log once
-					}
-					vidCacheLock.Unlock()
+// InvalidateCache forgets the locations of fileId's volume.
+func (l *FilerChunkLocator) InvalidateCache(fileId string) {
+	l.mu.Lock()
+	delete(l.vidCache, VolumeId(fileId))
+	l.mu.Unlock()
+}
 
-					return nil
+func (l *FilerChunkLocator) lookup(ctx context.Context, fileId string) (targetUrls []string, err error) {
+	vid := VolumeId(fileId)
+	l.mu.RLock()
+	locations, found := l.vidCache[vid]
+	l.mu.RUnlock()
+
+	if !found {
+		// the caller's ctx bounds the backoff too, not only each attempt
+		err = util.RetryWithBackoff(ctx, "lookup volume "+vid, lookupVolumeRetryBudget, util.IsTransientError, func() error {
+			return l.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+				resp, err := client.LookupVolume(ctx, &filer_pb.LookupVolumeRequest{
+					VolumeIds: []string{vid},
 				})
+				if err != nil {
+					return err
+				}
+
+				locations = resp.LocationsMap[vid]
+				if locations == nil || len(locations.Locations) == 0 {
+					glog.V(0).InfofCtx(ctx, "failed to locate %s", fileId)
+					return fmt.Errorf("failed to locate %s", fileId)
+				}
+				l.mu.Lock()
+				if len(l.vidCache) < maxFilerChunkLocatorVolumes {
+					l.vidCache[vid] = locations
+				} else if !l.warnedFull {
+					glog.Warningf("filer.LookupFn cache reached limit of %d volumes, not caching new entries. Consider migrating to wdclient.FilerClient for bounded cache management.", maxFilerChunkLocatorVolumes)
+					l.warnedFull = true
+				}
+				l.mu.Unlock()
+
+				return nil
 			})
-		}
-
-		if err != nil {
-			return nil, err
-		}
-
-		fcDataCenter := filerClient.GetDataCenter()
-		var sameDcTargetUrls, otherTargetUrls []string
-		localUrls := make(map[string]bool)
-		for _, loc := range locations.Locations {
-			volumeServerAddress := filerClient.AdjustedUrl(loc)
-			targetUrl := fmt.Sprintf("http://%s/%s", volumeServerAddress, fileId)
-			glog.V(4).Infof("lookup %s => %s, data in remote storage tier: %v", fileId, targetUrl, loc.DataInRemote)
-
-			if !loc.DataInRemote {
-				localUrls[targetUrl] = true
-			}
-			if fcDataCenter == "" || fcDataCenter != loc.DataCenter {
-				otherTargetUrls = append(otherTargetUrls, targetUrl)
-			} else {
-				sameDcTargetUrls = append(sameDcTargetUrls, targetUrl)
-			}
-		}
-		rand.Shuffle(len(sameDcTargetUrls), func(i, j int) {
-			sameDcTargetUrls[i], sameDcTargetUrls[j] = sameDcTargetUrls[j], sameDcTargetUrls[i]
 		})
-		rand.Shuffle(len(otherTargetUrls), func(i, j int) {
-			otherTargetUrls[i], otherTargetUrls[j] = otherTargetUrls[j], otherTargetUrls[i]
-		})
-		// Local replicas go first inside each data center, but never ahead of
-		// the data-center preference itself. Matches the wdclient lookup paths
-		// so deprecated callers pick cheap reads first too.
-		if len(localUrls) > 0 {
-			sameDcTargetUrls = util.ReorderToFront(localUrls, sameDcTargetUrls)
-			otherTargetUrls = util.ReorderToFront(localUrls, otherTargetUrls)
-		}
-		targetUrls = append(sameDcTargetUrls, otherTargetUrls...)
-		return
 	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	fcDataCenter := l.filerClient.GetDataCenter()
+	var sameDcTargetUrls, otherTargetUrls []string
+	localUrls := make(map[string]bool)
+	for _, loc := range locations.Locations {
+		volumeServerAddress := l.filerClient.AdjustedUrl(loc)
+		targetUrl := fmt.Sprintf("http://%s/%s", volumeServerAddress, fileId)
+		glog.V(4).Infof("lookup %s => %s, data in remote storage tier: %v", fileId, targetUrl, loc.DataInRemote)
+
+		if !loc.DataInRemote {
+			localUrls[targetUrl] = true
+		}
+		if fcDataCenter == "" || fcDataCenter != loc.DataCenter {
+			otherTargetUrls = append(otherTargetUrls, targetUrl)
+		} else {
+			sameDcTargetUrls = append(sameDcTargetUrls, targetUrl)
+		}
+	}
+	rand.Shuffle(len(sameDcTargetUrls), func(i, j int) {
+		sameDcTargetUrls[i], sameDcTargetUrls[j] = sameDcTargetUrls[j], sameDcTargetUrls[i]
+	})
+	rand.Shuffle(len(otherTargetUrls), func(i, j int) {
+		otherTargetUrls[i], otherTargetUrls[j] = otherTargetUrls[j], otherTargetUrls[i]
+	})
+	// Local replicas go first inside each data center, but never ahead of
+	// the data-center preference itself. Matches the wdclient lookup paths
+	// so deprecated callers pick cheap reads first too.
+	if len(localUrls) > 0 {
+		sameDcTargetUrls = util.ReorderToFront(localUrls, sameDcTargetUrls)
+		otherTargetUrls = util.ReorderToFront(localUrls, otherTargetUrls)
+	}
+	targetUrls = append(sameDcTargetUrls, otherTargetUrls...)
+	return
 }
 
 func NewChunkReaderAtFromClient(ctx context.Context, readerCache *ReaderCache, chunkViews *IntervalList[*ChunkView], fileSize int64, prefetchCount int) *ChunkReadAt {
