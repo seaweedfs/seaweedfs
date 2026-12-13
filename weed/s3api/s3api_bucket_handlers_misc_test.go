@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/require"
 )
 
@@ -324,19 +325,29 @@ func TestGetBucketLocationInvalidBucketName(t *testing.T) {
 }
 
 func TestGetBucketLocationReturnsLocationConstraint(t *testing.T) {
-	s3a := newMiscTestServer(t, "test-bucket")
-	rec := httptest.NewRecorder()
+	t.Cleanup(func() { s3err.SetRegion("") })
+	for _, tc := range []struct{ region, want string }{
+		{"", ""},
+		{"us-east-1", ""},
+		{"eu-west-1", "eu-west-1"},
+	} {
+		t.Run("region="+tc.region, func(t *testing.T) {
+			s3err.SetRegion(tc.region)
+			s3a := newMiscTestServer(t, "test-bucket")
+			rec := httptest.NewRecorder()
 
-	s3a.GetBucketLocationHandler(rec, newBucketRequest(http.MethodGet, "test-bucket", "location=", ""))
+			s3a.GetBucketLocationHandler(rec, newBucketRequest(http.MethodGet, "test-bucket", "location=", ""))
 
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var got struct {
-		XMLName xml.Name
-		Value   string `xml:",chardata"`
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var got struct {
+				XMLName xml.Name
+				Value   string `xml:",chardata"`
+			}
+			require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &got), rec.Body.String())
+			require.Equal(t, xml.Name{Space: "http://s3.amazonaws.com/doc/2006-03-01/", Local: "LocationConstraint"}, got.XMLName, rec.Body.String())
+			require.Equal(t, tc.want, got.Value)
+		})
 	}
-	require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &got), rec.Body.String())
-	require.Equal(t, xml.Name{Space: "http://s3.amazonaws.com/doc/2006-03-01/", Local: "LocationConstraint"}, got.XMLName, rec.Body.String())
-	require.Empty(t, got.Value)
 }
 
 func TestHandleAutoCreateBucketDisabled(t *testing.T) {
