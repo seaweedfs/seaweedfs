@@ -31,9 +31,10 @@ func (g *observedPrefixGate) CertifyRecoveryPrefix(l transport.RecoveryLineage) 
 // Real primary engine/adapter/executor -> role-gated replica -> shared gate.
 func TestApplyGate_HealthyRecoveryPublishesWirePrefix(t *testing.T) {
 	t.Run("catchup_from_certified_base", func(t *testing.T) { runHealthyRecoveryPrefix(t, true) })
-	// An empty replica needs a full BASE. Only the legacy rebuild sent one
-	// to this listener, and a legacy executor now refuses it: the replica
-	// stays uncertified and keeps its per-LBA history.
+	// An empty replica whose next LSN (1) the primary's WAL no longer holds
+	// needs a full BASE. Only the legacy rebuild sent one to this listener,
+	// and a legacy executor now refuses it: the replica stays uncertified
+	// and keeps its per-LBA history.
 	t.Run("full_base_refused", func(t *testing.T) { runHealthyRecoveryPrefix(t, false) })
 }
 func runHealthyRecoveryPrefix(t *testing.T, seeded bool) {
@@ -45,6 +46,10 @@ func runHealthyRecoveryPrefix(t *testing.T, seeded bool) {
 	}
 	if _, err := primary.Sync(); err != nil {
 		t.Fatal(err)
+	}
+	if !seeded {
+		// Recycle LSN 1: an empty replica with LSN 1 in the WAL catches up.
+		primary.AdvanceWALTail(2)
 	}
 	store := storage.NewBlockStore(64, blockSize)
 	gate := &observedPrefixGate{ReplicaApplyGate: NewReplicaApplyGate(store), certified: make(chan prefixResult, 8)}

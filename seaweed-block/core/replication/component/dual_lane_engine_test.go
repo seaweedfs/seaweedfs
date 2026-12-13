@@ -53,6 +53,9 @@ func TestDualLane_EngineDrivenRebuild_HappyPath(t *testing.T) {
 		const seedN = 12
 		c.PrimaryWriteN(seedN)
 		c.PrimarySync()
+		// Recycle LSN 1: the empty replica's next LSN is no longer in the
+		// WAL (R + 1 < S), so its recovery is a rebuild, not a catch-up.
+		c.Primary().Store.AdvanceWALTail(2)
 
 		a := c.Adapter(0)
 
@@ -77,7 +80,7 @@ func TestDualLane_EngineDrivenRebuild_HappyPath(t *testing.T) {
 			EndpointVersion:   1,
 			TransportEpoch:    1,
 			ReplicaFlushedLSN: 0,     // R
-			PrimaryTailLSN:    1,     // S
+			PrimaryTailLSN:    2,     // S
 			PrimaryHeadLSN:    seedN, // H = 12
 		})
 
@@ -161,6 +164,9 @@ func TestG9C_DualLaneRecoveredReplica_PublishesHealthyOnlyAfterPostCloseDurableA
 		const seedN = 12
 		c.PrimaryWriteN(seedN)
 		c.PrimarySync()
+		// Recycle LSN 1: the empty replica's next LSN is no longer in the
+		// WAL (R + 1 < S), so its recovery is a rebuild, not a catch-up.
+		c.Primary().Store.AdvanceWALTail(2)
 
 		a := c.Adapter(0)
 		c.DriveAssignment(0, adapter.AssignmentInfo{
@@ -177,7 +183,7 @@ func TestG9C_DualLaneRecoveredReplica_PublishesHealthyOnlyAfterPostCloseDurableA
 			EndpointVersion:   1,
 			TransportEpoch:    1,
 			ReplicaFlushedLSN: 0,
-			PrimaryTailLSN:    1,
+			PrimaryTailLSN:    2,
 			PrimaryHeadLSN:    seedN,
 		})
 
@@ -217,6 +223,9 @@ func TestDualLane_CoordReleasesPinFloorAfterSession(t *testing.T) {
 
 		c.PrimaryWriteN(8)
 		c.PrimarySync()
+		// Recycle LSN 1: the empty replica's next LSN is no longer in the
+		// WAL (R + 1 < S), so its recovery is a rebuild, not a catch-up.
+		c.Primary().Store.AdvanceWALTail(2)
 
 		c.DriveAssignment(0, adapter.AssignmentInfo{
 			VolumeID:        "v1",
@@ -232,7 +241,7 @@ func TestDualLane_CoordReleasesPinFloorAfterSession(t *testing.T) {
 			EndpointVersion:   1,
 			TransportEpoch:    1,
 			ReplicaFlushedLSN: 0,
-			PrimaryTailLSN:    1,
+			PrimaryTailLSN:    2,
 			PrimaryHeadLSN:    8,
 		})
 
@@ -296,6 +305,9 @@ func TestDualLane_EngineDrivenRebuild_WithPushLiveDuringSession(t *testing.T) {
 		const seedN = 12
 		c.PrimaryWriteN(seedN)
 		c.PrimarySync()
+		// Recycle LSN 1: the empty replica's next LSN is no longer in the
+		// WAL (R + 1 < S), so its recovery is a rebuild, not a catch-up.
+		c.Primary().Store.AdvanceWALTail(2)
 
 		a := c.Adapter(0)
 
@@ -314,7 +326,7 @@ func TestDualLane_EngineDrivenRebuild_WithPushLiveDuringSession(t *testing.T) {
 			EndpointVersion:   1,
 			TransportEpoch:    1,
 			ReplicaFlushedLSN: 0,
-			PrimaryTailLSN:    1,
+			PrimaryTailLSN:    2,
 			PrimaryHeadLSN:    seedN,
 		})
 
@@ -471,6 +483,9 @@ func TestPillar3Slice2_EngineDriven_SameLBAArbitration(t *testing.T) {
 
 		c.PrimaryWriteN(seedN)
 		c.PrimarySync()
+		// Recycle LSN 1: the empty replica's next LSN is no longer in the
+		// WAL (R + 1 < S), so its recovery is a rebuild, not a catch-up.
+		c.Primary().Store.AdvanceWALTail(2)
 
 		a := c.Adapter(0)
 
@@ -495,7 +510,7 @@ func TestPillar3Slice2_EngineDriven_SameLBAArbitration(t *testing.T) {
 			EndpointVersion:   1,
 			TransportEpoch:    1,
 			ReplicaFlushedLSN: 0,
-			PrimaryTailLSN:    1,
+			PrimaryTailLSN:    2,
 			PrimaryHeadLSN:    seedN,
 		})
 

@@ -470,7 +470,7 @@ func decide(st *ReplicaState, r *ApplyResult, trace func(string, string)) {
 
 	// Sticky rebuild (INV-REPL-REBUILD-DECISION-STICKY): once a
 	// catch-up failure has escalated to rebuild (WALRecycled or
-	// retry exhaustion), a subsequent probe with R>=S MUST NOT
+	// retry exhaustion), a subsequent probe with R+1>=S MUST NOT
 	// downgrade back to catch_up. The rebuild stays pinned until
 	// it completes successfully (or identity resets).
 	if st.Recovery.RebuildPinned {
