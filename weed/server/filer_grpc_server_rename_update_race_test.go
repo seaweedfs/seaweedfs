@@ -122,6 +122,26 @@ func raceTestHTTPDelete(server *FilerServer, stored *filer.Entry) error {
 	return nil
 }
 
+func raceTestTagging(method string) func(*FilerServer, *filer.Entry) error {
+	return func(server *FilerServer, stored *filer.Entry) error {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(method, string(stored.FullPath)+"?tagging", nil)
+		request.Header.Set("Seaweed-Color", "red")
+		if method == http.MethodPut {
+			server.PutTaggingHandler(recorder, request)
+		} else {
+			server.DeleteTaggingHandler(recorder, request)
+		}
+		switch {
+		case recorder.Code == http.StatusNotFound:
+			return status.Error(codes.NotFound, recorder.Body.String())
+		case recorder.Code >= http.StatusBadRequest:
+			return fmt.Errorf("%s %s?tagging: %d %s", method, stored.FullPath, recorder.Code, recorder.Body)
+		}
+		return nil
+	}
+}
+
 func raceTestObjectTransactionDelete(server *FilerServer, stored *filer.Entry) error {
 	dir, name := stored.FullPath.DirAndName()
 	resp, err := server.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
@@ -164,6 +184,7 @@ func TestChangeBelowADirectoryBeingRenamedWaitsForTheRename(t *testing.T) {
 	chunkAppended := func(entry *filer.Entry) bool {
 		return slices.Equal(raceTestChunkIds(entry), []string{raceStoredFid, raceNewFid})
 	}
+	tagged := func(entry *filer.Entry) bool { return string(entry.Extended["Seaweed-Color"]) == "red" }
 	tests := []struct {
 		name   string
 		target string
@@ -186,6 +207,10 @@ func TestChangeBelowADirectoryBeingRenamedWaitsForTheRename(t *testing.T) {
 			call: raceTestAppend(true)},
 		{name: "append", target: "/D/f", ring: true, applied: chunkAppended, creates: true,
 			call: raceTestAppend(false)},
+		{name: "tagging by HTTP", target: "/D/f", applied: tagged,
+			call: raceTestTagging(http.MethodPut)},
+		{name: "tagging removed by HTTP", target: "/D/f", applied: func(entry *filer.Entry) bool { return !tagged(entry) },
+			call: raceTestTagging(http.MethodDelete)},
 		{name: "delete", target: "/D/f", call: raceTestDelete},
 		{name: "delete in a subdirectory", target: "/D/sub/g", call: raceTestDelete},
 		{name: "delete by HTTP", target: "/D/f", call: raceTestHTTPDelete},
