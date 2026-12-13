@@ -154,13 +154,19 @@ type ReplicaPeer struct {
 	// cleared whenever the peer leaves Healthy: a store is attested only
 	// by a barrier it answered while counting toward write ACKs.
 	storeID storage.StoreID
+	// degrades counts the times the peer was moved to, or kept in, a state
+	// other than Healthy (Invalidate, SetState). A heal reads it before its
+	// reconcile and marks the peer Healthy only if it has not moved since
+	// (HealIfInSync), so a heal never overwrites a fact it did not see.
+	degrades uint64
+	// beforeHealCommit, nil in production, runs in HealIfInSync between the
+	// heal's verdict and its commit: tests land a newer fact there.
+	beforeHealCommit func()
 	// rebuildRefused is the typed reason the primary refuses this peer's
 	// rebuild with (InvalidateRebuildRefused), cleared when the peer turns
-	// Healthy; "" while no refusal stands.
+	// Healthy; "" while no refusal stands. A refusal is a degrade: it bumps
+	// degrades, so a heal that began before it is dropped.
 	rebuildRefused string
-	// rebuildRefusals counts InvalidateRebuildRefused calls: HealIfInSync
-	// drops a heal whose reconciliation began before the latest one.
-	rebuildRefusals uint64
 	// requireAttest: the peer counts toward write ACKs only while its
 	// barrier-reported store equals expected, the store the master recorded
 	// for it (set by the volume when a host attests).
@@ -834,32 +840,33 @@ func (p *ReplicaPeer) SetState(next ReplicaState) {
 	p.setState(next, nil)
 }
 
-// setState is SetState. With refusalsAtStart set, a move to Healthy is
-// dropped when a rebuild refusal was recorded after the caller read the
-// count: the refusal is newer than the caller's verdict.
-func (p *ReplicaPeer) setState(next ReplicaState, refusalsAtStart *uint64) {
+// setState is SetState; with healSeen it is a heal's Healthy, applied only
+// if no degrade reached the peer since *healSeen was read (HealIfInSync).
+// It reports whether this call applied next.
+func (p *ReplicaPeer) setState(next ReplicaState, healSeen *uint64) bool {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		return
-	}
-	if next == ReplicaHealthy && refusalsAtStart != nil && *refusalsAtStart != p.rebuildRefusals {
-		reason := p.rebuildRefused
-		p.mu.Unlock()
-		log.Printf("replication: peer %s heal dropped: its rebuild was refused (%s) after the heal began",
-			p.target.ReplicaID, reason)
-		return
+		return false
 	}
 	prev := p.state
+	if healSeen != nil && *healSeen != p.degrades {
+		refused := p.rebuildRefused
+		p.mu.Unlock()
+		log.Printf("replication: peer %s heal dropped: a degrade reached the peer after the heal began (now %s, rebuild refused %q)",
+			p.target.ReplicaID, prev, refused)
+		return false
+	}
 	if !replicaStateTransitionAllowed(prev, next) {
 		p.mu.Unlock()
 		log.Printf("replication: peer %s rejected illegal state transition %s → %s",
 			p.target.ReplicaID, prev, next)
-		return
+		return false
 	}
 	p.state = next
 	if next != ReplicaHealthy {
 		p.storeID = storage.StoreID{}
+		p.degrades++
 	} else {
 		p.rebuildRefused = ""
 	}
@@ -869,6 +876,7 @@ func (p *ReplicaPeer) setState(next ReplicaState, refusalsAtStart *uint64) {
 	if prev != ReplicaHealthy && next == ReplicaHealthy && onHealthy != nil {
 		onHealthy()
 	}
+	return true
 }
 
 // AttestedStore is the store this peer counts toward write ACKs with: its
@@ -920,6 +928,12 @@ func (p *ReplicaPeer) setOnHealthy(fn func()) {
 	p.mu.Unlock()
 }
 
+func (p *ReplicaPeer) setBeforeHealCommit(fn func()) {
+	p.mu.Lock()
+	p.beforeHealCommit = fn
+	p.mu.Unlock()
+}
+
 func (p *ReplicaPeer) setReconcile(fn func(ctx context.Context) (inSync, diverged bool, reason string)) {
 	p.mu.Lock()
 	p.reconcile = fn
@@ -934,22 +948,32 @@ func (p *ReplicaPeer) setReconcile(fn func(ctx context.Context) (inSync, diverge
 func (p *ReplicaPeer) HealIfInSync(ctx context.Context, why string) bool {
 	p.mu.Lock()
 	fn := p.reconcile
-	refusals := p.rebuildRefusals
+	seen := p.degrades
+	beforeCommit := p.beforeHealCommit
 	p.mu.Unlock()
+	// Each commit is checked against seen, and the heal reports its own
+	// commit, not the peer's state: a later heal may have healed the peer.
 	if fn == nil {
-		p.setState(ReplicaHealthy, &refusals)
-		return p.State() == ReplicaHealthy
+		if beforeCommit != nil {
+			beforeCommit()
+		}
+		return p.setState(ReplicaHealthy, &seen)
 	}
 	inSync, diverged, reason := fn(ctx)
 	switch {
 	case inSync:
-		p.setState(ReplicaHealthy, &refusals)
+		if beforeCommit != nil {
+			beforeCommit()
+		}
+		// The reconcile ran outside the lock: a degrade, a new session or
+		// a divergence since seen is newer than its verdict, and stands.
+		return p.setState(ReplicaHealthy, &seen)
 	case diverged:
 		markDiverged(p, why+": "+reason)
 	default:
 		p.Invalidate(why + ": not in sync: " + reason)
 	}
-	return p.State() == ReplicaHealthy
+	return false
 }
 
 // replicaStateTransitionAllowed is the table-driven transition gate.
@@ -1012,11 +1036,11 @@ func (p *ReplicaPeer) invalidate(reason string, rebuildRefused bool) {
 		p.mu.Unlock()
 		return
 	}
+	p.degrades++
 	if rebuildRefused {
 		// Never Healthy after this call: the state below is Degraded or the
 		// terminal NeedsRebuild, both under this lock.
 		p.rebuildRefused = reason
-		p.rebuildRefusals++
 	}
 	prev := p.state
 	// Invalidate goes through the same transition gate as SetState, so
