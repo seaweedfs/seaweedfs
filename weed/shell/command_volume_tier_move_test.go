@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/placement"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -45,6 +46,57 @@ func locationNodeIds(locations []location) (ids []string) {
 		ids = append(ids, loc.dataNode.Id)
 	}
 	return
+}
+
+// nodeWithId is a data node whose volume server runs with -id: the topology
+// names it by that id, while the master client lists its replicas under its address.
+func nodeWithId(id, address string) *master_pb.DataNodeInfo {
+	return &master_pb.DataNodeInfo{Id: id, Address: address, GrpcPort: 18080}
+}
+
+func replicaOn(dn *master_pb.DataNodeInfo, rack, diskType string) *VolumeReplica {
+	loc := newLocation("dc1", rack, dn)
+	return &VolumeReplica{location: &loc, info: &master_pb.VolumeInformationMessage{Id: 7, DiskType: diskType}}
+}
+
+// listedAt is how the master client lists a replica on dn.
+func listedAt(dn *master_pb.DataNodeInfo) wdclient.Location {
+	return wdclient.Location{Url: dn.Address, PublicUrl: dn.Address, DataCenter: "dc1", GrpcPort: int(dn.GrpcPort)}
+}
+
+func locationUrls(locations []wdclient.Location) (urls []string) {
+	for _, loc := range locations {
+		urls = append(urls, loc.Url)
+	}
+	return
+}
+
+func TestDataNodeUrlIsTheAddressReplicasAreListedUnder(t *testing.T) {
+	assert.Equal(t, "10.0.0.2:8080", dataNodeUrl(nodeWithId("cold-a", "10.0.0.2:8080")))
+	assert.Equal(t, "10.0.0.2:8080", dataNodeUrl(&master_pb.DataNodeInfo{Id: "10.0.0.2:8080", GrpcPort: 18080}), "without -id the id is the address")
+}
+
+func TestTierMoveCompletionKeepsTheTargetTierReplicasOfServersWithAnId(t *testing.T) {
+	hot := nodeWithId("hot-a", "10.0.0.1:8080")
+	anchor := nodeWithId("cold-a", "10.0.0.2:8080")
+	cold := nodeWithId("cold-b", "10.0.0.3:8080")
+	// an earlier run copied the volume to cold-a and cold-b, then stopped before
+	// deleting the hot replica
+	onTarget, keep := replicasOnTargetTier([]*VolumeReplica{replicaOn(hot, "r1", ""), replicaOn(anchor, "r2", "cold"), replicaOn(cold, "r3", "cold")}, types.ToDiskType("cold"), "")
+	require.Len(t, onTarget, 2)
+
+	kept, stale := sortOldReplicas([]wdclient.Location{listedAt(hot), listedAt(anchor), listedAt(cold)}, anchor, pb.NewServerAddressFromDataNode(anchor), keep)
+	assert.ElementsMatch(t, []string{"10.0.0.2:8080", "10.0.0.3:8080"}, locationUrls(kept), "both cold replicas stay and go back to writable")
+	assert.Equal(t, []string{"10.0.0.1:8080"}, locationUrls(stale), "only the hot replica is deleted")
+}
+
+func TestTierMoveCleanupSparesTheDestinationOfAServerWithAnId(t *testing.T) {
+	src := nodeWithId("hot-a", "10.0.0.1:8080")
+	other := nodeWithId("hot-b", "10.0.0.4:8080")
+	dst := nodeWithId("cold-a", "10.0.0.2:8080")
+	kept, stale := sortOldReplicas([]wdclient.Location{listedAt(src), listedAt(other), listedAt(dst)}, dst, pb.NewServerAddressFromDataNode(src), map[string]bool{})
+	assert.Empty(t, kept)
+	assert.Equal(t, []string{"10.0.0.4:8080"}, locationUrls(stale), "neither the source nor the destination is deleted")
 }
 
 func tierMoveQueues(destinations int, jobsEach int, src func(dest int) pb.ServerAddress) ([]location, map[pb.ServerAddress]chan volumeTierMoveJob) {
