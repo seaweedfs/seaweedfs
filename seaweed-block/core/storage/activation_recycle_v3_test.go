@@ -304,10 +304,10 @@ func TestWALStoreV3AnAbandonedRewriteLeavesTheLockFree(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	_, _, err = s.RewriteBlock(ctx, 0, 0)
 	cancel()
+	s.captureMu.RUnlock() // before any Fatal: the cleanup's Close needs the lock
 	if err == nil {
 		t.Fatal("RewriteBlock acquired the capture lock while it was held shared")
 	}
-	s.captureMu.RUnlock()
 	free := false
 	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
 		if s.captureMu.TryLock() {
