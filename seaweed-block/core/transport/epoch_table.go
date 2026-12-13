@@ -573,6 +573,20 @@ func RowsThrough(rows []EpochRow, end uint64) []EpochRow {
 	return out
 }
 
+// catchUpCrossReason names why a catch-up start at epoch over a table with
+// rows table did not keep it, given the sender's rows: "no sender rows",
+// "session epoch crosses" or "sender holds another row".
+func catchUpCrossReason(epoch uint64, table, sender []EpochRow) string {
+	switch {
+	case len(sender) == 0:
+		return "no sender rows"
+	case table[len(table)-1].Epoch != epoch:
+		return "session epoch crosses"
+	default:
+		return "sender holds another row"
+	}
+}
+
 // lastRowAt is the last of rows whose first LSN is at or below end; the zero
 // row = none.
 func lastRowAt(rows []EpochRow, end uint64) EpochRow {

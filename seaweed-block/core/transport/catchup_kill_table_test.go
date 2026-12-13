@@ -2,8 +2,12 @@ package transport
 
 import (
 	"bytes"
+	"encoding/binary"
+	"log"
 	"net"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -180,11 +184,67 @@ func TestACatchUpBarrierWithAnotherFirstLSNForTheEpochInvalidatesTheTable(t *tes
 // at its start; interrupted before the final barrier, the table stays invalid
 // (fail closed). This is the case the in-epoch rule does not cover: the
 // replica is not a survivor until a later recovery completes.
+// The replica names the crossing in one line, so a stall from this case can
+// be told apart from any other.
 func TestACatchUpCrossingIntoANewEpochStaysInvalidWhenInterrupted(t *testing.T) {
+	logs := captureLog(t)
 	c := newCatchUpRig(t)
 	end := c.interruptedCatchUp(t, 2, []EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 6}})
 	if tb := c.reloaded(t); !tb.Invalid() || tb.LastDataRowAt(end) != (EpochRow{}) {
 		t.Fatalf("an interrupted crossing catch-up to %d: table invalid=%t row=%v; want invalid, no last data row", end, tb.Invalid(), tb.LastDataRowAt(end))
+	}
+	const want = "replica: catch-up start invalidates the epoch table (session epoch crosses): session epoch 2, table last row {1 1}, sender last row {2 6}, after lsn 5"
+	if got := logs(); !strings.Contains(got, want) {
+		t.Fatalf("the replica's log lacks the crossing line %q:\n%s", want, got)
+	}
+}
+
+// captureLog sends the standard logger to a buffer for the test and returns
+// a reader of what was logged.
+func captureLog(t *testing.T) func() string {
+	t.Helper()
+	var mu sync.Mutex
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.Write(p)
+	}))
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.String()
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// The lane start's rows are an optional trailer, both ways: a lane start
+// with rows read by the older rule (lineage from the first 32 bytes, the
+// start LSN from bytes 32-40, the rest ignored) gives the same lineage and
+// LSN as the 40-byte one; and a 40-byte lane start from an older sender into
+// this replica, at the table's own epoch, proves nothing and invalidates.
+func TestTheLaneStartRowsAreAnOptionalTrailer(t *testing.T) {
+	lineage := RecoveryLineage{SessionID: 3, Epoch: 1, EndpointVersion: 1, FrontierHint: 10}
+	old := EncodeRecoveryLaneStart(lineage, 5)
+	withRows := EncodeRecoveryLaneStartWithRows(lineage, 5, []EpochRow{{Epoch: 1, FirstLSN: 1}})
+	if len(old) != 40 || len(withRows) <= 40 || !bytes.Equal(withRows[:40], old) {
+		t.Fatalf("lane start: %d bytes, with rows %d bytes; want the 40-byte start as the prefix", len(old), len(withRows))
+	}
+	want, _ := DecodeLineage(old)
+	got, err := DecodeLineage(withRows)
+	if err != nil || got != want || binary.BigEndian.Uint64(withRows[32:40]) != 5 {
+		t.Fatalf("the older rule reads lineage %+v (err %v) and start %d; want %+v and 5", got, err, binary.BigEndian.Uint64(withRows[32:40]), want)
+	}
+
+	c := newCatchUpRig(t)
+	end := c.interruptedCatchUp(t, 1, nil)
+	if tb := c.reloaded(t); !tb.Invalid() {
+		t.Fatalf("a 40-byte lane start at the table's epoch, to %d: table valid, row %v; want invalid", end, tb.LastDataRowAt(end))
 	}
 }
 

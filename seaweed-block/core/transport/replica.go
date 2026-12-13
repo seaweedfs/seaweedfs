@@ -479,10 +479,19 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 						return true
 					}
 				}
+				var before []EpochRow
+				wasValid := false
+				if r.epochs != nil {
+					before, wasValid = r.epochs.Rows(), !r.epochs.Invalid()
+				}
 				tok, kept, err := r.epochs.BeginCatchUp(lineage.Epoch, sender, check)
 				if err != nil {
 					log.Printf("replica: recovery lane epoch table: %v", err)
 					return true
+				}
+				if wasValid && !kept && len(before) > 0 {
+					log.Printf("replica: catch-up start invalidates the epoch table (%s): session epoch %d, table last row %v, sender last row %v, after lsn %d",
+						catchUpCrossReason(lineage.Epoch, before, sender), lineage.Epoch, before[len(before)-1], lastRowAt(sender, ^uint64(0)), from)
 				}
 				recoveryToken, catchUpKept = tok, kept
 				lane = mutationLaneRecovery
