@@ -105,3 +105,32 @@ func TestSenderStreamBacklogFromOneBelowTheFirstRetainedLSN(t *testing.T) {
 		}
 	}
 }
+
+// lowerBoundSkipper is a WAL-replay store whose scan skips the LSN asked for.
+type lowerBoundSkipper struct{ *memorywal.Store }
+
+func (s lowerBoundSkipper) ScanLBAs(fromLSN uint64, fn func(storage.RecoveryEntry) error) error {
+	return s.Store.ScanLBAs(fromLSN+1, fn)
+}
+
+// The backlog relay never streams over a gap.
+func TestSenderStreamBacklogRefusesAScanThatSkipsTheNextLSN(t *testing.T) {
+	inner := memorywal.NewStore(8, 64)
+	for lba := uint32(0); lba < 3; lba++ {
+		if _, err := inner.Write(lba, make([]byte, 64)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	coord := NewPeerShipCoordinator()
+	if err := coord.StartSession("r1", 1, 0, 3); err != nil {
+		t.Fatal(err)
+	}
+	var wire bytes.Buffer
+	s := NewSenderWithBacklogRelay(lowerBoundSkipper{inner}, coord, &wire, "r1")
+	if err := s.streamBacklog(); !errors.Is(err, storage.ErrWALIntegrityFault) {
+		t.Fatalf("streamBacklog over a scan that skips LSN 1: err=%v, want a gap refusal", err)
+	}
+	if wire.Len() != 0 {
+		t.Fatalf("streamed %d bytes over the gap", wire.Len())
+	}
+}

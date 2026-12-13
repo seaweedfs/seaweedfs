@@ -134,3 +134,38 @@ func TestWalShipper_DebtFillFromCursorOneBelowRecycleFloor(t *testing.T) {
 		})
 	}
 }
+
+// lowerBoundSkipper is a WAL-replay store whose scan skips the LSN asked for.
+type lowerBoundSkipper struct{ *memorywal.Store }
+
+func (s lowerBoundSkipper) ScanLBAs(fromLSN uint64, fn func(storage.RecoveryEntry) error) error {
+	return s.Store.ScanLBAs(fromLSN+1, fn)
+}
+
+// The backlog drain never ships over a gap: a scan that skips the first
+// unsent LSN is refused and nothing is sent.
+func TestWalShipper_DrainBacklogRefusesAScanThatSkipsTheNextLSN(t *testing.T) {
+	inner := memorywal.NewStore(8, 64)
+	for lba := uint32(0); lba < 3; lba++ {
+		if _, err := inner.Write(lba, make([]byte, 64)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	primary := lowerBoundSkipper{inner}
+	emit := newRecordingEmit()
+	cfg := DefaultWalShipperConfig()
+	cfg.IdleSleep = time.Millisecond
+	s := NewWalShipperWithOptions("r1", HeadSourceFromStorage(primary), primary, emit.Func(), cfg)
+	defer s.Stop()
+	if err := s.StartSession(0); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.DrainBacklog(ctx); !errors.Is(err, storage.ErrWALIntegrityFault) {
+		t.Fatalf("DrainBacklog over a scan that skips LSN 1: err=%v, want a gap refusal", err)
+	}
+	if got := emittedLSNs(emit); len(got) != 0 || s.Cursor() != 0 {
+		t.Fatalf("shipped %v, cursor %d over the gap; want nothing, 0", got, s.Cursor())
+	}
+}
