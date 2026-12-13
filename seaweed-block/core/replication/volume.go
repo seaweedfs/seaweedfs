@@ -294,17 +294,25 @@ func (v *ReplicationVolume) LocalPrimaryEvidence() (EpochTableStatus, uint64, er
 // There is no WAL entry without guest data, so the entry rewrites LBA 0
 // with its current bytes (zeros when it was never written or is trimmed):
 // the guest's data is unchanged, and it ships as an ordinary entry of this
-// epoch, which creates the epoch's row on the replicas. Until a Sync covering
-// it is acknowledged, the store's checkpoint is held below it, so a peer
-// that attaches later still catches up from the WAL (a checkpoint past it
-// would leave the peer behind the retained tail, needing a rebuild). It is
-// skipped when the store holds no entry at all (nothing is inherited,
-// synced or not, so the first guest write is this epoch's first entry; a
-// volume's creation writes nothing before its replicas' stores are
-// learned), when the epoch already has an entry at or
-// below the durable end (a restart
-// into the same epoch after it wrote; that entry becomes the Sync floor) or
-// was written for this epoch by this process. A row reserved above the end
+// epoch, which creates the epoch's row on the replicas.
+//
+// Until the entry is acknowledged on K replicas, the store's checkpoint is
+// held below the inherited end (the entry's LSN - 1, where the survivors
+// stand), so a survivor that attaches after a flush is caught up from the
+// WAL: a catch-up after LSN R needs the checkpoint below R, and a
+// checkpoint at or past it leaves only a rebuild, which the default
+// recovery mode refuses. The acknowledgement is a guest Sync covering the
+// entry, or the volume's own barrier to the entry, retried in the
+// background until it is acknowledged, so a guest that never syncs does
+// not pin the checkpoint.
+//
+// It is skipped when the store holds no entry at all (nothing is
+// inherited, synced or not, so the first guest write is this epoch's first
+// entry; a volume's creation writes nothing before its replicas' stores
+// are learned), when the epoch already has an entry at or below the
+// durable end (a restart into the same epoch after it wrote; that entry
+// becomes the Sync floor and is confirmed the same way) or was written for
+// this epoch by this process. A row reserved above the end
 // (a crash between the row and its entry) gets the entry at that LSN, or the
 // admission is refused. It returns the entry's LSN (0 when skipped); the entry is
 // locally durable when it returns. A peer that cannot take it now is not an
@@ -344,15 +352,16 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 				v.epochStartEpoch = epoch
 				v.epochStartAcked = false
 				v.mu.Unlock()
-				v.holdCheckpointBelow(r.FirstLSN)
+				v.holdCheckpointBelow(max(r.FirstLSN-1, 1))
+				go v.confirmEpochStart(epoch, r.FirstLSN)
 				return 0, nil
 			}
 			reserved = r.FirstLSN
 		}
 	}
-	// Held before the write, so no flush can checkpoint past the entry
-	// between its write and the hold.
-	v.holdCheckpointBelow(v.store.NextLSN())
+	// Held before the write, so no flush can checkpoint past the inherited
+	// end between the write and the hold.
+	v.holdCheckpointBelow(max(v.store.NextLSN()-1, 1))
 	data, err := v.store.Read(0)
 	if err != nil {
 		return 0, fmt.Errorf("replication: epoch %d start: read LBA 0: %w", epoch, err)
@@ -377,7 +386,31 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 	v.epochStartEpoch = epoch
 	v.epochStartAcked = false
 	v.mu.Unlock()
+	go v.confirmEpochStart(epoch, lsn)
 	return lsn, nil
+}
+
+// epochStartConfirmInterval paces the volume's own barrier to its
+// epoch-start entry (confirmEpochStart).
+const epochStartConfirmInterval = 500 * time.Millisecond
+
+// confirmEpochStart issues the volume's own barrier to the epoch-start entry
+// (a Sync with no guest data) until an acknowledgement that counts releases
+// the checkpoint hold (Sync); it stops then, when a later epoch starts, or
+// when the volume closes.
+func (v *ReplicationVolume) confirmEpochStart(epoch, lsn uint64) {
+	for {
+		v.mu.Lock()
+		done := v.closed || v.epochStartAcked || v.epochStartEpoch != epoch
+		v.mu.Unlock()
+		if done {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = v.Sync(ctx, lsn) // releases the hold when the acknowledgement counts
+		cancel()
+		time.Sleep(epochStartConfirmInterval)
+	}
 }
 
 // holdCheckpointBelow holds the store's checkpoint below lsn (0 releases),
@@ -489,9 +522,12 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 	if err := waitForSyncAcks(ctx, mode, targetLSN, peerCount, localResult, results); err != nil {
 		return err
 	}
-	// The epoch-start entry is acknowledged: the checkpoint may pass it.
+	// The epoch-start entry is acknowledged: the checkpoint may pass it. In a
+	// replicated mode only an acknowledgement a peer took part in counts (with
+	// no peer attached, the count is vacuous).
 	v.mu.Lock()
-	release := v.epochStartLSN != 0 && targetLSN >= v.epochStartLSN && !v.epochStartAcked
+	release := v.epochStartLSN != 0 && targetLSN >= v.epochStartLSN && !v.epochStartAcked &&
+		(mode == DurabilityBestEffort || peerCount > 0)
 	if release {
 		v.epochStartAcked = true
 	}

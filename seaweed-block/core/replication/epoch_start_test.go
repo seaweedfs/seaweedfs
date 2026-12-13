@@ -110,10 +110,12 @@ func TestWriteEpochStartAfterAnUnsyncedEntryWrites(t *testing.T) {
 	}
 }
 
-// The checkpoint stays below the epoch-start entry until a Sync covering it
-// is acknowledged, through any number of flushes: a peer that attaches after
-// a flush still finds the entry in the WAL (its catch-up starts at or below
-// the entry, not behind a checkpoint that passed it). Then it is released.
+// The checkpoint stays below the inherited end (the epoch-start entry's LSN
+// - 1) while the entry is not acknowledged, through any number of flushes:
+// a survivor that attaches after a flush is caught up after that end, which
+// needs the checkpoint below it. Once the entry can be acknowledged (here:
+// the acknowledgement rule needs no peer), the volume's own barrier releases
+// the hold with no guest Sync.
 func TestWriteEpochStartHoldsTheCheckpointUntilAcknowledged(t *testing.T) {
 	store, err := storage.CreateWALStore(filepath.Join(t.TempDir(), "p.wal"), 64, 4096)
 	if err != nil {
@@ -133,6 +135,7 @@ func TestWriteEpochStartHoldsTheCheckpointUntilAcknowledged(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := NewReplicationVolume("vol-epoch-hold", store)
+	v.SetDurabilityMode(DurabilitySyncQuorum) // with no peer, nothing is acknowledged
 	v.SetEpochTable(table)
 	t.Cleanup(func() { _ = v.Close() })
 	if err := v.RebaseShipToStore(); err != nil {
@@ -142,24 +145,23 @@ func TestWriteEpochStartHoldsTheCheckpointUntilAcknowledged(t *testing.T) {
 	if err != nil || lsn != 4 {
 		t.Fatalf("WriteEpochStart = %d, %v; want lsn 4", lsn, err)
 	}
-	// The flusher checkpoints the inherited entries below it, and never the
-	// entry itself while it is unacknowledged.
+	// The flusher checkpoints the entries below the inherited end, and never
+	// that end while the entry is unacknowledged.
+	inherited := lsn - 1
 	deadline := time.Now().Add(10 * time.Second)
-	for store.CheckpointLSN() < lsn-1 && time.Now().Before(deadline) {
+	for store.CheckpointLSN() < inherited-1 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if cp := store.CheckpointLSN(); cp < lsn-1 {
-		t.Fatalf("checkpoint %d: the flusher did not reach the entries below %d in 10s", cp, lsn)
+	if cp := store.CheckpointLSN(); cp < inherited-1 {
+		t.Fatalf("checkpoint %d: the flusher did not reach the entries below %d in 10s", cp, inherited)
 	}
 	for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-		if cp := store.CheckpointLSN(); cp >= lsn {
-			t.Fatalf("checkpoint %d reached the unacknowledged epoch-start entry %d", cp, lsn)
+		if cp := store.CheckpointLSN(); cp >= inherited {
+			t.Fatalf("checkpoint %d reached the inherited end %d with the epoch-start entry %d unacknowledged", cp, inherited, lsn)
 		}
 	}
-	// A Sync covering it is acknowledged (no peers): the checkpoint may pass.
-	if err := v.Sync(context.Background(), 0); err != nil {
-		t.Fatal(err)
-	}
+	// The entry becomes acknowledgeable; no guest Sync is issued.
+	v.SetDurabilityMode(DurabilityBestEffort)
 	deadline = time.Now().Add(10 * time.Second)
 	for store.CheckpointLSN() < lsn && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
