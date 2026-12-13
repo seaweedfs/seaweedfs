@@ -1,9 +1,9 @@
 # Seaweed Block
 
-[![tag](https://img.shields.io/github/v/tag/seaweedfs/seaweed-block?sort=semver&label=release)](docs/releases/README.md)
-[![CI](https://github.com/seaweedfs/seaweed-block/actions/workflows/test.yml/badge.svg)](https://github.com/seaweedfs/seaweed-block/actions/workflows/test.yml)
-[![Go](https://img.shields.io/github/go-mod/go-version/seaweedfs/seaweed-block)](go.mod)
-[![License](https://img.shields.io/github/license/seaweedfs/seaweed-block)](LICENSE)
+[![tag](https://img.shields.io/github/v/tag/seaweedfs/seaweedfs?filter=seaweed-block%2F*&sort=semver&label=release)](docs/releases/README.md)
+[![CI](https://github.com/seaweedfs/seaweedfs/actions/workflows/block-test.yml/badge.svg)](https://github.com/seaweedfs/seaweedfs/actions/workflows/block-test.yml)
+[![Go](https://img.shields.io/github/go-mod/go-version/seaweedfs/seaweedfs?filename=seaweed-block%2Fgo.mod)](go.mod)
+[![License](https://img.shields.io/github/license/seaweedfs/seaweedfs)](LICENSE)
 [![Status: Beta](https://img.shields.io/badge/status-beta-orange)](#project-status)
 
 **Block storage for [SeaweedFS](https://github.com/seaweedfs/seaweedfs), in two modes.** **Beta:** v1.1.x is a
