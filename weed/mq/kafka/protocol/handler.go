@@ -978,7 +978,7 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 				bodyOffset += 1 // tagged fields byte
 			}
 
-			requestBody = messageBuf[bodyOffset:]
+			requestBody = messageBuf[min(bodyOffset, len(messageBuf)):]
 		} else {
 			// Parse header using flexible version utilities for other APIs
 			header, parsedRequestBody, parseErr := ParseRequestHeader(messageBuf)
