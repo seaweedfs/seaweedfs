@@ -83,8 +83,11 @@ type peerWorkQueue struct {
 	dequeues   uint64 // jobs the worker took off jobs, under mu
 	noProgress time.Duration
 	// testBeforeSlotWait (tests) runs in waitForSlot after the queue was
-	// found full, before the wait.
+	// found full and the window's timer started, before the wait.
 	testBeforeSlotWait func()
+	// testAfterDequeue (tests) runs in the worker after it took a job off
+	// jobs, before it publishes the dequeue.
+	testAfterDequeue func()
 
 	mu          sync.Mutex
 	closed      bool
@@ -233,11 +236,11 @@ func (q *peerWorkQueue) waitForSlot(ctx context.Context) error {
 	}
 	freed, seen := q.slotFreed, q.dequeues
 	q.mu.Unlock()
+	t := time.NewTimer(q.noProgress)
+	defer t.Stop()
 	if q.testBeforeSlotWait != nil {
 		q.testBeforeSlotWait()
 	}
-	t := time.NewTimer(q.noProgress)
-	defer t.Stop()
 	select {
 	case <-freed:
 		return nil
@@ -336,6 +339,9 @@ func (q *peerWorkQueue) run() {
 		case <-q.stop:
 			return
 		case work := <-q.jobs:
+			if q.testAfterDequeue != nil {
+				q.testAfterDequeue()
+			}
 			q.mu.Lock() // a slot freed: wake every enqueue waiting on it
 			q.dequeues++
 			close(q.slotFreed)
