@@ -24,6 +24,8 @@ import (
 func TestExecutor_FeedLiveWrite_EmittedOnlyWhenWritten(t *testing.T) {
 	primary := storage.NewBlockStore(8, 4096)
 	exec := NewBlockExecutor(primary, "127.0.0.1:1")
+	defer exec.Stop()
+	exec.WalShipperFor("r1").Stop() // the test drives the shipper
 	lineage := shipTestLineage()
 	session, err := exec.registerSession(lineage)
 	if err != nil {
@@ -114,7 +116,7 @@ func TestExecutor_FeedLiveWrite_EmittedReadsTheInstanceThatTookIt(t *testing.T) 
 			}
 		}
 	}()
-	_ = exec.WalShipperFor("r1")
+	exec.WalShipperFor("r1").Stop() // the hook below drops it from the registry
 	exec.SetWalShipperPostEmitHook("r1", func(uint64) {
 		exec.walShipperMu.Lock()
 		exec.walShippers["r1"] = &walShipperEntry{}
@@ -136,6 +138,7 @@ func TestExecutor_FeedLiveWrite_EmittedReadsTheInstanceThatTookIt(t *testing.T) 
 func TestRecoverySink_NotifyAppendWroteIsPerCall(t *testing.T) {
 	primary := memorywal.NewStore(8, 64)
 	e := NewBlockExecutor(primary, "127.0.0.1:0")
+	defer e.Stop()
 	const replicaID = "r1"
 	data := bytes.Repeat([]byte{0x5a}, 64)
 	for lba := uint32(0); lba < 2; lba++ {
@@ -154,7 +157,7 @@ func TestRecoverySink_NotifyAppendWroteIsPerCall(t *testing.T) {
 	for _, c := range []net.Conn{sessionPeer, steadyPeer} {
 		go func() { _, _ = io.Copy(io.Discard, c) }()
 	}
-	_ = e.WalShipperFor(replicaID)
+	e.WalShipperFor(replicaID).Stop() // a timer tick must not send lsn 3 before the push does
 	sink := NewRecoverySink(e, replicaID,
 		sessionConn, RecoveryLineage{SessionID: 77, Epoch: 1, EndpointVersion: 1, TargetLSN: 2},
 		steadyConn, RecoveryLineage{SessionID: 1, Epoch: 1, EndpointVersion: 1, TargetLSN: 1},
@@ -198,6 +201,7 @@ func TestRecoverySink_NotifyAppendWroteIsPerCall(t *testing.T) {
 func TestExecutor_TickWithoutConnectionDoesNotPassTheEntry(t *testing.T) {
 	primary := storage.NewBlockStore(8, 4096)
 	exec := NewBlockExecutor(primary, "127.0.0.1:1")
+	defer exec.Stop()
 	lineage := shipTestLineage()
 	session, err := exec.registerSession(lineage)
 	if err != nil {
@@ -229,6 +233,7 @@ func TestExecutor_TickWithoutConnectionDoesNotPassTheEntry(t *testing.T) {
 	}
 	// The tick finds the appended entry before any emit context exists.
 	shipper := exec.WalShipperFor("r1")
+	shipper.Stop() // the test drives the ticks
 	shipper.drainOpportunity()
 	if c := shipper.Cursor(); c >= lsn {
 		t.Fatalf("tick without a connection moved the cursor to %d over unsent lsn %d", c, lsn)
@@ -277,6 +282,7 @@ func TestPromotionSeededShipperTickBeforeFirstLiveWriteReachesTheReplica(t *test
 	if err := e.registerShipSessionForTest(lineage); err != nil {
 		t.Fatal(err)
 	}
+	e.WalShipperFor("r1").Stop() // the test drives the tick
 	ack, err := e.Barrier("r1", lineage, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -354,6 +360,7 @@ func TestExecutor_FailedWriteRetiresTheConnection(t *testing.T) {
 	bad := &halfWriteConn{Conn: broken}
 
 	shipper := exec.WalShipperFor("r1")
+	shipper.Stop() // the test drives the ticks
 	exec.updateWalShipperEmitContext("r1", bad, lineage, EmitProfileSteadyMsgShip)
 	shipper.drainOpportunity() // half a frame, then the error
 	shipper.drainOpportunity() // must not write a fresh frame after it
