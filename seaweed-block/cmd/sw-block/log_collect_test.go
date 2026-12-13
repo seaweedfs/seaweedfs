@@ -667,11 +667,11 @@ func TestLogCollectMissingDeclaredFileIsOnlyUnavailable(t *testing.T) {
 }
 
 // A declared process whose arguments cannot be read leaves its discovery
-// incomplete (off Linux they cannot be read at all); a process that is gone
-// holds nothing to discover and is only unavailable.
+// incomplete (off Linux they cannot be read at all; on Linux see
+// TestLogCollectGonePIDWithholdsEveryArtifact).
 func TestLogCollectUnreadablePIDWithholdsEveryArtifact(t *testing.T) {
 	if runtime.GOOS == "linux" {
-		t.Skip("off Linux a process's arguments cannot be read; on Linux a gone process is only unavailable")
+		t.Skip("off Linux a process's arguments cannot be read")
 	}
 	collectUnproven(t, "pid-planted-41102", "-pid 1")
 }

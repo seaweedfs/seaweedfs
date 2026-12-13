@@ -474,3 +474,55 @@ func TestLogCollectEmptyCommandLineWithholdsEveryArtifact(t *testing.T) {
 	}
 	collectUnproven(t, "empty-planted-8e02", fmt.Sprintf("-pid %d", pid))
 }
+
+// A credential a product process takes from its environment (the iSCSI
+// CHAP secret, when its flag is absent) is discovered too: a bare repeat of
+// it in a collected log is masked.
+func TestLogCollectFindsCredentialsInProcessEnvironment(t *testing.T) {
+	const secret = "chap-planted-61f0a2"
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	product := filepath.Join(t.TempDir(), "blockvolume")
+	if err := os.Symlink(exe, product); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(product, "-test.run=^TestLogCollectArgumentHelper$", "--", "--iscsi-chap-username", "u1")
+	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1", "SW_BLOCK_ISCSI_CHAP_SECRET="+secret)
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+	waitForProcessArg(t, child.Process.Pid, "--iscsi-chap-username")
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" chap "+secret+"\n"), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s' -pid %d", bundle, file, child.Process.Pid)}, &out, &errout)
+	if code != 3 || strings.Contains(out.String(), "redaction not proven") {
+		t.Fatalf("exit %d %q %s", code, &out, &errout)
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "file-001.log")); err != nil {
+		t.Fatalf("the log was not written: %v", err)
+	}
+	if n := bundleOccurrences(t, bundle, secret); n != 0 {
+		t.Fatalf("%d unredacted occurrences of the environment credential in the bundle", n)
+	}
+	// The environment is read for discovery only: none of it, not even an
+	// ordinary entry or a credential's name, reaches the bundle or manifest.
+	for _, s := range []string{"SWB_LOG_COLLECT_CHILD", "SW_BLOCK_ISCSI_CHAP_SECRET"} {
+		if n := bundleOccurrences(t, bundle, s); n != 0 {
+			t.Fatalf("environment content %s written %d times", s, n)
+		}
+	}
+}
+
+// A selected process that is gone cannot show its credentials, while its
+// earlier logs may still carry them: the source is unproven.
+func TestLogCollectGonePIDWithholdsEveryArtifact(t *testing.T) {
+	collectUnproven(t, "gone-planted-3b9d", "-pid 999999999")
+}
