@@ -35,6 +35,7 @@ type attributeCASFiler struct {
 	beforeUpdate       func(int, *filer_pb.Entry)
 	afterCommit        func()
 	updateErr          error
+	lostAnswers        int
 	lookupErr          error
 	missing            bool
 }
@@ -75,6 +76,10 @@ func (s *attributeCASFiler) UpdateEntry(ctx context.Context, req *filer_pb.Updat
 		s.mu.Unlock()
 		s.afterCommit()
 		s.mu.Lock()
+	}
+	if s.lostAnswers > 0 {
+		s.lostAnswers--
+		return nil, status.Error(codes.Unavailable, "answer lost")
 	}
 	return &filer_pb.UpdateEntryResponse{LogTsNs: 2000}, nil
 }
