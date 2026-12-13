@@ -1,6 +1,7 @@
 package volume
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -8,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"runtime"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -262,12 +265,15 @@ type Host struct {
 	// replayed only if nothing was applied since. Under epochStartRetryMu.
 	epochStartRetryMu   sync.Mutex
 	applySeq            uint64
+	seenEpoch           uint64 // the newest lineage a fact bumped applySeq at
+	seenEndpointVersion uint64
 	epochStartRetryFact *control.AssignmentFact
 	epochStartRetrySeq  uint64
 
-	// applyMu keeps a kept fact's replay apart from every other apply: held
-	// exclusively by a replay, shared by every other fact (applyFactAt).
-	applyMu sync.RWMutex
+	// applyMu applies one fact at a time (applyFactAt); applyHolder is the
+	// goroutine holding it (0: none), for the re-entrancy guard.
+	applyMu     sync.Mutex
+	applyHolder atomic.Uint64
 
 	// testBeforeEpochStartRetain and testAfterApplySeqCheck, when set
 	// (tests), run after a refused epoch start before its fact is kept, and
@@ -475,17 +481,39 @@ func (h *Host) storeLocalReadinessReplayFact(fact *control.AssignmentFact) {
 	h.readinessReplayMu.Unlock()
 }
 
-// noteApply takes the next apply sequence, unless expect is set and another
-// fact was applied since it (a replay of a kept fact that a newer one
-// superseded): then it reports false and nothing is applied.
-func (h *Host) noteApply(expect uint64) (uint64, bool) {
+// ErrReentrantApply is an apply started from inside an apply on the same
+// goroutine (a callback calling back synchronously): refused, never a
+// self-deadlock.
+var ErrReentrantApply = errors.New("blockvolume: re-entrant apply")
+
+// panicOnReentrantApply makes a re-entrant apply panic (tests) instead of
+// being refused with ErrReentrantApply on status and in the log (production).
+var panicOnReentrantApply = false
+
+// goroutineID is the calling goroutine's id, read from its stack header.
+func goroutineID() uint64 {
+	var buf [64]byte
+	b := buf[:runtime.Stack(buf[:], false)]
+	b = bytes.TrimPrefix(b, []byte("goroutine "))
+	if i := bytes.IndexByte(b, ' '); i > 0 {
+		b = b[:i]
+	}
+	id, _ := strconv.ParseUint(string(b), 10, 64)
+	return id
+}
+
+// noteApplyLineage takes the next apply sequence for a fact at (epoch,
+// endpoint version), unless it is older than the newest lineage seen: then
+// the sequence is returned unchanged (the fact writes nothing).
+func (h *Host) noteApplyLineage(epoch, endpointVersion uint64) uint64 {
 	h.epochStartRetryMu.Lock()
 	defer h.epochStartRetryMu.Unlock()
-	if expect != 0 && h.applySeq != expect {
-		return 0, false
+	if epoch < h.seenEpoch || (epoch == h.seenEpoch && endpointVersion < h.seenEndpointVersion) {
+		return h.applySeq
 	}
+	h.seenEpoch, h.seenEndpointVersion = epoch, endpointVersion
 	h.applySeq++
-	return h.applySeq, true
+	return h.applySeq
 }
 
 // staleApply reports whether a fact was applied since apply sequence expect.
@@ -1140,19 +1168,30 @@ func (h *Host) applyFact(fact *control.AssignmentFact) { h.applyFactAt(fact, 0) 
 // applyFactAt is applyFact; a non-zero expect is the apply sequence a kept
 // fact was taken at, and the fact is not applied if another was since.
 func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
-	// A kept fact's replay runs alone (applyMu held exclusively for its whole
-	// apply): it passes its apply-sequence check and runs to the end before
-	// any other fact starts, and none is in progress when it starts. Other
-	// facts take applyMu shared, so they still interleave with each other
-	// (their own guards order them), never with a replay. No caller holds a
-	// host lock while calling.
-	if expect != 0 {
-		h.applyMu.Lock()
-		defer h.applyMu.Unlock()
-	} else {
-		h.applyMu.RLock()
-		defer h.applyMu.RUnlock()
+	// One fact at a time (applyMu, exclusive for every apply): the stream, a
+	// kept fact's retry, the fence install and the readiness replay all apply
+	// through here, so no apply's installs interleave with another's (a
+	// same-generation store change is seen by no stale check). No caller holds
+	// a host lock while calling. An apply re-entered from inside one (a
+	// callback or hook calling back synchronously) is refused, never a
+	// self-deadlock.
+	g := goroutineID()
+	if h.applyHolder.Load() == g {
+		err := fmt.Errorf("%w: epoch %d from inside an apply on the same goroutine", ErrReentrantApply, fact.Epoch)
+		if panicOnReentrantApply {
+			panic(err.Error())
+		}
+		// Loud: on status as a role-admission failure, and in the log.
+		h.roleAdmissionFailed.Store(err.Error())
+		h.log.Printf("blockvolume: volume %s %v — NOT applied", h.cfg.VolumeID, err)
+		return
 	}
+	h.applyMu.Lock()
+	h.applyHolder.Store(g)
+	defer func() {
+		h.applyHolder.Store(0)
+		h.applyMu.Unlock()
+	}()
 	// A kept fact's replay is checked first, before anything is written: a
 	// stale one (another fact applied since it was kept) changes no gate
 	// (the ack profile, the store-readiness gate, the self assignment).
@@ -1160,6 +1199,13 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 		h.log.Printf("blockvolume: volume %s kept epoch %d fact superseded by a newer apply — not replayed", h.cfg.VolumeID, fact.Epoch)
 		return
 	}
+	// Supersession is recorded before the fact's first write of host state of
+	// any kind (from here on: the epoch seen, the format level, the gates, the
+	// readiness slot, the installs), so a fact that writes and then defers
+	// (local readiness) still makes an older kept fact stale. A fact older
+	// than the newest lineage seen writes nothing and does not bump: it must
+	// not make a kept newer fact stale.
+	applySeq := h.noteApplyLineage(fact.GetEpoch(), fact.GetEndpointVersion())
 	// Record the fact's epoch before it acts (see factEpochSeen).
 	h.selfFenceMu.Lock()
 	if fact.GetEpoch() > h.factEpochSeen {
@@ -1316,11 +1362,6 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	// the separate host-only decodeReplicaTargets path (not through
 	// AssignmentInfo), so the TestNoOtherAssignmentInfoConstruction
 	// AST fence stays green.
-	applySeq, current := h.noteApply(expect)
-	if !current {
-		h.log.Printf("blockvolume: volume %s kept epoch %d fact superseded by a newer apply — not replayed", h.cfg.VolumeID, fact.Epoch)
-		return
-	}
 	if hook := h.testAfterApplySeqCheck; hook != nil {
 		hook()
 	}

@@ -17,9 +17,10 @@ import (
 // is installed at first, so a primary admission's epoch start is refused and
 // its fact kept for the retry.
 type retryRig struct {
-	h     *Host
-	rv    *replication.ReplicationVolume
-	addrs [2]string
+	h       *Host
+	rv      *replication.ReplicationVolume
+	primary *storage.WALStore
+	addrs   [2]string
 }
 
 func newRetryRig(t *testing.T) *retryRig {
@@ -38,7 +39,7 @@ func newRetryRig(t *testing.T) *retryRig {
 	if _, err := primary.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	r := &retryRig{}
+	r := &retryRig{primary: primary}
 	for i := range r.addrs {
 		s, err := storage.CreateWALStore(filepath.Join(dir, "r"+string(rune('a'+i))+".wal"), 64, 4096)
 		if err != nil {
@@ -86,10 +87,15 @@ func storeID(b byte) []byte { return bytes.Repeat([]byte{b}, 16) }
 
 // line is the primary fact at epoch 2 with one peer.
 func line(gen uint64, peer, addr string, ev uint64, store []byte) *control.AssignmentFact {
-	f := primaryLine(2)
+	return lineAt(2, gen, peer, addr, ev, store)
+}
+
+// lineAt is the primary fact at epoch with one peer.
+func lineAt(epoch, gen uint64, peer, addr string, ev uint64, store []byte) *control.AssignmentFact {
+	f := primaryLine(epoch)
 	f.PrimaryKind = control.PrimaryKind_PRIMARY_KIND_FORCED // no probe evidence needed for this test
 	f.PeerSetGeneration = gen
-	f.Peers = []*control.ReplicaDescriptor{{ReplicaId: peer, DataAddr: addr, CtrlAddr: addr, Epoch: 2, EndpointVersion: ev, StoreId: store}}
+	f.Peers = []*control.ReplicaDescriptor{{ReplicaId: peer, DataAddr: addr, CtrlAddr: addr, Epoch: epoch, EndpointVersion: ev, StoreId: store}}
 	return f
 }
 
@@ -222,5 +228,49 @@ func TestAStaleReplayLeavesTheAdmissionGates(t *testing.T) {
 	}
 	if got, _ := r.rv.PeerExpectedStore("r2"); got != storage.StoreIDFromBytes(storeID(0xbb)) {
 		t.Fatalf("the stale replay restored expected store %x; want the replacement bb..", got[:2])
+	}
+}
+
+// A newer fact that writes its gates and then defers (local readiness
+// blocked) still supersedes an older kept fact: the older one's retry is
+// stale and changes no gate.
+func TestADeferredNewerFactMakesAKeptReplayStale(t *testing.T) {
+	r := newRetryRig(t)
+	older := line(1, "r2", r.addrs[0], 1, storeID(0xaa)) // the host's own ack profile
+	r.h.applyFact(older)                                 // refused (no epoch table yet), kept
+	if r.h.epochStartRetryFact == nil {
+		t.Fatal("the refused fact was not kept")
+	}
+	r.installTable(t)
+	r.h.BlockLocalReadiness("test: recovery pending")
+	newer := line(1, "r2", r.addrs[0], 1, storeID(0xbb))
+	newer.AckProfile = "sync-quorum" // another profile: the line is refused service
+	r.h.applyFact(newer)             // writes the refusal, then defers on readiness
+	refusal := r.h.AckProfileRefusal()
+	if refusal == "" {
+		t.Fatal("the deferred newer fact set no ack-profile refusal")
+	}
+	r.h.retryEpochStart()
+	if got := r.h.AckProfileRefusal(); got != refusal {
+		t.Fatalf("the older kept fact's retry changed the refusal to %q while a newer fact had deferred; want %q kept", got, refusal)
+	}
+}
+
+// The negative control: a late older fact, rejected without writing
+// anything, does not make a kept newer fact stale; the newer fact's retry
+// still replays and writes its epoch-start entry.
+func TestALateOlderFactLeavesAKeptNewerReplayable(t *testing.T) {
+	r := newRetryRig(t)
+	kept := lineAt(3, 2, "r2", r.addrs[0], 1, storeID(0xcc))
+	r.h.applyFact(kept) // refused (no epoch table yet), kept
+	if r.h.epochStartRetryFact == nil {
+		t.Fatal("the refused fact was not kept")
+	}
+	r.h.applyFact(lineAt(2, 1, "r2", r.addrs[0], 1, storeID(0xaa))) // late, older: rejected
+	r.installTable(t)
+	before := r.primary.NextLSN()
+	r.h.retryEpochStart()
+	if after := r.primary.NextLSN(); after != before+1 {
+		t.Fatalf("next lsn %d -> %d after the kept fact's retry; want its epoch-start entry written (+1)", before, after)
 	}
 }
