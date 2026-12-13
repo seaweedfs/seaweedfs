@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/placement"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/assert"
@@ -64,11 +65,44 @@ func listedAt(dn *master_pb.DataNodeInfo) wdclient.Location {
 	return wdclient.Location{Url: dn.Address, PublicUrl: dn.Address, DataCenter: "dc1", GrpcPort: int(dn.GrpcPort)}
 }
 
-func locationUrls(locations []wdclient.Location) (urls []string) {
-	for _, loc := range locations {
-		urls = append(urls, loc.Url)
-	}
-	return
+func withReplication(t *testing.T, r *VolumeReplica, replication string) *VolumeReplica {
+	rp, err := super_block.NewReplicaPlacementFromString(replication)
+	require.NoError(t, err)
+	r.info.ReplicaPlacement = uint32(rp.Byte())
+	return r
+}
+
+func TestTierMoveNeedsTheMasterClientToLocateTheReplicasTheTopologyLists(t *testing.T) {
+	a, b := nodeWithId("hot-a", "10.0.0.1:8080"), nodeWithId("hot-b", "10.0.0.4:8080")
+	both := []*VolumeReplica{replicaOn(a, "r1", ""), replicaOn(b, "r2", "")}
+	require.NoError(t, checkReplicaSet([]wdclient.Location{listedAt(b), listedAt(a)}, both))
+
+	// hot-b registered again after the topology was read
+	err := checkReplicaSet([]wdclient.Location{listedAt(a), listedAt(b)}, both[:1])
+	require.ErrorContains(t, err, "the topology read at the start lists its replicas on [10.0.0.1:8080], the master client now locates them on [10.0.0.1:8080 10.0.0.4:8080]")
+}
+
+func TestTierMoveWantsEveryReplicaItsReplicationAsksFor(t *testing.T) {
+	a, b := nodeWithId("hot-a", "10.0.0.1:8080"), nodeWithId("hot-b", "10.0.0.4:8080")
+	both := []*VolumeReplica{withReplication(t, replicaOn(a, "r1", ""), "010"), withReplication(t, replicaOn(b, "r2", ""), "010")}
+	require.NoError(t, checkReplicaCount(both))
+
+	// hot-b is restarting: neither the topology nor the master client has it
+	require.ErrorContains(t, checkReplicaCount(both[:1]), "only 1 of the 2 replicas its replication asks for are registered")
+
+	// the replicas disagree on the replication: the move waits for the larger one
+	mixed := []*VolumeReplica{withReplication(t, replicaOn(a, "r1", ""), "000"), withReplication(t, replicaOn(b, "r2", ""), "011")}
+	require.ErrorContains(t, checkReplicaCount(mixed), "only 2 of the 3 replicas")
+}
+
+func TestTierMoveTakesAVolumeWithoutReplicationFromItsOnlyReplica(t *testing.T) {
+	a := nodeWithId("hot-a", "10.0.0.1:8080")
+	require.NoError(t, checkReplicaCount([]*VolumeReplica{withReplication(t, replicaOn(a, "r1", ""), "000")}))
+}
+
+func TestLocationUrlsAreSortedForComparison(t *testing.T) {
+	a, b := nodeWithId("hot-a", "10.0.0.1:8080"), nodeWithId("hot-b", "10.0.0.4:8080")
+	assert.Equal(t, locationUrls([]wdclient.Location{listedAt(a), listedAt(b)}), locationUrls([]wdclient.Location{listedAt(b), listedAt(a)}))
 }
 
 func TestDataNodeUrlIsTheAddressReplicasAreListedUnder(t *testing.T) {
