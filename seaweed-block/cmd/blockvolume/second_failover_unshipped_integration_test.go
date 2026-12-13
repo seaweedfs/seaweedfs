@@ -389,12 +389,16 @@ func secondFailoverUnshipped(t *testing.T, unshipped int) {
 //  2. Y is promoted at 2 among the other two and killed at once; two blocks
 //     0x22 are written at LBA 0 into its store while it is down (unshipped,
 //     epoch 2).
-//  3. r1 restarts; the epoch-3 round fences r1 and Z. On the epoch-3
-//     primary, LBA 0 is read and a guest Sync (no new write) is issued.
-//  4. If that Sync is acknowledged, what was read is acknowledged. The
-//     epoch-3 primary is killed and Y restarts; whoever is promoted at 4
-//     must read the same bytes at LBA 0. A refused Sync acknowledged
-//     nothing (and is logged).
+//  3. r1 restarts; the epoch-3 round fences r1 and Z. Once the other
+//     survivor is healthy behind the epoch-3 primary (a catch-up or a
+//     rebuild), LBA 0 is read and a guest Sync (no new write) is issued;
+//     it must be acknowledged, so what was read is acknowledged.
+//  4. The epoch-3 primary is killed and Y restarts; whoever is promoted at
+//     4 must read the same bytes at LBA 0.
+//
+// A run in which the survivor never becomes healthy, or the Sync is not
+// acknowledged, exercises no acknowledgement and fails as not reached (it
+// would pass the same way with or without the fix).
 func TestFigureEightKeepsAnInheritedEntryAcknowledgedAfterAPromotion(t *testing.T) {
 	c := startRF3SyncQuorum(t, 40)
 
@@ -427,10 +431,11 @@ func TestFigureEightKeepsAnInheritedEntryAcknowledgedAfterAPromotion(t *testing.
 			r3 = o
 		}
 	}
-	// The Sync needs the other survivor caught up behind the epoch-3 primary
-	// (K = 1 of 2 peers, the third is down): wait for it, bounded.
-	if ok, last := peersHealthyWithin(p3.status, 3, 60*time.Second, r3.rid); !ok {
-		t.Logf("%s is not healthy behind %s at epoch 3 after 60s (last: %.300s)", r3.rid, p3.rid, last)
+	// The Sync needs the other survivor healthy behind the epoch-3 primary
+	// (K = 1 of 2 peers, the third is down): a catch-up, or a rebuild of a
+	// survivor whose log diverged.
+	if ok, last := peersHealthyWithin(p3.status, 3, 240*time.Second, r3.rid); !ok {
+		t.Fatalf("scenario not reached: %s never healthy behind %s at epoch 3 in 240s (last: %.300s)", r3.rid, p3.rid, last)
 	}
 	cp := dialNVMe(t, p3.nvme, plannedHandoffNQN)
 	read := cp.read(t, 0, 4096)
@@ -444,8 +449,7 @@ func TestFigureEightKeepsAnInheritedEntryAcknowledgedAfterAPromotion(t *testing.
 	}
 	cp.close()
 	if syncErr != nil {
-		t.Logf("the epoch-3 Sync on %s was not acknowledged (%v): nothing was acknowledged through the inherited entry", p3.rid, syncErr)
-		return
+		t.Fatalf("scenario not reached: the epoch-3 Sync on %s was not acknowledged with %s healthy (%v)", p3.rid, r3.rid, syncErr)
 	}
 	t.Logf("the epoch-3 Sync on %s was acknowledged with LBA 0 = %#x (the other survivor: %s)", p3.rid, read[0], r3.rid)
 
