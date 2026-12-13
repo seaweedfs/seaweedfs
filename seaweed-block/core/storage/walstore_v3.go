@@ -1575,6 +1575,9 @@ func (s *WALStore) persistCheckpointV3(highestLSN, recoveryGen uint64) error {
 		return nil
 	}
 	checkpoint := min(highestLSN, v.wack.Load())
+	if hold := s.ckptHoldBelow.Load(); hold > 0 {
+		checkpoint = min(checkpoint, hold-1)
+	}
 	if checkpoint <= v.pub.current().CheckpointLSN {
 		return nil
 	}

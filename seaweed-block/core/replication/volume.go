@@ -135,6 +135,7 @@ type ReplicationVolume struct {
 	// served (WriteEpochStart); no Sync is acknowledged below it.
 	// epochStartEpoch is the epoch it was written for.
 	epochStartLSN, epochStartEpoch uint64
+	epochStartAcked                bool // a Sync covering epochStartLSN was acknowledged
 
 	inflightLSN uint64
 	pending     map[uint64]*orderedLocalWrite
@@ -293,10 +294,14 @@ func (v *ReplicationVolume) LocalPrimaryEvidence() (EpochTableStatus, uint64, er
 // There is no WAL entry without guest data, so the entry rewrites LBA 0
 // with its current bytes (zeros when it was never written or is trimmed):
 // the guest's data is unchanged, and it ships as an ordinary entry of this
-// epoch, which creates the epoch's row on the replicas. It is skipped on
-// an empty store (nothing is inherited, so the first guest write is this
-// epoch's first entry; a volume's creation writes nothing before its
-// replicas' stores are learned), when the epoch already has an entry at or
+// epoch, which creates the epoch's row on the replicas. Until a Sync covering
+// it is acknowledged, the store's checkpoint is held below it, so a peer
+// that attaches later still catches up from the WAL (a checkpoint past it
+// would leave the peer behind the retained tail, needing a rebuild). It is
+// skipped when the store holds no entry at all (nothing is inherited,
+// synced or not, so the first guest write is this epoch's first entry; a
+// volume's creation writes nothing before its replicas' stores are
+// learned), when the epoch already has an entry at or
 // below the durable end (a restart
 // into the same epoch after it wrote; that entry becomes the Sync floor) or
 // was written for this epoch by this process. A row reserved above the end
@@ -311,8 +316,8 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 	if err != nil {
 		return 0, fmt.Errorf("replication: epoch %d start: local sync: %w", epoch, err)
 	}
-	if end == 0 {
-		return 0, nil
+	if v.store.NextLSN() == 1 {
+		return 0, nil // no entry at all
 	}
 	v.mu.Lock()
 	t, done := v.epochs, v.epochStartEpoch == epoch
@@ -337,12 +342,17 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 					v.epochStartLSN = r.FirstLSN
 				}
 				v.epochStartEpoch = epoch
+				v.epochStartAcked = false
 				v.mu.Unlock()
+				v.holdCheckpointBelow(r.FirstLSN)
 				return 0, nil
 			}
 			reserved = r.FirstLSN
 		}
 	}
+	// Held before the write, so no flush can checkpoint past the entry
+	// between its write and the hold.
+	v.holdCheckpointBelow(v.store.NextLSN())
 	data, err := v.store.Read(0)
 	if err != nil {
 		return 0, fmt.Errorf("replication: epoch %d start: read LBA 0: %w", epoch, err)
@@ -365,8 +375,17 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 		v.epochStartLSN = lsn
 	}
 	v.epochStartEpoch = epoch
+	v.epochStartAcked = false
 	v.mu.Unlock()
 	return lsn, nil
+}
+
+// holdCheckpointBelow holds the store's checkpoint below lsn (0 releases),
+// when the store has a checkpoint.
+func (v *ReplicationVolume) holdCheckpointBelow(lsn uint64) {
+	if h, ok := v.store.(storage.CheckpointHolder); ok {
+		h.HoldCheckpointBelow(lsn)
+	}
 }
 
 // reconcilePeer asks the peer for its (last data epoch, end) in a barrier
@@ -467,7 +486,20 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 	defer func() {
 		v.syncDuration.Add(replicationDurationNanos(time.Since(start)))
 	}()
-	return waitForSyncAcks(ctx, mode, targetLSN, peerCount, localResult, results)
+	if err := waitForSyncAcks(ctx, mode, targetLSN, peerCount, localResult, results); err != nil {
+		return err
+	}
+	// The epoch-start entry is acknowledged: the checkpoint may pass it.
+	v.mu.Lock()
+	release := v.epochStartLSN != 0 && targetLSN >= v.epochStartLSN && !v.epochStartAcked
+	if release {
+		v.epochStartAcked = true
+	}
+	v.mu.Unlock()
+	if release {
+		v.holdCheckpointBelow(0)
+	}
+	return nil
 }
 
 // UpdateReplicaSet applies the authoritative replica set from a master

@@ -65,3 +65,35 @@ func TestWALStoreV3RetentionCompatibilityMatrix(t *testing.T) {
 		}
 	}
 }
+
+// A checkpoint hold keeps a forced flush's checkpoint below the held LSN, a
+// release lets the next flush pass it, and a hold never lowers a checkpoint
+// already above it.
+func TestWALStoreV3CheckpointHoldBelow(t *testing.T) {
+	s, _ := newMappedCheckpointStoreV3(t)
+	for i := 1; i <= 5; i++ {
+		writeSynced(t, s, uint32(i), uint32(i))
+	}
+	s.HoldCheckpointBelow(4)
+	if err := s.flusher.flushOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if cp := s.CheckpointLSN(); cp != 3 {
+		t.Fatalf("checkpoint=%d with a hold below 4; want 3", cp)
+	}
+	s.HoldCheckpointBelow(0)
+	if err := s.flusher.flushOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if cp := s.CheckpointLSN(); cp != 5 {
+		t.Fatalf("checkpoint=%d after the release; want 5", cp)
+	}
+	s.HoldCheckpointBelow(2)
+	writeSynced(t, s, 6, 6)
+	if err := s.flusher.flushOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if cp := s.CheckpointLSN(); cp != 5 {
+		t.Fatalf("checkpoint=%d with a hold below 2 over a checkpoint of 5; want 5 (not lowered, not advanced)", cp)
+	}
+}

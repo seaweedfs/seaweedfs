@@ -141,6 +141,10 @@ type WALStore struct {
 	// §6 + INV-RECYCLE-GATED-BY-MIN-ACTIVE-PIN.
 	recycleFloorSrc RecycleFloorSource
 
+	// ckptHoldBelow, when non-zero, keeps the checkpoint below that LSN
+	// (HoldCheckpointBelow).
+	ckptHoldBelow atomic.Uint64
+
 	syncs atomic.Uint64 // completed logical Sync calls (test/diagnostic)
 	instr writeInstrumentation
 
@@ -996,6 +1000,16 @@ func (s *WALStore) SetRecycleFloorSource(src RecycleFloorSource) {
 	defer s.mu.Unlock()
 	s.recycleFloorSrc = src
 }
+
+// HoldCheckpointBelow keeps the checkpoint below lsn, so the entries from
+// lsn up stay in the WAL for a peer's catch-up; 0 releases it. A checkpoint
+// already at or above lsn is not lowered.
+//
+// Called by: the replication volume, while its epoch-start entry is not
+// yet acknowledged on K replicas.
+//
+// Implements storage.CheckpointHolder.
+func (s *WALStore) HoldCheckpointBelow(lsn uint64) { s.ckptHoldBelow.Store(lsn) }
 
 func (s *WALStore) SetRecoveryRetentionLSNs(n uint64) {
 	s.mu.Lock()

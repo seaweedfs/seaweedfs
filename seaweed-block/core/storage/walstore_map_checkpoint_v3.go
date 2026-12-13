@@ -142,6 +142,9 @@ func (s *WALStore) persistOwnedMapCheckpointV3(highestLSN, recoveryGen uint64) e
 		return err
 	}
 	cp := min(highestLSN, v.wack.Load())
+	if hold := s.ckptHoldBelow.Load(); hold > 0 {
+		cp = min(cp, hold-1)
+	}
 	s.mu.RLock()
 	floorSource := s.recycleFloorSrc
 	s.mu.RUnlock()

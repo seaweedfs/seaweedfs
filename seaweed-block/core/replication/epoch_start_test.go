@@ -3,7 +3,9 @@ package replication
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/transport"
@@ -68,9 +70,9 @@ func TestWriteEpochStartRewritesLBA0AtTheReservedRow(t *testing.T) {
 	}
 }
 
-// An empty store (a volume's creation) inherits nothing: nothing is
-// written, and no Sync floor is set, even with the epoch's row reserved at
-// LSN 1 (the first guest write takes it).
+// A store with no entry at all (a volume's creation) inherits nothing:
+// nothing is written, and no Sync floor is set, even with the epoch's row
+// reserved at LSN 1 (the first guest write takes it).
 func TestWriteEpochStartOnAnEmptyStoreWritesNothing(t *testing.T) {
 	v, store := epochStartVolume(t, 0, nil, []transport.EpochRow{{Epoch: 1, FirstLSN: 1}})
 	lsn, err := v.WriteEpochStart(context.Background(), 1)
@@ -85,6 +87,85 @@ func TestWriteEpochStartOnAnEmptyStoreWritesNothing(t *testing.T) {
 	v.mu.Unlock()
 	if floor != 0 {
 		t.Fatalf("Sync floor %d; want 0", floor)
+	}
+}
+
+// An entry written but not yet synced is inherited too (a later Sync could
+// acknowledge it): the store is not empty, so the start entry is written.
+// (A guard: WriteEpochStart syncs the store first, so a durable-end test
+// would see this entry as well.)
+func TestWriteEpochStartAfterAnUnsyncedEntryWrites(t *testing.T) {
+	v, store := epochStartVolume(t, 0, nil, []transport.EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 2}})
+	data := bytes.Repeat([]byte{0x77}, 4096)
+	first, err := store.Write(5, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Observe(context.Background(), 5, first, data); err != nil { // as every guest write is
+		t.Fatal(err)
+	}
+	lsn, err := v.WriteEpochStart(context.Background(), 2)
+	if err != nil || lsn != 2 {
+		t.Fatalf("WriteEpochStart = %d, %v; want lsn 2 after an unsynced entry", lsn, err)
+	}
+}
+
+// The checkpoint stays below the epoch-start entry until a Sync covering it
+// is acknowledged, through any number of flushes: a peer that attaches after
+// a flush still finds the entry in the WAL (its catch-up starts at or below
+// the entry, not behind a checkpoint that passed it). Then it is released.
+func TestWriteEpochStartHoldsTheCheckpointUntilAcknowledged(t *testing.T) {
+	store, err := storage.CreateWALStore(filepath.Join(t.TempDir(), "p.wal"), 64, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	for i := 1; i <= 3; i++ {
+		if _, err := store.Write(uint32(i), bytes.Repeat([]byte{byte(i)}, 4096)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	table, _ := transport.LoadEpochTable("", "vol-epoch-hold")
+	if err := table.Replace([]transport.EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	v := NewReplicationVolume("vol-epoch-hold", store)
+	v.SetEpochTable(table)
+	t.Cleanup(func() { _ = v.Close() })
+	if err := v.RebaseShipToStore(); err != nil {
+		t.Fatal(err)
+	}
+	lsn, err := v.WriteEpochStart(context.Background(), 2)
+	if err != nil || lsn != 4 {
+		t.Fatalf("WriteEpochStart = %d, %v; want lsn 4", lsn, err)
+	}
+	// The flusher checkpoints the inherited entries below it, and never the
+	// entry itself while it is unacknowledged.
+	deadline := time.Now().Add(10 * time.Second)
+	for store.CheckpointLSN() < lsn-1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if cp := store.CheckpointLSN(); cp < lsn-1 {
+		t.Fatalf("checkpoint %d: the flusher did not reach the entries below %d in 10s", cp, lsn)
+	}
+	for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if cp := store.CheckpointLSN(); cp >= lsn {
+			t.Fatalf("checkpoint %d reached the unacknowledged epoch-start entry %d", cp, lsn)
+		}
+	}
+	// A Sync covering it is acknowledged (no peers): the checkpoint may pass.
+	if err := v.Sync(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for store.CheckpointLSN() < lsn && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if cp := store.CheckpointLSN(); cp < lsn {
+		t.Fatalf("checkpoint %d still below the acknowledged epoch-start entry %d", cp, lsn)
 	}
 }
 
