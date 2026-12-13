@@ -627,6 +627,18 @@ func (p *ReplicaPeer) ShipEntry(ctx context.Context, lineage transport.RecoveryL
 	}
 }
 
+// emittedFrames is the number of frames this peer's executor has shipped to
+// it (0 without an executor): the peer queue's in-job progress.
+func (p *ReplicaPeer) emittedFrames() uint64 {
+	p.mu.Lock()
+	ex, id := p.executor, p.target.ReplicaID
+	p.mu.Unlock()
+	if ex == nil {
+		return 0
+	}
+	return ex.EmittedFrames(id)
+}
+
 func (p *ReplicaPeer) shipEntry(ctx context.Context, lineage transport.RecoveryLineage, lba uint32, lsn uint64, data []byte) error {
 	_ = lineage // peer-owned lineage; caller param is informational.
 	if err := ctx.Err(); err != nil {

@@ -926,6 +926,18 @@ func (e *BlockExecutor) PublishDegraded(replicaID string, reason string) {
 //
 // Concurrent calls for the same replicaID linearize through
 // walShipperMu; all callers observe the same instance.
+// EmittedFrames is the number of frames replicaID's shipper has sent (0
+// before it exists): a monotone mark of shipping progress to the replica.
+func (e *BlockExecutor) EmittedFrames(replicaID string) uint64 {
+	e.walShipperMu.Lock()
+	entry := e.walShippers[replicaID]
+	e.walShipperMu.Unlock()
+	if entry == nil || entry.shipper == nil {
+		return 0
+	}
+	return entry.shipper.EmittedFrames()
+}
+
 func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 	e.walShipperMu.Lock()
 	defer e.walShipperMu.Unlock()

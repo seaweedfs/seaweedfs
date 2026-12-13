@@ -261,6 +261,9 @@ type WalShipper struct {
 	// spam.
 	lagSample       atomic.Uint64
 	saturationFired atomic.Bool
+	// emitted counts the frames this shipper has sent (emit returned nil):
+	// the peer's shipping progress, also inside one long feed or scan.
+	emitted atomic.Uint64
 
 	// PrimaryLiveTail observability (§IV.2.1, slice marker-only stage).
 	// firstLiveEmitted is set on the first EmitKindLive emit in this
@@ -313,6 +316,10 @@ func NewWalShipper(replicaID string, head HeadSource, substrate storage.LogicalS
 // (no emit) and only does work once Activate / StartSession run AND
 // the executor installs a non-nil emit context (conn). Stop the
 // goroutine via (*WalShipper).Stop().
+// EmittedFrames is the number of frames this shipper has sent: a monotone
+// mark of its shipping progress.
+func (s *WalShipper) EmittedFrames() uint64 { return s.emitted.Load() }
+
 func NewWalShipperWithOptions(replicaID string, head HeadSource, substrate storage.LogicalStorage, emit EmitFunc, cfg WalShipperConfig) *WalShipper {
 	if cfg.IdleSleep <= 0 {
 		cfg.IdleSleep = 5 * time.Millisecond
@@ -321,12 +328,18 @@ func NewWalShipperWithOptions(replicaID string, head HeadSource, substrate stora
 		replicaID: replicaID,
 		head:      head,
 		substrate: substrate,
-		emit:      emit,
 		cfg:       cfg,
 		mode:      ModeIdle,
 		nudgeCh:   make(chan struct{}, 1),
 		stopCh:    make(chan struct{}),
 		timerDone: make(chan struct{}),
+	}
+	s.emit = func(kind EmitKind, lba uint32, lsn uint64, data []byte) error {
+		if err := emit(kind, lba, lsn, data); err != nil {
+			return err
+		}
+		s.emitted.Add(1)
+		return nil
 	}
 	if cfg.DisableTimerDrain {
 		// Tests that need manual DrainBacklog control set this. The

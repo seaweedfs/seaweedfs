@@ -88,6 +88,7 @@ type peerWorkQueue struct {
 	// sent - len(jobs) is, under mu, exactly the jobs the worker has taken
 	// off jobs (published or not): the queue's progress.
 	sent       uint64
+	saturating bool // saturate decided and is invalidating the peer, under mu
 	noProgress time.Duration
 	// testBeforeSlotWait (tests) runs in waitForSlot after the queue was
 	// found full and the window's timer started, before the wait.
@@ -135,6 +136,7 @@ func newPeerWorkQueue(peer *ReplicaPeer, depth int) *peerWorkQueue {
 		},
 		learnStore: peer.learnStore,
 		invalidate: peer.Invalidate,
+		progress:   peer.emittedFrames,
 	})
 }
 
@@ -226,6 +228,17 @@ func (q *peerWorkQueue) tryEnqueue(work peerWork) (depth int, full bool, err err
 // takenLocked is the number of jobs the worker has taken off jobs; q.mu held.
 func (q *peerWorkQueue) takenLocked() uint64 { return q.sent - uint64(len(q.jobs)) }
 
+// progressLocked is the queue's progress mark: the jobs the worker has
+// taken, plus the frames the peer's shipping sent inside them (a long job
+// that keeps sending is a worker that can step); q.mu held.
+func (q *peerWorkQueue) progressLocked() uint64 {
+	p := q.takenLocked()
+	if q.ops.progress != nil {
+		p += q.ops.progress()
+	}
+	return p
+}
+
 // hasRoom reports whether an enqueue would not wait: a free slot, or a
 // terminal queue (whose enqueue returns its error at once).
 func (q *peerWorkQueue) hasRoom() bool {
@@ -249,7 +262,7 @@ func (q *peerWorkQueue) waitForSlot(ctx context.Context) error {
 		q.mu.Unlock()
 		return nil
 	}
-	freed, seen := q.slotFreed, q.takenLocked()
+	freed, seen := q.slotFreed, q.progressLocked()
 	q.mu.Unlock()
 	t := time.NewTimer(q.noProgress)
 	defer t.Stop()
@@ -271,11 +284,13 @@ func (q *peerWorkQueue) waitForSlot(ctx context.Context) error {
 }
 
 // saturate makes a full queue terminal with ErrPeerQueueSaturated and
-// invalidates the peer, if the worker took no job since the waiter saw
-// seen taken (takenLocked) and the waiter's caller has not given up: a
+// invalidates the peer, if the queue made no progress since the waiter saw
+// mark seen (progressLocked) and the waiter's caller has not given up: a
 // cancelled caller ends with ctx's error and never saturates; a queue that
-// made progress or has room by then, or is already terminal, is left as it
-// is. All of it is decided under mu, with every send.
+// progressed or has room by then, or is already terminal or saturating, is
+// left as it is. For the volume it is one step: the peer is invalidated
+// before the queue turns terminal, so a terminal saturated queue never has
+// a healthy peer (replaceTerminalPeerQueueLocked replaces only that).
 func (q *peerWorkQueue) saturate(ctx context.Context, seen uint64) error {
 	q.mu.Lock()
 	if err := ctx.Err(); err != nil {
@@ -287,21 +302,31 @@ func (q *peerWorkQueue) saturate(ctx context.Context, seen uint64) error {
 		q.mu.Unlock()
 		return err
 	}
-	if q.takenLocked() != seen || len(q.jobs) < cap(q.jobs) {
+	err := fmt.Errorf("%w: peer %s depth %d", ErrPeerQueueSaturated, q.peerID, cap(q.jobs))
+	if q.saturating {
+		q.mu.Unlock()
+		return err
+	}
+	if q.progressLocked() != seen || len(q.jobs) < cap(q.jobs) {
 		q.mu.Unlock()
 		return nil
 	}
-	err := fmt.Errorf("%w: peer %s depth %d", ErrPeerQueueSaturated, q.peerID, cap(q.jobs))
-	q.closed = true
-	q.terminalErr = err
-	q.cancel()
+	q.saturating = true
 	q.mu.Unlock()
 	if q.testSaturating != nil {
 		q.testSaturating()
 	}
 	if q.ops.invalidate != nil {
-		q.ops.invalidate(err.Error())
+		q.ops.invalidate(err.Error()) // the peer first
 	}
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		q.terminalErr = err
+		q.cancel()
+	}
+	err = q.closedErrorLocked()
+	q.mu.Unlock()
 	return err
 }
 
