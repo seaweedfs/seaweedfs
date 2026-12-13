@@ -920,7 +920,6 @@ func (p *ReplicaPeer) setRequireAttest() {
 	p.mu.Unlock()
 }
 
-// setExpectedStore replaces the store the master recorded for this peer.
 // setExpectedStore records the store the master recorded for the peer and
 // reports whether it changed.
 func (p *ReplicaPeer) setExpectedStore(id storage.StoreID) bool {
