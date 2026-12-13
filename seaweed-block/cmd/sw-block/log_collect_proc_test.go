@@ -128,3 +128,21 @@ func TestReadBundleProcessRefusesAfterTheBudget(t *testing.T) {
 		t.Fatalf("spent budget: err=%v reads=%d, want errBundleProcLate and no read", err, g.reads.Load())
 	}
 }
+
+// An environment can hold one name twice; which value a program takes
+// depends on how it reads it. Every value is discovered.
+func TestReadBundleProcessDiscoversEveryValueOfARepeatedName(t *testing.T) {
+	f := productProc()
+	f.files["/proc/4242/environ"] = "SW_BLOCK_ISCSI_CHAP_SECRET=first-planted\x00SW_BLOCK_ISCSI_CHAP_SECRET=second-planted\x00"
+	f.install(t)
+	_, env, err := readBundleProcess(context.Background(), "4242")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &bundleRedactor{secrets: map[string]bool{}}
+	r.discover(env)
+	out := r.redactText("first-planted second-planted")
+	if strings.Contains(out, "first-planted") || strings.Contains(out, "second-planted") {
+		t.Fatalf("a repeated name kept one value: %q", out)
+	}
+}
