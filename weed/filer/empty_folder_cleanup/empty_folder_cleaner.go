@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -135,6 +136,7 @@ func NewEmptyFolderCleaner(filer FilerOperations, lockRing *lock_manager.LockRin
 		enabled:               true,
 		stopCh:                make(chan struct{}),
 	}
+	efc.cleanupQueue.exportTo(stats.FilerEmptyFolderCleanupQueueLength, stats.FilerEmptyFolderCleanupQueueOldestTimestampSeconds)
 	go efc.cacheEvictionLoop()
 	go efc.cleanupProcessor()
 	return efc
