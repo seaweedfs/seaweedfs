@@ -152,7 +152,7 @@ func (r *skippingStore) ScanLBAs(fromLSN uint64, fn func(storage.RecoveryEntry) 
 	if r.on && fromLSN <= r.cursorAt {
 		return storage.ErrWALRecycled
 	}
-	return r.Store.ScanLBAs(fromLSN, fn) // exclusive: LSN fromLSN itself is skipped
+	return r.Store.ScanLBAs(fromLSN+1, fn) // exclusive: LSN fromLSN itself is skipped
 }
 
 // The seal's resume from the first unsent LSN is accepted only if the scan
