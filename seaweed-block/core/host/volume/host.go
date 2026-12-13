@@ -265,9 +265,9 @@ type Host struct {
 	epochStartRetryFact *control.AssignmentFact
 	epochStartRetrySeq  uint64
 
-	// applyMu applies one fact at a time (applyFactAt), so the
-	// apply-sequence check and every install it guards are one section.
-	applyMu sync.Mutex
+	// applyMu keeps a kept fact's replay apart from every other apply: held
+	// exclusively by a replay, shared by every other fact (applyFactAt).
+	applyMu sync.RWMutex
 
 	// testBeforeEpochStartRetain and testAfterApplySeqCheck, when set
 	// (tests), run after a refused epoch start before its fact is kept, and
@@ -1140,12 +1140,19 @@ func (h *Host) applyFact(fact *control.AssignmentFact) { h.applyFactAt(fact, 0) 
 // applyFactAt is applyFact; a non-zero expect is the apply sequence a kept
 // fact was taken at, and the fact is not applied if another was since.
 func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
-	// One fact at a time (applyMu): the stream, a kept fact's retry timer, the
-	// fence install and the readiness replay all apply through here, so a
-	// replay that passes its apply-sequence check runs to the end before a
-	// newer fact starts. No caller holds a host lock while calling.
-	h.applyMu.Lock()
-	defer h.applyMu.Unlock()
+	// A kept fact's replay runs alone (applyMu held exclusively for its whole
+	// apply): it passes its apply-sequence check and runs to the end before
+	// any other fact starts, and none is in progress when it starts. Other
+	// facts take applyMu shared, so they still interleave with each other
+	// (their own guards order them), never with a replay. No caller holds a
+	// host lock while calling.
+	if expect != 0 {
+		h.applyMu.Lock()
+		defer h.applyMu.Unlock()
+	} else {
+		h.applyMu.RLock()
+		defer h.applyMu.RUnlock()
+	}
 	// A kept fact's replay is checked first, before anything is written: a
 	// stale one (another fact applied since it was kept) changes no gate
 	// (the ack profile, the store-readiness gate, the self assignment).
