@@ -181,6 +181,38 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 	moved.Name = r.NewName
 	s.entries[newPath] = moved
 	delete(s.entries, oldPath)
+	// A directory takes the entries stored below it along, each with its own
+	// two responses, as the filer sends them.
+	var children []*filer_pb.StreamRenameEntryResponse
+	if moved.IsDirectory {
+		var below []util.FullPath
+		for p := range s.entries {
+			if p.IsUnder(oldPath) {
+				below = append(below, p)
+			}
+		}
+		for _, p := range below {
+			to := newPath + p[len(oldPath):]
+			entry := s.entries[p]
+			s.entries[to] = entry
+			delete(s.entries, p)
+			childDir, name := p.DirAndName()
+			toDir, _ := to.DirAndName()
+			children = append(children, &filer_pb.StreamRenameEntryResponse{
+				Directory: childDir,
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      &filer_pb.Entry{Name: name},
+					NewEntry:      proto.Clone(entry).(*filer_pb.Entry),
+					NewParentPath: toDir,
+				},
+				TsNs: time.Now().UnixNano(),
+			}, &filer_pb.StreamRenameEntryResponse{
+				Directory:         childDir,
+				EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: name}},
+				TsNs:              time.Now().UnixNano(),
+			})
+		}
+	}
 	s.mu.Unlock()
 
 	if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
@@ -194,6 +226,11 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 		FailIfTargetExistsChecked: checked,
 	}); err != nil {
 		return err
+	}
+	for _, child := range children {
+		if err := stream.Send(child); err != nil {
+			return err
+		}
 	}
 	return stream.Send(&filer_pb.StreamRenameEntryResponse{
 		Directory:                 r.OldDirectory,
