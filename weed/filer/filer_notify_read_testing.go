@@ -38,3 +38,10 @@ func (f *Filer) ShareStoreForTesting(startedTsNs int64) {
 	f.startedTsNs = startedTsNs
 	f.MetaAggregator.storeShared.Store(true)
 }
+
+// ResetLogCacheForTesting empties the decoded-chunk cache that readers outside
+// a filer share, for tests that reuse file ids with other contents. Test
+// support only.
+func ResetLogCacheForTesting() {
+	sharedLogCache().clear()
+}

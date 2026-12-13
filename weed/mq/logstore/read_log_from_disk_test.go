@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -117,6 +118,8 @@ type chunkServer struct {
 }
 
 func serveChunks(t *testing.T, chunks map[string][]byte) *chunkServer {
+	// decoded chunks are cached by file id, which tests reuse with other contents
+	filer.ResetLogCacheForTesting()
 	c := &chunkServer{chunks: chunks, fetched: map[string]int{}, failing: map[string]int{}}
 	c.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c.Lock()

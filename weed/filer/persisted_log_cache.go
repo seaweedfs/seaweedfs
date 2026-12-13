@@ -227,3 +227,11 @@ func decodeLogRecords(data []byte) (entries []*filer_pb.LogEntry, cacheable bool
 	}
 	return entries, true, nil
 }
+
+func (c *persistedLogCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ll.Init()
+	clear(c.index)
+	c.curBytes = 0
+}
