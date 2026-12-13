@@ -29,7 +29,7 @@ var walStoreMethods = map[string]string{
 	"MarkChunkLocal":          "control (resolved fill bitmap; delegates to MarkChunksLocal)",
 	"MarkChunksLocal":         "control (resolved fill bitmaps; syncs installed bytes, no guest write or layout-fresh release)",
 	"FenceChunkStateUpgrade":  "control (format upgrade; no guest write or layout-fresh release)", "SetLayoutIdentity": "control", "SetWMode": "control", "SetMultiBlockRecords": "control", "SetRecoveryRetentionLSNs": "control",
-	"SetRecycleFloorSource": "control", "AllowBaseRetirementV3": "control", "DeferBaseRetirementV3": "control", "HoldExtentDrainUntilChunkLayer": "control (holds the extent drain until the chunk layer attaches)",
+	"SetRecycleFloorSource": "control", "HoldCheckpointBelow": "control (holds the checkpoint below an LSN; no guest write or layout-fresh release)", "ReleaseCheckpointHold": "control (clears that hold)", "AllowBaseRetirementV3": "control", "DeferBaseRetirementV3": "control", "HoldExtentDrainUntilChunkLayer": "control (holds the extent drain until the chunk layer attaches)",
 	"DisableAutoFlushForRecoveryTest": "test control", "ResetFlusherForMeasurement": "test control", "Sync": "control", "Close": "control",
 
 	"Coverage":  "read (atomic local bitmap coverage and chunk position)",
