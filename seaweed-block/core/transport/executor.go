@@ -126,6 +126,9 @@ type walShipperEntry struct {
 	emitConn    net.Conn
 	emitLineage RecoveryLineage
 	emitProfile EmitProfile
+	// emitErr is the write failure that retired emitConn; emits return it
+	// until a new connection is installed.
+	emitErr error
 	// postEmit fires after a successful conn.Write; recovery sessions
 	// install a callback that calls coord.RecordShipped(replicaID, lsn)
 	// so shipCursor advances atomically with emit. nil = no-op.
@@ -950,7 +953,11 @@ func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 		lineage := entry.emitLineage
 		profile := entry.emitProfile
 		postEmit := entry.postEmit
+		retired := entry.emitErr
 		entry.emitCtxMu.Unlock()
+		if conn == nil && retired != nil {
+			return fmt.Errorf("transport: WalShipper for replica %s: emit connection retired: %w", replicaID, retired)
+		}
 		if conn == nil {
 			// No emit context yet (Ship hasn't run; recovery session
 			// hasn't installed session context). Drop silently — same
@@ -1002,11 +1009,12 @@ func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 		_ = conn.SetWriteDeadline(time.Time{})
 		if err != nil {
 			// A failed write may leave the stream mid-frame: no later
-			// frame may follow it there. Retire the connection; the
-			// shipper holds its cursor until a new one is installed.
+			// frame may follow it there. Retire the connection; later
+			// emits fail with this error until a new one is installed.
 			entry.emitCtxMu.Lock()
 			if entry.emitConn == conn {
 				entry.emitConn = nil
+				entry.emitErr = err
 			}
 			entry.emitCtxMu.Unlock()
 			_ = conn.Close()
@@ -1082,6 +1090,7 @@ func (e *BlockExecutor) updateWalShipperEmitContext(replicaID string, conn net.C
 	}
 	entry.emitCtxMu.Lock()
 	entry.emitConn = conn
+	entry.emitErr = nil
 	entry.emitLineage = lineage
 	entry.emitProfile = profile
 	entry.emitCtxMu.Unlock()
