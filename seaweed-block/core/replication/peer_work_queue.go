@@ -80,6 +80,9 @@ type peerWorkQueue struct {
 	// job off jobs: a slot freed, for an enqueue waiting on a full queue.
 	freed      chan struct{}
 	noProgress time.Duration
+	// testBeforeSlotWait (tests) runs in waitForSlot after the queue was
+	// found full, before the wait.
+	testBeforeSlotWait func()
 
 	mu          sync.Mutex
 	closed      bool
@@ -218,6 +221,9 @@ func (q *peerWorkQueue) waitForSlot() error {
 	}
 	if q.hasRoom() {
 		return nil
+	}
+	if q.testBeforeSlotWait != nil {
+		q.testBeforeSlotWait()
 	}
 	t := time.NewTimer(q.noProgress)
 	defer t.Stop()

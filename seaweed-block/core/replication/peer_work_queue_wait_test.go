@@ -245,3 +245,82 @@ func TestAWriteWaitingForASlotHoldsNoVolumeLock(t *testing.T) {
 		t.Fatal("Sync started during the wait did not complete")
 	}
 }
+
+// Two enqueues waiting on one full queue both get a slot when the worker
+// frees two in a row: no waiter is left waiting, with a slot free, until its
+// no-progress window. Both waiters have found the queue full and not yet
+// begun to wait (held at a test hook) when the worker finishes a held job and
+// dequeues a fast one and then a slow one: two slots freed back to back.
+// Both waiters must then enqueue well within the window.
+func TestPeerQueueTwoWaitersBothGetFreedSlots(t *testing.T) {
+	gate, slow, shipping := make(chan struct{}), make(chan struct{}), make(chan struct{}, 8)
+	q := newPeerWorkQueueWithOps("r2", 2, peerWorkQueueOps{
+		ship: func(ctx context.Context, w LocalWrite) (bool, error) {
+			shipping <- struct{}{}
+			var wait chan struct{}
+			switch w.LSN {
+			case 1:
+				wait = gate
+			case 2:
+				return true, nil // fast
+			default:
+				wait = slow
+			}
+			select {
+			case <-wait:
+				return true, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		},
+		invalidate: func(string) {},
+	})
+	defer q.closeAndWait()
+	defer close(slow)
+	held, release := make(chan struct{}, 2), make(chan struct{})
+	var once sync.Once
+	q.testBeforeSlotWait = func() {
+		held <- struct{}{}
+		<-release
+	}
+	results := make(chan peerWorkResult, 8)
+	enq := func(lsn uint64) error {
+		_, err := q.enqueueWrite(LocalWrite{LBA: uint32(lsn), LSN: lsn}, results)
+		return err
+	}
+	if err := enq(1); err != nil {
+		t.Fatal(err)
+	}
+	<-shipping // the worker holds write 1
+	if err := enq(2); err != nil {
+		t.Fatal(err)
+	}
+	if err := enq(3); err != nil { // the buffer (depth 2) is full
+		t.Fatal(err)
+	}
+	waited := make(chan time.Duration, 2)
+	for _, lsn := range []uint64{4, 5} {
+		go func(lsn uint64) {
+			start := time.Now()
+			if err := enq(lsn); err != nil {
+				t.Errorf("waiter %d: %v", lsn, err)
+			}
+			waited <- time.Since(start)
+		}(lsn)
+	}
+	for i := 0; i < 2; i++ { // both waiters found the queue full
+		<-held
+	}
+	close(gate) // write 1 ends; 2 and 3 are dequeued back to back
+	for i := 0; i < 2; i++ {
+		<-shipping // the worker shipped 2 and holds 3: two slots are free
+	}
+	once.Do(func() { close(release) })
+	for i := 0; i < 2; i++ {
+		select {
+		case <-waited:
+		case <-time.After(time.Second):
+			t.Fatal("a waiter was still waiting 1 s after two slots were freed")
+		}
+	}
+}
