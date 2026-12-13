@@ -234,7 +234,6 @@ core/host/volume/chunk_control.go	SnapOps.Start
 core/host/volume/host.go	FormatGate.Downgrade
 core/host/volume/host.go	FormatGate.Renew
 core/host/volume/host.go	FormatGate.Upgrade
-core/host/volume/host.go	PromoSelect.Ack
 core/host/volume/host.go	PromoSelect.Write
 core/host/volume/manual_cut.go	CutTime.Admit
 core/host/volume/manual_cut.go	CutTime.InProgress
