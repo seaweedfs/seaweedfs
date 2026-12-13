@@ -172,6 +172,10 @@ func TestCheckSingleFilerRefusesAFilerFromAnotherCA(t *testing.T) {
 				serve(lis)
 			} else if err := lis.Close(); err != nil {
 				t.Fatal(err)
+			} else if squatter, err := net.Listen("tcp", filer); err != nil { // another process binds the freed port
+				t.Fatal(err)
+			} else {
+				t.Cleanup(func() { _ = squatter.Close() })
 			}
 			c, err := DialSWFS(SWFSConfig{FilerGRPC: filer, TLS: tc.client})
 			if err != nil {
