@@ -3,6 +3,7 @@ package shell
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -13,7 +14,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/placement"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -45,6 +48,57 @@ func locationNodeIds(locations []location) (ids []string) {
 		ids = append(ids, loc.dataNode.Id)
 	}
 	return
+}
+
+// nodeWithId is a data node whose volume server runs with -id: the topology
+// names it by that id, while the master client lists its replicas under its address.
+func nodeWithId(id, address string) *master_pb.DataNodeInfo {
+	return &master_pb.DataNodeInfo{Id: id, Address: address, GrpcPort: 18080}
+}
+
+func replicaOn(dn *master_pb.DataNodeInfo, rack, diskType string) *VolumeReplica {
+	loc := newLocation("dc1", rack, dn)
+	return &VolumeReplica{location: &loc, info: &master_pb.VolumeInformationMessage{Id: 7, DiskType: diskType}}
+}
+
+// listedAt is how the master client lists a replica on dn.
+func listedAt(dn *master_pb.DataNodeInfo) wdclient.Location {
+	return wdclient.Location{Url: dn.Address, PublicUrl: dn.Address, DataCenter: "dc1", GrpcPort: int(dn.GrpcPort)}
+}
+
+func locationUrls(locations []wdclient.Location) (urls []string) {
+	for _, loc := range locations {
+		urls = append(urls, loc.Url)
+	}
+	return
+}
+
+func TestDataNodeUrlIsTheAddressReplicasAreListedUnder(t *testing.T) {
+	assert.Equal(t, "10.0.0.2:8080", dataNodeUrl(nodeWithId("cold-a", "10.0.0.2:8080")))
+	assert.Equal(t, "10.0.0.2:8080", dataNodeUrl(&master_pb.DataNodeInfo{Id: "10.0.0.2:8080", GrpcPort: 18080}), "without -id the id is the address")
+}
+
+func TestTierMoveCompletionKeepsTheTargetTierReplicasOfServersWithAnId(t *testing.T) {
+	hot := nodeWithId("hot-a", "10.0.0.1:8080")
+	anchor := nodeWithId("cold-a", "10.0.0.2:8080")
+	cold := nodeWithId("cold-b", "10.0.0.3:8080")
+	// an earlier run copied the volume to cold-a and cold-b, then stopped before
+	// deleting the hot replica
+	onTarget, keep := replicasOnTargetTier([]*VolumeReplica{replicaOn(hot, "r1", ""), replicaOn(anchor, "r2", "cold"), replicaOn(cold, "r3", "cold")}, types.ToDiskType("cold"), "")
+	require.Len(t, onTarget, 2)
+
+	kept, stale := sortOldReplicas([]wdclient.Location{listedAt(hot), listedAt(anchor), listedAt(cold)}, anchor, pb.NewServerAddressFromDataNode(anchor), keep)
+	assert.ElementsMatch(t, []string{"10.0.0.2:8080", "10.0.0.3:8080"}, locationUrls(kept), "both cold replicas stay and go back to writable")
+	assert.Equal(t, []string{"10.0.0.1:8080"}, locationUrls(stale), "only the hot replica is deleted")
+}
+
+func TestTierMoveCleanupSparesTheDestinationOfAServerWithAnId(t *testing.T) {
+	src := nodeWithId("hot-a", "10.0.0.1:8080")
+	other := nodeWithId("hot-b", "10.0.0.4:8080")
+	dst := nodeWithId("cold-a", "10.0.0.2:8080")
+	kept, stale := sortOldReplicas([]wdclient.Location{listedAt(src), listedAt(other), listedAt(dst)}, dst, pb.NewServerAddressFromDataNode(src), map[string]bool{})
+	assert.Empty(t, kept)
+	assert.Equal(t, []string{"10.0.0.4:8080"}, locationUrls(stale), "neither the source nor the destination is deleted")
 }
 
 func tierMoveQueues(destinations int, jobsEach int, src func(dest int) pb.ServerAddress) ([]location, map[pb.ServerAddress]chan volumeTierMoveJob) {
@@ -310,4 +364,126 @@ func TestPlaceReplicaConcurrentCopiesNeverShareAServer(t *testing.T) {
 	wg.Wait()
 	assert.Zero(t, shared, "two copies streamed into one server while others were idle")
 	assert.Empty(t, c.copyingInto)
+}
+
+func coldNode(id string, freeSlots int64) *master_pb.DataNodeInfo {
+	return &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{
+		"cold": {Type: "cold", VolumeCount: 100 - freeSlots, MaxVolumeCount: 100},
+	}}
+}
+
+func TestTierMoveExtraReplicaLeavesRoomForTheLastCopy(t *testing.T) {
+	rp, err := super_block.NewReplicaPlacementFromString("111")
+	require.NoError(t, err)
+	moved := newLocation("dc1", "r1", coldNode("a", 10))
+	other := newLocation("dc2", "r1", coldNode("b", 10))
+	c := newLocation("dc1", "r2", coldNode("c", 30))
+	d := newLocation("dc2", "r1", coldNode("d", 50))
+	e := newLocation("dc2", "r2", coldNode("e", 20))
+	replicas := []*VolumeReplica{{location: &moved}, {location: &other}}
+	spare := []location{c, d, e}
+
+	pick := func(accept func(dn *master_pb.DataNodeInfo, dc, rack string) bool) string {
+		topo := topologyFromLocations([]location{moved, other, c, d, e})
+		dst := placement.PickTarget(topo, placement.PlacementPreference{
+			Source:   "a",
+			DiskType: types.ToDiskType("cold"),
+			Exclude:  map[string]bool{"b": true},
+			Accept:   accept,
+		})
+		require.NotNil(t, dst)
+		return dst.Id
+	}
+	assert.Equal(t, "c", pick(func(dn *master_pb.DataNodeInfo, dc, rack string) bool {
+		return satisfyReplicaPlacement(rp, replicas, newLocation(dc, rack, dn))
+	}), "c satisfies 111 on its own and ranks first in the moved replica's data center")
+	assert.Equal(t, "d", pick(func(dn *master_pb.DataNodeInfo, dc, rack string) bool {
+		return leavesRoomForRest(rp, replicas, newLocation(dc, rack, dn), spare, 1)
+	}), "after c, dc1 holds two copies and neither d nor e could take the last one")
+
+	assert.True(t, leavesRoomForRest(rp, append(replicas, &VolumeReplica{location: &d}), e, []location{c, e}, 0))
+	assert.False(t, leavesRoomForRest(rp, append(replicas, &VolumeReplica{location: &d}), c, []location{c, e}, 0))
+}
+
+func TestTierMoveExtraReplicaRoomCountsEveryNodeOfARack(t *testing.T) {
+	rp, err := super_block.NewReplicaPlacementFromString("012")
+	require.NoError(t, err)
+	moved := newLocation("dc1", "r1", coldNode("a", 10))
+	x := newLocation("dc1", "r2", coldNode("x", 10))
+	d := newLocation("dc1", "r1", coldNode("d", 10))
+	d2 := newLocation("dc1", "r1", coldNode("d2", 10))
+	// with d placed, x and d2 complete it; d itself must not use up rack r1's turn
+	assert.True(t, leavesRoomForRest(rp, []*VolumeReplica{{location: &moved}}, d, []location{x, d, d2}, 2))
+}
+
+// roomBySearch tries every order of picks, one node per rack per step: the
+// exhaustive answer roomForReplicas must match.
+func roomBySearch(rp *super_block.ReplicaPlacement, replicas []*VolumeReplica, loc location, spare []location, rest int) bool {
+	if !satisfyReplicaPlacement(rp, replicas, loc) {
+		return false
+	}
+	if rest == 0 {
+		return true
+	}
+	placed := append(replicas[:len(replicas):len(replicas)], &VolumeReplica{location: &loc})
+	tried := make(map[string]bool)
+	for i, next := range spare {
+		held := false
+		for _, r := range placed {
+			held = held || r.location.dataNode.Id == next.dataNode.Id
+		}
+		if tried[next.Rack()] || held {
+			continue
+		}
+		tried[next.Rack()] = true
+		if roomBySearch(rp, placed, next, spare[i+1:], rest-1) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestTierMoveExtraReplicaRoomMatchesTheSearch(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	for round := 0; round < 3000; round++ {
+		rp, err := super_block.NewReplicaPlacementFromString(fmt.Sprintf("%d%d%d", r.Intn(3), r.Intn(3), r.Intn(3)))
+		require.NoError(t, err)
+		var nodes []location
+		for dc := 0; dc <= r.Intn(3); dc++ {
+			for rack := 0; rack <= r.Intn(3); rack++ {
+				for n := r.Intn(4); n > 0; n-- {
+					nodes = append(nodes, newLocation(fmt.Sprintf("dc%d", dc), fmt.Sprintf("r%d", rack), coldNode(fmt.Sprintf("n%d", len(nodes)), 10)))
+				}
+			}
+		}
+		if len(nodes) < 2 {
+			continue
+		}
+		r.Shuffle(len(nodes), func(i, j int) { nodes[i], nodes[j] = nodes[j], nodes[i] })
+		cut := 1 + r.Intn(min(4, len(nodes)-1))
+		var replicas []*VolumeReplica
+		for i := range nodes[:cut] {
+			replicas = append(replicas, &VolumeReplica{location: &nodes[i]})
+		}
+		spare := nodes[cut:]
+		rest := r.Intn(5)
+		for _, loc := range spare {
+			want := roomBySearch(rp, replicas, loc, spare, rest)
+			require.Equal(t, want, leavesRoomForRest(rp, replicas, loc, spare, rest),
+				"round %d: %s, %d replicas, pick %s %s, %d spare, rest %d", round, rp, len(replicas), loc.Rack(), loc.dataNode.Id, len(spare), rest)
+		}
+	}
+}
+
+func TestTierMoveExtraReplicaRoomWithManyRacksAnswersAtOnce(t *testing.T) {
+	rp, err := super_block.NewReplicaPlacementFromString("099")
+	require.NoError(t, err)
+	moved := newLocation("dc1", "r0", coldNode("a", 10))
+	var spare []location
+	for i := 1; i <= 30; i++ {
+		spare = append(spare, newLocation("dc1", fmt.Sprintf("r%d", i), coldNode(fmt.Sprintf("n%d", i), 10)))
+	}
+	// 099 needs ten racks and ten copies on one of them; no rack has a second node
+	assert.False(t, leavesRoomForRest(rp, []*VolumeReplica{{location: &moved}}, spare[0], spare, 17))
+	assert.True(t, leavesRoomForRest(rp, []*VolumeReplica{{location: &moved}}, spare[0], spare, 8))
 }
