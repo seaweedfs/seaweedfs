@@ -62,6 +62,10 @@ type peerWorkQueueOps struct {
 	barrier    func(context.Context, uint64) (uint64, error)
 	learnStore func() bool
 	invalidate func(string)
+	// progress (optional) is a monotone count of the peer's shipping
+	// progress inside jobs (frames sent): a long job that keeps sending is
+	// a worker that can step.
+	progress func() uint64
 }
 
 // peerWorkQueue is one lineage-scoped, bounded FIFO. Writes and barriers share
@@ -91,6 +95,9 @@ type peerWorkQueue struct {
 	// testAfterDequeue (tests) runs in the worker after it took a job off
 	// jobs, before it publishes the dequeue.
 	testAfterDequeue func()
+	// testSaturating (tests) runs in saturate after it decided to
+	// saturate, between the queue's first state change and the second.
+	testSaturating func()
 
 	mu          sync.Mutex
 	closed      bool
@@ -289,6 +296,9 @@ func (q *peerWorkQueue) saturate(ctx context.Context, seen uint64) error {
 	q.terminalErr = err
 	q.cancel()
 	q.mu.Unlock()
+	if q.testSaturating != nil {
+		q.testSaturating()
+	}
 	if q.ops.invalidate != nil {
 		q.ops.invalidate(err.Error())
 	}

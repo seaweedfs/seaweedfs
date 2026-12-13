@@ -585,3 +585,138 @@ func TestPeerQueueRefillBeforeTheDequeueIsPublishedIsProgress(t *testing.T) {
 		t.Fatal("the waiter never got a slot after the worker progressed")
 	}
 }
+
+// A worker busy on one long job that keeps shipping (frames sent inside the
+// job, reported by the progress op) is a worker that can step: a waiter on
+// the full queue must not saturate it, although no job is dequeued for
+// longer than the window.
+func TestPeerQueueALongShippingJobIsProgress(t *testing.T) {
+	const window = 150 * time.Millisecond
+	var frames atomic.Uint64
+	done, shipping := make(chan struct{}), make(chan struct{}, 4)
+	var invalidated atomic.Value
+	q := newPeerWorkQueueWithOps("r2", 1, peerWorkQueueOps{
+		ship: func(ctx context.Context, w LocalWrite) (bool, error) {
+			shipping <- struct{}{}
+			if w.LSN != 1 {
+				return true, nil
+			}
+			for { // one write ships a backlog frame by frame, for 3 windows
+				select {
+				case <-done:
+					return true, nil
+				case <-ctx.Done():
+					return false, ctx.Err()
+				case <-time.After(10 * time.Millisecond):
+					frames.Add(1)
+				}
+			}
+		},
+		progress:   frames.Load,
+		invalidate: func(reason string) { invalidated.Store(reason) },
+	})
+	q.noProgress = window
+	defer q.closeAndWait()
+	results := make(chan peerWorkResult, 4)
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+		t.Fatal(err)
+	}
+	<-shipping                                                             // the worker is in the long job
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil { // the buffer is full
+		t.Fatal(err)
+	}
+	waited := make(chan error, 1)
+	go func() {
+		_, err := q.enqueueWrite(LocalWrite{LSN: 3}, results)
+		waited <- err
+	}()
+	time.Sleep(3 * window)
+	terminal := q.isTerminal()
+	close(done)
+	if terminal {
+		r, _ := invalidated.Load().(string)
+		t.Fatalf("a worker shipping one long job (%d frames) was saturated: %s", frames.Load(), r)
+	}
+	select {
+	case err := <-waited:
+		if err != nil {
+			t.Fatalf("the waiter: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiter never got a slot after the long job ended")
+	}
+}
+
+// Saturation is one step for the volume: a saturated queue is never
+// replaced (and so never takes steady writes again) while its peer still
+// counts as healthy. The test holds saturation between its first state
+// change and its second while a Sync runs: the Sync must not replace the
+// saturated queue.
+func TestASaturatedQueueIsNotReplacedBeforeItsPeerIsInvalidated(t *testing.T) {
+	addr, _ := replicaHarness(t, "sat-replace")
+	v := volumeHarness(t, "sat-replace")
+	if err := v.UpdateReplicaSet(1, []ReplicaTarget{targetFor("slow", addr, 1, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	gate, shipping := make(chan struct{}), make(chan struct{}, 8)
+	v.mu.Lock()
+	oldQueue := v.peerQueues["slow"]
+	peer := v.peers["slow"]
+	v.mu.Unlock()
+	oldQueue.closeAndWait()
+	q := newPeerWorkQueueWithOps("slow", 1, peerWorkQueueOps{
+		ship: func(ctx context.Context, _ LocalWrite) (bool, error) {
+			shipping <- struct{}{}
+			select {
+			case <-gate:
+				return true, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		},
+		barrier:    func(ctx context.Context, target uint64) (uint64, error) { return target, nil },
+		invalidate: peer.Invalidate,
+	})
+	q.noProgress = 50 * time.Millisecond
+	held, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	q.testSaturating = func() {
+		once.Do(func() {
+			close(held)
+			<-release
+		})
+	}
+	v.mu.Lock()
+	v.peerQueues["slow"] = q
+	v.mu.Unlock()
+	t.Cleanup(func() { close(gate) })
+	if _, err := v.enqueueLocalWrite(LocalWrite{LBA: 1, LSN: 1, Data: make([]byte, 4096)}); err != nil {
+		t.Fatal(err)
+	}
+	<-shipping // the worker holds write 1
+	if _, err := v.enqueueLocalWrite(LocalWrite{LBA: 2, LSN: 2, Data: make([]byte, 4096)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.enqueueLocalWrite(LocalWrite{LBA: 3, LSN: 3, Data: make([]byte, 4096)}); err != nil {
+		t.Fatal(err) // the drainer waits on the full queue and saturates it after the window
+	}
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the queue never began to saturate")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	syncDone := make(chan struct{})
+	go func() { defer close(syncDone); _ = v.Sync(ctx, 2) }()
+	time.Sleep(200 * time.Millisecond) // the Sync has run its enqueue (or waits for the saturation)
+	v.mu.Lock()
+	current := v.peerQueues["slow"]
+	v.mu.Unlock()
+	state := peer.State()
+	close(release)
+	<-syncDone
+	if current != q {
+		t.Fatalf("the saturated queue was replaced while its peer was %s (before the invalidation)", state)
+	}
+}
