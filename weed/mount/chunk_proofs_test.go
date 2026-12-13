@@ -446,7 +446,7 @@ func TestScopedMountCreateAndUpdateCarryProofs(t *testing.T) {
 			if _, err := wfs.streamCreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
 				Directory: "/dir",
 				Entry:     &filer_pb.Entry{Name: "f", Chunks: []*filer_pb.FileChunk{first}},
-			}); err != nil {
+			}, nil); err != nil {
 				t.Fatalf("create: %v", err)
 			}
 			second := upload(5)
