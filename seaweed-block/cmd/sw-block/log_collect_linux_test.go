@@ -33,8 +33,12 @@ func TestLogCollectFindsCredentialsInProcessArgsBeforeWritingLogs(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	child := exec.Command(exe, "-test.run=^TestLogCollectArgumentHelper$", "--", "--api-token", secret)
-	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1")
+	// The child starts as a shell that sleeps before it execs the helper,
+	// so for a while its command line holds no --api-token: collecting
+	// then would miss the credential. The secret reaches the helper through
+	// the environment, never the shell's own arguments.
+	child := exec.Command("/bin/sh", "-c", `sleep 0.3; exec "$0" -test.run='^TestLogCollectArgumentHelper$' -- --api-token "$SWB_LOG_COLLECT_SECRET"`, exe)
+	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1", "SWB_LOG_COLLECT_SECRET="+secret)
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
