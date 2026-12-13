@@ -720,3 +720,68 @@ func TestASaturatedQueueIsNotReplacedBeforeItsPeerIsInvalidated(t *testing.T) {
 		t.Fatalf("the saturated queue was replaced while its peer was %s (before the invalidation)", state)
 	}
 }
+
+// While saturation runs (decided, the peer being invalidated, the queue not
+// yet terminal), the queue takes no new job, although the worker frees a
+// slot: an enqueue gets the saturation error, as after the close.
+func TestASaturatingQueueTakesNoNewJob(t *testing.T) {
+	gate, shipping := make(chan struct{}), make(chan struct{}, 8)
+	q := newPeerWorkQueueWithOps("r2", 1, peerWorkQueueOps{
+		ship: func(ctx context.Context, w LocalWrite) (bool, error) {
+			shipping <- struct{}{}
+			if w.LSN != 1 {
+				return true, nil
+			}
+			select {
+			case <-gate:
+				return true, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		},
+		invalidate: func(string) {},
+	})
+	q.noProgress = 50 * time.Millisecond
+	held, release := make(chan struct{}), make(chan struct{})
+	var once, released sync.Once
+	releaseHook := func() { released.Do(func() { close(release) }) }
+	defer q.closeAndWait()
+	defer releaseHook()
+	q.testSaturating = func() {
+		once.Do(func() {
+			close(held)
+			<-release
+		})
+	}
+	results := make(chan peerWorkResult, 8)
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+		t.Fatal(err)
+	}
+	<-shipping                                                             // the worker holds write 1
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil { // the buffer is full
+		t.Fatal(err)
+	}
+	go func() { _, _ = q.enqueueWrite(LocalWrite{LSN: 3}, results) }() // waits, then saturates after the window
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the queue never began to saturate")
+	}
+	close(gate) // write 1 ends; the worker takes write 2: a slot is free while saturation runs
+	<-shipping
+	for q.takenAndBuffered() > 0 { // until the buffer is empty
+		time.Sleep(time.Millisecond)
+	}
+	_, full, err := q.tryEnqueue(peerWork{kind: peerWorkWrite, write: LocalWrite{LSN: 4}, result: results})
+	releaseHook()
+	if full || !errors.Is(err, ErrPeerQueueSaturated) {
+		t.Fatalf("an enqueue while the queue saturates: full=%v err=%v; want ErrPeerQueueSaturated (the queue takes no new job)", full, err)
+	}
+}
+
+// takenAndBuffered is the number of jobs waiting in the buffer (tests).
+func (q *peerWorkQueue) takenAndBuffered() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.jobs)
+}
