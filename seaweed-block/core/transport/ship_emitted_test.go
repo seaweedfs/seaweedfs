@@ -472,3 +472,62 @@ func TestExecutor_FailedWriteEndsTheRecoveryDrain(t *testing.T) {
 		t.Fatalf("cursor=%d after the failed write, want 0", c)
 	}
 }
+
+// After a timer write fails on a recovery session's connection, a live
+// push above the unsent entry returns that write's failure, and timer ticks
+// still do not read the WAL.
+func TestExecutor_FailedWriteFailsTheNextLivePush(t *testing.T) {
+	primary := &observedScanStore{LogicalStorage: memorywal.NewStore(8, 64)}
+	e := NewBlockExecutor(primary, "127.0.0.1:0")
+	defer e.Stop()
+	const replicaID = "r1"
+	data := bytes.Repeat([]byte{0x5a}, 64)
+	if _, err := primary.Write(0, data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := primary.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	broken, brokenPeer := net.Pipe()
+	steadyConn, steadyPeer := net.Pipe()
+	for _, c := range []net.Conn{broken, brokenPeer, steadyConn, steadyPeer} {
+		t.Cleanup(func() { _ = c.Close() })
+	}
+	for _, c := range []net.Conn{brokenPeer, steadyPeer} {
+		go func() { _, _ = io.Copy(io.Discard, c) }()
+	}
+	shipper := e.WalShipperFor(replicaID)
+	shipper.Stop() // the test drives the ticks
+	sink := NewRecoverySink(e, replicaID,
+		&halfWriteConn{Conn: broken}, RecoveryLineage{SessionID: 77, Epoch: 1, EndpointVersion: 1, TargetLSN: 1},
+		steadyConn, RecoveryLineage{SessionID: 1, Epoch: 1, EndpointVersion: 1, TargetLSN: 1},
+	)
+	if err := sink.StartSession(0); err != nil {
+		t.Fatal(err)
+	}
+	defer sink.EndSession()
+	shipper.drainOpportunity() // half a frame on the session connection, then the error
+
+	before := len(primary.fromLSNs)
+	for i := 0; i < 3; i++ {
+		shipper.drainOpportunity()
+	}
+	if n := len(primary.fromLSNs) - before; n != 0 {
+		t.Fatalf("%d WAL scans by ticks after the connection was retired, want 0", n)
+	}
+
+	lsn, err := primary.Write(1, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := primary.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	wrote, err := sink.NotifyAppend(1, lsn, data)
+	if wrote || !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("live push after a failed write on the session connection: wrote=%v err=%v, want that write's failure", wrote, err)
+	}
+	if c := shipper.Cursor(); c != 0 {
+		t.Fatalf("cursor=%d after the failed write, want 0", c)
+	}
+}
