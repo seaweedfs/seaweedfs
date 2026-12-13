@@ -67,3 +67,34 @@ func TestDecodeTaggedFieldsAcceptsEmptyFields(t *testing.T) {
 		t.Fatalf("consumed=%d fields=%+v", consumed, fields.Fields)
 	}
 }
+
+func allocatedBytes(fn func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+func TestParseGroupRequestsBoundCountsByData(t *testing.T) {
+	h := &Handler{}
+	hugeCount := []byte{0xff, 0xff, 0xff, 0xff}
+
+	if grown := allocatedBytes(func() {
+		if _, err := h.parseDescribeGroupsRequest(hugeCount, 0); err == nil {
+			t.Error("expected an error for a group count larger than the request")
+		}
+	}); grown > 1<<20 {
+		t.Fatalf("DescribeGroups allocated %d bytes for a 4 byte body", grown)
+	}
+
+	var req *ListGroupsRequest
+	if grown := allocatedBytes(func() {
+		req, _ = h.parseListGroupsRequest(append(hugeCount, 0, 6, 'S', 't', 'a', 'b', 'l', 'e'), 4)
+	}); grown > 1<<20 {
+		t.Fatalf("ListGroups allocated %d bytes for a 12 byte body", grown)
+	}
+	if req == nil || len(req.StatesFilter) == 0 || req.StatesFilter[0] != "Stable" {
+		t.Fatalf("unexpected states filter: %+v", req)
+	}
+}
