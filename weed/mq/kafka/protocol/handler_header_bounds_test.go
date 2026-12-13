@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -41,5 +42,28 @@ func TestHandleConnAnswersApiVersionsWithShortClientFields(t *testing.T) {
 				t.Fatalf("correlation id = %d, want 1", got)
 			}
 		})
+	}
+}
+
+func TestDecodeTaggedFieldsRejectsCountBeyondData(t *testing.T) {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, _, err := DecodeTaggedFields([]byte{0xff, 0xff, 0xff, 0xff, 0x0f})
+	runtime.ReadMemStats(&after)
+	if err == nil {
+		t.Fatal("expected an error for a tagged field count larger than the data")
+	}
+	if grown := after.TotalAlloc - before.TotalAlloc; grown > 1<<20 {
+		t.Fatalf("allocated %d bytes for a 5 byte input", grown)
+	}
+}
+
+func TestDecodeTaggedFieldsAcceptsEmptyFields(t *testing.T) {
+	fields, consumed, err := DecodeTaggedFields([]byte{2, 0, 0, 1, 1, 'x'})
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if consumed != 6 || len(fields.Fields) != 2 || string(fields.Fields[1].Data) != "x" {
+		t.Fatalf("consumed=%d fields=%+v", consumed, fields.Fields)
 	}
 }
