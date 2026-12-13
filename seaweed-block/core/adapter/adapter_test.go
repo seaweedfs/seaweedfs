@@ -455,7 +455,7 @@ func TestAdapter_DurableAckBelowRetention_StartsRebuild(t *testing.T) {
 	_ = newHealthyAdapterForDurableAck(t, exec)
 
 	cb := durableAckCallback(t, exec)
-	cb(DurableAckResult{ReplicaID: "r1", DurableLSN: 4, PrimaryTailLSN: 5, PrimaryHeadLSN: 30})
+	cb(DurableAckResult{ReplicaID: "r1", DurableLSN: 3, PrimaryTailLSN: 5, PrimaryHeadLSN: 30})
 
 	start := latestStartRecord(t, exec, "StartRebuild")
 	if start.targetLSN != 30 {

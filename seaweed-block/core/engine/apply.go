@@ -568,7 +568,7 @@ func decide(st *ReplicaState, r *ApplyResult, trace func(string, string)) {
 	case DecisionCatchUp:
 		st.Recovery.Decision = DecisionCatchUp
 		st.Recovery.DecisionReason = "gap_within_wal"
-		trace("decision", "catch_up (R >= S, R < H)")
+		trace("decision", "catch_up (R+1 >= S, R < H)")
 
 		if !hasActiveSession(st) {
 			// FromLSN = R + 1 — engine-owned "skip already-applied
@@ -591,7 +591,7 @@ func decide(st *ReplicaState, r *ApplyResult, trace func(string, string)) {
 	case DecisionRebuild:
 		st.Recovery.Decision = DecisionRebuild
 		st.Recovery.DecisionReason = "gap_beyond_wal"
-		trace("decision", "rebuild (R < S)")
+		trace("decision", "rebuild (R+1 < S)")
 
 		if !hasActiveSession(st) {
 			r.Commands = append(r.Commands, StartRebuild{
