@@ -44,7 +44,13 @@ func TestReplicationIngressSharesApplyVersionsAcrossSessions(t *testing.T) {
 			send(transport.MsgRecoveryLaneStart, transport.EncodeRecoveryLaneStart(lineage, end))
 		}
 		send(transport.MsgShipEntry, transport.EncodeShipEntry(transport.ShipEntry{Lineage: lineage, LBA: 5, Data: data, LSN: lsn}))
-		send(transport.MsgBarrierReq, transport.EncodeLineage(lineage))
+		barrier := transport.EncodeLineage(lineage)
+		if recovery {
+			// A catch-up's final barrier carries the primary's rows; one
+			// without them is refused over the lane start's invalid mark.
+			barrier = append(barrier, transport.EncodeEpochRows([]transport.EpochRow{{Epoch: 1, FirstLSN: 1}})...)
+		}
+		send(transport.MsgBarrierReq, barrier)
 		kind, _, err := transport.ReadMsg(c)
 		if err != nil || kind != transport.MsgBarrierResp {
 			t.Fatalf("barrier: kind=%d err=%v", kind, err)

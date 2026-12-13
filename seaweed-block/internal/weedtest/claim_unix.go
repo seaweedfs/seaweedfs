@@ -61,6 +61,16 @@ func Claim(p int) bool {
 	}
 }
 
+// Release drops this process's claim on p, so p can be claimed again.
+func Release(p int) {
+	hostPortClaims.Lock()
+	defer hostPortClaims.Unlock()
+	if f, ok := hostPortClaims.files[p]; ok {
+		f.Close()
+		delete(hostPortClaims.files, p)
+	}
+}
+
 // flockPortFile opens dir/<p>.lock read-only (creating it if needed) and
 // takes an exclusive, non-blocking flock on it; the open file holds the
 // claim. flock needs no write access, so a lock file another runner user

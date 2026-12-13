@@ -68,7 +68,8 @@ func TestCatchUpWithAFailedTableReplaceLeavesItInvalid(t *testing.T) {
 	exec.SetEpochTable(own)
 	closeCh := make(chan adapter.SessionCloseResult, 1)
 	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closeCh <- r })
-	if err := exec.StartCatchUp("r1", 5, 2, 1, 5, 10); err != nil {
+	// FromLSN = R + 1: the replica holds 1..5.
+	if err := exec.StartCatchUp("r1", 5, 2, 1, 6, 10); err != nil {
 		t.Fatal(err)
 	}
 	select {

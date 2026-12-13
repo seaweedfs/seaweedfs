@@ -161,7 +161,9 @@ type LogicalStorage interface {
 	// RecoveryEntry callback for each modification the substrate
 	// retains within [fromLSN, head). Called by the catch-up sender
 	// (`transport.BlockExecutor.doCatchUp`) to stream the missing
-	// retained-WAL window to a replica.
+	// retained-WAL window to a replica. fromLSN is the first LSN the
+	// caller needs (a sender's cursor + 1), never the last one the
+	// replica holds: INV-REPL-WAL-SCAN-FIRST-LSN-TO-SEND-001.
 	//
 	// Substrate sub-mode (memo §5.1 / §13.0a):
 	//   - walstore: `wal_replay` (V2-faithful per-LSN; 3 writes to

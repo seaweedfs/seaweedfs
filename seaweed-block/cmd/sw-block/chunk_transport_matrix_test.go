@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -89,14 +90,17 @@ func TestOpsChunkTransportFailureMatrix(t *testing.T) {
 							return layout.VolumeID{}, fixtureErr
 						}
 					case "dial":
-						dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { calls.Add(1); return nil, nil, fixtureErr }
+						dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
+							calls.Add(1)
+							return nil, nil, fixtureErr
+						}
 					case "census":
 						checkSingleFiler = func(context.Context, chunkstore.Filer) error {
 							calls.Add(1)
 							return fmt.Errorf("%w: configuration: %w", chunkstore.ErrNotSingleFiler, fixtureErr)
 						}
 					case "read":
-						dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
+						dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
 							return transportLookupStore{mem, fixtureErr, &calls}, func() error { return nil }, nil
 						}
 					case "restore":

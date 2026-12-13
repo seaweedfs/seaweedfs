@@ -26,7 +26,7 @@ func retainedBaseRebuild(t *testing.T, primary storage.LogicalStorage, l *Replic
 	exec := NewBlockExecutor(primary, l.Addr())
 	done := make(chan adapter.SessionCloseResult, 1)
 	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { done <- r })
-	if err := exec.StartRebuild("r2", session, 1, 1, pH); err != nil {
+	if err := startLegacyRebuild(exec, "r2", session, 1, 1, pH); err != nil {
 		return false
 	}
 	select {

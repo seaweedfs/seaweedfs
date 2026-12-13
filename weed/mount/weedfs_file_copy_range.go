@@ -200,6 +200,9 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 			fhOut.pageWrites.Add(1)
 			totalCopied += buffered
 			fhOut.dirtyContent = true
+			// Copied bytes land where they were copied, not at the stored
+			// end, whichever exit the copy takes.
+			fhOut.nonAppendWrite = true
 			fhOut.entry.ClearContentDigest()
 		}
 		if err != nil {

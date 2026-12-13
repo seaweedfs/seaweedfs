@@ -139,6 +139,8 @@ The contract should produce an append-only JSON object with these sections.
   - `probe_in_flight`
   - `closed`
   - `last_error`, explicit `unavailable` until the product exposes one
+  - `rebuild_refused`, the typed reason the primary refuses the peer's rebuild
+    (`legacy_rebuild_refused`); `""` when it does not
 
 ### Durable
 

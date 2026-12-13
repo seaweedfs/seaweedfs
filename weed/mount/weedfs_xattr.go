@@ -177,16 +177,14 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 	}
 
 	if fh != nil {
+		fh.pendingAttrs |= pendingXattr
 		fh.dirtyMetadata = true
 		return fuse.OK
 	}
-	if path == "" {
-		// removed while open: the remembered entry is all there is to update
-		wfs.rememberRemovedDir(input.NodeId, entry)
-		return fuse.OK
-	}
-
-	return wfs.saveEntry(path, entry, false)
+	// A directory removed while open: an entry with a name and no handle was
+	// saved above. The remembered entry is all there is to update.
+	wfs.rememberRemovedDir(input.NodeId, entry)
+	return fuse.OK
 
 }
 
@@ -285,16 +283,14 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 	}
 
 	if fh != nil {
+		fh.pendingAttrs |= pendingXattr
 		fh.dirtyMetadata = true
 		return fuse.OK
 	}
-	if path == "" {
-		// removed while open: the remembered entry is all there is to update
-		wfs.rememberRemovedDir(header.NodeId, entry)
-		return fuse.OK
-	}
-
-	return wfs.saveEntry(path, entry, false)
+	// A directory removed while open: an entry with a name and no handle was
+	// saved above. The remembered entry is all there is to update.
+	wfs.rememberRemovedDir(header.NodeId, entry)
+	return fuse.OK
 }
 
 func removeXAttr(entry *filer_pb.Entry, attr string) fuse.Status {

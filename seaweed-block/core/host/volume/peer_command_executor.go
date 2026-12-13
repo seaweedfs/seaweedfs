@@ -164,6 +164,10 @@ func (p *PeerCommandExecutor) StartCatchUp(replicaID string, sessionID, epoch, e
 	return p.inner.StartCatchUp(replicaID, sessionID, epoch, endpointVersion, fromLSN, frontierHint)
 }
 
+// RebuildRefusal forwards the transport's typed refusal of every rebuild
+// (a legacy single-lane executor), so the adapter records it once per need.
+func (p *PeerCommandExecutor) RebuildRefusal() string { return p.inner.RebuildRefusal() }
+
 func (p *PeerCommandExecutor) StartRebuild(replicaID string, sessionID, epoch, endpointVersion, frontierHint uint64) error {
 	return p.inner.StartRebuild(replicaID, sessionID, epoch, endpointVersion, frontierHint)
 }
@@ -207,8 +211,13 @@ const healReconcileTimeout = 5 * time.Second
 
 // PublishDegraded translates the engine's degraded-publication
 // verdict into peer.Invalidate(reason). Same rationale as
-// PublishHealthy: the transport executor logs only.
+// PublishHealthy: the transport executor logs only. A refused rebuild
+// also records its reason on the peer, which /status/peers serves.
 func (p *PeerCommandExecutor) PublishDegraded(replicaID string, reason string) {
-	p.peer.Invalidate(reason)
+	if reason == transport.LegacyRebuildRefusedReason {
+		p.peer.InvalidateRebuildRefused(reason)
+	} else {
+		p.peer.Invalidate(reason)
+	}
 	p.inner.PublishDegraded(replicaID, reason)
 }

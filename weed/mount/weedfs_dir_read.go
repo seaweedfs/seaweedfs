@@ -190,7 +190,7 @@ func (wfs *WFS) ReadDirPlus(cancel <-chan struct{}, input *fuse.ReadIn, out *fus
 	return wfs.doReadDirectory(ctx, input, fuseDirEntryList{out}, true)
 }
 
-func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out DirEntrySink, isPlusMode bool) fuse.Status {
+func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out DirEntrySink, isPlusMode bool) (code fuse.Status) {
 	listingCtx := filer_pb.WithChunksOmitted(ctx)
 
 	// Get the directory handle and lock it for the duration of this operation.
@@ -224,6 +224,16 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 	// Only a reference makes a child worth entering in the inode table: without
 	// one nothing ever arrives to take the entry back out again.
 	takesLookupRef := isPlusMode && out.TakesLookupRef()
+	// A failed reply never reaches the kernel: the attributes recorded for its
+	// entries stay unknown.
+	var replied []uint64
+	defer func() {
+		if code != fuse.OK {
+			for _, inode := range replied {
+				wfs.distrustKernelAttr(inode)
+			}
+		}
+	}()
 
 	// index is the position in entryStream, used to calculate the offset for next readdir
 	processEachEntryFn := func(entry *filer.Entry, index int64) bool {
@@ -259,6 +269,7 @@ func (wfs *WFS) doReadDirectory(ctx context.Context, input *fuse.ReadIn, out Dir
 				entry = filer.FromPbEntry(string(dirPath), fh.GetEntry().GetEntry())
 			}
 			wfs.outputFilerEntry(entryOut, inode, entry)
+			replied = append(replied, inode)
 			if entry.IsDirectory() {
 				wfs.applyInMemoryDirMtime(&entryOut.Attr, inode)
 			}
