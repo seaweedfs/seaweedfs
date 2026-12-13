@@ -187,7 +187,7 @@ func TestWALStoreV3RewriteBlockIsAtomicAgainstWrites(t *testing.T) {
 		}
 	}()
 	defer wg.Wait() // the writer is joined on every exit, before the store closes
-	<-started // the writer is running before the first rewrite
+	<-started       // the writer is running before the first rewrite
 	var rewrites []entry
 	for i := 0; i < 200; i++ {
 		lsn, data, err := s.RewriteBlock(context.Background(), 0, 0)
@@ -270,5 +270,73 @@ func TestWALStoreV3RewriteBlockRefusesAnotherLSN(t *testing.T) {
 	}
 	if lsn, _, err := s.RewriteBlock(context.Background(), 0, 2); err != nil || lsn != 2 {
 		t.Fatalf("RewriteBlock expecting 2 = %d, %v; want lsn 2", lsn, err)
+	}
+}
+
+// A rewrite that gives up waiting for the capture lock leaves it free once
+// the shared holder is gone (the abandoned wait releases what it acquires
+// late), and writes proceed.
+func TestWALStoreV3AnAbandonedRewriteLeavesTheLockFree(t *testing.T) {
+	s, err := CreateWALStore(filepath.Join(t.TempDir(), "abandon.wal"), 64, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.captureMu.RLock() // a write in progress
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, _, err = s.RewriteBlock(ctx, 0, 0)
+	cancel()
+	if err == nil {
+		t.Fatal("RewriteBlock acquired the capture lock while it was held shared")
+	}
+	s.captureMu.RUnlock()
+	free := false
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if s.captureMu.TryLock() {
+			s.captureMu.Unlock()
+			free = true
+			break
+		}
+	}
+	if !free {
+		t.Fatal("the capture lock was not free within 2s after the abandoned rewrite")
+	}
+	if _, err := s.Write(1, bytes.Repeat([]byte{7}, 4096)); err != nil {
+		t.Fatalf("a write after the abandoned rewrite: %v", err)
+	}
+}
+
+// A steady stream of overlapping shared holders (writes) does not starve the
+// rewrite: it waits with the lock's writer preference.
+func TestWALStoreV3RewriteIsNotStarvedByWrites(t *testing.T) {
+	s, err := CreateWALStore(filepath.Join(t.TempDir(), "starve.wal"), 64, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				s.captureMu.RLock()
+				time.Sleep(2 * time.Millisecond)
+				s.captureMu.RUnlock()
+			}
+		}()
+	}
+	defer func() { close(stop); wg.Wait() }()
+	time.Sleep(20 * time.Millisecond) // the holders overlap: some share is always held
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, _, err := s.RewriteBlock(ctx, 0, 0); err != nil {
+		t.Fatalf("RewriteBlock under a steady stream of shared holders: %v", err)
 	}
 }
