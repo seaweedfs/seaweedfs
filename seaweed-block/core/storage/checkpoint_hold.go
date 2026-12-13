@@ -6,7 +6,7 @@ package storage
 // late release of an older hold never clears a newer one. A store without a
 // checkpoint does not implement it.
 type CheckpointHolder interface {
-	HoldCheckpointBelow(lsn uint64)
+	HoldCheckpointBelow(lsn uint64) (checkpoint uint64)
 	ReleaseCheckpointHold(lsn uint64) bool
 }
 

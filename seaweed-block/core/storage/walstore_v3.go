@@ -1592,6 +1592,9 @@ func (s *WALStore) persistCheckpointV3(highestLSN, recoveryGen uint64) error {
 	if !v.flushLifetimeValidV3(recoveryGen) {
 		return mapCoverageRefusal("recovery_lifetime_changed")
 	}
+	if hold := s.ckptHoldBelow.Load(); hold > 0 && checkpoint >= hold {
+		return nil // a hold installed after the candidate; retry next cycle under it
+	}
 	wack := v.wack.Load()
 	if wack < checkpoint {
 		return nil // a recovery lowered the frontier; retry next cycle

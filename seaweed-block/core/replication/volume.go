@@ -137,6 +137,13 @@ type ReplicationVolume struct {
 	epochStartLSN, epochStartEpoch uint64
 	epochStartAcked                bool // a Sync covering epochStartLSN was acknowledged
 
+	// startMu serializes WriteEpochStart (its two callers, the readiness
+	// replay and the assignment stream, may run at once) with the release
+	// of the hold it installs. confirmWG joins the background barriers
+	// (confirmEpochStart) on Close.
+	startMu   sync.Mutex
+	confirmWG sync.WaitGroup
+
 	inflightLSN uint64
 	pending     map[uint64]*orderedLocalWrite
 	draining    bool
@@ -297,11 +304,14 @@ func (v *ReplicationVolume) LocalPrimaryEvidence() (EpochTableStatus, uint64, er
 // epoch, which creates the epoch's row on the replicas.
 //
 // Until the entry is acknowledged on K replicas, the store's checkpoint is
-// held below the inherited end (the entry's LSN - 1, where the survivors
+// held below the entry (at most the inherited end, where the survivors
 // stand), so a survivor that attaches after a flush is caught up from the
-// WAL: a catch-up after LSN R needs the checkpoint below R, and a
-// checkpoint at or past it leaves only a rebuild, which the default
-// recovery mode refuses. The acknowledgement is a guest Sync covering the
+// WAL rather than rebuilt (the default recovery mode refuses a rebuild).
+// The hold is installed before the entry is written, under the store's
+// checkpoint leader role, so no checkpoint can pass it. On a restart into
+// the same epoch the entry may already be checkpointed: nothing is held
+// then, and the Sync floor still needs the entry on K replicas, so nothing
+// is acknowledged until survivors without it are rebuilt. The acknowledgement is a guest Sync covering the
 // entry, or the volume's own barrier to the entry, retried in the
 // background until it is acknowledged, so a guest that never syncs does
 // not pin the checkpoint.
@@ -320,6 +330,8 @@ func (v *ReplicationVolume) LocalPrimaryEvidence() (EpochTableStatus, uint64, er
 // Caller: the host's primary admission, before any guest write or Sync is
 // admitted.
 func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (uint64, error) {
+	v.startMu.Lock()
+	defer v.startMu.Unlock()
 	end, err := v.store.Sync()
 	if err != nil {
 		return 0, fmt.Errorf("replication: epoch %d start: local sync: %w", epoch, err)
@@ -352,16 +364,25 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 				v.epochStartEpoch = epoch
 				v.epochStartAcked = false
 				v.mu.Unlock()
-				v.holdCheckpointBelow(epochStartHoldFor(r.FirstLSN))
-				go v.confirmEpochStart(epoch, r.FirstLSN)
+				if !v.holdCheckpointBelow(epochStartHoldFor(r.FirstLSN)) {
+					// Already checkpointed: nothing to hold. The Sync floor
+					// still needs the entry on K replicas.
+					v.releaseCheckpointHold(r.FirstLSN)
+					log.Printf("replication: volume %s epoch %d start entry lsn=%d already checkpointed; no hold (a Sync still needs it on K replicas)", v.volumeID, epoch, r.FirstLSN)
+				}
+				v.startConfirm(epoch, r.FirstLSN)
 				return 0, nil
 			}
 			reserved = r.FirstLSN
 		}
 	}
-	// Held before the write, so no flush can checkpoint past the inherited
-	// end between the write and the hold.
-	v.holdCheckpointBelow(epochStartHoldFor(v.store.NextLSN()))
+	// Held before the write, under the checkpoint leader role, so no flush
+	// can checkpoint past the entry. The checkpoint cannot be at or past an
+	// entry not yet written; if it is, the store is not what it claims.
+	if next := v.store.NextLSN(); !v.holdCheckpointBelow(epochStartHoldFor(next)) {
+		v.releaseCheckpointHold(next)
+		return 0, fmt.Errorf("replication: epoch %d start: the checkpoint is at or past the next lsn %d", epoch, next)
+	}
 	data, err := v.store.Read(0)
 	if err != nil {
 		return 0, fmt.Errorf("replication: epoch %d start: read LBA 0: %w", epoch, err)
@@ -386,7 +407,7 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 	v.epochStartEpoch = epoch
 	v.epochStartAcked = false
 	v.mu.Unlock()
-	go v.confirmEpochStart(epoch, lsn)
+	v.startConfirm(epoch, lsn)
 	return lsn, nil
 }
 
@@ -394,35 +415,53 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 // epoch-start entry (confirmEpochStart).
 const epochStartConfirmInterval = 500 * time.Millisecond
 
+// startConfirm starts the volume's own barrier to the epoch-start entry
+// (confirmEpochStart), owned by the volume: cancelled and joined on Close.
+func (v *ReplicationVolume) startConfirm(epoch, lsn uint64) {
+	v.confirmWG.Add(1)
+	go func() {
+		defer v.confirmWG.Done()
+		v.confirmEpochStart(epoch, lsn)
+	}()
+}
+
 // confirmEpochStart issues the volume's own barrier to the epoch-start entry
 // (a Sync with no guest data) until an acknowledgement that counts releases
 // the checkpoint hold (Sync); it stops then, when a later epoch starts, or
 // when the volume closes.
 func (v *ReplicationVolume) confirmEpochStart(epoch, lsn uint64) {
+	t := time.NewTicker(epochStartConfirmInterval)
+	defer t.Stop()
 	for {
 		v.mu.Lock()
 		done := v.closed || v.epochStartAcked || v.epochStartEpoch != epoch
 		v.mu.Unlock()
-		if done {
+		if done || v.lifecycle.Err() != nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(v.lifecycle, 5*time.Second)
 		_ = v.Sync(ctx, lsn) // releases the hold when the acknowledgement counts
 		cancel()
-		time.Sleep(epochStartConfirmInterval)
+		select {
+		case <-v.lifecycle.Done():
+			return
+		case <-t.C:
+		}
 	}
 }
 
 // epochStartHoldFor is the checkpoint hold for an epoch-start entry at
-// start: below the inherited end.
-func epochStartHoldFor(start uint64) uint64 { return max(start-1, 1) }
+// start: the checkpoint stays below the entry.
+func epochStartHoldFor(start uint64) uint64 { return start }
 
 // holdCheckpointBelow holds the store's checkpoint below lsn, when the store
-// has a checkpoint.
-func (v *ReplicationVolume) holdCheckpointBelow(lsn uint64) {
+// has a checkpoint, and reports whether the published checkpoint is below
+// it (a checkpoint already at or past lsn is not lowered).
+func (v *ReplicationVolume) holdCheckpointBelow(lsn uint64) bool {
 	if h, ok := v.store.(storage.CheckpointHolder); ok {
-		h.HoldCheckpointBelow(lsn)
+		return h.HoldCheckpointBelow(lsn) < lsn
 	}
+	return true
 }
 
 // releaseCheckpointHold releases the hold set for the epoch-start entry at
@@ -511,6 +550,13 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 		return fmt.Errorf("replication: Sync: volume %s membership transition in progress", v.volumeID)
 	}
 	mode := v.durabilityMode
+	// After a replicated admission (an epoch-start entry), a sync mode with
+	// no peer attached would count zero acknowledgements as K: refused.
+	if mode != DurabilityBestEffort && v.epochStartLSN != 0 && len(v.peerQueues) == 0 {
+		v.mu.Unlock()
+		return fmt.Errorf("replication: Sync: volume %s has no peer to acknowledge in %s", v.volumeID, mode)
+	}
+	generation := v.lastAppliedGeneration
 	localResult := make(chan localSyncResult, 1)
 	go func() {
 		_, err := v.store.Sync()
@@ -535,13 +581,17 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 	if err := waitForSyncAcks(ctx, mode, targetLSN, peerCount, localResult, results); err != nil {
 		return err
 	}
-	// The epoch-start entry is acknowledged: the checkpoint may pass it. In a
-	// replicated mode only an acknowledgement a peer took part in counts (with
-	// no peer attached, the count is vacuous).
+	// The epoch-start entry is acknowledged: the checkpoint may pass it. The
+	// release is serialized with WriteEpochStart and bound to what issued
+	// it: the same entry, and the membership the barrier went to (a
+	// replacement in between proves nothing about the new peers). In a
+	// replicated mode only an acknowledgement a peer took part in counts.
+	v.startMu.Lock()
+	defer v.startMu.Unlock()
 	v.mu.Lock()
 	epochStart := v.epochStartLSN
 	release := epochStart != 0 && targetLSN >= epochStart && !v.epochStartAcked &&
-		(mode == DurabilityBestEffort || peerCount > 0)
+		(mode == DurabilityBestEffort || peerCount > 0) && v.lastAppliedGeneration == generation
 	if release {
 		v.epochStartAcked = true
 	}
@@ -1245,6 +1295,7 @@ func (v *ReplicationVolume) Close() error {
 	defer v.updateMu.Unlock()
 
 	v.cancel()
+	v.confirmWG.Wait() // the background barriers end on the cancelled lifecycle
 	v.orderMu.Lock()
 	if !v.orderClosed {
 		v.orderClosed = true

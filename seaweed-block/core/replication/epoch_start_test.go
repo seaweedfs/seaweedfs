@@ -111,10 +111,9 @@ func TestWriteEpochStartAfterAnUnsyncedEntryWrites(t *testing.T) {
 	}
 }
 
-// The checkpoint stays below the inherited end (the epoch-start entry's LSN
-// - 1) while the entry is not acknowledged, through any number of flushes:
-// a survivor that attaches after a flush is caught up after that end, which
-// needs the checkpoint below it. Once the entry can be acknowledged (here:
+// The checkpoint stays below the epoch-start entry while it is not
+// acknowledged, through any number of flushes: a survivor that attaches
+// after a flush finds the entry in the WAL. Once the entry can be acknowledged (here:
 // the acknowledgement rule needs no peer), the volume's own barrier releases
 // the hold with no guest Sync.
 func TestWriteEpochStartHoldsTheCheckpointUntilAcknowledged(t *testing.T) {
@@ -146,19 +145,18 @@ func TestWriteEpochStartHoldsTheCheckpointUntilAcknowledged(t *testing.T) {
 	if err != nil || lsn != 4 {
 		t.Fatalf("WriteEpochStart = %d, %v; want lsn 4", lsn, err)
 	}
-	// The flusher checkpoints the entries below the inherited end, and never
-	// that end while the entry is unacknowledged.
-	inherited := lsn - 1
+	// The flusher checkpoints the inherited entries, and never the entry
+	// while it is unacknowledged.
 	deadline := time.Now().Add(10 * time.Second)
-	for store.CheckpointLSN() < inherited-1 && time.Now().Before(deadline) {
+	for store.CheckpointLSN() < lsn-1 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if cp := store.CheckpointLSN(); cp < inherited-1 {
-		t.Fatalf("checkpoint %d: the flusher did not reach the entries below %d in 10s", cp, inherited)
+	if cp := store.CheckpointLSN(); cp < lsn-1 {
+		t.Fatalf("checkpoint %d: the flusher did not reach the inherited entries below %d in 10s", cp, lsn)
 	}
 	for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-		if cp := store.CheckpointLSN(); cp >= inherited {
-			t.Fatalf("checkpoint %d reached the inherited end %d with the epoch-start entry %d unacknowledged", cp, inherited, lsn)
+		if cp := store.CheckpointLSN(); cp >= lsn {
+			t.Fatalf("checkpoint %d reached the unacknowledged epoch-start entry %d", cp, lsn)
 		}
 	}
 	// The entry becomes acknowledgeable; no guest Sync is issued.
@@ -226,7 +224,7 @@ type holdRecorder struct {
 	hold atomic.Uint64
 }
 
-func (h *holdRecorder) HoldCheckpointBelow(lsn uint64) { h.hold.Store(lsn) }
+func (h *holdRecorder) HoldCheckpointBelow(lsn uint64) uint64 { h.hold.Store(lsn); return 0 }
 func (h *holdRecorder) ReleaseCheckpointHold(lsn uint64) bool {
 	return h.hold.CompareAndSwap(lsn, 0)
 }
@@ -263,15 +261,28 @@ func TestALateReleaseOfAnEpochStartHoldKeepsTheNextEpochsHold(t *testing.T) {
 	if err != nil || next != 5 {
 		t.Fatalf("WriteEpochStart(3) = %d, %v; want lsn 5", next, err)
 	}
-	if got := store.hold.Load(); got != 4 {
-		t.Fatalf("hold %d after epoch 3's start entry; want 4 (below its inherited end)", got)
+	if got := store.hold.Load(); got != next {
+		t.Fatalf("hold %d after epoch 3's start entry; want %d (below the entry)", got, next)
 	}
 	v.releaseCheckpointHold(e) // epoch 2's release, decided before epoch 3 started
-	if got := store.hold.Load(); got != 4 {
-		t.Fatalf("hold %d after epoch 2's late release; want epoch 3's hold 4 kept", got)
+	if got := store.hold.Load(); got != next {
+		t.Fatalf("hold %d after epoch 2's late release; want epoch 3's hold %d kept", got, next)
 	}
 	v.releaseCheckpointHold(next)
 	if got := store.hold.Load(); got != 0 {
 		t.Fatalf("hold %d after epoch 3's own release; want 0", got)
+	}
+}
+
+// After a replicated admission (an epoch-start entry), a sync mode with no
+// peer attached acknowledges nothing: zero acknowledgements are not K.
+func TestASyncWithNoPeerAfterAnEpochStartIsRefused(t *testing.T) {
+	v, _ := epochStartVolume(t, 3, nil, []transport.EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 4}})
+	v.SetDurabilityMode(DurabilitySyncQuorum)
+	if lsn, err := v.WriteEpochStart(context.Background(), 2); err != nil || lsn != 4 {
+		t.Fatalf("WriteEpochStart = %d, %v; want lsn 4", lsn, err)
+	}
+	if err := v.Sync(context.Background(), 0); err == nil {
+		t.Fatal("a sync_quorum Sync with no peer was acknowledged after the epoch-start entry")
 	}
 }

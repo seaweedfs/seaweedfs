@@ -105,3 +105,38 @@ func TestWALStoreV3CheckpointHoldBelow(t *testing.T) {
 		t.Fatal("the release of hold 6 did not clear it")
 	}
 }
+
+// A hold installed after a checkpoint candidate was prepared (and before it
+// publishes) is seen at the publication: the candidate is dropped, and the
+// install reports the checkpoint that is published. The flusher's first
+// candidate here carries checkpoint 1; the hold installed in between is
+// below 1.
+func TestWALStoreV3CheckpointHoldInstalledAfterThePreparedCandidate(t *testing.T) {
+	s, _ := newMappedCheckpointStoreV3(t)
+	for i := 1; i <= 5; i++ {
+		writeSynced(t, s, uint32(i), uint32(i))
+	}
+	reported := uint64(99)
+	s.v3.testMapPrepared = func() {
+		s.v3.testMapPrepared = nil
+		reported = s.HoldCheckpointBelow(1)
+	}
+	if err := s.flusher.flushOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if reported != 0 {
+		t.Fatalf("the hold was not installed between the candidate and its publication (reported %d)", reported)
+	}
+	if cp := s.CheckpointLSN(); cp != 0 {
+		t.Fatalf("checkpoint=%d published past a hold below 1 installed after its candidate was prepared", cp)
+	}
+	if !s.ReleaseCheckpointHold(1) {
+		t.Fatal("the hold below 1 was not the one set")
+	}
+	if err := s.flusher.flushOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if cp := s.CheckpointLSN(); cp == 0 {
+		t.Fatal("checkpoint still 0 after the release")
+	}
+}

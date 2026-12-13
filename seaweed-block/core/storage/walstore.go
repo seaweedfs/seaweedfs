@@ -1002,14 +1002,27 @@ func (s *WALStore) SetRecycleFloorSource(src RecycleFloorSource) {
 }
 
 // HoldCheckpointBelow keeps the checkpoint below lsn, so the entries from
-// lsn up stay in the WAL for a peer's catch-up; 0 releases it. A checkpoint
-// already at or above lsn is not lowered.
+// lsn up stay in the WAL for a peer's catch-up, and returns the published
+// checkpoint. It takes the checkpoint leader role, so a candidate prepared
+// before it either published first (and shows in the returned checkpoint)
+// or sees the hold at its publication and is dropped. A checkpoint already
+// at or above lsn is not lowered: the caller decides from the returned
+// value.
 //
 // Called by: the replication volume, while its epoch-start entry is not
 // yet acknowledged on K replicas.
 //
 // Implements storage.CheckpointHolder.
-func (s *WALStore) HoldCheckpointBelow(lsn uint64) { s.ckptHoldBelow.Store(lsn) }
+func (s *WALStore) HoldCheckpointBelow(lsn uint64) (checkpoint uint64) {
+	if s.v3 == nil {
+		s.ckptHoldBelow.Store(lsn)
+		return s.CheckpointLSN()
+	}
+	s.v3.syncMu.Lock()
+	defer s.v3.syncMu.Unlock()
+	s.ckptHoldBelow.Store(lsn)
+	return s.v3.pub.current().CheckpointLSN
+}
 
 // ReleaseCheckpointHold clears the hold only if it is still the one set at
 // lsn, and reports whether it did: a newer hold stays.

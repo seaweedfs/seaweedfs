@@ -215,6 +215,15 @@ func (s *WALStore) publishCheckpointV3(cp uint64, seed bool, recoveryGen uint64)
 		prepared.abandonV3()
 		return descriptorV3{}, mapCoverageRefusal("recovery_lifetime_changed")
 	}
+	// A checkpoint hold installed after this candidate was prepared
+	// (HoldCheckpointBelow takes this leader role) is rechecked here: the
+	// candidate is not published, and the next cycle prepares one under the
+	// hold. A seed is a chunk layer's inherited frontier (single-replica, no
+	// hold).
+	if hold := s.ckptHoldBelow.Load(); !seed && hold > 0 && cp >= hold {
+		prepared.abandonV3()
+		return descriptorV3{}, nil
+	}
 	wack := v.wack.Load()
 	if seed {
 		wack = max(wack, cp)
