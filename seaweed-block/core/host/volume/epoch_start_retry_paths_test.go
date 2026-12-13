@@ -3,6 +3,7 @@ package volume
 import (
 	"bytes"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -458,5 +459,33 @@ func TestAFactAfterReplicationPublicationInstalls(t *testing.T) {
 	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xbb)))
 	if got, ok := r.rv.PeerExpectedStore("r2"); !ok || got != storage.StoreIDFromBytes(storeID(0xbb)) {
 		t.Fatalf("a fact after the publication installed %x (present %v); want bb..", got[:2], ok)
+	}
+}
+
+// A primary fact parked until the replication volume is published is
+// replayed at the publication, so the volume must be configured before it:
+// with the dual-lane executor factory, the epoch table and the self fence
+// installed first, the replayed fact's peer is built by the factory.
+func TestAParkedFactReplayedAtPublicationUsesTheConfiguredFactory(t *testing.T) {
+	r := newRetryRig(t)
+	r.h.replicationMu.Lock()
+	r.h.replication = nil // not yet published
+	r.h.replicationMu.Unlock()
+	r.h.BlockLocalReadiness("test: storage recovery pending")
+	r.h.AwaitReplicationPublication()
+	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xaa))) // parked
+	r.h.ClearLocalReadinessBlock()                             // storage recovered
+	var built atomic.Int32
+	r.rv.SetDualLaneExecutorFactory(func(s storage.LogicalStorage, addr, _ string) *transport.BlockExecutor {
+		built.Add(1)
+		return transport.NewBlockExecutor(s, addr)
+	})
+	r.installTable(t)              // the epoch table
+	r.h.SetReplicationVolume(r.rv) // the publication replays the parked fact
+	if got, ok := r.rv.PeerExpectedStore("r2"); !ok || got != storage.StoreIDFromBytes(storeID(0xaa)) {
+		t.Fatalf("the parked fact's peer r2 store %x (present %v) after the publication; want aa..", got[:2], ok)
+	}
+	if n := built.Load(); n == 0 {
+		t.Fatal("the replayed fact's peer was not built by the configured factory")
 	}
 }

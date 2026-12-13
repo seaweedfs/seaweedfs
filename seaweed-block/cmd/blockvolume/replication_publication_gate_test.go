@@ -31,3 +31,32 @@ func TestDurableStartupWaitsForReplicationPublication(t *testing.T) {
 		t.Fatal("main.go sets the publication gate more than once")
 	}
 }
+
+// The publication replays the facts parked until then, so the binary
+// publishes the replication volume only once it is configured (the
+// dual-lane executor factory, the epoch table, the self fence) and before
+// any frontend starts.
+func TestReplicationIsPublishedAfterItsConfiguration(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	const publish = "h.SetReplicationVolume(replVolume)"
+	if strings.Count(s, publish) != 1 {
+		t.Fatalf("main.go publishes the replication volume %d times; want once", strings.Count(s, publish))
+	}
+	at := strings.Index(s, publish)
+	for _, before := range []string{"replVolume.SetDualLaneExecutorFactory(", "replVolume.SetEpochTable(", "h.SetSelfFence(replListen)"} {
+		i := strings.Index(s, before)
+		if i < 0 {
+			t.Fatalf("main.go has no %s", before)
+		}
+		if i > at {
+			t.Errorf("main.go: %s comes after the publication (%d > %d); a fact replayed at the publication would miss it", before, i, at)
+		}
+	}
+	if i := strings.Index(s, "awaitFrontendStart("); i < 0 || i < at {
+		t.Errorf("main.go: the frontends start at %d, the publication is at %d; want the publication first", i, at)
+	}
+}
