@@ -255,6 +255,12 @@ func TestCheckSingleFilerPasses(t *testing.T) {
 	}
 	filer := lis.Addr().String()
 	_ = lis.Close()
+	// Another process on the host may bind the port once it is free.
+	squatter, err := net.Listen("tcp", filer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = squatter.Close() })
 	_, port, _ := net.SplitHostPort(filer)
 	late := &configFiler{masters: []string{startMaster(t, &nodesMaster{filers: []string{"127.0.0.1:8888." + port}})}}
 	if c, err = DialSWFS(SWFSConfig{FilerGRPC: filer}); err != nil {
