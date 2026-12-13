@@ -280,8 +280,8 @@ func (e *BlockExecutor) startRebuildDualLane(replicaID string, sessionID, epoch,
 	// rewind point.
 	//
 	// Without this translation, passing fromLSN=0 to WalShipper.StartSession
-	// makes DrainBacklog's ScanLBAs(0) hit the recycle gate
-	// (`fromLSN <= floor=checkpointLSN`) and fail-fast — wal goroutine
+	// makes DrainBacklog scan from LSN 1, which hits the recycle gate
+	// (`fromLSN <= floor=checkpointLSN`) and fails fast — wal goroutine
 	// errors before barrier emission, hardware silently stalls.
 	// Hardware-validated 2026-05-02 (g7-debug trail captured the
 	// recycle error pre-fix).
