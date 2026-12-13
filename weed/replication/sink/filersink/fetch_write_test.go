@@ -1669,6 +1669,40 @@ func TestUpdateEntryKeepsDestinationHoldingLiveVersion(t *testing.T) {
 	}
 }
 
+// A mount rewrite that keeps the source file's time lands as a resize stamped
+// now, then the data stamped with the older time. The destination holds the
+// resize, so the data event is its successor and must be committed.
+func TestUpdateEntryAppliesSuccessorThatSetsMtimeBack(t *testing.T) {
+	resized := &filer_pb.Entry{
+		Name:       "x.bin",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 300, FileSize: 4},
+	}
+	written := &filer_pb.Entry{
+		Name:       "x.bin",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 100, FileSize: 4},
+		Content:    []byte("data"),
+	}
+	filerSrc := startSourceFilerServer(t, &sourceFilerServer{entry: written})
+	dst, dstAddr := startRecordingFiler(t, resized)
+
+	fs := &FilerSink{
+		filerSource:    filerSrc,
+		dir:            "/dst",
+		grpcAddress:    dstAddr,
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		executor:       util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+	if _, err := fs.UpdateEntry("/dst/x.bin", resized, "", written, true, nil); err != nil {
+		t.Fatalf("applying the successor should succeed: %v", err)
+	}
+	updated := dst.lastUpdate.Load()
+	if updated == nil || string(updated.GetContent()) != "data" || updated.GetAttributes().GetMtime() != 100 {
+		t.Fatalf("the destination must get the written version, got %+v", updated)
+	}
+}
+
 // A rename carries whatever version the destination happened to hold. When the
 // preceding content update was skipped — the source had already moved to the
 // new name — the moved entry keeps the old bytes. MoveEntry must reconcile the
