@@ -281,7 +281,7 @@ func writeLogFilesToParquet(filerClient filer_pb.FilerClient, partitionDir strin
 	sortByOffset(sources)
 	for _, logFile := range sources {
 		var rows []parquet.Row
-		if err := iterateLogEntries(filerClient, logFile, func(entry *filer_pb.LogEntry) error {
+		if err := IterateLogEntries(filerClient, logFile, func(entry *filer_pb.LogEntry) error {
 
 			// Skip control entries without actual data (same logic as read operations)
 			if IsControlEntry(entry) {
@@ -527,9 +527,10 @@ func saveParquetFileToPartitionDir(filerClient filer_pb.FilerClient, sourceFile 
 	return nil
 }
 
-// iterateLogEntries reads every message of a log file, failing rather than
-// leaving out any it cannot read: the file is deleted once compacted.
-func iterateLogEntries(filerClient filer_pb.FilerClient, logFile *filer_pb.Entry, eachLogEntryFn func(entry *filer_pb.LogEntry) error) error {
+// IterateLogEntries reads every message of a log file, failing rather than
+// leaving out any it cannot read: compaction deletes the file afterwards, and
+// a query must not come up short.
+func IterateLogEntries(filerClient filer_pb.FilerClient, logFile *filer_pb.Entry, eachLogEntryFn func(entry *filer_pb.LogEntry) error) error {
 	if len(logFile.Content) > 0 {
 		// skip .offset files
 		return nil
