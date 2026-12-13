@@ -85,3 +85,30 @@ func TestWalShipper_EmitOutcomesThatWriteNothingHoldTheCursor(t *testing.T) {
 		})
 	}
 }
+
+// With no connection, a live write above an unsent entry holds: the debt
+// scan stops at the first unsent entry and the drive ends there, rather
+// than reading the live write as a tail gap past the cursor.
+func TestWalShipper_NoConnectionLiveWriteAboveUnsentEntryHolds(t *testing.T) {
+	primary := memorywal.NewStore(8, 64)
+	data := make([]byte, 64)
+	var lsn uint64
+	for lba := uint32(0); lba < 2; lba++ {
+		l, err := primary.Write(lba, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lsn = l
+	}
+	emit := func(EmitKind, uint32, uint64, []byte) error { return errEmitNoContext }
+	s := NewWalShipperWithOptions("r1", HeadSourceFromStorage(primary), primary, emit,
+		WalShipperConfig{IdleSleep: time.Hour})
+	defer s.Stop()
+	if err := s.Activate(0); err != nil {
+		t.Fatal(err)
+	}
+	wrote, err := s.NotifyAppendWrote(1, lsn, data)
+	if err != nil || wrote || s.Cursor() != 0 {
+		t.Fatalf("lsn %d above unsent lsn 1, no connection: wrote=%v err=%v cursor=%d, want held (false, nil, 0)", lsn, wrote, err, s.Cursor())
+	}
+}

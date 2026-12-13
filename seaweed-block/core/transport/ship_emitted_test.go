@@ -3,8 +3,10 @@ package transport
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -302,5 +304,92 @@ func TestPromotionSeededShipperTickBeforeFirstLiveWriteReachesTheReplica(t *test
 	}
 	if ack.AchievedLSN < lsn {
 		t.Fatalf("replica barrier end %d below the live write's lsn %d", ack.AchievedLSN, lsn)
+	}
+}
+
+// halfWriteConn writes half of its first frame and fails; later writes
+// succeed, as a stream that took a partial frame might accept more bytes.
+type halfWriteConn struct {
+	net.Conn
+	mu     sync.Mutex
+	failed bool
+	closed bool
+}
+
+func (c *halfWriteConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.failed {
+		c.failed = true
+		n := len(p) / 2
+		return n, fmt.Errorf("half write: %w", io.ErrShortWrite)
+	}
+	return len(p), nil
+}
+
+func (c *halfWriteConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	return c.Conn.Close()
+}
+
+// A failed write leaves its stream mid-frame: the executor retires that
+// connection, nothing more is written on it, and the entry goes out whole
+// on the next connection installed.
+func TestExecutor_FailedWriteRetiresTheConnection(t *testing.T) {
+	primary := storage.NewBlockStore(8, 4096)
+	exec := NewBlockExecutor(primary, "127.0.0.1:1")
+	defer exec.Stop()
+	lineage := shipTestLineage()
+	data := make([]byte, 4096)
+	lsn, err := primary.Write(1, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken, brokenPeer := net.Pipe()
+	t.Cleanup(func() { _ = broken.Close(); _ = brokenPeer.Close() })
+	go func() { _, _ = io.Copy(io.Discard, brokenPeer) }()
+	bad := &halfWriteConn{Conn: broken}
+
+	shipper := exec.WalShipperFor("r1")
+	exec.updateWalShipperEmitContext("r1", bad, lineage, EmitProfileSteadyMsgShip)
+	shipper.drainOpportunity() // half a frame, then the error
+	shipper.drainOpportunity() // must not write a fresh frame after it
+	bad.mu.Lock()
+	closed := bad.closed
+	bad.mu.Unlock()
+	if c := shipper.Cursor(); c != 0 || !closed {
+		t.Fatalf("after a failed write: cursor=%d closed=%v, want cursor 0 and the connection retired", c, closed)
+	}
+
+	fresh, freshPeer := net.Pipe()
+	t.Cleanup(func() { _ = fresh.Close(); _ = freshPeer.Close() })
+	got := make(chan uint64, 1)
+	go func() {
+		msgType, payload, err := ReadMsg(freshPeer)
+		if err != nil || msgType != MsgShipEntry {
+			got <- 0
+			return
+		}
+		entry, err := DecodeShipEntry(payload)
+		if err != nil {
+			got <- 0
+			return
+		}
+		got <- entry.LSN
+	}()
+	exec.updateWalShipperEmitContext("r1", fresh, lineage, EmitProfileSteadyMsgShip)
+	shipper.drainOpportunity()
+	select {
+	case l := <-got:
+		if l != lsn {
+			t.Fatalf("fresh connection got lsn %d, want %d", l, lsn)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("entry not sent on the fresh connection")
+	}
+	if c := shipper.Cursor(); c != lsn {
+		t.Fatalf("cursor=%d after the fresh send, want %d", c, lsn)
 	}
 }
