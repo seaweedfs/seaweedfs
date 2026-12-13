@@ -616,7 +616,7 @@ func (p *ReplicaPeer) ShipEntry(ctx context.Context, lineage transport.RecoveryL
 		return ErrPeerQueueClosed
 	}
 	result := make(chan peerWorkResult, 1)
-	if _, err := q.enqueueWriteContext(ctx, LocalWrite{LBA: lba, LSN: lsn, Data: data}, result); err != nil {
+	if _, err := q.enqueueWrite(ctx, LocalWrite{LBA: lba, LSN: lsn, Data: data}, result); err != nil {
 		return err
 	}
 	select {
