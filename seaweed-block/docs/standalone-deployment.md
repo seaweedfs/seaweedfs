@@ -28,7 +28,7 @@ From v1.0.0 to v1.0.1, follow [Upgrade from v1.0.0 to v1.0.1](upgrade-v1.0.1.md)
 The unit and settings files must come from the same commit as your
 binaries. Always pin a full commit id (or a release tag once one exists),
 never a branch name such as `main`. Run every command on this page from the
-root of that checkout:
+`seaweed-block` directory of that checkout:
 
 ```bash
 git clone https://github.com/seaweedfs/seaweedfs && cd seaweedfs/seaweed-block
@@ -677,8 +677,8 @@ and `lsblk`, and stop it with `sudo kill $VPID`, since it runs as root.
 > VM that has no data you need and no other Seaweed Block NVMe target
 > connected.
 
-Use the self-checking script from a checkout, at the repository root, instead
-of typing destructive commands by hand:
+Use the self-checking script from a checkout, in its `seaweed-block` directory,
+instead of typing destructive commands by hand:
 
 ```bash
 SW_BLOCK_DURABLE_IMPL=walstore bash scripts/run-nvme-os-smoke.sh "$PWD"

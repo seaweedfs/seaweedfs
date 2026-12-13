@@ -126,7 +126,7 @@ then run `go build -o sw-block ./cmd/sw-block`.
 
 ## Step 1 — Generate Helm Values
 
-From the repository root:
+From the checkout's `seaweed-block` directory:
 
 ```bash
 sw-block ops generate-helm-values \
@@ -230,8 +230,8 @@ SW_BLOCK_HELM_VALUES_FILE=values.day1.yaml \
   bash scripts/run-basic-app-example.sh "$PWD"
 ```
 
-The `"$PWD"` argument is the repository root. The helper uses it to locate the
-example manifests and chart metadata.
+The `"$PWD"` argument is the checkout's `seaweed-block` directory. The helper
+uses it to locate the example manifests and chart metadata.
 
 The helper applies the example StorageClass/PVC, waits for the PVC to bind,
 runs a writer pod, deletes it, runs a reader pod, collects status evidence,
@@ -448,7 +448,8 @@ bash scripts/activate-k8s-alpha.sh "$PWD"
 bash scripts/run-basic-app-example.sh "$PWD"
 ```
 
-The `"$PWD"` argument is the repository root for both helper scripts.
+The `"$PWD"` argument is the checkout's `seaweed-block` directory for both
+helper scripts.
 
 Use Helm unless you are specifically testing local script activation.
 
