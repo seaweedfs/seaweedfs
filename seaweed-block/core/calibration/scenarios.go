@@ -127,9 +127,9 @@ func (*scenarioC2ShortGap) Run() (Observed, error) {
 	defer h.close()
 
 	// Primary has 10 blocks; replica starts empty. WAL tail is at 1
-	// (from first write), so R=0, S=1, H=10 and R < S would be rebuild.
-	// For catch_up we need R >= S, so mirror enough to pass the S
-	// boundary without reaching H.
+	// (from first write), so R=0, S=1, H=10 is already a catch_up
+	// (R + 1 >= S); mirror a few blocks so the replica's frontier sits
+	// between S and H, well inside the WAL.
 	h.writeBlocks(10)
 	// Copy 3 blocks to replica with an LSN that advances its frontier
 	// past S but well below H — classic catch_up territory.
@@ -173,7 +173,7 @@ func (*scenarioC3LongGap) Run() (Observed, error) {
 	defer h.close()
 
 	h.writeBlocks(10)
-	// Move WAL tail past the current head so R < S holds for any
+	// Move WAL tail past the current head so R + 1 < S holds for any
 	// replica that has not yet reached the new tail. Replica is empty
 	// (R=0), so the engine must classify this as long-gap rebuild.
 	h.advanceWALPastReplica()

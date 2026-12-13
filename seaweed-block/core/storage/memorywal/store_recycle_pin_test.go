@@ -110,25 +110,25 @@ func TestStore_RecycleGate_SourceActive_ClampsAtFloor(t *testing.T) {
 		t.Errorf("retainStart = %d, want 2 (clamped to active pin floor)", got)
 	}
 
-	// ScanLBAs(1) is below the new floor (recycleFloor=2).
-	// memorywal's gate fires when fromLSN+1 < recycleFloor. With
-	// recycleFloor=2, fromLSN=0 (0+1 < 2) returns recycled;
-	// fromLSN=1 (1+1 == 2) does NOT — it's the first "still-retained"
-	// position. This pins the inequality we ship.
-	err := s.ScanLBAs(0, func(storage.RecoveryEntry) error { return nil })
+	// The gate fires when fromLSN < recycleFloor: with recycleFloor=2,
+	// LSN 1 is gone, so ScanLBAs(1) is recycled; ScanLBAs(2) starts at
+	// the first retained LSN.
+	err := s.ScanLBAs(1, func(storage.RecoveryEntry) error { return nil })
 	if err == nil {
-		t.Error("ScanLBAs(0) after clamp to 2: want WALRecycled (0+1 < 2)")
+		t.Error("ScanLBAs(1) after clamp to 2: want WALRecycled (1 < 2)")
 	}
-	calls := 0
-	err = s.ScanLBAs(1, func(storage.RecoveryEntry) error {
-		calls++
+	var first uint64
+	err = s.ScanLBAs(2, func(e storage.RecoveryEntry) error {
+		if first == 0 {
+			first = e.LSN
+		}
 		return nil
 	})
 	if err != nil {
-		t.Errorf("ScanLBAs(1) after clamp to 2: want success, got %v", err)
+		t.Errorf("ScanLBAs(2) after clamp to 2: want success, got %v", err)
 	}
-	if calls == 0 {
-		t.Error("ScanLBAs(1): want at least one entry emitted (LSNs 2..5 retained)")
+	if first != 2 {
+		t.Errorf("ScanLBAs(2): first emitted LSN = %d, want 2 (LSNs 2..5 retained)", first)
 	}
 }
 
