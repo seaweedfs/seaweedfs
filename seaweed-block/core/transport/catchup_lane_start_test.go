@@ -11,8 +11,9 @@ import (
 // catchUpStores builds a production WALStore primary with five writes and a
 // WALStore replica holding the first `held` of them, both synced, and a
 // replica listener with an epoch table (the replica checks the catch-up's
-// start only then).
-func catchUpStores(t *testing.T, held int) (*storage.WALStore, *storage.WALStore, *ReplicaListener) {
+// start only then). The primary retains its WAL history, so a flusher cycle
+// cannot recycle the range the catch-up scans.
+func catchUpStores(t *testing.T, held int) (*storage.WALStore, *storage.WALStore, *ReplicaListener, *EpochTable) {
 	t.Helper()
 	dir := t.TempDir()
 	primary, err := storage.CreateWALStore(filepath.Join(dir, "primary.bin"), 64, 4096)
@@ -20,6 +21,7 @@ func catchUpStores(t *testing.T, held int) (*storage.WALStore, *storage.WALStore
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = primary.Close() })
+	primary.SetRecoveryRetentionLSNs(5)
 	replica, err := storage.CreateWALStore(filepath.Join(dir, "replica.bin"), 64, 4096)
 	if err != nil {
 		t.Fatal(err)
@@ -52,17 +54,30 @@ func catchUpStores(t *testing.T, held int) (*storage.WALStore, *storage.WALStore
 	listener.SetEpochTable(table)
 	listener.Serve()
 	t.Cleanup(func() { listener.Stop() })
-	return primary, replica, listener
+	return primary, replica, listener, table
+}
+
+// epochOneExecutor is a primary executor with the primary's epoch table
+// (one row, epoch 1 from LSN 1), as a blockvolume primary always has.
+func epochOneExecutor(t *testing.T, primary *storage.WALStore, addr string) *BlockExecutor {
+	t.Helper()
+	own, _ := LoadEpochTable("", "v1")
+	if err := own.Replace([]EpochRow{{Epoch: 1, FirstLSN: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	exec := NewBlockExecutor(primary, addr)
+	exec.SetEpochTable(own)
+	return exec
 }
 
 // TestCatchUpFromTheEngineFromLSNCompletesOnAWALStoreReplica: the engine
 // emits FromLSN = R + 1, the first LSN to send. A WALStore replica with an
 // epoch table, durable end R = 3, must take the catch-up (its lane start
 // states the LSN it starts after, R), receive LSN 4 and 5 once each, and
-// end at the primary's head with the primary's data.
+// end at the primary's head with the primary's data and a valid table.
 func TestCatchUpFromTheEngineFromLSNCompletesOnAWALStoreReplica(t *testing.T) {
-	primary, replica, listener := catchUpStores(t, 3)
-	exec := NewBlockExecutor(primary, listener.Addr())
+	primary, replica, listener, table := catchUpStores(t, 3)
+	exec := epochOneExecutor(t, primary, listener.Addr())
 	r := runCatchUpFrom(t, exec, 4, 5)
 	if !r.Success {
 		t.Fatalf("catch-up from the engine's FromLSN 4 (R = 3) failed: %+v", r)
@@ -73,6 +88,9 @@ func TestCatchUpFromTheEngineFromLSNCompletesOnAWALStoreReplica(t *testing.T) {
 	}
 	if end != 5 {
 		t.Fatalf("replica durable end %d after the catch-up, want 5", end)
+	}
+	if table.Invalid() {
+		t.Fatal("the replica's epoch table is invalid after an acknowledged catch-up")
 	}
 	for lba := uint32(0); lba < 5; lba++ {
 		want, _ := primary.Read(lba)
@@ -91,8 +109,8 @@ func TestCatchUpFromTheEngineFromLSNCompletesOnAWALStoreReplica(t *testing.T) {
 // durable end is 2: the replica refuses, the session fails, and the
 // replica is unchanged.
 func TestCatchUpRefusedWhenTheReplicaEndIsNotTheEnginesR(t *testing.T) {
-	primary, replica, listener := catchUpStores(t, 2)
-	exec := NewBlockExecutor(primary, listener.Addr())
+	primary, replica, listener, _ := catchUpStores(t, 2)
+	exec := epochOneExecutor(t, primary, listener.Addr())
 	if r := runCatchUpFrom(t, exec, 4, 5); r.Success {
 		t.Fatalf("catch-up after 3 succeeded on a replica ending at 2: %+v", r)
 	}
@@ -102,5 +120,21 @@ func TestCatchUpRefusedWhenTheReplicaEndIsNotTheEnginesR(t *testing.T) {
 	}
 	if end != 2 {
 		t.Fatalf("refused catch-up moved the replica's durable end to %d, want 2", end)
+	}
+}
+
+// TestCatchUpWithoutTheSendersRowsIsNotAcked: a sender without an epoch
+// table sends a final barrier without rows. The replica's table stays
+// invalid from the lane start, so the replica must not acknowledge the
+// catch-up: an ack would count toward quorum while the replica refuses
+// live entries until a rebuild.
+func TestCatchUpWithoutTheSendersRowsIsNotAcked(t *testing.T) {
+	primary, _, listener, table := catchUpStores(t, 3)
+	exec := NewBlockExecutor(primary, listener.Addr()) // no epoch table
+	if r := runCatchUpFrom(t, exec, 4, 5); r.Success {
+		t.Fatalf("a catch-up whose barrier carried no epoch rows was acknowledged: %+v", r)
+	}
+	if !table.Invalid() {
+		t.Fatal("the replica's epoch table is valid after a catch-up without the primary's rows")
 	}
 }
