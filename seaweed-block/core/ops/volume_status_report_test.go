@@ -266,6 +266,7 @@ func TestBuildVolumeStatusReport_JSONSchemaShapeIsStable(t *testing.T) {
 		"probe_in_flight",
 		"closed",
 		"last_error",
+		"rebuild_refused",
 	})
 	assertJSONKeys(t, "durable", firstMapFromSlice(t, doc["durable"]), []string{
 		"volume_id",
@@ -353,7 +354,7 @@ func TestBuildVolumeStatusReport_CopiesInputSlices(t *testing.T) {
 	}
 	report := BuildVolumeStatusReport(VolumeStatusReportInput{
 		Residue: residue,
-		Peers:   []replication.ReplicaPeerStatus{{ReplicaID: "r2", State: "degraded"}},
+		Peers:   []replication.ReplicaPeerStatus{{ReplicaID: "r2", State: "degraded", RebuildRefused: "legacy_rebuild_refused"}},
 		Durable: []durable.VolumeStatus{{VolumeID: "v1", ReplicaID: "r1"}},
 	})
 
@@ -368,7 +369,7 @@ func TestBuildVolumeStatusReport_CopiesInputSlices(t *testing.T) {
 		report.Residue.StoragePaths[0] != "/data/v1.bin" {
 		t.Fatalf("status report kept aliases to residue input: %+v", report.Residue)
 	}
-	if report.Replication.Peers[0].ReplicaID != "r2" || report.Durable[0].VolumeID != "v1" {
+	if report.Replication.Peers[0].ReplicaID != "r2" || report.Replication.Peers[0].RebuildRefused != "legacy_rebuild_refused" || report.Durable[0].VolumeID != "v1" {
 		t.Fatalf("peer/durable copy mismatch: peers=%+v durable=%+v", report.Replication.Peers, report.Durable)
 	}
 }

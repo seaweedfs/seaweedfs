@@ -133,6 +133,18 @@ func (i *FileHandleToInode) isAppendHandle(openFh FileHandleId) bool {
 	return false
 }
 
+// hasAppendOpen reports whether one of fh's opens is O_APPEND.
+func (i *FileHandleToInode) hasAppendOpen(fh *FileHandle) bool {
+	i.RLock()
+	defer i.RUnlock()
+	for _, appendMode := range fh.fhs {
+		if appendMode {
+			return true
+		}
+	}
+	return false
+}
+
 func (i *FileHandleToInode) ReleaseByHandle(fh FileHandleId) *FileHandle {
 	i.Lock()
 	defer i.Unlock()

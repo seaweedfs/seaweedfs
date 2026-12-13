@@ -235,7 +235,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	if err := retryMetadataFlushIf(ctx, func() error {
 		return wfs.flushMetadataToFiler(ctx, fh, dir, name, uid, gid, commit, publication)
 	}, func(err error) bool {
-		return !commit.spent() && !isPageUploadError(err) && isRetryableFilerError(err)
+		return !commit.spent() && !isPageUploadError(err) && !isAppendOutcomeError(err) && !isAppendRefusedError(err) && isRetryableFilerError(err)
 	}, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
 		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d/%d) after %v: %v",
 			fileFullPath, fh.fh, nextAttempt, totalAttempts, backoff, err)
@@ -272,6 +272,9 @@ func flushErrorToFuseStatus(err error) fuse.Status {
 	var upload *pageUploadError
 	if errors.As(err, &upload) {
 		return writeErrorToFuseStatus(upload.err)
+	}
+	if isAppendOutcomeError(err) || isAppendRefusedError(err) {
+		return fuse.EIO
 	}
 	return grpcErrorToFuseStatus(err)
 }
@@ -325,6 +328,9 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 		if err != nil {
 			return err
 		}
+	}
+	if handled, err := wfs.flushAppendToFiler(ctx, fh, dir, name, commit, publication); handled {
+		return err
 	}
 
 	entry := fh.GetEntry()
@@ -467,6 +473,7 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 
 	if err == nil && fh.pageWrites.Load() == publication.writes {
 		fh.pendingAppend = false
+		fh.pendingAttrs = 0
 		fh.dirtyMetadata = false
 		fh.dirtyContent = false
 	}
@@ -591,7 +598,7 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 			guard = &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: stored}
 			continue
 		}
-		stored := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
+		stored, _ := wfs.lookupRefusedEntry(ctx, request.Directory, request.Entry.Name)
 		if stored == nil {
 			return resp, nil, err
 		}
@@ -615,19 +622,20 @@ func (wfs *WFS) createContentEntry(ctx context.Context, fh *FileHandle, request 
 	}
 }
 
-// lookupRefusedEntry reads the entry a refused create ran into, within one
-// filer call: a read that stalls must not hold or replay the refusal.
-func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (stored *filer_pb.Entry) {
+// lookupRefusedEntry reads the entry a refused create ran into, with its log
+// position, within one filer call: a read that stalls must not hold or replay
+// the refusal.
+func (wfs *WFS) lookupRefusedEntry(ctx context.Context, dir, name string) (stored *filer_pb.Entry, tsNs int64) {
 	ctx, cancel := context.WithTimeout(ctx, wfs.filerRPCWait())
 	defer cancel()
 	_ = wfs.withFilerClient(ctx, false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		found, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 		if err == nil {
-			stored = found.Entry
+			stored, tsNs = found.Entry, found.LogTsNs
 		}
 		return err
 	})
-	return stored
+	return stored, tsNs
 }
 
 // ownLostCreate returns the entry that refused an unpublished create when a
@@ -697,20 +705,22 @@ func (wfs *WFS) ownLostCreate(ctx context.Context, fh *FileHandle, request *file
 }
 
 // storedBySend reports whether stored is what a create that sent leaves on
-// the filer, and nothing since: the same file, a regular one with the inode
-// and creation time the create stamped; the mode, owner, modification time,
-// size, mime, extended attributes and inline content it sent; and the chunks
-// it sent, less only those later chunks hide (the filer drops them). A change
-// by anyone since, a chmod, a truncate, a write, an xattr or an S3 tag, makes
-// it another entry, which the create must not be published over. unfolded is
-// sent with the handle's own manifests expanded, as stored comes.
+// the filer, and nothing since: the same file or directory, of the type sent,
+// with the inode and creation time the create stamped; the mode, owner,
+// modification time, size, mime, extended attributes and inline content it
+// sent; and the chunks it sent, less only those later chunks hide (the filer
+// drops them). A change by anyone since, a chmod, a truncate, a write, an xattr
+// or an S3 tag, makes it another entry, which the create must not be published
+// over. unfolded is sent with the handle's own manifests expanded, as stored
+// comes.
 //
 // Another file has the same inode and creation time only if it was created at
-// the same path in the same second (see AllocateInode), and then holds the
-// same attributes and content only if it is empty and made by the same user:
-// the state a create without O_EXCL leaves anyway. An O_EXCL create goes to
-// the filer at open, never through here, but in writeback mode, which assumes
-// one writer.
+// the same path in the same second (see AllocateInode). A create stamps its
+// modification time to the nanosecond (createStampNs), so another create's
+// entry differs from it there; one made without the stamp holds the same
+// attributes and content only if it is empty and made by the same user: the
+// state a create without O_EXCL leaves anyway. An exclusive create takes
+// only an entry with its stamp for its own (ownExclusiveCreate).
 func storedBySend(stored, sent, unfolded *filer_pb.Entry) bool {
 	if !storedAttributesBySend(stored, sent, unfolded) {
 		return false
@@ -762,7 +772,7 @@ func visibleChunks(chunks []*filer_pb.FileChunk) [sha256.Size]byte {
 // storedAttributesBySend reports whether stored holds what storedBySend
 // compares besides the chunks, none of which a manifest changes.
 func storedAttributesBySend(stored, sent, unfolded *filer_pb.Entry) bool {
-	if stored == nil || sent == nil || unfolded == nil || stored.IsDirectory || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil {
+	if stored == nil || sent == nil || unfolded == nil || stored.IsDirectory != sent.IsDirectory || len(stored.HardLinkId) > 0 || stored.RemoteEntry != nil {
 		return false
 	}
 	a, b := sent.GetAttributes(), stored.GetAttributes()

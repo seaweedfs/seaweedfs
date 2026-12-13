@@ -211,8 +211,13 @@ const healReconcileTimeout = 5 * time.Second
 
 // PublishDegraded translates the engine's degraded-publication
 // verdict into peer.Invalidate(reason). Same rationale as
-// PublishHealthy: the transport executor logs only.
+// PublishHealthy: the transport executor logs only. A refused rebuild
+// also records its reason on the peer, which /status/peers serves.
 func (p *PeerCommandExecutor) PublishDegraded(replicaID string, reason string) {
-	p.peer.Invalidate(reason)
+	if reason == transport.LegacyRebuildRefusedReason {
+		p.peer.InvalidateRebuildRefused(reason)
+	} else {
+		p.peer.Invalidate(reason)
+	}
 	p.inner.PublishDegraded(replicaID, reason)
 }

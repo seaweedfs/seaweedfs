@@ -1,9 +1,14 @@
 package s3api
 
 import (
+	"bytes"
+	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
@@ -148,6 +153,58 @@ func TestResolve_SizeFilter(t *testing.T) {
 	if got := r.Resolve("logs/foo", -1); got != 0 {
 		t.Fatalf("unknown size with filter must skip, got %d", got)
 	}
+}
+
+func TestPutObjectLifecycleTTLUsesDecodedSize(t *testing.T) {
+	rule := enabledRule("", 7)
+	rule.FilterSizeGreaterThan = 1024
+	for _, tc := range dirKeyBodyRequests {
+		for _, size := range []int{1024, 1025} {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, size), func(t *testing.T) {
+				s3a, store, _ := newHeaderTestServer(t, "")
+				s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", LifecycleTTL: mustResolver(t, rule)})
+				req := tc.new(bytes.Repeat([]byte("x"), size))
+				req.URL.Path = "/b/o"
+				req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "o"})
+				w := httptest.NewRecorder()
+				s3a.PutObjectHandler(w, req)
+				if w.Code != http.StatusOK {
+					t.Fatalf("PUT: %d %s", w.Code, w.Body.String())
+				}
+				store.mu.Lock()
+				defer store.mu.Unlock()
+				entry := store.entries["/buckets/b/o"]
+				if entry == nil || entry.GetAttributes().GetFileSize() != uint64(size) {
+					t.Fatalf("expected a %d-byte object, got %v", size, entry)
+				}
+				var want int32
+				if tc.declared && size > 1024 {
+					want = 7 * 86400
+				}
+				if got := entry.Attributes.TtlSec; got != want {
+					t.Fatalf("TtlSec = %d, want %d", got, want)
+				}
+			})
+		}
+	}
+
+	t.Run("aws-chunked shorter than declared", func(t *testing.T) {
+		s3a, store, _ := newHeaderTestServer(t, "")
+		s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b", LifecycleTTL: mustResolver(t, rule)})
+		req := unsignedChunkedRequest(string(bytes.Repeat([]byte("x"), 1024)), "1025")
+		req.URL.Path = "/b/o"
+		req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "o"})
+		w := httptest.NewRecorder()
+		s3a.PutObjectHandler(w, req)
+		if w.Code != http.StatusBadRequest || !bytes.Contains(w.Body.Bytes(), []byte("IncompleteBody")) {
+			t.Fatalf("PUT: %d %s, want 400 IncompleteBody", w.Code, w.Body.String())
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		if entry := store.entries["/buckets/b/o"]; entry != nil {
+			t.Fatalf("a short body was stored: %v", entry)
+		}
+	})
 }
 
 func TestResolve_NilReceiverReturnsZero(t *testing.T) {

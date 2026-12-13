@@ -571,3 +571,40 @@ func testServiceAccountScopedUploadListing(t *testing.T, parentAction string) {
 	assert.Equal(t, s3err.ErrAccessDenied, s3a.iam.VerifyActionPermission(get, resolved, s3_constants.ACTION_READ, "demo", "key"))
 	assert.Equal(t, s3err.ErrAccessDenied, s3a.iam.authorizeRequest(get, resolved, s3_constants.ACTION_READ))
 }
+
+// A service account stored without a key, such as an import of credential:{},
+// stays in the configuration but must not authenticate under the empty key.
+func TestServiceAccountWithoutKeyDoesNotAuthenticate(t *testing.T) {
+	s3a := newTestS3ApiServerWithMemoryIAM(t, nil)
+	config := func() *iam_pb.S3ApiConfiguration {
+		return &iam_pb.S3ApiConfiguration{
+			Identities: []*iam_pb.Identity{{
+				Name:        "pacs",
+				Credentials: []*iam_pb.Credential{{AccessKey: "AKPACS", SecretKey: "secret"}},
+				Actions:     []string{"Admin"},
+			}},
+			ServiceAccounts: []*iam_pb.ServiceAccount{
+				{Id: "sa:pacs:keyless", ParentUser: "pacs", Credential: &iam_pb.Credential{}},
+				{Id: "sa:pacs:1", ParentUser: "pacs", Credential: &iam_pb.Credential{AccessKey: "AKSA1", SecretKey: "sa-secret"}},
+			},
+		}
+	}
+
+	check := func(t *testing.T) {
+		_, _, found := s3a.iam.LookupByAccessKey("")
+		assert.False(t, found, "a keyless service account must not register the empty access key")
+		_, _, found = s3a.iam.LookupByAccessKey("AKSA1")
+		assert.True(t, found)
+		_, _, found = s3a.iam.LookupByAccessKey("AKPACS")
+		assert.True(t, found)
+	}
+
+	t.Run("replace", func(t *testing.T) {
+		require.NoError(t, s3a.iam.ReplaceS3ApiConfiguration(config()))
+		check(t)
+	})
+	t.Run("merge", func(t *testing.T) {
+		require.NoError(t, s3a.iam.MergeS3ApiConfiguration(config(), false, true))
+		check(t)
+	})
+}

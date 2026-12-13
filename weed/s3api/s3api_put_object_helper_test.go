@@ -367,4 +367,18 @@ func TestGetRequestDataReaderHoldsAwsChunkedBodyToDecodedLength(t *testing.T) {
 			t.Fatalf("mapped to %v, want ErrInvalidRequest", code)
 		}
 	})
+
+	t.Run("shorter than declared", func(t *testing.T) {
+		reader, code := getRequestDataReader(s3a, unsignedChunkedRequest("hello", "11"))
+		if code != s3err.ErrNone {
+			t.Fatalf("getRequestDataReader: %v", code)
+		}
+		got, err := io.ReadAll(reader)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("want io.ErrUnexpectedEOF, got %q, %v", got, err)
+		}
+		if code := mapChunkedUploadErrorToS3Error(context.Background(), err); code != s3err.ErrIncompleteBody {
+			t.Fatalf("mapped to %v, want ErrIncompleteBody", code)
+		}
+	})
 }

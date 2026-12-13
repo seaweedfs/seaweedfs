@@ -10,6 +10,15 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 )
 
+// serviceAccountAccessKey stores an absent key as NULL, so accounts without
+// credentials do not collide on the unique access_key index.
+func serviceAccountAccessKey(sa *iam_pb.ServiceAccount) sql.NullString {
+	if sa.Credential == nil || sa.Credential.AccessKey == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: sa.Credential.AccessKey, Valid: true}
+}
+
 func (store *PostgresStore) CreateServiceAccount(ctx context.Context, sa *iam_pb.ServiceAccount) error {
 	if sa == nil {
 		return fmt.Errorf("service account is nil")
@@ -26,14 +35,9 @@ func (store *PostgresStore) CreateServiceAccount(ctx context.Context, sa *iam_pb
 		return fmt.Errorf("failed to marshal service account: %w", err)
 	}
 
-	accessKey := ""
-	if sa.Credential != nil {
-		accessKey = sa.Credential.AccessKey
-	}
-
 	_, err = store.db.ExecContext(ctx,
 		"INSERT INTO service_accounts (id, access_key, content) VALUES ($1, $2, $3)",
-		sa.Id, accessKey, jsonbParam(data))
+		sa.Id, serviceAccountAccessKey(sa), jsonbParam(data))
 	if err != nil {
 		return fmt.Errorf("failed to insert service account: %w", err)
 	}
@@ -56,14 +60,9 @@ func (store *PostgresStore) UpdateServiceAccount(ctx context.Context, id string,
 		return fmt.Errorf("failed to marshal service account: %w", err)
 	}
 
-	accessKey := ""
-	if sa.Credential != nil {
-		accessKey = sa.Credential.AccessKey
-	}
-
 	result, err := store.db.ExecContext(ctx,
 		"UPDATE service_accounts SET access_key = $2, content = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1",
-		id, accessKey, jsonbParam(data))
+		id, serviceAccountAccessKey(sa), jsonbParam(data))
 	if err != nil {
 		return fmt.Errorf("failed to update service account: %w", err)
 	}

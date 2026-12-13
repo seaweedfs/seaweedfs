@@ -154,14 +154,18 @@ func removeChildren(ctx context.Context, redisStore *UniversalRedis3Store, key s
 	store := newSkipListElementStore(key, client)
 	nameList := LoadItemList([]byte(data), key, client, store, maxNameBatchSizeLimit)
 
+	var deleteErr error
 	if err = nameList.ListNames("", func(name string) bool {
-		if err := onDeleteFn(name); err != nil {
-			glog.ErrorfCtx(ctx, "delete %s child %s: %v", key, name, err)
+		if deleteErr = onDeleteFn(name); deleteErr != nil {
+			glog.ErrorfCtx(ctx, "delete %s child %s: %v", key, name, deleteErr)
 			return false
 		}
 		return true
 	}); err != nil {
 		return err
+	}
+	if deleteErr != nil {
+		return deleteErr
 	}
 
 	if err = nameList.RemoteAllListElement(); err != nil {

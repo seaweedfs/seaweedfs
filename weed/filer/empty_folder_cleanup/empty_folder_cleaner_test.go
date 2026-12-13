@@ -1074,6 +1074,106 @@ func TestEmptyFolderCleaner_executeCleanup_bucketPolicyDisabledSkips(t *testing.
 	}
 }
 
+func TestEmptyFolderCleaner_OnDeleteEvent_skipsBucketKeepingEmptyFolders(t *testing.T) {
+	lockRing := lock_manager.NewLockRing(5 * time.Second)
+	lockRing.SetSnapshot([]pb.ServerAddress{"filer1:8888"}, 0)
+
+	allowEmptyFolders := "true"
+	policyLoads := 0
+	var deleted []string
+	mock := &mockFilerOps{
+		deleteFn: func(path util.FullPath) error {
+			deleted = append(deleted, string(path))
+			return nil
+		},
+		attrsFn: func(path util.FullPath) (map[string][]byte, error) {
+			if string(path) == "/buckets/kept" {
+				policyLoads++
+				return map[string][]byte{s3_constants.ExtAllowEmptyFolders: []byte(allowEmptyFolders)}, nil
+			}
+			return nil, nil
+		},
+	}
+
+	cleaner := &EmptyFolderCleaner{
+		filer:                 mock,
+		lockRing:              lockRing,
+		host:                  "filer1:8888",
+		bucketPath:            "/buckets",
+		enabled:               true,
+		folderCounts:          make(map[string]*folderState),
+		bucketCleanupPolicies: make(map[string]*bucketCleanupPolicyState),
+		cleanupQueue:          NewCleanupQueue(1000, 100*time.Millisecond),
+		maxCountCheck:         1000,
+		cacheExpiry:           time.Minute,
+		processorSleep:        time.Second,
+		stopCh:                make(chan struct{}),
+	}
+	defer cleaner.Stop()
+
+	// Old enough for the processor to pop on its next pass
+	aged := func() time.Time { return time.Now().Add(-time.Second) }
+
+	// The policy is not known yet, so the folder is queued and the processor loads it
+	cleaner.OnDeleteEvent("/buckets/kept/a", "file", false, aged())
+	if got := cleaner.GetPendingCleanupCount(); got != 1 {
+		t.Fatalf("expected the folder to be queued while the policy is unknown, got %d pending", got)
+	}
+	cleaner.processCleanupQueue()
+	if policyLoads != 1 || len(deleted) != 0 {
+		t.Fatalf("expected one policy load and no deletion, got %d loads, deleted %v", policyLoads, deleted)
+	}
+
+	// Known to keep empty folders: neither queued nor tracked, and no lookup
+	cleaner.OnDeleteEvent("/buckets/kept/b", "file", false, aged())
+	if got := cleaner.GetPendingCleanupCount(); got != 0 {
+		t.Fatalf("expected a folder of a bucket keeping empty folders not to be queued, got %d pending", got)
+	}
+	if _, tracked := cleaner.GetCachedFolderCount("/buckets/kept/b"); tracked {
+		t.Fatal("expected the skipped folder not to be tracked")
+	}
+	if policyLoads != 1 {
+		t.Fatalf("expected no policy load on the event path, got %d loads", policyLoads)
+	}
+
+	// A folder tracked from before must not keep a count that only creates update
+	cleaner.OnCreateEvent("/buckets/kept/a", "file", false)
+	cleaner.OnDeleteEvent("/buckets/kept/a", "file", false, aged())
+	if count, tracked := cleaner.GetCachedFolderCount("/buckets/kept/a"); tracked {
+		t.Fatalf("expected the skipped folder to be untracked, got count %d", count)
+	}
+
+	// Another bucket is unaffected
+	cleaner.OnDeleteEvent("/buckets/other/c", "file", false, time.Now())
+	if got := cleaner.GetPendingCleanupCount(); got != 1 {
+		t.Fatalf("expected the folder of another bucket to be queued, got %d pending", got)
+	}
+	cleaner.cleanupQueue.Clear()
+
+	// An expired policy queues again, so that the processor reloads it
+	cleaner.bucketCleanupPolicies["/buckets/kept"].lastCheck = time.Now().Add(-2 * cleaner.cacheExpiry)
+	cleaner.OnDeleteEvent("/buckets/kept/b", "file", false, aged())
+	if got := cleaner.GetPendingCleanupCount(); got != 1 {
+		t.Fatalf("expected the folder to be queued once the policy expired, got %d pending", got)
+	}
+	cleaner.processCleanupQueue()
+	if policyLoads != 2 || len(deleted) != 0 {
+		t.Fatalf("expected the expired policy to be reloaded, got %d loads, deleted %v", policyLoads, deleted)
+	}
+
+	// Removal turned on: the bucket update drops the cached policy and deletes queue again
+	allowEmptyFolders = "false"
+	cleaner.InvalidateBucketPolicy("/buckets", "kept", true)
+	cleaner.OnDeleteEvent("/buckets/kept/a", "file", false, aged())
+	if got := cleaner.GetPendingCleanupCount(); got != 1 {
+		t.Fatalf("expected the folder to be queued after the policy change, got %d pending", got)
+	}
+	cleaner.processCleanupQueue()
+	if len(deleted) != 1 || deleted[0] != "/buckets/kept/a" {
+		t.Fatalf("expected /buckets/kept/a to be deleted after the policy change, got %v", deleted)
+	}
+}
+
 func TestEmptyFolderCleaner_InvalidateBucketPolicy(t *testing.T) {
 	cleaner := &EmptyFolderCleaner{
 		bucketPath: "/buckets",
