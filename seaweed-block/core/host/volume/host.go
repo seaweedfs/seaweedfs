@@ -265,6 +265,16 @@ type Host struct {
 	epochStartRetryFact *control.AssignmentFact
 	epochStartRetrySeq  uint64
 
+	// applyMu applies one fact at a time (applyFactAt), so the
+	// apply-sequence check and every install it guards are one section.
+	applyMu sync.Mutex
+
+	// testBeforeEpochStartRetain and testAfterApplySeqCheck, when set
+	// (tests), run after a refused epoch start before its fact is kept, and
+	// after the apply-sequence check before the replica-set install.
+	testBeforeEpochStartRetain func()
+	testAfterApplySeqCheck     func()
+
 	// lastOtherLine captures the most recent AssignmentFact that
 	// named a REPLICA OTHER than self for this host's VolumeID.
 	// Populated when the master's volume-scoped subscription
@@ -508,6 +518,9 @@ func (h *Host) replayLocalReadinessFactIfReady() {
 	if blocked, _ := h.localReadinessBlock(); blocked {
 		return
 	}
+	// A kept epoch-start fact deferred by readiness runs after the stored
+	// fact (its apply sequence decides whether it still applies).
+	defer h.retryEpochStart()
 	h.readinessReplayMu.Lock()
 	fact := h.readinessReplayFact
 	h.readinessReplayFact = nil
@@ -1120,6 +1133,12 @@ func (h *Host) applyFact(fact *control.AssignmentFact) { h.applyFactAt(fact, 0) 
 // applyFactAt is applyFact; a non-zero expect is the apply sequence a kept
 // fact was taken at, and the fact is not applied if another was since.
 func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
+	// One fact at a time (applyMu): the stream, a kept fact's retry timer, the
+	// fence install and the readiness replay all apply through here, so a
+	// replay that passes its apply-sequence check runs to the end before a
+	// newer fact starts. No caller holds a host lock while calling.
+	h.applyMu.Lock()
+	defer h.applyMu.Unlock()
 	// Record the fact's epoch before it acts (see factEpochSeen).
 	h.selfFenceMu.Lock()
 	if fact.GetEpoch() > h.factEpochSeen {
@@ -1219,7 +1238,13 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	// admission step can fail (#128 rule 6).
 	h.wd.primaryAssigned(fact.Epoch)
 	if blocked, reason := h.localReadinessBlock(); blocked {
-		h.storeLocalReadinessReplayFact(fact)
+		if expect != 0 {
+			// A kept epoch-start fact keeps its apply sequence: it stays in
+			// its own slot, replayed when readiness clears.
+			h.retainEpochStartRetry(fact, expect)
+		} else {
+			h.storeLocalReadinessReplayFact(fact)
+		}
 		h.log.Printf("blockvolume: volume %s local readiness blocked (%s); NOT applying primary assignment %s@%d to adapter",
 			h.cfg.VolumeID, reason, fact.ReplicaId, fact.Epoch)
 		return
@@ -1274,6 +1299,9 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	if !current {
 		h.log.Printf("blockvolume: volume %s kept epoch %d fact superseded by a newer apply — not replayed", h.cfg.VolumeID, fact.Epoch)
 		return
+	}
+	if hook := h.testAfterApplySeqCheck; hook != nil {
+		hook()
 	}
 	if rv != nil {
 		targets, gen := decodeReplicaTargets(fact)
@@ -1343,6 +1371,9 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 			// The master does not resend an unchanged fact on a stable
 			// stream: keep it and retry (also once the listener fence and
 			// the epoch table are installed, SetSelfFence).
+			if hook := h.testBeforeEpochStartRetain; hook != nil {
+				hook()
+			}
 			h.retainEpochStartRetry(fact, applySeq)
 			time.AfterFunc(epochStartRetry, h.retryEpochStart)
 			h.log.Printf("blockvolume: volume %s could not write its epoch %d start entry: %v — NOT applying to adapter (fail-closed; retrying)",

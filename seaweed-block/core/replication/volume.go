@@ -1585,6 +1585,19 @@ func (v *ReplicationVolume) AttestedStores() map[string]storage.StoreID {
 // PeerStatuses returns a stable, sorted diagnostic snapshot of all
 // currently tracked peers. This is intentionally a status surface, not
 // a control surface: callers cannot mutate the returned peer state.
+// PeerExpectedStore reports the store the master recorded for a peer (the
+// one its barrier must report for the peer to count), and whether the peer
+// is in the set. A read: it changes nothing.
+func (v *ReplicationVolume) PeerExpectedStore(replicaID string) (storage.StoreID, bool) {
+	v.mu.Lock()
+	p := v.peers[replicaID]
+	v.mu.Unlock()
+	if p == nil {
+		return storage.StoreID{}, false
+	}
+	return p.expectedStore(), true
+}
+
 func (v *ReplicationVolume) PeerStatuses() []ReplicaPeerStatus {
 	v.mu.Lock()
 	defer v.mu.Unlock()

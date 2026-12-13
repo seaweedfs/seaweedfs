@@ -918,6 +918,12 @@ func (p *ReplicaPeer) setExpectedStore(id storage.StoreID) bool {
 	return changed
 }
 
+func (p *ReplicaPeer) expectedStore() storage.StoreID {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.expected
+}
+
 func (p *ReplicaPeer) setOnHealthy(fn func()) {
 	p.mu.Lock()
 	p.onHealthy = fn
