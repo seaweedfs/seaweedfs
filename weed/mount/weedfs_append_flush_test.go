@@ -570,8 +570,10 @@ func TestAppendFlushDropsKernelPages(t *testing.T) {
 	wfs, fh, _ := newAppendFlush(t, true)
 	dropped := make(chan uint64, 4)
 	old := kernelInodeNotify
-	kernelInodeNotify = func(_ *fuse.Server, inode uint64) fuse.Status {
-		dropped <- inode
+	kernelInodeNotify = func(_ *fuse.Server, inode uint64, off, _ int64) fuse.Status {
+		if off >= 0 {
+			dropped <- inode
+		}
 		return fuse.OK
 	}
 	t.Cleanup(func() { kernelInodeNotify = old })
