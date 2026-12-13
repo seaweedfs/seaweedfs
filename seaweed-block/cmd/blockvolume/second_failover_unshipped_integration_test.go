@@ -36,15 +36,22 @@ type rf3Cluster struct {
 	hosts  []*rf3Host
 }
 
-// startRF3SyncQuorum starts the cluster. Ports are random loopback ones, or
-// 16 consecutive ones from SWB_SF_PORT_BASE + offset when the host reserves
-// a range for these tests.
-func startRF3SyncQuorum(t *testing.T, offset int) *rf3Cluster {
+// startRF3SyncQuorum starts the cluster in recoveryMode ("legacy", the
+// default, refuses a rebuild; "dual-lane" rebuilds, on the data port + 1).
+// Ports are random loopback ones, or consecutive ones from
+// SWB_SF_PORT_BASE + offset (at most 20) when the host reserves a range for
+// these tests.
+func startRF3SyncQuorum(t *testing.T, offset int, recoveryMode string) *rf3Cluster {
 	t.Helper()
 	nextPort := handoffAddress
+	dataPort := handoffAddress
+	if recoveryMode == "dual-lane" {
+		dataPort = handoffDualLaneAddress
+	}
 	if base, err := strconv.Atoi(os.Getenv("SWB_SF_PORT_BASE")); err == nil && base > 0 {
 		n := base + offset
 		nextPort = func(*testing.T) string { n++; return fmt.Sprintf("127.0.0.1:%d", n-1) }
+		dataPort = func(*testing.T) string { n += 2; return fmt.Sprintf("127.0.0.1:%d", n-2) } // n-1 for the dual-lane listener
 	}
 	c := &rf3Cluster{t: t, bins: buildG54Binaries(t), h: &plannedHandoffHarness{dir: t.TempDir(), t: t}}
 	c.h.masterAddr = nextPort(t)
@@ -52,7 +59,7 @@ func startRF3SyncQuorum(t *testing.T, offset int) *rf3Cluster {
 	var nodes, placements strings.Builder
 	for i := range c.hosts {
 		id := fmt.Sprintf("s%d", i+1)
-		c.hosts[i] = &rf3Host{id: id, rid: fmt.Sprintf("r%d", i+1), data: nextPort(t), ctrl: nextPort(t), status: nextPort(t), nvme: nextPort(t), root: filepath.Join(c.h.dir, "vol-"+id)}
+		c.hosts[i] = &rf3Host{id: id, rid: fmt.Sprintf("r%d", i+1), data: dataPort(t), ctrl: nextPort(t), status: nextPort(t), nvme: nextPort(t), root: filepath.Join(c.h.dir, "vol-"+id)}
 		fmt.Fprintf(&nodes, "  - server_id: %s\n    data_addr: %s\n    ctrl_addr: %s\n", id, c.hosts[i].data, c.hosts[i].ctrl)
 		fmt.Fprintf(&placements, "      - server_id: %s\n        replica_id: %s\n", id, c.hosts[i].rid)
 	}
@@ -74,7 +81,7 @@ func startRF3SyncQuorum(t *testing.T, offset int) *rf3Cluster {
 			"--replica-id", b.rid, "--data-addr", b.data, "--ctrl-addr", b.ctrl, "--status-addr", b.status,
 			"--durable-root", b.root, "--durable-impl", "walstore", "--durable-blocks", "65536", "--durable-blocksize", "4096",
 			"--heartbeat-interval", "200ms", "--t1-readiness", "--replication-ack", "sync-quorum",
-			"--nvme-listen", b.nvme, "--nvme-subsysnqn", plannedHandoffNQN}
+			"--nvme-listen", b.nvme, "--nvme-subsysnqn", plannedHandoffNQN, "--recovery-mode", recoveryMode}
 		b.d = c.h.start(t, "blockvolume-"+b.id, c.bins.volume, b.args...)
 	}
 	// A failed run says why: the tails of every process's log (the logs
@@ -312,16 +319,24 @@ func (c *rf3Cluster) logDecision(primary *rf3Host, epoch uint64) {
 //     entries.
 //  5. A is killed. The epoch-3 fenced round needs both other replicas.
 //     Whoever is promoted must read back B at LBA 0.
+//
+// In the default recovery mode (legacy) A refuses to rebuild r1, so r1
+// keeps its epoch-1 entries until the gate reads them, and a run that does
+// not see them fails as not reached. In dual-lane mode A may rebuild r1 to
+// its own log first; such a run is skipped, never passed.
 func TestSecondFailoverKeepsTheWriteAcknowledgedAtTheSameLSN(t *testing.T) {
-	for _, unshipped := range []int{1, 2} {
-		t.Run(fmt.Sprintf("%d unshipped", unshipped), func(t *testing.T) {
-			secondFailoverUnshipped(t, unshipped)
+	for i, row := range []struct {
+		mode      string
+		unshipped int
+	}{{"legacy", 1}, {"legacy", 2}, {"dual-lane", 1}, {"dual-lane", 2}} {
+		t.Run(fmt.Sprintf("%s %d unshipped", row.mode, row.unshipped), func(t *testing.T) {
+			secondFailoverUnshipped(t, 20*i, row.mode, row.unshipped)
 		})
 	}
 }
 
-func secondFailoverUnshipped(t *testing.T, unshipped int) {
-	c := startRF3SyncQuorum(t, 20*(unshipped-1))
+func secondFailoverUnshipped(t *testing.T, offset int, recoveryMode string, unshipped int) {
+	c := startRF3SyncQuorum(t, offset, recoveryMode)
 
 	// 1. r1 serves at epoch 1 with both replicas healthy.
 	p := c.hosts[0]
@@ -355,12 +370,16 @@ func secondFailoverUnshipped(t *testing.T, unshipped int) {
 	t.Logf("r1's store now ends at LSN %d (unshipped epoch-1 entries; %s's durable end %d)", head, b.rid, bEnd)
 
 	// 4. r1 returns as a replica of A. The scenario needs r1 holding an
-	// epoch-1 entry at or above B's end; otherwise this run proves nothing
-	// and fails as not reached.
+	// epoch-1 entry at or above B's end; otherwise this run proves nothing:
+	// it fails as not reached, or is skipped where a rebuild may have
+	// replaced r1's log first (dual-lane).
 	c.restart(p)
 	pe, be := c.evidenceBehind(a, p, b)
 	t.Logf("behind %s, r1 answers %+v; %s answers %+v", a.rid, pe, b.rid, be)
 	if pe.epoch != 1 || pe.lsn == 0 || pe.lsn < be.lsn {
+		if recoveryMode == "dual-lane" {
+			t.Skipf("not reached (%s): r1 holds durable_lsn=%d at data epoch %d, rebuilt before the gate read it", recoveryMode, pe.lsn, pe.epoch)
+		}
 		t.Fatalf("scenario not reached: r1 holds durable_lsn=%d at data epoch %d (want an epoch-1 entry at or above %s's %d)", pe.lsn, pe.epoch, b.rid, be.lsn)
 	}
 
@@ -400,7 +419,9 @@ func secondFailoverUnshipped(t *testing.T, unshipped int) {
 // acknowledged, exercises no acknowledgement and fails as not reached (it
 // would pass the same way with or without the fix).
 func TestFigureEightKeepsAnInheritedEntryAcknowledgedAfterAPromotion(t *testing.T) {
-	c := startRF3SyncQuorum(t, 40)
+	// The other survivor's log may have diverged from the epoch-3 primary's,
+	// so it rejoins by a rebuild: dual-lane.
+	c := startRF3SyncQuorum(t, 80, "dual-lane")
 
 	// 1. r1 at epoch 1, killed, with an unshipped epoch-1 entry.
 	r1 := c.hosts[0]
