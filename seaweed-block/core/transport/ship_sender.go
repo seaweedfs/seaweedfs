@@ -15,6 +15,10 @@ type LiveWriteDisposition int
 const (
 	LiveWriteEmitted LiveWriteDisposition = iota
 	LiveWriteRetained
+	// LiveWriteNotEmitted: the steady shipper took the entry but wrote
+	// nothing (it skipped it at or below its cursor, or had no
+	// connection). The entry stays in the primary's WAL.
+	LiveWriteNotEmitted
 )
 
 // shipWriteDeadline bounds Ship's TCP write so a dead replica can't
@@ -195,7 +199,23 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 		return LiveWriteRetained, fmt.Errorf("transport: ship: write failed replica=%s lsn=%d: %w",
 			replicaID, lsn, err)
 	}
+	if wrote := e.walShipperWroteLSN(replicaID); wrote < lsn {
+		log.Printf("transport: live write not emitted replica=%s lsn=%d shipper=%p mode=%s cursor=%d wrote=%d",
+			replicaID, lsn, s, s.Mode(), s.Cursor(), wrote)
+		return LiveWriteNotEmitted, nil
+	}
 	return LiveWriteEmitted, nil
+}
+
+// walShipperWroteLSN is the highest LSN replicaID's shipper wrote to a
+// connection (0 when it has none).
+func (e *BlockExecutor) walShipperWroteLSN(replicaID string) uint64 {
+	e.walShipperMu.Lock()
+	defer e.walShipperMu.Unlock()
+	if entry := e.walShippers[replicaID]; entry != nil {
+		return entry.wroteLSN.Load()
+	}
+	return 0
 }
 
 // HasSession reports whether a session with the given SessionID is

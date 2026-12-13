@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
@@ -130,6 +131,12 @@ type walShipperEntry struct {
 	// install a callback that calls coord.RecordShipped(replicaID, lsn)
 	// so shipCursor advances atomically with emit. nil = no-op.
 	postEmit func(lsn uint64)
+
+	// wroteLSN is the highest LSN this entry's EmitFunc wrote to a
+	// connection. The shipper also returns nil for an entry it skipped
+	// (at or below its cursor) or dropped (no connection); FeedLiveWrite
+	// reads this to report only a written entry as emitted.
+	wroteLSN atomic.Uint64
 
 	// writeMu serializes conn.Write on the entry's emitConn across
 	// EmitFunc and any external writer that shares this conn (notably
@@ -1000,6 +1007,14 @@ func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 		// so coord.RecordShipped advances the per-replica shipCursor.
 		// Fired OUTSIDE writeMu so the callback doesn't deadlock with
 		// itself or block the next writer.
+		if err == nil {
+			for {
+				old := entry.wroteLSN.Load()
+				if lsn <= old || entry.wroteLSN.CompareAndSwap(old, lsn) {
+					break
+				}
+			}
+		}
 		if err == nil && postEmit != nil {
 			postEmit(lsn)
 		}
