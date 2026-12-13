@@ -23,6 +23,16 @@ func scopeAllowsMethod(ctx context.Context, fullMethod string) bool {
 	return authority == nil || authority.sc == nil || authority.sc.methodAllowed(fullMethod)
 }
 
+// checkScopeAncestors is checkAncestors for a create that makes its parents
+// although the caller asked to skip them, which spared it the check on entry.
+func checkScopeAncestors(ctx context.Context, p string) error {
+	authority, _ := ctx.Value(scopeWriteAuthorityKey{}).(*scopeWriteAuthority)
+	if authority == nil || authority.sc == nil {
+		return nil
+	}
+	return authority.s.checkAncestors(ctx, authority.sc, "CreateEntry", p)
+}
+
 // scopeKeepOnlyContextKey marks a handler call admitted for a scoped token.
 // It is deliberately unexported so callers cannot manufacture the marker
 // through a public context contract; the gRPC scope interceptor is the only

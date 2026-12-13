@@ -298,8 +298,17 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	// read (existence/condition) and the write are atomic. Callers route a
 	// key's writes to this owner filer, making this local lock sufficient.
 	fullpath := newEntry.FullPath
-	pathLock := fs.entryLockTable.AcquireLock("CreateEntry", fullpath, util.ExclusiveLock)
-	defer fs.entryLockTable.ReleaseLock(fullpath, pathLock)
+	unlock, waited := fs.lockEntryCreate("CreateEntry", fullpath)
+	defer unlock()
+	// A create that waited for a write of an ancestor may find its directory
+	// renamed or deleted. It makes its parents although asked to skip them, or
+	// no listing would show the entry; one that did not wait reads nothing more.
+	if waited && req.SkipCheckParentDirectory {
+		if err := checkScopeAncestors(ctx, string(fullpath)); err != nil {
+			return &filer_pb.CreateEntryResponse{}, err
+		}
+		req.SkipCheckParentDirectory = false
+	}
 
 	// Fence stamped under the lock: a no-op create returns no event, but the
 	// acknowledged state still reflects everything at or below this.
