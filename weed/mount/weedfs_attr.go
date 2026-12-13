@@ -115,12 +115,13 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}, func(live, acked *filer_pb.Entry) {
 			retainSetAttr(input, live, acked)
 		})
+		// Charged once, the most any attempt grew, failed or not: a resend
+		// whose first answer was lost replays on the entry it already grew,
+		// and a failure after a lost answer may follow stored growth.
+		wfs.AddUncommittedBytes(int64(grown))
 		if status != fuse.OK {
 			return status
 		}
-		// Charged once, the most any attempt grew: a resend whose first answer
-		// was lost replays on the entry it already grew.
-		wfs.AddUncommittedBytes(int64(grown))
 		if atime, ok := input.GetATime(); ok {
 			wfs.setAtime(input.NodeId, atime)
 		}

@@ -13,6 +13,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -270,5 +272,35 @@ func TestTruncateByPathChargesGrowthWhoseAnswerWasLost(t *testing.T) {
 				t.Fatalf("uncommitted bytes: got %d, want %d", got, 1024-256)
 			}
 		})
+	}
+}
+
+// A truncate up whose stored update lost its answer, and whose reread then
+// failed, still charges the growth the filer may hold.
+func TestTruncateByPathChargesGrowthWhenRecoveryFails(t *testing.T) {
+	atomic.StoreInt64(&uncommittedBytes, 0)
+	t.Cleanup(func() { atomic.StoreInt64(&uncommittedBytes, 0) })
+	remembered := attributeAppendEntry(1) // 256 bytes
+	wfs, fake := staleEntryMount(t, remembered, proto.Clone(remembered).(*filer_pb.Entry))
+	wfs.option.Quota = 100 << 20
+	fake.mu.Lock()
+	fake.lostAnswers = 1
+	fake.afterCommit = func() {
+		fake.mu.Lock()
+		fake.lookupErr = status.Error(codes.Internal, "lookup failed")
+		fake.mu.Unlock()
+	}
+	fake.mu.Unlock()
+	if code := staleTruncate(wfs, 1024); code == fuse.OK {
+		t.Fatal("truncate succeeded without a reread")
+	}
+	fake.mu.Lock()
+	stored := fake.entry.Attributes.FileSize
+	fake.mu.Unlock()
+	if stored != 1024 {
+		t.Fatalf("stored size %d, want 1024", stored)
+	}
+	if got := wfs.GetUncommittedBytes(); got != 1024-256 {
+		t.Fatalf("uncommitted bytes: got %d, want %d", got, 1024-256)
 	}
 }
