@@ -195,7 +195,7 @@ func TestPrimaryBridge_LiveWritesNotAcceptedBeforeSinkStartCompletes(t *testing.
 	if bridge.HasActiveSession("r1") {
 		t.Fatal("bridge reports active session before sink.StartSession completed")
 	}
-	if err := bridge.PushLiveWrite("r1", 1, 1, bytes.Repeat([]byte{0x42}, 4096)); err == nil {
+	if _, err := bridge.PushLiveWrite("r1", 1, 1, bytes.Repeat([]byte{0x42}, 4096)); err == nil {
 		t.Fatal("PushLiveWrite before live-ready succeeded; want retained-by-caller path")
 	}
 
@@ -258,7 +258,7 @@ func TestPrimaryBridge_LiveWriteDuringBaseFeedsCurrentSender(t *testing.T) {
 	waitBridgeLiveReady(t, bridge, "r1")
 
 	liveData := bytes.Repeat([]byte{0x7d}, blockSize)
-	if err := bridge.PushLiveWrite("r1", 2, 1, liveData); err != nil {
+	if _, err := bridge.PushLiveWrite("r1", 2, 1, liveData); err != nil {
 		t.Fatalf("PushLiveWrite while base blocked: %v", err)
 	}
 	got := sink.snapshotNotifyAppend()

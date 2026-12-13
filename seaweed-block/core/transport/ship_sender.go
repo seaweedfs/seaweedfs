@@ -88,7 +88,7 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 	// enter through the active session sink so the one monotonic cursor
 	// speaks through one wire profile.
 	if e.dualLane != nil && e.dualLane.Bridge.HasRegisteredSession(recovery.ReplicaID(replicaID)) {
-		wrote, err := e.dualLane.Bridge.PushLiveWriteWrote(recovery.ReplicaID(replicaID), lba, lsn, data)
+		wrote, err := e.dualLane.Bridge.PushLiveWrite(recovery.ReplicaID(replicaID), lba, lsn, data)
 		if err == nil {
 			// Emitted only if this push wrote it; the answer comes back
 			// from the same call through bridge, sender and sink.
@@ -208,7 +208,7 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 	// The answer is this call's own: the instance that took the write says
 	// whether it wrote it.
 	entry := e.walShipperEntryFor(replicaID)
-	wrote, err := entry.shipper.NotifyAppendWrote(lba, lsn, data)
+	wrote, err := entry.shipper.NotifyAppend(lba, lsn, data)
 	if err != nil {
 		return LiveWriteRetained, fmt.Errorf("transport: ship: write failed replica=%s lsn=%d: %w",
 			replicaID, lsn, err)

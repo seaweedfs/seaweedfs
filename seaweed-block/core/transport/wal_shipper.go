@@ -275,7 +275,7 @@ type WalShipper struct {
 	// read many" semantics.
 	firstLiveEmitted atomic.Bool
 
-	// callLSN / callWrote report, for one NotifyAppendWrote call, whether
+	// callLSN / callWrote report, for one NotifyAppend call, whether
 	// that call wrote its LSN to a connection. Guarded by shipMu; callLSN
 	// is 0 outside such a call.
 	callLSN   uint64
@@ -451,7 +451,7 @@ var errEmitNoContext = errors.New("walshipper: no emit connection")
 // emitTracked runs the EmitFunc. sent is false, with a nil error, when the
 // EmitFunc had no connection: the caller must then stop without moving the
 // cursor (a cursor moves only over an entry written or acknowledged). It
-// notes a write of the current NotifyAppendWrote call's LSN. Caller holds
+// notes a write of the current NotifyAppend call's LSN. Caller holds
 // shipMu.
 func (s *WalShipper) emitTracked(kind EmitKind, lba uint32, lsn uint64, data []byte) (sent bool, err error) {
 	err = s.emit(kind, lba, lsn, data)
@@ -856,19 +856,16 @@ func (s *WalShipper) endSessionWithHandoff(handoff func()) {
 //
 // On emit error, mode stays unchanged; caller / executor decides
 // degraded handling.
-func (s *WalShipper) NotifyAppend(lba uint32, lsn uint64, data []byte) error {
-	return s.drive(driveInput{has: true, lba: lba, lsn: lsn, data: data})
-}
-
-// NotifyAppendWrote is NotifyAppend that also reports whether this call
-// wrote lsn to a connection. It did not when the shipper skipped lsn (at
-// or below its cursor), was idle, or had no connection.
-func (s *WalShipper) NotifyAppendWrote(lba uint32, lsn uint64, data []byte) (bool, error) {
+//
+// wrote reports whether this call wrote lsn to a connection. It did not
+// when the shipper skipped lsn (at or below its cursor), was idle, or had
+// no connection.
+func (s *WalShipper) NotifyAppend(lba uint32, lsn uint64, data []byte) (wrote bool, err error) {
 	s.shipMu.Lock()
 	defer s.shipMu.Unlock()
 	s.callLSN, s.callWrote = lsn, false
 	defer func() { s.callLSN = 0 }()
-	err := s.driveLocked(driveInput{has: true, lba: lba, lsn: lsn, data: data})
+	err = s.driveLocked(driveInput{has: true, lba: lba, lsn: lsn, data: data})
 	return s.callWrote, err
 }
 

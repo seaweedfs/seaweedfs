@@ -59,7 +59,7 @@ func TestWalShipper_EmitOutcomesThatWriteNothingHoldTheCursor(t *testing.T) {
 			if c := s.Cursor(); c != 0 {
 				t.Fatalf("scan: cursor=%d after an emit that wrote nothing, want 0", c)
 			}
-			wrote, err := s.NotifyAppendWrote(1, lsn, data)
+			wrote, err := s.NotifyAppend(1, lsn, data)
 			if wrote || (err != nil) != o.wantErr {
 				t.Fatalf("live: wrote=%v err=%v, want wrote=false and error=%v", wrote, err, o.wantErr)
 			}
@@ -73,7 +73,7 @@ func TestWalShipper_EmitOutcomesThatWriteNothingHoldTheCursor(t *testing.T) {
 			mu.Lock()
 			fail = false
 			mu.Unlock()
-			wrote, err = s.NotifyAppendWrote(1, lsn, data)
+			wrote, err = s.NotifyAppend(1, lsn, data)
 			if err != nil || !wrote || s.Cursor() != lsn {
 				t.Fatalf("after recovery: wrote=%v err=%v cursor=%d, want lsn %d sent", wrote, err, s.Cursor(), lsn)
 			}
@@ -107,7 +107,7 @@ func TestWalShipper_NoConnectionLiveWriteAboveUnsentEntryHolds(t *testing.T) {
 	if err := s.Activate(0); err != nil {
 		t.Fatal(err)
 	}
-	wrote, err := s.NotifyAppendWrote(1, lsn, data)
+	wrote, err := s.NotifyAppend(1, lsn, data)
 	if err != nil || wrote || s.Cursor() != 0 {
 		t.Fatalf("lsn %d above unsent lsn 1, no connection: wrote=%v err=%v cursor=%d, want held (false, nil, 0)", lsn, wrote, err, s.Cursor())
 	}

@@ -83,7 +83,7 @@ func TestProbeBarrierEligibility_LiveEmitFlipsLiveTail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("primary.Write: %v", err)
 	}
-	if err := s.NotifyAppend(0, lsn, data); err != nil {
+	if _, err := s.NotifyAppend(0, lsn, data); err != nil {
 		t.Fatalf("NotifyAppend: %v", err)
 	}
 
@@ -121,7 +121,7 @@ func TestProbeBarrierEligibility_StartSessionResetsLiveTail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("primary.Write: %v", err)
 	}
-	if err := s.NotifyAppend(0, lsn, data); err != nil {
+	if _, err := s.NotifyAppend(0, lsn, data); err != nil {
 		t.Fatalf("NotifyAppend: %v", err)
 	}
 	if _, lt, _, _, _ := s.ProbeBarrierEligibility(); !lt {

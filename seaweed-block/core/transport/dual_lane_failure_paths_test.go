@@ -127,7 +127,7 @@ func TestDualLane_ReplicaListenerStopped_MidSession(t *testing.T) {
 
 	// PrimaryBridge must have torn down the sender entry — no leak.
 	bridge := exec.dualLane.Bridge
-	if pushErr := bridge.PushLiveWrite(recovery.ReplicaID("r1"), 0, 1, []byte("x")); pushErr == nil {
+	if _, pushErr := bridge.PushLiveWrite(recovery.ReplicaID("r1"), 0, 1, []byte("x")); pushErr == nil {
 		t.Errorf("post-failure PushLiveWrite: want error (no active session), got nil")
 	}
 }

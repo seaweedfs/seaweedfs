@@ -170,7 +170,7 @@ func TestRecoverySink_NotifyAppendWroteIsPerCall(t *testing.T) {
 	}
 
 	// LSN 2 went out in the drain; offered again, this call writes nothing.
-	if wrote, err := sink.NotifyAppendWrote(1, 2, data); err != nil || wrote {
+	if wrote, err := sink.NotifyAppend(1, 2, data); err != nil || wrote {
 		t.Fatalf("lsn 2 offered again after the drain sent it: wrote=%v err=%v, want false", wrote, err)
 	}
 
@@ -180,11 +180,11 @@ func TestRecoverySink_NotifyAppendWroteIsPerCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := sink.NotifyAppendWrote(2, lsn, data)
+	first, err := sink.NotifyAppend(2, lsn, data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dup, err := sink.NotifyAppendWrote(2, lsn, data)
+	dup, err := sink.NotifyAppend(2, lsn, data)
 	if err != nil {
 		t.Fatal(err)
 	}

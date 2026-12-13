@@ -175,15 +175,10 @@ type WalShipperSink interface {
 	StartSession(fromLSN uint64) error
 	DrainBacklog(ctx context.Context) error
 	EndSession()
-	NotifyAppend(lba uint32, lsn uint64, data []byte) error
-}
-
-// WalShipperWriteReporter is an optional WalShipperSink extension:
-// NotifyAppendWrote is NotifyAppend that also reports whether this call
-// wrote the entry to a connection. The answer belongs to the call, so a
-// concurrent push of the same LSN cannot change it.
-type WalShipperWriteReporter interface {
-	NotifyAppendWrote(lba uint32, lsn uint64, data []byte) (bool, error)
+	// NotifyAppend reports whether this call wrote the entry to a
+	// connection; a sink that sends at its seal answers true for an
+	// accepted entry.
+	NotifyAppend(lba uint32, lsn uint64, data []byte) (bool, error)
 }
 
 // newSender is the private builder used by both sink-installing
@@ -310,16 +305,16 @@ func (w *senderBacklogSink) EndSession() {
 	w.sinkMu.Unlock()
 }
 
-func (w *senderBacklogSink) NotifyAppend(lba uint32, lsn uint64, data []byte) error {
+func (w *senderBacklogSink) NotifyAppend(lba uint32, lsn uint64, data []byte) (bool, error) {
 	w.sinkMu.Lock()
 	defer w.sinkMu.Unlock()
 	if w.sealed {
-		return errors.New("recovery: NotifyAppend after sink sealed (session is closing)")
+		return false, errors.New("recovery: NotifyAppend after sink sealed (session is closing)")
 	}
 	cp := make([]byte, len(data))
 	copy(cp, data)
 	w.queue = append(w.queue, walItem{lba: lba, lsn: lsn, data: cp})
-	return nil
+	return true, nil
 }
 
 func (w *senderBacklogSink) SealBeforeBarrier() error {
@@ -398,21 +393,10 @@ func NewSenderWithBacklogRelay(primaryStore storage.LogicalStorage, coordinator 
 // After the sink seals (DrainBacklog completes or EndSession defer
 // fires), NotifyAppend returns an explicit error so post-session
 // callers learn the session is closing.
-func (s *Sender) PushLiveWrite(lba uint32, lsn uint64, data []byte) error {
+//
+// wrote is the sink's answer for this call (WalShipperSink.NotifyAppend).
+func (s *Sender) PushLiveWrite(lba uint32, lsn uint64, data []byte) (wrote bool, err error) {
 	return s.sink.NotifyAppend(lba, lsn, data)
-}
-
-// PushLiveWriteWrote is PushLiveWrite that also reports whether this call
-// wrote the entry. A sink without WalShipperWriteReporter (the buffering
-// sink, which sends at its seal) answers true for an accepted entry.
-func (s *Sender) PushLiveWriteWrote(lba uint32, lsn uint64, data []byte) (bool, error) {
-	if r, ok := s.sink.(WalShipperWriteReporter); ok {
-		return r.NotifyAppendWrote(lba, lsn, data)
-	}
-	if err := s.sink.NotifyAppend(lba, lsn, data); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 // LiveReady reports whether this sender can accept live WAL through

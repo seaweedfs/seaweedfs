@@ -115,7 +115,7 @@ func TestC1_WriteMu_FramesWellFormed(t *testing.T) {
 	const N = 20
 	for i := 0; i < N; i++ {
 		data := []byte{byte(i)}
-		if err := shipper.NotifyAppend(uint32(i), uint64(i+1), data); err != nil {
+		if _, err := shipper.NotifyAppend(uint32(i), uint64(i+1), data); err != nil {
 			t.Fatalf("NotifyAppend lsn=%d: %v", i+1, err)
 		}
 	}
@@ -189,22 +189,22 @@ func TestC1_Realtime_OutOfOrder_StrictFailsClosed(t *testing.T) {
 	}
 
 	// Sequential dense LSN — passes the guard.
-	if err := s.NotifyAppend(0, 1, []byte{0x01}); err != nil {
+	if _, err := s.NotifyAppend(0, 1, []byte{0x01}); err != nil {
 		t.Fatalf("first NotifyAppend (lsn=1, cursor=0): %v", err)
 	}
-	if err := s.NotifyAppend(1, 2, []byte{0x02}); err != nil {
+	if _, err := s.NotifyAppend(1, 2, []byte{0x02}); err != nil {
 		t.Fatalf("second NotifyAppend (lsn=2, cursor=1): %v", err)
 	}
 
 	// Out-of-order: cursor=2, lsn=5. Strict mode: fail closed.
-	err := s.NotifyAppend(4, 5, []byte{0x05})
+	_, err := s.NotifyAppend(4, 5, []byte{0x05})
 	if err == nil {
 		t.Fatal("Realtime NotifyAppend with lsn=5 (cursor=2) silently accepted under StrictRealtimeOrdering; T4a sequence invariant violated")
 	}
 	t.Logf("out-of-order correctly rejected (strict): %v", err)
 
 	// Idempotent retry of an already-shipped LSN: still safe (lsn <= cursor).
-	if err := s.NotifyAppend(0, 1, []byte{0x01}); err != nil {
+	if _, err := s.NotifyAppend(0, 1, []byte{0x01}); err != nil {
 		t.Errorf("idempotent retry of lsn=1: should be silent no-op, got %v", err)
 	}
 }
