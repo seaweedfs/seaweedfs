@@ -588,3 +588,25 @@ func publishConfigured(t *testing.T, h *Host, rv *replication.ReplicationVolume)
 		t.Fatal(err)
 	}
 }
+
+// A kept fact whose retry fires after Close writes nothing: the host only
+// borrowed its store, which its owner may hand on once Close returns.
+func TestAKeptFactRetryAfterCloseWritesNothing(t *testing.T) {
+	r := newRetryRig(t)
+	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xaa))) // refused (no epoch table yet), kept
+	if r.h.epochStartRetryFact == nil {
+		t.Fatal("the refused fact was not kept")
+	}
+	r.installTable(t) // a retry would now succeed
+	if err := r.h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before := r.primary.NextLSN()
+	r.h.retryEpochStart() // the retry timer firing after Close
+	if after := r.primary.NextLSN(); after != before {
+		t.Fatalf("next lsn %d -> %d: a retry after Close wrote to the borrowed store", before, after)
+	}
+	if _, ok := r.rv.PeerExpectedStore("r2"); ok {
+		t.Fatal("a retry after Close installed its peer")
+	}
+}
