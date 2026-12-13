@@ -322,6 +322,9 @@ func TestHandoff_OldPrimaryDemoted_NoResurrection(t *testing.T) {
 
 	primaryA := storage.NewBlockStore(64, 4096)
 	writeBlocks(primaryA, []uint32{0, 1, 2, 3}, 0xAA)
+	// Recycle LSN 1: the empty replica's next LSN is no longer in the WAL
+	// (R + 1 < S), so its recovery is a rebuild, not a catch-up.
+	primaryA.AdvanceWALTail(2)
 	held := &heldRead{LogicalStorage: primaryA, at: 2, entered: make(chan struct{}), release: make(chan struct{})}
 
 	execA := &recordingExecutor{BlockExecutor: newExecutor(t, held, ln.Addr(), dlAddr)}

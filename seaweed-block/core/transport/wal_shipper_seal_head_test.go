@@ -139,9 +139,9 @@ func TestWalShipperSealKeepsEligibilityAfterALaterWrite(t *testing.T) {
 	}
 }
 
-// skippingStore refuses a scan that starts at or below cursorAt (as an
-// inclusive store does at an installed BASE) and, above it, skips its lower
-// bound (as an exclusive store does).
+// skippingStore, once on, refuses a scan that starts at or below cursorAt
+// (as an inclusive store does at an installed BASE) and, above it, skips its
+// lower bound (as an exclusive store does). Off, it is the inclusive store.
 type skippingStore struct {
 	*memorywal.Store
 	on       bool
@@ -149,10 +149,13 @@ type skippingStore struct {
 }
 
 func (r *skippingStore) ScanLBAs(fromLSN uint64, fn func(storage.RecoveryEntry) error) error {
-	if r.on && fromLSN <= r.cursorAt {
+	if !r.on {
+		return r.Store.ScanLBAs(fromLSN, fn)
+	}
+	if fromLSN <= r.cursorAt {
 		return storage.ErrWALRecycled
 	}
-	return r.Store.ScanLBAs(fromLSN, fn) // exclusive: LSN fromLSN itself is skipped
+	return r.Store.ScanLBAs(fromLSN+1, fn) // exclusive: LSN fromLSN itself is skipped
 }
 
 // The seal's resume from the first unsent LSN is accepted only if the scan

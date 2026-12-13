@@ -104,7 +104,7 @@ func (h *harness) mirrorToReplica() {
 }
 
 // advanceWALPastReplica moves the primary's WAL tail past the replica's
-// frontier so the engine classifies the gap as long (R < S) and chooses
+// frontier so the engine classifies the gap as long (R + 1 < S) and chooses
 // rebuild. Used by C3 setup.
 func (h *harness) advanceWALPastReplica() {
 	h.primaryStore.AdvanceWALTail(h.primaryStore.NextLSN())

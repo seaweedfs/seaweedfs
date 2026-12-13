@@ -761,10 +761,11 @@ func (s *Sender) streamBase(numBlocks uint32) error {
 // the barrier witness + coordinator close predicate.
 func (s *Sender) streamBacklog() error {
 	var wireErr, contractErr error // surfaced from inside the callback
-	scanErr := s.primaryStore.ScanLBAs(s.fromLSN, func(e storage.RecoveryEntry) error {
-		// fromLSN is exclusive in our contract; ScanLBAs may emit
-		// LSN == fromLSN if the substrate's retention starts there.
-		// Skip the boundary entry.
+	// fromLSN is the last LSN the replica holds; stores scan from their
+	// argument inclusive and refuse it below their recycle floor, so ask
+	// for the first LSN to send; ScanFrom refuses a gap after it. The
+	// guard stays for a store that answers from earlier.
+	scanErr := storage.ScanFrom(s.primaryStore, s.fromLSN+1, func(e storage.RecoveryEntry) error {
 		if e.LSN <= s.fromLSN {
 			return nil
 		}
