@@ -324,3 +324,140 @@ func TestPeerQueueTwoWaitersBothGetFreedSlots(t *testing.T) {
 		}
 	}
 }
+
+// A Sync whose caller gives up while it waits for a slot on a full peer
+// queue returns the caller's error at once, and the peer is not degraded:
+// the queue stays open and the peer healthy.
+func TestASyncCancelledWhileWaitingForASlotLeavesThePeer(t *testing.T) {
+	addr, _ := replicaHarness(t, "sync-cancel")
+	v := volumeHarness(t, "sync-cancel")
+	if err := v.UpdateReplicaSet(1, []ReplicaTarget{targetFor("slow", addr, 1, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	gate, shipping := make(chan struct{}), make(chan struct{}, 8)
+	v.mu.Lock()
+	oldQueue := v.peerQueues["slow"]
+	peer := v.peers["slow"]
+	v.mu.Unlock()
+	oldQueue.closeAndWait()
+	q := newPeerWorkQueueWithOps("slow", 1, peerWorkQueueOps{
+		ship: func(ctx context.Context, _ LocalWrite) (bool, error) {
+			shipping <- struct{}{}
+			select {
+			case <-gate:
+				return true, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		},
+		barrier:    func(ctx context.Context, target uint64) (uint64, error) { return target, nil },
+		invalidate: peer.Invalidate,
+	})
+	v.mu.Lock()
+	v.peerQueues["slow"] = q
+	v.mu.Unlock()
+	t.Cleanup(func() { close(gate); q.closeAndWait() })
+	if _, err := v.enqueueLocalWrite(LocalWrite{LBA: 1, LSN: 1, Data: make([]byte, 4096)}); err != nil {
+		t.Fatal(err)
+	}
+	<-shipping // the worker holds write 1
+	if _, err := v.enqueueLocalWrite(LocalWrite{LBA: 2, LSN: 2, Data: make([]byte, 4096)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.waitUntilShipped(context.Background(), 2); err != nil { // write 2 fills the queue
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- v.Sync(ctx, 2) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Sync cancelled while waiting for a slot: %v; want the caller's deadline", err)
+		}
+	case <-time.After(25*time.Millisecond + 200*time.Millisecond):
+		t.Fatalf("Sync was still waiting for a slot %v after its caller's deadline", time.Since(start)-25*time.Millisecond)
+	}
+	if q.isTerminal() {
+		t.Fatal("the caller's cancellation degraded the peer queue")
+	}
+	if s := peer.State(); s != ReplicaHealthy {
+		t.Fatalf("the caller's cancellation left the peer %s; want healthy", s)
+	}
+}
+
+// The no-progress window renews at each dequeue for every waiter: two
+// waiters on a full depth-1 queue; at 60% of the window the worker dequeues
+// once and one waiter refills the queue. The other must still be waiting
+// (the queue open) at 130% of the window, and saturates only a full window
+// after that dequeue.
+func TestPeerQueueWindowRenewsAtADequeueForEveryWaiter(t *testing.T) {
+	const window = 400 * time.Millisecond
+	gate1, gate2, shipping := make(chan struct{}), make(chan struct{}), make(chan struct{}, 8)
+	var invalidated atomic.Value
+	q := newPeerWorkQueueWithOps("r2", 1, peerWorkQueueOps{
+		ship: func(ctx context.Context, w LocalWrite) (bool, error) {
+			shipping <- struct{}{}
+			wait := gate2
+			if w.LSN == 1 {
+				wait = gate1
+			}
+			select {
+			case <-wait:
+				return true, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		},
+		invalidate: func(reason string) { invalidated.Store(reason) },
+	})
+	q.noProgress = window
+	defer q.closeAndWait()
+	defer close(gate2)
+	results := make(chan peerWorkResult, 8)
+	enq := func(lsn uint64) error {
+		_, err := q.enqueueWrite(LocalWrite{LBA: uint32(lsn), LSN: lsn}, results)
+		return err
+	}
+	if err := enq(1); err != nil {
+		t.Fatal(err)
+	}
+	<-shipping                     // the worker holds write 1
+	if err := enq(2); err != nil { // the buffer (depth 1) is full
+		t.Fatal(err)
+	}
+	start := time.Now()
+	errs := make(chan error, 2)
+	for _, lsn := range []uint64{3, 4} {
+		go func(lsn uint64) { errs <- enq(lsn) }(lsn)
+	}
+	time.Sleep(window * 6 / 10)
+	close(gate1) // write 1 ends; write 2 is dequeued (one slot); a waiter refills it
+	<-shipping   // the worker holds write 2
+	select {
+	case err := <-errs: // the waiter that took the freed slot
+		if err != nil {
+			t.Fatalf("the waiter that took the freed slot: %v", err)
+		}
+	case <-time.After(window):
+		t.Fatal("no waiter took the slot freed at 60% of the window")
+	}
+	time.Sleep(time.Until(start.Add(window * 13 / 10)))
+	if q.isTerminal() {
+		r, _ := invalidated.Load().(string)
+		t.Fatalf("the queue saturated %v after the second waiter began (a dequeue at 60%% of the window renews it): %s", time.Since(start), r)
+	}
+	select {
+	case err := <-errs: // no progress since the dequeue: it saturates a window after it
+		if !errors.Is(err, ErrPeerQueueSaturated) {
+			t.Fatalf("the second waiter: %v; want ErrPeerQueueSaturated", err)
+		}
+		if el := time.Since(start); el < window*16/10-50*time.Millisecond {
+			t.Fatalf("saturated %v after the waiter began; want a full window after the dequeue at 60%%", el)
+		}
+	case <-time.After(2 * window):
+		t.Fatal("the second waiter never saturated with no progress")
+	}
+}
