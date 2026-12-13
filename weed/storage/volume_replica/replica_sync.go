@@ -102,11 +102,13 @@ type unionBuilder struct {
 // buildUnionReplica finds the largest replica and copies missing entries from other
 // replicas into it. If excludeFromSelection is non-empty, that server won't be
 // selected as the target but will still be used as a source for missing entries.
+// If unionInto is non-empty, the replica on that server is the target whatever
+// its file count.
 // Returns the location of the union replica (the one that now has all entries).
 // The caller may delete the other replicas once it has used the union replica, so
 // a replica that cannot be compared, or a needle that cannot be copied, fails the
 // build instead of being skipped.
-func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, statuses []ReplicaStatus, excludeFromSelection string) (wdclient.Location, int, error) {
+func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, statuses []ReplicaStatus, excludeFromSelection, unionInto string) (wdclient.Location, int, error) {
 	if len(locations) == 0 {
 		return wdclient.Location{}, 0, fmt.Errorf("no replicas available")
 	}
@@ -122,6 +124,15 @@ func (rub *unionBuilder) buildUnionReplica(locations []wdclient.Location, status
 	bestIdx := -1
 	var bestFileCount uint64
 	for i, s := range statuses {
+		if unionInto != "" {
+			if locations[i].Url == unionInto {
+				if s.Error != nil {
+					return wdclient.Location{}, 0, fmt.Errorf("status of replica %s: %w", unionInto, s.Error)
+				}
+				bestIdx, bestFileCount = i, s.FileCount
+			}
+			continue
+		}
 		if s.Error == nil && locations[i].Url != excludeFromSelection {
 			if bestIdx == -1 || s.FileCount > bestFileCount {
 				bestIdx = i
@@ -381,7 +392,9 @@ func (rub *unionBuilder) writeNeedleBlob(server pb.ServerAddress, nv needle_map.
 // SyncAndSelectBestReplica finds the largest replica, copies missing entries from
 // other replicas into it to create a union, then returns this union replica for the
 // operation. If excludeFromSelection is non-empty, that server won't be selected
-// but will still contribute entries. The caller may delete the other replicas
+// but will still contribute entries. If unionInto is non-empty, the replica on
+// that server receives the union instead of the largest one, e.g. a copy a move
+// already placed and keeps. The caller may delete the other replicas
 // afterwards, so it fails when a replica cannot be compared or a needle cannot be
 // copied, and it compares the indexes even when the file counts match: two
 // replicas can each lack a needle the other holds. With apply false it copies
@@ -389,9 +402,18 @@ func (rub *unionBuilder) writeNeedleBlob(server pb.ServerAddress, nv needle_map.
 // statuses already show that copying would; it reads no needle data. Like
 // volume.check.disk, it does not freeze the replicas, so a needle the chosen
 // replica writes, deletes and vacuums away while the sync runs can come back.
-func SyncAndSelectBestReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, locations []wdclient.Location, excludeFromSelection string, apply bool, writer io.Writer) (wdclient.Location, error) {
+func SyncAndSelectBestReplica(grpcDialOption grpc.DialOption, vid needle.VolumeId, collection string, locations []wdclient.Location, excludeFromSelection, unionInto string, apply bool, writer io.Writer) (wdclient.Location, error) {
 	if len(locations) == 0 {
 		return wdclient.Location{}, fmt.Errorf("no replicas available for volume %d", vid)
+	}
+	if unionInto != "" {
+		found := false
+		for _, loc := range locations {
+			found = found || loc.Url == unionInto
+		}
+		if !found {
+			return wdclient.Location{}, fmt.Errorf("volume %d has no replica on %s to reconcile into", vid, unionInto)
+		}
 	}
 
 	var checkLocations []wdclient.Location
@@ -419,7 +441,7 @@ func SyncAndSelectBestReplica(grpcDialOption grpc.DialOption, vid needle.VolumeI
 		apply:          apply,
 	}
 
-	unionLocation, totalSynced, err := builder.buildUnionReplica(locations, statuses, excludeFromSelection)
+	unionLocation, totalSynced, err := builder.buildUnionReplica(locations, statuses, excludeFromSelection, unionInto)
 	if err != nil {
 		return wdclient.Location{}, fmt.Errorf("failed to build union replica: %w", err)
 	}
