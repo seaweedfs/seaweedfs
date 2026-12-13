@@ -384,7 +384,7 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 			if !v.holdCheckpointBelow(epochStartHoldFor(r.FirstLSN)) {
 				// Already checkpointed: nothing to hold. The Sync floor
 				// still needs the entry on K replicas.
-				v.releaseCheckpointHold(r.FirstLSN)
+				v.cancelCheckpointHold(r.FirstLSN)
 				log.Printf("replication: volume %s epoch %d start entry lsn=%d already checkpointed; no hold (a Sync still needs it on K replicas)", v.volumeID, epoch, r.FirstLSN)
 			}
 			v.startConfirm(epoch, r.FirstLSN)
@@ -406,20 +406,20 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 	// can checkpoint past the entry. The checkpoint cannot be at or past an
 	// entry not yet written; if it is, the store is not what it claims.
 	if !v.holdCheckpointBelow(epochStartHoldFor(next)) {
-		v.releaseCheckpointHold(next)
+		v.cancelCheckpointHold(next)
 		return 0, fmt.Errorf("replication: epoch %d start: the checkpoint is at or past the next lsn %d", epoch, next)
 	}
 	// One atomic store step: a guest write to LBA 0 lands before it (copied)
 	// or after it (newer), never between its read and its append.
 	lsn, data, err := rw.RewriteBlock(ctx, 0)
 	if err != nil {
-		v.releaseCheckpointHold(next) // nothing appended
+		v.cancelCheckpointHold(next) // nothing appended
 		return 0, fmt.Errorf("replication: epoch %d start: rewrite LBA 0: %w", epoch, err)
 	}
 	if lsn != next {
 		// A guest write took the LSN in between: hold the entry's own LSN.
 		v.holdCheckpointBelow(epochStartHoldFor(lsn))
-		v.releaseCheckpointHold(next)
+		v.cancelCheckpointHold(next)
 	}
 	if err := v.Observe(ctx, 0, lsn, data); err != nil {
 		log.Printf("replication: volume %s epoch %d start entry lsn=%d not shipped now: %v (it is in the log; a Sync needs it on K replicas)", v.volumeID, epoch, lsn, err)
@@ -501,12 +501,21 @@ func (v *ReplicationVolume) holdCheckpointBelow(lsn uint64) bool {
 	return true
 }
 
-// releaseCheckpointHold releases the hold set for the epoch-start entry at
-// start, and only that one: a later epoch's hold, set after this release was
-// decided, stays (compare-and-clear in the store).
+// releaseCheckpointHold releases, after an acknowledgement through the
+// epoch-start entry at start, the holds at or below it; a later epoch's
+// hold, set after this release was decided, stays.
 func (v *ReplicationVolume) releaseCheckpointHold(start uint64) {
 	if h, ok := v.store.(storage.CheckpointHolder); ok {
 		h.ReleaseCheckpointHold(epochStartHoldFor(start))
+	}
+}
+
+// cancelCheckpointHold withdraws exactly the provisional hold for an entry
+// at start that no acknowledgement covers (not appended, already
+// checkpointed, or moved to another LSN); every other hold stays.
+func (v *ReplicationVolume) cancelCheckpointHold(start uint64) {
+	if h, ok := v.store.(storage.CheckpointHolder); ok {
+		h.CancelCheckpointHold(epochStartHoldFor(start))
 	}
 }
 

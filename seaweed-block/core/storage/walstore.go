@@ -1084,6 +1084,24 @@ func (s *WALStore) ReleaseCheckpointHold(lsn uint64) bool {
 	return removed
 }
 
+// CancelCheckpointHold withdraws exactly the hold at lsn (a provisional hold
+// that no acknowledgement covers: its entry was not appended, or took
+// another LSN) and reports whether it was outstanding; every other hold
+// stays.
+//
+// Implements storage.CheckpointHolder.
+func (s *WALStore) CancelCheckpointHold(lsn uint64) bool {
+	s.ckptHoldMu.Lock()
+	defer s.ckptHoldMu.Unlock()
+	i := slices.Index(s.ckptHolds, lsn)
+	if i < 0 {
+		return false
+	}
+	s.ckptHolds = slices.Delete(s.ckptHolds, i, i+1)
+	s.publishCheckpointHoldLocked()
+	return true
+}
+
 func (s *WALStore) addCheckpointHold(lsn uint64) {
 	s.ckptHoldMu.Lock()
 	defer s.ckptHoldMu.Unlock()

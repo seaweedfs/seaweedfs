@@ -3,6 +3,7 @@ package replication
 import (
 	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -288,9 +289,10 @@ func TestTheEpochStartEntryKeepsARacingGuestWrite(t *testing.T) {
 // that can be read back: hold is the effective one, the smallest.
 type holdRecorder struct {
 	*storage.BlockStore
-	mu    sync.Mutex
-	holds []uint64
-	hold  atomic.Uint64
+	mu          sync.Mutex
+	holds       []uint64
+	hold        atomic.Uint64
+	failRewrite bool
 }
 
 func (h *holdRecorder) HoldCheckpointBelow(lsn uint64) uint64 {
@@ -314,6 +316,28 @@ func (h *holdRecorder) ReleaseCheckpointHold(lsn uint64) bool {
 	h.holds = kept
 	h.publish()
 	return removed
+}
+
+func (h *holdRecorder) CancelCheckpointHold(lsn uint64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i, x := range h.holds {
+		if x == lsn {
+			h.holds = append(h.holds[:i], h.holds[i+1:]...)
+			h.publish()
+			return true
+		}
+	}
+	return false
+}
+
+// RewriteBlock fails when failRewrite is set (an epoch start whose append
+// is refused), otherwise it is the BlockStore's.
+func (h *holdRecorder) RewriteBlock(ctx context.Context, lba uint32) (uint64, []byte, error) {
+	if h.failRewrite {
+		return 0, nil, errors.New("rewrite refused")
+	}
+	return h.BlockStore.RewriteBlock(ctx, lba)
 }
 
 func (h *holdRecorder) publish() {
@@ -448,5 +472,42 @@ func TestAnAcknowledgementFromAnOldMembershipKeepsTheHold(t *testing.T) {
 	v.releaseAfterAck(start, DurabilitySyncQuorum, 1, current)
 	if got := store.hold.Load(); got != 0 {
 		t.Fatalf("hold %d after an acknowledgement from the current membership; want released", got)
+	}
+}
+
+// A provisional hold withdrawn without an acknowledgement (a later epoch's
+// start whose append is refused) must not take an earlier, unacknowledged
+// epoch's hold with it.
+func TestARefusedEpochStartKeepsAnEarlierEpochsHold(t *testing.T) {
+	store := &holdRecorder{BlockStore: storage.NewBlockStore(64, 4096)}
+	for i := 1; i <= 3; i++ {
+		if _, err := store.Write(uint32(i), bytes.Repeat([]byte{byte(i)}, 4096)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	table, _ := transport.LoadEpochTable("", "vol-epoch-cancel")
+	if err := table.Replace([]transport.EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	v := NewReplicationVolume("vol-epoch-cancel", store)
+	v.SetDurabilityMode(DurabilitySyncQuorum) // no peer: nothing acknowledged
+	v.SetEpochTable(table)
+	t.Cleanup(func() { _ = v.Close() })
+	if err := v.RebaseShipToStore(); err != nil {
+		t.Fatal(err)
+	}
+	e, err := v.WriteEpochStart(context.Background(), 2)
+	if err != nil || e != 4 {
+		t.Fatalf("WriteEpochStart(2) = %d, %v; want lsn 4", e, err)
+	}
+	store.failRewrite = true
+	if lsn, err := v.WriteEpochStart(context.Background(), 3); err == nil {
+		t.Fatalf("WriteEpochStart(3) = %d with the rewrite refused; want a refusal", lsn)
+	}
+	if got := store.hold.Load(); got != e {
+		t.Fatalf("hold %d after epoch 3's refused start; want epoch 2's unacknowledged hold %d kept", got, e)
 	}
 }

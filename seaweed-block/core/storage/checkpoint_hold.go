@@ -6,11 +6,14 @@ import "context"
 // the WAL keeps the entries from them up. Holds are a set: the checkpoint
 // stays below the smallest outstanding one (HoldCheckpointBelow), and a
 // release through an LSN removes the holds at or below it
-// (ReleaseCheckpointHold), so a late release of an older hold never clears
-// a newer one. A store without a checkpoint does not implement it.
+// (ReleaseCheckpointHold, after an acknowledgement through it), so a late
+// release of an older hold never clears a newer one; a hold that was only
+// provisional is withdrawn alone (CancelCheckpointHold). A store without a
+// checkpoint does not implement it.
 type CheckpointHolder interface {
 	HoldCheckpointBelow(lsn uint64) (checkpoint uint64)
 	ReleaseCheckpointHold(lsn uint64) bool
+	CancelCheckpointHold(lsn uint64) bool
 }
 
 // BlockRewriter is a store that can append a block's current bytes as a new

@@ -140,6 +140,14 @@ func TestWALStoreV3CheckpointHoldsAcrossEpochs(t *testing.T) {
 	if cp := s.CheckpointLSN(); cp != 5 {
 		t.Fatalf("checkpoint=%d after e's late release with e+1's hold 6 left; want 5", cp)
 	}
+	// A provisional hold is withdrawn alone: cancelling 7 keeps 6.
+	s.HoldCheckpointBelow(7)
+	if !s.CancelCheckpointHold(7) || s.CancelCheckpointHold(7) {
+		t.Fatal("cancelling hold 7 did not withdraw it exactly once")
+	}
+	if !s.ReleaseCheckpointHold(6) {
+		t.Fatal("hold 6 did not survive the cancel of 7")
+	}
 }
 
 // RewriteBlock is atomic against concurrent writes: every rewrite holds the
