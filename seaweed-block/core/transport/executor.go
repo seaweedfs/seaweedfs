@@ -934,6 +934,12 @@ func (e *BlockExecutor) PublishDegraded(replicaID string, reason string) {
 // Concurrent calls for the same replicaID linearize through
 // walShipperMu; all callers observe the same instance.
 func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
+	return e.walShipperEntryFor(replicaID).shipper
+}
+
+// walShipperEntryFor is WalShipperFor's entry: the shipper with its emit
+// context and written LSN, created on first use.
+func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 	e.walShipperMu.Lock()
 	defer e.walShipperMu.Unlock()
 
@@ -941,7 +947,7 @@ func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 		e.walShippers = make(map[string]*walShipperEntry)
 	}
 	if entry, ok := e.walShippers[replicaID]; ok {
-		return entry.shipper
+		return entry
 	}
 
 	entry := &walShipperEntry{}
@@ -1034,7 +1040,7 @@ func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 	}
 	entry.shipper = s
 	e.walShippers[replicaID] = entry
-	return s
+	return entry
 }
 
 // AdvanceLiveShipCursor records that recovery has durably carried the

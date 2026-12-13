@@ -193,29 +193,22 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 	// place.
 	//
 	// Per v3-recovery-wal-shipper-mini-plan.md §3 P1.
-	s := e.WalShipperFor(replicaID)
+	entry := e.walShipperEntryFor(replicaID)
+	s := entry.shipper
 	e.updateWalShipperEmitContext(replicaID, conn, lineage, EmitProfileSteadyMsgShip)
 	if err := s.NotifyAppend(lba, lsn, data); err != nil {
 		return LiveWriteRetained, fmt.Errorf("transport: ship: write failed replica=%s lsn=%d: %w",
 			replicaID, lsn, err)
 	}
-	if wrote := e.walShipperWroteLSN(replicaID); wrote < lsn {
-		log.Printf("transport: live write not emitted replica=%s lsn=%d shipper=%p mode=%s cursor=%d wrote=%d",
-			replicaID, lsn, s, s.Mode(), s.Cursor(), wrote)
+	// Read what the instance that took the write wrote, not whichever
+	// entry the replica id names now.
+	if wrote := entry.wroteLSN.Load(); wrote < lsn {
+		current := e.WalShipperFor(replicaID)
+		log.Printf("transport: live write not emitted replica=%s lsn=%d shipper=%p current=%p mode=%s cursor=%d wrote=%d",
+			replicaID, lsn, s, current, s.Mode(), s.Cursor(), wrote)
 		return LiveWriteNotEmitted, nil
 	}
 	return LiveWriteEmitted, nil
-}
-
-// walShipperWroteLSN is the highest LSN replicaID's shipper wrote to a
-// connection (0 when it has none).
-func (e *BlockExecutor) walShipperWroteLSN(replicaID string) uint64 {
-	e.walShipperMu.Lock()
-	defer e.walShipperMu.Unlock()
-	if entry := e.walShippers[replicaID]; entry != nil {
-		return entry.wroteLSN.Load()
-	}
-	return 0
 }
 
 // HasSession reports whether a session with the given SessionID is
