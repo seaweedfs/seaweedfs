@@ -1032,6 +1032,11 @@ func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 		return err
 	}
 	cfg := DefaultWalShipperConfig()
+	cfg.EmitReady = func() bool {
+		entry.emitCtxMu.Lock()
+		defer entry.emitCtxMu.Unlock()
+		return entry.emitConn != nil
+	}
 	if e.walShippersStopped {
 		cfg.DisableTimerDrain = true
 	}

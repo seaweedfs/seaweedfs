@@ -206,6 +206,11 @@ type WalShipperConfig struct {
 	// observe OnSaturation fires, then tear down. Within the test
 	// scope, debt is intentional and bounded.
 	DisableTimerDrain bool
+
+	// EmitReady, if set, reports whether the EmitFunc has a connection.
+	// A debt fill skips its WAL scan while it reports false: the scan
+	// would send nothing and stop at its first entry.
+	EmitReady func() bool
 }
 
 // DefaultWalShipperConfig returns production defaults.
@@ -576,6 +581,9 @@ func (s *WalShipper) driveCaseADebtFillLocked(upTo uint64) (held bool, err error
 	head := s.head.Head()
 	if s.cursor >= head || s.cursor >= upTo {
 		return false, nil
+	}
+	if s.cfg.EmitReady != nil && !s.cfg.EmitReady() {
+		return true, nil
 	}
 
 	// Scan from the first unsent LSN (cursor+1): stores scan from their
