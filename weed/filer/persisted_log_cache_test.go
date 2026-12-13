@@ -13,7 +13,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 func logEntriesAt(tsNs ...int64) []*filer_pb.LogEntry {
@@ -200,7 +199,7 @@ func stubChunkLoader(t *testing.T, chunkData map[string][]byte) *int32 {
 	t.Helper()
 	var loads int32
 	prev := loadLogFileEntriesFn
-	loadLogFileEntriesFn = func(_ *wdclient.MasterClient, chunk *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
+	loadLogFileEntriesFn = func(_ LogChunkLocator, chunk *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
 		atomic.AddInt32(&loads, 1)
 		data, ok := chunkData[chunk.GetFileIdString()]
 		if !ok {
@@ -237,7 +236,7 @@ func TestLogFileIteratorChunkedFiltering(t *testing.T) {
 		&filer_pb.FileChunk{FileId: "3,02", Offset: 100, Size: 100, ModifiedTsNs: 45},
 	)
 
-	iter := newLogFileIterator(nil, newPersistedLogCache(persistedLogCacheMaxBytes), entry, 15, 35)
+	iter := newLogFileIterator(nil, newPersistedLogCache(persistedLogCacheMaxBytes), string(entry.FullPath), entry.GetChunks(), 15, 35)
 	got := collectTs(t, iter)
 	want := []int64{20, 30} // 10 filtered by startTsNs, 40 cut off by stopTsNs
 	if fmt.Sprint(got) != fmt.Sprint(want) {
@@ -258,7 +257,7 @@ func TestLogFileIteratorSkipsColdChunks(t *testing.T) {
 		&filer_pb.FileChunk{FileId: "3,02", Offset: 100, Size: 100, ModifiedTsNs: start + 25},
 	)
 
-	iter := newLogFileIterator(nil, newPersistedLogCache(persistedLogCacheMaxBytes), entry, start, 0)
+	iter := newLogFileIterator(nil, newPersistedLogCache(persistedLogCacheMaxBytes), string(entry.FullPath), entry.GetChunks(), start, 0)
 	got := collectTs(t, iter)
 	if fmt.Sprint(got) != fmt.Sprint([]int64{start + 10, start + 20}) {
 		t.Fatalf("cold-chunk skip: got %v", got)
@@ -273,7 +272,7 @@ func TestLogFileIteratorSharesDecodedChunks(t *testing.T) {
 	cache := newPersistedLogCache(persistedLogCacheMaxBytes)
 
 	for i := 0; i < 3; i++ { // three replays of the same chunk
-		iter := newLogFileIterator(nil, cache, entry, 0, 0)
+		iter := newLogFileIterator(nil, cache, string(entry.FullPath), entry.GetChunks(), 0, 0)
 		if got := collectTs(t, iter); fmt.Sprint(got) != fmt.Sprint([]int64{10, 20}) {
 			t.Fatalf("replay %d: got %v", i, got)
 		}
@@ -297,7 +296,7 @@ func TestLogFileIteratorStreamsWhenRecordsSpanChunks(t *testing.T) {
 		"3,02": full[cut:],
 	})
 	prev := newLogFileStreamReader
-	newLogFileStreamReader = func(_ *wdclient.MasterClient, _ []*filer_pb.FileChunk) io.Reader {
+	newLogFileStreamReader = func(_ LogChunkLocator, _ []*filer_pb.FileChunk) io.Reader {
 		return bytes.NewReader(full)
 	}
 	t.Cleanup(func() { newLogFileStreamReader = prev })
@@ -307,7 +306,7 @@ func TestLogFileIteratorStreamsWhenRecordsSpanChunks(t *testing.T) {
 		&filer_pb.FileChunk{FileId: "3,02", Offset: int64(cut), Size: uint64(len(full) - cut), ModifiedTsNs: 45},
 	)
 
-	iter := newLogFileIterator(nil, newPersistedLogCache(persistedLogCacheMaxBytes), entry, 0, 0)
+	iter := newLogFileIterator(nil, newPersistedLogCache(persistedLogCacheMaxBytes), string(entry.FullPath), entry.GetChunks(), 0, 0)
 	got := collectTs(t, iter)
 	if fmt.Sprint(got) != fmt.Sprint([]int64{10, 20, 30, 40}) {
 		t.Fatalf("spanning fallback: got %v", got)
@@ -327,7 +326,7 @@ func TestLogFileIteratorStreamFallbackResumesAfterYielded(t *testing.T) {
 		"3,02": full[chunk1 : len(full)-2], // truncated mid-record
 	})
 	prev := newLogFileStreamReader
-	newLogFileStreamReader = func(_ *wdclient.MasterClient, _ []*filer_pb.FileChunk) io.Reader {
+	newLogFileStreamReader = func(_ LogChunkLocator, _ []*filer_pb.FileChunk) io.Reader {
 		return bytes.NewReader(full)
 	}
 	t.Cleanup(func() { newLogFileStreamReader = prev })
@@ -337,7 +336,7 @@ func TestLogFileIteratorStreamFallbackResumesAfterYielded(t *testing.T) {
 		&filer_pb.FileChunk{FileId: "3,02", Offset: int64(chunk1), Size: uint64(len(full) - chunk1), ModifiedTsNs: 45},
 	)
 
-	iter := newLogFileIterator(nil, newPersistedLogCache(persistedLogCacheMaxBytes), entry, 0, 0)
+	iter := newLogFileIterator(nil, newPersistedLogCache(persistedLogCacheMaxBytes), string(entry.FullPath), entry.GetChunks(), 0, 0)
 	got := collectTs(t, iter)
 	if fmt.Sprint(got) != fmt.Sprint([]int64{10, 20, 30, 40}) {
 		t.Fatalf("fallback resume: got %v", got)
@@ -347,13 +346,13 @@ func TestLogFileIteratorStreamFallbackResumesAfterYielded(t *testing.T) {
 func TestLogFileIteratorLoadErrorPropagates(t *testing.T) {
 	boom := fmt.Errorf("boom")
 	prev := loadLogFileEntriesFn
-	loadLogFileEntriesFn = func(_ *wdclient.MasterClient, _ *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
+	loadLogFileEntriesFn = func(_ LogChunkLocator, _ *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
 		return nil, false, boom
 	}
 	t.Cleanup(func() { loadLogFileEntriesFn = prev })
 
 	entry := logFileEntry(&filer_pb.FileChunk{FileId: "3,01", Offset: 0, Size: 100, ModifiedTsNs: 45})
-	iter := newLogFileIterator(nil, newPersistedLogCache(persistedLogCacheMaxBytes), entry, 0, 0)
+	iter := newLogFileIterator(nil, newPersistedLogCache(persistedLogCacheMaxBytes), string(entry.FullPath), entry.GetChunks(), 0, 0)
 	if _, err := iter.getNext(); err == nil || err.Error() != "boom" {
 		t.Fatalf("expected load error surfaced, got %v", err)
 	}
