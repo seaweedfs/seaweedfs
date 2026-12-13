@@ -19,6 +19,7 @@ import (
 var walStoreMethods = map[string]string{
 	"Write": "guest (delegates to WriteContext)", "WriteContext": "guest: refused while fresh",
 	"WriteBatch": "guest (delegates to WriteBatchContext)", "WriteBatchContext": "guest: refused while fresh",
+	"RewriteBlock": "guest: refused while fresh",
 
 	"ApplyEntry": "replication", "WriteExtentDirect": "base (v3: install handle)", "AdvanceFrontier": "base/replication",
 	"BeginBaseInstall": "base", "CommitChunkAttachV3": "base", "SeedChunkFrontier": "base", "SyncInstallLog": "base",

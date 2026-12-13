@@ -1,6 +1,12 @@
 package storage
 
-import "testing"
+import (
+	"bytes"
+	"context"
+	"path/filepath"
+	"sync"
+	"testing"
+)
 
 // Public recycle knobs retain their meaning; setup uses actual acknowledged
 // writes and complete checkpoints rather than fabricating legacy fields.
@@ -81,7 +87,9 @@ func TestWALStoreV3CheckpointHoldBelow(t *testing.T) {
 	if cp := s.CheckpointLSN(); cp != 3 {
 		t.Fatalf("checkpoint=%d with a hold below 4; want 3", cp)
 	}
-	s.HoldCheckpointBelow(0)
+	if !s.ReleaseCheckpointHold(4) {
+		t.Fatal("the release through 4 did not clear the hold")
+	}
 	if err := s.flusher.flushOnce(); err != nil {
 		t.Fatal(err)
 	}
@@ -96,13 +104,113 @@ func TestWALStoreV3CheckpointHoldBelow(t *testing.T) {
 	if cp := s.CheckpointLSN(); cp != 5 {
 		t.Fatalf("checkpoint=%d with a hold below 2 over a checkpoint of 5; want 5 (not lowered, not advanced)", cp)
 	}
-	// A release clears only the hold it names.
+	// A release through an LSN clears only the holds at or below it.
+	s.ReleaseCheckpointHold(2)
 	s.HoldCheckpointBelow(6)
 	if s.ReleaseCheckpointHold(2) {
-		t.Fatal("a release of hold 2 cleared hold 6")
+		t.Fatal("a release through 2 cleared hold 6")
 	}
 	if !s.ReleaseCheckpointHold(6) {
-		t.Fatal("the release of hold 6 did not clear it")
+		t.Fatal("the release through 6 did not clear it")
+	}
+}
+
+// Holds are a set: an epoch's hold stays while the next epoch's is added,
+// the checkpoint stays below the smallest, a late release of the older one
+// leaves the newer one, and a forced flush then stops below the newer one.
+func TestWALStoreV3CheckpointHoldsAcrossEpochs(t *testing.T) {
+	s, _ := newMappedCheckpointStoreV3(t)
+	for i := 1; i <= 8; i++ {
+		writeSynced(t, s, uint32(i), uint32(i))
+	}
+	s.HoldCheckpointBelow(3) // epoch e's entry at 3, unacknowledged
+	s.HoldCheckpointBelow(6) // epoch e+1's entry at 6
+	if err := s.flusher.flushOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if cp := s.CheckpointLSN(); cp != 2 {
+		t.Fatalf("checkpoint=%d with holds 3 and 6; want 2", cp)
+	}
+	if !s.ReleaseCheckpointHold(3) { // e's late release
+		t.Fatal("e's release did not clear its hold")
+	}
+	if err := s.flusher.flushOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if cp := s.CheckpointLSN(); cp != 5 {
+		t.Fatalf("checkpoint=%d after e's late release with e+1's hold 6 left; want 5", cp)
+	}
+}
+
+// RewriteBlock is atomic against concurrent writes: every rewrite holds the
+// bytes LBA 0 had right before it, and LBA 0 ends with the last write.
+func TestWALStoreV3RewriteBlockIsAtomicAgainstWrites(t *testing.T) {
+	s, err := CreateWALStore(filepath.Join(t.TempDir(), "rewrite.wal"), 64, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if _, err := s.Write(0, bytes.Repeat([]byte{1}, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	type write struct {
+		lsn uint64
+		b   byte
+	}
+	writes := make(chan write, 4096)
+	go func() {
+		defer wg.Done()
+		for i := 2; i < 400; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			b := byte(i)
+			lsn, err := s.Write(0, bytes.Repeat([]byte{b}, int(s.sb.BlockSize)))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			writes <- write{lsn, b}
+		}
+	}()
+	type rewrite struct {
+		lsn uint64
+		b   byte
+	}
+	var rewrites []rewrite
+	for i := 0; i < 200; i++ {
+		lsn, data, err := s.RewriteBlock(context.Background(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rewrites = append(rewrites, rewrite{lsn, data[0]})
+	}
+	close(stop)
+	wg.Wait()
+	close(writes)
+	// The value at each LSN, writes and rewrites together.
+	at := map[uint64]byte{1: 1}
+	for w := range writes {
+		at[w.lsn] = w.b
+	}
+	for _, r := range rewrites {
+		at[r.lsn] = r.b
+	}
+	for _, r := range rewrites {
+		var prev uint64
+		for lsn := range at {
+			if lsn < r.lsn && lsn > prev {
+				prev = lsn
+			}
+		}
+		if at[prev] != r.b {
+			t.Fatalf("the rewrite at lsn %d holds %#x; the value right before it (lsn %d) is %#x", r.lsn, r.b, prev, at[prev])
+		}
 	}
 }
 

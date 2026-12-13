@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -212,21 +213,117 @@ func TestWriteEpochStartCompletesOrRefusesAReservedRow(t *testing.T) {
 	if lsn, err := v.WriteEpochStart(context.Background(), 2); err != nil || lsn != 4 {
 		t.Fatalf("WriteEpochStart = %d, %v; want lsn 4 at the reserved row", lsn, err)
 	}
-	w, _ := epochStartVolume(t, 3, nil, []transport.EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 9}})
+	w, wstore := epochStartVolume(t, 3, nil, []transport.EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 9}})
 	if lsn, err := w.WriteEpochStart(context.Background(), 2); err == nil {
 		t.Fatalf("WriteEpochStart = %d with the row reserved at 9 and the next lsn 4; want a refusal", lsn)
 	}
+	// The refusal comes before anything is written: no entry, the ship order
+	// unmoved.
+	if _, _, h := wstore.Boundaries(); h != 3 {
+		t.Fatalf("store head %d after the refusal; want 3 (nothing appended)", h)
+	}
+	if n := wstore.NextLSN(); n != 4 {
+		t.Fatalf("next lsn %d after the refusal; want 4", n)
+	}
 }
 
-// holdRecorder is a store with a checkpoint hold that can be read back.
+// readRacer is a store whose Read of LBA 0 lets a guest write to LBA 0 land
+// (once) between that read and whatever follows it.
+type readRacer struct {
+	*storage.BlockStore
+	guest   []byte
+	fired   bool
+	observe func(lsn uint64, data []byte) // the backend observes every guest write
+}
+
+func (r *readRacer) Read(lba uint32) ([]byte, error) {
+	data, err := r.BlockStore.Read(lba)
+	if lba == 0 && r.guest != nil && !r.fired {
+		r.fired = true
+		lsn, werr := r.BlockStore.Write(0, r.guest)
+		if werr != nil {
+			return nil, werr
+		}
+		if r.observe != nil {
+			r.observe(lsn, r.guest)
+		}
+	}
+	return data, err
+}
+
+// A guest write to LBA 0 racing the epoch-start entry on a serving primary
+// (a fencing round that continues it at the next epoch) must survive: the
+// entry is one atomic store step, not a read followed by a write.
+func TestTheEpochStartEntryKeepsARacingGuestWrite(t *testing.T) {
+	store := &readRacer{BlockStore: storage.NewBlockStore(64, 4096), guest: bytes.Repeat([]byte{0x9e}, 4096)}
+	for i := 0; i < 3; i++ {
+		if _, err := store.BlockStore.Write(uint32(i), bytes.Repeat([]byte{byte(0xa0 + i)}, 4096)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	table, _ := transport.LoadEpochTable("", "vol-epoch-race")
+	if err := table.Replace([]transport.EpochRow{{Epoch: 1, FirstLSN: 1}, {Epoch: 2, FirstLSN: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	v := NewReplicationVolume("vol-epoch-race", store)
+	v.SetEpochTable(table)
+	t.Cleanup(func() { _ = v.Close() })
+	store.observe = func(lsn uint64, data []byte) { _ = v.Observe(context.Background(), 0, lsn, data) }
+	if err := v.RebaseShipToStore(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.WriteEpochStart(context.Background(), 2); err != nil && !store.fired {
+		t.Fatalf("WriteEpochStart: %v", err)
+	}
+	got, _ := store.BlockStore.Read(0)
+	if store.fired && !bytes.Equal(got, store.guest) {
+		t.Fatalf("the guest write to LBA 0 that landed between the epoch start's read and its append was overwritten (LBA 0 reads %#x, want %#x)", got[0], store.guest[0])
+	}
+}
+
+// holdRecorder is a store with checkpoint holds (a set, as the WALStore's)
+// that can be read back: hold is the effective one, the smallest.
 type holdRecorder struct {
 	*storage.BlockStore
-	hold atomic.Uint64
+	mu    sync.Mutex
+	holds []uint64
+	hold  atomic.Uint64
 }
 
-func (h *holdRecorder) HoldCheckpointBelow(lsn uint64) uint64 { h.hold.Store(lsn); return 0 }
+func (h *holdRecorder) HoldCheckpointBelow(lsn uint64) uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.holds = append(h.holds, lsn)
+	h.publish()
+	return 0
+}
+
 func (h *holdRecorder) ReleaseCheckpointHold(lsn uint64) bool {
-	return h.hold.CompareAndSwap(lsn, 0)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	kept := h.holds[:0]
+	for _, x := range h.holds {
+		if x > lsn {
+			kept = append(kept, x)
+		}
+	}
+	removed := len(kept) != len(h.holds)
+	h.holds = kept
+	h.publish()
+	return removed
+}
+
+func (h *holdRecorder) publish() {
+	low := uint64(0)
+	for _, x := range h.holds {
+		if low == 0 || x < low {
+			low = x
+		}
+	}
+	h.hold.Store(low)
 }
 
 // A release decided for epoch e that runs after the same process started
@@ -261,8 +358,10 @@ func TestALateReleaseOfAnEpochStartHoldKeepsTheNextEpochsHold(t *testing.T) {
 	if err != nil || next != 5 {
 		t.Fatalf("WriteEpochStart(3) = %d, %v; want lsn 5", next, err)
 	}
-	if got := store.hold.Load(); got != next {
-		t.Fatalf("hold %d after epoch 3's start entry; want %d (below the entry)", got, next)
+	// Epoch 2's entry is not acknowledged yet: the effective hold stays at
+	// its entry (the smallest outstanding), epoch 3's is held too.
+	if got := store.hold.Load(); got != e {
+		t.Fatalf("hold %d after epoch 3's start entry with epoch 2's unacknowledged; want %d (the smallest outstanding)", got, e)
 	}
 	v.releaseCheckpointHold(e) // epoch 2's release, decided before epoch 3 started
 	if got := store.hold.Load(); got != next {

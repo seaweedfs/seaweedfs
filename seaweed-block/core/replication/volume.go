@@ -144,6 +144,11 @@ type ReplicationVolume struct {
 	startMu   sync.Mutex
 	confirmWG sync.WaitGroup
 
+	// localSyncs counts the local store Syncs Sync has started and not seen
+	// return (a timed-out acknowledgement wait leaves its local Sync
+	// running).
+	localSyncs atomic.Int64
+
 	// membershipSerial counts membership replacements, generation 0
 	// included; it moves when a replacement starts (before any peer is
 	// detached), so a barrier issued to the old membership is recognisable.
@@ -337,6 +342,9 @@ func (v *ReplicationVolume) LocalPrimaryEvidence() (EpochTableStatus, uint64, er
 func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (uint64, error) {
 	v.startMu.Lock()
 	defer v.startMu.Unlock()
+	if v.lifecycle.Err() != nil {
+		return 0, fmt.Errorf("replication: epoch %d start: volume %s closed", epoch, v.volumeID)
+	}
 	end, err := v.store.Sync()
 	if err != nil {
 		return 0, fmt.Errorf("replication: epoch %d start: local sync: %w", epoch, err)
@@ -350,57 +358,76 @@ func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (
 	if done {
 		return 0, nil
 	}
+	// The entry's epoch is recorded by the epoch table: without it, the
+	// entry would carry no epoch, and nothing is written.
+	if t == nil {
+		return 0, fmt.Errorf("replication: epoch %d start: no epoch table installed", epoch)
+	}
 	// The row is made durable before its entries (EpochTable.Note), so a
 	// crash can leave this epoch's row reserved above the recovered end
 	// with no entry: the entry is then written at the reserved LSN. A row at
 	// or below the end has an entry of this epoch; it is not written again,
 	// but every Sync still has to cover it.
 	var reserved uint64
-	if t != nil {
-		for _, r := range t.Rows() {
-			if r.Epoch != epoch {
-				continue
-			}
-			if r.FirstLSN <= end {
-				v.mu.Lock()
-				if r.FirstLSN > v.epochStartLSN {
-					v.epochStartLSN = r.FirstLSN
-				}
-				v.epochStartEpoch = epoch
-				v.epochStartAcked = false
-				v.mu.Unlock()
-				if !v.holdCheckpointBelow(epochStartHoldFor(r.FirstLSN)) {
-					// Already checkpointed: nothing to hold. The Sync floor
-					// still needs the entry on K replicas.
-					v.releaseCheckpointHold(r.FirstLSN)
-					log.Printf("replication: volume %s epoch %d start entry lsn=%d already checkpointed; no hold (a Sync still needs it on K replicas)", v.volumeID, epoch, r.FirstLSN)
-				}
-				v.startConfirm(epoch, r.FirstLSN)
-				return 0, nil
-			}
-			reserved = r.FirstLSN
+	for _, r := range t.Rows() {
+		if r.Epoch != epoch {
+			continue
 		}
+		if r.FirstLSN <= end {
+			v.mu.Lock()
+			if r.FirstLSN > v.epochStartLSN {
+				v.epochStartLSN = r.FirstLSN
+			}
+			v.epochStartEpoch = epoch
+			v.epochStartAcked = false
+			v.mu.Unlock()
+			if !v.holdCheckpointBelow(epochStartHoldFor(r.FirstLSN)) {
+				// Already checkpointed: nothing to hold. The Sync floor
+				// still needs the entry on K replicas.
+				v.releaseCheckpointHold(r.FirstLSN)
+				log.Printf("replication: volume %s epoch %d start entry lsn=%d already checkpointed; no hold (a Sync still needs it on K replicas)", v.volumeID, epoch, r.FirstLSN)
+			}
+			v.startConfirm(epoch, r.FirstLSN)
+			return 0, nil
+		}
+		reserved = r.FirstLSN
+	}
+	rw, ok := v.store.(storage.BlockRewriter)
+	if !ok {
+		return 0, fmt.Errorf("replication: epoch %d start: the store cannot rewrite a block atomically", epoch)
+	}
+	next := v.store.NextLSN()
+	// A reserved row must get the entry at its LSN: refused before anything
+	// is held or written when the next LSN is another.
+	if reserved != 0 && reserved != next {
+		return 0, fmt.Errorf("replication: epoch %d start: the epoch's reserved first lsn %d is not the next lsn %d", epoch, reserved, next)
 	}
 	// Held before the write, under the checkpoint leader role, so no flush
 	// can checkpoint past the entry. The checkpoint cannot be at or past an
 	// entry not yet written; if it is, the store is not what it claims.
-	if next := v.store.NextLSN(); !v.holdCheckpointBelow(epochStartHoldFor(next)) {
+	if !v.holdCheckpointBelow(epochStartHoldFor(next)) {
 		v.releaseCheckpointHold(next)
 		return 0, fmt.Errorf("replication: epoch %d start: the checkpoint is at or past the next lsn %d", epoch, next)
 	}
-	data, err := v.store.Read(0)
+	// One atomic store step: a guest write to LBA 0 lands before it (copied)
+	// or after it (newer), never between its read and its append.
+	lsn, data, err := rw.RewriteBlock(ctx, 0)
 	if err != nil {
-		return 0, fmt.Errorf("replication: epoch %d start: read LBA 0: %w", epoch, err)
+		v.releaseCheckpointHold(next) // nothing appended
+		return 0, fmt.Errorf("replication: epoch %d start: rewrite LBA 0: %w", epoch, err)
 	}
-	lsn, err := v.store.Write(0, data)
-	if err != nil {
-		return 0, fmt.Errorf("replication: epoch %d start: write LBA 0: %w", epoch, err)
-	}
-	if reserved != 0 && lsn != reserved {
-		return 0, fmt.Errorf("replication: epoch %d start: the entry took lsn %d, not the epoch's reserved first lsn %d", epoch, lsn, reserved)
+	if lsn != next {
+		// A guest write took the LSN in between: hold the entry's own LSN.
+		v.holdCheckpointBelow(epochStartHoldFor(lsn))
+		v.releaseCheckpointHold(next)
 	}
 	if err := v.Observe(ctx, 0, lsn, data); err != nil {
 		log.Printf("replication: volume %s epoch %d start entry lsn=%d not shipped now: %v (it is in the log; a Sync needs it on K replicas)", v.volumeID, epoch, lsn, err)
+	}
+	if reserved != 0 && lsn != reserved {
+		// Observed above, so the ship order has no gap; the admission is
+		// refused.
+		return 0, fmt.Errorf("replication: epoch %d start: the entry took lsn %d, not the epoch's reserved first lsn %d", epoch, lsn, reserved)
 	}
 	if _, err := v.store.Sync(); err != nil {
 		return 0, fmt.Errorf("replication: epoch %d start: local sync of lsn %d: %w", epoch, lsn, err)
@@ -444,9 +471,14 @@ func (v *ReplicationVolume) confirmEpochStart(epoch, lsn uint64) {
 		if done || v.lifecycle.Err() != nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(v.lifecycle, 5*time.Second)
-		_ = v.Sync(ctx, lsn) // releases the hold when the acknowledgement counts
-		cancel()
+		// At most one local Sync of this loop unfinished at a time: a Sync
+		// whose acknowledgement wait timed out may leave its local Sync
+		// running.
+		if v.localSyncs.Load() == 0 {
+			ctx, cancel := context.WithTimeout(v.lifecycle, 5*time.Second)
+			_ = v.Sync(ctx, lsn) // releases the hold when the acknowledgement counts
+			cancel()
+		}
 		select {
 		case <-v.lifecycle.Done():
 			return
@@ -563,7 +595,9 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 	}
 	membership := v.membershipSerial
 	localResult := make(chan localSyncResult, 1)
+	v.localSyncs.Add(1)
 	go func() {
+		defer v.localSyncs.Add(-1)
 		_, err := v.store.Sync()
 		localResult <- localSyncResult{err: err}
 	}()
@@ -1308,7 +1342,11 @@ func (v *ReplicationVolume) Close() error {
 	v.updateMu.Lock()
 	defer v.updateMu.Unlock()
 
+	// Cancelled under startMu: an epoch start in progress finishes first
+	// (and registers its barrier before the join); a later one is refused.
+	v.startMu.Lock()
 	v.cancel()
+	v.startMu.Unlock()
 	v.confirmWG.Wait() // the background barriers end on the cancelled lifecycle
 	v.orderMu.Lock()
 	if !v.orderClosed {
@@ -1486,7 +1524,11 @@ func (v *ReplicationVolume) applyExpectedStoresLocked(targets []ReplicaTarget) {
 		}
 		cur := p.Target()
 		if cur.Epoch == t.Epoch && cur.EndpointVersion == t.EndpointVersion && cur.DataAddr == t.DataAddr {
-			p.setExpectedStore(t.StoreID)
+			if p.setExpectedStore(t.StoreID) {
+				// A barrier answered by the old store proves nothing about
+				// the new one: it must not release an epoch-start hold.
+				v.membershipSerial++
+			}
 		}
 	}
 }

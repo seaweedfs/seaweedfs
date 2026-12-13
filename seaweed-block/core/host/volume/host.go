@@ -446,6 +446,16 @@ func (h *Host) setReplicationLocked(rv replicaSetUpdater) {
 	}
 }
 
+// clearLocalReadinessReplayFactThrough drops a kept fact at or below epoch:
+// a fact at that epoch was applied.
+func (h *Host) clearLocalReadinessReplayFactThrough(epoch uint64) {
+	h.readinessReplayMu.Lock()
+	if f := h.readinessReplayFact; f != nil && f.Epoch <= epoch {
+		h.readinessReplayFact = nil
+	}
+	h.readinessReplayMu.Unlock()
+}
+
 func (h *Host) storeLocalReadinessReplayFact(fact *control.AssignmentFact) {
 	if fact == nil {
 		return
@@ -504,13 +514,19 @@ const (
 // succeeds.
 func (h *Host) SetSelfFence(f selfFencer) error {
 	h.selfFenceMu.Lock()
-	defer h.selfFenceMu.Unlock()
 	h.selfFence = f
 	if f == nil {
+		h.selfFenceMu.Unlock()
 		return nil
 	}
 	err := applySelfRoleWithPeers(f, h.selfRole, h.selfEpoch, h.selfHasPeers)
 	h.latchRoleAdmission(h.selfRole, h.selfEpoch, err)
+	h.selfFenceMu.Unlock()
+	if err == nil {
+		// A primary admission refused before the fence and the epoch table
+		// were installed (its epoch-start entry) runs again now.
+		h.replayLocalReadinessFactIfReady()
+	}
 	return err
 }
 
@@ -1277,10 +1293,16 @@ func (h *Host) applyFact(fact *control.AssignmentFact) {
 		lsn, err := w.WriteEpochStart(ctx, info.Epoch)
 		cancel()
 		if err != nil {
-			h.log.Printf("blockvolume: volume %s could not write its epoch %d start entry: %v — NOT applying to adapter (fail-closed)",
+			// The master does not resend an unchanged fact on a stable
+			// stream: keep it and retry (also once the listener fence and
+			// the epoch table are installed, SetSelfFence).
+			h.storeLocalReadinessReplayFact(fact)
+			time.AfterFunc(epochStartRetry, h.replayLocalReadinessFactIfReady)
+			h.log.Printf("blockvolume: volume %s could not write its epoch %d start entry: %v — NOT applying to adapter (fail-closed; retrying)",
 				h.cfg.VolumeID, info.Epoch, err)
 			return
 		}
+		h.clearLocalReadinessReplayFactThrough(fact.Epoch)
 		if lsn > 0 {
 			h.log.Printf("blockvolume: volume %s epoch %d start entry at lsn=%d", h.cfg.VolumeID, info.Epoch, lsn)
 		}
@@ -1369,3 +1391,7 @@ func (h *Host) ReplicaStoreRecord(ctx context.Context) (*control.GetReplicaStore
 // local read, write and sync of LBA 0 and handing the entry to the peers'
 // ship order (WriteEpochStart). It does not wait for peer acknowledgements.
 const epochStartTimeout = 10 * time.Second
+
+// epochStartRetry is the delay before a refused epoch-start admission is
+// tried again.
+const epochStartRetry = 2 * time.Second

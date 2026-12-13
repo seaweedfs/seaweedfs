@@ -1,13 +1,27 @@
 package storage
 
-// CheckpointHolder is a store whose checkpoint can be held below an LSN, so
-// the WAL keeps the entries from that LSN up (HoldCheckpointBelow), and
-// released only by the holder of that value (ReleaseCheckpointHold), so a
-// late release of an older hold never clears a newer one. A store without a
-// checkpoint does not implement it.
+import "context"
+
+// CheckpointHolder is a store whose checkpoint can be held below LSNs, so
+// the WAL keeps the entries from them up. Holds are a set: the checkpoint
+// stays below the smallest outstanding one (HoldCheckpointBelow), and a
+// release through an LSN removes the holds at or below it
+// (ReleaseCheckpointHold), so a late release of an older hold never clears
+// a newer one. A store without a checkpoint does not implement it.
 type CheckpointHolder interface {
 	HoldCheckpointBelow(lsn uint64) (checkpoint uint64)
 	ReleaseCheckpointHold(lsn uint64) bool
 }
 
-var _ CheckpointHolder = (*WALStore)(nil)
+// BlockRewriter is a store that can append a block's current bytes as a new
+// entry atomically against every write (RewriteBlock), returning the entry's
+// LSN and the bytes it holds.
+type BlockRewriter interface {
+	RewriteBlock(ctx context.Context, lba uint32) (uint64, []byte, error)
+}
+
+var (
+	_ CheckpointHolder = (*WALStore)(nil)
+	_ BlockRewriter    = (*WALStore)(nil)
+	_ BlockRewriter    = (*BlockStore)(nil)
+)

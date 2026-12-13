@@ -908,10 +908,14 @@ func (p *ReplicaPeer) setRequireAttest() {
 }
 
 // setExpectedStore replaces the store the master recorded for this peer.
-func (p *ReplicaPeer) setExpectedStore(id storage.StoreID) {
+// setExpectedStore records the store the master recorded for the peer and
+// reports whether it changed.
+func (p *ReplicaPeer) setExpectedStore(id storage.StoreID) bool {
 	p.mu.Lock()
+	changed := p.expected != id
 	p.expected = id
 	p.mu.Unlock()
+	return changed
 }
 
 func (p *ReplicaPeer) setOnHealthy(fn func()) {

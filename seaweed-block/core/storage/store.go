@@ -7,6 +7,7 @@
 package storage
 
 import (
+	"context"
 	"fmt"
 	"sync"
 )
@@ -66,6 +67,30 @@ func (s *BlockStore) Write(lba uint32, data []byte) (lsn uint64, err error) {
 }
 
 // Read retrieves a block. Returns zeros if never written.
+// RewriteBlock appends the current bytes of lba as a new entry, under the
+// store lock every Write takes (atomic against every write).
+//
+// Implements storage.BlockRewriter.
+func (s *BlockStore) RewriteBlock(_ context.Context, lba uint32) (uint64, []byte, error) {
+	if lba >= s.numBlocks {
+		return 0, nil, fmt.Errorf("storage: LBA %d out of range (max %d)", lba, s.numBlocks-1)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := make([]byte, s.blockSize)
+	if data, ok := s.blocks[lba]; ok {
+		copy(cp, data)
+	}
+	s.blocks[lba] = cp
+	lsn := s.nextLSN
+	s.nextLSN++
+	s.walHead = lsn
+	if s.walTail == 0 {
+		s.walTail = lsn
+	}
+	return lsn, append([]byte(nil), cp...), nil
+}
+
 func (s *BlockStore) Read(lba uint32) ([]byte, error) {
 	if lba >= s.numBlocks {
 		return nil, fmt.Errorf("storage: LBA %d out of range", lba)
