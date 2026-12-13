@@ -189,7 +189,7 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 
 	for _, vid := range volumeIds {
 		collection := volumeIdToCollection[vid]
-		if err = c.doVolumeTierMove(commandEnv, writer, vid, collection, toDiskType, *toDataCenter, allLocations, volumeReplicas[uint32(vid)], *applyChange); err != nil {
+		if err = c.doVolumeTierMove(commandEnv, writer, vid, collection, toDiskType, *toDataCenter, allLocations, volumeReplicas[uint32(vid)], *replicationString, *applyChange); err != nil {
 			fmt.Printf("tier move volume %d: %v\n", vid, err)
 		}
 		allLocations = rotateDataNodes(allLocations)
@@ -317,13 +317,9 @@ func checkReplicaSet(locations []wdclient.Location, replicas []*VolumeReplica) e
 // checkReplicaCount fails when a volume has fewer replicas than its replication
 // asks for.
 func checkReplicaCount(replicas []*VolumeReplica) error {
-	want := 0
-	for _, r := range replicas {
-		replicaPlacement, err := super_block.NewReplicaPlacementFromByte(byte(r.info.ReplicaPlacement))
-		if err != nil {
-			return fmt.Errorf("replication of its replica on %s: %w", dataNodeUrl(r.location.dataNode), err)
-		}
-		want = max(want, replicaPlacement.GetCopyCount())
+	want, err := copiesAskedFor("", replicas)
+	if err != nil {
+		return err
 	}
 	if len(replicas) < want {
 		return fmt.Errorf("only %d of the %d replicas its replication asks for are registered; volume.fix.replication restores a lost one", len(replicas), want)
@@ -331,7 +327,40 @@ func checkReplicaCount(replicas []*VolumeReplica) error {
 	return nil
 }
 
-func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, collection string, toDiskType types.DiskType, toDataCenter string, allLocations []location, replicas []*VolumeReplica, applyChanges bool) (err error) {
+// copiesAskedFor is the copy count of -toReplication when given, otherwise the
+// largest one the replicas' replication asks for.
+func copiesAskedFor(replicationString string, replicas []*VolumeReplica) (want int, err error) {
+	if replicationString != "" {
+		replicaPlacement, err := super_block.NewReplicaPlacementFromString(replicationString)
+		if err != nil {
+			return 0, fmt.Errorf("parse replication %s: %w", replicationString, err)
+		}
+		return replicaPlacement.GetCopyCount(), nil
+	}
+	for _, r := range replicas {
+		replicaPlacement, err := super_block.NewReplicaPlacementFromByte(byte(r.info.ReplicaPlacement))
+		if err != nil {
+			return 0, fmt.Errorf("replication of its replica on %s: %w", dataNodeUrl(r.location.dataNode), err)
+		}
+		want = max(want, replicaPlacement.GetCopyCount())
+	}
+	return want, nil
+}
+
+// keptOnCompletion returns the target-tier replicas completing a move keeps:
+// ensureReplicationFulfilled keeps only the anchor when one copy is asked for.
+func keptOnCompletion(anchor *VolumeReplica, onTarget, replicas []*VolumeReplica, replicationString string) ([]*VolumeReplica, error) {
+	copies, err := copiesAskedFor(replicationString, replicas)
+	if err != nil {
+		return nil, err
+	}
+	if copies <= 1 {
+		return []*VolumeReplica{anchor}, nil
+	}
+	return onTarget, nil
+}
+
+func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, collection string, toDiskType types.DiskType, toDataCenter string, allLocations []location, replicas []*VolumeReplica, replicationString string, applyChanges bool) (err error) {
 	// find volume location
 	locations, found := commandEnv.MasterClient.GetLocationsClone(uint32(vid))
 	if !found {
@@ -348,9 +377,9 @@ func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer 
 	// anchors the move: skip the copy, only fulfill replication and clean up old replicas.
 	// The anchor must match both the target disk type AND (when set) the target data
 	// center, so a bare presence elsewhere never short-circuits a cross-DC move.
-	// Every replica on the target tier stays and the others are deleted, so each
-	// one that stays first receives what the others hold: on a local target tier a
-	// copy may lack needles they hold.
+	// The target-tier replicas it keeps stay and the others are deleted, so each
+	// kept one first receives what the others hold: on a local target tier a copy
+	// may lack needles they hold.
 	onTarget, _ := replicasOnTargetTier(replicas, toDiskType, toDataCenter)
 	for _, anchor := range onTarget {
 		anchorAddress := pb.NewServerAddressFromDataNode(anchor.location.dataNode)
@@ -358,7 +387,11 @@ func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer 
 		if !found {
 			continue
 		}
-		for _, r := range onTarget {
+		kept, keptErr := keptOnCompletion(anchor, onTarget, replicas, replicationString)
+		if keptErr != nil {
+			return fmt.Errorf("not completed, %w", keptErr)
+		}
+		for _, r := range kept {
 			if _, syncErr := volume_replica.SyncAndSelectBestReplica(
 				commandEnv.option.GrpcDialOption, vid, collection, locations, "", dataNodeUrl(r.location.dataNode), applyChanges, writer); syncErr != nil {
 				return fmt.Errorf("not completed, its replicas could not be reconciled into the one on %s: %w", r.location.dataNode.Id, syncErr)
