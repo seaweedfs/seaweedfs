@@ -207,7 +207,7 @@ func TestIntegrationStub_LifecycleCallbacks(t *testing.T) {
 		t.Fatalf("RouteLocalWrite during session: got %v want SessionLane", route)
 	}
 	waitBridgeLiveReady(t, bridge, "r1")
-	if err := bridge.PushLiveWrite("r1", liveLBA, liveLSN, liveData); err != nil {
+	if _, err := bridge.PushLiveWrite("r1", liveLBA, liveLSN, liveData); err != nil {
 		t.Fatalf("PushLiveWrite: %v", err)
 	}
 
@@ -312,7 +312,7 @@ func TestIntegrationStub_ReceiverFailsEarly_SenderUnblocks(t *testing.T) {
 	}
 
 	// PushLiveWrite after Run returns should error (sealed by defer).
-	pushErr := bridge.PushLiveWrite("r1", 0, 1, []byte{})
+	_, pushErr := bridge.PushLiveWrite("r1", 0, 1, []byte{})
 	if pushErr == nil {
 		t.Error("PushLiveWrite after Run returns: want error (no active sender)")
 	}

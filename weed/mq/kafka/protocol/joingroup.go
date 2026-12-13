@@ -554,7 +554,7 @@ func (h *Handler) parseJoinGroupRequest(data []byte, apiVersion uint16) (*JoinGr
 		offset += 4
 	}
 
-	protocols := make([]GroupProtocol, 0, protocolsCount)
+	protocols := make([]GroupProtocol, 0)
 
 	for i := uint32(0); i < protocolsCount && offset < len(data); i++ {
 		// Parse protocol name

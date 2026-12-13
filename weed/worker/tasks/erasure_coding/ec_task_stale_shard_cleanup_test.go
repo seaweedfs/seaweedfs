@@ -325,7 +325,7 @@ func sendShardViaReceiveFile(
 			},
 		},
 	}); err != nil {
-		return err
+		return erasure_coding.ReceiveFileSendError(stream, err)
 	}
 
 	buf := make([]byte, 32*1024)
@@ -337,7 +337,7 @@ func sendShardViaReceiveFile(
 					FileContent: buf[:n],
 				},
 			}); err != nil {
-				return err
+				return erasure_coding.ReceiveFileSendError(stream, err)
 			}
 		}
 		if readErr == io.EOF {

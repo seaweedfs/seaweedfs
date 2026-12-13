@@ -381,7 +381,7 @@ func TestDualLane_EngineDrivenRebuild_WithPushLiveDuringSession(t *testing.T) {
 		// primary's WAL. So the live LSN reaches replica via the
 		// drain path, not the direct-emit path.
 		if bridgeLiveReadyOrClosed(br, coordRID) {
-			if err := br.PushLiveWrite(coordRID, liveLBA, liveLSN, liveData); err != nil && !pushRaceOutcome(err) {
+			if _, err := br.PushLiveWrite(coordRID, liveLBA, liveLSN, liveData); err != nil && !pushRaceOutcome(err) {
 				t.Fatalf("PushLiveWrite: %v", err)
 			}
 		}
@@ -511,6 +511,9 @@ func TestPillar3Slice2_EngineDriven_SameLBAArbitration(t *testing.T) {
 		// Recycle LSN 1: the empty replica's next LSN is no longer in the
 		// WAL (R + 1 < S), so its recovery is a rebuild, not a catch-up.
 		c.Primary().Store.AdvanceWALTail(2)
+		// Armed before the assignment: its own probe may start the rebuild,
+		// whose base read of LBA 5 is the one held.
+		hold.armed.Store(true)
 
 		a := c.Adapter(0)
 
@@ -527,7 +530,6 @@ func TestPillar3Slice2_EngineDriven_SameLBAArbitration(t *testing.T) {
 		if !ok || br == nil {
 			t.Fatal("BlockExecutor missing dual-lane PrimaryBridge")
 		}
-		hold.armed.Store(true) // only the rebuild's base read of LBA 5 is held
 
 		c.DriveProbeResult(0, adapter.ProbeResult{
 			ReplicaID:         "replica-0",
@@ -568,7 +570,7 @@ func TestPillar3Slice2_EngineDriven_SameLBAArbitration(t *testing.T) {
 				t.Fatalf("RouteLocalWrite during session lba=%d lsn=%d: got %v want RouteSessionLane",
 					lba, lsn, rt)
 			}
-			if err := br.PushLiveWrite(coordRID, lba, lsn, data); err != nil {
+			if _, err := br.PushLiveWrite(coordRID, lba, lsn, data); err != nil {
 				t.Fatalf("PushLiveWrite lba=%d lsn=%d: %v", lba, lsn, err)
 			}
 			bRefs[lba] = data

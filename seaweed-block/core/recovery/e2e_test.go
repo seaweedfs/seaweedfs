@@ -186,7 +186,7 @@ func TestE2E_RebuildWithLiveWritesDuringSession(t *testing.T) {
 		if route != RouteSessionLane {
 			t.Fatalf("during DrainingHistorical: expected RouteSessionLane, got %v", route)
 		}
-		if err := sender.PushLiveWrite(lba, lsn, data); err != nil {
+		if _, err := sender.PushLiveWrite(lba, lsn, data); err != nil {
 			t.Fatalf("PushLiveWrite: %v", err)
 		}
 	}
@@ -293,7 +293,7 @@ func TestE2E_BridgingBacklogDrainsPastTargetBand(t *testing.T) {
 		lba := 10 + i
 		data := formulaPayload(lba, epoch, blockSize)
 		lsn, _ := primary.Write(lba, data)
-		if err := sender.PushLiveWrite(lba, lsn, data); err != nil {
+		if _, err := sender.PushLiveWrite(lba, lsn, data); err != nil {
 			t.Fatalf("PushLiveWrite (pre-Run): %v", err)
 		}
 	}
@@ -496,7 +496,7 @@ func TestE2E_PushLiveWriteAtomicSeal(t *testing.T) {
 				if err != nil {
 					continue
 				}
-				if pushErr := sender.PushLiveWrite(lba, lsn, data); pushErr == nil {
+				if _, pushErr := sender.PushLiveWrite(lba, lsn, data); pushErr == nil {
 					acceptedMu.Lock()
 					acceptedSet[lba] = data
 					acceptedMu.Unlock()

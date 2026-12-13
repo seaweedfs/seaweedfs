@@ -188,6 +188,14 @@ func TestPublishObjectEventToTheRuleItMatches(t *testing.T) {
 	}
 }
 
+func TestPublishObjectEventReportsTheConfiguredRegion(t *testing.T) {
+	s3a := &S3ApiServer{option: &S3ApiServerOption{Region: "eu-west-1"}}
+	publisher := withNotifications(t, s3a, &BucketConfig{})
+	r := httptest.NewRequest(http.MethodPut, "/b/in/x", nil)
+	s3a.publishObjectEvent(r, s3notification.Event{Name: s3notification.EventObjectCreatedPut, Bucket: "b", Key: "in/x", LogTsNs: 1})
+	require.Equal(t, "eu-west-1", publishedRecords(t, publisher)["created-in"].Region)
+}
+
 func TestPublishObjectEventIgnoresAClientSentAccountHeader(t *testing.T) {
 	s3a := &S3ApiServer{option: &S3ApiServerOption{}}
 	publisher := withNotifications(t, s3a, &BucketConfig{})

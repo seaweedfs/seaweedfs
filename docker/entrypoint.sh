@@ -1,9 +1,20 @@
 #!/bin/sh
 
+# The first argument that is not a flag, e.g. mount in "-v=4 mount ...".
+weedCommand() {
+  for arg in "$@"; do
+    case "$arg" in
+      -*) ;;
+      *) echo "$arg"; return ;;
+    esac
+  done
+}
+
 # Fix permissions for mounted volumes
 # If /data is mounted from host, it might have different ownership
 # Fix this by ensuring seaweed user owns the directory
-if [ "$(id -u)" = "0" ]; then
+# weed mount keeps root: the FUSE mount itself needs it.
+if [ "$(id -u)" = "0" ] && [ "$(weedCommand "$@")" != "mount" ]; then
   # Running as root, check and fix permissions if needed
   SEAWEED_UID=$(id -u seaweed)
   SEAWEED_GID=$(id -g seaweed)

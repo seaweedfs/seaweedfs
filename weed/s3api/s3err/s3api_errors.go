@@ -24,6 +24,7 @@ type RESTErrorResponse struct {
 	RequestID  string   `xml:"RequestId" json:"RequestId"`
 	Key        string   `xml:"Key,omitempty" json:"Key,omitempty"`
 	BucketName string   `xml:"BucketName,omitempty" json:"BucketName,omitempty"`
+	Region     string   `xml:"Region,omitempty" json:"Region,omitempty"`
 
 	// Underlying HTTP status code for the returned error
 	StatusCode int `xml:"-" json:"-"`
@@ -186,6 +187,9 @@ const (
 	ErrMalformedACL
 	// An in-place update of an object met another write of it on every attempt.
 	ErrOperationAborted
+	// The SigV4 credential scope names a region other than the configured one.
+	ErrAuthorizationHeaderWrongRegion
+	ErrAuthorizationQueryWrongRegion
 )
 
 // Error message constants for checksum validation
@@ -798,6 +802,17 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrMalformedACL: {
 		Code:           "MalformedACLError",
 		Description:    "The XML you provided was not well-formed or did not validate against our published schema.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+
+	ErrAuthorizationHeaderWrongRegion: {
+		Code:           "AuthorizationHeaderMalformed",
+		Description:    "The authorization header is malformed; the region is wrong",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrAuthorizationQueryWrongRegion: {
+		Code:           "AuthorizationQueryParametersError",
+		Description:    "Error parsing the X-Amz-Credential parameter; the region is wrong",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 }

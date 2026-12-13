@@ -18,22 +18,20 @@ import (
 
 // acquireRenamePathLocks holds both paths across commit and notification so a
 // fenced lookup cannot read renamed state under a fence preceding its events.
-// Path order avoids deadlock with a reverse rename; descendants are not
-// locked. The returned func releases both.
+// Path order avoids deadlock with a reverse rename. A create below either
+// path takes that path's lock shared and so waits; the returned func releases.
 func (fs *FilerServer) acquireRenamePathLocks(intention string, oldPath, newPath util.FullPath) func() {
-	firstPath, secondPath := oldPath, newPath
-	if secondPath < firstPath {
-		firstPath, secondPath = secondPath, firstPath
-	}
-	firstLock := fs.entryLockTable.AcquireLock(intention, firstPath, util.ExclusiveLock)
-	if secondPath == firstPath {
-		return func() { fs.entryLockTable.ReleaseLock(firstPath, firstLock) }
-	}
-	secondLock := fs.entryLockTable.AcquireLock(intention, secondPath, util.ExclusiveLock)
-	return func() {
-		fs.entryLockTable.ReleaseLock(secondPath, secondLock)
-		fs.entryLockTable.ReleaseLock(firstPath, firstLock)
-	}
+	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, intention, oldPath, newPath)
+	return unlock
+}
+
+// lockEntryCreate takes the entry lock of a path about to be written and,
+// shared, those of its ancestors: a rename or a delete holds its directory's
+// lock, so the entry lands before it and goes with the directory, or after it.
+// waited reports the second: the directory may be gone, so the entry's
+// parents are made even for a caller that asked to skip them.
+func (fs *FilerServer) lockEntryCreate(intention string, path util.FullPath) (unlock func(), waited bool) {
+	return filer.LockEntryPaths(fs.entryLockTable, intention, "", path)
 }
 
 func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest) (*filer_pb.AtomicRenameEntryResponse, error) {
@@ -70,6 +68,9 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	}
 
 	defer fs.acquireRenamePathLocks("AtomicRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))()
+	if err := checkScopeAncestors(ctx, "AtomicRenameEntry", string(newParent.Child(req.NewName))); err != nil {
+		return nil, err
+	}
 	fs.filer.FetchMissingRemoteParents(ctx, newParent.Child(req.NewName))
 
 	// a SQL store keeps the transaction in the context and refuses calls
@@ -157,6 +158,9 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	}
 
 	defer fs.acquireRenamePathLocks("StreamRenameEntry", oldParent.Child(req.OldName), newParent.Child(req.NewName))()
+	if err := checkScopeAncestors(ctx, "StreamRenameEntry", string(newParent.Child(req.NewName))); err != nil {
+		return err
+	}
 	fs.filer.FetchMissingRemoteParents(ctx, newParent.Child(req.NewName))
 	if req.FailIfTargetExists {
 		// Set here, after the forward above: a rename the owner makes is

@@ -206,7 +206,7 @@ func TestC2_NoGapDenseLSNEdge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("realtime Write: %v", err)
 	}
-	if err := s.NotifyAppend(99, lsn, makeBytesC2(64, 0x99)); err != nil {
+	if _, err := s.NotifyAppend(99, lsn, makeBytesC2(64, 0x99)); err != nil {
 		t.Fatalf("NotifyAppend: %v", err)
 	}
 
@@ -265,7 +265,7 @@ func TestC2_DenseLSNEdge_TimerWinsRace_ShipsOnce(t *testing.T) {
 	// The timer ships the new entry on its own (§6.8 #4: no dependence on NotifyAppend).
 	waitFor("ship the new entry", func() bool { return rec.Count() == 11 })
 
-	if err := s.NotifyAppend(99, lsn, makeBytesC2(64, 0x99)); err != nil {
+	if _, err := s.NotifyAppend(99, lsn, makeBytesC2(64, 0x99)); err != nil {
 		t.Fatalf("NotifyAppend after timer shipped lsn %d: %v", lsn, err)
 	}
 	emits := rec.Snapshot()

@@ -683,7 +683,7 @@ func updatedEntryKey(key, newParentPath string, newEntry *filer_pb.Entry) string
 
 func chooseUpdateAction(existing, oldEntry, incoming *filer_pb.Entry) updateAction {
 	exNs, inNs := getEntryMtimeNs(existing), getEntryMtimeNs(incoming)
-	if exNs > inNs {
+	if exNs > inNs && !holdsReplayedPredecessor(existing, oldEntry) {
 		// Destination is strictly newer: incoming is a stale/out-of-order replay of
 		// an older source version, so never roll the destination back to it — even
 		// when the newer destination is smaller (a legitimate truncate). A newer copy
@@ -715,6 +715,30 @@ func chooseUpdateAction(existing, oldEntry, incoming *filer_pb.Entry) updateActi
 		}
 	}
 	return updateNormal
+}
+
+// holdsReplayedPredecessor reports whether the destination is exactly the source
+// version the incoming event was derived from (its oldEntry): same mtime, same
+// size, and the same chunks (or the same inline content). Then the event is the
+// direct successor of what the destination holds, not an out-of-order replay,
+// even when it moves mtime backwards. A mount writes one rewrite as several
+// events — truncate and resize stamped with the current time, then the data
+// stamped with the time the client asked for — and cp -p, rsync -t, robocopy
+// and Samba ask for the source file's older time. Skipping that last event on
+// mtime alone leaves the destination with the right size and no chunks, or with
+// the previous bytes. A destination that moved on by itself (a newer local write
+// on the other side of a two-way sync) does not match oldEntry and is still kept.
+func holdsReplayedPredecessor(existing, oldEntry *filer_pb.Entry) bool {
+	if existing == nil || oldEntry == nil {
+		return false
+	}
+	if getEntryMtimeNs(existing) != getEntryMtimeNs(oldEntry) {
+		return false
+	}
+	if existing.GetAttributes().GetFileSize() != oldEntry.GetAttributes().GetFileSize() {
+		return false
+	}
+	return destinationMatchesReference(existing, oldEntry)
 }
 
 // destinationHoldsContent reports whether the destination already holds exactly
