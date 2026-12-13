@@ -2,6 +2,7 @@ package s3err
 
 import (
 	"bytes"
+	"encoding/xml"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -164,4 +165,41 @@ func TestSlowDownResponseCarriesRetryAfter(t *testing.T) {
 		// show in rr.Header() but never reach the client.
 		assert.Equal(t, tc.want, rr.Result().Header.Get("Retry-After"), "Retry-After for %s", GetAPIError(tc.code).Code)
 	}
+}
+
+func TestWrongRegionErrorNamesTheRegion(t *testing.T) {
+	SetRegion("eu-west-1")
+	t.Cleanup(func() { SetRegion("") })
+
+	for _, tc := range []struct {
+		code    ErrorCode
+		s3Code  string
+		message string
+	}{
+		{ErrAuthorizationHeaderWrongRegion, "AuthorizationHeaderMalformed", "The authorization header is malformed; the region is wrong; expecting 'eu-west-1'"},
+		{ErrAuthorizationQueryWrongRegion, "AuthorizationQueryParametersError", "Error parsing the X-Amz-Credential parameter; the region is wrong; expecting 'eu-west-1'"},
+	} {
+		t.Run(tc.s3Code, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			WriteErrorResponse(rr, httptest.NewRequest(http.MethodPut, "/pgbackup/wal", nil), tc.code)
+
+			assert.Equal(t, http.StatusBadRequest, rr.Code)
+			assert.Equal(t, "eu-west-1", rr.Header().Get(BucketRegionHeader))
+			var body RESTErrorResponse
+			assert.NoError(t, xml.Unmarshal(rr.Body.Bytes(), &body))
+			assert.Equal(t, tc.s3Code, body.Code)
+			assert.Equal(t, "eu-west-1", body.Region)
+			assert.Equal(t, tc.message, body.Message)
+		})
+	}
+}
+
+func TestOtherErrorsCarryNoRegion(t *testing.T) {
+	SetRegion("eu-west-1")
+	t.Cleanup(func() { SetRegion("") })
+
+	rr := httptest.NewRecorder()
+	WriteErrorResponse(rr, httptest.NewRequest(http.MethodGet, "/bucket/key", nil), ErrSignatureDoesNotMatch)
+	assert.Empty(t, rr.Header().Get(BucketRegionHeader))
+	assert.NotContains(t, rr.Body.String(), "<Region>")
 }

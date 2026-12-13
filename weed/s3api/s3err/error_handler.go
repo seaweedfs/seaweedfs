@@ -3,10 +3,12 @@ package s3err
 import (
 	"bytes"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go/private/protocol/xml/xmlutil"
@@ -22,7 +24,28 @@ const (
 	MimeXML  mimeType = "application/xml"
 
 	errorResponseBodyDrainTimeout = 30 * time.Second
+
+	// BucketRegionHeader carries the region a client must sign for; SDKs read
+	// it to re-sign a request they sent with the wrong one.
+	BucketRegionHeader = "x-amz-bucket-region"
 )
+
+var region atomic.Pointer[string]
+
+// SetRegion sets the region this gateway serves, named in wrong-region errors.
+func SetRegion(r string) { region.Store(&r) }
+
+// Region is the region this gateway serves, empty when none is configured.
+func Region() string {
+	if r := region.Load(); r != nil {
+		return *r
+	}
+	return ""
+}
+
+func isWrongRegion(errorCode ErrorCode) bool {
+	return errorCode == ErrAuthorizationHeaderWrongRegion || errorCode == ErrAuthorizationQueryWrongRegion
+}
 
 func WriteAwsXMLResponse(w http.ResponseWriter, r *http.Request, statusCode int, result interface{}) {
 	var bytesBuffer bytes.Buffer
@@ -65,6 +88,9 @@ func WriteErrorResponseWithMessage(w http.ResponseWriter, r *http.Request, error
 		// waits instead of retrying straight into the overload.
 		w.Header().Set("Retry-After", "1")
 	}
+	if isWrongRegion(errorCode) {
+		w.Header().Set(BucketRegionHeader, errorResponse.Region)
+	}
 	WriteXMLResponse(w, r, apiError.HTTPStatusCode, errorResponse)
 	PostLog(r, apiError.HTTPStatusCode, errorCode)
 }
@@ -79,7 +105,12 @@ func ErrorResponseFor(r *http.Request, errorCode ErrorCode) RESTErrorResponse {
 	if strings.HasPrefix(object, "/") {
 		object = object[1:]
 	}
-	return getRESTErrorResponse(GetAPIError(errorCode), r.URL.Path, bucket, object, reqID)
+	resp := getRESTErrorResponse(GetAPIError(errorCode), r.URL.Path, bucket, object, reqID)
+	if isWrongRegion(errorCode) {
+		resp.Region = Region()
+		resp.Message += fmt.Sprintf("; expecting '%s'", resp.Region)
+	}
+	return resp
 }
 
 // StartStreamingResponse sends the status line and the headers every response
