@@ -347,9 +347,22 @@ func fiveSecondBatchSnapshotDelete(t *testing.T, beforeBegin bool) {
 				}
 			}
 		}()
-		res, _, err := cleanVia(ctx, cat, ref, cleanHolder)
-		if err != nil {
-			t.Fatal(err)
+		// A publication between a batch's HEAD read and its begin refuses that
+		// batch with no effect and ends the pass; the next pass retries. Three
+		// refused passes then a held one bound it, so a fifth pass is a failure.
+		var res CleanResult
+		for pass := 1; ; pass++ {
+			got, _, err := cleanVia(ctx, cat, ref, cleanHolder)
+			res.Removed += got.Removed
+			res.Roots += got.Roots
+			res.Segments += got.Segments
+			res.Lists += got.Lists
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, layout.ErrPrecondition) || cat.cleaningCursor(ref).refusals == 0 || pass == 4 {
+				t.Fatalf("pass %d: %v (refusals=%d)", pass, err, cat.cleaningCursor(ref).refusals)
+			}
 		}
 		if hook != nil && (!hook.fired || hook.err != nil) {
 			t.Fatalf("delete before the batch's begin: fired=%v err=%v", hook.fired, hook.err)
@@ -358,9 +371,10 @@ func fiveSecondBatchSnapshotDelete(t *testing.T, beforeBegin bool) {
 			t.Fatalf("concurrent snapshot delete: %v; max session hold=%v", err, observed.maxHold)
 		}
 		t.Logf("max session hold=%v; concurrent delete completed at=%v; slow removals=%d", observed.maxHold, deletedAt.Sub(started), observed.deletes)
-		if observed.maxHold > 5050*time.Millisecond || deletedAt.Sub(started) >= 30*time.Second || observed.deletes != 1000 || res.Removed != 1000 {
+		if observed.maxHold > 5050*time.Millisecond || deletedAt.Sub(started) >= 30*time.Second || observed.deletes != 1000 || res.Removed-res.Roots-res.Segments-res.Lists != 1000 {
 			// CleanResult has aggregate removals; all seeded slow deletions must
 			// finish even when a timer cuts a short final page into more batches.
+			// A rerun pass may also retire the delete's consumed intent list.
 			t.Fatalf("hold=%v delete at=%v slow removals=%d result=%+v", observed.maxHold, deletedAt.Sub(started), observed.deletes, res)
 		}
 		live := layout.NameChunk(1, bytes.Repeat([]byte{7}, 4096))
