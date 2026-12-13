@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -99,35 +100,77 @@ func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 		if runtime.GOOS != "linux" {
 			err = errors.New("process startup arguments require this Linux host")
 		} else {
-			f, e := os.Open("/proc/" + pid + "/cmdline")
-			err = e
-			gone = errors.Is(e, os.ErrNotExist)
-			if err == nil {
-				raw, err = io.ReadAll(io.LimitReader(f, bundleSourceLimit+1))
-				f.Close()
-			}
-			if len(raw) > bundleSourceLimit {
-				raw = nil
-				err = errors.New("process arguments exceed collection bound")
-			}
+			raw, gone, err = readBundleProcessArgs(ctx, pid)
 		}
 		var data []byte
-		if len(raw) == 0 && err == nil {
-			err = errors.New("process has no startup arguments")
-		}
 		if err == nil {
-			data, err = json.Marshal(strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00"))
+			data, err = json.Marshal(bundleProcessArgs(raw))
 		}
 		name := fmt.Sprintf("process-%03d-flags.json", i+1)
-		// A process that is gone, or an empty command line (a kernel thread),
-		// holds nothing to discover; any other failure left the arguments
-		// unread (over the bound, unreadable, not this Linux host).
-		if err != nil && !gone && !(len(raw) == 0 && err.Error() == "process has no startup arguments") {
+		// A process that is gone holds nothing to discover. Any other
+		// failure left its credentials unshown: arguments unread (over the
+		// bound, unreadable, not this Linux host), or read before the
+		// process ran a product program (errBundleArgsNotProduct).
+		if err != nil && !gone {
 			b.unproven(name)
 		}
 		if err != nil {
+			data = nil
 			err = errors.New("process startup arguments unavailable")
 		}
 		b.addSource(name, data, err, true)
+	}
+}
+
+// bundleProductPrograms are the programs whose startup arguments carry the
+// product's credentials. A selected process shows them only while it runs
+// one: right after an exec its command line reads empty, and a wrapper that
+// has not exec'd yet holds another program's arguments.
+var bundleProductPrograms = map[string]bool{
+	"blockvolume": true,
+	"blockmaster": true,
+	"blockcsi":    true,
+	"sw-block":    true,
+}
+
+// bundleArgsWait bounds how long a selected process may take to show a
+// product program's arguments (an exec in progress, a wrapper about to exec).
+const bundleArgsWait = 2 * time.Second
+
+var errBundleArgsNotProduct = errors.New("process does not run a product program")
+
+func bundleProcessArgs(raw []byte) []string {
+	return strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+}
+
+// readBundleProcessArgs reads pid's command line until it shows a product
+// program, for at most bundleArgsWait (and the collection's budget). gone
+// reports a process that does not exist.
+func readBundleProcessArgs(ctx context.Context, pid string) (raw []byte, gone bool, err error) {
+	deadline := time.Now().Add(bundleArgsWait)
+	for {
+		f, e := os.Open("/proc/" + pid + "/cmdline")
+		if e != nil {
+			return nil, errors.Is(e, os.ErrNotExist), e
+		}
+		raw, err = io.ReadAll(io.LimitReader(f, bundleSourceLimit+1))
+		f.Close()
+		if err != nil {
+			return nil, false, err
+		}
+		if len(raw) > bundleSourceLimit {
+			return nil, false, errors.New("process arguments exceed collection bound")
+		}
+		if len(raw) > 0 && bundleProductPrograms[filepath.Base(bundleProcessArgs(raw)[0])] {
+			return raw, false, nil
+		}
+		if !time.Now().Before(deadline) {
+			return nil, false, errBundleArgsNotProduct
+		}
+		select {
+		case <-ctx.Done():
+			return nil, false, errBundleArgsNotProduct
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 }
