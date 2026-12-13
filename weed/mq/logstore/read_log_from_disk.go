@@ -279,12 +279,7 @@ func newLogReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Parti
 
 			// Try to get data from cache first
 			cacheKey := fmt.Sprintf("%s/%s/%d/%s", t.Name, p.String(), p.RangeStart, chunk.FileId)
-			if cachedData, _, found := fileCache.Get(cacheKey); found {
-				if cachedData == nil {
-					// Negative cache hit - data doesn't exist
-					continue
-				}
-				// Positive cache hit - data exists
+			if cachedData, _, found := fileCache.Get(cacheKey); found && cachedData != nil {
 				var chunkTsNs int64
 				chunkTsNs, isDone, err = eachChunkFn(cachedData, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased)
 				processedTsNs = max(processedTsNs, chunkTsNs)
@@ -327,8 +322,7 @@ func newLogReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Parti
 				}
 			}
 			if !processed {
-				// Store negative cache entry - data doesn't exist or all URLs failed
-				fileCache.Put(cacheKey, nil, startOffset)
+				// not cached: a failed fetch is usually transient, and the retry must read it
 				glog.V(1).Infof("no data processed for %s %s - all URLs failed", entry.Name, chunk.FileId)
 				err = fmt.Errorf("no data processed for %s %s", entry.Name, chunk.FileId)
 				return
