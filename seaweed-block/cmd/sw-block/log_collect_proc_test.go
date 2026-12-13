@@ -154,7 +154,7 @@ func TestReadBundleProcessDiscoversEveryValueOfARepeatedName(t *testing.T) {
 func TestBundleRedactorDecodesEscapedValues(t *testing.T) {
 	for _, c := range []struct{ text, decoded string }{
 		{`token="ab\"cd"`, `ab"cd`},
-		{`token="caf\u00e9-x"`, "café-x"},
+		{`token="xy\u00e9z-w"`, "xyéz-w"},
 		{`token="t\x41b"`, "tAb"},
 	} {
 		r := &bundleRedactor{secrets: map[string]bool{}}
