@@ -7,33 +7,34 @@ import (
 	"testing"
 	"time"
 
-	"github.com/seaweedfs/seaweed-block/core/adapter"
 	"github.com/seaweedfs/seaweed-block/core/engine"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/transport"
 )
 
-// A survivor that attaches to a promoted primary only after the flusher has
-// checkpointed past the inherited entries must be caught up, not rebuilt:
-// the default recovery mode refuses a rebuild, and a Sync could then never
-// be acknowledged after the failover. Real stores on both sides:
+// A survivor that attaches to a promoted primary after the flusher has
+// checkpointed everything it inherited must be caught up, not rebuilt: the
+// default recovery mode refuses a rebuild, and a Sync could then never be
+// acknowledged after the failover. Real stores on both sides:
 //
-//  1. Both hold lsns 1..3 of epoch 1; the primary is promoted at epoch 2
-//     and writes its epoch-start entry (lsn 4) with no peer attached.
-//  2. The flusher runs for over a second (a forced flush).
-//  3. The survivor is probed: the engine's decision from (R, S, H) must be
-//     catch-up.
-//  4. It is caught up and attached; with no guest Sync, the volume's own
-//     barrier acknowledges the entry and the checkpoint passes it; a guest
-//     Sync is then acknowledged too.
+//  1. Both hold lsns 1..3 of epoch 1; the primary has checkpointed all three
+//     (an idle survivor: its WAL's oldest retained LSN is 4), is promoted at
+//     epoch 2 and writes its epoch-start entry (lsn 4) with no peer attached.
+//  2. The flusher runs; the hold keeps the checkpoint below the entry.
+//  3. The survivor attaches (behind the frontier, not counted) and is probed
+//     through its peer's executor: the engine's decision from (R, S, H) must
+//     be catch-up.
+//  4. The catch-up the engine commands (FromLSN = R + 1) completes as the
+//     host completes it; with no guest Sync the volume's own barrier
+//     acknowledges the entry and the checkpoint passes it; a guest Sync is
+//     acknowledged too.
 //
-// Skipped until the catch-up start contract is settled in its own change:
-// the engine emits FromLSN = R + 1 while the recovery lane states the LSN
-// the catch-up starts after (the replica requires its durable end) and the
-// sender scans from that LSN inclusive, so against a WAL store replica the
-// catch-up is refused either way.
+// Skipped until two separate changes land: the catch-up lane start (the
+// engine's FromLSN is the first LSN to send, the lane states the one before)
+// and the recovery classifier's boundary (with R + 1 retained, S = R + 1 is
+// a catch-up, not a rebuild).
 func TestAPeerAttachingAfterAFlushIsCaughtUpBehindTheEpochStartEntry(t *testing.T) {
-	t.Skip("parked: the catch-up start contract (engine FromLSN vs the recovery lane's start) is fixed separately")
+	t.Skip("parked: needs the catch-up lane start fix and the recovery classifier's retained-tail boundary (a survivor at R with S = R + 1 retained is caught up)")
 	const blockSize = 4096
 	dir := t.TempDir()
 	primary, err := storage.CreateWALStore(filepath.Join(dir, "p.wal"), 64, blockSize)
@@ -86,6 +87,14 @@ func TestAPeerAttachingAfterAFlushIsCaughtUpBehindTheEpochStartEntry(t *testing.
 	if err := v.RebaseShipToStore(); err != nil {
 		t.Fatal(err)
 	}
+	// The common promotion: an idle survivor has checkpointed everything it
+	// holds (checkpoint = its end, the WAL's oldest retained LSN one past it).
+	for end := time.Now().Add(10 * time.Second); primary.CheckpointLSN() < 3 && time.Now().Before(end); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if cp := primary.CheckpointLSN(); cp != 3 {
+		t.Fatalf("checkpoint %d before the promotion; want 3 (everything inherited)", cp)
+	}
 	start, err := v.WriteEpochStart(context.Background(), 2)
 	if err != nil || start != 4 {
 		t.Fatalf("WriteEpochStart = %d, %v; want lsn 4", start, err)
@@ -101,10 +110,19 @@ func TestAPeerAttachingAfterAFlushIsCaughtUpBehindTheEpochStartEntry(t *testing.
 		t.Fatal("the flusher checkpointed nothing in 10s")
 	}
 
-	// 3. The survivor's (R, S, H) through a real probe; the engine decides.
-	exec := transport.NewBlockExecutor(primary, addr)
-	exec.SetEpochTable(primaryTable)
-	pr := exec.Probe("r2", addr, addr, 99, 2, 1)
+	// 3. The survivor attaches (behind the frontier, it is not counted) and
+	// is probed through its peer's executor; the engine decides from
+	// (R, S, H).
+	if err := v.UpdateReplicaSet(1, []ReplicaTarget{targetFor("r2", addr, 2, 1)}); err != nil {
+		t.Fatalf("UpdateReplicaSet: %v", err)
+	}
+	v.mu.Lock()
+	peer, exec := v.peers["r2"], v.executors["r2"]
+	v.mu.Unlock()
+	if peer == nil || exec == nil {
+		t.Fatal("the survivor was not attached")
+	}
+	pr := exec.Probe("r2", addr, addr, 90, 2, 1)
 	if !pr.Success {
 		t.Fatalf("probe failed: %s", pr.FailReason)
 	}
@@ -117,29 +135,35 @@ func TestAPeerAttachingAfterAFlushIsCaughtUpBehindTheEpochStartEntry(t *testing.
 		t.Fatalf("decision %s for a survivor at the inherited end; want catch_up (a rebuild is refused in the default recovery mode)", decision)
 	}
 
-	// 4. Caught up, attached, and a Sync is acknowledged.
-	closed := make(chan adapter.SessionCloseResult, 1)
-	exec.SetOnSessionStart(func(adapter.SessionStartResult) {})
-	exec.SetOnSessionClose(func(r adapter.SessionCloseResult) { closed <- r })
-	// The lane states the LSN the catch-up starts after: the survivor's R.
-	if err := exec.StartCatchUp("r2", 100, 2, 1, pr.ReplicaFlushedLSN, pr.PrimaryHeadLSN); err != nil {
-		t.Fatalf("StartCatchUp: %v", err)
+	// 4. The catch-up the engine commands (FromLSN = R + 1), completed as the
+	// host completes it (the peer's live session is refreshed above it);
+	// with no guest Sync, the volume's own barrier then acknowledges the
+	// entry and the checkpoint passes it; a guest Sync is acknowledged too.
+	const session = 100
+	req := RuntimeRecoveryRequest{
+		ReplicaID: "r2", TargetDataAddr: addr, SessionID: session, Epoch: 2, EndpointVersion: 1,
+		FromLSN: pr.ReplicaFlushedLSN + 1, FrontierHintLSN: pr.PrimaryHeadLSN,
 	}
-	select {
-	case r := <-closed:
-		if !r.Success || r.AchievedLSN < start {
-			t.Fatalf("catch-up closed %+v; want success through %d", r, start)
+	if err := v.StartRuntimeRecovery(context.Background(), req); err != nil {
+		t.Fatalf("StartRuntimeRecovery: %v", err)
+	}
+	var st RuntimeRecoveryStatus
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if st, err = v.RuntimeRecoveryStatus(context.Background(), req); err == nil && st.State != "" && st.State != "running" && st.State != "pending" {
+			break
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("catch-up did not close in 10s")
 	}
-	if err := v.UpdateReplicaSet(1, []ReplicaTarget{targetFor("r2", addr, 2, 1)}); err != nil {
-		t.Fatalf("UpdateReplicaSet: %v", err)
+	t.Logf("catch-up status %+v", st)
+	if st.AchievedLSN < start {
+		t.Fatalf("catch-up status %+v; want completed through %d", st, start)
 	}
-	v.mu.Lock()
-	state := v.peers["r2"].State()
-	v.mu.Unlock()
-	if state != ReplicaHealthy {
+	if err := peer.RefreshLiveShipSessionAfter(session, st.AchievedLSN, "recovery session completed"); err != nil {
+		t.Fatalf("RefreshLiveShipSessionAfter: %v", err)
+	}
+	healCtx, healCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	peer.HealIfInSync(healCtx, "recovery session completed")
+	healCancel()
+	if state := peer.State(); state != ReplicaHealthy {
 		t.Fatalf("peer state %s after the catch-up; want healthy", state)
 	}
 	deadline = time.Now().Add(10 * time.Second)
