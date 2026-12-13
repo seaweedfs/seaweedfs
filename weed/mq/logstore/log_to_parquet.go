@@ -546,7 +546,7 @@ func IterateLogEntries(filerClient filer_pb.FilerClient, logFile *filer_pb.Entry
 		logEntry, err := iter.Next()
 		if err == io.EOF {
 			if iter.Skipped() {
-				return fmt.Errorf("%s has a chunk that stayed missing", logFile.Name)
+				return fmt.Errorf("%s could not be read to its end", logFile.Name)
 			}
 			return nil
 		}

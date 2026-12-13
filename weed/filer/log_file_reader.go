@@ -131,9 +131,16 @@ func (iter *LogFileIterator) Next() (*filer_pb.LogEntry, error) {
 	return nil, io.EOF
 }
 
-// Skipped reports whether Next ended the file early, at a chunk that stayed missing.
+// Skipped reports whether Next ended the file early, at a chunk that stayed
+// missing or a record the file cuts short.
 func (iter *LogFileIterator) Skipped() bool {
 	return iter.skipped
+}
+
+func (iter *LogFileIterator) cutShort() error {
+	glog.Warningf("%s ends inside a record", iter.filePath)
+	iter.skipped = true
+	return io.EOF
 }
 
 // getNext will return io.EOF when done
@@ -146,6 +153,9 @@ func (iter *LogFileIterator) getNext() (logEntry *filer_pb.LogEntry, err error) 
 		n, err = iter.r.Read(iter.sizeBuf)
 		if err == io.EOF {
 			missingLogVolumes.found(iter.filePath)
+			if n > 0 {
+				err = iter.cutShort()
+			}
 		}
 		if err != nil {
 			return
@@ -159,6 +169,9 @@ func (iter *LogFileIterator) getNext() (logEntry *filer_pb.LogEntry, err error) 
 		}
 		entryData := make([]byte, size)
 		n, err = iter.r.Read(entryData)
+		if err == io.EOF && n < int(size) {
+			err = iter.cutShort()
+		}
 		if err != nil {
 			return
 		}
