@@ -566,6 +566,11 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	glog.V(4).Infof("dir Rename %s => %s", oldPath, newPath)
 
+	// Held before the DLM locks, the order a create below it takes them in.
+	if oldEntry != nil && oldEntry.IsDirectory {
+		defer wfs.lockDirRename(oldPath)()
+	}
+
 	// Acquire DLM locks on both old and new paths to prevent another mount
 	// from opening either path for writing during the rename. Lock in
 	// sorted order to prevent deadlocks when two mounts rename in opposite
@@ -700,7 +705,6 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// under the old name. Those go first, and their names wait for the rename.
 	var below []util.FullPath
 	if oldEntry != nil && oldEntry.IsDirectory {
-		defer wfs.lockDirRename(oldPath)()
 		var flushStatus fuse.Status
 		if below, flushStatus = wfs.publishHandlesBelow(oldPath); flushStatus != fuse.OK {
 			return flushStatus
