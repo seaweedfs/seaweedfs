@@ -208,7 +208,8 @@ and tested for; "Preview" has the stated limits. No production SLO is claimed.
 | Templates, instant fork | Not in v1.1.x |
 
 Use tagged releases only: `main` is unreleased work. Each release's conditions are in the
-[capabilities](docs/releases/capabilities.md) table and the [v1.1.3 release notes](docs/releases/v1.1.3.md).
+[capabilities](docs/releases/capabilities.md) table and the [release notes](docs/releases/README.md); the newest is
+[v1.1.3](docs/releases/v1.1.3.md).
 
 ## Vision
 
