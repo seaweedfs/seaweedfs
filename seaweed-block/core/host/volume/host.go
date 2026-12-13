@@ -473,13 +473,28 @@ func (h *Host) localReadinessBlock() (bool, string) {
 // Passing nil reverts to observer-only (no fan-out). The previous
 // ReplicationVolume — if any — is NOT closed by SetReplicationVolume;
 // the caller owns its lifecycle (Provider/composition root).
-func (h *Host) SetReplicationVolume(rv *replication.ReplicationVolume) {
-	h.replicationMu.Lock()
+//
+// The publication replays the facts parked until then, so it is refused,
+// with an error and nothing published, unless the volume is complete: its
+// executor factory and epoch table installed (rv.Configured) and this
+// host's self fence installed (SetSelfFence).
+func (h *Host) SetReplicationVolume(rv *replication.ReplicationVolume) error {
 	if rv == nil {
+		h.replicationMu.Lock()
 		h.replication = nil
 		h.replicationMu.Unlock()
-		return
+		return nil
 	}
+	if err := rv.Configured(); err != nil {
+		return fmt.Errorf("blockvolume: replication volume not published: %w", err)
+	}
+	h.selfFenceMu.Lock()
+	fenced := h.selfFence != nil
+	h.selfFenceMu.Unlock()
+	if !fenced {
+		return fmt.Errorf("blockvolume: replication volume not published: %w: self fence not installed", replication.ErrNotConfigured)
+	}
+	h.replicationMu.Lock()
 	h.setReplicationLocked(rv)
 	h.replicationMu.Unlock()
 	// Published: admission no longer waits for it. Cleared under
@@ -489,6 +504,7 @@ func (h *Host) SetReplicationVolume(rv *replication.ReplicationVolume) {
 	h.awaitingReplication.Store(false)
 	h.readinessReplayMu.Unlock()
 	h.replayLocalReadinessFactIfReady()
+	return nil
 }
 
 // setReplicationLocked installs the replication slot. Caller must

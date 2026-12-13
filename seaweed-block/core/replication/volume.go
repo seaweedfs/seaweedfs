@@ -90,6 +90,9 @@ type ReplicationVolume struct {
 	store       storage.LogicalStorage  // borrowed, NEVER closed by us
 	newExec     executorFactory         // test seam; default dials real TCP
 	newDualExec dualLaneExecutorFactory // optional dual-lane override; nil = use newExec
+	// executorChosen: the executor choice is made (SetDualLaneExecutorFactory
+	// or UseLegacyExecutors), one condition of Configured.
+	executorChosen bool
 	// epochs is this volume's epoch table (nil = none: length checks only).
 	// A new peer is counted only when its barrier's (last data epoch, end)
 	// is in sync with this table; an entry's identity is (epoch, LSN).
@@ -257,6 +260,40 @@ func (v *ReplicationVolume) SetDualLaneExecutorFactory(f func(store storage.Logi
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.newDualExec = f
+	v.executorChosen = true
+}
+
+// UseLegacyExecutors records that this volume's peers use the legacy
+// executor (no dual-lane factory): the executor choice is made, one
+// condition of Configured.
+func (v *ReplicationVolume) UseLegacyExecutors() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.executorChosen = true
+}
+
+// ErrNotConfigured is a replication volume published before it is complete.
+var ErrNotConfigured = errors.New("replication: volume not configured")
+
+// Configured reports nil once the volume is complete for publication to a
+// host: its executor choice is made (SetDualLaneExecutorFactory or
+// UseLegacyExecutors) and its epoch table installed (SetEpochTable). A fact
+// replayed at the publication builds its peers with that factory and starts
+// its epoch against that table; otherwise it names what is missing.
+func (v *ReplicationVolume) Configured() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	var missing []string
+	if !v.executorChosen {
+		missing = append(missing, "executor factory")
+	}
+	if v.epochs == nil {
+		missing = append(missing, "epoch table")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: %s not installed", ErrNotConfigured, strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 // SetDurabilityMode configures the per-volume write and Sync

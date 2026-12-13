@@ -1070,7 +1070,6 @@ func runVolume(f flags, exits *processExit) int {
 			return exits.failure("replication_profile_failed", err)
 		}
 		replVolume.SetDurabilityMode(repMode)
-		h.SetReplicationVolume(replVolume)
 
 		// When --recovery-mode=dual-lane, inject the dual-lane executor
 		// factory so per-peer BlockExecutors route StartRebuild through
@@ -1107,6 +1106,8 @@ func runVolume(f flags, exits *processExit) int {
 				fmt.Fprintln(os.Stderr, "blockvolume: dual-lane substrate does not implement RecycleFloorGate; pin_floor advances unenforced at recycle")
 			}
 			fmt.Fprintln(os.Stderr, "blockvolume: recovery-mode=dual-lane (PrimaryBridge per-peer; coord per-volume)")
+		} else {
+			replVolume.UseLegacyExecutors()
 		}
 
 		// Configure + start the degraded-peer probe loop if the
@@ -1211,6 +1212,22 @@ func runVolume(f flags, exits *processExit) int {
 			}
 			_ = h.Close()
 			return exits.failure("replica_listener_failed", err)
+		}
+		// Published only now, complete (executor factory, epoch table, self
+		// fence; the host refuses it otherwise) and before any frontend: the
+		// publication replays the facts parked until then.
+		if err := h.SetReplicationVolume(replVolume); err != nil {
+			exits.failure("replication_publish_failed", err)
+			replListen.Stop()
+			_ = replVolume.Close()
+			_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
+			if status != nil {
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = status.Close(shutCtx)
+				shutCancel()
+			}
+			_ = h.Close()
+			return exits.failure("replication_publish_failed", err)
 		}
 	}
 

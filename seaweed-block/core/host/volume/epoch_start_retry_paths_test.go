@@ -2,7 +2,9 @@ package volume
 
 import (
 	"bytes"
+	"errors"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,6 +60,7 @@ func newRetryRig(t *testing.T) *retryRig {
 	// Created after the listeners, so it closes before they stop (a listener
 	// waits for the connections the primary's executors hold).
 	r.rv = replication.NewReplicationVolume("v1", primary)
+	r.rv.UseLegacyExecutors()
 	t.Cleanup(func() { _ = r.rv.Close() })
 	h, err := New(Config{MasterAddr: "127.0.0.1:1", ServerID: "s1", VolumeID: "v1", ReplicaID: "r1", DataAddr: "127.0.0.1:19403", CtrlAddr: "127.0.0.1:19404"})
 	if err != nil {
@@ -72,6 +75,15 @@ func newRetryRig(t *testing.T) *retryRig {
 	h.replicationMu.Unlock()
 	r.h = h
 	return r
+}
+
+// publish publishes the replication volume to the host; a refusal fails the
+// test.
+func (r *retryRig) publish(t *testing.T) {
+	t.Helper()
+	if err := r.h.SetReplicationVolume(r.rv); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // installTable installs the epoch table, so an epoch start can be written.
@@ -318,7 +330,7 @@ func TestADeferredReadinessReplayIsStaleAfterANewerApply(t *testing.T) {
 	if got, _ := r.rv.PeerExpectedStore("r2"); got != storage.StoreIDFromBytes(storeID(0xbb)) {
 		t.Fatalf("the stream fact installed %x; want bb..", got[:2])
 	}
-	r.h.SetReplicationVolume(r.rv) // dispatches the deferred fact
+	r.publish(t) // dispatches the deferred fact
 	if got, _ := r.rv.PeerExpectedStore("r2"); got != storage.StoreIDFromBytes(storeID(0xbb)) {
 		t.Fatalf("the deferred replay restored expected store %x; want the newer bb.. kept", got[:2])
 	}
@@ -335,7 +347,7 @@ func TestADeferredReadinessReplayAppliesWhenCurrent(t *testing.T) {
 		t.Fatal("a deferred fact installed its peer")
 	}
 	r.h.ClearLocalReadinessBlock()
-	r.h.SetReplicationVolume(r.rv)
+	r.publish(t)
 	if got, ok := r.rv.PeerExpectedStore("r2"); !ok || got != storage.StoreIDFromBytes(storeID(0xaa)) {
 		t.Fatalf("the current deferred fact's replay installed %x (present %v); want aa..", got[:2], ok)
 	}
@@ -354,7 +366,7 @@ func TestAKeptFactRedeferredOnReadinessIsReplayedLater(t *testing.T) {
 	r.h.retryEpochStart() // deferred again
 	r.h.ClearLocalReadinessBlock()
 	before := r.primary.NextLSN()
-	r.h.SetReplicationVolume(r.rv)
+	r.publish(t)
 	if after := r.primary.NextLSN(); after != before+1 {
 		t.Fatalf("next lsn %d -> %d after readiness cleared; want the kept fact's epoch-start entry written (+1)", before, after)
 	}
@@ -394,7 +406,7 @@ func TestAReadinessClearBetweenCheckAndDeferralIsNotLost(t *testing.T) {
 	go func() {
 		defer close(drained)
 		r.h.ClearLocalReadinessBlock()
-		r.h.SetReplicationVolume(r.rv)
+		r.publish(t)
 	}()
 	select {
 	case <-drained: // the drain ran to the end before the store
@@ -435,7 +447,7 @@ func TestAStreamFactBetweenRecoveryAndReplicationIsNotLost(t *testing.T) {
 	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xaa))) // parked on readiness
 	r.h.ClearLocalReadinessBlock()                             // the durable startup step: storage recovered
 	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xbb))) // the stream, before replication is published
-	r.h.SetReplicationVolume(r.rv)                             // publication; drains the readiness slot
+	r.publish(t)                                               // publication; drains the readiness slot
 	if got, ok := r.rv.PeerExpectedStore("r2"); !ok || got != storage.StoreIDFromBytes(storeID(0xbb)) {
 		t.Fatalf("after replication was published, peer r2 store %x (present %v); want the newest fact's bb.. installed", got[:2], ok)
 	}
@@ -455,7 +467,7 @@ func TestAFactAfterReplicationPublicationInstalls(t *testing.T) {
 	if blocked, reason := r.h.localReadinessBlock(); !blocked || reason != "awaiting replication publication" {
 		t.Fatalf("before the publication readiness is blocked=%v (%q); want blocked awaiting the publication", blocked, reason)
 	}
-	r.h.SetReplicationVolume(r.rv)
+	r.publish(t)
 	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xbb)))
 	if got, ok := r.rv.PeerExpectedStore("r2"); !ok || got != storage.StoreIDFromBytes(storeID(0xbb)) {
 		t.Fatalf("a fact after the publication installed %x (present %v); want bb..", got[:2], ok)
@@ -480,12 +492,99 @@ func TestAParkedFactReplayedAtPublicationUsesTheConfiguredFactory(t *testing.T) 
 		built.Add(1)
 		return transport.NewBlockExecutor(s, addr)
 	})
-	r.installTable(t)              // the epoch table
-	r.h.SetReplicationVolume(r.rv) // the publication replays the parked fact
+	r.installTable(t) // the epoch table
+	before := r.primary.NextLSN()
+	r.publish(t) // the publication replays the parked fact
 	if got, ok := r.rv.PeerExpectedStore("r2"); !ok || got != storage.StoreIDFromBytes(storeID(0xaa)) {
 		t.Fatalf("the parked fact's peer r2 store %x (present %v) after the publication; want aa..", got[:2], ok)
 	}
-	if n := built.Load(); n == 0 {
-		t.Fatal("the replayed fact's peer was not built by the configured factory")
+	if n := built.Load(); n != 1 {
+		t.Fatalf("the configured factory built %d executors for the replayed fact; want 1 (its peer r2)", n)
+	}
+	if after := r.primary.NextLSN(); after != before+1 {
+		t.Fatalf("next lsn %d -> %d at the publication; want the epoch-start entry written against the installed table (+1)", before, after)
+	}
+}
+
+// The publication is refused, with an error and nothing published, while
+// the replication volume is incomplete: no executor choice, no epoch table,
+// or no self fence on the host. A parked fact stays parked.
+func TestAnIncompleteReplicationVolumeIsNotPublished(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prepare func(t *testing.T, r *retryRig, rv *replication.ReplicationVolume)
+		want    string
+	}{
+		{"no executor choice", func(t *testing.T, r *retryRig, rv *replication.ReplicationVolume) {
+			table, err := transport.LoadEpochTable("", "v1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rv.SetEpochTable(table)
+		}, "executor factory not installed"},
+		{"no epoch table", func(t *testing.T, r *retryRig, rv *replication.ReplicationVolume) {
+			rv.UseLegacyExecutors()
+		}, "epoch table not installed"},
+		{"no self fence", func(t *testing.T, r *retryRig, rv *replication.ReplicationVolume) {
+			rv.UseLegacyExecutors()
+			table, err := transport.LoadEpochTable("", "v1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rv.SetEpochTable(table)
+			if err := r.h.SetSelfFence(nil); err != nil {
+				t.Fatal(err)
+			}
+		}, "self fence not installed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRetryRig(t)
+			r.h.replicationMu.Lock()
+			r.h.replication = nil
+			r.h.replicationMu.Unlock()
+			r.h.BlockLocalReadiness("test: storage recovery pending")
+			r.h.AwaitReplicationPublication()
+			r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xaa))) // parked
+			r.h.ClearLocalReadinessBlock()
+			rv := replication.NewReplicationVolume("v1", r.primary)
+			t.Cleanup(func() { _ = rv.Close() })
+			tc.prepare(t, r, rv)
+			err := r.h.SetReplicationVolume(rv)
+			if !errors.Is(err, replication.ErrNotConfigured) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("SetReplicationVolume = %v; want ErrNotConfigured naming %q", err, tc.want)
+			}
+			r.h.replicationMu.Lock()
+			published := r.h.replication != nil
+			r.h.replicationMu.Unlock()
+			r.h.readinessReplayMu.Lock()
+			parked := r.h.readinessReplayFact != nil
+			r.h.readinessReplayMu.Unlock()
+			if published || !parked {
+				t.Fatalf("after the refusal: published %v, fact parked %v; want nothing published and the fact parked", published, parked)
+			}
+		})
+	}
+}
+
+// publishConfigured configures rv as the binary does before publishing it
+// (legacy executors, the epoch table, a self fence on h) and publishes it.
+func publishConfigured(t *testing.T, h *Host, rv *replication.ReplicationVolume) {
+	t.Helper()
+	rv.UseLegacyExecutors()
+	table, err := transport.LoadEpochTable("", "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rv.SetEpochTable(table)
+	h.selfFenceMu.Lock()
+	fenced := h.selfFence != nil
+	h.selfFenceMu.Unlock()
+	if !fenced {
+		if err := h.SetSelfFence(roleListener{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.SetReplicationVolume(rv); err != nil {
+		t.Fatal(err)
 	}
 }
