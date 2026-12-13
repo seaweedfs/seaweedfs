@@ -2,7 +2,6 @@ package replication
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -48,13 +47,25 @@ func (m DurabilityMode) String() string {
 
 // ErrDurabilityBarrierFailed is returned by SyncLocalAndReplicas in
 // DurabilitySyncAll mode when any peer barrier fails. Mirrors V2
-// blockerr.ErrDurabilityBarrierFailed.
-var ErrDurabilityBarrierFailed = errors.New("replication: sync_all durability barrier failed")
+// blockerr.ErrDurabilityBarrierFailed. It is a transient refusal
+// (frontend.TransientRefusal), as ErrDurabilityQuorumLost is: the
+// replica that did not acknowledge may come back or catch up.
+var ErrDurabilityBarrierFailed error = &transientRefusal{msg: "replication: sync_all durability barrier failed"}
 
 // ErrDurabilityQuorumLost is returned by SyncLocalAndReplicas in
 // DurabilitySyncQuorum mode when fewer than quorum nodes are
-// durable. Mirrors V2 blockerr.ErrDurabilityQuorumLost.
-var ErrDurabilityQuorumLost = errors.New("replication: sync_quorum quorum not met")
+// durable. Mirrors V2 blockerr.ErrDurabilityQuorumLost. It is a
+// transient refusal (frontend.TransientRefusal): the quorum returns
+// when a replica comes back or catches up, so the frontends answer it
+// retryable rather than as a media error.
+var ErrDurabilityQuorumLost error = &transientRefusal{msg: "replication: sync_quorum quorum not met"}
+
+type transientRefusal struct{ msg string }
+
+func (e *transientRefusal) Error() string { return e.msg }
+
+// TransientRefusal implements frontend.TransientRefusal.
+func (*transientRefusal) TransientRefusal() {}
 
 // DurabilityResult is the per-Sync outcome reported by
 // SyncLocalAndReplicas. DurableNodes counts the primary (1 iff local
