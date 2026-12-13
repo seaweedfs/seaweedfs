@@ -306,19 +306,23 @@ retains the earlier isolation guidance.
 
 1. **Get the repository at the release tag, then the binaries.** The repository holds the units in `deploy/`. The
    binaries are `blockmaster`, `blockvolume` and `sw-block`, all three from the same release. `TAG` is the release,
-   for example `v1.1.1`. Download the release tarball and check it:
+   for example `v1.1.3`. Download the release tarball and check it:
 
    ```sh
-   TAG=v1.1.1
-   git clone --depth 1 --branch $TAG https://github.com/seaweedfs/seaweed-block && cd seaweed-block   # git's detached-HEAD note here is expected
-   curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
-   curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
+   TAG=v1.1.3
+   git clone --depth 1 --branch seaweed-block/$TAG https://github.com/seaweedfs/seaweedfs && cd seaweedfs/seaweed-block   # git's detached-HEAD note here is expected
+   curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/sw-block-$TAG-linux-amd64.tar.gz
+   curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/SHA256SUMS
    sha256sum -c --ignore-missing SHA256SUMS     # sw-block-<TAG>-linux-amd64.tar.gz: OK
    tar -xzf sw-block-$TAG-linux-amd64.tar.gz
 
    ./blockvolume --version      # revision=<commit>
    git rev-parse HEAD           # the same commit
    ```
+
+   Releases from v1.1.2 are in the SeaweedFS repository (tag `seaweed-block/<TAG>`), as above. v1.1.1 and earlier
+   are in `https://github.com/seaweedfs/seaweed-block`: clone it with `--branch $TAG` and download from its
+   `releases/download/$TAG/`.
 
    From v1.1.1 the archive is flat (`blockmaster`, `blockvolume` and `sw-block` at its top) and `SHA256SUMS` lists
    only the archive. The binaries themselves are checked by `--version`: each must print the tag's commit, as

@@ -84,14 +84,15 @@ iscsiadm: No active sessions.
 > blockvolume pod cannot start: it cannot create `/run/sw-block` as uid 65532,
 > and its node TLS Secret must also be found in the app's namespace. Use the
 > first release that contains both fixes; its release notes name them. This
-> procedure is validated only on that release.
+> procedure was validated on that release, v1.1.1; the later release the
+> example below names has not been run through it.
 
 Run everything from a checkout of the **release tag** you install, so the chart,
 the scripts and the images match. Set `TAG` to that release:
 
 ```bash
-TAG=v1.1.1                         # not v1.1.0, see above
-git clone --depth 1 --branch $TAG https://github.com/seaweedfs/seaweed-block && cd seaweed-block
+TAG=v1.1.3                         # not v1.1.0, see above; for v1.1.1 see below
+git clone --depth 1 --branch seaweed-block/$TAG https://github.com/seaweedfs/seaweedfs && cd seaweedfs/seaweed-block
 ```
 
 **The `sw-block` CLI.** Take it from the release tarball (see
@@ -99,6 +100,19 @@ git clone --depth 1 --branch $TAG https://github.com/seaweedfs/seaweed-block && 
 for the checksum step):
 
 ```bash
+curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/sw-block-$TAG-linux-amd64.tar.gz
+curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz
+export PATH="$PWD:$PATH"
+sw-block --version
+```
+
+**v1.1.1**, the release this procedure was validated on, is in the standalone repository. For it, run this instead of
+both blocks above:
+
+```bash
+TAG=v1.1.1
+git clone --depth 1 --branch $TAG https://github.com/seaweedfs/seaweed-block && cd seaweed-block
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz
@@ -115,7 +129,7 @@ then run `go build -o sw-block ./cmd/sw-block`.
 
 ## Step 1 — Generate Helm Values
 
-From the repository root:
+From the checkout's `seaweed-block` directory:
 
 ```bash
 sw-block ops generate-helm-values \
@@ -219,8 +233,8 @@ SW_BLOCK_HELM_VALUES_FILE=values.day1.yaml \
   bash scripts/run-basic-app-example.sh "$PWD"
 ```
 
-The `"$PWD"` argument is the repository root. The helper uses it to locate the
-example manifests and chart metadata.
+The `"$PWD"` argument is the checkout's `seaweed-block` directory. The helper
+uses it to locate the example manifests and chart metadata.
 
 The helper applies the example StorageClass/PVC, waits for the PVC to bind,
 runs a writer pod, deletes it, runs a reader pod, collects status evidence,
@@ -437,7 +451,8 @@ bash scripts/activate-k8s-alpha.sh "$PWD"
 bash scripts/run-basic-app-example.sh "$PWD"
 ```
 
-The `"$PWD"` argument is the repository root for both helper scripts.
+The `"$PWD"` argument is the checkout's `seaweed-block` directory for both
+helper scripts.
 
 Use Helm unless you are specifically testing local script activation.
 
