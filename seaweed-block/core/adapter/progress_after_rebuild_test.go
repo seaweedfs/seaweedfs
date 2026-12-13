@@ -52,6 +52,9 @@ func newProgressCluster(t *testing.T) *progressCluster {
 	}
 	c := &progressCluster{primary: walStore("primary"), replica: walStore("replica")}
 	c.write(t, 0, 8, 0x10)
+	// Recycle LSN 1: the empty replica's next LSN is no longer in the WAL
+	// (R + 1 < S), so its first recovery is a rebuild, not a catch-up.
+	c.primary.AdvanceWALTail(2)
 	ln, err := transport.NewReplicaListener("127.0.0.1:0", c.replica)
 	if err != nil {
 		t.Fatal(err)
@@ -207,8 +210,8 @@ func TestAdapter_ProgressAfterRebuild_StaleAcksInTheWindow(t *testing.T) {
 		{"below retention",
 			func(uint64, uint64) uint64 { return 0 },
 			func(rebuiltAt, _ uint64) uint64 { return rebuiltAt / 2 }},
-		// The primary retains from 1, as its probe reported before the
-		// rebuild: an ack one below A is within the WAL.
+		// The ack reports the primary retaining from 1: an ack one below
+		// A is within the WAL.
 		{"within the WAL",
 			func(rebuiltAt, _ uint64) uint64 { return rebuiltAt - 1 },
 			func(uint64, uint64) uint64 { return 1 }},

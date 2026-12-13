@@ -40,6 +40,9 @@ func TestG9C_StatusProjection_DualLaneRecoveredReplicaReadyAfterPostCloseAck(t *
 		const seedN = 24
 		c.PrimaryWriteN(seedN)
 		c.PrimarySync()
+		// Recycle LSN 1: the empty replica's next LSN is no longer in the
+		// WAL (R + 1 < S), so its recovery is a rebuild, not a catch-up.
+		c.Primary().Store.AdvanceWALTail(2)
 		// Armed before the assignment: its own probe may start the rebuild.
 		hold.armed.Store(true)
 
@@ -76,7 +79,7 @@ func TestG9C_StatusProjection_DualLaneRecoveredReplicaReadyAfterPostCloseAck(t *
 			EndpointVersion:   1,
 			TransportEpoch:    1,
 			ReplicaFlushedLSN: 0,
-			PrimaryTailLSN:    1,
+			PrimaryTailLSN:    2,
 			PrimaryHeadLSN:    seedN,
 		})
 

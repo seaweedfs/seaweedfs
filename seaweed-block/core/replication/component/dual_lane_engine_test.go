@@ -311,6 +311,9 @@ func TestDualLane_EngineDrivenRebuild_WithPushLiveDuringSession(t *testing.T) {
 		const seedN = 12
 		c.PrimaryWriteN(seedN)
 		c.PrimarySync()
+		// Recycle LSN 1: the empty replica's next LSN is no longer in the
+		// WAL (R + 1 < S), so its recovery is a rebuild, not a catch-up.
+		c.Primary().Store.AdvanceWALTail(2)
 		// Armed before the assignment: its own probe may start the rebuild.
 		hold.armed.Store(true)
 
@@ -331,7 +334,7 @@ func TestDualLane_EngineDrivenRebuild_WithPushLiveDuringSession(t *testing.T) {
 			EndpointVersion:   1,
 			TransportEpoch:    1,
 			ReplicaFlushedLSN: 0,
-			PrimaryTailLSN:    1,
+			PrimaryTailLSN:    2,
 			PrimaryHeadLSN:    seedN,
 		})
 
