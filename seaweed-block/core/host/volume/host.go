@@ -281,6 +281,7 @@ type Host struct {
 	// after the apply-sequence check before the replica-set install.
 	testBeforeEpochStartRetain func()
 	testAfterApplySeqCheck     func()
+	testBeforeReadinessDefer   func() // tests: runs after the readiness check, before the deferral is saved
 
 	// lastOtherLine captures the most recent AssignmentFact that
 	// named a REPLICA OTHER than self for this host's VolumeID.
@@ -1323,6 +1324,9 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 		// Deferred at the sequence this apply took (a replay re-deferred
 		// included): replayed when readiness clears, stale if another fact
 		// is applied first.
+		if h.testBeforeReadinessDefer != nil {
+			h.testBeforeReadinessDefer()
+		}
 		h.storeLocalReadinessReplayFact(fact, applySeq)
 		h.log.Printf("blockvolume: volume %s local readiness blocked (%s); NOT applying primary assignment %s@%d to adapter",
 			h.cfg.VolumeID, reason, fact.ReplicaId, fact.Epoch)

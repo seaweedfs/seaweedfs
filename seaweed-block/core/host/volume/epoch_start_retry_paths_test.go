@@ -358,3 +358,44 @@ func TestAKeptFactRedeferredOnReadinessIsReplayedLater(t *testing.T) {
 		t.Fatalf("next lsn %d -> %d after readiness cleared; want the kept fact's epoch-start entry written (+1)", before, after)
 	}
 }
+
+// A lost readiness wake: an apply sees readiness blocked; before it saves
+// its deferral, startup clears readiness and SetReplicationVolume drains the
+// still-empty slot; the apply then saves the fact and returns. Nothing
+// replays it afterwards (an unchanged stream need not resend), so the fact
+// must still be applied once readiness is clear: its peer installed.
+func TestAReadinessClearBetweenCheckAndDeferralIsNotLost(t *testing.T) {
+	r := newRetryRig(t)
+	r.installTable(t)
+	r.h.BlockLocalReadiness("test: recovery pending")
+	paused, release := make(chan struct{}), make(chan struct{})
+	r.h.testBeforeReadinessDefer = func() {
+		r.h.testBeforeReadinessDefer = nil
+		close(paused)
+		<-release
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xaa)))
+	}()
+	select {
+	case <-paused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the apply never reached its deferral")
+	}
+	r.h.ClearLocalReadinessBlock() // startup: readiness is clean
+	r.h.SetReplicationVolume(r.rv) // drains the slot, still empty
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the apply did not return")
+	}
+	if got, ok := r.rv.PeerExpectedStore("r2"); !ok || got != storage.StoreIDFromBytes(storeID(0xaa)) {
+		r.h.readinessReplayMu.Lock()
+		parked := r.h.readinessReplayFact != nil
+		r.h.readinessReplayMu.Unlock()
+		t.Fatalf("readiness is clear but the fact was not applied: peer r2 store %x (present %v), fact parked in the readiness slot: %v", got[:2], ok, parked)
+	}
+}
