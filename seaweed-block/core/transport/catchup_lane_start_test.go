@@ -1,0 +1,106 @@
+package transport
+
+import (
+	"bytes"
+	"path/filepath"
+	"testing"
+
+	"github.com/seaweedfs/seaweed-block/core/storage"
+)
+
+// catchUpStores builds a production WALStore primary with five writes and a
+// WALStore replica holding the first `held` of them, both synced, and a
+// replica listener with an epoch table (the replica checks the catch-up's
+// start only then).
+func catchUpStores(t *testing.T, held int) (*storage.WALStore, *storage.WALStore, *ReplicaListener) {
+	t.Helper()
+	dir := t.TempDir()
+	primary, err := storage.CreateWALStore(filepath.Join(dir, "primary.bin"), 64, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = primary.Close() })
+	replica, err := storage.CreateWALStore(filepath.Join(dir, "replica.bin"), 64, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = replica.Close() })
+	for i := 0; i < 5; i++ {
+		data := bytes.Repeat([]byte{byte(0x40 + i)}, 4096)
+		lsn, err := primary.Write(uint32(i), data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i < held {
+			if err := replica.ApplyEntry(uint32(i), data, lsn); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := primary.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := replica.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := NewReplicaListener("127.0.0.1:0", replica)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, _ := LoadEpochTable("", "v1")
+	_ = table.Replace([]EpochRow{{Epoch: 1, FirstLSN: 1}})
+	listener.SetEpochTable(table)
+	listener.Serve()
+	t.Cleanup(func() { listener.Stop() })
+	return primary, replica, listener
+}
+
+// TestCatchUpFromTheEngineFromLSNCompletesOnAWALStoreReplica: the engine
+// emits FromLSN = R + 1, the first LSN to send. A WALStore replica with an
+// epoch table, durable end R = 3, must take the catch-up (its lane start
+// states the LSN it starts after, R), receive LSN 4 and 5 once each, and
+// end at the primary's head with the primary's data.
+func TestCatchUpFromTheEngineFromLSNCompletesOnAWALStoreReplica(t *testing.T) {
+	primary, replica, listener := catchUpStores(t, 3)
+	exec := NewBlockExecutor(primary, listener.Addr())
+	r := runCatchUpFrom(t, exec, 4, 5)
+	if !r.Success {
+		t.Fatalf("catch-up from the engine's FromLSN 4 (R = 3) failed: %+v", r)
+	}
+	end, err := replica.Sync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end != 5 {
+		t.Fatalf("replica durable end %d after the catch-up, want 5", end)
+	}
+	for lba := uint32(0); lba < 5; lba++ {
+		want, _ := primary.Read(lba)
+		got, err := replica.Read(lba)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("replica LBA %d = %#x, primary %#x", lba, got[0], want[0])
+		}
+	}
+}
+
+// TestCatchUpRefusedWhenTheReplicaEndIsNotTheEnginesR: the start stays
+// conditional. The engine believes R = 3 (FromLSN 4) but the replica's
+// durable end is 2: the replica refuses, the session fails, and the
+// replica is unchanged.
+func TestCatchUpRefusedWhenTheReplicaEndIsNotTheEnginesR(t *testing.T) {
+	primary, replica, listener := catchUpStores(t, 2)
+	exec := NewBlockExecutor(primary, listener.Addr())
+	if r := runCatchUpFrom(t, exec, 4, 5); r.Success {
+		t.Fatalf("catch-up after 3 succeeded on a replica ending at 2: %+v", r)
+	}
+	end, err := replica.Sync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end != 2 {
+		t.Fatalf("refused catch-up moved the replica's durable end to %d, want 2", end)
+	}
+}
