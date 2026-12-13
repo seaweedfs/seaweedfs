@@ -83,7 +83,20 @@ func startRF3SyncQuorum(t *testing.T, offset int) *rf3Cluster {
 		if !t.Failed() {
 			return
 		}
-		t.Logf("blockmaster log tail:\n%s", c.master.tail(40))
+		// The gate logs every tick; its lines would hide the rest.
+		if data, err := os.ReadFile(c.master.log); err == nil {
+			var other []string
+			for _, l := range strings.Split(string(data), "\n") {
+				if l != "" && !strings.Contains(l, "promotion gate volume=") {
+					other = append(other, l)
+				}
+			}
+			if len(other) > 60 {
+				other = other[len(other)-60:]
+			}
+			t.Logf("blockmaster log (last 60 lines other than the gate's):\n%s", strings.Join(other, "\n"))
+		}
+		t.Logf("blockmaster log tail:\n%s", c.master.tail(10))
 		for _, b := range c.hosts {
 			t.Logf("%s log tail:\n%s", b.rid, b.d.tail(40))
 		}
