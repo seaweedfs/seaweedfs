@@ -539,7 +539,9 @@ func TestPeerQueueRefillBeforeTheDequeueIsPublishedIsProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	took, publish := make(chan struct{}), make(chan struct{})
-	var once sync.Once
+	var once, published sync.Once
+	releaseWorker := func() { published.Do(func() { close(publish) }) }
+	defer releaseWorker() // before the deferred close joins the worker, also when an assertion fails
 	q.testAfterDequeue = func() {
 		once.Do(func() {
 			close(took)
@@ -571,7 +573,7 @@ func TestPeerQueueRefillBeforeTheDequeueIsPublishedIsProgress(t *testing.T) {
 	// before a second whole window (one with no progress at all) could end.
 	time.Sleep(time.Until(waitStart.Add(q.noProgress * 3 / 2)))
 	terminal := q.isTerminal()
-	close(publish)
+	releaseWorker()
 	if terminal {
 		r, _ := invalidated.Load().(string)
 		t.Fatalf("the queue saturated although the worker had taken a job (not yet published): %s", r)
