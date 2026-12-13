@@ -139,13 +139,15 @@ func (c *deadlineConn) SetDeadline(t time.Time) error { c.deadline = t.Add(c.ske
 
 // nvmeIODeadlineFault runs one I/O command on c, whose connection is rec,
 // and says why the deadline it set is not want from the command ("" when
-// it is).
+// it is): it must lie between want after the instant before the call and
+// want after the instant after it, so neither a past nor a longer deadline
+// passes.
 func nvmeIODeadlineFault(c *nvmeInitiator, rec *deadlineConn, want time.Duration) string {
-	t0 := time.Now()
+	before := time.Now()
 	c.ioCmd(0x1, 0, 1)
-	left := rec.deadline.Sub(t0)
-	if want < nvmeIODeadline && left > want+100*time.Millisecond || want >= nvmeIODeadline && left < want-time.Second {
-		return fmt.Sprintf("an I/O command got a deadline %s on; want %s", left, want)
+	after := time.Now()
+	if lo, hi := before.Add(want), after.Add(want); rec.deadline.Before(lo) || rec.deadline.After(hi) {
+		return fmt.Sprintf("an I/O command got a deadline %s on; want %s to %s", rec.deadline.Sub(before), want, hi.Sub(before))
 	}
 	return ""
 }
@@ -181,7 +183,9 @@ func TestNVMeIOCommandBoundRejectsADeadlineOffTheBound(t *testing.T) {
 // e9HandleServer admits a snapshot (202, running) and a cut (202,
 // in_progress) and answers each handle read with read(n, running), n
 // counting the reads from 1; running is the body of a read that finds the
-// operation still running (200 on a snapshot handle, 202 on a cut's).
+// operation still running (200 on a snapshot handle, 202 on a cut's). A
+// handle read is a GET of /h or of /chunk/cut with cutID c1; any other
+// request is 404, neither counted nor answered by read.
 func e9HandleServer(t *testing.T, read func(n int64, w http.ResponseWriter, running func())) (string, *atomic.Int64) {
 	var reads atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -194,6 +198,9 @@ func e9HandleServer(t *testing.T, read func(n int64, w http.ResponseWriter, runn
 		case r.Method == http.MethodPost:
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = w.Write([]byte(`{"code":"in_progress","cutID":"c1"}`))
+		case r.Method != http.MethodGet || r.URL.Path != "/h" && (r.URL.Path != "/chunk/cut" || r.URL.Query().Get("cutID") != "c1"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"code":"no_handle","message":"not the admitted operation"}`))
 		default:
 			read(reads.Add(1), w, func() {
 				if r.URL.Path == "/h" {
@@ -230,9 +237,12 @@ func TestE9HandleReadInFlightAtTheDeadlineIsNoAnswer(t *testing.T) {
 }
 
 // e9NoAnswerByTheDeadlineFault says why a call that ran to its 2.5s
-// deadline, taking took, did not end in no_answer by it ("" when it did).
+// deadline, taking took, did not end in no_answer by it ("" when it did):
+// the operation still running at the deadline, or a handle read still in
+// flight then.
 func e9NoAnswerByTheDeadlineFault(code, msg string, took time.Duration) string {
-	if code != "no_answer" || !strings.Contains(msg, "at the deadline") || took > 3*time.Second {
+	byDeadline := strings.Contains(msg, "at the deadline") || strings.Contains(msg, "unanswered by the deadline")
+	if code != "no_answer" || !byDeadline || took > 3*time.Second {
 		return fmt.Sprintf("%s %q after %s; want no_answer at the 2.5s deadline", code, msg, took)
 	}
 	return ""

@@ -296,8 +296,7 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	hPre := head()
 	snaps7 := snapList()
 	detach := e9Handle(t, status, "/chunk/detach", map[string]any{"volumeID": "v1", "plain": true, "timeoutMs": e9Window.Milliseconds()})
-	t.Logf("E9-OUTAGE step 7 plain detach window=%s: HTTP %d code=%q retryable=%v after %s: %s; snapshots before=%s after=%s",
-		e9Window, detach.status, detach.code, detach.retryable, detach.at.Round(time.Millisecond), firstLine(detach.message), snaps7, snapList())
+	settleStart := time.Now() // the detach's answer: the 30 s settlement window starts here
 	switch {
 	case detach.status == http.StatusOK:
 		t.Errorf("step 7: a plain detach succeeded while no 020 placement can be written (HEAD gen %v)", detach.headGen)
@@ -312,8 +311,8 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	// is tried every 2 s until one completes or 30 s pass.
 	// One absolute deadline, 30 s on (weedtest.BoundedPoll): each probe ends
 	// by the earlier of its own 10 s and that deadline, and a completion
-	// observed after it is late, not a completion.
-	settleStart := time.Now()
+	// observed after it is late, not a completion. The snapshot listing
+	// for the step's log runs after the poll, outside the window.
 	var probes []string
 	settle := weedtest.BoundedPoll(settleStart.Add(30*time.Second), time.Now, time.Sleep, func(deadline time.Time) (time.Time, func() (bool, time.Duration)) {
 		by := time.Now().Add(10 * time.Second)
@@ -328,6 +327,8 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	if !completed {
 		probes = append(probes, settle.Why)
 	}
+	t.Logf("E9-OUTAGE step 7 plain detach window=%s: HTTP %d code=%q retryable=%v after %s: %s; snapshots before=%s after=%s",
+		e9Window, detach.status, detach.code, detach.retryable, detach.at.Round(time.Millisecond), firstLine(detach.message), snaps7, snapList())
 	lsn7 := e9WrittenLSN(t, status)
 	h7 := head()
 	t.Logf("E9-OUTAGE step 7 guest write after the detach: completed=%v after %s, %d tries %v; holder written LSN %s; HEAD gen=%d epoch=%d holder=%q claim=%q position=%d state=%q image=%s (before the detach gen=%d epoch=%d holder=%q claim=%q)",
@@ -336,9 +337,9 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	if !completed {
 		t.Errorf("step 7: no guest write completed within 30s of the detach's answer: %v", probes)
 	}
-	if h7.State != "" || h7.Holder != hPre.Holder || h7.ClaimID != hPre.ClaimID || h7.Epoch != hPre.Epoch || h7.Gen <= h1.Gen || image(h7) != image(h1) {
+	if h7.State != "" || h7.Holder != hPre.Holder || h7.ClaimID != hPre.ClaimID || h7.Epoch != hPre.Epoch || h7.Gen <= hPre.Gen || image(h7) != image(h1) {
 		t.Errorf("step 7: HEAD after the detach is state %q holder %q claim %q epoch %d gen %d image %s; want the stop-abort settlement: live, holder %q claim %q epoch %d, gen past %d, image %s",
-			h7.State, h7.Holder, h7.ClaimID, h7.Epoch, h7.Gen, image(h7), hPre.Holder, hPre.ClaimID, hPre.Epoch, h1.Gen, image(h1))
+			h7.State, h7.Holder, h7.ClaimID, h7.Epoch, h7.Gen, image(h7), hPre.Holder, hPre.ClaimID, hPre.Epoch, hPre.Gen, image(h1))
 	}
 
 	// 8. HEAD's committed image is the baseline's and the pre-outage
@@ -1004,8 +1005,8 @@ func e9GuestLoad(t *testing.T, env *handoffEnv, d time.Duration, img byte) strin
 		return c.tryWrite(lba, cutCrashBlock(img, lba))
 	}
 	r := e9RunLoad(time.Now().Add(d), time.Now, time.Sleep, write, c.tryFlush)
-	return fmt.Sprintf("guest load %s: writes %s; flushes %s; errors %d (timeouts %d) first error %v",
-		d, e9Latency(r.writes), e9Latency(r.flushes), r.errs, r.timeouts, r.firstErr)
+	return fmt.Sprintf("guest load %s: writes %s; flushes %s; errors %d (timeouts %d) first error %v; late %d",
+		d, e9Latency(r.writes), e9Latency(r.flushes), r.errs, r.timeouts, r.firstErr, r.late)
 }
 
 // e9LoadResult is what a guest load observed: the latency samples of the
@@ -1018,32 +1019,44 @@ type e9LoadResult struct {
 }
 
 // e9RunLoad runs write(n) for n = 0, 1, ... and flush after every 8 writes
-// under the load's deadline, judged by now; a timeout ends the load.
+// under the load's one absolute deadline, judged by now; a timeout, or a
+// result observed after the deadline, ends the load.
 func e9RunLoad(deadline time.Time, now func() time.Time, sleep func(time.Duration), write func(n int) error, flush func() error) e9LoadResult {
 	var res e9LoadResult
-	op := func(f func() error) (time.Duration, error) {
+	// op runs f and says how long it took and whether its result was
+	// observed after the deadline (late: never a latency sample).
+	op := func(f func() error) (time.Duration, bool, error) {
 		start := now()
 		err := f()
-		return now().Sub(start), err
+		at := now()
+		return at.Sub(start), at.After(deadline), err
 	}
-	// The load's end bounds when a command is dispatched, not its answer
-	// (each command has its own ioBound), so every dispatched command is
-	// counted: the poll is handed its dispatch time.
+	// No command is dispatched at or after the deadline, checked at its
+	// dispatch; a command dispatched in time has its own ioBound, and its
+	// outcome is always recorded (the poll is handed its dispatch time, in
+	// time): a sample, an error, or late.
 	n := 0
 	weedtest.BoundedPoll(deadline, now, sleep, func(time.Time) (time.Time, func() (bool, time.Duration)) {
 		dispatched := now()
-		took, err := op(func() error { return write(n) })
-		if err == nil {
+		if !dispatched.Before(deadline) {
+			return dispatched, func() (bool, time.Duration) { return true, 0 } // not sent; the load ends
+		}
+		took, late, err := op(func() error { return write(n) })
+		if err == nil && !late {
 			res.writes = append(res.writes, took)
 		}
-		if err == nil && n%8 == 7 {
-			took, err = op(flush)
-			if err == nil {
+		if err == nil && !late && n%8 == 7 && now().Before(deadline) {
+			took, late, err = op(flush)
+			if err == nil && !late {
 				res.flushes = append(res.flushes, took)
 			}
 		}
 		n++
 		return dispatched, func() (bool, time.Duration) {
+			if err == nil && late {
+				res.late++
+				return true, 0 // observed after the load's end
+			}
 			if err != nil {
 				res.errs++
 				if res.firstErr == nil {
