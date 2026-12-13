@@ -76,9 +76,10 @@ type peerWorkQueue struct {
 	done     chan struct{}
 	stop     chan struct{}
 	stopping bool
-	// freed is signalled (cap 1, never closed) each time the worker takes a
-	// job off jobs: a slot freed, for an enqueue waiting on a full queue.
-	freed      chan struct{}
+	// slotFreed is closed, and replaced, under mu each time the worker takes
+	// a job off jobs: a broadcast to every enqueue waiting on a full queue
+	// (the drainer, Sync and ShipEntry can all wait on one queue).
+	slotFreed  chan struct{}
 	noProgress time.Duration
 	// testBeforeSlotWait (tests) runs in waitForSlot after the queue was
 	// found full, before the wait.
@@ -129,14 +130,14 @@ func newPeerWorkQueueWithOps(peerID string, depth int, ops peerWorkQueueOps) *pe
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	q := &peerWorkQueue{
-		peerID: peerID,
-		ops:    ops,
-		ctx:    ctx,
-		cancel: cancel,
-		jobs:   make(chan peerWork, depth),
-		done:   make(chan struct{}),
-		stop:   make(chan struct{}),
-		freed:  make(chan struct{}, 1),
+		peerID:    peerID,
+		ops:       ops,
+		ctx:       ctx,
+		cancel:    cancel,
+		jobs:      make(chan peerWork, depth),
+		done:      make(chan struct{}),
+		stop:      make(chan struct{}),
+		slotFreed: make(chan struct{}),
 
 		noProgress: peerQueueNoProgress,
 	}
@@ -211,24 +212,25 @@ func (q *peerWorkQueue) hasRoom() bool {
 // waitForSlot waits, holding no lock, until the queue has room (nil), the
 // queue closes (its terminal error), or the worker frees no slot for the
 // whole no-progress window: then the queue saturates (ErrPeerQueueSaturated,
-// the peer invalidated). Each freed slot ends the wait; a caller that finds
-// the queue full again waits a fresh window, so the window renews at each
-// dequeue.
+// the peer invalidated). The room check and the slotFreed snapshot are taken
+// together under mu, so any dequeue after a full check wakes this waiter
+// (and every other); a caller that finds the queue full again waits a fresh
+// window, so the window renews at each dequeue.
 func (q *peerWorkQueue) waitForSlot() error {
-	select { // a stale signal from before this wait
-	case <-q.freed:
-	default:
-	}
-	if q.hasRoom() {
+	q.mu.Lock()
+	if q.closed || len(q.jobs) < cap(q.jobs) {
+		q.mu.Unlock()
 		return nil
 	}
+	freed := q.slotFreed
+	q.mu.Unlock()
 	if q.testBeforeSlotWait != nil {
 		q.testBeforeSlotWait()
 	}
 	t := time.NewTimer(q.noProgress)
 	defer t.Stop()
 	select {
-	case <-q.freed:
+	case <-freed:
 		return nil
 	case <-q.stop:
 		return q.closedError()
@@ -322,10 +324,10 @@ func (q *peerWorkQueue) run() {
 		case <-q.stop:
 			return
 		case work := <-q.jobs:
-			select { // a slot freed, for an enqueue waiting on a full queue
-			case q.freed <- struct{}{}:
-			default:
-			}
+			q.mu.Lock() // a slot freed: wake every enqueue waiting on it
+			close(q.slotFreed)
+			q.slotFreed = make(chan struct{})
+			q.mu.Unlock()
 			select {
 			case <-q.stop:
 				q.complete(work, peerWorkResult{peerID: q.peerID, err: q.closedError()})
