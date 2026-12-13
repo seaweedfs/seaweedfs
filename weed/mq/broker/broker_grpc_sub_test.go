@@ -2,9 +2,11 @@ package broker
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
@@ -12,9 +14,10 @@ import (
 	"google.golang.org/grpc"
 )
 
-// A subscriber that has read everything is woken by the next publish, instead
-// of waiting until it disconnects.
-func TestCaughtUpSubscriberReceivesTheNextMessage(t *testing.T) {
+// subscribeToTestPartition serves the fenced test partition and returns it
+// with the messages a streaming subscriber, acking each, receives from it.
+func subscribeToTestPartition(t *testing.T) (*topic.LocalPartition, <-chan *mq_pb.DataMessage) {
+	t.Helper()
 	_, b := newFencingFiler(t)
 	b.offsetManager = &BrokerOffsetManager{} // the consumer group save on disconnect fails harmlessly
 	localPartition, _ := newFencedPartition(t, b)
@@ -35,7 +38,7 @@ func TestCaughtUpSubscriberReceivesTheNextMessage(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	received := make(chan *mq_pb.DataMessage, 8)
+	received := make(chan *mq_pb.DataMessage, 1024)
 	go func() {
 		_ = pb.WithBrokerGrpcClient(true, listener.Addr().String(), b.grpcDialOption, func(client mq_pb.SeaweedMessagingClient) error {
 			stream, err := client.SubscribeMessage(ctx)
@@ -66,28 +69,54 @@ func TestCaughtUpSubscriberReceivesTheNextMessage(t *testing.T) {
 			}
 		})
 	}()
+	return localPartition, received
+}
 
-	publish := func(value string) {
-		if err := localPartition.LogBuffer.AddToBuffer(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte(value), TsNs: time.Now().UnixNano()}); err != nil {
-			t.Fatal(err)
-		}
+func publishToTestPartition(t *testing.T, localPartition *topic.LocalPartition, key, value string) {
+	t.Helper()
+	if err := localPartition.LogBuffer.AddToBuffer(&mq_pb.DataMessage{Key: []byte(key), Value: []byte(value), TsNs: time.Now().UnixNano()}); err != nil {
+		t.Fatal(err)
 	}
-	expect := func(value string) {
-		t.Helper()
-		select {
-		case data := <-received:
-			if string(data.Value) != value {
-				t.Fatalf("received %q, want %q", data.Value, value)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("the subscriber never received %q", value)
-		}
-	}
+}
 
-	publish("first")
-	expect("first")
+func expectMessage(t *testing.T, received <-chan *mq_pb.DataMessage, value string, within time.Duration) {
+	t.Helper()
+	select {
+	case data := <-received:
+		if string(data.Value) != value {
+			t.Fatalf("received %q, want %q", data.Value, value)
+		}
+	case <-time.After(within):
+		t.Fatalf("the subscriber did not receive %q within %v", value, within)
+	}
+}
+
+// A subscriber that has read everything is woken by the next publish, instead
+// of waiting until it disconnects.
+func TestCaughtUpSubscriberReceivesTheNextMessage(t *testing.T) {
+	localPartition, received := subscribeToTestPartition(t)
+
+	publishToTestPartition(t, localPartition, "k", "first")
+	expectMessage(t, received, "first", 5*time.Second)
 	// the subscriber is now caught up and waiting
 	time.Sleep(500 * time.Millisecond)
-	publish("second")
-	expect("second")
+	publishToTestPartition(t, localPartition, "k", "second")
+	expectMessage(t, received, "second", 5*time.Second)
+}
+
+// A message waits for the ack of the previous one with its key; that ack
+// releases it at once, so a backlog on one key drains at the pace of the acks.
+func TestBacklogOnOneKeyDrainsAtThePaceOfTheAcks(t *testing.T) {
+	const backlog = 300
+	localPartition, received := subscribeToTestPartition(t)
+	for i := 0; i < backlog; i++ {
+		publishToTestPartition(t, localPartition, "k", fmt.Sprintf("m%d", i))
+	}
+	start := time.Now()
+	for i := 0; i < backlog; i++ {
+		expectMessage(t, received, fmt.Sprintf("m%d", i), 5*time.Second)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("%d messages on one key took %v", backlog, took)
+	}
 }

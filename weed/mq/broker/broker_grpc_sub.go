@@ -153,36 +153,15 @@ subscribeLoop:
 			subscribeErr := localTopicPartition.Subscribe(clientName, currentPosition, func() bool {
 				return subscribeCtx.Err() == nil && isConnected
 			}, func(logEntry *filer_pb.LogEntry) (bool, error) {
-				// Wait for the message to be acknowledged with a timeout to prevent infinite loops
+				// The previous message with this key must be acked first; the
+				// ack wakes the wait, so a catch-up read is not paced by polling.
 				const maxWaitTime = 30 * time.Second
-				const checkInterval = 137 * time.Millisecond
-				startTime := time.Now()
-
-				for imt.IsInflight(logEntry.Key) {
-					// Check if we've exceeded the maximum wait time
-					if time.Since(startTime) > maxWaitTime {
-						glog.Warningf("Subscriber %s: message with key %s has been in-flight for more than %v, forcing acknowledgment",
-							clientName, string(logEntry.Key), maxWaitTime)
-						// Force remove the message from in-flight tracking to prevent infinite loop
-						imt.AcknowledgeMessage(logEntry.Key, logEntry.TsNs)
-						break
-					}
-
-					time.Sleep(checkInterval)
-
-					// Check if the client has disconnected by monitoring the context
-					select {
-					case <-subscribeCtx.Done():
-						err := subscribeCtx.Err()
-						if err == context.Canceled {
-							// Subscribe cancelled (seek or disconnect)
-							return false, nil
-						}
-						glog.V(0).Infof("Subscriber %s disconnected: %v", clientName, err)
+				if !imt.WaitUntilAcked(subscribeCtx, logEntry.Key, maxWaitTime) {
+					if subscribeCtx.Err() != nil {
 						return false, nil
-					default:
-						// Continue processing the request
 					}
+					glog.Warningf("Subscriber %s: message with key %s has been in-flight for more than %v, sending the next one anyway",
+						clientName, string(logEntry.Key), maxWaitTime)
 				}
 				if logEntry.Key != nil {
 					imt.EnflightMessage(logEntry.Key, logEntry.TsNs)
