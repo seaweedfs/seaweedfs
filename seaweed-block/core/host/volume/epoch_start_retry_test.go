@@ -15,7 +15,7 @@ import (
 func TestAnEpochStartRetryNeverReplaysOverANewerApply(t *testing.T) {
 	h := &Host{}
 	old := &control.AssignmentFact{Epoch: 3, EndpointVersion: 1}
-	oldSeq := h.noteApplyLineage(3, 1)
+	oldSeq, _ := h.noteApplyLineage(3, 1)
 	h.noteApplyLineage(3, 2) // the newer fact, applied
 	h.retainEpochStartRetry(old, oldSeq)
 	if h.epochStartRetryFact != nil {
@@ -25,7 +25,7 @@ func TestAnEpochStartRetryNeverReplaysOverANewerApply(t *testing.T) {
 	// A fact refused at the current sequence is kept; once another fact is
 	// applied, its replay is stale.
 	cur := &control.AssignmentFact{Epoch: 3, EndpointVersion: 3}
-	curSeq := h.noteApplyLineage(3, 3)
+	curSeq, _ := h.noteApplyLineage(3, 3)
 	h.retainEpochStartRetry(cur, curSeq)
 	if h.epochStartRetryFact == nil || h.epochStartRetrySeq != curSeq {
 		t.Fatalf("the current refused fact was not kept (%+v at %d)", h.epochStartRetryFact, h.epochStartRetrySeq)
@@ -36,8 +36,8 @@ func TestAnEpochStartRetryNeverReplaysOverANewerApply(t *testing.T) {
 	}
 
 	// A late older fact does not bump: the kept newer fact stays replayable.
-	last := h.noteApplyLineage(4, 1)
-	if got := h.noteApplyLineage(2, 9); got != last || h.staleApply(last) {
-		t.Fatalf("a late older fact moved the sequence (%d -> %d)", last, got)
+	last, _ := h.noteApplyLineage(4, 1)
+	if got, ok := h.noteApplyLineage(2, 9); ok || got != last || h.staleApply(last) {
+		t.Fatalf("a late older fact was accepted (%v) or moved the sequence (%d -> %d)", ok, last, got)
 	}
 }

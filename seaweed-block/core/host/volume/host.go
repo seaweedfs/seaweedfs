@@ -258,6 +258,7 @@ type Host struct {
 	localRecoveryReason atomic.Value // string
 	readinessReplayMu   sync.Mutex
 	readinessReplayFact *control.AssignmentFact
+	readinessReplaySeq  uint64 // the apply sequence readinessReplayFact was accepted at
 
 	// applySeq orders the facts applied: bumped by every applyFact that
 	// reaches the replica-set install. A refused epoch-start admission keeps
@@ -471,13 +472,16 @@ func (h *Host) setReplicationLocked(rv replicaSetUpdater) {
 	}
 }
 
-func (h *Host) storeLocalReadinessReplayFact(fact *control.AssignmentFact) {
+// storeLocalReadinessReplayFact keeps a fact deferred by local readiness
+// with the apply sequence it was accepted at: its replay is stale (not
+// applied) if another fact was applied since.
+func (h *Host) storeLocalReadinessReplayFact(fact *control.AssignmentFact, seq uint64) {
 	if fact == nil {
 		return
 	}
 	cp := proto.Clone(fact).(*control.AssignmentFact)
 	h.readinessReplayMu.Lock()
-	h.readinessReplayFact = cp
+	h.readinessReplayFact, h.readinessReplaySeq = cp, seq
 	h.readinessReplayMu.Unlock()
 }
 
@@ -490,7 +494,8 @@ var ErrReentrantApply = errors.New("blockvolume: re-entrant apply")
 // being refused with ErrReentrantApply on status and in the log (production).
 var panicOnReentrantApply = false
 
-// goroutineID is the calling goroutine's id, read from its stack header.
+// goroutineID is the calling goroutine's id, read from its stack header;
+// 0 if it cannot be read.
 func goroutineID() uint64 {
 	var buf [64]byte
 	b := buf[:runtime.Stack(buf[:], false)]
@@ -503,17 +508,17 @@ func goroutineID() uint64 {
 }
 
 // noteApplyLineage takes the next apply sequence for a fact at (epoch,
-// endpoint version), unless it is older than the newest lineage seen: then
-// the sequence is returned unchanged (the fact writes nothing).
-func (h *Host) noteApplyLineage(epoch, endpointVersion uint64) uint64 {
+// endpoint version). A fact older than the newest lineage seen is refused
+// (ok false): it takes no sequence and must write nothing.
+func (h *Host) noteApplyLineage(epoch, endpointVersion uint64) (seq uint64, ok bool) {
 	h.epochStartRetryMu.Lock()
 	defer h.epochStartRetryMu.Unlock()
 	if epoch < h.seenEpoch || (epoch == h.seenEpoch && endpointVersion < h.seenEndpointVersion) {
-		return h.applySeq
+		return h.applySeq, false
 	}
 	h.seenEpoch, h.seenEndpointVersion = epoch, endpointVersion
 	h.applySeq++
-	return h.applySeq
+	return h.applySeq, true
 }
 
 // staleApply reports whether a fact was applied since apply sequence expect.
@@ -557,15 +562,18 @@ func (h *Host) replayLocalReadinessFactIfReady() {
 	// fact (its apply sequence decides whether it still applies).
 	defer h.retryEpochStart()
 	h.readinessReplayMu.Lock()
-	fact := h.readinessReplayFact
-	h.readinessReplayFact = nil
+	fact, seq := h.readinessReplayFact, h.readinessReplaySeq
+	h.readinessReplayFact, h.readinessReplaySeq = nil, 0
 	h.readinessReplayMu.Unlock()
 	if fact == nil {
 		return
 	}
 	h.log.Printf("blockvolume: volume %s replaying assignment after local readiness cleared server=%q epoch=%d ev=%d data=%q ctrl=%q",
 		h.cfg.VolumeID, fact.ServerId, fact.Epoch, fact.EndpointVersion, fact.DataAddr, fact.CtrlAddr)
-	h.applyFact(fact)
+	// Through the same stale check as a kept fact: a fact applied since this
+	// one was accepted (a stream apply that won the lock before this replay
+	// included) makes it stale.
+	h.applyFactAt(fact, seq)
 }
 
 // selfFencer is the narrow interface Host needs from its own replica
@@ -1175,8 +1183,10 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	// a host lock while calling. An apply re-entered from inside one (a
 	// callback or hook calling back synchronously) is refused, never a
 	// self-deadlock.
+	// A goroutine id that could not be read (0, the unheld value) skips the
+	// guard rather than refusing every apply.
 	g := goroutineID()
-	if h.applyHolder.Load() == g {
+	if g != 0 && h.applyHolder.Load() == g {
 		err := fmt.Errorf("%w: epoch %d from inside an apply on the same goroutine", ErrReentrantApply, fact.Epoch)
 		if panicOnReentrantApply {
 			panic(err.Error())
@@ -1203,9 +1213,14 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	// any kind (from here on: the epoch seen, the format level, the gates, the
 	// readiness slot, the installs), so a fact that writes and then defers
 	// (local readiness) still makes an older kept fact stale. A fact older
-	// than the newest lineage seen writes nothing and does not bump: it must
-	// not make a kept newer fact stale.
-	applySeq := h.noteApplyLineage(fact.GetEpoch(), fact.GetEndpointVersion())
+	// than the newest lineage seen is refused here, before any write: it
+	// changes no gate, installs nothing, and does not make a kept newer fact
+	// stale.
+	applySeq, ok := h.noteApplyLineage(fact.GetEpoch(), fact.GetEndpointVersion())
+	if !ok {
+		h.log.Printf("blockvolume: volume %s fact epoch=%d EV=%d is older than the newest seen — refused, nothing written", h.cfg.VolumeID, fact.Epoch, fact.EndpointVersion)
+		return
+	}
 	// Record the fact's epoch before it acts (see factEpochSeen).
 	h.selfFenceMu.Lock()
 	if fact.GetEpoch() > h.factEpochSeen {
@@ -1232,7 +1247,7 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 		h.recordOtherLine(fact)
 		if info, ok := decodeSelfPeerAssignment(fact, h.cfg.ReplicaID); ok {
 			if blocked, reason := h.localReadinessBlock(); blocked {
-				h.storeLocalReadinessReplayFact(fact)
+				h.storeLocalReadinessReplayFact(fact, applySeq)
 				h.log.Printf("blockvolume: volume %s local readiness blocked (%s); NOT admitting supporting replica %s at epoch=%d EV=%d",
 					h.cfg.VolumeID, reason, info.ReplicaID, info.Epoch, info.EndpointVersion)
 				return
@@ -1305,13 +1320,10 @@ func (h *Host) applyFactAt(fact *control.AssignmentFact, expect uint64) {
 	// admission step can fail (#128 rule 6).
 	h.wd.primaryAssigned(fact.Epoch)
 	if blocked, reason := h.localReadinessBlock(); blocked {
-		if expect != 0 {
-			// A kept epoch-start fact keeps its apply sequence: it stays in
-			// its own slot, replayed when readiness clears.
-			h.retainEpochStartRetry(fact, expect)
-		} else {
-			h.storeLocalReadinessReplayFact(fact)
-		}
+		// Deferred at the sequence this apply took (a replay re-deferred
+		// included): replayed when readiness clears, stale if another fact
+		// is applied first.
+		h.storeLocalReadinessReplayFact(fact, applySeq)
 		h.log.Printf("blockvolume: volume %s local readiness blocked (%s); NOT applying primary assignment %s@%d to adapter",
 			h.cfg.VolumeID, reason, fact.ReplicaId, fact.Epoch)
 		return

@@ -274,3 +274,87 @@ func TestALateOlderFactLeavesAKeptNewerReplayable(t *testing.T) {
 		t.Fatalf("next lsn %d -> %d after the kept fact's retry; want its epoch-start entry written (+1)", before, after)
 	}
 }
+
+// A late older fact is refused before any write: after a newer fact set an
+// ack-profile refusal and installed its peer store, an older-epoch fact
+// neither clears the refusal nor reaches the replica-set install.
+func TestALateOlderFactWritesNothing(t *testing.T) {
+	r := newRetryRig(t)
+	r.installTable(t)
+	newer := lineAt(3, 1, "r2", r.addrs[0], 1, storeID(0xbb))
+	newer.AckProfile = "sync-quorum" // another profile than the host's: the line is refused service
+	r.h.applyFact(newer)
+	refusal := r.h.AckProfileRefusal()
+	if refusal == "" {
+		t.Fatal("the newer fact under another ack profile set no refusal")
+	}
+	r.h.applyFact(lineAt(2, 1, "r2", r.addrs[0], 1, storeID(0xaa))) // late, older, the host's own profile
+	if got := r.h.AckProfileRefusal(); got != refusal {
+		t.Fatalf("a late older fact changed the ack-profile refusal to %q; want %q kept", got, refusal)
+	}
+	if got, ok := r.rv.PeerExpectedStore("r2"); !ok || got != storage.StoreIDFromBytes(storeID(0xbb)) {
+		t.Fatalf("a late older fact installed expected store %x (present %v); want the newer bb..", got[:2], ok)
+	}
+}
+
+// A fact deferred by local readiness is replayed only if nothing was applied
+// since it was accepted: once a stream fact at the same lineage and
+// generation (a replacement peer store) applies first, the replay that
+// follows readiness clearing does not restore the old store.
+func TestADeferredReadinessReplayIsStaleAfterANewerApply(t *testing.T) {
+	r := newRetryRig(t)
+	r.installTable(t)
+	r.h.BlockLocalReadiness("test: recovery pending")
+	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xaa))) // deferred on readiness
+	r.h.readinessReplayMu.Lock()
+	deferred := r.h.readinessReplayFact != nil
+	r.h.readinessReplayMu.Unlock()
+	if !deferred {
+		t.Fatal("the fact was not deferred on readiness")
+	}
+	r.h.ClearLocalReadinessBlock()
+	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xbb))) // the stream wins before the replay
+	if got, _ := r.rv.PeerExpectedStore("r2"); got != storage.StoreIDFromBytes(storeID(0xbb)) {
+		t.Fatalf("the stream fact installed %x; want bb..", got[:2])
+	}
+	r.h.SetReplicationVolume(r.rv) // dispatches the deferred fact
+	if got, _ := r.rv.PeerExpectedStore("r2"); got != storage.StoreIDFromBytes(storeID(0xbb)) {
+		t.Fatalf("the deferred replay restored expected store %x; want the newer bb.. kept", got[:2])
+	}
+}
+
+// The positive control: with nothing applied since, the deferred fact is
+// replayed when readiness clears and installs its store.
+func TestADeferredReadinessReplayAppliesWhenCurrent(t *testing.T) {
+	r := newRetryRig(t)
+	r.installTable(t)
+	r.h.BlockLocalReadiness("test: recovery pending")
+	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xaa))) // deferred on readiness
+	if _, ok := r.rv.PeerExpectedStore("r2"); ok {
+		t.Fatal("a deferred fact installed its peer")
+	}
+	r.h.ClearLocalReadinessBlock()
+	r.h.SetReplicationVolume(r.rv)
+	if got, ok := r.rv.PeerExpectedStore("r2"); !ok || got != storage.StoreIDFromBytes(storeID(0xaa)) {
+		t.Fatalf("the current deferred fact's replay installed %x (present %v); want aa..", got[:2], ok)
+	}
+}
+
+// A kept epoch-start fact whose replay is deferred again on readiness is not
+// lost: it is replayed (and writes its epoch start) once readiness clears.
+func TestAKeptFactRedeferredOnReadinessIsReplayedLater(t *testing.T) {
+	r := newRetryRig(t)
+	r.h.applyFact(line(1, "r2", r.addrs[0], 1, storeID(0xaa))) // refused (no epoch table yet), kept
+	if r.h.epochStartRetryFact == nil {
+		t.Fatal("the refused fact was not kept")
+	}
+	r.installTable(t)
+	r.h.BlockLocalReadiness("test: recovery pending")
+	r.h.retryEpochStart() // deferred again
+	r.h.ClearLocalReadinessBlock()
+	before := r.primary.NextLSN()
+	r.h.SetReplicationVolume(r.rv)
+	if after := r.primary.NextLSN(); after != before+1 {
+		t.Fatalf("next lsn %d -> %d after readiness cleared; want the kept fact's epoch-start entry written (+1)", before, after)
+	}
+}
