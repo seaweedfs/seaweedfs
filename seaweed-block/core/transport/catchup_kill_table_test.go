@@ -179,6 +179,56 @@ func TestACatchUpBarrierWithAnotherFirstLSNForTheEpochInvalidatesTheTable(t *tes
 	}
 }
 
+// The lane start's rows are a snapshot. After the sender sent matching
+// epoch-1 rows (frontier hint 10), the primary starts epoch 2 at LSN 11
+// before its scan; the sender, feeding all available WAL, ships 6..11 and
+// dies before the final barrier. The replica durably holds 11, an epoch-2
+// entry: it must not reload a valid table naming epoch 1 at 11.
+func TestAKeptCatchUpThatShipsAnEntryOfALaterEpochDoesNotLeaveAValidTable(t *testing.T) {
+	c := newCatchUpRig(t)
+	lineage := RecoveryLineage{SessionID: 3, Epoch: 1, EndpointVersion: 1, FrontierHint: 10}
+	conn, err := net.Dial("tcp", c.listener.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := WriteMsg(conn, MsgRecoveryLaneStart, EncodeRecoveryLaneStartWithRows(lineage, 5, []EpochRow{{Epoch: 1, FirstLSN: 1}})); err != nil {
+		t.Fatal(err)
+	}
+	// Epoch 2 starts at 11 on the primary before the scan.
+	primaryTable, _ := LoadEpochTable("", "v1")
+	if err := primaryTable.Replace([]EpochRow{{Epoch: 1, FirstLSN: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := primaryTable.Note(2, 11); err != nil {
+		t.Fatal(err)
+	}
+	if lsn, err := c.primary.Write(11, catchUpBlock(11)); err != nil || lsn != 11 {
+		t.Fatalf("primary write at epoch 2: lsn %d, err %v; want 11", lsn, err)
+	}
+	if _, err := c.primary.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	// The scan feeds everything available: 6..11.
+	if err := storage.ScanFrom(c.primary, 6, func(e storage.RecoveryEntry) error {
+		return WriteMsg(conn, MsgShipEntry, EncodeShipEntry(ShipEntry{Lineage: lineage, LBA: e.LBA, LSN: e.LSN, Data: e.Data}))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var end uint64
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if end, err = c.replica.Sync(); err == nil && end >= 11 {
+			break
+		}
+	}
+	_ = conn.Close() // the sender dies before the final barrier
+	tb := c.reloaded(t)
+	if end >= 11 && !tb.Invalid() && tb.LastDataRowAt(end) == (EpochRow{Epoch: 1, FirstLSN: 1}) {
+		t.Fatalf("the replica holds %d (11 is an epoch-2 entry) and reloads a valid table naming epoch 1 there: row %v", end, tb.LastDataRowAt(end))
+	}
+	t.Logf("replica end %d, table invalid=%t row=%v", end, tb.Invalid(), tb.LastDataRowAt(end))
+}
+
 // The crossing twin: a catch-up at an epoch above the table's last row may
 // ship entries of an epoch the table cannot name, so it invalidates the table
 // at its start; interrupted before the final barrier, the table stays invalid
