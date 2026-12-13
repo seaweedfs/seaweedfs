@@ -74,7 +74,8 @@ func (c *commandVolumeTierMove) Help() string {
 
 	The command ensures the target replication is fully achieved on the destination tier
 	before deleting old replicas. This prevents data loss if a destination disk fails
-	before replication repair completes.
+	before replication repair completes. A volume with fewer replicas than its
+	replication asks for is not moved; run volume.fix.replication first.
 
 	When -toReplication is specified, the moved volume is reconfigured with the new
 	replication setting. Otherwise, the volume's existing replication is preserved.
