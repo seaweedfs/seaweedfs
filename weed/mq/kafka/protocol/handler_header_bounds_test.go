@@ -129,3 +129,17 @@ func TestParseOffsetFetchRequestIgnoresWireCountForCapacity(t *testing.T) {
 		t.Fatalf("unexpected request: %+v", req)
 	}
 }
+
+func TestParseMetadataTopicsIgnoresWireCountForCapacity(t *testing.T) {
+	h := &Handler{}
+	body := []byte{0x00, 0x0f, 0x42, 0x40, 0, 1, 't'}
+	var topics []string
+	if grown := allocatedBytes(func() {
+		topics = h.parseMetadataTopics(body)
+	}); grown > 1<<20 {
+		t.Fatalf("allocated %d bytes for a %d byte body", grown, len(body))
+	}
+	if len(topics) != 1 || topics[0] != "t" {
+		t.Fatalf("unexpected topics: %v", topics)
+	}
+}

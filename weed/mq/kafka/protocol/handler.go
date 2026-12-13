@@ -1901,7 +1901,7 @@ func (h *Handler) parseMetadataTopics(requestBody []byte) []string {
 	}
 	if topicsCount <= 1000000 { // sane bound
 		offset += 4
-		topics := make([]string, 0, topicsCount)
+		topics := make([]string, 0)
 		for i := uint32(0); i < topicsCount && offset+2 <= len(requestBody); i++ {
 			nameLen := int(binary.BigEndian.Uint16(requestBody[offset : offset+2]))
 			offset += 2
