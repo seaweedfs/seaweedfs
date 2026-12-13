@@ -224,7 +224,7 @@ func (r *RecoverySink) NotifyAppend(lba uint32, lsn uint64, data []byte) error {
 		}
 		return ErrSinkSealed
 	}
-	err := r.e.WalShipperFor(r.replicaID).NotifyAppend(lba, lsn, data)
+	_, _, err := r.e.notifyAppendRecorded(r.replicaID, lba, lsn, data)
 	if errors.Is(err, ErrWalShipperSessionSealed) {
 		return ErrSinkBarrierSealed
 	}

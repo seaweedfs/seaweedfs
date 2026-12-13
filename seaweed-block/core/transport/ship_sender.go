@@ -90,6 +90,14 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 	if e.dualLane != nil && e.dualLane.Bridge.HasRegisteredSession(recovery.ReplicaID(replicaID)) {
 		err := e.dualLane.Bridge.PushLiveWrite(recovery.ReplicaID(replicaID), lba, lsn, data)
 		if err == nil {
+			// The session sink fed the shipper (notifyAppendRecorded);
+			// emitted only if that call wrote it.
+			entry := e.walShipperEntryFor(replicaID)
+			if !entry.wroteLastCall(lsn) {
+				log.Printf("transport: live write not emitted replica=%s lsn=%d route=recovery shipper=%p mode=%s cursor=%d",
+					replicaID, lsn, entry.shipper, entry.shipper.Mode(), entry.shipper.Cursor())
+				return LiveWriteNotEmitted, nil
+			}
 			return LiveWriteEmitted, nil
 		}
 		if errors.Is(err, recovery.ErrSessionNotLiveReady) {
@@ -193,19 +201,21 @@ func (e *BlockExecutor) FeedLiveWrite(replicaID string, lineage RecoveryLineage,
 	// place.
 	//
 	// Per v3-recovery-wal-shipper-mini-plan.md §3 P1.
-	entry := e.walShipperEntryFor(replicaID)
-	s := entry.shipper
+	// The entry must exist before its emit context is set (an update
+	// without one is a no-op).
+	_ = e.walShipperEntryFor(replicaID)
 	e.updateWalShipperEmitContext(replicaID, conn, lineage, EmitProfileSteadyMsgShip)
-	if err := s.NotifyAppend(lba, lsn, data); err != nil {
+	// The answer is this call's own: the instance that took the write says
+	// whether it wrote it.
+	entry, wrote, err := e.notifyAppendRecorded(replicaID, lba, lsn, data)
+	if err != nil {
 		return LiveWriteRetained, fmt.Errorf("transport: ship: write failed replica=%s lsn=%d: %w",
 			replicaID, lsn, err)
 	}
-	// Read what the instance that took the write wrote, not whichever
-	// entry the replica id names now.
-	if wrote := entry.wroteLSN.Load(); wrote < lsn {
-		current := e.WalShipperFor(replicaID)
-		log.Printf("transport: live write not emitted replica=%s lsn=%d shipper=%p current=%p mode=%s cursor=%d wrote=%d",
-			replicaID, lsn, s, current, s.Mode(), s.Cursor(), wrote)
+	if !wrote {
+		s := entry.shipper
+		log.Printf("transport: live write not emitted replica=%s lsn=%d route=steady shipper=%p current=%p mode=%s cursor=%d",
+			replicaID, lsn, s, e.WalShipperFor(replicaID), s.Mode(), s.Cursor())
 		return LiveWriteNotEmitted, nil
 	}
 	return LiveWriteEmitted, nil

@@ -1,12 +1,16 @@
 package transport
 
 import (
+	"bytes"
+	"context"
+	"io"
 	"net"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/core/storage/memorywal"
 )
 
 // FeedLiveWrite answers LiveWriteEmitted only for an entry that reached the
@@ -120,4 +124,63 @@ func TestExecutor_FeedLiveWrite_EmittedReadsTheInstanceThatTookIt(t *testing.T) 
 	if disposition != LiveWriteEmitted {
 		t.Fatalf("a written write whose entry was replaced after the write: disposition=%v, want LiveWriteEmitted", disposition)
 	}
+}
+
+// The recovery route answers from the session sink's own call: the sink
+// records whether its NotifyAppend wrote the write, and FeedLiveWrite's
+// recovery branch reads that record for the same LSN.
+func TestRecoverySink_NotifyAppendRecordsWhetherItWrote(t *testing.T) {
+	primary := memorywal.NewStore(8, 64)
+	e := NewBlockExecutor(primary, "127.0.0.1:0")
+	const replicaID = "r1"
+	data := bytes.Repeat([]byte{0x5a}, 64)
+	for lba := uint32(0); lba < 2; lba++ {
+		if _, err := primary.Write(lba, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := primary.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	sessionConn, sessionPeer := net.Pipe()
+	steadyConn, steadyPeer := net.Pipe()
+	for _, c := range []net.Conn{sessionConn, sessionPeer, steadyConn, steadyPeer} {
+		t.Cleanup(func() { _ = c.Close() })
+	}
+	for _, c := range []net.Conn{sessionPeer, steadyPeer} {
+		go func() { _, _ = io.Copy(io.Discard, c) }()
+	}
+	_ = e.WalShipperFor(replicaID)
+	sink := NewRecoverySink(e, replicaID,
+		sessionConn, RecoveryLineage{SessionID: 77, Epoch: 1, EndpointVersion: 1, TargetLSN: 2},
+		steadyConn, RecoveryLineage{SessionID: 1, Epoch: 1, EndpointVersion: 1, TargetLSN: 1},
+	)
+	if err := sink.StartSession(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.DrainBacklog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	entry := e.walShipperEntryFor(replicaID)
+
+	// LSN 2 went out in the drain; offered again, this call writes nothing.
+	if err := sink.NotifyAppend(1, 2, data); err != nil {
+		t.Fatal(err)
+	}
+	if entry.wroteLastCall(2) {
+		t.Fatal("lsn 2 offered again after the drain sent it: recorded as written by this call")
+	}
+
+	// The next write goes out on this call.
+	lsn, err := primary.Write(2, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.NotifyAppend(2, lsn, data); err != nil {
+		t.Fatal(err)
+	}
+	if !entry.wroteLastCall(lsn) {
+		t.Fatalf("lsn %d written on this call: not recorded as written", lsn)
+	}
+	sink.EndSession()
 }

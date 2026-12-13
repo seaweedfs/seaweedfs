@@ -6,7 +6,6 @@ import (
 	"log"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
@@ -132,11 +131,12 @@ type walShipperEntry struct {
 	// so shipCursor advances atomically with emit. nil = no-op.
 	postEmit func(lsn uint64)
 
-	// wroteLSN is the highest LSN this entry's EmitFunc wrote to a
-	// connection. The shipper also returns nil for an entry it skipped
-	// (at or below its cursor) or dropped (no connection); FeedLiveWrite
-	// reads this to report only a written entry as emitted.
-	wroteLSN atomic.Uint64
+	// lastCall is the last NotifyAppend through notifyAppendRecorded:
+	// its LSN and whether that call wrote it. FeedLiveWrite's recovery
+	// route reads it after the session sink took the write. Guarded by
+	// emitCtxMu.
+	lastCallLSN   uint64
+	lastCallWrote bool
 
 	// writeMu serializes conn.Write on the entry's emitConn across
 	// EmitFunc and any external writer that shares this conn (notably
@@ -938,7 +938,7 @@ func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 }
 
 // walShipperEntryFor is WalShipperFor's entry: the shipper with its emit
-// context and written LSN, created on first use.
+// context, created on first use.
 func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 	e.walShipperMu.Lock()
 	defer e.walShipperMu.Unlock()
@@ -967,8 +967,9 @@ func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 			// scan or steady catch-up). This avoids racing against
 			// session-bracket installation when callers inject live
 			// writes via PushLiveWrite during the WalShipperFor →
-			// sink.StartSession window.
-			return nil
+			// sink.StartSession window. The shipper treats this as a
+			// success that wrote nothing.
+			return errEmitNoContext
 		}
 
 		// C1 (§6.8 #1 mechanical SINGLE-SERIALIZER): hold writeMu
@@ -1013,14 +1014,6 @@ func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 		// so coord.RecordShipped advances the per-replica shipCursor.
 		// Fired OUTSIDE writeMu so the callback doesn't deadlock with
 		// itself or block the next writer.
-		if err == nil {
-			for {
-				old := entry.wroteLSN.Load()
-				if lsn <= old || entry.wroteLSN.CompareAndSwap(old, lsn) {
-					break
-				}
-			}
-		}
 		if err == nil && postEmit != nil {
 			postEmit(lsn)
 		}
@@ -1041,6 +1034,25 @@ func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 	entry.shipper = s
 	e.walShippers[replicaID] = entry
 	return entry
+}
+
+// notifyAppendRecorded feeds one write to replicaID's shipper and records
+// on its entry whether this call wrote it.
+func (e *BlockExecutor) notifyAppendRecorded(replicaID string, lba uint32, lsn uint64, data []byte) (*walShipperEntry, bool, error) {
+	entry := e.walShipperEntryFor(replicaID)
+	wrote, err := entry.shipper.NotifyAppendWrote(lba, lsn, data)
+	entry.emitCtxMu.Lock()
+	entry.lastCallLSN, entry.lastCallWrote = lsn, wrote
+	entry.emitCtxMu.Unlock()
+	return entry, wrote, err
+}
+
+// wroteLastCall reports whether the last recorded NotifyAppend was for lsn
+// and wrote it.
+func (entry *walShipperEntry) wroteLastCall(lsn uint64) bool {
+	entry.emitCtxMu.Lock()
+	defer entry.emitCtxMu.Unlock()
+	return entry.lastCallLSN == lsn && entry.lastCallWrote
 }
 
 // AdvanceLiveShipCursor records that recovery has durably carried the
