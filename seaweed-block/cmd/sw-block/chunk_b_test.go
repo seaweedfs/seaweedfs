@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 // memChunkStore is a filer with its volume servers: entries in memory,
@@ -60,7 +61,9 @@ func useMemChunkStore(t *testing.T, store *memChunkStore) {
 	assumeSingleFilerFixture(t)
 	prev, prevResolve, prevRestore, prevLevel := dialChunkFiler, resolveVolumeID, restoreCreateRPC, readClusterFormatLevel
 	readClusterFormatLevel = func(context.Context, string) (uint32, error) { return 0, nil } // a test sets its own level
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return store, func() error { return nil }, nil }
+	dialChunkFiler = func(string, link.TLSFiles) (chunkstore.Filer, func() error, error) {
+		return store, func() error { return nil }, nil
+	}
 	resolveVolumeID = testResolve
 	restoreCreateRPC = func(ctx context.Context, _ string, req *control.CreateVolumeRequest) (*control.CreateVolumeResponse, error) {
 		sid, err := testResolve(ctx, "", req.GetSourceVolume())

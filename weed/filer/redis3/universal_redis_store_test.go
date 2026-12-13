@@ -130,6 +130,25 @@ func TestRemovingTheLastChildDropsTheListing(t *testing.T) {
 	}
 }
 
+func TestDeleteFolderChildrenFailingADeleteKeepsTheListing(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	for _, name := range []string{"a", "b", "c"} {
+		insertTestEntry(t, store, dir.Child(name), time.Now(), 0)
+	}
+	// a's value and child listing go through, then deleting b's value fails.
+	failing := &failingCommands{name: "del"}
+	failing.skip.Store(2)
+	failing.left.Store(1)
+	store.Client.AddHook(failing)
+	if err := store.DeleteFolderChildren(ctx, dir); err == nil {
+		t.Fatalf("DeleteFolderChildren succeeded although deleting a child failed")
+	}
+	if names := listNames(t, store, dir); fmt.Sprint(names) != "[b c]" {
+		t.Errorf("listed %v after the failed delete, want [b c]", names)
+	}
+}
+
 // A configured keyPrefix must scope every key the store writes: entry values,
 // directory listings (and their skiplist nodes and locks), and Kv keys. The
 // raw-key assertions below would still pass a round-trip check if reads and
@@ -275,6 +294,26 @@ func insertTestEntry(t *testing.T, store *UniversalRedis3Store, path util.FullPa
 		Attr:     filer.Attr{Crtime: crtime, Mtime: crtime, Mode: 0644, TtlSec: ttlSec},
 	}); err != nil {
 		t.Fatalf("InsertEntry %s: %v", path, err)
+	}
+}
+
+func TestListDirectoryEntriesStopsAtUnreadableMember(t *testing.T) {
+	store, dir := newTestStore(t)
+	ctx := context.Background()
+	for _, name := range []string{"a", "b", "c"} {
+		insertTestEntry(t, store, dir.Child(name), time.Now(), 0)
+	}
+	// Keep b in the index but make its value undecodable.
+	if err := store.Client.Set(ctx, store.getKey(string(dir.Child("b"))), []byte{0xff}, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	last, err := store.ListDirectoryEntries(ctx, dir, "", true, 100, func(entry *filer.Entry) (bool, error) {
+		names = append(names, entry.Name())
+		return true, nil
+	})
+	if err == nil || last != "b" || fmt.Sprint(names) != "[a]" {
+		t.Fatalf("listed %v through %q, err %v, want [a] and an error at b", names, last, err)
 	}
 }
 

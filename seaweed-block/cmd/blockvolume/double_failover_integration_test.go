@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -22,13 +23,34 @@ import (
 //  1. r1 serves at epoch 1; block A is written and flushed (acknowledged).
 //  2. r1 is killed. The gate fences the two survivors at 2 and promotes one
 //     of them (P2); block B is written and flushed on P2.
-//  3. r1 restarts and rejoins P2 at epoch 2 as a healthy replica. At RF3
-//     sync_quorum a fenced decision needs two survivors, so without the
-//     rejoin the second failover could not be decided.
+//  3. r1 restarts and rejoins P2 at epoch 2 as a healthy replica (a rebuild,
+//     so every host runs --recovery-mode dual-lane). At RF3 sync_quorum a
+//     fenced decision needs two survivors, so without the rejoin the second
+//     failover could not be decided.
 //  4. P2 is killed. The gate fences the two survivors at 3 and promotes one
 //     of them (P3); block C is written and flushed on P3.
 //  5. A, B and C all read back on P3.
 func TestDoubleFailoverReadsBackEveryAckedWrite(t *testing.T) {
+	runDoubleFailover(t, "dual-lane")
+}
+
+// TestDoubleFailoverLegacyLeavesTheOldPrimaryDegraded runs the same cluster in
+// the default recovery mode (legacy), which refuses a rebuild:
+//
+//  1. and 2. as above: A on r1, r1 killed, a survivor promoted at 2 (P2), B
+//     on P2.
+//  3. r1 restarts. It needs a rebuild to rejoin P2, so P2 refuses it
+//     (legacy_rebuild_refused) and lists it degraded; A and B read back on P2.
+//  4. P2 is killed. r1 still answers the fencing round, so the gate decides,
+//     but it promotes the replica that holds B: A and B read back there, and
+//     r1, which never received B, neither serves as primary nor answers a
+//     read. With r1 degraded the new primary is the only replica that can
+//     acknowledge, so a write W is not acknowledged; reads continue.
+func TestDoubleFailoverLegacyLeavesTheOldPrimaryDegraded(t *testing.T) {
+	runDoubleFailover(t, "legacy")
+}
+
+func runDoubleFailover(t *testing.T, recoveryMode string) {
 	bins := buildG54Binaries(t)
 	h := &plannedHandoffHarness{dir: t.TempDir(), t: t}
 	h.masterAddr = handoffAddress(t)
@@ -38,10 +60,14 @@ func TestDoubleFailoverReadsBackEveryAckedWrite(t *testing.T) {
 		args                                    []string
 	}
 	hosts := make([]*host, 3)
+	dataAddress := handoffAddress
+	if recoveryMode == "dual-lane" {
+		dataAddress = handoffDualLaneAddress
+	}
 	var nodes, placements strings.Builder
 	for i := range hosts {
 		id := fmt.Sprintf("s%d", i+1)
-		hosts[i] = &host{id: id, rid: fmt.Sprintf("r%d", i+1), data: handoffAddress(t), ctrl: handoffAddress(t), status: handoffAddress(t), nvme: handoffAddress(t), root: filepath.Join(h.dir, "vol-"+id)}
+		hosts[i] = &host{id: id, rid: fmt.Sprintf("r%d", i+1), data: dataAddress(t), ctrl: handoffAddress(t), status: handoffAddress(t), nvme: handoffAddress(t), root: filepath.Join(h.dir, "vol-"+id)}
 		fmt.Fprintf(&nodes, "  - server_id: %s\n    data_addr: %s\n    ctrl_addr: %s\n", id, hosts[i].data, hosts[i].ctrl)
 		fmt.Fprintf(&placements, "      - server_id: %s\n        replica_id: %s\n", id, hosts[i].rid)
 	}
@@ -62,7 +88,7 @@ func TestDoubleFailoverReadsBackEveryAckedWrite(t *testing.T) {
 		b.args = []string{"--volume-lock-dir-test-only", lockDir, "--master", h.masterAddr, "--server-id", b.id, "--volume-id", "v1",
 			"--replica-id", b.rid, "--data-addr", b.data, "--ctrl-addr", b.ctrl, "--status-addr", b.status,
 			"--durable-root", b.root, "--durable-impl", "walstore", "--durable-blocks", "65536", "--durable-blocksize", "4096",
-			"--heartbeat-interval", "200ms", "--t1-readiness", "--replication-ack", "sync-quorum",
+			"--heartbeat-interval", "200ms", "--t1-readiness", "--replication-ack", "sync-quorum", "--recovery-mode", recoveryMode,
 			"--nvme-listen", b.nvme, "--nvme-subsysnqn", plannedHandoffNQN}
 		b.d = h.start(t, "blockvolume-"+b.id, bins.volume, b.args...)
 	}
@@ -149,6 +175,48 @@ func TestDoubleFailoverReadsBackEveryAckedWrite(t *testing.T) {
 	// 3. r1 restarts and rejoins P2 at epoch 2 (two survivors are needed
 	// for the next fenced decision).
 	p1.d = h.start(t, "blockvolume-"+p1.id+"-restart", bins.volume, p1.args...)
+	if recoveryMode == "legacy" {
+		legacyRejoinIsRefused(t, p2.d, p2.rid, p2.status, p1.rid, "2")
+		readBack(p2, acked, "blocks A and B")
+		// 4. P2 is killed. The degraded r1 still answers the fencing round,
+		// so the gate decides, but it promotes the replica that holds B,
+		// never r1.
+		p2.d.kill(t)
+		p3 := promotedAmong(3, others(p2))
+		if p3 == p1 {
+			t.Fatalf("the degraded %s, which never received B, was promoted at epoch 3", p1.rid)
+		}
+		readBack(p3, acked, "blocks A and B")
+		staleReplicaServesNothing(t, p1.rid, p1.status, p1.nvme)
+		// With P2 dead and r1 degraded, p3 is the only replica that can
+		// acknowledge, so under sync_quorum a write W must not be
+		// acknowledged within the host's I/O bound (nvmeIODeadline per
+		// command): an acknowledged W would be held by one replica. The
+		// refusal must be p3's answer for want of a second replica (see
+		// quorumRefusal; it names r1 or the dead P2, whichever it meets
+		// first), not a transport failure. W is not acknowledged,
+		// so it is not required to read back.
+		c := dialNVMe(t, p3.nvme, plannedHandoffNQN)
+		werr := c.tryWrite(2, bytes.Repeat([]byte{0xc3}, 4096))
+		if werr == nil {
+			werr = c.tryFlush()
+		}
+		c.close()
+		if werr == nil {
+			t.Fatalf("write W was acknowledged on %s with %s degraded and P2 dead: one replica holds it under sync_quorum", p3.rid, p1.rid)
+		}
+		var witness string
+		for end := time.Now().Add(5 * time.Second); witness == "" && time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+			witness = strings.TrimRight(p3.d.line("replication fan-out failed lba=2 "), "\r")
+		}
+		if err := quorumRefusal(werr, witness, 2, p1.rid, p2.rid); err != nil {
+			t.Fatalf("write W on %s: %v", p3.rid, err)
+		}
+		t.Logf("write W on %s was refused: %v; %s", p3.rid, werr, witness)
+		// Reads continue after the refused write.
+		readBack(p3, acked, "blocks A and B after the refused write")
+		return
+	}
 	waitPeersHealthyAt(t, p2.status, 2, rids(others(p2))...)
 	gateSawReady(p2)
 
@@ -164,6 +232,87 @@ func TestDoubleFailoverReadsBackEveryAckedWrite(t *testing.T) {
 
 	// 5. Every acknowledged write reads back on the last primary.
 	readBack(p3, acked, "blocks A, B and C")
+}
+
+// legacyRejoinIsRefused checks a legacy rejoin: the primary logs that the
+// replica needs a rebuild at an epoch matching epochPattern and refuses it
+// with the typed reason (/status/peers has no reason field), and lists it
+// degraded. The log line is matched whole: operators are told to look for
+// it, so rewording it must change this test.
+func legacyRejoinIsRefused(t *testing.T, primary *daemon, primaryRID, primaryStatus, rid, epochPattern string) {
+	t.Helper()
+	line := strings.TrimRight(primary.waitLog(t, 120*time.Second, "adapter: replica "+rid+" needs a rebuild at epoch="), "\r")
+	want := regexp.MustCompile(`adapter: replica ` + regexp.QuoteMeta(rid) + ` needs a rebuild at epoch=` + epochPattern + ` EV=[0-9]+; refused: legacy_rebuild_refused$`)
+	if !want.MatchString(line) {
+		t.Fatalf("%s did not refuse the rebuild %s needs with the documented line; got %q, want a match of %s", primaryRID, rid, line, want)
+	}
+	t.Logf("refusal line: %s", line)
+	poll(t, 30*time.Second, fmt.Sprintf("%s never listed %s degraded with RebuildRefused=legacy_rebuild_refused after refusing its rebuild", primaryRID, rid), func() bool {
+		state, refused := peerStatusAt(primaryStatus, rid)
+		return state == "degraded" && refused == "legacy_rebuild_refused"
+	})
+}
+
+// staleReplicaServesNothing checks that a replica left degraded neither
+// serves as primary nor answers an NVMe read.
+func staleReplicaServesNothing(t *testing.T, rid, statusAddr, nvmeAddr string) {
+	t.Helper()
+	if epoch, ok := statusPrimaryEpoch(statusAddr); ok {
+		t.Fatalf("the stale replica %s serves as primary at epoch %d", rid, epoch)
+	}
+	if c, err := dialNVMeErr(nvmeAddr, plannedHandoffNQN); err == nil {
+		data, rerr := c.tryRead(0, 4096)
+		c.close()
+		if rerr == nil {
+			t.Fatalf("the stale replica %s answered a read (%d bytes)", rid, len(data))
+		}
+	}
+}
+
+// statusPrimaryEpoch reports the epoch at which the host at statusAddr serves
+// as a healthy primary (false when it does not, or is unreachable).
+func statusPrimaryEpoch(statusAddr string) (uint64, bool) {
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Get("http://" + statusAddr + "/status?volume=v1")
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	var st struct {
+		Epoch         uint64
+		Healthy       bool
+		AuthorityRole string
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&st) != nil || !st.Healthy || st.AuthorityRole != "primary" {
+		return 0, false
+	}
+	return st.Epoch, true
+}
+
+// peerStatusAt returns the state and the rebuild refusal the primary at
+// statusAddr lists for rid (both "" when it is not listed or the primary
+// does not answer).
+func peerStatusAt(statusAddr, rid string) (state, rebuildRefused string) {
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Get("http://" + statusAddr + "/status/peers?volume=v1")
+	if err != nil {
+		return "", ""
+	}
+	defer resp.Body.Close()
+	var st struct {
+		Peers []struct {
+			ReplicaID      string
+			State          string
+			RebuildRefused string
+		}
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&st) != nil {
+		return "", ""
+	}
+	for _, p := range st.Peers {
+		if p.ReplicaID == rid {
+			return p.State, p.RebuildRefused
+		}
+	}
+	return "", ""
 }
 
 // statusIsPrimaryAt reports whether the host at statusAddr serves as a

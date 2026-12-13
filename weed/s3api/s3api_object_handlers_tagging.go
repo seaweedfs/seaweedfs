@@ -3,7 +3,7 @@ package s3api
 import (
 	"context"
 	"encoding/xml"
-	"fmt"
+	"errors"
 	"io"
 	"net/http"
 
@@ -77,6 +77,13 @@ func (s3a *S3ApiServer) GetObjectTaggingHandler(w http.ResponseWriter, r *http.R
 	} else {
 		// Handle regular (non-versioned) object tagging retrieval
 		entry, err = s3a.getObjectEntryRoutedByKey(bucket, object)
+		if err == nil {
+			if err = checkTaggedEntry(entry, object); errors.Is(err, errDirectoryKeyHoldsObject) {
+				// "dir/" is the directory the object "dir" has other keys under,
+				// with no tags of its own, as its HEAD shows.
+				entry, err = &filer_pb.Entry{Name: entry.Name, IsDirectory: true}, nil
+			}
+		}
 		if err != nil {
 			if err == filer_pb.ErrNotFound {
 				glog.Errorf("GetObjectTaggingHandler %s: %v", r.URL, err)
@@ -200,9 +207,11 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 			}
 		}
 	} else {
-		// Handle regular (non-versioned) object tagging modification
-		target := util.FullPath(fmt.Sprintf("%s/%s", s3a.bucketDir(bucket), object))
-		dir, name := target.DirAndName()
+		// Handle regular (non-versioned) object tagging modification. The entry is
+		// named the way the read path names it, so a "dir/" key is the directory's
+		// own entry; split with the slash kept, its lookup found the directory but
+		// the update went to "dir/dir".
+		dir, name := util.NewFullPath(s3a.bucketDir(bucket), object).DirAndName()
 
 		putAction := s3_constants.S3_ACTION_PUT_OBJECT_TAGGING
 		if versionId != "" {
@@ -213,12 +222,18 @@ func (s3a *S3ApiServer) PutObjectTaggingHandler(w http.ResponseWriter, r *http.R
 			return
 		}
 
-		updated, logTsNs, err := s3a.setTags(s3a.routableWriteOwner(bucket, object), dir, name, tags)
+		updated, logTsNs, err := s3a.setTags(s3a.routableWriteOwner(bucket, object), dir, name, object, tags)
 		if err != nil {
-			if err == filer_pb.ErrNotFound {
+			switch {
+			case err == filer_pb.ErrNotFound:
 				glog.Errorf("PutObjectTaggingHandler setTags %s: %v", r.URL, err)
 				s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
-			} else {
+			case errors.Is(err, errDirectoryKeyHoldsObject):
+				// The tags would replace those of the object "dir", as a marker
+				// written there would replace the object.
+				glog.V(2).Infof("PutObjectTaggingHandler setTags %s: %v", r.URL, err)
+				s3err.WriteErrorResponse(w, r, s3err.ErrExistingObjectIsFile)
+			default:
 				glog.Errorf("PutObjectTaggingHandler setTags %s: %v", r.URL, err)
 				s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 			}
@@ -347,9 +362,9 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 			}
 		}
 	} else {
-		// Handle regular (non-versioned) object tagging deletion
-		target := util.FullPath(fmt.Sprintf("%s/%s", s3a.bucketDir(bucket), object))
-		dir, name := target.DirAndName()
+		// Handle regular (non-versioned) object tagging deletion, on the entry the
+		// read path names (see the PUT above)
+		dir, name := util.NewFullPath(s3a.bucketDir(bucket), object).DirAndName()
 
 		deleteAction := s3_constants.S3_ACTION_DELETE_OBJECT_TAGGING
 		if versionId != "" {
@@ -360,7 +375,7 @@ func (s3a *S3ApiServer) DeleteObjectTaggingHandler(w http.ResponseWriter, r *htt
 			return
 		}
 
-		updated, logTsNs, err := s3a.rmTags(s3a.routableWriteOwner(bucket, object), dir, name)
+		updated, logTsNs, err := s3a.rmTags(s3a.routableWriteOwner(bucket, object), dir, name, object)
 		if err != nil {
 			if err == filer_pb.ErrNotFound {
 				glog.Errorf("DeleteObjectTaggingHandler %s: %v", r.URL, err)

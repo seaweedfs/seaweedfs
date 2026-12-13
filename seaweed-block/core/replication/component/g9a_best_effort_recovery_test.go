@@ -13,6 +13,7 @@ func TestG9A_BestEffortWriteStillFeedsLaggingReplicaRecovery(t *testing.T) {
 		WithBlockGeometry(64, 4096).
 		WithLiveShip().
 		WithEngineDrivenRecovery().
+		WithDualLaneRecovery().
 		Start()
 	logRecoveryStateOnFailure(t, c)
 	c.primary.RepVol.SetDurabilityMode(replication.DurabilityBestEffort)

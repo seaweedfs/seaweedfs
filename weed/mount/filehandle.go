@@ -38,8 +38,19 @@ type FileHandle struct {
 	wfs             *WFS
 
 	// cache file has been written to
-	pendingAppend         bool
-	pendingAppendOffset   uint64
+	pendingAppend       bool
+	pendingAppendOffset uint64
+	// nonAppendWrite: a write without O_APPEND, a copy_file_range into the
+	// file or a fallocate that grew it reached the handle; its flushes never
+	// publish through AppendToEntry again.
+	nonAppendWrite bool
+	// appendUnsettled: an append went out and the entry after it could not be
+	// read; until one is adopted, no flush appends the handle's chunks again.
+	appendUnsettled bool
+	// pendingAttrs: the attribute changes (fuse.FATTR_MODE, _UID, _GID,
+	// _MTIME, and pendingXattr) made while the handle was dirty, which its
+	// flush still publishes. An append flush publishes them after the append.
+	pendingAttrs          uint32
 	writebackContentError *atomic.Bool
 	dirtyMetadata         bool
 	dirtyContent          bool
@@ -354,12 +365,14 @@ func mergeKeepsBuffered(merged, local *filer_pb.Entry) bool {
 }
 
 // baseMark records what the handle did over base that its entry does not
-// show: the lowest size a truncate set (-1 for none), a whole-file rewrite of
-// its chunks, and what the flushes that failed over base sent where the filer
-// may have stored one (committed with its answer lost).
+// show: the lowest size a truncate set (-1 for none), a truncate that grew the
+// file, a whole-file rewrite of its chunks, and what the flushes that failed
+// over base sent where the filer may have stored one (committed with its
+// answer lost).
 type baseMark struct {
 	base        *filer_pb.Entry
 	truncatedTo int64
+	grew        bool
 	rewrote     bool
 	folds       []*chunkFold
 	sent        *sentChunks
@@ -519,6 +532,11 @@ func (fh *FileHandle) noteTruncate(size uint64) {
 	})
 }
 
+// noteGrow records a truncate that grew the file over the current base.
+func (fh *FileHandle) noteGrow() {
+	fh.markBase(func(m *baseMark) { m.grew = true })
+}
+
 // noteRewrite records that the handle's chunks were rewritten from its view
 // of the current base.
 func (fh *FileHandle) noteRewrite() {
@@ -636,6 +654,7 @@ func (fh *FileHandle) ResetDirtyPages() {
 	fh.dirtyMetadata = false
 	fh.dirtyContent = false
 	fh.pendingAppend = false
+	fh.pendingAttrs = 0
 	fh.contentType = ""
 }
 

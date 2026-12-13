@@ -60,6 +60,40 @@ func TestIsDirectoryKeyObject(t *testing.T) {
 	}
 }
 
+// A promotion before promotions were marked left the file's data on the directory.
+// A directory has no chunks of its own, so chunks are the object of the key without
+// the slash, as the mark says on a promotion since. Inline content stays ambiguous,
+// since a "dir/" marker keeps its body there too, and data kept only remotely is not
+// taken off a directory when its object is removed, so neither counts.
+func TestIsPrefixObject(t *testing.T) {
+	chunk := []*FileChunk{{FileId: "1,01", Size: 75}}
+	mark := map[string][]byte{s3_constants.SeaweedFSPrefixObject: []byte("true")}
+
+	cases := []struct {
+		name string
+		e    *Entry
+		want bool
+	}{
+		{"marked directory", &Entry{IsDirectory: true, Attributes: &FuseAttributes{}, Extended: mark}, true},
+		{"directory promoted from file keeps chunks", &Entry{IsDirectory: true, Attributes: &FuseAttributes{}, Chunks: chunk}, true},
+		{"plain directory", &Entry{IsDirectory: true, Attributes: &FuseAttributes{}}, false},
+		{"directory promoted from remote-tiered file", &Entry{IsDirectory: true, Attributes: &FuseAttributes{}, RemoteEntry: &RemoteEntry{RemoteSize: 100}}, false},
+		{"directory marker with mime", &Entry{IsDirectory: true, Attributes: &FuseAttributes{Mime: "application/x-directory"}}, false},
+		{"directory marker with a body", &Entry{IsDirectory: true, Attributes: &FuseAttributes{Mime: "text/plain"}, Content: []byte("abc")}, false},
+		{"remote mount directory has no remote size", &Entry{IsDirectory: true, Attributes: &FuseAttributes{}, RemoteEntry: &RemoteEntry{StorageName: "s3"}}, false},
+		{"regular file with chunks", &Entry{Attributes: &FuseAttributes{}, Chunks: chunk}, false},
+		{"marked file", &Entry{Attributes: &FuseAttributes{}, Extended: mark}, false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := c.e.IsPrefixObject(); got != c.want {
+				t.Errorf("IsPrefixObject() = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
 func TestMarkPrefixObject(t *testing.T) {
 	entry := &Entry{Name: "foo", Attributes: &FuseAttributes{FileMode: 0644}}
 

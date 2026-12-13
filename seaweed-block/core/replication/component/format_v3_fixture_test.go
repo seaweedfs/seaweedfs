@@ -3,6 +3,7 @@ package component_test
 import (
 	"github.com/seaweedfs/seaweed-block/core/replication/component"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/core/transport"
 	"testing"
 )
 
@@ -20,5 +21,15 @@ func primeReplicaZeroBase(t *testing.T, c *component.Cluster, floor uint64) {
 	}
 	if err := h.MarkBaseComplete(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// primeReplicaLive applies an entry through replica 0's apply gate on the
+// live lane, as a live ship does, so the gate still knows it after the
+// store flushes it out of the WAL.
+func primeReplicaLive(t *testing.T, c *component.Cluster, lba uint32, data []byte, lsn uint64) {
+	t.Helper()
+	if err := c.ApplyGate(0).ApplyLive(transport.RecoveryLineage{}, lba, data, lsn); err != nil {
+		t.Fatalf("prime replica lba=%d lsn=%d: %v", lba, lsn, err)
 	}
 }

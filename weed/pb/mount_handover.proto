@@ -108,6 +108,10 @@ message FileHandle {
     bool dirty_content = 19;
     bool pending_append = 20;
     uint64 pending_append_offset = 21;
+    // Every write this handle took was an append (O_APPEND): its flushes go
+    // through AppendToEntry. Absent, from an older sender or after any other
+    // write, it is not known, and the handle flushes the ordinary way.
+    bool appends_only = 22;
 }
 
 message StreamEntry {

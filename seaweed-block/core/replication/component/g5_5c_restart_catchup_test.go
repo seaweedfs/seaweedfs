@@ -251,6 +251,7 @@ func TestG5_5C_RestartCatchUp_Convergence(t *testing.T) {
 		WithBlockGeometry(64, 4096).
 		WithLiveShip().
 		WithEngineDrivenRecovery().
+		WithDualLaneRecovery().
 		Start()
 	logRecoveryStateOnFailure(t, c)
 
@@ -314,6 +315,7 @@ func TestG5_5C_RestartCatchUp_NoConvergence_WithoutProbeLoop(t *testing.T) {
 		WithBlockGeometry(64, 4096).
 		WithLiveShip().
 		WithEngineDrivenRecovery().
+		WithDualLaneRecovery().
 		Start()
 
 	drivePeerAdmit(t, c)
