@@ -14,13 +14,13 @@ func TestWaitUntilAckedWakesOnTheAck(t *testing.T) {
 
 	imt.EnflightMessage([]byte("k"), 10)
 	imt.EnflightMessage([]byte("other"), 11)
+	start := time.Now()
 	go func() {
 		time.Sleep(20 * time.Millisecond)
 		imt.AcknowledgeMessage([]byte("other"), 11) // a different key does not release k
 		time.Sleep(20 * time.Millisecond)
 		imt.AcknowledgeMessage([]byte("k"), 10)
 	}()
-	start := time.Now()
 	if !imt.WaitUntilAcked(context.Background(), []byte("k"), 5*time.Second) {
 		t.Fatal("the ack did not release the wait")
 	}
