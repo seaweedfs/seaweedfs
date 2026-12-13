@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -601,6 +602,14 @@ func (c *commandVolumeTierMove) ensureReplicationFulfilled(commandEnv *CommandEn
 	taken := make(map[string]bool)
 	copiesMade := 0
 	for copiesMade < additionalCopiesNeeded {
+		rest := additionalCopiesNeeded - copiesMade - 1
+		var spare []location
+		for _, l := range allLocations {
+			d := l.dataNode.DiskInfos[string(toDiskType)]
+			if d != nil && d.VolumeCount < d.MaxVolumeCount && !nodesWithVolume[l.dataNode.Id] && !taken[l.dataNode.Id] {
+				spare = append(spare, l)
+			}
+		}
 		dst, copyErr := c.placeReplica(topo, placement.PlacementPreference{
 			Source:   movedDst.dataNode.Id,
 			DiskType: toDiskType,
@@ -609,7 +618,7 @@ func (c *commandVolumeTierMove) ensureReplicationFulfilled(commandEnv *CommandEn
 				if nodesWithVolume[dn.Id] {
 					return false
 				}
-				return satisfyReplicaPlacement(replicaPlacement, targetTierReplicas, newLocation(dc, rack, dn))
+				return leavesRoomForRest(replicaPlacement, targetTierReplicas, newLocation(dc, rack, dn), spare, rest)
 			},
 		}, func(dst *master_pb.DataNodeInfo) error {
 			return replicateVolumeToServer(context.Background(), commandEnv.option.GrpcDialOption, writer, vid, sourceAddress, pb.NewServerAddressFromDataNode(dst), toDiskType.ReadableString(), ioBytePerSecond)
@@ -649,6 +658,32 @@ func (c *commandVolumeTierMove) ensureReplicationFulfilled(commandEnv *CommandEn
 
 	fmt.Fprintf(writer, "volume %d: replication %s fulfilled with %d total copies\n", vid, replicaPlacement, requiredCopies)
 	return preserveServers, nil
+}
+
+// leavesRoomForRest reports whether a replica at loc satisfies the placement and
+// still leaves room on spare for rest more. A pick that only satisfies it can
+// strand the last copy: with 111, a second copy in the moved replica's data
+// center can leave no data center able to take the others.
+func leavesRoomForRest(rp *super_block.ReplicaPlacement, replicas []*VolumeReplica, loc location, spare []location, rest int) bool {
+	if !satisfyReplicaPlacement(rp, replicas, loc) {
+		return false
+	}
+	if rest == 0 {
+		return true
+	}
+	placed := append(replicas[:len(replicas):len(replicas)], &VolumeReplica{location: &loc})
+	// nodes on one rack are interchangeable here, so try each rack once
+	tried := make(map[string]bool)
+	for i, next := range spare {
+		if tried[next.Rack()] || slices.ContainsFunc(placed, func(r *VolumeReplica) bool { return r.location.dataNode.Id == next.dataNode.Id }) {
+			continue
+		}
+		tried[next.Rack()] = true
+		if leavesRoomForRest(rp, placed, next, spare[i+1:], rest-1) {
+			return true
+		}
+	}
+	return false
 }
 
 // replicasOnTargetTier returns the replicas on the target disk type, and in the
