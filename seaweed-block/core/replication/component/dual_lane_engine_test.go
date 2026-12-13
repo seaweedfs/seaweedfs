@@ -327,8 +327,15 @@ func TestDualLane_EngineDrivenRebuild_WithPushLiveDuringSession(t *testing.T) {
 		// ("replica-0" post-Phase-0-Fix-#1). DualLanePrimaryBridge() returns the
 		// construction RID, which now agrees with the engine arg per
 		// INV-RID-UNIFIED-PER-SESSION.
-		if c.Coord().Phase(coordRID) == recovery.PhaseIdle {
-			t.Fatal("coord still Idle after rebuild dispatch — PushLiveWrite would fail")
+		// The assignment's own probe may already have queued the rebuild on
+		// the executor's goroutine (the driven probe then sees it starting
+		// and issues nothing), so the session can start after this returns.
+		startBy := time.Now().Add(5 * time.Second)
+		for c.Coord().Phase(coordRID) == recovery.PhaseIdle {
+			if time.Now().After(startBy) {
+				t.Fatal("coord still Idle 5s after rebuild dispatch — PushLiveWrite would fail")
+			}
+			time.Sleep(time.Millisecond)
 		}
 
 		liveLBA := uint32(55)
