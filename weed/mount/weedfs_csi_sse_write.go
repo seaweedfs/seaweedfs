@@ -544,6 +544,64 @@ func (wfs *WFS) flushOpenCSIHandle(ctx context.Context, inode uint64) fuse.Statu
 	return fuse.OK
 }
 
+// resizeCSIEncryptedFile resizes fh (incorporating any staged writes) and
+// publishes the new encrypted file synchronously to the S3 gateway.
+func (wfs *WFS) resizeCSIEncryptedFile(ctx context.Context, fh *FileHandle, size uint64) fuse.Status {
+	if size > maxCSIEncryptedFileBytes {
+		return fuse.Status(syscall.EFBIG)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	dir, name := fh.FullPath().DirAndName()
+	path, dirPath, _, unlock, err := wfs.lockFlushTarget(fh, "sseS3CSIResize", dir, name)
+	if err != nil {
+		return fuse.EIO
+	}
+	defer unlock()
+	if fh.isDeleted || fh.dirtyMetadata || wfs.shuttingDown.Load() {
+		return fuse.Status(syscall.ESTALE)
+	}
+
+	stage := fh.sseStage
+	createdStage := false
+	if stage == nil {
+		var status fuse.Status
+		stage, status = wfs.initCSIStageLocked(ctx, fh, 0, 0, false, &size)
+		if status != fuse.OK {
+			return status
+		}
+		createdStage = true
+	}
+
+	// The stage's pages are immutable while we hold the handle lock. Change
+	// only the length of a private view: reads past its last page yield zeros.
+	// Never truncate the backing file or attach a failed resize to the handle.
+	candidate := *stage
+	candidate.data.size = int64(size)
+	var extra int64
+	if reserved := stage.baseSize + uint64(stage.chargedQuota); size > reserved {
+		extra = int64(size - reserved)
+		if !wfs.reserveSSEQuota(extra) {
+			if createdStage {
+				stage.data.close()
+			}
+			return fuse.Status(syscall.ENOSPC)
+		}
+		candidate.chargedQuota += extra
+	}
+	etag, err := wfs.publishCSIStage(ctx, path, &candidate)
+	if err != nil {
+		wfs.settleSSEQuota(extra, 0)
+		if createdStage {
+			stage.data.close()
+		}
+		return csiEncryptedWriteError(err)
+	}
+	return wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, &candidate, etag)
+}
+
 // A timeout, a conflicting operation in progress or throttling asks the client
 // to try again, and credential or clock errors clear once the credentials
 // refresh or the clock is fixed, so the staged bytes stay for the next flush.
@@ -591,4 +649,29 @@ func csiEncryptedWriteError(err error) fuse.Status {
 		return fuse.Status(syscall.ESTALE)
 	}
 	return fuse.EIO
+}
+
+func (wfs *WFS) setHandleAttr(attr *fuse.Attr, inode uint64, fh *FileHandle) {
+	fhActiveLock := wfs.fhLockTable.AcquireLock("setHandleAttr", fh.fh, util.SharedLock)
+	fh.entry.RLock()
+	wfs.setAttrByPbEntry(attr, inode, fh.entry.Entry, true)
+	fh.entry.RUnlock()
+	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+}
+
+func (wfs *WFS) outputHandleEntry(out *fuse.EntryOut, inode uint64, fh *FileHandle) {
+	fhActiveLock := wfs.fhLockTable.AcquireLock("outputHandleEntry", fh.fh, util.SharedLock)
+	fh.entry.RLock()
+	wfs.outputPbEntry(out, inode, fh.entry.Entry)
+	fh.entry.RUnlock()
+	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+}
+
+func (wfs *WFS) handleModeMatches(fh *FileHandle, mode uint32) bool {
+	fhActiveLock := wfs.fhLockTable.AcquireLock("handleModeMatches", fh.fh, util.SharedLock)
+	fh.entry.RLock()
+	entryMode := fh.entry.Entry.GetAttributes().GetFileMode()
+	fh.entry.RUnlock()
+	wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	return entryMode&0o7777 == mode&0o7777
 }

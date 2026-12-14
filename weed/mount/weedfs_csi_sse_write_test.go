@@ -493,6 +493,134 @@ func TestCSISSES3WriteHonorsOAppend(t *testing.T) {
 	}
 }
 
+func TestCSISSES3OpenRejectsSSEKMSAndSSECBeforeTruncate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sseType filer_pb.SSEType
+		ext     map[string][]byte
+	}{
+		{"SSE-KMS", filer_pb.SSEType_SSE_KMS, map[string][]byte{s3_constants.AmzServerSideEncryption: []byte(s3_constants.SSEAlgorithmKMS)}},
+		{"SSE-C", filer_pb.SSEType_SSE_C, map[string][]byte{s3_constants.AmzServerSideEncryptionCustomerAlgorithm: []byte(s3_constants.SSEAlgorithmAES256)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, fakeFiler, gw := newCSISSES3TestMount(t)
+			p := util.FullPath("/buckets/b/pvc1/secret.bin")
+			entry := &filer_pb.Entry{
+				Name: "secret.bin",
+				Attributes: &filer_pb.FuseAttributes{
+					FileMode: uint32(syscall.S_IFREG | 0o644),
+					FileSize: 10,
+					Inode:    901,
+					Crtime:   10,
+					Mtime:    10,
+					Uid:      123,
+					Gid:      456,
+				},
+				Chunks:   []*filer_pb.FileChunk{{FileId: "2,01", Offset: 0, Size: 10, SseType: tc.sseType}},
+				Extended: tc.ext,
+			}
+			fakeFiler.put(p, entry)
+			inode := wfs.inodeToPath.Lookup(p, entry.Attributes.Crtime, false, false, entry.Attributes.Inode, true)
+
+			var openOut fuse.OpenOut
+			status := wfs.Open(nil, &fuse.OpenIn{
+				InHeader: fuse.InHeader{NodeId: inode, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}},
+				Flags:    syscall.O_WRONLY | syscall.O_TRUNC,
+			}, &openOut)
+			if status != fuse.ENOTSUP {
+				t.Fatalf("Open(O_WRONLY|O_TRUNC) on %s = %v, want ENOTSUP", tc.name, status)
+			}
+			if gw.calls.Load() != 0 {
+				t.Fatalf("gateway was called %d times for %s object", gw.calls.Load(), tc.name)
+			}
+
+			var createOut fuse.CreateOut
+			status = wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_WRONLY|syscall.O_TRUNC), "secret.bin", &createOut)
+			if status != fuse.ENOTSUP {
+				t.Fatalf("Create(O_WRONLY|O_TRUNC) on %s = %v, want ENOTSUP", tc.name, status)
+			}
+			if gw.calls.Load() != 0 {
+				t.Fatalf("gateway was called %d times for %s object on Create", gw.calls.Load(), tc.name)
+			}
+		})
+	}
+}
+
+func TestCSISSES3SetAttrTruncateModeMtimeAndCancel(t *testing.T) {
+	wfs, fakeFiler, gw := newCSISSES3TestMount(t)
+
+	var createOut fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "attr.txt", &createOut); code != fuse.OK {
+		t.Fatalf("Create = %v", code)
+	}
+	if _, code := wfs.Write(nil, &fuse.WriteIn{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+		Fh:       createOut.Fh,
+	}, []byte("0123456789")); code != fuse.OK {
+		t.Fatalf("Write = %v", code)
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+
+	// Simulate kernel sending FATTR_SIZE | FATTR_MODE (e.g. killpriv clearing SUID/SGID)
+	// alongside FATTR_MTIME.
+	wantMtime := uint64(1700000123)
+	var attrOut fuse.AttrOut
+	code := wfs.SetAttr(nil, &fuse.SetAttrIn{
+		SetAttrInCommon: fuse.SetAttrInCommon{
+			InHeader: fuse.InHeader{NodeId: createOut.NodeId, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}},
+			Valid:    fuse.FATTR_SIZE | fuse.FATTR_MODE | fuse.FATTR_MTIME,
+			Size:     4,
+			Mode:     0o640,
+			Mtime:    wantMtime,
+		},
+	}, &attrOut)
+	if code != fuse.OK {
+		t.Fatalf("SetAttr(SIZE|MODE|MTIME) = %v, want OK", code)
+	}
+	if attrOut.Size != 4 || attrOut.Mode&0o7777 != 0o640 || attrOut.Mtime != wantMtime {
+		t.Fatalf("SetAttr out = size:%d mode:%o mtime:%d", attrOut.Size, attrOut.Mode&0o7777, attrOut.Mtime)
+	}
+	if stored := fakeFiler.stored(util.FullPath("/buckets/b/pvc1/attr.txt")); stored.GetAttributes().GetFileSize() != 4 ||
+		stored.GetAttributes().GetFileMode()&0o7777 != 0o640 || stored.GetAttributes().GetMtime() != int64(wantMtime) {
+		t.Fatalf("stored entry after SetAttr = %+v", stored.GetAttributes())
+	}
+
+	// Verify FUSE cancel channel interrupts resizeCSIEncryptedFile immediately.
+	gw.block = make(chan struct{})
+	defer close(gw.block)
+	cancel := make(chan struct{})
+	close(cancel)
+	code = wfs.SetAttr(cancel, &fuse.SetAttrIn{
+		SetAttrInCommon: fuse.SetAttrInCommon{
+			InHeader: fuse.InHeader{NodeId: createOut.NodeId, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}},
+			Valid:    fuse.FATTR_SIZE,
+			Size:     2,
+		},
+	}, &attrOut)
+	if code != fuse.EINTR {
+		t.Fatalf("cancelled SetAttr = %v, want EINTR", code)
+	}
+}
+
+func TestCSISSES3SingleUploadLimit(t *testing.T) {
+	wfs, _, _ := newCSISSES3TestMount(t)
+	var out fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_WRONLY), "large", &out); code != fuse.OK {
+		t.Fatal(code)
+	}
+	fh := wfs.GetHandle(FileHandleId(out.Fh))
+	defer wfs.ReleaseHandle(FileHandleId(out.Fh))
+	if code := wfs.stageCSIEncryptedWrite(t.Context(), fh, maxCSIEncryptedFileBytes, []byte{0}, false); code != fuse.Status(syscall.EFBIG) {
+		t.Fatalf("write past single-upload limit: %v", code)
+	}
+	if code := wfs.resizeCSIEncryptedFile(t.Context(), fh, maxCSIEncryptedFileBytes+1); code != fuse.Status(syscall.EFBIG) {
+		t.Fatalf("truncate past single-upload limit: %v", code)
+	}
+	if fh.hasDirtySSEStage() {
+		t.Fatal("rejected writes left a dirty stage")
+	}
+}
+
 func TestCSISSES3QuotaPublishedDuringRefresh(t *testing.T) {
 	f := &statsFiler{total: 1 << 30, release: make(chan struct{})}
 	wfs := newPagingWFS(t, util.FullPath("/"), nil, 0)
@@ -770,6 +898,68 @@ func TestCSISSES3QuotaNewAccountingBasis(t *testing.T) {
 		t.Fatal("logical baseline retired a physical charge")
 	}
 }
+
+func TestCSISSES3RejectedResizePreservesWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		persist    bool
+		size       uint64
+		httpStatus int
+		want       fuse.Status
+	}{
+		{"committed shrink", true, 0, http.StatusServiceUnavailable, fuse.EIO},
+		{"dirty shrink", false, 17, http.StatusServiceUnavailable, fuse.EIO},
+		{"dirty denied", false, 0, http.StatusForbidden, fuse.EACCES},
+		{"dirty extend", false, 4096, http.StatusForbidden, fuse.EACCES},
+		{"committed extend", true, 4096, http.StatusServiceUnavailable, fuse.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs, _, gw := newCSISSES3TestMount(t)
+			wfs.option.Quota = 4096
+			wfs.ResetUncommittedBytes()
+			t.Cleanup(wfs.ResetUncommittedBytes)
+			var out fuse.CreateOut
+			if status := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "resize", &out); status != fuse.OK {
+				t.Fatal(status)
+			}
+			header := fuse.InHeader{NodeId: out.NodeId}
+			data := bytes.Repeat([]byte{0x5a}, 1024)
+			if _, status := wfs.Write(nil, &fuse.WriteIn{InHeader: header, Fh: out.Fh, Size: uint32(len(data))}, data); status != fuse.OK {
+				t.Fatal(status)
+			}
+			syncFile := func() {
+				t.Helper()
+				if status := wfs.Fsync(nil, &fuse.FsyncIn{InHeader: header, Fh: out.Fh}); status != fuse.OK {
+					t.Fatal(status)
+				}
+			}
+			if tc.persist {
+				syncFile()
+			}
+			gw.mu.Lock()
+			gw.failPUT = tc.httpStatus
+			gw.mu.Unlock()
+			var req fuse.SetAttrIn
+			req.NodeId, req.Valid, req.Size = out.NodeId, fuse.FATTR_SIZE, tc.size
+			status := wfs.SetAttr(nil, &req, &fuse.AttrOut{})
+			gw.mu.Lock()
+			gw.failPUT = 0
+			gw.mu.Unlock()
+			if status != tc.want {
+				t.Fatalf("resize = %v, want %v", status, tc.want)
+			}
+			if wfs.isOverQuotaAfter(3072) || !wfs.isOverQuotaAfter(3073) {
+				t.Error("rejected resize changed reserved quota")
+			}
+			syncFile()
+			wfs.Release(nil, &fuse.ReleaseIn{InHeader: header, Fh: out.Fh})
+			if got, ok := gw.decrypted("/b/pvc1/resize"); !ok || !bytes.Equal(got, data) {
+				t.Errorf("fsync after rejected resize stored %d bytes, want original %d", len(got), len(data))
+			}
+		})
+	}
+}
+
 func TestCSISSES3DirtyQuotaSurvivesRefresh(t *testing.T) {
 	wfs, _, _ := newCSISSES3TestMount(t)
 	wfs.option.Quota = 1024

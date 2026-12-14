@@ -63,14 +63,42 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 }
 
 func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut) (code fuse.Status) {
-
-	if _, sizeSet := input.GetSize(); !sizeSet && wfs.option.SSES3CSIWrite {
-		ctx, cancelFunc := ctxFromCancel(cancel)
-		defer cancelFunc()
-		if st := wfs.flushOpenCSIHandle(ctx, input.NodeId); st != fuse.OK {
-			return st
+	if wfs.option.SSES3CSIWrite {
+		if size, ok := input.GetSize(); ok {
+			ctx, cancelFunc := ctxFromCancel(cancel)
+			defer cancelFunc()
+			fh, id, status := wfs.AcquireHandle(ctx, input.NodeId, syscall.O_WRONLY, input.Caller.Uid, input.Caller.Gid)
+			if status != fuse.OK {
+				return status
+			}
+			defer wfs.ReleaseHandle(id)
+			if status := wfs.resizeCSIEncryptedFile(ctx, fh, size); status != fuse.OK {
+				return status
+			}
+			otherValid := input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME | fuse.FATTR_ATIME)
+			if otherValid == fuse.FATTR_MODE {
+				if mode, ok := input.GetMode(); ok && wfs.handleModeMatches(fh, mode) {
+					otherValid = 0
+				}
+			}
+			if otherValid == 0 {
+				out.AttrValid = wfs.attrValidSec
+				wfs.setHandleAttr(&out.Attr, input.NodeId, fh)
+				return fuse.OK
+			}
+			stripped := *input
+			stripped.Valid &^= fuse.FATTR_SIZE
+			input = &stripped
+		} else {
+			ctx, cancelFunc := ctxFromCancel(cancel)
+			status := wfs.flushOpenCSIHandle(ctx, input.NodeId)
+			cancelFunc()
+			if status != fuse.OK {
+				return status
+			}
 		}
 	}
+
 	// Check quota including uncommitted writes for real-time enforcement
 	if wfs.IsOverQuotaWithUncommitted() {
 		return fuse.Status(syscall.ENOSPC)
