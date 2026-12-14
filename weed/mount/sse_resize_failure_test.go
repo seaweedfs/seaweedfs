@@ -235,3 +235,36 @@ func TestCSISSEAtomicResizeMtime(t *testing.T) {
 		t.Fatal("resize and timestamp did not commit together")
 	}
 }
+
+// The kernel is told the staged size of an accepted shrink whose readback
+// failed, so that is the size its reply record and Open compare.
+func TestCSISSEUnconfirmedShrinkRecordsReplySize(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	if _, st := w.Write(nil, &in, []byte("abcdefghij")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if _, st := w.Write(nil, &in, []byte("A")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	var req fuse.SetAttrIn
+	req.NodeId, req.Fh, req.Valid, req.Size = in.NodeId, in.Fh, fuse.FATTR_SIZE|fuse.FATTR_FH, 3
+	f.failLookup.Store(true)
+	st := w.SetAttr(nil, &req, &fuse.AttrOut{})
+	f.failLookup.Store(false)
+	if st != fuse.EIO {
+		t.Fatalf("resize readback should fail: %v", st)
+	}
+	var out fuse.AttrOut
+	if st := w.GetAttr(nil, &fuse.GetAttrIn{InHeader: in.InHeader}, &out); st != fuse.OK || out.Size != 3 {
+		t.Fatalf("GetAttr = %v, size %d, want 3", st, out.Size)
+	}
+	if record := w.kernelAttrRecordOf(in.NodeId); record == nil || record.size != out.Size {
+		t.Fatalf("recorded %+v for a reply of size %d", record, out.Size)
+	}
+	if got := w.handleKernelAttr(fh).size; got != 3 {
+		t.Fatalf("Open compares size %d, want 3", got)
+	}
+}
