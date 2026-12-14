@@ -2,6 +2,8 @@ package csi
 
 import (
 	"context"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -134,5 +136,86 @@ func TestAHungReconnectReleasesTheVolumeLockWithinItsDeadline(t *testing.T) {
 	case <-loopDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the reconnect pass did not end")
+	}
+}
+
+// publishWindowMount runs a hook when NodePublishVolume asks whether its target
+// is mounted, which it does after its replicated-path check and before the
+// bind, and records whether a bind happened after the hook's restage landed.
+type publishWindowMount struct {
+	MountUtil
+	target      string
+	inWindow    func()
+	restaged    func() bool
+	staleBind   bool
+	windowCalls int
+}
+
+func (p *publishWindowMount) IsMounted(ctx context.Context, target string) (bool, error) {
+	if target == p.target {
+		p.windowCalls++
+		if p.windowCalls == 1 {
+			p.inWindow()
+		}
+	}
+	return p.MountUtil.IsMounted(ctx, target)
+}
+
+func (p *publishWindowMount) BindMount(ctx context.Context, source, target string, readOnly bool) error {
+	if target == p.target && p.restaged() {
+		p.staleBind = true
+	}
+	return p.MountUtil.BindMount(ctx, source, target, readOnly)
+}
+
+// NodePublishVolume holds the volume's operation lock from its check through
+// the bind: an Unstage + Stage of the volume as RF3 cannot land between them,
+// so a pod is never bound to a mount the check did not see.
+func TestNodePublishDoesNotBindAVolumeRestagedAfterItsCheck(t *testing.T) {
+	ns, _, mn, mm, staging, nqn := mountedReplicatedFixture(t, transportNVMe, "1")
+	if err := writeReplicationFactorFile(staging, "1"); err != nil {
+		t.Fatal(err)
+	}
+	podTarget := filepath.Join(t.TempDir(), "pod")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b := PublishTarget{VolumeID: "v1", Protocol: ProtocolNVMe, NQN: nqn, NVMeAddr: "127.0.0.1:4421", NSID: 1}
+	var done atomic.Bool
+	restaged := make(chan error, 1)
+	window := &publishWindowMount{MountUtil: mm, target: podTarget, restaged: done.Load}
+	window.inWindow = func() {
+		go func() {
+			if _, err := ns.NodeUnstageVolume(ctx, &csipb.NodeUnstageVolumeRequest{VolumeId: "v1", StagingTargetPath: staging}); err != nil {
+				restaged <- err
+				return
+			}
+			_, err := ns.NodeStageVolume(ctx, &csipb.NodeStageVolumeRequest{
+				VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
+				PublishContext: publishContext(b), VolumeContext: map[string]string{"replicationFactor": "3"},
+			})
+			if err == nil {
+				// The new RF3 mount then holds two paths.
+				mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4422")] = true
+				done.Store(true)
+			}
+			restaged <- err
+		}()
+		select {
+		case err := <-restaged:
+			restaged <- err
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	ns.mountUtil = window
+
+	_, publishErr := ns.NodePublishVolume(ctx, &csipb.NodePublishVolumeRequest{
+		VolumeId: "v1", StagingTargetPath: staging, TargetPath: podTarget,
+		VolumeCapability: testVolumeCapability(),
+	})
+	if err := <-restaged; err != nil {
+		t.Fatalf("restage: %v", err)
+	}
+	if window.staleBind {
+		t.Fatalf("the pod was bound after the volume was restaged as RF3 behind the check (publish err=%v)", publishErr)
 	}
 }
