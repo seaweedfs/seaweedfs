@@ -1,0 +1,153 @@
+package csi
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
+
+func testRecord(volumeID string) nodeRecord {
+	return nodeRecord{VolumeID: volumeID, Transport: transportNVMe, Target: "nqn.2026-05.io.seaweedfs:" + volumeID,
+		StagingPath: "/staging/" + volumeID, ReplicationFactor: "3"}
+}
+
+func TestNodeStateStoreRoundTripAndRemove(t *testing.T) {
+	st, err := newNodeStateStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, state, err := st.read("v1"); state != recordAbsent || err != nil {
+		t.Fatalf("read before write: state=%v err=%v, want absent", state, err)
+	}
+	want := testRecord("v1")
+	if err := st.write(want); err != nil {
+		t.Fatal(err)
+	}
+	got, state, err := st.read("v1")
+	if state != recordValid || err != nil || got != want {
+		t.Fatalf("read: %+v state=%v err=%v, want %+v", got, state, err, want)
+	}
+	if err := st.remove("v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.remove("v1"); err != nil {
+		t.Fatalf("second remove: %v", err)
+	}
+	if _, state, _ := st.read("v1"); state != recordAbsent {
+		t.Fatalf("read after remove: state=%v, want absent", state)
+	}
+}
+
+func TestNodeStateStoreUnreadableOrMalformedRecordIsUnknown(t *testing.T) {
+	st, err := newNodeStateStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := testRecord("v2")
+	if err := st.write(other); err != nil {
+		t.Fatal(err)
+	}
+	otherBytes, err := os.ReadFile(st.path("v2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, setup := range map[string]func(p string) error{
+		"empty":          func(p string) error { return os.WriteFile(p, nil, 0o600) },
+		"not json":       func(p string) error { return os.WriteFile(p, []byte("3"), 0o600) },
+		"another volume": func(p string) error { return os.WriteFile(p, otherBytes, 0o600) },
+		"a directory":    func(p string) error { return os.Mkdir(p, 0o700) },
+		"target transport": func(p string) error {
+			return os.WriteFile(p, []byte(`{"volumeID":"v1","transport":"nvme","target":"iqn.x:v1","stagingPath":"/s"}`), 0o600)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := st.path("v1")
+			os.RemoveAll(p)
+			if err := setup(p); err != nil {
+				t.Fatal(err)
+			}
+			if _, state, err := st.read("v1"); state != recordUnknown || err == nil {
+				t.Fatalf("state=%v err=%v, want unknown with an error", state, err)
+			}
+		})
+	}
+}
+
+func TestNodeStateStoreWriteStoppedBeforeRenameKeepsThePreviousRecord(t *testing.T) {
+	stateDir := t.TempDir()
+	st, err := newNodeStateStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := testRecord("v1")
+	if err := st.write(old); err != nil {
+		t.Fatal(err)
+	}
+	crash := errors.New("stopped")
+	st.afterTempWrite = func() error { return crash }
+	changed := old
+	changed.ReplicationFactor = "1"
+	if err := st.write(changed); !errors.Is(err, crash) {
+		t.Fatalf("write: %v", err)
+	}
+	if err := st.write(testRecord("v2")); !errors.Is(err, crash) {
+		t.Fatalf("write: %v", err)
+	}
+	if got, state, err := st.read("v1"); state != recordValid || err != nil || got != old {
+		t.Fatalf("after a stopped write: %+v state=%v err=%v, want the previous record", got, state, err)
+	}
+	if _, state, err := st.read("v2"); state != recordAbsent || err != nil {
+		t.Fatalf("after a stopped first write: state=%v err=%v, want absent", state, err)
+	}
+	// The next start removes what the stopped writes left behind.
+	if _, err := newNodeStateStore(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Join(stateDir, "staged"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("state dir after restart holds %v, want the one record", names)
+	}
+}
+
+func TestNodeStateStoreDirIsPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX modes")
+	}
+	stateDir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newNodeStateStore(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{stateDir, filepath.Join(stateDir, "staged")} {
+		fi, err := os.Stat(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Fatalf("%s mode %v, want 0700", d, fi.Mode().Perm())
+		}
+	}
+}
+
+func TestNodeStateStoreRefusesToWriteAMalformedRecord(t *testing.T) {
+	st, err := newNodeStateStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := testRecord("v1")
+	bad.Target = "iqn.2026-05.example:v1"
+	if err := st.write(bad); err == nil {
+		t.Fatal("write of an NVMe record with an IQN target succeeded")
+	}
+}
