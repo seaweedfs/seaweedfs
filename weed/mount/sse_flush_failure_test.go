@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -608,5 +609,40 @@ func TestCSISSESameSizeMetadataAfterStaging(t *testing.T) {
 	}
 	if a := f.stored(fh.FullPath()).Attributes; a.Mtime != 50 || a.FileSize != 3 {
 		t.Fatalf("mtime=%d size=%d", a.Mtime, a.FileSize)
+	}
+}
+
+func TestCSISSEAcceptedStageOutlivesFailedOwnerLookup(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	// A peer commits to the inode after the gateway accepted the upload, and
+	// the lookup after the one that sees it fails.
+	peerCommitted, failNext := false, false
+	f.beforeLookup = func() {
+		f.failLookup.Store(failNext)
+		failNext = false
+		if stored := f.stored(path); !peerCommitted && stored != nil && len(stored.Extended[s3_constants.MountSSES3UploadKey]) > 0 {
+			peerCommitted, failNext = true, true
+			stored.CommitTsNs += 10
+			delete(stored.Extended, s3_constants.MountSSES3UploadKey)
+			stored.Chunks, stored.Content = nil, []byte("0123456789")
+			stored.Attributes.FileSize = 10
+			f.put(path, stored)
+		}
+	}
+	if st := sync(); st != fuse.OK {
+		t.Fatal(st)
+	}
+	f.beforeLookup = nil
+	f.failLookup.Store(false)
+	if st := sync(); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if fh.sseStage != nil || filer.FileSize(fh.GetEntry().GetEntry()) != 10 {
+		t.Fatalf("stage kept over the peer commit: size %d", filer.FileSize(fh.GetEntry().GetEntry()))
 	}
 }

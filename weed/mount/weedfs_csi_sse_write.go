@@ -73,6 +73,10 @@ func (wfs *WFS) abortCSIStageLocked(ctx context.Context, fh *FileHandle, status 
 	if latest, v, err := wfs.lookupFilerEntry(ctx, fh.FullPath()); err == nil && latest.GetAttributes().GetInode() == stage.baseInode && latest.CommitTsNs > stage.base.CommitTsNs {
 		restored, version = latest, v
 	} else if stage.acceptedETag != "" {
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			// The owner may hold a newer commit of this inode: the next flush asks again.
+			return
+		}
 		var growth int64
 		if uint64(stage.data.size) > stage.baseSize {
 			growth = int64(uint64(stage.data.size) - stage.baseSize)
