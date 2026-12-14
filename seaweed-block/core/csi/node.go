@@ -964,6 +964,9 @@ func (s *NodeServer) NodeUnstageVolume(ctx context.Context, req *csipb.NodeUnsta
 	// volume's filesystem is read.
 	iqn, nqn := "", ""
 	if info != nil {
+		if !sameStagingPath(info.stagingPath, stagingPath) {
+			return nil, status.Errorf(codes.FailedPrecondition, "unstage: volume %s is staged at %q, not %q; nothing was changed", volumeID, info.stagingPath, stagingPath)
+		}
 		if info.transport == transportNVMe {
 			nqn = info.nqn
 		} else {

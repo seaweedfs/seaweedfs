@@ -226,7 +226,7 @@ func TestUnstageWithAnUnreadableRecordTouchesNothing(t *testing.T) {
 	}
 }
 
-func TestARecordedStagingPathIsNotTakenByAnotherVolume(t *testing.T) {
+func TestNodeRecordsRequireUniqueStagingPaths(t *testing.T) {
 	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
 	stateDir := t.TempDir()
 	staging := legacyNVMeStaging(t, mn, mm, nil, "127.0.0.1:4420")
