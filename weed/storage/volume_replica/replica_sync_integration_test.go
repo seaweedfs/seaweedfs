@@ -39,7 +39,7 @@ func TestSyncAndSelectBestReplicaFailsWhenANeedleCannotBeCopied(t *testing.T) {
 	_, err := clients[0].VolumeMarkReadonly(context.Background(), &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: volumeID})
 	require.NoError(t, err)
 
-	_, err = volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", true, &bytes.Buffer{})
+	_, err = volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", "", true, &bytes.Buffer{})
 	require.Error(t, err, "the largest replica is read-only, so needle 4, held only by the other replica, cannot join it")
 	require.Contains(t, err.Error(), "copy needle 4")
 
@@ -58,7 +58,7 @@ func TestSyncAndSelectBestReplicaComparesReplicasWithEqualFileCounts(t *testing.
 	uploadNeedles(t, httpClient, cluster.VolumeAdminURL(0), volumeID, []uint64{1, 2, 3})
 	uploadNeedles(t, httpClient, cluster.VolumeAdminURL(1), volumeID, []uint64{1, 2, 4})
 
-	got, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", true, &bytes.Buffer{})
+	got, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", "", true, &bytes.Buffer{})
 	require.NoError(t, err)
 
 	chosen := -1
@@ -84,7 +84,7 @@ func TestSyncAndSelectBestReplicaFailsWhenAReplicaIsUnreachable(t *testing.T) {
 	uploadNeedles(t, httpClient, cluster.VolumeAdminURL(1), volumeID, []uint64{1, 2})
 
 	unreachable := wdclient.Location{Url: closedAddress}
-	_, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, append(locs, unreachable), "", true, &bytes.Buffer{})
+	_, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, append(locs, unreachable), "", "", true, &bytes.Buffer{})
 	require.Error(t, err, "a replica that cannot be compared may hold needles the others lack")
 	require.Contains(t, err.Error(), unreachable.Url)
 }
@@ -102,7 +102,7 @@ func TestSyncAndSelectBestReplicaRefusesNeedlesAVacuumMayHaveErased(t *testing.T
 	// the second replica missed the delete of needle 2
 	uploadNeedles(t, httpClient, cluster.VolumeAdminURL(1), volumeID, []uint64{1, 2})
 
-	_, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", true, &bytes.Buffer{})
+	_, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", "", true, &bytes.Buffer{})
 	require.Error(t, err, "the vacuum erased the first replica's row for needle 2, so it may be a delete as well as a missed write")
 	require.Contains(t, err.Error(), "may have deleted before a vacuum")
 	require.False(t, idxHasNeedle(t, filepath.Join(cluster.VolumeDiskDir(0, 0), fmt.Sprintf("%s_%d.idx", collection, volumeID)), 2), "a deleted needle must not come back")
@@ -120,7 +120,7 @@ func TestSyncAndSelectBestReplicaCopiesNeedlesNewerThanTheVacuum(t *testing.T) {
 	vacuum(t, clients[0], volumeID)
 	uploadNeedles(t, httpClient, cluster.VolumeAdminURL(1), volumeID, []uint64{1, 9})
 
-	got, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", true, &bytes.Buffer{})
+	got, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", "", true, &bytes.Buffer{})
 	require.NoError(t, err, "needle 9 is newer than anything the vacuum could have erased, so it is a write the first replica missed")
 	require.Equal(t, locs[0].Url, got.Url)
 	require.True(t, idxHasNeedle(t, filepath.Join(cluster.VolumeDiskDir(0, 0), fmt.Sprintf("%s_%d.idx", collection, volumeID)), 9))
@@ -138,7 +138,7 @@ func TestSyncAndSelectBestReplicaWithoutApplyCopiesNothing(t *testing.T) {
 	firstIdx := filepath.Join(cluster.VolumeDiskDir(0, 0), fmt.Sprintf("%s_%d.idx", collection, volumeID))
 
 	var out bytes.Buffer
-	got, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", false, &out)
+	got, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", "", false, &out)
 	require.NoError(t, err)
 	require.Equal(t, locs[0].Url, got.Url)
 	require.Contains(t, out.String(), "would copy 1 entries")
@@ -146,7 +146,7 @@ func TestSyncAndSelectBestReplicaWithoutApplyCopiesNothing(t *testing.T) {
 
 	_, err = clients[0].VolumeMarkReadonly(context.Background(), &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: volumeID})
 	require.NoError(t, err)
-	_, err = volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", false, &bytes.Buffer{})
+	_, err = volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", "", false, &bytes.Buffer{})
 	require.Error(t, err, "without apply the sync still reports that the read-only replica would refuse the copy")
 	require.Contains(t, err.Error(), "read-only")
 	require.False(t, idxHasNeedle(t, firstIdx, 4))
@@ -164,7 +164,7 @@ func TestSyncAndSelectBestReplicaKeepsADeleteTheOtherReplicaMissed(t *testing.T)
 	// the second replica missed the delete of needle 2
 	uploadNeedles(t, httpClient, cluster.VolumeAdminURL(1), volumeID, []uint64{1, 2})
 
-	got, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", true, &bytes.Buffer{})
+	got, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", "", true, &bytes.Buffer{})
 	require.NoError(t, err)
 	require.Equal(t, locs[0].Url, got.Url)
 	require.False(t, idxHasNeedle(t, filepath.Join(cluster.VolumeDiskDir(0, 0), fmt.Sprintf("%s_%d.idx", collection, volumeID)), 2), "the tombstone must keep the deleted needle out")
@@ -181,12 +181,63 @@ func TestSyncAndSelectBestReplicaMergesEveryOtherReplica(t *testing.T) {
 	uploadNeedles(t, httpClient, cluster.VolumeAdminURL(1), volumeID, []uint64{1, 5})
 	uploadNeedles(t, httpClient, cluster.VolumeAdminURL(2), volumeID, []uint64{1, 6})
 
-	got, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", true, &bytes.Buffer{})
+	got, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", "", true, &bytes.Buffer{})
 	require.NoError(t, err)
 	require.Equal(t, locs[0].Url, got.Url)
 	firstIdx := filepath.Join(cluster.VolumeDiskDir(0, 0), fmt.Sprintf("%s_%d.idx", collection, volumeID))
 	require.True(t, idxHasNeedle(t, firstIdx, 5))
 	require.True(t, idxHasNeedle(t, firstIdx, 6))
+}
+
+func TestSyncAndSelectBestReplicaReconcilesIntoTheNamedReplica(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	const volumeID, collection = uint32(9638), "sync-into"
+	cluster, locs, _ := twoReplicas(t, volumeID, collection)
+	httpClient := framework.NewHTTPClient()
+	uploadNeedles(t, httpClient, cluster.VolumeAdminURL(0), volumeID, []uint64{1, 2, 3})
+	uploadNeedles(t, httpClient, cluster.VolumeAdminURL(1), volumeID, []uint64{1, 4})
+
+	got, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", locs[1].Url, true, &bytes.Buffer{})
+	require.NoError(t, err)
+	require.Equal(t, locs[1].Url, got.Url, "the named replica receives the union even though it is the smaller one")
+	base := fmt.Sprintf("%s_%d.idx", collection, volumeID)
+	require.True(t, idxHasNeedle(t, filepath.Join(cluster.VolumeDiskDir(1, 0), base), 2))
+	require.True(t, idxHasNeedle(t, filepath.Join(cluster.VolumeDiskDir(1, 0), base), 3))
+	require.False(t, idxHasNeedle(t, filepath.Join(cluster.VolumeDiskDir(0, 0), base), 4), "only the named replica is written")
+}
+
+func TestSyncAndSelectBestReplicaKeepsNeedlesTheNamedReplicaMayHaveDeleted(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	const volumeID, collection = uint32(9639), "sync-into-vacuumed"
+	cluster, locs, clients := twoReplicas(t, volumeID, collection)
+	httpClient := framework.NewHTTPClient()
+	// the named replica deleted needle 2 and was vacuumed; the other missed the delete
+	uploadNeedles(t, httpClient, cluster.VolumeAdminURL(1), volumeID, []uint64{1, 2, 3})
+	deleteNeedles(t, httpClient, cluster.VolumeAdminURL(1), volumeID, []uint64{2})
+	vacuum(t, clients[1], volumeID)
+	uploadNeedles(t, httpClient, cluster.VolumeAdminURL(0), volumeID, []uint64{1, 2})
+
+	_, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", locs[1].Url, true, &bytes.Buffer{})
+	require.Error(t, err, "needle 2 may be a delete as well as a missed write, so the other replica must not be dropped")
+	require.Contains(t, err.Error(), "may have deleted before a vacuum")
+	require.False(t, idxHasNeedle(t, filepath.Join(cluster.VolumeDiskDir(1, 0), fmt.Sprintf("%s_%d.idx", collection, volumeID)), 2), "a deleted needle must not come back")
+}
+
+func TestSyncAndSelectBestReplicaNeedsAReplicaOnTheNamedServer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	const volumeID, collection = uint32(9640), "sync-into-absent"
+	cluster, locs, _ := twoReplicas(t, volumeID, collection)
+	uploadNeedles(t, framework.NewHTTPClient(), cluster.VolumeAdminURL(0), volumeID, []uint64{1})
+
+	_, err := volume_replica.SyncAndSelectBestReplica(syncDialOption, needle.VolumeId(volumeID), collection, locs, "", closedAddress, true, &bytes.Buffer{})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "has no replica on "+closedAddress)
 }
 
 // twoReplicas starts two volume servers that each hold an empty, unreplicated

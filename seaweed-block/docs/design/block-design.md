@@ -257,12 +257,14 @@ stateDiagram-v2
   [*] --> Unknown
   Unknown --> Healthy: probe, then a barrier whose (last data epoch, end) the primary's epoch table finds in sync
   Healthy --> Degraded: barrier or ship failure
+  Healthy --> Degraded: peer queue saturated, no job taken or frame written for 10 s
   Healthy --> NeedsRebuild: seed barrier finds diverged history (another epoch at the same LSNs, or a tail above the frontier), via Degraded
   Degraded --> CatchingUp: next LSN R + 1 at or above the WAL's first LSN S
   CatchingUp --> CatchingUp: identical recovery facts retain the prepared session
   CatchingUp --> CatchingUp: active session refuses promotion readiness
   Healthy --> Healthy: delayed probe retains completed durable R
   Healthy --> Healthy: completed recovery certifies P, prune version suffix
+  Healthy --> Healthy: live ship moves the shipper cursor only over an LSN written or acknowledged
   CatchingUp --> Healthy: caught up to the target and reconciled in sync by (epoch, LSN)
   CatchingUp --> Degraded: catch-up fails
   Degraded --> Healthy: recovers and reconciles in sync by (epoch, LSN), never by length, with no degrade since the heal began
@@ -378,7 +380,7 @@ These are tracked for fixes. Most were raised by an independent review of this r
 - **fsync latency.** #173 removed the idle group-commit wait: a lone `Sync` no longer waits out the collection delay, and guest `fsync` fell from about 5.5 ms to a median of 3.23 ms against 2.74 ms local (ublk; see [workspace measurements](../workspace-measurements.md)). Remaining lead: the checkpoint superblock `fsync` runs under the exclusive store lock, stalling reads and writes each flush cycle.
 - **Forged records in user data.** WAL records are not bound to a store incarnation or lap, so bytes inside user data that happen to decode as a valid record could be replayed by the defensive scan. **Planned:** an incarnation nonce and lap in the next format, plus a clean-shutdown marker in the meantime.
 - **Mid-history WAL corruption only warns** (§1.2 step 2). Fixing it needs the synced watermark in the next format.
-- **No authentication** on the control plane, the replication channel or the filer client. Frontends bind to loopback by default. **Planned:** mTLS and role checks for destructive operations.
+- **Authentication is partial.** blockmaster's control API authenticates callers with mutual TLS and checks roles when its TLS, role and audit flags are set, and otherwise accepts only loopback connections (Network trust, [operations manual §1](../operations-manual.md#1-install-the-binaries-and-units)). The replication channel and the volume host's status and chunk control endpoints have no authentication, and the filer client uses mutual TLS only when SeaweedFS's gRPC has TLS on and sw-block is given all three of its chunk TLS files (`--chunk-tls-cert`, `--chunk-tls-key` and `--chunk-ca`; a partial set is refused); chunk data goes to the volume servers over plain HTTP, stored unencrypted. Frontends bind to loopback by default.
 - **blockmaster is a single instance.** There is no master high availability. A master outage longer than the lease stops I/O on every workspace, and recovery is then a forced move; Kubernetes volumes cannot fail over while it is down.
 - **Formats are exact-version.** The superblock, HEAD and segment formats are checked exactly and fail closed; the walstore superblock has no CRC. A format change needs a dual-reader release.
 

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -140,6 +141,13 @@ type WALStore struct {
 	// nil = no gate (legacy behavior). Per docs/recovery-wiring-plan.md
 	// §6 + INV-RECYCLE-GATED-BY-MIN-ACTIVE-PIN.
 	recycleFloorSrc RecycleFloorSource
+
+	// ckptHoldBelow, when non-zero, keeps the checkpoint below that LSN: the
+	// smallest of ckptHolds, the outstanding holds (HoldCheckpointBelow,
+	// ReleaseCheckpointHold), kept under ckptHoldMu.
+	ckptHoldBelow atomic.Uint64
+	ckptHoldMu    sync.Mutex
+	ckptHolds     []uint64
 
 	syncs atomic.Uint64 // completed logical Sync calls (test/diagnostic)
 	instr writeInstrumentation
@@ -511,6 +519,81 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 		return 0, err
 	}
 	defer s.captureMu.RUnlock()
+	return s.writeCaptured(ctx, deadline, lba, data)
+}
+
+// RewriteBlock appends the current bytes of lba as a new entry, atomically
+// against every write: it holds the capture lock exclusively (every Write
+// and WriteBatch holds it shared), so a write lands either before it (its
+// bytes are what is copied) or after it (newer). It returns the entry's LSN
+// and the bytes the entry holds.
+//
+// Called by: the replication volume's epoch-start entry.
+//
+// Implements storage.BlockRewriter.
+func (s *WALStore) RewriteBlock(ctx context.Context, lba uint32, expect uint64) (uint64, []byte, error) {
+	if v := s.v3; v != nil && v.layoutFresh.Load() {
+		return 0, nil, ErrLayoutFresh
+	}
+	deadline := s.writeAdmissionDeadline(ctx)
+	if err := s.lockCaptureExclusive(ctx, deadline); err != nil {
+		return 0, nil, err
+	}
+	defer s.captureMu.Unlock()
+	// No write can take an LSN while the capture lock is held exclusively.
+	if next := s.NextLSN(); expect != 0 && next != expect {
+		return 0, nil, fmt.Errorf("%w: next %d, expected %d", ErrRewriteLSN, next, expect)
+	}
+	data, err := s.ReadContext(ctx, lba)
+	if err != nil {
+		return 0, nil, err
+	}
+	lsn, err := s.writeCaptured(ctx, deadline, lba, data)
+	if err != nil {
+		return 0, nil, err
+	}
+	return lsn, data, nil
+}
+
+// lockCaptureExclusive takes the capture lock exclusively with the
+// RWMutex's writer preference (a waiting Lock holds off new shared holders,
+// so a steady stream of writes cannot starve it, as a TryLock poll can),
+// bounded by ctx and deadline: an abandoned wait releases the lock if it is
+// acquired later.
+func (s *WALStore) lockCaptureExclusive(ctx context.Context, deadline time.Time) error {
+	if s.captureMu.TryLock() {
+		return nil
+	}
+	acquired, abandon := make(chan struct{}), make(chan struct{})
+	go func() {
+		s.captureMu.Lock()
+		select {
+		case acquired <- struct{}{}:
+		case <-abandon:
+			s.captureMu.Unlock()
+		}
+	}()
+	var expired <-chan time.Time
+	if !deadline.IsZero() {
+		t := time.NewTimer(time.Until(deadline))
+		defer t.Stop()
+		expired = t.C
+	}
+	select {
+	case <-acquired:
+		return nil
+	case <-ctx.Done():
+		close(abandon)
+		return ctx.Err()
+	case <-expired:
+		close(abandon)
+		return fmt.Errorf("storage: rewrite: capture lock not acquired by the write deadline")
+	}
+}
+
+// writeCaptured is Write after the capture lock is held (shared by Write,
+// exclusive by RewriteBlock).
+func (s *WALStore) writeCaptured(ctx context.Context, deadline time.Time, lba uint32, data []byte) (uint64, error) {
 	if err := s.stickyIOFault(); err != nil {
 		return 0, err
 	}
@@ -995,6 +1078,90 @@ func (s *WALStore) SetRecycleFloorSource(src RecycleFloorSource) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.recycleFloorSrc = src
+}
+
+// HoldCheckpointBelow keeps the checkpoint below lsn, so the entries from
+// lsn up stay in the WAL for a peer's catch-up, and returns the published
+// checkpoint. It takes the checkpoint leader role, so a candidate prepared
+// before it either published first (and shows in the returned checkpoint)
+// or sees the hold at its publication and is dropped. A checkpoint already
+// at or above lsn is not lowered: the caller decides from the returned
+// value.
+//
+// Called by: the replication volume, while its epoch-start entry is not
+// yet acknowledged on K replicas.
+//
+// Implements storage.CheckpointHolder.
+func (s *WALStore) HoldCheckpointBelow(lsn uint64) (checkpoint uint64) {
+	if s.v3 == nil {
+		s.addCheckpointHold(lsn)
+		return s.CheckpointLSN()
+	}
+	s.v3.syncMu.Lock()
+	defer s.v3.syncMu.Unlock()
+	s.addCheckpointHold(lsn)
+	return s.v3.pub.current().CheckpointLSN
+}
+
+// ReleaseCheckpointHold removes the outstanding holds at or below lsn (an
+// acknowledgement through lsn covers every entry below it) and reports
+// whether it removed one; a hold above lsn stays, and the checkpoint stays
+// below the smallest one left.
+//
+// Implements storage.CheckpointHolder.
+func (s *WALStore) ReleaseCheckpointHold(lsn uint64) bool {
+	s.ckptHoldMu.Lock()
+	defer s.ckptHoldMu.Unlock()
+	kept := s.ckptHolds[:0]
+	for _, h := range s.ckptHolds {
+		if h > lsn {
+			kept = append(kept, h)
+		}
+	}
+	removed := len(kept) != len(s.ckptHolds)
+	s.ckptHolds = kept
+	s.publishCheckpointHoldLocked()
+	return removed
+}
+
+// CancelCheckpointHold withdraws exactly the hold at lsn (a provisional hold
+// that no acknowledgement covers: its entry was not appended, or took
+// another LSN) and reports whether it was outstanding; every other hold
+// stays.
+//
+// Implements storage.CheckpointHolder.
+func (s *WALStore) CancelCheckpointHold(lsn uint64) bool {
+	s.ckptHoldMu.Lock()
+	defer s.ckptHoldMu.Unlock()
+	i := slices.Index(s.ckptHolds, lsn)
+	if i < 0 {
+		return false
+	}
+	s.ckptHolds = slices.Delete(s.ckptHolds, i, i+1)
+	s.publishCheckpointHoldLocked()
+	return true
+}
+
+func (s *WALStore) addCheckpointHold(lsn uint64) {
+	s.ckptHoldMu.Lock()
+	defer s.ckptHoldMu.Unlock()
+	if lsn == 0 || slices.Contains(s.ckptHolds, lsn) {
+		return
+	}
+	s.ckptHolds = append(s.ckptHolds, lsn)
+	s.publishCheckpointHoldLocked()
+}
+
+// publishCheckpointHoldLocked sets the effective hold to the smallest
+// outstanding one (0: none). Caller holds ckptHoldMu.
+func (s *WALStore) publishCheckpointHoldLocked() {
+	low := uint64(0)
+	for _, h := range s.ckptHolds {
+		if low == 0 || h < low {
+			low = h
+		}
+	}
+	s.ckptHoldBelow.Store(low)
 }
 
 func (s *WALStore) SetRecoveryRetentionLSNs(n uint64) {

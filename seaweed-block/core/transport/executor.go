@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
@@ -66,6 +67,10 @@ type BlockExecutor struct {
 	// from creating a new resident timer after Stop snapshots the
 	// registry.
 	walShippersStopped bool
+	// emittedMu guards emitted, the per-replica frame counters (a leaf lock,
+	// never held with walShipperMu); see EmittedFramesCounter.
+	emittedMu sync.Mutex
+	emitted   map[string]*atomic.Uint64
 }
 
 // EmitProfile selects the wire encoder + frame format used by the
@@ -121,11 +126,19 @@ func (p EmitProfile) String() string {
 // steady context at EndSession.
 type walShipperEntry struct {
 	shipper *WalShipper
+	// emitted counts the frames written on the wire to this replica (a
+	// write that returned nil); a frame dropped for want of a connection
+	// does not count. It is the executor's counter for the replica
+	// (emittedCounter), shared with readers that resolved it.
+	emitted *atomic.Uint64
 
 	emitCtxMu   sync.Mutex
 	emitConn    net.Conn
 	emitLineage RecoveryLineage
 	emitProfile EmitProfile
+	// emitErr is the write failure that retired emitConn; emits return it
+	// until a new connection is installed.
+	emitErr error
 	// postEmit fires after a successful conn.Write; recovery sessions
 	// install a callback that calls coord.RecordShipped(replicaID, lsn)
 	// so shipCursor advances atomically with emit. nil = no-op.
@@ -926,7 +939,42 @@ func (e *BlockExecutor) PublishDegraded(replicaID string, reason string) {
 //
 // Concurrent calls for the same replicaID linearize through
 // walShipperMu; all callers observe the same instance.
+// EmittedFrames is the number of frames written on the wire to replicaID (a
+// frame dropped for want of a connection does not count): a mark of
+// shipping progress, compared only for change. It takes no lock a shipper's
+// work holds (only emittedMu, a leaf).
+func (e *BlockExecutor) EmittedFrames(replicaID string) uint64 {
+	return e.emittedCounter(replicaID).Load()
+}
+
+// EmittedFramesCounter is replicaID's frame counter, for a reader that
+// resolves it once and then loads it without any lock (the peer queue reads
+// it while holding its own lock). It lives as long as the executor.
+func (e *BlockExecutor) EmittedFramesCounter(replicaID string) *atomic.Uint64 {
+	return e.emittedCounter(replicaID)
+}
+
+func (e *BlockExecutor) emittedCounter(replicaID string) *atomic.Uint64 {
+	e.emittedMu.Lock()
+	defer e.emittedMu.Unlock()
+	if e.emitted == nil {
+		e.emitted = make(map[string]*atomic.Uint64)
+	}
+	c := e.emitted[replicaID]
+	if c == nil {
+		c = new(atomic.Uint64)
+		e.emitted[replicaID] = c
+	}
+	return c
+}
+
 func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
+	return e.walShipperEntryFor(replicaID).shipper
+}
+
+// walShipperEntryFor is WalShipperFor's entry: the shipper with its emit
+// context, created on first use.
+func (e *BlockExecutor) walShipperEntryFor(replicaID string) *walShipperEntry {
 	e.walShipperMu.Lock()
 	defer e.walShipperMu.Unlock()
 
@@ -934,16 +982,17 @@ func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 		e.walShippers = make(map[string]*walShipperEntry)
 	}
 	if entry, ok := e.walShippers[replicaID]; ok {
-		return entry.shipper
+		return entry
 	}
 
-	entry := &walShipperEntry{}
+	entry := &walShipperEntry{emitted: e.emittedCounter(replicaID)}
 	emit := func(kind EmitKind, lba uint32, lsn uint64, data []byte) error {
 		entry.emitCtxMu.Lock()
 		conn := entry.emitConn
 		lineage := entry.emitLineage
 		profile := entry.emitProfile
 		postEmit := entry.postEmit
+		connErr := entry.connErrLocked(replicaID)
 		entry.emitCtxMu.Unlock()
 		if conn == nil {
 			// No emit context yet (Ship hasn't run; recovery session
@@ -954,8 +1003,10 @@ func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 			// scan or steady catch-up). This avoids racing against
 			// session-bracket installation when callers inject live
 			// writes via PushLiveWrite during the WalShipperFor →
-			// sink.StartSession window.
-			return nil
+			// sink.StartSession window. The shipper treats this as a
+			// success that wrote nothing. A retired connection's
+			// failure is returned instead.
+			return connErr
 		}
 
 		// C1 (§6.8 #1 mechanical SINGLE-SERIALIZER): hold writeMu
@@ -993,6 +1044,18 @@ func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 			err = fmt.Errorf("transport: WalShipper for replica %s has unknown emit profile %s", replicaID, profile)
 		}
 		_ = conn.SetWriteDeadline(time.Time{})
+		if err != nil {
+			// A failed write may leave the stream mid-frame: no later
+			// frame may follow it there. Retire the connection; later
+			// emits fail with this error until a new one is installed.
+			entry.emitCtxMu.Lock()
+			if entry.emitConn == conn {
+				entry.emitConn = nil
+				entry.emitErr = err
+			}
+			entry.emitCtxMu.Unlock()
+			_ = conn.Close()
+		}
 		entry.writeMu.Unlock()
 
 		// C1 post-emit hook: on successful wire write, fire the
@@ -1000,12 +1063,20 @@ func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 		// so coord.RecordShipped advances the per-replica shipCursor.
 		// Fired OUTSIDE writeMu so the callback doesn't deadlock with
 		// itself or block the next writer.
+		if err == nil {
+			entry.emitted.Add(1)
+		}
 		if err == nil && postEmit != nil {
 			postEmit(lsn)
 		}
 		return err
 	}
 	cfg := DefaultWalShipperConfig()
+	cfg.EmitReady = func() error {
+		entry.emitCtxMu.Lock()
+		defer entry.emitCtxMu.Unlock()
+		return entry.connErrLocked(replicaID)
+	}
 	if e.walShippersStopped {
 		cfg.DisableTimerDrain = true
 	}
@@ -1019,7 +1090,20 @@ func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 	}
 	entry.shipper = s
 	e.walShippers[replicaID] = entry
-	return s
+	return entry
+}
+
+// connErrLocked is nil while a connection is installed; otherwise the
+// failure that retired the last one, or errEmitNoContext. Caller holds
+// emitCtxMu.
+func (entry *walShipperEntry) connErrLocked(replicaID string) error {
+	if entry.emitConn != nil {
+		return nil
+	}
+	if entry.emitErr != nil {
+		return fmt.Errorf("transport: WalShipper for replica %s: emit connection retired: %w", replicaID, entry.emitErr)
+	}
+	return errEmitNoContext
 }
 
 // AdvanceLiveShipCursor records that recovery has durably carried the
@@ -1064,6 +1148,7 @@ func (e *BlockExecutor) updateWalShipperEmitContext(replicaID string, conn net.C
 	}
 	entry.emitCtxMu.Lock()
 	entry.emitConn = conn
+	entry.emitErr = nil
 	entry.emitLineage = lineage
 	entry.emitProfile = profile
 	entry.emitCtxMu.Unlock()

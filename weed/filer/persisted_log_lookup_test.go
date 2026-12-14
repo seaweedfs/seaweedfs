@@ -368,7 +368,7 @@ func TestReplayOfAStreamedLogFileForgetsItsMissesOnceReadWhole(t *testing.T) {
 	stubChunkLoader(t, map[string][]byte{"3,01": full[:cut], "3,02": full[cut:]})
 	var missing atomic.Bool
 	prev := newLogFileStreamReader
-	newLogFileStreamReader = func(_ *wdclient.MasterClient, _ []*filer_pb.FileChunk) io.Reader {
+	newLogFileStreamReader = func(_ LogChunkLocator, _ []*filer_pb.FileChunk) io.Reader {
 		if missing.Load() {
 			return iotest.ErrReader(errors.New("volume 3 not found for fileId 3,02"))
 		}
@@ -414,7 +414,7 @@ func TestReplayForgetsAChunksMissesOnceItIsFetchedForStreaming(t *testing.T) {
 	cut := len(encodeLogRecords(t, all[:2])) + 3
 	var missing atomic.Bool
 	prevLoad := loadLogFileEntriesFn
-	loadLogFileEntriesFn = func(_ *wdclient.MasterClient, chunk *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
+	loadLogFileEntriesFn = func(_ LogChunkLocator, chunk *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
 		if missing.Load() {
 			return nil, false, fmt.Errorf("volume 3 not found for fileId %s", chunk.GetFileIdString())
 		}
@@ -422,7 +422,7 @@ func TestReplayForgetsAChunksMissesOnceItIsFetchedForStreaming(t *testing.T) {
 	}
 	t.Cleanup(func() { loadLogFileEntriesFn = prevLoad })
 	prevStream := newLogFileStreamReader
-	newLogFileStreamReader = func(_ *wdclient.MasterClient, _ []*filer_pb.FileChunk) io.Reader {
+	newLogFileStreamReader = func(_ LogChunkLocator, _ []*filer_pb.FileChunk) io.Reader {
 		return bytes.NewReader(full)
 	}
 	t.Cleanup(func() { newLogFileStreamReader = prevStream })

@@ -143,7 +143,7 @@ func (r *recordingSink) EndSession() {
 	r.mu.Unlock()
 }
 
-func (r *recordingSink) NotifyAppend(lba uint32, lsn uint64, data []byte) error {
+func (r *recordingSink) NotifyAppend(lba uint32, lsn uint64, data []byte) (bool, error) {
 	r.mu.Lock()
 	cp := make([]byte, len(data))
 	copy(cp, data)
@@ -151,7 +151,7 @@ func (r *recordingSink) NotifyAppend(lba uint32, lsn uint64, data []byte) error 
 	r.callOrder = append(r.callOrder, "NotifyAppend")
 	err := r.notifyAppendErr
 	r.mu.Unlock()
-	return err
+	return err == nil, err
 }
 
 func (r *recordingSink) snapshot() (startCalls, drainCalls, endCalls int, order []string) {
@@ -444,7 +444,7 @@ func TestSender_PushLiveWrite_RoutesViaSinkNotifyAppend(t *testing.T) {
 		{lba: 2, lsn: 102, data: []byte{0xDD, 0xEE, 0xFF}},
 	}
 	for _, c := range calls {
-		if err := sender.PushLiveWrite(c.lba, c.lsn, c.data); err != nil {
+		if _, err := sender.PushLiveWrite(c.lba, c.lsn, c.data); err != nil {
 			t.Fatalf("PushLiveWrite(lba=%d lsn=%d): %v", c.lba, c.lsn, err)
 		}
 	}
@@ -468,7 +468,7 @@ func TestSender_PushLiveWrite_RoutesViaSinkNotifyAppend(t *testing.T) {
 	sink.mu.Lock()
 	sink.notifyAppendErr = errors.New("synthetic NotifyAppend failure")
 	sink.mu.Unlock()
-	if err := sender.PushLiveWrite(3, 103, []byte{0x42}); err == nil {
+	if _, err := sender.PushLiveWrite(3, 103, []byte{0x42}); err == nil {
 		t.Errorf("PushLiveWrite did not surface sink.NotifyAppend error")
 	}
 }
@@ -504,10 +504,10 @@ func TestSenderBacklogSink_NotifyAppend_BuffersForFlushAndSeal(t *testing.T) {
 
 	// Push two live writes via the public PushLiveWrite path; this
 	// goes Sender.PushLiveWrite → sink.NotifyAppend → buffer.
-	if err := sender.PushLiveWrite(7, 200, []byte{0x11, 0x22}); err != nil {
+	if _, err := sender.PushLiveWrite(7, 200, []byte{0x11, 0x22}); err != nil {
 		t.Fatalf("PushLiveWrite: %v", err)
 	}
-	if err := sender.PushLiveWrite(8, 201, []byte{0x33}); err != nil {
+	if _, err := sender.PushLiveWrite(8, 201, []byte{0x33}); err != nil {
 		t.Fatalf("PushLiveWrite: %v", err)
 	}
 

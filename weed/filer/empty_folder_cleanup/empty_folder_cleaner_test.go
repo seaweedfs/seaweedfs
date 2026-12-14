@@ -9,6 +9,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -816,6 +817,38 @@ func TestEmptyFolderCleaner_cachedCounts(t *testing.T) {
 	}
 
 	cleaner.Stop()
+}
+
+func TestNewEmptyFolderCleaner_exportsQueueToFilerGauges(t *testing.T) {
+	lockRing := lock_manager.NewLockRing(5 * time.Second)
+	cleaner := NewEmptyFolderCleaner(&mockFilerOps{}, lockRing, "filer1:8888", "/buckets", 0)
+	defer cleaner.Stop()
+
+	// Which gauges, not their values: any cleaner made this way in the process
+	// writes the same two. TestCleanupQueue_ExportsLengthAndOldestTime has the values.
+	if cleaner.cleanupQueue.lengthGauge != stats.FilerEmptyFolderCleanupQueueLength {
+		t.Error("the cleaner's queue does not report its length to stats.FilerEmptyFolderCleanupQueueLength")
+	}
+	if cleaner.cleanupQueue.oldestGauge != stats.FilerEmptyFolderCleanupQueueOldestTimestampSeconds {
+		t.Error("the cleaner's queue does not report its oldest event time to stats.FilerEmptyFolderCleanupQueueOldestTimestampSeconds")
+	}
+
+	families, err := stats.Gather.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	registered := make(map[string]bool)
+	for _, family := range families {
+		registered[family.GetName()] = true
+	}
+	for _, name := range []string{
+		"SeaweedFS_filer_empty_folder_cleanup_queue_length",
+		"SeaweedFS_filer_empty_folder_cleanup_queue_oldest_timestamp_seconds",
+	} {
+		if !registered[name] {
+			t.Errorf("%s is not registered", name)
+		}
+	}
 }
 
 func TestEmptyFolderCleaner_Stop(t *testing.T) {

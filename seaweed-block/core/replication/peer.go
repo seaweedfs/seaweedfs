@@ -616,7 +616,7 @@ func (p *ReplicaPeer) ShipEntry(ctx context.Context, lineage transport.RecoveryL
 		return ErrPeerQueueClosed
 	}
 	result := make(chan peerWorkResult, 1)
-	if _, err := q.enqueueWrite(LocalWrite{LBA: lba, LSN: lsn, Data: data}, result); err != nil {
+	if _, err := q.enqueueWriteContext(ctx, LocalWrite{LBA: lba, LSN: lsn, Data: data}, result); err != nil {
 		return err
 	}
 	select {
@@ -625,6 +625,31 @@ func (p *ReplicaPeer) ShipEntry(ctx context.Context, lineage transport.RecoveryL
 	case r := <-result:
 		return r.err
 	}
+}
+
+// reopenIfHealthy runs the owner's reopen (onHealthy) when the peer is
+// healthy; used once a saturated queue turned terminal.
+func (p *ReplicaPeer) reopenIfHealthy() {
+	p.mu.Lock()
+	healthy, fn := p.state == ReplicaHealthy, p.onHealthy
+	p.mu.Unlock()
+	if healthy && fn != nil {
+		fn()
+	}
+}
+
+// emittedFramesProgress is the peer queue's in-job progress op: it resolves
+// the executor's frame counter for this replica once, here, and the returned
+// func loads it without any lock (the queue calls it holding q.mu). nil
+// without an executor.
+func (p *ReplicaPeer) emittedFramesProgress() func() uint64 {
+	p.mu.Lock()
+	ex, id := p.executor, p.target.ReplicaID
+	p.mu.Unlock()
+	if ex == nil {
+		return nil
+	}
+	return ex.EmittedFramesCounter(id).Load
 }
 
 func (p *ReplicaPeer) shipEntry(ctx context.Context, lineage transport.RecoveryLineage, lba uint32, lsn uint64, data []byte) error {
@@ -654,6 +679,11 @@ func (p *ReplicaPeer) shipEntry(ctx context.Context, lineage transport.RecoveryL
 	}
 	if disposition == transport.LiveWriteRetained {
 		log.Printf("replication: ship retained peer=%s lba=%d lsn=%d (state disallows steady; recovery will replay)",
+			targetID, lba, lsn)
+		return nil
+	}
+	if disposition == transport.LiveWriteNotEmitted {
+		log.Printf("replication: ship not emitted peer=%s lba=%d lsn=%d (the shipper wrote nothing; see the transport line)",
 			targetID, lba, lsn)
 		return nil
 	}
@@ -916,10 +946,20 @@ func (p *ReplicaPeer) setRequireAttest() {
 }
 
 // setExpectedStore replaces the store the master recorded for this peer.
-func (p *ReplicaPeer) setExpectedStore(id storage.StoreID) {
+// setExpectedStore records the store the master recorded for the peer and
+// reports whether it changed.
+func (p *ReplicaPeer) setExpectedStore(id storage.StoreID) bool {
 	p.mu.Lock()
+	changed := p.expected != id
 	p.expected = id
 	p.mu.Unlock()
+	return changed
+}
+
+func (p *ReplicaPeer) expectedStore() storage.StoreID {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.expected
 }
 
 func (p *ReplicaPeer) setOnHealthy(fn func()) {

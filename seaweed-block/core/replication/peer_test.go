@@ -225,12 +225,12 @@ func (s *peerRecordingSessionSink) EndSession() {
 	}
 }
 
-func (s *peerRecordingSessionSink) NotifyAppend(lba uint32, lsn uint64, data []byte) error {
+func (s *peerRecordingSessionSink) NotifyAppend(lba uint32, lsn uint64, data []byte) (bool, error) {
 	_, _, _ = lba, lsn, data
 	s.mu.Lock()
 	s.entries++
 	s.mu.Unlock()
-	return nil
+	return true, nil
 }
 
 func (s *peerRecordingSessionSink) Entries() int {

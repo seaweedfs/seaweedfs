@@ -68,7 +68,9 @@ func TestWALStoreChunk_ProductionStartupPublishesUnderAssignedEpoch(t *testing.T
 	// main.go: clear readiness, install replication; the retained
 	// assignment replays.
 	h.ClearLocalReadinessBlock()
-	h.SetReplicationVolume(replication.NewReplicationVolume("v1", dp.LogicalStorage("v1")))
+	rv := replication.NewReplicationVolume("v1", dp.LogicalStorage("v1"))
+	t.Cleanup(func() { _ = rv.Close() })
+	publishConfigured(t, h, rv)
 
 	openCtx, openCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer openCancel()

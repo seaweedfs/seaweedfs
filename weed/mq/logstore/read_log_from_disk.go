@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 	"sort"
@@ -17,10 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/util"
-	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
-	"google.golang.org/protobuf/proto"
 )
 
 // logFileIndexStride is how many log files one logFileIndex mark stands for.
@@ -187,155 +185,53 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 func newLogReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) logReader {
 	partitionDir := topic.PartitionDir(t, p)
 	index := &logFileIndex{}
-
-	// Create a small cache for recently-read file chunks (3 files, 60s TTL)
-	// This significantly reduces Filer load when multiple consumers are catching up
-	fileCache := log_buffer.NewDiskBufferCache(3, 60*time.Second)
-
-	lookupFileIdFn := filer.LookupFn(filerClient)
-
-	eachChunkFn := func(buf []byte, eachLogEntryFn log_buffer.EachLogEntryFuncType, starTsNs, stopTsNs int64, startOffset int64, isOffsetBased bool) (processedTsNs int64, isDone bool, err error) {
-		entriesSkipped := 0
-		entriesProcessed := 0
-		for pos := 0; pos+4 < len(buf); {
-
-			size := util.BytesToUint32(buf[pos : pos+4])
-			if pos+4+int(size) > len(buf) {
-				err = fmt.Errorf("GenLogOnDiskReadFunc: read [%d,%d) from [0,%d)", pos, pos+int(size)+4, len(buf))
-				return
-			}
-			entryData := buf[pos+4 : pos+4+int(size)]
-
-			logEntry := &filer_pb.LogEntry{}
-			if err = proto.Unmarshal(entryData, logEntry); err != nil {
-				pos += 4 + int(size)
-				err = fmt.Errorf("unexpected unmarshal mq_pb.Message: %w", err)
-				return
-			}
-
-			// Filter by offset if this is an offset-based subscription
-			if isOffsetBased {
-				if logEntry.Offset < startOffset {
-					entriesSkipped++
-					pos += 4 + int(size)
-					continue
-				}
-			} else {
-				// Filter by timestamp for timestamp-based subscriptions
-				if logEntry.TsNs <= starTsNs {
-					pos += 4 + int(size)
-					continue
-				}
-				if stopTsNs != 0 && logEntry.TsNs > stopTsNs {
-					return
-				}
-			}
-
-			// fmt.Printf(" read logEntry: %v, ts %v\n", string(logEntry.Key), time.Unix(0, logEntry.TsNs).UTC())
-			if isDone, err = eachLogEntryFn(logEntry); err != nil {
-				err = fmt.Errorf("process log entry %v: %w", logEntry, err)
-				return
-			}
-
-			processedTsNs = logEntry.TsNs
-			entriesProcessed++
-			if isDone {
-				return
-			}
-
-			pos += 4 + int(size)
-
-		}
-
-		return
-	}
+	locator := filer.NewFilerChunkLocator(filerClient)
 
 	eachFileFn := func(entry *filer_pb.Entry, eachLogEntryFn log_buffer.EachLogEntryFuncType, starTsNs, stopTsNs int64, startOffset int64, isOffsetBased bool) (processedTsNs int64, isDone bool, err error) {
 		if len(entry.Content) > 0 {
 			// skip .offset files
 			return
 		}
-		var urlStrings []string
 		for _, chunk := range entry.Chunks {
-			if chunk.Size == 0 {
-				continue
-			}
 			if chunk.IsChunkManifest {
 				glog.Warningf("this should not happen. unexpected chunk manifest in %s/%s", partitionDir, entry.Name)
 				return
 			}
-			urlStrings, err = lookupFileIdFn(context.Background(), chunk.FileId)
-			if err != nil {
-				glog.V(1).Infof("lookup %s failed: %v", chunk.FileId, err)
-				err = fmt.Errorf("lookup %s: %v", chunk.FileId, err)
+		}
+		// a message keeps its publisher's time, which the chunk's upload time does
+		// not bound, so the file is read whole and filtered here
+		iter := filer.NewLogFileIterator(locator, partitionDir+"/"+entry.Name, entry.Chunks, 0, 0)
+		defer iter.Close()
+		for {
+			logEntry, nextErr := iter.Next()
+			if nextErr == io.EOF {
 				return
 			}
-			if len(urlStrings) == 0 {
-				glog.V(1).Infof("no url found for %s", chunk.FileId)
-				err = fmt.Errorf("no url found for %s", chunk.FileId)
+			if nextErr != nil {
+				err = nextErr
 				return
 			}
-			glog.V(2).Infof("lookup %s returned %d URLs", chunk.FileId, len(urlStrings))
-
-			// Try to get data from cache first
-			cacheKey := fmt.Sprintf("%s/%s/%d/%s", t.Name, p.String(), p.RangeStart, chunk.FileId)
-			if cachedData, _, found := fileCache.Get(cacheKey); found {
-				if cachedData == nil {
-					// Negative cache hit - data doesn't exist
+			if isOffsetBased {
+				if logEntry.Offset < startOffset {
 					continue
 				}
-				// Positive cache hit - data exists
-				var chunkTsNs int64
-				chunkTsNs, isDone, err = eachChunkFn(cachedData, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased)
-				processedTsNs = max(processedTsNs, chunkTsNs)
-				if err != nil {
-					glog.V(1).Infof("eachChunkFn failed on cached data: %v", err)
+			} else {
+				if logEntry.TsNs <= starTsNs {
+					continue
+				}
+				if stopTsNs != 0 && logEntry.TsNs > stopTsNs {
 					return
 				}
-				if isDone {
-					return
-				}
-				continue
 			}
-
-			// Cache miss - try one of the urlString until util.Get(urlString) succeeds
-			var processed bool
-			for _, urlString := range urlStrings {
-				// TODO optimization opportunity: reuse the buffer
-				var data []byte
-				glog.V(2).Infof("trying to fetch data from %s", urlString)
-				if data, _, err = util_http.Get(urlString); err == nil {
-					glog.V(2).Infof("successfully fetched %d bytes from %s", len(data), urlString)
-					processed = true
-
-					// Store in cache for future reads
-					fileCache.Put(cacheKey, data, startOffset)
-
-					var chunkTsNs int64
-					chunkTsNs, isDone, err = eachChunkFn(data, eachLogEntryFn, starTsNs, stopTsNs, startOffset, isOffsetBased)
-					processedTsNs = max(processedTsNs, chunkTsNs)
-					if err != nil {
-						glog.V(1).Infof("eachChunkFn failed: %v", err)
-						return
-					}
-					if isDone {
-						return
-					}
-					break
-				} else {
-					glog.V(2).Infof("failed to fetch from %s: %v", urlString, err)
-				}
-			}
-			if !processed {
-				// Store negative cache entry - data doesn't exist or all URLs failed
-				fileCache.Put(cacheKey, nil, startOffset)
-				glog.V(1).Infof("no data processed for %s %s - all URLs failed", entry.Name, chunk.FileId)
-				err = fmt.Errorf("no data processed for %s %s", entry.Name, chunk.FileId)
+			if isDone, err = eachLogEntryFn(logEntry); err != nil {
+				err = fmt.Errorf("process log entry %v: %w", logEntry, err)
 				return
 			}
-
+			processedTsNs = logEntry.TsNs
+			if isDone {
+				return
+			}
 		}
-		return
 	}
 
 	list := func(startPosition log_buffer.MessagePosition, stopTsNs int64) (candidateFiles []*filer_pb.Entry, err error) {

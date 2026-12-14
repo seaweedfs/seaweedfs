@@ -254,6 +254,9 @@ type WFS struct {
 	metadataPublicationOnce  sync.Once
 	metadataPublicationLocks *util.LockTable[util.FullPath]
 
+	dirRenameOnce  sync.Once
+	dirRenameLocks *util.LockTable[util.FullPath]
+
 	// openMtimeCache maps inode -> [mtime_sec, mtime_ns] from the last Open.
 	// Used to decide whether to set FOPEN_KEEP_CACHE on subsequent opens.
 	// Bounded to openMtimeCacheMaxSize entries; when full a random entry is

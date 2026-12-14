@@ -978,7 +978,7 @@ func (h *Handler) HandleConn(ctx context.Context, conn net.Conn) error {
 				bodyOffset += 1 // tagged fields byte
 			}
 
-			requestBody = messageBuf[bodyOffset:]
+			requestBody = messageBuf[min(bodyOffset, len(messageBuf)):]
 		} else {
 			// Parse header using flexible version utilities for other APIs
 			header, parsedRequestBody, parseErr := ParseRequestHeader(messageBuf)
@@ -1901,7 +1901,7 @@ func (h *Handler) parseMetadataTopics(requestBody []byte) []string {
 	}
 	if topicsCount <= 1000000 { // sane bound
 		offset += 4
-		topics := make([]string, 0, topicsCount)
+		topics := make([]string, 0)
 		for i := uint32(0); i < topicsCount && offset+2 <= len(requestBody); i++ {
 			nameLen := int(binary.BigEndian.Uint16(requestBody[offset : offset+2]))
 			offset += 2
@@ -1928,7 +1928,7 @@ func (h *Handler) parseMetadataTopics(requestBody []byte) []string {
 	if topicsCount == 0xFFFFFFFF {
 		return []string{}
 	}
-	topics := make([]string, 0, topicsCount)
+	topics := make([]string, 0)
 	for i := uint32(0); i < topicsCount && offset+2 <= len(requestBody); i++ {
 		nameLen := int(binary.BigEndian.Uint16(requestBody[offset : offset+2]))
 		offset += 2
@@ -2478,7 +2478,7 @@ func (h *Handler) handleCreateTopicsV2Plus(correlationID uint32, apiVersion uint
 		partitions  uint32
 		replication uint16
 	}
-	topics := make([]topicSpec, 0, topicsCount)
+	topics := make([]topicSpec, 0)
 
 	for i := uint32(0); i < topicsCount; i++ {
 		// Topic name (compact string)
