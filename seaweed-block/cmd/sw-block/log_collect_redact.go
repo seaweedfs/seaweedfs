@@ -40,19 +40,26 @@ func bundleSensitiveKey(k string) bool {
 	}
 	return k == "key"
 }
-func (r *bundleRedactor) remember(s string) {
-	ordinary := strings.ToLower(s)
-	switch ordinary {
+
+// bundleMaskable reports a value that can be masked wherever it appears:
+// not empty, an ordinary word, the redaction marker, a short number or short
+// structure, each of which also occurs in logs that hold no credential.
+func bundleMaskable(s string) bool {
+	switch strings.ToLower(s) {
 	case "", "true", "false", "yes", "no", "null":
-		return
+		return false
 	}
 	if s == bundleRedacted {
-		return
+		return false
 	}
 	if len(s) < 8 && strings.Trim(s, "0123456789") == "" {
-		return
+		return false
 	}
-	if bundleStructure(s) {
+	return !bundleStructure(s)
+}
+
+func (r *bundleRedactor) remember(s string) {
+	if !bundleMaskable(s) {
 		return
 	}
 	if len(r.secrets) > 4096 {
@@ -117,15 +124,39 @@ func (r *bundleRedactor) discover(raw []byte) {
 	r.discoverText(string(raw))
 }
 
-// discoverValues discovers by structure alone; JSON it cannot decode leaves
-// the redaction unproven.
-func (r *bundleRedactor) discoverValues(raw []byte) {
+// discoverValues learns every string in JSON whose values are all typed
+// credentials (the environment's), by structure alone. It reports false
+// when the JSON does not decode or a credential cannot be masked everywhere
+// (bundleMaskable): its source is then unproven.
+func (r *bundleRedactor) discoverValues(raw []byte) bool {
 	var v any
 	if bundleDecodeJSON(raw, &v) != nil {
-		r.overflow = true
-		return
+		return false
 	}
-	r.discoverValue(v)
+	ok := true
+	var walk func(any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for _, v := range x {
+				walk(v)
+			}
+		case []any:
+			for _, v := range x {
+				walk(v)
+			}
+		case string:
+			if !bundleMaskable(x) {
+				ok = false
+				return
+			}
+			r.rememberValue(x)
+		default:
+			ok = false
+		}
+	}
+	walk(v)
+	return ok
 }
 func (r *bundleRedactor) discoverValue(v any) {
 	switch x := v.(type) {

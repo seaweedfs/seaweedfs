@@ -108,14 +108,17 @@ func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 		if err == nil {
 			// The credentials the process took from its environment; they
 			// are discovered, never written. Only their values are: the
-			// JSON's own punctuation is not read as text.
-			b.discoverValues(env)
+			// JSON's own punctuation is not read as text. One that cannot
+			// be masked everywhere leaves the source unproven.
+			if !b.discoverValues(env) {
+				err = errors.New("an environment credential cannot be masked")
+			}
 		}
 		name := fmt.Sprintf("process-%03d-flags.json", i+1)
 		// Any failure left the process's credentials unshown: arguments or
 		// environment unread (gone, over the bound, unreadable, not this
-		// Linux host), read before the process ran a product program, or
-		// read across a change of process.
+		// Linux host), read before the process ran a product program, read
+		// across a change of process, or a credential that cannot be masked.
 		if err != nil {
 			b.unproven(name)
 			data = nil

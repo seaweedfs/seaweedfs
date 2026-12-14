@@ -59,16 +59,17 @@ func (b *logBundle) discover(data []byte) {
 }
 
 // discoverValues discovers the credentials in JSON the bundle built itself
-// from credential values (the environment's), by structure alone.
-func (b *logBundle) discoverValues(data []byte) {
+// from credential values (the environment's), by structure alone. False:
+// one cannot be masked everywhere, or the JSON did not decode.
+func (b *logBundle) discoverValues(data []byte) bool {
 	if b.redactor == nil {
 		b.redactor = &bundleRedactor{secrets: map[string]bool{}}
 	}
 	if len(data) > bundleSourceLimit {
 		b.redactor.overflow = true
-		return
+		return false
 	}
-	b.redactor.discoverValues(data)
+	return b.redactor.discoverValues(data)
 }
 
 // add adds a source the bundle collects on its own (the master's and the
