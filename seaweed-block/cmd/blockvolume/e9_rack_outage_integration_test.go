@@ -48,15 +48,21 @@ import (
 // the plain detach, since a detached volume admits no snapshot), the plain
 // detach, the restore.
 //
-// The outage is witnessed before anything is measured under it: the assign
-// alone (the filer's AssignVolume relaying the master's answer, no upload)
-// for a 020 placement is granted with every rack up and, after the stop,
-// refused three times in a row with an answer. A deadline is no answer (a
-// released master retrying volume growth and a filer that stopped
-// answering look the same to the caller): three deadlines in a row end the
-// test E9 UNKNOWN (skipped, the counts recorded), never PASS; any other
-// call with no answer, or a granted assign, breaks the run; no run of three
-// refusals within 90 s fails the test.
+// The outage is witnessed before anything is measured under it, on the
+// assign alone (the filer's AssignVolume relaying the master's answer, no
+// upload). With every rack up a 020 assign and a control assign (000: one
+// copy, which the two live racks hold, served from the volumes the
+// cluster's start grew) are each granted. After the stop the property is
+// that no 020 assign is served, not that it is refused: a released master
+// answers a typed refusal, or holds the request while it retries the
+// placement's growth until the caller's deadline. Within 90 s, up to three
+// rounds of a 020 probe then a control probe: (1) no 020 probe is granted
+// and each ends in a typed refusal or its own deadline (any other call with
+// no answer fails); (2) at least one is refused in time, or each deadline
+// is followed by a control granted in time, so a deadline cannot be a dead
+// master or a broken probe passing as the outage. (3) After rackC restarts
+// the same 020 probe is granted within 3 min: the probe itself works. Each
+// probe's outcome and timing is logged.
 //
 // Asserted (the model's answers): during the outage the cut, the snapshot,
 // the restore and the plain detach each answer within the bound and none
@@ -85,7 +91,7 @@ import (
 // Per-attempt upload timing (the 30 s CutRequestTimeout of each chunk
 // upload) has no typed surface; only the final answer is observed.
 //
-// About 15-25 minutes, at most about 60: go test -timeout 75m.
+// About 15-25 minutes, at most about 65: go test -timeout 75m.
 const (
 	e9Window      = 90 * time.Second
 	e9IOBound     = 20 * time.Second // one guest command's answer bound
@@ -195,24 +201,35 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = assignConn.Close() })
 	assignClient := filerpb.NewSeaweedFilerClient(assignConn)
-	// Each probe's call ends by the witness's bound: its own 30 s, clamped
-	// to the time the bound leaves.
-	assign := func(deadline time.Time) (e9AssignResult, string) {
-		end := time.Now().Add(30 * time.Second)
-		if deadline.Before(end) {
-			end = deadline
+	// Each probe's call ends by the deadline it is handed: its own bound,
+	// clamped to the time the step's deadline leaves.
+	assignAs := func(replication string, own time.Duration) func(deadline time.Time) (e9AssignResult, string) {
+		return func(deadline time.Time) (e9AssignResult, string) {
+			end := time.Now().Add(own)
+			if deadline.Before(end) {
+				end = deadline
+			}
+			ctx, cancel := context.WithDeadline(context.Background(), end)
+			defer cancel()
+			ar, err := assignClient.AssignVolume(ctx, &filerpb.AssignVolumeRequest{
+				Count: 1, Collection: "swblock", Replication: replication, Path: "/swblock/vols/probe", ExpectedDataSize: 8,
+			})
+			return e9ClassifyAssign(ar, err)
 		}
-		ctx, cancel := context.WithDeadline(context.Background(), end)
-		defer cancel()
-		ar, err := assignClient.AssignVolume(ctx, &filerpb.AssignVolumeRequest{
-			Count: 1, Collection: "swblock", Replication: "020", Path: "/swblock/vols/probe", ExpectedDataSize: 8,
-		})
-		return e9ClassifyAssign(ar, err)
 	}
-	// With every rack up the same probe is granted: a refusal after the stop
-	// is the outage's, not the probe's.
+	assign := assignAs("020", 30*time.Second)
+	// The control asks for one copy (000), which the live racks hold, in
+	// the collection and replication the cluster's readiness probe already
+	// grew volumes for: a fid is reserved, nothing is written, and no
+	// volume the later steps read is added.
+	control := assignAs("000", 10*time.Second)
+	// With every rack up both probes are granted: a refusal after the stop
+	// is the outage's, not the probe's, and the control works.
 	if r, text := assign(time.Now().Add(30 * time.Second)); r != e9AssignGranted {
 		t.Fatalf("step 3: the assign probe with every rack up answered %v (%s); want a granted 020 assign", r, text)
+	}
+	if r, text := control(time.Now().Add(10 * time.Second)); r != e9AssignGranted {
+		t.Fatalf("step 3: the control assign probe with every rack up answered %v (%s); want a granted 000 assign", r, text)
 	}
 	// The witness starts only on a settled master (a leader, and a data
 	// node listed in each rack still up): a deadline before then is setup.
@@ -224,16 +241,13 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	if why := weedtest.AwaitMasterSettled(cluster.master, racks[:len(racks)-1], 60*time.Second); why != "" {
 		t.Fatalf("step 3 setup: the weed master did not settle after the stop within 60s: %s", why)
 	}
-	verdict, witness := e9AwaitAssignRefusal(90*time.Second, time.Now, time.Sleep, assign)
-	t.Logf("E9-OUTAGE step 3 assign witness after the stop: %v after %s; %s", verdict, time.Since(downAt).Round(time.Millisecond), witness)
-	switch verdict {
-	case e9AssignUnknown:
-		t.Skipf("step 3: E9 UNKNOWN: three assigns in a row waited out the caller's deadline (%s): a released master retrying the placement's growth and a filer that stopped answering look the same, so the outage is not shown in effect", witness)
-	case e9AssignFail:
-		t.Fatalf("step 3: an assign whose placement the topology cannot hold was not refused three times in a row within 90s (%s); a store with degraded growth assigns it, so check the binary's ancestry", witness)
-	case e9AssignPass:
-	default:
-		t.Fatalf("step 3: assign witness ended %v", verdict)
+	witnessAt := time.Now()
+	outage := e9AwaitOutageAssigns(90*time.Second, 3, time.Now, time.Sleep, assign, control)
+	shown, why := e9JudgeOutageAssigns(outage)
+	t.Logf("E9-OUTAGE step 3 assign witness after the stop: pass=%v after %s (outage age %s): %s; probes %v; last answers %s",
+		shown, time.Since(witnessAt).Round(time.Millisecond), time.Since(downAt).Round(time.Millisecond), why, outage, e9ProbeTexts(outage))
+	if !shown {
+		t.Fatalf("step 3: the outage is not shown on the assign within 90s: %s (probes %v; answers %s); a granted 020 assign means a store with degraded growth, so check the binary's ancestry", why, outage, e9ProbeTexts(outage))
 	}
 	during := e9GuestLoad(t, env, 60*time.Second, 'C')
 	lsn3 := e9WrittenLSN(t, status)
@@ -358,9 +372,20 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 
 	// 9. Recovery: rackC's server restarts (same data directory, port and
 	// rack) and a 020 placement is writable again.
+	// The witness's probe works: the same 020 assign is granted within
+	// 3 min of the restart (one absolute deadline; a grant observed after
+	// it is late, not a grant).
 	cluster.restartProc(t, w4VolumeProc(len(racks)-1))
+	upAt := time.Now()
+	recovered := e9AwaitAssignGranted(upAt.Add(3*time.Minute), time.Now, time.Sleep, assign)
+	granted, grantedWhy := e9JudgeRecoveryAssign(recovered)
+	t.Logf("E9-OUTAGE step 9 rackC restarted after an outage of %s; 020 assign after the restart: pass=%v after %s: %s; probes %v; last answers %s",
+		upAt.Sub(downAt).Round(time.Second), granted, time.Since(upAt).Round(time.Millisecond), grantedWhy, recovered, e9ProbeTexts(recovered))
+	if !granted {
+		t.Fatalf("step 9: no 020 assign granted within 3m of rackC's restart: %s (probes %v; answers %s): the witness's probe does not work, so step 3's answers are not the outage's", grantedWhy, recovered, e9ProbeTexts(recovered))
+	}
 	took, err := await020(3 * time.Minute)
-	t.Logf("E9-OUTAGE step 9 rackC restarted after an outage of %s; 020 writable after %s (err %v)", time.Since(downAt).Round(time.Second), took.Round(time.Millisecond), err)
+	t.Logf("E9-OUTAGE step 9 020 writable after %s (err %v)", took.Round(time.Millisecond), err)
 	if err != nil {
 		t.Fatalf("step 9: no 020 placement writable within 3m of rackC's restart: %v", err)
 	}

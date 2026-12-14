@@ -261,6 +261,109 @@ func TestE9RecoveryAssignRule(t *testing.T) {
 	}
 }
 
+// The outage witness's rounds run under one absolute bound: each round is
+// a 020 probe handed the bound less the control reserve, then a control
+// handed the bound; no round starts once the 020 probe would have no time;
+// it stops after its rounds or at a 020 probe that already fails.
+func TestE9AwaitOutageAssigns(t *testing.T) {
+	const bound = 90 * time.Second
+	run := func(rounds int, seq020, seqCtl []e9TimedProbe) ([]e9OutageProbe, []time.Duration, []time.Duration) {
+		clk := &e9FakeClock{t: time.Unix(1000, 0)}
+		p, b020 := e9TimedScript(clk, seq020...)
+		c, bCtl := e9TimedScript(clk, seqCtl...)
+		return e9AwaitOutageAssigns(bound, rounds, clk.now, clk.sleep, p, c), *b020, *bCtl
+	}
+	ms := 100 * time.Millisecond
+	// A third 020 probe after two rounds of 30 s waits out exactly the
+	// time it is handed (61.2 s are gone).
+	third := bound - e9ControlReserve - 61200*time.Millisecond
+	t.Run("the released shape, with a control after each probe, passes", func(t *testing.T) {
+		ps, b020, bCtl := run(3, []e9TimedProbe{{rR, 30 * time.Second}, {rD, 30 * time.Second}, {rD, third}}, []e9TimedProbe{{rG, ms}, {rG, ms}, {rG, ms}})
+		if ok, why := e9JudgeOutageAssigns(ps); !ok || len(ps) != 6 {
+			t.Fatalf("%v (%s) over %v; want a pass over 3 rounds", ok, why, ps)
+		}
+		// The third 020 probe is handed what is left of the bound less the
+		// reserve (61.2 s are gone: two rounds of 30 s + 100 ms + 500 ms);
+		// each control is handed the bound, so the last keeps the reserve.
+		if b020[0] != bound-e9ControlReserve || b020[2] != third || bCtl[2] != e9ControlReserve {
+			t.Fatalf("budgets 020 %v control %v", b020, bCtl)
+		}
+		if ps[0].at != 0 || ps[2].at != 30*time.Second+ms+500*time.Millisecond || ps[1].took != ms {
+			t.Fatalf("timing not recorded: %v", ps)
+		}
+	})
+	t.Run("deadlines only, each with a granted control, pass", func(t *testing.T) {
+		ps, _, _ := run(3, []e9TimedProbe{{rD, 30 * time.Second}, {rD, 30 * time.Second}, {rD, third}}, []e9TimedProbe{{rG, ms}, {rG, ms}, {rG, ms}})
+		if ok, why := e9JudgeOutageAssigns(ps); !ok {
+			t.Fatalf("%v (%s) over %v; want a pass", ok, why, ps)
+		}
+	})
+	t.Run("deadlines with controls that wait out theirs fail", func(t *testing.T) {
+		ps, _, _ := run(3, []e9TimedProbe{{rD, 30 * time.Second}, {rD, 30 * time.Second}}, []e9TimedProbe{{rD, 10 * time.Second}, {rD, 10 * time.Second}})
+		if ok, why := e9JudgeOutageAssigns(ps); ok {
+			t.Fatalf("%v (%s) over %v; want a fail", ok, why, ps)
+		}
+	})
+	t.Run("no 020 probe starts inside the control reserve", func(t *testing.T) {
+		ps, b020, _ := run(5, []e9TimedProbe{{rD, 80 * time.Second}}, []e9TimedProbe{{rG, ms}})
+		if len(b020) != 1 || len(ps) != 2 {
+			t.Fatalf("%d 020 probes (%v), want 1: the second would start inside the reserve", len(b020), ps)
+		}
+		if ok, why := e9JudgeOutageAssigns(ps); !ok {
+			t.Fatalf("%v (%s): a deadline at the reserve's edge still has its control", ok, why)
+		}
+	})
+	t.Run("a granted 020 probe stops the rounds and fails", func(t *testing.T) {
+		ps, b020, _ := run(3, []e9TimedProbe{{rR, ms}, {rG, ms}, {rR, ms}}, []e9TimedProbe{{rG, ms}, {rG, ms}})
+		if ok, _ := e9JudgeOutageAssigns(ps); ok || len(b020) != 2 {
+			t.Fatalf("%v after %d 020 probes (%v); want a fail after 2", ok, len(b020), ps)
+		}
+	})
+	t.Run("another call with no answer stops the rounds and fails", func(t *testing.T) {
+		ps, b020, _ := run(3, []e9TimedProbe{{rU, ms}, {rR, ms}}, []e9TimedProbe{{rG, ms}})
+		if ok, _ := e9JudgeOutageAssigns(ps); ok || len(b020) != 1 {
+			t.Fatalf("%v after %d 020 probes (%v); want a fail after 1", ok, len(b020), ps)
+		}
+	})
+	t.Run("a refusal answered after its deadline is no answer", func(t *testing.T) {
+		ps, _, _ := run(1, []e9TimedProbe{{rR, 85 * time.Second}}, nil)
+		if !ps[0].late {
+			t.Fatalf("a refusal at 85s past an 80s deadline recorded on time: %v", ps)
+		}
+		if ok, why := e9JudgeOutageAssigns(ps); ok {
+			t.Fatalf("%v (%s) over %v; want a fail: no refusal in time and no control granted in time", ok, why, ps)
+		}
+	})
+}
+
+// After the outage the 020 probe is repeated under one absolute deadline
+// until granted; a grant observed after the deadline is late, not a grant.
+func TestE9AwaitAssignGranted(t *testing.T) {
+	run := func(seq ...e9TimedProbe) ([]e9OutageProbe, []time.Duration) {
+		clk := &e9FakeClock{t: time.Unix(1000, 0)}
+		p, b := e9TimedScript(clk, seq...)
+		return e9AwaitAssignGranted(clk.t.Add(10*time.Second), clk.now, clk.sleep, p), *b
+	}
+	t.Run("granted after refusals", func(t *testing.T) {
+		ps, _ := run(e9TimedProbe{rR, time.Second}, e9TimedProbe{rD, 2 * time.Second}, e9TimedProbe{rG, time.Second})
+		if ok, why := e9JudgeRecoveryAssign(ps); !ok || len(ps) != 3 {
+			t.Fatalf("%v (%s) over %v; want granted at the third probe", ok, why, ps)
+		}
+	})
+	t.Run("a grant after the deadline is late", func(t *testing.T) {
+		ps, _ := run(e9TimedProbe{rR, time.Second}, e9TimedProbe{rG, 12 * time.Second})
+		if ok, why := e9JudgeRecoveryAssign(ps); ok || !ps[1].late {
+			t.Fatalf("%v (%s) over %v; want a fail with the grant late", ok, why, ps)
+		}
+	})
+	t.Run("refusals until the deadline fail and stop dispatching at it", func(t *testing.T) {
+		ps, b := run(e9TimedProbe{rR, 4 * time.Second}, e9TimedProbe{rR, 4 * time.Second}, e9TimedProbe{rR, 4 * time.Second})
+		if ok, _ := e9JudgeRecoveryAssign(ps); ok || len(b) != 2 {
+			t.Fatalf("%v after %d probes (budgets %v); want a fail after 2 (the third would start past the deadline)", ok, len(b), b)
+		}
+	})
+}
+
 func TestE9ClassifyAssign(t *testing.T) {
 	cases := []struct {
 		name string

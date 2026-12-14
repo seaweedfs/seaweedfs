@@ -1,8 +1,9 @@
 package main_test
 
 // Pure helpers of the E9 rack outage test (e9_rack_outage_integration_test.go):
-// how the assign-refusal witness classifies its probes, which answers count
-// as the outage's typed refusals, the bounded retry of a retryable answer
+// how the outage witness classifies, records and judges its assign probes
+// (during the outage and after it), which answers count as the outage's
+// typed refusals, the bounded retry of a retryable answer
 // after recovery, the guest load's dispatch and accounting under its one
 // deadline, and the connection set a write probe closes. They start
 // no process, so their controls (e9_rack_outage_witness_controls_test.go)
@@ -14,6 +15,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,7 +65,9 @@ func e9ClassifyAssign(ar *filerpb.AssignVolumeResponse, err error) (e9AssignResu
 	return e9AssignGranted, ar.GetFileId()
 }
 
-// e9AssignWitness counts the probes of the assign-refusal witness: only an
+// e9AssignWitness is the superseded step-3 witness (three answered refusals
+// in a row), kept so a control shows it failing on the released store's
+// outage record; step 3 judges with e9JudgeOutageAssigns. It counts: only an
 // answered refusal counts toward the run of three; a deadline, any other
 // call with no answer, or a granted assign breaks it; three deadlines in a
 // row end it UNKNOWN.
@@ -168,23 +172,158 @@ func (p e9OutageProbe) String() string {
 	return fmt.Sprintf("%s %v%s at +%s in %s", kind, p.r, late, p.at.Round(time.Millisecond), p.took.Round(time.Millisecond))
 }
 
-// e9JudgeOutageAssigns judges the probes recorded during the outage.
+// e9JudgeOutageAssigns judges the probes recorded during the outage: the
+// property is that no assign needing the dead rack is served, not that it
+// is refused (a released master may answer a typed refusal, or hold the
+// request while it retries the placement's growth, until the caller's
+// deadline). It passes when (1) no 020 probe is granted (a grant observed
+// after its deadline fails too: it was served) and every 020 probe ends in
+// a typed refusal or its own deadline (an answer observed after its
+// deadline is no answer: a deadline); and (2) at least one 020 probe is
+// refused in time, or, with deadlines only, each deadline is followed,
+// before the next 020 probe, by a control probe granted in time, so a
+// deadline cannot be a dead master or a broken probe passing as the
+// outage. Any other call with no answer fails (1).
 func e9JudgeOutageAssigns(ps []e9OutageProbe) (bool, string) {
-	var w e9AssignWitness
-	for _, p := range ps {
+	n, refused, deadlines := 0, 0, 0
+	pending := -1 // a 020 deadline not yet followed by a control granted in time
+	var alone []int
+	for i, p := range ps {
+		if p.control {
+			if pending >= 0 && p.r == e9AssignGranted && !p.late {
+				pending = -1
+			}
+			continue
+		}
+		if pending >= 0 {
+			alone = append(alone, pending+1)
+			pending = -1
+		}
+		n++
+		switch {
+		case p.r == e9AssignGranted:
+			return false, fmt.Sprintf("probe %d (%s): a 020 assign was served during the outage: %s", i+1, p, p.text)
+		case p.late || p.r == e9AssignDeadline:
+			deadlines++
+			pending = i
+		case p.r == e9AssignRefused:
+			refused++
+		default:
+			return false, fmt.Sprintf("probe %d (%s): neither a typed refusal nor its own deadline: %s", i+1, p, p.text)
+		}
+	}
+	if pending >= 0 {
+		alone = append(alone, pending+1)
+	}
+	switch {
+	case n == 0:
+		return false, "no 020 probe in the outage window"
+	case refused > 0:
+		return true, fmt.Sprintf("of %d 020 probes %d refused and %d waited out their deadline; none served", n, refused, deadlines)
+	case len(alone) > 0:
+		return false, fmt.Sprintf("all %d 020 probes waited out their deadline and probes %v were not followed by a control granted in time: a dead master or a broken probe looks the same", n, alone)
+	}
+	return true, fmt.Sprintf("all %d 020 probes waited out their deadline, each followed by a control granted in time; none served", n)
+}
+
+// e9JudgeRecoveryAssign judges the 020 probes recorded after the outage
+// ended: one is granted in time (the probe itself works, so step 3's
+// refusals and deadlines were the outage's). A grant observed after its
+// deadline is no answer; a granted control is not a 020 grant.
+func e9JudgeRecoveryAssign(ps []e9OutageProbe) (bool, string) {
+	n := 0
+	for i, p := range ps {
 		if p.control {
 			continue
 		}
-		if w.observe(p.r, p.text) == e9AssignPass {
-			return true, "three refusals in a row"
+		n++
+		if p.r == e9AssignGranted && !p.late {
+			return true, fmt.Sprintf("020 granted at probe %d (%s)", i+1, p)
 		}
 	}
-	return false, "no run of three refusals"
+	return false, fmt.Sprintf("no 020 assign granted in time over %d probes", n)
 }
 
-// e9JudgeRecoveryAssign judges the 020 probes recorded after the outage.
-func e9JudgeRecoveryAssign(ps []e9OutageProbe) (bool, string) {
-	return true, "not checked"
+// e9ProbeTexts is the answers of the last six probes, numbered as
+// e9JudgeOutageAssigns numbers them, each cut to 300 bytes, for a step's
+// log.
+func e9ProbeTexts(ps []e9OutageProbe) string {
+	first := 0
+	if len(ps) > 6 {
+		first = len(ps) - 6
+	}
+	var parts []string
+	for i := first; i < len(ps); i++ {
+		text := ps[i].text
+		if len(text) > 300 {
+			text = text[:300] + "..."
+		}
+		parts = append(parts, fmt.Sprintf("%d %q", i+1, text))
+	}
+	return "[" + strings.Join(parts, "; ") + "]"
+}
+
+// e9ControlReserve is the part of the outage window kept for the control
+// probe that follows each 020 probe: a 020 probe's call ends by the
+// window's bound less this, so a 020 deadline at the window's end is still
+// followed by a control inside it.
+const e9ControlReserve = 10 * time.Second
+
+// e9RecordProbe runs probe with deadline and records its outcome and
+// timing (at: from the window's start). A refusal, a grant or another
+// error observed after the deadline is late; a deadline is the probe's
+// own, observed at its call's end.
+func e9RecordProbe(start time.Time, now func() time.Time, control bool, deadline time.Time, probe func(time.Time) (e9AssignResult, string)) e9OutageProbe {
+	t0 := now()
+	r, text := probe(deadline)
+	end := now()
+	return e9OutageProbe{control: control, r: r, late: r != e9AssignDeadline && end.After(deadline), at: t0.Sub(start), took: end.Sub(t0), text: text}
+}
+
+// e9AwaitOutageAssigns runs the outage witness's probes under one absolute
+// bound (weedtest's BoundedPoll) and returns every probe it made, in
+// order, for e9JudgeOutageAssigns. Each round is a 020 probe handed the
+// bound less e9ControlReserve, then a control probe handed the bound; no
+// round starts once the 020 probe would have no time. It stops after
+// `rounds` 020 probes, at a 020 probe that already fails the witness (a
+// grant, another call with no answer), or at the bound; 500 ms between
+// rounds, clamped to the bound. A round observed after the bound is
+// recorded and the poll ends.
+func e9AwaitOutageAssigns(bound time.Duration, rounds int, now func() time.Time, sleep func(time.Duration), probe, control func(deadline time.Time) (e9AssignResult, string)) []e9OutageProbe {
+	start := now()
+	var ps []e9OutageProbe
+	n := 0
+	weedtest.BoundedPoll(start.Add(bound), now, sleep, func(deadline time.Time) (time.Time, func() (bool, time.Duration)) {
+		by := deadline.Add(-e9ControlReserve)
+		if !now().Before(by) {
+			return time.Time{}, func() (bool, time.Duration) { return true, 0 }
+		}
+		p := e9RecordProbe(start, now, false, by, probe)
+		ps = append(ps, p)
+		ps = append(ps, e9RecordProbe(start, now, true, deadline, control))
+		n++
+		return time.Time{}, func() (bool, time.Duration) {
+			fatal := p.r == e9AssignGranted || p.r == e9AssignUnanswered && !p.late
+			return fatal || n >= rounds, 500 * time.Millisecond
+		}
+	})
+	return ps
+}
+
+// e9AwaitAssignGranted repeats the 020 probe after the outage ended until
+// one is granted, under one absolute deadline (weedtest's BoundedPoll):
+// each probe is handed it, a grant observed after it is late (recorded,
+// not a grant), 1 s between probes, clamped to it. It returns every probe
+// it made, for e9JudgeRecoveryAssign.
+func e9AwaitAssignGranted(deadline time.Time, now func() time.Time, sleep func(time.Duration), probe func(deadline time.Time) (e9AssignResult, string)) []e9OutageProbe {
+	start := now()
+	var ps []e9OutageProbe
+	weedtest.BoundedPoll(deadline, now, sleep, func(d time.Time) (time.Time, func() (bool, time.Duration)) {
+		p := e9RecordProbe(start, now, false, d, probe)
+		ps = append(ps, p)
+		return time.Time{}, func() (bool, time.Duration) { return p.r == e9AssignGranted, time.Second }
+	})
+	return ps
 }
 
 // e9IsStalledRefusal reports whether a cut or plain detach answered the
