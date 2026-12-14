@@ -289,8 +289,8 @@ func (r *realISCSIUtil) SessionPortals(ctx context.Context, iqn string) ([]strin
 }
 
 // iscsiSessionPortals parses `iscsiadm -m session -P 1` and returns one entry
-// per session of target iqn: the session's portal (host:port) when it is
-// logged in, else "". A session whose portal or state cannot be read, and a
+// per session (SID line) of target iqn: the session's portal (host:port) when
+// it is logged in, else "". A session whose portal or state cannot be read, and a
 // target block with no session, are kept as "", never dropped.
 func iscsiSessionPortals(out, iqn string) []string {
 	var portals []string
@@ -311,11 +311,14 @@ func iscsiSessionPortals(out, iqn string) []string {
 			sawSession, current, portal = false, -1, ""
 		case !inTarget:
 		case strings.HasPrefix(line, "Current Portal:"):
-			sawSession = true
+			// Printed only when the portal changes: the sessions below it,
+			// one SID each, share it.
 			portal = strings.TrimSpace(strings.TrimPrefix(line, "Current Portal:"))
 			if k := strings.LastIndex(portal, ","); k >= 0 {
 				portal = portal[:k]
 			}
+		case strings.HasPrefix(line, "SID:"):
+			sawSession = true
 			portals = append(portals, "")
 			current = len(portals) - 1
 		case strings.HasPrefix(line, "iSCSI Session State:"):
