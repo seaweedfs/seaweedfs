@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"syscall"
 	"time"
@@ -403,13 +404,19 @@ func (wfs *WFS) flushOpenCSIHandle(ctx context.Context, inode uint64) fuse.Statu
 	return fuse.OK
 }
 
+// A timeout, a conflicting operation in progress or throttling asks the client
+// to try again, so the staged bytes stay for the next flush.
 func isClientRejectedS3Error(err error) bool {
 	var respErr *smithyhttp.ResponseError
-	if errors.As(err, &respErr) {
-		code := respErr.HTTPStatusCode()
+	if !errors.As(err, &respErr) {
+		return false
+	}
+	switch code := respErr.HTTPStatusCode(); code {
+	case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests:
+		return false
+	default:
 		return code >= 400 && code < 500
 	}
-	return false
 }
 
 func csiEncryptedWriteError(err error) fuse.Status {
