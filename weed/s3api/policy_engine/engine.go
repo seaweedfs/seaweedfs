@@ -599,14 +599,14 @@ func requestObjectTags(r *http.Request) map[string]string {
 }
 
 // storesRequestObjectTags reports whether the request's handler saves the
-// X-Amz-Tagging header on the object: PutObject, a copy under
-// X-Amz-Tagging-Directive: REPLACE, and CreateMultipartUpload do; every
-// other operation — reads, deletes, part uploads, completion, tagging
+// X-Amz-Tagging header on the object: PutObject, a mount SSE-S3 write, a
+// copy under X-Amz-Tagging-Directive: REPLACE, and CreateMultipartUpload do;
+// every other operation — reads, deletes, part uploads, completion, tagging
 // subresources — does not.
 func storesRequestObjectTags(r *http.Request) bool {
 	query := r.URL.Query()
 	if r.Method == http.MethodPost {
-		return query.Has("uploads") && !query.Has("uploadId")
+		return (query.Has("uploads") && !query.Has("uploadId")) || query.Has(s3_constants.MountSSES3CollectionQuery)
 	}
 	if r.Method != http.MethodPut {
 		return false

@@ -61,9 +61,10 @@ func (m *reuseManifestMaster) Assign(context.Context, *master_pb.AssignRequest) 
 
 // reuseManifestVolume keeps what the filer uploads and serves it back.
 type reuseManifestVolume struct {
-	mu      sync.Mutex
-	blobs   map[string][]byte
-	uploads int
+	mu          sync.Mutex
+	blobs       map[string][]byte
+	uploads     int
+	syncUploads int
 }
 
 func (v *reuseManifestVolume) uploadCount() int {
@@ -107,6 +108,9 @@ func newReuseManifestServer(t *testing.T, store filer.FilerStore) (*FilerServer,
 		volume.mu.Lock()
 		volume.blobs[fid] = data
 		volume.uploads++
+		if r.URL.Query().Get("fsync") == "true" {
+			volume.syncUploads++
+		}
 		volume.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
@@ -163,6 +167,24 @@ func walChunkIds(chunks []*filer_pb.FileChunk) []string {
 		ids[i] = filer.ChunkIdentity(chunk.GetFileIdString())
 	}
 	return ids
+}
+
+func TestCreateEntryFsyncCoversTheManifest(t *testing.T) {
+	for _, fsync := range []bool{false, true} {
+		fs, volume := newReuseManifestServer(t, newRenameTestStore())
+		resp, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/test", Entry: walEntry(filer.SmallChunkManifestBatch + 10), SkipCheckParentDirectory: true, Fsync: fsync})
+		require.NoError(t, err)
+		require.Empty(t, resp.Error)
+		require.Equal(t, 1, volume.uploadCount())
+		volume.mu.Lock()
+		synced := volume.syncUploads
+		volume.mu.Unlock()
+		if fsync {
+			require.Equal(t, 1, synced, "a synced create left its manifest unsynced")
+		} else {
+			require.Zero(t, synced)
+		}
+	}
 }
 
 // A client that keeps its own chunk list, such as the Hadoop client, lists
@@ -293,6 +315,36 @@ func TestRefusedUpdateKeepsTheStoredManifestItReused(t *testing.T) {
 	var queued []string
 	fs.filer.FileIdDeletionQueue.Consume(func(fileIds []string) { queued = append(queued, fileIds...) })
 	require.Empty(t, queued, "chunks queued for deletion")
+}
+
+func TestCreateEntryManifestStorageGuards(t *testing.T) {
+	fs, vol := newReuseManifestServer(t, newRenameTestStore())
+	ctx := context.Background()
+	req := &filer_pb.CreateEntryRequest{Directory: "/test", Entry: walEntry(filer.SmallChunkManifestBatch + 10), SkipCheckParentDirectory: true, ExpectedCollection: "tenant-a"}
+	fs.option.Collection = "tenant-b"
+	resp, err := fs.CreateEntry(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, filer_pb.FilerError_PRECONDITION_FAILED, resp.ErrorCode)
+	resp, err = fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: "/test", Entry: &filer_pb.Entry{Name: "bare"}, SkipCheckParentDirectory: true, ExpectedCollection: "tenant-a"})
+	require.NoError(t, err)
+	require.Equal(t, filer_pb.FilerError_PRECONDITION_FAILED, resp.ErrorCode, "a create without attributes skipped the collection check")
+	fs.option.Collection = "tenant-a"
+	fs.filer.MaxFilenameLength = 3
+	resp, err = fs.CreateEntry(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, filer_pb.FilerError_ENTRY_NAME_TOO_LONG, resp.ErrorCode)
+	require.Zero(t, vol.uploadCount())
+	fs.filer.MaxFilenameLength = 255
+	resp, err = fs.CreateEntry(ctx, req)
+	require.NoError(t, err)
+	require.Empty(t, resp.Error)
+	require.Equal(t, 1, vol.uploadCount())
+
+	// A rule change between admission and cleanup must stop a second fold.
+	require.NoError(t, fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/test/", ReadOnly: true}))
+	_, _, err = fs.cleanupChunks(ctx, "/test/another", nil, nil, walEntry(filer.SmallChunkManifestBatch+10), "tenant-a")
+	require.ErrorIs(t, err, ErrReadOnly)
+	require.Equal(t, 1, vol.uploadCount())
 }
 
 // A read-only path has no storage option to fold into: an update that lists

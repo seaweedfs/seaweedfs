@@ -387,15 +387,20 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 			replaced = current
 		}
 	}
-	chunks, garbage, err2 := fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry)
+	if req.Fsync {
+		ctx = filer.WithSyncWrite(ctx)
+	}
+	chunks, garbage, err2 := fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry, req.ExpectedCollection)
+	if errors.Is(err2, ErrReadOnly) {
+		return &filer_pb.CreateEntryResponse{Error: err2.Error(), ErrorCode: filer_pb.FilerError_READ_ONLY}, nil
+	}
+	if errors.Is(err2, filer_pb.ErrPreconditionFailed) {
+		return &filer_pb.CreateEntryResponse{Error: err2.Error(), ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	}
 	if err2 != nil {
 		return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry cleanupChunks %s %s: %v", req.Directory, req.Entry.Name, err2)
 	}
 	newEntry.Chunks = chunks
-
-	if req.Fsync {
-		ctx = filer.WithSyncWrite(ctx)
-	}
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
 	var createErr error
 	if transactional {
@@ -1338,7 +1343,7 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	}
 
 	resp, err := fs.updateEntry(ctx, req, fullpath, func(ctx context.Context, fullpath string, existing *filer.Entry, entry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
-		return fs.cleanupChunks(ctx, fullpath, existing, existing, entry)
+		return fs.cleanupChunks(ctx, fullpath, existing, existing, entry, "")
 	})
 	return resp, lockRefusalStatus(err)
 }
@@ -1591,7 +1596,7 @@ func validateUpdateEntryPreconditions(entry *filer.Entry, expectedExtended map[s
 // since filer.CreateEntry deletes the replaced entry's chunks itself. For a
 // keep-only scope it runs after the retained-data check, so the manifests a
 // scoped commit stores are ones the filer wrote.
-func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, existingEntry, replaced *filer.Entry, newEntry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
+func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, existingEntry, replaced *filer.Entry, newEntry *filer_pb.Entry, expectedCollection string) (chunks, garbage []*filer_pb.FileChunk, err error) {
 
 	// files with manifest chunks are usually large and append only, skip calculating covered chunks
 	manifestChunks, nonManifestChunks := filer.SeparateManifestChunks(newEntry.GetChunks())
@@ -1616,11 +1621,32 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 	}
 	garbage = append(garbage, coveredChunks...)
 
-	// A read-only path has no storage option to fold into. A flat list, like
-	// a failed fold, is still a correct entry, and the store rejects it by
-	// name if it cannot hold one this size.
-	if newEntry.Attributes != nil {
-		if so, soErr := fs.detectStorageOption(ctx, fullpath, "", "", newEntry.Attributes.TtlSec, "", "", "", ""); soErr == nil {
+	if newEntry.Attributes != nil || expectedCollection != "" {
+		so, detectErr := fs.detectStorageOption(ctx, fullpath,
+			"",
+			"",
+			newEntry.GetAttributes().GetTtlSec(),
+			"",
+			"",
+			"",
+			"",
+		)
+		// The rule can change after data assignment or while waiting on the path lock.
+		if expectedCollection != "" {
+			if detectErr != nil {
+				return nil, nil, detectErr
+			}
+			if so.Collection != expectedCollection {
+				return nil, nil, fmt.Errorf("%w: storage collection changed", filer_pb.ErrPreconditionFailed)
+			}
+		}
+		// A read-only path has no storage option to fold into. A flat list,
+		// like a failed fold, is still a correct entry, and the store rejects
+		// it by name if it cannot hold one this size.
+		if newEntry.Attributes != nil && detectErr == nil {
+			if filer.SyncWrite(ctx) {
+				so.Fsync = true
+			}
 			folded, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, chunks)
 			if manifestErr != nil {
 				glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", fullpath, manifestErr)
@@ -2007,6 +2033,9 @@ func (fs *FilerServer) AssignVolume(ctx context.Context, req *filer_pb.AssignVol
 		return resp, nil
 	}
 
+	if v := metadata.ValueFromIncomingContext(ctx, filer_pb.PlacementOnlyKey); len(v) == 1 && v[0] == "true" {
+		return &filer_pb.AssignVolumeResponse{Collection: so.Collection, Replication: so.Replication, Fsync: so.Fsync}, nil
+	}
 	assignRequest, altRequest := so.ToAssignRequests(int(req.Count))
 	assignRequest.ExpectedDataSize = req.ExpectedDataSize
 	if altRequest != nil {
