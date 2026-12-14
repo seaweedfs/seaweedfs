@@ -110,6 +110,8 @@ type mockMountUtil struct {
 	mounted           map[string]bool
 	deviceMounts      map[string][]string // device -> where it is already mounted
 	deviceMountsErr   error
+	mountedTargets    map[string][2]string // mount target -> {transport, IQN or NQN}
+	mountedTargetErr  error
 	calls             []string
 }
 
@@ -2414,4 +2416,16 @@ func TestNodeStage_NoPublishTargetFailsClosed(t *testing.T) {
 func (m *mockMountUtil) DeviceMountPoints(_ context.Context, device string) ([]string, error) {
 	m.calls = append(m.calls, "devicemountpoints:"+device)
 	return m.deviceMounts[device], m.deviceMountsErr
+}
+
+func (m *mockMountUtil) MountedTarget(_ context.Context, target string) (string, string, error) {
+	m.calls = append(m.calls, "mountedtarget:"+target)
+	if m.mountedTargetErr != nil {
+		return "", "", m.mountedTargetErr
+	}
+	got, ok := m.mountedTargets[target]
+	if !ok {
+		return "", "", errors.New("no device mounted")
+	}
+	return got[0], got[1], nil
 }

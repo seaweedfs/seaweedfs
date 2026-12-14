@@ -78,6 +78,10 @@ type MountUtil interface {
 	// DeviceMountPoints lists where the block device, or a partition of it,
 	// is mounted in this mount namespace; an unreadable source is an error.
 	DeviceMountPoints(ctx context.Context, device string) ([]string, error)
+	// MountedTarget reports, from kernel sources only, the transport and
+	// target (IQN or NQN) of the block device mounted at target. A device
+	// whose target is unreadable or not unique is an error.
+	MountedTarget(ctx context.Context, target string) (transport, iqnOrNQN string, err error)
 }
 
 type stagedVolumeInfo struct {
@@ -111,6 +115,12 @@ type NodeServer struct {
 	staged   map[string]*stagedVolumeInfo
 
 	volumeOps volumeOpLocks
+
+	// state keeps a record per staged volume outside every volume; nil when
+	// no state directory is configured. stateErr is why it could not open.
+	state     *nodeStateStore
+	stateErr  error
+	nqnPrefix string
 }
 
 type NodeConfig struct {
@@ -122,6 +132,12 @@ type NodeConfig struct {
 	Lookup        PublishTargetLookup
 	EventReporter EventReporter
 	Logger        *log.Logger
+	// StateDir holds the node's records of staged volumes; it must persist
+	// across plugin restarts.
+	StateDir string
+	// NQNPrefix derives a volume's NQN as NQNPrefix:<volume id> when no
+	// record names it.
+	NQNPrefix string
 }
 
 type MountedNVMeReconnectResult struct {
@@ -141,9 +157,10 @@ func NewNodeServer(cfg NodeConfig) *NodeServer {
 	if lg == nil {
 		lg = log.Default()
 	}
-	return &NodeServer{
+	s := &NodeServer{
 		nodeID:    cfg.NodeID,
 		iqnPrefix: cfg.IQNPrefix,
+		nqnPrefix: cfg.NQNPrefix,
 		iscsiUtil: cfg.ISCSIUtil,
 		nvmeUtil:  cfg.NVMeUtil,
 		mountUtil: cfg.MountUtil,
@@ -152,6 +169,10 @@ func NewNodeServer(cfg NodeConfig) *NodeServer {
 		logger:    lg,
 		staged:    make(map[string]*stagedVolumeInfo),
 	}
+	if cfg.StateDir != "" {
+		s.state, s.stateErr = newNodeStateStore(cfg.StateDir)
+	}
+	return s
 }
 
 func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVolumeRequest) (*csipb.NodeStageVolumeResponse, error) {

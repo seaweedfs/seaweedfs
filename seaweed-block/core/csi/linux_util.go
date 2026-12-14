@@ -747,6 +747,10 @@ func (r *realMountUtil) DeviceMountPoints(ctx context.Context, device string) ([
 	return deviceMountPoints("/sys/class/block", filepath.Base(dev), string(mountinfo))
 }
 
+func (r *realMountUtil) MountedTarget(ctx context.Context, target string) (string, string, error) {
+	return "", "", errors.New("mounted target: not available")
+}
+
 // statPartitionMarker looks up a sysfs partition marker; tests replace it.
 var statPartitionMarker = os.Stat
 
