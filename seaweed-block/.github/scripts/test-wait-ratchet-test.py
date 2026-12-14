@@ -35,6 +35,24 @@ class RatchetTests(unittest.TestCase):
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn("may only shrink", problems[0])
 
+    def test_a_malformed_list_is_a_read_error(self):
+        for name, text in {
+            "no header": "a_test.go\tTestA\tsleep\t1\n",
+            "wrong header": "path\tkind\n" + "a_test.go\tTestA\tsleep\t1\n",
+            "three columns": HEADER + "a_test.go\tsleep\t1\n",
+            "count not a number": HEADER + "a_test.go\tTestA\tsleep\tmany\n",
+            "count zero": HEADER + "a_test.go\tTestA\tsleep\t0\n",
+            "unknown kind": HEADER + "a_test.go\tTestA\tnap\t1\n",
+        }.items():
+            with self.subTest(name=name):
+                with self.assertRaises(ratchet.ReadError):
+                    ratchet.totals(text)
+        self.assertEqual(ratchet.totals(BASE.replace("\n", "\r\n")), ratchet.totals(BASE))
+
+    def test_the_local_gate_of_record_runs_the_ratchet(self):
+        gate = (Path(__file__).resolve().parents[3] / ".github" / "block" / "scripts" / "check-pr-base.sh").read_text()
+        self.assertIn('.github/scripts/test-wait-ratchet.py "$mb" "$head"', gate)
+
     def test_no_base_list_bootstraps_and_a_removed_list_fails(self):
         self.assertEqual(ratchet.check(None, BASE), [])
         self.assertEqual(len(ratchet.check(BASE, None)), 1)
@@ -58,6 +76,20 @@ class RatchetTests(unittest.TestCase):
             self.assertIn("b_test.go: sleep total 1, base 0", r.stdout)
             r = subprocess.run([sys.executable, "-I", str(SCRIPT), "HEAD~1", "HEAD~1"], cwd=tmp, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            for bad in ("no-such-rev", "HEAD~5"):
+                with self.subTest(base=bad):
+                    r = subprocess.run([sys.executable, "-I", str(SCRIPT), bad, "HEAD"], cwd=tmp, capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("is not a commit", r.stderr)
+                    self.assertNotIn("no growth", r.stdout)
+            git("rm", "-q", ratchet.ALLOWLIST)
+            git("commit", "-q", "-m", "drop")
+            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "HEAD", "HEAD"], cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # absent at a valid commit: bootstrap
+            sub = Path(tmp) / "seaweed-block"
+            sub.mkdir(exist_ok=True)  # the list's directory left the work tree with it
+            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "HEAD~2", "HEAD~1"], cwd=sub, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)  # run from the module directory, as CI does
 
 
 if __name__ == "__main__":
