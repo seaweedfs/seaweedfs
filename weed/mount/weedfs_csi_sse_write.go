@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"syscall"
 	"time"
 
@@ -26,6 +27,7 @@ const maxCSIEncryptedFileBytes = s3_constants.S3MaxPartSize
 // fh.entryLock (Lock) so concurrent Readers holding fh.entryLock.RLock() can
 // safely serve read-your-own-writes.
 type sseCSIStage struct {
+	base         *filer_pb.Entry
 	baseETag     string
 	baseInode    uint64
 	baseCrtime   int64
@@ -66,6 +68,9 @@ func (wfs *WFS) finishCSIStage(stage *sseCSIStage, published bool) {
 }
 
 func sseCSIBaseETag(base *filer_pb.Entry, oldSize uint64) string {
+	if len(base.GetChunks()) == 0 && oldSize > uint64(len(base.Content)) && len(base.GetExtended()[s3_constants.ExtETagKey]) == 0 && len(base.GetAttributes().GetMd5()) == 0 {
+		return `""`
+	}
 	etag := sseObjectETag(base)
 	if len(base.GetExtended()[s3_constants.ExtETagKey]) == 0 &&
 		len(base.GetAttributes().GetMd5()) == 0 &&
@@ -81,7 +86,7 @@ func sseCSIBaseETag(base *filer_pb.Entry, oldSize uint64) string {
 func (wfs *WFS) validateCSIEncryptedBase(path util.FullPath, fh *FileHandle, base *filer_pb.Entry) (uint64, int64, fuse.Status) {
 	inode, crtime, linked := fh.fileIdentity()
 	a := base.GetAttributes()
-	if a == nil || base.GetIsDirectory() || inode == 0 || a.GetInode() != inode || a.GetCrtime() != crtime ||
+	if a == nil || !os.FileMode(a.GetFileMode()).IsRegular() || base.GetIsDirectory() || inode == 0 || a.GetInode() != inode || a.GetCrtime() != crtime ||
 		linked || len(base.GetHardLinkId()) != 0 || a.GetSymlinkTarget() != "" || base.GetRemoteEntry() != nil ||
 		(a.GetFileMode()&syscall.S_IFMT != 0 && a.GetFileMode()&syscall.S_IFMT != syscall.S_IFREG) {
 		return 0, 0, fuse.ENOTSUP
@@ -110,6 +115,9 @@ func (wfs *WFS) initCSIStageLocked(ctx context.Context, fh *FileHandle, offset, 
 		return nil, status
 	}
 	reader := wfs.option.SSES3Reader
+	if reader == nil {
+		return nil, fuse.EIO
+	}
 	key, ok := reader.objectKey(string(path))
 	if !ok {
 		return nil, fuse.EACCES
@@ -138,10 +146,27 @@ func (wfs *WFS) initCSIStageLocked(ctx context.Context, fh *FileHandle, offset, 
 		keep = *resize
 	}
 	stage := &sseCSIStage{
-		baseETag: etag, baseInode: inode, baseCrtime: crtime, baseSize: oldSize,
+		base: base, baseETag: etag, baseInode: inode, baseCrtime: crtime, baseSize: oldSize,
 		data: sseStageFile{dir: wfs.option.getUniqueCacheDirForWrite()},
 	}
-	if keep > 0 && !(resize == nil && effectiveOffset == 0 && dataLen >= keep) {
+	// Reserve before fetching any existing bytes, including for resize.
+	if targetSize > oldSize {
+		growth := int64(targetSize - oldSize)
+		if !wfs.reserveSSEQuota(growth) {
+			return nil, fuse.Status(syscall.ENOSPC)
+		}
+		stage.chargedQuota = growth
+	}
+	ready := false
+	defer func() {
+		if !ready {
+			wfs.finishCSIStage(stage, false)
+		}
+	}()
+	if etag == `""` && len(base.Chunks) == 0 && len(base.Content) == 0 {
+		// A native all-hole file has no object bytes to download.
+		stage.data.size = int64(keep)
+	} else if keep > 0 && !(resize == nil && effectiveOffset == 0 && dataLen >= keep) {
 		readCtx, cancel := sseTransferContext(ctx, keep)
 		defer cancel()
 		obj, err := reader.getObject(readCtx, &s3.GetObjectInput{
@@ -156,21 +181,18 @@ func (wfs *WFS) initCSIStageLocked(ctx context.Context, fh *FileHandle, offset, 
 		}
 		_, err = io.CopyN(io.NewOffsetWriter(&stage.data, 0), obj.Body, int64(keep))
 		if err != nil {
-			stage.data.close()
 			return nil, csiEncryptedWriteError(err)
 		}
 	}
+	ready = true
 	return stage, fuse.OK
 }
 
 // stageCSIEncryptedWrite buffers one FUSE Write in fh.sseStage without hitting
 // the S3 gateway on every write call, keeping multi-write sequences O(N).
-func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offset uint64, data []byte, appendWrite bool) fuse.Status {
+func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offset uint64, data []byte, appendWrite bool) (result fuse.Status) {
 	if len(data) == 0 {
 		return fuse.OK
-	}
-	if !appendWrite && (offset > maxCSIEncryptedFileBytes || uint64(len(data)) > maxCSIEncryptedFileBytes-offset) {
-		return fuse.Status(syscall.EFBIG)
 	}
 	if wfs.shuttingDown.Load() {
 		return fuse.EIO
@@ -179,6 +201,21 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	if wfs.shuttingDown.Load() {
 		return fuse.EIO
+	}
+	if fh.sseWriteErr != fuse.OK {
+		return fh.sseWriteErr
+	}
+	// Never allow a later offset to turn a failed middle write into a hole.
+	defer func() {
+		if result != fuse.OK {
+			fh.sseWriteErr = result
+		}
+	}()
+	if !appendWrite && (offset > maxCSIEncryptedFileBytes || uint64(len(data)) > maxCSIEncryptedFileBytes-offset) {
+		return fuse.Status(syscall.EFBIG)
+	}
+	if ctx.Err() != nil {
+		return fuse.EINTR
 	}
 	if fh.isDeleted || fh.dirtyMetadata {
 		return fuse.Status(syscall.ESTALE)
@@ -199,7 +236,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	}
 	if offset > maxCSIEncryptedFileBytes || uint64(len(data)) > maxCSIEncryptedFileBytes-offset {
 		if createdStage {
-			stage.data.close()
+			wfs.finishCSIStage(stage, false)
 		}
 		return fuse.Status(syscall.EFBIG)
 	}
@@ -215,7 +252,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 		growth := newSize - peakCharged
 		if !wfs.reserveSSEQuota(int64(growth)) {
 			if createdStage {
-				stage.data.close()
+				wfs.finishCSIStage(stage, false)
 			}
 			return fuse.Status(syscall.ENOSPC)
 		}
@@ -229,7 +266,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 		wfs.settleSSEQuota(quotaDelta, 0)
 		stage.chargedQuota -= quotaDelta
 		if createdStage {
-			stage.data.close()
+			wfs.finishCSIStage(stage, false)
 		}
 		return csiEncryptedWriteError(err)
 	}
@@ -241,6 +278,9 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	now := time.Now()
 	fh.entry.Lock()
 	if fh.entry.Entry != nil && fh.entry.Entry.Attributes != nil {
+		// Mirror the gateway's mode before the first flush.
+		fh.entry.Entry.Attributes.FileMode &^= 06000 | uint32(os.ModeSetuid|os.ModeSetgid)
+		delete(fh.entry.Entry.Extended, "xattr-security.capability")
 		fh.entry.Entry.Attributes.FileSize = uint64(stage.data.size)
 		fh.entry.Entry.Attributes.Mtime = now.Unix()
 		fh.entry.Entry.Attributes.MtimeNs = int32(now.Nanosecond())

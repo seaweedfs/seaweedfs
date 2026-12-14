@@ -139,7 +139,7 @@ func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	fh.entryLock.Lock()
 	defer fh.entryLock.Unlock()
-	if !fh.dirtyMetadata || fh.isDeleted {
+	if (!fh.dirtyMetadata && fh.sseStage == nil) || fh.isDeleted {
 		return
 	}
 	fh.entry.Lock()
@@ -149,6 +149,9 @@ func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb
 		return
 	}
 	retain(live, acked)
+	if stage := fh.sseStage; stage != nil && sameEntryContent(acked, stage.base) && sameContentFile(acked, stage.base) && acked.CommitTsNs > stage.base.CommitTsNs {
+		stage.base = proto.Clone(acked).(*filer_pb.Entry)
+	}
 }
 
 // A path lock covers the owner RPC through local installation/retention, and
