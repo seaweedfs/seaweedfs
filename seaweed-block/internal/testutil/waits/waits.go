@@ -46,11 +46,25 @@ func testDeadline(t testing.TB) (time.Time, bool) {
 
 // Poll runs probe until it reports true or ctx ends, waiting interval
 // between runs. A probe error is retried; on timeout the error names what
-// and carries the last probe error. The probe must honour its context.
+// and carries the last probe error. No probe starts once ctx has ended,
+// and a probe that returns after it ended does not count, whatever it
+// reports. The probe must honour its context.
 func Poll(ctx context.Context, what string, interval time.Duration, probe func(context.Context) (bool, error)) error {
 	var last error
+	timeout := func() error {
+		if last != nil {
+			return fmt.Errorf("waits: %s: %w (last probe error: %v)", what, context.Cause(ctx), last)
+		}
+		return fmt.Errorf("waits: %s: %w", what, context.Cause(ctx))
+	}
 	for {
+		if ctx.Err() != nil {
+			return timeout()
+		}
 		ok, err := probe(ctx)
+		if ctx.Err() != nil {
+			return timeout()
+		}
 		if err == nil && ok {
 			return nil
 		}
@@ -61,10 +75,7 @@ func Poll(ctx context.Context, what string, interval time.Duration, probe func(c
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			if last != nil {
-				return fmt.Errorf("waits: %s: %w (last probe error: %v)", what, context.Cause(ctx), last)
-			}
-			return fmt.Errorf("waits: %s: %w", what, context.Cause(ctx))
+			return timeout()
 		case <-t.C:
 		}
 	}
@@ -140,24 +151,32 @@ func (e *Event) Wait(ctx context.Context, what string) error {
 
 // Gate holds a hook at a named point until the test releases it: the hook
 // calls Arrive, the test waits for Arrived, then calls Release. Every
-// Arrive after Release passes straight through. Use NewGate, which
-// releases the gate when the test ends so a held hook never outlives it.
+// Arrive after Release passes straight through. Use NewGate: its hold
+// also ends when the test body ends, before any cleanup runs, so a
+// cleanup that joins the held worker settles whatever order the cleanups
+// were registered in.
 type Gate struct {
 	arrived Event
 	release Event
+	end     <-chan struct{} // closed when the test body ends; nil for a zero Gate
 }
 
-// NewGate returns a gate released at the end of t.
+// NewGate returns a gate whose hold ends at Release or when t's body
+// ends, whichever comes first.
 func NewGate(t testing.TB) *Gate {
-	g := &Gate{}
+	g := &Gate{end: t.Context().Done()}
 	t.Cleanup(g.Release)
 	return g
 }
 
-// Arrive marks the arrival and blocks until the gate is released.
+// Arrive marks the arrival and blocks until the gate is released or the
+// test body ends.
 func (g *Gate) Arrive() {
 	g.arrived.Mark()
-	<-g.release.Done()
+	select {
+	case <-g.release.Done():
+	case <-g.end:
+	}
 }
 
 // Arrived waits for the first Arrive, or fails when ctx ends first.
@@ -195,6 +214,9 @@ func absent(ctx context.Context, what string, window time.Duration, probe func()
 	start := time.Now()
 	end := start.Add(window)
 	for {
+		if ctx.Err() != nil {
+			return fmt.Errorf("waits: %s: window %v not held: %w", what, window, context.Cause(ctx))
+		}
 		if probe() {
 			return fmt.Errorf("waits: %s happened %v into a %v window", what, time.Since(start).Round(time.Millisecond), window)
 		}

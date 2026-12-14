@@ -28,8 +28,10 @@ var comments = []string{
 }
 
 // parseAllowlist reads the allowlist text: comment lines (#), the header,
-// then one row per (path, func, kind) with its count.
+// then one row per (path, func, kind) with its count. CRLF endings (a
+// Windows checkout) read as LF.
 func parseAllowlist(text string) (map[string]int, error) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
 	rows := map[string]int{}
 	seenHeader := false
 	for i, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
