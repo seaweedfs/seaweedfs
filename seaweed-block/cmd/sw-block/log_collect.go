@@ -241,12 +241,14 @@ func (s inspectionShell) collectLogs(args []string, stdout, stderr io.Writer) in
 		fmt.Fprintln(stderr, "cannot write bundle")
 		return 1
 	}
-	for i, e := range b.refusedEnv { // quoted, then sanitized like the skipped list
+	// Each name is sanitized like the skipped list before it is quoted (an
+	// escaped form would not match a learned value), then once more quoted.
+	for i, e := range b.refusedEnv {
 		if i == 8 {
 			fmt.Fprintf(stderr, "and %d more environment entries cannot be masked\n", len(b.refusedEnv)-8)
 			break
 		}
-		fmt.Fprintf(stderr, "process %s: environment entry %s cannot be masked; only manifest.json was written\n", e.pid, b.redactor.redactText(strconv.QuoteToASCII(e.name)))
+		fmt.Fprintf(stderr, "process %s: environment entry %s cannot be masked; only manifest.json was written\n", e.pid, b.redactor.redactText(strconv.QuoteToASCII(b.redactor.redactText(e.name))))
 	}
 	if b.Redaction == "not_proven" {
 		skipped := make([]string, len(b.Skipped)) // printed as sanitized as the manifest
