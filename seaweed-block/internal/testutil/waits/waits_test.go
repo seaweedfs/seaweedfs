@@ -243,14 +243,13 @@ func TestAbsentFailsWhenTheContextEndsDuringTheLastProbe(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	const window = 2 * time.Millisecond
-	end := time.Now().Add(window)
+	// The first probe ends the context, then returns a full window after its
+	// own start, so after the window's end whatever the scheduling: the
+	// window began before the probe did.
 	err := Absent(ctx, "a stray write", window, func() bool {
-		if !time.Now().Before(end) {
-			return false
-		}
 		cancel()
-		for time.Now().Before(end) { // returns only after the window's end
-		}
+		held := time.NewTimer(window)
+		<-held.C
 		return false
 	})
 	if !errors.Is(err, context.Canceled) {
