@@ -316,3 +316,30 @@ func TestRefusedUpdateKeepsTheStoredManifestItReused(t *testing.T) {
 	fs.filer.FileIdDeletionQueue.Consume(func(fileIds []string) { queued = append(queued, fileIds...) })
 	require.Empty(t, queued, "chunks queued for deletion")
 }
+
+func TestCreateEntryManifestStorageGuards(t *testing.T) {
+	fs, vol := newReuseManifestServer(t, newRenameTestStore())
+	ctx := context.Background()
+	req := &filer_pb.CreateEntryRequest{Directory: "/test", Entry: walEntry(filer.SmallChunkManifestBatch + 10), SkipCheckParentDirectory: true, ExpectedCollection: "tenant-a"}
+	fs.option.Collection = "tenant-b"
+	resp, err := fs.CreateEntry(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, filer_pb.FilerError_PRECONDITION_FAILED, resp.ErrorCode)
+	fs.option.Collection = "tenant-a"
+	fs.filer.MaxFilenameLength = 3
+	resp, err = fs.CreateEntry(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, filer_pb.FilerError_ENTRY_NAME_TOO_LONG, resp.ErrorCode)
+	require.Zero(t, vol.uploadCount())
+	fs.filer.MaxFilenameLength = 255
+	resp, err = fs.CreateEntry(ctx, req)
+	require.NoError(t, err)
+	require.Empty(t, resp.Error)
+	require.Equal(t, 1, vol.uploadCount())
+
+	// A rule change between admission and cleanup must stop a second fold.
+	require.NoError(t, fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/test/", ReadOnly: true}))
+	_, _, err = fs.cleanupChunks(ctx, "/test/another", nil, nil, walEntry(filer.SmallChunkManifestBatch+10), "tenant-a")
+	require.ErrorIs(t, err, ErrReadOnly)
+	require.Equal(t, 1, vol.uploadCount())
+}

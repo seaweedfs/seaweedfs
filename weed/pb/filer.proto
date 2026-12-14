@@ -296,6 +296,8 @@ message CreateEntryRequest {
     // inside that lock's critical section; LOCK_NOT_HELD otherwise.
     string lock_name = 12;
     string lock_token = 13;
+    // When set, reject a different storage rule before folding chunks into manifests.
+    string expected_collection = 14;
 }
 
 // WriteCondition is the precondition the filer evaluates against the existing

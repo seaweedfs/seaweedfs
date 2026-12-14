@@ -379,10 +379,21 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 			replaced = current
 		}
 	}
+	// Reject before uploading any manifest. Its file ID is never returned to
+	// the caller, which can only reclaim its own data chunks on refusal.
+	if fullpath.IsLongerFileName(so.MaxFileNameLength) {
+		return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrEntryNameTooLong.Error(), ErrorCode: filer_pb.FilerError_ENTRY_NAME_TOO_LONG}, nil
+	}
 	if req.Fsync {
 		ctx = filer.WithSyncWrite(ctx)
 	}
-	chunks, garbage, err2 := fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry)
+	chunks, garbage, err2 := fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry, req.ExpectedCollection)
+	if errors.Is(err2, ErrReadOnly) {
+		return &filer_pb.CreateEntryResponse{Error: err2.Error(), ErrorCode: filer_pb.FilerError_READ_ONLY}, nil
+	}
+	if errors.Is(err2, filer_pb.ErrPreconditionFailed) {
+		return &filer_pb.CreateEntryResponse{Error: err2.Error(), ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	}
 	if err2 != nil {
 		return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry cleanupChunks %s %s: %v", req.Directory, req.Entry.Name, err2)
 	}
@@ -1177,7 +1188,7 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 	}
 
 	resp, err := fs.updateEntry(ctx, req, fullpath, func(ctx context.Context, fullpath string, existing *filer.Entry, entry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
-		return fs.cleanupChunks(ctx, fullpath, existing, existing, entry)
+		return fs.cleanupChunks(ctx, fullpath, existing, existing, entry, "")
 	})
 	return resp, lockRefusalStatus(err)
 }
@@ -1428,7 +1439,7 @@ func validateUpdateEntryPreconditions(entry *filer.Entry, expectedExtended map[s
 // since filer.CreateEntry deletes the replaced entry's chunks itself. For a
 // keep-only scope it runs after the retained-data check, so the manifests a
 // scoped commit stores are ones the filer wrote.
-func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, existingEntry, replaced *filer.Entry, newEntry *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error) {
+func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, existingEntry, replaced *filer.Entry, newEntry *filer_pb.Entry, expectedCollection string) (chunks, garbage []*filer_pb.FileChunk, err error) {
 
 	// files with manifest chunks are usually large and append only, skip calculating covered chunks
 	manifestChunks, nonManifestChunks := filer.SeparateManifestChunks(newEntry.GetChunks())
@@ -1454,7 +1465,7 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 	garbage = append(garbage, coveredChunks...)
 
 	if newEntry.Attributes != nil {
-		so, _ := fs.detectStorageOption(ctx, fullpath,
+		so, detectErr := fs.detectStorageOption(ctx, fullpath,
 			"",
 			"",
 			newEntry.Attributes.TtlSec,
@@ -1462,8 +1473,15 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 			"",
 			"",
 			"",
-		) // ignore readonly error for capacity needed to manifestize
-		if so != nil && filer.SyncWrite(ctx) {
+		)
+		if detectErr != nil {
+			return nil, nil, detectErr
+		}
+		// The rule can change after data assignment or while waiting on the path lock.
+		if expectedCollection != "" && so.Collection != expectedCollection {
+			return nil, nil, fmt.Errorf("%w: storage collection changed", filer_pb.ErrPreconditionFailed)
+		}
+		if filer.SyncWrite(ctx) {
 			so.Fsync = true
 		}
 		// A failed fold leaves a flat list, which is still a correct entry --
