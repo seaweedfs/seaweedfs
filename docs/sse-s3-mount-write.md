@@ -13,6 +13,8 @@ credentials scoped to the mounted S3 prefix, and only share the mount with
 clients entitled to use that scoped identity under the filesystem's Unix
 permission rules.
 
+Upgrade the Filer and gateway together. The Filer must support the collection
+assertion on CreateEntry to check placement when it folds chunks into manifests.
 Use an HTTPS gateway with IAM enabled that supports the mount-write operation
 and a mount path below the root of a bucket that has never had versioning
 enabled (the gateway refuses mount writes to an Enabled or Suspended bucket
@@ -24,8 +26,10 @@ uploading data (including for 0-byte creates/truncates) rather than honoring a
 client-supplied placement override, and rejects the bucket's default
 collection. If configured, the mount's existing `-collectionQuotaMB` is checked
 before file growth. Concurrent dirty handles share this mount-local reservation
-until publication. A delayed statistics reply retains the charge for writes
-published while the request was in flight. Direct S3 writes and other mounts have independent accounting.
+until publication. Collection statistics cannot identify which writer caused
+an increase. Recent uploads remain charged until the statistics lag window
+passes. This can temporarily count the same bytes twice and return ENOSPC
+early. Direct S3 writes and other mounts have independent accounting.
 
 Security boundary: encrypted reads and regular-file content writes go through
 the S3 gateway under the mount's AWS credentials, whereas metadata-only
@@ -43,15 +47,15 @@ whole file on flush, fsync or close. A flush that fails with a 5xx, a transport
 error, 408, 409 or 429 keeps the staged bytes for the next flush. The exception
 is a 5xx or transport error after which the Filer shows that another writer
 replaced the file: the staged bytes are discarded and the handle reports
-ESTALE. Truncation
-publishes a resized view synchronously. If the gateway rejects it, the original
-staged bytes stay for the next flush, which cannot replay the failed resize. If
-the gateway also rejects that flush with another 4xx (for example
-AccessDenied), the staged bytes are discarded and the handle reports the error.
-If a resize fails without a rejection and the Filer cannot show that it did not
-commit, the handle reports that error on every later write and flush and never
-publishes the staged bytes; close it and check the file. The single upload
-limit is 5 GiB. Partial edits to a published file can
+ESTALE. A definitive rejection such as AccessDenied also aborts the flush.
+
+Truncation publishes a resized view synchronously. A rejection leaves any
+earlier writes available to flush at their original length. If the reply is
+lost, the mount retains the upload ID and reserved growth. A later fsync
+checks the owner without resending the resize. While the old revision is
+still visible, fsync reports EIO and further writes are blocked. If the
+outcome remains unknown, close the handle and check the file before retrying.
+The single upload limit is 5 GiB. Partial edits to a published file can
 require reading and uploading the entire object. A full local staging disk or the mount's
 `-collectionQuotaMB` reports ENOSPC; a gateway that cannot store the upload
 reports EIO.
