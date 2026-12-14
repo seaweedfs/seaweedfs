@@ -435,6 +435,12 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 		wfs.abortCSIStageLocked(ctx, fh, csiEncryptedWriteError(err))
 		return fh.sseWriteErr
 	}
+	var respErr *smithyhttp.ResponseError
+	if errors.As(err, &respErr) && respErr.HTTPStatusCode() < 500 {
+		// Refused before any commit, so the next flush sends it again.
+		stage.uploadID = ""
+		return csiEncryptedWriteError(err)
+	}
 	// A transport error or 5xx can arrive after commit.
 	if st := wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, ""); st == fuse.OK {
 		return st
