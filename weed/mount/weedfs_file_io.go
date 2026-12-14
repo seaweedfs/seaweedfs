@@ -236,7 +236,11 @@ func (wfs *WFS) handleKernelAttr(fh *FileHandle) kernelAttr {
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	fh.entry.RLock()
 	defer fh.entry.RUnlock()
-	return kernelAttrOf(fh.entry.Entry)
+	attr := kernelAttrOf(fh.entry.Entry)
+	if size, staged := fh.stagedSizeLocked(); staged {
+		attr.size = size
+	}
+	return attr
 }
 
 // kernelAttrClock is the time the records are stamped and aged by.

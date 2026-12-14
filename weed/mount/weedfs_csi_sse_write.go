@@ -739,12 +739,18 @@ func csiEncryptedWriteError(err error) fuse.Status {
 	return fuse.EIO
 }
 
+// The staged size is set before setAttrByPbEntry records the reply.
 func (wfs *WFS) setCSIHandleAttrLocked(attr *fuse.Attr, inode uint64, fh *FileHandle) {
-	wfs.setAttrByPbEntry(attr, inode, fh.entry.Entry, true)
+	size, staged := fh.stagedSizeLocked()
+	attr.Size = size
+	wfs.setAttrByPbEntry(attr, inode, fh.entry.Entry, !staged)
+}
+
+func (fh *FileHandle) stagedSizeLocked() (uint64, bool) {
 	if stage := fh.sseStage; stage != nil && stage.dirty {
-		attr.Size = uint64(stage.data.size)
-		attr.Blocks = (attr.Size + blockSize - 1) / blockSize
+		return uint64(stage.data.size), true
 	}
+	return 0, false
 }
 
 func (wfs *WFS) setHandleAttr(attr *fuse.Attr, inode uint64, fh *FileHandle) {
