@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 
@@ -36,6 +37,7 @@ type sseCSIStage struct {
 	baseETag     string
 	uploadID     string
 	acceptedETag string
+	priorIDs     []string
 	baseInode    uint64
 	baseCrtime   int64
 	baseSize     uint64
@@ -369,7 +371,11 @@ func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path u
 		(newETag != "" && sseObjectETag(ack) != newETag) || filer.FileSize(ack) != uint64(stage.data.size) {
 		if newETag == "" && stage.base.CommitTsNs == ack.CommitTsNs && sameContentFile(ack, stage.base) && sameEntryContent(ack, stage.base) {
 			// No commit observed. A retry still has to match the original revision.
+			stage.priorIDs = append(stage.priorIDs, stage.uploadID)
 			stage.uploadID = ""
+			return fuse.EIO
+		}
+		if newETag == "" && rebaseOnPriorCSIPublication(stage, ack) {
 			return fuse.EIO
 		}
 		return fuse.Status(syscall.ESTALE)
@@ -429,6 +435,11 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 		st = wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, stage.acceptedETag)
 	} else {
 		etag, err := wfs.publishCSIStage(ctx, path, stage)
+		if len(stage.priorIDs) > 0 && csiEncryptedWriteError(err) == fuse.Status(syscall.ESTALE) {
+			if ack, _, lookupErr := wfs.lookupFilerEntry(ctx, path); lookupErr == nil && rebaseOnPriorCSIPublication(stage, ack) {
+				etag, err = wfs.publishCSIStage(ctx, path, stage)
+			}
+		}
 		var respErr *smithyhttp.ResponseError
 		switch {
 		case err == nil:
@@ -456,6 +467,17 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 		wfs.abortCSIStageLocked(ctx, fh, st)
 	}
 	return st
+}
+
+// A publication whose reply was lost can commit after the lookup that found
+// none. The stage holds its bytes and every later write, so continue from it.
+func rebaseOnPriorCSIPublication(stage *sseCSIStage, ack *filer_pb.Entry) bool {
+	if ack.GetAttributes().GetInode() != stage.baseInode || !slices.Contains(stage.priorIDs, string(ack.Extended[s3_constants.MountSSES3UploadKey])) {
+		return false
+	}
+	stage.base, stage.baseETag = ack, sseCSIBaseETag(ack, filer.FileSize(ack))
+	stage.priorIDs, stage.uploadID, stage.acceptedETag = nil, "", ""
+	return true
 }
 
 // flushOpenCSIHandle flushes any dirty staged SSE-S3 writes on inode before
