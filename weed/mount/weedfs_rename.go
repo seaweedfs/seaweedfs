@@ -904,15 +904,21 @@ func (wfs *WFS) lockDirRename(dir util.FullPath) func() {
 	return unlock
 }
 
-// A waiting writer may have moved to another directory. Recheck its
-// path before staging against the observed revision.
+// lockCSIWritePath takes the path and ancestor locks a rename takes, then the
+// handle lock. A writer waiting for either may have moved to another
+// directory, by a peer rename too, so its path is checked again under both.
 func (wfs *WFS) lockCSIWritePath(fh *FileHandle) (func(), fuse.Status) {
 	for attempt := 0; attempt < 4; attempt++ {
 		path := fh.FullPath()
 		unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "SSE write", "", path)
+		fhActiveLock := wfs.fhLockTable.AcquireLock("sseS3CSIWrite", fh.fh, util.ExclusiveLock)
 		if fh.FullPath() == path {
-			return unlock, fuse.OK
+			return func() {
+				wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+				unlock()
+			}, fuse.OK
 		}
+		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 		unlock()
 	}
 	return nil, fuse.Status(syscall.EAGAIN)
