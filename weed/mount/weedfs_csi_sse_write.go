@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/google/uuid"
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -33,6 +34,8 @@ const maxCSIEncryptedFileBytes = s3_constants.S3MaxPartSize
 type sseCSIStage struct {
 	base         *filer_pb.Entry
 	baseETag     string
+	uploadID     string
+	acceptedETag string
 	baseInode    uint64
 	baseCrtime   int64
 	baseSize     uint64
@@ -48,6 +51,23 @@ func (fh *FileHandle) hasDirtySSEStage() bool {
 	return dirty
 }
 
+// A new open can share this handle before the failed writer's Release.
+// Restore the last committed view while still holding the active lock.
+// Keep the failure visible to Flush, Fsync and subsequent writes.
+func (wfs *WFS) abortCSIStageLocked(fh *FileHandle, status fuse.Status) {
+	fh.sseWriteErr = status
+	stage := fh.sseStage
+	if stage == nil {
+		return
+	}
+	fh.entryLock.Lock()
+	fh.SetEntry(proto.Clone(stage.base).(*filer_pb.Entry))
+	fh.sseStage = nil
+	fh.entryLock.Unlock()
+	wfs.finishCSIStage(stage, false)
+	wfs.invalidateOpenMtimeCache(fh.inode)
+}
+
 // dropCSIStageLocked clears fh.sseStage and closes its staging file.
 // Refund reservations for an unlinked, rejected or abandoned write.
 // Caller must hold wfs.fhLockTable[fh.fh] ExclusiveLock.
@@ -59,7 +79,7 @@ func (wfs *WFS) dropCSIStageLocked(fh *FileHandle) {
 	if stage == nil {
 		return
 	}
-	wfs.finishCSIStage(stage, false)
+	wfs.finishCSIStage(stage, stage.acceptedETag != "")
 }
 
 func (wfs *WFS) finishCSIStage(stage *sseCSIStage, published bool) {
@@ -209,11 +229,14 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	if fh.sseWriteErr != fuse.OK {
 		return fh.sseWriteErr
 	}
+	if stage := fh.sseStage; stage != nil && stage.uploadID != "" {
+		return fuse.EIO
+	}
 	// Never allow a later offset to turn a failed middle write into a hole.
 	// An interrupted write changed nothing and is retried as is.
 	defer func() {
 		if result != fuse.OK && result != fuse.EINTR {
-			fh.sseWriteErr = result
+			wfs.abortCSIStageLocked(fh, result)
 		}
 	}()
 	if !appendWrite && (offset > maxCSIEncryptedFileBytes || uint64(len(data)) > maxCSIEncryptedFileBytes-offset) {
@@ -315,20 +338,29 @@ func (wfs *WFS) publishCSIStage(ctx context.Context, path util.FullPath, stage *
 	size := stage.data.size
 	ctx, cancel := sseTransferContext(ctx, uint64(size))
 	defer cancel()
-	return wfs.option.SSES3Reader.putFileWithPlacement(ctx, wfs.option.FilerMountRootPath, string(path),
-		stage.baseETag, wfs.option.Collection, stage.baseInode, io.NewSectionReader(&stage.data, 0, size), size)
+	if stage.uploadID == "" {
+		stage.uploadID = uuid.NewString()
+	}
+	return wfs.option.SSES3Reader.putMountFile(ctx, wfs.option.FilerMountRootPath, string(path),
+		stage.baseETag, wfs.option.Collection, stage.baseInode, io.NewSectionReader(&stage.data, 0, size), size, &mountPublication{revision: stage.base.CommitTsNs, id: stage.uploadID})
 }
 
-// Once publication succeeds, retire the previous stage even if refreshing
-// the entry fails. A later flush must not replay the previous version.
+// An accepted POST is never replayed. Keep the stage until the owner
+// confirms this publication, including when the HTTP response was lost.
 func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path util.FullPath, dirPath string, stage *sseCSIStage, newETag string) fuse.Status {
+	stage.acceptedETag = newETag
 	ack, version, err := wfs.lookupFilerEntry(ctx, path)
-	if err != nil || ack.GetAttributes().GetInode() != stage.baseInode || sseObjectETag(ack) != newETag {
-		fh.entryLock.Lock()
-		fh.sseStage = nil
-		fh.entryLock.Unlock()
-		wfs.finishCSIStage(stage, true)
+	if err != nil {
 		return fuse.EIO
+	}
+	if ack.GetAttributes().GetInode() != stage.baseInode || string(ack.Extended[s3_constants.MountSSES3UploadKey]) != stage.uploadID ||
+		(newETag != "" && sseObjectETag(ack) != newETag) || filer.FileSize(ack) != uint64(stage.data.size) {
+		if newETag == "" && stage.base.CommitTsNs == ack.CommitTsNs && sameContentFile(ack, stage.base) && sameEntryContent(ack, stage.base) {
+			// No commit observed. A retry still has to match the original revision.
+			stage.uploadID = ""
+			return fuse.EIO
+		}
+		return fuse.Status(syscall.ESTALE)
 	}
 	fh.entryLock.Lock()
 	fh.SetEntry(ack)
@@ -354,10 +386,9 @@ func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path u
 }
 
 // flushCSIEncryptedFile commits any buffered SSE-S3 writes on fh in one S3
-// gateway request. Clean handles return immediately without taking any locks
-// beyond a quick RLock check.
+// gateway request. An error survives repeated Flush and Fsync calls.
 func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.Status {
-	if fh == nil || !fh.hasDirtySSEStage() {
+	if fh == nil {
 		return fuse.OK
 	}
 	dir, name := fh.FullPath().DirAndName()
@@ -367,25 +398,36 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 	}
 	defer unlock()
 
+	if fh.sseWriteErr != fuse.OK {
+		return fh.sseWriteErr
+	}
 	stage := fh.sseStage
 	if stage == nil || !stage.dirty {
 		return fuse.OK
 	}
 	if fh.isDeleted {
-		wfs.dropCSIStageLocked(fh)
+		// Unlinked bytes still belong to open descriptors.
 		return fuse.OK
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	etag, err := wfs.publishCSIStage(ctx, path, stage)
-	if err != nil {
-		if isClientRejectedS3Error(err) {
-			wfs.dropCSIStageLocked(fh)
-		}
-		return csiEncryptedWriteError(err)
+	if stage.uploadID != "" {
+		return wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, stage.acceptedETag)
 	}
-	return wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, etag)
+	etag, err := wfs.publishCSIStage(ctx, path, stage)
+	if err == nil {
+		return wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, etag)
+	}
+	if isClientRejectedS3Error(err) {
+		wfs.abortCSIStageLocked(fh, csiEncryptedWriteError(err))
+		return fh.sseWriteErr
+	}
+	// A transport error or 5xx can arrive after commit.
+	if st := wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, ""); st == fuse.OK {
+		return st
+	}
+	return csiEncryptedWriteError(err)
 }
 
 // flushOpenCSIHandle flushes any dirty staged SSE-S3 writes on inode before

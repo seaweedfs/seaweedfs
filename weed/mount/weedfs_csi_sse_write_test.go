@@ -33,6 +33,7 @@ type csiSSETestFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	mu             sync.Mutex
 	entries        map[util.FullPath]*filer_pb.Entry
+	failLookup     atomic.Bool
 	beforeRollback func(*filer_pb.Entry)
 	afterUpdate    func()
 	deletes        int
@@ -116,6 +117,9 @@ func (f *csiSSETestFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntry
 func (f *csiSSETestFiler) LookupDirectoryEntry(_ context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failLookup.Load() {
+		return nil, status.Error(codes.Internal, "injected refresh failure")
+	}
 	stored := f.entries[util.NewFullPath(r.Directory, r.Name)]
 	if stored == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
@@ -195,6 +199,7 @@ type fakeSSES3Gateway struct {
 	mu        sync.Mutex
 	objects   map[string]encryptedFakeObject
 	failPUT   int
+	loseReply atomic.Bool
 	block     chan struct{}
 	blockKey  string
 	blockHit  chan struct{}
@@ -322,7 +327,17 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 				w.WriteHeader(http.StatusPreconditionFailed)
 				return
 			}
+			q := r.URL.Query()
+			if r.Header.Get("If-Match") != sseCSIBaseETag(base, base.Attributes.FileSize) ||
+				q.Get(s3_constants.MountSSES3InodeQuery) != strconv.FormatUint(base.Attributes.Inode, 10) ||
+				q.Get(s3_constants.MountSSES3RevisionQuery) != strconv.FormatInt(base.CommitTsNs, 10) {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = w.Write([]byte(`<Error><Code>PreconditionFailed</Code></Error>`))
+				return
+			}
 			next := proto.Clone(base).(*filer_pb.Entry)
+			next.CommitTsNs++
 			if next.Attributes == nil {
 				next.Attributes = &filer_pb.FuseAttributes{}
 			}
@@ -346,6 +361,7 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			}
 			next.Extended[s3_constants.ExtETagKey] = []byte(hexMD5)
 			next.Extended[s3_constants.AmzServerSideEncryption] = []byte(s3_constants.SSEAlgorithmAES256)
+			next.Extended[s3_constants.MountSSES3UploadKey] = []byte(q.Get(s3_constants.MountSSES3UploadQuery))
 			fakeFiler.put(filerPath, next)
 
 			iv := make([]byte, aes.BlockSize)
@@ -359,6 +375,10 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			g.objects[key] = encryptedFakeObject{ciphertext: encrypted, iv: iv, etag: quotedETag}
 			g.mu.Unlock()
 
+			if g.loseReply.Swap(false) {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			w.Header().Set("ETag", quotedETag)
 			w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
 			w.WriteHeader(http.StatusOK)
