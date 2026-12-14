@@ -263,6 +263,7 @@ core/ops/live_sources.go	NewLiveVolumeStatusReportCollector	http.Client.Timeout	
 core/ops/server.go	NewServer	http.Server.ReadHeaderTimeout	1	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/replication/component/cluster.go	Cluster.CatchUpReplica	time.After	1	per-call	NONE: no model row maps this file yet	component test cluster: one catch-up wait
 core/replication/component/cluster.go	Cluster.WaitForConverge	time.Now().Add	1	per-call	NONE: no model row maps this file yet	component test cluster: one convergence wait
+core/replication/peer_work_queue.go	peerWorkQueue.waitForSlot	time.NewTimer	1	no-progress-window	NONE: the peer-queue model is not in this repository	peerQueueNoProgress (10 s): an enqueue to a full peer queue waits for a slot; renewed by each job taken and each frame written on the wire, the peer is invalidated only after no progress for the whole window
 core/replication/volume.go	ReplicationVolume.seedNewPeerLiveCursorsLocked	context.WithTimeout	1	per-call	FencingRound.Ack; Promotion.Ack1; Promotion.Rejoin; Promotion.Write1; Promotion.Write2; ReplicationPeer.Ack; ReplicationPeer.Write	one RPC or request
 core/replication/volume.go	ReplicationVolume.confirmEpochStart	context.WithTimeout	1	per-call	PromoSelect.Ack; PromoSelect.Write	one confirmation barrier
 core/storage/chunk_cut_cow.go	cutCOWWindow.acquireSaver	time.NewTimer	1	per-call	NONE: no model row maps this file yet	one protected chunk's saver wait

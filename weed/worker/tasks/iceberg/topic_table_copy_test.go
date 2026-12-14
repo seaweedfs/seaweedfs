@@ -100,6 +100,8 @@ func partitionOf(generation int64, start, stop int32) topic.Partition {
 
 func newTopicTableFixture(t *testing.T, recordType *schema_pb.RecordType) *topicTableFixture {
 	t.Helper()
+	// decoded log chunks are cached by file id, which each fixture numbers from 1
+	filer.ResetLogCacheForTesting()
 	volume := startFakeVolumeServer(t)
 	srv := &topicTableFiler{fakeFilerServer: newFakeFilerServer(), volumeHost: volume.hostPort(t), locks: lock_manager.NewLockManager()}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

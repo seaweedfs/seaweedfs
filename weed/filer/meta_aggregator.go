@@ -66,17 +66,17 @@ type MetaAggregator struct {
 	// storeShared stays set once any followed peer has shared this store.
 	storeShared atomic.Bool
 	// lowWatermarkTsNs and lowFlushWatermarkTsNs are the last minima signalled
-	// on deliveryAdvanced and flushAdvanced, each closed and replaced when its
-	// own minimum rises. Held readers park on the one that bounds them:
+	// on deliveryAdvanced and flushAdvanced, each broadcast when its own
+	// minimum rises. Held readers park on the one that bounds them:
 	// arriving data cannot release a watermark hold, only a peer reporting
 	// the progress that hold waits on. The two are kept apart because a
 	// delivery advance - one per event a peer streams - cannot release a read
 	// held at the flush watermark, and waking it costs a whole pass.
 	lowWatermarkTsNs      int64
 	lowFlushWatermarkTsNs int64
-	deliveryAdvanced      chan struct{}
-	flushAdvanced         chan struct{}
-	remotePeerArrived     chan struct{}
+	deliveryAdvanced      util.Signal
+	flushAdvanced         util.Signal
+	remotePeerArrived     util.Signal
 	// peerResumeTsNs keeps each peer's delivered-through position across
 	// subscription restarts; the watermark maps forget a removed peer past
 	// the grace, but a rejoining peer still needs it to resume. Forgotten
@@ -543,10 +543,7 @@ func observeLowWatermark(kind string, lowTsNs int64) int64 {
 func (ma *MetaAggregator) DeliveryWatermarkAdvancedChan() <-chan struct{} {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
-	if ma.deliveryAdvanced == nil {
-		ma.deliveryAdvanced = make(chan struct{})
-	}
-	return ma.deliveryAdvanced
+	return ma.deliveryAdvanced.Wait()
 }
 
 // FlushWatermarkAdvancedChan returns a channel closed the next time the flush
@@ -554,10 +551,7 @@ func (ma *MetaAggregator) DeliveryWatermarkAdvancedChan() <-chan struct{} {
 func (ma *MetaAggregator) FlushWatermarkAdvancedChan() <-chan struct{} {
 	ma.peerWatermarksLock.Lock()
 	defer ma.peerWatermarksLock.Unlock()
-	if ma.flushAdvanced == nil {
-		ma.flushAdvanced = make(chan struct{})
-	}
-	return ma.flushAdvanced
+	return ma.flushAdvanced.Wait()
 }
 
 // noteLowWatermarksLocked recomputes both minima and wakes the readers parked
@@ -567,21 +561,12 @@ func (ma *MetaAggregator) noteLowWatermarksLocked() {
 	// Falls are recorded too (a joining peer sits at 0 until it signals), so
 	// the climb back out of one is seen as a rise.
 	if low > ma.lowWatermarkTsNs {
-		ma.deliveryAdvanced = closeWatermarkChan(ma.deliveryAdvanced)
+		ma.deliveryAdvanced.Broadcast()
 	}
 	if flushLow > ma.lowFlushWatermarkTsNs {
-		ma.flushAdvanced = closeWatermarkChan(ma.flushAdvanced)
+		ma.flushAdvanced.Broadcast()
 	}
 	ma.lowWatermarkTsNs, ma.lowFlushWatermarkTsNs = low, flushLow
-}
-
-// closeWatermarkChan wakes everyone parked on ch and clears it, so the next
-// caller parks on a fresh one.
-func closeWatermarkChan(ch chan struct{}) chan struct{} {
-	if ch != nil {
-		close(ch)
-	}
-	return nil
 }
 
 // lowWatermarkOf returns the minimum across the tracked peers, or 0 when none
@@ -647,20 +632,12 @@ func (ma *MetaAggregator) RemotePeerArrivedChan() <-chan struct{} {
 	if ma.hasRemotePeersLocked() {
 		return nil
 	}
-	return ma.remotePeerArrivedChanLocked()
-}
-
-// remotePeerArrivedChanLocked arms and returns the arrival channel. Caller must hold peerChansLock.
-func (ma *MetaAggregator) remotePeerArrivedChanLocked() <-chan struct{} {
-	if ma.remotePeerArrived == nil {
-		ma.remotePeerArrived = make(chan struct{})
-	}
-	return ma.remotePeerArrived
+	return ma.remotePeerArrived.Wait()
 }
 
 // noteRemotePeerArrivalLocked closes the arrival channel when a remote peer is added. Caller must hold peerChansLock.
 func (ma *MetaAggregator) noteRemotePeerArrivalLocked() {
-	ma.remotePeerArrived = closeWatermarkChan(ma.remotePeerArrived)
+	ma.remotePeerArrived.Broadcast()
 }
 
 // HasPeer reports whether address is currently a tracked filer peer (or this
