@@ -739,11 +739,13 @@ func (wfs *WFS) markHandleReplaced(inode uint64) {
 // dropNameLease gives up the distributed lock of a handle whose name is gone,
 // as a rename over it does: the handle never publishes there again. An SSE-S3
 // create of a new file at the name waits for that lock while it holds the path
-// lock the old handle's write takes. Caller holds fh's lock.
+// lock the old handle's write takes. Caller holds fh's lock, so the release
+// RPC runs on its own: the metadata invalidation worker calls this too.
 func (wfs *WFS) dropNameLease(fh *FileHandle) {
 	if wfs.option.SSES3CSIWrite && fh.dlmLock != nil {
-		fh.dlmLock.Stop()
+		lease := fh.dlmLock
 		fh.dlmLock = nil
+		go lease.Stop()
 	}
 }
 
