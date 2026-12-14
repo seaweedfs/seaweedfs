@@ -46,10 +46,10 @@ cache space accordingly. A single conditional gateway upload publishes the
 whole file on flush, fsync or close. A flush that fails with a 5xx, a transport
 error, 408, 409 or 429 keeps the staged bytes for the next flush while the file
 stays open. The last close of the file drops them even if its flush fails, so
-keep a descriptor open while retrying. The exception
-is a 5xx or transport error after which the Filer shows that another writer
-replaced the file: the staged bytes are discarded and the handle reports
-ESTALE. A definitive rejection such as AccessDenied also aborts the flush.
+keep a descriptor open while retrying. The exception is a 5xx or transport
+error after which the Filer shows that another writer replaced or deleted the
+file: the staged bytes are discarded and the handle reports ESTALE. A
+definitive rejection such as AccessDenied also aborts the flush.
 
 Truncation publishes a resized view synchronously. A rejection leaves any
 earlier writes available to flush at their original length. If the reply is
