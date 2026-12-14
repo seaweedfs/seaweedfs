@@ -336,3 +336,61 @@ func TestISCSISessionPortalsParsesTheSessionList(t *testing.T) {
 		t.Fatalf("portals=%v want %v", got, want)
 	}
 }
+
+// A mounted replicated volume whose target marker is missing (its write is
+// not fatal) is checked against the retained staged target, or refused when
+// the target cannot be proven; its paths are never changed in place.
+func TestMountedNodeStageOfAReplicatedVolumeWithoutATargetMarker(t *testing.T) {
+	iqn := "iqn.2026-05.example.v3:v1"
+	nqn := "nqn.2026-05.io.seaweedfs:v1"
+	for _, tc := range []struct {
+		name      string
+		transport string
+		staged    *stagedVolumeInfo
+		publish   map[string]string
+	}{
+		{"iscsi-no-staged-state", transportISCSI, nil,
+			map[string]string{"protocol": "iscsi", "iscsiAddr": "127.0.0.1:3261", "iqn": iqn}},
+		{"iscsi-staged-target", transportISCSI, &stagedVolumeInfo{iqn: iqn, iscsiAddr: "127.0.0.1:3260", transport: transportISCSI, replicationFactor: "3"},
+			map[string]string{"protocol": "iscsi", "iscsiAddr": "127.0.0.1:3261", "iqn": iqn}},
+		{"nvme-no-staged-state", transportNVMe, nil,
+			map[string]string{"protocol": "nvme", "nvmeAddr": "127.0.0.1:4421", "nqn": nqn}},
+		{"nvme-staged-target", transportNVMe, &stagedVolumeInfo{nqn: nqn, nvmeAddr: "127.0.0.1:4420", transport: transportNVMe, replicationFactor: "3"},
+			map[string]string{"protocol": "nvme", "nvmeAddr": "127.0.0.1:4421", "nqn": nqn}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			mi.loggedIn[iqn+"@127.0.0.1:3260"] = true
+			mi.loggedIn[iqn+"@127.0.0.1:3261"] = true
+			mn.connected[nqn] = true
+			mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4420")] = true
+			mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4421")] = true
+			ns := newTestNodeWithNVMe(mi, mn, mm)
+			staging := t.TempDir()
+			mm.mounted[staging] = true
+			if err := writeTransportFile(staging, tc.transport); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeVolumeFile(staging, "v1"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.staged != nil {
+				tc.staged.stagingPath = staging
+				ns.staged["v1"] = tc.staged
+			}
+			_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+				VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
+				PublishContext: tc.publish, VolumeContext: map[string]string{"replicationFactor": "3"},
+			})
+			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "restage") {
+				t.Fatalf("err=%v, want FailedPrecondition with a stop/restage instruction", err)
+			}
+			for _, call := range append(append([]string(nil), mi.calls...), mn.calls...) {
+				if strings.HasPrefix(call, "logout:") || strings.HasPrefix(call, "login:") ||
+					strings.HasPrefix(call, "disconnectpath:") || strings.HasPrefix(call, "connect:") {
+					t.Fatalf("mounted paths changed in place: iscsi=%v nvme=%v", mi.calls, mn.calls)
+				}
+			}
+		})
+	}
+}
