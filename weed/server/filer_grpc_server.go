@@ -1631,23 +1631,28 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 			"",
 			"",
 		)
-		if detectErr != nil {
-			return nil, nil, detectErr
-		}
 		// The rule can change after data assignment or while waiting on the path lock.
-		if expectedCollection != "" && so.Collection != expectedCollection {
-			return nil, nil, fmt.Errorf("%w: storage collection changed", filer_pb.ErrPreconditionFailed)
+		if expectedCollection != "" {
+			if detectErr != nil {
+				return nil, nil, detectErr
+			}
+			if so.Collection != expectedCollection {
+				return nil, nil, fmt.Errorf("%w: storage collection changed", filer_pb.ErrPreconditionFailed)
+			}
 		}
-		if filer.SyncWrite(ctx) {
-			so.Fsync = true
+		// A read-only path has no storage option to fold into. A flat list,
+		// like a failed fold, is still a correct entry, and the store rejects
+		// it by name if it cannot hold one this size.
+		if detectErr == nil {
+			if filer.SyncWrite(ctx) {
+				so.Fsync = true
+			}
+			folded, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, chunks)
+			if manifestErr != nil {
+				glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", fullpath, manifestErr)
+			}
+			chunks = folded
 		}
-		// A failed fold leaves a flat list, which is still a correct entry --
-		// and the store rejects it by name if it cannot hold one this size.
-		folded, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, chunks)
-		if manifestErr != nil {
-			glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", fullpath, manifestErr)
-		}
-		chunks = folded
 	}
 
 	chunks = append(manifestChunks, chunks...)
