@@ -1,13 +1,389 @@
 package mount
 
 import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/md5"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/server/constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
+
+type csiSSETestFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu             sync.Mutex
+	entries        map[util.FullPath]*filer_pb.Entry
+	beforeRollback func(*filer_pb.Entry)
+	deletes        int
+	logTs          int64
+}
+
+func newCSISSETestFiler() *csiSSETestFiler {
+	return &csiSSETestFiler{
+		entries: map[util.FullPath]*filer_pb.Entry{},
+		logTs:   100,
+	}
+}
+
+func (f *csiSSETestFiler) nextTsLocked() int64 {
+	f.logTs++
+	return f.logTs
+}
+
+func (f *csiSSETestFiler) CreateEntry(_ context.Context, r *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := util.NewFullPath(r.Directory, r.Entry.Name)
+	stored := f.entries[p]
+	if stored != nil && r.OExcl {
+		return &filer_pb.CreateEntryResponse{Error: "entry already exists", ErrorCode: filer_pb.FilerError_ENTRY_ALREADY_EXISTS}, nil
+	}
+	for _, c := range r.GetCondition().GetClauses() {
+		if c.Kind == filer_pb.WriteCondition_IF_NOT_EXISTS && stored != nil ||
+			c.Kind == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !proto.Equal(c.ExpectedEntry, stored) {
+			return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+		}
+	}
+	ts := f.nextTsLocked()
+	r.Entry.CommitTsNs = ts
+	f.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
+	return &filer_pb.CreateEntryResponse{
+		LogTsNs: ts,
+		MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+			Directory: r.Directory,
+			TsNs:      ts,
+			EventNotification: &filer_pb.EventNotification{
+				NewEntry:      proto.Clone(r.Entry).(*filer_pb.Entry),
+				NewParentPath: r.Directory,
+			},
+		},
+	}, nil
+}
+
+func (f *csiSSETestFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p := util.NewFullPath(r.Directory, r.Entry.Name)
+	ts := f.nextTsLocked()
+	f.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
+	return &filer_pb.UpdateEntryResponse{
+		LogTsNs: ts,
+		MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+			Directory: r.Directory,
+			TsNs:      ts,
+			EventNotification: &filer_pb.EventNotification{
+				OldEntry:      &filer_pb.Entry{Name: r.Entry.Name},
+				NewEntry:      proto.Clone(r.Entry).(*filer_pb.Entry),
+				NewParentPath: r.Directory,
+			},
+		},
+	}, nil
+}
+
+func (f *csiSSETestFiler) LookupDirectoryEntry(_ context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	stored := f.entries[util.NewFullPath(r.Directory, r.Name)]
+	if stored == nil {
+		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{
+		Entry:   proto.Clone(stored).(*filer_pb.Entry),
+		LogTsNs: f.logTs,
+	}, nil
+}
+
+func (f *csiSSETestFiler) DeleteEntry(_ context.Context, r *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deletes++
+	p := util.NewFullPath(r.Directory, r.Name)
+	delete(f.entries, p)
+	ts := f.nextTsLocked()
+	return &filer_pb.DeleteEntryResponse{
+		MetadataEvent: &filer_pb.SubscribeMetadataResponse{
+			Directory: r.Directory,
+			TsNs:      ts,
+			EventNotification: &filer_pb.EventNotification{
+				OldEntry: &filer_pb.Entry{Name: r.Name},
+			},
+		},
+	}, nil
+}
+
+func (f *csiSSETestFiler) ObjectTransaction(_ context.Context, r *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(r.Mutations) != 1 || len(r.GetCondition().GetClauses()) != 1 {
+		return nil, status.Error(codes.InvalidArgument, "expected a guarded delete")
+	}
+	m, c := r.Mutations[0], r.Condition.Clauses[0]
+	p := util.NewFullPath(m.Directory, m.Name)
+	if m.Type != filer_pb.ObjectMutation_DELETE || r.LockKey != string(p) ||
+		r.RouteKey != s3_constants.ObjectWriteRouteKeyPrefix+string(p) || c.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL {
+		return nil, status.Error(codes.InvalidArgument, "incorrect delete guard or lock")
+	}
+	if f.beforeRollback != nil {
+		f.beforeRollback(f.entries[p])
+	}
+	if !proto.Equal(f.entries[p], c.ExpectedEntry) {
+		return &filer_pb.ObjectTransactionResponse{ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	}
+	delete(f.entries, p)
+	f.deletes++
+	return &filer_pb.ObjectTransactionResponse{LogTsNs: f.nextTsLocked()}, nil
+}
+
+func (f *csiSSETestFiler) stored(p util.FullPath) *filer_pb.Entry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.entries[p]; e != nil {
+		return proto.Clone(e).(*filer_pb.Entry)
+	}
+	return nil
+}
+
+func (f *csiSSETestFiler) put(p util.FullPath, e *filer_pb.Entry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextTsLocked()
+	f.entries[p] = proto.Clone(e).(*filer_pb.Entry)
+}
+
+type encryptedFakeObject struct {
+	ciphertext []byte
+	iv         []byte
+	etag       string
+}
+
+type fakeSSES3Gateway struct {
+	server    *httptest.Server
+	key       []byte
+	mu        sync.Mutex
+	objects   map[string]encryptedFakeObject
+	failPUT   int
+	block     chan struct{}
+	blockKey  string
+	blockHit  chan struct{}
+	calls     atomic.Int32
+	getCalls  atomic.Int32
+	postCalls atomic.Int32
+}
+
+func (g *fakeSSES3Gateway) cryptCTR(iv, src []byte) []byte {
+	block, err := aes.NewCipher(g.key)
+	if err != nil {
+		panic(err)
+	}
+	dst := make([]byte, len(src))
+	cipher.NewCTR(block, iv).XORKeyStream(dst, src)
+	return dst
+}
+
+func (g *fakeSSES3Gateway) decrypted(key string) ([]byte, bool) {
+	g.mu.Lock()
+	obj, ok := g.objects[key]
+	g.mu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	return g.cryptCTR(obj.iv, obj.ciphertext), true
+}
+
+func (g *fakeSSES3Gateway) ciphertext(key string) []byte {
+	g.mu.Lock()
+	obj := g.objects[key]
+	g.mu.Unlock()
+	return bytes.Clone(obj.ciphertext)
+}
+
+func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath string) *fakeSSES3Gateway {
+	t.Helper()
+	aesKey := make([]byte, 32)
+	for i := range aesKey {
+		aesKey[i] = byte(i + 1)
+	}
+	g := &fakeSSES3Gateway{
+		key:     aesKey,
+		objects: map[string]encryptedFakeObject{},
+	}
+	g.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.calls.Add(1)
+		key := r.URL.Path // "/bucket/prefix/name"
+		if g.block != nil && (g.blockKey == "" || g.blockKey == key) {
+			if g.blockHit != nil {
+				select {
+				case g.blockHit <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-g.block:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		filerPath := util.FullPath(bucketsPath + key)
+		switch r.Method {
+		case http.MethodGet:
+			g.getCalls.Add(1)
+			g.mu.Lock()
+			obj, ok := g.objects[key]
+			g.mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if im := r.Header.Get("If-Match"); im != "" && im != obj.etag {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			plain := g.cryptCTR(obj.iv, obj.ciphertext)
+			w.Header().Set("ETag", obj.etag)
+			w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+			if rg := r.Header.Get("Range"); rg != "" {
+				var start, end int
+				if _, err := fmt.Sscanf(rg, "bytes=%d-%d", &start, &end); err == nil {
+					if start < 0 || start >= len(plain) {
+						w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+						return
+					}
+					if end >= len(plain) {
+						end = len(plain) - 1
+					}
+					slice := plain[start : end+1]
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(plain)))
+					w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(slice)
+					return
+				}
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(plain)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(plain)
+		case http.MethodPost:
+			g.postCalls.Add(1)
+			g.mu.Lock()
+			failStatus := g.failPUT
+			g.mu.Unlock()
+			if failStatus != 0 {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(failStatus)
+				if failStatus == http.StatusForbidden {
+					_, _ = w.Write([]byte(`<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`))
+				}
+				return
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			sum := md5.Sum(body)
+			hexMD5 := hex.EncodeToString(sum[:])
+			quotedETag := `"` + hexMD5 + `"`
+
+			base := fakeFiler.stored(filerPath)
+			if base == nil {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			next := proto.Clone(base).(*filer_pb.Entry)
+			if next.Attributes == nil {
+				next.Attributes = &filer_pb.FuseAttributes{}
+			}
+			next.Content = nil
+			next.Chunks = nil
+			if len(body) > 0 {
+				next.Chunks = []*filer_pb.FileChunk{{
+					FileId:  "1,01",
+					Offset:  0,
+					Size:    uint64(len(body)),
+					SseType: filer_pb.SSEType_SSE_S3,
+				}}
+			}
+			next.Attributes.FileSize = uint64(len(body))
+			next.Attributes.Md5 = sum[:]
+			next.Attributes.FileMode &^= 0o6000
+			next.Attributes.Mtime = time.Now().Unix()
+			next.Attributes.Ctime = next.Attributes.Mtime
+			if next.Extended == nil {
+				next.Extended = map[string][]byte{}
+			}
+			next.Extended[s3_constants.ExtETagKey] = []byte(hexMD5)
+			next.Extended[s3_constants.AmzServerSideEncryption] = []byte(s3_constants.SSEAlgorithmAES256)
+			fakeFiler.put(filerPath, next)
+
+			iv := make([]byte, aes.BlockSize)
+			if _, err := rand.Read(iv); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			encrypted := g.cryptCTR(iv, body)
+
+			g.mu.Lock()
+			g.objects[key] = encryptedFakeObject{ciphertext: encrypted, iv: iv, etag: quotedETag}
+			g.mu.Unlock()
+
+			w.Header().Set("ETag", quotedETag)
+			w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(g.server.Close)
+	return g
+}
+
+func newCSISSES3TestMount(t *testing.T) (*WFS, *csiSSETestFiler, *fakeSSES3Gateway) {
+	t.Helper()
+	t.Setenv("AWS_ACCESS_KEY_ID", "writer")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+	t.Setenv("AWS_REGION", "us-east-1")
+
+	wfs, _ := newCreateTestWFS(t)
+	const mountRoot = "/buckets/b/pvc1"
+	wfs.option.FilerMountRootPath = mountRoot
+	wfs.option.Collection = "tenant-pvc1"
+	wfs.option.SSES3CSIWrite = true
+	wfs.option.EagerFilerCreate = true
+	wfs.option.DefaultPermissions = true
+	wfs.inodeToPath = NewInodeToPath(util.FullPath(mountRoot), 0)
+	wfs.inodeToPath.MarkChildrenCached(util.FullPath(mountRoot))
+
+	fakeFiler := newCSISSETestFiler()
+	startFakeFiler(t, wfs, fakeFiler)
+
+	gw := newFakeSSES3Gateway(t, fakeFiler, "/buckets")
+	reader, err := NewSSES3ReaderForMount(context.Background(), "/buckets", mountRoot, gw.server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.cfg.HTTPClient = gw.server.Client()
+	wfs.option.SSES3Reader = reader
+
+	return wfs, fakeFiler, gw
+}
 
 func TestCSISSES3QuotaPublishedDuringRefresh(t *testing.T) {
 	f := &statsFiler{total: 1 << 30, release: make(chan struct{})}
@@ -285,4 +661,31 @@ func TestCSISSES3QuotaNewAccountingBasis(t *testing.T) {
 	if w.ssePublishedQuota != 1<<20 {
 		t.Fatal("logical baseline retired a physical charge")
 	}
+}
+func TestCSISSES3DirtyQuotaSurvivesRefresh(t *testing.T) {
+	wfs, _, _ := newCSISSES3TestMount(t)
+	wfs.option.Quota = 1024
+	wfs.ResetUncommittedBytes()
+	t.Cleanup(wfs.ResetUncommittedBytes)
+	start := make(chan struct{})
+	results := make(chan bool, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			results <- wfs.reserveSSEQuota(600)
+		}()
+	}
+	close(start)
+	if a, b := <-results, <-results; a == b {
+		t.Fatal("exactly one reservation should fit")
+	}
+	wfs.ResetUncommittedBytes()
+	if wfs.reserveSSEQuota(425) {
+		t.Fatal("Filer statistics refresh released dirty bytes")
+	}
+	wfs.settleSSEQuota(600, 100)
+	if !wfs.reserveSSEQuota(924) || wfs.reserveSSEQuota(1) {
+		t.Fatal("published and still-dirty growth must both count")
+	}
+	wfs.settleSSEQuota(924, 0)
 }
