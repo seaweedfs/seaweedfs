@@ -192,7 +192,7 @@ func TestMountedAtReadsMountinfo(t *testing.T) {
 func TestDeviceMountPointsReadsSysfsAndMountinfo(t *testing.T) {
 	sys := t.TempDir()
 	mk := func(dir, dev string) {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(dir, "holders"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(dir, "dev"), []byte(dev+"\n"), 0o644); err != nil {
@@ -223,7 +223,7 @@ func TestDeviceMountPointsReadsSysfsAndMountinfo(t *testing.T) {
 func TestDeviceMountPointsReportsAPartitionLookupError(t *testing.T) {
 	sys := t.TempDir()
 	for dir, dev := range map[string]string{filepath.Join(sys, "sdb"): "8:16", filepath.Join(sys, "sdb", "sdb1"): "8:17"} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(dir, "holders"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(dir, "dev"), []byte(dev+"\n"), 0o644); err != nil {
@@ -236,5 +236,36 @@ func TestDeviceMountPointsReportsAPartitionLookupError(t *testing.T) {
 	mountinfo := "22 1 8:17 / /var/lib/kubelet/staging-a rw - ext4 /dev/sdb1 rw\n"
 	if got, err := deviceMountPoints(sys, "sdb", mountinfo); err == nil {
 		t.Fatalf("partition lookup failed but deviceMountPoints returned %v, nil", got)
+	}
+}
+
+// A device (or partition) held by another block device, such as a device
+// mapper map that may itself be mounted, is not proven unmounted by its own
+// major:minor: deviceMountPoints reports it as an error.
+func TestDeviceMountPointsReportsAHeldDevice(t *testing.T) {
+	for _, held := range []string{"sdb", "sdb1"} {
+		sys := t.TempDir()
+		for dir, dev := range map[string]string{filepath.Join(sys, "sdb"): "8:16", filepath.Join(sys, "sdb", "sdb1"): "8:17"} {
+			if err := os.MkdirAll(filepath.Join(dir, "holders"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "dev"), []byte(dev+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(sys, "sdb", "sdb1", "partition"), []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(sys, "sdb")
+		if held == "sdb1" {
+			dir = filepath.Join(dir, "sdb1")
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "holders", "dm-0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mountinfo := "22 1 253:0 / /var/lib/kubelet/staging-a rw - ext4 /dev/mapper/x rw\n"
+		if got, err := deviceMountPoints(sys, "sdb", mountinfo); err == nil {
+			t.Errorf("%s held by dm-0: deviceMountPoints returned %v, nil", held, got)
+		}
 	}
 }
