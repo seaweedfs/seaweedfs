@@ -39,7 +39,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 
 	// An exclusive create goes to the filer at open, so a name another mount
 	// holds fails here rather than at close. Writeback assumes one writer.
-	deferCreate := !wfs.option.EagerFilerCreate && (in.Flags&syscall.O_EXCL == 0 || wfs.option.WritebackCache)
+	deferCreate := !wfs.option.SSES3CSIWrite && !wfs.option.EagerFilerCreate && (in.Flags&syscall.O_EXCL == 0 || wfs.option.WritebackCache)
 
 	var dirFullPath util.FullPath
 	if deferCreate {
@@ -169,7 +169,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	}
 
 	if wfs.option.SSES3CSIWrite {
-		if code := wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0); code != fuse.OK {
+		if code := wfs.resizeCSIAtRevision(ctx, fileHandle, 0, placeholder); code != fuse.OK {
 			wfs.rollbackFailedSSECreate(dirFullPath, entryFullPath, name, inode, openFh, placeholder)
 			return code
 		}
