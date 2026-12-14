@@ -148,6 +148,9 @@ func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb
 	if acked.GetAttributes().GetInode() != 0 && live.GetAttributes().GetInode() != acked.GetAttributes().GetInode() {
 		return
 	}
+	if stage := fh.sseStage; stage != nil && acked.CommitTsNs != 0 && stage.base.CommitTsNs > acked.CommitTsNs {
+		return // a newer peer entry is already installed
+	}
 	retain(live, acked)
 	if stage := fh.sseStage; stage != nil && sameEntryContent(acked, stage.base) && sameContentFile(acked, stage.base) && acked.CommitTsNs > stage.base.CommitTsNs {
 		stage.base = proto.Clone(acked).(*filer_pb.Entry)
