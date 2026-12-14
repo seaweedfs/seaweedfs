@@ -325,3 +325,29 @@ func TestPublishNeedsTheStagingPathMountedEvenWithARecord(t *testing.T) {
 		})
 	}
 }
+
+func TestUnstageAtAPathOtherThanTheRecordedOneTouchesNothing(t *testing.T) {
+	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+	ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+	recorded, requested := t.TempDir(), t.TempDir()
+	if err := ns.state.write(nodeRecord{VolumeID: "v1", Transport: transportNVMe, Target: stateV1NQN,
+		StagingPath: recorded, ReplicationFactor: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	mm.mounted[requested] = true
+	_, err := ns.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: "v1", StagingTargetPath: requested})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("unstage at a path other than the recorded one: %v, want FailedPrecondition", err)
+	}
+	for _, c := range mm.calls {
+		if strings.HasPrefix(c, "unmount:") {
+			t.Fatalf("unmounted: %v", mm.calls)
+		}
+	}
+	if len(mi.calls)+len(mn.calls) != 0 {
+		t.Fatalf("dropped a session or path: iscsi=%v nvme=%v", mi.calls, mn.calls)
+	}
+	if _, state, _ := ns.state.read("v1"); state != recordValid {
+		t.Fatalf("record state %v, want valid", state)
+	}
+}
