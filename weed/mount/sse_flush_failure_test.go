@@ -586,3 +586,27 @@ func TestCSISSEMetadataAfterStaging(t *testing.T) {
 		t.Fatalf("mtime=%d size=%d", a.Mtime, a.FileSize)
 	}
 }
+
+func TestCSISSESameSizeMetadataAfterStaging(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if _, st := w.Write(nil, &in, []byte("xyz")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	var req fuse.SetAttrIn
+	req.NodeId, req.Valid, req.Size, req.Mtime = in.NodeId, fuse.FATTR_SIZE|fuse.FATTR_MTIME, 3, 50
+	if st := w.SetAttr(nil, &req, &fuse.AttrOut{}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if a := f.stored(fh.FullPath()).Attributes; a.Mtime != 50 || a.FileSize != 3 {
+		t.Fatalf("mtime=%d size=%d", a.Mtime, a.FileSize)
+	}
+}
