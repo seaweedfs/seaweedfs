@@ -171,6 +171,9 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 // timeouts. ctx should carry no deadline of its own: it would run through the
 // uploads as well.
 func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, allowAsync bool, metadataTimeout time.Duration) fuse.Status {
+	if wfs.option.SSES3CSIWrite {
+		return wfs.flushCSIEncryptedFile(ctx, fh)
+	}
 
 	// flush works at fh level
 	fileFullPath := fh.FullPath()

@@ -400,6 +400,74 @@ func newCSISSES3TestMount(t *testing.T) (*WFS, *csiSSETestFiler, *fakeSSES3Gatew
 	return wfs, fakeFiler, gw
 }
 
+func TestCSISSES3WriteUpdatesMetaCache(t *testing.T) {
+	wfs, _, _ := newCSISSES3TestMount(t)
+
+	var createOut fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "hello.txt", &createOut); code != fuse.OK {
+		t.Fatalf("Create = %v, want OK", code)
+	}
+	payload := []byte("hello encrypted world")
+	n, code := wfs.Write(nil, &fuse.WriteIn{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+		Fh:       createOut.Fh,
+		Offset:   0,
+		Size:     uint32(len(payload)),
+	}, payload)
+	if code != fuse.OK || int(n) != len(payload) {
+		t.Fatalf("Write = (%d, %v), want (%d, OK)", n, code, len(payload))
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+
+	// Immediately after Release, metaCache must already hold the written size
+	// and SSE-S3 ETag without waiting for an async filer subscription event.
+	entry, _, err := wfs.metaCache.FindEntry(context.Background(), util.FullPath("/buckets/b/pvc1/hello.txt"))
+	if err != nil || entry == nil {
+		t.Fatalf("metaCache.FindEntry = (%v, %v)", entry, err)
+	}
+	if entry.FileSize != uint64(len(payload)) {
+		t.Fatalf("metaCache FileSize = %d, want %d", entry.FileSize, len(payload))
+	}
+	sum := md5.Sum(payload)
+	wantETag := hex.EncodeToString(sum[:])
+	if got := string(entry.Extended[s3_constants.ExtETagKey]); got != wantETag {
+		t.Fatalf("metaCache ETag = %q, want %q", got, wantETag)
+	}
+}
+
+func TestCSISSES3WriteHonorsOAppend(t *testing.T) {
+	wfs, _, gw := newCSISSES3TestMount(t)
+
+	var createOut fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_WRONLY|syscall.O_APPEND), "log.txt", &createOut); code != fuse.OK {
+		t.Fatalf("Create = %v", code)
+	}
+	if _, code := wfs.Write(nil, &fuse.WriteIn{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+		Fh:       createOut.Fh,
+		Offset:   0,
+		Flags:    syscall.O_APPEND,
+	}, []byte("first\n")); code != fuse.OK {
+		t.Fatalf("first Write = %v", code)
+	}
+	// Simulate a stale kernel offset (0) with O_APPEND set; it must append at
+	// the authoritative filer size rather than overwriting "first\n".
+	if _, code := wfs.Write(nil, &fuse.WriteIn{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+		Fh:       createOut.Fh,
+		Offset:   0,
+		Flags:    syscall.O_APPEND,
+	}, []byte("second\n")); code != fuse.OK {
+		t.Fatalf("second O_APPEND Write = %v", code)
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+
+	raw, ok := gw.decrypted("/b/pvc1/log.txt")
+	if !ok || string(raw) != "first\nsecond\n" {
+		t.Fatalf("appended content = %q (ok=%v), want %q", string(raw), ok, "first\nsecond\n")
+	}
+}
+
 func TestCSISSES3QuotaPublishedDuringRefresh(t *testing.T) {
 	f := &statsFiler{total: 1 << 30, release: make(chan struct{})}
 	wfs := newPagingWFS(t, util.FullPath("/"), nil, 0)
@@ -705,6 +773,41 @@ func TestCSISSES3DirtyQuotaSurvivesRefresh(t *testing.T) {
 	wfs.settleSSEQuota(924, 0)
 }
 
+func TestCSISSES3Write4xxDoesNotChargeQuota(t *testing.T) {
+	wfs, _, gw := newCSISSES3TestMount(t)
+	wfs.option.Quota = 1024
+	wfs.ResetUncommittedBytes()
+	t.Cleanup(wfs.ResetUncommittedBytes)
+
+	var createOut fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_WRONLY), "quota.txt", &createOut); code != fuse.OK {
+		t.Fatalf("Create = %v", code)
+	}
+	gw.mu.Lock()
+	gw.failPUT = http.StatusForbidden
+	gw.mu.Unlock()
+
+	if _, code := wfs.Write(nil, &fuse.WriteIn{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+		Fh:       createOut.Fh,
+	}, make([]byte, 256)); code != fuse.OK {
+		t.Fatalf("staged Write = %v, want OK", code)
+	}
+	if code := wfs.Flush(nil, &fuse.FlushIn{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+		Fh:       createOut.Fh,
+	}); code != fuse.EACCES {
+		t.Fatalf("denied Flush = %v, want EACCES", code)
+	}
+	if wfs.isOverQuotaAfter(1024) {
+		t.Fatal("403 flush left a quota charge")
+	}
+	if fh, ok := wfs.fhMap.FindFileHandle(createOut.NodeId); !ok || fh.sseStage != nil {
+		t.Fatal("rejected stage was retained")
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+}
+
 func TestCSISSES3MultiWriteIsLinearON(t *testing.T) {
 	wfs, _, gw := newCSISSES3TestMount(t)
 
@@ -712,7 +815,7 @@ func TestCSISSES3MultiWriteIsLinearON(t *testing.T) {
 	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "linear.bin", &createOut); code != fuse.OK {
 		t.Fatalf("Create = %v", code)
 	}
-	// Count only requests from buffered writes.
+	// Reset counters after Create's initial 0-byte encrypted POST.
 	gw.getCalls.Store(0)
 	gw.postCalls.Store(0)
 
@@ -765,5 +868,72 @@ func TestCSISSES3MultiWriteIsLinearON(t *testing.T) {
 	if !bytes.Equal(gotSample, payload[sampleOff:sampleOff+len(sample)]) {
 		t.Fatal("Read before Flush did not return staged bytes")
 	}
-	wfs.ReleaseHandle(FileHandleId(createOut.Fh))
+
+	// Flush must publish the full 2 MiB file in exactly ONE S3 POST and zero GETs.
+	if code := wfs.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh}); code != fuse.OK {
+		t.Fatalf("Flush = %v", code)
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+
+	if gets, posts := gw.getCalls.Load(), gw.postCalls.Load(); gets != 0 || posts != 1 {
+		t.Fatalf("after Flush of 512 writes: gets=%d posts=%d, want 0/1", gets, posts)
+	}
+
+	raw, ok := gw.decrypted("/b/pvc1/linear.bin")
+	if !ok || !bytes.Equal(raw, payload) {
+		t.Fatalf("decrypted gateway content mismatch: ok=%v len=%d want=%d", ok, len(raw), len(payload))
+	}
+}
+
+func TestCSISSES3ConcurrentWritesDoNotBlockOtherFiles(t *testing.T) {
+	wfs, _, gw := newCSISSES3TestMount(t)
+
+	var outA, outB fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_WRONLY), "fileA.bin", &outA); code != fuse.OK {
+		t.Fatalf("Create A = %v", code)
+	}
+	if _, code := wfs.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: outA.NodeId}, Fh: outA.Fh}, []byte("payload-A")); code != fuse.OK {
+		t.Fatalf("Write A = %v", code)
+	}
+
+	// Block fileA's Flush inside the gateway; fileB must still Create, Write, and
+	// Flush without waiting for fileA.
+	gw.blockKey = "/b/pvc1/fileA.bin"
+	gw.block = make(chan struct{})
+	gw.blockHit = make(chan struct{}, 1)
+
+	flushADone := make(chan fuse.Status, 1)
+	go func() {
+		flushADone <- wfs.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: outA.NodeId}, Fh: outA.Fh})
+	}()
+
+	select {
+	case <-gw.blockHit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fileA Flush did not reach gateway")
+	}
+
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_WRONLY), "fileB.bin", &outB); code != fuse.OK {
+		t.Fatalf("Create B while A flushing = %v", code)
+	}
+	if _, code := wfs.Write(nil, &fuse.WriteIn{InHeader: fuse.InHeader{NodeId: outB.NodeId}, Fh: outB.Fh}, []byte("payload-B")); code != fuse.OK {
+		t.Fatalf("Write B while A flushing = %v", code)
+	}
+	if code := wfs.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: outB.NodeId}, Fh: outB.Fh}); code != fuse.OK {
+		t.Fatalf("Flush B while A flushing = %v", code)
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: outB.NodeId}, Fh: outB.Fh})
+
+	close(gw.block)
+	if code := <-flushADone; code != fuse.OK {
+		t.Fatalf("Flush A = %v, want OK", code)
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: outA.NodeId}, Fh: outA.Fh})
+
+	if rawA, ok := gw.decrypted("/b/pvc1/fileA.bin"); !ok || string(rawA) != "payload-A" {
+		t.Fatalf("fileA = %q (ok=%v)", rawA, ok)
+	}
+	if rawB, ok := gw.decrypted("/b/pvc1/fileB.bin"); !ok || string(rawB) != "payload-B" {
+		t.Fatalf("fileB = %q (ok=%v)", rawB, ok)
+	}
 }

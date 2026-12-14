@@ -11,11 +11,14 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 // The gateway publishes one conditional, single-part object.
@@ -303,6 +306,107 @@ func clearSSEPublishedPrivileges(entry *filer_pb.Entry) {
 // checksum pass over the staging file. A caller's cancellation still wins.
 func sseTransferContext(ctx context.Context, size uint64) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, 2*time.Minute+time.Duration(size>>20)*time.Second)
+}
+
+// publishCSIStage sends a read-only view. The caller holds lockFlushTarget
+// until the gateway result has been applied to the handle.
+func (wfs *WFS) publishCSIStage(ctx context.Context, path util.FullPath, stage *sseCSIStage) (string, error) {
+	size := stage.data.size
+	ctx, cancel := sseTransferContext(ctx, uint64(size))
+	defer cancel()
+	return wfs.option.SSES3Reader.putFileWithPlacement(ctx, wfs.option.FilerMountRootPath, string(path),
+		stage.baseETag, wfs.option.Collection, stage.baseInode, io.NewSectionReader(&stage.data, 0, size), size)
+}
+
+// Once publication succeeds, retire the previous stage even if refreshing
+// the entry fails. A later flush must not replay the previous version.
+func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path util.FullPath, dirPath string, stage *sseCSIStage, newETag string) fuse.Status {
+	ack, version, err := wfs.lookupFilerEntry(ctx, path)
+	if err != nil || ack.GetAttributes().GetInode() != stage.baseInode || sseObjectETag(ack) != newETag {
+		fh.entryLock.Lock()
+		fh.sseStage = nil
+		fh.entryLock.Unlock()
+		wfs.finishCSIStage(stage, true)
+		return fuse.EIO
+	}
+	fh.entryLock.Lock()
+	fh.SetEntry(ack)
+	fh.setAuthoritativeBase(proto.Clone(ack).(*filer_pb.Entry))
+	fh.advanceEntryVersion(version.tsNs, version.signature)
+	fh.sseStage = nil
+	fh.entryLock.Unlock()
+	wfs.finishCSIStage(stage, true)
+
+	if wfs.metaCache != nil {
+		cachedAck := proto.Clone(ack).(*filer_pb.Entry)
+		wfs.mapPbIdFromLocalToFiler(cachedAck)
+		if event := metadataUpdateEvent(dirPath, cachedAck); event != nil {
+			event.TsNs = version.tsNs
+			if applyErr := wfs.applyLocalMetadataEvent(context.Background(), event); applyErr != nil {
+				glog.Warningf("sseS3CSIWrite %s: best-effort metadata apply failed: %v", path, applyErr)
+				wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(dirPath))
+			}
+		}
+	}
+	wfs.invalidateOpenMtimeCache(fh.inode)
+	return fuse.OK
+}
+
+// flushCSIEncryptedFile commits any buffered SSE-S3 writes on fh in one S3
+// gateway request. Clean handles return immediately without taking any locks
+// beyond a quick RLock check.
+func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.Status {
+	if fh == nil || !fh.hasDirtySSEStage() {
+		return fuse.OK
+	}
+	dir, name := fh.FullPath().DirAndName()
+	path, dirPath, _, unlock, err := wfs.lockFlushTarget(fh, "sseS3CSIFlush", dir, name)
+	if err != nil {
+		return fuse.EIO
+	}
+	defer unlock()
+
+	stage := fh.sseStage
+	if stage == nil || !stage.dirty {
+		return fuse.OK
+	}
+	if fh.isDeleted {
+		wfs.dropCSIStageLocked(fh)
+		return fuse.OK
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	etag, err := wfs.publishCSIStage(ctx, path, stage)
+	if err != nil {
+		if isClientRejectedS3Error(err) {
+			wfs.dropCSIStageLocked(fh)
+		}
+		return csiEncryptedWriteError(err)
+	}
+	return wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, etag)
+}
+
+// flushOpenCSIHandle flushes any dirty staged SSE-S3 writes on inode before
+// non-size metadata mutations (chmod, chown, utimens, setxattr, removexattr)
+// snapshot the entry.
+func (wfs *WFS) flushOpenCSIHandle(ctx context.Context, inode uint64) fuse.Status {
+	if !wfs.option.SSES3CSIWrite {
+		return fuse.OK
+	}
+	if fh, found := wfs.fhMap.FindFileHandle(inode); found && fh.hasDirtySSEStage() {
+		return wfs.flushCSIEncryptedFile(ctx, fh)
+	}
+	return fuse.OK
+}
+
+func isClientRejectedS3Error(err error) bool {
+	var respErr *smithyhttp.ResponseError
+	if errors.As(err, &respErr) {
+		code := respErr.HTTPStatusCode()
+		return code >= 400 && code < 500
+	}
+	return false
 }
 
 func csiEncryptedWriteError(err error) fuse.Status {
