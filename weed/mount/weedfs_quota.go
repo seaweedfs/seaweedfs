@@ -180,6 +180,7 @@ func (wfs *WFS) checkQuotaOnce() {
 		wfs.stats.TotalSize = resp.TotalSize
 		wfs.stats.LogicalUsedSize = resp.LogicalUsedSize
 		wfs.stats.LogicalTotalSize = resp.LogicalTotalSize
+		wfs.stats.FileCount = resp.FileCount
 		wfs.stats.Unlock()
 
 		// Reset uncommitted counter since we now have fresh data from filer

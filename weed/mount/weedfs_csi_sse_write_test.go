@@ -51,3 +51,15 @@ func TestCSISSES3QuotaIgnoresEarlierStatfs(t *testing.T) {
 		t.Fatal("statfs overwrote a more recent quota snapshot")
 	}
 }
+
+// A quota refresh discards the statfs reply in flight, so it installs every
+// field that reply would have.
+func TestCSISSES3QuotaRefreshInstallsFileCount(t *testing.T) {
+	wfs := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, wfs, &statsFiler{total: 1 << 30, files: 7})
+	wfs.option.Quota = 4 << 20
+	wfs.checkQuotaOnce()
+	if got := wfs.stats.FileCount; got != 7 {
+		t.Fatalf("file count after a quota refresh = %d, want 7", got)
+	}
+}
