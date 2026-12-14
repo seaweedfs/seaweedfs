@@ -236,3 +236,24 @@ func TestAHeldGateLetsGoBeforeCleanupJoins(t *testing.T) {
 		t.Fatal("the cleanup join did not settle while the gate held the worker")
 	}
 }
+
+// A context that ends during the last probe of the window fails the
+// window, even when that probe reports false after the window's end.
+func TestAbsentFailsWhenTheContextEndsDuringTheLastProbe(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const window = 2 * time.Millisecond
+	end := time.Now().Add(window)
+	err := Absent(ctx, "a stray write", window, func() bool {
+		if !time.Now().Before(end) {
+			return false
+		}
+		cancel()
+		for time.Now().Before(end) { // returns only after the window's end
+		}
+		return false
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v; a window whose context ended was reported held", err)
+	}
+}
