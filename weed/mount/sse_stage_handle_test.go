@@ -367,21 +367,27 @@ func TestCSIWritePathFollowsPeerMove(t *testing.T) {
 	newPath := oldPath + "-moved"
 	held := w.fhLockTable.AcquireLock("test", fh.fh, util.ExclusiveLock)
 	releaseHeld := sync.OnceFunc(func() { w.fhLockTable.ReleaseLock(fh.fh, held) })
-	t.Cleanup(releaseHeld)
 	locked := make(chan func(), 1)
+	var release func()
+	t.Cleanup(func() {
+		releaseHeld()
+		if release == nil {
+			release = <-locked
+		}
+		release()
+	})
 	go func() {
-		release, st := w.lockCSIWritePath(fh)
+		unlock, st := w.lockCSIWritePath(fh)
 		if st != fuse.OK {
 			t.Error(st)
-			release = func() {}
+			unlock = func() {}
 		}
-		locked <- release
+		locked <- unlock
 	}()
 	waitForHandleLockWaiter(t, "lockCSIWritePath")
 	w.inodeToPath.MovePath(oldPath, newPath, 0)
 	releaseHeld()
-	release := sync.OnceFunc(<-locked)
-	t.Cleanup(release)
+	release = sync.OnceFunc(<-locked)
 
 	renamed := make(chan struct{})
 	go func() {
