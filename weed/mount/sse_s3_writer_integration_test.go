@@ -49,10 +49,6 @@ func TestGatewayEncryptedReplacement(t *testing.T) {
 	write := func(payload []byte, etag string) (string, error) {
 		return reader.putMountFile(ctx, root+"/"+prefix, root+"/"+key, etag, "", 0, bytes.NewReader(payload), int64(len(payload)), nil)
 	}
-	base, err := write(original, "")
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		defer stop()
@@ -61,6 +57,10 @@ func TestGatewayEncryptedReplacement(t *testing.T) {
 			t.Errorf("clean up test object: %v", err)
 		}
 	}()
+	base, err := write(original, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := write(changed, ""); err == nil {
 		t.Fatal("exclusive create replaced existing object")
 	}
@@ -171,10 +171,6 @@ func TestGatewayEncryptedWriteSizes(t *testing.T) {
 			object := &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: &key}
 			payload := make([]byte, length)
 			rand.Read(payload)
-			etag, err := reader.putMountFile(ctx, root+"/"+prefix, root+"/"+key, "", "", 0, bytes.NewReader(payload), int64(length), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
 			t.Cleanup(func() {
 				cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 				defer stop()
@@ -182,6 +178,10 @@ func TestGatewayEncryptedWriteSizes(t *testing.T) {
 					t.Errorf("clean up test object: %v", err)
 				}
 			})
+			etag, err := reader.putMountFile(ctx, root+"/"+prefix, root+"/"+key, "", "", 0, bytes.NewReader(payload), int64(length), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
 			h, err := client.HeadObject(ctx, object)
 			if err != nil {
 				t.Fatal(err)
@@ -219,9 +219,6 @@ func TestGatewayMountedCollectionWrite(t *testing.T) {
 	key := prefix + "/collection-client-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	data := make([]byte, 65539)
 	rand.Read(data)
-	if _, err = reader.putMountFile(ctx, root+"/"+prefix, root+"/"+key, "", collection, 0, bytes.NewReader(data), int64(len(data)), nil); err != nil {
-		t.Fatal(err)
-	}
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		defer stop()
@@ -229,6 +226,9 @@ func TestGatewayMountedCollectionWrite(t *testing.T) {
 			t.Error(err)
 		}
 	}()
+	if _, err = reader.putMountFile(ctx, root+"/"+prefix, root+"/"+key, "", collection, 0, bytes.NewReader(data), int64(len(data)), nil); err != nil {
+		t.Fatal(err)
+	}
 	got, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key})
 	if err != nil {
 		t.Fatal(err)
