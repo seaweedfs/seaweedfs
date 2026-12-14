@@ -145,7 +145,7 @@ func TestChunkSnapshotRepeatsTimedOutRequestsWithTheSameBody(t *testing.T) {
 	s := &scripted{replies: []scriptedReply{{503, timedOut}, {503, timedOut}, {200, published}}}
 	srv := s.start(t)
 	code, out, errs := runChunk("snapshot", "--volume", "v1", "--status-addr", srv.URL, "--name", "s1", "--request-id", "rid-1", "--timeout", "5s")
-	if code != 0 || out != published {
+	if code != 0 || !legacyJSONEqual(out, published) {
 		t.Fatalf("exit %d stdout %q (want 0 and only the final answer) stderr %q", code, out, errs)
 	}
 	p := s.recorded()
@@ -200,7 +200,7 @@ func TestChunkLoopStopsOnANonRetryableRefusal(t *testing.T) {
 	s := &scripted{replies: []scriptedReply{{409, refused}, {200, published}}}
 	srv := s.start(t)
 	code, out, _ := runChunk("snapshot", "--volume", "v1", "--status-addr", srv.URL, "--name", "s1", "--request-id", "rid-1", "--timeout", "5s")
-	if code == 0 || len(s.recorded()) != 1 || out != refused {
+	if code == 0 || len(s.recorded()) != 1 || !legacyJSONEqual(out, refused) {
 		t.Fatalf("exit %d, %d requests, stdout %q: want one request and its refusal relayed", code, len(s.recorded()), out)
 	}
 }
@@ -211,7 +211,7 @@ func TestChunkTimeoutWithinTheBoundSendsOneRequest(t *testing.T) {
 	s := &scripted{replies: []scriptedReply{{503, timedOut}, {200, published}}}
 	srv := s.start(t)
 	code, out, _ := runChunk("snapshot", "--volume", "v1", "--status-addr", srv.URL, "--name", "s1", "--request-id", "rid-1", "--timeout", "2s")
-	if code == 0 || len(s.recorded()) != 1 || out != timedOut {
+	if code == 0 || len(s.recorded()) != 1 || !legacyJSONEqual(out, timedOut) {
 		t.Fatalf("exit %d, %d requests, stdout %q: want exactly one request, as before", code, len(s.recorded()), out)
 	}
 	if ms := s.recorded()[0].body["timeoutMs"]; ms != float64(2000) {
@@ -273,7 +273,7 @@ func TestChunkLoopEndsAtTheTimeout(t *testing.T) {
 	start := time.Now()
 	code, out, errs := runChunkWithin(t, 5*time.Second, "snapshot", "--volume", "v1", "--status-addr", srv.URL, "--name", "s1", "--request-id", "rid-1", "--timeout", "500ms")
 	took := time.Since(start)
-	if code == 0 || out != timedOut || !strings.Contains(errs, "--timeout 500ms passed") {
+	if code == 0 || !legacyJSONEqual(out, timedOut) || !strings.Contains(errs, "--timeout 500ms passed") {
 		t.Fatalf("exit %d stdout %q stderr %q: want the last answer relayed and the end named", code, out, errs)
 	}
 	checkInsideT(t, s, start, 500*time.Millisecond, took)
@@ -291,7 +291,7 @@ func TestChunkLoopHeldProgressReadSendsNoRequestAfterTheTimeout(t *testing.T) {
 	start := time.Now()
 	code, out, _ := runChunkWithin(t, 5*time.Second, "snapshot", "--volume", "v1", "--status-addr", srv.URL, "--name", "s1", "--request-id", "rid-1", "--timeout", "500ms")
 	took := time.Since(start)
-	if code == 0 || out != timedOut {
+	if code == 0 || !legacyJSONEqual(out, timedOut) {
 		t.Fatalf("exit %d stdout %q: want the last answer relayed", code, out)
 	}
 	checkInsideT(t, s, start, 500*time.Millisecond, took)
@@ -393,13 +393,13 @@ func TestChunkCutUnknownAndPlainDetachRefusalAreNotReposted(t *testing.T) {
 	s2 := &scripted{replies: []scriptedReply{{503, versioned(timedOut)}, {200, versioned(sealed)}}}
 	srv2 := s2.start(t)
 	code, out, errs = runChunk("detach", "--plain", "--volume", "v1", "--status-addr", srv2.URL, "--timeout", "5s")
-	if code != chunkExitFailed || out != versioned(timedOut) || len(s2.recorded()) != 1 {
+	if code != chunkExitFailed || !legacyJSONEqual(out, versioned(timedOut)) || len(s2.recorded()) != 1 {
 		t.Fatalf("refused plain detach: exit %d stdout %q stderr %q, %d requests, want the refusal and one request", code, out, errs, len(s2.recorded()))
 	}
 	s3 := &scripted{replies: []scriptedReply{{200, versioned(sealed)}}}
 	srv3 := s3.start(t)
 	code, out, errs = runChunk("detach", "--plain", "--volume", "v1", "--status-addr", srv3.URL, "--timeout", "5s")
-	if code != 0 || out != versioned(sealed) || len(s3.recorded()) != 1 {
+	if code != 0 || !legacyJSONEqual(out, versioned(sealed)) || len(s3.recorded()) != 1 {
 		t.Fatalf("plain detach: exit %d stdout %q stderr %q, %d requests", code, out, errs, len(s3.recorded()))
 	}
 	if n := strings.Count(errs, "sealed HEAD generation: 5"); n != 1 {
@@ -436,7 +436,7 @@ func TestChunkDetachOutcomeUnknownSettles(t *testing.T) {
 					args = append(args, "--plain")
 				}
 				code, out, errs := runChunk(args...)
-				if code != tc.code || out != tc.out || len(s.recorded()) != len(tc.replies) {
+				if code != tc.code || !legacyJSONEqual(out, tc.out) || len(s.recorded()) != len(tc.replies) {
 					t.Fatalf("plain=%v: exit %d stdout %q (want %d %q), %d requests (want %d); stderr %q", plain, code, out, tc.code, tc.out, len(s.recorded()), len(tc.replies), errs)
 				}
 				if !strings.Contains(errs, "request 1 ended: outcome_unknown") || !strings.Contains(errs, "the volume has stopped guest I/O until this detach settles") {
@@ -453,7 +453,7 @@ func TestChunkDetachStillUnknownAtTheTimeoutSaysTheVolumeIsStopped(t *testing.T)
 	s := &scripted{replies: []scriptedReply{{503, detachUnknown}}}
 	srv := s.start(t)
 	code, out, errs := runChunkWithin(t, 5*time.Second, "detach", "--volume", "v1", "--status-addr", srv.URL, "--timeout", "500ms")
-	if code == 0 || out != detachUnknown || !strings.Contains(errs, "the volume stays stopped until the holder settles this detach; repeat the detach") {
+	if code == 0 || !legacyJSONEqual(out, detachUnknown) || !strings.Contains(errs, "the volume stays stopped until the holder settles this detach; repeat the detach") {
 		t.Fatalf("exit %d stdout %q stderr %q", code, out, errs)
 	}
 }
@@ -465,7 +465,7 @@ func TestChunkLoopRepeatsAnOutcomeUnknownNotMarkedRetryable(t *testing.T) {
 	s := &scripted{replies: []scriptedReply{{503, unknown}, {200, published}}}
 	srv := s.start(t)
 	code, out, errs := runChunk("snapshot", "--volume", "v1", "--status-addr", srv.URL, "--name", "s1", "--request-id", "rid-1", "--timeout", "5s")
-	if code != 0 || out != published || len(s.recorded()) != 2 {
+	if code != 0 || !legacyJSONEqual(out, published) || len(s.recorded()) != 2 {
 		t.Fatalf("exit %d stdout %q stderr %q, %d requests: want the unknown answer repeated and the second answer relayed", code, out, errs, len(s.recorded()))
 	}
 }

@@ -167,7 +167,12 @@ func chunkObserveHandle(name, route, addr string, window time.Duration, deadline
 					}
 				} else if id == "" && answer.Code == "cut_busy" {
 					fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, answer.Code, answer.Message)
-					if err := writeAll(stdout, raw); err != nil {
+					rendered, renderErr := chunkJSONReplyFailure(raw, answer.Code, answer.Message, answer.Retryable, chunkExitCutBusy)
+					if renderErr != nil {
+						fmt.Fprintf(stderr, "JSON output: %v\n", renderErr)
+						return chunkExitFailed
+					}
+					if err := writeAll(stdout, rendered); err != nil {
 						fmt.Fprintf(stderr, "sw-block ops chunk %s: write the result: %v\n", name, err)
 						return chunkExitFailed
 					}
@@ -175,7 +180,12 @@ func chunkObserveHandle(name, route, addr string, window time.Duration, deadline
 				} else if id == "" && name == "detach" && resp.StatusCode != http.StatusAccepted && answer.ID == "" && answer.Code != codeDetachAbortedCLI {
 					// A plain detach refused at admission started nothing: report the
 					// typed refusal as it is (the detach keeps its existing failure answer).
-					if err := writeAll(stdout, raw); err != nil {
+					rendered, renderErr := chunkJSONReplyFailure(raw, answer.Code, answer.Message, answer.Retryable, chunkExitFailed)
+					if renderErr != nil {
+						fmt.Fprintf(stderr, "JSON output: %v\n", renderErr)
+						return chunkExitFailed
+					}
+					if err := writeAll(stdout, rendered); err != nil {
 						return chunkExitFailed
 					}
 					return chunkExitFailed
@@ -184,7 +194,12 @@ func chunkObserveHandle(name, route, addr string, window time.Duration, deadline
 					// and serves again. A definite answer, first or polled; any
 					// other status with this code stays unknown.
 					fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, answer.Code, answer.Message)
-					if err := writeAll(stdout, raw); err != nil {
+					rendered, renderErr := chunkJSONReplyFailure(raw, answer.Code, answer.Message, answer.Retryable, chunkExitFailed)
+					if renderErr != nil {
+						fmt.Fprintf(stderr, "JSON output: %v\n", renderErr)
+						return chunkExitFailed
+					}
+					if err := writeAll(stdout, rendered); err != nil {
 						fmt.Fprintf(stderr, "sw-block ops chunk %s: write the result: %v\n", name, err)
 						return chunkExitFailed
 					}
@@ -199,7 +214,12 @@ func chunkObserveHandle(name, route, addr string, window time.Duration, deadline
 					return unknown(name + " publication settlement exhausted its progress window")
 				} else if (id == "" || answer.ID == id) && (answer.Code == "cut_stalled" || answer.Code == "remote_full" || (!answer.Retryable && answer.Code != "outcome_unknown")) {
 					fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, answer.Code, answer.Message)
-					if err := writeAll(stdout, raw); err != nil {
+					rendered, renderErr := chunkJSONReplyFailure(raw, answer.Code, answer.Message, answer.Retryable, chunkExitFailed)
+					if renderErr != nil {
+						fmt.Fprintf(stderr, "JSON output: %v\n", renderErr)
+						return chunkExitFailed
+					}
+					if err := writeAll(stdout, rendered); err != nil {
 						fmt.Fprintf(stderr, "sw-block ops chunk %s: write the result: %v\n", name, err)
 						return chunkExitFailed
 					}

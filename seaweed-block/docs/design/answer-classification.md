@@ -285,3 +285,31 @@ retryable, exit 3. Recovery depends on the operation:
 Documented contract-specific legacy exits remain in the single exit projection.
 Listed statuses retain their existing policies, including 401/403 auth
 refusals and 501 unsupported. A typed domain reply remains authoritative.
+
+
+### Structured CLI failure output
+
+Existing JSON selectors add a canonical `error` object on invocation failures:
+`code`, `retryable`, `message`, and `exit_code`. The command renders its selected
+`answer.Policy`; it does not infer a new class from diagnostic text or replace
+its existing exit. Legacy top-level fields remain, including workspace move's
+gRPC-spelled `code`. The workspace client exposes the policy it already selected
+so a local readout validation failure retains `readout_unproven`.
+
+The same key is used by workspace and cluster boolean JSON modes, observation
+`-o json`, inspection commands, log collection, and chunk commands. Relayed
+failure objects preserve unknown fields and exact numeric request evidence.
+Successful receipts are not rewritten. Completed inspection findings, partial
+log collection and completed verify findings remain result data; an incomplete
+verify invocation retains its partial `verify` object alongside `error`.
+An unusable output writer receives no retry: stderr records the write failure
+and each path retains its prior exit behavior.
+
+
+HTTP error input is decoded independently of the output envelope: unknown
+extensions cannot change a typed refusal or its original identity. Output
+selection consumes the registered flag values, so a request ID such as
+`--json=false` remains an identity. An incomplete final verification
+confirmation also adds `error` while retaining its original top-level partial
+result and exit 1. Its typed read cause is carried only as diagnostic metadata,
+omitted from JSON; a completed verify with findings remains unchanged.

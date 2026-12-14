@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 )
 
@@ -37,7 +38,8 @@ func runWorkspaceShow(args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	view, err := c.Show(ctx, volume)
 	if err != nil {
-		fmt.Fprintf(stderr, "workspace show: %v\n", err)
+		_, detail := operatorAnswer(err, answer.Workspace)
+		fmt.Fprintf(stderr, "workspace show: %v\n", detail)
 		return workspaceErrorExit(err)
 	}
 	printWorkspaceView(stdout, volume, view)

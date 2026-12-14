@@ -18,7 +18,7 @@ import (
 // finalize-format's answer is typed: exit 0 for finalized or already, 2 for
 // a refusal, 75 for a transient failure (the master unreachable), 1 for any
 // other failure (a failed durable write included); --json prints the same
-// keys for every outcome, and a refusal lists each refused host from the
+// legacy keys for every outcome, plus error on failure. A refusal lists each refused host from the
 // master's typed metadata, never from its message text. The hosts the master
 // could not confirm are listed, not blocking, on a refusal (metadata) and on
 // a finalize (the response) alike.
@@ -71,6 +71,7 @@ func TestClusterFinalizeFormatTypedAnswer(t *testing.T) {
 			if err := json.Unmarshal(out.Bytes(), &keys); err != nil {
 				t.Fatalf("--json output %q: %v", out.String(), err)
 			}
+			assertClusterJSONAddition(t, keys, code, tc.name)
 			var names []string
 			for k := range keys {
 				names = append(names, k)
@@ -158,7 +159,7 @@ func TestClusterFinalizeFormatBadOptionAnswersJSONWithoutAnRPC(t *testing.T) {
 // retire-host's answer is typed like finalize-format's: exit 0 retired, 2
 // refused (the held volumes from the master's typed metadata, never its
 // message text), 75 the master could not be reached, 1 any other failure or
-// a usage error; --json prints the same keys for every outcome.
+// a usage error; --json keeps the legacy keys and adds error on failure.
 func TestClusterRetireHostTypedAnswer(t *testing.T) {
 	holds := lifecycleclient.WithReasonMetadata(status.New(codes.FailedPrecondition, "message text a script must not parse"),
 		lifecycleclient.ReasonHostHoldsWork, map[string]string{
@@ -210,6 +211,7 @@ func TestClusterRetireHostTypedAnswer(t *testing.T) {
 			if err := json.Unmarshal(out.Bytes(), &keys); err != nil {
 				t.Fatalf("--json output %q: %v", out.String(), err)
 			}
+			assertClusterJSONAddition(t, keys, code, tc.name)
 			var names []string
 			for k := range keys {
 				names = append(names, k)
@@ -261,4 +263,37 @@ func TestClusterJSONOutputFailureFailsTheCommand(t *testing.T) {
 			t.Fatalf("%v with an unwritable stdout: exit %d, want 1 (stderr %q)", args, code, errOut.String())
 		}
 	}
+}
+
+// The old schema remains exact after removing the one additive failure key.
+// Expected classes are literal entry-contract expectations, not obtained by
+// invoking the shared classifier under test.
+func assertClusterJSONAddition(t *testing.T, keys map[string]json.RawMessage, exit int, name string) {
+	t.Helper()
+	raw, present := keys["error"]
+	if exit == 0 {
+		if present {
+			t.Fatalf("success gained an error: %s", raw)
+		}
+		return
+	}
+	var failure cliJSONError
+	if !present {
+		t.Fatal("missing additive error")
+	}
+	if err := json.Unmarshal(raw, &failure); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"refused": "not_admitted", "holds-work": "not_admitted", "not-registered": "not_admitted",
+		"unreachable": "remote_unavailable", "deadline": "remote_unavailable", "dial": "bad_request",
+		"write-failed": "outcome_unknown", "internal": "outcome_unknown", "usage": "bad_request",
+	}[name]
+	if want == "" {
+		t.Fatalf("missing entry expectation for %q", name)
+	}
+	if failure.Code != want || failure.Retryable != (want == "remote_unavailable" || want == "outcome_unknown") || failure.ExitCode != exit || failure.Message == "" {
+		t.Fatalf("error=%+v want code=%s exit=%d", failure, want, exit)
+	}
+	delete(keys, "error")
 }
