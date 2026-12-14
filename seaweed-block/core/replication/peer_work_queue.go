@@ -144,6 +144,7 @@ func newPeerWorkQueue(peer *ReplicaPeer, depth int) *peerWorkQueue {
 		learnStore: peer.learnStore,
 		invalidate: peer.Invalidate,
 		progress:   peer.emittedFrames,
+		reopen:     peer.reopenIfHealthy,
 	})
 }
 
@@ -346,6 +347,12 @@ func (q *peerWorkQueue) saturate(ctx context.Context, seen uint64) error {
 	}
 	err = q.closedErrorLocked()
 	q.mu.Unlock()
+	// A heal between the invalidation and the close found the queue not yet
+	// terminal and reopened nothing: reopen now if the peer is healthy (a
+	// no-op while it is still invalidated).
+	if q.ops.reopen != nil {
+		q.ops.reopen()
+	}
 	return err
 }
 

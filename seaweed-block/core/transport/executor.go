@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/adapter"
@@ -121,6 +122,10 @@ func (p EmitProfile) String() string {
 // steady context at EndSession.
 type walShipperEntry struct {
 	shipper *WalShipper
+	// emitted counts the frames written on the wire to this replica (a
+	// write that returned nil); a frame dropped for want of a connection
+	// does not count. EmittedFrames reads it.
+	emitted atomic.Uint64
 
 	emitCtxMu   sync.Mutex
 	emitConn    net.Conn
@@ -926,16 +931,17 @@ func (e *BlockExecutor) PublishDegraded(replicaID string, reason string) {
 //
 // Concurrent calls for the same replicaID linearize through
 // walShipperMu; all callers observe the same instance.
-// EmittedFrames is the number of frames replicaID's shipper has sent (0
-// before it exists): a monotone mark of shipping progress to the replica.
+// EmittedFrames is the number of frames written on the wire to replicaID
+// (0 before its shipper exists; a frame dropped for want of a connection
+// does not count): a mark of shipping progress, compared only for change.
 func (e *BlockExecutor) EmittedFrames(replicaID string) uint64 {
 	e.walShipperMu.Lock()
 	entry := e.walShippers[replicaID]
 	e.walShipperMu.Unlock()
-	if entry == nil || entry.shipper == nil {
+	if entry == nil {
 		return 0
 	}
-	return entry.shipper.EmittedFrames()
+	return entry.emitted.Load()
 }
 
 func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
@@ -1012,6 +1018,9 @@ func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 		// so coord.RecordShipped advances the per-replica shipCursor.
 		// Fired OUTSIDE writeMu so the callback doesn't deadlock with
 		// itself or block the next writer.
+		if err == nil {
+			entry.emitted.Add(1)
+		}
 		if err == nil && postEmit != nil {
 			postEmit(lsn)
 		}
