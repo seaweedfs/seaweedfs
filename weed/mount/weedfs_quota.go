@@ -169,6 +169,9 @@ func (wfs *WFS) checkQuotaOnce() {
 			DiskType:    string(wfs.option.DiskType),
 		}
 
+		wfs.stats.Lock()
+		quotaRefresh := wfs.stats.quotaRefresh
+		wfs.stats.Unlock()
 		requested := time.Now()
 		resp, err := client.Statistics(ctx, request)
 		if err != nil {
@@ -180,7 +183,7 @@ func (wfs *WFS) checkQuotaOnce() {
 		// Install the snapshot and retire its charges atomically for reservations.
 		wfs.quotaMu.Lock()
 		defer wfs.quotaMu.Unlock()
-		wfs.installQuotaStats(resp, requested)
+		wfs.installQuotaStats(resp, requested, quotaRefresh)
 
 		// Reset uncommitted counter since we now have fresh data from filer
 		wfs.ResetUncommittedBytes()
@@ -207,10 +210,13 @@ func (wfs *WFS) checkQuotaOnce() {
 // requested, and every charge published sseStatisticsLag before that, which
 // it reflects even when other deletes kept the usage from rising.
 // Caller holds quotaMu. StatFs and quota polling use the same accounting.
-func (wfs *WFS) installQuotaStats(resp *filer_pb.StatisticsResponse, requested time.Time) {
+func (wfs *WFS) installQuotaStats(resp *filer_pb.StatisticsResponse, requested time.Time, quotaRefresh uint64) {
 	wfs.stats.Lock()
 	defer wfs.stats.Unlock()
-	wfs.replaceStatsLocked(resp, requested)
+	// A newer snapshot may already have retired the charges this one predates.
+	if wfs.stats.quotaRefresh == quotaRefresh {
+		wfs.replaceStatsLocked(resp, requested)
+	}
 }
 
 func (wfs *WFS) replaceStatsLocked(resp *filer_pb.StatisticsResponse, requested time.Time) {
