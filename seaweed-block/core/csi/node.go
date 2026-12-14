@@ -235,6 +235,19 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		return nil, err
 	}
 
+	if !singleReplicaVolume(replicationFactor) {
+		// A replicated volume never holds sessions to two replicas under one
+		// IQN: log out leftover sessions before logging in to the one portal.
+		loggedIn, err := s.iscsiUtil.IsLoggedIn(ctx, iqn, portal)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "check iscsi login: %v", err)
+		}
+		if !loggedIn {
+			if err := s.iscsiUtil.Logout(ctx, iqn); err != nil {
+				return nil, status.Errorf(codes.Internal, "iscsi logout of leftover sessions: %v", err)
+			}
+		}
+	}
 	loginStarted := false
 	for _, p := range portals {
 		loggedIn, err := s.iscsiUtil.IsLoggedIn(ctx, iqn, p)
@@ -372,9 +385,18 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	}
 	existingControllers := make(map[string]struct{}, len(pathsBeforeConnect))
 	for _, path := range pathsBeforeConnect {
-		if path.Controller != "" {
-			existingControllers[path.Controller] = struct{}{}
+		if path.Controller == "" {
+			continue
 		}
+		if !singleReplicaVolume(replicationFactor) && (path.Addr != addr || path.Transport != nvmeTransport) {
+			// A replicated volume never holds two replica paths under one
+			// NQN: drop a leftover controller before connecting the new one.
+			if err := s.nvmeUtil.DisconnectPath(ctx, path.Controller); err != nil {
+				return nil, status.Errorf(codes.Internal, "disconnect leftover nvme path %s: %v", path.Controller, err)
+			}
+			continue
+		}
+		existingControllers[path.Controller] = struct{}{}
 	}
 	attemptedPaths := make(map[string]struct{}, len(addrs))
 	connectStarted := false
@@ -586,6 +608,20 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 	if s.nvmeUtil == nil {
 		return mountedNVMeReconcileOutcome{}, status.Error(codes.FailedPrecondition, "NVMe attach utility is not configured")
 	}
+	replicationFactor := req.GetVolumeContext()["replicationFactor"]
+	if replicationFactor == "" {
+		s.stagedMu.Lock()
+		if prev := s.staged[volumeID]; prev != nil {
+			replicationFactor = prev.replicationFactor
+		}
+		s.stagedMu.Unlock()
+	}
+	if !singleReplicaVolume(replicationFactor) {
+		// A mounted replicated volume keeps its paths: after an unplanned
+		// failover the guest would continue on the promoted replica as the
+		// same disk.
+		return mountedNVMeReconcileOutcome{}, nil
+	}
 	publish := s.refreshPublishContext(ctx, volumeID, req.GetPublishContext())
 	publishContext := publish.Context
 	multipathRequested := iscsiMultipathFromContext(publishContext) || iscsiMultipathFromContext(req.GetPublishContext()) || iscsiMultipathFromContext(req.GetVolumeContext())
@@ -671,10 +707,6 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 	}
 
 	s.stagedMu.Lock()
-	replicationFactor := req.GetVolumeContext()["replicationFactor"]
-	if prev := s.staged[volumeID]; prev != nil && replicationFactor == "" {
-		replicationFactor = prev.replicationFactor
-	}
 	s.staged[volumeID] = &stagedVolumeInfo{
 		nqn:           nqn,
 		nvmeAddr:      addr,

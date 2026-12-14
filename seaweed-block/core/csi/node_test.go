@@ -463,6 +463,7 @@ func TestNodeStage_UsesPortalSpecificISCSISessionAfterFailover(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "3"},
 		PublishContext: map[string]string{
 			"protocol":  "iscsi",
 			"iscsiAddr": "127.0.0.1:3260",
@@ -473,6 +474,8 @@ func TestNodeStage_UsesPortalSpecificISCSISessionAfterFailover(t *testing.T) {
 		t.Fatalf("NodeStageVolume: %v", err)
 	}
 	wantPrefix := []string{
+		"isloggedin:iqn.2026-05.example.v3:v1:127.0.0.1:3261",
+		"logout:iqn.2026-05.example.v3:v1",
 		"isloggedin:iqn.2026-05.example.v3:v1:127.0.0.1:3261",
 		"discovery:127.0.0.1:3261",
 		"login:iqn.2026-05.example.v3:v1:127.0.0.1:3261",
@@ -485,6 +488,9 @@ func TestNodeStage_UsesPortalSpecificISCSISessionAfterFailover(t *testing.T) {
 	}
 	if !mi.loggedIn["iqn.2026-05.example.v3:v1@127.0.0.1:3261"] {
 		t.Fatalf("promoted portal was not logged in; loggedIn=%v", mi.loggedIn)
+	}
+	if mi.loggedIn["iqn.2026-05.example.v3:v1@127.0.0.1:3260"] {
+		t.Fatalf("the old primary's session is still logged in under the same IQN; loggedIn=%v", mi.loggedIn)
 	}
 }
 
@@ -673,8 +679,9 @@ func TestNodeStage_UsesPublishContextBeforeVolumeContext(t *testing.T) {
 			"iqn":       "iqn.fresh:v1",
 		},
 		VolumeContext: map[string]string{
-			"iscsiAddr": "127.0.0.1:3260",
-			"iqn":       "iqn.stale:v1",
+			"replicationFactor": "1",
+			"iscsiAddr":         "127.0.0.1:3260",
+			"iqn":               "iqn.stale:v1",
 		},
 	})
 	if err != nil {
@@ -859,8 +866,9 @@ func TestNodeStage_NVMeMultipathWaitsForRefreshedMultiPortalTarget(t *testing.T)
 			"nqn":              "nqn.2026-05.io.seaweedfs:v1",
 			"stage2_multipath": "true",
 		},
-		VolumeContext: map[string]string{"replicationFactor": "1",
-			"stage2_multipath": "true",
+		VolumeContext: map[string]string{
+			"replicationFactor": "1",
+			"stage2_multipath":  "true",
 		},
 	})
 	if err != nil {
@@ -1131,6 +1139,7 @@ func TestNodeStage_ConfiguresCHAPBeforeLogin(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",
@@ -1247,11 +1256,12 @@ func TestNodeStage_MountedNVMeReconnectsMissingPublishedPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns.staged["v1"] = &stagedVolumeInfo{
-		nqn:         nqn,
-		nvmeAddr:    oldAddr,
-		nvmeAddrs:   []string{oldAddr},
-		transport:   transportNVMe,
-		stagingPath: staging,
+		nqn:               nqn,
+		nvmeAddr:          oldAddr,
+		nvmeAddrs:         []string{oldAddr},
+		transport:         transportNVMe,
+		stagingPath:       staging,
+		replicationFactor: "1",
 	}
 
 	_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
@@ -1265,7 +1275,8 @@ func TestNodeStage_MountedNVMeReconnectsMissingPublishedPath(t *testing.T) {
 			"stage2_multipath": "true",
 		},
 		VolumeContext: map[string]string{
-			"stage2_multipath": "true",
+			"replicationFactor": "1",
+			"stage2_multipath":  "true",
 		},
 	})
 	if err != nil {
@@ -1320,6 +1331,7 @@ func TestNodeStage_MountedNVMeRejectsTargetMismatch(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol": "nvme",
 			"nvmeAddr": "127.0.0.1:4420",
@@ -1793,6 +1805,7 @@ func TestNodeStage_AllowsLoggedInSessionWithRestartIdentityFile(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",
@@ -1849,6 +1862,7 @@ func TestNodeStage_DoesNotRecordStagedEntryWhenLoginFails(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",

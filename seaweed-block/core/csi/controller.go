@@ -155,7 +155,8 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 		return nil, status.Errorf(codes.Internal, "lookup publish target: %v", err)
 	}
 	pubCtx := publishContext(target)
-	if (iscsiMultipathFromContext(req.GetVolumeContext()) || iscsiMultipathFromContext(pubCtx)) &&
+	severalPortals := len(nvmeAddrsFromContext(pubCtx)) > 1 || len(iscsiPortalsFromContext(pubCtx)) > 1
+	if (iscsiMultipathFromContext(req.GetVolumeContext()) || iscsiMultipathFromContext(pubCtx) || severalPortals) &&
 		!singleReplicaVolume(req.GetVolumeContext()["replicationFactor"]) {
 		return nil, refuseMultipathForReplicated(req.GetVolumeContext()["replicationFactor"])
 	}
