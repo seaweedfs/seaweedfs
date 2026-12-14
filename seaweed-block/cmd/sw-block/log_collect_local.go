@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var bundleUnitName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@:-]*$`)
@@ -204,12 +205,17 @@ func readBundleProcIdentity(pid string) (bundleProcIdentity, error) {
 // bundleEnvSecrets returns, as JSON, every value of the environment
 // entries whose names are credential keys (the iSCSI CHAP secret, for one),
 // for discovery. A name may appear more than once, and which value a
-// program takes depends on how it reads it: all are kept.
+// program takes depends on how it reads it: all are kept. A value that is not
+// UTF-8 has no JSON form that is its bytes, so only a changed form of it
+// could be learned: nil, which discovery refuses.
 func bundleEnvSecrets(raw []byte) []byte {
 	found := map[string][]string{}
 	for _, kv := range strings.Split(string(raw), "\x00") {
 		k, v, ok := strings.Cut(kv, "=")
 		if ok && v != "" && bundleSensitiveKey(k) {
+			if !utf8.ValidString(v) {
+				return nil
+			}
 			found[k] = append(found[k], v)
 		}
 	}
