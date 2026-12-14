@@ -78,6 +78,12 @@ func waitForHTTP(t *testing.T, url string) {
 		}
 		time.Sleep(time.Second)
 	}
+	logMiniTails(t)
+	t.Fatalf("timed out waiting for %s", url)
+}
+
+func logMiniTails(t *testing.T) {
+	t.Helper()
 	for _, p := range miniLogPaths {
 		if data, err := os.ReadFile(p); err == nil {
 			lines := strings.Split(string(data), "\n")
@@ -87,7 +93,6 @@ func waitForHTTP(t *testing.T, url string) {
 			t.Logf("last lines of %s:\n%s", p, strings.Join(lines, "\n"))
 		}
 	}
-	t.Fatalf("timed out waiting for %s", url)
 }
 
 func shellOn(t *testing.T, masterPort, command string) string {
@@ -235,11 +240,14 @@ func TestRemoteCacheEvictUnderPressure(t *testing.T) {
 
 	// Eviction must have dropped obj0's local chunks and vacuumed the
 	// tombstoned bytes, leaving only live data within the two volumes.
-	require.True(t, waitForCondition(t, func() bool {
-		size, garbage := volumeStats(t, evictPrimaryVolume)
+	var size, garbage uint64
+	if !waitForCondition(t, func() bool {
+		size, garbage = volumeStats(t, evictPrimaryVolume)
 		return garbage == 0 && size <= 72*1024*1024
-	}, 2*time.Minute, "volumes to be reclaimed by eviction+vacuum"),
-		"evicted chunks were not reclaimed")
+	}, 2*time.Minute, "volumes to be reclaimed by eviction+vacuum") {
+		logMiniTails(t)
+		t.Fatalf("evicted chunks were not reclaimed: size %d garbage %d", size, garbage)
+	}
 
 	assert.Equal(t, "0", chunkCountOn(t, evictPrimaryMaster, mount+"/obj0.bin"),
 		"oldest cached entry should be evicted back to remote-only")

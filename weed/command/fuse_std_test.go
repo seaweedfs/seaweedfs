@@ -4,7 +4,10 @@ package command
 
 import (
 	"fmt"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -88,5 +91,48 @@ func TestRunFuseSetsFilerTokenFile(t *testing.T) {
 		"/mnt",
 		"-o",
 		"filer.tokenFile=/run/seaweedfs/token,concurrentReaders=bad",
+	})
+}
+
+func TestWaitForMountChild(t *testing.T) {
+	start := func(t *testing.T, script string) *os.Process {
+		t.Helper()
+		child, err := os.StartProcess("/bin/sh", []string{"sh", "-c", script}, &os.ProcAttr{})
+		if err != nil {
+			t.Fatalf("start child: %v", err)
+		}
+		return child
+	}
+
+	t.Run("child signals ready", func(t *testing.T) {
+		ready := make(chan os.Signal, 1)
+		signal.Notify(ready, syscall.SIGUSR1)
+		defer signal.Stop(ready)
+		child := start(t, "kill -USR1 $PPID; sleep 30")
+		defer child.Kill()
+		if got := waitForMountChild(ready, child); got != 0 {
+			t.Fatalf("exit status = %d, want 0", got)
+		}
+	})
+
+	t.Run("child signals ready then exits", func(t *testing.T) {
+		ready := make(chan os.Signal, 1)
+		signal.Notify(ready, syscall.SIGUSR1)
+		defer signal.Stop(ready)
+		if got := waitForMountChild(ready, start(t, "kill -USR1 $PPID; exit 3")); got != 0 {
+			t.Fatalf("exit status = %d, want 0", got)
+		}
+	})
+
+	t.Run("child fails before ready", func(t *testing.T) {
+		if got := waitForMountChild(make(chan os.Signal), start(t, "exit 3")); got != 3 {
+			t.Fatalf("exit status = %d, want 3", got)
+		}
+	})
+
+	t.Run("child exits cleanly before ready", func(t *testing.T) {
+		if got := waitForMountChild(make(chan os.Signal), start(t, "exit 0")); got != 1 {
+			t.Fatalf("exit status = %d, want 1", got)
+		}
 	})
 }

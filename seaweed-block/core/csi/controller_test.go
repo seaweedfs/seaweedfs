@@ -171,7 +171,8 @@ func TestControllerPublish_CarriesStage2MultipathRequestFromVolumeContext(t *tes
 		VolumeId: "v1",
 		NodeId:   "node-a",
 		VolumeContext: map[string]string{
-			"stage2_multipath": "true",
+			"stage2_multipath":  "true",
+			"replicationFactor": "1",
 		},
 	})
 	if err != nil {
@@ -211,7 +212,8 @@ func TestControllerPublish_Stage2MultipathWaitsForNVMeAddrsBeforePublishing(t *t
 		VolumeId: "v1",
 		NodeId:   "node-a",
 		VolumeContext: map[string]string{
-			"stage2_multipath": "true",
+			"stage2_multipath":  "true",
+			"replicationFactor": "1",
 		},
 	})
 	if err != nil {
@@ -555,7 +557,7 @@ func TestControllerCreateVolume_CarriesStage2MultipathVolumeContext(t *testing.T
 		VolumeCapabilities: []*csipb.VolumeCapability{testVolumeCapability()},
 		Parameters: map[string]string{
 			"protocol":          "nvme",
-			"replicationFactor": "2",
+			"replicationFactor": "1",
 			"stage2_multipath":  "true",
 		},
 	})

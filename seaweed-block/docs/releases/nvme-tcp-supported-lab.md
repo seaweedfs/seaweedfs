@@ -1,15 +1,19 @@
 # NVMe/TCP Supported-Lab Claim
 
-Status: source-gated. Matching published `seaweed-block` and
-`seaweed-block-csi` images still need a release-smoke run before this becomes a
-public image claim.
+Status: withdrawn in v1.1.4; historical record. This claim rests on stage-2
+host multipath for an RF=2 volume. `generate-helm-values`, the chart and the CSI
+plugin now refuse stage-2 multipath and several paths for any volume whose
+replication factor is not 1: host multipath across replicas can lose
+acknowledged writes after an unplanned failover (known issue 7 in
+`replicated-volumes-preview.md`). The results below are kept as lab history and
+are not current support.
 
 > Addresses in this record use RFC 5737 documentation ranges (192.0.2.0/24
 > internal, 198.51.100.0/24 frontend) in place of the lab's own addresses.
 
-## Claim
+## Claim (historical, withdrawn in v1.1.4)
 
-Seaweed Block can run an opt-in NVMe/TCP Kubernetes CSI path in the supported
+Seaweed Block ran an opt-in NVMe/TCP Kubernetes CSI path in the supported
 lab:
 
 ```text
@@ -792,6 +796,14 @@ None of them changes a claim on this page.
   atomic-write support remain evidence-gated follow-ups.
 
 ## Representative Release Smoke
+
+> **Withdrawn in v1.1.4.** The steps below enable `--stage2-multipath` for an
+> RF=2 volume. `generate-helm-values`, the chart and the CSI plugin now refuse
+> stage-2 multipath for any volume whose replication factor is not 1: host
+> multipath across replicas can lose acknowledged writes after an unplanned
+> failover (see known issue 7 in `replicated-volumes-preview.md`). The
+> matching gate, `scripts/run-phase117-nvme-release-image-smoke-gate.sh`, now
+> exits 2 with a withdrawn status. Kept for the record only.
 
 When matching release images exist, the smoke should use the exact image pair:
 
