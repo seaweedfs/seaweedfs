@@ -95,7 +95,7 @@ func tieredPartition(t *testing.T) (*fencingFiler, *MessageQueueBroker, *topic.L
 func loadTestPartition(t *testing.T, b *MessageQueueBroker) *topic.LocalPartition {
 	t.Helper()
 	b.localTopicManager = topic.NewLocalTopicManager()
-	lp := topic.NewLocalPartition(fenceTestPartition, 3600, nil, logstore.GenMergedReadFunc(b, fenceTestTopic, fenceTestPartition, b.partitionTable(fenceTestTopic, fenceTestPartition)))
+	lp := topic.NewLocalPartition(fenceTestPartition, 3600, nil, logstore.GenMergedReadFunc(b, b.chunkLocator(), fenceTestTopic, fenceTestPartition, b.partitionTable(fenceTestTopic, fenceTestPartition)))
 	t.Cleanup(lp.Shutdown)
 	if err := b.initializePartitionOffsetFromExistingData(context.Background(), lp, fenceTestTopic, fenceTestPartition); err != nil {
 		t.Fatal(err)

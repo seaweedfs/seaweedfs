@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 var (
@@ -48,7 +49,7 @@ type chunkProofs struct {
 	held     map[string]chunkProof // by the file id a chunk names
 	reserved int                   // uploads under way that may add a proof
 	limit    int
-	room     chan struct{} // closed and replaced when room may have been made
+	room     util.Signal // broadcast when room may have been made
 }
 
 type chunkProof struct {
@@ -57,7 +58,7 @@ type chunkProof struct {
 }
 
 func newChunkProofs(limit int) *chunkProofs {
-	return &chunkProofs{held: make(map[string]chunkProof), limit: limit, room: make(chan struct{})}
+	return &chunkProofs{held: make(map[string]chunkProof), limit: limit}
 }
 
 // reserve makes room for the proofs of an upload of n file ids before it is
@@ -85,7 +86,7 @@ func (p *chunkProofs) reserve(n int) error {
 			logged = true
 			glog.V(0).Infof("%d uploaded chunks still wait for their entries to be stored: the next upload waits for a commit", len(p.held))
 		}
-		room := p.room
+		room := p.room.Wait()
 		p.mu.Unlock()
 		timer := time.NewTimer(wait)
 		select {
@@ -129,7 +130,7 @@ func (p *chunkProofs) keep(fileId, auth string, n int) {
 			p.held[fid] = chunkProof{auth: auth, expires: expires}
 		}
 	}
-	p.signalLocked()
+	p.room.Broadcast()
 }
 
 // unreserve ends the reservation of n file ids made for a failed upload.
@@ -140,7 +141,7 @@ func (p *chunkProofs) unreserve(n int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.reserved -= n
-	p.signalLocked()
+	p.room.Broadcast()
 }
 
 // attach adds to *auth the proof of each chunk the store holds one for, and
@@ -192,7 +193,7 @@ func (p *chunkProofs) release(chunks []*filer_pb.FileChunk) {
 		}
 	}
 	if released {
-		p.signalLocked()
+		p.room.Broadcast()
 	}
 }
 
@@ -215,11 +216,6 @@ func (p *chunkProofs) dropExpiredLocked() (dropped bool) {
 		}
 	}
 	return dropped
-}
-
-func (p *chunkProofs) signalLocked() {
-	close(p.room)
-	p.room = make(chan struct{})
 }
 
 // requestChunks returns the chunks a filer request stores and the map their

@@ -1756,8 +1756,11 @@ type ObjectMutation struct {
 	KeepRemoteObject  bool                   `protobuf:"varint,14,opt,name=keep_remote_object,json=keepRemoteObject,proto3" json:"keep_remote_object,omitempty"`                                                        // DELETE: leave the object on the mounted remote storage
 	Condition         *WriteCondition        `protobuf:"bytes,15,opt,name=condition,proto3" json:"condition,omitempty"`                                                                                                 // optional precondition checked under the transaction lock just before this mutation applies
 	ConditionKey      string                 `protobuf:"bytes,16,opt,name=condition_key,json=conditionKey,proto3" json:"condition_key,omitempty"`                                                                       // entry the condition evaluates against; empty = the mutation's target
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Recursive upload DELETE following a guarded PUT: keep these selected
+	// attempts and reclaim other attempts of the same part numbers.
+	MultipartParts []string `protobuf:"bytes,17,rep,name=multipart_parts,json=multipartParts,proto3" json:"multipart_parts,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ObjectMutation) Reset() {
@@ -1900,6 +1903,13 @@ func (x *ObjectMutation) GetConditionKey() string {
 		return x.ConditionKey
 	}
 	return ""
+}
+
+func (x *ObjectMutation) GetMultipartParts() []string {
+	if x != nil {
+		return x.MultipartParts
+	}
+	return nil
 }
 
 // Recompute re-derives a pointer entry (directory/name on the mutation) from the
@@ -7968,7 +7978,7 @@ const file_filer_proto_rawDesc = "" +
 	"\x0fIF_CHUNKS_EQUAL\x10\t\x12\x12\n" +
 	"\x0eIF_ENTRY_EQUAL\x10\n" +
 	"\x12\x14\n" +
-	"\x10IF_OBJECT_EXISTS\x10\v\"\xad\x06\n" +
+	"\x10IF_OBJECT_EXISTS\x10\v\"\xd6\x06\n" +
 	"\x0eObjectMutation\x121\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x1d.filer_pb.ObjectMutation.TypeR\x04type\x12\x1c\n" +
 	"\tdirectory\x18\x02 \x01(\tR\tdirectory\x12\x12\n" +
@@ -7988,7 +7998,8 @@ const file_filer_proto_rawDesc = "" +
 	"\x13remove_empty_parent\x18\r \x01(\bR\x11removeEmptyParent\x12,\n" +
 	"\x12keep_remote_object\x18\x0e \x01(\bR\x10keepRemoteObject\x126\n" +
 	"\tcondition\x18\x0f \x01(\v2\x18.filer_pb.WriteConditionR\tcondition\x12#\n" +
-	"\rcondition_key\x18\x10 \x01(\tR\fconditionKey\x1a>\n" +
+	"\rcondition_key\x18\x10 \x01(\tR\fconditionKey\x12'\n" +
+	"\x0fmultipart_parts\x18\x11 \x03(\tR\x0emultipartParts\x1a>\n" +
 	"\x10SetExtendedEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"E\n" +
