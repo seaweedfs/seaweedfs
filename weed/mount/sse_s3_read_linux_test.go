@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -95,5 +96,73 @@ func TestMountedSSES3ReadExistingObject(t *testing.T) {
 	n, err := io.Copy(hash, f)
 	if err != nil || n != int64(len(payload)) || !bytes.Equal(hash.Sum(nil), want[:]) {
 		t.Fatalf("FUSE read mismatch: %d bytes, err=%v", n, err)
+	}
+}
+
+// Use a dedicated, otherwise empty collection with -collectionQuotaMB=4.
+// A second dirty handle consumes space temporarily, so the last write
+// would fit again if the first handle forgot its failed middle write.
+func TestMountedSSES3FailedMiddleWrite(t *testing.T) {
+	dir := os.Getenv("WEED_TEST_SSE_QUOTA_DIR")
+	if dir == "" {
+		t.Skip("requires a separate disposable 4 MiB SSE-S3 mount")
+	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs(dir, &fs); err != nil || fs.Type != unix.FUSE_SUPER_MAGIC {
+		t.Fatalf("expected a FUSE mount: %v", err)
+	}
+	create := func() *os.File {
+		f, err := os.CreateTemp(dir, "failed-write-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			f.Close()
+			if err := os.Remove(f.Name()); err != nil {
+				t.Error(err)
+			}
+		})
+		return f
+	}
+	file := create()
+	original := make([]byte, 64<<10)
+	rand.Read(original)
+	if _, err := file.Write(original); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	other := create()
+	if _, err := other.Write(make([]byte, 3<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt([]byte{original[0] ^ 1}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt(original, 1200<<10); !errors.Is(err, unix.ENOSPC) {
+		t.Fatalf("expected middle write to fail with ENOSPC: %v", err)
+	}
+	if err := other.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.WriteAt(original, 1400<<10); err != nil {
+		t.Fatalf("control write did not fit after quota release: %v", err)
+	}
+	if err := other.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt(original, 1400<<10); err == nil {
+		t.Fatal("extended file across a failed write")
+	}
+	if err := file.Sync(); err == nil {
+		t.Error("fsync forgot the failure")
+	}
+	if err := file.Close(); err == nil {
+		t.Error("close forgot the failure")
+	}
+	got, err := os.ReadFile(file.Name())
+	if err != nil || sha256.Sum256(got) != sha256.Sum256(original) {
+		t.Fatalf("reopen lost the committed file: %v, size %d", err, len(got))
 	}
 }

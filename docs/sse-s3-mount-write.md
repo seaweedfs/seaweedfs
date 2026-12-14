@@ -44,6 +44,13 @@ uploading the entire object. A full local staging disk or the mount's
 `-collectionQuotaMB` reports ENOSPC; a gateway that cannot store the upload
 reports EIO.
 
+A failed staging write aborts the uncommitted sequence on that open handle.
+Further writes, fsync and close report the error. Close all descriptors and
+retry from the last published revision. The mount cannot detect data that a
+remote client never sent. Direct I/O also limits shared writable mappings.
+The gateway requests synchronous chunk and metadata writes. Crash durability
+depends on the backing stores implementing those requests.
+
 If initial publication fails, cleanup compares the original placeholder revision
 and deletes it in one Filer transaction. A changed entry survives. If the Filer
 cannot confirm the revision or authorize the transaction, the placeholder may
@@ -58,7 +65,20 @@ after every small append to a growing file can transfer quadratic total bytes.
 The integration tests accept a disposable mount in `WEED_TEST_MOUNT_DIR`, its
 Filer in `WEED_TEST_FILER`, the matching `WEED_TEST_S3_BUCKET` and
 `WEED_TEST_S3_PREFIX`, and an HTTPS `WEED_TEST_S3_ENDPOINT`. Run them as a
-mount user with prefix-scoped credentials and the gateway CA:
+mount user with prefix-scoped credentials and the gateway CA.
+
+For the existing-object test, the gateway creates the file before the test
+opens it via FUSE. In an isolated fixture, start the embedded gateway with
+`-s3.defaultFileMode=0644` (standalone `weed s3 -defaultFileMode=0644`).
+Give the test UID ownership of its disposable directory with mode `0700`.
+Keep `-defaultPermissions` enabled. The UID needs search permission on each
+parent and read permission on the gateway-created file. Do not change
+shared bucket permissions to run this test.
+
+Set `WEED_TEST_SSE_QUOTA_DIR` to a second writable SSE-S3 mount backed by
+a separate empty collection with `-collectionQuotaMB=4` for the failed
+middle-write test. It checks a quota failure followed by a write at a later
+offset, sync, close and a SHA-256 comparison after reopening.
 
 ```sh
 go test -tags integration ./weed/mount -run '^TestMountedSSES3' -count=1
