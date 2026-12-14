@@ -20,7 +20,7 @@ import (
 )
 
 func TestCSISSEFlushRecovery(t *testing.T) {
-	for _, scenario := range []string{"throttle", "denied", "lost reply", "refresh", "stale", "shutdown", "failed middle write"} {
+	for _, scenario := range []string{"throttle", "denied", "lost reply", "dropped reply", "refresh", "stale", "shutdown", "failed middle write"} {
 		t.Run(scenario, func(t *testing.T) {
 			w, f, g, fh, in := newSSEHandle(t)
 			w.option.Quota = 4
@@ -85,8 +85,12 @@ func TestCSISSEFlushRecovery(t *testing.T) {
 				if st == fuse.OK || sync() != fuse.OK || fh.hasDirtySSEStage() || g.postCalls.Load() != 1 || fh.entry.Entry.CommitTsNs == before.CommitTsNs {
 					t.Fatal("committed upload was replayed or not refreshed")
 				}
-			case "lost reply":
-				g.loseReply.Store(true)
+			case "lost reply", "dropped reply":
+				if scenario == "lost reply" {
+					g.loseReply.Store(true)
+				} else {
+					g.dropReply.Store(true)
+				}
 				if sync() != fuse.OK && sync() != fuse.OK {
 					t.Fatal("could not confirm committed upload")
 				}
