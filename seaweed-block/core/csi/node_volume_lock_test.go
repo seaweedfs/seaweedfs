@@ -30,7 +30,9 @@ func TestReconnectLoopDoesNotActOnAVolumeRestagedAfterItsCheck(t *testing.T) {
 	b.NVMeAddr = "127.0.0.1:4421"
 	restaged := make(chan error, 1)
 	calls := 0
-	ns.lookup = lookupFunc(func(ctx context.Context, volume, node string) (PublishTarget, error) {
+	// The restage below runs on the test's context: the lookup's context is
+	// the reconnect pass's own, which ends with the pass.
+	ns.lookup = lookupFunc(func(_ context.Context, volume, node string) (PublishTarget, error) {
 		calls++
 		if calls != 1 {
 			return b, nil

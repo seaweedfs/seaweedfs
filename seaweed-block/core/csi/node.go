@@ -587,6 +587,10 @@ func (s *NodeServer) ReconcileMountedNVMeVolumes(ctx context.Context) (MountedNV
 // volume under the volume's operation lock: its staged state is read, checked
 // and acted on with no Unstage or Stage in between.
 func (s *NodeServer) reconcileOneMountedNVMeVolume(ctx context.Context, volumeID string) (bool, mountedNVMeReconcileOutcome, error) {
+	// The pass holds the volume's lock: its own deadline gives the lock back
+	// if the kernel hangs, and the next interval retries.
+	ctx, cancel := context.WithTimeout(ctx, mountedNVMeReconcileTimeout)
+	defer cancel()
 	unlock, err := s.volumeOps.lock(ctx, volumeID)
 	if err != nil {
 		return false, mountedNVMeReconcileOutcome{}, err
