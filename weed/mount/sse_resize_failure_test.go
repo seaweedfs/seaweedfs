@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 func TestCSISSECreateUsesAcknowledgedRevision(t *testing.T) {
@@ -312,4 +314,35 @@ func TestCSISSEUnreachableGatewayResize(t *testing.T) {
 	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abcdef" {
 		t.Fatalf("published %q", data)
 	}
+}
+
+func TestCSISSEResizeAdoptsNewerOwnerRevision(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	if _, st := w.Write(nil, &in, []byte("abcdef")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	before := g.postCalls.Load()
+	var peer *filer_pb.Entry
+	f.beforeLookup = func() {
+		if peer != nil || g.postCalls.Load() == before {
+			return
+		}
+		// A peer's write lands between the shrink's commit and its readback.
+		peer = f.stored(path)
+		peer.CommitTsNs += 10
+		delete(peer.Extended, s3_constants.MountSSES3UploadKey)
+		f.put(path, peer)
+	}
+	if st := w.resizeCSIEncryptedFile(t.Context(), fh, 3); st != fuse.OK || peer == nil {
+		t.Fatalf("resize = %v, peer write injected %t", st, peer != nil)
+	}
+	f.beforeLookup = nil
+	if fh.sseStage != nil || fh.GetEntry().CommitTsNs != peer.CommitTsNs {
+		t.Fatalf("stage %v, handle revision %d: want the owner's revision %d", fh.sseStage != nil, fh.GetEntry().CommitTsNs, peer.CommitTsNs)
+	}
+	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
 }
