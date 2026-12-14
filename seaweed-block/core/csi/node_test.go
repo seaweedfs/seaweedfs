@@ -27,6 +27,7 @@ type mockISCSIUtil struct {
 	multipathDeviceResult string
 	multipathDeviceErr    error
 	loggedIn              map[string]bool
+	afterLogin            func() // runs after a successful Login
 	calls                 []string
 }
 
@@ -50,6 +51,9 @@ func (m *mockISCSIUtil) Login(_ context.Context, iqn, portal string) error {
 		return m.loginErr
 	}
 	m.loggedIn[iqn+"@"+portal] = true
+	if m.afterLogin != nil {
+		m.afterLogin()
+	}
 	return nil
 }
 
@@ -118,6 +122,7 @@ type mockNVMeUtil struct {
 	pathStates                map[string]string // path key -> state; "live" when absent
 	calls                     []string
 	connectTransports         []FrontendTransport
+	afterConnect              func() // runs after Connect, whatever its result
 }
 
 func newMockNVMeUtil() *mockNVMeUtil {
@@ -131,6 +136,9 @@ func newMockNVMeUtil() *mockNVMeUtil {
 }
 
 func (m *mockNVMeUtil) Connect(_ context.Context, transport FrontendTransport, addr, nqn string) error {
+	if m.afterConnect != nil {
+		defer m.afterConnect()
+	}
 	m.calls = append(m.calls, "connect:"+addr+":"+nqn)
 	m.connectTransports = append(m.connectTransports, transport)
 	if m.connectErr != nil {
@@ -992,6 +1000,7 @@ func TestNodeStage_NVMeCleansUpConnectWhenMountFails(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol": "nvme",
 			"nvmeAddr": "127.0.0.1:4420",
@@ -1127,6 +1136,7 @@ func TestPhase166_NodeStageRollsBackControllerCreatedByFailedConnect(t *testing.
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":      "nvme",
 			"nvmeTransport": "rdma",
@@ -1788,6 +1798,7 @@ func TestNodeStage_FailsClosedOnStaleLoggedInSessionWithoutStagedIdentity(t *tes
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",
@@ -1852,6 +1863,7 @@ func TestNodeStage_CleansUpLoginWhenMountFails(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",
@@ -1906,6 +1918,7 @@ func TestNodeStage_CleansUpLoginWhenGetDeviceFails(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",
@@ -1940,6 +1953,7 @@ func TestNodeStage_CleansUpLoginWhenCreateStagingDirFails(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: filepath.Join(parentFile, "staging"),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",

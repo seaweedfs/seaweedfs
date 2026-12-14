@@ -6,6 +6,7 @@ import (
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"strings"
 	"testing"
 )
 
@@ -155,4 +156,60 @@ func replicatedStageRequest(t *testing.T, proto string) *csipb.NodeStageVolumeRe
 	return &csipb.NodeStageVolumeRequest{
 		VolumeId: "v1", StagingTargetPath: t.TempDir(), VolumeCapability: testVolumeCapability(),
 		VolumeContext: map[string]string{"replicationFactor": "3"}, PublishContext: pub}
+}
+
+// A fresh replicated stage never disconnects or logs out anything at any step:
+// not after a failed connect or login, not after a failed device lookup or
+// mount, and not when another replica's path or session arrives beside its own
+// connect (then it refuses and leaves it).
+func TestReplicatedStageNeverDropsAPathAtAnyStep(t *testing.T) {
+	const nqn, iqn = "nqn.2026-05.io.seaweedfs:v1", "iqn.2026-05.example.v3:v1"
+	for _, c := range []struct {
+		name, proto string
+		setup       func(mi *mockISCSIUtil, mn *mockNVMeUtil, mm *mockMountUtil)
+		refused     bool
+	}{
+		{"nvme connect fails after making its path", transportNVMe, func(_ *mockISCSIUtil, mn *mockNVMeUtil, _ *mockMountUtil) {
+			mn.connectErr, mn.connectCreatesPathOnError = errors.New("connect timed out"), true
+		}, false},
+		{"nvme device lookup fails", transportNVMe, func(_ *mockISCSIUtil, mn *mockNVMeUtil, _ *mockMountUtil) {
+			mn.getDeviceErr = errors.New("no namespace")
+		}, false},
+		{"nvme mount fails", transportNVMe, func(_ *mockISCSIUtil, _ *mockNVMeUtil, mm *mockMountUtil) {
+			mm.formatAndMountErr = errors.New("mkfs failed")
+		}, false},
+		{"nvme another replica's path arrives beside the connect", transportNVMe, func(_ *mockISCSIUtil, mn *mockNVMeUtil, _ *mockMountUtil) {
+			mn.afterConnect = func() { mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4420")] = true }
+		}, true},
+		{"iscsi login fails", transportISCSI, func(mi *mockISCSIUtil, _ *mockNVMeUtil, _ *mockMountUtil) {
+			mi.loginErr = errors.New("login failed")
+		}, false},
+		{"iscsi device lookup fails", transportISCSI, func(mi *mockISCSIUtil, _ *mockNVMeUtil, _ *mockMountUtil) {
+			mi.getDeviceErr = errors.New("no device")
+		}, false},
+		{"iscsi mount fails", transportISCSI, func(_ *mockISCSIUtil, _ *mockNVMeUtil, mm *mockMountUtil) {
+			mm.formatAndMountErr = errors.New("mkfs failed")
+		}, false},
+		{"iscsi another replica's session arrives beside the login", transportISCSI, func(mi *mockISCSIUtil, _ *mockNVMeUtil, _ *mockMountUtil) {
+			mi.afterLogin = func() { mi.loggedIn[iqn+"@127.0.0.1:3260"] = true }
+		}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			c.setup(mi, mn, mm)
+			ns := newTestNodeWithNVMe(mi, mn, mm)
+			_, err := ns.NodeStageVolume(context.Background(), replicatedStageRequest(t, c.proto))
+			if err == nil {
+				t.Fatal("stage: want an error")
+			}
+			if c.refused && status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("stage: err=%v, want FailedPrecondition", err)
+			}
+			for _, call := range append(mi.calls, mn.calls...) {
+				if strings.HasPrefix(call, "disconnect") || strings.HasPrefix(call, "logout:") {
+					t.Fatalf("a replicated stage dropped a path: %v", append(mi.calls, mn.calls...))
+				}
+			}
+		})
+	}
 }
