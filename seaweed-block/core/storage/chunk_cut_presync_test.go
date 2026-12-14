@@ -142,7 +142,7 @@ func TestALoadedCutWhileTheFlusherDrainsHasABoundedTail(t *testing.T) {
 			started := s.flusher.instr.cyclesStarted.Load()
 			s.flusher.Notify()
 			// While a flusher cycle runs, wait for it to reach the held pass
-			// (it is held) or to end, read from the flusher's own state
+			// (it is held) or to end, read from the flusher's own counters
 			// rather than a fixed window, bounded so a stuck cycle fails the
 			// setup instead of hanging it. With no cycle running, give one
 			// 20 ms to start, as before.
@@ -153,7 +153,12 @@ func TestALoadedCutWhileTheFlusherDrainsHasABoundedTail(t *testing.T) {
 					overlapped.Add(1) // proof: the cycle reached the held pass and was held
 					break
 				}
-				if i.cycleStartNanos.Load() == 0 && (i.cyclesStarted.Load() > started || time.Now().After(grace)) {
+				// Starts, then completions: every cycle counts its start before
+				// its completion, so done >= st means every cycle started up to
+				// st has ended (one loaded state, whatever starts in between).
+				st := i.cyclesStarted.Load()
+				done := i.cyclesSucceeded.Load() + i.cyclesFailed.Load()
+				if done >= st && (st > started || time.Now().After(grace)) {
 					break // the cycle this Notify started has ended, or none started
 				}
 				time.Sleep(time.Millisecond)
