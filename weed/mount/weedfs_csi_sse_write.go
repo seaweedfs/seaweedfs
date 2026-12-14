@@ -471,8 +471,10 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 
 // A publication whose reply was lost can commit after the lookup that found
 // none. The stage holds its bytes and every later write, so continue from it.
+// A later content change keeps the marker but drops the gateway's digest.
 func rebaseOnPriorCSIPublication(stage *sseCSIStage, ack *filer_pb.Entry) bool {
-	if ack.GetAttributes().GetInode() != stage.baseInode || !slices.Contains(stage.priorIDs, string(ack.Extended[s3_constants.MountSSES3UploadKey])) {
+	if ack.GetAttributes().GetInode() != stage.baseInode || !slices.Contains(stage.priorIDs, string(ack.Extended[s3_constants.MountSSES3UploadKey])) ||
+		(len(ack.GetAttributes().GetMd5()) == 0 && len(ack.Extended[s3_constants.ExtETagKey]) == 0) {
 		return false
 	}
 	stage.base, stage.baseETag = ack, sseCSIBaseETag(ack, filer.FileSize(ack))
