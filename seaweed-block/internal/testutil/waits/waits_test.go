@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -254,5 +255,25 @@ func TestAbsentFailsWhenTheContextEndsDuringTheLastProbe(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v; a window whose context ended was reported held", err)
+	}
+}
+
+// A teardown callback that ends its goroutine (t.Fatal does, through
+// runtime.Goexit) does not stop the older callbacks.
+func TestTeardownRunsOlderCallbacksAfterOneExits(t *testing.T) {
+	ft := &fakeTB{}
+	f := NewFixture(ft)
+	older := false
+	f.Cleanup(func() { older = true })
+	f.Cleanup(func() { runtime.Goexit() })
+	done := make(chan struct{})
+	go func() { defer close(done); ft.end() }()
+	ctx, cancel := Deadline(t, context.Background(), 10*time.Second)
+	defer cancel()
+	if err := Closed(ctx, "teardown", done); err != nil {
+		t.Fatal(err)
+	}
+	if !older {
+		t.Fatal("an older teardown callback did not run after a newer one exited")
 	}
 }
