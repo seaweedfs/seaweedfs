@@ -1621,11 +1621,11 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 	}
 	garbage = append(garbage, coveredChunks...)
 
-	if newEntry.Attributes != nil {
+	if newEntry.Attributes != nil || expectedCollection != "" {
 		so, detectErr := fs.detectStorageOption(ctx, fullpath,
 			"",
 			"",
-			newEntry.Attributes.TtlSec,
+			newEntry.GetAttributes().GetTtlSec(),
 			"",
 			"",
 			"",
@@ -1643,7 +1643,7 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 		// A read-only path has no storage option to fold into. A flat list,
 		// like a failed fold, is still a correct entry, and the store rejects
 		// it by name if it cannot hold one this size.
-		if detectErr == nil {
+		if newEntry.Attributes != nil && detectErr == nil {
 			if filer.SyncWrite(ctx) {
 				so.Fsync = true
 			}
