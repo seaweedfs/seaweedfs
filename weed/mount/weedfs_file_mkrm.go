@@ -182,6 +182,7 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 			entryFullPath, entry.Attributes.Uid, entry.Attributes.Gid, entry.Attributes.FileMode)
 		return fuse.Status(syscall.EEXIST)
 	}
+
 	inode := wfs.inodeToPath.Lookup(entryFullPath, entry.Attributes.Crtime, false, len(entry.HardLinkId) > 0, entry.Attributes.Inode, true)
 	defer func() {
 		// The kernel gets no entry with an error, so it never forgets this lookup.
@@ -193,20 +194,28 @@ func (wfs *WFS) openExistingForCreate(ctx context.Context, in *fuse.CreateIn, en
 	if status != fuse.OK {
 		return status
 	}
+
 	if in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
-		if code := wfs.truncateEntry(ctx, entryFullPath, entry); code != fuse.OK {
+		var code fuse.Status
+		if wfs.option.SSES3CSIWrite {
+			code = wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0)
+		} else {
+			code = wfs.truncateEntry(ctx, entryFullPath, entry)
+		}
+		if code != fuse.OK {
 			wfs.ReleaseHandle(openFh)
 			return code
 		}
+		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
 		entry = fileHandle.GetEntry().GetEntry()
+	} else {
+		wfs.outputPbEntry(&out.EntryOut, inode, entry)
 	}
-	// As Open, after the truncate, which drops an encryption with the content.
 	openFlags, sseStatus := wfs.encryptedOpenFlags(fileHandle, in.Flags)
 	if sseStatus != fuse.OK {
 		wfs.ReleaseHandle(openFh)
 		return sseStatus
 	}
-	wfs.outputPbEntry(&out.EntryOut, inode, entry)
 	out.Fh = uint64(openFh)
 	out.OpenFlags = openFlags
 	wfs.reportOpenPath(in.Flags, entryFullPath, entry)
