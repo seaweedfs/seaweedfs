@@ -173,8 +173,9 @@ sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1
 
 The data stays in `./swb-mini`. `mini` prints the `--reuse` command that starts the same trial again.
 
-**Next.** A restore into a new volume does not run inside `mini` in v1.1.x. To restore your snapshot, follow
-[standalone deployment](docs/standalone-deployment.md#restoring-a-snapshot-into-a-new-volume). For services, a
+**Next.** A restore into a new volume does not run inside `mini` in v1.1.x, and the trial's snapshot cannot be
+restored outside it: `mini` rewrites its cluster spec at every start, so a restore target cannot be added. Restores
+run in a [standalone deployment](docs/standalone-deployment.md#restoring-a-snapshot-into-a-new-volume). For services, a
 second host and a planned move: [operations manual](docs/operations-manual.md#appendix-b-two-hosts-and-a-planned-move).
 
 ## How it works
