@@ -1,0 +1,273 @@
+package mount
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+)
+
+func TestSSES3PutFile(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "writer")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+	for _, old := range []string{"", `"old"`} {
+		calls := 0
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			body, err := io.ReadAll(r.Body)
+			if err != nil || string(body) != "fixture" || r.Method != "PUT" || r.URL.Path != "/bucket/alice/file" ||
+				r.Header.Get("X-Amz-Server-Side-Encryption") != "AES256" || !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+				t.Errorf("invalid signed PUT %s %s, body %q, read error %v", r.Method, r.URL.Path, body, err)
+			}
+			if r.Header.Get("If-Match") != old || ((r.Header.Get("If-None-Match") == "*") != (old == "")) {
+				t.Error("lost conditional publication")
+			}
+			w.Header().Set("ETag", `"new"`)
+			w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+		}))
+		reader := gatewayReader(t, "/buckets/bucket", server.URL)
+		reader.cfg.HTTPClient = server.Client()
+		root := "/buckets/bucket/alice"
+		for _, invalid := range []string{root, root + "/../bob/file", root + "2/file"} {
+			if _, err := reader.putFileWithPlacement(context.Background(), root, invalid, old, "", 0, bytes.NewReader(nil), 0); err == nil {
+				t.Errorf("accepted %q outside mount", invalid)
+			}
+		}
+		for _, invalid := range []string{"*", `W/"value"`, `"old","other"`} {
+			if _, err := reader.putFileWithPlacement(context.Background(), root, root+"/file", invalid, "", 0, bytes.NewReader(nil), 0); err == nil {
+				t.Errorf("accepted invalid replacement condition %q", invalid)
+			}
+		}
+		etag, err := reader.putFileWithPlacement(context.Background(), root, root+"/file", old, "", 0, strings.NewReader("fixture"), 7)
+		server.Close()
+		if err != nil || etag != `"new"` || calls != 1 {
+			t.Fatalf("PUT returned %q, %v; received %d requests", etag, err, calls)
+		}
+	}
+}
+
+func TestSSES3MountPrefix(t *testing.T) {
+	ctx := context.Background()
+	for _, invalid := range []string{"/buckets", "/buckets/b", "/outside/items", "buckets/a", "/buckets/a/../b", "/buckets/a//user"} {
+		if _, err := NewSSES3ReaderForMount(ctx, "/buckets", invalid, "https://gateway.test"); err == nil {
+			t.Errorf("accepted mount path %q", invalid)
+		}
+	}
+	for _, endpoint := range []string{"", "http://gateway.test", "https://", "https://user@gateway.test", "https://gateway.test?redirect"} {
+		if _, err := NewSSES3ReaderForMount(ctx, "/buckets", "/buckets/b/user", endpoint); err == nil {
+			t.Errorf("accepted invalid write gateway %q", endpoint)
+		}
+	}
+	r, err := NewSSES3ReaderForMount(ctx, "/buckets", "/buckets/b/user", "https://gateway.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key, ok := r.objectKey("/buckets/b/user/item"); !ok || key != "user/item" {
+		t.Fatalf("object key = %q, %v", key, ok)
+	}
+	for _, invalid := range []string{"/buckets/b/user2/item", "/buckets/b/user/../other", "/buckets/b/user"} {
+		if _, ok := r.objectKey(invalid); ok {
+			t.Errorf("accepted object outside mounted directory: %q", invalid)
+		}
+	}
+}
+
+// The configured gateway remains the only destination for a write body,
+// including same-host redirects.
+func TestSSES3PutFileRejectsRedirect(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "writer")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+	t.Setenv("AWS_REGION", "us-east-1")
+	for _, status := range []int{307, 308} {
+		t.Run(http.StatusText(status)+"-cross-host", func(t *testing.T) {
+			var redirected atomic.Int32
+			next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				redirected.Add(1)
+				w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+				w.Header().Set("ETag", `"other"`)
+			}))
+			defer next.Close()
+			gw := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, next.URL, status)
+			}))
+			defer gw.Close()
+			reader := gatewayReader(t, "/buckets/bucket", gw.URL)
+			reader.cfg.HTTPClient = gw.Client()
+			_, err := reader.putFileWithPlacement(t.Context(), "/buckets/bucket/alice", "/buckets/bucket/alice/file", "", "", 0, strings.NewReader("fixture"), 7)
+			if err == nil || redirected.Load() != 0 {
+				t.Fatalf("unexpected redirect: %v, alternate requests=%d", err, redirected.Load())
+			}
+		})
+		t.Run(http.StatusText(status)+"-same-host", func(t *testing.T) {
+			var redirected atomic.Int32
+			gw := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/redirected" {
+					redirected.Add(1)
+					w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+					w.Header().Set("ETag", `"other"`)
+					return
+				}
+				http.Redirect(w, r, "/redirected", status)
+			}))
+			defer gw.Close()
+			reader := gatewayReader(t, "/buckets/bucket", gw.URL)
+			reader.cfg.HTTPClient = gw.Client()
+			_, err := reader.putFileWithPlacement(t.Context(), "/buckets/bucket/alice", "/buckets/bucket/alice/file", "", "", 0, strings.NewReader("fixture"), 7)
+			if err == nil || redirected.Load() != 0 {
+				t.Fatalf("unexpected same-host redirect: %v, redirected=%d", err, redirected.Load())
+			}
+		})
+	}
+}
+
+func TestSSES3PutFileChecksBodyLength(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "writer")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+	t.Setenv("AWS_REGION", "us-east-1")
+	var calls atomic.Int32
+	gw := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || len(body) != 0 {
+			t.Errorf("empty PUT got %d bytes: %v", len(body), err)
+		}
+		w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+		w.Header().Set("ETag", `"empty"`)
+	}))
+	defer gw.Close()
+	reader := gatewayReader(t, "/buckets/bucket", gw.URL)
+	reader.cfg.HTTPClient = gw.Client()
+	write := func(value string, n int64) (string, error) {
+		return reader.putFileWithPlacement(t.Context(), "/buckets/bucket", "/buckets/bucket/empty", "", "", 0, strings.NewReader(value), n)
+	}
+	if _, err := write("unexpected", 0); err == nil {
+		t.Error("accepted body longer than declared")
+	}
+	if _, err := write("", 1); err == nil {
+		t.Error("accepted body shorter than declared")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("sent %d mismatched requests", calls.Load())
+	}
+	if etag, err := write("", 0); err != nil || etag != `"empty"` || calls.Load() != 1 {
+		t.Fatalf("empty encrypted write: %q %v, requests=%d", etag, err, calls.Load())
+	}
+}
+
+func TestSSES3PutFileWithPlacementSuccess(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "writer")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+	t.Setenv("AWS_REGION", "us-east-1")
+	payload := "encrypted payload"
+	sum := sha256.Sum256([]byte(payload))
+	wantChecksum := base64.StdEncoding.EncodeToString(sum[:])
+
+	var calls atomic.Int32
+	gw := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != payload {
+			t.Errorf("body = %q, err = %v", body, err)
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/bucket/alice/file" ||
+			r.URL.Query().Get("weed-mount-sse-s3") != "tenant-a" ||
+			r.URL.Query().Get("weed-mount-inode") != "42" ||
+			len(r.URL.Query()) != 2 ||
+			r.Header.Get("If-Match") != `"old"` ||
+			r.Header.Get("X-Amz-Server-Side-Encryption") != "AES256" ||
+			r.Header.Get("X-Amz-Checksum-Sha256") != wantChecksum ||
+			!strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+			t.Errorf("unexpected mount placement POST: %s %s headers=%v", r.Method, r.URL.RequestURI(), r.Header)
+		}
+		w.Header().Set("ETag", `"new"`)
+		w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+	}))
+	defer gw.Close()
+
+	reader := gatewayReader(t, "/buckets/bucket", gw.URL)
+	reader.cfg.HTTPClient = gw.Client()
+	const root = "/buckets/bucket/alice"
+	if _, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", `"old"`, "", 42, strings.NewReader(payload), int64(len(payload))); err == nil || calls.Load() != 0 {
+		t.Fatalf("inode without collection: err=%v, calls=%d", err, calls.Load())
+	}
+	etag, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", `"old"`, "tenant-a", 42, strings.NewReader(payload), int64(len(payload)))
+	if err != nil || etag != `"new"` || calls.Load() != 1 {
+		t.Fatalf("putFileWithPlacement = %q, %v; calls=%d", etag, err, calls.Load())
+	}
+}
+
+func TestSSES3PutFileInCollectionNeverFallsBack(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "writer")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+	t.Setenv("AWS_REGION", "us-east-1")
+	var calls atomic.Int32
+	gw := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodPost || r.URL.RawQuery != "weed-mount-sse-s3=tenant-a" ||
+			r.URL.Path != "/bucket/alice/file" || r.Header.Get("If-None-Match") != "*" ||
+			!strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+			t.Errorf("expected signed, conditional POST with placement assertion, got %s %s", r.Method, r.URL.RequestURI())
+		}
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	defer gw.Close()
+	reader := gatewayReader(t, "/buckets/bucket", gw.URL)
+	reader.cfg.HTTPClient = gw.Client()
+	const root = "/buckets/bucket/alice"
+	if _, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", "", "tenant-a", 0, strings.NewReader("test"), 4); err == nil || calls.Load() != 1 {
+		t.Fatalf("unsupported gateway: %v, calls=%d", err, calls.Load())
+	}
+}
+
+func TestSSES3PutFileEvictsDeadGateway(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "writer")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+	t.Setenv("AWS_REGION", "us-east-1")
+
+	dead := httptest.NewTLSServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+
+	live := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"live"`)
+		w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+	}))
+	defer live.Close()
+
+	var mu sync.Mutex
+	currentEndpoint := deadURL
+
+	reader := gatewayReader(t, "/buckets/bucket", deadURL)
+	reader.cfg.HTTPClient = live.Client()
+	reader.cfg.Retryer = func() aws.Retryer { return aws.NopRetryer{} }
+	reader.endpoints = func(context.Context) ([]string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return []string{currentEndpoint}, nil
+	}
+
+	const root = "/buckets/bucket/alice"
+	if _, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", `"old"`, "tenant-a", 7, strings.NewReader("abc"), 3); err == nil {
+		t.Fatal("expected dead gateway write to fail")
+	}
+
+	mu.Lock()
+	currentEndpoint = live.URL
+	mu.Unlock()
+
+	etag, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", `"old"`, "tenant-a", 7, strings.NewReader("abc"), 3)
+	if err != nil || etag != `"live"` {
+		t.Fatalf("write after gateway recovery = %q, %v; want %q, nil", etag, err, `"live"`)
+	}
+}
