@@ -131,3 +131,22 @@ func TestCSISSEStagePeerMetadataKeepsPrivilegesCleared(t *testing.T) {
 		t.Error("stage base must keep the stored mode for the conditional publish")
 	}
 }
+
+func TestCSISSEStageOlderAckKeepsNewerPeerMode(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+		t.Fatal(code)
+	}
+	ack := f.stored(path)
+	ack.Attributes.FileMode = 0600
+	ack.CommitTsNs++
+	peer := proto.Clone(ack).(*filer_pb.Entry)
+	peer.Attributes.FileMode = 0604
+	peer.CommitTsNs++
+	w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: peer, TsNs: 10001})
+	w.retainAcknowledgedAttributes(path, ack, func(live, acked *filer_pb.Entry) { live.Attributes.FileMode = acked.Attributes.FileMode })
+	if got := fh.entry.Entry.Attributes.FileMode; got != 0604 {
+		t.Errorf("mode %o, want the newer peer mode 604", got)
+	}
+}
