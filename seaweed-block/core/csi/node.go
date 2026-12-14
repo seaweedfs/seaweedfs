@@ -74,6 +74,9 @@ type MountUtil interface {
 	BindMount(ctx context.Context, source, target string, readOnly bool) error
 	Unmount(ctx context.Context, target string) error
 	IsMounted(ctx context.Context, target string) (bool, error)
+	// DeviceMountPoints lists where the block device, or a partition of it,
+	// is mounted in this mount namespace; an unreadable source is an error.
+	DeviceMountPoints(ctx context.Context, device string) ([]string, error)
 }
 
 type stagedVolumeInfo struct {
@@ -350,6 +353,9 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 	if mnt := req.GetVolumeCapability().GetMount(); mnt != nil && mnt.FsType != "" {
 		fsType = mnt.FsType
 	}
+	if err := s.refuseDeviceMountedElsewhere(ctx, volumeID, replicationFactor, device); err != nil {
+		return nil, err
+	}
 	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType); err != nil {
 		return nil, status.Errorf(codes.Internal, "format and mount: %v", err)
 	}
@@ -543,6 +549,9 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	fsType := "ext4"
 	if mnt := req.GetVolumeCapability().GetMount(); mnt != nil && mnt.FsType != "" {
 		fsType = mnt.FsType
+	}
+	if err := s.refuseDeviceMountedElsewhere(ctx, volumeID, replicationFactor, device); err != nil {
+		return nil, err
 	}
 	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType); err != nil {
 		return nil, status.Errorf(codes.Internal, "format and mount: %v", err)

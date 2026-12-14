@@ -241,3 +241,26 @@ func replicatedPathsAdmit(paths []NVMeConnectedPath, addr string, transport Fron
 	}
 	return !final || p.State == "live"
 }
+
+// refuseDeviceMountedElsewhere is asked before a fresh stage of a replicated
+// volume formats and mounts its device: a device (or partition) already
+// mounted on this node belongs to another staging path the node may no
+// longer remember (a plugin restart), so the stage is refused, touching
+// nothing; a mount table that cannot be read refuses too.
+func (s *NodeServer) refuseDeviceMountedElsewhere(ctx context.Context, volumeID, replicationFactor, device string) error {
+	if singleReplicaVolume(replicationFactor) {
+		return nil
+	}
+	points, err := s.mountUtil.DeviceMountPoints(ctx, device)
+	if err != nil {
+		return status.Errorf(codes.FailedPrecondition,
+			"volume %s (replicationFactor=%q): cannot tell whether device %s is already mounted (%v); stage refused",
+			volumeID, replicationFactor, device, err)
+	}
+	if len(points) > 0 {
+		return status.Errorf(codes.FailedPrecondition,
+			"volume %s (replicationFactor=%q): device %s is already mounted at %v on this node; unstage it there before staging the volume again",
+			volumeID, replicationFactor, device, points)
+	}
+	return nil
+}
