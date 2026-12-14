@@ -47,7 +47,7 @@ func TestGatewayEncryptedReplacement(t *testing.T) {
 	rand.Read(original)
 	rand.Read(changed)
 	write := func(payload []byte, etag string) (string, error) {
-		return reader.putFileWithPlacement(ctx, root+"/"+prefix, root+"/"+key, etag, "", 0, bytes.NewReader(payload), int64(len(payload)))
+		return reader.putMountFile(ctx, root+"/"+prefix, root+"/"+key, etag, "", 0, bytes.NewReader(payload), int64(len(payload)), nil)
 	}
 	base, err := write(original, "")
 	if err != nil {
@@ -171,7 +171,7 @@ func TestGatewayEncryptedWriteSizes(t *testing.T) {
 			object := &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: &key}
 			payload := make([]byte, length)
 			rand.Read(payload)
-			etag, err := reader.putFileWithPlacement(ctx, root+"/"+prefix, root+"/"+key, "", "", 0, bytes.NewReader(payload), int64(length))
+			etag, err := reader.putMountFile(ctx, root+"/"+prefix, root+"/"+key, "", "", 0, bytes.NewReader(payload), int64(length), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -219,7 +219,7 @@ func TestGatewayMountedCollectionWrite(t *testing.T) {
 	key := prefix + "/collection-client-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	data := make([]byte, 65539)
 	rand.Read(data)
-	if _, err = reader.putFileWithPlacement(ctx, root+"/"+prefix, root+"/"+key, "", collection, 0, bytes.NewReader(data), int64(len(data))); err != nil {
+	if _, err = reader.putMountFile(ctx, root+"/"+prefix, root+"/"+key, "", collection, 0, bytes.NewReader(data), int64(len(data)), nil); err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
