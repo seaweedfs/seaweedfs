@@ -527,6 +527,50 @@ func TestLogCollectFindsCredentialsInProcessEnvironment(t *testing.T) {
 	}
 }
 
+// An environment credential too short or too ordinary to mask everywhere
+// (short punctuation, short digits, a common word) cannot be redacted from
+// free text: every artifact is withheld, never the credential written.
+func TestLogCollectUnmaskableEnvironmentCredentialWithholdsEveryArtifact(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	product := filepath.Join(t.TempDir(), "blockvolume")
+	if err := os.Symlink(exe, product); err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"#$%", "86420", "true"} {
+		child := exec.Command(product, "-test.run=^TestLogCollectArgumentHelper$", "--", "--iscsi-chap-username", "u1")
+		child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1", "SW_BLOCK_ISCSI_CHAP_SECRET="+secret)
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitForProcessArg(t, child.Process.Pid, "--iscsi-chap-username")
+		addr, closeMaster := startInspectionMaster(t)
+		dir := t.TempDir()
+		file := filepath.Join(dir, "daemon.log")
+		bundle := filepath.Join(dir, "bundle")
+		os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" chap="+secret+" again "+secret+"\n"), 0600)
+		var out, errout bytes.Buffer
+		code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s' -pid %d", bundle, file, child.Process.Pid)}, &out, &errout)
+		closeMaster()
+		_ = child.Process.Kill()
+		_ = child.Wait()
+		if code != 3 || !strings.Contains(out.String(), "redaction not proven") {
+			t.Fatalf("%q: exit %d %q %s", secret, code, &out, &errout)
+		}
+		entries, err := os.ReadDir(bundle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.Name() != "manifest.json" {
+				t.Errorf("%q: artifact %s written although the credential cannot be masked", secret, e.Name())
+			}
+		}
+	}
+}
+
 // A selected process that is gone cannot show its credentials, while its
 // earlier logs may still carry them: the source is unproven.
 func TestLogCollectGonePIDWithholdsEveryArtifact(t *testing.T) {
