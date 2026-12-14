@@ -67,8 +67,8 @@ type BlockExecutor struct {
 	// from creating a new resident timer after Stop snapshots the
 	// registry.
 	walShippersStopped bool
-	// emittedMu guards emitted, the per-replica frame counters (a leaf lock,
-	// never held with walShipperMu); see EmittedFramesCounter.
+	// emittedMu guards emitted, the per-replica frame counters; see
+	// EmittedFrames. A leaf lock: nothing is taken while it is held.
 	emittedMu sync.Mutex
 	emitted   map[string]*atomic.Uint64
 }
@@ -129,7 +129,7 @@ type walShipperEntry struct {
 	// emitted counts the frames written on the wire to this replica (a
 	// write that returned nil); a frame dropped for want of a connection
 	// does not count. It is the executor's counter for the replica
-	// (emittedCounter), shared with readers that resolved it.
+	// (EmittedFrames), shared with readers that resolved it.
 	emitted *atomic.Uint64
 
 	emitCtxMu   sync.Mutex
@@ -924,22 +924,12 @@ func (e *BlockExecutor) PublishDegraded(replicaID string, reason string) {
 	log.Printf("executor: publish degraded for %s: %s", replicaID, reason)
 }
 
-// EmittedFrames is the number of frames written on the wire to replicaID (a
+// EmittedFrames is replicaID's counter of frames written on the wire (a
 // frame dropped for want of a connection does not count): a mark of
-// shipping progress, compared only for change. It takes no lock a shipper's
-// work holds (only emittedMu, a leaf).
-func (e *BlockExecutor) EmittedFrames(replicaID string) uint64 {
-	return e.emittedCounter(replicaID).Load()
-}
-
-// EmittedFramesCounter is replicaID's frame counter, for a reader that
-// resolves it once and then loads it without any lock (the peer queue reads
-// it while holding its own lock). It lives as long as the executor.
-func (e *BlockExecutor) EmittedFramesCounter(replicaID string) *atomic.Uint64 {
-	return e.emittedCounter(replicaID)
-}
-
-func (e *BlockExecutor) emittedCounter(replicaID string) *atomic.Uint64 {
+// shipping progress, compared only for change. It lives as long as the
+// executor, so a reader can resolve it once and then load it without any
+// lock (the peer queue loads it while holding its own lock).
+func (e *BlockExecutor) EmittedFrames(replicaID string) *atomic.Uint64 {
 	e.emittedMu.Lock()
 	defer e.emittedMu.Unlock()
 	if e.emitted == nil {
@@ -976,7 +966,7 @@ func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 		return entry.shipper
 	}
 
-	entry := &walShipperEntry{emitted: e.emittedCounter(replicaID)}
+	entry := &walShipperEntry{emitted: e.EmittedFrames(replicaID)}
 	emit := func(kind EmitKind, lba uint32, lsn uint64, data []byte) error {
 		entry.emitCtxMu.Lock()
 		conn := entry.emitConn
