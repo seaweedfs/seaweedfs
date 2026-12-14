@@ -66,7 +66,6 @@ func (s *BlockStore) Write(lba uint32, data []byte) (lsn uint64, err error) {
 	return lsn, nil
 }
 
-// Read retrieves a block. Returns zeros if never written.
 // RewriteBlock appends the current bytes of lba as a new entry, under the
 // store lock every Write takes (atomic against every write).
 //
@@ -94,6 +93,7 @@ func (s *BlockStore) RewriteBlock(_ context.Context, lba uint32, expect uint64) 
 	return lsn, append([]byte(nil), cp...), nil
 }
 
+// Read retrieves a block. Returns zeros if never written.
 func (s *BlockStore) Read(lba uint32) ([]byte, error) {
 	if lba >= s.numBlocks {
 		return nil, fmt.Errorf("storage: LBA %d out of range", lba)

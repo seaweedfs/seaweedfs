@@ -170,13 +170,9 @@ func newPeerWorkQueueWithOps(peerID string, depth int, ops peerWorkQueueOps) *pe
 	return q
 }
 
-func (q *peerWorkQueue) enqueueWrite(write LocalWrite, result chan<- peerWorkResult) (int, error) {
-	return q.enqueueWriteContext(context.Background(), write, result)
-}
-
-// enqueueWriteContext is enqueueWrite, and a wait for a slot ends with ctx's
-// error when ctx ends (the peer is not degraded).
-func (q *peerWorkQueue) enqueueWriteContext(ctx context.Context, write LocalWrite, result chan<- peerWorkResult) (int, error) {
+// enqueueWrite queues a write; a wait for a slot ends with ctx's error when
+// ctx ends (the peer is not degraded).
+func (q *peerWorkQueue) enqueueWrite(ctx context.Context, write LocalWrite, result chan<- peerWorkResult) (int, error) {
 	return q.enqueue(ctx, peerWork{kind: peerWorkWrite, write: write, result: result})
 }
 
