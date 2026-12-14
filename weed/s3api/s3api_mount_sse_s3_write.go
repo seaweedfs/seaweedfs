@@ -211,7 +211,7 @@ func preserveMountResponseMetadata(r *http.Request, entry, base *filer_pb.Entry)
 }
 
 func mountCommitTime(resp *filer_pb.CreateEntryResponse) int64 {
-	if ts := resp.GetMetadataEvent().GetTsNs(); ts > 0 {
+	if ts := resp.GetMetadataEvent().GetMutationTsNs(); ts > 0 {
 		return ts
 	}
 	return resp.GetLogTsNs()
