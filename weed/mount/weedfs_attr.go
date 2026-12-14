@@ -64,6 +64,13 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 
 func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut) (code fuse.Status) {
 
+	if _, sizeSet := input.GetSize(); !sizeSet && wfs.option.SSES3CSIWrite {
+		ctx, cancelFunc := ctxFromCancel(cancel)
+		defer cancelFunc()
+		if st := wfs.flushOpenCSIHandle(ctx, input.NodeId); st != fuse.OK {
+			return st
+		}
+	}
 	// Check quota including uncommitted writes for real-time enforcement
 	if wfs.IsOverQuotaWithUncommitted() {
 		return fuse.Status(syscall.ENOSPC)

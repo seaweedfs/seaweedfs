@@ -567,7 +567,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	glog.V(4).Infof("dir Rename %s => %s", oldPath, newPath)
 
 	// Held before the DLM locks, the order a create below it takes them in.
-	if oldEntry != nil && oldEntry.IsDirectory {
+	if wfs.option.SSES3CSIWrite || (oldEntry != nil && oldEntry.IsDirectory) {
 		defer wfs.lockDirRename(oldPath)()
 	}
 
@@ -852,7 +852,7 @@ func (wfs *WFS) lockRenamePublication(oldPath, newPath util.FullPath, below ...u
 	}
 }
 
-// publishHandlesBelow publishes the deferred creates of the handles open below
+// publishHandlesBelow publishes deferred creates and staged SSE writes below
 // dir and waits for their queued flushes, as Rename does for a file it moves.
 // It returns the names of the handles below dir, for the rename to hold.
 func (wfs *WFS) publishHandlesBelow(dir util.FullPath) ([]util.FullPath, fuse.Status) {
@@ -874,7 +874,7 @@ func (wfs *WFS) publishHandlesBelow(dir util.FullPath) ([]util.FullPath, fuse.St
 		// closed meanwhile is left to its queued flush, waited for below. The
 		// handle is held open across the flush, so a release meanwhile leaves
 		// it, or its drain, to this one.
-		if wfs.deferredCreatePending(fh) {
+		if wfs.deferredCreatePending(fh) || fh.hasDirtySSEStage() {
 			if held, open := wfs.fhMap.hold(fh); open {
 				glog.V(4).Infof("dir Rename %s: publishing %s before rename", dir, path)
 				closed := fh.asyncFlushPending
@@ -902,6 +902,20 @@ func (wfs *WFS) publishHandlesBelow(dir util.FullPath) ([]util.FullPath, fuse.St
 func (wfs *WFS) lockDirRename(dir util.FullPath) func() {
 	unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "dir Rename", dir, "")
 	return unlock
+}
+
+// A waiting writer may have moved to another directory. Recheck its
+// path before staging against the observed revision.
+func (wfs *WFS) lockCSIWritePath(fh *FileHandle) (func(), fuse.Status) {
+	for attempt := 0; attempt < 4; attempt++ {
+		path := fh.FullPath()
+		unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "SSE write", "", path)
+		if fh.FullPath() == path {
+			return unlock, fuse.OK
+		}
+		unlock()
+	}
+	return nil, fuse.Status(syscall.EAGAIN)
 }
 
 // lockCreateDir resolves the directory of a deferred create of name and holds
