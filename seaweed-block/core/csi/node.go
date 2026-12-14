@@ -2,6 +2,7 @@ package csi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -1415,12 +1416,18 @@ func writeReplicationFactorFile(stagingPath, replicationFactor string) error {
 	return os.WriteFile(filepath.Join(stagingPath, replicationFactorFile), []byte(replicationFactor), 0o600)
 }
 
-func readReplicationFactorFile(stagingPath string) string {
+// readReplicationFactorFile returns "" with no error when the marker is
+// missing (a staging made before it existed); any other read error is
+// returned.
+func readReplicationFactorFile(stagingPath string) (string, error) {
 	b, err := os.ReadFile(filepath.Join(stagingPath, replicationFactorFile))
-	if err != nil {
-		return ""
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
 	}
-	return string(b)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 func readTargetFile(stagingPath string) string {

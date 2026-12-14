@@ -39,8 +39,9 @@ func refuseMountedSeveralPaths(volumeID, replicationFactor string, paths int) er
 // factor is read. It is a node fact: the retained staged state for this same
 // staging path, else the marker written at stage. Staged state for another
 // staging path, or a request replicationFactor that contradicts the node fact,
-// is refused. Empty means not proven, which counts as replicated whatever the
-// request says.
+// is refused. A staging with no node fact (no marker: made before it existed)
+// takes the request's value, as a fresh stage does; a marker that cannot be
+// read is refused. Empty counts as replicated.
 func (s *NodeServer) mountedReplicationFactor(volumeContext map[string]string, volumeID, stagingPath string) (string, error) {
 	s.stagedMu.Lock()
 	info := s.staged[volumeID]
@@ -54,9 +55,19 @@ func (s *NodeServer) mountedReplicationFactor(volumeContext map[string]string, v
 		}
 		fact = info.replicationFactor
 	} else {
-		fact = readReplicationFactorFile(stagingPath)
+		marker, err := readReplicationFactorFile(stagingPath)
+		if err != nil {
+			return "", status.Errorf(codes.FailedPrecondition,
+				"volume %s: cannot read its replication-factor marker at %q (%v); stop the workload, unstage and restage the volume with one path",
+				volumeID, stagingPath, err)
+		}
+		fact = marker
 	}
-	if requested := strings.TrimSpace(volumeContext["replicationFactor"]); requested != "" && fact != "" && requested != strings.TrimSpace(fact) {
+	requested := strings.TrimSpace(volumeContext["replicationFactor"])
+	if fact == "" {
+		return requested, nil
+	}
+	if requested != "" && requested != strings.TrimSpace(fact) {
 		return "", status.Errorf(codes.FailedPrecondition,
 			"volume %s was staged with replicationFactor=%q but the request says %q; stop the workload, unstage and restage the volume with one path",
 			volumeID, fact, requested)

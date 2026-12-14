@@ -3,6 +3,7 @@ package csi
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -300,4 +301,83 @@ func TestISCSISessionPortalsCountsEverySessionUnderASharedPortalHeader(t *testin
 	if strings.Join(got, "|") != "10.0.0.1:3260|" {
 		t.Fatalf("portals=%q, want one logged-in entry and one empty entry", got)
 	}
+}
+
+// A volume staged before the replication-factor marker existed (no marker, no
+// retained state after the plugin restart) takes the request's value: RF=1
+// keeps its several paths, RF=3 or no value is still refused.
+func TestMountedVolumeStagedWithoutTheMarkerTakesTheRequestRF(t *testing.T) {
+	nqn := "nqn.2026-05.io.seaweedfs:v1"
+	for _, tc := range []struct {
+		rf      string
+		refused bool
+	}{{"1", false}, {"3", true}, {"", true}} {
+		t.Run("rf="+tc.rf, func(t *testing.T) {
+			_, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			mn.connected[nqn] = true
+			mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4420")] = true
+			mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4421")] = true
+			ns := NewNodeServer(NodeConfig{NodeID: "node-a", NVMeUtil: mn, MountUtil: mm})
+			staging := t.TempDir()
+			mm.mounted[staging] = true
+			for _, write := range []func() error{
+				func() error { return writeTransportFile(staging, transportNVMe) },
+				func() error { return writeVolumeFile(staging, "v1") },
+				func() error { return writeTargetFile(staging, nqn) },
+			} {
+				if err := write(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			volumeContext := map[string]string{"stage2_multipath": "true"}
+			if tc.rf != "" {
+				volumeContext["replicationFactor"] = tc.rf
+			}
+			_, err := ns.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
+				VolumeId: "v1", StagingTargetPath: staging, TargetPath: filepath.Join(t.TempDir(), "target"),
+				VolumeCapability: testVolumeCapability(), VolumeContext: volumeContext,
+			})
+			if tc.refused {
+				if status.Code(err) != codes.FailedPrecondition {
+					t.Fatalf("publish of an unrecorded staging with request RF %q: err=%v, want FailedPrecondition", tc.rf, err)
+				}
+			} else if err != nil {
+				t.Fatalf("RF=1 staging made before the marker existed: publish refused: %v", err)
+			}
+			assertNoPathChange(t, mn.calls)
+		})
+	}
+}
+
+// Only a missing marker falls back to the request: a marker that cannot be
+// read refuses, even when the request says RF=1.
+func TestMountedVolumeWithAnUnreadableMarkerIsRefused(t *testing.T) {
+	nqn := "nqn.2026-05.io.seaweedfs:v1"
+	_, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+	mn.connected[nqn] = true
+	mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4420")] = true
+	ns := NewNodeServer(NodeConfig{NodeID: "node-a", NVMeUtil: mn, MountUtil: mm})
+	staging := t.TempDir()
+	mm.mounted[staging] = true
+	for _, write := range []func() error{
+		func() error { return writeTransportFile(staging, transportNVMe) },
+		func() error { return writeVolumeFile(staging, "v1") },
+		func() error { return writeTargetFile(staging, nqn) },
+	} {
+		if err := write(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A directory in place of the marker fails the read with EISDIR.
+	if err := os.Mkdir(filepath.Join(staging, replicationFactorFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ns.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
+		VolumeId: "v1", StagingTargetPath: staging, TargetPath: filepath.Join(t.TempDir(), "target"),
+		VolumeCapability: testVolumeCapability(), VolumeContext: map[string]string{"replicationFactor": "1"},
+	})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "replication-factor marker") {
+		t.Fatalf("publish with an unreadable marker: err=%v, want FailedPrecondition naming the marker", err)
+	}
+	assertNoPathChange(t, mn.calls)
 }
