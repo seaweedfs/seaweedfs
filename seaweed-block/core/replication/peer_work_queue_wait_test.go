@@ -429,12 +429,11 @@ func TestPeerQueueWindowRenewsAtADequeueForEveryWaiter(t *testing.T) {
 	if err := enq(2); err != nil { // the buffer (depth 1) is full
 		t.Fatal(err)
 	}
-	// The events themselves are timed, not the test's wake-ups: the dequeue
-	// that frees the slot and the saturation's decision.
-	var dequeuedAt, saturatedAt atomic.Int64
-	// The first dequeue after this point is write 2's (write 1 was taken
-	// already); later ones (a job the saturation leaves behind) do not count.
-	q.testAfterDequeue = func() { dequeuedAt.CompareAndSwap(0, time.Now().UnixNano()) }
+	// The saturation's decision is timed by its own hook (its first one);
+	// the last progress is bounded from below by the moment write 1 is let
+	// go, before which the worker cannot take write 2 (a hook after the take
+	// could run late, after the take already counted as progress).
+	var saturatedAt atomic.Int64
 	q.testSaturating = func() { saturatedAt.CompareAndSwap(0, time.Now().UnixNano()) }
 	bothWaiting := make(chan struct{})
 	var waits atomic.Int32
@@ -453,8 +452,9 @@ func TestPeerQueueWindowRenewsAtADequeueForEveryWaiter(t *testing.T) {
 		t.Fatal("the two waiters never both waited")
 	}
 	time.Sleep(window * 6 / 10)
-	close(gate1) // write 1 ends; write 2 is dequeued (one slot); a waiter refills it
-	<-shipping   // the worker holds write 2
+	releasedAt := time.Now() // no progress can come before this
+	close(gate1)             // write 1 ends; write 2 is dequeued (one slot); a waiter refills it
+	<-shipping               // the worker holds write 2
 	select {
 	case err := <-errs: // the waiter that took the freed slot
 		if err != nil {
@@ -471,10 +471,10 @@ func TestPeerQueueWindowRenewsAtADequeueForEveryWaiter(t *testing.T) {
 	case <-time.After(3 * window):
 		t.Fatal("the second waiter never saturated with no progress")
 	}
-	gap := time.Duration(saturatedAt.Load() - dequeuedAt.Load())
-	if dequeuedAt.Load() == 0 || saturatedAt.Load() == 0 || gap < window {
+	gap := time.Duration(saturatedAt.Load() - releasedAt.UnixNano())
+	if saturatedAt.Load() == 0 || gap < window {
 		r, _ := invalidated.Load().(string)
-		t.Fatalf("saturated %v after the last dequeue; want at least a whole window (%v) after it: %s", gap, window, r)
+		t.Fatalf("saturated %v after write 1 was let go (the last progress came no earlier); want at least a whole window (%v): %s", gap, window, r)
 	}
 }
 
