@@ -55,6 +55,14 @@ class RatchetTests(unittest.TestCase):
         self.assertEqual(ratchet.totals(BASE.replace("\n", "\r\n")), ratchet.totals(BASE))
         top = HEADER + "a_test.go\tTestA\tsleep\t9223372036854775807\n"  # the Go parser's largest
         self.assertEqual(ratchet.totals(top), {("a_test.go", "sleep"): 9223372036854775807})
+        # Every count the Go check reads (strconv.Atoi) reads the same here.
+        for written, value in {"00000000000000000001": 1, "+7": 7, "0009223372036854775807": 9223372036854775807}.items():
+            with self.subTest(count=written):
+                self.assertEqual(ratchet.totals(HEADER + f"a_test.go\tTestA\tsleep\t{written}\n"), {("a_test.go", "sleep"): value})
+        for bad in ("0", "000", "+", "+0", "-1", "++1", "1_0", " 1"):
+            with self.subTest(count=bad):
+                with self.assertRaises(ratchet.ReadError):
+                    ratchet.totals(HEADER + f"a_test.go\tTestA\tsleep\t{bad}\n")
 
     def test_the_local_gate_of_record_runs_the_ratchet(self):
         gate = (Path(__file__).resolve().parents[3] / ".github" / "block" / "scripts" / "check-pr-base.sh").read_text()
