@@ -7,31 +7,61 @@ Reads seaweed-block/internal/testutil/waitcheck/sites.tsv at BASE and HEAD as Gi
 objects (nothing from the pull request is run) and fails when, for any
 (path, kind), the head's total count is above the base's. Counts may move
 between functions of one file; a new path or kind is growth. No list at
-BASE: nothing to ratchet yet.
+BASE: nothing to ratchet yet. A revision that is not a commit, or a list
+that cannot be read, exits 2: a failed read is never a pass.
 """
 import subprocess
 import sys
 
 ALLOWLIST = "seaweed-block/internal/testutil/waitcheck/sites.tsv"
+HEADER = "path\tfunc\tkind\tn"
+KINDS = {"sleep", "after-recv", "addr0", "absent-long"}
+
+
+class ReadError(Exception):
+    """A revision that is not a commit, or a list that cannot be read."""
+
+
+def git(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True)
 
 
 def read(rev):
-    """The allowlist text at rev, or None when it has none."""
-    r = subprocess.run(["git", "show", f"{rev}:{ALLOWLIST}"], capture_output=True, text=True)
-    return r.stdout if r.returncode == 0 else None
+    """The allowlist text at rev, or None when rev, a valid commit, has none."""
+    if git("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}").returncode != 0:
+        raise ReadError(f"{rev} is not a commit")
+    r = git("show", f"{rev}:{ALLOWLIST}")
+    if r.returncode == 0:
+        return r.stdout
+    listed = git("ls-tree", "--full-tree", "--name-only", rev, "--", ALLOWLIST)
+    if listed.returncode == 0 and not listed.stdout.strip():
+        return None
+    raise ReadError(f"cannot read {ALLOWLIST} at {rev}: {(r.stderr or listed.stderr).strip()}")
 
 
 def totals(text):
+    """Per (path, kind) totals of a list; a malformed list is a ReadError."""
     out = {}
     header = False
-    for line in text.splitlines():
+    for no, line in enumerate(text.replace("\r\n", "\n").split("\n"), 1):
         if not line or line.startswith("#"):
             continue
         if not header:
-            header = True  # the column header
+            if line != HEADER:
+                raise ReadError(f"line {no}: header {line!r}, want {HEADER!r}")
+            header = True
             continue
-        path, _func, kind, n = line.split("\t")
+        cols = line.split("\t")
+        if len(cols) != 4:
+            raise ReadError(f"line {no}: {len(cols)} columns, want 4")
+        path, _func, kind, n = cols
+        if kind not in KINDS:
+            raise ReadError(f"line {no}: unknown kind {kind!r}")
+        if not n.isdigit() or int(n) < 1:
+            raise ReadError(f"line {no}: count {n!r} is not a positive number")
         out[(path, kind)] = out.get((path, kind), 0) + int(n)
+    if not header:
+        raise ReadError("no header")
     return out
 
 
@@ -50,7 +80,11 @@ def main(argv):
     if len(argv) != 3:
         print(__doc__.strip().splitlines()[2], file=sys.stderr)
         return 2
-    problems = check(read(argv[1]), read(argv[2]))
+    try:
+        problems = check(read(argv[1]), read(argv[2]))
+    except ReadError as err:
+        print(f"test wait allowlist: {err}", file=sys.stderr)
+        return 2
     for p in problems:
         print(p)
     if not problems:
