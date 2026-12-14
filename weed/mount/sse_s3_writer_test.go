@@ -292,3 +292,12 @@ func TestSSES3PutFileDoesNotReplayAmbiguousWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestSSES3CancelledChecksum(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	src := strings.NewReader("data")
+	if _, err := io.Copy(sha256.New(), cancellableChecksumReader{ctx, src}); err != context.Canceled || src.Len() != 4 {
+		t.Fatalf("checksum read after cancellation: %v", err)
+	}
+}

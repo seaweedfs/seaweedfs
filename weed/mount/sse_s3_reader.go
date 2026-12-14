@@ -158,7 +158,9 @@ func (r *SSES3Reader) gatewayClient(ctx context.Context, failed string) (*s3.Cli
 	r.client = s3.NewFromConfig(r.cfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(endpoint)
 		o.UsePathStyle = true
-		o.HTTPClient = noRedirectHTTPClient(r.cfg.HTTPClient)
+		if r.mountPrefix != "" {
+			o.HTTPClient = noRedirectHTTPClient(r.cfg.HTTPClient)
+		}
 	})
 	r.endpoint = endpoint
 	return r.client, endpoint, nil
