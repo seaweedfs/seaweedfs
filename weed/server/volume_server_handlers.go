@@ -299,6 +299,14 @@ func (vs *VolumeServer) releaseUploadSlot(charged int64) {
 // timeout, or error), in which case normal file serving is skipped.
 func (vs *VolumeServer) handleGetRequest(w http.ResponseWriter, r *http.Request) {
 	stats.ReadRequest()
+	if size, ok := vs.downloadSizeToReserve(r); ok {
+		if !vs.reserveDownload(w, r, size) {
+			return
+		}
+		defer vs.releaseDownload(size)
+		vs.GetOrHeadHandler(w, r.WithContext(withDownloadReserved(r.Context())))
+		return
+	}
 	if vs.checkDownloadLimit(w, r) {
 		vs.GetOrHeadHandler(w, r)
 	}

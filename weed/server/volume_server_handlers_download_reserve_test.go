@@ -1,0 +1,269 @@
+package weed_server
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"github.com/stretchr/testify/require"
+)
+
+const reserveTestNeedleData = 1000
+
+// downloadReserveServer holds one local volume with one needle of
+// reserveTestNeedleData bytes at /1,0100001234, and returns the size the
+// needle map reports for it (data plus needle overhead).
+func downloadReserveServer(t *testing.T, limit int64, timeout time.Duration) (vs *VolumeServer, needleSize int64) {
+	t.Helper()
+	store := storage.NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
+		[]string{t.TempDir()}, []int32{10}, []util.MinFreeSpace{{}}, "",
+		storage.NeedleMapInMemory, []types.DiskType{types.HardDriveType}, nil, 3, stats.DefaultDiskIOProbeConfig())
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-store.NewVolumesChan:
+			case <-store.DeletedVolumesChan:
+			case <-store.NewEcShardsChan:
+			case <-store.DeletedEcShardsChan:
+			case <-store.StateUpdateChan:
+			case <-done:
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		store.Close()
+		close(done)
+	})
+	require.NoError(t, store.AddVolume(1, "", storage.NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
+	n := &needle.Needle{Id: 1, Cookie: 0x1234, Data: bytes.Repeat([]byte("x"), reserveTestNeedleData)}
+	n.Checksum = needle.NewCRC(n.Data)
+	_, err := store.WriteVolumeNeedle(1, n, true, false)
+	require.NoError(t, err)
+
+	size, found, err := store.GetVolume(1).LookupNeedle(1)
+	require.NoError(t, err)
+	require.True(t, found)
+
+	return &VolumeServer{
+		store:                         store,
+		ReadMode:                      "local",
+		guard:                         security.NewGuard(nil, "", 0, "", 0, "", ""),
+		concurrentDownloadLimit:       limit,
+		inflightDownloadDataTimeout:   timeout,
+		inFlightDownloadDataLimitCond: sync.NewCond(new(sync.Mutex)),
+	}, int64(size)
+}
+
+// heldResponse blocks the first body write of a served read until release is
+// closed, keeping the read (and what it reserved) in flight. A refusal, which
+// sets its status before writing its error body, is not held. It offers only
+// the plain ResponseWriter methods, so every body byte passes through Write.
+type heldResponse struct {
+	rec     *httptest.ResponseRecorder
+	writing chan<- struct{}
+	release <-chan struct{}
+	once    sync.Once
+	refused bool
+}
+
+func newHeldResponse(writing chan<- struct{}, release <-chan struct{}) *heldResponse {
+	return &heldResponse{rec: httptest.NewRecorder(), writing: writing, release: release}
+}
+
+func (h *heldResponse) Header() http.Header { return h.rec.Header() }
+func (h *heldResponse) WriteHeader(code int) {
+	h.refused = code >= http.StatusBadRequest
+	h.rec.WriteHeader(code)
+}
+func (h *heldResponse) Write(p []byte) (int, error) {
+	if h.refused {
+		return h.rec.Write(p)
+	}
+	h.once.Do(func() {
+		h.writing <- struct{}{}
+		<-h.release
+	})
+	return h.rec.Write(p)
+}
+
+// Reads arriving together must not all pass an admission check that none of
+// them has been counted in yet: with room for two needles, a burst of eight
+// serves two and refuses six.
+func TestDownloadBurstIsAdmittedOnlyUpToTheLimit(t *testing.T) {
+	vs, needleSize := downloadReserveServer(t, 0, 100*time.Millisecond)
+	vs.concurrentDownloadLimit = 2*needleSize + needleSize/2
+
+	const burst = 8
+	writing := make(chan struct{}, burst)
+	release := make(chan struct{})
+	codes := make(chan int, burst)
+	for i := 0; i < burst; i++ {
+		go func() {
+			w := newHeldResponse(writing, release)
+			vs.handleGetRequest(w, httptest.NewRequest(http.MethodGet, "/1,0100001234", nil))
+			codes <- w.rec.Code
+		}()
+	}
+
+	// Two reads reach their body; the other six time out waiting for budget.
+	for i := 0; i < 2; i++ {
+		select {
+		case <-writing:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d reads were admitted, want 2", i)
+		}
+	}
+	refused := 0
+	for refused < burst-2 {
+		select {
+		case code := <-codes:
+			require.Equal(t, http.StatusTooManyRequests, code)
+			refused++
+		case <-writing:
+			t.Fatal("a third read was admitted over the limit")
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d of %d reads over the limit were refused", refused, burst-2)
+		}
+	}
+	require.Equal(t, 2*needleSize, atomic.LoadInt64(&vs.inFlightDownloadDataSize), "in flight while two reads are held")
+
+	close(release)
+	for i := 0; i < 2; i++ {
+		require.Equal(t, http.StatusOK, <-codes)
+	}
+	require.Zero(t, atomic.LoadInt64(&vs.inFlightDownloadDataSize), "in flight after every read ended")
+}
+
+// A read waiting for budget is served as soon as a running read gives its
+// reservation back.
+func TestDownloadWaitingForBudgetIsServedWhenAReadEnds(t *testing.T) {
+	vs, needleSize := downloadReserveServer(t, 0, 5*time.Second)
+	vs.concurrentDownloadLimit = needleSize
+
+	writing := make(chan struct{}, 2)
+	release := make(chan struct{})
+	first := newHeldResponse(writing, release)
+	firstDone := make(chan struct{})
+	go func() {
+		vs.handleGetRequest(first, httptest.NewRequest(http.MethodGet, "/1,0100001234", nil))
+		close(firstDone)
+	}()
+	<-writing
+
+	second := httptest.NewRecorder()
+	secondDone := make(chan struct{})
+	go func() {
+		vs.handleGetRequest(second, httptest.NewRequest(http.MethodGet, "/1,0100001234", nil))
+		close(secondDone)
+	}()
+	select {
+	case <-secondDone:
+		t.Fatalf("the second read was answered %d while the budget was full", second.Code)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	<-firstDone
+	select {
+	case <-secondDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the waiting read was not served after the first one ended")
+	}
+	require.Equal(t, http.StatusOK, second.Code)
+	require.Equal(t, reserveTestNeedleData, second.Body.Len())
+	require.Zero(t, atomic.LoadInt64(&vs.inFlightDownloadDataSize))
+}
+
+func TestDownloadSizeToReserve(t *testing.T) {
+	vs, needleSize := downloadReserveServer(t, 1<<20, time.Second)
+	tests := []struct {
+		name   string
+		method string
+		path   string
+		limit  int64
+		want   int64
+		wantOk bool
+	}{
+		{name: "needle in a local volume", method: http.MethodGet, path: "/1,0100001234", limit: 1 << 20, want: needleSize, wantOk: true},
+		{name: "no limit set", method: http.MethodGet, path: "/1,0100001234", limit: 0},
+		{name: "head holds no data", method: http.MethodHead, path: "/1,0100001234", limit: 1 << 20},
+		{name: "missing needle", method: http.MethodGet, path: "/1,0200001234", limit: 1 << 20},
+		{name: "volume not on this server", method: http.MethodGet, path: "/7,0100001234", limit: 1 << 20},
+		{name: "malformed volume id", method: http.MethodGet, path: "/x,0100001234", limit: 1 << 20},
+		{name: "malformed file id", method: http.MethodGet, path: "/1,zz", limit: 1 << 20},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vs.concurrentDownloadLimit = tt.limit
+			got, ok := vs.downloadSizeToReserve(httptest.NewRequest(tt.method, tt.path, nil))
+			require.Equal(t, tt.wantOk, ok)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// A read that reserved nothing (no limit) is still counted while it runs and
+// released when it ends, as before.
+func TestDownloadWithoutALimitIsStillCounted(t *testing.T) {
+	vs, needleSize := downloadReserveServer(t, 0, time.Second)
+	writing := make(chan struct{}, 1)
+	release := make(chan struct{})
+	w := newHeldResponse(writing, release)
+	done := make(chan struct{})
+	go func() {
+		vs.handleGetRequest(w, httptest.NewRequest(http.MethodGet, "/1,0100001234", nil))
+		close(done)
+	}()
+	<-writing
+	require.Equal(t, needleSize, atomic.LoadInt64(&vs.inFlightDownloadDataSize))
+	close(release)
+	<-done
+	require.Equal(t, http.StatusOK, w.rec.Code)
+	require.Zero(t, atomic.LoadInt64(&vs.inFlightDownloadDataSize))
+}
+
+// With -inflightDownloadDataTimeout=0 a read over budget is refused at once,
+// as the unreserved path refuses it, instead of waiting with no deadline.
+func TestDownloadOverBudgetWithNoWaitIsRefusedAtOnce(t *testing.T) {
+	vs, needleSize := downloadReserveServer(t, 0, 0)
+	vs.concurrentDownloadLimit = needleSize
+
+	writing := make(chan struct{}, 1)
+	release := make(chan struct{})
+	first := newHeldResponse(writing, release)
+	firstDone := make(chan struct{})
+	go func() {
+		vs.handleGetRequest(first, httptest.NewRequest(http.MethodGet, "/1,0100001234", nil))
+		close(firstDone)
+	}()
+	defer func() {
+		close(release)
+		<-firstDone
+	}()
+	<-writing
+
+	second := httptest.NewRecorder()
+	secondDone := make(chan struct{})
+	go func() {
+		vs.handleGetRequest(second, httptest.NewRequest(http.MethodGet, "/1,0100001234", nil))
+		close(secondDone)
+	}()
+	select {
+	case <-secondDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a read over budget waited although no wait is configured")
+	}
+	require.Equal(t, http.StatusTooManyRequests, second.Code)
+}
