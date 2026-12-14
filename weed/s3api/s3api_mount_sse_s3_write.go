@@ -195,6 +195,8 @@ func preserveMountResponseMetadata(r *http.Request, entry, base *filer_pb.Entry)
 		for _, k := range []string{s3_constants.ExtAmzOwnerKey, s3_constants.ExtAmzAclKey} {
 			if v, ok := base.Extended[k]; ok {
 				entry.Extended[k] = bytes.Clone(v)
+			} else {
+				delete(entry.Extended, k)
 			}
 		}
 	}
