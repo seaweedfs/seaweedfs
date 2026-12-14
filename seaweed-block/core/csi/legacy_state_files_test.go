@@ -48,4 +48,11 @@ func recordStaged(t *testing.T, ns *NodeServer, staging, transport, target, repl
 		ReplicationFactor: replicationFactor}); err != nil {
 		t.Fatal(err)
 	}
+	// The kernel shows the recorded target mounted at the staging path.
+	if mm, ok := ns.mountUtil.(*mockMountUtil); ok {
+		if mm.mountedTargets == nil {
+			mm.mountedTargets = map[string][2]string{}
+		}
+		mm.mountedTargets[staging] = [2]string{transport, target}
+	}
 }

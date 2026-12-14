@@ -287,7 +287,9 @@ func (s *NodeServer) commitStageRecord(ctx context.Context, rec nodeRecord) (kee
 }
 
 // mountedIdentity proves that the mounted stagingPath is volumeID's staging,
-// from the node's own facts only: its retained state, else its record. A
+// from the node's own facts only: its retained state (set by a stage in this
+// process), else its record, checked against the device the kernel shows
+// mounted there. A
 // mounted staging with neither is adopted only when the kernel shows the
 // device mounted there is the volume's derived target over the requested
 // transport; the record is then written from the request and the earlier
@@ -317,6 +319,18 @@ func (s *NodeServer) mountedIdentity(ctx context.Context, volumeID, stagingPath 
 	case recordValid:
 		if !sameStagingPath(rec.StagingPath, stagingPath) {
 			return "", "", status.Errorf(codes.FailedPrecondition, "volume %s is recorded at staging path %q, not %q", volumeID, rec.StagingPath, stagingPath)
+		}
+		// A record proves a past stage, not what is mounted now.
+		transport, target, err := s.mountUtil.MountedTarget(ctx, stagingPath)
+		if err != nil {
+			return "", "", status.Errorf(codes.FailedPrecondition,
+				"staging path %q: cannot prove the mounted device is volume %s's recorded target (%v); nothing was changed; unstage and restage the volume",
+				stagingPath, volumeID, err)
+		}
+		if transport != rec.Transport || target != rec.Target {
+			return "", "", status.Errorf(codes.FailedPrecondition,
+				"staging path %q holds %s target %q, not volume %s's recorded %s target %q; nothing was changed; unstage and restage the volume",
+				stagingPath, transport, target, volumeID, rec.Transport, rec.Target)
 		}
 		return rec.Transport, rec.Target, nil
 	}

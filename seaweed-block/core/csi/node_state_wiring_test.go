@@ -302,6 +302,9 @@ func TestPublishNeedsTheStagingPathMountedEvenWithARecord(t *testing.T) {
 				t.Fatal(err)
 			}
 			mm.mounted[staging] = mounted
+			if mounted {
+				mm.mountedTargets = map[string][2]string{staging: {transportNVMe, stateV1NQN}}
+			}
 			target := filepath.Join(t.TempDir(), "target")
 			_, err := ns.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
 				VolumeId: "v1", StagingTargetPath: staging, TargetPath: target,

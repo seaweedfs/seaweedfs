@@ -2271,7 +2271,16 @@ func TestNodePublish_BindMountsAndIsIdempotent(t *testing.T) {
 	if len(mm.calls) == 0 || !strings.HasPrefix(mm.calls[len(mm.calls)-1], "bindmount:") {
 		t.Fatalf("expected bind mount, calls=%v", mm.calls)
 	}
-	before := len(mm.calls)
+	binds := func() int {
+		n := 0
+		for _, c := range mm.calls {
+			if strings.HasPrefix(c, "bindmount:") {
+				n++
+			}
+		}
+		return n
+	}
+	before := binds()
 	_, err = ns.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
@@ -2280,7 +2289,7 @@ func TestNodePublish_BindMountsAndIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("idempotent NodePublishVolume: %v", err)
 	}
-	if len(mm.calls) != before {
+	if binds() != before {
 		t.Fatalf("idempotent publish should not bind again: %v", mm.calls)
 	}
 }
