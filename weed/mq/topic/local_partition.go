@@ -65,9 +65,14 @@ func NewLocalPartition(partition Partition, logFlushInterval int, logFlushFn log
 // gateTimeCursor has memory refuse a time cursor the ring has evicted past, as
 // the filer's metadata subscription does, so the disk read runs again until
 // the evicted window's flush lands instead of the earliest retained window
-// being served over the gap.
+// being served over the gap. That covers "after this time" (-2) and the two
+// "earliest" starts (-3, -5); a "latest" start is past anything evicted.
 func gateTimeCursor(position log_buffer.MessagePosition) log_buffer.MessagePosition {
-	if !position.IsOffsetBased && position.Offset == -2 {
+	if position.IsOffsetBased {
+		return position
+	}
+	switch position.Offset {
+	case -2, -3, -5:
 		position.Offset = log_buffer.EvictionGatedOffset
 	}
 	return position

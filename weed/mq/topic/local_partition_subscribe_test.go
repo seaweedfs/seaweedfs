@@ -570,78 +570,88 @@ func TestResumeFromDiskError(t *testing.T) {
 // landed waits for the flush and reads them, instead of starting at the
 // earliest window still in memory.
 func TestTimeSubscribeWaitsForAnEvictedWindow(t *testing.T) {
-	var mu sync.Mutex
-	var onDisk []*filer_pb.LogEntry
-	readDisk := func(start log_buffer.MessagePosition, _ int64, each log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
-		mu.Lock()
-		flushed := slices.Clone(onDisk)
-		mu.Unlock()
-		position := start
-		for _, entry := range flushed {
-			if entry.TsNs <= start.Time.UnixNano() {
-				continue
+	for name, from := range map[string]func(base time.Time) log_buffer.MessagePosition{
+		"after a time": func(base time.Time) log_buffer.MessagePosition {
+			return log_buffer.NewMessagePosition(base.Add(-time.Minute).UnixNano(), -2)
+		},
+		"earliest":           func(time.Time) log_buffer.MessagePosition { return log_buffer.NewMessagePosition(1, -3) },
+		"resume or earliest": func(time.Time) log_buffer.MessagePosition { return log_buffer.NewMessagePosition(1, -5) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			var onDisk []*filer_pb.LogEntry
+			readDisk := func(start log_buffer.MessagePosition, _ int64, each log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+				mu.Lock()
+				flushed := slices.Clone(onDisk)
+				mu.Unlock()
+				position := start
+				for _, entry := range flushed {
+					if entry.TsNs <= start.Time.UnixNano() {
+						continue
+					}
+					if done, err := each(entry); done || err != nil {
+						return log_buffer.NewMessagePosition(entry.TsNs, -2), done, err
+					}
+					position = log_buffer.NewMessagePosition(entry.TsNs, -2)
+				}
+				return position, false, nil
 			}
-			if done, err := each(entry); done || err != nil {
-				return log_buffer.NewMessagePosition(entry.TsNs, -2), done, err
+			p := NewLocalPartition(Partition{RingSize: 2520, RangeStop: 2520, UnixTimeNs: 1}, 60, nil, readDisk)
+			defer p.LogBuffer.ShutdownLogBuffer()
+
+			// each entry is further from the last than the flush interval, so each seals a window
+			base := time.Now().Add(-time.Hour)
+			var published []*filer_pb.LogEntry
+			for i := range log_buffer.PreviousBufferCount + 4 {
+				entry := &filer_pb.LogEntry{TsNs: base.Add(time.Duration(i) * 2 * time.Minute).UnixNano(), Key: []byte("k"), Data: []byte(fmt.Sprint(i))}
+				if err := p.LogBuffer.AddLogEntryToBuffer(entry); err != nil {
+					t.Fatal(err)
+				}
+				published = append(published, entry)
 			}
-			position = log_buffer.NewMessagePosition(entry.TsNs, -2)
-		}
-		return position, false, nil
-	}
-	p := NewLocalPartition(Partition{RingSize: 2520, RangeStop: 2520, UnixTimeNs: 1}, 60, nil, readDisk)
-	defer p.LogBuffer.ShutdownLogBuffer()
-
-	// each entry is further from the last than the flush interval, so each seals a window
-	base := time.Now().Add(-time.Hour)
-	var published []*filer_pb.LogEntry
-	for i := range log_buffer.PreviousBufferCount + 4 {
-		entry := &filer_pb.LogEntry{TsNs: base.Add(time.Duration(i) * 2 * time.Minute).UnixNano(), Key: []byte("k"), Data: []byte(fmt.Sprint(i))}
-		if err := p.LogBuffer.AddLogEntryToBuffer(entry); err != nil {
-			t.Fatal(err)
-		}
-		published = append(published, entry)
-	}
-	evictedTsNs := p.LogBuffer.GetLastEvictedTsNs()
-	if evictedTsNs == 0 {
-		t.Fatal("no window was evicted")
-	}
-
-	received := make(chan string, len(published))
-	stop := make(chan struct{})
-	defer close(stop)
-	go p.Subscribe("s", log_buffer.NewMessagePosition(base.Add(-time.Minute).UnixNano(), -2), func() bool {
-		select {
-		case <-stop:
-			return false
-		default:
-			return true
-		}
-	}, func(entry *filer_pb.LogEntry) (bool, error) {
-		received <- string(entry.Data)
-		return false, nil
-	})
-
-	select {
-	case got := <-received:
-		t.Fatalf("delivered %q while the evicted windows were not flushed yet", got)
-	case <-time.After(time.Second):
-	}
-
-	mu.Lock()
-	for _, entry := range published {
-		if entry.TsNs <= evictedTsNs {
-			onDisk = append(onDisk, entry)
-		}
-	}
-	mu.Unlock()
-	for i := range published {
-		select {
-		case got := <-received:
-			if want := fmt.Sprint(i); got != want {
-				t.Fatalf("message %d is %q, want %q", i, got, want)
+			evictedTsNs := p.LogBuffer.GetLastEvictedTsNs()
+			if evictedTsNs == 0 {
+				t.Fatal("no window was evicted")
 			}
-		case <-time.After(10 * time.Second):
-			t.Fatalf("received %d of %d messages", i, len(published))
-		}
+
+			received := make(chan string, len(published))
+			stop := make(chan struct{})
+			defer close(stop)
+			go p.Subscribe("s", from(base), func() bool {
+				select {
+				case <-stop:
+					return false
+				default:
+					return true
+				}
+			}, func(entry *filer_pb.LogEntry) (bool, error) {
+				received <- string(entry.Data)
+				return false, nil
+			})
+
+			select {
+			case got := <-received:
+				t.Fatalf("delivered %q while the evicted windows were not flushed yet", got)
+			case <-time.After(time.Second):
+			}
+
+			mu.Lock()
+			for _, entry := range published {
+				if entry.TsNs <= evictedTsNs {
+					onDisk = append(onDisk, entry)
+				}
+			}
+			mu.Unlock()
+			for i := range published {
+				select {
+				case got := <-received:
+					if want := fmt.Sprint(i); got != want {
+						t.Fatalf("message %d is %q, want %q", i, got, want)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("received %d of %d messages", i, len(published))
+				}
+			}
+		})
 	}
 }
