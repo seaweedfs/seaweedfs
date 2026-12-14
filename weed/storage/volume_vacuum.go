@@ -944,11 +944,13 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 		dataFile                     *os.File
 		snapshot                     liveTally
 		copied, expired, unreadable  liveTally
+		dstCacheDropper              *backend.WriteCacheDropper
 	)
 	if dstDatBackend, err = backend.CreateVolumeFile(opts.destDatPath, opts.PreallocateBytes, 0); err != nil {
 		return err
 	}
 	defer func() {
+		dstCacheDropper.Close()
 		// DiskFile.Close performs the final fsync, so its error is the durability
 		// signal for the .cpd contents. Surface it (only when no earlier error is
 		// already being returned) so a failed flush aborts the compaction instead
@@ -973,6 +975,9 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 	}
 	srcDatBackend = backend.NewDiskFile(dataFile)
 	defer srcDatBackend.Close()
+	// Live needles are visited in key order, which is only roughly file order.
+	srcCacheDropper := backend.NewReadCacheDropper(dataFile, backend.BackgroundOpVacuum, false)
+	defer srcCacheDropper.Close()
 
 	now := time.Now()
 
@@ -981,6 +986,7 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 	if _, err := dstDatBackend.WriteAt(opts.superBlock.Bytes(), 0); err != nil {
 		return fmt.Errorf("failed to write superblock: %v", err)
 	}
+	dstCacheDropper = backend.NewWriteCacheDropper(backend.OsFile(dstDatBackend), backend.BackgroundOpVacuum, newOffset)
 
 	writeThrottler := util.NewWriteThrottler(opts.MaxBytesPerSecond)
 	err = oldNm.AscendingVisit(func(value needle_map.NeedleValue) error {
@@ -998,7 +1004,9 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 		}
 
 		n := new(needle.Needle)
-		if err := n.ReadData(srcDatBackend, offset.ToActualOffset(), size, opts.version); err != nil {
+		readErr := n.ReadData(srcDatBackend, offset.ToActualOffset(), size, opts.version)
+		srcCacheDropper.Done(offset.ToActualOffset(), needle.GetActualSize(size, opts.version))
+		if err := readErr; err != nil {
 			v.checkReadWriteError(err)
 			// Only drop the entry when the failure is one of the well-known
 			// permanent-corruption shapes. A transient disk fault, a tiered
@@ -1030,6 +1038,7 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 		}
 		delta := n.DiskSize(opts.version)
 		newOffset += delta
+		dstCacheDropper.Wrote(delta)
 		writeThrottler.MaybeSlowdown(delta)
 		glog.V(4).Infoln("saving key", n.Id, "volume offset", offset, "=>", newOffset, "data_size", n.Size)
 

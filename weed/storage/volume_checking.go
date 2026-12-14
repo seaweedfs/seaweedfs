@@ -80,6 +80,8 @@ func (v *Volume) scrubVolumeData(idxFile *os.File, idxFileSize int64) (int64, []
 	// read and check every indexed needle
 	var totalRead int64
 	version := v.Version()
+	cacheDropper := backend.NewReadCacheDropper(backend.OsFile(v.DataBackend), backend.BackgroundOpScrub, false)
+	defer cacheDropper.Close()
 	err := idx.WalkIndexFile(idxFile, 0, func(id types.NeedleId, offset types.Offset, size types.Size) error {
 		count++
 		// A remote-tier delete records an offset-0 tombstone with no physical .dat
@@ -92,7 +94,9 @@ func (v *Volume) scrubVolumeData(idxFile *os.File, idxFileSize int64) (int64, []
 		actualSize := int64(needle.GetActualSize(physicalSize, version))
 
 		n := needle.Needle{}
-		if err := n.ReadData(v.DataBackend, offset.ToActualOffset(), physicalSize, version); err != nil {
+		readErr := n.ReadData(v.DataBackend, offset.ToActualOffset(), physicalSize, version)
+		cacheDropper.Done(offset.ToActualOffset(), actualSize)
+		if err := readErr; err != nil {
 			errs = append(errs, fmt.Errorf("failed to read needle %d on volume %d: %v", id, v.Id, err))
 		} else if n.Id != id {
 			// The data CRC does not cover the header: a damaged needle id still

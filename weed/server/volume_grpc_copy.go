@@ -849,6 +849,7 @@ func writeToFile(client volume_server_pb.VolumeServer_CopyFileClient, fileName s
 	if err != nil {
 		return modifiedTsNs, fmt.Errorf("open file %s: %w", writePath, err)
 	}
+	cacheDropper := backend.NewWriteCacheDropper(dst, backend.BackgroundOpCopy, 0)
 	// Track the destination handle through a closer that runs at most once.
 	// On Windows os.Remove fails while the file is still open, so any path
 	// that wants to delete the file we just created must close the handle
@@ -859,6 +860,7 @@ func writeToFile(client volume_server_pb.VolumeServer_CopyFileClient, fileName s
 			return
 		}
 		dstClosed = true
+		cacheDropper.Close()
 		_ = dst.Close()
 	}
 	defer closeDst()
@@ -898,6 +900,7 @@ func writeToFile(client volume_server_pb.VolumeServer_CopyFileClient, fileName s
 			removeIncomplete("write error")
 			return modifiedTsNs, fmt.Errorf("write file %s: %w", fileName, writeErr)
 		}
+		cacheDropper.Wrote(int64(len(resp.FileContent)))
 		progressedBytes += int64(len(resp.FileContent))
 		if progressFn != nil {
 			if !progressFn(progressedBytes) {
@@ -1064,10 +1067,15 @@ func (vs *VolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream v
 	}
 	fileModTsNs := fileInfo.ModTime().UnixNano()
 
+	cacheDropper := backend.NewReadCacheDropper(file, backend.BackgroundOpCopy, true)
+	defer cacheDropper.Close()
+	var readOffset int64
 	buffer := make([]byte, BufferSizeLimit)
 
 	for bytesToRead > 0 {
 		bytesread, err := file.Read(buffer)
+		cacheDropper.Done(readOffset, int64(bytesread))
+		readOffset += int64(bytesread)
 
 		// println(fileName, "read", bytesread, "bytes, with target", bytesToRead)
 
