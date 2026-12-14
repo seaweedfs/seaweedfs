@@ -423,6 +423,11 @@ func TestCSISSELostPublicationChangedByPeer(t *testing.T) {
 }
 
 func TestCSISSELatePublicationKeepsQuotaCharge(t *testing.T) {
+	t.Run("flush", func(t *testing.T) { checkCSILatePublicationQuota(t, false) })
+	t.Run("resize", func(t *testing.T) { checkCSILatePublicationQuota(t, true) })
+}
+
+func checkCSILatePublicationQuota(t *testing.T, resize bool) {
 	w, f, g, fh, in := newSSEHandle(t)
 	w.option.Quota = 32
 	path := fh.FullPath()
@@ -452,7 +457,11 @@ func TestCSISSELatePublicationKeepsQuotaCharge(t *testing.T) {
 		t.Fatal(st)
 	}
 	// The next uncertain publication finds the late one and rebases on it.
-	if st := sync(); st != fuse.EIO || len(fh.sseStage.priorIDs) != 0 {
+	retry := sync
+	if resize {
+		retry = func() fuse.Status { return w.resizeCSIEncryptedFile(t.Context(), fh, 15) }
+	}
+	if st := retry(); st != fuse.EIO || len(fh.sseStage.priorIDs) != 0 {
 		t.Fatalf("flush = %v, want EIO after the rebase", st)
 	}
 	fail(http.StatusForbidden)

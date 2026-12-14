@@ -2,6 +2,7 @@ package mount
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"syscall"
 	"testing"
@@ -96,8 +97,9 @@ func TestCSISSERefusedResizeKeepsStagedWrites(t *testing.T) {
 	g.failPUT, g.failCode = http.StatusBadRequest, "ExpiredToken"
 	g.mu.Unlock()
 	f.failLookup.Store(true)
-	if st := w.SetAttr(nil, &req, &fuse.AttrOut{}); st == fuse.OK {
-		t.Fatal("refused resize succeeded")
+	before := g.postCalls.Load()
+	if st := w.SetAttr(nil, &req, &fuse.AttrOut{}); st != fuse.EIO || g.postCalls.Load() != before+1 {
+		t.Fatalf("expected one refused resize POST, status %v", st)
 	}
 	f.failLookup.Store(false)
 	g.mu.Lock()
@@ -108,5 +110,100 @@ func TestCSISSERefusedResizeKeepsStagedWrites(t *testing.T) {
 	}
 	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abcdef" {
 		t.Fatalf("published %q", data)
+	}
+}
+
+func TestCSISSEDelayedResize(t *testing.T) {
+	for _, missingDigest := range []bool{false, true} {
+		w, f, g, fh, in := newSSEHandle(t)
+		w.option.Quota = 4096
+		g.delayCommit.Store(true)
+		var req fuse.SetAttrIn
+		req.NodeId, req.Valid, req.Size = in.NodeId, fuse.FATTR_SIZE, 4096
+		if missingDigest {
+			req.Size = 0
+		}
+		if st := w.SetAttr(nil, &req, &fuse.AttrOut{}); st != fuse.EIO {
+			t.Fatalf("resize: %v", st)
+		}
+		g.mu.Lock()
+		commit := g.commitLater
+		g.mu.Unlock()
+		if commit == nil {
+			t.Fatal("POST never reached the gateway")
+		}
+		calls := g.postCalls.Load()
+		sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+		if !missingDigest && !w.isOverQuotaAfter(1) {
+			t.Fatal("unconfirmed growth was refunded")
+		}
+		if st := sync(); st != fuse.EIO {
+			t.Fatalf("owner unchanged: %v", st)
+		}
+		commit()
+		if missingDigest {
+			peer := f.stored(fh.FullPath())
+			peer.CommitTsNs++
+			peer.ClearContentDigest()
+			peer.ClearSSE()
+			f.put(fh.FullPath(), peer)
+			if st := sync(); st != fuse.Status(syscall.ESTALE) {
+				t.Fatalf("accepted a native truncate: %v", st)
+			}
+		} else if st := sync(); st != fuse.OK || fh.GetEntry().Attributes.FileSize != 4096 || g.postCalls.Load() != calls || fh.hasDirtySSEStage() {
+			t.Fatalf("late resize readback: %v", st)
+		}
+	}
+}
+func TestCSISSEAcceptedShrinkRefresh(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	if _, st := w.Write(nil, &in, []byte("abcdef")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	g.failRefresh.Store(true)
+	if st := w.resizeCSIEncryptedFile(t.Context(), fh, 0); st != fuse.EIO {
+		t.Fatal(st)
+	}
+	f.failLookup.Store(false)
+	var out fuse.AttrOut
+	if st := w.GetAttr(nil, &fuse.GetAttrIn{InHeader: in.InHeader}, &out); st != fuse.OK || out.Size != 0 || out.Blocks != 0 {
+		t.Fatalf("getattr: %v, size %d, blocks %d", st, out.Size, out.Blocks)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+}
+func TestCSISSEExclusiveCreateRefresh(t *testing.T) {
+	w, f, g := newCSISSES3TestMount(t)
+	g.failRefresh.Store(true)
+	var out fuse.CreateOut
+	st := w.Create(nil, createIn(syscall.O_CREAT|syscall.O_EXCL|syscall.O_WRONLY), "empty", &out)
+	if st != fuse.OK || out.Fh == 0 {
+		t.Fatalf("lost exclusive create: %v", st)
+	}
+	f.failLookup.Store(false)
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: fuse.InHeader{NodeId: out.NodeId}, Fh: out.Fh}); st != fuse.OK || g.postCalls.Load() != 1 {
+		t.Fatalf("refresh: %v", st)
+	}
+}
+func TestCSISSECancelledResizeKeepsWrites(t *testing.T) {
+	w, _, g, fh, in := newSSEHandle(t)
+	if _, st := w.Write(nil, &in, []byte("abcdef")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	before := g.postCalls.Load()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if st := w.resizeCSIEncryptedFile(ctx, fh, 3); st != fuse.EINTR || g.postCalls.Load() != before {
+		t.Fatalf("cancelled resize %v", st)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || !bytes.Equal(data, []byte("abcdef")) {
+		t.Fatal("lost original bytes")
 	}
 }

@@ -22,8 +22,9 @@ import (
 )
 
 type mountPublication struct {
-	revision int64
-	id       string
+	revision  int64
+	attempted bool
+	id        string
 }
 
 type cancellableChecksumReader struct {
@@ -147,6 +148,12 @@ func (r *SSES3Reader) putMountFile(ctx context.Context, mountRoot, fullPath, pre
 				}), middleware.After)
 			})
 		})
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if publication != nil {
+		publication.attempted = true
 	}
 	resp, err := client.PutObject(ctx, req, opt...)
 	if err != nil {
