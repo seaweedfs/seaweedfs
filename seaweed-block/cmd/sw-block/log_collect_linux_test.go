@@ -7,19 +7,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
-	"testing"
-	"time"
-
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
 )
 
 func TestLogCollectArgumentHelper(t *testing.T) {
@@ -528,8 +529,11 @@ func TestLogCollectFindsCredentialsInProcessEnvironment(t *testing.T) {
 }
 
 // An environment credential too short or too ordinary to mask everywhere
-// (short punctuation, short digits, a common word) cannot be redacted from
-// free text: every artifact is withheld, never the credential written.
+// (short punctuation, short digits, a common word), or not valid UTF-8 (only
+// a changed form of it could be learned, while a log shows it escaped),
+// cannot be redacted from free text: every artifact is withheld, never the
+// credential written. The log shows each value escaped and percent-encoded
+// (a raw byte that is not UTF-8 would withhold the log on its own).
 func TestLogCollectUnmaskableEnvironmentCredentialWithholdsEveryArtifact(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -539,7 +543,7 @@ func TestLogCollectUnmaskableEnvironmentCredentialWithholdsEveryArtifact(t *test
 	if err := os.Symlink(exe, product); err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"#$%", "86420", "true"} {
+	for _, secret := range []string{"#$%", "86420", "true", "chap-\xff\xfe-planted-90b4"} {
 		child := exec.Command(product, "-test.run=^TestLogCollectArgumentHelper$", "--", "--iscsi-chap-username", "u1")
 		child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1", "SW_BLOCK_ISCSI_CHAP_SECRET="+secret)
 		if err := child.Start(); err != nil {
@@ -550,7 +554,8 @@ func TestLogCollectUnmaskableEnvironmentCredentialWithholdsEveryArtifact(t *test
 		dir := t.TempDir()
 		file := filepath.Join(dir, "daemon.log")
 		bundle := filepath.Join(dir, "bundle")
-		os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" chap="+secret+" again "+secret+"\n"), 0600)
+		quoted := strconv.QuoteToASCII(secret)
+		os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" chap="+quoted+" again "+quoted+" url "+url.QueryEscape(secret)+"\n"), 0600)
 		var out, errout bytes.Buffer
 		code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s' -pid %d", bundle, file, child.Process.Pid)}, &out, &errout)
 		closeMaster()
