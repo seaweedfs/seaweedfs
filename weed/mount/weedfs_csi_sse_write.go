@@ -254,15 +254,12 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	if wfs.shuttingDown.Load() {
 		return fuse.EIO
 	}
-	// Take the same path and ancestor locks as rename before the handle
-	// lock. A write either joins the pre-move flush or sees the new name.
+	// A write either joins the pre-move flush or sees the new name.
 	release, st := wfs.lockCSIWritePath(fh)
 	if st != fuse.OK {
 		return st
 	}
 	defer release()
-	fhActiveLock := wfs.fhLockTable.AcquireLock("sseS3CSIWrite", fh.fh, util.ExclusiveLock)
-	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	if wfs.shuttingDown.Load() {
 		return fuse.EIO
 	}
