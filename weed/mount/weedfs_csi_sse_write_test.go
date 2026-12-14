@@ -673,6 +673,9 @@ func TestCSISSES3TruncateWithMtimeNowOverQuota(t *testing.T) {
 		t.Fatalf("Flush = %v", code)
 	}
 
+	wfs.atimeMap = make(map[uint64]time.Time)
+	atime := time.Unix(1_000_000_000, 7)
+	wfs.setAtime(createOut.NodeId, atime)
 	wfs.option.Quota = 1
 	wfs.IsOverQuota = true
 	var attrOut fuse.AttrOut
@@ -688,6 +691,9 @@ func TestCSISSES3TruncateWithMtimeNowOverQuota(t *testing.T) {
 	}
 	if attrOut.Size != 0 {
 		t.Fatalf("SetAttr out size = %d, want 0", attrOut.Size)
+	}
+	if attrOut.Atime != uint64(atime.Unix()) || attrOut.Atimensec != uint32(atime.Nanosecond()) {
+		t.Fatalf("SetAttr out atime = %d.%d, want the stored %d.%d", attrOut.Atime, attrOut.Atimensec, atime.Unix(), atime.Nanosecond())
 	}
 	if stored := fakeFiler.stored(util.FullPath("/buckets/b/pvc1/trunc.txt")); stored.GetAttributes().GetFileSize() != 0 {
 		t.Fatalf("stored size after truncate = %d, want 0", stored.GetAttributes().GetFileSize())

@@ -88,6 +88,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			if otherValid == 0 {
 				out.AttrValid = wfs.attrValidSec
 				wfs.setHandleAttr(&out.Attr, input.NodeId, fh)
+				wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
+				path, _ := wfs.inodeToPath.GetPath(input.NodeId)
+				applyUnlinkedNlink(&out.Attr, path)
 				return fuse.OK
 			}
 			stripped := *input
