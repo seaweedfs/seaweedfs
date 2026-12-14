@@ -167,6 +167,14 @@ func writeLastExit(path string, data []byte, deadline time.Time) error {
 	return os.Rename(temp.Name(), path)
 }
 
+// exitRecords publishes each exit outcome of one process: the decision and,
+// after a clean stop's drain timed out, its rewrite. Both go to one path.
+func exitRecords(f flags, stderr io.Writer, write func(string, []byte, time.Time) error) func(workspaceExit) <-chan struct{} {
+	return func(out workspaceExit) <-chan struct{} {
+		return beginExitDiagnosticsUsing(f, out, stderr, write)
+	}
+}
+
 // Both I/O workers are independent of the owner and of each other. Even an
 // uninterruptible filesystem call or a full stderr pipe cannot hold the exit.
 func beginExitDiagnostics(f flags, out workspaceExit, stderr io.Writer) <-chan struct{} {

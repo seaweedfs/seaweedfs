@@ -118,7 +118,7 @@ func superviseProcess(ctx context.Context, work func(*processExit) int) int {
 
 func superviseProcessFor(ctx context.Context, f flags, work func(*processExit) int) int {
 	e := newProcessExit(ctx)
-	e.observe = func(out workspaceExit) <-chan struct{} { return beginExitDiagnostics(f, out, os.Stderr) }
+	e.observe = exitRecords(f, os.Stderr, writeLastExit)
 	defer func() {
 		if e.observed != nil {
 			<-e.observed
