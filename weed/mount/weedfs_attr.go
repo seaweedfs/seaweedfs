@@ -241,6 +241,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 // to; without one entry is a copy that is saved by path. grown is the growth
 // the caller charges to the quota once the size is kept.
 func (wfs *WFS) resizeEntry(ctx context.Context, inode uint64, path util.FullPath, fh *FileHandle, entry *filer_pb.Entry, size uint64) (grown uint64, code fuse.Status) {
+	if fh != nil && fh.sseStage != nil {
+		return 0, fuse.ENOTSUP
+	}
 	glog.V(4).Infof("%v setattr set size=%v chunks=%d", path, size, len(entry.GetChunks()))
 	// Cutting an S3 object's ciphertext, or padding it with plain zeros,
 	// corrupts it: S3 keeps the key metadata. Size 0 drops the

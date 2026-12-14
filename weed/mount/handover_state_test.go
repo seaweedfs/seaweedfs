@@ -778,6 +778,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"fh": "crosses", "counter": "crosses", "fhs": "crosses", "entry": "crosses", "entryLock": "rebuilt",
 			"entryChunkGroup": "rebuilt", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
 			"pendingAppendOffset": "crosses", "writebackContentError": "rebuilt", "dirtyMetadata": "crosses",
+			"sseStage": "empty", "sseWriteErr": "empty",
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
 			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedDir": "crosses",
 			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",

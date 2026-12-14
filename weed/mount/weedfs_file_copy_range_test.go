@@ -58,6 +58,11 @@ func TestWholeFileServerCopyCandidate(t *testing.T) {
 	if !ok {
 		t.Fatal("expected whole-file server copy candidate")
 	}
+	srcHandle.sseStage = &sseCSIStage{dirty: true}
+	if _, ok := wholeFileServerCopyCandidate(srcHandle, dstHandle, in); ok {
+		t.Fatal("server copy would miss unflushed SSE-S3 bytes")
+	}
+	srcHandle.sseStage = nil
 	if copyRequest.srcPath != srcPath {
 		t.Fatalf("source path = %q, want %q", copyRequest.srcPath, srcPath)
 	}
