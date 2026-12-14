@@ -991,6 +991,7 @@ func TestRequestObjectTagCondition(t *testing.T) {
 		{"header is ignored on a multipart copy that replaces tags", "", "?partNumber=1&uploadId=x", replaceHeaders, "department=engineering", PolicyResultIndeterminate},
 		{"header counts on a copy with a lone partNumber", "", "?partNumber=1", replaceHeaders, "department=engineering", PolicyResultAllow},
 		{"header counts on a multipart create", "POST", "?uploads", nil, "department=engineering", PolicyResultAllow},
+		{"header counts on a mount SSE-S3 write", "POST", "?weed-mount-sse-s3=tenant-a", nil, "department=engineering", PolicyResultAllow},
 		{"header is ignored on a part upload", "", "?partNumber=1&uploadId=x", nil, "department=engineering", PolicyResultIndeterminate},
 		{"header is ignored on multipart completion", "POST", "?uploadId=x", nil, "department=engineering", PolicyResultIndeterminate},
 		{"header is ignored on a directory marker", "", "/", nil, "department=engineering", PolicyResultIndeterminate},
