@@ -90,6 +90,9 @@ type ReplicationVolume struct {
 	store       storage.LogicalStorage  // borrowed, NEVER closed by us
 	newExec     executorFactory         // test seam; default dials real TCP
 	newDualExec dualLaneExecutorFactory // optional dual-lane override; nil = use newExec
+	// executorChosen: the executor choice is made (SetDualLaneExecutorFactory
+	// or UseLegacyExecutors), one condition of Configured.
+	executorChosen bool
 	// epochs is this volume's epoch table (nil = none: length checks only).
 	// A new peer is counted only when its barrier's (last data epoch, end)
 	// is in sync with this table; an entry's identity is (epoch, LSN).
@@ -130,6 +133,34 @@ type ReplicationVolume struct {
 
 	orderMu     sync.Mutex
 	nextShipLSN uint64
+
+	// epochStartLSN is the own-epoch entry the primary wrote before it
+	// served (WriteEpochStart); no Sync is acknowledged below it.
+	// epochStartEpoch is the epoch it was written for.
+	epochStartLSN, epochStartEpoch uint64
+	epochStartAcked                bool // a Sync covering epochStartLSN was acknowledged
+
+	// startMu serializes WriteEpochStart (its two callers, the readiness
+	// replay and the assignment stream, may run at once) with the release
+	// of the hold it installs. confirmWG joins the background barriers
+	// (confirmEpochStart) on Close.
+	startMu   sync.Mutex
+	confirmWG sync.WaitGroup
+
+	// localSyncs counts the local store Syncs Sync has started and not seen
+	// return (a timed-out acknowledgement wait leaves its local Sync
+	// running).
+	localSyncs atomic.Int64
+
+	// testAfterEpochStartPublish, when set (tests), runs right after an
+	// epoch start is published.
+	testAfterEpochStartPublish func()
+
+	// membershipSerial counts membership replacements, generation 0
+	// included; it moves when a replacement starts (before any peer is
+	// detached), so a barrier issued to the old membership is recognisable.
+	membershipSerial uint64
+
 	inflightLSN uint64
 	pending     map[uint64]*orderedLocalWrite
 	draining    bool
@@ -229,6 +260,40 @@ func (v *ReplicationVolume) SetDualLaneExecutorFactory(f func(store storage.Logi
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.newDualExec = f
+	v.executorChosen = true
+}
+
+// UseLegacyExecutors records that this volume's peers use the legacy
+// executor (no dual-lane factory): the executor choice is made, one
+// condition of Configured.
+func (v *ReplicationVolume) UseLegacyExecutors() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.executorChosen = true
+}
+
+// ErrNotConfigured is a replication volume published before it is complete.
+var ErrNotConfigured = errors.New("replication: volume not configured")
+
+// Configured reports nil once the volume is complete for publication to a
+// host: its executor choice is made (SetDualLaneExecutorFactory or
+// UseLegacyExecutors) and its epoch table installed (SetEpochTable). A fact
+// replayed at the publication builds its peers with that factory and starts
+// its epoch against that table; otherwise it names what is missing.
+func (v *ReplicationVolume) Configured() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	var missing []string
+	if !v.executorChosen {
+		missing = append(missing, "executor factory")
+	}
+	if v.epochs == nil {
+		missing = append(missing, "epoch table")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%w: %s not installed", ErrNotConfigured, strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 // SetDurabilityMode configures the per-volume write and Sync
@@ -274,6 +339,231 @@ func (v *ReplicationVolume) LocalPrimaryEvidence() (EpochTableStatus, uint64, er
 	end, err := v.store.Sync()
 	st := v.EpochTableStatus()
 	return st, end, err
+}
+
+// WriteEpochStart writes the primary's first entry of its own epoch before
+// it serves (PromoSelect W2). A guest Sync must not be acknowledged through
+// inherited entries alone: an inherited entry acknowledged before any entry
+// of this epoch can be outranked, at the next failover, by another
+// survivor's longer tail of a later failed epoch (Raft's figure 8). Every
+// Sync targets at least this entry (Sync), so an acknowledgement implies an
+// entry of this epoch on K replicas.
+//
+// There is no WAL entry without guest data, so the entry rewrites LBA 0
+// with its current bytes (zeros when it was never written or is trimmed):
+// the guest's data is unchanged, and it ships as an ordinary entry of this
+// epoch, which creates the epoch's row on the replicas.
+//
+// Until the entry is acknowledged on K replicas, the store's checkpoint is
+// held below the entry (at most the inherited end, where the survivors
+// stand), so a survivor that attaches after a flush is caught up from the
+// WAL rather than rebuilt (the default recovery mode refuses a rebuild).
+// The hold is installed before the entry is written, under the store's
+// checkpoint leader role, so no checkpoint can pass it. On a restart into
+// the same epoch the entry may already be checkpointed: nothing is held
+// then, and the Sync floor still needs the entry on K replicas, so nothing
+// is acknowledged until survivors without it are rebuilt. The acknowledgement is a guest Sync covering the
+// entry, or the volume's own barrier to the entry, retried in the
+// background until it is acknowledged, so a guest that never syncs does
+// not pin the checkpoint.
+//
+// It is skipped when the store holds no entry at all (nothing is
+// inherited, synced or not, so the first guest write is this epoch's first
+// entry; a volume's creation writes nothing before its replicas' stores
+// are learned), when the epoch already has an entry at or below the
+// durable end (a restart into the same epoch after it wrote; that entry
+// becomes the Sync floor and is confirmed the same way) or was written for
+// this epoch by this process. A row reserved above the end
+// (a crash between the row and its entry) gets the entry at that LSN, or the
+// admission is refused. It returns the entry's LSN (0 when skipped); the entry is
+// locally durable when it returns. A peer that cannot take it now is not an
+// error here: the entry is in the log and a Sync needs it on K replicas.
+// Caller: the host's primary admission, before any guest write or Sync is
+// admitted.
+func (v *ReplicationVolume) WriteEpochStart(ctx context.Context, epoch uint64) (uint64, error) {
+	v.startMu.Lock()
+	defer v.startMu.Unlock()
+	if v.lifecycle.Err() != nil {
+		return 0, fmt.Errorf("replication: epoch %d start: volume %s closed", epoch, v.volumeID)
+	}
+	end, err := v.store.Sync()
+	if err != nil {
+		return 0, fmt.Errorf("replication: epoch %d start: local sync: %w", epoch, err)
+	}
+	if v.store.NextLSN() == 1 {
+		return 0, nil // no entry at all
+	}
+	v.mu.Lock()
+	t, done := v.epochs, v.epochStartEpoch == epoch
+	v.mu.Unlock()
+	if done {
+		return 0, nil
+	}
+	// The entry's epoch is recorded by the epoch table: without it, the
+	// entry would carry no epoch, and nothing is written.
+	if t == nil {
+		return 0, fmt.Errorf("replication: epoch %d start: no epoch table installed", epoch)
+	}
+	// The row is made durable before its entries (EpochTable.Note), so a
+	// crash can leave this epoch's row reserved above the recovered end
+	// with no entry: the entry is then written at the reserved LSN. A row at
+	// or below the end has an entry of this epoch; it is not written again,
+	// but every Sync still has to cover it.
+	var reserved uint64
+	for _, r := range t.Rows() {
+		if r.Epoch != epoch {
+			continue
+		}
+		if r.FirstLSN <= end {
+			// The hold is installed before the start is published (a release
+			// decides from the published start, without the start lock: one
+			// landing in between must find the hold to remove).
+			if !v.holdCheckpointBelow(epochStartHoldFor(r.FirstLSN)) {
+				// Already checkpointed: nothing to hold. The Sync floor
+				// still needs the entry on K replicas.
+				v.cancelCheckpointHold(r.FirstLSN)
+				log.Printf("replication: volume %s epoch %d start entry lsn=%d already checkpointed; no hold (a Sync still needs it on K replicas)", v.volumeID, epoch, r.FirstLSN)
+			}
+			v.mu.Lock()
+			if r.FirstLSN > v.epochStartLSN {
+				v.epochStartLSN = r.FirstLSN
+			}
+			v.epochStartEpoch = epoch
+			v.epochStartAcked = false
+			v.mu.Unlock()
+			if h := v.testAfterEpochStartPublish; h != nil {
+				h()
+			}
+			v.startConfirm(epoch, r.FirstLSN)
+			return 0, nil
+		}
+		reserved = r.FirstLSN
+	}
+	rw, ok := v.store.(storage.BlockRewriter)
+	if !ok {
+		return 0, fmt.Errorf("replication: epoch %d start: the store cannot rewrite a block atomically", epoch)
+	}
+	next := v.store.NextLSN()
+	// A reserved row must get the entry at its LSN: refused before anything
+	// is held or written when the next LSN is another.
+	if reserved != 0 && reserved != next {
+		return 0, fmt.Errorf("replication: epoch %d start: the epoch's reserved first lsn %d is not the next lsn %d", epoch, reserved, next)
+	}
+	// Held before the write, under the checkpoint leader role, so no flush
+	// can checkpoint past the entry. The checkpoint cannot be at or past an
+	// entry not yet written; if it is, the store is not what it claims.
+	if !v.holdCheckpointBelow(epochStartHoldFor(next)) {
+		v.cancelCheckpointHold(next)
+		return 0, fmt.Errorf("replication: epoch %d start: the checkpoint is at or past the next lsn %d", epoch, next)
+	}
+	// One atomic store step: a guest write to LBA 0 lands before it (copied)
+	// or after it (newer), never between its read and its append. A reserved
+	// row is checked inside it: refused, with nothing appended, when a write
+	// took the reserved LSN since the check above.
+	lsn, data, err := rw.RewriteBlock(ctx, 0, reserved)
+	if err != nil {
+		v.cancelCheckpointHold(next) // nothing appended
+		return 0, fmt.Errorf("replication: epoch %d start: rewrite LBA 0: %w", epoch, err)
+	}
+	if lsn != next {
+		// A guest write took the LSN in between: hold the entry's own LSN.
+		v.holdCheckpointBelow(epochStartHoldFor(lsn))
+		v.cancelCheckpointHold(next)
+	}
+	if err := v.Observe(ctx, 0, lsn, data); err != nil {
+		log.Printf("replication: volume %s epoch %d start entry lsn=%d not shipped now: %v (it is in the log; a Sync needs it on K replicas)", v.volumeID, epoch, lsn, err)
+	}
+	if _, err := v.store.Sync(); err != nil {
+		return 0, fmt.Errorf("replication: epoch %d start: local sync of lsn %d: %w", epoch, lsn, err)
+	}
+	v.mu.Lock()
+	if lsn > v.epochStartLSN {
+		v.epochStartLSN = lsn
+	}
+	v.epochStartEpoch = epoch
+	v.epochStartAcked = false
+	v.mu.Unlock()
+	if h := v.testAfterEpochStartPublish; h != nil {
+		h()
+	}
+	v.startConfirm(epoch, lsn)
+	return lsn, nil
+}
+
+// epochStartConfirmInterval paces the volume's own barrier to its
+// epoch-start entry (confirmEpochStart).
+const epochStartConfirmInterval = 500 * time.Millisecond
+
+// startConfirm starts the volume's own barrier to the epoch-start entry
+// (confirmEpochStart), owned by the volume: cancelled and joined on Close.
+func (v *ReplicationVolume) startConfirm(epoch, lsn uint64) {
+	v.confirmWG.Add(1)
+	go func() {
+		defer v.confirmWG.Done()
+		v.confirmEpochStart(epoch, lsn)
+	}()
+}
+
+// confirmEpochStart issues the volume's own barrier to the epoch-start entry
+// (a Sync with no guest data) until an acknowledgement that counts releases
+// the checkpoint hold (Sync); it stops then, when a later epoch starts, or
+// when the volume closes.
+func (v *ReplicationVolume) confirmEpochStart(epoch, lsn uint64) {
+	t := time.NewTicker(epochStartConfirmInterval)
+	defer t.Stop()
+	for {
+		v.mu.Lock()
+		done := v.closed || v.epochStartAcked || v.epochStartEpoch != epoch
+		v.mu.Unlock()
+		if done || v.lifecycle.Err() != nil {
+			return
+		}
+		// At most one local Sync of this loop unfinished at a time: a Sync
+		// whose acknowledgement wait timed out may leave its local Sync
+		// running.
+		if v.localSyncs.Load() == 0 {
+			ctx, cancel := context.WithTimeout(v.lifecycle, 5*time.Second)
+			_ = v.Sync(ctx, lsn) // releases the hold when the acknowledgement counts
+			cancel()
+		}
+		select {
+		case <-v.lifecycle.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// epochStartHoldFor is the checkpoint hold for an epoch-start entry at
+// start: the checkpoint stays below the entry.
+func epochStartHoldFor(start uint64) uint64 { return start }
+
+// holdCheckpointBelow holds the store's checkpoint below lsn, when the store
+// has a checkpoint, and reports whether the published checkpoint is below
+// it (a checkpoint already at or past lsn is not lowered).
+func (v *ReplicationVolume) holdCheckpointBelow(lsn uint64) bool {
+	if h, ok := v.store.(storage.CheckpointHolder); ok {
+		return h.HoldCheckpointBelow(lsn) < lsn
+	}
+	return true
+}
+
+// releaseCheckpointHold releases, after an acknowledgement through the
+// epoch-start entry at start, the holds at or below it; a later epoch's
+// hold, set after this release was decided, stays.
+func (v *ReplicationVolume) releaseCheckpointHold(start uint64) {
+	if h, ok := v.store.(storage.CheckpointHolder); ok {
+		h.ReleaseCheckpointHold(epochStartHoldFor(start))
+	}
+}
+
+// cancelCheckpointHold withdraws exactly the provisional hold for an entry
+// at start that no acknowledgement covers (not appended, already
+// checkpointed, or moved to another LSN); every other hold stays.
+func (v *ReplicationVolume) cancelCheckpointHold(start uint64) {
+	if h, ok := v.store.(storage.CheckpointHolder); ok {
+		h.CancelCheckpointHold(epochStartHoldFor(start))
+	}
 }
 
 // reconcilePeer asks the peer for its (last data epoch, end) in a barrier
@@ -328,11 +618,25 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 		return err
 	}
 	start := time.Now()
+	// A Sync covers the primary's own-epoch entry: its barrier reaches at
+	// least that entry on K replicas before anything is acknowledged.
+	v.mu.Lock()
+	if targetLSN < v.epochStartLSN {
+		targetLSN = v.epochStartLSN
+	}
+	v.mu.Unlock()
 	orderStart := time.Now()
 	if err := v.waitUntilShipped(ctx, targetLSN); err != nil {
 		return err
 	}
 	v.syncOrderWait.Add(replicationDurationNanos(time.Since(orderStart)))
+	// A full peer queue is waited on here, before v.mu (see
+	// waitForPeerCapacity); the barrier still follows every write up to
+	// targetLSN, all of them dispatched before waitUntilShipped returned. The
+	// caller's cancellation ends the wait without degrading the peer.
+	if err := v.waitForPeerCapacity(ctx); err != nil {
+		return err
+	}
 	lockStart := time.Now()
 	v.mu.Lock()
 	v.syncOps.Add(1)
@@ -346,28 +650,63 @@ func (v *ReplicationVolume) Sync(ctx context.Context, targetLSN uint64) error {
 		return fmt.Errorf("replication: Sync: volume %s membership transition in progress", v.volumeID)
 	}
 	mode := v.durabilityMode
+	// After a replicated admission (an epoch-start entry), a sync mode with
+	// no peer attached would count zero acknowledgements as K: refused.
+	if mode != DurabilityBestEffort && v.epochStartLSN != 0 && len(v.peerQueues) == 0 {
+		v.mu.Unlock()
+		return fmt.Errorf("replication: Sync: volume %s has no peer to acknowledge in %s", v.volumeID, mode)
+	}
+	membership := v.membershipSerial
 	localResult := make(chan localSyncResult, 1)
+	v.localSyncs.Add(1)
 	go func() {
+		defer v.localSyncs.Add(-1)
 		_, err := v.store.Sync()
 		localResult <- localSyncResult{err: err}
 	}()
 
 	peerCount := len(v.peerQueues)
 	results := make(chan peerWorkResult, peerCount)
-	for _, q := range v.peerQueues {
-		depth, err := q.enqueueBarrier(targetLSN, results)
-		v.observeQueueDepth(depth)
-		if err != nil {
-			v.observeQueueError(err)
-			results <- peerWorkResult{peerID: q.peerID, err: err}
-			v.replaceTerminalPeerQueueLocked(q.peerID, q)
-		}
+	work := peerWork{kind: peerWorkBarrier, targetLSN: targetLSN, result: results}
+	onErr := func(q *peerWorkQueue, err error) { // under v.mu
+		v.observeQueueError(err)
+		results <- peerWorkResult{peerID: q.peerID, err: err}
+		v.replaceTerminalPeerQueueLocked(q.peerID, q)
 	}
+	full := v.tryEnqueueAllLocked(work, onErr)
 	v.mu.Unlock()
+	v.retryFullEnqueues(ctx, full, work, results, onErr)
 	defer func() {
 		v.syncDuration.Add(replicationDurationNanos(time.Since(start)))
 	}()
-	return waitForSyncAcks(ctx, mode, targetLSN, peerCount, localResult, results)
+	if err := waitForSyncAcks(ctx, mode, targetLSN, peerCount, localResult, results); err != nil {
+		return err
+	}
+	v.releaseAfterAck(targetLSN, mode, peerCount, membership)
+	return nil
+}
+
+// releaseAfterAck releases the epoch-start hold after an acknowledged Sync
+// to targetLSN, if that acknowledgement counts: it covers the entry, a peer
+// took part (in a replicated mode), and the membership it went to is still
+// the current one, with no replacement in progress (a barrier issued to
+// the old peers proves nothing about the new). It does not wait for an epoch
+// start in progress (which holds startMu across store I/O): the decision is
+// taken under v.mu, and the release through the decided entry's LSN leaves
+// any later epoch's hold, set meanwhile, in place.
+func (v *ReplicationVolume) releaseAfterAck(targetLSN uint64, mode DurabilityMode, peerCount int, membership uint64) {
+	v.mu.Lock()
+	epochStart := v.epochStartLSN
+	release := epochStart != 0 && targetLSN >= epochStart && !v.epochStartAcked &&
+		(mode == DurabilityBestEffort || peerCount > 0) &&
+		v.membershipSerial == membership && !v.membershipUpdating
+	if release {
+		v.epochStartAcked = true
+	}
+	v.mu.Unlock()
+	if release {
+		v.releaseCheckpointHold(epochStart)
+	}
 }
 
 // UpdateReplicaSet applies the authoritative replica set from a master
@@ -457,6 +796,9 @@ func (v *ReplicationVolume) UpdateReplicaSet(generation uint64, targets []Replic
 		}
 	}
 	v.membershipUpdating = membershipChanged
+	if membershipChanged {
+		v.membershipSerial++
+	}
 
 	// Detach removed and lineage-replaced peers while holding membership
 	// state, then stop their executors without v.mu. Replacements are not
@@ -973,6 +1315,12 @@ type writeAckSet struct {
 
 func (v *ReplicationVolume) dispatchLocalWrite(w LocalWrite) writeAckSet {
 	start := time.Now()
+	// The one drainer waits here for a full peer queue, before v.mu, so a
+	// slow peer delays this write without holding the volume (Sync,
+	// membership, status) behind it; closing the volume ends the wait.
+	if err := v.waitForPeerCapacity(v.lifecycle); err != nil {
+		return writeAckSet{directErr: fmt.Errorf("replication: OnLocalWrite: volume %s: %w", v.volumeID, err)}
+	}
 	lockStart := time.Now()
 	v.mu.Lock()
 	v.writeOps.Add(1)
@@ -988,25 +1336,27 @@ func (v *ReplicationVolume) dispatchLocalWrite(w LocalWrite) writeAckSet {
 	mode := v.durabilityMode
 	peerCount := len(v.peerQueues)
 	results := make(chan peerWorkResult, peerCount)
-	for _, q := range v.peerQueues {
-		depth, err := q.enqueueWrite(w, results)
-		v.observeQueueDepth(depth)
-		if err != nil {
-			v.observeQueueError(err)
-			results <- peerWorkResult{peerID: q.peerID, err: err}
-			replacement := v.replaceTerminalPeerQueueLocked(q.peerID, q)
-			if replacement != nil && replacement != q {
-				shadowDepth, shadowErr := replacement.enqueueWrite(w, nil)
-				v.observeQueueDepth(shadowDepth)
-				if shadowErr != nil {
-					v.observeQueueError(shadowErr)
-					log.Printf("replication: retained write enqueue failed peer=%s lsn=%d: %v",
-						q.peerID, w.LSN, shadowErr)
-				}
+	work := peerWork{kind: peerWorkWrite, write: w, result: results}
+	onErr := func(q *peerWorkQueue, err error) { // under v.mu
+		v.observeQueueError(err)
+		results <- peerWorkResult{peerID: q.peerID, err: err}
+		replacement := v.replaceTerminalPeerQueueLocked(q.peerID, q)
+		if replacement != nil && replacement != q {
+			shadowDepth, full, shadowErr := replacement.tryEnqueue(peerWork{kind: peerWorkWrite, write: w})
+			if full {
+				shadowErr = fmt.Errorf("%w: peer %s depth %d", ErrPeerQueueSaturated, q.peerID, v.peerQueueDepth)
+			}
+			v.observeQueueDepth(shadowDepth)
+			if shadowErr != nil {
+				v.observeQueueError(shadowErr)
+				log.Printf("replication: retained write enqueue failed peer=%s lsn=%d: %v",
+					q.peerID, w.LSN, shadowErr)
 			}
 		}
 	}
+	full := v.tryEnqueueAllLocked(work, onErr)
 	v.mu.Unlock()
+	v.retryFullEnqueues(v.lifecycle, full, work, results, onErr)
 
 	// No per-write log line here (#204): at RF=1 it filled the volume log under
 	// sustained writes. Per-write evidence is in the counters (Stats).
@@ -1016,6 +1366,98 @@ func (v *ReplicationVolume) dispatchLocalWrite(w LocalWrite) writeAckSet {
 		rf:        peerCount + 1,
 		peerCount: peerCount,
 		results:   results,
+	}
+}
+
+// waitForPeerCapacity waits, holding no volume lock, until every current
+// peer queue has a slot or is terminal (a queue whose worker frees no slot
+// for its no-progress window saturates: waitForSlot), or ctx ends: then it
+// returns ctx's error and degrades no peer. Writes are enqueued by the one
+// drainer (drainOrderedWrites) and a barrier only after every write up to
+// its target was dispatched, so waiting here keeps each peer's order.
+func (v *ReplicationVolume) waitForPeerCapacity(ctx context.Context) error {
+	for {
+		v.mu.Lock()
+		var full []*peerWorkQueue
+		for _, q := range v.peerQueues {
+			if !q.hasRoom() {
+				full = append(full, q)
+			}
+		}
+		v.mu.Unlock()
+		if len(full) == 0 {
+			return nil
+		}
+		for _, q := range full {
+			_ = q.waitForSlot(ctx) // a saturated queue is terminal: its enqueue reports it
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+type fullPeerEnqueue struct {
+	id string
+	q  *peerWorkQueue
+}
+
+// tryEnqueueAllLocked enqueues work to every peer queue without waiting
+// (v.mu held) and returns the queues that were full: a store-learning job
+// or an exchange, which do not take v.mu, took a slot after
+// waitForPeerCapacity. onErr handles a terminal queue, under v.mu.
+func (v *ReplicationVolume) tryEnqueueAllLocked(work peerWork, onErr func(*peerWorkQueue, error)) []fullPeerEnqueue {
+	var full []fullPeerEnqueue
+	for id, q := range v.peerQueues {
+		depth, isFull, err := q.tryEnqueue(work)
+		if isFull {
+			full = append(full, fullPeerEnqueue{id: id, q: q})
+			continue
+		}
+		v.observeQueueDepth(depth)
+		if err != nil {
+			onErr(q, err)
+		}
+	}
+	return full
+}
+
+// retryFullEnqueues enqueues work to the queues tryEnqueueAllLocked found
+// full: it waits for each outside v.mu, then enqueues to the same queue
+// under v.mu (the one drainer is the only writer, so the peer's order
+// holds). A peer whose queue was replaced or removed meanwhile, or a closed
+// volume, gets ErrPeerQueueClosed as its result; when ctx ends, every peer
+// still waiting gets ctx's error and no peer is degraded.
+func (v *ReplicationVolume) retryFullEnqueues(ctx context.Context, full []fullPeerEnqueue, work peerWork, results chan<- peerWorkResult, onErr func(*peerWorkQueue, error)) {
+	for len(full) > 0 {
+		for _, f := range full {
+			_ = f.q.waitForSlot(ctx)
+		}
+		if err := ctx.Err(); err != nil {
+			for _, f := range full {
+				results <- peerWorkResult{peerID: f.id, err: err}
+			}
+			return
+		}
+		v.mu.Lock()
+		var again []fullPeerEnqueue
+		for _, f := range full {
+			if v.closed || v.peerQueues[f.id] != f.q {
+				results <- peerWorkResult{peerID: f.id, err: fmt.Errorf("%w: peer %s", ErrPeerQueueClosed, f.id)}
+				continue
+			}
+			depth, isFull, err := f.q.tryEnqueue(work)
+			if isFull {
+				again = append(again, f)
+				continue
+			}
+			v.observeQueueDepth(depth)
+			if err != nil {
+				onErr(f.q, err)
+			}
+		}
+		v.mu.Unlock()
+		full = again
 	}
 }
 
@@ -1062,7 +1504,13 @@ func (v *ReplicationVolume) Close() error {
 	v.updateMu.Lock()
 	defer v.updateMu.Unlock()
 
+	// Cancelled first (a later epoch start is refused); then an epoch start in
+	// progress is joined (it may register a barrier, which sees the cancelled
+	// lifecycle), then the barriers, before the borrowed store is released.
 	v.cancel()
+	v.startMu.Lock()
+	v.startMu.Unlock() //nolint:staticcheck // the empty section joins an epoch start in progress
+	v.confirmWG.Wait() // the background barriers end on the cancelled lifecycle
 	v.orderMu.Lock()
 	if !v.orderClosed {
 		v.orderClosed = true
@@ -1239,7 +1687,11 @@ func (v *ReplicationVolume) applyExpectedStoresLocked(targets []ReplicaTarget) {
 		}
 		cur := p.Target()
 		if cur.Epoch == t.Epoch && cur.EndpointVersion == t.EndpointVersion && cur.DataAddr == t.DataAddr {
-			p.setExpectedStore(t.StoreID)
+			if p.setExpectedStore(t.StoreID) {
+				// A barrier answered by the old store proves nothing about
+				// the new one: it must not release an epoch-start hold.
+				v.membershipSerial++
+			}
 		}
 	}
 }
@@ -1276,6 +1728,19 @@ func (v *ReplicationVolume) AttestedStores() map[string]storage.StoreID {
 // PeerStatuses returns a stable, sorted diagnostic snapshot of all
 // currently tracked peers. This is intentionally a status surface, not
 // a control surface: callers cannot mutate the returned peer state.
+// PeerExpectedStore reports the store the master recorded for a peer (the
+// one its barrier must report for the peer to count), and whether the peer
+// is in the set. A read: it changes nothing.
+func (v *ReplicationVolume) PeerExpectedStore(replicaID string) (storage.StoreID, bool) {
+	v.mu.Lock()
+	p := v.peers[replicaID]
+	v.mu.Unlock()
+	if p == nil {
+		return storage.StoreID{}, false
+	}
+	return p.expectedStore(), true
+}
+
 func (v *ReplicationVolume) PeerStatuses() []ReplicaPeerStatus {
 	v.mu.Lock()
 	defer v.mu.Unlock()

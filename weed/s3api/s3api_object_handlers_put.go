@@ -1167,7 +1167,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	storeSSEMetadata(entry, sseResult)
 	if mountBase != nil {
 		entry.Attributes.MtimeNs = int32(now.Nanosecond())
-		preserveMountSSES3Attributes(entry, mountBase)
+		preserveMountSSES3Attributes(r.Header, entry, mountBase)
 		preserveMountResponseMetadata(r, entry, mountBase)
 		if stamp, ok := r.Context().Value(mountSSES3MtimeKey{}).(time.Time); ok {
 			entry.Attributes.Mtime, entry.Attributes.MtimeNs = stamp.Unix(), int32(stamp.Nanosecond())

@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const bundleRedacted = "[REDACTED]"
@@ -38,16 +40,26 @@ func bundleSensitiveKey(k string) bool {
 	}
 	return k == "key"
 }
-func (r *bundleRedactor) remember(s string) {
-	ordinary := strings.ToLower(s)
-	switch ordinary {
+
+// bundleMaskable reports a value that can be masked wherever it appears:
+// not empty, an ordinary word, the redaction marker, a short number or short
+// structure, each of which also occurs in logs that hold no credential.
+func bundleMaskable(s string) bool {
+	switch strings.ToLower(s) {
 	case "", "true", "false", "yes", "no", "null":
-		return
+		return false
 	}
 	if s == bundleRedacted {
-		return
+		return false
 	}
 	if len(s) < 8 && strings.Trim(s, "0123456789") == "" {
+		return false
+	}
+	return !bundleStructure(s)
+}
+
+func (r *bundleRedactor) remember(s string) {
+	if !bundleMaskable(s) {
 		return
 	}
 	if len(r.secrets) > 4096 {
@@ -111,6 +123,41 @@ func (r *bundleRedactor) discover(raw []byte) {
 	}
 	r.discoverText(string(raw))
 }
+
+// discoverValues learns every string in JSON whose values are all typed
+// credentials (the environment's), by structure alone. It reports false
+// when the JSON does not decode or a credential cannot be masked everywhere
+// (bundleMaskable): its source is then unproven.
+func (r *bundleRedactor) discoverValues(raw []byte) bool {
+	var v any
+	if bundleDecodeJSON(raw, &v) != nil {
+		return false
+	}
+	ok := true
+	var walk func(any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			for _, v := range x {
+				walk(v)
+			}
+		case []any:
+			for _, v := range x {
+				walk(v)
+			}
+		case string:
+			if !bundleMaskable(x) {
+				ok = false
+				return
+			}
+			r.rememberValue(x)
+		default:
+			ok = false
+		}
+	}
+	walk(v)
+	return ok
+}
 func (r *bundleRedactor) discoverValue(v any) {
 	switch x := v.(type) {
 	case map[string]any:
@@ -139,6 +186,31 @@ func (r *bundleRedactor) discoverValue(v any) {
 		r.discoverText(x)
 	}
 }
+
+// bundleUnescape decodes the escapes of a double-quoted string's body (\",
+// \n, \x41, \u00e9 ...), as strconv.Unquote decodes the literal "body". A
+// body it cannot decode (an unescaped quote or newline, a malformed escape)
+// is not decoded: ok is false.
+func bundleUnescape(body string) (string, bool) {
+	if strings.ContainsRune(body, '\n') {
+		return "", false
+	}
+	var b strings.Builder
+	for len(body) > 0 {
+		c, multibyte, tail, err := strconv.UnquoteChar(body, '"')
+		if err != nil {
+			return "", false
+		}
+		if c < utf8.RuneSelf || !multibyte {
+			b.WriteByte(byte(c))
+		} else {
+			b.WriteRune(c)
+		}
+		body = tail
+	}
+	return b.String(), true
+}
+
 func (r *bundleRedactor) discoverText(text string) {
 	matches := bundleSecretValue.FindAllStringSubmatch(text, 4097)
 	if len(matches) == 4097 {
@@ -153,7 +225,7 @@ func (r *bundleRedactor) discoverText(text string) {
 		}
 		for _, s := range m[2:] {
 			r.remember(s)
-			if decoded, e := strconv.Unquote(`"` + s + `"`); e == nil {
+			if decoded, ok := bundleUnescape(s); ok {
 				r.remember(decoded)
 			}
 		}
@@ -230,11 +302,25 @@ func (r *bundleRedactor) rememberValue(v any) {
 }
 
 // redactChecked is redact, and false when the redaction is not proven (two
-// JSON keys collided once sanitized): the caller then writes nothing of it.
+// JSON keys collided once sanitized, or pure structure was learned as a
+// credential): the caller then writes nothing of it.
 func (r *bundleRedactor) redactChecked(raw []byte) ([]byte, bool) {
 	r.collided = false
 	clean := r.redact(raw)
+	for s := range r.secrets {
+		if bundleStructure(s) {
+			return clean, false
+		}
+	}
 	return clean, !r.collided
+}
+
+// bundleStructure reports a short value with no letter or digit (the '['
+// that opens a JSON array, for one): it is syntax, not a credential, and
+// masking it everywhere would alter every log. A longer one may be a
+// password made only of punctuation, and is learned.
+func bundleStructure(s string) bool {
+	return len(s) < 8 && strings.IndexFunc(s, func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) }) < 0
 }
 
 func (r *bundleRedactor) redact(raw []byte) []byte {

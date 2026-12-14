@@ -33,20 +33,25 @@ const maxCSIEncryptedFileBytes = s3_constants.S3MaxPartSize
 // fh.entryLock (Lock) so concurrent Readers holding fh.entryLock.RLock() can
 // safely serve read-your-own-writes.
 type sseCSIStage struct {
-	mtime        string // explicit timestamp for a combined truncate and utimens
+	mtime        string // explicit publication timestamp, else the upload time
 	resize       *pendingCSIResize
 	base         *filer_pb.Entry
 	baseETag     string
 	uploadID     string
 	acceptedETag string
 	priorIDs     []string
+	priorSize    uint64 // largest size an upload in priorIDs sent
 	baseInode    uint64
 	baseCrtime   int64
 	baseSize     uint64
 	data         sseStageFile
 	chargedQuota int64
 	dirty        bool
-	settled      bool // published and subsequently unlinked, retained for reads only
+	// writeRevision is base.CommitTsNs when the last write was staged.
+	writeRevision int64
+	settled       bool            // published and subsequently unlinked, retained for reads only
+	owner         *filer_pb.Entry // the conflicting revision a readback found
+	ownerVersion  entryVersion
 }
 
 // Until the owner confirms a lost resize, reads keep the previous view.
@@ -84,9 +89,18 @@ func (wfs *WFS) abortCSIStageLocked(ctx context.Context, fh *FileHandle, status 
 		return
 	}
 	restored, version := stage.base, entryVersion{}
-	if latest, v, err := wfs.lookupFilerEntry(ctx, fh.FullPath()); err == nil && latest.GetAttributes().GetInode() == stage.baseInode && latest.CommitTsNs > stage.base.CommitTsNs {
+	latest, v, err := stage.owner, stage.ownerVersion, error(nil)
+	stage.owner = nil
+	if latest == nil {
+		latest, v, err = wfs.lookupFilerEntry(ctx, fh.FullPath())
+	}
+	if err == nil && latest.GetAttributes().GetInode() == stage.baseInode && latest.CommitTsNs > stage.base.CommitTsNs {
 		restored, version = latest, v
 	} else if stage.acceptedETag != "" {
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			// The owner may hold a newer commit of this inode: the next flush asks again.
+			return
+		}
 		var growth int64
 		if uint64(stage.data.size) > stage.baseSize {
 			growth = int64(uint64(stage.data.size) - stage.baseSize)
@@ -124,9 +138,22 @@ func (wfs *WFS) dropCSIStageLocked(fh *FileHandle) {
 	if stage == nil {
 		return
 	}
-	// A missing reply can hide a commit. Keep the possible growth charged
-	// until the same statistics window as a confirmed publication.
-	wfs.finishCSIStage(stage, !stage.settled && (stage.uploadID != "" || len(stage.priorIDs) > 0))
+	// A missing reply can hide a commit. Keep the largest size an unconfirmed
+	// upload sent charged until the same statistics window as a confirmed
+	// publication. Writes staged after the last upload were never sent.
+	var sent uint64
+	if !stage.settled {
+		sent = stage.priorSize
+		if stage.uploadID != "" && stage.publicationSize() > sent {
+			sent = stage.publicationSize()
+		}
+	}
+	var growth int64
+	if sent > stage.baseSize {
+		growth = int64(sent - stage.baseSize)
+	}
+	wfs.settleSSEQuota(stage.chargedQuota, growth)
+	stage.data.close()
 }
 
 func (wfs *WFS) finishCSIStage(stage *sseCSIStage, published bool) {
@@ -268,15 +295,12 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	if wfs.shuttingDown.Load() {
 		return fuse.EIO
 	}
-	// Take the same path and ancestor locks as rename before the handle
-	// lock. A write either joins the pre-move flush or sees the new name.
+	// A write either joins the pre-move flush or sees the new name.
 	release, st := wfs.lockCSIWritePath(fh)
 	if st != fuse.OK {
 		return st
 	}
 	defer release()
-	fhActiveLock := wfs.fhLockTable.AcquireLock("sseS3CSIWrite", fh.fh, util.ExclusiveLock)
-	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	if wfs.shuttingDown.Load() {
 		return fuse.EIO
 	}
@@ -353,9 +377,11 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 		return csiEncryptedWriteError(err)
 	}
 	stage.dirty = true
+	stage.writeRevision = stage.base.CommitTsNs
 	if createdStage {
 		fh.sseStage = stage
 	}
+	stage.mtime = ""
 
 	now := time.Now()
 	fh.entry.Lock()
@@ -384,6 +410,15 @@ func clearSSEPublishedPrivileges(entry *filer_pb.Entry) {
 // checksum pass over the staging file. A caller's cancellation still wins.
 func sseTransferContext(ctx context.Context, size uint64) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, 2*time.Minute+time.Duration(size>>20)*time.Second)
+}
+
+// keepAcknowledgedMtime publishes an acknowledged mtime the handle still
+// shows, so the upload time does not replace it.
+func (s *sseCSIStage) keepAcknowledgedMtime(live, acked *filer_pb.Entry) {
+	l, a := live.GetAttributes(), acked.GetAttributes()
+	if s != nil && l.GetMtime() == a.GetMtime() && l.GetMtimeNs() == a.GetMtimeNs() {
+		s.mtime = time.Unix(a.GetMtime(), int64(a.GetMtimeNs())).UTC().Format(time.RFC3339Nano)
+	}
 }
 
 // publishCSIStage sends a read-only view. The caller holds lockFlushTarget
@@ -423,6 +458,9 @@ func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path u
 			}
 			// No commit observed. A retry still has to match the original revision.
 			stage.priorIDs = append(stage.priorIDs, stage.uploadID)
+			if size := stage.publicationSize(); size > stage.priorSize {
+				stage.priorSize = size
+			}
 			stage.uploadID = ""
 			return fuse.EIO
 		}
@@ -438,6 +476,7 @@ func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path u
 			}
 			return fuse.EIO
 		}
+		stage.owner, stage.ownerVersion = ack, version
 		return fuse.Status(syscall.ESTALE)
 	}
 	fh.entryLock.Lock()
@@ -499,9 +538,6 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 		st = wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, stage.acceptedETag)
 	} else {
 		etag, err := wfs.publishCSIStage(ctx, path, stage)
-		if err != nil && stage.uploadID == "" {
-			return csiEncryptedWriteError(err)
-		}
 		if len(stage.priorIDs) > 0 && csiEncryptedWriteError(err) == fuse.Status(syscall.ESTALE) {
 			ack, _, lookupErr := wfs.lookupFilerEntry(ctx, path)
 			if lookupErr != nil && !errors.Is(lookupErr, filer_pb.ErrNotFound) {
@@ -514,6 +550,9 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 				etag, err = wfs.publishCSIStage(ctx, path, stage)
 			}
 		}
+		if err != nil && stage.uploadID == "" {
+			return csiEncryptedWriteError(err)
+		}
 		var respErr *smithyhttp.ResponseError
 		switch {
 		case err == nil:
@@ -521,7 +560,7 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 		case isClientRejectedS3Error(err):
 			wfs.abortCSIStageLocked(ctx, fh, csiEncryptedWriteError(err))
 			return fh.sseWriteErr
-		case errors.As(err, &respErr) && respErr.HTTPStatusCode() < 500:
+		case errors.As(err, &respErr) && respErr.HTTPStatusCode() > 0 && respErr.HTTPStatusCode() < 500:
 			// Refused before any commit, so the next flush sends it again.
 			stage.uploadID = ""
 			return csiEncryptedWriteError(err)
@@ -563,7 +602,7 @@ func (wfs *WFS) rebaseOnPriorCSIPublication(stage *sseCSIStage, ack *filer_pb.En
 		stage.baseSize = size
 	}
 	stage.base, stage.baseETag = ack, sseCSIBaseETag(ack, filer.FileSize(ack))
-	stage.priorIDs, stage.uploadID, stage.acceptedETag = nil, "", ""
+	stage.priorIDs, stage.priorSize, stage.uploadID, stage.acceptedETag = nil, 0, "", ""
 	return true
 }
 
@@ -666,7 +705,8 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 		}
 		return st
 	}
-	if candidate.uploadID != "" && (!errors.As(err, &respErr) || respErr.HTTPStatusCode() >= 500) {
+	// The SDK reports a transport error as a response with no status.
+	if candidate.uploadID != "" && (!errors.As(err, &respErr) || respErr.HTTPStatusCode() == 0 || respErr.HTTPStatusCode() >= 500) {
 		fh.entryLock.Lock()
 		stage.uploadID = candidate.uploadID
 		stage.chargedQuota = candidate.chargedQuota
@@ -739,12 +779,18 @@ func csiEncryptedWriteError(err error) fuse.Status {
 	return fuse.EIO
 }
 
+// The staged size is set before setAttrByPbEntry records the reply.
 func (wfs *WFS) setCSIHandleAttrLocked(attr *fuse.Attr, inode uint64, fh *FileHandle) {
-	wfs.setAttrByPbEntry(attr, inode, fh.entry.Entry, true)
+	size, staged := fh.stagedSizeLocked()
+	attr.Size = size
+	wfs.setAttrByPbEntry(attr, inode, fh.entry.Entry, !staged)
+}
+
+func (fh *FileHandle) stagedSizeLocked() (uint64, bool) {
 	if stage := fh.sseStage; stage != nil && stage.dirty {
-		attr.Size = uint64(stage.data.size)
-		attr.Blocks = (attr.Size + blockSize - 1) / blockSize
+		return uint64(stage.data.size), true
 	}
+	return 0, false
 }
 
 func (wfs *WFS) setHandleAttr(attr *fuse.Attr, inode uint64, fh *FileHandle) {

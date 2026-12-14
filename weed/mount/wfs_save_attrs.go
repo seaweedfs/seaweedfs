@@ -153,21 +153,33 @@ func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb
 	if acked.GetAttributes().GetInode() != 0 && live.GetAttributes().GetInode() != acked.GetAttributes().GetInode() {
 		return
 	}
-	if stage := fh.sseStage; stage != nil && committed != 0 && stage.base.CommitTsNs > committed {
+	stage := fh.sseStage
+	// A write staged on the acknowledged revision or a later one followed
+	// the commit, so its times win.
+	writeFollowed := stage != nil && committed != 0 && stage.writeRevision >= committed
+	if stage != nil && committed != 0 && stage.base.CommitTsNs > committed {
 		// A newer metadata event already supplied its mtime. Only
 		// retain a local timestamp if that revision still carries it.
-		if newer := stage.base.GetAttributes(); newer.GetMtime() == acked.GetAttributes().GetMtime() && newer.GetMtimeNs() == acked.GetAttributes().GetMtimeNs() {
+		if newer := stage.base.GetAttributes(); !writeFollowed && newer.GetMtime() == acked.GetAttributes().GetMtime() && newer.GetMtimeNs() == acked.GetAttributes().GetMtimeNs() {
 			probe := &filer_pb.Entry{Attributes: proto.Clone(live.Attributes).(*filer_pb.FuseAttributes)}
 			retain(probe, acked)
 			live.Attributes.Mtime, live.Attributes.MtimeNs = probe.Attributes.Mtime, probe.Attributes.MtimeNs
+			stage.keepAcknowledgedMtime(live, acked)
 		}
 		return
 	}
+	a := live.GetAttributes()
+	mtime, mtimeNs, ctime, ctimeNs := a.GetMtime(), a.GetMtimeNs(), a.GetCtime(), a.GetCtimeNs()
 	retain(live, acked)
-	if stage := fh.sseStage; stage != nil && sameEntryContent(acked, stage.base) && sameContentFile(acked, stage.base) && committed > stage.base.CommitTsNs {
+	if writeFollowed {
+		a = live.Attributes
+		a.Mtime, a.MtimeNs, a.Ctime, a.CtimeNs = mtime, mtimeNs, ctime, ctimeNs
+	}
+	if stage != nil && sameEntryContent(acked, stage.base) && sameContentFile(acked, stage.base) && committed > stage.base.CommitTsNs {
 		stage.base = proto.Clone(acked).(*filer_pb.Entry)
 		stage.base.CommitTsNs = committed
 	}
+	fh.sseStage.keepAcknowledgedMtime(live, acked)
 }
 
 // A path lock covers the owner RPC through local installation/retention, and

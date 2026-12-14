@@ -1552,6 +1552,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			detached = wfs.inodeToPath.RemovePathOf(inode, filePath)
 			fh.isDeleted = true
 			fh.deleteEpoch++
+			wfs.dropNameLease(fh)
 		}
 		if !fh.dirtyMetadata {
 			fh.dirtyPages.Destroy()
@@ -1585,9 +1586,13 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			fh.baseEntry.Store(stage.base)
 			fh.entry.Lock()
 			old := fh.entry.Entry.Attributes
-			candidate.Attributes.FileSize = uint64(stage.data.size)
+			if stage.dirty {
+				candidate.Attributes.FileSize = uint64(stage.data.size)
+			}
 			if !mtimeChanged {
 				candidate.Attributes.Mtime, candidate.Attributes.MtimeNs = old.Mtime, old.MtimeNs
+			} else {
+				stage.mtime = ""
 			}
 			clearSSEPublishedPrivileges(candidate)
 			fh.entry.Entry = candidate
@@ -1629,6 +1634,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		detached = true
 		fh.isDeleted = true
 		fh.deleteEpoch++
+		wfs.dropNameLease(fh)
 		fh.advanceEntryVersion(candidateTsNs, 0)
 		return
 	}

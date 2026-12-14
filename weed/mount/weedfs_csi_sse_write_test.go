@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/server/constants"
@@ -31,15 +32,16 @@ import (
 
 type csiSSETestFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	beforeRename    func()
-	afterUpdate     func()
 	mu              sync.Mutex
 	entries         map[util.FullPath]*filer_pb.Entry
 	failLookup      atomic.Bool
-	replaceOnLookup atomic.Bool
+	beforeLookup    func()
 	beforeRollback  func(*filer_pb.Entry)
+	beforeRename    func()
+	afterUpdate     func()
 	deletes         int
 	logTs           int64
+	replaceOnLookup atomic.Bool
 }
 
 func newCSISSETestFiler() *csiSSETestFiler {
@@ -117,6 +119,9 @@ func (f *csiSSETestFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntry
 }
 
 func (f *csiSSETestFiler) LookupDirectoryEntry(_ context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if f.beforeLookup != nil {
+		f.beforeLookup()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failLookup.Load() {
@@ -207,7 +212,9 @@ type fakeSSES3Gateway struct {
 	objects     map[string]encryptedFakeObject
 	failPUT     int
 	failCode    string
+	onRefusal   func()
 	loseReply   atomic.Bool
+	dropReply   atomic.Bool
 	delayCommit atomic.Bool
 	commitLater func()
 	failRefresh atomic.Bool
@@ -347,6 +354,9 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			if r.Header.Get("If-Match") != sseCSIBaseETag(base, base.Attributes.FileSize) ||
 				q.Get(s3_constants.MountSSES3InodeQuery) != strconv.FormatUint(base.Attributes.Inode, 10) ||
 				q.Get(s3_constants.MountSSES3RevisionQuery) != strconv.FormatInt(base.CommitTsNs, 10) {
+				if g.onRefusal != nil {
+					g.onRefusal()
+				}
 				w.Header().Set("Content-Type", "application/xml")
 				w.WriteHeader(http.StatusPreconditionFailed)
 				_, _ = w.Write([]byte(`<Error><Code>PreconditionFailed</Code></Error>`))
@@ -386,29 +396,36 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			next.Extended[s3_constants.ExtETagKey] = []byte(hexMD5)
 			next.Extended[s3_constants.AmzServerSideEncryption] = []byte(s3_constants.SSEAlgorithmAES256)
 			next.Extended[s3_constants.MountSSES3UploadKey] = []byte(q.Get(s3_constants.MountSSES3UploadQuery))
-			if g.delayCommit.Swap(false) {
-				g.mu.Lock()
-				g.commitLater = func() { fakeFiler.put(filerPath, next) }
-				g.mu.Unlock()
-				w.WriteHeader(http.StatusBadGateway)
-				return
-			}
-			fakeFiler.put(filerPath, next)
-			if g.failRefresh.Swap(false) {
-				fakeFiler.failLookup.Store(true)
-			}
-
 			iv := make([]byte, aes.BlockSize)
 			if _, err := rand.Read(iv); err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
 			encrypted := g.cryptCTR(iv, body)
+			commit := func() {
+				fakeFiler.put(filerPath, next)
+				g.mu.Lock()
+				g.objects[key] = encryptedFakeObject{ciphertext: encrypted, iv: iv, etag: quotedETag}
+				g.mu.Unlock()
+			}
+			if g.delayCommit.Swap(false) {
+				g.mu.Lock()
+				g.commitLater = commit
+				g.mu.Unlock()
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			commit()
+			if g.failRefresh.Swap(false) {
+				fakeFiler.failLookup.Store(true)
+			}
 
-			g.mu.Lock()
-			g.objects[key] = encryptedFakeObject{ciphertext: encrypted, iv: iv, etag: quotedETag}
-			g.mu.Unlock()
-
+			if g.dropReply.Swap(false) {
+				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					conn.Close()
+				}
+				return
+			}
 			if g.loseReply.Swap(false) {
 				w.WriteHeader(http.StatusBadGateway)
 				return
@@ -526,6 +543,59 @@ func TestCSISSES3FailedCreatePreservesReplacement(t *testing.T) {
 	code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_EXCL|syscall.O_WRONLY), "peer", &out)
 	if code != fuse.EACCES || filer.stored("/buckets/b/pvc1/peer") == nil || filer.deletes != 0 {
 		t.Fatalf("failed Create = %v, deletes = %d; replacement must survive", code, filer.deletes)
+	}
+}
+
+// A parent rename must not move the placeholder before the create publishes
+// or rolls it back.
+func TestCSISSES3CreateWaitsForParentRename(t *testing.T) {
+	wfs, filer, _ := newCSISSES3TestMount(t)
+	unlock := wfs.lockDirRename("/buckets/b/pvc1")
+	var out fuse.CreateOut
+	created := make(chan fuse.Status, 1)
+	go func() { created <- wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "moved.txt", &out) }()
+	if !stillWaiting(created) {
+		t.Fatal("the create ran while a rename held its directory")
+	}
+	if filer.stored("/buckets/b/pvc1/moved.txt") != nil {
+		t.Fatal("the placeholder was created while a rename held its directory")
+	}
+	unlock()
+	if st := waitStatus(t, "Create", created); st != fuse.OK {
+		t.Fatalf("Create = %v, want OK", st)
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: out.NodeId}, Fh: out.Fh})
+}
+
+func TestCSISSEUnlinkedWriteSkipsCreateLock(t *testing.T) {
+	w, _, _, _, in := newSSEHandle(t)
+	if code := w.Unlink(make(chan struct{}), &fuse.InHeader{NodeId: 1}, "stage"); code != fuse.OK {
+		t.Fatalf("Unlink = %v", code)
+	}
+	// A create of the name holds this while it waits for the old handle's DLM.
+	_, unlock, code := w.lockCreateDir(1, "stage")
+	if code != fuse.OK {
+		t.Fatal(code)
+	}
+	defer unlock()
+	written := make(chan fuse.Status, 1)
+	go func() { _, st := w.Write(nil, &in, []byte("abc")); written <- st }()
+	if st := waitStatus(t, "Write", written); st != fuse.Status(syscall.ESTALE) {
+		t.Fatalf("Write on the unlinked handle = %v, want ESTALE", st)
+	}
+}
+
+func TestCSISSEUnlinkGivesUpNameLease(t *testing.T) {
+	w, _, _, fh, _ := newSSEHandle(t)
+	// A create of the name waits for this lease while holding the path lock
+	// a write that passed its unlinked check before the unlink waits for.
+	fh.dlmLock = cluster.NewLockClient(w.option.GrpcDialOption, w.option.FilerAddresses[0]).
+		StartLongLivedLock(string(fh.FullPath()), "old handle", nil, time.Second)
+	if code := w.Unlink(make(chan struct{}), &fuse.InHeader{NodeId: 1}, "stage"); code != fuse.OK {
+		t.Fatalf("Unlink = %v", code)
+	}
+	if fh.dlmLock != nil {
+		t.Fatal("the unlinked handle kept the name's lease")
 	}
 }
 
