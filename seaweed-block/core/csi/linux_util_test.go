@@ -1,6 +1,12 @@
 package csi
 
-import "testing"
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"testing"
+)
 
 func TestParseISCSIMultipathDeviceForIQN_UsesRawDeviceMembership(t *testing.T) {
 	out := `mpatha (36001405f7d3f3e5a) dm-0 LIO-ORG,sw-block
@@ -140,5 +146,49 @@ func TestNVMeConnectAlreadyConnectedIsIdempotentSuccess(t *testing.T) {
 	}
 	if nvmeConnectAlreadyConnected("connection refused") {
 		t.Fatal("unrelated connect failure must not be ignored")
+	}
+}
+
+// mountpointExitHelper exits with the code in its environment, so the tests
+// below get a real *exec.ExitError for each mountpoint exit status.
+func TestMountpointExitHelper(t *testing.T) {
+	code := os.Getenv("CSI_MOUNTPOINT_HELPER_EXIT")
+	if code == "" {
+		t.Skip("helper process only")
+	}
+	n, _ := strconv.Atoi(code)
+	os.Exit(n)
+}
+
+func runMountpointHelper(t *testing.T, code int) error {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMountpointExitHelper$")
+	cmd.Env = append(os.Environ(), "CSI_MOUNTPOINT_HELPER_EXIT="+strconv.Itoa(code))
+	return cmd.Run()
+}
+
+// Only "not a mountpoint" (exit 32) or a path that does not exist is "not
+// mounted"; any other failure of the check is an error, never "not mounted".
+func TestMountpointResultIsNotMountedOnlyWhenProven(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing")
+	cases := []struct {
+		name    string
+		target  string
+		err     error
+		mounted bool
+		wantErr bool
+	}{
+		{"mounted", dir, nil, true, false},
+		{"not a mountpoint", dir, runMountpointHelper(t, 32), false, false},
+		{"system error", dir, runMountpointHelper(t, 1), false, true},
+		{"missing path", missing, runMountpointHelper(t, 1), false, false},
+		{"not run", dir, exec.ErrNotFound, false, true},
+	}
+	for _, c := range cases {
+		mounted, err := mountpointResult(c.target, c.err)
+		if mounted != c.mounted || (err != nil) != c.wantErr {
+			t.Errorf("%s: mounted=%v err=%v, want mounted=%v error=%v", c.name, mounted, err, c.mounted, c.wantErr)
+		}
 	}
 }

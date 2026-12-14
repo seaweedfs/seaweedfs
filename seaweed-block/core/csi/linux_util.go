@@ -688,11 +688,7 @@ func (r *realMountUtil) Unmount(ctx context.Context, target string) error {
 }
 
 func (r *realMountUtil) IsMounted(ctx context.Context, target string) (bool, error) {
-	cmd := exec.CommandContext(ctx, "mountpoint", "-q", target)
-	if err := cmd.Run(); err != nil {
-		return false, nil
-	}
-	return true, nil
+	return mountpointResult(target, exec.CommandContext(ctx, "mountpoint", "-q", target).Run())
 }
 
 func (r *realMountUtil) isFormatted(ctx context.Context, device string) (bool, error) {
@@ -787,4 +783,12 @@ func blockDeviceInUse(sysBlock, name, mountinfo string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// mountpointResult maps the result of `mountpoint -q target`.
+func mountpointResult(target string, runErr error) (bool, error) {
+	if runErr != nil {
+		return false, nil
+	}
+	return true, nil
 }
