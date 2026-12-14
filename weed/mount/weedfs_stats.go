@@ -69,9 +69,7 @@ func (wfs *WFS) fetchStats(done chan struct{}, quotaRefresh uint64) {
 		Ttl:         fmt.Sprintf("%ds", wfs.option.TtlSec),
 		DiskType:    string(wfs.option.DiskType),
 	}
-	wfs.quotaMu.Lock()
-	published := wfs.ssePublishedQuota
-	wfs.quotaMu.Unlock()
+	requested := time.Now()
 	var resp *filer_pb.StatisticsResponse
 	err := wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 		glog.V(4).Infof("reading filer stats: %+v", request)
@@ -85,7 +83,7 @@ func (wfs *WFS) fetchStats(done chan struct{}, quotaRefresh uint64) {
 	wfs.stats.Lock()
 	if err == nil && wfs.stats.quotaRefresh == quotaRefresh {
 		glog.V(4).Infof("read filer stats: %+v", resp)
-		wfs.replaceStatsLocked(resp, published)
+		wfs.replaceStatsLocked(resp, requested)
 	} else if err != nil {
 		// the last known sizes beat the empty filesystem a bare return reports
 		glog.V(0).Infof("reading filer stats %v: %v", request, err)

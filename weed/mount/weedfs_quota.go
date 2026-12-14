@@ -17,7 +17,14 @@ const (
 	fastQuotaCheckInterval = 5 * time.Second
 	// Threshold for switching to fast check (90% of quota)
 	quotaWarningThreshold = 0.9
+	// A volume heartbeat plus the master's statistics cache, with margin.
+	sseStatisticsLag = 15 * time.Second
 )
+
+type ssePublication struct {
+	at    time.Time
+	bytes int64
+}
 
 // uncommittedBytes tracks bytes written locally but not yet reflected in filer statistics.
 // This is used for real-time quota enforcement between periodic checks.
@@ -102,7 +109,11 @@ func (wfs *WFS) settleSSEQuota(reserved, published int64) {
 	wfs.quotaMu.Lock()
 	defer wfs.quotaMu.Unlock()
 	wfs.ssePendingQuota -= reserved
+	if published <= 0 {
+		return
+	}
 	wfs.ssePublishedQuota += published
+	wfs.ssePublished = append(wfs.ssePublished, ssePublication{at: time.Now(), bytes: published})
 }
 
 func (wfs *WFS) loopCheckQuota() {
@@ -158,11 +169,7 @@ func (wfs *WFS) checkQuotaOnce() {
 			DiskType:    string(wfs.option.DiskType),
 		}
 
-		// Only charges present before the RPC can be retired by this snapshot.
-		// This loop issues one request at a time. Never hold quotaMu over I/O.
-		wfs.quotaMu.Lock()
-		published := wfs.ssePublishedQuota
-		wfs.quotaMu.Unlock()
+		requested := time.Now()
 		resp, err := client.Statistics(ctx, request)
 		if err != nil {
 			glog.V(0).Infof("reading quota usage %v: %v", request, err)
@@ -173,7 +180,7 @@ func (wfs *WFS) checkQuotaOnce() {
 		// Install the snapshot and retire its charges atomically for reservations.
 		wfs.quotaMu.Lock()
 		defer wfs.quotaMu.Unlock()
-		wfs.installQuotaStats(resp, published)
+		wfs.installQuotaStats(resp, requested)
 
 		// Reset uncommitted counter since we now have fresh data from filer
 		wfs.ResetUncommittedBytes()
@@ -195,32 +202,55 @@ func (wfs *WFS) checkQuotaOnce() {
 	}
 }
 
-// Statistics has no publication watermark and can be served from cache.
-// Retire only the observed increase, capped by charges predating the RPC.
-// Keep an unobserved balance when a snapshot is unchanged or decreases.
+// Statistics has no publication watermark and can be served from cache. A
+// reply retires the observed increase from charges published before it was
+// requested, and every charge published sseStatisticsLag before that, which
+// it reflects even when other deletes kept the usage from rising.
 // Caller holds quotaMu. StatFs and quota polling use the same accounting.
-func (wfs *WFS) installQuotaStats(resp *filer_pb.StatisticsResponse, published int64) {
+func (wfs *WFS) installQuotaStats(resp *filer_pb.StatisticsResponse, requested time.Time) {
 	wfs.stats.Lock()
 	defer wfs.stats.Unlock()
-	wfs.replaceStatsLocked(resp, published)
+	wfs.replaceStatsLocked(resp, requested)
 }
 
-func (wfs *WFS) replaceStatsLocked(resp *filer_pb.StatisticsResponse, published int64) {
+func (wfs *WFS) replaceStatsLocked(resp *filer_pb.StatisticsResponse, requested time.Time) {
 	old, used := wfs.stats.UsedSize, resp.UsedSize
 	if wfs.option.LogicalDiskUsage && resp.LogicalTotalSize > 0 {
 		old, used = wfs.stats.LogicalUsedSize, resp.LogicalUsedSize
 	}
-	if used > old && published > 0 {
-		retire := min(published, wfs.ssePublishedQuota)
-		if used-old < uint64(retire) {
-			retire = int64(used - old)
-		}
-		wfs.ssePublishedQuota -= retire
+	var increase int64
+	if used > old {
+		increase = int64(used - old)
 	}
+	wfs.retireSSEPublished(increase, requested)
 	wfs.stats.quotaRefresh++
 	wfs.stats.FileCount = resp.FileCount
 	wfs.stats.UsedSize = resp.UsedSize
 	wfs.stats.TotalSize = resp.TotalSize
 	wfs.stats.LogicalUsedSize = resp.LogicalUsedSize
 	wfs.stats.LogicalTotalSize = resp.LogicalTotalSize
+}
+
+func (wfs *WFS) retireSSEPublished(increase int64, requested time.Time) {
+	reflected := requested.Add(-sseStatisticsLag)
+	for len(wfs.ssePublished) > 0 && wfs.ssePublished[0].at.Before(requested) {
+		p := &wfs.ssePublished[0]
+		retire := min(p.bytes, increase)
+		if p.at.Before(reflected) {
+			retire = p.bytes
+		}
+		if retire == 0 {
+			break
+		}
+		increase = max(increase-p.bytes, 0)
+		p.bytes -= retire
+		wfs.ssePublishedQuota -= retire
+		if p.bytes > 0 {
+			break
+		}
+		wfs.ssePublished = wfs.ssePublished[1:]
+	}
+	if len(wfs.ssePublished) == 0 {
+		wfs.ssePublished = nil
+	}
 }

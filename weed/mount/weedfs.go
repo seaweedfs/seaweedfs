@@ -212,7 +212,8 @@ type WFS struct {
 	fuseServer            *fuse.Server
 	quotaMu               sync.Mutex
 	ssePendingQuota       int64 // growth reserved by dirty handles
-	ssePublishedQuota     int64 // growth published since the last statistics request
+	ssePublishedQuota     int64 // growth published but not yet in the statistics
+	ssePublished          []ssePublication
 	IsOverQuota           bool
 	accessReporter        *accessReporter // nil unless -accessReport
 	// Handle lock nesting order is defined at FileHandle.entryLock.
