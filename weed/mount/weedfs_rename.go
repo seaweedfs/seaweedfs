@@ -907,6 +907,11 @@ func (wfs *WFS) lockDirRename(dir util.FullPath) func() {
 // A waiting writer may have moved to another directory. Recheck its
 // path before staging against the observed revision.
 func (wfs *WFS) lockCSIWritePath(fh *FileHandle) (func(), fuse.Status) {
+	// An unlinked handle's write fails under its own lock. A create of the
+	// freed name can hold the path while it waits for this handle's DLM.
+	if wfs.handleDeleted(fh) {
+		return func() {}, fuse.OK
+	}
 	for attempt := 0; attempt < 4; attempt++ {
 		path := fh.FullPath()
 		unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "SSE write", "", path)

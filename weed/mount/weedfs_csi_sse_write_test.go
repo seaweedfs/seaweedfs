@@ -548,6 +548,24 @@ func TestCSISSES3CreateWaitsForParentRename(t *testing.T) {
 	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: out.NodeId}, Fh: out.Fh})
 }
 
+func TestCSISSEUnlinkedWriteSkipsCreateLock(t *testing.T) {
+	w, _, _, _, in := newSSEHandle(t)
+	if code := w.Unlink(make(chan struct{}), &fuse.InHeader{NodeId: 1}, "stage"); code != fuse.OK {
+		t.Fatalf("Unlink = %v", code)
+	}
+	// A create of the name holds this while it waits for the old handle's DLM.
+	_, unlock, code := w.lockCreateDir(1, "stage")
+	if code != fuse.OK {
+		t.Fatal(code)
+	}
+	defer unlock()
+	written := make(chan fuse.Status, 1)
+	go func() { _, st := w.Write(nil, &in, []byte("abc")); written <- st }()
+	if st := waitStatus(t, "Write", written); st != fuse.Status(syscall.ESTALE) {
+		t.Fatalf("Write on the unlinked handle = %v, want ESTALE", st)
+	}
+}
+
 func TestCSISSES3WriteHonorsOAppend(t *testing.T) {
 	wfs, _, gw := newCSISSES3TestMount(t)
 
