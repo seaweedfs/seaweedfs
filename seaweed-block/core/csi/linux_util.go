@@ -3,6 +3,7 @@ package csi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -785,10 +786,19 @@ func blockDeviceInUse(sysBlock, name, mountinfo string) (bool, error) {
 	return false, nil
 }
 
-// mountpointResult maps the result of `mountpoint -q target`.
+// mountpointResult maps the result of `mountpoint -q target`: exit 0 is
+// mounted; exit 32 ("not a mountpoint") or a target that does not exist is
+// not mounted; any other failure is an error, never "not mounted".
 func mountpointResult(target string, runErr error) (bool, error) {
-	if runErr != nil {
+	if runErr == nil {
+		return true, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) && exitErr.ExitCode() == 32 {
 		return false, nil
 	}
-	return true, nil
+	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, fmt.Errorf("mountpoint %s: %w", target, runErr)
 }
