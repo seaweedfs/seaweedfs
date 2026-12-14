@@ -167,6 +167,18 @@ func (c *testCluster) acquireLock(key, owner string, ttl time.Duration) (renewTo
 	return
 }
 
+// waitForBackup waits for the copy the primary replicates in its own goroutine.
+func (c *testCluster) waitForBackup(t *testing.T, key, token string, primary pb.ServerAddress) {
+	t.Helper()
+	_, backup := c.get(primary).LockRing.GetPrimaryAndBackup(key)
+	require.NotEmpty(t, backup, "lock %s should have a backup server", key)
+	backupDlm := c.get(backup)
+	require.Eventually(t, func() bool {
+		lock, found := backupDlm.GetLock(key)
+		return found && lock.Token == token
+	}, 5*time.Second, time.Millisecond, "backup %s should receive lock %s", backup, key)
+}
+
 // renewLock renews a lock on the primary node
 func (c *testCluster) renewLock(key, owner, token string, ttl time.Duration, primaryHost pb.ServerAddress) (newToken string, generation int64, err error) {
 	target := c.get(primaryHost)
@@ -210,6 +222,7 @@ func TestDLM_PrimaryCrash_BackupPromotes(t *testing.T) {
 	require.NotEmpty(t, backup, "should have a backup server")
 
 	// Verify backup has the lock
+	cluster.waitForBackup(t, key, renewToken, primaryHost)
 	backupDlm := cluster.get(backup)
 	backupLock, found := backupDlm.GetLock(key)
 	require.True(t, found, "backup should have the lock")
@@ -529,6 +542,9 @@ func TestDLM_NodeDropAndJoin_OwnershipDisruption(t *testing.T) {
 		token, _, primary, err := cluster.acquireLock(key, "owner", 30*time.Second)
 		require.NoError(t, err)
 		locks[i] = lockInfo{key: key, token: token, primary: primary}
+	}
+	for _, l := range locks {
+		cluster.waitForBackup(t, l.key, l.token, l.primary)
 	}
 
 	// Record primary for each lock before the change

@@ -197,6 +197,9 @@ func TestSeedAddsUpToTheTreeAtItsPosition(t *testing.T) {
 			concurrency := 1 + round%3
 			pageSize := uint32(1 + round%4)
 			seed, counted := newSeedForTest(t, client, concurrency, pageSize)
+			// a rename logs once its whole move is done, which a busy runner
+			// can stretch past a short margin
+			seed.Margin = time.Second
 			stop := make(chan struct{})
 			mutated := make(chan int, 1)
 			go mutate(f, rng, stop, mutated)

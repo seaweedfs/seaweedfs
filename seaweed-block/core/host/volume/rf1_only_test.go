@@ -201,22 +201,33 @@ func TestRF1Only_HeldRF1ReplayDoesNotClearANewerRefusal(t *testing.T) {
 	f := newRF1BackendHost(t)
 	f.h.applyFixtureFact(rf1Fact(2))
 	f.mustWrite(t, 2, 0xA2)
+	// The newer RF2@3 arrives while RF1@2 is held before its admit. Facts
+	// apply one at a time, so it is applied from another goroutine (the hook
+	// does not wait on it) once RF1@2's apply ends; the held RF1@2 cannot
+	// clear the refusal RF2@3 then records.
 	fired := false
+	newer := make(chan struct{})
 	f.h.rf1BeforeAdmit = func() {
 		if !fired {
 			fired = true
-			f.h.applyFixtureFact(rf2PrimaryFact(3))
+			go func() { defer close(newer); f.h.applyFixtureFact(rf2PrimaryFact(3)) }()
 		}
 	}
 	f.h.applyFixtureFact(rf1Fact(2))
 	f.h.rf1BeforeAdmit = nil
-	if !fired || f.a.callCount.Load() != 1 {
-		t.Fatalf("fixture fired=%v; held RF1@2 adopted=%d", fired, f.a.callCount.Load())
+	if !fired {
+		t.Fatal("the hook did not fire")
+	}
+	select {
+	case <-newer:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the newer RF2@3 did not apply after the held RF1@2")
 	}
 	f.assertRefusedAt(t, 3)
+	before := f.a.callCount.Load()
 	f.h.applyFixtureFact(rf1Fact(3))
-	if failed, reason := f.h.RoleAdmissionFailure(); failed || f.a.callCount.Load() != 2 || f.a.lastInfo.Epoch != 3 {
-		t.Fatalf("current RF1@3 not admitted: %v %q adopt=%d", failed, reason, f.a.callCount.Load())
+	if failed, reason := f.h.RoleAdmissionFailure(); failed || f.a.callCount.Load() != before+1 || f.a.lastInfo.Epoch != 3 {
+		t.Fatalf("current RF1@3 not admitted: %v %q adopt=%d (was %d)", failed, reason, f.a.callCount.Load(), before)
 	}
 	f.mustWrite(t, 3, 0xA3)
 }
@@ -237,8 +248,9 @@ func (u *holdingUpdater) UpdateReplicaSet(gen uint64, targets []replication.Repl
 }
 
 // Two workers: the replay worker's RF1@2 passes the stale check and parks in
-// the peer-set update; the stream worker's RF2@3 is refused meanwhile; the
-// replay then resumes. Bounded by timeouts.
+// the peer-set update; the stream worker's RF2@3 waits behind it (facts apply
+// one at a time), and once the replay resumes and ends, RF2@3 is applied and
+// refused: the parked RF1@2 cannot clear that refusal. Bounded by timeouts.
 func TestRF1Only_ParallelHeldReplayAndNewerRefusal(t *testing.T) {
 	f := newRF1BackendHost(t)
 	f.h.applyFixtureFact(rf1Fact(2))
@@ -283,22 +295,25 @@ func TestRF1Only_ParallelHeldReplayAndNewerRefusal(t *testing.T) {
 	go func() { defer close(stream); f.h.applyFixtureFact(rf2PrimaryFact(3)) }()
 	select {
 	case <-stream:
-	case <-time.After(5 * time.Second):
-		t.Fatal("stream worker blocked behind the parked replay")
+		t.Fatal("the stream worker applied while the replay held the apply")
+	case <-time.After(200 * time.Millisecond):
 	}
 	release()
-	select {
-	case <-replay:
-	case <-time.After(5 * time.Second):
-		t.Fatal("replay worker did not finish")
-	}
-	if f.a.callCount.Load() != 1 {
-		t.Fatalf("parked RF1@2 adopted after the newer refusal: adopt=%d", f.a.callCount.Load())
+	for _, w := range []struct {
+		done chan struct{}
+		name string
+	}{{replay, "replay"}, {stream, "stream"}} {
+		select {
+		case <-w.done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s worker did not finish", w.name)
+		}
 	}
 	f.assertRefusedAt(t, 3)
+	before := f.a.callCount.Load()
 	f.h.applyFixtureFact(rf1Fact(3))
-	if failed, reason := f.h.RoleAdmissionFailure(); failed || f.a.callCount.Load() != 2 {
-		t.Fatalf("current RF1@3 not admitted: %v %q", failed, reason)
+	if failed, reason := f.h.RoleAdmissionFailure(); failed || f.a.callCount.Load() != before+1 {
+		t.Fatalf("current RF1@3 not admitted: %v %q adopt=%d (was %d)", failed, reason, f.a.callCount.Load(), before)
 	}
 	f.mustWrite(t, 3, 0xB3)
 }

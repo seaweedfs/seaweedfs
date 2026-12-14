@@ -481,14 +481,15 @@ func isChunkNotFoundError(err error) bool {
 	if err == nil {
 		return false
 	}
-	// "volume N not found" without an answer says nothing about the volume.
-	if errors.Is(err, pb.ErrLookupUnanswered) {
+	// "volume N not found" without an answer says nothing about the volume. A
+	// lookup through a filer carries that only in the gRPC status text.
+	errMsg := err.Error()
+	if errors.Is(err, pb.ErrLookupUnanswered) || strings.Contains(errMsg, pb.ErrLookupUnanswered.Error()) {
 		return false
 	}
 	if errors.Is(err, util_http.ErrNotFound) || errors.Is(err, nethttp.ErrMissingFile) {
 		return true
 	}
-	errMsg := err.Error()
 	return volumeNotFoundPattern.MatchString(errMsg) ||
 		chunkNotFoundPattern.MatchString(errMsg) ||
 		httpNotFoundPattern.MatchString(errMsg)

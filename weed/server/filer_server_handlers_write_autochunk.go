@@ -330,7 +330,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			}
 			defer distributedLock.Stop()
 		}
-		unlock, waited := fs.lockEntryCreate("appendEntry", util.FullPath(path))
+		unlock, waited := fs.lockEntryWrite("appendEntry", util.FullPath(path))
 		defer unlock()
 		skipParents = skipParents && !waited
 		var findErr error
@@ -578,7 +578,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	} else {
 		// CreateEntry deletes the chunks of the entry it replaces, so concurrent
 		// overwrites must not both replace the same entry.
-		unlock, waited := fs.lockEntryCreate("CreateEntry", util.FullPath(path))
+		unlock, waited := fs.lockEntryWrite("CreateEntry", util.FullPath(path))
 		defer unlock()
 		skipParents = skipParents && !waited
 	}
@@ -741,7 +741,7 @@ func (fs *FilerServer) mkdir(ctx context.Context, w http.ResponseWriter, r *http
 		path = path[:len(path)-1]
 	}
 
-	unlock, _ := fs.lockEntryCreate("mkdir", util.FullPath(path))
+	unlock, _ := fs.lockEntryWrite("mkdir", util.FullPath(path))
 	defer unlock()
 	existingEntry, err := fs.filer.FindEntry(ctx, util.FullPath(path))
 	if err == nil && existingEntry != nil {
