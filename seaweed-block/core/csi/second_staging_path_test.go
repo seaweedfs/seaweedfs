@@ -213,3 +213,61 @@ func TestReplicatedStageNeverDropsAPathAtAnyStep(t *testing.T) {
 		})
 	}
 }
+
+// The final check after its own connect or login needs exactly one identified
+// session or live path to the target: a second session at the same portal (a
+// second SID), a second controller at the same address, no entry at all, or a
+// path that is not live refuses the stage, with nothing logged out or
+// disconnected. The initial inventory admits no duplicate either.
+func TestReplicatedStageNeedsExactlyOneSessionOrLivePathAtItsFinalCheck(t *testing.T) {
+	const nqn, iqn = "nqn.2026-05.io.seaweedfs:v1", "iqn.2026-05.example.v3:v1"
+	key := mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4421")
+	for _, c := range []struct {
+		name, proto string
+		setup       func(mi *mockISCSIUtil, mn *mockNVMeUtil)
+	}{
+		{"iscsi second SID at the same portal during login", transportISCSI, func(mi *mockISCSIUtil, _ *mockNVMeUtil) {
+			mi.afterLogin = func() { mi.extraSessions = []string{"127.0.0.1:3261"} }
+		}},
+		{"iscsi session gone at the final check", transportISCSI, func(mi *mockISCSIUtil, _ *mockNVMeUtil) {
+			mi.afterLogin = func() { delete(mi.loggedIn, iqn+"@127.0.0.1:3261") }
+		}},
+		{"iscsi two sessions at the same portal before the stage", transportISCSI, func(mi *mockISCSIUtil, _ *mockNVMeUtil) {
+			mi.loggedIn[iqn+"@127.0.0.1:3261"] = true
+			mi.extraSessions = []string{"127.0.0.1:3261"}
+		}},
+		{"nvme second controller at the same address during connect", transportNVMe, func(_ *mockISCSIUtil, mn *mockNVMeUtil) {
+			mn.afterConnect = func() {
+				mn.extraPaths = []NVMeConnectedPath{{Addr: "127.0.0.1:4421", Controller: "/dev/nvme9", Transport: FrontendTransportTCP, State: "live"}}
+			}
+		}},
+		{"nvme path not live at the final check", transportNVMe, func(_ *mockISCSIUtil, mn *mockNVMeUtil) {
+			mn.afterConnect = func() { mn.pathStates = map[string]string{key: "connecting"} }
+		}},
+		{"nvme two controllers at the same address before the stage", transportNVMe, func(_ *mockISCSIUtil, mn *mockNVMeUtil) {
+			mn.connected[nqn] = true
+			mn.connectedPaths[key] = true
+			mn.extraPaths = []NVMeConnectedPath{{Addr: "127.0.0.1:4421", Controller: "/dev/nvme9", Transport: FrontendTransportTCP, State: "live"}}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			c.setup(mi, mn)
+			ns := newTestNodeWithNVMe(mi, mn, mm)
+			_, err := ns.NodeStageVolume(context.Background(), replicatedStageRequest(t, c.proto))
+			if status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("stage: err=%v, want FailedPrecondition (calls %v %v)", err, mi.calls, mn.calls)
+			}
+			for _, call := range append(append([]string{}, mi.calls...), mn.calls...) {
+				if strings.HasPrefix(call, "disconnect") || strings.HasPrefix(call, "logout:") || strings.HasPrefix(call, "formatandmount:") {
+					t.Fatalf("a refused stage changed paths or mounted: %v %v %v", mi.calls, mn.calls, mm.calls)
+				}
+			}
+			for _, call := range mm.calls {
+				if strings.HasPrefix(call, "formatandmount:") {
+					t.Fatalf("a refused stage mounted: %v", mm.calls)
+				}
+			}
+		})
+	}
+}

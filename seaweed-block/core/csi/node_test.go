@@ -27,7 +27,8 @@ type mockISCSIUtil struct {
 	multipathDeviceResult string
 	multipathDeviceErr    error
 	loggedIn              map[string]bool
-	afterLogin            func() // runs after a successful Login
+	afterLogin            func()   // runs after a successful Login
+	extraSessions         []string // portals of further sessions (one per SID) SessionPortals also lists
 	calls                 []string
 }
 
@@ -65,6 +66,7 @@ func (m *mockISCSIUtil) SessionPortals(_ context.Context, iqn string) ([]string,
 			portals = append(portals, strings.TrimPrefix(key, iqn+"@"))
 		}
 	}
+	portals = append(portals, m.extraSessions...)
 	sort.Strings(portals)
 	return portals, nil
 }
@@ -122,7 +124,8 @@ type mockNVMeUtil struct {
 	pathStates                map[string]string // path key -> state; "live" when absent
 	calls                     []string
 	connectTransports         []FrontendTransport
-	afterConnect              func() // runs after Connect, whatever its result
+	afterConnect              func()              // runs after Connect, whatever its result
+	extraPaths                []NVMeConnectedPath // further paths ListPaths also returns
 }
 
 func newMockNVMeUtil() *mockNVMeUtil {
@@ -228,6 +231,7 @@ func (m *mockNVMeUtil) ListPaths(_ context.Context, nqn string) ([]NVMeConnected
 			State:      state,
 		})
 	}
+	paths = append(paths, m.extraPaths...)
 	sort.Slice(paths, func(i, j int) bool { return paths[i].Addr < paths[j].Addr })
 	return paths, nil
 }
