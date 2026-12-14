@@ -38,15 +38,15 @@ func (r cancellableChecksumReader) Read(p []byte) (int, error) {
 	return r.reader.Read(p)
 }
 
-// putFileWithPlacement publishes one complete, seekable file. A new name must
+// putMountFile publishes one complete, seekable file. A new name must
 // stay absent and a replacement must still have the ETag the mount observed at
 // open. When collection is non-empty, the request uses the dedicated mount
 // POST operation so an older gateway rejects it rather than falling back to
 // the bucket's default collection.
-func (r *SSES3Reader) putFileWithPlacement(ctx context.Context, mountRoot, fullPath, previousETag, collection string, inode uint64, body io.ReadSeeker, size int64) (string, error) {
-	return r.putMountFile(ctx, mountRoot, fullPath, previousETag, collection, inode, body, size, nil)
-}
 func (r *SSES3Reader) putMountFile(ctx context.Context, mountRoot, fullPath, previousETag, collection string, inode uint64, body io.ReadSeeker, size int64, publication *mountPublication) (string, error) {
+	if collection != "" && previousETag != "" && (inode == 0 || publication == nil) {
+		return "", errors.New("mount replacement requires an inode and revision")
+	}
 	if inode != 0 && collection == "" {
 		return "", errors.New("SSE-S3 mount write with inode requires a collection")
 	}
@@ -138,7 +138,9 @@ func (r *SSES3Reader) putMountFile(ctx context.Context, mountRoot, fullPath, pre
 					}
 					if publication != nil {
 						q.Set(s3_constants.MountSSES3RevisionQuery, strconv.FormatInt(publication.revision, 10))
-						q.Set(s3_constants.MountSSES3UploadQuery, publication.id)
+						if publication.id != "" {
+							q.Set(s3_constants.MountSSES3UploadQuery, publication.id)
+						}
 					}
 					request.URL.RawQuery = q.Encode()
 					return next.HandleBuild(ctx, in)

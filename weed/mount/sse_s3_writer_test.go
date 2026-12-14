@@ -43,16 +43,16 @@ func TestSSES3PutFile(t *testing.T) {
 		reader.cfg.HTTPClient = server.Client()
 		root := "/buckets/bucket/alice"
 		for _, invalid := range []string{root, root + "/../bob/file", root + "2/file", root + `/report\final`} {
-			if _, err := reader.putFileWithPlacement(context.Background(), root, invalid, old, "", 0, bytes.NewReader(nil), 0); err == nil {
+			if _, err := reader.putMountFile(context.Background(), root, invalid, old, "", 0, bytes.NewReader(nil), 0, nil); err == nil {
 				t.Errorf("accepted %q outside mount", invalid)
 			}
 		}
 		for _, invalid := range []string{"*", `W/"value"`, `"old","other"`} {
-			if _, err := reader.putFileWithPlacement(context.Background(), root, root+"/file", invalid, "", 0, bytes.NewReader(nil), 0); err == nil {
+			if _, err := reader.putMountFile(context.Background(), root, root+"/file", invalid, "", 0, bytes.NewReader(nil), 0, nil); err == nil {
 				t.Errorf("accepted invalid replacement condition %q", invalid)
 			}
 		}
-		etag, err := reader.putFileWithPlacement(context.Background(), root, root+"/file", old, "", 0, strings.NewReader("fixture"), 7)
+		etag, err := reader.putMountFile(context.Background(), root, root+"/file", old, "", 0, strings.NewReader("fixture"), 7, nil)
 		server.Close()
 		if err != nil || etag != `"new"` || calls != 1 {
 			t.Fatalf("PUT returned %q, %v; received %d requests", etag, err, calls)
@@ -71,6 +71,9 @@ func TestSSES3MountPrefix(t *testing.T) {
 		if _, err := NewSSES3ReaderForMount(ctx, "/buckets", "/buckets/b/user", endpoint); err == nil {
 			t.Errorf("accepted invalid write gateway %q", endpoint)
 		}
+	}
+	if _, err := NewSSES3ReaderForMount(ctx, "/buckets", "/buckets/b/user\\data", "https://gateway.test"); err == nil {
+		t.Fatal("accepted ambiguous writable mount root")
 	}
 	r, err := NewSSES3ReaderForMount(ctx, "/buckets", "/buckets/b/user", "https://gateway.test")
 	if err != nil {
@@ -108,7 +111,20 @@ func TestSSES3PutFileRejectsRedirect(t *testing.T) {
 			defer gw.Close()
 			reader := gatewayReader(t, "/buckets/bucket", gw.URL)
 			reader.cfg.HTTPClient = gw.Client()
-			_, err := reader.putFileWithPlacement(t.Context(), "/buckets/bucket/alice", "/buckets/bucket/alice/file", "", "", 0, strings.NewReader("fixture"), 7)
+			// The SDK stream need not be replayable. Exercise the redirect
+			// policy itself with a body net/http can replay on 307 and 308.
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, gw.URL, strings.NewReader("fixture"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := reader.redirectSafeClient().Do(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if redirected.Load() != 0 || err == nil && resp.StatusCode != status {
+				t.Fatalf("replayed redirect %d: %v", status, err)
+			}
+			_, err = reader.putMountFile(t.Context(), "/buckets/bucket/alice", "/buckets/bucket/alice/file", "", "", 0, strings.NewReader("fixture"), 7, nil)
 			if err == nil || redirected.Load() != 0 {
 				t.Fatalf("unexpected redirect: %v, alternate requests=%d", err, redirected.Load())
 			}
@@ -127,7 +143,7 @@ func TestSSES3PutFileRejectsRedirect(t *testing.T) {
 			defer gw.Close()
 			reader := gatewayReader(t, "/buckets/bucket", gw.URL)
 			reader.cfg.HTTPClient = gw.Client()
-			_, err := reader.putFileWithPlacement(t.Context(), "/buckets/bucket/alice", "/buckets/bucket/alice/file", "", "", 0, strings.NewReader("fixture"), 7)
+			_, err := reader.putMountFile(t.Context(), "/buckets/bucket/alice", "/buckets/bucket/alice/file", "", "", 0, strings.NewReader("fixture"), 7, nil)
 			if err == nil || redirected.Load() != 0 {
 				t.Fatalf("unexpected same-host redirect: %v, redirected=%d", err, redirected.Load())
 			}
@@ -153,7 +169,7 @@ func TestSSES3PutFileChecksBodyLength(t *testing.T) {
 	reader := gatewayReader(t, "/buckets/bucket", gw.URL)
 	reader.cfg.HTTPClient = gw.Client()
 	write := func(value string, n int64) (string, error) {
-		return reader.putFileWithPlacement(t.Context(), "/buckets/bucket", "/buckets/bucket/empty", "", "", 0, strings.NewReader(value), n)
+		return reader.putMountFile(t.Context(), "/buckets/bucket", "/buckets/bucket/empty", "", "", 0, strings.NewReader(value), n, nil)
 	}
 	if _, err := write("unexpected", 0); err == nil {
 		t.Error("accepted body longer than declared")
@@ -187,7 +203,7 @@ func TestSSES3PutFileWithPlacementSuccess(t *testing.T) {
 		if r.Method != http.MethodPost || r.URL.Path != "/bucket/alice/file" ||
 			r.URL.Query().Get("weed-mount-sse-s3") != "tenant-a" ||
 			r.URL.Query().Get("weed-mount-inode") != "42" ||
-			len(r.URL.Query()) != 2 ||
+			r.URL.Query().Get("weed-mount-revision") != "1234567890123456789" || len(r.URL.Query()) != 3 ||
 			r.Header.Get("If-Match") != `"old"` ||
 			r.Header.Get("X-Amz-Server-Side-Encryption") != "AES256" ||
 			r.Header.Get("X-Amz-Checksum-Sha256") != wantChecksum ||
@@ -202,12 +218,15 @@ func TestSSES3PutFileWithPlacementSuccess(t *testing.T) {
 	reader := gatewayReader(t, "/buckets/bucket", gw.URL)
 	reader.cfg.HTTPClient = gw.Client()
 	const root = "/buckets/bucket/alice"
-	if _, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", `"old"`, "", 42, strings.NewReader(payload), int64(len(payload))); err == nil || calls.Load() != 0 {
+	if _, err := reader.putMountFile(t.Context(), root, root+"/file", `"old"`, "", 42, strings.NewReader(payload), int64(len(payload)), nil); err == nil || calls.Load() != 0 {
 		t.Fatalf("inode without collection: err=%v, calls=%d", err, calls.Load())
 	}
-	etag, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", `"old"`, "tenant-a", 42, strings.NewReader(payload), int64(len(payload)))
+	if _, err := reader.putMountFile(t.Context(), root, root+"/file", `"old"`, "tenant-a", 42, strings.NewReader(payload), int64(len(payload)), nil); err == nil || calls.Load() != 0 {
+		t.Fatalf("replacement without revision: %v", err)
+	}
+	etag, err := reader.putMountFile(t.Context(), root, root+"/file", `"old"`, "tenant-a", 42, strings.NewReader(payload), int64(len(payload)), &mountPublication{revision: 1234567890123456789})
 	if err != nil || etag != `"new"` || calls.Load() != 1 {
-		t.Fatalf("putFileWithPlacement = %q, %v; calls=%d", etag, err, calls.Load())
+		t.Fatalf("putMountFile = %q, %v; calls=%d", etag, err, calls.Load())
 	}
 }
 
@@ -229,7 +248,7 @@ func TestSSES3PutFileInCollectionNeverFallsBack(t *testing.T) {
 	reader := gatewayReader(t, "/buckets/bucket", gw.URL)
 	reader.cfg.HTTPClient = gw.Client()
 	const root = "/buckets/bucket/alice"
-	if _, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", "", "tenant-a", 0, strings.NewReader("test"), 4); err == nil || calls.Load() != 1 {
+	if _, err := reader.putMountFile(t.Context(), root, root+"/file", "", "tenant-a", 0, strings.NewReader("test"), 4, nil); err == nil || calls.Load() != 1 {
 		t.Fatalf("unsupported gateway: %v, calls=%d", err, calls.Load())
 	}
 }
@@ -262,7 +281,7 @@ func TestSSES3PutFileEvictsDeadGateway(t *testing.T) {
 	}
 
 	const root = "/buckets/bucket/alice"
-	if _, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", `"old"`, "tenant-a", 7, strings.NewReader("abc"), 3); err == nil {
+	if _, err := reader.putMountFile(t.Context(), root, root+"/file", `"old"`, "tenant-a", 7, strings.NewReader("abc"), 3, &mountPublication{revision: 1234567890123456789}); err == nil {
 		t.Fatal("expected dead gateway write to fail")
 	}
 
@@ -270,7 +289,7 @@ func TestSSES3PutFileEvictsDeadGateway(t *testing.T) {
 	currentEndpoint = live.URL
 	mu.Unlock()
 
-	etag, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", `"old"`, "tenant-a", 7, strings.NewReader("abc"), 3)
+	etag, err := reader.putMountFile(t.Context(), root, root+"/file", `"old"`, "tenant-a", 7, strings.NewReader("abc"), 3, &mountPublication{revision: 1234567890123456789})
 	if err != nil || etag != `"live"` {
 		t.Fatalf("write after gateway recovery = %q, %v; want %q, nil", etag, err, `"live"`)
 	}
@@ -289,7 +308,7 @@ func TestSSES3PutFileDoesNotReplayAmbiguousWrite(t *testing.T) {
 		reader := gatewayReader(t, "/buckets/bucket", server.URL)
 		reader.cfg.HTTPClient = server.Client()
 		const root = "/buckets/bucket/alice"
-		_, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", "", collection, 0, strings.NewReader("abc"), 3)
+		_, err := reader.putMountFile(t.Context(), root, root+"/file", "", collection, 0, strings.NewReader("abc"), 3, nil)
 		server.Close()
 		if err == nil || calls.Load() != 1 {
 			t.Fatalf("collection %q: err=%v after %d requests, want one failed request", collection, err, calls.Load())
@@ -331,7 +350,7 @@ func TestSSES3PutFileReusesGatewayConnection(t *testing.T) {
 	})
 	const root = "/buckets/bucket/alice"
 	for i := 0; i < 3; i++ {
-		if _, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", `"old"`, "tenant-a", 0, strings.NewReader("data"), 4); err != nil {
+		if _, err := reader.putMountFile(t.Context(), root, root+"/file", `"old"`, "tenant-a", 42, strings.NewReader("data"), 4, &mountPublication{revision: 1234567890123456789}); err != nil {
 			t.Fatal(err)
 		}
 	}
