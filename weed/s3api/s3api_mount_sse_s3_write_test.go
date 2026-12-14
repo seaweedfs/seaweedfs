@@ -885,6 +885,15 @@ func TestMountSSES3ResponseMetadata(t *testing.T) {
 		if !preserve && (string(e.Extended[owner]) != "writer" || string(e.Extended[acl]) != "private") {
 			t.Fatal("overrode authorized ACL")
 		}
+		native := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}
+		e.Extended = map[string][]byte{owner: []byte("writer"), acl: []byte("private")}
+		preserveMountResponseMetadata(r, e, native)
+		if _, stored := e.Extended[owner]; stored == preserve {
+			t.Fatalf("owner stored %v over an ownerless base, preserve %v", stored, preserve)
+		}
+		if _, stored := e.Extended[acl]; stored == preserve {
+			t.Fatalf("ACL stored %v over an ownerless base, preserve %v", stored, preserve)
+		}
 	}
 }
 
