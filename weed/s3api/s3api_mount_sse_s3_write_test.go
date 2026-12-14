@@ -79,7 +79,7 @@ func TestMountSSES3PreservesPOSIXAttributes(t *testing.T) {
 		Uid: 1000, Gid: 100, Inode: 123, FileMode: 0o106640, Crtime: 1, CrtimeNs: 2, Atime: 3, AtimeNs: 4,
 	}, Extended: map[string][]byte{"xattr-user.label": []byte("data"), "xattr-security.capability": []byte("old capability")}}
 	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Mtime: 5, MtimeNs: 123456789, FileSize: 67}, Extended: map[string][]byte{"new": []byte("value")}}
-	preserveMountSSES3Attributes(entry, base)
+	preserveMountSSES3Attributes(nil, entry, base)
 	a := entry.Attributes
 	if a.Uid != 1000 || a.Gid != 100 || a.Inode != 123 || a.FileMode != 0o100640 || a.Crtime != 1 ||
 		a.CrtimeNs != 2 || a.Atime != 3 || a.AtimeNs != 4 || a.Ctime != 5 || a.MtimeNs != 123456789 || a.CtimeNs != 123456789 || a.FileSize != 67 ||
@@ -96,14 +96,19 @@ func TestMountSSES3KeepsObjectTags(t *testing.T) {
 	tag := s3_constants.AmzObjectTaggingPrefix
 	base := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{tag + "team": []byte("a"), tag + "env": []byte("prod")}}
 	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{}}
-	preserveMountSSES3Attributes(entry, base)
+	preserveMountSSES3Attributes(nil, entry, base)
 	if string(entry.Extended[tag+"team"]) != "a" || string(entry.Extended[tag+"env"]) != "prod" {
 		t.Fatalf("mount write dropped the object tags: %v", entry.Extended)
 	}
 	entry = &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{tag + "team": []byte("b")}}
-	preserveMountSSES3Attributes(entry, base)
+	preserveMountSSES3Attributes(nil, entry, base)
 	if string(entry.Extended[tag+"team"]) != "b" || entry.Extended[tag+"env"] != nil {
 		t.Fatalf("request tags did not replace the object tags: %v", entry.Extended)
+	}
+	entry = &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{}}
+	preserveMountSSES3Attributes(http.Header{s3_constants.AmzObjectTagging: {""}}, entry, base)
+	if hasExtendedPrefix(entry, tag) {
+		t.Fatalf("an empty X-Amz-Tagging kept the object tags: %v", entry.Extended)
 	}
 }
 
@@ -111,12 +116,12 @@ func TestMountSSES3KeepsUserMetadata(t *testing.T) {
 	meta := s3_constants.AmzUserMetaPrefix
 	base := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{meta + "Owner": []byte("a"), meta + "Stage": []byte("raw"), "x-amz-meta-legacy": []byte("old")}}
 	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{}}
-	preserveMountSSES3Attributes(entry, base)
+	preserveMountSSES3Attributes(nil, entry, base)
 	if string(entry.Extended[meta+"Owner"]) != "a" || string(entry.Extended[meta+"Stage"]) != "raw" || string(entry.Extended["x-amz-meta-legacy"]) != "old" {
 		t.Fatalf("mount write dropped the user metadata: %v", entry.Extended)
 	}
 	entry = &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{meta + "Owner": []byte("b")}}
-	preserveMountSSES3Attributes(entry, base)
+	preserveMountSSES3Attributes(nil, entry, base)
 	if string(entry.Extended[meta+"Owner"]) != "b" || entry.Extended[meta+"Stage"] != nil || entry.Extended["x-amz-meta-legacy"] != nil {
 		t.Fatalf("request metadata did not replace the user metadata: %v", entry.Extended)
 	}
@@ -838,7 +843,7 @@ func TestMountSSES3GoModes(t *testing.T) {
 	}
 	base.Attributes.FileMode = uint32(os.ModeSetuid|os.ModeSetgid) | 06640
 	dst := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}
-	preserveMountSSES3Attributes(dst, base)
+	preserveMountSSES3Attributes(nil, dst, base)
 	if dst.Attributes.FileMode != 0640 {
 		t.Errorf("stored mode %o", dst.Attributes.FileMode)
 	}
