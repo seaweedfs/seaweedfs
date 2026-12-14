@@ -2,12 +2,16 @@ package mount
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"syscall"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestCSISSEFlushRecovery(t *testing.T) {
@@ -242,5 +246,61 @@ func TestCSISSEReconciledConflictRetiresStage(t *testing.T) {
 			t.Fatalf("confirmed=%v: stage kept or handle size %d, want the peer's %d", confirmed, fh.entry.Entry.Attributes.FileSize, peer.Attributes.FileSize)
 		}
 		w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	}
+}
+
+// StreamRenameEntry stamps the moved entry with a new revision, as the filer does.
+func (f *csiSSETestFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
+	f.mu.Lock()
+	oldPath, newPath := util.NewFullPath(r.OldDirectory, r.OldName), util.NewFullPath(r.NewDirectory, r.NewName)
+	moved := f.entries[oldPath]
+	if moved == nil {
+		f.mu.Unlock()
+		return fmt.Errorf("%s not found: %w", oldPath, filer_pb.ErrNotFound)
+	}
+	moved = proto.Clone(moved).(*filer_pb.Entry)
+	moved.Name = r.NewName
+	moved.CommitTsNs = f.nextTsLocked()
+	f.entries[newPath] = moved
+	delete(f.entries, oldPath)
+	f.mu.Unlock()
+	if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
+		Directory: r.OldDirectory,
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: r.OldName},
+			NewEntry:      proto.Clone(moved).(*filer_pb.Entry),
+			NewParentPath: r.NewDirectory,
+		},
+		TsNs: moved.CommitTsNs,
+	}); err != nil {
+		return err
+	}
+	return stream.Send(&filer_pb.StreamRenameEntryResponse{
+		Directory:         r.OldDirectory,
+		EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: r.OldName}},
+		TsNs:              moved.CommitTsNs,
+	})
+}
+
+func TestCSISSERenameKeepsStagedWrites(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	newPath := util.FullPath(w.option.FilerMountRootPath).Child("renamed")
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if st := renameWithFlags(w, 1, "stage", "renamed", 0); st != fuse.OK {
+		t.Fatalf("Rename = %v", st)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatalf("Fsync after rename = %v", st)
+	}
+	if fh.hasDirtySSEStage() || fh.FullPath() != newPath {
+		t.Fatalf("handle at %s, stage kept: %v", fh.FullPath(), fh.hasDirtySSEStage())
+	}
+	if got := f.stored(newPath); got == nil || got.Attributes.FileSize != 3 {
+		t.Fatalf("renamed entry %v, want the 3 staged bytes", got)
+	}
+	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abc" {
+		t.Fatalf("published %q", data)
 	}
 }
