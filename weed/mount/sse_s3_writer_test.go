@@ -271,3 +271,24 @@ func TestSSES3PutFileEvictsDeadGateway(t *testing.T) {
 		t.Fatalf("write after gateway recovery = %q, %v; want %q, nil", etag, err, `"live"`)
 	}
 }
+
+func TestSSES3PutFileDoesNotReplayAmbiguousWrite(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "writer")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+	t.Setenv("AWS_REGION", "us-east-1")
+	for _, collection := range []string{"", "tenant-a"} {
+		var calls atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		reader := gatewayReader(t, "/buckets/bucket", server.URL)
+		reader.cfg.HTTPClient = server.Client()
+		const root = "/buckets/bucket/alice"
+		_, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", "", collection, 0, strings.NewReader("abc"), 3)
+		server.Close()
+		if err == nil || calls.Load() != 1 {
+			t.Fatalf("collection %q: err=%v after %d requests, want one failed request", collection, err, calls.Load())
+		}
+	}
+}
