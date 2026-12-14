@@ -261,9 +261,9 @@ flowchart LR
 2. On `fsync`, the primary syncs its local disk and asks every replica to confirm in parallel. When `fsync`
    completes depends on the flush policy (`blockvolume --replication-ack`, below).
 3. A replica that misses writes is marked `degraded`. It catches up by itself while the writes it missed are still
-   in the primary's WAL; past that it needs a rebuild, which only the dual-lane recovery mode runs. A rebuild may
-   not finish while the volume takes writes: stop the workload to let it complete. (See the
-   [known limits](#replicated-volumes-preview).)
+   in the primary's WAL; past that it needs a rebuild, which after v1.1.3 only the dual-lane recovery mode runs
+   (v1.1.3's default mode rebuilds it by a copy that can leave a wrong image). A rebuild may not finish while the
+   volume takes writes: stop the workload to let it complete. (See the [known limits](#replicated-volumes-preview).)
 4. `blockmaster` gives the primary an epoch. At a failover it raises the epoch and fences the remaining replicas at
    the new one, so they refuse the old primary's writes. A lease does not stop a primary cut off from `blockmaster`.
 
@@ -291,7 +291,8 @@ flowchart LR
    certificate.
 
 **What the replicated mode does not have:** snapshots, restore, moves, or a copy in SeaweedFS. A replica behind the
-primary's WAL is rebuilt only in the dual-lane recovery mode, and after an unplanned failover the guest must recover
+primary's WAL is rebuilt only in the dual-lane recovery mode after v1.1.3 (in v1.1.3, by a copy that can leave a
+wrong image), and after an unplanned failover the guest must recover
 as after a crash. A rebuild may not finish while the volume takes writes: stop the workload to let it complete.
 
 ## Performance
