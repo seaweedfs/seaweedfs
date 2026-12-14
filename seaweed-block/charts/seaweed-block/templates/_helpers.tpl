@@ -115,3 +115,14 @@ blockmaster's own path (the shared layout of a v1.1.0 install). "" with ephemera
 {{- clean $master -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Refuse host multipath and the mounted NVMe reconnect for a replicated storage
+class: every replica presents the same device, so after an unplanned failover
+the host would continue on the promoted replica as the same disk.
+*/}}
+{{- define "seaweed-block.refuseMultipathForReplicatedVolumes" -}}
+{{- if and (gt (int .Values.storageClass.replicationFactor) 1) (or .Values.stage2Multipath.enabled .Values.csiNode.nvmeReconnect.enabled) -}}
+{{- fail "stage2Multipath.enabled and csiNode.nvmeReconnect.enabled are refused with storageClass.replicationFactor > 1: after an unplanned failover the host would continue on the promoted replica as the same disk and can lose completed unflushed writes silently" -}}
+{{- end -}}
+{{- end -}}

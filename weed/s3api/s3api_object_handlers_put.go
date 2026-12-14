@@ -1394,8 +1394,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			}
 			// The filer forwards a conditional create to its ring owner, which
 			// the lookups may not reach; only a refusal proves it never committed.
+			// The name is refused before anything is stored.
 			refused := lockCond != nil && (errors.Is(createErr, filer_pb.ErrPreconditionFailed) ||
-				expectedCollection != "" && mountCreateRefused(createErr))
+				expectedCollection != "" && mountCreateRefused(createErr)) || errors.Is(createErr, filer_pb.ErrEntryNameTooLong)
 			reclaim := createCond == nil || createErr == nil || refused
 			if createCode != s3err.ErrNone && (refused || absent && reclaim) {
 				orphaned := chunkResult.FileChunks
