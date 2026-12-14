@@ -412,3 +412,28 @@ func TestCompleteMultipartUploadFailureOverAnotherObject(t *testing.T) {
 		t.Error("the failed completion removed its upload directory")
 	}
 }
+
+func TestCompleteMultipartUploadRejectsInvalidResends(t *testing.T) {
+	const current = "5eb63bbbe01eeed093cb22bb8f5acdc3"
+	const old = "0f343b0931126a20f133d67c2b018a3b"
+	for _, etags := range [][]string{
+		{current, current},
+		{current, old, `"` + current + `"`},
+		{current, "6f5902ac237024bdd0c176cb93063dc4"},
+	} {
+		f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+		s3a := newCompleteTestServer(t, f)
+		input := &s3.CompleteMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("a.bin"), UploadId: aws.String("u1")}
+		parts := &CompleteMultipartUpload{}
+		for _, etag := range etags {
+			parts.Parts = append(parts.Parts, CompletedPart{PartNumber: 1, ETag: etag})
+		}
+		_, code := s3a.completeMultipartUpload(httptest.NewRequest("POST", "/b/a.bin?uploadId=u1", nil), input, parts)
+		if code != s3err.ErrInvalidPartOrder {
+			t.Errorf("part 1 ETags %v: code = %v, want InvalidPartOrder", etags, code)
+		}
+		if len(f.deletedData) != 0 || f.entries[s3a.bucketDir("b")]["a.bin"] != nil {
+			t.Errorf("part 1 ETags %v: rejected completion changed the upload or published the object (deletedData=%v)", etags, f.deletedData)
+		}
+	}
+}
