@@ -182,7 +182,7 @@ func mountCreateRefused(err error) bool {
 // An ordinary mount edit changes bytes, not grants or response metadata.
 // Explicit ACLs have already passed the normal upload authorization path.
 func preserveMountResponseMetadata(r *http.Request, entry, base *filer_pb.Entry) {
-	if base.Attributes.Mime != "" && (r.Header.Get("Content-Type") == "" || r.Header.Get("Content-Type") == "application/octet-stream") {
+	if base.Attributes.Mime != "" && r.Header.Get("Content-Type") == "" {
 		entry.Attributes.Mime = base.Attributes.Mime
 	}
 	for _, k := range []string{"Cache-Control", "Expires", "Content-Disposition", "Content-Language", "Content-Encoding"} {

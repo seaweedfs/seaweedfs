@@ -868,6 +868,12 @@ func TestMountSSES3ResponseMetadata(t *testing.T) {
 		if e.Attributes.Mime != "application/example" || string(e.Extended["Content-Disposition"]) != "attachment" || string(e.Extended["Content-Language"]) != "en" {
 			t.Fatal("response metadata")
 		}
+		r.Header.Set("Content-Type", "application/octet-stream")
+		e.Attributes.Mime = "application/octet-stream"
+		preserveMountResponseMetadata(r, e, base)
+		if e.Attributes.Mime != "application/octet-stream" {
+			t.Fatalf("explicit Content-Type replaced by %q", e.Attributes.Mime)
+		}
 		if preserve && (string(e.Extended[owner]) != "original" || string(e.Extended[acl]) != "grant") {
 			t.Fatal("changed ACL")
 		}
