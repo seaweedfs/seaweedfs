@@ -19,6 +19,9 @@ const FALLOC_FL_KEEP_SIZE uint32 = 0x01
 // write is flushed, so nothing can be reserved up front; only a range past the
 // end of the file has an effect, growing it the way a truncate would.
 func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fuse.Status) {
+	if wfs.option.SSES3CSIWrite {
+		return fuse.ENOTSUP
+	}
 
 	// ENOSYS makes the kernel stop sending FUSE_FALLOCATE for every mode, so a
 	// mode we cannot honor has to be refused on its own.

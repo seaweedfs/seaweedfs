@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"syscall"
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
@@ -77,6 +78,9 @@ const filerCopyReadbackTimeout = 15 * time.Second
  * glibc release branches.)
  */
 func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) (written uint32, code fuse.Status) {
+	if wfs.option.SSES3CSIWrite {
+		return 0, fuse.Status(syscall.EXDEV)
+	}
 	// flags must equal 0 for this syscall as of now
 	if in.Flags != 0 {
 		return 0, fuse.EINVAL

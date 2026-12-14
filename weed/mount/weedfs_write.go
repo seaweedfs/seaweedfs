@@ -3,6 +3,7 @@ package mount
 import (
 	"fmt"
 	"io"
+	"syscall"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -48,6 +49,9 @@ func (wfs *WFS) saveDataAsChunk(fullPath util.FullPath) filer.SaveDataAsChunkFun
 	assignPath := fullPath.Sanitized()
 
 	return func(reader io.Reader, filename string, offset int64, tsNs int64, _ uint64) (chunk *filer_pb.FileChunk, err error) {
+		if wfs.option.SSES3CSIWrite {
+			return nil, syscall.EOPNOTSUPP
+		}
 		uploader, err := operation.NewUploader()
 		if err != nil {
 			return
