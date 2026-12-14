@@ -723,6 +723,34 @@ func TestLogCollectRedactsKnownCredentialsInJSONKeys(t *testing.T) {
 	}
 }
 
+// A credential's JSON structure is not a credential: discovering an
+// array-valued credential, by structure or as text, learns its values, not
+// the '[' after the key. An unrelated bracket in a log stays, and a repeat
+// of the value in free text is masked.
+func TestLogCollectStructureIsNotLearnedAsACredential(t *testing.T) {
+	const secret = "chap-planted-5d21"
+	env := []byte(`{"SW_BLOCK_ISCSI_CHAP_SECRET":["` + secret + `","second-planted-5d21"]}`)
+	for name, learn := range map[string]func(*logBundle){
+		"text": func(b *logBundle) { b.discover(env) },
+	} {
+		b := &logBundle{}
+		learn(b)
+		out, proven := b.redactor.redactChecked([]byte("[INFO] ready\nlater: chap " + secret + " and second-planted-5d21\n"))
+		if !proven || !strings.HasPrefix(string(out), "[INFO] ready\n") ||
+			strings.Contains(string(out), secret) || strings.Contains(string(out), "second-planted-5d21") {
+			t.Fatalf("%s: proven=%v %q", name, proven, out)
+		}
+	}
+}
+
+// Redaction that learned pure structure as a credential is not proven.
+func TestLogCollectLearnedStructureIsNotProven(t *testing.T) {
+	r := &bundleRedactor{secrets: map[string]bool{"[": true}}
+	if _, proven := r.redactChecked([]byte("[INFO] ready\n")); proven {
+		t.Fatal("redaction proven with '[' learned as a credential")
+	}
+}
+
 // Two JSON keys that collide once sanitized are not told apart by a suffix
 // (the suffix could itself be a credential): that artifact is withheld, and
 // no byte of the bundle carries any of the known credentials.

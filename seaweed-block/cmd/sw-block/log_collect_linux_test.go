@@ -500,14 +500,20 @@ func TestLogCollectFindsCredentialsInProcessEnvironment(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "daemon.log")
 	bundle := filepath.Join(dir, "bundle")
-	os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" chap "+secret+"\n"), 0600)
+	// An unrelated bracket stays: the environment's JSON punctuation is not
+	// a credential.
+	os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" [INFO] chap "+secret+"\n"), 0600)
 	var out, errout bytes.Buffer
 	code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s' -pid %d", bundle, file, child.Process.Pid)}, &out, &errout)
 	if code != 3 || strings.Contains(out.String(), "redaction not proven") {
 		t.Fatalf("exit %d %q %s", code, &out, &errout)
 	}
-	if _, err := os.Stat(filepath.Join(bundle, "file-001.log")); err != nil {
+	logged, err := os.ReadFile(filepath.Join(bundle, "file-001.log"))
+	if err != nil {
 		t.Fatalf("the log was not written: %v", err)
+	}
+	if !strings.Contains(string(logged), " [INFO] chap ") {
+		t.Fatalf("an unrelated bracket was redacted: %q", logged)
 	}
 	if n := bundleOccurrences(t, bundle, secret); n != 0 {
 		t.Fatalf("%d unredacted occurrences of the environment credential in the bundle", n)
