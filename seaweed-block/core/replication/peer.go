@@ -682,6 +682,11 @@ func (p *ReplicaPeer) shipEntry(ctx context.Context, lineage transport.RecoveryL
 			targetID, lba, lsn)
 		return nil
 	}
+	if disposition == transport.LiveWriteNotEmitted {
+		log.Printf("replication: ship not emitted peer=%s lba=%d lsn=%d (the shipper wrote nothing; see the transport line)",
+			targetID, lba, lsn)
+		return nil
+	}
 	log.Printf("replication: ship ok peer=%s lba=%d lsn=%d",
 		targetID, lba, lsn)
 	return nil
@@ -941,10 +946,20 @@ func (p *ReplicaPeer) setRequireAttest() {
 }
 
 // setExpectedStore replaces the store the master recorded for this peer.
-func (p *ReplicaPeer) setExpectedStore(id storage.StoreID) {
+// setExpectedStore records the store the master recorded for the peer and
+// reports whether it changed.
+func (p *ReplicaPeer) setExpectedStore(id storage.StoreID) bool {
 	p.mu.Lock()
+	changed := p.expected != id
 	p.expected = id
 	p.mu.Unlock()
+	return changed
+}
+
+func (p *ReplicaPeer) expectedStore() storage.StoreID {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.expected
 }
 
 func (p *ReplicaPeer) setOnHealthy(fn func()) {

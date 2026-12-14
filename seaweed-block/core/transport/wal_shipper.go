@@ -206,6 +206,12 @@ type WalShipperConfig struct {
 	// observe OnSaturation fires, then tear down. Within the test
 	// scope, debt is intentional and bounded.
 	DisableTimerDrain bool
+
+	// EmitReady, if set, reports whether the EmitFunc can write: nil with
+	// a connection, errEmitNoContext without one, or the failure that
+	// retired the last one. A debt fill skips its WAL scan unless it is
+	// nil: the scan would send nothing and stop at its first entry.
+	EmitReady func() error
 }
 
 // DefaultWalShipperConfig returns production defaults.
@@ -274,6 +280,12 @@ type WalShipper struct {
 	// under shipMu — atomic.Bool is the safest type for "set once,
 	// read many" semantics.
 	firstLiveEmitted atomic.Bool
+
+	// callLSN / callWrote report, for one NotifyAppend call, whether
+	// that call wrote its LSN to a connection. Guarded by shipMu; callLSN
+	// is 0 outside such a call.
+	callLSN   uint64
+	callWrote bool
 
 	// C2 §6.8 #4 self-driving drain. timerLoop runs as a background
 	// goroutine for the shipper's lifetime; on each `IdleSleep` tick
@@ -434,6 +446,35 @@ type driveInput struct {
 func (s *WalShipper) drive(in driveInput) error {
 	s.shipMu.Lock()
 	defer s.shipMu.Unlock()
+	return s.driveLocked(in)
+}
+
+// errEmitNoContext is an EmitFunc's drop for want of a connection: not an
+// error, and not a send. The cursor stays below the entry, so the next
+// drive with a connection sends it.
+var errEmitNoContext = errors.New("walshipper: no emit connection")
+
+// emitTracked runs the EmitFunc. sent is false, with a nil error, when the
+// EmitFunc had no connection: the caller must then stop without moving the
+// cursor (a cursor moves only over an entry written or acknowledged). It
+// notes a write of the current NotifyAppend call's LSN. Caller holds
+// shipMu.
+func (s *WalShipper) emitTracked(kind EmitKind, lba uint32, lsn uint64, data []byte) (sent bool, err error) {
+	err = s.emit(kind, lba, lsn, data)
+	if errors.Is(err, errEmitNoContext) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if s.callLSN != 0 && lsn == s.callLSN {
+		s.callWrote = true
+	}
+	return true, nil
+}
+
+// driveLocked is drive's body. Caller holds shipMu.
+func (s *WalShipper) driveLocked(in driveInput) error {
 
 	if s.mode == ModeIdle {
 		return nil
@@ -459,7 +500,8 @@ func (s *WalShipper) drive(in driveInput) error {
 	// input.lsn == cursor+1 AND head == input.lsn, so there is no
 	// gap — input IS the entire next-step debt.
 	if in.has && in.lsn == s.cursor+1 && head <= in.lsn {
-		if err := s.emit(EmitKindLive, in.lba, in.lsn, in.data); err != nil {
+		sent, err := s.emitTracked(EmitKindLive, in.lba, in.lsn, in.data)
+		if err != nil || !sent {
 			return err
 		}
 		s.cursor = in.lsn
@@ -474,8 +516,14 @@ func (s *WalShipper) drive(in driveInput) error {
 	// terminates. Even invoked from NotifyAppend, this is BACKLOG-
 	// CLASS work (consensus §13 alignment): the wire kind tag is
 	// EmitKindBacklog because we're filling debt from substrate.
-	if err := s.driveCaseADebtFillLocked(math.MaxUint64); err != nil {
+	held, err := s.driveCaseADebtFillLocked(math.MaxUint64)
+	if err != nil {
 		return err
+	}
+	if held {
+		// No connection: the scan kept the cursor below an unsent entry.
+		// The drive ends here; the input waits for the next drive.
+		return nil
 	}
 
 	// CASE C — ∅ input + caught up.
@@ -502,7 +550,8 @@ func (s *WalShipper) drive(in driveInput) error {
 				s.replicaID, in.lsn, s.cursor)
 		}
 	}
-	if err := s.emit(EmitKindLive, in.lba, in.lsn, in.data); err != nil {
+	sent, err := s.emitTracked(EmitKindLive, in.lba, in.lsn, in.data)
+	if err != nil || !sent {
 		return err
 	}
 	s.cursor = in.lsn
@@ -526,10 +575,21 @@ func (s *WalShipper) drive(in driveInput) error {
 // On R1 caught-up (cursor reaches head) under ModeBacklog session,
 // the assertCaughtUpAndEnableTailShipLocked transition runs as part
 // of this call's tail.
-func (s *WalShipper) driveCaseADebtFillLocked(upTo uint64) error {
+//
+// held reports that the scan stopped below an entry it could not send for
+// want of a connection; the cursor is unchanged from that entry on.
+func (s *WalShipper) driveCaseADebtFillLocked(upTo uint64) (held bool, err error) {
 	head := s.head.Head()
 	if s.cursor >= head || s.cursor >= upTo {
-		return nil
+		return false, nil
+	}
+	if s.cfg.EmitReady != nil {
+		switch ready := s.cfg.EmitReady(); {
+		case errors.Is(ready, errEmitNoContext):
+			return true, nil
+		case ready != nil:
+			return false, fmt.Errorf("walshipper: drive CASE A: %w", ready)
+		}
 	}
 
 	// Scan from the first unsent LSN (cursor+1): stores scan from their
@@ -548,7 +608,12 @@ func (s *WalShipper) driveCaseADebtFillLocked(upTo uint64) error {
 		if e.LSN > upTo {
 			return errStopScan
 		}
-		if err := s.emit(EmitKindBacklog, e.LBA, e.LSN, e.Data); err != nil {
+		sent, err := s.emitTracked(EmitKindBacklog, e.LBA, e.LSN, e.Data)
+		if err == nil && !sent {
+			held = true
+			return errStopScan // no connection: hold the cursor below e
+		}
+		if err != nil {
 			hardErr = fmt.Errorf("walshipper: drive CASE A emit lsn=%d: %w", e.LSN, err)
 			return err
 		}
@@ -557,19 +622,20 @@ func (s *WalShipper) driveCaseADebtFillLocked(upTo uint64) error {
 		return nil
 	})
 	if hardErr != nil {
-		return hardErr
+		return false, hardErr
 	}
 	if scanErr != nil {
 		if errors.Is(scanErr, errStopScan) {
-			// Mode flipped to Idle mid-scan, or reached upTo — clean stop.
-			return nil
+			// Mode flipped to Idle mid-scan, reached upTo, or held for
+			// want of a connection — clean stop.
+			return held, nil
 		}
 		if errors.Is(scanErr, storage.ErrWALRecycled) {
 			// Transient at this layer; engine handles recycle via
 			// session re-anchor. Do NOT propagate as fatal here.
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("walshipper: drive CASE A scan: %w", scanErr)
+		return false, fmt.Errorf("walshipper: drive CASE A scan: %w", scanErr)
 	}
 
 	// R1 transition opportunity: if a session is active and we caught
@@ -581,7 +647,7 @@ func (s *WalShipper) driveCaseADebtFillLocked(upTo uint64) error {
 			_ = s.assertCaughtUpAndEnableTailShipLocked(head2)
 		}
 	}
-	return nil
+	return false, nil
 }
 
 // sentLocked reports whether a scanned entry at lsn was already sent; last is
@@ -696,7 +762,7 @@ func (s *WalShipper) SealSession() error {
 	}
 	head := s.head.Head()
 	if s.cursor < head {
-		if err := s.driveCaseADebtFillLocked(head); err != nil {
+		if _, err := s.driveCaseADebtFillLocked(head); err != nil {
 			return fmt.Errorf("walshipper: SealSession drain to head %d: %w", head, err)
 		}
 	}
@@ -736,7 +802,11 @@ func (s *WalShipper) sealResumeLocked(upTo uint64) error {
 			return errStopScan // did not resume at the first unsent LSN
 		}
 		resumed = true
-		if err := s.emit(EmitKindBacklog, e.LBA, e.LSN, e.Data); err != nil {
+		sent, err := s.emitTracked(EmitKindBacklog, e.LBA, e.LSN, e.Data)
+		if err == nil && !sent {
+			return errStopScan // no connection: hold the cursor below e
+		}
+		if err != nil {
 			hardErr = fmt.Errorf("walshipper: seal resume emit lsn=%d: %w", e.LSN, err)
 			return err
 		}
@@ -800,8 +870,17 @@ func (s *WalShipper) endSessionWithHandoff(handoff func()) {
 //
 // On emit error, mode stays unchanged; caller / executor decides
 // degraded handling.
-func (s *WalShipper) NotifyAppend(lba uint32, lsn uint64, data []byte) error {
-	return s.drive(driveInput{has: true, lba: lba, lsn: lsn, data: data})
+//
+// wrote reports whether this call wrote lsn to a connection. It did not
+// when the shipper skipped lsn (at or below its cursor), was idle, or had
+// no connection.
+func (s *WalShipper) NotifyAppend(lba uint32, lsn uint64, data []byte) (wrote bool, err error) {
+	s.shipMu.Lock()
+	defer s.shipMu.Unlock()
+	s.callLSN, s.callWrote = lsn, false
+	defer func() { s.callLSN = 0 }()
+	err = s.driveLocked(driveInput{has: true, lba: lba, lsn: lsn, data: data})
+	return s.callWrote, err
 }
 
 // DrainBacklog runs the backlog-mode pull loop until either:
@@ -892,7 +971,11 @@ func (s *WalShipper) DrainBacklog(ctx context.Context) error {
 			if s.mode != ModeBacklog || s.sentLocked(e.LSN, last) {
 				return nil // mode flipped or already-emitted; skip
 			}
-			if err := s.emit(EmitKindBacklog, e.LBA, e.LSN, e.Data); err != nil {
+			sent, err := s.emitTracked(EmitKindBacklog, e.LBA, e.LSN, e.Data)
+			if err == nil && !sent {
+				return errStopScan // no connection: hold the cursor below e
+			}
+			if err != nil {
 				log.Printf("g7-debug: WalShipper.DrainBacklog emit err replica=%s lsn=%d err=%v", s.replicaID, e.LSN, err)
 				hardErr = fmt.Errorf("walshipper: backlog emit lsn=%d: %w", e.LSN, err)
 				return err
@@ -910,6 +993,9 @@ func (s *WalShipper) DrainBacklog(ctx context.Context) error {
 		log.Printf("g7-debug: WalShipper.DrainBacklog scan iter done replica=%s emitted=%t iterEmitCount=%d scanErr=%v", s.replicaID, emitted, iterEmitCount, scanErr)
 		if hardErr != nil {
 			return hardErr
+		}
+		if errors.Is(scanErr, errStopScan) {
+			scanErr = nil // held without a connection; retry after IdleSleep
 		}
 		if scanErr != nil {
 			if errors.Is(scanErr, storage.ErrWALRecycled) {

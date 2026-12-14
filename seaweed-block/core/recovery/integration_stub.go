@@ -408,17 +408,18 @@ func (b *PrimaryBridge) HasRegisteredSession(replicaID ReplicaID) bool {
 // `coord.RouteLocalWrite(replicaID, lsn)` and confirmed
 // RouteSessionLane.
 //
-// Returns nil if the entry was queued, or error if no session is
-// active or the session has sealed for barrier.
-func (b *PrimaryBridge) PushLiveWrite(replicaID ReplicaID, lba uint32, lsn uint64, data []byte) error {
+// Returns whether this call wrote the entry (Sender.PushLiveWrite), or
+// an error if no session is active or the session has sealed for
+// barrier.
+func (b *PrimaryBridge) PushLiveWrite(replicaID ReplicaID, lba uint32, lsn uint64, data []byte) (bool, error) {
 	b.mu.Lock()
 	sender, ok := b.senders[replicaID]
 	b.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("%w for replica %q", ErrNoActiveSession, replicaID)
+		return false, fmt.Errorf("%w for replica %q", ErrNoActiveSession, replicaID)
 	}
 	if !sender.LiveReady() {
-		return fmt.Errorf("%w for replica %q", ErrSessionNotLiveReady, replicaID)
+		return false, fmt.Errorf("%w for replica %q", ErrSessionNotLiveReady, replicaID)
 	}
 	return sender.PushLiveWrite(lba, lsn, data)
 }

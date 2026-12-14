@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -565,6 +566,11 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	glog.V(4).Infof("dir Rename %s => %s", oldPath, newPath)
 
+	// Held before the DLM locks, the order a create below it takes them in.
+	if oldEntry != nil && oldEntry.IsDirectory {
+		defer wfs.lockDirRename(oldPath)()
+	}
+
 	// Acquire DLM locks on both old and new paths to prevent another mount
 	// from opening either path for writing during the rename. Lock in
 	// sorted order to prevent deadlocks when two mounts rename in opposite
@@ -694,6 +700,17 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		wfs.waitForPendingAsyncFlush(context.Background(), sourceInode)
 	}
 
+	// A directory takes along what the filer holds below it: a file this mount
+	// has created there and not published yet, or is publishing, would be left
+	// under the old name. Those go first, and their names wait for the rename.
+	var below []util.FullPath
+	if oldEntry != nil && oldEntry.IsDirectory {
+		var flushStatus fuse.Status
+		if below, flushStatus = wfs.publishHandlesBelow(oldPath); flushStatus != fuse.OK {
+			return flushStatus
+		}
+	}
+
 	// Replacing the destination deletes what it held, so a handle still open
 	// on that entry has to stop writing the name back, exactly as an unlink
 	// makes it. Windows is where this bites: the close carrying the flush runs
@@ -734,7 +751,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// after the drains above, which wait for flushes that take them.
 	var failed fuse.Status
 	err := func() error {
-		defer wfs.lockRenamePublication(oldPath, newPath)()
+		defer wfs.lockRenamePublication(oldPath, newPath, below...)()
 		source := wfs.renameSource(oldPath, mappedSourceInode, oldEntry)
 		err := wfs.doRename(context.Background(), request, oldPath, newPath, source, mappedSourceInode, &newPathLock)
 		if err == nil && markTarget != nil {
@@ -816,23 +833,113 @@ func renameRefusal(err error, request *filer_pb.StreamRenameEntryRequest) fuse.S
 	return fuse.EIO
 }
 
-// lockRenamePublication takes the publication locks of both names in path
-// order, so two renames between the same names cannot deadlock, and returns
-// the func that releases them.
-func (wfs *WFS) lockRenamePublication(oldPath, newPath util.FullPath) func() {
-	first, second := oldPath, newPath
-	if second < first {
-		first, second = second, first
+// lockRenamePublication takes the publication locks of both names, and of the
+// open files below a renamed directory, in path order, so two renames cannot
+// deadlock, and returns the func that releases them.
+func (wfs *WFS) lockRenamePublication(oldPath, newPath util.FullPath, below ...util.FullPath) func() {
+	paths := append([]util.FullPath{oldPath, newPath}, below...)
+	slices.Sort(paths)
+	paths = slices.Compact(paths)
+	unlocks := make([]func(), len(paths))
+	for i, path := range paths {
+		unlocks[i] = wfs.lockMetadataPublication(path)
 	}
-	unlockFirst := wfs.lockMetadataPublication(first)
-	if second == first {
-		return unlockFirst
-	}
-	unlockSecond := wfs.lockMetadataPublication(second)
 	return func() {
-		unlockSecond()
-		unlockFirst()
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
 	}
+}
+
+// publishHandlesBelow publishes the deferred creates of the handles open below
+// dir and waits for their queued flushes, as Rename does for a file it moves.
+// It returns the names of the handles below dir, for the rename to hold.
+func (wfs *WFS) publishHandlesBelow(dir util.FullPath) ([]util.FullPath, fuse.Status) {
+	wfs.fhMap.RLock()
+	handles := make([]*FileHandle, 0, len(wfs.fhMap.inode2fh))
+	for _, fh := range wfs.fhMap.inode2fh {
+		handles = append(handles, fh)
+	}
+	wfs.fhMap.RUnlock()
+
+	var below []util.FullPath
+	for _, fh := range handles {
+		path := fh.FullPath()
+		if !path.IsUnder(dir) {
+			continue
+		}
+		below = append(below, path)
+		// A file the filer already holds moves with the directory. A handle
+		// closed meanwhile is left to its queued flush, waited for below. The
+		// handle is held open across the flush, so a release meanwhile leaves
+		// it, or its drain, to this one.
+		if wfs.deferredCreatePending(fh) {
+			if held, open := wfs.fhMap.hold(fh); open {
+				glog.V(4).Infof("dir Rename %s: publishing %s before rename", dir, path)
+				closed := fh.asyncFlushPending
+				flushStatus := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, 0)
+				if flushStatus != fuse.OK && closed {
+					// The close was told its flush would happen: leave it to the drain.
+					fh.asyncFlushPending = true
+				}
+				wfs.ReleaseHandle(held)
+				if flushStatus != fuse.OK {
+					glog.Warningf("dir Rename %s: flush of %s before rename failed: %v", dir, path, flushStatus)
+					return nil, flushStatus
+				}
+			}
+		}
+		wfs.waitForPendingAsyncFlush(context.Background(), fh.inode)
+	}
+	return below, fuse.OK
+}
+
+// lockDirRename holds dir against creates below it until the returned func:
+// a deferred create the filer does not hold moves only if publishHandlesBelow
+// finds its handle, so one in progress finishes first, and one after it waits
+// and makes its file under the directory's new name.
+func (wfs *WFS) lockDirRename(dir util.FullPath) func() {
+	unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "dir Rename", dir, "")
+	return unlock
+}
+
+// lockCreateDir resolves the directory of a deferred create of name and holds
+// it, and those above it, against a rename until the returned func, as
+// lockDirRename describes. A directory renamed while the create waited is
+// resolved again.
+func (wfs *WFS) lockCreateDir(dirInode uint64, name string) (util.FullPath, func(), fuse.Status) {
+	for attempt := 0; ; attempt++ {
+		dir, st := wfs.inodeToPath.GetPath(dirInode)
+		if st != fuse.OK {
+			return "", nil, st
+		}
+		unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "Create", "", dir.Child(name))
+		if now, st := wfs.inodeToPath.GetPath(dirInode); st == fuse.OK && now == dir {
+			return dir, unlock, fuse.OK
+		}
+		unlock()
+		if attempt == 3 {
+			return "", nil, fuse.Status(syscall.EAGAIN)
+		}
+	}
+}
+
+func (wfs *WFS) dirRenameTable() *util.LockTable[util.FullPath] {
+	wfs.dirRenameOnce.Do(func() { wfs.dirRenameLocks = util.NewLockTable[util.FullPath]() })
+	return wfs.dirRenameLocks
+}
+
+// deferredCreatePending reports whether the filer has no entry for fh yet. It
+// asks under the locks a flush holds, so it waits for a publication in flight
+// instead of having the caller start a second flush beside it.
+func (wfs *WFS) deferredCreatePending(fh *FileHandle) bool {
+	dir, name := fh.FullPath().DirAndName()
+	_, _, _, release, err := wfs.lockFlushTarget(fh, "dir Rename", dir, name)
+	if err != nil {
+		return true // the name keeps changing: the flush reports it
+	}
+	defer release()
+	return fh.dirtyMetadata && !fh.isDeleted && fh.baseEntry.Load() == nil
 }
 
 func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamRenameEntryResponse, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock) error {

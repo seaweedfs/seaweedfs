@@ -381,7 +381,7 @@ func TestDualLane_EngineDrivenRebuild_WithPushLiveDuringSession(t *testing.T) {
 		// primary's WAL. So the live LSN reaches replica via the
 		// drain path, not the direct-emit path.
 		if bridgeLiveReadyOrClosed(br, coordRID) {
-			if err := br.PushLiveWrite(coordRID, liveLBA, liveLSN, liveData); err != nil && !pushRaceOutcome(err) {
+			if _, err := br.PushLiveWrite(coordRID, liveLBA, liveLSN, liveData); err != nil && !pushRaceOutcome(err) {
 				t.Fatalf("PushLiveWrite: %v", err)
 			}
 		}
@@ -570,7 +570,7 @@ func TestPillar3Slice2_EngineDriven_SameLBAArbitration(t *testing.T) {
 				t.Fatalf("RouteLocalWrite during session lba=%d lsn=%d: got %v want RouteSessionLane",
 					lba, lsn, rt)
 			}
-			if err := br.PushLiveWrite(coordRID, lba, lsn, data); err != nil {
+			if _, err := br.PushLiveWrite(coordRID, lba, lsn, data); err != nil {
 				t.Fatalf("PushLiveWrite lba=%d lsn=%d: %v", lba, lsn, err)
 			}
 			bRefs[lba] = data

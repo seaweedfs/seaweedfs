@@ -6,7 +6,74 @@ import (
 	"sort"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
+
+func TestCleanupQueue_ExportsLengthAndOldestTime(t *testing.T) {
+	// Gauges of this test alone: the filer's gauges are process-wide, and a queue
+	// of another test must not be able to move the values checked here.
+	lengthGauge := prometheus.NewGauge(prometheus.GaugeOpts{Name: "length"})
+	oldestGauge := prometheus.NewGauge(prometheus.GaugeOpts{Name: "oldest"})
+
+	base := time.Unix(1700000000, 0)
+	at := func(seconds int) time.Time { return base.Add(time.Duration(seconds) * time.Second) }
+
+	// oldestSeconds is relative to base; -1 stands for an empty queue.
+	expect := func(step string, length int, oldestSeconds int) {
+		t.Helper()
+		if got := testutil.ToFloat64(lengthGauge); got != float64(length) {
+			t.Errorf("%s: queue length gauge = %v, want %d", step, got, length)
+		}
+		want := 0.0
+		if oldestSeconds >= 0 {
+			want = float64(at(oldestSeconds).Unix())
+		}
+		if got := testutil.ToFloat64(oldestGauge); got != want {
+			t.Errorf("%s: oldest timestamp gauge = %v, want %v", step, got, want)
+		}
+	}
+
+	q := NewCleanupQueue(100, 10*time.Minute)
+	q.Add("/buckets/b1/folder2", "i2", at(2))
+	expect("queue not exported yet", 0, -1)
+
+	q.exportTo(lengthGauge, oldestGauge)
+	expect("export of a queue in use", 1, 2)
+
+	// A queue without gauges leaves them alone
+	other := NewCleanupQueue(100, 10*time.Minute)
+	other.Add("/buckets/b1/other", "o1", at(0))
+	other.Clear()
+	expect("change to another queue", 1, 2)
+
+	q.Add("/buckets/b1/folder1", "i1", at(1))
+	expect("out-of-order add", 2, 1)
+
+	// A newer event for a queued folder moves it to the back
+	q.Add("/buckets/b1/folder1", "i1-new", at(3))
+	expect("re-add of the oldest", 2, 2)
+
+	q.Remove("/buckets/b1/folder2")
+	expect("remove", 1, 3)
+
+	q.Add("/buckets/b1/folder3", "i3", at(4))
+	expect("add of the newest", 2, 3)
+	if _, _, ok := q.PopOlderThan(time.Minute); !ok {
+		t.Fatal("expected PopOlderThan to return the oldest folder")
+	}
+	expect("pop older than", 1, 4)
+
+	q.Pop()
+	expect("pop of the last folder", 0, -1)
+
+	q.Add("/buckets/b1/folder4", "i4", at(5))
+	q.Add("/buckets/b1/folder5", "i5", at(6))
+	expect("refill", 2, 5)
+	q.Clear()
+	expect("clear", 0, -1)
+}
 
 func TestCleanupQueue_Add(t *testing.T) {
 	q := NewCleanupQueue(100, 10*time.Minute)

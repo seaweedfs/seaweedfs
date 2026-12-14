@@ -264,6 +264,7 @@ stateDiagram-v2
   CatchingUp --> CatchingUp: active session refuses promotion readiness
   Healthy --> Healthy: delayed probe retains completed durable R
   Healthy --> Healthy: completed recovery certifies P, prune version suffix
+  Healthy --> Healthy: live ship moves the shipper cursor only over an LSN written or acknowledged
   CatchingUp --> Healthy: caught up to the target and reconciled in sync by (epoch, LSN)
   CatchingUp --> Degraded: catch-up fails
   Degraded --> Healthy: recovers and reconciles in sync by (epoch, LSN), never by length, with no degrade since the heal began

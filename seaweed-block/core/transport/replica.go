@@ -446,6 +446,10 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 					return true
 				}
 				from := binary.BigEndian.Uint64(payload[32:40])
+				// The table's state for the log line is read inside the check,
+				// under the same fence as the invalidation.
+				var wasInvalid bool
+				var lastEpoch uint64
 				check := func() error {
 					end, err := r.store.Sync()
 					if err != nil {
@@ -454,12 +458,17 @@ func (r *ReplicaListener) handleConn(conn net.Conn) {
 					if end != from {
 						return fmt.Errorf("catch-up starts after %d, the durable end is %d", from, end)
 					}
+					wasInvalid, lastEpoch = r.epochs.Invalid(), r.epochs.LastEpoch()
 					return nil
 				}
 				tok, err := r.epochs.InvalidateIf(check)
 				if err != nil {
 					log.Printf("replica: recovery lane epoch table: %v", err)
 					return true
+				}
+				if r.epochs != nil {
+					log.Printf("replica: catch-up invalidates the epoch table: volume=%s replica=%s session=%d epoch=%d table_last_epoch=%d after_lsn=%d reason=%s",
+						r.volumeID, r.Addr(), lineage.SessionID, lineage.Epoch, lastEpoch, from, catchUpInvalidateReason(wasInvalid, lastEpoch, lineage.Epoch))
 				}
 				recoveryToken = tok
 				lane = mutationLaneRecovery
@@ -1175,5 +1184,20 @@ func (r *ReplicaListener) noteRebuildRefusal(err error) {
 		if !r.retainedBase.Swap(true) {
 			log.Printf("replica: %s: %v", RebuildRetainedBaseReason, storage.ErrRebuildRetainedBase)
 		}
+	}
+}
+
+// catchUpInvalidateReason names the table a catch-up start invalidated:
+// already invalid, no rows, the session's own epoch, or an older one.
+func catchUpInvalidateReason(wasInvalid bool, tableLast, sessionEpoch uint64) string {
+	switch {
+	case wasInvalid:
+		return "already_invalid"
+	case tableLast == 0:
+		return "no_rows"
+	case tableLast == sessionEpoch:
+		return "same_epoch"
+	default:
+		return "new_epoch"
 	}
 }

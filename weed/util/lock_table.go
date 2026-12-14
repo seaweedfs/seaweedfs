@@ -37,6 +37,12 @@ type ActiveLock struct {
 	isDeleted bool
 	intention string // for debugging
 	lockType  LockType
+	waited    bool // AcquireLock blocked before it was granted
+}
+
+// Waited reports whether acquiring the lock had to wait for another holder.
+func (l *ActiveLock) Waited() bool {
+	return l.waited
 }
 
 func NewLockTable[T comparable]() *LockTable[T] {
@@ -94,10 +100,12 @@ func (lt *LockTable[T]) AcquireLock(intention string, key T, lockType LockType) 
 		entry.waiters = append(entry.waiters, lock)
 		if lockType == ExclusiveLock {
 			for shouldWaitForExclusiveLock(lock, entry) {
+				lock.waited = true
 				entry.cond.Wait()
 			}
 		} else {
 			for shouldWaitForSharedLock(lock, entry) {
+				lock.waited = true
 				entry.cond.Wait()
 			}
 		}

@@ -518,9 +518,9 @@ func (s *recordingSessionSink) EndSession() {
 	}
 }
 
-func (s *recordingSessionSink) NotifyAppend(lba uint32, lsn uint64, data []byte) error {
+func (s *recordingSessionSink) NotifyAppend(lba uint32, lsn uint64, data []byte) (bool, error) {
 	if s.notifyErr != nil {
-		return s.notifyErr
+		return false, s.notifyErr
 	}
 	cp := append([]byte(nil), data...)
 	s.mu.Lock()
@@ -530,7 +530,7 @@ func (s *recordingSessionSink) NotifyAppend(lba uint32, lsn uint64, data []byte)
 		data []byte
 	}{lba: lba, lsn: lsn, data: cp})
 	s.mu.Unlock()
-	return nil
+	return true, nil
 }
 
 func (s *recordingSessionSink) Entries() int {

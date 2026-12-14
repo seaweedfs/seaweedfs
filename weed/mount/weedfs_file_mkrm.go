@@ -36,8 +36,18 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 		return s
 	}
 
-	dirFullPath, code := wfs.inodeToPath.GetPath(in.NodeId)
-	if code != fuse.OK {
+	// An exclusive create goes to the filer at open, so a name another mount
+	// holds fails here rather than at close. Writeback assumes one writer.
+	deferCreate := !wfs.option.EagerFilerCreate && (in.Flags&syscall.O_EXCL == 0 || wfs.option.WritebackCache)
+
+	var dirFullPath util.FullPath
+	if deferCreate {
+		var unlock func()
+		if dirFullPath, unlock, code = wfs.lockCreateDir(in.NodeId, name); code != fuse.OK {
+			return code
+		}
+		defer unlock()
+	} else if dirFullPath, code = wfs.inodeToPath.GetPath(in.NodeId); code != fuse.OK {
 		return code
 	}
 
@@ -53,10 +63,6 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	if code != fuse.ENOENT {
 		return code
 	}
-
-	// An exclusive create goes to the filer at open, so a name another mount
-	// holds fails here rather than at close. Writeback assumes one writer.
-	deferCreate := !wfs.option.EagerFilerCreate && (in.Flags&syscall.O_EXCL == 0 || wfs.option.WritebackCache)
 
 	// Acquire the DLM lock before the filer create: a lock failure after an
 	// eager create would return EAGAIN while the file stays persisted.

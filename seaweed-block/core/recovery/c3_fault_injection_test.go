@@ -68,9 +68,9 @@ type spySink struct {
 
 func (s *spySink) StartSession(fromLSN uint64) error { s.startedN.Add(1); return nil }
 func (s *spySink) EndSession()                       { s.endedN.Add(1) }
-func (s *spySink) NotifyAppend(lba uint32, lsn uint64, data []byte) error {
+func (s *spySink) NotifyAppend(lba uint32, lsn uint64, data []byte) (bool, error) {
 	s.notifiedN.Add(1)
-	return nil
+	return true, nil
 }
 
 func (s *spySink) DrainBacklog(ctx context.Context) error {

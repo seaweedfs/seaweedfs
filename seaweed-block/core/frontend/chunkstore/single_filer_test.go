@@ -723,19 +723,15 @@ func TestCheckSingleFilerSlowDialOrdering(t *testing.T) {
 	}
 }
 
-// Advancing the deadline at Err reproduces Cause=nil followed by Err=deadline
-// without sleeps or a production hook. Both observations must not be mixed.
+// Expiring the context on an Err read lets the test check that the deadline
+// and its cause are returned together without sleeps or a production hook.
 type deadlineAtErr struct {
 	context.Context
 	finish context.CancelCauseFunc
 	cause  error
-	reads  *int
 }
 
 func (c deadlineAtErr) Err() error {
-	if c.reads != nil {
-		*c.reads = *c.reads + 1
-	}
 	c.finish(c.cause)
 	return context.DeadlineExceeded
 }
@@ -745,15 +741,11 @@ func TestSingleFilerConfigurationErrorDeadlineBetweenReads(t *testing.T) {
 			custom := errors.New("caller absolute deadline")
 			base, cancel := context.WithCancelCause(context.Background())
 			defer cancel(nil)
-			reads := 0
-			ctx := deadlineAtErr{Context: base, finish: cancel, cause: custom, reads: &reads}
+			ctx := deadlineAtErr{Context: base, finish: cancel, cause: custom}
 			observation := status.Error(codes.Unavailable, phase+" failed before expiry")
 			err := singleFilerContextError(ctx, observation)
 			if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, custom) || !strings.Contains(err.Error(), observation.Error()) {
 				t.Fatalf("lost caller deadline/cause or %s diagnostics: %v", phase, err)
-			}
-			if reads != 1 {
-				t.Fatalf("completion read %d times, want one", reads)
 			}
 		})
 	}

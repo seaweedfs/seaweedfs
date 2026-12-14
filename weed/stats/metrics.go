@@ -388,6 +388,22 @@ var (
 			Help:      "1 from a delete the full table could not record until the table has room and that delete is past the TTL; lazy remote fetches are off meanwhile. 0 otherwise.",
 		})
 
+	FilerEmptyFolderCleanupQueueLength = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "empty_folder_cleanup_queue_length",
+			Help:      "Folders waiting in the empty folder cleanup queue.",
+		})
+
+	FilerEmptyFolderCleanupQueueOldestTimestampSeconds = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemFiler,
+			Name:      "empty_folder_cleanup_queue_oldest_timestamp_seconds",
+			Help:      "Unix time of the oldest event in the empty folder cleanup queue; time() minus this is the age of the oldest queued folder. 0 means the queue is empty.",
+		})
+
 	FilerStoreHistogram = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: Namespace,
@@ -1254,6 +1270,8 @@ func init() {
 	Gather.MustRegister(FilerStoreHistogram)
 	Gather.MustRegister(FilerRemoteDeletionTombstones)
 	Gather.MustRegister(FilerRemoteDeletionTombstonesFull)
+	Gather.MustRegister(FilerEmptyFolderCleanupQueueLength)
+	Gather.MustRegister(FilerEmptyFolderCleanupQueueOldestTimestampSeconds)
 	Gather.MustRegister(FilerSyncOffsetGauge)
 	Gather.MustRegister(FilerSyncEventsReceivedCounter)
 	Gather.MustRegister(FilerSyncEventsProcessedCounter)

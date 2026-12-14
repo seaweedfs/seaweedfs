@@ -165,7 +165,7 @@ func TestWalShipper_Resident_SteadyShipBetweenSessions(t *testing.T) {
 
 	// Phase 1: steady NotifyAppend (Realtime). lsn = cursor+1 = 1.
 	p1LSN := shipper.Cursor() + 1
-	if err := shipper.NotifyAppend(0, p1LSN, []byte{0x01}); err != nil {
+	if _, err := shipper.NotifyAppend(0, p1LSN, []byte{0x01}); err != nil {
 		t.Fatalf("phase1 NotifyAppend: %v", err)
 	}
 
@@ -190,7 +190,7 @@ func TestWalShipper_Resident_SteadyShipBetweenSessions(t *testing.T) {
 	// DrainBacklog with empty substrate didn't advance it. Use cursor+1 so
 	// fast-path fires.
 	p3LSN := shipper.Cursor() + 1
-	if err := shipper.NotifyAppend(1, p3LSN, []byte{0x02}); err != nil {
+	if _, err := shipper.NotifyAppend(1, p3LSN, []byte{0x02}); err != nil {
 		t.Fatalf("phase3 NotifyAppend: %v", err)
 	}
 
@@ -212,7 +212,7 @@ func TestWalShipper_Resident_SteadyShipBetweenSessions(t *testing.T) {
 
 	// Phase 5: steady NotifyAppend post-session-2. §6.3: cursor+1.
 	p5LSN := shipper.Cursor() + 1
-	if err := shipper.NotifyAppend(2, p5LSN, []byte{0x03}); err != nil {
+	if _, err := shipper.NotifyAppend(2, p5LSN, []byte{0x03}); err != nil {
 		t.Fatalf("phase5 NotifyAppend: %v", err)
 	}
 
@@ -288,7 +288,7 @@ func TestWalShipper_Resident_NotifyAppendDuringSession_BacklogMode(t *testing.T)
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
-			_ = shipper.NotifyAppend(uint32(n), uint64(500+n), []byte{byte(n)})
+			_, _ = shipper.NotifyAppend(uint32(n), uint64(500+n), []byte{byte(n)})
 		}(i)
 	}
 	wg.Wait()
@@ -300,7 +300,7 @@ func TestWalShipper_Resident_NotifyAppendDuringSession_BacklogMode(t *testing.T)
 
 	// Post-EndSession Realtime emit MUST land. §6.3: lsn=cursor+1.
 	postLSN := shipper.Cursor() + 1
-	if err := shipper.NotifyAppend(99, postLSN, []byte{0xFF}); err != nil {
+	if _, err := shipper.NotifyAppend(99, postLSN, []byte{0xFF}); err != nil {
 		t.Fatalf("post-session NotifyAppend: %v", err)
 	}
 
