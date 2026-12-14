@@ -14,7 +14,9 @@ clients entitled to use that scoped identity under the filesystem's Unix
 permission rules.
 
 Use an HTTPS gateway with IAM enabled that supports the mount-write operation
-and a mount path below a bucket root; unauthenticated/anonymous gateway
+and a mount path below the root of a bucket that has never had versioning
+enabled (the gateway refuses mount writes to an Enabled or Suspended bucket
+with `NotImplemented`); unauthenticated/anonymous gateway
 requests are rejected. Configure the Filer's path placement rule and the
 mount's `-collection` identically to a dedicated collection distinct from the
 bucket's default collection: the server checks the assigned collection before
@@ -38,8 +40,9 @@ overwrite. Reserve cache space accordingly. A single conditional gateway upload 
 file on flush, fsync or close. Truncation publishes a resized view synchronously.
 If the gateway rejects it, a later flush preserves the original staged bytes
 and cannot replay the failed resize. The single upload limit is 5 GiB. Partial edits to a published file can require reading and
-uploading the entire object. A local staging disk or collection that runs out of
-space reports ENOSPC.
+uploading the entire object. A full local staging disk or the mount's
+`-collectionQuotaMB` reports ENOSPC; a gateway that cannot store the upload
+reports EIO.
 
 If initial publication fails, cleanup compares the original placeholder revision
 and deletes it in one Filer transaction. A changed entry survives. If the Filer
