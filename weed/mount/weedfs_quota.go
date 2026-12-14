@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/server/constants"
 )
 
 const (
@@ -17,7 +18,15 @@ const (
 	fastQuotaCheckInterval = 5 * time.Second
 	// Threshold for switching to fast check (90% of quota)
 	quotaWarningThreshold = 0.9
+	// The master keeps a volume server whose heartbeats are up to three
+	// pulses late, then caches Statistics for 5s; add margin.
+	sseStatisticsLag = 3*constants.VolumePulsePeriod + 10*time.Second
 )
+
+type ssePublication struct {
+	at    time.Time
+	bytes int64
+}
 
 // uncommittedBytes tracks bytes written locally but not yet reflected in filer statistics.
 // This is used for real-time quota enforcement between periodic checks.
@@ -65,13 +74,51 @@ func (wfs *WFS) isOverQuotaAfter(growth uint64) bool {
 	if wfs.option.Quota <= 0 {
 		return false
 	}
+	wfs.quotaMu.Lock()
+	defer wfs.quotaMu.Unlock()
+	return wfs.isOverQuotaAfterLocked(growth)
+}
+
+func (wfs *WFS) isOverQuotaAfterLocked(growth uint64) bool {
+	if wfs.option.Quota <= 0 {
+		return false
+	}
 	if wfs.IsOverQuota {
 		return true
 	}
 	uncommitted := atomic.LoadInt64(&uncommittedBytes)
 	_, usedSize := wfs.diskSizes()
-	headroom := wfs.option.Quota - int64(usedSize) - uncommitted
+	headroom := wfs.option.Quota - int64(usedSize) - uncommitted - wfs.ssePendingQuota - wfs.ssePublishedQuota
 	return headroom < 0 || growth > uint64(headroom)
+}
+
+// Reserve before staging, across every open SSE handle on this mount. The
+// periodic Filer statistics cannot include bytes that have not been published.
+func (wfs *WFS) reserveSSEQuota(growth int64) bool {
+	if wfs.option.Quota <= 0 {
+		return true
+	}
+	wfs.quotaMu.Lock()
+	defer wfs.quotaMu.Unlock()
+	if wfs.isOverQuotaAfterLocked(uint64(growth)) {
+		return false
+	}
+	wfs.ssePendingQuota += growth
+	return true
+}
+
+func (wfs *WFS) settleSSEQuota(reserved, published int64) {
+	if wfs.option.Quota <= 0 || reserved == 0 {
+		return
+	}
+	wfs.quotaMu.Lock()
+	defer wfs.quotaMu.Unlock()
+	wfs.ssePendingQuota -= reserved
+	if published <= 0 {
+		return
+	}
+	wfs.ssePublishedQuota += published
+	wfs.ssePublished = append(wfs.ssePublished, ssePublication{at: time.Now(), bytes: published})
 }
 
 func (wfs *WFS) loopCheckQuota() {
@@ -106,7 +153,9 @@ func (wfs *WFS) getQuotaCheckInterval() time.Duration {
 
 	_, usedSize := wfs.diskSizes()
 	uncommitted := atomic.LoadInt64(&uncommittedBytes)
-	totalUsed := int64(usedSize) + uncommitted
+	wfs.quotaMu.Lock()
+	totalUsed := int64(usedSize) + uncommitted + wfs.ssePublishedQuota
+	wfs.quotaMu.Unlock()
 
 	// If we're at 90% or more of quota, check more frequently
 	if float64(totalUsed) >= float64(wfs.option.Quota)*quotaWarningThreshold {
@@ -116,6 +165,8 @@ func (wfs *WFS) getQuotaCheckInterval() time.Duration {
 }
 
 func (wfs *WFS) checkQuotaOnce() {
+	wfs.stats.poll.Lock()
+	defer wfs.stats.poll.Unlock()
 	err := wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 
 		request := &filer_pb.StatisticsRequest{
@@ -125,6 +176,10 @@ func (wfs *WFS) checkQuotaOnce() {
 			DiskType:    string(wfs.option.DiskType),
 		}
 
+		wfs.stats.Lock()
+		quotaRefresh := wfs.stats.quotaRefresh
+		wfs.stats.Unlock()
+		requested := time.Now()
 		resp, err := client.Statistics(ctx, request)
 		if err != nil {
 			glog.V(0).Infof("reading quota usage %v: %v", request, err)
@@ -132,30 +187,65 @@ func (wfs *WFS) checkQuotaOnce() {
 		}
 		glog.V(4).Infof("read quota usage: %+v", resp)
 
-		// Update the stats cache with latest filer data
-		wfs.stats.Lock()
-		wfs.stats.UsedSize = resp.UsedSize
-		wfs.stats.TotalSize = resp.TotalSize
-		wfs.stats.LogicalUsedSize = resp.LogicalUsedSize
-		wfs.stats.LogicalTotalSize = resp.LogicalTotalSize
-		wfs.stats.Unlock()
-
-		// Reset uncommitted counter since we now have fresh data from filer
-		wfs.ResetUncommittedBytes()
-
-		_, usedSize := wfs.diskSizes()
-		isOverQuota := int64(usedSize) > wfs.option.Quota
-		if isOverQuota && !wfs.IsOverQuota {
-			glog.Warningf("Quota Exceeded! quota:%d used:%d", wfs.option.Quota, usedSize)
-		} else if !isOverQuota && wfs.IsOverQuota {
-			glog.Warningf("Within quota limit! quota:%d used:%d", wfs.option.Quota, usedSize)
+		// Install the snapshot and retire its charges atomically for reservations.
+		wfs.quotaMu.Lock()
+		defer wfs.quotaMu.Unlock()
+		if wfs.installQuotaStats(resp, requested, quotaRefresh) {
+			wfs.ResetUncommittedBytes()
 		}
-		wfs.IsOverQuota = isOverQuota
 
 		return nil
 	})
 
 	if err != nil {
 		glog.Warningf("read quota usage: %v", err)
+		// A first statfs held behind this poll answers now, as after its own failed poll.
+		wfs.stats.Lock()
+		wfs.stats.markRefreshedLocked()
+		wfs.stats.Unlock()
+	}
+}
+
+// Caller holds quotaMu. Discarded replies cannot reset local charges.
+func (wfs *WFS) installQuotaStats(resp *filer_pb.StatisticsResponse, requested time.Time, quotaRefresh uint64) bool {
+	wfs.stats.Lock()
+	defer wfs.stats.Unlock()
+	if wfs.stats.quotaRefresh != quotaRefresh {
+		return false
+	}
+	wfs.replaceStatsLocked(resp, requested)
+	wfs.stats.markRefreshedLocked()
+	return true
+}
+
+func (wfs *WFS) replaceStatsLocked(resp *filer_pb.StatisticsResponse, requested time.Time) {
+	used := resp.UsedSize
+	if wfs.option.LogicalDiskUsage && resp.LogicalTotalSize > 0 {
+		used = resp.LogicalUsedSize
+	}
+	over := wfs.option.Quota > 0 && used > uint64(wfs.option.Quota)
+	if over != wfs.IsOverQuota {
+		glog.Warningf("quota status changed: quota:%d used:%d exceeded:%t", wfs.option.Quota, used, over)
+	}
+	wfs.IsOverQuota = over
+	wfs.retireSSEPublished(requested)
+	wfs.stats.quotaRefresh++
+	wfs.stats.FileCount = resp.FileCount
+	wfs.stats.UsedSize = resp.UsedSize
+	wfs.stats.TotalSize = resp.TotalSize
+	wfs.stats.LogicalUsedSize = resp.LogicalUsedSize
+	wfs.stats.LogicalTotalSize = resp.LogicalTotalSize
+}
+
+// Aggregate growth can belong to another volume or writer. Without a
+// per-publication watermark, keep the charge for the full heartbeat window.
+func (wfs *WFS) retireSSEPublished(requested time.Time) {
+	reflected := requested.Add(-sseStatisticsLag)
+	for len(wfs.ssePublished) > 0 && wfs.ssePublished[0].at.Before(reflected) {
+		wfs.ssePublishedQuota -= wfs.ssePublished[0].bytes
+		wfs.ssePublished = wfs.ssePublished[1:]
+	}
+	if len(wfs.ssePublished) == 0 {
+		wfs.ssePublished = nil
 	}
 }
