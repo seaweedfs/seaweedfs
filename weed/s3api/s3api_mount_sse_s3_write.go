@@ -156,7 +156,7 @@ func preserveMountSSES3Attributes(entry, base *filer_pb.Entry) {
 	for k, v := range base.GetExtended() {
 		keep := strings.HasPrefix(k, "xattr-") && k != "xattr-security.capability"
 		for _, prefix := range kept {
-			keep = keep || strings.HasPrefix(k, prefix)
+			keep = keep || hasPrefixFold(k, prefix)
 		}
 		if keep {
 			entry.Extended[k] = bytes.Clone(v)
@@ -166,7 +166,7 @@ func preserveMountSSES3Attributes(entry, base *filer_pb.Entry) {
 
 func hasExtendedPrefix(entry *filer_pb.Entry, prefix string) bool {
 	for k := range entry.Extended {
-		if strings.HasPrefix(k, prefix) {
+		if hasPrefixFold(k, prefix) {
 			return true
 		}
 	}

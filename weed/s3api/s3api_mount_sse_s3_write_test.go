@@ -108,15 +108,15 @@ func TestMountSSES3KeepsObjectTags(t *testing.T) {
 
 func TestMountSSES3KeepsUserMetadata(t *testing.T) {
 	meta := s3_constants.AmzUserMetaPrefix
-	base := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{meta + "Owner": []byte("a"), meta + "Stage": []byte("raw")}}
+	base := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{meta + "Owner": []byte("a"), meta + "Stage": []byte("raw"), "x-amz-meta-legacy": []byte("old")}}
 	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{}}
 	preserveMountSSES3Attributes(entry, base)
-	if string(entry.Extended[meta+"Owner"]) != "a" || string(entry.Extended[meta+"Stage"]) != "raw" {
+	if string(entry.Extended[meta+"Owner"]) != "a" || string(entry.Extended[meta+"Stage"]) != "raw" || string(entry.Extended["x-amz-meta-legacy"]) != "old" {
 		t.Fatalf("mount write dropped the user metadata: %v", entry.Extended)
 	}
 	entry = &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{meta + "Owner": []byte("b")}}
 	preserveMountSSES3Attributes(entry, base)
-	if string(entry.Extended[meta+"Owner"]) != "b" || entry.Extended[meta+"Stage"] != nil {
+	if string(entry.Extended[meta+"Owner"]) != "b" || entry.Extended[meta+"Stage"] != nil || entry.Extended["x-amz-meta-legacy"] != nil {
 		t.Fatalf("request metadata did not replace the user metadata: %v", entry.Extended)
 	}
 }
