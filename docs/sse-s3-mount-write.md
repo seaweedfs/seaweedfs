@@ -1,0 +1,63 @@
+# Experimental SSE-S3 writes from Linux mounts
+
+`weed mount -sseS3Write` opts a writable mount into SSE-S3 writes and
+decrypts SSE-S3 objects on read. Set `-sseS3Write.endpoint=https://s3.example.org:8443`
+to the gateway for both operations. The mount rejects missing or non-HTTPS
+endpoints and refuses redirects. This option is off by default. The separate
+`-sseS3Read` option uses `-sseS3Read.endpoint`.
+
+The Linux kernel enforces the existing owner, group, ACL and mode checks
+(`-defaultPermissions` is required); there is no per-UID setting.
+The credentials of the mount process authenticate gateway requests. Use
+credentials scoped to the mounted S3 prefix, and only share the mount with
+clients entitled to use that scoped identity under the filesystem's Unix
+permission rules.
+
+Use an HTTPS gateway with IAM enabled that supports the mount-write operation
+and a mount path below a bucket root; unauthenticated/anonymous gateway
+requests are rejected. Configure the Filer's path placement rule and the
+mount's `-collection` identically to a dedicated collection distinct from the
+bucket's default collection: the server checks the assigned collection before
+uploading data (including for 0-byte creates/truncates) rather than honoring a
+client-supplied placement override, and rejects the bucket's default
+collection. If configured, the mount's existing `-collectionQuotaMB` is checked
+before file growth. Concurrent dirty handles share this mount-local reservation
+until publication. A delayed statistics reply retains the charge for writes
+published while the request was in flight. Direct S3 writes and other mounts have independent accounting.
+
+Security boundary: encrypted reads and regular-file content writes go through
+the S3 gateway under the mount's AWS credentials, whereas metadata-only
+operations (`unlink`, `rename`, `mkdir`, `rmdir`, `chmod`, `chown`, `setxattr`)
+are still sent directly to the Filer gRPC service. Only SSE-S3 and unencrypted
+regular files are supported; existing SSE-KMS and SSE-C objects are refused.
+
+Dirty data is staged in an unlinked temporary file in the mount's write cache.
+The file contains authenticated encrypted pages with a per-handle key held in
+memory. Sparse holes require no pages. Each modified 64 KiB page may occupy two ciphertext slots during
+overwrite. Reserve cache space accordingly. A single conditional gateway upload publishes the whole
+file on flush, fsync or close. Truncation publishes a resized view synchronously.
+If the gateway rejects it, a later flush preserves the original staged bytes
+and cannot replay the failed resize. The single upload limit is 5 GiB. Partial edits to a published file can require reading and
+uploading the entire object. A local staging disk or collection that runs out of
+space reports ENOSPC.
+
+If initial publication fails, cleanup compares the original placeholder revision
+and deletes it in one Filer transaction. A changed entry survives. If the Filer
+cannot confirm the revision or authorize the transaction, the placeholder may
+remain. NFS export and writeback cache are unsupported. CSI validation uses a
+test mount wrapper to supply flags and credentials.
+
+For a new file written sequentially and synced once, staging, checksumming and
+the gateway upload each process the file a constant number of times. Each
+additional fsync of dirty data publishes another full object. Calling fsync
+after every small append to a growing file can transfer quadratic total bytes.
+
+The integration tests accept a disposable mount in `WEED_TEST_MOUNT_DIR`, its
+Filer in `WEED_TEST_FILER`, the matching `WEED_TEST_S3_BUCKET` and
+`WEED_TEST_S3_PREFIX`, and an HTTPS `WEED_TEST_S3_ENDPOINT`. Run them as a
+mount user with prefix-scoped credentials and the gateway CA:
+
+```sh
+go test -tags integration ./weed/mount -run '^TestMountedSSES3' -count=1
+go test -tags integration ./weed/mount -run '^$' -bench '^BenchmarkMountedSSES3SequentialWrite$' -benchtime=1x -count=5
+```
