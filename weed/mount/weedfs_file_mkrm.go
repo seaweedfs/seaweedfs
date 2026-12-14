@@ -706,6 +706,7 @@ func (wfs *WFS) lockHandleForDelete(inode uint64) (mark func() uint64, unlock fu
 	return func() uint64 {
 			fh.isDeleted = true
 			fh.deleteEpoch++
+			wfs.dropNameLease(fh)
 			return fh.deleteEpoch
 		}, func() {
 			wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
@@ -732,6 +733,18 @@ func (wfs *WFS) markHandleReplaced(inode uint64) {
 	}
 	fh.isDeleted = true
 	fh.deleteEpoch++
+	wfs.dropNameLease(fh)
+}
+
+// dropNameLease gives up the distributed lock of a handle whose name is gone,
+// as a rename over it does: the handle never publishes there again. An SSE-S3
+// create of a new file at the name waits for that lock while it holds the path
+// lock the old handle's write takes. Caller holds fh's lock.
+func (wfs *WFS) dropNameLease(fh *FileHandle) {
+	if wfs.option.SSES3CSIWrite && fh.dlmLock != nil {
+		fh.dlmLock.Stop()
+		fh.dlmLock = nil
+	}
 }
 
 // clearHandleDeleted lifts a mark whose delete did not go through. Only the

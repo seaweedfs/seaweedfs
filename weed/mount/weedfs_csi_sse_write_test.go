@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/server/constants"
@@ -563,6 +564,20 @@ func TestCSISSEUnlinkedWriteSkipsCreateLock(t *testing.T) {
 	go func() { _, st := w.Write(nil, &in, []byte("abc")); written <- st }()
 	if st := waitStatus(t, "Write", written); st != fuse.Status(syscall.ESTALE) {
 		t.Fatalf("Write on the unlinked handle = %v, want ESTALE", st)
+	}
+}
+
+func TestCSISSEUnlinkGivesUpNameLease(t *testing.T) {
+	w, _, _, fh, _ := newSSEHandle(t)
+	// A create of the name waits for this lease while holding the path lock
+	// a write that passed its unlinked check before the unlink waits for.
+	fh.dlmLock = cluster.NewLockClient(w.option.GrpcDialOption, w.option.FilerAddresses[0]).
+		StartLongLivedLock(string(fh.FullPath()), "old handle", nil, time.Second)
+	if code := w.Unlink(make(chan struct{}), &fuse.InHeader{NodeId: 1}, "stage"); code != fuse.OK {
+		t.Fatalf("Unlink = %v", code)
+	}
+	if fh.dlmLock != nil {
+		t.Fatal("the unlinked handle kept the name's lease")
 	}
 }
 

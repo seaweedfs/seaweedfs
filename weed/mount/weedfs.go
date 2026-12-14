@@ -1552,6 +1552,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			detached = wfs.inodeToPath.RemovePathOf(inode, filePath)
 			fh.isDeleted = true
 			fh.deleteEpoch++
+			wfs.dropNameLease(fh)
 		}
 		if !fh.dirtyMetadata {
 			fh.dirtyPages.Destroy()
@@ -1629,6 +1630,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		detached = true
 		fh.isDeleted = true
 		fh.deleteEpoch++
+		wfs.dropNameLease(fh)
 		fh.advanceEntryVersion(candidateTsNs, 0)
 		return
 	}
