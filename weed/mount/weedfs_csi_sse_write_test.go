@@ -85,6 +85,11 @@ func (f *csiSSETestFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntry
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := util.NewFullPath(r.Directory, r.Entry.Name)
+	for _, c := range r.GetCondition().GetClauses() {
+		if c.Kind == filer_pb.WriteCondition_IF_ENTRY_EQUAL && !proto.Equal(c.ExpectedEntry, f.entries[p]) {
+			return nil, status.Error(codes.FailedPrecondition, "entry changed")
+		}
+	}
 	ts := f.nextTsLocked()
 	stored := proto.Clone(r.Entry).(*filer_pb.Entry)
 	stored.CommitTsNs = ts
