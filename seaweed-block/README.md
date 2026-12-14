@@ -138,11 +138,13 @@ lsblk -o NAME,SIZE,MODEL
 The new 256M device has the model `SeaweedFS V3 BlockVol` (for example `nvme0n1`; the name depends on the host).
 
 **5. Make a filesystem and write a file.** `mkfs.ext4` erases the device. On many cloud hosts `nvme0n1` is the
-boot disk, so find the device by its model, never by a guessed name, and stop if the check below shows anything else.
+boot disk, and every Seaweed Block disk has the same model, so find the device by the trial's NQN, never by a
+guessed name, and stop if the check below shows anything else.
 
 ```bash
-DEV=/dev/$(lsblk -dno NAME,MODEL | awk '/SeaweedFS V3 BlockVol/ {print $1; exit}')
-echo "$DEV"; lsblk -o NAME,SIZE,MODEL,FSTYPE "$DEV"   # must be the 256M SeaweedFS disk, with no FSTYPE
+NQN=nqn.2026-05.io.seaweedfs:v1
+DEV=$(for b in /sys/block/nvme*; do [ "$(cat "$b/device/subsysnqn" 2>/dev/null)" = "$NQN" ] && [ -b "/dev/${b##*/}" ] && echo "/dev/${b##*/}"; done)
+echo "$DEV"; lsblk -o NAME,SIZE,MODEL,FSTYPE "$DEV"   # must be one 256M SeaweedFS disk, with no FSTYPE
 sudo mkfs.ext4 "$DEV"
 sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1
 echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt
