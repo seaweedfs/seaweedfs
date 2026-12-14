@@ -194,6 +194,20 @@ func TestPutMountSSES3ObjectValidation(t *testing.T) {
 			headers:    map[string]string{s3_constants.AmzServerSideEncryption: s3_constants.SSEAlgorithmAES256, "If-None-Match": "*"},
 			wantStatus: http.StatusBadRequest,
 		},
+		{
+			name:       "non-canonical revision",
+			target:     "/b/alice/f?weed-mount-sse-s3=tenant-a&weed-mount-inode=42&weed-mount-revision=017",
+			identity:   authUser,
+			headers:    map[string]string{s3_constants.AmzServerSideEncryption: s3_constants.SSEAlgorithmAES256, "If-Match": `"abc"`},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "signed revision",
+			target:     "/b/alice/f?weed-mount-sse-s3=tenant-a&weed-mount-inode=42&weed-mount-revision=%2B17",
+			identity:   authUser,
+			headers:    map[string]string{s3_constants.AmzServerSideEncryption: s3_constants.SSEAlgorithmAES256, "If-Match": `"abc"`},
+			wantStatus: http.StatusBadRequest,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, tc.target, nil)
