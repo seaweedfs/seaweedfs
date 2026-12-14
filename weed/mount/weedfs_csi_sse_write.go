@@ -378,7 +378,7 @@ func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path u
 			stage.uploadID = ""
 			return fuse.EIO
 		}
-		if newETag == "" && rebaseOnPriorCSIPublication(stage, ack) {
+		if newETag == "" && wfs.rebaseOnPriorCSIPublication(stage, ack) {
 			return fuse.EIO
 		}
 		return fuse.Status(syscall.ESTALE)
@@ -439,7 +439,7 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 	} else {
 		etag, err := wfs.publishCSIStage(ctx, path, stage)
 		if len(stage.priorIDs) > 0 && csiEncryptedWriteError(err) == fuse.Status(syscall.ESTALE) {
-			if ack, _, lookupErr := wfs.lookupFilerEntry(ctx, path); lookupErr == nil && rebaseOnPriorCSIPublication(stage, ack) {
+			if ack, _, lookupErr := wfs.lookupFilerEntry(ctx, path); lookupErr == nil && wfs.rebaseOnPriorCSIPublication(stage, ack) {
 				etag, err = wfs.publishCSIStage(ctx, path, stage)
 			}
 		}
@@ -475,10 +475,17 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 // A publication whose reply was lost can commit after the lookup that found
 // none. The stage holds its bytes and every later write, so continue from it.
 // A later content change keeps the marker but drops the gateway's digest.
-func rebaseOnPriorCSIPublication(stage *sseCSIStage, ack *filer_pb.Entry) bool {
+func (wfs *WFS) rebaseOnPriorCSIPublication(stage *sseCSIStage, ack *filer_pb.Entry) bool {
 	if ack.GetAttributes().GetInode() != stage.baseInode || !slices.Contains(stage.priorIDs, string(ack.Extended[s3_constants.MountSSES3UploadKey])) ||
 		(len(ack.GetAttributes().GetMd5()) == 0 && len(ack.Extended[s3_constants.ExtETagKey]) == 0) {
 		return false
+	}
+	// Its growth is stored, so an abort of the next publication keeps it charged.
+	if size := filer.FileSize(ack); size > stage.baseSize {
+		growth := min(int64(size-stage.baseSize), stage.chargedQuota)
+		wfs.settleSSEQuota(growth, growth)
+		stage.chargedQuota -= growth
+		stage.baseSize = size
 	}
 	stage.base, stage.baseETag = ack, sseCSIBaseETag(ack, filer.FileSize(ack))
 	stage.priorIDs, stage.uploadID, stage.acceptedETag = nil, "", ""

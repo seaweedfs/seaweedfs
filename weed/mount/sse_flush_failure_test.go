@@ -387,3 +387,49 @@ func TestCSISSELostPublicationChangedByPeer(t *testing.T) {
 	}
 	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
 }
+
+func TestCSISSELatePublicationKeepsQuotaCharge(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	w.option.Quota = 32
+	path := fh.FullPath()
+	sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+	fail := func(status int) { g.mu.Lock(); g.failPUT = status; g.mu.Unlock() }
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	fail(http.StatusServiceUnavailable)
+	if sync() == fuse.OK || len(fh.sseStage.priorIDs) != 1 {
+		t.Fatal("unconfirmed publication not remembered")
+	}
+	sum := md5.Sum([]byte("abc"))
+	late := f.stored(path)
+	late.CommitTsNs += 10
+	late.Chunks = []*filer_pb.FileChunk{{FileId: "1,01", Size: 3, SseType: filer_pb.SSEType_SSE_S3}}
+	late.Attributes.FileSize = 3
+	late.Attributes.Md5 = sum[:]
+	if late.Extended == nil {
+		late.Extended = map[string][]byte{}
+	}
+	late.Extended[s3_constants.ExtETagKey] = []byte(hex.EncodeToString(sum[:]))
+	late.Extended[s3_constants.MountSSES3UploadKey] = []byte(fh.sseStage.priorIDs[0])
+	f.put(path, late)
+	in.Offset = 3
+	if _, st := w.Write(nil, &in, []byte("def")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	// The next uncertain publication finds the late one and rebases on it.
+	if st := sync(); st != fuse.EIO || len(fh.sseStage.priorIDs) != 0 {
+		t.Fatalf("flush = %v, want EIO after the rebase", st)
+	}
+	fail(http.StatusForbidden)
+	if st := sync(); st != fuse.EACCES {
+		t.Fatalf("flush = %v, want EACCES", st)
+	}
+	w.quotaMu.Lock()
+	pending, published := w.ssePendingQuota, w.ssePublishedQuota
+	w.quotaMu.Unlock()
+	if pending != 0 || published != 3 {
+		t.Fatalf("pending %d, published %d: want 0 and the late publication's 3 bytes", pending, published)
+	}
+	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+}
