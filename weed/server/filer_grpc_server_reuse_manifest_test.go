@@ -316,3 +316,14 @@ func TestUpdateOnReadOnlyPathKeepsChunksFlat(t *testing.T) {
 	require.Len(t, flat, n)
 	require.Zero(t, volume.uploadCount())
 }
+
+// A name too long for the path is refused before the fold, so no manifest is
+// written for an entry that is never stored.
+func TestCreateRefusesALongNameBeforeFolding(t *testing.T) {
+	fs, volume := newReuseManifestServer(t, newRenameTestStore())
+	require.NoError(t, fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/test/", MaxFileNameLength: 4}))
+	resp, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/test", Entry: walEntry(filer.SmallChunkManifestBatch + 10), SkipCheckParentDirectory: true})
+	require.NoError(t, err)
+	require.Equal(t, filer_pb.FilerError_ENTRY_NAME_TOO_LONG, resp.ErrorCode, resp.Error)
+	require.Zero(t, volume.uploadCount(), "manifest written for a refused name")
+}

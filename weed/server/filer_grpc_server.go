@@ -375,6 +375,11 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	// manifests, and filer.CreateEntry deletes the chunks the list drops. A
 	// transactional create keeps only manifests of the entry its lookup
 	// returned, since another filer's entry may be deleted before the commit.
+	// Refused before the fold: filer.CreateEntry would refuse the name after
+	// it, leaving the manifest the fold wrote unreferenced.
+	if newEntry.FullPath.IsLongerFileName(so.MaxFileNameLength) {
+		return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrEntryNameTooLong.Error(), ErrorCode: filerErrorCode(filer_pb.ErrEntryNameTooLong)}, nil
+	}
 	replaced := existing
 	if replaced == nil && !transactional && len(req.Entry.GetChunks()) >= filer.SmallChunkManifestBatch {
 		if current, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath); findErr == nil {
