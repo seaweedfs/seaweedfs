@@ -87,18 +87,21 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 				// The publication already stamped the current time.
 				otherValid &^= fuse.FATTR_MTIME
 			}
-			if otherValid == fuse.FATTR_MODE {
-				if mode, ok := input.GetMode(); ok && wfs.handleModeMatches(fh, mode) {
-					otherValid = 0
-				}
+			modeMatches := func() bool {
+				mode, ok := input.GetMode()
+				return otherValid == fuse.FATTR_MODE && ok && wfs.handleModeMatches(fh, mode)
 			}
-			if otherValid != 0 && wfs.IsOverQuotaWithUncommitted() {
+			if otherValid != 0 && !modeMatches() && wfs.IsOverQuotaWithUncommitted() {
 				return fuse.Status(syscall.ENOSPC)
 			}
 			if status := wfs.resizeCSIEncryptedFile(ctx, fh, size); status != fuse.OK {
 				return status
 			}
 			sseResized = true
+			// The publication adopts the filer's entry, which a peer may have changed.
+			if modeMatches() {
+				otherValid = 0
+			}
 			if otherValid == 0 {
 				out.AttrValid = wfs.attrValidSec
 				wfs.setHandleAttr(&out.Attr, input.NodeId, fh)

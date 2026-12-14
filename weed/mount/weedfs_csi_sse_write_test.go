@@ -648,6 +648,56 @@ func TestCSISSES3SetAttrTruncateModeMtimeAndCancel(t *testing.T) {
 	}
 }
 
+// A peer's chmod can reach the filer before its event reaches this handle.
+// The resize publishes on the filer's entry, so the requested mode has to be
+// compared with what the publication left, not with the stale handle entry.
+func TestCSISSES3TruncateAppliesModeAfterPeerChmod(t *testing.T) {
+	wfs, fakeFiler, _ := newCSISSES3TestMount(t)
+
+	var createOut fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "peer.txt", &createOut); code != fuse.OK {
+		t.Fatalf("Create = %v", code)
+	}
+	if _, code := wfs.Write(nil, &fuse.WriteIn{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+		Fh:       createOut.Fh,
+	}, []byte("0123456789")); code != fuse.OK {
+		t.Fatalf("Write = %v", code)
+	}
+	if code := wfs.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh}); code != fuse.OK {
+		t.Fatalf("Flush = %v", code)
+	}
+
+	const path = util.FullPath("/buckets/b/pvc1/peer.txt")
+	requested := fakeFiler.stored(path).GetAttributes().GetFileMode() & 0o7777
+	peer := fakeFiler.stored(path)
+	peer.Attributes.FileMode = peer.Attributes.FileMode&^0o7777 | 0o600
+	peer.CommitTsNs++
+	fakeFiler.put(path, peer)
+
+	var attrOut fuse.AttrOut
+	code := wfs.SetAttr(nil, &fuse.SetAttrIn{
+		SetAttrInCommon: fuse.SetAttrInCommon{
+			InHeader: fuse.InHeader{NodeId: createOut.NodeId, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}},
+			Valid:    fuse.FATTR_SIZE | fuse.FATTR_MODE | fuse.FATTR_FH,
+			Fh:       createOut.Fh,
+			Size:     4,
+			Mode:     requested,
+		},
+	}, &attrOut)
+	if code != fuse.OK {
+		t.Fatalf("SetAttr(SIZE|MODE) = %v, want OK", code)
+	}
+	if attrOut.Mode&0o7777 != requested {
+		t.Fatalf("SetAttr out mode = %o, want %o", attrOut.Mode&0o7777, requested)
+	}
+	if stored := fakeFiler.stored(path); stored.GetAttributes().GetFileSize() != 4 || stored.GetAttributes().GetFileMode()&0o7777 != requested {
+		t.Fatalf("stored after SetAttr = size:%d mode:%o, want size:4 mode:%o",
+			stored.GetAttributes().GetFileSize(), stored.GetAttributes().GetFileMode()&0o7777, requested)
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+}
+
 // ftruncate and a non-atomic O_TRUNC send the size with FATTR_MTIME_NOW. The
 // publication stamps the time, so nothing is left for the attribute path,
 // whose quota check would fail a truncate that was already published.
