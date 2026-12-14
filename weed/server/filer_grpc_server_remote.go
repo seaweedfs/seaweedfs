@@ -115,7 +115,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	resp := &filer_pb.CacheRemoteObjectToLocalClusterResponse{LogTsNs: logTsNs, LogSignature: fs.filer.Signature}
 
 	// Early return if not a remote-only object or already cached
-	if entry.Remote == nil || entry.Remote.RemoteSize == 0 {
+	if entry.Remote == nil || entry.Remote.RemoteSize == 0 || filer_pb.IsRemoteCut(entry.Extended, entry.Remote) {
 		resp.Entry = entry.ToProtoEntry()
 		return resp, nil
 	}
@@ -323,8 +323,9 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	// between the store update and its notification, handing out
 	// under-versioned state. Re-read under it: the entry may have changed
 	// during the unlocked download, and the stale base would clobber it.
-	commitLock := fs.entryLockTable.AcquireLock("CacheRemoteObjectToLocalCluster", lockPath, util.ExclusiveLock)
-	defer fs.entryLockTable.ReleaseLock(lockPath, commitLock)
+	unlock, _ := fs.lockEntryWrite("CacheRemoteObjectToLocalCluster", lockPath)
+	// with its ancestors: a rename above would move the entry it listed uncached
+	defer unlock()
 
 	current, err := fs.filer.FindEntry(ctx, lockPath)
 	// After the re-read, which can import the object from the remote and log

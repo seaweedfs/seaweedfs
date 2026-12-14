@@ -28,7 +28,7 @@ var ErrTruncatedBody = errors.New("truncated request body")
 // ChunkedUploadResult contains the result of a chunked upload
 type ChunkedUploadResult struct {
 	FileChunks   []*filer_pb.FileChunk
-	Md5Hash      hash.Hash
+	Md5Hash      hash.Hash // nil when ChunkedUploadOption.SkipMd5Hash is set
 	TotalSize    int64
 	SmallContent []byte // For files smaller than threshold
 }
@@ -55,6 +55,11 @@ type ChunkedUploadOption struct {
 	// digests match what that filer holds; empty uses this process's mode.
 	Digest string
 
+	// SkipMd5Hash leaves the body out of the whole-content digest, for a
+	// caller that hashes the body itself or does not read
+	// ChunkedUploadResult.Md5Hash, which is then nil. Chunk digests are kept.
+	SkipMd5Hash bool
+
 	// BodyDeadline opts every chunk write (relay and fan-out) into the body
 	// deadline; see UploadOption.BodyDeadline.
 	BodyDeadline bool
@@ -75,8 +80,12 @@ func UploadReaderInChunks(ctx context.Context, reader io.Reader, opt *ChunkedUpl
 
 func uploadReaderInChunks(ctx context.Context, reader io.Reader, opt *ChunkedUploadOption, prepare func([]byte, *UploadOption) (*preparedUpload, error)) (*ChunkedUploadResult, error) {
 
-	md5Hash := util.NewMd5For(opt.Digest)
-	var partReader = io.TeeReader(reader, md5Hash)
+	var md5Hash hash.Hash
+	var partReader = reader
+	if !opt.SkipMd5Hash {
+		md5Hash = util.NewMd5For(opt.Digest)
+		partReader = io.TeeReader(reader, md5Hash)
+	}
 
 	var fileChunks []*filer_pb.FileChunk
 	var fileChunksLock sync.Mutex
@@ -464,6 +473,11 @@ func uploadChunkToHolders(ctx context.Context, hosts []string, fid string, prepa
 // rollback of a failed fan-out.
 const cleanupJwtLookupTimeout = 10 * time.Second
 
+// cleanupDeleteTimeout bounds each delete of a cleanup, its answer included.
+// The holder asked is often the one that just failed the write, and one that
+// stalls must not hold the upload, or the cleanup of the other holders.
+var cleanupDeleteTimeout = 10 * time.Second
+
 // deleteChunkFromHolders best-effort removes a needle from each holder it landed
 // on, using type=replicate so the volume drops only its local copy. A failed
 // delete falls back to vacuum reclaiming the orphan.
@@ -473,16 +487,21 @@ func deleteChunkFromHolders(hosts []string, fid string, jwt security.EncodedJwt,
 	// Each holder's delete is retried at most once, and a slow holder that
 	// outlives the renewed token can still trigger another renewal.
 	deleteJwt := jwt
+	deleteFrom := func(url string, jwt security.EncodedJwt) ([]byte, int, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupDeleteTimeout)
+		defer cancel()
+		return util_http.DeleteProxied(ctx, url, string(jwt))
+	}
 	for _, host := range hosts {
 		deleteUrl := fmt.Sprintf("http://%s/%s?type=replicate&%s=%s", host, fid, ReplicateSourceParam, ReplicateSourceClient)
-		body, status, err := util_http.DeleteProxied(deleteUrl, string(deleteJwt))
+		body, status, err := deleteFrom(deleteUrl, deleteJwt)
 		if status == http.StatusUnauthorized && opt.LookupJwtFunc != nil {
 			lookupCtx, cancel := context.WithTimeout(context.Background(), cleanupJwtLookupTimeout)
 			token := opt.LookupJwtFunc(lookupCtx, fid)
 			cancel()
 			if token != "" {
 				deleteJwt = token
-				body, status, err = util_http.DeleteProxied(deleteUrl, string(deleteJwt))
+				body, status, err = deleteFrom(deleteUrl, deleteJwt)
 			}
 		}
 		if err != nil {

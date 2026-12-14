@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"sort"
 	"testing"
 	"time"
@@ -25,10 +24,7 @@ import (
 )
 
 func startFollower(t *testing.T, srv mq_pb.SeaweedMessagingServer) (string, *grpc.Server) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := listenGrpc(t)
 	server := grpc.NewServer()
 	mq_pb.RegisterSeaweedMessagingServer(server, srv)
 	go server.Serve(listener)
@@ -409,7 +405,12 @@ func TestRetiredLeaderClosesItsFollowerOnlyWhenAllIsStored(t *testing.T) {
 		lp := topic.NewLocalPartition(fenceTestPartition, 3600, flush, nil)
 		lp.Replica = startReplica(t, addr)
 		manager.AddLocalPartition(fenceTestTopic, lp)
-		if _, err := lp.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()}); err != nil {
+		offset, err := lp.PublishWithOffset(&mq_pb.DataMessage{Key: []byte("k"), Value: []byte("v"), TsNs: time.Now().UnixNano()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// as before a publish is acked; a stream closed before it is sent never reaches the follower
+		if err := lp.Replica.WaitAcked(offset); err != nil {
 			t.Fatal(err)
 		}
 		manager.RemoveLocalPartition(fenceTestTopic, lp)

@@ -110,7 +110,7 @@ func (store *HbaseStore) DeleteEntry(ctx context.Context, path util.FullPath) (e
 	return store.doDelete(ctx, store.cfMetaDir, []byte(path))
 }
 
-func (store *HbaseStore) DeleteFolderChildren(ctx context.Context, path util.FullPath) (err error) {
+func (store *HbaseStore) DeleteFolderChildren(ctx context.Context, path util.FullPath) error {
 
 	family := map[string][]string{store.cfMetaDir: {COLUMN_NAME}}
 	expectedPrefix := []byte(path.Child(""))
@@ -123,8 +123,11 @@ func (store *HbaseStore) DeleteFolderChildren(ctx context.Context, path util.Ful
 	defer scanner.Close()
 	for {
 		res, err := scanner.Next()
-		if err != nil {
+		if err == io.EOF {
 			break
+		}
+		if err != nil {
+			return err
 		}
 		if len(res.Cells) == 0 {
 			continue
@@ -140,13 +143,11 @@ func (store *HbaseStore) DeleteFolderChildren(ctx context.Context, path util.Ful
 			continue
 		}
 
-		err = store.doDelete(ctx, store.cfMetaDir, cell.Row)
-		if err != nil {
-			break
+		if err := store.doDelete(ctx, store.cfMetaDir, cell.Row); err != nil {
+			return err
 		}
-
 	}
-	return
+	return nil
 }
 
 func (store *HbaseStore) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (string, error) {

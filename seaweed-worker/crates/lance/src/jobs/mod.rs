@@ -12,6 +12,7 @@ pub mod indices;
 pub mod metadata_index;
 pub mod purge;
 pub mod sort;
+pub mod text_index;
 pub mod vector_index;
 
 use std::collections::HashMap;
@@ -58,6 +59,7 @@ pub fn handlers(
             metadata_index::MetadataIndexHandler::new(cluster.clone())
                 .with_metrics(metrics.clone()),
         ),
+        Arc::new(text_index::TextIndexHandler::new(cluster.clone()).with_metrics(metrics.clone())),
         Arc::new(sort::SortHandler::new(cluster.clone()).with_metrics(metrics.clone())),
         Arc::new(cleanup::CleanupVersionsHandler::new(cluster).with_metrics(metrics)),
     ]

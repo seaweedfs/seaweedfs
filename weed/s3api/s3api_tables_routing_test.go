@@ -305,7 +305,6 @@ var unroutedS3TablesOperations = []struct {
 	body   string
 }{
 	{"UpdateTableMetadataLocation", http.MethodPut, "/tables/" + routingTestTableBucketARN + "/ns/t/metadata-location", `{"versionToken":"v","metadataLocation":"s3://b/m.json"}`},
-	{"GetTableMetadataLocation", http.MethodGet, "/tables/" + routingTestTableBucketARN + "/ns/t/metadata-location", ""},
 	{"PutTableBucketEncryption", http.MethodPut, "/buckets/" + routingTestTableBucketARN + "/encryption", `{"encryptionConfiguration":{"sseAlgorithm":"AES256"}}`},
 	{"GetTableBucketEncryption", http.MethodGet, "/buckets/" + routingTestTableBucketARN + "/encryption", ""},
 	{"DeleteTableBucketEncryption", http.MethodDelete, "/buckets/" + routingTestTableBucketARN + "/encryption", ""},
@@ -501,6 +500,47 @@ func TestRouting_RenameTableRESTReachesS3Tables(t *testing.T) {
 		if fields := strings.Fields(call); len(fields) == 2 && (fields[1] == "/buckets/tables" || strings.HasPrefix(fields[1], "/buckets/tables/")) {
 			t.Fatalf("RenameTable touched the S3 bucket \"tables\": %v", calls)
 		}
+	}
+}
+
+// GetTableMetadataLocation had no route, so boto3's get_table_metadata_location
+// failed. Signed for s3tables it must reach the handler; signed for s3 the same
+// path stays an object key in a bucket named "tables".
+func TestRouting_GetTableMetadataLocationRESTReachesS3Tables(t *testing.T) {
+	router, filer := newS3TablesServeTestServer(t, "")
+	const target = "/tables/" + routingTestTableBucketARN + "/ns/t/metadata-location"
+
+	var match mux.RouteMatch
+	if !router.Match(newRoutingTestRequest(t, http.MethodGet, "localhost:8333", target, "", "s3tables"), &match) {
+		t.Fatalf("GetTableMetadataLocation matched no route: %v", match.MatchErr)
+	}
+	if tmpl, _ := match.Route.GetPathTemplate(); !strings.HasSuffix(tmpl, "}/{namespace}/{name}/metadata-location") {
+		t.Fatalf("GetTableMetadataLocation matched %q, want the metadata-location route", tmpl)
+	}
+
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, newRoutingTestRequest(t, http.MethodGet, "localhost:8333", target, "", "s3tables"))
+	var resp struct {
+		Type string `json:"__type"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode body %q: %v", rr.Body.String(), err)
+	}
+	// The recording filer holds no tables, an answer only the handler gives.
+	if rr.Code != http.StatusNotFound || resp.Type != s3tables.ErrCodeNoSuchTable {
+		t.Fatalf("status %d __type %q, want 404 %s from the handler; body %s", rr.Code, resp.Type, s3tables.ErrCodeNoSuchTable, rr.Body.String())
+	}
+	if len(filer.Calls()) == 0 {
+		t.Fatal("the handler never looked the table up")
+	}
+
+	match = mux.RouteMatch{}
+	if !router.Match(newRoutingTestRequest(t, http.MethodGet, "localhost:8333", target, "", "s3"), &match) {
+		t.Fatalf("GET signed for s3 matched no route: %v", match.MatchErr)
+	}
+	if got := match.Vars["bucket"]; got != "tables" {
+		tmpl, _ := match.Route.GetPathTemplate()
+		t.Fatalf("GET signed for s3 matched %q with bucket %q; want the S3 route for bucket \"tables\"", tmpl, got)
 	}
 }
 

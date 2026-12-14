@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -25,7 +26,19 @@ type LockClient struct {
 	RequestContext func(context.Context) context.Context
 	// TokenSource supplies per-call filer authorization. A nil source preserves
 	// the existing anonymous behavior.
-	TokenSource     security.FilerTokenSource
+	TokenSource security.FilerTokenSource
+	// ContendedPause, when set before using the client, is the first pause
+	// of a blocking acquisition after another owner answers for the lock;
+	// each further such answer doubles it up to lockRetryPause, with jitter.
+	// Zero keeps the fixed lockRetryPause.
+	ContendedPause time.Duration
+	// ReleaseWait, when set before using the client, has a blocking
+	// acquisition ask the lock server to hold each attempt that finds the
+	// lock owned up to this long and grant it at its release. A waiter
+	// then takes a lock its holder keeps coming back for at its next
+	// release instead of only when a poll lands between two holds. A server
+	// that answers at once is polled as without it.
+	ReleaseWait     time.Duration
 	maxLockDuration time.Duration
 	sleepDuration   time.Duration
 	seedFiler       pb.ServerAddress
@@ -59,6 +72,10 @@ type LockClient struct {
 	// block an attempt on the TCP connect timeout, far past
 	// noLockServerRetryPeriod.
 	lockRpcTimeout time.Duration
+
+	// via, when set, carries every lock RPC instead of a dial to the lock's
+	// host; its filer forwards each one to the lock's primary.
+	via filer_pb.SeaweedFilerClient
 }
 
 func NewLockClient(grpcDialOption grpc.DialOption, seedFiler pb.ServerAddress) *LockClient {
@@ -71,6 +88,21 @@ func NewLockClient(grpcDialOption grpc.DialOption, seedFiler pb.ServerAddress) *
 		noLockServerRetryPeriod: 15 * time.Second,
 		lockRpcTimeout:          10 * time.Second,
 	}
+}
+
+// NewLockClientVia is a LockClient whose locks are taken, renewed and released
+// through client, for a caller that holds a filer client but no address.
+func NewLockClientVia(client filer_pb.SeaweedFilerClient) *LockClient {
+	lc := NewLockClient(nil, "")
+	lc.via = client
+	return lc
+}
+
+func (lc *LockClient) withFiler(host pb.ServerAddress, grpcDialOption grpc.DialOption, fn func(filer_pb.SeaweedFilerClient) error) error {
+	if lc.via != nil {
+		return fn(lc.via)
+	}
+	return pb.WithGrpcFilerClient(false, 0, host, grpcDialOption, lc.TokenSource, fn)
 }
 
 // SetRing mirrors the master's LockRingUpdate so the client computes the same
@@ -163,6 +195,7 @@ func (lc *LockClient) PriorOwnerForKey(key string) pb.ServerAddress {
 type LiveLock struct {
 	generation          int64 // fencing token from the lock server; MUST stay first so the 64-bit atomic ops stay 8-byte aligned on 32-bit ARM
 	key                 string
+	tokenMu             sync.Mutex // guards renewToken, which the renewal goroutine rotates
 	renewToken          string
 	expireAtNs          int64
 	hostFiler           pb.ServerAddress
@@ -174,7 +207,10 @@ type LiveLock struct {
 	lc                  *LockClient
 	owner               atomic.Pointer[string] // read by other goroutines through LockOwner
 	lockTTL             time.Duration
-	consecutiveFailures int // Track connection failures to trigger fallback
+	consecutiveFailures int             // Track connection failures to trigger fallback
+	acquireDone         <-chan struct{} // ends the waits of a blocking acquisition; nil after it
+	acquiring           bool            // set during a blocking acquisition
+	contended           int             // "already owned" answers during this acquisition
 }
 
 // NewShortLivedLock creates a lock with a 5-second duration.
@@ -190,7 +226,7 @@ func (lc *LockClient) NewShortLivedLock(key string, owner string) (lock *LiveLoc
 		self:           owner,
 		lc:             lc,
 	}
-	if err := lock.retryUntilLocked(5*time.Second, 0); err != nil {
+	if err := lock.retryUntilLocked(context.Background(), 5*time.Second, 0); err != nil {
 		glog.Warningf("create lock %s: %v", key, err)
 		return nil
 	}
@@ -213,6 +249,12 @@ func (lc *LockClient) NewBlockingLongLivedLock(key, owner string, lockTTL time.D
 // NewBlockingLongLivedLockWithin is NewBlockingLongLivedLock that gives up once
 // another owner has held the lock for maxWait. Zero waits without bound.
 func (lc *LockClient) NewBlockingLongLivedLockWithin(key, owner string, lockTTL, maxWait time.Duration) (*LiveLock, error) {
+	return lc.NewBlockingLongLivedLockContext(context.Background(), key, owner, lockTTL, maxWait)
+}
+
+// NewBlockingLongLivedLockContext is NewBlockingLongLivedLockWithin that also
+// stops waiting when ctx ends. Renewal and Stop do not use ctx.
+func (lc *LockClient) NewBlockingLongLivedLockContext(ctx context.Context, key, owner string, lockTTL, maxWait time.Duration) (*LiveLock, error) {
 	if lockTTL == 0 {
 		lockTTL = lock_manager.LiveLockTTL
 	}
@@ -226,7 +268,7 @@ func (lc *LockClient) NewBlockingLongLivedLockWithin(key, owner string, lockTTL,
 		lc:             lc,
 		lockTTL:        lockTTL,
 	}
-	if err := lock.retryUntilLocked(lockTTL, maxWait); err != nil {
+	if err := lock.retryUntilLocked(ctx, lockTTL, maxWait); err != nil {
 		return nil, err
 	}
 	// Start renewal goroutine using a ticker for interruptible sleep
@@ -327,7 +369,9 @@ func (lc *LockClient) StartLongLivedLock(key string, owner string, onLockOwnerCh
 // several seconds): when a holder on another mount releases the lock, the
 // waiter must pick it up promptly, otherwise cross-mount write handoff stalls
 // long enough to time out clients.
-func (lock *LiveLock) retryUntilLocked(lockDuration, maxWait time.Duration) error {
+func (lock *LiveLock) retryUntilLocked(ctx context.Context, lockDuration, maxWait time.Duration) error {
+	lock.acquireDone, lock.acquiring, lock.contended = ctx.Done(), true, 0
+	defer func() { lock.acquireDone, lock.acquiring = nil, false }()
 	started := time.Now()
 	// The retry window bounds the attempts against one route: the clock
 	// starts before the first attempt and each attempt gets what is left
@@ -341,6 +385,9 @@ func (lock *LiveLock) retryUntilLocked(lockDuration, maxWait time.Duration) erro
 	seedRetried := false
 	var err error
 	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("lock %s: %w", lock.key, ctxErr)
+		}
 		attemptTimeout := lock.lc.lockRpcTimeout
 		if remaining := lock.lc.noLockServerRetryPeriod - time.Since(unavailableSince); remaining < attemptTimeout {
 			if remaining <= 0 {
@@ -397,29 +444,84 @@ func (lock *LiveLock) AttemptToLock(lockDuration time.Duration) error {
 	return err
 }
 
+const lockRetryPause = time.Second
+
+func (lock *LiveLock) pause() {
+	lock.pauseFor(lockRetryPause)
+}
+
+// pauseFor spaces lock attempts, ending early when a blocking acquisition's
+// context does.
+func (lock *LiveLock) pauseFor(d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-lock.acquireDone:
+	}
+}
+
+// contendedPause is the pause after another owner answered for the lock.
+func (lock *LiveLock) contendedPause() time.Duration {
+	if lock.lc.ContendedPause <= 0 || !lock.acquiring {
+		return lockRetryPause
+	}
+	d := contendedBackoff(lock.lc.ContendedPause, lock.contended)
+	lock.contended++
+	return d
+}
+
+// contendedBackoff is first doubled n times, capped at lockRetryPause, less
+// a random part of up to half of it.
+func contendedBackoff(first time.Duration, n int) time.Duration {
+	d := lockRetryPause
+	if n < 32 && first < lockRetryPause>>n {
+		d = first << n
+	}
+	if half := d / 2; half > 0 {
+		d -= rand.N(half)
+	}
+	return d
+}
+
+// releaseWait is how long the server may hold this attempt for the lock's
+// release: only for a new acquisition in a blocking one, and well inside
+// the attempt's timeout.
+func (lock *LiveLock) releaseWait(attemptTimeout time.Duration) time.Duration {
+	if lock.lc.ReleaseWait <= 0 || !lock.acquiring || lock.Token() != "" {
+		return 0
+	}
+	return min(lock.lc.ReleaseWait, attemptTimeout/2).Truncate(time.Millisecond)
+}
+
 func (lock *LiveLock) attemptToLockWithin(lockDuration, attemptTimeout time.Duration) (granted bool, err error) {
 	glog.V(4).Infof("LOCK: AttemptToLock key=%s owner=%s", lock.key, lock.self)
 	sentAt := time.Now()
-	errorMessage, granted, err := lock.doLock(lockDuration, attemptTimeout)
+	wait := lock.releaseWait(attemptTimeout)
+	errorMessage, granted, err := lock.doLock(lockDuration, attemptTimeout, wait)
 	if err != nil {
 		glog.V(1).Infof("LOCK: doLock failed for key=%s: %v", lock.key, err)
-		time.Sleep(time.Second)
+		lock.pause()
 		return false, err
 	}
 	if errorMessage != "" {
 		if strings.Contains(errorMessage, "lock already owned") {
 			glog.V(3).Infof("LOCK: doLock returned error message for key=%s: %s", lock.key, errorMessage)
+			if wait == 0 || time.Since(sentAt) < wait {
+				// the server did not wait for the release: space the polls
+				lock.pauseFor(lock.contendedPause())
+			}
 		} else {
 			glog.V(2).Infof("LOCK: doLock returned error message for key=%s: %s", lock.key, errorMessage)
+			lock.pause()
 		}
-		time.Sleep(time.Second)
 		return false, fmt.Errorf("%v", errorMessage)
 	}
 	if !granted {
 		// A bare LockHostMovedTo redirect carries no verdict: nothing was
 		// acquired, so leave isLocked as it is and keep the same ~1s cadence
 		// as other retries.
-		time.Sleep(time.Second)
+		lock.pause()
 		return false, nil
 	}
 	if atomic.LoadInt32(&lock.isLocked) == 0 {
@@ -440,7 +542,7 @@ func (lock *LiveLock) StopShortLivedLock() error {
 	defer func() {
 		atomic.StoreInt32(&lock.isLocked, 0)
 	}()
-	return pb.WithGrpcFilerClient(false, 0, lock.hostFiler, lock.grpcDialOption, lock.lc.TokenSource, func(client filer_pb.SeaweedFilerClient) error {
+	return lock.lc.withFiler(lock.hostFiler, lock.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 		ctx, cancel := context.WithTimeout(context.Background(), lock.lc.lockRpcTimeout)
 		defer cancel()
 		if lock.lc.RequestContext != nil {
@@ -448,7 +550,7 @@ func (lock *LiveLock) StopShortLivedLock() error {
 		}
 		_, err := client.DistributedUnlock(ctx, &filer_pb.UnlockRequest{
 			Name:       lock.key,
-			RenewToken: lock.renewToken,
+			RenewToken: lock.Token(),
 		})
 		return err
 	})
@@ -492,14 +594,14 @@ func (lock *LiveLock) Stop() error {
 	return lock.StopShortLivedLock()
 }
 
-func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorMessage string, granted bool, err error) {
+func (lock *LiveLock) doLock(lockDuration, attemptTimeout, wait time.Duration) (errorMessage string, granted bool, err error) {
 	glog.V(4).Infof("LOCK: doLock calling DistributedLock - key=%s filer=%s owner=%s",
 		lock.key, lock.hostFiler, lock.self)
 
 	previousHostFiler := lock.hostFiler
 	previousOwner := lock.LockOwner()
 
-	err = pb.WithGrpcFilerClient(false, 0, lock.hostFiler, lock.grpcDialOption, lock.lc.TokenSource, func(client filer_pb.SeaweedFilerClient) error {
+	err = lock.lc.withFiler(lock.hostFiler, lock.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 		// Bound each attempt: a ring member that is reachable from the masters
 		// but not from this filer would otherwise block on the connect timeout.
 		ctx, cancel := context.WithTimeout(context.Background(), attemptTimeout)
@@ -510,9 +612,10 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 		resp, err := client.DistributedLock(ctx, &filer_pb.LockRequest{
 			Name:          lock.key,
 			SecondsToLock: int64(lockDuration.Seconds()),
-			RenewToken:    lock.renewToken,
+			RenewToken:    lock.Token(),
 			IsMoved:       false,
 			Owner:         lock.self,
+			WaitMs:        wait.Milliseconds(),
 		})
 		glog.V(4).Infof("LOCK: DistributedLock response - key=%s err=%v", lock.key, err)
 		if err == nil && resp != nil {
@@ -522,7 +625,9 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 			// the next attempt can still renew with it on the new host.
 			granted = resp.Error == "" && resp.RenewToken != ""
 			if resp.RenewToken != "" || resp.Error != "" {
+				lock.tokenMu.Lock()
 				lock.renewToken = resp.RenewToken
+				lock.tokenMu.Unlock()
 			}
 			if resp.Generation > 0 {
 				atomic.StoreInt64(&lock.generation, resp.Generation)
@@ -572,6 +677,19 @@ func (lock *LiveLock) doLock(lockDuration, attemptTimeout time.Duration) (errorM
 	}
 
 	return
+}
+
+// Token returns the lock's current renewal token, which a lock-checked write
+// names as its lock_token. Renewals rotate it but keep its acquisition.
+func (lock *LiveLock) Token() string {
+	lock.tokenMu.Lock()
+	defer lock.tokenMu.Unlock()
+	return lock.renewToken
+}
+
+// Key returns the name the lock was taken under.
+func (lock *LiveLock) Key() string {
+	return lock.key
 }
 
 func (lock *LiveLock) LockOwner() string {

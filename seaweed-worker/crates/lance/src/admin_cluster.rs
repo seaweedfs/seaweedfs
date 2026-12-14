@@ -53,7 +53,9 @@ impl AdminCluster {
     }
 
     pub fn client(&self) -> Result<NamespaceClient> {
-        Ok(NamespaceClient::new(self.namespace_url()?).with_signing_key(self.signing_key.as_ref()))
+        Ok(NamespaceClient::new(self.namespace_url()?)
+            .with_tls(self.connection.https_tls.as_ref())?
+            .with_signing_key(self.signing_key.as_ref()))
     }
 
     pub fn storage(&self) -> Result<Storage> {

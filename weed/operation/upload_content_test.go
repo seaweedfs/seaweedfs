@@ -762,6 +762,7 @@ func TestUploadWithRetryBoundsAssignVolume(t *testing.T) {
 func TestUploadRewindsBodyOnConnectionReset(t *testing.T) {
 	for _, transient := range []string{
 		"connection reset by peer",
+		"write: broken pipe",
 		"use of closed network connection",
 	} {
 		t.Run(transient, func(t *testing.T) {
@@ -790,6 +791,29 @@ func TestUploadRewindsBodyOnConnectionReset(t *testing.T) {
 					len(client.bodies[1]), len(client.bodies[0]))
 			}
 		})
+	}
+}
+
+// A write is forwarded to a replica in one attempt, so nothing after the
+// resend stands between a conn the replica has closed and a failed write.
+func TestSingleAttemptUploadResendsOnAStaleConnection(t *testing.T) {
+	client := &bodyCapturingHTTPClient{
+		failFirst:   "write tcp 10.0.0.1:36942->10.0.0.2:8080: write: broken pipe",
+		successJSON: `{"name":"test.bin","size":42}`,
+	}
+	uploader := newUploader(client)
+
+	_, err := uploader.UploadData(context.Background(), bytes.Repeat([]byte("payload-"), 256), &UploadOption{
+		UploadUrl:     "http://volume/1,abc?type=replicate",
+		Filename:      "test.bin",
+		IsReplication: true,
+		MaxAttempts:   1,
+	})
+	if err != nil {
+		t.Fatalf("the forward failed on a conn the replica had closed: %v", err)
+	}
+	if len(client.bodies) != 2 || !bytes.Equal(client.bodies[0], client.bodies[1]) {
+		t.Fatalf("%d requests sent, want the same one twice", len(client.bodies))
 	}
 }
 
@@ -1350,6 +1374,332 @@ func TestUploadWithoutBodyDeadlineIsNotCut(t *testing.T) {
 	}
 	if deadline := uploadBodyDeadline(16 << 10); elapsed <= deadline {
 		t.Fatalf("test setup: the trickle took %v, must outlast the %v deadline it would get opted in", elapsed, deadline)
+	}
+}
+
+// setUploadNoProgressTimeout shrinks the no-progress bound for one test.
+// Tests that call it must not run in parallel.
+func setUploadNoProgressTimeout(t *testing.T, d time.Duration) {
+	orig := uploadNoProgressTimeout
+	uploadNoProgressTimeout = d
+	t.Cleanup(func() { uploadNoProgressTimeout = orig })
+}
+
+// stopReadingHolder accepts uploads and never reads them, as a stopped volume
+// server process does: its kernel still accepts the conn and acknowledges, so
+// the client's write blocks once the buffers are full. It returns the address
+// and a count of the conns it accepted.
+func stopReadingHolder(t *testing.T) (string, *atomic.Int32) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accepted atomic.Int32
+	var mu sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetReadBuffer(16 << 10)
+			}
+			accepted.Add(1)
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	return ln.Addr().String(), &accepted
+}
+
+// smallBufferHTTPClient is a real client whose conns buffer little of a body,
+// so a holder that does not read blocks the send within the first KiBs.
+func smallBufferHTTPClient() *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetWriteBuffer(16 << 10)
+			}
+			return c, err
+		},
+		ResponseHeaderTimeout: 30 * time.Second,
+	}}
+}
+
+// A holder that stops reading the body is cut once it has taken no more of it
+// for the no-progress bound, whatever state the watchdog is in, and it is not
+// asked again: the caller reassigns. The send used to block for good, on an
+// unproven host and on the retry a watchdog cut lets through alike: the conn
+// has no write deadline, and the response header timeout only starts once
+// the body is sent.
+func TestUploadToAHolderThatStopsReadingIsCut(t *testing.T) {
+	setUploadNoProgressTimeout(t, time.Second)
+	defer func(orig time.Duration) { uploadStallMinWait = orig }(uploadStallMinWait)
+	uploadStallMinWait = 100 * time.Millisecond
+	data := incompressibleBytes(t, 4<<20)
+
+	for _, tc := range []struct {
+		name      string
+		proven    bool // the host carries a fast mark, so the watchdog arms first
+		wantConns int32
+	}{
+		{name: "unproven host", proven: false, wantConns: 1},
+		{name: "proven host: the watchdog cut is retried once, the bound ends the retry", proven: true, wantConns: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host, accepted := stopReadingHolder(t)
+			uploader := newUploader(smallBufferHTTPClient())
+			if tc.proven {
+				markHostFast(uploader, host)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := uploader.UploadData(context.Background(), data, &UploadOption{UploadUrl: "http://" + host + "/1,deadbeef"})
+				done <- err
+			}()
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the upload to a holder that stopped reading is still blocked after 10s")
+			}
+			// A holder that stopped is a fault, not load: the cut is not a stall
+			// for callers that answer a stall with "slow down".
+			var se *uploadStatusError
+			if !errors.As(err, &se) || !se.noProgress || errors.Is(err, ErrUploadStalled) || !ShouldReassignUpload(err) {
+				t.Fatalf("want a reassignable no-progress cut, got %v", err)
+			}
+			if got := accepted.Load(); got != tc.wantConns {
+				t.Fatalf("the holder accepted %d conns, want %d", got, tc.wantConns)
+			}
+		})
+	}
+}
+
+// A slow link keeps taking the body, so the no-progress bound does not cut
+// it, however long the send takes.
+func TestUploadNoProgressBoundLetsATrickleThrough(t *testing.T) {
+	setUploadNoProgressTimeout(t, 400*time.Millisecond)
+
+	client := &tricklingHTTPClient{chunk: 1 << 10, interval: 10 * time.Millisecond}
+	uploader := newUploader(client)
+	start := time.Now()
+	result, err := uploader.UploadData(context.Background(), incompressibleBytes(t, 128<<10), &UploadOption{
+		UploadUrl:   "http://slow-host:8080/1,deadbeef",
+		MaxAttempts: 1,
+	})
+	elapsed := time.Since(start)
+	if err != nil || result.RetryCount != 0 {
+		t.Fatalf("a trickle must not be cut by the no-progress bound: result=%+v err=%v after %v", result, err, elapsed)
+	}
+	if elapsed <= 3*uploadNoProgressTimeout {
+		t.Fatalf("test setup: the trickle took %v, must outlast the bound several times", elapsed)
+	}
+}
+
+// stopsReadingHTTPClient takes the first take bytes of the body on each call
+// and then reads no more, until the request ctx ends. With resetFirst set,
+// its first call instead drains the body and fails with a connection reset,
+// so upload_content resends the body on the same request.
+type stopsReadingHTTPClient struct {
+	take       int
+	resetFirst bool
+	calls      atomic.Int32
+}
+
+func (c *stopsReadingHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	if c.calls.Add(1) == 1 && c.resetFirst {
+		_, _ = io.Copy(io.Discard, req.Body)
+		return nil, errors.New("write tcp: connection reset by peer")
+	}
+	_, _ = io.ReadFull(req.Body, make([]byte, c.take))
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+// Until the transport starts on the body, the attempt is still connecting,
+// which the dialer bounds: the no-progress bound does not cut it.
+func TestUploadNoProgressBoundWaitsForTheBodyToStart(t *testing.T) {
+	setUploadNoProgressTimeout(t, 50*time.Millisecond)
+
+	uploader := newUploader(&stallingHTTPClient{stalls: 1})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := uploader.UploadData(ctx, make([]byte, 1024), &UploadOption{
+			UploadUrl:   "http://test-host:8080/1,deadbeef",
+			MaxAttempts: 1,
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("an attempt that never started on the body was cut: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("want the caller's cancel to end the attempt, got %v", err)
+	}
+}
+
+// resendingHTTPClient takes a piece of the body, then does what the transport
+// does when a pooled conn fails before it wrote anything: it sends a fresh
+// copy from GetBody, here a trickle, and answers 201 once it has it all.
+type resendingHTTPClient struct {
+	chunk    int
+	interval time.Duration
+}
+
+func (c *resendingHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	_, _ = io.ReadFull(req.Body, make([]byte, 512))
+	copyOfBody, err := req.GetBody()
+	if err != nil {
+		return nil, err
+	}
+	defer copyOfBody.Close()
+	buf := make([]byte, c.chunk)
+	for {
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-time.After(c.interval):
+		}
+		if _, err := io.ReadFull(copyOfBody, buf); err != nil {
+			break
+		}
+	}
+	return &http.Response{
+		StatusCode: http.StatusCreated,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(`{"size":1}`)),
+	}, nil
+}
+
+// The copy of the body the transport resends by itself reports its progress
+// to the same send: a slow resend is not cut on the progress of the copy it
+// replaced.
+func TestUploadNoProgressBoundFollowsTheTransportsOwnResend(t *testing.T) {
+	setUploadNoProgressTimeout(t, 400*time.Millisecond)
+
+	uploader := newUploader(&resendingHTTPClient{chunk: 1 << 10, interval: 10 * time.Millisecond})
+	start := time.Now()
+	result, err := uploader.UploadData(context.Background(), incompressibleBytes(t, 128<<10), &UploadOption{
+		UploadUrl:   "http://test-host:8080/1,deadbeef",
+		MaxAttempts: 1,
+	})
+	elapsed := time.Since(start)
+	if err != nil || result.RetryCount != 0 {
+		t.Fatalf("a slow resend from GetBody was cut: result=%+v err=%v after %v", result, err, elapsed)
+	}
+	if elapsed <= 2*uploadNoProgressTimeout {
+		t.Fatalf("test setup: the resend took %v, must outlast the bound", elapsed)
+	}
+}
+
+// redirectingBodyHTTPClient takes the whole body and, after pause, sends a
+// fresh copy from GetBody, as a redirect does, and stops reading that copy
+// after a piece.
+type redirectingBodyHTTPClient struct {
+	pause time.Duration
+}
+
+func (c *redirectingBodyHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	_, _ = io.Copy(io.Discard, req.Body)
+	time.Sleep(c.pause)
+	copyOfBody, err := req.GetBody()
+	if err != nil {
+		return nil, err
+	}
+	defer copyOfBody.Close()
+	_, _ = io.ReadFull(copyOfBody, make([]byte, 512))
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+// A fresh copy of a body that already went out in full, as a redirect sends,
+// gets the bound as well.
+func TestUploadNoProgressBoundCoversACopyOfASentBody(t *testing.T) {
+	setUploadNoProgressTimeout(t, 200*time.Millisecond)
+
+	// The pause outlasts the bound, so the watch sees the body sent before
+	// the copy goes out.
+	uploader := newUploader(&redirectingBodyHTTPClient{pause: 500 * time.Millisecond})
+	done := make(chan error, 1)
+	go func() {
+		_, err := uploader.UploadData(context.Background(), incompressibleBytes(t, 64<<10), &UploadOption{
+			UploadUrl:   "http://test-host:8080/1,deadbeef",
+			MaxAttempts: 1,
+		})
+		done <- err
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copy that the holder stopped taking is still blocked after 10s")
+	}
+	var se *uploadStatusError
+	if !errors.As(err, &se) || !se.noProgress {
+		t.Fatalf("want a no-progress cut, got %v", err)
+	}
+}
+
+// The body resent after a connection reset gets the bound as well.
+func TestUploadNoProgressBoundCoversTheResentBody(t *testing.T) {
+	setUploadNoProgressTimeout(t, 200*time.Millisecond)
+
+	client := &stopsReadingHTTPClient{take: 512, resetFirst: true}
+	uploader := newUploader(client)
+	done := make(chan error, 1)
+	go func() {
+		_, err := uploader.UploadData(context.Background(), incompressibleBytes(t, 64<<10), &UploadOption{
+			UploadUrl:   "http://test-host:8080/1,deadbeef",
+			MaxAttempts: 1,
+		})
+		done <- err
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the resent body that the holder stopped taking is still blocked after 10s")
+	}
+	var se *uploadStatusError
+	if !errors.As(err, &se) || !se.noProgress {
+		t.Fatalf("want a no-progress cut, got %v", err)
+	}
+	if got := client.calls.Load(); got != 2 {
+		t.Fatalf("Do calls = %d, want the first send and its resend", got)
+	}
+}
+
+// A caller that put a deadline on ctx, as a volume server's replica forward
+// does, bounded the upload itself and keeps that bound.
+func TestUploadWithACtxDeadlineKeepsItsOwnBound(t *testing.T) {
+	setUploadNoProgressTimeout(t, 50*time.Millisecond)
+
+	uploader := newUploader(&stopsReadingHTTPClient{take: 512})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := uploader.UploadData(ctx, incompressibleBytes(t, 64<<10), &UploadOption{
+		UploadUrl:   "http://test-host:8080/1,deadbeef",
+		MaxAttempts: 1,
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the caller's deadline must end the upload, got %v", err)
 	}
 }
 

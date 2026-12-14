@@ -43,9 +43,21 @@ func ReceiveFileSendError(stream volume_server_pb.VolumeServer_ReceiveFileClient
 //     to the receiver (disk_id 0)
 //   - N<=0: historical sequential nested loops
 //   - N>0: global cap of N, still at most one in-flight per key
+//
+// Context, when set, bounds the transfers: once it is done no new transfer
+// starts and in-flight ones are cancelled. nil keeps the historical
+// unbounded behavior.
 type ShardDistributionOptions struct {
 	MaxShardTransfers *int
+	Context           context.Context
 	send              shardSender
+}
+
+func distributionContext(opts *ShardDistributionOptions) context.Context {
+	if opts != nil && opts.Context != nil {
+		return opts.Context
+	}
+	return context.Background()
 }
 
 type shardSender func(ctx context.Context, volumeID uint32, collection string, dialOption grpc.DialOption, destServer string, diskID uint32, filePath, shardType string) error
@@ -251,11 +263,12 @@ func DistributeEcShards(volumeID uint32, collection string, targets []*worker_pb
 
 	send := shardSenderOrDefault(opts)
 	sequential, capN := shardTransferCap(opts)
+	ctx := distributionContext(opts)
 	if sequential {
-		if err := distributeEcShardsSequential(volumeID, collection, shardAssignment, shardFiles, shardDisks, dialOption, log, send); err != nil {
+		if err := distributeEcShardsSequential(ctx, volumeID, collection, shardAssignment, shardFiles, shardDisks, dialOption, log, send); err != nil {
 			return nil, err
 		}
-	} else if err := distributeEcShardsParallel(volumeID, collection, shardAssignment, shardFiles, shardDisks, dialOption, log, send, capN); err != nil {
+	} else if err := distributeEcShardsParallel(ctx, volumeID, collection, shardAssignment, shardFiles, shardDisks, dialOption, log, send, capN); err != nil {
 		return nil, err
 	}
 
@@ -263,8 +276,7 @@ func DistributeEcShards(volumeID uint32, collection string, targets []*worker_pb
 	return shardAssignment, nil
 }
 
-func distributeEcShardsSequential(volumeID uint32, collection string, shardAssignment map[string][]string, shardFiles map[string]string, shardDisks map[string]map[string]uint32, dialOption grpc.DialOption, log logger, send shardSender) error {
-	ctx := context.Background()
+func distributeEcShardsSequential(ctx context.Context, volumeID uint32, collection string, shardAssignment map[string][]string, shardFiles map[string]string, shardDisks map[string]map[string]uint32, dialOption grpc.DialOption, log logger, send shardSender) error {
 	for destNode, assignedShards := range shardAssignment {
 		withFields(log, map[string]interface{}{
 			"destination":     destNode,
@@ -290,6 +302,9 @@ func distributeEcShardsSequential(volumeID uint32, collection string, shardAssig
 				}).Info("Starting shard file transfer")
 			}
 
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("shard distribution to %s stopped before %s: %w", destNode, shardType, err)
+			}
 			diskID, _ := lookupShardDisk(shardDisks, destNode, shardType)
 			if err := send(ctx, volumeID, collection, dialOption, destNode, diskID, filePath, shardType); err != nil {
 				return fmt.Errorf("failed to send %s to %s: %w", shardType, destNode, err)
@@ -356,13 +371,13 @@ func collectShardJobs(shardAssignment map[string][]string, shardFiles map[string
 	return byKey, nil
 }
 
-func distributeEcShardsParallel(volumeID uint32, collection string, shardAssignment map[string][]string, shardFiles map[string]string, shardDisks map[string]map[string]uint32, dialOption grpc.DialOption, log logger, send shardSender, capN int) error {
+func distributeEcShardsParallel(parent context.Context, volumeID uint32, collection string, shardAssignment map[string][]string, shardFiles map[string]string, shardDisks map[string]map[string]uint32, dialOption grpc.DialOption, log logger, send shardSender, capN int) error {
 	byKey, err := collectShardJobs(shardAssignment, shardFiles, shardDisks, log)
 	if err != nil {
 		return err
 	}
 
-	g, ctx := errgroup.WithContext(context.Background())
+	g, ctx := errgroup.WithContext(parent)
 	var sem chan struct{}
 	if capN > 0 {
 		sem = make(chan struct{}, capN)
@@ -447,6 +462,12 @@ func transferOneShard(ctx context.Context, volumeID uint32, collection string, d
 // sourceDiskType is forwarded to VolumeEcShardsMount so the resulting EC volume
 // reports under the source's disk type rather than the destination's (#9423).
 func MountEcShards(volumeID uint32, collection string, shardAssignment map[string][]string, sourceDiskType string, dialOption grpc.DialOption, logger logger) error {
+	return MountEcShardsContext(context.Background(), volumeID, collection, shardAssignment, sourceDiskType, dialOption, logger)
+}
+
+// MountEcShardsContext is MountEcShards bounded by ctx: once ctx is done no
+// further destination is mounted.
+func MountEcShardsContext(ctx context.Context, volumeID uint32, collection string, shardAssignment map[string][]string, sourceDiskType string, dialOption grpc.DialOption, logger logger) error {
 	if shardAssignment == nil {
 		return fmt.Errorf("shard assignment not available for mounting")
 	}
@@ -483,10 +504,13 @@ func MountEcShards(volumeID uint32, collection string, shardAssignment map[strin
 			}).Info("No EC shards to mount (only metadata files)")
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("mount of %s shards %v stopped: %w", destNode, shardIds, err)
+		}
 
 		err := operation.WithVolumeServerClient(false, pb.ServerAddress(destNode), dialOption,
 			func(client volume_server_pb.VolumeServerClient) error {
-				_, mountErr := client.VolumeEcShardsMount(context.Background(), &volume_server_pb.VolumeEcShardsMountRequest{
+				_, mountErr := client.VolumeEcShardsMount(ctx, &volume_server_pb.VolumeEcShardsMountRequest{
 					VolumeId:       volumeID,
 					Collection:     collection,
 					ShardIds:       shardIds,

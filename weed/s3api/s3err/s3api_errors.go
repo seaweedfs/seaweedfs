@@ -24,6 +24,7 @@ type RESTErrorResponse struct {
 	RequestID  string   `xml:"RequestId" json:"RequestId"`
 	Key        string   `xml:"Key,omitempty" json:"Key,omitempty"`
 	BucketName string   `xml:"BucketName,omitempty" json:"BucketName,omitempty"`
+	Region     string   `xml:"Region,omitempty" json:"Region,omitempty"`
 
 	// Underlying HTTP status code for the returned error
 	StatusCode int `xml:"-" json:"-"`
@@ -184,6 +185,11 @@ const (
 	// An AccessControlPolicy body that does not validate against the S3
 	// schema, such as a grant whose Permission is missing or unknown.
 	ErrMalformedACL
+	// An in-place update of an object met another write of it on every attempt.
+	ErrOperationAborted
+	// The SigV4 credential scope names a region other than the configured one.
+	ErrAuthorizationHeaderWrongRegion
+	ErrAuthorizationQueryWrongRegion
 )
 
 // Error message constants for checksum validation
@@ -629,6 +635,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Description:    "A conflicting conditional operation is currently in progress against this resource. Please try again.",
 		HTTPStatusCode: http.StatusConflict,
 	},
+	ErrOperationAborted: {
+		Code:           "OperationAborted",
+		Description:    "A conflicting conditional operation is currently in progress against this resource. Try again.",
+		HTTPStatusCode: http.StatusConflict,
+	},
 	ErrNotModified: {
 		Code:           "NotModified",
 		Description:    "The object was not modified since the specified time",
@@ -720,17 +731,17 @@ var errorCodeResponse = map[ErrorCode]APIError{
 
 	// SSE-KMS error responses
 	ErrKMSKeyNotFound: {
-		Code:           "KMSKeyNotFoundException",
+		Code:           "KMS.NotFoundException",
 		Description:    "The specified KMS key does not exist.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrKMSAccessDenied: {
-		Code:           "KMSAccessDeniedException",
+		Code:           "AccessDenied",
 		Description:    "Access denied to the specified KMS key.",
 		HTTPStatusCode: http.StatusForbidden,
 	},
 	ErrKMSDisabled: {
-		Code:           "KMSKeyDisabledException",
+		Code:           "KMS.DisabledException",
 		Description:    "The specified KMS key is disabled.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
@@ -791,6 +802,17 @@ var errorCodeResponse = map[ErrorCode]APIError{
 	ErrMalformedACL: {
 		Code:           "MalformedACLError",
 		Description:    "The XML you provided was not well-formed or did not validate against our published schema.",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+
+	ErrAuthorizationHeaderWrongRegion: {
+		Code:           "AuthorizationHeaderMalformed",
+		Description:    "The authorization header is malformed; the region is wrong",
+		HTTPStatusCode: http.StatusBadRequest,
+	},
+	ErrAuthorizationQueryWrongRegion: {
+		Code:           "AuthorizationQueryParametersError",
+		Description:    "Error parsing the X-Amz-Credential parameter; the region is wrong",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 }

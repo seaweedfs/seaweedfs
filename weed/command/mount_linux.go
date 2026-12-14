@@ -77,7 +77,7 @@ func mounted(mountPoint string, skipAutofs bool) (bool, error) {
 
 	// Search the table for the mountPoint
 	for _, e := range entries {
-		if e.Mountpoint == mountPoint {
+		if unescapeMountInfoPath(e.Mountpoint) == mountPoint {
 			// Check if the mountpoint is autofs
 			if skipAutofs && e.Fstype == "autofs" {
 				continue
@@ -155,4 +155,33 @@ func checkMountPointAvailable(dir string, skipAutofs bool) bool {
 	}
 
 	return true
+}
+
+// unescapeMountInfoPath undoes the octal escapes that the kernel writes into
+// the paths of /proc/self/mountinfo: \040 for a space, \011, \012 and \134.
+func unescapeMountInfoPath(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	isOctal := func(c byte) bool { return '0' <= c && c <= '7' }
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) && isOctal(s[i+1]) && isOctal(s[i+2]) && isOctal(s[i+3]) {
+			b.WriteByte((s[i+1]-'0')<<6 | (s[i+2]-'0')<<3 | (s[i+3] - '0'))
+			i += 3
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// liveMount reports whether something is mounted on dir, by the mount table.
+func liveMount(dir string, skipAutofs bool) bool {
+	mountPoint := dir
+	if mountPoint != "/" && strings.HasSuffix(mountPoint, "/") {
+		mountPoint = mountPoint[0 : len(mountPoint)-1]
+	}
+	isMounted, err := mounted(mountPoint, skipAutofs)
+	return err == nil && isMounted
 }

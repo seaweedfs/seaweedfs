@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 type mockChunkCache struct {
@@ -281,4 +282,70 @@ func TestReaderAtCanceledReadIsNotAnError(t *testing.T) {
 	_, _, err := readerAt.ReadAtWithTime(ctx, make([]byte, 4), 2)
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, int64(0), glog.Stats.Error.Lines()-errorsBefore, "ERROR lines logged for a canceled read")
+}
+
+// resumeTestReader has n chunks of 10 bytes with a 5-byte hole after each;
+// chunk i reads as bytes of value i+1.
+func resumeTestReader(n int) (*ChunkReadAt, []byte) {
+	visibles := NewIntervalList[*VisibleInterval]()
+	want := make([]byte, n*15)
+	for i := 0; i < n; i++ {
+		start := int64(i * 15)
+		addVisibleInterval(visibles, &VisibleInterval{start: start, stop: start + 10, fileId: strconv.Itoa(i + 1), chunkSize: 10})
+		for j := start; j < start+10; j++ {
+			want[j] = byte(i + 1)
+		}
+	}
+	return &ChunkReadAt{
+		chunkViews:    ViewFromVisibleIntervals(visibles, 0, math.MaxInt64),
+		fileSize:      int64(len(want)),
+		readerCache:   NewReaderCache(3, &mockChunkCache{}, nil, nil),
+		readerPattern: NewReaderPattern(),
+	}, want
+}
+
+// A sequential read starts where the previous one ended instead of walking
+// the chunk views from the front, and holes and chunk edges still read right.
+func TestReaderAtResumesSequentialReads(t *testing.T) {
+	readerAt, want := resumeTestReader(100)
+	for off := 0; off < len(want); off += 7 {
+		size := int(min(7, int64(len(want)-off)))
+		buf := make([]byte, size)
+		n, _, err := readerAt.ReadAtWithTime(context.Background(), buf, int64(off))
+		require.Equal(t, size, n, "read at %d", off)
+		if err != nil {
+			require.ErrorIs(t, err, io.EOF)
+		}
+		require.Equal(t, want[off:off+size], buf, "read at %d", off)
+		r := readerAt.resumeAt.Load()
+		if off+size < 15 {
+			require.Nil(t, r, "a read in the first chunk keeps no resume point")
+			continue
+		}
+		require.NotNil(t, r)
+		require.Equal(t, readerAt.chunkViews.changes, readerAt.resumeChanges.Load())
+		require.LessOrEqual(t, r.Value.ViewOffset, int64(off+size))
+		require.GreaterOrEqual(t, r.Value.ViewOffset+int64(r.Value.ViewSize)+5, int64(off+size), "resume point lags behind the read at %d", off)
+	}
+}
+
+// A read before the resume point walks from the front.
+func TestReaderAtReadsBackwardAfterResume(t *testing.T) {
+	readerAt, want := resumeTestReader(10)
+	testReadAt(t, readerAt, 130, 10, 10, nil, nil, want[130:140])
+	testReadAt(t, readerAt, 3, 20, 20, nil, nil, want[3:23])
+	testReadAt(t, readerAt, 0, 150, 150, io.EOF, nil, want)
+}
+
+// The mount merges new chunks into a live reader's views; a resume point
+// kept before that must not be used, or the read returns replaced bytes.
+func TestReaderAtDropsResumeWhenViewsChange(t *testing.T) {
+	readerAt, want := resumeTestReader(10)
+	testReadAt(t, readerAt, 75, 2, 2, nil, nil, want[75:77])
+	MergeIntoChunkViews(readerAt.chunkViews, 70, 90, &filer_pb.FileChunk{FileId: "200", Offset: 70, Size: 20})
+	expected := append([]byte{}, want[77:100]...)
+	for i := 77; i < 90; i++ {
+		expected[i-77] = 200
+	}
+	testReadAt(t, readerAt, 77, 23, 23, nil, nil, expected)
 }

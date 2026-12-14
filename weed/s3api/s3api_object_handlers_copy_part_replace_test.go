@@ -21,7 +21,7 @@ import (
 
 // partReplaceFiler fakes the filer the way it treats the chunks of an entry
 // that is replaced or deleted: CreateEntry over an existing entry deletes the
-// chunks the new entry no longer holds (Filer.deleteChunksIfNotNew), and
+// chunks the new entry no longer holds (Filer.DeleteChunksIfNotNew), and
 // DeleteEntry deletes an entry's chunks only when asked to delete data.
 type partReplaceFiler struct {
 	*ambiguousPutFiler

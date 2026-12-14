@@ -204,6 +204,36 @@ func (m *Manager) AuthorizeUpdateView(ctx context.Context, filerClient FilerClie
 	return authErr
 }
 
+// GetTableBucketEntry runs GetTableBucket and also returns the attributes of
+// the bucket entry it read, so a caller needing more of them than the record
+// holds does not look the bucket up again. The record and its attributes come
+// from the same read, and the answers are GetTableBucket's.
+func (m *Manager) GetTableBucketEntry(ctx context.Context, filerClient FilerClient, req *GetTableBucketRequest, identity string) (*GetTableBucketResponse, map[string][]byte, error) {
+	httpReq, err := newManagerRequest(ctx, "GetTableBucket", nil, identity)
+	if err != nil {
+		return nil, nil, err
+	}
+	recorder := httptest.NewRecorder()
+	if req.TableBucketARN == "" {
+		m.handler.writeError(recorder, http.StatusBadRequest, ErrCodeInvalidRequest, "tableBucketARN is required")
+		return nil, nil, decodeS3TablesHTTPResponse(recorder, nil)
+	}
+	bucketName, err := parseBucketNameFromARN(req.TableBucketARN)
+	if err != nil {
+		m.handler.writeError(recorder, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
+		return nil, nil, decodeS3TablesHTTPResponse(recorder, nil)
+	}
+	resp, entry, getErr := m.handler.getTableBucket(recorder, httpReq, filerClient, bucketName)
+	if getErr == nil {
+		return resp, entry.Extended, nil
+	}
+	logRequestError("GetTableBucket", recorder.Code, getErr)
+	if decoded := decodeS3TablesHTTPResponse(recorder, nil); decoded != nil {
+		return nil, nil, decoded
+	}
+	return nil, nil, getErr
+}
+
 func newManagerRequest(ctx context.Context, operation string, body []byte, identity string) (*http.Request, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
 	if err != nil {

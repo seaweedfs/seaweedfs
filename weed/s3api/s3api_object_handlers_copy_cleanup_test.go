@@ -193,7 +193,7 @@ func copyLeakServer(t *testing.T, filerImpl *ambiguousPutFiler) (*S3ApiServer, *
 		{FileId: "3,0200000000000002", Offset: 0, Size: 2},
 		{FileId: "3,0200000000000004", Offset: 2, Size: 2},
 	}
-	copyObjectData = func(*S3ApiServer, *filer_pb.Entry, *http.Request, string, string, string, string, bool) ([]*filer_pb.FileChunk, map[string][]byte, error) {
+	copyObjectData = func(*S3ApiServer, *filer_pb.Entry, *http.Request, string, string, string, string) ([]*filer_pb.FileChunk, map[string][]byte, error) {
 		return copied, nil, nil
 	}
 	copyPartData = func(*S3ApiServer, *filer_pb.Entry, int64, int64, string) ([]*filer_pb.FileChunk, []byte, error) {
@@ -273,14 +273,14 @@ func TestCopyObjectPreconditionFailureDeletesCopiedChunks(t *testing.T) {
 	volume := startFakeVolumeServer(t)
 	s3a, filer, copied := copyLeakServer(t, &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}})
 	copyData := copyObjectData
-	copyObjectData = func(s *S3ApiServer, e *filer_pb.Entry, r *http.Request, sb, db, so, do string, rs bool) ([]*filer_pb.FileChunk, map[string][]byte, error) {
+	copyObjectData = func(s *S3ApiServer, e *filer_pb.Entry, r *http.Request, sb, db, so, do string) ([]*filer_pb.FileChunk, map[string][]byte, error) {
 		filer.mu.Lock()
 		filer.entries["/buckets/"+keepAliveDst+"/"+keepAliveObject] = &filer_pb.Entry{
 			Name:       keepAliveObject,
 			Attributes: &filer_pb.FuseAttributes{FileMode: defaultFileMode, FileSize: 1},
 		}
 		filer.mu.Unlock()
-		return copyData(s, e, r, sb, db, so, do, rs)
+		return copyData(s, e, r, sb, db, so, do)
 	}
 	req := copyObjectRequest("/" + keepAliveSrc + "/" + keepAliveObject)
 	req.Header.Set("If-None-Match", "*")

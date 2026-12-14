@@ -71,3 +71,24 @@ func TestAllocatePortSetNoGrpcCollision(t *testing.T) {
 		}
 	}
 }
+
+// Volume servers bind the regular ports from AllocatePortSet well after
+// allocation, so those must stay out of the ephemeral range as well: a volume
+// server lost its gRPC port 38303 to an outbound connection's source port.
+func TestAllocatePortSetRegularPortsBelowEphemeralFloor(t *testing.T) {
+	reserved := reservedMiniPorts()
+	for iter := 0; iter < 200; iter++ {
+		_, regular, err := AllocatePortSet(1, 12)
+		if err != nil {
+			t.Fatalf("iter %d: AllocatePortSet: %v", iter, err)
+		}
+		for _, p := range regular {
+			if p >= linuxEphemeralPortFloor {
+				t.Fatalf("iter %d: regular port %d reaches the ephemeral range floor %d", iter, p, linuxEphemeralPortFloor)
+			}
+			if reserved[p] {
+				t.Fatalf("iter %d: regular port %d is a mini default (or gRPC offset)", iter, p)
+			}
+		}
+	}
+}

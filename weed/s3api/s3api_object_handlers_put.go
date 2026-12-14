@@ -77,9 +77,10 @@ type BucketDefaultEncryptionResult struct {
 
 // SSEResponseMetadata holds encryption metadata needed for HTTP response headers
 type SSEResponseMetadata struct {
-	SSEType          string
-	KMSKeyID         string
-	BucketKeyEnabled bool
+	SSEType           string
+	KMSKeyID          string
+	BucketKeyEnabled  bool
+	EncryptionContext string
 	// Checksum fields for S3 additional checksum support
 	ChecksumHeaderName string // e.g. "X-Amz-Checksum-Sha256"
 	ChecksumValue      string // base64-encoded checksum value
@@ -193,7 +194,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 	objectContentType := r.Header.Get("Content-Type")
 	var eventETag, eventVersionID string
 	isDirectoryMarker := strings.HasSuffix(object, "/")
-	if isDirectoryMarker && directoryMarkerBodySize(r) > maxDirectoryMarkerContentSize {
+	if isDirectoryMarker && putObjectBodySize(r) > maxDirectoryMarkerContentSize {
 		// Past what a marker holds, only a versioned write keeps the key whole.
 		// Otherwise the body is refused before any of it is read; one of unknown
 		// length is checked as it is read, below.
@@ -263,13 +264,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			dirContent, readErr = io.ReadAll(io.LimitReader(dataReader, maxDirectoryMarkerContentSize+1))
 			if readErr != nil {
 				glog.Errorf("PutObjectHandler: failed to read directory marker content %s/%s: %v", bucket, object, readErr)
-				if strings.Contains(readErr.Error(), s3err.ErrMsgContentSha256Mismatch) {
-					s3err.WriteErrorResponse(w, r, s3err.ErrContentSHA256Mismatch)
-				} else if errors.Is(readErr, errDecodedLengthExceeded) {
-					s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
-				} else {
-					s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-				}
+				s3err.WriteErrorResponse(w, r, mapChunkedUploadErrorToS3Error(r.Context(), readErr))
 				return
 			}
 			if len(dirContent) > maxDirectoryMarkerContentSize {
@@ -306,29 +301,14 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 			s3err.WriteErrorResponse(w, r, scCode)
 			return
 		}
-		// mkdir replaces this entry outright, so a lock recorded on the entry itself
-		// is what stands in the way -- not the latest version, which a versioned
-		// write of the same key is free to add to. Check it under the same lock the
-		// marker delete takes, so the entry cannot change in between.
+		// The marker replaces the entry at the path, which is checked under the
+		// same lock the marker delete takes.
 		markerCode := s3a.withObjectWriteLock(bucket, object, func() s3err.ErrorCode {
-			if !objectLockEnabled {
-				return s3err.ErrNone
-			}
-			// mkdir replaces the entry on the default filer, so the lock check
-			// must read there too — a routed read can miss a marker the owner
-			// has not received yet.
-			existing, existErr := s3a.getEntry(fullDirPath, entryName)
-			if existErr != nil {
-				return s3err.ErrNone
-			}
-			if lockErr := s3a.enforceObjectLockOnEntry(existing, bucket, object, "", s3a.evaluateGovernanceBypassRequest(r, bucket, object)); lockErr != nil {
-				glog.V(2).Infof("PutObjectHandler: object lock permissions check failed for %s/%s: %v", bucket, object, lockErr)
-				return s3err.ErrAccessDenied
-			}
-			return s3err.ErrNone
+			return s3a.checkDirectoryMarkerWrite(r, bucket, object, fullDirPath, entryName, objectLockEnabled)
 		}, func() s3err.ErrorCode {
-			if err := s3a.mkdir(
-				fullDirPath, entryName,
+			var sent []*filer_pb.Entry
+			if err := s3a.mkdirIf(
+				fullDirPath, entryName, s3a.directoryMarkerCondition(r, bucket, object, objectLockEnabled),
 				func(entry *filer_pb.Entry) {
 					if objectContentType == "" {
 						objectContentType = s3_constants.FolderMimeType
@@ -360,8 +340,9 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 					if lockErr := s3a.extractObjectLockMetadataFromRequest(r, entry); lockErr != nil {
 						glog.Errorf("PutObjectHandler: failed to extract object lock metadata for %s/%s: %v", bucket, object, lockErr)
 					}
+					sent = append(sent, entry)
 				}); err != nil {
-				return filerErrorToS3Error(err)
+				return s3a.directoryMarkerWriteError(r, err, bucket, object, fullDirPath, entryName, objectLockEnabled, sent)
 			}
 			return s3err.ErrNone
 		})
@@ -500,7 +481,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 				dataReader = mimeDetect(r, dataReader)
 			}
 
-			ttlSec := s3a.lifecycleTTLForObjectWrite(bucket, object, r.ContentLength)
+			ttlSec := s3a.lifecycleTTLForObjectWrite(bucket, object, putObjectBodySize(r))
 			etag, errCode, sseMetadata := s3a.putToFiler(r, filePath, dataReader, bucket, object, 1, ttlSec, nil, false, "")
 
 			if errCode != s3err.ErrNone {
@@ -535,10 +516,10 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 // would land on the object "dir/dir".
 const maxDirectoryMarkerContentSize = 1024
 
-// directoryMarkerBodySize is the length the body of a "dir/" PUT declares, or -1
+// putObjectBodySize is the length the body of a PUT declares, or -1
 // when it declares none. An aws-chunked body counts by its decoded length, which
 // getRequestDataReader holds it to, never by the encoded Content-Length.
-func directoryMarkerBodySize(r *http.Request) int64 {
+func putObjectBodySize(r *http.Request) int64 {
 	if isAwsChunkedUpload(r) {
 		if decoded, ok := decodedContentLength(r); ok {
 			return decoded
@@ -689,6 +670,8 @@ func (s3a *S3ApiServer) newPutChunkedUploadOption(r *http.Request, bucket, objec
 		// A body that crawls below the minimum rate is cut and answered as
 		// SlowDown, so the gateway does not hold chunk buffers on it.
 		BodyDeadline: true,
+		// putToFiler hashes the body itself, before any SSE encryption.
+		SkipMd5Hash: true,
 	}
 }
 
@@ -749,6 +732,13 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if checksumErrCode != s3err.ErrNone {
 		return "", checksumErrCode, SSEResponseMetadata{}
 	}
+	// S3 attaches a CRC64NVME to every object uploaded without a checksum:
+	// https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html
+	// PutObject returns it; UploadPart returns a checksum only when one was sent.
+	echoChecksum := checksumAlgo != ChecksumAlgorithmNone || !isMultipartPartRequest(r)
+	if checksumAlgo == ChecksumAlgorithmNone {
+		checksumAlgo, checksumHeaderName = ChecksumAlgorithmCRC64NVMe, s3_constants.AmzChecksumCRC64NVME
+	}
 	var checksumHash hash.Hash
 	if checksumAlgo != ChecksumAlgorithmNone {
 		checksumHash = getCheckSumWriter(checksumAlgo)
@@ -782,7 +772,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		encryptionResult, applyErr := s3a.applyBucketDefaultEncryption(bucket, r, dataReader)
 		if applyErr != nil {
 			glog.Errorf("Failed to apply bucket default encryption: %v", applyErr)
-			return "", s3err.ErrInternalError, SSEResponseMetadata{}
+			return "", MapKMSErrorToS3Error(applyErr), SSEResponseMetadata{}
 		}
 
 		// Update variables based on the result
@@ -1057,6 +1047,10 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 		entry.Extended[s3_constants.ExtChecksumAlgorithm] = []byte(checksumHeaderName)
 		entry.Extended[s3_constants.ExtChecksumValue] = []byte(checksumBase64)
+		if !isMultipartPartRequest(r) {
+			// A single PUT's checksum covers the whole object, whatever the algorithm.
+			entry.Extended[s3_constants.ExtChecksumType] = []byte(s3_constants.ChecksumTypeFullObject)
+		}
 		glog.V(3).Infof("putToFiler: stored checksum %s=%s for %s", checksumHeaderName, checksumBase64, filePath)
 	}
 
@@ -1091,9 +1085,10 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		entry.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
 	}
 
-	// Copy user metadata and standard headers
+	// Copy user metadata and standard headers. An empty user metadata value is
+	// kept, as S3 does and as CreateMultipartUpload and CopyObject already do.
 	for k, v := range r.Header {
-		if len(v) > 0 && len(v[0]) > 0 {
+		if len(v) > 0 && (len(v[0]) > 0 || strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix)) {
 			if strings.HasPrefix(k, s3_constants.AmzUserMetaPrefix) {
 				// Go's HTTP server canonicalizes headers (e.g., x-amz-meta-foo → X-Amz-Meta-Foo)
 				// We store them as they come in (after canonicalization) to preserve the user's intent
@@ -1264,6 +1259,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				glog.Warningf("putToFiler: routed PUT to %s failed for %s, falling back to lock: %v", owner, filePath, err)
 			case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
 				createCode, routed = s3err.ErrPreconditionFailed, true
+			case resp.ErrorCode == filer_pb.FilerError_ENTRY_NAME_TOO_LONG && resp.FailedMutation != nil && *resp.FailedMutation == 0:
+				// The filer refuses the name before the first mutation stores anything.
+				createCode, routed = s3err.ErrKeyTooLongError, true
 			case resp.Error != "":
 				// A mutation can store the entry before a later step of the
 				// same mutation fails, so even an error from the first mutation
@@ -1349,10 +1347,10 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	BucketTrafficReceived(chunkResult.TotalSize, r)
 
 	// Build SSE response metadata with encryption details
-	responseMetadata := SSEResponseMetadata{
-		SSEType:            sseType,
-		ChecksumHeaderName: checksumHeaderName,
-		ChecksumValue:      checksumBase64,
+	responseMetadata := SSEResponseMetadata{SSEType: sseType}
+	if echoChecksum {
+		responseMetadata.ChecksumHeaderName = checksumHeaderName
+		responseMetadata.ChecksumValue = checksumBase64
 	}
 
 	// For SSE-KMS, include key ID and bucket-key-enabled flag from stored metadata
@@ -1922,6 +1920,10 @@ func (s3a *S3ApiServer) setSSEResponseHeaders(w http.ResponseWriter, r *http.Req
 			w.Header().Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, keyID)
 		}
 
+		if sseMetadata.EncryptionContext != "" {
+			w.Header().Set(s3_constants.AmzServerSideEncryptionContext, sseMetadata.EncryptionContext)
+		}
+
 		// Set bucket-key-enabled header if it was enabled
 		if sseMetadata.BucketKeyEnabled {
 			w.Header().Set(s3_constants.AmzServerSideEncryptionBucketKeyEnabled, "true")
@@ -2044,16 +2046,19 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		return s3err.ErrContentSHA256Mismatch
 	case strings.Contains(err.Error(), s3err.ErrMsgPayloadChecksumMismatch):
 		return s3err.ErrInvalidDigest
-	case errors.Is(err, operation.ErrTruncatedBody):
+	case strings.Contains(err.Error(), s3err.ErrMsgChunkSignatureMismatch):
+		return s3err.ErrSignatureDoesNotMatch
+	case errors.Is(err, operation.ErrTruncatedBody), errors.Is(err, errDecodedLengthShort):
 		return s3err.ErrIncompleteBody
-	case errors.Is(err, errDecodedLengthExceeded):
+	case errors.Is(err, errDecodedLengthExceeded), errors.Is(err, errTrailerTooLong):
 		return s3err.ErrInvalidRequest
 	case operation.IsUploadOverloaded(err), errors.Is(err, operation.ErrUploadStalled):
 		// The volumes are short of upload budget, or a stalled write used up
 		// its retries: load the client should back off from, not a fault.
 		return s3err.ErrTooManyRequest
 	default:
-		return s3err.ErrInternalError
+		// A part copy's source can fail to decrypt mid-stream.
+		return MapKMSErrorToS3Error(err)
 	}
 }
 
@@ -2620,11 +2625,7 @@ func (s3a *S3ApiServer) applySSES3DefaultEncryption(dataReader io.Reader) (*Buck
 
 // applySSEKMSDefaultEncryption applies SSE-KMS encryption as bucket default
 func (s3a *S3ApiServer) applySSEKMSDefaultEncryption(bucket string, r *http.Request, dataReader io.Reader, encryptionConfig *s3_pb.EncryptionConfiguration) (*BucketDefaultEncryptionResult, error) {
-	// Use the KMS key ID from bucket configuration, or default if not specified
-	keyID := encryptionConfig.KmsKeyId
-	if keyID == "" {
-		keyID = s3_constants.SSEKMSDefaultKeyID
-	}
+	keyID := sseKMSKeyIDOrDefault(encryptionConfig.KmsKeyId)
 
 	// Check if bucket key is enabled in configuration
 	bucketKeyEnabled := encryptionConfig.BucketKeyEnabled
@@ -2637,7 +2638,7 @@ func (s3a *S3ApiServer) applySSEKMSDefaultEncryption(bucket string, r *http.Requ
 	// Create SSE-KMS encrypted reader
 	encryptedReader, sseKey, encErr := CreateSSEKMSEncryptedReaderWithBucketKey(dataReader, keyID, encryptionContext, bucketKeyEnabled)
 	if encErr != nil {
-		return nil, fmt.Errorf("failed to create SSE-KMS encrypted reader for default encryption: %v", encErr)
+		return nil, fmt.Errorf("failed to create SSE-KMS encrypted reader for default encryption: %w", encErr)
 	}
 
 	glog.V(3).Infof("applySSEKMSDefaultEncryption: applied SSE-KMS default encryption with key ID: %s", keyID)
@@ -2966,6 +2967,25 @@ func parseConditionalHeaders(r *http.Request) (conditionalHeaders, s3err.ErrorCo
 	return headers, s3err.ErrNone
 }
 
+// parseConditionalHeadersForReads extracts the conditional headers of a GET or
+// HEAD. Like S3, a read ignores an If-Modified-Since or If-Unmodified-Since that
+// is not an HTTP-date, and an If-Modified-Since later than now.
+func parseConditionalHeadersForReads(r *http.Request) conditionalHeaders {
+	headers := conditionalHeaders{
+		ifMatch:     r.Header.Get(s3_constants.IfMatch),
+		ifNoneMatch: r.Header.Get(s3_constants.IfNoneMatch),
+	}
+	if t, err := parseHTTPDate(r.Header.Get(s3_constants.IfModifiedSince)); err == nil && !t.After(time.Now()) {
+		headers.ifModifiedSince = t
+	}
+	if t, err := parseHTTPDate(r.Header.Get(s3_constants.IfUnmodifiedSince)); err == nil {
+		headers.ifUnmodifiedSince = t
+	}
+	headers.isSet = headers.ifMatch != "" || headers.ifNoneMatch != "" ||
+		!headers.ifModifiedSince.IsZero() || !headers.ifUnmodifiedSince.IsZero()
+	return headers
+}
+
 // S3ApiServer implements EntryGetter interface
 func (s3a *S3ApiServer) getObjectETag(entry *filer_pb.Entry) string {
 	return objectETag(entry)
@@ -2992,11 +3012,13 @@ func objectETag(entry *filer_pb.Entry) string {
 	// holds the remote bytes: a synced cache fill, or a remote-only entry
 	// with no local content. Content changes made through the filer clear
 	// the sync stamp (Filer.UpdateEntry) or add chunks or inline content;
-	// resizes without new bytes show up in FileSize. Metadata-only updates
-	// like utimens keep the remote bytes, so Mtime is not part of the check.
+	// resizes without new bytes show up in FileSize, and a cut to zero in the
+	// cut mark. Metadata-only updates like utimens keep the remote bytes, so
+	// Mtime is not part of the check.
 	if remote := entry.RemoteEntry; remote != nil && remote.RemoteETag != "" &&
 		entry.GetAttributes().GetFileSize() == uint64(remote.RemoteSize) &&
-		(remote.LastLocalSyncTsNs > 0 || (len(entry.Chunks) == 0 && len(entry.Content) == 0)) {
+		(remote.LastLocalSyncTsNs > 0 || (len(entry.Chunks) == 0 && len(entry.Content) == 0)) &&
+		!filer_pb.IsRemoteCut(entry.Extended, remote) {
 		return quoteETag(remote.RemoteETag)
 	}
 	// Check for Md5 in Attributes (matches filer.ETag behavior)
@@ -3251,10 +3273,7 @@ func (s3a *S3ApiServer) checkConditionalHeadersForReads(r *http.Request, bucket,
 	// Fast path: if no conditional headers are present, skip object resolution entirely.
 	// This avoids expensive lookups (especially getLatestObjectVersion retries in versioned buckets)
 	// for the common case where no conditions are specified.
-	headers, errCode := parseConditionalHeaders(r)
-	if errCode != s3err.ErrNone {
-		return ConditionalHeaderResult{ErrorCode: errCode}
-	}
+	headers := parseConditionalHeadersForReads(r)
 	if !headers.isSet {
 		return ConditionalHeaderResult{ErrorCode: s3err.ErrNone, Entry: nil}
 	}

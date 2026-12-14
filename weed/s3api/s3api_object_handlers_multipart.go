@@ -46,6 +46,17 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
+	if _, err := ParseSSECHeaders(r); err != nil {
+		s3err.WriteErrorResponse(w, r, MapSSECErrorToS3Error(err))
+		return
+	}
+	if contextHeader := r.Header.Get(s3_constants.AmzServerSideEncryptionContext); contextHeader != "" {
+		bucketKeyEnabled := strings.ToLower(r.Header.Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled)) == "true"
+		if _, err := buildRequestEncryptionContext(bucket, object, bucketKeyEnabled, contextHeader); err != nil {
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+			return
+		}
+	}
 
 	// Check if bucket exists, and create it if it doesn't (auto-create bucket)
 	if err := s3a.checkBucket(r, bucket); err == s3err.ErrNoSuchBucket {
@@ -150,6 +161,7 @@ func (s3a *S3ApiServer) NewMultipartUploadHandler(w http.ResponseWriter, r *http
 			w.Header().Set(s3_constants.AmzChecksumType, response.ChecksumType)
 		}
 	}
+	s3a.setSSEResponseHeaders(w, r, response.SSE)
 
 	writeSuccessResponseXML(w, r, response)
 
@@ -215,6 +227,8 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 	if response.VersionId != nil {
 		w.Header().Set("x-amz-version-id", *response.VersionId)
 	}
+	// The object's encryption comes from its entry, never from this request's headers.
+	s3a.setSSEResponseHeaders(w, &http.Request{Header: http.Header{}}, response.SSE)
 	// A retry answered from the completion that already committed has its
 	// event behind it, as AWS sends one per completion that created the object.
 	if commit.committed() {
@@ -222,6 +236,7 @@ func (s3a *S3ApiServer) CompleteMultipartUploadHandler(w http.ResponseWriter, r 
 		s3a.publishObjectEvent(r, s3notification.Event{
 			Name: s3notification.EventObjectCreatedCompleteMultipartUpload, Bucket: bucket, Key: object,
 			Size: size, ETag: aws.StringValue(response.ETag), VersionID: aws.StringValue(response.VersionId), LogTsNs: logTsNs,
+			UploadID: uploadID,
 		})
 	}
 
@@ -254,7 +269,7 @@ func (s3a *S3ApiServer) AbortMultipartUploadHandler(w http.ResponseWriter, r *ht
 		return
 	}
 
-	response, errCode := s3a.abortMultipartUpload(&s3.AbortMultipartUploadInput{
+	freed, errCode := s3a.abortMultipartUpload(&s3.AbortMultipartUploadInput{
 		Bucket:   aws.String(bucket),
 		Key:      objectKey(aws.String(object)),
 		UploadId: aws.String(uploadID),
@@ -265,7 +280,14 @@ func (s3a *S3ApiServer) AbortMultipartUploadHandler(w http.ResponseWriter, r *ht
 		return
 	}
 
-	glog.V(3).Info("AbortMultipartUploadHandler", string(s3err.EncodeXMLResponse(response)))
+	glog.V(3).Infof("AbortMultipartUploadHandler %s/%s upload %s freed %v", bucket, object, uploadID, freed)
+	// an upload a racing completion committed was not aborted; removing the
+	// upload directory returns no filer stamp, so the event takes the gateway's clock
+	if freed {
+		s3a.publishObjectEvent(r, s3notification.Event{
+			Name: s3notification.EventMultipartUploadAborted, Bucket: bucket, Key: object, UploadID: uploadID,
+		})
+	}
 
 	//https://docs.aws.amazon.com/AmazonS3/latest/API/API_AbortMultipartUpload.html
 	s3err.WriteEmptyResponse(w, r, http.StatusNoContent)
@@ -451,7 +473,8 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 
 			var encryptionContext map[string]string
 			if contextBytes, exists := uploadEntry.Extended[s3_constants.SeaweedFSSSEKMSEncryptionContext]; exists {
-				if err := json.Unmarshal(contextBytes, &encryptionContext); err != nil {
+				var err error
+				if encryptionContext, err = parseEncryptionContext(string(contextBytes)); err != nil {
 					glog.Errorf("Failed to parse encryption context for upload %s: %v", uploadID, err)
 					encryptionContext = BuildEncryptionContext(bucket, object, bucketKeyEnabled)
 				}
@@ -529,6 +552,7 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 	// start the TTL clock before CompleteMultipartUpload ever assembled
 	// the object. filer.conf storage rules are the opposite case: they
 	// place the bytes the part becomes, so they resolve against the object.
+	r, commit := withObjectCommit(r)
 	etag, errCode, sseMetadata := s3a.putToFiler(withMultipartPart(r, s3a.uploadFiler(bucket, object)), filePath, dataReader, bucket, "", partID, 0, nil, false, s3a.toFilerPath(bucket, object))
 	if errCode != s3err.ErrNone {
 		glog.Errorf("PutObjectPart: putToFiler failed with error code %v for bucket=%s, object=%s, partNumber=%d",
@@ -544,6 +568,11 @@ func (s3a *S3ApiServer) PutObjectPartHandler(w http.ResponseWriter, r *http.Requ
 
 	glog.V(2).Infof("PutObjectPart: SUCCESS - bucket=%s, object=%s, partNumber=%d, etag=%s, sseType=%s",
 		bucket, object, partID, etag, sseMetadata.SSEType)
+	logTsNs, size := commit.noted()
+	s3a.publishObjectEvent(r, s3notification.Event{
+		Name: s3notification.EventMultipartUploadPartUploaded, Bucket: bucket, Key: object, LogTsNs: logTsNs,
+		UploadID: uploadID, PartNumber: int32(partID), PartSize: size, PartETag: etag,
+	})
 
 	setEtag(w, etag)
 

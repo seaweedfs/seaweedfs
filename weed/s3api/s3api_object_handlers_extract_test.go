@@ -8,11 +8,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func makeZipArchive(t *testing.T, members map[string]string) []byte {
@@ -189,5 +192,63 @@ func TestExtractZipPutObjectRejectsExplicitSSE(t *testing.T) {
 	}
 	if len(filerImpl.entries) != 0 {
 		t.Fatalf("entries created despite explicit SSE headers: %v", filerImpl.entries)
+	}
+}
+
+func TestExtractZipOverLockedMarkerFailsClosedOnLookupError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		absent    bool
+		lookupErr error
+		wantErr   []string
+	}{
+		{name: "absent", absent: true},
+		{name: "locked", wantErr: []string{"zipdir: AccessDenied"}},
+		{name: "lookup error", lookupErr: status.Error(codes.Unavailable, "filer unavailable"), wantErr: []string{"zipdir: InternalError"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filerImpl := newExtractTestServer(t)
+			s3a.bucketConfigCache.Set("b", &BucketConfig{
+				Name:             "b",
+				Versioning:       s3_constants.VersioningEnabled,
+				ObjectLockConfig: &ObjectLockConfiguration{ObjectLockEnabled: s3_constants.ObjectLockEnabled},
+			})
+			locked := &filer_pb.Entry{
+				Name:        "zipdir",
+				IsDirectory: true,
+				Attributes:  &filer_pb.FuseAttributes{Mime: "locked"},
+				Extended:    map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)},
+			}
+			if !tc.absent {
+				filerImpl.entries["/buckets/b/zipdir"] = locked
+			}
+			filerImpl.lookupErr, filerImpl.lookupFailKey = tc.lookupErr, "/buckets/b/zipdir"
+
+			body := makeZipArchive(t, map[string]string{"zipdir/": ""})
+			r := httptest.NewRequest(http.MethodPut, "/b/upload.zip", bytes.NewReader(body))
+			r.Header.Set(s3_constants.SeaweedFSExtract, "zip")
+			rec := httptest.NewRecorder()
+			s3a.extractZipObject(rec, r, "b", "upload.zip", r.Body)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+			}
+			var result extractZipResult
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(result.Errors, tc.wantErr) {
+				t.Fatalf("errors = %v, want %v", result.Errors, tc.wantErr)
+			}
+			filerImpl.mu.Lock()
+			defer filerImpl.mu.Unlock()
+			entry := filerImpl.entries["/buckets/b/zipdir"]
+			if entry == nil || !entry.IsDirectory {
+				t.Fatalf("marker missing: %+v", entry)
+			}
+			if !tc.absent && (entry.Attributes.Mime != "locked" || string(entry.Extended[s3_constants.ExtLegalHoldKey]) != s3_constants.LegalHoldOn) {
+				t.Fatalf("locked marker replaced: %+v", entry)
+			}
+		})
 	}
 }

@@ -264,7 +264,7 @@ func (s3a *S3ApiServer) deleteUnversionedObjectWithClient(ctx context.Context, c
 func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Request) {
 
 	bucket, object := s3_constants.GetBucketAndObject(r)
-	glog.Infof("DeleteObjectHandler %s %s", bucket, object)
+	glog.V(3).Infof("DeleteObjectHandler %s %s", bucket, object)
 	// The filer ops below each retry, and a failover walk runs the whole set
 	// once per filer, so the backoff comes out of one allowance held here.
 	r = r.WithContext(withFilerRetryBudget(r.Context(), filerRetryRequestBudget))

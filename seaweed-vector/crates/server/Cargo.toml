@@ -12,6 +12,11 @@ name = "weed_vector_server"
 name = "weed-vector"
 path = "src/main.rs"
 
+[features]
+# Everything cryptographic on the AWS-LC FIPS 140-3 module, as weed-worker's
+# feature. Building it needs CMake and Go.
+fips = ["weed-lance-worker/fips"]
+
 [dependencies]
 axum = "0.8"
 prometheus = { version = "0.13", default-features = false }

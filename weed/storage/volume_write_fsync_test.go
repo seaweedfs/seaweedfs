@@ -303,7 +303,7 @@ func TestUnavailableVolumeCannotBeMarkedWritable(t *testing.T) {
 	require.NotNil(t, v)
 	v.markIoUnavailable(errors.New("batch recovery failed"))
 
-	require.Error(t, store.MarkVolumeWritable(vid), "manual writable transition must not bypass quarantine")
+	require.Error(t, store.MarkVolumeWritable(vid, false), "manual writable transition must not bypass quarantine")
 	require.NotNil(t, v.UnavailableError())
 }
 

@@ -21,7 +21,9 @@ var ocChecksums = xml.Name{Space: ownCloudNS, Local: "checksums"}
 // for files written in one pass, or computed from content stored inline. The ETag
 // of a chunked file is not a content MD5, so such files report none.
 func contentMd5(entry *filer_pb.Entry) []byte {
-	if entry.IsDirectory {
+	// inline content of another size than the file is read cut or followed
+	// by zeros, so neither its MD5 nor one stored with it is the file's
+	if entry.IsDirectory || inlineContentResized(entry) {
 		return nil
 	}
 	if entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
@@ -66,7 +68,7 @@ func (f *WebDavFile) Patch(patches []webdav.Proppatch) ([]webdav.Propstat, error
 // hashWrite feeds buf to the content hash while the file is being written
 // front to back from empty; a write anywhere else gives the hash up
 func (f *WebDavFile) hashWrite(buf []byte) {
-	if !f.created || f.hashBroken {
+	if !f.created && !f.replacing || f.hashBroken {
 		return
 	}
 	if f.off != f.hashed {
@@ -83,7 +85,7 @@ func (f *WebDavFile) hashWrite(buf []byte) {
 // contentMd5 is the MD5 of what this open wrote, when it wrote the whole
 // file in order; nil otherwise, so no stale MD5 outlives a partial rewrite
 func (f *WebDavFile) contentMd5() []byte {
-	if !f.created || f.hashBroken || f.hasher == nil || f.hashed != int64(f.entry.Attributes.FileSize) {
+	if !f.created && !f.replacing || f.hashBroken || f.hasher == nil || f.hashed != int64(f.entry.Attributes.FileSize) {
 		return nil
 	}
 	return f.hasher.Sum(nil)

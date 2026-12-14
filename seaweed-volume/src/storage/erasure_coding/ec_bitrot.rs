@@ -351,16 +351,16 @@ pub fn save_bitrot_sidecar(path: &str, prot: &EcBitrotProtection) -> io::Result<
     buf.extend_from_slice(&payload);
 
     let tmp = format!("{}.tmp", path);
-    {
+    let write = (|| -> io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(&buf)?;
-        f.sync_all()?;
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+        f.sync_all()
+    })();
+    if let Err(e) = write.and_then(|()| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    Ok(())
+    crate::storage::volume::fsync_dir(path)
 }
 
 /// Reads and self-integrity-checks a sidecar file. Returns the parsed message,

@@ -243,9 +243,7 @@ func TestVolumeEcShardsInfo_AggregatesAcrossDisks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create shard %d: %v", shardId, err)
 		}
-		// MountEcShards does not validate shard size, so any non-empty
-		// truncate avoids the zero-byte ignore branch in loadAllEcShards.
-		if err := f.Truncate(1); err != nil {
+		if err := f.Truncate(erasure_coding.ErasureCodingSmallBlockSize); err != nil {
 			f.Close()
 			t.Fatalf("truncate shard %d: %v", shardId, err)
 		}

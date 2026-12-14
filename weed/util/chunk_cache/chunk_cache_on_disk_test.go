@@ -152,7 +152,7 @@ func TestLoadOrCreateChunkCacheVolumeClosesFilesOnError(t *testing.T) {
 
 	before := openFDCount()
 
-	_, err := LoadOrCreateChunkCacheVolume(fileName, 1024, 1024)
+	_, err := LoadOrCreateChunkCacheVolume(fileName, 1024)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -180,6 +180,42 @@ func TestLoadOrCreateChunkCacheVolumeClosesFilesOnError(t *testing.T) {
 	}
 }
 
+// A cache file removed from the disk under the cache, as by a cleaner of the
+// temp directory, holds no chunks: rotating it in creates it anew.
+func TestRotationRecreatesACacheFileRemovedFromDisk(t *testing.T) {
+	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, nil)
+	defer cache.Shutdown()
+
+	layer := cache.diskCaches[1]
+	lastFile := layer.diskCaches[len(layer.diskCaches)-1]
+	lastFile.Shutdown() // Windows removes no open file
+	if err := os.Remove(lastFile.fileName + ".dat"); err != nil {
+		t.Fatal(err)
+	}
+
+	next := fillFiles(t, cache, 1, 1)
+	fid, data := testChunk(next)
+	cache.SetChunk(fid, data)
+	if !cachedChunk(cache, fid, data) {
+		t.Fatalf("chunk not cached in the file rotated in after it was removed from disk")
+	}
+}
+
+func TestShutdownCacheOpensNoFileForALateChunk(t *testing.T) {
+	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, nil)
+	cache.Shutdown()
+
+	before := openFDCount()
+	if before < 0 {
+		t.Skip("cannot count open files here")
+	}
+	fid, data := testChunk(1)
+	cache.SetChunk(fid, data)
+	if after := openFDCount(); after > before {
+		t.Fatalf("a chunk set after Shutdown opened %d files", after-before)
+	}
+}
+
 // openFDCount returns the number of open file descriptors for the current
 // process, or -1 where it cannot be determined (e.g. Windows).
 // Readdirnames is used instead of os.ReadDir because the latter stats every
@@ -198,4 +234,63 @@ func openFDCount() int {
 		return len(names)
 	}
 	return -1
+}
+
+func TestChunksSurviveAMapRebuiltFromTheIndex(t *testing.T) {
+	dir := t.TempDir()
+	cache := NewTieredChunkCache(2, dir, 64, 1024, nil)
+	fid, data := testChunk(1)
+	cache.SetChunk(fid, data)
+	cache.Shutdown()
+
+	// After an unclean exit, or when the .idx and the map share an mtime,
+	// the map is rebuilt from the .idx on reopening.
+	maps, _ := filepath.Glob(filepath.Join(dir, "*.ldb"))
+	for _, m := range maps {
+		if err := os.RemoveAll(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cache = NewTieredChunkCache(2, dir, 64, 1024, nil)
+	defer cache.Shutdown()
+	if !cachedChunk(cache, fid, data) {
+		t.Errorf("the first chunk of a cache file is gone after its map was rebuilt")
+	}
+}
+
+func TestChunkAfterATornWriteReadsBack(t *testing.T) {
+	fileName := filepath.Join(t.TempDir(), "c0_2_0")
+	v, err := LoadOrCreateChunkCacheVolume(fileName, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.WriteNeedle(1, bytes.Repeat([]byte{1}, 100)); err != nil {
+		t.Fatal(err)
+	}
+	v.Shutdown()
+
+	// An unclean exit in the middle of a chunk leaves the file ending off a
+	// padding boundary.
+	f, err := os.OpenFile(fileName+".dat", os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte{9, 9, 9}); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	v, err = LoadOrCreateChunkCacheVolume(fileName, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Shutdown()
+	data := bytes.Repeat([]byte{2}, 100)
+	if err := v.WriteNeedle(2, data); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := v.GetNeedle(2); err != nil || !bytes.Equal(got, data) {
+		t.Errorf("chunk written after a torn write reads back as %v, %v", got, err)
+	}
 }

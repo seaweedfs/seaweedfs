@@ -236,22 +236,32 @@ impl HttpTransport {
 
     /// A transport dialing volume servers over HTTPS.
     pub fn with_tls(tls: &HttpsTls) -> Result<Self> {
-        install_crypto_provider();
-        let builder = reqwest::Client::builder().connect_timeout(VOLUME_CONNECT_TIMEOUT);
-        let builder = if seaweed_common::fips::process_mode().is_fips() {
-            builder.use_preconfigured_tls(fips_tls_config(
-                tls,
-                Arc::new(seaweed_common::tls::crypto_provider()),
-            )?)
-        } else {
-            reqwest_tls(builder, tls)?
-        };
+        let builder = https_client(
+            reqwest::Client::builder().connect_timeout(VOLUME_CONNECT_TIMEOUT),
+            tls,
+        )?;
         Ok(Self {
             http: builder.build().context("volume HTTPS client")?,
             scheme: "https",
             read_timeout: VOLUME_READ_TIMEOUT,
             write_timeout: VOLUME_WRITE_TIMEOUT,
         })
+    }
+}
+
+/// `builder` dialing HTTPS servers with `tls`.
+pub fn https_client(
+    builder: reqwest::ClientBuilder,
+    tls: &HttpsTls,
+) -> Result<reqwest::ClientBuilder> {
+    install_crypto_provider();
+    if seaweed_common::fips::process_mode().is_fips() {
+        Ok(builder.use_preconfigured_tls(fips_tls_config(
+            tls,
+            Arc::new(seaweed_common::tls::crypto_provider()),
+        )?))
+    } else {
+        reqwest_tls(builder, tls)
     }
 }
 
@@ -691,11 +701,15 @@ mod tests {
         Ok(())
     }
 
-    /// `offered` and the FIPS signature schemes, each sorted.
+    /// `offered` and the signature schemes FIPS mode allows, each sorted.
     fn sorted_against_fips(
         mut offered: Vec<SignatureScheme>,
     ) -> (Vec<SignatureScheme>, Vec<SignatureScheme>) {
-        let mut want = seaweed_common::tls::FIPS_SIGNATURE_SCHEMES.to_vec();
+        let mut want: Vec<_> = seaweed_common::tls::FIPS_SIGNATURE_SCHEMES
+            .iter()
+            .copied()
+            .filter(|s| seaweed_common::tls::fips_scheme_allowed(*s))
+            .collect();
         offered.sort_by_key(|s| u16::from(*s));
         want.sort_by_key(|s| u16::from(*s));
         (offered, want)

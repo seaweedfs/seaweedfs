@@ -3,6 +3,7 @@ package s3api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -11,7 +12,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -22,6 +22,9 @@ const (
 	bucketSizeMetricsInterval = 1 * time.Minute
 	listBucketPageSize        = 1000 // Page size for paginated bucket listing
 	s3MetricsLockName         = "s3.leader"
+	// masterQueryTimeout bounds a query to the master leader: the wait for
+	// the master client to reach one, and the query itself.
+	masterQueryTimeout = 30 * time.Second
 )
 
 // CollectionInfo holds collection statistics
@@ -60,6 +63,12 @@ func (s3a *S3ApiServer) startBucketSizeMetricsLoop(ctx context.Context) {
 	// Create lock client for distributed lock
 	if len(s3a.option.Filers) == 0 {
 		glog.V(1).Infof("No filers configured, skipping bucket size metrics collection")
+		return
+	}
+	// Without a master there is nothing to collect, and holding the lock
+	// would keep an instance that has one from collecting.
+	if s3a.masterClient == nil {
+		glog.V(1).Infof("No masters configured, skipping bucket size metrics collection")
 		return
 	}
 	filer := s3a.option.Filers[0]
@@ -101,16 +110,18 @@ func (s3a *S3ApiServer) bucketSizeMetricsTick(ctx context.Context, locked bool) 
 // and updates Prometheus metrics. Uses the same approach as quota enforcement.
 func (s3a *S3ApiServer) collectAndUpdateBucketSizeMetrics(ctx context.Context) {
 	// Collect collection info from master topology (same as quota enforcement)
+	// Either failure below also skips quota enforcement for this round, so it
+	// has to show up in the log at the default level.
 	collectionInfos, err := s3a.collectCollectionInfoFromMaster(ctx)
 	if err != nil {
-		glog.V(2).Infof("Failed to collect collection info from master: %v", err)
+		glog.Warningf("bucket size metrics and quota enforcement skipped: collect collection info from master: %v", err)
 		return
 	}
 
 	// Get list of buckets
 	buckets, err := s3a.listBuckets(ctx)
 	if err != nil {
-		glog.V(2).Infof("Failed to list buckets for size metrics: %v", err)
+		glog.Warningf("bucket size metrics and quota enforcement skipped: list buckets: %v", err)
 		return
 	}
 
@@ -138,6 +149,10 @@ func (s3a *S3ApiServer) enforceBucketQuotas(ctx context.Context, buckets []*file
 	}
 
 	fc, err := filer.ReadFilerConfFromFilers(s3a.option.Filers, s3a.option.GrpcDialOption, nil, security.FilerAdminToken)
+	if errors.Is(err, filer.ErrDataInChunks) {
+		glog.Warningf("bucket quotas not enforced: %v", err)
+		return
+	}
 	if err != nil {
 		glog.V(1).Infof("read filer.conf for quota enforcement: %v", err)
 		return
@@ -177,21 +192,20 @@ func (s3a *S3ApiServer) enforceBucketQuotas(ctx context.Context, buckets []*file
 // collectCollectionInfoFromMaster queries the master for topology info and extracts collection sizes.
 // This is the same approach used by shell command s3.bucket.quota.enforce.
 func (s3a *S3ApiServer) collectCollectionInfoFromMaster(ctx context.Context) (map[string]*CollectionInfo, error) {
-	if len(s3a.option.Masters) == 0 {
+	if s3a.masterClient == nil {
 		return nil, fmt.Errorf("no masters configured")
 	}
-
-	// Convert masters slice to map for WithOneOfGrpcMasterClients
-	masterMap := make(map[string]pb.ServerAddress)
-	for _, master := range s3a.option.Masters {
-		masterMap[string(master)] = master
-	}
+	ctx, cancel := context.WithTimeout(ctx, masterQueryTimeout)
+	defer cancel()
 
 	// Ask the master to summarise. Adding this up here instead would mean
 	// being sent every volume in the cluster once a minute.
 	collectionInfos := make(map[string]*CollectionInfo)
 
-	err := pb.WithOneOfGrpcMasterClients(false, masterMap, s3a.option.GrpcDialOption, func(client master_pb.SeaweedClient) error {
+	// Only the leader answers this. The master list this server was started
+	// with is a snapshot, and once the masters move, the leader can be one it
+	// never had; the master client is sent on to the leader wherever it is.
+	err := s3a.masterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
 		resp, err := client.CollectionStatistics(ctx, &master_pb.CollectionStatisticsRequest{})
 		if err != nil {
 			return fmt.Errorf("failed to get collection statistics: %w", err)

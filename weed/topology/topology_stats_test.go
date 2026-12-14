@@ -112,6 +112,48 @@ func TestCollectionVolumeStatsWithEcVolumes(t *testing.T) {
 	}
 }
 
+// One walk of every collection agrees with CollectionVolumeStats of each, for
+// regular and EC volumes alike, and adds up to that of all collections.
+func TestVolumeStatsByCollection(t *testing.T) {
+	topo := NewTopology("weedfs", sequence.NewMemorySequencer(), 32*1024, 5, false)
+
+	rack := topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1")
+	dn := rack.GetOrCreateDataNode("127.0.0.1", 34534, 0, "127.0.0.1", "", map[string]uint32{"": 25})
+	topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{
+		{Id: 1, Size: 1000, Collection: "", FileCount: 10, Version: uint32(needle.GetCurrentVersion())},
+		{Id: 2, Size: 2000, Collection: "c1", FileCount: 20, Version: uint32(needle.GetCurrentVersion())},
+		{Id: 3, Size: 3000, Collection: "c2", FileCount: 30, Version: uint32(needle.GetCurrentVersion())},
+	}, dn)
+	topo.SyncDataNodeEcShards([]*master_pb.VolumeEcShardInformationMessage{
+		ecShardMessage(10, "c1", 100, 50, 5, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13),
+		ecShardMessage(20, "c3", 10, 7, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13),
+		ecShardMessage(30, "", 1, 3, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+	}, dn)
+	// VolumeLocationList.Stats only counts nodes connected for over a minute
+	dn.LastSeen = time.Now().Unix() - 61
+
+	byCollection := topo.VolumeStatsByCollection()
+	var sum VolumeLayoutStats
+	for _, stats := range byCollection {
+		sum.Add(stats)
+	}
+	if all := topo.CollectionVolumeStats(""); sum != *all {
+		t.Errorf("all collections: got %+v, want %+v", sum, *all)
+	}
+	for _, name := range []string{"c1", "c2", "c3"} {
+		if got, want := byCollection[name], topo.CollectionVolumeStats(name); got != *want {
+			t.Errorf("collection %q: got %+v, want %+v", name, got, *want)
+		}
+	}
+	// the default collection holds regular volume 1 and EC volume 30
+	if got := byCollection[""]; got.UsedSize != 1000+55 || got.FileCount != 10+2 {
+		t.Errorf("default collection: got %+v", got)
+	}
+	if len(byCollection) != 4 {
+		t.Errorf("collections: got %d, want 4", len(byCollection))
+	}
+}
+
 func TestCollectionVolumeStatsClampsDeletedOverTotals(t *testing.T) {
 	topo := NewTopology("weedfs", sequence.NewMemorySequencer(), 32*1024, 5, false)
 

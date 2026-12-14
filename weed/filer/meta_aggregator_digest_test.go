@@ -86,6 +86,8 @@ func TestRefusedPeerIsRetiredLikeAnUnreachableOne(t *testing.T) {
 	ma := NewMetaAggregator(&Filer{Signature: 1}, pb.ServerAddress("127.0.0.1:2"), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	defer ma.Shutdown()
 
+	// as recorded for the peer's earlier run at this address on this store
+	ma.peerSharesStore[peer] = true
 	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(peer), IsAdd: true}, time.Now())
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -93,6 +95,9 @@ func TestRefusedPeerIsRetiredLikeAnUnreachableOne(t *testing.T) {
 		_, noted := ma.peerUnreachableSinceNs[peer]
 		ma.peerChansLock.Unlock()
 		if noted {
+			if ma.SharesStore(peer) || ma.PeerOnOtherStore() != peer {
+				t.Fatal("a peer refused for its digest still counts as sharing this filer's store")
+			}
 			return
 		}
 		if time.Now().After(deadline) {

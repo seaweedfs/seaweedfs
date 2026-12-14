@@ -134,3 +134,59 @@ func LookupEcVolumeLocations(ctx context.Context, masterAddresses []string, grpc
 	}
 	return nil, lastErr
 }
+
+// LookupRegularVolumeLocations asks the masters which servers hold a regular
+// copy of a volume. LookupVolumeLocations cannot answer this once a volume is
+// EC-encoded: the master falls back to naming the shard holders when no
+// regular copy is registered. An empty slice means no regular copy is.
+func LookupRegularVolumeLocations(ctx context.Context, masterAddresses []string, grpcDialOption grpc.DialOption, volumeID uint32) ([]pb.ServerAddress, error) {
+	if grpcDialOption == nil {
+		return nil, fmt.Errorf("grpc dial option is not configured")
+	}
+	if len(masterAddresses) == 0 {
+		return nil, fmt.Errorf("no master addresses provided in cluster context")
+	}
+
+	var lastErr error
+	for _, address := range masterAddresses {
+		resp, err := fetchVolumeList(ctx, address, grpcDialOption, &master_pb.VolumeListRequest{VolumeIds: []uint32{volumeID}})
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			lastErr = err
+			continue
+		}
+		if resp.GetTopologyInfo() == nil {
+			lastErr = fmt.Errorf("master %s returned no topology", address)
+			continue
+		}
+		var holders []pb.ServerAddress
+		for _, dc := range resp.TopologyInfo.DataCenterInfos {
+			for _, rack := range dc.RackInfos {
+				for _, node := range rack.DataNodeInfos {
+					if dataNodeHoldsRegularVolume(node, volumeID) {
+						holders = append(holders, pb.NewServerAddressFromDataNode(node))
+					}
+				}
+			}
+		}
+		return holders, nil
+	}
+
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no valid master address candidate")
+	}
+	return nil, lastErr
+}
+
+func dataNodeHoldsRegularVolume(node *master_pb.DataNodeInfo, volumeID uint32) bool {
+	for _, disk := range node.DiskInfos {
+		for _, volume := range disk.GetVolumeInfos() {
+			if volume.Id == volumeID {
+				return true
+			}
+		}
+	}
+	return false
+}

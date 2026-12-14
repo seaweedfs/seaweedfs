@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -38,7 +39,9 @@ func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer
 	}
 	prefix := strings.TrimLeft(req.prefix, "/")
 	marker := strings.TrimLeft(req.marker, "/")
-	if strings.Contains(prefix, "//") || req.requestMarker != req.marker {
+	// the lookups below join prefix and marker into filer paths
+	if strings.Contains(prefix, "//") || req.requestMarker != req.marker ||
+		util.FullPath(prefix).HasDotSegment() || util.FullPath(marker).HasDotSegment() {
 		return response, false, nil
 	}
 	if markerSortsBeforePrefix(prefix, marker) {
@@ -223,7 +226,11 @@ func (p *recursiveListPage) append(key, dir string, entry *filer_pb.Entry, isDir
 		return
 	}
 	dirName, entryName, _ := entryUrlEncode(dir, entry.Name, p.req.encodingTypeUrl)
-	p.contents = append(p.contents, newListEntry(p.s3a, entry, "", dirName, entryName, p.bucketPrefix, p.req.fetchOwner, isDirectory, false))
+	item := newListEntry(p.s3a, entry, "", dirName, entryName, p.bucketPrefix, p.req.fetchOwner, isDirectory, false)
+	if p.req.userMetadata != nil {
+		item.UserMetadata = p.req.userMetadata(key, entry)
+	}
+	p.contents = append(p.contents, item)
 	p.lastKey = key
 }
 

@@ -56,7 +56,7 @@ func TestFilerShutdownJoinsServeDuringParallelDrain(t *testing.T) {
 	grpcStopped := make(chan struct{})
 	filerClosed := make(chan struct{})
 	var closes atomic.Int32
-	shutdown := newFilerShutdown(func() {}, func() {}, func() {
+	shutdown := newFilerShutdown(func() {}, func() {}, func() {}, func() {
 		close(grpcStarted)
 		<-grpcRelease
 		close(grpcStopped)
@@ -138,7 +138,7 @@ func TestFilerShutdownWaitsForHTTPAfterGrpcStops(t *testing.T) {
 	server.Config.RegisterOnShutdown(func() { close(httpClosing) })
 	grpcStopped := make(chan struct{})
 	filerClosed := make(chan struct{})
-	shutdown := newFilerShutdown(func() {}, func() {}, func() { close(grpcStopped) }, func() { close(filerClosed) }, server.Config)
+	shutdown := newFilerShutdown(func() {}, func() {}, func() {}, func() { close(grpcStopped) }, func() { close(filerClosed) }, server.Config)
 	joined := make(chan struct{})
 	go func() { shutdown(); close(joined) }()
 	<-httpClosing
@@ -169,7 +169,7 @@ func TestFilerShutdownLeavesLockRingBeforeDraining(t *testing.T) {
 	finishLeave := sync.OnceFunc(func() { close(releaseLeave) })
 	t.Cleanup(finishLeave)
 	grpcStopping := make(chan struct{})
-	shutdown := newFilerShutdown(func() {
+	shutdown := newFilerShutdown(func() {}, func() {
 		close(leaving)
 		<-releaseLeave
 	}, func() {}, func() { close(grpcStopping) }, func() {}, server.Config)
@@ -211,7 +211,7 @@ func TestFilerShutdownStopsSubscriptionsBeforeGrpc(t *testing.T) {
 			order = append(order, step)
 		}
 	}
-	shutdown := newFilerShutdown(record("leave"), record("subscriptions"), record("grpc"), record("filer"))
+	shutdown := newFilerShutdown(func() {}, record("leave"), record("subscriptions"), record("grpc"), record("filer"))
 	shutdown()
 
 	want := []string{"leave", "subscriptions", "grpc", "filer"}
@@ -222,5 +222,43 @@ func TestFilerShutdownStopsSubscriptionsBeforeGrpc(t *testing.T) {
 		if order[i] != want[i] {
 			t.Fatalf("shutdown steps %v, want %v", order, want)
 		}
+	}
+}
+
+// Every step after the flush can run long, and a kill before Filer.Shutdown
+// reaches its final flush would lose the events of the last flush interval.
+// The flush starts first but must not hold the rest of the shutdown.
+func TestFilerShutdownFlushesMetadataLogFirst(t *testing.T) {
+	flushing := make(chan struct{})
+	releaseFlush := make(chan struct{})
+	finishFlush := sync.OnceFunc(func() { close(releaseFlush) })
+	t.Cleanup(finishFlush)
+	var flushedBeforeLeave bool
+	filerClosed := make(chan struct{})
+	shutdown := newFilerShutdown(func() {
+		close(flushing)
+		<-releaseFlush
+	}, func() {
+		select {
+		case <-flushing:
+			flushedBeforeLeave = true
+		case <-time.After(2 * time.Second):
+		}
+	}, func() {}, func() {}, func() { close(filerClosed) })
+	joined := make(chan struct{})
+	go func() { shutdown(); close(joined) }()
+
+	select {
+	case <-joined:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a stalled metadata log flush held the shutdown open")
+	}
+	if !flushedBeforeLeave {
+		t.Error("the metadata log flush did not start before leaving the lock ring")
+	}
+	select {
+	case <-filerClosed:
+	default:
+		t.Error("the filer was not shut down")
 	}
 }

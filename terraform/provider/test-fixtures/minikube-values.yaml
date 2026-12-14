@@ -1,0 +1,34 @@
+master:
+  enabled: false
+volume:
+  enabled: false
+filer:
+  enabled: false
+s3:
+  credentials:
+    admin:
+      accessKey: terraform-admin
+      secretKey: terraform-admin-secret-key-000000000001
+    read:
+      accessKey: terraform-read
+      secretKey: terraform-read-secret-key-000000000001
+allInOne:
+  enabled: true
+  extraArgs:
+    - "-s3.iam.readOnly=false"
+    - "-s3.iam.config=/etc/seaweedfs/iam/iam-config.json"
+  extraVolumes: |
+    - name: iam-config
+      secret:
+        secretName: seaweedfs-iam-config
+  extraVolumeMounts: |
+    - name: iam-config
+      mountPath: /etc/seaweedfs/iam
+      readOnly: true
+  s3:
+    enabled: true
+    enableAuth: true
+    port: 8333
+  data:
+    type: emptyDir
+    size: 10Gi

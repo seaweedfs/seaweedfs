@@ -1083,14 +1083,13 @@ func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, eva
 			for _, contextValue := range contextStrings {
 				contextValueMatchedSet := false
 				for _, expected := range expectedStrings {
-					expandedExpected := expandPolicyVariables(expected, evalCtx)
 					if useWildcard {
-						if wildcard.MatchesWildcard(expandedExpected, contextValue) {
+						if awsIAMResourceMatch(expected, contextValue, evalCtx) {
 							contextValueMatchedSet = true
 							break
 						}
 					} else {
-						if expandedExpected == contextValue {
+						if expandPolicyVariables(expected, evalCtx) == contextValue {
 							contextValueMatchedSet = true
 							break
 						}
@@ -1124,14 +1123,13 @@ func (e *PolicyEngine) EvaluateStringCondition(block map[string]interface{}, eva
 			for _, contextValue := range contextStrings {
 				contextValueMatchedSet := false
 				for _, expected := range expectedStrings {
-					expandedExpected := expandPolicyVariables(expected, evalCtx)
 					if useWildcard {
-						if wildcard.MatchesWildcard(expandedExpected, contextValue) {
+						if awsIAMResourceMatch(expected, contextValue, evalCtx) {
 							contextValueMatchedSet = true
 							break
 						}
 					} else {
-						if expandedExpected == contextValue {
+						if expandPolicyVariables(expected, evalCtx) == contextValue {
 							contextValueMatchedSet = true
 							break
 						}
@@ -1232,38 +1230,15 @@ func validateStatementWithType(statement *Statement, policyType string) error {
 
 // awsIAMMatch performs AWS IAM-compliant pattern matching with case-insensitivity and policy variable support
 func awsIAMMatch(pattern, value string, evalCtx *EvaluationContext) bool {
-	// Step 1: Substitute policy variables (e.g., ${aws:username}, ${saml:username})
-	expandedPattern := expandPolicyVariables(pattern, evalCtx)
-
-	// Step 2: Handle special patterns
-	if expandedPattern == "*" {
-		return true // Universal wildcard
-	}
-
-	// Step 3: Case-insensitive exact match
-	if strings.EqualFold(expandedPattern, value) {
-		return true
-	}
-
-	// Step 4: Handle AWS-style wildcards (case-insensitive)
-	if strings.Contains(expandedPattern, "*") || strings.Contains(expandedPattern, "?") {
-		return wildcard.MatchesWildcard(strings.ToLower(expandedPattern), strings.ToLower(value))
-	}
-
-	return false
+	expand := func(v string) string { return expandPolicyVariables(v, evalCtx) }
+	return wildcard.MatchesExpandedWildcard(pattern, policyVariablePattern, expand, value, true)
 }
 
 // awsIAMResourceMatch matches resource ARNs case-sensitively: object keys and
 // identity names that differ only in case name different resources.
 func awsIAMResourceMatch(pattern, value string, evalCtx *EvaluationContext) bool {
-	expandedPattern := expandPolicyVariables(pattern, evalCtx)
-	if expandedPattern == "*" || expandedPattern == value {
-		return true
-	}
-	if strings.Contains(expandedPattern, "*") || strings.Contains(expandedPattern, "?") {
-		return wildcard.MatchesWildcard(expandedPattern, value)
-	}
-	return false
+	expand := func(v string) string { return expandPolicyVariables(v, evalCtx) }
+	return wildcard.MatchesExpandedWildcard(pattern, policyVariablePattern, expand, value, false)
 }
 
 // expandPolicyVariables substitutes AWS policy variables in the pattern
@@ -1390,13 +1365,12 @@ func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interf
 				// Check against all expected values
 				switch v := expectedValues.(type) {
 				case string:
-					expandedPattern := expandPolicyVariables(v, evalCtx)
 					if useWildcard {
-						if wildcard.MatchesWildcard(strings.ToLower(expandedPattern), strings.ToLower(ctxStr)) {
+						if awsIAMMatch(v, ctxStr, evalCtx) {
 							itemMatchedSet = true
 						}
 					} else {
-						if strings.EqualFold(expandedPattern, ctxStr) {
+						if strings.EqualFold(expandPolicyVariables(v, evalCtx), ctxStr) {
 							itemMatchedSet = true
 						}
 					}
@@ -1412,14 +1386,13 @@ func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interf
 						}
 					}
 					for _, valStr := range slice {
-						expandedPattern := expandPolicyVariables(valStr, evalCtx)
 						if useWildcard {
-							if wildcard.MatchesWildcard(strings.ToLower(expandedPattern), strings.ToLower(ctxStr)) {
+							if awsIAMMatch(valStr, ctxStr, evalCtx) {
 								itemMatchedSet = true
 								break
 							}
 						} else {
-							if strings.EqualFold(expandedPattern, ctxStr) {
+							if strings.EqualFold(expandPolicyVariables(valStr, evalCtx), ctxStr) {
 								itemMatchedSet = true
 								break
 							}
@@ -1452,13 +1425,12 @@ func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interf
 				// Handle different value types
 				switch v := expectedValues.(type) {
 				case string:
-					expandedPattern := expandPolicyVariables(v, evalCtx)
 					if useWildcard {
-						if wildcard.MatchesWildcard(strings.ToLower(expandedPattern), strings.ToLower(ctxStr)) {
+						if awsIAMMatch(v, ctxStr, evalCtx) {
 							itemMatchedSet = true
 						}
 					} else {
-						if strings.EqualFold(expandedPattern, ctxStr) {
+						if strings.EqualFold(expandPolicyVariables(v, evalCtx), ctxStr) {
 							itemMatchedSet = true
 						}
 					}
@@ -1474,14 +1446,13 @@ func (e *PolicyEngine) evaluateStringConditionIgnoreCase(block map[string]interf
 						}
 					}
 					for _, valStr := range slice {
-						expandedPattern := expandPolicyVariables(valStr, evalCtx)
 						if useWildcard {
-							if wildcard.MatchesWildcard(strings.ToLower(expandedPattern), strings.ToLower(ctxStr)) {
+							if awsIAMMatch(valStr, ctxStr, evalCtx) {
 								itemMatchedSet = true
 								break
 							}
 						} else {
-							if strings.EqualFold(expandedPattern, ctxStr) {
+							if strings.EqualFold(expandPolicyVariables(valStr, evalCtx), ctxStr) {
 								itemMatchedSet = true
 								break
 							}

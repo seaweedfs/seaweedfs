@@ -653,6 +653,40 @@ mod tests {
         assert_eq!(again.misses, loaded.misses, "{loaded:?} then {again:?}");
     }
 
+    /// A read of a version the table no longer has, such as an expired page
+    /// token's, keeps the handle the other reads share.
+    #[tokio::test]
+    async fn a_missing_version_keeps_the_handle() {
+        let bucket = format!("missing-{}", uuid_like());
+        let location = format!("shared-memory://{bucket}/vector/x");
+        let server = VectorServer::new().with_schemes(&["shared-memory"]);
+        let table = pb::Table {
+            id: vec![bucket, "vector".into(), "x".into()],
+            location: location.clone(),
+            ..Default::default()
+        };
+        create(&server, &table, 2).await;
+        put(&server, &table, vec![vector("a", vec![1.0, 0.0])]).await;
+        assert_eq!(query(&server, &table, vec![1.0, 0.0]).await, ["a"]);
+        let key = (location, false);
+        assert!(server.handles.contains_key(&key));
+
+        let err = server
+            .query_vectors(Request::new(pb::QueryVectorsRequest {
+                table: Some(pb::Table {
+                    version: 1 << 40,
+                    ..table.clone()
+                }),
+                query_vector: vec![1.0, 0.0],
+                top_k: 10,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert!(server.handles.contains_key(&key));
+    }
+
     /// An index dropped and created again at the same location reaches the
     /// version numbers of the old one; the shared session must not answer
     /// for them with the old index.

@@ -18,11 +18,11 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/notification"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
-	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 func (f *Filer) NotifyUpdateEvent(ctx context.Context, oldEntry, newEntry *Entry, deleteChunks, isFromOtherCluster bool, signatures []int32) {
@@ -412,6 +412,7 @@ func (f *Filer) logFlushFunc(logBuffer *log_buffer.LogBuffer, startTime, stopTim
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	whole := buf
 	for len(buf) > 0 {
 		piece := nextLogPiece(buf, limit)
 		if err := f.appendToFile(ctx, targetFile, piece); err != nil {
@@ -424,7 +425,12 @@ func (f *Filer) logFlushFunc(logBuffer *log_buffer.LogBuffer, startTime, stopTim
 			select {
 			case <-ctx.Done():
 				logBuffer.NoteFlushDropped(len(buf))
-				glog.V(0).Infof("metadata log flush abandoned during shutdown, %d bytes left for %s: %v", len(buf), targetFile, ctx.Err())
+				unflushed := whole[lastLogRecordEnd(whole, len(whole)-len(buf)):]
+				if keepErr := f.keepUnflushedMetaLog(unflushed); keepErr != nil {
+					glog.V(0).Infof("metadata log flush abandoned during shutdown, %d bytes left for %s: %v; not kept: %v", len(unflushed), targetFile, ctx.Err(), keepErr)
+				} else {
+					glog.V(0).Infof("metadata log flush abandoned during shutdown, %d bytes for %s kept for the next start", len(unflushed), targetFile)
+				}
 				return
 			case <-time.After(737 * time.Millisecond):
 			}
@@ -432,6 +438,7 @@ func (f *Filer) logFlushFunc(logBuffer *log_buffer.LogBuffer, startTime, stopTim
 		}
 		buf = buf[len(piece):]
 	}
+	f.noteMetaLogFlushed(stopTime.UnixNano())
 }
 
 // nextLogPiece returns the leading piece of a flushed log buffer, at most
@@ -474,17 +481,63 @@ func isChunkNotFoundError(err error) bool {
 	if err == nil {
 		return false
 	}
-	// "volume N not found" without an answer says nothing about the volume.
-	if errors.Is(err, wdclient.ErrLookupUnanswered) {
+	// "volume N not found" without an answer says nothing about the volume. A
+	// lookup through a filer carries that only in the gRPC status text.
+	errMsg := err.Error()
+	if errors.Is(err, pb.ErrLookupUnanswered) || strings.Contains(errMsg, pb.ErrLookupUnanswered.Error()) {
 		return false
 	}
 	if errors.Is(err, util_http.ErrNotFound) || errors.Is(err, nethttp.ErrMissingFile) {
 		return true
 	}
-	errMsg := err.Error()
 	return volumeNotFoundPattern.MatchString(errMsg) ||
 		chunkNotFoundPattern.MatchString(errMsg) ||
 		httpNotFoundPattern.MatchString(errMsg)
+}
+
+// logVolumeMissGrace is how long reads from a log chunk's volume must keep
+// failing with not found before the rest of the log file is skipped. A master
+// answers not found for a live volume until its server reports, which can be
+// well after the master's warm-up when both restarted, so a single answer
+// does not tell a deleted volume from one that is coming back.
+var logVolumeMissGrace = 5 * time.Minute
+
+type logVolumeMiss struct{ first, last time.Time }
+
+type logVolumeMisses struct {
+	mu    sync.Mutex
+	since map[string]logVolumeMiss
+}
+
+// missingLogVolumes is shared by every replay, so the grace runs from the
+// first failed read, not once per subscriber.
+var missingLogVolumes = &logVolumeMisses{since: make(map[string]logVolumeMiss)}
+
+// settled records a not-found read from key and reports whether reads from it
+// have kept failing for logVolumeMissGrace, with no pause that long between.
+func (m *logVolumeMisses) settled(key string, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, miss := range m.since {
+		if now.Sub(miss.last) >= logVolumeMissGrace {
+			delete(m.since, k)
+		}
+	}
+	miss, seen := m.since[key]
+	if !seen {
+		miss.first = now
+	}
+	miss.last = now
+	m.since[key] = miss
+	return now.Sub(miss.first) >= logVolumeMissGrace
+}
+
+func (m *logVolumeMisses) found(keys ...string) {
+	m.mu.Lock()
+	for _, key := range keys {
+		delete(m.since, key)
+	}
+	m.mu.Unlock()
 }
 
 // persistedLogReplayLimit caps concurrent legacy replays; decodes are shared

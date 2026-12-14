@@ -88,6 +88,15 @@ func TestSaveToIdxWritesOffsetOrder(t *testing.T) {
 // base path and the offset of each needle, in key order.
 func writeFixTestVolume(t *testing.T, dir string, count int, version needle.Version) (string, []int64) {
 	t.Helper()
+	var needles []needle.Needle
+	for i := 1; i <= count; i++ {
+		needles = append(needles, needle.Needle{Id: types.Uint64ToNeedleId(uint64(i)), Data: bytes.Repeat([]byte{byte(i)}, 1000*i)})
+	}
+	return writeTestVolume(t, dir, version, needles...)
+}
+
+func writeTestVolume(t *testing.T, dir string, version needle.Version, needles ...needle.Needle) (string, []int64) {
+	t.Helper()
 	base := filepath.Join(dir, "fix_7")
 	f, err := os.OpenFile(base+".dat", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
@@ -100,12 +109,11 @@ func writeFixTestVolume(t *testing.T, dir string, count int, version needle.Vers
 		t.Fatal(err)
 	}
 	var offsets []int64
-	for i := 1; i <= count; i++ {
-		n := &needle.Needle{Id: types.Uint64ToNeedleId(uint64(i)), Data: bytes.Repeat([]byte{byte(i)}, 1000*i)}
+	for _, n := range needles {
 		n.Checksum = needle.NewCRC(n.Data)
 		offset, _, _, err := n.Append(datBackend, version)
 		if err != nil {
-			t.Fatalf("append needle %d: %v", i, err)
+			t.Fatalf("append needle %d: %v", n.Id, err)
 		}
 		offsets = append(offsets, int64(offset))
 	}
@@ -440,5 +448,56 @@ func TestSaveToIdxReportsOpenError(t *testing.T) {
 	}
 	if _, err := os.Stat(idxPath); err != nil {
 		t.Errorf("a failed open must leave the existing .idx path alone: %v", err)
+	}
+}
+
+// The rebuilt index replaces the old one by rename, never by rewriting it in
+// place, so an interrupted run keeps the previous index whole.
+func TestFixReplacesIndexByRename(t *testing.T) {
+	dir := t.TempDir()
+	base, _ := writeFixTestVolume(t, dir, 3, needle.GetCurrentVersion())
+	if err := os.WriteFile(base+".idx", []byte("stale"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(base + ".idx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doFixOneVolume(dir, "fix_7", "fix", 7, true)
+	after, err := os.Stat(base + ".idx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(before, after) {
+		t.Error("the .idx was rewritten in place")
+	}
+	if got := indexedKeys(t, base+".idx"); !slices.Equal(got, []uint64{1, 2, 3}) {
+		t.Errorf("indexed keys %v, want [1 2 3]", got)
+	}
+	if _, err := os.Stat(base + ".idx.tmp"); !os.IsNotExist(err) {
+		t.Errorf("temp index left behind: %v", err)
+	}
+}
+
+func TestFixKeepsIndexWhenSaveFails(t *testing.T) {
+	savedIgnore, savedStatus := *fixIgnoreError, commandExitStatus
+	*fixIgnoreError = true
+	defer func() { *fixIgnoreError, commandExitStatus = savedIgnore, savedStatus }()
+
+	dir := t.TempDir()
+	base, _ := writeFixTestVolume(t, dir, 3, needle.GetCurrentVersion())
+	if err := os.WriteFile(base+".idx", []byte("previous index"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(base+".idx.tmp", 0755); err != nil {
+		t.Fatal(err)
+	}
+	commandExitStatus = 0
+	doFixOneVolume(dir, "fix_7", "fix", 7, true)
+	if CommandExitStatus() == 0 {
+		t.Error("expected a non-zero exit status for a failed save")
+	}
+	if got, err := os.ReadFile(base + ".idx"); err != nil || string(got) != "previous index" {
+		t.Errorf("previous index = %q, %v; want it kept", got, err)
 	}
 }

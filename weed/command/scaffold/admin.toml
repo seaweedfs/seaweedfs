@@ -14,7 +14,8 @@
 [s3]
 # The address clients reach the S3 gateway at, including the scheme.
 # The file browser uses it to offer copyable object URLs; without it,
-# the copy action is hidden.
+# the copy action is hidden. The service account page shows it in its
+# AWS CLI example instead of http://localhost:8333.
 # public_endpoint = "https://s3.example.com"
 
 [maintenance]

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
+use lance::index::DatasetIndexExt;
 use weed_lance_worker::catalog::{NamespaceClient, SigningKey, TableDescription, parse_id};
 use weed_lance_worker::cluster::Cluster;
 use weed_lance_worker::dataset::{self, Storage};
@@ -47,7 +48,7 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// A table's location, version, vector layout and index coverage.
+    /// A table's location, version, vector layout, index coverage and indexes.
     Describe {
         /// Delimiter-joined table id, e.g. bucket$table.
         id: String,
@@ -171,6 +172,7 @@ impl Tables {
             return dataset::open_at(&description, self.storage.wrapper(id).await?, None).await;
         }
         let client = NamespaceClient::new(cluster.lance_namespace().await?)
+            .with_tls(cluster.https_tls.as_ref())?
             .with_signing_key(self.signing_key.as_ref());
         Ok(dataset::open(&client, &parse_id(id), &self.storage)
             .await?
@@ -235,6 +237,23 @@ async fn main() -> Result<()> {
                 Some(v) => coverage::coverage(&dataset, &v.vector_column).await?,
                 None => Vec::new(),
             };
+            let indices: Vec<_> = dataset
+                .load_indices()
+                .await?
+                .iter()
+                .map(|index| {
+                    serde_json::json!({
+                        "name": index.name,
+                        "columns": index
+                            .fields
+                            .iter()
+                            .filter_map(|id| dataset.schema().field_by_id(*id))
+                            .map(|field| field.name.clone())
+                            .collect::<Vec<_>>(),
+                        "fragments": index.fragment_bitmap.as_ref().map(|b| b.len()),
+                    })
+                })
+                .collect();
             println!(
                 "{}",
                 serde_json::json!({
@@ -255,6 +274,7 @@ async fn main() -> Result<()> {
                         "metadata_columns": v.metadata_columns,
                     })),
                     "coverage": coverages,
+                    "indices": indices,
                 })
             );
         }

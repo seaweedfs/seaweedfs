@@ -922,7 +922,7 @@ func (s *AdminServer) buildDefaultPluginClusterContext() *plugin_pb.ClusterConte
 			}
 			s3Seen[address] = struct{}{}
 			clusterContext.S3GrpcAddresses = append(clusterContext.S3GrpcAddresses, address)
-			if url := lanceNamespaceURL(address, node.GetLancePort()); url != "" {
+			if url := lanceNamespaceURL(address, node.GetLancePort(), node.GetLanceTls()); url != "" {
 				clusterContext.LanceNamespaceUrls = append(clusterContext.LanceNamespaceUrls, url)
 			}
 		}
@@ -943,11 +943,15 @@ func (s *AdminServer) buildDefaultPluginClusterContext() *plugin_pb.ClusterConte
 // lanceNamespaceURL is where the S3 gateway registered as gatewayAddress serves
 // its Lance Namespace, or "" when it serves none. The catalog listens on the
 // gateway's bind address, which is the host it registered under.
-func lanceNamespaceURL(gatewayAddress string, lancePort uint32) string {
+func lanceNamespaceURL(gatewayAddress string, lancePort uint32, tls bool) string {
 	if lancePort == 0 {
 		return ""
 	}
-	return "http://" + util.JoinHostPort(pb.ServerAddress(gatewayAddress).ToHost(), int(lancePort))
+	scheme := "http://"
+	if tls {
+		scheme = "https://"
+	}
+	return scheme + util.JoinHostPort(pb.ServerAddress(gatewayAddress).ToHost(), int(lancePort))
 }
 
 const parseProtoJSONBodyMaxBytes = 1 << 20 // 1 MB
@@ -1056,6 +1060,9 @@ func applyDescriptorDefaultsToPersistedConfig(
 		defaults := descriptor.AdminRuntimeDefaults
 		if runtime.DetectionIntervalMinutes <= 0 {
 			runtime.DetectionIntervalMinutes = defaults.DetectionIntervalMinutes
+			if runtime.DetectionIntervalSeconds <= 0 {
+				runtime.DetectionIntervalSeconds = defaults.DetectionIntervalSeconds
+			}
 		}
 		if runtime.DetectionTimeoutSeconds <= 0 {
 			runtime.DetectionTimeoutSeconds = defaults.DetectionTimeoutSeconds

@@ -511,6 +511,9 @@ func newEcVolumeWith(diskType types.DiskType, dir string, dirIdx string, collect
 	return
 }
 
+// ErrShortShard marks a shard file shorter than its encode: a partial write.
+var ErrShortShard = errors.New("partial write, not a mountable shard")
+
 func (ev *EcVolume) AddEcVolumeShard(ecVolumeShard *EcVolumeShard) (bool, error) {
 	for _, s := range ev.Shards {
 		if s.ShardId == ecVolumeShard.ShardId {
@@ -529,6 +532,13 @@ func (ev *EcVolume) AddEcVolumeShard(ecVolumeShard *EcVolumeShard) (bool, error)
 	if ecVolumeShard.Size() == 0 && ev.ecxFileSize > 0 {
 		return false, fmt.Errorf("ec volume %d shard %d: shard file is empty (0 bytes) but the index has %d entries: residue of a failed copy, not a mountable shard",
 			ev.VolumeId, ecVolumeShard.ShardId, ev.ecxFileSize/types.NeedleMapEntrySize)
+	}
+	// A shard shorter than the encode the .vif records is a partial write;
+	// serving it would fail reads and poison rebuilds that read it as input.
+	// The file stays on disk for an operator or a rebuild to replace.
+	if want := ev.encodedShardSize(); want > 0 && ecVolumeShard.Size() > 0 && ecVolumeShard.Size() < want {
+		return false, fmt.Errorf("ec volume %d shard %d: %s is %d bytes, short of the %d-byte shards its encode made: %w",
+			ev.VolumeId, ecVolumeShard.ShardId, ecVolumeShard.FileName()+ToExt(int(ecVolumeShard.ShardId)), ecVolumeShard.Size(), want, ErrShortShard)
 	}
 	ev.Shards = append(ev.Shards, ecVolumeShard)
 	slices.SortFunc(ev.Shards, func(a, b *EcVolumeShard) int {
@@ -703,6 +713,22 @@ func (ev *EcVolume) ShardSize() uint64 {
 // is plausibly the encoding source before deleting the partial EC.
 func (ev *EcVolume) DatFileSize() int64 {
 	return ev.datFileSize
+}
+
+// encodedShardSize is the length every shard of this encode has, derived from
+// the source size and block layout the .vif records; 0 when it records no size.
+func (ev *EcVolume) encodedShardSize() int64 {
+	if ev.datFileSize <= 0 || ev.ECContext == nil || ev.ECContext.DataShards <= 0 {
+		return 0
+	}
+	dataShards := int64(ev.ECContext.DataShards)
+	large, small := ev.ECContext.LargeBlockSize(), ev.ECContext.SmallBlockSize()
+	largeRows := ev.datFileSize / (large * dataShards)
+	size := largeRows * large
+	if remaining := ev.datFileSize - largeRows*large*dataShards; remaining > 0 {
+		size += (remaining + small*dataShards - 1) / (small * dataShards) * small
+	}
+	return size
 }
 
 func (ev *EcVolume) Size() (size uint64) {

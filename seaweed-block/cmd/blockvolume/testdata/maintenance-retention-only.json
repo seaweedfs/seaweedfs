@@ -1,0 +1,22 @@
+{
+  "passesOk": 1,
+  "inProgress": false,
+  "currentStartNs": 0,
+  "lastPass": {
+    "atNs": 1,
+    "processed": 0,
+    "planned": 0,
+    "removed": 0,
+    "plannedChunks": 0,
+    "plannedRoots": 0,
+    "plannedSegments": 0,
+    "plannedLists": 0,
+    "removedChunks": 0,
+    "removedRoots": 0,
+    "removedSegments": 0,
+    "removedLists": 0,
+    "error": "",
+    "headGenError": "",
+    "headGen": 0
+  }
+}

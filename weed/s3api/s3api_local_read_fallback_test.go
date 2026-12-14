@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -109,6 +110,12 @@ func TestShouldFallBackToRemote(t *testing.T) {
 
 	t.Run("size mismatch is not served as identical bytes", func(t *testing.T) {
 		assert.False(t, server().shouldFallBackToRemote(remoteEntry(), size+1, ""))
+	})
+
+	t.Run("cut and grown back to the remote size", func(t *testing.T) {
+		cut := remoteEntry()
+		cut.MarkRemoteCut()
+		assert.False(t, server().shouldFallBackToRemote(cut, size, ""))
 	})
 }
 
@@ -439,5 +446,43 @@ func TestS3InlineReadFailingWriteCountsAbortedRead(t *testing.T) {
 		var streamErr *StreamError
 		require.True(t, errors.As(err, &streamErr) && streamErr.ResponseWritten, "range %q: %v", rangeHeader, err)
 		assert.Equal(t, before+1, aborted(), "range %q: a failed inline write must be counted", rangeHeader)
+	}
+}
+
+func TestS3InlineReadServesItsSizeNotItsContentLength(t *testing.T) {
+	s3a := newLocalReadFallbackServer(t, startStreamThroughFiler(t, "faketest-inlinesize", nil))
+	cases := []struct {
+		name      string
+		fileSize  uint64
+		rangeSpec string
+		wantCode  int
+		want      string
+	}{
+		{name: "grown", fileSize: 9, wantCode: http.StatusOK, want: "hello\x00\x00\x00\x00"},
+		{name: "grown range across the content end", fileSize: 9, rangeSpec: "bytes=3-6", wantCode: http.StatusPartialContent, want: "lo\x00\x00"},
+		{name: "grown range past the content", fileSize: 9, rangeSpec: "bytes=6-8", wantCode: http.StatusPartialContent, want: "\x00\x00\x00"},
+		{name: "shrunk", fileSize: 4, wantCode: http.StatusOK, want: "hell"},
+		{name: "shrunk range", fileSize: 4, rangeSpec: "bytes=1-", wantCode: http.StatusPartialContent, want: "ell"},
+		{name: "exact range", fileSize: 5, rangeSpec: "bytes=1-3", wantCode: http.StatusPartialContent, want: "ell"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := &filer_pb.Entry{
+				Name:       "obj.bin",
+				Attributes: &filer_pb.FuseAttributes{FileSize: tc.fileSize},
+				Content:    []byte("hello"),
+			}
+			r := httptest.NewRequest(http.MethodGet, "/inlinesizebkt/obj.bin", nil)
+			if tc.rangeSpec != "" {
+				r.Header.Set("Range", tc.rangeSpec)
+			}
+			r = mux.SetURLVars(r, map[string]string{"bucket": "inlinesizebkt", "object": "obj.bin"})
+			w := httptest.NewRecorder()
+
+			require.NoError(t, s3a.streamFromVolumeServers(w, r, entry, "", "inlinesizebkt", "obj.bin", ""))
+			require.Equal(t, tc.wantCode, w.Code)
+			require.Equal(t, []byte(tc.want), w.Body.Bytes())
+			require.Equal(t, fmt.Sprint(len(tc.want)), w.Header().Get("Content-Length"))
+		})
 	}
 }

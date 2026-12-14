@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 const ttlRulePrefix = "/buckets/ttl/"
@@ -356,5 +357,49 @@ func TestCompleteTusUploadAppliesRuleTtl(t *testing.T) {
 	}
 	if entry.TtlSec != 180 {
 		t.Errorf("entry TtlSec = %d, want 180", entry.TtlSec)
+	}
+}
+
+// An overwriting copy is a write to its destination: a write-once entry the
+// PUT and DELETE handlers refuse to change cannot be replaced by a copy either.
+func TestCopyRefusesWriteOnceDestination(t *testing.T) {
+	for _, target := range []string{"/worm/dst.txt", "/worm/"} {
+		t.Run(target, func(t *testing.T) {
+			store := newRenameTestStore()
+			source := newFileEntry("/in/dst.txt", 11)
+			source.Content = []byte("replacement")
+			store.entries["/in/dst.txt"] = source
+			store.entries["/worm/"] = newDirectoryEntry("/worm/", 10)
+			locked := newFileEntry("/worm/dst.txt", 12)
+			locked.Content = []byte("kept")
+			locked.WORMEnforcedAtTsNs = time.Now().UnixNano()
+			store.entries["/worm/dst.txt"] = locked
+
+			server := &FilerServer{
+				filer:          newRenameTestFiler(t, store),
+				option:         &FilerOption{},
+				entryLockTable: util.NewLockTable[util.FullPath](),
+			}
+			if err := server.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{
+				LocationPrefix: "/worm/",
+				Worm:           proto.Bool(true),
+			}); err != nil {
+				t.Fatalf("AddLocationConf: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, target+"?cp.from=/in/dst.txt&overwrite=true&dataOnly=true", http.NoBody)
+			rec := httptest.NewRecorder()
+			server.PostHandler(rec, req, 0)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("copy = %d, want %d; body=%q", rec.Code, http.StatusForbidden, rec.Body.String())
+			}
+			entry, err := store.FindEntry(context.Background(), "/worm/dst.txt")
+			if err != nil {
+				t.Fatalf("FindEntry: %v", err)
+			}
+			if string(entry.Content) != "kept" {
+				t.Errorf("write-once destination replaced: content %q", entry.Content)
+			}
+		})
 	}
 }

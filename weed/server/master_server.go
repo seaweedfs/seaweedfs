@@ -72,14 +72,15 @@ type MasterOption struct {
 	VolumeGrowthDisabled    bool
 	// ReleaseAllocOnFirstReport lifts the post-mint allocation hold as soon as
 	// one full volume-server inventory has been applied, for setups whose
-	// embedded volume server is the only possible reporter (weed mini).
+	// embedded volume server is the only possible reporter.
 	// SingleVolumeReporter pins that reporter's ip:port; any other volume
 	// server trying to register is rejected.
 	ReleaseAllocOnFirstReport bool
 	SingleVolumeReporter      string
 	// ExpectedReporterAddr names the one volume server whose first clean full
-	// inventory lifts the post-mint allocation hold (a single-master weed
-	// server's embedded volume server). Other reporters are still admitted.
+	// inventory lifts the post-mint allocation hold (the embedded volume
+	// server of a single-master weed server or weed mini). Other reporters
+	// are still admitted.
 	ExpectedReporterAddr string
 }
 
@@ -97,6 +98,16 @@ type MasterServer struct {
 	// notifying clients
 	clientChansLock sync.RWMutex
 	clientChans     map[string]chan *master_pb.KeepConnectedResponse
+	// stopWritableChanges ends broadcastWritableChanges on Shutdown.
+	stopWritableChanges context.CancelFunc
+	// clientOverflows holds a *clientOverflow for each client's message
+	// channel registered by addClient.
+	clientOverflows sync.Map
+	// fenceAnnouncementLock orders a collection delete's announcement of its
+	// volumes as read-only after the volume changes broadcast before it: a
+	// change reads the fences and goes out in one shared hold, the
+	// announcement in one exclusive hold.
+	fenceAnnouncementLock sync.RWMutex
 
 	grpcDialOption grpc.DialOption
 
@@ -117,6 +128,8 @@ type MasterServer struct {
 
 	// telemetry
 	telemetryCollector *telemetry.Collector
+
+	statisticsCache statisticsCache
 }
 
 func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.ServerAddress) *MasterServer {
@@ -185,6 +198,9 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 	}
 	ms.Topo = topology.NewTopology("topo", seq, uint64(ms.option.VolumeSizeLimitMB)*1024*1024, 5, replicationAsMin)
 	ms.Topo.SetMaxWritableVolumes(ms.option.MaxWritableVolumes)
+	writableChangesCtx, stopWritableChanges := context.WithCancel(context.Background())
+	ms.stopWritableChanges = stopWritableChanges
+	go ms.broadcastWritableChanges(writableChangesCtx)
 	ms.Topo.SetGrowthFreezeConfig(
 		v.GetBool("master.volume_growth.freeze_on_topology_mismatch"),
 		v.GetDuration("master.volume_growth.state_loss_recovery_wait"))
@@ -209,7 +225,7 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 				_, err := client.VolumeMarkReadonly(ctx, &volume_server_pb.VolumeMarkReadonlyRequest{VolumeId: uint32(vid), CanDelete: true})
 				return err
 			}
-			_, err := client.VolumeMarkWritable(ctx, &volume_server_pb.VolumeMarkWritableRequest{VolumeId: uint32(vid)})
+			_, err := client.VolumeMarkWritable(ctx, &volume_server_pb.VolumeMarkWritableRequest{VolumeId: uint32(vid), OnlyCanDelete: true})
 			return err
 		})
 		if err != nil {
@@ -307,6 +323,45 @@ func (ms *MasterServer) readyzHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// warmupViewMaxAge is how old the view of the volume servers a new leader
+// takes from its master client may be. In a failover the client heard from
+// the old leader within a pulse before it stopped, and the followers elect a
+// new one within two election timeouts (20s by default); an older view comes
+// from a stream that ended for another reason and may miss servers that
+// joined since.
+const warmupViewMaxAge = 30 * time.Second
+
+// expectWarmupReports ends this leader's warm-up early once the volume servers
+// that the previous leader told this master about have all reported again.
+// Otherwise, such as on a master that just started, the warm-up runs its full
+// window.
+func (ms *MasterServer) expectWarmupReports(term uint64) {
+	view := ms.MasterClient.VolumeServerView()
+	switch {
+	case len(view.Servers) == 0 || view.From == "":
+		glog.V(1).Infof("warm-up runs its window: no view of the volume servers")
+		return
+	case view.From.Equals(ms.option.Master):
+		// Its own topology, still being gathered.
+		glog.V(1).Infof("warm-up runs its window: the view is this master's own")
+		return
+	case view.HeardAt.Sub(view.WholeSince) < ms.Topo.WarmupDuration():
+		// The previous leader may still have been warming up itself, with
+		// servers yet to report to it.
+		glog.V(1).Infof("warm-up runs its window: %s was followed for only %v", view.From, view.HeardAt.Sub(view.WholeSince))
+		return
+	case time.Since(view.HeardAt) > warmupViewMaxAge:
+		glog.V(1).Infof("warm-up runs its window: %s was last heard %v ago", view.From, time.Since(view.HeardAt))
+		return
+	}
+	expected := make([]string, 0, len(view.Servers))
+	for _, server := range view.Servers {
+		expected = append(expected, string(server))
+	}
+	glog.V(0).Infof("warm-up ends once the %d volume servers %s told of have reported", len(expected), view.From)
+	ms.Topo.ExpectWarmupReports(term, expected)
+}
+
 func (ms *MasterServer) SetRaftServer(raftServer *RaftServer) {
 	var raftServerName string
 
@@ -321,6 +376,7 @@ func (ms *MasterServer) SetRaftServer(raftServer *RaftServer) {
 				ms.Topo.SetLastLeaderChangeTime(time.Now())
 				if pb.ServerAddress(ms.Topo.RaftServer.Leader()).Equals(pb.ServerAddress(ms.Topo.RaftServer.Name())) {
 					go ms.ensureTopologyId()
+					go ms.expectWarmupReports(ms.Topo.WarmupTerm())
 				}
 			}
 		})
@@ -705,6 +761,9 @@ func (ms *MasterServer) missingRaftPeerName(peerAddress pb.ServerAddress) (strin
 }
 
 func (ms *MasterServer) Shutdown() {
+	if ms.stopWritableChanges != nil {
+		ms.stopWritableChanges()
+	}
 	if ms.Topo == nil {
 		return
 	}

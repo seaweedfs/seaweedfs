@@ -66,6 +66,9 @@ func validateSSECCopyRequirements(srcMetadata map[string][]byte, headers http.He
 		if err := validateSSECCopyHeaderCompleteness(headers); err != nil {
 			return err
 		}
+		if err := validateSSECCopySourceKey(srcMetadata, headers); err != nil {
+			return err
+		}
 	}
 
 	// Validate destination SSE-C headers if present
@@ -181,14 +184,18 @@ func validateEncryptionCompatibility(headers http.Header) error {
 
 // ValidateRequestEncryption rejects PutObject or CreateMultipartUpload
 // encryption headers that no single method can honor, with the InvalidArgument
-// codes S3 returns for them. Under fips140=only it also refuses SSE-C,
-// including the CopyObject copy-source headers.
+// codes S3 returns for them, and a malformed SSE-KMS key ID with
+// KMS.NotFoundException. Under fips140=only it also refuses SSE-C, including
+// the CopyObject copy-source headers.
 func ValidateRequestEncryption(headers http.Header) s3err.ErrorCode {
 	if fips140Enforced() && (hasSSECHeaders(headers) || hasSSECCopyHeaders(headers)) {
 		return s3err.ErrNotImplemented
 	}
 	err := validateEncryptionCompatibility(headers)
 	if err == nil {
+		if keyID := headers.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId); keyID != "" && !isValidKMSKeyID(keyID) {
+			return s3err.ErrKMSKeyNotFound
+		}
 		return s3err.ErrNone
 	}
 	var validationErr *CopyValidationError
@@ -233,6 +240,24 @@ func validateSSECCopyHeaderCompleteness(headers http.Header) error {
 		}
 	}
 
+	return nil
+}
+
+// validateSSECCopySourceKey rejects a copy-source key other than the one the
+// source was stored with, with the AccessDenied a GET with that key gets. Most
+// copy paths decrypt with whatever key they get, and a wrong key turns the
+// copy into garbage, or the source itself on a self-copy.
+func validateSSECCopySourceKey(srcMetadata map[string][]byte, headers http.Header) error {
+	key, err := ParseSSECCopySourceHeaders(&http.Request{Header: headers})
+	if err != nil {
+		return &CopyValidationError{Code: MapSSECErrorToS3Error(err), Message: err.Error()}
+	}
+	if storedKeyMD5 := string(srcMetadata[s3_constants.AmzServerSideEncryptionCustomerKeyMD5]); storedKeyMD5 != "" && key.KeyMD5 != storedKeyMD5 {
+		return &CopyValidationError{
+			Code:    s3err.ErrAccessDenied,
+			Message: "SSE-C copy source key doesn't match the key the object was stored with",
+		}
+	}
 	return nil
 }
 
@@ -300,15 +325,14 @@ func hasSSECHeaders(headers http.Header) bool {
 		s3_constants.AmzServerSideEncryptionCustomerKeyMD5)
 }
 
-// validateEncryptionContext validates the encryption context header format
+// validateEncryptionContext applies the checks the destination KMS call
+// would apply to the context header.
 func validateEncryptionContext(contextHeader string) error {
-	// This would validate base64 encoding and JSON format
-	// Implementation would decode base64 and parse JSON
-	// For now, just check it's not empty
 	if contextHeader == "" {
 		return fmt.Errorf("encryption context cannot be empty")
 	}
-	return nil
+	_, err := buildRequestEncryptionContext("", "", false, contextHeader)
+	return err
 }
 
 // ValidateCopySource validates the copy source path.

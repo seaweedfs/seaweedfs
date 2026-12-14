@@ -7,6 +7,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -211,6 +212,8 @@ func TestReconnectedClientSurvivesOldHandlerCleanup(t *testing.T) {
 func TestBroadcastVolumeLocationsToClients(t *testing.T) {
 	clientChan := make(chan *master_pb.KeepConnectedResponse, 2)
 	ms := &MasterServer{
+		// read for collection fences
+		Topo: topology.NewTopology("test", nil, 32*1024, 5, false),
 		clientChans: map[string]chan *master_pb.KeepConnectedResponse{
 			"default.filer@127.0.0.1:8888": clientChan,
 		},

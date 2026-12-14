@@ -793,8 +793,10 @@ func (vc *versionCollector) processVersionsDirectory(entryPath string, versionsE
 
 	versions, err := vc.getObjectVersionList(normalizedObjectKey, versionsEntry)
 	if err != nil {
-		glog.Warningf("processVersionsDirectory: failed to get versions for %s: %v", normalizedObjectKey, err)
-		return nil // Continue with other entries
+		if isFilerNotFound(err) {
+			return nil // Removed between listing the parent and reading its versions.
+		}
+		return err
 	}
 
 	for _, version := range versions {
@@ -851,23 +853,23 @@ func (vc *versionCollector) processExplicitDirectory(entryPath string, entry *fi
 }
 
 // processRegularFile handles a regular file entry (pre-versioning or suspended-versioning object)
-func (vc *versionCollector) processRegularFile(currentPath, entryPath string, entry *filer_pb.Entry) {
+func (vc *versionCollector) processRegularFile(currentPath, entryPath string, entry *filer_pb.Entry) error {
 	objectKey := entryPath
 	normalizedObjectKey := s3_constants.NormalizeObjectKey(objectKey)
 
 	// Skip files before keyMarker
 	if vc.shouldSkipObjectForMarker(normalizedObjectKey) {
-		return
+		return nil
 	}
 
 	// For keyMarker match, skip if this null version was already returned
 	if vc.shouldSkipVersionForMarker(normalizedObjectKey, "null") {
-		return
+		return nil
 	}
 
 	// Skip if already processed via .versions directory
 	if vc.processedObjects[objectKey] || vc.processedObjects[normalizedObjectKey] {
-		return
+		return nil
 	}
 
 	// Check if this file has version metadata
@@ -876,17 +878,21 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 	// Check if a .versions directory exists for this object
 	versionsEntryName := entry.Name + s3_constants.VersionsFolder
 	versionsDirEntry, versionsErr := vc.getEntry(currentPath, versionsEntryName)
+	if versionsErr != nil && !isFilerNotFound(versionsErr) {
+		return versionsErr
+	}
 	if versionsErr == nil && !hasVersionMeta {
 		// .versions exists but file has no version metadata - check for null version in .versions
 		versions, err := vc.getObjectVersionList(normalizedObjectKey, versionsDirEntry)
-		if err == nil {
-			for _, v := range versions {
-				if v.VersionId == "null" {
-					// Null version exists in .versions, skip this file
-					vc.processedObjects[objectKey] = true
-					vc.processedObjects[normalizedObjectKey] = true
-					return
-				}
+		if err != nil && !isFilerNotFound(err) {
+			return err
+		}
+		for _, v := range versions {
+			if v.VersionId == "null" {
+				// Null version exists in .versions, skip this file
+				vc.processedObjects[objectKey] = true
+				vc.processedObjects[normalizedObjectKey] = true
+				return nil
 			}
 		}
 	}
@@ -894,7 +900,7 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 	// Check for duplicate
 	versionKey := normalizedObjectKey + ":null"
 	if vc.seenVersionIds[versionKey] {
-		return
+		return nil
 	}
 	vc.seenVersionIds[versionKey] = true
 
@@ -908,7 +914,11 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 		if len(versionsDirEntry.Extended[s3_constants.ExtLatestVersionIdKey]) > 0 {
 			isLatest = false
 		} else if !nullVersionIsLatest(versionsDirEntry) {
-			if latestVersion, _, _, _, scanErr := scanLatestVersionEntry(vc.list, currentPath+"/"+versionsEntryName); scanErr == nil && latestVersion != nil && !nullObjectWins(entry, latestVersion) {
+			latestVersion, _, _, _, scanErr := scanLatestVersionEntry(vc.list, currentPath+"/"+versionsEntryName)
+			if scanErr != nil && !isFilerNotFound(scanErr) {
+				return scanErr
+			}
+			if latestVersion != nil && !nullObjectWins(entry, latestVersion) {
 				isLatest = false
 			}
 		}
@@ -926,6 +936,7 @@ func (vc *versionCollector) processRegularFile(currentPath, entryPath string, en
 		StorageClass: StorageClass(vc.s3a.getStorageClassFromExtended(entry.Extended)),
 	}
 	*vc.allVersions = append(*vc.allVersions, versionEntry)
+	return nil
 }
 
 // findVersionsRecursively searches for .versions directories and regular files recursively
@@ -1029,7 +1040,9 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 						// entry. A prefix object is also a key of its own, and that key
 						// carries no trailing slash, so it does not roll up with them.
 						if entry.IsPrefixObject() {
-							vc.processPrefixObject(currentPath, entryPath, entry)
+							if err := vc.processPrefixObject(currentPath, entryPath, entry); err != nil {
+								return err
+							}
 						}
 
 						// Skip further processing (recursion or addition) for this entry
@@ -1043,8 +1056,8 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 				if err := vc.processDirectory(currentPath, entryPath, entry); err != nil {
 					return err
 				}
-			} else {
-				vc.processRegularFile(currentPath, entryPath, entry)
+			} else if err := vc.processRegularFile(currentPath, entryPath, entry); err != nil {
+				return err
 			}
 		}
 
@@ -1060,15 +1073,15 @@ func (vc *versionCollector) collectVersions(currentPath, relativePath string) er
 // needs the same reconciliation against a .versions sibling - but the directory it is
 // stored on is walked as an ancestor of the requested prefix, which its own key does
 // not have to match.
-func (vc *versionCollector) processPrefixObject(currentPath, entryPath string, entry *filer_pb.Entry) {
+func (vc *versionCollector) processPrefixObject(currentPath, entryPath string, entry *filer_pb.Entry) error {
 	if !strings.HasPrefix(entryPath, vc.prefix) {
-		return
+		return nil
 	}
 	if vc.delimiter != "" && strings.Contains(entryPath[len(vc.prefix):], vc.delimiter) {
 		// The key folds into the same CommonPrefix its nested keys do.
-		return
+		return nil
 	}
-	vc.processRegularFile(currentPath, entryPath, entry)
+	return vc.processRegularFile(currentPath, entryPath, entry)
 }
 
 // processDirectory handles directory entries
@@ -1078,7 +1091,9 @@ func (vc *versionCollector) processDirectory(currentPath, entryPath string, entr
 	// an SDK PutObject of "dir/" carries a default Content-Type, so the two
 	// listings must agree on what counts as a directory key.
 	if entry.IsPrefixObject() {
-		vc.processPrefixObject(currentPath, entryPath, entry)
+		if err := vc.processPrefixObject(currentPath, entryPath, entry); err != nil {
+			return err
+		}
 	} else if entry.IsDirectoryKeyObject() {
 		vc.processExplicitDirectory(entryPath, entry)
 	}
@@ -1099,8 +1114,8 @@ func (vc *versionCollector) processDirectory(currentPath, entryPath string, entr
 
 	// Recursively search subdirectory
 	fullPath := path.Join(currentPath, entry.Name)
-	if err := vc.collectVersions(fullPath, entryPath); err != nil {
-		glog.Warningf("Error searching subdirectory %s: %v", entryPath, err)
+	if err := vc.collectVersions(fullPath, entryPath); err != nil && !isFilerNotFound(err) {
+		return err
 	}
 
 	return nil
@@ -2026,6 +2041,10 @@ func (s3a *S3ApiServer) ListObjectVersionsHandler(w http.ResponseWriter, r *http
 	keyMarker := decodeListContinuationToken(query.Get("key-marker"))
 	versionIdMarker := query.Get("version-id-marker")
 	delimiter := query.Get("delimiter")
+	if !validListParams(prefix, keyMarker) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidArgument)
+		return
+	}
 
 	encodingTypeUrl, errCode := parseEncodingType(query)
 	if errCode != s3err.ErrNone {
@@ -2587,8 +2606,11 @@ func (s3a *S3ApiServer) conditionalUpdateEntry(directory string, entry, expected
 // - Before: N×1 to N×12 find operations per list
 // - After: 0 extra find operations (all metadata cached in .versions directory)
 //
+// Without useCached it reads the version file even when the cached metadata is
+// complete, since that keeps no type or user metadata.
+//
 // Returns ErrDeleteMarker if the latest version is a delete marker (expected condition, not an error).
-func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object string, versionsDirEntry *filer_pb.Entry) (*filer_pb.Entry, error) {
+func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object string, versionsDirEntry *filer_pb.Entry, useCached bool) (*filer_pb.Entry, error) {
 	// Defensive nil check
 	if versionsDirEntry == nil {
 		return nil, fmt.Errorf("nil .versions directory entry")
@@ -2619,7 +2641,7 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 	mtimeBytes, hasMtime := versionsDirEntry.Extended[s3_constants.ExtLatestVersionMtimeKey]
 	etagBytes, hasEtag := versionsDirEntry.Extended[s3_constants.ExtLatestVersionETagKey]
 
-	if hasSize && hasMtime && hasEtag {
+	if useCached && hasSize && hasMtime && hasEtag {
 		size, sizeErr := strconv.ParseUint(string(sizeBytes), 10, 64)
 		mtime, mtimeErr := strconv.ParseInt(string(mtimeBytes), 10, 64)
 		if sizeErr == nil && mtimeErr == nil {
@@ -2677,11 +2699,16 @@ func (s3a *S3ApiServer) getLatestVersionEntryFromDirectoryEntry(bucket, object s
 	glog.V(3).Infof("getLatestVersionEntryFromDirectoryEntry: fetching version file for %s/%s (no cached metadata)", bucket, normalizedObject)
 
 	bucketDir := s3a.bucketDir(bucket)
-	versionsObjectPath := path.Join(normalizedObject, s3_constants.VersionsFolder)
+	versionsObjectPath := normalizedObject + s3_constants.VersionsFolder
 	latestVersionPath := path.Join(versionsObjectPath, latestVersionFile)
 	latestVersionEntry, err := s3a.getEntry(bucketDir, latestVersionPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get latest version file %s: %v", latestVersionPath, err)
+		// The pointer names a version file that is gone: find the current
+		// version by rescanning .versions/, as GET does for a stale pointer.
+		if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
+			return s3a.recoverLatestListEntryByScan(bucket, normalizedObject, nullVersionIsLatest(versionsDirEntry))
+		}
+		return nil, fmt.Errorf("failed to get latest version file %s: %w", latestVersionPath, err)
 	}
 
 	// Check if this is a delete marker (should not be shown in regular list)
@@ -2743,7 +2770,11 @@ func (s3a *S3ApiServer) recoverLatestListEntryByScan(bucket, normalizedObject st
 	// nullIsLatest signal), or that the pointer has not replicated to this
 	// filer while the version files have.
 	regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
-	if regularErr == nil && nullIsLatest {
+	if regularErr != nil && !isFilerNotFound(regularErr) {
+		return nil, fmt.Errorf("read %s/%s: %w", bucket, normalizedObject, regularErr)
+	}
+	hasNull := regularErr == nil && isNullVersionObject(regularEntry, normalizedObject)
+	if hasNull && nullIsLatest {
 		return regularEntry, nil
 	}
 
@@ -2751,7 +2782,7 @@ func (s3a *S3ApiServer) recoverLatestListEntryByScan(bucket, normalizedObject st
 	if err != nil {
 		return nil, err
 	}
-	if regularErr == nil && nullObjectWins(regularEntry, latestEntry) {
+	if hasNull && nullObjectWins(regularEntry, latestEntry) {
 		return regularEntry, nil
 	}
 	if latestEntry == nil {

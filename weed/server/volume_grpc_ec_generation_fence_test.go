@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -64,7 +65,7 @@ func buildEcStoreWithGeneration(t *testing.T, dir, collection string, vid needle
 	for _, sid := range shardIds {
 		f, err := os.Create(base + erasure_coding.ToExt(int(sid)))
 		require.NoError(t, err)
-		require.NoError(t, f.Truncate(1))
+		require.NoError(t, f.Truncate(erasure_coding.ErasureCodingSmallBlockSize))
 		require.NoError(t, f.Close())
 	}
 	for _, sid := range shardIds {
@@ -133,6 +134,42 @@ func TestFullTeardownFencedByGeneration(t *testing.T) {
 		teardown(vs, 0) // shell pre-encode / pre-upgrade caller wipes everything
 		require.False(t, shardExists(dir), "request generation 0 must blanket-wipe")
 	})
+}
+
+// TestFencedFullTeardownWaitsForLifecycleLock pins that a generation-fenced
+// teardown holds the per-vid lifecycle lock, as copies, mounts and the blanket
+// teardown do. Without it, a newer generation installed between the fenced
+// teardown's generation check and its removal would be removed.
+func TestFencedFullTeardownWaitsForLifecycleLock(t *testing.T) {
+	const collection = "ec-fence-lock"
+	vid := needle.VolumeId(56)
+	dir := t.TempDir()
+	vs := &VolumeServer{store: buildEcStoreWithGeneration(t, dir, collection, vid, 100, []erasure_coding.ShardId{0, 1})}
+	shard := erasure_coding.EcShardFileName(collection, dir, int(vid)) + erasure_coding.ToExt(0)
+
+	lifecycle := vs.store.EcLifecycleLock(vid)
+	lifecycle.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := vs.VolumeEcShardsDelete(context.Background(), &volume_server_pb.VolumeEcShardsDeleteRequest{
+			VolumeId:     uint32(vid),
+			Collection:   collection,
+			FullTeardown: true,
+			EncodeTsNs:   200,
+		})
+		done <- err
+	}()
+	waitForLockWaiter(t, "VolumeEcShardsDelete")
+	stillThere := util.FileExists(shard)
+	lifecycle.Unlock()
+	require.True(t, stillThere, "fenced teardown ran while the lifecycle lock was held")
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("fenced teardown did not finish after the lifecycle lock was released")
+	}
+	require.False(t, util.FileExists(shard), "the older generation must be wiped once the lock is released")
 }
 
 // TestUnmountEcShardsFencedByGeneration pins that the gen-aware unmount (issued

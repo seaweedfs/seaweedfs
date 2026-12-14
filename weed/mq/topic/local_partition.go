@@ -13,12 +13,7 @@ import (
 )
 
 type LocalPartition struct {
-	ListenersWaits int64
-	AckTsNs        int64
-
-	// notifying clients
-	ListenersLock sync.Mutex
-	ListenersCond *sync.Cond
+	AckTsNs int64
 
 	Partition
 	LogBuffer   *log_buffer.LogBuffer
@@ -46,7 +41,6 @@ func NewLocalPartition(partition Partition, logFlushInterval int, logFlushFn log
 		Publishers:  NewLocalPartitionPublishers(),
 		Subscribers: NewLocalPartitionSubscribers(),
 	}
-	lp.ListenersCond = sync.NewCond(&lp.ListenersLock)
 	lp.lastActivityTime.Store(time.Now().UnixNano()) // Initialize with current time
 
 	// Ensure a minimum flush interval to prevent busy-loop when set to 0
@@ -56,13 +50,32 @@ func NewLocalPartition(partition Partition, logFlushInterval int, logFlushFn log
 		flushInterval = 1 * time.Second // Minimum 1 second to avoid busy-loop, allow near-immediate flushing
 	}
 
+	if readFromDiskFn != nil {
+		readFromDisk := readFromDiskFn
+		readFromDiskFn = func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
+			position, isDone, err := readFromDisk(startPosition, stopTsNs, eachLogEntryFn)
+			return gateTimeCursor(position), isDone, err
+		}
+	}
 	lp.LogBuffer = log_buffer.NewLogBuffer(fmt.Sprintf("%d/%04d-%04d", partition.UnixTimeNs, partition.RangeStart, partition.RangeStop),
-		flushInterval, logFlushFn, readFromDiskFn, func() {
-			if atomic.LoadInt64(&lp.ListenersWaits) > 0 {
-				lp.ListenersCond.Broadcast()
-			}
-		})
+		flushInterval, logFlushFn, readFromDiskFn, nil)
 	return lp
+}
+
+// gateTimeCursor has memory refuse a time cursor the ring has evicted past, as
+// the filer's metadata subscription does, so the disk read runs again until
+// the evicted window's flush lands instead of the earliest retained window
+// being served over the gap. That covers "after this time" (-2) and the two
+// "earliest" starts (-3, -5); a "latest" start is past anything evicted.
+func gateTimeCursor(position log_buffer.MessagePosition) log_buffer.MessagePosition {
+	if position.IsOffsetBased {
+		return position
+	}
+	switch position.Offset {
+	case -2, -3, -5:
+		position.Offset = log_buffer.EvictionGatedOffset
+	}
+	return position
 }
 
 // IsFenced reports that another broker took the partition's fence, so this one must stop serving it.
@@ -78,6 +91,7 @@ func (p *LocalPartition) Subscribe(clientName string, startPosition log_buffer.M
 	var isDone bool
 
 	p.UpdateActivity() // Track subscribe activity for idle cleanup
+	startPosition = gateTimeCursor(startPosition)
 
 	// CRITICAL FIX: Use offset-based functions if startPosition is offset-based
 	// This allows reading historical data by offset, not just by timestamp

@@ -130,11 +130,35 @@ func (c *describedClient) QueryIndexedVectors(ctx context.Context, in *vector_pb
 	return c.VectorServiceClient.QueryIndexedVectors(ctx, in, opts...)
 }
 
+func (c *describedClient) QueryTextVectors(ctx context.Context, in *vector_pb.QueryTextVectorsRequest, opts ...grpc.CallOption) (*vector_pb.QueryTextVectorsResponse, error) {
+	if in.Query == nil {
+		return nil, status.Error(codes.InvalidArgument, "missing query")
+	}
+	if err := c.resolve(ctx, in.Query.Table); err != nil {
+		return nil, err
+	}
+	return c.VectorServiceClient.QueryTextVectors(ctx, in, opts...)
+}
+
 func (c *describedClient) MetadataKeys(ctx context.Context, in *vector_pb.MetadataKeysRequest, opts ...grpc.CallOption) (*vector_pb.MetadataKeysResponse, error) {
 	if err := c.resolve(ctx, in.Table); err != nil {
 		return nil, err
 	}
 	return c.VectorServiceClient.MetadataKeys(ctx, in, opts...)
+}
+
+func (c *describedClient) TextSearchFields(ctx context.Context, in *vector_pb.TextSearchFieldsRequest, opts ...grpc.CallOption) (*vector_pb.TextSearchFieldsResponse, error) {
+	if err := c.resolve(ctx, in.Table); err != nil {
+		return nil, err
+	}
+	return c.VectorServiceClient.TextSearchFields(ctx, in, opts...)
+}
+
+func (c *describedClient) UpdateTextSearchFields(ctx context.Context, in *vector_pb.UpdateTextSearchFieldsRequest, opts ...grpc.CallOption) (*vector_pb.TextSearchFieldsResponse, error) {
+	if err := c.resolve(ctx, in.Table); err != nil {
+		return nil, err
+	}
+	return c.VectorServiceClient.UpdateTextSearchFields(ctx, in, opts...)
 }
 
 func (c *describedClient) UpdateMetadataKey(ctx context.Context, in *vector_pb.UpdateMetadataKeyRequest, opts ...grpc.CallOption) (*vector_pb.MetadataKeysResponse, error) {

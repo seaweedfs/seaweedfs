@@ -353,7 +353,7 @@ func prepareLineageInput(layout *lineageLayout, reader *parquet.Reader, entry ic
 // copyFileRows drains one input file into write: deletes filtered and, on a v3 table (layout set), mapped onto the
 // layout with each row's lineage. Both merges, bin-packed and sorted, use it.
 func copyFileRows(ctx context.Context, reader *parquet.Reader, entry iceberg.ManifestEntry, layout *lineageLayout, bucketName, dataPath string,
-	positionDeletes map[string][]int64, firstFileEqGroups []resolvedEqDeleteGroup, eqDeleteGroups []equalityDeleteGroup,
+	positionDeletes map[string][]int64, dvs *deletionVectorSet, firstFileEqGroups []resolvedEqDeleteGroup, eqDeleteGroups []equalityDeleteGroup,
 	icebergSchema *iceberg.Schema, write func([]parquet.Row) error) (int64, error) {
 	mapper, eqGroups, err := prepareLineageInput(layout, reader, entry, firstFileEqGroups, eqDeleteGroups, icebergSchema)
 	if err != nil {
@@ -365,7 +365,7 @@ func copyFileRows(ctx context.Context, reader *parquet.Reader, entry iceberg.Man
 		reader.Close()
 		return 0, err
 	}
-	return visitFilteredParquetRows(ctx, reader, entry.DataFile().FilePath(), bucketName, dataPath, positionDeletes, eqGroups, dataSeq, func(filtered []parquet.Row, positions []int64) error {
+	return visitFilteredParquetRows(ctx, reader, entry.DataFile().FilePath(), bucketName, dataPath, positionDeletes, dvs, eqGroups, dataSeq, func(filtered []parquet.Row, positions []int64) error {
 		if mapper != nil {
 			filtered = mapper.mapRows(filtered, positions)
 		}

@@ -5,8 +5,9 @@
 //! to achieve ~10 bytes per entry instead of ~40-48 bytes with HashMap.
 //!
 //! NeedleId is split into: chunk = id / SEGMENT_CHUNK_SIZE, compact_key = id % SEGMENT_CHUNK_SIZE.
-//! Each segment stores up to SEGMENT_CHUNK_SIZE entries in a sorted Vec, searched via binary search.
-//! Best case (ordered inserts): O(1). Worst case: O(log n) per segment.
+//! Each segment stores up to SEGMENT_CHUNK_SIZE entries in a Vec holding two sorted runs,
+//! searched via binary search: in-order inserts append to the main run, other inserts go to a
+//! tail of at most SEGMENT_TAIL_SIZE entries that is merged into the main run when full.
 
 use std::collections::HashMap;
 
@@ -15,6 +16,8 @@ use crate::storage::types::*;
 
 /// Maximum entries per segment. Must be <= u16::MAX (65535).
 const SEGMENT_CHUNK_SIZE: u64 = 50_000;
+
+const SEGMENT_TAIL_SIZE: usize = 256;
 
 /// Compact key: only the low bits of NeedleId within a segment.
 type CompactKey = u16;
@@ -39,12 +42,18 @@ impl CompactEntry {
     }
 }
 
-/// A sorted segment of compact entries for a given chunk.
+/// Compact entries for a given chunk: `list[..sorted]` and `list[sorted..]` are each sorted.
 struct Segment {
     list: Vec<CompactEntry>,
     chunk: Chunk,
     first_key: CompactKey,
     last_key: CompactKey,
+    sorted: u16,
+}
+
+fn search_keys(list: &[CompactEntry], ck: CompactKey) -> (usize, bool) {
+    let i = list.partition_point(|e| e.key < ck);
+    (i, i < list.len() && list[i].key == ck)
 }
 
 impl Segment {
@@ -54,6 +63,7 @@ impl Segment {
             chunk,
             first_key: u16::MAX,
             last_key: 0,
+            sorted: 0,
         }
     }
 
@@ -69,25 +79,18 @@ impl Segment {
         if self.list.is_empty() {
             return (0, false);
         }
-        if ck == self.first_key {
-            return (0, true);
-        }
-        if ck < self.first_key {
-            return (0, false);
-        }
-        if ck == self.last_key {
-            return (self.list.len() - 1, true);
-        }
         if ck > self.last_key {
             return (self.list.len(), false);
         }
-
-        let i = self.list.partition_point(|e| e.key < ck);
-        if i < self.list.len() && self.list[i].key == ck {
-            (i, true)
-        } else {
-            (i, false)
+        let sorted = self.sorted as usize;
+        if ck < self.first_key {
+            return (sorted, false);
         }
+        if let (i, true) = search_keys(&self.list[..sorted], ck) {
+            return (i, true);
+        }
+        let (j, found) = search_keys(&self.list[sorted..], ck);
+        (sorted + j, found)
     }
 
     /// Insert or update. Returns old NeedleValue if updating.
@@ -114,6 +117,9 @@ impl Segment {
             size,
         };
 
+        let extends_run =
+            self.sorted as usize == self.list.len() && (self.list.is_empty() || ck > self.last_key);
+
         // Match Go panic: don't exceed segment capacity
         if self.list.len() >= SEGMENT_CHUNK_SIZE as usize {
             panic!(
@@ -133,14 +139,44 @@ impl Segment {
             self.list.insert(i, entry);
         }
 
+        if extends_run {
+            self.sorted += 1;
+        }
         if ck < self.first_key {
             self.first_key = ck;
         }
         if ck > self.last_key {
             self.last_key = ck;
         }
+        if self.list.len() - self.sorted as usize >= SEGMENT_TAIL_SIZE {
+            self.merge_tail();
+        }
 
         None
+    }
+
+    /// Merges the tail `list[sorted..]` into the main run `list[..sorted]`,
+    /// moving only the main entries above the tail's smallest key.
+    fn merge_tail(&mut self) {
+        let mut buf = [CompactEntry {
+            key: 0,
+            offset: [0u8; OFFSET_SIZE],
+            size: Size(0),
+        }; SEGMENT_TAIL_SIZE];
+        let sorted = self.sorted as usize;
+        let n_tail = self.list.len() - sorted;
+        buf[..n_tail].copy_from_slice(&self.list[sorted..]);
+        let mut end = self.list.len();
+        let mut head = sorted;
+        for t in buf[..n_tail].iter().rev() {
+            let (p, _) = search_keys(&self.list[..head], t.key);
+            let n = head - p;
+            self.list.copy_within(p..head, end - n);
+            end -= n + 1;
+            head = p;
+            self.list[end] = *t;
+        }
+        self.sorted = self.list.len() as u16;
     }
 
     fn get(&self, id: NeedleId) -> Option<NeedleValue> {
@@ -166,6 +202,56 @@ impl Segment {
             Some(old_size)
         } else {
             None
+        }
+    }
+
+    fn remove(&mut self, id: NeedleId) -> Option<NeedleValue> {
+        let (i, found) = self.bsearch(id);
+        if !found {
+            return None;
+        }
+        let entry = self.list.remove(i);
+        if i < self.sorted as usize {
+            self.sorted -= 1;
+        }
+        if self.list.is_empty() {
+            self.first_key = u16::MAX;
+            self.last_key = 0;
+            return Some(entry.to_needle_value());
+        }
+        self.first_key = self.list[0].key;
+        self.last_key = self.list[self.list.len() - 1].key;
+        let head = self.sorted as usize;
+        if head > 0 && head < self.list.len() {
+            self.first_key = self.first_key.min(self.list[head].key);
+            self.last_key = self.last_key.max(self.list[head - 1].key);
+        }
+        Some(entry.to_needle_value())
+    }
+
+    fn visit<E>(
+        &self,
+        f: &mut impl FnMut(NeedleId, &NeedleValue) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (mut head, mut tail) = self.list.split_at(self.sorted as usize);
+        loop {
+            let entry = match (head.first(), tail.first()) {
+                (Some(h), Some(t)) if h.key < t.key => {
+                    head = &head[1..];
+                    h
+                }
+                (_, Some(t)) => {
+                    tail = &tail[1..];
+                    t
+                }
+                (Some(h), None) => {
+                    head = &head[1..];
+                    h
+                }
+                (None, None) => return Ok(()),
+            };
+            let id = NeedleId(SEGMENT_CHUNK_SIZE * self.chunk + entry.key as u64);
+            f(id, &entry.to_needle_value())?;
         }
     }
 }
@@ -215,22 +301,7 @@ impl CompactMap {
     /// Remove entry entirely (used during idx loading).
     pub fn remove(&mut self, id: NeedleId) -> Option<NeedleValue> {
         let chunk = id.0 / SEGMENT_CHUNK_SIZE;
-        let segment = self.segments.get_mut(&chunk)?;
-        let (i, found) = segment.bsearch(id);
-        if found {
-            let entry = segment.list.remove(i);
-            // Update first/last keys
-            if segment.list.is_empty() {
-                segment.first_key = u16::MAX;
-                segment.last_key = 0;
-            } else {
-                segment.first_key = segment.list[0].key;
-                segment.last_key = segment.list[segment.list.len() - 1].key;
-            }
-            Some(entry.to_needle_value())
-        } else {
-            None
-        }
+        self.segments.get_mut(&chunk)?.remove(id)
     }
 
     /// Iterate all entries in ascending NeedleId order.
@@ -242,12 +313,7 @@ impl CompactMap {
         chunks.sort_unstable();
 
         for chunk in chunks {
-            let segment = &self.segments[&chunk];
-            for entry in &segment.list {
-                let id = NeedleId(SEGMENT_CHUNK_SIZE * segment.chunk + entry.key as u64);
-                let nv = entry.to_needle_value();
-                f(id, &nv)?;
-            }
+            self.segments[&chunk].visit(&mut f)?;
         }
         Ok(())
     }
@@ -371,5 +437,148 @@ mod tests {
         for i in 0..100 {
             assert_eq!(m.get(NeedleId(i)).unwrap().size, Size(i as i32));
         }
+    }
+
+    fn check_segment_runs(seg: &Segment) {
+        let sorted = seg.sorted as usize;
+        assert!(sorted <= seg.list.len());
+        assert!(seg.list.len() - sorted < SEGMENT_TAIL_SIZE);
+        for run in [&seg.list[..sorted], &seg.list[sorted..]] {
+            assert!(run.windows(2).all(|w| w[0].key < w[1].key));
+        }
+        if let (Some(first), Some(last)) = (
+            seg.list.iter().map(|e| e.key).min(),
+            seg.list.iter().map(|e| e.key).max(),
+        ) {
+            assert_eq!((seg.first_key, seg.last_key), (first, last));
+        }
+    }
+
+    /// Keys from k batches of batch_size ids taking turns, as pooled batches write a volume.
+    fn interleaved_keys(n: usize, k: usize, batch_size: u64) -> Vec<u64> {
+        let mut next = 1u64;
+        let mut batches: Vec<(u64, u64)> = (0..k)
+            .map(|_| {
+                next += batch_size;
+                (next - batch_size, next)
+            })
+            .collect();
+        let mut keys = Vec::with_capacity(n);
+        let mut i = 0;
+        while keys.len() < n {
+            if batches[i].0 == batches[i].1 {
+                next += batch_size;
+                batches[i] = (next - batch_size, next);
+            }
+            keys.push(batches[i].0);
+            batches[i].0 += 1;
+            i = (i + 1) % k;
+        }
+        keys
+    }
+
+    #[test]
+    fn test_compact_map_shuffled_segment_stays_ordered() {
+        let mut keys: Vec<u64> = (0..SEGMENT_CHUNK_SIZE).collect();
+        let mut state = 123_456_789u64;
+        for i in (1..keys.len()).rev() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            keys.swap(i, (state >> 33) as usize % (i + 1));
+        }
+        let mut m = CompactMap::new();
+        for (n, &k) in keys.iter().enumerate() {
+            m.set(NeedleId(k), offset(1), Size(1));
+            if n % 997 == 0 {
+                check_segment_runs(&m.segments[&0]);
+            }
+        }
+        check_segment_runs(&m.segments[&0]);
+        assert_eq!(m.segments[&0].list.capacity(), SEGMENT_CHUNK_SIZE as usize);
+        let mut want = 0u64;
+        m.ascending_visit(|id, _| {
+            assert_eq!(id, NeedleId(want));
+            want += 1;
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(want, SEGMENT_CHUNK_SIZE);
+    }
+
+    #[test]
+    fn test_compact_map_matches_reference() {
+        use std::collections::BTreeMap;
+        let mut state = 42u64;
+        let mut rnd = |n: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let mut keys = interleaved_keys(60_000, 8, 300);
+        for k in keys.iter_mut() {
+            if rnd(4) == 0 {
+                *k = rnd(3 * SEGMENT_CHUNK_SIZE);
+            }
+        }
+
+        let mut m = CompactMap::new();
+        let mut reference: BTreeMap<u64, (u32, i32)> = BTreeMap::new();
+        let check = |m: &CompactMap, reference: &BTreeMap<u64, (u32, i32)>| {
+            for seg in m.segments.values() {
+                check_segment_runs(seg);
+            }
+            let mut got = Vec::new();
+            m.ascending_visit(|id, nv| {
+                got.push((id.0, (nv.offset.to_actual_offset(), nv.size.0)));
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            let want: Vec<_> = reference
+                .iter()
+                .map(|(&k, &(o, sz))| (k, (offset(o).to_actual_offset(), sz)))
+                .collect();
+            assert_eq!(got, want);
+        };
+
+        for (step, &key) in keys.iter().enumerate() {
+            let id = NeedleId(key);
+            let existing = reference.get(&key).copied();
+            match rnd(10) {
+                0..=6 => {
+                    let e = (step as u32 + 1, rnd(3) as i32);
+                    let old = m.set(id, offset(e.0), Size(e.1));
+                    assert_eq!(
+                        old.map(|nv| (nv.offset, nv.size.0)),
+                        existing.map(|(o, sz)| (offset(o), sz))
+                    );
+                    reference.insert(key, e);
+                }
+                7 => {
+                    let mut want = None;
+                    if let Some((o, sz)) = existing {
+                        if !Size(sz).is_deleted() {
+                            want = Some(Size(sz));
+                            let nsz = if sz == 0 { TOMBSTONE_FILE_SIZE.0 } else { -sz };
+                            reference.insert(key, (o, nsz));
+                        }
+                    }
+                    assert_eq!(m.delete(id), want);
+                }
+                8 => {
+                    assert_eq!(m.remove(id).is_some(), existing.is_some());
+                    reference.remove(&key);
+                }
+                _ => {
+                    let got = m.get(id).map(|nv| (nv.offset, nv.size.0));
+                    assert_eq!(got, existing.map(|(o, sz)| (offset(o), sz)));
+                }
+            }
+            if step % 5000 == 0 {
+                check(&m, &reference);
+            }
+        }
+        check(&m, &reference);
     }
 }

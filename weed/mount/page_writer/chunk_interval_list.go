@@ -86,6 +86,15 @@ func (list *ChunkWrittenIntervalList) WrittenSize() (writtenByteCount int64) {
 	return
 }
 
+// fileRanges returns the written intervals as file ranges, for a chunk that
+// starts at chunkStart in the file.
+func (list *ChunkWrittenIntervalList) fileRanges(chunkStart int64) (ranges []fileRange) {
+	for t := list.head.next; t != list.tail; t = t.next {
+		ranges = append(ranges, fileRange{start: chunkStart + t.StartOffset, stop: chunkStart + t.stopOffset})
+	}
+	return
+}
+
 // IsContiguouslyWritten reports whether the written bytes form one
 // unbroken run starting at offset 0. Pressure-driven sealing uses this
 // to avoid racing in-flight FUSE writeback on a gap range — sealing a

@@ -9,7 +9,19 @@ import (
 )
 
 func (entry *Entry) IsInRemoteOnly() bool {
-	return len(entry.GetChunks()) == 0 && entry.Remote != nil && entry.Remote.RemoteSize > 0
+	return len(entry.GetChunks()) == 0 && entry.Remote != nil && entry.Remote.RemoteSize > 0 &&
+		!filer_pb.IsRemoteCut(entry.Extended, entry.Remote)
+}
+
+func (entry *Entry) IsInlineFile() bool {
+	return len(entry.Content) > 0 && len(entry.GetChunks()) == 0 && !entry.IsInRemoteOnly()
+}
+
+// sameRemoteObject reports whether two stamps describe the same generation of
+// a remote object.
+func sameRemoteObject(a, b *filer_pb.RemoteEntry) bool {
+	return a != nil && b != nil && a.RemoteETag == b.RemoteETag &&
+		a.RemoteMtime == b.RemoteMtime && a.RemoteSize == b.RemoteSize
 }
 
 // MergeRemoteContentEncoding stamps the remote object's Content-Encoding into the

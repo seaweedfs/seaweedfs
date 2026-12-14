@@ -129,3 +129,93 @@ func TestSTSSessionPolicyEvaluatesRequestConditions(t *testing.T) {
 		})
 	}
 }
+
+// A claim named like a request condition key does not stand in for it when the
+// request leaves it out; principal tags from the session still apply.
+func TestSTSSessionClaimsDoNotFillRequestConditionKeys(t *testing.T) {
+	ctx := context.Background()
+	iamManager := setupGroupsRolesIAMManager(t)
+	s3iam := NewS3IAMIntegration(iamManager, "localhost:8888")
+
+	allowIf := func(bucket, op, key, value string) policy.Statement {
+		return policy.Statement{
+			Effect:    "Allow",
+			Action:    []string{"s3:PutObject"},
+			Resource:  []string{"arn:aws:s3:::" + bucket + "/*"},
+			Condition: map[string]map[string]interface{}{op: {key: value}},
+		}
+	}
+	require.NoError(t, iamManager.CreatePolicy(ctx, "", "ClaimConditionPolicy", &policy.PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []policy.Statement{
+			{Effect: "Allow", Action: []string{"s3:PutObject"}, Resource: []string{"arn:aws:s3:::kms-bucket/*"}},
+			{
+				Effect:    "Deny",
+				Action:    []string{"s3:PutObject"},
+				Resource:  []string{"arn:aws:s3:::kms-bucket/*"},
+				Condition: map[string]map[string]interface{}{"StringNotEquals": {"s3:x-amz-server-side-encryption": "aws:kms"}},
+			},
+			allowIf("tag-bucket", "StringEquals", "s3:RequestObjectTag/team", "data"),
+			allowIf("agent-bucket", "StringEquals", "aws:UserAgent", "trusted-agent"),
+			allowIf("rtag-bucket", "StringEquals", "aws:RequestTag/team", "data"),
+			allowIf("ptag-bucket", "StringEquals", "aws:PrincipalTag/dept", "eng"),
+		},
+	}))
+	require.NoError(t, iamManager.CreateRole(ctx, "", "ClaimConditionRole", &integration.RoleDefinition{
+		RoleName: "ClaimConditionRole",
+		TrustPolicy: &policy.PolicyDocument{
+			Version: "2012-10-17",
+			Statement: []policy.Statement{{
+				Effect:    "Allow",
+				Principal: map[string]interface{}{"Federated": "test-oidc"},
+				Action:    []string{"sts:AssumeRoleWithWebIdentity"},
+			}},
+		},
+		AttachedPolicies: []string{"ClaimConditionPolicy"},
+	}))
+	response, err := iamManager.AssumeRoleWithWebIdentity(ctx, &sts.AssumeRoleWithWebIdentityRequest{
+		RoleArn:          "arn:aws:iam::role/ClaimConditionRole",
+		WebIdentityToken: groupsRolesJWT(t, "claim-user", nil, nil),
+		RoleSessionName:  "claim-session",
+	})
+	require.NoError(t, err)
+	identity, errCode := authenticateSessionToken(t, s3iam, response.Credentials.SessionToken)
+	require.Equal(t, s3err.ErrNone, errCode)
+	claims := map[string]interface{}{
+		"s3:x-amz-server-side-encryption": "aws:kms",
+		"s3:RequestObjectTag/team":        "data",
+		"aws:UserAgent":                   "trusted-agent",
+		"aws:RequestTag/team":             "data",
+		"aws:PrincipalTag/dept":           "eng",
+	}
+	for k, v := range identity.Claims {
+		claims[k] = v
+	}
+	identity.Claims = claims
+
+	tests := []struct {
+		name    string
+		bucket  string
+		headers map[string]string
+		want    s3err.ErrorCode
+	}{
+		{name: "no encryption", bucket: "kms-bucket", want: s3err.ErrAccessDenied},
+		{name: "kms encryption", bucket: "kms-bucket", headers: map[string]string{"X-Amz-Server-Side-Encryption": "aws:kms"}, want: s3err.ErrNone},
+		{name: "no request object tag", bucket: "tag-bucket", want: s3err.ErrAccessDenied},
+		{name: "request object tag", bucket: "tag-bucket", headers: map[string]string{"X-Amz-Tagging": "team=data"}, want: s3err.ErrNone},
+		{name: "no user agent", bucket: "agent-bucket", want: s3err.ErrAccessDenied},
+		{name: "user agent", bucket: "agent-bucket", headers: map[string]string{"User-Agent": "trusted-agent"}, want: s3err.ErrNone},
+		{name: "no request tag", bucket: "rtag-bucket", want: s3err.ErrAccessDenied},
+		{name: "principal tag", bucket: "ptag-bucket", want: s3err.ErrNone},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/"+tt.bucket+"/file.txt", http.NoBody)
+			req.Header.Set("Authorization", "Bearer "+identity.SessionToken)
+			for k, v := range tt.headers {
+				req.Header.Set(k, v)
+			}
+			assert.Equal(t, tt.want, s3iam.AuthorizeAction(ctx, identity, s3_constants.ACTION_WRITE, tt.bucket, "file.txt", req))
+		})
+	}
+}

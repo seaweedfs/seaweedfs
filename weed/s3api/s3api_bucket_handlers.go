@@ -158,6 +158,9 @@ func (s3a *S3ApiServer) bucketVisibleToIdentity(r *http.Request, bucket, owner s
 	if !s3a.iam.isEnabled() {
 		return true
 	}
+	if !identity.allowsPermissionBoundary(r, s3_constants.ACTION_LIST, bucket, "") {
+		return false
+	}
 	if isBucketOwnedByIdentity(owner, identity) {
 		return true
 	}
@@ -626,6 +629,9 @@ func (s3a *S3ApiServer) HeadBucketHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if region := s3err.Region(); region != "" {
+		w.Header().Set(s3err.BucketRegionHeader, region)
+	}
 	writeSuccessResponseEmpty(w, r)
 }
 
@@ -1400,7 +1406,12 @@ func (s3a *S3ApiServer) GetBucketLocationHandler(w http.ResponseWriter, r *http.
 		return
 	}
 
-	writeSuccessResponseXML(w, r, LocationConstraint{})
+	// AWS answers us-east-1 with an empty constraint.
+	location := LocationConstraint{}
+	if region := s3err.Region(); region != "us-east-1" {
+		location.Value = region
+	}
+	writeSuccessResponseXML(w, r, location)
 }
 
 // GetBucketRequestPaymentHandler Get bucket request payment

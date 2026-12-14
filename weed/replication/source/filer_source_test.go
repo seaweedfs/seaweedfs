@@ -426,15 +426,17 @@ func TestReadPartPreservesReplicaFailure(t *testing.T) {
 				w.WriteHeader(tc.status)
 			}))
 			defer failed.Close()
+			failedAddr := strings.TrimPrefix(failed.URL, "http://")
+			goneAddr := strings.TrimPrefix(gone.URL, "http://")
+			// Both filers listen before the replica closes, so neither takes its freed port.
+			filerSources := []*FilerSource{
+				startLookupFiler(t, failedAddr, goneAddr),
+				startLookupFiler(t, goneAddr, failedAddr),
+			}
 			if tc.unreachable {
 				failed.Close()
 			}
-			locations := []string{strings.TrimPrefix(failed.URL, "http://"), strings.TrimPrefix(gone.URL, "http://")}
-			for _, reverse := range []bool{false, true} {
-				if reverse {
-					locations[0], locations[1] = locations[1], locations[0]
-				}
-				filerSource := startLookupFiler(t, locations...)
+			for _, filerSource := range filerSources {
 				_, _, resp, err := filerSource.ReadPart("5617,01abc", 0)
 				if err == nil || !strings.Contains(err.Error(), tc.name) {
 					t.Fatalf("expected replica failure %s, got %v", tc.name, err)

@@ -167,6 +167,15 @@ type ConflictRefusingStore interface {
 	RefusesConflictingCommits() bool
 }
 
+// ExpiredLeftoverStore is implemented by a store whose rows expire on their
+// own and can leave part of an entry behind, as the redis stores leave its
+// name in the parent directory's list.
+type ExpiredLeftoverStore interface {
+	// RemoveExpiredLeftover removes what is left of the entry at fullpath
+	// once its row is gone, and reports whether there was anything.
+	RemoveExpiredLeftover(ctx context.Context, fullpath util.FullPath) (removed bool, err error)
+}
+
 // OverwritingStore is implemented by a store without transactions whose
 // InsertEntry over an existing entry replaces it at once and whole: the stored
 // entry, its expiry, and its listing in the directory. A rename can then write

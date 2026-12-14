@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -199,7 +200,7 @@ func getBucketDataKey(bucketName, keyID string, encryptionContext map[string]str
 	ctx := context.Background()
 	dataKeyResp, err := kmsProvider.GenerateDataKey(ctx, dataKeyReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate bucket data key: %v", err)
+		return nil, fmt.Errorf("failed to generate bucket data key: %w", err)
 	}
 
 	// Cache the data key for future use if cache is available
@@ -251,7 +252,7 @@ func (s3a *S3ApiServer) CreateSSEKMSEncryptedReaderForBucket(r io.Reader, bucket
 		ctx := context.Background()
 		dataKeyResp, err = kmsProvider.GenerateDataKey(ctx, dataKeyReq)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to generate data key: %v", err)
+			return nil, nil, fmt.Errorf("failed to generate data key: %w", err)
 		}
 	}
 
@@ -360,7 +361,7 @@ func CreateSSEKMSDecryptedReader(r io.Reader, sseKey *SSEKMSKey) (io.Reader, err
 	ctx := context.Background()
 	decryptResp, err := kmsProvider.Decrypt(ctx, decryptReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decrypt data key: %v", err)
+		return nil, fmt.Errorf("failed to decrypt data key: %w", err)
 	}
 
 	// Ensure we clear the plaintext data key from memory when done
@@ -417,6 +418,27 @@ func CreateSSEKMSDecryptedReader(r io.Reader, sseKey *SSEKMSKey) (io.Reader, err
 // BuildEncryptionContext creates the encryption context for S3 objects
 func BuildEncryptionContext(bucketName, objectKey string, useBucketKey bool) map[string]string {
 	return kms.BuildS3EncryptionContext(bucketName, objectKey, useBucketKey)
+}
+
+// buildRequestEncryptionContext adds the request's context header to the
+// object's default context and applies the checks the KMS call would apply.
+// The derived aws:s3:arn is kept so a key policy scoped by it cannot be met
+// with another bucket's ARN.
+func buildRequestEncryptionContext(bucketName, objectKey string, useBucketKey bool, contextHeader string) (map[string]string, error) {
+	userContext, err := parseEncryptionContext(contextHeader)
+	if err != nil {
+		return nil, err
+	}
+	encryptionContext := BuildEncryptionContext(bucketName, objectKey, useBucketKey)
+	for k, v := range userContext {
+		if _, derived := encryptionContext[k]; !derived {
+			encryptionContext[k] = v
+		}
+	}
+	if err := validateKMSEncryptionContext(encryptionContext); err != nil {
+		return nil, err
+	}
+	return encryptionContext, nil
 }
 
 // parseEncryptionContext parses the user-provided encryption context from base64 JSON
@@ -633,6 +655,16 @@ func IsSSEKMSRequest(r *http.Request) bool {
 	return sseAlgorithm == s3_constants.SSEAlgorithmKMS
 }
 
+// sseKMSKeyIDOrDefault gives the key an SSE-KMS request or bucket default
+// encrypts with: the AWS managed key when it names none, as in AWS. The copy
+// paths read an empty key ID as no SSE-KMS at all.
+func sseKMSKeyIDOrDefault(keyID string) string {
+	if keyID == "" {
+		return s3_constants.SSEKMSDefaultKeyID
+	}
+	return keyID
+}
+
 // IsSSEKMSEncrypted checks if the metadata indicates SSE-KMS encryption
 func IsSSEKMSEncrypted(metadata map[string][]byte) bool {
 	if metadata == nil {
@@ -653,9 +685,8 @@ func MapKMSErrorToS3Error(err error) s3err.ErrorCode {
 		return s3err.ErrNone
 	}
 
-	// Check if it's a KMS error
-	kmsErr, ok := err.(*kms.KMSError)
-	if !ok {
+	var kmsErr *kms.KMSError
+	if !errors.As(err, &kmsErr) {
 		return s3err.ErrInternalError
 	}
 
@@ -744,28 +775,21 @@ func ParseSSEKMSCopyHeaders(r *http.Request) (destKeyID string, encryptionContex
 	}
 
 	// Get destination KMS key ID
-	destKeyID = r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId)
+	destKeyID = sseKMSKeyIDOrDefault(r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId))
 
-	// Validate key ID if provided
-	if destKeyID != "" && !isValidKMSKeyID(destKeyID) {
+	if !isValidKMSKeyID(destKeyID) {
 		return "", nil, false, fmt.Errorf("invalid KMS key ID: %s", destKeyID)
-	}
-
-	// Parse encryption context if provided
-	if contextHeader := r.Header.Get(s3_constants.AmzServerSideEncryptionContext); contextHeader != "" {
-		contextBytes, decodeErr := base64.StdEncoding.DecodeString(contextHeader)
-		if decodeErr != nil {
-			return "", nil, false, fmt.Errorf("invalid encryption context encoding: %v", decodeErr)
-		}
-
-		if unmarshalErr := json.Unmarshal(contextBytes, &encryptionContext); unmarshalErr != nil {
-			return "", nil, false, fmt.Errorf("invalid encryption context JSON: %v", unmarshalErr)
-		}
 	}
 
 	// Parse bucket key enabled flag
 	if bucketKeyHeader := r.Header.Get(s3_constants.AmzServerSideEncryptionBucketKeyEnabled); bucketKeyHeader != "" {
 		bucketKeyEnabled = strings.ToLower(bucketKeyHeader) == "true"
+	}
+
+	dstBucket, dstObject := s3_constants.GetBucketAndObject(r)
+	encryptionContext, err = buildRequestEncryptionContext(dstBucket, dstObject, bucketKeyEnabled, r.Header.Get(s3_constants.AmzServerSideEncryptionContext))
+	if err != nil {
+		return "", nil, false, &CopyValidationError{Code: s3err.ErrInvalidRequest, Message: err.Error()}
 	}
 
 	return destKeyID, encryptionContext, bucketKeyEnabled, nil
@@ -783,7 +807,7 @@ const (
 	CopyStrategyDecrypt
 	// CopyStrategyReencrypt - Decrypt and re-encrypt (different keys/methods)
 	CopyStrategyReencrypt
-	// CopyStrategyKeyRotation - Same object, different key (metadata-only update)
+	// CopyStrategyKeyRotation - Same object, different key
 	CopyStrategyKeyRotation
 )
 
@@ -855,6 +879,15 @@ func DetermineUnifiedCopyStrategy(state *EncryptionState, srcMetadata map[string
 		srcKeyID, _ := GetSourceSSEKMSInfo(srcMetadata)
 		dstKeyID := r.Header.Get(s3_constants.AmzServerSideEncryptionAwsKmsKeyId)
 		if srcKeyID == dstKeyID {
+			// The source's data key stays bound to its own context and
+			// bucket-key flag, so a copy asking for others re-encrypts.
+			_, dstContext, dstBucketKeyEnabled, err := ParseSSEKMSCopyHeaders(r)
+			if err != nil {
+				return CopyStrategyDirect, err
+			}
+			if !srcSSEKMSStateMatchesDest(srcMetadata, dstContext, dstBucketKeyEnabled) {
+				return CopyStrategyReencrypt, nil
+			}
 			return CopyStrategyDirect, nil
 		}
 	}

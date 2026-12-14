@@ -43,9 +43,10 @@ func (store *ElasticStore) KvGet(ctx context.Context, key []byte) (value []byte,
 	}
 	if searchResult != nil && searchResult.Found {
 		esEntry := &ESKVEntry{}
-		if err := jsoniter.Unmarshal(searchResult.Source, esEntry); err == nil {
-			return esEntry.Value, nil
+		if err := jsoniter.Unmarshal(searchResult.Source, esEntry); err != nil {
+			return value, fmt.Errorf("decode key %q: %w", key, err)
 		}
+		return esEntry.Value, nil
 	}
 	return value, filer.ErrKvNotFound
 }

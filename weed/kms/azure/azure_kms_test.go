@@ -16,6 +16,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/keyvault/azkeys"
 
 	seaweedkms "github.com/seaweedfs/seaweedfs/weed/kms"
@@ -359,5 +360,34 @@ func TestCheckContextEmpty(t *testing.T) {
 	}
 	if err := checkContext(envelope, map[string]string{"k": "v"}); err == nil {
 		t.Fatal("context accepted for an unbound key")
+	}
+}
+
+func TestServiceErrorIsAnInternalFailure(t *testing.T) {
+	p := &AzureKMSProvider{}
+	responseError := func(status int, code, message string) error {
+		body := `{"error":{"code":"` + code + `","message":"` + message + `"}}`
+		req, _ := http.NewRequest(http.MethodPost, "https://myvault.vault.azure.net/keys/k/unwrapkey", nil)
+		return runtime.NewResponseError(&http.Response{
+			StatusCode: status,
+			Status:     http.StatusText(status),
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		})
+	}
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{responseError(http.StatusServiceUnavailable, "ServiceUnavailable", "The service is currently unavailable."), seaweedkms.ErrCodeKMSInternalFailure},
+		{responseError(http.StatusTooManyRequests, "Throttled", "Request was not processed because too many requests were received."), seaweedkms.ErrCodeKMSInternalFailure},
+		{responseError(http.StatusNotFound, "KeyNotFound", "A key with (name/id) k was not found in this key vault."), seaweedkms.ErrCodeNotFoundException},
+		{responseError(http.StatusForbidden, "Forbidden", "The user does not have keys unwrapKey permission."), seaweedkms.ErrCodeAccessDenied},
+	} {
+		got := p.convertAzureError(tc.err, "k").(*seaweedkms.KMSError).Code
+		if got != tc.want {
+			t.Errorf("%v: got %s, want %s", tc.err, got, tc.want)
+		}
 	}
 }

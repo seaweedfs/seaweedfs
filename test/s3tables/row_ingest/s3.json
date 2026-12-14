@@ -1,0 +1,40 @@
+{
+  "identities": [
+    {
+      "name": "admin",
+      "credentials": [{"accessKey": "admin", "secretKey": "admin-secret"}],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    },
+    {
+      "name": "writer",
+      "credentials": [{"accessKey": "writer", "secretKey": "writer-secret"}],
+      "actions": [
+        "s3tables:GetTableData",
+        "s3tables:PutTableData",
+        "s3tables:GetTableMetadataLocation",
+        "s3tables:UpdateTableMetadataLocation",
+        "s3tables:GetChannel"
+      ]
+    },
+    {
+      "name": "partial",
+      "credentials": [{"accessKey": "partial", "secretKey": "partial-secret"}],
+      "actions": [
+        "s3tables:GetTableData",
+        "s3tables:PutTableData",
+        "s3tables:GetTableMetadataLocation",
+        "s3tables:GetTable"
+      ]
+    },
+    {
+      "name": "putonly",
+      "credentials": [{"accessKey": "putonly", "secretKey": "putonly-secret"}],
+      "actions": [
+        "s3tables:GetTableData",
+        "s3tables:PutTableData",
+        "s3tables:GetTableMetadataLocation",
+        "s3tables:UpdateTableMetadataLocation"
+      ]
+    }
+  ]
+}

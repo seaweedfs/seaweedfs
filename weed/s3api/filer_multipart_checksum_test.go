@@ -184,7 +184,7 @@ func TestCompleteMultipartResultChecksumFromEntry(t *testing.T) {
 		s3_constants.ExtChecksumType:      []byte(s3_constants.ChecksumTypeComposite),
 	}}
 
-	result := completeMultipartResult(httptest.NewRequest(http.MethodPost, "/bucket/key", nil), input, "\"etag-1\"", entry)
+	result := (&S3ApiServer{}).completeMultipartResult(httptest.NewRequest(http.MethodPost, "/bucket/key", nil), input, "\"etag-1\"", entry)
 	if result.ChecksumCRC32C != "fx4FQw==-1" {
 		t.Fatalf("ChecksumCRC32C = %q, want %q", result.ChecksumCRC32C, "fx4FQw==-1")
 	}
@@ -224,5 +224,52 @@ func TestMatchesObjectChecksum(t *testing.T) {
 		if got := matchesObjectChecksum(tc.provided, tc.computed); got != tc.want {
 			t.Errorf("matchesObjectChecksum(%q, %q) = %v, want %v", tc.provided, tc.computed, got, tc.want)
 		}
+	}
+}
+
+// Parts of an upload created without an algorithm each hold a CRC64NVME, so
+// the object gets their combination and an object checksum sent with the
+// completion is checked against it.
+func TestCompleteMultipartUploadWithoutAlgorithmCombinesPartCRC64NVME(t *testing.T) {
+	part := makeCRC64NVMEPartEntry([]byte("hello world"))
+	want := string(part.Extended[s3_constants.ExtChecksumValue])
+	for _, tc := range []struct {
+		name   string
+		header string
+		code   s3err.ErrorCode
+	}{
+		{"no object checksum", "", s3err.ErrNone},
+		{"matching object checksum", want, s3err.ErrNone},
+		{"mismatched object checksum", "AAAAAAAAAAA=", s3err.ErrBadDigest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &memCompleteFiler{entries: map[string]map[string]*filer_pb.Entry{}}
+			s3a := newCompleteTestServer(t, f)
+			stored := f.entries[s3a.genUploadsFolder("b")+"/u1"]["0001.part"]
+			stored.Extended[s3_constants.ExtChecksumAlgorithm] = part.Extended[s3_constants.ExtChecksumAlgorithm]
+			stored.Extended[s3_constants.ExtChecksumValue] = part.Extended[s3_constants.ExtChecksumValue]
+
+			r := httptest.NewRequest(http.MethodPost, "/b/a.bin?uploadId=u1", nil)
+			if tc.header != "" {
+				r.Header.Set(s3_constants.AmzChecksumCRC64NVME, tc.header)
+			}
+			input := &s3.CompleteMultipartUploadInput{Bucket: aws.String("b"), Key: aws.String("a.bin"), UploadId: aws.String("u1")}
+			parts := &CompleteMultipartUpload{Parts: []CompletedPart{{PartNumber: 1, ETag: `"5eb63bbbe01eeed093cb22bb8f5acdc3"`}}}
+			output, code := s3a.completeMultipartUpload(r, input, parts)
+			if code != tc.code {
+				t.Fatalf("code = %v, want %v", s3err.GetAPIError(code).Code, s3err.GetAPIError(tc.code).Code)
+			}
+			if code != s3err.ErrNone {
+				return
+			}
+			if output.ChecksumCRC64NVME != want || output.ChecksumType != s3_constants.ChecksumTypeFullObject {
+				t.Errorf("result checksum = %q %q, want %q %s", output.ChecksumCRC64NVME, output.ChecksumType, want, s3_constants.ChecksumTypeFullObject)
+			}
+			entry := f.entries[s3a.bucketDir("b")]["a.bin"]
+			if entry == nil || string(entry.Extended[s3_constants.ExtChecksumValue]) != want ||
+				string(entry.Extended[s3_constants.ExtChecksumType]) != s3_constants.ChecksumTypeFullObject {
+				t.Errorf("object entry = %v, want a FULL_OBJECT CRC64NVME %q", entry, want)
+			}
+		})
 	}
 }

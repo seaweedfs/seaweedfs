@@ -88,6 +88,10 @@ func DoEcDecode(env *Env, topoInfo *master_pb.TopologyInfo, collection string, v
 		}
 	}
 
+	// The target decodes against its own .ecx, and an empty one reads as "no
+	// live entries", which purges every shard below.
+	eligibleTargets = excludeEcIndexStubs(topoInfo, nodeToEcShardsInfo, vid, eligibleTargets)
+
 	// collect ec shards to the server with most space
 	targetNodeLocation, err := collectEcShards(env, nodeToEcShardsInfo, collection, vid, eligibleTargets, dataShards)
 	if err != nil {

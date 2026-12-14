@@ -130,8 +130,9 @@ const (
 
 // S3 Tables action strings for policy evaluation.
 // Source of truth for the operation names: the dispatch switch in
-// weed/s3api/s3tables/handler.go. Keep this list in sync with that switch
-// when operations are added, renamed, or removed.
+// weed/s3api/s3tables/handler.go, plus the actions the row ingestion routes
+// check. Keep this list in sync with them when operations are added, renamed,
+// or removed.
 const (
 	// Table bucket operations
 	S3TABLES_ACTION_CREATE_TABLE_BUCKET = "s3tables:CreateTableBucket"
@@ -184,6 +185,14 @@ const (
 	S3TABLES_ACTION_TAG_RESOURCE           = "s3tables:TagResource"
 	S3TABLES_ACTION_LIST_TAGS_FOR_RESOURCE = "s3tables:ListTagsForResource"
 	S3TABLES_ACTION_UNTAG_RESOURCE         = "s3tables:UntagResource"
+
+	// Row ingestion: PutRows requires all four table data and metadata
+	// location actions, GetChannel its own.
+	S3TABLES_ACTION_GET_TABLE_DATA                 = "s3tables:GetTableData"
+	S3TABLES_ACTION_PUT_TABLE_DATA                 = "s3tables:PutTableData"
+	S3TABLES_ACTION_GET_TABLE_METADATA_LOCATION    = "s3tables:GetTableMetadataLocation"
+	S3TABLES_ACTION_UPDATE_TABLE_METADATA_LOCATION = "s3tables:UpdateTableMetadataLocation"
+	S3TABLES_ACTION_GET_CHANNEL                    = "s3tables:GetChannel"
 
 	// Wildcard for all S3 Tables actions
 	S3TABLES_ACTION_ALL = "s3tables:*"

@@ -1,0 +1,9 @@
+safe_cut want=OK got=OK states=[533 distinct states found] PASS
+mut_no_call_deadline want=violated got=NoLongCall states=[66 distinct states found] PASS
+mut_retry_loses_progress want=violated got=ProgressKept states=[212 distinct states found] PASS
+mut_timeout_renews want=violated got=NoSilentStall states=[220 distinct states found] PASS
+mut_total_cap want=violated got=NoEarlyFail states=[273 distinct states found] PASS
+mut_window_not_reset want=violated got=NoEarlyFail states=[159 distinct states found] PASS
+wit_fail_retry_pub want=violated got=WitFailRetryPub states=[419 distinct states found] PASS
+wit_slow_no_fail want=violated got=WitSlowNoFail states=[318 distinct states found] PASS
+wit_timed_out_then_pub want=violated got=WitTimedOutThenPub states=[389 distinct states found] PASS

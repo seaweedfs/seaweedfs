@@ -607,10 +607,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(provider.cipher_suites.len(), 2);
-        let provider =
-            build_crypto_provider_for(FipsMode::Off, &policy("TLS_CHACHA20_POLY1305_SHA256"))
-                .unwrap();
-        assert_eq!(provider.cipher_suites.len(), 1);
+        let off = build_crypto_provider_for(FipsMode::Off, &policy("TLS_CHACHA20_POLY1305_SHA256"));
+        if seaweed_common::fips::VALIDATED_MODULE {
+            assert!(off.is_err(), "the AWS-LC FIPS module has no ChaCha20");
+        } else {
+            assert_eq!(off.unwrap().cipher_suites.len(), 1);
+        }
     }
 
     #[test]

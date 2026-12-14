@@ -15,6 +15,11 @@ name = "weed_lance_worker"
 name = "weed-worker"
 path = "src/main.rs"
 
+[features]
+# TLS, JWTs, the SSE-S3 envelope and digests on the AWS-LC FIPS 140-3 module.
+# Building it needs CMake and Go.
+fips = ["seaweed-common/fips"]
+
 [dependencies]
 # Helpers the Rust volume server needs as well. A path dependency because
 # the two trees are separate cargo workspaces with no common root manifest.
@@ -59,18 +64,14 @@ tracing-subscriber.workspace = true
 object_store = "0.13"
 bytes = "1"
 moka = { version = "0.12", features = ["sync"] }
-jsonwebtoken = { version = "10", features = ["rust_crypto"] }
+jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
 md-5 = "0.10"
 hex = "0.4"
 base64 = "0.22"
 # The S3 gateway's SSE-S3 envelope: AES-256-GCM wraps keys, AES-256-CTR wraps
 # bytes, HMAC-SHA256 commits them; the filer's volume encryption is AES-256-GCM.
-aes = "0.8"
-ctr = "0.9"
-aes-gcm = "0.10"
-hmac = "0.12"
-sha2 = "0.10"
-hkdf = "0.12"
+# Also the sha256 digest. On the AWS-LC FIPS module in a fips build.
+aws-lc-rs = "1"
 flate2 = "1"
 zstd = "0.13"
 # security.toml and the gRPC TLS weed processes use with it: the client

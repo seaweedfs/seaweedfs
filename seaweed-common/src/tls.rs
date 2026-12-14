@@ -49,7 +49,7 @@ fn fips_kx_groups() -> Vec<&'static dyn SupportedKxGroup> {
     ]
 }
 
-/// Go's `allowedSignatureAlgorithmsFIPS`.
+/// Go's `allowedSignatureAlgorithmsFIPS`. See [`fips_scheme_allowed`].
 pub const FIPS_SIGNATURE_SCHEMES: &[SignatureScheme] = &[
     SignatureScheme::RSA_PSS_SHA256,
     SignatureScheme::ECDSA_NISTP256_SHA256,
@@ -66,6 +66,19 @@ pub const FIPS_SIGNATURE_SCHEMES: &[SignatureScheme] = &[
     SignatureScheme::ECDSA_NISTP521_SHA512,
 ];
 
+/// Whether FIPS mode signs and verifies with `scheme`: Go's list, less ML-DSA
+/// on the AWS-LC FIPS module, whose validation does not cover it.
+pub fn fips_scheme_allowed(scheme: SignatureScheme) -> bool {
+    FIPS_SIGNATURE_SCHEMES.contains(&scheme)
+        && !(fips::VALIDATED_MODULE
+            && matches!(
+                scheme,
+                SignatureScheme::ML_DSA_44
+                    | SignatureScheme::ML_DSA_65
+                    | SignatureScheme::ML_DSA_87
+            ))
+}
+
 /// The certificate key types Go's `isCertificateAllowedFIPS` accepts: RSA,
 /// ECDSA on P-256, P-384 or P-521, Ed25519, and ML-DSA (Go allows ML-DSA for
 /// its native module only). The RSA algorithms rustls verifies with take keys
@@ -81,10 +94,21 @@ const FIPS_CERTIFICATE_KEYS: &[rustls::pki_types::AlgorithmIdentifier] = &[
     alg_id::ML_DSA_87,
 ];
 
+/// Whether FIPS mode verifies certificates with `key`: Go's list, less ML-DSA
+/// on the AWS-LC FIPS module, whose validation does not cover it. Some
+/// rustls-webpki releases report every aws-lc-rs algorithm as FIPS, so
+/// `fips()` alone does not keep ML-DSA out.
+fn fips_certificate_key_allowed(key: rustls::pki_types::AlgorithmIdentifier) -> bool {
+    FIPS_CERTIFICATE_KEYS.contains(&key)
+        && !(fips::VALIDATED_MODULE
+            && [alg_id::ML_DSA_44, alg_id::ML_DSA_65, alg_id::ML_DSA_87].contains(&key))
+}
+
 /// The aws-lc-rs verification algorithms limited to Go's FIPS signature
-/// schemes and certificate keys. With aws-lc-rs's current set that removes
-/// nothing; the filter keeps an algorithm a later rustls adds out of FIPS
-/// mode until Go allows it. Built once, since rustls needs `'static` slices.
+/// schemes and certificate keys, and on the AWS-LC FIPS module to the
+/// approved ones. The filter keeps an algorithm a later rustls adds out of
+/// FIPS mode until Go allows it. Built once, since rustls needs `'static`
+/// slices.
 fn fips_signature_verification_algorithms() -> WebPkiSupportedAlgorithms {
     static ALGORITHMS: OnceLock<WebPkiSupportedAlgorithms> = OnceLock::new();
     *ALGORITHMS.get_or_init(|| {
@@ -92,13 +116,14 @@ fn fips_signature_verification_algorithms() -> WebPkiSupportedAlgorithms {
         let all = default
             .all
             .iter()
-            .filter(|alg| FIPS_CERTIFICATE_KEYS.contains(&alg.public_key_alg_id()))
+            .filter(|alg| fips_certificate_key_allowed(alg.public_key_alg_id()))
+            .filter(|alg| !fips::VALIDATED_MODULE || alg.fips())
             .copied()
             .collect::<Vec<_>>();
         let mapping = default
             .mapping
             .iter()
-            .filter(|(scheme, _)| FIPS_SIGNATURE_SCHEMES.contains(scheme))
+            .filter(|(scheme, _)| fips_scheme_allowed(*scheme))
             .copied()
             .collect::<Vec<_>>();
         WebPkiSupportedAlgorithms {
@@ -110,7 +135,7 @@ fn fips_signature_verification_algorithms() -> WebPkiSupportedAlgorithms {
 
 /// Loads private keys through aws-lc-rs and passes them through
 /// [`restrict_to_fips`], so a FIPS-mode listener or client signs handshakes
-/// only with Go's FIPS signature schemes.
+/// only with the schemes [`fips_scheme_allowed`] accepts.
 #[derive(Debug)]
 struct FipsKeyProvider;
 
@@ -132,12 +157,21 @@ impl KeyProvider for FipsKeyProvider {
     }
 }
 
-/// Wraps `key` so it offers only [`FIPS_SIGNATURE_SCHEMES`], refusing a key
-/// that can sign none of them, such as Ed448, with an error naming its type.
+/// Wraps `key` so it offers only the schemes [`fips_scheme_allowed`] accepts,
+/// refusing a key that can sign none of them, such as Ed448, with an error
+/// naming its type.
 fn restrict_to_fips(key: Arc<dyn SigningKey>) -> Result<Arc<dyn SigningKey>, rustls::Error> {
-    if key.choose_scheme(FIPS_SIGNATURE_SCHEMES).is_none() {
+    if FipsSigningKey(key.clone())
+        .choose_scheme(FIPS_SIGNATURE_SCHEMES)
+        .is_none()
+    {
+        let accepted = if fips::VALIDATED_MODULE {
+            "RSA, ECDSA P-256/P-384/P-521 and Ed25519"
+        } else {
+            "RSA, ECDSA P-256/P-384/P-521, Ed25519 and ML-DSA"
+        };
         return Err(rustls::Error::General(format!(
-            "{} private key is not allowed in FIPS mode, which accepts RSA, ECDSA P-256/P-384/P-521, Ed25519 and ML-DSA keys",
+            "{} private key is not allowed in FIPS mode, which accepts {accepted} keys",
             key_kind(key.algorithm())
         )));
     }
@@ -152,7 +186,7 @@ fn key_kind(algorithm: SignatureAlgorithm) -> String {
     }
 }
 
-/// A signing key that offers only [`FIPS_SIGNATURE_SCHEMES`].
+/// A signing key that offers only the schemes [`fips_scheme_allowed`] accepts.
 #[derive(Debug)]
 struct FipsSigningKey(Arc<dyn SigningKey>);
 
@@ -161,7 +195,7 @@ impl SigningKey for FipsSigningKey {
         let allowed = offered
             .iter()
             .copied()
-            .filter(|scheme| FIPS_SIGNATURE_SCHEMES.contains(scheme))
+            .filter(|scheme| fips_scheme_allowed(*scheme))
             .collect::<Vec<_>>();
         self.0.choose_scheme(&allowed)
     }
@@ -175,9 +209,8 @@ impl SigningKey for FipsSigningKey {
     }
 }
 
-/// The aws-lc-rs provider with Go's FIPS-mode TLS lists applied. It still
-/// runs on the non-validated aws-lc-rs build, so `CryptoProvider::fips()` is
-/// false.
+/// The aws-lc-rs provider with Go's FIPS-mode TLS lists applied.
+/// `CryptoProvider::fips()` is true only in a build with the `fips` feature.
 pub fn fips_provider() -> CryptoProvider {
     let default = aws_lc_rs::default_provider();
     CryptoProvider {
@@ -229,6 +262,8 @@ pub enum InstallError {
     Mode(FipsModeError),
     /// A provider other than this mode's was installed first.
     OtherProvider(FipsMode),
+    /// A `fips` build whose provider for this mode is not FIPS-approved.
+    NotValidated(FipsMode),
 }
 
 impl std::fmt::Display for InstallError {
@@ -239,6 +274,10 @@ impl std::fmt::Display for InstallError {
                 f,
                 "a rustls crypto provider other than the one for FIPS mode {mode} is already installed"
             ),
+            Self::NotValidated(mode) => write!(
+                f,
+                "FIPS mode {mode}: the rustls provider does not run on the AWS-LC FIPS module"
+            ),
         }
     }
 }
@@ -248,13 +287,17 @@ impl std::error::Error for InstallError {}
 /// Records `mode` as this process's FIPS mode and installs its provider as the
 /// rustls process default. Call it once at startup, before anything builds a
 /// TLS configuration; it fails if a different provider got there first, so a
-/// FIPS-mode process never runs on the unfiltered one.
+/// FIPS-mode process never runs on the unfiltered one. In a `fips` build it
+/// also fails if a FIPS mode's provider is not FIPS-approved.
 pub fn install_process_provider(mode: FipsMode) -> Result<(), InstallError> {
     fips::set_process_mode(mode).map_err(InstallError::Mode)?;
     install_default_crypto_provider();
     let installed = CryptoProvider::get_default().ok_or(InstallError::OtherProvider(mode))?;
     if !same_lists(installed, &provider_for(mode)) {
         return Err(InstallError::OtherProvider(mode));
+    }
+    if fips::VALIDATED_MODULE && mode.is_fips() && !installed.fips() {
+        return Err(InstallError::NotValidated(mode));
     }
     Ok(())
 }
@@ -290,6 +333,14 @@ mod tests {
         install_default_crypto_provider();
         install_default_crypto_provider();
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn a_fips_build_runs_the_fips_modes_on_the_validated_module() {
+        for mode in [FipsMode::On, FipsMode::Strict] {
+            assert!(provider_for(mode).fips(), "{mode}");
+        }
     }
 
     #[test]
@@ -375,6 +426,7 @@ mod tests {
         assert!(load(&provider_for(FipsMode::On), ED448_KEY).is_err());
     }
 
+    #[cfg(not(feature = "fips"))]
     #[test]
     fn fips_mode_allows_ml_dsa_as_go_1_27_does() {
         let fips = provider_for(FipsMode::On);
@@ -383,6 +435,32 @@ mod tests {
             ml_dsa
                 .choose_scheme(&[SignatureScheme::ML_DSA_44])
                 .is_some()
+        );
+    }
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn a_fips_build_verifies_no_ml_dsa_certificates() {
+        let ml_dsa = [alg_id::ML_DSA_44, alg_id::ML_DSA_65, alg_id::ML_DSA_87];
+        assert!(
+            fips_provider()
+                .signature_verification_algorithms
+                .all
+                .iter()
+                .all(|alg| !ml_dsa.contains(&alg.public_key_alg_id()))
+        );
+        assert!(ml_dsa.iter().all(|key| !fips_certificate_key_allowed(*key)));
+    }
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn a_fips_build_refuses_ml_dsa_keys_its_module_does_not_cover() {
+        let Err(err) = load(&provider_for(FipsMode::On), ML_DSA_44_KEY) else {
+            panic!("an ML-DSA key loaded in FIPS mode");
+        };
+        assert!(
+            err.to_string().contains("not allowed in FIPS mode"),
+            "{err}"
         );
     }
 
@@ -420,7 +498,11 @@ mod tests {
         let mut schemes = provider
             .signature_verification_algorithms
             .supported_schemes();
-        let mut want = FIPS_SIGNATURE_SCHEMES.to_vec();
+        let mut want = FIPS_SIGNATURE_SCHEMES
+            .iter()
+            .copied()
+            .filter(|scheme| fips_scheme_allowed(*scheme))
+            .collect::<Vec<_>>();
         schemes.sort_by_key(|s| u16::from(*s));
         want.sort_by_key(|s| u16::from(*s));
         assert_eq!(schemes, want);
@@ -429,8 +511,12 @@ mod tests {
                 .signature_verification_algorithms
                 .all
                 .iter()
-                .all(|alg| FIPS_CERTIFICATE_KEYS.contains(&alg.public_key_alg_id()))
+                .all(|alg| fips_certificate_key_allowed(alg.public_key_alg_id()))
         );
+        if fips::VALIDATED_MODULE {
+            assert!(provider.signature_verification_algorithms.fips());
+            return;
+        }
         let default = aws_lc_rs::default_provider();
         assert_eq!(
             default.signature_verification_algorithms.all.len(),

@@ -33,6 +33,9 @@ terraform/
     aws-ha-distributed/   3 masters + 3 volumes (1/AZ) + 2 filers + 1 S3,
                           secure-by-default (mTLS via SSM-delivered certs)
     aws-all-in-one/       single `weed server` instance via core directly
+  provider/      Terraform provider (Go) that manages S3 buckets and their
+                 configuration, IAM and S3 Tables through a running cluster's
+                 S3 and IAM APIs; see provider/README.md.
   test/
     local/         render a cluster with core and run it as real weed processes
                    on 127.0.0.1 (no cloud, no docker), then assert it works

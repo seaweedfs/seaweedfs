@@ -4,6 +4,20 @@
 // returns it for every later write until the database is reopened. Corruption
 // reopens through leveldb.Recover, which drops the damaged blocks; a plain
 // open would load the same table and fail again.
+//
+// Batches larger than the write buffer go through the journal too, whatever
+// the caller's options say. goleveldb otherwise writes such a batch as a
+// transaction, and a failed OpenTransaction or Commit keeps the database write
+// lock: every later write waits for it until the database is closed, and when
+// OpenTransaction failed, so does the Close a reopen begins with. The database
+// then stays stuck after the storage recovers.
+//
+// A journal sync that fails stops the database's writes until the handle has
+// reopened it. goleveldb counts a write's sequence numbers only after its
+// journal record is written and, if the write asks for it, synced, so after a
+// failed sync the record is in the journal and the next write would take the
+// same numbers: the journal replay of the next open drops that write as out of
+// sequence.
 package leveldb_handle
 
 import (
@@ -67,6 +81,7 @@ func OpenFile(path string, o *opt.Options) (*DB, error) {
 }
 
 func Open(stor storage.Storage, o *opt.Options) (*DB, error) {
+	o = withoutBatchTransactions(o)
 	db, err := open(stor, o, nil)
 	if err != nil {
 		return nil, err
@@ -74,9 +89,20 @@ func Open(stor storage.Storage, o *opt.Options) (*DB, error) {
 	return &DB{stor: stor, opts: o, db: db, reopening: make(chan struct{}, 1)}, nil
 }
 
+// withoutBatchTransactions returns a copy of o that writes large batches
+// through the journal; see the package comment.
+func withoutBatchTransactions(o *opt.Options) *opt.Options {
+	c := opt.Options{}
+	if o != nil {
+		c = *o
+	}
+	c.DisableLargeBatchTransaction = true
+	return &c
+}
+
 func open(stor storage.Storage, o *opt.Options, cause error) (*leveldb.DB, error) {
 	if !leveldb_errors.IsCorrupted(cause) {
-		db, err := leveldb.Open(stor, o)
+		db, err := leveldb.Open(&journalGuard{Storage: stor}, o)
 		if !leveldb_errors.IsCorrupted(err) {
 			return db, err
 		}
@@ -84,7 +110,7 @@ func open(stor storage.Storage, o *opt.Options, cause error) (*leveldb.DB, error
 	if err := rebuildDamagedTables(stor, o); err != nil {
 		return nil, err
 	}
-	return leveldb.Recover(stor, o)
+	return leveldb.Recover(&journalGuard{Storage: stor}, o)
 }
 
 func (d *DB) Get(key []byte, ro *opt.ReadOptions) ([]byte, error) {

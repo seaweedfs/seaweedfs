@@ -234,6 +234,9 @@ func (h *Handler) parseDescribeGroupsRequest(data []byte, apiVersion uint16) (*D
 	groupCount := binary.BigEndian.Uint32(data[offset : offset+4])
 	offset += 4
 
+	if uint64(groupCount)*2 > uint64(len(data)-offset) {
+		return nil, fmt.Errorf("group count %d exceeds request size", groupCount)
+	}
 	request.GroupIDs = make([]string, groupCount)
 	for i := uint32(0); i < groupCount; i++ {
 		if offset+2 > len(data) {
@@ -269,6 +272,10 @@ func (h *Handler) parseListGroupsRequest(data []byte, apiVersion uint16) (*ListG
 		offset += 4
 
 		if statesCount > 0 {
+			// entries the data cannot hold stay empty, so one spare is enough
+			if maxStates := uint32(len(data)-offset)/2 + 1; statesCount > maxStates {
+				statesCount = maxStates
+			}
 			request.StatesFilter = make([]string, statesCount)
 			for i := uint32(0); i < statesCount; i++ {
 				if offset+2 > len(data) {

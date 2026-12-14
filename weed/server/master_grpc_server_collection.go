@@ -73,11 +73,14 @@ func (ms *MasterServer) deleteCollection(ctx context.Context, collectionName str
 	if !ok {
 		return nil
 	}
+	ms.announceCollection(collection)
 	normalErr := ms.doDeleteNormalCollection(ctx, collection)
 	ecErr := ms.doDeleteEcCollection(ctx, collectionName)
 	finish(normalErr == nil)
 
 	if normalErr != nil {
+		// the collection stays and takes writes again
+		ms.announceCollection(collection)
 		if ecErr != nil {
 			glog.ErrorfCtx(ctx, "delete collection %s ec shards: %v", collectionName, ecErr)
 		}
@@ -85,6 +88,42 @@ func (ms *MasterServer) deleteCollection(ctx context.Context, collectionName str
 	}
 
 	return ecErr
+}
+
+// announceCollection tells the clients again where the collection's volumes
+// are. While a delete fences the collection they are listed read-only, so a
+// client stops writing there with file ids it was handed before the fence:
+// the master refuses new assigns in the collection then, but the filer's
+// assign pool would go on handing out ids it drew earlier. After a delete that
+// failed they are listed as they are. The volumes are read and sent in one
+// exclusive hold of fenceAnnouncementLock, ordered after the changes broadcast
+// before it and before those broadcast after it.
+func (ms *MasterServer) announceCollection(collection *topology.Collection) {
+	ms.fenceAnnouncementLock.Lock()
+	defer ms.fenceAnnouncementLock.Unlock()
+	announced := make(map[*topology.DataNode]bool)
+	for _, dn := range collection.ListVolumeServers() {
+		if announced[dn] {
+			continue
+		}
+		announced[dn] = true
+		location := &master_pb.VolumeLocation{
+			Url:        dn.Url(),
+			PublicUrl:  dn.PublicUrl,
+			DataCenter: dn.GetDataCenterId(),
+			GrpcPort:   uint32(dn.GrpcPort),
+		}
+		for _, v := range dn.GetVolumes() {
+			if v.Collection == collection.Name {
+				announceVolume(location, uint32(v.Id), v.IsRemote(), v.ReadOnly, v.ReadOnlyCanDelete)
+			}
+		}
+		if len(location.NewVids) == 0 {
+			continue
+		}
+		ms.Topo.MarkFencedVolumesReadOnly(location)
+		ms.broadcastToClients(&master_pb.KeepConnectedResponse{VolumeLocation: location})
+	}
 }
 
 func (ms *MasterServer) doDeleteNormalCollection(ctx context.Context, collection *topology.Collection) error {

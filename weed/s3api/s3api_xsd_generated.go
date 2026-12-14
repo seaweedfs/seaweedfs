@@ -1149,6 +1149,8 @@ type ListEntry struct {
 	Size         int64          `xml:"Size"`
 	Owner        *CanonicalUser `xml:"Owner,omitempty"`
 	StorageClass StorageClass   `xml:"StorageClass"`
+	// UserMetadata is filled by ListObjectsV2 with metadata=true.
+	UserMetadata *ListUserMetadata `xml:"UserMetadata,omitempty"`
 }
 
 func (t *ListEntry) MarshalXML(e *xml.Encoder, start xml.StartElement) error {

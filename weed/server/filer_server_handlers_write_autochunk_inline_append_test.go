@@ -143,7 +143,8 @@ func TestFilerInlineAppendEmptyKeepsInlineContent(t *testing.T) {
 			Crtime:   time.Unix(1, 0),
 			FileSize: uint64(len(oldContent)),
 		},
-		Content: append([]byte(nil), oldContent...),
+		Content:  append([]byte(nil), oldContent...),
+		Extended: contentDigestKeys(),
 	}); err != nil {
 		t.Fatalf("insert inline entry: %v", err)
 	}
@@ -176,6 +177,24 @@ func TestFilerInlineAppendEmptyKeepsInlineContent(t *testing.T) {
 	}
 	if !bytes.Equal(updated.Content, oldContent) || len(updated.Chunks) != 0 || updated.FileSize != uint64(len(oldContent)) {
 		t.Fatalf("empty append changed storage representation: content=%q chunks=%d size=%d", updated.Content, len(updated.Chunks), updated.FileSize)
+	}
+	requireContentDigestKeys(t, updated)
+}
+
+func contentDigestKeys() map[string][]byte {
+	extended := map[string][]byte{}
+	for _, key := range filer_pb.S3ContentDigestKeys {
+		extended[key] = []byte("stored")
+	}
+	return extended
+}
+
+func requireContentDigestKeys(t *testing.T, entry *filer.Entry) {
+	t.Helper()
+	for _, key := range filer_pb.S3ContentDigestKeys {
+		if string(entry.Extended[key]) != "stored" {
+			t.Fatalf("empty append dropped %s: %q", key, entry.Extended[key])
+		}
 	}
 }
 
@@ -635,6 +654,41 @@ func TestFilerChunkAppendStillOffsetsNewChunks(t *testing.T) {
 	if updated.Chunks[0].Offset != 0 || updated.Chunks[0].GetFileIdString() != oldChunk.GetFileIdString() || updated.Chunks[1].Offset != 4 || updated.Chunks[1].GetFileIdString() != newChunk.GetFileIdString() {
 		t.Fatalf("chunk append metadata = %#v, want offsets 0 and 4 with old and new file IDs", updated.Chunks)
 	}
+}
+
+func TestFilerChunkAppendEmptyKeepsContentDigests(t *testing.T) {
+	ctx := context.Background()
+	const filePath = "/chunked.txt"
+	md5 := util.Md5([]byte("old-"))
+	store := newRenameTestStore()
+	f := newRenameTestFiler(t, store)
+	if err := store.InsertEntry(ctx, &filer.Entry{
+		FullPath: util.FullPath(filePath),
+		Attr: filer.Attr{
+			Mtime:    time.Unix(1, 0),
+			Crtime:   time.Unix(1, 0),
+			FileSize: 4,
+			Md5:      md5,
+		},
+		Chunks:   []*filer_pb.FileChunk{{FileId: "1,00000001", Offset: 0, Size: 4}},
+		Extended: contentDigestKeys(),
+	}); err != nil {
+		t.Fatalf("insert chunk-backed entry: %v", err)
+	}
+
+	fs := &FilerServer{filer: f, option: &FilerOption{SaveToFilerLimit: 12, MaxMB: 1}}
+	r := httptest.NewRequest(http.MethodPut, filePath+"?op=append", bytes.NewReader(nil))
+	if _, err, _ := fs.saveMetaData(ctx, r, "chunked.txt", "", &operation.StorageOption{}, 4, nil, nil, 0, nil); err != nil {
+		t.Fatalf("empty append to chunk-backed entry: %v", err)
+	}
+	updated, err := f.FindEntry(ctx, util.FullPath(filePath))
+	if err != nil {
+		t.Fatalf("find updated entry: %v", err)
+	}
+	if !bytes.Equal(updated.Md5, md5) {
+		t.Fatalf("empty append dropped the MD5: %x", updated.Md5)
+	}
+	requireContentDigestKeys(t, updated)
 }
 
 func TestFilerInlineAppendPromotesAtLimit(t *testing.T) {

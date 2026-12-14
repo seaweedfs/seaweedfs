@@ -51,12 +51,33 @@ func (e *StringNotEqualsEvaluator) Evaluate(conditionValue interface{}, contextV
 type StringLikeEvaluator struct{}
 
 func (e *StringLikeEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
-	patterns := normalizeToStringSlice(conditionValue)
-	for _, pattern := range patterns {
-		for _, contextValue := range contextValues {
-			if wildcard.MatchesWildcard(pattern, contextValue) {
+	for _, contextValue := range contextValues {
+		if matchesLikePattern(conditionValue, contextValue) {
+			return true
+		}
+	}
+	return false
+}
+
+// likePatterns holds *Like condition values with their policy variables still
+// unexpanded, so the expanded text is matched literally.
+type likePatterns struct {
+	patterns []string
+	expand   func(string) string
+}
+
+func matchesLikePattern(conditionValue interface{}, contextValue string) bool {
+	if lp, ok := conditionValue.(likePatterns); ok {
+		for _, pattern := range lp.patterns {
+			if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, lp.expand, contextValue, false) {
 				return true
 			}
+		}
+		return false
+	}
+	for _, pattern := range normalizeToStringSlice(conditionValue) {
+		if wildcard.MatchesWildcard(pattern, contextValue) {
+			return true
 		}
 	}
 	return false
@@ -66,12 +87,9 @@ func (e *StringLikeEvaluator) Evaluate(conditionValue interface{}, contextValues
 type StringNotLikeEvaluator struct{}
 
 func (e *StringNotLikeEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
-	patterns := normalizeToStringSlice(conditionValue)
-	for _, pattern := range patterns {
-		for _, contextValue := range contextValues {
-			if wildcard.MatchesWildcard(pattern, contextValue) {
-				return false
-			}
+	for _, contextValue := range contextValues {
+		if matchesLikePattern(conditionValue, contextValue) {
+			return false
 		}
 	}
 	return true
@@ -499,12 +517,9 @@ func (e *ArnEqualsEvaluator) Evaluate(conditionValue interface{}, contextValues 
 type ArnLikeEvaluator struct{}
 
 func (e *ArnLikeEvaluator) Evaluate(conditionValue interface{}, contextValues []string) bool {
-	patterns := normalizeToStringSlice(conditionValue)
-	for _, pattern := range patterns {
-		for _, contextValue := range contextValues {
-			if wildcard.MatchesWildcard(pattern, contextValue) {
-				return true
-			}
+	for _, contextValue := range contextValues {
+		if matchesLikePattern(conditionValue, contextValue) {
+			return true
 		}
 	}
 	return false
@@ -702,12 +717,20 @@ func evaluateConditions(conditions PolicyConditions, contextValues map[string][]
 
 			// Substitute variables in expected values
 			expectedValues := value.Strings()
-			substitutedValues := make([]string, len(expectedValues))
-			for i, v := range expectedValues {
-				substitutedValues[i] = SubstituteVariables(v, contextValues, claims)
+			var conditionValue interface{}
+			if strings.HasSuffix(operator, "Like") {
+				conditionValue = likePatterns{patterns: expectedValues, expand: func(v string) string {
+					return SubstituteVariables(v, contextValues, claims)
+				}}
+			} else {
+				substitutedValues := make([]string, len(expectedValues))
+				for i, v := range expectedValues {
+					substitutedValues[i] = SubstituteVariables(v, contextValues, claims)
+				}
+				conditionValue = substitutedValues
 			}
 
-			if !conditionEvaluator.Evaluate(substitutedValues, contextVals) {
+			if !conditionEvaluator.Evaluate(conditionValue, contextVals) {
 				return false // If any condition fails, the whole condition block fails
 			}
 		}

@@ -108,3 +108,26 @@ func TestSendHeartbeatRejectsAddresslessFirstHeartbeat(t *testing.T) {
 	assert.Zero(t, uint32(ms.Topo.GetMaxVolumeId()))
 	assert.Empty(t, stream.sent)
 }
+
+// The expected-reporter release a single-master weed server or weed mini
+// uses gates only which report lifts the allocation hold: volume servers
+// started beside the embedded one are still admitted and applied.
+func TestSendHeartbeatAdmitsOutsideReporterBesideExpected(t *testing.T) {
+	ms := newLeaderMaster()
+	ms.Topo.RaftServer = admitTestRaftServer{}
+	ms.Topo.ReleaseAllocationOnReport("10.0.0.1:8080")
+
+	stream := &fakeHeartbeatStream{heartbeats: []*master_pb.Heartbeat{{
+		Ip:              "10.0.0.2",
+		Port:            8080,
+		MaxVolumeIdSeen: 7,
+		HasNoVolumes:    true,
+	}}}
+
+	err := ms.SendHeartbeat(stream)
+	if err != nil {
+		assert.NotContains(t, err.Error(), "rejected")
+	}
+	assert.EqualValues(t, 7, ms.Topo.GetMaxVolumeId())
+	assert.NotEmpty(t, stream.sent)
+}

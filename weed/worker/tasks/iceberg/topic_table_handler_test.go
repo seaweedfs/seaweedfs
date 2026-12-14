@@ -135,3 +135,59 @@ func TestTopicTableDetectionEndsWithItsContext(t *testing.T) {
 		t.Fatalf("scan found %+v errors %v, want the stalled read reported", found, scanErrors)
 	}
 }
+
+// A run deletes logs only a grace after its worker first loaded the snapshot
+// holding them, so the run that copied a retired partition's last file may
+// leave them all. Once that snapshot is a grace old, detection proposes the
+// topic again for a run to delete them.
+func TestTopicTableDetectionProposesTheCleanupOfCoveredLogs(t *testing.T) {
+	f := newTopicTableFixture(t, nil)
+	p := partitionOf(gen2, 0, 4096)
+	ts := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	f.fence(p, true)
+	f.writeLog(t, p, ts, entries(0, 5, ts)...)
+	f.writeLog(t, p, ts, entries(5, 9, ts)...)
+	f.writeLog(t, p, ts, entries(9, 12, ts)...)
+	if result := f.copy(t); !result.committed {
+		t.Fatalf("copy %+v", result)
+	}
+	logs := func() int {
+		n := 0
+		for _, entry := range f.fs.listDir(topic.PartitionDir(f.topic, p)) {
+			if _, err := topic.ParseLogFileTime(entry.Name); err == nil {
+				n++
+			}
+		}
+		return n
+	}
+	if n := logs(); n != 3 {
+		t.Fatalf("%d logs right after the copy, want all 3", n)
+	}
+	due := func(now time.Time) string {
+		t.Helper()
+		reason, err := topicTableDueReason(ctx, f.client, f.topic, f.table, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reason
+	}
+	if reason := due(time.Now()); reason != "" {
+		t.Fatalf("due on logs a fresh snapshot holds: %s", reason)
+	}
+	later := time.Now().Add(2 * topictable.LogDeleteGrace)
+	if reason := due(later); !strings.Contains(reason, "log files its table holds") {
+		t.Fatalf("logs a grace-old snapshot holds: due %q", reason)
+	}
+
+	clock := appendClock
+	t.Cleanup(func() { appendClock = clock })
+	appendClock = func() time.Time { return later }
+	f.copy(t)
+	if n := logs(); n != 1 {
+		t.Fatalf("%d logs after the cleanup run, want only the newest", n)
+	}
+	if reason := due(later); reason != "" {
+		t.Fatalf("due after the cleanup run: %s", reason)
+	}
+}

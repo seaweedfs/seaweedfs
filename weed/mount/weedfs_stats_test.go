@@ -1,6 +1,15 @@
 package mount
 
-import "testing"
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
 
 func TestDiskSizes(t *testing.T) {
 	wfs := &WFS{option: &Option{}}
@@ -27,5 +36,81 @@ func TestDiskSizes(t *testing.T) {
 	total, used = wfs.diskSizes()
 	if total != 3000 || used != 2000 {
 		t.Errorf("sizes from a filer without logical support: got %d/%d, want 3000/2000", total, used)
+	}
+}
+
+// statsFiler answers Statistics with total as the total size, once release is
+// closed if it is set.
+type statsFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	calls   atomic.Int32
+	total   uint64
+	release chan struct{}
+}
+
+func (f *statsFiler) Statistics(ctx context.Context, req *filer_pb.StatisticsRequest) (*filer_pb.StatisticsResponse, error) {
+	f.calls.Add(1)
+	if f.release != nil {
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return &filer_pb.StatisticsResponse{TotalSize: f.total}, nil
+}
+
+func statfsBlocks(t *testing.T, wfs *WFS) uint64 {
+	t.Helper()
+	var out fuse.StatfsOut
+	if status := wfs.StatFs(nil, &fuse.InHeader{}, &out); status != fuse.OK {
+		t.Fatalf("statfs: %v", status)
+	}
+	return out.Blocks
+}
+
+// The first statfs waits for the first stats from the filer.
+func TestStatFsWaitsForTheFirstStats(t *testing.T) {
+	filer := &statsFiler{total: 1 << 30}
+	wfs := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, wfs, filer)
+
+	if blocks := statfsBlocks(t, wfs); blocks != (1<<30)/blockSize {
+		t.Fatalf("statfs reported %d blocks, want the filer's %d", blocks, (1<<30)/blockSize)
+	}
+}
+
+// Once it has stats, statfs answers from them while the filer is slow to give
+// newer ones, and asks the filer once, not once per statfs.
+func TestStatFsDoesNotWaitForASlowFiler(t *testing.T) {
+	filer := &statsFiler{total: 1 << 30, release: make(chan struct{})}
+	wfs := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, wfs, filer)
+	wfs.filerCallTimeout = 3 * time.Second
+	// Stats from an earlier refresh, old enough to be refreshed.
+	wfs.stats.TotalSize = 1 << 20
+	wfs.stats.refreshed = true
+
+	start := time.Now()
+	for i := 0; i < 3; i++ {
+		if blocks := statfsBlocks(t, wfs); blocks != (1<<20)/blockSize {
+			t.Fatalf("statfs %d reported %d blocks, want the last known %d", i, blocks, (1<<20)/blockSize)
+		}
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("three statfs took %v: they waited for the filer", took)
+	}
+	waitUntil(t, "the refresh to reach the filer", func() bool { return filer.calls.Load() > 0 })
+
+	close(filer.release)
+	waitUntil(t, "the refreshed stats", func() bool {
+		total, _ := wfs.diskSizes()
+		return total == 1<<30
+	})
+	if blocks := statfsBlocks(t, wfs); blocks != (1<<30)/blockSize {
+		t.Fatalf("statfs after the refresh reported %d blocks, want %d", blocks, (1<<30)/blockSize)
+	}
+	if calls := filer.calls.Load(); calls != 1 {
+		t.Fatalf("%d stats requests reached the filer, want 1", calls)
 	}
 }

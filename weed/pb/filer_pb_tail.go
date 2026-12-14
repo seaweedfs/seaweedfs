@@ -70,7 +70,22 @@ type MetadataFollowOption struct {
 	// never surface on this stream, so without it a pinned event waits for an
 	// unrelated source-stream reconnect (or a restart) to be replayed.
 	Resubscribe <-chan struct{}
+	// decodeOnFiler makes subscriptions ask the filer to decode the persisted
+	// log itself instead of sending its chunks, until the resume position gets
+	// past decodeOnFilerUntilNs, the end of the log files the direct read
+	// failed on. A direct read sets it when a log file's volume lookup got no
+	// answer: looked up through a filer, a volume the master no longer knows
+	// gets that same answer, so the client cannot tell a log file that is gone
+	// from one it could not reach. The filer asks the master itself and skips
+	// only the first.
+	decodeOnFiler        bool
+	decodeOnFilerUntilNs int64
 }
+
+// logFileSpan is how far past the minute a persisted log file is named for its
+// entries can reach: that minute plus one flush interval
+// (filer.LogFlushInterval), as the filer's logFileMayContainAfter reckons.
+const logFileSpan = 2 * time.Minute
 
 // ErrResubscribe ends a metadata follow when the consumer asked for the
 // stream to drop so the reconnect replays what the resume watermark pins.
@@ -131,6 +146,10 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 		} else {
 			subscribeCtx = security.WithMetadataSubscriptionCredentials(subscribeCtx, option.FilerJwtProvider)
 		}
+		if option.decodeOnFiler && sinceNs > option.decodeOnFilerUntilNs {
+			option.decodeOnFiler, option.decodeOnFilerUntilNs = false, 0
+		}
+		directRead := option.LogFileReaderFn != nil && !option.decodeOnFiler
 		stream, err := client.SubscribeMetadata(subscribeCtx, &filer_pb.SubscribeMetadataRequest{
 			ClientName:                   option.ClientName,
 			PathPrefix:                   option.PathPrefix,
@@ -142,7 +161,7 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 			ClientEpoch:                  option.ClientEpoch,
 			UntilNs:                      option.StopTsNs,
 			ClientSupportsBatching:       true,
-			ClientSupportsMetadataChunks: option.LogFileReaderFn != nil,
+			ClientSupportsMetadataChunks: directRead,
 			ClientSupportsIdleHeartbeat:  option.OnIdleHeartbeat != nil,
 		})
 		if err != nil {
@@ -295,6 +314,12 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 				},
 				processEventFn, progressFn)
 			if readErr != nil {
+				if errors.Is(readErr, ErrLookupUnanswered) {
+					option.decodeOnFiler = true
+					for _, ref := range pendingRefs {
+						option.decodeOnFilerUntilNs = max(option.decodeOnFilerUntilNs, ref.FileTsNs+int64(logFileSpan))
+					}
+				}
 				return fmt.Errorf("%w: %w", ErrLogFileRead, readErr)
 			}
 			// lastTs is the last settled entry's own timestamp; never rewind

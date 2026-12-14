@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use lance::dataset::scanner::ColumnOrdering;
 use lance::dataset::transaction::Operation;
@@ -45,6 +45,85 @@ const MAX_ROWS_PER_FILE_FLOOR: i64 = 1024;
 const MAX_ROWS_PER_FILE_CEILING: i64 = 16_777_216;
 
 const BYTES_PER_MB: u64 = 1024 * 1024;
+
+/// Why a table must not be sorted: a sort commits an overwrite that drops
+/// every index, and a text-search field's index would be rebuilt from
+/// scratch while its queries scan every row.
+pub fn refuses(dataset: &lance::Dataset) -> Option<&'static str> {
+    (!crate::text_index::fields_of(dataset).is_empty())
+        .then_some("the table has text-search fields")
+}
+
+/// Table config a sort's overwrite commits with: the version it checked for
+/// text-search fields. Lance lets an overwrite commit over a concurrent
+/// schema-only change, so a field requested after the check is gone from
+/// the sort's version; the entry stays until the fields are requested again.
+pub const TEXT_FIELDS_CHECKED_KEY: &str = "seaweedfs.sort.text_fields_checked";
+
+/// The record a sort's overwrite commits of the version it checked, for an
+/// S3 Vectors index: no other table has text-search fields.
+fn text_check_record(id: &[String], checked: u64) -> Option<(String, String)> {
+    crate::jobs::vector_index::is_vector_table(id)
+        .then(|| (TEXT_FIELDS_CHECKED_KEY.to_string(), checked.to_string()))
+}
+
+/// Why `dataset` must not be sorted now, after applying the record an
+/// earlier sort's overwrite left, so a second sort neither overwrites it nor
+/// drops the fields it restores.
+pub async fn sort_refusal(dataset: &mut lance::Dataset) -> Result<Option<&'static str>> {
+    recover_text_fields(dataset).await?;
+    Ok(refuses(dataset))
+}
+
+/// Requests again the text-search fields a sort's overwrite dropped and
+/// clears the record the overwrite left: right after the sort, or on a later
+/// pass when the worker stopped first. Returns whether there was a record.
+pub async fn recover_text_fields(dataset: &mut lance::Dataset) -> Result<bool> {
+    let Some(checked) = dataset
+        .config()
+        .get(TEXT_FIELDS_CHECKED_KEY)
+        .and_then(|v| v.parse::<u64>().ok())
+    else {
+        return Ok(false);
+    };
+    let mut after: Vec<u64> = dataset
+        .versions()
+        .await?
+        .iter()
+        .map(|v| v.version)
+        .filter(|v| *v > checked)
+        .collect();
+    after.sort_unstable();
+    // The sort's commit is the first version after the check carrying it.
+    let mut ours = None;
+    for version in after {
+        let at = dataset.checkout_version(version).await?;
+        if at.config().get(TEXT_FIELDS_CHECKED_KEY) == Some(&checked.to_string()) {
+            ours = Some(version);
+            break;
+        }
+    }
+    dataset.checkout_latest().await?;
+    if let Some(ours) = ours.filter(|ours| *ours > checked + 1) {
+        let prior = dataset.checkout_version(ours - 1).await?;
+        let present: std::collections::HashSet<String> = crate::text_index::fields_of(dataset)
+            .into_iter()
+            .map(|f| f.key)
+            .collect();
+        let lost: Vec<(String, String)> = crate::text_index::fields_of(&prior)
+            .into_iter()
+            .filter(|f| f.status().is_some() && !present.contains(&f.key))
+            .map(|f| (f.key, f.language))
+            .collect();
+        if !lost.is_empty() {
+            crate::text_index::apply(dataset, &lost, &[]).await?;
+        }
+    }
+    dataset
+        .update_config([(TEXT_FIELDS_CHECKED_KEY, None)])
+        .await?;
+    Ok(true)
+}
 
 /// Rewrites a table so its rows are stored in the order its fields declare,
 /// which is what lets a range scan read a few files instead of all of them.
@@ -214,6 +293,13 @@ impl JobHandler for SortHandler {
                 }
             };
 
+            if let Some(reason) = refuses(&table.dataset) {
+                if let Some(counters) = &self.metrics {
+                    counters.worker.object_skipped(JOB_TYPE, "text_search");
+                }
+                tracing::info!("sort detection: skipping {encoded}: {reason}");
+                continue;
+            }
             let config = table.dataset.config().clone();
             let spec = match resolve(
                 config.get(DECLARED_FIELDS_KEY).map(String::as_str),
@@ -343,7 +429,10 @@ impl JobHandler for SortHandler {
         // Re-resolve rather than trusting what detection saw: the table may have
         // been repointed, its declared order changed, and the vended credentials
         // have expired.
-        let table = dataset::open(&client, &id, &storage).await?;
+        let mut table = dataset::open(&client, &id, &storage).await?;
+        if let Some(reason) = sort_refusal(&mut table.dataset).await? {
+            bail!("{} not sorted: {reason}", id.join("/"));
+        }
         let before = table.stats().await?;
         let config = table.dataset.config().clone();
         let spec = resolve(
@@ -421,10 +510,27 @@ impl JobHandler for SortHandler {
             }
         }
 
-        let sorted = CommitBuilder::new(WriteDestination::Dataset(destination))
+        // A text-search field may have been added while the scan ran, and the
+        // overwrite would drop it.
+        let mut latest = (*destination).clone();
+        latest.checkout_latest().await?;
+        if let Some(reason) = refuses(&latest) {
+            bail!("{} not sorted: {reason}", id.join("/"));
+        }
+        if let Operation::Overwrite {
+            config_upsert_values: Some(values),
+            ..
+        } = &mut transaction.operation
+        {
+            values.extend(text_check_record(&id, latest.version().version));
+        }
+        let mut sorted = CommitBuilder::new(WriteDestination::Dataset(destination))
             .execute(transaction)
             .await
             .context("commit the sorted rewrite")?;
+        recover_text_fields(&mut sorted)
+            .await
+            .context("request again the text-search fields the sort overwrote")?;
 
         if let Some(counters) = &self.metrics {
             counters.rows_sorted.inc_by(before.rows as u64);
@@ -477,5 +583,134 @@ impl JobHandler for SortHandler {
             ..Default::default()
         })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TEXT_FIELDS_CHECKED_KEY, recover_text_fields};
+    use crate::metadata_index::tests::lifecycle::table;
+    use crate::text_index;
+    use lance::Dataset;
+    use lance::dataset::transaction::Operation;
+    use lance::dataset::write::{CommitBuilder, InsertBuilder};
+    use lance::dataset::{WriteDestination, WriteMode, WriteParams};
+    use std::sync::Arc;
+
+    /// Commits what a sort's overwrite commits after checking `checked`,
+    /// without its restore: a worker that stopped right after the commit.
+    async fn overwrite_checked_at(dataset: &Dataset, checked: u64) -> Dataset {
+        let rows = dataset
+            .checkout_version(checked)
+            .await
+            .unwrap()
+            .scan()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let mut latest = dataset.clone();
+        latest.checkout_latest().await.unwrap();
+        let destination = Arc::new(latest);
+        let mut transaction = InsertBuilder::new(WriteDestination::Dataset(destination.clone()))
+            .with_params(&WriteParams {
+                mode: WriteMode::Overwrite,
+                ..Default::default()
+            })
+            .execute_uncommitted(vec![rows])
+            .await
+            .unwrap();
+        let Operation::Overwrite {
+            config_upsert_values,
+            ..
+        } = &mut transaction.operation
+        else {
+            panic!("not an overwrite");
+        };
+        *config_upsert_values = Some(
+            [(TEXT_FIELDS_CHECKED_KEY.to_string(), checked.to_string())]
+                .into_iter()
+                .collect(),
+        );
+        CommitBuilder::new(WriteDestination::Dataset(destination))
+            .execute(transaction)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_field_requested_during_a_sort_is_requested_again_after_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let checked = dataset.version().version;
+        text_index::update(&mut dataset, &[("author".into(), String::new())], &[])
+            .await
+            .unwrap();
+        let mut sorted = overwrite_checked_at(&dataset, checked).await;
+        assert!(text_index::fields_of(&sorted).is_empty());
+        assert_eq!(
+            crate::metadata_index::recovery_floor(&sorted),
+            Some(checked)
+        );
+
+        assert!(recover_text_fields(&mut sorted).await.unwrap());
+        let fields = text_index::fields_of(&sorted);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].key, "author");
+        assert_eq!(fields[0].status(), Some(text_index::BUILDING));
+        assert!(!sorted.config().contains_key(TEXT_FIELDS_CHECKED_KEY));
+        assert!(!recover_text_fields(&mut sorted).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_change_waits_for_the_fields_a_sort_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let checked = dataset.version().version;
+        text_index::update(&mut dataset, &[("author".into(), String::new())], &[])
+            .await
+            .unwrap();
+        let mut sorted = overwrite_checked_at(&dataset, checked).await;
+        let ten: Vec<(String, String)> = (0..text_index::MAX_FIELDS)
+            .map(|i| (format!("k{i}"), String::new()))
+            .collect();
+        assert!(text_index::update(&mut sorted, &ten, &[]).await.is_err());
+        let fields = text_index::fields_of(&sorted);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].key, "author");
+        assert!(!sorted.config().contains_key(TEXT_FIELDS_CHECKED_KEY));
+    }
+
+    #[tokio::test]
+    async fn a_second_sort_applies_the_record_first_and_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dataset = table(&dir, 1).await;
+        let checked = dataset.version().version;
+        text_index::update(&mut dataset, &[("author".into(), String::new())], &[])
+            .await
+            .unwrap();
+        let mut sorted = overwrite_checked_at(&dataset, checked).await;
+        assert_eq!(super::refuses(&sorted), None);
+        assert!(super::sort_refusal(&mut sorted).await.unwrap().is_some());
+        assert!(!sorted.config().contains_key(TEXT_FIELDS_CHECKED_KEY));
+        assert_eq!(text_index::fields_of(&sorted)[0].key, "author");
+    }
+
+    #[test]
+    fn only_a_vector_index_records_its_text_check() {
+        let id = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        assert!(super::text_check_record(&id(&["b", "vector", "i"]), 7).is_some());
+        assert!(super::text_check_record(&id(&["warehouse", "sales", "orders"]), 7).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_sort_with_nothing_between_requests_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dataset = table(&dir, 1).await;
+        let checked = dataset.version().version;
+        let mut sorted = overwrite_checked_at(&dataset, checked).await;
+        let version = sorted.version().version;
+        assert!(recover_text_fields(&mut sorted).await.unwrap());
+        assert!(text_index::fields_of(&sorted).is_empty());
+        assert_eq!(sorted.version().version, version + 1);
     }
 }

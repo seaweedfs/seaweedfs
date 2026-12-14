@@ -1,7 +1,10 @@
 package lock_manager
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -32,6 +35,49 @@ type DistributedLockManager struct {
 	RetryTransferFn func(string)
 	// Tests set this before concurrent use, to observe admission contention.
 	onMutationWait func(string)
+
+	// releases wakes the acquisitions LockWaiting holds for a key at its
+	// release on this node.
+	releasesMu sync.Mutex
+	releases   map[string]*releaseWatch
+}
+
+type releaseWatch struct {
+	released chan struct{}
+	watchers int
+}
+
+// watchRelease returns a channel closed at key's next release here, and the
+// function that stops watching.
+func (dlm *DistributedLockManager) watchRelease(key string) (<-chan struct{}, func()) {
+	dlm.releasesMu.Lock()
+	defer dlm.releasesMu.Unlock()
+	if dlm.releases == nil {
+		dlm.releases = make(map[string]*releaseWatch)
+	}
+	w := dlm.releases[key]
+	if w == nil {
+		w = &releaseWatch{released: make(chan struct{})}
+		dlm.releases[key] = w
+	}
+	w.watchers++
+	return w.released, func() {
+		dlm.releasesMu.Lock()
+		defer dlm.releasesMu.Unlock()
+		if w.watchers--; w.watchers == 0 && dlm.releases[key] == w {
+			delete(dlm.releases, key)
+		}
+	}
+}
+
+// signalRelease wakes the acquisitions waiting for key.
+func (dlm *DistributedLockManager) signalRelease(key string) {
+	dlm.releasesMu.Lock()
+	defer dlm.releasesMu.Unlock()
+	if w := dlm.releases[key]; w != nil {
+		close(w.released)
+		delete(dlm.releases, key)
+	}
 }
 
 func NewDistributedLockManager(host pb.ServerAddress) *DistributedLockManager {
@@ -64,6 +110,59 @@ func (dlm *DistributedLockManager) LockWithTimeout(key string, expiredAtNs int64
 	if err == nil && renewToken != "" {
 		dlm.replicateToBackup(key, leaseExpires, renewToken, token, owner, generation, seq, false)
 	}
+	return
+}
+
+// MaxLockWait bounds the wait LockWaiting grants one request.
+const MaxLockWait = 5 * time.Second
+
+// LockWaiting is LockWithTimeout counting the lease from the attempt that
+// answers. A new acquisition that finds key owned by another tries again
+// each time the holder releases key here or its lease runs out, until wait,
+// at most MaxLockWait, has passed or ctx ends. A waiter woken here takes the
+// lock before its releasing holder can ask again, so a holder that keeps
+// coming back cannot starve the clients polling for it.
+func (dlm *DistributedLockManager) LockWaiting(ctx context.Context, key string, lease time.Duration, token string, owner string, wait time.Duration) (lockOwner string, renewToken string, generation int64, movedTo pb.ServerAddress, err error) {
+	deadline := time.Now().Add(min(wait, MaxLockWait))
+	for {
+		released, unwatch := dlm.watchRelease(key)
+		lockOwner, renewToken, generation, movedTo, err = dlm.LockWithTimeout(key, time.Now().Add(lease).UnixNano(), token, owner)
+		next := time.Until(deadline)
+		if token != "" || !errors.Is(err, LockAlreadyOwned) || next <= 0 {
+			unwatch()
+			return
+		}
+		if held, found := dlm.lockManager.GetLock(key); found {
+			next = min(next, time.Until(time.Unix(0, held.ExpiredAtNs))+time.Millisecond)
+		}
+		timer := time.NewTimer(max(next, time.Millisecond))
+		select {
+		case <-released:
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		timer.Stop()
+		unwatch()
+		if ctx.Err() != nil {
+			return
+		}
+	}
+}
+
+// WithLock runs fn while token's acquisition holds key on this primary. fn runs
+// under key's mutation gate, so the lease cannot be renewed, released, granted
+// anew or handed off until it returns. When another filer is the primary,
+// movedTo names it and fn does not run.
+func (dlm *DistributedLockManager) WithLock(key, token string, fn func()) (movedTo pb.ServerAddress, err error) {
+	mutation := dlm.acquireMutation(key)
+	defer dlm.mutations.ReleaseLock(key, mutation)
+	if movedTo, err = dlm.serverLocked(key); err != nil || movedTo != "" {
+		return
+	}
+	if err = dlm.lockManager.checkHeld(key, token); err != nil {
+		return
+	}
+	fn()
 	return
 }
 
@@ -117,6 +216,7 @@ func (dlm *DistributedLockManager) Unlock(key string, token string) (movedTo pb.
 	released, err := dlm.lockManager.Unlock(key, token)
 	if released != nil {
 		dlm.replicateToBackup(key, released.ExpiredAtNs, released.Token, "", released.Owner, released.Generation, released.Seq, true)
+		dlm.signalRelease(key)
 	}
 	return
 }
@@ -235,6 +335,8 @@ func (dlm *DistributedLockManager) transferToOwnerLocked(key string) (owner pb.S
 		dlm.lockManager.PromoteLock(key)
 	} else if currentPrimary == primary {
 		dlm.lockManager.finishTransfer(key, transferred.Token, currentBackup == dlm.Host)
+		// the waiters here learn the lease moved
+		dlm.signalRelease(key)
 	} else {
 		return "", LockHandoffPending
 	}

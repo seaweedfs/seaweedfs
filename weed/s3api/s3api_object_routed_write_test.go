@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -601,7 +602,7 @@ func TestRoutedMultipartFinalize(t *testing.T) {
 	chunks := []*filer_pb.FileChunk{{FileId: "1,01637037d6"}}
 	_, code := s3a.routedMultipartFinalize(owner, "b", "obj", false, "/buckets/b/obj.versions", "v_1", chunks, func(entry *filer_pb.Entry) {
 		entry.Extended = map[string][]byte{s3_constants.SeaweedFSUploadId: []byte("up1")}
-	}, "up1", clause(filer_pb.WriteCondition_IF_NOT_EXISTS))
+	}, "up1", clause(filer_pb.WriteCondition_IF_NOT_EXISTS), nil)
 	if code != s3err.ErrNone {
 		t.Fatalf("routedMultipartFinalize = %v", code)
 	}
@@ -657,6 +658,32 @@ func TestRoutedMultipartFinalize(t *testing.T) {
 	}
 }
 
+// A routed mkfile the filer refuses keeps the refusal's sentinel, so callers
+// map it as they map the same refusal from CreateEntry.
+func TestRoutedMkFileKeepsFilerErrorCode(t *testing.T) {
+	firstMutation := int32(0)
+	fake := &fakeTxnFiler{resp: &filer_pb.ObjectTransactionResponse{
+		Error:          "mutation 0: entry name too long",
+		ErrorCode:      filer_pb.FilerError_ENTRY_NAME_TOO_LONG,
+		FailedMutation: &firstMutation,
+	}}
+	owner := startFakeFiler(t, fake)
+	s3a := &S3ApiServer{
+		option: &S3ApiServerOption{
+			BucketsPath:    "/buckets",
+			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+	}
+
+	_, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, nil, nil, "")
+	if !errors.Is(err, filer_pb.ErrEntryNameTooLong) {
+		t.Fatalf("writeMultipartObject returned %v, want ErrEntryNameTooLong", err)
+	}
+	if code := filerErrorToS3Error(err); code != s3err.ErrKeyTooLongError {
+		t.Fatalf("filerErrorToS3Error(%v) = %v, want KeyTooLongError", err, code)
+	}
+}
+
 // A non-versioned multipart completion removes .uploads/<id> metadata-only in
 // the same transaction as the object's PUT.
 func TestWriteMultipartObjectRemovesUploadDir(t *testing.T) {
@@ -669,10 +696,10 @@ func TestWriteMultipartObjectRemovesUploadDir(t *testing.T) {
 		},
 	}
 
-	if removal, err := s3a.routedUploadRemoval(context.Background(), "", "/buckets/b/.uploads/up1", "b", "o", "up1", &multipartCompletionState{}); removal != nil || err != nil {
+	if removal, err := s3a.routedUploadRemoval("", "/buckets/b/.uploads/up1", "b", "up1", nil); removal != nil || err != nil {
 		t.Fatalf("unrouted write should not carry the removal, got %+v, %v", removal, err)
 	}
-	removal, err := s3a.routedUploadRemoval(context.Background(), owner, "/buckets/b/.uploads/up1", "b", "o", "up1", &multipartCompletionState{})
+	removal, err := s3a.routedUploadRemoval(owner, "/buckets/b/.uploads/up1", "b", "up1", nil)
 	if err != nil {
 		t.Fatalf("routedUploadRemoval: %v", err)
 	}

@@ -85,10 +85,31 @@ func TestMarkVolumeReadonlyCanDelete(t *testing.T) {
 	require.Error(t, err, "plain readonly must reject deletes")
 
 	// -writable clears the state again.
-	require.NoError(t, store2.MarkVolumeWritable(vid))
+	require.NoError(t, store2.MarkVolumeWritable(vid, false))
 	require.False(t, v2.IsReadOnly())
-	_, err = store2.WriteVolumeNeedle(vid, newRandomNeedle(5), true, false)
+	n5 := newRandomNeedle(5)
+	_, err = store2.WriteVolumeNeedle(vid, n5, true, false)
 	require.NoError(t, err)
+
+	// The master's transient canDelete mark keeps a strict freeze it raced,
+	// but still applies to a writable volume.
+	require.NoError(t, store2.MarkVolumeReadonly(vid, false, false))
+	require.NoError(t, store2.MarkVolumeReadonly(vid, true, false))
+	require.True(t, v2.noWriteOrDelete)
+	require.False(t, v2.noWriteCanDelete)
+	_, err = store2.DeleteVolumeNeedle(vid, n5, false)
+	require.Error(t, err, "the strict freeze must keep rejecting deletes")
+	require.NoError(t, store2.MarkVolumeWritable(vid, false))
+	require.NoError(t, store2.MarkVolumeReadonly(vid, true, false))
+	require.False(t, v2.noWriteOrDelete)
+	require.True(t, v2.noWriteCanDelete)
+
+	// The master's quarantine lift clears that mark but keeps a strict freeze.
+	require.NoError(t, store2.MarkVolumeWritable(vid, true))
+	require.False(t, v2.IsReadOnly())
+	require.NoError(t, store2.MarkVolumeReadonly(vid, false, false))
+	require.ErrorIs(t, store2.MarkVolumeWritable(vid, true), ErrVolumeStrictReadOnly)
+	require.True(t, v2.noWriteOrDelete)
 	store2.Close()
 }
 

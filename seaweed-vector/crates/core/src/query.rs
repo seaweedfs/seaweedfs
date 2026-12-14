@@ -61,6 +61,18 @@ pub struct Hit {
     pub row_id: u64,
 }
 
+/// Sets `filter` on `scanner` as a vector search does: JSONPath functions
+/// swapped and conjuncts on ready indexed keys answered by their columns.
+pub fn apply_filter(
+    dataset: &Dataset,
+    scanner: &mut lance::dataset::scanner::Scanner,
+    filter: &str,
+) -> Result<()> {
+    let ready = crate::indexed_filter::ready_columns(dataset);
+    crate::filter::apply(scanner, filter, &ready)?;
+    Ok(())
+}
+
 /// Exact top-K over every fragment, ignoring any index.
 pub async fn flat(dataset: &Dataset, table: &VectorTable, query: &Query) -> Result<Vec<Hit>> {
     run(scanner(dataset, table, query, false, None).await?.0, table).await
@@ -78,7 +90,7 @@ pub async fn flat(dataset: &Dataset, table: &VectorTable, query: &Query) -> Resu
 /// they are scored exactly to begin with. The decision is per scope, so
 /// exact answers of several scopes merge into the exact answer.
 pub async fn ann(dataset: &Dataset, table: &VectorTable, query: &Query) -> Result<Vec<Hit>> {
-    ann_with_scope(dataset, table, query, None).await
+    ann_with_scope(dataset, table, query, None, query.k).await
 }
 
 #[derive(Debug)]
@@ -139,7 +151,7 @@ pub async fn indexed_only(
         };
     }
     let eligible: Vec<u64> = eligible.iter().map(u64::from).collect();
-    let hits = ann_with_scope(dataset, table, query, Some(&eligible)).await?;
+    let hits = ann_with_scope(dataset, table, query, Some(&eligible), query.k).await?;
     Ok((hits, excluded))
 }
 
@@ -179,12 +191,16 @@ async fn indexed_fragments(
     Ok(covered)
 }
 
-/// ANN and exact fallbacks restricted to the supplied fragments.
+/// ANN and exact fallbacks restricted to the supplied fragments. It fetches
+/// `query.k` rows but falls back to exact scoring only when a prefilter leaves
+/// fewer than `needed`, so a caller fetching past its cut to see a tie there
+/// does not pay an exact scan for the extra rows.
 pub async fn ann_with_scope(
     dataset: &Dataset,
     table: &VectorTable,
     query: &Query,
     restriction: Option<&[u64]>,
+    needed: usize,
 ) -> Result<Vec<Hit>> {
     if few_indexed_matches(dataset, table, query, restriction).await? {
         return exact_in_scope(dataset, table, query, restriction).await;
@@ -193,7 +209,7 @@ pub async fn ann_with_scope(
     let hits = run(scanner, table).await?;
     let short_prefilter = (query.filter.is_some() || restriction.is_some())
         && !query.postfilter
-        && hits.len() < query.k;
+        && hits.len() < needed;
     if indexed && (short_prefilter || hits.iter().any(|h| !h.distance.is_finite())) {
         return exact_in_scope(dataset, table, query, restriction).await;
     }
@@ -350,8 +366,7 @@ async fn scanner(
         .use_index(use_index)
         .with_row_id();
     if let Some(filter) = &query.filter {
-        let ready = crate::indexed_filter::ready_columns(dataset);
-        crate::filter::apply(&mut scanner, filter, &ready)?;
+        apply_filter(dataset, &mut scanner, filter)?;
         scanner.prefilter(!query.postfilter);
     }
     // An explicitly empty segment list searches no index, so there is

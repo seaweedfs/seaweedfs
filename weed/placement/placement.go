@@ -20,6 +20,9 @@ type PlacementPreference struct {
 	// Exclude names nodes already spoken for by the same plan, so a caller
 	// placing several copies does not stack them on one node.
 	Exclude map[string]bool
+	// Busy names nodes the caller is copying into right now. Within a locality
+	// tier they rank after idle nodes, but stay candidates.
+	Busy map[string]bool
 	// Accept rejects candidates the caller cannot use for reasons placement does
 	// not model -- replica placement rules, a node already holding the volume.
 	// It receives the candidate's rack and data center because the constraints
@@ -65,6 +68,7 @@ func PickTarget(topo *master_pb.TopologyInfo, pref PlacementPreference) *master_
 	type candidate struct {
 		node     *node
 		locality int // 0 same rack, 1 same dc, 2 elsewhere
+		busy     bool
 		bytes    uint64
 		hasBytes bool
 		slots    int64
@@ -82,7 +86,7 @@ func PickTarget(topo *master_pb.TopologyInfo, pref PlacementPreference) *master_
 		if pref.Accept != nil && !pref.Accept(n.info, n.dc, n.rack) {
 			continue
 		}
-		c := candidate{node: n}
+		c := candidate{node: n, busy: pref.Busy[n.info.Id]}
 		c.bytes, c.hasBytes = d.DiskFreeBytes, d.DiskTotalBytes != 0
 		c.slots = d.MaxVolumeCount - d.VolumeCount
 		switch {
@@ -116,6 +120,9 @@ func PickTarget(topo *master_pb.TopologyInfo, pref PlacementPreference) *master_
 		a, b := candidates[i], candidates[j]
 		if a.locality != b.locality {
 			return a.locality < b.locality
+		}
+		if a.busy != b.busy {
+			return !a.busy
 		}
 		if byBytes && a.bytes != b.bytes {
 			return a.bytes > b.bytes

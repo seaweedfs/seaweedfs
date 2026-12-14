@@ -1756,8 +1756,10 @@ func (*VolumeMarkReadonlyResponse) Descriptor() ([]byte, []int) {
 }
 
 type VolumeMarkWritableRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	VolumeId      uint32                 `protobuf:"varint,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	VolumeId uint32                 `protobuf:"varint,1,opt,name=volume_id,json=volumeId,proto3" json:"volume_id,omitempty"`
+	// lift only a read-only mark that takes deletes, keeping a stricter one
+	OnlyCanDelete bool `protobuf:"varint,2,opt,name=only_can_delete,json=onlyCanDelete,proto3" json:"only_can_delete,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1797,6 +1799,13 @@ func (x *VolumeMarkWritableRequest) GetVolumeId() uint32 {
 		return x.VolumeId
 	}
 	return 0
+}
+
+func (x *VolumeMarkWritableRequest) GetOnlyCanDelete() bool {
+	if x != nil {
+		return x.OnlyCanDelete
+	}
+	return false
 }
 
 type VolumeMarkWritableResponse struct {
@@ -7488,9 +7497,10 @@ const file_volume_server_proto_rawDesc = "" +
 	"\apersist\x18\x02 \x01(\bR\apersist\x12\x1d\n" +
 	"\n" +
 	"can_delete\x18\x03 \x01(\bR\tcanDelete\"\x1c\n" +
-	"\x1aVolumeMarkReadonlyResponse\"8\n" +
+	"\x1aVolumeMarkReadonlyResponse\"`\n" +
 	"\x19VolumeMarkWritableRequest\x12\x1b\n" +
-	"\tvolume_id\x18\x01 \x01(\rR\bvolumeId\"\x1c\n" +
+	"\tvolume_id\x18\x01 \x01(\rR\bvolumeId\x12&\n" +
+	"\x0fonly_can_delete\x18\x02 \x01(\bR\ronlyCanDelete\"\x1c\n" +
 	"\x1aVolumeMarkWritableResponse\"W\n" +
 	"\x16VolumeConfigureRequest\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\rR\bvolumeId\x12 \n" +

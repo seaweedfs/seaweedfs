@@ -18,6 +18,10 @@ import (
 // serving when its writes fill indexed metadata key columns.
 const MetadataColumnsCapability = "weed.vector.capability.metadata_columns"
 
+// TextFieldsCapability is the gRPC health service an engine reports serving
+// when its writes fill text-search field columns.
+const TextFieldsCapability = "weed.vector.capability.text_fields"
+
 // MetadataKeys lists the indexed metadata keys of an index, as its table
 // records them. The caller is trusted: the shell and the admin server.
 func (s *Server) MetadataKeys(ctx context.Context, bucket, index string) (*vector_pb.MetadataKeysResponse, error) {
@@ -67,6 +71,17 @@ func (s *Server) hasEngine() bool {
 	return backend != nil
 }
 
+// CatalogIndex is the index as its catalog record describes it, without the
+// text-search fields only the engine knows. A missing index is a
+// NotFoundException. The caller is trusted.
+func (s *Server) CatalogIndex(ctx context.Context, bucket, index string) (*Index, error) {
+	idx, err := s.trustedIndex(ctx, bucket, index)
+	if strings.HasPrefix(catalogErrCode(err), "NoSuch") {
+		return nil, &Error{Code: "NotFoundException", Message: err.Error()}
+	}
+	return idx, err
+}
+
 func (s *Server) trustedIndex(ctx context.Context, bucket, index string) (*Index, error) {
 	var record map[string]interface{}
 	if err := s.internalCatalog(ctx, "GetTable", &s3tables.GetTableRequest{
@@ -92,35 +107,48 @@ func metadataKeyIndexable(idx *Index, key string) error {
 // checkMetadataColumns refuses unless every registered engine reports the
 // capability, when the engines come from master discovery.
 func (s *Server) checkMetadataColumns(ctx context.Context) error {
+	return s.checkEngines(ctx, MetadataColumnsCapability)
+}
+
+// checkTextFields refuses unless every registered engine fills text-search
+// field columns, when the engines come from master discovery.
+func (s *Server) checkTextFields(ctx context.Context) error {
+	return s.checkEngines(ctx, TextFieldsCapability)
+}
+
+func (s *Server) checkEngines(ctx context.Context, capability string) error {
 	backend := s.vectors
 	if described, ok := backend.(*describedClient); ok {
 		backend = described.VectorServiceClient
 	}
 	if d, ok := backend.(*vectorDiscovery); ok {
-		return d.CheckMetadataColumns(ctx)
+		return checkCapability(ctx, d.discover(d.masters(), d.grpcDialOption), d.grpcDialOption, capability)
 	}
 	return nil
 }
 
-// CheckMetadataColumns returns an error unless engines are registered and
-// each reports MetadataColumnsCapability.
-func (d *vectorDiscovery) CheckMetadataColumns(ctx context.Context) error {
-	return checkMetadataColumns(ctx, d.discover(d.masters(), d.grpcDialOption), d.grpcDialOption)
+func checkMetadataColumns(ctx context.Context, engines []string, dialOption grpc.DialOption) error {
+	return checkCapability(ctx, engines, dialOption, MetadataColumnsCapability)
 }
 
-func checkMetadataColumns(ctx context.Context, engines []string, dialOption grpc.DialOption) error {
+var capabilityNames = map[string]string{
+	MetadataColumnsCapability: "indexed metadata key columns",
+	TextFieldsCapability:      "text-search field columns",
+}
+
+func checkCapability(ctx context.Context, engines []string, dialOption grpc.DialOption, capability string) error {
 	if len(engines) == 0 {
 		return fmt.Errorf("no vector engine is registered")
 	}
 	var lacking []string
 	for _, address := range engines {
-		if err := engineReports(ctx, address, dialOption, MetadataColumnsCapability); err != nil {
+		if err := engineReports(ctx, address, dialOption, capability); err != nil {
 			lacking = append(lacking, fmt.Sprintf("%s (%v)", address, err))
 		}
 	}
 	if len(lacking) > 0 {
 		slices.Sort(lacking)
-		return fmt.Errorf("vector engines that do not fill indexed metadata key columns are registered; upgrade them first: %s", strings.Join(lacking, ", "))
+		return fmt.Errorf("vector engines that do not fill %s are registered; upgrade them first: %s", capabilityNames[capability], strings.Join(lacking, ", "))
 	}
 	return nil
 }

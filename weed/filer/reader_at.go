@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -35,9 +36,17 @@ type ChunkReadAt struct {
 	readerPattern *ReaderPattern
 	lastChunkMu   sync.Mutex // guards lastChunkFid; mount issues concurrent ReadAt calls
 	lastChunkFid  string
-	stream        chunkStream     // chunk this reader is positioned in, pinned in the shared readerCache
+	streamMu      sync.Mutex      // guards stream and streamEnd
+	stream        chunkStream     // chunk the last read stopped in, pinned in the shared readerCache
+	streamEnd     int64           // file offset that read stopped at
 	prefetchCount int             // Number of chunks to prefetch ahead during sequential reads
 	ctx           context.Context // Context used for cancellation during chunk read operations
+	// resumeAt is the chunk view the last read ended in, valid while
+	// chunkViews.changes equals resumeChanges. Both are accessed under
+	// chunkViews.Lock.RLock; resumeAt is stored before resumeChanges and
+	// loaded after it.
+	resumeAt      atomic.Pointer[Interval[*ChunkView]]
+	resumeChanges atomic.Uint64
 }
 
 var _ = io.ReaderAt(&ChunkReadAt{})
@@ -68,92 +77,112 @@ var _ = io.Closer(&ChunkReadAt{})
 //
 // Maximum recommended cache entries: ~10,000 volumes per process.
 // Beyond this, consider migrating to wdclient.FilerClient.
+func LookupFn(filerClient filer_pb.FilerClient) wdclient.LookupFileIdFunctionType {
+	return NewFilerChunkLocator(filerClient).GetLookupFileIdFunction()
+}
+
 // lookupVolumeRetryBudget is about what util.Retry waits between its attempts.
 const lookupVolumeRetryBudget = 8 * time.Second
 
-func LookupFn(filerClient filer_pb.FilerClient) wdclient.LookupFileIdFunctionType {
+// maxFilerChunkLocatorVolumes bounds a FilerChunkLocator's cache.
+const maxFilerChunkLocatorVolumes = 10000
 
-	vidCache := make(map[string]*filer_pb.Locations)
-	var vidCacheLock sync.RWMutex
-	cacheSize := 0
-	const maxCacheSize = 10000 // Simple bound to prevent unbounded growth
+// FilerChunkLocator looks chunk locations up through a filer and caches each
+// volume's, until a failed read has it forgotten.
+type FilerChunkLocator struct {
+	filerClient filer_pb.FilerClient
+	mu          sync.RWMutex
+	vidCache    map[string]*filer_pb.Locations
+	warnedFull  bool
+}
 
-	return func(ctx context.Context, fileId string) (targetUrls []string, err error) {
-		vid := VolumeId(fileId)
-		vidCacheLock.RLock()
-		locations, found := vidCache[vid]
-		vidCacheLock.RUnlock()
+func NewFilerChunkLocator(filerClient filer_pb.FilerClient) *FilerChunkLocator {
+	return &FilerChunkLocator{filerClient: filerClient, vidCache: make(map[string]*filer_pb.Locations)}
+}
 
-		if !found {
-			// the caller's ctx bounds the backoff too, not only each attempt
-			err = util.RetryWithBackoff(ctx, "lookup volume "+vid, lookupVolumeRetryBudget, util.IsTransientError, func() error {
-				return filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-					resp, err := client.LookupVolume(ctx, &filer_pb.LookupVolumeRequest{
-						VolumeIds: []string{vid},
-					})
-					if err != nil {
-						return err
-					}
+func (l *FilerChunkLocator) GetLookupFileIdFunction() wdclient.LookupFileIdFunctionType {
+	return l.lookup
+}
 
-					locations = resp.LocationsMap[vid]
-					if locations == nil || len(locations.Locations) == 0 {
-						glog.V(0).InfofCtx(ctx, "failed to locate %s", fileId)
-						return fmt.Errorf("failed to locate %s", fileId)
-					}
-					vidCacheLock.Lock()
-					// Simple size limit to prevent unbounded growth
-					// For proper cache management, use wdclient.FilerClient instead
-					if cacheSize < maxCacheSize {
-						vidCache[vid] = locations
-						cacheSize++
-					} else if cacheSize == maxCacheSize {
-						glog.Warningf("filer.LookupFn cache reached limit of %d volumes, not caching new entries. Consider migrating to wdclient.FilerClient for bounded cache management.", maxCacheSize)
-						cacheSize++ // Only log once
-					}
-					vidCacheLock.Unlock()
+// InvalidateCache forgets the locations of fileId's volume.
+func (l *FilerChunkLocator) InvalidateCache(fileId string) {
+	l.mu.Lock()
+	delete(l.vidCache, VolumeId(fileId))
+	l.mu.Unlock()
+}
 
-					return nil
+func (l *FilerChunkLocator) lookup(ctx context.Context, fileId string) (targetUrls []string, err error) {
+	vid := VolumeId(fileId)
+	l.mu.RLock()
+	locations, found := l.vidCache[vid]
+	l.mu.RUnlock()
+
+	if !found {
+		// the caller's ctx bounds the backoff too, not only each attempt
+		err = util.RetryWithBackoff(ctx, "lookup volume "+vid, lookupVolumeRetryBudget, util.IsTransientError, func() error {
+			return l.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+				resp, err := client.LookupVolume(ctx, &filer_pb.LookupVolumeRequest{
+					VolumeIds: []string{vid},
 				})
+				if err != nil {
+					return err
+				}
+
+				locations = resp.LocationsMap[vid]
+				if locations == nil || len(locations.Locations) == 0 {
+					glog.V(0).InfofCtx(ctx, "failed to locate %s", fileId)
+					return fmt.Errorf("failed to locate %s", fileId)
+				}
+				l.mu.Lock()
+				if len(l.vidCache) < maxFilerChunkLocatorVolumes {
+					l.vidCache[vid] = locations
+				} else if !l.warnedFull {
+					glog.Warningf("filer.LookupFn cache reached limit of %d volumes, not caching new entries. Consider migrating to wdclient.FilerClient for bounded cache management.", maxFilerChunkLocatorVolumes)
+					l.warnedFull = true
+				}
+				l.mu.Unlock()
+
+				return nil
 			})
-		}
-
-		if err != nil {
-			return nil, err
-		}
-
-		fcDataCenter := filerClient.GetDataCenter()
-		var sameDcTargetUrls, otherTargetUrls []string
-		localUrls := make(map[string]bool)
-		for _, loc := range locations.Locations {
-			volumeServerAddress := filerClient.AdjustedUrl(loc)
-			targetUrl := fmt.Sprintf("http://%s/%s", volumeServerAddress, fileId)
-			glog.V(4).Infof("lookup %s => %s, data in remote storage tier: %v", fileId, targetUrl, loc.DataInRemote)
-
-			if !loc.DataInRemote {
-				localUrls[targetUrl] = true
-			}
-			if fcDataCenter == "" || fcDataCenter != loc.DataCenter {
-				otherTargetUrls = append(otherTargetUrls, targetUrl)
-			} else {
-				sameDcTargetUrls = append(sameDcTargetUrls, targetUrl)
-			}
-		}
-		rand.Shuffle(len(sameDcTargetUrls), func(i, j int) {
-			sameDcTargetUrls[i], sameDcTargetUrls[j] = sameDcTargetUrls[j], sameDcTargetUrls[i]
 		})
-		rand.Shuffle(len(otherTargetUrls), func(i, j int) {
-			otherTargetUrls[i], otherTargetUrls[j] = otherTargetUrls[j], otherTargetUrls[i]
-		})
-		// Local replicas go first inside each data center, but never ahead of
-		// the data-center preference itself. Matches the wdclient lookup paths
-		// so deprecated callers pick cheap reads first too.
-		if len(localUrls) > 0 {
-			sameDcTargetUrls = util.ReorderToFront(localUrls, sameDcTargetUrls)
-			otherTargetUrls = util.ReorderToFront(localUrls, otherTargetUrls)
-		}
-		targetUrls = append(sameDcTargetUrls, otherTargetUrls...)
-		return
 	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	fcDataCenter := l.filerClient.GetDataCenter()
+	var sameDcTargetUrls, otherTargetUrls []string
+	localUrls := make(map[string]bool)
+	for _, loc := range locations.Locations {
+		volumeServerAddress := l.filerClient.AdjustedUrl(loc)
+		targetUrl := fmt.Sprintf("http://%s/%s", volumeServerAddress, fileId)
+		glog.V(4).Infof("lookup %s => %s, data in remote storage tier: %v", fileId, targetUrl, loc.DataInRemote)
+
+		if !loc.DataInRemote {
+			localUrls[targetUrl] = true
+		}
+		if fcDataCenter == "" || fcDataCenter != loc.DataCenter {
+			otherTargetUrls = append(otherTargetUrls, targetUrl)
+		} else {
+			sameDcTargetUrls = append(sameDcTargetUrls, targetUrl)
+		}
+	}
+	rand.Shuffle(len(sameDcTargetUrls), func(i, j int) {
+		sameDcTargetUrls[i], sameDcTargetUrls[j] = sameDcTargetUrls[j], sameDcTargetUrls[i]
+	})
+	rand.Shuffle(len(otherTargetUrls), func(i, j int) {
+		otherTargetUrls[i], otherTargetUrls[j] = otherTargetUrls[j], otherTargetUrls[i]
+	})
+	// Local replicas go first inside each data center, but never ahead of
+	// the data-center preference itself. Matches the wdclient lookup paths
+	// so deprecated callers pick cheap reads first too.
+	if len(localUrls) > 0 {
+		sameDcTargetUrls = util.ReorderToFront(localUrls, sameDcTargetUrls)
+		otherTargetUrls = util.ReorderToFront(localUrls, otherTargetUrls)
+	}
+	targetUrls = append(sameDcTargetUrls, otherTargetUrls...)
+	return
 }
 
 func NewChunkReaderAtFromClient(ctx context.Context, readerCache *ReaderCache, chunkViews *IntervalList[*ChunkView], fileSize int64, prefetchCount int) *ChunkReadAt {
@@ -181,7 +210,30 @@ func (c *ChunkReadAt) Close() error {
 // ReleaseStream drops this reader's hold on the chunk it is positioned in.
 // Unlike Close it leaves the (possibly shared) ReaderCache intact.
 func (c *ChunkReadAt) ReleaseStream() {
-	c.readerCache.releaseStream(&c.stream)
+	stream := c.takeStream()
+	c.readerCache.releaseStream(&stream)
+}
+
+// takeStream hands a read the reader's position as its own, so overlapping
+// ReadAt calls (mount issues them) never move or release each other's pins.
+// A read that starts while another holds the position starts in no chunk.
+func (c *ChunkReadAt) takeStream() (stream chunkStream) {
+	c.streamMu.Lock()
+	defer c.streamMu.Unlock()
+	stream, c.stream = c.stream, chunkStream{}
+	return stream
+}
+
+// parkStream gives the reader back the position of a read that stopped at
+// end. Of overlapping reads, the one that stopped further into the file keeps
+// its chunk pinned and the other releases it.
+func (c *ChunkReadAt) parkStream(stream chunkStream, end int64) {
+	c.streamMu.Lock()
+	if stream.cacher != nil && (c.stream.cacher == nil || end > c.streamEnd) {
+		stream, c.stream, c.streamEnd = c.stream, stream, end
+	}
+	c.streamMu.Unlock()
+	c.readerCache.releaseStream(&stream)
 }
 
 func (c *ChunkReadAt) ReadAt(p []byte, offset int64) (n int, err error) {
@@ -218,20 +270,33 @@ type chunkReadTask struct {
 }
 
 func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n int, ts int64, err error) {
+	stream := c.takeStream()
+	defer func() { c.parkStream(stream, offset+int64(n)) }()
 
 	// Collect all chunk read tasks
 	var tasks []*chunkReadTask
 	var gaps []struct{ start, length int64 } // gaps that need zero-filling
 
 	startOffset, remaining := offset, int64(len(p))
-	var lastChunk *Interval[*ChunkView]
+	var lastChunk, resume *Interval[*ChunkView]
 
-	for x := c.chunkViews.Front(); x != nil; x = x.Next {
+	front := c.chunkViews.Front()
+	first := front
+	changes := c.chunkViews.changes
+	keptChanges := c.resumeChanges.Load()
+	kept := c.resumeAt.Load()
+	if kept != nil && keptChanges == changes && kept.Value.ViewOffset <= offset {
+		first = kept
+	}
+	for x := first; x != nil; x = x.Next {
 		chunk := x.Value
 		if remaining <= 0 {
 			break
 		}
 		lastChunk = x
+		if chunk.ViewOffset <= offset+int64(len(p)) {
+			resume = x
+		}
 
 		// Handle gap before this chunk
 		if startOffset < chunk.ViewOffset {
@@ -258,6 +323,11 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 
 		startOffset, remaining = chunkStop, remaining-(chunkStop-chunkStart)
 	}
+	// a read that ends in the first view has nothing to skip next time
+	if resume != nil && resume != front && (kept != resume || keptChanges != changes) {
+		c.resumeAt.Store(resume)
+		c.resumeChanges.Store(changes)
+	}
 
 	// Zero-fill gaps
 	for _, gap := range gaps {
@@ -268,7 +338,7 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 	// If only one chunk or random access mode, use sequential reading
 	if len(tasks) <= 1 || c.readerPattern.IsRandomMode() {
 		for _, task := range tasks {
-			copied, readErr := c.readChunkSliceAt(ctx, p[task.bufferStart:task.bufferEnd], task.chunk, nil, task.chunkOffset)
+			copied, readErr := c.readChunkSliceAt(ctx, &stream, p[task.bufferStart:task.bufferEnd], task.chunk, nil, task.chunkOffset)
 			ts = max(ts, task.chunk.ModifiedTsNs)
 			if readErr != nil {
 				if ctx.Err() == context.Canceled {
@@ -288,17 +358,14 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 		// read holds, and one goroutine started before the others reads them, so
 		// it never waits for a slot, as evicting the chunk waits for them.
 		last := tasks[len(tasks)-1]
-		current := c.stream.current()
+		current := stream.cacher
 		held := make(map[*chunkReadTask]*SingleChunkCacher)
 		for _, task := range tasks[:len(tasks)-1] {
 			if current != nil && task.chunk.FileId == current.chunkFileId && c.readerCache.hold(current) {
 				held[task] = current
 			}
 		}
-		if current != nil && current.chunkFileId != last.chunk.FileId {
-			// a concurrent read that moved the stream meanwhile keeps it
-			c.readerCache.unpin(c.stream.detach(current))
-		}
+		c.readerCache.unpin(stream.leave(last.chunk.FileId))
 
 		// Parallel chunk fetching for multiple chunks
 		// This significantly improves throughput when chunks are on different volume servers
@@ -323,13 +390,13 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 			if held[task] != nil {
 				continue
 			}
-			var stream *chunkStream
+			var taskStream *chunkStream
 			if task == last {
-				stream = &c.stream
+				taskStream = &stream
 			}
 			g.Go(func() error {
 				// Read directly into the correct position in the output buffer
-				copied, readErr := c.readChunkSliceAtForParallel(gCtx, p[task.bufferStart:task.bufferEnd], task.chunk, task.chunkOffset, stream)
+				copied, readErr := c.readChunkSliceAtForParallel(gCtx, p[task.bufferStart:task.bufferEnd], task.chunk, task.chunkOffset, taskStream)
 				task.bytesRead = copied
 				task.modifiedTsNs = task.chunk.ModifiedTsNs
 				return readErr
@@ -404,9 +471,9 @@ func (c *ChunkReadAt) readsRange(chunkView *ChunkView) bool {
 	return chunkView.CanRangeFetch() && (!chunkView.IsFullChunk() || c.readerPattern.IsRandomMode())
 }
 
-func (c *ChunkReadAt) readChunkSliceAt(ctx context.Context, buffer []byte, chunkView *ChunkView, nextChunkViews *Interval[*ChunkView], offset uint64) (n int, err error) {
+func (c *ChunkReadAt) readChunkSliceAt(ctx context.Context, stream *chunkStream, buffer []byte, chunkView *ChunkView, nextChunkViews *Interval[*ChunkView], offset uint64) (n int, err error) {
 	if c.readsRange(chunkView) {
-		c.readerCache.releaseStream(&c.stream)
+		c.readerCache.releaseStream(stream)
 		n, err := c.readerCache.chunkCache.ReadChunkAt(buffer, chunkView.FileId, offset)
 		if n > 0 {
 			return n, err
@@ -417,7 +484,7 @@ func (c *ChunkReadAt) readChunkSliceAt(ctx context.Context, buffer []byte, chunk
 	shouldCache := (uint64(chunkView.ViewOffset) + chunkView.ChunkSize) <= c.readerCache.chunkCache.GetMaxFilePartSizeInCache()
 	// The previous chunk is released through the stream pin rather than
 	// UnCache: the buffer is shared, and other streams may still be reading it.
-	n, err = c.readerCache.readChunkAt(ctx, &c.stream, buffer, chunkView.FileId, chunkView.CipherKey, chunkView.IsGzipped, int64(offset), int(chunkView.ChunkSize), shouldCache)
+	n, err = c.readerCache.readChunkAt(ctx, stream, buffer, chunkView.FileId, chunkView.CipherKey, chunkView.IsGzipped, int64(offset), int(chunkView.ChunkSize), shouldCache)
 	c.lastChunkMu.Lock()
 	enteredChunk := c.lastChunkFid != chunkView.FileId
 	c.lastChunkFid = chunkView.FileId

@@ -365,14 +365,9 @@ func (gcs *gcsRemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocatio
 	if err = wc.Close(); err != nil {
 		return nil, fmt.Errorf("close gcs %s/%s%s: %v", loc.Name, loc.Bucket, loc.Path, err)
 	}
-
-	// read back the remote entry
-	return gcs.readFileRemoteEntry(loc)
-
-}
-
-func (gcs *gcsRemoteStorageClient) readFileRemoteEntry(loc *remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
-	return gcs.StatFile(loc)
+	// the generation this upload created, not whatever the key holds by a
+	// later read
+	return gcs.toRemoteEntry(wc.Attrs()), nil
 }
 
 func toMetadata(attributes map[string][]byte) map[string]string {

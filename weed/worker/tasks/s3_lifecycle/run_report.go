@@ -96,6 +96,9 @@ func (r *runReport) outputValues() map[string]*plugin_pb.ConfigValue {
 	for outcome, n := range s.Outcomes {
 		out["rpc_"+strings.ToLower(strings.TrimPrefix(outcome, "RPC_"))] = int64Value(n)
 	}
+	for reason, n := range s.NoopReasons {
+		out["rpc_noop_resolved_"+strings.ToLower(reason)] = int64Value(n)
+	}
 	if len(s.BucketFailures) > 0 {
 		failures := make([]string, 0, len(s.BucketFailures))
 		for _, f := range s.BucketFailures {

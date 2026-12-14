@@ -91,14 +91,11 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 		Version:            uint32(ver),
 	}
 
-	if !ms.Topo.DataCenterExists(option.DataCenter) {
-		return nil, fmt.Errorf("data center %v not found in topology", option.DataCenter)
-	}
-	if !ms.Topo.RackExists(option.DataCenter, option.Rack) {
-		return nil, fmt.Errorf("rack %v not found in topology", option.Rack)
-	}
-	if !ms.Topo.DataNodeExists(option.DataCenter, option.Rack, option.DataNode) {
-		return nil, fmt.Errorf("data node %v not found in topology", option.DataNode)
+	if err := ms.checkPlacementExists(option); err != nil {
+		if remaining := ms.Topo.RemainingWarmupWindow(); remaining > 0 {
+			return nil, warmingUpError(remaining)
+		}
+		return nil, err
 	}
 
 	vl := ms.Topo.GetVolumeLayout(option.Collection, option.ReplicaPlacement, option.Ttl, option.DiskType)
@@ -153,6 +150,10 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 					growBlocker = ms.Topo.GrowthBlocker(option)
 				}
 				if growBlocker != nil {
+					if unserved := ms.unservedLayoutError(err, req, option); unserved != nil {
+						assignUnservedLayoutWarning.Do(option.String(), unserved)
+						return nil, ms.warmingUpOr(unserved)
+					}
 					// The blocker's slot counts can predate an in-flight grow's
 					// delivery by a heartbeat: a volume minted on the last slot
 					// still registers writable a moment later. Give a pending
@@ -167,7 +168,7 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 						continue
 					}
 					glog.V(0).Infof("assign %v %v: %v", req, option.String(), err)
-					return nil, growBlocker
+					return nil, ms.warmingUpOr(growBlocker)
 				}
 			}
 			if shouldGrow {
@@ -181,19 +182,16 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 					// the first write rides out the startup window instead of
 					// failing outright.
 					if ms.Topo.CapacityForAnyDisk() > 0 {
-						if ms.Topo.CapacityFor(option) <= 0 {
-							// Wrapped here, not beside the "no free volumes left"
-							// wrap above, so followers and growth-disabled
-							// masters name the unserved medium too — the
-							// initiator block is skipped for both.
-							// The empty disk type is the legacy unlabeled
-							// layout; naming it "hdd" here sends operators
-							// looking for servers that were never labeled.
-							lastErr = fmt.Errorf("%s and no volume server carries the %s disk layout for %s", err.Error(), describeDiskLayout(req.DiskType), option.String())
+						// Wrapped here, not beside the "no free volumes left"
+						// wrap above, so followers and growth-disabled
+						// masters name the unserved medium too — the
+						// initiator block is skipped for both.
+						if unserved := ms.unservedLayoutError(err, req, option); unserved != nil {
+							lastErr = unserved
 							assignUnservedLayoutWarning.Do(option.String(), lastErr)
 							unservedLayoutLogged = true
 						}
-						break // surface the real error, not a retryable shed
+						break // surface the real error, not a retryable shed (but see warmingUpOr)
 					}
 					return nil, status.Errorf(codes.ResourceExhausted, "no volume server capacity registered yet for %s", option.String())
 				}
@@ -248,7 +246,22 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 		// on every retry of a state a retry cannot change.
 		glog.V(0).Infof("assign %v %v: %v", req, option.String(), lastErr)
 	}
-	return nil, lastErr
+	return nil, ms.warmingUpOr(lastErr)
+}
+
+// warmingUpOr returns err, or the warming-up error while the warm-up window
+// lasts. A warm-up that ended early waited only for the servers the previous
+// leader knew to hold volumes, so until the window ends a lack of room or of
+// a placement may only mean that a server holding nothing has not reported
+// yet, and the client should retry.
+func (ms *MasterServer) warmingUpOr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if remaining := ms.Topo.RemainingWarmupWindow(); remaining > 0 {
+		return warmingUpError(remaining)
+	}
+	return err
 }
 
 func assignResponse(fid string, count uint64, dnList *topology.VolumeLocationList, guard *security.Guard) *master_pb.AssignResponse {
@@ -291,6 +304,26 @@ func describeDiskLayout(reqDiskType string) string {
 	return fmt.Sprintf("%q", strings.ToLower(reqDiskType))
 }
 
+// unservedLayoutError names the disk layout of option when volume servers
+// have registered capacity but none for that layout, and is nil otherwise. The
+// empty disk type is the legacy unlabeled layout; naming it "hdd" would send
+// operators looking for servers that were never labeled.
+func (ms *MasterServer) unservedLayoutError(err error, req *master_pb.AssignRequest, option *topology.VolumeGrowOption) error {
+	if ms.Topo.CapacityForAnyDisk() <= 0 || ms.Topo.CapacityFor(option) > 0 {
+		return nil
+	}
+	return fmt.Errorf("%s and no volume server carries the %s disk layout for %s%s", err.Error(), describeDiskLayout(req.DiskType), option.String(), unservedLayoutHint(req.DiskType))
+}
+
+// unservedLayoutHint tells how to serve a write that carries no disk type once
+// every volume server disk is labeled.
+func unservedLayoutHint(reqDiskType string) string {
+	if reqDiskType != "" {
+		return ""
+	}
+	return "; writes without a disk type need a volume server disk started with -disk=hdd or no -disk, or a default disk type on the writer (filer -disk, fs.configure -disk, mount -disk)"
+}
+
 // assignUnservedLayoutWarning logs a repeated assign failure at most once per
 // option per interval instead of once per write attempt: a layout no volume
 // server serves is a state a retry cannot change, so repeating it only buries
@@ -331,6 +364,23 @@ func (w *unservedLayoutWarning) Do(optionKey string, lastErr error) {
 	}
 	w.last[optionKey] = now
 	glog.Warningf("assign requests for %s will keep failing until a volume server registers that disk layout or clients change their assignment disk type: %v", optionKey, lastErr)
+}
+
+// checkPlacementExists reports a data center, rack or data node an assign
+// names that the topology does not know. Within the warm-up window, even after
+// the warm-up ended early, its servers may only not have reported yet, so the
+// callers answer that with the warm-up error, which clients retry.
+func (ms *MasterServer) checkPlacementExists(option *topology.VolumeGrowOption) error {
+	if !ms.Topo.DataCenterExists(option.DataCenter) {
+		return fmt.Errorf("data center %v not found in topology", option.DataCenter)
+	}
+	if !ms.Topo.RackExists(option.DataCenter, option.Rack) {
+		return fmt.Errorf("rack %v not found in topology", option.Rack)
+	}
+	if !ms.Topo.DataNodeExists(option.DataCenter, option.Rack, option.DataNode) {
+		return fmt.Errorf("data node %v not found in topology", option.DataNode)
+	}
+	return nil
 }
 
 func notLeaderError() error {

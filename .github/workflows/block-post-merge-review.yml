@@ -1,0 +1,87 @@
+name: Block post-merge-review paths
+
+# ADVISORY: pull_request runs the PR's workflow, so a PR can change its own
+# check. For a PR labelled "post-merge-review", the merge gate of record runs
+# the same script locally with the allow list from the base commit. This job
+# checks out that base commit and reads the PR as Git objects.
+on:
+  pull_request:
+    paths:
+      - "seaweed-block/**"
+      - ".github/workflows/block-*.yml"
+      - ".github/block/**"
+      - ".github/dockerfiles/block-*.Dockerfile"
+    # edited: a retarget changes the base, and with it the diff.
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
+
+defaults:
+  run:
+    working-directory: seaweed-block
+
+permissions:
+  contents: read
+
+concurrency:
+  group: block-post-merge-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  paths:
+    name: post-merge-review paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Runner free space
+        working-directory: ${{ runner.temp }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import shutil
+          import sys
+          required = 10_000_000_000
+          for path in dict.fromkeys((os.environ["GITHUB_WORKSPACE"], os.environ["RUNNER_TEMP"])):
+              try:
+                  free = shutil.disk_usage(path).free
+              except OSError as err:
+                  print(f"runner_disk_check_failed path={path!r} error={err}")
+                  sys.exit(75)
+              if free < required:
+                  print(f"runner_disk_low path={path!r} free_bytes={free} required_bytes={required}")
+                  sys.exit(75)
+              print(f"runner_disk_ok path={path!r} free_bytes={free} required_bytes={required}")
+          PY
+
+      - name: Not labelled
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'post-merge-review') }}
+        working-directory: ${{ github.workspace }}
+        run: echo "no post-merge-review label; nothing to check"
+
+      - name: Checkout base
+        if: ${{ contains(github.event.pull_request.labels.*.name, 'post-merge-review') }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check changed paths
+        if: ${{ contains(github.event.pull_request.labels.*.name, 'post-merge-review') }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/post-merge-review-check-test.sh
+          git -c fetch.fsckObjects=true fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head"
+          bash ../.github/block/scripts/post-merge-review-changed.sh "$BASE" "$HEAD" >changed.bin
+          # The allow list speaks for the module only: any host file keeps the full review.
+          git -C .. diff -z --name-only --no-renames "$BASE...$HEAD" -- . ':(exclude)seaweed-block/' \
+            ':(exclude).github/workflows/block-*.yml' ':(exclude).github/dockerfiles/block-*.Dockerfile' ':(exclude).github/block/**' >host.bin
+          host=0
+          while IFS= read -r -d '' path; do
+            printf 'DENY host %q (outside seaweed-block)\n' "$path"
+            host=1
+          done <host.bin
+          bash .github/scripts/post-merge-review-check.sh .github/post-merge-review-allow.txt <changed.bin
+          exit "$host"

@@ -519,7 +519,8 @@ func TestSendCompletion_FailedPassKeepsEveryBucketFailure(t *testing.T) {
 				{Bucket: "bad-a", Error: "filer down"},
 				{Bucket: "bad-b", Error: "outcome=BLOCKED"},
 			},
-			Outcomes: map[string]int64{"DONE": 4, "RPC_ERROR": 1},
+			Outcomes:    map[string]int64{"DONE": 4, "RPC_ERROR": 1, "NOOP_RESOLVED": 3},
+			NoopReasons: map[string]int64{"NOT_FOUND": 2, "STALE_IDENTITY": 1},
 		},
 	}
 	require.NoError(t, sendCompletion(&plugin_pb.ExecuteJobRequest{Job: &plugin_pb.JobSpec{JobId: "j"}}, sender, report))
@@ -536,6 +537,9 @@ func TestSendCompletion_FailedPassKeepsEveryBucketFailure(t *testing.T) {
 	assert.Equal(t, []string{"bad-a: filer down", "bad-b: outcome=BLOCKED"}, values["bucket_failures"].GetStringList().GetValues())
 	assert.Equal(t, int64(4), values["rpc_done"].GetInt64Value())
 	assert.Equal(t, int64(1), values["rpc_error"].GetInt64Value())
+	assert.Equal(t, int64(3), values["rpc_noop_resolved"].GetInt64Value())
+	assert.Equal(t, int64(2), values["rpc_noop_resolved_not_found"].GetInt64Value())
+	assert.Equal(t, int64(1), values["rpc_noop_resolved_stale_identity"].GetInt64Value())
 	assert.True(t, strings.HasPrefix(c.Result.Summary, "s3 lifecycle daily replay failed:"), c.Result.Summary)
 }
 

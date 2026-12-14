@@ -161,7 +161,7 @@ func TestMergeTakesAFailedFlushsFoldForItsOwn(t *testing.T) {
 
 	fh := &FileHandle{}
 	fh.baseEntry.Store(base)
-	fh.noteFailedFlush(fold, nil)
+	fh.noteFailedFlush(fold, nil, nil)
 	mark := fh.markSince(base)
 	require.Len(t, mark.folds, 1)
 	merged, ok := mergeContentEntry(mark.unfoldOwn(stored, local), base, local, local, 0, false)
@@ -614,4 +614,8 @@ func TestFlushInstallsTheChunksTheFilerFolded(t *testing.T) {
 	wfs.readAuth.mu.Lock()
 	defer wfs.readAuth.mu.Unlock()
 	require.Equal(t, util.FullPath("/dir/file"), wfs.readAuth.paths[manifests[0].GetFileIdString()], "its manifest reads with the file's token")
+}
+
+func chunkSpanEnd(chunk *filer_pb.FileChunk) int64 {
+	return chunk.Offset + int64(chunk.Size)
 }

@@ -2,6 +2,7 @@ package mount
 
 import (
 	"bytes"
+	"context"
 	"syscall"
 	"testing"
 
@@ -88,31 +89,135 @@ func TestNativeReadSSES3(t *testing.T) {
 
 func TestTruncateClearsS3Encryption(t *testing.T) {
 	for _, tc := range []struct {
-		size uint64
-		want filer_pb.SSEType
+		size   uint64
+		status fuse.Status
+		want   filer_pb.SSEType
 	}{
-		{size: 4, want: filer_pb.SSEType_SSE_KMS},
-		{size: 0, want: filer_pb.SSEType_NONE},
+		// A new size would cut the ciphertext or pad it with plain zeros.
+		{size: 4, status: fuse.ENOTSUP, want: filer_pb.SSEType_SSE_KMS},
+		{size: 12, status: fuse.ENOTSUP, want: filer_pb.SSEType_SSE_KMS},
+		// the current size changes nothing
+		{size: 8, status: fuse.OK, want: filer_pb.SSEType_SSE_KMS},
+		{size: 0, status: fuse.OK, want: filer_pb.SSEType_NONE},
 	} {
 		wfs, inode, fh := newUnlinkedOpenFile(t)
-		fh.entry.SetEntry(&filer_pb.Entry{
-			Name:       "file",
-			Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, FileSize: 8},
-			Extended:   map[string][]byte{s3_constants.AmzServerSideEncryption: []byte("aws:kms"), s3_constants.SeaweedFSSSEKMSKey: []byte("test metadata")},
-			Chunks:     []*filer_pb.FileChunk{{FileId: "1,01", Size: 8, SseType: filer_pb.SSEType_SSE_KMS}},
-		})
+		fh.entry.SetEntry(sseKMSEntry())
 		if got := fh.GetEntry().sseType(); got != filer_pb.SSEType_SSE_KMS {
 			t.Fatalf("before truncate: sse = %v", got)
 		}
-		in := &fuse.SetAttrIn{}
-		in.NodeId = inode
-		in.Valid = fuse.FATTR_SIZE
-		in.Size = tc.size
-		if status := wfs.SetAttr(nil, in, &fuse.AttrOut{}); status != fuse.OK {
-			t.Fatalf("truncate to %d: %v", tc.size, status)
+		if status := truncateTo(wfs, inode, tc.size); status != tc.status {
+			t.Fatalf("truncate to %d: %v, want %v", tc.size, status, tc.status)
 		}
 		if got := fh.GetEntry().sseType(); got != tc.want {
 			t.Errorf("truncate to %d: sse = %v, want %v", tc.size, got, tc.want)
 		}
+	}
+}
+
+func sseKMSEntry() *filer_pb.Entry {
+	return &filer_pb.Entry{
+		Name:       "file",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, FileSize: 8},
+		Extended:   map[string][]byte{s3_constants.AmzServerSideEncryption: []byte("aws:kms"), s3_constants.SeaweedFSSSEKMSKey: []byte("test metadata")},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "1,01", Size: 8, SseType: filer_pb.SSEType_SSE_KMS}},
+	}
+}
+
+func truncateTo(wfs *WFS, inode, size uint64) fuse.Status {
+	in := &fuse.SetAttrIn{}
+	in.NodeId = inode
+	in.Valid = fuse.FATTR_SIZE
+	in.Size = size
+	return wfs.SetAttr(nil, in, &fuse.AttrOut{})
+}
+
+// Writes into an S3 object's ciphertext corrupt it: S3 keeps the key
+// metadata and decrypts the plain bytes into garbage. So writes, growing
+// fallocates and copies into it are refused until a truncate to zero has
+// dropped the encryption with the content.
+func TestWritesIntoS3EncryptedObjectsRefused(t *testing.T) {
+	wfs, inode, fh := newUnlinkedOpenFile(t)
+	fh.entry.SetEntry(sseKMSEntry())
+
+	write := &fuse.WriteIn{Fh: uint64(fh.fh), Offset: 2, Size: 2}
+	if n, status := wfs.Write(nil, write, []byte("xx")); n != 0 || status != fuse.ENOTSUP {
+		t.Errorf("write = (%d, %v), want (0, ENOTSUP)", n, status)
+	}
+	if status := wfs.Fallocate(nil, &fuse.FallocateIn{Fh: uint64(fh.fh), Length: 16}); status != fuse.ENOTSUP {
+		t.Errorf("growing fallocate = %v, want ENOTSUP", status)
+	}
+
+	// a plain source in the same mount, copied into the encrypted file
+	src := &FileHandle{fh: 2, inode: 43, wfs: wfs, entry: &LockedEntry{Entry: &filer_pb.Entry{Name: "src", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, FileSize: 4}, Content: []byte("data")}}}
+	wfs.fhMap.inode2fh[src.inode] = src
+	wfs.fhMap.fh2inode[src.fh] = src.inode
+	copyIn := &fuse.CopyFileRangeIn{FhIn: uint64(src.fh), FhOut: uint64(fh.fh), Len: 4}
+	copyIn.NodeId = src.inode
+	if n, status := wfs.CopyFileRange(nil, copyIn); n != 0 || status != fuse.ENOTSUP {
+		t.Errorf("copy into = (%d, %v), want (0, ENOTSUP)", n, status)
+	}
+	if fh.dirtyPages.HasWrites() || fh.GetEntry().GetEntry().Attributes.FileSize != 8 {
+		t.Fatal("a refused write changed the file")
+	}
+
+	if status := truncateTo(wfs, inode, 0); status != fuse.OK {
+		t.Fatalf("truncate to 0: %v", status)
+	}
+	if n, status := wfs.Write(nil, write, []byte("xx")); n != 2 || status != fuse.OK {
+		t.Errorf("write after truncate = (%d, %v), want (2, OK)", n, status)
+	}
+}
+
+// With -writebackCache the kernel answers write() from its page cache and
+// sends the write later, so a refused write would look written. Opening an
+// encrypted file for writing bypasses the cache, through open and through
+// create of a name that exists, which also refuses reads as open does.
+func TestOpenOfS3EncryptedObject(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		create bool
+		flags  uint32
+		want   fuse.Status
+	}{
+		{name: "open write-only", flags: syscall.O_WRONLY, want: fuse.OK},
+		{name: "create write-only", create: true, flags: syscall.O_WRONLY | syscall.O_APPEND, want: fuse.OK},
+		{name: "open read-write", flags: syscall.O_RDWR, want: fuse.ENOTSUP},
+		{name: "create read-write", create: true, flags: syscall.O_RDWR, want: fuse.ENOTSUP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wfs := newInvalidateTestWFS(t)
+			wfs.openMtimeCache = make(map[uint64][2]int64)
+			entry := sseKMSEntry()
+			inode := wfs.inodeToPath.Lookup(util.FullPath("/file"), entry.Attributes.Crtime, false, false, 0, true)
+			_, id, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, entry, 0, 0)
+			defer wfs.ReleaseHandle(id)
+
+			var status fuse.Status
+			var fh uint64
+			var openFlags uint32
+			if tc.create {
+				out := &fuse.CreateOut{}
+				status = wfs.openExistingForCreate(context.Background(), &fuse.CreateIn{Flags: tc.flags}, util.FullPath("/file"), entry, out)
+				fh, openFlags = out.Fh, out.OpenFlags
+			} else {
+				out := &fuse.OpenOut{}
+				status = wfs.Open(nil, &fuse.OpenIn{InHeader: fuse.InHeader{NodeId: inode}, Flags: tc.flags}, out)
+				fh, openFlags = out.Fh, out.OpenFlags
+			}
+			if status != tc.want {
+				t.Fatalf("status = %v, want %v", status, tc.want)
+			}
+			if status != fuse.OK {
+				// a refused create gives the kernel no entry to forget
+				if got := wfs.inodeToPath.inode2path[inode].nlookup; got != 1 {
+					t.Errorf("nlookup = %d after a refusal, want 1", got)
+				}
+				return
+			}
+			defer wfs.ReleaseHandle(FileHandleId(fh))
+			if openFlags&fuse.FOPEN_DIRECT_IO == 0 {
+				t.Errorf("open flags = %#x, want FOPEN_DIRECT_IO", openFlags)
+			}
+		})
 	}
 }

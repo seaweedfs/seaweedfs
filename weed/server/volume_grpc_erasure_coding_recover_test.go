@@ -55,10 +55,15 @@ func serveGrpc(t *testing.T, register func(*grpc.Server)) int {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
+	address := lis.Addr().String()
+	pb.InvalidateGrpcConnection(address)
 	srv := grpc.NewServer()
 	register(srv)
 	go srv.Serve(lis)
-	t.Cleanup(srv.Stop)
+	t.Cleanup(func() {
+		srv.Stop()
+		pb.InvalidateGrpcConnection(address)
+	})
 	return lis.Addr().(*net.TCPAddr).Port
 }
 

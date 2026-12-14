@@ -216,6 +216,77 @@ func TestRebuildEcFiles_HappyPathRebuildsByteIdentical(t *testing.T) {
 	if string(got) != string(want) {
 		t.Errorf("rebuilt shard %d differs from original (%d vs %d bytes)", dropped, len(got), len(want))
 	}
+	if _, err := os.Stat(base + ToExt(dropped) + ".rebuilding"); !os.IsNotExist(err) {
+		t.Errorf("staging file for shard %d left behind: %v", dropped, err)
+	}
+}
+
+func assertNoRebuildOutput(t *testing.T, base string, shardId int) {
+	t.Helper()
+	for _, p := range []string{base + ToExt(shardId), base + ToExt(shardId) + ".rebuilding"} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("failed rebuild left %s behind (stat err %v)", p, err)
+		}
+	}
+}
+
+// TestRebuildEcFiles_FailedRebuildLeavesNoMissingShard: a rebuild that fails
+// after its outputs were created must not leave a file under the missing
+// shard's name, where the next start would mount it.
+func TestRebuildEcFiles_FailedRebuildLeavesNoMissingShard(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, "vol")
+	ctx := NewDefaultECContext("", 0)
+	writeRandomDat(t, base, 7000)
+	if _, err := generateEcFiles(base, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx); err != nil {
+		t.Fatalf("generateEcFiles: %v", err)
+	}
+	const dropped = 5
+	if err := os.Remove(base + ToExt(dropped)); err != nil {
+		t.Fatalf("remove shard: %v", err)
+	}
+	fi, err := os.Stat(base + ToExt(3))
+	if err != nil {
+		t.Fatalf("stat shard 3: %v", err)
+	}
+	if err := os.Truncate(base+ToExt(3), fi.Size()-1); err != nil {
+		t.Fatalf("truncate shard 3: %v", err)
+	}
+
+	if _, err := RebuildEcFiles(base, ctx, true); err == nil {
+		t.Fatalf("RebuildEcFiles with a truncated input succeeded")
+	}
+	assertNoRebuildOutput(t, base, dropped)
+}
+
+// TestRebuildEcFiles_OutputCreateFailureLeavesNoMissingShard: when creating a
+// later output fails, the outputs already created must be removed too.
+func TestRebuildEcFiles_OutputCreateFailureLeavesNoMissingShard(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, "vol")
+	ctx := NewDefaultECContext("", 0)
+	writeRandomDat(t, base, 7000)
+	if _, err := generateEcFiles(base, 256*1024, ErasureCodingLargeBlockSize, ErasureCodingSmallBlockSize, ctx); err != nil {
+		t.Fatalf("generateEcFiles: %v", err)
+	}
+	const dropped, emptied = 5, 9
+	if err := os.Remove(base + ToExt(dropped)); err != nil {
+		t.Fatalf("remove shard: %v", err)
+	}
+	if err := os.Truncate(base+ToExt(emptied), 0); err != nil {
+		t.Fatalf("truncate shard: %v", err)
+	}
+	if err := os.Mkdir(base+ToExt(emptied)+".rebuilding", 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if _, err := RebuildEcFiles(base, ctx, true); err == nil {
+		t.Fatalf("RebuildEcFiles succeeded although shard %d's output could not be created", emptied)
+	}
+	assertNoRebuildOutput(t, base, dropped)
+	if fi, err := os.Stat(base + ToExt(emptied)); err != nil || fi.Size() != 0 {
+		t.Errorf("shard %d original changed: %v", emptied, err)
+	}
 }
 
 // TestRebuildEcFiles_ZeroSizedShardRegeneratedInPlace: a zero-sized shard file

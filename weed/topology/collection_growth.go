@@ -3,6 +3,9 @@ package topology
 import (
 	"sync"
 	"sync/atomic"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
 
 // growthFence keeps volume growth and assigns out of a collection being
@@ -43,7 +46,7 @@ func (t *Topology) FenceGrowth(collectionName string) (c *Collection, finish fun
 	var unfence func()
 	for {
 		c = t.getOrCreateCollection(collectionName)
-		unfence = c.FenceGrowth()
+		unfence = t.fence(c)
 		if published, stillFound := t.FindCollection(collectionName); stillFound && published == c {
 			break
 		}
@@ -62,6 +65,8 @@ func (t *Topology) FenceGrowth(collectionName string) (c *Collection, finish fun
 		if deleted {
 			c.growth.deleted.Store(true)
 			t.DeleteCollection(collectionName)
+			// unpublished with its fence up, which no longer counts
+			t.fences.Add(-1)
 		} else {
 			unfence()
 		}
@@ -69,8 +74,73 @@ func (t *Topology) FenceGrowth(collectionName string) (c *Collection, finish fun
 	}, true
 }
 
+// fence raises c's fence, counted among the topology's from before it goes up
+// until after the returned func lets growth back in.
+func (t *Topology) fence(c *Collection) (unfence func()) {
+	t.fences.Add(1)
+	letIn := c.FenceGrowth()
+	return func() {
+		letIn()
+		t.fences.Add(-1)
+	}
+}
+
 func (c *Collection) isDeleting() bool {
 	return c.growth.deleting.Load() > 0
+}
+
+// MarkFencedVolumesReadOnly lists, in each location, the volumes it announces
+// that belong to a collection a delete fenced as read-only. No assign places a
+// write in them while the delete runs, and a client must not go on writing
+// there with file ids it was handed before the fence, as the filer's assign
+// pool would.
+func (t *Topology) MarkFencedVolumesReadOnly(locations ...*master_pb.VolumeLocation) {
+	fenced := t.fencedCollections()
+	if len(fenced) == 0 {
+		return
+	}
+	for _, location := range locations {
+		readOnly := make(map[uint32]bool, len(location.ReadOnlyVids))
+		for _, vid := range location.ReadOnlyVids {
+			readOnly[vid] = true
+		}
+		for _, vid := range location.NewVids {
+			if readOnly[vid] {
+				continue
+			}
+			if inCollections(fenced, needle.VolumeId(vid)) {
+				location.ReadOnlyVids = append(location.ReadOnlyVids, vid)
+				location.ReadOnlyCanDeleteVids = append(location.ReadOnlyCanDeleteVids, vid)
+				readOnly[vid] = true
+			}
+		}
+	}
+}
+
+// IsVolumeFenced tells whether vid belongs to a collection a delete fenced.
+func (t *Topology) IsVolumeFenced(vid needle.VolumeId) bool {
+	return inCollections(t.fencedCollections(), vid)
+}
+
+func (t *Topology) fencedCollections() (fenced []*Collection) {
+	if t.fences.Load() == 0 {
+		return nil
+	}
+	for _, item := range t.collectionMap.Items() {
+		if c := item.(*Collection); c.isDeleting() {
+			fenced = append(fenced, c)
+		}
+	}
+	return fenced
+}
+
+func inCollections(collections []*Collection, vid needle.VolumeId) bool {
+	for _, c := range collections {
+		if c.Lookup(vid) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Collection) unlockForGrowth() {
@@ -114,6 +184,7 @@ func (t *Topology) getOrCreateCollection(collectionName string) *Collection {
 	return t.collectionMap.Get(collectionName, func() interface{} {
 		c := NewCollection(collectionName, t.volumeSizeLimit, t.replicationAsMin)
 		c.maxWritableVolumes = t.maxWritableVolumes
+		c.writableChanges = t.writableChanges
 		return c
 	}).(*Collection)
 }

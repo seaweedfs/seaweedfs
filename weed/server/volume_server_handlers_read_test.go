@@ -172,6 +172,7 @@ func newProxyTestVolumeServer(t *testing.T, volumeID string, locations []*master
 		t.Fatal(err)
 	}
 	masterAddress := pb.NewServerAddress("127.0.0.1", 9333, listener.Addr().(*net.TCPAddr).Port)
+	pb.InvalidateGrpcConnection(masterAddress.ToGrpcAddress())
 	masterServer := grpc.NewServer()
 	master_pb.RegisterSeaweedServer(masterServer, &proxyTestMaster{lookup: func(_ context.Context, req *master_pb.LookupVolumeRequest) (*master_pb.LookupVolumeResponse, error) {
 		if lookupErr != nil {

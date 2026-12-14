@@ -457,7 +457,8 @@ func TestOrphanPassOutlastsAHolderThatDoesNotAnswer(t *testing.T) {
 	b.localTopicManager = topic.NewLocalTopicManager()
 	b.PubBalancer = pub_balancer.NewPubBalancer()
 	defer func(timeout time.Duration) { generationPassTimeout = timeout }(generationPassTimeout)
-	generationPassTimeout = time.Second
+	// the holder waits out half the pass; the other half must cover the seal on a loaded machine
+	generationPassTimeout = 5 * time.Second
 	f.put(topicConfPath, topicConfEntry(&mq_pb.ConfigureTopicResponse{BrokerPartitionAssignments: assignments(generation(1, 3*time.Second.Nanoseconds()), holder)}))
 	orphan := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
 	f.put(orphan, fenceAt(holder, "1", time.Now().Add(-time.Hour).Unix(), false))

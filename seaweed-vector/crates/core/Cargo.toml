@@ -12,6 +12,11 @@ name = "weed_vector_core"
 name = "weed-vector-cli"
 path = "src/main.rs"
 
+[features]
+# Everything cryptographic on the AWS-LC FIPS 140-3 module, as weed-worker's
+# feature. Building it needs CMake and Go.
+fips = ["weed-lance-worker/fips"]
+
 [dependencies]
 # The catalog client and dataset-opening helper the maintenance worker uses.
 # A path dependency because the two trees are separate cargo workspaces with

@@ -44,3 +44,23 @@ func TestDeleteCollectionNamesTheVolumesItDestroyed(t *testing.T) {
 		t.Error("another collection's volume was destroyed")
 	}
 }
+
+func TestDeleteCollectionRefusesACompactingVolume(t *testing.T) {
+	store := newTestStore(t, 1)
+	mountCollectionVolume(t, store.Locations[0], 1, "books")
+	mountCollectionVolume(t, store.Locations[0], 2, "books")
+	compacting, _ := store.Locations[0].FindVolume(2)
+	compacting.isCompactionInProgress.Store(true)
+
+	err := store.DeleteCollection("books")
+	compacting.isCompactionInProgress.Store(false)
+	if err == nil {
+		t.Fatal("a collection delete that left a compacting volume mounted reported success")
+	}
+	if _, found := store.Locations[0].FindVolume(1); found {
+		t.Error("the idle volume was not destroyed")
+	}
+	if _, found := store.Locations[0].FindVolume(2); !found {
+		t.Error("the compacting volume was unregistered")
+	}
+}

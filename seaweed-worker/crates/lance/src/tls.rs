@@ -26,7 +26,8 @@ pub fn install_for_fips_mode(
     seaweed_common::tls::install_process_provider(setting.mode)?;
     if setting.mode.is_fips() {
         tracing::info!(
-            "{setting}: TLS limited to the FIPS 140-3 versions, suites, groups and signature schemes Go allows; the cryptographic module is not validated"
+            "{setting}: TLS limited to the FIPS 140-3 versions, suites, groups and signature schemes Go allows; {}",
+            seaweed_common::fips::MODULE_NOTE
         );
     } else {
         tracing::info!("{setting}");

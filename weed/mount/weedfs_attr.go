@@ -75,19 +75,50 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	if status != fuse.OK || entry == nil {
 		return status
 	}
-	if input.Valid&fuse.FATTR_SIZE == 0 && path != "" {
+	if size, ok := input.GetSize(); ok && size != 0 && isSSEAtSize(fh, entry, size) {
+		// Nothing to change, and the size path's flush would merge the
+		// ciphertext chunks. Other sizes are refused under the lock below.
+		input.Valid &^= fuse.FATTR_SIZE
+	}
+	// Without an open handle a size change is saved like the other attributes:
+	// the remembered entry may be one the filer no longer holds.
+	_, sizeSet := input.GetSize()
+	if (!sizeSet || fh == nil) && path != "" {
 		var unlock func()
 		if path, fh, entry, unlock, status = wfs.lockNodePublication(ctx, input.NodeId, path, fh, entry); status != fuse.OK || entry == nil {
 			return status
 		}
-		defer unlock()
+		if sizeSet && fh != nil {
+			unlock() // opened while this waited: the handle's flush takes the lock
+		} else {
+			defer unlock()
+		}
 	}
-	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && input.Valid&fuse.FATTR_SIZE == 0 && path != "" {
+	if snapshot, ok := wfs.attributeEntrySnapshot(fh, entry); ok && (!sizeSet || fh == nil) && path != "" {
+		var grown uint64
 		entry, status = wfs.saveEntryAttributes(ctx, path, snapshot, input.Valid&(fuse.FATTR_UID|fuse.FATTR_GID), func(next *filer_pb.Entry) fuse.Status {
+			wfs.keepDirMtime(input, next)
+			// An S3-encrypted file that long already has nothing to cut.
+			if size, ok := input.GetSize(); ok && (size == 0 || !isSSEAtSize(nil, next, size)) {
+				if wormEnforced, _ := wfs.wormEnforcedForEntry(path, next); wormEnforced {
+					return fuse.EPERM
+				}
+				g, code := wfs.resizeEntry(ctx, input.NodeId, path, nil, next, size)
+				if code != fuse.OK {
+					return code
+				}
+				if g > grown {
+					grown = g
+				}
+			}
 			return wfs.applySetAttr(path, input, next)
 		}, func(live, acked *filer_pb.Entry) {
 			retainSetAttr(input, live, acked)
 		})
+		// Charged once, the most any attempt grew, failed or not: a resend
+		// whose first answer was lost replays on the entry it already grew,
+		// and a failure after a lost answer may follow stored growth.
+		wfs.AddUncommittedBytes(int64(grown))
 		if status != fuse.OK {
 			return status
 		}
@@ -108,6 +139,17 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			return flushStatus
 		}
 	}
+	// A failure from here on can come after the reply's attributes were
+	// recorded: the kernel never gets them and keeps the ones it has. Those
+	// of a resize stay unknown until all of it succeeded, and count from then.
+	resized := false
+	defer func() {
+		if code != fuse.OK {
+			wfs.distrustKernelAttr(input.NodeId)
+		} else if resized {
+			wfs.noteKernelAttr(input.NodeId, &out.Attr)
+		}
+	}()
 	if fh != nil {
 		if _, ok := input.GetSize(); ok && path != "" && (!wfs.option.WritebackCache || wfs.option.NfsExport) {
 			// A size change is stored before the reply, as it is without an
@@ -121,6 +163,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 		active := wfs.fhLockTable.AcquireLock("SetAttr", fh.fh, util.ExclusiveLock)
 		defer wfs.fhLockTable.ReleaseLock(fh.fh, active)
+		if wfs.shuttingDown.Load() {
+			return fuse.EIO
+		}
 		fh.entryLock.Lock()
 		defer fh.entryLock.Unlock()
 		// entry is the handle's shared LockedEntry.Entry. Async upload workers
@@ -140,93 +185,17 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	}
 
 	if size, ok := input.GetSize(); ok {
-		glog.V(4).Infof("%v setattr set size=%v chunks=%d", path, size, len(entry.GetChunks()))
-		// Refused before anything changes: the flush would refuse it after.
-		if current := filer.FileSize(entry); size > current && wfs.isOverQuotaAfter(size-current) {
-			return fuse.Status(syscall.ENOSPC)
+		var grown uint64
+		if grown, status = wfs.resizeEntry(ctx, input.NodeId, path, fh, entry, size); status != fuse.OK {
+			return status
 		}
-		// Invalidate the open-mtime cache so the next Open does not set
-		// FOPEN_KEEP_CACHE with stale kernel page cache data.
-		wfs.invalidateOpenMtimeCache(input.NodeId)
-		// Content inside the entry is cut to the new size, or stored as a
-		// chunk when the file grows past it.
-		if chunked, err := resizeInlineContent(entry, size, time.Now().UnixNano(), wfs.option.ChunkSizeLimit, wfs.saveDataAsChunk(path)); err != nil {
-			glog.Errorf("setattr %v size=%v: %v", path, size, err)
-			return writeErrorToFuseStatus(err)
-		} else if chunked && fh != nil {
-			fh.wfs.readAuth.Track(fh.FullPath(), entry.Chunks)
-			fh.entryChunkGroup.SetChunks(entry.Chunks)
-		}
-		oldFileSize := filer.FileSize(entry)
-		if size < oldFileSize {
-			// A manifest the cut goes through is cut as the chunks it holds.
-			cut, expanded, err := wfs.cutThroughManifests(ctx, path, entry.GetChunks(), int64(size))
-			if err != nil {
-				if ctx.Err() != nil {
-					return fuse.EINTR
-				}
-				glog.Warningf("%v truncate to %d: %v", path, size, err)
-				return fuse.EIO
-			}
-			if fh != nil {
-				fh.noteTruncate(size)
-				if expanded {
-					// Its chunks are not in the handle's base: a merge would take
-					// them for writes of this handle and put back the ones a
-					// peer's truncate dropped. Like a rewrite, they cannot go over
-					// a peer's chunk change.
-					fh.noteRewrite()
-				}
-			}
-			// fmt.Printf("truncate %v \n", fullPath)
-			var chunks []*filer_pb.FileChunk
-			var truncatedChunks []*filer_pb.FileChunk
-			for _, chunk := range cut {
-				int64Size := int64(chunk.Size)
-				if chunk.Offset+int64Size > int64(size) {
-					// this chunk is truncated
-					int64Size = int64(size) - chunk.Offset
-					if int64Size > 0 {
-						chunks = append(chunks, chunk)
-						glog.V(4).Infof("truncated chunk %+v from %d to %d\n", chunk.GetFileIdString(), chunk.Size, int64Size)
-						chunk.Size = uint64(int64Size)
-					} else {
-						glog.V(4).Infof("truncated whole chunk %+v\n", chunk.GetFileIdString())
-						truncatedChunks = append(truncatedChunks, chunk)
-					}
-				} else {
-					chunks = append(chunks, chunk)
-				}
-			}
-			// set the new chunks and reset entry cache
-			entry.Chunks = chunks
-			if fh != nil {
-				fh.wfs.readAuth.Track(fh.FullPath(), chunks)
-				fh.entryChunkGroup.SetChunks(chunks)
-			}
-		}
-		truncNow := time.Now()
-		entry.Attributes.Mtime = truncNow.Unix()
-		entry.Attributes.MtimeNs = int32(truncNow.Nanosecond())
-		if size != oldFileSize {
-			entry.Attributes.Md5 = nil
-		}
-		entry.Attributes.FileSize = size
-		if size == 0 {
-			clearS3Encryption(entry)
-			if fh != nil {
-				fh.entry.sseCheck = sync.Once{}
-			}
-		}
-		if size > oldFileSize {
-			// The writes that fill the range will not grow the file, so they
-			// charge nothing; the growth is counted here or the quota never
-			// sees it. Matches Write and Fallocate.
-			wfs.AddUncommittedBytes(int64(size - oldFileSize))
-		}
-
+		// The writes that fill the range will not grow the file, so they
+		// charge nothing; the growth is counted here or the quota never
+		// sees it. Matches Write and Fallocate.
+		wfs.AddUncommittedBytes(int64(grown))
 	}
 
+	modeBefore := entry.GetAttributes().GetFileMode()
 	if code := wfs.applySetAttr(path, input, entry); code != fuse.OK {
 		return code
 	}
@@ -242,22 +211,109 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	wfs.setAttrByPbEntry(&out.Attr, input.NodeId, entry, !includeSize)
 	wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
 	applyUnlinkedNlink(&out.Attr, path)
+	if includeSize {
+		// The flush or the save of the new size comes after the handle's
+		// locks: an open meanwhile serves it, and the kernel has the old one.
+		wfs.distrustKernelAttr(input.NodeId)
+		resized = true
+	}
 
 	if fh != nil {
+		fh.pendingAttrs |= input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME)
+		if entry.GetAttributes().GetFileMode() != modeBefore {
+			// a chown that cleared the set-id bits
+			fh.pendingAttrs |= fuse.FATTR_MODE
+		}
 		fh.dirtyMetadata = true
 		if includeSize {
 			fh.dirtyContent = true
 		}
 		return fuse.OK
 	}
-	if path == "" {
-		// removed while open: the remembered entry is all there is to update
-		wfs.rememberRemovedDir(input.NodeId, entry)
-		return fuse.OK
+	// A directory removed while open: an entry with a name and no handle was
+	// saved above. The remembered entry is all there is to update.
+	wfs.rememberRemovedDir(input.NodeId, entry)
+	return fuse.OK
+
+}
+
+// resizeEntry makes entry size bytes long. fh is the open handle entry belongs
+// to; without one entry is a copy that is saved by path. grown is the growth
+// the caller charges to the quota once the size is kept.
+func (wfs *WFS) resizeEntry(ctx context.Context, inode uint64, path util.FullPath, fh *FileHandle, entry *filer_pb.Entry, size uint64) (grown uint64, code fuse.Status) {
+	glog.V(4).Infof("%v setattr set size=%v chunks=%d", path, size, len(entry.GetChunks()))
+	// Cutting an S3 object's ciphertext, or padding it with plain zeros,
+	// corrupts it: S3 keeps the key metadata. Size 0 drops the
+	// encryption with the content.
+	if size != 0 && entry.SSEType() != filer_pb.SSEType_NONE {
+		return 0, fuse.ENOTSUP
 	}
-
-	return wfs.saveEntry(path, entry)
-
+	// Refused before anything changes: the flush would refuse it after.
+	if current := filer.FileSize(entry); size > current && wfs.isOverQuotaAfter(size-current) {
+		return 0, fuse.Status(syscall.ENOSPC)
+	}
+	// Invalidate the open-mtime cache so the next Open does not set
+	// FOPEN_KEEP_CACHE with stale kernel page cache data.
+	wfs.invalidateOpenMtimeCache(inode)
+	// Content inside the entry is cut to the new size, or stored as a
+	// chunk when the file grows past it.
+	if chunked, err := resizeInlineContent(entry, size, time.Now().UnixNano(), wfs.option.ChunkSizeLimit, wfs.saveDataAsChunk(path)); err != nil {
+		glog.Errorf("setattr %v size=%v: %v", path, size, err)
+		return 0, writeErrorToFuseStatus(err)
+	} else if chunked && fh != nil {
+		fh.wfs.readAuth.Track(fh.FullPath(), entry.Chunks)
+		fh.entryChunkGroup.SetChunks(entry.Chunks)
+	}
+	oldFileSize := filer.FileSize(entry)
+	if size < oldFileSize {
+		// A manifest the cut goes through is cut as the chunks it holds.
+		cut, expanded, err := wfs.cutThroughManifests(ctx, path, entry.GetChunks(), int64(size))
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, fuse.EINTR
+			}
+			glog.Warningf("%v truncate to %d: %v", path, size, err)
+			return 0, fuse.EIO
+		}
+		if fh != nil {
+			fh.noteTruncate(size)
+			if expanded {
+				// Its chunks are not in the handle's base: a merge would take
+				// them for writes of this handle and put back the ones a
+				// peer's truncate dropped. Like a rewrite, they cannot go over
+				// a peer's chunk change.
+				fh.noteRewrite()
+			}
+		}
+		chunks := filer.CutChunksAt(cut, int64(size))
+		// set the new chunks and reset entry cache
+		entry.Chunks = chunks
+		if fh != nil {
+			fh.wfs.readAuth.Track(fh.FullPath(), chunks)
+			fh.entryChunkGroup.SetChunks(chunks)
+		}
+	}
+	if size > oldFileSize && fh != nil {
+		fh.noteGrow()
+	}
+	truncNow := time.Now()
+	entry.Attributes.Mtime = truncNow.Unix()
+	entry.Attributes.MtimeNs = int32(truncNow.Nanosecond())
+	if size != oldFileSize {
+		entry.ClearContentDigest()
+	}
+	entry.Attributes.FileSize = size
+	if size == 0 {
+		entry.MarkRemoteCut()
+		entry.ClearSSE()
+		if fh != nil {
+			fh.entry.sseCheck = sync.Once{}
+		}
+	}
+	if size > oldFileSize {
+		grown = size - oldFileSize
+	}
+	return grown, fuse.OK
 }
 
 func retainSetAttr(input *fuse.SetAttrIn, live, acked *filer_pb.Entry) {
@@ -363,9 +419,6 @@ func (wfs *WFS) setAttrByPbEntry(out *fuse.Attr, inode uint64, entry *filer_pb.E
 	if entry == nil {
 		return
 	}
-	if entry.Attributes != nil && entry.Attributes.Inode != 0 {
-		out.Ino = entry.Attributes.Inode
-	}
 	if calculateSize {
 		out.Size = filer.FileSize(entry)
 	}
@@ -396,6 +449,7 @@ func (wfs *WFS) setAttrByPbEntry(out *fuse.Attr, inode uint64, entry *filer_pb.E
 	out.Uid = entry.Attributes.Uid
 	out.Gid = entry.Attributes.Gid
 	out.Rdev = entry.Attributes.Rdev
+	wfs.noteKernelAttr(inode, out)
 }
 
 func (wfs *WFS) setAttrByFilerEntry(out *fuse.Attr, inode uint64, entry *filer.Entry) {
@@ -428,6 +482,7 @@ func (wfs *WFS) setAttrByFilerEntry(out *fuse.Attr, inode uint64, entry *filer.E
 	out.Uid = entry.Attr.Uid
 	out.Gid = entry.Attr.Gid
 	out.Rdev = entry.Attr.Rdev
+	wfs.noteKernelAttr(inode, out)
 }
 
 func (wfs *WFS) outputPbEntry(out *fuse.EntryOut, inode uint64, entry *filer_pb.Entry) {
@@ -446,47 +501,155 @@ func (wfs *WFS) outputFilerEntry(out *fuse.EntryOut, inode uint64, entry *filer.
 	wfs.setAttrByFilerEntry(&out.Attr, inode, entry)
 }
 
-// touchDirMtimeCtimeBest updates a directory's mtime and ctime using the
-// best strategy for the current mode:
-//   - WritebackCache: local meta cache only (no filer RPC)
-//   - Normal mode: filer UpdateEntry RPC for POSIX correctness
+// touchDirMtimeCtimeBest sets a directory's mtime and ctime to now after an
+// entry in it was created or removed, as POSIX requires. With -writebackCache
+// they stay in an in-memory overlay (setDirMtime), avoiding LevelDB reads and
+// writes. Otherwise they are saved to the filer in the background (dirTimes),
+// and the mount shows them meanwhile (dirMtimeOverlay).
 func (wfs *WFS) touchDirMtimeCtimeBest(dirPath util.FullPath) {
+	// The kernel holds the directory an operation changes an entry of, so the
+	// table knows it unless a rename moved it meanwhile.
+	inode, found := wfs.inodeToPath.GetInode(dirPath)
+	if !found {
+		return
+	}
+	now := time.Now()
 	if wfs.option.WritebackCache {
-		wfs.touchDirMtimeCtimeLocal(dirPath)
-	} else {
-		wfs.touchDirMtimeCtime(dirPath)
+		wfs.setDirMtime(inode, now)
+		return
+	}
+	if string(dirPath) == wfs.option.FilerMountRootPath {
+		return // its times are the mount's own (setRootAttr), and never saved
+	}
+	// A WFS not made by NewSeaweedFileSystem has no background saves.
+	if wfs.dirTimes == nil || !wfs.dirTimes.touch(inode, dirPath, now) {
+		wfs.saveDirTimes(inode, dirPath, now)
 	}
 }
 
-// touchDirMtimeCtime updates a directory's mtime and ctime on the filer.
-// POSIX requires this when entries are created or removed in the directory.
-func (wfs *WFS) touchDirMtimeCtime(dirPath util.FullPath) {
+// dirTimesCurrent is the status of a directory times save that found nothing
+// to save.
+const dirTimesCurrent = fuse.Status(syscall.EALREADY)
+
+// saveDirTimes saves t as the mtime and ctime of the directory inode on the
+// filer, unless the directory changed at t or later (changedBefore). path is
+// the directory's name at t, for a directory the kernel forgot since. The save
+// holds the directory's publication lock and is conditional on the entry it
+// was made from, like a chmod's: when another change replaced the entry
+// meanwhile, the filer's entry is read and the rule applied to it, up to three
+// times (saveEntryAttributes), and a stale copy is never written back. Errors
+// are not retried: callers ignore the outcome, and retrying a write conflict
+// on a directory many writers share only adds to the conflicts. The mount
+// keeps showing times it did not save, as with -writebackCache, unless a
+// later change superseded them or the directory is gone.
+func (wfs *WFS) saveDirTimes(inode uint64, path util.FullPath, t time.Time) {
+	ctx := context.Background()
+	unlock := func() {}
+	keep := true
+	defer func() {
+		unlock()
+		if keep && wfs.inodeToPath.HasInode(inode) {
+			wfs.setDirMtime(inode, t)
+		}
+	}()
+	current, _, entry, status := wfs.maybeReadEntry(ctx, inode)
+	switch {
+	case status == fuse.OK && current == "":
+		keep = false // removed, still open: Rmdir kept its times
+		return
+	case status == fuse.OK:
+		if current, _, entry, unlock, status = wfs.lockNodePublication(ctx, inode, current, nil, entry); status != fuse.OK {
+			return
+		}
+		if current == "" {
+			keep = false
+			return
+		}
+		path = current
+	case wfs.inodeToPath.HasInode(inode):
+		return // the filer failed, or the kernel holds it under a name that went
+	default:
+		// The kernel forgot the directory: it goes by the name it had, while
+		// that still names it. A rename may have put another one there.
+		unlock = wfs.lockMetadataPublication(path)
+		if entry, _, status = wfs.maybeLoadEntry(ctx, path); status != fuse.OK {
+			return
+		}
+		if dir, _ := path.DirAndName(); !sameFile(inode, path, filer.FromPbEntry(dir, entry)) {
+			return
+		}
+	}
 	// The mount root reports its own times (setRootAttr), and maybeLoadEntry
 	// synthesizes its entry from the mount options instead of reading the
 	// filer. Saving that entry would replace the real directory on the filer,
 	// dropping what only the filer holds: its extended attributes and, when the
 	// root is a bucket, the bucket's quota and the settings S3 keeps on it.
-	if string(dirPath) == wfs.option.FilerMountRootPath {
+	if string(path) == wfs.option.FilerMountRootPath || !entry.GetIsDirectory() {
+		keep = false
 		return
 	}
-	dirEntry, _, code := wfs.maybeLoadEntry(context.Background(), dirPath)
-	if code != fuse.OK || dirEntry == nil || dirEntry.Attributes == nil {
+	// The cached entry first, the filer's after a refused comparison.
+	_, status = wfs.saveEntryAttributes(ctx, path, entry, 0, func(next *filer_pb.Entry) fuse.Status {
+		if !changedBefore(next, t) {
+			return dirTimesCurrent
+		}
+		next.Attributes.Mtime, next.Attributes.MtimeNs = t.Unix(), int32(t.Nanosecond())
+		next.Attributes.Ctime, next.Attributes.CtimeNs = t.Unix(), int32(t.Nanosecond())
+		return fuse.OK
+	}, func(live, acked *filer_pb.Entry) {})
+	if status == fuse.OK || status == dirTimesCurrent {
+		keep = false
 		return
 	}
-	now := time.Now()
-	dirEntry.Attributes.Mtime = now.Unix()
-	dirEntry.Attributes.MtimeNs = int32(now.Nanosecond())
-	dirEntry.Attributes.Ctime = now.Unix()
-	dirEntry.Attributes.CtimeNs = int32(now.Nanosecond())
-	wfs.saveEntry(dirPath, dirEntry)
+	glog.V(1).Infof("save times of directory %s: %v", path, status)
 }
 
-// touchDirMtimeCtimeLocal updates a directory's mtime and ctime in an in-memory
-// overlay, avoiding LevelDB reads and writes entirely. The overlay is applied
-// by applyInMemoryDirMtime when GetAttr/Lookup reads the directory's attributes.
-func (wfs *WFS) touchDirMtimeCtimeLocal(dirPath util.FullPath) {
-	if inode, found := wfs.inodeToPath.GetInode(dirPath); found {
-		wfs.setDirMtime(inode, time.Now())
+// changedBefore reports whether the entry records no change at t or later: its
+// ctime, or its mtime when it has no ctime, is before t. A later change of the
+// directory, by this mount or another, wins over one at t: a create or remove
+// there set times as late already, and an explicit mtime, as tar and rsync -a
+// set after filling a directory, must not be replaced by the time of a change
+// made before it.
+func changedBefore(entry *filer_pb.Entry, t time.Time) bool {
+	attr := entry.GetAttributes()
+	if attr == nil {
+		return false
+	}
+	sec, nsec := attr.Ctime, attr.CtimeNs
+	if sec == 0 {
+		sec, nsec = attr.Mtime, attr.MtimeNs
+	}
+	return t.After(time.Unix(sec, int64(nsec)))
+}
+
+// dirMtimeOverlay is the time of the latest change in the directory inode the
+// mount shows over its entry: kept in memory with -writebackCache or when its
+// save failed, otherwise until its save ends.
+func (wfs *WFS) dirMtimeOverlay(inode uint64) (t time.Time, ok bool) {
+	// The save first: a failed one keeps its time below before it ends.
+	if wfs.dirTimes != nil {
+		t, ok = wfs.dirTimes.latest(inode)
+	}
+	wfs.dirMtimeMu.Lock()
+	kept, found := wfs.dirMtimeMap[inode]
+	wfs.dirMtimeMu.Unlock()
+	if found && (!ok || kept.After(t)) {
+		t, ok = kept, true
+	}
+	return t, ok
+}
+
+// keepDirMtime gives a directory the mtime the mount shows for it
+// (dirMtimeOverlay) in the entry a SetAttr saves, before applySetAttr sets the
+// SetAttr's own mtime, if any, over it: the ctime the SetAttr sets hides the
+// overlay from then on, and makes the save in the background skip the
+// directory.
+func (wfs *WFS) keepDirMtime(input *fuse.SetAttrIn, entry *filer_pb.Entry) {
+	if !entry.GetIsDirectory() {
+		return
+	}
+	if t, ok := wfs.dirMtimeOverlay(input.NodeId); ok && changedBefore(entry, t) {
+		entry.Attributes.Mtime, entry.Attributes.MtimeNs = t.Unix(), int32(t.Nanosecond())
 	}
 }
 
@@ -495,6 +658,12 @@ const dirMtimeMapMaxSize = 8192
 func (wfs *WFS) setDirMtime(inode uint64, t time.Time) {
 	wfs.dirMtimeMu.Lock()
 	defer wfs.dirMtimeMu.Unlock()
+	if wfs.dirMtimeMap == nil {
+		wfs.dirMtimeMap = make(map[uint64]time.Time)
+	}
+	if kept, found := wfs.dirMtimeMap[inode]; found && !t.After(kept) {
+		return // a later time is kept already, as when saves fail out of order
+	}
 	if len(wfs.dirMtimeMap) >= dirMtimeMapMaxSize {
 		for k := range wfs.dirMtimeMap {
 			delete(wfs.dirMtimeMap, k)
@@ -505,20 +674,17 @@ func (wfs *WFS) setDirMtime(inode uint64, t time.Time) {
 }
 
 // applyInMemoryDirMtime overlays the in-memory mtime/ctime onto fuse.Attr
-// for directories that had recent child mutations.
+// for directories that had recent child mutations, unless the attributes
+// record a change at that time or later (changedBefore).
 func (wfs *WFS) applyInMemoryDirMtime(out *fuse.Attr, inode uint64) {
-	wfs.dirMtimeMu.Lock()
-	if t, ok := wfs.dirMtimeMap[inode]; ok {
-		sec := uint64(t.Unix())
-		nsec := uint32(t.Nanosecond())
-		if sec > out.Mtime || (sec == out.Mtime && nsec > out.Mtimensec) {
-			out.Mtime = sec
-			out.Mtimensec = nsec
-			out.Ctime = sec
-			out.Ctimensec = nsec
-		}
+	t, ok := wfs.dirMtimeOverlay(inode)
+	// out.Ctime is the entry's ctime, or its mtime when it has none
+	if !ok || !t.After(time.Unix(int64(out.Ctime), int64(out.Ctimensec))) {
+		return
 	}
-	wfs.dirMtimeMu.Unlock()
+	sec, nsec := uint64(t.Unix()), uint32(t.Nanosecond())
+	out.Mtime, out.Mtimensec = sec, nsec
+	out.Ctime, out.Ctimensec = sec, nsec
 }
 
 const atimeMapMaxSize = 8192
@@ -671,4 +837,16 @@ func toOsFileType(mode uint32) os.FileMode {
 
 func toOsFileMode(mode uint32) os.FileMode {
 	return toOsFileType(mode) | os.FileMode(mode&07777)
+}
+
+// isSSEAtSize reports whether the entry is S3-encrypted and already size
+// bytes long, reading through the handle's lock when one is open, since
+// upload workers change its chunk list.
+func isSSEAtSize(fh *FileHandle, entry *filer_pb.Entry, size uint64) bool {
+	if fh != nil && fh.entry != nil {
+		fh.entry.RLock()
+		defer fh.entry.RUnlock()
+		return fh.entry.sseTypeLocked() != filer_pb.SSEType_NONE && size == filer.FileSize(fh.entry.Entry)
+	}
+	return entry.SSEType() != filer_pb.SSEType_NONE && size == filer.FileSize(entry)
 }

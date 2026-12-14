@@ -26,9 +26,11 @@
 # A set env var wins over the file, so the file can stay empty (or absent).
 
 # The FIPS 140-3 mode of every process that reads this file: "off", "on" or
-# "strict" (WEED_FIPS_MODE). Unset leaves each process as it is. Go processes
-# take the mode from GODEBUG and refuse to start when it differs: "off" needs
-# fips140=off, "on" needs fips140=on, "strict" needs fips140=only. The Rust
+# "strict" (WEED_FIPS_MODE). Unset, WEED_FIPS_MODE_DEFAULT applies, which the
+# Docker image's entrypoint sets to "on"; without it each process stays as it
+# is. Go processes take the mode from GODEBUG and refuse to start when it
+# differs: "off" needs fips140=off, "on" needs fips140=on, "strict" needs
+# fips140=only. The Rust
 # volume server, workers and vector engine take it from here: under "on" and
 # "strict" their TLS offers and accepts only the FIPS 140-3 versions, cipher
 # suites, key exchange groups and signature schemes Go allows in that mode.

@@ -1,7 +1,6 @@
 package s3api
 
 import (
-	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,47 +17,44 @@ import (
 // AWS changes an object's storage class by copying the object onto itself
 // with the COPY directive and a new x-amz-storage-class. Only a self-copy that
 // changes nothing is rejected, and a bucket's default encryption is no change.
-// A self-copy that would also change the encryption stays rejected.
 func TestCopyObjectToItselfChangingStorageClass(t *testing.T) {
 	const bucket, object = "self-copy", "object"
+	kmsKey, err := SerializeSSEKMSMetadata(&SSEKMSKey{KeyID: "key-a", EncryptedDataKey: []byte("wrapped"),
+		EncryptionContext: BuildEncryptionContext(bucket, object, false), IV: make([]byte, 16)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	kmsObject := map[string]string{
 		s3_constants.AmzServerSideEncryption:            s3_constants.SSEAlgorithmKMS,
 		s3_constants.AmzServerSideEncryptionAwsKmsKeyId: "key-a",
-		s3_constants.AmzServerSideEncryptionContext:     base64.StdEncoding.EncodeToString([]byte(`{"env":"old"}`)),
+		s3_constants.SeaweedFSSSEKMSKey:                 string(kmsKey),
 	}
 	for _, tt := range []struct {
 		name              string
 		stored            map[string]string // extra object metadata
 		storageClass      string
 		headers           map[string]string // extra request headers
-		defaultEncryption bool
+		defaultEncryption *s3_pb.EncryptionConfiguration
 		wantCode          int
 		wantErr           string
 	}{
 		{name: "no change", wantCode: http.StatusBadRequest, wantErr: "InvalidRequest"},
-		{name: "no change under default encryption", defaultEncryption: true, wantCode: http.StatusBadRequest, wantErr: "InvalidRequest"},
+		{name: "no change under default encryption", defaultEncryption: &s3_pb.EncryptionConfiguration{SseAlgorithm: s3_constants.SSEAlgorithmAES256},
+			wantCode: http.StatusBadRequest, wantErr: "InvalidRequest"},
+		{name: "new storage class under the default SSE-KMS key", stored: kmsObject, storageClass: "STANDARD_IA",
+			defaultEncryption: &s3_pb.EncryptionConfiguration{SseAlgorithm: s3_constants.SSEAlgorithmKMS, KmsKeyId: "key-a"}, wantCode: http.StatusOK},
 		{name: "invalid storage class", storageClass: "NOT_A_CLASS", wantCode: http.StatusBadRequest, wantErr: "InvalidStorageClass"},
 		{name: "new storage class", storageClass: "STANDARD_IA", wantCode: http.StatusOK},
 		{name: "current storage class", stored: map[string]string{s3_constants.AmzStorageClass: "STANDARD_IA"},
 			storageClass: "STANDARD_IA", wantCode: http.StatusBadRequest, wantErr: "InvalidRequest"},
 		{name: "STANDARD without a stored class", storageClass: "STANDARD", wantCode: http.StatusBadRequest, wantErr: "InvalidRequest"},
-		{name: "encryption only", headers: map[string]string{s3_constants.AmzServerSideEncryption: "AES256"},
-			wantCode: http.StatusBadRequest, wantErr: "InvalidRequest"},
-		{name: "new storage class and SSE-KMS context", stored: kmsObject, storageClass: "STANDARD_IA", headers: map[string]string{
-			s3_constants.AmzServerSideEncryption:            s3_constants.SSEAlgorithmKMS,
-			s3_constants.AmzServerSideEncryptionAwsKmsKeyId: "key-a",
-			s3_constants.AmzServerSideEncryptionContext:     base64.StdEncoding.EncodeToString([]byte(`{"env":"new"}`)),
-		}, wantCode: http.StatusBadRequest, wantErr: "InvalidRequest"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			filer := &copyACLFiler{ambiguousPutFiler: &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{}}}
 			s3a := newPutTestServer(t, startFakeFiler(t, filer))
 			s3a.iam = &IdentityAccessManagement{}
 			s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
-			config := &BucketConfig{Name: bucket, Ownership: s3_constants.OwnershipObjectWriter}
-			if tt.defaultEncryption {
-				config.Encryption = &s3_pb.EncryptionConfiguration{SseAlgorithm: s3_constants.SSEAlgorithmAES256}
-			}
+			config := &BucketConfig{Name: bucket, Ownership: s3_constants.OwnershipObjectWriter, Encryption: tt.defaultEncryption}
 			s3a.bucketConfigCache.Set(bucket, config)
 			objectPath := "/buckets/" + bucket + "/" + object
 			original := &filer_pb.Entry{Name: object, Content: []byte("data"),

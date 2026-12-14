@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/dirusage"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 )
@@ -141,6 +142,19 @@ func TestOldestLiveCursorCountsSyncPositions(t *testing.T) {
 		got, err := oldestLiveCursorNs(context.Background(), client, runNow, 30*day)
 		if err != nil || got != synced {
 			t.Fatalf("oldestLiveCursorNs = %d, %v, want %d", got, err, synced)
+		}
+	})
+}
+
+func TestOldestLiveCursorCountsDirUsageCursor(t *testing.T) {
+	runNow := time.Date(2026, 3, 20, 0, 0, 0, 0, time.UTC)
+	f := newFakeFiler(t)
+	replayed := time.Date(2026, 3, 10, 0, 0, 0, 0, time.UTC).UnixNano()
+	f.put(dirusage.Dir, "cursor-1.json", runNow.Add(-time.Hour), `{"ts_ns":`+itoa(replayed)+`}`)
+	f.withClient(t, func(client filer_pb.SeaweedFilerClient) {
+		got, err := oldestLiveCursorNs(context.Background(), client, runNow, 0)
+		if err != nil || got != replayed {
+			t.Fatalf("oldestLiveCursorNs = %d, %v, want %d", got, err, replayed)
 		}
 	})
 }

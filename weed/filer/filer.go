@@ -105,6 +105,7 @@ type Filer struct {
 	manifestRetryQueue            *DeletionRetryQueue
 	persistedLogCache             *persistedLogCache
 	metaLogInflight               metaLogInflight
+	restoredMetaLog               restoredMetaLog
 	remoteTombstones              *remoteDeletionTombstones
 	// EntryLockTable serializes mutations per entry path. The filer server
 	// holds it across local read-modify-write mutations and the meta
@@ -151,6 +152,12 @@ type Filer struct {
 	// Nil for Filer literals built without NewFiler.
 	flushCtx    context.Context
 	flushCancel context.CancelFunc
+	// assignPool hands out the file ids of uploads, drawn from the master in
+	// batches. Nil until InitAssignPool.
+	assignPool *assignPool
+	// startedTsNs is when this process started. UniqueFilerId is new on every
+	// start, so log files named before it may be an earlier run's.
+	startedTsNs int64
 }
 
 func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb.ServerAddress, filerGroup string, collection string, replication string, dataCenter string, maxFilenameLength uint32, notifyFn func()) *Filer {
@@ -162,6 +169,7 @@ func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb
 		FilerConf:           NewFilerConf(),
 		RemoteStorage:       NewFilerRemoteStorage(),
 		UniqueFilerId:       util.RandomInt32(),
+		startedTsNs:         time.Now().UnixNano(),
 		Dlm:                 lock_manager.NewDistributedLockManager(filerHost),
 		MaxFilenameLength:   maxFilenameLength,
 		deletionQuit:        make(chan struct{}),
@@ -488,6 +496,7 @@ func (f *Filer) SetStore(store FilerStore) (isFresh bool) {
 	f.Store = wrapper
 
 	isFresh = f.setOrLoadFilerStoreSignature(store)
+	f.replayUnflushedMetaLog()
 
 	// Recover deletions that were pending when a previous process died, and keep
 	// the durable ledger snapshotted while running (see filer_deletion_persist.go).
@@ -558,6 +567,13 @@ func (f *Filer) TransactionCovers(ctx context.Context, paths ...util.FullPath) b
 func (f *Filer) RefusesConflictingCommits(path util.FullPath) bool {
 	fsw, ok := f.Store.(*FilerStoreWrapper)
 	return ok && fsw.refusesConflictingCommits(path)
+}
+
+// DefaultStoreHolds reports whether the entry at path, and everything under
+// it, is kept in the default store, the one whose signature peers compare.
+func (f *Filer) DefaultStoreHolds(path util.FullPath) bool {
+	fsw, ok := f.Store.(*FilerStoreWrapper)
+	return !ok || fsw.defaultStoreHoldsTree(path)
 }
 
 // OverwritesAtOnce reports whether an entry inserted at path replaces what is
@@ -654,6 +670,12 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 			if oldEntry, oldFromStore, findErr = f.findEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), entry.FullPath); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 				return fmt.Errorf("find entry %s: %w", entry.FullPath, findErr)
 			}
+		}
+	}
+
+	if !isFromOtherCluster {
+		if err := CheckLockMark(ctx, oldEntry, entry); err != nil {
+			return err
 		}
 	}
 
@@ -756,7 +778,9 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 	f.NotifyUpdateEvent(ctx, oldEntry, entry, true, isFromOtherCluster, signatures)
 	emitted = true
 
-	f.deleteChunksIfNotNew(ctx, oldEntry, entry)
+	if !replacedChunksKept(ctx) {
+		f.DeleteChunksIfNotNew(ctx, oldEntry, entry)
+	}
 
 	glog.V(4).InfofCtx(ctx, "CreateEntry %s: created", entry.FullPath)
 
@@ -793,6 +817,9 @@ func (f *Filer) ReplaceFileForRename(ctx context.Context, entry *Entry, maxFilen
 	}
 	if current != nil && current.IsDirectory() {
 		return fmt.Errorf("%s: %w", entry.FullPath, filer_pb.ErrExistingIsDirectory)
+	}
+	if err := CheckLockMark(ctx, current, entry); err != nil {
+		return err
 	}
 	if entry.Attr.Atime.IsZero() {
 		entry.Attr.Atime = entryInitialAtime(entry.Attr)
@@ -847,9 +874,23 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 
 	// check the store directly
 	glog.V(4).InfofCtx(ctx, "find uncached directory: %s", dirPath)
-	dirEntry, findErr := f.FindEntry(ctx, util.FullPath(dirPath))
+	findCtx := ctx
+	if ctx.Value(storeTransactionKey{}) != nil {
+		// Read the store only, so no remote stat holds the transaction open;
+		// the caller ran FetchMissingRemoteParents before it began.
+		findCtx = context.WithValue(ctx, lazyFetchContextKey{}, true)
+	}
+	dirEntry, findErr := f.FindEntry(findCtx, util.FullPath(dirPath))
 	if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 		return findErr
+	}
+	if dirEntry == nil && ctx.Value(expiredParentsRefusedKey{}) != nil {
+		// An expired parent is hidden from the lookup but still stored.
+		if _, rowErr := f.Store.FindEntry(ctx, util.FullPath(dirPath)); rowErr == nil {
+			return &ExpiredEntryError{Path: util.FullPath(dirPath)}
+		} else if !errors.Is(rowErr, filer_pb.ErrNotFound) {
+			return rowErr
+		}
 	}
 
 	// no such existing directory
@@ -909,7 +950,7 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		unlock()
 		if mkdirErr != nil {
 			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
-			if fEntry, err := f.FindEntry(ctx, util.FullPath(dirPath)); err == filer_pb.ErrNotFound || fEntry == nil {
+			if fEntry, err := f.FindEntry(findCtx, util.FullPath(dirPath)); err == filer_pb.ErrNotFound || fEntry == nil {
 				glog.V(3).InfofCtx(ctx, "mkdir %s: %v", dirPath, mkdirErr)
 				return fmt.Errorf("mkdir %s: %v", dirPath, mkdirErr)
 			}
@@ -1050,6 +1091,11 @@ func (f *Filer) UpdateEntry(ctx context.Context, oldEntry, entry *Entry, isFromO
 func (f *Filer) updateEntry(ctx context.Context, oldEntry, entry *Entry, isFromOtherCluster bool, oldFromStore bool) (err error) {
 	if entry.FullPath.HasDotSegment() {
 		return fmt.Errorf("invalid path %s", entry.FullPath)
+	}
+	if !isFromOtherCluster {
+		if err := CheckLockMark(ctx, oldEntry, entry); err != nil {
+			return err
+		}
 	}
 	ctx = f.syncWriteContext(ctx, entry.FullPath)
 	if oldEntry != nil {
@@ -1256,13 +1302,8 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 
 // listingExpired reports whether a listing leaves the entry out and deletes it.
 func listingExpired(entry *Entry) bool {
-	if entry.TtlSec <= 0 || entry.IsDirectory() {
-		return false
-	}
-	if entry.IsExpireS3Enabled() {
-		return entry.GetS3ExpireTime().Before(time.Now()) && !entry.IsS3Versioning()
-	}
-	return entry.Crtime.Add(time.Duration(entry.TtlSec) * time.Second).Before(time.Now())
+	expiresAt, ok := entry.ExpiresAt()
+	return ok && expiresAt.Before(time.Now())
 }
 
 // DeleteEmptyParentDirectories recursively checks and deletes parent directories if they become empty.
@@ -1326,6 +1367,9 @@ func (f *Filer) DeleteEmptyParentDirectories(ctx context.Context, dirPath util.F
 	glog.V(2).InfofCtx(ctx, "DeleteEmptyParentDirectories: deleting empty directory %s", dirPath)
 	parentDir, _ := dirPath.DirAndName()
 	if dirEntry, findErr := f.FindEntry(ctx, dirPath); findErr == nil {
+		if dirEntry.IsDirectoryKeyObject() {
+			return
+		}
 		if delErr := f.doDeleteEntryMetaAndData(f.emptyFolderDeleteContext(ctx, dirPath), dirEntry, false, false, nil); delErr == nil {
 			// Successfully deleted, continue checking upwards
 			f.DeleteEmptyParentDirectories(ctx, util.FullPath(parentDir), stopAtPath)
@@ -1395,7 +1439,5 @@ func (f *Filer) IsDirectoryKeyObject(ctx context.Context, p util.FullPath) (bool
 	if entry == nil {
 		return false, nil
 	}
-	// Mirror filer_pb.Entry.IsDirectoryKeyObject so the cleaner keeps a promoted file's data.
-	_, isPrefixObject := entry.Extended[s3_constants.SeaweedFSPrefixObject]
-	return entry.IsDirectory() && (entry.Mime != "" || len(entry.GetChunks()) > 0 || len(entry.Content) > 0 || entry.IsInRemoteOnly() || isPrefixObject), nil
+	return entry.IsDirectoryKeyObject(), nil
 }

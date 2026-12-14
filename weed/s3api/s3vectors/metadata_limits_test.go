@@ -16,6 +16,23 @@ func vectorWithMetadata(key string, metadata map[string]interface{}) *PutInputVe
 	return &PutInputVector{Key: key, Data: &VectorData{Float32: []float32{1, 2, 3}}, Metadata: metadata}
 }
 
+// stringKeys is n filterable keys, each holding a string of size bytes.
+func stringKeys(n, size int) map[string]interface{} {
+	m := make(map[string]interface{}, n)
+	for i := range n {
+		m[fmt.Sprintf("k%02d", i)] = strings.Repeat("x", size)
+	}
+	return m
+}
+
+func stringList(n, size int) []interface{} {
+	list := make([]interface{}, n)
+	for i := range list {
+		list[i] = strings.Repeat("x", size)
+	}
+	return list
+}
+
 func TestToPutVectorMetadataLimits(t *testing.T) {
 	cfg := &MetadataConfiguration{NonFilterableMetadataKeys: []string{"body"}}
 	manyKeys := func(n int) map[string]interface{} {
@@ -37,7 +54,13 @@ func TestToPutVectorMetadataLimits(t *testing.T) {
 		{"keys at limit", vectorWithMetadata("a", manyKeys(vectorMetadataMaxKeys)), true},
 		{"keys over limit", vectorWithMetadata("a", manyKeys(vectorMetadataMaxKeys+1)), false},
 		{"small filterable", vectorWithMetadata("a", map[string]interface{}{"genre": "jazz"}), true},
-		{"filterable over 2KB", vectorWithMetadata("a", map[string]interface{}{"genre": strings.Repeat("x", vectorFilterableMetadataMaxBytes)}), false},
+		{"filterable string at 2KB", vectorWithMetadata("a", map[string]interface{}{"genre": strings.Repeat("x", filterableStringMaxBytes)}), true},
+		{"filterable string over 2KB", vectorWithMetadata("a", map[string]interface{}{"genre": strings.Repeat("x", filterableStringMaxBytes+1)}), false},
+		{"multibyte filterable string over 2KB", vectorWithMetadata("a", map[string]interface{}{"genre": strings.Repeat("é", filterableStringMaxBytes/2+1)}), false},
+		{"filterable list element over 2KB", vectorWithMetadata("a", map[string]interface{}{"tags": []interface{}{"a", strings.Repeat("x", filterableStringMaxBytes+1)}}), false},
+		{"filterable over the CLASSIC 2KB in short values", vectorWithMetadata("a", stringKeys(10, 2000)), true},
+		{"filterable at 40KB in short values", vectorWithMetadata("a", stringKeys(20, 2000)), true},
+		{"filterable over 40KB in short values", vectorWithMetadata("a", stringKeys(21, 2000)), false},
 		{"non-filterable over 2KB", vectorWithMetadata("a", map[string]interface{}{"body": strings.Repeat("x", 30*1024)}), true},
 		{"non-filterable over the CLASSIC 40KB", vectorWithMetadata("a", map[string]interface{}{"body": strings.Repeat("x", 60*1024)}), true},
 		{"total over 100KB", vectorWithMetadata("a", map[string]interface{}{"body": strings.Repeat("x", vectorMetadataMaxBytes)}), false},
@@ -45,9 +68,14 @@ func TestToPutVectorMetadataLimits(t *testing.T) {
 			"body": strings.Repeat("x", 60*1024), "genre": "jazz", "k2": strings.Repeat("y", 1024),
 			"k3": strings.Repeat("z", 45*1024),
 		}), false},
-		{"nested filterable counted", vectorWithMetadata("a", map[string]interface{}{
+		{"list elements under 2KB", vectorWithMetadata("a", map[string]interface{}{
 			"tags": []interface{}{strings.Repeat("x", 1500), strings.Repeat("y", 1500)},
-		}), false},
+		}), true},
+		{"nested filterable counted", vectorWithMetadata("a", map[string]interface{}{"tags": stringList(21, 2000)}), false},
+		{"nested object string under 2KB", vectorWithMetadata("a", map[string]interface{}{"doc": map[string]interface{}{"text": strings.Repeat("x", filterableStringMaxBytes)}}), true},
+		{"nested object string over 2KB", vectorWithMetadata("a", map[string]interface{}{"doc": map[string]interface{}{"text": strings.Repeat("x", filterableStringMaxBytes+1)}}), false},
+		{"nested list string over 2KB", vectorWithMetadata("a", map[string]interface{}{"tags": []interface{}{[]interface{}{strings.Repeat("x", filterableStringMaxBytes+1)}}}), false},
+		{"non-filterable nested string over 2KB", vectorWithMetadata("a", map[string]interface{}{"body": map[string]interface{}{"text": strings.Repeat("x", 30*1024)}}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := toPutVector(tc.v, 3, cfg); (err == nil) != tc.ok {
@@ -196,12 +224,21 @@ func TestQueryVectorsFilterConstraintLimit(t *testing.T) {
 }
 
 func TestCheckVectorMetadataAcceptsExactLimits(t *testing.T) {
-	filterable := map[string]interface{}{"genre": strings.Repeat("x", vectorFilterableMetadataMaxBytes-12)}
+	filterable := stringKeys(20, 2000)
+	encoded, _ := json.Marshal(filterable)
+	filterable["pad"] = strings.Repeat("x", vectorFilterableMetadataMaxBytes-len(encoded)-len(`,"pad":""`))
 	if encoded, _ := json.Marshal(filterable); len(encoded) != vectorFilterableMetadataMaxBytes {
 		t.Fatalf("filterable metadata encodes to %d bytes, want %d", len(encoded), vectorFilterableMetadataMaxBytes)
 	}
 	if err := checkVectorMetadata("a", filterable, nil); err != nil {
 		t.Fatalf("filterable metadata of exactly %d bytes: %v", vectorFilterableMetadataMaxBytes, err)
+	}
+	filterable["pad"] = filterable["pad"].(string) + "x"
+	if err := checkVectorMetadata("a", filterable, nil); err == nil {
+		t.Fatalf("filterable metadata of %d bytes was accepted", vectorFilterableMetadataMaxBytes+1)
+	}
+	if err := checkVectorMetadata("a", map[string]interface{}{"genre": strings.Repeat("é", filterableStringMaxBytes/2)}, nil); err != nil {
+		t.Fatalf("filterable string of exactly %d bytes: %v", filterableStringMaxBytes, err)
 	}
 	total := map[string]interface{}{"genre": "x", "body": strings.Repeat("x", vectorMetadataMaxBytes-23)}
 	if encoded, _ := json.Marshal(total); len(encoded) != vectorMetadataMaxBytes {
@@ -209,5 +246,26 @@ func TestCheckVectorMetadataAcceptsExactLimits(t *testing.T) {
 	}
 	if err := checkVectorMetadata("a", total, &MetadataConfiguration{NonFilterableMetadataKeys: []string{"body"}}); err != nil {
 		t.Fatalf("metadata of exactly %d bytes: %v", vectorMetadataMaxBytes, err)
+	}
+}
+
+func TestMetadataSizeCountsHTMLCharactersOnce(t *testing.T) {
+	filterable := map[string]interface{}{}
+	for i := 0; i < 20; i++ {
+		filterable[fmt.Sprintf("k%02d", i)] = strings.Repeat("<", 2000)
+	}
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(filterable)
+	sent := b.Len() - 1
+	if sent > vectorFilterableMetadataMaxBytes {
+		t.Fatalf("test metadata is %d bytes as sent, over the %d limit", sent, vectorFilterableMetadataMaxBytes)
+	}
+	if escaped, _ := json.Marshal(filterable); len(escaped) <= vectorFilterableMetadataMaxBytes {
+		t.Fatalf("escaped metadata is %d bytes, which no longer shows the difference", len(escaped))
+	}
+	if err := checkVectorMetadata("a", filterable, nil); err != nil {
+		t.Fatalf("%d bytes of filterable metadata as sent: %v", sent, err)
 	}
 }

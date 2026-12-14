@@ -1,0 +1,15 @@
+{
+  "volume_id": "v1",
+  "desired_rf": 1,
+  "slots": [
+    {
+      "server_id": "node-a",
+      "pool_id": "pool-0",
+      "replica_id": "r1",
+      "source": "existing_replica",
+      "data_addr": "10.0.0.1:7001",
+      "ctrl_addr": "10.0.0.1:7002",
+      "nvme_listen_port": 4420
+    }
+  ]
+}

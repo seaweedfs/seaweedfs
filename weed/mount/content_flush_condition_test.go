@@ -32,7 +32,7 @@ func (s *contentFlushConditionFiler) CreateEntry(ctx context.Context, r *filer_p
 		matches := false
 		switch c.Kind {
 		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
-			matches = proto.Equal(c.ExpectedEntry, s.entry)
+			matches = sameStored(c.ExpectedEntry, s.entry)
 		case filer_pb.WriteCondition_IF_NOT_EXISTS:
 			matches = s.entry == nil
 		}
@@ -56,7 +56,7 @@ func (s *contentFlushConditionFiler) CreateEntry(ctx context.Context, r *filer_p
 func (s *contentFlushConditionFiler) UpdateEntry(ctx context.Context, r *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if clauses := r.GetCondition().GetClauses(); len(clauses) > 0 && !proto.Equal(clauses[0].GetExpectedEntry(), s.entry) {
+	if clauses := r.GetCondition().GetClauses(); len(clauses) > 0 && !sameStored(clauses[0].GetExpectedEntry(), s.entry) {
 		return nil, status.Error(codes.FailedPrecondition, "entry changed")
 	}
 	s.calls++

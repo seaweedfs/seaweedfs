@@ -64,7 +64,10 @@ func TestKnownJobTypesInMap(t *testing.T) {
 		"admin_script":        LaneDefault,
 		"iceberg_maintenance": LaneIceberg,
 		"mq_topic_table":      LaneIceberg,
+		"s3tables_row_ingest": LaneIceberg,
 		"s3_lifecycle":        LaneLifecycle,
+		"lance_text_index":    LaneLance,
+		"lance_sort":          LaneLance,
 	}
 	for jobType, wantLane := range expected {
 		if got := JobTypeLane(jobType); got != wantLane {

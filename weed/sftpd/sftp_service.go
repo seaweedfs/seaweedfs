@@ -19,11 +19,22 @@ import (
 	"google.golang.org/grpc"
 )
 
+// pkg/sftp advertises hardlink and statvfs by default, which weed does not
+// implement. The list is package-level state in pkg/sftp; weed's SFTP server is
+// its only user in this binary, so set it once before any session starts.
+// posix-rename is served as a plain rename.
+func init() {
+	if err := sftp.SetSFTPExtensions("posix-rename@openssh.com"); err != nil {
+		glog.Errorf("sftp: set advertised extensions: %v", err)
+	}
+}
+
 // SFTPService holds configuration for the SFTP service.
 type SFTPService struct {
 	options     SFTPServiceOptions
 	userStore   user.Store
 	authManager *auth.Manager
+	downloads   *downloads
 }
 
 // SFTPServiceOptions contains all configuration options for the SFTP service.
@@ -60,7 +71,7 @@ type SFTPServiceOptions struct {
 
 // NewSFTPService creates a new service instance.
 func NewSFTPService(options *SFTPServiceOptions) *SFTPService {
-	service := SFTPService{options: *options}
+	service := SFTPService{options: *options, downloads: newDownloads(options)}
 
 	// Initialize user store
 	userStore, err := user.NewFileStore(options.UserStoreFile)
@@ -218,6 +229,7 @@ func (s *SFTPService) handleSSHConnection(conn net.Conn, config *ssh.ServerConfi
 		s.options.FilerSigningExpiresAfter,
 		s.options.BucketsDir,
 	)
+	userFs.downloads = s.downloads
 
 	// Ensure home directory exists with proper permissions
 	if err := userFs.EnsureHomeDirectory(); err != nil {

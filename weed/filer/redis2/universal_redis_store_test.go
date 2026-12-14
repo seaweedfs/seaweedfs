@@ -5,14 +5,18 @@ import (
 	"crypto/fips140"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -219,6 +223,56 @@ func TestListDirectoryEntriesRemovesIndexMembersExpiredByRedis(t *testing.T) {
 
 	if members := indexMembers(t, store, dir); len(members) != 0 {
 		t.Fatalf("directory index holds %v, want none", members)
+	}
+}
+
+// A lookup finds nothing once redis has expired a value, and so cannot reach
+// the member it left in the directory list; RemoveExpiredLeftover does.
+func TestRemoveExpiredLeftoverRemovesTheMemberRedisLeft(t *testing.T) {
+	for _, keyPrefix := range []string{"", "sw:"} {
+		t.Run("keyPrefix="+keyPrefix, func(t *testing.T) {
+			store, dir := newTestStore(t, keyPrefix)
+			ctx := context.Background()
+
+			insertTestEntry(t, store, dir.Child("expired"), 1)
+			insertTestEntry(t, store, dir.Child("live"), 0)
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				exists, err := store.Client.Exists(ctx, store.getKey(string(dir.Child("expired")))).Result()
+				if err != nil {
+					t.Fatalf("check value key: %v", err)
+				}
+				if exists == 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("redis did not expire the value key")
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+
+			if _, err := store.FindEntry(ctx, dir.Child("expired")); err != filer_pb.ErrNotFound {
+				t.Fatalf("FindEntry = %v, want not found", err)
+			}
+			if members := indexMembers(t, store, dir); len(members) != 2 {
+				t.Fatalf("directory index holds %v after the lookup, want the expired member left in it", members)
+			}
+
+			for _, name := range []string{"live", "never-written"} {
+				if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child(name)); err != nil || removed {
+					t.Fatalf("RemoveExpiredLeftover %s = %v, %v, want nothing removed", name, removed, err)
+				}
+			}
+			if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("expired")); err != nil || !removed {
+				t.Fatalf("RemoveExpiredLeftover = %v, %v, want the member removed", removed, err)
+			}
+			if members := indexMembers(t, store, dir); len(members) != 1 || members[0] != "live" {
+				t.Fatalf("directory index holds %v, want only the live entry", members)
+			}
+			if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("expired")); err != nil || removed {
+				t.Fatalf("second RemoveExpiredLeftover = %v, %v, want nothing left to remove", removed, err)
+			}
+		})
 	}
 }
 
@@ -510,5 +564,125 @@ func TestInsertEntryOverAnExistingEntryReplacesIt(t *testing.T) {
 				t.Fatalf("listed %v, want [replaced]", names)
 			}
 		})
+	}
+}
+
+// A listing removes the entries it finds expired, so it has to judge them as
+// the filer does. An overwrite keeps an S3 object's Crtime and moves its mtime,
+// which its TTL counts from, and a directory never expires.
+func TestListDirectoryEntriesExpiresAnEntryAsTheFilerDoes(t *testing.T) {
+	store, dir := newTestStore(t, "")
+	ctx := context.Background()
+	old, recent := time.Now().Add(-2*time.Hour), time.Now().Add(-time.Minute)
+	s3Object := map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+	for _, entry := range []*filer.Entry{
+		{FullPath: dir.Child("expired-file"), Attr: filer.Attr{Crtime: old, Mtime: old, Mode: 0644, TtlSec: 3600}},
+		{FullPath: dir.Child("expired-object"), Attr: filer.Attr{Crtime: old, Mtime: old, Mode: 0644, TtlSec: 3600}, Extended: s3Object},
+		{FullPath: dir.Child("overwritten-object"), Attr: filer.Attr{Crtime: old, Mtime: recent, Mode: 0644, TtlSec: 3600}, Extended: s3Object},
+		{FullPath: dir.Child("subdir"), Attr: filer.Attr{Crtime: old, Mtime: old, Mode: os.ModeDir | 0755, TtlSec: 3600}},
+	} {
+		if err := store.InsertEntry(ctx, entry); err != nil {
+			t.Fatalf("InsertEntry %s: %v", entry.FullPath, err)
+		}
+	}
+
+	names := listNames(t, store, dir)
+	if len(names) != 2 || names[0] != "overwritten-object" || names[1] != "subdir" {
+		t.Fatalf("listed %v, want [overwritten-object subdir]", names)
+	}
+	for name, kept := range map[string]bool{"expired-file": false, "expired-object": false, "overwritten-object": true, "subdir": true} {
+		_, err := store.FindEntry(ctx, dir.Child(name))
+		if kept && err != nil {
+			t.Fatalf("%s is gone after the listing: %v", name, err)
+		}
+		if !kept && err != filer_pb.ErrNotFound {
+			t.Fatalf("%s after the listing: %v, want it removed", name, err)
+		}
+	}
+}
+
+// A lookup can miss an entry the master holds, on a lagging replica. Its list
+// is then not touched at all: removing the member and putting it back would
+// reset the score given to it here.
+func TestRemoveExpiredLeftoverLeavesTheListOfALiveEntryAlone(t *testing.T) {
+	store, dir := newTestStore(t, "")
+	ctx := context.Background()
+	insertTestEntry(t, store, dir.Child("live"), 0)
+	dirListKey := store.getKey(genDirectoryListKey(string(dir)))
+	if err := store.Client.ZAdd(ctx, dirListKey, redis.Z{Score: 7, Member: "live"}).Err(); err != nil {
+		t.Fatalf("mark the member: %v", err)
+	}
+	t.Cleanup(func() { store.Client.ZAdd(ctx, dirListKey, redis.Z{Score: 0, Member: "live"}) })
+
+	if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("live")); err != nil || removed {
+		t.Fatalf("RemoveExpiredLeftover = %v, %v, want nothing removed", removed, err)
+	}
+	if score, err := store.Client.ZScore(ctx, dirListKey, "live").Result(); err != nil || score != 7 {
+		t.Fatalf("member score = %v, %v, want the list of a live entry left alone", score, err)
+	}
+}
+
+// failingCommands fails the next commands of one name before they reach redis.
+type failingCommands struct {
+	name string
+	left atomic.Int32
+}
+
+func (h *failingCommands) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *failingCommands) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *failingCommands) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == h.name && h.left.Add(-1) >= 0 {
+			err := errors.New("connection reset by peer")
+			cmd.SetErr(err)
+			return err
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// The repair takes the member of an entry that is live again and has to put it
+// back, since nothing else does. A restore that fails is reported and goes on
+// until redis takes it.
+func TestRemoveOrphanedDirectoryListMemberRestoresOnceRedisRecovers(t *testing.T) {
+	store, dir := newTestStore(t, "")
+	ctx := context.Background()
+	insertTestEntry(t, store, dir.Child("recreated"), 0)
+	failing := &failingCommands{name: "zadd"}
+	store.Client.AddHook(failing)
+
+	failing.left.Store(1 << 20)
+	if removed, err := store.removeOrphanedDirectoryListMember(ctx, dir, "recreated"); err == nil || removed {
+		t.Fatalf("repair = %v, %v, want the failed restore reported", removed, err)
+	}
+	if members := indexMembers(t, store, dir); len(members) != 0 {
+		t.Fatalf("directory index holds %v while redis refuses the restore", members)
+	}
+
+	failing.left.Store(0)
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if members := indexMembers(t, store, dir); len(members) == 1 && members[0] == "recreated" {
+			return
+		} else if time.Now().After(deadline) {
+			t.Fatalf("directory index holds %v, want [recreated] once redis recovers", members)
+		}
+	}
+}
+
+func TestRemoveExpiredLeftoverReportsAFailedRemoval(t *testing.T) {
+	store, dir := newTestStore(t, "")
+	ctx := context.Background()
+	dirListKey := store.getKey(genDirectoryListKey(string(dir)))
+	if err := store.Client.Set(ctx, dirListKey, "not a sorted set", 0).Err(); err != nil {
+		t.Fatalf("set %s: %v", dirListKey, err)
+	}
+	t.Cleanup(func() { store.Client.Del(ctx, dirListKey) })
+
+	if removed, err := store.RemoveExpiredLeftover(ctx, dir.Child("expired")); err == nil || removed {
+		t.Fatalf("RemoveExpiredLeftover = %v, %v, want the failed removal reported", removed, err)
 	}
 }

@@ -55,7 +55,7 @@ func (fs *FilerServer) assignNewFileInfo(ctx context.Context, so *operation.Stor
 	// Use a context that ignores cancellation from the request context
 	assignCtx := context.WithoutCancel(ctx)
 
-	assignResult, ae := operation.Assign(assignCtx, fs.filer.GetMaster, fs.masterGrpcDialOption(), ar, altRequest)
+	assignResult, ae := fs.filer.Assign(assignCtx, fs.masterGrpcDialOption(), ar, altRequest)
 	if ae != nil {
 		glog.ErrorfCtx(ctx, "failing to assign a file id: %v", ae)
 		err = ae
@@ -263,12 +263,11 @@ func (fs *FilerServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The delete and the commit record it emits must serialize with peer
-	// replay of this path, same as the gRPC DeleteEntry handler.
+	// replay of this path and with a rename of a directory above it, same as
+	// the gRPC DeleteEntry handler.
 	fullPath := util.FullPath(objectPath)
-	if fs.entryLockTable != nil {
-		pathLock := fs.entryLockTable.AcquireLock("DeleteHandler", fullPath, util.ExclusiveLock)
-		defer fs.entryLockTable.ReleaseLock(fullPath, pathLock)
-	}
+	unlock, _ := fs.lockEntryWrite("DeleteHandler", fullPath)
+	defer unlock()
 
 	err = fs.filer.DeleteEntryMetaAndData(context.Background(), fullPath, isRecursive, ignoreRecursiveError, !skipChunkDeletion, false, nil, time.Time{})
 	if err != nil && err != filer_pb.ErrNotFound {

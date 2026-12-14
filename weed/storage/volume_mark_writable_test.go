@@ -84,7 +84,7 @@ func TestMarkVolumeWritableOnATieredVolumeKeepsDeletesOnly(t *testing.T) {
 	location := newTestLocation(10, false, 0)
 	location.SetVolume(86, v)
 	s := &Store{Locations: []*DiskLocation{location}}
-	if err := s.MarkVolumeWritable(86); err != nil {
+	if err := s.MarkVolumeWritable(86, false); err != nil {
 		t.Fatalf("mark writable: %v", err)
 	}
 

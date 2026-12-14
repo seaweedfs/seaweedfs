@@ -2,22 +2,18 @@ package mount
 
 import (
 	"context"
-	"net"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 )
 
@@ -209,66 +205,5 @@ func TestMountFilerCallFailsLocallyWithoutTokenFile(t *testing.T) {
 	}
 	if got := fake.calls.Load(); got != 0 {
 		t.Fatalf("filer saw %d calls, want none", got)
-	}
-}
-
-// sseConfigFiler answers the SSE-S3 reader's configuration call.
-type sseConfigFiler struct {
-	tokenRecordingFiler
-	master string
-}
-
-func (s *sseConfigFiler) GetFilerConfiguration(ctx context.Context, req *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	md, _ := metadata.FromIncomingContext(ctx)
-	s.mu.Lock()
-	s.tokens = append(s.tokens, joinAuthorization(md))
-	s.mu.Unlock()
-	return &filer_pb.GetFilerConfigurationResponse{Masters: []string{s.master}}, nil
-}
-
-type recordingMaster struct {
-	master_pb.UnimplementedSeaweedServer
-	mu     sync.Mutex
-	tokens []string
-}
-
-func (m *recordingMaster) ListClusterNodes(ctx context.Context, req *master_pb.ListClusterNodesRequest) (*master_pb.ListClusterNodesResponse, error) {
-	md, _ := metadata.FromIncomingContext(ctx)
-	m.mu.Lock()
-	m.tokens = append(m.tokens, joinAuthorization(md))
-	m.mu.Unlock()
-	return &master_pb.ListClusterNodesResponse{ClusterNodes: []*master_pb.ListClusterNodesResponse_ClusterNode{{S3Endpoint: "http://127.0.0.1:1"}}}, nil
-}
-
-// The SSE-S3 reader presents the token to the filer only; the master it then
-// asks for gateways gets no filer credential.
-func TestListS3EndpointsSendsTokenToFilerOnly(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "token")
-	writeMountTokenFile(t, path, "token-sse")
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	master := &recordingMaster{}
-	server := grpc.NewServer()
-	master_pb.RegisterSeaweedServer(server, master)
-	go server.Serve(listener)
-	t.Cleanup(server.Stop)
-	masterAddr := pb.NewServerAddressWithGrpcPort("127.0.0.1:1", listener.Addr().(*net.TCPAddr).Port)
-
-	filer := &sseConfigFiler{master: string(masterAddr)}
-	endpoints, err := listS3Endpoints(context.Background(), []pb.ServerAddress{listenFiler(t, filer)},
-		grpc.WithTransportCredentials(insecure.NewCredentials()), security.FilerTokenFile(path))
-	if err != nil || len(endpoints) != 1 {
-		t.Fatalf("listS3Endpoints = %v, %v", endpoints, err)
-	}
-	if got := filer.seen(); len(got) != 1 || got[0] != "Bearer token-sse" {
-		t.Fatalf("filer authorization = %q, want the mount token", got)
-	}
-	master.mu.Lock()
-	defer master.mu.Unlock()
-	if len(master.tokens) != 1 || master.tokens[0] != "" {
-		t.Fatalf("master authorization = %q, want none", master.tokens)
 	}
 }

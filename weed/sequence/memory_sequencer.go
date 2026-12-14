@@ -1,6 +1,7 @@
 package sequence
 
 import (
+	"math"
 	"sync"
 )
 
@@ -19,7 +20,8 @@ func (m *MemorySequencer) NextFileId(count uint64) uint64 {
 	m.sequenceLock.Lock()
 	defer m.sequenceLock.Unlock()
 	ret := m.counter
-	m.counter += count
+	// stays at the largest id rather than wrapping back to ids handed out
+	m.counter += min(count, math.MaxUint64-m.counter)
 	return ret
 }
 
@@ -27,6 +29,6 @@ func (m *MemorySequencer) SetMax(seenValue uint64) {
 	m.sequenceLock.Lock()
 	defer m.sequenceLock.Unlock()
 	if m.counter <= seenValue {
-		m.counter = seenValue + 1
+		m.counter = min(seenValue, math.MaxUint64-1) + 1
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"strconv"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 const xattrRemoteListingSyncedAt = "remote.listing.synced_at"
@@ -126,8 +128,37 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 			}
 
 			if existingEntry != nil {
+				var staleCopy *Entry
+				if !isDirectory && remoteEntry != nil {
+					if hasLocalChangeToSync(existingEntry) {
+						return nil
+					}
+					if sameRemoteObject(existingEntry.Remote, remoteEntry) {
+						listed, stored := remoteEntry.RemoteContentEncoding, existingEntry.Remote.RemoteContentEncoding
+						if listed == nil || (stored != nil && *stored == *listed) {
+							return nil
+						}
+						// the same object with a newly reported encoding: keep the cache stamp
+						stamped := proto.Clone(remoteEntry).(*filer_pb.RemoteEntry)
+						stamped.LastLocalSyncTsNs = existingEntry.Remote.LastLocalSyncTsNs
+						remoteEntry = stamped
+					} else {
+						if len(existingEntry.GetChunks()) > 0 || len(existingEntry.Content) > 0 {
+							if len(existingEntry.HardLinkId) > 0 {
+								// the other names share this copy
+								return nil
+							}
+							// the local copy is the previous remote object
+							staleCopy = existingEntry.ShallowClone()
+							existingEntry.Extended = maps.Clone(existingEntry.Extended)
+							existingEntry.Chunks = nil
+							existingEntry.Content = nil
+						}
+						existingEntry.Attr.Md5 = nil
+					}
+				}
 				// Merge: update remote metadata while preserving local state
-				// (Chunks, Extended, Uid/Gid/Mode, etc.)
+				// (Extended, Uid/Gid/Mode, etc.)
 				existingEntry.Remote = remoteEntry
 				if !isDirectory && remoteEntry != nil {
 					if remoteEntry.RemoteMtime > 0 {
@@ -139,8 +170,13 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 				f.stampEntryCommitTsNs(existingEntry)
 				if saveErr := f.Store.UpdateEntry(persistCtx, existingEntry); saveErr != nil {
 					glog.Warningf("maybeLazyListFromRemote: update %s: %v", childPath, saveErr)
+					f.releaseEntryCommitTsNs(existingEntry.CommitTsNs)
+				} else if staleCopy != nil {
+					f.DeleteChunks(persistCtx, childPath, staleCopy.GetChunks())
+					f.NotifyUpdateEvent(persistCtx, staleCopy, existingEntry, true, false, nil)
+				} else {
+					f.releaseEntryCommitTsNs(existingEntry.CommitTsNs)
 				}
-				f.releaseEntryCommitTsNs(existingEntry.CommitTsNs)
 			} else {
 				// New entry not yet in local store
 				var entry *Entry
@@ -235,4 +271,14 @@ func (f *Filer) updateDirectoryListingSyncedAt(ctx context.Context, p util.FullP
 		glog.Warningf("maybeLazyListFromRemote: update synced_at for %s: %v", p, saveErr)
 	}
 	f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
+}
+
+// hasLocalChangeToSync reports a remote-backed file holding a local write,
+// or a truncate, that filer.remote.sync has not uploaded yet.
+func hasLocalChangeToSync(entry *Entry) bool {
+	if len(entry.GetChunks()) == 0 && len(entry.Content) == 0 {
+		return entry.FileSize != uint64(entry.Remote.RemoteSize)
+	}
+	syncedTsNs := entry.Remote.LastLocalSyncTsNs
+	return syncedTsNs <= 0 || syncedTsNs < entry.Mtime.UnixNano()
 }

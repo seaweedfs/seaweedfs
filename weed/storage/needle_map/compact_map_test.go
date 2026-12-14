@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -20,6 +21,19 @@ func TestSegmentBsearchKey(t *testing.T) {
 		},
 		firstKey: 10,
 		lastKey:  30,
+		sorted:   5,
+	}
+	tailSegment := &CompactMapSegment{
+		list: []CompactNeedleValue{
+			CompactNeedleValue{key: 10},
+			CompactNeedleValue{key: 20},
+			CompactNeedleValue{key: 30},
+			CompactNeedleValue{key: 5},
+			CompactNeedleValue{key: 25},
+		},
+		firstKey: 5,
+		lastKey:  30,
+		sorted:   3,
 	}
 
 	testCases := []struct {
@@ -37,10 +51,10 @@ func TestSegmentBsearchKey(t *testing.T) {
 			wantFound: false,
 		},
 		{
-			name:      "new key, insert at beginning",
+			name:      "new key below first key goes to the tail",
 			cs:        testSegment,
 			key:       5,
-			wantIndex: 0,
+			wantIndex: 5,
 			wantFound: false,
 		},
 		{
@@ -51,16 +65,37 @@ func TestSegmentBsearchKey(t *testing.T) {
 			wantFound: false,
 		},
 		{
-			name:      "new key, insert second",
+			name:      "new key inside the run goes to the tail",
 			cs:        testSegment,
-			key:       12,
-			wantIndex: 1,
+			key:       23,
+			wantIndex: 5,
 			wantFound: false,
 		},
 		{
-			name:      "new key, insert in middle",
-			cs:        testSegment,
-			key:       23,
+			name:      "tail key",
+			cs:        tailSegment,
+			key:       25,
+			wantIndex: 4,
+			wantFound: true,
+		},
+		{
+			name:      "main run key with a tail",
+			cs:        tailSegment,
+			key:       20,
+			wantIndex: 1,
+			wantFound: true,
+		},
+		{
+			name:      "new key sorts inside the tail",
+			cs:        tailSegment,
+			key:       22,
+			wantIndex: 4,
+			wantFound: false,
+		},
+		{
+			name:      "new key below the tail",
+			cs:        tailSegment,
+			key:       1,
 			wantIndex: 3,
 			wantFound: false,
 		},
@@ -123,6 +158,7 @@ func TestSegmentSet(t *testing.T) {
 		},
 		firstKey: 10,
 		lastKey:  30,
+		sorted:   3,
 	}
 
 	if got, want := testSegment.len(), 3; got != want {
@@ -174,15 +210,16 @@ func TestSegmentSet(t *testing.T) {
 
 	wantSegment := &CompactMapSegment{
 		list: []CompactNeedleValue{
-			CompactNeedleValue{key: 5, offset: OffsetToCompact(types.Uint32ToOffset(1000)), size: 123},
 			CompactNeedleValue{key: 10, offset: OffsetToCompact(types.Uint32ToOffset(0)), size: 100},
 			CompactNeedleValue{key: 20, offset: OffsetToCompact(types.Uint32ToOffset(100)), size: 200},
-			CompactNeedleValue{key: 25, offset: OffsetToCompact(types.Uint32ToOffset(8000)), size: 789},
 			CompactNeedleValue{key: 30, offset: OffsetToCompact(types.Uint32ToOffset(9000)), size: 999},
+			CompactNeedleValue{key: 5, offset: OffsetToCompact(types.Uint32ToOffset(1000)), size: 123},
+			CompactNeedleValue{key: 25, offset: OffsetToCompact(types.Uint32ToOffset(8000)), size: 789},
 			CompactNeedleValue{key: 51, offset: OffsetToCompact(types.Uint32ToOffset(7000)), size: 456},
 		},
 		firstKey: 5,
 		lastKey:  51,
+		sorted:   3,
 	}
 	if !reflect.DeepEqual(testSegment, wantSegment) {
 		t.Errorf("got result segment %v, want %v", testSegment, wantSegment)
@@ -206,16 +243,50 @@ func TestSegmentSetOrdering(t *testing.T) {
 	r.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
 
 	cs := newCompactMapSegment(0)
-	for _, k := range keys {
+	for i, k := range keys {
 		_, _ = cs.set(k, types.Uint32ToOffset(123), 456)
+		if i%997 == 0 {
+			checkSegmentRuns(t, cs)
+		}
 	}
+	checkSegmentRuns(t, cs)
 	if got, want := cs.len(), SegmentChunkSize; got != want {
 		t.Errorf("expected size %d, got %d", want, got)
 	}
-	for i := 1; i < cs.len(); i++ {
-		if ka, kb := cs.list[i-1].key, cs.list[i].key; ka >= kb {
-			t.Errorf("found out of order entries at (%d, %d) = (%d, %d)", i-1, i, ka, kb)
+	cm := &CompactMap{segments: map[Chunk]*CompactMapSegment{0: cs}}
+	want := types.NeedleId(0)
+	if err := cm.AscendingVisit(func(nv NeedleValue) error {
+		if nv.Key != want {
+			return fmt.Errorf("visited key %d, want %d", nv.Key, want)
 		}
+		want++
+		return nil
+	}); err != nil {
+		t.Error(err)
+	}
+}
+
+func checkSegmentRuns(t *testing.T, cs *CompactMapSegment) {
+	t.Helper()
+	if tail := len(cs.list) - int(cs.sorted); tail < 0 || tail >= segmentTailSize {
+		t.Fatalf("tail holds %d entries, sorted=%d len=%d", tail, cs.sorted, len(cs.list))
+	}
+	for _, run := range [][]CompactNeedleValue{cs.list[:cs.sorted], cs.list[cs.sorted:]} {
+		for i := 1; i < len(run); i++ {
+			if run[i-1].key >= run[i].key {
+				t.Fatalf("run out of order at %d: %d >= %d", i, run[i-1].key, run[i].key)
+			}
+		}
+	}
+	if len(cs.list) == 0 {
+		return
+	}
+	first, last := cs.list[0].key, cs.list[0].key
+	for _, v := range cs.list {
+		first, last = min(first, v.key), max(last, v.key)
+	}
+	if first != cs.firstKey || last != cs.lastKey {
+		t.Fatalf("firstKey/lastKey = %d/%d, want %d/%d", cs.firstKey, cs.lastKey, first, last)
 	}
 }
 
@@ -228,6 +299,7 @@ func TestSegmentGet(t *testing.T) {
 		},
 		firstKey: 10,
 		lastKey:  30,
+		sorted:   3,
 	}
 
 	testCases := []struct {
@@ -285,6 +357,7 @@ func TestSegmentDelete(t *testing.T) {
 		},
 		firstKey: 10,
 		lastKey:  40,
+		sorted:   4,
 	}
 
 	testDeletes := []struct {
@@ -325,6 +398,7 @@ func TestSegmentDelete(t *testing.T) {
 		},
 		firstKey: 10,
 		lastKey:  40,
+		sorted:   4,
 	}
 	if !reflect.DeepEqual(testSegment, wantSegment) {
 		t.Errorf("got result segment %v, want %v", testSegment, wantSegment)
@@ -473,5 +547,123 @@ func TestRandomInsert(t *testing.T) {
 	// segments should be fully utilized and capacity-adjusted.
 	if l, c := cm.Len(), cm.Cap(); l != c {
 		t.Errorf("map length (%d) doesn't match capacity (%d)", l, c)
+	}
+}
+
+// interleavedKeys returns n keys from k batches of batchSize ids that take
+// turns, the order a volume sees when several pooled batches write to it.
+func interleavedKeys(n, k, batchSize int) []types.NeedleId {
+	next := uint64(1)
+	type batch struct{ cur, end uint64 }
+	bs := make([]batch, k)
+	for i := range bs {
+		bs[i] = batch{next, next + uint64(batchSize)}
+		next += uint64(batchSize)
+	}
+	keys := make([]types.NeedleId, 0, n)
+	for i := 0; len(keys) < n; i = (i + 1) % k {
+		if bs[i].cur == bs[i].end {
+			bs[i] = batch{next, next + uint64(batchSize)}
+			next += uint64(batchSize)
+		}
+		keys = append(keys, types.NeedleId(bs[i].cur))
+		bs[i].cur++
+	}
+	return keys
+}
+
+func TestCompactMapMatchesReference(t *testing.T) {
+	type entry struct {
+		offset types.Offset
+		size   types.Size
+	}
+	r := rand.New(rand.NewSource(42))
+	cm := NewCompactMap()
+	ref := map[types.NeedleId]entry{}
+
+	keys := interleavedKeys(60000, 8, 300)
+	for i := range keys {
+		if r.Intn(4) == 0 {
+			keys[i] = types.NeedleId(r.Intn(3 * SegmentChunkSize))
+		}
+	}
+
+	check := func(step int) {
+		for _, cs := range cm.segments {
+			checkSegmentRuns(t, cs)
+		}
+		want := make([]types.NeedleId, 0, len(ref))
+		for k := range ref {
+			want = append(want, k)
+		}
+		slices.Sort(want)
+		got := make([]types.NeedleId, 0, len(ref))
+		cm.AscendingVisit(func(nv NeedleValue) error {
+			if e := ref[nv.Key]; e.offset != nv.Offset || e.size != nv.Size {
+				t.Fatalf("step %d: key %d visited as %v/%d, want %v/%d", step, nv.Key, nv.Offset, nv.Size, e.offset, e.size)
+			}
+			got = append(got, nv.Key)
+			return nil
+		})
+		if !slices.Equal(got, want) {
+			t.Fatalf("step %d: visited %d keys, want %d in order", step, len(got), len(want))
+		}
+	}
+
+	for step, key := range keys {
+		e, exists := ref[key]
+		switch op := r.Intn(10); {
+		case op < 7:
+			ne := entry{types.Uint32ToOffset(uint32(step + 1)), types.Size(r.Intn(3))}
+			oldOffset, oldSize := cm.Set(key, ne.offset, ne.size)
+			if exists && (oldOffset != e.offset || oldSize != e.size) || !exists && oldSize != 0 {
+				t.Fatalf("step %d: Set(%d) returned %v/%d, want %v/%d", step, key, oldOffset, oldSize, e.offset, e.size)
+			}
+			ref[key] = ne
+		case op < 8:
+			want := types.Size(0)
+			if exists && !e.size.IsDeleted() {
+				want = e.size
+				if e.size == 0 {
+					e.size = types.TombstoneFileSize
+				} else {
+					e.size = -e.size
+				}
+				ref[key] = e
+			}
+			if got := cm.Delete(key); got != want {
+				t.Fatalf("step %d: Delete(%d) = %d, want %d", step, key, got, want)
+			}
+		case op < 9:
+			if got := cm.Remove(key); got != exists {
+				t.Fatalf("step %d: Remove(%d) = %v, want %v", step, key, got, exists)
+			}
+			delete(ref, key)
+		default:
+			nv, found := cm.Get(key)
+			if found != exists || found && (nv.Offset != e.offset || nv.Size != e.size) {
+				t.Fatalf("step %d: Get(%d) = %v %v, want %v %v", step, key, nv, found, e, exists)
+			}
+		}
+		if step%5000 == 0 {
+			check(step)
+		}
+	}
+	check(len(keys))
+}
+
+func BenchmarkInterleavedSet(b *testing.B) {
+	const n = 1_000_000
+	for _, k := range []int{1, 4, 16} {
+		keys := interleavedKeys(n, k, 1024)
+		b.Run(fmt.Sprintf("batches%d", k), func(b *testing.B) {
+			for it := 0; it < b.N; it++ {
+				m := NewCompactMap()
+				for i, key := range keys {
+					m.Set(key, types.Uint32ToOffset(uint32(i)), 1)
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/insert")
+		})
 	}
 }

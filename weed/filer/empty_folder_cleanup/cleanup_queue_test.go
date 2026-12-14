@@ -1,9 +1,79 @@
 package empty_folder_cleanup
 
 import (
+	"fmt"
+	"math/rand"
+	"sort"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
+
+func TestCleanupQueue_ExportsLengthAndOldestTime(t *testing.T) {
+	// Gauges of this test alone: the filer's gauges are process-wide, and a queue
+	// of another test must not be able to move the values checked here.
+	lengthGauge := prometheus.NewGauge(prometheus.GaugeOpts{Name: "length"})
+	oldestGauge := prometheus.NewGauge(prometheus.GaugeOpts{Name: "oldest"})
+
+	base := time.Unix(1700000000, 0)
+	at := func(seconds int) time.Time { return base.Add(time.Duration(seconds) * time.Second) }
+
+	// oldestSeconds is relative to base; -1 stands for an empty queue.
+	expect := func(step string, length int, oldestSeconds int) {
+		t.Helper()
+		if got := testutil.ToFloat64(lengthGauge); got != float64(length) {
+			t.Errorf("%s: queue length gauge = %v, want %d", step, got, length)
+		}
+		want := 0.0
+		if oldestSeconds >= 0 {
+			want = float64(at(oldestSeconds).Unix())
+		}
+		if got := testutil.ToFloat64(oldestGauge); got != want {
+			t.Errorf("%s: oldest timestamp gauge = %v, want %v", step, got, want)
+		}
+	}
+
+	q := NewCleanupQueue(100, 10*time.Minute)
+	q.Add("/buckets/b1/folder2", "i2", at(2))
+	expect("queue not exported yet", 0, -1)
+
+	q.exportTo(lengthGauge, oldestGauge)
+	expect("export of a queue in use", 1, 2)
+
+	// A queue without gauges leaves them alone
+	other := NewCleanupQueue(100, 10*time.Minute)
+	other.Add("/buckets/b1/other", "o1", at(0))
+	other.Clear()
+	expect("change to another queue", 1, 2)
+
+	q.Add("/buckets/b1/folder1", "i1", at(1))
+	expect("out-of-order add", 2, 1)
+
+	// A newer event for a queued folder moves it to the back
+	q.Add("/buckets/b1/folder1", "i1-new", at(3))
+	expect("re-add of the oldest", 2, 2)
+
+	q.Remove("/buckets/b1/folder2")
+	expect("remove", 1, 3)
+
+	q.Add("/buckets/b1/folder3", "i3", at(4))
+	expect("add of the newest", 2, 3)
+	if _, _, ok := q.PopOlderThan(time.Minute); !ok {
+		t.Fatal("expected PopOlderThan to return the oldest folder")
+	}
+	expect("pop older than", 1, 4)
+
+	q.Pop()
+	expect("pop of the last folder", 0, -1)
+
+	q.Add("/buckets/b1/folder4", "i4", at(5))
+	q.Add("/buckets/b1/folder5", "i5", at(6))
+	expect("refill", 2, 5)
+	q.Clear()
+	expect("clear", 0, -1)
+}
 
 func TestCleanupQueue_Add(t *testing.T) {
 	q := NewCleanupQueue(100, 10*time.Minute)
@@ -376,4 +446,180 @@ func TestCleanupQueue_Concurrent(t *testing.T) {
 
 	// Just verify no panic occurred and queue is in consistent state
 	_ = q.Len()
+}
+
+// expectedItem is one folder the queue should hold; seq is the order in which its
+// current time was set.
+type expectedItem struct {
+	folder      string
+	triggeredBy string
+	queueTime   time.Time
+	seq         int
+}
+
+// fillOutOfOrder adds one folder per entry of slots (its time, in minutes), then moves
+// some later, offers some an earlier or an equal time, and removes some. It returns
+// the queue and what it should pop, in order.
+func fillOutOfOrder(t *testing.T, now time.Time, slots []int) (*CleanupQueue, []*expectedItem) {
+	t.Helper()
+	slotTime := func(slot int) time.Time {
+		return now.Add(time.Duration(slot-200)*time.Minute + 30*time.Second)
+	}
+
+	q := NewCleanupQueue(100, 10*time.Minute)
+	items := make([]*expectedItem, 0, len(slots))
+	seq := 0
+	for i, slot := range slots {
+		item := &expectedItem{folder: fmt.Sprintf("/buckets/b1/folder%d", i), triggeredBy: "first", queueTime: slotTime(slot), seq: seq}
+		seq++
+		if !q.Add(item.folder, item.triggeredBy, item.queueTime) {
+			t.Fatalf("expected Add to return true for new folder %s", item.folder)
+		}
+		items = append(items, item)
+	}
+
+	for i, slot := range slots {
+		item := items[i]
+		isNew := false
+		switch i % 4 {
+		case 0:
+			// A later time moves the folder behind those already at that time
+			item.triggeredBy, item.queueTime, item.seq = "later", slotTime(slot+1+i%50), seq
+			seq++
+			isNew = q.Add(item.folder, item.triggeredBy, item.queueTime)
+		case 1:
+			// An earlier time is ignored
+			isNew = q.Add(item.folder, "earlier", slotTime(slot-1-i%50))
+		case 2:
+			// The same time is ignored too: the folder keeps its place among the ties
+			isNew = q.Add(item.folder, "same", slotTime(slot))
+		}
+		if isNew {
+			t.Fatalf("expected Add to return false for existing folder %s", item.folder)
+		}
+	}
+
+	var kept []*expectedItem
+	for i, item := range items {
+		if i%7 != 3 {
+			kept = append(kept, item)
+			continue
+		}
+		if !q.Remove(item.folder) || q.Contains(item.folder) {
+			t.Fatalf("expected %s to be removed", item.folder)
+		}
+	}
+
+	sort.Slice(kept, func(i, j int) bool {
+		if !kept[i].queueTime.Equal(kept[j].queueTime) {
+			return kept[i].queueTime.Before(kept[j].queueTime)
+		}
+		return kept[i].seq < kept[j].seq
+	})
+	if q.Len() != len(kept) {
+		t.Fatalf("expected len %d, got %d", len(kept), q.Len())
+	}
+	return q, kept
+}
+
+func TestCleanupQueue_OutOfOrderWithTies(t *testing.T) {
+	const folders, slots = 2000, 200
+
+	// Ten folders share each time; ties must come out in the order they were added
+	shuffled := make([]int, folders)
+	descending := make([]int, folders)
+	for i := 0; i < folders; i++ {
+		shuffled[i] = i % slots
+		descending[i] = slots - 1 - i*slots/folders
+	}
+	rand.New(rand.NewSource(1)).Shuffle(folders, func(i, j int) {
+		shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
+	})
+
+	popRest := func(t *testing.T, q *CleanupQueue, want []*expectedItem) {
+		t.Helper()
+		for i, exp := range want {
+			folder, triggeredBy, ok := q.Pop()
+			if !ok || folder != exp.folder || triggeredBy != exp.triggeredBy {
+				t.Fatalf("Pop %d: expected %s by %s, got %s by %s (ok=%v)", i, exp.folder, exp.triggeredBy, folder, triggeredBy, ok)
+			}
+		}
+		if folder, _, ok := q.Pop(); ok {
+			t.Fatalf("expected empty queue, popped %s", folder)
+		}
+	}
+
+	for name, order := range map[string][]int{"shuffled": shuffled, "descending": descending} {
+		t.Run(name+"/Pop", func(t *testing.T) {
+			q, want := fillOutOfOrder(t, time.Now(), order)
+			popRest(t, q, want)
+		})
+
+		t.Run(name+"/PopOlderThan", func(t *testing.T) {
+			now := time.Now()
+			q, want := fillOutOfOrder(t, now, order)
+
+			// No time is within 30s of the limit, so the test cannot run across it
+			minAge := 100 * time.Minute
+			old := 0
+			for old < len(want) && now.Sub(want[old].queueTime) > minAge {
+				old++
+			}
+			if old == 0 || old == len(want) {
+				t.Fatalf("expected the limit to split the queue, got %d of %d", old, len(want))
+			}
+
+			for i, exp := range want[:old] {
+				folder, triggeredBy, ok := q.PopOlderThan(minAge)
+				if !ok || folder != exp.folder || triggeredBy != exp.triggeredBy {
+					t.Fatalf("PopOlderThan %d: expected %s by %s, got %s by %s (ok=%v)", i, exp.folder, exp.triggeredBy, folder, triggeredBy, ok)
+				}
+			}
+			if folder, _, ok := q.PopOlderThan(minAge); ok {
+				t.Fatalf("expected PopOlderThan to stop at %s, popped %s", want[old].folder, folder)
+			}
+			if folder, _, queueTime, ok := q.Peek(); !ok || folder != want[old].folder || !queueTime.Equal(want[old].queueTime) {
+				t.Fatalf("expected %s to stay at the front, got %s (ok=%v)", want[old].folder, folder, ok)
+			}
+			popRest(t, q, want[old:])
+		})
+	}
+}
+
+// BenchmarkCleanupQueue_AddOutOfOrder adds events older than most of a queue that
+// already holds 100,000 folders, as a subscription far behind the others does.
+func BenchmarkCleanupQueue_AddOutOfOrder(b *testing.B) {
+	const queued, oldest = 100000, 10000
+	base := time.Now()
+	folders := make([]string, queued)
+	for i := range folders {
+		folders[i] = fmt.Sprintf("/buckets/b1/folder%d", i)
+	}
+	fill := func() *CleanupQueue {
+		q := NewCleanupQueue(DefaultQueueMaxSize, DefaultQueueMaxAge)
+		for i, folder := range folders {
+			q.Add(folder, "item", base.Add(time.Duration(i)*time.Millisecond))
+		}
+		return q
+	}
+
+	// A folder not queued yet, removed again so that the queue keeps its size
+	b.Run("new", func(b *testing.B) {
+		q := fill()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			q.Add("/buckets/b1/late", "item", base.Add(time.Duration(i%oldest)*time.Millisecond))
+			q.Remove("/buckets/b1/late")
+		}
+	})
+
+	// A queued folder whose time moves later by too little to change its place
+	b.Run("update", func(b *testing.B) {
+		q := fill()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			n := i % oldest
+			q.Add(folders[n], "item", base.Add(time.Duration(n)*time.Millisecond+time.Duration(i/oldest+1)*time.Nanosecond))
+		}
+	})
 }

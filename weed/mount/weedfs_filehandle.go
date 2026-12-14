@@ -48,6 +48,12 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 			entryVersionTsNs = entryVersion{tsNs: existingFh.entryVersionTsNs.Load(), signature: existingFh.entryVersionSignature.Load()}
 		} else {
 			entry, entryVersionTsNs, status = wfs.maybeLoadEntry(ctx, path)
+			if status == fuse.ENOENT {
+				// The name the kernel resolved is gone from the filer: ESTALE
+				// has the open look it up again (with O_CREAT, create it),
+				// where ENOENT failed it.
+				return nil, 0, wfs.pathlessInodeStatus(inode, status)
+			}
 			if status != fuse.OK {
 				return nil, 0, status
 			}
@@ -94,15 +100,21 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 	// assigned per-mount and differ across mount instances.
 	if wfs.lockClient != nil && flags&fuse.O_ANYWRITE != 0 && fileHandle.dlmLock == nil {
 		owner := fmt.Sprintf("mount-%d", wfs.signature)
-		fileHandle.dlmLock = wfs.lockClient.NewBlockingLongLivedLock(
-			string(path), owner, lock_manager.LiveLockTTL,
+		lock, err := wfs.lockClient.NewBlockingLongLivedLockContext(ctx,
+			string(path), owner, lock_manager.LiveLockTTL, 0,
 		)
-		if fileHandle.dlmLock == nil {
+		if err != nil {
+			wfs.ReleaseHandle(openFh)
+			if ctx.Err() != nil {
+				// interrupted while another mount holds the file
+				return nil, 0, fuse.EINTR
+			}
 			// No lock server is reachable: proceeding would silently drop
 			// cross-mount write serialization, so fail the open instead.
-			wfs.ReleaseHandle(openFh)
+			glog.Warningf("create lock %s: %v", path, err)
 			return nil, 0, fuse.Status(syscall.EAGAIN)
 		}
+		fileHandle.dlmLock = lock
 		glog.V(1).Infof("DLM lock acquired for %s", path)
 		// The previous holder's flush may not have reached the local cache,
 		// and the lock orders this writer after it: take the filer's entry.

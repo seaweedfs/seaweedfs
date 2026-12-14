@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 )
 
 // A lookup the provider did not answer and an answer that does not list the
@@ -18,7 +20,7 @@ func TestLookupWithoutAnAnswerIsMarkedUnanswered(t *testing.T) {
 	if err == nil {
 		t.Fatal("lookup of a volume the provider did not answer for succeeded")
 	}
-	if !errors.Is(err, ErrLookupUnanswered) {
+	if !errors.Is(err, pb.ErrLookupUnanswered) {
 		t.Fatalf("error %q is not marked unanswered", err)
 	}
 	if !errors.Is(err, errNoAnswer) {
@@ -44,7 +46,7 @@ func TestLookupAnsweredWithoutTheVolumeIsNotMarkedUnanswered(t *testing.T) {
 			if err == nil {
 				t.Fatal("lookup of a volume the provider does not list succeeded")
 			}
-			if errors.Is(err, ErrLookupUnanswered) {
+			if errors.Is(err, pb.ErrLookupUnanswered) {
 				t.Fatalf("an answer without the volume was marked unanswered: %q", err)
 			}
 		})

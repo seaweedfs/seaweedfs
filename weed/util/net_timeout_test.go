@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,8 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 func TestMain(m *testing.M) {
@@ -49,6 +52,15 @@ func (l *countingListener) Accept() (net.Conn, error) {
 	return c, err
 }
 
+// pausedRequests is the number of requests that hold tc's reads paused. It
+// lets go of tc.mu before a handler writes: over HTTP/2 an answer ends its
+// request's pause, which takes tc.mu.
+func pausedRequests(tc *Conn) int {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	return tc.handling
+}
+
 // ctxState is what the test handlers answer: "ok" while the request context
 // is live, else its error.
 func ctxState(ctx context.Context) string {
@@ -72,6 +84,9 @@ type idleTimeoutTestServer struct {
 	hungUp chan string
 	// downloadErr gets the outcome of /download's writes.
 	downloadErr chan error
+	// afterAnswer gets the context state /answered-quiet saw once it had
+	// answered and then worked quietly.
+	afterAnswer chan string
 }
 
 func newIdleTimeoutTestServer(t *testing.T, mode string, pause bool) *idleTimeoutTestServer {
@@ -89,6 +104,7 @@ func newIdleTimeoutTestServerWith(t *testing.T, mode string, pause bool, idle, q
 		hungUp:   make(chan string, 1),
 
 		downloadErr: make(chan error, 1),
+		afterAnswer: make(chan string, 1),
 	}
 	mux := http.NewServeMux()
 	quiet := func(ctx context.Context) {
@@ -120,9 +136,7 @@ func newIdleTimeoutTestServerWith(t *testing.T, mode string, pause bool, idle, q
 			fmt.Fprint(w, "no conn")
 			return
 		}
-		tc.mu.Lock()
-		defer tc.mu.Unlock()
-		fmt.Fprint(w, tc.handling)
+		fmt.Fprint(w, pausedRequests(tc))
 	})
 	mux.HandleFunc("/download", func(w http.ResponseWriter, r *http.Request) {
 		chunk := bytes.Repeat([]byte("z"), 64<<10)
@@ -131,6 +145,34 @@ func newIdleTimeoutTestServerWith(t *testing.T, mode string, pause bool, idle, q
 			_, err = w.Write(chunk)
 		}
 		s.downloadErr <- err
+	})
+	// /handling-answered answers a byte, then reports the connection's
+	// paused requests.
+	mux.HandleFunc("/handling-answered", func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		fmt.Fprint(w, "x")
+		_ = http.NewResponseController(w).Flush()
+		tc, _ := r.Context().Value(connContextKey{}).(*Conn)
+		if tc == nil {
+			fmt.Fprint(w, "no conn")
+			return
+		}
+		fmt.Fprint(w, pausedRequests(tc))
+	})
+	// /headers-quiet sends an interim 103 and the status line, but no data,
+	// before it works quietly.
+	mux.HandleFunc("/headers-quiet", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", "</x>; rel=preload")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.WriteHeader(http.StatusOK)
+		quiet(r.Context())
+		fmt.Fprint(w, ctxState(r.Context()))
+	})
+	mux.HandleFunc("/answered-quiet", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "x")
+		_ = http.NewResponseController(w).Flush()
+		quiet(r.Context())
+		s.afterAnswer <- ctxState(r.Context())
 	})
 	mux.HandleFunc("/wait", func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -208,7 +250,7 @@ func (s *idleTimeoutTestServer) rawConn(t *testing.T) net.Conn {
 }
 
 func TestQuietHandlerKeepsItsContext(t *testing.T) {
-	for _, mode := range []string{"http", "https"} {
+	for _, mode := range []string{"http", "https", "h2"} {
 		t.Run(mode, func(t *testing.T) {
 			s := newIdleTimeoutTestServer(t, mode, true)
 			c := s.client()
@@ -307,11 +349,10 @@ func TestIdleConnectionStillTimesOut(t *testing.T) {
 	}
 }
 
-// TestOnlyHTTP1RequestsArePaused checks the scope of the pause: an HTTP/1.1
-// request holds it while its handler runs, with or without a body, and an
-// HTTP/2 request leaves the connection's timeout alone.
-func TestOnlyHTTP1RequestsArePaused(t *testing.T) {
-	for mode, want := range map[string]string{"http": "1", "https": "1", "h2": "0"} {
+// An HTTP/1.x request stays paused until its handler returns; an HTTP/2
+// request only until its answer starts.
+func TestRequestsArePausedUntilTheyAnswer(t *testing.T) {
+	for mode, wantAnswered := range map[string]string{"http": "x1", "https": "x1", "h2": "x0"} {
 		t.Run(mode, func(t *testing.T) {
 			s := newIdleTimeoutTestServer(t, mode, true)
 			c := s.client()
@@ -320,9 +361,186 @@ func TestOnlyHTTP1RequestsArePaused(t *testing.T) {
 				if body != "" {
 					method = http.MethodPost
 				}
-				if got := s.do(t, c, method, "/handling", strings.NewReader(body)); got != want {
-					t.Fatalf("%s with body %q: %s requests paused, want %s", method, body, got, want)
+				if got := s.do(t, c, method, "/handling", strings.NewReader(body)); got != "1" {
+					t.Fatalf("%s with body %q: %s requests paused, want 1", method, body, got)
 				}
+				if got := s.do(t, c, method, "/handling-answered", strings.NewReader(body)); got != wantAnswered {
+					t.Fatalf("%s with body %q, after answering: %q, want %q", method, body, got, wantAnswered)
+				}
+			}
+		})
+	}
+}
+
+// Once an HTTP/2 request has answered, the timeout applies again: a stream
+// that goes quiet after its first bytes is ended with its connection, as a
+// stalled download is. An HTTP/1.x request keeps its pause to the end.
+func TestQuietAfterTheAnswer(t *testing.T) {
+	for mode, want := range map[string]string{"https": "ok", "h2": context.Canceled.Error()} {
+		t.Run(mode, func(t *testing.T) {
+			s := newIdleTimeoutTestServer(t, mode, true)
+			c := s.client()
+			c.Timeout = 0
+			resp, err := c.Get(s.Server.URL + "/answered-quiet")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			go io.Copy(io.Discard, resp.Body)
+			select {
+			case got := <-s.afterAnswer:
+				if got != want {
+					t.Fatalf("context after a quiet stretch past the answer: %s, want %s", got, want)
+				}
+			case <-time.After(8 * time.Second):
+				t.Fatal("handler still running")
+			}
+		})
+	}
+}
+
+// h2Frames dials s over TLS, speaks HTTP/2 itself and sends the client
+// preface and settings.
+func h2Frames(t *testing.T, s *idleTimeoutTestServer) (*tls.Conn, *http2.Framer) {
+	t.Helper()
+	conf := s.Server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	conf.NextProtos = []string{"h2"}
+	c, err := tls.Dial("tcp", s.listener.Addr().String(), conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	if p := c.ConnectionState().NegotiatedProtocol; p != "h2" {
+		t.Fatalf("negotiated %q, want h2", p)
+	}
+	if _, err := io.WriteString(c, http2.ClientPreface); err != nil {
+		t.Fatal(err)
+	}
+	fr := http2.NewFramer(c, c)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	return c, fr
+}
+
+// writeH2Get sends a GET of path on stream 1 that declares content-length 0;
+// endStream says whether the HEADERS frame also ends the stream.
+func writeH2Get(t *testing.T, fr *http2.Framer, path string, endStream bool) {
+	t.Helper()
+	var hb bytes.Buffer
+	enc := hpack.NewEncoder(&hb)
+	for _, f := range [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", "x"}, {":path", path}, {"content-length", "0"}} {
+		if err := enc.WriteField(hpack.HeaderField{Name: f[0], Value: f[1]}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: hb.Bytes(), EndHeaders: true, EndStream: endStream}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// readH2Answer reads frames until stream 1's answer has ended and returns its
+// data, or returns the error that ended the connection first. It answers the
+// server's settings.
+func readH2Answer(fr *http2.Framer) (string, error) {
+	var data bytes.Buffer
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			return data.String(), err
+		}
+		switch f := f.(type) {
+		case *http2.SettingsFrame:
+			if !f.IsAck() {
+				if err := fr.WriteSettingsAck(); err != nil {
+					return data.String(), err
+				}
+			}
+		case *http2.GoAwayFrame:
+			return data.String(), fmt.Errorf("GOAWAY %v", f.ErrCode)
+		case *http2.DataFrame:
+			data.Write(f.Data())
+			if f.StreamEnded() {
+				return data.String(), nil
+			}
+		case *http2.HeadersFrame:
+			if f.StreamEnded() {
+				return data.String(), nil
+			}
+		}
+	}
+}
+
+// An HTTP/2 request that declared no body but left its stream open is not
+// paused: when the client sends nothing more, the timeout closes the
+// connection, as before the pause covered HTTP/2.
+func TestHTTP2StreamLeftOpenIsNotPaused(t *testing.T) {
+	s := newIdleTimeoutTestServer(t, "h2", true)
+	c, fr := h2Frames(t, s)
+	writeH2Get(t, fr, "/quiet", false)
+	start := time.Now()
+	c.SetReadDeadline(start.Add(10 * testIdleTimeout))
+	got, err := readH2Answer(fr)
+	if err == nil {
+		t.Fatalf("stream answered %q: its handler was not ended with the connection", got)
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal("the server kept the connection of a stream that never ended")
+	}
+	if waited := time.Since(start); waited < testIdleTimeout/2 {
+		t.Fatalf("the server ended the connection after %v (%v), before the idle timeout", waited, err)
+	}
+}
+
+// Once the client ends such a stream, the request is paused like one whose
+// HEADERS ended it: the quiet handler answers past the idle timeout.
+func TestHTTP2StreamEndedLaterIsPaused(t *testing.T) {
+	s := newIdleTimeoutTestServer(t, "h2", true)
+	c, fr := h2Frames(t, s)
+	writeH2Get(t, fr, "/quiet", false)
+	time.Sleep(testIdleTimeout / 2)
+	if err := fr.WriteData(1, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.SetReadDeadline(time.Now().Add(10 * testIdleTimeout))
+	got, err := readH2Answer(fr)
+	if err != nil {
+		t.Fatalf("answer %q, connection ended: %v", got, err)
+	}
+	if got != "ok" {
+		t.Fatalf("quiet handler answered %q, want ok", got)
+	}
+}
+
+// A handler that reads such a body while the background read still waits on
+// the open stream gets the body's end from that read, not by reading beside
+// it, and the request is paused once the stream ends.
+func TestHTTP2BodyReadWaitsForTheBackgroundRead(t *testing.T) {
+	s := newIdleTimeoutTestServer(t, "h2", true)
+	c, fr := h2Frames(t, s)
+	writeH2Get(t, fr, "/handling", false)
+	time.Sleep(testIdleTimeout / 4)
+	if err := fr.WriteData(1, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	c.SetReadDeadline(time.Now().Add(10 * testIdleTimeout))
+	got, err := readH2Answer(fr)
+	if err != nil {
+		t.Fatalf("answer %q, connection ended: %v", got, err)
+	}
+	if got != "1" {
+		t.Fatalf("%s requests paused once the body ended, want 1", got)
+	}
+}
+
+// A status line without data, interim or final, does not end the pause: the
+// connection stays quiet until data or a flush is sent.
+func TestQuietAfterTheStatusLineKeepsItsContext(t *testing.T) {
+	for _, mode := range []string{"https", "h2"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newIdleTimeoutTestServer(t, mode, true)
+			if got := s.do(t, s.client(), http.MethodGet, "/headers-quiet", nil); got != "ok" {
+				t.Fatalf("quiet handler after its status line: context %s", got)
 			}
 		})
 	}
@@ -381,7 +599,7 @@ func TestClientHangUpStillCancelsTheContext(t *testing.T) {
 // can wait for its turn on a connection, so the idle timeout here is 1 s:
 // a slow run must not find the connection closed between two requests.
 func TestPauseUnderConcurrentRequests(t *testing.T) {
-	for _, mode := range []string{"http", "https"} {
+	for _, mode := range []string{"http", "https", "h2"} {
 		t.Run(mode, func(t *testing.T) {
 			s := newIdleTimeoutTestServerWith(t, mode, true, time.Second, 1500*time.Millisecond)
 			var clients []*http.Client

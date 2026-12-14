@@ -14,6 +14,9 @@ type ReplicaPlacement struct {
 
 func NewReplicaPlacementFromString(t string) (*ReplicaPlacement, error) {
 	rp := &ReplicaPlacement{}
+	if len(t) > 3 {
+		return rp, fmt.Errorf("unknown replication type: %s", t)
+	}
 	switch len(t) {
 	case 0:
 		t = "000"
@@ -23,10 +26,10 @@ func NewReplicaPlacementFromString(t string) (*ReplicaPlacement, error) {
 		t = "0" + t
 	}
 	for i, c := range t {
-		count := int(c - '0')
-		if count < 0 {
+		if c < '0' || c > '9' {
 			return rp, fmt.Errorf("unknown replication type: %s", t)
 		}
+		count := int(c - '0')
 		switch i {
 		case 0:
 			rp.DiffDataCenterCount = count

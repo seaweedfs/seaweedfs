@@ -7,6 +7,7 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -62,10 +63,19 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if wfs.shuttingDown.Load() {
+		return 0, fuse.EIO
+	}
 
 	entry := fh.GetEntry()
 	if entry == nil {
 		return 0, fuse.OK
+	}
+	// Plain bytes among an S3 object's ciphertext corrupt it, and the
+	// object keeps its key metadata, so S3 would decrypt them into garbage.
+	// A truncate to zero first clears the encryption and lets writes in.
+	if entry.sseType() != filer_pb.SSEType_NONE {
+		return 0, fuse.ENOTSUP
 	}
 
 	// The bytes the filer kept inside the entry, as a write before this one.
@@ -89,6 +99,9 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	}
 	fh.pageWrites.Add(1)
 
+	if !wfs.isAppendWrite(in) {
+		fh.nonAppendWrite = true
+	}
 	// Only an append past all locally owned bytes needs the stored EOF guard.
 	if in.Offset > entry.Attributes.FileSize && wfs.isAppendWrite(in) {
 		if !fh.pendingAppend || in.Offset < fh.pendingAppendOffset {
@@ -99,7 +112,7 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	oldFileSize := int64(entry.Attributes.FileSize)
 	newFileSize := max(offset+int64(len(data)), oldFileSize)
 	entry.Attributes.FileSize = uint64(newFileSize)
-	entry.Attributes.Md5 = nil
+	entry.ClearContentDigest()
 
 	// POSIX: writes update mtime and ctime. Stamp the entry now so the
 	// flush path persists the write time rather than overwriting any

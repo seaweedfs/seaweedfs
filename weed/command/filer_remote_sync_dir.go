@@ -726,7 +726,7 @@ func processCreateEvent(
 	if isRewrittenVersion {
 		return nil
 	}
-	return updateLocalEntry(filerClient, message.NewParentPath, message.NewEntry, remoteEntry)
+	return updateLocalEntry(filerClient, message.NewParentPath, message.NewEntry, remoteEntry, client, dest)
 }
 
 // processDeleteEvent removes the remote object an entry mapped to. A remote
@@ -924,7 +924,7 @@ func processUpdateEvent(
 				glog.V(2).Infof("skipping restamp of synced entry: %s/%s ts_ns=%d", filer_pb.MetadataEventTargetDirectory(resp), message.GetNewEntry().GetName(), resp.TsNs)
 				return nil
 			}
-			return updateLocalEntry(filerClient, message.NewParentPath, message.NewEntry, remoteEntry)
+			return updateLocalEntry(filerClient, message.NewParentPath, message.NewEntry, remoteEntry, client, dest)
 		}
 		glog.V(0).Infof("never replicated, uploading %s", remote_storage.FormatLocation(dest))
 	}
@@ -1036,7 +1036,7 @@ func processUpdateEvent(
 			return err
 		}
 	}
-	if err := updateLocalEntry(filerClient, message.NewParentPath, message.NewEntry, remoteEntry); err != nil {
+	if err := updateLocalEntry(filerClient, message.NewParentPath, message.NewEntry, remoteEntry, client, dest); err != nil {
 		return err
 	}
 	if renamed {
@@ -1124,7 +1124,7 @@ func completeRemoteOnlyRename(filerClient filer_pb.FilerClient, client remote_st
 			glog.V(0).Infof("%s already holds the renamed content", remote_storage.FormatLocation(dest))
 			if len(current.Extended[filer.ExtRemoteRenameSourceKey]) > 0 {
 				// reads still go to the source until the stamp clears the marker
-				if err := updateLocalEntry(filerClient, dir, current, existing); err != nil {
+				if err := updateLocalEntry(filerClient, dir, current, existing, client, dest); err != nil {
 					return err
 				}
 			}
@@ -1151,7 +1151,7 @@ func completeRemoteOnlyRename(filerClient filer_pb.FilerClient, client remote_st
 	if err != nil {
 		return err
 	}
-	if err := updateLocalEntry(filerClient, dir, current, remoteEntry); err != nil {
+	if err := updateLocalEntry(filerClient, dir, current, remoteEntry, client, dest); err != nil {
 		return err
 	}
 	return deleteRenameSource(filerClient, client, dir, current.Name, source, sourceStamp)
@@ -1254,7 +1254,7 @@ func uploadCurrentEntry(filerClient filer_pb.FilerClient, filerSource filer_pb.F
 	if writeErr != nil {
 		return oldKeyDelete, writeErr
 	}
-	return oldKeyDelete, updateLocalEntry(filerClient, dir, current, remoteEntry)
+	return oldKeyDelete, updateLocalEntry(filerClient, dir, current, remoteEntry, client, dest)
 }
 
 // oldKey is what a superseded rename does with its renamed-from key
@@ -1315,7 +1315,7 @@ func recoverSupersededCreate(
 	if writeErr != nil {
 		return writeErr
 	}
-	return updateLocalEntry(filerClient, dir, current, remoteEntry)
+	return updateLocalEntry(filerClient, dir, current, remoteEntry, client, dest)
 }
 
 // copyRenameInSource gives the destination key the content of a remote-only
@@ -1344,7 +1344,7 @@ func copyRenameInSource(
 	if existing, err := client.StatFile(dest); err == nil {
 		if remote_storage.Describes(current.RemoteEntry, existing) {
 			glog.V(0).Infof("%s already holds the renamed content", remote_storage.FormatLocation(dest))
-			return updateLocalEntry(filerClient, dir, current, existing)
+			return updateLocalEntry(filerClient, dir, current, existing, client, dest)
 		}
 		glog.V(0).Infof("%s holds an object the entry does not describe (size %d, want %d); replacing it from %s", remote_storage.FormatLocation(dest), existing.RemoteSize, current.RemoteEntry.RemoteSize, remote_storage.FormatLocation(srcLoc))
 	} else if !errors.Is(err, remote_storage.ErrRemoteObjectNotFound) {
@@ -1367,7 +1367,7 @@ func copyRenameInSource(
 	if err != nil {
 		return err
 	}
-	return updateLocalEntry(filerClient, dir, current, remoteEntry)
+	return updateLocalEntry(filerClient, dir, current, remoteEntry, client, dest)
 }
 
 // renameInSource locates the object holding a remote-only rename-in entry's
@@ -1414,8 +1414,10 @@ func renameInSource(
 func readMountMappings(filerClient filer_pb.FilerClient) (mappings *remote_pb.RemoteStorageMapping, err error) {
 	var content []byte
 	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		ctx, cancel := lookupContext()
+		defer cancel()
 		var readErr error
-		content, readErr = filer.ReadInsideFiler(context.Background(), client, filer.DirectoryEtcRemote, filer.REMOTE_STORAGE_MOUNT_FILE)
+		content, readErr = filer.ReadInsideFiler(ctx, client, filer.DirectoryEtcRemote, filer.REMOTE_STORAGE_MOUNT_FILE)
 		return readErr
 	})
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
@@ -1786,7 +1788,20 @@ func remoteWriteEntry(entry *filer_pb.Entry, storageClass string) *filer_pb.Entr
 // means the filer moved past this event; the event that superseded it follows
 // in the log and stamps the current entry, so the stale stamp is skipped the
 // same way a superseded upload is.
-func updateLocalEntry(filerClient filer_pb.FilerClient, dir string, entry *filer_pb.Entry, remoteEntry *filer_pb.RemoteEntry) error {
+//
+// An entry deleted since the event was logged takes no stamp, and its
+// delete's event then carries none: that delete cannot tell the object at
+// dest from one written over it since, so it keeps it (StillCurrent), and the
+// object outlives the entry for good. The stamp is what tells them apart, so
+// the object goes here, while it is still the one remoteEntry describes. Events
+// on one path are serialized, so a later write to dest waits for this one; a
+// nil client is a stamp that describes no object of its own (a delete marker),
+// and releases nothing. remote.unmount drops the mount before its purge
+// deletes the entries, and the purge keeps the remote objects, so the object
+// goes only while the live mount table still maps the entry to dest. An entry
+// with no local data keeps it: its content is only on the remote, and a rename
+// may have taken it to a name that still reads this object.
+func updateLocalEntry(filerClient filer_pb.FilerClient, dir string, entry *filer_pb.Entry, remoteEntry *filer_pb.RemoteEntry, client remote_storage.RemoteStorageClient, dest *remote_pb.RemoteStorageLocation) error {
 	remoteEntry = proto.Clone(remoteEntry).(*filer_pb.RemoteEntry)
 	remoteEntry.LastLocalSyncTsNs = time.Now().UnixNano()
 	expected := proto.Clone(entry).(*filer_pb.Entry)
@@ -1809,7 +1824,19 @@ func updateLocalEntry(filerClient filer_pb.FilerClient, dir string, entry *filer
 	}
 	if isEntryGone(err) {
 		glog.Errorf("skipping stamp of %s: deleted since the event was logged: %v", util.NewFullPath(dir, entry.Name), err)
-		return nil
+		if client == nil || !filer.HasData(expected) {
+			return nil
+		}
+		mappings, readErr := readMountMappings(filerClient)
+		if readErr != nil {
+			return readErr
+		}
+		if mountDir, loc, _ := filer.FindMountedRemoteMapping(mappings, dir); loc == nil || !sameMountLocation(toRemoteStorageLocation(util.FullPath(mountDir), util.NewFullPath(dir, entry.Name), loc), dest) {
+			glog.V(0).Infof("keep %s: its mount ended before the entry was deleted", remote_storage.FormatLocation(dest))
+			return nil
+		}
+		glog.V(0).Infof("delete %s: its entry was deleted before the upload was stamped", remote_storage.FormatLocation(dest))
+		return deleteRemoteFileIfUnchanged(client, dest, remoteEntry)
 	}
 	return err
 }
@@ -1916,7 +1943,7 @@ func syncDeleteMarker(
 	return updateLocalEntry(filerClient, message.NewParentPath, message.NewEntry, &filer_pb.RemoteEntry{
 		StorageName: dest.Name,
 		RemoteMtime: message.NewEntry.Attributes.GetMtime(),
-	})
+	}, nil, nil)
 }
 
 // syncKeptDeleteMarker retries the delete of the latest delete marker in

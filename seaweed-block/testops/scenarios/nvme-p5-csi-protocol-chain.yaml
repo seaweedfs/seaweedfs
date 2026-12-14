@@ -1,0 +1,141 @@
+# Runner-native V3 NVMe-P5 protocol propagation chain.
+#
+# This scenario intentionally keeps product test logic in the existing bash
+# payloads, but moves orchestration to sw-test-runner:
+#   clean target -> build/import alpha images -> run NVMe PVC -> run iSCSI
+#   regression -> assert cleanup -> collect remote artifacts.
+#
+# Expected invocation from sw-test-runner-standalone:
+#   swblock run \
+#     -env product_root=/path/to/seaweed_block/on/node-a \
+#     -env ssh_key=/path/to/ssh/key/on/controller \
+#     -env node_host=192.0.2.10 \
+#     -env node_user=tester \
+#     -env artifact_root=/path/to/shared/artifacts \
+#     testops/scenarios/nvme-p5-csi-protocol-chain.yaml
+
+name: nvme-p5-csi-protocol-chain
+timeout: 25m
+
+env:
+  product_root: "/tmp/seaweed_block"
+  ssh_key: ""        # private key for node_user; set with -env ssh_key=<path>
+  node_host: ""      # address of the test node; set with -env node_host=<address>
+  node_user: ""      # ssh user on the test node; set with -env node_user=<user>
+  artifact_root: ""  # shared artifact directory; set with -env artifact_root=<path>
+
+topology:
+  nodes:
+    node-a:
+      host: "{{ node_host }}"
+      user: "{{ node_user }}"
+      key: "{{ ssh_key }}"
+
+phases:
+  - name: pre_clean
+    actions:
+      - action: pre_run_cleanup
+        node: node-a
+        kill_patterns: "blockmaster,blockvolume,iscsi-target"
+        nvme_disconnect: "true"
+        iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
+      - action: exec
+        node: node-a
+        cmd: "case \"$SW_BLOCK_ARTIFACT_ROOT\" in /?*) ;; *) echo 'artifact_root must be an absolute path other than /' >&2; exit 2;; esac; case \"$SW_BLOCK_ARTIFACT_ROOT\" in *[!A-Za-z0-9._/-]*) echo 'artifact_root may use only A-Za-z0-9._/-' >&2; exit 2;; esac; rm -rf $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-nvme-p5-chain && mkdir -p $SW_BLOCK_ARTIFACT_ROOT/g15d-k8s/{{ run_id }}-nvme-p5-chain"
+        env.SW_BLOCK_ARTIFACT_ROOT: "{{ artifact_root }}"
+      - action: assert_no_active_iscsi_sessions
+        node: node-a
+        iqn_substr: "io.seaweedfs"
+      - action: assert_no_processes
+        node: node-a
+        pattern: "[/]blockmaster --|[/]blockvolume --|^blockmaster |^blockvolume "
+
+  - name: pin_build_alpha_images
+    actions:
+      - action: exec
+        node: node-a
+        timeout: 8m
+        cmd: "cd {{ product_root }} && bash scripts/build-alpha-images.sh {{ product_root }}"
+        env.SW_BLOCK_IMPORT_K3S: "1"
+        env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-chain/pin_build"
+      - action: grep_log
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-chain/pin_build/alpha-images.env"
+        pattern: "SW_BLOCK_IMAGE_ID="
+        save_as: pin_image_id_count
+      - action: assert_greater
+        actual: "{{ pin_image_id_count }}"
+        threshold: "0"
+
+  - name: nvme_dynamic_pvc
+    actions:
+      - action: exec
+        node: node-a
+        timeout: 10m
+        cmd: "cd {{ product_root }} && bash scripts/run-k8s-alpha-nvme.sh {{ product_root }}"
+        env.SW_BLOCK_ALPHA_IMAGES_ENV: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-chain/pin_build/alpha-images.env"
+        env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-chain/nvme_dynamic_pvc"
+      - action: grep_log
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-chain/nvme_dynamic_pvc/run.log"
+        pattern: "\\[alpha-nvme\\] PASS:"
+        save_as: nvme_pass_count
+      - action: assert_greater
+        actual: "{{ nvme_pass_count }}"
+        threshold: "0"
+      - action: grep_log
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-chain/nvme_dynamic_pvc/generated-blockvolume.yaml"
+        pattern: "--nvme-listen="
+        save_as: nvme_arg_count
+      - action: assert_greater
+        actual: "{{ nvme_arg_count }}"
+        threshold: "0"
+
+  - name: default_iscsi_regression
+    actions:
+      - action: exec
+        node: node-a
+        timeout: 8m
+        cmd: "cd {{ product_root }} && bash scripts/run-k8s-alpha.sh {{ product_root }}"
+        env.SW_BLOCK_ALPHA_IMAGES_ENV: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-chain/pin_build/alpha-images.env"
+        env.SW_BLOCK_ARTIFACT_DIR: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-chain/default_iscsi_regression"
+      - action: grep_log
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-chain/default_iscsi_regression/run.log"
+        pattern: "\\[alpha\\] PASS:"
+        save_as: iscsi_pass_count
+      - action: assert_greater
+        actual: "{{ iscsi_pass_count }}"
+        threshold: "0"
+      - action: grep_log
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-chain/default_iscsi_regression/generated-blockvolume.yaml"
+        pattern: "--iscsi-listen="
+        save_as: iscsi_arg_count
+      - action: assert_greater
+        actual: "{{ iscsi_arg_count }}"
+        threshold: "0"
+
+  - name: final_asserts
+    actions:
+      - action: assert_no_active_iscsi_sessions
+        node: node-a
+        iqn_substr: "io.seaweedfs"
+      - action: assert_no_processes
+        node: node-a
+        pattern: "[/]blockmaster --|[/]blockvolume --|^blockmaster |^blockvolume "
+
+  - name: collect_and_cleanup
+    always: true
+    actions:
+      - action: pre_run_cleanup
+        node: node-a
+        kill_patterns: "blockmaster,blockvolume,iscsi-target"
+        nvme_disconnect: "true"
+        iscsi_logout_prefix: "iqn.2026-05.io.seaweedfs"
+      - action: collect_path
+        node: node-a
+        path: "{{ artifact_root }}/g15d-k8s/{{ run_id }}-nvme-p5-chain"
+        name: "remote-phases"
+        ignore_error: true

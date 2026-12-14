@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use sw_client::HttpsTls;
 
 /// The delimiter the Lance namespace joins identifier parts with.
 const DELIMITER: &str = "$";
@@ -79,19 +80,7 @@ const MAX_REDIRECT_HOPS: usize = 10;
 
 impl NamespaceClient {
     pub fn new(base_url: impl Into<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            // reqwest forwards custom headers on a follow, so only a same-origin
-            // hop is allowed: anywhere else would carry x-api-key to a listener
-            // the credential was never meant for.
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if may_follow(attempt.previous(), attempt.url()) {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
+        let http = client_builder()
             .build()
             // The builder only fails on a bad TLS backend, which would break
             // every call anyway; a client with no timeouts is worse than a panic
@@ -105,6 +94,16 @@ impl NamespaceClient {
             http,
             signing_key: None,
         }
+    }
+
+    /// An https catalog is dialed with `https.client`'s CA and certificate.
+    pub fn with_tls(mut self, tls: Option<&HttpsTls>) -> Result<Self> {
+        if let Some(tls) = tls.filter(|_| self.base_url.starts_with("https://")) {
+            self.http = sw_client::https_client(client_builder(), tls)?
+                .build()
+                .context("catalog HTTPS client")?;
+        }
+        Ok(self)
     }
 
     pub fn with_signing_key(mut self, signing_key: Option<&SigningKey>) -> Self {
@@ -199,6 +198,22 @@ impl NamespaceClient {
 /// Without a hop bound a catalog that redirects to itself keeps the request
 /// alive until the call timeout, so the custom policy keeps the limit the
 /// default one had.
+fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        // reqwest forwards custom headers on a follow, so only a same-origin
+        // hop is allowed: anywhere else would carry x-api-key to a listener
+        // the credential was never meant for.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if may_follow(attempt.previous(), attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+}
+
 fn may_follow(previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
     previous.len() < MAX_REDIRECT_HOPS
         && previous.last().is_some_and(|prev| same_origin(prev, next))
@@ -317,6 +332,30 @@ mod tests {
     fn an_empty_signing_key_is_no_key() {
         assert!(SigningKey::new(None).is_none());
         assert!(SigningKey::new(Some(String::new())).is_none());
+    }
+
+    #[test]
+    fn https_client_tls_applies_to_an_https_catalog_only() {
+        // A certificate without its key is refused wherever it is used.
+        let tls = sw_client::HttpsTls {
+            cert_pem: Some(b"cert".to_vec()),
+            ..Default::default()
+        };
+        assert!(
+            NamespaceClient::new("http://10.0.0.5:9101")
+                .with_tls(Some(&tls))
+                .is_ok()
+        );
+        assert!(
+            NamespaceClient::new("https://10.0.0.5:9101")
+                .with_tls(Some(&tls))
+                .is_err()
+        );
+        assert!(
+            NamespaceClient::new("https://10.0.0.5:9101")
+                .with_tls(None)
+                .is_ok()
+        );
     }
 
     #[test]

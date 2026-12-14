@@ -10,21 +10,16 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 
-use aes_gcm::aead::rand_core::RngCore;
-use aes_gcm::aead::{Aead, OsRng};
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use anyhow::{Context, Result, bail};
+use aws_lc_rs::aead::{AES_256_GCM, Aad, Nonce, RandomizedNonceKey};
+use aws_lc_rs::cipher::{AES_256, DecryptingKey, DecryptionContext, UnboundCipherKey};
+use aws_lc_rs::iv::FixedLength;
+use aws_lc_rs::{hkdf, hmac, rand};
 use base64::prelude::{BASE64_STANDARD, Engine};
-use ctr::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
-use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
 use sw_client::ChunkDecoder;
 
 use crate::digest::ContentDigest;
 use sw_client::filer_pb::{Entry, FileChunk};
-
-type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
 
 const KEY_SIZE: usize = 32;
 const IV_SIZE: usize = 16;
@@ -114,12 +109,11 @@ impl SseS3Keys {
                 "SSE-S3 is not configured: set s3.sse.kek or s3.sse.key for the engine as for the S3 gateway"
             );
         };
-        let mut nonce = [0u8; GCM_NONCE_SIZE];
-        OsRng.fill_bytes(&mut nonce);
-        let wrapped = Aes256Gcm::new(kek.into())
-            .encrypt(&Nonce::from(nonce), dek.as_slice())
+        let mut wrapped = dek.to_vec();
+        let nonce = gcm_key(kek)
+            .seal_in_place_append_tag(Aad::empty(), &mut wrapped)
             .map_err(|_| anyhow::anyhow!("wrapping the object key"))?;
-        Ok((wrapped, nonce))
+        Ok((wrapped, *nonce.as_ref()))
     }
 
     fn unwrap_dek(&self, wrapped: &[u8], nonce: &[u8]) -> Result<[u8; KEY_SIZE]> {
@@ -144,12 +138,32 @@ fn key_from_hex(hex: &str) -> Result<[u8; KEY_SIZE]> {
         .context("not 32 bytes")
 }
 
+/// HKDF-SHA256. No salt is RFC 5869's string of HashLen zeros, spelled out
+/// because the FIPS module refuses an empty one.
 fn derive_key(secret: &[u8], salt: Option<&[u8]>, info: &[u8]) -> [u8; KEY_SIZE] {
     let mut key = [0u8; KEY_SIZE];
-    Hkdf::<Sha256>::new(salt, secret)
-        .expand(info, &mut key)
+    hkdf::Salt::new(hkdf::HKDF_SHA256, salt.unwrap_or(&[0u8; KEY_SIZE]))
+        .extract(secret)
+        .expand(&[info], hkdf::HKDF_SHA256)
+        .and_then(|okm| okm.fill(&mut key))
         .expect("32 bytes fit in one HKDF block");
     key
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    rand::fill(&mut out).expect("the system random source");
+    out
+}
+
+/// AES-256-GCM under `key`; sealing draws the nonce inside the module.
+fn gcm_key(key: &[u8; KEY_SIZE]) -> RandomizedNonceKey {
+    RandomizedNonceKey::new(&AES_256_GCM, key).expect("a 256-bit AES key")
+}
+
+/// The commitment binding an object key to its IV and algorithm.
+fn commitment_key(key: &[u8; KEY_SIZE]) -> hmac::Key {
+    hmac::Key::new(hmac::HMAC_SHA256, key)
 }
 
 /// The filer's `/etc/s3/sse_kek`: hex, or wrapped under the passphrase as
@@ -187,29 +201,35 @@ fn kek_from_filer(content: &[u8], passphrase: Option<&str>) -> Result<[u8; KEY_S
 }
 
 fn gcm_open(key: &[u8; KEY_SIZE], nonce: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
-    let nonce: [u8; GCM_NONCE_SIZE] = nonce
-        .try_into()
+    let nonce = Nonce::try_assume_unique_for_key(nonce)
         .ok()
         .with_context(|| format!("nonce is {} bytes, not {GCM_NONCE_SIZE}", nonce.len()))?;
-    Aes256Gcm::new(key.into())
-        .decrypt(&Nonce::from(nonce), sealed)
-        .map_err(|_| anyhow::anyhow!("AES-GCM authentication failed"))
+    let mut data = sealed.to_vec();
+    let plain = gcm_key(key)
+        .open_in_place(nonce, Aad::empty(), &mut data)
+        .map_err(|_| anyhow::anyhow!("AES-GCM authentication failed"))?
+        .len();
+    data.truncate(plain);
+    Ok(data)
 }
 
 /// The filer's volume encryption on the way in: `nonce || ciphertext` under a
 /// fresh chunk key, which the caller records as the chunk's `cipher_key`.
 fn encrypt_chunk(data: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut key = [0u8; KEY_SIZE];
-    OsRng.fill_bytes(&mut key);
-    let mut nonce = [0u8; GCM_NONCE_SIZE];
-    OsRng.fill_bytes(&mut nonce);
-    let mut out = nonce.to_vec();
-    out.extend(
-        Aes256Gcm::new((&key).into())
-            .encrypt(&Nonce::from(nonce), data)
-            .expect("AES-GCM encryption of a chunk"),
-    );
-    (out, key.to_vec())
+    let key: [u8; KEY_SIZE] = random();
+    (gcm_seal(&key, data), key.to_vec())
+}
+
+/// `nonce || ciphertext` of `data` under `key`.
+fn gcm_seal(key: &[u8; KEY_SIZE], data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; GCM_NONCE_SIZE];
+    out.extend_from_slice(data);
+    let (nonce, tag) = gcm_key(key)
+        .seal_in_place_separate_tag(Aad::empty(), &mut out[GCM_NONCE_SIZE..])
+        .expect("AES-GCM encryption of a chunk");
+    out[..GCM_NONCE_SIZE].copy_from_slice(nonce.as_ref());
+    out.extend_from_slice(tag.as_ref());
+    out
 }
 
 /// The filer's volume encryption: `nonce || ciphertext` under the chunk's key.
@@ -261,20 +281,19 @@ struct ObjectKey {
 
 impl ObjectKey {
     fn generate() -> Self {
-        let mut key = [0u8; KEY_SIZE];
-        OsRng.fill_bytes(&mut key);
-        let mut iv = [0u8; IV_SIZE];
-        OsRng.fill_bytes(&mut iv);
-        Self { key, iv: Some(iv) }
+        Self {
+            key: random(),
+            iv: Some(random()),
+        }
     }
 
     /// The key as the gateway serializes it, with `iv` as its IV.
     fn serialize(&self, keys: &SseS3Keys, key_id: &str, iv: [u8; IV_SIZE]) -> Result<Vec<u8>> {
         let (wrapped, nonce) = keys.wrap_dek(&self.key)?;
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("any key length");
-        mac.update(&iv);
-        mac.update(AES256.as_bytes());
-        let commitment = mac.finalize().into_bytes();
+        let commitment = hmac::sign(
+            &commitment_key(&self.key),
+            &[iv.as_slice(), AES256.as_bytes()].concat(),
+        );
         Ok(serde_json::to_vec(&serde_json::json!({
             "algorithm": AES256,
             "keyId": key_id,
@@ -304,11 +323,12 @@ impl ObjectKey {
         let algorithm = meta.algorithm.as_deref().unwrap_or(AES256);
         match (&meta.key_commitment, iv) {
             (Some(commitment), Some(iv)) => {
-                let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).expect("any key length");
-                mac.update(&iv);
-                mac.update(algorithm.as_bytes());
-                mac.verify_slice(&b64(commitment)?)
-                    .map_err(|_| anyhow::anyhow!("the SSE-S3 key commitment does not match"))?;
+                hmac::verify(
+                    &commitment_key(&key),
+                    &[iv.as_slice(), algorithm.as_bytes()].concat(),
+                    &b64(commitment)?,
+                )
+                .map_err(|_| anyhow::anyhow!("the SSE-S3 key commitment does not match"))?;
             }
             (None, Some(_)) if keys.require_commitment => {
                 bail!("the SSE-S3 metadata carries no key commitment")
@@ -320,12 +340,36 @@ impl ObjectKey {
 
     /// Decrypts `data`, the ciphertext from `position` bytes into the CTR
     /// stream that starts at this key's IV.
+    /// The counter is all 128 bits of the block, big-endian, as in Go's
+    /// `cipher.NewCTR`.
     fn decrypt(&self, position: u64, data: &mut [u8]) -> Result<()> {
         let iv = self.iv.context("the SSE-S3 key has no IV")?;
-        let mut ctr = Aes256Ctr::new(&self.key.into(), &iv.into());
-        ctr.try_seek(position)
-            .map_err(|e| anyhow::anyhow!("CTR position {position}: {e}"))?;
-        ctr.apply_keystream(data);
+        let key = UnboundCipherKey::new(&AES_256, &self.key)
+            .and_then(DecryptingKey::ctr)
+            .map_err(|_| anyhow::anyhow!("AES-256-CTR key"))?;
+        let block = IV_SIZE as u64;
+        let at = |index: u64| {
+            let counter = u128::from_be_bytes(iv).wrapping_add(u128::from(index));
+            DecryptionContext::Iv128(FixedLength::from(counter.to_be_bytes()))
+        };
+        let skip = (position % block) as usize;
+        let head_len = if skip == 0 {
+            0
+        } else {
+            (IV_SIZE - skip).min(data.len())
+        };
+        let (head, rest) = data.split_at_mut(head_len);
+        if !head.is_empty() {
+            let mut partial = [0u8; IV_SIZE];
+            partial[skip..skip + head.len()].copy_from_slice(head);
+            key.decrypt(&mut partial, at(position / block))
+                .map_err(|_| anyhow::anyhow!("AES-256-CTR at {position}"))?;
+            head.copy_from_slice(&partial[skip..skip + head.len()]);
+        }
+        if !rest.is_empty() {
+            key.decrypt(rest, at(position.div_ceil(block)))
+                .map_err(|_| anyhow::anyhow!("AES-256-CTR at {position}"))?;
+        }
         Ok(())
     }
 }
@@ -357,7 +401,7 @@ pub struct EntryEncoder {
 }
 
 fn key_id() -> String {
-    format!("sse-s3-key-{}", OsRng.next_u64() >> 1)
+    format!("sse-s3-key-{}", u64::from_be_bytes(random()) >> 1)
 }
 
 impl EntryEncoder {
@@ -864,13 +908,7 @@ mod tests {
         // zstd is an Enterprise codec the fixture's generator cannot produce;
         // its sealed form is made here with the fixture's key.
         let zstd = zstd::encode_all(plain.as_slice(), 0).unwrap();
-        let nonce = [7u8; GCM_NONCE_SIZE];
-        let mut cipher_zstd = nonce.to_vec();
-        cipher_zstd.extend(
-            Aes256Gcm::new(un(&f.cipher_key).as_slice().into())
-                .encrypt(&Nonce::from(nonce), zstd.as_slice())
-                .unwrap(),
-        );
+        let cipher_zstd = gcm_seal(&un(&f.cipher_key).try_into().unwrap(), zstd.as_slice());
         for (case, data, compressed) in [
             ("plain", un(&f.cipher_plain), false),
             ("gzip", un(&f.cipher_gzip), true),
@@ -935,6 +973,36 @@ mod tests {
                 decoder.decode(&chunk, 0, vec![0; 16]).is_err(),
                 "{sse_type}"
             );
+        }
+    }
+
+    /// Go's keystream (`cipher.NewCTR`) where the counter carries out of its
+    /// low 32 bits and out of all 128, read from every offset.
+    #[test]
+    fn the_ctr_keystream_carries_across_all_128_bits_as_go_does() {
+        let key: [u8; KEY_SIZE] = std::array::from_fn(|i| i as u8);
+        for (iv, go) in [
+            (
+                "ffffffffffffffffffffffffffffffff",
+                "e999e41d4ca770da5387117b5d8f57eef29000b62a499fd0a9f39a6add2e7780f05d76ae4ab99fe5a6f69b3148c2363d",
+            ),
+            (
+                "000000000000000000000000ffffffff",
+                "b9c2739810cba157a9fe6a108c6e569e641d1a3a80becff6f0f38f9764fdcf96367ef8288831557408e102950a16e26a",
+            ),
+        ] {
+            let object = ObjectKey {
+                key,
+                iv: Some(un(iv).try_into().unwrap()),
+            };
+            let go = un(go);
+            for position in 0..go.len() {
+                for end in position + 1..=go.len() {
+                    let mut data = vec![0u8; end - position];
+                    object.decrypt(position as u64, &mut data).unwrap();
+                    assert_eq!(data, go[position..end], "iv {iv} bytes {position}..{end}");
+                }
+            }
         }
     }
 }

@@ -163,6 +163,9 @@ func TestShouldInvalidateConnection_UnavailableAnswerKeepsChannel(t *testing.T) 
 	if shouldInvalidateConnection(context.Background(), fmt.Errorf("assign: %w", st.Err())) {
 		t.Errorf("wrapped Unavailable answered by the peer must not invalidate the shared connection")
 	}
+	if shouldInvalidateConnection(context.Background(), filer_pb.LockUnsettledError("lock %s: handoff pending", "t")) {
+		t.Errorf("a filer turning down a lock-named write must not invalidate the shared connection")
+	}
 	if !shouldInvalidateConnection(context.Background(), status.Error(codes.Unavailable, "connection error: desc = \"transport: Error while dialing\"")) {
 		t.Errorf("Unavailable raised by gRPC itself must still invalidate the shared connection")
 	}

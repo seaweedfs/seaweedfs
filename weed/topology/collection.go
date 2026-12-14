@@ -15,6 +15,7 @@ type Collection struct {
 	volumeSizeLimit          uint64
 	replicationAsMin         bool
 	maxWritableVolumes       int
+	writableChanges          *writableChanges
 	storageType2VolumeLayout *util.ConcurrentReadMap
 	growth                   growthFence
 }
@@ -44,6 +45,7 @@ func (c *Collection) GetOrCreateVolumeLayout(rp *super_block.ReplicaPlacement, t
 	vl := c.storageType2VolumeLayout.Get(keyString, func() interface{} {
 		layout := NewVolumeLayout(rp, ttl, diskType, c.volumeSizeLimit, c.replicationAsMin)
 		layout.maxWritableVolumes = c.maxWritableVolumes
+		layout.writableChanges = c.writableChanges
 		return layout
 	})
 	return vl.(*VolumeLayout)

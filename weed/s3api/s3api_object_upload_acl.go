@@ -289,6 +289,9 @@ func (s3a *S3ApiServer) attachPutObjectACL(r, aclRequest *http.Request, metadata
 // Multipart parts do not carry this PutObject context.
 func applyPutObjectACL(r *http.Request, entry *filer_pb.Entry) {
 	metadata, _ := r.Context().Value(putObjectACLContextKey{}).(putObjectACLMetadata)
+	if len(metadata.extended) > 0 && entry.Extended == nil {
+		entry.Extended = make(map[string][]byte, len(metadata.extended))
+	}
 	for key, value := range metadata.extended {
 		entry.Extended[key] = value
 	}

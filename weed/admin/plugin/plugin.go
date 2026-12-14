@@ -1297,6 +1297,7 @@ func (r *Plugin) ensureJobTypeConfigFromDescriptor(jobType string, descriptor *p
 			RetryBackoffSeconds:           defaults.RetryBackoffSeconds,
 			JobTypeMaxRuntimeSeconds:      defaults.JobTypeMaxRuntimeSeconds,
 			ExecutionTimeoutSeconds:       defaults.ExecutionTimeoutSeconds,
+			DetectionIntervalSeconds:      defaults.DetectionIntervalSeconds,
 		}
 	}
 

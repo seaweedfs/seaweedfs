@@ -23,10 +23,7 @@ import (
 
 // newPeer is another broker on b's filer, serving gRPC at its own address.
 func newPeer(t *testing.T, b *MessageQueueBroker) *MessageQueueBroker {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := listenGrpc(t)
 	flushCtx, flushCancel := context.WithCancel(context.Background())
 	t.Cleanup(flushCancel)
 	p := &MessageQueueBroker{

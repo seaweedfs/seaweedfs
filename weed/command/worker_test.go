@@ -17,6 +17,7 @@ func TestWorkerDefaultJobTypes(t *testing.T) {
 	}
 	want := []string{
 		"admin_script",
+		"dir_usage",
 		"ec_balance",
 		"erasure_coding",
 		"filer_ttl",
@@ -24,6 +25,7 @@ func TestWorkerDefaultJobTypes(t *testing.T) {
 		"meta_log_purge",
 		"mq_topic_table",
 		"s3_lifecycle",
+		"s3tables_row_ingest",
 		"vacuum",
 		"volume_balance",
 	}

@@ -91,6 +91,10 @@ func (f *fakeVectors) CreateIndex(ctx context.Context, req *vector_pb.CreateInde
 	return &vector_pb.CreateIndexResponse{}, nil
 }
 
+func (f *fakeVectors) TextSearchFields(ctx context.Context, req *vector_pb.TextSearchFieldsRequest, opts ...grpc.CallOption) (*vector_pb.TextSearchFieldsResponse, error) {
+	return &vector_pb.TextSearchFieldsResponse{}, nil
+}
+
 func (f *fakeVectors) GetVectors(ctx context.Context, req *vector_pb.GetVectorsRequest, opts ...grpc.CallOption) (*vector_pb.GetVectorsResponse, error) {
 	f.gets = append(f.gets, req)
 	return &vector_pb.GetVectorsResponse{}, nil
@@ -833,7 +837,7 @@ func TestValidateVectorPolicy(t *testing.T) {
 
 // postJSONAs runs the handler under a named identity: empty resolves to the
 // account the catalog would charge, a name is a non-owner principal.
-func postJSONAs(t *testing.T, identity string, handler http.HandlerFunc, payload interface{}) *httptest.ResponseRecorder {
+func postJSONAs(t testing.TB, identity string, handler http.HandlerFunc, payload interface{}) *httptest.ResponseRecorder {
 	t.Helper()
 	body, err := json.Marshal(payload)
 	if err != nil {

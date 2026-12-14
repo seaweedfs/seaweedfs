@@ -256,3 +256,50 @@ func TestPickTargetPredicateSeesRackAndDataCenter(t *testing.T) {
 		t.Fatalf("predicate saw dc=%q rack=%q, want dc1/a", sawDc, sawRack)
 	}
 }
+
+func TestPickTargetRanksBusyNodesAfterIdleOnes(t *testing.T) {
+	topo := placementTopo(
+		placementNode("a1", 10, 1, 1000, 200),
+		placementNode("a2", 10, 1, 1000, 900), // emptiest, but a copy is already streaming into it
+		placementNode("a3", 10, 1, 1000, 500),
+	)
+	got := PickTarget(topo, PlacementPreference{Source: "z9", DiskType: types.SsdType, Busy: map[string]bool{"a2": true}})
+	if got.GetId() != "a3" {
+		t.Fatalf("got %q, want a3 -- the emptiest idle node goes before a busy one", got.GetId())
+	}
+}
+
+func TestPickTargetRanksBusyNodesAfterIdleOnesBySlots(t *testing.T) {
+	// Servers too old to report bytes are ordered by free slots; busy still goes last.
+	topo := placementTopo(
+		placementNode("a1", 10, 2, 0, 0), // most free slots, busy
+		placementNode("a2", 10, 5, 0, 0),
+	)
+	got := PickTarget(topo, PlacementPreference{Source: "z9", DiskType: types.SsdType, Busy: map[string]bool{"a1": true}})
+	if got.GetId() != "a2" {
+		t.Fatalf("got %q, want a2 -- an idle node goes before a busy one with more free slots", got.GetId())
+	}
+}
+
+func TestPickTargetKeepsLocalityAheadOfBusy(t *testing.T) {
+	topo := placementTopo(
+		placementNode("a1", 10, 1, 1000, 500), // source, rack a
+		placementNode("a2", 10, 1, 1000, 100), // same rack, busy
+		placementNode("b1", 10, 1, 1000, 900), // other rack, idle and emptiest
+	)
+	got := PickTarget(topo, PlacementPreference{Source: "a1", DiskType: types.SsdType, Busy: map[string]bool{"a2": true}})
+	if got.GetId() != "a2" {
+		t.Fatalf("got %q, want a2 -- busy only reorders nodes within a locality tier", got.GetId())
+	}
+}
+
+func TestPickTargetPicksABusyNodeWhenNoneIsIdle(t *testing.T) {
+	topo := placementTopo(
+		placementNode("a1", 10, 1, 1000, 200),
+		placementNode("a2", 10, 1, 1000, 900),
+	)
+	got := PickTarget(topo, PlacementPreference{Source: "z9", DiskType: types.SsdType, Busy: map[string]bool{"a1": true, "a2": true}})
+	if got.GetId() != "a2" {
+		t.Fatalf("got %q, want a2 -- with every node busy the emptiest still wins", got.GetId())
+	}
+}

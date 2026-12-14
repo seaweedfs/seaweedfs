@@ -242,6 +242,9 @@ message AdminRuntimeDefaults {
   // detection_timeout (which bounds the detection scan) and
   // job_type_max_runtime (a lane-wide budget across all attempts).
   int32 execution_timeout_seconds = 10;
+  // When set, replaces detection_interval_minutes, for a job that must
+  // notice work within the minute.
+  int32 detection_interval_seconds = 11;
 }
 
 message AdminRuntimeConfig {
@@ -255,6 +258,7 @@ message AdminRuntimeConfig {
   int32 retry_backoff_seconds = 8;
   int32 job_type_max_runtime_seconds = 9;
   int32 execution_timeout_seconds = 10;
+  int32 detection_interval_seconds = 11;
 }
 
 message RunDetectionRequest {

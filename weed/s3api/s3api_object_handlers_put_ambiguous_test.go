@@ -222,15 +222,22 @@ type ambiguousPutFiler struct {
 	supersede  *filer_pb.Entry
 	txnErr     error
 	txnNoApply bool
+	// txnResp, when set, is the transaction's answer and nothing is applied.
+	txnResp *filer_pb.ObjectTransactionResponse
 	// beforeCreate runs inside CreateEntry's lock, before the condition is
-	// evaluated, letting a test land a racing write at the worst moment.
+	// evaluated, letting a test land a racing write at the worst moment;
+	// beforeUpdate does the same inside UpdateEntry.
 	// beforeLookup runs inside LookupDirectoryEntry, letting a test delete a
 	// just-committed entry before recovery reads it.
 	beforeCreate func()
+	beforeUpdate func()
 	beforeLookup func(key string)
+	// beforeDelete runs inside DeleteEntry's lock, before the entry is removed.
+	beforeDelete func()
 	beforeAssign func()
 	stores       int
 	conds        []*filer_pb.WriteCondition
+	updateConds  []*filer_pb.WriteCondition
 }
 
 func (f *ambiguousPutFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
@@ -275,12 +282,40 @@ func (f *ambiguousPutFiler) CreateEntry(_ context.Context, req *filer_pb.CreateE
 }
 
 // putConditionSatisfied mirrors the filer's clauseSatisfied for the condition
-// kinds the ambiguous-route recovery emits.
+// kinds the ambiguous-route recovery and the directory marker write emit.
 func putConditionSatisfied(cond *filer_pb.WriteCondition, current *filer_pb.Entry) bool {
 	for _, c := range cond.GetClauses() {
 		switch c.Kind {
 		case filer_pb.WriteCondition_IF_NOT_EXISTS:
 			if current != nil {
+				return false
+			}
+		case filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL:
+			if v, ok := current.GetExtended()[c.ExtKey]; ok && string(v) == c.ExtValue {
+				return false
+			}
+		case filer_pb.WriteCondition_IF_EXTENDED_TIME_ELAPSED:
+			if current == nil || c.GateKey != "" && string(current.GetExtended()[c.GateKey]) != c.GateValue {
+				continue
+			}
+			if v, ok := current.GetExtended()[c.ExtKey]; ok {
+				if deadline, err := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64); err != nil || deadline > time.Now().Unix() {
+					return false
+				}
+			}
+		case filer_pb.WriteCondition_NONE:
+		case filer_pb.WriteCondition_IF_CHUNKS_EQUAL:
+			counts := map[string]int{}
+			for _, fid := range c.Fids {
+				counts[fid]++
+			}
+			for _, chunk := range current.GetChunks() {
+				if counts[chunk.GetFileIdString()] == 0 {
+					return false
+				}
+				counts[chunk.GetFileIdString()]--
+			}
+			if len(current.GetChunks()) != len(c.Fids) {
 				return false
 			}
 		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
@@ -307,20 +342,44 @@ func putConditionSatisfied(cond *filer_pb.WriteCondition, current *filer_pb.Entr
 func (f *ambiguousPutFiler) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.entries, req.Directory+"/"+req.Name)
+	key := req.Directory + "/" + req.Name
+	if f.beforeDelete != nil {
+		f.beforeDelete()
+	}
+	if f.refusesNonEmpty(key, req.IsRecursive) {
+		return &filer_pb.DeleteEntryResponse{Error: filer.MsgFailDelNonEmptyFolder + ": " + key}, nil
+	}
+	delete(f.entries, key)
 	return &filer_pb.DeleteEntryResponse{}, nil
+}
+
+// refusesNonEmpty reports whether the filer refuses a delete of key: a directory
+// that still holds entries can only be deleted recursively.
+func (f *ambiguousPutFiler) refusesNonEmpty(key string, recursive bool) bool {
+	if entry := f.entries[key]; recursive || entry == nil || !entry.IsDirectory {
+		return false
+	}
+	for k := range f.entries {
+		if strings.HasPrefix(k, key+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *ambiguousPutFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// The filer joins the name the way util.JoinPath does, so an empty name
+	// finds the directory itself.
+	key := string(util.JoinPath(req.Directory, req.Name))
 	if f.beforeLookup != nil {
-		f.beforeLookup(req.Directory + "/" + req.Name)
+		f.beforeLookup(key)
 	}
-	if f.lookupErr != nil && req.Directory+"/"+req.Name == f.lookupFailKey {
+	if f.lookupErr != nil && key == f.lookupFailKey {
 		return nil, f.lookupErr
 	}
-	if entry, ok := f.entries[req.Directory+"/"+req.Name]; ok {
+	if entry, ok := f.entries[key]; ok {
 		out := proto.Clone(entry).(*filer_pb.Entry)
 		filer_pb.AfterEntryDeserialization(out.Chunks)
 		return &filer_pb.LookupDirectoryEntryResponse{Entry: out}, nil
@@ -338,6 +397,9 @@ func (f *ambiguousPutFiler) ObjectTransaction(_ context.Context, req *filer_pb.O
 	f.txnCount++
 	if f.txnCheck != nil {
 		f.txnCheck(req)
+	}
+	if f.txnResp != nil {
+		return f.txnResp, nil
 	}
 	key := req.LockKey
 	if req.ConditionKey != "" {
@@ -382,6 +444,10 @@ func (f *ambiguousPutFiler) ObjectTransaction(_ context.Context, req *filer_pb.O
 				f.entries[m.Directory+"/"+m.Entry.Name] = entry
 				f.ensureParents(m.Directory)
 			case filer_pb.ObjectMutation_DELETE:
+				if f.refusesNonEmpty(m.Directory+"/"+m.Name, m.IsRecursive) {
+					failed := int32(i)
+					return &filer_pb.ObjectTransactionResponse{Error: fmt.Sprintf("mutation %d: %s: %s/%s", i, filer.MsgFailDelNonEmptyFolder, m.Directory, m.Name), FailedMutation: &failed}, nil
+				}
 				delete(f.entries, m.Directory+"/"+m.Name)
 			case filer_pb.ObjectMutation_RECOMPUTE_LATEST:
 				f.applyRecomputeLatest(m)
@@ -417,6 +483,8 @@ func txnConditionHolds(cond *filer_pb.WriteCondition, current *filer_pb.Entry) b
 			ok = current == nil || !etagCandidateMatch(clause.Etags, etag)
 		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
 			ok = (current == nil) == (clause.ExpectedEntry == nil) && (current == nil || proto.Equal(current, clause.ExpectedEntry))
+		case filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, filer_pb.WriteCondition_IF_EXTENDED_TIME_ELAPSED, filer_pb.WriteCondition_IF_CHUNKS_EQUAL:
+			ok = putConditionSatisfied(&filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{clause}}, current)
 		}
 		if !ok {
 			return false
@@ -558,8 +626,23 @@ func (f *ambiguousPutFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateE
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key := req.Directory + "/" + req.Entry.Name
+	f.updateConds = append(f.updateConds, req.Condition)
+	if f.beforeUpdate != nil {
+		f.beforeUpdate()
+	}
 	if f.updateErr != nil && key == f.updateFailKey {
 		return nil, f.updateErr
+	}
+	// The filer evaluates the condition against the stored entry under the
+	// path lock and answers FailedPrecondition, and an update of an entry that is
+	// gone NotFound. (Unconditioned updates here still create the entry.)
+	if req.Condition != nil {
+		if f.entries[key] == nil {
+			return nil, status.Errorf(codes.NotFound, "not found %s", key)
+		}
+		if !putConditionSatisfied(req.Condition, f.entries[key]) {
+			return nil, status.Errorf(codes.FailedPrecondition, "precondition failed: %s", key)
+		}
 	}
 	f.entries[key] = proto.Clone(req.Entry).(*filer_pb.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil
@@ -1119,6 +1202,42 @@ func TestPutToFilerRoutedAmbiguousEmptyPutForeignWriteId(t *testing.T) {
 	}
 	if got := filerImpl.entries["/buckets/b/o"]; string(got.GetExtended()[s3_constants.SeaweedFSWriteId]) != "another-write" {
 		t.Fatalf("the older object's entry was replaced: %+v", got)
+	}
+}
+
+// A routed PUT whose name the filer refuses stored nothing, so it answers
+// KeyTooLongError whatever the body's size, and the uploaded chunks are freed.
+func TestPutToFilerRoutedNameTooLong(t *testing.T) {
+	for _, body := range []string{"", "hello world"} {
+		t.Run(fmt.Sprintf("%d-byte body", len(body)), func(t *testing.T) {
+			volume := startFakeVolumeServer(t)
+			firstMutation := int32(0)
+			filerImpl := &ambiguousPutFiler{
+				volume:  volume,
+				entries: map[string]*filer_pb.Entry{},
+				txnResp: &filer_pb.ObjectTransactionResponse{
+					Error:          "mutation 0: entry name too long",
+					ErrorCode:      filer_pb.FilerError_ENTRY_NAME_TOO_LONG,
+					FailedMutation: &firstMutation,
+				},
+			}
+			filerAddr := startFakeFiler(t, filerImpl)
+			s3a := newPutTestServer(t, filerAddr)
+			s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, filerAddr)
+			s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{filerAddr}, 1)
+
+			r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+			_, code, _ := s3a.putToFiler(r, "/buckets/b/o", strings.NewReader(body), "b", "o", 1, 0, nil, false, "")
+			if code != s3err.ErrKeyTooLongError {
+				t.Fatalf("putToFiler returned %v, want KeyTooLongError", code)
+			}
+			if filerImpl.txnCount != 1 || filerImpl.stores != 0 {
+				t.Fatalf("refused PUT was retried: %d transactions, %d creates", filerImpl.txnCount, filerImpl.stores)
+			}
+			if body != "" && len(volume.deleted()) == 0 {
+				t.Fatal("the refused PUT's chunks were not deleted")
+			}
+		})
 	}
 }
 

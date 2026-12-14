@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -1124,6 +1125,50 @@ func diskHoldsEcShardFile(dir, collection string, vid needle.VolumeId) bool {
 	return false
 }
 
+// receiveFileSeq names each received EC file's staging copy, so concurrent
+// writers of one shard never share it.
+var receiveFileSeq atomic.Uint64
+
+// receivingEcFiles holds the staging copies of EC files being received.
+var receivingEcFiles = struct {
+	sync.Mutex
+	staged map[string]struct{}
+}{staged: make(map[string]struct{})}
+
+// stageReceivedEcFile returns a staging path for finalPath that no other writer
+// shares, and a func that releases it once the copy is renamed or removed.
+// Copies of finalPath that interrupted receives left behind are removed.
+func stageReceivedEcFile(finalPath string) (string, func()) {
+	staged := fmt.Sprintf("%s.%d.copying", finalPath, receiveFileSeq.Add(1))
+	receivingEcFiles.Lock()
+	receivingEcFiles.staged[staged] = struct{}{}
+	receivingEcFiles.Unlock()
+
+	dir, name := filepath.Split(finalPath)
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		seq, ok := strings.CutPrefix(entry.Name(), name+".")
+		if !ok {
+			continue
+		}
+		if seq, ok = strings.CutSuffix(seq, ".copying"); !ok || seq == "" || strings.Trim(seq, "0123456789") != "" {
+			continue
+		}
+		leftover := finalPath + "." + seq + ".copying"
+		receivingEcFiles.Lock()
+		if _, live := receivingEcFiles.staged[leftover]; !live {
+			os.Remove(leftover)
+		}
+		receivingEcFiles.Unlock()
+	}
+
+	return staged, func() {
+		receivingEcFiles.Lock()
+		delete(receivingEcFiles.staged, staged)
+		receivingEcFiles.Unlock()
+	}
+}
+
 // ReceiveFile receives a file stream from client and writes it to storage
 func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_ReceiveFileServer) error {
 	if err := vs.CheckMaintenanceMode(); err != nil {
@@ -1133,17 +1178,28 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 	var fileInfo *volume_server_pb.ReceiveFileInfo
 	var targetFile *os.File
 	var filePath string
+	// A received EC file other than .ecj is written to filePath,
+	// <finalPath>.<seq>.copying, and renamed to finalPath only once it is
+	// complete and synced.
+	var finalPath string
 	var bytesWritten uint64
 	// Set while an EC .ecj is being received; released only after the file is
 	// closed and any partial copy removed.
 	var ecjWriteDone func()
+	var stagedDone func()
 
 	defer func() {
 		if targetFile != nil {
 			targetFile.Close()
+			if finalPath != "" {
+				os.Remove(filePath)
+			}
 		}
 		if ecjWriteDone != nil {
 			ecjWriteDone()
+		}
+		if stagedDone != nil {
+			stagedDone()
 		}
 	}()
 
@@ -1152,7 +1208,26 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 		if err == io.EOF {
 			// Stream completed successfully
 			if targetFile != nil {
-				targetFile.Sync()
+				if err := targetFile.Sync(); err != nil {
+					targetFile.Close()
+					targetFile = nil
+					os.Remove(filePath)
+					glog.Errorf("ReceiveFile: failed to sync file %s: %v", filePath, err)
+					return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
+						Error: fmt.Sprintf("failed to sync file: %v", err),
+					})
+				}
+				if finalPath != "" {
+					if err := commitReceivedFile(targetFile, filePath, finalPath); err != nil {
+						targetFile = nil
+						glog.Errorf("ReceiveFile: %v", err)
+						return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
+							Error: err.Error(),
+						})
+					}
+					targetFile = nil
+					filePath = finalPath
+				}
 				glog.V(1).Infof("Successfully received file %s (%d bytes)", filePath, bytesWritten)
 			}
 			return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
@@ -1163,6 +1238,7 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 			// Clean up on error
 			if targetFile != nil {
 				targetFile.Close()
+				targetFile = nil
 				os.Remove(filePath)
 			}
 			glog.Errorf("Failed to receive stream: %v", err)
@@ -1171,7 +1247,17 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 
 		switch data := req.Data.(type) {
 		case *volume_server_pb.ReceiveFileRequest_Info:
-			// First message contains file info
+			if fileInfo != nil {
+				if targetFile != nil {
+					targetFile.Close()
+					targetFile = nil
+					os.Remove(filePath)
+				}
+				glog.Errorf("ReceiveFile: file info sent more than once")
+				return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
+					Error: "file info must be sent only once",
+				})
+			}
 			fileInfo = data.Info
 			glog.V(1).Infof("ReceiveFile: volume %d, ext %s, collection %s, shard %d, size %d",
 				fileInfo.VolumeId, fileInfo.Ext, fileInfo.Collection, fileInfo.ShardId, fileInfo.FileSize)
@@ -1240,6 +1326,10 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 				if fileInfo.Ext == ".ecj" && ecjWriteDone == nil {
 					ecjWriteDone = erasure_coding.BeginEcjWrite(filePath)
 				}
+				if fileInfo.Ext != ".ecj" {
+					finalPath = filePath
+					filePath, stagedDone = stageReceivedEcFile(finalPath)
+				}
 			} else {
 				// Regular volume file
 				v := vs.store.GetVolume(needle.VolumeId(fileInfo.VolumeId))
@@ -1304,6 +1394,7 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 			n, err := targetFile.Write(data.FileContent)
 			if err != nil {
 				targetFile.Close()
+				targetFile = nil
 				os.Remove(filePath)
 				glog.Errorf("ReceiveFile: failed to write to file %s: %v", filePath, err)
 				return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
@@ -1320,4 +1411,20 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 			})
 		}
 	}
+}
+
+// commitReceivedFile closes a synced staged file and renames it into place.
+func commitReceivedFile(f *os.File, stagedPath, finalPath string) error {
+	if err := f.Close(); err != nil {
+		os.Remove(stagedPath)
+		return fmt.Errorf("close %s: %v", stagedPath, err)
+	}
+	if err := os.Rename(stagedPath, finalPath); err != nil {
+		os.Remove(stagedPath)
+		return fmt.Errorf("rename %s to %s: %v", stagedPath, finalPath, err)
+	}
+	if err := util.FsyncDir(filepath.Dir(finalPath)); err != nil {
+		return fmt.Errorf("fsync dir of %s: %v", finalPath, err)
+	}
+	return nil
 }

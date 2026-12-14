@@ -105,13 +105,9 @@ func deleteWithRetry(ctx context.Context, client LifecycleClient, limiter *rate.
 }
 
 // dispatchWithRetry sends the LifecycleDelete for m under the shared
-// retry policy and returns the server's outcome.
-func dispatchWithRetry(ctx context.Context, client LifecycleClient, limiter *rate.Limiter, m router.Match, timeout time.Duration) (s3_lifecycle_pb.LifecycleDeleteOutcome, error) {
-	resp, err := deleteWithRetry(ctx, client, limiter, buildDeleteRequest(m), timeout)
-	if err != nil {
-		return s3_lifecycle_pb.LifecycleDeleteOutcome_LIFECYCLE_DELETE_OUTCOME_UNSPECIFIED, err
-	}
-	return resp.Outcome, nil
+// retry policy and returns the server's response.
+func dispatchWithRetry(ctx context.Context, client LifecycleClient, limiter *rate.Limiter, m router.Match, timeout time.Duration) (*s3_lifecycle_pb.LifecycleDeleteResponse, error) {
+	return deleteWithRetry(ctx, client, limiter, buildDeleteRequest(m), timeout)
 }
 
 // jitter returns a duration in the range [d/2, d) using equal jitter.

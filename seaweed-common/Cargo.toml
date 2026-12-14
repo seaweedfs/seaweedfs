@@ -25,3 +25,8 @@ needless_update = "allow"
 # trees (the volume server directly, seaweed-worker-core through tonic's
 # `tls-aws-lc`), so this adds no crate to either graph.
 rustls = "0.23"
+
+[features]
+# Runs rustls's aws-lc-rs provider on the AWS-LC FIPS 140-3 module
+# (aws-lc-fips-sys) instead of aws-lc-sys. Building it needs CMake and Go.
+fips = ["rustls/fips"]

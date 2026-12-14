@@ -32,3 +32,21 @@ func TestMergeRemoteContentEncoding(t *testing.T) {
 	assert.Nil(t, MergeRemoteContentEncoding(nil, nil))
 	assert.Nil(t, MergeRemoteContentEncoding(&filer_pb.RemoteEntry{RemoteContentEncoding: proto.String("")}, nil))
 }
+
+// A cut keeps the remote size out of the file size even when the entry's
+// mtime is older than the remote object's, until the remote object changes.
+func TestFileSizeOfRemoteCutEntry(t *testing.T) {
+	entry := &filer_pb.Entry{
+		Attributes:  &filer_pb.FuseAttributes{Mtime: 1},
+		RemoteEntry: &filer_pb.RemoteEntry{RemoteETag: "e1", RemoteMtime: 2, RemoteSize: 10},
+	}
+	assert.Equal(t, uint64(10), FileSize(entry))
+
+	entry.MarkRemoteCut()
+	assert.Equal(t, uint64(0), FileSize(entry))
+	entry.Attributes.FileSize = 4
+	assert.Equal(t, uint64(4), FileSize(entry))
+
+	entry.RemoteEntry = &filer_pb.RemoteEntry{RemoteETag: "e2", RemoteMtime: 3, RemoteSize: 20}
+	assert.Equal(t, uint64(20), FileSize(entry))
+}

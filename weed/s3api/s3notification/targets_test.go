@@ -91,6 +91,8 @@ func TestParseTargetsRejects(t *testing.T) {
 		"webhook no host":     `{"targets":[{"name":"a","type":"webhook","endpoint":"https:///x"}]}`,
 		"kafka no hosts":      `{"targets":[{"name":"a","type":"kafka","topic":"t"}]}`,
 		"kafka no topic":      `{"targets":[{"name":"a","type":"kafka","hosts":["h"]}]}`,
+		"kafka bad mechanism": `{"targets":[{"name":"a","type":"kafka","hosts":["h"],"topic":"t","sasl_enabled":true,"sasl_mechanism":"GSSAPI"}]}`,
+		"kafka cert no key":   `{"targets":[{"name":"a","type":"kafka","hosts":["h"],"topic":"t","tls_enabled":true,"tls_client_cert":"/c.pem"}]}`,
 		"sqs no region":       `{"targets":[{"name":"a","type":"aws_sqs","sqs_queue_name":"q"}]}`,
 		"sqs no queue":        `{"targets":[{"name":"a","type":"aws_sqs","region":"r"}]}`,
 		"gcp no project":      `{"targets":[{"name":"a","type":"google_pub_sub","topic":"t"}]}`,

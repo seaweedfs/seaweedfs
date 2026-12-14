@@ -25,37 +25,50 @@ type SASLTLSConfig struct {
 	TLSInsecureSkipVerify bool
 }
 
+// Validate checks the settings that need no files: a known SASL mechanism and a
+// client certificate given together with its key.
+func (st SASLTLSConfig) Validate() error {
+	if st.SASLEnabled {
+		if _, _, err := saslMechanism(st.SASLMechanism); err != nil {
+			return err
+		}
+	}
+	if st.TLSEnabled && (st.TLSClientCert == "") != (st.TLSClientKey == "") {
+		return fmt.Errorf("both tls_client_cert and tls_client_key must be provided for mTLS, or neither")
+	}
+	return nil
+}
+
+func saslMechanism(name string) (sarama.SASLMechanism, func() sarama.SCRAMClient, error) {
+	switch mechanism := strings.ToUpper(name); mechanism {
+	case "PLAIN", "":
+		return sarama.SASLTypePlaintext, nil, nil
+	case "SCRAM-SHA-256":
+		return sarama.SASLTypeSCRAMSHA256, func() sarama.SCRAMClient {
+			return &scramClient{HashGeneratorFcn: scram.SHA256}
+		}, nil
+	case "SCRAM-SHA-512":
+		return sarama.SASLTypeSCRAMSHA512, func() sarama.SCRAMClient {
+			return &scramClient{HashGeneratorFcn: scram.SHA512}
+		}, nil
+	default:
+		return "", nil, fmt.Errorf("unsupported SASL mechanism: %s", mechanism)
+	}
+}
+
 // ConfigureSASLTLS applies SASL and TLS settings to a sarama config.
 func ConfigureSASLTLS(config *sarama.Config, st SASLTLSConfig) error {
+	if err := st.Validate(); err != nil {
+		return err
+	}
 	if st.SASLEnabled {
 		config.Net.SASL.Enable = true
 		config.Net.SASL.User = st.SASLUsername
 		config.Net.SASL.Password = st.SASLPassword
-
-		mechanism := strings.ToUpper(st.SASLMechanism)
-		switch mechanism {
-		case "PLAIN", "":
-			config.Net.SASL.Mechanism = sarama.SASLTypePlaintext
-		case "SCRAM-SHA-256":
-			config.Net.SASL.Mechanism = sarama.SASLTypeSCRAMSHA256
-			config.Net.SASL.SCRAMClientGeneratorFunc = func() sarama.SCRAMClient {
-				return &scramClient{HashGeneratorFcn: scram.SHA256}
-			}
-		case "SCRAM-SHA-512":
-			config.Net.SASL.Mechanism = sarama.SASLTypeSCRAMSHA512
-			config.Net.SASL.SCRAMClientGeneratorFunc = func() sarama.SCRAMClient {
-				return &scramClient{HashGeneratorFcn: scram.SHA512}
-			}
-		default:
-			return fmt.Errorf("unsupported SASL mechanism: %s", mechanism)
-		}
+		config.Net.SASL.Mechanism, config.Net.SASL.SCRAMClientGeneratorFunc, _ = saslMechanism(st.SASLMechanism)
 	}
 
 	if st.TLSEnabled {
-		if (st.TLSClientCert == "") != (st.TLSClientKey == "") {
-			return fmt.Errorf("both tls_client_cert and tls_client_key must be provided for mTLS, or neither")
-		}
-
 		tlsConfig := &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: st.TLSInsecureSkipVerify,

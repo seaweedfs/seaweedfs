@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -303,7 +302,8 @@ func streamCanceled(ctx context.Context, err error) bool {
 // shared lookup canceled by another request both cancel it while the client is
 // still connected, and returning silently would send that client an empty 200.
 // A client that has gone away never sees the write; it is answered
-// ClientDisconnected so that an aborted download does not count as a 5xx.
+// ClientDisconnected so that an aborted download does not count as a 5xx. A
+// KMS refusal to decrypt gets its KMS error, as PUT and CopyObject answer it.
 func writeStreamErrorResponse(w http.ResponseWriter, r *http.Request, err error) {
 	var streamErr *StreamError
 	if errors.As(err, &streamErr) && streamErr.ResponseWritten {
@@ -317,7 +317,7 @@ func writeStreamErrorResponse(w http.ResponseWriter, r *http.Request, err error)
 		s3err.WriteErrorResponse(w, r, s3err.ErrClientDisconnected)
 		return
 	}
-	s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+	s3err.WriteErrorResponse(w, r, MapKMSErrorToS3Error(err))
 }
 
 // logCanceledStream logs a canceled stream at V(3) when the request context is
@@ -482,6 +482,41 @@ func isNullVersionObject(entry *filer_pb.Entry, object string) bool {
 	return !isBareDirectory(entry)
 }
 
+// errDirectoryKeyHoldsObject answers a request on a "dir/" key whose directory
+// entry holds the object "dir" (see isDirectoryMarkerEntry) rather than a marker:
+// the entry's metadata is that object's, and "dir/" keeps none there.
+var errDirectoryKeyHoldsObject = errors.New("the directory entry holds the object named without the trailing slash")
+
+// checkKeyEntry reports whether entry, which the key object resolved to by its
+// filer path in an unversioned bucket, is that key's, as GET and HEAD of the key
+// tell. Both "dir" and "dir/" resolve to the filer path dir. A "dir/" key is the
+// directory: a file "dir" means the key does not exist, and a directory holding
+// the object "dir" is no marker, so "dir/" keeps no metadata there. A key without
+// the slash names no object on a bare directory, whose metadata is the marker's.
+func checkKeyEntry(entry *filer_pb.Entry, object string) error {
+	if !strings.HasSuffix(object, "/") {
+		if isBareDirectory(entry) {
+			return filer_pb.ErrNotFound
+		}
+		return nil
+	}
+	switch {
+	case !entry.IsDirectory:
+		return filer_pb.ErrNotFound
+	case !isDirectoryMarkerEntry(entry):
+		return errDirectoryKeyHoldsObject
+	}
+	return nil
+}
+
+// bareDirectoryView is how a "dir/" key over a directory holding the object "dir"
+// answers: the directory its other keys live in, as HEAD serves it, without the
+// object's data or metadata.
+func bareDirectoryView(entry *filer_pb.Entry) *filer_pb.Entry {
+	return &filer_pb.Entry{Name: entry.Name, IsDirectory: true, Attributes: &filer_pb.FuseAttributes{
+		Mtime: entry.GetAttributes().GetMtime(), FileMode: entry.GetAttributes().GetFileMode()}}
+}
+
 // checkDirectoryObject checks if the object is a directory object (ends with "/") and if it exists
 // Returns: (entry, isDirectoryObject, error)
 // - entry: the directory entry if found and is a directory
@@ -554,22 +589,6 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// A directory promoted over an uploaded object still holds that object's
-	// chunks while entry.Content stays empty; GET streams them like a regular
-	// object so it delivers the bytes HEAD reports for this entry.
-	if r.Method != http.MethodHead && len(entry.Content) == 0 && len(entry.Chunks) > 0 {
-		sseType := s3a.detectPrimarySSEType(entry)
-		if err := s3a.streamFromVolumeServersWithSSE(w, r, entry, sseType, bucket, object, ""); err != nil {
-			if streamCanceled(r.Context(), err) {
-				logCanceledStream(r, "serveDirectoryContent", bucket, object, err)
-			} else {
-				glog.Errorf("serveDirectoryContent: failed to stream %s/%s: %v", bucket, object, err)
-			}
-			writeStreamErrorResponse(w, r, err)
-		}
-		return
-	}
-
 	// Set content type - use stored MIME type or default. A directory without a stored
 	// mime and without data of its own answers application/x-directory, the marker type
 	// Hadoop-style clients (e.g. flink-s3-fs-presto) require to classify the path as a
@@ -603,9 +622,6 @@ func (s3a *S3ApiServer) serveDirectoryContent(w http.ResponseWriter, r *http.Req
 	w.Header().Set("Content-Type", contentType)
 
 	contentLength := int64(len(content))
-	if r.Method == http.MethodHead && len(entry.Chunks) > 0 {
-		contentLength = int64(entry.Attributes.FileSize)
-	}
 	statusCode := http.StatusOK
 	if r.Header.Get("Range") != "" && requestedPartNumber(r) == 0 {
 		// A ranged request answers like the object path does: 206 with its
@@ -694,7 +710,7 @@ func (s3a *S3ApiServer) decryptDirectoryContent(r *http.Request, entry *filer_pb
 	}
 	if err != nil {
 		glog.Errorf("decryptDirectoryContent: %v", err)
-		return nil, s3err.ErrInternalError
+		return nil, MapKMSErrorToS3Error(err)
 	}
 	content, readErr := io.ReadAll(reader)
 	if readErr != nil {
@@ -745,6 +761,12 @@ func (s3a *S3ApiServer) handleDirectoryObjectRequest(w http.ResponseWriter, r *h
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return true // Request was handled (with error)
 	} else if dirEntry != nil {
+		if !isDirectoryMarkerEntry(dirEntry) {
+			// The entry holds the object "dir" (a prefix object, a promoted file
+			// or data kept remotely); "dir/" is the directory its other keys
+			// live in and answers as one, not with that object's data.
+			dirEntry = bareDirectoryView(dirEntry)
+		}
 		if errCode := s3a.recheckPolicyWithObjectEntry(r, bucket, object, string(s3_constants.ACTION_READ), dirEntry.Extended, handlerName); errCode != s3err.ErrNone {
 			s3err.WriteErrorResponse(w, r, errCode)
 			return true // Request was handled (denied)
@@ -1258,46 +1280,27 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 	rangeParseTime = time.Since(tRangeParse)
 
 	// For small files stored inline in entry.Content - validate BEFORE setting headers
-	if len(entry.Content) > 0 && totalSize == int64(len(entry.Content)) {
-		if isRangeRequest {
-			// Safely convert int64 to int for slice indexing - validate BEFORE WriteHeader
-			// Use MaxInt32 for portability across 32-bit and 64-bit platforms
-			if offset < 0 || offset > int64(math.MaxInt32) || size < 0 || size > int64(math.MaxInt32) {
-				// Early validation error: write S3-compliant error response
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
-				return newStreamErrorWithResponse(fmt.Errorf("range too large for platform: offset=%d, size=%d", offset, size))
-			}
-			start := int(offset)
-			end := start + int(size)
+	if len(entry.Content) > 0 && (totalSize == int64(len(entry.Content)) || entry.IsInlineFile()) {
+		if !isRangeRequest {
+			offset, size = 0, totalSize
+		} else if offset < 0 || size < 0 || offset > totalSize-size {
 			// Bounds check (should already be validated, but double-check) - BEFORE WriteHeader
-			if start < 0 || start > len(entry.Content) || end > len(entry.Content) || end < start {
-				// Early validation error: write S3-compliant error response
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
-				s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
-				return newStreamErrorWithResponse(fmt.Errorf("invalid range for inline content: start=%d, end=%d, len=%d", start, end, len(entry.Content)))
-			}
-			// Validation passed - now set headers and write
-			s3a.setResponseHeaders(w, r, entry, totalSize)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", totalSize))
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRange)
+			return newStreamErrorWithResponse(fmt.Errorf("invalid range for inline content: offset=%d, size=%d, total=%d", offset, size, totalSize))
+		}
+		s3a.setResponseHeaders(w, r, entry, totalSize)
+		if isRangeRequest {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, offset+size-1, totalSize))
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 			w.WriteHeader(http.StatusPartialContent)
-			written, err := w.Write(entry.Content[start:end])
-			if written > 0 {
-				BucketTrafficSent(int64(written), r)
-			}
-			if err != nil {
-				BucketReadAborted(err, r)
-				return newStreamErrorWithResponse(err)
-			}
-			return nil
+		} else {
+			w.WriteHeader(http.StatusOK)
 		}
-		// Non-range request for inline content
-		s3a.setResponseHeaders(w, r, entry, totalSize)
-		w.WriteHeader(http.StatusOK)
-		written, err := w.Write(entry.Content)
-		if written > 0 {
-			BucketTrafficSent(int64(written), r)
+		cw := &countingWriter{w: w}
+		err := filer.WriteInlineContent(cw, entry.Content, offset, size)
+		if cw.written > 0 {
+			BucketTrafficSent(cw.written, r)
 		}
 		if err != nil {
 			BucketReadAborted(err, r)
@@ -1374,18 +1377,14 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				s3err.WriteErrorResponse(w, r, s3err.ErrServiceUnavailable)
 				return newStreamErrorWithResponse(fmt.Errorf("remote object not cached yet, will be available on retry"))
 			}
-		} else if totalSize > 0 && len(entry.Content) == 0 {
-			// Not a remote entry but has size without content - this is a data integrity issue
-			glog.Errorf("streamFromVolumeServers: Data integrity error - entry reports size %d but has no content or chunks", totalSize)
-			// Write S3-compliant XML error response
-			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-			return newStreamErrorWithResponse(fmt.Errorf("data integrity error: size %d reported but no content available", totalSize))
-		} else {
+		} else if totalSize <= 0 || len(entry.Content) > 0 {
 			// Empty object - set headers and write status
 			s3a.setResponseHeaders(w, r, entry, totalSize)
 			w.WriteHeader(http.StatusOK)
 			return nil
 		}
+		// A sparse file, truncated up or cut and grown back: the chunk reader
+		// serves its zeros, as the mount and the filer do.
 	}
 
 	// Log chunk details (verbose only - high frequency)
@@ -1544,7 +1543,8 @@ func (s3a *S3ApiServer) shouldFallBackToRemote(entry *filer_pb.Entry, totalSize 
 		return false
 	}
 	remote := entry.GetRemoteEntry()
-	return totalSize > 0 && remote != nil && remote.GetRemoteSize() == totalSize
+	return totalSize > 0 && remote != nil && remote.GetRemoteSize() == totalSize &&
+		!filer_pb.IsRemoteCut(entry.Extended, remote)
 }
 
 // the context-honoring read of filer.ChunkReadAt, so probeReadable can bound it
@@ -1783,8 +1783,10 @@ func (s3a *S3ApiServer) streamFromVolumeServersWithSSE(w http.ResponseWriter, r 
 	// Full Range Optimization: Use ViewFromChunks to only fetch/decrypt needed chunks
 	tDecryptSetup := time.Now()
 
-	// Use range-aware chunk resolution (like filer does)
-	if isRangeRequest {
+	// Use range-aware chunk resolution (like filer does). It also zero-fills a
+	// sparse entry, such as a copy of one, which holds no ciphertext at all.
+	sparse := totalSize > 0 && len(entry.GetChunks()) == 0 && len(entry.Content) == 0 && !entry.IsInRemoteOnly()
+	if isRangeRequest || sparse {
 		glog.V(2).Infof("Using range-aware SSE decryption for offset=%d size=%d", offset, size)
 		streamFetchTime = 0 // No full stream fetch in range-aware path
 		written, err := s3a.streamDecryptedRangeFromChunks(r.Context(), body, entry, offset, size, sseType, decryptionKey)
@@ -2499,6 +2501,26 @@ func (s3a *S3ApiServer) addSSEResponseHeadersFromEntry(w http.ResponseWriter, r 
 	}
 }
 
+// objectContentType is the Content-Type GET and HEAD send for entry, and a
+// metadata=true listing shows: the stored type, else inode/symlink for a
+// symlink, else one guessed from the name.
+func objectContentType(entry *filer_pb.Entry) string {
+	mimeType := entry.GetAttributes().GetMime()
+	if mimeType == "" && os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0 {
+		// The name says nothing about an empty body; call it what file(1) does.
+		mimeType = s3_constants.SymlinkContentType
+	}
+	if mimeType == "" && entry.GetName() != "" {
+		if ext := filepath.Ext(entry.GetName()); ext != "" {
+			mimeType = mime.TypeByExtension(ext)
+		}
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	return mimeType
+}
+
 // setResponseHeaders sets all standard HTTP response headers from entry metadata
 func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Request, entry *filer_pb.Entry, totalSize int64) {
 	// Safety check: entry must be valid
@@ -2529,29 +2551,7 @@ func (s3a *S3ApiServer) setResponseHeaders(w http.ResponseWriter, r *http.Reques
 	// object; its type and target below tell it apart from an empty file.
 	isSymlink := os.FileMode(entry.GetAttributes().GetFileMode())&os.ModeSymlink != 0
 
-	// Set Content-Type
-	mimeType := ""
-	if entry.Attributes != nil && entry.Attributes.Mime != "" {
-		mimeType = entry.Attributes.Mime
-	}
-	if mimeType == "" && isSymlink {
-		// The name says nothing about an empty body; call it what file(1) does.
-		mimeType = s3_constants.SymlinkContentType
-	}
-	if mimeType == "" {
-		// Try to detect from entry name
-		if entry.Name != "" {
-			ext := filepath.Ext(entry.Name)
-			if ext != "" {
-				mimeType = mime.TypeByExtension(ext)
-			}
-		}
-	}
-	if mimeType != "" {
-		w.Header().Set("Content-Type", mimeType)
-	} else {
-		w.Header().Set("Content-Type", "application/octet-stream")
-	}
+	w.Header().Set("Content-Type", objectContentType(entry))
 
 	// Set custom headers from entry.Extended (user metadata)
 	// Use direct map assignment to preserve original header casing (matches proxy behavior)
@@ -3267,7 +3267,7 @@ func buildMultipartSSEKMSReader(chunks []*filer_pb.FileChunk, fetchChunk func(*f
 				glog.V(4).Infof("Decrypting SSE-KMS chunk %s with KeyID=%s", fileId, kmsKey.KeyID)
 				dec, decErr := CreateSSEKMSDecryptedReader(raw, kmsKey)
 				if decErr != nil {
-					return nil, fmt.Errorf("failed to decrypt chunk: %v", decErr)
+					return nil, fmt.Errorf("failed to decrypt chunk: %w", decErr)
 				}
 				return dec, nil
 			},

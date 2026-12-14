@@ -32,7 +32,7 @@ jobs:
     - name: Check out code into the Go module directory
       uses: actions/checkout@v7
     - name: Set up Go
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}
@@ -55,7 +55,7 @@ jobs:
     - name: Check out code into the Go module directory
       uses: actions/checkout@v7
     - name: Set up Go
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}
@@ -71,7 +71,7 @@ jobs:
     - name: Check out code into the Go module directory
       uses: actions/checkout@v7
     - name: Set up Go
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}
@@ -94,7 +94,7 @@ jobs:
     - name: Check out code into the Go module directory
       uses: actions/checkout@v7
     - name: Set up Go
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}
@@ -151,7 +151,7 @@ jobs:
     - name: Check out code into the Go module directory
       uses: actions/checkout@v7
     - name: Set up Go
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}
@@ -169,7 +169,7 @@ jobs:
     - name: Check out code into the Go module directory
       uses: actions/checkout@v7
     - name: Set up Go
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}
@@ -186,7 +186,7 @@ jobs:
     - name: Check out code into the Go module directory
       uses: actions/checkout@v7
     - name: Set up Go
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@v7.1.0
       with:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}

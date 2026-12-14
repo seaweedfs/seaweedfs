@@ -1,0 +1,11 @@
+# version: page-reuse/1
+step	condition	outcome
+write	any time, also between prepare and publish	the page's memory version rises; the page is dirty while its memory version exceeds its retired version
+prepare	a page is dirty	its content goes to a fresh extent; the candidate captures its memory version
+prepare	a page is clean	the candidate reuses the SELECTED slot root's extent for it (never the other slot's)
+publish	succeeded (slot written and synced)	retire each captured page at its CAPTURED version only; release the log up to it; a newer memory version stays dirty
+publish	failed cleanly	the candidate is kept for retry and keeps its pins; nothing is retired
+abandon	a candidate is dropped	nothing is retired; its fresh extents become garbage
+crash	during publish	the slot write landed whole or not; the selected root decides; retired versions are rebuilt from it; the log was never released above it
+retire	before publish	refused: a page is marked clean only up to a durable root or the candidate that captured it
+free	an extent	only if no valid slot root (selected or other) and no kept or uncertain candidate names it

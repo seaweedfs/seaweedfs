@@ -40,8 +40,10 @@ func TestLeaderDeletesLogFilesItsTableHolds(t *testing.T) {
 	if files := f.partitionFiles(); len(files) != 3 {
 		t.Fatalf("deleted below a snapshot younger than the grace: %v left", files)
 	}
+	// the pass above first saw the snapshots
+	seen := time.Now()
 
-	if err := b.deleteTableCoveredLogs(context.Background(), fenceTestTopic, p, now.Add(topictable.LogDeleteGrace)); err != nil {
+	if err := b.deleteTableCoveredLogs(context.Background(), fenceTestTopic, p, seen.Add(topictable.LogDeleteGrace)); err != nil {
 		t.Fatal(err)
 	}
 	if files := f.partitionFiles(); !slices.Equal(files, []string{straddling, newest}) {
@@ -57,6 +59,47 @@ func TestLeaderDeletesLogFilesItsTableHolds(t *testing.T) {
 	}
 	if files := f.partitionFiles(); !slices.Equal(files, []string{newest}) {
 		t.Fatalf("files left %v, want only %s", files, newest)
+	}
+}
+
+// A snapshot whose table update landed long after its timestamp is new to
+// readers then, and the leader cannot tell when it landed: it deletes below
+// it, and its retention purge does too, only a grace after it first saw it.
+func TestLeaderWaitsAGraceFromWhenItFirstSawASnapshot(t *testing.T) {
+	f, b := newFencingFiler(t)
+	p, _ := newFencedPartition(t, b)
+	tf := topictabletest.StartFiler(t)
+	tb := topictabletest.NewTable(t, tf, fenceTestTopic, testRecordType)
+	b.topicTables, b.tableFilers = tb.Catalog, tf.FilerClient()
+	name := topictable.PartitionName(fenceTestTopic, fenceTestPartition)
+	stamped := time.Now()
+	tb.AppendAt(t, stamped, map[string]int64{name: 10}, topictabletest.File{Partition: name, Entries: tieredMessages(t, 0, 1, 2, 3, 4)})
+	useTopicConf(f, b, &mq_pb.ConfigureTopicResponse{Table: tb.Ref, Retention: &mq_pb.TopicRetention{Enabled: true, RetentionSeconds: 1}})
+
+	start := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	// both past the topic's retention too
+	below := f.putLogFile(start, 0, 9, start)
+	newest := f.putLogFile(start.Add(time.Minute), 10, 14, start)
+
+	// a grace past the stamp, but the leader sees the snapshot only now
+	graceOld := stamped.Add(topictable.LogDeleteGrace)
+	saved := deletableNow
+	t.Cleanup(func() { deletableNow = saved })
+	deletableNow = func() time.Time { return graceOld }
+	if err := b.deleteTableCoveredLogs(context.Background(), fenceTestTopic, p, graceOld); err != nil {
+		t.Fatal(err)
+	}
+	b.purgePastRetention(context.Background(), fenceTestTopic, f.topicConf(t), p)
+	if files := f.partitionFiles(); len(files) != 2 {
+		t.Fatalf("deleted below a snapshot just seen: %v left", files)
+	}
+
+	seen := time.Now()
+	if err := b.deleteTableCoveredLogs(context.Background(), fenceTestTopic, p, seen.Add(topictable.LogDeleteGrace)); err != nil {
+		t.Fatal(err)
+	}
+	if files := f.partitionFiles(); !slices.Equal(files, []string{newest}) {
+		t.Fatalf("files left %v a grace after the snapshot was first seen, want %s deleted", files, below)
 	}
 }
 

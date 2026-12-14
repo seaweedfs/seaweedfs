@@ -26,6 +26,14 @@ service VectorService {
   // Ask for a metadata key to be indexed, or no longer: the table records
   // the request and the maintenance worker carries it out.
   rpc UpdateMetadataKey(UpdateMetadataKeyRequest) returns (MetadataKeysResponse);
+  // The index's text-search fields and their status.
+  rpc TextSearchFields(TextSearchFieldsRequest) returns (TextSearchFieldsResponse);
+  // Add or delete text-search fields as one checked change: an added field
+  // builds in the maintenance worker, a deleted one stops serving at once.
+  rpc UpdateTextSearchFields(UpdateTextSearchFieldsRequest) returns (TextSearchFieldsResponse);
+  // A query with text-search terms, alone or with a vector; an engine
+  // without full-text search answers Unimplemented.
+  rpc QueryTextVectors(QueryTextVectorsRequest) returns (QueryTextVectorsResponse);
 }
 
 enum DistanceMetric {
@@ -56,6 +64,8 @@ message CreateIndexRequest {
   uint32 dimension = 2;
   DistanceMetric distance_metric = 3;
   repeated string non_filterable_metadata_keys = 4;
+  // Created ACTIVE: the new table has no rows to index.
+  repeated TextSearchField text_search_fields = 5;
 }
 
 message CreateIndexResponse {
@@ -136,6 +146,17 @@ message QueryVectorsRequest {
   bool return_metadata = 6;
   bool return_distance = 7;
   bool return_data = 8;
+  // A page lease the read must find on table.version, carrying
+  // request_digest; every later page of a paged query names the first's.
+  string page_lease = 9;
+  // Take a page lease on the version read, lasting this many seconds.
+  uint32 page_lease_seconds = 10;
+  // Lowercase hex digest of the paged request, recorded in its page lease.
+  string request_digest = 11;
+  // With a nonzero page_size, return only the ranked hits from page_offset,
+  // and take a page lease only when hits remain after them.
+  uint32 page_offset = 12;
+  uint32 page_size = 13;
 }
 
 message QueryResult {
@@ -147,6 +168,12 @@ message QueryResult {
 
 message QueryVectorsResponse {
   repeated QueryResult vectors = 1;
+  // The dataset version the query read.
+  uint64 version = 2;
+  // The page lease taken for page_lease_seconds.
+  string page_lease = 3;
+  // How many hits the query ranked, before page_offset and page_size.
+  uint32 total_hits = 4;
 }
 
 message FilterStatsRequest {
@@ -203,4 +230,63 @@ message UpdateMetadataKeyRequest {
   Table table = 1;
   string key = 2;
   bool remove = 3;
+}
+
+// A metadata key searched as text. status is ACTIVE or BUILDING in
+// responses and ignored in requests.
+message TextSearchField {
+  string key = 1;
+  // An analyzer language code; empty is the standard analyzer.
+  string language = 2;
+  string status = 3;
+}
+
+message TextSearchFieldsRequest {
+  Table table = 1;
+}
+
+message TextSearchFieldsResponse {
+  repeated TextSearchField fields = 1;
+  uint64 version = 2;
+}
+
+message UpdateTextSearchFieldsRequest {
+  Table table = 1;
+  repeated TextSearchField add = 2;
+  repeated string delete = 3;
+}
+
+message QueryText {
+  string metadata_key = 1;
+  string text = 2;
+}
+
+message QueryTextVectorsRequest {
+  // The vector (possibly empty), filter, top_k, return flags and paging.
+  QueryVectorsRequest query = 1;
+  repeated QueryText texts = 2;
+}
+
+message Bm25Score {
+  string metadata_key = 1;
+  float score = 2;
+}
+
+message TextQueryResult {
+  string key = 1;
+  google.protobuf.Struct metadata = 2;
+  repeated float data = 3;
+  // The RRF score of a hybrid query.
+  optional float fused = 4;
+  // The fields the hit matched, in request order.
+  repeated Bm25Score bm25_scores = 5;
+  // Lance's distance, set when the hit is in the vector ranking.
+  optional float vector_distance = 6;
+}
+
+message QueryTextVectorsResponse {
+  repeated TextQueryResult vectors = 1;
+  uint64 version = 2;
+  string page_lease = 3;
+  uint32 total_hits = 4;
 }

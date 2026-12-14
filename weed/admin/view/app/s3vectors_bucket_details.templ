@@ -63,6 +63,7 @@ templ S3VectorsBucketDetails(data dash.S3VectorsBucketData) {
 							<th>Dimension</th>
 							<th>Distance Metric</th>
 							<th>Non-filterable Metadata Keys</th>
+							<th>Text-search Fields</th>
 							<th>Created</th>
 							<th>Actions</th>
 						</tr>
@@ -84,6 +85,23 @@ templ S3VectorsBucketDetails(data dash.S3VectorsBucketData) {
 										<span class="text-muted">None</span>
 									}
 								</td>
+								<td>
+									if data.TextSearchUnknown[index.IndexName] {
+										<span class="text-muted">Unknown: vector engine unavailable</span>
+									} else if index.MetadataConfiguration != nil && len(index.MetadataConfiguration.TextSearchConfigurations) > 0 {
+										for _, field := range index.MetadataConfiguration.TextSearchConfigurations {
+											<div>
+												<code>{ field.MetadataKey }</code>
+												if field.Language != "" {
+													<span class="text-muted small">{ field.Language }</span>
+												}
+												<span class={ "badge", templ.KV("bg-success", field.Status == "ACTIVE"), templ.KV("bg-warning text-dark", field.Status != "ACTIVE") }>{ field.Status }</span>
+											</div>
+										}
+									} else {
+										<span class="text-muted">None</span>
+									}
+								</td>
 								<td>{ index.CreationTime.Format("2006-01-02 15:04") }</td>
 								<td>
 									<button type="button" class="btn btn-outline-danger btn-sm s3vectors-delete-index-btn" data-index-name={ index.IndexName } title="Delete">
@@ -94,7 +112,7 @@ templ S3VectorsBucketDetails(data dash.S3VectorsBucketData) {
 						}
 						if len(data.Indexes) == 0 {
 							<tr>
-								<td colspan="7" class="text-center text-muted py-4">
+								<td colspan="8" class="text-center text-muted py-4">
 									No indexes. Create one with the form above.
 								</td>
 							</tr>

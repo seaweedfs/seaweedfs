@@ -211,7 +211,11 @@ func (cr *s3ChunkedReader) readS3ChunkHeader() {
 	}
 
 	// Save the incoming chunk signature.
-	if hexChunkSignature == nil {
+	if len(hexChunkSignature) == 0 {
+		if cr.cred != nil {
+			cr.err = errors.New(s3err.ErrMsgChunkSignatureMismatch)
+			return
+		}
 		// We are using unsigned streaming upload.
 		cr.chunkSignature = ""
 	} else {
@@ -260,6 +264,9 @@ func (cr *s3ChunkedReader) Close() (err error) {
 // Read - implements `io.Reader`, which transparently decodes
 // the incoming AWS Signature V4 streaming signature.
 func (cr *s3ChunkedReader) Read(buf []byte) (n int, err error) {
+	if cr.err != nil && cr.err != io.EOF {
+		return 0, cr.err
+	}
 	for {
 		switch cr.state {
 		case readChunkHeader:
@@ -299,10 +306,10 @@ func (cr *s3ChunkedReader) Read(buf []byte) (n int, err error) {
 			}
 
 			// If we're using unsigned streaming upload, there is no signature to verify at each chunk.
-			if cr.lastChunk && cr.hasTrailer {
-				cr.state = readTrailerChunk
-			} else if cr.chunkSignature != "" {
+			if cr.chunkSignature != "" {
 				cr.state = verifyChunk
+			} else if cr.lastChunk && cr.hasTrailer {
+				cr.state = readTrailerChunk
 			} else {
 				cr.state = readChunkHeader
 			}
@@ -318,14 +325,15 @@ func (cr *s3ChunkedReader) Read(buf []byte) (n int, err error) {
 			// x-amz-checksum-crc32:YABb/g==\n\r\n            // Trailer chunk (note optional \n character)
 			// trailer-signature\r\n
 			// \r\n                                           // CRLF
-			//
-			// This implementation currently only supports the first case.
-			// TODO: Implement the second case (signed upload with additional checksum computation for each chunk)
-
-			extractedCheckSumAlgorithm, extractedChecksum, err := parseChunkChecksum(cr.reader)
+			extractedCheckSumAlgorithm, extractedChecksum, signedTrailer, trailerSignature, err := parseChunkChecksum(cr.reader, cr.cred != nil)
 			if err != nil {
 				cr.err = err
 				return 0, err
+			}
+
+			if cr.cred != nil && !compareSignatureV4(string(trailerSignature), cr.getTrailerSignature(signedTrailer)) {
+				cr.err = errors.New(s3err.ErrMsgChunkSignatureMismatch)
+				return 0, cr.err
 			}
 
 			if extractedCheckSumAlgorithm.String() != cr.checkSumAlgorithm {
@@ -343,9 +351,6 @@ func (cr *s3ChunkedReader) Read(buf []byte) (n int, err error) {
 				cr.err = errors.New(s3err.ErrMsgPayloadChecksumMismatch)
 				return 0, cr.err
 			}
-
-			// TODO: Extract signature from trailer chunk and verify it.
-			// For now, we just read the trailer chunk and discard it.
 
 			cr.state = eofChunk
 
@@ -419,7 +424,9 @@ func (cr *s3ChunkedReader) Read(buf []byte) (n int, err error) {
 
 			// Common cleanup and state transition for both signed and unsigned streaming
 			cr.chunkSHA256Writer.Reset()
-			if cr.lastChunk {
+			if cr.lastChunk && cr.hasTrailer {
+				cr.state = readTrailerChunk
+			} else if cr.lastChunk {
 				cr.state = eofChunk
 			} else {
 				cr.state = readChunkHeader
@@ -444,6 +451,17 @@ func (cr *s3ChunkedReader) getChunkSignature(hashedChunk string) string {
 	signingKey := getSigningKey(cr.cred.SecretKey, cr.seedDate.Format(yyyymmdd), cr.region, cr.service)
 
 	// Calculate and return signature.
+	return getSignature(signingKey, stringToSign)
+}
+
+func (cr *s3ChunkedReader) getTrailerSignature(signedTrailer []byte) string {
+	stringToSign := signV4Algorithm + "-TRAILER" + "\n" +
+		cr.seedDate.Format(iso8601Format) + "\n" +
+		getScope(cr.seedDate, cr.region, cr.service) + "\n" +
+		cr.seedSignature + "\n" +
+		getSHA256Hash(signedTrailer)
+
+	signingKey := getSigningKey(cr.cred.SecretKey, cr.seedDate.Format(yyyymmdd), cr.region, cr.service)
 	return getSignature(signingKey, stringToSign)
 }
 
@@ -490,7 +508,7 @@ func readChunkLine(b *bufio.Reader) ([]byte, error) {
 	if len(buf) >= maxLineLength {
 		return nil, errLineTooLong
 	}
-	return trimTrailingWhitespace(buf), nil
+	return buf, nil
 }
 
 // trimTrailingWhitespace - trim trailing white space.
@@ -524,25 +542,56 @@ func parseS3ChunkExtension(buf []byte) ([]byte, []byte) {
 	return buf[:semi], parseChunkSignature(buf[semi:])
 }
 
-func parseChunkChecksum(b *bufio.Reader) (ChecksumAlgorithm, []byte, error) {
-	// Read trailer lines until empty line
-	var checksumAlgorithm ChecksumAlgorithm
-	var checksum []byte
+// maxTrailerLength bounds the whole trailer, which the decoded length does not
+// count. A trailer is a checksum and a signature, a little over 150 bytes.
+const maxTrailerLength = 4 * humanize.KiByte
 
+var errTrailerTooLong = errors.New("trailer too long")
+
+// parseChunkChecksum reads the trailer lines up to the closing empty line.
+// When signed, it also returns the trailer headers in their signed form
+// ("name:value\n" each) and the x-amz-trailer-signature value, which comes
+// last and may follow an empty line.
+func parseChunkChecksum(b *bufio.Reader, signed bool) (checksumAlgorithm ChecksumAlgorithm, checksum []byte, signedTrailer []byte, trailerSignature []byte, err error) {
+	trailerLength := 0
 	for {
-		bytesRead, err := readChunkLine(b)
+		line, err := readChunkLine(b)
 		if err != nil {
-			return ChecksumAlgorithmNone, nil, err
+			return ChecksumAlgorithmNone, nil, nil, nil, err
 		}
+		// Every byte read counts, trailing whitespace included, for unsigned
+		// and signed streams alike.
+		trailerLength += len(line)
+		if trailerLength > maxTrailerLength {
+			return ChecksumAlgorithmNone, nil, nil, nil, errTrailerTooLong
+		}
+		bytesRead := trimTrailingWhitespace(line)
 
 		if len(bytesRead) == 0 {
+			if signed && trailerSignature == nil {
+				continue
+			}
 			break
+		}
+		if trailerSignature != nil {
+			return ChecksumAlgorithmNone, nil, nil, nil, errMalformedEncoding
 		}
 
 		parts := bytes.SplitN(bytesRead, []byte(":"), 2)
 		if len(parts) == 2 {
-			key := string(bytes.TrimSpace(parts[0]))
+			key := strings.ToLower(string(bytes.TrimSpace(parts[0])))
 			value := bytes.TrimSpace(parts[1])
+			if key == "x-amz-trailer-signature" {
+				if signed {
+					trailerSignature = bytes.Clone(value)
+				}
+				continue
+			}
+			if signed {
+				signedTrailer = append(signedTrailer, key+":"...)
+				signedTrailer = append(signedTrailer, value...)
+				signedTrailer = append(signedTrailer, '\n')
+			}
 			if alg, err := extractChecksumAlgorithm(key); err == nil {
 				if checksumAlgorithm != ChecksumAlgorithmNone {
 					glog.V(3).Infof("multiple checksum headers found in trailer, using last: %s", key)
@@ -550,11 +599,10 @@ func parseChunkChecksum(b *bufio.Reader) (ChecksumAlgorithm, []byte, error) {
 				checksumAlgorithm = alg
 				checksum = bytes.Clone(value)
 			}
-			// Ignore other trailer headers like x-amz-trailer-signature
 		}
 	}
 
-	return checksumAlgorithm, checksum, nil
+	return checksumAlgorithm, checksum, signedTrailer, trailerSignature, nil
 }
 
 func parseChunkSignature(chunk []byte) []byte {

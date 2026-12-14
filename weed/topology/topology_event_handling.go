@@ -113,6 +113,10 @@ func (t *Topology) SetDataNodeMaintenanceMode(dn *DataNode, on bool) (changed bo
 }
 
 func (t *Topology) UnRegisterDataNode(dn *DataNode) {
+	// Before its volumes go, so the warm-up can end neither on another
+	// server's report while they are being removed nor on a report through
+	// this node from a quick reconnect, whose volumes they take along.
+	t.retireFromWarmup(dn)
 	dn.IsTerminating = true
 	for _, v := range dn.GetVolumes() {
 		glog.V(0).Infoln("Removing Volume", v.Id, "from the dead volume server", dn.Id())
@@ -126,12 +130,13 @@ func (t *Topology) UnRegisterDataNode(dn *DataNode) {
 	// unregister ec shards when volume server disconnected. The node's own
 	// records clear first so the still-held check cannot skip the drop, and
 	// each unregister gets a copy — DeleteEcShard drains the shared
-	// ShardsInfo.
+	// ShardsInfo. The shards may come back with the node, so regular copies
+	// of their ids stay quarantined.
 	for _, s := range dn.GetEcShards() {
 		held := *s
 		held.ShardsInfo = s.ShardsInfo.Copy()
 		dn.DeleteEcShard(s)
-		t.UnRegisterEcShards(&held, dn)
+		t.unregisterEcShards(&held, dn, false)
 	}
 
 	negativeUsages := dn.GetDiskUsages().negative()

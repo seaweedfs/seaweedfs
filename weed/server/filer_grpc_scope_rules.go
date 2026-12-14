@@ -146,15 +146,6 @@ func scopeCheckEntryShape(e *filer_pb.Entry) error {
 	return nil
 }
 
-// scopeHardLinkMarker terminates every id filer.NewHardLinkId produces (16
-// random bytes plus the marker), the only shape a client may introduce as a
-// new id.
-const scopeHardLinkMarker = '\x01'
-
-func scopeLooksLikeNewHardLinkId(id []byte) bool {
-	return len(id) == 17 && id[16] == scopeHardLinkMarker
-}
-
 // scopeUnaryMethods binds each admitted RPC name to its request type. The path
 // rules in unaryScoped are selected by that type; a new RPC reusing a request
 // type cannot inherit permission accidentally. All absent methods are refused.

@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"errors"
 	"os"
 	"syscall"
 	"time"
@@ -53,11 +54,16 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 		},
 		Signatures:               []int32{wfs.signature},
 		SkipCheckParentDirectory: true,
+		// symlink(2) fails on a name that exists, as mkdir(2) does. Without
+		// OExcl the filer stores a duplicate as an update: a file another
+		// mount created there, which this mount has not seen yet, would
+		// become the link, and the filer would delete the file's data.
+		OExcl: true,
 	}
 
 	wfs.mapPbIdFromLocalToFiler(request.Entry)
 
-	resp, err := wfs.streamCreateEntry(context.Background(), request)
+	resp, err := wfs.streamCreateEntry(context.Background(), request, nil)
 	if err == nil {
 		event := resp.GetMetadataEvent()
 		if event == nil {
@@ -75,6 +81,10 @@ func (wfs *WFS) Symlink(cancel <-chan struct{}, header *fuse.InHeader, target st
 
 	if err != nil {
 		glog.V(0).Infof("Symlink %s => %s: %v", entryFullPath, target, err)
+		if errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
+			// See Mkdir: the next lookup must fetch the entry holding the name.
+			wfs.inodeToPath.InvalidateChildrenCache(dirPath)
+		}
 		return entryCreateErrorToFuseStatus(err)
 	}
 

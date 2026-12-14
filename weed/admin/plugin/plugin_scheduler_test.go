@@ -117,6 +117,48 @@ func TestLoadSchedulerPolicyUsesDescriptorDefaultsWhenConfigMissing(t *testing.T
 	}
 }
 
+// A detection interval in seconds replaces the one in minutes; a descriptor's
+// default in seconds does not override minutes an admin saved.
+func TestLoadSchedulerPolicyDetectionIntervalSeconds(t *testing.T) {
+	t.Parallel()
+
+	pluginSvc, err := New(Options{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer pluginSvc.Shutdown()
+
+	for _, tc := range []struct {
+		jobType  string
+		defaults *plugin_pb.AdminRuntimeDefaults
+		saved    *plugin_pb.AdminRuntimeConfig
+		want     time.Duration
+	}{
+		{"minutes", &plugin_pb.AdminRuntimeDefaults{Enabled: true, DetectionIntervalMinutes: 1}, nil, time.Minute},
+		{"saved-seconds", &plugin_pb.AdminRuntimeDefaults{Enabled: true, DetectionIntervalMinutes: 1}, &plugin_pb.AdminRuntimeConfig{Enabled: true, DetectionIntervalMinutes: 1, DetectionIntervalSeconds: 15}, 15 * time.Second},
+		{"default-seconds", &plugin_pb.AdminRuntimeDefaults{Enabled: true, DetectionIntervalMinutes: 1, DetectionIntervalSeconds: 20}, nil, 20 * time.Second},
+		{"default-seconds-unsaved", &plugin_pb.AdminRuntimeDefaults{Enabled: true, DetectionIntervalMinutes: 1, DetectionIntervalSeconds: 20}, &plugin_pb.AdminRuntimeConfig{Enabled: true}, 20 * time.Second},
+		{"saved-minutes", &plugin_pb.AdminRuntimeDefaults{Enabled: true, DetectionIntervalMinutes: 1, DetectionIntervalSeconds: 20}, &plugin_pb.AdminRuntimeConfig{Enabled: true, DetectionIntervalMinutes: 5}, 5 * time.Minute},
+		{"below-tick", &plugin_pb.AdminRuntimeDefaults{Enabled: true, DetectionIntervalSeconds: 1}, nil, defaultSchedulerTick},
+	} {
+		if err := pluginSvc.store.SaveDescriptor(tc.jobType, &plugin_pb.JobTypeDescriptor{JobType: tc.jobType, AdminRuntimeDefaults: tc.defaults}); err != nil {
+			t.Fatalf("SaveDescriptor: %v", err)
+		}
+		if tc.saved != nil {
+			if err := pluginSvc.SaveJobTypeConfig(&plugin_pb.PersistedJobTypeConfig{JobType: tc.jobType, AdminRuntime: tc.saved}); err != nil {
+				t.Fatalf("SaveJobTypeConfig: %v", err)
+			}
+		}
+		policy, enabled, err := pluginSvc.loadSchedulerPolicy(tc.jobType)
+		if err != nil || !enabled {
+			t.Fatalf("%s: loadSchedulerPolicy: enabled %v err %v", tc.jobType, enabled, err)
+		}
+		if policy.DetectionInterval != tc.want {
+			t.Errorf("%s: detection interval %v, want %v", tc.jobType, policy.DetectionInterval, tc.want)
+		}
+	}
+}
+
 func TestReserveScheduledExecutorRespectsPerWorkerLimit(t *testing.T) {
 	t.Parallel()
 

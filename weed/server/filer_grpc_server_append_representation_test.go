@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/require"
@@ -401,6 +402,10 @@ func TestAppendToEntryClearsContentMd5(t *testing.T) {
 			entry.Chunks = []*filer_pb.FileChunk{{FileId: "1,01637037d6", Size: 4}}
 			entry.FileSize = 4
 			entry.Md5 = md5
+			entry.Extended = map[string][]byte{
+				s3_constants.ExtETagKey:       []byte("30313233343536373839616263646566"),
+				s3_constants.ExtChecksumValue: []byte("AAAAAA=="),
+			}
 			store.entries[appendRepresentationPath] = entry
 
 			_, err := fs.AppendToEntry(context.Background(), tc.req)
@@ -410,8 +415,11 @@ func TestAppendToEntryClearsContentMd5(t *testing.T) {
 			require.NoError(t, err)
 			if tc.keepMd5 {
 				require.Equal(t, md5, stored.Md5)
+				require.Contains(t, stored.Extended, s3_constants.ExtETagKey)
 			} else {
 				require.Nil(t, stored.Md5, "the MD5 of the content before the append")
+				require.NotContains(t, stored.Extended, s3_constants.ExtETagKey, "the S3 ETag of the content before the append")
+				require.NotContains(t, stored.Extended, s3_constants.ExtChecksumValue)
 			}
 		})
 	}

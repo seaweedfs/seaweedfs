@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/stretchr/testify/assert"
@@ -180,4 +181,17 @@ func TestUnmountStillRejectsShardOnTwoNodes(t *testing.T) {
 		Shards:   []*ShardRef{{ShardID: 12, NodeAddress: "vs3:8080"}},
 	})
 	assert.NoError(t, err)
+}
+
+// The unmount RPC goes to the node's gRPC port, which need not be its HTTP port + 10000.
+func TestUnmountDialsTheNodeGrpcPort(t *testing.T) {
+	topo := unmountTestTopology(map[string]map[string][]uint32{"vs3:8080": {"hdd:0": {12}}})
+	topo.DataCenterInfos[0].RackInfos[0].DataNodeInfos[0].GrpcPort = 9333
+
+	c := &ecShardUnmounter{req: ShardUnmountRequest{Topology: topo, VolumeID: 100}}
+	shards := c.liveShardsForVolume()
+	if assert.Len(t, shards, 1) {
+		assert.Equal(t, pb.ServerAddress("vs3:8080.9333"), shards[0].grpcAddress)
+		assert.Equal(t, "12@vs3:8080", shards[0].String())
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -34,9 +35,28 @@ type renameRaceFiler struct {
 
 	holdCreateName               string
 	createArrived, createRelease chan struct{}
+	failCreate                   error
 
 	// failRenames refuses every rename, as a store that cannot write does.
 	failRenames bool
+	// refuseRename, when set, is the filer's refusal of every rename.
+	refuseRename error
+
+	// capabilities is what GetFilerConfiguration advertises. A rename with
+	// fail_if_target_exists onto an existing name is refused; one that moves
+	// says on each response it checked, unless uncheckedReply.
+	capabilities    []string
+	capabilitiesErr error
+	uncheckedReply  bool
+	renames         atomic.Int32
+	lastRename      *filer_pb.StreamRenameEntryRequest
+}
+
+func (s *renameRaceFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	if s.capabilitiesErr != nil {
+		return nil, s.capabilitiesErr
+	}
+	return &filer_pb.GetFilerConfigurationResponse{Capabilities: s.capabilities}, nil
 }
 
 type renameRaceWrite struct {
@@ -101,6 +121,9 @@ func (s *renameRaceFiler) CreateEntry(_ context.Context, r *filer_pb.CreateEntry
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failCreate != nil {
+		return nil, s.failCreate
+	}
 	s.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
 	return &filer_pb.CreateEntryResponse{}, nil
 }
@@ -136,7 +159,18 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 	}
 
 	oldPath, newPath := util.NewFullPath(r.OldDirectory, r.OldName), util.NewFullPath(r.NewDirectory, r.NewName)
+	s.renames.Add(1)
 	s.mu.Lock()
+	s.lastRename = proto.Clone(r).(*filer_pb.StreamRenameEntryRequest)
+	if r.FailIfTargetExists && s.entries[newPath] != nil {
+		s.mu.Unlock()
+		return status.Errorf(codes.AlreadyExists, "%s: %v", newPath, filer_pb.ErrEntryAlreadyExists)
+	}
+	checked := r.FailIfTargetExists && !s.uncheckedReply
+	if s.refuseRename != nil {
+		s.mu.Unlock()
+		return s.refuseRename
+	}
 	if s.failRenames {
 		s.mu.Unlock()
 		return status.Error(codes.Internal, "store write failed")
@@ -144,12 +178,47 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 	moved := s.entries[oldPath]
 	if moved == nil {
 		s.mu.Unlock()
-		return status.Errorf(codes.NotFound, "%s not found", oldPath)
+		// in the filer's words: a client knows a missing source by them
+		return fmt.Errorf("%s not found: %w", oldPath, filer_pb.ErrNotFound)
 	}
 	moved = proto.Clone(moved).(*filer_pb.Entry)
 	moved.Name = r.NewName
 	s.entries[newPath] = moved
 	delete(s.entries, oldPath)
+	// A directory takes the entries stored below it along, each with its own
+	// two responses, as the filer sends them.
+	var children []*filer_pb.StreamRenameEntryResponse
+	if moved.IsDirectory {
+		var below []util.FullPath
+		for p := range s.entries {
+			if p.IsUnder(oldPath) {
+				below = append(below, p)
+			}
+		}
+		for _, p := range below {
+			to := newPath + p[len(oldPath):]
+			entry := s.entries[p]
+			s.entries[to] = entry
+			delete(s.entries, p)
+			childDir, name := p.DirAndName()
+			toDir, _ := to.DirAndName()
+			children = append(children, &filer_pb.StreamRenameEntryResponse{
+				Directory: childDir,
+				EventNotification: &filer_pb.EventNotification{
+					OldEntry:      &filer_pb.Entry{Name: name},
+					NewEntry:      proto.Clone(entry).(*filer_pb.Entry),
+					NewParentPath: toDir,
+				},
+				TsNs:                      time.Now().UnixNano(),
+				FailIfTargetExistsChecked: checked,
+			}, &filer_pb.StreamRenameEntryResponse{
+				Directory:                 childDir,
+				EventNotification:         &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: name}},
+				TsNs:                      time.Now().UnixNano(),
+				FailIfTargetExistsChecked: checked,
+			})
+		}
+	}
 	s.mu.Unlock()
 
 	if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
@@ -159,14 +228,21 @@ func (s *renameRaceFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 			NewEntry:      proto.Clone(moved).(*filer_pb.Entry),
 			NewParentPath: r.NewDirectory,
 		},
-		TsNs: time.Now().UnixNano(),
+		TsNs:                      time.Now().UnixNano(),
+		FailIfTargetExistsChecked: checked,
 	}); err != nil {
 		return err
 	}
+	for _, child := range children {
+		if err := stream.Send(child); err != nil {
+			return err
+		}
+	}
 	return stream.Send(&filer_pb.StreamRenameEntryResponse{
-		Directory:         r.OldDirectory,
-		EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: r.OldName}},
-		TsNs:              time.Now().UnixNano(),
+		Directory:                 r.OldDirectory,
+		EventNotification:         &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: r.OldName}},
+		TsNs:                      time.Now().UnixNano(),
+		FailIfTargetExistsChecked: checked,
 	})
 }
 
@@ -738,7 +814,7 @@ func TestChmodOfAFileThatKeepsMovingGivesUp(t *testing.T) {
 	for i := 1; i <= 4; i++ {
 		waitQueued(path)
 		next := util.FullPath(fmt.Sprintf("/checkpoints/f%d", i))
-		wfs.inodeToPath.MovePath(path, next)
+		wfs.inodeToPath.MovePath(path, next, 0)
 		nextHeld := table.AcquireLock("test", next, util.SharedLock)
 		table.ReleaseLock(path, held)
 		path, held = next, nextHeld

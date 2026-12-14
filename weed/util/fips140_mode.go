@@ -12,9 +12,12 @@ import (
 // mode every SeaweedFS process of a deployment runs in. Go processes take the
 // mode from GODEBUG and check it against this setting; the Rust binaries take
 // it from this setting alone. FipsModeEnv sets it from the environment.
+// FipsModeDefaultEnv holds the mode that applies when neither sets one; the
+// Docker image's entrypoint sets it to the mode it runs every process in.
 const (
-	FipsModeSetting = "fips.mode"
-	FipsModeEnv     = "WEED_FIPS_MODE"
+	FipsModeSetting    = "fips.mode"
+	FipsModeEnv        = "WEED_FIPS_MODE"
+	FipsModeDefaultEnv = "WEED_FIPS_MODE_DEFAULT"
 )
 
 // The values of fips.mode. An empty value leaves every process as it is.
@@ -85,15 +88,38 @@ func FipsModeValue(source string, v interface{ Get(string) interface{} }) (strin
 	}
 }
 
-// RequireFipsMode exits when fips.mode, from the environment or the
-// security.toml merged into the shared configuration, is not a string or
-// fails CheckFipsMode, so a process never runs in a FIPS mode other than the
-// one the deployment states. Call it after loading security.toml.
+// resolveFipsMode returns the mode a deployment states for this process and
+// where it came from: WEED_FIPS_MODE or fips.mode in v, read from file, else
+// WEED_FIPS_MODE_DEFAULT. An empty mode means none of them sets one.
+func resolveFipsMode(file string, v interface{ Get(string) interface{} }) (source, mode string, err error) {
+	source = fipsModeSource(file)
+	mode, err = FipsModeValue(source, v)
+	if err != nil || mode != "" {
+		return source, mode, err
+	}
+	return FipsModeDefaultEnv, os.Getenv(FipsModeDefaultEnv), nil
+}
+
+// checkResolvedFipsMode is CheckFipsMode for a mode resolveFipsMode returned.
+// A mismatch with the image default says how to pick another mode, since the
+// GODEBUG the caller set cannot change what the Rust binaries run in.
+func checkResolvedFipsMode(source, mode string) error {
+	err := CheckFipsMode(source, mode)
+	if err != nil && source == FipsModeDefaultEnv {
+		return fmt.Errorf("%w; to run in another mode, set %s (or %s) instead of the fips140 GODEBUG", err, FipsModeEnv, FipsModeSetting)
+	}
+	return err
+}
+
+// RequireFipsMode exits when the FIPS mode the deployment states, from the
+// environment, the security.toml merged into the shared configuration, or the
+// image default, is not a string or fails CheckFipsMode, so a process never
+// runs in a FIPS mode other than the one the deployment states. Call it after
+// loading security.toml.
 func RequireFipsMode() {
-	source := fipsModeSource(securityConfigFile())
-	mode, err := FipsModeValue(source, GetViper())
+	source, mode, err := resolveFipsMode(securityConfigFile(), GetViper())
 	if err == nil {
-		err = CheckFipsMode(source, mode)
+		err = checkResolvedFipsMode(source, mode)
 	}
 	if err != nil {
 		glog.Fatalf("%v", err)

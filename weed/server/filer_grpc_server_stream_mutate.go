@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -244,11 +245,14 @@ func (p *renameStreamProxy) SetHeader(md metadata.MD) error  { return p.parent.s
 func (p *renameStreamProxy) SendHeader(md metadata.MD) error { return p.parent.stream.SendHeader(md) }
 func (p *renameStreamProxy) SetTrailer(md metadata.MD)       { p.parent.stream.SetTrailer(md) }
 
-// renameErrno maps a rename error to a POSIX errno for the client.
+// renameErrno maps a rename error to a POSIX errno for the client. ENOENT is
+// for a missing entry: the sentinel, or its text when an owner filer relayed
+// the miss over gRPC. A store error can say "not found" on its own (TiKV's
+// "region not found for key"), and stays EIO.
 func renameErrno(err error) int32 {
 	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "not found"), strings.Contains(msg, filer_pb.ErrNotFound.Error()):
+	case errors.Is(err, filer_pb.ErrNotFound), strings.Contains(msg, filer_pb.ErrNotFound.Error()):
 		return int32(syscall.ENOENT)
 	case strings.Contains(msg, "not empty"):
 		return int32(syscall.ENOTEMPTY)

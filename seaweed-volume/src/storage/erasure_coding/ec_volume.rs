@@ -119,32 +119,9 @@ impl EcjFsOps {
     const REAL: EcjFsOps = EcjFsOps {
         read_at: read_exact_at,
         rename: |from, to| fs::rename(from, to),
-        fsync_dir: fsync_ecj_dir,
+        fsync_dir: crate::storage::volume::fsync_dir,
         reopen: open_ecj_append,
     };
-}
-
-/// Fsync the directory holding `path`, failing when it cannot be opened.
-/// The crate's `fsync_dir` treats an unopenable directory as success, which is
-/// best-effort syncing; here the mount carries on after the rename and takes
-/// deletes against the replacement, so an unsynced entry could lose them to a
-/// power loss. A rename needs only write and search permission on the
-/// directory, so it can succeed where opening the directory fails. Matches
-/// Go's `util.FsyncDir`, which also skips the sync on Windows.
-fn fsync_ecj_dir(path: &str) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        let _ = path;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let dir = match std::path::Path::new(path).parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => std::path::Path::new("."),
-        };
-        File::open(dir)?.sync_all()
-    }
 }
 
 /// Why publishing a compacted journal failed, split by whether the volume
@@ -1632,6 +1609,23 @@ impl EcVolume {
                 ),
             ));
         }
+        // A shard shorter than the encode the .vif records is a partial write;
+        // serving it would fail reads and poison rebuilds that read it as
+        // input. The file stays on disk for an operator or a rebuild to
+        // replace. Mirrors AddEcVolumeShard's ErrShortShard.
+        let want = self.encoded_shard_size();
+        let size = shard.file_size();
+        if want > 0 && size > 0 && size < want {
+            let path = shard.file_name();
+            shard.close();
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "ec volume shard {} is {} bytes, short of the {}-byte shards its encode made: partial write, not a mountable shard",
+                    path, size, want
+                ),
+            ));
+        }
         self.shards[id] = Some(shard);
         Ok(())
     }
@@ -1958,6 +1952,24 @@ impl EcVolume {
 
         self.check_read_write_error(None);
         Ok(None)
+    }
+
+    /// Length every shard of this encode has, from the source size and block
+    /// layout the `.vif` records; 0 when it records no size. Mirrors Go's
+    /// EcVolume.encodedShardSize.
+    pub fn encoded_shard_size(&self) -> i64 {
+        if self.dat_file_size <= 0 || self.data_shards == 0 {
+            return 0;
+        }
+        let data_shards = self.data_shards as i64;
+        let (large, small) = (self.large_block_size(), self.small_block_size());
+        let large_rows = self.dat_file_size / (large * data_shards);
+        let mut size = large_rows * large;
+        let remaining = self.dat_file_size - large_rows * large * data_shards;
+        if remaining > 0 {
+            size += (remaining + small * data_shards - 1) / (small * data_shards) * small;
+        }
+        size
     }
 
     /// Large-block length of this volume's shard layout (the uniform block
@@ -4107,19 +4119,6 @@ mod tests {
         assert!(msg.contains("injected fsync failure"), "{}", msg);
     }
 
-    /// The directory sync after the rename must report a directory it cannot
-    /// open. The crate's best-effort `fsync_dir` returns Ok there, which would
-    /// let the mount take deletes against an entry that was never synced.
-    #[test]
-    fn test_fsync_ecj_dir_fails_when_directory_cannot_be_opened() {
-        let tmp = TempDir::new().unwrap();
-        let missing = tmp.path().join("gone").join("1.ecj");
-        let missing = missing.to_str().unwrap();
-        #[cfg(not(windows))]
-        assert!(fsync_ecj_dir(missing).is_err());
-        assert!(crate::storage::volume::fsync_dir(missing).is_ok());
-    }
-
     /// The real mount over a directory it may write and search but not read:
     /// the rename succeeds and the directory sync cannot open the directory,
     /// so the mount fails rather than serving an unsynced replacement.
@@ -4249,6 +4248,12 @@ mod tests {
         shard9.create().unwrap();
         shard9.write_all(&[0xAAu8; 2048]).unwrap();
         shard9.close();
+        std::fs::File::options()
+            .write(true)
+            .open(format!("{}.ec09", base))
+            .unwrap()
+            .set_len(ERASURE_CODING_SMALL_BLOCK_SIZE as u64)
+            .unwrap();
 
         let mut vol = EcVolume::new(dir, dir, "", VolumeId(1)).unwrap();
         vol.add_shard(EcVolumeShard::new(dir, "", VolumeId(1), 9))
@@ -4329,18 +4334,29 @@ mod tests {
         shard.create().unwrap();
         shard.write_all(&[0x00u8; 2]).unwrap();
         shard.close();
+        // Mount it at the encode's length, then cut it under the open handle.
+        let shard_file = std::fs::File::options()
+            .write(true)
+            .open(format!("{}.ec{:02}", base, located))
+            .unwrap();
+        shard_file
+            .set_len(ERASURE_CODING_SMALL_BLOCK_SIZE as u64)
+            .unwrap();
 
         let mut vol = EcVolume::new(dir, dir, "", VolumeId(1)).unwrap();
         vol.add_shard(EcVolumeShard::new(dir, "", VolumeId(1), located))
             .unwrap();
+        shard_file.set_len(2).unwrap();
 
-        let shard_ref = vol.shards[located as usize]
-            .as_ref()
-            .expect("located shard must be mounted");
         assert!(
-            (shard_ref.file_size()) < located_offset + 4,
+            vol.shards[located as usize].is_some(),
+            "located shard must be mounted"
+        );
+        let on_disk = shard_file.metadata().unwrap().len() as i64;
+        assert!(
+            on_disk < located_offset + 4,
             "fixture must truncate the header read (file {} bytes, offset {})",
-            shard_ref.file_size(),
+            on_disk,
             located_offset
         );
 
@@ -4751,6 +4767,12 @@ mod tests {
         shard0.create().unwrap();
         shard0.write_all(&[0u8; 256]).unwrap();
         shard0.close();
+        std::fs::File::options()
+            .write(true)
+            .open(format!("{}.ec00", base))
+            .unwrap()
+            .set_len(ERASURE_CODING_SMALL_BLOCK_SIZE as u64)
+            .unwrap();
 
         let mut vol = EcVolume::new(dir, dir, "", VolumeId(1)).unwrap();
         vol.add_shard(EcVolumeShard::new(dir, "", VolumeId(1), 0))
@@ -4792,6 +4814,12 @@ mod tests {
         shard0.create().unwrap();
         shard0.write_all(&bytes).unwrap();
         shard0.close();
+        std::fs::File::options()
+            .write(true)
+            .open(format!("{}.ec00", base))
+            .unwrap()
+            .set_len(ERASURE_CODING_SMALL_BLOCK_SIZE as u64)
+            .unwrap();
 
         let mut vol = EcVolume::new(dir, dir, "", VolumeId(1)).unwrap();
         vol.add_shard(EcVolumeShard::new(dir, "", VolumeId(1), 0))

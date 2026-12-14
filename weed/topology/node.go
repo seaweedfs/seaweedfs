@@ -548,9 +548,13 @@ func (n *NodeImpl) LinkChildNode(node Node) {
 func (n *NodeImpl) doLinkChildNode(node Node) {
 	if n.children[node.Id()] == nil {
 		n.children[node.Id()] = node
-		for dt, du := range node.GetDiskUsages().usages {
-			n.UpAdjustDiskUsageDelta(dt, du)
+		childUsages := node.GetDiskUsages()
+		childUsages.RLock()
+		for dt, du := range childUsages.usages {
+			usage := du.snapshot()
+			n.UpAdjustDiskUsageDelta(dt, &usage)
 		}
+		childUsages.RUnlock()
 		n.UpAdjustMaxVolumeId(node.GetMaxVolumeId())
 		node.SetParent(n)
 		// Maintain the topology's address index so Ping admission and other

@@ -109,20 +109,25 @@ func FindDatFileSize(shard0FileName, indexBaseFileName string) (datSize int64, e
 	// when all needles are deleted (see issue #7748).
 	datSize = int64(super_block.SuperBlockSize)
 
-	err = iterateEcxFile(indexBaseFileName, func(key types.NeedleId, offset types.Offset, size types.Size) error {
+	extent, err := EcxNeedleExtent(indexBaseFileName, version)
+	if extent > datSize {
+		datSize = extent
+	}
+	return
+}
 
+// EcxNeedleExtent returns where the furthest live needle indexed by
+// indexBaseFileName.ecx ends in the source .dat, or 0 when it indexes none.
+func EcxNeedleExtent(indexBaseFileName string, version needle.Version) (extent int64, err error) {
+	err = iterateEcxFile(indexBaseFileName, func(key types.NeedleId, offset types.Offset, size types.Size) error {
 		if size.IsDeleted() {
 			return nil
 		}
-
-		entryStopOffset := offset.ToActualOffset() + needle.GetActualSize(size, version)
-		if datSize < entryStopOffset {
-			datSize = entryStopOffset
+		if end := offset.ToActualOffset() + needle.GetActualSize(size, version); end > extent {
+			extent = end
 		}
-
 		return nil
 	})
-
 	return
 }
 

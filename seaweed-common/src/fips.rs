@@ -6,8 +6,9 @@
 //! `GODEBUG=fips140` and refuse to start when it differs from the setting; the
 //! Rust binaries take it from the setting alone, and under [`FipsMode::On`]
 //! and [`FipsMode::Strict`] restrict TLS to what Go's `crypto/tls` allows in
-//! FIPS mode (see [`crate::tls`]). This restricts behaviour only: the
-//! cryptography underneath is still the non-validated aws-lc-rs build.
+//! FIPS mode (see [`crate::tls`]). Only a build with the `fips` cargo feature
+//! runs that cryptography on the AWS-LC FIPS 140-3 module ([`VALIDATED_MODULE`]);
+//! any other build restricts behaviour only.
 //!
 //! Each binary reads `fips.mode` with the parser it uses for the rest of
 //! security.toml and hands the value to [`resolve`], so the mode and the JWT
@@ -22,6 +23,20 @@ use std::sync::OnceLock;
 pub const SETTING: &str = "fips.mode";
 /// The environment variable that overrides [`SETTING`].
 pub const ENV: &str = "WEED_FIPS_MODE";
+/// The environment variable holding the mode that applies when neither
+/// [`ENV`] nor [`SETTING`] sets one; the Docker image's entrypoint sets it to
+/// the mode it runs every process in.
+pub const DEFAULT_ENV: &str = "WEED_FIPS_MODE_DEFAULT";
+
+/// Whether this build links the AWS-LC FIPS 140-3 module.
+pub const VALIDATED_MODULE: bool = cfg!(feature = "fips");
+
+/// How a FIPS-mode startup log line describes the cryptographic module.
+pub const MODULE_NOTE: &str = if VALIDATED_MODULE {
+    "the cryptographic module is AWS-LC FIPS"
+} else {
+    "the cryptographic module is not validated"
+};
 
 /// The modes `fips.mode` names. Unset reads as [`FipsMode::Off`], which is
 /// how every Rust binary behaved before the setting existed.
@@ -125,24 +140,30 @@ impl fmt::Display for Setting {
 /// Resolves the mode of a process whose own security.toml loader read
 /// `file_value` for `fips.mode` from `file` (`None` when there is no file or
 /// it does not set the key): `WEED_FIPS_MODE` when set and non-empty, else
-/// `file_value`, else [`FipsMode::Off`]. An unknown value is an error naming
-/// where it came from.
+/// `file_value` when non-empty, else `WEED_FIPS_MODE_DEFAULT`, the mode the
+/// Docker image's entrypoint states, else [`FipsMode::Off`]. An unknown value
+/// is an error naming where it came from.
 pub fn resolve(
     file: Option<&Path>,
     file_value: Option<&str>,
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<Setting, FipsModeError> {
-    let from_env = env(ENV)
-        .map(|v| v.to_string_lossy().into_owned())
-        .filter(|v| !v.is_empty());
+    let from = |name: &'static str| {
+        env(name)
+            .map(|v| v.to_string_lossy().into_owned())
+            .filter(|v| !v.is_empty())
+            .map(|v| (name.to_string(), v))
+    };
     let from_file = || {
         let source = match file {
             Some(path) => format!("{}: {SETTING}", path.display()),
             None => SETTING.to_string(),
         };
-        file_value.map(|value| (source, value.to_string()))
+        file_value
+            .filter(|value| !value.is_empty())
+            .map(|value| (source, value.to_string()))
     };
-    let Some((source, value)) = from_env.map(|v| (ENV.to_string(), v)).or_else(from_file) else {
+    let Some((source, value)) = from(ENV).or_else(from_file).or_else(|| from(DEFAULT_ENV)) else {
         return Ok(Setting {
             mode: FipsMode::Off,
             source: None,
@@ -244,6 +265,28 @@ mod tests {
                 .unwrap()
                 .mode,
             FipsMode::On
+        );
+    }
+
+    #[test]
+    fn the_image_default_applies_only_when_nothing_else_sets_the_mode() {
+        let env = env_of(&[("WEED_FIPS_MODE_DEFAULT", "on")]);
+        let setting = resolve(Some(Path::new(FILE_PATH)), Some(""), &env).unwrap();
+        assert_eq!(setting.mode, FipsMode::On);
+        assert_eq!(setting.to_string(), "FIPS mode on (WEED_FIPS_MODE_DEFAULT)");
+        assert_eq!(resolve(None, None, &env).unwrap().mode, FipsMode::On);
+        assert_eq!(
+            resolve(Some(Path::new(FILE_PATH)), Some("strict"), &env)
+                .unwrap()
+                .mode,
+            FipsMode::Strict
+        );
+        let both = env_of(&[("WEED_FIPS_MODE_DEFAULT", "on"), ("WEED_FIPS_MODE", "off")]);
+        assert_eq!(resolve(None, None, &both).unwrap().mode, FipsMode::Off);
+        let unknown = env_of(&[("WEED_FIPS_MODE_DEFAULT", "yes")]);
+        assert_eq!(
+            resolve(None, None, &unknown).unwrap_err().to_string(),
+            "WEED_FIPS_MODE_DEFAULT is \"yes\"; want off, on or strict"
         );
     }
 

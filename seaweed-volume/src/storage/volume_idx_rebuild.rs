@@ -10,7 +10,8 @@ use crate::storage::needle::Needle;
 use crate::storage::super_block::SuperBlock;
 use crate::storage::types::*;
 use crate::storage::volume::{
-    Volume, VolumeError, VolumeFileVisitor, fsync_dir, needle_disk_end, scan_volume_file,
+    Volume, VolumeError, VolumeFileVisitor, fsync_dir_if_openable, needle_disk_end,
+    scan_volume_file,
 };
 
 /// Writes one .idx row per .dat record, in .dat append order, which is the
@@ -91,7 +92,7 @@ impl Volume {
             drop(scanner);
             tmp_file.sync_all()?;
             fs::rename(&tmp_path, &idx_path)?;
-            fsync_dir(&idx_path)?;
+            fsync_dir_if_openable(&idx_path)?;
             Ok(())
         };
 

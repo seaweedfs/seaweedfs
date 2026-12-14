@@ -9,6 +9,7 @@ on:
       - 'weed/storage/volume_vacuum*.go'
       - 'weed/storage/volume_loading.go'
       - 'weed/storage/disk_location.go'
+      - 'weed/server/filer_grpc_server_rename.go'
       - 'test/winfsp/**'
       - '.github/workflows/mount-windows.yml'
   # No base branch filter: this is the only thing that runs the Windows mount,
@@ -20,6 +21,7 @@ on:
       - 'weed/storage/volume_vacuum*.go'
       - 'weed/storage/volume_loading.go'
       - 'weed/storage/disk_location.go'
+      - 'weed/server/filer_grpc_server_rename.go'
       - 'test/winfsp/**'
       - '.github/workflows/mount-windows.yml'
 
@@ -46,7 +48,7 @@ jobs:
       with:
         persist-credentials: false
 
-    - uses: actions/setup-go@v7
+    - uses: actions/setup-go@v7.1.0
       with:
         go-version-file: 'go.mod'
         cache: ${{ runner.environment == 'github-hosted' }}

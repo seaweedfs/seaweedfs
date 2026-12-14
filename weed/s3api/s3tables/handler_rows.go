@@ -1,0 +1,107 @@
+package s3tables
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+)
+
+// The actions row ingestion authorizes on the table: a put needs all four.
+var (
+	PutRowsActions    = []string{"GetTableData", "PutTableData", "GetTableMetadataLocation", "UpdateTableMetadataLocation"}
+	GetChannelActions = []string{"GetChannel"}
+)
+
+// IngestTable is the catalog entry a row ingestion request was authorized on.
+type IngestTable struct {
+	ARN   string
+	Entry *filer_pb.Entry
+}
+
+// AuthorizeTableActions returns the table tableARN names once the caller holds
+// every one of actions on it, by its own grants or IAM policies or by the
+// table's and its bucket's policies, and no policy Deny vetoes it. A
+// refusal is an *AuthError. A missing table is filer_pb.ErrNotFound only for a
+// caller that would hold the actions on it, so everyone else gets the same
+// refusal whether or not the table exists.
+func (h *S3TablesHandler) AuthorizeTableActions(r *http.Request, filerClient FilerClient, tableARN string, actions []string) (*IngestTable, error) {
+	bucketName, namespace, tableName, err := parseTableFromARN(tableARN)
+	if err != nil {
+		return nil, err
+	}
+	principal := h.getAccountID(r)
+	grant := h.iamGrantFor(r)
+	absent := func() error {
+		for _, action := range actions {
+			if !h.authorizeAbsentTarget(r, filerClient, action, bucketName, namespace, tableName, tableARN, grant) {
+				return NewAuthError(action, principal, "not authorized to "+action)
+			}
+		}
+		return filer_pb.ErrNotFound
+	}
+
+	var table *filer_pb.Entry
+	var metadata tableMetadataInternal
+	err = filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		var err error
+		if table, err = h.lookupEntry(r.Context(), client, GetTablePath(bucketName, namespace, tableName)); err != nil {
+			return err
+		}
+		data, err := tableMetadata(table)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(data, &metadata)
+	})
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, absent()
+	}
+	if err != nil {
+		return nil, err
+	}
+	auth, err := h.loadAuthContext(r, filerClient, table, GetTableBucketPath(bucketName))
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, absent()
+	}
+	if err != nil {
+		return nil, err
+	}
+	tableTags, err := tagsFromEntry(table)
+	if err != nil {
+		return nil, err
+	}
+
+	arn := h.generateTableARN(metadata.OwnerAccountID, bucketName, namespace+"/"+tableName)
+	bucketARN := h.generateTableBucketARN(auth.bucketMetadata.OwnerAccountID, bucketName)
+	ctx := &PolicyContext{
+		TrustedIssuers:   h.trustedIssuers(r),
+		Subject:          callerSubject(r),
+		IsLocalAccountID: h.localAccountIDs,
+		TableBucketName:  bucketName,
+		Namespace:        namespace,
+		TableName:        tableName,
+		TableBucketTags:  auth.bucketTags,
+		ResourceTags:     tableTags,
+		IdentityActions:  getIdentityActions(r),
+		DefaultAllow:     h.defaultAllowFor(r),
+	}
+	for _, action := range actions {
+		if deniedByPolicy(action, principal, auth.bucketPolicy, arn, ctx) {
+			return nil, NewAuthError(action, principal, "not authorized to "+action)
+		}
+		if CheckTableOrBucketPermission(action, principal,
+			metadata.OwnerAccountID, auth.resourcePolicy, arn,
+			auth.bucketMetadata.OwnerAccountID, auth.bucketPolicy, bucketARN, ctx) {
+			continue
+		}
+		if grant == nil ||
+			matchesDenyStatement(action, principal, auth.resourcePolicy, arn, ctx) ||
+			matchesDenyStatement(action, principal, auth.bucketPolicy, bucketARN, ctx) ||
+			!grant(action, arn, ctx) {
+			return nil, NewAuthError(action, principal, "not authorized to "+action)
+		}
+	}
+	return &IngestTable{ARN: arn, Entry: table}, nil
+}

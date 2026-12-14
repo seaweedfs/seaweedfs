@@ -7,59 +7,66 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-func TestNewCacheFilesReserveOnlyWhatIsAboveMinFreeSpace(t *testing.T) {
-	dir := t.TempDir()
-	probe, err := os.Create(filepath.Join(dir, "probe"))
-	if err != nil {
+// allocatedBytes is how much of the disk the file at name holds.
+func allocatedBytes(t *testing.T, name string) int64 {
+	t.Helper()
+	var st syscall.Stat_t
+	if err := syscall.Stat(name, &st); err != nil {
 		t.Fatal(err)
 	}
-	err = unix.Fallocate(int(probe.Fd()), unix.FALLOC_FL_KEEP_SIZE, 0, 1<<20)
-	probe.Close()
-	os.Remove(probe.Name())
-	if err != nil {
-		t.Skipf("fallocate not supported in %s: %v", dir, err)
+	return st.Blocks * 512
+}
+
+func TestNewCacheFilesReserveNoDiskSpace(t *testing.T) {
+	// Plenty of room above the floor, and none kept at all: either way a
+	// new file takes disk space only as chunks are written into it, so the
+	// size a cache may grow to is not taken from the disk up front.
+	useFakeDisk(t, 100<<20, 90<<20)
+	dir := t.TempDir()
+	for name, layer := range map[string]*OnDiskCacheLayer{
+		"with a floor":    NewOnDiskCacheLayer(dir, "c2_2", 8<<20, 2, newDiskSpaceGuard(dir, minFreeSpace(t, "10MiB"))),
+		"without a floor": NewOnDiskCacheLayer(t.TempDir(), "c2_2", 8<<20, 2, nil),
+	} {
+		defer layer.shutdown()
+		if len(layer.diskCaches) != 2 {
+			t.Fatalf("%s: layer has %d files, want 2", name, len(layer.diskCaches))
+		}
+		for _, v := range layer.diskCaches {
+			if v.sizeLimit != 4<<20 {
+				t.Errorf("%s: %s holds up to %d bytes, want 4 MiB", name, v.fileName, v.sizeLimit)
+			}
+			if got := allocatedBytes(t, v.fileName+".dat"); got != 0 || v.reserved != 0 {
+				t.Errorf("%s: new %s holds %d bytes of the disk and counts %d as held, want none", name, v.fileName, got, v.reserved)
+			}
+		}
+	}
+}
+
+func TestGivingBackEmptiesTheFileOnDisk(t *testing.T) {
+	disk := useFakeDisk(t, 100<<20, 50<<20)
+	cache := NewTieredChunkCache(2, t.TempDir(), 1024, 1024, minFreeSpace(t, "10"))
+	defer cache.Shutdown()
+
+	fid, data := testChunk(1)
+	cache.SetChunk(fid, data)
+	v := cache.diskCaches[1].diskCaches[0]
+	name := v.fileName + ".dat"
+	if got := allocatedBytes(t, name); got < int64(len(data)) {
+		t.Fatalf("%s holds %d bytes of the disk after a %d byte chunk", name, got, len(data))
 	}
 
-	allocated := func(v *ChunkCacheVolume) int64 {
-		var st syscall.Stat_t
-		if err := syscall.Stat(v.fileName+".dat", &st); err != nil {
-			t.Fatal(err)
-		}
-		return st.Blocks * 512
+	disk.setFree(10<<20 - 1)
+	cache.giveBackSpace()
+	if cachedChunk(cache, fid, data) {
+		t.Fatalf("chunk still cached after the disk went under its floor")
 	}
-
-	// 1 MiB above a 10 MiB floor: each new file reserves at most that much,
-	// though it may still fill up to its size limit later, while the disk
-	// stays above the floor.
-	useFakeDisk(t, 100<<20, 11<<20)
-	layer := NewOnDiskCacheLayer(dir, "c2_2", 8<<20, 2, newDiskSpaceGuard(dir, minFreeSpace(t, "10MiB")))
-	defer layer.shutdown()
-	if len(layer.diskCaches) != 2 {
-		t.Fatalf("layer has %d files, want 2", len(layer.diskCaches))
-	}
-	for _, v := range layer.diskCaches {
-		if v.sizeLimit != 4<<20 {
-			t.Errorf("%s holds up to %d bytes, want 4 MiB", v.fileName, v.sizeLimit)
-		}
-		if got := allocated(v); got < 1<<20 || got > 1<<20+64<<10 {
-			t.Errorf("%s reserved %d bytes, want the 1 MiB above the floor", v.fileName, got)
-		}
-		if v.reserved != allocated(v) {
-			t.Errorf("%s counts %d bytes as held, the disk gave it %d", v.fileName, v.reserved, allocated(v))
-		}
-	}
-
-	// Without a floor each file reserves its whole size.
-	unguarded := NewOnDiskCacheLayer(t.TempDir(), "c2_2", 8<<20, 2, nil)
-	defer unguarded.shutdown()
-	for _, v := range unguarded.diskCaches {
-		if got := allocated(v); got < 4<<20 {
-			t.Errorf("%s reserved %d bytes without a floor, want 4 MiB", v.fileName, got)
-		}
+	if got := allocatedBytes(t, name); got != 0 {
+		t.Errorf("%s still holds %d bytes of the disk after giving back", name, got)
 	}
 }
 
@@ -79,5 +86,43 @@ func TestOwnFilesCountTheBlocksTheyHold(t *testing.T) {
 	// unclean exit soon after it opened, holds that 1 MiB of the disk.
 	if got := cacheFilesSize(dir); got < 1<<20 {
 		t.Errorf("cache files hold %d bytes, want the 1 MiB preallocated", got)
+	}
+}
+
+func TestGivingBackFreesAnEarlierVersionsPreallocation(t *testing.T) {
+	disk := useFakeDisk(t, 100<<20, 50<<20)
+	dir := t.TempDir()
+
+	// An earlier version preallocated a cache file and exited before
+	// writing a chunk into it: the file is empty and holds 1 MiB.
+	name := filepath.Join(dir, "c1_3_0.dat")
+	f, err := os.Create(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_KEEP_SIZE, 0, 1<<20)
+	f.Close()
+	if err != nil {
+		t.Skipf("fallocate not supported in %s: %v", dir, err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(name, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	cache := NewTieredChunkCache(2, dir, 1024, 1024, minFreeSpace(t, "10"))
+	defer cache.Shutdown()
+	fid, data := testChunk(1)
+	cache.SetChunk(fid, data)
+
+	// The empty preallocated file goes first: it holds space and no chunk
+	// newer than the one just written.
+	disk.setFree(10<<20 - 1)
+	cache.giveBackSpace()
+	if got := allocatedBytes(t, name); got != 0 {
+		t.Errorf("%s still holds %d bytes of the disk after giving back", name, got)
+	}
+	if !cachedChunk(cache, fid, data) {
+		t.Errorf("the chunk just written went before the empty preallocated file")
 	}
 }

@@ -1,0 +1,1 @@
+{"v1":[{"volume_id":"v1","server_id":"node-a","data_addr":"10.0.0.1:7001","ctrl_addr":"10.0.0.1:7002"},{"volume_id":"v1","server_id":"node-b","data_addr":"10.0.0.2:7001","ctrl_addr":"10.0.0.2:7002","retired":true,"retired_epoch":3}]}

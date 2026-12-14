@@ -25,9 +25,9 @@ func (fs *FilerServer) DistributedLock(ctx context.Context, req *filer_pb.LockRe
 	resp = &filer_pb.LockResponse{}
 
 	var movedTo pb.ServerAddress
-	expiredAtNs := time.Now().Add(time.Duration(req.SecondsToLock) * time.Second).UnixNano()
 	var generation int64
-	resp.LockOwner, resp.RenewToken, generation, movedTo, err = fs.filer.Dlm.LockWithTimeout(req.Name, expiredAtNs, req.RenewToken, req.Owner)
+	resp.LockOwner, resp.RenewToken, generation, movedTo, err = fs.filer.Dlm.LockWaiting(ctx, req.Name,
+		time.Duration(req.SecondsToLock)*time.Second, req.RenewToken, req.Owner, time.Duration(req.WaitMs)*time.Millisecond)
 	resp.Generation = generation
 	glog.V(4).Infof("FILER LOCK: LockWithTimeout result - name=%s lockOwner=%s renewToken=%s movedTo=%s err=%v",
 		req.Name, resp.LockOwner, resp.RenewToken, movedTo, err)
@@ -44,6 +44,7 @@ func (fs *FilerServer) DistributedLock(ctx context.Context, req *filer_pb.LockRe
 				RenewToken:    req.RenewToken,
 				IsMoved:       true,
 				Owner:         req.Owner,
+				WaitMs:        req.WaitMs,
 			})
 			if err == nil {
 				resp.RenewToken = secondResp.RenewToken

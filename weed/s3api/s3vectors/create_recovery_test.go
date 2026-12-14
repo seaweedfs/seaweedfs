@@ -184,7 +184,7 @@ func TestCreateIndexRollbackPreservesAnActiveRetry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	var calls atomic.Int32
-	engine := &concurrentCreateVectors{create: func() (*vector_pb.CreateIndexResponse, error) {
+	engine := &concurrentCreateVectors{VectorServiceClient: newFakeVectors(0), create: func() (*vector_pb.CreateIndexResponse, error) {
 		if calls.Add(1) == 1 {
 			close(firstStarted)
 			select {

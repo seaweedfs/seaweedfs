@@ -1,11 +1,16 @@
 package iceberg
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"math/bits"
 	"sort"
 	"strings"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/table/dv"
@@ -30,8 +35,9 @@ import (
 // deletionVectorSet is what compaction knows about the vectors of a snapshot,
 // keyed by the normalized path of the data file each one covers.
 type deletionVectorSet struct {
-	// positions decoded from each vector, sorted; filled only when read
-	positions map[string][]int64
+	// each vector's positions, kept as the bitmap it was decoded into; filled
+	// only when read
+	positions map[string]*roaring64.Bitmap
 	// the vector entries, for the commit that removes a consumed vector
 	entries map[string]iceberg.ManifestEntry
 	// deleted-row count from the manifest (a DV's record_count is its
@@ -46,7 +52,7 @@ type deletionVectorSet struct {
 // and is kept out of compaction rather than merged with either.
 func indexDeletionVectors(deleteEntries []iceberg.ManifestEntry, bucketName, dataPath string) (*deletionVectorSet, error) {
 	set := &deletionVectorSet{
-		positions:   map[string][]int64{},
+		positions:   map[string]*roaring64.Bitmap{},
 		entries:     map[string]iceberg.ManifestEntry{},
 		cardinality: map[string]int64{},
 		unusable:    map[string]bool{},
@@ -85,22 +91,28 @@ func (s *deletionVectorSet) covers(key string) bool {
 	return ok
 }
 
-// read decodes the vectors of the given data files, each checked against its
-// manifest cardinality (dv.DeserializeDV checks length, magic and CRC too). A
-// vector that cannot be read marks its file unusable; it never fails the run,
-// and it never lets the file merge without its deletes.
+// read decodes the vectors of the given data files (keyed like the set, each
+// with its record count), each checked against its manifest cardinality
+// (dv.DeserializeDV checks length, magic and CRC too). A vector naming more rows
+// than its file has is not loaded at all. A vector that cannot be read marks its file unusable; it never
+// fails the run, and it never lets the file merge without its deletes.
 func (s *deletionVectorSet) read(ctx context.Context, filerClient filer_pb.SeaweedFilerClient,
-	bucketName, dataPath string, keys []string) {
+	bucketName, dataPath string, covered map[string]int64) {
 	if s == nil {
 		return
 	}
 	puffins := map[string][]byte{}
-	for _, key := range keys {
+	for key, records := range covered {
 		entry, ok := s.entries[key]
 		if !ok || s.unusable[key] {
 			continue
 		}
 		if _, done := s.positions[key]; done {
+			continue
+		}
+		if s.cardinality[key] > records {
+			glog.Warningf("iceberg compact: deletion vector for %s names %d rows of a %d-row file, file left as it is", key, s.cardinality[key], records)
+			s.unusable[key] = true
 			continue
 		}
 		positions, err := readDeletionVector(ctx, filerClient, bucketName, dataPath, entry.DataFile(), puffins)
@@ -114,7 +126,7 @@ func (s *deletionVectorSet) read(ctx context.Context, filerClient filer_pb.Seawe
 }
 
 func readDeletionVector(ctx context.Context, filerClient filer_pb.SeaweedFilerClient,
-	bucketName, dataPath string, df iceberg.DataFile, cache map[string][]byte) ([]int64, error) {
+	bucketName, dataPath string, df iceberg.DataFile, cache map[string][]byte) (*roaring64.Bitmap, error) {
 	data, ok := cache[df.FilePath()]
 	if !ok {
 		var err error
@@ -128,16 +140,144 @@ func readDeletionVector(ctx context.Context, filerClient filer_pb.SeaweedFilerCl
 	if offset < 0 || size <= 0 || offset > int64(len(data)) || size > int64(len(data))-offset {
 		return nil, fmt.Errorf("blob [%d, +%d) outside %s (%d bytes)", offset, size, df.FilePath(), len(data))
 	}
-	bitmap, err := dv.DeserializeDV(data[offset:offset+size], df.Count())
-	if err != nil {
+	blob := data[offset : offset+size]
+	if _, err := dv.DeserializeDV(blob, df.Count()); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", df.FilePath(), err)
 	}
-	positions := make([]int64, 0, bitmap.Cardinality())
-	for pos := range bitmap.Positions() {
-		positions = append(positions, int64(pos))
+	// the same portable bitmap, between the length and magic and the CRC
+	bitmap := blob[8 : len(blob)-4]
+	if err := validatePortableBitmap(bitmap); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", df.FilePath(), err)
 	}
-	sort.Slice(positions, func(i, j int) bool { return positions[i] < positions[j] })
+	positions := roaring64.New()
+	if _, err := positions.ReadFrom(bytes.NewReader(bitmap)); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", df.FilePath(), err)
+	}
 	return positions, nil
+}
+
+// validatePortableBitmap does the checks of roaring64's Validate in one pass
+// over the serialized bitmap; Validate compares every pair of runs in a
+// container.
+func validatePortableBitmap(data []byte) error {
+	errTruncated := errors.New("truncated bitmap")
+	take := func(n int) ([]byte, error) {
+		if n < 0 || n > len(data) {
+			return nil, errTruncated
+		}
+		b := data[:n]
+		data = data[n:]
+		return b, nil
+	}
+	head, err := take(8)
+	if err != nil {
+		return err
+	}
+	var lastBucket uint32
+	for i := uint64(0); i < binary.LittleEndian.Uint64(head); i++ {
+		keyBytes, err := take(4)
+		if err != nil {
+			return err
+		}
+		key := binary.LittleEndian.Uint32(keyBytes)
+		if i > 0 && key <= lastBucket {
+			return fmt.Errorf("bucket %d after %d", key, lastBucket)
+		}
+		lastBucket = key
+		cookieBytes, err := take(4)
+		if err != nil {
+			return err
+		}
+		var size int
+		var runFlags []byte
+		switch cookie := binary.LittleEndian.Uint32(cookieBytes); {
+		case cookie&0xFFFF == 12347:
+			size = int(cookie>>16) + 1
+			if runFlags, err = take((size + 7) / 8); err != nil {
+				return err
+			}
+		case cookie == 12346:
+			sizeBytes, err := take(4)
+			if err != nil {
+				return err
+			}
+			n := binary.LittleEndian.Uint32(sizeBytes)
+			if n > 1<<16 {
+				return fmt.Errorf("%d containers in a bucket", n)
+			}
+			size = int(n)
+		default:
+			return errors.New("unknown bitmap cookie")
+		}
+		if size == 0 {
+			return fmt.Errorf("empty bucket %d", lastBucket)
+		}
+		header, err := take(4 * size)
+		if err != nil {
+			return err
+		}
+		if runFlags == nil || size >= 4 {
+			if _, err := take(4 * size); err != nil {
+				return err
+			}
+		}
+		for c := 0; c < size; c++ {
+			if c > 0 && binary.LittleEndian.Uint16(header[4*c:]) <= binary.LittleEndian.Uint16(header[4*c-4:]) {
+				return errors.New("containers out of order")
+			}
+			card := int(binary.LittleEndian.Uint16(header[4*c+2:])) + 1
+			switch {
+			case runFlags != nil && runFlags[c/8]&(1<<(c%8)) != 0:
+				countBytes, err := take(2)
+				if err != nil {
+					return err
+				}
+				count := int(binary.LittleEndian.Uint16(countBytes))
+				if count == 0 {
+					return errors.New("empty run container")
+				}
+				runs, err := take(4 * count)
+				if err != nil {
+					return err
+				}
+				next := 0
+				for r := 0; r < len(runs); r += 4 {
+					start := int(binary.LittleEndian.Uint16(runs[r:]))
+					end := start + int(binary.LittleEndian.Uint16(runs[r+2:]))
+					if start < next || end > 0xFFFF {
+						return errors.New("runs out of order, overlapping or touching")
+					}
+					next = end + 2
+				}
+			case card > 4096:
+				words, err := take(8192)
+				if err != nil {
+					return err
+				}
+				ones := 0
+				for w := 0; w < len(words); w += 8 {
+					ones += bits.OnesCount64(binary.LittleEndian.Uint64(words[w:]))
+				}
+				if ones != card {
+					return fmt.Errorf("bitmap container holds %d values, header says %d", ones, card)
+				}
+			default:
+				values, err := take(2 * card)
+				if err != nil {
+					return err
+				}
+				for v := 2; v < len(values); v += 2 {
+					if binary.LittleEndian.Uint16(values[v:]) <= binary.LittleEndian.Uint16(values[v-2:]) {
+						return errors.New("array container out of order")
+					}
+				}
+			}
+		}
+	}
+	if len(data) != 0 {
+		return fmt.Errorf("%d bytes after the bitmap", len(data))
+	}
+	return nil
 }
 
 // deletedShare is the share (0..1) of a data file's rows its vector deletes,
@@ -167,11 +307,12 @@ func (s *deletionVectorSet) coversWholeFile(key string, records int64) bool {
 	if !decoded {
 		return true
 	}
-	return int64(len(positions)) == records && records > 0 && positions[0] == 0 && positions[len(positions)-1] == records-1
+	return records > 0 && positions.GetCardinality() == uint64(records) && positions.Maximum() == uint64(records-1)
 }
 
 // splitDeleteHeavy separates the files compaction rewrites because of their
-// deletes from the rest, and drops the files whose vector cannot be used.
+// deletes from the rest, and drops the files whose vector cannot be used or
+// names more rows than the file has.
 // thresholdPercent 0 turns the delete-driven selection off; covered files then
 // only merge in ordinary bins, with their deletes applied.
 func splitDeleteHeavy(entries []iceberg.ManifestEntry, dvs *deletionVectorSet, thresholdPercent, targetSize int64,
@@ -181,10 +322,10 @@ func splitDeleteHeavy(entries []iceberg.ManifestEntry, dvs *deletionVectorSet, t
 		if err != nil {
 			return nil, nil, fmt.Errorf("resolve data file %s: %w", entry.DataFile().FilePath(), err)
 		}
-		if dvs != nil && dvs.unusable[key] {
+		df := entry.DataFile()
+		if dvs != nil && (dvs.unusable[key] || dvs.cardinality[key] > df.Count()) {
 			continue
 		}
-		df := entry.DataFile()
 		share := dvs.deletedShare(key, df.Count())
 		if thresholdPercent > 0 && share > 0 && min(dvs.cardinality[key], df.Count())*100 >= thresholdPercent*df.Count() &&
 			// only Parquet merges; a file past the target size is read whole into memory by the merge, so it is

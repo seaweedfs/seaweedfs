@@ -379,8 +379,22 @@ func doFixOneVolume(basepath string, baseFileName string, collection string, vol
 		}
 	}
 
-	if err := SaveToIdx(scanner, indexFileName); err != nil {
-		err := fmt.Errorf("save to .idx File: %w", err)
+	// Swap the new index in by rename once it is synced, so a failed or
+	// interrupted run keeps the previous index.
+	staged := indexFileName + ".tmp"
+	saveErr := SaveToIdx(scanner, staged)
+	if saveErr == nil {
+		saveErr = syncFile(staged)
+	}
+	if saveErr == nil {
+		saveErr = os.Rename(staged, indexFileName)
+	}
+	if saveErr == nil {
+		saveErr = util.FsyncDir(path.Dir(indexFileName))
+	}
+	if saveErr != nil {
+		os.Remove(staged)
+		err := fmt.Errorf("save to .idx File: %w", saveErr)
 		if *fixIgnoreError {
 			glog.Error(err)
 			SetCommandExitStatus(1)

@@ -341,7 +341,7 @@ func TestCopyObjectDestinationACL(t *testing.T) {
 				if tt.condition == "destination" {
 					header = "If-Match"
 				}
-				req.Header.Set(header, getEtagFromEntry(prefixObjectSource(originalSource)))
+				req.Header.Set(header, getEtagFromEntry(prefixObjectSource(originalSource, key)))
 			}
 			// Forged internal headers must not influence the new owner or grants.
 			req.Header.Set(s3_constants.ExtAmzOwnerKey, "forged-owner")

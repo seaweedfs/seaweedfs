@@ -136,6 +136,33 @@ func TestWalkerDispatcher_CountsOutcomes(t *testing.T) {
 	require.Error(t, d.Delete(context.Background(), a, e))
 
 	assert.Equal(t, map[string]int64{"DONE": 2, "SKIPPED_OBJECT_LOCK": 1, "RPC_ERROR": 2}, runStats.Summary().Outcomes)
+	assert.Nil(t, runStats.Summary().NoopReasons)
+
+	d.Client = &walkerStubClient{outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "VERSION_NOT_LATEST"}
+	require.NoError(t, d.Delete(context.Background(), a, e))
+	assert.Equal(t, map[string]int64{"VERSION_NOT_LATEST": 1}, runStats.Summary().NoopReasons)
+}
+
+func TestProcessMatches_CountsNoopReasons(t *testing.T) {
+	runNow := time.Now()
+	rule := s3lifecycle.ActionKey{Bucket: "b", RuleHash: [8]byte{1}, ActionKind: s3lifecycle.ActionKindExpirationDays}
+	var matches []router.Match
+	for _, key := range []string{"a", "b", "c", "d"} {
+		matches = append(matches, router.Match{Key: rule, Bucket: "b", ObjectKey: key, DueTime: runNow.Add(-time.Hour)})
+	}
+	client := &fakeLifecycleClient{scripted: []scriptedResp{
+		{outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "STALE_IDENTITY"},
+		{outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "NOT_FOUND"},
+		{outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_NOOP_RESOLVED, reason: "STALE_IDENTITY"},
+		{outcome: s3_lifecycle_pb.LifecycleDeleteOutcome_DONE},
+	}}
+	runStats := &RunStats{}
+	_, halted, err := processMatches(context.Background(), Config{Client: client, Stats: runStats}, runNow, &reader.Event{}, matches)
+	require.NoError(t, err)
+	assert.False(t, halted)
+	sum := runStats.Summary()
+	assert.Equal(t, map[string]int64{"DONE": 1, "NOOP_RESOLVED": 3}, sum.Outcomes)
+	assert.Equal(t, map[string]int64{"STALE_IDENTITY": 2, "NOT_FOUND": 1}, sum.NoopReasons)
 }
 
 func TestProcessMatches_CountsOutcomes(t *testing.T) {
@@ -166,6 +193,7 @@ func TestRunStats_NilIsANoOp(t *testing.T) {
 	runStats.visitEntry(true)
 	runStats.scanEvent()
 	runStats.recordOutcome("DONE")
+	runStats.recordNoopReason("NOT_FOUND")
 	runStats.setShardErrors(1)
 	assert.Equal(t, RunSummary{}, runStats.Summary())
 }

@@ -261,7 +261,7 @@ func Mkdir(ctx context.Context, filerClient FilerClient, parentDirectoryPath str
 func MkdirExclusive(ctx context.Context, filerClient FilerClient, parentDirectoryPath string, dirName string, fn func(entry *Entry)) error {
 	var taken error
 	err := filerClient.WithFilerClient(false, func(client SeaweedFilerClient) error {
-		err := doMkdir(ctx, client, parentDirectoryPath, dirName, true, fn)
+		err := doMkdir(ctx, client, parentDirectoryPath, dirName, true, nil, fn)
 		if errors.Is(err, ErrEntryAlreadyExists) {
 			taken = err
 			return nil
@@ -274,11 +274,31 @@ func MkdirExclusive(ctx context.Context, filerClient FilerClient, parentDirector
 	return err
 }
 
-func DoMkdir(ctx context.Context, client SeaweedFilerClient, parentDirectoryPath string, dirName string, fn func(entry *Entry)) error {
-	return doMkdir(ctx, client, parentDirectoryPath, dirName, false, fn)
+// MkdirIf is Mkdir whose create commits only while cond holds for the entry at
+// the path; the filer evaluates it under the path lock. A failed condition
+// answers ErrPreconditionFailed as a result, not an error: failover counts a
+// callback error against the filer and retries on the next one.
+func MkdirIf(ctx context.Context, filerClient FilerClient, parentDirectoryPath string, dirName string, cond *WriteCondition, fn func(entry *Entry)) error {
+	var refused error
+	err := filerClient.WithFilerClient(false, func(client SeaweedFilerClient) error {
+		err := doMkdir(ctx, client, parentDirectoryPath, dirName, false, cond, fn)
+		if errors.Is(err, ErrPreconditionFailed) {
+			refused = err
+			return nil
+		}
+		return err
+	})
+	if err == nil {
+		err = refused
+	}
+	return err
 }
 
-func doMkdir(ctx context.Context, client SeaweedFilerClient, parentDirectoryPath string, dirName string, exclusive bool, fn func(entry *Entry)) error {
+func DoMkdir(ctx context.Context, client SeaweedFilerClient, parentDirectoryPath string, dirName string, fn func(entry *Entry)) error {
+	return doMkdir(ctx, client, parentDirectoryPath, dirName, false, nil, fn)
+}
+
+func doMkdir(ctx context.Context, client SeaweedFilerClient, parentDirectoryPath string, dirName string, exclusive bool, cond *WriteCondition, fn func(entry *Entry)) error {
 	entry := &Entry{
 		Name:        dirName,
 		IsDirectory: true,
@@ -299,11 +319,17 @@ func doMkdir(ctx context.Context, client SeaweedFilerClient, parentDirectoryPath
 		Directory: parentDirectoryPath,
 		Entry:     entry,
 		OExcl:     exclusive,
+		Condition: cond,
 	}
 
 	glog.V(1).InfofCtx(ctx, "mkdir: %v", request)
 	if err := CreateEntry(ctx, client, request); err != nil {
-		glog.V(0).InfofCtx(ctx, "mkdir %v: %v", request, err)
+		// A failed condition is the answer the caller asked for, not a fault.
+		if errors.Is(err, ErrPreconditionFailed) {
+			glog.V(1).InfofCtx(ctx, "mkdir %v: %v", request, err)
+		} else {
+			glog.V(0).InfofCtx(ctx, "mkdir %v: %v", request, err)
+		}
 		return fmt.Errorf("mkdir %s/%s: %w", parentDirectoryPath, dirName, err)
 	}
 

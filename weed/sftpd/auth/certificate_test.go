@@ -105,6 +105,18 @@ func (e *testEnv) signCert(t *testing.T, certType uint32, principals []string, v
 		ValidAfter:      uint64(validAfter.Unix()),
 		ValidBefore:     uint64(validBefore.Unix()),
 	}
+	if len(principals) == 0 {
+		// SignCert refuses an empty principal list, but other CAs issue such
+		// certificates, so sign the certificate body directly.
+		cert.SignatureKey = e.caSigner.PublicKey()
+		body := cert.Marshal()
+		sig, err := e.caSigner.Sign(rand.Reader, body[:len(body)-4])
+		if err != nil {
+			t.Fatalf("sign cert: %v", err)
+		}
+		cert.Signature = sig
+		return cert
+	}
 	if err := cert.SignCert(rand.Reader, e.caSigner); err != nil {
 		t.Fatalf("sign cert: %v", err)
 	}

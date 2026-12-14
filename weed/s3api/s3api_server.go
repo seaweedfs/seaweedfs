@@ -74,6 +74,7 @@ type S3ApiServerOption struct {
 	BindIp                    string
 	GrpcPort                  int
 	ExternalUrl               string // external URL clients use, tried first during signature verification behind a reverse proxy
+	Region                    string // region s3 signatures must be scoped to; empty accepts any
 	DefaultFileMode           uint32 // default file permission mode for S3 uploads (e.g. 0660, 0644)
 	CacheSizeMB               int64  // in-memory chunk cache capacity in MB for the shared ReaderCache; 0 disables
 	ReaderCacheSizeMB         int64  // memory budget in MiB for downloaded and in-flight reader buffers across all S3 GETs; 0 means unlimited
@@ -87,6 +88,7 @@ type S3ApiServerOption struct {
 	// LancePort is advertised to the master so admin can point workers at the
 	// Lance Namespace; 0 when this gateway serves none.
 	LancePort uint32
+	LanceTLS  bool
 	// S3Endpoint is advertised to the master so mounts can read SSE-S3 objects
 	// through this gateway.
 	S3Endpoint string
@@ -134,8 +136,8 @@ type S3ApiServer struct {
 	credentialManager     *credential.CredentialManager
 	bucketConfigCache     *BucketConfigCache
 	policyEngine          *BucketPolicyEngine // Engine for evaluating bucket policies
-	inFlightDataSize      int64
-	inFlightUploads       int64
+	inFlightDataSize      atomic.Int64
+	inFlightUploads       atomic.Int64
 	inFlightDataLimitCond *sync.Cond
 	draining              atomic.Bool
 	embeddedIam           *EmbeddedIamApi // Embedded IAM API server (when enabled)
@@ -181,7 +183,19 @@ type objectWriteLock interface {
 
 const (
 	objectWriteLockTTL = 15 * time.Second
+	// Writes to one object hold its lock for milliseconds, so a waiter is
+	// granted the lock at its release instead of polling once a second.
+	objectWriteLockContendedPause = 20 * time.Millisecond
+	objectWriteLockReleaseWait    = time.Second
 )
+
+func newObjectWriteLockClient(option *S3ApiServerOption) *cluster.LockClient {
+	lc := cluster.NewLockClient(option.GrpcDialOption, option.Filers[0])
+	lc.TokenSource = security.FilerAdminToken
+	lc.ContendedPause = objectWriteLockContendedPause
+	lc.ReleaseWait = objectWriteLockReleaseWait
+	return lc
+}
 
 func NewS3ApiServer(router *mux.Router, option *S3ApiServerOption) (s3ApiServer *S3ApiServer, err error) {
 	return NewS3ApiServerWithStore(router, option, "")
@@ -235,6 +249,8 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		option.AllowedOrigins = domains
 	}
 
+	s3err.SetRegion(option.Region)
+
 	// Initialize basic/legacy IAM - filerClient not available yet, passed as nil
 	iam := NewIdentityAccessManagementWithStore(option, nil, explicitStore)
 
@@ -261,8 +277,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		// it once per connect). The masterClient already filters updates to this
 		// server's filer group.
 		if len(option.Filers) > 0 {
-			objectWriteLockClient = cluster.NewLockClient(option.GrpcDialOption, option.Filers[0])
-			objectWriteLockClient.TokenSource = security.FilerAdminToken
+			objectWriteLockClient = newObjectWriteLockClient(option)
 			masterClient.SetOnLockRingUpdateFn(func(update *master_pb.LockRingUpdate) {
 				servers := make([]pb.ServerAddress, 0, len(update.Servers))
 				for _, s := range update.Servers {
@@ -285,7 +300,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		masterClient.SetOnPeerUpdateFn(filerClient.OnPeerUpdate)
 		masterClient.SetOnVolumeLocationChangeFn(filerClient.OnVolumeLocationChange)
 		masterClient.SetOnVidMapResetFn(filerClient.OnVidMapReset)
-		masterClient.SetLancePort(option.LancePort)
+		masterClient.SetLancePort(option.LancePort, option.LanceTLS)
 		masterClient.SetS3Endpoint(option.S3Endpoint)
 
 		// Start the master client connection loop - required for GetMaster() to work
@@ -403,8 +418,7 @@ func NewS3ApiServerWithStore(router *mux.Router, option *S3ApiServerOption, expl
 		// Reuse the lock client built in the masters block (already subscribed to
 		// ring updates); create a plain one when no masters are configured.
 		if objectWriteLockClient == nil {
-			objectWriteLockClient = cluster.NewLockClient(option.GrpcDialOption, option.Filers[0])
-			objectWriteLockClient.TokenSource = security.FilerAdminToken
+			objectWriteLockClient = newObjectWriteLockClient(option)
 		}
 		s3ApiServer.objectWriteLockClient = objectWriteLockClient
 		s3ApiServer.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
@@ -864,7 +878,7 @@ func (s3a *S3ApiServer) recheckPolicyForKeyWithLookup(r *http.Request, method, b
 		return s3err.ErrAccessDenied
 	}
 	entry, err := s3a.resolveCopySourceEntry(bucket, object, versionId, versioningState)
-	entry = prefixObjectSource(entry)
+	entry = prefixObjectSource(entry, object)
 	if err != nil || entry == nil {
 		return s3err.ErrAccessDenied
 	}
@@ -943,7 +957,7 @@ func (s3a *S3ApiServer) UnifiedPostHandler(w http.ResponseWriter, r *http.Reques
 	// unless the request was actually signed for s3.
 	r, reqID := request_id.Ensure(r)
 	writeQueryError := func(iamCode string, s3Code s3err.ErrorCode) {
-		if requestSigningService(r) == "s3" {
+		if _, service := requestSigningScope(r); service == "s3" {
 			s3err.WriteErrorResponse(w, r, s3Code)
 			return
 		}
@@ -1520,8 +1534,16 @@ func loadIAMManagerFromConfig(configPath string, filerAddressProvider func() str
 			if kek := GetSSES3KeyManager().GetMasterKey(); len(kek) > 0 {
 				iamConfig.STS.SigningKey = kek
 				glog.V(1).Infof("Using SSE-S3 Master Key (KEK) for STS service")
+			} else if persistByDefault {
+				// 3. Zero-config: a key shared through the filer
+				key, err := loadOrCreateSTSSigningKey(filerAddressProvider())
+				if err != nil {
+					return nil, fmt.Errorf("no signing key found for STS service and none could be kept on the filer at %s/%s: %w", stsSigningKeyDir, stsSigningKeyName, err)
+				}
+				iamConfig.STS.SigningKey = key
+				glog.V(0).Infof("Using the STS signing key stored on the filer at %s/%s", stsSigningKeyDir, stsSigningKeyName)
 			} else {
-				// 3. Fail if no signing key is available
+				// 4. Fail if no signing key is available
 				// This ensures consistency across multiple S3 servers and secure operation
 				return nil, fmt.Errorf("no signing key found for STS service; please provide 'signingKey' in IAM config, configure 'jwt.filer_signing.key' in security.toml, or ensure SSE-S3 is initialized")
 			}

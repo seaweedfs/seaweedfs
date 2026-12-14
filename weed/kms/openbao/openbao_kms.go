@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -427,6 +429,15 @@ func (p *OpenBaoKMSProvider) Close() error {
 // convertVaultError converts OpenBao/Vault errors to our standard KMS errors
 func (p *OpenBaoKMSProvider) convertVaultError(err error, keyID string) error {
 	errMsg := err.Error()
+
+	var respErr *vault.ResponseError
+	if errors.As(err, &respErr) && respErr.StatusCode >= http.StatusInternalServerError {
+		return &seaweedkms.KMSError{
+			Code:    seaweedkms.ErrCodeKMSInternalFailure,
+			Message: fmt.Sprintf("OpenBao/Vault error: %v", err),
+			KeyID:   keyID,
+		}
+	}
 
 	if strings.Contains(errMsg, "not found") || strings.Contains(errMsg, "no handler") {
 		return &seaweedkms.KMSError{

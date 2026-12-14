@@ -106,3 +106,14 @@ func formatLastHeartbeat(t time.Time) string {
 	}
 	return t.Format("2006-01-02 15:04:05")
 }
+
+// shellQuote returns s as one POSIX shell word, single-quoted unless every
+// character is safe unquoted.
+func shellQuote(s string) string {
+	if s != "" && strings.IndexFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("@%+=:,./_-", r))
+	}) < 0 {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}

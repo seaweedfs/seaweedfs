@@ -1,0 +1,108 @@
+name: Block spec trace
+
+# ADVISORY: pull_request runs the PR's workflow, so a PR can change its own
+# check. The merge gate of record runs the same script locally from the base
+# commit. This job checks out that base commit and reads the PR as Git objects.
+# The title and description are passed through environment variables.
+on:
+  pull_request:
+    paths:
+      - "seaweed-block/**"
+      - ".github/workflows/block-*.yml"
+      - ".github/block/**"
+      - ".github/dockerfiles/block-*.Dockerfile"
+    # edited: the check reads the description and the base.
+    types: [opened, synchronize, reopened, edited]
+
+defaults:
+  run:
+    working-directory: seaweed-block
+
+permissions:
+  contents: read
+
+concurrency:
+  group: block-spec-trace-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  trace:
+    name: spec trace
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Runner free space
+        working-directory: ${{ runner.temp }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import shutil
+          import sys
+          required = 10_000_000_000
+          for path in dict.fromkeys((os.environ["GITHUB_WORKSPACE"], os.environ["RUNNER_TEMP"])):
+              try:
+                  free = shutil.disk_usage(path).free
+              except OSError as err:
+                  print(f"runner_disk_check_failed path={path!r} error={err}")
+                  sys.exit(75)
+              if free < required:
+                  print(f"runner_disk_low path={path!r} free_bytes={free} required_bytes={required}")
+                  sys.exit(75)
+              print(f"runner_disk_ok path={path!r} free_bytes={free} required_bytes={required}")
+          PY
+
+      - name: Checkout base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # An event base that predates the validators can fail here or miss
+          # an advisory result. Rebase, or run the local gate against the
+          # current trusted base and the exact proposed head.
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # spec-trace-check.sh builds sametokens.go from the base checkout.
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: seaweed-block/go.mod
+          cache: false
+
+      - name: Check spec trace
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          BODY: ${{ github.event.pull_request.body }}
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/spec-trace-check-test.sh
+          python3 -B .github/scripts/model-trace-check-test.py
+          bash .github/scripts/changed-go-blobs-test.sh
+          # fsckObjects: a PR's objects are checked as they arrive, so a tree
+          # with a '..' or '.git' entry is refused here.
+          git -c fetch.fsckObjects=true fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head"
+          printf '%s' "$BODY" >body.txt
+          bash ../.github/block/scripts/post-merge-review-changed.sh "$BASE" "$HEAD" >changed.bin
+          # Old and new blobs of each changed non-test Go file, for kind DOCS
+          # (objects only; a path that would leave blobs/ is refused).
+          mb=$(git merge-base "$BASE" "$HEAD")
+          bash ../.github/block/scripts/changed-go-blobs.sh "$mb" "$HEAD" blobs
+          # Mapping and validator come from the trusted base checkout above.
+          bash .github/scripts/spec-trace-check.sh body.txt blobs .github/model-code-trace.tsv <changed.bin
+          # Internal names stay out of this public repository: added lines,
+          # commit messages, title and description (no PR code is run).
+          bash .github/scripts/public-text-check-test.sh
+          printf '%s' "$TITLE" >title.txt
+          bash ../.github/block/scripts/public-text-check.sh "$mb" "$HEAD" title.txt body.txt
+
+      - name: Invariants ledger anchors (report only)
+        # Every code and test anchor of docs/design/invariants.md must exist at
+        # the PR's commit (git objects only; nothing from the PR is run). It
+        # reports only. Any future merge requirement belongs in
+        # check-pr-base.sh.
+        continue-on-error: true
+        env:
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -I ../.github/block/scripts/ledger_check.py "$GITHUB_WORKSPACE" "$HEAD" seaweed-block/docs/design/invariants.md seaweed-block/ || true

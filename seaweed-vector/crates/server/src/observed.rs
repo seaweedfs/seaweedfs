@@ -64,6 +64,21 @@ impl VectorService for ObservedService {
         in_flight.complete(result.as_ref().err().map(|e| e.code()));
         result
     }
+    async fn query_text_vectors(
+        &self,
+        request: Request<pb::QueryTextVectorsRequest>,
+    ) -> Result<Response<pb::QueryTextVectorsResponse>, Status> {
+        let mut in_flight = self.metrics.start("QueryTextVectors");
+        let result = self.inner.query_text_vectors(request).await;
+        in_flight.complete(result.as_ref().err().map(|e| e.code()));
+        if let Ok(response) = &result {
+            self.metrics
+                .query_results
+                .inc_by(response.get_ref().vectors.len() as u64);
+        }
+        result
+    }
+
     async fn query_vectors(
         &self,
         request: Request<pb::QueryVectorsRequest>,
@@ -107,6 +122,24 @@ impl VectorService for ObservedService {
     ) -> Result<Response<pb::MetadataKeysResponse>, Status> {
         let mut in_flight = self.metrics.start("UpdateMetadataKey");
         let result = self.inner.update_metadata_key(request).await;
+        in_flight.complete(result.as_ref().err().map(|e| e.code()));
+        result
+    }
+    async fn text_search_fields(
+        &self,
+        request: Request<pb::TextSearchFieldsRequest>,
+    ) -> Result<Response<pb::TextSearchFieldsResponse>, Status> {
+        let mut in_flight = self.metrics.start("TextSearchFields");
+        let result = self.inner.text_search_fields(request).await;
+        in_flight.complete(result.as_ref().err().map(|e| e.code()));
+        result
+    }
+    async fn update_text_search_fields(
+        &self,
+        request: Request<pb::UpdateTextSearchFieldsRequest>,
+    ) -> Result<Response<pb::TextSearchFieldsResponse>, Status> {
+        let mut in_flight = self.metrics.start("UpdateTextSearchFields");
+        let result = self.inner.update_text_search_fields(request).await;
         in_flight.complete(result.as_ref().err().map(|e| e.code()));
         result
     }

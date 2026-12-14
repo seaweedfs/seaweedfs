@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -349,13 +350,12 @@ func (vc *vidMap) addEcLocation(vid uint32, location Location) {
 // the same way: the volume is being learned again, and what a failed read set
 // aside is older. Callers must hold the write lock.
 //
-// If the URL is already present and the remote/local classification matches,
-// the entry is left untouched (same replica, same view). When the
-// classification flips -- e.g. a volume tiered to remote storage, or a
-// remote-backed replica restored locally -- the entry is rebuilt so
-// subsequent lookups pick up the new DataInRemote. The server reference key
-// only depends on the URL/grpc port, so it stays stable across the flip and
-// the refcount does not need to move.
+// If the URL is already present with the same flags, the entry is left
+// untouched (same replica, same view). When a flag flips -- e.g. a volume
+// tiered to remote storage, or one turned read-only -- the entry is rebuilt
+// and counts as learned now. The server reference key only depends on the
+// URL/grpc port, so it stays stable across the flip and the refcount does not
+// need to move.
 func (vc *vidMap) addLocationToMap(vid2Locations map[uint32]*locationsEntry, vid uint32, location Location) {
 	entry, found := vid2Locations[vid]
 	if !found || entry.state != entryLearned || entry.generation != vc.generation {
@@ -377,13 +377,11 @@ func (vc *vidMap) addLocationToMap(vid2Locations map[uint32]*locationsEntry, vid
 			if loc.DataInRemote == location.DataInRemote && loc.ReadOnly == location.ReadOnly && loc.ReadOnlyCanDelete == location.ReadOnlyCanDelete {
 				return
 			}
-			// A reader holds the slice GetLocations handed it after the lock
-			// was dropped, so the replacement is copied rather than written
-			// into the array underneath it.
 			updated := make([]Location, len(entry.locations))
 			copy(updated, entry.locations)
 			updated[i] = location
-			entry.locations = updated
+			vc.learned++
+			vid2Locations[vid] = &locationsEntry{locations: updated, generation: entry.generation, learnedAt: vc.learned}
 			return
 		}
 	}
@@ -527,8 +525,10 @@ func (vc *vidMap) dropSetAsideEntry(vid2Locations map[uint32]*locationsEntry, vi
 // addAnswer caches the locations a lookup answer reported for vid, as
 // addLocation does, unless a failed read has set aside locations of vid that
 // were learned after the lookup was asked, as marked by learnedSoFar. Those
-// are newer than the answer, and adding it would replace them. It reports
-// whether it cached the answer.
+// are newer than the answer, and adding it would replace them. Likewise a
+// location the entry learned since keeps what it learned, flags included, and
+// the answer only adds the locations it lacks. It reports whether it cached
+// the answer.
 func (vc *vidMap) addAnswer(vid uint32, locations []Location, asked uint64) bool {
 	vc.Lock()
 	defer vc.Unlock()
@@ -538,7 +538,14 @@ func (vc *vidMap) addAnswer(vid uint32, locations []Location, asked uint64) bool
 			return false
 		}
 	}
+	var learnedSince []Location
+	if entry, found := vc.vid2Locations[vid]; found && entry.state == entryLearned && entry.generation == vc.generation && entry.learnedAt > asked {
+		learnedSince = entry.locations
+	}
 	for _, location := range locations {
+		if slices.ContainsFunc(learnedSince, func(loc Location) bool { return loc.Url == location.Url }) {
+			continue
+		}
 		glog.V(4).Infof("+ volume id %d: %+v", vid, location)
 		vc.dropSetAsideEntry(vc.ecVid2Locations, vid, vc.learned)
 		vc.addLocationToMap(vc.vid2Locations, vid, location)
@@ -554,6 +561,40 @@ func (vc *vidMap) clear() {
 	vc.vid2Locations = make(map[uint32]*locationsEntry)
 	vc.ecVid2Locations = make(map[uint32]*locationsEntry)
 	vc.serverRefCount = make(map[string]int)
+}
+
+// serversLearnedIn returns the volume servers the locations learned in
+// generation name, regular and ec alike, and the map's current generation;
+// no servers once generation is no longer the current one.
+func (vc *vidMap) serversLearnedIn(generation uint64) (servers []pb.ServerAddress, current uint64) {
+	vc.RLock()
+	defer vc.RUnlock()
+	if generation != vc.generation {
+		return nil, vc.generation
+	}
+	seen := make(map[string]struct{})
+	for _, vid2Locations := range []map[uint32]*locationsEntry{vc.vid2Locations, vc.ecVid2Locations} {
+		for _, entry := range vid2Locations {
+			if entry.generation != generation {
+				continue
+			}
+			for _, loc := range entry.locations {
+				key := locationServerKey(loc)
+				if _, found := seen[key]; found || key == "" {
+					continue
+				}
+				seen[key] = struct{}{}
+				servers = append(servers, pb.ServerAddress(key))
+			}
+		}
+	}
+	return servers, generation
+}
+
+func (vc *vidMap) currentGeneration() uint64 {
+	vc.RLock()
+	defer vc.RUnlock()
+	return vc.generation
 }
 
 // reset starts a new generation, as when the master changes and everything it

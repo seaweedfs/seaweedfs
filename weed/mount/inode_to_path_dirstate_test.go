@@ -47,7 +47,7 @@ func TestDirStateIndexesStayInStep(t *testing.T) {
 		t.Error("a file landed in the directory index")
 	}
 
-	itp.MovePath("/a/sub", "/a/moved")
+	itp.MovePath("/a/sub", "/a/moved", 0)
 	checkDirIndexes(t, itp)
 	if itp.dirStateOf("/a/sub") != nil {
 		t.Error("pre-rename directory still indexed")

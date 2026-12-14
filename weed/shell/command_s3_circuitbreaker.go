@@ -36,11 +36,15 @@ func (c *commandS3CircuitBreaker) Help() string {
 	# add circuit breaker config for global
 	s3.circuitBreaker -global -type Count -actions Read,Write -values 500,200 -apply
 
-	# disable global config
+	# disable global config; this turns off the bucket limits too
 	s3.circuitBreaker -global -disable -apply
 
 	# add circuit breaker config for buckets x,y,z
 	s3.circuitBreaker -buckets x,y,z -type Count -actions Read,Write -values 200,100 -apply
+
+	# bucket limits apply only while the global config is enabled;
+	# enable it without a global limit of its own
+	s3.circuitBreaker -global -apply
 
 	# disable circuit breaker config of x
 	s3.circuitBreaker -buckets x -disable -apply

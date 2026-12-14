@@ -32,6 +32,14 @@ func (s3a *S3ApiServer) mkdirExclusive(parentDirectoryPath string, dirName strin
 
 }
 
+// mkdirIf creates the directory entry only while cond holds for the entry at
+// the path; a failed condition answers filer_pb.ErrPreconditionFailed.
+func (s3a *S3ApiServer) mkdirIf(parentDirectoryPath string, dirName string, cond *filer_pb.WriteCondition, fn func(entry *filer_pb.Entry)) error {
+
+	return filer_pb.MkdirIf(context.Background(), s3a, parentDirectoryPath, dirName, cond, fn)
+
+}
+
 // ensureObjectParent creates the directories from the bucket down to dir, the
 // directory a stored object entry lives in, that are missing: the filer stores
 // an entry before its parent directories, so a create that failed on a parent

@@ -59,6 +59,65 @@ class VectorInstallerTest(unittest.TestCase):
                 self.assertEqual((dest / name).read_bytes(), contents)
 
 
+class ZipWithoutUnzipTest(unittest.TestCase):
+    """Git for Windows does not always ship unzip, so the zip assets must extract without it."""
+    shell = VectorInstallerTest.shell
+
+    def path_without(self, directory, names):
+        """A PATH linking every program on PATH except names."""
+        if os.name == 'nt':
+            # Links would be copies there; run only where unzip is already absent.
+            if self.shell('command -v unzip').returncode == 0:
+                self.skipTest('unzip is on PATH and cannot be hidden on Windows')
+            return os.environ['PATH']
+        shim = directory / 'path'
+        shim.mkdir()
+        for entry in os.environ.get('PATH', '').split(os.pathsep):
+            if not os.path.isdir(entry):
+                continue
+            for name in os.listdir(entry):
+                program = os.path.join(entry, name)
+                if name in names or (shim / name).exists() or not os.access(program, os.X_OK) \
+                        or os.path.isdir(program):
+                    continue
+                (shim / name).symlink_to(program)
+        return shim.as_posix()
+
+    def install(self, component, member, installed_name, hidden):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            archive = directory / 'asset.zip'
+            with zipfile.ZipFile(archive, 'w') as output:
+                output.writestr(f'dir/{member}', b'zip fixture')
+            dest = directory / 'bin'
+            result = self.shell('download() { cp "$ARCHIVE" "$2"; }; VERSION=test; '
+                                'INSTALL_DIR="$DEST"; install_component "$TARGET" windows amd64',
+                                ARCHIVE=archive.as_posix(), DEST=dest.as_posix(), TARGET=component,
+                                PATH=self.path_without(directory, hidden))
+            installed = dest / installed_name
+            installed = installed.read_bytes() if installed.exists() else None
+            return result, installed
+
+    def test_extracts_with_fallback(self):
+        # Members as the release workflows package them.
+        for component, member, name in [('weed', 'weed.exe', 'weed.exe'),
+                                        ('vector', 'weed-vector.exe', 'weed-vector.exe'),
+                                        ('volume-rust', 'weed-volume-normal.exe', 'weed-volume.exe')]:
+            with self.subTest(component=component):
+                result, installed = self.install(component, member, name, {'unzip'})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(installed, b'zip fixture')
+
+    def test_reports_missing_extractors(self):
+        if os.name == 'nt':
+            self.skipTest('PowerShell cannot be hidden on Windows')
+        hidden = {'unzip', 'bsdtar', 'tar', 'powershell', 'pwsh', 'python3', 'python'}
+        result, installed = self.install('vector', 'weed-vector.exe', 'weed-vector.exe', hidden)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIsNone(installed)
+        self.assertIn('Could not extract weed-vector_windows_amd64.zip', result.stderr)
+
+
 class EnterpriseInstallerTest(unittest.TestCase):
     shell = VectorInstallerTest.shell
 

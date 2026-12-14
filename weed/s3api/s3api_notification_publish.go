@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -9,10 +10,12 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mq/offset"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -213,7 +216,7 @@ func (s3a *S3ApiServer) publishObjectEvent(r *http.Request, events ...s3notifica
 		if len(matches) == 0 {
 			continue
 		}
-		event.Region = s3tables.DefaultRegion
+		event.Region = cmp.Or(s3a.option.Region, s3tables.DefaultRegion)
 		event.BucketOwner = config.Owner
 		event.Principal = notificationPrincipal(r)
 		event.SourceIP = s3err.RemoteIP(r)
@@ -237,6 +240,15 @@ func (s3a *S3ApiServer) publishObjectEvent(r *http.Request, events ...s3notifica
 		}
 	}
 	s3a.notificationPublisher.Publish(r.Context(), messages)
+}
+
+// publishObjectUpdate publishes name for an object whose tags, ACL or retention
+// changed in place; entry is the object as stored after the change.
+func (s3a *S3ApiServer) publishObjectUpdate(r *http.Request, name, bucket, object, versionId string, entry *filer_pb.Entry, logTsNs int64) {
+	s3a.publishObjectEvent(r, s3notification.Event{
+		Name: name, Bucket: bucket, Key: object, Size: int64(filer.FileSize(entry)), ETag: s3a.getObjectETag(entry),
+		VersionID: resolvedSourceVersionId(versionId, entry), LogTsNs: logTsNs,
+	})
 }
 
 // notificationPrincipal is the authenticated identity, never a request

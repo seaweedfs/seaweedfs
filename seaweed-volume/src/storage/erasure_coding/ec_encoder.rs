@@ -39,8 +39,12 @@ pub fn write_ec_files(
     let idx_base = volume_file_name(idx_dir, collection, volume_id);
     let idx_path = format!("{}.idx", idx_base);
 
-    // Create sorted .ecx from .idx
-    write_sorted_ecx_from_idx(&idx_path, &format!("{}.ecx", base))?;
+    // The .ecx is staged now and renamed into place only after the shards
+    // are synced: the loader drops shards that have no .ecx while the .dat is
+    // still there, so a crash mid-encode never leaves a mountable set.
+    let ecx_path = format!("{}.ecx", base);
+    let staged_ecx_path = format!("{}.tmp", ecx_path);
+    write_sorted_ecx_from_idx(&idx_path, &staged_ecx_path)?;
 
     // Encode .dat into shards
     let dat_file = File::open(&dat_path)?;
@@ -83,10 +87,15 @@ pub fn write_ec_files(
         },
     )?;
 
-    // Close all shards
     for shard in &mut shards {
+        shard.try_clone_file()?.sync_all()?;
         shard.close();
     }
+    if let Some(shard) = shards.first() {
+        crate::storage::volume::fsync_dir(&shard.file_name())?;
+    }
+    std::fs::rename(&staged_ecx_path, &ecx_path)?;
+    crate::storage::volume::fsync_dir(&ecx_path)?;
 
     // Write the generation-0 bitrot sidecar (`<base>.ecsum`). Finalizing each
     // builder yields covered_size (== total bytes written to that shard) and
@@ -149,13 +158,14 @@ pub fn uniform_block_size(dat_file_size: i64, data_shards: usize) -> i64 {
 /// shards for the same volume may be spread across disks.
 /// Rebuild EC shard files from the surviving shards.
 ///
-/// `missing_shard_ids` are shards absent everywhere: each is written at
+/// `missing_shard_ids` are shards absent everywhere, published at
 /// `dir/<base>.ecNN`. `corrupt_shard_paths` are present shards the caller
-/// reclassified as corrupt (a bitrot sidecar mismatch or zero-size residue):
-/// each is written to `<discovered path>.rebuilding` and atomically renamed
-/// over the corrupt original only after every output verifies, so a failed
-/// rebuild leaves the untouched original rather than a half-written file —
-/// mirrors Go's `generateMissingEcFiles`. When `protection` is the volume's
+/// reclassified as corrupt (a bitrot sidecar mismatch or zero-size residue),
+/// published over their discovered path. Every output is written to
+/// `<final path>.rebuilding` and atomically renamed into place only after
+/// every output verifies, so a failed or interrupted rebuild leaves neither a
+/// half-written shard nor a changed original — mirrors Go's
+/// `generateMissingEcFiles`. When `protection` is the volume's
 /// generation-0 sidecar, every regenerated shard is verified against it
 /// before publish: a mismatch means the sidecar is stale, and the rebuild
 /// fails closed by removing its outputs instead of blessing wrong bytes.
@@ -243,10 +253,31 @@ pub fn rebuild_ec_files(
         ));
     }
 
-    // Create output files: a genuinely-absent shard is written at its final
-    // path; a reclassified-corrupt shard goes to a temp file beside its
-    // discovered path and is renamed over the original after verification.
-    // (final_path, write_path, file) — write_path differs only for corrupt.
+    // Removes every generated temp output on a failed rebuild, so no
+    // unverified bytes are published: a reclassified-corrupt shard's untouched
+    // original is left in place and a genuinely-missing shard returns to
+    // missing. Mirrors Go's cleanupRebuildOutputs.
+    let cleanup_outputs = |mut outputs: Vec<Option<(String, String, Option<File>)>>| {
+        let write_paths: Vec<String> = outputs
+            .iter_mut()
+            .flatten()
+            .map(|slot| {
+                // Take the handle so it closes before the unlink — Windows
+                // refuses to remove an open file.
+                let _ = slot.2.take();
+                slot.1.clone()
+            })
+            .collect();
+        drop(outputs);
+        for p in write_paths {
+            let _ = std::fs::remove_file(p);
+        }
+    };
+
+    // Create output files: every rebuilt shard goes to a temp file beside its
+    // final path (its shard name for a genuinely-absent shard, the discovered
+    // path for a reclassified-corrupt one) and is renamed into place after
+    // verification. (final_path, write_path, file)
     let mut outputs: Vec<Option<(String, String, Option<File>)>> =
         (0..total_shards).map(|_| None).collect();
     let create_output = |path: &str| -> io::Result<File> {
@@ -269,11 +300,14 @@ pub fn rebuild_ec_files(
             volume_file_name(dir, collection, volume_id),
             i
         );
-        outputs[idx] = Some((
-            final_path.clone(),
-            final_path.clone(),
-            Some(create_output(&final_path)?),
-        ));
+        let write_path = format!("{}.rebuilding", final_path);
+        match create_output(&write_path) {
+            Ok(f) => outputs[idx] = Some((final_path, write_path, Some(f))),
+            Err(e) => {
+                cleanup_outputs(outputs);
+                return Err(e);
+            }
+        }
     }
     for &(i, ref corrupt_path) in corrupt_shard_paths {
         let idx = i as usize;
@@ -281,34 +315,14 @@ pub fn rebuild_ec_files(
             continue;
         }
         let write_path = format!("{}.rebuilding", corrupt_path);
-        outputs[idx] = Some((
-            corrupt_path.clone(),
-            write_path.clone(),
-            Some(create_output(&write_path)?),
-        ));
-    }
-
-    // Removes every generated output on a failed fail-closed rebuild: temp
-    // replacements AND genuinely-missing shards written at their final path,
-    // so no unverified bytes are published. A reclassified-corrupt shard's
-    // untouched original (at final_path, distinct from its write_path) is left
-    // in place. Mirrors Go's cleanupRebuildOutputs.
-    let cleanup_outputs = |mut outputs: Vec<Option<(String, String, Option<File>)>>| {
-        let write_paths: Vec<String> = outputs
-            .iter_mut()
-            .flatten()
-            .map(|slot| {
-                // Take the handle so it closes before the unlink — Windows
-                // refuses to remove an open file.
-                let _ = slot.2.take();
-                slot.1.clone()
-            })
-            .collect();
-        drop(outputs);
-        for p in write_paths {
-            let _ = std::fs::remove_file(p);
+        match create_output(&write_path) {
+            Ok(f) => outputs[idx] = Some((corrupt_path.clone(), write_path, Some(f))),
+            Err(e) => {
+                cleanup_outputs(outputs);
+                return Err(e);
+            }
         }
-    };
+    }
 
     let block_size = ERASURE_CODING_SMALL_BLOCK_SIZE;
     let mut remaining = shard_size;
@@ -414,9 +428,9 @@ pub fn rebuild_ec_files(
         }
     }
 
-    // Flush and close every output, then atomically move reclassified-corrupt
-    // rebuilds over their originals — the rename lands only after all writes
-    // and the sidecar verification above have succeeded.
+    // Flush and close every output, then atomically move each rebuilt shard
+    // into place — the rename lands only after all writes and the sidecar
+    // verification above have succeeded.
     for slot in outputs.iter_mut().flatten() {
         if let Some(f) = slot.2.as_mut() {
             if let Err(e) = f.sync_all() {
@@ -425,22 +439,36 @@ pub fn rebuild_ec_files(
             }
         }
     }
-    drop(outputs);
-    for &(i, ref corrupt_path) in corrupt_shard_paths {
-        if (i as usize) >= total_shards {
-            continue;
-        }
-        let write_path = format!("{}.rebuilding", corrupt_path);
-        if let Err(e) = std::fs::rename(&write_path, corrupt_path) {
+    let publish: Vec<(usize, String, String)> = outputs
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, slot)| {
+            slot.as_mut().map(|s| {
+                let _ = s.2.take();
+                (i, s.0.clone(), s.1.clone())
+            })
+        })
+        .collect();
+    for (i, final_path, write_path) in &publish {
+        if let Err(e) = std::fs::rename(write_path, final_path) {
+            cleanup_outputs(outputs);
             return Err(io::Error::new(
                 e.kind(),
                 format!(
-                    "bitrot: replace corrupt shard {} ({} -> {}): {}",
-                    i, write_path, corrupt_path, e
+                    "publish rebuilt shard {} ({} -> {}): {}",
+                    i, write_path, final_path, e
                 ),
             ));
         }
+        if let Err(e) = crate::storage::volume::fsync_dir(final_path) {
+            cleanup_outputs(outputs);
+            return Err(io::Error::new(
+                e.kind(),
+                format!("publish rebuilt shard {}: {}", i, e),
+            ));
+        }
     }
+    drop(outputs);
 
     // Close input shards
     for shard in &mut shards {
@@ -626,6 +654,7 @@ pub(crate) fn write_sorted_ecx_from_idx(idx_path: &str, ecx_path: &str) -> io::R
     for &(key, offset, size) in &entries {
         idx::write_index_entry(&mut ecx_file, key, offset, size)?;
     }
+    ecx_file.sync_all()?;
 
     Ok(())
 }
@@ -1144,6 +1173,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_encode_publishes_staged_ecx() {
+        let tmp = make_volume_with_needles(5);
+        let dir = tmp.path().to_str().unwrap();
+        write_ec_files(dir, dir, "", VolumeId(1), 10, 4).unwrap();
+
+        let idx_len = std::fs::metadata(format!("{}/1.idx", dir)).unwrap().len();
+        assert_eq!(
+            std::fs::metadata(format!("{}/1.ecx", dir)).unwrap().len(),
+            idx_len
+        );
+        assert!(!std::path::Path::new(&format!("{}/1.ecx.tmp", dir)).exists());
+    }
+
+    #[test]
+    fn test_encode_failure_leaves_ecx_unpublished() {
+        let tmp = make_volume_with_needles(5);
+        let dir = tmp.path().to_str().unwrap();
+        std::fs::remove_file(format!("{}/1.dat", dir)).unwrap();
+
+        assert!(write_ec_files(dir, dir, "", VolumeId(1), 10, 4).is_err());
+        assert!(!std::path::Path::new(&format!("{}/1.ecx", dir)).exists());
+    }
+
     // encode_sample_volume writes a small volume and EC-encodes it, returning
     // the dir path so a test can drop/truncate shards and rebuild.
     fn encode_sample_volume(tmp: &TempDir) -> String {
@@ -1196,6 +1249,56 @@ mod tests {
         std::fs::remove_file(format!("{}/1.ec07", dir)).unwrap();
         let res = rebuild_ec_files(&dir, "", VolumeId(1), &[7], &[], 10, 4, &[], None);
         assert!(res.is_err(), "truncated input shard must abort the rebuild");
+        assert_no_rebuild_output(&dir, 7);
+    }
+
+    fn assert_no_rebuild_output(dir: &str, shard_id: u32) {
+        for p in [
+            format!("{}/1.ec{:02}", dir, shard_id),
+            format!("{}/1.ec{:02}.rebuilding", dir, shard_id),
+        ] {
+            assert!(
+                !std::path::Path::new(&p).exists(),
+                "failed rebuild left {} behind",
+                p
+            );
+        }
+    }
+
+    // When creating a later output fails, the outputs already created must be
+    // removed too, so nothing is left under the missing shard's name.
+    #[test]
+    fn test_rebuild_ec_files_output_create_failure_leaves_no_missing_shard() {
+        let tmp = TempDir::new().unwrap();
+        let dir = encode_sample_volume(&tmp);
+
+        std::fs::remove_file(format!("{}/1.ec07", dir)).unwrap();
+        let emptied = format!("{}/1.ec09", dir);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&emptied)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        std::fs::create_dir(format!("{}.rebuilding", emptied)).unwrap();
+
+        let res = rebuild_ec_files(
+            &dir,
+            "",
+            VolumeId(1),
+            &[7],
+            &[(9, emptied.clone())],
+            10,
+            4,
+            &[],
+            None,
+        );
+        assert!(
+            res.is_err(),
+            "an output that cannot be created must fail the rebuild"
+        );
+        assert_no_rebuild_output(&dir, 7);
+        assert_eq!(std::fs::metadata(&emptied).unwrap().len(), 0);
     }
 
     // Happy path: dropping a shard and rebuilding it from the rest must succeed
@@ -1215,6 +1318,10 @@ mod tests {
         assert!(
             std::fs::metadata(&dropped).unwrap().len() > 0,
             "rebuilt shard should be non-empty"
+        );
+        assert!(
+            !std::path::Path::new(&format!("{}.rebuilding", dropped)).exists(),
+            "staging file left behind"
         );
     }
 

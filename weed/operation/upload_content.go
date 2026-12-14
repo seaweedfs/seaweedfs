@@ -71,7 +71,8 @@ type UploadOption struct {
 	// a body still unsent past it is cut as back-pressure. Gateways that hold a
 	// client's chunk buffers set it (S3 chunk uploads, the filer's chunk loop);
 	// other callers (mount, filer.sync, filer.copy, UploadWithRetry) keep the
-	// stall watchdog only.
+	// stall watchdog, and the no-progress bound (uploadNoProgressTimeout) when
+	// their ctx has no deadline.
 	BodyDeadline bool
 
 	// stallWatchdogDisarmed turns the watchdog off for this upload's later
@@ -149,6 +150,7 @@ type uploadStatusError struct {
 	expiredBeforeAppend bool
 	stalled             bool // the stall watchdog or the body deadline cancelled this attempt's request
 	deadlineCut         bool // the body deadline, not the watchdog, made that cut
+	noProgress          bool // the no-progress bound cancelled this attempt's request: the holder stopped taking the body
 	err                 error
 }
 
@@ -494,6 +496,12 @@ func (uploader *Uploader) retriedUploadData(ctx context.Context, prepared *prepa
 			if statusErr.StatusCode == http.StatusConflict || (statusErr.StatusCode == http.StatusUnauthorized && statusErr.expiredBeforeAppend && !util_http.IsProxyChunkUrl(option.UploadUrl)) {
 				return nil, err
 			}
+			// A holder that stopped taking the body is not asked again: a
+			// fresh conn reaches the same stopped process. The caller's
+			// reassign loop moves the chunk to another volume instead.
+			if statusErr.noProgress {
+				return nil, err
+			}
 			if statusErr.stalled {
 				option.stallWatchdogDisarmed = true
 			}
@@ -771,7 +779,28 @@ func (uploader *Uploader) upload_content(ctx context.Context, fillBufferFunction
 	var curBodySentAt atomic.Pointer[atomic.Int64]
 	bodySentAt := &atomic.Int64{}
 	curBodySentAt.Store(bodySentAt)
-	req.Body = &watchdogBody{ReadCloser: req.Body, sentAt: bodySentAt}
+	// progressAt is when, on uploadClock, the transport last took a piece of
+	// the body, 0 until it starts on it.
+	var curProgressAt atomic.Pointer[atomic.Int64]
+	progressAt := &atomic.Int64{}
+	curProgressAt.Store(progressAt)
+	req.Body = &watchdogBody{ReadCloser: req.Body, sentAt: bodySentAt, progressAt: progressAt}
+	// The transport sends a fresh copy of the body by itself when a pooled
+	// conn fails before it wrote anything, and so does a redirect: the copy is
+	// a new send of the body, which the watches follow from here.
+	getBody := req.GetBody
+	if getBody != nil {
+		req.GetBody = func() (io.ReadCloser, error) {
+			rc, err := getBody()
+			if err != nil {
+				return nil, err
+			}
+			sentAt, progressAt := &atomic.Int64{}, &atomic.Int64{}
+			curProgressAt.Store(progressAt)
+			curBodySentAt.Store(sentAt)
+			return &watchdogBody{ReadCloser: rc, sentAt: sentAt, progressAt: progressAt}, nil
+		}
+	}
 	mark, hostWasFast := uploader.fastUploadHosts.Load(req.URL.Host)
 	hostWasFast = hostWasFast && !option.stallWatchdogDisarmed && time.Since(time.Unix(0, mark.(fastHostMark).at)) < fastUploadHostMemory
 	stallFired := func() {
@@ -836,15 +865,84 @@ func (uploader *Uploader) upload_content(ctx context.Context, fillBufferFunction
 	bodyTimer := armBodyDeadline(bodySentAt)
 	defer func() { stopBodyDeadline(bodyTimer) }()
 
+	// The no-progress bound ends a send that nothing else would: once the
+	// transport has started on the body, a holder that takes no more of it
+	// for uploadNoProgressTimeout is not reading it, typically a stopped
+	// process whose kernel still accepts and acknowledges. The conn has no
+	// write deadline, and the response header timeout only starts once the
+	// body is sent, so without an armed watchdog (an unproven host, or a retry
+	// after it fired), a body deadline or a ctx deadline the send blocks for
+	// good. A link that keeps taking the body, one transport read at a time,
+	// is not cut by it, and connecting stays the dialer's to bound. A caller
+	// that put a deadline on ctx keeps its own.
+	noProgressTimeout := uploadNoProgressTimeout
+	_, ctxBounded := ctx.Deadline()
+	var cutForNoProgress atomic.Bool
+	// watchProgress applies the bound to the sends of the body during one Do;
+	// they end, and the returned stop is due, when Do returns. Once stop
+	// returns, the watch either cut the attempt or never will.
+	watchProgress := func() (stop func()) {
+		if ctxBounded {
+			return func() {}
+		}
+		done, exited := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(exited)
+			wait := time.NewTimer(noProgressTimeout)
+			defer wait.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-wait.C:
+				}
+				if curBodySentAt.Load().Load() != 0 {
+					// Sent; the response header timeout bounds the wait now,
+					// unless a fresh copy of the body goes out.
+					wait.Reset(noProgressTimeout)
+					continue
+				}
+				last := curProgressAt.Load().Load()
+				if last == 0 {
+					wait.Reset(noProgressTimeout)
+					continue
+				}
+				if idle := time.Duration(uploadClockNow() - last); idle < noProgressTimeout {
+					wait.Reset(noProgressTimeout - idle)
+					continue
+				}
+				if uploadDone.CompareAndSwap(false, true) {
+					cutForNoProgress.Store(true)
+					glog.WarningfCtx(ctx, "upload %d bytes to %s: no more of the body taken for %v, cancelling", originalDataSize, option.UploadUrl, noProgressTimeout)
+					cancelUpload()
+				}
+				return
+			}
+		}()
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				close(done)
+				<-exited
+			})
+		}
+	}
+
 	// print("+")
 	started := time.Now()
+	stopProgress := watchProgress()
+	defer func() { stopProgress() }()
 	resp, post_err := uploader.httpClient.Do(req)
 	// A response, or a failure, ends the send: from here the wait is the
 	// server's, bounded by the transport's response header timeout.
+	stopProgress()
 	stopBodyDeadline(bodyTimer)
 	defer util_http.CloseResponse(resp)
 	if post_err != nil {
+		// The three ways a pooled conn the server has closed can fail: which
+		// one depends on when its close reached this side.
 		if strings.Contains(post_err.Error(), "connection reset by peer") ||
+			strings.Contains(post_err.Error(), "broken pipe") ||
 			strings.Contains(post_err.Error(), "use of closed network connection") {
 			glog.V(1).InfofCtx(ctx, "repeat error upload request %s: %v", option.UploadUrl, post_err)
 			stats.FilerHandlerCounter.WithLabelValues(stats.RepeatErrorUploadContent).Inc()
@@ -857,8 +955,10 @@ func (uploader *Uploader) upload_content(ctx context.Context, fillBufferFunction
 			// retriedUploadData loop reissue the request with a fresh body —
 			// retrying here with a consumed body would mask the original
 			// "connection reset" error with a misleading "Body length 0".
-			if req.GetBody != nil {
-				if newBody, gbErr := req.GetBody(); gbErr == nil {
+			if getBody != nil {
+				if newBody, gbErr := getBody(); gbErr == nil {
+					progressAt = &atomic.Int64{}
+					curProgressAt.Store(progressAt)
 					bodySentAt = &atomic.Int64{}
 					curBodySentAt.Store(bodySentAt)
 					started = time.Now()
@@ -868,8 +968,12 @@ func (uploader *Uploader) upload_content(ctx context.Context, fillBufferFunction
 					if !uploadDone.Load() {
 						bodyTimer = armBodyDeadline(bodySentAt)
 					}
-					req.Body = &watchdogBody{ReadCloser: newBody, sentAt: bodySentAt}
+					if !uploadDone.Load() {
+						stopProgress = watchProgress()
+					}
+					req.Body = &watchdogBody{ReadCloser: newBody, sentAt: bodySentAt, progressAt: progressAt}
 					resp, post_err = uploader.httpClient.Do(req)
+					stopProgress()
 					stopBodyDeadline(bodyTimer)
 					defer util_http.CloseResponse(resp)
 				} else {
@@ -883,7 +987,8 @@ func (uploader *Uploader) upload_content(ctx context.Context, fillBufferFunction
 	if post_err != nil {
 		stats.UploadErrorCounter.WithLabelValues("0").Inc()
 		cut := reqCtx.Err() != nil && ctx.Err() == nil
-		return nil, &uploadStatusError{StatusCode: 0, stalled: cut, deadlineCut: cut && cutByBodyDeadline.Load(), err: fmt.Errorf("upload %s %d bytes to %v: %v", option.Filename, originalDataSize, option.UploadUrl, post_err)}
+		noProgress := cut && cutForNoProgress.Load()
+		return nil, &uploadStatusError{StatusCode: 0, stalled: cut && !noProgress, deadlineCut: cut && cutByBodyDeadline.Load(), noProgress: noProgress, err: fmt.Errorf("upload %s %d bytes to %v: %v", option.Filename, originalDataSize, option.UploadUrl, post_err)}
 	}
 	// Rate is bounded by elapsed-to-response: the server cannot answer before
 	// the body lands, so this can only understate link speed — a drain-time
@@ -999,6 +1104,15 @@ var (
 	uploadBodyMinBytesPerSec int64 = 1 << 20
 )
 
+// uploadNoProgressTimeout is how long an upload whose ctx has no deadline may
+// go without the transport taking any more of its body, once it has started
+// on it. It equals the transport's response header timeout, which bounds the
+// wait for the answer once the body is sent, and it stays far above the
+// longest a volume server parks a body before it answers 503
+// (volumeClientUploadWaitCap, 5s), also through a filer chunk proxy, which
+// streams the body on without parking it.
+var uploadNoProgressTimeout = 30 * time.Second
+
 // uploadBodyDeadline is the most an opted-in upload's body of size bytes may
 // take to send, proven host or not: the floor plus the time the body needs at
 // uploadBodyMinBytesPerSec. A body still unsent past it holds the caller's
@@ -1018,15 +1132,30 @@ func uploadObservedBps(size int64, elapsed time.Duration) int64 {
 	return int64(float64(size) / elapsed.Seconds())
 }
 
+// uploadClock is the origin body progress is timed from: a duration since it
+// carries Go's monotonic reading, which a wall clock step cannot move.
+var uploadClock = time.Now()
+
+// uploadClockNow is the time since uploadClock in nanoseconds, never 0, which
+// stands for no progress yet.
+func uploadClockNow() int64 {
+	return int64(time.Since(uploadClock)) + 1
+}
+
 // watchdogBody records when the transport drains the request body: before that
-// a stuck send blames the conn; after it the wait is the server's.
+// a stuck send blames the conn; after it the wait is the server's. It also
+// records when the transport last took a piece of it.
 type watchdogBody struct {
 	io.ReadCloser
-	sentAt *atomic.Int64
+	sentAt     *atomic.Int64
+	progressAt *atomic.Int64
 }
 
 func (b *watchdogBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.progressAt.Store(uploadClockNow())
+	}
 	if err == io.EOF {
 		b.sentAt.Store(time.Now().UnixNano())
 	}

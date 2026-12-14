@@ -328,18 +328,18 @@ func DetermineSSECCopyStrategy(srcMetadata map[string][]byte, copySourceKey *SSE
 
 // MapSSECErrorToS3Error maps SSE-C custom errors to S3 API error codes
 func MapSSECErrorToS3Error(err error) s3err.ErrorCode {
-	switch err {
-	case ErrInvalidEncryptionAlgorithm:
+	switch {
+	case errors.Is(err, ErrInvalidEncryptionAlgorithm):
 		return s3err.ErrInvalidEncryptionAlgorithm
-	case ErrInvalidEncryptionKey:
+	case errors.Is(err, ErrInvalidEncryptionKey):
 		return s3err.ErrInvalidEncryptionKey
-	case ErrSSECustomerKeyMD5Mismatch:
+	case errors.Is(err, ErrSSECustomerKeyMD5Mismatch):
 		return s3err.ErrSSECustomerKeyMD5Mismatch
-	case ErrSSECustomerKeyMissing:
+	case errors.Is(err, ErrSSECustomerKeyMissing):
 		return s3err.ErrSSECustomerKeyMissing
-	case ErrSSECustomerKeyNotNeeded:
+	case errors.Is(err, ErrSSECustomerKeyNotNeeded):
 		return s3err.ErrSSECustomerKeyNotNeeded
-	case ErrSSECNotSupportedFIPS140:
+	case errors.Is(err, ErrSSECNotSupportedFIPS140):
 		return s3err.ErrNotImplemented
 	default:
 		return s3err.ErrInvalidRequest

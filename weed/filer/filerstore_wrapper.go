@@ -133,6 +133,26 @@ func (fsw *FilerStoreWrapper) listsInNameOrder(dirPath util.FullPath) bool {
 	return !ok || !u.ListsUnordered()
 }
 
+// defaultStoreHoldsTree reports whether the default store holds path and
+// every path under it: no path-specific store serves path or a subtree of it.
+func (fsw *FilerStoreWrapper) defaultStoreHoldsTree(path util.FullPath) bool {
+	if !fsw.hasPathSpecificStore {
+		return true
+	}
+	if fsw.getActualStore(path) != fsw.defaultStore {
+		return false
+	}
+	under := strings.TrimSuffix(string(path), "/") + "/"
+	holds := true
+	fsw.pathToStore.Walk(func(prefix []byte, _ string) bool {
+		if strings.HasPrefix(string(prefix), under) {
+			holds = false
+		}
+		return true
+	})
+	return holds
+}
+
 // SameActualStore reports whether two paths resolve to the same underlying
 // store. When path-specific stores are configured, different subtrees may
 // be served by different backends.
@@ -487,13 +507,19 @@ func (fsw *FilerStoreWrapper) prefixFilterEntries(ctx context.Context, dirPath u
 		return actualStore.ListDirectoryEntries(ctx, dirPath, startFileName, includeStartFile, limit, eachEntryFunc)
 	}
 
+	orderedByName := fsw.listsInNameOrder(dirPath)
+	// An unordered store may have to be read to its end, so read it in full pages.
+	scanLimit := limit
+	if !orderedByName {
+		scanLimit = max(limit, PaginationSize)
+	}
 	// lastFileName must stay at the last name delivered to eachEntryFunc; the
 	// raw scan cursor runs ahead over non-matching names and cannot be returned.
 	count := int64(0)
 	scanName, scanInclusive := startFileName, includeStartFile
 	for count < limit {
 		var page []*Entry
-		if scanName, err = actualStore.ListDirectoryEntries(ctx, dirPath, scanName, scanInclusive, limit, func(entry *Entry) (bool, error) {
+		if scanName, err = actualStore.ListDirectoryEntries(ctx, dirPath, scanName, scanInclusive, scanLimit, func(entry *Entry) (bool, error) {
 			page = append(page, entry)
 			return true, nil
 		}); err != nil {
@@ -518,7 +544,8 @@ func (fsw *FilerStoreWrapper) prefixFilterEntries(ctx context.Context, dirPath u
 				return
 			}
 		}
-		if scanName >= prefix && !strings.HasPrefix(scanName, prefix) {
+		// A store that pages by path hash can still have matches on later pages.
+		if orderedByName && scanName >= prefix && !strings.HasPrefix(scanName, prefix) {
 			return
 		}
 	}
@@ -558,6 +585,17 @@ func (fsw *FilerStoreWrapper) refusesConflictingCommits(path util.FullPath) bool
 func (fsw *FilerStoreWrapper) overwritesAtOnce(path util.FullPath) bool {
 	overwriting, ok := fsw.defaultStore.(OverwritingStore)
 	return ok && overwriting.OverwritesAtOnce() && fsw.getActualStore(path) == fsw.defaultStore
+}
+
+// expiredLeftoverStore returns the default store when a row of it that expires
+// on its own can leave part of an entry behind (ExpiredLeftoverStore) and it
+// holds the entry at path, and nil otherwise.
+func (fsw *FilerStoreWrapper) expiredLeftoverStore(path util.FullPath) ExpiredLeftoverStore {
+	leaving, ok := fsw.defaultStore.(ExpiredLeftoverStore)
+	if !ok || fsw.getActualStore(path) != fsw.defaultStore {
+		return nil
+	}
+	return leaving
 }
 
 func (fsw *FilerStoreWrapper) BeginTransaction(ctx context.Context) (context.Context, error) {

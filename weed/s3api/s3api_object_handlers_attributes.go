@@ -173,8 +173,10 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 					return
 				}
 			} else if errors.Is(versionsErr, filer_pb.ErrNotFound) {
+				// The null version, kept at the key's own path, as GET resolves it: a
+				// "dir/" key needs its marker there, a key without the slash an object.
 				regularEntry, regularErr := s3a.getObjectEntryRoutedByKey(bucket, normalizedObject)
-				if regularErr == nil && regularEntry != nil {
+				if regularErr == nil && isNullVersionObject(regularEntry, normalizedObject) {
 					entry = regularEntry
 					targetVersionId = "null"
 				} else {
@@ -217,6 +219,15 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 			return
 		}
+		if entry != nil {
+			if err := checkKeyEntry(entry, object); errors.Is(err, errDirectoryKeyHoldsObject) {
+				// "dir/" is the directory the object "dir" has other keys
+				// under, and answers as its HEAD does, not with that object.
+				entry = bareDirectoryView(entry)
+			} else if err != nil {
+				entry = nil
+			}
+		}
 		if entry == nil {
 			s3err.WriteErrorResponse(w, r, s3err.ErrNoSuchKey)
 			return
@@ -244,11 +255,7 @@ func (s3a *S3ApiServer) GetObjectAttributesHandler(w http.ResponseWriter, r *htt
 	// Evaluate conditional headers against the resolved entry (after version resolution)
 	// This ensures conditions are checked against the correct version, not always the latest
 	if s3a.hasConditionalHeaders(r) {
-		headers, errCode := parseConditionalHeaders(r)
-		if errCode != s3err.ErrNone {
-			s3err.WriteErrorResponse(w, r, errCode)
-			return
-		}
+		headers := parseConditionalHeadersForReads(r)
 		result := s3a.validateConditionalHeadersForReads(r, headers, entry, bucket, object)
 		if result.ErrorCode != s3err.ErrNone {
 			glog.V(3).Infof("GetObjectAttributesHandler: Conditional header check failed for %s/%s with error %v", bucket, object, result.ErrorCode)

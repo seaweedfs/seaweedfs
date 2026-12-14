@@ -15,7 +15,9 @@ import (
 
 	"golang.org/x/net/webdav"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -198,10 +200,13 @@ func TestWriteRecordsContentMd5(t *testing.T) {
 // volume server, and the last UpdateEntry is kept
 type uploadFiler struct {
 	createRecordingFiler
-	volume   string // host:port of the stand-in volume server
-	existing map[string]*filer_pb.Entry
-	mu       sync.Mutex
-	updated  *filer_pb.Entry
+	volume         string // host:port of the stand-in volume server
+	volumeGrpcPort uint32
+	existing       map[string]*filer_pb.Entry
+	mu             sync.Mutex
+	updated        *filer_pb.Entry
+	assigned       int
+	beforeUpdate   func() // another writer stores the path just before an update
 }
 
 func (f *uploadFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -211,13 +216,39 @@ func (f *uploadFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.Lo
 	return f.createRecordingFiler.LookupDirectoryEntry(ctx, req)
 }
 
-func (f *uploadFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
-	return &filer_pb.AssignVolumeResponse{FileId: "1,0000000100001234", Location: &filer_pb.Location{Url: f.volume}}, nil
+// uploadFid is the file id of the nth chunk an uploadFiler assigns
+func uploadFid(n int) string {
+	return fmt.Sprintf("1,%08x00001234", n)
 }
 
-func (f *uploadFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+func (f *uploadFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	f.mu.Lock()
+	f.assigned++
+	fid := uploadFid(f.assigned)
+	f.mu.Unlock()
+	return &filer_pb.AssignVolumeResponse{FileId: fid, Location: &filer_pb.Location{Url: f.volume}}, nil
+}
+
+func (f *uploadFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	resp := &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{}}
+	for _, vid := range req.VolumeIds {
+		resp.LocationsMap[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: f.volume, GrpcPort: f.volumeGrpcPort}}}
+	}
+	return resp, nil
+}
+
+func (f *uploadFiler) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.beforeUpdate != nil {
+		f.beforeUpdate()
+	}
+	for _, clause := range req.GetCondition().GetClauses() {
+		current, _ := f.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: req.Directory, Name: req.Entry.Name})
+		if clause.Kind != filer_pb.WriteCondition_IF_ENTRY_EQUAL || !proto.Equal(current.GetEntry(), clause.ExpectedEntry) {
+			return nil, status.Error(codes.FailedPrecondition, "precondition failed")
+		}
+	}
 	f.updated = proto.Clone(req.Entry).(*filer_pb.Entry)
 	return &filer_pb.UpdateEntryResponse{}, nil
 }
@@ -305,6 +336,8 @@ func TestContentMd5OnlyForWholeInlineContent(t *testing.T) {
 		"empty":             {&filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}, true},
 		"inline and chunks": {&filer_pb.Entry{Content: hello, Attributes: &filer_pb.FuseAttributes{FileSize: 10}, Chunks: []*filer_pb.FileChunk{{FileId: "1,01", Offset: 5, Size: 5}}}, false},
 		"short of the size": {&filer_pb.Entry{Content: hello, Attributes: &filer_pb.FuseAttributes{FileSize: 10}}, false},
+		"past the size":     {&filer_pb.Entry{Content: hello, Attributes: &filer_pb.FuseAttributes{FileSize: 3}}, false},
+		"stored, past size": {&filer_pb.Entry{Content: hello, Attributes: &filer_pb.FuseAttributes{FileSize: 3, Md5: util.Md5(hello)}}, false},
 		"directory":         {&filer_pb.Entry{IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}, false},
 	} {
 		if got := contentMd5(tc.entry) != nil; got != tc.want {

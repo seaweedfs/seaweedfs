@@ -60,12 +60,12 @@ func (b *MessageQueueBroker) ConfigureTopic(ctx context.Context, request *mq_pb.
 	})
 	unlock()
 	unlockTable()
-	if err != nil {
-		return nil, err
-	}
 	// topic.conf no longer names them, so their drain needs neither the lock nor its deadline
 	if len(replaced) > 0 {
 		b.drainReplacedPartitions(request.Topic, replaced)
+	}
+	if err != nil {
+		return nil, err
 	}
 	return resp, nil
 }
@@ -125,15 +125,36 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		table := requestedTopicTable(request.Table, resp.Table)
 		tableChanged := !topictable.SameTable(table, resp.Table)
 
+		// naming its table again takes off a mark left on it, whatever else changes; ensureTopicTable reads it on a schema change
+		var takenMark string
+		if request.Table != nil && table != nil && !tableChanged && !schemaChanged {
+			var markErr error
+			if takenMark, markErr = b.topicTableMark(ctx, table); markErr != nil {
+				return nil, nil, status.Errorf(codes.Unavailable, "topic %s: read table %s.%s's record for a left mark to take off, try again: %v", t, table.Namespace, table.Name, markErr)
+			}
+			// marked since the check before topicConfLock, which marks are written under; the retry takes the table writer's lock
+			if takenMark != "" && tableHeld == nil {
+				return nil, nil, status.Errorf(codes.Unavailable, "topic %s: table %s.%s was marked as left after this configure's check, try again", t, table.Namespace, table.Name)
+			}
+		}
 		if !repaired && !schemaChanged && !retentionChanged && !tableChanged {
 			glog.V(0).Infof("existing topic partitions %d: %+v", len(resp.BrokerPartitionAssignments), resp.BrokerPartitionAssignments)
-			return resp, replaced, nil
+			return resp, replaced, b.takeTopicTableMark(ctx, t, table, takenMark)
 		}
 		if tableChanged && resp.Table != nil {
 			if tableHeld == nil {
 				return nil, nil, errTopicTableChangedUnlocked(t)
 			}
-			if err := b.releaseTopicTable(ctx, t, resp.Table); err != nil {
+			left := resp.Table
+			var mark string
+			if mark, err = b.releaseTopicTable(ctx, t, left); mark != "" {
+				defer func() {
+					if err != nil {
+						b.keepTopicTableIfNamed(ctx, t, left, mark)
+					}
+				}()
+			}
+			if err != nil {
 				return nil, nil, err
 			}
 		}
@@ -142,8 +163,8 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 			if schemaChanged {
 				recordType = request.MessageRecordType
 			}
-			tableUUID, err := b.ensureTopicTable(ctx, t, table, recordType)
-			if err != nil {
+			var tableUUID string
+			if tableUUID, takenMark, err = b.ensureTopicTable(ctx, t, table, recordType); err != nil {
 				return nil, nil, err
 			}
 			table = withTableUUID(table, tableUUID)
@@ -168,6 +189,9 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 
 		// Invalidate topic cache since we just updated the topic
 		b.invalidateTopicCache(t)
+		if err := b.takeTopicTableMark(ctx, t, table, takenMark); err != nil {
+			return nil, nil, err
+		}
 
 		glog.V(0).Infof("updated topic %s (assignments=%v schema=%v retention=%v table=%v)", request.Topic, repaired, schemaChanged, retentionChanged, tableChanged)
 		return resp, replaced, nil
@@ -188,13 +212,22 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 		if tableHeld == nil {
 			return nil, nil, errTopicTableChangedUnlocked(t)
 		}
-		if err := b.releaseTopicTable(ctx, t, prevTable); err != nil {
+		var mark string
+		if mark, err = b.releaseTopicTable(ctx, t, prevTable); mark != "" {
+			defer func() {
+				if err != nil {
+					b.keepTopicTableIfNamed(ctx, t, prevTable, mark)
+				}
+			}()
+		}
+		if err != nil {
 			return nil, nil, err
 		}
 	}
+	var takenMark string
 	if table != nil {
-		tableUUID, err := b.ensureTopicTable(ctx, t, table, request.MessageRecordType)
-		if err != nil {
+		var tableUUID string
+		if tableUUID, takenMark, err = b.ensureTopicTable(ctx, t, table, request.MessageRecordType); err != nil {
 			return nil, nil, err
 		}
 		table = withTableUUID(table, tableUUID)
@@ -240,5 +273,6 @@ func (b *MessageQueueBroker) configureTopic(ctx context.Context, t topic.Topic, 
 
 	glog.V(0).Infof("ConfigureTopic: topic %s partition assignments: %v", request.Topic, resp.BrokerPartitionAssignments)
 
-	return resp, replaced, nil
+	// the saved ranges replaced the old ones whether or not the mark comes off
+	return resp, replaced, b.takeTopicTableMark(ctx, t, table, takenMark)
 }

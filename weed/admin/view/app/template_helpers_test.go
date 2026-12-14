@@ -14,3 +14,18 @@ func TestFormatLastHeartbeat(t *testing.T) {
 		t.Fatalf("formatLastHeartbeat = %q", got)
 	}
 }
+
+func TestShellQuote(t *testing.T) {
+	tests := map[string]string{
+		"https://s3.example.com:8333/s3":  "https://s3.example.com:8333/s3",
+		"https://proxy.example.com/s3;v1": "'https://proxy.example.com/s3;v1'",
+		"https://example.com/a b":         "'https://example.com/a b'",
+		"https://example.com/it's":        `'https://example.com/it'\''s'`,
+		"":                                "''",
+	}
+	for in, want := range tests {
+		if got := shellQuote(in); got != want {
+			t.Errorf("shellQuote(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

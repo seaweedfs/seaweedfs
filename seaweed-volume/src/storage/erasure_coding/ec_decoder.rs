@@ -48,28 +48,30 @@ pub fn find_dat_file_size_with_dirs(
     ec00.read_exact(&mut sb_buf)?;
     let version = Version(sb_buf[0]);
 
-    // Start with at least the superblock size
-    let mut dat_size: i64 = SUPER_BLOCK_SIZE as i64;
+    // At least the superblock size
+    let extent = ecx_needle_extent(&format!("{}.ecx", ecx_base), version, deleted)?;
+    Ok(extent.max(SUPER_BLOCK_SIZE as i64))
+}
 
-    // Scan .ecx entries
-    let ecx_path = format!("{}.ecx", ecx_base);
-    let ecx_data = std::fs::read(&ecx_path)?;
-    let entry_count = ecx_data.len() / NEEDLE_MAP_ENTRY_SIZE;
-
-    for i in 0..entry_count {
-        let start = i * NEEDLE_MAP_ENTRY_SIZE;
-        let (key, offset, size) =
-            idx_entry_from_bytes(&ecx_data[start..start + NEEDLE_MAP_ENTRY_SIZE]);
+/// Where the furthest live needle indexed by the `.ecx` at `ecx_path` ends in
+/// the source `.dat`, or 0 when it indexes none. Needles in `deleted` count as
+/// deleted. Mirrors Go's EcxNeedleExtent.
+pub fn ecx_needle_extent(
+    ecx_path: &str,
+    version: Version,
+    deleted: &HashSet<NeedleId>,
+) -> io::Result<i64> {
+    let ecx_data = std::fs::read(ecx_path)?;
+    let (entries, _) = ecx_data.as_chunks::<NEEDLE_MAP_ENTRY_SIZE>();
+    let mut extent = 0i64;
+    for entry in entries {
+        let (key, offset, size) = idx_entry_from_bytes(entry);
         if size.is_deleted() || deleted.contains(&key) {
             continue;
         }
-        let entry_stop = offset.to_actual_offset() + get_actual_size(size, version);
-        if entry_stop > dat_size {
-            dat_size = entry_stop;
-        }
+        extent = extent.max(offset.to_actual_offset() + get_actual_size(size, version));
     }
-
-    Ok(dat_size)
+    Ok(extent)
 }
 
 /// Whether the `.ecx` in `ecx_dir` indexes a needle deleted neither there nor

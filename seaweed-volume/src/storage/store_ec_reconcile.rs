@@ -150,7 +150,10 @@ impl Store {
                     shard_names,
                 );
                 let loc = &mut self.locations[loc_idx];
-                if let Err(e) = loc.mount_ec_shards(key.vid, &key.collection, &shard_ids, "") {
+                let idx_dir = loc.idx_directory.clone();
+                if let Err(e) =
+                    loc.load_ec_shards_with_idx_dir(key.vid, &key.collection, &shards, &idx_dir)
+                {
                     loc.unmount_ec_shards(key.vid, &shard_ids);
                     warn!(
                         volume_id = key.vid.0,
@@ -172,14 +175,10 @@ impl Store {
             );
             let owner_idx_dir = owner.idx_dir.clone();
             let loc = &mut self.locations[loc_idx];
-            if let Err(e) = loc.mount_ec_shards_with_idx_dir(
-                key.vid,
-                &key.collection,
-                &shard_ids,
-                &owner_idx_dir,
-                "",
-            ) {
-                // mount_ec_shards_with_idx_dir adds shards one at a
+            if let Err(e) =
+                loc.load_ec_shards_with_idx_dir(key.vid, &key.collection, &shards, &owner_idx_dir)
+            {
+                // load_ec_shards_with_idx_dir adds shards one at a
                 // time and increments the `ec_shards` gauge per shard
                 // that successfully attaches — a mid-loop failure
                 // would leave the EcVolume half-mounted with stale
@@ -503,20 +502,22 @@ impl Store {
     /// Unlike `reconcile_ec_shards_across_disks` it needs no sibling disk, so a
     /// single-disk store recovers once its index has been fetched from a peer.
     fn load_orphan_ec_shards_with_local_index(&mut self, only: Option<VolumeId>) {
-        let mut work: Vec<(usize, EcKey, Vec<ShardId>)> = Vec::new();
+        let mut work: Vec<(usize, EcKey, Vec<(String, ShardId)>)> = Vec::new();
         for (loc_idx, loc) in self.locations.iter().enumerate() {
             for (key, shards) in collect_orphan_ec_shards(loc, loc_idx, only) {
                 if !loc.has_ecx_file_on_disk(&key.collection, key.vid) {
                     continue;
                 }
-                let ids: Vec<ShardId> = shards.iter().map(|(_, sid)| *sid).collect();
-                work.push((loc_idx, key, ids));
+                work.push((loc_idx, key, shards));
             }
         }
-        for (loc_idx, key, ids) in work {
+        for (loc_idx, key, shards) in work {
             let loc_dir = self.locations[loc_idx].directory.clone();
             let loc = &mut self.locations[loc_idx];
-            if let Err(e) = loc.mount_ec_shards(key.vid, &key.collection, &ids, "") {
+            let idx_dir = loc.idx_directory.clone();
+            if let Err(e) =
+                loc.load_ec_shards_with_idx_dir(key.vid, &key.collection, &shards, &idx_dir)
+            {
                 error!(
                     volume_id = key.vid.0,
                     directory = %loc_dir,
@@ -1027,6 +1028,91 @@ mod tests {
             ev0.has_shard(12),
             "shard 12 missing from dir0 after reconcile"
         );
+    }
+
+    /// A sibling-disk orphan group with one shard shorter than the encode the
+    /// owner's `.vif` records: the short shard stays unmounted and its healthy
+    /// siblings still mount.
+    #[test]
+    fn test_reconcile_mounts_healthy_siblings_of_a_short_orphan_shard() {
+        let tmp = TempDir::new().unwrap();
+        let dir0 = tmp.path().join("data0");
+        let dir1 = tmp.path().join("data1");
+        std::fs::create_dir_all(&dir0).unwrap();
+        std::fs::create_dir_all(&dir1).unwrap();
+
+        let collection = "grafana-loki";
+        let vid = 1094u32;
+        let full = crate::storage::erasure_coding::ec_shard::ERASURE_CODING_SMALL_BLOCK_SIZE as u64;
+        for (dir, sid, len) in [
+            (&dir0, 0u8, full),
+            (&dir0, 2, 19),
+            (&dir0, 12, full),
+            (&dir1, 1, full),
+        ] {
+            write_shard(dir.to_str().unwrap(), collection, vid, sid);
+            std::fs::File::options()
+                .write(true)
+                .open(dir.join(format!("{}_{}.ec{:02}", collection, vid, sid)))
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+        }
+        write_index_files(dir1.to_str().unwrap(), collection, vid, 10, 4);
+        let vif = VifVolumeInfo {
+            version: 3,
+            dat_file_size: 1024,
+            ec_shard_config: Some(VifEcShardConfig {
+                data_shards: 10,
+                parity_shards: 4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        std::fs::write(
+            dir1.join(format!("{}_{}.vif", collection, vid)),
+            serde_json::to_string(&vif).unwrap(),
+        )
+        .unwrap();
+
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        for d in [&dir0, &dir1] {
+            store
+                .add_location(
+                    d.to_str().unwrap(),
+                    d.to_str().unwrap(),
+                    100,
+                    DiskType::HardDrive,
+                    MinFreeSpace::Percent(0.0),
+                    Vec::new(),
+                )
+                .unwrap();
+        }
+
+        let assert_dir0 = |store: &Store| {
+            let ev0 = store.locations[0]
+                .find_ec_volume(VolumeId(vid))
+                .expect("dir0 should have an EcVolume after reconcile");
+            assert!(
+                ev0.has_shard(0) && ev0.has_shard(12),
+                "healthy siblings of the short shard were not mounted"
+            );
+            assert!(!ev0.has_shard(2), "short shard 2 was mounted");
+            assert!(
+                dir0.join(format!("{}_{}.ec02", collection, vid)).exists(),
+                "short shard must stay on disk"
+            );
+        };
+        // Startup mounts dir0 against the sidecars mirrored onto it.
+        assert_dir0(&store);
+
+        // Without a local mirror, reconcile mounts against dir1's index.
+        store.locations[0].unmount_ec_shards(VolumeId(vid), &[0, 2, 12]);
+        for ext in ["ecx", "ecj", "vif"] {
+            let _ = std::fs::remove_file(dir0.join(format!("{}_{}.{}", collection, vid, ext)));
+        }
+        store.reconcile_ec_shards_across_disks();
+        assert_dir0(&store);
     }
 
     /// dir0 holds orphan shards next to a 0-byte `.ecx` stub from a failed
@@ -1797,6 +1883,15 @@ mod tests {
 
         // Disk B (sdf): partial EC — one shard, plus .ecx / .ecj / .vif.
         write_shard(ec_dir.to_str().unwrap(), collection, vid, 1);
+        // The shard is as long as the encode of the recorded source makes it.
+        std::fs::File::options()
+            .write(true)
+            .open(ec_dir.join(format!("{}_{}.ec01", collection, vid)))
+            .unwrap()
+            .set_len(
+                crate::storage::erasure_coding::ec_shard::ERASURE_CODING_SMALL_BLOCK_SIZE as u64,
+            )
+            .unwrap();
         write_index_files(ec_dir.to_str().unwrap(), collection, vid, 10, 4);
         // Record the encode-time source size in the EC .vif so the prune's
         // byte-exact credibility gate recognizes the 1024-byte sibling .dat as
@@ -1908,6 +2003,15 @@ mod tests {
         // records the source .dat size at encode time; the safety
         // check compares the sibling .dat against this value.
         write_shard(ec_dir.to_str().unwrap(), collection, vid, 1);
+        // The shard is as long as the encode of the recorded source makes it.
+        std::fs::File::options()
+            .write(true)
+            .open(ec_dir.join(format!("{}_{}.ec01", collection, vid)))
+            .unwrap()
+            .set_len(
+                crate::storage::erasure_coding::ec_shard::ERASURE_CODING_SMALL_BLOCK_SIZE as u64,
+            )
+            .unwrap();
         let vif = VifVolumeInfo {
             version: 3,
             dat_file_size: source_size as i64,

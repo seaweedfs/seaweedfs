@@ -15,6 +15,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
 
 // PolicyEvaluationResult represents the result of policy evaluation
@@ -181,9 +182,9 @@ func (engine *PolicyEngine) evaluateCompiledPolicy(policy *CompiledPolicy, args 
 
 // matchesDynamicPatterns checks if a value matches any of the dynamic patterns after variable substitution
 func (engine *PolicyEngine) matchesDynamicPatterns(patterns []string, value string, args *PolicyEvaluationArgs) bool {
+	expand := func(v string) string { return SubstituteVariables(v, args.Conditions, args.Claims) }
 	for _, pattern := range patterns {
-		substituted := SubstituteVariables(pattern, args.Conditions, args.Claims)
-		if FastMatchesWildcard(substituted, value) {
+		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, value, false) {
 			return true
 		}
 	}

@@ -15,12 +15,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -103,15 +105,77 @@ func TestIsInRemoteOnly(t *testing.T) {
 	}
 }
 
+// TestGetObjectServesSparseEntryAsZeros pins that a chunkless entry with a
+// size, truncated up or cut to zero and grown back, reads as zeros, and so
+// does its copy into an encrypted destination.
+func TestGetObjectServesSparseEntryAsZeros(t *testing.T) {
+	cut := &filer_pb.Entry{
+		Name:        "cut",
+		RemoteEntry: &filer_pb.RemoteEntry{RemoteETag: "old", RemoteMtime: 1700000000, RemoteSize: 6},
+	}
+	cut.MarkRemoteCut()
+	cut.Attributes = &filer_pb.FuseAttributes{FileSize: 6, Mtime: 1700000001}
+	entries := map[string]*filer_pb.Entry{
+		"/buckets/b/sparse": {Name: "sparse", Attributes: &filer_pb.FuseAttributes{FileSize: 6, Mtime: 1700000000}},
+		"/buckets/b/cut":    cut,
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, &anonymousReadFiler{entries: entries}))
+	s3a.readerCache = filer.NewReaderCache(8, (*chunk_cache.TieredChunkCache)(nil), s3a.filerClient.GetLookupFileIdFunction(), s3a.filerClient)
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("b", &BucketConfig{Name: "b"})
+
+	km := GetSSES3KeyManager()
+	oldSuperKey := km.superKey
+	km.superKey = make([]byte, 32)
+	t.Cleanup(func() { km.superKey = oldSuperKey })
+	ssecKey := GenerateTestSSECKey(1)
+	withSSEC := map[string]bool{"sparse": false, "cut": false, "sse-s3": false, "sse-c": true}
+	for _, object := range []string{"sse-s3", "sse-c"} {
+		copyReq := httptest.NewRequest(http.MethodPut, "/b/"+object, nil)
+		if withSSEC[object] {
+			SetupTestSSECHeaders(copyReq, ssecKey)
+		}
+		content, meta, err := s3a.processInlineContentForCopy(entries["/buckets/b/sparse"], copyReq, "b", object,
+			false, false, false, withSSEC[object], false, !withSSEC[object])
+		require.NoError(t, err)
+		entries["/buckets/b/"+object] = &filer_pb.Entry{Name: object, Content: content, Extended: meta,
+			Attributes: &filer_pb.FuseAttributes{FileSize: 6, Mtime: 1700000000}}
+	}
+
+	for _, object := range []string{"sparse", "cut", "sse-s3", "sse-c"} {
+		for _, tc := range []struct {
+			rangeHeader string
+			wantStatus  int
+			wantLen     int
+		}{
+			{"", http.StatusOK, 6},
+			{"bytes=1-3", http.StatusPartialContent, 3},
+		} {
+			r := mux.SetURLVars(httptest.NewRequest(http.MethodGet, "/b/"+object, nil), map[string]string{"bucket": "b", "object": object})
+			if tc.rangeHeader != "" {
+				r.Header.Set("Range", tc.rangeHeader)
+			}
+			if withSSEC[object] {
+				SetupTestSSECHeaders(r, ssecKey)
+			}
+			w := httptest.NewRecorder()
+			s3a.GetObjectHandler(w, r)
+			require.Equal(t, tc.wantStatus, w.Code, "%s %q: %s", object, tc.rangeHeader, w.Body.String())
+			assert.Equal(t, make([]byte, tc.wantLen), w.Body.Bytes(), "%s %q", object, tc.rangeHeader)
+			assert.Equal(t, strconv.Itoa(tc.wantLen), w.Header().Get("Content-Length"), "%s %q", object, tc.rangeHeader)
+		}
+	}
+}
+
 // TestRemoteOnlyEntryDetection tests that the streamFromVolumeServers logic
-// correctly distinguishes between remote-only entries and data integrity errors
+// correctly distinguishes between remote-only entries and sparse files
 func TestRemoteOnlyEntryDetection(t *testing.T) {
 	tests := []struct {
-		name              string
-		entry             *filer_pb.Entry
-		shouldBeRemote    bool
-		shouldBeDataError bool
-		shouldBeEmpty     bool
+		name           string
+		entry          *filer_pb.Entry
+		shouldBeRemote bool
+		shouldBeSparse bool
+		shouldBeEmpty  bool
 	}{
 		{
 			name: "remote-only entry (no chunks, has remote entry)",
@@ -125,23 +189,19 @@ func TestRemoteOnlyEntryDetection(t *testing.T) {
 					RemoteSize: 1024,
 				},
 			},
-			shouldBeRemote:    true,
-			shouldBeDataError: false,
-			shouldBeEmpty:     false,
+			shouldBeRemote: true,
 		},
 		{
-			name: "data integrity error (no chunks, no remote, has size)",
+			name: "sparse file (no chunks, no remote, has size)",
 			entry: &filer_pb.Entry{
-				Name:   "corrupt-file.txt",
+				Name:   "sparse-file.txt",
 				Chunks: nil,
 				Attributes: &filer_pb.FuseAttributes{
 					FileSize: 1024,
 				},
 				RemoteEntry: nil,
 			},
-			shouldBeRemote:    false,
-			shouldBeDataError: true,
-			shouldBeEmpty:     false,
+			shouldBeSparse: true,
 		},
 		{
 			name: "empty local file (no chunks, no remote, size 0)",
@@ -153,9 +213,7 @@ func TestRemoteOnlyEntryDetection(t *testing.T) {
 				},
 				RemoteEntry: nil,
 			},
-			shouldBeRemote:    false,
-			shouldBeDataError: false,
-			shouldBeEmpty:     true,
+			shouldBeEmpty: true,
 		},
 		{
 			name: "normal file with chunks",
@@ -169,9 +227,6 @@ func TestRemoteOnlyEntryDetection(t *testing.T) {
 				},
 				RemoteEntry: nil,
 			},
-			shouldBeRemote:    false,
-			shouldBeDataError: false,
-			shouldBeEmpty:     false,
 		},
 	}
 
@@ -185,16 +240,16 @@ func TestRemoteOnlyEntryDetection(t *testing.T) {
 				if tt.entry.IsInRemoteOnly() {
 					assert.True(t, tt.shouldBeRemote,
 						"Entry should be detected as remote-only")
-				} else if totalSize > 0 && len(tt.entry.Content) == 0 {
-					assert.True(t, tt.shouldBeDataError,
-						"Entry should be detected as data integrity error")
-				} else {
+				} else if totalSize <= 0 || len(tt.entry.Content) > 0 {
 					assert.True(t, tt.shouldBeEmpty,
 						"Entry should be detected as empty")
+				} else {
+					assert.True(t, tt.shouldBeSparse,
+						"Entry should be detected as sparse")
 				}
 			} else {
 				assert.False(t, tt.shouldBeRemote, "Entry with chunks should not be remote-only")
-				assert.False(t, tt.shouldBeDataError, "Entry with chunks should not be data error")
+				assert.False(t, tt.shouldBeSparse, "Entry with chunks should not be sparse")
 				assert.False(t, tt.shouldBeEmpty, "Entry with chunks should not be empty")
 			}
 		})

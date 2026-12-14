@@ -137,11 +137,13 @@ func reportDiskBytes(ms *MasterServer, nodeCount int, totalBytes, freeBytes uint
 // slots than its disks hold. Slots promise 40MB here; what the disks can still
 // take is what gets reported.
 func TestStatisticsPhysicalCapacity(t *testing.T) {
-	ms := newStatisticsMaster(t)
+	ms, advance := newCachedStatisticsMaster(t)
 
 	slotCapacity := uint64(40 * 1024 * 1024)
 	statistics := func() *master_pb.StatisticsResponse {
 		t.Helper()
+		// past the cache time of the answer before
+		advance(statisticsCacheTTL)
 		resp, err := ms.Statistics(context.Background(), &master_pb.StatisticsRequest{})
 		if err != nil {
 			t.Fatalf("Statistics: %v", err)

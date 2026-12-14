@@ -30,6 +30,10 @@ const maxLogEntrySize = 1 << 30
 // the filer connection that carried the stream.
 var ErrLogFileRead = errors.New("read log file refs")
 
+// ErrLookupUnanswered marks a volume lookup the provider gave no answer to, so a
+// "volume N not found" from it says nothing about whether the volume exists.
+var ErrLookupUnanswered = errors.New("no answer to the volume lookup")
+
 // errReaderStopped signals that the entry consumer asked to stop (the merge
 // loop aborted or the caller hit a processing error). It is not a read failure.
 var errReaderStopped = errors.New("log entry reader stopped")
@@ -313,6 +317,10 @@ func matchesFilter(resp *filer_pb.SubscribeMetadataResponse, filter PathFilter) 
 // Matches the server-side isChunkNotFoundError logic.
 func isChunkNotFound(err error) bool {
 	if err == nil {
+		return false
+	}
+	// "volume N not found" without an answer says nothing about the volume.
+	if errors.Is(err, ErrLookupUnanswered) {
 		return false
 	}
 	s := err.Error()

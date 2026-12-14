@@ -79,13 +79,14 @@ func (d *DiskUsages) negative() *DiskUsages {
 	t := newDiskUsages()
 	for diskType, b := range d.usages {
 		a := t.getOrCreateDisk(diskType)
-		a.volumeCount = -b.volumeCount
-		a.remoteVolumeCount = -b.remoteVolumeCount
-		a.activeVolumeCount = -b.activeVolumeCount
-		a.ecShardCount = -b.ecShardCount
-		a.maxVolumeCount = -b.maxVolumeCount
-		a.diskTotalBytes = -b.diskTotalBytes
-		a.diskFreeBytes = -b.diskFreeBytes
+		usage := b.snapshot()
+		a.volumeCount = -usage.volumeCount
+		a.remoteVolumeCount = -usage.remoteVolumeCount
+		a.activeVolumeCount = -usage.activeVolumeCount
+		a.ecShardCount = -usage.ecShardCount
+		a.maxVolumeCount = -usage.maxVolumeCount
+		a.diskTotalBytes = -usage.diskTotalBytes
+		a.diskFreeBytes = -usage.diskFreeBytes
 
 	}
 	return t
@@ -124,7 +125,7 @@ func (d *DiskUsages) GetMaxVolumeCount() (maxVolumeCount int64) {
 	d.RLock()
 	defer d.RUnlock()
 	for _, diskUsage := range d.usages {
-		maxVolumeCount += diskUsage.maxVolumeCount
+		maxVolumeCount += diskUsage.snapshot().maxVolumeCount
 	}
 	return
 }
@@ -465,7 +466,7 @@ func (d *Disk) GetTopology() *Topology {
 
 func (d *Disk) ToMap() interface{} {
 	ret := make(map[string]interface{})
-	diskUsage := d.diskUsages.getOrCreateDisk(types.ToDiskType(string(d.Id())))
+	diskUsage := d.diskUsages.getOrCreateDisk(types.ToDiskType(string(d.Id()))).snapshot()
 	ret["Volumes"] = diskUsage.volumeCount
 	ret["VolumeIds"] = d.GetVolumeIds()
 	ret["EcShards"] = diskUsage.ecShardCount

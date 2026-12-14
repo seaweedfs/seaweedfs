@@ -46,20 +46,97 @@ func TestAuthorizeIAMActionSeesRequestTags(t *testing.T) {
 	r.Header.Set(s3_constants.SeaweedFSPrincipalHeader, "arn:aws:sts::000000000000:assumed-role/creator/s")
 	bucketARN := h.generateTableBucketARN(DefaultAccountID, "tagged")
 
-	allowed, err := h.authorizeIAMAction(r, []string{"tagged"}, "CreateTableBucket", map[string]string{"env": "dev"}, bucketARN)
+	allowed, err := h.authorizeIAMAction(r, []string{"tagged"}, "CreateTableBucket", map[string]string{"env": "dev"}, nil, bucketARN)
 	require.NoError(t, err)
 	require.True(t, allowed)
 
-	allowed, _ = h.authorizeIAMAction(r, []string{"tagged"}, "CreateTableBucket", map[string]string{"env": "prod"}, bucketARN)
+	allowed, _ = h.authorizeIAMAction(r, []string{"tagged"}, "CreateTableBucket", map[string]string{"env": "prod"}, nil, bucketARN)
 	require.False(t, allowed)
 
 	var paired policy.PolicyDocument
 	require.NoError(t, json.Unmarshal([]byte(`{"Version":"2012-10-17","Statement":[
 		{"Effect":"Allow","Action":"s3tables:CreateTableBucket","Resource":"*","Condition":{"StringEquals":{"aws:RequestTag/owner":"${aws:RequestTag/team}"}}}]}`), &paired))
 	require.NoError(t, engine.AddPolicy("", "paired", &paired))
-	allowed, err = h.authorizeIAMAction(r, []string{"paired"}, "CreateTableBucket", map[string]string{"owner": "data", "team": "data"}, bucketARN)
+	allowed, err = h.authorizeIAMAction(r, []string{"paired"}, "CreateTableBucket", map[string]string{"owner": "data", "team": "data"}, nil, bucketARN)
 	require.NoError(t, err)
 	require.True(t, allowed)
-	allowed, _ = h.authorizeIAMAction(r, []string{"paired"}, "CreateTableBucket", map[string]string{"owner": "data", "team": "ops"}, bucketARN)
+	allowed, _ = h.authorizeIAMAction(r, []string{"paired"}, "CreateTableBucket", map[string]string{"owner": "data", "team": "ops"}, nil, bucketARN)
 	require.False(t, allowed)
+}
+
+// A claim named like a tag condition key is not a tag: the grant sees only the
+// tags the catalog holds, and the claim stays under its jwt: name.
+func TestIAMGrantIgnoresClaimedTags(t *testing.T) {
+	engine := policy.NewPolicyEngine()
+	require.NoError(t, engine.Initialize(&policy.PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"}))
+	for name, key := range map[string]string{"tableProd": "aws:ResourceTag/env", "bucketProd": "s3tables:TableBucketTag/env"} {
+		var doc policy.PolicyDocument
+		require.NoError(t, json.Unmarshal([]byte(`{"Version":"2012-10-17","Statement":[
+			{"Effect":"Allow","Action":"s3tables:GetChannel","Resource":"*","Condition":{"StringEquals":{"`+key+`":"prod"}}}]}`), &doc))
+		require.NoError(t, engine.AddPolicy("", name, &doc))
+	}
+
+	h := &S3TablesHandler{}
+	h.SetIAMAuthorizer(policyEngineAuthorizer{engine: engine})
+	claims := map[string]interface{}{"aws:ResourceTag/env": "prod", "s3tables:TableBucketTag/env": "prod"}
+	for _, policyName := range []string{"tableProd", "bucketProd"} {
+		identity := &struct {
+			Name        string
+			PolicyNames []string
+			Claims      map[string]interface{}
+		}{Name: "oidc-user", PolicyNames: []string{policyName}, Claims: claims}
+		r := httptest.NewRequest("GET", "/tables/channel", nil).WithContext(s3_constants.SetIdentityInContext(context.Background(), identity))
+		r.Header.Set(s3_constants.SeaweedFSPrincipalHeader, "arn:aws:sts::000000000000:assumed-role/oidc/s")
+		grant := h.iamGrantFor(r)
+		require.NotNil(t, grant)
+		tableARN := h.generateTableARN(DefaultAccountID, "b", "ns/t")
+
+		require.False(t, grant("GetChannel", tableARN, &PolicyContext{}), "%s: claimed tag on an untagged table", policyName)
+		prod := map[string]string{"env": "prod"}
+		require.True(t, grant("GetChannel", tableARN, &PolicyContext{ResourceTags: prod, TableBucketTags: prod}), "%s: catalog tag", policyName)
+	}
+
+	ctx := buildIAMRequestContext(httptest.NewRequest("GET", "/", nil), claims, nil)
+	require.NotContains(t, ctx, "aws:ResourceTag/env")
+	require.Equal(t, "prod", ctx["jwt:aws:ResourceTag/env"])
+}
+
+// A claim named like a tag condition key is not a tag: a claimed
+// aws:RequestTag/env does not satisfy a condition on a request that sends no
+// tags, and the claim stays under its jwt: name.
+func TestAuthorizeIAMActionIgnoresClaimedTags(t *testing.T) {
+	engine := policy.NewPolicyEngine()
+	require.NoError(t, engine.Initialize(&policy.PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"}))
+	var doc policy.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(`{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":"s3tables:CreateTableBucket","Resource":"*","Condition":{"StringEquals":{"aws:RequestTag/env":"prod"}}}]}`), &doc))
+	require.NoError(t, engine.AddPolicy("", "prodOnly", &doc))
+	var kmsDoc policy.PolicyDocument
+	require.NoError(t, json.Unmarshal([]byte(`{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":"s3tables:CreateTableBucket","Resource":"*","Condition":{"StringEquals":{"s3tables:SSEAlgorithm":"aws:kms"}}}]}`), &kmsDoc))
+	require.NoError(t, engine.AddPolicy("", "kmsOnly", &kmsDoc))
+
+	h := &S3TablesHandler{}
+	h.SetIAMAuthorizer(policyEngineAuthorizer{engine: engine})
+	claims := map[string]interface{}{"aws:RequestTag/env": "prod", "s3tables:SSEAlgorithm": "aws:kms"}
+	identity := &struct {
+		Name   string
+		Claims map[string]interface{}
+	}{Name: "oidc-user", Claims: claims}
+	r := httptest.NewRequest("PUT", "/buckets", nil).WithContext(s3_constants.SetIdentityInContext(context.Background(), identity))
+	r.Header.Set(s3_constants.SeaweedFSPrincipalHeader, "arn:aws:sts::000000000000:assumed-role/oidc/s")
+	bucketARN := h.generateTableBucketARN(DefaultAccountID, "claimed")
+
+	allowed, _ := h.authorizeIAMAction(r, []string{"prodOnly"}, "CreateTableBucket", nil, nil, bucketARN)
+	require.False(t, allowed, "a claimed tag stood in for a tag the request did not send")
+	allowed, err := h.authorizeIAMAction(r, []string{"prodOnly"}, "CreateTableBucket", map[string]string{"env": "prod"}, nil, bucketARN)
+	require.NoError(t, err)
+	require.True(t, allowed)
+	allowed, _ = h.authorizeIAMAction(r, []string{"kmsOnly"}, "CreateTableBucket", nil, nil, bucketARN)
+	require.False(t, allowed, "a claimed s3tables:SSEAlgorithm stood in for the request's")
+
+	ctx := buildIAMRequestContext(r, claims, nil)
+	require.NotContains(t, ctx, "aws:RequestTag/env")
+	require.NotContains(t, ctx, "s3tables:SSEAlgorithm")
+	require.Equal(t, "prod", ctx["jwt:aws:RequestTag/env"])
 }

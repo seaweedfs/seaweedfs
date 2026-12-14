@@ -117,7 +117,21 @@ func (store *PostgresStore) LoadConfiguration(ctx context.Context) (*iam_pb.S3Ap
 		return nil, fmt.Errorf("failed iterating group rows: %w", err)
 	}
 
-	glog.V(0).Infof("credential postgres: LoadConfiguration loaded %d identities, %d groups", len(config.Identities), len(config.Groups))
+	config.ServiceAccounts, err = store.ListServiceAccounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	identities := make(map[string]*iam_pb.Identity, len(config.Identities))
+	for _, identity := range config.Identities {
+		identities[identity.Name] = identity
+	}
+	for _, sa := range config.ServiceAccounts {
+		if parent := identities[sa.ParentUser]; parent != nil {
+			parent.ServiceAccountIds = append(parent.ServiceAccountIds, sa.Id)
+		}
+	}
+
+	glog.V(0).Infof("credential postgres: LoadConfiguration loaded %d identities, %d groups, %d service accounts", len(config.Identities), len(config.Groups), len(config.ServiceAccounts))
 	return config, nil
 }
 
@@ -251,6 +265,37 @@ func (store *PostgresStore) SaveConfiguration(ctx context.Context, config *iam_p
 				identity.Name, cred.AccessKey, cred.SecretKey); err != nil {
 				return fmt.Errorf("failed to insert credential for user %s: %v", identity.Name, err)
 			}
+		}
+	}
+
+	serviceAccountIds := make([]string, 0, len(config.ServiceAccounts))
+	for _, sa := range config.ServiceAccounts {
+		serviceAccountIds = append(serviceAccountIds, sa.Id)
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM service_accounts WHERE NOT (id = ANY($1))", serviceAccountIds); err != nil {
+		return fmt.Errorf("failed to prune service accounts: %w", err)
+	}
+	// Release the kept accounts' keys first, so accounts that swap keys do
+	// not collide on the unique access_key index.
+	if _, err := tx.ExecContext(ctx, "UPDATE service_accounts SET access_key = NULL"); err != nil {
+		return fmt.Errorf("failed to release service account access keys: %w", err)
+	}
+	for _, sa := range config.ServiceAccounts {
+		if sa.Id == "" {
+			return fmt.Errorf("service account ID is required")
+		}
+		data, err := json.Marshal(sa)
+		if err != nil {
+			return fmt.Errorf("failed to marshal service account %s: %w", sa.Id, err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO service_accounts (id, access_key, content) VALUES ($1, $2, $3)
+			 ON CONFLICT (id) DO UPDATE SET
+				access_key = EXCLUDED.access_key,
+				content = EXCLUDED.content,
+				updated_at = CURRENT_TIMESTAMP`,
+			sa.Id, serviceAccountAccessKey(sa), jsonbParam(data)); err != nil {
+			return fmt.Errorf("failed to upsert service account %s: %w", sa.Id, err)
 		}
 	}
 

@@ -176,6 +176,17 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 	return result.entry, nil
 }
 
+// FetchMissingRemoteParents fetches p's missing parents from the remote mount
+// holding p, if any.
+func (f *Filer) FetchMissingRemoteParents(ctx context.Context, p util.FullPath) {
+	if f.RemoteStorage == nil {
+		return
+	}
+	if mountDir, remoteLoc := f.RemoteStorage.FindMountDirectory(p); remoteLoc != nil {
+		f.fetchMissingRemoteParents(ctx, mountDir, p)
+	}
+}
+
 // fetchMissingRemoteParents looks up p's missing parents under mountDir, top
 // down, through lazy fetch. A remote object stored at a parent's key is then
 // materialized first, so creating p promotes it to a prefix object instead of

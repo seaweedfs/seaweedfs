@@ -25,7 +25,7 @@ func (s *committedContentFiler) CreateEntry(ctx context.Context, r *filer_pb.Cre
 	defer s.mu.Unlock()
 	s.calls++
 	for _, c := range r.GetCondition().GetClauses() {
-		match := c.Kind == filer_pb.WriteCondition_IF_NOT_EXISTS && s.entry == nil || c.Kind == filer_pb.WriteCondition_IF_ENTRY_EQUAL && proto.Equal(c.ExpectedEntry, s.entry)
+		match := c.Kind == filer_pb.WriteCondition_IF_NOT_EXISTS && s.entry == nil || c.Kind == filer_pb.WriteCondition_IF_ENTRY_EQUAL && sameStored(c.ExpectedEntry, s.entry)
 		if !match {
 			return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
 		}
@@ -124,7 +124,7 @@ func TestContentAsyncConflictKeepsRecoveryRecord(t *testing.T) {
 	}
 	expected := flushConditionEntry(1)
 	expected.CommitTsNs = 100
-	if !proto.Equal(r.Request.Condition.Clauses[0].ExpectedEntry, expected) {
+	if !sameStored(r.Request.Condition.Clauses[0].ExpectedEntry, expected) {
 		t.Fatal("recovery lost observed CAS base")
 	}
 	if len(r.Request.Entry.Chunks) != 2 || !proto.Equal(r.Request.Entry.Chunks[1], pending) {

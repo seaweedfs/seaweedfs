@@ -237,7 +237,6 @@ func TestAddKMSProviderWiresCache(t *testing.T) {
 
 	mgr := &KMSManager{
 		providers: make(map[string]KMSProvider),
-		configs:   make(map[string]*KMSConfig),
 		bucketKMS: make(map[string]string),
 	}
 

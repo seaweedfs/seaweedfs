@@ -35,6 +35,8 @@ type attributeCASFiler struct {
 	beforeUpdate       func(int, *filer_pb.Entry)
 	afterCommit        func()
 	updateErr          error
+	lostAnswers        int
+	lookupErr          error
 	missing            bool
 }
 
@@ -43,6 +45,9 @@ func (s *attributeCASFiler) LookupDirectoryEntry(ctx context.Context, req *filer
 	defer s.mu.Unlock()
 	if s.missing {
 		return nil, status.Error(codes.NotFound, "deleted")
+	}
+	if s.lookupErr != nil {
+		return nil, s.lookupErr
 	}
 	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(s.entry).(*filer_pb.Entry)}, nil
 }
@@ -71,6 +76,10 @@ func (s *attributeCASFiler) UpdateEntry(ctx context.Context, req *filer_pb.Updat
 		s.mu.Unlock()
 		s.afterCommit()
 		s.mu.Lock()
+	}
+	if s.lostAnswers > 0 {
+		s.lostAnswers--
+		return nil, status.Error(codes.Unavailable, "answer lost")
 	}
 	return &filer_pb.UpdateEntryResponse{LogTsNs: 2000}, nil
 }

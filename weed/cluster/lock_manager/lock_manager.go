@@ -18,6 +18,9 @@ var UnlockErrorTokenMismatch = fmt.Errorf("unlock: token mismatch")
 var LockNotFound = fmt.Errorf("lock not found")
 var LockHandoffPending = fmt.Errorf("lock handoff pending")
 
+// LockAlreadyOwned is a new acquisition of a lock another owner holds.
+var LockAlreadyOwned = fmt.Errorf("lock already owned")
+
 // LockManager local lock manager, used by distributed lock manager
 type LockManager struct {
 	locks map[string]*Lock
@@ -168,7 +171,7 @@ func (lm *LockManager) Lock(path string, expiredAtNs int64, token string, owner 
 		if token == "" {
 			// new lock
 			glog.V(4).Infof("key %s locked by %v", path, oldValue.Owner)
-			err = fmt.Errorf("lock already owned by %v", oldValue.Owner)
+			err = fmt.Errorf("%w by %v", LockAlreadyOwned, oldValue.Owner)
 			return
 		}
 		glog.V(4).Infof("key %s expected token %v owner %v received %v from %v", path, oldValue.Token, oldValue.Owner, token, owner)
@@ -401,6 +404,24 @@ func (lm *LockManager) RemoveBackupLockIfSeq(path string, generation, seq int64,
 	}
 	lm.rememberRemoval(path, token, expiredAtNs)
 	return true
+}
+
+// checkHeld returns nil when token's acquisition holds the live lease at path.
+// Renewals keep the acquisition, so a token they superseded still holds it.
+func (lm *LockManager) checkHeld(path, token string) error {
+	lm.accessLock.RLock()
+	defer lm.accessLock.RUnlock()
+	lock, found := lm.locks[path]
+	if !found || lock.ExpiredAtNs <= time.Now().UnixNano() {
+		return LockNotFound
+	}
+	if lock.handoff {
+		return LockHandoffPending
+	}
+	if token == "" || leaseID(lock.Token) != leaseID(token) {
+		return LockErrorTokenMismatch
+	}
+	return nil
 }
 
 // GetLock returns a copy of the lock for a key, if it exists and is not expired

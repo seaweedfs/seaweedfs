@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,13 +24,20 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/topology"
 )
 
-// leaderRaftServer answers only State(); the embedded nil interface panics if any
-// other method is called.
+// leaderRaftServer answers State() and takes the file id ceiling an assignment
+// records; the embedded nil interface panics if any other method is called.
 type leaderRaftServer struct {
 	raft.Server
 }
 
 func (leaderRaftServer) State() string { return raft.Leader }
+
+func (leaderRaftServer) Do(command raft.Command) (interface{}, error) {
+	if c, ok := command.(*topology.MaxVolumeIdCommand); !ok || c.FileIdCeiling == 0 {
+		panic("an assignment submitted a raft command other than its file id ceiling")
+	}
+	return nil, nil
+}
 
 func newLeaderMaster() *MasterServer {
 	topo := topology.NewTopology("test", sequence.NewMemorySequencer(), 1<<20, 5, false)
@@ -414,6 +422,9 @@ func TestAssignFailsFastWhenDiskTypeUnserved(t *testing.T) {
 		{"growth disabled", func(t *testing.T, ms *MasterServer, req *master_pb.AssignRequest) {
 			ms.option.VolumeGrowthDisabled = true
 		}},
+		{"data center constraint", func(t *testing.T, ms *MasterServer, req *master_pb.AssignRequest) {
+			req.DataCenter = "dc1"
+		}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -437,6 +448,7 @@ func TestAssignFailsFastWhenDiskTypeUnserved(t *testing.T) {
 			}
 			assert.Contains(t, err.Error(), topology.NoWritableVolumes)
 			assert.Contains(t, err.Error(), `no volume server carries the default (unlabeled) disk layout`)
+			assert.Contains(t, err.Error(), `filer -disk, fs.configure -disk`)
 			assert.Less(t, elapsed, 2*time.Second)
 		})
 	}
@@ -463,6 +475,7 @@ func TestAssignFailsFastNamesExplicitHdd(t *testing.T) {
 	assert.Contains(t, err.Error(), topology.NoWritableVolumes)
 	assert.Contains(t, err.Error(), `no volume server carries the "hdd" disk layout`)
 	assert.NotContains(t, err.Error(), "default (unlabeled)")
+	assert.NotContains(t, err.Error(), "fs.configure")
 	assert.Less(t, elapsed, 2*time.Second)
 }
 
@@ -502,5 +515,22 @@ func TestUnservedLayoutWarningBoundedAndExpiring(t *testing.T) {
 	flood.Do("opt-flood", fmt.Errorf("e"))
 	if len(flood.last) != 1 {
 		t.Fatalf("expected full reset at cap, got %d entries", len(flood.last))
+	}
+}
+
+// An assign naming a data center the topology does not have is refused at
+// once, before it queues a volume growth that could never place a volume
+// there.
+func TestAssignRefusesADataCenterThatDoesNotExist(t *testing.T) {
+	ms := newLeaderMaster()
+	ms.Topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").
+		GetOrCreateDataNode("127.0.0.1", 8080, 18080, "127.0.0.1", "node1", map[string]uint32{"": 10})
+
+	_, err := ms.Assign(context.Background(), &master_pb.AssignRequest{Count: 1, DataCenter: "dc9"})
+	if err == nil || !strings.Contains(err.Error(), "data center dc9 not found in topology") {
+		t.Fatalf("assign to a data center that does not exist = %v, want it not found", err)
+	}
+	if n := len(ms.volumeGrowthRequestChan); n != 0 {
+		t.Fatalf("assign to a data center that does not exist queued %d volume growths", n)
 	}
 }

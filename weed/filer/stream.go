@@ -2,6 +2,7 @@ package filer
 
 import (
 	"bytes"
+	"cmp"
 	"container/list"
 	"context"
 	"fmt"
@@ -76,10 +77,15 @@ func HasData(entry *filer_pb.Entry) bool {
 	return len(entry.GetChunks()) > 0
 }
 
+// IsSameData reports whether two entries hold the same content. A size
+// change over the same chunks is a cut or a sparse grow, so it is not.
 func IsSameData(a, b *filer_pb.Entry) bool {
 
-	if len(a.Content) > 0 || len(b.Content) > 0 {
-		return bytes.Equal(a.Content, b.Content)
+	if FileSize(a) != FileSize(b) {
+		return false
+	}
+	if !bytes.Equal(a.Content, b.Content) {
+		return false
 	}
 
 	return isSameChunks(a.Chunks, b.Chunks)
@@ -89,27 +95,75 @@ func isSameChunks(a, b []*filer_pb.FileChunk) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	sortedA := slices.Clone(a)
-	sortedB := slices.Clone(b)
-	slices.SortFunc(sortedA, func(i, j *filer_pb.FileChunk) int {
-		return strings.Compare(i.ETag, j.ETag)
-	})
-	slices.SortFunc(sortedB, func(i, j *filer_pb.FileChunk) int {
-		return strings.Compare(i.ETag, j.ETag)
-	})
-	for i := 0; i < len(sortedA); i++ {
-		if sortedA[i].ETag != sortedB[i].ETag {
+	// With the original order and timestamps intact, overlapping chunks
+	// have the same precedence, including ties.
+	if slices.EqualFunc(a, b, func(x, y *filer_pb.FileChunk) bool {
+		return x.ModifiedTsNs == y.ModifiedTsNs && sameChunkRangeAndData(x, y)
+	}) {
+		return true
+	}
+
+	// Disjoint chunks can be rewritten or listed in a different order.
+	byOffset := func(x, y *filer_pb.FileChunk) int { return cmp.Compare(x.Offset, y.Offset) }
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.SortFunc(a, byOffset)
+	slices.SortFunc(b, byOffset)
+	for i, chunk := range a {
+		if !sameChunkRangeAndData(chunk, b[i]) || (i > 0 && a[i-1].Offset+int64(a[i-1].Size) > chunk.Offset) {
 			return false
 		}
 	}
 	return true
 }
 
+func sameChunkRangeAndData(a, b *filer_pb.FileChunk) bool {
+	if a.Offset != b.Offset || a.Size != b.Size || a.IsChunkManifest != b.IsChunkManifest {
+		return false
+	}
+	if a.ETag != "" || b.ETag != "" {
+		return a.ETag == b.ETag
+	}
+	// An absent digest cannot identify the bytes of two different needles.
+	return (a.FileId != "" || a.Fid != nil) && sameChunk(a, b)
+}
+
+// WriteInlineContent writes bytes [offset, offset+size) of a file whose data
+// is content, with zeros past its end.
+func WriteInlineContent(w io.Writer, content []byte, offset, size int64) error {
+	if offset < int64(len(content)) {
+		n := min(int64(len(content))-offset, size)
+		if _, err := w.Write(content[offset : offset+n]); err != nil {
+			return err
+		}
+		size -= n
+	}
+	return writeZero(w, size)
+}
+
+// paddedContent reads as inline content followed by zeros.
+type paddedContent []byte
+
+func (c paddedContent) ReadAt(p []byte, off int64) (int, error) {
+	n := 0
+	if off < int64(len(c)) {
+		n = copy(p, c[off:])
+	}
+	clear(p[n:])
+	return len(p), nil
+}
+
 func NewFileReader(filerClient filer_pb.FilerClient, entry *filer_pb.Entry) io.Reader {
 	if len(entry.Content) > 0 {
+		if size := int64(entry.GetAttributes().GetFileSize()); size > int64(len(entry.Content)) {
+			return io.NewSectionReader(paddedContent(entry.Content), 0, size)
+		}
 		return bytes.NewReader(entry.Content)
 	}
-	return NewChunkStreamReader(filerClient, entry.GetChunks())
+	reader := NewChunkStreamReader(filerClient, entry.GetChunks())
+	if !entry.IsInRemoteOnly() {
+		reader.readHolesAsZeros(int64(maxUint64(TotalSize(entry.GetChunks()), entry.GetAttributes().GetFileSize())))
+	}
+	return reader
 }
 
 type DoStreamContent func(writer io.Writer) error
@@ -406,6 +460,7 @@ type ChunkStreamReader struct {
 	chunkBuffersBytes int64
 	lookupFileId      wdclient.LookupFileIdFunctionType
 	sourceErr         error
+	fileSize          int64
 }
 
 var _ = io.ReadSeeker(&ChunkStreamReader{})
@@ -528,6 +583,9 @@ func (c *ChunkStreamReader) prepareBufferFor(offset int64) (err error) {
 	if c.bufferOffset <= offset && offset < c.bufferOffset+int64(len(c.buffer)) {
 		return nil
 	}
+	if c.fileSize > 0 {
+		return c.bufferSparse(offset)
+	}
 	// glog.V(2).Infof("c.chunkView: %v buffer:[%d,%d) offset:%d totalSize:%d", c.chunkView, c.bufferOffset, c.bufferOffset+int64(len(c.buffer)), offset, c.totalSize)
 
 	// find a possible chunk view
@@ -549,6 +607,55 @@ func (c *ChunkStreamReader) prepareBufferFor(offset int64) (err error) {
 	}
 
 	return io.EOF
+}
+
+var holeZeros = make([]byte, 256*1024)
+
+func (c *ChunkStreamReader) readHolesAsZeros(size int64) {
+	c.fileSize = size
+	c.totalSize = max(c.totalSize, size)
+}
+
+// bufferSparse steps from the current view to the first view ending after
+// offset, then buffers that view if it covers offset, or zeros up to its start
+// or the file size.
+func (c *ChunkStreamReader) bufferSparse(offset int64) error {
+	if offset < 0 {
+		return fmt.Errorf("read at negative offset %d", offset)
+	}
+	p := c.chunkView
+	if p == nil {
+		p = c.head
+	}
+	for p != nil && p.Prev != nil && p.Value.ViewOffset > offset {
+		p = p.Prev
+	}
+	for p != nil && p.Next != nil && p.Value.ViewOffset+int64(p.Value.ViewSize) <= offset {
+		p = p.Next
+	}
+	if p != nil && insideChunk(offset, p.Value) {
+		c.chunkView = p
+		if err := c.fetchChunkToBuffer(p.Value); err != nil {
+			return err
+		}
+		if offset >= c.bufferOffset+int64(len(c.buffer)) {
+			return c.rememberSourceError(io.ErrUnexpectedEOF)
+		}
+		return nil
+	}
+	if offset >= c.fileSize {
+		return io.EOF
+	}
+	end := c.fileSize
+	if p != nil {
+		c.chunkView = p
+		if p.Value.ViewOffset > offset {
+			end = p.Value.ViewOffset
+		}
+	}
+	c.buffer = holeZeros[:min(end-offset, int64(len(holeZeros)))]
+	c.bufferOffset = offset
+	return nil
 }
 
 func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {

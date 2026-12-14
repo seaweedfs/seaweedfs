@@ -296,6 +296,8 @@ message VolumeMarkReadonlyResponse {
 
 message VolumeMarkWritableRequest {
     uint32 volume_id = 1;
+    // lift only a read-only mark that takes deletes, keeping a stricter one
+    bool only_can_delete = 2;
 }
 message VolumeMarkWritableResponse {
 }

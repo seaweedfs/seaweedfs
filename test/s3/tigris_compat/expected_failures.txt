@@ -2,7 +2,8 @@
 # check_results.py fails CI on any other failure, and on any test listed here
 # that passes, so remove an entry together with the fix that makes it pass.
 # An entry expects the test to fail; "<name> error" expects its setup to fail
-# before the call it checks, and any other status is a regression.
+# before the call it checks, and any other status is a regression. Text after
+# the status must match the reported error exactly.
 
 # AWS answers GetBucketPolicyStatus on a bucket without a policy with
 # NoSuchBucketPolicy, and so does SeaweedFS; the suite expects a status.
@@ -16,3 +17,7 @@ RestoreObject
 # starts with the request's bucket, as bucket/key, because AWS documents both
 # spellings. A leading slash is dropped since filer paths cannot hold it.
 RenameObject_SourceIsLiteralKey
+
+# AWS ignores an If-Modified-Since later than the current time and answers
+# 200 with the object, and so does SeaweedFS; the suite expects 304.
+GetObject_IfModifiedSince fail GET with a future If-Modified-Since: expected HTTP 304 or NotModified, got success

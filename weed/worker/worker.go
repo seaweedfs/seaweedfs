@@ -248,6 +248,7 @@ out:
 			currentLoad := len(w.state.currentTasks)
 			if currentLoad >= w.config.MaxConcurrent {
 				cmd.resp <- fmt.Errorf("worker is at capacity")
+				continue
 			}
 			task := cmd.data.(*types.TaskInput)
 			w.state.currentTasks[task.ID] = task
@@ -545,6 +546,8 @@ func (w *Worker) HandleTask(task *types.TaskInput) error {
 		w.id, task.ID, task.Type, task.VolumeID)
 
 	if err := w.setTask(task); err != nil {
+		// The admin already marked the task assigned to this worker.
+		w.completeTask(task.ID, false, err.Error())
 		return err
 	}
 

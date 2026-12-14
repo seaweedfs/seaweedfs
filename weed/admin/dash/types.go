@@ -657,6 +657,7 @@ type ServiceAccountsData struct {
 	TotalAccounts   int              `json:"total_accounts"`
 	ActiveAccounts  int              `json:"active_accounts"`
 	AvailableUsers  []string         `json:"available_users"` // For parent user dropdown
+	S3Endpoint      string           `json:"s3_endpoint,omitempty"`
 	LastUpdated     time.Time        `json:"last_updated"`
 }
 

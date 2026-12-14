@@ -14,18 +14,40 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
-// LogDeleteGrace is how old a snapshot is before the log files below its
-// offsets go. A reader's view of the table is at most ViewRefresh old, so it
-// already reads those offsets from the table, never from a file being deleted.
+// LogDeleteGrace is how old a snapshot is, and how long ago its deleter first
+// loaded it, before the log files below its offsets go. A reader's view of
+// the table is at most ViewRefresh old, so it already reads those offsets
+// from the table, never from a file being deleted.
 const LogDeleteGrace = time.Minute
+
+// Sightings maps a table's snapshots to when a load of the table first
+// returned them. A load returns a snapshot only once its table update has
+// landed, so its sighting bounds when readers could first see it, however
+// late the update landed after the snapshot's timestamp.
+type Sightings map[int64]time.Time
+
+// Sight is s with the snapshots of meta it lacks sighted at at, and without
+// the ones meta no longer holds.
+func (s Sightings) Sight(meta table.Metadata, at time.Time) Sightings {
+	sighted := make(Sightings, len(meta.Snapshots()))
+	for _, snapshot := range meta.Snapshots() {
+		if seen, ok := s[snapshot.SnapshotID]; ok {
+			sighted[snapshot.SnapshotID] = seen
+		} else {
+			sighted[snapshot.SnapshotID] = at
+		}
+	}
+	return sighted
+}
 
 // DeletableOffsets maps each _partition to the offset its log files may be
 // deleted below at now: the offset map of the newest snapshot in the current
-// ancestry committed LogDeleteGrace before now, empty when there is none.
-func DeletableOffsets(meta table.Metadata, now time.Time) (map[string]int64, error) {
-	cutoff := now.Add(-LogDeleteGrace).UnixMilli()
+// ancestry committed and sighted in seen LogDeleteGrace before now, empty
+// when there is none.
+func DeletableOffsets(meta table.Metadata, seen Sightings, now time.Time) (map[string]int64, error) {
+	cutoff := now.Add(-LogDeleteGrace)
 	for snapshot := meta.CurrentSnapshot(); snapshot != nil; {
-		if snapshot.TimestampMs <= cutoff {
+		if sighted, ok := seen[snapshot.SnapshotID]; ok && !sighted.After(cutoff) && snapshot.TimestampMs <= cutoff.UnixMilli() {
 			return offsetsAsOf(meta, snapshot)
 		}
 		if snapshot.ParentSnapshotID == nil {
@@ -101,11 +123,12 @@ func DeleteCoveredLogFiles(ctx context.Context, client filer_pb.SeaweedFilerClie
 	return deleted, nil
 }
 
-// DeletableMark is DeletableOffsets of the view's snapshot for partition.
+// DeletableMark is DeletableOffsets of the view's snapshot for partition, by
+// when the views of the table first sighted each snapshot.
 func (v *View) DeletableMark(partition string, now time.Time) (int64, error) {
 	if v.meta == nil {
 		return 0, nil
 	}
-	offsets, err := DeletableOffsets(v.meta, now)
+	offsets, err := DeletableOffsets(v.meta, v.seen, now)
 	return offsets[partition], err
 }

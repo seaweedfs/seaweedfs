@@ -507,7 +507,7 @@ type fakeBroker struct {
 	holding bool
 	holdAt  int64
 	// onFetch runs as a fetch arrives
-	onFetch func()
+	onFetch func(req *mq_pb.FetchMessageRequest)
 	// fetchErrorCode, when set, answers every fetch with that broker error, as a broker that cannot read the files does
 	fetchErrorCode int32
 }

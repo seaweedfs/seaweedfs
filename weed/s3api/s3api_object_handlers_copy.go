@@ -89,9 +89,10 @@ func hasPrefixFold(s, prefix string) bool {
 // prefixObjectSource presents the object stored on a key that other keys are nested
 // under as the plain object that key names. The entry itself stays a directory - it
 // is where those keys live - so a caller that copies or moves the object works off
-// this view and leaves the directory, and everything under it, alone.
-func prefixObjectSource(entry *filer_pb.Entry) *filer_pb.Entry {
-	if entry == nil || !entry.IsPrefixObject() {
+// this view and leaves the directory, and everything under it, alone. The "dir/"
+// key names the directory itself, not that object.
+func prefixObjectSource(entry *filer_pb.Entry, object string) *filer_pb.Entry {
+	if entry == nil || !entry.IsPrefixObject() || strings.HasSuffix(object, "/") {
 		return entry
 	}
 	flattened := proto.Clone(entry).(*filer_pb.Entry)
@@ -200,6 +201,17 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// CopyObject copies the whole object: S3 refuses a range rather than
+	// ignore it. A part of an object is copied with UploadPartCopy.
+	if strings.Join(r.Header.Values("Range"), "") != "" {
+		s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, "RANGE is not supported in Copy!")
+		return
+	}
+	if strings.Join(r.Header.Values("x-amz-copy-source-range"), "") != "" {
+		s3err.WriteErrorResponseWithMessage(w, r, s3err.ErrInvalidArgument, "Illegal copy header")
+		return
+	}
+
 	replaceMeta, replaceTagging := replaceDirective(r.Header)
 
 	// If source object is empty or bucket is empty, reply back invalid copy source.
@@ -241,7 +253,8 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	// setting. Surface them as headers so every downstream parse sees them.
 	// This runs after the ACL check above: it re-authenticates the request, and
 	// these headers are not in the client's SignedHeaders.
-	if !IsSSECRequest(r) && r.Header.Get(s3_constants.AmzServerSideEncryption) == "" {
+	requestsEncryption := IsSSECRequest(r) || r.Header.Get(s3_constants.AmzServerSideEncryption) != ""
+	if !requestsEncryption {
 		encryptionConfig, encErr := s3a.GetBucketEncryptionConfig(dstBucket)
 		switch {
 		case encErr == nil:
@@ -269,7 +282,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	entry, err := s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
-	entry = prefixObjectSource(entry)
+	entry = prefixObjectSource(entry, srcObject)
 	if errCode := classifyCopySourceError(entry, err); errCode != s3err.ErrNone {
 		s3err.WriteErrorResponse(w, r, errCode)
 		return
@@ -281,11 +294,21 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// A "dir/" key is kept as the directory's own entry, which holds a marker's
+	// inline body but not an object's data: a copy onto one came out an empty
+	// directory, and the chunks copied for it were left unreferenced.
+	if strings.HasSuffix(dstObject, "/") {
+		s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
+		return
+	}
+
 	sameDestination := srcBucket == dstBucket && srcObject == dstObject
 	changesStorageClass := s3a.copyChangesStorageClass(r.Header, entry)
 	// A self-copy into a versioned bucket writes a new version instead of overwriting in
 	// place, so it is not the no-op AWS rejects. It is how an earlier version is restored.
-	if sameDestination && !(replaceMeta || replaceTagging || changesStorageClass) && srcVersioningState != s3_constants.VersioningEnabled {
+	// A self-copy that asks for encryption is how an object is re-encrypted in place;
+	// the bucket's default encryption doesn't count as asking.
+	if sameDestination && !(replaceMeta || replaceTagging || changesStorageClass || requestsEncryption) && srcVersioningState != s3_constants.VersioningEnabled {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidCopyDest)
 		return
 	}
@@ -325,15 +348,9 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 	}
 
 	replacesSource := copyReplacesSourceEntry(sameDestination, dstVersioningState, srcVersionId)
-	storageClassOnlySelfCopy := replacesSource && changesStorageClass && !(replaceMeta || replaceTagging)
-
 	// A self-copy that only changes the storage class updates the object in
-	// place and has to keep its encryption as stored. The direct strategy
-	// compares only KMS key IDs, so SSE-KMS requests stay rejected too.
-	if storageClassOnlySelfCopy && IsSSEKMSRequest(r) {
-		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidCopyDest)
-		return
-	}
+	// place, so it is refused below unless its encryption stays as stored.
+	storageClassOnlySelfCopy := replacesSource && changesStorageClass && !(replaceMeta || replaceTagging || requestsEncryption)
 
 	// The metadata-only self-copy moves no data and is never kept alive; it
 	// decides on the filled entry, so a remote-only source it may take is
@@ -381,7 +398,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 			} else {
 				rawEntry, currentErr = s3a.resolveCopySourceEntry(srcBucket, srcObject, srcVersionId, srcVersioningState)
 			}
-			currentEntry := prefixObjectSource(rawEntry)
+			currentEntry := prefixObjectSource(rawEntry, srcObject)
 			if errCode := classifyCopySourceError(currentEntry, currentErr); errCode != s3err.ErrNone {
 				return errCode
 			}
@@ -642,7 +659,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 				dstWantsSSEC, dstWantsSSEKMS, dstWantsSSES3)
 			if inlineErr != nil {
 				glog.Errorf("CopyObjectHandler inline content error: %v", inlineErr)
-				keepAlive.writeError(s3err.ErrInternalError)
+				keepAlive.writeError(s3a.mapCopyErrorToS3Error(inlineErr))
 				return
 			}
 			dstEntry.Content = inlineContent
@@ -664,7 +681,7 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		}
 	} else {
 		// Use unified copy strategy approach
-		dstChunks, dstMetadata, copyErr := copyObjectData(s3a, entry, r, srcBucket, dstBucket, srcObject, dstObject, replacesSource)
+		dstChunks, dstMetadata, copyErr := copyObjectData(s3a, entry, r, srcBucket, dstBucket, srcObject, dstObject)
 		if copyErr != nil {
 			glog.Errorf("CopyObjectHandler unified copy error: %v", copyErr)
 			// Map errors to appropriate S3 errors
@@ -1362,9 +1379,16 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	publishPartCopied := func(etag string, size, logTsNs int64) {
+		s3a.publishObjectEvent(r, s3notification.Event{
+			Name: s3notification.EventMultipartUploadPartCopied, Bucket: dstBucket, Key: dstObject, LogTsNs: logTsNs,
+			UploadID: uploadID, PartNumber: int32(partID), PartSize: size, PartETag: etag,
+		})
+	}
 	// Inline-Content sources have no chunks for the raw-byte path to copy;
 	// the plaintext stream serves their range instead.
 	if uploadEntryHasSSE(uploadEntry) || sourceEntryIsEncrypted(entry) || uploadEntryHasChecksum(uploadEntry) || len(entry.Content) > 0 {
+		r, commit := withObjectCommit(r)
 		etag, sseMetadata, errCode := copyPartReencrypt(s3a, r, entry, startOffset, endOffset, dstBucket, dstObject, uploadID, partID, uploadEntry)
 		if errCode != s3err.ErrNone {
 			keepAlive.writeError(errCode)
@@ -1375,6 +1399,8 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 			keepAlive.writeError(code)
 			return
 		}
+		logTsNs, size := commit.noted()
+		publishPartCopied(etag, size, logTsNs)
 		keepAlive.writeSuccess(func() {
 			setEtag(w, etag)
 			// Mirror PutObjectPartHandler: write x-amz-server-side-encryption /
@@ -1461,6 +1487,8 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 
 	// Calculate ETag for the part
 	etag := copyEntryETag(dstEntry)
+	// mkFile returns no filer stamp, so the event takes the gateway's clock
+	publishPartCopied(etag, int64(dstEntry.Attributes.FileSize), 0)
 	keepAlive.writeSuccess(func() { setEtag(w, etag) }, buildCopyPartResult(etag, t, SSEResponseMetadata{}))
 }
 
@@ -3372,7 +3400,7 @@ func (s3a *S3ApiServer) copyChunksWithSSEKMS(entry *filer_pb.Entry, r *http.Requ
 		if err != nil {
 			glog.V(2).Infof("Could not get bucket metadata for default encryption: %v", err)
 		} else if bucketMetadata != nil && bucketMetadata.Encryption != nil && bucketMetadata.Encryption.SseAlgorithm == "aws:kms" {
-			destKeyID = bucketMetadata.Encryption.KmsKeyId
+			destKeyID = sseKMSKeyIDOrDefault(bucketMetadata.Encryption.KmsKeyId)
 			bucketKeyEnabled = bucketMetadata.Encryption.BucketKeyEnabled
 		}
 	}

@@ -158,7 +158,7 @@ func TestDelayedPeerUnlinkKeepsRenamedOntoName(t *testing.T) {
 	if err := wfs.applyLocalMetadataEvent(ctx, rename); err != nil {
 		t.Fatalf("apply local rename: %v", err)
 	}
-	wfs.inodeToPath.MovePath("/final", "/tmp")
+	wfs.inodeToPath.MovePath("/final", "/tmp", 0)
 	del := &filer_pb.SubscribeMetadataResponse{Directory: "/", TsNs: 10, EventNotification: &filer_pb.EventNotification{OldEntry: link("tmp")}}
 	if err := wfs.metaCache.ApplyMetadataResponse(ctx, del, meta_cache.SubscriberMetadataResponseApplyOptions); err != nil {
 		t.Fatalf("apply peer delete: %v", err)
