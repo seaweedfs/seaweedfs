@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -356,5 +357,29 @@ func TestSSES3PutFileReusesGatewayConnection(t *testing.T) {
 	}
 	if n := conns.Load(); n != 1 {
 		t.Fatalf("three uploads opened %d connections, want 1", n)
+	}
+}
+
+func TestSSES3PutFileCredentialFailureSendsNothing(t *testing.T) {
+	t.Setenv("AWS_REGION", "us-east-1")
+	var calls atomic.Int32
+	gw := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("ETag", `"sent"`)
+		w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+	}))
+	defer gw.Close()
+	reader := gatewayReader(t, "/buckets/bucket", gw.URL)
+	reader.cfg.HTTPClient = gw.Client()
+	reader.cfg.Credentials = aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+		return aws.Credentials{}, errors.New("credential refresh failed")
+	})
+	const root = "/buckets/bucket/alice"
+	publication := &mountPublication{revision: 1, id: "upload"}
+	if _, err := reader.putMountFile(t.Context(), root, root+"/file", "", "tenant-a", 7, strings.NewReader("test"), 4, publication); err == nil || calls.Load() != 0 {
+		t.Fatalf("put = %v after %d requests, want a credential error before any request", err, calls.Load())
+	}
+	if publication.attempted {
+		t.Fatal("a publication that never reached the gateway counts as sent")
 	}
 }

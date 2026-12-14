@@ -158,7 +158,15 @@ func (r *SSES3Reader) putMountFile(ctx context.Context, mountRoot, fullPath, pre
 		return "", err
 	}
 	if publication != nil {
-		publication.attempted = true
+		// Signing runs earlier in Finalize, so a credential failure sent nothing.
+		opt = append(opt, func(o *s3.Options) {
+			o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+				return stack.Finalize.Add(middleware.FinalizeMiddlewareFunc("MountSSES3Sent", func(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (middleware.FinalizeOutput, middleware.Metadata, error) {
+					publication.attempted = true
+					return next.HandleFinalize(ctx, in)
+				}), middleware.After)
+			})
+		})
 	}
 	resp, err := client.PutObject(ctx, req, opt...)
 	if err != nil {
