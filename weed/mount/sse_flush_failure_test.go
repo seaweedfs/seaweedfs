@@ -400,6 +400,10 @@ func TestCSISSELostPublicationChangedByPeer(t *testing.T) {
 		late.Extended = map[string][]byte{}
 	}
 	late.Extended[s3_constants.MountSSES3UploadKey] = []byte(fh.sseStage.priorIDs[0])
+	// Create now publishes an empty object with a digest. Match the native
+	// truncate path, which clears the digest and SSE metadata but keeps the ID.
+	late.ClearContentDigest()
+	late.ClearSSE()
 	f.put(path, late)
 	g.mu.Lock()
 	g.failPUT = 0
