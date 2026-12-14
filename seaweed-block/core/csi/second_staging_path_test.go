@@ -50,3 +50,21 @@ func TestStageOfAReplicatedVolumeElsewhereOrWithAContradictoryTargetIsRefused(t 
 		})
 	}
 }
+
+// Control: a retained record of another staging path that is proven
+// unmounted does not block a fresh stage at the new path.
+func TestStageOfAReplicatedVolumeAtANewPathAfterTheOldOneIsUnmounted(t *testing.T) {
+	ns, _, mn, mm, a, nqn := mountedReplicatedFixture(t, transportNVMe, "3")
+	mm.mounted[a] = false
+	b := t.TempDir()
+	_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+		VolumeId: "v1", StagingTargetPath: b, VolumeCapability: testVolumeCapability(),
+		VolumeContext:  map[string]string{"replicationFactor": "3"},
+		PublishContext: map[string]string{"protocol": transportNVMe, "nqn": nqn, "nvmeAddr": "127.0.0.1:4421"}})
+	if err != nil {
+		t.Fatalf("stage at a new path after the old one is unmounted: %v (calls %v)", err, mn.calls)
+	}
+	if !mm.mounted[b] {
+		t.Fatal("the new staging path is not mounted")
+	}
+}

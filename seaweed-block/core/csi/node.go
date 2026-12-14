@@ -202,6 +202,9 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 		return &csipb.NodeStageVolumeResponse{}, nil
 	}
 
+	if err := s.refuseAnotherStagingPath(ctx, req.GetVolumeContext(), volumeID, stagingPath); err != nil {
+		return nil, err
+	}
 	transport := transportFromContext(req.GetPublishContext(), req.GetVolumeContext())
 	if transport == transportNVMe {
 		return s.stageNVMe(ctx, req, volumeID, stagingPath)

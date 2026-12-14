@@ -76,7 +76,7 @@ func (s *NodeServer) checkMountedReplicatedPaths(ctx context.Context, volumeID, 
 	if transport != "" {
 		target = s.mountedTarget(volumeID, stagingPath, transport)
 	}
-	if target == "" {
+	if target == "" || !targetMatchesTransport(transport, target) {
 		return refuseMountedUnknownTarget(volumeID, replicationFactor)
 	}
 	// The inventory must prove exactly one path: an error, an empty list or
@@ -167,4 +167,40 @@ func refuseMountedUnprovenInventory(volumeID, replicationFactor string, cause er
 	return status.Errorf(codes.FailedPrecondition,
 		"volume %s (replicationFactor=%q) is mounted but its live paths cannot be proven to be exactly one (%v); stop the workload, unstage and restage the volume with one path",
 		volumeID, replicationFactor, cause)
+}
+
+// targetMatchesTransport reports whether a staged target name is of the kind
+// its transport uses: an NVMe target is an NQN, an iSCSI target is not.
+func targetMatchesTransport(transport, target string) bool {
+	isNQN := strings.HasPrefix(target, "nqn.")
+	switch transport {
+	case transportNVMe:
+		return isNQN
+	case transportISCSI:
+		return !isNQN
+	}
+	return false
+}
+
+// refuseAnotherStagingPath keeps one staging path per volume on this node for
+// a replicated volume: a fresh stage is refused, with nothing logged out or
+// disconnected, while the retained staged state names another staging path
+// that is still mounted or not proven unmounted. Called under the volume's
+// operation lock.
+func (s *NodeServer) refuseAnotherStagingPath(ctx context.Context, volumeContext map[string]string, volumeID, stagingPath string) error {
+	s.stagedMu.Lock()
+	info := s.staged[volumeID]
+	s.stagedMu.Unlock()
+	if info == nil || info.stagingPath == "" || info.stagingPath == stagingPath {
+		return nil
+	}
+	if singleReplicaVolume(info.replicationFactor) && singleReplicaVolume(volumeContext["replicationFactor"]) {
+		return nil
+	}
+	if mounted, err := s.mountUtil.IsMounted(ctx, info.stagingPath); err == nil && !mounted {
+		return nil
+	}
+	return status.Errorf(codes.FailedPrecondition,
+		"volume %s (replicationFactor=%q) is still staged at %q; unstage it there before staging it at %q",
+		volumeID, info.replicationFactor, info.stagingPath, stagingPath)
 }
