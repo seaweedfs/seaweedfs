@@ -103,7 +103,20 @@ func (b *MessageQueueBroker) sealAndReportGeneration(ctx context.Context, t topi
 			glog.Warningf("seal topic %s partition %v epoch %d: %v", t, p, epoch, err)
 		}
 	}
-	go b.reportGenerationEnded(t, p, epoch)
+	b.reportGenerationEndedOnce(t, p, epoch)
+}
+
+// reportGenerationEndedOnce reports in the background unless a report of the
+// same generation is still being retried.
+func (b *MessageQueueBroker) reportGenerationEndedOnce(t topic.Topic, p topic.Partition, epoch int64) {
+	key := fmt.Sprintf("%s %s %d", t, p, epoch)
+	if _, retrying := b.generationReports.LoadOrStore(key, struct{}{}); retrying {
+		return
+	}
+	go func() {
+		defer b.generationReports.Delete(key)
+		b.reportGenerationEnded(t, p, epoch)
+	}()
 }
 
 const generationReportTimeout = 30 * time.Second
