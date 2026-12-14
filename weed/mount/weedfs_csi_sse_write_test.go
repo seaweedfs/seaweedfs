@@ -215,15 +215,15 @@ type fakeSSES3Gateway struct {
 	onRefusal   func()
 	loseReply   atomic.Bool
 	dropReply   atomic.Bool
+	delayCommit atomic.Bool
+	commitLater func()
+	failRefresh atomic.Bool
 	block       chan struct{}
 	blockKey    string
 	blockHit    chan struct{}
 	calls       atomic.Int32
 	getCalls    atomic.Int32
 	postCalls   atomic.Int32
-	delayCommit atomic.Bool
-	commitLater func()
-	failRefresh atomic.Bool
 }
 
 func (g *fakeSSES3Gateway) cryptCTR(iv, src []byte) []byte {
