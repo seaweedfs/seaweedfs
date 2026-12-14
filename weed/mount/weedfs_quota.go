@@ -8,6 +8,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/server/constants"
 )
 
 const (
@@ -17,8 +18,9 @@ const (
 	fastQuotaCheckInterval = 5 * time.Second
 	// Threshold for switching to fast check (90% of quota)
 	quotaWarningThreshold = 0.9
-	// A volume heartbeat plus the master's statistics cache, with margin.
-	sseStatisticsLag = 15 * time.Second
+	// The master keeps a volume server whose heartbeats are up to three
+	// pulses late, then caches Statistics for 5s; add margin.
+	sseStatisticsLag = 3*constants.VolumePulsePeriod + 10*time.Second
 )
 
 type ssePublication struct {
