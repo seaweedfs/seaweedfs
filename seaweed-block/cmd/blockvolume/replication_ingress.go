@@ -117,7 +117,7 @@ func (r *replicationIngress) FenceAsPrimaryWithPeers(epoch uint64, hasPeers bool
 				return err
 			}
 		}
-		r.stopLocked(true)
+		r.stopLocked()
 		return r.notePrimaryEpoch(epoch)
 	}
 	if r.rf1Only != "" {
@@ -218,7 +218,15 @@ func (r *replicationIngress) roleLocked(epoch uint64, primary bool) error {
 	}
 	return nil
 }
-func (r *replicationIngress) stopLocked(withdrawn bool) {
+
+// stopLocked closes both lanes and every replication connection at once.
+// After a withdrawal FenceAsPrimary has drained the admitted mutations and
+// the role is revoked; on a process stop the process is leaving. Either way
+// a peer must not hold the stop: a live primary never closes an idle
+// connection, and waiting for it lasted until the service manager's kill.
+// An entry already being applied still finishes before storage closes: the
+// listener's stop waits for every handler.
+func (r *replicationIngress) stopLocked() {
 	if r.cancel != nil {
 		r.cancel()
 		r.cancel = nil
@@ -228,14 +236,7 @@ func (r *replicationIngress) stopLocked(withdrawn bool) {
 		r.dual = nil
 	}
 	if r.listener != nil {
-		if withdrawn {
-			// FenceAsPrimary already drained admitted mutations. The role has
-			// been revoked, so disconnect idle peers instead of waiting for
-			// them to close a connection to an endpoint they no longer own.
-			r.listener.StopHard()
-		} else {
-			r.listener.Stop()
-		}
+		r.listener.StopHard()
 		r.listener = nil
 	}
 }
@@ -243,5 +244,5 @@ func (r *replicationIngress) Stop() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
-	r.stopLocked(false)
+	r.stopLocked()
 }

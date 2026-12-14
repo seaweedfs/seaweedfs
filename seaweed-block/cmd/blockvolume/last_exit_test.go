@@ -152,6 +152,20 @@ func holderLastExitChild(t *testing.T, mode, root string, code int, reason strin
 	return captured.Bytes(), elapsed
 }
 
+// decisionRecord is the JSON the decision line ("exiting ... record=") carries;
+// the final "exited" line follows it on the next line.
+func decisionRecord(out []byte) []byte {
+	at := bytes.Index(out, []byte("record="))
+	if at < 0 {
+		return nil
+	}
+	rec := out[at+len("record="):]
+	if nl := bytes.IndexByte(rec, '\n'); nl >= 0 {
+		rec = rec[:nl]
+	}
+	return bytes.TrimSpace(rec)
+}
+
 func TestHolderLastExitRecordAndFinalLineAgree(t *testing.T) {
 	for _, tc := range []struct {
 		code   int
@@ -187,9 +201,11 @@ func TestHolderLastExitRecordAndFinalLineAgree(t *testing.T) {
 			if got, ok := holderExitReasons[record.Reason]; !ok || got != record.Code {
 				t.Fatalf("record not in registry: %+v", record)
 			}
-			at := bytes.Index(line, []byte("record="))
-			if at < 0 || !bytes.Equal(bytes.TrimSpace(line[at+len("record="):]), bytes.TrimSpace(raw)) {
-				t.Fatalf("final line differs from record: %s / %s", line, raw)
+			if got := decisionRecord(line); got == nil || !bytes.Equal(got, bytes.TrimSpace(raw)) {
+				t.Fatalf("decision line differs from record: %s / %s", line, raw)
+			}
+			if final := fmt.Sprintf("blockvolume: exited status=%d reason=%s drained=true", record.Code, record.Reason); !bytes.Contains(line, []byte(final)) {
+				t.Fatalf("final line differs from record, want %q: %s", final, line)
 			}
 			if tc.code != 2 && (record.Facts.VolumeID != "volume-a" || record.Facts.Generation != 19 || record.Facts.ServerID != "server-a" || record.Facts.LayoutID != "1234567890abcdef1234567890abcdef") {
 				t.Fatalf("deciding facts missing: %+v", record.Facts)
@@ -250,9 +266,8 @@ func TestHolderLastExitRejectsUnregisteredReasonClass(t *testing.T) {
 			if bytes.Count(line, []byte("blockvolume: ERROR unregistered exit reason")) != 1 {
 				t.Fatalf("want one registry error: %s", line)
 			}
-			at := bytes.Index(line, []byte("record="))
-			if at < 0 || !bytes.Equal(bytes.TrimSpace(line[at+len("record="):]), bytes.TrimSpace(raw)) {
-				t.Fatalf("final line differs from guarded record: %s / %s", line, raw)
+			if got := decisionRecord(line); got == nil || !bytes.Equal(got, bytes.TrimSpace(raw)) {
+				t.Fatalf("decision line differs from guarded record: %s / %s", line, raw)
 			}
 		})
 	}

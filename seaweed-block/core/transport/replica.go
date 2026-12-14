@@ -252,18 +252,10 @@ func (r *ReplicaListener) Serve() {
 
 // Stop shuts down the listener. Safe to call multiple times. Closes
 // the listener (no new accepts) and waits for in-flight handlers to
-// drain. Handlers will exit on their own when the remote side closes
-// the conn or sends a frame; if you need to force handler exit
-// regardless of remote state (e.g., simulating replica-process death
-// in tests), use StopHard.
-//
-// Production / operational guidance: prefer Stop for normal shutdown
-// (process exit, role change, volume close) — handlers exit cleanly
-// after the OS-level FIN/RST from the remote primary's process exit
-// or transport timeout. StopHard is intended for test fault-injection
-// and exceptional emergency-stop paths only; using it as the default
-// shutdown route on production deployments would mask graceful-drain
-// bugs that real-world primaries depend on.
+// drain. A handler returns only when the remote side closes the conn
+// or sends a frame, and a live primary keeps an idle connection open:
+// Stop is for tests that close the remote side. Production stops (a
+// process stop, a role withdrawal) use StopHard.
 func (r *ReplicaListener) Stop() {
 	select {
 	case <-r.stopCh:
@@ -276,15 +268,15 @@ func (r *ReplicaListener) Stop() {
 	r.closeSettledSessions()
 }
 
-// StopHard is like Stop but also forcibly closes all active handler
-// connections so handlers exit immediately. Used by component tests
-// that simulate "replica process died" without ever closing the
-// remote (primary) side of the conn — in production, the OS would
-// FIN/RST conns from a dead process; on localhost in-process tests,
-// nothing closes them, and Stop's wg.Wait would block forever.
+// StopHard is like Stop but also closes every active handler connection,
+// so handlers exit at once; it still waits for each handler, so an entry
+// being applied finishes (its ack may not reach the primary). The primary
+// sees what it sees when a replica process dies.
 //
-// Role withdrawal may also use this after FenceAsPrimary has drained all
-// admitted mutations: idle peer connections must not hold a withdrawn endpoint.
+// Used by a replica's process stop (a live primary never closes an idle
+// connection), by role withdrawal after FenceAsPrimary has drained all
+// admitted mutations (idle peers must not hold a withdrawn endpoint), and
+// by tests that simulate a dead replica process.
 // Safe to call multiple times. Idempotent.
 //
 // This seam exists to make the restart-catch-up component test
