@@ -416,7 +416,12 @@ func (s3a *S3ApiServer) listUploadEntries(bucket, object, uploadDirectory string
 	}
 }
 
-func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *s3.CompleteMultipartUploadInput, parts *CompleteMultipartUpload, uploadDirectory, entryName, dirName string, completedPartNumbers []int, completedPartMap map[int][]string, maxPartNo int) (*multipartCompletionState, *CompleteMultipartUploadResult, s3err.ErrorCode) {
+type completedPartAttempt struct {
+	partNumber int
+	etag       string
+}
+
+func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *s3.CompleteMultipartUploadInput, parts *CompleteMultipartUpload, uploadDirectory, entryName, dirName string, completedPartNumbers []int, completedPartMap map[int][]string, unmatched map[completedPartAttempt]bool, maxPartNo int) (*multipartCompletionState, *CompleteMultipartUploadResult, s3err.ErrorCode) {
 	if output, _ := s3a.committedCompletion(r, input); output != nil {
 		parentCtx, cancel := context.WithTimeout(context.Background(), createLookupTimeout)
 		defer cancel()
@@ -511,6 +516,10 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			}
 			partEntries[partNumber] = append(partEntries[partNumber], entry)
 			foundEntry = true
+			if len(completedPartsByNumber) > 1 {
+				delete(unmatched, completedPartAttempt{partNumber, normalizedPartETag})
+			}
+			break
 		}
 		if foundEntry {
 			if !entityWithTtl && entry.Attributes != nil && entry.Attributes.TtlSec > 0 {
@@ -524,6 +533,9 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 		} else {
 			deleteEntries = append(deleteEntries, entry)
 		}
+	}
+	if len(unmatched) != 0 {
+		return nil, nil, s3err.ErrInvalidPartOrder
 	}
 	if entityTooSmall {
 		stats.S3HandlerCounter.WithLabelValues(stats.ErrorCompleteEntityTooSmall).Inc()
@@ -719,6 +731,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 	}
 	completedPartNumbers := []int{}
 	completedPartMap := make(map[int][]string)
+	var unmatched map[completedPartAttempt]bool
 
 	maxPartNo := 1
 	lastSeenPartNo := 0
@@ -728,8 +741,22 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			return nil, s3err.ErrInvalidPartOrder
 		}
 		lastSeenPartNo = part.PartNumber
-		if _, ok := completedPartMap[part.PartNumber]; !ok {
+		if previous, ok := completedPartMap[part.PartNumber]; !ok {
 			completedPartNumbers = append(completedPartNumbers, part.PartNumber)
+		} else {
+			// A resend can name distinct attempts of the same part. Require each
+			// to match, and never let one entry be both selected and deleted.
+			if unmatched == nil {
+				unmatched = make(map[completedPartAttempt]bool)
+			}
+			if len(previous) == 1 {
+				unmatched[completedPartAttempt{part.PartNumber, normalizeCompletePartETag(previous[0])}] = true
+			}
+			attempt := completedPartAttempt{part.PartNumber, normalizeCompletePartETag(part.ETag)}
+			if unmatched[attempt] {
+				return nil, s3err.ErrInvalidPartOrder
+			}
+			unmatched[attempt] = true
 		}
 		completedPartMap[part.PartNumber] = append(completedPartMap[part.PartNumber], part.ETag)
 		maxPartNo = maxInt(maxPartNo, part.PartNumber)
@@ -753,7 +780,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 	cond, reducible := buildWriteCondition(r)
 	completionBody := func() s3err.ErrorCode {
 		var prepCode s3err.ErrorCode
-		completionState, output, prepCode = s3a.prepareMultipartCompletionState(r, input, parts, uploadDirectory, entryName, dirName, completedPartNumbers, completedPartMap, maxPartNo)
+		completionState, output, prepCode = s3a.prepareMultipartCompletionState(r, input, parts, uploadDirectory, entryName, dirName, completedPartNumbers, completedPartMap, unmatched, maxPartNo)
 		if prepCode != s3err.ErrNone || output != nil {
 			return prepCode
 		}
@@ -2346,8 +2373,12 @@ func getEtagFromEntry(entry *filer_pb.Entry) string {
 	return "\"" + etag + "\""
 }
 
+func normalizeCompletePartETag(partETag string) string {
+	return strings.Trim(strings.TrimSpace(partETag), `"`)
+}
+
 func validateCompletePartETag(partETag string, entry *filer_pb.Entry) (match bool, invalid bool, normalizedPartETag string, normalizedEntryETag string) {
-	normalizedPartETag = strings.Trim(strings.TrimSpace(partETag), `"`)
+	normalizedPartETag = normalizeCompletePartETag(partETag)
 	if normalizedPartETag == "" {
 		return false, true, normalizedPartETag, ""
 	}
