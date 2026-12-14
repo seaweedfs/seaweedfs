@@ -192,8 +192,10 @@ const absentInterval = 5 * time.Millisecond
 
 // Absent checks that probe stays false for the whole window (at most
 // MaxAbsent), failing at the first true. A negative check needs an
-// interval; this one is named and bounded. ctx ending first is a failure:
-// the window was not held.
+// interval; this one is named and bounded. ctx ending before the window
+// does, including while a probe runs, is a failure: the window was not
+// held. The probe must be quick and must not block: it reads state, it
+// does not wait for it.
 func Absent(ctx context.Context, what string, window time.Duration, probe func() bool) error {
 	if window > MaxAbsent {
 		return fmt.Errorf("waits: %s: window %v exceeds %v; use AbsentLong with a reason", what, window, MaxAbsent)
@@ -217,7 +219,11 @@ func absent(ctx context.Context, what string, window time.Duration, probe func()
 		if ctx.Err() != nil {
 			return fmt.Errorf("waits: %s: window %v not held: %w", what, window, context.Cause(ctx))
 		}
-		if probe() {
+		happened := probe()
+		if ctx.Err() != nil {
+			return fmt.Errorf("waits: %s: window %v not held: %w", what, window, context.Cause(ctx))
+		}
+		if happened {
 			return fmt.Errorf("waits: %s happened %v into a %v window", what, time.Since(start).Round(time.Millisecond), window)
 		}
 		left := time.Until(end)
