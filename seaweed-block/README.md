@@ -258,8 +258,9 @@ flowchart LR
 2. On `fsync`, the primary syncs its local disk and asks every replica to confirm in parallel. When `fsync`
    completes depends on the flush policy (`blockvolume --replication-ack`, below).
 3. A replica that misses writes is marked `degraded`. It catches up by itself while the writes it missed are still
-   in the primary's WAL; past that it needs a rebuild, which only the dual-lane recovery mode runs (see the
-   [known limits](#replicated-volumes-preview)).
+   in the primary's WAL; past that it needs a rebuild, which only the dual-lane recovery mode runs. A rebuild may
+   not finish while the volume takes writes: stop the workload to let it complete. (See the
+   [known limits](#replicated-volumes-preview).)
 4. `blockmaster` gives the primary an epoch. At a failover it raises the epoch and fences the remaining replicas at
    the new one, so they refuse the old primary's writes. A lease does not stop a primary cut off from `blockmaster`.
 
@@ -288,7 +289,7 @@ flowchart LR
 
 **What the replicated mode does not have:** snapshots, restore, moves, or a copy in SeaweedFS. A replica behind the
 primary's WAL is rebuilt only in the dual-lane recovery mode, and after an unplanned failover the guest must recover
-as after a crash.
+as after a crash. A rebuild may not finish while the volume takes writes: stop the workload to let it complete.
 
 ## Performance
 
@@ -357,8 +358,9 @@ From the v1.1.3 [known issues](docs/releases/v1.1.3.md#known-issues), the
   switchovers are not affected.
 - A replica that fell behind the primary's WAL needs a rebuild. The default recovery mode refuses it, and the
   replica stays degraded (`legacy_rebuild_refused`); only `--recovery-mode dual-lane`, set on the primary and its
-  replicas, rebuilds it. (In v1.1.3 such a replica was rebuilt by a copy that could leave a wrong image: treat a
-  replica rebuilt under v1.1.3 as suspect.)
+  replicas, rebuilds it. A rebuild may not finish while the volume takes writes: stop the workload to let it
+  complete. (In v1.1.3 such a replica was rebuilt by a copy that could leave a wrong image: treat a replica
+  rebuilt under v1.1.3 as suspect.)
 - "With three replicas and the sync-quorum acknowledgement profile ... a second failover can lose an acknowledged
   write." Until a fix: "keep replicated volumes on the default best-effort profile, which holds automatic failover."
 - Under `best-effort`, a dropped connection can leave a replica showing healthy; "`sync-all` refuses writes while
