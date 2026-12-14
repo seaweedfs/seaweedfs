@@ -616,7 +616,7 @@ func (p *ReplicaPeer) ShipEntry(ctx context.Context, lineage transport.RecoveryL
 		return ErrPeerQueueClosed
 	}
 	result := make(chan peerWorkResult, 1)
-	if _, err := q.enqueueWriteContext(ctx, LocalWrite{LBA: lba, LSN: lsn, Data: data}, result); err != nil {
+	if _, err := q.enqueueWrite(ctx, LocalWrite{LBA: lba, LSN: lsn, Data: data}, result); err != nil {
 		return err
 	}
 	select {
@@ -649,7 +649,7 @@ func (p *ReplicaPeer) emittedFramesProgress() func() uint64 {
 	if ex == nil {
 		return nil
 	}
-	return ex.EmittedFramesCounter(id).Load
+	return ex.EmittedFrames(id).Load
 }
 
 func (p *ReplicaPeer) shipEntry(ctx context.Context, lineage transport.RecoveryLineage, lba uint32, lsn uint64, data []byte) error {
