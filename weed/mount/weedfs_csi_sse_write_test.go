@@ -937,3 +937,36 @@ func TestCSISSES3ConcurrentWritesDoNotBlockOtherFiles(t *testing.T) {
 		t.Fatalf("fileB = %q (ok=%v)", rawB, ok)
 	}
 }
+
+func TestCSISSES3RetryableFlushKeepsStage(t *testing.T) {
+	for _, status := range []int{http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests} {
+		wfs, _, gw := newCSISSES3TestMount(t)
+		var createOut fuse.CreateOut
+		if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_WRONLY), "retry.txt", &createOut); code != fuse.OK {
+			t.Fatalf("Create = %v", code)
+		}
+		if _, code := wfs.Write(nil, &fuse.WriteIn{
+			InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+			Fh:       createOut.Fh,
+		}, []byte("kept")); code != fuse.OK {
+			t.Fatalf("staged Write = %v, want OK", code)
+		}
+		gw.mu.Lock()
+		gw.failPUT = status
+		gw.mu.Unlock()
+		flush := &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh}
+		if code := wfs.Flush(nil, flush); code == fuse.OK {
+			t.Fatalf("%d: Flush = OK, want an error", status)
+		}
+		if fh, ok := wfs.fhMap.FindFileHandle(createOut.NodeId); !ok || !fh.hasDirtySSEStage() {
+			t.Fatalf("%d: retryable failure dropped the staged write", status)
+		}
+		gw.mu.Lock()
+		gw.failPUT = 0
+		gw.mu.Unlock()
+		if code := wfs.Flush(nil, flush); code != fuse.OK {
+			t.Fatalf("%d: retried Flush = %v, want OK", status, code)
+		}
+		wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+	}
+}
