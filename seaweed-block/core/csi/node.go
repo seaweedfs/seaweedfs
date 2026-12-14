@@ -42,9 +42,6 @@ type ISCSIUtil interface {
 	// SessionPortals lists one entry per session for iqn: its portal when the
 	// session is logged in, "" when it is not or cannot be read.
 	SessionPortals(ctx context.Context, iqn string) ([]string, error)
-	// SessionDevices lists the block devices of iqn's sessions now, without
-	// waiting for any to appear.
-	SessionDevices(ctx context.Context, iqn string) ([]string, error)
 	RescanDevice(ctx context.Context, iqn string) error
 }
 
@@ -56,9 +53,6 @@ type NVMeUtil interface {
 	IsConnected(ctx context.Context, nqn string) (bool, error)
 	IsPathConnected(ctx context.Context, nqn string, transport FrontendTransport, addr string) (bool, error)
 	ListPaths(ctx context.Context, nqn string) ([]NVMeConnectedPath, error)
-	// NamespaceDevices lists the namespace block devices of nqn now, without
-	// waiting for any to appear.
-	NamespaceDevices(ctx context.Context, nqn string) ([]string, error)
 }
 
 type NVMeConnectedPath struct {
@@ -80,9 +74,6 @@ type MountUtil interface {
 	BindMount(ctx context.Context, source, target string, readOnly bool) error
 	Unmount(ctx context.Context, target string) error
 	IsMounted(ctx context.Context, target string) (bool, error)
-	// DeviceInUse reports whether the block device, or a partition of it, is
-	// mounted anywhere or held by another device (device mapper, multipath).
-	DeviceInUse(ctx context.Context, device string) (bool, error)
 }
 
 type stagedVolumeInfo struct {
@@ -275,24 +266,14 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 	}
 
 	if !singleReplicaVolume(replicationFactor) {
-		// A replicated volume never holds sessions to two replicas under one
-		// IQN: log out every session if any is to another portal, then log in
-		// to the one portal.
+		// A fresh stage of a replicated volume never drops an existing
+		// session for its IQN: whatever made it may still use it.
 		sessions, err := s.iscsiUtil.SessionPortals(ctx, iqn)
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "list iscsi sessions: %v", err)
 		}
-		for _, p := range sessions {
-			if p == portal {
-				continue
-			}
-			if err := s.refuseLeftoverInUse(ctx, volumeID, replicationFactor, transportISCSI, iqn); err != nil {
-				return nil, err
-			}
-			if err := s.iscsiUtil.Logout(ctx, iqn); err != nil {
-				return nil, status.Errorf(codes.Internal, "iscsi logout of leftover sessions: %v", err)
-			}
-			break
+		if len(sessions) > 0 {
+			return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
 		}
 	}
 	loginStarted := false
@@ -433,27 +414,14 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "list nvme paths before connect: %v", err)
 	}
+	if !singleReplicaVolume(replicationFactor) && len(pathsBeforeConnect) > 0 {
+		// A fresh stage of a replicated volume never drops an existing path
+		// for its NQN: whatever made it may still use it.
+		return nil, refuseLeftoverPaths(volumeID, replicationFactor, nqn)
+	}
 	existingControllers := make(map[string]struct{}, len(pathsBeforeConnect))
 	for _, path := range pathsBeforeConnect {
 		if path.Controller == "" {
-			if !singleReplicaVolume(replicationFactor) {
-				// A leftover path that cannot be identified cannot be
-				// dropped either: refuse before connecting beside it.
-				return nil, status.Errorf(codes.FailedPrecondition,
-					"volume %s (replicationFactor=%q) has an NVMe path for %s that cannot be identified; disconnect it, then stage again", volumeID, replicationFactor, nqn)
-			}
-			continue
-		}
-		if !singleReplicaVolume(replicationFactor) && (path.Addr != addr || path.Transport != nvmeTransport) {
-			// A replicated volume never holds two replica paths under one
-			// NQN: drop a leftover controller before connecting the new one,
-			// but never under a device that is still mounted or held.
-			if err := s.refuseLeftoverInUse(ctx, volumeID, replicationFactor, transportNVMe, nqn); err != nil {
-				return nil, err
-			}
-			if err := s.nvmeUtil.DisconnectPath(ctx, path.Controller); err != nil {
-				return nil, status.Errorf(codes.Internal, "disconnect leftover nvme path %s: %v", path.Controller, err)
-			}
 			continue
 		}
 		existingControllers[path.Controller] = struct{}{}

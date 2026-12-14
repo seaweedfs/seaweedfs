@@ -689,7 +689,7 @@ func (r *realMountUtil) Unmount(ctx context.Context, target string) error {
 }
 
 func (r *realMountUtil) IsMounted(ctx context.Context, target string) (bool, error) {
-	return mountpointResult(target, exec.CommandContext(ctx, "mountpoint", "-q", target).Run())
+	return mountedAt("/proc/self/mountinfo", target)
 }
 
 func (r *realMountUtil) isFormatted(ctx context.Context, device string) (bool, error) {
@@ -704,101 +704,33 @@ func (r *realMountUtil) isFormatted(ctx context.Context, device string) (bool, e
 	return strings.Contains(string(out), "TYPE="), nil
 }
 
-func (r *realISCSIUtil) SessionDevices(ctx context.Context, iqn string) ([]string, error) {
-	matches, err := filepath.Glob("/dev/disk/by-path/*-iscsi-" + iqn + "-lun-*")
+// mountedAt reports whether target is a mount point per the mountinfo file:
+// a target that does not exist is not mounted; a mountinfo that cannot be
+// read, or a target whose path cannot be resolved, is an error, never "not
+// mounted".
+func mountedAt(mountinfoPath, target string) (bool, error) {
+	resolved, err := filepath.EvalSymlinks(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
-		return nil, err
+		return false, fmt.Errorf("resolve %s: %w", target, err)
 	}
-	seen := map[string]bool{}
-	var devices []string
-	for _, match := range matches {
-		if strings.Contains(match, "-part") {
-			continue
-		}
-		dev, err := filepath.EvalSymlinks(match)
-		if err != nil {
-			return nil, err
-		}
-		if !seen[dev] {
-			seen[dev] = true
-			devices = append(devices, dev)
-		}
-	}
-	return devices, nil
-}
-
-func (r *realNVMeUtil) NamespaceDevices(ctx context.Context, nqn string) ([]string, error) {
-	return nvmeNamespaceDevices(nqn)
-}
-
-func (r *realMountUtil) DeviceInUse(ctx context.Context, device string) (bool, error) {
-	dev, err := filepath.EvalSymlinks(device)
+	mountinfo, err := os.ReadFile(mountinfoPath)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("read %s: %w", mountinfoPath, err)
 	}
-	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
-	if err != nil {
-		return false, err
-	}
-	return blockDeviceInUse("/sys/class/block", filepath.Base(dev), string(mountinfo))
-}
-
-// blockDeviceInUse reports whether block device name (under sysBlock), or a
-// partition of it, is mounted per mountinfo (by major:minor) or has holders.
-// Anything it cannot read is an error, never "not in use".
-func blockDeviceInUse(sysBlock, name, mountinfo string) (bool, error) {
-	names := []string{name}
-	entries, err := os.ReadDir(filepath.Join(sysBlock, name))
-	if err != nil {
-		return false, err
-	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), name) {
-			if _, err := os.Stat(filepath.Join(sysBlock, name, e.Name(), "partition")); err == nil {
-				names = append(names, e.Name())
-			}
-		}
-	}
-	numbers := map[string]bool{}
-	for _, n := range names {
-		dir := filepath.Join(sysBlock, name)
-		if n != name {
-			dir = filepath.Join(dir, n)
-		}
-		number, err := os.ReadFile(filepath.Join(dir, "dev"))
-		if err != nil {
-			return false, err
-		}
-		numbers[strings.TrimSpace(string(number))] = true
-		holders, err := os.ReadDir(filepath.Join(dir, "holders"))
-		if err != nil {
-			return false, err
-		}
-		if len(holders) > 0 {
-			return true, nil
-		}
-	}
-	for _, line := range strings.Split(mountinfo, "\n") {
-		if f := strings.Fields(line); len(f) > 2 && numbers[f[2]] {
+	resolved = filepath.Clean(resolved)
+	for _, line := range strings.Split(string(mountinfo), "\n") {
+		if f := strings.Fields(line); len(f) > 4 && unescapeMountinfo(f[4]) == resolved {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-// mountpointResult maps the result of `mountpoint -q target`: exit 0 is
-// mounted; exit 32 ("not a mountpoint") or a target that does not exist is
-// not mounted; any other failure is an error, never "not mounted".
-func mountpointResult(target string, runErr error) (bool, error) {
-	if runErr == nil {
-		return true, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(runErr, &exitErr) && exitErr.ExitCode() == 32 {
-		return false, nil
-	}
-	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	return false, fmt.Errorf("mountpoint %s: %w", target, runErr)
+// unescapeMountinfo decodes the octal escapes (\040 space, \011 tab, \012
+// newline, \134 backslash) the kernel writes in mountinfo paths.
+func unescapeMountinfo(field string) string {
+	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(field)
 }

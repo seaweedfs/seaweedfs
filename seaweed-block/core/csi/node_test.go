@@ -102,8 +102,6 @@ type mockMountUtil struct {
 	unmountErr        error
 	isMountedErr      error
 	mounted           map[string]bool
-	devicesInUse      map[string]bool
-	deviceInUseErr    error
 	calls             []string
 }
 
@@ -483,7 +481,7 @@ func TestNodeStage_UsesPortalSpecificISCSISessionAfterFailover(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
-		VolumeContext:     map[string]string{"replicationFactor": "3"},
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":  "iscsi",
 			"iscsiAddr": "127.0.0.1:3260",
@@ -494,9 +492,6 @@ func TestNodeStage_UsesPortalSpecificISCSISessionAfterFailover(t *testing.T) {
 		t.Fatalf("NodeStageVolume: %v", err)
 	}
 	wantPrefix := []string{
-		"sessionportals:iqn.2026-05.example.v3:v1",
-		"sessiondevices:iqn.2026-05.example.v3:v1",
-		"logout:iqn.2026-05.example.v3:v1",
 		"isloggedin:iqn.2026-05.example.v3:v1:127.0.0.1:3261",
 		"discovery:127.0.0.1:3261",
 		"login:iqn.2026-05.example.v3:v1:127.0.0.1:3261",
@@ -509,9 +504,6 @@ func TestNodeStage_UsesPortalSpecificISCSISessionAfterFailover(t *testing.T) {
 	}
 	if !mi.loggedIn["iqn.2026-05.example.v3:v1@127.0.0.1:3261"] {
 		t.Fatalf("promoted portal was not logged in; loggedIn=%v", mi.loggedIn)
-	}
-	if mi.loggedIn["iqn.2026-05.example.v3:v1@127.0.0.1:3260"] {
-		t.Fatalf("the old primary's session is still logged in under the same IQN; loggedIn=%v", mi.loggedIn)
 	}
 }
 
@@ -2397,33 +2389,4 @@ func TestNodeStage_NoPublishTargetFailsClosed(t *testing.T) {
 	if st.Code() != codes.FailedPrecondition {
 		t.Fatalf("code=%v want FailedPrecondition", st.Code())
 	}
-}
-
-func (m *mockMountUtil) DeviceInUse(_ context.Context, device string) (bool, error) {
-	m.calls = append(m.calls, "deviceinuse:"+device)
-	return m.devicesInUse[device], m.deviceInUseErr
-}
-
-// SessionDevices: one mock device per logged-in portal of iqn.
-func (m *mockISCSIUtil) SessionDevices(_ context.Context, iqn string) ([]string, error) {
-	m.calls = append(m.calls, "sessiondevices:"+iqn)
-	var devices []string
-	for key, on := range m.loggedIn {
-		if on && strings.HasPrefix(key, iqn+"@") {
-			devices = append(devices, "/dev/mock-iscsi-"+strings.NewReplacer(":", "-", "@", "-", ".", "-").Replace(key))
-		}
-	}
-	sort.Strings(devices)
-	return devices, nil
-}
-
-// NamespaceDevices: one mock namespace device while nqn has a path.
-func (m *mockNVMeUtil) NamespaceDevices(_ context.Context, nqn string) ([]string, error) {
-	m.calls = append(m.calls, "namespacedevices:"+nqn)
-	for key := range m.connectedPaths {
-		if got, _, _, ok := parseMockNVMePathKey(key); ok && got == nqn && m.connectedPaths[key] {
-			return []string{"/dev/mock-nvme-" + strings.NewReplacer(":", "-", ".", "-").Replace(nqn)}, nil
-		}
-	}
-	return nil, nil
 }

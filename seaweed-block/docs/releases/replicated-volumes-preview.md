@@ -43,8 +43,11 @@ writing guest:
    volume's replica targets, and after an unplanned failover do not reconnect the guest to the promoted replica as the
    same disk: stop the guest or workload, then reattach and let the filesystem recover as after a crash. Planned moves
    are unaffected. A host-built NVMe/RDMA session that stays connected reopens the promoted replica's backend within
-   about 5 s and continues without an error to the guest; disconnect it after an unplanned failover as well. On
-   upgrade, a volume whose context has no `replicationFactor` is treated as replicated and refused multipath.
+   about 5 s and continues without an error to the guest; disconnect it after an unplanned failover as well. The CSI
+   driver does not disconnect it for you: a fresh stage of a replicated volume fails with `FailedPrecondition` while
+   the node holds a session or path for the volume, until you stop what uses it and run `nvme disconnect -n <NQN>`
+   or `iscsiadm -m node -T <IQN> --logout`. On upgrade, a volume whose context has no `replicationFactor` is treated
+   as replicated and refused multipath.
 
 **Planned for a later release.** Supported replicated volumes are planned for a later release; v1.1.x keeps every replicated
 configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped

@@ -2,9 +2,8 @@ package csi
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -149,44 +148,38 @@ func TestNVMeConnectAlreadyConnectedIsIdempotentSuccess(t *testing.T) {
 	}
 }
 
-// mountpointExitHelper exits with the code in its environment, so the tests
-// below get a real *exec.ExitError for each mountpoint exit status.
-func TestMountpointExitHelper(t *testing.T) {
-	code := os.Getenv("CSI_MOUNTPOINT_HELPER_EXIT")
-	if code == "" {
-		t.Skip("helper process only")
-	}
-	n, _ := strconv.Atoi(code)
-	os.Exit(n)
-}
-
-func runMountpointHelper(t *testing.T, code int) error {
-	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestMountpointExitHelper$")
-	cmd.Env = append(os.Environ(), "CSI_MOUNTPOINT_HELPER_EXIT="+strconv.Itoa(code))
-	return cmd.Run()
-}
-
-// Only "not a mountpoint" (exit 32) or a path that does not exist is "not
-// mounted"; any other failure of the check is an error, never "not mounted".
-func TestMountpointResultIsNotMountedOnlyWhenProven(t *testing.T) {
+// mountedAt is the real IsMounted check: mounted only when mountinfo lists
+// the resolved target; a missing target is not mounted; an unreadable
+// mountinfo is an error, never "not mounted".
+func TestMountedAtReadsMountinfo(t *testing.T) {
 	dir := t.TempDir()
-	missing := filepath.Join(dir, "missing")
+	staging := filepath.Join(dir, "staging dir")
+	other := filepath.Join(dir, "other")
+	for _, d := range []string{staging, other} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(staging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mountinfo := filepath.Join(dir, "mountinfo")
+	line := "36 25 8:17 / " + strings.ReplaceAll(filepath.Clean(resolved), " ", `\040`) + " rw,relatime shared:1 - ext4 /dev/sdb1 rw\n"
+	if err := os.WriteFile(mountinfo, []byte("25 1 0:21 / /proc rw - proc proc rw\n"+line), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
-		name    string
-		target  string
-		err     error
-		mounted bool
-		wantErr bool
+		name, mountinfo, target string
+		mounted, wantErr        bool
 	}{
-		{"mounted", dir, nil, true, false},
-		{"not a mountpoint", dir, runMountpointHelper(t, 32), false, false},
-		{"system error", dir, runMountpointHelper(t, 1), false, true},
-		{"missing path", missing, runMountpointHelper(t, 1), false, false},
-		{"not run", dir, exec.ErrNotFound, false, true},
+		{"listed", mountinfo, staging, true, false},
+		{"not listed", mountinfo, other, false, false},
+		{"missing target", mountinfo, filepath.Join(dir, "gone"), false, false},
+		{"unreadable mountinfo", filepath.Join(dir, "no-mountinfo"), staging, false, true},
 	}
 	for _, c := range cases {
-		mounted, err := mountpointResult(c.target, c.err)
+		mounted, err := mountedAt(c.mountinfo, c.target)
 		if mounted != c.mounted || (err != nil) != c.wantErr {
 			t.Errorf("%s: mounted=%v err=%v, want mounted=%v error=%v", c.name, mounted, err, c.mounted, c.wantErr)
 		}

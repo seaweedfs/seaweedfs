@@ -169,27 +169,6 @@ func TestMountedNodeStageRetryDoesNotReconnectAReplicatedVolume(t *testing.T) {
 	}
 }
 
-func TestNodeStageOfAReplicatedVolumeDropsALeftoverControllerBeforeConnecting(t *testing.T) {
-	nqn := "nqn.2026-05.io.seaweedfs:v1"
-	oldAddr, newAddr := "127.0.0.1:4420", "127.0.0.1:4421"
-	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-	mn.connected[nqn] = true
-	mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, oldAddr)] = true
-	ns := newTestNodeWithNVMe(mi, mn, mm)
-	if _, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
-		VolumeId: "v1", StagingTargetPath: t.TempDir(), VolumeCapability: testVolumeCapability(),
-		PublishContext: map[string]string{"protocol": "nvme", "nvmeAddr": newAddr, "nqn": nqn},
-		VolumeContext:  map[string]string{"replicationFactor": "3"},
-	}); err != nil {
-		t.Fatalf("NodeStageVolume: %v", err)
-	}
-	drop := indexOfCall(mn.calls, "disconnectpath:"+mockNVMeController(nqn, FrontendTransportTCP, oldAddr))
-	connect := indexOfCall(mn.calls, "connect:"+newAddr+":"+nqn)
-	if drop < 0 || connect < 0 || drop > connect {
-		t.Fatalf("the leftover controller must be dropped before the new path connects: calls=%v", mn.calls)
-	}
-}
-
 func TestNodeStageOfALegacyVolumeWithOnePathStillAttaches(t *testing.T) {
 	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
 	ns := newTestNodeWithNVMe(mi, mn, mm)
@@ -201,25 +180,6 @@ func TestNodeStageOfALegacyVolumeWithOnePathStillAttaches(t *testing.T) {
 	}
 	if indexOfCall(mn.calls, "connect:127.0.0.1:4420:nqn.2026-05.io.seaweedfs:v1") < 0 {
 		t.Fatalf("calls=%v", mn.calls)
-	}
-}
-
-func TestISCSINodeStageOfAReplicatedVolumeLogsOutLeftoverSessionsBeforeLogin(t *testing.T) {
-	iqn := "iqn.2026-05.example.v3:v1"
-	mi, mm := newMockISCSIUtil(), newMockMountUtil()
-	mi.loggedIn[iqn+"@127.0.0.1:3260"] = true // leftover session to the old primary
-	ns := newTestNode(mi, mm)
-	if _, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
-		VolumeId: "v1", StagingTargetPath: t.TempDir(), VolumeCapability: testVolumeCapability(),
-		PublishContext: map[string]string{"protocol": "iscsi", "iscsiAddr": "127.0.0.1:3261", "iqn": iqn},
-		VolumeContext:  map[string]string{"replicationFactor": "3"},
-	}); err != nil {
-		t.Fatalf("NodeStageVolume: %v", err)
-	}
-	logout := indexOfCall(mi.calls, "logout:"+iqn)
-	login := indexOfCall(mi.calls, "login:"+iqn+":127.0.0.1:3261")
-	if logout < 0 || login < 0 || logout > login {
-		t.Fatalf("leftover sessions must be logged out before the new login: calls=%v", mi.calls)
 	}
 }
 
@@ -237,28 +197,6 @@ func TestControllerPublishRefusesSeveralPortalsForAReplicatedVolumeWithoutTheFla
 		if status.Code(err) != codes.FailedPrecondition {
 			t.Fatalf("%s target with two portals: err=%v, want FailedPrecondition", target.Protocol, err)
 		}
-	}
-}
-
-func TestISCSINodeStageOfAReplicatedVolumeDropsALeftoverSessionWhenTheDesiredPortalIsLoggedIn(t *testing.T) {
-	iqn := "iqn.2026-05.example.v3:v1"
-	mi, mm := newMockISCSIUtil(), newMockMountUtil()
-	mi.loggedIn[iqn+"@127.0.0.1:3260"] = true // old primary
-	mi.loggedIn[iqn+"@127.0.0.1:3261"] = true // desired portal
-	ns := newTestNode(mi, mm)
-	staging := t.TempDir()
-	if err := writeVolumeFile(staging, "v1"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
-		VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
-		PublishContext: map[string]string{"protocol": "iscsi", "iscsiAddr": "127.0.0.1:3261", "iqn": iqn},
-		VolumeContext:  map[string]string{"replicationFactor": "3"},
-	}); err != nil {
-		t.Fatalf("NodeStageVolume: %v", err)
-	}
-	if mi.loggedIn[iqn+"@127.0.0.1:3260"] || !mi.loggedIn[iqn+"@127.0.0.1:3261"] {
-		t.Fatalf("want only the desired portal logged in; loggedIn=%v calls=%v", mi.loggedIn, mi.calls)
 	}
 }
 
