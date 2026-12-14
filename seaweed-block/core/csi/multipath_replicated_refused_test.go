@@ -239,3 +239,88 @@ func TestControllerPublishRefusesSeveralPortalsForAReplicatedVolumeWithoutTheFla
 		}
 	}
 }
+
+func TestISCSINodeStageOfAReplicatedVolumeDropsALeftoverSessionWhenTheDesiredPortalIsLoggedIn(t *testing.T) {
+	iqn := "iqn.2026-05.example.v3:v1"
+	mi, mm := newMockISCSIUtil(), newMockMountUtil()
+	mi.loggedIn[iqn+"@127.0.0.1:3260"] = true // old primary
+	mi.loggedIn[iqn+"@127.0.0.1:3261"] = true // desired portal
+	ns := newTestNode(mi, mm)
+	staging := t.TempDir()
+	if err := writeVolumeFile(staging, "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+		VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
+		PublishContext: map[string]string{"protocol": "iscsi", "iscsiAddr": "127.0.0.1:3261", "iqn": iqn},
+		VolumeContext:  map[string]string{"replicationFactor": "3"},
+	}); err != nil {
+		t.Fatalf("NodeStageVolume: %v", err)
+	}
+	if mi.loggedIn[iqn+"@127.0.0.1:3260"] || !mi.loggedIn[iqn+"@127.0.0.1:3261"] {
+		t.Fatalf("want only the desired portal logged in; loggedIn=%v calls=%v", mi.loggedIn, mi.calls)
+	}
+}
+
+func TestMountedNodeStageOfAReplicatedVolumeWithTwoSessionsFailsClosed(t *testing.T) {
+	iqn := "iqn.2026-05.example.v3:v1"
+	mi, mm := newMockISCSIUtil(), newMockMountUtil()
+	mi.loggedIn[iqn+"@127.0.0.1:3260"] = true
+	mi.loggedIn[iqn+"@127.0.0.1:3261"] = true
+	ns := newTestNode(mi, mm)
+	staging := t.TempDir()
+	mm.mounted[staging] = true
+	for _, write := range []func() error{
+		func() error { return writeTransportFile(staging, transportISCSI) },
+		func() error { return writeVolumeFile(staging, "v1") },
+		func() error { return writeTargetFile(staging, iqn) },
+	} {
+		if err := write(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+		VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
+		PublishContext: map[string]string{"protocol": "iscsi", "iscsiAddr": "127.0.0.1:3261", "iqn": iqn},
+		VolumeContext:  map[string]string{"replicationFactor": "3"},
+	})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "restage") {
+		t.Fatalf("err=%v, want FailedPrecondition with a stop/restage instruction", err)
+	}
+	if indexOfCall(mi.calls, "logout:"+iqn) >= 0 {
+		t.Fatalf("an active mounted session must not be logged out in place: calls=%v", mi.calls)
+	}
+}
+
+func TestMountedNodeStageOfAReplicatedNVMeVolumeWithTwoPathsFailsClosed(t *testing.T) {
+	nqn := "nqn.2026-05.io.seaweedfs:v1"
+	_, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+	mn.connected[nqn] = true
+	mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4420")] = true
+	mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4421")] = true
+	ns := NewNodeServer(NodeConfig{NodeID: "node-a", NVMeUtil: mn, MountUtil: mm})
+	staging := t.TempDir()
+	mm.mounted[staging] = true
+	for _, write := range []func() error{
+		func() error { return writeTransportFile(staging, transportNVMe) },
+		func() error { return writeVolumeFile(staging, "v1") },
+		func() error { return writeTargetFile(staging, nqn) },
+	} {
+		if err := write(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+		VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
+		PublishContext: map[string]string{"protocol": "nvme", "nvmeAddr": "127.0.0.1:4421", "nqn": nqn},
+		VolumeContext:  map[string]string{"replicationFactor": "3"},
+	})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "restage") {
+		t.Fatalf("err=%v, want FailedPrecondition with a stop/restage instruction", err)
+	}
+	for _, call := range mn.calls {
+		if strings.HasPrefix(call, "disconnectpath:") || strings.HasPrefix(call, "connect:") {
+			t.Fatalf("an active mounted path must not change in place: calls=%v", mn.calls)
+		}
+	}
+}
