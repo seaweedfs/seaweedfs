@@ -294,3 +294,25 @@ func TestRefusedUpdateKeepsTheStoredManifestItReused(t *testing.T) {
 	fs.filer.FileIdDeletionQueue.Consume(func(fileIds []string) { queued = append(queued, fileIds...) })
 	require.Empty(t, queued, "chunks queued for deletion")
 }
+
+// A read-only path has no storage option to fold into: an update that lists
+// enough small chunks to fold keeps them flat instead of assigning with none.
+func TestUpdateOnReadOnlyPathKeepsChunksFlat(t *testing.T) {
+	const n = filer.SmallChunkManifestBatch + 10
+	fs, volume := newReuseManifestServer(t, newRenameTestStore())
+	ctx := context.Background()
+	resp, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: "/test", Entry: walEntry(1), SkipCheckParentDirectory: true})
+	require.NoError(t, err)
+	require.Empty(t, resp.Error)
+	require.NoError(t, fs.filer.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: "/test/", ReadOnly: true}))
+
+	_, err = fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: "/test", Entry: walEntry(n)})
+	require.NoError(t, err)
+
+	stored, err := fs.filer.FindEntry(ctx, "/test/wal.log")
+	require.NoError(t, err)
+	manifests, flat := filer.SeparateManifestChunks(stored.GetChunks())
+	require.Empty(t, manifests)
+	require.Len(t, flat, n)
+	require.Zero(t, volume.uploadCount())
+}

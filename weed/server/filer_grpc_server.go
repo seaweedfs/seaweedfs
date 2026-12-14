@@ -1460,23 +1460,17 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 	}
 	garbage = append(garbage, coveredChunks...)
 
+	// A read-only path has no storage option to fold into. A flat list, like
+	// a failed fold, is still a correct entry, and the store rejects it by
+	// name if it cannot hold one this size.
 	if newEntry.Attributes != nil {
-		so, _ := fs.detectStorageOption(ctx, fullpath,
-			"",
-			"",
-			newEntry.Attributes.TtlSec,
-			"",
-			"",
-			"",
-			"",
-		) // ignore readonly error for capacity needed to manifestize
-		// A failed fold leaves a flat list, which is still a correct entry --
-		// and the store rejects it by name if it cannot hold one this size.
-		folded, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, chunks)
-		if manifestErr != nil {
-			glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", fullpath, manifestErr)
+		if so, soErr := fs.detectStorageOption(ctx, fullpath, "", "", newEntry.Attributes.TtlSec, "", "", "", ""); soErr == nil {
+			folded, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, chunks)
+			if manifestErr != nil {
+				glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", fullpath, manifestErr)
+			}
+			chunks = folded
 		}
-		chunks = folded
 	}
 
 	chunks = append(manifestChunks, chunks...)
