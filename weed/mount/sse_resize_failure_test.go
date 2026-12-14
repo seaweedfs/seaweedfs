@@ -3,6 +3,7 @@ package mount
 import (
 	"bytes"
 	"context"
+	"net"
 	"net/http"
 	"syscall"
 	"testing"
@@ -266,5 +267,36 @@ func TestCSISSEUnconfirmedShrinkRecordsReplySize(t *testing.T) {
 	}
 	if got := w.handleKernelAttr(fh).size; got != 3 {
 		t.Fatalf("Open compares size %d, want 3", got)
+	}
+}
+
+func TestCSISSEUnreachableGatewayResize(t *testing.T) {
+	w, _, g, fh, in := newSSEHandle(t)
+	if _, st := w.Write(nil, &in, []byte("abcdef")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	down := "https://" + closed.Addr().String()
+	closed.Close()
+	r := w.option.SSES3Reader
+	setGateway := func(endpoints func(context.Context) ([]string, error)) {
+		r.clientLock.Lock()
+		r.endpoints, r.client = endpoints, nil
+		r.clientLock.Unlock()
+	}
+	up := r.endpoints
+	setGateway(func(context.Context) ([]string, error) { return []string{down}, nil })
+	if st := w.resizeCSIEncryptedFile(t.Context(), fh, 3); st != fuse.EIO {
+		t.Fatalf("resize with no gateway listening = %v", st)
+	}
+	setGateway(up)
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatalf("flush once the gateway is back = %v", st)
+	}
+	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abcdef" {
+		t.Fatalf("published %q", data)
 	}
 }

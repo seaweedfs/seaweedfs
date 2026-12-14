@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -164,6 +165,11 @@ func (r *SSES3Reader) putMountFile(ctx context.Context, mountRoot, fullPath, pre
 		var sendErr *smithyhttp.RequestSendError
 		if errors.As(err, &sendErr) && ctx.Err() == nil {
 			r.evictGatewayClient(client)
+		}
+		// A failed dial sent nothing; a written POST is never retried.
+		var dialErr *net.OpError
+		if publication != nil && errors.As(err, &dialErr) && dialErr.Op == "dial" {
+			publication.attempted = false
 		}
 		return "", err
 	}
