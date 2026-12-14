@@ -47,7 +47,7 @@ reports EIO.
 If initial publication fails, cleanup compares the original placeholder revision
 and deletes it in one Filer transaction. A changed entry survives. If the Filer
 cannot confirm the revision or authorize the transaction, the placeholder may
-remain. NFS export and writeback cache are unsupported. CSI validation uses a
+remain. NFS export, writeback cache and `-ttl` are unsupported. CSI validation uses a
 test mount wrapper to supply flags and credentials.
 
 For a new file written sequentially and synced once, staging, checksumming and

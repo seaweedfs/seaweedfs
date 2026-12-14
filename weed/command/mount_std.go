@@ -477,6 +477,8 @@ func checkSSES3Write(goos string, option *MountOptions) error {
 		return fmt.Errorf("-sseS3Write cannot be used with -writebackCache or -o writeback_cache")
 	case option.nfsExport != nil && *option.nfsExport:
 		return fmt.Errorf("-sseS3Write cannot be used with -nfsExport")
+	case option.ttlSec != nil && *option.ttlSec != 0:
+		return fmt.Errorf("-sseS3Write cannot be used with -ttl")
 	}
 	return nil
 }
