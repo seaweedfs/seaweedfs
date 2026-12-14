@@ -242,9 +242,9 @@ Do these steps before you start blockvolume:
        is unknown, not failed: it is not replaced by itself. Nor is a
        restarted primary inside its start grace.
      - When the round cannot decide (too few replicas answer), the volume
-       waits and is shown as `fence_round_incomplete`. The operator then
-       powers the old node off or cuts it from its clients, and runs
-       `sw-block ops failover` with `--confirm-old-node-off`.
+       waits and is shown as `fence_round_incomplete` until enough replicas
+       answer. The operator's failover runs the same round, so it is refused
+       too while they stay silent.
      - On a static `--topology` nothing is replaced by itself: the operator's
        failover is the only way.
      - The operator's failover needs blockmaster started with
