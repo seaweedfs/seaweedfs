@@ -206,10 +206,11 @@ func (s *NodeServer) refuseAnotherStagingPath(ctx context.Context, volumeContext
 }
 
 // refuseLeftoverPaths refuses a fresh stage of a replicated volume while the
-// kernel already holds a session or path for its target: the stage drops
-// none, because nothing on the node can prove the old one unused.
+// kernel holds a session or path for its target to another portal or address,
+// or one that cannot be identified: the stage drops none, because nothing on
+// the node can prove the old one unused.
 func refuseLeftoverPaths(volumeID, replicationFactor, target string) error {
 	return status.Errorf(codes.FailedPrecondition,
-		"volume %s (replicationFactor=%q) already has sessions or paths for %s on this node: stop what uses them, disconnect them, then retry",
+		"volume %s (replicationFactor=%q) has sessions or paths for %s to another replica on this node: stop what uses them, disconnect them, then retry",
 		volumeID, replicationFactor, target)
 }

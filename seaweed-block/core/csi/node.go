@@ -267,13 +267,17 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 
 	if !singleReplicaVolume(replicationFactor) {
 		// A fresh stage of a replicated volume never drops an existing
-		// session for its IQN: whatever made it may still use it.
+		// session for its IQN: whatever made it may still use it. A session
+		// to exactly this portal is reused; any other, or one that cannot be
+		// read, refuses the stage.
 		sessions, err := s.iscsiUtil.SessionPortals(ctx, iqn)
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "list iscsi sessions: %v", err)
 		}
-		if len(sessions) > 0 {
-			return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
+		for _, p := range sessions {
+			if p != portal {
+				return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
+			}
 		}
 	}
 	loginStarted := false
@@ -283,7 +287,12 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 			return nil, status.Errorf(codes.Internal, "check iscsi login: %v", err)
 		}
 		if loggedIn && !s.hasStagedIdentity(volumeID, stagingPath) {
-			return nil, status.Errorf(codes.FailedPrecondition, "iSCSI session for %q at %s is already logged in without staged volume identity", iqn, p)
+			if singleReplicaVolume(replicationFactor) {
+				return nil, status.Errorf(codes.FailedPrecondition, "iSCSI session for %q at %s is already logged in without staged volume identity", iqn, p)
+			}
+			// A replicated volume reuses its session to exactly this portal
+			// (a retry after a stage that logged in and then failed).
+			s.logger.Printf("NodeStageVolume: %s reusing the iSCSI session for %q at %s without staging identity", volumeID, iqn, p)
 		}
 		if loggedIn {
 			continue
@@ -302,9 +311,25 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		loginStarted = true
 	}
 
+	if !singleReplicaVolume(replicationFactor) {
+		// Sessions can arrive beside the login: check again, and refuse
+		// rather than log anything out.
+		sessions, err := s.iscsiUtil.SessionPortals(ctx, iqn)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "list iscsi sessions after login: %v", err)
+		}
+		for _, p := range sessions {
+			if p != portal {
+				return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
+			}
+		}
+	}
 	success := false
 	defer func() {
-		if !success && loginStarted {
+		// A replicated volume's session is never logged out on failure: a
+		// session to the same IQN may not be this call's alone. The retry
+		// reuses it.
+		if !success && loginStarted && singleReplicaVolume(replicationFactor) {
 			_ = s.iscsiUtil.Logout(context.Background(), iqn)
 		}
 	}()
@@ -414,10 +439,16 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "list nvme paths before connect: %v", err)
 	}
-	if !singleReplicaVolume(replicationFactor) && len(pathsBeforeConnect) > 0 {
+	if !singleReplicaVolume(replicationFactor) {
 		// A fresh stage of a replicated volume never drops an existing path
-		// for its NQN: whatever made it may still use it.
-		return nil, refuseLeftoverPaths(volumeID, replicationFactor, nqn)
+		// for its NQN: whatever made it may still use it. A path to exactly
+		// this address and transport is reused; any other, or one that
+		// cannot be identified, refuses the stage.
+		for _, path := range pathsBeforeConnect {
+			if path.Controller == "" || path.Addr != addr || path.Transport != nvmeTransport {
+				return nil, refuseLeftoverPaths(volumeID, replicationFactor, nqn)
+			}
+		}
 	}
 	existingControllers := make(map[string]struct{}, len(pathsBeforeConnect))
 	for _, path := range pathsBeforeConnect {
@@ -430,7 +461,10 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	connectStarted := false
 	success := false
 	defer func() {
-		if success || !connectStarted {
+		// A replicated volume's paths are never disconnected on failure: a
+		// path to the same NQN may not be this call's alone. The retry
+		// reuses it.
+		if success || !connectStarted || !singleReplicaVolume(replicationFactor) {
 			return
 		}
 		paths, listErr := s.nvmeUtil.ListPaths(context.Background(), nqn)
@@ -486,8 +520,22 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	if err := s.waitForNVMePathsConnected(ctx, nqn, nvmeTransport, addrs, 60*time.Second); err != nil {
 		return nil, err
 	}
-	if _, err := s.pruneStaleMountedNVMePaths(ctx, nqn, nvmeTransport, addrs); err != nil {
-		return nil, err
+	if singleReplicaVolume(replicationFactor) {
+		if _, err := s.pruneStaleMountedNVMePaths(ctx, nqn, nvmeTransport, addrs); err != nil {
+			return nil, err
+		}
+	} else {
+		// Paths can arrive beside the connect: check again, and refuse
+		// rather than disconnect anything.
+		paths, err := s.nvmeUtil.ListPaths(ctx, nqn)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "list nvme paths after connect: %v", err)
+		}
+		for _, path := range paths {
+			if path.Controller == "" || path.Addr != addr || path.Transport != nvmeTransport {
+				return nil, refuseLeftoverPaths(volumeID, replicationFactor, nqn)
+			}
+		}
 	}
 
 	device, err := s.nvmeUtil.GetDeviceByNQN(ctx, nqn)
