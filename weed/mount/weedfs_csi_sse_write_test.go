@@ -224,6 +224,7 @@ type fakeSSES3Gateway struct {
 	calls       atomic.Int32
 	getCalls    atomic.Int32
 	postCalls   atomic.Int32
+	postBytes   atomic.Int64
 }
 
 func (g *fakeSSES3Gateway) cryptCTR(iv, src []byte) []byte {
@@ -339,6 +340,7 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
+			g.postBytes.Add(int64(len(body)))
 			sum := md5.Sum(body)
 			hexMD5 := hex.EncodeToString(sum[:])
 			quotedETag := `"` + hexMD5 + `"`
@@ -1283,6 +1285,55 @@ func TestCSISSES3Write4xxDoesNotChargeQuota(t *testing.T) {
 	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
 }
 
+// Seed an existing object without Create, Write or a dirty handle. A native
+// read of the inline bytes would return the right length but wrong content.
+func TestCSISSES3ReadExistingObject(t *testing.T) {
+	wfs, filer, gw := newCSISSES3TestMount(t)
+	const name = "existing.bin"
+	const key = "/b/pvc1/" + name
+	const path = util.FullPath("/buckets" + key)
+	plain := make([]byte, 65536+37)
+	rand.Read(plain)
+	iv := make([]byte, aes.BlockSize)
+	rand.Read(iv)
+	ciphertext := gw.cryptCTR(iv, plain)
+	sum := md5.Sum(plain)
+	etag := hex.EncodeToString(sum[:])
+	gw.mu.Lock()
+	gw.objects[key] = encryptedFakeObject{ciphertext: ciphertext, iv: iv, etag: `"` + etag + `"`}
+	gw.mu.Unlock()
+	filer.put(path, &filer_pb.Entry{
+		Name: name, Content: bytes.Clone(ciphertext),
+		Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(plain)), FileMode: 0o100644, Inode: 901, Crtime: 10},
+		Extended: map[string][]byte{
+			s3_constants.AmzServerSideEncryption: []byte("AES256"),
+			s3_constants.SeaweedFSSSES3Key:       []byte("test metadata"),
+			s3_constants.ExtETagKey:              []byte(etag),
+		},
+	})
+	inode := wfs.inodeToPath.Lookup(path, 10, false, false, 901, true)
+	header := fuse.InHeader{NodeId: inode}
+	var out fuse.OpenOut
+	if status := wfs.Open(nil, &fuse.OpenIn{InHeader: header, Flags: syscall.O_RDONLY}, &out); status != fuse.OK {
+		t.Fatal(status)
+	}
+	defer wfs.Release(nil, &fuse.ReleaseIn{InHeader: header, Fh: out.Fh})
+	const off = 65536 - 13
+	buf := make([]byte, 64)
+	result, status := wfs.Read(nil, &fuse.ReadIn{InHeader: header, Fh: out.Fh, Offset: off, Size: uint32(len(buf))}, buf)
+	if status != fuse.OK {
+		t.Fatal(status)
+	}
+	defer result.Done()
+	got, status := result.Bytes(buf)
+	if status != fuse.OK || !bytes.Equal(got, plain[off:]) {
+		t.Fatalf("FUSE returned incorrect plaintext at offset %d (length %d, status %v)", off, len(got), status)
+	}
+	if gw.getCalls.Load() == 0 || gw.postCalls.Load() != 0 {
+		t.Fatal("expected a gateway read without any mount writes")
+	}
+}
+
 func TestCSISSES3FuseUploadDownloadRoundTrip(t *testing.T) {
 	wfs, _, gw := newCSISSES3TestMount(t)
 
@@ -1572,6 +1623,106 @@ func TestCSISSES3MultiWriteIsLinearON(t *testing.T) {
 	raw, ok := gw.decrypted("/b/pvc1/linear.bin")
 	if !ok || !bytes.Equal(raw, payload) {
 		t.Fatalf("decrypted gateway content mismatch: ok=%v len=%d want=%d", ok, len(raw), len(payload))
+	}
+}
+
+// Count real page operations, independent of CPU speed or scheduler delays.
+type countingStageAEAD struct {
+	cipher.AEAD
+	seals atomic.Int64
+	opens atomic.Int64
+}
+
+func (a *countingStageAEAD) Seal(dst, nonce, plaintext, aad []byte) []byte {
+	a.seals.Add(1)
+	return a.AEAD.Seal(dst, nonce, plaintext, aad)
+}
+
+func (a *countingStageAEAD) Open(dst, nonce, ciphertext, aad []byte) ([]byte, error) {
+	a.opens.Add(1)
+	return a.AEAD.Open(dst, nonce, ciphertext, aad)
+}
+
+// Bound the work of sequential writes followed by one dirty fsync. Each
+// aligned write touches just one page. Rescanning the growing prefix on every
+// write would still pass a test that counted only gateway requests.
+func TestCSISSES3SequentialWriteWork(t *testing.T) {
+	for _, tc := range []struct{ chunk, writes int }{
+		{4096, 32}, {4096, 512}, {sseStagePageSize, 32}, {sseStagePageSize, 257},
+	} {
+		t.Run(fmt.Sprintf("%dx%d", tc.writes, tc.chunk), func(t *testing.T) {
+			wfs, _, gw := newCSISSES3TestMount(t)
+			var out fuse.CreateOut
+			if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "work.bin", &out); code != fuse.OK {
+				t.Fatal(code)
+			}
+			header := fuse.InHeader{NodeId: out.NodeId}
+			defer wfs.Release(nil, &fuse.ReleaseIn{InHeader: header, Fh: out.Fh})
+			// Exclude the initial empty create from the data transfer.
+			before := gw.calls.Load()
+			posts := gw.postCalls.Load()
+			payload := make([]byte, tc.chunk*tc.writes)
+			rand.Read(payload)
+			write := func(off int) {
+				t.Helper()
+				in := fuse.WriteIn{InHeader: header, Fh: out.Fh, Offset: uint64(off), Size: uint32(tc.chunk)}
+				if n, code := wfs.Write(nil, &in, payload[off:off+tc.chunk]); code != fuse.OK || n != in.Size {
+					t.Fatalf("write at %d: %d bytes, %v", off, n, code)
+				}
+			}
+			write(0) // The first write creates the encrypted staging file.
+			fh := wfs.GetHandle(FileHandleId(out.Fh))
+			fh.entryLock.Lock()
+			if fh.sseStage == nil || fh.sseStage.data.aead == nil {
+				fh.entryLock.Unlock()
+				t.Fatal("first write did not initialize encrypted staging")
+			}
+			work := &countingStageAEAD{AEAD: fh.sseStage.data.aead}
+			fh.sseStage.data.aead = work
+			fh.entryLock.Unlock()
+
+			for off := tc.chunk; off < len(payload); off += tc.chunk {
+				write(off)
+			}
+			pages := int64(len(payload) / sseStagePageSize)
+			if got := work.seals.Load(); got == 0 || got > int64(tc.writes-1) {
+				t.Fatalf("sealed %d pages after the initial write, limit %d", got, tc.writes-1)
+			}
+			// The first write to each new page needs no read-modify-write.
+			reads := work.opens.Load()
+			if maxReads := int64(tc.writes) - pages; reads > maxReads {
+				t.Fatalf("decrypted %d pages while staging, limit %d", reads, maxReads)
+			}
+			if gw.calls.Load() != before {
+				t.Fatal("gateway request during sequential writes")
+			}
+			in := &fuse.FsyncIn{InHeader: header, Fh: out.Fh}
+			var publishedReads int64
+			for i := 0; i < 2; i++ {
+				if code := wfs.Fsync(nil, in); code != fuse.OK {
+					t.Fatal(code)
+				}
+				if i == 0 {
+					publishedReads = work.opens.Load() - reads
+				} else if work.opens.Load()-reads != publishedReads {
+					t.Fatal("clean fsync re-read staged pages")
+				}
+				if gw.calls.Load()-before != 1 || gw.postCalls.Load()-posts != 1 || gw.postBytes.Load() != int64(len(payload)) {
+					t.Fatalf("fsync %d: requests=%d POSTs=%d bytes=%d, want one POST of %d bytes",
+						i+1, gw.calls.Load()-before, gw.postCalls.Load()-posts, gw.postBytes.Load(), len(payload))
+				}
+			}
+			// Checksum and upload each read 64 KiB pages in smaller pieces.
+			// Allow twice the observed four opens per page for SDK buffering.
+			if publishedReads == 0 || publishedReads > 8*pages {
+				t.Fatalf("fsync decrypted %d pages for %d file pages", publishedReads, pages)
+			}
+			if got, ok := gw.decrypted("/b/pvc1/work.bin"); !ok || !bytes.Equal(got, payload) {
+				t.Fatal("committed bytes differ from the input")
+			}
+			t.Logf("staging seals=%d opens=%d, fsync opens=%d, uploaded=%d bytes",
+				work.seals.Load(), reads, publishedReads, gw.postBytes.Load())
+		})
 	}
 }
 

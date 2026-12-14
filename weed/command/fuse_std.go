@@ -238,6 +238,14 @@ func runFuse(cmd *Command, args []string) bool {
 			} else {
 				panic(fmt.Errorf("sseS3Read: %s", err))
 			}
+		case "sseS3Write":
+			parsed, err := strconv.ParseBool(parameter.value)
+			if err != nil {
+				panic(fmt.Errorf("sseS3Write: %s", err))
+			}
+			mountOptions.sseS3Write = &parsed
+		case "sseS3Write.endpoint":
+			mountOptions.sseS3WriteEndpoint = &parameter.value
 		case "sseS3Read.endpoint":
 			mountOptions.sseS3ReadEndpoint = &parameter.value
 		case "map.uid":
@@ -339,6 +347,14 @@ func runFuse(cmd *Command, args []string) bool {
 	// value has to fail here with a readable error.
 	if _, err := parseCacheMinFreeSpace(&mountOptions); err != nil {
 		panic(err)
+	}
+	if err := checkSSES3Write(runtime.GOOS, &mountOptions); err != nil {
+		panic(err)
+	}
+	if *mountOptions.sseS3Write {
+		if err := mount.CheckSSES3WriteEndpoint(*mountOptions.sseS3WriteEndpoint); err != nil {
+			panic(err)
+		}
 	}
 	if *mountOptions.sseS3Read {
 		if err := mount.CheckSSES3ReadEndpoint(*mountOptions.sseS3ReadEndpoint); err != nil {
