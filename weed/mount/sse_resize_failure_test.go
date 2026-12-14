@@ -2,9 +2,11 @@ package mount
 
 import (
 	"bytes"
-	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"net/http"
 	"syscall"
 	"testing"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 )
 
 func TestCSISSECreateUsesAcknowledgedRevision(t *testing.T) {
@@ -80,5 +82,31 @@ func TestCSISSEResizeRecovery(t *testing.T) {
 				t.Error("write following resize was lost")
 			}
 		})
+	}
+}
+
+func TestCSISSERefusedResizeKeepsStagedWrites(t *testing.T) {
+	w, f, g, _, in := newSSEHandle(t)
+	if _, st := w.Write(nil, &in, []byte("abcdef")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	var req fuse.SetAttrIn
+	req.NodeId, req.Fh, req.Valid, req.Size = in.NodeId, in.Fh, fuse.FATTR_SIZE|fuse.FATTR_FH, 3
+	g.mu.Lock()
+	g.failPUT, g.failCode = http.StatusBadRequest, "ExpiredToken"
+	g.mu.Unlock()
+	f.failLookup.Store(true)
+	if st := w.SetAttr(nil, &req, &fuse.AttrOut{}); st == fuse.OK {
+		t.Fatal("refused resize succeeded")
+	}
+	f.failLookup.Store(false)
+	g.mu.Lock()
+	g.failPUT, g.failCode = 0, ""
+	g.mu.Unlock()
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatalf("flush after the refusal cleared: %v", st)
+	}
+	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abcdef" {
+		t.Fatalf("published %q", data)
 	}
 }

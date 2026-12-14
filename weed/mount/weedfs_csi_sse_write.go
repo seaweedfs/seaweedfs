@@ -609,7 +609,10 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 		candidate.chargedQuota += extra
 	}
 	etag, err := wfs.publishCSIStage(ctx, path, &candidate)
-	if err == nil || !isClientRejectedS3Error(err) {
+	// A 4xx is refused before any commit: the stage keeps its bytes for the
+	// next flush, with no owner lookup that could fail and poison the handle.
+	var respErr *smithyhttp.ResponseError
+	if err == nil || !errors.As(err, &respErr) || respErr.HTTPStatusCode() >= 500 {
 		st := wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, &candidate, etag)
 		if st == fuse.OK {
 			return st
