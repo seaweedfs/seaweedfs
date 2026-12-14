@@ -42,7 +42,7 @@ func TestSSES3PutFile(t *testing.T) {
 		reader := gatewayReader(t, "/buckets/bucket", server.URL)
 		reader.cfg.HTTPClient = server.Client()
 		root := "/buckets/bucket/alice"
-		for _, invalid := range []string{root, root + "/../bob/file", root + "2/file"} {
+		for _, invalid := range []string{root, root + "/../bob/file", root + "2/file", root + `/report\final`} {
 			if _, err := reader.putFileWithPlacement(context.Background(), root, invalid, old, "", 0, bytes.NewReader(nil), 0); err == nil {
 				t.Errorf("accepted %q outside mount", invalid)
 			}
@@ -79,9 +79,9 @@ func TestSSES3MountPrefix(t *testing.T) {
 	if key, ok := r.objectKey("/buckets/b/user/item"); !ok || key != "user/item" {
 		t.Fatalf("object key = %q, %v", key, ok)
 	}
-	for _, invalid := range []string{"/buckets/b/user2/item", "/buckets/b/user/../other", "/buckets/b/user"} {
+	for _, invalid := range []string{"/buckets/b/user2/item", "/buckets/b/user/../other", "/buckets/b/user", `/buckets/b/user/report\final`} {
 		if _, ok := r.objectKey(invalid); ok {
-			t.Errorf("accepted object outside mounted directory: %q", invalid)
+			t.Errorf("accepted object key %q", invalid)
 		}
 	}
 }
