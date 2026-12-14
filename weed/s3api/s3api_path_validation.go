@@ -56,6 +56,7 @@ var operationSubresources = map[string]bool{
 	"requestPayment": true, "retention": true, "seaweedfs-quota": true,
 	"tagging": true, "uploadId": true,
 	"uploads": true, "versioning": true, "versions": true, "website": true,
+	s3_constants.MountSSES3CollectionQuery: true,
 }
 
 func hasAmbiguousSubresource(query url.Values) bool {
