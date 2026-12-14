@@ -709,8 +709,8 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 		expectedInode, _ := r.Context().Value(mountSSES3InodeKey{}).(uint64)
 		revision := r.URL.Query().Get(s3_constants.MountSSES3RevisionQuery)
-		if (revision != "" && revision != strconv.FormatInt(mountBase.GetCommitTsNs(), 10)) || !regularMountSSES3Base(mountBase) || objectETag(mountBase) != r.Header.Get("If-Match") ||
-			(expectedInode != 0 && expectedInode != mountBase.GetAttributes().GetInode()) {
+		if revision != strconv.FormatInt(mountBase.GetCommitTsNs(), 10) || !regularMountSSES3Base(mountBase) || objectETag(mountBase) != r.Header.Get("If-Match") ||
+			expectedInode != mountBase.GetAttributes().GetInode() {
 			return "", s3err.ErrPreconditionFailed, SSEResponseMetadata{}
 		}
 	}

@@ -210,6 +210,20 @@ func TestPutMountSSES3ObjectValidation(t *testing.T) {
 			wantStatus: http.StatusBadRequest,
 		},
 		{
+			name:       "If-Match without revision",
+			target:     "/b/alice/f?weed-mount-sse-s3=tenant-a&weed-mount-inode=42",
+			identity:   authUser,
+			headers:    map[string]string{s3_constants.AmzServerSideEncryption: s3_constants.SSEAlgorithmAES256, "If-Match": `"abc"`},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "If-Match without inode",
+			target:     "/b/alice/f?weed-mount-sse-s3=tenant-a&weed-mount-revision=17",
+			identity:   authUser,
+			headers:    map[string]string{s3_constants.AmzServerSideEncryption: s3_constants.SSEAlgorithmAES256, "If-Match": `"abc"`},
+			wantStatus: http.StatusBadRequest,
+		},
+		{
 			name:       "non-canonical revision",
 			target:     "/b/alice/f?weed-mount-sse-s3=tenant-a&weed-mount-inode=42&weed-mount-revision=017",
 			identity:   authUser,
@@ -622,6 +636,15 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 	t.Run("all-hole file", func(t *testing.T) {
 		base := &filer_pb.Entry{Name: "hole", Attributes: &filer_pb.FuseAttributes{Inode: 43, FileSize: 20}}
 		fakeFiler.seed("/buckets/b/alice/hole", base)
+		resized := &filer_pb.Entry{Name: "hole", Attributes: &filer_pb.FuseAttributes{Inode: 43, FileSize: 40}, CommitTsNs: 5}
+		fakeFiler.seed("/buckets/b/alice/hole", resized)
+		if objectETag(resized) != objectETag(base) {
+			t.Fatalf("all-hole ETags differ: %s %s", objectETag(resized), objectETag(base))
+		}
+		if rec := doMountUpload("alice/hole", []byte("updated"), objectETag(base), 43, "weed-mount-revision=0"); rec.Code != http.StatusPreconditionFailed {
+			t.Errorf("resized all-hole status %d", rec.Code)
+		}
+		fakeFiler.seed("/buckets/b/alice/hole", base)
 		if rec := doMountUpload("alice/hole", []byte("updated"), objectETag(base), 43, "weed-mount-revision=0"); rec.Code != http.StatusOK {
 			t.Errorf("all-hole status %d", rec.Code)
 		}
@@ -748,7 +771,7 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		initialETag := objectETag(seedEntry)
 
 		// Wrong inode must be rejected with 412.
-		if rec := doMountUpload(object, []byte("bad-inode"), initialETag, 99); rec.Code != http.StatusPreconditionFailed {
+		if rec := doMountUpload(object, []byte("bad-inode"), initialETag, 99, "weed-mount-revision=0"); rec.Code != http.StatusPreconditionFailed {
 			t.Fatalf("wrong inode status = %d, want 412", rec.Code)
 		}
 
@@ -765,7 +788,8 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 
 		// Stale ETag must be rejected with 412.
 		before := fakeFiler.entry(fullPath)
-		if rec := doMountUpload(object, []byte("stale"), initialETag, 42); rec.Code != http.StatusPreconditionFailed {
+		revision1 := "weed-mount-revision=" + strconv.FormatInt(before.GetCommitTsNs(), 10)
+		if rec := doMountUpload(object, []byte("stale"), initialETag, 42, revision1); rec.Code != http.StatusPreconditionFailed {
 			t.Fatalf("stale If-Match status = %d, want 412", rec.Code)
 		}
 
@@ -773,7 +797,7 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			t.Fatal("stale replacement changed the entry or publication lost timestamp precision")
 		}
 		v2 := []byte("second encrypted revision with different length")
-		rec2 := doMountUpload(object, v2, etag1, 42)
+		rec2 := doMountUpload(object, v2, etag1, 42, revision1)
 		if rec2.Code != http.StatusOK {
 			t.Fatalf("v2 replacement status = %d (body=%s)", rec2.Code, rec2.Body.String())
 		}

@@ -49,22 +49,21 @@ func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Reque
 	}
 	query := r.URL.Query()
 	values := query[s3_constants.MountSSES3CollectionQuery]
-	inodeValues := query[s3_constants.MountSSES3InodeQuery]
 	expectedQueries := 1
 	var inode uint64
-	if len(inodeValues) != 0 {
-		expectedQueries++
-		var err error
-		inode, err = strconv.ParseUint(inodeValues[0], 10, 64)
-		if len(inodeValues) != 1 || err != nil || inode == 0 || r.Header.Get("If-Match") == "" {
+	// A replacement names the inode and revision it was staged from: an
+	// all-hole file keeps its ETag at any size.
+	if r.Header.Get("If-Match") != "" {
+		expectedQueries += 2
+		inodes, revisions := query[s3_constants.MountSSES3InodeQuery], query[s3_constants.MountSSES3RevisionQuery]
+		if len(inodes) != 1 || len(revisions) != 1 {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 			return
 		}
-	}
-	if revisions, ok := query[s3_constants.MountSSES3RevisionQuery]; ok {
-		expectedQueries++
-		revision, err := strconv.ParseInt(revisions[0], 10, 64)
-		if inode == 0 || len(revisions) != 1 || err != nil || strconv.FormatInt(revision, 10) != revisions[0] {
+		var err error
+		inode, err = strconv.ParseUint(inodes[0], 10, 64)
+		revision, revisionErr := strconv.ParseInt(revisions[0], 10, 64)
+		if err != nil || inode == 0 || revisionErr != nil || strconv.FormatInt(revision, 10) != revisions[0] {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 			return
 		}
