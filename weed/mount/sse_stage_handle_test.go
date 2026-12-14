@@ -133,21 +133,32 @@ func TestCSISSEStagePeerMetadataKeepsPrivilegesCleared(t *testing.T) {
 }
 
 func TestCSISSEStageOlderAckKeepsNewerPeerMode(t *testing.T) {
-	w, f, _, fh, in := newSSEHandle(t)
-	path := fh.FullPath()
-	if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
-		t.Fatal(code)
-	}
-	ack := f.stored(path)
-	ack.Attributes.FileMode = 0600
-	ack.CommitTsNs++
-	peer := proto.Clone(ack).(*filer_pb.Entry)
-	peer.Attributes.FileMode = 0604
-	peer.CommitTsNs++
-	w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: peer, TsNs: 10001})
-	w.retainAcknowledgedAttributes(path, ack, ack.CommitTsNs, func(live, acked *filer_pb.Entry) { live.Attributes.FileMode = acked.Attributes.FileMode })
-	if got := fh.entry.Entry.Attributes.FileMode; got != 0604 {
-		t.Errorf("mode %o, want the newer peer mode 604", got)
+	for _, peerFirst := range []bool{false, true} {
+		w, f, _, fh, in := newSSEHandle(t)
+		path := fh.FullPath()
+		if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+			t.Fatal(code)
+		}
+		ack := f.stored(path)
+		ack.Attributes.FileMode, ack.Attributes.Mtime, ack.Attributes.MtimeNs = 0600, 50, 0
+		ack.CommitTsNs++
+		peer := proto.Clone(ack).(*filer_pb.Entry)
+		peer.Attributes.FileMode = 0604
+		peer.CommitTsNs++
+		setattr := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{Valid: fuse.FATTR_MODE | fuse.FATTR_MTIME, Mode: 0600, Mtime: 50}}
+		retain := func() {
+			w.retainAcknowledgedAttributes(path, ack, ack.CommitTsNs, func(live, acked *filer_pb.Entry) { retainSetAttr(setattr, live, acked) })
+		}
+		if !peerFirst {
+			retain()
+		}
+		w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: peer, TsNs: 10001})
+		if peerFirst {
+			retain()
+		}
+		if a := fh.entry.Entry.Attributes; a.FileMode&07777 != 0604 || a.Mtime != 50 {
+			t.Errorf("peer first %v: mode %o mtime %d, want the newer peer mode 604 and the acknowledged mtime 50", peerFirst, a.FileMode&07777, a.Mtime)
+		}
 	}
 }
 
