@@ -85,6 +85,9 @@ func (st *nodeStateStore) path(volumeID string) string {
 }
 
 func (st *nodeStateStore) write(rec nodeRecord) error {
+	if rec.StagingPath != "" {
+		rec.StagingPath = filepath.Clean(rec.StagingPath)
+	}
 	if err := rec.validate(rec.VolumeID); err != nil {
 		return err
 	}
@@ -177,7 +180,7 @@ func (st *nodeStateStore) volumeAtStagingPathLocked(stagingPath string) (string,
 		if state != recordValid {
 			return "", fmt.Errorf("node record %s (volume %q) cannot be used: %v", filepath.Join(st.dir, name), string(raw), err)
 		}
-		if rec.StagingPath == stagingPath {
+		if sameStagingPath(rec.StagingPath, stagingPath) {
 			return rec.VolumeID, nil
 		}
 	}
@@ -312,7 +315,7 @@ func (s *NodeServer) mountedIdentity(ctx context.Context, volumeID, stagingPath 
 	case recordUnknown:
 		return "", "", refuseRecord(volumeID, err)
 	case recordValid:
-		if rec.StagingPath != stagingPath {
+		if !sameStagingPath(rec.StagingPath, stagingPath) {
 			return "", "", status.Errorf(codes.FailedPrecondition, "volume %s is recorded at staging path %q, not %q", volumeID, rec.StagingPath, stagingPath)
 		}
 		return rec.Transport, rec.Target, nil
@@ -364,7 +367,7 @@ func (s *NodeServer) recordedAt(volumeID, stagingPath string) bool {
 		return true
 	}
 	rec, state, _ := s.record(volumeID)
-	return state == recordValid && rec.StagingPath == stagingPath
+	return state == recordValid && sameStagingPath(rec.StagingPath, stagingPath)
 }
 
 // knownTarget is the IQN or NQN the node's own facts give for volumeID at
@@ -379,7 +382,7 @@ func (s *NodeServer) knownTarget(volumeID, stagingPath string) string {
 		}
 		return info.iqn
 	}
-	if rec, state, _ := s.record(volumeID); state == recordValid && rec.StagingPath == stagingPath {
+	if rec, state, _ := s.record(volumeID); state == recordValid && sameStagingPath(rec.StagingPath, stagingPath) {
 		return rec.Target
 	}
 	return ""
@@ -409,4 +412,9 @@ func namedTransport(contexts ...map[string]string) string {
 // While it is set every node operation that needs a record refuses.
 func (s *NodeServer) StateError() error {
 	return s.stateErr
+}
+
+// sameStagingPath compares two staging paths as cleaned paths.
+func sameStagingPath(a, b string) bool {
+	return filepath.Clean(a) == filepath.Clean(b)
 }

@@ -60,7 +60,7 @@ func (s *NodeServer) mountedReplicationFactor(volumeContext map[string]string, v
 		case recordUnknown:
 			return "", refuseRecord(volumeID, err)
 		case recordValid:
-			if rec.StagingPath != stagingPath {
+			if !sameStagingPath(rec.StagingPath, stagingPath) {
 				return "", status.Errorf(codes.FailedPrecondition,
 					"volume %s is recorded at %q, not %q; stop the workload, unstage and restage the volume with one path",
 					volumeID, rec.StagingPath, stagingPath)
@@ -152,7 +152,7 @@ func (s *NodeServer) mountedTransport(volumeID, stagingPath string) string {
 	if info != nil && info.stagingPath == stagingPath && info.transport != "" {
 		return info.transport
 	}
-	if rec, state, _ := s.record(volumeID); state == recordValid && rec.StagingPath == stagingPath {
+	if rec, state, _ := s.record(volumeID); state == recordValid && sameStagingPath(rec.StagingPath, stagingPath) {
 		return rec.Transport
 	}
 	return ""
@@ -173,7 +173,7 @@ func (s *NodeServer) mountedTarget(volumeID, stagingPath, transport string) stri
 			return info.iqn
 		}
 	}
-	if rec, state, _ := s.record(volumeID); state == recordValid && rec.StagingPath == stagingPath && rec.Transport == transport {
+	if rec, state, _ := s.record(volumeID); state == recordValid && sameStagingPath(rec.StagingPath, stagingPath) && rec.Transport == transport {
 		return rec.Target
 	}
 	return ""

@@ -10,7 +10,7 @@ import (
 
 func testRecord(volumeID string) nodeRecord {
 	return nodeRecord{VolumeID: volumeID, Transport: transportNVMe, Target: "nqn.2026-05.io.seaweedfs:" + volumeID,
-		StagingPath: "/staging/" + volumeID, ReplicationFactor: "3"}
+		StagingPath: filepath.FromSlash("/staging/" + volumeID), ReplicationFactor: "3"}
 }
 
 func TestNodeStateStoreRoundTripAndRemove(t *testing.T) {
