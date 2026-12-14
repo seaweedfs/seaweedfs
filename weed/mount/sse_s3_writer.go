@@ -18,13 +18,25 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
-// Query keys shared with the S3 gateway's mount SSE-S3 write endpoint.
-const (
-	mountSSES3CollectionQuery = "weed-mount-sse-s3"
-	mountSSES3InodeQuery      = "weed-mount-inode"
-)
+type mountPublication struct {
+	revision int64
+	id       string
+}
+
+type cancellableChecksumReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r cancellableChecksumReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
+}
 
 // putFileWithPlacement publishes one complete, seekable file. A new name must
 // stay absent and a replacement must still have the ETag the mount observed at
@@ -32,6 +44,9 @@ const (
 // POST operation so an older gateway rejects it rather than falling back to
 // the bucket's default collection.
 func (r *SSES3Reader) putFileWithPlacement(ctx context.Context, mountRoot, fullPath, previousETag, collection string, inode uint64, body io.ReadSeeker, size int64) (string, error) {
+	return r.putMountFile(ctx, mountRoot, fullPath, previousETag, collection, inode, body, size, nil)
+}
+func (r *SSES3Reader) putMountFile(ctx context.Context, mountRoot, fullPath, previousETag, collection string, inode uint64, body io.ReadSeeker, size int64, publication *mountPublication) (string, error) {
 	if inode != 0 && collection == "" {
 		return "", errors.New("SSE-S3 mount write with inode requires a collection")
 	}
@@ -46,7 +61,7 @@ func (r *SSES3Reader) putFileWithPlacement(ctx context.Context, mountRoot, fullP
 	}
 	// A wildcard or a list would turn an observed-version update into a
 	// weaker precondition. Only accept one strong entity tag.
-	if previousETag != "" && (len(previousETag) < 3 || previousETag[0] != '"' ||
+	if previousETag != "" && (len(previousETag) < 2 || previousETag[0] != '"' ||
 		previousETag[len(previousETag)-1] != '"' || strings.ContainsAny(previousETag[1:len(previousETag)-1], "\"\r\n")) {
 		return "", errors.New("expected one quoted ETag for S3 replacement")
 	}
@@ -85,13 +100,16 @@ func (r *SSES3Reader) putFileWithPlacement(ctx context.Context, mountRoot, fullP
 	} else {
 		req.IfMatch = aws.String(previousETag)
 	}
-	// Do not replay a conditional mutation after an ambiguous response.
-	opt := []func(*s3.Options){func(o *s3.Options) { o.RetryMaxAttempts = 1 }}
+	opt := []func(*s3.Options){func(o *s3.Options) {
+		// Never replay a conditional mutation after an ambiguous response.
+		o.RetryMaxAttempts = 1
+		o.HTTPClient = noRedirectHTTPClient(r.cfg.HTTPClient)
+	}}
 	if collection != "" {
 		// Use a fixed checksum header; the SDK's optional aws-chunked
 		// trailer mode is a different wire protocol from this operation.
 		checksum := sha256.New()
-		n, err := io.Copy(checksum, body)
+		n, err := io.Copy(checksum, cancellableChecksumReader{ctx, body})
 		if err != nil {
 			return "", err
 		}
@@ -114,9 +132,13 @@ func (r *SSES3Reader) putFileWithPlacement(ctx context.Context, mountRoot, fullP
 					// from ordinary PUT, so an older gateway cannot publish the object.
 					request.Method = http.MethodPost
 					q := make(url.Values, 1)
-					q.Set(mountSSES3CollectionQuery, collection)
+					q.Set(s3_constants.MountSSES3CollectionQuery, collection)
 					if inode != 0 {
-						q.Set(mountSSES3InodeQuery, strconv.FormatUint(inode, 10))
+						q.Set(s3_constants.MountSSES3InodeQuery, strconv.FormatUint(inode, 10))
+					}
+					if publication != nil {
+						q.Set(s3_constants.MountSSES3RevisionQuery, strconv.FormatInt(publication.revision, 10))
+						q.Set(s3_constants.MountSSES3UploadQuery, publication.id)
 					}
 					request.URL.RawQuery = q.Encode()
 					return next.HandleBuild(ctx, in)
