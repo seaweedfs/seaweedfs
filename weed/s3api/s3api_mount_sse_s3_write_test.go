@@ -106,6 +106,21 @@ func TestMountSSES3KeepsObjectTags(t *testing.T) {
 	}
 }
 
+func TestMountSSES3KeepsUserMetadata(t *testing.T) {
+	meta := s3_constants.AmzUserMetaPrefix
+	base := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{meta + "Owner": []byte("a"), meta + "Stage": []byte("raw")}}
+	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{}}
+	preserveMountSSES3Attributes(entry, base)
+	if string(entry.Extended[meta+"Owner"]) != "a" || string(entry.Extended[meta+"Stage"]) != "raw" {
+		t.Fatalf("mount write dropped the user metadata: %v", entry.Extended)
+	}
+	entry = &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{meta + "Owner": []byte("b")}}
+	preserveMountSSES3Attributes(entry, base)
+	if string(entry.Extended[meta+"Owner"]) != "b" || entry.Extended[meta+"Stage"] != nil {
+		t.Fatalf("request metadata did not replace the user metadata: %v", entry.Extended)
+	}
+}
+
 func TestMountSSES3RegularBaseRejectsNonSSES3(t *testing.T) {
 	for _, tc := range []struct {
 		name string
