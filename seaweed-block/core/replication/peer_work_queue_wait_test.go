@@ -785,3 +785,64 @@ func (q *peerWorkQueue) takenAndBuffered() int {
 	defer q.mu.Unlock()
 	return len(q.jobs)
 }
+
+// A heal that lands between the invalidation and the close (the peer back
+// in sync while the queue is not yet terminal, so its reopen finds nothing
+// to replace) still reopens admission: once the queue turns terminal with a
+// healthy peer, it is replaced without waiting for another write.
+func TestAHealDuringSaturationReopensTheQueue(t *testing.T) {
+	addr, _ := replicaHarness(t, "sat-heal")
+	v := volumeHarness(t, "sat-heal")
+	if err := v.UpdateReplicaSet(1, []ReplicaTarget{targetFor("slow", addr, 1, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	gate, shipping := make(chan struct{}), make(chan struct{}, 8)
+	v.mu.Lock()
+	oldQueue := v.peerQueues["slow"]
+	peer := v.peers["slow"]
+	v.mu.Unlock()
+	oldQueue.closeAndWait()
+	q := newPeerWorkQueueWithOps("slow", 1, peerWorkQueueOps{
+		ship: func(ctx context.Context, _ LocalWrite) (bool, error) {
+			shipping <- struct{}{}
+			select {
+			case <-gate:
+				return true, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		},
+		invalidate: peer.Invalidate,
+		reopen:     peer.reopenIfHealthy,
+	})
+	q.noProgress = 50 * time.Millisecond
+	q.testSaturated = func() { peer.setState(ReplicaHealthy, nil) } // the heal, before the close
+	v.mu.Lock()
+	v.peerQueues["slow"] = q
+	v.mu.Unlock()
+	t.Cleanup(func() { close(gate) })
+	results := make(chan peerWorkResult, 8)
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+		t.Fatal(err)
+	}
+	<-shipping                                                             // the worker holds write 1
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil { // the buffer is full
+		t.Fatal(err)
+	}
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 3}, results); !errors.Is(err, ErrPeerQueueSaturated) {
+		t.Fatalf("the enqueue that saturates: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		v.mu.Lock()
+		current := v.peerQueues["slow"]
+		v.mu.Unlock()
+		if current != q {
+			return // reopened
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the queue saturated with a peer that healed meanwhile (now %s) was not reopened", peer.State())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
