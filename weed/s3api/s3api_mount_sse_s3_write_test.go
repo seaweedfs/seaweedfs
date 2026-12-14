@@ -901,8 +901,7 @@ func TestMountSSES3ResponseMetadata(t *testing.T) {
 		r.Header.Del(sc)
 		delete(base.Extended, sc)
 		native := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}
-		e.Extended[sc] = []byte("STANDARD")
-		e.Extended = map[string][]byte{owner: []byte("writer"), acl: []byte("private")}
+		e.Extended = map[string][]byte{owner: []byte("writer"), acl: []byte("private"), sc: []byte("STANDARD")}
 		preserveMountResponseMetadata(r, e, native)
 		if _, stored := e.Extended[owner]; stored == preserve {
 			t.Fatalf("owner stored %v over an ownerless base, preserve %v", stored, preserve)
