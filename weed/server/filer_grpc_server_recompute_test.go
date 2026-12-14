@@ -33,7 +33,7 @@ func TestRecomputeLatestEmitsPointerUpdateEvent(t *testing.T) {
 			CopyExtended: map[string]string{"latest-vid": "vid"},
 		},
 	}
-	if err := server.applyObjectMutation(context.Background(), m, false, nil); err != nil {
+	if _, err := server.applyObjectMutation(context.Background(), m, false, nil); err != nil {
 		t.Fatalf("applyObjectMutation: %v", err)
 	}
 
@@ -96,7 +96,7 @@ func TestRecomputeLatestDemoteEmitsEvent(t *testing.T) {
 			DemoteValue:  []byte("999"),
 		},
 	}
-	if err := server.applyObjectMutation(context.Background(), m, false, nil); err != nil {
+	if _, err := server.applyObjectMutation(context.Background(), m, false, nil); err != nil {
 		t.Fatalf("applyObjectMutation: %v", err)
 	}
 
@@ -173,7 +173,7 @@ func TestRecomputeLatestOnlyIfCurrentName(t *testing.T) {
 	t.Run("pointer names the deleted version", func(t *testing.T) {
 		store := newStore("v_200")
 		server := &FilerServer{filer: newRenameTestFiler(t, store)}
-		if err := server.applyObjectMutation(context.Background(), newMutation(), false, nil); err != nil {
+		if _, err := server.applyObjectMutation(context.Background(), newMutation(), false, nil); err != nil {
 			t.Fatalf("applyObjectMutation: %v", err)
 		}
 		ptr, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions")
@@ -188,7 +188,7 @@ func TestRecomputeLatestOnlyIfCurrentName(t *testing.T) {
 	t.Run("pointer names another version", func(t *testing.T) {
 		store := newStore("v_other")
 		server := &FilerServer{filer: newRenameTestFiler(t, store)}
-		if err := server.applyObjectMutation(context.Background(), newMutation(), false, nil); err != nil {
+		if _, err := server.applyObjectMutation(context.Background(), newMutation(), false, nil); err != nil {
 			t.Fatalf("applyObjectMutation: %v", err)
 		}
 		ptr, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions")

@@ -71,6 +71,9 @@ func (wfs *WFS) IsOverQuotaWithUncommitted() bool {
 // isOverQuotaAfter reports whether charging growth more bytes on top of the
 // uncommitted writes would exceed the quota.
 func (wfs *WFS) isOverQuotaAfter(growth uint64) bool {
+	if wfs.option.Quota <= 0 {
+		return false
+	}
 	wfs.quotaMu.Lock()
 	defer wfs.quotaMu.Unlock()
 	return wfs.isOverQuotaAfterLocked(growth)
@@ -207,6 +210,7 @@ func (wfs *WFS) installQuotaStats(resp *filer_pb.StatisticsResponse, requested t
 		return false
 	}
 	wfs.replaceStatsLocked(resp, requested)
+	wfs.stats.markRefreshedLocked()
 	return true
 }
 

@@ -327,10 +327,9 @@ type uploadRemovalTxn struct {
 }
 
 // routedUploadRemoval returns the transaction parts that remove a completed
-// upload's directory inside the object's commit, after freeing the part
-// entries the object does not reference. It is nil when the write is not
-// routed and the upload directory still needs post-commit cleanup.
-func (s3a *S3ApiServer) routedUploadRemoval(ctx context.Context, owner pb.ServerAddress, uploadDirectory, bucket, object, uploadId string, completionState *multipartCompletionState) (*uploadRemovalTxn, error) {
+// upload's directory inside the object's commit. It is nil when the
+// write is not routed and the directory still needs post-commit cleanup.
+func (s3a *S3ApiServer) routedUploadRemoval(owner pb.ServerAddress, uploadDirectory, bucket, uploadId string, parts map[int][]*filer_pb.Entry) (*uploadRemovalTxn, error) {
 	if owner == "" {
 		return nil, nil
 	}
@@ -340,14 +339,11 @@ func (s3a *S3ApiServer) routedUploadRemoval(ctx context.Context, owner pb.Server
 	if _, err := s3a.lookupEntryPreferringOwner(owner, s3a.genUploadsFolder(bucket), uploadId); errors.Is(err, filer_pb.ErrNotFound) {
 		return nil, errUploadRemoved
 	}
-	if err := s3a.deleteUnusedPartEntries(ctx, uploadDirectory, bucket, object, uploadId, completionState); err != nil {
-		return nil, err
-	}
 	conditionKey, condition := uploadExistsCondition(uploadDirectory)
 	return &uploadRemovalTxn{
 		putCondition:    condition,
 		putConditionKey: conditionKey,
-		mutation:        s3a.removeUploadDirMutation(bucket, uploadId),
+		mutation:        s3a.removeUploadDirMutation(bucket, uploadId, parts),
 	}, nil
 }
 

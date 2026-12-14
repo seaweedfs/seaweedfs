@@ -667,11 +667,11 @@ func TestLogCollectMissingDeclaredFileIsOnlyUnavailable(t *testing.T) {
 }
 
 // A declared process whose arguments cannot be read leaves its discovery
-// incomplete (off Linux they cannot be read at all); a process that is gone
-// holds nothing to discover and is only unavailable.
+// incomplete (off Linux they cannot be read at all; on Linux see
+// TestLogCollectGonePIDWithholdsEveryArtifact).
 func TestLogCollectUnreadablePIDWithholdsEveryArtifact(t *testing.T) {
 	if runtime.GOOS == "linux" {
-		t.Skip("off Linux a process's arguments cannot be read; on Linux a gone process is only unavailable")
+		t.Skip("off Linux a process's arguments cannot be read")
 	}
 	collectUnproven(t, "pid-planted-41102", "-pid 1")
 }
@@ -720,6 +720,35 @@ func TestLogCollectRedactsKnownCredentialsInJSONKeys(t *testing.T) {
 	out := r.redact([]byte(`{"` + secret + `":"opaque","other":{"` + secret + `":1}}`))
 	if bytes.Contains(out, []byte(secret)) || !json.Valid(out) {
 		t.Fatalf("redacted JSON: %s", out)
+	}
+}
+
+// A credential's JSON structure is not a credential: discovering an
+// array-valued credential, by structure or as text, learns its values, not
+// the '[' after the key. An unrelated bracket in a log stays, and a repeat
+// of the value in free text is masked.
+func TestLogCollectStructureIsNotLearnedAsACredential(t *testing.T) {
+	const secret = "chap-planted-5d21"
+	env := []byte(`{"SW_BLOCK_ISCSI_CHAP_SECRET":["` + secret + `","second-planted-5d21"]}`)
+	for name, learn := range map[string]func(*logBundle){
+		"structure": func(b *logBundle) { b.discoverValues(env) },
+		"text":      func(b *logBundle) { b.discover(env) },
+	} {
+		b := &logBundle{}
+		learn(b)
+		out, proven := b.redactor.redactChecked([]byte("[INFO] ready\nlater: chap " + secret + " and second-planted-5d21\n"))
+		if !proven || !strings.HasPrefix(string(out), "[INFO] ready\n") ||
+			strings.Contains(string(out), secret) || strings.Contains(string(out), "second-planted-5d21") {
+			t.Fatalf("%s: proven=%v %q", name, proven, out)
+		}
+	}
+}
+
+// Redaction that learned pure structure as a credential is not proven.
+func TestLogCollectLearnedStructureIsNotProven(t *testing.T) {
+	r := &bundleRedactor{secrets: map[string]bool{"[": true}}
+	if _, proven := r.redactChecked([]byte("[INFO] ready\n")); proven {
+		t.Fatal("redaction proven with '[' learned as a credential")
 	}
 }
 

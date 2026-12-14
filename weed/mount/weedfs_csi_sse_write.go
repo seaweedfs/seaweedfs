@@ -44,9 +44,11 @@ type sseCSIStage struct {
 	data         sseStageFile
 	chargedQuota int64
 	dirty        bool
-	settled      bool            // published and subsequently unlinked, retained for reads only
-	owner        *filer_pb.Entry // the conflicting revision a readback found
-	ownerVersion entryVersion
+	// writeRevision is base.CommitTsNs when the last write was staged.
+	writeRevision int64
+	settled       bool            // published and subsequently unlinked, retained for reads only
+	owner         *filer_pb.Entry // the conflicting revision a readback found
+	ownerVersion  entryVersion
 }
 
 func (fh *FileHandle) hasDirtySSEStage() bool {
@@ -345,6 +347,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 		return csiEncryptedWriteError(err)
 	}
 	stage.dirty = true
+	stage.writeRevision = stage.base.CommitTsNs
 	if createdStage {
 		fh.sseStage = stage
 	}

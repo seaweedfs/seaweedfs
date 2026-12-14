@@ -1570,7 +1570,7 @@ func NewStreamingFlushedDataSource(ctx context.Context, hms *HybridMessageScanne
 		started:    false,
 	}
 	table := hms.partitionTable(ctx, partition)
-	s.mergedReadFn = logstore.GenMergedReadFunc(hms.filerClient, hms.topic, partition, func() (logstore.TableReader, error) {
+	s.mergedReadFn = logstore.GenMergedReadFunc(hms.filerClient, filer.NewFilerChunkLocator(hms.filerClient), hms.topic, partition, func() (logstore.TableReader, error) {
 		reader, err := table()
 		if reader != nil {
 			s.tableMark.Store(reader.Mark())

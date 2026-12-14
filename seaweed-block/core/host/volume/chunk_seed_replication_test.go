@@ -114,7 +114,9 @@ func restoredHostWrites(t *testing.T, inheritedLSN uint64, observerAfterSeed boo
 	store := dp.LogicalStorage("v1")
 	rv := replication.NewReplicationVolume("v1", store)
 	h.ClearLocalReadinessBlock()
-	h.SetReplicationVolume(rv)
+	// main.go: the volume is configured (executor choice, epoch table, self
+	// fence) before it is published.
+	publishConfigured(t, h, rv)
 	// main.go: the backend's write observer is the ReplicationVolume.
 	sb := dp.Backend("v1")
 	if sb == nil {

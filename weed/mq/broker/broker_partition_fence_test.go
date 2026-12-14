@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster/lock_manager"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer_client"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
@@ -341,6 +342,8 @@ func listenGrpc(t *testing.T) net.Listener {
 }
 
 func newFencingFiler(t *testing.T) (*fencingFiler, *MessageQueueBroker) {
+	// decoded log chunks are cached by file id, which each fixture numbers anew
+	filer.ResetLogCacheForTesting()
 	f := &fencingFiler{entries: map[string]*filer_pb.Entry{}, outcome: map[string]*filer_pb.ObjectTransactionResponse{}, chunks: map[string][]byte{}}
 	f.volume = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {

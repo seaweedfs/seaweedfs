@@ -8,11 +8,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var bundleUnitName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@:-]*$`)
@@ -93,41 +95,179 @@ func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 		b.addCommand(fmt.Sprintf("unit-%03d.log", i+1), raw, cmdErr, err)
 	}
 	for i, pid := range pids {
-		var raw []byte
+		var raw, env []byte
 		var err error
-		gone := false // the process does not exist: nothing to discover
 		if runtime.GOOS != "linux" {
 			err = errors.New("process startup arguments require this Linux host")
 		} else {
-			f, e := os.Open("/proc/" + pid + "/cmdline")
-			err = e
-			gone = errors.Is(e, os.ErrNotExist)
-			if err == nil {
-				raw, err = io.ReadAll(io.LimitReader(f, bundleSourceLimit+1))
-				f.Close()
-			}
-			if len(raw) > bundleSourceLimit {
-				raw = nil
-				err = errors.New("process arguments exceed collection bound")
-			}
+			raw, env, err = readBundleProcess(ctx, pid)
 		}
 		var data []byte
-		if len(raw) == 0 && err == nil {
-			err = errors.New("process has no startup arguments")
+		if err == nil {
+			data, err = json.Marshal(bundleProcessArgs(raw))
 		}
 		if err == nil {
-			data, err = json.Marshal(strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00"))
+			// The credentials the process took from its environment; they
+			// are discovered, never written. Only their values are: the
+			// JSON's own punctuation is not read as text. One that cannot
+			// be masked everywhere leaves the source unproven.
+			if !b.discoverValues(env) {
+				err = errors.New("an environment credential cannot be masked")
+			}
 		}
 		name := fmt.Sprintf("process-%03d-flags.json", i+1)
-		// A process that is gone, or an empty command line (a kernel thread),
-		// holds nothing to discover; any other failure left the arguments
-		// unread (over the bound, unreadable, not this Linux host).
-		if err != nil && !gone && !(len(raw) == 0 && err.Error() == "process has no startup arguments") {
-			b.unproven(name)
-		}
+		// Any failure left the process's credentials unshown: arguments or
+		// environment unread (gone, over the bound, unreadable, not this
+		// Linux host), read before the process ran a product program, read
+		// across a change of process, or a credential that cannot be masked.
 		if err != nil {
+			b.unproven(name)
+			data = nil
 			err = errors.New("process startup arguments unavailable")
 		}
 		b.addSource(name, data, err, true)
+	}
+}
+
+// bundleProductPrograms are the programs whose startup arguments carry the
+// product's credentials. A selected process shows them only while it runs
+// one: right after an exec its command line reads empty, and a wrapper that
+// has not exec'd yet holds another program's arguments.
+var bundleProductPrograms = map[string]bool{
+	"blockvolume": true,
+	"blockmaster": true,
+	"blockcsi":    true,
+	"sw-block":    true,
+}
+
+// bundleArgsWait bounds how long a selected process may take to show a
+// product program's arguments (an exec in progress, a wrapper about to exec).
+const bundleArgsWait = 2 * time.Second
+
+var (
+	errBundleArgsNotProduct = errors.New("process does not run a product program")
+	errBundleProcReplaced   = errors.New("process changed while it was read")
+	errBundleProcLate       = errors.New("process read after the collection budget")
+)
+
+// bundleProc reads the process table (/proc). Tests stand in a table.
+var bundleProc = struct {
+	read     func(path string) ([]byte, error)
+	readlink func(path string) (string, error)
+}{read: readBundleProcFile, readlink: os.Readlink}
+
+func readBundleProcFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, bundleSourceLimit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > bundleSourceLimit {
+		return nil, errors.New("process arguments exceed collection bound")
+	}
+	return raw, nil
+}
+
+func bundleProcessArgs(raw []byte) []string {
+	return strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+}
+
+// bundleProcIdentity names one process: its start time (a reused PID has
+// another) and its executable (an exec changes it).
+type bundleProcIdentity struct{ start, exe string }
+
+func readBundleProcIdentity(pid string) (bundleProcIdentity, error) {
+	stat, err := bundleProc.read("/proc/" + pid + "/stat")
+	if err != nil {
+		return bundleProcIdentity{}, err
+	}
+	// The command name may hold spaces and parentheses: fields follow the
+	// last ')'. The first is field 3 (state); the start time is field 22.
+	i := strings.LastIndexByte(string(stat), ')')
+	var fields []string
+	if i >= 0 {
+		fields = strings.Fields(string(stat[i+1:]))
+	}
+	if len(fields) < 20 {
+		return bundleProcIdentity{}, errors.New("process status unreadable")
+	}
+	exe, err := bundleProc.readlink("/proc/" + pid + "/exe")
+	if err != nil {
+		return bundleProcIdentity{}, err
+	}
+	return bundleProcIdentity{start: fields[19], exe: exe}, nil
+}
+
+// bundleEnvSecrets returns, as a JSON array, every value of the environment
+// entries whose names are credential keys (the iSCSI CHAP secret, for one),
+// for discovery. A name may appear more than once, and which value a
+// program takes depends on how it reads it: all are kept. Names are not
+// kept: two that are not UTF-8 can share one JSON form. A value that is not
+// UTF-8 has no JSON form that is its bytes, so only a changed form of it
+// could be learned: nil, which discovery refuses.
+func bundleEnvSecrets(raw []byte) []byte {
+	found := []string{}
+	for _, kv := range strings.Split(string(raw), "\x00") {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && v != "" && bundleSensitiveKey(k) {
+			if !utf8.ValidString(v) {
+				return nil
+			}
+			found = append(found, v)
+		}
+	}
+	out, _ := json.Marshal(found)
+	return out
+}
+
+// readBundleProcess reads a selected process's command line and the
+// credential entries of its environment, once its command line names a
+// product program: it rereads for at most bundleArgsWait. The reads are
+// bound to one process: its identity is read before and after, and any
+// change refuses them. A read that completes after the collection's budget
+// or the wait is refused too. Any error leaves the source unproven.
+func readBundleProcess(ctx context.Context, pid string) (args, env []byte, err error) {
+	deadline := time.Now().Add(bundleArgsWait)
+	for {
+		if ctx.Err() != nil {
+			return nil, nil, errBundleProcLate
+		}
+		before, err := readBundleProcIdentity(pid)
+		if err != nil {
+			return nil, nil, err
+		}
+		args, err = bundleProc.read("/proc/" + pid + "/cmdline")
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(args) > 0 && bundleProductPrograms[filepath.Base(bundleProcessArgs(args)[0])] {
+			raw, err := bundleProc.read("/proc/" + pid + "/environ")
+			if err != nil {
+				return nil, nil, err
+			}
+			after, err := readBundleProcIdentity(pid)
+			if err != nil {
+				return nil, nil, err
+			}
+			if after != before {
+				return nil, nil, errBundleProcReplaced
+			}
+			if ctx.Err() != nil || time.Now().After(deadline) {
+				return nil, nil, errBundleProcLate
+			}
+			return args, bundleEnvSecrets(raw), nil
+		}
+		if !time.Now().Before(deadline) {
+			return nil, nil, errBundleArgsNotProduct
+		}
+		select {
+		case <-ctx.Done():
+			return nil, nil, errBundleProcLate
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 }
