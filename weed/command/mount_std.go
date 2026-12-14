@@ -53,6 +53,17 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		return false
 	}
 
+	sseWrite := option.sseS3Write != nil && *option.sseS3Write
+	if sseWrite {
+		buffered := (option.writebackCache != nil && *option.writebackCache) || hasExtraMountOption(option, "writeback_cache")
+		nfs := option.nfsExport != nil && *option.nfsExport
+		if err := checkSSES3Write(runtime.GOOS, *option.sseS3Read, *option.readOnly, *option.defaultPermissions,
+			buffered, nfs, *option.collection); err != nil {
+			fmt.Println(err)
+			return false
+		}
+	}
+
 	filerAddresses, grpcDialOption, cipher, bucketRootPath, ok := connectToFiler(option)
 	if !ok {
 		return true
@@ -85,6 +96,13 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 			glog.Errorf("configure SSE-S3 reads: %v", err)
 			return false
 		}
+	} else if sseWrite {
+		var err error
+		sseReader, err = mount.NewSSES3ReaderForMount(context.Background(), bucketRootPath, resolveMountRoot(filerMountRootPath), *option.sseS3WriteEndpoint)
+		if err != nil {
+			glog.Errorf("configure SSE-S3 writes: %v", err)
+			return false
+		}
 	}
 
 	// clean up mount point
@@ -109,7 +127,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	// as it always did.
 	skipAutofs := option.hasAutofs != nil && *option.hasAutofs
 	handoverSocket := ""
-	if handoverSupported(option) {
+	if !sseWrite && handoverSupported(option) {
 		handoverSocket = handoverSocketPath(*option.localSocket)
 	}
 	// The mount table and the hello name the directory by its absolute path;
@@ -322,6 +340,8 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 
 	seaweedFileSystem := buildSeaweedFileSystem(option, fileSystemParams{
 		sseS3Reader:      sseReader,
+		sseS3CSIWrite:    sseWrite,
+		eagerFilerCreate: sseWrite,
 		dir:              dir,
 		mountRoot:        mountRoot,
 		filerAddresses:   filerAddresses,
@@ -439,6 +459,26 @@ func checkIdmap(goos string, idmap, defaultPermissions bool) error {
 		return fmt.Errorf("-idmap is only supported on Linux")
 	case !defaultPermissions:
 		return fmt.Errorf("-idmap requires -defaultPermissions")
+	}
+	return nil
+}
+
+func checkSSES3Write(goos string, sseRead, readOnly, defaultPermissions, writeback, nfs bool, collection string) error {
+	switch {
+	case goos != "linux":
+		return fmt.Errorf("-sseS3Write is only supported on Linux")
+	case sseRead:
+		return fmt.Errorf("-sseS3Write cannot be used with -sseS3Read")
+	case readOnly:
+		return fmt.Errorf("-sseS3Write cannot be used with -readOnly")
+	case !defaultPermissions:
+		return fmt.Errorf("-sseS3Write requires -defaultPermissions")
+	case collection == "":
+		return fmt.Errorf("-sseS3Write requires -collection")
+	case writeback:
+		return fmt.Errorf("-sseS3Write cannot be used with -writebackCache or -o writeback_cache")
+	case nfs:
+		return fmt.Errorf("-sseS3Write cannot be used with -nfsExport")
 	}
 	return nil
 }
