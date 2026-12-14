@@ -472,6 +472,32 @@ func checkCSILatePublicationQuota(t *testing.T, resize bool) {
 	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
 }
 
+func TestCSISSELostShrinkKeepsEarlierUploadCharged(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	w.option.Quota = 32
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	g.mu.Lock()
+	g.failPUT = http.StatusServiceUnavailable
+	g.mu.Unlock()
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st == fuse.OK || len(fh.sseStage.priorIDs) != 1 {
+		t.Fatalf("flush = %v, unconfirmed publication not remembered", st)
+	}
+	// That upload can still commit; the owner cannot be asked until close.
+	f.failLookup.Store(true)
+	if st := w.resizeCSIEncryptedFile(t.Context(), fh, 0); st == fuse.OK || fh.sseStage.resize == nil {
+		t.Fatalf("resize = %v, want an unconfirmed shrink", st)
+	}
+	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	w.quotaMu.Lock()
+	pending, published := w.ssePendingQuota, w.ssePublishedQuota
+	w.quotaMu.Unlock()
+	if pending != 0 || published != 3 {
+		t.Fatalf("pending %d, published %d: want 0 and the earlier upload's 3 bytes", pending, published)
+	}
+}
+
 func TestCSISSEPublishedFileRemovedByPeer(t *testing.T) {
 	w, f, _, fh, in := newSSEHandle(t)
 	path := fh.FullPath()

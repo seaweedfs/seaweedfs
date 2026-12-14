@@ -126,6 +126,10 @@ func (wfs *WFS) dropCSIStageLocked(fh *FileHandle) {
 	}
 	// A missing reply can hide a commit. Keep the possible growth charged
 	// until the same statistics window as a confirmed publication.
+	// An earlier upload of the staged writes can win over a pending resize.
+	if pending := stage.resize; pending != nil && len(stage.priorIDs) > 0 && uint64(stage.data.size) > pending.size {
+		pending.size = uint64(stage.data.size)
+	}
 	wfs.finishCSIStage(stage, !stage.settled && (stage.uploadID != "" || len(stage.priorIDs) > 0))
 }
 
