@@ -104,9 +104,13 @@ func CheckSSES3WriteEndpoint(endpoint string) error {
 	return nil
 }
 
+// objectKey maps a mounted file to the key it is written under. A name such as
+// `a\b` is refused before any bytes are staged: the mount cannot see whether
+// the gateway keeps '\' literally, and a rewritten key is refused at publish.
 func (r *SSES3Reader) objectKey(fullPath string) (string, bool) {
 	key, ok := strings.CutPrefix(fullPath, r.root)
-	if !ok || key == "" || key == "." || key == ".." || path.IsAbs(key) || path.Clean(key) != key || strings.HasPrefix(key, "../") || !strings.HasPrefix(key, r.mountPrefix) {
+	if !ok || key == "" || key == "." || key == ".." || path.IsAbs(key) || path.Clean(key) != key || strings.HasPrefix(key, "../") ||
+		!strings.HasPrefix(key, r.mountPrefix) || strings.Contains(key, `\`) {
 		return "", false
 	}
 	return key, true
@@ -240,8 +244,8 @@ func sseObjectETag(entry *filer_pb.Entry) string {
 }
 
 func (r *SSES3Reader) readAt(ctx context.Context, fullPath, etag, version string, size int64, buf []byte, offset int64) (int64, error) {
-	key, ok := r.objectKey(fullPath)
-	if !ok {
+	key, ok := strings.CutPrefix(fullPath, r.root)
+	if !ok || key == "" || key == "." || key == ".." || path.IsAbs(key) || path.Clean(key) != key || strings.HasPrefix(key, "../") {
 		return 0, errNativeSSERead
 	}
 	versionFile := false
