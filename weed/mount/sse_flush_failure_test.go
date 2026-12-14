@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -19,7 +20,7 @@ import (
 )
 
 func TestCSISSEFlushRecovery(t *testing.T) {
-	for _, scenario := range []string{"throttle", "denied", "lost reply", "refresh", "stale", "shutdown", "failed middle write"} {
+	for _, scenario := range []string{"throttle", "denied", "lost reply", "dropped reply", "refresh", "stale", "shutdown", "failed middle write"} {
 		t.Run(scenario, func(t *testing.T) {
 			w, f, g, fh, in := newSSEHandle(t)
 			w.option.Quota = 4
@@ -84,8 +85,12 @@ func TestCSISSEFlushRecovery(t *testing.T) {
 				if st == fuse.OK || sync() != fuse.OK || fh.hasDirtySSEStage() || g.postCalls.Load() != 1 || fh.entry.Entry.CommitTsNs == before.CommitTsNs {
 					t.Fatal("committed upload was replayed or not refreshed")
 				}
-			case "lost reply":
-				g.loseReply.Store(true)
+			case "lost reply", "dropped reply":
+				if scenario == "lost reply" {
+					g.loseReply.Store(true)
+				} else {
+					g.dropReply.Store(true)
+				}
 				if sync() != fuse.OK && sync() != fuse.OK {
 					t.Fatal("could not confirm committed upload")
 				}
@@ -718,5 +723,64 @@ func TestCSISSEMetadataAfterStaging(t *testing.T) {
 	}
 	if a := f.stored(fh.FullPath()).Attributes; a.Mtime != 50 || a.FileSize != 3 {
 		t.Fatalf("mtime=%d size=%d", a.Mtime, a.FileSize)
+	}
+}
+
+func TestCSISSESameSizeMetadataAfterStaging(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if _, st := w.Write(nil, &in, []byte("xyz")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	var req fuse.SetAttrIn
+	req.NodeId, req.Valid, req.Size, req.Mtime = in.NodeId, fuse.FATTR_SIZE|fuse.FATTR_MTIME, 3, 50
+	if st := w.SetAttr(nil, &req, &fuse.AttrOut{}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if a := f.stored(fh.FullPath()).Attributes; a.Mtime != 50 || a.FileSize != 3 {
+		t.Fatalf("mtime=%d size=%d", a.Mtime, a.FileSize)
+	}
+}
+
+func TestCSISSEAcceptedStageAdoptsOwnerFromReadback(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	// A peer commits to the inode after the gateway accepted the upload, and
+	// the lookup after the one that sees it fails.
+	peerCommitted, failNext := false, false
+	f.beforeLookup = func() {
+		f.failLookup.Store(failNext)
+		failNext = false
+		if stored := f.stored(path); !peerCommitted && stored != nil && len(stored.Extended[s3_constants.MountSSES3UploadKey]) > 0 {
+			peerCommitted, failNext = true, true
+			stored.CommitTsNs += 10
+			delete(stored.Extended, s3_constants.MountSSES3UploadKey)
+			stored.Chunks, stored.Content = nil, []byte("0123456789")
+			stored.Attributes.FileSize = 10
+			f.put(path, stored)
+		}
+	}
+	if st := sync(); st != fuse.OK {
+		t.Fatal(st)
+	}
+	f.beforeLookup = nil
+	f.failLookup.Store(false)
+	if fh.sseStage != nil || filer.FileSize(fh.GetEntry().GetEntry()) != 10 {
+		t.Fatalf("stage kept over the peer commit: size %d", filer.FileSize(fh.GetEntry().GetEntry()))
+	}
+	if st := sync(); st != fuse.OK {
+		t.Fatal(st)
 	}
 }

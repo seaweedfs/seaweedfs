@@ -25,12 +25,10 @@ func (fs *FilerServer) acquireRenamePathLocks(intention string, oldPath, newPath
 	return unlock
 }
 
-// lockEntryCreate takes the entry lock of a path about to be written and,
-// shared, those of its ancestors: a rename or a delete holds its directory's
-// lock, so the entry lands before it and goes with the directory, or after it.
-// waited reports the second: the directory may be gone, so the entry's
-// parents are made even for a caller that asked to skip them.
-func (fs *FilerServer) lockEntryCreate(intention string, path util.FullPath) (unlock func(), waited bool) {
+// lockEntryWrite takes the entry lock of a path about to be created, changed
+// or deleted and, shared, those of its ancestors: the write lands before a
+// rename or delete of a directory above it, or after. waited reports the second.
+func (fs *FilerServer) lockEntryWrite(intention string, path util.FullPath) (unlock func(), waited bool) {
 	return filer.LockEntryPaths(fs.entryLockTable, intention, "", path)
 }
 

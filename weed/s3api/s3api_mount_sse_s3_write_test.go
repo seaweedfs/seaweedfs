@@ -79,7 +79,7 @@ func TestMountSSES3PreservesPOSIXAttributes(t *testing.T) {
 		Uid: 1000, Gid: 100, Inode: 123, FileMode: 0o106640, Crtime: 1, CrtimeNs: 2, Atime: 3, AtimeNs: 4,
 	}, Extended: map[string][]byte{"xattr-user.label": []byte("data"), "xattr-security.capability": []byte("old capability")}}
 	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Mtime: 5, MtimeNs: 123456789, FileSize: 67}, Extended: map[string][]byte{"new": []byte("value")}}
-	preserveMountSSES3Attributes(entry, base)
+	preserveMountSSES3Attributes(nil, entry, base)
 	a := entry.Attributes
 	if a.Uid != 1000 || a.Gid != 100 || a.Inode != 123 || a.FileMode != 0o100640 || a.Crtime != 1 ||
 		a.CrtimeNs != 2 || a.Atime != 3 || a.AtimeNs != 4 || a.Ctime != 5 || a.MtimeNs != 123456789 || a.CtimeNs != 123456789 || a.FileSize != 67 ||
@@ -96,14 +96,19 @@ func TestMountSSES3KeepsObjectTags(t *testing.T) {
 	tag := s3_constants.AmzObjectTaggingPrefix
 	base := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{tag + "team": []byte("a"), tag + "env": []byte("prod")}}
 	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{}}
-	preserveMountSSES3Attributes(entry, base)
+	preserveMountSSES3Attributes(nil, entry, base)
 	if string(entry.Extended[tag+"team"]) != "a" || string(entry.Extended[tag+"env"]) != "prod" {
 		t.Fatalf("mount write dropped the object tags: %v", entry.Extended)
 	}
 	entry = &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{tag + "team": []byte("b")}}
-	preserveMountSSES3Attributes(entry, base)
+	preserveMountSSES3Attributes(nil, entry, base)
 	if string(entry.Extended[tag+"team"]) != "b" || entry.Extended[tag+"env"] != nil {
 		t.Fatalf("request tags did not replace the object tags: %v", entry.Extended)
+	}
+	entry = &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{}}
+	preserveMountSSES3Attributes(http.Header{s3_constants.AmzObjectTagging: {""}}, entry, base)
+	if hasExtendedPrefix(entry, tag) {
+		t.Fatalf("an empty X-Amz-Tagging kept the object tags: %v", entry.Extended)
 	}
 }
 
@@ -111,12 +116,12 @@ func TestMountSSES3KeepsUserMetadata(t *testing.T) {
 	meta := s3_constants.AmzUserMetaPrefix
 	base := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{meta + "Owner": []byte("a"), meta + "Stage": []byte("raw"), "x-amz-meta-legacy": []byte("old")}}
 	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{}}
-	preserveMountSSES3Attributes(entry, base)
+	preserveMountSSES3Attributes(nil, entry, base)
 	if string(entry.Extended[meta+"Owner"]) != "a" || string(entry.Extended[meta+"Stage"]) != "raw" || string(entry.Extended["x-amz-meta-legacy"]) != "old" {
 		t.Fatalf("mount write dropped the user metadata: %v", entry.Extended)
 	}
 	entry = &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{meta + "Owner": []byte("b")}}
-	preserveMountSSES3Attributes(entry, base)
+	preserveMountSSES3Attributes(nil, entry, base)
 	if string(entry.Extended[meta+"Owner"]) != "b" || entry.Extended[meta+"Stage"] != nil || entry.Extended["x-amz-meta-legacy"] != nil {
 		t.Fatalf("request metadata did not replace the user metadata: %v", entry.Extended)
 	}
@@ -841,7 +846,7 @@ func TestMountSSES3GoModes(t *testing.T) {
 	}
 	base.Attributes.FileMode = uint32(os.ModeSetuid|os.ModeSetgid) | 06640
 	dst := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}
-	preserveMountSSES3Attributes(dst, base)
+	preserveMountSSES3Attributes(nil, dst, base)
 	if dst.Attributes.FileMode != 0640 {
 		t.Errorf("stored mode %o", dst.Attributes.FileMode)
 	}
@@ -871,11 +876,51 @@ func TestMountSSES3ResponseMetadata(t *testing.T) {
 		if e.Attributes.Mime != "application/example" || string(e.Extended["Content-Disposition"]) != "attachment" || string(e.Extended["Content-Language"]) != "en" {
 			t.Fatal("response metadata")
 		}
-		if preserve && (string(e.Extended[owner]) != "original" || string(e.Extended[acl]) != "grant") {
-			t.Fatal("changed ACL")
+		r.Header.Set("Content-Type", "application/octet-stream")
+		e.Attributes.Mime = "application/octet-stream"
+		preserveMountResponseMetadata(r, e, base)
+		if e.Attributes.Mime != "application/octet-stream" {
+			t.Fatalf("explicit Content-Type replaced by %q", e.Attributes.Mime)
+		}
+		if preserve && (string(e.Extended[owner]) != "writer" || string(e.Extended[acl]) != "private") {
+			t.Fatal("kept another account's ACL")
+		}
+		base.Extended[owner] = []byte("writer")
+		e.Extended[owner], e.Extended[acl] = []byte("writer"), []byte("private")
+		preserveMountResponseMetadata(r, e, base)
+		base.Extended[owner] = []byte("original")
+		if preserve && string(e.Extended[acl]) != "grant" {
+			t.Fatal("changed the writer's own ACL")
 		}
 		if !preserve && (string(e.Extended[owner]) != "writer" || string(e.Extended[acl]) != "private") {
 			t.Fatal("overrode authorized ACL")
+		}
+		sc := s3_constants.AmzStorageClass
+		base.Extended[sc] = []byte("STANDARD_IA")
+		e.Extended[sc] = []byte("STANDARD")
+		preserveMountResponseMetadata(r, e, base)
+		if string(e.Extended[sc]) != "STANDARD_IA" {
+			t.Fatalf("storage class %q replaced the stored class", e.Extended[sc])
+		}
+		r.Header.Set(sc, "GLACIER")
+		e.Extended[sc] = []byte("GLACIER")
+		preserveMountResponseMetadata(r, e, base)
+		if string(e.Extended[sc]) != "GLACIER" {
+			t.Fatalf("explicit storage class replaced by %q", e.Extended[sc])
+		}
+		r.Header.Del(sc)
+		delete(base.Extended, sc)
+		native := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}
+		e.Extended = map[string][]byte{owner: []byte("writer"), acl: []byte("private"), sc: []byte("STANDARD")}
+		preserveMountResponseMetadata(r, e, native)
+		if _, stored := e.Extended[owner]; stored == preserve {
+			t.Fatalf("owner stored %v over an ownerless base, preserve %v", stored, preserve)
+		}
+		if _, stored := e.Extended[acl]; stored == preserve {
+			t.Fatalf("ACL stored %v over an ownerless base, preserve %v", stored, preserve)
+		}
+		if _, stored := e.Extended[sc]; stored {
+			t.Fatal("bucket default storage class stored over a base without one")
 		}
 	}
 }

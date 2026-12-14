@@ -4,7 +4,6 @@ import (
 	"io"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 // SetLogReadHooksForTesting swaps the volume-touching pieces of persisted log
@@ -17,11 +16,11 @@ func SetLogReadHooksForTesting(
 	lookup func(fileId string) error,
 ) (restore func()) {
 	prevLoad, prevStream, prevLookup := loadLogFileEntriesFn, newLogFileStreamReader, lookupLogChunkFn
-	loadLogFileEntriesFn = func(masterClient *wdclient.MasterClient, chunk *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
+	loadLogFileEntriesFn = func(_ LogChunkLocator, chunk *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
 		entries, err := load(chunk)
 		return entries, true, err
 	}
-	newLogFileStreamReader = func(masterClient *wdclient.MasterClient, chunks []*filer_pb.FileChunk) io.Reader {
+	newLogFileStreamReader = func(_ LogChunkLocator, chunks []*filer_pb.FileChunk) io.Reader {
 		return stream(chunks)
 	}
 	lookupLogChunkFn = func(f *Filer, fileId string) error {
@@ -38,4 +37,11 @@ func SetLogReadHooksForTesting(
 func (f *Filer) ShareStoreForTesting(startedTsNs int64) {
 	f.startedTsNs = startedTsNs
 	f.MetaAggregator.storeShared.Store(true)
+}
+
+// ResetLogCacheForTesting empties the decoded-chunk cache that readers outside
+// a filer share, for tests that reuse file ids with other contents. Test
+// support only.
+func ResetLogCacheForTesting() {
+	sharedLogCache().clear()
 }

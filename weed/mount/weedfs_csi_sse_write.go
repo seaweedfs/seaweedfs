@@ -47,7 +47,11 @@ type sseCSIStage struct {
 	data         sseStageFile
 	chargedQuota int64
 	dirty        bool
-	settled      bool // published and subsequently unlinked, retained for reads only
+	// writeRevision is base.CommitTsNs when the last write was staged.
+	writeRevision int64
+	settled       bool            // published and subsequently unlinked, retained for reads only
+	owner         *filer_pb.Entry // the conflicting revision a readback found
+	ownerVersion  entryVersion
 }
 
 // Until the owner confirms a lost resize, reads keep the previous view.
@@ -85,9 +89,18 @@ func (wfs *WFS) abortCSIStageLocked(ctx context.Context, fh *FileHandle, status 
 		return
 	}
 	restored, version := stage.base, entryVersion{}
-	if latest, v, err := wfs.lookupFilerEntry(ctx, fh.FullPath()); err == nil && latest.GetAttributes().GetInode() == stage.baseInode && latest.CommitTsNs > stage.base.CommitTsNs {
+	latest, v, err := stage.owner, stage.ownerVersion, error(nil)
+	stage.owner = nil
+	if latest == nil {
+		latest, v, err = wfs.lookupFilerEntry(ctx, fh.FullPath())
+	}
+	if err == nil && latest.GetAttributes().GetInode() == stage.baseInode && latest.CommitTsNs > stage.base.CommitTsNs {
 		restored, version = latest, v
 	} else if stage.acceptedETag != "" {
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			// The owner may hold a newer commit of this inode: the next flush asks again.
+			return
+		}
 		var growth int64
 		if uint64(stage.data.size) > stage.baseSize {
 			growth = int64(uint64(stage.data.size) - stage.baseSize)
@@ -282,15 +295,12 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	if wfs.shuttingDown.Load() {
 		return fuse.EIO
 	}
-	// Take the same path and ancestor locks as rename before the handle
-	// lock. A write either joins the pre-move flush or sees the new name.
+	// A write either joins the pre-move flush or sees the new name.
 	release, st := wfs.lockCSIWritePath(fh)
 	if st != fuse.OK {
 		return st
 	}
 	defer release()
-	fhActiveLock := wfs.fhLockTable.AcquireLock("sseS3CSIWrite", fh.fh, util.ExclusiveLock)
-	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	if wfs.shuttingDown.Load() {
 		return fuse.EIO
 	}
@@ -367,6 +377,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 		return csiEncryptedWriteError(err)
 	}
 	stage.dirty = true
+	stage.writeRevision = stage.base.CommitTsNs
 	if createdStage {
 		fh.sseStage = stage
 	}
@@ -465,6 +476,7 @@ func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path u
 			}
 			return fuse.EIO
 		}
+		stage.owner, stage.ownerVersion = ack, version
 		return fuse.Status(syscall.ESTALE)
 	}
 	fh.entryLock.Lock()
@@ -548,7 +560,7 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 		case isClientRejectedS3Error(err):
 			wfs.abortCSIStageLocked(ctx, fh, csiEncryptedWriteError(err))
 			return fh.sseWriteErr
-		case errors.As(err, &respErr) && respErr.HTTPStatusCode() < 500:
+		case errors.As(err, &respErr) && respErr.HTTPStatusCode() > 0 && respErr.HTTPStatusCode() < 500:
 			// Refused before any commit, so the next flush sends it again.
 			stage.uploadID = ""
 			return csiEncryptedWriteError(err)

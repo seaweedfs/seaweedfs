@@ -4,9 +4,12 @@ import (
 	"context"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
+	"sync"
 	"syscall"
 	"testing"
 )
@@ -132,6 +135,24 @@ func TestCSISSEStagePeerMetadataKeepsPrivilegesCleared(t *testing.T) {
 	}
 }
 
+// A clean stage does not serve reads, so a peer chmod keeps the committed size.
+func TestCSISSEStagePeerMetadataKeepsCommittedSizeOfCleanStage(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+		t.Fatal(code)
+	}
+	fh.sseStage.dirty = false
+	peer := f.stored(path)
+	committed := filer.FileSize(peer)
+	peer.Attributes.FileMode ^= 0o004
+	peer.CommitTsNs++
+	w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: peer, TsNs: 10001})
+	if got := fh.entry.Entry.Attributes.FileSize; got != committed {
+		t.Errorf("live size %d, want the committed %d", got, committed)
+	}
+}
+
 func TestCSISSEStageOlderAckKeepsNewerPeerMode(t *testing.T) {
 	for _, peerFirst := range []bool{false, true} {
 		w, f, _, fh, in := newSSEHandle(t)
@@ -199,6 +220,66 @@ func TestCSISSEStageAckRevision(t *testing.T) {
 		if fh.entry.Entry.Attributes.FileMode != 0600 {
 			t.Error("acknowledged chmod lost")
 		}
+	})
+}
+
+func TestCSISSEStageWriteAfterAckedCommitKeepsItsMtime(t *testing.T) {
+	utimens := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{Valid: fuse.FATTR_MTIME, Mtime: 50}}
+	keep := func(live, acked *filer_pb.Entry) { retainSetAttr(utimens, live, acked) }
+	ackAndPeer := func(f *csiSSETestFiler, fh *FileHandle) (ack, peer *filer_pb.Entry) {
+		ack = f.stored(fh.FullPath())
+		ack.Attributes.Mtime, ack.Attributes.MtimeNs = 50, 0
+		ack.CommitTsNs++
+		peer = proto.Clone(ack).(*filer_pb.Entry)
+		peer.Attributes.FileMode = 0604
+		peer.CommitTsNs++
+		return ack, peer
+	}
+	check := func(t *testing.T, fh *FileHandle) {
+		if a := fh.GetEntry().Attributes; a.Mtime == 50 {
+			t.Errorf("mtime %d.%d: the late acknowledgment undid a later write's mtime", a.Mtime, a.MtimeNs)
+		}
+	}
+	t.Run("write after a newer peer revision reached the stage", func(t *testing.T) {
+		w, f, _, fh, in := newSSEHandle(t)
+		if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+			t.Fatal(code)
+		}
+		ack, peer := ackAndPeer(f, fh)
+		w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: fh.FullPath(), Entry: peer, TsNs: 10001})
+		in.Offset = 3
+		if _, code := w.Write(nil, &in, []byte("d")); code != fuse.OK {
+			t.Fatal(code)
+		}
+		w.retainAcknowledgedAttributes(fh.FullPath(), ack, ack.CommitTsNs, keep)
+		check(t, fh)
+	})
+	t.Run("stage begun from a newer revision", func(t *testing.T) {
+		w, f, _, fh, in := newSSEHandle(t)
+		ack, peer := ackAndPeer(f, fh)
+		f.put(fh.FullPath(), peer)
+		if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+			t.Fatal(code)
+		}
+		w.retainAcknowledgedAttributes(fh.FullPath(), ack, ack.CommitTsNs, keep)
+		check(t, fh)
+	})
+	t.Run("stage begun from the acknowledged revision", func(t *testing.T) {
+		w, f, _, fh, in := newSSEHandle(t)
+		f.afterUpdate = func() {
+			f.afterUpdate = nil
+			if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+				t.Error(code)
+			}
+		}
+		setMtime := func(e *filer_pb.Entry) fuse.Status { e.Attributes.Mtime, e.Attributes.MtimeNs = 50, 0; return fuse.OK }
+		if _, code := w.saveEntryAttributes(context.Background(), fh.FullPath(), f.stored(fh.FullPath()), 0, setMtime, keep); code != fuse.OK {
+			t.Fatal(code)
+		}
+		if fh.sseStage == nil {
+			t.Fatal("no stage")
+		}
+		check(t, fh)
 	})
 }
 
@@ -278,6 +359,49 @@ func TestCSISSEStagePeerUtimens(t *testing.T) {
 			t.Fatalf("peer first=%v mtime=%d.%d size=%d", peerFirst, a.Mtime, a.MtimeNs, a.FileSize)
 		}
 	}
+}
+
+func TestCSIWritePathFollowsPeerMove(t *testing.T) {
+	w, _, _, fh, _ := newSSEHandle(t)
+	oldPath := fh.FullPath()
+	newPath := oldPath + "-moved"
+	held := w.fhLockTable.AcquireLock("test", fh.fh, util.ExclusiveLock)
+	releaseHeld := sync.OnceFunc(func() { w.fhLockTable.ReleaseLock(fh.fh, held) })
+	locked := make(chan func(), 1)
+	var release func()
+	t.Cleanup(func() {
+		releaseHeld()
+		if release == nil {
+			release = <-locked
+		}
+		release()
+	})
+	go func() {
+		unlock, st := w.lockCSIWritePath(fh)
+		if st != fuse.OK {
+			t.Error(st)
+			unlock = func() {}
+		}
+		locked <- unlock
+	}()
+	waitForHandleLockWaiter(t, "lockCSIWritePath")
+	w.inodeToPath.MovePath(oldPath, newPath, 0)
+	releaseHeld()
+	release = sync.OnceFunc(<-locked)
+
+	renamed := make(chan struct{})
+	go func() {
+		w.lockDirRename(newPath)()
+		close(renamed)
+	}()
+	waitForHandleLockWaiter(t, "lockDirRename")
+	select {
+	case <-renamed:
+		t.Fatal("a rename of the new name did not wait for the writer")
+	default:
+	}
+	release()
+	<-renamed
 }
 
 // An acknowledged utimens the handle still shows survives the publication of

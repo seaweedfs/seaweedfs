@@ -1586,7 +1586,9 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			fh.baseEntry.Store(stage.base)
 			fh.entry.Lock()
 			old := fh.entry.Entry.Attributes
-			candidate.Attributes.FileSize = uint64(stage.data.size)
+			if stage.dirty {
+				candidate.Attributes.FileSize = uint64(stage.data.size)
+			}
 			if !mtimeChanged {
 				candidate.Attributes.Mtime, candidate.Attributes.MtimeNs = old.Mtime, old.MtimeNs
 			} else {

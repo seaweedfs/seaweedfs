@@ -116,3 +116,37 @@ func TestStatFsDoesNotWaitForASlowFiler(t *testing.T) {
 		t.Fatalf("%d stats requests reached the filer, want 1", calls)
 	}
 }
+
+// The first statfs, held behind the startup quota poll, answers from that
+// poll's stats instead of waiting for its own.
+func TestStatFsTakesTheQuotaPollSnapshot(t *testing.T) {
+	f := &statsFiler{total: 1 << 30, release: make(chan struct{})}
+	defer close(f.release)
+	w := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, w, f)
+	w.option.Quota = 4 << 20
+	w.stats.poll.Lock()
+	answered := make(chan uint64, 1)
+	go func() {
+		var out fuse.StatfsOut
+		w.StatFs(nil, &fuse.InHeader{}, &out)
+		answered <- out.Blocks
+	}()
+	waitUntil(t, "statfs to wait for the first stats", func() bool {
+		w.stats.Lock()
+		defer w.stats.Unlock()
+		return w.stats.lastChecked != 0
+	})
+	w.quotaMu.Lock()
+	w.installQuotaStats(&filer_pb.StatisticsResponse{TotalSize: 1 << 20}, time.Now(), 0)
+	w.quotaMu.Unlock()
+	w.stats.poll.Unlock()
+	select {
+	case blocks := <-answered:
+		if blocks != (1<<20)/blockSize {
+			t.Fatalf("statfs reported %d blocks, want the quota poll's %d", blocks, (1<<20)/blockSize)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("statfs waited for its own poll after the quota poll installed stats")
+	}
+}

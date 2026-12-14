@@ -12,6 +12,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,12 +46,15 @@ func (c FilerClient) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient
 func (c FilerClient) AdjustedUrl(location *filer_pb.Location) string { return location.Url }
 func (c FilerClient) GetDataCenter() string                          { return "" }
 
+// fileKeys numbers file ids across fixtures, as decoded log chunks are cached
+// process-wide by file id.
+var fileKeys atomic.Int64
+
 // Filer is an in-memory filer whose volume server answers chunk reads.
 type Filer struct {
 	*s3tablestest.MemFiler
 	mu     sync.Mutex
 	chunks map[string][]byte
-	nextID int
 	// OnChunk runs before the volume server answers a read of a chunk
 	OnChunk func(fileID string)
 }
@@ -117,8 +121,7 @@ func (f *Filer) PutFile(t testing.TB, filePath string, data []byte) {
 func (f *Filer) PutChunked(t testing.TB, filePath string, data []byte) {
 	t.Helper()
 	f.mu.Lock()
-	f.nextID++
-	fileID := fmt.Sprintf("7,%x01020304", f.nextID)
+	fileID := fmt.Sprintf("7,%x01020304", fileKeys.Add(1))
 	f.chunks[fileID] = data
 	f.mu.Unlock()
 	dir, name := util.FullPath(filePath).DirAndName()
@@ -145,8 +148,7 @@ func (f *Filer) PutLogFile(t testing.TB, tp topic.Topic, p topic.Partition, entr
 	t.Helper()
 	data, extended := EncodeLogFile(t, entries...)
 	f.mu.Lock()
-	f.nextID++
-	fileID := fmt.Sprintf("7,%x01020304", f.nextID)
+	fileID := fmt.Sprintf("7,%x01020304", fileKeys.Add(1))
 	f.chunks[fileID] = data
 	f.mu.Unlock()
 	name := topic.LogFileName(time.Unix(0, entries[0].TsNs), entries[0].Offset)

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 )
 
@@ -18,7 +19,7 @@ type ReaderCacheBudget struct {
 	reservations map[*SingleChunkCacher]int64
 	idle         list.List
 	idleEntries  map[*SingleChunkCacher]*list.Element
-	changed      chan struct{}
+	changed      util.Signal
 }
 
 func NewReaderCacheBudget(limit int64) *ReaderCacheBudget {
@@ -29,7 +30,6 @@ func NewReaderCacheBudget(limit int64) *ReaderCacheBudget {
 		limit:        limit,
 		reservations: make(map[*SingleChunkCacher]int64),
 		idleEntries:  make(map[*SingleChunkCacher]*list.Element),
-		changed:      make(chan struct{}),
 	}
 }
 
@@ -57,7 +57,7 @@ func (b *ReaderCacheBudget) reserve(s *SingleChunkCacher) error {
 			if atomic.LoadInt32(&s.pins) > 0 {
 				// a stream pins its download before it reserves, so pinsChanged
 				// missed it, and pinned chunks now hold more of the budget
-				b.signalLocked()
+				b.changed.Broadcast()
 			}
 			b.Unlock()
 			return nil
@@ -95,13 +95,13 @@ func (b *ReaderCacheBudget) reserve(s *SingleChunkCacher) error {
 				b.Lock()
 				if _, ok := b.reservations[victim]; ok && b.idleEntries[victim] == nil {
 					b.idleEntries[victim] = b.idle.PushBack(victim)
-					b.signalLocked()
+					b.changed.Broadcast()
 				}
 				b.Unlock()
 			}
 			continue
 		}
-		changed := b.changed
+		changed := b.changed.Wait()
 		b.Unlock()
 		select {
 		case <-changed:
@@ -168,7 +168,7 @@ func (b *ReaderCacheBudget) TryReserveScratch(size int) bool {
 			b.Lock()
 			if _, ok := b.reservations[victim]; ok && b.idleEntries[victim] == nil {
 				b.idleEntries[victim] = b.idle.PushBack(victim)
-				b.signalLocked()
+				b.changed.Broadcast()
 			}
 			b.Unlock()
 			return false
@@ -184,7 +184,7 @@ func (b *ReaderCacheBudget) ReleaseScratch(size int) {
 	b.Lock()
 	defer b.Unlock()
 	b.used -= int64(mem.AllocationSize(size))
-	b.signalLocked()
+	b.changed.Broadcast()
 }
 
 func (b *ReaderCacheBudget) complete(s *SingleChunkCacher) {
@@ -195,7 +195,7 @@ func (b *ReaderCacheBudget) complete(s *SingleChunkCacher) {
 	defer b.Unlock()
 	if _, found := b.reservations[s]; found && b.idleEntries[s] == nil {
 		b.idleEntries[s] = b.idle.PushBack(s)
-		b.signalLocked()
+		b.changed.Broadcast()
 	}
 }
 
@@ -212,7 +212,7 @@ func (b *ReaderCacheBudget) release(s *SingleChunkCacher) {
 			b.idle.Remove(entry)
 			delete(b.idleEntries, s)
 		}
-		b.signalLocked()
+		b.changed.Broadcast()
 	}
 }
 
@@ -227,11 +227,6 @@ func (b *ReaderCacheBudget) pinsChanged(s *SingleChunkCacher) {
 	b.Lock()
 	defer b.Unlock()
 	if _, found := b.reservations[s]; found {
-		b.signalLocked()
+		b.changed.Broadcast()
 	}
-}
-
-func (b *ReaderCacheBudget) signalLocked() {
-	close(b.changed)
-	b.changed = make(chan struct{})
 }

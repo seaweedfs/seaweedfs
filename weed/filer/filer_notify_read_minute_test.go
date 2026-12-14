@@ -9,7 +9,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 // TestPersistedLogScanStartCoversSpanningWindow pins the file-selection window.
@@ -137,7 +136,7 @@ func TestLastShippedLogEntryTsNs(t *testing.T) {
 		"empty":      {},
 	}
 	origLoad := loadLogFileEntriesFn
-	loadLogFileEntriesFn = func(masterClient *wdclient.MasterClient, c *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
+	loadLogFileEntriesFn = func(masterClient LogChunkLocator, c *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
 		r := byId[c.FileId]
 		return r.entries, true, r.err
 	}
@@ -238,11 +237,11 @@ func TestLastShippedLogEntryTsNs(t *testing.T) {
 
 	t.Run("spanning records stream the shipped list", func(t *testing.T) {
 		origLoad2 := loadLogFileEntriesFn
-		loadLogFileEntriesFn = func(masterClient *wdclient.MasterClient, c *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
+		loadLogFileEntriesFn = func(masterClient LogChunkLocator, c *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
 			return nil, false, errLogChunkIncomplete
 		}
 		origStream := newLogFileStreamReader
-		newLogFileStreamReader = func(masterClient *wdclient.MasterClient, chunks []*filer_pb.FileChunk) io.Reader {
+		newLogFileStreamReader = func(masterClient LogChunkLocator, chunks []*filer_pb.FileChunk) io.Reader {
 			var buf bytes.Buffer
 			for _, ts := range []int64{500, 600} {
 				data, _ := (&filer_pb.LogEntry{TsNs: ts}).MarshalVT()
