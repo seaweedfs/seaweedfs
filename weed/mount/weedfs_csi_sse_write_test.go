@@ -538,6 +538,27 @@ func TestCSISSES3FailedCreatePreservesReplacement(t *testing.T) {
 	}
 }
 
+// A parent rename must not move the placeholder before the create publishes
+// or rolls it back.
+func TestCSISSES3CreateWaitsForParentRename(t *testing.T) {
+	wfs, filer, _ := newCSISSES3TestMount(t)
+	unlock := wfs.lockDirRename("/buckets/b/pvc1")
+	var out fuse.CreateOut
+	created := make(chan fuse.Status, 1)
+	go func() { created <- wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "moved.txt", &out) }()
+	if !stillWaiting(created) {
+		t.Fatal("the create ran while a rename held its directory")
+	}
+	if filer.stored("/buckets/b/pvc1/moved.txt") != nil {
+		t.Fatal("the placeholder was created while a rename held its directory")
+	}
+	unlock()
+	if st := waitStatus(t, "Create", created); st != fuse.OK {
+		t.Fatalf("Create = %v, want OK", st)
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: out.NodeId}, Fh: out.Fh})
+}
+
 func TestCSISSES3WriteHonorsOAppend(t *testing.T) {
 	wfs, _, gw := newCSISSES3TestMount(t)
 
