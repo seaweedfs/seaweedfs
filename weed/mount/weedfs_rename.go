@@ -911,7 +911,8 @@ func (wfs *WFS) lockCSIWritePath(fh *FileHandle) (func(), fuse.Status) {
 	// An unlinked handle's write fails under its own lock. A create of the
 	// freed name can hold the path while it waits for this handle's DLM.
 	if wfs.handleDeleted(fh) {
-		return func() {}, fuse.OK
+		fhActiveLock := wfs.fhLockTable.AcquireLock("sseS3CSIWrite", fh.fh, util.ExclusiveLock)
+		return func() { wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock) }, fuse.OK
 	}
 	for attempt := 0; attempt < 4; attempt++ {
 		path := fh.FullPath()
