@@ -154,7 +154,11 @@ func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb
 		return
 	}
 	if stage := fh.sseStage; stage != nil && committed != 0 && stage.base.CommitTsNs > committed {
-		return // a newer peer entry is already installed
+		// A newer peer entry is installed, except for the mtime the stage keeps.
+		probe := &filer_pb.Entry{Attributes: proto.Clone(live.Attributes).(*filer_pb.FuseAttributes)}
+		retain(probe, acked)
+		live.Attributes.Mtime, live.Attributes.MtimeNs = probe.Attributes.Mtime, probe.Attributes.MtimeNs
+		return
 	}
 	retain(live, acked)
 	if stage := fh.sseStage; stage != nil && sameEntryContent(acked, stage.base) && sameContentFile(acked, stage.base) && committed > stage.base.CommitTsNs {
