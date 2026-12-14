@@ -351,3 +351,50 @@ func TestUnstageAtAPathOtherThanTheRecordedOneTouchesNothing(t *testing.T) {
 		t.Fatalf("record state %v, want valid", state)
 	}
 }
+
+func TestARecordAdmitsAMountedStagingOnlyWithItsOwnKernelTarget(t *testing.T) {
+	cases := map[string]*[2]string{
+		"own target":         {transportNVMe, stateV1NQN},
+		"target mismatch":    {transportNVMe, stateNQNPrefix + ":v9"},
+		"transport mismatch": {transportISCSI, stateV1NQN},
+		"no kernel evidence": nil,
+	}
+	for name, mountedAs := range cases {
+		t.Run(name, func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			staging := t.TempDir()
+			if err := ns.state.write(nodeRecord{VolumeID: "v1", Transport: transportNVMe, Target: stateV1NQN,
+				StagingPath: staging, ReplicationFactor: "1"}); err != nil {
+				t.Fatal(err)
+			}
+			mm.mounted[staging] = true
+			if mountedAs != nil {
+				mm.mountedTargets = map[string][2]string{staging: *mountedAs}
+			}
+			vc := map[string]string{"replicationFactor": "1"}
+			pubErr, stageErr := publishAndMountedRetry(ns, staging, vc, map[string]string{"protocol": "nvme", "nqn": stateV1NQN, "nvmeAddrs": "127.0.0.1:4420"})
+			bound := false
+			for _, c := range mm.calls {
+				if strings.HasPrefix(c, "bindmount:") {
+					bound = true
+				}
+			}
+			if name == "own target" {
+				if pubErr != nil || !bound {
+					t.Fatalf("publish: err=%v bound=%v", pubErr, bound)
+				}
+				return
+			}
+			if status.Code(pubErr) != codes.FailedPrecondition || bound {
+				t.Fatalf("publish: err=%v bound=%v, want FailedPrecondition and no bind", pubErr, bound)
+			}
+			if status.Code(stageErr) != codes.FailedPrecondition {
+				t.Fatalf("mounted retry: %v, want FailedPrecondition", stageErr)
+			}
+			if len(mi.calls)+len(mn.calls) != 0 {
+				t.Fatalf("touched a session or path: iscsi=%v nvme=%v", mi.calls, mn.calls)
+			}
+		})
+	}
+}
