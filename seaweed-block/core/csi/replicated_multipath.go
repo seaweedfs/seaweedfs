@@ -2,9 +2,8 @@ package csi
 
 import (
 	"context"
+	"errors"
 	"strings"
-
-	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -35,26 +34,41 @@ func refuseMountedSeveralPaths(volumeID, replicationFactor string, paths int) er
 		volumeID, replicationFactor, paths)
 }
 
-// volumeReplicationFactor is the volume context's replicationFactor, else the
-// one recorded when the volume was staged.
-func (s *NodeServer) volumeReplicationFactor(req *csipb.NodeStageVolumeRequest, volumeID string) string {
-	if rf := req.GetVolumeContext()["replicationFactor"]; rf != "" {
-		return rf
-	}
+// mountedReplicationFactor is the only place a mounted volume's replication
+// factor is read. It is a node fact: the retained staged state for this same
+// staging path, else the marker written at stage. Staged state for another
+// staging path, or a request replicationFactor that contradicts the node fact,
+// is refused. Empty means not proven, which counts as replicated whatever the
+// request says.
+func (s *NodeServer) mountedReplicationFactor(volumeContext map[string]string, volumeID, stagingPath string) (string, error) {
 	s.stagedMu.Lock()
-	defer s.stagedMu.Unlock()
-	if info := s.staged[volumeID]; info != nil {
-		return info.replicationFactor
+	info := s.staged[volumeID]
+	s.stagedMu.Unlock()
+	fact := ""
+	if info != nil {
+		if info.stagingPath != stagingPath {
+			return "", status.Errorf(codes.FailedPrecondition,
+				"volume %s is staged at %q, not %q; stop the workload, unstage and restage the volume with one path",
+				volumeID, info.stagingPath, stagingPath)
+		}
+		fact = info.replicationFactor
+	} else {
+		fact = readReplicationFactorFile(stagingPath)
 	}
-	return ""
+	if requested := strings.TrimSpace(volumeContext["replicationFactor"]); requested != "" && fact != "" && requested != strings.TrimSpace(fact) {
+		return "", status.Errorf(codes.FailedPrecondition,
+			"volume %s was staged with replicationFactor=%q but the request says %q; stop the workload, unstage and restage the volume with one path",
+			volumeID, fact, requested)
+	}
+	return fact, nil
 }
 
-// checkMountedReplicatedPaths enforces the rule for a mounted volume whose
-// replicationFactor is not 1: its transport and target come only from the
-// node's retained staged state or staging markers (never the request or
-// publish context), its path count only from the live inventory for that
-// exact NQN or IQN, and several paths or anything unproven are refused with
-// nothing logged out or disconnected under the mounted workload.
+// checkMountedReplicatedPaths enforces the rule on every stage and publish of
+// a mounted volume whose replicationFactor (mountedReplicationFactor) is not
+// 1: its transport and target come only from the node's retained staged state
+// or staging markers (never the request or publish context), the live
+// inventory for that exact NQN or IQN must prove exactly one path, and
+// anything else is refused with nothing logged out or disconnected.
 func (s *NodeServer) checkMountedReplicatedPaths(ctx context.Context, volumeID, stagingPath, replicationFactor string) error {
 	transport := s.mountedTransport(volumeID, stagingPath)
 	target := ""
@@ -64,6 +78,8 @@ func (s *NodeServer) checkMountedReplicatedPaths(ctx context.Context, volumeID, 
 	if target == "" {
 		return refuseMountedUnknownTarget(volumeID, replicationFactor)
 	}
+	// The inventory must prove exactly one path: an error, an empty list or
+	// an entry that cannot be identified is not proof.
 	var paths int
 	switch transport {
 	case transportISCSI:
@@ -72,7 +88,12 @@ func (s *NodeServer) checkMountedReplicatedPaths(ctx context.Context, volumeID, 
 		}
 		sessions, err := s.iscsiUtil.SessionPortals(ctx, target)
 		if err != nil {
-			return status.Errorf(codes.Internal, "list iscsi sessions: %v", err)
+			return refuseMountedUnprovenInventory(volumeID, replicationFactor, err)
+		}
+		for _, p := range sessions {
+			if p == "" {
+				return refuseMountedUnprovenInventory(volumeID, replicationFactor, errors.New("an iSCSI session could not be identified"))
+			}
 		}
 		paths = len(sessions)
 	case transportNVMe:
@@ -81,11 +102,19 @@ func (s *NodeServer) checkMountedReplicatedPaths(ctx context.Context, volumeID, 
 		}
 		list, err := s.nvmeUtil.ListPaths(ctx, target)
 		if err != nil {
-			return status.Errorf(codes.Internal, "list nvme paths: %v", err)
+			return refuseMountedUnprovenInventory(volumeID, replicationFactor, err)
+		}
+		for _, p := range list {
+			if p.Addr == "" && p.Controller == "" {
+				return refuseMountedUnprovenInventory(volumeID, replicationFactor, errors.New("an NVMe path could not be identified"))
+			}
 		}
 		paths = len(list)
 	default:
 		return refuseMountedUnknownTarget(volumeID, replicationFactor)
+	}
+	if paths == 0 {
+		return refuseMountedUnprovenInventory(volumeID, replicationFactor, errors.New("no live path"))
 	}
 	if paths > 1 {
 		return refuseMountedSeveralPaths(volumeID, replicationFactor, paths)
@@ -127,4 +156,10 @@ func refuseMountedUnknownTarget(volumeID, replicationFactor string) error {
 	return status.Errorf(codes.FailedPrecondition,
 		"volume %s (replicationFactor=%q) is mounted but its staged target is not known, so its paths cannot be checked; stop the workload, unstage and restage the volume with one path",
 		volumeID, replicationFactor)
+}
+
+func refuseMountedUnprovenInventory(volumeID, replicationFactor string, cause error) error {
+	return status.Errorf(codes.FailedPrecondition,
+		"volume %s (replicationFactor=%q) is mounted but its live paths cannot be proven to be exactly one (%v); stop the workload, unstage and restage the volume with one path",
+		volumeID, replicationFactor, cause)
 }

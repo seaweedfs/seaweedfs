@@ -211,3 +211,13 @@ func TestNodePublishOfAReplicatedVolumeWithTwoSessionsIsRefused(t *testing.T) {
 	}
 	assertNoPathChange(t, append(mi.calls, mn.calls...))
 }
+
+func TestISCSISessionPortalsKeepsAnUnparseableSessionOfTheTarget(t *testing.T) {
+	out := "tcp: [1] 10.0.0.1:3260,1 iqn.2026-05.example.v3:v1 (non-flash)\n" +
+		"iqn.2026-05.example.v3:v1\n" +
+		"tcp: [3] 10.0.0.3:3260,1 iqn.2026-05.example.v3:v10 (non-flash)\n"
+	got := iscsiSessionPortals(out, "iqn.2026-05.example.v3:v1")
+	if len(got) != 2 || got[0] != "10.0.0.1:3260" || got[1] != "" {
+		t.Fatalf("portals=%q, want the parsed portal and one unidentified entry", got)
+	}
+}

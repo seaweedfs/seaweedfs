@@ -1211,7 +1211,7 @@ func TestNodeStage_IdempotentWhenAlreadyMounted(t *testing.T) {
 	ns := newTestNode(mi, mm)
 	staging := t.TempDir()
 	mm.mounted[staging] = true
-	ns.staged["v1"] = &stagedVolumeInfo{iqn: "iqn.v1", iscsiAddr: "127.0.0.1:3260", transport: transportISCSI, stagingPath: staging}
+	ns.staged["v1"] = &stagedVolumeInfo{iqn: "iqn.v1", iscsiAddr: "127.0.0.1:3260", transport: transportISCSI, stagingPath: staging, replicationFactor: "1"}
 
 	_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
 		VolumeId:          "v1",
@@ -1225,12 +1225,8 @@ func TestNodeStage_IdempotentWhenAlreadyMounted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NodeStageVolume: %v", err)
 	}
-	// Listing sessions is read-only: a volume without a known replication
-	// factor is checked for several paths before the retry is accepted.
-	for _, call := range mi.calls {
-		if !strings.HasPrefix(call, "sessionportals:") {
-			t.Fatalf("expected no iscsi calls that change state, got %v", mi.calls)
-		}
+	if len(mi.calls) != 0 {
+		t.Fatalf("expected no iscsi calls, got %v", mi.calls)
 	}
 }
 
@@ -2289,6 +2285,9 @@ func TestNodePublish_BindMountsAndIsIdempotent(t *testing.T) {
 	staging := t.TempDir()
 	target := filepath.Join(t.TempDir(), "pod-target")
 	if err := writeVolumeFile(staging, "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReplicationFactorFile(staging, "1"); err != nil {
 		t.Fatal(err)
 	}
 

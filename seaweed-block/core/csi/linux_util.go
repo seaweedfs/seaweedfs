@@ -295,7 +295,19 @@ func iscsiSessionPortals(out, iqn string) []string {
 	var portals []string
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
+		named := false
+		for _, f := range fields {
+			if f == iqn {
+				named = true
+			}
+		}
+		if !named {
+			continue
+		}
 		if len(fields) < 4 || fields[3] != iqn {
+			// A session line naming iqn that does not parse is kept as an
+			// unidentified portal, never dropped.
+			portals = append(portals, "")
 			continue
 		}
 		portal := fields[2]
@@ -522,10 +534,9 @@ func nvmeSubsystemPaths(doc any, nqn string) []NVMeConnectedPath {
 			if fields["traddr"] != "" && fields["trsvcid"] != "" {
 				addr = fields["traddr"] + ":" + fields["trsvcid"]
 			}
+			// A path with neither address nor controller is kept, not
+			// dropped: callers that count paths must see it.
 			controller := nvmePathController(pathMap)
-			if addr == "" && controller == "" {
-				continue
-			}
 			pathTransport, _ := pathMap["Transport"].(string)
 			out = append(out, NVMeConnectedPath{
 				Addr:       addr,
