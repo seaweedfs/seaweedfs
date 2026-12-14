@@ -1,0 +1,133 @@
+package s3api
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"path"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+)
+
+type mountSSES3CollectionKey struct{}
+type mountSSES3InodeKey struct{}
+
+var errMountSSES3Placement = errors.New("filer did not assign the mount's collection")
+
+func mountSSES3Collection(ctx context.Context) string {
+	v, _ := ctx.Value(mountSSES3CollectionKey{}).(string)
+	return v
+}
+
+func verifyMountSSES3Collection(want, assigned string) error {
+	if want != "" && assigned != want {
+		return errMountSSES3Placement
+	}
+	return nil
+}
+
+func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Request) {
+	bucket, object := s3_constants.GetBucketAndObject(r)
+	identity, _ := s3_constants.GetIdentityFromContext(r).(*Identity)
+	if identity == nil || isAnonymousIdentity(identity) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
+		return
+	}
+	query := r.URL.Query()
+	values := query[s3_constants.MountSSES3CollectionQuery]
+	inodeValues := query[s3_constants.MountSSES3InodeQuery]
+	expectedQueries := 1
+	var inode uint64
+	if len(inodeValues) != 0 {
+		expectedQueries++
+		var err error
+		inode, err = strconv.ParseUint(inodeValues[0], 10, 64)
+		if len(inodeValues) != 1 || err != nil || inode == 0 || r.Header.Get("If-Match") == "" {
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+			return
+		}
+	}
+	if len(query) != expectedQueries || len(values) != 1 || !validMountSSES3Object(object) ||
+		r.Header.Get(s3_constants.AmzServerSideEncryption) != s3_constants.SSEAlgorithmAES256 ||
+		!validMountSSES3Condition(r.Header) || isExtractZip(r) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+		return
+	}
+	collection := values[0]
+	// An asserted bucket-default collection would not protect a user quota.
+	if collection == "" || collection == bucket || collection == s3a.getCollectionName(bucket) {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+		return
+	}
+	ctx := context.WithValue(r.Context(), mountSSES3CollectionKey{}, collection)
+	ctx = context.WithValue(ctx, mountSSES3InodeKey{}, inode)
+	s3a.PutObjectHandler(w, r.WithContext(ctx))
+}
+
+func validMountSSES3Object(object string) bool {
+	key := strings.TrimPrefix(object, "/")
+	return strings.Contains(key, "/") && !path.IsAbs(key) && !strings.HasPrefix(key, "../") && path.Clean(key) == key
+}
+
+func validMountSSES3Condition(header http.Header) bool {
+	match, absent := header.Values("If-Match"), header.Values("If-None-Match")
+	if len(match) == 0 {
+		return len(absent) == 1 && absent[0] == "*"
+	}
+	if len(match) != 1 || len(absent) != 0 {
+		return false
+	}
+	value := match[0]
+	return len(value) >= 3 && value[0] == '"' && value[len(value)-1] == '"' &&
+		!strings.ContainsAny(value[1:len(value)-1], "\\\"\r\n")
+}
+
+// Capture the complete entry, not just its byte ETag, so a concurrent POSIX
+// change (chmod, chown, replacement, etc.) cannot be overwritten by the upload.
+func withMountSSES3Precondition(cond *filer_pb.WriteCondition, base *filer_pb.Entry) *filer_pb.WriteCondition {
+	if base == nil {
+		return cond
+	}
+	if cond == nil {
+		cond = &filer_pb.WriteCondition{}
+	}
+	cond.Clauses = append(cond.Clauses, &filer_pb.WriteCondition_Clause{
+		Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: base,
+	})
+	return cond
+}
+
+func regularMountSSES3Base(entry *filer_pb.Entry) bool {
+	if entry == nil || entry.GetAttributes() == nil || entry.GetIsDirectory() || entry.GetAttributes().GetSymlinkTarget() != "" ||
+		len(entry.GetHardLinkId()) != 0 || entry.GetRemoteEntry() != nil {
+		return false
+	}
+	if sse := entry.SSEType(); sse != filer_pb.SSEType_NONE && sse != filer_pb.SSEType_SSE_S3 {
+		return false
+	}
+	kind := entry.GetAttributes().GetFileMode() & syscall.S_IFMT
+	return kind == 0 || kind == syscall.S_IFREG
+}
+
+func preserveMountSSES3Attributes(entry, base *filer_pb.Entry) {
+	old, attr := base.GetAttributes(), entry.GetAttributes()
+	attr.Uid, attr.Gid = old.Uid, old.Gid
+	attr.FileMode = old.FileMode &^ 0o6000
+	attr.Inode = old.Inode
+	attr.Crtime, attr.CrtimeNs = old.Crtime, old.CrtimeNs
+	attr.Atime, attr.AtimeNs = old.Atime, old.AtimeNs
+	attr.UserName = old.UserName
+	attr.GroupName = append([]string(nil), old.GroupName...)
+	attr.Ctime, attr.CtimeNs = attr.Mtime, attr.MtimeNs
+	for k, v := range base.GetExtended() {
+		if strings.HasPrefix(k, "xattr-") && k != "xattr-security.capability" {
+			entry.Extended[k] = bytes.Clone(v)
+		}
+	}
+}
