@@ -2,6 +2,8 @@ package mount
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"syscall"
@@ -302,5 +304,52 @@ func TestCSISSERenameKeepsStagedWrites(t *testing.T) {
 	}
 	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abc" {
 		t.Fatalf("published %q", data)
+	}
+}
+
+func TestCSISSELateCommitOfLostPublication(t *testing.T) {
+	for _, next := range []int{0, http.StatusServiceUnavailable} {
+		w, f, g, fh, in := newSSEHandle(t)
+		path := fh.FullPath()
+		sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+		fail := func(status int) { g.mu.Lock(); g.failPUT = status; g.mu.Unlock() }
+		if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+			t.Fatal(st)
+		}
+		fail(http.StatusServiceUnavailable)
+		if sync() == fuse.OK || len(fh.sseStage.priorIDs) != 1 {
+			t.Fatal("unconfirmed publication not remembered")
+		}
+		// It commits after the lookup that found none.
+		sum := md5.Sum([]byte("abc"))
+		late := f.stored(path)
+		late.CommitTsNs += 10
+		late.Chunks = []*filer_pb.FileChunk{{FileId: "1,01", Size: 3, SseType: filer_pb.SSEType_SSE_S3}}
+		late.Attributes.FileSize = 3
+		late.Attributes.Md5 = sum[:]
+		if late.Extended == nil {
+			late.Extended = map[string][]byte{}
+		}
+		late.Extended[s3_constants.ExtETagKey] = []byte(hex.EncodeToString(sum[:]))
+		late.Extended[s3_constants.MountSSES3UploadKey] = []byte(fh.sseStage.priorIDs[0])
+		f.put(path, late)
+		in.Offset = 3
+		if _, st := w.Write(nil, &in, []byte("def")); st != fuse.OK {
+			t.Fatal(st)
+		}
+		fail(next)
+		if next != 0 {
+			if st := sync(); st != fuse.EIO {
+				t.Fatalf("%d: flush = %v, want EIO", next, st)
+			}
+			fail(0)
+		}
+		if st := sync(); st != fuse.OK {
+			t.Fatalf("%d: flush after the late commit = %v", next, st)
+		}
+		if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abcdef" {
+			t.Fatalf("%d: published %q", next, data)
+		}
+		w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
 	}
 }
