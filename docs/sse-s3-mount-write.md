@@ -35,12 +35,15 @@ regular files are supported; existing SSE-KMS and SSE-C objects are refused.
 
 Dirty data is staged in an unlinked temporary file in the mount's write cache.
 The file contains authenticated encrypted pages with a per-handle key held in
-memory. Sparse holes require no pages. Each modified 64 KiB page may occupy two ciphertext slots during
-overwrite. Reserve cache space accordingly. A single conditional gateway upload publishes the whole
-file on flush, fsync or close. Truncation publishes a resized view synchronously.
-If the gateway rejects it, a later flush preserves the original staged bytes
-and cannot replay the failed resize. The single upload limit is 5 GiB. Partial edits to a published file can require reading and
-uploading the entire object. A full local staging disk or the mount's
+memory. Sparse holes require no pages. Each modified 64 KiB page may occupy
+two ciphertext slots during overwrite. Reserve cache space accordingly. A
+single conditional gateway upload publishes the whole file on flush, fsync or
+close. Truncation publishes a resized view synchronously. If the gateway
+rejects it, the original staged bytes stay for the next flush, which cannot
+replay the failed resize. If the gateway also rejects that flush (for example
+with AccessDenied), the staged bytes are discarded and the handle reports the
+error. The single upload limit is 5 GiB. Partial edits to a published file can
+require reading and uploading the entire object. A full local staging disk or the mount's
 `-collectionQuotaMB` reports ENOSPC; a gateway that cannot store the upload
 reports EIO.
 
