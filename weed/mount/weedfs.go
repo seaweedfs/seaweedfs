@@ -1576,7 +1576,19 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// A dirty handle replays its own changes onto the peer's entry, keeping
 	// its pages. An unmergeable change or a replaced file keeps the writes;
 	// the flush reports the conflict.
-	if fh.sseStage != nil && fh.sseStage.dirty {
+	if stage := fh.sseStage; stage != nil && !replacedByAnotherFile(candidate, stage.base) {
+		// A metadata-only event must not erase local bytes or change their size.
+		if sameContentFile(candidate, stage.base) && sameEntryContent(candidate, stage.base) && candidate.CommitTsNs > stage.base.CommitTsNs {
+			stage.base = proto.Clone(candidate).(*filer_pb.Entry)
+			fh.baseEntry.Store(stage.base)
+			fh.entry.Lock()
+			old := fh.entry.Entry.Attributes
+			candidate.Attributes.FileSize = uint64(stage.data.size)
+			candidate.Attributes.Mtime, candidate.Attributes.MtimeNs = old.Mtime, old.MtimeNs
+			fh.entry.Entry = candidate
+			fh.entry.Unlock()
+			fh.advanceEntryVersion(candidateTsNs, 0)
+		}
 		return
 	}
 	if fh.dirtyMetadata && base != nil {

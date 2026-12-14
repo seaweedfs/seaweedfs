@@ -56,6 +56,7 @@ type FileHandle struct {
 	dirtyContent          bool
 	dirtyPages            *PageWriter
 	sseStage              *sseCSIStage
+	sseWriteErr           fuse.Status // protected by the active handle lock
 	reader                *filer.ChunkReadAt
 	contentType           string
 	asyncFlushPending     bool   // set in writebackCache mode to defer flush to Release

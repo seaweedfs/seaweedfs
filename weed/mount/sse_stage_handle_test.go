@@ -1,0 +1,87 @@
+package mount
+
+import (
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"google.golang.org/protobuf/proto"
+	"syscall"
+	"testing"
+)
+
+func newSSEHandle(t *testing.T) (*WFS, *csiSSETestFiler, *fakeSSES3Gateway, *FileHandle, fuse.WriteIn) {
+	t.Helper()
+	w, f, g := newCSISSES3TestMount(t)
+	var out fuse.CreateOut
+	if code := w.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "stage", &out); code != fuse.OK {
+		t.Fatal(code)
+	}
+	in := fuse.WriteIn{InHeader: fuse.InHeader{NodeId: out.NodeId}, Fh: out.Fh}
+	return w, f, g, w.GetHandle(FileHandleId(out.Fh)), in
+}
+
+func TestCSISSEStageHandle(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	fh.entry.Entry.Attributes.FileMode |= 06000
+	in.WriteFlags = fuse.WRITE_KILL_SUIDGID
+	if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+		t.Fatal(code)
+	}
+	if fh.entry.Entry.Attributes.FileMode&06000 != 0 {
+		t.Error("set-id bits retained")
+	}
+	if fh.handoverBlocker() == "" {
+		t.Error("stage can cross handover")
+	}
+	for whence, want := range map[uint32]uint64{SEEK_DATA: 0, SEEK_HOLE: 3} {
+		var out fuse.LseekOut
+		if code := w.Lseek(nil, &fuse.LseekIn{Fh: in.Fh, Whence: whence}, &out); code != fuse.OK || out.Offset != want {
+			t.Errorf("seek %d: %v %d", whence, code, out.Offset)
+		}
+	}
+	stage := fh.sseStage
+	fh.sseStage = nil
+	fh.sseWriteErr = fuse.EIO
+	if fh.handoverBlocker() == "" {
+		t.Error("failed sequence can cross handover")
+	}
+	fh.sseWriteErr = fuse.OK
+	fh.sseStage = stage
+	peer := f.stored(path)
+	peer.Attributes.FileMode = 0604
+	peer.CommitTsNs++
+	w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: peer, TsNs: 10001})
+	if a := fh.entry.Entry.Attributes; a.FileMode != 0604 || a.FileSize != 3 {
+		t.Error("peer metadata and staged size not preserved")
+	}
+	ack := proto.Clone(peer).(*filer_pb.Entry)
+	ack.Attributes.FileMode = 0600
+	w.retainAcknowledgedAttributes(path, ack, func(live, acked *filer_pb.Entry) { live.Attributes.FileMode = acked.Attributes.FileMode })
+	if fh.entry.Entry.Attributes.FileMode != 0600 {
+		t.Error("acknowledged chmod lost")
+	}
+	peer.Attributes.Inode++
+	_, _, detached := w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: peer, TsNs: 10002})
+	if !detached || !fh.isDeleted || !fh.hasDirtySSEStage() {
+		t.Fatal("replacement must detach name but preserve open data")
+	}
+}
+
+func TestCSISSEStageSparseAndQuota(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	base := f.stored(fh.FullPath())
+	base.Extended = nil
+	base.Chunks = nil
+	base.Attributes.Md5 = nil
+	base.Attributes.FileSize = 64
+	f.put(fh.FullPath(), base)
+	if got := sseCSIBaseETag(base, 64); got != "\"\"" {
+		t.Errorf("all-hole validator %s", got)
+	}
+	w.option.Quota = 1
+	in.Offset = 66
+	if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.Status(syscall.ENOSPC) || g.getCalls.Load() != 0 {
+		t.Errorf("quota: %v, GETs %d", code, g.getCalls.Load())
+	}
+}
