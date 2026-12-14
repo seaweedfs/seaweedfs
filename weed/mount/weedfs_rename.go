@@ -908,6 +908,12 @@ func (wfs *WFS) lockDirRename(dir util.FullPath) func() {
 // handle lock. A writer waiting for either may have moved to another
 // directory, by a peer rename too, so its path is checked again under both.
 func (wfs *WFS) lockCSIWritePath(fh *FileHandle) (func(), fuse.Status) {
+	// An unlinked handle's write fails under its own lock. A create of the
+	// freed name can hold the path while it waits for this handle's DLM.
+	if wfs.handleDeleted(fh) {
+		fhActiveLock := wfs.fhLockTable.AcquireLock("sseS3CSIWrite", fh.fh, util.ExclusiveLock)
+		return func() { wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock) }, fuse.OK
+	}
 	for attempt := 0; attempt < 4; attempt++ {
 		path := fh.FullPath()
 		unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "SSE write", "", path)
@@ -924,7 +930,7 @@ func (wfs *WFS) lockCSIWritePath(fh *FileHandle) (func(), fuse.Status) {
 	return nil, fuse.Status(syscall.EAGAIN)
 }
 
-// lockCreateDir resolves the directory of a deferred create of name and holds
+// lockCreateDir resolves the directory of a deferred or SSE-S3 create of name and holds
 // it, and those above it, against a rename until the returned func, as
 // lockDirRename describes. A directory renamed while the create waited is
 // resolved again.

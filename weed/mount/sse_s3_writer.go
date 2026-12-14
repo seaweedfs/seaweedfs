@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -22,8 +23,10 @@ import (
 )
 
 type mountPublication struct {
-	revision int64
-	id       string
+	revision  int64
+	attempted bool
+	mtime     string
+	id        string
 }
 
 type cancellableChecksumReader struct {
@@ -138,6 +141,9 @@ func (r *SSES3Reader) putMountFile(ctx context.Context, mountRoot, fullPath, pre
 					}
 					if publication != nil {
 						q.Set(s3_constants.MountSSES3RevisionQuery, strconv.FormatInt(publication.revision, 10))
+						if publication.mtime != "" {
+							q.Set(s3_constants.MountSSES3MtimeQuery, publication.mtime)
+						}
 						if publication.id != "" {
 							q.Set(s3_constants.MountSSES3UploadQuery, publication.id)
 						}
@@ -148,11 +154,30 @@ func (r *SSES3Reader) putMountFile(ctx context.Context, mountRoot, fullPath, pre
 			})
 		})
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if publication != nil {
+		// Signing runs earlier in Finalize, so a credential failure sent nothing.
+		opt = append(opt, func(o *s3.Options) {
+			o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+				return stack.Finalize.Add(middleware.FinalizeMiddlewareFunc("MountSSES3Sent", func(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (middleware.FinalizeOutput, middleware.Metadata, error) {
+					publication.attempted = true
+					return next.HandleFinalize(ctx, in)
+				}), middleware.After)
+			})
+		})
+	}
 	resp, err := client.PutObject(ctx, req, opt...)
 	if err != nil {
 		var sendErr *smithyhttp.RequestSendError
 		if errors.As(err, &sendErr) && ctx.Err() == nil {
 			r.evictGatewayClient(client)
+		}
+		// A failed dial sent nothing; a written POST is never retried.
+		var dialErr *net.OpError
+		if publication != nil && errors.As(err, &dialErr) && dialErr.Op == "dial" {
+			publication.attempted = false
 		}
 		return "", err
 	}

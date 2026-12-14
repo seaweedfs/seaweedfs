@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
@@ -20,6 +21,7 @@ import (
 
 type mountSSES3CollectionKey struct{}
 type mountSSES3InodeKey struct{}
+type mountSSES3MtimeKey struct{}
 
 var errMountSSES3Placement = errors.New("filer did not assign the mount's collection")
 
@@ -67,6 +69,19 @@ func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Reque
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 			return
 		}
+	}
+	if mtimes, ok := query[s3_constants.MountSSES3MtimeQuery]; ok {
+		expectedQueries++
+		if inode == 0 || len(mtimes) != 1 {
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+			return
+		}
+		stamp, err := time.Parse(time.RFC3339Nano, mtimes[0])
+		if err != nil {
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+			return
+		}
+		r = r.WithContext(context.WithValue(r.Context(), mountSSES3MtimeKey{}, stamp))
 	}
 	if ids, ok := query[s3_constants.MountSSES3UploadQuery]; ok {
 		expectedQueries++

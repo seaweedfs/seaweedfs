@@ -812,9 +812,12 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			t.Fatal("stale replacement changed the entry or publication lost timestamp precision")
 		}
 		v2 := []byte("second encrypted revision with different length")
-		rec2 := doMountUpload(object, v2, etag1, 42, revision1)
+		rec2 := doMountUpload(object, v2, etag1, 42, revision1, "weed-mount-mtime=2000-01-01T00:00:00.000000123Z")
 		if rec2.Code != http.StatusOK {
 			t.Fatalf("v2 replacement status = %d (body=%s)", rec2.Code, rec2.Body.String())
+		}
+		if a := fakeFiler.entry(fullPath).Attributes; a.Mtime != 946684800 || a.MtimeNs != 123 {
+			t.Fatalf("replacement mtime = %d.%d", a.Mtime, a.MtimeNs)
 		}
 
 		getRec := doGet(object, "")

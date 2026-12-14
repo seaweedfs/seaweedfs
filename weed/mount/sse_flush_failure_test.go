@@ -405,6 +405,10 @@ func TestCSISSELostPublicationChangedByPeer(t *testing.T) {
 		late.Extended = map[string][]byte{}
 	}
 	late.Extended[s3_constants.MountSSES3UploadKey] = []byte(fh.sseStage.priorIDs[0])
+	// Create now publishes an empty object with a digest. Match the native
+	// truncate path, which clears the digest and SSE metadata but keeps the ID.
+	late.ClearContentDigest()
+	late.ClearSSE()
 	f.put(path, late)
 	g.mu.Lock()
 	g.failPUT = 0
@@ -418,7 +422,90 @@ func TestCSISSELostPublicationChangedByPeer(t *testing.T) {
 	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
 }
 
+func TestCSISSEUnsentRetryAfterRebase(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	flush := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	g.mu.Lock()
+	g.failPUT = http.StatusServiceUnavailable
+	g.mu.Unlock()
+	if flush() == fuse.OK || len(fh.sseStage.priorIDs) != 1 {
+		t.Fatal("unconfirmed publication not remembered")
+	}
+	g.mu.Lock()
+	g.failPUT = 0
+	g.mu.Unlock()
+	sum := md5.Sum([]byte("abc"))
+	late := f.stored(path)
+	late.CommitTsNs += 10
+	late.Chunks = []*filer_pb.FileChunk{{FileId: "1,01", Size: 3, SseType: filer_pb.SSEType_SSE_S3}}
+	late.Attributes.FileSize = 3
+	late.Attributes.Md5 = sum[:]
+	if late.Extended == nil {
+		late.Extended = map[string][]byte{}
+	}
+	late.Extended[s3_constants.ExtETagKey] = []byte(hex.EncodeToString(sum[:]))
+	late.Extended[s3_constants.MountSSES3UploadKey] = []byte(fh.sseStage.priorIDs[0])
+	f.put(path, late)
+	in.Offset = 3
+	if _, st := w.Write(nil, &in, []byte("def")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	// The refusal leads to a rebase whose retry fails reading the staging file.
+	staged := fh.sseStage.data.file
+	saved := make(chan []byte, 1)
+	var corrupt sync.Once
+	g.onRefusal = func() {
+		corrupt.Do(func() {
+			info, err := staged.Stat()
+			if err != nil {
+				panic(err)
+			}
+			pages := make([]byte, info.Size())
+			if _, err := staged.ReadAt(pages, 0); err != nil {
+				panic(err)
+			}
+			if _, err := staged.WriteAt(make([]byte, len(pages)), 0); err != nil {
+				panic(err)
+			}
+			saved <- pages
+		})
+	}
+	if st := flush(); st != fuse.EIO || !fh.hasDirtySSEStage() {
+		t.Fatalf("retry that sent nothing = %v", st)
+	}
+	var pages []byte
+	select {
+	case pages = <-saved:
+	default:
+		t.Fatal("flush failed before the gateway refused it")
+	}
+	if _, err := staged.WriteAt(pages, 0); err != nil {
+		t.Fatal(err)
+	}
+	// A plain S3 overwrite carries a digest but no mount upload marker.
+	peer := f.stored(path)
+	peer.CommitTsNs += 10
+	delete(peer.Extended, s3_constants.MountSSES3UploadKey)
+	f.put(path, peer)
+	if st := flush(); st != fuse.Status(syscall.ESTALE) {
+		t.Fatalf("flush over the peer's overwrite = %v, want ESTALE", st)
+	}
+	if data, ok := g.decrypted("/b/pvc1/stage"); ok && len(data) != 0 {
+		t.Fatalf("published %q over the peer's overwrite", data)
+	}
+	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+}
+
 func TestCSISSELatePublicationKeepsQuotaCharge(t *testing.T) {
+	t.Run("flush", func(t *testing.T) { checkCSILatePublicationQuota(t, false) })
+	t.Run("resize", func(t *testing.T) { checkCSILatePublicationQuota(t, true) })
+}
+
+func checkCSILatePublicationQuota(t *testing.T, resize bool) {
 	w, f, g, fh, in := newSSEHandle(t)
 	w.option.Quota = 32
 	path := fh.FullPath()
@@ -448,7 +535,11 @@ func TestCSISSELatePublicationKeepsQuotaCharge(t *testing.T) {
 		t.Fatal(st)
 	}
 	// The next uncertain publication finds the late one and rebases on it.
-	if st := sync(); st != fuse.EIO || len(fh.sseStage.priorIDs) != 0 {
+	retry := sync
+	if resize {
+		retry = func() fuse.Status { return w.resizeCSIEncryptedFile(t.Context(), fh, 15) }
+	}
+	if st := retry(); st != fuse.EIO || len(fh.sseStage.priorIDs) != 0 {
 		t.Fatalf("flush = %v, want EIO after the rebase", st)
 	}
 	fail(http.StatusForbidden)
@@ -462,6 +553,52 @@ func TestCSISSELatePublicationKeepsQuotaCharge(t *testing.T) {
 		t.Fatalf("pending %d, published %d: want 0 and the late publication's 3 bytes", pending, published)
 	}
 	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+}
+
+func TestCSISSELostShrinkKeepsEarlierUploadCharged(t *testing.T) {
+	// Each close charges the 3 bytes the unconfirmed upload sent, not the
+	// 3 bytes appended after it that no request carried.
+	for name, afterAppend := range map[string]func(*testing.T, *WFS, *csiSSETestFiler, *fakeSSES3Gateway, *FileHandle){
+		"lost shrink": func(t *testing.T, w *WFS, f *csiSSETestFiler, g *fakeSSES3Gateway, fh *FileHandle) {
+			// That upload can still commit; the owner cannot be asked until close.
+			f.failLookup.Store(true)
+			before := g.postCalls.Load()
+			if st := w.resizeCSIEncryptedFile(t.Context(), fh, 0); st != fuse.EIO || g.postCalls.Load() != before+1 || fh.sseStage.resize == nil {
+				t.Fatalf("shrink = %v after %d POSTs, pending resize %t: want EIO after one POST, pending", st, g.postCalls.Load()-before, fh.sseStage.resize != nil)
+			}
+		},
+		"refused retry": func(_ *testing.T, _ *WFS, _ *csiSSETestFiler, g *fakeSSES3Gateway, _ *FileHandle) {
+			g.mu.Lock()
+			g.failPUT, g.failCode = http.StatusBadRequest, "ExpiredToken"
+			g.mu.Unlock()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, f, g, fh, in := newSSEHandle(t)
+			w.option.Quota = 32
+			if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+				t.Fatal(st)
+			}
+			g.mu.Lock()
+			g.failPUT = http.StatusServiceUnavailable
+			g.mu.Unlock()
+			if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st == fuse.OK || len(fh.sseStage.priorIDs) != 1 {
+				t.Fatalf("flush = %v, unconfirmed publication not remembered", st)
+			}
+			in.Offset = 3
+			if _, st := w.Write(nil, &in, []byte("def")); st != fuse.OK {
+				t.Fatal(st)
+			}
+			afterAppend(t, w, f, g, fh)
+			w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+			w.quotaMu.Lock()
+			pending, published := w.ssePendingQuota, w.ssePublishedQuota
+			w.quotaMu.Unlock()
+			if pending != 0 || published != 3 {
+				t.Fatalf("pending %d, published %d: want 0 and the earlier upload's 3 bytes", pending, published)
+			}
+		})
+	}
 }
 
 func TestCSISSEPublishedFileRemovedByPeer(t *testing.T) {

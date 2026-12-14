@@ -45,7 +45,7 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 		fhActiveLock := wfs.fhLockTable.AcquireLock("GetAttr", fh.fh, util.SharedLock)
 		fh.entry.RLock()
 		entry = fh.entry.Entry
-		wfs.setAttrByPbEntry(&out.Attr, inode, entry, true)
+		wfs.setCSIHandleAttrLocked(&out.Attr, inode, fh)
 		fh.entry.RUnlock()
 		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	} else {
@@ -63,16 +63,75 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 }
 
 func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut) (code fuse.Status) {
-
-	if _, sizeSet := input.GetSize(); !sizeSet && wfs.option.SSES3CSIWrite {
-		ctx, cancelFunc := ctxFromCancel(cancel)
-		defer cancelFunc()
-		if st := wfs.flushOpenCSIHandle(ctx, input.NodeId); st != fuse.OK {
-			return st
+	sseResized := false
+	if wfs.option.SSES3CSIWrite {
+		if size, ok := input.GetSize(); ok {
+			ctx, cancelFunc := ctxFromCancel(cancel)
+			defer cancelFunc()
+			var fh *FileHandle
+			if id, ok := input.GetFh(); ok {
+				fh = wfs.GetHandle(FileHandleId(id))
+				if fh == nil || fh.inode != input.NodeId {
+					return fuse.EBADF
+				}
+			} else {
+				handle, id, status := wfs.AcquireHandle(ctx, input.NodeId, syscall.O_WRONLY, input.Caller.Uid, input.Caller.Gid)
+				if status != fuse.OK {
+					return status
+				}
+				defer wfs.ReleaseHandle(id)
+				fh = handle
+			}
+			otherValid := input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME | fuse.FATTR_ATIME)
+			if input.Valid&fuse.FATTR_MTIME_NOW != 0 {
+				// The publication already stamped the current time.
+				otherValid &^= fuse.FATTR_MTIME
+			}
+			modeMatches := func() bool {
+				mode, ok := input.GetMode()
+				return otherValid == fuse.FATTR_MODE && ok && wfs.handleModeMatches(fh, mode)
+			}
+			if otherValid != 0 && !modeMatches() && wfs.IsOverQuotaWithUncommitted() {
+				return fuse.Status(syscall.ENOSPC)
+			}
+			// Commit a requested timestamp in the same conditional upload. A
+			// failed metadata RPC must not leave a truncated file behind.
+			var mtime string
+			if stamp, ok := input.GetMTime(); ok && input.Valid&fuse.FATTR_MTIME_NOW == 0 {
+				mtime = stamp.UTC().Format(time.RFC3339Nano)
+			}
+			if status := wfs.resizeCSIAtRevision(ctx, fh, size, nil, mtime); status != fuse.OK {
+				return status
+			}
+			sseResized = true
+			otherValid &^= fuse.FATTR_MTIME
+			// The publication adopts the filer's entry, which a peer may have changed.
+			if modeMatches() {
+				otherValid = 0
+			}
+			if otherValid == 0 {
+				out.AttrValid = wfs.attrValidSec
+				wfs.setHandleAttr(&out.Attr, input.NodeId, fh)
+				wfs.applyInMemoryAtime(&out.Attr, input.NodeId)
+				path, _ := wfs.inodeToPath.GetPath(input.NodeId)
+				applyUnlinkedNlink(&out.Attr, path)
+				return fuse.OK
+			}
+			stripped := *input
+			stripped.Valid &^= fuse.FATTR_SIZE | fuse.FATTR_MTIME | fuse.FATTR_MTIME_NOW
+			input = &stripped
+		} else {
+			ctx, cancelFunc := ctxFromCancel(cancel)
+			status := wfs.flushOpenCSIHandle(ctx, input.NodeId)
+			cancelFunc()
+			if status != fuse.OK {
+				return status
+			}
 		}
 	}
+
 	// Check quota including uncommitted writes for real-time enforcement
-	if wfs.IsOverQuotaWithUncommitted() {
+	if !sseResized && wfs.IsOverQuotaWithUncommitted() {
 		return fuse.Status(syscall.ENOSPC)
 	}
 

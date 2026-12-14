@@ -56,7 +56,7 @@ func (wfs *WFS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) (code fu
 		return fuse.EPERM
 	}
 
-	if fh.sseStage != nil || fh.GetEntry().sseType() != filer_pb.SSEType_NONE {
+	if wfs.option.SSES3CSIWrite || fh.sseStage != nil || fh.GetEntry().sseType() != filer_pb.SSEType_NONE {
 		// Plain zeros after an S3 object's ciphertext corrupt it, and a
 		// staged handle's size is its stage's, as in resizeEntry.
 		return fuse.ENOTSUP

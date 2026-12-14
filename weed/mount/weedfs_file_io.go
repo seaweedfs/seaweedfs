@@ -70,6 +70,7 @@ import (
 	 * @param ino the inode number
 	 * @param fi file information
 */
+
 func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) (status fuse.Status) {
 	var fileHandle *FileHandle
 	var openFh FileHandleId
@@ -81,6 +82,12 @@ func (wfs *WFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 		if sseStatus != fuse.OK {
 			wfs.ReleaseHandle(openFh)
 			return sseStatus
+		}
+		if wfs.option.SSES3CSIWrite && in.Flags&syscall.O_TRUNC != 0 && in.Flags&fuse.O_ANYWRITE != 0 {
+			if status := wfs.resizeCSIEncryptedFile(ctx, fileHandle, 0); status != fuse.OK {
+				wfs.ReleaseHandle(openFh)
+				return status
+			}
 		}
 		out.Fh = uint64(openFh)
 		out.OpenFlags = openFlags
@@ -229,7 +236,11 @@ func (wfs *WFS) handleKernelAttr(fh *FileHandle) kernelAttr {
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	fh.entry.RLock()
 	defer fh.entry.RUnlock()
-	return kernelAttrOf(fh.entry.Entry)
+	attr := kernelAttrOf(fh.entry.Entry)
+	if size, staged := fh.stagedSizeLocked(); staged {
+		attr.size = size
+	}
+	return attr
 }
 
 // kernelAttrClock is the time the records are stamped and aged by.
@@ -404,6 +415,12 @@ func (wfs *WFS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
 // -writebackCache would report it written.
 func (wfs *WFS) encryptedOpenFlags(fh *FileHandle, flags uint32) (uint32, fuse.Status) {
 	sse := fh.GetEntry().sseType()
+	if wfs.option.SSES3CSIWrite {
+		if sse != filer_pb.SSEType_NONE && sse != filer_pb.SSEType_SSE_S3 {
+			return 0, fuse.ENOTSUP
+		}
+		return fuse.FOPEN_DIRECT_IO, fuse.OK
+	}
 	if sse == filer_pb.SSEType_NONE {
 		return 0, fuse.OK
 	}
