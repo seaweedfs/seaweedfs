@@ -374,6 +374,7 @@ type sseS3RoundTripFiler struct {
 	nextKey            uint64
 	assignBarrier      chan struct{}
 	barrierRemaining   int
+	beforeCommit       func(*filer_pb.Entry)
 }
 
 func newSSES3RoundTripFiler(vol *sseS3RoundTripVolume, collection string) *sseS3RoundTripFiler {
@@ -441,6 +442,10 @@ func (f *sseS3RoundTripFiler) CreateEntry(_ context.Context, req *filer_pb.Creat
 		return nil, status.Error(codes.FailedPrecondition, "missing metadata fsync")
 	}
 	stored := f.entries[full]
+	if f.beforeCommit != nil {
+		f.beforeCommit(stored)
+		f.beforeCommit = nil
+	}
 	for _, c := range req.GetCondition().GetClauses() {
 		switch c.Kind {
 		case filer_pb.WriteCondition_IF_NOT_EXISTS:
@@ -669,6 +674,19 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		})
 	}
 
+	t.Run("peer chmod between lookup and commit", func(t *testing.T) {
+		const name = "alice/peer"
+		const path = "/buckets/b/" + name
+		base := &filer_pb.Entry{Name: "peer", Attributes: &filer_pb.FuseAttributes{Inode: 45, FileMode: 0644}}
+		fakeFiler.seed(path, base)
+		fakeFiler.mu.Lock()
+		fakeFiler.beforeCommit = func(e *filer_pb.Entry) { e.Attributes.FileMode = 0600; e.CommitTsNs++ }
+		fakeFiler.mu.Unlock()
+		rec := doMountUpload(name, []byte("changed"), objectETag(base), 45, "weed-mount-revision=0")
+		if rec.Code != http.StatusPreconditionFailed || fakeFiler.entry(path).Attributes.FileMode != 0600 {
+			t.Fatalf("peer change lost: %d", rec.Code)
+		}
+	})
 	t.Run("conditional replacement preserves POSIX attributes and decrypts new bytes", func(t *testing.T) {
 		const object = "alice/posix.bin"
 		const fullPath = "/buckets/b/" + object
@@ -694,7 +712,8 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			t.Errorf("stale revision: %d", rec.Code)
 		}
 		v1 := []byte("first encrypted revision")
-		rec1 := doMountUpload(object, v1, initialETag, 42)
+		const uploadID = "a689e123-923c-4a5e-8b6a-835d38870909"
+		rec1 := doMountUpload(object, v1, initialETag, 42, "weed-mount-revision=0", "weed-mount-upload="+uploadID)
 		if rec1.Code != http.StatusOK {
 			t.Fatalf("v1 replacement status = %d (body=%s)", rec1.Code, rec1.Body.String())
 		}
@@ -706,7 +725,7 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			t.Fatalf("stale If-Match status = %d, want 412", rec.Code)
 		}
 
-		if !proto.Equal(before, fakeFiler.entry(fullPath)) || before.Attributes.MtimeNs == 0 || before.Attributes.CtimeNs != before.Attributes.MtimeNs {
+		if !proto.Equal(before, fakeFiler.entry(fullPath)) || string(before.Extended[s3_constants.MountSSES3UploadKey]) != uploadID || before.Attributes.CtimeNs != before.Attributes.MtimeNs {
 			t.Fatal("stale replacement changed the entry or publication lost timestamp precision")
 		}
 		v2 := []byte("second encrypted revision with different length")
