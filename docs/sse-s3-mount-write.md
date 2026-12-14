@@ -35,14 +35,20 @@ regular files are supported; existing SSE-KMS and SSE-C objects are refused.
 
 Dirty data is staged in an unlinked temporary file in the mount's write cache.
 The file contains authenticated encrypted pages with a per-handle key held in
-memory. Sparse holes require no pages. Each modified 64 KiB page may occupy
-two ciphertext slots during overwrite. Reserve cache space accordingly. A
-single conditional gateway upload publishes the whole file on flush, fsync or
-close. Truncation publishes a resized view synchronously. If the gateway
-rejects it, the original staged bytes stay for the next flush, which cannot
-replay the failed resize. If the gateway also rejects that flush (for example
-with AccessDenied), the staged bytes are discarded and the handle reports the
-error. The single upload limit is 5 GiB. Partial edits to a published file can
+memory. Sparse holes require no pages, but a partial edit or truncation of a
+published file stages all of its retained bytes, zero ranges included. Each
+modified 64 KiB page may occupy two ciphertext slots during overwrite. Reserve
+cache space accordingly. A single conditional gateway upload publishes the
+whole file on flush, fsync or close. A flush that fails with a 5xx, a transport
+error, 408, 409 or 429 keeps the staged bytes for the next flush. Truncation
+publishes a resized view synchronously. If the gateway rejects it, the original
+staged bytes stay for the next flush, which cannot replay the failed resize. If
+the gateway also rejects that flush with another 4xx (for example
+AccessDenied), the staged bytes are discarded and the handle reports the error.
+If a resize fails without a rejection and the Filer cannot show that it did not
+commit, the handle reports that error on every later write and flush and never
+publishes the staged bytes; close it and check the file. The single upload
+limit is 5 GiB. Partial edits to a published file can
 require reading and uploading the entire object. A full local staging disk or the mount's
 `-collectionQuotaMB` reports ENOSPC; a gateway that cannot store the upload
 reports EIO.
