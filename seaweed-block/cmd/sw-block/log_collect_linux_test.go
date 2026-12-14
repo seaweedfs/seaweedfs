@@ -576,6 +576,31 @@ func TestLogCollectUnmaskableEnvironmentCredentialWithholdsEveryArtifact(t *test
 	}
 }
 
+// Environment credentials whose JSON exceeds the source bound (each '<' is
+// written as six bytes) are not discovered whole: that source is unproven
+// and the manifest is still written, marked not proven.
+func TestLogCollectOversizedEnvironmentCredentialsAreUnproven(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	product := filepath.Join(t.TempDir(), "blockvolume")
+	if err := os.Symlink(exe, product); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(product, "-test.run=^TestLogCollectArgumentHelper$", "--", "--iscsi-chap-username", "u1")
+	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1")
+	for i := 1; i <= 8; i++ {
+		child.Env = append(child.Env, fmt.Sprintf("SW_BLOCK_TOKEN_%d=%s", i, strings.Repeat("<", 100<<10)))
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+	waitForProcessArg(t, child.Process.Pid, "--iscsi-chap-username")
+	collectUnproven(t, "oversized-env-planted-7c11", fmt.Sprintf("-pid %d", child.Process.Pid))
+}
+
 // A selected process that is gone cannot show its credentials, while its
 // earlier logs may still carry them: the source is unproven.
 func TestLogCollectGonePIDWithholdsEveryArtifact(t *testing.T) {
