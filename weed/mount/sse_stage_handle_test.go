@@ -1,6 +1,8 @@
 package mount
 
 import (
+	"context"
+
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -83,5 +85,26 @@ func TestCSISSEStageSparseAndQuota(t *testing.T) {
 	in.Offset = 66
 	if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.Status(syscall.ENOSPC) || g.getCalls.Load() != 0 {
 		t.Errorf("quota: %v, GETs %d", code, g.getCalls.Load())
+	}
+}
+
+func TestCSISSEStageInterruptedWriteIsRetryable(t *testing.T) {
+	w, _, _, fh, in := newSSEHandle(t)
+	if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+		t.Fatal(code)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if code := w.stageCSIEncryptedWrite(ctx, fh, 3, []byte("def"), false); code != fuse.EINTR {
+		t.Fatalf("interrupted write = %v", code)
+	}
+	in.Offset = 3
+	if _, code := w.Write(nil, &in, []byte("def")); code != fuse.OK {
+		t.Fatalf("retried write = %v", code)
+	}
+	buf := make([]byte, 8)
+	n, _, err := fh.readFromChunksWithContext(context.Background(), buf, 0)
+	if err != nil || string(buf[:n]) != "abcdef" {
+		t.Fatalf("staged bytes %q, %v", buf[:n], err)
 	}
 }

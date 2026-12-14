@@ -206,8 +206,9 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 		return fh.sseWriteErr
 	}
 	// Never allow a later offset to turn a failed middle write into a hole.
+	// An interrupted write changed nothing and is retried as is.
 	defer func() {
-		if result != fuse.OK {
+		if result != fuse.OK && result != fuse.EINTR {
 			fh.sseWriteErr = result
 		}
 	}()
