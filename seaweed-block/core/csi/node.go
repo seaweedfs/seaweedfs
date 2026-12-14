@@ -286,6 +286,9 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 			if p == portal {
 				continue
 			}
+			if err := s.refuseLeftoverInUse(ctx, volumeID, replicationFactor, transportISCSI, iqn); err != nil {
+				return nil, err
+			}
 			if err := s.iscsiUtil.Logout(ctx, iqn); err != nil {
 				return nil, status.Errorf(codes.Internal, "iscsi logout of leftover sessions: %v", err)
 			}
@@ -445,6 +448,9 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 			// A replicated volume never holds two replica paths under one
 			// NQN: drop a leftover controller before connecting the new one,
 			// but never under a device that is still mounted or held.
+			if err := s.refuseLeftoverInUse(ctx, volumeID, replicationFactor, transportNVMe, nqn); err != nil {
+				return nil, err
+			}
 			if err := s.nvmeUtil.DisconnectPath(ctx, path.Controller); err != nil {
 				return nil, status.Errorf(codes.Internal, "disconnect leftover nvme path %s: %v", path.Controller, err)
 			}
