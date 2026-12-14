@@ -1585,6 +1585,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			old := fh.entry.Entry.Attributes
 			candidate.Attributes.FileSize = uint64(stage.data.size)
 			candidate.Attributes.Mtime, candidate.Attributes.MtimeNs = old.Mtime, old.MtimeNs
+			clearSSEPublishedPrivileges(candidate)
 			fh.entry.Entry = candidate
 			fh.entry.Unlock()
 			fh.advanceEntryVersion(candidateTsNs, 0)
