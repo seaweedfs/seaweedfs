@@ -289,8 +289,10 @@ func (f *Fixture) teardown() {
 	fns := f.cleanup
 	f.cleanup = nil
 	f.mu.Unlock()
-	for i := len(fns) - 1; i >= 0; i-- {
-		fns[i]()
+	// Deferred, so a callback that ends the goroutine (t.Fatal) still lets
+	// the older ones run; defers run last registered first.
+	for _, fn := range fns {
+		defer fn()
 	}
 }
 
