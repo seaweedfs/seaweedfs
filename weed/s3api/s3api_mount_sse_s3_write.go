@@ -137,7 +137,7 @@ func regularMountSSES3Base(entry *filer_pb.Entry) bool {
 	return os.FileMode(entry.Attributes.FileMode).IsRegular() && (kind == 0 || kind == syscall.S_IFREG)
 }
 
-func preserveMountSSES3Attributes(entry, base *filer_pb.Entry) {
+func preserveMountSSES3Attributes(header http.Header, entry, base *filer_pb.Entry) {
 	old, attr := base.GetAttributes(), entry.GetAttributes()
 	attr.Uid, attr.Gid = old.Uid, old.Gid
 	attr.FileMode = old.FileMode &^ (0o6000 | uint32(os.ModeSetuid|os.ModeSetgid))
@@ -148,10 +148,11 @@ func preserveMountSSES3Attributes(entry, base *filer_pb.Entry) {
 	attr.GroupName = append([]string(nil), old.GroupName...)
 	attr.Ctime, attr.CtimeNs = attr.Mtime, attr.MtimeNs
 	var kept []string
-	for _, prefix := range []string{s3_constants.AmzObjectTaggingPrefix, s3_constants.AmzUserMetaPrefix} {
-		if !hasExtendedPrefix(entry, prefix) {
-			kept = append(kept, prefix)
-		}
+	if _, tagged := header[s3_constants.AmzObjectTagging]; !tagged && !hasExtendedPrefix(entry, s3_constants.AmzObjectTaggingPrefix) {
+		kept = append(kept, s3_constants.AmzObjectTaggingPrefix)
+	}
+	if !hasExtendedPrefix(entry, s3_constants.AmzUserMetaPrefix) {
+		kept = append(kept, s3_constants.AmzUserMetaPrefix)
 	}
 	for k, v := range base.GetExtended() {
 		keep := strings.HasPrefix(k, "xattr-") && k != "xattr-security.capability"
