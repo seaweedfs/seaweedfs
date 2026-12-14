@@ -190,3 +190,49 @@ func TestListenKeepsItsListenerOpen(t *testing.T) {
 	}
 	_ = c.Close()
 }
+
+// A context already ended runs no probe, and a probe that returns after
+// the context ended does not count as success.
+func TestPollDispatchesNothingAfterTheDeadline(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	calls := 0
+	if err := Poll(ctx, "expired", time.Millisecond, func(context.Context) (bool, error) { calls++; return true, nil }); err == nil || calls != 0 {
+		t.Fatalf("err = %v after %d probes; want a timeout and no probe", err, calls)
+	}
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	err := Poll(ctx, "late success", time.Millisecond, func(context.Context) (bool, error) {
+		cancel() // the deadline passes while the probe runs
+		return true, nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v; a success after the deadline must not count", err)
+	}
+}
+
+// A gate held by a worker lets go when the test body ends, before any
+// cleanup runs, so a cleanup that joins the worker (registered after the
+// gate, so run before its release) settles.
+func TestAHeldGateLetsGoBeforeCleanupJoins(t *testing.T) {
+	joined := false
+	t.Run("body", func(st *testing.T) {
+		g := NewGate(st)
+		done := make(chan struct{})
+		go func() { g.Arrive(); close(done) }()
+		f := &Fixture{t: st}
+		st.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			joined = f.Join(ctx, "the held worker", done)
+		})
+		ctx, cancel := Deadline(st, context.Background(), 10*time.Second)
+		defer cancel()
+		if err := g.Arrived(ctx, "hook"); err != nil {
+			st.Fatal(err)
+		}
+	})
+	if !joined {
+		t.Fatal("the cleanup join did not settle while the gate held the worker")
+	}
+}

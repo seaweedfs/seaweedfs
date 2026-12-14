@@ -123,3 +123,16 @@ func TestTheAllowlistOnlyShrinks(t *testing.T) {
 		}
 	}
 }
+
+// A checkout that writes CRLF line endings parses the same list.
+func TestTheAllowlistParsesCRLF(t *testing.T) {
+	text := render([]site{{Path: "core/a/a_test.go", Func: "TestA", Kind: "sleep", Line: 3}})
+	lf, err := parseAllowlist(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crlf, err := parseAllowlist(strings.ReplaceAll(text, "\n", "\r\n"))
+	if err != nil || fmt.Sprint(crlf) != fmt.Sprint(lf) {
+		t.Fatalf("CRLF list: %v, %v; want %v", crlf, err, lf)
+	}
+}
