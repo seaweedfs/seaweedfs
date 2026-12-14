@@ -63,8 +63,11 @@ depends on the backing stores implementing those requests.
 If initial publication fails, cleanup compares the original placeholder revision
 and deletes it in one Filer transaction. A changed entry survives. If the Filer
 cannot confirm the revision or authorize the transaction, the placeholder may
-remain. NFS export, writeback cache and `-ttl` are unsupported. CSI validation uses a
-test mount wrapper to supply flags and credentials.
+remain. NFS export, writeback cache and `-ttl` are unsupported. File names that
+contain `\` cannot be written: creating, writing or truncating one fails before
+any bytes are staged, because the mount cannot tell whether the gateway keeps
+`\` literally (`-allowBackslashInKey`). Such files can still be read. CSI
+validation uses a test mount wrapper to supply flags and credentials.
 
 For a new file written sequentially and synced once, staging, checksumming and
 the gateway upload each process the file a constant number of times. Each
