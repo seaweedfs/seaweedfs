@@ -160,6 +160,7 @@ func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb
 			probe := &filer_pb.Entry{Attributes: proto.Clone(live.Attributes).(*filer_pb.FuseAttributes)}
 			retain(probe, acked)
 			live.Attributes.Mtime, live.Attributes.MtimeNs = probe.Attributes.Mtime, probe.Attributes.MtimeNs
+			stage.keepAcknowledgedMtime(live, acked)
 		}
 		return
 	}
@@ -168,6 +169,7 @@ func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb
 		stage.base = proto.Clone(acked).(*filer_pb.Entry)
 		stage.base.CommitTsNs = committed
 	}
+	fh.sseStage.keepAcknowledgedMtime(live, acked)
 }
 
 // A path lock covers the owner RPC through local installation/retention, and
