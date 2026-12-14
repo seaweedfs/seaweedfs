@@ -257,7 +257,8 @@ flowchart LR
    in `best-effort` a failed replica does not fail the write. Replicas make it durable at `fsync`.
 2. On `fsync`, the primary syncs its local disk and asks every replica to confirm in parallel. When `fsync`
    completes depends on the flush policy (`blockvolume --replication-ack`, below).
-3. A replica that misses writes is marked `degraded`. It is not caught up by itself (see the
+3. A replica that misses writes is marked `degraded`. It catches up by itself while the writes it missed are still
+   in the primary's WAL; past that it needs a rebuild, which only the dual-lane recovery mode runs (see the
    [known limits](#replicated-volumes-preview)).
 4. `blockmaster` gives the primary an epoch. At a failover it raises the epoch and fences the remaining replicas at
    the new one, so they refuse the old primary's writes. A lease does not stop a primary cut off from `blockmaster`.
@@ -265,7 +266,7 @@ flowchart LR
 | Flush policy | When `fsync` completes | When replicas are missing | Automatic failover |
 |---|---|---|---|
 | `best-effort` (default) | After every replica has answered, success or failure; it completes once the primary's local disk has the data, even if every replica fails | Writes go on; a replica that missed writes can still show `healthy` | No. Only the operator's `sw-block ops failover` moves it, which may lose the writes acknowledged last |
-| `sync-quorum` | Once the primary and enough replicas for a majority have it (2 of 3 copies with three replicas) | The write fails at once with an I/O error when no majority answers | Yes. With three replicas, a second failover can lose an acknowledged write (known issue) |
+| `sync-quorum` | Once the primary and enough replicas for a majority have it (2 of 3 copies with three replicas) | The target answers not ready and the guest's host retries; the write or flush fails with an I/O error only if no majority answers within the host's retry budget (v1.1.3: at once) | Yes. With three replicas, a second failover can lose an acknowledged write (known issue) |
 | `sync-all` | Once the primary and every replica have it | Every write is refused while any replica is down | Yes |
 
 **Failover, step by step:**
@@ -275,14 +276,19 @@ flowchart LR
    ready. On the loop's next tick, `blockmaster` fences the other replicas at the next epoch and promotes one only
    when enough of them answer. The docs derive about 30 to 35 s with default flags (not measured).
 3. The new primary logs `adopted as PRIMARY`, and its `/status?volume=<id>` shows `"AuthorityRole":"primary"`.
-4. You start the guest on the new primary's host and connect it there. There is no path failover: the guest's
-   connection to the old primary is not moved, and I/O on it fails.
+4. Stop the guest's workload, then connect the guest to the new primary and let its filesystem recover as after a
+   crash. Writes that completed on the old primary after the guest's last flush may be missing on the new one, so
+   the guest must not simply continue: do not configure host multipath across a volume's replica targets, and do
+   not reconnect the guest to the new primary as the same disk while it keeps running. A planned switchover is not
+   affected. In this release the CSI options `--stage2-multipath` and `--nvme-reconnect-owner` are refused for
+   replicated volumes.
 5. If too few replicas answer, the volume waits (`fence_round_incomplete`). The operator powers the old node off
    and runs `sw-block ops failover --confirm-old-node-off`. This needs `--failback-runtime-rpc` and an admin
    certificate.
 
-**What the replicated mode does not have:** snapshots, restore, moves, or a copy in SeaweedFS. A lagging replica
-is not caught up by itself, and a guest connection does not follow a failover.
+**What the replicated mode does not have:** snapshots, restore, moves, or a copy in SeaweedFS. A replica behind the
+primary's WAL is rebuilt only in the dual-lane recovery mode, and after an unplanned failover the guest must recover
+as after a crash.
 
 ## Performance
 
@@ -342,17 +348,21 @@ Seaweed Block v1.1.x is a **Beta**. "Supported" means the configuration this Bet
 
 ### Replicated volumes (preview)
 
-From the v1.1.3 [known issues](docs/releases/v1.1.3.md#known-issues) and the
-[preview notes](docs/releases/replicated-volumes-preview.md):
-- "A replica that misses writes is not caught up by itself." It stays degraded until an operator wipes it and adds
-  it again (not a tested procedure; no remedy on Kubernetes in this preview).
-- "In this release a replica that falls behind is always rebuilt this way", by a copy that "can leave a replica with
-  a wrong image". "Treat a replica rebuilt while the volume was in use as suspect: stop writes to the volume, remove
-  that replica's data and add it again", and "do not promote a suspect replica by hand."
+From the v1.1.3 [known issues](docs/releases/v1.1.3.md#known-issues), the
+[preview notes](docs/releases/replicated-volumes-preview.md) and changes on master since v1.1.3:
+- **After an unplanned failover, do not let the guest continue on the new primary.** A write completes once the
+  primary's WAL has it and it has been sent to the replicas (sent, not stored), so writes that completed after the
+  guest's last flush may be missing on the new primary (with `best-effort`, flushed writes too). Stop the workload
+  and recover as after a crash. Do not configure host multipath across a volume's replica targets. Planned
+  switchovers are not affected.
+- A replica that fell behind the primary's WAL needs a rebuild. The default recovery mode refuses it, and the
+  replica stays degraded (`legacy_rebuild_refused`); only `--recovery-mode dual-lane`, set on the primary and its
+  replicas, rebuilds it. (In v1.1.3 such a replica was rebuilt by a copy that could leave a wrong image: treat a
+  replica rebuilt under v1.1.3 as suspect.)
 - "With three replicas and the sync-quorum acknowledgement profile ... a second failover can lose an acknowledged
   write." Until a fix: "keep replicated volumes on the default best-effort profile, which holds automatic failover."
-- "A replica's status can read Healthy while it is behind", and "`sync-all` refuses writes while any replica is
-  down."
+- Under `best-effort`, a dropped connection can leave a replica showing healthy; "`sync-all` refuses writes while
+  any replica is down."
 - "A primary cut off from the block master is not stopped by a lease and may serve stale reads"; under
   `best-effort`, an operator's forced failover "may lose the writes acknowledged last".
 - **Do not use replicated volumes for data you cannot lose.**
@@ -363,8 +373,11 @@ From the v1.1.3 [known issues](docs/releases/v1.1.3.md#known-issues) and the
   starts with `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--role-file` and `--audit-log`. Without them it accepts
   only loopback connections.
 - Not authenticated: each volume's status and snapshot HTTP endpoints and its NVMe/TCP target (both on loopback by
-  default), the replication channel, and the connection to SeaweedFS. Anyone who can reach the filer can read or
-  change any volume's chunks, which are stored unencrypted.
+  default), the replication channel, and the chunk traffic to SeaweedFS's volume servers (plain HTTP). The filer
+  connection uses mutual TLS only when SeaweedFS's gRPC has TLS and sw-block gets `--chunk-tls-cert`,
+  `--chunk-tls-key` and `--chunk-ca` ([SeaweedFS gRPC TLS](docs/operations-manual.md#seaweedfs-grpc-tls)); otherwise
+  it is plaintext. With SeaweedFS's default security settings, anyone who can reach the filer or the volume servers
+  can read or change any volume's chunks, which are stored unencrypted.
 - iSCSI off loopback requires CHAP; discovery is not authenticated, and no traffic is encrypted.
 - Run every endpoint on a trusted network, out of reach of the workloads in your sandboxes. Details:
   [network trust](docs/releases/v1.1.2.md#network-trust), unchanged in v1.1.3.
