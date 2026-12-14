@@ -166,6 +166,101 @@ func TestE9AssignWitnessDeadlineIsNotARefusal(t *testing.T) {
 	}
 }
 
+// e9Rec builds a recorded probe list: each step is one probe, "c" before
+// the kind marks a control, "!" after it marks a late answer; every probe
+// takes cost and the next is dispatched as it ends.
+func e9Rec(cost time.Duration, steps ...string) []e9OutageProbe {
+	kinds := map[byte]e9AssignResult{'R': rR, 'D': rD, 'U': rU, 'G': rG}
+	var out []e9OutageProbe
+	var at time.Duration
+	for i, s := range steps {
+		p := e9OutageProbe{at: at, took: cost, text: fmt.Sprintf("probe %d", i+1)}
+		if s[0] == 'c' {
+			p.control, s = true, s[1:]
+		}
+		if s[len(s)-1] == '!' {
+			p.late, s = true, s[:len(s)-1]
+		}
+		p.r = kinds[s[0]]
+		out = append(out, p)
+		at += cost
+	}
+	return out
+}
+
+// e9Released456 is the step-3 record of the released weed 4.56 (one
+// refusal after 30 s, then two probes that waited out their own 30 s
+// deadline, the last at the 90 s bound; no control probe was made then).
+func e9Released456() []e9OutageProbe { return e9Rec(30*time.Second, "R", "D", "D") }
+
+// The old witness (three answered refusals in a row) fails the released
+// binary's outage record: the model was wrong, not the store.
+func TestE9OldAssignWitnessFailsTheReleasedRecord(t *testing.T) {
+	clk := &e9FakeClock{t: time.Unix(1000, 0)}
+	probe, _ := e9TimedScript(clk, e9TimedProbe{rR, 30 * time.Second}, e9TimedProbe{rD, 30 * time.Second}, e9TimedProbe{rD, 30 * time.Second})
+	got, w := e9AwaitAssignRefusal(90*time.Second, clk.now, clk.sleep, probe)
+	if got != e9AssignFail || w.probes != 3 || w.deadlines != 2 {
+		t.Fatalf("old witness on the released record: %v (%v); the recorded run failed after 3 probes, 2 deadlines", got, w)
+	}
+}
+
+// The outage witness: no 020 probe is served (a grant, late or not, fails),
+// every 020 probe ends in a typed refusal or its own deadline (an answer
+// after its deadline is no answer: a deadline), and the outage is shown by
+// a typed refusal or, with deadlines only, by a control probe granted in
+// time after each deadline (before the next 020 probe).
+func TestE9OutageAssignRule(t *testing.T) {
+	cases := []struct {
+		name string
+		ps   []e9OutageProbe
+		want bool
+	}{
+		{"the released 4.56 record: a refusal then deadlines passes", e9Released456(), true},
+		{"three refusals pass", e9Rec(time.Second, "R", "R", "R"), true},
+		{"a refusal with a control not granted passes", e9Rec(time.Second, "R", "cD"), true},
+		{"a granted 020 probe after a refusal fails", e9Rec(time.Second, "R", "G"), false},
+		{"a granted 020 probe after refusals fails", e9Rec(time.Second, "R", "R", "R", "G"), false},
+		{"a late granted 020 probe fails", e9Rec(time.Second, "R", "D", "G!"), false},
+		{"deadlines without a control fail", e9Rec(30*time.Second, "D", "D", "D"), false},
+		{"deadlines with controls not granted fail", e9Rec(time.Second, "D", "cD", "D", "cU"), false},
+		{"a deadline with a late control grant fails", e9Rec(time.Second, "D", "cG!"), false},
+		{"a deadline whose control comes only after the next deadline fails", e9Rec(time.Second, "D", "D", "cG"), false},
+		{"deadlines each followed by a granted control pass", e9Rec(time.Second, "D", "cG", "D", "cG"), true},
+		{"a late refusal is no answer: alone it fails", e9Rec(time.Second, "R!"), false},
+		{"a late refusal with a granted control passes", e9Rec(time.Second, "R!", "cG"), true},
+		{"another call with no answer fails", e9Rec(time.Second, "U"), false},
+		{"another call with no answer after a refusal fails", e9Rec(time.Second, "R", "U", "R", "R"), false},
+		{"no 020 probe fails", nil, false},
+		{"granted controls alone fail", e9Rec(time.Second, "cG", "cG"), false},
+	}
+	for _, c := range cases {
+		if got, why := e9JudgeOutageAssigns(c.ps); got != c.want {
+			t.Errorf("%s: %v (%s) over %v, want %v", c.name, got, why, c.ps, c.want)
+		}
+	}
+}
+
+// After the outage a 020 assign is granted in time: the probe itself works.
+func TestE9RecoveryAssignRule(t *testing.T) {
+	cases := []struct {
+		name string
+		ps   []e9OutageProbe
+		want bool
+	}{
+		{"granted after refusals and a deadline passes", e9Rec(time.Second, "R", "D", "G"), true},
+		{"granted at once passes", e9Rec(time.Second, "G"), true},
+		{"refusals and deadlines only fail", e9Rec(time.Second, "R", "D", "R"), false},
+		{"a grant observed after the deadline fails", e9Rec(time.Second, "R", "G!"), false},
+		{"a granted control is not a 020 grant", e9Rec(time.Second, "R", "cG"), false},
+		{"no probe fails", nil, false},
+	}
+	for _, c := range cases {
+		if got, why := e9JudgeRecoveryAssign(c.ps); got != c.want {
+			t.Errorf("%s: %v (%s) over %v, want %v", c.name, got, why, c.ps, c.want)
+		}
+	}
+}
+
 func TestE9ClassifyAssign(t *testing.T) {
 	cases := []struct {
 		name string

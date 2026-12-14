@@ -146,6 +146,47 @@ func e9AwaitAssignRefusal(bound time.Duration, now func() time.Time, sleep func(
 	return verdict, w
 }
 
+// e9OutageProbe is one recorded assign probe of the outage witness: a 020
+// probe (the placement the dead rack is needed for) or a control probe (a
+// placement the live racks hold).
+type e9OutageProbe struct {
+	control  bool           // a control probe, not a 020 one
+	r        e9AssignResult // as e9ClassifyAssign classified the answer
+	late     bool           // observed after the deadline the probe was handed
+	at, took time.Duration  // dispatched this far into the window; ended this long after
+	text     string
+}
+
+func (p e9OutageProbe) String() string {
+	kind, late := "020", ""
+	if p.control {
+		kind = "control"
+	}
+	if p.late {
+		late = " late"
+	}
+	return fmt.Sprintf("%s %v%s at +%s in %s", kind, p.r, late, p.at.Round(time.Millisecond), p.took.Round(time.Millisecond))
+}
+
+// e9JudgeOutageAssigns judges the probes recorded during the outage.
+func e9JudgeOutageAssigns(ps []e9OutageProbe) (bool, string) {
+	var w e9AssignWitness
+	for _, p := range ps {
+		if p.control {
+			continue
+		}
+		if w.observe(p.r, p.text) == e9AssignPass {
+			return true, "three refusals in a row"
+		}
+	}
+	return false, "no run of three refusals"
+}
+
+// e9JudgeRecoveryAssign judges the 020 probes recorded after the outage.
+func e9JudgeRecoveryAssign(ps []e9OutageProbe) (bool, string) {
+	return true, "not checked"
+}
+
 // e9IsStalledRefusal reports whether a cut or plain detach answered the
 // outage's typed refusal: HTTP 503, code cut_stalled, retryable.
 func e9IsStalledRefusal(status int, code string, retryable bool) bool {
