@@ -79,6 +79,8 @@ type stagedVolumeInfo struct {
 	transport     string
 	fsType        string
 	stagingPath   string
+	// replicationFactor is the volume context value recorded at stage.
+	replicationFactor string
 }
 
 type NodeServer struct {
