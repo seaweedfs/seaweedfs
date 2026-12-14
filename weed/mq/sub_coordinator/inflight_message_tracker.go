@@ -5,21 +5,22 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 type InflightMessageTracker struct {
 	messages   map[string]int64
 	mu         sync.Mutex
 	timestamps *RingBuffer
-	// acked is closed and replaced whenever a message leaves the tracker
-	acked chan struct{}
+	// acked is broadcast whenever a message leaves the tracker
+	acked util.Signal
 }
 
 func NewInflightMessageTracker(capacity int) *InflightMessageTracker {
 	return &InflightMessageTracker{
 		messages:   make(map[string]int64),
 		timestamps: NewRingBuffer(capacity),
-		acked:      make(chan struct{}),
 	}
 }
 
@@ -45,13 +46,8 @@ func (imt *InflightMessageTracker) AcknowledgeMessage(key []byte, tsNs int64) bo
 	delete(imt.messages, string(key))
 	// Remove the specific timestamp from the ring buffer.
 	imt.timestamps.AckTimestamp(tsNs)
-	imt.wakeLocked()
+	imt.acked.Broadcast()
 	return true
-}
-
-func (imt *InflightMessageTracker) wakeLocked() {
-	close(imt.acked)
-	imt.acked = make(chan struct{})
 }
 
 // WaitUntilAcked waits until no message with key is in flight, and reports
@@ -62,7 +58,7 @@ func (imt *InflightMessageTracker) WaitUntilAcked(ctx context.Context, key []byt
 	for {
 		imt.mu.Lock()
 		_, found := imt.messages[string(key)]
-		acked := imt.acked
+		acked := imt.acked.Wait()
 		imt.mu.Unlock()
 		if !found {
 			return true
@@ -97,7 +93,7 @@ func (imt *InflightMessageTracker) Cleanup() int {
 	count := len(imt.messages)
 	// Clear all in-flight messages
 	imt.messages = make(map[string]int64)
-	imt.wakeLocked()
+	imt.acked.Broadcast()
 	return count
 }
 

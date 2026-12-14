@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 )
 
@@ -44,7 +45,7 @@ type Replicator struct {
 	mu      sync.Mutex
 	acked   int64
 	err     error
-	changed chan struct{} // closed and replaced whenever acked or err changes
+	changed util.Signal // broadcast whenever acked or err changes
 	broken  chan struct{}
 
 	lastHeard atomic.Int64
@@ -73,7 +74,6 @@ func StartReplicator(follower string, dialOption grpc.DialOption, init *mq_pb.Pu
 		cancel:   cancel,
 		sendCh:   make(chan *mq_pb.PublishFollowMeRequest, replicaQueue),
 		acked:    -1,
-		changed:  make(chan struct{}),
 		broken:   make(chan struct{}),
 	}
 	r.lastHeard.Store(time.Now().UnixNano())
@@ -106,7 +106,7 @@ func (r *Replicator) Flushed(offset int64) {
 func (r *Replicator) WaitAcked(offset int64) error {
 	for {
 		r.mu.Lock()
-		acked, err, changed := r.acked, r.err, r.changed
+		acked, err, changed := r.acked, r.err, r.changed.Wait()
 		r.mu.Unlock()
 		if acked >= offset {
 			return nil
@@ -208,8 +208,7 @@ func (r *Replicator) recvLoop() {
 		r.mu.Lock()
 		if resp.AckOffset > r.acked {
 			r.acked = resp.AckOffset
-			close(r.changed)
-			r.changed = make(chan struct{})
+			r.changed.Broadcast()
 		}
 		r.mu.Unlock()
 	}
@@ -219,8 +218,7 @@ func (r *Replicator) fail(err error) {
 	r.mu.Lock()
 	if r.err == nil {
 		r.err = err
-		close(r.changed)
-		r.changed = make(chan struct{})
+		r.changed.Broadcast()
 		close(r.broken)
 	}
 	r.mu.Unlock()
