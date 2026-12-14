@@ -63,8 +63,8 @@ func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Reque
 	}
 	if revisions, ok := query[s3_constants.MountSSES3RevisionQuery]; ok {
 		expectedQueries++
-		_, err := strconv.ParseInt(revisions[0], 10, 64)
-		if inode == 0 || len(revisions) != 1 || err != nil {
+		revision, err := strconv.ParseInt(revisions[0], 10, 64)
+		if inode == 0 || len(revisions) != 1 || err != nil || strconv.FormatInt(revision, 10) != revisions[0] {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 			return
 		}
