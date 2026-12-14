@@ -2,6 +2,7 @@ package csi
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
@@ -115,6 +116,126 @@ func TestMountedNVMeReconnectOwnerSkipsAReplicatedVolume(t *testing.T) {
 	for _, call := range mn.calls {
 		if call == "connect:"+newAddr+":"+nqn {
 			t.Fatalf("the reconnect owner connected a replicated volume to the promoted replica: calls=%v", mn.calls)
+		}
+	}
+}
+
+func indexOfCall(calls []string, want string) int {
+	for i, c := range calls {
+		if c == want {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestMountedNodeStageRetryDoesNotReconnectAReplicatedVolume(t *testing.T) {
+	nqn := "nqn.2026-05.io.seaweedfs:v1"
+	oldAddr, newAddr := "127.0.0.1:4420", "127.0.0.1:4421"
+	for _, vc := range []map[string]string{
+		{"replicationFactor": "3"},
+		{}, // no replicationFactor: treated as replicated
+	} {
+		_, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+		mn.connected[nqn] = true
+		mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, oldAddr)] = true
+		lookup := &sequenceLookup{targets: []PublishTarget{{
+			VolumeID: "v1", ReplicaID: "r2", Protocol: ProtocolNVMe, NVMeAddr: newAddr, NQN: nqn, NSID: 1,
+		}}}
+		ns := NewNodeServer(NodeConfig{NodeID: "node-a", NVMeUtil: mn, MountUtil: mm, Lookup: lookup})
+		staging := t.TempDir()
+		mm.mounted[staging] = true
+		for _, write := range []func() error{
+			func() error { return writeTransportFile(staging, transportNVMe) },
+			func() error { return writeVolumeFile(staging, "v1") },
+			func() error { return writeTargetFile(staging, nqn) },
+		} {
+			if err := write(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+			VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
+			PublishContext: map[string]string{"protocol": "nvme", "nvmeAddr": newAddr, "nqn": nqn},
+			VolumeContext:  vc,
+		}); err != nil {
+			t.Fatalf("volume context %v: mounted retry: %v", vc, err)
+		}
+		for _, call := range mn.calls {
+			if strings.HasPrefix(call, "connect:") || strings.HasPrefix(call, "disconnectpath:") {
+				t.Fatalf("volume context %v: mounted retry changed the paths of a replicated volume: calls=%v", vc, mn.calls)
+			}
+		}
+	}
+}
+
+func TestNodeStageOfAReplicatedVolumeDropsALeftoverControllerBeforeConnecting(t *testing.T) {
+	nqn := "nqn.2026-05.io.seaweedfs:v1"
+	oldAddr, newAddr := "127.0.0.1:4420", "127.0.0.1:4421"
+	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+	mn.connected[nqn] = true
+	mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, oldAddr)] = true
+	ns := newTestNodeWithNVMe(mi, mn, mm)
+	if _, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+		VolumeId: "v1", StagingTargetPath: t.TempDir(), VolumeCapability: testVolumeCapability(),
+		PublishContext: map[string]string{"protocol": "nvme", "nvmeAddr": newAddr, "nqn": nqn},
+		VolumeContext:  map[string]string{"replicationFactor": "3"},
+	}); err != nil {
+		t.Fatalf("NodeStageVolume: %v", err)
+	}
+	drop := indexOfCall(mn.calls, "disconnectpath:"+mockNVMeController(nqn, FrontendTransportTCP, oldAddr))
+	connect := indexOfCall(mn.calls, "connect:"+newAddr+":"+nqn)
+	if drop < 0 || connect < 0 || drop > connect {
+		t.Fatalf("the leftover controller must be dropped before the new path connects: calls=%v", mn.calls)
+	}
+}
+
+func TestNodeStageOfALegacyVolumeWithOnePathStillAttaches(t *testing.T) {
+	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+	ns := newTestNodeWithNVMe(mi, mn, mm)
+	if _, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+		VolumeId: "v1", StagingTargetPath: t.TempDir(), VolumeCapability: testVolumeCapability(),
+		PublishContext: map[string]string{"protocol": "nvme", "nvmeAddr": "127.0.0.1:4420", "nqn": "nqn.2026-05.io.seaweedfs:v1"},
+	}); err != nil {
+		t.Fatalf("one-path attach without replicationFactor: %v", err)
+	}
+	if indexOfCall(mn.calls, "connect:127.0.0.1:4420:nqn.2026-05.io.seaweedfs:v1") < 0 {
+		t.Fatalf("calls=%v", mn.calls)
+	}
+}
+
+func TestISCSINodeStageOfAReplicatedVolumeLogsOutLeftoverSessionsBeforeLogin(t *testing.T) {
+	iqn := "iqn.2026-05.example.v3:v1"
+	mi, mm := newMockISCSIUtil(), newMockMountUtil()
+	mi.loggedIn[iqn+"@127.0.0.1:3260"] = true // leftover session to the old primary
+	ns := newTestNode(mi, mm)
+	if _, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+		VolumeId: "v1", StagingTargetPath: t.TempDir(), VolumeCapability: testVolumeCapability(),
+		PublishContext: map[string]string{"protocol": "iscsi", "iscsiAddr": "127.0.0.1:3261", "iqn": iqn},
+		VolumeContext:  map[string]string{"replicationFactor": "3"},
+	}); err != nil {
+		t.Fatalf("NodeStageVolume: %v", err)
+	}
+	logout := indexOfCall(mi.calls, "logout:"+iqn)
+	login := indexOfCall(mi.calls, "login:"+iqn+":127.0.0.1:3261")
+	if logout < 0 || login < 0 || logout > login {
+		t.Fatalf("leftover sessions must be logged out before the new login: calls=%v", mi.calls)
+	}
+}
+
+func TestControllerPublishRefusesSeveralPortalsForAReplicatedVolumeWithoutTheFlag(t *testing.T) {
+	for _, target := range []PublishTarget{
+		{VolumeID: "v1", ReplicaID: "r1", Protocol: ProtocolNVMe, NVMeAddr: "127.0.0.1:4420",
+			NVMeAddrs: []string{"127.0.0.1:4420", "127.0.0.1:4421"}, NQN: "nqn.2026-05.io.seaweedfs:v1", NSID: 1},
+		{VolumeID: "v1", ReplicaID: "r1", Protocol: ProtocolISCSI, ISCSIAddr: "127.0.0.1:3260",
+			ISCSIAddrs: []string{"127.0.0.1:3260", "127.0.0.1:3261"}, IQN: "iqn.2026-05.example.v3:v1"},
+	} {
+		s := NewControllerServer(&stubLookup{target: target})
+		_, err := s.ControllerPublishVolume(context.Background(), &csipb.ControllerPublishVolumeRequest{
+			VolumeId: "v1", NodeId: "node-a", VolumeContext: map[string]string{"replicationFactor": "3"},
+		})
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("%s target with two portals: err=%v, want FailedPrecondition", target.Protocol, err)
 		}
 	}
 }
