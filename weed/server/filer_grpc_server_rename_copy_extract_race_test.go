@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -240,6 +241,11 @@ func TestDataOnlyCopyKeepsMetadataChangedWhileTheChunksWereCopied(t *testing.T) 
 		case <-changed:
 		}
 	})
+	// A failed test still releases the held upload: the volume server's
+	// cleanup waits for it.
+	var release sync.Once
+	releaseUpload := func() { release.Do(func() { close(changed) }) }
+	t.Cleanup(releaseUpload)
 	server.recentCopyRequests = make(map[string]recentCopyRequest)
 
 	src := fileEntryWithChunk("/src", 100, srcFid)
@@ -265,7 +271,7 @@ func TestDataOnlyCopyKeepsMetadataChangedWhileTheChunksWereCopied(t *testing.T) 
 	if err := store.UpdateEntry(ctx, update); err != nil {
 		t.Fatal(err)
 	}
-	close(changed)
+	releaseUpload()
 	if err := <-done; err != nil {
 		t.Fatalf("copy: %v", err)
 	}
