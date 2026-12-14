@@ -263,12 +263,11 @@ func (fs *FilerServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The delete and the commit record it emits must serialize with peer
-	// replay of this path, same as the gRPC DeleteEntry handler.
+	// replay of this path and with a rename of a directory above it, same as
+	// the gRPC DeleteEntry handler.
 	fullPath := util.FullPath(objectPath)
-	if fs.entryLockTable != nil {
-		pathLock := fs.entryLockTable.AcquireLock("DeleteHandler", fullPath, util.ExclusiveLock)
-		defer fs.entryLockTable.ReleaseLock(fullPath, pathLock)
-	}
+	unlock, _ := fs.lockEntryWrite("DeleteHandler", fullPath)
+	defer unlock()
 
 	err = fs.filer.DeleteEntryMetaAndData(context.Background(), fullPath, isRecursive, ignoreRecursiveError, !skipChunkDeletion, false, nil, time.Time{})
 	if err != nil && err != filer_pb.ErrNotFound {
