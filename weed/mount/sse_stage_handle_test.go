@@ -201,3 +201,23 @@ func TestCSISSEStageAckRevision(t *testing.T) {
 		}
 	})
 }
+
+func TestCSISSEStageFallocate(t *testing.T) {
+	w, _, _, fh, in := newSSEHandle(t)
+	if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+		t.Fatal(code)
+	}
+	if code := w.Fallocate(nil, &fuse.FallocateIn{Fh: in.Fh, Length: 100}); code != fuse.ENOTSUP {
+		t.Errorf("staged growth = %v, want ENOTSUP", code)
+	}
+	if code := w.Fallocate(nil, &fuse.FallocateIn{Fh: in.Fh, Length: 100, Mode: FALLOC_FL_KEEP_SIZE}); code != fuse.OK {
+		t.Errorf("KEEP_SIZE = %v", code)
+	}
+	in.Offset = 3
+	if _, code := w.Write(nil, &in, []byte("def")); code != fuse.OK {
+		t.Fatalf("write after fallocate = %v", code)
+	}
+	if size := fh.entry.Entry.Attributes.FileSize; size != 6 {
+		t.Errorf("size %d, want 6", size)
+	}
+}
