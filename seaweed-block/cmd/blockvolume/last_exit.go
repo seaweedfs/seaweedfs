@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -168,10 +169,28 @@ func writeLastExit(path string, data []byte, deadline time.Time) error {
 }
 
 // exitRecords publishes each exit outcome of one process: the decision and,
-// after a clean stop's drain timed out, its rewrite. Both go to one path.
+// after a clean stop's drain timed out, its rewrite. Both go to one path, so
+// it is their one owner: a write starts only after the previous write
+// returned, and a write past its own deadline is refused. An earlier record
+// is therefore never published after a later one; a write still blocked at
+// the later deadline leaves the later record unwritten, and its failure line
+// says so.
 func exitRecords(f flags, stderr io.Writer, write func(string, []byte, time.Time) error) func(workspaceExit) <-chan struct{} {
+	var mu sync.Mutex
+	var previous <-chan struct{}
+	sequenced := func(path string, data []byte, deadline time.Time) error {
+		mu.Lock()
+		after, mine := previous, make(chan struct{})
+		previous = mine
+		mu.Unlock()
+		defer close(mine)
+		if after != nil {
+			<-after // never past the process: the diagnostics' budget bounds the exit
+		}
+		return write(path, data, deadline)
+	}
 	return func(out workspaceExit) <-chan struct{} {
-		return beginExitDiagnosticsUsing(f, out, stderr, write)
+		return beginExitDiagnosticsUsing(f, out, stderr, sequenced)
 	}
 }
 

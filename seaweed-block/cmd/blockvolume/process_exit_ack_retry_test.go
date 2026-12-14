@@ -104,10 +104,14 @@ func TestWorkspaceCloseoutFitsTheUnitsStopBudget(t *testing.T) {
 		if total := volume.WorkspaceDrainTimeout + workspaceLeaseCloseoutTimeout + volume.WorkspaceDrainTimeout; total >= stop {
 			t.Fatalf("%s: drain %v + closeout %v + exit wait %v = %v, not under TimeoutStopSec %v", unit, volume.WorkspaceDrainTimeout, workspaceLeaseCloseoutTimeout, volume.WorkspaceDrainTimeout, total, stop)
 		}
-		// A clean stop's drain bound covers the drain and the closeout and
-		// ends before the unit's kill.
-		if work := volume.WorkspaceDrainTimeout + workspaceLeaseCloseoutTimeout; processStopDrainTimeout <= work || processStopDrainTimeout >= stop {
-			t.Fatalf("%s: clean-stop bound %v, want above drain + closeout %v and under TimeoutStopSec %v", unit, processStopDrainTimeout, work, stop)
+		// A clean stop's drain bound covers the drain and the closeout; with
+		// the drain_timeout rewrite and the final line, each bounded by the
+		// diagnostic budget, it ends before the unit's kill.
+		if work := volume.WorkspaceDrainTimeout + workspaceLeaseCloseoutTimeout; processStopDrainTimeout <= work {
+			t.Fatalf("%s: clean-stop bound %v, want above drain + closeout %v", unit, processStopDrainTimeout, work)
+		}
+		if total := processStopDrainTimeout + 2*exitDiagnosticBudget; total >= stop {
+			t.Fatalf("%s: clean-stop bound %v + rewrite %v + final line %v = %v, not under TimeoutStopSec %v", unit, processStopDrainTimeout, exitDiagnosticBudget, exitDiagnosticBudget, total, stop)
 		}
 	}
 }

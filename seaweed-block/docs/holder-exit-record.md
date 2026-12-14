@@ -16,8 +16,14 @@ object. Once the drain has ended, or its bound fired, the unit's final journal
 line is `blockvolume: exited status=... reason=... drained=true|false after=...s`.
 A clean stop (status 0) drains for at most 25 s, below the units'
 `TimeoutStopSec=30s`; past that bound the record is rewritten as `drain_timeout`
-(status 1) and the final line says `drained=false`, so the record, the final line
-and the exit status agree. It can be read through
+(status 1) and the final line says `drained=false`. The exit status is always the
+one decided; the record and both lines are best effort within their budgets, the
+same as the decision record. The rewrite and the final line add at most one
+budget each, so a timed-out clean stop exits within 27 s. One process writes its
+records in order: the rewrite starts only after the decision's write returned, so
+a late decision write cannot replace it. If that write is still blocked when the
+rewrite's budget ends, the rewrite is not written and a
+`last-exit record unavailable` line says so. It can be read through
 `systemctl status` or `journalctl -u sw-blockvolume@<volume>`. A tool can instead
 read the JSON file directly after the process ends. Compare its process id and
 decision time with the unit invocation being investigated: an older record is

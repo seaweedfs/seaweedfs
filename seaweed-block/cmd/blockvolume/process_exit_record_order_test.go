@@ -54,3 +54,51 @@ func TestExitRecordRewriteIsNotOvertakenByALateFirstWrite(t *testing.T) {
 		t.Fatalf("the late first write overtook the rewrite: the record says %s", bytes.TrimSpace(file))
 	}
 }
+
+// A first write still blocked when the rewrite's budget ends leaves the
+// rewrite unwritten and says so on stderr; it never lands silently later.
+func TestExitRecordRewriteBehindABlockedWriteFailsLoudly(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	rewrites := make(chan struct{}, 1)
+	write := func(_ string, data []byte, _ time.Time) error {
+		if bytes.Contains(data, []byte(`"reason":"signal"`)) {
+			close(started)
+			<-release
+			return nil
+		}
+		rewrites <- struct{}{}
+		return nil
+	}
+	var stderr lockedBuffer
+	record := exitRecords(flags{durableRoot: t.TempDir(), volumeID: "volume-a"}, &stderr, write)
+	first := record(workspaceExit{code: 0, reason: "signal"})
+	<-started
+	<-first
+	<-record(workspaceExit{code: 1, reason: "drain_timeout", detail: drainTimeoutDetail})
+	select {
+	case <-rewrites:
+		t.Fatal("the rewrite ran while the first write was still outstanding")
+	default:
+	}
+	if !bytes.Contains(stderr.Bytes(), []byte("last-exit record unavailable")) {
+		t.Fatalf("no failure line for the unwritten rewrite: %s", stderr.Bytes())
+	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf.Bytes()...)
+}
