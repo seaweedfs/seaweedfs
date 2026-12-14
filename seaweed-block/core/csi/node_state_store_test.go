@@ -151,3 +151,37 @@ func TestNodeStateStoreRefusesToWriteAMalformedRecord(t *testing.T) {
 		t.Fatal("write of an NVMe record with an IQN target succeeded")
 	}
 }
+
+func TestNodeStateStoreARecordOwnsItsStagingPath(t *testing.T) {
+	st, err := newNodeStateStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1 := testRecord("v1")
+	if err := st.write(v1); err != nil {
+		t.Fatal(err)
+	}
+	v2 := testRecord("v2")
+	v2.StagingPath = v1.StagingPath
+	if err := st.write(v2); err == nil {
+		t.Fatal("a second volume's record took a recorded staging path")
+	}
+	if owner, err := st.volumeAtStagingPath(v1.StagingPath); owner != "v1" || err != nil {
+		t.Fatalf("owner=%q err=%v, want v1", owner, err)
+	}
+	if err := st.write(v1); err != nil {
+		t.Fatalf("rewrite of the owner's record: %v", err)
+	}
+	if err := st.remove("v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.write(v2); err != nil {
+		t.Fatalf("path free after remove: %v", err)
+	}
+	if err := os.WriteFile(st.path("v3"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.volumeAtStagingPath("/staging/free"); err == nil {
+		t.Fatal("an unreadable record was skipped when looking for a path's owner")
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 )
 
 // nodeRecord is what the node knows about a volume it staged. It is kept in
@@ -40,8 +41,13 @@ const nodeRecordTempPrefix = ".tmp-"
 // directory is created mode 0700. Writes are atomic and durable: a temp file
 // in the same directory is written and synced, renamed over the record, and
 // the directory is synced, so a crash leaves the previous record or none.
+//
+// A record owns its staging path: write refuses a record whose staging path
+// another volume's record holds. The check and the write are one critical
+// section under mu.
 type nodeStateStore struct {
 	dir string
+	mu  sync.Mutex
 	// afterTempWrite, when set, runs after the temp file is written and
 	// before the rename; an error stops the write there, as a crash would.
 	afterTempWrite func() error
@@ -81,6 +87,15 @@ func (st *nodeStateStore) write(rec nodeRecord) error {
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return err
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	owner, err := st.volumeAtStagingPathLocked(rec.StagingPath)
+	if err != nil {
+		return err
+	}
+	if owner != "" && owner != rec.VolumeID {
+		return fmt.Errorf("staging path %q is recorded for volume %q", rec.StagingPath, owner)
 	}
 	tmp, err := os.CreateTemp(st.dir, nodeRecordTempPrefix+"*")
 	if err != nil {
@@ -131,7 +146,43 @@ func (st *nodeStateStore) read(volumeID string) (nodeRecord, recordState, error)
 	return rec, recordValid, nil
 }
 
+// volumeAtStagingPath returns the volume whose record names stagingPath, or
+// "" when none does. A record that cannot be read is an error: it may name
+// the path.
+func (st *nodeStateStore) volumeAtStagingPath(stagingPath string) (string, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.volumeAtStagingPathLocked(stagingPath)
+}
+
+func (st *nodeStateStore) volumeAtStagingPathLocked(stagingPath string) (string, error) {
+	entries, err := os.ReadDir(st.dir)
+	if err != nil {
+		return "", fmt.Errorf("node state dir: %w", err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, nodeRecordTempPrefix) || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSuffix(name, ".json"))
+		if err != nil {
+			return "", fmt.Errorf("node state dir holds %q", name)
+		}
+		rec, state, err := st.read(string(raw))
+		if state != recordValid {
+			return "", fmt.Errorf("node record %q: %v", name, err)
+		}
+		if rec.StagingPath == stagingPath {
+			return rec.VolumeID, nil
+		}
+	}
+	return "", nil
+}
+
 func (st *nodeStateStore) remove(volumeID string) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	if err := os.Remove(st.path(volumeID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("remove node record for %s: %w", volumeID, err)
 	}
