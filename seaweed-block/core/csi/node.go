@@ -975,6 +975,9 @@ func (s *NodeServer) NodeUnstageVolume(ctx context.Context, req *csipb.NodeUnsta
 		case recordUnknown:
 			return nil, refuseRecord(volumeID, err)
 		case recordValid:
+			if !sameStagingPath(rec.StagingPath, stagingPath) {
+				return nil, status.Errorf(codes.FailedPrecondition, "unstage: volume %s is recorded at staging path %q, not %q; nothing was changed", volumeID, rec.StagingPath, stagingPath)
+			}
 			if rec.Transport == transportNVMe {
 				nqn = rec.Target
 			} else {
