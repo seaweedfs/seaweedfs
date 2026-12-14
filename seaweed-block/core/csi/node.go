@@ -998,10 +998,12 @@ func (s *NodeServer) NodeUnstageVolume(ctx context.Context, req *csipb.NodeUnsta
 		}
 	}
 
-	var firstErr error
+	// A filesystem that is still mounted keeps its session or path, and the
+	// record stays for the retry.
 	if err := s.mountUtil.Unmount(ctx, stagingPath); err != nil {
-		firstErr = err
+		return nil, status.Errorf(codes.Internal, "unstage: unmount %s: %v; no session or path was dropped", stagingPath, err)
 	}
+	var firstErr error
 	if iqn != "" && s.iscsiUtil != nil {
 		if err := s.iscsiUtil.Logout(ctx, iqn); err != nil && firstErr == nil {
 			firstErr = err

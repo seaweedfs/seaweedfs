@@ -171,11 +171,11 @@ func (st *nodeStateStore) volumeAtStagingPathLocked(stagingPath string) (string,
 		}
 		raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSuffix(name, ".json"))
 		if err != nil {
-			return "", fmt.Errorf("node state dir holds %q", name)
+			return "", fmt.Errorf("node state dir holds %s, which is not a record name", filepath.Join(st.dir, name))
 		}
 		rec, state, err := st.read(string(raw))
 		if state != recordValid {
-			return "", fmt.Errorf("node record %q: %v", name, err)
+			return "", fmt.Errorf("node record %s (volume %q) cannot be used: %v", filepath.Join(st.dir, name), string(raw), err)
 		}
 		if rec.StagingPath == stagingPath {
 			return rec.VolumeID, nil

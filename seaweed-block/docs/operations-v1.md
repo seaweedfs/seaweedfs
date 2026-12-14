@@ -114,6 +114,21 @@ daemon set "sw-block-csi-node" successfully rolled out
 block.csi.seaweedfs.com
 ```
 
+### CSI Node Records
+
+The CSI node plugin keeps one record per staged volume in its state directory on the host (`--state-dir`, chart
+value `csiNode.stateDir`, default `/var/lib/sw-block-csi`, mode 0700). It must be a `hostPath`, never an `emptyDir`.
+If the plugin cannot open the directory, it logs `node state directory: ...` at start and every stage, publish and
+unstage on that node fails until the directory is usable.
+
+A record that cannot be read fails the operations that need it with `node record <file> (volume "<id>") cannot be
+used`; new stages of other volumes on that node fail too until it is cleared. To clear it on that node:
+
+1. Stop the workloads using volume `<id>` on the node.
+2. If its staging path is still mounted (`findmnt | grep <id>`), unmount it (`umount <staging path>`).
+3. Disconnect its target: `nvme disconnect -n <NQN>` or `iscsiadm -m node -T <IQN> --logout`.
+4. Remove the record file named in the error. kubelet then stages the volume again when a workload needs it.
+
 ### Same-Node Placement Control
 
 The alpha iSCSI frontend is loopback by default:
