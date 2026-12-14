@@ -239,6 +239,11 @@ func (fs *FilerServer) commitCopiedEntry(ctx context.Context, newEntry, readDstE
 		// with its directory: a new file here would be one nobody has open.
 		return http.StatusPreconditionFailed, false, fmt.Errorf("destination entry disappeared")
 	}
+	// Chunks placed with a TTL would expire under a remote pointer the
+	// destination gained since, which keeps the entry from expiring with them.
+	if newEntry.Remote != nil && ttlSeconds != 0 {
+		return http.StatusPreconditionFailed, false, fmt.Errorf("destination %s became remote-backed during the copy", newEntry.FullPath)
+	}
 
 	// The chunks were placed under the destination's storage option, so the
 	// entry has to carry its TTL and not the source's (or, for a data-only copy,

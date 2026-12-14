@@ -292,6 +292,58 @@ func TestDataOnlyCopyKeepsMetadataChangedWhileTheChunksWereCopied(t *testing.T) 
 	}
 }
 
+// A data-only copy places its chunks under the destination's TTL. A remote
+// pointer the destination gained meanwhile would hold them past it, so the
+// commit is refused and the destination is left as it is.
+func TestDataOnlyCopyRefusesADestinationThatBecameRemoteBacked(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	const srcFid = "1,0100000001"
+	uploading, changed := make(chan struct{}), make(chan struct{})
+	server, store, _ := startChunkCopyFixtureWithUploadHook(t, ctx, map[string][]byte{"/" + srcFid: []byte("data")}, func() {
+		select {
+		case uploading <- struct{}{}:
+			<-changed
+		case <-changed:
+		}
+	})
+	var release sync.Once
+	releaseUpload := func() { release.Do(func() { close(changed) }) }
+	t.Cleanup(releaseUpload)
+	server.recentCopyRequests = make(map[string]recentCopyRequest)
+
+	src := fileEntryWithChunk("/src", 100, srcFid)
+	filer_pb.BeforeEntrySerialization(src.Chunks)
+	filer_pb.AfterEntryDeserialization(src.Chunks)
+	store.entries["/src"] = src
+	store.entries["/D"] = newDirectoryEntry("/D", 101)
+	dst := newFileEntry("/D/f", 102)
+	store.entries["/D/f"] = dst
+
+	query := mountCopyQuery("copy-1", src, dst)
+	query.Set("ttl", "1h")
+	done := make(chan error, 1)
+	go func() { done <- raceTestCopy(ctx, server, "/D/f", query)() }()
+	select {
+	case <-uploading:
+	case err := <-done:
+		t.Fatalf("the copy ended before it uploaded a chunk: %v", err)
+	}
+	update := raceTestStored(store, "/D/f")
+	update.Remote = &filer_pb.RemoteEntry{StorageName: "s3", RemoteSize: 4}
+	if err := store.UpdateEntry(ctx, update); err != nil {
+		t.Fatal(err)
+	}
+	releaseUpload()
+	var refusal *httpRefusal
+	if err := <-done; !errors.As(err, &refusal) || refusal.code != http.StatusPreconditionFailed {
+		t.Fatalf("copy: %v, want 412", err)
+	}
+	if stored := raceTestStored(store, "/D/f"); stored == nil || stored.Remote == nil || len(stored.GetChunks()) != 0 || stored.TtlSec != 0 {
+		t.Fatalf("/D/f changed: %+v", stored)
+	}
+}
+
 // A zip extract stores one entry per member, each as a create. Stored while a
 // rename was moving the directory above, they failed the rename or were left
 // under a directory that is gone. Each member's commit waits for the rename
