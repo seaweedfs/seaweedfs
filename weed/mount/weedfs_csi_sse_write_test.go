@@ -1213,6 +1213,55 @@ func TestCSISSES3Write4xxDoesNotChargeQuota(t *testing.T) {
 	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
 }
 
+// Seed an existing object without Create, Write or a dirty handle. A native
+// read of the inline bytes would return the right length but wrong content.
+func TestCSISSES3ReadExistingObject(t *testing.T) {
+	wfs, filer, gw := newCSISSES3TestMount(t)
+	const name = "existing.bin"
+	const key = "/b/pvc1/" + name
+	const path = util.FullPath("/buckets" + key)
+	plain := make([]byte, 65536+37)
+	rand.Read(plain)
+	iv := make([]byte, aes.BlockSize)
+	rand.Read(iv)
+	ciphertext := gw.cryptCTR(iv, plain)
+	sum := md5.Sum(plain)
+	etag := hex.EncodeToString(sum[:])
+	gw.mu.Lock()
+	gw.objects[key] = encryptedFakeObject{ciphertext: ciphertext, iv: iv, etag: `"` + etag + `"`}
+	gw.mu.Unlock()
+	filer.put(path, &filer_pb.Entry{
+		Name: name, Content: bytes.Clone(ciphertext),
+		Attributes: &filer_pb.FuseAttributes{FileSize: uint64(len(plain)), FileMode: 0o100644, Inode: 901, Crtime: 10},
+		Extended: map[string][]byte{
+			s3_constants.AmzServerSideEncryption: []byte("AES256"),
+			s3_constants.SeaweedFSSSES3Key:       []byte("test metadata"),
+			s3_constants.ExtETagKey:              []byte(etag),
+		},
+	})
+	inode := wfs.inodeToPath.Lookup(path, 10, false, false, 901, true)
+	header := fuse.InHeader{NodeId: inode}
+	var out fuse.OpenOut
+	if status := wfs.Open(nil, &fuse.OpenIn{InHeader: header, Flags: syscall.O_RDONLY}, &out); status != fuse.OK {
+		t.Fatal(status)
+	}
+	defer wfs.Release(nil, &fuse.ReleaseIn{InHeader: header, Fh: out.Fh})
+	const off = 65536 - 13
+	buf := make([]byte, 64)
+	result, status := wfs.Read(nil, &fuse.ReadIn{InHeader: header, Fh: out.Fh, Offset: off, Size: uint32(len(buf))}, buf)
+	if status != fuse.OK {
+		t.Fatal(status)
+	}
+	defer result.Done()
+	got, status := result.Bytes(buf)
+	if status != fuse.OK || !bytes.Equal(got, plain[off:]) {
+		t.Fatalf("FUSE returned incorrect plaintext at offset %d (length %d, status %v)", off, len(got), status)
+	}
+	if gw.getCalls.Load() == 0 || gw.postCalls.Load() != 0 {
+		t.Fatal("expected a gateway read without any mount writes")
+	}
+}
+
 func TestCSISSES3FuseUploadDownloadRoundTrip(t *testing.T) {
 	wfs, _, gw := newCSISSES3TestMount(t)
 
