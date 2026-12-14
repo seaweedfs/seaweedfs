@@ -51,18 +51,21 @@ import (
 // The outage is witnessed before anything is measured under it, on the
 // assign alone (the filer's AssignVolume relaying the master's answer, no
 // upload). With every rack up a 020 assign and a control assign (000: one
-// copy, which the two live racks hold, served from the volumes the
-// cluster's start grew) are each granted. After the stop the property is
-// that no 020 assign is served, not that it is refused: a released master
-// answers a typed refusal, or holds the request while it retries the
-// placement's growth until the caller's deadline. Within 90 s, up to three
-// rounds of a 020 probe then a control probe: (1) no 020 probe is granted
-// and each ends in a typed refusal or its own deadline (any other call with
-// no answer fails); (2) at least one is refused in time, or each deadline
-// is followed by a control granted in time, so a deadline cannot be a dead
-// master or a broken probe passing as the outage. (3) After rackC restarts
-// the same 020 probe is granted within 3 min: the probe itself works. Each
-// probe's outcome and timing is logged.
+// copy, asked of rackA, a rack that stays up) are each granted, the
+// control on rackA's server. After the stop the property is that no 020
+// assign is served, not that it is refused: a released master answers a
+// typed refusal, or holds the request while it retries the placement's
+// growth until the caller's deadline. Within 90 s, up to three rounds of a
+// 020 probe then a control probe, each scored against the deadline its
+// call had (its own bound, clamped to the window): (1) no 020 probe is
+// granted and each ends in a typed refusal or its own deadline (any other
+// call with no answer, a deadline before its own included, fails); (2)
+// every deadline is followed, before the next 020 probe, by a control
+// granted in time whose location is a live rack's server, so no deadline
+// can be a dead master or a broken probe passing as the outage. (3) After
+// rackC restarts the same 020 probe is granted, and a 020 placement is
+// written, within one 3 min deadline: the probe itself works. Each probe's
+// outcome, timing, own deadline and, for a grant, rack is logged.
 //
 // Asserted (the model's answers): during the outage the cut, the snapshot,
 // the restore and the plain detach each answer within the bound and none
@@ -108,9 +111,9 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	cluster := startWorkspaceWeedWith(t, t.TempDir(), w4WeedOpts{VolumeSizeLimitMB: 256, Volumes: vols})
 	// The harness's readiness probe asks for the default placement; wait
 	// until a 020 placement is writable too (every server registered).
-	// One absolute deadline (weedtest.BoundedPoll): each put ends by it, and
-	// a put that succeeds after it does not count.
-	await020 := func(within time.Duration) (time.Duration, error) {
+	// One absolute deadline the caller hands (weedtest.BoundedPoll): each
+	// put ends by it, and a put that succeeds after it does not count.
+	await020 := func(by time.Time) (time.Duration, error) {
 		start := time.Now()
 		probe, err := chunkstore.DialSWFS(chunkstore.SWFSConfig{FilerGRPC: cluster.filerGRPC, Collection: "swblock", Replication: "020", AssignPath: "/swblock/vols/probe"})
 		if err != nil {
@@ -118,7 +121,7 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 		}
 		defer probe.Close()
 		last := errors.New("no put finished")
-		p := weedtest.BoundedPoll(start.Add(within), time.Now, time.Sleep, func(deadline time.Time) (time.Time, func() (bool, time.Duration)) {
+		p := weedtest.BoundedPoll(by, time.Now, time.Sleep, func(deadline time.Time) (time.Time, func() (bool, time.Duration)) {
 			ctx, cancel := context.WithDeadline(context.Background(), deadline)
 			_, err := probe.Put(ctx, []byte("probe-020"))
 			cancel()
@@ -132,7 +135,7 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 		}
 		return time.Since(start), fmt.Errorf("%s: %w", p.Why, last)
 	}
-	if _, err := await020(60 * time.Second); err != nil {
+	if _, err := await020(time.Now().Add(60 * time.Second)); err != nil {
 		t.Fatalf("no 020 placement writable within 60s of the cluster start: %v", err)
 	}
 	// No mutual TLS: the test speaks to the holder's chunk control over HTTP.
@@ -184,7 +187,7 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 		t.Fatalf("baseline HEAD %+v: want a live HEAD with a committed image", h1)
 	}
 	baseRoot := e9SnapshotRoot(t, env, baseSnap)
-	orphans1 := e9Orphans(t, env)
+	orphans1 := e9Orphans(env)
 	t.Logf("E9-OUTAGE step 1 baseline cut HTTP %d in %s; snapshot %s HTTP %d in %s root=%s; HEAD gen=%d epoch=%d position=%d state=%q image=%s; orphans=%s; snapshots before=%s after=%s",
 		baseCut.status, baseCut.at.Round(time.Millisecond), baseSnap, baseSnapshot.status, baseSnapshot.at.Round(time.Millisecond), baseRoot,
 		h1.Gen, h1.Epoch, h1.Position, h1.State, image(h1), orphans1, snaps0, snapList())
@@ -201,35 +204,47 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = assignConn.Close() })
 	assignClient := filerpb.NewSeaweedFilerClient(assignConn)
+	// Where a granted fid was placed: the rack of the volume server its
+	// location names, from the servers' own start arguments.
 	var volArgs [][]string
 	for i := range racks {
 		volArgs = append(volArgs, cluster.procs[w4VolumeProc(i)].args)
 	}
 	volRacks := e9VolumeRacks(volArgs...)
-	// Each probe's call ends by the deadline it is handed.
-	assignAs := func(replication string, own time.Duration) e9Prober {
+	if len(volRacks) != len(racks) {
+		t.Fatalf("step 3 setup: volume servers by URL %v; want one in each of %v", volRacks, racks)
+	}
+	// Each probe's call ends by the deadline it is handed (its context's
+	// deadline): the recorder hands it the earlier of the probe's own bound
+	// and the time the step's deadline leaves, and scores it against that.
+	assignAs := func(replication, dataCenter, rack string, own time.Duration) e9Prober {
 		return e9Prober{own: own, call: func(deadline time.Time) e9ProbeAnswer {
 			ctx, cancel := context.WithDeadline(context.Background(), deadline)
 			defer cancel()
 			ar, err := assignClient.AssignVolume(ctx, &filerpb.AssignVolumeRequest{
 				Count: 1, Collection: "swblock", Replication: replication, Path: "/swblock/vols/probe", ExpectedDataSize: 8,
+				DataCenter: dataCenter, Rack: rack,
 			})
 			return e9AnswerAt(ar, err, volRacks)
 		}}
 	}
-	assign := assignAs("020", 30*time.Second)
-	// The control asks for one copy (000), which the live racks hold, in
-	// the collection and replication the cluster's readiness probe already
-	// grew volumes for: a fid is reserved, nothing is written, and no
-	// volume the later steps read is added.
-	control := assignAs("000", 10*time.Second)
-	// With every rack up both probes are granted: a refusal after the stop
-	// is the outage's, not the probe's, and the control works.
-	if a := assign.call(time.Now().Add(30 * time.Second)); a.r != e9AssignGranted {
+	assign := assignAs("020", "", "", 30*time.Second)
+	// The control asks for one copy (000) placed in a live rack (the
+	// request's data center and rack), in the collection the cluster's
+	// readiness probe already grew volumes for: a fid is reserved, nothing
+	// is written, and no volume the later steps read is added. It counts
+	// only when its location is a live rack's server: a grant placed on
+	// the stopped rack shows no live rack answering.
+	live := racks[:len(racks)-1]
+	control := assignAs("000", vols[0].DataCenter, live[0], 10*time.Second)
+	// With every rack up both probes are granted, the control on the rack
+	// it asked for: a refusal after the stop is the outage's, not the
+	// probe's, and the control works.
+	if a := assign.call(time.Now().Add(assign.own)); a.r != e9AssignGranted {
 		t.Fatalf("step 3: the assign probe with every rack up answered %v (%s); want a granted 020 assign", a.r, a.text)
 	}
-	if a := control.call(time.Now().Add(10 * time.Second)); a.r != e9AssignGranted {
-		t.Fatalf("step 3: the control assign probe with every rack up answered %v (%s); want a granted 000 assign", a.r, a.text)
+	if a := control.call(time.Now().Add(control.own)); a.r != e9AssignGranted || a.rack != live[0] {
+		t.Fatalf("step 3: the control assign probe with every rack up answered %v on %q (%s); want a granted 000 assign on %s", a.r, a.rack, a.text, live[0])
 	}
 	// The witness starts only on a settled master (a leader, and a data
 	// node listed in each rack still up): a deadline before then is setup.
@@ -238,12 +253,12 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	}
 	cluster.stopProc(t, w4VolumeProc(len(racks)-1))
 	downAt := time.Now()
-	if why := weedtest.AwaitMasterSettled(cluster.master, racks[:len(racks)-1], 60*time.Second); why != "" {
+	if why := weedtest.AwaitMasterSettled(cluster.master, live, 60*time.Second); why != "" {
 		t.Fatalf("step 3 setup: the weed master did not settle after the stop within 60s: %s", why)
 	}
 	witnessAt := time.Now()
 	outage := e9AwaitOutageAssigns(90*time.Second, 3, time.Now, time.Sleep, assign, control)
-	shown, why := e9JudgeOutageAssigns(outage, racks[:len(racks)-1])
+	shown, why := e9JudgeOutageAssigns(outage, live)
 	t.Logf("E9-OUTAGE step 3 assign witness after the stop: pass=%v after %s (outage age %s): %s; probes %v; last answers %s",
 		shown, time.Since(witnessAt).Round(time.Millisecond), time.Since(downAt).Round(time.Millisecond), why, outage, e9ProbeTexts(outage))
 	if !shown {
@@ -360,7 +375,7 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	// snapshot names the same root; orphans recorded.
 	h8 := head()
 	root8 := e9SnapshotRoot(t, env, baseSnap)
-	orphans8 := e9Orphans(t, env)
+	orphans8 := e9Orphans(env)
 	t.Logf("E9-OUTAGE step 8 HEAD gen=%d epoch=%d position=%d state=%q image=%s (baseline gen=%d image=%s); snapshot %s root=%s (baseline %s); orphans=%s (baseline %s); snapshots=%s",
 		h8.Gen, h8.Epoch, h8.Position, h8.State, image(h8), h1.Gen, image(h1), baseSnap, root8, baseRoot, orphans8, orphans1, snapList())
 	if image(h8) != image(h1) {
@@ -372,20 +387,22 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 
 	// 9. Recovery: rackC's server restarts (same data directory, port and
 	// rack) and a 020 placement is writable again.
-	// The witness's probe works: the same 020 assign is granted within
-	// 3 min of the restart (one absolute deadline; a grant observed after
-	// it is late, not a grant).
+	// The witness's probe works: the same 020 assign is granted, and then
+	// a 020 placement is written, both within 3 min of the restart: one
+	// absolute deadline for the two (a grant or a put observed after it is
+	// late, not a recovery), so the step's bound is 3 min, not 3 + 3.
 	cluster.restartProc(t, w4VolumeProc(len(racks)-1))
 	upAt := time.Now()
-	recovered := e9AwaitAssignGranted(upAt.Add(3*time.Minute), time.Now, time.Sleep, assign)
+	recoverBy := upAt.Add(3 * time.Minute)
+	recovered := e9AwaitAssignGranted(recoverBy, time.Now, time.Sleep, assign)
 	granted, grantedWhy := e9JudgeRecoveryAssign(recovered)
 	t.Logf("E9-OUTAGE step 9 rackC restarted after an outage of %s; 020 assign after the restart: pass=%v after %s: %s; probes %v; last answers %s",
 		upAt.Sub(downAt).Round(time.Second), granted, time.Since(upAt).Round(time.Millisecond), grantedWhy, recovered, e9ProbeTexts(recovered))
 	if !granted {
 		t.Fatalf("step 9: no 020 assign granted within 3m of rackC's restart: %s (probes %v; answers %s): the witness's probe does not work, so step 3's answers are not the outage's", grantedWhy, recovered, e9ProbeTexts(recovered))
 	}
-	took, err := await020(3 * time.Minute)
-	t.Logf("E9-OUTAGE step 9 020 writable after %s (err %v)", took.Round(time.Millisecond), err)
+	_, err = await020(recoverBy)
+	t.Logf("E9-OUTAGE step 9 020 writable after %s of the restart (err %v)", time.Since(upAt).Round(time.Millisecond), err)
 	if err != nil {
 		t.Fatalf("step 9: no 020 placement writable within 3m of rackC's restart: %v", err)
 	}
@@ -590,33 +607,35 @@ func e9WriteProbeAt(addr string, deadline time.Time) string {
 }
 
 // e9DialNVMe is dialNVMe answering its error instead of failing the test:
-// the admin and the I/O queue connected to subNQN. opened sees each
-// connection as it opens. Each dial and handshake ends by deadline.
+// the admin and the I/O queue connected to subNQN. opened (the caller's
+// connection set) sees each connection as it opens. Each dial and
+// handshake ends by deadline. When a queue fails, every connection the
+// dial opened is closed before the error returns (e9OpenQueues).
 func e9DialNVMe(addr, subNQN string, opened func(net.Conn), deadline time.Time) (*nvmeInitiator, error) {
 	c := &nvmeInitiator{}
 	cd := nvme.ConnectData{HostID: [16]byte{0x5e, 0xa1}, SubNQN: subNQN, HostNQN: "nqn.2026-11.io.seaweedfs:handoff-test"}
 	var cntlID uint16
-	for qid := uint32(0); qid <= 1; qid++ {
+	err := e9OpenQueues(2, opened, func(qid uint32, own func(net.Conn)) error {
 		dctx, cancel := context.WithDeadline(context.Background(), deadline)
 		conn, err := (&net.Dialer{}).DialContext(dctx, "tcp", addr)
 		cancel()
 		if err != nil {
-			return nil, err
+			return err
 		}
-		opened(conn)
+		own(conn)
 		// Bounded by the probe's deadline even when the probe's close came
 		// before this connection opened; the write's command keeps it too.
 		_ = conn.SetDeadline(deadline)
 		c.ioDeadline = deadline
 		r, w := nvme.NewReader(conn), nvme.NewWriter(conn)
 		if err := w.SendHeaderOnly(0x0, &nvme.ICRequest{PDUMaxR2T: 1}, 120); err != nil {
-			return nil, fmt.Errorf("ICReq: %w", err)
+			return fmt.Errorf("ICReq: %w", err)
 		}
 		if ch, err := r.Dequeue(); err != nil || ch.Type != 0x1 {
-			return nil, fmt.Errorf("ICResp: type %v: %w", ch, err)
+			return fmt.Errorf("ICResp: type %v: %w", ch, err)
 		}
 		if err := r.Receive(&nvme.ICResponse{}); err != nil {
-			return nil, fmt.Errorf("ICResp body: %w", err)
+			return fmt.Errorf("ICResp body: %w", err)
 		}
 		cd.CNTLID = 0xFFFF
 		if qid == 1 {
@@ -627,24 +646,28 @@ func e9DialNVMe(addr, subNQN string, opened func(net.Conn), deadline time.Time) 
 		c.cid++
 		cmd := nvme.CapsuleCommand{OpCode: 0x7F, FCType: 0x01, CID: c.cid, D10: qid << 16}
 		if err := w.SendWithData(0x4, 0, &cmd, 64, buf); err != nil {
-			return nil, fmt.Errorf("Connect qid %d: %w", qid, err)
+			return fmt.Errorf("Connect qid %d: %w", qid, err)
 		}
 		ch, err := r.Dequeue()
 		if err != nil || ch.Type != 0x5 {
-			return nil, fmt.Errorf("Connect qid %d response: type %v: %w", qid, ch, err)
+			return fmt.Errorf("Connect qid %d response: type %v: %w", qid, ch, err)
 		}
 		var resp nvme.CapsuleResponse
 		if err := r.Receive(&resp); err != nil {
-			return nil, fmt.Errorf("Connect qid %d response body: %w", qid, err)
+			return fmt.Errorf("Connect qid %d response body: %w", qid, err)
 		}
 		if resp.Status != 0 {
-			return nil, fmt.Errorf("Connect qid %d status 0x%04x", qid, resp.Status)
+			return fmt.Errorf("Connect qid %d status 0x%04x", qid, resp.Status)
 		}
 		if qid == 0 {
 			c.admin, cntlID = conn, uint16(resp.DW0&0xFFFF)
 		} else {
 			c.io, c.r, c.w = conn, r, w
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return c, nil
 }
@@ -1025,7 +1048,11 @@ func e9HandleBy(t *testing.T, addr, route string, body map[string]any, deadline 
 func e9GuestLoad(t *testing.T, env *handoffEnv, d time.Duration, img byte) string {
 	t.Helper()
 	deadline := time.Now().Add(d)
-	c, err := e9DialNVMe(env.hosts["s1"].nvme, plannedHandoffNQN, func(net.Conn) {}, deadline)
+	// The connection set owns every queue the dial opens: a failed dial
+	// left none open, and the set closes them when the step ends.
+	var conns e9ConnSet
+	defer conns.closeAll()
+	c, err := e9DialNVMe(env.hosts["s1"].nvme, plannedHandoffNQN, conns.add, deadline)
 	if err != nil {
 		t.Fatalf("guest load: connect by its deadline: %v", err)
 	}
@@ -1064,7 +1091,11 @@ const e9BaselineBound = 5 * time.Minute
 // try at or past it times out at once and fails the test as setup.
 func e9WriteBaseline(t *testing.T, env *handoffEnv, img byte, deadline time.Time) {
 	t.Helper()
-	c, err := e9DialNVMe(env.hosts["s1"].nvme, plannedHandoffNQN, func(net.Conn) {}, deadline)
+	// The connection set owns every queue the dial opens: a failed dial
+	// left none open, and the set closes them when the step ends.
+	var conns e9ConnSet
+	defer conns.closeAll()
+	c, err := e9DialNVMe(env.hosts["s1"].nvme, plannedHandoffNQN, conns.add, deadline)
 	if err != nil {
 		t.Fatalf("baseline write: connect by its deadline: %v", err)
 	}
@@ -1088,34 +1119,19 @@ func e9Latency(ds []time.Duration) string {
 	return fmt.Sprintf("n=%d p50=%s p99=%s max=%s", len(s), p(50).Round(time.Microsecond), p(99).Round(time.Microsecond), s[len(s)-1].Round(time.Microsecond))
 }
 
-// e9Orphans is "ops chunk verify --orphans" for v1: the count of the
-// volume's own names no reachable root names, or why the pass did not
-// complete.
-func e9Orphans(t *testing.T, env *handoffEnv) string {
-	t.Helper()
+// e9Orphans is "ops chunk verify --orphans" for v1, printed in a step's
+// log only (e9ReadOrphans): the count of the volume's own names no
+// reachable root names, or why the pass did not complete or did not answer
+// within e9OrphanBound. It never fails the test.
+func e9Orphans(env *handoffEnv) string {
 	args := []string{"ops", "chunk", "verify", "--master", env.h.masterAddr, "--volume", "v1", "--chunk-filer", env.cluster.filerGRPC,
 		"--chunk-path", env.chunkPath, "--depth", "bindings", "--orphans", "--timeout", "2m"}
-	out, errOut, rc := env.h.run(t, args...)
-	var res struct {
-		Complete       bool
-		Incomplete     string
-		OrphansChecked bool
-		Findings       []struct{ Class, Path string }
-		Code           string `json:"code"`
-	}
-	if err := json.Unmarshal([]byte(out), &res); err != nil {
-		return fmt.Sprintf("unreadable (exit %d: %s)", rc, firstLine(strings.TrimSpace(errOut)))
-	}
-	if res.Code != "" || !res.Complete || !res.OrphansChecked {
-		return fmt.Sprintf("incomplete (exit %d code %q: %s)", rc, res.Code, res.Incomplete)
-	}
-	orphans, other := 0, 0
-	for _, f := range res.Findings {
-		if f.Class == "ORPHAN" {
-			orphans++
-		} else {
-			other++
-		}
-	}
-	return fmt.Sprintf("%d (other findings %d, exit %d)", orphans, other, rc)
+	return e9ReadOrphans(time.Now().Add(e9OrphanBound), e9Now, func(ctx context.Context) (string, string, int, error) {
+		return runCLI(ctx, env.h, args...)
+	})
 }
+
+// e9OrphanBound bounds the orphan read: the CLI's own 2 min pass and 30 s
+// more for its start and answer; then the CLI is killed (and up to 5 s
+// WaitDelay for its pipes).
+const e9OrphanBound = 150 * time.Second

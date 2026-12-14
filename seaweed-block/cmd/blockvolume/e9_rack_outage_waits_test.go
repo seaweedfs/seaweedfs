@@ -465,7 +465,6 @@ func e9Reach(fset *token.FileSet, e9, helpers []*ast.File) map[string]e9Reached 
 					if _, ok := out[id]; !ok {
 						out[id] = s.path + ": " + prim + " at " + e9Pos(fset, p)
 					}
-					return out // the first wait found stands for the helper
 				}
 				ast.Inspect(fn.body, func(m ast.Node) bool {
 					if call, ok := m.(*ast.CallExpr); ok {

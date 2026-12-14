@@ -237,7 +237,7 @@ func e9JudgeOutageAssigns(ps []e9OutageProbe, live []string) (bool, string) {
 	var alone []int
 	for i, p := range ps {
 		if p.control {
-			if pending >= 0 && p.r == e9AssignGranted && !p.late {
+			if pending >= 0 && p.r == e9AssignGranted && !p.late && isLive[p.rack] {
 				pending = -1
 			}
 			continue
@@ -265,8 +265,6 @@ func e9JudgeOutageAssigns(ps []e9OutageProbe, live []string) (bool, string) {
 	switch {
 	case n == 0:
 		return false, "no 020 probe in the outage window"
-	case refused > 0:
-		return true, fmt.Sprintf("of %d 020 probes %d refused and %d waited out their deadline; none served", n, refused, deadlines)
 	case len(alone) > 0:
 		return false, fmt.Sprintf("of %d 020 probes %d refused and %d waited out their deadline; deadline probes %v were not followed by a control granted in time on a live rack %v: a dead master or a broken probe looks the same", n, refused, deadlines, alone, live)
 	}
@@ -325,9 +323,21 @@ const e9ControlReserve = 10 * time.Second
 // answer that is no refusal, recorded as another call with no answer.
 func e9RecordProbe(start time.Time, now func() time.Time, control bool, p e9Prober, outer time.Time) e9OutageProbe {
 	t0 := now()
-	a := p.call(outer)
+	own := t0.Add(p.own)
+	if outer.Before(own) {
+		own = outer
+	}
+	a := p.call(own)
 	end := now()
-	return e9OutageProbe{control: control, r: a.r, late: a.r != e9AssignDeadline && end.After(outer), at: t0.Sub(start), took: end.Sub(t0), bound: outer.Sub(t0), rack: a.rack, text: a.text}
+	rec := e9OutageProbe{control: control, r: a.r, at: t0.Sub(start), took: end.Sub(t0), bound: own.Sub(t0), rack: a.rack, text: a.text}
+	switch {
+	case a.r == e9AssignDeadline && end.Before(own):
+		rec.r = e9AssignUnanswered
+		rec.text = fmt.Sprintf("a deadline answered %s before the probe's own: %s", own.Sub(end), a.text)
+	case a.r != e9AssignDeadline && end.After(own):
+		rec.late = true
+	}
+	return rec
 }
 
 // e9AwaitOutageAssigns runs the outage witness's probes under one absolute
@@ -559,9 +569,16 @@ func (s *e9ConnSet) closeAll() {
 // every connection opened so far, the failing one's included, is closed
 // before the error returns: a partial open leaves nothing open.
 func e9OpenQueues(n uint32, opened func(net.Conn), open func(qid uint32, own func(net.Conn)) error) error {
-	own := opened
+	var mine []net.Conn
+	own := func(c net.Conn) {
+		mine = append(mine, c)
+		opened(c)
+	}
 	for qid := uint32(0); qid < n; qid++ {
 		if err := open(qid, own); err != nil {
+			for _, c := range mine {
+				_ = c.Close()
+			}
 			return err
 		}
 	}
