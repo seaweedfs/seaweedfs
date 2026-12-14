@@ -793,14 +793,11 @@ func TestValidHeaderValues(t *testing.T) {
 	assert.False(t, validHeaderValues(http.Header{"Cache-Control": {"no-cache\x00"}}))
 }
 
-// TestAppendRedirectPostRawQuery checks that the success_action_redirect
-// URL keeps its own query parameters, as on AWS S3, and gets bucket, key and
-// etag added after them.
-func TestAppendRedirectPostRawQuery(t *testing.T) {
+func TestGetRedirectPostRawQueryKeepsRedirectQuery(t *testing.T) {
 	redirectURL, err := url.Parse("https://lms.example.com/api/v1/files/6/create_success?uuid=abc123&include%5B%5D=avatar")
 	assert.NoError(t, err)
 
-	redirectURL.RawQuery = appendRedirectPostRawQuery(redirectURL.RawQuery, "canvas-files", "attachments/6/a b.txt", "d41d8cd9")
+	redirectURL.RawQuery = getRedirectPostRawQuery(redirectURL.RawQuery, "canvas-files", "attachments/6/a b.txt", "d41d8cd9")
 	query := redirectURL.Query()
 
 	assert.Equal(t, "abc123", query.Get("uuid"))
@@ -811,5 +808,5 @@ func TestAppendRedirectPostRawQuery(t *testing.T) {
 	assert.True(t, strings.HasPrefix(redirectURL.RawQuery, "uuid=abc123&include%5B%5D=avatar&"),
 		"the original query must come first, unchanged: %s", redirectURL.RawQuery)
 
-	assert.Equal(t, getRedirectPostRawQuery("b", "k", "e"), appendRedirectPostRawQuery("", "b", "k", "e"))
+	assert.Equal(t, "bucket=b&etag=%22e%22&key=k", getRedirectPostRawQuery("", "b", "k", "e"))
 }
