@@ -250,7 +250,7 @@ func TestReplicationVolume_HealthyRecoveryReplacesTerminalPeerQueue(t *testing.T
 		t.Fatal("healthy recovery did not replace terminal peer queue")
 	}
 	results := make(chan peerWorkResult, 1)
-	if _, err := newQueue.enqueueWrite(LocalWrite{LBA: 0, LSN: 1, Data: make([]byte, 4096)}, results); err != nil {
+	if _, err := newQueue.enqueueWrite(context.Background(), LocalWrite{LBA: 0, LSN: 1, Data: make([]byte, 4096)}, results); err != nil {
 		t.Fatalf("replacement queue rejected write: %v", err)
 	}
 	if result := <-results; result.err != nil {
