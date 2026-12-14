@@ -59,7 +59,7 @@ func TestCSISSEStageHandle(t *testing.T) {
 	}
 	ack := proto.Clone(peer).(*filer_pb.Entry)
 	ack.Attributes.FileMode = 0600
-	w.retainAcknowledgedAttributes(path, ack, func(live, acked *filer_pb.Entry) { live.Attributes.FileMode = acked.Attributes.FileMode })
+	w.retainAcknowledgedAttributes(path, ack, ack.CommitTsNs, func(live, acked *filer_pb.Entry) { live.Attributes.FileMode = acked.Attributes.FileMode })
 	if fh.entry.Entry.Attributes.FileMode != 0600 {
 		t.Error("acknowledged chmod lost")
 	}
@@ -145,8 +145,48 @@ func TestCSISSEStageOlderAckKeepsNewerPeerMode(t *testing.T) {
 	peer.Attributes.FileMode = 0604
 	peer.CommitTsNs++
 	w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: peer, TsNs: 10001})
-	w.retainAcknowledgedAttributes(path, ack, func(live, acked *filer_pb.Entry) { live.Attributes.FileMode = acked.Attributes.FileMode })
+	w.retainAcknowledgedAttributes(path, ack, ack.CommitTsNs, func(live, acked *filer_pb.Entry) { live.Attributes.FileMode = acked.Attributes.FileMode })
 	if got := fh.entry.Entry.Attributes.FileMode; got != 0604 {
 		t.Errorf("mode %o, want the newer peer mode 604", got)
 	}
+}
+
+func TestCSISSEStageAckRevision(t *testing.T) {
+	chmod := func(e *filer_pb.Entry) fuse.Status { e.Attributes.FileMode = 0600; return fuse.OK }
+	keep := func(live, acked *filer_pb.Entry) { live.Attributes.FileMode = acked.Attributes.FileMode }
+	t.Run("staged before the commit", func(t *testing.T) {
+		w, f, _, fh, in := newSSEHandle(t)
+		path := fh.FullPath()
+		if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+			t.Fatal(code)
+		}
+		if _, code := w.saveEntryAttributes(context.Background(), path, f.stored(path), 0, chmod, keep); code != fuse.OK {
+			t.Fatal(code)
+		}
+		if got, want := fh.sseStage.base.CommitTsNs, f.stored(path).CommitTsNs; got != want {
+			t.Errorf("stage base revision %d, want the stored %d", got, want)
+		}
+		if fh.entry.Entry.Attributes.FileMode != 0600 {
+			t.Error("acknowledged chmod lost")
+		}
+	})
+	t.Run("staged after the commit", func(t *testing.T) {
+		w, f, _, fh, in := newSSEHandle(t)
+		path := fh.FullPath()
+		f.afterUpdate = func() {
+			f.afterUpdate = nil
+			if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+				t.Error(code)
+			}
+		}
+		if _, code := w.saveEntryAttributes(context.Background(), path, f.stored(path), 0, chmod, keep); code != fuse.OK {
+			t.Fatal(code)
+		}
+		if fh.sseStage == nil {
+			t.Fatal("no stage")
+		}
+		if fh.entry.Entry.Attributes.FileMode != 0600 {
+			t.Error("acknowledged chmod lost")
+		}
+	})
 }
