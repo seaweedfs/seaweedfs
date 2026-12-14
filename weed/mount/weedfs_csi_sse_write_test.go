@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/server/constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -149,6 +150,32 @@ func TestCSISSES3QuotaRetiresReflectedChargeWithoutGrowth(t *testing.T) {
 		if wfs.isOverQuotaAfter(1<<20) || !wfs.isOverQuotaAfter(1<<20+1) {
 			t.Fatalf("refresh %d: want exactly 1 MiB available", i)
 		}
+	}
+}
+
+// A volume server can heartbeat three pulses late and the master then serves
+// that usage from its cache, so a reply that soon after the settle may not
+// reflect the publication yet.
+func TestCSISSES3QuotaKeepsChargeWithinHeartbeatDelay(t *testing.T) {
+	f := &statsFiler{total: 1 << 30}
+	f.used.Store(3 << 20)
+	wfs := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, wfs, f)
+	wfs.option.Quota = 4 << 20
+	wfs.option.SSES3CSIWrite = true
+	wfs.ResetUncommittedBytes()
+	t.Cleanup(wfs.ResetUncommittedBytes)
+	wfs.checkQuotaOnce()
+	if !wfs.reserveSSEQuota(1 << 20) {
+		t.Fatal("initial reservation failed")
+	}
+	wfs.settleSSEQuota(1<<20, 1<<20)
+	wfs.quotaMu.Lock()
+	wfs.ssePublished[0].at = wfs.ssePublished[0].at.Add(-3*constants.VolumePulsePeriod - time.Second)
+	wfs.quotaMu.Unlock()
+	wfs.checkQuotaOnce()
+	if !wfs.isOverQuotaAfter(1) {
+		t.Fatal("a reply within the heartbeat delay retired the charge")
 	}
 }
 
