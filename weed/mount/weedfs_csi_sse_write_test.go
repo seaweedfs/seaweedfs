@@ -34,6 +34,7 @@ type csiSSETestFiler struct {
 	mu             sync.Mutex
 	entries        map[util.FullPath]*filer_pb.Entry
 	beforeRollback func(*filer_pb.Entry)
+	afterUpdate    func()
 	deletes        int
 	logTs          int64
 }
@@ -85,7 +86,14 @@ func (f *csiSSETestFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntry
 	defer f.mu.Unlock()
 	p := util.NewFullPath(r.Directory, r.Entry.Name)
 	ts := f.nextTsLocked()
-	f.entries[p] = proto.Clone(r.Entry).(*filer_pb.Entry)
+	stored := proto.Clone(r.Entry).(*filer_pb.Entry)
+	stored.CommitTsNs = ts
+	f.entries[p] = stored
+	if f.afterUpdate != nil {
+		f.mu.Unlock()
+		f.afterUpdate()
+		f.mu.Lock()
+	}
 	return &filer_pb.UpdateEntryResponse{
 		LogTsNs: ts,
 		MetadataEvent: &filer_pb.SubscribeMetadataResponse{
@@ -93,7 +101,7 @@ func (f *csiSSETestFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntry
 			TsNs:      ts,
 			EventNotification: &filer_pb.EventNotification{
 				OldEntry:      &filer_pb.Entry{Name: r.Entry.Name},
-				NewEntry:      proto.Clone(r.Entry).(*filer_pb.Entry),
+				NewEntry:      proto.Clone(stored).(*filer_pb.Entry),
 				NewParentPath: r.Directory,
 			},
 		},

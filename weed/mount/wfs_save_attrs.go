@@ -102,7 +102,11 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 		}
 		wfs.applySavedEntry(path, next, resp)
 		restoreNext()
-		wfs.retainAcknowledgedAttributes(path, next, retain)
+		committed := next.CommitTsNs
+		if stored := resp.GetMetadataEvent().GetEventNotification().GetNewEntry(); stored != nil {
+			committed = stored.CommitTsNs
+		}
+		wfs.retainAcknowledgedAttributes(path, next, committed, retain)
 		return next, fuse.OK
 	}
 	return nil, fuse.Status(syscall.EAGAIN)
@@ -125,7 +129,8 @@ func mapIdsToFiler(entry *filer_pb.Entry, toFiler func(uid, gid uint32) (uint32,
 // only the acknowledged attribute delta there, so the next content flush
 // cannot undo a successful syscall. Do not recheck CREATE/REPLACE or WORM:
 // those preconditions were already validated by the acknowledged mutation.
-func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb.Entry, retain func(live, acked *filer_pb.Entry)) {
+// committed is the revision the filer stored, which acked does not carry.
+func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb.Entry, committed int64, retain func(live, acked *filer_pb.Entry)) {
 	inode, found := wfs.inodeToPath.GetInode(path)
 	if !found {
 		return
@@ -148,12 +153,13 @@ func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb
 	if acked.GetAttributes().GetInode() != 0 && live.GetAttributes().GetInode() != acked.GetAttributes().GetInode() {
 		return
 	}
-	if stage := fh.sseStage; stage != nil && acked.CommitTsNs != 0 && stage.base.CommitTsNs > acked.CommitTsNs {
+	if stage := fh.sseStage; stage != nil && committed != 0 && stage.base.CommitTsNs > committed {
 		return // a newer peer entry is already installed
 	}
 	retain(live, acked)
-	if stage := fh.sseStage; stage != nil && sameEntryContent(acked, stage.base) && sameContentFile(acked, stage.base) && acked.CommitTsNs > stage.base.CommitTsNs {
+	if stage := fh.sseStage; stage != nil && sameEntryContent(acked, stage.base) && sameContentFile(acked, stage.base) && committed > stage.base.CommitTsNs {
 		stage.base = proto.Clone(acked).(*filer_pb.Entry)
+		stage.base.CommitTsNs = committed
 	}
 }
 
