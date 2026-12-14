@@ -73,7 +73,7 @@ func NewSSES3Reader(ctx context.Context, bucketPath string, endpoint string) (*S
 // directory. Check the physical path and the final logical S3 key because
 // version entries on the filer can resolve to a different key.
 func NewSSES3ReaderForMount(ctx context.Context, bucketsPath, mountPath, endpoint string) (*SSES3Reader, error) {
-	if !path.IsAbs(bucketsPath) || !path.IsAbs(mountPath) || path.Clean(mountPath) != mountPath {
+	if !path.IsAbs(bucketsPath) || !path.IsAbs(mountPath) || path.Clean(mountPath) != mountPath || strings.ContainsRune(mountPath, '\\') {
 		return nil, errors.New("SSE-S3 requires a canonical absolute mount path")
 	}
 	root := path.Clean(bucketsPath)
