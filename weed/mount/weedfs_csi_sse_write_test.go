@@ -34,6 +34,7 @@ type csiSSETestFiler struct {
 	mu             sync.Mutex
 	entries        map[util.FullPath]*filer_pb.Entry
 	failLookup     atomic.Bool
+	beforeLookup   func()
 	beforeRollback func(*filer_pb.Entry)
 	beforeRename   func()
 	afterUpdate    func()
@@ -116,6 +117,9 @@ func (f *csiSSETestFiler) UpdateEntry(_ context.Context, r *filer_pb.UpdateEntry
 }
 
 func (f *csiSSETestFiler) LookupDirectoryEntry(_ context.Context, r *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if f.beforeLookup != nil {
+		f.beforeLookup()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failLookup.Load() {
