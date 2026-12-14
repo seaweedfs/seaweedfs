@@ -54,7 +54,9 @@ func TestGatewayEncryptedReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		_, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+		cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		_, err := client.DeleteObject(cleanup, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
 		if err != nil {
 			t.Errorf("clean up test object: %v", err)
 		}
@@ -221,7 +223,9 @@ func TestGatewayMountedCollectionWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
-		if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key}); err != nil {
+		cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		if _, err := client.DeleteObject(cleanup, &s3.DeleteObjectInput{Bucket: &bucket, Key: &key}); err != nil {
 			t.Error(err)
 		}
 	}()
