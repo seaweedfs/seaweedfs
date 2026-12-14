@@ -15,9 +15,11 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/server/constants"
@@ -688,4 +690,67 @@ func TestCSISSES3DirtyQuotaSurvivesRefresh(t *testing.T) {
 		t.Fatal("published and still-dirty growth must both count")
 	}
 	wfs.settleSSEQuota(924, 0)
+}
+
+func TestCSISSES3MultiWriteIsLinearON(t *testing.T) {
+	wfs, _, gw := newCSISSES3TestMount(t)
+
+	var createOut fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "linear.bin", &createOut); code != fuse.OK {
+		t.Fatalf("Create = %v", code)
+	}
+	// Count only requests from buffered writes.
+	gw.getCalls.Store(0)
+	gw.postCalls.Store(0)
+
+	const (
+		chunkSize = 4096
+		numChunks = 512 // 2 MiB total in 4 KiB writes
+		totalSize = chunkSize * numChunks
+	)
+	payload := make([]byte, totalSize)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < numChunks; i++ {
+		off := uint64(i * chunkSize)
+		if n, code := wfs.Write(nil, &fuse.WriteIn{
+			InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+			Fh:       createOut.Fh,
+			Offset:   off,
+			Size:     chunkSize,
+		}, payload[off:off+chunkSize]); code != fuse.OK || n != chunkSize {
+			t.Fatalf("Write chunk %d = (%d, %v)", i, n, code)
+		}
+	}
+
+	// All 512 buffered writes must issue ZERO S3 GETs and ZERO S3 POSTs.
+	if gets, posts := gw.getCalls.Load(), gw.postCalls.Load(); gets != 0 || posts != 0 {
+		t.Fatalf("during 512 staged writes: gets=%d posts=%d, want 0/0", gets, posts)
+	}
+
+	// GetAttr and Read on the open handle before Flush must reflect staged writes.
+	var attrOut fuse.AttrOut
+	if code := wfs.GetAttr(nil, &fuse.GetAttrIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}}, &attrOut); code != fuse.OK {
+		t.Fatalf("GetAttr before Flush = %v", code)
+	}
+	if attrOut.Size != totalSize {
+		t.Fatalf("GetAttr size before Flush = %d, want %d", attrOut.Size, totalSize)
+	}
+	sample := make([]byte, 512)
+	const sampleOff = 1<<20 + 123
+	res, status := wfs.Read(nil, &fuse.ReadIn{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+		Fh:       createOut.Fh,
+		Offset:   sampleOff,
+		Size:     uint32(len(sample)),
+	}, sample)
+	if status != fuse.OK {
+		t.Fatalf("Read before Flush = %v", status)
+	}
+	gotSample, _ := res.Bytes(sample)
+	if !bytes.Equal(gotSample, payload[sampleOff:sampleOff+len(sample)]) {
+		t.Fatal("Read before Flush did not return staged bytes")
+	}
+	wfs.ReleaseHandle(FileHandleId(createOut.Fh))
 }
