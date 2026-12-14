@@ -2258,6 +2258,7 @@ func TestNodePublish_BindMountsAndIsIdempotent(t *testing.T) {
 	staging := t.TempDir()
 	target := filepath.Join(t.TempDir(), "pod-target")
 	recordStaged(t, ns, staging, transportISCSI, "iqn.2026-05.example.v3:v1", "1")
+	mm.mounted[staging] = true
 
 	_, err := ns.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
 		VolumeId:          "v1",

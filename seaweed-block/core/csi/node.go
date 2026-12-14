@@ -1052,6 +1052,15 @@ func (s *NodeServer) NodePublishVolume(ctx context.Context, req *csipb.NodePubli
 		return nil, err
 	}
 	defer unlock()
+	// The retained state and the record say where the volume was staged, not
+	// that it is mounted there now.
+	stagingMounted, err := s.mountUtil.IsMounted(ctx, stagingPath)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "check staging mount: %v", err)
+	}
+	if !stagingMounted {
+		return nil, status.Errorf(codes.FailedPrecondition, "staging path %q of volume %s is not mounted; stage the volume first", stagingPath, volumeID)
+	}
 	if _, _, err := s.mountedIdentity(ctx, volumeID, stagingPath, req.GetVolumeContext(), req.GetPublishContext()); err != nil {
 		return nil, err
 	}
