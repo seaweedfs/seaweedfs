@@ -3,16 +3,30 @@ package s3api
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestMountSSES3CollectionAssertion(t *testing.T) {
@@ -251,4 +265,418 @@ func TestMountSSES3ZeroByteVerifiesCollection(t *testing.T) {
 			}
 		})
 	}
+}
+
+type sseS3RoundTripVolume struct {
+	server *httptest.Server
+	addr   string
+	mu     sync.Mutex
+	chunks map[string][]byte
+}
+
+func startSSES3RoundTripVolume(t *testing.T) *sseS3RoundTripVolume {
+	t.Helper()
+	v := &sseS3RoundTripVolume{chunks: map[string][]byte{}}
+	v.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fid := strings.TrimPrefix(r.URL.Path, "/")
+		switch r.Method {
+		case http.MethodPost, http.MethodPut:
+			var payload []byte
+			if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+				mr, err := r.MultipartReader()
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				part, err := mr.NextPart()
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				payload, err = io.ReadAll(part)
+				if err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+			} else {
+				var err error
+				payload, err = io.ReadAll(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+			}
+			v.mu.Lock()
+			v.chunks[fid] = payload
+			v.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"size":%d}`, len(payload))
+		case http.MethodGet:
+			v.mu.Lock()
+			data, ok := v.chunks[fid]
+			v.mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if rg := r.Header.Get("Range"); rg != "" {
+				var start, end int
+				if _, err := fmt.Sscanf(rg, "bytes=%d-%d", &start, &end); err == nil {
+					if start < 0 || start >= len(data) {
+						w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+						return
+					}
+					if end >= len(data) {
+						end = len(data) - 1
+					}
+					slice := data[start : end+1]
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+					w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(slice)
+					return
+				}
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case http.MethodDelete:
+			v.mu.Lock()
+			delete(v.chunks, fid)
+			v.mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(v.server.Close)
+	v.addr = strings.TrimPrefix(v.server.URL, "http://")
+	return v
+}
+
+func (v *sseS3RoundTripVolume) stored(fid string) []byte {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return bytes.Clone(v.chunks[fid])
+}
+
+type sseS3RoundTripFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	volume             *sseS3RoundTripVolume
+	assignedCollection string
+	mu                 sync.Mutex
+	entries            map[string]*filer_pb.Entry
+	nextKey            uint64
+	assignBarrier      chan struct{}
+	barrierRemaining   int
+}
+
+func newSSES3RoundTripFiler(vol *sseS3RoundTripVolume, collection string) *sseS3RoundTripFiler {
+	return &sseS3RoundTripFiler{
+		volume:             vol,
+		assignedCollection: collection,
+		entries: map[string]*filer_pb.Entry{
+			"/buckets/b": {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0o40755}},
+		},
+	}
+}
+
+func (f *sseS3RoundTripFiler) AssignVolume(ctx context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	f.mu.Lock()
+	f.nextKey++
+	fid := fmt.Sprintf("3,%08x01", f.nextKey)
+	barrier := f.assignBarrier
+	if barrier != nil {
+		f.barrierRemaining--
+	}
+	if barrier != nil && f.barrierRemaining == 0 {
+		close(barrier)
+		f.assignBarrier = nil
+	}
+	f.mu.Unlock()
+	if barrier != nil {
+		select {
+		case <-barrier:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return &filer_pb.AssignVolumeResponse{
+		FileId:     fid,
+		Count:      1,
+		Location:   &filer_pb.Location{Url: f.volume.addr, PublicUrl: f.volume.addr},
+		Collection: f.assignedCollection,
+	}, nil
+}
+
+func (f *sseS3RoundTripFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	locs := make(map[string]*filer_pb.Locations, len(req.VolumeIds))
+	for _, vid := range req.VolumeIds {
+		locs[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: f.volume.addr, PublicUrl: f.volume.addr}}}
+	}
+	return &filer_pb.LookupVolumeResponse{LocationsMap: locs}, nil
+}
+
+func (f *sseS3RoundTripFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	full := path.Join(req.Directory, req.Name)
+	e := f.entries[full]
+	if e == nil {
+		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: proto.Clone(e).(*filer_pb.Entry)}, nil
+}
+
+func (f *sseS3RoundTripFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	full := path.Join(req.Directory, req.Entry.Name)
+	stored := f.entries[full]
+	for _, c := range req.GetCondition().GetClauses() {
+		switch c.Kind {
+		case filer_pb.WriteCondition_IF_NOT_EXISTS:
+			if stored != nil {
+				return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+			}
+		case filer_pb.WriteCondition_IF_ENTRY_EQUAL:
+			if !proto.Equal(c.ExpectedEntry, stored) {
+				return &filer_pb.CreateEntryResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+			}
+		}
+	}
+	f.entries[full] = proto.Clone(req.Entry).(*filer_pb.Entry)
+	return &filer_pb.CreateEntryResponse{LogTsNs: 1}, nil
+}
+
+func (f *sseS3RoundTripFiler) entry(fullPath string) *filer_pb.Entry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.entries[fullPath]; e != nil {
+		return proto.Clone(e).(*filer_pb.Entry)
+	}
+	return nil
+}
+
+func (f *sseS3RoundTripFiler) seed(fullPath string, e *filer_pb.Entry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.entries[fullPath] = proto.Clone(e).(*filer_pb.Entry)
+}
+
+func responseETag(h http.Header) string {
+	if v := h.Get("ETag"); v != "" {
+		return v
+	}
+	if vals := h["ETag"]; len(vals) > 0 {
+		return vals[0]
+	}
+	return ""
+}
+
+func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
+	prevKeyManager := globalSSES3KeyManager
+	globalSSES3KeyManager = NewSSES3KeyManager()
+	globalSSES3KeyManager.superKey = make([]byte, 32)
+	for i := range globalSSES3KeyManager.superKey {
+		globalSSES3KeyManager.superKey[i] = byte(i + 7)
+	}
+	t.Cleanup(func() {
+		globalSSES3KeyManager = prevKeyManager
+	})
+
+	vol := startSSES3RoundTripVolume(t)
+	fakeFiler := newSSES3RoundTripFiler(vol, "tenant-a")
+	s3a := newPutTestServer(t, startFakeFiler(t, fakeFiler))
+	s3a.option.MaxMB = 1
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.readerCache = filer.NewReaderCache(8, (*chunk_cache.TieredChunkCache)(nil), s3a.filerClient.GetLookupFileIdFunction(), s3a.filerClient)
+	authUser := &Identity{Name: "csi-writer", Account: &AccountAdmin}
+
+	doMountUpload := func(object string, body []byte, ifMatch string, inode uint64) *httptest.ResponseRecorder {
+		target := "/b/" + object + "?weed-mount-sse-s3=tenant-a"
+		if inode != 0 {
+			target += "&weed-mount-inode=" + strconv.FormatUint(inode, 10)
+		}
+		req := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(body))
+		req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": object})
+		req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), authUser))
+		req.Header.Set(s3_constants.AmzServerSideEncryption, s3_constants.SSEAlgorithmAES256)
+		sum := sha256.Sum256(body)
+		req.Header.Set("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(sum[:]))
+		if ifMatch == "" {
+			req.Header.Set("If-None-Match", "*")
+		} else {
+			req.Header.Set("If-Match", ifMatch)
+		}
+		rec := httptest.NewRecorder()
+		s3a.putMountSSES3Object(rec, req)
+		return rec
+	}
+
+	doGet := func(object, rangeHeader string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/b/"+object, nil)
+		req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": object})
+		if rangeHeader != "" {
+			req.Header.Set("Range", rangeHeader)
+		}
+		rec := httptest.NewRecorder()
+		s3a.GetObjectHandler(rec, req)
+		return rec
+	}
+
+	doHead := func(object string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodHead, "/b/"+object, nil)
+		req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": object})
+		rec := httptest.NewRecorder()
+		s3a.HeadObjectHandler(rec, req)
+		return rec
+	}
+
+	for _, tc := range []struct {
+		name       string
+		object     string
+		size       int
+		wantChunks int
+		rangeStart int
+		rangeEnd   int
+	}{
+		{"empty object", "alice/empty.bin", 0, 0, -1, -1},
+		{"single chunk encrypted", "alice/small.bin", 4096, 1, 17, 512},
+		{"multi chunk encrypted across 1MiB boundary", "alice/multi.bin", 17<<20 + 65537, 18, 1<<20 - 128, 1<<20 + 127},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plaintext := make([]byte, tc.size)
+			if tc.size > 0 {
+				if _, err := rand.Read(plaintext); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if tc.wantChunks >= 4 {
+				// Release four concurrent assignments together to exercise the
+				// gateway callback under the race detector.
+				fakeFiler.mu.Lock()
+				fakeFiler.assignBarrier = make(chan struct{})
+				fakeFiler.barrierRemaining = 4
+				fakeFiler.mu.Unlock()
+			}
+			putRec := doMountUpload(tc.object, plaintext, "", 0)
+			if putRec.Code != http.StatusOK {
+				t.Fatalf("mount upload status = %d, want 200 (body=%s)", putRec.Code, putRec.Body.String())
+			}
+			etag := responseETag(putRec.Header())
+			if etag == "" || putRec.Header().Get(s3_constants.AmzServerSideEncryption) != s3_constants.SSEAlgorithmAES256 {
+				t.Fatalf("unexpected upload headers: ETag=%q SSE=%q", etag, putRec.Header().Get(s3_constants.AmzServerSideEncryption))
+			}
+
+			storedEntry := fakeFiler.entry("/buckets/b/" + tc.object)
+			if storedEntry == nil {
+				t.Fatal("uploaded entry missing from filer")
+			}
+			if len(storedEntry.Chunks) != tc.wantChunks {
+				t.Fatalf("chunk count = %d, want %d", len(storedEntry.Chunks), tc.wantChunks)
+			}
+			for _, ch := range storedEntry.Chunks {
+				if ch.SseType != filer_pb.SSEType_SSE_S3 || len(ch.SseMetadata) == 0 {
+					t.Fatalf("chunk %s missing SSE-S3 metadata: type=%v", ch.GetFileIdString(), ch.SseType)
+				}
+				cipherBytes := vol.stored(ch.GetFileIdString())
+				plainSlice := plaintext[ch.Offset : ch.Offset+int64(ch.Size)]
+				if len(cipherBytes) != len(plainSlice) {
+					t.Fatalf("chunk %s ciphertext len = %d, want %d", ch.GetFileIdString(), len(cipherBytes), len(plainSlice))
+				}
+				if len(plainSlice) > 0 && bytes.Equal(cipherBytes, plainSlice) {
+					t.Fatalf("chunk %s stored plaintext instead of SSE-S3 ciphertext", ch.GetFileIdString())
+				}
+			}
+
+			headRec := doHead(tc.object)
+			if headRec.Code != http.StatusOK ||
+				responseETag(headRec.Header()) != etag ||
+				headRec.Header().Get(s3_constants.AmzServerSideEncryption) != s3_constants.SSEAlgorithmAES256 ||
+				headRec.Header().Get("Content-Length") != strconv.Itoa(tc.size) {
+				t.Fatalf("HEAD mismatch: status=%d ETag=%q SSE=%q len=%q",
+					headRec.Code, responseETag(headRec.Header()), headRec.Header().Get(s3_constants.AmzServerSideEncryption), headRec.Header().Get("Content-Length"))
+			}
+
+			getRec := doGet(tc.object, "")
+			if getRec.Code != http.StatusOK {
+				t.Fatalf("GET status = %d, want 200 (body=%s)", getRec.Code, getRec.Body.String())
+			}
+			if getRec.Header().Get(s3_constants.AmzServerSideEncryption) != s3_constants.SSEAlgorithmAES256 || responseETag(getRec.Header()) != etag {
+				t.Fatalf("GET headers mismatch: SSE=%q ETag=%q", getRec.Header().Get(s3_constants.AmzServerSideEncryption), responseETag(getRec.Header()))
+			}
+			if !bytes.Equal(getRec.Body.Bytes(), plaintext) {
+				t.Fatalf("decrypted full GET mismatch: got %d bytes, want %d", getRec.Body.Len(), len(plaintext))
+			}
+
+			if tc.rangeStart >= 0 {
+				rangeHdr := fmt.Sprintf("bytes=%d-%d", tc.rangeStart, tc.rangeEnd)
+				rangeRec := doGet(tc.object, rangeHdr)
+				if rangeRec.Code != http.StatusPartialContent {
+					t.Fatalf("Range GET (%s) status = %d, want 206 (body=%s)", rangeHdr, rangeRec.Code, rangeRec.Body.String())
+				}
+				wantSlice := plaintext[tc.rangeStart : tc.rangeEnd+1]
+				if !bytes.Equal(rangeRec.Body.Bytes(), wantSlice) {
+					t.Fatalf("decrypted Range GET (%s) mismatch: got %d bytes, want %d", rangeHdr, rangeRec.Body.Len(), len(wantSlice))
+				}
+			}
+		})
+	}
+
+	t.Run("conditional replacement preserves POSIX attributes and decrypts new bytes", func(t *testing.T) {
+		const object = "alice/posix.bin"
+		const fullPath = "/buckets/b/" + object
+		seedEntry := &filer_pb.Entry{
+			Name: "posix.bin",
+			Attributes: &filer_pb.FuseAttributes{
+				Uid: 1000, Gid: 100, Inode: 42, FileMode: 0o106640, Crtime: 111, CrtimeNs: 222,
+			},
+			Extended: map[string][]byte{
+				"xattr-user.label":          []byte("keep-me"),
+				"xattr-security.capability": []byte("strip-me"),
+			},
+		}
+		fakeFiler.seed(fullPath, seedEntry)
+		initialETag := objectETag(seedEntry)
+
+		// Wrong inode must be rejected with 412.
+		if rec := doMountUpload(object, []byte("bad-inode"), initialETag, 99); rec.Code != http.StatusPreconditionFailed {
+			t.Fatalf("wrong inode status = %d, want 412", rec.Code)
+		}
+
+		v1 := []byte("first encrypted revision")
+		rec1 := doMountUpload(object, v1, initialETag, 42)
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("v1 replacement status = %d (body=%s)", rec1.Code, rec1.Body.String())
+		}
+		etag1 := responseETag(rec1.Header())
+
+		// Stale ETag must be rejected with 412.
+		if rec := doMountUpload(object, []byte("stale"), initialETag, 42); rec.Code != http.StatusPreconditionFailed {
+			t.Fatalf("stale If-Match status = %d, want 412", rec.Code)
+		}
+
+		v2 := []byte("second encrypted revision with different length")
+		rec2 := doMountUpload(object, v2, etag1, 42)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("v2 replacement status = %d (body=%s)", rec2.Code, rec2.Body.String())
+		}
+
+		getRec := doGet(object, "")
+		if getRec.Code != http.StatusOK || !bytes.Equal(getRec.Body.Bytes(), v2) {
+			t.Fatalf("GET after replacement: status=%d body=%q, want %q", getRec.Code, getRec.Body.String(), v2)
+		}
+
+		updated := fakeFiler.entry(fullPath)
+		a := updated.GetAttributes()
+		if a.GetUid() != 1000 || a.GetGid() != 100 || a.GetInode() != 42 ||
+			a.GetFileMode() != 0o100640 || a.GetCrtime() != 111 || a.GetCrtimeNs() != 222 ||
+			string(updated.Extended["xattr-user.label"]) != "keep-me" ||
+			updated.Extended["xattr-security.capability"] != nil {
+			t.Fatalf("POSIX attributes not preserved correctly: attrs=%+v ext=%v", a, updated.Extended)
+		}
+	})
 }
