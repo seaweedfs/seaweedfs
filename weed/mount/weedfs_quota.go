@@ -199,6 +199,10 @@ func (wfs *WFS) checkQuotaOnce() {
 
 	if err != nil {
 		glog.Warningf("read quota usage: %v", err)
+		// A first statfs held behind this poll answers now, as after its own failed poll.
+		wfs.stats.Lock()
+		wfs.stats.markRefreshedLocked()
+		wfs.stats.Unlock()
 	}
 }
 

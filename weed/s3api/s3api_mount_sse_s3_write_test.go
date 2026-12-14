@@ -930,8 +930,8 @@ func TestMountSSES3CommitStamp(t *testing.T) {
 	if mountCommitTime(r) != 10 {
 		t.Fatal("missing fallback")
 	}
-	r.MetadataEvent = &filer_pb.SubscribeMetadataResponse{TsNs: 20}
+	r.MetadataEvent = &filer_pb.SubscribeMetadataResponse{TsNs: 30, MutationTsNs: 20}
 	if mountCommitTime(r) != 20 {
-		t.Fatal("used pre-write fence")
+		t.Fatal("did not use the mutation stamp")
 	}
 }
