@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 func TestCSISSEFlushRecovery(t *testing.T) {
@@ -198,5 +199,48 @@ func TestCSISSERefusedFlushResendsAfterRecovery(t *testing.T) {
 	}
 	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abc" {
 		t.Fatalf("published %q", data)
+	}
+}
+
+func TestCSISSEReconciledConflictRetiresStage(t *testing.T) {
+	for _, confirmed := range []bool{false, true} {
+		w, f, g, fh, in := newSSEHandle(t)
+		path := fh.FullPath()
+		sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+		if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+			t.Fatal(st)
+		}
+		if confirmed {
+			f.failLookup.Store(true)
+		} else {
+			g.mu.Lock()
+			g.failPUT = http.StatusServiceUnavailable
+			g.mu.Unlock()
+		}
+		if sync() == fuse.OK {
+			t.Fatal("unconfirmed flush succeeded")
+		}
+		f.failLookup.Store(false)
+		peer := f.stored(path)
+		peer.CommitTsNs += 10
+		peer.Content = []byte("peer bytes")
+		peer.Chunks = nil
+		peer.Attributes.FileSize = uint64(len(peer.Content))
+		delete(peer.Extended, s3_constants.MountSSES3UploadKey)
+		f.put(path, peer)
+		want := fuse.Status(syscall.ESTALE)
+		if confirmed {
+			want = fuse.OK
+		}
+		if st := sync(); st != want {
+			t.Fatalf("confirmed=%v: flush = %v, want %v", confirmed, st, want)
+		}
+		if st := sync(); st != want {
+			t.Fatalf("confirmed=%v: second flush = %v, want %v", confirmed, st, want)
+		}
+		if fh.hasDirtySSEStage() || fh.entry.Entry.Attributes.FileSize != peer.Attributes.FileSize {
+			t.Fatalf("confirmed=%v: stage kept or handle size %d, want the peer's %d", confirmed, fh.entry.Entry.Attributes.FileSize, peer.Attributes.FileSize)
+		}
+		w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
 	}
 }

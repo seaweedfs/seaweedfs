@@ -73,7 +73,7 @@ func (wfs *WFS) abortCSIStageLocked(ctx context.Context, fh *FileHandle, status 
 	}
 	fh.sseStage = nil
 	fh.entryLock.Unlock()
-	wfs.finishCSIStage(stage, false)
+	wfs.finishCSIStage(stage, stage.acceptedETag != "")
 	wfs.invalidateOpenMtimeCache(fh.inode)
 }
 
@@ -359,6 +359,9 @@ func (wfs *WFS) publishCSIStage(ctx context.Context, path util.FullPath, stage *
 func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path util.FullPath, dirPath string, stage *sseCSIStage, newETag string) fuse.Status {
 	stage.acceptedETag = newETag
 	ack, version, err := wfs.lookupFilerEntry(ctx, path)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return fuse.Status(syscall.ESTALE)
+	}
 	if err != nil {
 		return fuse.EIO
 	}
@@ -421,28 +424,38 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var st fuse.Status
 	if stage.uploadID != "" {
-		return wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, stage.acceptedETag)
+		st = wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, stage.acceptedETag)
+	} else {
+		etag, err := wfs.publishCSIStage(ctx, path, stage)
+		var respErr *smithyhttp.ResponseError
+		switch {
+		case err == nil:
+			st = wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, etag)
+		case isClientRejectedS3Error(err):
+			wfs.abortCSIStageLocked(ctx, fh, csiEncryptedWriteError(err))
+			return fh.sseWriteErr
+		case errors.As(err, &respErr) && respErr.HTTPStatusCode() < 500:
+			// Refused before any commit, so the next flush sends it again.
+			stage.uploadID = ""
+			return csiEncryptedWriteError(err)
+		default:
+			// A transport error or 5xx can arrive after commit.
+			if st = wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, ""); st == fuse.EIO {
+				return csiEncryptedWriteError(err)
+			}
+		}
 	}
-	etag, err := wfs.publishCSIStage(ctx, path, stage)
-	if err == nil {
-		return wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, etag)
+	if st == fuse.Status(syscall.ESTALE) {
+		// The owner holds another revision, so it can never confirm this
+		// publication. One the gateway accepted was committed before it.
+		if stage.acceptedETag != "" {
+			st = fuse.OK
+		}
+		wfs.abortCSIStageLocked(ctx, fh, st)
 	}
-	if isClientRejectedS3Error(err) {
-		wfs.abortCSIStageLocked(ctx, fh, csiEncryptedWriteError(err))
-		return fh.sseWriteErr
-	}
-	var respErr *smithyhttp.ResponseError
-	if errors.As(err, &respErr) && respErr.HTTPStatusCode() < 500 {
-		// Refused before any commit, so the next flush sends it again.
-		stage.uploadID = ""
-		return csiEncryptedWriteError(err)
-	}
-	// A transport error or 5xx can arrive after commit.
-	if st := wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, ""); st == fuse.OK {
-		return st
-	}
-	return csiEncryptedWriteError(err)
+	return st
 }
 
 // flushOpenCSIHandle flushes any dirty staged SSE-S3 writes on inode before
