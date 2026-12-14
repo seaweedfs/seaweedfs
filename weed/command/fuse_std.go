@@ -408,10 +408,11 @@ func waitForMountChild(ready <-chan os.Signal, child *os.Process) int {
 	case <-ready:
 		return 0
 	case status := <-exited:
+		// the ready signal may still be in flight when the child exits right after sending it
 		select {
 		case <-ready:
 			return 0
-		default:
+		case <-time.After(time.Second):
 		}
 		fmt.Fprintf(os.Stderr, "mount process %d exited before the mount was ready\n", child.Pid)
 		return status

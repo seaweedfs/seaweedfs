@@ -115,6 +115,15 @@ func TestWaitForMountChild(t *testing.T) {
 		}
 	})
 
+	t.Run("child signals ready then exits", func(t *testing.T) {
+		ready := make(chan os.Signal, 1)
+		signal.Notify(ready, syscall.SIGUSR1)
+		defer signal.Stop(ready)
+		if got := waitForMountChild(ready, start(t, "kill -USR1 $PPID; exit 3")); got != 0 {
+			t.Fatalf("exit status = %d, want 0", got)
+		}
+	})
+
 	t.Run("child fails before ready", func(t *testing.T) {
 		if got := waitForMountChild(make(chan os.Signal), start(t, "exit 3")); got != 3 {
 			t.Fatalf("exit status = %d, want 3", got)
