@@ -3,6 +3,7 @@ package csi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -285,6 +286,41 @@ func TestUnstageWhoseUnmountFailsKeepsSessionsPathsAndRecord(t *testing.T) {
 			}
 			if _, state, _ := ns.state.read("v1"); state != recordValid {
 				t.Fatalf("record state %v after a failed unstage, want valid", state)
+			}
+		})
+	}
+}
+
+func TestPublishNeedsTheStagingPathMountedEvenWithARecord(t *testing.T) {
+	for _, mounted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("staging mounted=%v", mounted), func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			staging := t.TempDir()
+			if err := ns.state.write(nodeRecord{VolumeID: "v1", Transport: transportNVMe, Target: stateV1NQN,
+				StagingPath: staging, ReplicationFactor: "1"}); err != nil {
+				t.Fatal(err)
+			}
+			mm.mounted[staging] = mounted
+			target := filepath.Join(t.TempDir(), "target")
+			_, err := ns.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
+				VolumeId: "v1", StagingTargetPath: staging, TargetPath: target,
+				VolumeCapability: testVolumeCapability(), VolumeContext: map[string]string{"replicationFactor": "1"},
+			})
+			bound := false
+			for _, c := range mm.calls {
+				if strings.HasPrefix(c, "bindmount:") {
+					bound = true
+				}
+			}
+			if mounted {
+				if err != nil || !bound {
+					t.Fatalf("publish of a mounted staging: err=%v bound=%v", err, bound)
+				}
+				return
+			}
+			if status.Code(err) != codes.FailedPrecondition || bound {
+				t.Fatalf("publish of an unmounted staging: err=%v bound=%v, want FailedPrecondition and no bind", err, bound)
 			}
 		})
 	}
