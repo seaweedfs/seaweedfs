@@ -85,7 +85,8 @@ func (r *SSES3Reader) putFileWithPlacement(ctx context.Context, mountRoot, fullP
 	} else {
 		req.IfMatch = aws.String(previousETag)
 	}
-	var opt []func(*s3.Options)
+	// Do not replay a conditional mutation after an ambiguous response.
+	opt := []func(*s3.Options){func(o *s3.Options) { o.RetryMaxAttempts = 1 }}
 	if collection != "" {
 		// Use a fixed checksum header; the SDK's optional aws-chunked
 		// trailer mode is a different wire protocol from this operation.
@@ -103,8 +104,6 @@ func (r *SSES3Reader) putFileWithPlacement(ctx context.Context, mountRoot, fullP
 		req.ChecksumSHA256 = aws.String(base64.StdEncoding.EncodeToString(checksum.Sum(nil)))
 		opt = append(opt, func(o *s3.Options) {
 			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
-			// Do not replay a conditional mutation after an ambiguous response.
-			o.RetryMaxAttempts = 1
 			o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
 				return stack.Build.Add(middleware.BuildMiddlewareFunc("MountSSES3Collection", func(ctx context.Context, in middleware.BuildInput, next middleware.BuildHandler) (middleware.BuildOutput, middleware.Metadata, error) {
 					request, ok := in.Request.(*smithyhttp.Request)
