@@ -134,6 +134,7 @@ core/csi/linux_util.go	realISCSIUtil.GetMultipathDeviceByIQN	time.After	1	per-ca
 core/csi/linux_util.go	refreshMultipathMaps	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
 core/csi/linux_util.go	iscsiMultipathDeviceForIQN	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
 core/csi/linux_util.go	realNVMeUtil.GetDeviceByNQN	time.After	1	per-call	NONE: no model row maps this file yet	one NVMe device discovery wait
+core/csi/node.go	NodeServer.reconcileOneMountedNVMeVolume	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one mounted NVMe reconnect pass; gives the volume lock back if the kernel hangs
 core/csi/node.go	NodeServer.waitForNVMePathsConnected	time.NewTimer	1	per-call	NONE: no model row maps this file yet	one bounded wait
 core/csi/node.go	NodeServer.reportCSIReattachObserved	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
 core/csi/node.go	NodeServer.waitForISCSIMultipathPublishContext	time.NewTimer	1	per-call	NONE: no model row maps this file yet	one bounded wait

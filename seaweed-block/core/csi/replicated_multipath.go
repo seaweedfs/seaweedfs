@@ -3,6 +3,7 @@ package csi
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -108,6 +109,10 @@ func (s *NodeServer) checkMountedReplicatedPaths(ctx context.Context, volumeID, 
 			if p.Addr == "" && p.Controller == "" {
 				return refuseMountedUnprovenInventory(volumeID, replicationFactor, errors.New("an NVMe path could not be identified"))
 			}
+		}
+		// Every entry is counted; a single one must also be live.
+		if len(list) == 1 && list[0].State != "live" {
+			return refuseMountedUnprovenInventory(volumeID, replicationFactor, errors.New("the only NVMe path is not live (state "+strconv.Quote(list[0].State)+")"))
 		}
 		paths = len(list)
 	default:

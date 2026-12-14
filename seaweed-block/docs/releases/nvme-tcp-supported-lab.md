@@ -793,6 +793,14 @@ None of them changes a claim on this page.
 
 ## Representative Release Smoke
 
+> **Withdrawn in v1.1.4.** The steps below enable `--stage2-multipath` for an
+> RF=2 volume. `generate-helm-values`, the chart and the CSI plugin now refuse
+> stage-2 multipath for any volume whose replication factor is not 1: host
+> multipath across replicas can lose acknowledged writes after an unplanned
+> failover (see known issue 7 in `replicated-volumes-preview.md`). The
+> matching gate, `scripts/run-phase117-nvme-release-image-smoke-gate.sh`, now
+> exits 2 with a withdrawn status. Kept for the record only.
+
 When matching release images exist, the smoke should use the exact image pair:
 
 ```text
