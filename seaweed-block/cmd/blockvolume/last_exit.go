@@ -179,21 +179,23 @@ func writeLastExit(path string, data []byte, deadline time.Time) error {
 func exitRecords(f flags, stderr io.Writer, write func(string, []byte, time.Time) error) func(workspaceExit) <-chan struct{} {
 	var mu sync.Mutex
 	var previous <-chan struct{}
-	sequenced := func(path string, data []byte, deadline time.Time) error {
+	return func(out workspaceExit) <-chan struct{} {
+		// The place in the order is taken here, when the outcome is issued,
+		// not when its writer goroutine starts.
 		mu.Lock()
 		after, mine := previous, make(chan struct{})
 		previous = mine
 		mu.Unlock()
-		defer close(mine)
-		if after != nil {
-			<-after // never past the process: the diagnostics' budget bounds the exit
+		sequenced := func(path string, data []byte, deadline time.Time) error {
+			defer close(mine)
+			if after != nil {
+				<-after // never past the process: the diagnostics' budget bounds the exit
+			}
+			if !time.Now().Before(deadline) {
+				return fmt.Errorf("last-exit diagnostic deadline: the previous record write had not returned")
+			}
+			return write(path, data, deadline)
 		}
-		if !time.Now().Before(deadline) {
-			return fmt.Errorf("last-exit diagnostic deadline: the previous record write had not returned")
-		}
-		return write(path, data, deadline)
-	}
-	return func(out workspaceExit) <-chan struct{} {
 		return beginExitDiagnosticsUsing(f, out, stderr, sequenced)
 	}
 }

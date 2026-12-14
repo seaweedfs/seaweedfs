@@ -48,23 +48,26 @@ func TestExitRecordsPublishInIssueOrder(t *testing.T) {
 	}
 	record := exitRecords(flags{durableRoot: t.TempDir(), volumeID: "volume-a"}, io.Discard, write)
 
-	first := record(workspaceExit{code: 0, reason: "signal"})
-	<-started
-	<-first // the decision's budget ended with its write outstanding
-	<-record(workspaceExit{code: 1, reason: "drain_timeout", detail: drainTimeoutDetail})
-	close(release) // the decision's write completes after the rewrite's budget
-	released = true
 	join := func(c <-chan struct{}, what string) {
 		t.Helper()
 		select {
 		case <-c:
 		case <-time.After(10 * time.Second):
-			t.Fatalf("%s never returned", what)
+			t.Fatalf("%s never happened", what)
 		}
 	}
-	join(firstReturned, "the decision write")
-	// A third write is sequenced behind the rewrite: once it has published,
-	// the rewrite has settled one way or the other.
+	first := record(workspaceExit{code: 0, reason: "signal"})
+	join(started, "the decision write's start")
+	<-first // the decision's budget ended with its write outstanding
+	// exitRecords takes each place in the order when the outcome is issued,
+	// so the rewrite is queued behind the decision write from here on.
+	second := record(workspaceExit{code: 1, reason: "drain_timeout", detail: drainTimeoutDetail})
+	<-second
+	close(release) // the decision's write completes after the rewrite's budget
+	released = true
+	join(firstReturned, "the decision write's return")
+	// Issued after the rewrite, so queued behind it: once the third write has
+	// published, the rewrite's write has settled one way or the other.
 	third := record(workspaceExit{code: 0, reason: "completed"})
 	join(thirdReturned, "the third write")
 	<-third
