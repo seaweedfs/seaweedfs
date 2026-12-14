@@ -348,7 +348,7 @@ func runFuse(cmd *Command, args []string) bool {
 
 	util_http.InitGlobalHttpClient()
 
-	// the master start the child, release it then finish himself
+	// the master starts the child and exits once the child mounted or failed
 	if masterProcess {
 		arg0, err := os.Executable()
 		if err != nil {
@@ -371,16 +371,8 @@ func runFuse(cmd *Command, args []string) bool {
 			panic(fmt.Errorf("master process can not start child process: %s", err))
 		}
 
-		err = child.Release()
-
-		if err != nil {
-			panic(fmt.Errorf("master process can not release child process: %s", err))
-		}
-
-		select {
-		case <-c:
-			return true
-		}
+		SetCommandExitStatus(waitForMountChild(c, child))
+		return true
 	}
 
 	if fusermountPath != "" {
@@ -397,4 +389,31 @@ func runFuse(cmd *Command, args []string) bool {
 
 	// just call "weed mount" command
 	return runMount(cmdMount, []string{})
+}
+
+// waitForMountChild returns 0 once the child signals that the mount is ready,
+// or a non-zero exit status when the child exits before that.
+func waitForMountChild(ready <-chan os.Signal, child *os.Process) int {
+	exited := make(chan int, 1)
+	go func() {
+		state, err := child.Wait()
+		if err != nil || state.ExitCode() <= 0 {
+			exited <- 1
+			return
+		}
+		exited <- state.ExitCode()
+	}()
+
+	select {
+	case <-ready:
+		return 0
+	case status := <-exited:
+		select {
+		case <-ready:
+			return 0
+		default:
+		}
+		fmt.Fprintf(os.Stderr, "mount process %d exited before the mount was ready\n", child.Pid)
+		return status
+	}
 }
