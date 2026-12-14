@@ -7,7 +7,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
+	"sync"
 	"syscall"
 	"testing"
 )
@@ -357,4 +359,47 @@ func TestCSISSEStagePeerUtimens(t *testing.T) {
 			t.Fatalf("peer first=%v mtime=%d.%d size=%d", peerFirst, a.Mtime, a.MtimeNs, a.FileSize)
 		}
 	}
+}
+
+func TestCSIWritePathFollowsPeerMove(t *testing.T) {
+	w, _, _, fh, _ := newSSEHandle(t)
+	oldPath := fh.FullPath()
+	newPath := oldPath + "-moved"
+	held := w.fhLockTable.AcquireLock("test", fh.fh, util.ExclusiveLock)
+	releaseHeld := sync.OnceFunc(func() { w.fhLockTable.ReleaseLock(fh.fh, held) })
+	locked := make(chan func(), 1)
+	var release func()
+	t.Cleanup(func() {
+		releaseHeld()
+		if release == nil {
+			release = <-locked
+		}
+		release()
+	})
+	go func() {
+		unlock, st := w.lockCSIWritePath(fh)
+		if st != fuse.OK {
+			t.Error(st)
+			unlock = func() {}
+		}
+		locked <- unlock
+	}()
+	waitForHandleLockWaiter(t, "lockCSIWritePath")
+	w.inodeToPath.MovePath(oldPath, newPath, 0)
+	releaseHeld()
+	release = sync.OnceFunc(<-locked)
+
+	renamed := make(chan struct{})
+	go func() {
+		w.lockDirRename(newPath)()
+		close(renamed)
+	}()
+	waitForHandleLockWaiter(t, "lockDirRename")
+	select {
+	case <-renamed:
+		t.Fatal("a rename of the new name did not wait for the writer")
+	default:
+	}
+	release()
+	<-renamed
 }

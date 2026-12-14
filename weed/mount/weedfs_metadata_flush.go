@@ -66,8 +66,10 @@ func (wfs *WFS) flushOpenFiles() bool {
 	wfs.shuttingDown.Store(true)
 	var failed atomic.Bool
 	wfs.forEachOpenHandle(false, func(fh *FileHandle) {
-		wfs.fhLockTable.ReleaseLock(fh.fh, wfs.fhLockTable.AcquireLock("flushOpenFiles", fh.fh, util.ExclusiveLock))
-		if !fh.dirtyMetadata {
+		lock := wfs.fhLockTable.AcquireLock("flushOpenFiles", fh.fh, util.ExclusiveLock)
+		dirty := fh.dirtyMetadata || fh.sseStage != nil || fh.sseWriteErr != fuse.OK
+		wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+		if !dirty {
 			return
 		}
 		if status := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataFlushTimeout); status != fuse.OK {
@@ -82,7 +84,7 @@ func (wfs *WFS) forEachOpenHandle(dirtyOnly bool, fn func(fh *FileHandle)) {
 	var handles []*FileHandle
 	wfs.fhMap.RLock()
 	for _, fh := range wfs.fhMap.inode2fh {
-		if fh.dirtyMetadata || !dirtyOnly {
+		if !dirtyOnly || fh.dirtyMetadata {
 			handles = append(handles, fh)
 		}
 	}

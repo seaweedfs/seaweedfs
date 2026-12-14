@@ -64,6 +64,13 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 
 func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut) (code fuse.Status) {
 
+	if _, sizeSet := input.GetSize(); !sizeSet && wfs.option.SSES3CSIWrite {
+		ctx, cancelFunc := ctxFromCancel(cancel)
+		defer cancelFunc()
+		if st := wfs.flushOpenCSIHandle(ctx, input.NodeId); st != fuse.OK {
+			return st
+		}
+	}
 	// Check quota including uncommitted writes for real-time enforcement
 	if wfs.IsOverQuotaWithUncommitted() {
 		return fuse.Status(syscall.ENOSPC)
@@ -79,6 +86,14 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		// Nothing to change, and the size path's flush would merge the
 		// ciphertext chunks. Other sizes are refused under the lock below.
 		input.Valid &^= fuse.FATTR_SIZE
+		if fh != nil && wfs.option.SSES3CSIWrite {
+			if st := wfs.flushOpenCSIHandle(ctx, input.NodeId); st != fuse.OK {
+				return st
+			}
+			if path, fh, entry, status = wfs.maybeReadEntry(ctx, input.NodeId); status != fuse.OK || entry == nil {
+				return status
+			}
+		}
 	}
 	// Without an open handle a size change is saved like the other attributes:
 	// the remembered entry may be one the filer no longer holds.
