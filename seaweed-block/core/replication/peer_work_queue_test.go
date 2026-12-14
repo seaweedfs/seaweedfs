@@ -30,6 +30,7 @@ func testSaturatedPeerQueueHealing(t *testing.T, cleanupEarly bool) {
 			return false, nil
 		},
 	})
+	q.noProgress = 100 * time.Millisecond // shortened from 10 s
 	cleanup := func() {
 		unblock()
 		done := make(chan struct{})
@@ -42,7 +43,7 @@ func testSaturatedPeerQueueHealing(t *testing.T, cleanupEarly bool) {
 	}
 	defer cleanup()
 	results := make(chan peerWorkResult, 2)
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 1}, results); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -54,10 +55,10 @@ func testSaturatedPeerQueueHealing(t *testing.T, cleanupEarly bool) {
 		cleanup()
 		return
 	}
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 2}, results); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 3}, results); !errors.Is(err, ErrPeerQueueSaturated) {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 3}, results); !errors.Is(err, ErrPeerQueueSaturated) {
 		t.Fatalf("saturation: %v", err)
 	}
 	unblock()
@@ -82,7 +83,7 @@ func testSaturatedPeerQueueHealing(t *testing.T, cleanupEarly bool) {
 	if r := readResult(); !errors.Is(r.err, ErrPeerQueueSaturated) {
 		t.Fatalf("pending steady work escaped terminal gate: %v", r.err)
 	}
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 4}, results); !errors.Is(err, ErrPeerQueueSaturated) {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 4}, results); !errors.Is(err, ErrPeerQueueSaturated) {
 		t.Fatalf("healing exchange reopened steady admission: %v", err)
 	}
 }
@@ -109,10 +110,10 @@ func TestPeerWorkQueue_PreservesWriteBarrierOrder(t *testing.T) {
 	t.Cleanup(q.closeAndWait)
 
 	results := make(chan peerWorkResult, 3)
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 1}, results); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 2}, results); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := q.enqueueBarrier(2, results); err != nil {
@@ -158,19 +159,20 @@ func TestPeerWorkQueue_SaturationFailsClosed(t *testing.T) {
 			invalidated <- reason
 		},
 	})
+	q.noProgress = 100 * time.Millisecond // shortened from 10 s
 
 	results := make(chan peerWorkResult, 3)
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 1}, results); err != nil {
 		t.Fatal(err)
 	}
 	<-started
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 2}, results); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 3}, results); !errors.Is(err, ErrPeerQueueSaturated) {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 3}, results); !errors.Is(err, ErrPeerQueueSaturated) {
 		t.Fatalf("saturation error=%v", err)
 	}
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 4}, results); !errors.Is(err, ErrPeerQueueSaturated) {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 4}, results); !errors.Is(err, ErrPeerQueueSaturated) {
 		t.Fatalf("post-saturation error=%v", err)
 	}
 	if reason := <-invalidated; reason == "" {
@@ -196,11 +198,11 @@ func TestPeerWorkQueue_CloseFailsPendingWork(t *testing.T) {
 	})
 
 	results := make(chan peerWorkResult, 2)
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 1}, results); err != nil {
 		t.Fatal(err)
 	}
 	<-started
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 2}, results); err != nil {
 		t.Fatal(err)
 	}
 	closed := make(chan struct{})
@@ -277,7 +279,7 @@ func TestReplicationVolume_LineageReplacementWaitsForOldQueue(t *testing.T) {
 	v.mu.Unlock()
 
 	results := make(chan peerWorkResult, 1)
-	if _, err := oldQueue.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+	if _, err := oldQueue.enqueueWrite(context.Background(), LocalWrite{LSN: 1}, results); err != nil {
 		t.Fatal(err)
 	}
 	<-started
