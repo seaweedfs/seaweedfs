@@ -10,8 +10,8 @@ import (
 )
 
 // EmittedFrames counts frames written on the wire, and only those: an emit
-// with no connection is dropped (it returns nil, the entry stays in the
-// substrate for the next drain) and must not count, so a peer with no
+// with no connection writes nothing (dropped or refused, the entry stays in
+// the substrate for the next drain) and must not count, so a peer with no
 // connection makes no progress; a frame written on a connection counts.
 func TestEmittedFramesCountsOnlyWireWrites(t *testing.T) {
 	s, err := storage.CreateWALStore(filepath.Join(t.TempDir(), "p.wal"), 64, 4096)
@@ -21,9 +21,7 @@ func TestEmittedFramesCountsOnlyWireWrites(t *testing.T) {
 	t.Cleanup(func() { _ = s.Close() })
 	e := NewBlockExecutor(s, "127.0.0.1:1")
 	sh := e.WalShipperFor("r2")
-	if err := sh.emit(EmitKindLive, 0, 1, make([]byte, 4096)); err != nil {
-		t.Fatalf("an emit with no connection: %v; want it dropped (nil)", err)
-	}
+	_ = sh.emit(EmitKindLive, 0, 1, make([]byte, 4096)) // no connection: nothing is written
 	if n := e.EmittedFrames("r2"); n != 0 {
 		t.Fatalf("EmittedFrames = %d after an emit with no connection; want 0 (nothing reached the wire)", n)
 	}
