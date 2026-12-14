@@ -325,6 +325,9 @@ func TestCreateEntryManifestStorageGuards(t *testing.T) {
 	resp, err := fs.CreateEntry(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, filer_pb.FilerError_PRECONDITION_FAILED, resp.ErrorCode)
+	resp, err = fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: "/test", Entry: &filer_pb.Entry{Name: "bare"}, SkipCheckParentDirectory: true, ExpectedCollection: "tenant-a"})
+	require.NoError(t, err)
+	require.Equal(t, filer_pb.FilerError_PRECONDITION_FAILED, resp.ErrorCode, "a create without attributes skipped the collection check")
 	fs.option.Collection = "tenant-a"
 	fs.filer.MaxFilenameLength = 3
 	resp, err = fs.CreateEntry(ctx, req)
