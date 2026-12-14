@@ -612,7 +612,7 @@ func TestCSISSESameSizeMetadataAfterStaging(t *testing.T) {
 	}
 }
 
-func TestCSISSEAcceptedStageOutlivesFailedOwnerLookup(t *testing.T) {
+func TestCSISSEAcceptedStageAdoptsOwnerFromReadback(t *testing.T) {
 	w, f, _, fh, in := newSSEHandle(t)
 	path := fh.FullPath()
 	sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
@@ -639,10 +639,10 @@ func TestCSISSEAcceptedStageOutlivesFailedOwnerLookup(t *testing.T) {
 	}
 	f.beforeLookup = nil
 	f.failLookup.Store(false)
-	if st := sync(); st != fuse.OK {
-		t.Fatal(st)
-	}
 	if fh.sseStage != nil || filer.FileSize(fh.GetEntry().GetEntry()) != 10 {
 		t.Fatalf("stage kept over the peer commit: size %d", filer.FileSize(fh.GetEntry().GetEntry()))
+	}
+	if st := sync(); st != fuse.OK {
+		t.Fatal(st)
 	}
 }

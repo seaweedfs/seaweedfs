@@ -46,7 +46,9 @@ type sseCSIStage struct {
 	dirty        bool
 	// writeRevision is base.CommitTsNs when the last write was staged.
 	writeRevision int64
-	settled       bool // published and subsequently unlinked, retained for reads only
+	settled       bool            // published and subsequently unlinked, retained for reads only
+	owner         *filer_pb.Entry // the conflicting revision a readback found
+	ownerVersion  entryVersion
 }
 
 func (fh *FileHandle) hasDirtySSEStage() bool {
@@ -70,7 +72,12 @@ func (wfs *WFS) abortCSIStageLocked(ctx context.Context, fh *FileHandle, status 
 		return
 	}
 	restored, version := stage.base, entryVersion{}
-	if latest, v, err := wfs.lookupFilerEntry(ctx, fh.FullPath()); err == nil && latest.GetAttributes().GetInode() == stage.baseInode && latest.CommitTsNs > stage.base.CommitTsNs {
+	latest, v, err := stage.owner, stage.ownerVersion, error(nil)
+	stage.owner = nil
+	if latest == nil {
+		latest, v, err = wfs.lookupFilerEntry(ctx, fh.FullPath())
+	}
+	if err == nil && latest.GetAttributes().GetInode() == stage.baseInode && latest.CommitTsNs > stage.base.CommitTsNs {
 		restored, version = latest, v
 	} else if stage.acceptedETag != "" {
 		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
@@ -409,6 +416,7 @@ func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path u
 		if newETag == "" && wfs.rebaseOnPriorCSIPublication(stage, ack) {
 			return fuse.EIO
 		}
+		stage.owner, stage.ownerVersion = ack, version
 		return fuse.Status(syscall.ESTALE)
 	}
 	fh.entryLock.Lock()
