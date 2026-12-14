@@ -55,6 +55,10 @@ What to do on v1.1.3:
 - If a volume is in this state, keep every node's data directory unchanged (in particular, do not wipe the ready
   survivor), and report it.
 
+After an unplanned failover (the primary's host is lost), do not let a guest keep running on the promoted replica as
+the same disk: stop the workload, reattach, and let the filesystem recover as after a crash. Planned switchovers are
+not affected.
+
 **Planned for a later release.** Supported replicated volumes are planned for a later release; v1.1.x keeps every replicated
 configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped
 by a lease and may serve stale reads to a guest still connected to it; do not use replicated volumes for data you
