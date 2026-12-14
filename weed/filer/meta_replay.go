@@ -371,9 +371,16 @@ func (f *Filer) replayBlockedByLocal(ctx context.Context, path util.FullPath, ts
 // it cannot be deleted, and a shared root lock would still be excluded by
 // every top-level delete.
 func (f *Filer) lockReplayPaths(oldPath, newPath util.FullPath) func() {
-	lt := f.EntryLockTable
+	unlock, _ := LockEntryPaths(f.EntryLockTable, "MetaReplay", oldPath, newPath)
+	return unlock
+}
+
+// LockEntryPaths takes the entry locks of oldPath and newPath (either may be
+// empty) and, shared, of their ancestors, in path order, as lockReplayPaths
+// describes. waited: an ancestor's lock was held or awaited by a writer of it.
+func LockEntryPaths(lt *util.LockTable[util.FullPath], intention string, oldPath, newPath util.FullPath) (unlock func(), waited bool) {
 	if lt == nil {
-		return func() {}
+		return func() {}, false
 	}
 	var paths []util.FullPath
 	addAncestors := func(p util.FullPath) {
@@ -391,7 +398,7 @@ func (f *Filer) lockReplayPaths(oldPath, newPath util.FullPath) func() {
 		paths = append(paths, newPath)
 	}
 	if len(paths) == 0 {
-		return func() {}
+		return func() {}, false
 	}
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
@@ -401,11 +408,12 @@ func (f *Filer) lockReplayPaths(oldPath, newPath util.FullPath) func() {
 		if p == oldPath || p == newPath {
 			lockType = util.ExclusiveLock
 		}
-		locks[i] = lt.AcquireLock("MetaReplay", p, lockType)
+		locks[i] = lt.AcquireLock(intention, p, lockType)
+		waited = waited || lockType == util.SharedLock && locks[i].Waited()
 	}
 	return func() {
 		for i := len(paths) - 1; i >= 0; i-- {
 			lt.ReleaseLock(paths[i], locks[i])
 		}
-	}
+	}, waited
 }

@@ -160,6 +160,11 @@ func DecodeTaggedFields(data []byte) (*TaggedFields, int, error) {
 	}
 	offset += consumed
 
+	// each field takes at least a tag byte and a size byte
+	if uint64(numFields)*2 > uint64(len(data)-offset) {
+		return nil, 0, fmt.Errorf("tagged fields count %d exceeds remaining %d bytes", numFields, len(data)-offset)
+	}
+
 	fields := make([]TaggedField, numFields)
 
 	for i := uint32(0); i < numFields; i++ {

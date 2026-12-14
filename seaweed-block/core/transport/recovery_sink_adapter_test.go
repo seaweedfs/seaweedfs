@@ -354,7 +354,7 @@ func TestRecoverySink_NotifyAppendAfterEndSession_UsesSteadyContext(t *testing.T
 	// empty substrate). Test's claim is rule-2 context restore, not
 	// LSN-sequence semantics — distinct LSN value not required.
 	postLSN := shipper.Cursor() + 1
-	if err := shipper.NotifyAppend(7, postLSN, []byte{0xCC}); err != nil {
+	if _, err := shipper.NotifyAppend(7, postLSN, []byte{0xCC}); err != nil {
 		t.Fatalf("WalShipper.NotifyAppend post-EndSession: %v", err)
 	}
 
@@ -442,7 +442,7 @@ func TestRecoverySink_FullLifecycle(t *testing.T) {
 	shipper := e.WalShipperFor(replicaID)
 	// §6.3 migration: lsn = cursor+1 so fast-path fires.
 	postLSN := shipper.Cursor() + 1
-	if err := shipper.NotifyAppend(15, postLSN, []byte{0xFF}); err != nil {
+	if _, err := shipper.NotifyAppend(15, postLSN, []byte{0xFF}); err != nil {
 		t.Fatalf("WalShipper.NotifyAppend post-EndSession: %v", err)
 	}
 
@@ -512,7 +512,7 @@ func TestRecoverySink_NotifyAppendAfterEndSession_Sealed(t *testing.T) {
 	sink.EndSession()
 
 	// Post-EndSession NotifyAppend MUST return ErrSinkSealed.
-	err := sink.NotifyAppend(0, 1, []byte{0x42})
+	_, err := sink.NotifyAppend(0, 1, []byte{0x42})
 	if err == nil {
 		t.Fatal("post-EndSession NotifyAppend: want error, got nil")
 	}
@@ -549,7 +549,7 @@ func TestRecoverySink_SealBeforeBarrier_RetainsUntilEndSession(t *testing.T) {
 		t.Fatalf("SealBeforeBarrier: %v", err)
 	}
 
-	if err := sink.NotifyAppend(0, 1, []byte{0x42}); !errors.Is(err, ErrSinkBarrierSealed) {
+	if _, err := sink.NotifyAppend(0, 1, []byte{0x42}); !errors.Is(err, ErrSinkBarrierSealed) {
 		t.Fatalf("NotifyAppend before barrier err=%v want ErrSinkBarrierSealed", err)
 	}
 	gotConn, gotLineage := readEntryEmitContext(t, e, replicaID)
@@ -558,7 +558,7 @@ func TestRecoverySink_SealBeforeBarrier_RetainsUntilEndSession(t *testing.T) {
 	}
 
 	sink.EndSession()
-	if err := sink.NotifyAppend(0, 1, []byte{0x42}); !errors.Is(err, ErrSinkSealed) {
+	if _, err := sink.NotifyAppend(0, 1, []byte{0x42}); !errors.Is(err, ErrSinkSealed) {
 		t.Fatalf("NotifyAppend after EndSession err=%v want ErrSinkSealed", err)
 	}
 	gotConn, gotLineage = readEntryEmitContext(t, e, replicaID)
@@ -584,7 +584,7 @@ func TestRecoverySink_SatisfiesWalShipperSink(t *testing.T) {
 		DrainBacklog(ctx context.Context) error
 		SealBeforeBarrier() error
 		EndSession()
-		NotifyAppend(lba uint32, lsn uint64, data []byte) error
+		NotifyAppend(lba uint32, lsn uint64, data []byte) (bool, error)
 	}
 	var _ walShipperSinkShape = (*RecoverySink)(nil)
 }

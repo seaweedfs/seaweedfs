@@ -41,6 +41,8 @@ type renameTestStore struct {
 
 	afterOp   func(op string, p util.FullPath) // optional: runs after each insert, update or delete
 	afterFind func(p util.FullPath)            // optional: runs after each lookup
+	afterList func(dir util.FullPath)          // optional: runs after each listing was read
+	afterDrop func(dir util.FullPath)          // optional: runs after each DeleteFolderChildren
 	listing   map[string]bool                  // optional: directory listing kept the way Redis keeps it
 
 	overwritesAtOnce bool // declares filer.OverwritingStore, as the Redis stores do
@@ -215,12 +217,15 @@ func (s *renameTestStore) DeleteEntry(ctx context.Context, p util.FullPath) erro
 
 func (s *renameTestStore) DeleteFolderChildren(_ context.Context, p util.FullPath) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	prefix := string(p) + "/"
 	for path := range s.entries {
 		if len(path) > len(prefix) && path[:len(prefix)] == prefix {
 			delete(s.entries, path)
 		}
+	}
+	s.mu.Unlock()
+	if s.afterDrop != nil {
+		s.afterDrop(p)
 	}
 	return nil
 }
@@ -247,6 +252,9 @@ func (s *renameTestStore) listDirectoryEntries(dirPath util.FullPath, startFileN
 		entries = append(entries, entry.ShallowClone())
 	}
 	s.mu.Unlock()
+	if s.afterList != nil {
+		s.afterList(dirPath)
+	}
 
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Name() < entries[j].Name()

@@ -163,7 +163,7 @@ func TestDualLaneRebuildUnderWritesConverges(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := exec.dualLane.Bridge.PushLiveWrite(recovery.ReplicaID("r1"), w.lba, lsn, w.data); err != nil {
+			if _, err := exec.dualLane.Bridge.PushLiveWrite(recovery.ReplicaID("r1"), w.lba, lsn, w.data); err != nil {
 				t.Fatalf("live write LBA %d (%s): %v", w.lba, w.side, err)
 			}
 		}

@@ -316,6 +316,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	var existingEntry *filer.Entry
 	var existingSnapshot *filer_pb.Entry
 	var distributedLock *cluster.LiveLock
+	// As in the gRPC create, a write that waited for a write of an ancestor
+	// makes its parents even when asked to skip them.
+	skipParents := skipCheckParentDirEntry(r)
 	// when it is an append
 	if isAppend || isOffsetWrite {
 		if fs.filer.Dlm != nil && len(fs.filer.Dlm.LockRing.GetSnapshot()) > 1 {
@@ -327,10 +330,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			}
 			defer distributedLock.Stop()
 		}
-		if fs.entryLockTable != nil {
-			pathLock := fs.entryLockTable.AcquireLock("appendEntry", util.FullPath(path), util.ExclusiveLock)
-			defer fs.entryLockTable.ReleaseLock(util.FullPath(path), pathLock)
-		}
+		unlock, waited := fs.lockEntryWrite("appendEntry", util.FullPath(path))
+		defer unlock()
+		skipParents = skipParents && !waited
 		var findErr error
 		existingEntry, findErr = fs.filer.FindEntry(ctx, util.FullPath(path))
 		if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
@@ -573,11 +575,12 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			return
 		}
 		existingForWrite = freshEntry
-	} else if fs.entryLockTable != nil {
+	} else {
 		// CreateEntry deletes the chunks of the entry it replaces, so concurrent
 		// overwrites must not both replace the same entry.
-		pathLock := fs.entryLockTable.AcquireLock("CreateEntry", util.FullPath(path), util.ExclusiveLock)
-		defer fs.entryLockTable.ReleaseLock(util.FullPath(path), pathLock)
+		unlock, waited := fs.lockEntryWrite("CreateEntry", util.FullPath(path))
+		defer unlock()
+		skipParents = skipParents && !waited
 	}
 
 	var dbErr error
@@ -591,7 +594,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 					Directory:                dir,
 					Entry:                    entry.ToProtoEntry(),
 					IsMoved:                  true,
-					SkipCheckParentDirectory: skipCheckParentDirEntry(r),
+					SkipCheckParentDirectory: skipParents,
 					Fsync:                    filer.SyncWrite(ctx),
 					Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 						Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
@@ -602,7 +605,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		})
 	}
 	if !routed {
-		dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipCheckParentDirEntry(r), so.MaxFileNameLength)
+		dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipParents, so.MaxFileNameLength)
 	}
 	if dbErr != nil {
 		replyerr = dbErr
@@ -738,6 +741,8 @@ func (fs *FilerServer) mkdir(ctx context.Context, w http.ResponseWriter, r *http
 		path = path[:len(path)-1]
 	}
 
+	unlock, _ := fs.lockEntryWrite("mkdir", util.FullPath(path))
+	defer unlock()
 	existingEntry, err := fs.filer.FindEntry(ctx, util.FullPath(path))
 	if err == nil && existingEntry != nil {
 		replyerr = fmt.Errorf("dir %s already exists", path)

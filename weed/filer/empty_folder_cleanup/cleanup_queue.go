@@ -4,6 +4,8 @@ import (
 	"container/heap"
 	"sync"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // CleanupQueue manages a deduplicated queue of folders pending cleanup.
@@ -18,6 +20,9 @@ type CleanupQueue struct {
 	nextSeq  uint64                // Sequence number of the next item added or moved
 	maxSize  int                   // Max queue size before triggering cleanup
 	maxAge   time.Duration         // Max age before triggering cleanup
+
+	lengthGauge prometheus.Gauge // Queue length, nil while the queue is not exported
+	oldestGauge prometheus.Gauge // Unix time of the oldest item, set together with lengthGauge
 }
 
 // queueItem represents an item in the cleanup queue
@@ -71,6 +76,29 @@ func NewCleanupQueue(maxSize int, maxAge time.Duration) *CleanupQueue {
 	}
 }
 
+// exportTo makes the queue keep the given gauges at its length and its oldest event time.
+// A queue reports nothing until then, so only the queue a filer runs writes the filer's gauges.
+func (q *CleanupQueue) exportTo(length, oldest prometheus.Gauge) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	q.lengthGauge, q.oldestGauge = length, oldest
+	q.reportLocked()
+}
+
+// reportLocked updates the gauges after a change to the queue (caller must hold lock)
+func (q *CleanupQueue) reportLocked() {
+	if q.lengthGauge == nil {
+		return
+	}
+	q.lengthGauge.Set(float64(len(q.items)))
+	oldest := 0.0
+	if len(q.items) > 0 {
+		oldest = float64(q.items[0].queueTime.UnixMilli()) / 1e3
+	}
+	q.oldestGauge.Set(oldest)
+}
+
 // Add adds a folder to the queue with the specified event time.
 // The item is placed in time order (oldest at front, after items of the same time) to handle out-of-order events.
 // If folder already exists with an older time, the time is updated and position adjusted.
@@ -89,6 +117,7 @@ func (q *CleanupQueue) Add(folder string, triggeredBy string, eventTime time.Tim
 			existingItem.seq = q.nextSeq
 			q.nextSeq++
 			heap.Fix(&q.items, existingItem.index)
+			q.reportLocked()
 		}
 		return false
 	}
@@ -103,6 +132,7 @@ func (q *CleanupQueue) Add(folder string, triggeredBy string, eventTime time.Tim
 	q.nextSeq++
 	heap.Push(&q.items, item)
 	q.itemsMap[folder] = item
+	q.reportLocked()
 	return true
 }
 
@@ -119,6 +149,7 @@ func (q *CleanupQueue) Remove(folder string) bool {
 
 	heap.Remove(&q.items, item.index)
 	delete(q.itemsMap, folder)
+	q.reportLocked()
 	return true
 }
 
@@ -160,6 +191,7 @@ func (q *CleanupQueue) Pop() (string, string, bool) {
 
 	item := heap.Pop(&q.items).(*queueItem)
 	delete(q.itemsMap, item.folder)
+	q.reportLocked()
 
 	return item.folder, item.triggeredBy, true
 }
@@ -181,6 +213,7 @@ func (q *CleanupQueue) PopOlderThan(minAge time.Duration) (string, string, bool)
 
 	heap.Pop(&q.items)
 	delete(q.itemsMap, item.folder)
+	q.reportLocked()
 	return item.folder, item.triggeredBy, true
 }
 
@@ -220,6 +253,7 @@ func (q *CleanupQueue) Clear() {
 
 	q.items = nil
 	q.itemsMap = make(map[string]*queueItem)
+	q.reportLocked()
 }
 
 // OldestAge returns the age of the oldest item in the queue, or 0 if empty.

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -112,14 +113,24 @@ type chunkServer struct {
 	sync.Mutex
 	chunks  map[string][]byte
 	fetched map[string]int
+	// failing is how many more fetches of a chunk are refused
+	failing map[string]int
 }
 
 func serveChunks(t *testing.T, chunks map[string][]byte) *chunkServer {
-	c := &chunkServer{chunks: chunks, fetched: map[string]int{}}
+	// decoded chunks are cached by file id, which tests reuse with other contents
+	filer.ResetLogCacheForTesting()
+	c := &chunkServer{chunks: chunks, fetched: map[string]int{}, failing: map[string]int{}}
 	c.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c.Lock()
 		c.fetched[r.URL.Path]++
+		fail := c.failing[r.URL.Path] > 0
+		c.failing[r.URL.Path]--
 		c.Unlock()
+		if fail {
+			http.Error(w, "volume unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		w.Write(c.chunks[r.URL.Path])
 	}))
 	t.Cleanup(c.Close)
@@ -579,7 +590,7 @@ func TestReadFromDiskStopsWhenTheCallbackIsDone(t *testing.T) {
 		return start, false, nil
 	}
 	logs := func() logReader {
-		return newLogReader(client, topic.NewTopic("test", "t"), topic.Partition{RingSize: 2520, RangeStop: 2520, UnixTimeNs: 1})
+		return newLogReader(client, filer.NewFilerChunkLocator(client), topic.NewTopic("test", "t"), topic.Partition{RingSize: 2520, RangeStop: 2520, UnixTimeNs: 1})
 	}
 
 	for _, stopAt := range []int64{0, 2, 3} {
@@ -619,5 +630,31 @@ func TestReadFromDiskStopsWhenTheCallbackIsDone(t *testing.T) {
 	}
 	if len(got) != 3 || !isDone || position.Time.UnixNano() != got[2] {
 		t.Errorf("by time read %v done %v, position %d", got, isDone, position.Time.UnixNano())
+	}
+}
+
+// A chunk that could not be fetched once is fetched again on the next read,
+// not skipped as if it held nothing.
+func TestReadFromDiskRetriesAChunkThatFailedToFetch(t *testing.T) {
+	second := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	volume := serveChunks(t, map[string][]byte{
+		"/3,01": logChunk(t, second.UnixNano()),
+		"/3,02": logChunk(t, second.Add(time.Second).UnixNano()),
+	})
+	volume.failing["/3,01"] = 1
+	_, client := serveFiler(t, volume,
+		volume.file(topic.LogFileName(second, 0), "3,01"),
+		volume.file(topic.LogFileName(second.Add(time.Second), 1), "3,02"),
+	)
+	read := testPartitionReader(client)
+	start := log_buffer.NewMessagePosition(second.Add(-time.Minute).UnixNano(), -2)
+	if _, _, err := read(start, 0, func(*filer_pb.LogEntry) (bool, error) { return false, nil }); err == nil {
+		t.Fatal("read past a chunk that could not be fetched")
+	}
+
+	got := readTimestamps(t, read, start, 0)
+	want := []int64{second.UnixNano(), second.Add(time.Second).UnixNano()}
+	if !slices.Equal(got, want) {
+		t.Errorf("read %v after the failed fetch, want %v", got, want)
 	}
 }

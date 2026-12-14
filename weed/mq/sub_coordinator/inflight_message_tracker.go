@@ -1,14 +1,20 @@
 package sub_coordinator
 
 import (
+	"context"
 	"sort"
 	"sync"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 type InflightMessageTracker struct {
 	messages   map[string]int64
 	mu         sync.Mutex
 	timestamps *RingBuffer
+	// acked is broadcast whenever a message leaves the tracker
+	acked util.Signal
 }
 
 func NewInflightMessageTracker(capacity int) *InflightMessageTracker {
@@ -40,7 +46,31 @@ func (imt *InflightMessageTracker) AcknowledgeMessage(key []byte, tsNs int64) bo
 	delete(imt.messages, string(key))
 	// Remove the specific timestamp from the ring buffer.
 	imt.timestamps.AckTimestamp(tsNs)
+	imt.acked.Broadcast()
 	return true
+}
+
+// WaitUntilAcked waits until no message with key is in flight, and reports
+// whether that happened before ctx ended or timeout passed.
+func (imt *InflightMessageTracker) WaitUntilAcked(ctx context.Context, key []byte, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		imt.mu.Lock()
+		_, found := imt.messages[string(key)]
+		acked := imt.acked.Wait()
+		imt.mu.Unlock()
+		if !found {
+			return true
+		}
+		select {
+		case <-acked:
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return false
+		}
+	}
 }
 
 func (imt *InflightMessageTracker) GetOldestAckedTimestamp() int64 {
@@ -63,6 +93,7 @@ func (imt *InflightMessageTracker) Cleanup() int {
 	count := len(imt.messages)
 	// Clear all in-flight messages
 	imt.messages = make(map[string]int64)
+	imt.acked.Broadcast()
 	return count
 }
 

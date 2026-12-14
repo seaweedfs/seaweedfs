@@ -1003,6 +1003,7 @@ func TestForwarderHoldsTheNewRangesUntilItCanListStoredOffsets(t *testing.T) {
 	first := s.forwarder(t, "gw1")
 	first.Sync(reg)
 	waitForRecords(t, s.hook, []string{"a1"})
+	waitUntil(t, "offset 1 stored", func() bool { return s.positions.getAt(fakeLogKey{5_000_000_123, 0}).Value == 1 })
 	first.Close()
 
 	s.broker.setSealed(5_000_000_123, false)

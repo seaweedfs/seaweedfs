@@ -110,8 +110,9 @@ func TestAPreBarrierSyncThatCannotReachTheBoundStillCuts(t *testing.T) {
 // The first loaded cut right after a fill, while the flusher drains it: the
 // fill becomes drainable at the cut's first pre-barrier pass (the flusher
 // writes only synced records), and from then on a flusher cycle lands in
-// every pre-barrier pass (the test wakes the flusher at each pass and gives
-// it up to 20 ms to write 1 MiB of extents). The last pass and the pause hold
+// every pre-barrier pass (the test wakes the flusher at each pass and waits
+// while its cycle runs, up to 1 MiB of extents; 100 ms for one to start).
+// The last pass and the pause hold
 // new extent writes, so the tail the pause flushes is the guest's alone,
 // within the bound. (Without the hold, the cycle in the last pass leaves a
 // tail of about 4 MiB, over the bound.)
@@ -139,11 +140,27 @@ func TestALoadedCutWhileTheFlusherDrainsHasABoundedTail(t *testing.T) {
 	s.testBeforeSyncCache = func() {
 		if !l.paused { // a pre-barrier pass (this hook runs on the cut's goroutine): a flusher cycle lands in it
 			before, waits, held := extent(), s.extentHeldWaits.Load(), s.extentHeld.Load()
+			started := s.flusher.instr.cyclesStarted.Load()
 			s.flusher.Notify()
-			for deadline := time.Now().Add(20 * time.Millisecond); extent()-before < 1<<20 && time.Now().Before(deadline); {
+			// While a flusher cycle runs, wait for it to reach the held pass
+			// (it is held) or to end, read from the flusher's own counters
+			// rather than a fixed window, bounded so a stuck cycle fails the
+			// setup instead of hanging it. With no cycle running, give one
+			// 100 ms to start (a slow host, or -race, can start it late).
+			i := &s.flusher.instr
+			grace := time.Now().Add(100 * time.Millisecond)
+			for deadline := time.Now().Add(ctLocalBound); extent()-before < 1<<20 && time.Now().Before(deadline); {
 				if held && s.extentHeldWaits.Load() > waits {
 					overlapped.Add(1) // proof: the cycle reached the held pass and was held
 					break
+				}
+				// Starts, then completions: every cycle counts its start before
+				// its completion, so done >= st means every cycle started up to
+				// st has ended (one loaded state, whatever starts in between).
+				st := i.cyclesStarted.Load()
+				done := i.cyclesSucceeded.Load() + i.cyclesFailed.Load()
+				if done >= st && (st > started || time.Now().After(grace)) {
+					break // the cycle this Notify started has ended, or none started
 				}
 				time.Sleep(time.Millisecond)
 			}

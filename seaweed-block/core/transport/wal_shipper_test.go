@@ -114,7 +114,7 @@ func TestWalShipper_SealSessionStopsTimerAndAppend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("primary Write: %v", err)
 	}
-	if err := s.NotifyAppend(1, lsn, data); !errors.Is(err, ErrWalShipperSessionSealed) {
+	if _, err := s.NotifyAppend(1, lsn, data); !errors.Is(err, ErrWalShipperSessionSealed) {
 		t.Fatalf("NotifyAppend after SealSession err=%v want ErrWalShipperSessionSealed", err)
 	}
 	time.Sleep(10 * cfg.IdleSleep)
@@ -126,7 +126,7 @@ func TestWalShipper_SealSessionStopsTimerAndAppend(t *testing.T) {
 	}
 
 	s.EndSession()
-	if err := s.NotifyAppend(1, lsn, data); err != nil {
+	if _, err := s.NotifyAppend(1, lsn, data); err != nil {
 		t.Fatalf("NotifyAppend after EndSession: %v", err)
 	}
 	if got := len(emit.Snapshot()); got != 1 {
@@ -322,7 +322,7 @@ func TestWalShipper_CursorMonotonic(t *testing.T) {
 
 	// Idempotent NotifyAppend with lsn ≤ cursor must not regress cursor.
 	cursorBefore := s.Cursor()
-	if err := s.NotifyAppend(0, cursorBefore-1, payload(0, 0xAA)); err != nil {
+	if _, err := s.NotifyAppend(0, cursorBefore-1, payload(0, 0xAA)); err != nil {
 		t.Fatalf("idempotent NotifyAppend: %v", err)
 	}
 	if got := s.Cursor(); got != cursorBefore {
@@ -361,7 +361,7 @@ func TestWalShipper_RewindOnceAtSessionEntry(t *testing.T) {
 
 	// Realtime emits.
 	for i := 0; i < 5; i++ {
-		if err := s.NotifyAppend(0, 101+uint64(i), payload(0, 0xB0)); err != nil {
+		if _, err := s.NotifyAppend(0, 101+uint64(i), payload(0, 0xB0)); err != nil {
 			t.Fatalf("NotifyAppend lsn=%d: %v", 101+i, err)
 		}
 	}
@@ -519,7 +519,7 @@ func TestWalShipper_R1_NoGapAtTransition(t *testing.T) {
 				return
 			}
 			// Simulate the production path's NotifyAppend call.
-			_ = s.NotifyAppend(lba, lsn, data)
+			_, _ = s.NotifyAppend(lba, lsn, data)
 			time.Sleep(50 * time.Microsecond)
 		}
 	}()
@@ -623,7 +623,7 @@ func TestWalShipper_R1_DoubleCheckRejectsRace(t *testing.T) {
 		head.Set(11)
 		// Step 3: notify (in case shipper transitioned to realtime
 		// already — covers the "race lost the R1 window" branch)
-		_ = s.NotifyAppend(10, 11, payload(10, 0xE0))
+		_, _ = s.NotifyAppend(10, 11, payload(10, 0xE0))
 	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -683,7 +683,7 @@ func TestWalShipper_NoDoubleLive(t *testing.T) {
 				}
 				data := payload(lba, 0xF0)
 				lsn, _ := primary.Write(lba, data)
-				_ = s.NotifyAppend(lba, lsn, data)
+				_, _ = s.NotifyAppend(lba, lsn, data)
 				time.Sleep(time.Microsecond)
 			}
 		}(w)
@@ -759,7 +759,7 @@ func TestWalShipper_R2_LagSignalFires(t *testing.T) {
 	// 500 → OnSaturation fires (single-shot per session).
 	trigData := payload(1500, 0xF1)
 	trigLSN, _ := primary.Write(1500, trigData)
-	_ = s.NotifyAppend(1500, trigLSN, trigData)
+	_, _ = s.NotifyAppend(1500, trigLSN, trigData)
 
 	// Allow the goroutine'd hook call to land.
 	deadline := time.Now().Add(500 * time.Millisecond)
@@ -800,7 +800,7 @@ func TestWalShipper_R2_NoSpuriousSignal(t *testing.T) {
 	for lba := uint32(0); lba < 50; lba++ {
 		data := payload(lba, 0xF0)
 		lsn, _ := primary.Write(lba, data)
-		_ = s.NotifyAppend(lba, lsn, data)
+		_, _ = s.NotifyAppend(lba, lsn, data)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
@@ -851,7 +851,7 @@ func TestWalShipper_BacklogToRealtime_Happy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("realtime Write: %v", err)
 	}
-	if err := s.NotifyAppend(15, rtLSN, rtData); err != nil {
+	if _, err := s.NotifyAppend(15, rtLSN, rtData); err != nil {
 		t.Fatalf("Realtime NotifyAppend: %v", err)
 	}
 
@@ -968,7 +968,7 @@ func TestWalShipper_R2_SaturationUnderSustainedLoad(t *testing.T) {
 		// will dominate (cursor far behind head). Input.lsn is
 		// idempotent-skipped because CASE A advances cursor past it.
 		next := s.Cursor() + 1
-		_ = s.NotifyAppend(0, next, payload(0, 0x40))
+		_, _ = s.NotifyAppend(0, next, payload(0, 0x40))
 		// Brief breather so the writer goroutine can extend head.
 		time.Sleep(time.Millisecond)
 	}
@@ -979,7 +979,7 @@ func TestWalShipper_R2_SaturationUnderSustainedLoad(t *testing.T) {
 	// One final drive to drain any remaining tail.
 	for k := 0; k < 5; k++ {
 		next := s.Cursor() + 1
-		_ = s.NotifyAppend(0, next, payload(0, 0x40))
+		_, _ = s.NotifyAppend(0, next, payload(0, 0x40))
 		time.Sleep(time.Millisecond)
 	}
 
