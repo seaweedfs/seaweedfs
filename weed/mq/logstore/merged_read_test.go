@@ -40,13 +40,16 @@ func noParquet(log_buffer.MessagePosition, int64, int64, log_buffer.EachLogEntry
 func TestTimeReadWithNothingNewKeepsItsPosition(t *testing.T) {
 	read := mergeReadFuncs(timeOrderedLogs(0, 5), noParquet)
 
-	start := log_buffer.NewMessagePosition(500, 7)
-	pos, _, err := read(start, 0, func(entry *filer_pb.LogEntry) (bool, error) {
-		t.Errorf("delivered offset %d, which is before the position", entry.Offset)
-		return false, nil
-	})
-	if err != nil || pos != start {
-		t.Errorf("moved to %+v %v, want %+v", pos, err, start)
+	// a batch index, the "after this time" sentinel, its eviction-gated form, and "earliest"
+	for _, offset := range []int64{7, -2, log_buffer.EvictionGatedOffset, -3} {
+		start := log_buffer.NewMessagePosition(500, offset)
+		pos, _, err := read(start, 0, func(entry *filer_pb.LogEntry) (bool, error) {
+			t.Errorf("delivered offset %d, which is before the position", entry.Offset)
+			return false, nil
+		})
+		if err != nil || pos != start {
+			t.Errorf("from %+v moved to %+v %v", start, pos, err)
+		}
 	}
 
 	lb := log_buffer.NewLogBuffer("test", time.Hour, nil, read, func() {})

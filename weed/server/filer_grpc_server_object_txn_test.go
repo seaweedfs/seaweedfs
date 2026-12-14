@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 )
 
 func newTxnTestServer(t *testing.T, seed map[string]*filer.Entry) (*FilerServer, *renameTestStore) {
@@ -1397,4 +1399,404 @@ func TestLookupFenceAcrossClockStep(t *testing.T) {
 	if batch.Results[0].LogTsNs < createTsNs {
 		t.Fatalf("batch lookup fence %d below the create event %d its entry reflects", batch.Results[0].LogTsNs, createTsNs)
 	}
+}
+
+// Multipart completion transfers the selected part's chunks to the object.
+// Only superseded attempts of the requested parts go on the deletion queue,
+// and only once removing the children has succeeded under the object's lock.
+func TestObjectTransactionMultipartPartsCleanup(t *testing.T) {
+	const dir = "/buckets/b/.uploads/u1"
+	events := &captureQueue{}
+	swapNotificationQueue(t, events)
+	for _, tc := range []struct {
+		name            string
+		failList        bool
+		failParent      bool
+		wantErr         bool
+		wantDirSurvives bool
+		wantChildren    bool
+		wantQueued      bool
+		wantParentEvent bool
+	}{
+		{name: "success", wantQueued: true, wantParentEvent: true},
+		{name: "list_failure", failList: true, wantErr: true, wantDirSurvives: true, wantChildren: true},
+		{name: "parent_delete_failure", failParent: true, wantErr: true, wantDirSurvives: true, wantQueued: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(events.snapshot())
+			fs, store := newTxnTestServer(t, map[string]*filer.Entry{dir: newDirectoryEntry(dir, 1)})
+			for i, name := range []string{"0001_old.part", "0001_live.part", "0001_keep.part", "0002_unrequested.part"} {
+				entry := newFileEntry(dir+"/"+name, uint64(i+2))
+				entry.Chunks = []*filer_pb.FileChunk{{FileId: fmt.Sprintf("3,%02d637037d6", i+1), Size: 11}}
+				store.entries[string(entry.FullPath)] = entry
+			}
+			if err := fs.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{LocationPrefix: dir + "/0001_keep", DisableChunkDeletion: true}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.failList {
+				store.listErr = fmt.Errorf("list failed")
+			}
+			if tc.failParent {
+				store.deleteErr = fmt.Errorf("directory delete failed")
+			}
+			resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+				LockKey: "/buckets/b/obj",
+				Mutations: []*filer_pb.ObjectMutation{{
+					Type:           filer_pb.ObjectMutation_DELETE,
+					Directory:      "/buckets/b/.uploads",
+					Name:           "u1",
+					IsRecursive:    true,
+					MultipartParts: []string{"0001_live.part"},
+				}},
+			})
+			if err != nil || (resp.Error != "") != tc.wantErr || (store.entries[dir] != nil) != tc.wantDirSurvives || (store.entries[dir+"/0001_old.part"] != nil) != tc.wantChildren {
+				t.Fatalf("%s: removal = %v, %v (dir=%v child=%v)", tc.name, resp, err, store.entries[dir] != nil, store.entries[dir+"/0001_old.part"] != nil)
+			}
+			seenOld := false
+			seenParent := false
+			for _, e := range events.snapshot()[before:] {
+				if e.key == dir+"/0001_old.part" {
+					seenOld = true
+					if e.notification.DeleteChunks != tc.wantQueued {
+						t.Errorf("old attempt delete data = %v, want %v", e.notification.DeleteChunks, tc.wantQueued)
+					}
+				}
+				if e.key == dir+"/0002_unrequested.part" && e.notification.DeleteChunks {
+					t.Errorf("unrequested part must not delete chunks in upload removal")
+				}
+				if e.key == dir {
+					seenParent = true
+					if !seenOld {
+						t.Error("parent delete overtook the old attempt")
+					}
+				}
+			}
+			if seenOld != tc.wantQueued {
+				t.Errorf("seenOld = %v, want %v", seenOld, tc.wantQueued)
+			}
+			if seenParent != tc.wantParentEvent {
+				t.Errorf("seenParent = %v, want %v", seenParent, tc.wantParentEvent)
+			}
+			var queued []string
+			fs.filer.FileIdDeletionQueue.Consume(func(ids []string) { queued = append(queued, ids...) })
+			if !tc.wantQueued && len(queued) != 0 {
+				t.Errorf("queued %v while children survived", queued)
+			}
+			if tc.wantQueued && (len(queued) != 1 || queued[0] != "3,01637037d6") {
+				t.Errorf("queued %v, want [3,01637037d6]", queued)
+			}
+		})
+	}
+
+	for _, names := range [][]string{{"bad"}, {"0001_a.part", "1_b.part"}} {
+		fs, store := newTxnTestServer(t, map[string]*filer.Entry{
+			dir:                  newDirectoryEntry(dir, 1),
+			dir + "/0001_a.part": newFileEntry(dir+"/0001_a.part", 2),
+		})
+		resp, err := fs.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
+			LockKey: "/buckets/b/obj",
+			Mutations: []*filer_pb.ObjectMutation{{
+				Type:           filer_pb.ObjectMutation_DELETE,
+				Directory:      "/buckets/b/.uploads",
+				Name:           "u1",
+				IsRecursive:    true,
+				MultipartParts: names,
+			}},
+		})
+		if err != nil || resp.Error == "" || store.entries[dir] == nil || store.entries[dir+"/0001_a.part"] == nil {
+			t.Fatalf("invalid selection %v = %v, %v; want error with upload preserved", names, resp, err)
+		}
+	}
+}
+
+func TestObjectTransactionPendingMultipartCompletion(t *testing.T) {
+	const bucket = "/buckets/bkt"
+	const uploads = bucket + "/.uploads"
+	const dir = uploads + "/u1"
+	const obj = bucket + "/obj"
+	const versions = obj + ".versions"
+	for _, partial := range []bool{false, true} {
+		fs, store := newTxnTestServer(t, map[string]*filer.Entry{bucket: newDirectoryEntry(bucket, 1), uploads: newDirectoryEntry(uploads, 2), dir: newDirectoryEntry(dir, 3)})
+		store.entries[dir].Extended = map[string][]byte{s3_constants.ExtMultipartObjectKey: []byte("obj")}
+		commit := func(i int) *filer_pb.ObjectTransactionRequest {
+			name := fmt.Sprintf("0001_%d.part", i)
+			e := newFileEntry(dir+"/"+name, uint64(i+4))
+			e.Chunks = []*filer_pb.FileChunk{{FileId: fmt.Sprintf("3,%02d637037d6", i), Size: 11}}
+			store.entries[string(e.FullPath)] = e
+			return &filer_pb.ObjectTransactionRequest{LockKey: obj, Mutations: []*filer_pb.ObjectMutation{{
+				Type: filer_pb.ObjectMutation_PUT, Directory: versions, Entry: &filer_pb.Entry{Name: fmt.Sprintf("v_%d", i), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 11}, Chunks: e.Chunks, Extended: map[string][]byte{s3_constants.SeaweedFSUploadId: []byte("u1")}}, ConditionKey: dir, Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_EXISTS}}}},
+				{Type: filer_pb.ObjectMutation_DELETE, Directory: uploads, Name: "u1", IsRecursive: true, MultipartParts: []string{name}},
+			}}
+		}
+		// The second attempt only arrives after the first selection.
+		first, second := commit(1), commit(2)
+		initialTsNs := fs.filer.LogFenceTsNs()
+		store.entries[dir].CommitTsNs = initialTsNs
+		if partial {
+			store.listErr = fmt.Errorf("list failed")
+		}
+		ctx := context.Background()
+		r, err := fs.ObjectTransaction(ctx, first)
+		if err != nil || (r.Error != "") != partial || store.entries[versions+"/v_1"] == nil {
+			t.Fatalf("first completion: %v %v", r, err)
+		}
+		store.listErr = nil
+		if partial {
+			// The reservation update must advance CommitTsNs so a stale replay
+			// of upload creation cannot erase ExtMultipartCommitTarget.
+			if store.entries[dir].CommitTsNs <= initialTsNs {
+				t.Fatalf("reservation CommitTsNs = %d, want > %d", store.entries[dir].CommitTsNs, initialTsNs)
+			}
+			staleCreate := newDirectoryEntry(dir, 3)
+			staleCreate.Extended = map[string][]byte{s3_constants.ExtMultipartObjectKey: []byte("obj")}
+			if err := fs.filer.Replay(&filer_pb.SubscribeMetadataResponse{
+				Directory:         uploads,
+				EventNotification: &filer_pb.EventNotification{NewEntry: staleCreate.ToProtoEntry(), NewParentPath: uploads},
+				TsNs:              initialTsNs,
+			}); err != nil {
+				t.Fatalf("stale replay: %v", err)
+			}
+			if got := string(store.entries[dir].Extended[s3_constants.ExtMultipartCommitTarget]); got != "v_1" {
+				t.Fatalf("stale replay clobbered ExtMultipartCommitTarget: got %q, want v_1", got)
+			}
+		} else {
+			// An in-flight part write creates a bare parent before its gateway recheck.
+			if err := fs.filer.CreateEntry(ctx, newFileEntry(dir+"/0001_3.part", 9), nil, false, false, nil, false, 255); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r, err = fs.ObjectTransaction(ctx, second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED || store.entries[versions+"/v_2"] != nil {
+			t.Errorf("partial=%v: stale completion accepted: %v", partial, r)
+		}
+		var queued []string
+		fs.filer.FileIdDeletionQueue.Consume(func(ids []string) { queued = append(queued, ids...) })
+		if partial && len(queued) != 0 || !partial && (len(queued) != 1 || queued[0] != "3,02637037d6") {
+			t.Errorf("partial=%v: queued %v", partial, queued)
+		}
+		if partial {
+			// Rolling back the failed version reopens the upload for a fresh commit.
+			delete(store.entries, versions+"/v_1")
+			r, err = fs.ObjectTransaction(ctx, second)
+			if err != nil || r.Error != "" || store.entries[versions+"/v_2"] == nil {
+				t.Fatalf("retry after rollback: %v %v", r, err)
+			}
+			var afterRollback []string
+			fs.filer.FileIdDeletionQueue.Consume(func(ids []string) { afterRollback = append(afterRollback, ids...) })
+			if len(afterRollback) != 1 || afterRollback[0] != "3,01637037d6" {
+				t.Errorf("after rollback queued %v, want [3,01637037d6]", afterRollback)
+			}
+		}
+	}
+
+	t.Run("null_slot_partial_commit_and_guarded_recovery", func(t *testing.T) {
+		fs, store := newTxnTestServer(t, map[string]*filer.Entry{bucket: newDirectoryEntry(bucket, 1), uploads: newDirectoryEntry(uploads, 2), dir: newDirectoryEntry(dir, 3)})
+		store.entries[dir].Extended = map[string][]byte{s3_constants.ExtMultipartObjectKey: []byte("obj")}
+		mkCommit := func(i int) *filer_pb.ObjectTransactionRequest {
+			name := fmt.Sprintf("0001_%d.part", i)
+			e := newFileEntry(dir+"/"+name, uint64(i+4))
+			e.Chunks = []*filer_pb.FileChunk{{FileId: fmt.Sprintf("3,%02d637037d6", i), Size: 11}}
+			store.entries[string(e.FullPath)] = e
+			return &filer_pb.ObjectTransactionRequest{LockKey: obj, Mutations: []*filer_pb.ObjectMutation{{
+				Type: filer_pb.ObjectMutation_PUT, Directory: bucket, Entry: &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 11}, Chunks: e.Chunks, Extended: map[string][]byte{s3_constants.SeaweedFSUploadId: []byte("u1")}}, ConditionKey: dir, Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_EXISTS}}}},
+				{Type: filer_pb.ObjectMutation_DELETE, Directory: uploads, Name: "u1", IsRecursive: true, MultipartParts: []string{name}},
+			}}
+		}
+		first, second := mkCommit(1), mkCommit(2)
+		store.listErr = fmt.Errorf("list failed")
+		ctx := context.Background()
+		if r, err := fs.ObjectTransaction(ctx, first); err != nil || r.Error == "" || store.entries[obj] == nil {
+			t.Fatalf("partial commit = %v, %v", r, err)
+		}
+		store.listErr = nil
+		if r, err := fs.ObjectTransaction(ctx, second); err != nil || r.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+			t.Fatalf("competing commit over pending null slot = %v, %v; want PRECONDITION_FAILED", r, err)
+		}
+		for _, name := range []string{"prior_version", "delete_marker", "new_manifest"} {
+			t.Run(name, func(t *testing.T) {
+				prior := "7c2d"
+				if name == "delete_marker" {
+					prior = "null"
+				}
+				fs, store := newTxnTestServer(t, map[string]*filer.Entry{bucket: newDirectoryEntry(bucket, 1), uploads: newDirectoryEntry(uploads, 2), dir: newDirectoryEntry(dir, 3), versions: newDirectoryEntry(versions, 4)})
+				store.entries[dir].Extended = map[string][]byte{s3_constants.ExtMultipartObjectKey: []byte("obj")}
+				store.entries[versions].Extended = map[string][]byte{s3_constants.ExtLatestVersionIdKey: []byte(prior), s3_constants.ExtLatestVersionFileNameKey: []byte("v_" + prior)}
+				version := newFileEntry(versions+"/v_"+prior, 5)
+				version.Extended = map[string][]byte{s3_constants.ExtVersionIdKey: []byte(prior)}
+				if prior == "null" {
+					version.Extended[s3_constants.ExtDeleteMarkerKey] = []byte("true")
+				}
+				store.entries[string(version.FullPath)] = version
+				req := proto.Clone(first).(*filer_pb.ObjectTransactionRequest)
+				req.Mutations[0].Entry.Extended[s3_constants.ExtVersionIdKey] = []byte("null")
+				part := newFileEntry(dir+"/0001_1.part", 6)
+				part.Chunks = req.Mutations[0].Entry.Chunks
+				store.entries[string(part.FullPath)] = part
+				if name == "new_manifest" {
+					// A retried completion can fold the same part into a fresh manifest.
+					var volume *reuseManifestVolume
+					fs, volume = newReuseManifestServer(t, store)
+					manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: part.Chunks})
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, id := range []string{"1,01637037d6", "1,02637037d6"} {
+						volume.blobs[filer.ChunkIdentity(id)] = manifest
+					}
+					req.Mutations[0].Entry.Chunks = []*filer_pb.FileChunk{{FileId: "1,01637037d6", Size: 11, IsChunkManifest: true}}
+				}
+				store.listErr = fmt.Errorf("list failed")
+				if r, err := fs.ObjectTransaction(ctx, req); err != nil || r.Error == "" || r.GetFailedMutation() != 1 || store.entries[obj] == nil {
+					t.Fatalf("partial suspended commit = %v, %v", r, err)
+				}
+				store.listErr = nil
+				competing := proto.Clone(second).(*filer_pb.ObjectTransactionRequest)
+				competing.Mutations[0].Entry.Extended[s3_constants.ExtVersionIdKey] = []byte("null")
+				if r, err := fs.ObjectTransaction(ctx, competing); err != nil || r.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+					t.Fatalf("competing suspended replay = %v, %v", r, err)
+				}
+				// A retry with matching PUT chunks but mismatched MultipartParts must be refused.
+				late := newFileEntry(dir+"/0001_2.part", 7)
+				late.Chunks = []*filer_pb.FileChunk{{FileId: "3,02637037d6", Size: 11}}
+				store.entries[string(late.FullPath)] = late
+				mismatchedParts := proto.Clone(req).(*filer_pb.ObjectTransactionRequest)
+				mismatchedParts.Mutations[1].MultipartParts = []string{"0001_2.part"}
+				if r, err := fs.ObjectTransaction(ctx, mismatchedParts); err != nil || r.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+					t.Fatalf("mismatched MultipartParts suspended replay = %v, %v", r, err)
+				}
+				if name == "new_manifest" {
+					req.Mutations[0].Entry.Chunks = []*filer_pb.FileChunk{{FileId: "1,02637037d6", Size: 11, IsChunkManifest: true}}
+				}
+				if r, err := fs.ObjectTransaction(ctx, req); err != nil || r.Error != "" || store.entries[dir] != nil || !chunkFidsEqual(store.entries[obj], filer_pb.FileIdsString(req.Mutations[0].Entry.Chunks)) {
+					t.Fatalf("suspended replay = %v, %v", r, err)
+				}
+				var queued []string
+				fs.filer.FileIdDeletionQueue.Consume(func(ids []string) { queued = append(queued, ids...) })
+				slices.Sort(queued)
+				wantQueued := []string{"3,02637037d6"}
+				if name == "new_manifest" {
+					wantQueued = []string{"1,01637037d6", "3,02637037d6"}
+				}
+				if !slices.Equal(queued, wantQueued) {
+					t.Errorf("suspended replay queued %v, want %v", queued, wantQueued)
+				}
+			})
+		}
+		// Guarded recovery refuses when the expected chunks do not match.
+		badRecovery := &filer_pb.ObjectTransactionRequest{LockKey: obj, Mutations: []*filer_pb.ObjectMutation{{
+			Type: filer_pb.ObjectMutation_DELETE, Directory: uploads, Name: "u1", IsRecursive: true, MultipartParts: []string{"0001_2.part"},
+			ConditionKey: obj, Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+				{Kind: filer_pb.WriteCondition_IF_EXISTS},
+				{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL, Fids: []string{"3,02637037d6"}},
+			}},
+		}}}
+		if r, err := fs.ObjectTransaction(ctx, badRecovery); err != nil || r.ErrorCode != filer_pb.FilerError_PRECONDITION_FAILED {
+			t.Fatalf("mismatched recovery = %v, %v; want PRECONDITION_FAILED", r, err)
+		}
+		// Guarded recovery with the committed chunks removes the upload and reclaims the superseded attempt.
+		goodRecovery := &filer_pb.ObjectTransactionRequest{LockKey: obj, Mutations: []*filer_pb.ObjectMutation{{
+			Type: filer_pb.ObjectMutation_DELETE, Directory: uploads, Name: "u1", IsRecursive: true, MultipartParts: []string{"0001_1.part"},
+			ConditionKey: obj, Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+				{Kind: filer_pb.WriteCondition_IF_EXISTS},
+				{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL, Fids: []string{"3,01637037d6"}},
+			}},
+		}}}
+		if r, err := fs.ObjectTransaction(ctx, goodRecovery); err != nil || r.Error != "" || store.entries[dir] != nil {
+			t.Fatalf("matching recovery = %v, %v", r, err)
+		}
+		var queued []string
+		fs.filer.FileIdDeletionQueue.Consume(func(ids []string) { queued = append(queued, ids...) })
+		if len(queued) != 1 || queued[0] != "3,02637037d6" {
+			t.Errorf("recovery queued %v, want [3,02637037d6]", queued)
+		}
+	})
+
+	t.Run("serializes_late_part_create_with_upload_removal", func(t *testing.T) {
+		fs, store := newTxnTestServer(t, map[string]*filer.Entry{
+			bucket:  newDirectoryEntry(bucket, 1),
+			uploads: newDirectoryEntry(uploads, 2),
+			dir:     newDirectoryEntry(dir, 3),
+		})
+		store.entries[dir].Extended = map[string][]byte{s3_constants.ExtMultipartObjectKey: []byte("obj")}
+		selected := newFileEntry(dir+"/0001_1.part", 4)
+		selected.Chunks = []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 11}}
+		store.entries[string(selected.FullPath)] = selected
+
+		// Attempt to publish a late retry right between listing and DeleteFolderChildren.
+		ctx := context.Background()
+		lateDone := make(chan error, 1)
+		lateInserted := make(chan struct{}, 1)
+		store.afterOp = func(op string, p util.FullPath) {
+			if op == "insert" && p == dir+"/0001_late.part" {
+				select {
+				case lateInserted <- struct{}{}:
+				default:
+				}
+			}
+		}
+		store.afterList = func(p util.FullPath) {
+			if p != dir {
+				return
+			}
+			if lock, ok := fs.entryLockTable.TryAcquireLock("part ancestor", dir, util.SharedLock); ok {
+				fs.entryLockTable.ReleaseLock(dir, lock)
+				t.Error("upload directory not locked during removal")
+			}
+			go func() {
+				resp, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+					Directory: dir,
+					Entry: &filer_pb.Entry{
+						Name:       "0001_late.part",
+						Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 11},
+						Chunks:     []*filer_pb.FileChunk{{FileId: "3,09637037d6", Size: 11}},
+					},
+				})
+				if err == nil && resp.Error != "" {
+					err = fmt.Errorf("%s", resp.Error)
+				}
+				lateDone <- err
+			}()
+			// Give the goroutine a brief moment to reach the upload lock;
+			// without serialization it inserts immediately and gets erased unqueued.
+			select {
+			case <-lateInserted:
+				t.Error("late .part CreateEntry interleaved between listing and DeleteFolderChildren")
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+
+		resp, err := fs.ObjectTransaction(ctx, &filer_pb.ObjectTransactionRequest{
+			LockKey: obj,
+			Mutations: []*filer_pb.ObjectMutation{
+				{
+					Type: filer_pb.ObjectMutation_PUT, Directory: bucket,
+					Entry:        &filer_pb.Entry{Name: "obj", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 11}, Chunks: selected.Chunks, Extended: map[string][]byte{s3_constants.SeaweedFSUploadId: []byte("u1")}},
+					ConditionKey: dir, Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_EXISTS}}},
+				},
+				{Type: filer_pb.ObjectMutation_DELETE, Directory: uploads, Name: "u1", IsRecursive: true, MultipartParts: []string{"0001_1.part"}},
+			},
+		})
+		if err != nil || resp.Error != "" {
+			t.Fatalf("ObjectTransaction: %v %v", resp, err)
+		}
+		if createErr := <-lateDone; createErr != nil {
+			t.Fatalf("late CreateEntry: %v", createErr)
+		}
+		// Because CreateEntry waited until removal finished, the late part either
+		// survives in a bare directory for the gateway's checkUploadStillOpen to
+		// reclaim, or had its chunks queued — never silently erased unqueued.
+		store.mu.Lock()
+		lateEntry := store.entries[dir+"/0001_late.part"]
+		bareDir := store.entries[dir]
+		store.mu.Unlock()
+		if lateEntry == nil {
+			t.Fatal("late part was erased without queueing its chunk")
+		}
+		if bareDir != nil && len(bareDir.Extended[s3_constants.ExtMultipartObjectKey]) != 0 {
+			t.Error("recreated directory unexpectedly still carries upload metadata")
+		}
+	})
 }

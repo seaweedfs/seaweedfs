@@ -26,8 +26,16 @@ type statsCache struct {
 	filer_pb.StatisticsResponse
 	quotaRefresh uint64        // invalidates statfs requests started before a quota refresh
 	lastChecked  int64         // unix time in seconds the last refresh started
-	refreshed    bool          // a refresh has finished, answered or not
-	refreshing   chan struct{} // closed when the refresh in flight finishes; nil if none
+	refreshed    bool          // stats were installed or a statfs refresh finished
+	refreshing   chan struct{} // closed when the statfs refresh in flight finishes; nil if none
+	ready        chan struct{} // closed once refreshed is set; nil until a statfs waits
+}
+
+func (s *statsCache) markRefreshedLocked() {
+	if !s.refreshed && s.ready != nil {
+		close(s.ready)
+	}
+	s.refreshed = true
 }
 
 // diskSizes reports the sizes df and the quota work from. By default that is
@@ -47,7 +55,7 @@ func (wfs *WFS) diskSizes() (totalSize, usedSize uint64) {
 
 // refreshStats starts a refresh of the stats from the filer when they are
 // older than statsRefreshInterval and no refresh is in flight. It returns a
-// channel to wait on until the first refresh has finished, and nil after.
+// channel to wait on until the first stats arrive from either poll, and nil after.
 func (wfs *WFS) refreshStats() <-chan struct{} {
 	wfs.stats.Lock()
 	defer wfs.stats.Unlock()
@@ -60,7 +68,10 @@ func (wfs *WFS) refreshStats() <-chan struct{} {
 	if wfs.stats.refreshed {
 		return nil
 	}
-	return wfs.stats.refreshing
+	if wfs.stats.ready == nil {
+		wfs.stats.ready = make(chan struct{})
+	}
+	return wfs.stats.ready
 }
 
 func (wfs *WFS) pollStats(done chan struct{}) {
@@ -100,7 +111,7 @@ func (wfs *WFS) fetchStats(done chan struct{}, quotaRefresh uint64) {
 		// the last known sizes beat the empty filesystem a bare return reports
 		glog.V(0).Infof("reading filer stats %v: %v", request, err)
 	}
-	wfs.stats.refreshed = true
+	wfs.stats.markRefreshedLocked()
 	wfs.stats.refreshing = nil
 	wfs.stats.Unlock()
 	close(done)

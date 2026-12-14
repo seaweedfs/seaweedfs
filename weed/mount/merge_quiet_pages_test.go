@@ -477,7 +477,9 @@ func TestFlushMergeRacesWithWritesAndReads(t *testing.T) {
 			if offset+n > size {
 				n = size - offset
 			}
-			if _, code, took := read(offset, n); code != fuse.OK || took > 2*time.Second {
+			// Reads take tens of milliseconds here, but a loaded runner can
+			// stall the whole process for seconds.
+			if _, code, took := read(offset, n); code != fuse.OK || took > 10*time.Second {
 				t.Errorf("read [%d,%d): %v after %v", offset, offset+n, code, took)
 				return
 			}

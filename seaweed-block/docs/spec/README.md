@@ -100,6 +100,7 @@ Two kinds of config are **expected to violate**:
 | `RetentionGCMulti.tla` | `cfg/S9b_*` | |
 | `ForkDelete.tla` | `cfg/ForkDelete_*` | snapshot delete in any order with forks |
 | `RestoreIndependence.tla` | `cfg/RestoreIndependence_*` | independent restore |
+| `PromoSelect.tla` | `cfg/PromoSelect_*` | which replica a failover may promote: (last data epoch, LSN) and acknowledgement only through an own-epoch entry |
 
 Each `.cfg` names its spec on its first line.
 
@@ -139,6 +140,7 @@ configurations and the counterexamples.
 | `HeadReopenBelt.tla` | `cfg/HeadReopenBelt.cfg` | one HEAD, one old server-held CAS, one reopen, one new acknowledged image, one nonempty base | 12 | storage I/O and durability; WAL recovery; an empty root with a delayed first exclusive create |
 | `PlainDetach.tla` | `cfg/PlainDetach.cfg` | up to two I/O readers, frontend close | 10 | HEAD publication; authority; physical I/O; wall-clock bounds; failure settlement |
 | `PlainSealReplay.tla` | `cfg/PlainSealReplay.cfg` | one seal request, process memory kept or lost, seven read observations of HEAD | 42 | the controller's pending record and its boot refusal; the hand-over; RPC delivery |
+| `PromoSelect.tla` | `cfg/PromoSelect_epoch_own_host.cfg` | N=5 replicas, K=2 acknowledgements, Need=3 fenced answers, MaxL=2 entries per log, MaxE=4 epochs; pick by (last data epoch, LSN), acknowledge only through an own-epoch entry | 6,522,304 | the fencing round's messages and timing; shipping and barriers as separate steps; guest data contents; catch-up and rebuild |
 | `RestoreIndependence.tla` | `cfg/RestoreIndependence_nc_safe_n4.cfg` | no-claim design, the largest of the safe configurations (`n4`) | 2,752,518 | guest writes to the target while it takes ownership; GC that takes time; more than one restore per snapshot |
 | `ScopedMaintenanceGC.tla` | `ScopedMaintenanceGC_safe.cfg` | three keys across two volumes, one foreign-only root | 10 | the complete mark and the grace timing (in `RetentionGCTiming`); density and metadata-RPC cost |
 | `SealedReopen.tla` | `cfg/SealedReopen.cfg` | one sealed HEAD of the same holder and epoch, one reopen | 2 | the hand-over and its liveness; RPC delivery; any other holder or epoch |

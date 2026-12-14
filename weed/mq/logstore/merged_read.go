@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
@@ -21,9 +22,10 @@ type TableReader interface {
 type PartitionTable func() (TableReader, error)
 
 // GenMergedReadFunc reads a partition's log files and compacted parquet, and,
-// when table is set, its topic's table below the table's high-water mark.
-func GenMergedReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition, table PartitionTable) log_buffer.LogReadFromDiskFuncType {
-	return tierReadFuncs(table, mergeReadFuncs(newLogReader(filerClient, t, p), newParquetReader(filerClient, t, p)))
+// when table is set, its topic's table below the table's high-water mark. Log
+// chunks are found through locator.
+func GenMergedReadFunc(filerClient filer_pb.FilerClient, locator filer.LogChunkLocator, t topic.Topic, p topic.Partition, table PartitionTable) log_buffer.LogReadFromDiskFuncType {
+	return tierReadFuncs(table, mergeReadFuncs(newLogReader(filerClient, locator, t, p), newParquetReader(filerClient, t, p)))
 }
 
 // errTableMoved stops a read of the files that found a gap the table took
@@ -196,8 +198,8 @@ func mergeReadFuncs(logs logReader, readParquet parquetReadFunc) log_buffer.LogR
 			return
 		}
 
-		// If live logs returned data, update startPosition for parquet read
-		if lastReadPosition.Offset > startPosition.Offset || lastReadPosition.Time.After(startPosition.Time) {
+		// a time position's offset is a sentinel or a batch index, so only its time says it moved
+		if lastReadPosition.Time.After(startPosition.Time) {
 			startPosition = lastReadPosition
 		}
 

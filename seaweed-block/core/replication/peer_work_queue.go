@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/transport"
 )
@@ -18,6 +19,15 @@ var (
 	// length its barrier reports.
 	ErrPeerNotInSync = errors.New("replication: peer is not in sync")
 )
+
+// peerQueueNoProgress is how long an enqueue to a full peer queue waits
+// with no progress before the peer is invalidated (ErrPeerQueueSaturated).
+// It is a no-progress window: a job the worker takes, or a frame written on
+// the wire to the peer (one job can ship many frames, each with its own
+// write deadline), renews it. So a slow peer that keeps shipping is never
+// invalidated by a burst, and a worker that neither takes a job nor writes a
+// frame for the whole window is.
+const peerQueueNoProgress = 10 * time.Second
 
 type peerWorkKind uint8
 
@@ -53,6 +63,13 @@ type peerWorkQueueOps struct {
 	barrier    func(context.Context, uint64) (uint64, error)
 	learnStore func() bool
 	invalidate func(string)
+	// progress (optional) is a monotone count of the peer's shipping
+	// progress inside jobs (frames sent): a long job that keeps sending is
+	// a worker that can step.
+	progress func() uint64
+	// reopen (optional) asks the owner to reopen admission if the peer is
+	// healthy again (see saturate).
+	reopen func()
 }
 
 // peerWorkQueue is one lineage-scoped, bounded FIFO. Writes and barriers share
@@ -67,6 +84,29 @@ type peerWorkQueue struct {
 	done     chan struct{}
 	stop     chan struct{}
 	stopping bool
+	// slotFreed is closed, and replaced, under mu each time the worker takes
+	// a job off jobs: a broadcast to every enqueue waiting on a full queue
+	// (the drainer, Sync and ShipEntry can all wait on one queue).
+	slotFreed chan struct{}
+	// sent counts every job sent on jobs; every send happens under mu, so
+	// sent - len(jobs) is, under mu, exactly the jobs the worker has taken
+	// off jobs (published or not): the queue's progress.
+	sent        uint64
+	saturating  bool  // saturate decided and is invalidating the peer, under mu
+	saturateErr error // the saturation error, set with saturating
+	noProgress  time.Duration
+	// testBeforeSlotWait (tests) runs in waitForSlot after the queue was
+	// found full and the window's timer started, before the wait.
+	testBeforeSlotWait func()
+	// testAfterDequeue (tests) runs in the worker after it took a job off
+	// jobs, before it publishes the dequeue.
+	testAfterDequeue func()
+	// testSaturating (tests) runs in saturate after it decided to
+	// saturate, between the queue's first state change and the second.
+	testSaturating func()
+	// testSaturated (tests) runs in saturate after the peer was invalidated,
+	// before the queue turns terminal.
+	testSaturated func()
 
 	mu          sync.Mutex
 	closed      bool
@@ -104,6 +144,8 @@ func newPeerWorkQueue(peer *ReplicaPeer, depth int) *peerWorkQueue {
 		},
 		learnStore: peer.learnStore,
 		invalidate: peer.Invalidate,
+		progress:   peer.emittedFramesProgress(),
+		reopen:     peer.reopenIfHealthy,
 	})
 }
 
@@ -113,24 +155,33 @@ func newPeerWorkQueueWithOps(peerID string, depth int, ops peerWorkQueueOps) *pe
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	q := &peerWorkQueue{
-		peerID: peerID,
-		ops:    ops,
-		ctx:    ctx,
-		cancel: cancel,
-		jobs:   make(chan peerWork, depth),
-		done:   make(chan struct{}),
-		stop:   make(chan struct{}),
+		peerID:    peerID,
+		ops:       ops,
+		ctx:       ctx,
+		cancel:    cancel,
+		jobs:      make(chan peerWork, depth),
+		done:      make(chan struct{}),
+		stop:      make(chan struct{}),
+		slotFreed: make(chan struct{}),
+
+		noProgress: peerQueueNoProgress,
 	}
 	go q.run()
 	return q
 }
 
 func (q *peerWorkQueue) enqueueWrite(write LocalWrite, result chan<- peerWorkResult) (int, error) {
-	return q.enqueue(peerWork{kind: peerWorkWrite, write: write, result: result})
+	return q.enqueueWriteContext(context.Background(), write, result)
+}
+
+// enqueueWriteContext is enqueueWrite, and a wait for a slot ends with ctx's
+// error when ctx ends (the peer is not degraded).
+func (q *peerWorkQueue) enqueueWriteContext(ctx context.Context, write LocalWrite, result chan<- peerWorkResult) (int, error) {
+	return q.enqueue(ctx, peerWork{kind: peerWorkWrite, write: write, result: result})
 }
 
 func (q *peerWorkQueue) enqueueBarrier(targetLSN uint64, result chan<- peerWorkResult) (int, error) {
-	return q.enqueue(peerWork{kind: peerWorkBarrier, targetLSN: targetLSN, result: result})
+	return q.enqueue(context.Background(), peerWork{kind: peerWorkBarrier, targetLSN: targetLSN, result: result})
 }
 
 // tryLearnStore queues a store-learning job when there is room, and reports
@@ -139,40 +190,171 @@ func (q *peerWorkQueue) enqueueBarrier(targetLSN uint64, result chan<- peerWorkR
 func (q *peerWorkQueue) tryLearnStore(result chan<- peerWorkResult) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed {
+	if q.closed || q.saturating {
 		return false
 	}
 	select {
 	case q.jobs <- peerWork{kind: peerWorkLearnStore, result: result}:
+		q.sent++
 		return true
 	default:
 		return false
 	}
 }
 
-func (q *peerWorkQueue) enqueue(work peerWork) (int, error) {
+// enqueue queues work, waiting (no lock held) for a slot while the queue is
+// full; see waitForSlot. A caller holding a volume lock uses tryEnqueue.
+func (q *peerWorkQueue) enqueue(ctx context.Context, work peerWork) (int, error) {
+	for {
+		depth, full, err := q.tryEnqueue(work)
+		if !full {
+			return depth, err
+		}
+		if err := q.waitForSlot(ctx); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// tryEnqueue queues work if there is a slot, without waiting: full reports a
+// full queue (nothing queued, no error). The send happens under q.mu with
+// closed checked, so a job never lands after the worker drained and exited.
+func (q *peerWorkQueue) tryEnqueue(work peerWork) (depth int, full bool, err error) {
 	q.mu.Lock()
+	defer q.mu.Unlock()
 	if q.closed {
-		err := q.closedErrorLocked()
-		q.mu.Unlock()
-		return 0, err
+		return 0, false, q.closedErrorLocked()
+	}
+	if q.saturating { // saturation is one step: no new job once decided
+		return 0, false, q.saturateErr
 	}
 	select {
 	case q.jobs <- work:
-		depth := len(q.jobs)
-		q.mu.Unlock()
-		return depth, nil
+		q.sent++
+		return len(q.jobs), false, nil
 	default:
-		err := fmt.Errorf("%w: peer %s depth %d", ErrPeerQueueSaturated, q.peerID, cap(q.jobs))
+		return 0, true, nil
+	}
+}
+
+// takenLocked is the number of jobs the worker has taken off jobs; q.mu held.
+func (q *peerWorkQueue) takenLocked() uint64 { return q.sent - uint64(len(q.jobs)) }
+
+// progressLocked is the queue's progress mark: the jobs the worker has
+// taken, plus the frames the peer's shipping sent inside them (a long job
+// that keeps sending is a worker that can step); q.mu held.
+func (q *peerWorkQueue) progressLocked() uint64 {
+	p := q.takenLocked()
+	if q.ops.progress != nil {
+		p += q.ops.progress()
+	}
+	return p
+}
+
+// hasRoom reports whether an enqueue would not wait: a free slot, or a
+// terminal queue (whose enqueue returns its error at once).
+func (q *peerWorkQueue) hasRoom() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.closed || q.saturating || len(q.jobs) < cap(q.jobs)
+}
+
+// waitForSlot waits, holding no lock, until the queue has room (nil), ctx
+// ends (ctx's error; the peer is not degraded), the queue closes (its
+// terminal error), or the worker frees no slot for the whole no-progress
+// window: then the queue saturates (ErrPeerQueueSaturated, the peer
+// invalidated). The room check, the slotFreed snapshot and the dequeue
+// count are taken together under mu, so any dequeue after a full check wakes
+// this waiter (and every other), and saturate refuses if one happened; a
+// caller that finds the queue full again waits a fresh window, so the window
+// renews at each dequeue.
+func (q *peerWorkQueue) waitForSlot(ctx context.Context) error {
+	q.mu.Lock()
+	if q.saturating {
+		err := q.saturateErr
+		q.mu.Unlock()
+		return err
+	}
+	if q.closed || len(q.jobs) < cap(q.jobs) {
+		q.mu.Unlock()
+		return nil
+	}
+	freed, seen := q.slotFreed, q.progressLocked()
+	q.mu.Unlock()
+	t := time.NewTimer(q.noProgress)
+	defer t.Stop()
+	if q.testBeforeSlotWait != nil {
+		q.testBeforeSlotWait()
+	}
+	select {
+	case <-freed:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-q.stop:
+		return q.closedError()
+	case <-q.ctx.Done():
+		return q.closedError()
+	case <-t.C:
+		return q.saturate(ctx, seen)
+	}
+}
+
+// saturate makes a full queue terminal with ErrPeerQueueSaturated and
+// invalidates the peer, if the queue made no progress since the waiter saw
+// mark seen (progressLocked) and the waiter's caller has not given up: a
+// cancelled caller ends with ctx's error and never saturates; a queue that
+// progressed or has room by then, or is already terminal or saturating, is
+// left as it is. For the volume it is one step: the peer is invalidated
+// before the queue turns terminal, so a terminal saturated queue never has
+// a healthy peer (replaceTerminalPeerQueueLocked replaces only that).
+func (q *peerWorkQueue) saturate(ctx context.Context, seen uint64) error {
+	q.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		q.mu.Unlock()
+		return err
+	}
+	if q.closed {
+		err := q.closedErrorLocked()
+		q.mu.Unlock()
+		return err
+	}
+	if q.saturating {
+		err := q.saturateErr
+		q.mu.Unlock()
+		return err
+	}
+	err := fmt.Errorf("%w: peer %s depth %d", ErrPeerQueueSaturated, q.peerID, cap(q.jobs))
+	if q.progressLocked() != seen || len(q.jobs) < cap(q.jobs) {
+		q.mu.Unlock()
+		return nil
+	}
+	q.saturating, q.saturateErr = true, err
+	q.mu.Unlock()
+	if q.testSaturating != nil {
+		q.testSaturating()
+	}
+	if q.ops.invalidate != nil {
+		q.ops.invalidate(err.Error()) // the peer first
+	}
+	if q.testSaturated != nil {
+		q.testSaturated()
+	}
+	q.mu.Lock()
+	if !q.closed {
 		q.closed = true
 		q.terminalErr = err
 		q.cancel()
-		q.mu.Unlock()
-		if q.ops.invalidate != nil {
-			q.ops.invalidate(err.Error())
-		}
-		return 0, err
 	}
+	err = q.closedErrorLocked()
+	q.mu.Unlock()
+	// A heal between the invalidation and the close found the queue not yet
+	// terminal and reopened nothing: reopen now if the peer is healthy (a
+	// no-op while it is still invalidated).
+	if q.ops.reopen != nil {
+		q.ops.reopen()
+	}
+	return err
 }
 
 func (q *peerWorkQueue) closeAndWait() {
@@ -196,12 +378,30 @@ func (q *peerWorkQueue) closeAndWait() {
 func (q *peerWorkQueue) exchange(ctx context.Context, fn func(context.Context) (transport.BarrierAck, error)) (transport.BarrierAck, error) {
 	result := make(chan peerWorkResult, 1)
 	work := peerWork{kind: peerWorkExchange, ctx: ctx, exchange: fn, result: result}
-	select {
-	case <-ctx.Done():
-		return transport.BarrierAck{}, ctx.Err()
-	case <-q.stop:
-		return transport.BarrierAck{}, q.closedError()
-	case q.jobs <- work:
+	for queued := false; !queued; { // the send under mu, as every send (see sent)
+		q.mu.Lock()
+		if q.stopping {
+			q.mu.Unlock()
+			return transport.BarrierAck{}, q.closedError()
+		}
+		select {
+		case q.jobs <- work:
+			q.sent++
+			queued = true
+		default:
+		}
+		freed := q.slotFreed
+		q.mu.Unlock()
+		if queued {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return transport.BarrierAck{}, ctx.Err()
+		case <-q.stop:
+			return transport.BarrierAck{}, q.closedError()
+		case <-freed:
+		}
 	}
 	select {
 	case <-ctx.Done():
@@ -233,6 +433,13 @@ func (q *peerWorkQueue) run() {
 		case <-q.stop:
 			return
 		case work := <-q.jobs:
+			if q.testAfterDequeue != nil {
+				q.testAfterDequeue()
+			}
+			q.mu.Lock() // a slot freed: wake every enqueue waiting on it
+			close(q.slotFreed)
+			q.slotFreed = make(chan struct{})
+			q.mu.Unlock()
 			select {
 			case <-q.stop:
 				q.complete(work, peerWorkResult{peerID: q.peerID, err: q.closedError()})

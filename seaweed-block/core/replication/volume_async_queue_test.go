@@ -185,6 +185,9 @@ func TestReplicationVolume_QueueSaturationIsTypedAndCounted(t *testing.T) {
 		},
 		invalidate: peer.Invalidate,
 	})
+	// The worker is stuck, so the full queue saturates once its no-progress
+	// window passes with no slot freed (shortened here from 10 s).
+	q.noProgress = 100 * time.Millisecond
 	v.mu.Lock()
 	v.peerQueues["slow"] = q
 	v.mu.Unlock()
