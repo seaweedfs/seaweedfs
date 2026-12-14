@@ -3,6 +3,7 @@ package replication
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -688,6 +689,15 @@ func TestASaturatedQueueIsNotReplacedBeforeItsPeerIsInvalidated(t *testing.T) {
 			<-release
 		})
 	}
+	var orderErr atomic.Value
+	q.testSaturated = func() { // between the two steps: the peer invalidated, the queue still open
+		q.mu.Lock()
+		closed := q.closed
+		q.mu.Unlock()
+		if s := peer.State(); s == ReplicaHealthy || closed {
+			orderErr.Store(fmt.Sprintf("at the step between: peer %s, queue closed %v; want the peer invalidated and the queue open", s, closed))
+		}
+	}
 	v.mu.Lock()
 	v.peerQueues["slow"] = q
 	v.mu.Unlock()
@@ -720,5 +730,152 @@ func TestASaturatedQueueIsNotReplacedBeforeItsPeerIsInvalidated(t *testing.T) {
 	<-syncDone
 	if current != q {
 		t.Fatalf("the saturated queue was replaced while its peer was %s (before the invalidation)", state)
+	}
+	for end := time.Now().Add(2 * time.Second); !q.isTerminal() && time.Now().Before(end); {
+		time.Sleep(time.Millisecond) // the saturation finishes (and has passed its step between)
+	}
+	if e, _ := orderErr.Load().(string); e != "" {
+		t.Fatal(e)
+	}
+}
+
+// While saturation runs (decided, the peer being invalidated, the queue not
+// yet terminal), the queue takes no new job, although the worker frees a
+// slot: an enqueue gets the saturation error, as after the close.
+func TestASaturatingQueueTakesNoNewJob(t *testing.T) {
+	gate, shipping := make(chan struct{}), make(chan struct{}, 8)
+	q := newPeerWorkQueueWithOps("r2", 1, peerWorkQueueOps{
+		ship: func(ctx context.Context, w LocalWrite) (bool, error) {
+			shipping <- struct{}{}
+			if w.LSN != 1 {
+				return true, nil
+			}
+			select {
+			case <-gate:
+				return true, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		},
+		invalidate: func(string) {},
+	})
+	q.noProgress = 50 * time.Millisecond
+	held, release := make(chan struct{}), make(chan struct{})
+	var once, released sync.Once
+	releaseHook := func() { released.Do(func() { close(release) }) }
+	defer q.closeAndWait()
+	defer releaseHook()
+	q.testSaturating = func() {
+		once.Do(func() {
+			close(held)
+			<-release
+		})
+	}
+	results := make(chan peerWorkResult, 8)
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+		t.Fatal(err)
+	}
+	<-shipping                                                             // the worker holds write 1
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil { // the buffer is full
+		t.Fatal(err)
+	}
+	go func() { _, _ = q.enqueueWrite(LocalWrite{LSN: 3}, results) }() // waits, then saturates after the window
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the queue never began to saturate")
+	}
+	close(gate) // write 1 ends; the worker takes write 2: a slot is free while saturation runs
+	<-shipping
+	for q.takenAndBuffered() > 0 { // until the buffer is empty
+		time.Sleep(time.Millisecond)
+	}
+	_, full, err := q.tryEnqueue(peerWork{kind: peerWorkWrite, write: LocalWrite{LSN: 4}, result: results})
+	releaseHook()
+	if full || !errors.Is(err, ErrPeerQueueSaturated) {
+		t.Fatalf("an enqueue while the queue saturates: full=%v err=%v; want ErrPeerQueueSaturated (the queue takes no new job)", full, err)
+	}
+}
+
+// takenAndBuffered is the number of jobs waiting in the buffer (tests).
+func (q *peerWorkQueue) takenAndBuffered() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.jobs)
+}
+
+// A heal that lands between the invalidation and the close (the peer back
+// in sync while the queue is not yet terminal, so its reopen finds nothing
+// to replace) still reopens admission: once the queue turns terminal with a
+// healthy peer, it is replaced without waiting for another write.
+func TestAHealDuringSaturationReopensTheQueue(t *testing.T) {
+	addr, _ := replicaHarness(t, "sat-heal")
+	v := volumeHarness(t, "sat-heal")
+	if err := v.UpdateReplicaSet(1, []ReplicaTarget{targetFor("slow", addr, 1, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	gate, shipping := make(chan struct{}), make(chan struct{}, 8)
+	v.mu.Lock()
+	oldQueue := v.peerQueues["slow"]
+	peer := v.peers["slow"]
+	v.mu.Unlock()
+	oldQueue.closeAndWait()
+	q := newPeerWorkQueueWithOps("slow", 1, peerWorkQueueOps{
+		ship: func(ctx context.Context, _ LocalWrite) (bool, error) {
+			shipping <- struct{}{}
+			select {
+			case <-gate:
+				return true, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		},
+		invalidate: peer.Invalidate,
+		reopen:     peer.reopenIfHealthy,
+	})
+	q.noProgress = 50 * time.Millisecond
+	var orderErr atomic.Value
+	q.testSaturated = func() {
+		// Between the two steps: the peer already invalidated, the queue not
+		// yet terminal (the order that makes saturation one step).
+		q.mu.Lock()
+		closed := q.closed
+		q.mu.Unlock()
+		if s := peer.State(); s == ReplicaHealthy || closed {
+			orderErr.Store(fmt.Sprintf("at the step between: peer %s, queue closed %v; want the peer invalidated and the queue open", s, closed))
+		}
+		peer.setState(ReplicaHealthy, nil) // the heal, before the close
+	}
+	v.mu.Lock()
+	v.peerQueues["slow"] = q
+	v.mu.Unlock()
+	t.Cleanup(func() { close(gate) })
+	results := make(chan peerWorkResult, 8)
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+		t.Fatal(err)
+	}
+	<-shipping                                                             // the worker holds write 1
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil { // the buffer is full
+		t.Fatal(err)
+	}
+	if _, err := q.enqueueWrite(LocalWrite{LSN: 3}, results); !errors.Is(err, ErrPeerQueueSaturated) {
+		t.Fatalf("the enqueue that saturates: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		v.mu.Lock()
+		current := v.peerQueues["slow"]
+		v.mu.Unlock()
+		if current != q {
+			if e, _ := orderErr.Load().(string); e != "" {
+				t.Fatal(e)
+			}
+			return // reopened
+		}
+		if time.Now().After(deadline) {
+			e, _ := orderErr.Load().(string)
+			t.Fatalf("the queue saturated with a peer that healed meanwhile (now %s) was not reopened; %s", peer.State(), e)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
