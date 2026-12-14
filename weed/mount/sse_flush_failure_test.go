@@ -1,9 +1,11 @@
 package mount
 
 import (
-	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"context"
 	"syscall"
 	"testing"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 )
 
 func TestCSISSEFlushRecovery(t *testing.T) {
@@ -148,5 +150,27 @@ func TestCSISSERejectedFlushShowsPeerFile(t *testing.T) {
 	}
 	if fh.hasDirtySSEStage() || fh.entry.Entry.Attributes.FileSize != peer.Attributes.FileSize {
 		t.Fatalf("handle size %d after the conflict, want the peer's %d", fh.entry.Entry.Attributes.FileSize, peer.Attributes.FileSize)
+	}
+}
+
+func TestCSISSEInterruptedWriteKeepsStage(t *testing.T) {
+	w, _, g, fh, in := newSSEHandle(t)
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if st := w.stageCSIEncryptedWrite(ctx, fh, 3, []byte("def"), false); st != fuse.EINTR {
+		t.Fatal(st)
+	}
+	in.Offset = 3
+	if _, st := w.Write(nil, &in, []byte("def")); st != fuse.OK {
+		t.Fatalf("retry after an interrupt: %v", st)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abcdef" {
+		t.Fatalf("published %q", data)
 	}
 }
