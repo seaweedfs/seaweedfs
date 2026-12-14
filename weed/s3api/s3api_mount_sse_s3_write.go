@@ -148,8 +148,16 @@ func preserveMountSSES3Attributes(entry, base *filer_pb.Entry) {
 	attr.UserName = old.UserName
 	attr.GroupName = append([]string(nil), old.GroupName...)
 	attr.Ctime, attr.CtimeNs = attr.Mtime, attr.MtimeNs
+	keepTags := true
+	for k := range entry.Extended {
+		if strings.HasPrefix(k, s3_constants.AmzObjectTaggingPrefix) {
+			keepTags = false
+			break
+		}
+	}
 	for k, v := range base.GetExtended() {
-		if strings.HasPrefix(k, "xattr-") && k != "xattr-security.capability" {
+		if (strings.HasPrefix(k, "xattr-") && k != "xattr-security.capability") ||
+			(keepTags && strings.HasPrefix(k, s3_constants.AmzObjectTaggingPrefix)) {
 			entry.Extended[k] = bytes.Clone(v)
 		}
 	}

@@ -91,6 +91,21 @@ func TestMountSSES3PreservesPOSIXAttributes(t *testing.T) {
 	}
 }
 
+func TestMountSSES3KeepsObjectTags(t *testing.T) {
+	tag := s3_constants.AmzObjectTaggingPrefix
+	base := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{tag + "team": []byte("a"), tag + "env": []byte("prod")}}
+	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{}}
+	preserveMountSSES3Attributes(entry, base)
+	if string(entry.Extended[tag+"team"]) != "a" || string(entry.Extended[tag+"env"]) != "prod" {
+		t.Fatalf("mount write dropped the object tags: %v", entry.Extended)
+	}
+	entry = &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{tag + "team": []byte("b")}}
+	preserveMountSSES3Attributes(entry, base)
+	if string(entry.Extended[tag+"team"]) != "b" || entry.Extended[tag+"env"] != nil {
+		t.Fatalf("request tags did not replace the object tags: %v", entry.Extended)
+	}
+}
+
 func TestMountSSES3RegularBaseRejectsNonSSES3(t *testing.T) {
 	for _, tc := range []struct {
 		name string
