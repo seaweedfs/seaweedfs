@@ -58,6 +58,9 @@ type NVMeConnectedPath struct {
 	Addr       string
 	Controller string
 	Transport  FrontendTransport
+	// State is the controller state as the kernel reports it, lower case
+	// ("live", "connecting", ...); empty when not reported.
+	State string
 }
 
 type ISCSIAuth struct {

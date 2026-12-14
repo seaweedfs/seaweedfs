@@ -3,6 +3,7 @@ package csi
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -219,5 +220,35 @@ func TestISCSISessionPortalsKeepsAnUnparseableSessionOfTheTarget(t *testing.T) {
 	got := iscsiSessionPortals(out, "iqn.2026-05.example.v3:v1")
 	if len(got) != 2 || got[0] != "10.0.0.1:3260" || got[1] != "" {
 		t.Fatalf("portals=%q, want the parsed portal and one unidentified entry", got)
+	}
+}
+
+// The one NVMe path of a mounted replicated volume must be live: a single
+// controller that is connecting or resetting proves no path.
+func TestMountedReplicatedVolumeWithItsOnlyNVMePathNotLiveFailsPrecondition(t *testing.T) {
+	for _, op := range []string{"stage retry", "publish"} {
+		t.Run(op, func(t *testing.T) {
+			ns, _, mn, _, staging, nqn := mountedReplicatedFixture(t, transportNVMe, "3")
+			key := mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4420")
+			mn.connected[nqn] = true
+			mn.connectedPaths[key] = true
+			mn.pathStates = map[string]string{key: "connecting"}
+			var err error
+			if op == "stage retry" {
+				_, err = ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+					VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
+					VolumeContext: map[string]string{"replicationFactor": "3"},
+				})
+			} else {
+				_, err = ns.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
+					VolumeId: "v1", StagingTargetPath: staging, TargetPath: filepath.Join(t.TempDir(), "pod"),
+					VolumeCapability: testVolumeCapability(),
+				})
+			}
+			if status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("%s with a non-live only path: err=%v, want FailedPrecondition", op, err)
+			}
+			assertNoPathChange(t, mn.calls)
+		})
 	}
 }

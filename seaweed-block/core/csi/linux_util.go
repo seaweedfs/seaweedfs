@@ -538,10 +538,12 @@ func nvmeSubsystemPaths(doc any, nqn string) []NVMeConnectedPath {
 			// dropped: callers that count paths must see it.
 			controller := nvmePathController(pathMap)
 			pathTransport, _ := pathMap["Transport"].(string)
+			pathState, _ := pathMap["State"].(string)
 			out = append(out, NVMeConnectedPath{
 				Addr:       addr,
 				Controller: controller,
 				Transport:  FrontendTransport(strings.ToLower(pathTransport)),
+				State:      strings.ToLower(pathState),
 			})
 		}
 	}

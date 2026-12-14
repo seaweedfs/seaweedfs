@@ -115,6 +115,7 @@ type mockNVMeUtil struct {
 	connectedPaths            map[string]bool
 	pathConnectDelay          map[string]int
 	pathChecks                map[string]int
+	pathStates                map[string]string // path key -> state; "live" when absent
 	calls                     []string
 	connectTransports         []FrontendTransport
 }
@@ -208,10 +209,15 @@ func (m *mockNVMeUtil) ListPaths(_ context.Context, nqn string) ([]NVMeConnected
 		if !ok || gotNQN != nqn {
 			continue
 		}
+		state := "live"
+		if s, ok := m.pathStates[key]; ok {
+			state = s
+		}
 		paths = append(paths, NVMeConnectedPath{
 			Addr:       addr,
 			Controller: mockNVMeController(gotNQN, transport, addr),
 			Transport:  transport,
+			State:      state,
 		})
 	}
 	sort.Slice(paths, func(i, j int) bool { return paths[i].Addr < paths[j].Addr })
@@ -1338,6 +1344,11 @@ func TestNodeStage_MountedNVMeRejectsTargetMismatch(t *testing.T) {
 	if err := writeTargetFile(staging, "nqn.2026-05.io.seaweedfs:v1"); err != nil {
 		t.Fatal(err)
 	}
+	// The mounted replication factor is a node fact, not the request's:
+	// without this marker the replicated-volume rule refuses first.
+	if err := writeReplicationFactorFile(staging, "1"); err != nil {
+		t.Fatal(err)
+	}
 
 	_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
 		VolumeId:          "v1",
@@ -1354,8 +1365,8 @@ func TestNodeStage_MountedNVMeRejectsTargetMismatch(t *testing.T) {
 		t.Fatal("expected mounted NVMe target mismatch to fail")
 	}
 	st, _ := status.FromError(err)
-	if st.Code() != codes.FailedPrecondition {
-		t.Fatalf("code=%v want FailedPrecondition err=%v", st.Code(), err)
+	if st.Code() != codes.FailedPrecondition || !strings.Contains(st.Message(), "staging target mismatch") {
+		t.Fatalf("code=%v want FailedPrecondition with the target mismatch, err=%v", st.Code(), err)
 	}
 	for _, call := range mn.calls {
 		if strings.HasPrefix(call, "connect:") {
