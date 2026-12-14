@@ -77,25 +77,42 @@ func TestCheckSSES3Write(t *testing.T) {
 	for _, tc := range []struct {
 		name, os, collection               string
 		readMode, ro, perm, writeback, nfs bool
+		extra                              []string
 		want                               string
 	}{
-		{"Linux kernel permissions", "linux", "data", false, false, true, false, false, ""},
-		{"non-Linux", "darwin", "data", false, false, true, false, false, "-sseS3Write is only supported on Linux"},
-		{"separate read option", "linux", "data", true, false, true, false, false, "-sseS3Write cannot be used with -sseS3Read"},
-		{"read-only", "linux", "data", false, true, true, false, false, "-sseS3Write cannot be used with -readOnly"},
-		{"no kernel permission checks", "linux", "data", false, false, false, false, false, "-sseS3Write requires -defaultPermissions"},
-		{"no collection", "linux", "", false, false, true, false, false, "-sseS3Write requires -collection"},
-		{"writeback", "linux", "data", false, false, true, true, false, "-sseS3Write cannot be used with -writebackCache or -o writeback_cache"},
-		{"NFS", "linux", "data", false, false, true, false, true, "-sseS3Write cannot be used with -nfsExport"},
+		{"Linux kernel permissions", "linux", "data", false, false, true, false, false, nil, ""},
+		{"non-Linux", "darwin", "data", false, false, true, false, false, nil, "-sseS3Write is only supported on Linux"},
+		{"separate read option", "linux", "data", true, false, true, false, false, nil, "-sseS3Write cannot be used with -sseS3Read"},
+		{"read-only", "linux", "data", false, true, true, false, false, nil, "-sseS3Write cannot be used with -readOnly"},
+		{"no kernel permission checks", "linux", "data", false, false, false, false, false, nil, "-sseS3Write requires -defaultPermissions"},
+		{"no collection", "linux", "", false, false, true, false, false, nil, "-sseS3Write requires -collection"},
+		{"writeback", "linux", "data", false, false, true, true, false, nil, "-sseS3Write cannot be used with -writebackCache or -o writeback_cache"},
+		{"writeback mount option", "linux", "data", false, false, true, false, false, []string{"noatime,writeback_cache"}, "-sseS3Write cannot be used with -writebackCache or -o writeback_cache"},
+		{"NFS", "linux", "data", false, false, true, false, true, nil, "-sseS3Write cannot be used with -nfsExport"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkSSES3Write(tc.os, tc.readMode, tc.ro, tc.perm, tc.writeback, tc.nfs, tc.collection)
+			enabled := true
+			option := &MountOptions{
+				sseS3Write:         &enabled,
+				sseS3Read:          &tc.readMode,
+				readOnly:           &tc.ro,
+				defaultPermissions: &tc.perm,
+				collection:         &tc.collection,
+				writebackCache:     &tc.writeback,
+				nfsExport:          &tc.nfs,
+				extraOptions:       tc.extra,
+			}
+			err := checkSSES3Write(tc.os, option)
 			var got string
 			if err != nil {
 				got = err.Error()
 			}
 			if got != tc.want {
 				t.Fatalf("checkSSES3Write returned %q, want %q", got, tc.want)
+			}
+			enabled = false
+			if err := checkSSES3Write(tc.os, option); err != nil {
+				t.Fatalf("checkSSES3Write without -sseS3Write returned %v", err)
 			}
 		})
 	}

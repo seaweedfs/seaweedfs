@@ -348,6 +348,9 @@ func runFuse(cmd *Command, args []string) bool {
 	if _, err := parseCacheMinFreeSpace(&mountOptions); err != nil {
 		panic(err)
 	}
+	if err := checkSSES3Write(runtime.GOOS, &mountOptions); err != nil {
+		panic(err)
+	}
 	if *mountOptions.sseS3Write {
 		if err := mount.CheckSSES3WriteEndpoint(*mountOptions.sseS3WriteEndpoint); err != nil {
 			panic(err)

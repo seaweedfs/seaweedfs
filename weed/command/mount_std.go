@@ -54,14 +54,9 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	}
 
 	sseWrite := option.sseS3Write != nil && *option.sseS3Write
-	if sseWrite {
-		buffered := (option.writebackCache != nil && *option.writebackCache) || hasExtraMountOption(option, "writeback_cache")
-		nfs := option.nfsExport != nil && *option.nfsExport
-		if err := checkSSES3Write(runtime.GOOS, *option.sseS3Read, *option.readOnly, *option.defaultPermissions,
-			buffered, nfs, *option.collection); err != nil {
-			fmt.Println(err)
-			return false
-		}
+	if err := checkSSES3Write(runtime.GOOS, option); err != nil {
+		fmt.Println(err)
+		return false
 	}
 
 	filerAddresses, grpcDialOption, cipher, bucketRootPath, ok := connectToFiler(option)
@@ -463,21 +458,24 @@ func checkIdmap(goos string, idmap, defaultPermissions bool) error {
 	return nil
 }
 
-func checkSSES3Write(goos string, sseRead, readOnly, defaultPermissions, writeback, nfs bool, collection string) error {
+func checkSSES3Write(goos string, option *MountOptions) error {
+	if option.sseS3Write == nil || !*option.sseS3Write {
+		return nil
+	}
 	switch {
 	case goos != "linux":
 		return fmt.Errorf("-sseS3Write is only supported on Linux")
-	case sseRead:
+	case *option.sseS3Read:
 		return fmt.Errorf("-sseS3Write cannot be used with -sseS3Read")
-	case readOnly:
+	case *option.readOnly:
 		return fmt.Errorf("-sseS3Write cannot be used with -readOnly")
-	case !defaultPermissions:
+	case !*option.defaultPermissions:
 		return fmt.Errorf("-sseS3Write requires -defaultPermissions")
-	case collection == "":
+	case *option.collection == "":
 		return fmt.Errorf("-sseS3Write requires -collection")
-	case writeback:
+	case (option.writebackCache != nil && *option.writebackCache) || hasExtraMountOption(option, "writeback_cache"):
 		return fmt.Errorf("-sseS3Write cannot be used with -writebackCache or -o writeback_cache")
-	case nfs:
+	case option.nfsExport != nil && *option.nfsExport:
 		return fmt.Errorf("-sseS3Write cannot be used with -nfsExport")
 	}
 	return nil
