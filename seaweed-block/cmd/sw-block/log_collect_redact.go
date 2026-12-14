@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -49,6 +50,9 @@ func (r *bundleRedactor) remember(s string) {
 		return
 	}
 	if len(s) < 8 && strings.Trim(s, "0123456789") == "" {
+		return
+	}
+	if bundleStructure(s) {
 		return
 	}
 	if len(r.secrets) > 4096 {
@@ -111,6 +115,17 @@ func (r *bundleRedactor) discover(raw []byte) {
 		r.discoverValue(v)
 	}
 	r.discoverText(string(raw))
+}
+
+// discoverValues discovers by structure alone; JSON it cannot decode leaves
+// the redaction unproven.
+func (r *bundleRedactor) discoverValues(raw []byte) {
+	var v any
+	if bundleDecodeJSON(raw, &v) != nil {
+		r.overflow = true
+		return
+	}
+	r.discoverValue(v)
 }
 func (r *bundleRedactor) discoverValue(v any) {
 	switch x := v.(type) {
@@ -256,11 +271,25 @@ func (r *bundleRedactor) rememberValue(v any) {
 }
 
 // redactChecked is redact, and false when the redaction is not proven (two
-// JSON keys collided once sanitized): the caller then writes nothing of it.
+// JSON keys collided once sanitized, or pure structure was learned as a
+// credential): the caller then writes nothing of it.
 func (r *bundleRedactor) redactChecked(raw []byte) ([]byte, bool) {
 	r.collided = false
 	clean := r.redact(raw)
+	for s := range r.secrets {
+		if bundleStructure(s) {
+			return clean, false
+		}
+	}
 	return clean, !r.collided
+}
+
+// bundleStructure reports a short value with no letter or digit (the '['
+// that opens a JSON array, for one): it is syntax, not a credential, and
+// masking it everywhere would alter every log. A longer one may be a
+// password made only of punctuation, and is learned.
+func bundleStructure(s string) bool {
+	return len(s) < 8 && strings.IndexFunc(s, func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) }) < 0
 }
 
 func (r *bundleRedactor) redact(raw []byte) []byte {

@@ -58,6 +58,19 @@ func (b *logBundle) discover(data []byte) {
 	b.redactor.discover(data)
 }
 
+// discoverValues discovers the credentials in JSON the bundle built itself
+// from credential values (the environment's), by structure alone.
+func (b *logBundle) discoverValues(data []byte) {
+	if b.redactor == nil {
+		b.redactor = &bundleRedactor{secrets: map[string]bool{}}
+	}
+	if len(data) > bundleSourceLimit {
+		b.redactor.overflow = true
+		return
+	}
+	b.redactor.discoverValues(data)
+}
+
 // add adds a source the bundle collects on its own (the master's and the
 // holders' status): one the time budget cut adds no bytes, and none of its
 // own reach the bundle.

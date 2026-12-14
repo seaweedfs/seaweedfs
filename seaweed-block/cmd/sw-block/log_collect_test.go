@@ -731,7 +731,8 @@ func TestLogCollectStructureIsNotLearnedAsACredential(t *testing.T) {
 	const secret = "chap-planted-5d21"
 	env := []byte(`{"SW_BLOCK_ISCSI_CHAP_SECRET":["` + secret + `","second-planted-5d21"]}`)
 	for name, learn := range map[string]func(*logBundle){
-		"text": func(b *logBundle) { b.discover(env) },
+		"structure": func(b *logBundle) { b.discoverValues(env) },
+		"text":      func(b *logBundle) { b.discover(env) },
 	} {
 		b := &logBundle{}
 		learn(b)

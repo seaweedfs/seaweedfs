@@ -107,8 +107,9 @@ func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 		}
 		if err == nil {
 			// The credentials the process took from its environment; they
-			// are discovered, never written.
-			b.discover(env)
+			// are discovered, never written. Only their values are: the
+			// JSON's own punctuation is not read as text.
+			b.discoverValues(env)
 		}
 		name := fmt.Sprintf("process-%03d-flags.json", i+1)
 		// Any failure left the process's credentials unshown: arguments or
