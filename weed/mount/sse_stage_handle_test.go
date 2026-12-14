@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"google.golang.org/protobuf/proto"
@@ -129,6 +130,24 @@ func TestCSISSEStagePeerMetadataKeepsPrivilegesCleared(t *testing.T) {
 	}
 	if fh.sseStage.base.Attributes.FileMode&06000 != 06000 {
 		t.Error("stage base must keep the stored mode for the conditional publish")
+	}
+}
+
+// A clean stage does not serve reads, so a peer chmod keeps the committed size.
+func TestCSISSEStagePeerMetadataKeepsCommittedSizeOfCleanStage(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+		t.Fatal(code)
+	}
+	fh.sseStage.dirty = false
+	peer := f.stored(path)
+	committed := filer.FileSize(peer)
+	peer.Attributes.FileMode ^= 0o004
+	peer.CommitTsNs++
+	w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: peer, TsNs: 10001})
+	if got := fh.entry.Entry.Attributes.FileSize; got != committed {
+		t.Errorf("live size %d, want the committed %d", got, committed)
 	}
 }
 
