@@ -370,6 +370,14 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			next.Attributes.FileMode &^= 0o6000
 			next.Attributes.Mtime = time.Now().Unix()
 			next.Attributes.Ctime = next.Attributes.Mtime
+			if stamp := q.Get(s3_constants.MountSSES3MtimeQuery); stamp != "" {
+				mt, err := time.Parse(time.RFC3339Nano, stamp)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				next.Attributes.Mtime, next.Attributes.MtimeNs = mt.Unix(), int32(mt.Nanosecond())
+			}
 			if next.Extended == nil {
 				next.Extended = map[string][]byte{}
 			}

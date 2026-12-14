@@ -207,3 +207,31 @@ func TestCSISSECancelledResizeKeepsWrites(t *testing.T) {
 		t.Fatal("lost original bytes")
 	}
 }
+
+func TestCSISSEAtomicResizeMtime(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	if _, st := w.Write(nil, &in, []byte("abcdef")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	var req fuse.SetAttrIn
+	req.NodeId, req.Valid, req.Size, req.Mtime, req.Mtimensec = in.NodeId, fuse.FATTR_SIZE|fuse.FATTR_MTIME, 3, 946684800, 123
+	f.afterUpdate = func() { t.Error("separate metadata RPC") }
+	g.mu.Lock()
+	g.failPUT = http.StatusForbidden
+	g.mu.Unlock()
+	if st := w.SetAttr(nil, &req, &fuse.AttrOut{}); st != fuse.EACCES || f.stored(fh.FullPath()).Attributes.FileSize != 6 {
+		t.Fatalf("rejected change: %v", st)
+	}
+	g.mu.Lock()
+	g.failPUT = 0
+	g.mu.Unlock()
+	if st := w.SetAttr(nil, &req, &fuse.AttrOut{}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if a := f.stored(fh.FullPath()).Attributes; a.FileSize != 3 || a.Mtime != 946684800 || a.MtimeNs != 123 {
+		t.Fatal("resize and timestamp did not commit together")
+	}
+}

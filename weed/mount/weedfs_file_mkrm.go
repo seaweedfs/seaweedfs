@@ -169,7 +169,7 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	}
 
 	if wfs.option.SSES3CSIWrite {
-		if code := wfs.resizeCSIAtRevision(ctx, fileHandle, 0, placeholder); code != fuse.OK {
+		if code := wfs.resizeCSIAtRevision(ctx, fileHandle, 0, placeholder, ""); code != fuse.OK {
 			wfs.rollbackFailedSSECreate(dirFullPath, entryFullPath, name, inode, openFh, placeholder)
 			return code
 		}
