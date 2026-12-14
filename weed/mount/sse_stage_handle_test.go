@@ -108,3 +108,26 @@ func TestCSISSEStageInterruptedWriteIsRetryable(t *testing.T) {
 		t.Fatalf("staged bytes %q, %v", buf[:n], err)
 	}
 }
+
+func TestCSISSEStagePeerMetadataKeepsPrivilegesCleared(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+		t.Fatal(code)
+	}
+	peer := f.stored(path)
+	peer.Attributes.FileMode |= 06000
+	if peer.Extended == nil {
+		peer.Extended = map[string][]byte{}
+	}
+	peer.Extended["xattr-security.capability"] = []byte{1}
+	peer.CommitTsNs++
+	w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: peer, TsNs: 10001})
+	live := fh.entry.Entry
+	if live.Attributes.FileMode&06000 != 0 || live.Extended["xattr-security.capability"] != nil || live.Attributes.FileSize != 3 {
+		t.Errorf("live entry mode %o, capability %v, size %d", live.Attributes.FileMode, live.Extended["xattr-security.capability"] != nil, live.Attributes.FileSize)
+	}
+	if fh.sseStage.base.Attributes.FileMode&06000 != 06000 {
+		t.Error("stage base must keep the stored mode for the conditional publish")
+	}
+}

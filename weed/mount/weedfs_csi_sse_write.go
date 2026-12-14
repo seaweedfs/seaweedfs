@@ -279,9 +279,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	now := time.Now()
 	fh.entry.Lock()
 	if fh.entry.Entry != nil && fh.entry.Entry.Attributes != nil {
-		// Mirror the gateway's mode before the first flush.
-		fh.entry.Entry.Attributes.FileMode &^= 06000 | uint32(os.ModeSetuid|os.ModeSetgid)
-		delete(fh.entry.Entry.Extended, "xattr-security.capability")
+		clearSSEPublishedPrivileges(fh.entry.Entry)
 		fh.entry.Entry.Attributes.FileSize = uint64(stage.data.size)
 		fh.entry.Entry.Attributes.Mtime = now.Unix()
 		fh.entry.Entry.Attributes.MtimeNs = int32(now.Nanosecond())
@@ -293,6 +291,12 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 
 	wfs.invalidateOpenMtimeCache(fh.inode)
 	return fuse.OK
+}
+
+// Mirror the gateway, which publishes without set-ID bits or file capabilities.
+func clearSSEPublishedPrivileges(entry *filer_pb.Entry) {
+	entry.Attributes.FileMode &^= 06000 | uint32(os.ModeSetuid|os.ModeSetgid)
+	delete(entry.Extended, "xattr-security.capability")
 }
 
 // Keep stalled requests bounded but allow a slow full-file transfer plus the
