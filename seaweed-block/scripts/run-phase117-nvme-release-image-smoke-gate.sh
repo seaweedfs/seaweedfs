@@ -19,6 +19,13 @@ write_summary() {
   echo "$*" | tee -a "${SUMMARY}" >/dev/null
 }
 
+# Withdrawn: this gate generates values with --stage2-multipath for an RF=2
+# volume, which generate-helm-values now refuses (host multipath across
+# replicas can lose acknowledged writes after an unplanned failover).
+write_summary "phase117_nvme_release_image_smoke_status=withdrawn_stage2_multipath_replicated"
+echo "phase117 release smoke is withdrawn: stage-2 multipath across replicas is refused for RF>1 volumes" >&2
+exit 2
+
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
     echo "missing required command: $1" >&2
