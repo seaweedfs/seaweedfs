@@ -112,7 +112,9 @@ func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 			// are discovered, never written. Only their values are: the
 			// JSON's own punctuation is not read as text. One that cannot
 			// be masked everywhere leaves the source unproven.
-			if !b.discoverValues(env) {
+			// Learned first: a refused entry leaves the source unproven,
+			// and its name is printed redacted by the other values.
+			if !b.discoverValues(env) || len(refused) > 0 {
 				err = errors.New("an environment credential cannot be masked")
 			}
 		}
@@ -212,11 +214,13 @@ func readBundleProcIdentity(pid string) (bundleProcIdentity, error) {
 // program takes depends on how it reads it: all are kept. Names are not
 // kept: two that are not UTF-8 can share one JSON form. A value that is not
 // UTF-8 has no JSON form that is its bytes, so only a changed form of it
-// could be learned: nil, which discovery refuses. refused names, once each,
-// the entries whose value cannot be masked (not UTF-8, or not maskable): only
-// the operator is told them, never the bundle.
+// could be learned: it is left out. refused names, once each, the entries
+// whose value cannot be masked (not UTF-8, or not maskable); any leaves the
+// source unproven. Only the operator is told them, never the bundle. The
+// other values are still returned, so they are learned and a refused name
+// that holds one is redacted.
 func bundleEnvSecrets(raw []byte) (values []byte, refused []string) {
-	found, invalid, seen := []string{}, false, map[string]bool{}
+	found, seen := []string{}, map[string]bool{}
 	for _, kv := range strings.Split(string(raw), "\x00") {
 		k, v, ok := strings.Cut(kv, "=")
 		if ok && v != "" && bundleSensitiveKey(k) {
@@ -226,15 +230,10 @@ func bundleEnvSecrets(raw []byte) (values []byte, refused []string) {
 					refused = append(refused, k)
 				}
 			}
-			if !utf8.ValidString(v) {
-				invalid = true
-				continue
+			if utf8.ValidString(v) {
+				found = append(found, v)
 			}
-			found = append(found, v)
 		}
-	}
-	if invalid {
-		return nil, refused
 	}
 	values, _ = json.Marshal(found)
 	return values, refused
