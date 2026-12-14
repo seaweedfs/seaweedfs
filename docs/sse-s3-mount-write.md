@@ -60,9 +60,12 @@ require reading and uploading the entire object. A full local staging disk or th
 `-collectionQuotaMB` reports ENOSPC; a gateway that cannot store the upload
 reports EIO.
 
-A failed staging write aborts the uncommitted sequence on that open handle.
-Further writes, fsync and close report the error. Close all descriptors and
-retry from the last published revision. The mount cannot detect data that a
+A failed staging write aborts the uncommitted sequence of the file on this
+mount. Every descriptor of the file shares one handle, so the unflushed writes
+of other processes are dropped too. Further writes, fsync and close report the
+error. Close all descriptors and retry from the last published revision. A write
+to a file after it is unlinked reports ESTALE. A publication holds the file's
+handle for the whole upload, so `stat` of a large file waits for it. The mount cannot detect data that a
 remote client never sent. Direct I/O also limits shared writable mappings.
 The gateway requests synchronous chunk and metadata writes. Crash durability
 depends on the backing stores implementing those requests.
