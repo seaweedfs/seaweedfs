@@ -45,6 +45,7 @@ type statsFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	calls   atomic.Int32
 	total   uint64
+	files   uint64
 	release chan struct{}
 }
 
@@ -57,7 +58,7 @@ func (f *statsFiler) Statistics(ctx context.Context, req *filer_pb.StatisticsReq
 			return nil, ctx.Err()
 		}
 	}
-	return &filer_pb.StatisticsResponse{TotalSize: f.total}, nil
+	return &filer_pb.StatisticsResponse{TotalSize: f.total, FileCount: f.files}, nil
 }
 
 func statfsBlocks(t *testing.T, wfs *WFS) uint64 {
