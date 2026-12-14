@@ -351,3 +351,43 @@ func TestE9ConnSetClosesLateOpens(t *testing.T) {
 		t.Fatal("a connection registered after the close was left open")
 	}
 }
+
+// e9LoadClock is a load's clock: now reads cur and moves it by step;
+// sleep moves it by the pause.
+type e9LoadClock struct {
+	cur  time.Time
+	step time.Duration
+}
+
+func (c *e9LoadClock) now() time.Time {
+	t := c.cur
+	c.cur = c.cur.Add(c.step)
+	return t
+}
+
+func (c *e9LoadClock) sleep(d time.Duration) { c.cur = c.cur.Add(d) }
+
+// A command still in flight when the load's deadline ends it (its socket
+// timeout observed at the deadline) is unanswered by the load's end: late,
+// not an error or a timeout of the product.
+func TestE9LoadTimeoutAtTheDeadlineIsLate(t *testing.T) {
+	clk := &e9LoadClock{cur: time.Unix(1000, 0)}
+	deadline := clk.cur.Add(time.Second)
+	sent := 0
+	r := e9RunLoad(deadline, clk.now, clk.sleep, func(int) error { sent++; clk.cur = deadline; return e9TimeoutErr{} }, func() error { return nil })
+	if r.errs != 0 || r.timeouts != 0 || r.late != 1 || sent != 1 {
+		t.Errorf("errors %d (timeouts %d), late %d, %d sent; want no error, one late, the load ended", r.errs, r.timeouts, r.late, sent)
+	}
+	clk = &e9LoadClock{cur: time.Unix(1000, 0)}
+	deadline = clk.cur.Add(time.Second)
+	r = e9RunLoad(deadline, clk.now, clk.sleep, func(int) error { clk.cur = clk.cur.Add(time.Millisecond); return e9TimeoutErr{} }, func() error { return nil })
+	if r.errs != 1 || r.timeouts != 1 || r.late != 0 {
+		t.Errorf("a timeout before the deadline: errors %d (timeouts %d), late %d; want one timeout error", r.errs, r.timeouts, r.late)
+	}
+}
+
+// e9TimeoutErr is a command's socket timeout.
+type e9TimeoutErr struct{}
+
+func (e9TimeoutErr) Error() string { return "i/o timeout" }
+func (e9TimeoutErr) Timeout() bool { return true }

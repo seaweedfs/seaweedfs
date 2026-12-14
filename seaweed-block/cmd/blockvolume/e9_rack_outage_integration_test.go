@@ -998,80 +998,22 @@ func e9GuestLoad(t *testing.T, env *handoffEnv, d time.Duration, img byte) strin
 	t.Helper()
 	c := dialNVMe(t, env.hosts["s1"].nvme, plannedHandoffNQN)
 	defer c.close()
-	c.ioBound = e9IOBound // each command's own deadline (ioCmd), not the 60 s default
+	deadline := time.Now().Add(d)
+	e9LoadBound(c, deadline)
 	write := func(n int) error {
 		ch, i := (n/cutCrashPer)%cutCrashChunks, n%cutCrashPer
 		lba := uint64(ch*ladderChunkBlocks + i)
 		return c.tryWrite(lba, cutCrashBlock(img, lba))
 	}
-	r := e9RunLoad(time.Now().Add(d), time.Now, time.Sleep, write, c.tryFlush)
+	r := e9RunLoad(deadline, time.Now, time.Sleep, write, c.tryFlush)
 	return fmt.Sprintf("guest load %s: writes %s; flushes %s; errors %d (timeouts %d) first error %v; late %d",
 		d, e9Latency(r.writes), e9Latency(r.flushes), r.errs, r.timeouts, r.firstErr, r.late)
 }
 
-// e9LoadResult is what a guest load observed: the latency samples of the
-// writes and flushes that succeeded, the errors (timeouts among them), and
-// the results observed after the load's deadline (late: not samples).
-type e9LoadResult struct {
-	writes, flushes      []time.Duration
-	errs, timeouts, late int
-	firstErr             error
-}
-
-// e9RunLoad runs write(n) for n = 0, 1, ... and flush after every 8 writes
-// under the load's one absolute deadline, judged by now; a timeout, or a
-// result observed after the deadline, ends the load.
-func e9RunLoad(deadline time.Time, now func() time.Time, sleep func(time.Duration), write func(n int) error, flush func() error) e9LoadResult {
-	var res e9LoadResult
-	// op runs f and says how long it took and whether its result was
-	// observed after the deadline (late: never a latency sample).
-	op := func(f func() error) (time.Duration, bool, error) {
-		start := now()
-		err := f()
-		at := now()
-		return at.Sub(start), at.After(deadline), err
-	}
-	// No command is dispatched at or after the deadline, checked at its
-	// dispatch; a command dispatched in time has its own ioBound, and its
-	// outcome is always recorded (the poll is handed its dispatch time, in
-	// time): a sample, an error, or late.
-	n := 0
-	weedtest.BoundedPoll(deadline, now, sleep, func(time.Time) (time.Time, func() (bool, time.Duration)) {
-		dispatched := now()
-		if !dispatched.Before(deadline) {
-			return dispatched, func() (bool, time.Duration) { return true, 0 } // not sent; the load ends
-		}
-		took, late, err := op(func() error { return write(n) })
-		if err == nil && !late {
-			res.writes = append(res.writes, took)
-		}
-		if err == nil && !late && n%8 == 7 && now().Before(deadline) {
-			took, late, err = op(flush)
-			if err == nil && !late {
-				res.flushes = append(res.flushes, took)
-			}
-		}
-		n++
-		return dispatched, func() (bool, time.Duration) {
-			if err == nil && late {
-				res.late++
-				return true, 0 // observed after the load's end
-			}
-			if err != nil {
-				res.errs++
-				if res.firstErr == nil {
-					res.firstErr = err
-				}
-				var ne interface{ Timeout() bool }
-				if errors.As(err, &ne) && ne.Timeout() {
-					res.timeouts++
-					return true, 0 // the connection is unusable
-				}
-			}
-			return false, 5 * time.Millisecond
-		}
-	})
-	return res
+// e9LoadBound sets the guest load's command bound on c: each command's
+// own deadline is e9IOBound (ioCmd), not the 60 s default.
+func e9LoadBound(c *nvmeInitiator, deadline time.Time) {
+	c.ioBound = e9IOBound
 }
 
 func e9Latency(ds []time.Duration) string {

@@ -360,21 +360,6 @@ func TestE9LateHandleAnswerIsNoAnswer(t *testing.T) {
 	}
 }
 
-// e9LoadClock is a load's clock: now reads cur and moves it by step;
-// sleep moves it by the pause.
-type e9LoadClock struct {
-	cur  time.Time
-	step time.Duration
-}
-
-func (c *e9LoadClock) now() time.Time {
-	t := c.cur
-	c.cur = c.cur.Add(c.step)
-	return t
-}
-
-func (c *e9LoadClock) sleep(d time.Duration) { c.cur = c.cur.Add(d) }
-
 // A write whose success is observed after the load's deadline is late:
 // not a latency sample, and it ends the load.
 func TestE9LoadExcludesALateWrite(t *testing.T) {
@@ -431,8 +416,22 @@ func TestE9LoadSendsNoWriteAfterTheDeadline(t *testing.T) {
 	}
 }
 
-// e9TimeoutErr is a command's socket timeout.
-type e9TimeoutErr struct{}
-
-func (e9TimeoutErr) Error() string { return "i/o timeout" }
-func (e9TimeoutErr) Timeout() bool { return true }
+// Every guest command of a load ends by the load's one absolute deadline:
+// its socket deadline is the earlier of e9IOBound from the command and the
+// load's deadline, never a fresh e9IOBound past it.
+func TestE9LoadCommandEndsByTheLoadDeadline(t *testing.T) {
+	rec := &deadlineConn{}
+	c := &nvmeInitiator{io: rec}
+	deadline := time.Now().Add(time.Second)
+	e9LoadBound(c, deadline)
+	c.ioCmd(0x1, 0, 1)
+	if rec.deadline.After(deadline) {
+		t.Errorf("a command dispatched 1s before the load's deadline got a socket deadline %s past it", rec.deadline.Sub(deadline))
+	}
+	far := &deadlineConn{}
+	c = &nvmeInitiator{io: far}
+	e9LoadBound(c, time.Now().Add(time.Hour))
+	if f := nvmeIODeadlineFault(c, far, e9IOBound); f != "" {
+		t.Errorf("a command far from the load's deadline: %s", f)
+	}
+}

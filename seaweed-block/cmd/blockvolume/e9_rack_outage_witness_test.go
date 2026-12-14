@@ -3,7 +3,8 @@ package main_test
 // Pure helpers of the E9 rack outage test (e9_rack_outage_integration_test.go):
 // how the assign-refusal witness classifies its probes, which answers count
 // as the outage's typed refusals, the bounded retry of a retryable answer
-// after recovery, and the connection set a write probe closes. They start
+// after recovery, the guest load's dispatch and accounting under its one
+// deadline, and the connection set a write probe closes. They start
 // no process, so their controls (e9_rack_outage_witness_controls_test.go)
 // run without the integration tags.
 
@@ -215,6 +216,71 @@ func e9RepeatWithin(deadline time.Time, every time.Duration, now func() time.Tim
 	if !p.OK {
 		res.why = p.Why
 	}
+	return res
+}
+
+// e9LoadResult is what a guest load observed: the latency samples of the
+// writes and flushes that succeeded, the errors (timeouts among them), and
+// the results observed after the load's deadline (late: not samples).
+type e9LoadResult struct {
+	writes, flushes      []time.Duration
+	errs, timeouts, late int
+	firstErr             error
+}
+
+// e9RunLoad runs write(n) for n = 0, 1, ... and flush after every 8 writes
+// under the load's one absolute deadline, judged by now; a timeout, or a
+// result observed after the deadline, ends the load.
+func e9RunLoad(deadline time.Time, now func() time.Time, sleep func(time.Duration), write func(n int) error, flush func() error) e9LoadResult {
+	var res e9LoadResult
+	// op runs f and says how long it took and whether its result was
+	// observed after the deadline (late: never a latency sample).
+	op := func(f func() error) (time.Duration, bool, error) {
+		start := now()
+		err := f()
+		at := now()
+		return at.Sub(start), at.After(deadline), err
+	}
+	// No command is dispatched at or after the deadline, checked at its
+	// dispatch; a command dispatched in time has its own ioBound, and its
+	// outcome is always recorded (the poll is handed its dispatch time, in
+	// time): a sample, an error, or late.
+	n := 0
+	weedtest.BoundedPoll(deadline, now, sleep, func(time.Time) (time.Time, func() (bool, time.Duration)) {
+		dispatched := now()
+		if !dispatched.Before(deadline) {
+			return dispatched, func() (bool, time.Duration) { return true, 0 } // not sent; the load ends
+		}
+		took, late, err := op(func() error { return write(n) })
+		if err == nil && !late {
+			res.writes = append(res.writes, took)
+		}
+		if err == nil && !late && n%8 == 7 && now().Before(deadline) {
+			took, late, err = op(flush)
+			if err == nil && !late {
+				res.flushes = append(res.flushes, took)
+			}
+		}
+		n++
+		return dispatched, func() (bool, time.Duration) {
+			if err == nil && late {
+				res.late++
+				return true, 0 // observed after the load's end
+			}
+			if err != nil {
+				res.errs++
+				if res.firstErr == nil {
+					res.firstErr = err
+				}
+				var ne interface{ Timeout() bool }
+				if errors.As(err, &ne) && ne.Timeout() {
+					res.timeouts++
+					return true, 0 // the connection is unusable
+				}
+			}
+			return false, 5 * time.Millisecond
+		}
+	})
 	return res
 }
 
