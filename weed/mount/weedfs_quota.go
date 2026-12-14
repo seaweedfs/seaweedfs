@@ -162,6 +162,8 @@ func (wfs *WFS) getQuotaCheckInterval() time.Duration {
 }
 
 func (wfs *WFS) checkQuotaOnce() {
+	wfs.stats.poll.Lock()
+	defer wfs.stats.poll.Unlock()
 	err := wfs.withFilerClient(context.Background(), false, wfs.filerRPCWait(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 
 		request := &filer_pb.StatisticsRequest{
@@ -185,19 +187,9 @@ func (wfs *WFS) checkQuotaOnce() {
 		// Install the snapshot and retire its charges atomically for reservations.
 		wfs.quotaMu.Lock()
 		defer wfs.quotaMu.Unlock()
-		wfs.installQuotaStats(resp, requested, quotaRefresh)
-
-		// Reset uncommitted counter since we now have fresh data from filer
-		wfs.ResetUncommittedBytes()
-
-		_, usedSize := wfs.diskSizes()
-		isOverQuota := int64(usedSize) > wfs.option.Quota
-		if isOverQuota && !wfs.IsOverQuota {
-			glog.Warningf("Quota Exceeded! quota:%d used:%d", wfs.option.Quota, usedSize)
-		} else if !isOverQuota && wfs.IsOverQuota {
-			glog.Warningf("Within quota limit! quota:%d used:%d", wfs.option.Quota, usedSize)
+		if wfs.installQuotaStats(resp, requested, quotaRefresh) {
+			wfs.ResetUncommittedBytes()
 		}
-		wfs.IsOverQuota = isOverQuota
 
 		return nil
 	})
@@ -207,30 +199,28 @@ func (wfs *WFS) checkQuotaOnce() {
 	}
 }
 
-// Statistics has no publication watermark and can be served from cache. A
-// reply retires the observed increase from charges published before it was
-// requested, and every charge published sseStatisticsLag before that, which
-// it reflects even when other deletes kept the usage from rising.
-// Caller holds quotaMu. StatFs and quota polling use the same accounting.
-func (wfs *WFS) installQuotaStats(resp *filer_pb.StatisticsResponse, requested time.Time, quotaRefresh uint64) {
+// Caller holds quotaMu. Discarded replies cannot reset local charges.
+func (wfs *WFS) installQuotaStats(resp *filer_pb.StatisticsResponse, requested time.Time, quotaRefresh uint64) bool {
 	wfs.stats.Lock()
 	defer wfs.stats.Unlock()
-	// A newer snapshot may already have retired the charges this one predates.
-	if wfs.stats.quotaRefresh == quotaRefresh {
-		wfs.replaceStatsLocked(resp, requested)
+	if wfs.stats.quotaRefresh != quotaRefresh {
+		return false
 	}
+	wfs.replaceStatsLocked(resp, requested)
+	return true
 }
 
 func (wfs *WFS) replaceStatsLocked(resp *filer_pb.StatisticsResponse, requested time.Time) {
-	old, used := wfs.stats.UsedSize, resp.UsedSize
+	used := resp.UsedSize
 	if wfs.option.LogicalDiskUsage && resp.LogicalTotalSize > 0 {
-		old, used = wfs.stats.LogicalUsedSize, resp.LogicalUsedSize
+		used = resp.LogicalUsedSize
 	}
-	var increase int64
-	if used > old {
-		increase = int64(used - old)
+	over := wfs.option.Quota > 0 && used > uint64(wfs.option.Quota)
+	if over != wfs.IsOverQuota {
+		glog.Warningf("quota status changed: quota:%d used:%d exceeded:%t", wfs.option.Quota, used, over)
 	}
-	wfs.retireSSEPublished(increase, requested)
+	wfs.IsOverQuota = over
+	wfs.retireSSEPublished(requested)
 	wfs.stats.quotaRefresh++
 	wfs.stats.FileCount = resp.FileCount
 	wfs.stats.UsedSize = resp.UsedSize
@@ -239,23 +229,12 @@ func (wfs *WFS) replaceStatsLocked(resp *filer_pb.StatisticsResponse, requested 
 	wfs.stats.LogicalTotalSize = resp.LogicalTotalSize
 }
 
-func (wfs *WFS) retireSSEPublished(increase int64, requested time.Time) {
+// Aggregate growth can belong to another volume or writer. Without a
+// per-publication watermark, keep the charge for the full heartbeat window.
+func (wfs *WFS) retireSSEPublished(requested time.Time) {
 	reflected := requested.Add(-sseStatisticsLag)
-	for len(wfs.ssePublished) > 0 && wfs.ssePublished[0].at.Before(requested) {
-		p := &wfs.ssePublished[0]
-		retire := min(p.bytes, increase)
-		if p.at.Before(reflected) {
-			retire = p.bytes
-		}
-		if retire == 0 {
-			break
-		}
-		increase = max(increase-p.bytes, 0)
-		p.bytes -= retire
-		wfs.ssePublishedQuota -= retire
-		if p.bytes > 0 {
-			break
-		}
+	for len(wfs.ssePublished) > 0 && wfs.ssePublished[0].at.Before(reflected) {
+		wfs.ssePublishedQuota -= wfs.ssePublished[0].bytes
 		wfs.ssePublished = wfs.ssePublished[1:]
 	}
 	if len(wfs.ssePublished) == 0 {

@@ -19,6 +19,9 @@ const blockSize = 512
 const statsRefreshInterval = 20 * time.Second
 
 type statsCache struct {
+	// Statistics carries no sampling timestamp. Serialize the RPCs, not
+	// reads of the cache or quota reservations, to order competing replies.
+	poll sync.Mutex
 	sync.Mutex
 	filer_pb.StatisticsResponse
 	quotaRefresh uint64        // invalidates statfs requests started before a quota refresh
@@ -52,12 +55,21 @@ func (wfs *WFS) refreshStats() <-chan struct{} {
 	if wfs.stats.refreshing == nil && wfs.stats.lastChecked < now-int64(statsRefreshInterval/time.Second) {
 		wfs.stats.lastChecked = now
 		wfs.stats.refreshing = make(chan struct{})
-		go wfs.fetchStats(wfs.stats.refreshing, wfs.stats.quotaRefresh)
+		go wfs.pollStats(wfs.stats.refreshing)
 	}
 	if wfs.stats.refreshed {
 		return nil
 	}
 	return wfs.stats.refreshing
+}
+
+func (wfs *WFS) pollStats(done chan struct{}) {
+	wfs.stats.poll.Lock()
+	defer wfs.stats.poll.Unlock()
+	wfs.stats.Lock()
+	generation := wfs.stats.quotaRefresh
+	wfs.stats.Unlock()
+	wfs.fetchStats(done, generation)
 }
 
 // fetchStats asks the filer for the stats and closes done when it is through.
