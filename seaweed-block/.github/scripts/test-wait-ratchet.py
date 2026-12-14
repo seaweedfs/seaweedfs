@@ -16,6 +16,7 @@ import sys
 ALLOWLIST = "seaweed-block/internal/testutil/waitcheck/sites.tsv"
 HEADER = "path\tfunc\tkind\tn"
 KINDS = {"sleep", "after-recv", "addr0", "absent-long"}
+MAX_COUNT = 2**63 - 1  # the largest count the Go check reads (strconv.Atoi)
 
 
 class ReadError(Exception):
@@ -57,11 +58,10 @@ def totals(text):
         path, _func, kind, n = cols
         if kind not in KINDS:
             raise ReadError(f"line {no}: unknown kind {kind!r}")
-        try:
-            count = int(n) if n.isascii() and n.isdigit() else 0
-        except ValueError:  # too many digits to convert
-            count = 0
-        if count < 1:
+        # Bounded before conversion, to the Go check's range, not by the
+        # interpreter's digit limit.
+        count = int(n) if n.isascii() and n.isdigit() and len(n) <= len(str(MAX_COUNT)) else 0
+        if count < 1 or count > MAX_COUNT:
             raise ReadError(f"line {no}: count {n[:20]!r} is not a positive number")
         out[(path, kind)] = out.get((path, kind), 0) + count
     if not header:
