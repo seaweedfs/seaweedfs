@@ -592,7 +592,7 @@ func TestLogCollectNamesAnUnmaskableEnvironmentCredentialOnStderr(t *testing.T) 
 	nested := "SW_BLOCK_" + token + "_SECRET"
 	child := exec.Command(product, "-test.run=^TestLogCollectArgumentHelper$", "--", "--iscsi-chap-username", "u1")
 	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1", "SW_BLOCK_ISCSI_CHAP_SECRET=true",
-		"SW_BLOCK_TOKEN="+token, nested+"=86420")
+		"SW_BLOCK_TOKEN="+token, nested+"=86420", "SW_BLOCK_CHAP_PASSWORD=chap-\xff-planted")
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -613,6 +613,7 @@ func TestLogCollectNamesAnUnmaskableEnvironmentCredentialOnStderr(t *testing.T) 
 	for _, want := range []string{
 		"process " + pid + `: environment entry "SW_BLOCK_ISCSI_CHAP_SECRET" cannot be masked`,
 		"process " + pid + `: environment entry "SW_BLOCK_` + bundleRedacted + `_SECRET" cannot be masked`,
+		"process " + pid + `: environment entry "SW_BLOCK_CHAP_PASSWORD" cannot be masked`,
 	} {
 		if !strings.Contains(stderr, want) {
 			t.Errorf("stderr lacks %q:\n%s", want, stderr)
@@ -632,7 +633,7 @@ func TestLogCollectNamesAnUnmaskableEnvironmentCredentialOnStderr(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, leak := range []string{"SW_BLOCK_ISCSI_CHAP_SECRET", "SW_BLOCK_TOKEN", token, "86420"} {
+		for _, leak := range []string{"SW_BLOCK_ISCSI_CHAP_SECRET", "SW_BLOCK_CHAP_PASSWORD", "SW_BLOCK_TOKEN", token, "86420", "planted"} {
 			if strings.Contains(string(data), leak) {
 				t.Errorf("%s holds %q", e.Name(), leak)
 			}

@@ -215,8 +215,10 @@ func TestBundleUnescapeMatchesUnquote(t *testing.T) {
 // once each; a maskable value is discovered and its name is not refused.
 func TestBundleEnvSecretsRefusesNamesOfUnmaskableValues(t *testing.T) {
 	values, refused := bundleEnvSecrets([]byte("PATH=/bin\x00SW_BLOCK_TOKEN=Zq9planted7731value\x00SW_BLOCK_ISCSI_CHAP_SECRET=true\x00SW_BLOCK_ISCSI_CHAP_SECRET=86420\x00TOKEN_\xff=chap-\xff\x00"))
-	if values != nil {
-		t.Fatalf("a value that is not UTF-8 kept values: %s", values)
+	// The maskable values beside a refused one are still learned, so a
+	// refused name holding one of them is redacted on stderr.
+	if !strings.Contains(string(values), "Zq9planted7731value") || strings.Contains(string(values), "chap-") {
+		t.Fatalf("values beside a refused one: %s", values)
 	}
 	if got := strings.Join(refused, ","); got != "SW_BLOCK_ISCSI_CHAP_SECRET,TOKEN_\xff" {
 		t.Fatalf("refused %q", refused)
