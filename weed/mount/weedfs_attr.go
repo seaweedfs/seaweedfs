@@ -45,7 +45,7 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 		fhActiveLock := wfs.fhLockTable.AcquireLock("GetAttr", fh.fh, util.SharedLock)
 		fh.entry.RLock()
 		entry = fh.entry.Entry
-		wfs.setAttrByPbEntry(&out.Attr, inode, entry, true)
+		wfs.setCSIHandleAttrLocked(&out.Attr, inode, fh)
 		fh.entry.RUnlock()
 		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 	} else {

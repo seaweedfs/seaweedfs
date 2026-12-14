@@ -201,19 +201,22 @@ type encryptedFakeObject struct {
 }
 
 type fakeSSES3Gateway struct {
-	server    *httptest.Server
-	key       []byte
-	mu        sync.Mutex
-	objects   map[string]encryptedFakeObject
-	failPUT   int
-	failCode  string
-	loseReply atomic.Bool
-	block     chan struct{}
-	blockKey  string
-	blockHit  chan struct{}
-	calls     atomic.Int32
-	getCalls  atomic.Int32
-	postCalls atomic.Int32
+	server      *httptest.Server
+	key         []byte
+	mu          sync.Mutex
+	objects     map[string]encryptedFakeObject
+	failPUT     int
+	failCode    string
+	loseReply   atomic.Bool
+	delayCommit atomic.Bool
+	commitLater func()
+	failRefresh atomic.Bool
+	block       chan struct{}
+	blockKey    string
+	blockHit    chan struct{}
+	calls       atomic.Int32
+	getCalls    atomic.Int32
+	postCalls   atomic.Int32
 }
 
 func (g *fakeSSES3Gateway) cryptCTR(iv, src []byte) []byte {
@@ -373,7 +376,17 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			next.Extended[s3_constants.ExtETagKey] = []byte(hexMD5)
 			next.Extended[s3_constants.AmzServerSideEncryption] = []byte(s3_constants.SSEAlgorithmAES256)
 			next.Extended[s3_constants.MountSSES3UploadKey] = []byte(q.Get(s3_constants.MountSSES3UploadQuery))
+			if g.delayCommit.Swap(false) {
+				g.mu.Lock()
+				g.commitLater = func() { fakeFiler.put(filerPath, next) }
+				g.mu.Unlock()
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			fakeFiler.put(filerPath, next)
+			if g.failRefresh.Swap(false) {
+				fakeFiler.failLookup.Store(true)
+			}
 
 			iv := make([]byte, aes.BlockSize)
 			if _, err := rand.Read(iv); err != nil {
@@ -1053,6 +1066,8 @@ func TestCSISSES3RejectedResizePreservesWrites(t *testing.T) {
 	}{
 		{"committed shrink", true, 0, http.StatusServiceUnavailable, fuse.EIO},
 		{"dirty shrink", false, 17, http.StatusServiceUnavailable, fuse.EIO},
+		{"committed refused shrink", true, 0, http.StatusForbidden, fuse.EACCES},
+		{"committed refused extend", true, 4096, http.StatusForbidden, fuse.EACCES},
 		{"dirty denied", false, 0, http.StatusForbidden, fuse.EACCES},
 		{"dirty extend", false, 4096, http.StatusForbidden, fuse.EACCES},
 		{"committed extend", true, 4096, http.StatusServiceUnavailable, fuse.EIO},
@@ -1091,6 +1106,29 @@ func TestCSISSES3RejectedResizePreservesWrites(t *testing.T) {
 			gw.mu.Unlock()
 			if status != tc.want {
 				t.Fatalf("resize = %v, want %v", status, tc.want)
+			}
+			if tc.httpStatus >= 500 {
+				// An unconfirmed 5xx is not a rejection. The candidate cannot
+				// be retried blindly or release its growth before readback.
+				available := uint64(4096 - max(int64(len(data)), int64(tc.size)))
+				if wfs.isOverQuotaAfter(available) || !wfs.isOverQuotaAfter(available+1) {
+					t.Fatal("lost uncertain reservation")
+				}
+				if st := wfs.Fsync(nil, &fuse.FsyncIn{InHeader: header, Fh: out.Fh}); st != fuse.EIO {
+					t.Fatalf("unresolved fsync = %v", st)
+				}
+				if tc.persist {
+					if got, ok := gw.decrypted("/b/pvc1/resize"); !ok || !bytes.Equal(got, data) {
+						t.Fatal("overwrote committed data")
+					}
+				} else {
+					buf := make([]byte, len(data))
+					if n, _, err := wfs.GetHandle(FileHandleId(out.Fh)).readFromChunks(buf, 0); err != nil || int(n) != len(data) || !bytes.Equal(buf, data) {
+						t.Fatal("lost dirty data")
+					}
+				}
+				wfs.Release(nil, &fuse.ReleaseIn{InHeader: header, Fh: out.Fh})
+				return
 			}
 			if wfs.isOverQuotaAfter(3072) || !wfs.isOverQuotaAfter(3073) {
 				t.Error("rejected resize changed reserved quota")
