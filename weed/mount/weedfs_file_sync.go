@@ -172,7 +172,16 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 // uploads as well.
 func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, allowAsync bool, metadataTimeout time.Duration) fuse.Status {
 	if wfs.option.SSES3CSIWrite {
-		return wfs.flushCSIEncryptedFile(ctx, fh)
+		if status := wfs.flushCSIEncryptedFile(ctx, fh); status != fuse.OK {
+			return status
+		}
+		// Ordinary metadata-only changes still need the normal filer commit.
+		lock := wfs.fhLockTable.AcquireLock("sseMetadata", fh.fh, util.SharedLock)
+		dirty := fh.dirtyMetadata
+		wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+		if !dirty {
+			return fuse.OK
+		}
 	}
 
 	// flush works at fh level

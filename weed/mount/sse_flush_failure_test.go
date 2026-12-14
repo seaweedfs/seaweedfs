@@ -1,0 +1,133 @@
+package mount
+
+import (
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"syscall"
+	"testing"
+)
+
+func TestCSISSEFlushRecovery(t *testing.T) {
+	for _, scenario := range []string{"throttle", "denied", "lost reply", "refresh", "stale", "shutdown", "failed middle write"} {
+		t.Run(scenario, func(t *testing.T) {
+			w, f, g, fh, in := newSSEHandle(t)
+			w.option.Quota = 4
+			path := fh.FullPath()
+			before := f.stored(path)
+			g.postCalls.Store(0)
+			sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+			fail := func(status int) { g.mu.Lock(); g.failPUT = status; g.mu.Unlock() }
+			if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+				t.Fatal(st)
+			}
+			switch scenario {
+			case "failed middle write":
+				// A later successful offset must not hide a failed segment (#13737).
+
+				in.Offset = 3
+				if _, st := w.Write(nil, &in, []byte("def")); st != fuse.Status(syscall.ENOSPC) {
+					t.Fatal(st)
+				}
+				w.option.Quota = 32
+				in.Offset = 6
+				if _, st := w.Write(nil, &in, []byte("ghi")); st == fuse.OK {
+					t.Error("write extended past missing bytes")
+				}
+				if sync() == fuse.OK || w.Flush(nil, &fuse.FlushIn{InHeader: in.InHeader, Fh: in.Fh}) == fuse.OK {
+					t.Error("failed sequence acknowledged")
+				}
+				// Linux can open the inode again before the old Release arrives.
+				if fh.hasDirtySSEStage() || fh.entry.Entry.Attributes.FileSize != before.Attributes.FileSize {
+					t.Fatal("a concurrent reopen would see abandoned staged data")
+				}
+				w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+				if got := f.stored(path); got.Attributes.FileSize != before.Attributes.FileSize || got.CommitTsNs != before.CommitTsNs || g.postCalls.Load() != 0 {
+					t.Fatal("partial file was published")
+				}
+				return
+			case "shutdown":
+				if !w.hasUnflushedState(fh) || !w.flushOpenFiles() {
+					t.Fatal("shutdown missed staged writes")
+				}
+			case "denied":
+				fail(403)
+				if sync() != fuse.EACCES || sync() != fuse.EACCES || fh.entry.Entry.Attributes.FileSize != 0 {
+					t.Error("rejection lost or stale size exposed")
+				}
+				return
+			case "throttle":
+				fail(429)
+				if sync() == fuse.OK || !fh.hasDirtySSEStage() {
+					t.Fatal("throttle discarded stage")
+				}
+				fail(0)
+				if sync() != fuse.OK {
+					t.Fatal("retry failed")
+				}
+			case "refresh":
+				f.failLookup.Store(true)
+				st := sync()
+				f.failLookup.Store(false)
+				if st == fuse.OK || sync() != fuse.OK || fh.hasDirtySSEStage() || g.postCalls.Load() != 1 || fh.entry.Entry.CommitTsNs == before.CommitTsNs {
+					t.Fatal("committed upload was replayed or not refreshed")
+				}
+			case "lost reply":
+				g.loseReply.Store(true)
+				if sync() != fuse.OK && sync() != fuse.OK {
+					t.Fatal("could not confirm committed upload")
+				}
+				if g.postCalls.Load() != 1 {
+					t.Fatal("replayed an accepted upload")
+				}
+			case "stale":
+				before.CommitTsNs++
+				f.put(path, before)
+				if sync() == fuse.OK || sync() == fuse.OK || f.stored(path).Attributes.FileSize != 0 {
+					t.Fatal("peer revision lost or conflict forgotten")
+				}
+				return
+			}
+			if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abc" {
+				t.Fatal("published bytes differ")
+			}
+		})
+	}
+}
+
+func TestCSISSEFailedStagingIOPreservesCommittedFile(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+	if _, st := w.Write(nil, &in, []byte("original")); st != fuse.OK || sync() != fuse.OK {
+		t.Fatal("seed failed")
+	}
+	before := f.stored(path)
+	if _, st := w.Write(nil, &in, []byte("changed!")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if err := fh.sseStage.data.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	in.Offset = 8
+	if _, st := w.Write(nil, &in, []byte("more")); st == fuse.OK {
+		t.Fatal("write on closed staging file succeeded")
+	}
+	if sync() == fuse.OK || sync() == fuse.OK {
+		t.Fatal("sync forgot the failed write")
+	}
+	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	if f.stored(path).CommitTsNs != before.CommitTsNs {
+		t.Fatal("failed sequence replaced the live file")
+	}
+	if got, ok := g.decrypted("/b/pvc1/stage"); !ok || string(got) != "original" {
+		t.Fatal("committed content changed")
+	}
+}
+
+func TestCSISSEMetadataOnlyFlush(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	fh.entry.Entry.Attributes.FileMode = 0600
+	fh.dirtyMetadata = true
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK || fh.dirtyMetadata || f.stored(fh.FullPath()).Attributes.FileMode != 0600 {
+		t.Fatalf("metadata not persisted: %v", st)
+	}
+}
