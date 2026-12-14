@@ -35,6 +35,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -707,7 +708,8 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			return "", s3err.ErrInternalError, SSEResponseMetadata{}
 		}
 		expectedInode, _ := r.Context().Value(mountSSES3InodeKey{}).(uint64)
-		if !regularMountSSES3Base(mountBase) || objectETag(mountBase) != r.Header.Get("If-Match") ||
+		revision := r.URL.Query().Get(s3_constants.MountSSES3RevisionQuery)
+		if (revision != "" && revision != strconv.FormatInt(mountBase.GetCommitTsNs(), 10)) || !regularMountSSES3Base(mountBase) || objectETag(mountBase) != r.Header.Get("If-Match") ||
 			(expectedInode != 0 && expectedInode != mountBase.GetAttributes().GetInode()) {
 			return "", s3err.ErrPreconditionFailed, SSEResponseMetadata{}
 		}
@@ -877,7 +879,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			PublicUrl: assignResult.Location.PublicUrl,
 			Count:     uint64(count),
 			Auth:      security.EncodedJwt(assignResult.Auth),
-			Fsync:     assignResult.Fsync,
+			Fsync:     assignResult.Fsync || expectedCollection != "",
 		}
 		for _, replica := range assignResult.Replicas {
 			result.Replicas = append(result.Replicas, operation.Location{
@@ -918,7 +920,12 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	// assignFunc. Still verify the Filer's path placement rule before creating
 	// or replacing the entry.
 	if expectedCollection != "" && len(chunkResult.FileChunks) == 0 {
-		if _, _, assignErr := assignFunc(r.Context(), 1, 0); assignErr != nil {
+		ctx := metadata.AppendToOutgoingContext(r.Context(), filer_pb.PlacementOnlyKey, "true")
+		placement, assignErr := s3a.assignUploadVolume(ctx, &filer_pb.AssignVolumeRequest{Count: 1, Path: assignPath, DataCenter: s3a.option.DataCenter, TtlSec: lifecycleTTLSec})
+		if assignErr == nil {
+			assignErr = verifyMountSSES3Collection(expectedCollection, placement.GetCollection())
+		}
+		if assignErr != nil {
 			return "", mapChunkedUploadErrorToS3Error(r.Context(), assignErr), SSEResponseMetadata{}
 		}
 	}
@@ -1159,7 +1166,11 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 
 	storeSSEMetadata(entry, sseResult)
 	if mountBase != nil {
+		entry.Attributes.MtimeNs = int32(now.Nanosecond())
 		preserveMountSSES3Attributes(entry, mountBase)
+		if id := r.URL.Query().Get(s3_constants.MountSSES3UploadQuery); id != "" {
+			entry.Extended[s3_constants.MountSSES3UploadKey] = []byte(id)
+		}
 	}
 
 	// Parts stay flat because completion rebases their offsets. A mount
@@ -1193,6 +1204,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				Directory: path.Dir(filePath),
 				Entry:     entry,
 				Condition: cond,
+				Fsync:     expectedCollection != "",
 			}
 			glog.V(3).Infof("putToFiler: Calling CreateEntry for %s", filePath)
 			resp, err := filer_pb.CreateEntryWithResponse(context.Background(), client, req)
@@ -1267,7 +1279,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			filePath = finalize.newVersion(entry)
 		}
 	}
-	if owner = s3a.routableWriteOwner(bucket, object); owner != "" {
+	// ObjectTransaction has no fsync flag. Mount writes use the conditional
+	// CreateEntry path below, preserving owner routing and the entry guard.
+	if owner = s3a.routableWriteOwner(bucket, object); owner != "" && expectedCollection == "" {
 		if cond, ok := routeWriteCondition(r, uniqueWritePath && condAltKey == ""); ok {
 			cond = withMountSSES3Precondition(cond, mountBase)
 			// Routed mutations ride in the PUT's transaction (committing atomically),

@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"path"
 	"strconv"
 	"strings"
 	"syscall"
 
+	"github.com/google/uuid"
+	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -39,6 +42,11 @@ func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Reque
 		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 		return
 	}
+	// The generic S3 path normalizer can silently change a POSIX filename.
+	if strings.TrimPrefix(mux.Vars(r)["object"], "/") != object {
+		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+		return
+	}
 	query := r.URL.Query()
 	values := query[s3_constants.MountSSES3CollectionQuery]
 	inodeValues := query[s3_constants.MountSSES3InodeQuery]
@@ -49,6 +57,21 @@ func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Reque
 		var err error
 		inode, err = strconv.ParseUint(inodeValues[0], 10, 64)
 		if len(inodeValues) != 1 || err != nil || inode == 0 || r.Header.Get("If-Match") == "" {
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+			return
+		}
+	}
+	if revisions, ok := query[s3_constants.MountSSES3RevisionQuery]; ok {
+		expectedQueries++
+		_, err := strconv.ParseInt(revisions[0], 10, 64)
+		if inode == 0 || len(revisions) != 1 || err != nil {
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+			return
+		}
+	}
+	if ids, ok := query[s3_constants.MountSSES3UploadQuery]; ok {
+		expectedQueries++
+		if inode == 0 || len(ids) != 1 || uuid.Validate(ids[0]) != nil {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 			return
 		}
@@ -84,7 +107,7 @@ func validMountSSES3Condition(header http.Header) bool {
 		return false
 	}
 	value := match[0]
-	return len(value) >= 3 && value[0] == '"' && value[len(value)-1] == '"' &&
+	return len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' &&
 		!strings.ContainsAny(value[1:len(value)-1], "\\\"\r\n")
 }
 
@@ -112,13 +135,13 @@ func regularMountSSES3Base(entry *filer_pb.Entry) bool {
 		return false
 	}
 	kind := entry.GetAttributes().GetFileMode() & syscall.S_IFMT
-	return kind == 0 || kind == syscall.S_IFREG
+	return os.FileMode(entry.Attributes.FileMode).IsRegular() && (kind == 0 || kind == syscall.S_IFREG)
 }
 
 func preserveMountSSES3Attributes(entry, base *filer_pb.Entry) {
 	old, attr := base.GetAttributes(), entry.GetAttributes()
 	attr.Uid, attr.Gid = old.Uid, old.Gid
-	attr.FileMode = old.FileMode &^ 0o6000
+	attr.FileMode = old.FileMode &^ (0o6000 | uint32(os.ModeSetuid|os.ModeSetgid))
 	attr.Inode = old.Inode
 	attr.Crtime, attr.CrtimeNs = old.Crtime, old.CrtimeNs
 	attr.Atime, attr.AtimeNs = old.Atime, old.AtimeNs

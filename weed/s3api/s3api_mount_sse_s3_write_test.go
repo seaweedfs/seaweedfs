@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -281,6 +282,9 @@ func startSSES3RoundTripVolume(t *testing.T) *sseS3RoundTripVolume {
 		fid := strings.TrimPrefix(r.URL.Path, "/")
 		switch r.Method {
 		case http.MethodPost, http.MethodPut:
+			if r.URL.Query().Get("fsync") != "true" {
+				t.Error("volume write omitted fsync")
+			}
 			var payload []byte
 			if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
 				mr, err := r.MultipartReader()
@@ -433,6 +437,9 @@ func (f *sseS3RoundTripFiler) CreateEntry(_ context.Context, req *filer_pb.Creat
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	full := path.Join(req.Directory, req.Entry.Name)
+	if !req.Fsync {
+		return nil, status.Error(codes.FailedPrecondition, "missing metadata fsync")
+	}
 	stored := f.entries[full]
 	for _, c := range req.GetCondition().GetClauses() {
 		switch c.Kind {
@@ -494,10 +501,13 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 	s3a.readerCache = filer.NewReaderCache(8, (*chunk_cache.TieredChunkCache)(nil), s3a.filerClient.GetLookupFileIdFunction(), s3a.filerClient)
 	authUser := &Identity{Name: "csi-writer", Account: &AccountAdmin}
 
-	doMountUpload := func(object string, body []byte, ifMatch string, inode uint64) *httptest.ResponseRecorder {
+	doMountUpload := func(object string, body []byte, ifMatch string, inode uint64, extra ...string) *httptest.ResponseRecorder {
 		target := "/b/" + object + "?weed-mount-sse-s3=tenant-a"
 		if inode != 0 {
 			target += "&weed-mount-inode=" + strconv.FormatUint(inode, 10)
+		}
+		for _, param := range extra {
+			target += "&" + param
 		}
 		req := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(body))
 		req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": object})
@@ -534,6 +544,39 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		return rec
 	}
 
+	t.Run("signed mount POST through router", func(t *testing.T) {
+		orig := s3a.iam
+		defer func() { s3a.iam = orig }()
+		s3a.iam = setupRoutingTestServer(t).iam
+		defer s3a.iam.Shutdown()
+		identity := s3a.iam.accessKeyIdent[routingTestAccessKey]
+		identity.Account = &Account{Id: "mount-test"}
+		identity.Actions = []Action{"Write:b/alice/*"}
+		s3a.cb = &CircuitBreaker{s3a: s3a}
+		router := mux.NewRouter()
+		s3a.registerRouter(router)
+		req := httptest.NewRequest(http.MethodPost, "/b/alice/routed?weed-mount-sse-s3=tenant-a", strings.NewReader("data"))
+		req.Header.Set("If-None-Match", "*")
+		req.Header.Set(s3_constants.AmzServerSideEncryption, "AES256")
+		signRoutingTestRequest(t, req, "data", "s3")
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK || fakeFiler.entry("/buckets/b/alice/routed") == nil {
+			t.Fatalf("signed mount POST: %d", rr.Code)
+		}
+	})
+	t.Run("literal name", func(t *testing.T) {
+		if rec := doMountUpload("alice/report\\final", nil, "", 0); rec.Code != http.StatusBadRequest {
+			t.Errorf("normalized path status %d", rec.Code)
+		}
+	})
+	t.Run("all-hole file", func(t *testing.T) {
+		base := &filer_pb.Entry{Name: "hole", Attributes: &filer_pb.FuseAttributes{Inode: 43, FileSize: 20}}
+		fakeFiler.seed("/buckets/b/alice/hole", base)
+		if rec := doMountUpload("alice/hole", []byte("updated"), objectETag(base), 43, "weed-mount-revision=0"); rec.Code != http.StatusOK {
+			t.Errorf("all-hole status %d", rec.Code)
+		}
+	})
 	for _, tc := range []struct {
 		name       string
 		object     string
@@ -647,6 +690,9 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			t.Fatalf("wrong inode status = %d, want 412", rec.Code)
 		}
 
+		if rec := doMountUpload(object, []byte("stale"), initialETag, 42, "weed-mount-revision=17"); rec.Code != http.StatusPreconditionFailed {
+			t.Errorf("stale revision: %d", rec.Code)
+		}
 		v1 := []byte("first encrypted revision")
 		rec1 := doMountUpload(object, v1, initialETag, 42)
 		if rec1.Code != http.StatusOK {
@@ -655,10 +701,14 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		etag1 := responseETag(rec1.Header())
 
 		// Stale ETag must be rejected with 412.
+		before := fakeFiler.entry(fullPath)
 		if rec := doMountUpload(object, []byte("stale"), initialETag, 42); rec.Code != http.StatusPreconditionFailed {
 			t.Fatalf("stale If-Match status = %d, want 412", rec.Code)
 		}
 
+		if !proto.Equal(before, fakeFiler.entry(fullPath)) || before.Attributes.MtimeNs == 0 || before.Attributes.CtimeNs != before.Attributes.MtimeNs {
+			t.Fatal("stale replacement changed the entry or publication lost timestamp precision")
+		}
 		v2 := []byte("second encrypted revision with different length")
 		rec2 := doMountUpload(object, v2, etag1, 42)
 		if rec2.Code != http.StatusOK {
@@ -679,4 +729,20 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			t.Fatalf("POSIX attributes not preserved correctly: attrs=%+v ext=%v", a, updated.Extended)
 		}
 	})
+}
+
+func TestMountSSES3GoModes(t *testing.T) {
+	base := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}
+	for _, m := range []os.FileMode{os.ModeNamedPipe, os.ModeSocket, os.ModeDevice, os.ModeSymlink, os.ModeDir} {
+		base.Attributes.FileMode = uint32(m) | 0640
+		if regularMountSSES3Base(base) {
+			t.Errorf("accepted %s", m)
+		}
+	}
+	base.Attributes.FileMode = uint32(os.ModeSetuid|os.ModeSetgid) | 06640
+	dst := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}
+	preserveMountSSES3Attributes(dst, base)
+	if dst.Attributes.FileMode != 0640 {
+		t.Errorf("stored mode %o", dst.Attributes.FileMode)
+	}
 }

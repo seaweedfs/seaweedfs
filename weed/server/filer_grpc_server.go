@@ -2008,6 +2008,9 @@ func (fs *FilerServer) AssignVolume(ctx context.Context, req *filer_pb.AssignVol
 		return resp, nil
 	}
 
+	if v := metadata.ValueFromIncomingContext(ctx, filer_pb.PlacementOnlyKey); len(v) == 1 && v[0] == "true" {
+		return &filer_pb.AssignVolumeResponse{Collection: so.Collection, Replication: so.Replication, Fsync: so.Fsync}, nil
+	}
 	assignRequest, altRequest := so.ToAssignRequests(int(req.Count))
 	assignRequest.ExpectedDataSize = req.ExpectedDataSize
 	if altRequest != nil {

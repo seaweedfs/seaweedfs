@@ -9,6 +9,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -149,5 +150,14 @@ func TestResolveAssignStorageOptionKeepsScopedCallerInPathCollection(t *testing.
 	so, err := fs.resolveAssignStorageOption(context.Background(), &filer_pb.AssignVolumeRequest{Path: path, Collection: "other"})
 	if err != nil || so.Collection != "other" {
 		t.Fatalf("unscoped assign: so=%+v err=%v, want collection other", so, err)
+	}
+}
+
+func TestAssignVolumePlacementOnly(t *testing.T) {
+	fs := newAssignTestServer(filer.NewFilerConf(), "hdd")
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(filer_pb.PlacementOnlyKey, "true"))
+	resp, err := fs.AssignVolume(ctx, &filer_pb.AssignVolumeRequest{Path: "/buckets/zot/alice/file", Count: 1})
+	if err != nil || resp.GetCollection() != "zot" || resp.GetFileId() != "" || resp.GetLocation() != nil {
+		t.Fatalf("placement-only response %v, %v", resp, err)
 	}
 }

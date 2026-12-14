@@ -649,3 +649,7 @@ func (fp *FilerConf_PathConf) Key() interface{} {
 	key, _ := proto.Marshal(fp)
 	return string(key)
 }
+
+// PlacementOnlyKey asks AssignVolume to resolve the storage rule without
+// allocating a file ID. Older filers return a full assignment, also usable.
+const PlacementOnlyKey = "weed-placement-only"
