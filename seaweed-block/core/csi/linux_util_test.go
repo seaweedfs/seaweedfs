@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -213,5 +214,27 @@ func TestDeviceMountPointsReadsSysfsAndMountinfo(t *testing.T) {
 	}
 	if _, err := deviceMountPoints(sys, "sdd", mountinfo); err == nil {
 		t.Error("an unreadable device must be an error")
+	}
+}
+
+// A partition whose marker cannot be looked up (an error other than "does not
+// exist") is not skipped: deviceMountPoints reports the error instead of
+// leaving out a partition that may be mounted.
+func TestDeviceMountPointsReportsAPartitionLookupError(t *testing.T) {
+	sys := t.TempDir()
+	for dir, dev := range map[string]string{filepath.Join(sys, "sdb"): "8:16", filepath.Join(sys, "sdb", "sdb1"): "8:17"} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "dev"), []byte(dev+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := statPartitionMarker
+	defer func() { statPartitionMarker = saved }()
+	statPartitionMarker = func(string) (os.FileInfo, error) { return nil, syscall.EIO }
+	mountinfo := "22 1 8:17 / /var/lib/kubelet/staging-a rw - ext4 /dev/sdb1 rw\n"
+	if got, err := deviceMountPoints(sys, "sdb", mountinfo); err == nil {
+		t.Fatalf("partition lookup failed but deviceMountPoints returned %v, nil", got)
 	}
 }
