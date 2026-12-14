@@ -70,10 +70,13 @@ func startFakeMasterServerForLeaderLookup(t *testing.T, srv master_pb.SeaweedSer
 
 // fakeMasterAddress names a fake master by its listener port. The port doubles
 // as the HTTP port so that ServerAddress.Equals, which compares HTTP
-// addresses, tells two fake masters apart.
+// addresses, tells two fake masters apart. It drops any cached gRPC channel to
+// the port, which an earlier test may have left failed.
 func fakeMasterAddress(addr net.Addr) pb.ServerAddress {
 	_, port, _ := net.SplitHostPort(addr.String())
-	return pb.ServerAddress(fmt.Sprintf("127.0.0.1:%s.%s", port, port))
+	address := pb.ServerAddress(fmt.Sprintf("127.0.0.1:%s.%s", port, port))
+	pb.InvalidateGrpcConnection(address.ToGrpcAddress())
+	return address
 }
 
 // fakeHeartbeatMaster answers SendHeartbeat the way a master does: a follower
