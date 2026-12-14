@@ -219,13 +219,17 @@ func TestNodePublishOfAReplicatedVolumeWithTwoSessionsIsRefused(t *testing.T) {
 func TestISCSISessionPortalsKeepsAnUnparseableSessionOfTheTarget(t *testing.T) {
 	out := "Target: iqn.2026-05.example.v3:v1 (non-flash)\n" +
 		"\tCurrent Portal: 10.0.0.1:3260,1\n" +
+		"\t\tSID: 1\n" +
 		"\t\tiSCSI Session State: LOGGED_IN\n" +
 		"\tCurrent Portal: \n" +
+		"\t\tSID: 2\n" +
 		"\t\tiSCSI Session State: LOGGED_IN\n" +
 		"\tCurrent Portal: 10.0.0.5:3260,1\n" +
+		"\t\tSID: 3\n" +
 		"Target: iqn.2026-05.example.v3:v1 (non-flash)\n" +
 		"Target: iqn.2026-05.example.v3:v10 (non-flash)\n" +
 		"\tCurrent Portal: 10.0.0.3:3260,1\n" +
+		"\t\tSID: 9\n" +
 		"\t\tiSCSI Session State: LOGGED_IN\n"
 	got := iscsiSessionPortals(out, "iqn.2026-05.example.v3:v1")
 	want := []string{"10.0.0.1:3260", "", "", ""}
@@ -239,7 +243,7 @@ func TestISCSISessionPortalsKeepsAnUnparseableSessionOfTheTarget(t *testing.T) {
 func TestMountedReplicatedISCSIVolumeWithItsOnlySessionNotLoggedInFailsPrecondition(t *testing.T) {
 	ns, mi, mn, _, staging, _ := mountedReplicatedFixture(t, transportISCSI, "3")
 	ns.iscsiUtil = &fixedISCSIInventory{mockISCSIUtil: mi, sessions: iscsiSessionPortals(
-		"Target: iqn.2026-05.example.v3:v1 (non-flash)\n\tCurrent Portal: 10.0.0.1:3260,1\n\t\tiSCSI Session State: FAILED\n",
+		"Target: iqn.2026-05.example.v3:v1 (non-flash)\n\tCurrent Portal: 10.0.0.1:3260,1\n\t\tSID: 1\n\t\tiSCSI Session State: FAILED\n",
 		"iqn.2026-05.example.v3:v1")}
 	_, err := ns.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
 		VolumeId: "v1", StagingTargetPath: staging, TargetPath: filepath.Join(t.TempDir(), "pod"),
@@ -278,5 +282,22 @@ func TestMountedReplicatedVolumeWithItsOnlyNVMePathNotLiveFailsPrecondition(t *t
 			}
 			assertNoPathChange(t, mn.calls)
 		})
+	}
+}
+
+// iscsiadm prints the Current Portal header only when the portal changes, so
+// two sessions to the same portal share one header; each has its own SID and
+// is counted, and a failed second session is not hidden behind the first.
+func TestISCSISessionPortalsCountsEverySessionUnderASharedPortalHeader(t *testing.T) {
+	out := "Target: iqn.2026-05.example.v3:v1 (non-flash)\n" +
+		"\tCurrent Portal: 10.0.0.1:3260,1\n" +
+		"\tPersistent Portal: 10.0.0.1:3260,1\n" +
+		"\t\tSID: 1\n" +
+		"\t\tiSCSI Session State: LOGGED_IN\n" +
+		"\t\tSID: 2\n" +
+		"\t\tiSCSI Session State: FAILED\n"
+	got := iscsiSessionPortals(out, "iqn.2026-05.example.v3:v1")
+	if strings.Join(got, "|") != "10.0.0.1:3260|" {
+		t.Fatalf("portals=%q, want one logged-in entry and one empty entry", got)
 	}
 }
