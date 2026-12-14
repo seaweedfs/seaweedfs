@@ -95,6 +95,7 @@ type Option struct {
 
 	VolumeServerAccess   string // how to access volume servers
 	SSES3Reader          *SSES3Reader
+	SSES3CSIWrite        bool
 	Cipher               bool // whether encrypt data on volume server
 	UidGidMapper         *meta_cache.UidGidMapper
 	IncludeSystemEntries bool
@@ -209,6 +210,9 @@ type WFS struct {
 	fhMap                 *FileHandleToInode
 	dhMap                 *DirectoryHandleToInode
 	fuseServer            *fuse.Server
+	quotaMu               sync.Mutex
+	ssePendingQuota       int64 // growth reserved by dirty handles
+	ssePublishedQuota     int64 // growth published since the last statistics request
 	IsOverQuota           bool
 	accessReporter        *accessReporter // nil unless -accessReport
 	// Handle lock nesting order is defined at FileHandle.entryLock.
