@@ -284,8 +284,8 @@ flowchart LR
    crash. Writes that completed on the old primary after the guest's last flush may be missing on the new one, so
    the guest must not simply continue: do not configure host multipath across a volume's replica targets, and do
    not reconnect the guest to the new primary as the same disk while it keeps running. A planned switchover is not
-   affected. In this release the CSI options `--stage2-multipath` and `--nvme-reconnect-owner` are refused for
-   replicated volumes.
+   affected. After v1.1.3 the CSI driver refuses `--stage2-multipath` and skips `--nvme-reconnect-owner` for
+   replicated volumes; v1.1.3 accepts both, so leave them off for replicated volumes there.
 5. If too few replicas answer, the volume waits (`fence_round_incomplete`). The operator powers the old node off
    and runs `sw-block ops failover --confirm-old-node-off`. This needs `--failback-runtime-rpc` and an admin
    certificate.
