@@ -123,7 +123,6 @@
           "frontendNetworkClass": { "type": "string" },
           "dataPort": { "type": "integer", "minimum": 1 },
           "controlPort": { "type": "integer", "minimum": 1 },
-          "ctrlPort": { "type": "integer", "minimum": 1 },
           "poolID": { "type": "string" }
         }
       }
