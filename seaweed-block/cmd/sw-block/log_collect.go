@@ -60,13 +60,14 @@ func (b *logBundle) discover(data []byte) {
 
 // discoverValues discovers the credentials in JSON the bundle built itself
 // from credential values (the environment's), by structure alone. False:
-// one cannot be masked everywhere, or the JSON did not decode.
+// one cannot be masked everywhere, the JSON did not decode, or it exceeds
+// the source bound (JSON escapes can make it larger than the values read);
+// only its source is then unproven.
 func (b *logBundle) discoverValues(data []byte) bool {
 	if b.redactor == nil {
 		b.redactor = &bundleRedactor{secrets: map[string]bool{}}
 	}
 	if len(data) > bundleSourceLimit {
-		b.redactor.overflow = true
 		return false
 	}
 	return b.redactor.discoverValues(data)
