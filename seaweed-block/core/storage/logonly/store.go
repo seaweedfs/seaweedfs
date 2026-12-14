@@ -58,6 +58,10 @@ type Options struct {
 	SegmentBytes int64
 	NumBlocks    uint32
 	BlockSize    int
+	// Prealloc reserves each segment's full size at creation and syncs with
+	// fdatasync, so a flush commits no file-size change (as a preallocated
+	// circular WAL does). Off: the file grows and Sync is fsync.
+	Prealloc bool
 }
 
 type segment struct {
@@ -70,6 +74,7 @@ type segment struct {
 type Store struct {
 	dir       string
 	segBytes  int64
+	prealloc  bool
 	numBlocks uint32
 	blockSize int
 	id        storage.StoreID
@@ -100,7 +105,7 @@ func Open(dir string, opts Options) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, segBytes: opts.SegmentBytes, numBlocks: opts.NumBlocks, blockSize: opts.BlockSize}
+	s := &Store{dir: dir, segBytes: opts.SegmentBytes, numBlocks: opts.NumBlocks, blockSize: opts.BlockSize, prealloc: opts.Prealloc}
 	anchor, id, err := readMeta(dir)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -201,6 +206,9 @@ func scanSegment(path string, first uint64, fn func(lsn uint64, lba uint32, data
 			}
 			return last, off, fmt.Errorf("%w: %s at %d: short header", ErrCorrupt, path, off)
 		}
+		if allZero(hdr) { // the preallocated, never-written tail
+			return last, off, nil
+		}
 		if binary.LittleEndian.Uint32(hdr[0:]) != recMagic {
 			return last, off, fmt.Errorf("%w: %s at %d: bad magic", ErrCorrupt, path, off)
 		}
@@ -225,6 +233,24 @@ func scanSegment(path string, first uint64, fn func(lsn uint64, lba uint32, data
 	}
 }
 
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// syncFile makes f's written data durable: fdatasync over a preallocated
+// segment, fsync over a growing one.
+func (s *Store) syncFile(f *os.File) error {
+	if s.prealloc {
+		return dataSync(f)
+	}
+	return f.Sync()
+}
+
 // openTailLocked opens the newest segment for appending, or a new one at
 // appended+1.
 func (s *Store) openTailLocked() error {
@@ -237,6 +263,16 @@ func (s *Store) openTailLocked() error {
 		if err != nil {
 			return err
 		}
+		if s.prealloc {
+			if err := prealloc(f, s.segBytes+int64(recHeader+recTrailer)+(1<<20)); err != nil {
+				f.Close()
+				return err
+			}
+			if err := f.Sync(); err != nil { // the reserved size is durable once
+				f.Close()
+				return err
+			}
+		}
 		if err := syncDir(s.dir); err != nil {
 			f.Close()
 			return err
@@ -246,8 +282,12 @@ func (s *Store) openTailLocked() error {
 		return nil
 	}
 	seg := s.segs[len(s.segs)-1]
-	f, err := os.OpenFile(seg.path, os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(seg.path, os.O_WRONLY, 0o644)
 	if err != nil {
+		return err
+	}
+	if _, err := f.Seek(seg.size, io.SeekStart); err != nil { // after the last whole record
+		f.Close()
 		return err
 	}
 	s.open, s.w = f, bufio.NewWriterSize(f, 1<<20)
@@ -263,7 +303,7 @@ func (s *Store) rotateLocked() error {
 	if err := s.w.Flush(); err != nil {
 		return err
 	}
-	if err := s.open.Sync(); err != nil {
+	if err := s.syncFile(s.open); err != nil {
 		return err
 	}
 	if err := s.open.Close(); err != nil {
@@ -353,7 +393,7 @@ func (s *Store) Sync() (uint64, error) {
 		}
 		var err error
 		if f != nil {
-			err = f.Sync()
+			err = s.syncFile(f)
 		}
 		s.mu.Lock()
 		switch {

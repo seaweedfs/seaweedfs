@@ -232,3 +232,40 @@ func TestSharedStreamSyncCoversEveryReceiver(t *testing.T) {
 		t.Fatalf("a sync %d %v", end, err)
 	}
 }
+
+// Prealloc mode: segments are reserved at creation; a reopen finds the end
+// at the first zero header, appends continue there, and a scan reads every
+// entry across the rotation.
+func TestPreallocSegmentsReopenAndContinue(t *testing.T) {
+	dir := t.TempDir()
+	rec := int64(recHeader + 4096 + recTrailer)
+	s, err := Open(dir, Options{SegmentBytes: 4 * rec, Prealloc: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustApply(t, s, 1, 6) // 1-4 closed, 5-6 open
+	if end, err := s.Sync(); err != nil || end != 6 {
+		t.Fatalf("sync %d %v", end, err)
+	}
+	s.Close()
+	s, err = Open(dir, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if s.NextLSN() != 7 {
+		t.Fatalf("next after reopen %d, want 7", s.NextLSN())
+	}
+	s.prealloc = true // as the owner reopens it
+	mustApply(t, s, 7, 9)
+	if _, err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	var got []uint64
+	if err := s.ScanLBAs(1, func(e storage.RecoveryEntry) error { got = append(got, e.LSN); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(got) != "[1 2 3 4 5 6 7 8 9]" {
+		t.Fatalf("scan %v", got)
+	}
+}

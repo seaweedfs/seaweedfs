@@ -129,8 +129,9 @@ type flags struct {
 	durableImpl string // "" (auto) | "walstore" | "walstore-chunk"
 	// Proof of concept, not for merge: --receiver=log-only gives the
 	// replica listener a WAL-only store anchored at --log-only-anchor.
-	receiver      string
-	logOnlyAnchor uint64
+	receiver        string
+	logOnlyAnchor   uint64
+	logOnlyPrealloc bool
 	// --chunk-*: the SeaweedFS remote of --durable-impl=walstore-chunk.
 	chunk                                chunkFlags
 	durableBlocks                        uint
@@ -309,6 +310,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 			"separate change after dual-lane is GREEN in CI/hardware.")
 	fs.StringVar(&f.receiver, "receiver", "", "proof of concept: \"log-only\" keeps only the replicated WAL for the replica role (no extents) and refuses every primary role")
 	fs.Uint64Var(&f.logOnlyAnchor, "log-only-anchor", 0, "proof of concept: the position P a new log-only store opens at (it takes P+1 first)")
+	fs.BoolVar(&f.logOnlyPrealloc, "log-only-prealloc", false, "proof of concept: preallocate log-only segments and sync with fdatasync")
 	fs.StringVar(&f.replicationAck, "replication-ack", "best-effort",
 		"replication acknowledgement profile: \"best-effort\" (default), \"sync-quorum\", or \"sync-all\". "+
 			"sync-* modes fail foreground writes when required replica acknowledgement is unavailable.")

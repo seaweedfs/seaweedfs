@@ -29,7 +29,7 @@ func openLogOnlyReceiver(f flags, geometry storage.LogicalStorage) (*logonly.Sto
 		return nil, fmt.Errorf("--receiver=log-only needs --durable-root")
 	}
 	dir := logOnlyDir(f)
-	s, err := logonly.Open(dir, logonly.Options{Anchor: f.logOnlyAnchor, NumBlocks: geometry.NumBlocks(), BlockSize: geometry.BlockSize()})
+	s, err := logonly.Open(dir, logonly.Options{Anchor: f.logOnlyAnchor, NumBlocks: geometry.NumBlocks(), BlockSize: geometry.BlockSize(), Prealloc: f.logOnlyPrealloc})
 	if err != nil {
 		return nil, fmt.Errorf("log-only receiver %s: %w", dir, err)
 	}
