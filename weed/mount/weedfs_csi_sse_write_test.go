@@ -40,7 +40,9 @@ func TestCSISSES3QuotaPublishedDuringRefresh(t *testing.T) {
 		t.Error("stale sample dropped the charge")
 	}
 
-	// StatFs may see the new usage before the next quota RPC.
+	// A growth sample could be from a different writer. After the
+	// heartbeat window expires we must not keep counting the same bytes.
+	ageSSEPublished(wfs)
 	f.used.Store(3 << 20)
 	wfs.fetchStats(make(chan struct{}), wfs.stats.quotaRefresh)
 	if wfs.isOverQuotaAfter(1<<20) || !wfs.isOverQuotaAfter(1<<20+1) {
@@ -82,6 +84,8 @@ func TestCSISSES3QuotaIgnoresEarlierQuotaReply(t *testing.T) {
 	wfs.option.SSES3CSIWrite = true
 	wfs.ResetUncommittedBytes()
 	t.Cleanup(wfs.ResetUncommittedBytes)
+	// This test compares two snapshots against a known zero baseline.
+	wfs.replaceStatsLocked(&filer_pb.StatisticsResponse{TotalSize: f.total}, time.Now())
 	if !wfs.reserveSSEQuota(3 << 20) {
 		t.Fatal("initial reservation failed")
 	}
@@ -92,13 +96,19 @@ func TestCSISSES3QuotaIgnoresEarlierQuotaReply(t *testing.T) {
 		wfs.checkQuotaOnce()
 	}()
 	waitUntil(t, "statistics snapshot", func() bool { return f.calls.Load() > 0 })
+	ageSSEPublished(wfs)
 	wfs.quotaMu.Lock()
 	wfs.stats.Lock()
 	wfs.replaceStatsLocked(&filer_pb.StatisticsResponse{TotalSize: 1 << 30, UsedSize: 3 << 20}, time.Now())
 	wfs.stats.Unlock()
 	wfs.quotaMu.Unlock()
+	wfs.AddUncommittedBytes(1)
 	close(f.release)
 	<-done
+	if wfs.GetUncommittedBytes() != 1 {
+		t.Fatal("discarded reply reset uncommitted bytes")
+	}
+	wfs.SubtractUncommittedBytes(1)
 	if wfs.reserveSSEQuota(2<<20) || !wfs.reserveSSEQuota(1<<20) {
 		t.Fatal("an earlier quota reply restored the older usage")
 	}
@@ -208,5 +218,71 @@ func TestCSISSES3QuotaRetiresChargeSettledDuringRefresh(t *testing.T) {
 		if wfs.isOverQuotaAfter(1<<20) || !wfs.isOverQuotaAfter(1<<20+1) {
 			t.Fatalf("refresh %d: want exactly 1 MiB available", i)
 		}
+	}
+}
+
+func TestCSISSES3QuotaFirstSampleIsNotGrowth(t *testing.T) {
+	f := &statsFiler{total: 1 << 30}
+	f.used.Store(2 << 20)
+	w := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, w, f)
+	w.option.Quota = 4 << 20
+	w.option.SSES3CSIWrite = true
+	w.ResetUncommittedBytes()
+	t.Cleanup(w.ResetUncommittedBytes)
+	if !w.reserveSSEQuota(1 << 20) {
+		t.Fatal("first reservation")
+	}
+	w.settleSSEQuota(1<<20, 1<<20)
+	w.checkQuotaOnce()
+	if f.calls.Load() != 1 || w.stats.UsedSize != 2<<20 {
+		t.Fatal("first reply not installed")
+	}
+	if w.reserveSSEQuota(2<<20) || w.isOverQuotaAfter(1<<20) {
+		t.Fatal("expected exactly 1 MiB free after the stale baseline")
+	}
+	f.used.Store(3 << 20)
+	w.checkQuotaOnce()
+	if !w.isOverQuotaAfter(1) {
+		t.Fatal("another writer's growth retired the local charge")
+	}
+	ageSSEPublished(w)
+	w.checkQuotaOnce()
+	if w.isOverQuotaAfter(1<<20) || !w.isOverQuotaAfter(1<<20+1) {
+		t.Fatal("a fresh snapshot after the lag window should retire the local charge exactly once")
+	}
+}
+func TestCSISSEStatFsFollowsQuotaPoll(t *testing.T) {
+	f := &statsFiler{total: 1 << 30}
+	w := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, w, f)
+	w.option.Quota = 4 << 20
+	w.stats.poll.Lock()
+	done := make(chan struct{})
+	go w.pollStats(done)
+	w.quotaMu.Lock()
+	w.installQuotaStats(&filer_pb.StatisticsResponse{TotalSize: f.total, UsedSize: 5 << 20}, time.Now(), 0)
+	over := w.IsOverQuota
+	w.quotaMu.Unlock()
+	f.used.Store(1 << 20)
+	w.stats.poll.Unlock()
+	<-done
+	if !over || w.IsOverQuota || w.stats.UsedSize != 1<<20 || !w.reserveSSEQuota(1<<20) {
+		t.Fatal("statfs failed to install the new usage after a deletion")
+	}
+}
+
+func TestCSISSES3QuotaNewAccountingBasis(t *testing.T) {
+	w := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	w.option.Quota = 4 << 20
+	w.option.LogicalDiskUsage = true
+	w.replaceStatsLocked(&filer_pb.StatisticsResponse{TotalSize: 1 << 30, UsedSize: 1 << 20}, time.Now())
+	if !w.reserveSSEQuota(1 << 20) {
+		t.Fatal("reservation")
+	}
+	w.settleSSEQuota(1<<20, 1<<20)
+	w.replaceStatsLocked(&filer_pb.StatisticsResponse{LogicalTotalSize: 1 << 30, LogicalUsedSize: 2 << 20}, time.Now())
+	if w.ssePublishedQuota != 1<<20 {
+		t.Fatal("logical baseline retired a physical charge")
 	}
 }
