@@ -433,3 +433,30 @@ func TestCSISSELatePublicationKeepsQuotaCharge(t *testing.T) {
 	}
 	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
 }
+
+func TestCSISSEPublishedFileRemovedByPeer(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	f.failLookup.Store(true)
+	if sync() == fuse.OK {
+		t.Fatal("unconfirmed flush succeeded")
+	}
+	f.failLookup.Store(false)
+	f.mu.Lock()
+	delete(f.entries, path)
+	f.mu.Unlock()
+	for i := 0; i < 2; i++ {
+		if st := sync(); st != fuse.OK {
+			t.Fatalf("flush %d = %v, want OK for a published file", i, st)
+		}
+	}
+	buf := make([]byte, 8)
+	if n, _, err := fh.readFromChunks(buf, 0); err != nil || string(buf[:n]) != "abc" {
+		t.Fatalf("descriptor reads %q, %v after the peer's unlink, want %q", buf[:n], err, "abc")
+	}
+	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+}

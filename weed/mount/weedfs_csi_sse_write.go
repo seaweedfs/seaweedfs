@@ -57,6 +57,7 @@ func (fh *FileHandle) hasDirtySSEStage() bool {
 // Restore the last committed view while still holding the active lock.
 // Keep the failure visible to Flush, Fsync and subsequent writes.
 // A peer commit the stage kept off the handle replaces the superseded base.
+// A published file a peer then removed stays readable on this descriptor.
 func (wfs *WFS) abortCSIStageLocked(ctx context.Context, fh *FileHandle, status fuse.Status) {
 	fh.sseWriteErr = status
 	stage := fh.sseStage
@@ -66,6 +67,14 @@ func (wfs *WFS) abortCSIStageLocked(ctx context.Context, fh *FileHandle, status 
 	restored, version := stage.base, entryVersion{}
 	if latest, v, err := wfs.lookupFilerEntry(ctx, fh.FullPath()); err == nil && latest.GetAttributes().GetInode() == stage.baseInode && latest.CommitTsNs > stage.base.CommitTsNs {
 		restored, version = latest, v
+	} else if stage.acceptedETag != "" {
+		var growth int64
+		if uint64(stage.data.size) > stage.baseSize {
+			growth = int64(uint64(stage.data.size) - stage.baseSize)
+		}
+		wfs.settleSSEQuota(stage.chargedQuota, growth)
+		stage.chargedQuota = 0
+		return
 	}
 	fh.entryLock.Lock()
 	fh.SetEntry(proto.Clone(restored).(*filer_pb.Entry))
