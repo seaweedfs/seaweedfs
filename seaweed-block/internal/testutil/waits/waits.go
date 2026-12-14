@@ -85,23 +85,36 @@ func Poll(ctx context.Context, what string, interval time.Duration, probe func(c
 var ErrClosed = errors.New("channel closed")
 
 // Recv receives one value from ch, or fails when ctx ends first or ch is
-// closed.
+// closed. A value already sent is received even if ctx has ended.
 func Recv[T any](ctx context.Context, what string, ch <-chan T) (T, error) {
 	var zero T
-	select {
-	case v, ok := <-ch:
+	got := func(v T, ok bool) (T, error) {
 		if !ok {
 			return zero, fmt.Errorf("waits: %s: %w", what, ErrClosed)
 		}
 		return v, nil
+	}
+	select {
+	case v, ok := <-ch:
+		return got(v, ok)
+	default:
+	}
+	select {
+	case v, ok := <-ch:
+		return got(v, ok)
 	case <-ctx.Done():
 		return zero, fmt.Errorf("waits: %s: %w", what, context.Cause(ctx))
 	}
 }
 
 // Closed waits for done to be closed (or to deliver), or fails when ctx
-// ends first.
+// ends first. A done already closed succeeds even if ctx has ended.
 func Closed(ctx context.Context, what string, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	default:
+	}
 	select {
 	case <-done:
 		return nil
