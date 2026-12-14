@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 )
 
 func TestSSES3PutFile(t *testing.T) {
@@ -300,5 +303,39 @@ func TestSSES3CancelledChecksum(t *testing.T) {
 	src := strings.NewReader("data")
 	if _, err := io.Copy(sha256.New(), cancellableChecksumReader{ctx, src}); err != context.Canceled || src.Len() != 4 {
 		t.Fatalf("checksum read after cancellation: %v", err)
+	}
+}
+
+func TestSSES3PutFileReusesGatewayConnection(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "writer")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+	t.Setenv("AWS_REGION", "us-east-1")
+	var conns atomic.Int32
+	gw := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("ETag", `"new"`)
+		w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+	}))
+	gw.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	gw.StartTLS()
+	defer gw.Close()
+
+	reader := gatewayReader(t, "/buckets/bucket", gw.URL)
+	roots := gw.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	reader.cfg.HTTPClient = awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
+		tr.TLSClientConfig = &tls.Config{RootCAs: roots}
+	})
+	const root = "/buckets/bucket/alice"
+	for i := 0; i < 3; i++ {
+		if _, err := reader.putFileWithPlacement(t.Context(), root, root+"/file", `"old"`, "tenant-a", 0, strings.NewReader("data"), 4); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := conns.Load(); n != 1 {
+		t.Fatalf("three uploads opened %d connections, want 1", n)
 	}
 }
