@@ -752,7 +752,7 @@ var statPartitionMarker = os.Stat
 
 // deviceMountPoints lists the mount points (per mountinfo, matched by
 // major:minor) of block device name under sysBlock and of its partitions.
-// A device or partition number that cannot be read is an error.
+// A device, partition marker or number that cannot be read is an error.
 func deviceMountPoints(sysBlock, name, mountinfo string) ([]string, error) {
 	dirs := []string{filepath.Join(sysBlock, name)}
 	entries, err := os.ReadDir(dirs[0])
@@ -763,8 +763,13 @@ func deviceMountPoints(sysBlock, name, mountinfo string) ([]string, error) {
 		if !strings.HasPrefix(e.Name(), name) {
 			continue
 		}
-		if _, err := statPartitionMarker(filepath.Join(dirs[0], e.Name(), "partition")); err == nil {
+		_, err := statPartitionMarker(filepath.Join(dirs[0], e.Name(), "partition"))
+		switch {
+		case err == nil:
 			dirs = append(dirs, filepath.Join(dirs[0], e.Name()))
+		case !errors.Is(err, os.ErrNotExist):
+			// Not knowing whether this is a partition is not "unmounted".
+			return nil, err
 		}
 	}
 	numbers := map[string]bool{}
