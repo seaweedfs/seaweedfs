@@ -210,6 +210,7 @@ type fakeSSES3Gateway struct {
 	failCode    string
 	onRefusal   func()
 	loseReply   atomic.Bool
+	dropReply   atomic.Bool
 	delayCommit atomic.Bool
 	commitLater func()
 	failRefresh atomic.Bool
@@ -412,6 +413,12 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			g.objects[key] = encryptedFakeObject{ciphertext: encrypted, iv: iv, etag: quotedETag}
 			g.mu.Unlock()
 
+			if g.dropReply.Swap(false) {
+				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					conn.Close()
+				}
+				return
+			}
 			if g.loseReply.Swap(false) {
 				w.WriteHeader(http.StatusBadGateway)
 				return

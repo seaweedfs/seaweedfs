@@ -683,7 +683,8 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 		}
 		return st
 	}
-	if candidate.uploadID != "" && (!errors.As(err, &respErr) || respErr.HTTPStatusCode() >= 500) {
+	// The SDK reports a transport error as a response with no status.
+	if candidate.uploadID != "" && (!errors.As(err, &respErr) || respErr.HTTPStatusCode() == 0 || respErr.HTTPStatusCode() >= 500) {
 		fh.entryLock.Lock()
 		stage.uploadID = candidate.uploadID
 		stage.chargedQuota = candidate.chargedQuota

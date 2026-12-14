@@ -22,7 +22,7 @@ func TestCSISSECreateUsesAcknowledgedRevision(t *testing.T) {
 }
 
 func TestCSISSEResizeRecovery(t *testing.T) {
-	for _, scenario := range []string{"mixed quota", "lost reply", "committed refresh", "truncate regrow"} {
+	for _, scenario := range []string{"mixed quota", "lost reply", "dropped reply", "committed refresh", "truncate regrow"} {
 		t.Run(scenario, func(t *testing.T) {
 			w, f, g, fh, in := newSSEHandle(t)
 			if _, st := w.Write(nil, &in, []byte("abcdef")); st != fuse.OK {
@@ -42,8 +42,12 @@ func TestCSISSEResizeRecovery(t *testing.T) {
 					t.Fatalf("mixed resize committed before rejection: %v", st)
 				}
 				return
-			case "lost reply":
-				g.loseReply.Store(true)
+			case "lost reply", "dropped reply":
+				if scenario == "lost reply" {
+					g.loseReply.Store(true)
+				} else {
+					g.dropReply.Store(true)
+				}
 				if st := resize(); st != fuse.OK {
 					t.Fatalf("could not reconcile resize: %v", st)
 				}
