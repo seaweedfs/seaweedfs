@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -126,10 +127,14 @@ func TestStatFsTakesTheQuotaPollSnapshot(t *testing.T) {
 	startFakeFiler(t, w, f)
 	w.option.Quota = 4 << 20
 	w.stats.poll.Lock()
+	var unlockPoll sync.Once
+	t.Cleanup(func() { unlockPoll.Do(w.stats.poll.Unlock) })
+	cancel := make(chan struct{})
+	t.Cleanup(func() { close(cancel) })
 	answered := make(chan uint64, 1)
 	go func() {
 		var out fuse.StatfsOut
-		w.StatFs(nil, &fuse.InHeader{}, &out)
+		w.StatFs(cancel, &fuse.InHeader{}, &out)
 		answered <- out.Blocks
 	}()
 	waitUntil(t, "statfs to wait for the first stats", func() bool {
@@ -140,7 +145,7 @@ func TestStatFsTakesTheQuotaPollSnapshot(t *testing.T) {
 	w.quotaMu.Lock()
 	w.installQuotaStats(&filer_pb.StatisticsResponse{TotalSize: 1 << 20}, time.Now(), 0)
 	w.quotaMu.Unlock()
-	w.stats.poll.Unlock()
+	unlockPoll.Do(w.stats.poll.Unlock)
 	select {
 	case blocks := <-answered:
 		if blocks != (1<<20)/blockSize {
