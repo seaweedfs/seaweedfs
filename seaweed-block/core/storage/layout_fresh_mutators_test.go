@@ -19,6 +19,7 @@ import (
 var walStoreMethods = map[string]string{
 	"Write": "guest (delegates to WriteContext)", "WriteContext": "guest: refused while fresh",
 	"WriteBatch": "guest (delegates to WriteBatchContext)", "WriteBatchContext": "guest: refused while fresh",
+	"RewriteBlock": "guest: refused while fresh",
 
 	"ApplyEntry": "replication", "WriteExtentDirect": "base (v3: install handle)", "AdvanceFrontier": "base/replication",
 	"BeginBaseInstall": "base", "CommitChunkAttachV3": "base", "SeedChunkFrontier": "base", "SyncInstallLog": "base",
@@ -29,7 +30,7 @@ var walStoreMethods = map[string]string{
 	"MarkChunkLocal":          "control (resolved fill bitmap; delegates to MarkChunksLocal)",
 	"MarkChunksLocal":         "control (resolved fill bitmaps; syncs installed bytes, no guest write or layout-fresh release)",
 	"FenceChunkStateUpgrade":  "control (format upgrade; no guest write or layout-fresh release)", "SetLayoutIdentity": "control", "SetWMode": "control", "SetMultiBlockRecords": "control", "SetRecoveryRetentionLSNs": "control",
-	"SetRecycleFloorSource": "control", "AllowBaseRetirementV3": "control", "DeferBaseRetirementV3": "control", "HoldExtentDrainUntilChunkLayer": "control (holds the extent drain until the chunk layer attaches)",
+	"SetRecycleFloorSource": "control", "HoldCheckpointBelow": "control (holds the checkpoint below an LSN; no guest write or layout-fresh release)", "ReleaseCheckpointHold": "control (clears that hold)", "CancelCheckpointHold": "control (withdraws one provisional hold)", "AllowBaseRetirementV3": "control", "DeferBaseRetirementV3": "control", "HoldExtentDrainUntilChunkLayer": "control (holds the extent drain until the chunk layer attaches)",
 	"DisableAutoFlushForRecoveryTest": "test control", "ResetFlusherForMeasurement": "test control", "Sync": "control", "Close": "control",
 
 	"Coverage":  "read (atomic local bitmap coverage and chunk position)",

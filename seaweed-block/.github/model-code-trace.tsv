@@ -213,6 +213,7 @@ core/host/master/observation_snapshot.go	DeleteRetire.HostRetire
 core/host/master/probe_round.go	FencingRound.Deliver
 core/host/master/probe_round.go	FencingRound.Open
 core/host/master/product_loop.go	FencingRound.Decide
+core/host/master/product_loop.go	PromoSelect.Promote
 core/host/master/product_loop.go	Promotion.Decide
 core/host/master/services.go	FormatGate.Report
 core/host/master/spec_retirement.go	DeleteRetire.ReadOK
@@ -233,6 +234,7 @@ core/host/volume/chunk_control.go	SnapOps.Start
 core/host/volume/host.go	FormatGate.Downgrade
 core/host/volume/host.go	FormatGate.Renew
 core/host/volume/host.go	FormatGate.Upgrade
+core/host/volume/host.go	PromoSelect.Write
 core/host/volume/manual_cut.go	CutTime.Admit
 core/host/volume/manual_cut.go	CutTime.InProgress
 core/host/volume/manual_cut.go	CutTime.Poll
@@ -269,6 +271,8 @@ core/replication/peer.go	ReplicationPeer.Fail
 core/replication/peer.go	ReplicationPeer.Heal
 core/replication/peer.go	ReplicationPeer.Ship
 core/replication/volume.go	FencingRound.Ack
+core/replication/volume.go	PromoSelect.Ack
+core/replication/volume.go	PromoSelect.Write
 core/replication/volume.go	Promotion.Ack1
 core/replication/volume.go	Promotion.Rejoin
 core/replication/volume.go	Promotion.Write1

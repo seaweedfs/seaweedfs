@@ -145,7 +145,7 @@ func TestEveryDirtyMapInsertNotesTheChunkMutation(t *testing.T) {
 	sort.Strings(sites)
 	want := []string{
 		"base_install_v3.go applyEntryV3 put noted",
-		"walstore.go WriteContext put noted",
+		"walstore.go writeCaptured put noted",
 		"walstore_v3.go replayRecordV3 putAtIfNewer unnoted",
 		"walstore_v3.go writeBatchV3Locked putAt noted",
 		"walstore_v3.go writeBatchV3Locked put noted",
