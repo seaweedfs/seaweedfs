@@ -148,6 +148,26 @@ func TestReadBundleProcessDiscoversEveryValueOfARepeatedName(t *testing.T) {
 	}
 }
 
+// Two credential names that are not UTF-8 share one JSON form; each
+// value is still discovered.
+func TestReadBundleProcessDiscoversValuesOfNonUTF8Names(t *testing.T) {
+	f := productProc()
+	f.files["/proc/4242/environ"] = "TOKEN_\xff=first-planted\x00TOKEN_\xfe=second-planted\x00"
+	f.install(t)
+	_, env, err := readBundleProcess(context.Background(), "4242")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &bundleRedactor{secrets: map[string]bool{}}
+	if !r.discoverValues(env) {
+		t.Fatalf("discovery refused: %s", env)
+	}
+	out := r.redactText("first-planted second-planted")
+	if strings.Contains(out, "first-planted") || strings.Contains(out, "second-planted") {
+		t.Fatalf("a value was lost to a shared name: %q", out)
+	}
+}
+
 // A discovered value's escapes are decoded as a double-quoted literal's
 // body: both forms are masked. A value that does not decode (an unescaped
 // quote, a malformed escape) is still masked as written.
