@@ -918,7 +918,7 @@ func (wfs *WFS) lockCSIWritePath(fh *FileHandle) (func(), fuse.Status) {
 	return nil, fuse.Status(syscall.EAGAIN)
 }
 
-// lockCreateDir resolves the directory of a deferred create of name and holds
+// lockCreateDir resolves the directory of a deferred or SSE-S3 create of name and holds
 // it, and those above it, against a rename until the returned func, as
 // lockDirRename describes. A directory renamed while the create waited is
 // resolved again.

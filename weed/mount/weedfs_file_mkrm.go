@@ -41,8 +41,9 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 	// holds fails here rather than at close. Writeback assumes one writer.
 	deferCreate := !wfs.option.SSES3CSIWrite && !wfs.option.EagerFilerCreate && (in.Flags&syscall.O_EXCL == 0 || wfs.option.WritebackCache)
 
+	// An SSE-S3 create holds it through the initial publication or rollback.
 	var dirFullPath util.FullPath
-	if deferCreate {
+	if deferCreate || wfs.option.SSES3CSIWrite {
 		var unlock func()
 		if dirFullPath, unlock, code = wfs.lockCreateDir(in.NodeId, name); code != fuse.OK {
 			return code
