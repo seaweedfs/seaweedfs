@@ -208,6 +208,7 @@ type fakeSSES3Gateway struct {
 	objects     map[string]encryptedFakeObject
 	failPUT     int
 	failCode    string
+	onRefusal   func()
 	loseReply   atomic.Bool
 	delayCommit atomic.Bool
 	commitLater func()
@@ -346,6 +347,9 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			if r.Header.Get("If-Match") != sseCSIBaseETag(base, base.Attributes.FileSize) ||
 				q.Get(s3_constants.MountSSES3InodeQuery) != strconv.FormatUint(base.Attributes.Inode, 10) ||
 				q.Get(s3_constants.MountSSES3RevisionQuery) != strconv.FormatInt(base.CommitTsNs, 10) {
+				if g.onRefusal != nil {
+					g.onRefusal()
+				}
 				w.Header().Set("Content-Type", "application/xml")
 				w.WriteHeader(http.StatusPreconditionFailed)
 				_, _ = w.Write([]byte(`<Error><Code>PreconditionFailed</Code></Error>`))

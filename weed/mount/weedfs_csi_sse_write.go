@@ -516,9 +516,6 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 		st = wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, stage.acceptedETag)
 	} else {
 		etag, err := wfs.publishCSIStage(ctx, path, stage)
-		if err != nil && stage.uploadID == "" {
-			return csiEncryptedWriteError(err)
-		}
 		if len(stage.priorIDs) > 0 && csiEncryptedWriteError(err) == fuse.Status(syscall.ESTALE) {
 			ack, _, lookupErr := wfs.lookupFilerEntry(ctx, path)
 			if lookupErr != nil && !errors.Is(lookupErr, filer_pb.ErrNotFound) {
@@ -530,6 +527,9 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 			if lookupErr == nil && wfs.rebaseOnPriorCSIPublication(stage, ack) {
 				etag, err = wfs.publishCSIStage(ctx, path, stage)
 			}
+		}
+		if err != nil && stage.uploadID == "" {
+			return csiEncryptedWriteError(err)
 		}
 		var respErr *smithyhttp.ResponseError
 		switch {
