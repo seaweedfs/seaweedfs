@@ -40,7 +40,10 @@ published file stages all of its retained bytes, zero ranges included. Each
 modified 64 KiB page may occupy two ciphertext slots during overwrite. Reserve
 cache space accordingly. A single conditional gateway upload publishes the
 whole file on flush, fsync or close. A flush that fails with a 5xx, a transport
-error, 408, 409 or 429 keeps the staged bytes for the next flush. Truncation
+error, 408, 409 or 429 keeps the staged bytes for the next flush. The exception
+is a 5xx or transport error after which the Filer shows that another writer
+replaced the file: the staged bytes are discarded and the handle reports
+ESTALE. Truncation
 publishes a resized view synchronously. If the gateway rejects it, the original
 staged bytes stay for the next flush, which cannot replay the failed resize. If
 the gateway also rejects that flush with another 4xx (for example
