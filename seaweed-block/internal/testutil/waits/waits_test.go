@@ -1,0 +1,192 @@
+package waits
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeTB records what a helper reports and runs its cleanups on demand.
+type fakeTB struct {
+	testing.TB
+	deadline time.Time
+	errs     []string
+	logs     []string
+	cleanups []func()
+}
+
+func (f *fakeTB) Helper() {}
+func (f *fakeTB) Errorf(format string, args ...any) {
+	f.errs = append(f.errs, fmt.Sprintf(format, args...))
+}
+func (f *fakeTB) Logf(format string, args ...any) {
+	f.logs = append(f.logs, fmt.Sprintf(format, args...))
+}
+func (f *fakeTB) Cleanup(fn func())           { f.cleanups = append(f.cleanups, fn) }
+func (f *fakeTB) Deadline() (time.Time, bool) { return f.deadline, !f.deadline.IsZero() }
+func (f *fakeTB) end() {
+	for i := len(f.cleanups) - 1; i >= 0; i-- {
+		f.cleanups[i]()
+	}
+}
+
+func TestDeadlineEndsBeforeTheTestDeadline(t *testing.T) {
+	ft := &fakeTB{deadline: time.Now().Add(3 * time.Second)}
+	ctx, cancel := Deadline(ft, context.Background(), time.Hour)
+	defer cancel()
+	d, ok := ctx.Deadline()
+	if !ok || d.After(ft.deadline.Add(-grace)) {
+		t.Fatalf("deadline %v, want at most the test deadline less %v (%v)", d, grace, ft.deadline.Add(-grace))
+	}
+	ctx2, cancel2 := Deadline(&fakeTB{}, context.Background(), time.Minute)
+	defer cancel2()
+	if d2, _ := ctx2.Deadline(); time.Until(d2) > time.Minute {
+		t.Fatalf("deadline %v is past the budget", d2)
+	}
+}
+
+func TestPollNamesWhatAndTheLastProbeError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	err := Poll(ctx, "replica caught up", time.Millisecond, func(context.Context) (bool, error) {
+		return false, errors.New("lsn 4 < 9")
+	})
+	if err == nil || !strings.Contains(err.Error(), "replica caught up") || !strings.Contains(err.Error(), "lsn 4 < 9") {
+		t.Fatalf("err = %v", err)
+	}
+	n := 0
+	if err := Poll(context.Background(), "third probe", time.Millisecond, func(context.Context) (bool, error) {
+		n++
+		return n == 3, nil
+	}); err != nil || n != 3 {
+		t.Fatalf("err = %v after %d probes", err, n)
+	}
+}
+
+func TestRecvReportsAClosedChannelAndTheDeadline(t *testing.T) {
+	ch := make(chan int, 1)
+	ch <- 7
+	if v, err := Recv(context.Background(), "value", ch); err != nil || v != 7 {
+		t.Fatalf("got %d, %v", v, err)
+	}
+	close(ch)
+	if _, err := Recv(context.Background(), "value", ch); !errors.Is(err, ErrClosed) {
+		t.Fatalf("err = %v, want ErrClosed", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := Closed(ctx, "never closed", make(chan struct{})); !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "never closed") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestEventKeepsItsFirstMark(t *testing.T) {
+	var e Event
+	if !e.At().IsZero() {
+		t.Fatal("unmarked event has a time")
+	}
+	e.Mark()
+	first := e.At()
+	for !time.Now().After(first) { // the clock moves on before the second Mark
+	}
+	e.Mark()
+	if !e.At().Equal(first) {
+		t.Fatalf("second Mark moved the time: %v -> %v", first, e.At())
+	}
+	ctx, cancel := Deadline(t, context.Background(), 10*time.Second)
+	defer cancel()
+	if err := e.Wait(ctx, "marked"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGateHoldsTheHookUntilReleased(t *testing.T) {
+	g := NewGate(t)
+	passed := make(chan struct{})
+	go func() { g.Arrive(); close(passed) }()
+	ctx, cancel := Deadline(t, context.Background(), 10*time.Second)
+	defer cancel()
+	if err := g.Arrived(ctx, "hook"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-passed:
+		t.Fatal("the hook passed before Release")
+	default:
+	}
+	g.Release()
+	if err := Closed(ctx, "hook passes", passed); err != nil {
+		t.Fatal(err)
+	}
+	g.Arrive() // after Release: passes straight through
+}
+
+func TestAbsentFailsAtTheFirstTrueAndBoundsItsWindow(t *testing.T) {
+	ctx := context.Background()
+	if err := Absent(ctx, "a stray write", 20*time.Millisecond, func() bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	err := Absent(ctx, "a stray write", MaxAbsent, func() bool { n++; return n == 3 })
+	if err == nil || !strings.Contains(err.Error(), "a stray write happened") || n != 3 {
+		t.Fatalf("err = %v after %d probes", err, n)
+	}
+	if err := Absent(ctx, "x", MaxAbsent+time.Millisecond, func() bool { return false }); err == nil || !strings.Contains(err.Error(), "AbsentLong") {
+		t.Fatalf("err = %v", err)
+	}
+	if err := AbsentLong(ctx, "x", 2*time.Millisecond, "", func() bool { return false }); err == nil {
+		t.Fatal("AbsentLong took no reason")
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := Absent(cctx, "x", MaxAbsent, func() bool { return false }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled window passed: %v", err)
+	}
+}
+
+func TestAFailedJoinFailsTheTestAndSkipsTeardown(t *testing.T) {
+	ft := &fakeTB{}
+	f := NewFixture(ft)
+	tornDown := false
+	f.Cleanup(func() { tornDown = true })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if f.Join(ctx, "the shipper", make(chan struct{})) || !f.Stuck() {
+		t.Fatal("a join that timed out succeeded")
+	}
+	if len(ft.errs) != 1 || !strings.Contains(ft.errs[0], "the shipper") {
+		t.Fatalf("errors = %q, want one naming the worker", ft.errs)
+	}
+	ft.end()
+	if tornDown {
+		t.Fatal("teardown ran after a failed join")
+	}
+
+	ok := &fakeTB{}
+	f = NewFixture(ok)
+	var order []int
+	f.Cleanup(func() { order = append(order, 1) })
+	f.Cleanup(func() { order = append(order, 2) })
+	done := make(chan struct{})
+	close(done)
+	if !f.Join(context.Background(), "w", done) {
+		t.Fatal("join failed")
+	}
+	ok.end()
+	if len(ok.errs) != 0 || fmt.Sprint(order) != "[2 1]" {
+		t.Fatalf("errors %q, teardown order %v", ok.errs, order)
+	}
+}
+
+func TestListenKeepsItsListenerOpen(t *testing.T) {
+	l := Listen(t)
+	c, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+}
