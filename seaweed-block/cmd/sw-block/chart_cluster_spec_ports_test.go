@@ -60,6 +60,10 @@ func TestChartClusterSpecRefusesCtrlPort(t *testing.T) {
 	if !strings.Contains(refused, "controlPort") || !strings.Contains(refused, "ctrlPort") {
 		t.Fatalf("refusal %q does not name ctrlPort and controlPort", refused)
 	}
+	// An operator upgrading learns what was running before the refusal.
+	if !strings.Contains(refused, "ignored and 19102 used") {
+		t.Fatalf("refusal %q does not say the default 19102 was used", refused)
+	}
 }
 
 // The chart's own values and schema name the control port controlPort only.
