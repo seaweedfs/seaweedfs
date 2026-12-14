@@ -561,7 +561,8 @@ filesystem recover. The CSI driver refuses `--stage2-multipath` and skips `--nvm
 `--replication-factor` above 1. Do not build host multipath across a volume's replica targets by hand either: every
 replica presents the same device identity, so the host joins them as one disk. A host-built NVMe/RDMA session that
 stays connected reopens the promoted replica's backend within about 5 s and continues without an error to the guest;
-disconnect it after an unplanned failover. Planned mounted moves for replicated volumes return in v1.2. The rest of
+disconnect it after an unplanned failover. A volume whose context has no `replicationFactor` (created before the
+CSI driver wrote that key) is treated as replicated and refused multipath. Planned mounted moves for replicated volumes return in v1.2. The rest of
 this section describes the withdrawn lab contract.
 
 Stage 2 is the transparent mounted-host-path recovery line. It is different

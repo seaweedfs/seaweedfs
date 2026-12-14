@@ -12,7 +12,7 @@ What each release line supports, and under which conditions. The release notes (
 | Kubernetes: RF=3 multi-volume, CSI reattach recovery, restart persistence with hostPath | Gated (supported lab) | Gated (supported lab); hostPath restart persistence becomes the chart default in [v1.1.1](v1.1.1.md) |
 | Kubernetes: `SwBlockVolume` finalizer lifecycle owner, returned-replica ACK eligibility executor | Beta candidate | Beta candidate |
 | Kubernetes: returned-replica failback runtime, WAL multi-block record opt-in | Source-gated | Source-gated |
-| Kubernetes: Stage 2 iSCSI ALUA/dm-multipath mounted failover, NVMe/TCP CSI multipath, mounted NVMe reconnect, for replicated volumes | Lab only: planned switchover; NOT supported for unplanned failover | Withdrawn in v1.1.4: refused for `replicationFactor` above 1, because an unplanned failover may lose completed unflushed writes silently; planned mounted moves return in v1.2 |
+| Kubernetes: Stage 2 iSCSI ALUA/dm-multipath mounted failover, NVMe/TCP CSI multipath, mounted NVMe reconnect, for replicated volumes | Gated (supported lab); unsafe for unplanned failover, see [known issue 7](replicated-volumes-preview.md) | Withdrawn in v1.1.4: refused for `replicationFactor` above 1, because an unplanned failover may lose completed unflushed writes silently; planned mounted moves return in v1.2 |
 | Kubernetes: backup, snapshot and restore; returned-replica rebuild traffic | Planned | Planned |
 
 Not claimed in any release: production readiness, SLOs, or a published performance, RTO or RPO claim; see

@@ -38,12 +38,13 @@ writing guest:
    it, not at a fixed time, so the primary can still move after any read, and the guest is then started again on the
    new primary (item 4). Fixed in v1.1.2: blockmaster refuses a queued rebalance or failover when the volume's line
    moved after it was decided.
-7. **An unplanned failover can lose writes the guest saw complete.** An unplanned failover can lose writes that completed after the last flush: under `best_effort` always, under the
-   sync modes a small window. Do not configure host multipath across a volume's replica targets, and after an unplanned
-   failover do not reconnect the guest to the promoted replica as the same disk: stop the guest or workload, then
-   reattach and let the filesystem recover as after a crash. Planned moves are unaffected.
-   A host-built NVMe/RDMA session that stays connected reopens the promoted replica's backend within about 5 s and
-   continues without an error to the guest; disconnect it after an unplanned failover as well.
+7. **An unplanned failover can lose writes the guest saw complete.** Writes that completed after the last flush are
+   at risk: under `best_effort` always, under the sync modes a small window. Do not configure host multipath across a
+   volume's replica targets, and after an unplanned failover do not reconnect the guest to the promoted replica as the
+   same disk: stop the guest or workload, then reattach and let the filesystem recover as after a crash. Planned moves
+   are unaffected. A host-built NVMe/RDMA session that stays connected reopens the promoted replica's backend within
+   about 5 s and continues without an error to the guest; disconnect it after an unplanned failover as well. On
+   upgrade, a volume whose context has no `replicationFactor` is treated as replicated and refused multipath.
 
 **Planned for a later release.** Supported replicated volumes are planned for a later release; v1.1.x keeps every replicated
 configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped
