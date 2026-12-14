@@ -6638,6 +6638,18 @@ impl EcLocalScrubPlan {
 
         // Reused across every needle/chunk to avoid a per-chunk allocation.
         let mut chunk_buf: Vec<u8> = Vec::new();
+        let mut caches: Vec<Option<crate::storage::page_cache::ReadCacheDropper>> = shards
+            .iter()
+            .map(|s| {
+                s.as_ref().map(|s| {
+                    crate::storage::page_cache::ReadCacheDropper::new(
+                        s.file.as_ref().ok(),
+                        crate::storage::page_cache::OP_EC_SCRUB,
+                        false,
+                    )
+                })
+            })
+            .collect();
         let walk = crate::storage::idx::walk_index_file(&mut ecx_file, 0, |id, offset, size| {
             count += 1;
             if size.is_tombstone() {
@@ -6708,7 +6720,11 @@ impl EcLocalScrubPlan {
                 }
 
                 chunk_buf.resize(ssize as usize, 0);
-                match shard.read_at(&mut chunk_buf, soffset as u64) {
+                let got = shard.read_at(&mut chunk_buf, soffset as u64);
+                if let (Ok(n), Some(c)) = (&got, caches[sid as usize].as_mut()) {
+                    c.done(soffset as u64, *n as u64);
+                }
+                match got {
                     Err(e) => {
                         broken_shards.insert(sid);
                         errs.push(format!(
