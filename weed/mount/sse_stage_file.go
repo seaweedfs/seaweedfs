@@ -74,6 +74,9 @@ func (s *sseStageFile) readPage(index int64, buf []byte) error {
 	}
 	buf = buf[:sseStagePageSize+s.aead.Overhead()]
 	if _, err := s.file.ReadAt(buf, s.recordOffset(index, page.slot)); err != nil {
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
 		return err
 	}
 	aad := binary.LittleEndian.AppendUint64(nil, uint64(index))

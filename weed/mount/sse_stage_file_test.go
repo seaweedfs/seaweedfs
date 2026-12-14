@@ -79,3 +79,17 @@ func TestSSEStageFilePreservesPreviousWriteOnIOError(t *testing.T) {
 		t.Fatal("failed write changed previously staged data")
 	}
 }
+
+func TestSSEStageShortCiphertextIsNotEOF(t *testing.T) {
+	s := &sseStageFile{dir: t.TempDir()}
+	defer s.close()
+	if _, err := s.WriteAt([]byte("data"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.file.Truncate(s.recordOffset(0, s.pages[0].slot) + 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReadAt(make([]byte, 4), 0); err != io.ErrUnexpectedEOF {
+		t.Fatalf("short record: %v", err)
+	}
+}
