@@ -244,7 +244,9 @@ Do these steps before you start blockvolume:
      - When the round cannot decide (too few replicas answer), the volume
        waits and is shown as `fence_round_incomplete` until enough replicas
        answer. The operator's failover runs the same round, so it is refused
-       too while they stay silent.
+       too while they stay silent. Enough answers do not end the wait by
+       themselves: a ready replica must hold the highest fenced end;
+       otherwise the volume waits and is shown as `highest_end_not_ready`.
      - On a static `--topology` nothing is replaced by itself: the operator's
        failover is the only way.
      - The operator's failover needs blockmaster started with

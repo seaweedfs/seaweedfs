@@ -261,15 +261,16 @@ flowchart LR
 2. On `fsync`, the primary syncs its local disk and asks every replica to confirm in parallel. When `fsync`
    completes depends on the flush policy (`blockvolume --replication-ack`, below).
 3. A replica that misses writes is marked `degraded`. It catches up by itself while the writes it missed are still
-   in the primary's WAL; past that it needs a rebuild, which after v1.1.3 only the dual-lane recovery mode runs
-   (v1.1.3's default mode rebuilds it by a copy that can leave a wrong image). A rebuild may not finish while the
-   volume takes writes: stop the workload to let it complete. (See the [known limits](#replicated-volumes-preview).)
+   in the primary's WAL; past that it needs a rebuild, which after v1.1.3 only the dual-lane recovery mode runs.
+   In v1.1.3 a catch-up is refused at its start, so every replica that falls behind is rebuilt, in the default mode
+   by a copy that can leave a wrong image. A rebuild may not finish while the volume takes writes: stop the workload
+   to let it complete. (See the [known limits](#replicated-volumes-preview).)
 4. `blockmaster` gives the primary an epoch. At a failover it raises the epoch and fences the remaining replicas at
    the new one, so they refuse the old primary's writes. A lease does not stop a primary cut off from `blockmaster`.
 
 | Flush policy | When `fsync` completes | When replicas are missing | Automatic failover |
 |---|---|---|---|
-| `best-effort` (default) | After every replica has answered, success or failure; it completes once the primary's local disk has the data, even if every replica fails | Writes go on; a replica that missed writes can still show `healthy` | No. Only the operator's `sw-block ops failover` moves it, which may lose the writes acknowledged last |
+| `best-effort` (default) | After every replica has answered, success or failure; it completes once the primary's local disk has the data, even if every replica fails | Writes go on; a replica that missed writes can still show `healthy` | No. Neither blockmaster nor `sw-block ops failover` moves it (`best_effort` acknowledges a write without any replica, so no round can show a survivor holds it); the volume waits for its primary |
 | `sync-quorum` | Once the primary and enough replicas for a majority have it (2 of 3 copies with three replicas) | The target answers not ready and the guest's host retries; the write or flush fails with an I/O error only if no majority answers within the host's retry budget (v1.1.3: at once) | Yes. With three replicas, a second failover can lose an acknowledged write (known issue) |
 | `sync-all` | Once the primary and every replica have it | Every write is refused while any replica is down | Yes |
 
@@ -289,7 +290,7 @@ flowchart LR
 5. If too few replicas answer, the volume waits (`fence_round_incomplete`) until enough of them answer:
    `sw-block ops failover` runs the same fencing round and is refused too. That command (power the old node off
    first, then pass `--confirm-old-node-off`; it needs `--failback-runtime-rpc` and an admin certificate) is how an
-   operator moves a `best-effort` volume, or one on a static `--topology`.
+   operator moves a volume on a static `--topology`; it refuses a `best-effort` volume.
 
 **What the replicated mode does not have:** snapshots, restore, moves, or a copy in SeaweedFS. A replica behind the
 primary's WAL is rebuilt only in the dual-lane recovery mode after v1.1.3 (in v1.1.3, by a copy that can leave a
@@ -370,8 +371,7 @@ From the v1.1.3 [known issues](docs/releases/v1.1.3.md#known-issues), the
   write." Until a fix: "keep replicated volumes on the default best-effort profile, which holds automatic failover."
 - Under `best-effort`, a dropped connection can leave a replica showing healthy; "`sync-all` refuses writes while
   any replica is down."
-- "A primary cut off from the block master is not stopped by a lease and may serve stale reads"; under
-  `best-effort`, an operator's forced failover "may lose the writes acknowledged last".
+- "A primary cut off from the block master is not stopped by a lease and may serve stale reads".
 - **Do not use replicated volumes for data you cannot lose.**
 
 ### Security
