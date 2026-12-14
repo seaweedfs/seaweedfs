@@ -19,8 +19,6 @@ const (
 	stateV2NQN     = stateNQNPrefix + ":v2"
 )
 
-var legacyStateFiles = []string{transportFile, volumeFile, targetFile, replicationFactorFile}
-
 func newStateNode(t *testing.T, stateDir string, mi *mockISCSIUtil, mn *mockNVMeUtil, mm *mockMountUtil) *NodeServer {
 	t.Helper()
 	ns := NewNodeServer(NodeConfig{NodeID: "node-a", IQNPrefix: "iqn.2026-05.example.v3", NQNPrefix: stateNQNPrefix,

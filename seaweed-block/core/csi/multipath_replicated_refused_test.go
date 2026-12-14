@@ -97,15 +97,7 @@ func TestMountedNVMeReconnectOwnerSkipsAReplicatedVolume(t *testing.T) {
 	ns := NewNodeServer(NodeConfig{NodeID: "node-a", NVMeUtil: mn, MountUtil: mm, Lookup: lookup})
 	staging := t.TempDir()
 	mm.mounted[staging] = true
-	for _, write := range []func() error{
-		func() error { return writeTransportFile(staging, transportNVMe) },
-		func() error { return writeVolumeFile(staging, "v1") },
-		func() error { return writeTargetFile(staging, nqn) },
-	} {
-		if err := write(); err != nil {
-			t.Fatal(err)
-		}
-	}
+	recordStaged(t, ns, staging, transportNVMe, nqn, "")
 	ns.staged["v1"] = &stagedVolumeInfo{
 		nqn: nqn, nvmeAddr: oldAddr, transport: transportNVMe, stagingPath: staging,
 		replicationFactor: "3",
@@ -145,15 +137,7 @@ func TestMountedNodeStageRetryDoesNotReconnectAReplicatedVolume(t *testing.T) {
 		ns := NewNodeServer(NodeConfig{NodeID: "node-a", NVMeUtil: mn, MountUtil: mm, Lookup: lookup})
 		staging := t.TempDir()
 		mm.mounted[staging] = true
-		for _, write := range []func() error{
-			func() error { return writeTransportFile(staging, transportNVMe) },
-			func() error { return writeVolumeFile(staging, "v1") },
-			func() error { return writeTargetFile(staging, nqn) },
-		} {
-			if err := write(); err != nil {
-				t.Fatal(err)
-			}
-		}
+		recordStaged(t, ns, staging, transportNVMe, nqn, "")
 		if _, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
 			VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
 			PublishContext: map[string]string{"protocol": "nvme", "nvmeAddr": newAddr, "nqn": nqn},
@@ -208,15 +192,7 @@ func TestMountedNodeStageOfAReplicatedVolumeWithTwoSessionsFailsClosed(t *testin
 	ns := newTestNode(mi, mm)
 	staging := t.TempDir()
 	mm.mounted[staging] = true
-	for _, write := range []func() error{
-		func() error { return writeTransportFile(staging, transportISCSI) },
-		func() error { return writeVolumeFile(staging, "v1") },
-		func() error { return writeTargetFile(staging, iqn) },
-	} {
-		if err := write(); err != nil {
-			t.Fatal(err)
-		}
-	}
+	recordStaged(t, ns, staging, transportISCSI, iqn, "")
 	_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
 		VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
 		PublishContext: map[string]string{"protocol": "iscsi", "iscsiAddr": "127.0.0.1:3261", "iqn": iqn},
@@ -239,15 +215,7 @@ func TestMountedNodeStageOfAReplicatedNVMeVolumeWithTwoPathsFailsClosed(t *testi
 	ns := NewNodeServer(NodeConfig{NodeID: "node-a", NVMeUtil: mn, MountUtil: mm})
 	staging := t.TempDir()
 	mm.mounted[staging] = true
-	for _, write := range []func() error{
-		func() error { return writeTransportFile(staging, transportNVMe) },
-		func() error { return writeVolumeFile(staging, "v1") },
-		func() error { return writeTargetFile(staging, nqn) },
-	} {
-		if err := write(); err != nil {
-			t.Fatal(err)
-		}
-	}
+	recordStaged(t, ns, staging, transportNVMe, nqn, "")
 	_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
 		VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
 		PublishContext: map[string]string{"protocol": "nvme", "nvmeAddr": "127.0.0.1:4421", "nqn": nqn},
@@ -374,15 +342,7 @@ func TestMountedNodeStageOfAReplicatedVolumeIgnoresAStalePublishTransport(t *tes
 		ns := newTestNodeWithNVMe(mi, mn, mm)
 		staging := t.TempDir()
 		mm.mounted[staging] = true
-		for _, write := range []func() error{
-			func() error { return writeTransportFile(staging, transportISCSI) },
-			func() error { return writeVolumeFile(staging, "v1") },
-			func() error { return writeTargetFile(staging, iqn) },
-		} {
-			if err := write(); err != nil {
-				t.Fatal(err)
-			}
-		}
+		recordStaged(t, ns, staging, transportISCSI, iqn, "")
 		_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
 			VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
 			PublishContext: publish, VolumeContext: map[string]string{"replicationFactor": "3"},

@@ -1,6 +1,7 @@
 package csi
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,9 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // nodeRecord is what the node knows about a volume it staged. It is kept in
@@ -216,4 +220,193 @@ func (rec nodeRecord) validate(volumeID string) error {
 		return fmt.Errorf("node record for %s has no staging path", volumeID)
 	}
 	return nil
+}
+
+// legacyStateFiles are the names an earlier plugin wrote into the staging
+// root. Nothing reads them; adoption removes them.
+var legacyStateFiles = []string{transportFile, volumeFile, targetFile, replicationFactorFile}
+
+// record returns the node's record of volumeID. With no state directory
+// configured every record is absent.
+func (s *NodeServer) record(volumeID string) (nodeRecord, recordState, error) {
+	if s.stateErr != nil {
+		return nodeRecord{}, recordUnknown, s.stateErr
+	}
+	if s.state == nil {
+		return nodeRecord{}, recordAbsent, nil
+	}
+	return s.state.read(volumeID)
+}
+
+func refuseRecord(volumeID string, err error) error {
+	return status.Errorf(codes.FailedPrecondition,
+		"volume %s: the node's record of it cannot be used (%v); nothing was changed", volumeID, err)
+}
+
+// saveRecord writes rec when a state directory is configured.
+func (s *NodeServer) saveRecord(rec nodeRecord) error {
+	if s.stateErr != nil {
+		return s.stateErr
+	}
+	if s.state == nil {
+		return nil
+	}
+	return s.state.write(rec)
+}
+
+// derivedTarget is the IQN or NQN the node derives from the volume id, as
+// the master names it; "" when no prefix is configured for the transport.
+func (s *NodeServer) derivedTarget(transport, volumeID string) string {
+	switch {
+	case transport == transportISCSI && s.iqnPrefix != "":
+		return s.iqnPrefix + ":" + sanitizeIQN(volumeID)
+	case transport == transportNVMe && s.nqnPrefix != "":
+		return s.nqnPrefix + ":" + sanitizeIQN(volumeID)
+	}
+	return ""
+}
+
+// commitStageRecord writes the record of a volume this stage just mounted.
+// If it cannot be written, the stage undoes its own mount; the returned
+// keepPaths is true when that unmount failed, and then no session or path
+// may be dropped either: the mount still uses them.
+func (s *NodeServer) commitStageRecord(ctx context.Context, rec nodeRecord) (keepPaths bool, err error) {
+	writeErr := s.saveRecord(rec)
+	if writeErr == nil {
+		return false, nil
+	}
+	if unmountErr := s.mountUtil.Unmount(ctx, rec.StagingPath); unmountErr != nil {
+		return true, status.Errorf(codes.Internal,
+			"volume %s: record the stage: %v; the staging mount at %q could not be undone (%v) and is kept with its paths",
+			rec.VolumeID, writeErr, rec.StagingPath, unmountErr)
+	}
+	return false, status.Errorf(codes.Internal, "volume %s: record the stage: %v", rec.VolumeID, writeErr)
+}
+
+// mountedIdentity proves that the mounted stagingPath is volumeID's staging,
+// from the node's own facts only: its retained state, else its record. A
+// mounted staging with neither is adopted only when the kernel shows the
+// device mounted there is the volume's derived target over the requested
+// transport; the record is then written from the request and the earlier
+// plugin's state files are removed. It returns the volume's transport and
+// target. The caller holds the volume's operation lock.
+func (s *NodeServer) mountedIdentity(ctx context.Context, volumeID, stagingPath string, volumeContext, publishContext map[string]string) (string, string, error) {
+	s.stagedMu.Lock()
+	info := s.staged[volumeID]
+	for otherVolume, otherInfo := range s.staged {
+		if otherVolume != volumeID && otherInfo != nil && otherInfo.stagingPath == stagingPath {
+			s.stagedMu.Unlock()
+			return "", "", status.Errorf(codes.FailedPrecondition, "staging path %q belongs to volume %q", stagingPath, otherVolume)
+		}
+	}
+	s.stagedMu.Unlock()
+	if info != nil && info.stagingPath == stagingPath {
+		target := info.iqn
+		if info.transport == transportNVMe {
+			target = info.nqn
+		}
+		return info.transport, target, nil
+	}
+	rec, state, err := s.record(volumeID)
+	switch state {
+	case recordUnknown:
+		return "", "", refuseRecord(volumeID, err)
+	case recordValid:
+		if rec.StagingPath != stagingPath {
+			return "", "", status.Errorf(codes.FailedPrecondition, "volume %s is recorded at staging path %q, not %q", volumeID, rec.StagingPath, stagingPath)
+		}
+		return rec.Transport, rec.Target, nil
+	}
+	if s.state != nil {
+		owner, err := s.state.volumeAtStagingPath(stagingPath)
+		if err != nil {
+			return "", "", refuseRecord(volumeID, err)
+		}
+		if owner != "" {
+			return "", "", status.Errorf(codes.FailedPrecondition, "staging path %q belongs to volume %q", stagingPath, owner)
+		}
+	}
+	transport, target, err := s.mountUtil.MountedTarget(ctx, stagingPath)
+	if err != nil {
+		return "", "", status.Errorf(codes.FailedPrecondition,
+			"staging path %q: cannot prove the mounted device belongs to volume %s (%v); nothing was changed; stop the workload, unstage and restage the volume",
+			stagingPath, volumeID, err)
+	}
+	want := s.derivedTarget(transport, volumeID)
+	requested := namedTransport(publishContext, volumeContext)
+	if want == "" || target != want || (requested != "" && requested != transport) {
+		return "", "", status.Errorf(codes.FailedPrecondition,
+			"staging path %q holds %s target %q, not volume %s's; nothing was changed; stop the workload, unstage and restage the volume",
+			stagingPath, transport, target, volumeID)
+	}
+	if err := s.saveRecord(nodeRecord{VolumeID: volumeID, Transport: transport, Target: target, StagingPath: stagingPath,
+		ReplicationFactor: strings.TrimSpace(volumeContext["replicationFactor"])}); err != nil {
+		return "", "", status.Errorf(codes.Internal, "volume %s: record the adopted staging: %v", volumeID, err)
+	}
+	if s.state != nil {
+		for _, name := range legacyStateFiles {
+			if err := os.Remove(filepath.Join(stagingPath, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				s.logger.Printf("volume %s: remove %s from the staging root: %v", volumeID, name, err)
+			}
+		}
+	}
+	s.logger.Printf("volume %s: adopted the staging at %s (%s %s)", volumeID, stagingPath, transport, target)
+	return transport, target, nil
+}
+
+// recordedAt reports whether the node's own facts place volumeID at
+// stagingPath.
+func (s *NodeServer) recordedAt(volumeID, stagingPath string) bool {
+	s.stagedMu.Lock()
+	info := s.staged[volumeID]
+	s.stagedMu.Unlock()
+	if info != nil && info.stagingPath == stagingPath {
+		return true
+	}
+	rec, state, _ := s.record(volumeID)
+	return state == recordValid && rec.StagingPath == stagingPath
+}
+
+// knownTarget is the IQN or NQN the node's own facts give for volumeID at
+// stagingPath, or "" when they give none.
+func (s *NodeServer) knownTarget(volumeID, stagingPath string) string {
+	s.stagedMu.Lock()
+	info := s.staged[volumeID]
+	s.stagedMu.Unlock()
+	if info != nil && info.stagingPath == stagingPath {
+		if info.transport == transportNVMe {
+			return info.nqn
+		}
+		return info.iqn
+	}
+	if rec, state, _ := s.record(volumeID); state == recordValid && rec.StagingPath == stagingPath {
+		return rec.Target
+	}
+	return ""
+}
+
+// namedTransport is the transport the request names, or "" when it names
+// none (transportFromContext defaults to iSCSI instead).
+func namedTransport(contexts ...map[string]string) string {
+	for _, ctx := range contexts {
+		switch ctx["protocol"] {
+		case transportNVMe, transportISCSI:
+			return ctx["protocol"]
+		}
+	}
+	for _, ctx := range contexts {
+		if ctx["nqn"] != "" {
+			return transportNVMe
+		}
+		if ctx["iqn"] != "" {
+			return transportISCSI
+		}
+	}
+	return ""
+}
+
+// StateError is why the node state directory could not be used, or nil.
+// While it is set every node operation that needs a record refuses.
+func (s *NodeServer) StateError() error {
+	return s.stateErr
 }
