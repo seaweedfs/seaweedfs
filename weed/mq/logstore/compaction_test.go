@@ -706,3 +706,25 @@ func TestCompactionWritesRowsInOffsetOrder(t *testing.T) {
 		t.Errorf("read %v done %v, next offset %d; want [0 1] done, next offset 2", got, isDone, position.Offset)
 	}
 }
+
+// A log file whose last record is cut short fails the read instead of ending
+// after the records before it: compaction deletes the files it read.
+func TestIterateLogEntriesRefusesAFileCutShort(t *testing.T) {
+	f, client := newCompactionFiler(t)
+	base := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	f.putLogFile(t, base, 0, base.UnixNano(), base.UnixNano()+1)
+	entry := f.entries[topic.PartitionDir(compactionTopic, compactionPartition)+"/"+topic.LogFileName(base, 0)]
+	chunk := entry.Chunks[0]
+	f.blobs["/"+chunk.FileId] = f.blobs["/"+chunk.FileId][:chunk.Size-3]
+	chunk.Size -= 3
+	entry.Attributes.FileSize = chunk.Size
+
+	var got []int64
+	err := IterateLogEntries(client, entry, func(logEntry *filer_pb.LogEntry) error {
+		got = append(got, logEntry.Offset)
+		return nil
+	})
+	if err == nil {
+		t.Fatalf("read %v and no error from a file whose last record is cut short", got)
+	}
+}

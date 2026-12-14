@@ -144,7 +144,7 @@ func (f *fencingFiler) putWindow(t *testing.T, p topic.Partition, first, last in
 		entries = append(entries, &filer_pb.LogEntry{TsNs: at.UnixNano() + offset, Offset: offset, Key: []byte("k"), Data: []byte(fmt.Sprint(offset))})
 	}
 	data := encodeLogEntries(t, entries...)
-	fileId := fmt.Sprintf("4,%02x637037d6", first)
+	fileId := fmt.Sprintf("4,%02x637037d6", f.fileIds.Add(1))
 	name := topic.LogFileName(at, first)
 	f.mu.Lock()
 	f.chunks[fileId] = data
