@@ -1293,7 +1293,6 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	// CreateEntry path below, preserving owner routing and the entry guard.
 	if owner = s3a.routableWriteOwner(bucket, object); owner != "" && expectedCollection == "" {
 		if cond, ok := routeWriteCondition(r, uniqueWritePath && condAltKey == ""); ok {
-			cond = withMountSSES3Precondition(cond, mountBase)
 			// Routed mutations ride in the PUT's transaction (committing atomically),
 			// so lockKey is the object path they carry, not the version file path.
 			lockKey, finalizeMutations := filePath, []*filer_pb.ObjectMutation(nil)
@@ -1359,14 +1358,6 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 		if routedAmbiguous {
 			createFn = func() s3err.ErrorCode {
-				if mountBase != nil {
-					// A mount replacement requires the exact observed entry; do
-					// not let ambiguous-route recovery overwrite a directory or
-					// recreate a deleted entry via IF_NOT_EXISTS.
-					return s3a.createAfterAmbiguousRoute(filePath, bucket, object, owner, entry, chunkResult.FileChunks, finalize, &entryCreated, &commitLogTsNs, s3a.uploadedChunksExist, func(*filer_pb.WriteCondition) s3err.ErrorCode {
-						return s3err.ErrPreconditionFailed
-					})
-				}
 				return s3a.createAfterAmbiguousRoute(filePath, bucket, object, owner, entry, chunkResult.FileChunks, finalize, &entryCreated, &commitLogTsNs, s3a.uploadedChunksExist, createUnderLock)
 			}
 		}

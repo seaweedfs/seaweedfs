@@ -325,6 +325,9 @@ func TestCreateEntryManifestStorageGuards(t *testing.T) {
 	resp, err := fs.CreateEntry(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, filer_pb.FilerError_PRECONDITION_FAILED, resp.ErrorCode)
+	resp, err = fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: "/test", Entry: &filer_pb.Entry{Name: "bare"}, SkipCheckParentDirectory: true, ExpectedCollection: "tenant-a"})
+	require.NoError(t, err)
+	require.Equal(t, filer_pb.FilerError_PRECONDITION_FAILED, resp.ErrorCode, "a create without attributes skipped the collection check")
 	fs.option.Collection = "tenant-a"
 	fs.filer.MaxFilenameLength = 3
 	resp, err = fs.CreateEntry(ctx, req)
@@ -345,7 +348,7 @@ func TestCreateEntryManifestStorageGuards(t *testing.T) {
 }
 
 // A read-only path has no storage option to fold into: an update that lists
-// enough small chunks to fold keeps them flat instead of being refused.
+// enough small chunks to fold keeps them flat instead of assigning with none.
 func TestUpdateOnReadOnlyPathKeepsChunksFlat(t *testing.T) {
 	const n = filer.SmallChunkManifestBatch + 10
 	fs, volume := newReuseManifestServer(t, newRenameTestStore())

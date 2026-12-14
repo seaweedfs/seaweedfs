@@ -437,7 +437,11 @@ func TestCSISSEStagePublishesAcknowledgedMtime(t *testing.T) {
 				t.Fatal(st)
 			}
 			a := f.stored(path).Attributes
-			if kept := a.Mtime == 50 && a.MtimeNs == 12; kept != (after == "none") || a.FileSize < 3 {
+			size := uint64(3)
+			if after == "write" {
+				size = 4
+			}
+			if kept := a.Mtime == 50 && a.MtimeNs == 12; kept != (after == "none") || a.FileSize != size {
 				t.Fatalf("stored size %d mtime %d.%d", a.FileSize, a.Mtime, a.MtimeNs)
 			}
 		})

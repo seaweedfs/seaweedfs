@@ -703,6 +703,11 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 			// so fsync can finish the refresh rather than rolling it back.
 			return fuse.OK
 		}
+		if created == nil && st == fuse.Status(syscall.ESTALE) {
+			// The resize committed before the owner's newer revision.
+			st = fuse.OK
+			wfs.abortCSIStageLocked(ctx, fh, st)
+		}
 		return st
 	}
 	// The SDK reports a transport error as a response with no status.
