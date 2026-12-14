@@ -542,16 +542,27 @@ when reporting results or setting user expectations.
 
 Stage 1 recovery still uses CSI/node reattach through pod recreate. It does not
 claim transparent in-place I/O continuation. Transparent host-path switching
-requires the later multipath line: iSCSI ALUA plus dm-multipath, or NVMe ANA
-plus native multipath.
+for replicated volumes is withdrawn in v1.1.4 (see below).
 
 Reserved Stage 2 claim profile:
 
 | Profile | Claim label | Validation status |
 | --- | --- | --- |
-| RF=3 `sync-quorum` + iSCSI ALUA | `stage2-iscsi-alua-multipath` | Reserved for the dm-multipath path where the mounted workload stays in place and recovery is proven through ALUA path-state evidence plus a post-failure data check. It is not valid with `best-effort`; the close gate must prove it before it becomes an external recovery claim. |
+| RF=3 `sync-quorum` + iSCSI ALUA | `stage2-iscsi-alua-multipath` | Withdrawn in v1.1.4 (see below). Was reserved for the dm-multipath path where the mounted workload stays in place and recovery is proven through ALUA path-state evidence plus a post-failure data check. It is not valid with `best-effort`; the close gate must prove it before it becomes an external recovery claim. |
 
-#### Stage 2 iSCSI ALUA / dm-multipath Mounted Failover
+#### Stage 2 iSCSI ALUA / dm-multipath Mounted Failover (withdrawn in v1.1.4)
+
+**Withdrawn for replicated volumes in v1.1.4.** After an unplanned failover, a guest that continues on the promoted
+replica can silently lose writes it saw complete after its last flush: under `best_effort` always, under the sync
+modes a small in-flight window. Do not rely on mounted failover for unplanned loss: stop the workload and let the
+filesystem recover. The CSI driver refuses `--stage2-multipath` and skips `--nvme-reconnect-owner` for volumes whose
+`replicationFactor` is not 1; the chart refuses `stage2Multipath.enabled` and `csiNode.nvmeReconnect.enabled` with
+`storageClass.replicationFactor` above 1; `sw-block ops generate-helm-values` refuses `--stage2-multipath` with
+`--replication-factor` above 1. Do not build host multipath across a volume's replica targets by hand either: every
+replica presents the same device identity, so the host joins them as one disk. A host-built NVMe/RDMA session that
+stays connected reopens the promoted replica's backend within about 5 s and continues without an error to the guest;
+disconnect it after an unplanned failover. Planned mounted moves for replicated volumes return in v1.2. The rest of
+this section describes the withdrawn lab contract.
 
 Stage 2 is the transparent mounted-host-path recovery line. It is different
 from Stage 1: the workload pod is not recreated, CSI does not re-stage the

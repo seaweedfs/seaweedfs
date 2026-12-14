@@ -24,8 +24,9 @@ writing guest:
 3. **`sync-all` refuses writes while any replica is down.**
 4. **No path failover.** A target that is no longer the primary answers with a status the guest does not retry, so
    the guest is started again on the new primary. No path failover in a standalone setup or the default Kubernetes
-   install; Kubernetes iSCSI ALUA/dm-multipath mounted failover is gated, supported in the lab only
-   ([capabilities](capabilities.md)).
+   install. From v1.1.4 the CSI driver, the chart and `sw-block ops generate-helm-values` refuse host multipath and
+   the mounted NVMe reconnect for replicated volumes ([capabilities](capabilities.md)); planned mounted moves return
+   in v1.2.
 5. **Under `best-effort`, a replica can fall behind while it shows `healthy`.** A `best-effort` write waits for no
    replica, so a replica whose connection dropped can keep showing `healthy` while it misses writes. Use `sync-quorum`
    when the replicas must hold the data.
@@ -37,6 +38,12 @@ writing guest:
    it, not at a fixed time, so the primary can still move after any read, and the guest is then started again on the
    new primary (item 4). Fixed in v1.1.2: blockmaster refuses a queued rebalance or failover when the volume's line
    moved after it was decided.
+7. **An unplanned failover can lose writes the guest saw complete.** An unplanned failover can lose writes that completed after the last flush: under `best_effort` always, under the
+   sync modes a small window. Do not configure host multipath across a volume's replica targets, and after an unplanned
+   failover do not reconnect the guest to the promoted replica as the same disk: stop the guest or workload, then
+   reattach and let the filesystem recover as after a crash. Planned moves are unaffected.
+   A host-built NVMe/RDMA session that stays connected reopens the promoted replica's backend within about 5 s and
+   continues without an error to the guest; disconnect it after an unplanned failover as well.
 
 **Planned for a later release.** Supported replicated volumes are planned for a later release; v1.1.x keeps every replicated
 configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped

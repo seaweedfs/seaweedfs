@@ -51,6 +51,9 @@ func (s *ControllerServer) CreateVolume(ctx context.Context, req *csipb.CreateVo
 	if err != nil {
 		return nil, err
 	}
+	if iscsiMultipathFromContext(req.GetParameters()) && spec.ReplicationFactor != 1 {
+		return nil, status.Errorf(codes.InvalidArgument, errMultipathReplicated, strconv.Itoa(spec.ReplicationFactor))
+	}
 	if err := s.resolveKubernetesMetadata(ctx, &spec); err != nil {
 		return nil, err
 	}
@@ -152,6 +155,10 @@ func (s *ControllerServer) ControllerPublishVolume(ctx context.Context, req *csi
 		return nil, status.Errorf(codes.Internal, "lookup publish target: %v", err)
 	}
 	pubCtx := publishContext(target)
+	if (iscsiMultipathFromContext(req.GetVolumeContext()) || iscsiMultipathFromContext(pubCtx)) &&
+		!singleReplicaVolume(req.GetVolumeContext()["replicationFactor"]) {
+		return nil, refuseMultipathForReplicated(req.GetVolumeContext()["replicationFactor"])
+	}
 	if iscsiMultipathFromContext(req.GetVolumeContext()) {
 		target, pubCtx, err = s.waitForControllerMultipathPublishContext(ctx, req.GetVolumeId(), req.GetNodeId(), target, pubCtx, 2)
 		if err != nil {

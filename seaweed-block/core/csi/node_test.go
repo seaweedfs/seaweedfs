@@ -524,6 +524,7 @@ func TestNodeStage_MultipathISCSILoginsAllPathsAndMountsMultipathDevice(t *testi
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":         "iscsi",
 			"stage2_multipath": "true",
@@ -589,6 +590,7 @@ func TestNodeStage_MultipathISCSIWaitsForRefreshedMultiPortalTarget(t *testing.T
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":         "iscsi",
 			"stage2_multipath": "true",
@@ -781,6 +783,7 @@ func TestNodeStage_NVMeMultipathConnectsAllTargets(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":  "nvme",
 			"nvmeAddrs": "127.0.0.1:4420,127.0.0.1:4421",
@@ -856,7 +859,7 @@ func TestNodeStage_NVMeMultipathWaitsForRefreshedMultiPortalTarget(t *testing.T)
 			"nqn":              "nqn.2026-05.io.seaweedfs:v1",
 			"stage2_multipath": "true",
 		},
-		VolumeContext: map[string]string{
+		VolumeContext: map[string]string{"replicationFactor": "1",
 			"stage2_multipath": "true",
 		},
 	})
@@ -928,6 +931,7 @@ func TestNodeStage_NVMeRecreatesStagingIdentityForAlreadyConnectedSubsystem(t *t
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":         "nvme",
 			"nvmeAddr":         addrs[0],
@@ -998,6 +1002,7 @@ func TestNodeStage_NVMeMultipathCleansUpConnectsWhenMountFails(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":  "nvme",
 			"nvmeAddrs": "127.0.0.1:4420,127.0.0.1:4421",
@@ -1063,6 +1068,7 @@ func TestPhase166_NodeStageRollbackPreservesPreexistingPath(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":         "nvme",
 			"nvmeTransport":    "rdma",
@@ -1371,12 +1377,13 @@ func TestMountedNVMeReconnectOwner_ReconcilesMissingPublishedPath(t *testing.T) 
 		t.Fatal(err)
 	}
 	ns.staged["v1"] = &stagedVolumeInfo{
-		nqn:         nqn,
-		nvmeAddr:    oldAddr,
-		nvmeAddrs:   []string{oldAddr},
-		multipath:   true,
-		transport:   transportNVMe,
-		stagingPath: staging,
+		nqn:               nqn,
+		nvmeAddr:          oldAddr,
+		nvmeAddrs:         []string{oldAddr},
+		multipath:         true,
+		transport:         transportNVMe,
+		stagingPath:       staging,
+		replicationFactor: "1",
 	}
 
 	result, err := ns.ReconcileMountedNVMeVolumes(context.Background())
@@ -1446,12 +1453,13 @@ func TestMountedNVMeReconnectOwner_PrunesStaleDesiredPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns.staged["v1"] = &stagedVolumeInfo{
-		nqn:         nqn,
-		nvmeAddr:    oldAddr,
-		nvmeAddrs:   []string{oldAddr, remainingAddr},
-		multipath:   true,
-		transport:   transportNVMe,
-		stagingPath: staging,
+		nqn:               nqn,
+		nvmeAddr:          oldAddr,
+		nvmeAddrs:         []string{oldAddr, remainingAddr},
+		multipath:         true,
+		transport:         transportNVMe,
+		stagingPath:       staging,
+		replicationFactor: "1",
 	}
 
 	result, err := ns.ReconcileMountedNVMeVolumes(context.Background())
@@ -1524,12 +1532,13 @@ func TestMountedNVMeReconnectOwner_ReplacesSingleRDMAEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns.staged["v1"] = &stagedVolumeInfo{
-		nqn:           nqn,
-		nvmeAddr:      oldAddr,
-		nvmeAddrs:     []string{oldAddr},
-		nvmeTransport: FrontendTransportRDMA,
-		transport:     transportNVMe,
-		stagingPath:   staging,
+		nqn:               nqn,
+		nvmeAddr:          oldAddr,
+		nvmeAddrs:         []string{oldAddr},
+		nvmeTransport:     FrontendTransportRDMA,
+		transport:         transportNVMe,
+		stagingPath:       staging,
+		replicationFactor: "1",
 	}
 
 	result, err := ns.ReconcileMountedNVMeVolumes(context.Background())
@@ -1598,6 +1607,7 @@ func TestMountedNVMeReconnectOwner_DoesNotAcceptTCPAtDesiredRDMAEndpoint(t *test
 	ns.staged["v1"] = &stagedVolumeInfo{
 		nqn: nqn, nvmeAddr: addr, nvmeAddrs: []string{addr},
 		nvmeTransport: FrontendTransportRDMA, transport: transportNVMe, stagingPath: staging,
+		replicationFactor: "1",
 	}
 
 	result, err := ns.ReconcileMountedNVMeVolumes(context.Background())
@@ -1639,6 +1649,7 @@ func TestMountedNVMeReconnectOwner_RejectsTransportChangeWithoutRestage(t *testi
 	ns.staged["v1"] = &stagedVolumeInfo{
 		nqn: nqn, nvmeAddr: addr, nvmeAddrs: []string{addr},
 		nvmeTransport: FrontendTransportRDMA, transport: transportNVMe, stagingPath: staging,
+		replicationFactor: "1",
 	}
 
 	_, err := ns.ReconcileMountedNVMeVolumes(context.Background())
@@ -1688,12 +1699,13 @@ func TestMountedNVMeReconnectOwnerLoop_InvokesReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns.staged["v1"] = &stagedVolumeInfo{
-		nqn:         nqn,
-		nvmeAddr:    oldAddr,
-		nvmeAddrs:   []string{oldAddr},
-		multipath:   true,
-		transport:   transportNVMe,
-		stagingPath: staging,
+		nqn:               nqn,
+		nvmeAddr:          oldAddr,
+		nvmeAddrs:         []string{oldAddr},
+		multipath:         true,
+		transport:         transportNVMe,
+		stagingPath:       staging,
+		replicationFactor: "1",
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

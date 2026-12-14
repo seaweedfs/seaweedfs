@@ -47,6 +47,11 @@ The two biggest limits of the replicated preview: a replica that falls behind th
 and a primary cut off from blockmaster is not stopped by a lease, so it may serve stale reads and, under
 `best-effort`, accept writes that are later lost. Do not use replicated volumes for data you cannot lose.
 
+An unplanned failover can lose writes that completed after the last flush: under `best_effort` always, under the
+sync modes a small window. Do not configure host multipath across a volume's replica targets, and after an unplanned
+failover do not reconnect the guest to the promoted replica as the same disk: stop the guest or workload, then
+reattach and let the filesystem recover as after a crash. Planned moves are unaffected.
+
 ## Agent workspaces
 
 The first use case is the checkpointed mode: each agent sandbox or microVM gets its own disk on the host's local

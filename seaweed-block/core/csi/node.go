@@ -189,6 +189,10 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 	publish := s.refreshPublishContext(ctx, volumeID, req.GetPublishContext())
 	publishContext := publish.Context
 	multipathRequested := iscsiMultipathFromContext(req.GetPublishContext()) || iscsiMultipathFromContext(req.GetVolumeContext())
+	replicationFactor := req.GetVolumeContext()["replicationFactor"]
+	if (multipathRequested || iscsiMultipathFromContext(publishContext)) && !singleReplicaVolume(replicationFactor) {
+		return nil, refuseMultipathForReplicated(replicationFactor)
+	}
 	if multipathRequested || iscsiMultipathFromContext(publishContext) {
 		publish = s.waitForISCSIMultipathPublishContext(ctx, volumeID, publish, 2)
 		publishContext = publish.Context
@@ -223,6 +227,9 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 	}
 	if multipath && len(portals) < 2 {
 		return nil, status.Errorf(codes.FailedPrecondition, "iSCSI multipath requires at least two portals, got %d", len(portals))
+	}
+	if len(portals) > 1 && !singleReplicaVolume(replicationFactor) {
+		return nil, refuseMultipathForReplicated(replicationFactor)
 	}
 	if err := validateISCSIAuth(auth); err != nil {
 		return nil, err
@@ -303,6 +310,8 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		transport:   transportISCSI,
 		fsType:      fsType,
 		stagingPath: stagingPath,
+
+		replicationFactor: replicationFactor,
 	}
 	s.stagedMu.Unlock()
 
@@ -319,6 +328,10 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	publish := s.refreshPublishContext(ctx, volumeID, req.GetPublishContext())
 	publishContext := publish.Context
 	multipathRequested := iscsiMultipathFromContext(publishContext) || iscsiMultipathFromContext(req.GetPublishContext()) || iscsiMultipathFromContext(req.GetVolumeContext())
+	replicationFactor := req.GetVolumeContext()["replicationFactor"]
+	if multipathRequested && !singleReplicaVolume(replicationFactor) {
+		return nil, refuseMultipathForReplicated(replicationFactor)
+	}
 	if multipathRequested {
 		publish = s.waitForNVMeMultipathPublishContext(ctx, volumeID, publish, 2)
 		publishContext = publish.Context
@@ -331,6 +344,9 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	}
 	if addr == "" || nqn == "" {
 		return nil, status.Error(codes.FailedPrecondition, "no NVMe publish target")
+	}
+	if len(addrs) > 1 && !singleReplicaVolume(replicationFactor) {
+		return nil, refuseMultipathForReplicated(replicationFactor)
 	}
 	nvmeTransport, err := nvmeTransportFromContexts(publishContext, req.GetVolumeContext())
 	if err != nil {
@@ -460,6 +476,8 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 		transport:     transportNVMe,
 		fsType:        fsType,
 		stagingPath:   stagingPath,
+
+		replicationFactor: replicationFactor,
 	}
 	s.stagedMu.Unlock()
 
@@ -495,6 +513,12 @@ func (s *NodeServer) ReconcileMountedNVMeVolumes(ctx context.Context) (MountedNV
 			return result, status.Errorf(codes.Internal, "check mount: %v", err)
 		}
 		if !mounted {
+			continue
+		}
+		if !singleReplicaVolume(volume.info.replicationFactor) {
+			// A replicated volume is not reconnected while mounted: after
+			// an unplanned failover the guest would continue on the promoted
+			// replica as the same disk.
 			continue
 		}
 		if err := s.validateMountedStagingVolume(volume.volumeID, volume.info.stagingPath); err != nil {
@@ -647,6 +671,10 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 	}
 
 	s.stagedMu.Lock()
+	replicationFactor := req.GetVolumeContext()["replicationFactor"]
+	if prev := s.staged[volumeID]; prev != nil && replicationFactor == "" {
+		replicationFactor = prev.replicationFactor
+	}
 	s.staged[volumeID] = &stagedVolumeInfo{
 		nqn:           nqn,
 		nvmeAddr:      addr,
@@ -655,6 +683,8 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 		multipath:     len(addrs) > 1,
 		transport:     transportNVMe,
 		stagingPath:   stagingPath,
+
+		replicationFactor: replicationFactor,
 	}
 	s.stagedMu.Unlock()
 	if outcome.connectedNewPath || outcome.prunedStalePath {
