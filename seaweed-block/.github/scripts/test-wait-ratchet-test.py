@@ -77,6 +77,7 @@ class RatchetTests(unittest.TestCase):
             def git(*args):
                 subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True, env=env)
             git("init", "-q")
+            git("config", "commit.gpgsign", "false")
             git("config", "user.email", "t@example.invalid")
             git("config", "user.name", "t")
             p = Path(tmp) / ratchet.ALLOWLIST

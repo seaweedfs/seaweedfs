@@ -57,9 +57,13 @@ def totals(text):
         path, _func, kind, n = cols
         if kind not in KINDS:
             raise ReadError(f"line {no}: unknown kind {kind!r}")
-        if not n.isdigit() or int(n) < 1:
-            raise ReadError(f"line {no}: count {n!r} is not a positive number")
-        out[(path, kind)] = out.get((path, kind), 0) + int(n)
+        try:
+            count = int(n) if n.isascii() and n.isdigit() else 0
+        except ValueError:  # too many digits to convert
+            count = 0
+        if count < 1:
+            raise ReadError(f"line {no}: count {n[:20]!r} is not a positive number")
+        out[(path, kind)] = out.get((path, kind), 0) + count
     if not header:
         raise ReadError("no header")
     return out
@@ -68,6 +72,8 @@ def totals(text):
 def check(base_text, head_text):
     """Problems, or [] when the head does not grow the base."""
     if base_text is None:
+        if head_text is not None:
+            totals(head_text)  # a present head list is still checked
         return []
     if head_text is None:
         return [f"{ALLOWLIST} was removed"]
