@@ -258,8 +258,9 @@ func (s3a *S3ApiServer) PostPolicyBucketHandler(w http.ResponseWriter, r *http.R
 	})
 
 	if successRedirect != "" {
-		// Replace raw query params..
-		redirectURL.RawQuery = getRedirectPostRawQuery(bucket, object, etag)
+		// Append bucket, key and etag to the redirect URL's own query, as AWS
+		// S3 does: the caller's query often carries state it needs back.
+		redirectURL.RawQuery = appendRedirectPostRawQuery(redirectURL.RawQuery, bucket, object, etag)
 		w.Header().Set("Location", redirectURL.String())
 		s3err.WriteEmptyResponse(w, r, http.StatusSeeOther)
 		return
@@ -455,6 +456,16 @@ func getRedirectPostRawQuery(bucket, key, etag string) string {
 	redirectValues.Set("key", key)
 	redirectValues.Set("etag", "\""+etag+"\"")
 	return redirectValues.Encode()
+}
+
+// appendRedirectPostRawQuery keeps the parameters already in the
+// success_action_redirect URL and adds bucket, key and etag after them.
+func appendRedirectPostRawQuery(rawQuery, bucket, key, etag string) string {
+	added := getRedirectPostRawQuery(bucket, key, etag)
+	if rawQuery == "" {
+		return added
+	}
+	return rawQuery + "&" + added
 }
 
 // Check to see if Policy is signed correctly, returning the signing identity.
