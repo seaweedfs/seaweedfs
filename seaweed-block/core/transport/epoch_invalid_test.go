@@ -1,9 +1,14 @@
 package transport
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"log"
 	"net"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -153,4 +158,73 @@ func TestRecoveryLaneCrashBeforeTheFinalBarrierLeavesTheTableInvalid(t *testing.
 	if _, shared := own.SharedEnd(0, 0, end); shared {
 		t.Fatalf("an invalid replica with data to %d reconciles as shared; want diverged", end)
 	}
+}
+
+// A catch-up start logs one line naming the table it invalidates; operators
+// and run classifiers key on it to tell an interrupted catch-up's invalid
+// table from other causes.
+func TestACatchUpStartLogsTheTableItInvalidates(t *testing.T) {
+	for _, c := range []struct {
+		rows   []EpochRow
+		epoch  uint64
+		reason string
+	}{
+		{[]EpochRow{{Epoch: 1, FirstLSN: 1}}, 1, "same_epoch"},
+		{[]EpochRow{{Epoch: 1, FirstLSN: 1}}, 2, "new_epoch"},
+		{nil, 1, "no_rows"},
+	} {
+		t.Run(c.reason, func(t *testing.T) {
+			var mu sync.Mutex
+			var buf bytes.Buffer
+			prev := log.Writer()
+			log.SetOutput(lockedWriter{&mu, &buf})
+			defer log.SetOutput(prev)
+			_, replica, listener := setupPrimaryReplica(t)
+			tb, _ := LoadEpochTable("", "v1")
+			if c.rows != nil {
+				_ = tb.Replace(c.rows)
+			}
+			listener.SetEpochTable(tb)
+			for i := 0; i < 5; i++ {
+				_ = replica.ApplyEntry(uint32(i), makeData(byte(i+1)), uint64(i+1))
+			}
+			conn, err := net.Dial("tcp", listener.Addr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			lineage := RecoveryLineage{SessionID: 9, Epoch: c.epoch, EndpointVersion: 1, TargetLSN: 10}
+			if err := WriteMsg(conn, MsgRecoveryLaneStart, EncodeRecoveryLaneStart(lineage, 5)); err != nil {
+				t.Fatal(err)
+			}
+			last := uint64(0)
+			if c.rows != nil {
+				last = c.rows[len(c.rows)-1].Epoch
+			}
+			want := fmt.Sprintf("replica: catch-up invalidates the epoch table: volume=%s replica=%s session=9 epoch=%d table_last_epoch=%d after_lsn=5 reason=%s",
+				listener.volumeID, listener.Addr(), c.epoch, last, c.reason)
+			for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+				mu.Lock()
+				got := buf.String()
+				mu.Unlock()
+				if strings.Contains(got, want) {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("no line %q in:\n%s", want, got)
+				}
+			}
+		})
+	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (l lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }

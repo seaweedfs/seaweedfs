@@ -36,18 +36,20 @@ import (
 // Any read whose result a client versions must go through here.
 func (fs *FilerServer) fencedFindEntry(ctx context.Context, path util.FullPath) (entry *filer.Entry, logTsNs int64, err error) {
 	pathLock := fs.entryLockTable.AcquireLock("fencedFindEntry", path, util.SharedLock)
+	unlock := func() { fs.entryLockTable.ReleaseLock(path, pathLock) }
 	entry, err = fs.filer.FindEntry(filer.WithoutLookupWrites(ctx), path)
 	if errors.Is(err, filer.ErrLookupNeedsWrite) {
 		// A write under a shared lock could log its event between another
-		// reader's read and its fence; take the path to ourselves for it.
-		fs.entryLockTable.ReleaseLock(path, pathLock)
-		pathLock = fs.entryLockTable.AcquireLock("fencedFindEntry", path, util.ExclusiveLock)
+		// reader's read and its fence; take the path to ourselves for it,
+		// and its ancestors as any write of an entry does.
+		unlock()
+		unlock, _ = fs.lockEntryWrite("fencedFindEntry", path)
 		entry, err = fs.filer.FindEntry(ctx, path)
 	}
 	// After the read: it may itself log an event (a remote import, an expiry
 	// delete) that the returned entry reflects.
 	logTsNs = fs.filer.LogFenceTsNs()
-	fs.entryLockTable.ReleaseLock(path, pathLock)
+	unlock()
 	return
 }
 
@@ -298,7 +300,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	// read (existence/condition) and the write are atomic. Callers route a
 	// key's writes to this owner filer, making this local lock sufficient.
 	fullpath := newEntry.FullPath
-	unlock, waited := fs.lockEntryCreate("CreateEntry", fullpath)
+	unlock, waited := fs.lockEntryWrite("CreateEntry", fullpath)
 	defer unlock()
 	// A create that waited for a write of an ancestor may find its directory
 	// renamed or deleted. It makes its parents although asked to skip them, or
@@ -598,9 +600,11 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		}
 	}
 
+	// lock_key's ancestors, shared, hold off a rename or delete of a directory
+	// above the object while its entries are checked and changed.
 	lockPath := util.FullPath(req.LockKey)
-	pathLock := fs.entryLockTable.AcquireLock("ObjectTransaction", lockPath, util.ExclusiveLock)
-	defer fs.entryLockTable.ReleaseLock(lockPath, pathLock)
+	unlock, _ := fs.lockEntryWrite("ObjectTransaction", lockPath)
+	defer unlock()
 
 	// Under the same lock the first application committed with, a failover
 	// replay of the same request replays its recorded outcome instead of
@@ -1186,10 +1190,12 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 func (fs *FilerServer) updateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest, fullpath string,
 	prepareChunks func(context.Context, string, *filer.Entry, *filer_pb.Entry) (chunks, garbage []*filer_pb.FileChunk, err error),
 ) (*filer_pb.UpdateEntryResponse, error) {
-	// Serialize concurrent mutations to the same path on this filer.
+	// Serialize concurrent mutations to the same path on this filer. A rename
+	// of a directory above it moves each child as it listed it: the update
+	// waits for the rename and then finds the path gone, or lands before it.
 	lockPath := util.FullPath(fullpath)
-	pathLock := fs.entryLockTable.AcquireLock("UpdateEntry", lockPath, util.ExclusiveLock)
-	defer fs.entryLockTable.ReleaseLock(lockPath, pathLock)
+	unlock, _ := fs.lockEntryWrite("UpdateEntry", lockPath)
+	defer unlock()
 
 	// Fence stamped under the lock: the no-change path below returns no event,
 	// but the acknowledged state still reflects everything at or below this.
@@ -1529,9 +1535,9 @@ func (fs *FilerServer) appendToEntry(ctx context.Context, req *filer_pb.AppendTo
 
 	// The cluster lock serializes appenders across filers; the path lock makes
 	// this read-modify-write atomic against conditional updates and deletes on
-	// the owner filer.
-	pathLock := fs.entryLockTable.AcquireLock("AppendToEntry", fullpath, util.ExclusiveLock)
-	defer fs.entryLockTable.ReleaseLock(fullpath, pathLock)
+	// the owner filer, and its ancestors' against a rename of a directory above.
+	unlock, _ := fs.lockEntryWrite("AppendToEntry", fullpath)
+	defer unlock()
 
 	var offset int64 = 0
 	entry, err := fs.filer.FindEntry(ctx, fullpath)
@@ -1695,8 +1701,10 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 	// interleave with a conditional update's check-then-write on the same
 	// path: the update would pass its precondition and then resurrect fids
 	// that are already on the deletion queue.
-	pathLock := fs.entryLockTable.AcquireLock("DeleteEntry", fullpath, util.ExclusiveLock)
-	unlockPath := sync.OnceFunc(func() { fs.entryLockTable.ReleaseLock(fullpath, pathLock) })
+	unlock, _ := fs.lockEntryWrite("DeleteEntry", fullpath)
+	// The ancestors' locks go with it: a rename of a directory above moves the
+	// entry it listed, fids and all, and fails on the path the delete emptied.
+	unlockPath := sync.OnceFunc(unlock)
 	defer unlockPath()
 	if err := fs.checkScopeWorm(ctx, string(fullpath)); err != nil {
 		return &filer_pb.DeleteEntryResponse{}, err

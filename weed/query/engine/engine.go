@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mq/logstore"
 	"github.com/seaweedfs/seaweedfs/weed/mq/schema"
 	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -3998,69 +3998,7 @@ func (e *SQLEngine) eachLogEntryInFile(filerClient filer_pb.FilerClient, filePat
 		return fmt.Errorf("file not found: %s", filePath)
 	}
 
-	lookupFileIdFn := filer.LookupFn(filerClient)
-
-	// eachChunkFn processes each chunk's data (pattern from countRowsInLogFile)
-	eachChunkFn := func(buf []byte) error {
-		for pos := 0; pos+4 < len(buf); {
-			size := util.BytesToUint32(buf[pos : pos+4])
-			if pos+4+int(size) > len(buf) {
-				break
-			}
-
-			entryData := buf[pos+4 : pos+4+int(size)]
-
-			logEntry := &filer_pb.LogEntry{}
-			if err := proto.Unmarshal(entryData, logEntry); err != nil {
-				pos += 4 + int(size)
-				continue // Skip corrupted entries
-			}
-
-			// Call the provided function for each log entry
-			if err := fn(logEntry); err != nil {
-				return err
-			}
-
-			pos += 4 + int(size)
-		}
-		return nil
-	}
-
-	// Read file chunks and process them (pattern from countRowsInLogFile)
-	fileSize := filer.FileSize(fileEntry)
-	visibleIntervals, err := filer.NonOverlappingVisibleIntervals(context.Background(), lookupFileIdFn, fileEntry.Chunks, 0, int64(fileSize))
-	if err != nil {
-		return err
-	}
-	chunkViews := filer.ViewFromVisibleIntervals(visibleIntervals, 0, int64(fileSize))
-
-	for x := chunkViews.Front(); x != nil; x = x.Next {
-		chunk := x.Value
-		urlStrings, err := lookupFileIdFn(context.Background(), chunk.FileId)
-		if err != nil {
-			fmt.Printf("Warning: failed to lookup chunk %s: %v\n", chunk.FileId, err)
-			continue
-		}
-
-		if len(urlStrings) == 0 {
-			continue
-		}
-
-		// Read chunk data
-		// urlStrings[0] is already a complete URL (http://server:port/fileId)
-		data, _, err := util_http.Get(urlStrings[0])
-		if err != nil {
-			fmt.Printf("Warning: failed to read chunk %s from %s: %v\n", chunk.FileId, urlStrings[0], err)
-			continue
-		}
-
-		// Process this chunk
-		if err := eachChunkFn(data); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return logstore.IterateLogEntries(filerClient, fileEntry, fn)
 }
 
 // convertLogEntryToRecordValue helper method (reuse existing logic)
@@ -4316,72 +4254,14 @@ func (e *SQLEngine) buildLogBufferDeduplicationMap(ctx context.Context, partitio
 
 // countRowsInLogFile counts rows in a single log file using SeaweedFS patterns
 func (e *SQLEngine) countRowsInLogFile(filerClient filer_pb.FilerClient, hms *HybridMessageScanner, entry *filer_pb.Entry) (int64, error) {
-	lookupFileIdFn := filer.LookupFn(filerClient)
-
 	rowCount := int64(0)
-
-	// eachChunkFn processes each chunk's data (pattern from read_log_from_disk.go)
-	eachChunkFn := func(buf []byte) error {
-		for pos := 0; pos+4 < len(buf); {
-			size := util.BytesToUint32(buf[pos : pos+4])
-			if pos+4+int(size) > len(buf) {
-				break
-			}
-
-			entryData := buf[pos+4 : pos+4+int(size)]
-
-			logEntry := &filer_pb.LogEntry{}
-			if err := proto.Unmarshal(entryData, logEntry); err != nil {
-				pos += 4 + int(size)
-				continue // Skip corrupted entries
-			}
-
-			if !hms.isRow(logEntry) {
-				pos += 4 + int(size)
-				continue
-			}
-
+	err := logstore.IterateLogEntries(filerClient, entry, func(logEntry *filer_pb.LogEntry) error {
+		if hms.isRow(logEntry) {
 			rowCount++
-			pos += 4 + int(size)
 		}
 		return nil
-	}
-
-	// Read file chunks and process them (pattern from read_log_from_disk.go)
-	fileSize := filer.FileSize(entry)
-	visibleIntervals, err := filer.NonOverlappingVisibleIntervals(context.Background(), lookupFileIdFn, entry.Chunks, 0, int64(fileSize))
-	if err != nil {
-		return 0, err
-	}
-	chunkViews := filer.ViewFromVisibleIntervals(visibleIntervals, 0, int64(fileSize))
-
-	for x := chunkViews.Front(); x != nil; x = x.Next {
-		chunk := x.Value
-		urlStrings, err := lookupFileIdFn(context.Background(), chunk.FileId)
-		if err != nil {
-			fmt.Printf("Warning: failed to lookup chunk %s: %v\n", chunk.FileId, err)
-			continue
-		}
-
-		if len(urlStrings) == 0 {
-			continue
-		}
-
-		// Read chunk data
-		// urlStrings[0] is already a complete URL (http://server:port/fileId)
-		data, _, err := util_http.Get(urlStrings[0])
-		if err != nil {
-			fmt.Printf("Warning: failed to read chunk %s from %s: %v\n", chunk.FileId, urlStrings[0], err)
-			continue
-		}
-
-		// Process this chunk
-		if err := eachChunkFn(data); err != nil {
-			return rowCount, err
-		}
-	}
-
-	return rowCount, nil
+	})
+	return rowCount, err
 }
 
 // discoverTopicPartitions discovers all partitions for a given topic using centralized logic
