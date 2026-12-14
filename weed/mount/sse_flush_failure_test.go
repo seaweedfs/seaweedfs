@@ -131,3 +131,22 @@ func TestCSISSEMetadataOnlyFlush(t *testing.T) {
 		t.Fatalf("metadata not persisted: %v", st)
 	}
 }
+
+func TestCSISSERejectedFlushShowsPeerFile(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	peer := f.stored(path)
+	peer.CommitTsNs++
+	peer.Content = []byte("peer bytes")
+	peer.Attributes.FileSize = uint64(len(peer.Content))
+	f.put(path, peer)
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st == fuse.OK {
+		t.Fatal("conflicting flush succeeded")
+	}
+	if fh.hasDirtySSEStage() || fh.entry.Entry.Attributes.FileSize != peer.Attributes.FileSize {
+		t.Fatalf("handle size %d after the conflict, want the peer's %d", fh.entry.Entry.Attributes.FileSize, peer.Attributes.FileSize)
+	}
+}

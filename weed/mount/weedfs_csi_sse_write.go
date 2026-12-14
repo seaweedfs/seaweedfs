@@ -54,14 +54,23 @@ func (fh *FileHandle) hasDirtySSEStage() bool {
 // A new open can share this handle before the failed writer's Release.
 // Restore the last committed view while still holding the active lock.
 // Keep the failure visible to Flush, Fsync and subsequent writes.
-func (wfs *WFS) abortCSIStageLocked(fh *FileHandle, status fuse.Status) {
+// A peer commit the stage kept off the handle replaces the superseded base.
+func (wfs *WFS) abortCSIStageLocked(ctx context.Context, fh *FileHandle, status fuse.Status) {
 	fh.sseWriteErr = status
 	stage := fh.sseStage
 	if stage == nil {
 		return
 	}
+	restored, version := stage.base, entryVersion{}
+	if latest, v, err := wfs.lookupFilerEntry(ctx, fh.FullPath()); err == nil && latest.GetAttributes().GetInode() == stage.baseInode && latest.CommitTsNs > stage.base.CommitTsNs {
+		restored, version = latest, v
+	}
 	fh.entryLock.Lock()
-	fh.SetEntry(proto.Clone(stage.base).(*filer_pb.Entry))
+	fh.SetEntry(proto.Clone(restored).(*filer_pb.Entry))
+	if restored != stage.base {
+		fh.setAuthoritativeBase(proto.Clone(restored).(*filer_pb.Entry))
+		fh.advanceEntryVersion(version.tsNs, version.signature)
+	}
 	fh.sseStage = nil
 	fh.entryLock.Unlock()
 	wfs.finishCSIStage(stage, false)
@@ -236,7 +245,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	// An interrupted write changed nothing and is retried as is.
 	defer func() {
 		if result != fuse.OK && result != fuse.EINTR {
-			wfs.abortCSIStageLocked(fh, result)
+			wfs.abortCSIStageLocked(ctx, fh, result)
 		}
 	}()
 	if !appendWrite && (offset > maxCSIEncryptedFileBytes || uint64(len(data)) > maxCSIEncryptedFileBytes-offset) {
@@ -420,7 +429,7 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 		return wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, etag)
 	}
 	if isClientRejectedS3Error(err) {
-		wfs.abortCSIStageLocked(fh, csiEncryptedWriteError(err))
+		wfs.abortCSIStageLocked(ctx, fh, csiEncryptedWriteError(err))
 		return fh.sseWriteErr
 	}
 	// A transport error or 5xx can arrive after commit.
