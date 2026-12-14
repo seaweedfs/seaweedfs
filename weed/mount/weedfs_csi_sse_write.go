@@ -494,7 +494,7 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 		case isClientRejectedS3Error(err):
 			wfs.abortCSIStageLocked(ctx, fh, csiEncryptedWriteError(err))
 			return fh.sseWriteErr
-		case errors.As(err, &respErr) && respErr.HTTPStatusCode() < 500:
+		case errors.As(err, &respErr) && respErr.HTTPStatusCode() > 0 && respErr.HTTPStatusCode() < 500:
 			// Refused before any commit, so the next flush sends it again.
 			stage.uploadID = ""
 			return csiEncryptedWriteError(err)
