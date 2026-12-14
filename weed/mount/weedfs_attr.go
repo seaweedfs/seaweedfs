@@ -63,17 +63,24 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 }
 
 func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse.AttrOut) (code fuse.Status) {
+	sseResized := false
 	if wfs.option.SSES3CSIWrite {
 		if size, ok := input.GetSize(); ok {
 			ctx, cancelFunc := ctxFromCancel(cancel)
 			defer cancelFunc()
-			fh, id, status := wfs.AcquireHandle(ctx, input.NodeId, syscall.O_WRONLY, input.Caller.Uid, input.Caller.Gid)
-			if status != fuse.OK {
-				return status
-			}
-			defer wfs.ReleaseHandle(id)
-			if status := wfs.resizeCSIEncryptedFile(ctx, fh, size); status != fuse.OK {
-				return status
+			var fh *FileHandle
+			if id, ok := input.GetFh(); ok {
+				fh = wfs.GetHandle(FileHandleId(id))
+				if fh == nil || fh.inode != input.NodeId {
+					return fuse.EBADF
+				}
+			} else {
+				handle, id, status := wfs.AcquireHandle(ctx, input.NodeId, syscall.O_WRONLY, input.Caller.Uid, input.Caller.Gid)
+				if status != fuse.OK {
+					return status
+				}
+				defer wfs.ReleaseHandle(id)
+				fh = handle
 			}
 			otherValid := input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME | fuse.FATTR_ATIME)
 			if input.Valid&fuse.FATTR_MTIME_NOW != 0 {
@@ -85,6 +92,13 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 					otherValid = 0
 				}
 			}
+			if otherValid != 0 && wfs.IsOverQuotaWithUncommitted() {
+				return fuse.Status(syscall.ENOSPC)
+			}
+			if status := wfs.resizeCSIEncryptedFile(ctx, fh, size); status != fuse.OK {
+				return status
+			}
+			sseResized = true
 			if otherValid == 0 {
 				out.AttrValid = wfs.attrValidSec
 				wfs.setHandleAttr(&out.Attr, input.NodeId, fh)
@@ -107,7 +121,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	}
 
 	// Check quota including uncommitted writes for real-time enforcement
-	if wfs.IsOverQuotaWithUncommitted() {
+	if !sseResized && wfs.IsOverQuotaWithUncommitted() {
 		return fuse.Status(syscall.ENOSPC)
 	}
 

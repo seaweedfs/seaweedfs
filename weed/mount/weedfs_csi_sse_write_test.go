@@ -31,14 +31,15 @@ import (
 
 type csiSSETestFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	mu             sync.Mutex
-	entries        map[util.FullPath]*filer_pb.Entry
-	failLookup     atomic.Bool
-	beforeRollback func(*filer_pb.Entry)
-	beforeRename   func()
-	afterUpdate    func()
-	deletes        int
-	logTs          int64
+	beforeRename    func()
+	afterUpdate     func()
+	mu              sync.Mutex
+	entries         map[util.FullPath]*filer_pb.Entry
+	failLookup      atomic.Bool
+	replaceOnLookup atomic.Bool
+	beforeRollback  func(*filer_pb.Entry)
+	deletes         int
+	logTs           int64
 }
 
 func newCSISSETestFiler() *csiSSETestFiler {
@@ -124,6 +125,11 @@ func (f *csiSSETestFiler) LookupDirectoryEntry(_ context.Context, r *filer_pb.Lo
 	stored := f.entries[util.NewFullPath(r.Directory, r.Name)]
 	if stored == nil {
 		return nil, status.Error(codes.NotFound, filer_pb.ErrNotFound.Error())
+	}
+	if f.replaceOnLookup.Swap(false) {
+		stored.CommitTsNs = f.nextTsLocked()
+		stored.Content = []byte("peer")
+		stored.Attributes.FileSize = 4
 	}
 	return &filer_pb.LookupDirectoryEntryResponse{
 		Entry:   proto.Clone(stored).(*filer_pb.Entry),

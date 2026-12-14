@@ -547,6 +547,9 @@ func (wfs *WFS) flushOpenCSIHandle(ctx context.Context, inode uint64) fuse.Statu
 // resizeCSIEncryptedFile resizes fh (incorporating any staged writes) and
 // publishes the new encrypted file synchronously to the S3 gateway.
 func (wfs *WFS) resizeCSIEncryptedFile(ctx context.Context, fh *FileHandle, size uint64) fuse.Status {
+	return wfs.resizeCSIAtRevision(ctx, fh, size, nil)
+}
+func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size uint64, created *filer_pb.Entry) fuse.Status {
 	if size > maxCSIEncryptedFileBytes {
 		return fuse.Status(syscall.EFBIG)
 	}
@@ -560,6 +563,12 @@ func (wfs *WFS) resizeCSIEncryptedFile(ctx context.Context, fh *FileHandle, size
 		return fuse.EIO
 	}
 	defer unlock()
+	if fh.sseWriteErr != fuse.OK {
+		return fh.sseWriteErr
+	}
+	if fh.sseStage != nil && (created != nil || fh.sseStage.uploadID != "") {
+		return fuse.Status(syscall.ESTALE)
+	}
 	if fh.isDeleted || fh.dirtyMetadata || wfs.shuttingDown.Load() {
 		return fuse.Status(syscall.ESTALE)
 	}
@@ -575,6 +584,14 @@ func (wfs *WFS) resizeCSIEncryptedFile(ctx context.Context, fh *FileHandle, size
 		createdStage = true
 	}
 
+	// A peer can recreate the same path with the same inode in one second.
+	// Require the revision acknowledged by the exclusive create, then send it
+	// to the gateway so a later replacement is also rejected at commit.
+	if created != nil && (created.CommitTsNs == 0 || stage.base.CommitTsNs != created.CommitTsNs) {
+		wfs.finishCSIStage(stage, false)
+		return fuse.Status(syscall.ESTALE)
+	}
+
 	// The stage's pages are immutable while we hold the handle lock. Change
 	// only the length of a private view: reads past its last page yield zeros.
 	// Never truncate the backing file or attach a failed resize to the handle.
@@ -585,21 +602,41 @@ func (wfs *WFS) resizeCSIEncryptedFile(ctx context.Context, fh *FileHandle, size
 		extra = int64(size - reserved)
 		if !wfs.reserveSSEQuota(extra) {
 			if createdStage {
-				stage.data.close()
+				wfs.finishCSIStage(stage, false)
 			}
 			return fuse.Status(syscall.ENOSPC)
 		}
 		candidate.chargedQuota += extra
 	}
 	etag, err := wfs.publishCSIStage(ctx, path, &candidate)
-	if err != nil {
-		wfs.settleSSEQuota(extra, 0)
-		if createdStage {
-			stage.data.close()
+	if err == nil || !isClientRejectedS3Error(err) {
+		st := wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, &candidate, etag)
+		if st == fuse.OK {
+			return st
 		}
-		return csiEncryptedWriteError(err)
+		if err == nil {
+			// Publication succeeded. The handle owns this view until refresh
+			// succeeds, so a later fsync cannot replay the old length.
+			candidate.dirty = true
+			fh.entryLock.Lock()
+			fh.sseStage = &candidate
+			fh.entry.Lock()
+			fh.entry.Entry.Attributes.FileSize = size
+			fh.entry.Unlock()
+			fh.entryLock.Unlock()
+			return st
+		}
+		if candidate.uploadID != "" {
+			// The owner could not disprove a commit. Never publish stale pages
+			// or accept new writes against the pre-resize revision.
+			fh.sseWriteErr = st
+		}
 	}
-	return wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, &candidate, etag)
+	wfs.settleSSEQuota(extra, 0)
+	if createdStage {
+		wfs.finishCSIStage(stage, false)
+	}
+	return csiEncryptedWriteError(err)
 }
 
 // A timeout, a conflicting operation in progress or throttling asks the client
