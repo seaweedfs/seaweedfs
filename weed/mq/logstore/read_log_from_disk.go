@@ -172,7 +172,7 @@ type logReader struct {
 }
 
 func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) log_buffer.LogReadFromDiskFuncType {
-	logs := newLogReader(filerClient, t, p)
+	logs := newLogReader(filerClient, filer.NewFilerChunkLocator(filerClient), t, p)
 	return func(startPosition log_buffer.MessagePosition, stopTsNs int64, eachLogEntryFn log_buffer.EachLogEntryFuncType) (log_buffer.MessagePosition, bool, error) {
 		candidateFiles, err := logs.list(startPosition, stopTsNs)
 		if err != nil {
@@ -182,10 +182,9 @@ func GenLogOnDiskReadFunc(filerClient filer_pb.FilerClient, t topic.Topic, p top
 	}
 }
 
-func newLogReader(filerClient filer_pb.FilerClient, t topic.Topic, p topic.Partition) logReader {
+func newLogReader(filerClient filer_pb.FilerClient, locator filer.LogChunkLocator, t topic.Topic, p topic.Partition) logReader {
 	partitionDir := topic.PartitionDir(t, p)
 	index := &logFileIndex{}
-	locator := filer.NewFilerChunkLocator(filerClient)
 
 	eachFileFn := func(entry *filer_pb.Entry, eachLogEntryFn log_buffer.EachLogEntryFuncType, starTsNs, stopTsNs int64, startOffset int64, isOffsetBased bool) (processedTsNs int64, isDone bool, err error) {
 		if len(entry.Content) > 0 {
