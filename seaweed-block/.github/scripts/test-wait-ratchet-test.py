@@ -102,6 +102,12 @@ class RatchetTests(unittest.TestCase):
                     self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                     self.assertIn("is not a commit", r.stderr)
                     self.assertNotIn("no growth", r.stdout)
+            p.write_bytes(BASE.encode() + b"#\xff\n")  # a byte that is not UTF-8
+            git("commit", "-q", "-am", "bad byte")
+            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "HEAD~1", "HEAD"], cwd=tmp, capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("not UTF-8", r.stderr)
+            git("reset", "-q", "--hard", "HEAD~1")
             git("rm", "-q", ratchet.ALLOWLIST)
             git("commit", "-q", "-m", "drop")
             r = subprocess.run([sys.executable, "-I", str(SCRIPT), "HEAD", "HEAD"], cwd=tmp, capture_output=True, text=True, env=env)
