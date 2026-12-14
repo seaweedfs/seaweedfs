@@ -1801,7 +1801,7 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&chapSecretName, "chap-secret-name", "sw-block-iscsi-chap", "iSCSI CHAP Secret name")
 	fs.StringVar(&chapUsername, "chap-username", "sw-block", "iSCSI CHAP username")
 	fs.StringVar(&chapSecret, "chap-secret", "", "iSCSI CHAP shared secret; generated when needed and omitted")
-	fs.BoolVar(&stage2Multipath, "stage2-multipath", false, "enable Stage 2 multipath chart values")
+	fs.BoolVar(&stage2Multipath, "stage2-multipath", false, "enable Stage 2 multipath chart values; refused with --replication-factor > 1 (unplanned failover may lose completed unflushed writes silently)")
 	fs.StringVar(&restartPersistence, "restart-persistence", "hostpath", "restart persistence mode: hostpath (default) or ephemeral (ephemeral restart persistence loses all data whenever a holder pod restarts)")
 	fs.StringVar(&stateHostPath, "state-hostpath", "/var/lib/sw-block/k8s", "hostPath base used when --restart-persistence=hostpath")
 	fs.StringVar(&frontendIPMapRaw, "frontend-ip-map", "", "optional comma-separated Kubernetes node to frontend/data-plane IP map, for example m01=10.0.0.181,m02=10.0.0.184")
@@ -1820,6 +1820,10 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	}
 	if replicationFactor < 1 {
 		fmt.Fprintln(stderr, "sw-block ops generate-helm-values: --replication-factor must be >= 1")
+		return ops.VolumeStatusExitInvalid
+	}
+	if stage2Multipath && replicationFactor > 1 {
+		fmt.Fprintf(stderr, "sw-block ops generate-helm-values: --stage2-multipath is refused with --replication-factor=%d: after an unplanned failover the host would continue on the promoted replica as the same disk and can lose completed unflushed writes silently\n", replicationFactor)
 		return ops.VolumeStatusExitInvalid
 	}
 	if !helmValuesAckProfileAccepted(ackProfile) {

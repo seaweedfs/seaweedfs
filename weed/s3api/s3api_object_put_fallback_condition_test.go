@@ -172,3 +172,32 @@ func TestPutFallbackLostConditionalCreateKeepsChunks(t *testing.T) {
 		t.Fatalf("chunks of a create that may have committed were deleted: %v", deleted)
 	}
 }
+
+type nameTooLongFiler struct{ *ambiguousPutFiler }
+
+func (nameTooLongFiler) CreateEntry(context.Context, *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrEntryNameTooLong.Error(), ErrorCode: filer_pb.FilerError_ENTRY_NAME_TOO_LONG}, nil
+}
+
+// The filer refuses a name too long before it stores anything, so a
+// conditional create it refused that way leaves only orphaned chunks.
+func TestPutFallbackNameRefusalReclaimsChunks(t *testing.T) {
+	volume := startFakeVolumeServer(t)
+	filerImpl := nameTooLongFiler{&ambiguousPutFiler{
+		volume: volume,
+		entries: map[string]*filer_pb.Entry{
+			"/buckets/b": {Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}},
+		},
+	}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+
+	r := httptest.NewRequest(http.MethodPut, "/b/k", nil)
+	r.Header.Set(s3_constants.IfNoneMatch, "*")
+	if _, code, _ := s3a.putToFiler(r, "/buckets/b/k", strings.NewReader("hello"), "b", "k", 1, 0, nil, false, ""); code != s3err.ErrKeyTooLongError {
+		t.Fatalf("putToFiler = %v, want ErrKeyTooLongError", code)
+	}
+	if deleted := volume.deleted(); len(deleted) != 1 {
+		t.Fatalf("deleted chunks %v, want the one uploaded chunk", deleted)
+	}
+}

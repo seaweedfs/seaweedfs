@@ -2604,7 +2604,6 @@ func TestOpsGenerateHelmValuesMultiNodeExternalISCSI(t *testing.T) {
 		"--replication-factor", "3",
 		"--ack-profile", "sync-quorum",
 		"--chap-secret", "fixed-chap-secret",
-		"--stage2-multipath",
 	}, &stdout, &stderr)
 	if code != ops.VolumeStatusExitOK {
 		t.Fatalf("exit=%d stderr=%s stdout=%s", code, stderr.String(), stdout.String())
