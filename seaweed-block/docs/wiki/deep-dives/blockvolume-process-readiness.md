@@ -70,18 +70,27 @@ flowchart TD
   B --> C[start status endpoint if configured]
   C --> D{durable-root set?}
   D -->|no| M[memback provider]
-  D -->|yes| E[BlockLocalReadiness awaiting durable recovery]
+  D -->|yes| E[BlockLocalReadiness awaiting durable recovery; AwaitReplicationPublication]
   E --> F[EnsureStorage]
   F --> G[RecoverVolume]
   G -->|ok| H[ClearLocalReadinessBlock]
   G -->|fault| I[BlockLocalReadiness with evidence]
   I --> J[wait faulted; diagnostics only]
-  H --> K[start ready assignment loop]
+  H --> P[replica listener, epoch table, SetSelfFence]
+  P --> Q[SetReplicationVolume: publish, replay a deferred assignment]
+  Q --> K[start ready assignment loop]
   M --> K
   K --> L[assignment received]
   L -->|local readiness allowed| R[apply assignment to adapter/frontend]
   L -->|blocked| N[do not apply assignment]
 ```
+
+With `--durable-root`, local readiness stays blocked after a clean recovery
+until `SetReplicationVolume` publishes the replication volume (reason
+`awaiting replication publication`). The publication is refused, and the
+process exits with `replication_publish_failed`, unless the executor choice,
+the epoch table and the self fence are installed. An assignment received
+before it is deferred and applied at the publication.
 
 ## Assignment Consumption
 
@@ -95,6 +104,7 @@ sequenceDiagram
   BM->>BV: assignment primary r1 epoch N
   BV->>BV: check local readiness block
   alt readiness allowed
+    BV->>BV: replicated primary: write the epoch-start entry (WriteEpochStart)
     BV->>AD: apply assignment
     AD-->>ST: frontend primary ready
   else readiness blocked
@@ -103,12 +113,20 @@ sequenceDiagram
   end
 ```
 
+A primary with peers writes one entry of its own epoch (LBA 0 rewritten with
+its current bytes) before the adapter sees the assignment. It is skipped when
+the store holds no entry or the epoch already has one. Every guest Sync covers
+that entry, so in `sync_all` and `sync_quorum` none is acknowledged until the
+entry is on K replicas. If the entry cannot be written, the assignment is not
+applied and is retried every 2 s.
+
 ## Code Map
 
 | Responsibility | Code |
 |---|---|
 | flag parsing and daemon wiring | `cmd/blockvolume/main.go` |
-| local readiness block/clear | `core/host/volume/host.go` (`BlockLocalReadiness`, `ClearLocalReadinessBlock`) |
+| local readiness block/clear | `core/host/volume/host.go` (`BlockLocalReadiness`, `ClearLocalReadinessBlock`, `AwaitReplicationPublication`, `SetReplicationVolume`) |
+| epoch-start entry | `core/replication/volume.go` (`WriteEpochStart`) |
 | assignment handling | `core/host/volume/subscribe.go`, `host.go` |
 | status endpoint | `core/host/volume/status_server.go` |
 | durable provider | `core/frontend/durable/provider.go` |

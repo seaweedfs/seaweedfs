@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -375,6 +376,11 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	// manifests, and filer.CreateEntry deletes the chunks the list drops. A
 	// transactional create keeps only manifests of the entry its lookup
 	// returned, since another filer's entry may be deleted before the commit.
+	// Refused before the fold: filer.CreateEntry would refuse the name after
+	// it, leaving the manifest the fold wrote unreferenced.
+	if newEntry.FullPath.IsLongerFileName(so.MaxFileNameLength) {
+		return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrEntryNameTooLong.Error(), ErrorCode: filerErrorCode(filer_pb.ErrEntryNameTooLong)}, nil
+	}
 	replaced := existing
 	if replaced == nil && !transactional && len(req.Entry.GetChunks()) >= filer.SmallChunkManifestBatch {
 		if current, findErr := fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath); findErr == nil {
@@ -600,10 +606,29 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 		}
 	}
 
-	// lock_key's ancestors, shared, hold off a rename or delete of a directory
-	// above the object while its entries are checked and changed.
+	// Resolving manifests of discarded upload attempts can require volume
+	// reads. Run that cleanup after recording the result and unlocking, even
+	// if a later mutation failed after removing the upload.
+	var afterUnlock []func()
+	defer func() {
+		for _, cleanup := range afterUnlock {
+			cleanup()
+		}
+	}()
+	// Lock the upload and object together in path order. CreateEntry takes
+	// the upload lock shared as an ancestor of each part, so a late retry
+	// cannot land between listing and deleting the children.
+	var uploadPath util.FullPath
+	for _, m := range req.Mutations {
+		if len(m.GetMultipartParts()) != 0 && m.Type == filer_pb.ObjectMutation_DELETE && m.IsRecursive && !m.IsDeleteData {
+			if uploadPath != "" {
+				return &filer_pb.ObjectTransactionResponse{Error: "multiple multipart removals"}, nil
+			}
+			uploadPath = util.NewFullPath(m.Directory, m.Name)
+		}
+	}
 	lockPath := util.FullPath(req.LockKey)
-	unlock, _ := fs.lockEntryWrite("ObjectTransaction", lockPath)
+	unlock, _ := filer.LockEntryPaths(fs.entryLockTable, "ObjectTransaction", uploadPath, lockPath)
 	defer unlock()
 
 	// Under the same lock the first application committed with, a failover
@@ -690,7 +715,11 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 	}
 
 	for i, m := range req.Mutations {
-		if code, err := fs.checkMutationCondition(ctx, m); err != nil {
+		var removal *filer_pb.ObjectMutation
+		if i+1 < len(req.Mutations) {
+			removal = req.Mutations[i+1]
+		}
+		if code, err := fs.checkMutationCondition(ctx, m, removal, lockPath, req.IsFromOtherCluster, req.Signatures); err != nil {
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s mutation %d condition lookup: %v", lockPath, i, err)
 			resp.Error = fmt.Sprintf("mutation %d: %v", i, err)
 			failed := int32(i)
@@ -704,7 +733,11 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 			resp.FailedMutation = &failed
 			return resp, nil
 		}
-		if err := fs.applyObjectMutation(ctx, m, req.IsFromOtherCluster, req.Signatures); err != nil {
+		cleanup, err := fs.applyObjectMutation(ctx, m, req.IsFromOtherCluster, req.Signatures)
+		if cleanup != nil {
+			afterUnlock = append(afterUnlock, cleanup)
+		}
+		if err != nil {
 			glog.V(2).InfofCtx(ctx, "ObjectTransaction %s mutation %d (%v): %v", lockPath, i, m.Type, err)
 			resp.Error = fmt.Sprintf("mutation %d: %v", i, err)
 			resp.ErrorCode = filerErrorCode(err)
@@ -725,7 +758,7 @@ func (fs *FilerServer) ObjectTransaction(ctx context.Context, req *filer_pb.Obje
 // (the PUT's entry path, else directory/name). Unlike the request-level
 // condition there is no alt-key fallback: a mutation guard names the exact entry
 // it guards.
-func (fs *FilerServer) checkMutationCondition(ctx context.Context, m *filer_pb.ObjectMutation) (filer_pb.FilerError, error) {
+func (fs *FilerServer) checkMutationCondition(ctx context.Context, m, removal *filer_pb.ObjectMutation, lockPath util.FullPath, fromOtherCluster bool, signatures []int32) (filer_pb.FilerError, error) {
 	if !conditionIsSet(m.Condition) {
 		return filer_pb.FilerError_OK, nil
 	}
@@ -746,6 +779,123 @@ func (fs *FilerServer) checkMutationCondition(ctx context.Context, m *filer_pb.O
 	}
 	if !writeConditionSatisfied(m.Condition, current) {
 		return filer_pb.FilerError_PRECONDITION_FAILED, nil
+	}
+	if m.Type == filer_pb.ObjectMutation_PUT && m.Entry != nil && len(removal.GetMultipartParts()) > 0 &&
+		removal.Type == filer_pb.ObjectMutation_DELETE && util.NewFullPath(removal.Directory, removal.Name) == target {
+		return fs.reserveMultipartUpload(ctx, current, m, removal, lockPath, fromOtherCluster, signatures)
+	}
+	return filer_pb.FilerError_OK, nil
+}
+
+// Completion can fold the same data into fresh manifests on retry. Compare
+// the underlying chunk IDs, not the ETag (a retry of UploadPart can have
+// the same ETag but different chunks). Also verify any still-present selected
+// part attempts match those stored chunks so a retry cannot pass mismatched
+// MultipartParts and free the live object's chunks.
+func (fs *FilerServer) sameMultipartData(ctx context.Context, stored *filer.Entry, retry *filer_pb.Entry, uploadDir util.FullPath, selectedNames []string) (bool, error) {
+	oldData := stored.Chunks
+	newData := retry.Chunks
+	if filer.HasChunkManifest(oldData) || filer.HasChunkManifest(newData) {
+		var err error
+		oldData, _, err = filer.ResolveChunkManifest(ctx, fs.lookupFileId, oldData, 0, math.MaxInt64, fs.filer.MasterClient, true)
+		if err != nil {
+			return false, err
+		}
+		newData, _, err = filer.ResolveChunkManifest(ctx, fs.lookupFileId, newData, 0, math.MaxInt64, fs.filer.MasterClient, true)
+		if err != nil {
+			return false, err
+		}
+	}
+	if !chunkFidsEqual(&filer.Entry{Chunks: oldData}, filer_pb.FileIdsString(newData)) {
+		return false, nil
+	}
+	oldFids := make(map[string]struct{}, len(oldData))
+	for _, chunk := range oldData {
+		oldFids[chunk.GetFileIdString()] = struct{}{}
+	}
+	for _, name := range selectedNames {
+		part, err := fs.filer.Store.FindEntry(ctx, uploadDir.Child(name))
+		if err == filer_pb.ErrNotFound {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		partChunks := part.GetChunks()
+		if len(partChunks) == 0 {
+			continue
+		}
+		if filer.HasChunkManifest(partChunks) {
+			partChunks, _, err = filer.ResolveChunkManifest(ctx, fs.lookupFileId, partChunks, 0, math.MaxInt64, fs.filer.MasterClient, true)
+			if err != nil {
+				return false, err
+			}
+		}
+		for _, chunk := range partChunks {
+			if _, ok := oldFids[chunk.GetFileIdString()]; !ok {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+// A PUT can survive an error, even if upload removal never starts. Reject
+// a competing selection while that entry holds the upload's chunks. The
+// null slot is known; remember the generated version name before writing it
+// so that even a noncurrent version is found without scanning the bucket.
+func (fs *FilerServer) reserveMultipartUpload(ctx context.Context, upload *filer.Entry, put, removal *filer_pb.ObjectMutation, lockPath util.FullPath, fromOtherCluster bool, signatures []int32) (filer_pb.FilerError, error) {
+	// A late part write can recreate a bare directory, not an upload.
+	if upload == nil || len(upload.Extended[s3_constants.ExtMultipartObjectKey]) == 0 {
+		return filer_pb.FilerError_PRECONDITION_FAILED, nil
+	}
+	if _, err := filer.ParseSelectedMultipartParts(removal.MultipartParts); err != nil {
+		return filer_pb.FilerError_OK, err
+	}
+	object := util.NewFullPath(put.Directory, put.Entry.Name)
+	versioned := object != lockPath && strings.HasSuffix(put.Directory, s3_constants.VersionsFolder)
+	if versioned {
+		object = util.FullPath(strings.TrimSuffix(put.Directory, s3_constants.VersionsFolder))
+	}
+	id := removal.Name
+	targets := []util.FullPath{object}
+	if prior := string(upload.Extended[s3_constants.ExtMultipartCommitTarget]); strings.HasPrefix(prior, "v_") && !strings.Contains(prior, "/") {
+		targets = append(targets, (object + s3_constants.VersionsFolder).Child(prior))
+	}
+	for _, target := range targets {
+		entry, err := fs.filer.Store.FindEntry(ctx, target)
+		if err != nil && err != filer_pb.ErrNotFound {
+			return filer_pb.FilerError_OK, err
+		}
+		if entry != nil && string(entry.Extended[s3_constants.SeaweedFSUploadId]) == id {
+			// Suspended completion can leave a null version hidden behind
+			// the previous latest pointer if removing the upload fails.
+			// Let the same selection finish, never a competing selection.
+			if !versioned && target == object &&
+				string(entry.Extended[s3_constants.ExtVersionIdKey]) == "null" &&
+				string(put.Entry.Extended[s3_constants.ExtVersionIdKey]) == "null" &&
+				string(put.Entry.Extended[s3_constants.SeaweedFSUploadId]) == id {
+				same, err := fs.sameMultipartData(ctx, entry, put.Entry, upload.FullPath, removal.MultipartParts)
+				if err != nil {
+					return filer_pb.FilerError_OK, err
+				}
+				if same {
+					return filer_pb.FilerError_OK, nil
+				}
+			}
+			return filer_pb.FilerError_PRECONDITION_FAILED, nil
+		}
+	}
+	if versioned {
+		updated := upload.ShallowClone()
+		updated.Extended = maps.Clone(upload.Extended)
+		updated.Extended[s3_constants.ExtMultipartCommitTarget] = []byte(put.Entry.Name)
+		fs.filer.StampEntryCommitTsNs(updated)
+		if err := fs.filer.UpdateEntry(ctx, upload, updated, fromOtherCluster); err != nil {
+			fs.filer.ReleaseEntryCommitTsNs(updated.CommitTsNs)
+			return filer_pb.FilerError_OK, err
+		}
+		fs.filer.NotifyUpdateEvent(ctx, upload, updated, false, fromOtherCluster, signatures)
 	}
 	return filer_pb.FilerError_OK, nil
 }
@@ -914,27 +1064,33 @@ func (fs *FilerServer) applyStorageDefaultsToEntry(ctx context.Context, entry *f
 // (chunks resolved); mutations here are metadata-scoped. A DELETE of an absent
 // entry and a PATCH of an absent entry are no-ops, so transactions are
 // idempotent on replay.
-func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.ObjectMutation, fromOtherCluster bool, signatures []int32) error {
+func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.ObjectMutation, fromOtherCluster bool, signatures []int32) (func(), error) {
 	switch m.Type {
 	case filer_pb.ObjectMutation_PUT:
 		if m.Entry == nil {
-			return fmt.Errorf("PUT requires an entry")
+			return nil, fmt.Errorf("PUT requires an entry")
 		}
 		newEntry := filer.FromPbEntry(m.Directory, m.Entry)
 		so, err := fs.applyStorageDefaultsToEntry(ctx, newEntry)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		return fs.filer.CreateEntry(ctx, newEntry, nil, false, fromOtherCluster, signatures, false, so.MaxFileNameLength)
+		return nil, fs.filer.CreateEntry(ctx, newEntry, nil, false, fromOtherCluster, signatures, false, so.MaxFileNameLength)
 
 	case filer_pb.ObjectMutation_DELETE:
 		fullpath := util.NewFullPath(m.Directory, m.Name)
 		if m.KeepRemoteObject {
 			ctx = filer.WithKeepRemoteObject(ctx)
 		}
-		err := fs.filer.DeleteEntryMetaAndData(ctx, fullpath, m.IsRecursive, false, m.IsDeleteData, fromOtherCluster, signatures, time.Time{})
+		var cleanup func()
+		var err error
+		if m.IsRecursive && !m.IsDeleteData && len(m.MultipartParts) > 0 {
+			cleanup, err = fs.filer.DeleteMultipartUpload(ctx, fullpath, m.MultipartParts, fromOtherCluster, signatures)
+		} else {
+			err = fs.filer.DeleteEntryMetaAndData(ctx, fullpath, m.IsRecursive, false, m.IsDeleteData, fromOtherCluster, signatures, time.Time{})
+		}
 		if err != nil && err != filer_pb.ErrNotFound {
-			return err
+			return cleanup, err
 		}
 		if m.RemoveEmptyParent {
 			// A parent that exists only to hold this child (e.g. a .versions/
@@ -947,16 +1103,16 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 				glog.V(1).InfofCtx(ctx, "remove empty parent %s: %v", m.Directory, parentErr)
 			}
 		}
-		return nil
+		return cleanup, nil
 
 	case filer_pb.ObjectMutation_PATCH_EXTENDED:
 		fullpath := util.NewFullPath(m.Directory, m.Name)
 		oldEntry, err := fs.filer.FindEntry(ctx, fullpath)
 		if err == filer_pb.ErrNotFound {
-			return nil
+			return nil, nil
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		// Patch a copy so oldEntry still reflects the pre-update state for the
 		// metadata notification's diff.
@@ -985,18 +1141,18 @@ func (fs *FilerServer) applyObjectMutation(ctx context.Context, m *filer_pb.Obje
 		fs.filer.StampEntryCommitTsNs(newEntry)
 		if err := fs.filer.UpdateEntry(ctx, oldEntry, newEntry, fromOtherCluster); err != nil {
 			fs.filer.ReleaseEntryCommitTsNs(newEntry.CommitTsNs)
-			return err
+			return nil, err
 		}
 		// Emit the metadata event so the update replicates and subscribers see it,
 		// matching the UpdateEntry handler.
 		fs.filer.NotifyUpdateEvent(ctx, oldEntry, newEntry, true, fromOtherCluster, signatures)
-		return nil
+		return nil, nil
 
 	case filer_pb.ObjectMutation_RECOMPUTE_LATEST:
-		return fs.applyRecomputeLatest(ctx, m, fromOtherCluster, signatures)
+		return nil, fs.applyRecomputeLatest(ctx, m, fromOtherCluster, signatures)
 
 	default:
-		return fmt.Errorf("unknown mutation type %v", m.Type)
+		return nil, fmt.Errorf("unknown mutation type %v", m.Type)
 	}
 }
 
@@ -1460,23 +1616,17 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 	}
 	garbage = append(garbage, coveredChunks...)
 
+	// A read-only path has no storage option to fold into. A flat list, like
+	// a failed fold, is still a correct entry, and the store rejects it by
+	// name if it cannot hold one this size.
 	if newEntry.Attributes != nil {
-		so, _ := fs.detectStorageOption(ctx, fullpath,
-			"",
-			"",
-			newEntry.Attributes.TtlSec,
-			"",
-			"",
-			"",
-			"",
-		) // ignore readonly error for capacity needed to manifestize
-		// A failed fold leaves a flat list, which is still a correct entry --
-		// and the store rejects it by name if it cannot hold one this size.
-		folded, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, chunks)
-		if manifestErr != nil {
-			glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", fullpath, manifestErr)
+		if so, soErr := fs.detectStorageOption(ctx, fullpath, "", "", newEntry.Attributes.TtlSec, "", "", "", ""); soErr == nil {
+			folded, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, chunks)
+			if manifestErr != nil {
+				glog.V(0).InfofCtx(ctx, "MaybeManifestize %s: %v", fullpath, manifestErr)
+			}
+			chunks = folded
 		}
-		chunks = folded
 	}
 
 	chunks = append(manifestChunks, chunks...)
