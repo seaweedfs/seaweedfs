@@ -163,7 +163,7 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 
 	// 1. A volume with a committed image: baseline written, one cut, one
 	// snapshot (the restore source).
-	env.writeCutCrashImage(t, 'A')
+	e9WriteBaseline(t, env, 'A', time.Now().Add(e9BaselineBound))
 	snaps0 := snapList()
 	baseCut := e9Handle(t, status, "/chunk/cut", map[string]any{"volumeID": "v1", "timeoutMs": e9Window.Milliseconds()})
 	if baseCut.status != http.StatusOK {
@@ -992,13 +992,19 @@ func e9HandleBy(t *testing.T, addr, route string, body map[string]any, deadline 
 }
 
 // e9GuestLoad writes 4 KiB blocks over NVMe/TCP for d, a flush after every
-// 8 writes, and summarises each command's latency. A command that does not
-// answer within e9IOBound ends the load (its connection is unusable).
+// 8 writes, and summarises each command's latency. One absolute deadline,
+// d from the start, bounds all of it: the dial and the queues' handshake
+// end by it, and each command by the earlier of its e9IOBound and it. A
+// command that does not answer within e9IOBound ends the load (its
+// connection is unusable); one the deadline ends is late.
 func e9GuestLoad(t *testing.T, env *handoffEnv, d time.Duration, img byte) string {
 	t.Helper()
-	c := dialNVMe(t, env.hosts["s1"].nvme, plannedHandoffNQN)
-	defer c.close()
 	deadline := time.Now().Add(d)
+	c, err := e9DialNVMe(env.hosts["s1"].nvme, plannedHandoffNQN, func(net.Conn) {}, deadline)
+	if err != nil {
+		t.Fatalf("guest load: connect by its deadline: %v", err)
+	}
+	defer c.close()
 	e9LoadBound(c, deadline)
 	write := func(n int) error {
 		ch, i := (n/cutCrashPer)%cutCrashChunks, n%cutCrashPer
@@ -1006,14 +1012,45 @@ func e9GuestLoad(t *testing.T, env *handoffEnv, d time.Duration, img byte) strin
 		return c.tryWrite(lba, cutCrashBlock(img, lba))
 	}
 	r := e9RunLoad(deadline, time.Now, time.Sleep, write, c.tryFlush)
-	return fmt.Sprintf("guest load %s: writes %s; flushes %s; errors %d (timeouts %d) first error %v; late %d",
+	return fmt.Sprintf("guest load %s: writes %s; flushes %s; errors %d (timeouts %d) first error %v; late or ended by the deadline %d",
 		d, e9Latency(r.writes), e9Latency(r.flushes), r.errs, r.timeouts, r.firstErr, r.late)
 }
 
 // e9LoadBound sets the guest load's command bound on c: each command's
-// own deadline is e9IOBound (ioCmd), not the 60 s default.
+// socket deadline is the earlier of e9IOBound from the command (ioCmd, not
+// the 60 s default) and the load's absolute deadline.
 func e9LoadBound(c *nvmeInitiator, deadline time.Time) {
 	c.ioBound = e9IOBound
+	c.ioDeadline = deadline
+}
+
+// e9BaselineBound bounds the baseline write (setup): the dial, every
+// write's tries and the flush end by one absolute deadline this far on.
+// The shared writeCutCrashImage has no such end: two 5 s dials with a 60 s
+// handshake deadline each, then 3072 writes and a flush, each retried up
+// to nvmeHostMaxRetries (5) times on a retryable status with a fresh 60 s
+// socket deadline per try: 2 x 65 s + 3073 x 6 x 60 s, about 307 h.
+const e9BaselineBound = 5 * time.Minute
+
+// e9WriteBaseline writes image img (the cut-crash image: 48 chunks of 64
+// blocks) and flushes it, as writeCutCrashImage does (each command retried
+// as the Linux host retries it), under one absolute deadline: every try's
+// socket deadline is the earlier of its own 60 s and the deadline, so a
+// try at or past it times out at once and fails the test as setup.
+func e9WriteBaseline(t *testing.T, env *handoffEnv, img byte, deadline time.Time) {
+	t.Helper()
+	c, err := e9DialNVMe(env.hosts["s1"].nvme, plannedHandoffNQN, func(net.Conn) {}, deadline)
+	if err != nil {
+		t.Fatalf("baseline write: connect by its deadline: %v", err)
+	}
+	defer c.close()
+	for ch := 0; ch < cutCrashChunks; ch++ {
+		for i := 0; i < cutCrashPer; i++ {
+			lba := uint64(ch*ladderChunkBlocks + i)
+			c.write(t, lba, cutCrashBlock(img, lba))
+		}
+	}
+	c.flush(t)
 }
 
 func e9Latency(ds []time.Duration) string {

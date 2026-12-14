@@ -53,8 +53,50 @@ type e9Wait struct {
 }
 
 var e9WaitInventory = map[string]e9Wait{
+	// Setup: the cluster, the holder and the fault, around the measured
+	// steps. A timeout fails the test before or outside a verdict.
+	"TestE9RackOutageOnAReleasedStore -> startWorkspaceWeedWith": {e9Setup,
+		"before step 1: up to 3 starts x (master listening 20 s + filer listening 30 s + an assign probe 60 s, its last put 5 s, + 0.5 s) + 2 discards x 5 processes x 5 s: about 6.6 min"},
+	"TestE9RackOutageOnAReleasedStore -> startHandoffEnvOnCluster": {e9Setup,
+		"before step 1: 3 binary builds x (2 min + 5 s WaitDelay; none with prebuilt binaries) + blockmaster's start line 30 s + one 'ops workspace show' 150 s + 5 s + the layout id 60 s + one 10 s try + 0.5 s: about 10.5 min"},
+	"TestE9RackOutageOnAReleasedStore -> start": {e9Setup,
+		"no wait while the test runs: the holder's 5 s WaitDelay and its cleanup's 10 s (then the reap, at most 15 min or the test's deadline) apply when the test ends"},
+	"TestE9RackOutageOnAReleasedStore -> adopt": {e9Setup,
+		"before step 1: the adoption line 60 s + a healthy primary 60 s (5 s reads, 1 s apart: at most 66 s) + the frontend ready 60 s (2 s reads: at most 63 s): about 189 s"},
+	"e9WriteBaseline -> write": {e9Setup,
+		"step 1's baseline image, before any answer is judged: one absolute deadline (e9BaselineBound, 5 min) for the dial, all 3072 writes and every retry; each try's socket deadline is the earlier of 60 s and it"},
+	"e9WriteBaseline -> flush": {e9Setup, "under the same e9BaselineBound deadline as the baseline's writes"},
+	"TestE9RackOutageOnAReleasedStore -> AwaitMasterSettled": {e9Setup,
+		"step 3, before and after the stop, before the witness: 60 s absolute each (BoundedPoll); each request ends by the earlier of 5 s and that deadline"},
+	"TestE9RackOutageOnAReleasedStore -> stopProc": {e9Setup, "step 3, the fault itself: 10 s for the killed volume server to exit"},
+
+	// Bounded: ends by the step's one absolute deadline.
+	"e9DialNVMe: SetDeadline": {e9Bounded, "the caller's absolute deadline (the write probe's, the guest load's, the baseline's) on both queues' dial and handshake"},
+	"e9WriteProbeAt -> tryWrite": {e9Bounded,
+		"the probe's deadline (ioDeadline from e9DialNVMe): the earlier of 60 s and it; an answer observed after it is late"},
+	"write -> tryWrite": {e9Bounded,
+		"e9GuestLoad's write: the earlier of e9IOBound (20 s) and the load's absolute deadline (e9LoadBound); a result observed after it, or a timeout at it, is late"},
+	"e9GuestLoad -> tryFlush": {e9Bounded, "as the guest load's writes: the earlier of e9IOBound and the load's deadline"},
+	"e9CLIBy -> runCLI": {e9Bounded,
+		"the step's absolute deadline on the CLI's context, + up to 5 s WaitDelay for its pipes after the kill; an answer observed after the deadline is no_answer (e9Now)"},
+
+	// Deciding: an assertion reads the answer; its time is not asserted.
+	"head -> command": {e9Deciding,
+		"150 s + 5 s WaitDelay per 'ops chunk show'; HEAD is asserted at steps 1, 7 (before and after the detach), 8 and 11; no answer fails the test"},
+	"e9SnapshotRoot -> snapshots": {e9Deciding,
+		"150 s + 5 s WaitDelay per 'ops chunk snapshots'; the baseline root and step 8's root are compared; no answer fails the test"},
+	"e9SnapshotDependents -> snapshots": {e9Deciding,
+		"150 s + 5 s WaitDelay; step 6 asserts the pending target among the dependents (step 12 only logs them); no answer fails the test"},
+	"e9SnapshotListed -> snapshots": {e9Deciding,
+		"150 s + 5 s WaitDelay; step 10 asserts the resumed snapshot listed; no answer fails the test"},
+	"e9WrittenLSN: http.Client.Timeout": {e9Deciding,
+		"30 s for the whole request and body; step 7's read sets the position step 11 asserts (step 3's is logged only); no answer fails the test; read later it can only be higher, a stricter floor"},
+
+	// Diagnostic: printed only.
 	"snapList: context.WithTimeout": {e9Diagnostic, "1 min per listing, + the CLI's 5 s WaitDelay; printed in the step logs only"},
 	"snapList -> listSnapshots":     {e9Diagnostic, "runCLI under snapList's 1 min context, + 5 s WaitDelay; printed in the step logs only"},
+	"e9Orphans -> run": {e9Diagnostic,
+		"150 s + 5 s WaitDelay ('ops chunk verify --orphans --timeout 2m'); the orphan counts of steps 1 and 8 are printed only"},
 }
 
 // e9ReachedWaits lists the inventory keys of the waits the E9 files reach,

@@ -221,7 +221,8 @@ func e9RepeatWithin(deadline time.Time, every time.Duration, now func() time.Tim
 
 // e9LoadResult is what a guest load observed: the latency samples of the
 // writes and flushes that succeeded, the errors (timeouts among them), and
-// the results observed after the load's deadline (late: not samples).
+// the late results (observed after the load's deadline, or ended by it):
+// neither samples nor errors.
 type e9LoadResult struct {
 	writes, flushes      []time.Duration
 	errs, timeouts, late int
@@ -233,18 +234,27 @@ type e9LoadResult struct {
 // result observed after the deadline, ends the load.
 func e9RunLoad(deadline time.Time, now func() time.Time, sleep func(time.Duration), write func(n int) error, flush func() error) e9LoadResult {
 	var res e9LoadResult
-	// op runs f and says how long it took and whether its result was
-	// observed after the deadline (late: never a latency sample).
+	timeout := func(err error) bool {
+		var ne interface{ Timeout() bool }
+		return errors.As(err, &ne) && ne.Timeout()
+	}
+	// op runs f and says how long it took and whether its result is late:
+	// observed after the deadline, or a timeout observed at it (the
+	// command's socket deadline is the load's deadline, so the load's end
+	// stopped it: unanswered by the end, not the product's timeout). A late
+	// result is never a latency sample nor an error.
 	op := func(f func() error) (time.Duration, bool, error) {
 		start := now()
 		err := f()
 		at := now()
-		return at.Sub(start), at.After(deadline), err
+		late := at.After(deadline) || err != nil && timeout(err) && !at.Before(deadline)
+		return at.Sub(start), late, err
 	}
 	// No command is dispatched at or after the deadline, checked at its
-	// dispatch; a command dispatched in time has its own ioBound, and its
-	// outcome is always recorded (the poll is handed its dispatch time, in
-	// time): a sample, an error, or late.
+	// dispatch; a command dispatched in time ends by the earlier of its
+	// e9IOBound and the deadline (e9LoadBound), and its outcome is always
+	// recorded (the poll is handed its dispatch time, in time): a sample,
+	// an error, or late.
 	n := 0
 	weedtest.BoundedPoll(deadline, now, sleep, func(time.Time) (time.Time, func() (bool, time.Duration)) {
 		dispatched := now()
@@ -263,17 +273,16 @@ func e9RunLoad(deadline time.Time, now func() time.Time, sleep func(time.Duratio
 		}
 		n++
 		return dispatched, func() (bool, time.Duration) {
-			if err == nil && late {
+			if late {
 				res.late++
-				return true, 0 // observed after the load's end
+				return true, 0 // observed after the load's end, or ended by it
 			}
 			if err != nil {
 				res.errs++
 				if res.firstErr == nil {
 					res.firstErr = err
 				}
-				var ne interface{ Timeout() bool }
-				if errors.As(err, &ne) && ne.Timeout() {
+				if timeout(err) {
 					res.timeouts++
 					return true, 0 // the connection is unusable
 				}
