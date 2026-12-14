@@ -185,3 +185,23 @@ func TestNodeStateStoreARecordOwnsItsStagingPath(t *testing.T) {
 		t.Fatal("an unreadable record was skipped when looking for a path's owner")
 	}
 }
+
+func TestNodeStateStoreComparesCleanStagingPaths(t *testing.T) {
+	st, err := newNodeStateStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1 := testRecord("v1")
+	v1.StagingPath = "/staging/v1/"
+	if err := st.write(v1); err != nil {
+		t.Fatal(err)
+	}
+	if owner, err := st.volumeAtStagingPath("/staging/v1"); owner != "v1" || err != nil {
+		t.Fatalf("owner of /staging/v1: %q err=%v, want v1", owner, err)
+	}
+	v2 := testRecord("v2")
+	v2.StagingPath = "/staging/x/../v1/."
+	if err := st.write(v2); err == nil {
+		t.Fatal("a second volume's record took a recorded staging path spelled differently")
+	}
+}
