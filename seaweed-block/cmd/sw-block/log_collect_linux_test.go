@@ -576,6 +576,70 @@ func TestLogCollectUnmaskableEnvironmentCredentialWithholdsEveryArtifact(t *test
 	}
 }
 
+// A refused environment credential is named to the operator on stderr, never
+// in the bundle: the name is quoted and redacted like the skipped list, so a
+// name that holds another entry's credential shows only the marker.
+func TestLogCollectNamesAnUnmaskableEnvironmentCredentialOnStderr(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	product := filepath.Join(t.TempDir(), "blockvolume")
+	if err := os.Symlink(exe, product); err != nil {
+		t.Fatal(err)
+	}
+	const token = "Zq9planted7731value"
+	nested := "SW_BLOCK_" + token + "_SECRET"
+	child := exec.Command(product, "-test.run=^TestLogCollectArgumentHelper$", "--", "--iscsi-chap-username", "u1")
+	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1", "SW_BLOCK_ISCSI_CHAP_SECRET=true",
+		"SW_BLOCK_TOKEN="+token, nested+"=86420")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForProcessArg(t, child.Process.Pid, "--iscsi-chap-username")
+	addr, closeMaster := startInspectionMaster(t)
+	dir := t.TempDir()
+	bundle := filepath.Join(dir, "bundle")
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-c", fmt.Sprintf("log.collect -out '%s' -pid %d", bundle, child.Process.Pid)}, &out, &errout)
+	closeMaster()
+	_ = child.Process.Kill()
+	_ = child.Wait()
+	if code != 3 || !strings.Contains(out.String(), "redaction not proven") {
+		t.Fatalf("exit %d %q %s", code, &out, &errout)
+	}
+	stderr := errout.String()
+	pid := strconv.Itoa(child.Process.Pid)
+	for _, want := range []string{
+		"process " + pid + `: environment entry "SW_BLOCK_ISCSI_CHAP_SECRET" cannot be masked`,
+		"process " + pid + `: environment entry "SW_BLOCK_` + bundleRedacted + `_SECRET" cannot be masked`,
+	} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, stderr)
+		}
+	}
+	for _, leak := range []string{token, "86420"} {
+		if strings.Contains(stderr, leak) {
+			t.Errorf("stderr holds %q:\n%s", leak, stderr)
+		}
+	}
+	entries, err := os.ReadDir(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(bundle, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, leak := range []string{"SW_BLOCK_ISCSI_CHAP_SECRET", "SW_BLOCK_TOKEN", token, "86420"} {
+			if strings.Contains(string(data), leak) {
+				t.Errorf("%s holds %q", e.Name(), leak)
+			}
+		}
+	}
+}
+
 // Environment credentials whose JSON exceeds the source bound (each '<' is
 // written as six bytes) are not discovered whole: that source is unproven
 // and the manifest is still written, marked not proven.
