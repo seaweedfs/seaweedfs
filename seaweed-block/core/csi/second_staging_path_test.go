@@ -2,6 +2,7 @@ package csi
 
 import (
 	"context"
+	"errors"
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -71,18 +72,16 @@ func TestStageOfAReplicatedVolumeAtANewPathAfterTheOldOneIsUnmounted(t *testing.
 
 // A fresh stage of a replicated volume never drops an existing session or
 // path for its target, whatever made it (an earlier stage the restarted plugin
-// no longer remembers, a hand-made connect, a stage at the same or another
-// portal): it refuses with nothing logged out or disconnected.
+// no longer remembers, a hand-made connect): one to another replica refuses
+// the stage with nothing logged out or disconnected.
 func TestFreshStageOfAReplicatedVolumeWithALeftoverPathIsRefused(t *testing.T) {
 	for _, c := range []struct {
 		name, proto, leftover string
 		restart               bool
 	}{
 		{"nvme other replica after restart", transportNVMe, "127.0.0.1:4420", true},
-		{"nvme same replica after restart", transportNVMe, "127.0.0.1:4421", true},
 		{"iscsi other replica after restart", transportISCSI, "127.0.0.1:3260", true},
-		{"iscsi same replica after restart", transportISCSI, "127.0.0.1:3261", true},
-		{"nvme hand-made path, nothing staged", transportNVMe, "127.0.0.1:4420", false},
+		{"nvme hand-made path to another replica, nothing staged", transportNVMe, "127.0.0.1:4420", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ns, mi, mn, mm, a, target := mountedReplicatedFixture(t, c.proto, "3")
@@ -110,4 +109,50 @@ func TestFreshStageOfAReplicatedVolumeWithALeftoverPathIsRefused(t *testing.T) {
 			assertNoPathChange(t, append(mi.calls, mn.calls...))
 		})
 	}
+}
+
+// A session or path to exactly the target address is reused, not refused and
+// not dropped: a kubelet retry after a stage that connected and then failed
+// (here: the mount failed, or the plugin died before its cleanup) succeeds.
+func TestRetryOfAReplicatedStageReusesItsOwnSessionOrPath(t *testing.T) {
+	for _, proto := range []string{transportNVMe, transportISCSI} {
+		t.Run(proto+" mount failed", func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			ns := newTestNodeWithNVMe(mi, mn, mm)
+			req := replicatedStageRequest(t, proto)
+			mm.formatAndMountErr = errors.New("mkfs failed")
+			if _, err := ns.NodeStageVolume(context.Background(), req); err == nil {
+				t.Fatal("first stage: want the mount failure")
+			}
+			mm.formatAndMountErr = nil
+			if _, err := ns.NodeStageVolume(context.Background(), req); err != nil {
+				t.Fatalf("retry after a mount failure: %v (calls %v %v)", err, mi.calls, mn.calls)
+			}
+		})
+		t.Run(proto+" left connected", func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			ns := newTestNodeWithNVMe(mi, mn, mm)
+			req := replicatedStageRequest(t, proto)
+			if proto == transportNVMe {
+				mn.connected["nqn.2026-05.io.seaweedfs:v1"] = true
+				mn.connectedPaths[mockNVMePathKey("nqn.2026-05.io.seaweedfs:v1", FrontendTransportTCP, "127.0.0.1:4421")] = true
+			} else {
+				mi.loggedIn["iqn.2026-05.example.v3:v1@127.0.0.1:3261"] = true
+			}
+			if _, err := ns.NodeStageVolume(context.Background(), req); err != nil {
+				t.Fatalf("stage beside its own session or path: %v (calls %v %v)", err, mi.calls, mn.calls)
+			}
+			assertNoPathChange(t, append(mi.calls, mn.calls...))
+		})
+	}
+}
+
+func replicatedStageRequest(t *testing.T, proto string) *csipb.NodeStageVolumeRequest {
+	pub := map[string]string{"protocol": proto, "nqn": "nqn.2026-05.io.seaweedfs:v1", "nvmeAddr": "127.0.0.1:4421"}
+	if proto == transportISCSI {
+		pub = map[string]string{"protocol": proto, "iqn": "iqn.2026-05.example.v3:v1", "iscsiAddr": "127.0.0.1:3261"}
+	}
+	return &csipb.NodeStageVolumeRequest{
+		VolumeId: "v1", StagingTargetPath: t.TempDir(), VolumeCapability: testVolumeCapability(),
+		VolumeContext: map[string]string{"replicationFactor": "3"}, PublishContext: pub}
 }
