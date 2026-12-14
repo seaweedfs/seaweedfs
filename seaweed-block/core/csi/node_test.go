@@ -1225,8 +1225,12 @@ func TestNodeStage_IdempotentWhenAlreadyMounted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NodeStageVolume: %v", err)
 	}
-	if len(mi.calls) != 0 {
-		t.Fatalf("expected no iscsi calls, got %v", mi.calls)
+	// Listing sessions is read-only: a volume without a known replication
+	// factor is checked for several paths before the retry is accepted.
+	for _, call := range mi.calls {
+		if !strings.HasPrefix(call, "sessionportals:") {
+			t.Fatalf("expected no iscsi calls that change state, got %v", mi.calls)
+		}
 	}
 }
 

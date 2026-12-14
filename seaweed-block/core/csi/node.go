@@ -630,14 +630,16 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 		// failover the guest would continue on the promoted replica as the
 		// same disk. Several paths already joined as one disk are refused,
 		// never changed in place under the mounted workload.
-		if nqn := readTargetFile(stagingPath); nqn != "" {
-			paths, err := s.nvmeUtil.ListPaths(ctx, nqn)
-			if err != nil {
-				return mountedNVMeReconcileOutcome{}, status.Errorf(codes.Internal, "list nvme paths: %v", err)
-			}
-			if len(paths) > 1 {
-				return mountedNVMeReconcileOutcome{}, refuseMountedSeveralPaths(volumeID, replicationFactor, len(paths))
-			}
+		nqn := s.mountedTarget(volumeID, stagingPath, transportNVMe)
+		if nqn == "" {
+			return mountedNVMeReconcileOutcome{}, refuseMountedUnknownTarget(volumeID, replicationFactor)
+		}
+		paths, err := s.nvmeUtil.ListPaths(ctx, nqn)
+		if err != nil {
+			return mountedNVMeReconcileOutcome{}, status.Errorf(codes.Internal, "list nvme paths: %v", err)
+		}
+		if len(paths) > 1 {
+			return mountedNVMeReconcileOutcome{}, refuseMountedSeveralPaths(volumeID, replicationFactor, len(paths))
 		}
 		return mountedNVMeReconcileOutcome{}, nil
 	}

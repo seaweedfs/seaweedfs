@@ -54,9 +54,9 @@ func (s *NodeServer) refuseMountedISCSIWithSeveralSessions(ctx context.Context, 
 	if singleReplicaVolume(replicationFactor) {
 		return nil
 	}
-	iqn := readTargetFile(stagingPath)
+	iqn := s.mountedTarget(volumeID, stagingPath, transportISCSI)
 	if iqn == "" {
-		return nil
+		return refuseMountedUnknownTarget(volumeID, replicationFactor)
 	}
 	sessions, err := s.iscsiUtil.SessionPortals(ctx, iqn)
 	if err != nil {
@@ -66,4 +66,28 @@ func (s *NodeServer) refuseMountedISCSIWithSeveralSessions(ctx context.Context, 
 		return refuseMountedSeveralPaths(volumeID, replicationFactor, len(sessions))
 	}
 	return nil
+}
+
+// mountedTarget is the IQN or NQN a mounted volume was staged with: the
+// retained staged state first, then the staging target marker. Empty when
+// neither proves it.
+func (s *NodeServer) mountedTarget(volumeID, stagingPath, transport string) string {
+	s.stagedMu.Lock()
+	info := s.staged[volumeID]
+	s.stagedMu.Unlock()
+	if info != nil && info.stagingPath == stagingPath {
+		if transport == transportNVMe && info.nqn != "" {
+			return info.nqn
+		}
+		if transport == transportISCSI && info.iqn != "" {
+			return info.iqn
+		}
+	}
+	return readTargetFile(stagingPath)
+}
+
+func refuseMountedUnknownTarget(volumeID, replicationFactor string) error {
+	return status.Errorf(codes.FailedPrecondition,
+		"volume %s (replicationFactor=%q) is mounted but its staged target is not known, so its paths cannot be checked; stop the workload, unstage and restage the volume with one path",
+		volumeID, replicationFactor)
 }
