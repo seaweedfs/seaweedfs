@@ -39,7 +39,8 @@ type ISCSIUtil interface {
 	GetDeviceByIQN(ctx context.Context, iqn, portal string) (string, error)
 	GetMultipathDeviceByIQN(ctx context.Context, iqn string, minPaths int) (string, error)
 	IsLoggedIn(ctx context.Context, iqn, portal string) (bool, error)
-	// SessionPortals lists the portals with a logged-in session for iqn.
+	// SessionPortals lists one entry per session for iqn: its portal when the
+	// session is logged in, "" when it is not or cannot be read.
 	SessionPortals(ctx context.Context, iqn string) ([]string, error)
 	RescanDevice(ctx context.Context, iqn string) error
 }

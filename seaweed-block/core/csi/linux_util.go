@@ -273,7 +273,7 @@ func (r *realISCSIUtil) IsLoggedIn(ctx context.Context, iqn, portal string) (boo
 }
 
 func (r *realISCSIUtil) SessionPortals(ctx context.Context, iqn string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "session")
+	cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "session", "-P", "1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		outStr := string(out)
@@ -288,34 +288,44 @@ func (r *realISCSIUtil) SessionPortals(ctx context.Context, iqn string) ([]strin
 	return iscsiSessionPortals(string(out), iqn), nil
 }
 
-// iscsiSessionPortals parses `iscsiadm -m session` lines such as
-// "tcp: [1] 10.0.0.1:3260,1 iqn.2026-05.example:v1 (non-flash)" and returns
-// the portals (without the portal group tag) whose target is exactly iqn.
+// iscsiSessionPortals parses `iscsiadm -m session -P 1` and returns one entry
+// per session of target iqn: the session's portal (host:port) when it is
+// logged in, else "". A session whose portal or state cannot be read, and a
+// target block with no session, are kept as "", never dropped.
 func iscsiSessionPortals(out, iqn string) []string {
 	var portals []string
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		named := false
-		for _, f := range fields {
-			if f == iqn {
-				named = true
+	inTarget, sawSession := false, false
+	current, portal := -1, ""
+	closeTarget := func() {
+		if inTarget && !sawSession {
+			portals = append(portals, "")
+		}
+	}
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(raw)
+		switch {
+		case strings.HasPrefix(line, "Target:"):
+			closeTarget()
+			fields := strings.Fields(strings.TrimPrefix(line, "Target:"))
+			inTarget = len(fields) > 0 && fields[0] == iqn
+			sawSession, current, portal = false, -1, ""
+		case !inTarget:
+		case strings.HasPrefix(line, "Current Portal:"):
+			sawSession = true
+			portal = strings.TrimSpace(strings.TrimPrefix(line, "Current Portal:"))
+			if k := strings.LastIndex(portal, ","); k >= 0 {
+				portal = portal[:k]
+			}
+			portals = append(portals, "")
+			current = len(portals) - 1
+		case strings.HasPrefix(line, "iSCSI Session State:"):
+			state := strings.TrimSpace(strings.TrimPrefix(line, "iSCSI Session State:"))
+			if current >= 0 && portal != "" && state == "LOGGED_IN" {
+				portals[current] = portal
 			}
 		}
-		if !named {
-			continue
-		}
-		if len(fields) < 4 || fields[3] != iqn {
-			// A session line naming iqn that does not parse is kept as an
-			// unidentified portal, never dropped.
-			portals = append(portals, "")
-			continue
-		}
-		portal := fields[2]
-		if i := strings.LastIndex(portal, ","); i >= 0 {
-			portal = portal[:i]
-		}
-		portals = append(portals, portal)
 	}
+	closeTarget()
 	return portals
 }
 

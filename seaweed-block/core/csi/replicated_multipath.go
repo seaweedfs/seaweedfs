@@ -93,7 +93,7 @@ func (s *NodeServer) checkMountedReplicatedPaths(ctx context.Context, volumeID, 
 		}
 		for _, p := range sessions {
 			if p == "" {
-				return refuseMountedUnprovenInventory(volumeID, replicationFactor, errors.New("an iSCSI session could not be identified"))
+				return refuseMountedUnprovenInventory(volumeID, replicationFactor, errors.New("an iSCSI session is not logged in or could not be identified"))
 			}
 		}
 		paths = len(sessions)
