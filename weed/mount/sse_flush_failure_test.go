@@ -2,6 +2,7 @@ package mount
 
 import (
 	"context"
+	"net/http"
 	"syscall"
 	"testing"
 
@@ -171,6 +172,31 @@ func TestCSISSEInterruptedWriteKeepsStage(t *testing.T) {
 		t.Fatal(st)
 	}
 	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abcdef" {
+		t.Fatalf("published %q", data)
+	}
+}
+
+func TestCSISSERefusedFlushResendsAfterRecovery(t *testing.T) {
+	w, f, g, _, in := newSSEHandle(t)
+	sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	g.mu.Lock()
+	g.failPUT, g.failCode = http.StatusBadRequest, "ExpiredToken"
+	g.mu.Unlock()
+	f.failLookup.Store(true)
+	if sync() == fuse.OK {
+		t.Fatal("refused flush succeeded")
+	}
+	f.failLookup.Store(false)
+	g.mu.Lock()
+	g.failPUT, g.failCode = 0, ""
+	g.mu.Unlock()
+	if st := sync(); st != fuse.OK {
+		t.Fatalf("first flush after the refusal cleared: %v", st)
+	}
+	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abc" {
 		t.Fatalf("published %q", data)
 	}
 }
