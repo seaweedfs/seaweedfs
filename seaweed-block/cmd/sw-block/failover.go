@@ -34,9 +34,10 @@ const failoverUsage = `usage: sw-block ops failover --master ADDR --volume V --t
 The operator's failover of volume V's primary to replica R, for a standalone
 (systemd) deployment. blockmaster decides: when the current primary is
 unreachable it runs the fencing round (every other replica fenced at E+1) and
-moves the line only to a ready replica holding the highest fenced end; a
-reachable primary's move is a planned move under its guard. --target-data
-and --target-ctrl must be blockmaster's record of the replica (its heartbeat);
+moves the line only to a ready replica holding the best fenced log (the latest
+data epoch, then the highest end); a reachable primary's move is a planned
+move under its guard. --target-data and --target-ctrl must be blockmaster's
+record of the replica (its heartbeat);
 other addresses are refused before any round. A refusal publishes no line,
 but a refused fencing round may already have fenced the survivors above the
 line (blockmaster continues the old primary when it answers again).

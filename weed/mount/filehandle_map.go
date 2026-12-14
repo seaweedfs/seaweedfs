@@ -124,6 +124,21 @@ func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *fil
 	return fh, openFh, true, false
 }
 
+// hold opens fh once more if it is still open, so a release meanwhile cannot
+// tear it down; ReleaseHandle of the returned id gives the open back.
+func (i *FileHandleToInode) hold(fh *FileHandle) (FileHandleId, bool) {
+	i.Lock()
+	defer i.Unlock()
+	if i.inode2fh[fh.inode] != fh || fh.counter <= 0 {
+		return 0, false
+	}
+	fh.counter++
+	openFh := FileHandleId(util.RandomUint64())
+	fh.fhs[openFh] = false
+	i.fh2inode[openFh] = fh.inode
+	return openFh, true
+}
+
 func (i *FileHandleToInode) isAppendHandle(openFh FileHandleId) bool {
 	i.RLock()
 	defer i.RUnlock()

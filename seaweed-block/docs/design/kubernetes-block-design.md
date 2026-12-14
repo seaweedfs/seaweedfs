@@ -159,11 +159,15 @@ sequenceDiagram
   Note over M: observation expires after the freshness window
   M->>R2: probe /status and /status/durable (RF=3 gate)
   M->>R3: probe /status and /status/durable
-  M->>M: pick the ready candidate with the highest durable LSN
+  M->>R2: fencing round at N+1: fence, answer (last data epoch, durable LSN)
+  M->>R3: fencing round at N+1: fence, answer (last data epoch, durable LSN)
+  M->>M: pick from the fenced answers the best (last data epoch, durable LSN)
   M->>M: Publisher mints epoch N+1 and persists it
   M->>R2: AssignmentFact: primary at epoch N+1, peers, master's ack profile
   R2->>R2: own --replication-ack is the fact's profile? else not Healthy, status names both
-  R2->>R2: fence own listener, persist epoch floor, open frontend
+  R2->>R2: fence own listener, persist epoch floor
+  R2->>R2: append the epoch-start entry (LBA 0 as an entry of N+1; none on a store with no entry); no Sync acknowledged until it is on K replicas
+  R2->>R2: open frontend
   M->>R3: AssignmentFact: replica at epoch N+1
   R3->>R3: raise epoch floor to N+1
   opt old primary still running

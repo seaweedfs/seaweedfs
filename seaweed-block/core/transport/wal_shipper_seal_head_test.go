@@ -98,7 +98,7 @@ func TestWalShipperSealRefusesBelowAnUnreachableHead(t *testing.T) {
 		t.Fatalf("sealed with cursor %d below a head it could not reach", s.Cursor())
 	}
 	// Not sealed: a later NotifyAppend is not refused as sealed.
-	if err := s.NotifyAppend(1, 2, bytes.Repeat([]byte{2}, 64)); err == ErrWalShipperSessionSealed {
+	if _, err := s.NotifyAppend(1, 2, bytes.Repeat([]byte{2}, 64)); err == ErrWalShipperSessionSealed {
 		t.Fatal("a refused seal left the session sealed")
 	}
 }

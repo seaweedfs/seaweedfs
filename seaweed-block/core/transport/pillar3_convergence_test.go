@@ -199,7 +199,7 @@ func TestPillar3Slice1_ReceiverConvergence_LiveOverwritesBacklog_SameLBAs(t *tes
 		if lsn <= frozenTarget {
 			t.Fatalf("live LSN %d should be > frozenTarget %d", lsn, frozenTarget)
 		}
-		if pushErr := bridge.PushLiveWrite(recovery.ReplicaID(replicaID), lba, lsn, bData); pushErr != nil {
+		if _, pushErr := bridge.PushLiveWrite(recovery.ReplicaID(replicaID), lba, lsn, bData); pushErr != nil {
 			t.Fatalf("PushLiveWrite lba=%d lsn=%d: %v", lba, lsn, pushErr)
 		}
 		bRefs[lba] = bData

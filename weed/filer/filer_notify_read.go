@@ -15,7 +15,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
-	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 type LogFileEntry struct {
@@ -555,7 +554,7 @@ func (c *LogFileEntryCollector) collectMore(v *OrderedLogVisitor) (err error) {
 
 type LogFileQueueIterator struct {
 	q                   *util.Queue[*LogFileEntry]
-	masterClient        *wdclient.MasterClient
+	locator             LogChunkLocator
 	cache               *persistedLogCache
 	startTsNs           int64
 	stopTsNs            int64
@@ -565,13 +564,13 @@ type LogFileQueueIterator struct {
 	drained bool
 }
 
-func newLogFileQueueIterator(masterClient *wdclient.MasterClient, cache *persistedLogCache, q *util.Queue[*LogFileEntry], startTsNs, stopTsNs int64) *LogFileQueueIterator {
+func newLogFileQueueIterator(locator LogChunkLocator, cache *persistedLogCache, q *util.Queue[*LogFileEntry], startTsNs, stopTsNs int64) *LogFileQueueIterator {
 	return &LogFileQueueIterator{
-		q:            q,
-		masterClient: masterClient,
-		cache:        cache,
-		startTsNs:    startTsNs,
-		stopTsNs:     stopTsNs,
+		q:         q,
+		locator:   locator,
+		cache:     cache,
+		startTsNs: startTsNs,
+		stopTsNs:  stopTsNs,
 	}
 }
 
@@ -592,7 +591,7 @@ func (iter *LogFileQueueIterator) Close() {
 func (iter *LogFileQueueIterator) getNext(v *OrderedLogVisitor) (logEntry *filer_pb.LogEntry, err error) {
 	for {
 		if iter.currentFileIterator != nil {
-			logEntry, err = iter.currentFileIterator.getNext()
+			logEntry, err = iter.currentFileIterator.Next()
 			if err == nil {
 				return logEntry, nil
 			}
@@ -600,15 +599,7 @@ func (iter *LogFileQueueIterator) getNext(v *OrderedLogVisitor) (logEntry *filer
 			// unreadable. Close it on every path so the reader is not left alive
 			// until GC; only a genuine read error is propagated.
 			readErr := err
-			switch {
-			case readErr == io.EOF:
-				readErr = nil
-			case isChunkNotFoundError(readErr):
-				if !missingLogVolumes.settled(iter.currentFileIterator.missKey(readErr), time.Now()) {
-					readErr = fmt.Errorf("%s is skipped only once missing for %v: %w", iter.currentFileIterator.filePath, logVolumeMissGrace, readErr)
-					break
-				}
-				glog.Warningf("skipping rest of %s: %v", iter.currentFileIterator.filePath, readErr)
+			if readErr == io.EOF {
 				readErr = nil
 			}
 			if closeErr := iter.currentFileIterator.Close(); closeErr != nil {
@@ -641,173 +632,6 @@ func (iter *LogFileQueueIterator) getNext(v *OrderedLogVisitor) (logEntry *filer
 		if !logFileMayContainAfter(t.TsNs, iter.startTsNs) {
 			continue
 		}
-		iter.currentFileIterator = newLogFileIterator(iter.masterClient, iter.cache, t.FileEntry, iter.startTsNs, iter.stopTsNs)
-	}
-}
-
-// ----------
-
-type LogFileIterator struct {
-	// cached mode: each immutable chunk is decoded once and shared read-only
-	// across subscribers via the persisted-log cache.
-	masterClient *wdclient.MasterClient
-	cache        *persistedLogCache
-	chunks       []*filer_pb.FileChunk
-	chunkIdx     int
-	cur          []*filer_pb.LogEntry
-	curPos       int
-	lastTsNs     int64
-	// streaming mode: the whole file as one byte stream, the fallback when a
-	// chunk does not decode standalone (records spanning chunk boundaries).
-	r         io.Reader
-	sizeBuf   []byte
-	startTsNs int64
-	stopTsNs  int64
-	filePath  string
-}
-
-// swapped in tests
-var loadLogFileEntriesFn = loadLogFileEntries
-var newLogFileStreamReader = func(masterClient *wdclient.MasterClient, chunks []*filer_pb.FileChunk) io.Reader {
-	return NewChunkStreamReaderFromFiler(context.Background(), masterClient, chunks)
-}
-
-func newLogFileIterator(masterClient *wdclient.MasterClient, cache *persistedLogCache, fileEntry *Entry, startTsNs, stopTsNs int64) *LogFileIterator {
-	iter := &LogFileIterator{
-		masterClient: masterClient,
-		cache:        cache,
-		// sort a copy, leaving the listed entry's chunk order alone
-		chunks:    append([]*filer_pb.FileChunk(nil), fileEntry.GetChunks()...),
-		startTsNs: startTsNs,
-		stopTsNs:  stopTsNs,
-		filePath:  string(fileEntry.FullPath),
-	}
-	sort.SliceStable(iter.chunks, func(i, j int) bool {
-		return iter.chunks[i].Offset < iter.chunks[j].Offset
-	})
-	if cache == nil {
-		iter.startStreaming()
-	}
-	return iter
-}
-
-// startStreaming switches to the byte-stream fallback, resuming after the last
-// yielded entry.
-func (iter *LogFileIterator) startStreaming() {
-	if iter.lastTsNs > iter.startTsNs {
-		iter.startTsNs = iter.lastTsNs
-	}
-	iter.r = newLogFileStreamReader(iter.masterClient, iter.chunks)
-	iter.sizeBuf = make([]byte, 4)
-	iter.cur, iter.curPos = nil, 0
-}
-
-// missKey names what a not-found read failed on: the volume of the chunk being
-// loaded, the chunk itself when its volume was found without it, or the file
-// while it is streamed.
-func (iter *LogFileIterator) missKey(err error) string {
-	if iter.r != nil || iter.chunkIdx == 0 {
-		return iter.filePath
-	}
-	fileId := iter.chunks[iter.chunkIdx-1].GetFileIdString()
-	if volumeNotFoundPattern.MatchString(err.Error()) {
-		return VolumeId(fileId)
-	}
-	return fileId
-}
-
-func (iter *LogFileIterator) Close() error {
-	if r, ok := iter.r.(io.Closer); ok {
-		return r.Close()
-	}
-	return nil
-}
-
-// getNext will return io.EOF when done
-func (iter *LogFileIterator) getNext() (logEntry *filer_pb.LogEntry, err error) {
-	if iter.r == nil {
-		return iter.getNextCached()
-	}
-	var n int
-	for {
-		n, err = iter.r.Read(iter.sizeBuf)
-		if err == io.EOF {
-			missingLogVolumes.found(iter.filePath)
-		}
-		if err != nil {
-			return
-		}
-		if n != 4 {
-			return nil, fmt.Errorf("size %d bytes, expected 4 bytes", n)
-		}
-		size := util.BytesToUint32(iter.sizeBuf)
-		if size > maxLogEntrySize {
-			return nil, fmt.Errorf("%s entry size %d exceeds %d", iter.filePath, size, maxLogEntrySize)
-		}
-		entryData := make([]byte, size)
-		n, err = iter.r.Read(entryData)
-		if err != nil {
-			return
-		}
-		if n != int(size) {
-			return nil, fmt.Errorf("entry data %d bytes, expected %d bytes", n, size)
-		}
-		logEntry = &filer_pb.LogEntry{}
-		if err = logEntry.UnmarshalVT(entryData); err != nil {
-			return
-		}
-		if logEntry.TsNs <= iter.startTsNs {
-			continue
-		}
-		if iter.stopTsNs != 0 && logEntry.TsNs > iter.stopTsNs {
-			return nil, io.EOF
-		}
-		return
-	}
-}
-
-// getNextCached yields from shared per-chunk decoded slices, loading chunks
-// lazily and in order.
-func (iter *LogFileIterator) getNextCached() (logEntry *filer_pb.LogEntry, err error) {
-	for {
-		for iter.curPos < len(iter.cur) {
-			logEntry = iter.cur[iter.curPos]
-			iter.curPos++
-			if logEntry.TsNs <= iter.startTsNs {
-				continue
-			}
-			if iter.stopTsNs != 0 && logEntry.TsNs > iter.stopTsNs {
-				return nil, io.EOF
-			}
-			iter.lastTsNs = logEntry.TsNs
-			return logEntry, nil
-		}
-		if iter.chunkIdx >= len(iter.chunks) {
-			return nil, io.EOF
-		}
-		chunk := iter.chunks[iter.chunkIdx]
-		iter.chunkIdx++
-		// the flush upload time upper-bounds every record ts in the chunk; the
-		// margin tolerates a wall-clock retreat between stamping and upload
-		if chunk.ModifiedTsNs > 0 && chunk.ModifiedTsNs+int64(LogFlushInterval) <= iter.startTsNs {
-			continue
-		}
-		entries, loadErr := iter.cache.getOrLoad(chunk.GetFileIdString(), int64(chunk.Size), func() ([]*filer_pb.LogEntry, bool, error) {
-			entries, cacheable, err := loadLogFileEntriesFn(iter.masterClient, chunk)
-			if err == nil || errors.Is(err, errLogChunkIncomplete) {
-				missingLogVolumes.found(VolumeId(chunk.GetFileIdString()), chunk.GetFileIdString())
-			}
-			return entries, cacheable, err
-		})
-		if loadErr != nil {
-			if errors.Is(loadErr, errLogChunkIncomplete) {
-				glog.V(1).Infof("log file %s chunk %s does not decode standalone, streaming the file", iter.filePath, chunk.GetFileIdString())
-				iter.startStreaming()
-				return iter.getNext()
-			}
-			return nil, loadErr
-		}
-		iter.cur = entries
-		iter.curPos = sort.Search(len(entries), func(i int) bool { return entries[i].TsNs > iter.startTsNs })
+		iter.currentFileIterator = newLogFileIterator(iter.locator, iter.cache, string(t.FileEntry.FullPath), t.FileEntry.GetChunks(), iter.startTsNs, iter.stopTsNs)
 	}
 }

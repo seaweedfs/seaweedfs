@@ -133,7 +133,7 @@ func TestDualLane_LiveWritesDuringSession_AtomicSeal(t *testing.T) {
 					return
 				}
 				pushLSN[lba-backlogN] = lsn
-				if pushErr := bridge.PushLiveWrite(recovery.ReplicaID("r1"), lba, lsn, data); pushErr == nil {
+				if _, pushErr := bridge.PushLiveWrite(recovery.ReplicaID("r1"), lba, lsn, data); pushErr == nil {
 					pushOK[lba-backlogN] = true
 					pushedAccepted.Add(1)
 				} else {
@@ -262,7 +262,7 @@ func TestDualLane_PushLiveWrite_NoSession_Errors(t *testing.T) {
 	)
 
 	bridge := exec.dualLane.Bridge
-	err := bridge.PushLiveWrite(recovery.ReplicaID("r1"), 0, 1, []byte("x"))
+	_, err := bridge.PushLiveWrite(recovery.ReplicaID("r1"), 0, 1, []byte("x"))
 	if err == nil {
 		t.Fatal("PushLiveWrite without active session: want error, got nil")
 	}

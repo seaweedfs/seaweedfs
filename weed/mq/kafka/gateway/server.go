@@ -195,6 +195,12 @@ func (s *Server) Start() error {
 			s.wg.Add(1)
 			go func(c net.Conn) {
 				defer s.wg.Done()
+				defer func() {
+					if r := recover(); r != nil {
+						glog.Errorf("handle conn %v: panic: %v", c.RemoteAddr(), r)
+						c.Close()
+					}
+				}()
 				if err := s.handler.HandleConn(s.ctx, c); err != nil {
 					glog.V(1).Infof("handle conn %v: %v", c.RemoteAddr(), err)
 				}

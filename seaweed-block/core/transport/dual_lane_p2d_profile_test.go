@@ -77,7 +77,7 @@ func TestP2d_EmitDispatch_SteadyMsgShipProfile(t *testing.T) {
 	// (Pre-§6.3 this used lsn=50 for distinctness; under §6.3
 	// fail-closed default, that would CursorGap. The wire-format
 	// claim — SWRP preamble vs frameWALEntry — is unchanged.)
-	if err := shipper.NotifyAppend(7, 1, []byte{0xDE, 0xAD, 0xBE, 0xEF}); err != nil {
+	if _, err := shipper.NotifyAppend(7, 1, []byte{0xDE, 0xAD, 0xBE, 0xEF}); err != nil {
 		t.Fatalf("NotifyAppend: %v", err)
 	}
 	_ = writerConn.Close()
@@ -127,7 +127,7 @@ func TestP2d_EmitDispatch_DualLaneWALFrameProfile_LiveKind(t *testing.T) {
 
 	// §6.3 migration: lsn=1 so fast-path fires. Wire-format claim
 	// (frameWALEntry + WALKindSessionLive tag) is independent of LSN.
-	if err := shipper.NotifyAppend(11, 1, []byte{0xCA, 0xFE}); err != nil {
+	if _, err := shipper.NotifyAppend(11, 1, []byte{0xCA, 0xFE}); err != nil {
 		t.Fatalf("NotifyAppend: %v", err)
 	}
 	_ = writerConn.Close()

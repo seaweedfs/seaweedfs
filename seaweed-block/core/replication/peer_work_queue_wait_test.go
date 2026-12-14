@@ -3,6 +3,7 @@ package replication
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -686,6 +687,15 @@ func TestASaturatedQueueIsNotReplacedBeforeItsPeerIsInvalidated(t *testing.T) {
 			<-release
 		})
 	}
+	var orderErr atomic.Value
+	q.testSaturated = func() { // between the two steps: the peer invalidated, the queue still open
+		q.mu.Lock()
+		closed := q.closed
+		q.mu.Unlock()
+		if s := peer.State(); s == ReplicaHealthy || closed {
+			orderErr.Store(fmt.Sprintf("at the step between: peer %s, queue closed %v; want the peer invalidated and the queue open", s, closed))
+		}
+	}
 	v.mu.Lock()
 	v.peerQueues["slow"] = q
 	v.mu.Unlock()
@@ -718,6 +728,12 @@ func TestASaturatedQueueIsNotReplacedBeforeItsPeerIsInvalidated(t *testing.T) {
 	<-syncDone
 	if current != q {
 		t.Fatalf("the saturated queue was replaced while its peer was %s (before the invalidation)", state)
+	}
+	for end := time.Now().Add(2 * time.Second); !q.isTerminal() && time.Now().Before(end); {
+		time.Sleep(time.Millisecond) // the saturation finishes (and has passed its step between)
+	}
+	if e, _ := orderErr.Load().(string); e != "" {
+		t.Fatal(e)
 	}
 }
 
@@ -816,7 +832,18 @@ func TestAHealDuringSaturationReopensTheQueue(t *testing.T) {
 		reopen:     peer.reopenIfHealthy,
 	})
 	q.noProgress = 50 * time.Millisecond
-	q.testSaturated = func() { peer.setState(ReplicaHealthy, nil) } // the heal, before the close
+	var orderErr atomic.Value
+	q.testSaturated = func() {
+		// Between the two steps: the peer already invalidated, the queue not
+		// yet terminal (the order that makes saturation one step).
+		q.mu.Lock()
+		closed := q.closed
+		q.mu.Unlock()
+		if s := peer.State(); s == ReplicaHealthy || closed {
+			orderErr.Store(fmt.Sprintf("at the step between: peer %s, queue closed %v; want the peer invalidated and the queue open", s, closed))
+		}
+		peer.setState(ReplicaHealthy, nil) // the heal, before the close
+	}
 	v.mu.Lock()
 	v.peerQueues["slow"] = q
 	v.mu.Unlock()
@@ -838,10 +865,14 @@ func TestAHealDuringSaturationReopensTheQueue(t *testing.T) {
 		current := v.peerQueues["slow"]
 		v.mu.Unlock()
 		if current != q {
+			if e, _ := orderErr.Load().(string); e != "" {
+				t.Fatal(e)
+			}
 			return // reopened
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the queue saturated with a peer that healed meanwhile (now %s) was not reopened", peer.State())
+			e, _ := orderErr.Load().(string)
+			t.Fatalf("the queue saturated with a peer that healed meanwhile (now %s) was not reopened; %s", peer.State(), e)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

@@ -371,7 +371,7 @@ func TestPillar2B_LiveWrites_HighPressure_BarrierIntegrity(t *testing.T) {
 			t.Fatalf("primary.Write lba=%d: %v", lba, err)
 		}
 		pushLSN[lba] = lsn
-		if pushErr := bridge.PushLiveWrite(recovery.ReplicaID(replicaID), lba, lsn, data); pushErr == nil {
+		if _, pushErr := bridge.PushLiveWrite(recovery.ReplicaID(replicaID), lba, lsn, data); pushErr == nil {
 			acceptedLBA[lba] = struct{}{}
 		} else {
 			rejectedN++

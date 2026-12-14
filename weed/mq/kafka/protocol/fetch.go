@@ -531,7 +531,9 @@ func (h *Handler) parseFetchRequest(apiVersion uint16, requestBody []byte) (*Fet
 		offset += 4
 	}
 
-	// Parse topics
+	if topicsCount < 0 || topicsCount > (len(requestBody)-offset)/2 {
+		return nil, fmt.Errorf("invalid topics count %d", topicsCount)
+	}
 	request.Topics = make([]FetchTopic, topicsCount)
 	for i := 0; i < topicsCount; i++ {
 		// Topic name - flexible uses compact string, non-flexible uses STRING (INT16 length)
@@ -579,7 +581,9 @@ func (h *Handler) parseFetchRequest(apiVersion uint16, requestBody []byte) (*Fet
 			offset += 4
 		}
 
-		// Parse partitions
+		if partitionsCount < 0 || partitionsCount > (len(requestBody)-offset)/4 {
+			return nil, fmt.Errorf("invalid partitions count %d", partitionsCount)
+		}
 		request.Topics[i].Partitions = make([]FetchPartition, partitionsCount)
 		for j := 0; j < partitionsCount; j++ {
 			// Partition ID (4 bytes) - always fixed

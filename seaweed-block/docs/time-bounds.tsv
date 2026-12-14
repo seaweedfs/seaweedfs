@@ -27,6 +27,7 @@ cmd/blockvolume/main.go	runVolume	context.WithTimeout	16	per-call	NONE: no model
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	17	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	18	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	19	per-call	NONE: no model row maps this file yet	one shutdown or startup step
+cmd/blockvolume/main.go	runVolume	context.WithTimeout	20	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	waitFaultedDurableRecovery	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/process_exit.go	superviseProcessFor	time.NewTimer	1	availability-contract	NONE: no model row maps this file yet	exit drain bounded by the workspace drain timeout
 cmd/blockvolume/process_exit.go	finishWorkspaceLease	time.After	1	availability-contract	NONE: no model row maps this file yet	lease closeout on exit, bounded
@@ -226,6 +227,8 @@ core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.Afte
 core/host/volume/host.go	Host.runRoleRetry	time.After	1	control-timer	FormatGate.Downgrade; FormatGate.Upgrade	role retry delay
 core/host/volume/host.go	Host.runHeartbeat	context.WithTimeout	1	per-call	FormatGate.Downgrade; FormatGate.Upgrade	one RPC or request
 core/host/volume/host.go	Host.runSubscribe	time.After	1	control-timer	FormatGate.Downgrade; FormatGate.Upgrade	subscribe retry backoff
+core/host/volume/host.go	Host.applyFactAt	context.WithTimeout	1	per-call	FormatGate.Downgrade; FormatGate.Upgrade; PromoSelect.Write	one epoch-start write and its ship
+core/host/volume/host.go	Host.armEpochStartRetry	time.AfterFunc	1	control-timer	FormatGate.Downgrade; FormatGate.Upgrade; PromoSelect.Write	epoch-start admission retry delay (stopped by Close)
 core/host/volume/manual_cut.go	chunkControl.startManualCut	context.WithDeadline	1	availability-contract	CutTime.Admit	optional absolute deadline chosen by the caller, independent of the cut inactivity window
 core/host/volume/peer_command_executor.go	PeerCommandExecutor.afterSessionClose	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
 core/host/volume/peer_command_executor.go	PeerCommandExecutor.PublishHealthy	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
@@ -262,6 +265,7 @@ core/replication/component/cluster.go	Cluster.CatchUpReplica	time.After	1	per-ca
 core/replication/component/cluster.go	Cluster.WaitForConverge	time.Now().Add	1	per-call	NONE: no model row maps this file yet	component test cluster: one convergence wait
 core/replication/peer_work_queue.go	peerWorkQueue.waitForSlot	time.NewTimer	1	no-progress-window	NONE: the peer-queue model is not in this repository	peerQueueNoProgress (10 s): an enqueue to a full peer queue waits for a slot; renewed by each job taken and each frame written on the wire, the peer is invalidated only after no progress for the whole window
 core/replication/volume.go	ReplicationVolume.seedNewPeerLiveCursorsLocked	context.WithTimeout	1	per-call	FencingRound.Ack; Promotion.Ack1; Promotion.Rejoin; Promotion.Write1; Promotion.Write2; ReplicationPeer.Ack; ReplicationPeer.Write	one RPC or request
+core/replication/volume.go	ReplicationVolume.confirmEpochStart	context.WithTimeout	1	per-call	PromoSelect.Ack; PromoSelect.Write	one confirmation barrier
 core/storage/chunk_cut_cow.go	cutCOWWindow.acquireSaver	time.NewTimer	1	per-call	NONE: no model row maps this file yet	one protected chunk's saver wait
 core/storage/chunk_cut_cow.go	chunkLayerImpl.fillMissing	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one chunk miss fill
 core/storage/chunk_head_belt.go	casChunkHeadBy	context.WithTimeout	1	per-call	HolderInterface.Fence	one HEAD compare-and-swap
@@ -287,12 +291,13 @@ core/storage/wal_admission.go	walAdmission.acquireContext	time.After	1	control-t
 core/storage/wal_write_hold.go	WithWALWriteHold	context.WithDeadline	1	availability-contract	WALHold.CapAnswer; WALHold.Stall	a held write's maximum hold, the guest's write budget
 core/storage/walstore.go	WALStore.admitExtentWrite	time.After	1	control-timer	WALHold.Admit	held extent write's hard-mark re-check
 core/storage/walstore.go	WALStore.tryCaptureLockWhileHeld	time.Now().Add	1	per-call	WALHold.Admit	the barrier's bounded try for its lock while the flusher hold is on
+core/storage/walstore.go	WALStore.lockCaptureExclusive	time.NewTimer	1	per-call	WALHold.Admit	the rewrite's wait for the exclusive capture lock, to the write deadline
 core/transport/barrier.go	sendBarrierReq	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/barrier.go	recvBarrierResp	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/catchup_sender.go	BlockExecutor.doCatchUp	SetDeadline	1	ruled-total	ReplicationPeer.CatchUp	docs/releases/v1.1.md: "one 5 s connection deadline around the whole catch-up stream"
 core/transport/catchup_sender.go	BlockExecutor.doCatchUp	SetDeadline	2	per-call	ReplicationPeer.CatchUp	catch-up final barrier exchange
 core/transport/executor.go	BlockExecutor.Probe	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
-core/transport/executor.go	BlockExecutor.WalShipperFor	SetWriteDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
+core/transport/executor.go	BlockExecutor.walShipperEntryFor	SetWriteDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/executor.go	BlockExecutor.PublishRecoveryPrefix	SetDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/rebuild_sender.go	BlockExecutor.doRebuild	SetDeadline	1	per-call	ReplicationPeer.Rebuild	one connection exchange or frame
 core/transport/rebuild_sender.go	BlockExecutor.doRebuild	SetDeadline	2	per-call	ReplicationPeer.Rebuild	one connection exchange or frame
