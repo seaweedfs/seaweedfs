@@ -30,6 +30,7 @@ func testSaturatedPeerQueueHealing(t *testing.T, cleanupEarly bool) {
 			return false, nil
 		},
 	})
+	q.noProgress = 100 * time.Millisecond // shortened from 10 s
 	cleanup := func() {
 		unblock()
 		done := make(chan struct{})
@@ -158,6 +159,7 @@ func TestPeerWorkQueue_SaturationFailsClosed(t *testing.T) {
 			invalidated <- reason
 		},
 	})
+	q.noProgress = 100 * time.Millisecond // shortened from 10 s
 
 	results := make(chan peerWorkResult, 3)
 	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 1}, results); err != nil {
