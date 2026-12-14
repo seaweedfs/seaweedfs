@@ -103,7 +103,7 @@ func (r *SSES3Reader) putMountFile(ctx context.Context, mountRoot, fullPath, pre
 	opt := []func(*s3.Options){func(o *s3.Options) {
 		// Never replay a conditional mutation after an ambiguous response.
 		o.RetryMaxAttempts = 1
-		o.HTTPClient = noRedirectHTTPClient(r.cfg.HTTPClient)
+		o.HTTPClient = r.redirectSafeClient()
 	}}
 	if collection != "" {
 		// Use a fixed checksum header; the SDK's optional aws-chunked

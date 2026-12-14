@@ -43,6 +43,9 @@ type SSES3Reader struct {
 	clientLock sync.Mutex
 	client     *s3.Client
 	endpoint   string
+
+	redirectSafeOnce sync.Once
+	redirectSafe     aws.HTTPClient
 }
 
 // NewSSES3Reader reads through the S3 gateway at endpoint. The endpoint comes
@@ -159,7 +162,7 @@ func (r *SSES3Reader) gatewayClient(ctx context.Context, failed string) (*s3.Cli
 		o.BaseEndpoint = aws.String(endpoint)
 		o.UsePathStyle = true
 		if r.mountPrefix != "" {
-			o.HTTPClient = noRedirectHTTPClient(r.cfg.HTTPClient)
+			o.HTTPClient = r.redirectSafeClient()
 		}
 	})
 	r.endpoint = endpoint
@@ -168,6 +171,11 @@ func (r *SSES3Reader) gatewayClient(ctx context.Context, failed string) (*s3.Cli
 
 func rejectGatewayRedirect(*http.Request, []*http.Request) error {
 	return errors.New("S3 gateway redirects are not allowed")
+}
+
+func (r *SSES3Reader) redirectSafeClient() aws.HTTPClient {
+	r.redirectSafeOnce.Do(func() { r.redirectSafe = noRedirectHTTPClient(r.cfg.HTTPClient) })
+	return r.redirectSafe
 }
 
 func noRedirectHTTPClient(base aws.HTTPClient) aws.HTTPClient {
