@@ -382,15 +382,14 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 			replaced = current
 		}
 	}
+	if req.Fsync {
+		ctx = filer.WithSyncWrite(ctx)
+	}
 	chunks, garbage, err2 := fs.cleanupChunks(ctx, string(fullpath), nil, replaced, req.Entry)
 	if err2 != nil {
 		return &filer_pb.CreateEntryResponse{}, fmt.Errorf("CreateEntry cleanupChunks %s %s: %v", req.Directory, req.Entry.Name, err2)
 	}
 	newEntry.Chunks = chunks
-
-	if req.Fsync {
-		ctx = filer.WithSyncWrite(ctx)
-	}
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
 	var createErr error
 	if transactional {
@@ -1621,6 +1620,9 @@ func (fs *FilerServer) cleanupChunks(ctx context.Context, fullpath string, exist
 			"",
 			"",
 		) // ignore readonly error for capacity needed to manifestize
+		if so != nil && filer.SyncWrite(ctx) {
+			so.Fsync = true
+		}
 		// A failed fold leaves a flat list, which is still a correct entry --
 		// and the store rejects it by name if it cannot hold one this size.
 		folded, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, chunks)

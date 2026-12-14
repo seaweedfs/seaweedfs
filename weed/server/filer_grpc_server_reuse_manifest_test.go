@@ -61,9 +61,10 @@ func (m *reuseManifestMaster) Assign(context.Context, *master_pb.AssignRequest) 
 
 // reuseManifestVolume keeps what the filer uploads and serves it back.
 type reuseManifestVolume struct {
-	mu      sync.Mutex
-	blobs   map[string][]byte
-	uploads int
+	mu          sync.Mutex
+	blobs       map[string][]byte
+	uploads     int
+	syncUploads int
 }
 
 func (v *reuseManifestVolume) uploadCount() int {
@@ -107,6 +108,9 @@ func newReuseManifestServer(t *testing.T, store filer.FilerStore) (*FilerServer,
 		volume.mu.Lock()
 		volume.blobs[fid] = data
 		volume.uploads++
+		if r.URL.Query().Get("fsync") == "true" {
+			volume.syncUploads++
+		}
 		volume.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
@@ -163,6 +167,24 @@ func walChunkIds(chunks []*filer_pb.FileChunk) []string {
 		ids[i] = filer.ChunkIdentity(chunk.GetFileIdString())
 	}
 	return ids
+}
+
+func TestCreateEntryFsyncCoversTheManifest(t *testing.T) {
+	for _, fsync := range []bool{false, true} {
+		fs, volume := newReuseManifestServer(t, newRenameTestStore())
+		resp, err := fs.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/test", Entry: walEntry(filer.SmallChunkManifestBatch + 10), SkipCheckParentDirectory: true, Fsync: fsync})
+		require.NoError(t, err)
+		require.Empty(t, resp.Error)
+		require.Equal(t, 1, volume.uploadCount())
+		volume.mu.Lock()
+		synced := volume.syncUploads
+		volume.mu.Unlock()
+		if fsync {
+			require.Equal(t, 1, synced, "a synced create left its manifest unsynced")
+		} else {
+			require.Zero(t, synced)
+		}
+	}
 }
 
 // A client that keeps its own chunk list, such as the Hadoop client, lists
