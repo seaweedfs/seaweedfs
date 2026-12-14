@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -43,6 +44,8 @@ class RatchetTests(unittest.TestCase):
             "count not a number": HEADER + "a_test.go\tTestA\tsleep\tmany\n",
             "count zero": HEADER + "a_test.go\tTestA\tsleep\t0\n",
             "unknown kind": HEADER + "a_test.go\tTestA\tnap\t1\n",
+            "count not ASCII": HEADER + "a_test.go\tTestA\tsleep\t\u00b2\n",
+            "count too long": HEADER + "a_test.go\tTestA\tsleep\t" + "9" * 5000 + "\n",
         }.items():
             with self.subTest(name=name):
                 with self.assertRaises(ratchet.ReadError):
@@ -55,12 +58,24 @@ class RatchetTests(unittest.TestCase):
 
     def test_no_base_list_bootstraps_and_a_removed_list_fails(self):
         self.assertEqual(ratchet.check(None, BASE), [])
+        self.assertEqual(ratchet.check(None, None), [])
+        with self.assertRaises(ratchet.ReadError):
+            ratchet.check(None, "not a header\n")  # a present head list is still validated
         self.assertEqual(len(ratchet.check(BASE, None)), 1)
 
     def test_reads_git_objects(self):
         with tempfile.TemporaryDirectory() as tmp:
+            # A global config that signs commits with a program that is not
+            # there: the fixture repository must not inherit it.
+            hostile = Path(tmp) / "global.gitconfig"
+            hostile.write_text("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = no-such-signer\n")
+            env = {**os.environ, "GIT_CONFIG_GLOBAL": str(hostile)}
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            tmp = str(repo)
+
             def git(*args):
-                subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True)
+                subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True, env=env)
             git("init", "-q")
             git("config", "user.email", "t@example.invalid")
             git("config", "user.name", "t")
@@ -71,24 +86,24 @@ class RatchetTests(unittest.TestCase):
             git("commit", "-q", "-m", "base")
             p.write_bytes((BASE + "b_test.go\tTestA\tsleep\t1\n").encode())
             git("commit", "-q", "-am", "grow")
-            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "HEAD~1", "HEAD"], cwd=tmp, capture_output=True, text=True)
+            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "HEAD~1", "HEAD"], cwd=tmp, capture_output=True, text=True, env=env)
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("b_test.go: sleep total 1, base 0", r.stdout)
-            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "HEAD~1", "HEAD~1"], cwd=tmp, capture_output=True, text=True)
+            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "HEAD~1", "HEAD~1"], cwd=tmp, capture_output=True, text=True, env=env)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             for bad in ("no-such-rev", "HEAD~5"):
                 with self.subTest(base=bad):
-                    r = subprocess.run([sys.executable, "-I", str(SCRIPT), bad, "HEAD"], cwd=tmp, capture_output=True, text=True)
+                    r = subprocess.run([sys.executable, "-I", str(SCRIPT), bad, "HEAD"], cwd=tmp, capture_output=True, text=True, env=env)
                     self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                     self.assertIn("is not a commit", r.stderr)
                     self.assertNotIn("no growth", r.stdout)
             git("rm", "-q", ratchet.ALLOWLIST)
             git("commit", "-q", "-m", "drop")
-            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "HEAD", "HEAD"], cwd=tmp, capture_output=True, text=True)
+            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "HEAD", "HEAD"], cwd=tmp, capture_output=True, text=True, env=env)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # absent at a valid commit: bootstrap
             sub = Path(tmp) / "seaweed-block"
             sub.mkdir(exist_ok=True)  # the list's directory left the work tree with it
-            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "HEAD~2", "HEAD~1"], cwd=sub, capture_output=True, text=True)
+            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "HEAD~2", "HEAD~1"], cwd=sub, capture_output=True, text=True, env=env)
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)  # run from the module directory, as CI does
 
 
