@@ -274,10 +274,8 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "list iscsi sessions: %v", err)
 		}
-		for _, p := range sessions {
-			if p != portal {
-				return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
-			}
+		if !replicatedSessionsAdmit(sessions, portal, false) {
+			return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
 		}
 	}
 	loginStarted := false
@@ -312,16 +310,14 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 	}
 
 	if !singleReplicaVolume(replicationFactor) {
-		// Sessions can arrive beside the login: check again, and refuse
-		// rather than log anything out.
+		// Sessions can arrive or go beside the login: check again, and
+		// refuse rather than log anything out.
 		sessions, err := s.iscsiUtil.SessionPortals(ctx, iqn)
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "list iscsi sessions after login: %v", err)
 		}
-		for _, p := range sessions {
-			if p != portal {
-				return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
-			}
+		if !replicatedSessionsAdmit(sessions, portal, true) {
+			return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
 		}
 	}
 	success := false
@@ -444,10 +440,8 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 		// for its NQN: whatever made it may still use it. A path to exactly
 		// this address and transport is reused; any other, or one that
 		// cannot be identified, refuses the stage.
-		for _, path := range pathsBeforeConnect {
-			if path.Controller == "" || path.Addr != addr || path.Transport != nvmeTransport {
-				return nil, refuseLeftoverPaths(volumeID, replicationFactor, nqn)
-			}
+		if !replicatedPathsAdmit(pathsBeforeConnect, addr, nvmeTransport, false) {
+			return nil, refuseLeftoverPaths(volumeID, replicationFactor, nqn)
 		}
 	}
 	existingControllers := make(map[string]struct{}, len(pathsBeforeConnect))
@@ -525,16 +519,14 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 			return nil, err
 		}
 	} else {
-		// Paths can arrive beside the connect: check again, and refuse
-		// rather than disconnect anything.
+		// Paths can arrive, go or change state beside the connect: check
+		// again, and refuse rather than disconnect anything.
 		paths, err := s.nvmeUtil.ListPaths(ctx, nqn)
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "list nvme paths after connect: %v", err)
 		}
-		for _, path := range paths {
-			if path.Controller == "" || path.Addr != addr || path.Transport != nvmeTransport {
-				return nil, refuseLeftoverPaths(volumeID, replicationFactor, nqn)
-			}
+		if !replicatedPathsAdmit(paths, addr, nvmeTransport, true) {
+			return nil, refuseLeftoverPaths(volumeID, replicationFactor, nqn)
 		}
 	}
 

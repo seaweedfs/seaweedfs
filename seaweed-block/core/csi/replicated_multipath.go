@@ -214,3 +214,30 @@ func refuseLeftoverPaths(volumeID, replicationFactor, target string) error {
 		"volume %s (replicationFactor=%q) has sessions or paths for %s to another replica on this node: stop what uses them, disconnect them, then retry",
 		volumeID, replicationFactor, target)
 }
+
+// replicatedSessionsAdmit reports whether a replicated volume's iSCSI
+// session list (one entry per SID) admits its stage at portal: before the
+// login none or exactly one session to portal; after it (final) exactly one.
+func replicatedSessionsAdmit(sessions []string, portal string, final bool) bool {
+	if len(sessions) == 0 {
+		return !final
+	}
+	return len(sessions) == 1 && sessions[0] == portal
+}
+
+// replicatedPathsAdmit reports whether a replicated volume's NVMe path list
+// admits its stage at addr: before the connect none or exactly one identified
+// path to addr over transport; after it (final) exactly one, and live.
+func replicatedPathsAdmit(paths []NVMeConnectedPath, addr string, transport FrontendTransport, final bool) bool {
+	if len(paths) == 0 {
+		return !final
+	}
+	if len(paths) != 1 {
+		return false
+	}
+	p := paths[0]
+	if p.Controller == "" || p.Addr != addr || p.Transport != transport {
+		return false
+	}
+	return !final || p.State == "live"
+}
