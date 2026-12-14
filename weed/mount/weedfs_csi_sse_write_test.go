@@ -30,7 +30,24 @@ func TestCSISSES3QuotaPublishedDuringRefresh(t *testing.T) {
 		t.Fatal("late statistics must leave exactly 1 MiB available")
 	}
 	wfs.settleSSEQuota(1<<20, 0)
-	// The next snapshot can retire the earlier charge (e.g. after deletion).
+	// A later RPC may still return a cached, pre-publication snapshot.
+
+	wfs.checkQuotaOnce()
+	if wfs.isOverQuotaAfter(1<<20) || !wfs.isOverQuotaAfter(1<<20+1) {
+		t.Error("stale sample dropped the charge")
+	}
+
+	// StatFs may see the new usage before the next quota RPC.
+	f.used.Store(3 << 20)
+	wfs.fetchStats(make(chan struct{}), wfs.stats.quotaRefresh)
+	if wfs.isOverQuotaAfter(1<<20) || !wfs.isOverQuotaAfter(1<<20+1) {
+		t.Error("statfs double charged the write")
+	}
+	wfs.checkQuotaOnce()
+	if wfs.isOverQuotaAfter(1<<20) || !wfs.isOverQuotaAfter(1<<20+1) {
+		t.Error("quota refresh double charged the write")
+	}
+	f.used.Store(0)
 	wfs.checkQuotaOnce()
 	if !wfs.reserveSSEQuota(4 << 20) {
 		t.Fatal("next refresh did not retire the previous charge")

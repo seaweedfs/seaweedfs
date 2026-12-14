@@ -173,15 +173,7 @@ func (wfs *WFS) checkQuotaOnce() {
 		// Install the snapshot and retire its charges atomically for reservations.
 		wfs.quotaMu.Lock()
 		defer wfs.quotaMu.Unlock()
-		wfs.ssePublishedQuota -= published
-		wfs.stats.Lock()
-		wfs.stats.quotaRefresh++
-		wfs.stats.UsedSize = resp.UsedSize
-		wfs.stats.TotalSize = resp.TotalSize
-		wfs.stats.LogicalUsedSize = resp.LogicalUsedSize
-		wfs.stats.LogicalTotalSize = resp.LogicalTotalSize
-		wfs.stats.FileCount = resp.FileCount
-		wfs.stats.Unlock()
+		wfs.installQuotaStats(resp, published)
 
 		// Reset uncommitted counter since we now have fresh data from filer
 		wfs.ResetUncommittedBytes()
@@ -201,4 +193,34 @@ func (wfs *WFS) checkQuotaOnce() {
 	if err != nil {
 		glog.Warningf("read quota usage: %v", err)
 	}
+}
+
+// Statistics has no publication watermark and can be served from cache.
+// Retire only the observed increase, capped by charges predating the RPC.
+// Keep an unobserved balance when a snapshot is unchanged or decreases.
+// Caller holds quotaMu. StatFs and quota polling use the same accounting.
+func (wfs *WFS) installQuotaStats(resp *filer_pb.StatisticsResponse, published int64) {
+	wfs.stats.Lock()
+	defer wfs.stats.Unlock()
+	wfs.replaceStatsLocked(resp, published)
+}
+
+func (wfs *WFS) replaceStatsLocked(resp *filer_pb.StatisticsResponse, published int64) {
+	old, used := wfs.stats.UsedSize, resp.UsedSize
+	if wfs.option.LogicalDiskUsage && resp.LogicalTotalSize > 0 {
+		old, used = wfs.stats.LogicalUsedSize, resp.LogicalUsedSize
+	}
+	if used > old && published > 0 {
+		retire := min(published, wfs.ssePublishedQuota)
+		if used-old < uint64(retire) {
+			retire = int64(used - old)
+		}
+		wfs.ssePublishedQuota -= retire
+	}
+	wfs.stats.quotaRefresh++
+	wfs.stats.FileCount = resp.FileCount
+	wfs.stats.UsedSize = resp.UsedSize
+	wfs.stats.TotalSize = resp.TotalSize
+	wfs.stats.LogicalUsedSize = resp.LogicalUsedSize
+	wfs.stats.LogicalTotalSize = resp.LogicalTotalSize
 }
