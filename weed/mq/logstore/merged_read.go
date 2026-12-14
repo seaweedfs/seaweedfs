@@ -198,8 +198,8 @@ func mergeReadFuncs(logs logReader, readParquet parquetReadFunc) log_buffer.LogR
 			return
 		}
 
-		// If live logs returned data, update startPosition for parquet read
-		if lastReadPosition.Offset > startPosition.Offset || lastReadPosition.Time.After(startPosition.Time) {
+		// a time position's offset is a sentinel or a batch index, so only its time says it moved
+		if lastReadPosition.Time.After(startPosition.Time) {
 			startPosition = lastReadPosition
 		}
 
