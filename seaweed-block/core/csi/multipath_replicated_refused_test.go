@@ -325,15 +325,41 @@ func TestMountedNodeStageOfAReplicatedNVMeVolumeWithTwoPathsFailsClosed(t *testi
 	}
 }
 
+const iscsiSessionP1 = "iSCSI Transport Class version 2.0-870\n" +
+	"version 2.1.8\n" +
+	"Target: iqn.2026-05.example.v3:v1 (non-flash)\n" +
+	"\tCurrent Portal: 10.0.0.1:3260,1\n" +
+	"\tPersistent Portal: 10.0.0.1:3260,1\n" +
+	"\t\t**********\n" +
+	"\t\tInterface:\n" +
+	"\t\t**********\n" +
+	"\t\tIface Name: default\n" +
+	"\t\tSID: 1\n" +
+	"\t\tiSCSI Connection State: LOGGED IN\n" +
+	"\t\tiSCSI Session State: LOGGED_IN\n" +
+	"\t\tInternal iscsid Session State: NO CHANGE\n" +
+	"\tCurrent Portal: [fd00::1]:3260,1\n" +
+	"\tPersistent Portal: [fd00::1]:3260,1\n" +
+	"\t\tSID: 4\n" +
+	"\t\tiSCSI Connection State: LOGGED IN\n" +
+	"\t\tiSCSI Session State: LOGGED_IN\n" +
+	"\tCurrent Portal: 10.0.0.2:3260,1\n" +
+	"\tPersistent Portal: 10.0.0.2:3260,1\n" +
+	"\t\tSID: 2\n" +
+	"\t\tiSCSI Connection State: TRANSPORT WAIT\n" +
+	"\t\tiSCSI Session State: FAILED\n" +
+	"Target: iqn.2026-05.example.v3:v10 (non-flash)\n" +
+	"\tCurrent Portal: 10.0.0.3:3260,1\n" +
+	"\t\tiSCSI Session State: LOGGED_IN\n"
+
+// One entry per session of the target, from `iscsiadm -m session -P 1`: the
+// portal of a logged-in session, an empty entry for a session that is not
+// logged in; another target's sessions (even a longer IQN) are not counted.
 func TestISCSISessionPortalsParsesTheSessionList(t *testing.T) {
-	out := "tcp: [1] 10.0.0.1:3260,1 iqn.2026-05.example.v3:v1 (non-flash)\n" +
-		"tcp: [2] 10.0.0.2:3260,1 iqn.2026-05.example.v3:v1 (non-flash)\n" +
-		"tcp: [3] 10.0.0.3:3260,1 iqn.2026-05.example.v3:v10 (non-flash)\n" +
-		"tcp: [4] [fd00::1]:3260,1 iqn.2026-05.example.v3:v1 (non-flash)\n"
-	got := iscsiSessionPortals(out, "iqn.2026-05.example.v3:v1")
-	want := []string{"10.0.0.1:3260", "10.0.0.2:3260", "[fd00::1]:3260"}
-	if strings.Join(got, " ") != strings.Join(want, " ") {
-		t.Fatalf("portals=%v want %v", got, want)
+	got := iscsiSessionPortals(iscsiSessionP1, "iqn.2026-05.example.v3:v1")
+	want := []string{"10.0.0.1:3260", "[fd00::1]:3260", ""}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("portals=%q want %q", got, want)
 	}
 }
 

@@ -103,11 +103,12 @@ func TestMountedRetryCannotBorrowRF1FromAnotherStagingPath(t *testing.T) {
 
 type fixedISCSIInventory struct {
 	*mockISCSIUtil
-	err error
+	err      error
+	sessions []string
 }
 
 func (m *fixedISCSIInventory) SessionPortals(context.Context, string) ([]string, error) {
-	return nil, m.err
+	return m.sessions, m.err
 }
 
 type fixedNVMeInventory struct {
@@ -213,14 +214,41 @@ func TestNodePublishOfAReplicatedVolumeWithTwoSessionsIsRefused(t *testing.T) {
 	assertNoPathChange(t, append(mi.calls, mn.calls...))
 }
 
+// A session of the target whose portal or state cannot be read is kept as
+// an empty entry, never dropped; so is a target block with no session lines.
 func TestISCSISessionPortalsKeepsAnUnparseableSessionOfTheTarget(t *testing.T) {
-	out := "tcp: [1] 10.0.0.1:3260,1 iqn.2026-05.example.v3:v1 (non-flash)\n" +
-		"iqn.2026-05.example.v3:v1\n" +
-		"tcp: [3] 10.0.0.3:3260,1 iqn.2026-05.example.v3:v10 (non-flash)\n"
+	out := "Target: iqn.2026-05.example.v3:v1 (non-flash)\n" +
+		"\tCurrent Portal: 10.0.0.1:3260,1\n" +
+		"\t\tiSCSI Session State: LOGGED_IN\n" +
+		"\tCurrent Portal: \n" +
+		"\t\tiSCSI Session State: LOGGED_IN\n" +
+		"\tCurrent Portal: 10.0.0.5:3260,1\n" +
+		"Target: iqn.2026-05.example.v3:v1 (non-flash)\n" +
+		"Target: iqn.2026-05.example.v3:v10 (non-flash)\n" +
+		"\tCurrent Portal: 10.0.0.3:3260,1\n" +
+		"\t\tiSCSI Session State: LOGGED_IN\n"
 	got := iscsiSessionPortals(out, "iqn.2026-05.example.v3:v1")
-	if len(got) != 2 || got[0] != "10.0.0.1:3260" || got[1] != "" {
-		t.Fatalf("portals=%q, want the parsed portal and one unidentified entry", got)
+	want := []string{"10.0.0.1:3260", "", "", ""}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("portals=%q want %q", got, want)
 	}
+}
+
+// A mounted replicated iSCSI volume whose only session is not logged in
+// (connection recovery) has no proven path.
+func TestMountedReplicatedISCSIVolumeWithItsOnlySessionNotLoggedInFailsPrecondition(t *testing.T) {
+	ns, mi, mn, _, staging, _ := mountedReplicatedFixture(t, transportISCSI, "3")
+	ns.iscsiUtil = &fixedISCSIInventory{mockISCSIUtil: mi, sessions: iscsiSessionPortals(
+		"Target: iqn.2026-05.example.v3:v1 (non-flash)\n\tCurrent Portal: 10.0.0.1:3260,1\n\t\tiSCSI Session State: FAILED\n",
+		"iqn.2026-05.example.v3:v1")}
+	_, err := ns.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
+		VolumeId: "v1", StagingTargetPath: staging, TargetPath: filepath.Join(t.TempDir(), "pod"),
+		VolumeCapability: testVolumeCapability(),
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("publish with a not-logged-in only session: err=%v, want FailedPrecondition", err)
+	}
+	assertNoPathChange(t, append(mi.calls, mn.calls...))
 }
 
 // The one NVMe path of a mounted replicated volume must be live: a single
