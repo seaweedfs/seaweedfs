@@ -33,6 +33,7 @@ const maxCSIEncryptedFileBytes = s3_constants.S3MaxPartSize
 // fh.entryLock (Lock) so concurrent Readers holding fh.entryLock.RLock() can
 // safely serve read-your-own-writes.
 type sseCSIStage struct {
+	mtime        string // explicit timestamp for a combined truncate and utimens
 	resize       *pendingCSIResize
 	base         *filer_pb.Entry
 	baseETag     string
@@ -405,7 +406,7 @@ func (wfs *WFS) publishCSIStage(ctx context.Context, path util.FullPath, stage *
 	if stage.uploadID == "" {
 		stage.uploadID = uuid.NewString()
 	}
-	publication := &mountPublication{revision: stage.base.CommitTsNs, id: stage.uploadID}
+	publication := &mountPublication{mtime: stage.mtime, revision: stage.base.CommitTsNs, id: stage.uploadID}
 	etag, err := wfs.option.SSES3Reader.putMountFile(ctx, wfs.option.FilerMountRootPath, string(path),
 		stage.baseETag, wfs.option.Collection, stage.baseInode, io.NewSectionReader(&stage.data, 0, size), size, publication)
 	if !publication.attempted {
@@ -594,9 +595,9 @@ func (wfs *WFS) flushOpenCSIHandle(ctx context.Context, inode uint64) fuse.Statu
 // resizeCSIEncryptedFile resizes fh (incorporating any staged writes) and
 // publishes the new encrypted file synchronously to the S3 gateway.
 func (wfs *WFS) resizeCSIEncryptedFile(ctx context.Context, fh *FileHandle, size uint64) fuse.Status {
-	return wfs.resizeCSIAtRevision(ctx, fh, size, nil)
+	return wfs.resizeCSIAtRevision(ctx, fh, size, nil, "")
 }
-func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size uint64, created *filer_pb.Entry) fuse.Status {
+func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size uint64, created *filer_pb.Entry, mtime string) fuse.Status {
 	if size > maxCSIEncryptedFileBytes {
 		return fuse.Status(syscall.EFBIG)
 	}
@@ -643,6 +644,7 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 	// only the length of a private view: reads past its last page yield zeros.
 	// Never truncate the backing file or attach a failed resize to the handle.
 	candidate := *stage
+	candidate.mtime = mtime
 	candidate.data.size = int64(size)
 	var extra int64
 	if reserved := stage.baseSize + uint64(stage.chargedQuota); size > reserved {

@@ -94,10 +94,17 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			if otherValid != 0 && !modeMatches() && wfs.IsOverQuotaWithUncommitted() {
 				return fuse.Status(syscall.ENOSPC)
 			}
-			if status := wfs.resizeCSIEncryptedFile(ctx, fh, size); status != fuse.OK {
+			// Commit a requested timestamp in the same conditional upload. A
+			// failed metadata RPC must not leave a truncated file behind.
+			var mtime string
+			if stamp, ok := input.GetMTime(); ok && input.Valid&fuse.FATTR_MTIME_NOW == 0 {
+				mtime = stamp.UTC().Format(time.RFC3339Nano)
+			}
+			if status := wfs.resizeCSIAtRevision(ctx, fh, size, nil, mtime); status != fuse.OK {
 				return status
 			}
 			sseResized = true
+			otherValid &^= fuse.FATTR_MTIME
 			// The publication adopts the filer's entry, which a peer may have changed.
 			if modeMatches() {
 				otherValid = 0
@@ -111,7 +118,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 				return fuse.OK
 			}
 			stripped := *input
-			stripped.Valid &^= fuse.FATTR_SIZE
+			stripped.Valid &^= fuse.FATTR_SIZE | fuse.FATTR_MTIME | fuse.FATTR_MTIME_NOW
 			input = &stripped
 		} else {
 			ctx, cancelFunc := ctxFromCancel(cancel)

@@ -24,6 +24,7 @@ import (
 type mountPublication struct {
 	revision  int64
 	attempted bool
+	mtime     string
 	id        string
 }
 
@@ -139,6 +140,9 @@ func (r *SSES3Reader) putMountFile(ctx context.Context, mountRoot, fullPath, pre
 					}
 					if publication != nil {
 						q.Set(s3_constants.MountSSES3RevisionQuery, strconv.FormatInt(publication.revision, 10))
+						if publication.mtime != "" {
+							q.Set(s3_constants.MountSSES3MtimeQuery, publication.mtime)
+						}
 						if publication.id != "" {
 							q.Set(s3_constants.MountSSES3UploadQuery, publication.id)
 						}
