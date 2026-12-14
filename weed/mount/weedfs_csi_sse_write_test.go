@@ -80,3 +80,72 @@ func TestCSISSES3QuotaRefreshInstallsFileCount(t *testing.T) {
 		t.Fatalf("file count after a quota refresh = %d, want 7", got)
 	}
 }
+
+func ageSSEPublished(wfs *WFS) {
+	wfs.quotaMu.Lock()
+	defer wfs.quotaMu.Unlock()
+	for i := range wfs.ssePublished {
+		wfs.ssePublished[i].at = wfs.ssePublished[i].at.Add(-sseStatisticsLag)
+	}
+}
+
+// Deleting another file can keep the usage from rising across a publication.
+func TestCSISSES3QuotaRetiresReflectedChargeWithoutGrowth(t *testing.T) {
+	f := &statsFiler{total: 1 << 30}
+	f.used.Store(3 << 20)
+	wfs := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, wfs, f)
+	wfs.option.Quota = 4 << 20
+	wfs.option.SSES3CSIWrite = true
+	wfs.ResetUncommittedBytes()
+	t.Cleanup(wfs.ResetUncommittedBytes)
+	wfs.checkQuotaOnce()
+	if !wfs.reserveSSEQuota(1 << 20) {
+		t.Fatal("initial reservation failed")
+	}
+	wfs.settleSSEQuota(1<<20, 1<<20)
+
+	wfs.checkQuotaOnce()
+	if !wfs.isOverQuotaAfter(1) {
+		t.Fatal("a sample taken right after the publication retired its charge")
+	}
+	ageSSEPublished(wfs)
+	for i := 0; i < 2; i++ {
+		wfs.checkQuotaOnce()
+		if wfs.isOverQuotaAfter(1<<20) || !wfs.isOverQuotaAfter(1<<20+1) {
+			t.Fatalf("refresh %d: want exactly 1 MiB available", i)
+		}
+	}
+}
+
+// A reply can already count a write that settled while it was in flight.
+func TestCSISSES3QuotaRetiresChargeSettledDuringRefresh(t *testing.T) {
+	f := &statsFiler{total: 1 << 30, release: make(chan struct{})}
+	wfs := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, wfs, f)
+	wfs.option.Quota = 4 << 20
+	wfs.option.SSES3CSIWrite = true
+	wfs.ResetUncommittedBytes()
+	t.Cleanup(wfs.ResetUncommittedBytes)
+	if !wfs.reserveSSEQuota(3 << 20) {
+		t.Fatal("initial reservation failed")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wfs.checkQuotaOnce()
+	}()
+	waitUntil(t, "statistics snapshot", func() bool { return f.calls.Load() > 0 })
+	wfs.settleSSEQuota(3<<20, 3<<20)
+	f.used.Store(3 << 20)
+	close(f.release)
+	<-done
+
+	ageSSEPublished(wfs)
+	for i := 0; i < 2; i++ {
+		wfs.checkQuotaOnce()
+		if wfs.isOverQuotaAfter(1<<20) || !wfs.isOverQuotaAfter(1<<20+1) {
+			t.Fatalf("refresh %d: want exactly 1 MiB available", i)
+		}
+	}
+}
