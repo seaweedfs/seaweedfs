@@ -145,7 +145,7 @@ guessed name, and stop if the check below shows anything else.
 NQN=nqn.2026-05.io.seaweedfs:v1
 DEV=$(for b in /sys/block/nvme*; do [ "$(cat "$b/device/subsysnqn" 2>/dev/null)" = "$NQN" ] && [ -b "/dev/${b##*/}" ] && echo "/dev/${b##*/}"; done)
 echo "$DEV"; lsblk -o NAME,SIZE,MODEL,FSTYPE "$DEV"   # must be one 256M SeaweedFS disk, with no FSTYPE
-[ -b "$DEV" ] && [ -z "$(lsblk -dno FSTYPE "$DEV")" ] && sudo mkfs.ext4 "$DEV" &&
+[ -b "$DEV" ] && [ -z "$(lsblk -no FSTYPE,PTTYPE "$DEV" | tr -d '[:space:]')" ] && sudo mkfs.ext4 "$DEV" &&
   sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1
 echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt
 sync
