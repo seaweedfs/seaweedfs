@@ -46,9 +46,9 @@ const nodeRecordTempPrefix = ".tmp-"
 // in the same directory is written and synced, renamed over the record, and
 // the directory is synced, so a crash leaves the previous record or none.
 //
-// A record owns its staging path: write refuses a record whose staging path
-// another volume's record holds. The check and the write are one critical
-// section under mu.
+// A staging path is held by at most one record: write refuses a record for a
+// path that a record with a different volume id holds. The check and the
+// write are one critical section under mu.
 type nodeStateStore struct {
 	dir string
 	mu  sync.Mutex

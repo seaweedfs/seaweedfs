@@ -54,10 +54,10 @@ func TestNodeStateStoreUnreadableOrMalformedRecordIsUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, setup := range map[string]func(p string) error{
-		"empty":          func(p string) error { return os.WriteFile(p, nil, 0o600) },
-		"not json":       func(p string) error { return os.WriteFile(p, []byte("3"), 0o600) },
-		"another volume": func(p string) error { return os.WriteFile(p, otherBytes, 0o600) },
-		"a directory":    func(p string) error { return os.Mkdir(p, 0o700) },
+		"empty":              func(p string) error { return os.WriteFile(p, nil, 0o600) },
+		"not json":           func(p string) error { return os.WriteFile(p, []byte("3"), 0o600) },
+		"volume id mismatch": func(p string) error { return os.WriteFile(p, otherBytes, 0o600) },
+		"a directory":        func(p string) error { return os.Mkdir(p, 0o700) },
 		"target transport": func(p string) error {
 			return os.WriteFile(p, []byte(`{"volumeID":"v1","transport":"nvme","target":"iqn.x:v1","stagingPath":"/s"}`), 0o600)
 		},
@@ -164,7 +164,7 @@ func TestNodeStateStoreARecordOwnsItsStagingPath(t *testing.T) {
 	v2 := testRecord("v2")
 	v2.StagingPath = v1.StagingPath
 	if err := st.write(v2); err == nil {
-		t.Fatal("a second volume's record took a recorded staging path")
+		t.Fatal("two records hold one staging path")
 	}
 	if owner, err := st.volumeAtStagingPath(v1.StagingPath); owner != "v1" || err != nil {
 		t.Fatalf("owner=%q err=%v, want v1", owner, err)
@@ -202,6 +202,6 @@ func TestNodeStateStoreComparesCleanStagingPaths(t *testing.T) {
 	v2 := testRecord("v2")
 	v2.StagingPath = "/staging/x/../v1/."
 	if err := st.write(v2); err == nil {
-		t.Fatal("a second volume's record took a recorded staging path spelled differently")
+		t.Fatal("two records hold one staging path, spelled differently")
 	}
 }

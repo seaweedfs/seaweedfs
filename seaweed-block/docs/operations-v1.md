@@ -122,7 +122,7 @@ If the plugin cannot open the directory, it logs `node state directory: ...` at 
 unstage on that node fails until the directory is usable.
 
 A record that cannot be read fails the operations that need it with `node record <file> (volume "<id>") cannot be
-used`; new stages of other volumes on that node fail too until it is cleared. To clear it on that node:
+used`; all new stages on that node fail until it is cleared. To clear it on that node:
 
 1. Stop the workloads using volume `<id>` on the node.
 2. If its staging path is still mounted (`findmnt | grep <id>`), unmount it (`umount <staging path>`).

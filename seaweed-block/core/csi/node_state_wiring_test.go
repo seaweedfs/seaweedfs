@@ -86,7 +86,7 @@ func TestReplicationFactorComesFromTheNodeRecordOrRequest(t *testing.T) {
 
 func TestARecordlessMountIsAdoptedOnlyWhenItsDeviceIsTheVolumesTarget(t *testing.T) {
 	for name, setup := range map[string]func(mm *mockMountUtil, staging string){
-		"another target": func(mm *mockMountUtil, staging string) {
+		"target mismatch": func(mm *mockMountUtil, staging string) {
 			mm.mountedTargets = map[string][2]string{staging: {transportNVMe, stateV2NQN}}
 		},
 		"another transport": func(mm *mockMountUtil, staging string) {
