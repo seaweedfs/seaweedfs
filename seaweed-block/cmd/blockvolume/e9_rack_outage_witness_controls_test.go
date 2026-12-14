@@ -426,6 +426,28 @@ func TestE9RecordProbeScoresItsOwnDeadline(t *testing.T) {
 	}
 }
 
+// A probe whose own deadline has passed when it is dispatched (the clock
+// read after a round's reserve check can already be past the bound) is
+// not made: it would answer a deadline without reaching the store, and a
+// live control after it would pair that deadline and pass the witness.
+func TestE9ProbePastItsDeadlineIsNotMade(t *testing.T) {
+	for _, past := range []time.Duration{0, time.Millisecond} {
+		clk := &e9FakeClock{t: time.Unix(1000, 0)}
+		calls := 0
+		p := e9Prober{own: 30 * time.Second, call: func(time.Time) e9ProbeAnswer {
+			calls++
+			return e9ProbeAnswer{r: rD, text: "context deadline exceeded"}
+		}}
+		rec := e9RecordProbe(clk.t, clk.now, false, p, clk.t.Add(-past))
+		if calls != 0 {
+			t.Errorf("a probe %s past its deadline at dispatch was made (%v)", past, rec)
+		}
+		if ok, why := e9JudgeOutageAssigns([]e9OutageProbe{rec, {control: true, r: rG, rack: "rackA"}}, e9Live); ok {
+			t.Errorf("a probe %s past its deadline at dispatch, then a live control, passed the witness: %s", past, why)
+		}
+	}
+}
+
 // After the outage the 020 probe is repeated under one absolute deadline
 // until granted; a grant observed after the deadline is late, not a grant.
 func TestE9AwaitAssignGranted(t *testing.T) {
@@ -446,6 +468,14 @@ func TestE9AwaitAssignGranted(t *testing.T) {
 		ps, _ := run(e9TimedProbe{rR, time.Second}, e9TimedProbe{rG, 12 * time.Second})
 		if ok, why := e9JudgeRecoveryAssign(ps); ok || !ps[1].late {
 			t.Fatalf("%v (%s) over %v; want a fail with the grant late", ok, why, ps)
+		}
+	})
+	t.Run("a late grant does not stop the probes", func(t *testing.T) {
+		clk := &e9FakeClock{t: time.Unix(1000, 0)}
+		p, _ := e9TimedScript(clk, e9TimedProbe{rG, 31 * time.Second}, e9TimedProbe{rG, time.Second})
+		ps := e9AwaitAssignGranted(clk.t.Add(120*time.Second), clk.now, clk.sleep, e9ProberOf(30*time.Second, "rackC", p))
+		if ok, why := e9JudgeRecoveryAssign(ps); !ok || len(ps) != 2 || !ps[0].late {
+			t.Fatalf("%v (%s) over %v; want the late grant recorded and the next probe granted in time", ok, why, ps)
 		}
 	})
 	t.Run("refusals until the deadline fail and stop dispatching at it", func(t *testing.T) {

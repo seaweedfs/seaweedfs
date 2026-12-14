@@ -425,8 +425,10 @@ func TestE9LoadCommandEndsByTheLoadDeadline(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	e9LoadBound(c, deadline)
 	c.ioCmd(0x1, 0, 1)
-	if rec.deadline.After(deadline) {
-		t.Errorf("a command dispatched 1s before the load's deadline got a socket deadline %s past it", rec.deadline.Sub(deadline))
+	// The socket deadline is the load's deadline itself: a zero or past
+	// deadline, or one set only when the load's cap applies, fails here.
+	if !rec.deadline.Equal(deadline) {
+		t.Errorf("a command dispatched 1s before the load's deadline got socket deadline %v, want the load's %v", rec.deadline, deadline)
 	}
 	far := &deadlineConn{}
 	c = &nvmeInitiator{io: far}
