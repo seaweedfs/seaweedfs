@@ -1,6 +1,12 @@
 package csi
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+)
 
 func TestParseISCSIMultipathDeviceForIQN_UsesRawDeviceMembership(t *testing.T) {
 	out := `mpatha (36001405f7d3f3e5a) dm-0 LIO-ORG,sw-block
@@ -140,5 +146,126 @@ func TestNVMeConnectAlreadyConnectedIsIdempotentSuccess(t *testing.T) {
 	}
 	if nvmeConnectAlreadyConnected("connection refused") {
 		t.Fatal("unrelated connect failure must not be ignored")
+	}
+}
+
+// mountedAt is the real IsMounted check: mounted only when mountinfo lists
+// the resolved target; a missing target is not mounted; an unreadable
+// mountinfo is an error, never "not mounted".
+func TestMountedAtReadsMountinfo(t *testing.T) {
+	dir := t.TempDir()
+	staging := filepath.Join(dir, "staging dir")
+	other := filepath.Join(dir, "other")
+	for _, d := range []string{staging, other} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(staging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mountinfo := filepath.Join(dir, "mountinfo")
+	line := "36 25 8:17 / " + strings.ReplaceAll(filepath.Clean(resolved), " ", `\040`) + " rw,relatime shared:1 - ext4 /dev/sdb1 rw\n"
+	if err := os.WriteFile(mountinfo, []byte("25 1 0:21 / /proc rw - proc proc rw\n"+line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, mountinfo, target string
+		mounted, wantErr        bool
+	}{
+		{"listed", mountinfo, staging, true, false},
+		{"not listed", mountinfo, other, false, false},
+		{"missing target", mountinfo, filepath.Join(dir, "gone"), false, false},
+		{"unreadable mountinfo", filepath.Join(dir, "no-mountinfo"), staging, false, true},
+	}
+	for _, c := range cases {
+		mounted, err := mountedAt(c.mountinfo, c.target)
+		if mounted != c.mounted || (err != nil) != c.wantErr {
+			t.Errorf("%s: mounted=%v err=%v, want mounted=%v error=%v", c.name, mounted, err, c.mounted, c.wantErr)
+		}
+	}
+}
+
+// deviceMountPoints matches a device and its partitions by major:minor in
+// mountinfo; an unreadable device is an error, never "not mounted".
+func TestDeviceMountPointsReadsSysfsAndMountinfo(t *testing.T) {
+	sys := t.TempDir()
+	mk := func(dir, dev string) {
+		if err := os.MkdirAll(filepath.Join(dir, "holders"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "dev"), []byte(dev+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk(filepath.Join(sys, "sdb"), "8:16")
+	mk(filepath.Join(sys, "sdb", "sdb1"), "8:17")
+	if err := os.WriteFile(filepath.Join(sys, "sdb", "sdb1", "partition"), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mk(filepath.Join(sys, "sdc"), "8:32")
+	mountinfo := "22 1 8:17 / /var/lib/kubelet/staging\\040a rw - ext4 /dev/sdb1 rw\n25 1 0:21 / /proc rw - proc proc rw\n"
+	if got, err := deviceMountPoints(sys, "sdb", mountinfo); err != nil || len(got) != 1 || got[0] != "/var/lib/kubelet/staging a" {
+		t.Errorf("sdb: %v %v, want its partition's mount point", got, err)
+	}
+	if got, err := deviceMountPoints(sys, "sdc", mountinfo); err != nil || len(got) != 0 {
+		t.Errorf("sdc: %v %v, want none", got, err)
+	}
+	if _, err := deviceMountPoints(sys, "sdd", mountinfo); err == nil {
+		t.Error("an unreadable device must be an error")
+	}
+}
+
+// A partition whose marker cannot be looked up (an error other than "does not
+// exist") is not skipped: deviceMountPoints reports the error instead of
+// leaving out a partition that may be mounted.
+func TestDeviceMountPointsReportsAPartitionLookupError(t *testing.T) {
+	sys := t.TempDir()
+	for dir, dev := range map[string]string{filepath.Join(sys, "sdb"): "8:16", filepath.Join(sys, "sdb", "sdb1"): "8:17"} {
+		if err := os.MkdirAll(filepath.Join(dir, "holders"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "dev"), []byte(dev+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := statPartitionMarker
+	defer func() { statPartitionMarker = saved }()
+	statPartitionMarker = func(string) (os.FileInfo, error) { return nil, syscall.EIO }
+	mountinfo := "22 1 8:17 / /var/lib/kubelet/staging-a rw - ext4 /dev/sdb1 rw\n"
+	if got, err := deviceMountPoints(sys, "sdb", mountinfo); err == nil {
+		t.Fatalf("partition lookup failed but deviceMountPoints returned %v, nil", got)
+	}
+}
+
+// A device (or partition) held by another block device, such as a device
+// mapper map that may itself be mounted, is not proven unmounted by its own
+// major:minor: deviceMountPoints reports it as an error.
+func TestDeviceMountPointsReportsAHeldDevice(t *testing.T) {
+	for _, held := range []string{"sdb", "sdb1"} {
+		sys := t.TempDir()
+		for dir, dev := range map[string]string{filepath.Join(sys, "sdb"): "8:16", filepath.Join(sys, "sdb", "sdb1"): "8:17"} {
+			if err := os.MkdirAll(filepath.Join(dir, "holders"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "dev"), []byte(dev+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(sys, "sdb", "sdb1", "partition"), []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(sys, "sdb")
+		if held == "sdb1" {
+			dir = filepath.Join(dir, "sdb1")
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "holders", "dm-0"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mountinfo := "22 1 253:0 / /var/lib/kubelet/staging-a rw - ext4 /dev/mapper/x rw\n"
+		if got, err := deviceMountPoints(sys, "sdb", mountinfo); err == nil {
+			t.Errorf("%s held by dm-0: deviceMountPoints returned %v, nil", held, got)
+		}
 	}
 }

@@ -21,6 +21,9 @@ const (
 	transportFile  = ".transport"
 	volumeFile     = ".volume"
 	targetFile     = ".target"
+	// replicationFactorFile records the volume context's replicationFactor
+	// at stage, so a mounted volume's replication factor is a node fact.
+	replicationFactorFile = ".replication-factor"
 )
 
 var (
@@ -36,6 +39,9 @@ type ISCSIUtil interface {
 	GetDeviceByIQN(ctx context.Context, iqn, portal string) (string, error)
 	GetMultipathDeviceByIQN(ctx context.Context, iqn string, minPaths int) (string, error)
 	IsLoggedIn(ctx context.Context, iqn, portal string) (bool, error)
+	// SessionPortals lists one entry per session for iqn: its portal when the
+	// session is logged in, "" when it is not or cannot be read.
+	SessionPortals(ctx context.Context, iqn string) ([]string, error)
 	RescanDevice(ctx context.Context, iqn string) error
 }
 
@@ -53,6 +59,9 @@ type NVMeConnectedPath struct {
 	Addr       string
 	Controller string
 	Transport  FrontendTransport
+	// State is the controller state as the kernel reports it, lower case
+	// ("live", "connecting", ...); empty when not reported.
+	State string
 }
 
 type ISCSIAuth struct {
@@ -65,6 +74,9 @@ type MountUtil interface {
 	BindMount(ctx context.Context, source, target string, readOnly bool) error
 	Unmount(ctx context.Context, target string) error
 	IsMounted(ctx context.Context, target string) (bool, error)
+	// DeviceMountPoints lists where the block device, or a partition of it,
+	// is mounted in this mount namespace; an unreadable source is an error.
+	DeviceMountPoints(ctx context.Context, device string) ([]string, error)
 }
 
 type stagedVolumeInfo struct {
@@ -79,6 +91,8 @@ type stagedVolumeInfo struct {
 	transport     string
 	fsType        string
 	stagingPath   string
+	// replicationFactor is the volume context value recorded at stage.
+	replicationFactor string
 }
 
 type NodeServer struct {
@@ -94,6 +108,8 @@ type NodeServer struct {
 
 	stagedMu sync.Mutex
 	staged   map[string]*stagedVolumeInfo
+
+	volumeOps volumeOpLocks
 }
 
 type NodeConfig struct {
@@ -152,6 +168,11 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 	if s.mountUtil == nil {
 		return nil, status.Error(codes.FailedPrecondition, "node attach utilities are not configured")
 	}
+	unlock, err := s.volumeOps.lock(ctx, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	mounted, err := s.mountUtil.IsMounted(ctx, stagingPath)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "check mount: %v", err)
@@ -159,6 +180,17 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 	if mounted {
 		if err := s.validateMountedStagingVolume(volumeID, stagingPath); err != nil {
 			return nil, err
+		}
+		rf, err := s.mountedReplicationFactor(req.GetVolumeContext(), volumeID, stagingPath)
+		if err != nil {
+			return nil, err
+		}
+		if !singleReplicaVolume(rf) {
+			if err := s.checkMountedReplicatedPaths(ctx, volumeID, stagingPath, rf); err != nil {
+				return nil, err
+			}
+			s.logger.Printf("NodeStageVolume: %s already mounted at %s", volumeID, stagingPath)
+			return &csipb.NodeStageVolumeResponse{}, nil
 		}
 		transport := transportFromContext(req.GetPublishContext(), req.GetVolumeContext())
 		if transport == "" {
@@ -173,6 +205,9 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 		return &csipb.NodeStageVolumeResponse{}, nil
 	}
 
+	if err := s.refuseAnotherStagingPath(ctx, req.GetVolumeContext(), volumeID, stagingPath); err != nil {
+		return nil, err
+	}
 	transport := transportFromContext(req.GetPublishContext(), req.GetVolumeContext())
 	if transport == transportNVMe {
 		return s.stageNVMe(ctx, req, volumeID, stagingPath)
@@ -187,6 +222,10 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 	publish := s.refreshPublishContext(ctx, volumeID, req.GetPublishContext())
 	publishContext := publish.Context
 	multipathRequested := iscsiMultipathFromContext(req.GetPublishContext()) || iscsiMultipathFromContext(req.GetVolumeContext())
+	replicationFactor := req.GetVolumeContext()["replicationFactor"]
+	if (multipathRequested || iscsiMultipathFromContext(publishContext)) && !singleReplicaVolume(replicationFactor) {
+		return nil, refuseMultipathForReplicated(replicationFactor)
+	}
 	if multipathRequested || iscsiMultipathFromContext(publishContext) {
 		publish = s.waitForISCSIMultipathPublishContext(ctx, volumeID, publish, 2)
 		publishContext = publish.Context
@@ -222,10 +261,26 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 	if multipath && len(portals) < 2 {
 		return nil, status.Errorf(codes.FailedPrecondition, "iSCSI multipath requires at least two portals, got %d", len(portals))
 	}
+	if len(portals) > 1 && !singleReplicaVolume(replicationFactor) {
+		return nil, refuseMultipathForReplicated(replicationFactor)
+	}
 	if err := validateISCSIAuth(auth); err != nil {
 		return nil, err
 	}
 
+	if !singleReplicaVolume(replicationFactor) {
+		// A fresh stage of a replicated volume never drops an existing
+		// session for its IQN: whatever made it may still use it. A session
+		// to exactly this portal is reused; any other, or one that cannot be
+		// read, refuses the stage.
+		sessions, err := s.iscsiUtil.SessionPortals(ctx, iqn)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "list iscsi sessions: %v", err)
+		}
+		if !replicatedSessionsAdmit(sessions, portal, false) {
+			return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
+		}
+	}
 	loginStarted := false
 	for _, p := range portals {
 		loggedIn, err := s.iscsiUtil.IsLoggedIn(ctx, iqn, p)
@@ -233,7 +288,12 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 			return nil, status.Errorf(codes.Internal, "check iscsi login: %v", err)
 		}
 		if loggedIn && !s.hasStagedIdentity(volumeID, stagingPath) {
-			return nil, status.Errorf(codes.FailedPrecondition, "iSCSI session for %q at %s is already logged in without staged volume identity", iqn, p)
+			if singleReplicaVolume(replicationFactor) {
+				return nil, status.Errorf(codes.FailedPrecondition, "iSCSI session for %q at %s is already logged in without staged volume identity", iqn, p)
+			}
+			// A replicated volume reuses its session to exactly this portal
+			// (a retry after a stage that logged in and then failed).
+			s.logger.Printf("NodeStageVolume: %s reusing the iSCSI session for %q at %s without staging identity", volumeID, iqn, p)
 		}
 		if loggedIn {
 			continue
@@ -252,9 +312,23 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		loginStarted = true
 	}
 
+	if !singleReplicaVolume(replicationFactor) {
+		// Sessions can arrive or go beside the login: check again, and
+		// refuse rather than log anything out.
+		sessions, err := s.iscsiUtil.SessionPortals(ctx, iqn)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "list iscsi sessions after login: %v", err)
+		}
+		if !replicatedSessionsAdmit(sessions, portal, true) {
+			return nil, refuseLeftoverPaths(volumeID, replicationFactor, iqn)
+		}
+	}
 	success := false
 	defer func() {
-		if !success && loginStarted {
+		// A replicated volume's session is never logged out on failure: a
+		// session to the same IQN may not be this call's alone. The retry
+		// reuses it.
+		if !success && loginStarted && singleReplicaVolume(replicationFactor) {
 			_ = s.iscsiUtil.Logout(context.Background(), iqn)
 		}
 	}()
@@ -279,6 +353,9 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 	if mnt := req.GetVolumeCapability().GetMount(); mnt != nil && mnt.FsType != "" {
 		fsType = mnt.FsType
 	}
+	if err := s.refuseDeviceMountedElsewhere(ctx, volumeID, replicationFactor, device); err != nil {
+		return nil, err
+	}
 	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType); err != nil {
 		return nil, status.Errorf(codes.Internal, "format and mount: %v", err)
 	}
@@ -291,6 +368,9 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 	if err := writeTargetFile(stagingPath, iqn); err != nil {
 		s.logger.Printf("NodeStageVolume: %s: %v (non-fatal)", volumeID, err)
 	}
+	if err := writeReplicationFactorFile(stagingPath, replicationFactor); err != nil {
+		s.logger.Printf("NodeStageVolume: %s: %v (non-fatal)", volumeID, err)
+	}
 
 	s.stagedMu.Lock()
 	s.staged[volumeID] = &stagedVolumeInfo{
@@ -301,6 +381,8 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 		transport:   transportISCSI,
 		fsType:      fsType,
 		stagingPath: stagingPath,
+
+		replicationFactor: replicationFactor,
 	}
 	s.stagedMu.Unlock()
 
@@ -317,6 +399,10 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	publish := s.refreshPublishContext(ctx, volumeID, req.GetPublishContext())
 	publishContext := publish.Context
 	multipathRequested := iscsiMultipathFromContext(publishContext) || iscsiMultipathFromContext(req.GetPublishContext()) || iscsiMultipathFromContext(req.GetVolumeContext())
+	replicationFactor := req.GetVolumeContext()["replicationFactor"]
+	if multipathRequested && !singleReplicaVolume(replicationFactor) {
+		return nil, refuseMultipathForReplicated(replicationFactor)
+	}
 	if multipathRequested {
 		publish = s.waitForNVMeMultipathPublishContext(ctx, volumeID, publish, 2)
 		publishContext = publish.Context
@@ -329,6 +415,9 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	}
 	if addr == "" || nqn == "" {
 		return nil, status.Error(codes.FailedPrecondition, "no NVMe publish target")
+	}
+	if len(addrs) > 1 && !singleReplicaVolume(replicationFactor) {
+		return nil, refuseMultipathForReplicated(replicationFactor)
 	}
 	nvmeTransport, err := nvmeTransportFromContexts(publishContext, req.GetVolumeContext())
 	if err != nil {
@@ -352,17 +441,30 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "list nvme paths before connect: %v", err)
 	}
+	if !singleReplicaVolume(replicationFactor) {
+		// A fresh stage of a replicated volume never drops an existing path
+		// for its NQN: whatever made it may still use it. A path to exactly
+		// this address and transport is reused; any other, or one that
+		// cannot be identified, refuses the stage.
+		if !replicatedPathsAdmit(pathsBeforeConnect, addr, nvmeTransport, false) {
+			return nil, refuseLeftoverPaths(volumeID, replicationFactor, nqn)
+		}
+	}
 	existingControllers := make(map[string]struct{}, len(pathsBeforeConnect))
 	for _, path := range pathsBeforeConnect {
-		if path.Controller != "" {
-			existingControllers[path.Controller] = struct{}{}
+		if path.Controller == "" {
+			continue
 		}
+		existingControllers[path.Controller] = struct{}{}
 	}
 	attemptedPaths := make(map[string]struct{}, len(addrs))
 	connectStarted := false
 	success := false
 	defer func() {
-		if success || !connectStarted {
+		// A replicated volume's paths are never disconnected on failure: a
+		// path to the same NQN may not be this call's alone. The retry
+		// reuses it.
+		if success || !connectStarted || !singleReplicaVolume(replicationFactor) {
 			return
 		}
 		paths, listErr := s.nvmeUtil.ListPaths(context.Background(), nqn)
@@ -418,8 +520,20 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	if err := s.waitForNVMePathsConnected(ctx, nqn, nvmeTransport, addrs, 60*time.Second); err != nil {
 		return nil, err
 	}
-	if _, err := s.pruneStaleMountedNVMePaths(ctx, nqn, nvmeTransport, addrs); err != nil {
-		return nil, err
+	if singleReplicaVolume(replicationFactor) {
+		if _, err := s.pruneStaleMountedNVMePaths(ctx, nqn, nvmeTransport, addrs); err != nil {
+			return nil, err
+		}
+	} else {
+		// Paths can arrive, go or change state beside the connect: check
+		// again, and refuse rather than disconnect anything.
+		paths, err := s.nvmeUtil.ListPaths(ctx, nqn)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "list nvme paths after connect: %v", err)
+		}
+		if !replicatedPathsAdmit(paths, addr, nvmeTransport, true) {
+			return nil, refuseLeftoverPaths(volumeID, replicationFactor, nqn)
+		}
 	}
 
 	device, err := s.nvmeUtil.GetDeviceByNQN(ctx, nqn)
@@ -436,6 +550,9 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	if mnt := req.GetVolumeCapability().GetMount(); mnt != nil && mnt.FsType != "" {
 		fsType = mnt.FsType
 	}
+	if err := s.refuseDeviceMountedElsewhere(ctx, volumeID, replicationFactor, device); err != nil {
+		return nil, err
+	}
 	if err := s.mountUtil.FormatAndMount(ctx, device, stagingPath, fsType); err != nil {
 		return nil, status.Errorf(codes.Internal, "format and mount: %v", err)
 	}
@@ -448,6 +565,9 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	if err := writeTargetFile(stagingPath, nqn); err != nil {
 		s.logger.Printf("NodeStageVolume: %s: %v (non-fatal)", volumeID, err)
 	}
+	if err := writeReplicationFactorFile(stagingPath, replicationFactor); err != nil {
+		s.logger.Printf("NodeStageVolume: %s: %v (non-fatal)", volumeID, err)
+	}
 	s.stagedMu.Lock()
 	s.staged[volumeID] = &stagedVolumeInfo{
 		nqn:           nqn,
@@ -458,6 +578,8 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 		transport:     transportNVMe,
 		fsType:        fsType,
 		stagingPath:   stagingPath,
+
+		replicationFactor: replicationFactor,
 	}
 	s.stagedMu.Unlock()
 
@@ -471,52 +593,22 @@ func (s *NodeServer) ReconcileMountedNVMeVolumes(ctx context.Context) (MountedNV
 	if s.mountUtil == nil {
 		return MountedNVMeReconnectResult{}, status.Error(codes.FailedPrecondition, "mount utility is not configured")
 	}
-	type stagedSnapshot struct {
-		volumeID string
-		info     stagedVolumeInfo
-	}
-	var volumes []stagedSnapshot
+	var volumeIDs []string
 	s.stagedMu.Lock()
 	for volumeID, info := range s.staged {
 		if info == nil || info.transport != transportNVMe || info.stagingPath == "" {
 			continue
 		}
-		volumes = append(volumes, stagedSnapshot{volumeID: volumeID, info: *info})
+		volumeIDs = append(volumeIDs, volumeID)
 	}
 	s.stagedMu.Unlock()
 
 	var result MountedNVMeReconnectResult
-	for _, volume := range volumes {
-		mounted, err := s.mountUtil.IsMounted(ctx, volume.info.stagingPath)
-		if err != nil {
-			result.Failed++
-			return result, status.Errorf(codes.Internal, "check mount: %v", err)
+	for _, volumeID := range volumeIDs {
+		checked, outcome, err := s.reconcileOneMountedNVMeVolume(ctx, volumeID)
+		if checked {
+			result.Checked++
 		}
-		if !mounted {
-			continue
-		}
-		if err := s.validateMountedStagingVolume(volume.volumeID, volume.info.stagingPath); err != nil {
-			result.Failed++
-			return result, err
-		}
-		publishContext := map[string]string{
-			"protocol":      transportNVMe,
-			"nvmeTransport": string(normalizeFrontendTransport(ProtocolNVMe, volume.info.nvmeTransport)),
-			"nvmeAddr":      volume.info.nvmeAddr,
-			"nqn":           volume.info.nqn,
-		}
-		if len(volume.info.nvmeAddrs) > 0 {
-			publishContext["nvmeAddrs"] = strings.Join(volume.info.nvmeAddrs, ",")
-		}
-		if volume.info.multipath || len(volume.info.nvmeAddrs) > 1 {
-			publishContext["stage2_multipath"] = "true"
-		}
-		outcome, err := s.reconcileMountedNVMePaths(ctx, &csipb.NodeStageVolumeRequest{
-			VolumeId:          volume.volumeID,
-			StagingTargetPath: volume.info.stagingPath,
-			PublishContext:    publishContext,
-		}, volume.volumeID, volume.info.stagingPath)
-		result.Checked++
 		if err != nil {
 			result.Failed++
 			return result, err
@@ -529,6 +621,65 @@ func (s *NodeServer) ReconcileMountedNVMeVolumes(ctx context.Context) (MountedNV
 		}
 	}
 	return result, nil
+}
+
+// reconcileOneMountedNVMeVolume reconnects one mounted single-replica NVMe
+// volume under the volume's operation lock: its staged state is read, checked
+// and acted on with no Unstage or Stage in between.
+func (s *NodeServer) reconcileOneMountedNVMeVolume(ctx context.Context, volumeID string) (bool, mountedNVMeReconcileOutcome, error) {
+	// The pass holds the volume's lock: its own deadline gives the lock back
+	// if the kernel hangs, and the next interval retries.
+	ctx, cancel := context.WithTimeout(ctx, mountedNVMeReconcileTimeout)
+	defer cancel()
+	unlock, err := s.volumeOps.lock(ctx, volumeID)
+	if err != nil {
+		return false, mountedNVMeReconcileOutcome{}, err
+	}
+	defer unlock()
+	s.stagedMu.Lock()
+	current := s.staged[volumeID]
+	var info stagedVolumeInfo
+	if current != nil {
+		info = *current
+	}
+	s.stagedMu.Unlock()
+	if current == nil || info.transport != transportNVMe || info.stagingPath == "" {
+		return false, mountedNVMeReconcileOutcome{}, nil
+	}
+	mounted, err := s.mountUtil.IsMounted(ctx, info.stagingPath)
+	if err != nil {
+		return false, mountedNVMeReconcileOutcome{}, status.Errorf(codes.Internal, "check mount: %v", err)
+	}
+	if !mounted {
+		return false, mountedNVMeReconcileOutcome{}, nil
+	}
+	if rf, err := s.mountedReplicationFactor(nil, volumeID, info.stagingPath); err != nil || !singleReplicaVolume(rf) {
+		// A replicated volume is not reconnected while mounted: after an
+		// unplanned failover the guest would continue on the promoted
+		// replica as the same disk.
+		return false, mountedNVMeReconcileOutcome{}, nil
+	}
+	if err := s.validateMountedStagingVolume(volumeID, info.stagingPath); err != nil {
+		return false, mountedNVMeReconcileOutcome{}, err
+	}
+	publishContext := map[string]string{
+		"protocol":      transportNVMe,
+		"nvmeTransport": string(normalizeFrontendTransport(ProtocolNVMe, info.nvmeTransport)),
+		"nvmeAddr":      info.nvmeAddr,
+		"nqn":           info.nqn,
+	}
+	if len(info.nvmeAddrs) > 0 {
+		publishContext["nvmeAddrs"] = strings.Join(info.nvmeAddrs, ",")
+	}
+	if info.multipath || len(info.nvmeAddrs) > 1 {
+		publishContext["stage2_multipath"] = "true"
+	}
+	outcome, err := s.reconcileMountedNVMePaths(ctx, &csipb.NodeStageVolumeRequest{
+		VolumeId:          volumeID,
+		StagingTargetPath: info.stagingPath,
+		PublishContext:    publishContext,
+	}, volumeID, info.stagingPath)
+	return true, outcome, err
 }
 
 func (s *NodeServer) StartMountedNVMeReconnectOwner(ctx context.Context, interval time.Duration) {
@@ -559,6 +710,16 @@ func (s *NodeServer) StartMountedNVMeReconnectOwner(ctx context.Context, interva
 func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.NodeStageVolumeRequest, volumeID, stagingPath string) (mountedNVMeReconcileOutcome, error) {
 	if s.nvmeUtil == nil {
 		return mountedNVMeReconcileOutcome{}, status.Error(codes.FailedPrecondition, "NVMe attach utility is not configured")
+	}
+	replicationFactor, err := s.mountedReplicationFactor(req.GetVolumeContext(), volumeID, stagingPath)
+	if err != nil {
+		return mountedNVMeReconcileOutcome{}, err
+	}
+	if !singleReplicaVolume(replicationFactor) {
+		// A mounted replicated volume keeps its paths: after an unplanned
+		// failover the guest would continue on the promoted replica as the
+		// same disk (checkMountedReplicatedPaths checks it instead).
+		return mountedNVMeReconcileOutcome{}, nil
 	}
 	publish := s.refreshPublishContext(ctx, volumeID, req.GetPublishContext())
 	publishContext := publish.Context
@@ -653,6 +814,8 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 		multipath:     len(addrs) > 1,
 		transport:     transportNVMe,
 		stagingPath:   stagingPath,
+
+		replicationFactor: replicationFactor,
 	}
 	s.stagedMu.Unlock()
 	if outcome.connectedNewPath || outcome.prunedStalePath {
@@ -775,6 +938,11 @@ func (s *NodeServer) NodeUnstageVolume(ctx context.Context, req *csipb.NodeUnsta
 	if s.mountUtil == nil {
 		return nil, status.Error(codes.FailedPrecondition, "mount utility is not configured")
 	}
+	unlock, err := s.volumeOps.lock(ctx, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	s.stagedMu.Lock()
 	info := s.staged[volumeID]
@@ -821,6 +989,7 @@ func (s *NodeServer) NodeUnstageVolume(ctx context.Context, req *csipb.NodeUnsta
 	_ = os.Remove(filepath.Join(stagingPath, transportFile))
 	_ = os.Remove(filepath.Join(stagingPath, volumeFile))
 	_ = os.Remove(filepath.Join(stagingPath, targetFile))
+	_ = os.Remove(filepath.Join(stagingPath, replicationFactorFile))
 	s.stagedMu.Lock()
 	delete(s.staged, volumeID)
 	s.stagedMu.Unlock()
@@ -843,8 +1012,24 @@ func (s *NodeServer) NodePublishVolume(ctx context.Context, req *csipb.NodePubli
 	if s.mountUtil == nil {
 		return nil, status.Error(codes.FailedPrecondition, "mount utility is not configured")
 	}
+	// Held from the check through the bind: no Unstage + Stage of the volume
+	// lands between them.
+	unlock, err := s.volumeOps.lock(ctx, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := s.validatePublishStagingVolume(volumeID, stagingPath); err != nil {
 		return nil, err
+	}
+	rf, err := s.mountedReplicationFactor(req.GetVolumeContext(), volumeID, stagingPath)
+	if err != nil {
+		return nil, err
+	}
+	if !singleReplicaVolume(rf) {
+		if err := s.checkMountedReplicatedPaths(ctx, volumeID, stagingPath, rf); err != nil {
+			return nil, err
+		}
 	}
 	mounted, err := s.mountUtil.IsMounted(ctx, targetPath)
 	if err != nil {
@@ -1220,6 +1405,18 @@ func writeTargetFile(stagingPath, target string) error {
 
 func readVolumeFile(stagingPath string) string {
 	b, err := os.ReadFile(filepath.Join(stagingPath, volumeFile))
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func writeReplicationFactorFile(stagingPath, replicationFactor string) error {
+	return os.WriteFile(filepath.Join(stagingPath, replicationFactorFile), []byte(replicationFactor), 0o600)
+}
+
+func readReplicationFactorFile(stagingPath string) string {
+	b, err := os.ReadFile(filepath.Join(stagingPath, replicationFactorFile))
 	if err != nil {
 		return ""
 	}

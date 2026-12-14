@@ -1,6 +1,12 @@
 # Phase 117 NVMe/TCP Published-Image Release Smoke QA
 
-Status: waiting for published image pair.
+Status: withdrawn in v1.1.4. The gate generates values with
+`--stage2-multipath` for an RF=2 volume, which `generate-helm-values` now
+refuses (host multipath across replicas can lose acknowledged writes after an
+unplanned failover). `scripts/run-phase117-nvme-release-image-smoke-gate.sh`
+exits 2 with `phase117_nvme_release_image_smoke_status=withdrawn_stage2_multipath_replicated`;
+that is the expected result, and the `ok` evidence below can no longer be
+produced. The rest of this page is kept as the historical procedure.
 
 ## Scope
 

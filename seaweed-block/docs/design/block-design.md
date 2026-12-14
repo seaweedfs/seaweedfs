@@ -257,7 +257,7 @@ stateDiagram-v2
   [*] --> Unknown
   Unknown --> Healthy: probe, then a barrier whose (last data epoch, end) the primary's epoch table finds in sync
   Healthy --> Degraded: barrier or ship failure
-  Healthy --> Degraded: peer queue saturated, no job taken or frame written for 10 s
+  Healthy --> Degraded: peer queue saturated, an enqueue to a full queue saw no job taken or frame written for 10 s
   Healthy --> NeedsRebuild: seed barrier finds diverged history (another epoch at the same LSNs, or a tail above the frontier), via Degraded
   Degraded --> CatchingUp: next LSN R + 1 at or above the WAL's first LSN S
   CatchingUp --> CatchingUp: identical recovery facts retain the prepared session

@@ -3,6 +3,7 @@ package csi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -272,6 +273,66 @@ func (r *realISCSIUtil) IsLoggedIn(ctx context.Context, iqn, portal string) (boo
 	return iscsiSessionContainsTarget(string(out), iqn, portal), nil
 }
 
+func (r *realISCSIUtil) SessionPortals(ctx context.Context, iqn string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "session", "-P", "1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		outStr := string(out)
+		if strings.Contains(outStr, "No active sessions") {
+			return nil, nil
+		}
+		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 21 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("iscsiadm session: %s: %w", outStr, err)
+	}
+	return iscsiSessionPortals(string(out), iqn), nil
+}
+
+// iscsiSessionPortals parses `iscsiadm -m session -P 1` and returns one entry
+// per session (SID line) of target iqn: the session's portal (host:port) when
+// it is logged in, else "". A session whose portal or state cannot be read, and a
+// target block with no session, are kept as "", never dropped.
+func iscsiSessionPortals(out, iqn string) []string {
+	var portals []string
+	inTarget, sawSession := false, false
+	current, portal := -1, ""
+	closeTarget := func() {
+		if inTarget && !sawSession {
+			portals = append(portals, "")
+		}
+	}
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(raw)
+		switch {
+		case strings.HasPrefix(line, "Target:"):
+			closeTarget()
+			fields := strings.Fields(strings.TrimPrefix(line, "Target:"))
+			inTarget = len(fields) > 0 && fields[0] == iqn
+			sawSession, current, portal = false, -1, ""
+		case !inTarget:
+		case strings.HasPrefix(line, "Current Portal:"):
+			// Printed only when the portal changes: the sessions below it,
+			// one SID each, share it.
+			portal = strings.TrimSpace(strings.TrimPrefix(line, "Current Portal:"))
+			if k := strings.LastIndex(portal, ","); k >= 0 {
+				portal = portal[:k]
+			}
+		case strings.HasPrefix(line, "SID:"):
+			sawSession = true
+			portals = append(portals, "")
+			current = len(portals) - 1
+		case strings.HasPrefix(line, "iSCSI Session State:"):
+			state := strings.TrimSpace(strings.TrimPrefix(line, "iSCSI Session State:"))
+			if current >= 0 && portal != "" && state == "LOGGED_IN" {
+				portals[current] = portal
+			}
+		}
+	}
+	closeTarget()
+	return portals
+}
+
 func iscsiSessionContainsTarget(out, iqn, portal string) bool {
 	for _, line := range strings.Split(out, "\n") {
 		if !strings.Contains(line, iqn) {
@@ -487,15 +548,16 @@ func nvmeSubsystemPaths(doc any, nqn string) []NVMeConnectedPath {
 			if fields["traddr"] != "" && fields["trsvcid"] != "" {
 				addr = fields["traddr"] + ":" + fields["trsvcid"]
 			}
+			// A path with neither address nor controller is kept, not
+			// dropped: callers that count paths must see it.
 			controller := nvmePathController(pathMap)
-			if addr == "" && controller == "" {
-				continue
-			}
 			pathTransport, _ := pathMap["Transport"].(string)
+			pathState, _ := pathMap["State"].(string)
 			out = append(out, NVMeConnectedPath{
 				Addr:       addr,
 				Controller: controller,
 				Transport:  FrontendTransport(strings.ToLower(pathTransport)),
+				State:      strings.ToLower(pathState),
 			})
 		}
 	}
@@ -627,11 +689,7 @@ func (r *realMountUtil) Unmount(ctx context.Context, target string) error {
 }
 
 func (r *realMountUtil) IsMounted(ctx context.Context, target string) (bool, error) {
-	cmd := exec.CommandContext(ctx, "mountpoint", "-q", target)
-	if err := cmd.Run(); err != nil {
-		return false, nil
-	}
-	return true, nil
+	return mountedAt("/proc/self/mountinfo", target)
 }
 
 func (r *realMountUtil) isFormatted(ctx context.Context, device string) (bool, error) {
@@ -644,4 +702,99 @@ func (r *realMountUtil) isFormatted(ctx context.Context, device string) (bool, e
 		return false, fmt.Errorf("blkid: %s: %w", string(out), err)
 	}
 	return strings.Contains(string(out), "TYPE="), nil
+}
+
+// mountedAt reports whether target is a mount point per the mountinfo file:
+// a target that does not exist is not mounted; a mountinfo that cannot be
+// read, or a target whose path cannot be resolved, is an error, never "not
+// mounted".
+func mountedAt(mountinfoPath, target string) (bool, error) {
+	resolved, err := filepath.EvalSymlinks(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("resolve %s: %w", target, err)
+	}
+	mountinfo, err := os.ReadFile(mountinfoPath)
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", mountinfoPath, err)
+	}
+	resolved = filepath.Clean(resolved)
+	for _, line := range strings.Split(string(mountinfo), "\n") {
+		if f := strings.Fields(line); len(f) > 4 && unescapeMountinfo(f[4]) == resolved {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// unescapeMountinfo decodes the octal escapes (\040 space, \011 tab, \012
+// newline, \134 backslash) the kernel writes in mountinfo paths.
+func unescapeMountinfo(field string) string {
+	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(field)
+}
+
+func (r *realMountUtil) DeviceMountPoints(ctx context.Context, device string) ([]string, error) {
+	dev, err := filepath.EvalSymlinks(device)
+	if err != nil {
+		return nil, err
+	}
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+	return deviceMountPoints("/sys/class/block", filepath.Base(dev), string(mountinfo))
+}
+
+// statPartitionMarker looks up a sysfs partition marker; tests replace it.
+var statPartitionMarker = os.Stat
+
+// deviceMountPoints lists the mount points (per mountinfo, matched by
+// major:minor) of block device name under sysBlock and of its partitions.
+// A device, partition marker or number that cannot be read, or a device or
+// partition held by another block device, is an error.
+func deviceMountPoints(sysBlock, name, mountinfo string) ([]string, error) {
+	dirs := []string{filepath.Join(sysBlock, name)}
+	entries, err := os.ReadDir(dirs[0])
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), name) {
+			continue
+		}
+		_, err := statPartitionMarker(filepath.Join(dirs[0], e.Name(), "partition"))
+		switch {
+		case err == nil:
+			dirs = append(dirs, filepath.Join(dirs[0], e.Name()))
+		case !errors.Is(err, os.ErrNotExist):
+			// Not knowing whether this is a partition is not "unmounted".
+			return nil, err
+		}
+	}
+	numbers := map[string]bool{}
+	for _, dir := range dirs {
+		number, err := os.ReadFile(filepath.Join(dir, "dev"))
+		if err != nil {
+			return nil, err
+		}
+		numbers[strings.TrimSpace(string(number))] = true
+		// A holder (a device mapper map, say) may be mounted under its own
+		// number, so a held device is not proven unmounted by this one.
+		holders, err := os.ReadDir(filepath.Join(dir, "holders"))
+		if err != nil {
+			return nil, err
+		}
+		if len(holders) > 0 {
+			return nil, fmt.Errorf("%s is held by %s", filepath.Base(dir), holders[0].Name())
+		}
+	}
+	var points []string
+	for _, line := range strings.Split(mountinfo, "\n") {
+		if f := strings.Fields(line); len(f) > 4 && numbers[f[2]] {
+			points = append(points, unescapeMountinfo(f[4]))
+		}
+	}
+	return points, nil
 }
