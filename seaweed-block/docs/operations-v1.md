@@ -562,9 +562,11 @@ filesystem recover. The CSI driver refuses `--stage2-multipath` and skips `--nvm
 replica presents the same device identity, so the host joins them as one disk. A host-built NVMe/RDMA session that
 stays connected reopens the promoted replica's backend within about 5 s and continues without an error to the guest;
 disconnect it after an unplanned failover. The CSI driver never logs out or disconnects a replicated volume's
-sessions or paths when it stages one, also not after a failed stage: it reuses one to exactly the published address
-and fails with `FailedPrecondition` beside any other until you stop what uses it and disconnect it
-(`nvme disconnect -n <NQN>` or `iscsiadm -m node -T <IQN> --logout`); kubelet then retries the stage. A volume whose
+sessions or paths when it stages one, also not after a failed stage. A fresh stage reuses one to exactly the
+published address and fails with `FailedPrecondition` beside any other until you stop what uses it and disconnect it
+(`nvme disconnect -n <NQN>` or `iscsiadm -m node -T <IQN> --logout`); kubelet then retries the stage. A stage retry
+on a volume that is already mounted checks the target it was staged with, not the new published address: with one
+live path to the old replica it succeeds, so it does not tell you the volume moved. A volume whose
 context has no `replicationFactor` (created before the CSI driver wrote that key) is treated as replicated and refused
 multipath. Planned mounted moves for replicated volumes return in v1.2. The rest of
 this section describes the withdrawn lab contract.

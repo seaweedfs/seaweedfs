@@ -44,9 +44,10 @@ writing guest:
    same disk: stop the guest or workload, then reattach and let the filesystem recover as after a crash. Planned moves
    are unaffected. A host-built NVMe/RDMA session that stays connected reopens the promoted replica's backend within
    about 5 s and continues without an error to the guest; disconnect it after an unplanned failover as well. The CSI
-   driver does not disconnect it for you: a stage of a replicated volume fails with `FailedPrecondition` while the
-   node holds a session or path for the volume to another replica, until you stop what uses it and run
-   `nvme disconnect -n <NQN>` or `iscsiadm -m node -T <IQN> --logout`. On upgrade, a volume whose context has no `replicationFactor` is treated
+   driver does not disconnect it for you: a fresh stage of a replicated volume fails with `FailedPrecondition` while
+   the node holds a session or path for the volume to another replica, until you stop what uses it and run
+   `nvme disconnect -n <NQN>` or `iscsiadm -m node -T <IQN> --logout`. A stage retry on a volume that is already
+   mounted checks the target it was staged with, not the new published address, so it can succeed on the old path. On upgrade, a volume whose context has no `replicationFactor` is treated
    as replicated and refused multipath.
 
 **Planned for a later release.** Supported replicated volumes are planned for a later release; v1.1.x keeps every replicated
