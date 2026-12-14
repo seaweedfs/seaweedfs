@@ -33,7 +33,7 @@ const maxCSIEncryptedFileBytes = s3_constants.S3MaxPartSize
 // fh.entryLock (Lock) so concurrent Readers holding fh.entryLock.RLock() can
 // safely serve read-your-own-writes.
 type sseCSIStage struct {
-	mtime        string // explicit timestamp for a combined truncate and utimens
+	mtime        string // explicit publication timestamp, else the upload time
 	resize       *pendingCSIResize
 	base         *filer_pb.Entry
 	baseETag     string
@@ -381,6 +381,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	if createdStage {
 		fh.sseStage = stage
 	}
+	stage.mtime = ""
 
 	now := time.Now()
 	fh.entry.Lock()
@@ -409,6 +410,15 @@ func clearSSEPublishedPrivileges(entry *filer_pb.Entry) {
 // checksum pass over the staging file. A caller's cancellation still wins.
 func sseTransferContext(ctx context.Context, size uint64) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, 2*time.Minute+time.Duration(size>>20)*time.Second)
+}
+
+// keepAcknowledgedMtime publishes an acknowledged mtime the handle still
+// shows, so the upload time does not replace it.
+func (s *sseCSIStage) keepAcknowledgedMtime(live, acked *filer_pb.Entry) {
+	l, a := live.GetAttributes(), acked.GetAttributes()
+	if s != nil && l.GetMtime() == a.GetMtime() && l.GetMtimeNs() == a.GetMtimeNs() {
+		s.mtime = time.Unix(a.GetMtime(), int64(a.GetMtimeNs())).UTC().Format(time.RFC3339Nano)
+	}
 }
 
 // publishCSIStage sends a read-only view. The caller holds lockFlushTarget

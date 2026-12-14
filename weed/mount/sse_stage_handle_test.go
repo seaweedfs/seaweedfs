@@ -403,3 +403,43 @@ func TestCSIWritePathFollowsPeerMove(t *testing.T) {
 	release()
 	<-renamed
 }
+
+// An acknowledged utimens the handle still shows survives the publication of
+// writes staged before it. A later write or a peer's mtime supersedes it.
+func TestCSISSEStagePublishesAcknowledgedMtime(t *testing.T) {
+	for _, after := range []string{"none", "write", "peer"} {
+		t.Run(after, func(t *testing.T) {
+			w, f, _, fh, in := newSSEHandle(t)
+			path := fh.FullPath()
+			if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+				t.Fatal(st)
+			}
+			setattr := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{Valid: fuse.FATTR_MTIME, Mtime: 50, Mtimensec: 12}}
+			utimens := func(e *filer_pb.Entry) fuse.Status { e.Attributes.Mtime, e.Attributes.MtimeNs = 50, 12; return fuse.OK }
+			keep := func(live, acked *filer_pb.Entry) { retainSetAttr(setattr, live, acked) }
+			if _, st := w.saveEntryAttributes(context.Background(), path, f.stored(path), 0, utimens, keep); st != fuse.OK {
+				t.Fatal(st)
+			}
+			switch after {
+			case "write":
+				in.Offset = 3
+				if _, st := w.Write(nil, &in, []byte("d")); st != fuse.OK {
+					t.Fatal(st)
+				}
+			case "peer":
+				peer := f.stored(path)
+				peer.Attributes.Mtime, peer.Attributes.MtimeNs = 60, 34
+				peer.CommitTsNs++
+				f.put(path, peer)
+				w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: peer, TsNs: 10001})
+			}
+			if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+				t.Fatal(st)
+			}
+			a := f.stored(path).Attributes
+			if kept := a.Mtime == 50 && a.MtimeNs == 12; kept != (after == "none") || a.FileSize < 3 {
+				t.Fatalf("stored size %d mtime %d.%d", a.FileSize, a.Mtime, a.MtimeNs)
+			}
+		})
+	}
+}

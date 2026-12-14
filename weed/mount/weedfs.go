@@ -1591,6 +1591,8 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			}
 			if !mtimeChanged {
 				candidate.Attributes.Mtime, candidate.Attributes.MtimeNs = old.Mtime, old.MtimeNs
+			} else {
+				stage.mtime = ""
 			}
 			clearSSEPublishedPrivileges(candidate)
 			fh.entry.Entry = candidate
