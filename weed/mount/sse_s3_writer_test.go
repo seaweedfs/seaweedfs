@@ -89,7 +89,8 @@ func TestSSES3PutFileRejectsRedirect(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "writer")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
 	t.Setenv("AWS_REGION", "us-east-1")
-	for _, status := range []int{307, 308} {
+	// A 302 is followed even when the SDK cannot replay the body for 307 or 308.
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 		t.Run(http.StatusText(status)+"-cross-host", func(t *testing.T) {
 			var redirected atomic.Int32
 			next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
