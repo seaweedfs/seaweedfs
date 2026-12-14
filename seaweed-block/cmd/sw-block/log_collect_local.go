@@ -96,11 +96,12 @@ func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 	}
 	for i, pid := range pids {
 		var raw, env []byte
+		var refused []string
 		var err error
 		if runtime.GOOS != "linux" {
 			err = errors.New("process startup arguments require this Linux host")
 		} else {
-			raw, env, err = readBundleProcess(ctx, pid)
+			raw, env, refused, err = readBundleProcess(ctx, pid)
 		}
 		var data []byte
 		if err == nil {
@@ -124,6 +125,9 @@ func (b *logBundle) collectLocal(ctx context.Context, units, pids []string) {
 			b.unproven(name)
 			data = nil
 			err = errors.New("process startup arguments unavailable")
+			for _, k := range refused {
+				b.refusedEnv = append(b.refusedEnv, bundleRefusedEnv{pid: pid, name: k})
+			}
 		}
 		b.addSource(name, data, err, true)
 	}
@@ -208,20 +212,32 @@ func readBundleProcIdentity(pid string) (bundleProcIdentity, error) {
 // program takes depends on how it reads it: all are kept. Names are not
 // kept: two that are not UTF-8 can share one JSON form. A value that is not
 // UTF-8 has no JSON form that is its bytes, so only a changed form of it
-// could be learned: nil, which discovery refuses.
-func bundleEnvSecrets(raw []byte) []byte {
-	found := []string{}
+// could be learned: nil, which discovery refuses. refused names, once each,
+// the entries whose value cannot be masked (not UTF-8, or not maskable): only
+// the operator is told them, never the bundle.
+func bundleEnvSecrets(raw []byte) (values []byte, refused []string) {
+	found, invalid, seen := []string{}, false, map[string]bool{}
 	for _, kv := range strings.Split(string(raw), "\x00") {
 		k, v, ok := strings.Cut(kv, "=")
 		if ok && v != "" && bundleSensitiveKey(k) {
+			if !utf8.ValidString(v) || !bundleMaskable(v) {
+				if !seen[k] {
+					seen[k] = true
+					refused = append(refused, k)
+				}
+			}
 			if !utf8.ValidString(v) {
-				return nil
+				invalid = true
+				continue
 			}
 			found = append(found, v)
 		}
 	}
-	out, _ := json.Marshal(found)
-	return out
+	if invalid {
+		return nil, refused
+	}
+	values, _ = json.Marshal(found)
+	return values, refused
 }
 
 // readBundleProcess reads a selected process's command line and the
@@ -230,43 +246,44 @@ func bundleEnvSecrets(raw []byte) []byte {
 // bound to one process: its identity is read before and after, and any
 // change refuses them. A read that completes after the collection's budget
 // or the wait is refused too. Any error leaves the source unproven.
-func readBundleProcess(ctx context.Context, pid string) (args, env []byte, err error) {
+func readBundleProcess(ctx context.Context, pid string) (args, env []byte, refused []string, err error) {
 	deadline := time.Now().Add(bundleArgsWait)
 	for {
 		if ctx.Err() != nil {
-			return nil, nil, errBundleProcLate
+			return nil, nil, nil, errBundleProcLate
 		}
 		before, err := readBundleProcIdentity(pid)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		args, err = bundleProc.read("/proc/" + pid + "/cmdline")
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if len(args) > 0 && bundleProductPrograms[filepath.Base(bundleProcessArgs(args)[0])] {
 			raw, err := bundleProc.read("/proc/" + pid + "/environ")
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			after, err := readBundleProcIdentity(pid)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if after != before {
-				return nil, nil, errBundleProcReplaced
+				return nil, nil, nil, errBundleProcReplaced
 			}
 			if ctx.Err() != nil || time.Now().After(deadline) {
-				return nil, nil, errBundleProcLate
+				return nil, nil, nil, errBundleProcLate
 			}
-			return args, bundleEnvSecrets(raw), nil
+			env, refused = bundleEnvSecrets(raw)
+			return args, env, refused, nil
 		}
 		if !time.Now().Before(deadline) {
-			return nil, nil, errBundleArgsNotProduct
+			return nil, nil, nil, errBundleArgsNotProduct
 		}
 		select {
 		case <-ctx.Done():
-			return nil, nil, errBundleProcLate
+			return nil, nil, nil, errBundleProcLate
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
