@@ -924,18 +924,6 @@ func (e *BlockExecutor) PublishDegraded(replicaID string, reason string) {
 	log.Printf("executor: publish degraded for %s: %s", replicaID, reason)
 }
 
-// WalShipperFor returns the per-replica WalShipper for replicaID,
-// creating one on first call. Idempotent: subsequent calls for the
-// same replicaID return the same instance (INV-SINGLE per
-// v3-recovery-wal-shipper-spec.md §3).
-//
-// The returned WalShipper is in Realtime mode immediately (Activate
-// at cursor=0). Steady-state Ship() delegates here. Recovery
-// sessions can later transition the same shipper into Backlog mode
-// via StartSession (P2 wiring).
-//
-// Concurrent calls for the same replicaID linearize through
-// walShipperMu; all callers observe the same instance.
 // EmittedFrames is the number of frames written on the wire to replicaID (a
 // frame dropped for want of a connection does not count): a mark of
 // shipping progress, compared only for change. It takes no lock a shipper's
@@ -965,6 +953,18 @@ func (e *BlockExecutor) emittedCounter(replicaID string) *atomic.Uint64 {
 	return c
 }
 
+// WalShipperFor returns the per-replica WalShipper for replicaID,
+// creating one on first call. Idempotent: subsequent calls for the
+// same replicaID return the same instance (INV-SINGLE per
+// v3-recovery-wal-shipper-spec.md §3).
+//
+// The returned WalShipper is in Realtime mode immediately (Activate
+// at cursor=0). Steady-state Ship() delegates here. Recovery
+// sessions can later transition the same shipper into Backlog mode
+// via StartSession (P2 wiring).
+//
+// Concurrent calls for the same replicaID linearize through
+// walShipperMu; all callers observe the same instance.
 func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 	e.walShipperMu.Lock()
 	defer e.walShipperMu.Unlock()
