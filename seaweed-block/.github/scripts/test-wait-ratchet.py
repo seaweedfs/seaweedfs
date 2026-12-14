@@ -48,6 +48,19 @@ def read(rev):
     raise ReadError(f"cannot read {ALLOWLIST} at {rev}: {message(r.stderr or listed.stderr)}")
 
 
+def parse_count(n):
+    """The count strconv.Atoi reads from n (an optional "+", then ASCII
+    digits), or 0 when it reads none. Significant digits are bounded before
+    conversion, to the Go check's range, not by the interpreter's limit."""
+    digits = n[1:] if n.startswith("+") else n
+    if not digits or not (digits.isascii() and digits.isdigit()):
+        return 0
+    significant = digits.lstrip("0") or "0"
+    if len(significant) > len(str(MAX_COUNT)):
+        return 0
+    return int(significant)
+
+
 def totals(text):
     """Per (path, kind) totals of a list; a malformed list is a ReadError."""
     out = {}
@@ -66,9 +79,7 @@ def totals(text):
         path, _func, kind, n = cols
         if kind not in KINDS:
             raise ReadError(f"line {no}: unknown kind {kind!r}")
-        # Bounded before conversion, to the Go check's range, not by the
-        # interpreter's digit limit.
-        count = int(n) if n.isascii() and n.isdigit() and len(n) <= len(str(MAX_COUNT)) else 0
+        count = parse_count(n)
         if count < 1 or count > MAX_COUNT:
             raise ReadError(f"line {no}: count {n[:20]!r} is not a positive number")
         out[(path, kind)] = out.get((path, kind), 0) + count
