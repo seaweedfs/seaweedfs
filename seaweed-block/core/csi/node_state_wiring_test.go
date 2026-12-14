@@ -401,3 +401,26 @@ func TestARecordAdmitsAMountedStagingOnlyWithItsOwnKernelTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestUnstageAtAPathOtherThanTheRetainedOneTouchesNothing(t *testing.T) {
+	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+	ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+	retained, requested := t.TempDir(), t.TempDir()
+	ns.staged["v1"] = &stagedVolumeInfo{nqn: stateV1NQN, transport: transportNVMe, stagingPath: retained, replicationFactor: "1"}
+	mm.mounted[requested] = true
+	_, err := ns.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: "v1", StagingTargetPath: requested})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("unstage at a path other than the retained one: %v, want FailedPrecondition", err)
+	}
+	for _, c := range mm.calls {
+		if strings.HasPrefix(c, "unmount:") {
+			t.Fatalf("unmounted: %v", mm.calls)
+		}
+	}
+	if len(mi.calls)+len(mn.calls) != 0 {
+		t.Fatalf("dropped a session or path: iscsi=%v nvme=%v", mi.calls, mn.calls)
+	}
+	if ns.staged["v1"] == nil {
+		t.Fatal("retained state was dropped")
+	}
+}
