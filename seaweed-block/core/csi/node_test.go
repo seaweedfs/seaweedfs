@@ -53,6 +53,18 @@ func (m *mockISCSIUtil) Login(_ context.Context, iqn, portal string) error {
 	return nil
 }
 
+func (m *mockISCSIUtil) SessionPortals(_ context.Context, iqn string) ([]string, error) {
+	m.calls = append(m.calls, "sessionportals:"+iqn)
+	var portals []string
+	for key, on := range m.loggedIn {
+		if on && strings.HasPrefix(key, iqn+"@") {
+			portals = append(portals, strings.TrimPrefix(key, iqn+"@"))
+		}
+	}
+	sort.Strings(portals)
+	return portals, nil
+}
+
 func (m *mockISCSIUtil) Logout(_ context.Context, iqn string) error {
 	m.calls = append(m.calls, "logout:"+iqn)
 	if m.logoutErr != nil {
@@ -474,7 +486,7 @@ func TestNodeStage_UsesPortalSpecificISCSISessionAfterFailover(t *testing.T) {
 		t.Fatalf("NodeStageVolume: %v", err)
 	}
 	wantPrefix := []string{
-		"isloggedin:iqn.2026-05.example.v3:v1:127.0.0.1:3261",
+		"sessionportals:iqn.2026-05.example.v3:v1",
 		"logout:iqn.2026-05.example.v3:v1",
 		"isloggedin:iqn.2026-05.example.v3:v1:127.0.0.1:3261",
 		"discovery:127.0.0.1:3261",

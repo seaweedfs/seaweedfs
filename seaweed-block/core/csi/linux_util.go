@@ -272,6 +272,41 @@ func (r *realISCSIUtil) IsLoggedIn(ctx context.Context, iqn, portal string) (boo
 	return iscsiSessionContainsTarget(string(out), iqn, portal), nil
 }
 
+func (r *realISCSIUtil) SessionPortals(ctx context.Context, iqn string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, "iscsiadm", "-m", "session")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		outStr := string(out)
+		if strings.Contains(outStr, "No active sessions") {
+			return nil, nil
+		}
+		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 21 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("iscsiadm session: %s: %w", outStr, err)
+	}
+	return iscsiSessionPortals(string(out), iqn), nil
+}
+
+// iscsiSessionPortals parses `iscsiadm -m session` lines such as
+// "tcp: [1] 10.0.0.1:3260,1 iqn.2026-05.example:v1 (non-flash)" and returns
+// the portals (without the portal group tag) whose target is exactly iqn.
+func iscsiSessionPortals(out, iqn string) []string {
+	var portals []string
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[3] != iqn {
+			continue
+		}
+		portal := fields[2]
+		if i := strings.LastIndex(portal, ","); i >= 0 {
+			portal = portal[:i]
+		}
+		portals = append(portals, portal)
+	}
+	return portals
+}
+
 func iscsiSessionContainsTarget(out, iqn, portal string) bool {
 	for _, line := range strings.Split(out, "\n") {
 		if !strings.Contains(line, iqn) {

@@ -36,6 +36,8 @@ type ISCSIUtil interface {
 	GetDeviceByIQN(ctx context.Context, iqn, portal string) (string, error)
 	GetMultipathDeviceByIQN(ctx context.Context, iqn string, minPaths int) (string, error)
 	IsLoggedIn(ctx context.Context, iqn, portal string) (bool, error)
+	// SessionPortals lists the portals with a logged-in session for iqn.
+	SessionPortals(ctx context.Context, iqn string) ([]string, error)
 	RescanDevice(ctx context.Context, iqn string) error
 }
 
@@ -170,6 +172,8 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 			if _, err := s.reconcileMountedNVMePaths(ctx, req, volumeID, stagingPath); err != nil {
 				return nil, err
 			}
+		} else if err := s.refuseMountedISCSIWithSeveralSessions(ctx, req, volumeID, stagingPath); err != nil {
+			return nil, err
 		}
 		s.logger.Printf("NodeStageVolume: %s already mounted at %s", volumeID, stagingPath)
 		return &csipb.NodeStageVolumeResponse{}, nil
@@ -237,15 +241,20 @@ func (s *NodeServer) stageISCSI(ctx context.Context, req *csipb.NodeStageVolumeR
 
 	if !singleReplicaVolume(replicationFactor) {
 		// A replicated volume never holds sessions to two replicas under one
-		// IQN: log out leftover sessions before logging in to the one portal.
-		loggedIn, err := s.iscsiUtil.IsLoggedIn(ctx, iqn, portal)
+		// IQN: log out every session if any is to another portal, then log in
+		// to the one portal.
+		sessions, err := s.iscsiUtil.SessionPortals(ctx, iqn)
 		if err != nil {
-			return nil, status.Errorf(codes.Internal, "check iscsi login: %v", err)
+			return nil, status.Errorf(codes.Internal, "list iscsi sessions: %v", err)
 		}
-		if !loggedIn {
+		for _, p := range sessions {
+			if p == portal {
+				continue
+			}
 			if err := s.iscsiUtil.Logout(ctx, iqn); err != nil {
 				return nil, status.Errorf(codes.Internal, "iscsi logout of leftover sessions: %v", err)
 			}
+			break
 		}
 	}
 	loginStarted := false
@@ -619,7 +628,17 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 	if !singleReplicaVolume(replicationFactor) {
 		// A mounted replicated volume keeps its paths: after an unplanned
 		// failover the guest would continue on the promoted replica as the
-		// same disk.
+		// same disk. Several paths already joined as one disk are refused,
+		// never changed in place under the mounted workload.
+		if nqn := readTargetFile(stagingPath); nqn != "" {
+			paths, err := s.nvmeUtil.ListPaths(ctx, nqn)
+			if err != nil {
+				return mountedNVMeReconcileOutcome{}, status.Errorf(codes.Internal, "list nvme paths: %v", err)
+			}
+			if len(paths) > 1 {
+				return mountedNVMeReconcileOutcome{}, refuseMountedSeveralPaths(volumeID, replicationFactor, len(paths))
+			}
+		}
 		return mountedNVMeReconcileOutcome{}, nil
 	}
 	publish := s.refreshPublishContext(ctx, volumeID, req.GetPublishContext())

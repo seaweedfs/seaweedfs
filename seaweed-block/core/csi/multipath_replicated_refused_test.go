@@ -324,3 +324,15 @@ func TestMountedNodeStageOfAReplicatedNVMeVolumeWithTwoPathsFailsClosed(t *testi
 		}
 	}
 }
+
+func TestISCSISessionPortalsParsesTheSessionList(t *testing.T) {
+	out := "tcp: [1] 10.0.0.1:3260,1 iqn.2026-05.example.v3:v1 (non-flash)\n" +
+		"tcp: [2] 10.0.0.2:3260,1 iqn.2026-05.example.v3:v1 (non-flash)\n" +
+		"tcp: [3] 10.0.0.3:3260,1 iqn.2026-05.example.v3:v10 (non-flash)\n" +
+		"tcp: [4] [fd00::1]:3260,1 iqn.2026-05.example.v3:v1 (non-flash)\n"
+	got := iscsiSessionPortals(out, "iqn.2026-05.example.v3:v1")
+	want := []string{"10.0.0.1:3260", "10.0.0.2:3260", "[fd00::1]:3260"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("portals=%v want %v", got, want)
+	}
+}
