@@ -477,7 +477,13 @@ func TestCSISSEUnsentRetryAfterRebase(t *testing.T) {
 	if st := flush(); st != fuse.EIO || !fh.hasDirtySSEStage() {
 		t.Fatalf("retry that sent nothing = %v", st)
 	}
-	if _, err := staged.WriteAt(<-saved, 0); err != nil {
+	var pages []byte
+	select {
+	case pages = <-saved:
+	default:
+		t.Fatal("flush failed before the gateway refused it")
+	}
+	if _, err := staged.WriteAt(pages, 0); err != nil {
 		t.Fatal(err)
 	}
 	// A plain S3 overwrite carries a digest but no mount upload marker.
