@@ -444,11 +444,20 @@ func (wfs *WFS) flushOpenCSIHandle(ctx context.Context, inode uint64) fuse.Statu
 }
 
 // A timeout, a conflicting operation in progress or throttling asks the client
-// to try again, so the staged bytes stay for the next flush.
+// to try again, and credential or clock errors clear once the credentials
+// refresh or the clock is fixed, so the staged bytes stay for the next flush.
 func isClientRejectedS3Error(err error) bool {
 	var respErr *smithyhttp.ResponseError
 	if !errors.As(err, &respErr) {
 		return false
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "ExpiredToken", "InvalidAccessKeyId", "InvalidToken", "RequestExpired",
+			"RequestTimeTooSkewed", "RequestTimeout", "SignatureDoesNotMatch":
+			return false
+		}
 	}
 	switch code := respErr.HTTPStatusCode(); code {
 	case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests:

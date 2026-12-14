@@ -199,6 +199,7 @@ type fakeSSES3Gateway struct {
 	mu        sync.Mutex
 	objects   map[string]encryptedFakeObject
 	failPUT   int
+	failCode  string
 	loseReply atomic.Bool
 	block     chan struct{}
 	blockKey  string
@@ -303,13 +304,16 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 		case http.MethodPost:
 			g.postCalls.Add(1)
 			g.mu.Lock()
-			failStatus := g.failPUT
+			failStatus, failCode := g.failPUT, g.failCode
 			g.mu.Unlock()
 			if failStatus != 0 {
+				if failCode == "" && failStatus == http.StatusForbidden {
+					failCode = "AccessDenied"
+				}
 				w.Header().Set("Content-Type", "application/xml")
 				w.WriteHeader(failStatus)
-				if failStatus == http.StatusForbidden {
-					_, _ = w.Write([]byte(`<Error><Code>AccessDenied</Code><Message>denied</Message></Error>`))
+				if failCode != "" {
+					_, _ = w.Write([]byte(`<Error><Code>` + failCode + `</Code><Message>rejected</Message></Error>`))
 				}
 				return
 			}
@@ -959,7 +963,19 @@ func TestCSISSES3ConcurrentWritesDoNotBlockOtherFiles(t *testing.T) {
 }
 
 func TestCSISSES3RetryableFlushKeepsStage(t *testing.T) {
-	for _, status := range []int{http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests} {
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{
+		{status: http.StatusRequestTimeout},
+		{status: http.StatusConflict},
+		{status: http.StatusTooManyRequests},
+		{status: http.StatusBadRequest, code: "ExpiredToken"},
+		{status: http.StatusForbidden, code: "InvalidAccessKeyId"},
+		{status: http.StatusForbidden, code: "RequestTimeTooSkewed"},
+		{status: http.StatusForbidden, code: "SignatureDoesNotMatch"},
+	} {
+		status := tc.status
 		wfs, _, gw := newCSISSES3TestMount(t)
 		var createOut fuse.CreateOut
 		if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_WRONLY), "retry.txt", &createOut); code != fuse.OK {
@@ -972,20 +988,20 @@ func TestCSISSES3RetryableFlushKeepsStage(t *testing.T) {
 			t.Fatalf("staged Write = %v, want OK", code)
 		}
 		gw.mu.Lock()
-		gw.failPUT = status
+		gw.failPUT, gw.failCode = status, tc.code
 		gw.mu.Unlock()
 		flush := &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh}
 		if code := wfs.Flush(nil, flush); code == fuse.OK {
-			t.Fatalf("%d: Flush = OK, want an error", status)
+			t.Fatalf("%d %s: Flush = OK, want an error", status, tc.code)
 		}
 		if fh, ok := wfs.fhMap.FindFileHandle(createOut.NodeId); !ok || !fh.hasDirtySSEStage() {
-			t.Fatalf("%d: retryable failure dropped the staged write", status)
+			t.Fatalf("%d %s: retryable failure dropped the staged write", status, tc.code)
 		}
 		gw.mu.Lock()
-		gw.failPUT = 0
+		gw.failPUT, gw.failCode = 0, ""
 		gw.mu.Unlock()
 		if code := wfs.Flush(nil, flush); code != fuse.OK {
-			t.Fatalf("%d: retried Flush = %v, want OK", status, code)
+			t.Fatalf("%d %s: retried Flush = %v, want OK", status, tc.code, code)
 		}
 		wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
 	}
