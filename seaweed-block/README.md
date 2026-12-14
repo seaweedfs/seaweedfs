@@ -147,10 +147,11 @@ DEV=$(for b in /sys/block/nvme*; do [ "$(cat "$b/device/subsysnqn" 2>/dev/null)"
 echo "$DEV"; lsblk -o NAME,SIZE,MODEL,FSTYPE "$DEV"   # must be one 256M SeaweedFS disk, with no FSTYPE
 [ -b "$DEV" ] && [ -z "$(lsblk -no FSTYPE,PTTYPE "$DEV" | tr -d '[:space:]')" ] && sudo mkfs.ext4 "$DEV" &&
   sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1 &&
-  echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt && sync
+  echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt >/dev/null && sync && echo 'hello.txt written'
 ```
 
-It prints `hello from Seaweed Block` only when every step passed; if it does not, stop here. After `sync` the file is on the host's local disk. It is not in SeaweedFS until the next checkpoint or snapshot.
+It prints `hello.txt written` only when every step passed; if it does not, stop here. After `sync` the file is on
+the host's local disk. It is not in SeaweedFS until the next checkpoint or snapshot.
 
 **6. Take a snapshot.** Run the snapshot command that `mini` printed, then list the snapshots:
 
