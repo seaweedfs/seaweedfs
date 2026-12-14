@@ -202,21 +202,22 @@ func readBundleProcIdentity(pid string) (bundleProcIdentity, error) {
 	return bundleProcIdentity{start: fields[19], exe: exe}, nil
 }
 
-// bundleEnvSecrets returns, as JSON, every value of the environment
+// bundleEnvSecrets returns, as a JSON array, every value of the environment
 // entries whose names are credential keys (the iSCSI CHAP secret, for one),
 // for discovery. A name may appear more than once, and which value a
-// program takes depends on how it reads it: all are kept. A value that is not
+// program takes depends on how it reads it: all are kept. Names are not
+// kept: two that are not UTF-8 can share one JSON form. A value that is not
 // UTF-8 has no JSON form that is its bytes, so only a changed form of it
 // could be learned: nil, which discovery refuses.
 func bundleEnvSecrets(raw []byte) []byte {
-	found := map[string][]string{}
+	found := []string{}
 	for _, kv := range strings.Split(string(raw), "\x00") {
 		k, v, ok := strings.Cut(kv, "=")
 		if ok && v != "" && bundleSensitiveKey(k) {
 			if !utf8.ValidString(v) {
 				return nil
 			}
-			found[k] = append(found[k], v)
+			found = append(found, v)
 		}
 	}
 	out, _ := json.Marshal(found)

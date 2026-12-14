@@ -141,7 +141,9 @@ func TestReadBundleProcessDiscoversEveryValueOfARepeatedName(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &bundleRedactor{secrets: map[string]bool{}}
-	r.discover(env)
+	if !r.discoverValues(env) {
+		t.Fatalf("discovery refused: %s", env)
+	}
 	out := r.redactText("first-planted second-planted")
 	if strings.Contains(out, "first-planted") || strings.Contains(out, "second-planted") {
 		t.Fatalf("a repeated name kept one value: %q", out)
