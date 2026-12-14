@@ -558,20 +558,19 @@ func checkCSILatePublicationQuota(t *testing.T, resize bool) {
 func TestCSISSELostShrinkKeepsEarlierUploadCharged(t *testing.T) {
 	// Each close charges the 3 bytes the unconfirmed upload sent, not the
 	// 3 bytes appended after it that no request carried.
-	for name, afterAppend := range map[string]func(*WFS, *csiSSETestFiler, *fakeSSES3Gateway, *FileHandle) fuse.Status{
-		"lost shrink": func(w *WFS, f *csiSSETestFiler, _ *fakeSSES3Gateway, fh *FileHandle) fuse.Status {
+	for name, afterAppend := range map[string]func(*testing.T, *WFS, *csiSSETestFiler, *fakeSSES3Gateway, *FileHandle){
+		"lost shrink": func(t *testing.T, w *WFS, f *csiSSETestFiler, g *fakeSSES3Gateway, fh *FileHandle) {
 			// That upload can still commit; the owner cannot be asked until close.
 			f.failLookup.Store(true)
-			if st := w.resizeCSIEncryptedFile(t.Context(), fh, 0); st == fuse.OK || fh.sseStage.resize == nil {
-				return st
+			before := g.postCalls.Load()
+			if st := w.resizeCSIEncryptedFile(t.Context(), fh, 0); st != fuse.EIO || g.postCalls.Load() != before+1 || fh.sseStage.resize == nil {
+				t.Fatalf("shrink = %v after %d POSTs, pending resize %t: want EIO after one POST, pending", st, g.postCalls.Load()-before, fh.sseStage.resize != nil)
 			}
-			return fuse.OK
 		},
-		"refused retry": func(_ *WFS, _ *csiSSETestFiler, g *fakeSSES3Gateway, _ *FileHandle) fuse.Status {
+		"refused retry": func(_ *testing.T, _ *WFS, _ *csiSSETestFiler, g *fakeSSES3Gateway, _ *FileHandle) {
 			g.mu.Lock()
 			g.failPUT, g.failCode = http.StatusBadRequest, "ExpiredToken"
 			g.mu.Unlock()
-			return fuse.OK
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -590,9 +589,7 @@ func TestCSISSELostShrinkKeepsEarlierUploadCharged(t *testing.T) {
 			if _, st := w.Write(nil, &in, []byte("def")); st != fuse.OK {
 				t.Fatal(st)
 			}
-			if st := afterAppend(w, f, g, fh); st != fuse.OK {
-				t.Fatalf("setup = %v", st)
-			}
+			afterAppend(t, w, f, g, fh)
 			w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
 			w.quotaMu.Lock()
 			pending, published := w.ssePendingQuota, w.ssePublishedQuota
