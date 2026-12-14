@@ -21,9 +21,10 @@ const statsRefreshInterval = 20 * time.Second
 type statsCache struct {
 	sync.Mutex
 	filer_pb.StatisticsResponse
-	lastChecked int64         // unix time in seconds the last refresh started
-	refreshed   bool          // a refresh has finished, answered or not
-	refreshing  chan struct{} // closed when the refresh in flight finishes; nil if none
+	quotaRefresh uint64        // invalidates statfs requests started before a quota refresh
+	lastChecked  int64         // unix time in seconds the last refresh started
+	refreshed    bool          // a refresh has finished, answered or not
+	refreshing   chan struct{} // closed when the refresh in flight finishes; nil if none
 }
 
 // diskSizes reports the sizes df and the quota work from. By default that is
@@ -51,7 +52,7 @@ func (wfs *WFS) refreshStats() <-chan struct{} {
 	if wfs.stats.refreshing == nil && wfs.stats.lastChecked < now-int64(statsRefreshInterval/time.Second) {
 		wfs.stats.lastChecked = now
 		wfs.stats.refreshing = make(chan struct{})
-		go wfs.fetchStats(wfs.stats.refreshing)
+		go wfs.fetchStats(wfs.stats.refreshing, wfs.stats.quotaRefresh)
 	}
 	if wfs.stats.refreshed {
 		return nil
@@ -61,7 +62,7 @@ func (wfs *WFS) refreshStats() <-chan struct{} {
 
 // fetchStats asks the filer for the stats and closes done when it is through.
 // When the filer does not answer, the last known stats stay.
-func (wfs *WFS) fetchStats(done chan struct{}) {
+func (wfs *WFS) fetchStats(done chan struct{}, quotaRefresh uint64) {
 	request := &filer_pb.StatisticsRequest{
 		Collection:  wfs.option.Collection,
 		Replication: wfs.option.Replication,
@@ -77,14 +78,14 @@ func (wfs *WFS) fetchStats(done chan struct{}) {
 	})
 
 	wfs.stats.Lock()
-	if err == nil {
+	if err == nil && wfs.stats.quotaRefresh == quotaRefresh {
 		glog.V(4).Infof("read filer stats: %+v", resp)
 		wfs.stats.TotalSize = resp.TotalSize
 		wfs.stats.UsedSize = resp.UsedSize
 		wfs.stats.LogicalTotalSize = resp.LogicalTotalSize
 		wfs.stats.LogicalUsedSize = resp.LogicalUsedSize
 		wfs.stats.FileCount = resp.FileCount
-	} else {
+	} else if err != nil {
 		// the last known sizes beat the empty filesystem a bare return reports
 		glog.V(0).Infof("reading filer stats %v: %v", request, err)
 	}

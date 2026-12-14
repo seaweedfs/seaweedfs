@@ -1,0 +1,53 @@
+package mount
+
+import (
+	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
+)
+
+func TestCSISSES3QuotaPublishedDuringRefresh(t *testing.T) {
+	f := &statsFiler{total: 1 << 30, release: make(chan struct{})}
+	wfs := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, wfs, f)
+	wfs.option.Quota = 4 << 20
+	wfs.option.SSES3CSIWrite = true
+	wfs.ResetUncommittedBytes()
+	t.Cleanup(wfs.ResetUncommittedBytes)
+	if !wfs.reserveSSEQuota(3 << 20) {
+		t.Fatal("initial reservation failed")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wfs.checkQuotaOnce()
+	}()
+	waitUntil(t, "statistics snapshot", func() bool { return f.calls.Load() > 0 })
+	wfs.settleSSEQuota(3<<20, 3<<20)
+	close(f.release)
+	<-done
+	if wfs.reserveSSEQuota(2<<20) || !wfs.reserveSSEQuota(1<<20) {
+		t.Fatal("late statistics must leave exactly 1 MiB available")
+	}
+	wfs.settleSSEQuota(1<<20, 0)
+	// The next snapshot can retire the earlier charge (e.g. after deletion).
+	wfs.checkQuotaOnce()
+	if !wfs.reserveSSEQuota(4 << 20) {
+		t.Fatal("next refresh did not retire the previous charge")
+	}
+}
+
+// A statfs response may arrive after a newer quota snapshot has already
+// retired local charges. It must not restore the older usage.
+func TestCSISSES3QuotaIgnoresEarlierStatfs(t *testing.T) {
+	wfs := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, wfs, &statsFiler{total: 1 << 30})
+	wfs.option.Quota = 4 << 20
+	wfs.option.SSES3CSIWrite = true
+	wfs.stats.quotaRefresh = 1
+	wfs.stats.UsedSize = 3 << 20
+	wfs.fetchStats(make(chan struct{}), 0)
+	if wfs.reserveSSEQuota(2 << 20) {
+		t.Fatal("statfs overwrote a more recent quota snapshot")
+	}
+}
