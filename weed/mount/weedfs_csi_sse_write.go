@@ -40,6 +40,7 @@ type sseCSIStage struct {
 	uploadID     string
 	acceptedETag string
 	priorIDs     []string
+	priorSize    uint64 // largest size an upload in priorIDs sent
 	baseInode    uint64
 	baseCrtime   int64
 	baseSize     uint64
@@ -137,13 +138,22 @@ func (wfs *WFS) dropCSIStageLocked(fh *FileHandle) {
 	if stage == nil {
 		return
 	}
-	// A missing reply can hide a commit. Keep the possible growth charged
-	// until the same statistics window as a confirmed publication.
-	// An earlier upload of the staged writes can win over a pending resize.
-	if pending := stage.resize; pending != nil && len(stage.priorIDs) > 0 && uint64(stage.data.size) > pending.size {
-		pending.size = uint64(stage.data.size)
+	// A missing reply can hide a commit. Keep the largest size an unconfirmed
+	// upload sent charged until the same statistics window as a confirmed
+	// publication. Writes staged after the last upload were never sent.
+	var sent uint64
+	if !stage.settled {
+		sent = stage.priorSize
+		if stage.uploadID != "" && stage.publicationSize() > sent {
+			sent = stage.publicationSize()
+		}
 	}
-	wfs.finishCSIStage(stage, !stage.settled && (stage.uploadID != "" || len(stage.priorIDs) > 0))
+	var growth int64
+	if sent > stage.baseSize {
+		growth = int64(sent - stage.baseSize)
+	}
+	wfs.settleSSEQuota(stage.chargedQuota, growth)
+	stage.data.close()
 }
 
 func (wfs *WFS) finishCSIStage(stage *sseCSIStage, published bool) {
@@ -438,6 +448,9 @@ func (wfs *WFS) acceptCSIStageLocked(ctx context.Context, fh *FileHandle, path u
 			}
 			// No commit observed. A retry still has to match the original revision.
 			stage.priorIDs = append(stage.priorIDs, stage.uploadID)
+			if size := stage.publicationSize(); size > stage.priorSize {
+				stage.priorSize = size
+			}
 			stage.uploadID = ""
 			return fuse.EIO
 		}
@@ -579,7 +592,7 @@ func (wfs *WFS) rebaseOnPriorCSIPublication(stage *sseCSIStage, ack *filer_pb.En
 		stage.baseSize = size
 	}
 	stage.base, stage.baseETag = ack, sseCSIBaseETag(ack, filer.FileSize(ack))
-	stage.priorIDs, stage.uploadID, stage.acceptedETag = nil, "", ""
+	stage.priorIDs, stage.priorSize, stage.uploadID, stage.acceptedETag = nil, 0, "", ""
 	return true
 }
 
