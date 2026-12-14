@@ -195,7 +195,10 @@ func preserveMountResponseMetadata(r *http.Request, entry, base *filer_pb.Entry)
 	if r.Header.Get(s3_constants.AmzStorageClass) == "" {
 		keys = append(keys, s3_constants.AmzStorageClass)
 	}
-	if acl, ok := r.Context().Value(putObjectACLContextKey{}).(putObjectACLMetadata); ok && acl.preserveMountACL {
+	// Another account's grants would publish this writer's bytes under them.
+	baseOwner, owned := base.Extended[s3_constants.ExtAmzOwnerKey]
+	if acl, ok := r.Context().Value(putObjectACLContextKey{}).(putObjectACLMetadata); ok && acl.preserveMountACL &&
+		(!owned || bytes.Equal(baseOwner, entry.Extended[s3_constants.ExtAmzOwnerKey])) {
 		keys = append(keys, s3_constants.ExtAmzOwnerKey, s3_constants.ExtAmzAclKey)
 	}
 	for _, k := range keys {

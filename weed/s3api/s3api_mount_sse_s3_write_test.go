@@ -879,8 +879,15 @@ func TestMountSSES3ResponseMetadata(t *testing.T) {
 		if e.Attributes.Mime != "application/octet-stream" {
 			t.Fatalf("explicit Content-Type replaced by %q", e.Attributes.Mime)
 		}
-		if preserve && (string(e.Extended[owner]) != "original" || string(e.Extended[acl]) != "grant") {
-			t.Fatal("changed ACL")
+		if preserve && (string(e.Extended[owner]) != "writer" || string(e.Extended[acl]) != "private") {
+			t.Fatal("kept another account's ACL")
+		}
+		base.Extended[owner] = []byte("writer")
+		e.Extended[owner], e.Extended[acl] = []byte("writer"), []byte("private")
+		preserveMountResponseMetadata(r, e, base)
+		base.Extended[owner] = []byte("original")
+		if preserve && string(e.Extended[acl]) != "grant" {
+			t.Fatal("changed the writer's own ACL")
 		}
 		if !preserve && (string(e.Extended[owner]) != "writer" || string(e.Extended[acl]) != "private") {
 			t.Fatal("overrode authorized ACL")
