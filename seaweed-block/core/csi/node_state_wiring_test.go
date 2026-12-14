@@ -260,3 +260,32 @@ func TestUnstageWithoutARecordDisconnectsNothingWhenThePrefixDiffers(t *testing.
 		}
 	}
 }
+
+func TestUnstageWhoseUnmountFailsKeepsSessionsPathsAndRecord(t *testing.T) {
+	for name, rec := range map[string]nodeRecord{
+		"nvme":  {VolumeID: "v1", Transport: transportNVMe, Target: stateV1NQN, ReplicationFactor: "1"},
+		"iscsi": {VolumeID: "v1", Transport: transportISCSI, Target: "iqn.2026-05.example.v3:v1", ReplicationFactor: "1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			staging := t.TempDir()
+			rec.StagingPath = staging
+			if err := ns.state.write(rec); err != nil {
+				t.Fatal(err)
+			}
+			mm.mounted[staging] = true
+			mm.unmountErr = errors.New("target is busy")
+			_, err := ns.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: "v1", StagingTargetPath: staging})
+			if status.Code(err) != codes.Internal {
+				t.Fatalf("unstage with a failed unmount: %v, want Internal", err)
+			}
+			if len(mi.calls)+len(mn.calls) != 0 {
+				t.Fatalf("a session or path was dropped under a mounted filesystem: iscsi=%v nvme=%v", mi.calls, mn.calls)
+			}
+			if _, state, _ := ns.state.read("v1"); state != recordValid {
+				t.Fatalf("record state %v after a failed unstage, want valid", state)
+			}
+		})
+	}
+}
