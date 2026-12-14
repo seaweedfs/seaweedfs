@@ -286,9 +286,10 @@ flowchart LR
    not reconnect the guest to the new primary as the same disk while it keeps running. A planned switchover is not
    affected. After v1.1.3 the CSI driver refuses `--stage2-multipath` and skips `--nvme-reconnect-owner` for
    replicated volumes; v1.1.3 accepts both, so leave them off for replicated volumes there.
-5. If too few replicas answer, the volume waits (`fence_round_incomplete`). The operator powers the old node off
-   and runs `sw-block ops failover --confirm-old-node-off`. This needs `--failback-runtime-rpc` and an admin
-   certificate.
+5. If too few replicas answer, the volume waits (`fence_round_incomplete`) until enough of them answer:
+   `sw-block ops failover` runs the same fencing round and is refused too. That command (power the old node off
+   first, then pass `--confirm-old-node-off`; it needs `--failback-runtime-rpc` and an admin certificate) is how an
+   operator moves a `best-effort` volume, or one on a static `--topology`.
 
 **What the replicated mode does not have:** snapshots, restore, moves, or a copy in SeaweedFS. A replica behind the
 primary's WAL is rebuilt only in the dual-lane recovery mode after v1.1.3 (in v1.1.3, by a copy that can leave a
