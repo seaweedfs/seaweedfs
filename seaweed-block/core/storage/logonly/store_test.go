@@ -198,3 +198,37 @@ func TestConcurrentSyncsCoverWhatWasAppliedBeforeThem(t *testing.T) {
 		t.Fatalf("final sync %d %v", end, err)
 	}
 }
+
+// R1b: receivers on one shared stream; one fsync covers every receiver's
+// pending records, and each receiver's durable end is its own.
+func TestSharedStreamSyncCoversEveryReceiver(t *testing.T) {
+	l, err := OpenShared(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	a, b := l.Volume(0, 10, 64, 4096), l.Volume(1, 0, 64, 4096)
+	for i := uint64(1); i <= 5; i++ {
+		if err := a.ApplyEntry(1, block(1), 10+i); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.ApplyEntry(2, block(2), i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.ApplyEntry(1, block(1), 17); !errors.Is(err, storage.ErrInstallLSNGap) {
+		t.Fatalf("gap: %v", err)
+	}
+	if end, err := b.Sync(); err != nil || end != 5 {
+		t.Fatalf("b sync %d %v", end, err)
+	}
+	if l.syncedSeq != 10 { // b's fsync covered a's records too
+		t.Fatalf("synced records %d, want 10", l.syncedSeq)
+	}
+	if R, _, _ := a.Boundaries(); R != 10 { // but a's durable end moves only on its own Sync
+		t.Fatalf("a R=%d before its own sync", R)
+	}
+	if end, err := a.Sync(); err != nil || end != 15 {
+		t.Fatalf("a sync %d %v", end, err)
+	}
+}
