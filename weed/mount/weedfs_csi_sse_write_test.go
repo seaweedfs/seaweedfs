@@ -390,28 +390,29 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			next.Extended[s3_constants.ExtETagKey] = []byte(hexMD5)
 			next.Extended[s3_constants.AmzServerSideEncryption] = []byte(s3_constants.SSEAlgorithmAES256)
 			next.Extended[s3_constants.MountSSES3UploadKey] = []byte(q.Get(s3_constants.MountSSES3UploadQuery))
-			if g.delayCommit.Swap(false) {
-				g.mu.Lock()
-				g.commitLater = func() { fakeFiler.put(filerPath, next) }
-				g.mu.Unlock()
-				w.WriteHeader(http.StatusBadGateway)
-				return
-			}
-			fakeFiler.put(filerPath, next)
-			if g.failRefresh.Swap(false) {
-				fakeFiler.failLookup.Store(true)
-			}
-
 			iv := make([]byte, aes.BlockSize)
 			if _, err := rand.Read(iv); err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
 			encrypted := g.cryptCTR(iv, body)
-
-			g.mu.Lock()
-			g.objects[key] = encryptedFakeObject{ciphertext: encrypted, iv: iv, etag: quotedETag}
-			g.mu.Unlock()
+			commit := func() {
+				fakeFiler.put(filerPath, next)
+				g.mu.Lock()
+				g.objects[key] = encryptedFakeObject{ciphertext: encrypted, iv: iv, etag: quotedETag}
+				g.mu.Unlock()
+			}
+			if g.delayCommit.Swap(false) {
+				g.mu.Lock()
+				g.commitLater = commit
+				g.mu.Unlock()
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			commit()
+			if g.failRefresh.Swap(false) {
+				fakeFiler.failLookup.Store(true)
+			}
 
 			if g.dropReply.Swap(false) {
 				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {

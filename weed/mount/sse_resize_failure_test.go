@@ -157,6 +157,15 @@ func TestCSISSEDelayedResize(t *testing.T) {
 			}
 		} else if st := sync(); st != fuse.OK || fh.GetEntry().Attributes.FileSize != 4096 || g.postCalls.Load() != calls || fh.hasDirtySSEStage() {
 			t.Fatalf("late resize readback: %v", st)
+		} else {
+			buf := make([]byte, 4096)
+			res, st := w.Read(nil, &fuse.ReadIn{InHeader: in.InHeader, Fh: in.Fh, Size: uint32(len(buf))}, buf)
+			if st != fuse.OK {
+				t.Fatalf("read after the late resize: %v", st)
+			}
+			if got, _ := res.Bytes(buf); !bytes.Equal(got, make([]byte, 4096)) || g.postCalls.Load() != calls {
+				t.Fatalf("read %d bytes after the late resize", len(got))
+			}
 		}
 	}
 }
