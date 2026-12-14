@@ -147,6 +147,11 @@ func TestPromotionRefusesReplicaMissingAcknowledgedWrite(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// As the binary wires it: one epoch table shared by the listener and
+			// the replication volume (a primary records its epoch's entries there).
+			epochs, _ := transport.LoadEpochTable("", "vol-rf3")
+			listener.SetEpochTable(epochs)
+			rv.SetEpochTable(epochs)
 			listener.Serve()
 			t.Cleanup(listener.StopHard)
 			target, err := volume.New(volume.Config{MasterAddr: h.Addr(), ServerID: serverID, VolumeID: "vol-rf3", ReplicaID: issued.ReplicaID, DataAddr: issued.DataAddr, CtrlAddr: issued.CtrlAddr, HeartbeatInterval: time.Second, EnableT1Readiness: true, ReplicationVolume: rv})

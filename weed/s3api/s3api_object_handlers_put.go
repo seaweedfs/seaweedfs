@@ -1167,7 +1167,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	storeSSEMetadata(entry, sseResult)
 	if mountBase != nil {
 		entry.Attributes.MtimeNs = int32(now.Nanosecond())
-		preserveMountSSES3Attributes(entry, mountBase)
+		preserveMountSSES3Attributes(r.Header, entry, mountBase)
 		preserveMountResponseMetadata(r, entry, mountBase)
 		if id := r.URL.Query().Get(s3_constants.MountSSES3UploadQuery); id != "" {
 			entry.Extended[s3_constants.MountSSES3UploadKey] = []byte(id)

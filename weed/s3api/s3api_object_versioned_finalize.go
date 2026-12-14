@@ -111,16 +111,44 @@ func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, 
 	}
 }
 
-// removeUploadDirMutation deletes a completed upload's directory metadata-only:
-// the finished object's chunks are the part chunks, so freeing their data would
-// destroy the object.
-func (s3a *S3ApiServer) removeUploadDirMutation(bucket, uploadID string) *filer_pb.ObjectMutation {
-	return &filer_pb.ObjectMutation{
+// The selected parts now belong to the object. Another completion can still
+// win with an attempt this one discarded, so only the transaction removing
+// the upload may free unused attempts, never the gateway before the PUT.
+func (s3a *S3ApiServer) removeUploadDirMutation(bucket, uploadID string, parts map[int][]*filer_pb.Entry) *filer_pb.ObjectMutation {
+	m := &filer_pb.ObjectMutation{
 		Type:        filer_pb.ObjectMutation_DELETE,
 		Directory:   s3a.genUploadsFolder(bucket),
 		Name:        uploadID,
 		IsRecursive: true,
 	}
+	// One name per requested part, independent of the number of attempts
+	// and repeated ETags. Include retries arriving after the gateway listing.
+	for _, attempts := range parts {
+		if len(attempts) > 0 {
+			m.MultipartParts = append(m.MultipartParts, attempts[0].Name)
+		}
+	}
+	slices.Sort(m.MultipartParts)
+	return m
+}
+
+// recoverUploadRemoval retries a partial commit's removal only while the
+// committed entry still holds the expected chunks.
+func (s3a *S3ApiServer) recoverUploadRemoval(owner pb.ServerAddress, routeKey, lockKey, bucket, id string, state *multipartCompletionState) bool {
+	removal := s3a.removeUploadDirMutation(bucket, id, state.partEntries)
+	if state.objectName != "" {
+		removal.ConditionKey = state.objectDir + "/" + state.objectName
+		removal.Condition = &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+			{Kind: filer_pb.WriteCondition_IF_EXISTS},
+			{Kind: filer_pb.WriteCondition_IF_CHUNKS_EQUAL, Fids: filer_pb.FileIdsString(state.finalParts)},
+		}}
+	}
+	resp, err := s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{LockKey: lockKey, RouteKey: routeKey, Mutations: []*filer_pb.ObjectMutation{removal}})
+	if err != nil || resp.Error != "" {
+		glog.Warningf("completeMultipartUpload %s: recovering upload removal: %v %v", id, resp, err)
+		return false
+	}
+	return true
 }
 
 // uploadExistsCondition requires the upload directory to still exist when the
@@ -144,7 +172,7 @@ func uploadExistsCondition(uploadDirectory string) (string, *filer_pb.WriteCondi
 // (its latest version when the slot at the object path is empty) under the same
 // lock; the upload directory rides the PUT as a mutation precondition. It
 // returns the commit's filer stamp.
-func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionDir, versionFileName string, chunks []*filer_pb.FileChunk, decorate func(*filer_pb.Entry), uploadID string, cond *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
+func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionDir, versionFileName string, chunks []*filer_pb.FileChunk, decorate func(*filer_pb.Entry), uploadID string, cond *filer_pb.WriteCondition, parts map[int][]*filer_pb.Entry) (int64, s3err.ErrorCode) {
 	now := time.Now().Unix()
 	versionEntry := &filer_pb.Entry{
 		Name: versionFileName,
@@ -173,7 +201,7 @@ func (s3a *S3ApiServer) routedMultipartFinalize(owner pb.ServerAddress, bucket, 
 	}
 	putConditionKey, putCondition := uploadExistsCondition(s3a.genUploadsFolder(bucket) + "/" + uploadID)
 	resp, err := s3a.routedPut(owner, routeKey, s3a.toFilerPath(bucket, object), versionDir+"/"+versionFileName, versionEntry, cond, "", versionDir, true, putCondition, putConditionKey, []*filer_pb.ObjectMutation{
-		s3a.removeUploadDirMutation(bucket, uploadID),
+		s3a.removeUploadDirMutation(bucket, uploadID, parts),
 		s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true),
 	})
 	switch {

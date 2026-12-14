@@ -10,7 +10,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/log_buffer"
-	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 var sharedLogTestFilerIds = []int32{0xabcd, 0xbeef}
@@ -44,7 +43,7 @@ func newSharedLogTestFilers(t *testing.T) (filers []*Filer, written map[int32][]
 		}
 	}
 	prevLoad := loadLogFileEntriesFn
-	loadLogFileEntriesFn = func(_ *wdclient.MasterClient, chunk *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
+	loadLogFileEntriesFn = func(_ LogChunkLocator, chunk *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
 		return byChunk[chunk.FileId], true, nil
 	}
 	t.Cleanup(func() { loadLogFileEntriesFn = prevLoad })
@@ -171,7 +170,7 @@ func addSharedLogTestFile(t *testing.T, f *Filer, id int32, tsNs int64) {
 	}
 	store.entries[string(file.FullPath)] = file
 	prevLoad := loadLogFileEntriesFn
-	loadLogFileEntriesFn = func(mc *wdclient.MasterClient, chunk *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
+	loadLogFileEntriesFn = func(mc LogChunkLocator, chunk *filer_pb.FileChunk) ([]*filer_pb.LogEntry, bool, error) {
 		if chunk.FileId == fileId {
 			return []*filer_pb.LogEntry{{TsNs: tsNs}}, true, nil
 		}
