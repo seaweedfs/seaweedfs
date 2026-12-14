@@ -27,6 +27,8 @@ type mockISCSIUtil struct {
 	multipathDeviceResult string
 	multipathDeviceErr    error
 	loggedIn              map[string]bool
+	afterLogin            func()   // runs after a successful Login
+	extraSessions         []string // portals of further sessions (one per SID) SessionPortals also lists
 	calls                 []string
 }
 
@@ -50,7 +52,23 @@ func (m *mockISCSIUtil) Login(_ context.Context, iqn, portal string) error {
 		return m.loginErr
 	}
 	m.loggedIn[iqn+"@"+portal] = true
+	if m.afterLogin != nil {
+		m.afterLogin()
+	}
 	return nil
+}
+
+func (m *mockISCSIUtil) SessionPortals(_ context.Context, iqn string) ([]string, error) {
+	m.calls = append(m.calls, "sessionportals:"+iqn)
+	var portals []string
+	for key, on := range m.loggedIn {
+		if on && strings.HasPrefix(key, iqn+"@") {
+			portals = append(portals, strings.TrimPrefix(key, iqn+"@"))
+		}
+	}
+	portals = append(portals, m.extraSessions...)
+	sort.Strings(portals)
+	return portals, nil
 }
 
 func (m *mockISCSIUtil) Logout(_ context.Context, iqn string) error {
@@ -90,6 +108,8 @@ type mockMountUtil struct {
 	unmountErr        error
 	isMountedErr      error
 	mounted           map[string]bool
+	deviceMounts      map[string][]string // device -> where it is already mounted
+	deviceMountsErr   error
 	calls             []string
 }
 
@@ -103,8 +123,11 @@ type mockNVMeUtil struct {
 	connectedPaths            map[string]bool
 	pathConnectDelay          map[string]int
 	pathChecks                map[string]int
+	pathStates                map[string]string // path key -> state; "live" when absent
 	calls                     []string
 	connectTransports         []FrontendTransport
+	afterConnect              func()              // runs after Connect, whatever its result
+	extraPaths                []NVMeConnectedPath // further paths ListPaths also returns
 }
 
 func newMockNVMeUtil() *mockNVMeUtil {
@@ -118,6 +141,9 @@ func newMockNVMeUtil() *mockNVMeUtil {
 }
 
 func (m *mockNVMeUtil) Connect(_ context.Context, transport FrontendTransport, addr, nqn string) error {
+	if m.afterConnect != nil {
+		defer m.afterConnect()
+	}
 	m.calls = append(m.calls, "connect:"+addr+":"+nqn)
 	m.connectTransports = append(m.connectTransports, transport)
 	if m.connectErr != nil {
@@ -196,12 +222,18 @@ func (m *mockNVMeUtil) ListPaths(_ context.Context, nqn string) ([]NVMeConnected
 		if !ok || gotNQN != nqn {
 			continue
 		}
+		state := "live"
+		if s, ok := m.pathStates[key]; ok {
+			state = s
+		}
 		paths = append(paths, NVMeConnectedPath{
 			Addr:       addr,
 			Controller: mockNVMeController(gotNQN, transport, addr),
 			Transport:  transport,
+			State:      state,
 		})
 	}
+	paths = append(paths, m.extraPaths...)
 	sort.Slice(paths, func(i, j int) bool { return paths[i].Addr < paths[j].Addr })
 	return paths, nil
 }
@@ -463,6 +495,7 @@ func TestNodeStage_UsesPortalSpecificISCSISessionAfterFailover(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":  "iscsi",
 			"iscsiAddr": "127.0.0.1:3260",
@@ -524,6 +557,7 @@ func TestNodeStage_MultipathISCSILoginsAllPathsAndMountsMultipathDevice(t *testi
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":         "iscsi",
 			"stage2_multipath": "true",
@@ -589,6 +623,7 @@ func TestNodeStage_MultipathISCSIWaitsForRefreshedMultiPortalTarget(t *testing.T
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":         "iscsi",
 			"stage2_multipath": "true",
@@ -671,8 +706,9 @@ func TestNodeStage_UsesPublishContextBeforeVolumeContext(t *testing.T) {
 			"iqn":       "iqn.fresh:v1",
 		},
 		VolumeContext: map[string]string{
-			"iscsiAddr": "127.0.0.1:3260",
-			"iqn":       "iqn.stale:v1",
+			"replicationFactor": "1",
+			"iscsiAddr":         "127.0.0.1:3260",
+			"iqn":               "iqn.stale:v1",
 		},
 	})
 	if err != nil {
@@ -781,6 +817,7 @@ func TestNodeStage_NVMeMultipathConnectsAllTargets(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":  "nvme",
 			"nvmeAddrs": "127.0.0.1:4420,127.0.0.1:4421",
@@ -857,7 +894,8 @@ func TestNodeStage_NVMeMultipathWaitsForRefreshedMultiPortalTarget(t *testing.T)
 			"stage2_multipath": "true",
 		},
 		VolumeContext: map[string]string{
-			"stage2_multipath": "true",
+			"replicationFactor": "1",
+			"stage2_multipath":  "true",
 		},
 	})
 	if err != nil {
@@ -928,6 +966,7 @@ func TestNodeStage_NVMeRecreatesStagingIdentityForAlreadyConnectedSubsystem(t *t
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":         "nvme",
 			"nvmeAddr":         addrs[0],
@@ -967,6 +1006,7 @@ func TestNodeStage_NVMeCleansUpConnectWhenMountFails(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol": "nvme",
 			"nvmeAddr": "127.0.0.1:4420",
@@ -998,6 +1038,7 @@ func TestNodeStage_NVMeMultipathCleansUpConnectsWhenMountFails(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":  "nvme",
 			"nvmeAddrs": "127.0.0.1:4420,127.0.0.1:4421",
@@ -1063,6 +1104,7 @@ func TestPhase166_NodeStageRollbackPreservesPreexistingPath(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":         "nvme",
 			"nvmeTransport":    "rdma",
@@ -1100,6 +1142,7 @@ func TestPhase166_NodeStageRollsBackControllerCreatedByFailedConnect(t *testing.
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol":      "nvme",
 			"nvmeTransport": "rdma",
@@ -1125,6 +1168,7 @@ func TestNodeStage_ConfiguresCHAPBeforeLogin(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",
@@ -1184,7 +1228,7 @@ func TestNodeStage_IdempotentWhenAlreadyMounted(t *testing.T) {
 	ns := newTestNode(mi, mm)
 	staging := t.TempDir()
 	mm.mounted[staging] = true
-	ns.staged["v1"] = &stagedVolumeInfo{iqn: "iqn.v1", iscsiAddr: "127.0.0.1:3260", transport: transportISCSI, stagingPath: staging}
+	ns.staged["v1"] = &stagedVolumeInfo{iqn: "iqn.v1", iscsiAddr: "127.0.0.1:3260", transport: transportISCSI, stagingPath: staging, replicationFactor: "1"}
 
 	_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
 		VolumeId:          "v1",
@@ -1241,11 +1285,12 @@ func TestNodeStage_MountedNVMeReconnectsMissingPublishedPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns.staged["v1"] = &stagedVolumeInfo{
-		nqn:         nqn,
-		nvmeAddr:    oldAddr,
-		nvmeAddrs:   []string{oldAddr},
-		transport:   transportNVMe,
-		stagingPath: staging,
+		nqn:               nqn,
+		nvmeAddr:          oldAddr,
+		nvmeAddrs:         []string{oldAddr},
+		transport:         transportNVMe,
+		stagingPath:       staging,
+		replicationFactor: "1",
 	}
 
 	_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
@@ -1259,7 +1304,8 @@ func TestNodeStage_MountedNVMeReconnectsMissingPublishedPath(t *testing.T) {
 			"stage2_multipath": "true",
 		},
 		VolumeContext: map[string]string{
-			"stage2_multipath": "true",
+			"replicationFactor": "1",
+			"stage2_multipath":  "true",
 		},
 	})
 	if err != nil {
@@ -1309,11 +1355,17 @@ func TestNodeStage_MountedNVMeRejectsTargetMismatch(t *testing.T) {
 	if err := writeTargetFile(staging, "nqn.2026-05.io.seaweedfs:v1"); err != nil {
 		t.Fatal(err)
 	}
+	// The mounted replication factor is a node fact, not the request's:
+	// without this marker the replicated-volume rule refuses first.
+	if err := writeReplicationFactorFile(staging, "1"); err != nil {
+		t.Fatal(err)
+	}
 
 	_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"protocol": "nvme",
 			"nvmeAddr": "127.0.0.1:4420",
@@ -1324,8 +1376,8 @@ func TestNodeStage_MountedNVMeRejectsTargetMismatch(t *testing.T) {
 		t.Fatal("expected mounted NVMe target mismatch to fail")
 	}
 	st, _ := status.FromError(err)
-	if st.Code() != codes.FailedPrecondition {
-		t.Fatalf("code=%v want FailedPrecondition err=%v", st.Code(), err)
+	if st.Code() != codes.FailedPrecondition || !strings.Contains(st.Message(), "staging target mismatch") {
+		t.Fatalf("code=%v want FailedPrecondition with the target mismatch, err=%v", st.Code(), err)
 	}
 	for _, call := range mn.calls {
 		if strings.HasPrefix(call, "connect:") {
@@ -1371,12 +1423,13 @@ func TestMountedNVMeReconnectOwner_ReconcilesMissingPublishedPath(t *testing.T) 
 		t.Fatal(err)
 	}
 	ns.staged["v1"] = &stagedVolumeInfo{
-		nqn:         nqn,
-		nvmeAddr:    oldAddr,
-		nvmeAddrs:   []string{oldAddr},
-		multipath:   true,
-		transport:   transportNVMe,
-		stagingPath: staging,
+		nqn:               nqn,
+		nvmeAddr:          oldAddr,
+		nvmeAddrs:         []string{oldAddr},
+		multipath:         true,
+		transport:         transportNVMe,
+		stagingPath:       staging,
+		replicationFactor: "1",
 	}
 
 	result, err := ns.ReconcileMountedNVMeVolumes(context.Background())
@@ -1446,12 +1499,13 @@ func TestMountedNVMeReconnectOwner_PrunesStaleDesiredPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns.staged["v1"] = &stagedVolumeInfo{
-		nqn:         nqn,
-		nvmeAddr:    oldAddr,
-		nvmeAddrs:   []string{oldAddr, remainingAddr},
-		multipath:   true,
-		transport:   transportNVMe,
-		stagingPath: staging,
+		nqn:               nqn,
+		nvmeAddr:          oldAddr,
+		nvmeAddrs:         []string{oldAddr, remainingAddr},
+		multipath:         true,
+		transport:         transportNVMe,
+		stagingPath:       staging,
+		replicationFactor: "1",
 	}
 
 	result, err := ns.ReconcileMountedNVMeVolumes(context.Background())
@@ -1524,12 +1578,13 @@ func TestMountedNVMeReconnectOwner_ReplacesSingleRDMAEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns.staged["v1"] = &stagedVolumeInfo{
-		nqn:           nqn,
-		nvmeAddr:      oldAddr,
-		nvmeAddrs:     []string{oldAddr},
-		nvmeTransport: FrontendTransportRDMA,
-		transport:     transportNVMe,
-		stagingPath:   staging,
+		nqn:               nqn,
+		nvmeAddr:          oldAddr,
+		nvmeAddrs:         []string{oldAddr},
+		nvmeTransport:     FrontendTransportRDMA,
+		transport:         transportNVMe,
+		stagingPath:       staging,
+		replicationFactor: "1",
 	}
 
 	result, err := ns.ReconcileMountedNVMeVolumes(context.Background())
@@ -1598,6 +1653,7 @@ func TestMountedNVMeReconnectOwner_DoesNotAcceptTCPAtDesiredRDMAEndpoint(t *test
 	ns.staged["v1"] = &stagedVolumeInfo{
 		nqn: nqn, nvmeAddr: addr, nvmeAddrs: []string{addr},
 		nvmeTransport: FrontendTransportRDMA, transport: transportNVMe, stagingPath: staging,
+		replicationFactor: "1",
 	}
 
 	result, err := ns.ReconcileMountedNVMeVolumes(context.Background())
@@ -1639,6 +1695,7 @@ func TestMountedNVMeReconnectOwner_RejectsTransportChangeWithoutRestage(t *testi
 	ns.staged["v1"] = &stagedVolumeInfo{
 		nqn: nqn, nvmeAddr: addr, nvmeAddrs: []string{addr},
 		nvmeTransport: FrontendTransportRDMA, transport: transportNVMe, stagingPath: staging,
+		replicationFactor: "1",
 	}
 
 	_, err := ns.ReconcileMountedNVMeVolumes(context.Background())
@@ -1688,12 +1745,13 @@ func TestMountedNVMeReconnectOwnerLoop_InvokesReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	ns.staged["v1"] = &stagedVolumeInfo{
-		nqn:         nqn,
-		nvmeAddr:    oldAddr,
-		nvmeAddrs:   []string{oldAddr},
-		multipath:   true,
-		transport:   transportNVMe,
-		stagingPath: staging,
+		nqn:               nqn,
+		nvmeAddr:          oldAddr,
+		nvmeAddrs:         []string{oldAddr},
+		multipath:         true,
+		transport:         transportNVMe,
+		stagingPath:       staging,
+		replicationFactor: "1",
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1746,6 +1804,7 @@ func TestNodeStage_FailsClosedOnStaleLoggedInSessionWithoutStagedIdentity(t *tes
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",
@@ -1781,6 +1840,7 @@ func TestNodeStage_AllowsLoggedInSessionWithRestartIdentityFile(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",
@@ -1809,6 +1869,7 @@ func TestNodeStage_CleansUpLoginWhenMountFails(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",
@@ -1837,6 +1898,7 @@ func TestNodeStage_DoesNotRecordStagedEntryWhenLoginFails(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",
@@ -1862,6 +1924,7 @@ func TestNodeStage_CleansUpLoginWhenGetDeviceFails(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: t.TempDir(),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",
@@ -1896,6 +1959,7 @@ func TestNodeStage_CleansUpLoginWhenCreateStagingDirFails(t *testing.T) {
 		VolumeId:          "v1",
 		StagingTargetPath: filepath.Join(parentFile, "staging"),
 		VolumeCapability:  testVolumeCapability(),
+		VolumeContext:     map[string]string{"replicationFactor": "1"},
 		PublishContext: map[string]string{
 			"iscsiAddr": "127.0.0.1:3260",
 			"iqn":       "iqn.v1",
@@ -2249,6 +2313,9 @@ func TestNodePublish_BindMountsAndIsIdempotent(t *testing.T) {
 	if err := writeVolumeFile(staging, "v1"); err != nil {
 		t.Fatal(err)
 	}
+	if err := writeReplicationFactorFile(staging, "1"); err != nil {
+		t.Fatal(err)
+	}
 
 	_, err := ns.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
 		VolumeId:          "v1",
@@ -2342,4 +2409,9 @@ func TestNodeStage_NoPublishTargetFailsClosed(t *testing.T) {
 	if st.Code() != codes.FailedPrecondition {
 		t.Fatalf("code=%v want FailedPrecondition", st.Code())
 	}
+}
+
+func (m *mockMountUtil) DeviceMountPoints(_ context.Context, device string) ([]string, error) {
+	m.calls = append(m.calls, "devicemountpoints:"+device)
+	return m.deviceMounts[device], m.deviceMountsErr
 }

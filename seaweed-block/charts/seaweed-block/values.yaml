@@ -132,6 +132,9 @@ compat:
   launcherReplicationAckFlag: false
   launcherRejectLoopbackFlag: false
 
+# Refused with storageClass.replicationFactor > 1: unplanned failover may
+# lose completed unflushed writes silently. Planned mounted moves for
+# replicated volumes return in v1.2.
 stage2Multipath:
   enabled: false
 
@@ -301,6 +304,8 @@ csiNode:
   pluginPath: /var/lib/kubelet/plugins/block.csi.seaweedfs.com
   registrationPath: /var/lib/kubelet/plugins_registry
   loadKernelModules: true
+  # Refused with storageClass.replicationFactor > 1: unplanned failover may
+  # lose completed unflushed writes silently.
   nvmeReconnect:
     enabled: false
     interval: 5s
