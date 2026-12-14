@@ -47,7 +47,11 @@ not ready. If the primary is lost afterwards, the volume does not fail over auto
 supported command that brings it back: `sw-block ops failover` is refused in this state, and removing and
 re-adding the rebuilt replica or restarting the old primary does not restore a primary.
 
-No acknowledged write is lost: the surviving ready replica holds the volume's data up to the old primary's end.
+In the runs behind this note, no acknowledged write was lost: the surviving ready replica held the volume's data up
+to the old primary's end. This is not guaranteed: `sync-quorum` acknowledges a write once the primary and one other
+replica hold it, not necessarily the survivor, and a survivor that was itself rebuilt while the volume was in use
+can hold a wrong image (see the v1.1.3 known issue [a rebuild in the default recovery mode can leave a replica with
+a wrong image](v1.1.3.md#known-issue-a-rebuild-in-the-default-recovery-mode-can-leave-a-replica-with-a-wrong-image-replicated-volumes-preview)).
 
 What to do on v1.1.3:
 - Do not rely on automatic failover for replicated volumes with three replicas and the `sync-quorum`
