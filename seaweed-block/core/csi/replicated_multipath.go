@@ -49,12 +49,12 @@ func (s *NodeServer) volumeReplicationFactor(req *csipb.NodeStageVolumeRequest, 
 	return ""
 }
 
-// checkMountedReplicatedPaths accepts a mounted retry of a replicated volume
-// only when the target it was staged with holds at most one path. The
-// transport and target come from the retained staged state or the staging
-// markers, never from the request's publish context; when they cannot be
-// proven the retry is refused. Paths are never changed: logging out or
-// disconnecting one in place would pull it from under the mounted workload.
+// checkMountedReplicatedPaths enforces the rule for a mounted volume whose
+// replicationFactor is not 1: its transport and target come only from the
+// node's retained staged state or staging markers (never the request or
+// publish context), its path count only from the live inventory for that
+// exact NQN or IQN, and several paths or anything unproven are refused with
+// nothing logged out or disconnected under the mounted workload.
 func (s *NodeServer) checkMountedReplicatedPaths(ctx context.Context, volumeID, stagingPath, replicationFactor string) error {
 	transport := s.mountedTransport(volumeID, stagingPath)
 	target := ""
