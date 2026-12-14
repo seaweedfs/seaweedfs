@@ -394,3 +394,43 @@ func TestMountedNodeStageOfAReplicatedVolumeWithoutATargetMarker(t *testing.T) {
 		})
 	}
 }
+
+// The mounted check of a replicated volume inventories the transport the
+// volume was staged with, never a conflicting transport from a stale publish
+// context.
+func TestMountedNodeStageOfAReplicatedVolumeIgnoresAStalePublishTransport(t *testing.T) {
+	iqn := "iqn.2026-05.example.v3:v1"
+	for _, publish := range []map[string]string{
+		{"protocol": "nvme", "iscsiAddr": "127.0.0.1:3261", "iqn": iqn},
+		{"protocol": "nvme"},
+	} {
+		mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+		mi.loggedIn[iqn+"@127.0.0.1:3260"] = true
+		mi.loggedIn[iqn+"@127.0.0.1:3261"] = true
+		ns := newTestNodeWithNVMe(mi, mn, mm)
+		staging := t.TempDir()
+		mm.mounted[staging] = true
+		for _, write := range []func() error{
+			func() error { return writeTransportFile(staging, transportISCSI) },
+			func() error { return writeVolumeFile(staging, "v1") },
+			func() error { return writeTargetFile(staging, iqn) },
+		} {
+			if err := write(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+			VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
+			PublishContext: publish, VolumeContext: map[string]string{"replicationFactor": "3"},
+		})
+		if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "restage") {
+			t.Fatalf("publish %v: err=%v, want FailedPrecondition with a stop/restage instruction", publish, err)
+		}
+		for _, call := range append(append([]string(nil), mi.calls...), mn.calls...) {
+			if strings.HasPrefix(call, "logout:") || strings.HasPrefix(call, "login:") ||
+				strings.HasPrefix(call, "disconnectpath:") || strings.HasPrefix(call, "connect:") {
+				t.Fatalf("mounted paths changed in place: iscsi=%v nvme=%v", mi.calls, mn.calls)
+			}
+		}
+	}
+}
