@@ -11,6 +11,7 @@ type HeadWriteCause string
 const (
 	CauseListPublish          HeadWriteCause = "list-publish"
 	CauseListAdvance          HeadWriteCause = "list-advance"
+	CauseRepairDeleteIntent   HeadWriteCause = "repair-delete-intent"
 	CauseSnapshotDeleteIntent HeadWriteCause = "snapshot-delete-intent"
 	// CauseCreate: a new volume's or restore target's first HEAD.
 	CauseCreate HeadWriteCause = "create"
@@ -55,7 +56,7 @@ const (
 
 // HeadWriteCauses is the census: every cause, in table order.
 var HeadWriteCauses = []HeadWriteCause{
-	CauseListPublish, CauseListAdvance,
+	CauseListPublish, CauseListAdvance, CauseRepairDeleteIntent,
 	CauseSnapshotDeleteIntent,
 	CauseCreate, CauseClaim, CauseStartRollbackSnap, CauseStartRollbackClean,
 	CauseSessionBegin, CauseSessionRollback, CauseCommit, CauseSnapshotUnchanged,

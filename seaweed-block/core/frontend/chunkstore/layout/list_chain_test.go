@@ -483,6 +483,15 @@ func TestListWritesMatchExportedCensus(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(CauseListAdvance, before, after)
+
+	s, expectation, _ := repairFixture(t)
+	s.h.Lists = reservedListsFixture(t)
+	before = s.h.clone()
+	after, err = RunRepairDeleteIntent(ctx, s, expectation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(CauseRepairDeleteIntent, before, after)
 }
 
 func TestMaintenanceListPreparationReportsOnlyAuthenticatedPages(t *testing.T) {

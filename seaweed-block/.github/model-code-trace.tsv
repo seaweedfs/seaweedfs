@@ -107,6 +107,7 @@ core/frontend/chunkstore/layout/delete_intent.go	QueueCap.Consume
 core/frontend/chunkstore/layout/delete_intent.go	QueueCap.Produce
 core/frontend/chunkstore/layout/delete_intent.go	VolDelSweep.Land
 core/frontend/chunkstore/layout/delete_intent.go	VolDelSweep.Stage
+core/frontend/chunkstore/layout/delete_intent_repair.go	IntentRepair.RepairClear
 core/frontend/chunkstore/layout/format_level.go	FormatGate.PublishOp
 core/frontend/chunkstore/layout/format_level.go	FormatGate.Upgrade1
 core/frontend/chunkstore/layout/head.go	CleanBatch.Publish
