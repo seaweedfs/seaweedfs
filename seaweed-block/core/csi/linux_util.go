@@ -706,3 +706,85 @@ func (r *realMountUtil) isFormatted(ctx context.Context, device string) (bool, e
 	}
 	return strings.Contains(string(out), "TYPE="), nil
 }
+
+func (r *realISCSIUtil) SessionDevices(ctx context.Context, iqn string) ([]string, error) {
+	matches, err := filepath.Glob("/dev/disk/by-path/*-iscsi-" + iqn + "-lun-*")
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var devices []string
+	for _, match := range matches {
+		if strings.Contains(match, "-part") {
+			continue
+		}
+		dev, err := filepath.EvalSymlinks(match)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[dev] {
+			seen[dev] = true
+			devices = append(devices, dev)
+		}
+	}
+	return devices, nil
+}
+
+func (r *realNVMeUtil) NamespaceDevices(ctx context.Context, nqn string) ([]string, error) {
+	return nvmeNamespaceDevices(nqn)
+}
+
+func (r *realMountUtil) DeviceInUse(ctx context.Context, device string) (bool, error) {
+	dev, err := filepath.EvalSymlinks(device)
+	if err != nil {
+		return false, err
+	}
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return false, err
+	}
+	return blockDeviceInUse("/sys/class/block", filepath.Base(dev), string(mountinfo))
+}
+
+// blockDeviceInUse reports whether block device name (under sysBlock), or a
+// partition of it, is mounted per mountinfo (by major:minor) or has holders.
+// Anything it cannot read is an error, never "not in use".
+func blockDeviceInUse(sysBlock, name, mountinfo string) (bool, error) {
+	names := []string{name}
+	entries, err := os.ReadDir(filepath.Join(sysBlock, name))
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), name) {
+			if _, err := os.Stat(filepath.Join(sysBlock, name, e.Name(), "partition")); err == nil {
+				names = append(names, e.Name())
+			}
+		}
+	}
+	numbers := map[string]bool{}
+	for _, n := range names {
+		dir := filepath.Join(sysBlock, name)
+		if n != name {
+			dir = filepath.Join(dir, n)
+		}
+		number, err := os.ReadFile(filepath.Join(dir, "dev"))
+		if err != nil {
+			return false, err
+		}
+		numbers[strings.TrimSpace(string(number))] = true
+		holders, err := os.ReadDir(filepath.Join(dir, "holders"))
+		if err != nil {
+			return false, err
+		}
+		if len(holders) > 0 {
+			return true, nil
+		}
+	}
+	for _, line := range strings.Split(mountinfo, "\n") {
+		if f := strings.Fields(line); len(f) > 2 && numbers[f[2]] {
+			return true, nil
+		}
+	}
+	return false, nil
+}

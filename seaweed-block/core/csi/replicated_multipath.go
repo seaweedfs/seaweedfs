@@ -204,3 +204,35 @@ func (s *NodeServer) refuseAnotherStagingPath(ctx context.Context, volumeContext
 		"volume %s (replicationFactor=%q) is still staged at %q; unstage it there before staging it at %q",
 		volumeID, info.replicationFactor, info.stagingPath, stagingPath)
 }
+
+// refuseLeftoverInUse is asked before a fresh stage of a replicated volume
+// drops a leftover session or path for its target. The node's memory may not
+// name an earlier stage (the plugin restarted), so the kernel is asked: if the
+// block device behind the target is mounted or held, or that cannot be told,
+// the stage is refused and nothing is logged out or disconnected.
+func (s *NodeServer) refuseLeftoverInUse(ctx context.Context, volumeID, replicationFactor, transport, target string) error {
+	var devices []string
+	var err error
+	if transport == transportNVMe {
+		devices, err = s.nvmeUtil.NamespaceDevices(ctx, target)
+	} else {
+		devices, err = s.iscsiUtil.SessionDevices(ctx, target)
+	}
+	for _, dev := range devices {
+		if err != nil {
+			break
+		}
+		var inUse bool
+		if inUse, err = s.mountUtil.DeviceInUse(ctx, dev); err == nil && inUse {
+			return status.Errorf(codes.FailedPrecondition,
+				"volume %s (replicationFactor=%q) already has device %s for %s mounted or in use on this node; unstage it there before staging the volume again",
+				volumeID, replicationFactor, dev, target)
+		}
+	}
+	if err != nil {
+		return status.Errorf(codes.FailedPrecondition,
+			"volume %s (replicationFactor=%q) has a leftover session or path for %s whose device cannot be proven unused (%v); unstage it, then stage again",
+			volumeID, replicationFactor, target, err)
+	}
+	return nil
+}

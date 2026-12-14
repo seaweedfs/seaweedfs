@@ -42,6 +42,9 @@ type ISCSIUtil interface {
 	// SessionPortals lists one entry per session for iqn: its portal when the
 	// session is logged in, "" when it is not or cannot be read.
 	SessionPortals(ctx context.Context, iqn string) ([]string, error)
+	// SessionDevices lists the block devices of iqn's sessions now, without
+	// waiting for any to appear.
+	SessionDevices(ctx context.Context, iqn string) ([]string, error)
 	RescanDevice(ctx context.Context, iqn string) error
 }
 
@@ -53,6 +56,9 @@ type NVMeUtil interface {
 	IsConnected(ctx context.Context, nqn string) (bool, error)
 	IsPathConnected(ctx context.Context, nqn string, transport FrontendTransport, addr string) (bool, error)
 	ListPaths(ctx context.Context, nqn string) ([]NVMeConnectedPath, error)
+	// NamespaceDevices lists the namespace block devices of nqn now, without
+	// waiting for any to appear.
+	NamespaceDevices(ctx context.Context, nqn string) ([]string, error)
 }
 
 type NVMeConnectedPath struct {
@@ -74,6 +80,9 @@ type MountUtil interface {
 	BindMount(ctx context.Context, source, target string, readOnly bool) error
 	Unmount(ctx context.Context, target string) error
 	IsMounted(ctx context.Context, target string) (bool, error)
+	// DeviceInUse reports whether the block device, or a partition of it, is
+	// mounted anywhere or held by another device (device mapper, multipath).
+	DeviceInUse(ctx context.Context, device string) (bool, error)
 }
 
 type stagedVolumeInfo struct {
@@ -434,7 +443,8 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 		}
 		if !singleReplicaVolume(replicationFactor) && (path.Addr != addr || path.Transport != nvmeTransport) {
 			// A replicated volume never holds two replica paths under one
-			// NQN: drop a leftover controller before connecting the new one.
+			// NQN: drop a leftover controller before connecting the new one,
+			// but never under a device that is still mounted or held.
 			if err := s.nvmeUtil.DisconnectPath(ctx, path.Controller); err != nil {
 				return nil, status.Errorf(codes.Internal, "disconnect leftover nvme path %s: %v", path.Controller, err)
 			}
