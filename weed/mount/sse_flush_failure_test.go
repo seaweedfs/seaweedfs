@@ -353,3 +353,37 @@ func TestCSISSELateCommitOfLostPublication(t *testing.T) {
 		w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
 	}
 }
+
+func TestCSISSELostPublicationChangedByPeer(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	g.mu.Lock()
+	g.failPUT = http.StatusServiceUnavailable
+	g.mu.Unlock()
+	if sync() == fuse.OK || len(fh.sseStage.priorIDs) != 1 {
+		t.Fatal("unconfirmed publication not remembered")
+	}
+	// It commits late, then a native peer truncates it. The marker survives.
+	late := f.stored(path)
+	late.CommitTsNs += 10
+	late.Attributes.FileSize = 0
+	if late.Extended == nil {
+		late.Extended = map[string][]byte{}
+	}
+	late.Extended[s3_constants.MountSSES3UploadKey] = []byte(fh.sseStage.priorIDs[0])
+	f.put(path, late)
+	g.mu.Lock()
+	g.failPUT = 0
+	g.mu.Unlock()
+	if st := sync(); st != fuse.Status(syscall.ESTALE) {
+		t.Fatalf("flush over the peer's truncate = %v, want ESTALE", st)
+	}
+	if data, ok := g.decrypted("/b/pvc1/stage"); ok && len(data) != 0 {
+		t.Fatalf("published %q over the peer's truncate", data)
+	}
+	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+}
