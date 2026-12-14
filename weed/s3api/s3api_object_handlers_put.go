@@ -399,6 +399,10 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 
 		versioningEnabled := (versioningState == s3_constants.VersioningEnabled)
 		versioningConfigured := (versioningState != "")
+		if mountSSES3Collection(r.Context()) != "" && versioningConfigured {
+			s3err.WriteErrorResponse(w, r, s3err.ErrNotImplemented)
+			return
+		}
 
 		glog.V(3).Infof("PutObjectHandler: bucket=%s, object=%s, versioningState='%s', versioningEnabled=%v, versioningConfigured=%v", bucket, object, versioningState, versioningEnabled, versioningConfigured)
 
@@ -691,6 +695,23 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if !s3_constants.IsValidBucketName(bucket) || (object != "" && !s3_constants.IsValidObjectKey(object)) {
 		return "", s3err.ErrInvalidRequest, SSEResponseMetadata{}
 	}
+	expectedCollection := mountSSES3Collection(r.Context())
+	var mountBase *filer_pb.Entry
+	if expectedCollection != "" && r.Header.Get("If-Match") != "" {
+		var baseErr error
+		mountBase, baseErr = s3a.getObjectEntryRoutedByKey(bucket, object)
+		if errors.Is(baseErr, filer_pb.ErrNotFound) {
+			return "", s3err.ErrPreconditionFailed, SSEResponseMetadata{}
+		}
+		if baseErr != nil {
+			return "", s3err.ErrInternalError, SSEResponseMetadata{}
+		}
+		expectedInode, _ := r.Context().Value(mountSSES3InodeKey{}).(uint64)
+		if !regularMountSSES3Base(mountBase) || objectETag(mountBase) != r.Header.Get("If-Match") ||
+			(expectedInode != 0 && expectedInode != mountBase.GetAttributes().GetInode()) {
+			return "", s3err.ErrPreconditionFailed, SSEResponseMetadata{}
+		}
+	}
 	stages := newPutStages(r)
 	defer stages.record()
 
@@ -818,7 +839,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	// Step 1 & 2: Use auto-chunking to handle large files without OOM
 	// Chunk size and inline limit are set in newPutChunkedUploadOption.
 	collection := ""
-	if s3a.option.FilerGroup != "" {
+	if expectedCollection == "" && s3a.option.FilerGroup != "" {
 		collection = s3a.getCollectionName(bucket)
 	}
 
@@ -843,6 +864,12 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			return nil, nil, err
 		}
 
+		// This is an assertion, not a placement override: the Filer chooses
+		// the collection using the server's path rules. Do not upload a
+		// chunk if the rule is missing or disagrees with the mount.
+		if err := verifyMountSSES3Collection(expectedCollection, assignResult.GetCollection()); err != nil {
+			return nil, nil, err
+		}
 		// Convert filer_pb.AssignVolumeResponse to operation.AssignResult
 		result := &operation.AssignResult{
 			Fid:       assignResult.FileId,
@@ -886,6 +913,14 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 
 		return "", mapChunkedUploadErrorToS3Error(r.Context(), err), SSEResponseMetadata{}
+	}
+	// A 0-byte upload creates no chunks, so UploadReaderInChunks never invokes
+	// assignFunc. Still verify the Filer's path placement rule before creating
+	// or replacing the entry.
+	if expectedCollection != "" && len(chunkResult.FileChunks) == 0 {
+		if _, _, assignErr := assignFunc(r.Context(), 1, 0); assignErr != nil {
+			return "", mapChunkedUploadErrorToS3Error(r.Context(), assignErr), SSEResponseMetadata{}
+		}
 	}
 
 	// Step 3: Calculate MD5 hash and add SSE metadata to chunks
@@ -1123,10 +1158,14 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	}
 
 	storeSSEMetadata(entry, sseResult)
+	if mountBase != nil {
+		preserveMountSSES3Attributes(entry, mountBase)
+	}
 
-	// Parts (object == "") stay flat: completion rebases chunk offsets, which
-	// manifest chunks cannot express.
-	if object != "" {
+	// Parts stay flat because completion rebases their offsets. A mount
+	// write also stays flat: the default manifest uploader independently
+	// assigns to the bucket collection and cannot honor the assertion.
+	if object != "" && expectedCollection == "" {
 		entry.Chunks = s3a.manifestizeChunks(filePath, bucket, lifecycleTTLSec, entry.GetChunks())
 	}
 
@@ -1160,7 +1199,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			// A verification key in a table bucket never becomes a prefix
 			// object: the directory it meets is a namespace, created after the
 			// handler looked.
-			if errors.Is(err, filer_pb.ErrExistingIsDirectory) && !isReservedDirectoryName(entry.Name) &&
+			if expectedCollection == "" && errors.Is(err, filer_pb.ErrExistingIsDirectory) && !isReservedDirectoryName(entry.Name) &&
 				!(isVolumeVerifyKey(object) && s3a.isTableBucket(bucket)) {
 				// Other keys are nested under this one. S3 keys are flat, so the key is
 				// stored on the directory they live under rather than refused.
@@ -1230,6 +1269,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	}
 	if owner = s3a.routableWriteOwner(bucket, object); owner != "" {
 		if cond, ok := routeWriteCondition(r, uniqueWritePath && condAltKey == ""); ok {
+			cond = withMountSSES3Precondition(cond, mountBase)
 			// Routed mutations ride in the PUT's transaction (committing atomically),
 			// so lockKey is the object path they carry, not the version file path.
 			lockKey, finalizeMutations := filePath, []*filer_pb.ObjectMutation(nil)
@@ -1287,6 +1327,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		// which the create's own path cannot express.
 		if object != "" && condAltKey == "" && !routedAmbiguous {
 			lockCond, _ = routeWriteCondition(r, uniqueWritePath)
+			lockCond = withMountSSES3Precondition(lockCond, mountBase)
 		}
 		createFn := func() s3err.ErrorCode {
 			remintVersion()
@@ -1294,6 +1335,14 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 		if routedAmbiguous {
 			createFn = func() s3err.ErrorCode {
+				if mountBase != nil {
+					// A mount replacement requires the exact observed entry; do
+					// not let ambiguous-route recovery overwrite a directory or
+					// recreate a deleted entry via IF_NOT_EXISTS.
+					return s3a.createAfterAmbiguousRoute(filePath, bucket, object, owner, entry, chunkResult.FileChunks, finalize, &entryCreated, &commitLogTsNs, s3a.uploadedChunksExist, func(*filer_pb.WriteCondition) s3err.ErrorCode {
+						return s3err.ErrPreconditionFailed
+					})
+				}
 				return s3a.createAfterAmbiguousRoute(filePath, bucket, object, owner, entry, chunkResult.FileChunks, finalize, &entryCreated, &commitLogTsNs, s3a.uploadedChunksExist, createUnderLock)
 			}
 		}
@@ -2040,7 +2089,7 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 	switch {
 	case errors.Is(reqCtx.Err(), context.Canceled):
 		return s3err.ErrClientDisconnected
-	case errors.Is(err, weed_server.ErrReadOnly):
+	case errors.Is(err, weed_server.ErrReadOnly), errors.Is(err, errMountSSES3Placement):
 		return s3err.ErrAccessDenied
 	case strings.Contains(err.Error(), s3err.ErrMsgContentSha256Mismatch):
 		return s3err.ErrContentSHA256Mismatch
