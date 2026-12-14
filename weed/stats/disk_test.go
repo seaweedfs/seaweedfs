@@ -3,8 +3,10 @@
 package stats
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -95,6 +97,30 @@ func waitStatfsReturned(t *testing.T, dir string) {
 	}
 }
 
+// gateStatDisk holds every statfs until the test sends the result it should
+// return through the gate.
+func gateStatDisk(t *testing.T) chan error {
+	gate := make(chan error)
+	replaceStatDisk(t, func(d *volume_server_pb.DiskStatus) error {
+		if err := <-gate; err != nil {
+			return err
+		}
+		return fillInDiskStatus(d)
+	})
+	return gate
+}
+
+// slowProbe runs a check whose statfs outlives the wait, then lets that
+// statfs return result.
+func slowProbe(t *testing.T, dir string, config DiskIOProbeConfig, gate chan error, result error) *volume_server_pb.DiskStatus {
+	t.Helper()
+	disk := &volume_server_pb.DiskStatus{Dir: dir}
+	diskProbe(disk, config)
+	gate <- result
+	waitStatfsReturned(t, dir)
+	return disk
+}
+
 func TestSlowStatfsDoesNotFailTheDisk(t *testing.T) {
 	dir := t.TempDir()
 	config := DefaultDiskIOProbeConfig()
@@ -105,34 +131,54 @@ func TestSlowStatfsDoesNotFailTheDisk(t *testing.T) {
 		t.Fatalf("first probe: got %+v", disk)
 	}
 
-	replaceStatDisk(t, func(d *volume_server_pb.DiskStatus) error {
-		time.Sleep(diskTimeout + 100*time.Millisecond)
-		return fillInDiskStatus(d)
-	})
+	gate := gateStatDisk(t)
 	for i := 0; i < config.MaxStatFailures+1; i++ {
-		disk = &volume_server_pb.DiskStatus{Dir: dir}
-		diskProbe(disk, config)
+		disk = slowProbe(t, dir, config, gate, nil)
 		if disk.Error != "" {
 			t.Fatalf("slow probe %d: unexpected disk error: %s", i+1, disk.Error)
 		}
 		if disk.All == 0 {
 			t.Fatalf("slow probe %d: expected the last good status", i+1)
 		}
-		waitStatfsReturned(t, dir)
 	}
+}
+
+func TestSlowStatfsResultIsRecordedWhenItReturns(t *testing.T) {
+	dir := t.TempDir()
+	config := DefaultDiskIOProbeConfig()
+	gate := gateStatDisk(t)
+	statfsErr := errors.New("input/output error")
+
+	for i := 0; i < config.MaxStatFailures; i++ {
+		if disk := slowProbe(t, dir, config, gate, statfsErr); disk.Error != "" {
+			t.Fatalf("slow failure %d: disk failed before the failure returned: %s", i+1, disk.Error)
+		}
+	}
+	if disk := slowProbe(t, dir, config, gate, nil); !strings.Contains(disk.Error, statfsErr.Error()) {
+		t.Fatalf("expected %d returned statfs errors to fail the disk, got %q", config.MaxStatFailures, disk.Error)
+	}
+
+	recoveryChecks := statRecoverySuccesses(config)
+	for i := 1; i < recoveryChecks; i++ {
+		if disk := slowProbe(t, dir, config, gate, nil); disk.Error == "" {
+			t.Fatalf("disk recovered after %d slow successes, want %d", i, recoveryChecks)
+		}
+	}
+	disk := &volume_server_pb.DiskStatus{Dir: dir}
+	diskProbe(disk, config)
+	if disk.Error != "" {
+		t.Fatalf("expected recovery after %d slow successes: %s", recoveryChecks, disk.Error)
+	}
+	gate <- nil
+	waitStatfsReturned(t, dir)
 }
 
 func TestStuckStatfsFailsTheDisk(t *testing.T) {
 	dir := t.TempDir()
 	config := DefaultDiskIOProbeConfig()
-
-	release := make(chan struct{})
-	replaceStatDisk(t, func(d *volume_server_pb.DiskStatus) error {
-		<-release
-		return fillInDiskStatus(d)
-	})
+	gate := gateStatDisk(t)
 	defer func() {
-		close(release)
+		gate <- nil
 		waitStatfsReturned(t, dir)
 	}()
 
