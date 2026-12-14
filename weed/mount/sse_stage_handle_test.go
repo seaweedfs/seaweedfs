@@ -221,6 +221,66 @@ func TestCSISSEStageAckRevision(t *testing.T) {
 	})
 }
 
+func TestCSISSEStageWriteAfterAckedCommitKeepsItsMtime(t *testing.T) {
+	utimens := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{Valid: fuse.FATTR_MTIME, Mtime: 50}}
+	keep := func(live, acked *filer_pb.Entry) { retainSetAttr(utimens, live, acked) }
+	ackAndPeer := func(f *csiSSETestFiler, fh *FileHandle) (ack, peer *filer_pb.Entry) {
+		ack = f.stored(fh.FullPath())
+		ack.Attributes.Mtime, ack.Attributes.MtimeNs = 50, 0
+		ack.CommitTsNs++
+		peer = proto.Clone(ack).(*filer_pb.Entry)
+		peer.Attributes.FileMode = 0604
+		peer.CommitTsNs++
+		return ack, peer
+	}
+	check := func(t *testing.T, fh *FileHandle) {
+		if a := fh.GetEntry().Attributes; a.Mtime == 50 {
+			t.Errorf("mtime %d.%d: the late acknowledgment undid a later write's mtime", a.Mtime, a.MtimeNs)
+		}
+	}
+	t.Run("write after a newer peer revision reached the stage", func(t *testing.T) {
+		w, f, _, fh, in := newSSEHandle(t)
+		if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+			t.Fatal(code)
+		}
+		ack, peer := ackAndPeer(f, fh)
+		w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: fh.FullPath(), Entry: peer, TsNs: 10001})
+		in.Offset = 3
+		if _, code := w.Write(nil, &in, []byte("d")); code != fuse.OK {
+			t.Fatal(code)
+		}
+		w.retainAcknowledgedAttributes(fh.FullPath(), ack, ack.CommitTsNs, keep)
+		check(t, fh)
+	})
+	t.Run("stage begun from a newer revision", func(t *testing.T) {
+		w, f, _, fh, in := newSSEHandle(t)
+		ack, peer := ackAndPeer(f, fh)
+		f.put(fh.FullPath(), peer)
+		if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+			t.Fatal(code)
+		}
+		w.retainAcknowledgedAttributes(fh.FullPath(), ack, ack.CommitTsNs, keep)
+		check(t, fh)
+	})
+	t.Run("stage begun from the acknowledged revision", func(t *testing.T) {
+		w, f, _, fh, in := newSSEHandle(t)
+		f.afterUpdate = func() {
+			f.afterUpdate = nil
+			if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {
+				t.Error(code)
+			}
+		}
+		setMtime := func(e *filer_pb.Entry) fuse.Status { e.Attributes.Mtime, e.Attributes.MtimeNs = 50, 0; return fuse.OK }
+		if _, code := w.saveEntryAttributes(context.Background(), fh.FullPath(), f.stored(fh.FullPath()), 0, setMtime, keep); code != fuse.OK {
+			t.Fatal(code)
+		}
+		if fh.sseStage == nil {
+			t.Fatal("no stage")
+		}
+		check(t, fh)
+	})
+}
+
 func TestCSISSEStageFallocate(t *testing.T) {
 	w, _, _, fh, in := newSSEHandle(t)
 	if _, code := w.Write(nil, &in, []byte("abc")); code != fuse.OK {

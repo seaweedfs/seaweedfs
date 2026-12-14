@@ -35,6 +35,8 @@ type sseCSIStage struct {
 	data         sseStageFile
 	chargedQuota int64
 	dirty        bool
+	// writeRevision is base.CommitTsNs when the last write was staged.
+	writeRevision int64
 }
 
 func (fh *FileHandle) hasDirtySSEStage() bool {
@@ -272,6 +274,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 		return csiEncryptedWriteError(err)
 	}
 	stage.dirty = true
+	stage.writeRevision = stage.base.CommitTsNs
 	if createdStage {
 		fh.sseStage = stage
 	}
