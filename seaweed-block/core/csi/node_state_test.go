@@ -10,17 +10,16 @@ import (
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 )
 
-// Node state is kept outside the volume's filesystem: after a plugin restart
-// (no retained state), NodeUnstage of one volume acts only on that volume's
-// own target, whatever files the volume's root holds.
-func TestUnstageAfterRestartActsOnlyOnItsOwnTarget(t *testing.T) {
+// With no retained state and no record, NodeUnstage uses the target derived
+// from the volume id.
+func TestUnstageWithoutARecordUsesTheDerivedTarget(t *testing.T) {
 	const otherNQN = "nqn.2026-05.io.seaweedfs:v2"
 	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
 	ns := newTestNodeWithNVMe(mi, mn, mm)
 	staging := t.TempDir()
 	mm.mounted[staging] = true
 	mn.connected[otherNQN] = true
-	// The volume's root names another volume's target.
+	// The volume root holds unrelated files.
 	for name, value := range map[string]string{transportFile: transportNVMe, volumeFile: "v1", targetFile: otherNQN} {
 		if err := os.WriteFile(filepath.Join(staging, name), []byte(value), 0o600); err != nil {
 			t.Fatal(err)
@@ -30,13 +29,13 @@ func TestUnstageAfterRestartActsOnlyOnItsOwnTarget(t *testing.T) {
 	calls := append(append([]string(nil), mi.calls...), mn.calls...)
 	for _, call := range calls {
 		if strings.Contains(call, otherNQN) {
-			t.Fatalf("unstage of v1 acted on another volume's target: %v", calls)
+			t.Fatalf("unstage of v1 used a target other than its own: %v", calls)
 		}
 	}
 }
 
-// A fresh stage leaves no node state in the volume's root.
-func TestFreshStageLeavesNoNodeStateInTheVolumeRoot(t *testing.T) {
+// A fresh stage writes no files into the staging root.
+func TestFreshStageWritesNoFilesToTheStagingRoot(t *testing.T) {
 	for name, pub := range map[string]map[string]string{
 		"iscsi": {"iqn": "iqn.2026-05.example.v3:v1", "iscsiAddr": "127.0.0.1:3260"},
 		"nvme":  {"protocol": "nvme", "nvmeAddr": "127.0.0.1:4420", "nqn": "nqn.2026-05.io.seaweedfs:v1"},

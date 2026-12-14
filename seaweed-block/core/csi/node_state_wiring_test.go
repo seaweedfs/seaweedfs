@@ -61,7 +61,7 @@ func publishAndMountedRetry(ns *NodeServer, staging string, vc, pub map[string]s
 
 var twoPathPublish = map[string]string{"protocol": "nvme", "nvmeAddrs": "127.0.0.1:4420,127.0.0.1:4421", "nqn": stateV1NQN}
 
-func TestAStateFileInTheVolumeDoesNotMakeAReplicatedVolumeSingleReplica(t *testing.T) {
+func TestReplicationFactorComesFromTheNodeRecordOrRequest(t *testing.T) {
 	// A request with no replicationFactor counts as replicated.
 	for _, requested := range []string{"3", ""} {
 		t.Run("request rf="+requested, func(t *testing.T) {
