@@ -76,6 +76,10 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 				return status
 			}
 			otherValid := input.Valid & (fuse.FATTR_MODE | fuse.FATTR_UID | fuse.FATTR_GID | fuse.FATTR_MTIME | fuse.FATTR_ATIME)
+			if input.Valid&fuse.FATTR_MTIME_NOW != 0 {
+				// The publication already stamped the current time.
+				otherValid &^= fuse.FATTR_MTIME
+			}
 			if otherValid == fuse.FATTR_MODE {
 				if mode, ok := input.GetMode(); ok && wfs.handleModeMatches(fh, mode) {
 					otherValid = 0

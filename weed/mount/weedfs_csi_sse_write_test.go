@@ -642,6 +642,48 @@ func TestCSISSES3SetAttrTruncateModeMtimeAndCancel(t *testing.T) {
 	}
 }
 
+// ftruncate and a non-atomic O_TRUNC send the size with FATTR_MTIME_NOW. The
+// publication stamps the time, so nothing is left for the attribute path,
+// whose quota check would fail a truncate that was already published.
+func TestCSISSES3TruncateWithMtimeNowOverQuota(t *testing.T) {
+	wfs, fakeFiler, _ := newCSISSES3TestMount(t)
+
+	var createOut fuse.CreateOut
+	if code := wfs.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "trunc.txt", &createOut); code != fuse.OK {
+		t.Fatalf("Create = %v", code)
+	}
+	if _, code := wfs.Write(nil, &fuse.WriteIn{
+		InHeader: fuse.InHeader{NodeId: createOut.NodeId},
+		Fh:       createOut.Fh,
+	}, []byte("0123456789")); code != fuse.OK {
+		t.Fatalf("Write = %v", code)
+	}
+	if code := wfs.Flush(nil, &fuse.FlushIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh}); code != fuse.OK {
+		t.Fatalf("Flush = %v", code)
+	}
+
+	wfs.option.Quota = 1
+	wfs.IsOverQuota = true
+	var attrOut fuse.AttrOut
+	code := wfs.SetAttr(nil, &fuse.SetAttrIn{
+		SetAttrInCommon: fuse.SetAttrInCommon{
+			InHeader: fuse.InHeader{NodeId: createOut.NodeId, Caller: fuse.Caller{Owner: fuse.Owner{Uid: 123, Gid: 456}}},
+			Valid:    fuse.FATTR_SIZE | fuse.FATTR_MTIME | fuse.FATTR_MTIME_NOW | fuse.FATTR_FH,
+			Fh:       createOut.Fh,
+		},
+	}, &attrOut)
+	if code != fuse.OK {
+		t.Fatalf("SetAttr(SIZE|MTIME_NOW) over quota = %v, want OK", code)
+	}
+	if attrOut.Size != 0 {
+		t.Fatalf("SetAttr out size = %d, want 0", attrOut.Size)
+	}
+	if stored := fakeFiler.stored(util.FullPath("/buckets/b/pvc1/trunc.txt")); stored.GetAttributes().GetFileSize() != 0 {
+		t.Fatalf("stored size after truncate = %d, want 0", stored.GetAttributes().GetFileSize())
+	}
+	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: createOut.NodeId}, Fh: createOut.Fh})
+}
+
 func TestCSISSES3SingleUploadLimit(t *testing.T) {
 	wfs, _, _ := newCSISSES3TestMount(t)
 	var out fuse.CreateOut
