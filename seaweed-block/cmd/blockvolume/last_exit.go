@@ -171,10 +171,11 @@ func writeLastExit(path string, data []byte, deadline time.Time) error {
 // exitRecords publishes each exit outcome of one process: the decision and,
 // after a clean stop's drain timed out, its rewrite. Both go to one path, so
 // it is their one owner: a write starts only after the previous write
-// returned, and a write past its own deadline is refused. An earlier record
-// is therefore never published after a later one; a write still blocked at
-// the later deadline leaves the later record unwritten, and its failure line
-// says so.
+// returned, and a write whose deadline passed while it waited is refused
+// before it reaches the file. An earlier record is therefore never published
+// after a later one; a write still blocked at the later deadline leaves the
+// later record unwritten (its failure line is best effort, like every
+// diagnostic line).
 func exitRecords(f flags, stderr io.Writer, write func(string, []byte, time.Time) error) func(workspaceExit) <-chan struct{} {
 	var mu sync.Mutex
 	var previous <-chan struct{}
@@ -186,6 +187,9 @@ func exitRecords(f flags, stderr io.Writer, write func(string, []byte, time.Time
 		defer close(mine)
 		if after != nil {
 			<-after // never past the process: the diagnostics' budget bounds the exit
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("last-exit diagnostic deadline: the previous record write had not returned")
 		}
 		return write(path, data, deadline)
 	}

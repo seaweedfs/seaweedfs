@@ -22,8 +22,9 @@ same as the decision record. The rewrite and the final line add at most one
 budget each, so a timed-out clean stop exits within 27 s. One process writes its
 records in order: the rewrite starts only after the decision's write returned, so
 a late decision write cannot replace it. If that write is still blocked when the
-rewrite's budget ends, the rewrite is not written and a
-`last-exit record unavailable` line says so. It can be read through
+rewrite's budget ends, the rewrite is not written; a
+`last-exit record unavailable` line says so, best effort like every diagnostic
+line. It can be read through
 `systemctl status` or `journalctl -u sw-blockvolume@<volume>`. A tool can instead
 read the JSON file directly after the process ends. Compare its process id and
 decision time with the unit invocation being investigated: an older record is
