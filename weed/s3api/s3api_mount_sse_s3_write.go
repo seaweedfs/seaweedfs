@@ -191,13 +191,18 @@ func preserveMountResponseMetadata(r *http.Request, entry, base *filer_pb.Entry)
 			entry.Extended[k] = bytes.Clone(v)
 		}
 	}
+	var keys []string
+	if r.Header.Get(s3_constants.AmzStorageClass) == "" {
+		keys = append(keys, s3_constants.AmzStorageClass)
+	}
 	if acl, ok := r.Context().Value(putObjectACLContextKey{}).(putObjectACLMetadata); ok && acl.preserveMountACL {
-		for _, k := range []string{s3_constants.ExtAmzOwnerKey, s3_constants.ExtAmzAclKey} {
-			if v, ok := base.Extended[k]; ok {
-				entry.Extended[k] = bytes.Clone(v)
-			} else {
-				delete(entry.Extended, k)
-			}
+		keys = append(keys, s3_constants.ExtAmzOwnerKey, s3_constants.ExtAmzAclKey)
+	}
+	for _, k := range keys {
+		if v, ok := base.Extended[k]; ok {
+			entry.Extended[k] = bytes.Clone(v)
+		} else {
+			delete(entry.Extended, k)
 		}
 	}
 }

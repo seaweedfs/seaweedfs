@@ -885,7 +885,23 @@ func TestMountSSES3ResponseMetadata(t *testing.T) {
 		if !preserve && (string(e.Extended[owner]) != "writer" || string(e.Extended[acl]) != "private") {
 			t.Fatal("overrode authorized ACL")
 		}
+		sc := s3_constants.AmzStorageClass
+		base.Extended[sc] = []byte("STANDARD_IA")
+		e.Extended[sc] = []byte("STANDARD")
+		preserveMountResponseMetadata(r, e, base)
+		if string(e.Extended[sc]) != "STANDARD_IA" {
+			t.Fatalf("storage class %q replaced the stored class", e.Extended[sc])
+		}
+		r.Header.Set(sc, "GLACIER")
+		e.Extended[sc] = []byte("GLACIER")
+		preserveMountResponseMetadata(r, e, base)
+		if string(e.Extended[sc]) != "GLACIER" {
+			t.Fatalf("explicit storage class replaced by %q", e.Extended[sc])
+		}
+		r.Header.Del(sc)
+		delete(base.Extended, sc)
 		native := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}
+		e.Extended[sc] = []byte("STANDARD")
 		e.Extended = map[string][]byte{owner: []byte("writer"), acl: []byte("private")}
 		preserveMountResponseMetadata(r, e, native)
 		if _, stored := e.Extended[owner]; stored == preserve {
@@ -893,6 +909,9 @@ func TestMountSSES3ResponseMetadata(t *testing.T) {
 		}
 		if _, stored := e.Extended[acl]; stored == preserve {
 			t.Fatalf("ACL stored %v over an ownerless base, preserve %v", stored, preserve)
+		}
+		if _, stored := e.Extended[sc]; stored {
+			t.Fatal("bucket default storage class stored over a base without one")
 		}
 	}
 }
