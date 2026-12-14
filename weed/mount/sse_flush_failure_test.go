@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -42,7 +44,9 @@ func TestCSISSEFlushRecovery(t *testing.T) {
 				if _, st := w.Write(nil, &in, []byte("ghi")); st == fuse.OK {
 					t.Error("write extended past missing bytes")
 				}
-				if sync() == fuse.OK || w.Flush(nil, &fuse.FlushIn{InHeader: in.InHeader, Fh: in.Fh}) == fuse.OK {
+				fsyncStatus := sync()
+				flushStatus := w.Flush(nil, &fuse.FlushIn{InHeader: in.InHeader, Fh: in.Fh})
+				if fsyncStatus != fuse.Status(syscall.ENOSPC) || flushStatus != fsyncStatus {
 					t.Error("failed sequence acknowledged")
 				}
 				// Linux can open the inode again before the old Release arrives.
@@ -159,6 +163,11 @@ func TestCSISSERejectedFlushShowsPeerFile(t *testing.T) {
 	if fh.hasDirtySSEStage() || fh.entry.Entry.Attributes.FileSize != peer.Attributes.FileSize {
 		t.Fatalf("handle size %d after the conflict, want the peer's %d", fh.entry.Entry.Attributes.FileSize, peer.Attributes.FileSize)
 	}
+	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	got, _, st := w.lookupEntry(t.Context(), path)
+	if st != fuse.OK || got == nil || got.FileSize != peer.Attributes.FileSize {
+		t.Fatalf("lookup after conflict: %v, want peer size %d", st, peer.Attributes.FileSize)
+	}
 }
 
 func TestCSISSEInterruptedWriteKeepsStage(t *testing.T) {
@@ -193,8 +202,9 @@ func TestCSISSERefusedFlushResendsAfterRecovery(t *testing.T) {
 	g.failPUT, g.failCode = http.StatusBadRequest, "ExpiredToken"
 	g.mu.Unlock()
 	f.failLookup.Store(true)
-	if sync() == fuse.OK {
-		t.Fatal("refused flush succeeded")
+	before := g.postCalls.Load()
+	if st := sync(); st != fuse.EIO || g.postCalls.Load() != before+1 {
+		t.Fatalf("expected one refused POST, status %v", st)
 	}
 	f.failLookup.Store(false)
 	g.mu.Lock()
@@ -254,6 +264,11 @@ func TestCSISSEReconciledConflictRetiresStage(t *testing.T) {
 // StreamRenameEntry stamps the moved entry with a new revision, as the filer does.
 func (f *csiSSETestFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest, stream filer_pb.SeaweedFiler_StreamRenameEntryServer) error {
 	f.mu.Lock()
+	if hook := f.beforeRename; hook != nil {
+		f.mu.Unlock()
+		hook()
+		f.mu.Lock()
+	}
 	oldPath, newPath := util.NewFullPath(r.OldDirectory, r.OldName), util.NewFullPath(r.NewDirectory, r.NewName)
 	moved := f.entries[oldPath]
 	if moved == nil {
@@ -308,7 +323,7 @@ func TestCSISSERenameKeepsStagedWrites(t *testing.T) {
 }
 
 func TestCSISSELateCommitOfLostPublication(t *testing.T) {
-	for _, next := range []int{0, http.StatusServiceUnavailable} {
+	for _, next := range []int{0, http.StatusServiceUnavailable, http.StatusPreconditionFailed} {
 		w, f, g, fh, in := newSSEHandle(t)
 		path := fh.FullPath()
 		sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
@@ -337,8 +352,18 @@ func TestCSISSELateCommitOfLostPublication(t *testing.T) {
 		if _, st := w.Write(nil, &in, []byte("def")); st != fuse.OK {
 			t.Fatal(st)
 		}
-		fail(next)
-		if next != 0 {
+		if next == http.StatusPreconditionFailed {
+			// The gateway sees the late commit but the mount cannot read it yet.
+			fail(0)
+			f.failLookup.Store(true)
+			if st := sync(); st != fuse.EIO || !fh.hasDirtySSEStage() {
+				t.Fatalf("unconfirmed conflict: %v", st)
+			}
+			f.failLookup.Store(false)
+		} else {
+			fail(next)
+		}
+		if next == http.StatusServiceUnavailable {
 			if st := sync(); st != fuse.EIO {
 				t.Fatalf("%d: flush = %v, want EIO", next, st)
 			}
@@ -450,6 +475,7 @@ func TestCSISSEPublishedFileRemovedByPeer(t *testing.T) {
 	delete(f.entries, path)
 	f.mu.Unlock()
 	for i := 0; i < 2; i++ {
+		f.failLookup.Store(i > 0)
 		if st := sync(); st != fuse.OK {
 			t.Fatalf("flush %d = %v, want OK for a published file", i, st)
 		}
@@ -459,4 +485,104 @@ func TestCSISSEPublishedFileRemovedByPeer(t *testing.T) {
 		t.Fatalf("descriptor reads %q, %v after the peer's unlink, want %q", buf[:n], err, "abc")
 	}
 	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+}
+
+func TestCSISSERenameWhileWriting(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	started, proceed := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(proceed) })
+	defer resume()
+	f.mu.Lock()
+	f.beforeRename = func() { close(started); <-proceed }
+	f.mu.Unlock()
+	renamed, written := make(chan fuse.Status, 1), make(chan fuse.Status, 1)
+	go func() { renamed <- renameWithFlags(w, 1, "stage", "renamed", 0) }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rename did not start")
+	}
+	entered := make(chan struct{})
+	go func() { close(entered); _, st := w.Write(nil, &in, []byte("abc")); written <- st }()
+	<-entered
+	select {
+	case st := <-written:
+		t.Fatalf("write crossed rename: %v", st)
+	case <-time.After(50 * time.Millisecond):
+	}
+	resume()
+	if st := <-renamed; st != fuse.OK {
+		t.Fatal(st)
+	}
+	if st := <-written; st != fuse.OK {
+		t.Fatal(st)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if e := f.stored(fh.FullPath()); e.Name != "renamed" || e.Attributes.FileSize != 3 {
+		t.Fatal("write lost across rename")
+	}
+}
+
+func TestCSISSERenameDrainsDescendants(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if _, st := w.publishHandlesBelow(util.FullPath(w.option.FilerMountRootPath)); st != fuse.OK || fh.hasDirtySSEStage() || f.stored(fh.FullPath()).Attributes.FileSize != 3 {
+		t.Fatalf("directory drain: %v", st)
+	}
+}
+
+func TestCSISSEUnlinkedFailedWriteKeepsBytes(t *testing.T) {
+	w, _, _, fh, in := newSSEHandle(t)
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	fh.isDeleted = true
+	if _, st := w.Write(nil, &in, []byte("def")); st == fuse.OK {
+		t.Fatal("write to detached handle")
+	}
+	buf := make([]byte, 3)
+	if !fh.hasDirtySSEStage() {
+		t.Fatal("discarded unlinked data")
+	}
+	if _, err := fh.sseStage.data.ReadAt(buf, 0); err != nil || string(buf) != "abc" {
+		t.Fatalf("unlinked read: %v", err)
+	}
+}
+
+func TestCSISSEUncertainReleaseReservesGrowth(t *testing.T) {
+	w, f, _, _, in := newSSEHandle(t)
+	w.option.Quota = 4
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	f.failLookup.Store(true)
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st == fuse.OK {
+		t.Fatal("readback succeeded")
+	}
+	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	if !w.isOverQuotaAfter(2) || w.isOverQuotaAfter(1) {
+		t.Fatal("uncertain release must keep 3 bytes charged")
+	}
+}
+
+func TestCSISSEMetadataAfterStaging(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	var req fuse.SetAttrIn
+	req.NodeId, req.Valid, req.Mtime = in.NodeId, fuse.FATTR_MTIME, 50
+	if st := w.SetAttr(nil, &req, &fuse.AttrOut{}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if a := f.stored(fh.FullPath()).Attributes; a.Mtime != 50 || a.FileSize != 3 {
+		t.Fatalf("mtime=%d size=%d", a.Mtime, a.FileSize)
+	}
 }

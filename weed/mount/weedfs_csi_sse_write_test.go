@@ -35,6 +35,7 @@ type csiSSETestFiler struct {
 	entries        map[util.FullPath]*filer_pb.Entry
 	failLookup     atomic.Bool
 	beforeRollback func(*filer_pb.Entry)
+	beforeRename   func()
 	afterUpdate    func()
 	deletes        int
 	logTs          int64
@@ -924,6 +925,8 @@ func TestCSISSES3ConcurrentWritesDoNotBlockOtherFiles(t *testing.T) {
 	// Flush without waiting for fileA.
 	gw.blockKey = "/b/pvc1/fileA.bin"
 	gw.block = make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(gw.block) })
+	t.Cleanup(unblock)
 	gw.blockHit = make(chan struct{}, 1)
 
 	flushADone := make(chan fuse.Status, 1)
@@ -948,7 +951,7 @@ func TestCSISSES3ConcurrentWritesDoNotBlockOtherFiles(t *testing.T) {
 	}
 	wfs.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: outB.NodeId}, Fh: outB.Fh})
 
-	close(gw.block)
+	unblock()
 	if code := <-flushADone; code != fuse.OK {
 		t.Fatalf("Flush A = %v, want OK", code)
 	}
