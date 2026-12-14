@@ -127,6 +127,10 @@ type flags struct {
 	// storage create.
 	durableRoot string
 	durableImpl string // "" (auto) | "walstore" | "walstore-chunk"
+	// Proof of concept, not for merge: --receiver=log-only gives the
+	// replica listener a WAL-only store anchored at --log-only-anchor.
+	receiver      string
+	logOnlyAnchor uint64
 	// --chunk-*: the SeaweedFS remote of --durable-impl=walstore-chunk.
 	chunk                                chunkFlags
 	durableBlocks                        uint
@@ -303,6 +307,8 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 			"core/transport catch-up; a replica that needs a rebuild is refused and stays degraded. \"dual-lane\" = core/recovery PrimaryBridge "+
 			"with separate listener at data-addr port+1. Default flip is a "+
 			"separate change after dual-lane is GREEN in CI/hardware.")
+	fs.StringVar(&f.receiver, "receiver", "", "proof of concept: \"log-only\" keeps only the replicated WAL for the replica role (no extents) and refuses every primary role")
+	fs.Uint64Var(&f.logOnlyAnchor, "log-only-anchor", 0, "proof of concept: the position P a new log-only store opens at (it takes P+1 first)")
 	fs.StringVar(&f.replicationAck, "replication-ack", "best-effort",
 		"replication acknowledgement profile: \"best-effort\" (default), \"sync-quorum\", or \"sync-all\". "+
 			"sync-* modes fail foreground writes when required replica acknowledgement is unavailable.")
@@ -1198,7 +1204,23 @@ func runVolume(f flags, exits *processExit) int {
 
 		// No replication socket exists until a master assignment includes
 		// replica slots. The role gate starts/fences both lanes before admission.
-		replListen = newReplicationIngress(f, store)
+		ingressStore := storage.LogicalStorage(store)
+		var logOnlyErr error
+		if f.receiver == "log-only" {
+			lo, err := openLogOnlyReceiver(f, store)
+			if err != nil {
+				logOnlyErr = err
+			} else {
+				ingressStore = lo
+			}
+		}
+		replListen = newReplicationIngress(f, ingressStore)
+		if f.receiver == "log-only" {
+			replListen.logOnly = true
+			if logOnlyErr != nil {
+				replListen.epochsErr = logOnlyErr // refuses every role
+			}
+		}
 		replVolume.SetEpochTable(replListen.EpochTable())
 		if err := h.SetSelfFence(replListen); err != nil {
 			exits.failure("replica_listener_failed", err)

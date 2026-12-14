@@ -24,7 +24,10 @@ type replicationIngress struct {
 	dualLane                  bool
 	// rf1Only, when set, refuses every role with replica slots with this reason
 	// (walstore-chunk). The host latches the error: no role is adopted, not Healthy.
-	rf1Only  string
+	rf1Only string
+	// logOnly (proof of concept): the replica store keeps only the WAL, so
+	// every primary role is refused.
+	logOnly  bool
 	listener *transport.ReplicaListener
 	// epochs is the volume's epoch table, kept across roles; epochsErr a load
 	// failure, which refuses every role.
@@ -104,6 +107,9 @@ func (r *replicationIngress) FenceAsPrimaryWithPeers(epoch uint64, hasPeers bool
 	defer r.mu.Unlock()
 	if r.closed {
 		return fmt.Errorf("replication ingress closed")
+	}
+	if r.logOnly {
+		return fmt.Errorf("volume %s refuses a primary role at epoch %d: a log-only receiver holds no data image", r.volumeID, epoch)
 	}
 	if r.epochsErr != nil {
 		return fmt.Errorf("volume %s epoch table: %w", r.volumeID, r.epochsErr)

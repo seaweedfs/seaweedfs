@@ -492,11 +492,16 @@ func (s *Store) RecoveryMode() storage.RecoveryMode { return storage.RecoveryMod
 func (s *Store) AdvanceFrontier(uint64) {}
 func (s *Store) AdvanceWALTail(uint64)  {}
 
-func (s *Store) Write(uint32, []byte) (uint64, error)    { return 0, ErrNoData }
-func (s *Store) Read(uint32) ([]byte, error)             { return nil, ErrNoData }
-func (s *Store) WriteExtentDirect(uint32, []byte) error  { return ErrNoData }
-func (s *Store) AllBlocks() (map[uint32][]byte, error)   { return nil, ErrNoData }
-func (s *Store) AppliedLSNs() (map[uint32]uint64, error) { return nil, ErrNoData }
+func (s *Store) Write(uint32, []byte) (uint64, error)   { return 0, ErrNoData }
+func (s *Store) Read(uint32) ([]byte, error)            { return nil, ErrNoData }
+func (s *Store) WriteExtentDirect(uint32, []byte) error { return ErrNoData }
+func (s *Store) AllBlocks() (map[uint32][]byte, error)  { return nil, ErrNoData }
+
+// AppliedLSNs: per-LBA history is not tracked here (the apply gate keeps
+// its own replica-lifetime map instead).
+func (s *Store) AppliedLSNs() (map[uint32]uint64, error) {
+	return nil, storage.ErrAppliedLSNsNotTracked
+}
 
 // Close flushes and closes the open segment (without an fsync; Sync first
 // to make it durable).
