@@ -3,6 +3,7 @@ package csi
 import (
 	"context"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -40,3 +41,8 @@ func (l *volumeOpLocks) lock(ctx context.Context, volumeID string) (func(), erro
 		return nil, status.Errorf(codes.Aborted, "volume %s: another node operation is in progress: %v", volumeID, ctx.Err())
 	}
 }
+
+// mountedNVMeReconcileTimeout bounds one volume's mounted NVMe reconnect pass,
+// which holds the volume's lock: above the 60 s path wait, so a pass that
+// hangs in the kernel gives the lock back and the next interval retries.
+var mountedNVMeReconcileTimeout = 90 * time.Second

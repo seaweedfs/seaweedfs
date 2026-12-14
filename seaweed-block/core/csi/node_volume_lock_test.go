@@ -76,3 +76,61 @@ func TestReconnectLoopDoesNotActOnAVolumeRestagedAfterItsCheck(t *testing.T) {
 		t.Fatalf("paths after the restage = %v, want only 127.0.0.1:4421; calls=%v", mn.connectedPaths, mn.calls)
 	}
 }
+
+type blockingConnectNVMe struct {
+	*mockNVMeUtil
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingConnectNVMe) Connect(ctx context.Context, transport FrontendTransport, addr, nqn string) error {
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.release:
+		return nil
+	}
+}
+
+// A reconnect pass that hangs in the kernel (a blocked nvme connect) gives the
+// volume's lock back within its own deadline, so an Unstage of the volume is
+// not held until the caller gives up.
+func TestAHungReconnectReleasesTheVolumeLockWithinItsDeadline(t *testing.T) {
+	prev := mountedNVMeReconcileTimeout
+	mountedNVMeReconcileTimeout = 200 * time.Millisecond
+	defer func() { mountedNVMeReconcileTimeout = prev }()
+
+	ns, _, mn, _, staging, target := mountedReplicatedFixture(t, transportNVMe, "1")
+	mn.connected[target] = true // the published path itself is missing
+	blocking := &blockingConnectNVMe{mockNVMeUtil: mn, entered: make(chan struct{}, 1), release: make(chan struct{})}
+	defer close(blocking.release)
+	ns.nvmeUtil = blocking
+	ns.lookup = lookupFunc(func(context.Context, string, string) (PublishTarget, error) {
+		return PublishTarget{VolumeID: "v1", Protocol: ProtocolNVMe, NQN: target, NVMeAddr: "127.0.0.1:4420", NSID: 1}, nil
+	})
+
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		_, _ = ns.ReconcileMountedNVMeVolumes(context.Background())
+	}()
+	select {
+	case <-blocking.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reconnect pass did not reach nvme connect")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := ns.NodeUnstageVolume(ctx, &csipb.NodeUnstageVolumeRequest{VolumeId: "v1", StagingTargetPath: staging}); err != nil {
+		t.Fatalf("Unstage behind a hung reconnect pass: %v", err)
+	}
+	select {
+	case <-loopDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reconnect pass did not end")
+	}
+}
