@@ -185,3 +185,33 @@ func TestMountedAtReadsMountinfo(t *testing.T) {
 		}
 	}
 }
+
+// deviceMountPoints matches a device and its partitions by major:minor in
+// mountinfo; an unreadable device is an error, never "not mounted".
+func TestDeviceMountPointsReadsSysfsAndMountinfo(t *testing.T) {
+	sys := t.TempDir()
+	mk := func(dir, dev string) {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "dev"), []byte(dev+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk(filepath.Join(sys, "sdb"), "8:16")
+	mk(filepath.Join(sys, "sdb", "sdb1"), "8:17")
+	if err := os.WriteFile(filepath.Join(sys, "sdb", "sdb1", "partition"), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mk(filepath.Join(sys, "sdc"), "8:32")
+	mountinfo := "22 1 8:17 / /var/lib/kubelet/staging\\040a rw - ext4 /dev/sdb1 rw\n25 1 0:21 / /proc rw - proc proc rw\n"
+	if got, err := deviceMountPoints(sys, "sdb", mountinfo); err != nil || len(got) != 1 || got[0] != "/var/lib/kubelet/staging a" {
+		t.Errorf("sdb: %v %v, want its partition's mount point", got, err)
+	}
+	if got, err := deviceMountPoints(sys, "sdc", mountinfo); err != nil || len(got) != 0 {
+		t.Errorf("sdc: %v %v, want none", got, err)
+	}
+	if _, err := deviceMountPoints(sys, "sdd", mountinfo); err == nil {
+		t.Error("an unreadable device must be an error")
+	}
+}

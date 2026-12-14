@@ -734,3 +734,49 @@ func mountedAt(mountinfoPath, target string) (bool, error) {
 func unescapeMountinfo(field string) string {
 	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(field)
 }
+
+func (r *realMountUtil) DeviceMountPoints(ctx context.Context, device string) ([]string, error) {
+	dev, err := filepath.EvalSymlinks(device)
+	if err != nil {
+		return nil, err
+	}
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+	return deviceMountPoints("/sys/class/block", filepath.Base(dev), string(mountinfo))
+}
+
+// deviceMountPoints lists the mount points (per mountinfo, matched by
+// major:minor) of block device name under sysBlock and of its partitions.
+// A device or partition number that cannot be read is an error.
+func deviceMountPoints(sysBlock, name, mountinfo string) ([]string, error) {
+	dirs := []string{filepath.Join(sysBlock, name)}
+	entries, err := os.ReadDir(dirs[0])
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), name) {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dirs[0], e.Name(), "partition")); err == nil {
+			dirs = append(dirs, filepath.Join(dirs[0], e.Name()))
+		}
+	}
+	numbers := map[string]bool{}
+	for _, dir := range dirs {
+		number, err := os.ReadFile(filepath.Join(dir, "dev"))
+		if err != nil {
+			return nil, err
+		}
+		numbers[strings.TrimSpace(string(number))] = true
+	}
+	var points []string
+	for _, line := range strings.Split(mountinfo, "\n") {
+		if f := strings.Fields(line); len(f) > 4 && numbers[f[2]] {
+			points = append(points, unescapeMountinfo(f[4]))
+		}
+	}
+	return points, nil
+}

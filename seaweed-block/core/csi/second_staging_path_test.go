@@ -271,3 +271,46 @@ func TestReplicatedStageNeedsExactlyOneSessionOrLivePathAtItsFinalCheck(t *testi
 		})
 	}
 }
+
+// After a plugin restart a fresh stage of a replicated volume may find its
+// exact-target session or path and reuse it, but if the device behind it is
+// already mounted (at A, a staging path the node no longer remembers), or the
+// mount table cannot be read, it refuses before formatting or mounting,
+// touching nothing.
+func TestReplicatedStageRefusesADeviceAlreadyMountedElsewhere(t *testing.T) {
+	for _, proto := range []string{transportNVMe, transportISCSI} {
+		for _, unreadable := range []bool{false, true} {
+			name := proto + " mounted at A"
+			if unreadable {
+				name = proto + " mount table unreadable"
+			}
+			t.Run(name, func(t *testing.T) {
+				mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+				device := "/dev/nvme1n1"
+				if proto == transportNVMe {
+					mn.connected["nqn.2026-05.io.seaweedfs:v1"] = true
+					mn.connectedPaths[mockNVMePathKey("nqn.2026-05.io.seaweedfs:v1", FrontendTransportTCP, "127.0.0.1:4421")] = true
+				} else {
+					device = "/dev/sda"
+					mi.loggedIn["iqn.2026-05.example.v3:v1@127.0.0.1:3261"] = true
+				}
+				if unreadable {
+					mm.deviceMountsErr = errors.New("mountinfo unreadable")
+				} else {
+					mm.deviceMounts = map[string][]string{device: {"/var/lib/kubelet/staging-a"}}
+				}
+				ns := newTestNodeWithNVMe(mi, mn, mm)
+				_, err := ns.NodeStageVolume(context.Background(), replicatedStageRequest(t, proto))
+				if status.Code(err) != codes.FailedPrecondition {
+					t.Fatalf("stage of a device mounted elsewhere: err=%v (mount calls %v)", err, mm.calls)
+				}
+				for _, call := range mm.calls {
+					if strings.HasPrefix(call, "formatandmount:") {
+						t.Fatalf("formatted or mounted a device mounted elsewhere: %v", mm.calls)
+					}
+				}
+				assertNoPathChange(t, append(mi.calls, mn.calls...))
+			})
+		}
+	}
+}

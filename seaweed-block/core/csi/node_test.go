@@ -108,6 +108,8 @@ type mockMountUtil struct {
 	unmountErr        error
 	isMountedErr      error
 	mounted           map[string]bool
+	deviceMounts      map[string][]string // device -> where it is already mounted
+	deviceMountsErr   error
 	calls             []string
 }
 
@@ -2407,4 +2409,9 @@ func TestNodeStage_NoPublishTargetFailsClosed(t *testing.T) {
 	if st.Code() != codes.FailedPrecondition {
 		t.Fatalf("code=%v want FailedPrecondition", st.Code())
 	}
+}
+
+func (m *mockMountUtil) DeviceMountPoints(_ context.Context, device string) ([]string, error) {
+	m.calls = append(m.calls, "devicemountpoints:"+device)
+	return m.deviceMounts[device], m.deviceMountsErr
 }
