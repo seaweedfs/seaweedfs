@@ -66,6 +66,9 @@ type peerWorkQueueOps struct {
 	// progress inside jobs (frames sent): a long job that keeps sending is
 	// a worker that can step.
 	progress func() uint64
+	// reopen (optional) asks the owner to reopen admission if the peer is
+	// healthy again (see saturate).
+	reopen func()
 }
 
 // peerWorkQueue is one lineage-scoped, bounded FIFO. Writes and barriers share
@@ -87,9 +90,10 @@ type peerWorkQueue struct {
 	// sent counts every job sent on jobs; every send happens under mu, so
 	// sent - len(jobs) is, under mu, exactly the jobs the worker has taken
 	// off jobs (published or not): the queue's progress.
-	sent       uint64
-	saturating bool // saturate decided and is invalidating the peer, under mu
-	noProgress time.Duration
+	sent        uint64
+	saturating  bool  // saturate decided and is invalidating the peer, under mu
+	saturateErr error // the saturation error, set with saturating
+	noProgress  time.Duration
 	// testBeforeSlotWait (tests) runs in waitForSlot after the queue was
 	// found full and the window's timer started, before the wait.
 	testBeforeSlotWait func()
@@ -99,6 +103,9 @@ type peerWorkQueue struct {
 	// testSaturating (tests) runs in saturate after it decided to
 	// saturate, between the queue's first state change and the second.
 	testSaturating func()
+	// testSaturated (tests) runs in saturate after the peer was invalidated,
+	// before the queue turns terminal.
+	testSaturated func()
 
 	mu          sync.Mutex
 	closed      bool
@@ -181,7 +188,7 @@ func (q *peerWorkQueue) enqueueBarrier(targetLSN uint64, result chan<- peerWorkR
 func (q *peerWorkQueue) tryLearnStore(result chan<- peerWorkResult) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed {
+	if q.closed || q.saturating {
 		return false
 	}
 	select {
@@ -216,6 +223,9 @@ func (q *peerWorkQueue) tryEnqueue(work peerWork) (depth int, full bool, err err
 	if q.closed {
 		return 0, false, q.closedErrorLocked()
 	}
+	if q.saturating { // saturation is one step: no new job once decided
+		return 0, false, q.saturateErr
+	}
 	select {
 	case q.jobs <- work:
 		q.sent++
@@ -244,7 +254,7 @@ func (q *peerWorkQueue) progressLocked() uint64 {
 func (q *peerWorkQueue) hasRoom() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.closed || len(q.jobs) < cap(q.jobs)
+	return q.closed || q.saturating || len(q.jobs) < cap(q.jobs)
 }
 
 // waitForSlot waits, holding no lock, until the queue has room (nil), ctx
@@ -258,6 +268,11 @@ func (q *peerWorkQueue) hasRoom() bool {
 // renews at each dequeue.
 func (q *peerWorkQueue) waitForSlot(ctx context.Context) error {
 	q.mu.Lock()
+	if q.saturating {
+		err := q.saturateErr
+		q.mu.Unlock()
+		return err
+	}
 	if q.closed || len(q.jobs) < cap(q.jobs) {
 		q.mu.Unlock()
 		return nil
@@ -302,22 +317,26 @@ func (q *peerWorkQueue) saturate(ctx context.Context, seen uint64) error {
 		q.mu.Unlock()
 		return err
 	}
-	err := fmt.Errorf("%w: peer %s depth %d", ErrPeerQueueSaturated, q.peerID, cap(q.jobs))
 	if q.saturating {
+		err := q.saturateErr
 		q.mu.Unlock()
 		return err
 	}
+	err := fmt.Errorf("%w: peer %s depth %d", ErrPeerQueueSaturated, q.peerID, cap(q.jobs))
 	if q.progressLocked() != seen || len(q.jobs) < cap(q.jobs) {
 		q.mu.Unlock()
 		return nil
 	}
-	q.saturating = true
+	q.saturating, q.saturateErr = true, err
 	q.mu.Unlock()
 	if q.testSaturating != nil {
 		q.testSaturating()
 	}
 	if q.ops.invalidate != nil {
 		q.ops.invalidate(err.Error()) // the peer first
+	}
+	if q.testSaturated != nil {
+		q.testSaturated()
 	}
 	q.mu.Lock()
 	if !q.closed {

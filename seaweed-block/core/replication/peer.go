@@ -627,6 +627,17 @@ func (p *ReplicaPeer) ShipEntry(ctx context.Context, lineage transport.RecoveryL
 	}
 }
 
+// reopenIfHealthy runs the owner's reopen (onHealthy) when the peer is
+// healthy; used once a saturated queue turned terminal.
+func (p *ReplicaPeer) reopenIfHealthy() {
+	p.mu.Lock()
+	healthy, fn := p.state == ReplicaHealthy, p.onHealthy
+	p.mu.Unlock()
+	if healthy && fn != nil {
+		fn()
+	}
+}
+
 // emittedFrames is the number of frames this peer's executor has shipped to
 // it (0 without an executor): the peer queue's in-job progress.
 func (p *ReplicaPeer) emittedFrames() uint64 {
