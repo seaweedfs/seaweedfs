@@ -588,11 +588,12 @@ func TestLogCollectNamesAnUnmaskableEnvironmentCredentialOnStderr(t *testing.T) 
 	if err := os.Symlink(exe, product); err != nil {
 		t.Fatal(err)
 	}
-	const token = "Zq9planted7731value"
+	const token, wide = "Zq9planted7731value", "p\u00e4ssw\u00f6rd-S3cr3t9"
 	nested := "SW_BLOCK_" + token + "_SECRET"
 	child := exec.Command(product, "-test.run=^TestLogCollectArgumentHelper$", "--", "--iscsi-chap-username", "u1")
 	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1", "SW_BLOCK_ISCSI_CHAP_SECRET=true",
-		"SW_BLOCK_TOKEN="+token, nested+"=86420", "SW_BLOCK_CHAP_PASSWORD=chap-\xff-planted")
+		"SW_BLOCK_TOKEN="+token, nested+"=86420", "SW_BLOCK_CHAP_PASSWORD=chap-\xff-planted",
+		"SW_BLOCK_API_TOKEN="+wide, "SW_BLOCK_"+wide+"_SECRET=1")
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -619,7 +620,12 @@ func TestLogCollectNamesAnUnmaskableEnvironmentCredentialOnStderr(t *testing.T) 
 			t.Errorf("stderr lacks %q:\n%s", want, stderr)
 		}
 	}
-	for _, leak := range []string{token, "86420"} {
+	// Both nested names, the ASCII one and the one whose value is not ASCII,
+	// show only the marker: a name is redacted before it is quoted.
+	if n := strings.Count(stderr, `environment entry "SW_BLOCK_`+bundleRedacted+`_SECRET" cannot be masked`); n != 2 {
+		t.Errorf("%d nested names redacted, want 2:\n%s", n, stderr)
+	}
+	for _, leak := range []string{token, "86420", "S3cr3t9", "planted"} {
 		if strings.Contains(stderr, leak) {
 			t.Errorf("stderr holds %q:\n%s", leak, stderr)
 		}
@@ -633,7 +639,7 @@ func TestLogCollectNamesAnUnmaskableEnvironmentCredentialOnStderr(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, leak := range []string{"SW_BLOCK_ISCSI_CHAP_SECRET", "SW_BLOCK_CHAP_PASSWORD", "SW_BLOCK_TOKEN", token, "86420", "planted"} {
+		for _, leak := range []string{"SW_BLOCK_ISCSI_CHAP_SECRET", "SW_BLOCK_CHAP_PASSWORD", "SW_BLOCK_TOKEN", "SW_BLOCK_API_TOKEN", token, "86420", "planted", "S3cr3t9"} {
 			if strings.Contains(string(data), leak) {
 				t.Errorf("%s holds %q", e.Name(), leak)
 			}
