@@ -432,8 +432,10 @@ func TestPeerQueueWindowRenewsAtADequeueForEveryWaiter(t *testing.T) {
 	// The events themselves are timed, not the test's wake-ups: the dequeue
 	// that frees the slot and the saturation's decision.
 	var dequeuedAt, saturatedAt atomic.Int64
-	q.testAfterDequeue = func() { dequeuedAt.Store(time.Now().UnixNano()) }
-	q.testSaturating = func() { saturatedAt.Store(time.Now().UnixNano()) }
+	// The first dequeue after this point is write 2's (write 1 was taken
+	// already); later ones (a job the saturation leaves behind) do not count.
+	q.testAfterDequeue = func() { dequeuedAt.CompareAndSwap(0, time.Now().UnixNano()) }
+	q.testSaturating = func() { saturatedAt.CompareAndSwap(0, time.Now().UnixNano()) }
 	bothWaiting := make(chan struct{})
 	var waits atomic.Int32
 	q.testBeforeSlotWait = func() {
@@ -589,6 +591,8 @@ func TestPeerQueueRefillBeforeTheDequeueIsPublishedIsProgress(t *testing.T) {
 	select {
 	case <-secondWait:
 	case <-time.After(5 * time.Second):
+		releaseWorker()
+		t.Fatalf("the waiter never reached a second slot wait (%d waits): its first window never ran out, so nothing was checked", waits.Load())
 	}
 	terminal := q.isTerminal()
 	releaseWorker()
@@ -752,7 +756,9 @@ func TestASaturatedQueueIsNotReplacedBeforeItsPeerIsInvalidated(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	syncDone := make(chan struct{})
-	go func() { defer close(syncDone); _ = v.Sync(ctx, 2) }()
+	var syncErr error
+	refusedBefore := v.queueFull.Load()
+	go func() { defer close(syncDone); syncErr = v.Sync(ctx, 2) }()
 	// While the saturation is still held, the Sync runs its enqueue (it finds
 	// the queue saturating) and returns: only then is the identity read.
 	select {
@@ -764,7 +770,13 @@ func TestASaturatedQueueIsNotReplacedBeforeItsPeerIsInvalidated(t *testing.T) {
 	current := v.peerQueues["slow"]
 	v.mu.Unlock()
 	state := peer.State()
+	refused := v.queueFull.Load() - refusedBefore
 	releaseHook()
+	// The witness that the Sync ran its enqueue during the saturation: the
+	// queue refused it (counted once), and the Sync did not end on its context.
+	if refused == 0 || errors.Is(syncErr, context.Canceled) || errors.Is(syncErr, context.DeadlineExceeded) {
+		t.Fatalf("the Sync did not reach its enqueue during the saturation (refusals counted %d, err %v)", refused, syncErr)
+	}
 	if current != q {
 		t.Fatalf("the saturated queue was replaced while its peer was %s (before the invalidation)", state)
 	}
