@@ -213,11 +213,69 @@ func TestCSISSEStageFallocate(t *testing.T) {
 	if code := w.Fallocate(nil, &fuse.FallocateIn{Fh: in.Fh, Length: 100, Mode: FALLOC_FL_KEEP_SIZE}); code != fuse.OK {
 		t.Errorf("KEEP_SIZE = %v", code)
 	}
+	if code := w.Fallocate(nil, &fuse.FallocateIn{Fh: in.Fh, Length: 3}); code != fuse.OK {
+		t.Errorf("in-size allocation = %v, want OK", code)
+	}
+	if fh.dirtyMetadata || fh.GetEntry().Attributes.FileSize != 3 || fh.sseStage.data.size != 3 {
+		t.Fatal("fallocate changed the staged size or dirtied metadata")
+	}
 	in.Offset = 3
 	if _, code := w.Write(nil, &in, []byte("def")); code != fuse.OK {
 		t.Fatalf("write after fallocate = %v", code)
 	}
 	if size := fh.entry.Entry.Attributes.FileSize; size != 6 {
 		t.Errorf("size %d, want 6", size)
+	}
+}
+
+func TestCSISSEConditionalUpdateFixture(t *testing.T) {
+	_, f, _, fh, _ := newSSEHandle(t)
+	p := fh.FullPath()
+	dir, _ := p.DirAndName()
+	old := f.stored(p)
+	next := proto.Clone(old).(*filer_pb.Entry)
+	next.Attributes.FileMode ^= 0100
+	req := &filer_pb.UpdateEntryRequest{Directory: dir, Entry: next, Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: old}}}}
+	resp, err := f.UpdateEntry(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := f.stored(p)
+	if got.CommitTsNs <= old.CommitTsNs || !proto.Equal(resp.MetadataEvent.EventNotification.NewEntry, got) {
+		t.Fatal("missing acknowledged revision")
+	}
+	if _, err = f.UpdateEntry(t.Context(), req); err == nil || !proto.Equal(f.stored(p), got) {
+		t.Fatal("stale update accepted")
+	}
+}
+
+func TestCSISSEStagePeerUtimens(t *testing.T) {
+	for _, peerFirst := range []bool{false, true} {
+		w, f, _, fh, in := newSSEHandle(t)
+		path := fh.FullPath()
+		if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+			t.Fatal(st)
+		}
+		ack := f.stored(path)
+		ack.Attributes.Mtime, ack.Attributes.MtimeNs = 50, 12
+		ack.CommitTsNs++
+		peer := proto.Clone(ack).(*filer_pb.Entry)
+		peer.Attributes.Mtime, peer.Attributes.MtimeNs = 60, 34
+		peer.CommitTsNs++
+		retain := func() {
+			w.retainAcknowledgedAttributes(path, ack, ack.CommitTsNs, func(live, acked *filer_pb.Entry) {
+				live.Attributes.Mtime, live.Attributes.MtimeNs = acked.Attributes.Mtime, acked.Attributes.MtimeNs
+			})
+		}
+		if !peerFirst {
+			retain()
+		}
+		w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: path, Entry: peer, TsNs: 10001})
+		if peerFirst {
+			retain()
+		}
+		if a := fh.GetEntry().Attributes; a.Mtime != 60 || a.MtimeNs != 34 || a.FileSize != 3 {
+			t.Fatalf("peer first=%v mtime=%d.%d size=%d", peerFirst, a.Mtime, a.MtimeNs, a.FileSize)
+		}
 	}
 }

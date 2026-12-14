@@ -154,10 +154,13 @@ func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb
 		return
 	}
 	if stage := fh.sseStage; stage != nil && committed != 0 && stage.base.CommitTsNs > committed {
-		// A newer peer entry is installed, except for the mtime the stage keeps.
-		probe := &filer_pb.Entry{Attributes: proto.Clone(live.Attributes).(*filer_pb.FuseAttributes)}
-		retain(probe, acked)
-		live.Attributes.Mtime, live.Attributes.MtimeNs = probe.Attributes.Mtime, probe.Attributes.MtimeNs
+		// A newer metadata event already supplied its mtime. Only
+		// retain a local timestamp if that revision still carries it.
+		if newer := stage.base.GetAttributes(); newer.GetMtime() == acked.GetAttributes().GetMtime() && newer.GetMtimeNs() == acked.GetAttributes().GetMtimeNs() {
+			probe := &filer_pb.Entry{Attributes: proto.Clone(live.Attributes).(*filer_pb.FuseAttributes)}
+			retain(probe, acked)
+			live.Attributes.Mtime, live.Attributes.MtimeNs = probe.Attributes.Mtime, probe.Attributes.MtimeNs
+		}
 		return
 	}
 	retain(live, acked)
