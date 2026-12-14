@@ -172,3 +172,36 @@ func hasExtendedPrefix(entry *filer_pb.Entry, prefix string) bool {
 	}
 	return false
 }
+
+// These verdicts precede the entry write. A transport failure or an
+// uncoded error can hide a successful commit and must not reclaim data.
+func mountCreateRefused(err error) bool {
+	return errors.Is(err, filer_pb.ErrEntryNameTooLong) || errors.Is(err, filer_pb.ErrReadOnly)
+}
+
+// An ordinary mount edit changes bytes, not grants or response metadata.
+// Explicit ACLs have already passed the normal upload authorization path.
+func preserveMountResponseMetadata(r *http.Request, entry, base *filer_pb.Entry) {
+	if base.Attributes.Mime != "" && (r.Header.Get("Content-Type") == "" || r.Header.Get("Content-Type") == "application/octet-stream") {
+		entry.Attributes.Mime = base.Attributes.Mime
+	}
+	for _, k := range []string{"Cache-Control", "Expires", "Content-Disposition", "Content-Language", "Content-Encoding"} {
+		if v, ok := base.Extended[k]; ok && r.Header.Get(k) == "" && entry.Extended[k] == nil {
+			entry.Extended[k] = bytes.Clone(v)
+		}
+	}
+	if acl, ok := r.Context().Value(putObjectACLContextKey{}).(putObjectACLMetadata); ok && acl.preserveMountACL {
+		for _, k := range []string{s3_constants.ExtAmzOwnerKey, s3_constants.ExtAmzAclKey} {
+			if v, ok := base.Extended[k]; ok {
+				entry.Extended[k] = bytes.Clone(v)
+			}
+		}
+	}
+}
+
+func mountCommitTime(resp *filer_pb.CreateEntryResponse) int64 {
+	if ts := resp.GetMetadataEvent().GetTsNs(); ts > 0 {
+		return ts
+	}
+	return resp.GetLogTsNs()
+}

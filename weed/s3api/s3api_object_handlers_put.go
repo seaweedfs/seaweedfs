@@ -482,7 +482,7 @@ func (s3a *S3ApiServer) PutObjectHandler(w http.ResponseWriter, r *http.Request)
 		default:
 			// Handle regular PUT (never configured versioning)
 			filePath := s3a.toFilerPath(bucket, object)
-			if objectContentType == "" {
+			if objectContentType == "" && !(r.Method == http.MethodPost && r.Header.Get("If-Match") != "" && r.Context().Value(mountSSES3CollectionKey{}) != nil) {
 				dataReader = mimeDetect(r, dataReader)
 			}
 
@@ -1168,6 +1168,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if mountBase != nil {
 		entry.Attributes.MtimeNs = int32(now.Nanosecond())
 		preserveMountSSES3Attributes(entry, mountBase)
+		preserveMountResponseMetadata(r, entry, mountBase)
 		if id := r.URL.Query().Get(s3_constants.MountSSES3UploadQuery); id != "" {
 			entry.Extended[s3_constants.MountSSES3UploadKey] = []byte(id)
 		}
@@ -1189,6 +1190,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	var createCond *filer_pb.WriteCondition
 	var rollbackErr error
 	entryCreated := false
+	createSubmitted := false
 	var commitLogTsNs int64
 	var owner pb.ServerAddress
 	preconditionFn := func() s3err.ErrorCode {
@@ -1201,12 +1203,14 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		createCond = cond
 		create := func(client filer_pb.SeaweedFilerClient) error {
 			req := &filer_pb.CreateEntryRequest{
-				Directory: path.Dir(filePath),
-				Entry:     entry,
-				Condition: cond,
-				Fsync:     expectedCollection != "",
+				Directory:          path.Dir(filePath),
+				Entry:              entry,
+				Condition:          cond,
+				Fsync:              expectedCollection != "",
+				ExpectedCollection: expectedCollection,
 			}
 			glog.V(3).Infof("putToFiler: Calling CreateEntry for %s", filePath)
+			createSubmitted = true
 			resp, err := filer_pb.CreateEntryWithResponse(context.Background(), client, req)
 			// A verification key in a table bucket never becomes a prefix
 			// object: the directory it meets is a namespace, created after the
@@ -1223,6 +1227,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				return err
 			}
 			commitLogTsNs = resp.LogTsNs
+			if expectedCollection != "" {
+				commitLogTsNs = mountCommitTime(resp)
+			}
 			return nil
 		}
 		// A conditional create must not be replayed once possibly sent: a lost
@@ -1368,7 +1375,11 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		}
 
 		// If the entry was never created, the uploaded chunks are orphaned and must be deleted.
-		if !entryCreated {
+		if !entryCreated && expectedCollection != "" && !createSubmitted {
+			// A peer may already occupy the name. No metadata RPC could
+			// have referenced these freshly assigned file IDs.
+			s3a.deleteOrphanedChunks(context.Background(), chunkResult.FileChunks)
+		} else if !entryCreated {
 			// A failed create does not prove the entry is absent: a lost response
 			// can hide a commit (issue #11366) and the filer can fail after
 			// inserting the entry (issue #11387), so the entry's presence — not
@@ -1383,7 +1394,8 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			}
 			// The filer forwards a conditional create to its ring owner, which
 			// the lookups may not reach; only a refusal proves it never committed.
-			refused := lockCond != nil && errors.Is(createErr, filer_pb.ErrPreconditionFailed)
+			refused := lockCond != nil && (errors.Is(createErr, filer_pb.ErrPreconditionFailed) ||
+				expectedCollection != "" && mountCreateRefused(createErr))
 			reclaim := createCond == nil || createErr == nil || refused
 			if createCode != s3err.ErrNone && (refused || absent && reclaim) {
 				orphaned := chunkResult.FileChunks

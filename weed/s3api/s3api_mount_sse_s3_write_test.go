@@ -26,6 +26,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -77,11 +78,11 @@ func TestMountSSES3PreservesPOSIXAttributes(t *testing.T) {
 	base := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{
 		Uid: 1000, Gid: 100, Inode: 123, FileMode: 0o106640, Crtime: 1, CrtimeNs: 2, Atime: 3, AtimeNs: 4,
 	}, Extended: map[string][]byte{"xattr-user.label": []byte("data"), "xattr-security.capability": []byte("old capability")}}
-	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Mtime: 5, FileSize: 67}, Extended: map[string][]byte{"new": []byte("value")}}
+	entry := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Mtime: 5, MtimeNs: 123456789, FileSize: 67}, Extended: map[string][]byte{"new": []byte("value")}}
 	preserveMountSSES3Attributes(entry, base)
 	a := entry.Attributes
 	if a.Uid != 1000 || a.Gid != 100 || a.Inode != 123 || a.FileMode != 0o100640 || a.Crtime != 1 ||
-		a.CrtimeNs != 2 || a.Atime != 3 || a.AtimeNs != 4 || a.Ctime != 5 || a.FileSize != 67 ||
+		a.CrtimeNs != 2 || a.Atime != 3 || a.AtimeNs != 4 || a.Ctime != 5 || a.MtimeNs != 123456789 || a.CtimeNs != 123456789 || a.FileSize != 67 ||
 		string(entry.Extended["xattr-user.label"]) != "data" || entry.Extended["xattr-security.capability"] != nil {
 		t.Fatalf("incorrect attributes: %+v", a)
 	}
@@ -263,8 +264,11 @@ type mountSSES3CollectionFiler struct {
 	createCalls        atomic.Int32
 }
 
-func (f *mountSSES3CollectionFiler) AssignVolume(_ context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+func (f *mountSSES3CollectionFiler) AssignVolume(ctx context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	f.assignCalls.Add(1)
+	if v := metadata.ValueFromIncomingContext(ctx, filer_pb.PlacementOnlyKey); len(v) != 1 || v[0] != "true" {
+		return nil, status.Error(codes.InvalidArgument, "empty upload allocated a volume")
+	}
 	return &filer_pb.AssignVolumeResponse{
 		FileId:     "1,01",
 		Count:      1,
@@ -430,6 +434,7 @@ type sseS3RoundTripFiler struct {
 	mu                 sync.Mutex
 	entries            map[string]*filer_pb.Entry
 	nextKey            uint64
+	revision           int64
 	assignBarrier      chan struct{}
 	barrierRemaining   int
 	beforeCommit       func(*filer_pb.Entry)
@@ -496,6 +501,9 @@ func (f *sseS3RoundTripFiler) CreateEntry(_ context.Context, req *filer_pb.Creat
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	full := path.Join(req.Directory, req.Entry.Name)
+	if req.ExpectedCollection != f.assignedCollection {
+		return nil, status.Error(codes.FailedPrecondition, "missing collection guard")
+	}
 	if !req.Fsync {
 		return nil, status.Error(codes.FailedPrecondition, "missing metadata fsync")
 	}
@@ -517,7 +525,9 @@ func (f *sseS3RoundTripFiler) CreateEntry(_ context.Context, req *filer_pb.Creat
 		}
 	}
 	f.entries[full] = proto.Clone(req.Entry).(*filer_pb.Entry)
-	return &filer_pb.CreateEntryResponse{LogTsNs: 1}, nil
+	f.revision++
+	f.entries[full].CommitTsNs = 1<<50 + f.revision
+	return &filer_pb.CreateEntryResponse{LogTsNs: f.entries[full].CommitTsNs}, nil
 }
 
 func (f *sseS3RoundTripFiler) entry(fullPath string) *filer_pb.Entry {
@@ -831,5 +841,49 @@ func TestMountSSES3GoModes(t *testing.T) {
 	preserveMountSSES3Attributes(dst, base)
 	if dst.Attributes.FileMode != 0640 {
 		t.Errorf("stored mode %o", dst.Attributes.FileMode)
+	}
+}
+
+func TestMountSSES3CreateRefusals(t *testing.T) {
+	for _, err := range []error{filer_pb.ErrEntryNameTooLong, filer_pb.ErrReadOnly} {
+		if !mountCreateRefused(fmt.Errorf("create: %w", err)) {
+			t.Errorf("did not reclaim after %v", err)
+		}
+	}
+	for _, err := range []error{nil, context.DeadlineExceeded, status.Error(codes.Unavailable, "lost reply"), errors.New("read only")} {
+		if mountCreateRefused(err) {
+			t.Errorf("unsafe cleanup after %v", err)
+		}
+	}
+}
+
+func TestMountSSES3ResponseMetadata(t *testing.T) {
+	owner, acl := s3_constants.ExtAmzOwnerKey, s3_constants.ExtAmzAclKey
+	base := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{Mime: "application/example"}, Extended: map[string][]byte{owner: []byte("original"), acl: []byte("grant"), "Content-Disposition": []byte("attachment"), "Content-Language": []byte("fr")}}
+	for _, preserve := range []bool{true, false} {
+		r := httptest.NewRequest(http.MethodPost, "/bucket/a", nil)
+		r = r.WithContext(context.WithValue(r.Context(), putObjectACLContextKey{}, putObjectACLMetadata{preserveMountACL: preserve}))
+		e := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}, Extended: map[string][]byte{owner: []byte("writer"), acl: []byte("private"), "Content-Language": []byte("en")}}
+		preserveMountResponseMetadata(r, e, base)
+		if e.Attributes.Mime != "application/example" || string(e.Extended["Content-Disposition"]) != "attachment" || string(e.Extended["Content-Language"]) != "en" {
+			t.Fatal("response metadata")
+		}
+		if preserve && (string(e.Extended[owner]) != "original" || string(e.Extended[acl]) != "grant") {
+			t.Fatal("changed ACL")
+		}
+		if !preserve && (string(e.Extended[owner]) != "writer" || string(e.Extended[acl]) != "private") {
+			t.Fatal("overrode authorized ACL")
+		}
+	}
+}
+
+func TestMountSSES3CommitStamp(t *testing.T) {
+	r := &filer_pb.CreateEntryResponse{LogTsNs: 10}
+	if mountCommitTime(r) != 10 {
+		t.Fatal("missing fallback")
+	}
+	r.MetadataEvent = &filer_pb.SubscribeMetadataResponse{TsNs: 20}
+	if mountCommitTime(r) != 20 {
+		t.Fatal("used pre-write fence")
 	}
 }

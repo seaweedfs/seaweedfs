@@ -20,8 +20,9 @@ import (
 type putObjectACLContextKey struct{}
 
 type putObjectACLMetadata struct {
-	extended map[string][]byte
-	canned   string
+	extended         map[string][]byte
+	canned           string
+	preserveMountACL bool
 }
 
 // putObjectACLValue ignores unsigned V2 query ACLs and rejects ambiguity.
@@ -283,7 +284,9 @@ func (s3a *S3ApiServer) attachPutObjectACL(r, aclRequest *http.Request, metadata
 	if code = AssembleEntryWithAcp(entry, owner, grants); code != s3err.ErrNone {
 		return r, code
 	}
-	prepared := putObjectACLMetadata{extended: entry.Extended, canned: canned}
+	prepared := putObjectACLMetadata{extended: entry.Extended, canned: canned,
+		preserveMountACL: canned == "" && !custom && metadata.Ownership != s3_constants.OwnershipBucketOwnerEnforced,
+	}
 	return r.WithContext(context.WithValue(r.Context(), putObjectACLContextKey{}, prepared)), s3err.ErrNone
 }
 
