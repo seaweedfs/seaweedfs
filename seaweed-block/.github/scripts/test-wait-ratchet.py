@@ -24,7 +24,12 @@ class ReadError(Exception):
 
 
 def git(*args):
-    return subprocess.run(["git", *args], capture_output=True, text=True)
+    """A Git command's result, its output as bytes (decoded by the caller)."""
+    return subprocess.run(["git", *args], capture_output=True)
+
+
+def message(b):
+    return b.decode("utf-8", "replace").strip()
 
 
 def read(rev):
@@ -33,11 +38,14 @@ def read(rev):
         raise ReadError(f"{rev} is not a commit")
     r = git("show", f"{rev}:{ALLOWLIST}")
     if r.returncode == 0:
-        return r.stdout
+        try:
+            return r.stdout.decode("utf-8")  # strict: a changed byte could change a key
+        except UnicodeDecodeError as err:
+            raise ReadError(f"{ALLOWLIST} at {rev} is not UTF-8 ({err.reason} at byte {err.start})") from None
     listed = git("ls-tree", "--full-tree", "--name-only", rev, "--", ALLOWLIST)
     if listed.returncode == 0 and not listed.stdout.strip():
         return None
-    raise ReadError(f"cannot read {ALLOWLIST} at {rev}: {(r.stderr or listed.stderr).strip()}")
+    raise ReadError(f"cannot read {ALLOWLIST} at {rev}: {message(r.stderr or listed.stderr)}")
 
 
 def totals(text):
