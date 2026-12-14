@@ -590,7 +590,7 @@ func TestReadFromDiskStopsWhenTheCallbackIsDone(t *testing.T) {
 		return start, false, nil
 	}
 	logs := func() logReader {
-		return newLogReader(client, topic.NewTopic("test", "t"), topic.Partition{RingSize: 2520, RangeStop: 2520, UnixTimeNs: 1})
+		return newLogReader(client, filer.NewFilerChunkLocator(client), topic.NewTopic("test", "t"), topic.Partition{RingSize: 2520, RangeStop: 2520, UnixTimeNs: 1})
 	}
 
 	for _, stopAt := range []int64{0, 2, 3} {
