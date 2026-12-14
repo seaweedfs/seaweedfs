@@ -28,7 +28,7 @@ func TestPeerQueueBurstWaitsForAProgressingPeer(t *testing.T) {
 	const n = 10
 	results := make(chan peerWorkResult, n)
 	for i := 1; i <= n; i++ {
-		if _, err := q.enqueueWrite(LocalWrite{LBA: uint32(i), LSN: uint64(i)}, results); err != nil {
+		if _, err := q.enqueueWrite(context.Background(), LocalWrite{LBA: uint32(i), LSN: uint64(i)}, results); err != nil {
 			t.Fatalf("write %d of a burst of %d to a depth-2 queue: %v; want it queued once a slot frees", i, n, err)
 		}
 	}
@@ -72,7 +72,7 @@ func TestPeerQueueNoProgressPeerIsStillInvalidated(t *testing.T) {
 	go func() {
 		defer close(done)
 		for i := 1; i <= 3 && err == nil; i++ { // the worker takes 1, the buffer holds 2, 3 finds it full
-			_, err = q.enqueueWrite(LocalWrite{LBA: uint32(i), LSN: uint64(i)}, results)
+			_, err = q.enqueueWrite(context.Background(), LocalWrite{LBA: uint32(i), LSN: uint64(i)}, results)
 		}
 	}()
 	select {
@@ -105,7 +105,7 @@ func TestPeerQueueCloseDuringABlockedEnqueue(t *testing.T) {
 		invalidate: func(string) {},
 	})
 	results := make(chan peerWorkResult, 3)
-	if _, err := q.enqueueWrite(LocalWrite{LBA: 1, LSN: 1}, results); err != nil {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LBA: 1, LSN: 1}, results); err != nil {
 		t.Fatalf("write 1: %v", err)
 	}
 	select { // the worker holds write 1
@@ -113,7 +113,7 @@ func TestPeerQueueCloseDuringABlockedEnqueue(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the worker never took write 1")
 	}
-	if _, err := q.enqueueWrite(LocalWrite{LBA: 2, LSN: 2}, results); err != nil { // fills the buffer
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LBA: 2, LSN: 2}, results); err != nil { // fills the buffer
 		t.Fatalf("write 2: %v", err)
 	}
 	var wg sync.WaitGroup
@@ -121,7 +121,7 @@ func TestPeerQueueCloseDuringABlockedEnqueue(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		_, blockedErr = q.enqueueWrite(LocalWrite{LBA: 3, LSN: 3}, results) // the queue is full: waits
+		_, blockedErr = q.enqueueWrite(context.Background(), LocalWrite{LBA: 3, LSN: 3}, results) // the queue is full: waits
 	}()
 	time.Sleep(100 * time.Millisecond) // the third enqueue is waiting
 	q.closeAndWait()
@@ -286,7 +286,7 @@ func TestPeerQueueTwoWaitersBothGetFreedSlots(t *testing.T) {
 	}
 	results := make(chan peerWorkResult, 8)
 	enq := func(lsn uint64) error {
-		_, err := q.enqueueWrite(LocalWrite{LBA: uint32(lsn), LSN: lsn}, results)
+		_, err := q.enqueueWrite(context.Background(), LocalWrite{LBA: uint32(lsn), LSN: lsn}, results)
 		return err
 	}
 	if err := enq(1); err != nil {
@@ -419,7 +419,7 @@ func TestPeerQueueWindowRenewsAtADequeueForEveryWaiter(t *testing.T) {
 	defer close(gate2)
 	results := make(chan peerWorkResult, 8)
 	enq := func(lsn uint64) error {
-		_, err := q.enqueueWrite(LocalWrite{LBA: uint32(lsn), LSN: lsn}, results)
+		_, err := q.enqueueWrite(context.Background(), LocalWrite{LBA: uint32(lsn), LSN: lsn}, results)
 		return err
 	}
 	if err := enq(1); err != nil {
@@ -547,11 +547,11 @@ func TestPeerQueueRefillBeforeTheDequeueIsPublishedIsProgress(t *testing.T) {
 	q.noProgress = 100 * time.Millisecond
 	defer q.closeAndWait()
 	results := make(chan peerWorkResult, 8)
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 1}, results); err != nil {
 		t.Fatal(err)
 	}
-	<-shipping                                                             // the worker holds write 1
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil { // the buffer (depth 1) is full
+	<-shipping                                                                                   // the worker holds write 1
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 2}, results); err != nil { // the buffer (depth 1) is full
 		t.Fatal(err)
 	}
 	took, publish := make(chan struct{}), make(chan struct{})
@@ -576,7 +576,7 @@ func TestPeerQueueRefillBeforeTheDequeueIsPublishedIsProgress(t *testing.T) {
 	}
 	waited := make(chan error, 1)
 	go func() {
-		_, err := q.enqueueWrite(LocalWrite{LSN: 4}, results)
+		_, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 4}, results)
 		waited <- err
 	}()
 	<-waiting   // the waiter found the queue full and waits
@@ -642,11 +642,11 @@ func TestPeerQueueALongShippingJobIsProgress(t *testing.T) {
 	q.noProgress = window
 	defer q.closeAndWait()
 	results := make(chan peerWorkResult, 4)
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 1}, results); err != nil {
 		t.Fatal(err)
 	}
-	<-shipping                                                             // the worker is in the long job
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil { // the buffer is full
+	<-shipping                                                                                   // the worker is in the long job
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 2}, results); err != nil { // the buffer is full
 		t.Fatal(err)
 	}
 	thirdWait := make(chan struct{})
@@ -658,7 +658,7 @@ func TestPeerQueueALongShippingJobIsProgress(t *testing.T) {
 	}
 	waited := make(chan error, 1)
 	go func() {
-		_, err := q.enqueueWrite(LocalWrite{LSN: 3}, results)
+		_, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 3}, results)
 		waited <- err
 	}()
 	// The job keeps shipping until the waiter reaches its third slot wait: two
@@ -821,14 +821,14 @@ func TestASaturatingQueueTakesNoNewJob(t *testing.T) {
 		})
 	}
 	results := make(chan peerWorkResult, 8)
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 1}, results); err != nil {
 		t.Fatal(err)
 	}
 	<-shipping                                                             // the worker holds write 1
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil { // the buffer is full
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 2}, results); err != nil { // the buffer is full
 		t.Fatal(err)
 	}
-	go func() { _, _ = q.enqueueWrite(LocalWrite{LSN: 3}, results) }() // waits, then saturates after the window
+	go func() { _, _ = q.enqueueWrite(context.Background(), LocalWrite{LSN: 3}, results) }() // waits, then saturates after the window
 	select {
 	case <-held:
 	case <-time.After(5 * time.Second):
@@ -900,14 +900,14 @@ func TestAHealDuringSaturationReopensTheQueue(t *testing.T) {
 	v.mu.Unlock()
 	t.Cleanup(func() { close(gate) })
 	results := make(chan peerWorkResult, 8)
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 1}, results); err != nil {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 1}, results); err != nil {
 		t.Fatal(err)
 	}
 	<-shipping                                                             // the worker holds write 1
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 2}, results); err != nil { // the buffer is full
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 2}, results); err != nil { // the buffer is full
 		t.Fatal(err)
 	}
-	if _, err := q.enqueueWrite(LocalWrite{LSN: 3}, results); !errors.Is(err, ErrPeerQueueSaturated) {
+	if _, err := q.enqueueWrite(context.Background(), LocalWrite{LSN: 3}, results); !errors.Is(err, ErrPeerQueueSaturated) {
 		t.Fatalf("the enqueue that saturates: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
