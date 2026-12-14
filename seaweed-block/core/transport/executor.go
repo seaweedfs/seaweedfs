@@ -67,6 +67,10 @@ type BlockExecutor struct {
 	// from creating a new resident timer after Stop snapshots the
 	// registry.
 	walShippersStopped bool
+	// emittedMu guards emitted, the per-replica frame counters (a leaf lock,
+	// never held with walShipperMu); see EmittedFramesCounter.
+	emittedMu sync.Mutex
+	emitted   map[string]*atomic.Uint64
 }
 
 // EmitProfile selects the wire encoder + frame format used by the
@@ -124,8 +128,9 @@ type walShipperEntry struct {
 	shipper *WalShipper
 	// emitted counts the frames written on the wire to this replica (a
 	// write that returned nil); a frame dropped for want of a connection
-	// does not count. EmittedFrames reads it.
-	emitted atomic.Uint64
+	// does not count. It is the executor's counter for the replica
+	// (emittedCounter), shared with readers that resolved it.
+	emitted *atomic.Uint64
 
 	emitCtxMu   sync.Mutex
 	emitConn    net.Conn
@@ -931,17 +936,33 @@ func (e *BlockExecutor) PublishDegraded(replicaID string, reason string) {
 //
 // Concurrent calls for the same replicaID linearize through
 // walShipperMu; all callers observe the same instance.
-// EmittedFrames is the number of frames written on the wire to replicaID
-// (0 before its shipper exists; a frame dropped for want of a connection
-// does not count): a mark of shipping progress, compared only for change.
+// EmittedFrames is the number of frames written on the wire to replicaID (a
+// frame dropped for want of a connection does not count): a mark of
+// shipping progress, compared only for change. It takes no lock a shipper's
+// work holds (only emittedMu, a leaf).
 func (e *BlockExecutor) EmittedFrames(replicaID string) uint64 {
-	e.walShipperMu.Lock()
-	entry := e.walShippers[replicaID]
-	e.walShipperMu.Unlock()
-	if entry == nil {
-		return 0
+	return e.emittedCounter(replicaID).Load()
+}
+
+// EmittedFramesCounter is replicaID's frame counter, for a reader that
+// resolves it once and then loads it without any lock (the peer queue reads
+// it while holding its own lock). It lives as long as the executor.
+func (e *BlockExecutor) EmittedFramesCounter(replicaID string) *atomic.Uint64 {
+	return e.emittedCounter(replicaID)
+}
+
+func (e *BlockExecutor) emittedCounter(replicaID string) *atomic.Uint64 {
+	e.emittedMu.Lock()
+	defer e.emittedMu.Unlock()
+	if e.emitted == nil {
+		e.emitted = make(map[string]*atomic.Uint64)
 	}
-	return entry.emitted.Load()
+	c := e.emitted[replicaID]
+	if c == nil {
+		c = new(atomic.Uint64)
+		e.emitted[replicaID] = c
+	}
+	return c
 }
 
 func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
@@ -955,7 +976,7 @@ func (e *BlockExecutor) WalShipperFor(replicaID string) *WalShipper {
 		return entry.shipper
 	}
 
-	entry := &walShipperEntry{}
+	entry := &walShipperEntry{emitted: e.emittedCounter(replicaID)}
 	emit := func(kind EmitKind, lba uint32, lsn uint64, data []byte) error {
 		entry.emitCtxMu.Lock()
 		conn := entry.emitConn

@@ -638,16 +638,18 @@ func (p *ReplicaPeer) reopenIfHealthy() {
 	}
 }
 
-// emittedFrames is the number of frames this peer's executor has shipped to
-// it (0 without an executor): the peer queue's in-job progress.
-func (p *ReplicaPeer) emittedFrames() uint64 {
+// emittedFramesProgress is the peer queue's in-job progress op: it resolves
+// the executor's frame counter for this replica once, here, and the returned
+// func loads it without any lock (the queue calls it holding q.mu). nil
+// without an executor.
+func (p *ReplicaPeer) emittedFramesProgress() func() uint64 {
 	p.mu.Lock()
 	ex, id := p.executor, p.target.ReplicaID
 	p.mu.Unlock()
 	if ex == nil {
-		return 0
+		return nil
 	}
-	return ex.EmittedFrames(id)
+	return ex.EmittedFramesCounter(id).Load
 }
 
 func (p *ReplicaPeer) shipEntry(ctx context.Context, lineage transport.RecoveryLineage, lba uint32, lsn uint64, data []byte) error {

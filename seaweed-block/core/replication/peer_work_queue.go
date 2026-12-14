@@ -20,12 +20,13 @@ var (
 	ErrPeerNotInSync = errors.New("replication: peer is not in sync")
 )
 
-// peerQueueNoProgress is how long an enqueue to a full peer queue waits for
-// the worker to free a slot before the peer is invalidated
-// (ErrPeerQueueSaturated). It is a no-progress window: each slot the worker
-// frees renews it. It is longer than the longest legitimate job (a ship:
-// shipDialTimeout + shipWriteDeadline, 6 s), so a slow peer that keeps
-// shipping is never invalidated by a burst, and a stuck worker is.
+// peerQueueNoProgress is how long an enqueue to a full peer queue waits
+// with no progress before the peer is invalidated (ErrPeerQueueSaturated).
+// It is a no-progress window: a job the worker takes, or a frame written on
+// the wire to the peer (one job can ship many frames, each with its own
+// write deadline), renews it. So a slow peer that keeps shipping is never
+// invalidated by a burst, and a worker that neither takes a job nor writes a
+// frame for the whole window is.
 const peerQueueNoProgress = 10 * time.Second
 
 type peerWorkKind uint8
@@ -143,7 +144,7 @@ func newPeerWorkQueue(peer *ReplicaPeer, depth int) *peerWorkQueue {
 		},
 		learnStore: peer.learnStore,
 		invalidate: peer.Invalidate,
-		progress:   peer.emittedFrames,
+		progress:   peer.emittedFramesProgress(),
 		reopen:     peer.reopenIfHealthy,
 	})
 }
