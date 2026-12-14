@@ -10,11 +10,11 @@ import (
 )
 
 // volumeOpLocks serialises the node operations that read a volume's staged
-// state and then change its paths or that state: NodeStageVolume,
-// NodeUnstageVolume and the mounted NVMe reconnect loop. Each holds the
-// volume's lock from its read through connect, prune and the staged-state
-// write, so no Unstage + Stage lands between another operation's check and
-// its act. Kubelet serialises its own calls per volume, but not against the
+// state and then act on it: NodeStageVolume, NodeUnstageVolume,
+// NodePublishVolume and the mounted NVMe reconnect loop. Each holds the
+// volume's lock from its read through its act (connect, prune and the
+// staged-state write; for publish, the bind), so no Unstage + Stage lands
+// between another operation's check and its act. Kubelet serialises its own calls per volume, but not against the
 // plugin's background loop.
 type volumeOpLocks struct {
 	mu    sync.Mutex

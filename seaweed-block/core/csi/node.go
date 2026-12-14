@@ -972,6 +972,13 @@ func (s *NodeServer) NodePublishVolume(ctx context.Context, req *csipb.NodePubli
 	if s.mountUtil == nil {
 		return nil, status.Error(codes.FailedPrecondition, "mount utility is not configured")
 	}
+	// Held from the check through the bind: no Unstage + Stage of the volume
+	// lands between them.
+	unlock, err := s.volumeOps.lock(ctx, volumeID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := s.validatePublishStagingVolume(volumeID, stagingPath); err != nil {
 		return nil, err
 	}
