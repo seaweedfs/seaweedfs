@@ -36,6 +36,7 @@ const (
 	e9AssignDeadline                             // no answer by the caller's deadline
 	e9AssignUnanswered                           // any other call with no answer
 	e9AssignGranted                              // the store assigned a volume
+	e9AssignNotMade                              // not dispatched: its own deadline had passed
 )
 
 // e9AssignVerdict is the witness's verdict after a probe.
@@ -320,12 +321,19 @@ const e9ControlReserve = 10 * time.Second
 // deadline its call is handed. A refusal, a grant or another error
 // observed after it is late. A deadline observed before it is not the
 // probe's own (a deadline relayed from elsewhere, or a broken clock): an
-// answer that is no refusal, recorded as another call with no answer.
+// answer that is no refusal, recorded as another call with no answer. A
+// probe whose own deadline has passed at dispatch (the clock moved past
+// the bound after the caller checked it) is not made: its call would
+// answer a deadline without reaching the store. It is recorded as not
+// made, which no judge counts as a deadline or a grant.
 func e9RecordProbe(start time.Time, now func() time.Time, control bool, p e9Prober, outer time.Time) e9OutageProbe {
 	t0 := now()
 	own := t0.Add(p.own)
 	if outer.Before(own) {
 		own = outer
+	}
+	if !t0.Before(own) {
+		return e9OutageProbe{control: control, r: e9AssignNotMade, at: t0.Sub(start), bound: own.Sub(t0), text: "not made: its own deadline had passed at dispatch"}
 	}
 	a := p.call(own)
 	end := now()
@@ -345,7 +353,7 @@ func e9RecordProbe(start time.Time, now func() time.Time, control bool, p e9Prob
 // order, for e9JudgeOutageAssigns. Each round is a 020 probe whose own
 // deadline is clamped to the bound less e9ControlReserve, then a control
 // probe clamped to the bound; no round starts once the 020 probe would
-// have no time. It stops after `rounds` 020 probes, at a 020 probe that
+// have no time, and a 020 probe found not made ends them. It stops after `rounds` 020 probes, at a 020 probe that
 // already fails the witness (a grant, another call with no answer), or at
 // the bound; 500 ms between rounds, clamped to the bound. A round observed
 // after the bound is recorded and the poll ends.
@@ -359,6 +367,9 @@ func e9AwaitOutageAssigns(bound time.Duration, rounds int, now func() time.Time,
 			return time.Time{}, func() (bool, time.Duration) { return true, 0 }
 		}
 		p := e9RecordProbe(start, now, false, probe, by)
+		if p.r == e9AssignNotMade {
+			return time.Time{}, func() (bool, time.Duration) { return true, 0 }
+		}
 		ps = append(ps, p)
 		ps = append(ps, e9RecordProbe(start, now, true, control, deadline))
 		n++
@@ -373,16 +384,21 @@ func e9AwaitOutageAssigns(bound time.Duration, rounds int, now func() time.Time,
 // e9AwaitAssignGranted repeats the 020 probe after the outage ended until
 // one is granted, under one absolute deadline (weedtest's BoundedPoll):
 // each probe's own deadline is clamped to it, a grant observed after the
-// probe's own deadline is late (recorded, not a grant), 1 s between
-// probes, clamped to it. It returns every probe it made, for
+// probe's own deadline is late (recorded, not a grant, and the probes go
+// on), 1 s between probes, clamped to it; a probe not made ends them. It returns every probe it made, for
 // e9JudgeRecoveryAssign.
 func e9AwaitAssignGranted(deadline time.Time, now func() time.Time, sleep func(time.Duration), probe e9Prober) []e9OutageProbe {
 	start := now()
 	var ps []e9OutageProbe
 	weedtest.BoundedPoll(deadline, now, sleep, func(d time.Time) (time.Time, func() (bool, time.Duration)) {
 		p := e9RecordProbe(start, now, false, probe, d)
+		if p.r == e9AssignNotMade {
+			return time.Time{}, func() (bool, time.Duration) { return true, 0 }
+		}
 		ps = append(ps, p)
-		return time.Time{}, func() (bool, time.Duration) { return p.r == e9AssignGranted, time.Second }
+		// A late grant is recorded and the probes go on: only a grant in
+		// time ends them.
+		return time.Time{}, func() (bool, time.Duration) { return p.r == e9AssignGranted && !p.late, time.Second }
 	})
 	return ps
 }
@@ -662,6 +678,8 @@ func (r e9AssignResult) String() string {
 		return "unanswered"
 	case e9AssignGranted:
 		return "granted"
+	case e9AssignNotMade:
+		return "not made"
 	}
 	return fmt.Sprintf("result(%d)", int(r))
 }
