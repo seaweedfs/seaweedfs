@@ -7,19 +7,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
-	"testing"
-	"time"
-
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
 )
 
 func TestLogCollectArgumentHelper(t *testing.T) {
@@ -58,7 +59,13 @@ func TestLogCollectFindsCredentialsInProcessArgsBeforeWritingLogs(t *testing.T) 
 	// so for a while its command line holds no --api-token: collecting
 	// then would miss the credential. The secret reaches the helper through
 	// the environment, never the shell's own arguments.
-	child := exec.Command("/bin/sh", "-c", `sleep 0.3; exec "$0" -test.run='^TestLogCollectArgumentHelper$' -- --api-token "$SWB_LOG_COLLECT_SECRET"`, exe)
+	// The helper runs under a product program's name: a selected process
+	// shows its credentials only once it runs a product program.
+	product := filepath.Join(t.TempDir(), "blockvolume")
+	if err := os.Symlink(exe, product); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command("/bin/sh", "-c", `sleep 0.3; exec "$0" -test.run='^TestLogCollectArgumentHelper$' -- --api-token "$SWB_LOG_COLLECT_SECRET"`, product)
 	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1", "SWB_LOG_COLLECT_SECRET="+secret)
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
@@ -424,4 +431,178 @@ func TestLogCollectQuietUnitIsOnlyUnavailable(t *testing.T) {
 	if raw, err := os.ReadFile(filepath.Join(bundle, "file-001.log")); err != nil || !bytes.Contains(raw, []byte("local diagnostic")) {
 		t.Fatalf("a quiet unit withheld the bundle: %v %q", err, raw)
 	}
+}
+
+// A selected process whose command line does not show a product program
+// has not shown its credentials: a wrapper that has not exec'd yet holds
+// another program's arguments. Collecting then must not write a log that
+// carries the credential the product process will take.
+func TestLogCollectWrapperBeforeExecWithholdsEveryArtifact(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command("/bin/sh", "-c", `sleep 30; exec "$0" -test.run='^TestLogCollectArgumentHelper$' -- --api-token wrapper-planted-55c1`, exe)
+	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+	collectUnproven(t, "wrapper-planted-55c1", fmt.Sprintf("-pid %d", child.Process.Pid))
+}
+
+// A selected process whose command line reads empty (right after an exec,
+// or exited and not yet reaped) shows no credentials either.
+func TestLogCollectEmptyCommandLineWithholdsEveryArtifact(t *testing.T) {
+	child := exec.Command("/bin/true")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = child.Wait() }()
+	pid := child.Process.Pid
+	// Exited, not reaped: the process stays, with an empty command line.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		raw, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if len(raw) == 0 && bytes.Contains(stat, []byte(") Z ")) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d did not become an unreaped exit: %q", pid, stat)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	collectUnproven(t, "empty-planted-8e02", fmt.Sprintf("-pid %d", pid))
+}
+
+// A credential a product process takes from its environment (the iSCSI
+// CHAP secret, when its flag is absent) is discovered too: a bare repeat of
+// it in a collected log is masked.
+func TestLogCollectFindsCredentialsInProcessEnvironment(t *testing.T) {
+	const secret = "chap-planted-61f0a2"
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	product := filepath.Join(t.TempDir(), "blockvolume")
+	if err := os.Symlink(exe, product); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(product, "-test.run=^TestLogCollectArgumentHelper$", "--", "--iscsi-chap-username", "u1")
+	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1", "SW_BLOCK_ISCSI_CHAP_SECRET="+secret)
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+	waitForProcessArg(t, child.Process.Pid, "--iscsi-chap-username")
+	addr, closeMaster := startInspectionMaster(t)
+	defer closeMaster()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "daemon.log")
+	bundle := filepath.Join(dir, "bundle")
+	// An unrelated bracket stays: the environment's JSON punctuation is not
+	// a credential.
+	os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" [INFO] chap "+secret+"\n"), 0600)
+	var out, errout bytes.Buffer
+	code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s' -pid %d", bundle, file, child.Process.Pid)}, &out, &errout)
+	if code != 3 || strings.Contains(out.String(), "redaction not proven") {
+		t.Fatalf("exit %d %q %s", code, &out, &errout)
+	}
+	logged, err := os.ReadFile(filepath.Join(bundle, "file-001.log"))
+	if err != nil {
+		t.Fatalf("the log was not written: %v", err)
+	}
+	if !strings.Contains(string(logged), " [INFO] chap ") {
+		t.Fatalf("an unrelated bracket was redacted: %q", logged)
+	}
+	if n := bundleOccurrences(t, bundle, secret); n != 0 {
+		t.Fatalf("%d unredacted occurrences of the environment credential in the bundle", n)
+	}
+	// The environment is read for discovery only: none of it, not even an
+	// ordinary entry or a credential's name, reaches the bundle or manifest.
+	for _, s := range []string{"SWB_LOG_COLLECT_CHILD", "SW_BLOCK_ISCSI_CHAP_SECRET"} {
+		if n := bundleOccurrences(t, bundle, s); n != 0 {
+			t.Fatalf("environment content %s written %d times", s, n)
+		}
+	}
+}
+
+// An environment credential too short or too ordinary to mask everywhere
+// (short punctuation, short digits, a common word), or not valid UTF-8 (only
+// a changed form of it could be learned, while a log shows it escaped),
+// cannot be redacted from free text: every artifact is withheld, never the
+// credential written. The log shows each value escaped and percent-encoded
+// (a raw byte that is not UTF-8 would withhold the log on its own).
+func TestLogCollectUnmaskableEnvironmentCredentialWithholdsEveryArtifact(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	product := filepath.Join(t.TempDir(), "blockvolume")
+	if err := os.Symlink(exe, product); err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"#$%", "86420", "true", "chap-\xff\xfe-planted-90b4"} {
+		child := exec.Command(product, "-test.run=^TestLogCollectArgumentHelper$", "--", "--iscsi-chap-username", "u1")
+		child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1", "SW_BLOCK_ISCSI_CHAP_SECRET="+secret)
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitForProcessArg(t, child.Process.Pid, "--iscsi-chap-username")
+		addr, closeMaster := startInspectionMaster(t)
+		dir := t.TempDir()
+		file := filepath.Join(dir, "daemon.log")
+		bundle := filepath.Join(dir, "bundle")
+		quoted := strconv.QuoteToASCII(secret)
+		os.WriteFile(file, []byte(time.Now().UTC().Format("2006/01/02 15:04:05.000000")+" chap="+quoted+" again "+quoted+" url "+url.QueryEscape(secret)+"\n"), 0600)
+		var out, errout bytes.Buffer
+		code := run([]string{"shell", "-master", addr, "-server-id", "host-b", "-c", fmt.Sprintf("log.collect -out '%s' -log-file '%s' -pid %d", bundle, file, child.Process.Pid)}, &out, &errout)
+		closeMaster()
+		_ = child.Process.Kill()
+		_ = child.Wait()
+		if code != 3 || !strings.Contains(out.String(), "redaction not proven") {
+			t.Fatalf("%q: exit %d %q %s", secret, code, &out, &errout)
+		}
+		entries, err := os.ReadDir(bundle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.Name() != "manifest.json" {
+				t.Errorf("%q: artifact %s written although the credential cannot be masked", secret, e.Name())
+			}
+		}
+	}
+}
+
+// Environment credentials whose JSON exceeds the source bound (each '<' is
+// written as six bytes) are not discovered whole: that source is unproven
+// and the manifest is still written, marked not proven.
+func TestLogCollectOversizedEnvironmentCredentialsAreUnproven(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	product := filepath.Join(t.TempDir(), "blockvolume")
+	if err := os.Symlink(exe, product); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(product, "-test.run=^TestLogCollectArgumentHelper$", "--", "--iscsi-chap-username", "u1")
+	child.Env = append(os.Environ(), "SWB_LOG_COLLECT_CHILD=1")
+	for i := 1; i <= 8; i++ {
+		child.Env = append(child.Env, fmt.Sprintf("SW_BLOCK_TOKEN_%d=%s", i, strings.Repeat("<", 100<<10)))
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+	waitForProcessArg(t, child.Process.Pid, "--iscsi-chap-username")
+	collectUnproven(t, "oversized-env-planted-7c11", fmt.Sprintf("-pid %d", child.Process.Pid))
+}
+
+// A selected process that is gone cannot show its credentials, while its
+// earlier logs may still carry them: the source is unproven.
+func TestLogCollectGonePIDWithholdsEveryArtifact(t *testing.T) {
+	collectUnproven(t, "gone-planted-3b9d", "-pid 999999999")
 }
