@@ -164,6 +164,13 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 		if err := s.validateMountedStagingVolume(volumeID, stagingPath); err != nil {
 			return nil, err
 		}
+		if rf := s.volumeReplicationFactor(req, volumeID); !singleReplicaVolume(rf) {
+			if err := s.checkMountedReplicatedPaths(ctx, volumeID, stagingPath, rf); err != nil {
+				return nil, err
+			}
+			s.logger.Printf("NodeStageVolume: %s already mounted at %s", volumeID, stagingPath)
+			return &csipb.NodeStageVolumeResponse{}, nil
+		}
 		transport := transportFromContext(req.GetPublishContext(), req.GetVolumeContext())
 		if transport == "" {
 			transport = readTransportFile(stagingPath)
@@ -172,8 +179,6 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 			if _, err := s.reconcileMountedNVMePaths(ctx, req, volumeID, stagingPath); err != nil {
 				return nil, err
 			}
-		} else if err := s.refuseMountedISCSIWithSeveralSessions(ctx, req, volumeID, stagingPath); err != nil {
-			return nil, err
 		}
 		s.logger.Printf("NodeStageVolume: %s already mounted at %s", volumeID, stagingPath)
 		return &csipb.NodeStageVolumeResponse{}, nil
@@ -617,30 +622,11 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 	if s.nvmeUtil == nil {
 		return mountedNVMeReconcileOutcome{}, status.Error(codes.FailedPrecondition, "NVMe attach utility is not configured")
 	}
-	replicationFactor := req.GetVolumeContext()["replicationFactor"]
-	if replicationFactor == "" {
-		s.stagedMu.Lock()
-		if prev := s.staged[volumeID]; prev != nil {
-			replicationFactor = prev.replicationFactor
-		}
-		s.stagedMu.Unlock()
-	}
+	replicationFactor := s.volumeReplicationFactor(req, volumeID)
 	if !singleReplicaVolume(replicationFactor) {
 		// A mounted replicated volume keeps its paths: after an unplanned
 		// failover the guest would continue on the promoted replica as the
-		// same disk. Several paths already joined as one disk are refused,
-		// never changed in place under the mounted workload.
-		nqn := s.mountedTarget(volumeID, stagingPath, transportNVMe)
-		if nqn == "" {
-			return mountedNVMeReconcileOutcome{}, refuseMountedUnknownTarget(volumeID, replicationFactor)
-		}
-		paths, err := s.nvmeUtil.ListPaths(ctx, nqn)
-		if err != nil {
-			return mountedNVMeReconcileOutcome{}, status.Errorf(codes.Internal, "list nvme paths: %v", err)
-		}
-		if len(paths) > 1 {
-			return mountedNVMeReconcileOutcome{}, refuseMountedSeveralPaths(volumeID, replicationFactor, len(paths))
-		}
+		// same disk (checkMountedReplicatedPaths checks it instead).
 		return mountedNVMeReconcileOutcome{}, nil
 	}
 	publish := s.refreshPublishContext(ctx, volumeID, req.GetPublishContext())

@@ -35,37 +35,74 @@ func refuseMountedSeveralPaths(volumeID, replicationFactor string, paths int) er
 		volumeID, replicationFactor, paths)
 }
 
-// refuseMountedISCSIWithSeveralSessions fails a mounted retry of a replicated
-// iSCSI volume whose target holds sessions to more than one portal. The
-// sessions are left as they are: logging one out in place would pull a path
-// from under the mounted workload.
-func (s *NodeServer) refuseMountedISCSIWithSeveralSessions(ctx context.Context, req *csipb.NodeStageVolumeRequest, volumeID, stagingPath string) error {
-	if s.iscsiUtil == nil {
-		return nil
+// volumeReplicationFactor is the volume context's replicationFactor, else the
+// one recorded when the volume was staged.
+func (s *NodeServer) volumeReplicationFactor(req *csipb.NodeStageVolumeRequest, volumeID string) string {
+	if rf := req.GetVolumeContext()["replicationFactor"]; rf != "" {
+		return rf
 	}
-	replicationFactor := req.GetVolumeContext()["replicationFactor"]
-	if replicationFactor == "" {
-		s.stagedMu.Lock()
-		if prev := s.staged[volumeID]; prev != nil {
-			replicationFactor = prev.replicationFactor
-		}
-		s.stagedMu.Unlock()
+	s.stagedMu.Lock()
+	defer s.stagedMu.Unlock()
+	if info := s.staged[volumeID]; info != nil {
+		return info.replicationFactor
 	}
-	if singleReplicaVolume(replicationFactor) {
-		return nil
+	return ""
+}
+
+// checkMountedReplicatedPaths accepts a mounted retry of a replicated volume
+// only when the target it was staged with holds at most one path. The
+// transport and target come from the retained staged state or the staging
+// markers, never from the request's publish context; when they cannot be
+// proven the retry is refused. Paths are never changed: logging out or
+// disconnecting one in place would pull it from under the mounted workload.
+func (s *NodeServer) checkMountedReplicatedPaths(ctx context.Context, volumeID, stagingPath, replicationFactor string) error {
+	transport := s.mountedTransport(volumeID, stagingPath)
+	target := ""
+	if transport != "" {
+		target = s.mountedTarget(volumeID, stagingPath, transport)
 	}
-	iqn := s.mountedTarget(volumeID, stagingPath, transportISCSI)
-	if iqn == "" {
+	if target == "" {
 		return refuseMountedUnknownTarget(volumeID, replicationFactor)
 	}
-	sessions, err := s.iscsiUtil.SessionPortals(ctx, iqn)
-	if err != nil {
-		return status.Errorf(codes.Internal, "list iscsi sessions: %v", err)
+	var paths int
+	switch transport {
+	case transportISCSI:
+		if s.iscsiUtil == nil {
+			return refuseMountedUnknownTarget(volumeID, replicationFactor)
+		}
+		sessions, err := s.iscsiUtil.SessionPortals(ctx, target)
+		if err != nil {
+			return status.Errorf(codes.Internal, "list iscsi sessions: %v", err)
+		}
+		paths = len(sessions)
+	case transportNVMe:
+		if s.nvmeUtil == nil {
+			return refuseMountedUnknownTarget(volumeID, replicationFactor)
+		}
+		list, err := s.nvmeUtil.ListPaths(ctx, target)
+		if err != nil {
+			return status.Errorf(codes.Internal, "list nvme paths: %v", err)
+		}
+		paths = len(list)
+	default:
+		return refuseMountedUnknownTarget(volumeID, replicationFactor)
 	}
-	if len(sessions) > 1 {
-		return refuseMountedSeveralPaths(volumeID, replicationFactor, len(sessions))
+	if paths > 1 {
+		return refuseMountedSeveralPaths(volumeID, replicationFactor, paths)
 	}
 	return nil
+}
+
+// mountedTransport is the transport a mounted volume was staged with: the
+// retained staged state first, then the staging transport marker.
+func (s *NodeServer) mountedTransport(volumeID, stagingPath string) string {
+	s.stagedMu.Lock()
+	info := s.staged[volumeID]
+	s.stagedMu.Unlock()
+	if info != nil && info.stagingPath == stagingPath && info.transport != "" {
+		return info.transport
+	}
+	return readTransportFile(stagingPath)
 }
 
 // mountedTarget is the IQN or NQN a mounted volume was staged with: the
