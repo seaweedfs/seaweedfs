@@ -46,11 +46,15 @@ class RatchetTests(unittest.TestCase):
             "unknown kind": HEADER + "a_test.go\tTestA\tnap\t1\n",
             "count not ASCII": HEADER + "a_test.go\tTestA\tsleep\t\u00b2\n",
             "count too long": HEADER + "a_test.go\tTestA\tsleep\t" + "9" * 5000 + "\n",
+            "count above the Go parser's range": HEADER + "a_test.go\tTestA\tsleep\t9223372036854775808\n",
+            "two 4300-digit counts in one (path, kind)": HEADER + "a_test.go\tTestA\tsleep\t" + "9" * 4300 + "\na_test.go\tTestB\tsleep\t" + "9" * 4300 + "\n",
         }.items():
             with self.subTest(name=name):
                 with self.assertRaises(ratchet.ReadError):
                     ratchet.totals(text)
         self.assertEqual(ratchet.totals(BASE.replace("\n", "\r\n")), ratchet.totals(BASE))
+        top = HEADER + "a_test.go\tTestA\tsleep\t9223372036854775807\n"  # the Go parser's largest
+        self.assertEqual(ratchet.totals(top), {("a_test.go", "sleep"): 9223372036854775807})
 
     def test_the_local_gate_of_record_runs_the_ratchet(self):
         gate = (Path(__file__).resolve().parents[3] / ".github" / "block" / "scripts" / "check-pr-base.sh").read_text()
