@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3lifecycle"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -96,13 +97,14 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 		}
 		switch state {
 		case s3_constants.VersioningEnabled:
-			written, resp := s3a.lifecycleDeleteMarker(req.Bucket, req.ObjectPath, lifecycleAddressedVersion(req, entry))
+			marker, resp := s3a.lifecycleDeleteMarker(req.Bucket, req.ObjectPath, lifecycleAddressedVersion(req, entry))
 			if resp != nil {
 				return resp, nil
 			}
-			if !written {
+			if marker == nil {
 				return noopResolved("LATEST_IS_DELETE_MARKER"), nil
 			}
+			s3a.publishEvents(ctx, lifecycleOrigin(), *marker)
 			return done(), nil
 		case s3_constants.VersioningSuspended:
 			// Marker first: the pointer outranks the null object, so the key
@@ -116,8 +118,13 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if _, resp := s3a.lifecycleDeleteMarker(req.Bucket, req.ObjectPath, lifecycleAddressedVersion(req, entry)); resp != nil {
+			marker, resp := s3a.lifecycleDeleteMarker(req.Bucket, req.ObjectPath, lifecycleAddressedVersion(req, entry))
+			if resp != nil {
 				return resp, nil
+			}
+			if marker != nil {
+				// one event for the expiration: the marker that now hides the null version
+				s3a.publishEvents(ctx, lifecycleOrigin(), *marker)
 			}
 			if nullEntry == nil {
 				return done(), nil
@@ -134,6 +141,7 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 				return retryLater("TRANSPORT_ERROR: deleteUnversioned: " + err.Error()), nil
 			}
 			recordMetadataOnlyIf(metadataOnly, req)
+			s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath})
 			return done(), nil
 		}
 
@@ -212,6 +220,7 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			}
 		}
 		recordMetadataOnlyIf(metadataOnly, req)
+		s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath, VersionID: req.VersionId})
 		return done(), nil
 
 	case s3_lifecycle_pb.ActionKind_ABORT_MPU:
@@ -228,7 +237,7 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 // running while its retry writes, so whichever commits second sees the marker.
 // A non-empty expected is the version that passed the expiration checks; a
 // different latest resolves the request as stale instead of hiding it.
-func (s3a *S3ApiServer) lifecycleDeleteMarker(bucket, object, expected string) (written bool, resp *s3_lifecycle_pb.LifecycleDeleteResponse) {
+func (s3a *S3ApiServer) lifecycleDeleteMarker(bucket, object, expected string) (marker *s3notification.Event, resp *s3_lifecycle_pb.LifecycleDeleteResponse) {
 	normalized := s3_constants.NormalizeObjectKey(object)
 	if s3a.objectWriteOwner(bucket, normalized) != "" {
 		return s3a.lifecycleDeleteMarkerIf(bucket, object, normalized, expected)
@@ -236,45 +245,47 @@ func (s3a *S3ApiServer) lifecycleDeleteMarker(bucket, object, expected string) (
 	// Off the ring the marker commits without the guard, so the pointer read
 	// and the write serialize with other writers on the object write lock.
 	code := s3a.withObjectWriteLock(bucket, normalized, nil, func() s3err.ErrorCode {
-		written, resp = s3a.lifecycleDeleteMarkerIf(bucket, object, normalized, expected)
+		marker, resp = s3a.lifecycleDeleteMarkerIf(bucket, object, normalized, expected)
 		return s3err.ErrNone
 	})
 	if code != s3err.ErrNone {
-		return false, retryLater("TRANSPORT_ERROR: object write lock: " + s3err.GetAPIError(code).Code)
+		return nil, retryLater("TRANSPORT_ERROR: object write lock: " + s3err.GetAPIError(code).Code)
 	}
-	return written, resp
+	return marker, resp
 }
 
-func (s3a *S3ApiServer) lifecycleDeleteMarkerIf(bucket, object, normalized, expected string) (bool, *s3_lifecycle_pb.LifecycleDeleteResponse) {
+// It returns the marker's event when it wrote one.
+func (s3a *S3ApiServer) lifecycleDeleteMarkerIf(bucket, object, normalized, expected string) (*s3notification.Event, *s3_lifecycle_pb.LifecycleDeleteResponse) {
 	for range 3 {
 		pointer, err := s3a.getObjectScopedEntryRoutedByKey(bucket, normalized, s3a.bucketDir(bucket), normalized+s3_constants.VersionsFolder)
 		if err != nil {
 			if !isObjectEntryMiss(err) {
-				return false, retryLater("TRANSPORT_ERROR: latest-pointer lookup: " + err.Error())
+				return nil, retryLater("TRANSPORT_ERROR: latest-pointer lookup: " + err.Error())
 			}
 			pointer = nil
 		}
 		if pointer != nil && string(pointer.Extended[s3_constants.ExtLatestVersionIsDeleteMarker]) == "true" && !nullVersionIsLatest(pointer) {
-			return false, nil
+			return nil, nil
 		}
 		if expected != "" && pointer != nil {
 			if latest := pointerLatestVersion(pointer); latest != "" && latest != expected {
-				return false, noopResolved("VERSION_NOT_LATEST")
+				return nil, noopResolved("VERSION_NOT_LATEST")
 			}
 		}
 		guard := &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 			Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
 			ExpectedEntry: pointer,
 		}}}
-		if _, _, err := s3a.createDeleteMarkerIf(bucket, object, guard); err != nil {
+		versionId, logTsNs, err := s3a.createDeleteMarkerIf(bucket, object, guard)
+		if err != nil {
 			if errors.Is(err, errLatestVersionChanged) {
 				continue
 			}
-			return false, retryLater("TRANSPORT_ERROR: createDeleteMarker: " + err.Error())
+			return nil, retryLater("TRANSPORT_ERROR: createDeleteMarker: " + err.Error())
 		}
-		return true, nil
+		return &s3notification.Event{Name: s3notification.EventLifecycleExpirationDeleteMarkerCreated, Bucket: bucket, Key: object, VersionID: versionId, LogTsNs: logTsNs}, nil
 	}
-	return false, retryLater("LATEST_CHANGED: createDeleteMarker")
+	return nil, retryLater("LATEST_CHANGED: createDeleteMarker")
 }
 
 // lifecycleNullVersion reads the null object the suspended expiration will

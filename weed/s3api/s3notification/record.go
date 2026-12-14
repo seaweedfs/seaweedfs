@@ -37,6 +37,12 @@ const (
 	EventObjectRetentionPut  = "s3:ObjectRetention:Put"
 )
 
+// Events for what a lifecycle expiration deleted.
+const (
+	EventLifecycleExpirationDelete              = "s3:LifecycleExpiration:Delete"
+	EventLifecycleExpirationDeleteMarkerCreated = "s3:LifecycleExpiration:DeleteMarkerCreated"
+)
+
 // Columns of a notification topic's records.
 const (
 	ColumnEventVersion    = "event_version"
