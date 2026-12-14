@@ -207,6 +207,7 @@ func (wfs *WFS) installQuotaStats(resp *filer_pb.StatisticsResponse, requested t
 		return false
 	}
 	wfs.replaceStatsLocked(resp, requested)
+	wfs.stats.markRefreshedLocked()
 	return true
 }
 
