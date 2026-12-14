@@ -201,21 +201,21 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = assignConn.Close() })
 	assignClient := filerpb.NewSeaweedFilerClient(assignConn)
-	// Each probe's call ends by the deadline it is handed: its own bound,
-	// clamped to the time the step's deadline leaves.
-	assignAs := func(replication string, own time.Duration) func(deadline time.Time) (e9AssignResult, string) {
-		return func(deadline time.Time) (e9AssignResult, string) {
-			end := time.Now().Add(own)
-			if deadline.Before(end) {
-				end = deadline
-			}
-			ctx, cancel := context.WithDeadline(context.Background(), end)
+	var volArgs [][]string
+	for i := range racks {
+		volArgs = append(volArgs, cluster.procs[w4VolumeProc(i)].args)
+	}
+	volRacks := e9VolumeRacks(volArgs...)
+	// Each probe's call ends by the deadline it is handed.
+	assignAs := func(replication string, own time.Duration) e9Prober {
+		return e9Prober{own: own, call: func(deadline time.Time) e9ProbeAnswer {
+			ctx, cancel := context.WithDeadline(context.Background(), deadline)
 			defer cancel()
 			ar, err := assignClient.AssignVolume(ctx, &filerpb.AssignVolumeRequest{
 				Count: 1, Collection: "swblock", Replication: replication, Path: "/swblock/vols/probe", ExpectedDataSize: 8,
 			})
-			return e9ClassifyAssign(ar, err)
-		}
+			return e9AnswerAt(ar, err, volRacks)
+		}}
 	}
 	assign := assignAs("020", 30*time.Second)
 	// The control asks for one copy (000), which the live racks hold, in
@@ -225,11 +225,11 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	control := assignAs("000", 10*time.Second)
 	// With every rack up both probes are granted: a refusal after the stop
 	// is the outage's, not the probe's, and the control works.
-	if r, text := assign(time.Now().Add(30 * time.Second)); r != e9AssignGranted {
-		t.Fatalf("step 3: the assign probe with every rack up answered %v (%s); want a granted 020 assign", r, text)
+	if a := assign.call(time.Now().Add(30 * time.Second)); a.r != e9AssignGranted {
+		t.Fatalf("step 3: the assign probe with every rack up answered %v (%s); want a granted 020 assign", a.r, a.text)
 	}
-	if r, text := control(time.Now().Add(10 * time.Second)); r != e9AssignGranted {
-		t.Fatalf("step 3: the control assign probe with every rack up answered %v (%s); want a granted 000 assign", r, text)
+	if a := control.call(time.Now().Add(10 * time.Second)); a.r != e9AssignGranted {
+		t.Fatalf("step 3: the control assign probe with every rack up answered %v (%s); want a granted 000 assign", a.r, a.text)
 	}
 	// The witness starts only on a settled master (a leader, and a data
 	// node listed in each rack still up): a deadline before then is setup.
@@ -243,7 +243,7 @@ func TestE9RackOutageOnAReleasedStore(t *testing.T) {
 	}
 	witnessAt := time.Now()
 	outage := e9AwaitOutageAssigns(90*time.Second, 3, time.Now, time.Sleep, assign, control)
-	shown, why := e9JudgeOutageAssigns(outage)
+	shown, why := e9JudgeOutageAssigns(outage, racks[:len(racks)-1])
 	t.Logf("E9-OUTAGE step 3 assign witness after the stop: pass=%v after %s (outage age %s): %s; probes %v; last answers %s",
 		shown, time.Since(witnessAt).Round(time.Millisecond), time.Since(downAt).Round(time.Millisecond), why, outage, e9ProbeTexts(outage))
 	if !shown {

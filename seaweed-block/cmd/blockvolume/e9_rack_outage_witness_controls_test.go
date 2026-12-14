@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -166,32 +167,52 @@ func TestE9AssignWitnessDeadlineIsNotARefusal(t *testing.T) {
 	}
 }
 
+// e9Live are the racks still up in the outage controls: rackC is the
+// stopped one.
+var e9Live = []string{"rackA", "rackB"}
+
 // e9Rec builds a recorded probe list: each step is one probe, "c" before
-// the kind marks a control, "!" after it marks a late answer; every probe
-// takes cost and the next is dispatched as it ends.
+// the kind marks a control, "@rack" after it names where a grant was placed
+// (rackA unless named; "@" alone: a server the cluster does not list), "!"
+// last marks a late answer; every probe takes cost, its own bound, and the
+// next is dispatched as it ends.
 func e9Rec(cost time.Duration, steps ...string) []e9OutageProbe {
 	kinds := map[byte]e9AssignResult{'R': rR, 'D': rD, 'U': rU, 'G': rG}
 	var out []e9OutageProbe
 	var at time.Duration
 	for i, s := range steps {
-		p := e9OutageProbe{at: at, took: cost, text: fmt.Sprintf("probe %d", i+1)}
+		p := e9OutageProbe{at: at, took: cost, bound: cost, text: fmt.Sprintf("probe %d", i+1)}
 		if s[0] == 'c' {
 			p.control, s = true, s[1:]
 		}
 		if s[len(s)-1] == '!' {
 			p.late, s = true, s[:len(s)-1]
 		}
+		rack := "rackA"
+		if j := strings.IndexByte(s, '@'); j >= 0 {
+			s, rack = s[:j], s[j+1:]
+		}
 		p.r = kinds[s[0]]
+		if p.r == rG {
+			p.rack = rack
+		}
 		out = append(out, p)
 		at += cost
 	}
 	return out
 }
 
-// e9Released456 is the step-3 record of the released weed 4.56 (one
+// e9Released456 is the first step-3 record of the released weed 4.56 (one
 // refusal after 30 s, then two probes that waited out their own 30 s
 // deadline, the last at the 90 s bound; no control probe was made then).
 func e9Released456() []e9OutageProbe { return e9Rec(30*time.Second, "R", "D", "D") }
+
+// e9Controlled456 is the second step-3 record of the released weed 4.56:
+// three 020 probes that waited out their own deadline, each followed by a
+// granted control whose location the run did not record ("@": unknown).
+func e9Controlled456() []e9OutageProbe {
+	return e9Rec(30*time.Second, "D", "cG@", "D", "cG@", "D", "cG@")
+}
 
 // The old witness (three answered refusals in a row) fails the released
 // binary's outage record: the model was wrong, not the store.
@@ -206,16 +227,24 @@ func TestE9OldAssignWitnessFailsTheReleasedRecord(t *testing.T) {
 
 // The outage witness: no 020 probe is served (a grant, late or not, fails),
 // every 020 probe ends in a typed refusal or its own deadline (an answer
-// after its deadline is no answer: a deadline), and the outage is shown by
-// a typed refusal or, with deadlines only, by a control probe granted in
-// time after each deadline (before the next 020 probe).
+// after its deadline is no answer: a deadline), and every deadline is
+// paired: followed, before the next 020 probe, by a control probe granted
+// in time on a live rack, a refusal elsewhere in the window or not.
 func TestE9OutageAssignRule(t *testing.T) {
 	cases := []struct {
 		name string
 		ps   []e9OutageProbe
 		want bool
 	}{
-		{"the released 4.56 record: a refusal then deadlines passes", e9Released456(), true},
+		{"the first released 4.56 record: a refusal then unpaired deadlines fails", e9Released456(), false},
+		{"a refusal then an unpaired deadline fails", e9Rec(time.Second, "R", "D"), false},
+		{"a refusal then a deadline paired with a live control passes", e9Rec(time.Second, "R", "D", "cG"), true},
+		{"a refusal then two deadlines, only the first paired, fails", e9Rec(time.Second, "R", "D", "cG", "D"), false},
+		{"the second released 4.56 record: controls with no location shown fail", e9Controlled456(), false},
+		{"the second 4.56 shape with each control on a live rack passes", e9Rec(30*time.Second, "D", "cG@rackA", "D", "cG@rackB", "D", "cG@rackA"), true},
+		{"a deadline whose control was placed on the stopped rack fails", e9Rec(time.Second, "D", "cG@rackC"), false},
+		{"a deadline whose control was placed on an unknown server fails", e9Rec(time.Second, "D", "cG@"), false},
+		{"a stopped-rack control then a live one before the next 020 probe passes", e9Rec(time.Second, "D", "cG@rackC", "cG@rackB"), true},
 		{"three refusals pass", e9Rec(time.Second, "R", "R", "R"), true},
 		{"a refusal with a control not granted passes", e9Rec(time.Second, "R", "cD"), true},
 		{"a granted 020 probe after a refusal fails", e9Rec(time.Second, "R", "G"), false},
@@ -228,13 +257,14 @@ func TestE9OutageAssignRule(t *testing.T) {
 		{"deadlines each followed by a granted control pass", e9Rec(time.Second, "D", "cG", "D", "cG"), true},
 		{"a late refusal is no answer: alone it fails", e9Rec(time.Second, "R!"), false},
 		{"a late refusal with a granted control passes", e9Rec(time.Second, "R!", "cG"), true},
+		{"a late refusal after a refusal, unpaired, fails", e9Rec(time.Second, "R", "R!"), false},
 		{"another call with no answer fails", e9Rec(time.Second, "U"), false},
 		{"another call with no answer after a refusal fails", e9Rec(time.Second, "R", "U", "R", "R"), false},
 		{"no 020 probe fails", nil, false},
 		{"granted controls alone fail", e9Rec(time.Second, "cG", "cG"), false},
 	}
 	for _, c := range cases {
-		if got, why := e9JudgeOutageAssigns(c.ps); got != c.want {
+		if got, why := e9JudgeOutageAssigns(c.ps, e9Live); got != c.want {
 			t.Errorf("%s: %v (%s) over %v, want %v", c.name, got, why, c.ps, c.want)
 		}
 	}
@@ -261,79 +291,139 @@ func TestE9RecoveryAssignRule(t *testing.T) {
 	}
 }
 
+// e9ProberOf is a prober over a scripted call: its own bound own, and a
+// grant placed on rack.
+func e9ProberOf(own time.Duration, rack string, f func(time.Time) (e9AssignResult, string)) e9Prober {
+	return e9Prober{own: own, call: func(d time.Time) e9ProbeAnswer {
+		r, text := f(d)
+		a := e9ProbeAnswer{r: r, text: text}
+		if r == rG {
+			a.rack = rack
+		}
+		return a
+	}}
+}
+
 // The outage witness's rounds run under one absolute bound: each round is
-// a 020 probe handed the bound less the control reserve, then a control
-// handed the bound; no round starts once the 020 probe would have no time;
-// it stops after its rounds or at a 020 probe that already fails.
+// a 020 probe whose own deadline is clamped to the bound less the control
+// reserve, then a control clamped to the bound; no round starts once the
+// 020 probe would have no time; it stops after its rounds or at a 020
+// probe that already fails.
 func TestE9AwaitOutageAssigns(t *testing.T) {
 	const bound = 90 * time.Second
-	run := func(rounds int, seq020, seqCtl []e9TimedProbe) ([]e9OutageProbe, []time.Duration, []time.Duration) {
+	const own020, ownCtl = 30 * time.Second, 10 * time.Second
+	run := func(rounds int, own time.Duration, seq020, seqCtl []e9TimedProbe) ([]e9OutageProbe, []time.Duration, []time.Duration) {
 		clk := &e9FakeClock{t: time.Unix(1000, 0)}
 		p, b020 := e9TimedScript(clk, seq020...)
 		c, bCtl := e9TimedScript(clk, seqCtl...)
-		return e9AwaitOutageAssigns(bound, rounds, clk.now, clk.sleep, p, c), *b020, *bCtl
+		return e9AwaitOutageAssigns(bound, rounds, clk.now, clk.sleep, e9ProberOf(own, "rackA", p), e9ProberOf(ownCtl, "rackA", c)), *b020, *bCtl
 	}
 	ms := 100 * time.Millisecond
 	// A third 020 probe after two rounds of 30 s waits out exactly the
 	// time it is handed (61.2 s are gone).
 	third := bound - e9ControlReserve - 61200*time.Millisecond
 	t.Run("the released shape, with a control after each probe, passes", func(t *testing.T) {
-		ps, b020, bCtl := run(3, []e9TimedProbe{{rR, 30 * time.Second}, {rD, 30 * time.Second}, {rD, third}}, []e9TimedProbe{{rG, ms}, {rG, ms}, {rG, ms}})
-		if ok, why := e9JudgeOutageAssigns(ps); !ok || len(ps) != 6 {
+		ps, b020, bCtl := run(3, own020, []e9TimedProbe{{rR, 30 * time.Second}, {rD, 30 * time.Second}, {rD, third}}, []e9TimedProbe{{rG, ms}, {rG, ms}, {rG, ms}})
+		if ok, why := e9JudgeOutageAssigns(ps, e9Live); !ok || len(ps) != 6 {
 			t.Fatalf("%v (%s) over %v; want a pass over 3 rounds", ok, why, ps)
 		}
-		// The third 020 probe is handed what is left of the bound less the
-		// reserve (61.2 s are gone: two rounds of 30 s + 100 ms + 500 ms);
-		// each control is handed the bound, so the last keeps the reserve.
-		if b020[0] != bound-e9ControlReserve || b020[2] != third || bCtl[2] != e9ControlReserve {
+		// Each 020 probe is handed its own 30 s, the third what is left of
+		// the bound less the reserve (61.2 s are gone: two rounds of 30 s
+		// + 100 ms + 500 ms); each control its own 10 s, clamped to the
+		// bound, so the last keeps the reserve.
+		if b020[0] != own020 || b020[2] != third || bCtl[0] != ownCtl || bCtl[2] != e9ControlReserve {
 			t.Fatalf("budgets 020 %v control %v", b020, bCtl)
 		}
-		if ps[0].at != 0 || ps[2].at != 30*time.Second+ms+500*time.Millisecond || ps[1].took != ms {
+		if ps[0].at != 0 || ps[2].at != 30*time.Second+ms+500*time.Millisecond || ps[1].took != ms || ps[4].bound != third {
 			t.Fatalf("timing not recorded: %v", ps)
 		}
 	})
 	t.Run("deadlines only, each with a granted control, pass", func(t *testing.T) {
-		ps, _, _ := run(3, []e9TimedProbe{{rD, 30 * time.Second}, {rD, 30 * time.Second}, {rD, third}}, []e9TimedProbe{{rG, ms}, {rG, ms}, {rG, ms}})
-		if ok, why := e9JudgeOutageAssigns(ps); !ok {
+		ps, _, _ := run(3, own020, []e9TimedProbe{{rD, 30 * time.Second}, {rD, 30 * time.Second}, {rD, third}}, []e9TimedProbe{{rG, ms}, {rG, ms}, {rG, ms}})
+		if ok, why := e9JudgeOutageAssigns(ps, e9Live); !ok {
 			t.Fatalf("%v (%s) over %v; want a pass", ok, why, ps)
 		}
 	})
 	t.Run("deadlines with controls that wait out theirs fail", func(t *testing.T) {
-		ps, _, _ := run(3, []e9TimedProbe{{rD, 30 * time.Second}, {rD, 30 * time.Second}}, []e9TimedProbe{{rD, 10 * time.Second}, {rD, 10 * time.Second}})
-		if ok, why := e9JudgeOutageAssigns(ps); ok {
+		ps, _, _ := run(3, own020, []e9TimedProbe{{rD, 30 * time.Second}, {rD, 30 * time.Second}}, []e9TimedProbe{{rD, 10 * time.Second}, {rD, 10 * time.Second}})
+		if ok, why := e9JudgeOutageAssigns(ps, e9Live); ok {
 			t.Fatalf("%v (%s) over %v; want a fail", ok, why, ps)
 		}
 	})
 	t.Run("no 020 probe starts inside the control reserve", func(t *testing.T) {
-		ps, b020, _ := run(5, []e9TimedProbe{{rD, 80 * time.Second}}, []e9TimedProbe{{rG, ms}})
+		ps, b020, _ := run(5, bound, []e9TimedProbe{{rD, 80 * time.Second}}, []e9TimedProbe{{rG, ms}})
 		if len(b020) != 1 || len(ps) != 2 {
 			t.Fatalf("%d 020 probes (%v), want 1: the second would start inside the reserve", len(b020), ps)
 		}
-		if ok, why := e9JudgeOutageAssigns(ps); !ok {
+		if ok, why := e9JudgeOutageAssigns(ps, e9Live); !ok {
 			t.Fatalf("%v (%s): a deadline at the reserve's edge still has its control", ok, why)
 		}
 	})
 	t.Run("a granted 020 probe stops the rounds and fails", func(t *testing.T) {
-		ps, b020, _ := run(3, []e9TimedProbe{{rR, ms}, {rG, ms}, {rR, ms}}, []e9TimedProbe{{rG, ms}, {rG, ms}})
-		if ok, _ := e9JudgeOutageAssigns(ps); ok || len(b020) != 2 {
+		ps, b020, _ := run(3, own020, []e9TimedProbe{{rR, ms}, {rG, ms}, {rR, ms}}, []e9TimedProbe{{rG, ms}, {rG, ms}})
+		if ok, _ := e9JudgeOutageAssigns(ps, e9Live); ok || len(b020) != 2 {
 			t.Fatalf("%v after %d 020 probes (%v); want a fail after 2", ok, len(b020), ps)
 		}
 	})
 	t.Run("another call with no answer stops the rounds and fails", func(t *testing.T) {
-		ps, b020, _ := run(3, []e9TimedProbe{{rU, ms}, {rR, ms}}, []e9TimedProbe{{rG, ms}})
-		if ok, _ := e9JudgeOutageAssigns(ps); ok || len(b020) != 1 {
+		ps, b020, _ := run(3, own020, []e9TimedProbe{{rU, ms}, {rR, ms}}, []e9TimedProbe{{rG, ms}})
+		if ok, _ := e9JudgeOutageAssigns(ps, e9Live); ok || len(b020) != 1 {
 			t.Fatalf("%v after %d 020 probes (%v); want a fail after 1", ok, len(b020), ps)
 		}
 	})
 	t.Run("a refusal answered after its deadline is no answer", func(t *testing.T) {
-		ps, _, _ := run(1, []e9TimedProbe{{rR, 85 * time.Second}}, nil)
+		ps, _, _ := run(1, bound, []e9TimedProbe{{rR, 85 * time.Second}}, nil)
 		if !ps[0].late {
 			t.Fatalf("a refusal at 85s past an 80s deadline recorded on time: %v", ps)
 		}
-		if ok, why := e9JudgeOutageAssigns(ps); ok {
+		if ok, why := e9JudgeOutageAssigns(ps, e9Live); ok {
 			t.Fatalf("%v (%s) over %v; want a fail: no refusal in time and no control granted in time", ok, why, ps)
 		}
 	})
+	t.Run("a control placed on the stopped rack pairs no deadline", func(t *testing.T) {
+		clk := &e9FakeClock{t: time.Unix(1000, 0)}
+		p, _ := e9TimedScript(clk, e9TimedProbe{rD, 30 * time.Second})
+		c, _ := e9TimedScript(clk, e9TimedProbe{rG, ms})
+		ps := e9AwaitOutageAssigns(bound, 1, clk.now, clk.sleep, e9ProberOf(own020, "", p), e9ProberOf(ownCtl, "rackC", c))
+		if ok, why := e9JudgeOutageAssigns(ps, e9Live); ok || ps[1].rack != "rackC" {
+			t.Fatalf("%v (%s) over %v; want a fail with the control's rack recorded", ok, why, ps)
+		}
+	})
+}
+
+// Each probe is scored against the deadline its call actually had: the
+// earlier of its own bound and the outer deadline. A deadline at its own
+// shorter bound is its deadline; a deadline answered before it is not the
+// probe's own; an answer after its own bound is late even before the
+// outer deadline.
+func TestE9RecordProbeScoresItsOwnDeadline(t *testing.T) {
+	rec := func(own, cost time.Duration, r e9AssignResult) (e9OutageProbe, time.Duration) {
+		clk := &e9FakeClock{t: time.Unix(1000, 0)}
+		var handed time.Duration
+		p := e9Prober{own: own, call: func(d time.Time) e9ProbeAnswer {
+			handed = d.Sub(clk.t)
+			clk.t = clk.t.Add(cost)
+			return e9ProbeAnswer{r: r, text: "x"}
+		}}
+		return e9RecordProbe(clk.t, clk.now, false, p, clk.t.Add(80*time.Second)), handed
+	}
+	if p, handed := rec(30*time.Second, 30*time.Second, rD); p.r != rD || p.late || p.bound != 30*time.Second || handed != 30*time.Second {
+		t.Errorf("a deadline at its own 30 s bound (outer 80 s): %v, handed %s; want its deadline, handed and scored at 30 s", p, handed)
+	}
+	if p, handed := rec(90*time.Second, 80*time.Second, rD); p.r != rD || p.bound != 80*time.Second || handed != 80*time.Second {
+		t.Errorf("a deadline at the outer 80 s (own 90 s): %v, handed %s; want its deadline at 80 s", p, handed)
+	}
+	if p, _ := rec(30*time.Second, 5*time.Second, rD); p.r != rU {
+		t.Errorf("a deadline answered at 5 s of its own 30 s: %v; want another call with no answer, not its own deadline", p)
+	} else if ok, _ := e9JudgeOutageAssigns([]e9OutageProbe{p, {control: true, r: rG, rack: "rackA"}}, e9Live); ok {
+		t.Errorf("a deadline answered before its own bound, then a live control, passed the witness")
+	}
+	if p, _ := rec(30*time.Second, 40*time.Second, rR); !p.late {
+		t.Errorf("a refusal at 40 s, past its own 30 s but before the outer 80 s: %v; want late", p)
+	}
+	if p, _ := rec(30*time.Second, 40*time.Second, rG); !p.late {
+		t.Errorf("a grant at 40 s, past its own 30 s: %v; want late", p)
+	}
 }
 
 // After the outage the 020 probe is repeated under one absolute deadline
@@ -342,11 +432,13 @@ func TestE9AwaitAssignGranted(t *testing.T) {
 	run := func(seq ...e9TimedProbe) ([]e9OutageProbe, []time.Duration) {
 		clk := &e9FakeClock{t: time.Unix(1000, 0)}
 		p, b := e9TimedScript(clk, seq...)
-		return e9AwaitAssignGranted(clk.t.Add(10*time.Second), clk.now, clk.sleep, p), *b
+		return e9AwaitAssignGranted(clk.t.Add(10*time.Second), clk.now, clk.sleep, e9ProberOf(30*time.Second, "rackC", p)), *b
 	}
 	t.Run("granted after refusals", func(t *testing.T) {
 		ps, _ := run(e9TimedProbe{rR, time.Second}, e9TimedProbe{rD, 2 * time.Second}, e9TimedProbe{rG, time.Second})
-		if ok, why := e9JudgeRecoveryAssign(ps); !ok || len(ps) != 3 {
+		// The deadline at 2 s of its 8 s is not the probe's own: recorded
+		// as no answer, which recovery does not judge.
+		if ok, why := e9JudgeRecoveryAssign(ps); !ok || len(ps) != 3 || ps[1].r != rU {
 			t.Fatalf("%v (%s) over %v; want granted at the third probe", ok, why, ps)
 		}
 	})
@@ -362,6 +454,37 @@ func TestE9AwaitAssignGranted(t *testing.T) {
 			t.Fatalf("%v after %d probes (budgets %v); want a fail after 2 (the third would start past the deadline)", ok, len(b), b)
 		}
 	})
+}
+
+// Where a grant was placed: the location URL names a volume server by its
+// start arguments; a URL no server has is no rack.
+func TestE9AnswerAt(t *testing.T) {
+	racks := e9VolumeRacks(
+		[]string{"volume", "-ip=vol-a.test", "-port=18080", "-dataCenter=dc1", "-rack=rackA"},
+		[]string{"volume", "-ip=vol-c.test", "-port=18081", "-rack=rackC"},
+		[]string{"volume", "-ip=vol-x.test", "-port=18082"},
+	)
+	if len(racks) != 2 || racks["vol-a.test:18080"] != "rackA" || racks["vol-c.test:18081"] != "rackC" {
+		t.Fatalf("racks by URL %v", racks)
+	}
+	at := func(url string) *filerpb.AssignVolumeResponse {
+		return &filerpb.AssignVolumeResponse{FileId: "3,01", Location: &filerpb.Location{Url: url}}
+	}
+	if a := e9AnswerAt(at("vol-a.test:18080"), nil, racks); a.r != rG || a.rack != "rackA" {
+		t.Errorf("a grant on rackA's server: %+v", a)
+	}
+	if a := e9AnswerAt(at("vol-c.test:18081"), nil, racks); a.rack != "rackC" {
+		t.Errorf("a grant on rackC's server: %+v", a)
+	}
+	if a := e9AnswerAt(at("vol-x.test:9"), nil, racks); a.r != rG || a.rack != "" {
+		t.Errorf("a grant on an unknown server: %+v; want no rack", a)
+	}
+	if a := e9AnswerAt(&filerpb.AssignVolumeResponse{FileId: "3,01"}, nil, racks); a.rack != "" {
+		t.Errorf("a grant with no location: %+v; want no rack", a)
+	}
+	if a := e9AnswerAt(&filerpb.AssignVolumeResponse{Error: "no writable volumes", Location: &filerpb.Location{Url: "vol-a.test:18080"}}, nil, racks); a.r != rR || a.rack != "" {
+		t.Errorf("a refusal: %+v; want no rack", a)
+	}
 }
 
 func TestE9ClassifyAssign(t *testing.T) {
@@ -589,3 +712,96 @@ type e9TimeoutErr struct{}
 
 func (e9TimeoutErr) Error() string { return "i/o timeout" }
 func (e9TimeoutErr) Timeout() bool { return true }
+
+// A dial that fails partway leaves nothing open: every queue it opened
+// (the failing one's connection included) is closed, and the caller's set
+// saw each one as it opened.
+func TestE9OpenQueuesClosesAPartialOpen(t *testing.T) {
+	cases := []struct {
+		name     string
+		failAt   uint32 // the queue that fails
+		withConn bool   // it fails after its connection opened (a handshake), not at the dial
+		opened   int
+	}{
+		{"the I/O queue's handshake fails", 1, true, 2},
+		{"the I/O queue's dial fails", 1, false, 1},
+		{"the admin queue's handshake fails", 0, true, 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var set []net.Conn
+			var conns []*e9FakeConn
+			err := e9OpenQueues(2, func(nc net.Conn) { set = append(set, nc) }, func(qid uint32, own func(net.Conn)) error {
+				if qid == c.failAt && !c.withConn {
+					return errors.New("dial refused")
+				}
+				fc := &e9FakeConn{}
+				conns = append(conns, fc)
+				own(fc)
+				if qid == c.failAt {
+					return errors.New("handshake failed")
+				}
+				return nil
+			})
+			if err == nil || len(conns) != c.opened || len(set) != c.opened {
+				t.Fatalf("err %v, %d opened, %d seen by the set; want an error and %d each", err, len(conns), len(set), c.opened)
+			}
+			for i, fc := range conns {
+				if !fc.closed.Load() {
+					t.Errorf("queue %d left open after the dial failed", i)
+				}
+			}
+		})
+	}
+	t.Run("a full open closes nothing", func(t *testing.T) {
+		var conns []*e9FakeConn
+		err := e9OpenQueues(2, func(net.Conn) {}, func(qid uint32, own func(net.Conn)) error {
+			fc := &e9FakeConn{}
+			conns = append(conns, fc)
+			own(fc)
+			return nil
+		})
+		if err != nil || len(conns) != 2 || conns[0].closed.Load() || conns[1].closed.Load() {
+			t.Fatalf("err %v, %d opened; want both open", err, len(conns))
+		}
+	})
+}
+
+// The orphan read is printed only: no answer by its deadline, another
+// error or an unreadable answer is a line saying so, never a failure; the
+// run is handed a context ending at the deadline.
+func TestE9ReadOrphansNeverFails(t *testing.T) {
+	t0 := time.Now()
+	deadline := t0.Add(time.Hour)
+	clock := func(at time.Time) func() time.Time { return func() time.Time { return at } }
+	got := e9ReadOrphans(time.Now().Add(10*time.Millisecond), time.Now, func(ctx context.Context) (string, string, int, error) {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("the orphan read's run has no deadline")
+		}
+		<-ctx.Done()
+		return "", "killed", -1, fmt.Errorf("sw-block: %w", ctx.Err())
+	})
+	if !strings.HasPrefix(got, "no answer by its deadline") {
+		t.Errorf("a run killed at its deadline: %q", got)
+	}
+	run := func(out string, rc int, err error) func(context.Context) (string, string, int, error) {
+		return func(context.Context) (string, string, int, error) { return out, "stderr line\nmore", rc, err }
+	}
+	cases := []struct {
+		name string
+		now  time.Time
+		run  func(context.Context) (string, string, int, error)
+		want string
+	}{
+		{"an answer observed after the deadline", deadline.Add(time.Second), run(`{"Complete":true,"OrphansChecked":true}`, 0, nil), "no answer by its deadline"},
+		{"another error", t0, run("", -1, errors.New("exec: not found")), "no answer (exec: not found stderr line)"},
+		{"an unreadable answer", t0, run("not json", 2, nil), "unreadable (exit 2: stderr line)"},
+		{"an incomplete pass", t0, run(`{"Complete":false,"Incomplete":"filer down"}`, 1, nil), `incomplete (exit 1 code "": filer down)`},
+		{"a complete pass", t0, run(`{"Complete":true,"OrphansChecked":true,"Findings":[{"Class":"ORPHAN"},{"Class":"ORPHAN"},{"Class":"MISSING"}]}`, 0, nil), "2 (other findings 1, exit 0)"},
+	}
+	for _, c := range cases {
+		if got := e9ReadOrphans(deadline, clock(c.now), c.run); !strings.HasPrefix(got, c.want) {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}

@@ -5,12 +5,14 @@ package main_test
 // (during the outage and after it), which answers count as the outage's
 // typed refusals, the bounded retry of a retryable answer
 // after recovery, the guest load's dispatch and accounting under its one
-// deadline, and the connection set a write probe closes. They start
+// deadline, the connection set a write probe closes, the queue opens a
+// dial owns, the volume servers' racks and the orphan read. They start
 // no process, so their controls (e9_rack_outage_witness_controls_test.go)
 // run without the integration tags.
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -63,6 +65,20 @@ func e9ClassifyAssign(ar *filerpb.AssignVolumeResponse, err error) (e9AssignResu
 		return e9AssignUnanswered, "assign answered neither a fid nor an error"
 	}
 	return e9AssignGranted, ar.GetFileId()
+}
+
+// e9AnswerAt is e9ClassifyAssign with where a granted fid was placed: the
+// rack racks (e9VolumeRacks) names for the answer's location URL, "" when
+// the location names none of the cluster's volume servers.
+func e9AnswerAt(ar *filerpb.AssignVolumeResponse, err error, racks map[string]string) e9ProbeAnswer {
+	r, text := e9ClassifyAssign(ar, err)
+	a := e9ProbeAnswer{r: r, text: text}
+	if r == e9AssignGranted {
+		url := ar.GetLocation().GetUrl()
+		a.rack = racks[url]
+		a.text = fmt.Sprintf("%s at %q", text, url)
+	}
+	return a
 }
 
 // e9AssignWitness is the superseded step-3 witness (three answered refusals
@@ -150,43 +166,74 @@ func e9AwaitAssignRefusal(bound time.Duration, now func() time.Time, sleep func(
 	return verdict, w
 }
 
+// e9ProbeAnswer is one assign probe's answer: the result as
+// e9ClassifyAssign classified it, its text, and for a granted assign the
+// rack of the volume server the fid was placed on ("" when not granted or
+// not one of the cluster's servers).
+type e9ProbeAnswer struct {
+	r    e9AssignResult
+	text string
+	rack string
+}
+
+// e9Prober is one kind of assign probe: its own bound, and its call, whose
+// request ends by the deadline it is handed (its context's deadline).
+type e9Prober struct {
+	own  time.Duration
+	call func(deadline time.Time) e9ProbeAnswer
+}
+
 // e9OutageProbe is one recorded assign probe of the outage witness: a 020
 // probe (the placement the dead rack is needed for) or a control probe (a
-// placement the live racks hold).
+// placement a live rack holds).
 type e9OutageProbe struct {
 	control  bool           // a control probe, not a 020 one
-	r        e9AssignResult // as e9ClassifyAssign classified the answer
-	late     bool           // observed after the deadline the probe was handed
+	r        e9AssignResult // as e9ClassifyAssign classified the answer, scored against bound
+	late     bool           // an answer observed after the probe's own deadline
 	at, took time.Duration  // dispatched this far into the window; ended this long after
+	bound    time.Duration  // the probe's own deadline, this long after its dispatch
+	rack     string         // where a granted assign was placed
 	text     string
 }
 
 func (p e9OutageProbe) String() string {
-	kind, late := "020", ""
+	kind, late, where := "020", "", ""
 	if p.control {
 		kind = "control"
 	}
 	if p.late {
 		late = " late"
 	}
-	return fmt.Sprintf("%s %v%s at +%s in %s", kind, p.r, late, p.at.Round(time.Millisecond), p.took.Round(time.Millisecond))
+	if p.r == e9AssignGranted {
+		where = " on " + p.rack
+		if p.rack == "" {
+			where = " on an unknown server"
+		}
+	}
+	return fmt.Sprintf("%s %v%s%s at +%s in %s of %s", kind, p.r, where, late, p.at.Round(time.Millisecond), p.took.Round(time.Millisecond), p.bound.Round(time.Millisecond))
 }
 
-// e9JudgeOutageAssigns judges the probes recorded during the outage: the
-// property is that no assign needing the dead rack is served, not that it
-// is refused (a released master may answer a typed refusal, or hold the
-// request while it retries the placement's growth, until the caller's
-// deadline). It passes when (1) no 020 probe is granted (a grant observed
-// after its deadline fails too: it was served) and every 020 probe ends in
-// a typed refusal or its own deadline (an answer observed after its
-// deadline is no answer: a deadline); and (2) at least one 020 probe is
-// refused in time, or, with deadlines only, each deadline is followed,
-// before the next 020 probe, by a control probe granted in time, so a
-// deadline cannot be a dead master or a broken probe passing as the
-// outage. Any other call with no answer fails (1).
-func e9JudgeOutageAssigns(ps []e9OutageProbe) (bool, string) {
+// e9JudgeOutageAssigns judges the probes recorded during the outage, live
+// being the racks still up: the property is that no assign needing the
+// dead rack is served, not that it is refused (a released master may
+// answer a typed refusal, or hold the request while it retries the
+// placement's growth, until the caller's deadline). It passes when (1) no
+// 020 probe is granted (a grant observed after its deadline fails too: it
+// was served) and every 020 probe ends in a typed refusal or its own
+// deadline (an answer observed after its own deadline is no answer: a
+// deadline); and (2) every 020 deadline is paired: followed, before the
+// next 020 probe, by a control probe granted in time on a live rack, so no
+// deadline can be a dead master or a broken probe passing as the outage, a
+// refusal elsewhere in the window or not. A control placed on the dead
+// rack, or on a server the cluster does not list, shows no live rack
+// answering. Any other call with no answer fails (1).
+func e9JudgeOutageAssigns(ps []e9OutageProbe, live []string) (bool, string) {
+	isLive := map[string]bool{}
+	for _, r := range live {
+		isLive[r] = true
+	}
 	n, refused, deadlines := 0, 0, 0
-	pending := -1 // a 020 deadline not yet followed by a control granted in time
+	pending := -1 // a 020 deadline not yet followed by a control granted in time on a live rack
 	var alone []int
 	for i, p := range ps {
 		if p.control {
@@ -221,9 +268,9 @@ func e9JudgeOutageAssigns(ps []e9OutageProbe) (bool, string) {
 	case refused > 0:
 		return true, fmt.Sprintf("of %d 020 probes %d refused and %d waited out their deadline; none served", n, refused, deadlines)
 	case len(alone) > 0:
-		return false, fmt.Sprintf("all %d 020 probes waited out their deadline and probes %v were not followed by a control granted in time: a dead master or a broken probe looks the same", n, alone)
+		return false, fmt.Sprintf("of %d 020 probes %d refused and %d waited out their deadline; deadline probes %v were not followed by a control granted in time on a live rack %v: a dead master or a broken probe looks the same", n, refused, deadlines, alone, live)
 	}
-	return true, fmt.Sprintf("all %d 020 probes waited out their deadline, each followed by a control granted in time; none served", n)
+	return true, fmt.Sprintf("of %d 020 probes %d refused in time and %d waited out their own deadline, each followed by a control granted in time on a live rack; none served", n, refused, deadlines)
 }
 
 // e9JudgeRecoveryAssign judges the 020 probes recorded after the outage
@@ -269,27 +316,30 @@ func e9ProbeTexts(ps []e9OutageProbe) string {
 // followed by a control inside it.
 const e9ControlReserve = 10 * time.Second
 
-// e9RecordProbe runs probe with deadline and records its outcome and
-// timing (at: from the window's start). A refusal, a grant or another
-// error observed after the deadline is late; a deadline is the probe's
-// own, observed at its call's end.
-func e9RecordProbe(start time.Time, now func() time.Time, control bool, deadline time.Time, probe func(time.Time) (e9AssignResult, string)) e9OutageProbe {
+// e9RecordProbe runs p and records its outcome and timing (at: from the
+// window's start), scored against the probe's own deadline: the earlier of
+// its own bound from dispatch and the outer deadline, which is the
+// deadline its call is handed. A refusal, a grant or another error
+// observed after it is late. A deadline observed before it is not the
+// probe's own (a deadline relayed from elsewhere, or a broken clock): an
+// answer that is no refusal, recorded as another call with no answer.
+func e9RecordProbe(start time.Time, now func() time.Time, control bool, p e9Prober, outer time.Time) e9OutageProbe {
 	t0 := now()
-	r, text := probe(deadline)
+	a := p.call(outer)
 	end := now()
-	return e9OutageProbe{control: control, r: r, late: r != e9AssignDeadline && end.After(deadline), at: t0.Sub(start), took: end.Sub(t0), text: text}
+	return e9OutageProbe{control: control, r: a.r, late: a.r != e9AssignDeadline && end.After(outer), at: t0.Sub(start), took: end.Sub(t0), bound: outer.Sub(t0), rack: a.rack, text: a.text}
 }
 
 // e9AwaitOutageAssigns runs the outage witness's probes under one absolute
 // bound (weedtest's BoundedPoll) and returns every probe it made, in
-// order, for e9JudgeOutageAssigns. Each round is a 020 probe handed the
-// bound less e9ControlReserve, then a control probe handed the bound; no
-// round starts once the 020 probe would have no time. It stops after
-// `rounds` 020 probes, at a 020 probe that already fails the witness (a
-// grant, another call with no answer), or at the bound; 500 ms between
-// rounds, clamped to the bound. A round observed after the bound is
-// recorded and the poll ends.
-func e9AwaitOutageAssigns(bound time.Duration, rounds int, now func() time.Time, sleep func(time.Duration), probe, control func(deadline time.Time) (e9AssignResult, string)) []e9OutageProbe {
+// order, for e9JudgeOutageAssigns. Each round is a 020 probe whose own
+// deadline is clamped to the bound less e9ControlReserve, then a control
+// probe clamped to the bound; no round starts once the 020 probe would
+// have no time. It stops after `rounds` 020 probes, at a 020 probe that
+// already fails the witness (a grant, another call with no answer), or at
+// the bound; 500 ms between rounds, clamped to the bound. A round observed
+// after the bound is recorded and the poll ends.
+func e9AwaitOutageAssigns(bound time.Duration, rounds int, now func() time.Time, sleep func(time.Duration), probe, control e9Prober) []e9OutageProbe {
 	start := now()
 	var ps []e9OutageProbe
 	n := 0
@@ -298,9 +348,9 @@ func e9AwaitOutageAssigns(bound time.Duration, rounds int, now func() time.Time,
 		if !now().Before(by) {
 			return time.Time{}, func() (bool, time.Duration) { return true, 0 }
 		}
-		p := e9RecordProbe(start, now, false, by, probe)
+		p := e9RecordProbe(start, now, false, probe, by)
 		ps = append(ps, p)
-		ps = append(ps, e9RecordProbe(start, now, true, deadline, control))
+		ps = append(ps, e9RecordProbe(start, now, true, control, deadline))
 		n++
 		return time.Time{}, func() (bool, time.Duration) {
 			fatal := p.r == e9AssignGranted || p.r == e9AssignUnanswered && !p.late
@@ -312,14 +362,15 @@ func e9AwaitOutageAssigns(bound time.Duration, rounds int, now func() time.Time,
 
 // e9AwaitAssignGranted repeats the 020 probe after the outage ended until
 // one is granted, under one absolute deadline (weedtest's BoundedPoll):
-// each probe is handed it, a grant observed after it is late (recorded,
-// not a grant), 1 s between probes, clamped to it. It returns every probe
-// it made, for e9JudgeRecoveryAssign.
-func e9AwaitAssignGranted(deadline time.Time, now func() time.Time, sleep func(time.Duration), probe func(deadline time.Time) (e9AssignResult, string)) []e9OutageProbe {
+// each probe's own deadline is clamped to it, a grant observed after the
+// probe's own deadline is late (recorded, not a grant), 1 s between
+// probes, clamped to it. It returns every probe it made, for
+// e9JudgeRecoveryAssign.
+func e9AwaitAssignGranted(deadline time.Time, now func() time.Time, sleep func(time.Duration), probe e9Prober) []e9OutageProbe {
 	start := now()
 	var ps []e9OutageProbe
 	weedtest.BoundedPoll(deadline, now, sleep, func(d time.Time) (time.Time, func() (bool, time.Duration)) {
-		p := e9RecordProbe(start, now, false, d, probe)
+		p := e9RecordProbe(start, now, false, probe, d)
 		ps = append(ps, p)
 		return time.Time{}, func() (bool, time.Duration) { return p.r == e9AssignGranted, time.Second }
 	})
@@ -500,6 +551,88 @@ func (s *e9ConnSet) closeAll() {
 		_ = c.Close()
 	}
 	s.conns = nil
+}
+
+// e9OpenQueues opens queues 0..n-1 in order with open, which hands each
+// connection to own as soon as it exists (before its handshake); opened
+// (the caller's connection set) sees each one too. When a queue fails,
+// every connection opened so far, the failing one's included, is closed
+// before the error returns: a partial open leaves nothing open.
+func e9OpenQueues(n uint32, opened func(net.Conn), open func(qid uint32, own func(net.Conn)) error) error {
+	own := opened
+	for qid := uint32(0); qid < n; qid++ {
+		if err := open(qid, own); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// e9VolumeRacks maps each volume server's URL (ip:port, as an assign's
+// location names it) to its rack, from the servers' start arguments
+// (-ip=, -port=, -rack=).
+func e9VolumeRacks(args ...[]string) map[string]string {
+	m := map[string]string{}
+	for _, as := range args {
+		var ip, port, rack string
+		for _, a := range as {
+			switch {
+			case strings.HasPrefix(a, "-ip="):
+				ip = strings.TrimPrefix(a, "-ip=")
+			case strings.HasPrefix(a, "-port="):
+				port = strings.TrimPrefix(a, "-port=")
+			case strings.HasPrefix(a, "-rack="):
+				rack = strings.TrimPrefix(a, "-rack=")
+			}
+		}
+		if ip != "" && port != "" && rack != "" {
+			m[net.JoinHostPort(ip, port)] = rack
+		}
+	}
+	return m
+}
+
+// e9ReadOrphans is the orphan read for a step's log ("ops chunk verify
+// --orphans" as run, its context ending at deadline): the count of the
+// volume's own names no reachable root names, or why the pass did not
+// complete. Only printed, it never fails the test: no answer by the
+// deadline, another error or an unreadable answer is a line saying so.
+func e9ReadOrphans(deadline time.Time, now func() time.Time, run func(ctx context.Context) (out, errOut string, rc int, err error)) string {
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	out, errOut, rc, err := run(ctx)
+	errLine := strings.TrimSpace(errOut)
+	if i := strings.IndexByte(errLine, '\n'); i >= 0 {
+		errLine = errLine[:i]
+	}
+	switch {
+	case ctx.Err() != nil || now().After(deadline):
+		return fmt.Sprintf("no answer by its deadline (%v %s)", err, errLine)
+	case err != nil:
+		return fmt.Sprintf("no answer (%v %s)", err, errLine)
+	}
+	var res struct {
+		Complete       bool
+		Incomplete     string
+		OrphansChecked bool
+		Findings       []struct{ Class, Path string }
+		Code           string `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		return fmt.Sprintf("unreadable (exit %d: %s)", rc, errLine)
+	}
+	if res.Code != "" || !res.Complete || !res.OrphansChecked {
+		return fmt.Sprintf("incomplete (exit %d code %q: %s)", rc, res.Code, res.Incomplete)
+	}
+	orphans, other := 0, 0
+	for _, f := range res.Findings {
+		if f.Class == "ORPHAN" {
+			orphans++
+		} else {
+			other++
+		}
+	}
+	return fmt.Sprintf("%d (other findings %d, exit %d)", orphans, other, rc)
 }
 
 func (r e9AssignResult) String() string {

@@ -46,63 +46,162 @@ const (
 
 // e9Wait is one inventory entry: the class and the bound of a wait an E9
 // function reaches, keyed "fn: primitive" (a wait in the E9 function
-// itself) or "fn -> helper" (a helper outside the E9 files that waits).
+// itself; " #n" for the n-th of the same primitive there) or
+// "fn -> helper" (a helper outside the E9 files that waits), with waits
+// naming every wait the helper reaches, each by its own location
+// (e9WaitID), which the bound covers.
 type e9Wait struct {
 	class e9WaitClass
 	bound string
+	waits []string
+}
+
+// Every wait a shared helper reaches, each by its own location
+// (e9WaitID). A method is resolved by its name only, so a call such as
+// env.start reaches every helper method named start or stop: the lists
+// over-approximate, and a new wait in any of them still fails the check.
+var (
+	// The helpers named stop a process cleanup or a discarded start reaches.
+	e9StopWaits = []string{
+		"cluster.go:stop: time.After",
+		"g5_4_l2_replication_test.go:stop: time.After",
+		"mini_process_linux_test.go:assertStopped: time.Sleep",
+		"mini_process_linux_test.go:join: time.After",
+		"mini_process_linux_test.go:stop: time.After",
+		"mini_process_linux_test.go:stopGroup: time.After",
+		"mini_process_linux_test.go:stopGroup: time.Sleep",
+		"mini_process_linux_test.go:stopGroup: time.Sleep #2",
+		"weed_side_by_side_integration_test.go:census: context.WithTimeout",
+	}
+	// One weed cluster start: each server listening, the first assign, a
+	// failed start's servers stopped.
+	e9WeedStartWaits = []string{
+		"workspace_weed_integration_test.go:startWorkspaceWeedOnce: context.WithTimeout",
+		"workspace_weed_integration_test.go:startWorkspaceWeedOnce: time.Sleep",
+		"workspace_weed_integration_test.go:stopProcWithin: time.After",
+		"workspace_weed_integration_test.go:w4ListeningWithin: net.DialTimeout",
+		"workspace_weed_integration_test.go:w4ListeningWithin: time.Sleep",
+	}
+	// The helpers named start: the holder's start, its layout id, its
+	// cleanup and reap.
+	e9HolderStartWaits = []string{
+		"planned_handoff_integration_test.go:layoutID: context.WithTimeout",
+		"planned_handoff_integration_test.go:layoutID: time.Sleep",
+		"planned_handoff_integration_test.go:start: WaitDelay",
+		"planned_handoff_integration_test.go:start: time.After",
+		"planned_handoff_integration_test.go:waitForKilledReap: time.NewTicker",
+		"planned_handoff_integration_test.go:waitForKilledReap: time.NewTimer",
+		"startup_systemd_integration_test.go:gap1CleanupUnit: context.WithTimeout",
+		"startup_systemd_integration_test.go:gap1CleanupUnit: context.WithTimeout #2",
+		"startup_systemd_integration_test.go:gap1ReadUnit: context.WithTimeout",
+		"startup_systemd_integration_test.go:start: context.WithTimeout",
+		"workspace_layout_move_integration_test.go:start: time.After",
+	}
+	// One sw-block command through the harness ("ops chunk show", "ops
+	// chunk snapshots"): 150 s and a 5 s WaitDelay.
+	e9CommandWaits = []string{
+		"planned_handoff_integration_test.go:run: WaitDelay",
+		"planned_handoff_integration_test.go:run: context.WithTimeout",
+	}
+	// One sw-block command under its caller's context: a 5 s WaitDelay.
+	e9RunCLIWaits = []string{"snapshot_ladder_integration_test.go:runCLI: WaitDelay"}
+	// One NVMe/TCP command: its socket deadline.
+	e9IOCmdWaits = []string{"planned_handoff_integration_test.go:ioCmd: SetDeadline"}
+)
+
+// e9Waits joins wait lists.
+func e9Waits(lists ...[]string) []string {
+	var out []string
+	for _, l := range lists {
+		out = append(out, l...)
+	}
+	return out
 }
 
 var e9WaitInventory = map[string]e9Wait{
 	// Setup: the cluster, the holder and the fault, around the measured
 	// steps. A timeout fails the test before or outside a verdict.
 	"TestE9RackOutageOnAReleasedStore -> startWorkspaceWeedWith": {e9Setup,
-		"before step 1: up to 3 starts x (master listening 20 s + filer listening 30 s + an assign probe 60 s, its last put 5 s, + 0.5 s) + 2 discards x 5 processes x 5 s: about 6.6 min"},
+		"before step 1: up to 3 starts x (master listening 20 s + filer listening 30 s + an assign probe 60 s, its last put 5 s, + 0.5 s) + 2 discards x 5 processes x 5 s: about 6.6 min",
+		e9Waits(e9WeedStartWaits, e9StopWaits)},
 	"TestE9RackOutageOnAReleasedStore -> startHandoffEnvOnCluster": {e9Setup,
-		"before step 1: 3 binary builds x (2 min + 5 s WaitDelay; none with prebuilt binaries) + blockmaster's start line 30 s + one 'ops workspace show' 150 s + 5 s + the layout id 60 s + one 10 s try + 0.5 s: about 10.5 min"},
+		"before step 1: 3 binary builds x (2 min + 5 s WaitDelay; none with prebuilt binaries) + blockmaster's start line 30 s + one 'ops workspace show' 150 s + 5 s + the layout id 60 s + one 10 s try + 0.5 s: about 10.5 min",
+		e9Waits(e9HolderStartWaits, e9StopWaits, e9WeedStartWaits, e9CommandWaits, []string{
+			"planned_handoff_integration_test.go:newPlannedHandoffHarness: WaitDelay",
+			"planned_handoff_integration_test.go:newPlannedHandoffHarness: context.WithTimeout",
+			"planned_handoff_integration_test.go:waitLog: time.Sleep",
+		})},
 	"TestE9RackOutageOnAReleasedStore -> start": {e9Setup,
-		"no wait while the test runs: the holder's 5 s WaitDelay and its cleanup's 10 s (then the reap, at most 15 min or the test's deadline) apply when the test ends"},
+		"no wait while the test runs: the holder's 5 s WaitDelay and its cleanup's 10 s (then the reap, at most 15 min or the test's deadline) apply when the test ends",
+		e9Waits(e9HolderStartWaits, e9StopWaits)},
 	"TestE9RackOutageOnAReleasedStore -> adopt": {e9Setup,
-		"before step 1: the adoption line 60 s + a healthy primary 60 s (5 s reads, 1 s apart: at most 66 s) + the frontend ready 60 s (2 s reads: at most 63 s): about 189 s"},
+		"before step 1: the adoption line 60 s + a healthy primary 60 s (5 s reads, 1 s apart: at most 66 s) + the frontend ready 60 s (2 s reads: at most 63 s): about 189 s",
+		[]string{
+			"planned_handoff_integration_test.go:poll: time.Sleep",
+			"planned_handoff_integration_test.go:waitLog: time.Sleep",
+			"planned_handoff_integration_test.go:waitPrimaryAt: http.Client.Timeout",
+			"procedure_gate_integration_test.go:frontendReadyAt: http.Client.Timeout",
+		}},
 	"e9WriteBaseline -> write": {e9Setup,
-		"step 1's baseline image, before any answer is judged: one absolute deadline (e9BaselineBound, 5 min) for the dial, all 3072 writes and every retry; each try's socket deadline is the earlier of 60 s and it"},
-	"e9WriteBaseline -> flush": {e9Setup, "under the same e9BaselineBound deadline as the baseline's writes"},
+		"step 1's baseline image, before any answer is judged: one absolute deadline (e9BaselineBound, 5 min) for the dial, all 3072 writes and every retry; each try's socket deadline is the earlier of 60 s and it",
+		e9IOCmdWaits},
+	"e9WriteBaseline -> flush": {e9Setup, "under the same e9BaselineBound deadline as the baseline's writes", e9IOCmdWaits},
 	"TestE9RackOutageOnAReleasedStore -> AwaitMasterSettled": {e9Setup,
-		"step 3, before and after the stop, before the witness: 60 s absolute each (BoundedPoll); each request ends by the earlier of 5 s and that deadline"},
-	"TestE9RackOutageOnAReleasedStore -> stopProc": {e9Setup, "step 3, the fault itself: 10 s for the killed volume server to exit"},
+		"step 3, before and after the stop, before the witness: 60 s absolute each (BoundedPoll); each request ends by the earlier of 5 s and that deadline",
+		[]string{"settled.go:AwaitMasterSettled: context.WithDeadline", "settled.go:MasterSettled: context.WithTimeout"}},
+	"TestE9RackOutageOnAReleasedStore -> stopProc": {e9Setup, "step 3, the fault itself: 10 s for the killed volume server to exit",
+		[]string{"workspace_weed_integration_test.go:stopProcWithin: time.After"}},
+	"await020: context.WithDeadline": {e9Setup,
+		"each 020 put ends by the absolute deadline its caller hands: 60 s from the cluster's start (setup), and at step 9 the recovery deadline the 020 recovery assign ran under (3 min from the restart), so step 9's bound is 3 min in all, not 3 + 3; a put observed after it is no recovery and fails the test",
+		nil},
 
 	// Bounded: ends by the step's one absolute deadline.
-	"e9DialNVMe: SetDeadline": {e9Bounded, "the caller's absolute deadline (the write probe's, the guest load's, the baseline's) on both queues' dial and handshake"},
+	"assignAs: context.WithDeadline": {e9Bounded,
+		"each assign probe's own deadline, which the recorder hands it and scores it against: the earlier of its own bound (020 30 s, control 10 s) and the step's absolute deadline (step 3's 90 s window, less the 10 s control reserve for a 020 probe; step 9's 3 min recovery deadline); the checks with every rack up hand 30 s and 10 s",
+		nil},
+	"e9DialNVMe: SetDeadline":          {e9Bounded, "the caller's absolute deadline (the write probe's, the guest load's, the baseline's) on both queues' handshake", nil},
+	"e9DialNVMe: context.WithDeadline": {e9Bounded, "the caller's absolute deadline on each queue's dial", nil},
+	"e9WriteProbeAt: context.WithDeadline": {e9Bounded,
+		"the write probe's absolute deadline (step 7: the earlier of 10 s and the 30 s settlement deadline); at it the probe closes what it opened and answers no answer", nil},
 	"e9WriteProbeAt -> tryWrite": {e9Bounded,
-		"the probe's deadline (ioDeadline from e9DialNVMe): the earlier of 60 s and it; an answer observed after it is late"},
+		"the probe's deadline (ioDeadline from e9DialNVMe): the earlier of 60 s and it; an answer observed after it is late", e9IOCmdWaits},
 	"write -> tryWrite": {e9Bounded,
-		"e9GuestLoad's write: the earlier of e9IOBound (20 s) and the load's absolute deadline (e9LoadBound); a result observed after it, or a timeout at it, is late"},
-	"e9GuestLoad -> tryFlush": {e9Bounded, "as the guest load's writes: the earlier of e9IOBound and the load's deadline"},
+		"e9GuestLoad's write: the earlier of e9IOBound (20 s) and the load's absolute deadline (e9LoadBound); a result observed after it, or a timeout at it, is late", e9IOCmdWaits},
+	"e9GuestLoad -> tryFlush": {e9Bounded, "as the guest load's writes: the earlier of e9IOBound and the load's deadline", e9IOCmdWaits},
+	"e9CLIBy: context.WithDeadline": {e9Bounded,
+		"the step's absolute deadline on the CLI's context, at most e9AnswerBound (8 min) from the call; an answer observed after it is no_answer (e9Now)", nil},
 	"e9CLIBy -> runCLI": {e9Bounded,
-		"the step's absolute deadline on the CLI's context, + up to 5 s WaitDelay for its pipes after the kill; an answer observed after the deadline is no_answer (e9Now)"},
+		"the step's absolute deadline on the CLI's context, + up to 5 s WaitDelay for its pipes after the kill; an answer observed after the deadline is no_answer (e9Now)", e9RunCLIWaits},
+	"e9HandleBy: context.WithDeadline": {e9Bounded,
+		"the step's absolute deadline, at most e9AnswerBound (8 min) from the call, on every request and the wait between handle reads; no final answer by it is no_answer", nil},
+	"e9SnapshotBy: context.WithDeadline": {e9Bounded,
+		"the step's absolute deadline, at most e9AnswerBound (8 min) from the call, on every request and the wait between handle reads; no final answer by it, or one read after it, is no_answer", nil},
 
 	// Deciding: an assertion reads the answer; its time is not asserted.
 	"head -> command": {e9Deciding,
-		"150 s + 5 s WaitDelay per 'ops chunk show'; HEAD is asserted at steps 1, 7 (before and after the detach), 8 and 11; no answer fails the test"},
+		"150 s + 5 s WaitDelay per 'ops chunk show'; HEAD is asserted at steps 1, 7 (before and after the detach), 8 and 11; no answer fails the test", e9CommandWaits},
 	"e9SnapshotRoot -> snapshots": {e9Deciding,
-		"150 s + 5 s WaitDelay per 'ops chunk snapshots'; the baseline root and step 8's root are compared; no answer fails the test"},
+		"150 s + 5 s WaitDelay per 'ops chunk snapshots'; the baseline root and step 8's root are compared; no answer fails the test", e9CommandWaits},
 	"e9SnapshotDependents -> snapshots": {e9Deciding,
-		"150 s + 5 s WaitDelay; step 6 asserts the pending target among the dependents (step 12 only logs them); no answer fails the test"},
+		"150 s + 5 s WaitDelay; step 6 asserts the pending target among the dependents (step 12 only logs them); no answer fails the test", e9CommandWaits},
 	"e9SnapshotListed -> snapshots": {e9Deciding,
-		"150 s + 5 s WaitDelay; step 10 asserts the resumed snapshot listed; no answer fails the test"},
+		"150 s + 5 s WaitDelay; step 10 asserts the resumed snapshot listed; no answer fails the test", e9CommandWaits},
 	"e9WrittenLSN: http.Client.Timeout": {e9Deciding,
-		"30 s for the whole request and body; step 7's read sets the position step 11 asserts (step 3's is logged only); no answer fails the test; read later it can only be higher, a stricter floor"},
+		"30 s for the whole request and body; step 7's read sets the position step 11 asserts (step 3's is logged only); no answer fails the test; read later it can only be higher, a stricter floor", nil},
 
 	// Diagnostic: printed only.
-	"snapList: context.WithTimeout": {e9Diagnostic, "1 min per listing, + the CLI's 5 s WaitDelay; printed in the step logs only"},
-	"snapList -> listSnapshots":     {e9Diagnostic, "runCLI under snapList's 1 min context, + 5 s WaitDelay; printed in the step logs only"},
-	"e9Orphans -> run": {e9Diagnostic,
-		"150 s + 5 s WaitDelay ('ops chunk verify --orphans --timeout 2m'); the orphan counts of steps 1 and 8 are printed only"},
+	"snapList: context.WithTimeout": {e9Diagnostic, "1 min per listing, + the CLI's 5 s WaitDelay; printed in the step logs only", nil},
+	"snapList -> listSnapshots":     {e9Diagnostic, "runCLI under snapList's 1 min context, + 5 s WaitDelay; printed in the step logs only", e9RunCLIWaits},
+	"e9ReadOrphans: context.WithDeadline": {e9Diagnostic,
+		"e9OrphanBound (150 s: the CLI's 2 min pass + 30 s) on the orphan read's context; no answer by it is a log line, never a failure", nil},
+	"e9Orphans -> runCLI": {e9Diagnostic,
+		"runCLI under e9ReadOrphans' 150 s context, + 5 s WaitDelay; the orphan counts of steps 1 and 8 are printed only, and no answer is a log line, never a failure", e9RunCLIWaits},
 }
 
 // e9ReachedWaits lists the inventory keys of the waits the E9 files reach,
-// each with where it is ("file:line") and, for a helper, the path to the
-// wait it reaches.
-func e9ReachedWaits(t *testing.T) map[string]string {
+// each with where it is ("file:line") and, for a helper, every wait it
+// reaches with the path to it.
+func e9ReachedWaits(t *testing.T) map[string]e9Reached {
 	t.Helper()
 	fset := token.NewFileSet()
 	var e9, helpers []*ast.File
@@ -150,29 +249,7 @@ func e9IsWaitFile(name string) bool {
 }
 
 func TestE9WaitInventoryProjectsTheCode(t *testing.T) {
-	reached := e9ReachedWaits(t)
-	var missing, stale, bad []string
-	for k, where := range reached {
-		if _, ok := e9WaitInventory[k]; !ok {
-			missing = append(missing, k+" ("+where+")")
-		}
-	}
-	for k, w := range e9WaitInventory {
-		if _, ok := reached[k]; !ok {
-			stale = append(stale, k)
-		}
-		switch w.class {
-		case e9Bounded, e9Setup, e9Diagnostic, e9Deciding:
-		default:
-			bad = append(bad, k+": class "+string(w.class))
-		}
-		if w.bound == "" {
-			bad = append(bad, k+": no bound")
-		}
-	}
-	sort.Strings(missing)
-	sort.Strings(stale)
-	sort.Strings(bad)
+	missing, stale, bad := e9InventoryProblems(e9ReachedWaits(t), e9WaitInventory)
 	if len(missing) > 0 {
 		t.Errorf("waits the E9 files reach that the inventory does not list (bound them by the step's absolute deadline, or list each with its class and bound in e9WaitInventory):\n  %s", strings.Join(missing, "\n  "))
 	}
@@ -187,7 +264,7 @@ func TestE9WaitInventoryProjectsTheCode(t *testing.T) {
 // e9WaitPrimitives are the calls that start their own clock.
 var e9WaitPrimitives = map[string]bool{
 	"time.Sleep": true, "time.After": true, "time.AfterFunc": true, "time.NewTimer": true, "time.Tick": true, "time.NewTicker": true,
-	"context.WithTimeout": true, "net.DialTimeout": true,
+	"context.WithTimeout": true, "context.WithDeadline": true, "net.DialTimeout": true,
 }
 
 // e9Primitives lists the waits in n: "primitive" for each, with its
@@ -246,11 +323,13 @@ func e9PrimitiveName(m ast.Node, imports map[string]bool) string {
 	return ""
 }
 
-// e9Func is one helper function: its body, and the names it is called by.
+// e9Func is one helper function: its body, where it is declared (file
+// and name, which name each of its waits), and its file's imports.
 type e9Func struct {
-	body    ast.Node
-	pkg     string
-	imports map[string]bool
+	body       ast.Node
+	pkg        string
+	file, name string
+	imports    map[string]bool
 }
 
 // e9Imports is the set of names f's imports bind.
@@ -295,10 +374,33 @@ func e9CallKeys(call *ast.CallExpr, pkg string, imports, fields map[string]bool)
 	return keys
 }
 
-// e9Reach maps each wait the E9 files reach to where it is. A call from an
-// E9 function to another E9 function is not followed: the callee is
-// checked as itself.
-func e9Reach(fset *token.FileSet, e9, helpers []*ast.File) map[string]string {
+// e9Reached is one reached entry: where it is, and for a helper every
+// wait it reaches, each named by its own location (e9WaitID) with the path
+// to it.
+type e9Reached struct {
+	where string
+	waits map[string]string
+}
+
+// e9WaitID names one wait by its own location: the file and the function
+// it is written in, its primitive, and, for the second and later of the
+// same primitive in that function, its ordinal ("x.go:run: time.Sleep #2").
+// Line numbers are not part of it, so an edit elsewhere does not move it.
+func e9WaitID(file, fn, prim string, n int) string {
+	id := file + ":" + fn + ": " + prim
+	if n > 1 {
+		id += " #" + itoa(n)
+	}
+	return id
+}
+
+// e9Reach maps each wait the E9 files reach to its entry: a wait in an E9
+// function ("fn: primitive", with an ordinal for the second and later of
+// the same primitive in fn) or a helper outside the E9 files that waits
+// ("fn -> helper"), with every wait the helper reaches, through any depth
+// of calls. A call from an E9 function to another E9 function is not
+// followed: the callee is checked as itself.
+func e9Reach(fset *token.FileSet, e9, helpers []*ast.File) map[string]e9Reached {
 	fields := map[string]bool{}
 	for _, f := range append(append([]*ast.File(nil), e9...), helpers...) {
 		ast.Inspect(f, func(n ast.Node) bool {
@@ -315,6 +417,7 @@ func e9Reach(fset *token.FileSet, e9, helpers []*ast.File) map[string]string {
 	funcs := map[string][]*e9Func{}
 	index := func(f *ast.File, skip map[string]bool) {
 		imports := e9Imports(f)
+		file := filepath.Base(fset.Position(f.Pos()).Filename)
 		for _, d := range f.Decls {
 			fd, ok := d.(*ast.FuncDecl)
 			if !ok || fd.Body == nil {
@@ -328,7 +431,7 @@ func e9Reach(fset *token.FileSet, e9, helpers []*ast.File) map[string]string {
 				skip[key] = true
 				continue
 			}
-			funcs[key] = append(funcs[key], &e9Func{body: fd.Body, pkg: f.Name.Name, imports: imports})
+			funcs[key] = append(funcs[key], &e9Func{body: fd.Body, pkg: f.Name.Name, file: file, name: fd.Name.Name, imports: imports})
 		}
 	}
 	for _, f := range helpers {
@@ -338,48 +441,52 @@ func e9Reach(fset *token.FileSet, e9, helpers []*ast.File) map[string]string {
 	for _, f := range e9 {
 		index(f, inE9)
 	}
-	// waits says how key reaches a wait ("" when it does not).
-	memo := map[string]string{}
-	var waits func(key string) string
-	waits = func(key string) string {
-		if w, ok := memo[key]; ok {
-			return w
-		}
-		memo[key] = "" // a cycle reaches nothing new
-		for _, fn := range funcs[key] {
-			for _, p := range e9Primitives(fn.body, fn.imports) {
-				w := strings.TrimPrefix(key, fn.pkg+":") + ": " + e9PrimitiveName(p, fn.imports) + " at " + e9Pos(fset, p)
-				memo[key] = w
-				return w
+	short := func(key string) string { return key[strings.Index(key, ":")+1:] }
+	// waits is every wait key reaches, through any depth of calls, each
+	// with the first path found to it.
+	waits := func(key string) map[string]string {
+		out := map[string]string{}
+		type step struct{ key, path string }
+		seen := map[string]bool{}
+		queue := []step{{key, short(key)}}
+		for len(queue) > 0 {
+			s := queue[0]
+			queue = queue[1:]
+			if seen[s.key] {
+				continue
 			}
-		}
-		for _, fn := range funcs[key] {
-			found := ""
-			ast.Inspect(fn.body, func(m ast.Node) bool {
-				call, ok := m.(*ast.CallExpr)
-				if !ok || found != "" {
-					return found == ""
-				}
-				for _, k := range e9CallKeys(call, fn.pkg, fn.imports, fields) {
-					if w := waits(k); w != "" {
-						found = strings.TrimPrefix(key, fn.pkg+":") + " -> " + w
-						return false
+			seen[s.key] = true
+			for _, fn := range funcs[s.key] {
+				n := map[string]int{}
+				for _, p := range e9Primitives(fn.body, fn.imports) {
+					prim := e9PrimitiveName(p, fn.imports)
+					n[prim]++
+					id := e9WaitID(fn.file, fn.name, prim, n[prim])
+					if _, ok := out[id]; !ok {
+						out[id] = s.path + ": " + prim + " at " + e9Pos(fset, p)
 					}
+					return out // the first wait found stands for the helper
 				}
-				return true
-			})
-			if found != "" {
-				memo[key] = found
-				return found
+				ast.Inspect(fn.body, func(m ast.Node) bool {
+					if call, ok := m.(*ast.CallExpr); ok {
+						for _, k := range e9CallKeys(call, fn.pkg, fn.imports, fields) {
+							if !seen[k] && len(funcs[k]) > 0 {
+								queue = append(queue, step{k, s.path + " -> " + short(k)})
+							}
+						}
+					}
+					return true
+				})
 			}
 		}
-		return ""
+		return out
 	}
-	out := map[string]string{}
+	out := map[string]e9Reached{}
 	for _, f := range e9 {
 		imports := e9Imports(f)
 		var walk func(n ast.Node, fn string)
 		walk = func(n ast.Node, fn string) {
+			direct := map[string]int{}
 			ast.Inspect(n, func(m ast.Node) bool {
 				switch x := m.(type) {
 				case *ast.AssignStmt:
@@ -396,13 +503,26 @@ func e9Reach(fset *token.FileSet, e9, helpers []*ast.File) map[string]string {
 						if inE9[k] {
 							continue
 						}
-						if w := waits(k); w != "" {
-							out[fn+" -> "+k[strings.Index(k, ":")+1:]] = e9Pos(fset, x) + ": " + w
+						if w := waits(k); len(w) > 0 {
+							key := fn + " -> " + short(k)
+							r, ok := out[key]
+							if !ok {
+								r = e9Reached{where: e9Pos(fset, x), waits: map[string]string{}}
+							}
+							for id, path := range w {
+								r.waits[id] = path
+							}
+							out[key] = r
 						}
 					}
 				}
 				if p := e9PrimitiveName(m, imports); p != "" {
-					out[fn+": "+p] = e9Pos(fset, m)
+					direct[p]++
+					key := fn + ": " + p
+					if direct[p] > 1 {
+						key += " #" + itoa(direct[p])
+					}
+					out[key] = e9Reached{where: e9Pos(fset, m)}
 				}
 				return true
 			})
@@ -414,6 +534,52 @@ func e9Reach(fset *token.FileSet, e9, helpers []*ast.File) map[string]string {
 		}
 	}
 	return out
+}
+
+// e9InventoryProblems compares what the E9 files reach with an inventory:
+// a reached entry it does not list, a wait inside a listed helper that the
+// entry does not name (each wait is keyed by its own location, so a new
+// wait inside an already-listed helper is caught), an entry or a named
+// wait the code no longer reaches, and an entry without a class or bound.
+func e9InventoryProblems(reached map[string]e9Reached, inv map[string]e9Wait) (missing, stale, bad []string) {
+	for k, r := range reached {
+		w, ok := inv[k]
+		if !ok {
+			missing = append(missing, k+" ("+r.where+")")
+			continue
+		}
+		listed := map[string]bool{}
+		for _, id := range w.waits {
+			listed[id] = true
+		}
+		for id, path := range r.waits {
+			if !listed[id] {
+				missing = append(missing, k+" reaches "+id+" ("+r.where+": "+path+")")
+			}
+		}
+		for _, id := range w.waits {
+			if _, ok := r.waits[id]; !ok {
+				stale = append(stale, k+" names "+id)
+			}
+		}
+	}
+	for k, w := range inv {
+		if _, ok := reached[k]; !ok {
+			stale = append(stale, k)
+		}
+		switch w.class {
+		case e9Bounded, e9Setup, e9Diagnostic, e9Deciding:
+		default:
+			bad = append(bad, k+": class "+string(w.class))
+		}
+		if w.bound == "" {
+			bad = append(bad, k+": no bound")
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(stale)
+	sort.Strings(bad)
+	return missing, stale, bad
 }
 
 func e9Pos(fset *token.FileSet, n ast.Node) string {
@@ -480,7 +646,73 @@ func (c *x) flushNow() { _ = c.conn.SetDeadline(time.Now().Add(time.Minute)) }
 	if strings.Join(keys, ";") != want {
 		t.Fatalf("found %q, want %q (%v)", strings.Join(keys, ";"), want, got)
 	}
-	if w := got["snapList -> read"]; !strings.Contains(w, "read -> run: WaitDelay") {
-		t.Fatalf("snapList -> read reached %q; want the path to run's WaitDelay", w)
+	if w := got["snapList -> read"].waits["h.go:run: WaitDelay"]; !strings.Contains(w, "read -> run: WaitDelay") {
+		t.Fatalf("snapList -> read reached %v; want the path to run's WaitDelay", got["snapList -> read"].waits)
+	}
+	// Every wait a helper reaches is named by its own location, two calls
+	// deep included: run's WaitDelay and its context timeout both.
+	if w := got["snapList -> read"].waits; len(w) != 2 || w["h.go:run: context.WithTimeout"] == "" {
+		t.Fatalf("snapList -> read reached %v; want run's WaitDelay and context.WithTimeout", w)
+	}
+}
+
+// The inventory keys every reached wait by its own location: a wait added
+// inside a helper an entry already lists (beside the one it had, or a
+// second of the same kind, or one call deeper), or a second wait of the
+// same kind in an E9 function, fails the check against the inventory that
+// matched the code before; so does a listed wait the code no longer
+// reaches.
+func TestE9WaitInventoryKeysEachWait(t *testing.T) {
+	const e9src = `package main_test
+import "time"
+func a() { time.Sleep(time.Second) }
+func b() { snapList := func() { h.read() }; snapList() }
+`
+	const helperSrc = `package main_test
+import ("os/exec"; "time")
+func (h *harness) read() { run() }
+func run() { cmd := exec.Command("x"); cmd.WaitDelay = time.Second; deeper() }
+func deeper() {}
+`
+	reach := func(e9src, helperSrc string) map[string]e9Reached {
+		fset := token.NewFileSet()
+		e9f, err := parser.ParseFile(fset, "x.go", e9src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hf, err := parser.ParseFile(fset, "h.go", helperSrc, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e9Reach(fset, []*ast.File{e9f}, []*ast.File{hf})
+	}
+	inv := map[string]e9Wait{
+		"a: time.Sleep":    {e9Bounded, "x", nil},
+		"snapList -> read": {e9Diagnostic, "x", []string{"h.go:run: WaitDelay"}},
+	}
+	if m, s, b := e9InventoryProblems(reach(e9src, helperSrc), inv); len(m)+len(s)+len(b) > 0 {
+		t.Fatalf("the inventory that matches the code: missing %q stale %q bad %q", m, s, b)
+	}
+	cases := []struct {
+		name, e9src, helperSrc, want string
+	}{
+		{"a sleep added inside a listed helper", e9src,
+			strings.Replace(helperSrc, "deeper() }", "deeper(); time.Sleep(time.Second) }", 1), "h.go:run: time.Sleep"},
+		{"a second WaitDelay inside a listed helper", e9src,
+			strings.Replace(helperSrc, "deeper() }", "deeper(); cmd.WaitDelay = time.Minute }", 1), "h.go:run: WaitDelay #2"},
+		{"a wait one call deeper inside a listed helper", e9src,
+			strings.Replace(helperSrc, "func deeper() {}", "func deeper() { time.Sleep(time.Second) }", 1), "h.go:deeper: time.Sleep"},
+		{"a second sleep in an E9 function", strings.Replace(e9src, "time.Sleep(time.Second) }", "time.Sleep(time.Second); time.Sleep(time.Second) }", 1),
+			helperSrc, "a: time.Sleep #2"},
+	}
+	for _, c := range cases {
+		m, _, _ := e9InventoryProblems(reach(c.e9src, c.helperSrc), inv)
+		if !strings.Contains(strings.Join(m, "\n"), c.want) {
+			t.Errorf("%s: the check reported missing %q; want %s named", c.name, m, c.want)
+		}
+	}
+	gone := strings.Replace(helperSrc, `cmd.WaitDelay = time.Second; `, "", 1)
+	if _, s, _ := e9InventoryProblems(reach(e9src, gone), inv); len(s) == 0 {
+		t.Errorf("a listed helper whose only wait is gone: no stale entry reported")
 	}
 }
