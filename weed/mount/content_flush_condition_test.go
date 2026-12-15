@@ -485,8 +485,8 @@ func TestMergeContentEntry(t *testing.T) {
 	}
 }
 
-// A digest a peer's resize stored goes when the handle's write is merged in,
-// and stays over a merge of metadata only.
+// A merged entry keeps a digest only for the content it was taken from:
+// content that is neither side's gets an ETag of its own.
 func TestMergeContentEntryDropsPeerDigest(t *testing.T) {
 	base := flushConditionEntry(1)
 	stored := proto.Clone(base).(*filer_pb.Entry)
@@ -503,8 +503,8 @@ func TestMergeContentEntryDropsPeerDigest(t *testing.T) {
 	if !ok {
 		t.Fatal("write over a peer resize not merged")
 	}
-	if got := merged.Extended[s3_constants.ExtETagKey]; got != nil || merged.Attributes.FileSize != 4096 {
-		t.Fatalf("merged write kept ETag %q, size %d", got, merged.Attributes.FileSize)
+	if got := merged.Extended[s3_constants.ExtETagKey]; len(got) == 0 || string(got) == string(etag) || merged.Attributes.FileSize != 4096 {
+		t.Fatalf("merged write has ETag %q, size %d; want a new ETag", got, merged.Attributes.FileSize)
 	}
 
 	chmod := proto.Clone(base).(*filer_pb.Entry)
@@ -515,6 +515,47 @@ func TestMergeContentEntryDropsPeerDigest(t *testing.T) {
 	}
 	if got := merged.Extended[s3_constants.ExtETagKey]; string(got) != string(etag) {
 		t.Fatalf("merged chmod has ETag %q, want %q", got, etag)
+	}
+
+	emptied := proto.Clone(base).(*filer_pb.Entry)
+	emptied.Chunks, emptied.Attributes.FileSize = nil, 0
+	filer.ResetResizedDigest(emptied)
+	merged, ok = mergeContentEntry(stored, base, emptied, emptied, 0, false)
+	if !ok {
+		t.Fatal("truncate over a peer resize not merged")
+	}
+	if got := merged.Extended[s3_constants.ExtETagKey]; got != nil || filer.FileSize(merged) != 0 {
+		t.Fatalf("emptied file has ETag %q, size %d", got, filer.FileSize(merged))
+	}
+
+	for _, size := range []uint64{2048, 8192} {
+		grown := proto.Clone(base).(*filer_pb.Entry)
+		grown.Attributes.FileSize = size
+		filer.ResetResizedDigest(grown)
+		want := etag
+		if size > stored.Attributes.FileSize {
+			want = grown.Extended[s3_constants.ExtETagKey]
+		}
+		merged, ok = mergeContentEntry(stored, base, grown, grown, -1, false)
+		if !ok {
+			t.Fatal("grow over a peer grow not merged")
+		}
+		if got := merged.Extended[s3_constants.ExtETagKey]; string(got) != string(want) {
+			t.Fatalf("grow to %d over a peer grow has ETag %q, want %q of the larger", size, got, want)
+		}
+	}
+
+	grown := proto.Clone(base).(*filer_pb.Entry)
+	grown.Attributes.FileSize = 2048
+	filer.ResetResizedDigest(grown)
+	own := grown.Extended[s3_constants.ExtETagKey]
+	retried := proto.Clone(grown).(*filer_pb.Entry)
+	merged, ok = mergeContentEntry(retried, base, grown, grown, -1, false)
+	if !ok {
+		t.Fatal("retried grow not merged")
+	}
+	if got := merged.Extended[s3_constants.ExtETagKey]; string(got) != string(own) {
+		t.Fatalf("retried grow has ETag %q, want %q", got, own)
 	}
 }
 

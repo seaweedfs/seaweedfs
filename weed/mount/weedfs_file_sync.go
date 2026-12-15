@@ -919,8 +919,7 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 	}
 	merged := proto.Clone(stored).(*filer_pb.Entry)
 	merged.Name = sent.Name
-	wrote := !bytes.Equal(local.Content, base.Content)
-	if wrote {
+	if !bytes.Equal(local.Content, base.Content) {
 		if !bytes.Equal(stored.Content, base.Content) {
 			return nil, false
 		}
@@ -972,7 +971,6 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 		if !inBase[contentChunkKey(c)] {
 			merged.Chunks = append(merged.Chunks, proto.Clone(c).(*filer_pb.FileChunk))
 			size = max(size, c.Offset+int64(c.Size))
-			wrote = true
 		}
 	}
 	if len(merged.Content) > 0 && len(merged.Chunks) > 0 {
@@ -1029,19 +1027,6 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 			delete(merged.Extended, k)
 		}
 	}
-	// A digest a peer stored since base, as a resize does, names bytes the
-	// handle's write changed.
-	if wrote {
-		if len(localAttrs.Md5) == 0 {
-			merged.Attributes.Md5 = nil
-		}
-		for _, k := range filer_pb.S3ContentDigestKeys {
-			if _, found := local.Extended[k]; !found {
-				delete(merged.Extended, k)
-			}
-		}
-	}
-
 	if truncatedTo >= 0 {
 		size = int64(localSize)
 	}
@@ -1050,7 +1035,30 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 	if filer.FileSize(stored) < filer.FileSize(base) && contentGapAfter(merged, filer.FileSize(stored)) {
 		return nil, false
 	}
+	// A digest names the bytes of the side it came from; content that is
+	// neither side's gets an ETag of its own.
+	switch {
+	case sameEntryContent(merged, stored):
+		copyContentDigest(merged, stored)
+	case sameEntryContent(merged, local):
+		copyContentDigest(merged, sent)
+	default:
+		filer.ResetResizedDigest(merged)
+	}
 	return merged, true
+}
+
+func copyContentDigest(dst, src *filer_pb.Entry) {
+	dst.ClearContentDigest()
+	dst.Attributes.Md5 = bytes.Clone(src.GetAttributes().GetMd5())
+	for _, k := range filer_pb.S3ContentDigestKeys {
+		if v, found := src.Extended[k]; found {
+			if dst.Extended == nil {
+				dst.Extended = make(map[string][]byte)
+			}
+			dst.Extended[k] = v
+		}
+	}
 }
 
 // takesHandleTime reports whether a merge takes the time the handle sends:
