@@ -18,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -26,6 +27,40 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
+
+type fsckIndexMaster struct {
+	fakeDiscoveryServer
+	topology *master_pb.TopologyInfo
+}
+
+func (m *fsckIndexMaster) VolumeList(context.Context, *master_pb.VolumeListRequest) (*master_pb.VolumeListResponse, error) {
+	return &master_pb.VolumeListResponse{TopologyInfo: m.topology}, nil
+}
+
+// Run with -race to catch collectors sharing the command's error variable.
+func TestVolumeFsckConcurrentIndexCollectionError(t *testing.T) {
+	failed := &trimTestVolumeServer{}
+	failed.gone.Store(true)
+	badNode := startConfigureReplicationTestVolumeServer(t, failed, 7)
+	var sentIndex atomic.Bool
+	healthy := &trimTestVolumeServer{afterIndex: func() { sentIndex.Store(true) }}
+	goodNode := startConfigureReplicationTestVolumeServer(t, healthy, 8)
+	_, topology := configureReplicationTestEnv(badNode, goodNode)
+	master := &fsckIndexMaster{topology: topology}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	env, cancel := discoveryEnv(master.leader, 3*time.Second)
+	defer cancel()
+	env.SetNoLock(true)
+	env.option.FilerAddress = newFsDuTestCommandEnv(t, newFsDuTestFilerServer()).FilerAddress()
+
+	err := (&commandVolumeFsck{}).Do(nil, env, io.Discard)
+	if !sentIndex.Load() {
+		t.Fatal("volume 8 did not send its index")
+	}
+	if err == nil || !strings.Contains(err.Error(), "volume 7 on "+badNode.Id) || !strings.Contains(err.Error(), "volume not found") {
+		t.Fatalf("expected the index error from volume 7 on %s, got %v", badNode.Id, err)
+	}
+}
 
 func TestVolumeFsckCanPurgeDirectory(t *testing.T) {
 	testCases := []struct {
