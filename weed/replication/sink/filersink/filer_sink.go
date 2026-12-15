@@ -508,6 +508,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 			}
 			return true, fs.onReplicateChunkError(targetKey, newEntry, err)
 		}
+		takeSourceChunkSizes(existingEntry.GetChunks(), newEntry.GetChunks())
 		existingEntry.Chunks = append(existingEntry.GetChunks(), replicatedChunks...)
 		existingEntry.Attributes = newEntry.Attributes
 		existingEntry.Extended = newEntry.Extended
@@ -551,7 +552,37 @@ func compareChunks(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunc
 	newChunks = append(newChunks, filer.DoMinusChunks(bData, aData)...)
 	newChunks = append(newChunks, filer.DoMinusChunks(bMeta, aMeta)...)
 
+	// A truncate that goes through a manifest replaces it by the chunks it
+	// held. Both versions hold those, but the destination has them only in its
+	// copy of the deleted manifest.
+	unpacked := filer.DoMinusChunks(dataChunks(newEntry.GetChunks()), dataChunks(oldEntry.GetChunks()))
+	newChunks = append(newChunks, filer.DoMinusChunks(unpacked, newChunks)...)
+
 	return
+}
+
+func dataChunks(chunks []*filer_pb.FileChunk) (data []*filer_pb.FileChunk) {
+	for _, chunk := range chunks {
+		if !chunk.IsChunkManifest {
+			data = append(data, chunk)
+		}
+	}
+	return data
+}
+
+// takeSourceChunkSizes gives the destination's copies the sizes the source's
+// chunks have now. A truncate shortens a chunk and keeps its file id, so the
+// diff by file id does not see it, and the cut bytes stayed in the copy.
+func takeSourceChunkSizes(existing, sourceChunks []*filer_pb.FileChunk) {
+	sizes := make(map[string]uint64, len(sourceChunks))
+	for _, chunk := range sourceChunks {
+		sizes[filer.ChunkIdentity(chunk.GetFileIdString())] = chunk.Size
+	}
+	for _, chunk := range existing {
+		if size, found := sizes[filer.ChunkIdentity(chunk.GetSourceFileId())]; found {
+			chunk.Size = size
+		}
+	}
 }
 
 // getEntryMtimeNs returns the mtime at full nanosecond precision so versions
@@ -838,8 +869,8 @@ func destinationSatisfiesSource(existing, incoming *filer_pb.Entry) bool {
 			return false // a provably-older destination holds a superseded backup chunk
 		}
 	}
-	if filer.ETag(existing) == filer.ETag(incoming) {
-		return true // identical content
+	if filer.FileSize(existing) == filer.FileSize(incoming) && filer.ETag(existing) == filer.ETag(incoming) {
+		return true // identical content; a truncate alone leaves the chunk ETags as they were
 	}
 	return exNs >= inNs // equal mtime → keep (deferred); strictly older → re-replicate
 }
