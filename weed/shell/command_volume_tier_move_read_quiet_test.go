@@ -32,6 +32,8 @@ func TestKeepReadQuietVolumes(t *testing.T) {
 		4: {{location: a}},
 		5: {{location: a}},
 		6: {{location: a}},
+		8: {{location: a}},
+		9: {{location: a}},
 	}
 	statuses := make(map[string]*volume_server_pb.VolumeStatusResponse)
 	set := func(loc *location, vid uint32, lastRead, countedSince int64) {
@@ -43,10 +45,12 @@ func TestKeepReadQuietVolumes(t *testing.T) {
 	set(a, 1, daysAgo(31), daysAgo(40)) // read, but before the period
 	set(b, 1, 0, daysAgo(40))           // never read
 	set(a, 2, 0, daysAgo(40))
-	set(b, 2, daysAgo(1), daysAgo(40))  // read on the other replica
-	set(a, 3, 0, daysAgo(10))           // server opened the volume 10 days ago
-	set(a, 4, 0, 0)                     // server does not count reads
-	set(a, 6, daysAgo(30), daysAgo(40)) // last read exactly a period ago
+	set(b, 2, daysAgo(1), daysAgo(40))    // read on the other replica
+	set(a, 3, 0, daysAgo(10))             // server opened the volume 10 days ago
+	set(a, 4, 0, 0)                       // server does not count reads
+	set(a, 6, daysAgo(30), daysAgo(40))   // read in the cutoff second
+	set(a, 8, daysAgo(30)-1, daysAgo(40)) // read a second before it
+	set(a, 9, 0, daysAgo(30))             // server opened the volume in the cutoff second
 	volumeStatus := func(server pb.ServerAddress, vid needle.VolumeId) (*volume_server_pb.VolumeStatusResponse, error) {
 		if status, ok := statuses[fmt.Sprintf("%s/%d", server, vid)]; ok {
 			return status, nil
@@ -55,9 +59,9 @@ func TestKeepReadQuietVolumes(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	got := keepReadQuietVolumes(&out, []needle.VolumeId{1, 2, 3, 4, 5, 6, 7}, replicas, quietPeriod, now, volumeStatus)
+	got := keepReadQuietVolumes(&out, []needle.VolumeId{1, 2, 3, 4, 5, 6, 7, 8, 9}, replicas, quietPeriod, now, volumeStatus)
 
-	if want := []needle.VolumeId{1, 6}; !slices.Equal(got, want) {
+	if want := []needle.VolumeId{1, 8}; !slices.Equal(got, want) {
 		t.Fatalf("read-quiet volumes = %v, want %v; output:\n%s", got, want, out.String())
 	}
 	for _, line := range []string{
@@ -65,8 +69,10 @@ func TestKeepReadQuietVolumes(t *testing.T) {
 		"volume 3 stays: a:8080 has counted reads only since ",
 		"volume 4 stays: a:8080 does not count reads",
 		"volume 5 stays: read status from a:8080: connection refused",
+		"volume 6 stays: read on a:8080 at ",
 		"volume 7 stays: no replica found",
-		"2 of 7 volumes had no client reads for 720h0m0s",
+		"volume 9 stays: a:8080 has counted reads only since ",
+		"2 of 9 volumes had no client reads for 720h0m0s",
 	} {
 		if !strings.Contains(out.String(), line) {
 			t.Errorf("output lacks %q:\n%s", line, out.String())

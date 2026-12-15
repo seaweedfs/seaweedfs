@@ -981,7 +981,8 @@ func keepReadQuietVolumes(writer io.Writer, vids []needle.VolumeId, replicas map
 // readActivity returns why a volume may have been read within quietPeriod, or
 // "" when no replica was. A server counts reads in memory from when it opened
 // the volume, so one that opened it within quietPeriod, does not count reads,
-// or cannot be asked, cannot rule a read out.
+// or cannot be asked, cannot rule a read out. Both times are whole seconds, so
+// the cutoff second itself counts as within the period.
 func readActivity(vid needle.VolumeId, replicas []*VolumeReplica, quietPeriod time.Duration, now time.Time, volumeStatus volumeStatusFunc) string {
 	if len(replicas) == 0 {
 		return "no replica found"
@@ -997,9 +998,9 @@ func readActivity(vid needle.VolumeId, replicas []*VolumeReplica, quietPeriod ti
 		switch {
 		case countedSince == 0:
 			return fmt.Sprintf("%s does not count reads", server)
-		case lastRead > quietSince:
+		case lastRead >= quietSince:
 			return fmt.Sprintf("read on %s at %s", server, time.Unix(lastRead, 0).UTC().Format(time.RFC3339))
-		case countedSince > quietSince:
+		case countedSince >= quietSince:
 			return fmt.Sprintf("%s has counted reads only since %s", server, time.Unix(countedSince, 0).UTC().Format(time.RFC3339))
 		}
 	}
