@@ -284,10 +284,12 @@ func isPageUploadError(err error) bool {
 
 // overQuotaCut is a truncate made through a handle while over quota, which
 // had no other unstored change: storing it frees space, so its flush runs
-// over quota as long as no write came after it. writes is the handle's
-// pageWrites when the cut was made.
+// over quota as long as no write came after it and nothing grew the file.
+// writes is the handle's pageWrites when the cut was made, and size the size
+// it cut to.
 type overQuotaCut struct {
 	writes uint64
+	size   uint64
 }
 
 type overQuotaCutKey struct{}
@@ -304,9 +306,10 @@ func overQuotaCutFrom(ctx context.Context) *overQuotaCut {
 	return cut
 }
 
-// pending reports whether no write reached fh since the cut.
+// pending reports whether no write reached fh since the cut and no fallocate
+// grew it.
 func (c *overQuotaCut) pending(fh *FileHandle) bool {
-	return c != nil && fh.pageWrites.Load() == c.writes && !fh.dirtyPages.HasPendingUploads()
+	return c != nil && fh.pageWrites.Load() == c.writes && filer.FileSize(fh.GetEntry().GetEntry()) <= c.size && !fh.dirtyPages.HasPendingUploads()
 }
 
 var errFlushOverQuota = errors.New("a truncate made over quota: more than the cut to store")

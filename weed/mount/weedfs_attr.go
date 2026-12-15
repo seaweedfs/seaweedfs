@@ -317,7 +317,7 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		if includeSize {
 			fh.dirtyContent = true
 			if quotaCut != nil {
-				quotaCut.writes = fh.pageWrites.Load()
+				quotaCut.writes, quotaCut.size = fh.pageWrites.Load(), size
 			}
 		}
 		return fuse.OK

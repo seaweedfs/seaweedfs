@@ -144,12 +144,21 @@ func TestOverQuotaCutFlushStoresOnlyTheCut(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		entry  *filer_pb.Entry
-		change func(fh *FileHandle)
+		change func(wfs *WFS, fh *FileHandle)
 		want   fuse.Status
 	}{
-		{"the cut alone, overlapping chunks", overlapping, func(*FileHandle) {}, fuse.OK},
-		{"the cut alone, more chunks than a manifest batch", many, func(*FileHandle) {}, fuse.OK},
-		{"a write after the cut", overlapping, func(fh *FileHandle) { fh.pageWrites.Add(1) }, fuse.Status(syscall.ENOSPC)},
+		{"the cut alone, overlapping chunks", overlapping, func(*WFS, *FileHandle) {}, fuse.OK},
+		{"the cut alone, more chunks than a manifest batch", many, func(*WFS, *FileHandle) {}, fuse.OK},
+		{"a write after the cut", overlapping, func(_ *WFS, fh *FileHandle) { fh.pageWrites.Add(1) }, fuse.Status(syscall.ENOSPC)},
+		{"a fallocate after the cut, back under quota for it", overlapping, func(wfs *WFS, fh *FileHandle) {
+			wfs.IsOverQuota = false
+			defer func() { wfs.IsOverQuota = true }()
+			in := &fuse.FallocateIn{Fh: uint64(fh.fh), Length: 4096}
+			in.NodeId = 42
+			if got := wfs.Fallocate(nil, in); got != fuse.OK {
+				t.Fatalf("Fallocate: %v", got)
+			}
+		}, fuse.Status(syscall.ENOSPC)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// the handle as a cut left it; the filer still has the size before
@@ -158,8 +167,8 @@ func TestOverQuotaCutFlushStoresOnlyTheCut(t *testing.T) {
 			wfs, fh, fake := overQuotaHandle(t, true, before)
 			fh.SetEntry(proto.Clone(tc.entry).(*filer_pb.Entry))
 			fh.dirtyMetadata, fh.dirtyContent = true, true
-			cut := &overQuotaCut{writes: fh.pageWrites.Load()}
-			tc.change(fh)
+			cut := &overQuotaCut{writes: fh.pageWrites.Load(), size: filer.FileSize(tc.entry)}
+			tc.change(wfs, fh)
 			start := time.Now()
 			got := wfs.doFlush(withOverQuotaCut(context.Background(), cut), fh, 0, 0, false, metadataFlushTimeout)
 			// a retried refusal would wait 1s, 2s and 4s first
