@@ -578,14 +578,14 @@ func dataChunks(chunks []*filer_pb.FileChunk) (data []*filer_pb.FileChunk) {
 func takeSourceChunkSizes(existing, sourceChunks []*filer_pb.FileChunk) {
 	sizes := make(map[string]uint64, 2*len(sourceChunks))
 	for _, chunk := range sourceChunks {
-		for _, id := range []string{chunk.GetFileIdString(), chunk.GetSourceFileId()} {
+		for _, id := range []string{chunk.GetFileIdString(), chunk.GetSourceFileIdString()} {
 			if id != "" {
 				sizes[filer.ChunkIdentity(id)] = chunk.Size
 			}
 		}
 	}
 	for _, chunk := range existing {
-		for _, id := range []string{chunk.GetSourceFileId(), chunk.GetFileIdString()} {
+		for _, id := range []string{chunk.GetSourceFileIdString(), chunk.GetFileIdString()} {
 			if size, found := sizes[filer.ChunkIdentity(id)]; id != "" && found {
 				chunk.Size = size
 				break

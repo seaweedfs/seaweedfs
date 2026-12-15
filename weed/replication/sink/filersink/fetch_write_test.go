@@ -1764,9 +1764,12 @@ func TestUpdateEntryShortensOriginalOfTruncatedCopy(t *testing.T) {
 	entry := func(mtime int64, size uint64, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
 		return &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileSize: size}, Chunks: chunks}
 	}
-	before := entry(100, 10, &filer_pb.FileChunk{FileId: "7,0c1", SourceFileId: "5,0b1", Size: 10})
-	after := entry(200, 3, &filer_pb.FileChunk{FileId: "7,0c1", SourceFileId: "5,0b1", Size: 3})
-	existing := entry(100, 10, &filer_pb.FileChunk{FileId: "5,0b1", Size: 10})
+	before := entry(100, 10, &filer_pb.FileChunk{FileId: "7,01637037d6", SourceFileId: "5,02637037d6", Size: 10})
+	after := entry(200, 3, &filer_pb.FileChunk{FileId: "7,01637037d6", SourceFileId: "5,02637037d6", Size: 3})
+	// the source's store hands events the ids in their serialized form
+	filer_pb.BeforeEntrySerialization(before.Chunks)
+	filer_pb.BeforeEntrySerialization(after.Chunks)
+	existing := entry(100, 10, &filer_pb.FileChunk{FileId: "5,02637037d6", Size: 10})
 	filerSrc := startSourceFilerServer(t, &sourceFilerServer{entry: after})
 	dst, dstAddr := startRecordingFiler(t, existing)
 	fs := &FilerSink{
