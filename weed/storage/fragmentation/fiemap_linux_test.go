@@ -42,7 +42,7 @@ func TestFileExtents(t *testing.T) {
 	if covered < size || extents[0].Logical != 0 {
 		t.Fatalf("extents %+v cover %d bytes, want %d from 0", extents, covered, size)
 	}
-	if Pieces(Merge(extents), 0, size) < 1 {
-		t.Fatalf("no pieces for the written range: %+v", extents)
+	if n, ok := Pieces(Merge(extents), 0, size); n < 1 || !ok {
+		t.Fatalf("written range not covered: %d pieces, %+v", n, extents)
 	}
 }

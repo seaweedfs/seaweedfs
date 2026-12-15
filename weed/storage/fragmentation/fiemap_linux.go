@@ -9,10 +9,11 @@ import (
 )
 
 const (
-	fsIocFiemap      = 0xC020660B
-	fiemapFlagSync   = 0x1
-	fiemapExtentLast = 0x1
-	fiemapBatch      = 256
+	fsIocFiemap         = 0xC020660B
+	fiemapFlagSync      = 0x1
+	fiemapExtentLast    = 0x1
+	fiemapExtentEncoded = 0x8
+	fiemapBatch         = 256
 )
 
 type fiemapExtent struct {
@@ -52,6 +53,9 @@ func FileExtents(f *os.File) ([]Extent, error) {
 			return out, nil
 		}
 		for _, e := range req.extents[:req.mappedExtents] {
+			if e.flags&fiemapExtentEncoded != 0 {
+				return nil, ErrEncoded
+			}
 			out = append(out, Extent{Logical: int64(e.logical), Physical: int64(e.physical), Length: int64(e.length)})
 			if e.flags&fiemapExtentLast != 0 {
 				return out, nil

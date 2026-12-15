@@ -9,7 +9,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 )
 
-// Measure maps every live needle in idxPath onto the extents of datPath.
+// Measure maps every live needle in idxPath onto the extents of datPath. A
+// needle the extents do not cover, as when a compaction swaps the files
+// mid-scan, is counted as Unmapped.
 func Measure(datPath, idxPath string) (*Report, error) {
 	dat, err := os.Open(datPath)
 	if err != nil {
@@ -20,12 +22,6 @@ func Measure(datPath, idxPath string) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	extents, err := FileExtents(dat)
-	if err != nil {
-		return nil, err
-	}
-	merged := Merge(extents)
-
 	idx, err := os.Open(idxPath)
 	if err != nil {
 		return nil, err
@@ -36,6 +32,12 @@ func Measure(datPath, idxPath string) (*Report, error) {
 	if err := nm.LoadFromReaderAt(idx); err != nil {
 		return nil, err
 	}
+	// After the .idx, so every needle it lists is already in the .dat.
+	extents, err := FileExtents(dat)
+	if err != nil {
+		return nil, err
+	}
+	merged := Merge(extents)
 	r := &Report{Extents: len(extents), Pieces: len(merged)}
 	err = nm.AscendingVisit(func(nv needle_map.NeedleValue) error {
 		r.Add(merged, nv.Offset.ToActualOffset(), needle.GetActualSize(nv.Size, sb.Version))

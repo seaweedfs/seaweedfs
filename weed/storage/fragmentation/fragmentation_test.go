@@ -37,16 +37,19 @@ func TestPieces(t *testing.T) {
 		name      string
 		off, size int64
 		want      int
+		covered   bool
 	}{
-		{"inside", 1 * mib, 2 * mib, 1},
-		{"ends at a break", 6 * mib, 2 * mib, 1},
-		{"straddles one break", 7 * mib, 2 * mib, 2},
-		{"straddles two breaks", 7 * mib, 6 * mib, 3},
-		{"starts at a break", 8 * mib, 4 * mib, 1},
-		{"past the end", 20 * mib, mib, 0},
+		{"inside", 1 * mib, 2 * mib, 1, true},
+		{"ends at a break", 6 * mib, 2 * mib, 1, true},
+		{"straddles one break", 7 * mib, 2 * mib, 2, true},
+		{"straddles two breaks", 7 * mib, 6 * mib, 3, true},
+		{"starts at a break", 8 * mib, 4 * mib, 1, true},
+		{"runs past the end", 15 * mib, 2 * mib, 1, false},
+		{"past the end", 20 * mib, mib, 0, false},
 	} {
-		if got := Pieces(merged, c.off, c.size); got != c.want {
-			t.Errorf("%s: Pieces(%d, %d) = %d, want %d", c.name, c.off, c.size, got, c.want)
+		got, covered := Pieces(merged, c.off, c.size)
+		if got != c.want || covered != c.covered {
+			t.Errorf("%s: Pieces(%d, %d) = %d, %v, want %d, %v", c.name, c.off, c.size, got, covered, c.want, c.covered)
 		}
 	}
 }
@@ -62,8 +65,9 @@ func TestReport(t *testing.T) {
 	r.Add(merged, 0, 2*mib)
 	r.Add(merged, 6*mib, 4*mib)
 	r.Add(merged, 6*mib, 12*mib)
-	if r.LiveNeedles != 4 || r.LiveBytes != 19*mib {
-		t.Fatalf("live = %d/%d", r.LiveNeedles, r.LiveBytes)
+	r.Add(merged, 23*mib, 2*mib)
+	if r.LiveNeedles != 4 || r.LiveBytes != 19*mib || r.Unmapped != 1 {
+		t.Fatalf("live = %d/%d, unmapped %d", r.LiveNeedles, r.LiveBytes, r.Unmapped)
 	}
 	if r.LargeNeedles != 3 || r.FragmentedLarge != 2 || r.LargeBreaks != 3 || r.MaxBreaks != 2 {
 		t.Fatalf("report = %+v", r)

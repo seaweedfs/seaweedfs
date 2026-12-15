@@ -8,7 +8,10 @@ import (
 // LargeNeedleSize is the size above which a needle's breaks are reported.
 const LargeNeedleSize = 1 << 20
 
-var ErrUnsupported = errors.New("FIEMAP is not supported on this platform or filesystem")
+var (
+	ErrUnsupported = errors.New("FIEMAP is not supported on this platform or filesystem")
+	ErrEncoded     = errors.New("the .dat has compressed or encoded extents, whose physical size FIEMAP does not report")
+)
 
 // Extent maps a logical byte range of a file onto the disk.
 type Extent struct {
@@ -33,23 +36,28 @@ func Merge(extents []Extent) []Extent {
 	return out
 }
 
-// Pieces counts the merged extents that overlap [off, off+size). A range
-// that no extent covers, such as a hole, counts as zero pieces.
-func Pieces(merged []Extent, off, size int64) int {
+// Pieces counts the merged extents that overlap [off, off+size), and whether
+// they reach both ends of it.
+func Pieces(merged []Extent, off, size int64) (n int, covered bool) {
 	end := off + size
 	i := sort.Search(len(merged), func(i int) bool {
 		return merged[i].Logical+merged[i].Length > off
 	})
-	n := 0
+	first := i
 	for ; i < len(merged) && merged[i].Logical < end; i++ {
 		n++
 	}
-	return n
+	if n == 0 {
+		return 0, false
+	}
+	last := merged[i-1]
+	return n, merged[first].Logical <= off && last.Logical+last.Length >= end
 }
 
 type Report struct {
 	Extents         int
 	Pieces          int
+	Unmapped        int64
 	LiveNeedles     int64
 	LiveBytes       int64
 	LargeNeedles    int64
@@ -59,7 +67,13 @@ type Report struct {
 	MaxBreaks       int
 }
 
+// Add counts a needle; one the extents do not cover counts as Unmapped only.
 func (r *Report) Add(merged []Extent, off, size int64) {
+	pieces, covered := Pieces(merged, off, size)
+	if !covered {
+		r.Unmapped++
+		return
+	}
 	r.LiveNeedles++
 	r.LiveBytes += size
 	if size <= LargeNeedleSize {
@@ -67,7 +81,7 @@ func (r *Report) Add(merged []Extent, off, size int64) {
 	}
 	r.LargeNeedles++
 	r.LargeBytes += size
-	breaks := Pieces(merged, off, size) - 1
+	breaks := pieces - 1
 	if breaks <= 0 {
 		return
 	}

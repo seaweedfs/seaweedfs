@@ -57,5 +57,9 @@ func runFragmentation(cmd *Command, args []string) bool {
 	fmt.Printf("needles > 1 MiB:       %d, %s\n", r.LargeNeedles, util.BytesToHumanReadable(uint64(r.LargeBytes)))
 	fmt.Printf("  split on disk:       %d (%.2f%%)\n", r.FragmentedLarge, 100*r.FragmentedShare())
 	fmt.Printf("  breaks per needle:   mean %.3f, max %d\n", r.MeanBreaks(), r.MaxBreaks)
+	if r.Unmapped > 0 {
+		fmt.Printf("not on disk:           %d needles in the .idx past the .dat extents; the volume changed during the scan\n", r.Unmapped)
+		SetCommandExitStatus(1)
+	}
 	return true
 }
