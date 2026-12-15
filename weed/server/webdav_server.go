@@ -1205,8 +1205,11 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 				if byCreate {
 					if f.createdEntry {
 						// the placeholder's inode stays with it, even when
-						// it was moved away meanwhile
+						// it was moved away meanwhile: the filer derives a
+						// new one from the path and a later Crtime, and an
+						// entry still at the path keeps its own
 						f.entry.Attributes.Inode = 0
+						f.entry.Attributes.Crtime = max(time.Now().Unix(), f.entry.Attributes.Crtime+1)
 					}
 					// as the create at open would have: the filer decides
 					// under its path lock whether this replaced a file
