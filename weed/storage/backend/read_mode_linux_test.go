@@ -5,6 +5,7 @@ package backend
 import (
 	"bytes"
 	"io"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -39,7 +40,6 @@ func TestDatReadModesReadTheSameBytes(t *testing.T) {
 			}
 			df := NewDiskFile(f)
 			defer df.Close()
-			df.UseDatReadMode(func() bool { return false })
 			fallbacks := func() (n float64) {
 				for _, reason := range []string{"advise", "open", "unsupported"} {
 					n += testutil.ToFloat64(stats.VolumeServerDatReadFallbackCounter.WithLabelValues(mode, reason))
@@ -47,6 +47,7 @@ func TestDatReadModesReadTheSameBytes(t *testing.T) {
 				return
 			}
 			before := fallbacks()
+			df.UseDatReadMode(func() bool { return false })
 
 			rng := rand.New(rand.NewSource(4))
 			spans := [][2]int64{{0, size}, {size - 1, 1}, {size - 100, 4096}, {size, 10}, {4095, 2}}
@@ -62,6 +63,13 @@ func TestDatReadModesReadTheSameBytes(t *testing.T) {
 				}
 				if !bytes.Equal(p[:n], data[s[0]:s[0]+want]) {
 					t.Fatalf("ReadAt(off=%d, len=%d) returned wrong bytes", s[0], s[1])
+				}
+			}
+
+			// Bad offsets fail without disabling the mode.
+			for _, off := range []int64{-1, math.MaxInt64} {
+				if _, err := df.ReadAt(make([]byte, 2), off); err == nil {
+					t.Fatalf("ReadAt(off=%d) succeeded", off)
 				}
 			}
 

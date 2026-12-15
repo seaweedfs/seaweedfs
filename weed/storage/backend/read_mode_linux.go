@@ -22,7 +22,7 @@ func openDirect(name string) (*os.File, error) {
 }
 
 func modeUnsupported(err error) bool {
-	return errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL)
+	return errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS)
 }
 
 // pread runs fn on f's descriptor, holding it open for the call, and retries EINTR.
