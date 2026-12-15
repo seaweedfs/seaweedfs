@@ -96,6 +96,7 @@ type Option struct {
 	VolumeServerAccess   string // how to access volume servers
 	SSES3Reader          *SSES3Reader
 	SSES3CSIWrite        bool
+	SSES3Incremental     bool
 	Cipher               bool // whether encrypt data on volume server
 	UidGidMapper         *meta_cache.UidGidMapper
 	IncludeSystemEntries bool

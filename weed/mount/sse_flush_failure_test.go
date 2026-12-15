@@ -54,8 +54,11 @@ func TestCSISSEFlushRecovery(t *testing.T) {
 				if fh.hasDirtySSEStage() || fh.entry.Entry.Attributes.FileSize != before.Attributes.FileSize {
 					t.Fatal("a concurrent reopen would see abandoned staged data")
 				}
+				if got := f.stored(path); got == nil || got.Attributes.FileSize != before.Attributes.FileSize || got.CommitTsNs != before.CommitTsNs {
+					t.Fatal("empty create changed before the last close")
+				}
 				w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
-				if got := f.stored(path); got.Attributes.FileSize != before.Attributes.FileSize || got.CommitTsNs != before.CommitTsNs || g.postCalls.Load() != 0 {
+				if f.stored(path) != nil || f.deletes != 1 || g.postCalls.Load() != 0 {
 					t.Fatal("partial file was published")
 				}
 				return
@@ -556,7 +559,8 @@ func checkCSILatePublicationQuota(t *testing.T, resize bool) {
 }
 
 func TestCSISSELostShrinkKeepsEarlierUploadCharged(t *testing.T) {
-	// Each close charges the 3 bytes the unconfirmed upload sent, not the
+	// Only a successful rollback rules out a late commit. Otherwise keep
+	// the 3 bytes the unconfirmed upload sent charged, excluding the
 	// 3 bytes appended after it that no request carried.
 	for name, afterAppend := range map[string]func(*testing.T, *WFS, *csiSSETestFiler, *fakeSSES3Gateway, *FileHandle){
 		"lost shrink": func(t *testing.T, w *WFS, f *csiSSETestFiler, g *fakeSSES3Gateway, fh *FileHandle) {
@@ -573,31 +577,45 @@ func TestCSISSELostShrinkKeepsEarlierUploadCharged(t *testing.T) {
 			g.mu.Unlock()
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			w, f, g, fh, in := newSSEHandle(t)
-			w.option.Quota = 32
-			if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
-				t.Fatal(st)
-			}
-			g.mu.Lock()
-			g.failPUT = http.StatusServiceUnavailable
-			g.mu.Unlock()
-			if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st == fuse.OK || len(fh.sseStage.priorIDs) != 1 {
-				t.Fatalf("flush = %v, unconfirmed publication not remembered", st)
-			}
-			in.Offset = 3
-			if _, st := w.Write(nil, &in, []byte("def")); st != fuse.OK {
-				t.Fatal(st)
-			}
-			afterAppend(t, w, f, g, fh)
-			w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
-			w.quotaMu.Lock()
-			pending, published := w.ssePendingQuota, w.ssePublishedQuota
-			w.quotaMu.Unlock()
-			if pending != 0 || published != 3 {
-				t.Fatalf("pending %d, published %d: want 0 and the earlier upload's 3 bytes", pending, published)
-			}
-		})
+		for _, refused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/refuseRollback=%t", name, refused), func(t *testing.T) {
+				w, f, g, fh, in := newSSEHandle(t)
+				w.option.Quota = 32
+				if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+					t.Fatal(st)
+				}
+				g.mu.Lock()
+				g.failPUT = http.StatusServiceUnavailable
+				g.mu.Unlock()
+				if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st == fuse.OK || len(fh.sseStage.priorIDs) != 1 {
+					t.Fatalf("flush = %v, unconfirmed publication not remembered", st)
+				}
+				in.Offset = 3
+				if _, st := w.Write(nil, &in, []byte("def")); st != fuse.OK {
+					t.Fatal(st)
+				}
+				afterAppend(t, w, f, g, fh)
+				path := fh.FullPath()
+				before := f.stored(path)
+				f.refuseRollback.Store(refused)
+				w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+				var want int64
+				if refused {
+					if !proto.Equal(before, f.stored(path)) || f.deletes != 0 {
+						t.Fatal("fell back to an unconditional delete")
+					}
+					want = 3
+				} else if f.stored(path) != nil || f.deletes != 1 {
+					t.Fatal("abandoned create was not rolled back")
+				}
+				w.quotaMu.Lock()
+				pending, published := w.ssePendingQuota, w.ssePublishedQuota
+				w.quotaMu.Unlock()
+				if pending != 0 || published != want {
+					t.Fatalf("pending %d, published %d: want 0 and %d", pending, published, want)
+				}
+			})
+		}
 	}
 }
 

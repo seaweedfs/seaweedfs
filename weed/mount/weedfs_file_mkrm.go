@@ -171,7 +171,9 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 
 	if wfs.option.SSES3CSIWrite {
 		if code := wfs.resizeCSIAtRevision(ctx, fileHandle, 0, placeholder, ""); code != fuse.OK {
-			wfs.rollbackFailedSSECreate(dirFullPath, entryFullPath, name, inode, openFh, placeholder)
+			wfs.deleteSSEPlaceholder(entryFullPath, inode, placeholder)
+			wfs.ReleaseHandle(openFh)
+			wfs.Forget(inode, 1)
 			return code
 		}
 		wfs.outputHandleEntry(&out.EntryOut, inode, fileHandle)
@@ -187,13 +189,13 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 
 // Delete only the acknowledged placeholder. The filer compares and deletes it
 // under the same object lock as the gateway's conditional publication.
-func (wfs *WFS) rollbackFailedSSECreate(dirFullPath, entryFullPath util.FullPath, name string, inode uint64, openFh FileHandleId, placeholder *filer_pb.Entry) {
-	defer wfs.Forget(inode, 1)
-	defer wfs.ReleaseHandle(openFh)
-	if placeholder.GetCommitTsNs() == 0 {
+func (wfs *WFS) deleteSSEPlaceholder(entryFullPath util.FullPath, inode uint64, placeholder *filer_pb.Entry) bool {
+	dir, name := entryFullPath.DirAndName()
+	dirFullPath := util.FullPath(dir)
+	if placeholder.GetCommitTsNs() == 0 || filer.FileSize(placeholder) != 0 {
 		// A filer without a revision cannot distinguish an identical re-create.
 		wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -213,16 +215,17 @@ func (wfs *WFS) rollbackFailedSSECreate(dirFullPath, entryFullPath util.FullPath
 	})
 	if err != nil || resp == nil || resp.GetErrorCode() != filer_pb.FilerError_OK || resp.GetError() != "" {
 		wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
-	} else {
-		if wfs.metaCache != nil {
-			event := metadataDeleteEvent(string(dirFullPath), name, false)
-			event.TsNs = resp.GetLogTsNs()
-			if err := wfs.applyLocalMetadataEvent(ctx, event); err != nil {
-				wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
-			}
-		}
-		wfs.inodeToPath.RemovePathOf(inode, entryFullPath)
+		return false
 	}
+	if wfs.metaCache != nil {
+		event := metadataDeleteEvent(dir, name, false)
+		event.TsNs = resp.GetLogTsNs()
+		if err := wfs.applyLocalMetadataEvent(ctx, event); err != nil {
+			wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
+		}
+	}
+	wfs.inodeToPath.RemovePathOf(inode, entryFullPath)
+	return true
 }
 
 // createHandleVisible runs as soon as Create's handle can be found by other
@@ -418,7 +421,13 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	// and are marked only once the entry is gone: a flush skipped as unlinked
 	// before a delete the filer then refused loses its writes, and a close
 	// takes the handle with it.
-	markDeleted, unlockHandle := wfs.lockHandleForDelete(markedInode)
+	markDeleted, unlockHandle, openHandle := wfs.lockHandleForDelete(markedInode)
+	if wfs.option.SSES3Incremental {
+		if err := openHandle.materializeBeforeDelete(context.Background()); err != nil {
+			unlockHandle()
+			return csiEncryptedWriteError(err)
+		}
+	}
 	resp, err := wfs.streamDeleteEntry(context.Background(), deleteReq)
 	if err != nil {
 		unlockHandle()
@@ -686,6 +695,17 @@ func (wfs *WFS) markHandleDeleted(inode uint64) uint64 {
 	return epoch
 }
 
+// The caller holds the handle lock. An open descriptor must retain its
+// clean bytes after an unlink or a rename that replaces its name.
+func (fh *FileHandle) materializeBeforeDelete(ctx context.Context) error {
+	if fh == nil {
+		return nil
+	}
+	fh.entryLock.Lock()
+	defer fh.entryLock.Unlock()
+	return fh.sseStage.materialize(ctx)
+}
+
 // handleDeleted reads the unlink mark under the handle's lock, which Unlink
 // sets it under while the delete is in flight.
 func (wfs *WFS) handleDeleted(fh *FileHandle) bool {
@@ -697,10 +717,10 @@ func (wfs *WFS) handleDeleted(fh *FileHandle) bool {
 // lockHandleForDelete holds the flush lock of the inode's open handle over a
 // delete whose outcome is not known yet. mark flags the handle as
 // markHandleDeleted does, without taking the lock again.
-func (wfs *WFS) lockHandleForDelete(inode uint64) (mark func() uint64, unlock func()) {
+func (wfs *WFS) lockHandleForDelete(inode uint64) (mark func() uint64, unlock func(), handle *FileHandle) {
 	fh, found := wfs.fhMap.FindFileHandle(inode)
 	if !found {
-		return func() uint64 { return 0 }, func() {}
+		return func() uint64 { return 0 }, func() {}, nil
 	}
 	fhActiveLock := wfs.fhLockTable.AcquireLock("Unlink", fh.fh, util.ExclusiveLock)
 	return func() uint64 {
@@ -710,7 +730,7 @@ func (wfs *WFS) lockHandleForDelete(inode uint64) (mark func() uint64, unlock fu
 			return fh.deleteEpoch
 		}, func() {
 			wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-		}
+		}, fh
 }
 
 // markHandleReplaced marks the handle of a file another mount's rename

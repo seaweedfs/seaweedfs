@@ -57,7 +57,8 @@ type FileHandle struct {
 	dirtyContent          bool
 	dirtyPages            *PageWriter
 	sseStage              *sseCSIStage
-	sseWriteErr           fuse.Status // protected by the active handle lock
+	sseCreate             *sseEmptyCreate // original empty publication, under the active handle lock
+	sseWriteErr           fuse.Status     // protected by the active handle lock
 	reader                *filer.ChunkReadAt
 	contentType           string
 	asyncFlushPending     bool   // set in writebackCache mode to defer flush to Release
@@ -593,6 +594,7 @@ func (fh *FileHandle) setAuthoritativeBase(base *filer_pb.Entry) {
 // acknowledged. The caller holds the handle's lock, or has not exposed the
 // handle yet.
 func (fh *FileHandle) installCreated(entry *filer_pb.Entry, deferred bool) {
+	fh.sseCreate = nil
 	fh.dirtyMetadata = deferred
 	if deferred {
 		// A local placeholder, not an acknowledged filer base.
@@ -702,7 +704,7 @@ func (fh *FileHandle) ReleaseHandle() {
 		glog.V(1).Infof("DLM lock released for inode %d", fh.inode)
 	}
 
-	if fh.sseStage != nil {
+	if fh.sseStage != nil || fh.sseCreate != nil {
 		fh.wfs.dropCSIStageLocked(fh)
 	}
 	if fh.entryChunkGroup != nil {

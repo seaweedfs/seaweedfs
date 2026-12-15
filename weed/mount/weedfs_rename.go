@@ -567,7 +567,12 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	glog.V(4).Infof("dir Rename %s => %s", oldPath, newPath)
 
 	// Held before the DLM locks, the order a create below it takes them in.
-	if wfs.option.SSES3CSIWrite || (oldEntry != nil && oldEntry.IsDirectory) {
+	if wfs.option.SSES3Incremental {
+		// Prevent a writer from starting a new partial stage after the
+		// destination has been materialized and before its name is gone.
+		unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "SSE rename", oldPath, newPath)
+		defer unlock()
+	} else if wfs.option.SSES3CSIWrite || (oldEntry != nil && oldEntry.IsDirectory) {
 		defer wfs.lockDirRename(oldPath)()
 	}
 
@@ -717,7 +722,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// makes it. Windows is where this bites: the close carrying the flush runs
 	// after the application's CloseHandle returned, so the flush can land on
 	// top of what the rename just put there.
-	var markTarget func()
+	var replacedInode uint64
 	if in.Flags == RenameEmptyFlag {
 		targetInode, targetMapped := wfs.inodeToPath.GetInode(newPath)
 		if !targetMapped && newEntry != nil && newEntry.Attributes != nil {
@@ -731,7 +736,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			// replaced before a rename the filer then refused loses its
 			// writes, and a close takes the handle with it.
 			wfs.waitForPendingAsyncFlush(context.Background(), targetInode)
-			markTarget = func() { wfs.markHandleDeleted(targetInode) }
+			replacedInode = targetInode
 		}
 	}
 
@@ -753,13 +758,22 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	var failed fuse.Status
 	err := func() error {
 		defer wfs.lockRenamePublication(oldPath, newPath, below...)()
+		if replacedInode != 0 && wfs.option.SSES3Incremental {
+			_, unlock, target := wfs.lockHandleForDelete(replacedInode)
+			err := target.materializeBeforeDelete(ctx)
+			unlock()
+			if err != nil {
+				failed = csiEncryptedWriteError(err)
+				return err
+			}
+		}
 		source := wfs.renameSource(oldPath, mappedSourceInode, oldEntry)
 		err := wfs.doRename(context.Background(), request, oldPath, newPath, source, mappedSourceInode, &newPathLock)
-		if err == nil && markTarget != nil {
+		if err == nil && replacedInode != 0 {
 			// Under the publication locks: a flush of the destination that
 			// waited for the rename sees the mark and leaves the new content
 			// alone; after a refused rename it publishes.
-			markTarget()
+			wfs.markHandleDeleted(replacedInode)
 		}
 		// Also under the locks, so a flush of the source that waited for
 		// them reads the mark this rename left. A refusal moved nothing and
