@@ -189,7 +189,7 @@ func readAligned(read func(buf []byte, off int64) (int, error), p []byte, off in
 		if rerr != nil {
 			return n, rerr
 		}
-		if got < alignedLen && n < len(p) {
+		if got < skip+want && n < len(p) {
 			return n, io.EOF
 		}
 	}

@@ -67,7 +67,8 @@ func TestReadAlignedMatchesData(t *testing.T) {
 	}
 	rng := rand.New(rand.NewSource(2))
 	size := int64(len(data))
-	spans := [][2]int64{{0, size}, {size - 1, 1}, {size - 100, 100}, {size - 100, 4096}, {size, 10}, {directMaxChunk - 3, 10}}
+	spans := [][2]int64{{0, size}, {size - 1, 1}, {size - 100, 100}, {size - 100, 4096}, {size, 10}, {directMaxChunk - 3, 10},
+		{size - directMaxChunk - 10, directMaxChunk + 10}, {size - directMaxChunk - 10, directMaxChunk + 100}}
 	for i := 0; i < 200; i++ {
 		off := rng.Int63n(size)
 		spans = append(spans, [2]int64{off, rng.Int63n(2 * 1024 * 1024)})
