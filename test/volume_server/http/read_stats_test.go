@@ -1,13 +1,16 @@
 package volume_server_http_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
 	"github.com/seaweedfs/seaweedfs/test/volume_server/matrix"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 )
 
@@ -108,5 +111,81 @@ func TestVolumeStatusReportsClientReads(t *testing.T) {
 	}
 	if last := status().GetLastReadAtSecond(); last <= firstRead {
 		t.Fatalf("last read after a 304 = %d, want after %d", last, firstRead)
+	}
+}
+
+// A GET of a chunk manifest reads its chunks too, and each counts on the volume
+// that holds it, also when that volume is on the same server.
+func TestManifestReadCountsTheChunkVolume(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	clusterHarness := framework.StartVolumeCluster(t, matrix.P1())
+	conn, grpcClient := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress())
+	defer conn.Close()
+
+	const manifestVolumeID, chunkVolumeID = uint32(98), uint32(99)
+	framework.AllocateVolume(t, grpcClient, manifestVolumeID, "")
+	framework.AllocateVolume(t, grpcClient, chunkVolumeID, "")
+	lastRead := func(volumeID uint32) int64 {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		resp, err := grpcClient.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: volumeID})
+		if err != nil {
+			t.Fatalf("VolumeStatus %d: %v", volumeID, err)
+		}
+		return resp.GetLastReadAtSecond()
+	}
+
+	client := framework.NewHTTPClient()
+	adminURL := clusterHarness.VolumeAdminURL()
+	chunkFID := framework.NewFileID(chunkVolumeID, 772101, 0x11223344)
+	chunkPayload := []byte("read-stats-manifest-chunk")
+	chunkUpload := framework.UploadBytes(t, client, adminURL, chunkFID, chunkPayload)
+	_ = framework.ReadAllAndClose(t, chunkUpload)
+	if chunkUpload.StatusCode != http.StatusCreated {
+		t.Fatalf("chunk upload expected 201, got %d", chunkUpload.StatusCode)
+	}
+	manifestBytes, err := json.Marshal(&operation.ChunkManifest{
+		Name:   "manifest.bin",
+		Mime:   "application/octet-stream",
+		Size:   int64(len(chunkPayload)),
+		Chunks: []*operation.ChunkInfo{{Fid: chunkFID, Offset: 0, Size: int64(len(chunkPayload))}},
+	})
+	if err != nil {
+		t.Fatalf("marshal chunk manifest: %v", err)
+	}
+	manifestFID := framework.NewFileID(manifestVolumeID, 772102, 0x55667788)
+	manifestUpload, err := http.NewRequest(http.MethodPost, adminURL+"/"+manifestFID+"?cm=true", bytes.NewReader(manifestBytes))
+	if err != nil {
+		t.Fatalf("create manifest upload request: %v", err)
+	}
+	manifestUpload.Header.Set("Content-Type", "application/json")
+	manifestUploadResp := framework.DoRequest(t, client, manifestUpload)
+	_ = framework.ReadAllAndClose(t, manifestUploadResp)
+	if manifestUploadResp.StatusCode != http.StatusCreated {
+		t.Fatalf("manifest upload expected 201, got %d", manifestUploadResp.StatusCode)
+	}
+	// The manifest's chunks are looked up on the master, which learns about a
+	// hand-allocated volume from a heartbeat.
+	if !waitForMasterReplicaCount(t, client, clusterHarness.MasterURL(), chunkVolumeID, 1, 10*time.Second) {
+		t.Fatalf("master did not report volume %d within deadline", chunkVolumeID)
+	}
+	if last := lastRead(chunkVolumeID); last != 0 {
+		t.Fatalf("last read of the chunk volume before any read = %d, want 0", last)
+	}
+
+	read := framework.ReadBytes(t, client, adminURL, manifestFID)
+	body := framework.ReadAllAndClose(t, read)
+	if read.StatusCode != http.StatusOK || string(body) != string(chunkPayload) {
+		t.Fatalf("manifest GET expected 200 %q, got %d %q", chunkPayload, read.StatusCode, body)
+	}
+	if lastRead(manifestVolumeID) == 0 {
+		t.Fatalf("manifest volume %d shows no read after a GET of its manifest", manifestVolumeID)
+	}
+	if lastRead(chunkVolumeID) == 0 {
+		t.Fatalf("chunk volume %d shows no read after a GET of a manifest that reads it", chunkVolumeID)
 	}
 }

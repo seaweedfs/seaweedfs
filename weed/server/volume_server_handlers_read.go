@@ -229,8 +229,7 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 	}
 
 	// glog.V(4).Infoln("volume", volumeId, "reading", n)
-	localVolume := vs.store.GetVolume(volumeId)
-	hasVolume := localVolume != nil
+	hasVolume := vs.store.HasVolume(volumeId)
 	_, hasEcVolume := vs.store.FindEcVolume(volumeId)
 	if !hasVolume && !hasEcVolume {
 		if vs.ReadMode == "local" || r.URL.Query().Get(reqIsProxied) == "true" {
@@ -303,7 +302,11 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if hasVolume && r.Method == http.MethodGet {
-		localVolume.NoteClientRead()
+		// Looked up after the read, so a remount in between credits the
+		// volume that serves it now.
+		if v := vs.store.GetVolume(volumeId); v != nil {
+			v.NoteClientRead()
+		}
 	}
 	if n.LastModified != 0 {
 		w.Header().Set("Last-Modified", time.Unix(int64(n.LastModified), 0).UTC().Format(http.TimeFormat))
