@@ -1073,6 +1073,8 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 	if err = checkCompactedAgainstSnapshot(v.Id, snapshot, copied, expired, unreadable, dstDatSize); err != nil {
 		return err
 	}
+	// The reservation counted needles the copy then skipped as expired or unreadable.
+	backend.TrimPreallocation(dstDatBackend, opts.PreallocateBytes, preallocate)
 	err = newNm.SaveToIdx(opts.destIdxPath)
 	if err != nil {
 		return err

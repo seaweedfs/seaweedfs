@@ -101,3 +101,43 @@ func TestCreateVolumeFileExtentSizeHint(t *testing.T) {
 		t.Fatalf("applied=%v xflags=0x%x extsize=%d", applied, attr.xflags, attr.extsize)
 	}
 }
+
+func TestTrimPreallocationKeepsWrittenAndKeep(t *testing.T) {
+	dir := t.TempDir()
+	const mib = 1 << 20
+	fileName := filepath.Join(dir, "1.cpd")
+	f, err := CreateVolumeFile(fileName, 8*mib, 0)
+	if err != nil {
+		t.Fatalf("CreateVolumeFile: %v", err)
+	}
+	defer f.Close()
+	var fs unix.Statfs_t
+	if err := unix.Statfs(dir, &fs); err == nil && fs.Type == unix.XFS_SUPER_MAGIC {
+		t.Skip("the XFS extent size hint rounds allocation")
+	}
+	allocated := func() int64 {
+		var st syscall.Stat_t
+		if err := syscall.Stat(fileName, &st); err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		return st.Blocks * 512
+	}
+	if allocated() < 8*mib {
+		t.Skipf("fallocate not supported in %s", dir)
+	}
+	if _, err := f.WriteAt(make([]byte, mib), 0); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	TrimPreallocation(f, 3*mib, 8*mib)
+	if got := allocated(); got < 3*mib || got > 4*mib {
+		t.Errorf("after trim keeping 3 MiB: allocated %d", got)
+	}
+	TrimPreallocation(f, 0, 8*mib)
+	if got := allocated(); got < mib || got > 2*mib {
+		t.Errorf("after trim keeping nothing: allocated %d", got)
+	}
+	if size, _, _ := f.GetStat(); size != mib {
+		t.Errorf("size = %d, want %d", size, mib)
+	}
+}
