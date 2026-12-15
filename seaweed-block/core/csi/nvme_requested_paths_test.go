@@ -127,3 +127,47 @@ func TestMountedNVMeReconcileAddsNoPathWithoutNativeMultipath(t *testing.T) {
 		}
 	}
 }
+
+// The rule counts only single-replica portals. A replicated volume stages
+// one path: with one portal it stages with native multipath off, and with
+// several it is refused by the rule that was there before this one
+// (refuseMultipathForReplicated), with the same answer in both modes and
+// before the mode is even read.
+func TestReplicatedNVMeStageDoesNotMeetTheNativeMultipathRule(t *testing.T) {
+	stage := func(off bool, publish map[string]string) (*mockNVMeUtil, error) {
+		mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+		mn.nativeMultipathOff = off
+		_, err := newTestNodeWithNVMe(mi, mn, mm).NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+			VolumeId:          "v1",
+			StagingTargetPath: t.TempDir(),
+			VolumeCapability:  testVolumeCapability(),
+			VolumeContext:     map[string]string{"replicationFactor": "2"},
+			PublishContext:    publish,
+		})
+		return mn, err
+	}
+	one := map[string]string{"protocol": "nvme", "nvmeAddr": "127.0.0.1:4420", "nqn": nvmeSubsysNQN}
+	mn, err := stage(true, one)
+	if err != nil {
+		t.Fatalf("a replicated volume with one portal and native multipath off: %v, want it staged", err)
+	}
+	if c := connectCalls(mn.calls); len(c) != 1 || mn.nativeMultipathAsked != 0 {
+		t.Fatalf("connect calls %v, mode read %d times; want its one path and no read of the mode", c, mn.nativeMultipathAsked)
+	}
+
+	two := map[string]string{"protocol": "nvme", "nvmeAddrs": "127.0.0.1:4420,127.0.0.1:4421", "nqn": nvmeSubsysNQN}
+	var answers []string
+	for _, off := range []bool{false, true} {
+		mn, err := stage(off, two)
+		if status.Code(err) != codes.FailedPrecondition || strings.Contains(err.Error(), "nvme_core.multipath") {
+			t.Fatalf("a replicated volume with two portals (native multipath off=%t): %v, want the replicated-multipath refusal", off, err)
+		}
+		if c := connectCalls(mn.calls); len(c) != 0 || mn.nativeMultipathAsked != 0 {
+			t.Fatalf("native multipath off=%t: connect calls %v, mode read %d times; want neither", off, c, mn.nativeMultipathAsked)
+		}
+		answers = append(answers, err.Error())
+	}
+	if answers[0] != answers[1] || answers[0] != refuseMultipathForReplicated("2").Error() {
+		t.Fatalf("the answers differ by mode or from the rule's own: %q / %q", answers[0], answers[1])
+	}
+}
