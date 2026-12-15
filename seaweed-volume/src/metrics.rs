@@ -122,6 +122,17 @@ pub static BACKGROUND_CACHE_DROPPED_BYTES: LazyLock<IntCounterVec> = LazyLock::n
     .expect("metric can be created")
 });
 
+pub static DAT_LAYOUT_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "SeaweedFS_volumeServer_dat_layout_failures_total",
+            "Counter of .dat preallocations and extent size hints the filesystem refused.",
+        ),
+        &["op"],
+    )
+    .expect("metric can be created")
+});
+
 /// Vacuuming duration histogram with label `type` (compact/commit).
 pub static VACUUMING_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
     HistogramVec::new(
@@ -475,6 +486,7 @@ pub fn register_metrics() {
             Box::new(VACUUMING_DROPPED_NEEDLES_COUNTER.clone()),
             Box::new(BACKGROUND_READ_BYTES.clone()),
             Box::new(BACKGROUND_CACHE_DROPPED_BYTES.clone()),
+            Box::new(DAT_LAYOUT_FAILURES.clone()),
             Box::new(VOLUME_GAUGE.clone()),
             Box::new(READ_ONLY_VOLUME_GAUGE.clone()),
             Box::new(EC_SHARD_DISK_MISMATCH_GAUGE.clone()),

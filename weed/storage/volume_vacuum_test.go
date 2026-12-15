@@ -1065,6 +1065,36 @@ func TestLoadIdxSnapshotTalliesLiveEntries(t *testing.T) {
 	}
 }
 
+func TestCompactByIndexPreallocatesCompactedSize(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	infos := make([]*needleInfo, 300)
+	for i := 1; i <= len(infos); i++ {
+		doSomeWritesDeletes(i, v, t, infos)
+	}
+	nm := needle_map.NewMemDb()
+	defer nm.Close()
+	if _, err := loadIdxSnapshot(nm, v.FileName(".idx")); err != nil {
+		t.Fatal(err)
+	}
+	want := int64(v.SuperBlock.BlockSize()) + liveDatSize(nm, v.Version())
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	defer v.cleanupCompact()
+	fi, err := os.Stat(v.FileName(".cpd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != want {
+		t.Fatalf(".cpd size %d, preallocation estimate %d", fi.Size(), want)
+	}
+}
+
 func TestCheckCompactedAgainstSnapshot(t *testing.T) {
 	snapshot := liveTally{count: 4, bytes: 400}
 	tests := []struct {
