@@ -19,9 +19,9 @@ import (
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	blockcsi "github.com/seaweedfs/seaweed-block/core/csi"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"github.com/seaweedfs/seaweed-block/internal/buildinfo"
 	"google.golang.org/grpc"
-	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
 
 type flags struct {
@@ -29,6 +29,8 @@ type flags struct {
 	masterAddr                   string
 	nodeID                       string
 	iqnPrefix                    string
+	nqnPrefix                    string
+	stateDir                     string
 	pvcUIDLookup                 bool
 	swBlockVolumeCRNamespace     string
 	stage2Multipath              bool
@@ -50,6 +52,8 @@ func parseFlags(args []string) (flags, error) {
 	fs.StringVar(&f.masterTLS.CA, "master-ca", "", "CA that blockmaster's certificate must verify against")
 	fs.StringVar(&f.nodeID, "node-id", "", "CSI node ID; defaults to hostname")
 	fs.StringVar(&f.iqnPrefix, "iqn-prefix", "iqn.2026-05.io.seaweedfs", "fallback IQN prefix for unstage after plugin restart")
+	fs.StringVar(&f.nqnPrefix, "nqn-prefix", "nqn.2026-05.io.seaweedfs", "fallback NQN prefix for unstage of a volume the node has no record of; must match the master's")
+	fs.StringVar(&f.stateDir, "state-dir", "/var/lib/sw-block-csi", "node-private directory (created 0700; its parent must exist) holding the node's records of staged volumes; must persist across plugin restarts")
 	fs.BoolVar(&f.pvcUIDLookup, "kubernetes-pvc-uid-lookup", false, "opt-in: resolve PVC UID through the in-cluster Kubernetes API before CreateVolume is sent to blockmaster")
 	fs.StringVar(&f.swBlockVolumeCRNamespace, "swblockvolume-cr-namespace", "", "opt-in: create or update SwBlockVolume CR identity objects in this namespace after successful CreateVolume")
 	fs.BoolVar(&f.stage2Multipath, "stage2-multipath", false, "opt-in: consume multiple iSCSI frontend targets as one host multipath device; refused for volumes with replicationFactor other than 1 (unplanned failover may lose completed unflushed writes silently)")
@@ -67,6 +71,9 @@ func parseFlags(args []string) (flags, error) {
 	}
 	if f.endpoint == "" {
 		return flags{}, fmt.Errorf("--endpoint is required")
+	}
+	if f.stateDir == "" {
+		return flags{}, fmt.Errorf("--state-dir must name a directory: the node keeps its records of staged volumes there")
 	}
 	if f.masterAddr == "" && (f.stage2Multipath || f.nvmeReconnectOwner || f.rejectLoopbackPublishTargets || f.pvcUIDLookup || f.swBlockVolumeCRNamespace != "") {
 		return flags{}, fmt.Errorf("--stage2-multipath, --nvme-reconnect-owner, --reject-loopback-publish-targets, --kubernetes-pvc-uid-lookup, and --swblockvolume-cr-namespace require --master")
@@ -177,7 +184,11 @@ func run(f flags) int {
 		}
 	}
 
-	nodeSrv := blockcsi.NewDefaultNodeServerWithLookupAndEventReporter(f.nodeID, f.iqnPrefix, lookup, reporter)
+	nodeSrv := blockcsi.NewDefaultNodeServerWithState(f.nodeID, f.iqnPrefix, f.nqnPrefix, f.stateDir, lookup, reporter)
+	if err := nodeSrv.StateError(); err != nil {
+		// Node operations refuse until the directory is usable.
+		fmt.Fprintln(os.Stderr, "blockcsi: node state directory:", err)
+	}
 	if f.nvmeReconnectOwner {
 		reconnectCtx, cancelReconnect := context.WithCancel(context.Background())
 		defer cancelReconnect()

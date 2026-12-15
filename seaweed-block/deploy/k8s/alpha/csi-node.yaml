@@ -37,6 +37,7 @@ spec:
             - "--endpoint=unix:///csi/csi.sock"
             - "--master=$(BLOCKMASTER_ADDR)"
             - "--node-id=$(NODE_NAME)"
+            - "--state-dir=/var/lib/sw-block-csi"
             - "--master-tls-cert=/etc/sw-block/master-tls/tls.crt"
             - "--master-tls-key=/etc/sw-block/master-tls/tls.key"
             - "--master-ca=/etc/sw-block/master-tls/ca.crt"
@@ -58,6 +59,10 @@ spec:
             - name: kubelet-dir
               mountPath: /var/lib/kubelet
               mountPropagation: Bidirectional
+            # The node's records of staged volumes; a hostPath so they
+            # survive plugin restarts.
+            - name: node-state
+              mountPath: /var/lib/sw-block-csi
             - name: dev
               mountPath: /dev
             - name: iscsi-dir
@@ -87,6 +92,10 @@ spec:
           hostPath:
             path: /var/lib/kubelet
             type: Directory
+        - name: node-state
+          hostPath:
+            path: /var/lib/sw-block-csi
+            type: DirectoryOrCreate
         - name: dev
           hostPath:
             path: /dev

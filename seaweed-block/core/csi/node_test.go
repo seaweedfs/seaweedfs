@@ -110,6 +110,8 @@ type mockMountUtil struct {
 	mounted           map[string]bool
 	deviceMounts      map[string][]string // device -> where it is already mounted
 	deviceMountsErr   error
+	mountedTargets    map[string][2]string // mount target -> {transport, IQN or NQN}
+	mountedTargetErr  error
 	calls             []string
 }
 
@@ -408,8 +410,8 @@ func TestNodeStage_RefreshesPublishTargetFromMasterLookup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NodeStageVolume: %v", err)
 	}
-	if got := readTargetFile(staging); got != "iqn.2026-05.example.v3:v1-r2" {
-		t.Fatalf("target file=%q want refreshed promoted target", got)
+	if got := ns.staged["v1"].iqn; got != "iqn.2026-05.example.v3:v1-r2" {
+		t.Fatalf("staged target=%q want refreshed promoted target", got)
 	}
 	if got := ns.staged["v1"].iscsiAddr; got != "127.0.0.1:3261" {
 		t.Fatalf("staged portal=%q want refreshed promoted portal", got)
@@ -589,8 +591,8 @@ func TestNodeStage_MultipathISCSILoginsAllPathsAndMountsMultipathDevice(t *testi
 	if got := strings.Join(info.iscsiAddrs, ","); got != "127.0.0.1:3260,127.0.0.1:3261" {
 		t.Fatalf("staged portals=%q", got)
 	}
-	if got := readTargetFile(staging); got != "iqn.2026-05.example.v3:v1" {
-		t.Fatalf("target file=%q", got)
+	if got := ns.staged["v1"].iqn; got != "iqn.2026-05.example.v3:v1" {
+		t.Fatalf("staged target=%q", got)
 	}
 }
 
@@ -758,7 +760,7 @@ func TestNodeStage_NVMeProtocolUsesNVMeTarget(t *testing.T) {
 	if len(mi.calls) != 0 {
 		t.Fatalf("nvme path must not call iscsi util, calls=%v", mi.calls)
 	}
-	if got := readTransportFile(staging); got != transportNVMe {
+	if got := ns.staged["v1"].transport; got != transportNVMe {
 		t.Fatalf("transport=%q want nvme", got)
 	}
 	info := ns.staged["v1"]
@@ -978,14 +980,8 @@ func TestNodeStage_NVMeRecreatesStagingIdentityForAlreadyConnectedSubsystem(t *t
 	if err != nil {
 		t.Fatalf("NodeStageVolume: %v", err)
 	}
-	if got := readVolumeFile(staging); got != "v1" {
-		t.Fatalf("volume marker=%q want v1", got)
-	}
-	if got := readTargetFile(staging); got != nqn {
-		t.Fatalf("target marker=%q want %s", got, nqn)
-	}
-	if got := readTransportFile(staging); got != transportNVMe {
-		t.Fatalf("transport marker=%q want %s", got, transportNVMe)
+	if info := ns.staged["v1"]; info == nil || info.nqn != nqn || info.transport != transportNVMe {
+		t.Fatalf("staged info=%+v want target %s over %s", info, nqn, transportNVMe)
 	}
 	if info := ns.staged["v1"]; info == nil || !info.multipath || len(info.nvmeAddrs) != 2 || info.stagingPath != staging {
 		t.Fatalf("staged info=%+v", info)
@@ -1346,20 +1342,8 @@ func TestNodeStage_MountedNVMeRejectsTargetMismatch(t *testing.T) {
 	ns := newTestNodeWithNVMe(newMockISCSIUtil(), mn, mm)
 	staging := t.TempDir()
 	mm.mounted[staging] = true
-	if err := writeTransportFile(staging, transportNVMe); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeVolumeFile(staging, "v1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeTargetFile(staging, "nqn.2026-05.io.seaweedfs:v1"); err != nil {
-		t.Fatal(err)
-	}
-	// The mounted replication factor is a node fact, not the request's:
-	// without this marker the replicated-volume rule refuses first.
-	if err := writeReplicationFactorFile(staging, "1"); err != nil {
-		t.Fatal(err)
-	}
+	// The mounted replication factor is a node fact, not the request's.
+	recordStaged(t, ns, staging, transportNVMe, "nqn.2026-05.io.seaweedfs:v1", "1")
 
 	_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
 		VolumeId:          "v1",
@@ -1824,17 +1808,12 @@ func TestNodeStage_FailsClosedOnStaleLoggedInSessionWithoutStagedIdentity(t *tes
 	}
 }
 
-func TestNodeStage_AllowsLoggedInSessionWithRestartIdentityFile(t *testing.T) {
+func TestNodeStage_AllowsLoggedInSessionWithARecord(t *testing.T) {
 	mi, mm := newMockISCSIUtil(), newMockMountUtil()
 	mi.loggedIn["iqn.v1@127.0.0.1:3260"] = true
 	ns := newTestNode(mi, mm)
 	staging := t.TempDir()
-	if err := writeVolumeFile(staging, "v1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeTransportFile(staging, transportISCSI); err != nil {
-		t.Fatal(err)
-	}
+	recordStaged(t, ns, staging, transportISCSI, "iqn.v1", "1")
 
 	_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
 		VolumeId:          "v1",
@@ -2019,12 +1998,6 @@ func TestNodeUnstage_NotMountedStillLogsOutAndCleansState(t *testing.T) {
 	if ns.staged["v1"] != nil {
 		t.Fatalf("staged entry should be removed after idempotent unstage: %+v", ns.staged["v1"])
 	}
-	if got := readTransportFile(staging); got != "" {
-		t.Fatalf("transport file should be removed, got %q", got)
-	}
-	if got := readVolumeFile(staging); got != "" {
-		t.Fatalf("volume file should be removed, got %q", got)
-	}
 	foundLogout := false
 	for _, call := range mi.calls {
 		if call == "logout:iqn.v1" {
@@ -2069,21 +2042,13 @@ func TestNodeUnstage_NVMeDisconnectsAndCleansState(t *testing.T) {
 	if ns.staged["v1"] != nil {
 		t.Fatalf("staged entry should be removed after unstage: %+v", ns.staged["v1"])
 	}
-	if got := readTransportFile(staging); got != "" {
-		t.Fatalf("transport file should be removed, got %q", got)
-	}
 }
 
-func TestNodeUnstage_NVMeRestartFallbackUsesTargetFile(t *testing.T) {
+func TestNodeUnstage_NVMeRestartFallbackUsesTheDerivedNQN(t *testing.T) {
 	mn, mm := newMockNVMeUtil(), newMockMountUtil()
-	ns := newTestNodeWithNVMe(newMockISCSIUtil(), mn, mm)
+	ns := NewNodeServer(NodeConfig{NodeID: "node-a", NQNPrefix: "nqn.2026-05.io.seaweedfs", NVMeUtil: mn, MountUtil: mm})
+	mn.connected["nqn.2026-05.io.seaweedfs:v1"] = true
 	staging := t.TempDir()
-	if err := writeTransportFile(staging, transportNVMe); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeTargetFile(staging, "nqn.2026-05.io.seaweedfs:v1"); err != nil {
-		t.Fatal(err)
-	}
 
 	_, err := ns.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{
 		VolumeId:          "v1",
@@ -2092,11 +2057,9 @@ func TestNodeUnstage_NVMeRestartFallbackUsesTargetFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NodeUnstageVolume: %v", err)
 	}
-	if len(mn.calls) != 1 || mn.calls[0] != "disconnect:nqn.2026-05.io.seaweedfs:v1" {
-		t.Fatalf("nvme calls=%v", mn.calls)
-	}
-	if got := readTargetFile(staging); got != "" {
-		t.Fatalf("target file should be removed, got %q", got)
+	want := []string{"isconnected:nqn.2026-05.io.seaweedfs:v1", "disconnect:nqn.2026-05.io.seaweedfs:v1"}
+	if strings.Join(mn.calls, " ") != strings.Join(want, " ") {
+		t.Fatalf("nvme calls=%v want %v", mn.calls, want)
 	}
 }
 
@@ -2117,18 +2080,13 @@ func TestNodeUnstage_RestartFallbackUsesTransportFileAndDerivedIQN(t *testing.T)
 	}
 	found := false
 	for _, call := range mi.calls {
-		if call == "logout:iqn.2026-05.example.v3:vol-a" {
+		// The master's name for the volume: the prefix and the raw id.
+		if call == "logout:iqn.2026-05.example.v3:Vol-A" {
 			found = true
 		}
 	}
 	if !found {
 		t.Fatalf("expected derived logout, calls=%v", mi.calls)
-	}
-	if got := readTransportFile(staging); got != "" {
-		t.Fatalf("transport file should be removed, got %q", got)
-	}
-	if got := readVolumeFile(staging); got != "" {
-		t.Fatalf("volume file should be removed, got %q", got)
 	}
 }
 
@@ -2153,8 +2111,8 @@ func TestNodeStageUnstage_RepeatedCyclesLeaveNoLocalState(t *testing.T) {
 		if ns.staged["v1"] == nil {
 			t.Fatalf("stage iter %d did not record staged state", i)
 		}
-		if got := readVolumeFile(staging); got != "v1" {
-			t.Fatalf("stage iter %d volume file=%q", i, got)
+		if got := readLegacyStateFile(staging, volumeFile); got != "" {
+			t.Fatalf("stage iter %d wrote a volume file=%q into the staging root", i, got)
 		}
 		if _, err := ns.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{
 			VolumeId:          "v1",
@@ -2165,10 +2123,10 @@ func TestNodeStageUnstage_RepeatedCyclesLeaveNoLocalState(t *testing.T) {
 		if ns.staged["v1"] != nil {
 			t.Fatalf("unstage iter %d left staged state: %+v", i, ns.staged["v1"])
 		}
-		if got := readVolumeFile(staging); got != "" {
+		if got := readLegacyStateFile(staging, volumeFile); got != "" {
 			t.Fatalf("unstage iter %d left volume file=%q", i, got)
 		}
-		if got := readTransportFile(staging); got != "" {
+		if got := readLegacyStateFile(staging, transportFile); got != "" {
 			t.Fatalf("unstage iter %d left transport file=%q", i, got)
 		}
 	}
@@ -2271,8 +2229,8 @@ func TestG15e_CSIReattachUsesFreshPublishTargetAfterUnstage(t *testing.T) {
 	if !mi.loggedIn["iqn.2026-05.example.v3:v1-new@127.0.0.2:3260"] {
 		t.Fatalf("fresh IQN was not logged in after reattach; loggedIn=%v", mi.loggedIn)
 	}
-	if got := readTargetFile(staging); got != "iqn.2026-05.example.v3:v1-new" {
-		t.Fatalf("target file=%q want fresh IQN", got)
+	if got := ns.staged["v1"].iqn; got != "iqn.2026-05.example.v3:v1-new" {
+		t.Fatalf("staged target=%q want fresh IQN", got)
 	}
 	if len(lookup.calls) != 2 {
 		t.Fatalf("ControllerPublish should be called once per attach cycle, calls=%v", lookup.calls)
@@ -2295,27 +2253,13 @@ func TestG15e_CSIReattachUsesFreshPublishTargetAfterUnstage(t *testing.T) {
 	}
 }
 
-func TestTransportFileRejectsGarbage(t *testing.T) {
-	staging := t.TempDir()
-	if err := writeTransportFile(staging, "nvme\n"); err != nil {
-		t.Fatal(err)
-	}
-	if got := readTransportFile(staging); got != "" {
-		t.Fatalf("garbage transport accepted: %q", got)
-	}
-}
-
 func TestNodePublish_BindMountsAndIsIdempotent(t *testing.T) {
 	mi, mm := newMockISCSIUtil(), newMockMountUtil()
 	ns := newTestNode(mi, mm)
 	staging := t.TempDir()
 	target := filepath.Join(t.TempDir(), "pod-target")
-	if err := writeVolumeFile(staging, "v1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeReplicationFactorFile(staging, "1"); err != nil {
-		t.Fatal(err)
-	}
+	recordStaged(t, ns, staging, transportISCSI, "iqn.2026-05.example.v3:v1", "1")
+	mm.mounted[staging] = true
 
 	_, err := ns.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
 		VolumeId:          "v1",
@@ -2328,7 +2272,16 @@ func TestNodePublish_BindMountsAndIsIdempotent(t *testing.T) {
 	if len(mm.calls) == 0 || !strings.HasPrefix(mm.calls[len(mm.calls)-1], "bindmount:") {
 		t.Fatalf("expected bind mount, calls=%v", mm.calls)
 	}
-	before := len(mm.calls)
+	binds := func() int {
+		n := 0
+		for _, c := range mm.calls {
+			if strings.HasPrefix(c, "bindmount:") {
+				n++
+			}
+		}
+		return n
+	}
+	before := binds()
 	_, err = ns.NodePublishVolume(context.Background(), &csipb.NodePublishVolumeRequest{
 		VolumeId:          "v1",
 		StagingTargetPath: staging,
@@ -2337,7 +2290,7 @@ func TestNodePublish_BindMountsAndIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("idempotent NodePublishVolume: %v", err)
 	}
-	if len(mm.calls) != before {
+	if binds() != before {
 		t.Fatalf("idempotent publish should not bind again: %v", mm.calls)
 	}
 }
@@ -2414,4 +2367,16 @@ func TestNodeStage_NoPublishTargetFailsClosed(t *testing.T) {
 func (m *mockMountUtil) DeviceMountPoints(_ context.Context, device string) ([]string, error) {
 	m.calls = append(m.calls, "devicemountpoints:"+device)
 	return m.deviceMounts[device], m.deviceMountsErr
+}
+
+func (m *mockMountUtil) MountedTarget(_ context.Context, target string) (string, string, error) {
+	m.calls = append(m.calls, "mountedtarget:"+target)
+	if m.mountedTargetErr != nil {
+		return "", "", m.mountedTargetErr
+	}
+	got, ok := m.mountedTargets[target]
+	if !ok {
+		return "", "", errors.New("no device mounted")
+	}
+	return got[0], got[1], nil
 }

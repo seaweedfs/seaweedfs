@@ -43,7 +43,8 @@ func skipWithoutDroppableCache(t *testing.T, dir string) {
 	if err := unix.Statfs(dir, &st); err != nil {
 		t.Fatalf("statfs: %v", err)
 	}
-	switch st.Type {
+	// Type is int32 on 32-bit platforms, where RAMFS_MAGIC overflows it.
+	switch uint32(st.Type) {
 	case unix.TMPFS_MAGIC, unix.RAMFS_MAGIC:
 		t.Skipf("%s is memory-backed; its pages cannot be dropped", dir)
 	case unix.OVERLAYFS_SUPER_MAGIC:
