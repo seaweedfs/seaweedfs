@@ -230,3 +230,40 @@ func TestRebaseKeepsDigestOfBufferedWrite(t *testing.T) {
 		}
 	}
 }
+
+// The handle's resize ETag names its own size: a peer's grow merged in over
+// the handle's own bytes gets a new ETag, and none while writes are still on
+// their way to chunks, where one made from the chunks would repeat the peer's.
+func TestRebaseReplacesHandleDigestOfOtherContent(t *testing.T) {
+	for _, buffered := range []bool{false, true} {
+		wfs, fh := newOpenFileHandle(t, 3)
+		t.Cleanup(fh.dirtyPages.Destroy)
+		if buffered {
+			_, status := wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh.fh), Offset: 0, Size: 3}, []byte("abc"))
+			require.Equal(t, fuse.OK, status)
+		}
+		fh.UpdateEntry(func(e *filer_pb.Entry) {
+			e.Attributes.FileSize, e.Attributes.Mtime = 4096, 100
+			filer.ResetResizedDigest(e)
+		})
+		sent := proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry)
+		if !buffered {
+			fh.AddChunks([]*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 7, Cookie: 1}, ETag: "MTIzNDU2Nzg5MGFiY2RlZg==", Offset: 0, Size: 3, ModifiedTsNs: 7}})
+		}
+		merged := proto.Clone(sent).(*filer_pb.Entry)
+		merged.Attributes.FileSize, merged.Attributes.Mtime = 8192, 200
+		filer.ResetResizedDigest(merged)
+
+		fh.rebaseEntry(merged, sent)
+		entry := fh.GetEntry().GetEntry()
+		require.EqualValues(t, 8192, entry.Attributes.FileSize)
+		etag := entry.Extended[s3_constants.ExtETagKey]
+		if buffered {
+			require.Nil(t, etag)
+			continue
+		}
+		require.Regexp(t, `^[0-9a-f]{32}-\d+$`, string(etag))
+		require.NotEqual(t, sent.Extended[s3_constants.ExtETagKey], etag)
+		require.NotEqual(t, merged.Extended[s3_constants.ExtETagKey], etag)
+	}
+}
