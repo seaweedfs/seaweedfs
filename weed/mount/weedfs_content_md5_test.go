@@ -204,3 +204,29 @@ func TestTruncateClearsMd5(t *testing.T) {
 		})
 	}
 }
+
+// A rebase installs the digest of the merged entry, but not over bytes the
+// handle wrote that are still on their way to chunks: the merge did not see
+// them.
+func TestRebaseKeepsDigestOfBufferedWrite(t *testing.T) {
+	for _, buffered := range []bool{false, true} {
+		wfs, fh := newOpenFileHandle(t, 3)
+		t.Cleanup(fh.dirtyPages.Destroy)
+		if buffered {
+			_, status := wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh.fh), Offset: 0, Size: 3}, []byte("abc"))
+			require.Equal(t, fuse.OK, status)
+		}
+		sent := proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry)
+		merged := proto.Clone(sent).(*filer_pb.Entry)
+		merged.Attributes.FileSize = 4096
+		filer.ResetResizedDigest(merged)
+		fh.rebaseEntry(merged, sent)
+		entry := fh.GetEntry().GetEntry()
+		require.EqualValues(t, 4096, entry.Attributes.FileSize)
+		if buffered {
+			require.NotContains(t, entry.Extended, s3_constants.ExtETagKey)
+		} else {
+			require.Equal(t, merged.Extended[s3_constants.ExtETagKey], entry.Extended[s3_constants.ExtETagKey])
+		}
+	}
+}

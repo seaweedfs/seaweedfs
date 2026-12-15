@@ -258,16 +258,23 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 	merged = proto.Clone(merged).(*filer_pb.Entry)
 	filer_pb.AfterEntryDeserialization(merged.Chunks)
 	fh.wfs.readAuth.Track(fh.FullPath(), merged.Chunks)
+	// merged's digest does not count bytes the handle holds beyond sent
+	ownBytes := fh.dirtyPages.HasPendingUploads()
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
 		chunks := merged.Chunks
 		for _, c := range e.Chunks {
 			if !inSent[contentChunkKey(c)] {
 				chunks = append(chunks, c)
+				ownBytes = true
 			}
 		}
 		attrs := merged.Attributes
 		if size := e.GetAttributes().GetFileSize(); size > sent.GetAttributes().GetFileSize() && size > attrs.FileSize {
 			attrs.FileSize = size
+			ownBytes = true
+		}
+		if ownBytes {
+			copyContentDigest(merged, e)
 		}
 		e.Attributes, e.Extended, e.Content, e.Chunks = attrs, merged.Extended, merged.Content, chunks
 		err := fh.entryChunkGroup.SetChunks(chunks)
