@@ -258,6 +258,34 @@ func TestAbsentFailsWhenTheContextEndsDuringTheLastProbe(t *testing.T) {
 	}
 }
 
+// A worker that finished before the join's context ended is joined, and a
+// value already sent is received, every time: a cleanup's context (one
+// derived from t.Context) has ended before the cleanup runs.
+func TestAWaitAlreadyOverWhenItsContextEndedSucceeds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan struct{})
+	close(done)
+	ft := &fakeTB{}
+	f := NewFixture(ft)
+	tornDown := false
+	f.Cleanup(func() { tornDown = true })
+	ch := make(chan int, 1)
+	for i := 0; i < 100; i++ {
+		if !f.Join(ctx, "the finished worker", done) {
+			t.Fatalf("join %d: %q", i, ft.errs)
+		}
+		ch <- i
+		if v, err := Recv(ctx, "the sent value", ch); err != nil || v != i {
+			t.Fatalf("recv %d: got %d, %v", i, v, err)
+		}
+	}
+	ft.end()
+	if !tornDown {
+		t.Fatal("teardown did not run after every join succeeded")
+	}
+}
+
 // A teardown callback that ends its goroutine (t.Fatal does, through
 // runtime.Goexit) does not stop the older callbacks.
 func TestTeardownRunsOlderCallbacksAfterOneExits(t *testing.T) {
