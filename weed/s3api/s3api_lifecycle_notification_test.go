@@ -71,6 +71,8 @@ func TestLifecycleExpirationPublishesWhatItDeleted(t *testing.T) {
 			require.Equal(t, "s3.amazonaws.com", expired.SourceIP)
 			require.Equal(t, tc.markerVersion, expired.VersionID != "", "version id %q", expired.VersionID)
 			require.NotZero(t, expired.Sequencer)
+			require.Nil(t, expired.Size, "a lifecycle expiration carries no object size")
+			require.Empty(t, expired.ETag)
 
 			if tc.versioning != "" {
 				// a repeat finds the marker already latest and publishes nothing more

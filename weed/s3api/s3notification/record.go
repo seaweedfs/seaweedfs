@@ -156,7 +156,7 @@ func (e *Event) RecordValue(configurationID string) *schema_pb.RecordValue {
 	setString(r, ColumnBucketARN, "arn:aws:s3:::"+e.Bucket)
 	setString(r, ColumnObjectKey, e.Key)
 	// a removal has no object left, and a part event no object yet
-	if !strings.HasPrefix(e.Name, "s3:ObjectRemoved:") && !strings.HasPrefix(e.Name, "s3:MultipartUpload:") {
+	if !strings.HasPrefix(e.Name, "s3:ObjectRemoved:") && !strings.HasPrefix(e.Name, "s3:LifecycleExpiration:") && !strings.HasPrefix(e.Name, "s3:MultipartUpload:") {
 		r.Fields[ColumnObjectSize] = &schema_pb.Value{Kind: &schema_pb.Value_Int64Value{Int64Value: e.Size}}
 		setString(r, ColumnObjectETag, strings.Trim(e.ETag, `"`))
 	}
