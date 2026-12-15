@@ -135,7 +135,9 @@ func (d *ReadCacheDropper) Close() {
 // WriteCacheDropper keeps a background sequential write out of the page cache:
 // each window starts writeback when it fills, and the window before it is
 // waited on and dropped. It never fsyncs; durability stays with the caller.
-// A nil file is inert. Not safe for concurrent use.
+// It works through its own open file description, since waiting on writeback
+// consumes the error the caller's fsync must still report. A nil file is
+// inert. Not safe for concurrent use.
 type WriteCacheDropper struct {
 	f                      *os.File
 	op                     string
@@ -145,11 +147,15 @@ type WriteCacheDropper struct {
 
 // NewWriteCacheDropper tracks writes that begin at offset base.
 func NewWriteCacheDropper(f *os.File, op string, base int64) *WriteCacheDropper {
-	if !pageCacheDropSupported {
-		f = nil
+	var own *os.File
+	if pageCacheDropSupported && f != nil {
+		var err error
+		if own, err = reopenPrivate(f); err != nil {
+			glog.V(1).Infof("page cache drop for %s on %s disabled: %v", op, f.Name(), err)
+		}
 	}
 	return &WriteCacheDropper{
-		f:       f,
+		f:       own,
 		op:      op,
 		dropped: stats.VolumeServerBackgroundCacheDroppedBytesCounter.WithLabelValues(op),
 		base:    base, prev: base, start: base, pos: base,
@@ -190,11 +196,11 @@ func (d *WriteCacheDropper) drop(start, end int64) {
 
 func (d *WriteCacheDropper) disable(err error) {
 	glog.V(1).Infof("page cache drop for %s on %s disabled: %v", d.op, d.f.Name(), err)
+	d.f.Close()
 	d.f = nil
 }
 
-// Close waits for the trailing windows and drops the whole range written. Call
-// it after the caller's fsync, if any, and before the file is closed.
+// Close waits for the trailing windows and drops the whole range written.
 func (d *WriteCacheDropper) Close() {
 	if d == nil || d.f == nil {
 		return
@@ -209,5 +215,6 @@ func (d *WriteCacheDropper) Close() {
 	if off, n := pageAlignedRange(d.base, d.pos); n > 0 {
 		_ = dropPages(d.f, off, n)
 	}
+	d.f.Close()
 	d.f = nil
 }

@@ -13,3 +13,5 @@ func dropPages(f *os.File, off, n int64) error { return nil }
 func startWriteback(f *os.File, off, n int64) error { return nil }
 
 func waitWriteback(f *os.File, off, n int64) error { return nil }
+
+func reopenPrivate(f *os.File) (*os.File, error) { return nil, nil }

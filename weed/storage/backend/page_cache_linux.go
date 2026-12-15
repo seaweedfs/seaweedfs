@@ -3,12 +3,19 @@
 package backend
 
 import (
+	"fmt"
 	"os"
 
 	"golang.org/x/sys/unix"
 )
 
 const pageCacheDropSupported = true
+
+// reopenPrivate opens f's file again as a new open file description, which
+// has its own writeback error cursor.
+func reopenPrivate(f *os.File) (*os.File, error) {
+	return os.Open(fmt.Sprintf("/proc/self/fd/%d", f.Fd()))
+}
 
 func adviseSequential(f *os.File) error {
 	return unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_SEQUENTIAL)
