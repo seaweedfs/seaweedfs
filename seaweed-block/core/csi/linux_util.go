@@ -375,7 +375,11 @@ func (r *realISCSIUtil) RescanDevice(ctx context.Context, iqn string) error {
 }
 
 // realNVMeUtil reads the kernel's NVMe state under sysRoot ("/sys" when empty).
-type realNVMeUtil struct{ sysRoot string }
+// loadCore loads the nvme_core kernel module ("modprobe nvme_core" when nil).
+type realNVMeUtil struct {
+	sysRoot  string
+	loadCore func(ctx context.Context) error
+}
 
 func (r *realNVMeUtil) sys() string {
 	if r.sysRoot == "" {
