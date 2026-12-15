@@ -1,3 +1,4 @@
+pub mod dat_read_mode;
 pub mod disk_location;
 pub mod erasure_coding;
 pub mod idx;

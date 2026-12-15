@@ -430,6 +430,13 @@ func (v *Volume) swapDataBackendLocked(newBackend backend.BackendStorageFile, ha
 	}
 	v.DataBackend = newBackend
 	v.hasRemoteFile.Store(hasRemoteFile)
+	v.useDatReadMode()
+}
+
+func (v *Volume) useDatReadMode() {
+	if df, ok := v.DataBackend.(*backend.DiskFile); ok {
+		df.UseDatReadMode(v.IsReadOnly)
+	}
 }
 
 func (v *Volume) doClose() {

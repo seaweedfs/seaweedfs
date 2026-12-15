@@ -565,6 +565,39 @@ var (
 			Help:      "Counter of .dat preallocations and extent size hints the filesystem refused.",
 		}, []string{"op"})
 
+	VolumeServerDatReadBytesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "dat_read_bytes_total",
+			Help:      "Bytes read from local volume .dat files, by the read mode that served them.",
+		}, []string{"mode"})
+
+	VolumeServerDatReadHistogram = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "dat_read_seconds",
+			Help:      "Latency of local volume .dat reads, by read mode and whether the volume is writable or readonly.",
+			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 24),
+		}, []string{"mode", "volume_state"})
+
+	VolumeServerDatReadFallbackCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "dat_read_fallback_total",
+			Help:      "Volume .dat files that fell back to buffered reads because their read mode was unavailable.",
+		}, []string{"mode", "reason"})
+
+	VolumeServerDatReadModeGauge = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "dat_read_mode",
+			Help:      "1 for the configured -dat.readMode in effect, 0 for the others.",
+		}, []string{"mode"})
+
 	VolumeServerVacuumingHistogram = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: Namespace,
@@ -1332,6 +1365,10 @@ func init() {
 	Gather.MustRegister(VolumeServerBackgroundReadBytesCounter)
 	Gather.MustRegister(VolumeServerBackgroundCacheDroppedBytesCounter)
 	Gather.MustRegister(VolumeServerDatLayoutFailuresCounter)
+	Gather.MustRegister(VolumeServerDatReadBytesCounter)
+	Gather.MustRegister(VolumeServerDatReadHistogram)
+	Gather.MustRegister(VolumeServerDatReadFallbackCounter)
+	Gather.MustRegister(VolumeServerDatReadModeGauge)
 	Gather.MustRegister(VolumeServerVolumeGauge)
 	Gather.MustRegister(VolumeServerMaxVolumeCounter)
 	Gather.MustRegister(VolumeServerReadOnlyVolumeGauge)

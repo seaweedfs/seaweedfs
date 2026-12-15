@@ -467,6 +467,7 @@ async fn run(
     config: VolumeServerConfig,
     #[allow(unused_variables)] cpu_profile: CpuProfileParam,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    seaweed_volume::storage::dat_read_mode::set_dat_read_mode(config.dat_read_mode);
     // Initialize the store
     let mut store = Store::new(config.index_type);
     store.id = config.id.clone();

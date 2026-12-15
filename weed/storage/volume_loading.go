@@ -255,6 +255,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 		}
 		err = v.maybeWriteSuperBlock(ver)
 	}
+	v.useDatReadMode()
 	if err == nil && alsoLoadIndex {
 		// adjust for existing volumes with .idx together with .dat files
 		if v.dirIdx != v.dir {

@@ -133,6 +133,52 @@ pub static DAT_LAYOUT_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("metric can be created")
 });
 
+/// Bytes read from local volume .dat files, by the read mode that served them.
+pub static DAT_READ_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "SeaweedFS_volumeServer_dat_read_bytes_total",
+            "Bytes read from local volume .dat files, by the read mode that served them.",
+        ),
+        &["mode"],
+    )
+    .expect("metric can be created")
+});
+
+pub static DAT_READ_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "SeaweedFS_volumeServer_dat_read_seconds",
+            "Latency of local volume .dat reads, by read mode and whether the volume is writable or readonly.",
+        )
+        .buckets(exponential_buckets(0.0001, 2.0, 24)),
+        &["mode", "volume_state"],
+    )
+    .expect("metric can be created")
+});
+
+pub static DAT_READ_FALLBACK: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "SeaweedFS_volumeServer_dat_read_fallback_total",
+            "Volume .dat files that fell back to buffered reads because their read mode was unavailable.",
+        ),
+        &["mode", "reason"],
+    )
+    .expect("metric can be created")
+});
+
+pub static DAT_READ_MODE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "SeaweedFS_volumeServer_dat_read_mode",
+            "1 for the configured -dat.readMode in effect, 0 for the others.",
+        ),
+        &["mode"],
+    )
+    .expect("metric can be created")
+});
+
 /// Vacuuming duration histogram with label `type` (compact/commit).
 pub static VACUUMING_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
     HistogramVec::new(
@@ -487,6 +533,10 @@ pub fn register_metrics() {
             Box::new(BACKGROUND_READ_BYTES.clone()),
             Box::new(BACKGROUND_CACHE_DROPPED_BYTES.clone()),
             Box::new(DAT_LAYOUT_FAILURES.clone()),
+            Box::new(DAT_READ_BYTES.clone()),
+            Box::new(DAT_READ_SECONDS.clone()),
+            Box::new(DAT_READ_FALLBACK.clone()),
+            Box::new(DAT_READ_MODE.clone()),
             Box::new(VOLUME_GAUGE.clone()),
             Box::new(READ_ONLY_VOLUME_GAUGE.clone()),
             Box::new(EC_SHARD_DISK_MISMATCH_GAUGE.clone()),

@@ -2,6 +2,7 @@ package backend
 
 import (
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"time"
@@ -21,6 +22,7 @@ type DiskFile struct {
 	fullFilePath string
 	fileSize     int64
 	modTime      time.Time
+	reader       *datReader
 }
 
 func NewDiskFile(f *os.File) *DiskFile {
@@ -53,7 +55,11 @@ func (df *DiskFile) ReadAt(p []byte, off int64) (n int, err error) {
 	if df.File == nil {
 		return 0, os.ErrClosed
 	}
-	n, err = df.File.ReadAt(p, off)
+	if df.reader != nil && off >= 0 && int64(len(p)) <= math.MaxInt64-directAlign-off {
+		n, err = df.readAtMode(df.reader, p, off)
+	} else {
+		n, err = df.File.ReadAt(p, off)
+	}
 	if err == io.EOF && n == len(p) {
 		err = nil
 	}
@@ -100,6 +106,9 @@ func (df *DiskFile) Close() error {
 	if df.File != nil {
 		// always try to close
 		err1 = df.File.Close()
+	}
+	if df.reader != nil && df.reader.direct != nil {
+		df.reader.direct.Close()
 	}
 	// assume closed
 	df.File = nil
