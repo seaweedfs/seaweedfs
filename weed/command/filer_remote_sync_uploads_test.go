@@ -378,6 +378,26 @@ func TestUploadTrackerKeepsTwoGenerations(t *testing.T) {
 	}
 }
 
+// TestRefusedRestampKeepsALandedRecord: a chmod restamps a landed upload, and
+// the filer refuses it because the entry changed meanwhile. The entry still
+// carries the landed stamp, so an imported stamp restamps as usual, while a
+// refused upload of another object still holds an older stamp back.
+func TestRefusedRestampKeepsALandedRecord(t *testing.T) {
+	tr := newUploadTracker()
+	dest := &remote_pb.RemoteStorageLocation{Name: "drive", Bucket: "repos", Path: "/main.lock"}
+	landed := &filer_pb.RemoteEntry{RemoteETag: "a", RemoteSize: 5}
+	imported := &filer_pb.RemoteEntry{RemoteETag: "b", RemoteSize: 7}
+	tr.remember(dest, landed, true)
+	tr.remember(dest, landed, false)
+	if tr.supersedes(dest, imported) {
+		t.Error("a refused restamp of the landed upload holds back the imported stamp")
+	}
+	tr.remember(dest, &filer_pb.RemoteEntry{RemoteETag: "c", RemoteSize: 5}, false)
+	if !tr.supersedes(dest, landed) {
+		t.Error("a refused upload of another object lets the older stamp restamp over it")
+	}
+}
+
 // TestMetadataUpdateKeepsTheUnstampedUpload: a chmod during a rewrite's
 // upload refuses the rewrite's stamp, and the chmod's own event carries the
 // stamp of the object before the rewrite. Restamping with it neither

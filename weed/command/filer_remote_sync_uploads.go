@@ -62,13 +62,17 @@ func uploadKey(dest *remote_pb.RemoteStorageLocation) string {
 }
 
 // remember records the object this process wrote at dest, and whether its
-// stamp landed.
+// stamp landed. A refused restamp of an object whose stamp already landed
+// leaves it landed.
 func (t *uploadTracker) remember(dest *remote_pb.RemoteStorageLocation, written *filer_pb.RemoteEntry, stamped bool) {
 	if t == nil || dest == nil || written == nil {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if u, ok := t.lookup(dest); ok && u.stamped && remote_storage.StillCurrent(u.written, written) {
+		stamped = true
+	}
 	key := uploadKey(dest)
 	delete(t.previous, key)
 	if _, ok := t.current[key]; !ok && len(t.current) >= recentUploadsRemembered/2 {
