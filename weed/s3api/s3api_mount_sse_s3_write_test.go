@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -436,6 +437,7 @@ type sseS3RoundTripFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	volume             *sseS3RoundTripVolume
 	assignedCollection string
+	deletePort         uint32
 	mu                 sync.Mutex
 	entries            map[string]*filer_pb.Entry
 	nextKey            uint64
@@ -486,7 +488,7 @@ func (f *sseS3RoundTripFiler) AssignVolume(ctx context.Context, _ *filer_pb.Assi
 func (f *sseS3RoundTripFiler) LookupVolume(_ context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
 	locs := make(map[string]*filer_pb.Locations, len(req.VolumeIds))
 	for _, vid := range req.VolumeIds {
-		locs[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: f.volume.addr, PublicUrl: f.volume.addr}}}
+		locs[vid] = &filer_pb.Locations{Locations: []*filer_pb.Location{{Url: f.volume.addr, PublicUrl: f.volume.addr, GrpcPort: f.deletePort}}}
 	}
 	return &filer_pb.LookupVolumeResponse{LocationsMap: locs}, nil
 }
@@ -508,6 +510,9 @@ func (f *sseS3RoundTripFiler) CreateEntry(_ context.Context, req *filer_pb.Creat
 	full := path.Join(req.Directory, req.Entry.Name)
 	if req.ExpectedCollection != f.assignedCollection {
 		return nil, status.Error(codes.FailedPrecondition, "missing collection guard")
+	}
+	if len(req.Entry.Extended[s3_constants.MountSSES3LayoutKey]) != 0 && !req.RequireNoTtl {
+		return nil, status.Error(codes.FailedPrecondition, "missing TTL guard")
 	}
 	if !req.Fsync {
 		return nil, status.Error(codes.FailedPrecondition, "missing metadata fsync")
@@ -573,6 +578,8 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 
 	vol := startSSES3RoundTripVolume(t)
 	fakeFiler := newSSES3RoundTripFiler(vol, "tenant-a")
+	deletes := startFakeVolumeServer(t)
+	fakeFiler.deletePort = deletes.grpcPort
 	s3a := newPutTestServer(t, startFakeFiler(t, fakeFiler))
 	s3a.option.MaxMB = 1
 	s3a.iam = &IdentityAccessManagement{}
@@ -641,6 +648,18 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		router.ServeHTTP(rr, req)
 		if rr.Code != http.StatusOK || fakeFiler.entry("/buckets/b/alice/routed") == nil {
 			t.Fatalf("signed mount POST: %d", rr.Code)
+		}
+		// An append would retain existing bytes. PutObject alone is insufficient.
+		req = httptest.NewRequest(http.MethodPost, "/b/alice/routed?weed-mount-sse-s3=tenant-a&weed-mount-inode=42&weed-mount-revision=1&weed-mount-ranges=4-5&weed-mount-upload="+uuid.NewString(), strings.NewReader("x"))
+		req.Header.Set("If-Match", responseETag(rr.Header()))
+		req.Header.Set(s3_constants.AmzServerSideEncryption, "AES256")
+		sum := sha256.Sum256([]byte("x"))
+		req.Header.Set(s3_constants.AmzChecksumSHA256, base64.StdEncoding.EncodeToString(sum[:]))
+		signRoutingTestRequest(t, req, "x", "s3")
+		rr = httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("write-only append status %d", rr.Code)
 		}
 	})
 	t.Run("literal name", func(t *testing.T) {
@@ -768,6 +787,164 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		if rec.Code != http.StatusPreconditionFailed || fakeFiler.entry(path).Attributes.FileMode != 0600 {
 			t.Fatalf("peer change lost: %d", rec.Code)
 		}
+	})
+	t.Run("incremental SSE-S3 reuses only clean chunks", func(t *testing.T) {
+		const object = "alice/incremental.bin"
+		const full = "/buckets/b/" + object
+		const mb = 1 << 20
+		seed := &filer_pb.Entry{Name: "incremental.bin", Attributes: &filer_pb.FuseAttributes{Inode: 77, FileMode: 0100640, Uid: 1000, Gid: 100}}
+		fakeFiler.seed(full, seed)
+		data := make([]byte, 5*mb+31)
+		if _, err := rand.Read(data); err != nil {
+			t.Fatal(err)
+		}
+		post := func(old *filer_pb.Entry, body []byte, wire string) *httptest.ResponseRecorder {
+			args := []string{fmt.Sprintf("weed-mount-revision=%d", old.CommitTsNs), "weed-mount-upload=" + uuid.NewString()}
+			if wire != "" {
+				args = append(args, "weed-mount-ranges="+wire)
+			}
+			return doMountUpload(object, body, objectETag(old), 77, args...)
+		}
+		if rec := post(seed, data, "full"); rec.Code != 200 {
+			t.Fatalf("seed POST %d", rec.Code)
+		}
+		old := fakeFiler.entry(full)
+		if len(old.Chunks) != 6 {
+			t.Fatalf("seed chunks: %d", len(old.Chunks))
+		}
+		check := func(e *filer_pb.Entry, expected []byte) {
+			t.Helper()
+			if e.Attributes.Uid != 1000 || e.Attributes.Gid != 100 || e.Attributes.Inode != 77 || e.Attributes.FileMode != 0100640 ||
+				e.Attributes.FileSize != uint64(len(expected)) {
+				t.Fatal("POSIX identity or size changed")
+			}
+			if len(e.Attributes.Md5) != 0 || len(e.Extended[s3_constants.ExtChecksumValue]) != 0 ||
+				len(e.Extended[s3_constants.ExtChecksumAlgorithm]) != 0 || len(e.Extended[s3_constants.ExtChecksumType]) != 0 {
+				t.Fatal("published a patch checksum as the object checksum")
+			}
+			if head := doHead(object); head.Code != 200 || responseETag(head.Header()) != objectETag(e) || head.Header().Get("Content-Length") != strconv.Itoa(len(expected)) {
+				t.Fatalf("HEAD status=%d etag=%s size=%s", head.Code, responseETag(head.Header()), head.Header().Get("Content-Length"))
+			}
+			if get := doGet(object, ""); get.Code != 200 || get.Header().Get(s3_constants.MountSSES3LayoutKey) != "" || sha256.Sum256(get.Body.Bytes()) != sha256.Sum256(expected) {
+				t.Fatalf("full GET mismatch: status=%d bytes=%d", get.Code, get.Body.Len())
+			}
+			lo, hi := mb-11, len(expected)-3
+			get := doGet(object, fmt.Sprintf("bytes=%d-%d", lo, hi))
+			if get.Code != 206 || !bytes.Equal(get.Body.Bytes(), expected[lo:hi+1]) || responseETag(get.Header()) != objectETag(e) {
+				t.Fatalf("Range GET mismatch: status=%d bytes=%d etag=%s", get.Code, get.Body.Len(), responseETag(get.Header()))
+			}
+		}
+		// Two separated edits exercise packed IV offsets distinct from
+		// both logical positions. Only two new needles may be assigned.
+		next := bytes.Clone(data)
+		copy(next[mb+31:], bytes.Repeat([]byte{0x7f}, 4096))
+		copy(next[3*mb+12:], bytes.Repeat([]byte{0x2f}, 4096))
+		wire := fmt.Sprintf("%d-%d,%d-%d", mb, 2*mb, 3*mb, 4*mb)
+		packed := append(bytes.Clone(next[mb:2*mb]), next[3*mb:4*mb]...)
+		rec := post(old, packed, wire)
+		if rec.Code != 200 {
+			t.Fatalf("patch POST %d %s", rec.Code, rec.Body)
+		}
+		patched := fakeFiler.entry(full)
+		if len(patched.Chunks) != len(old.Chunks) || objectETag(patched) == objectETag(old) || responseETag(rec.Header()) != objectETag(patched) {
+			t.Fatal("bad edit validator or chunk count")
+		}
+		for i, c := range patched.Chunks {
+			if i != 1 && i != 3 {
+				if !proto.Equal(c, old.Chunks[i]) {
+					t.Fatalf("clean chunk %d changed", i)
+				}
+				continue
+			}
+			if c.GetFileIdString() == old.Chunks[i].GetFileIdString() || bytes.Equal(c.SseMetadata, old.Chunks[i].SseMetadata) ||
+				bytes.Equal(vol.stored(c.GetFileIdString()), next[i*mb:(i+1)*mb]) {
+				t.Fatalf("chunk %d was not freshly encrypted", i)
+			}
+		}
+		check(patched, next)
+		// A ResponseRecorder does not enforce HTTP header framing.
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			s3a.GetObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": object}))
+		}))
+		defer server.Close()
+		response, err := server.Client().Get(server.URL + "/b/" + object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.New()
+		_, err = io.Copy(digest, response.Body)
+		response.Body.Close()
+		want := sha256.Sum256(next)
+		if err != nil || !bytes.Equal(digest.Sum(nil), want[:]) || response.Header.Get(s3_constants.MountSSES3LayoutKey) != "" {
+			t.Fatalf("invalid GET over HTTP: %v", err)
+		}
+		originalKey, err := DeserializeSSES3Metadata(old.Chunks[1].SseMetadata, globalSSES3KeyManager)
+		if err != nil {
+			t.Fatal(err)
+		}
+		freshKey, err := DeserializeSSES3Metadata(patched.Chunks[1].SseMetadata, globalSSES3KeyManager)
+		if err != nil || bytes.Equal(originalKey.Key, freshKey.Key) {
+			t.Fatal("no fresh data key")
+		}
+		second, err := DeserializeSSES3Metadata(patched.Chunks[3].SseMetadata, globalSSES3KeyManager)
+		if err != nil || bytes.Equal(freshKey.IV, second.IV) {
+			t.Fatal("overlapping replacement IVs")
+		}
+		if stale := post(old, packed, wire); stale.Code != 412 {
+			t.Fatalf("stale POST: %d", stale.Code)
+		}
+		if bad := post(patched, packed[1:], wire); bad.Code != 400 {
+			t.Fatalf("short POST: %d", bad.Code)
+		}
+		if bad := post(patched, []byte{1}, "1-2"); bad.Code != 400 {
+			t.Fatalf("partial chunk POST: %d", bad.Code)
+		}
+		tail := []byte("a short append")
+		appendRange := fmt.Sprintf("%d-%d", len(next), len(next)+len(tail))
+		if rec := post(patched, tail, appendRange); rec.Code != 200 {
+			t.Fatalf("append POST %d", rec.Code)
+		}
+		appended := fakeFiler.entry(full)
+		if len(appended.Chunks) != 7 {
+			t.Fatal("append replaced the prefix")
+		}
+		for i, c := range patched.Chunks {
+			if !proto.Equal(c, appended.Chunks[i]) {
+				t.Fatalf("append changed chunk %d", i)
+			}
+		}
+		expected := append(next, tail...)
+		check(appended, expected)
+		fakeFiler.mu.Lock()
+		firstRejected := fakeFiler.nextKey + 1
+		beforeDeletes := len(deletes.deleted())
+		fakeFiler.beforeCommit = func(e *filer_pb.Entry) { e.CommitTsNs++; e.Attributes.Ctime++ }
+		fakeFiler.mu.Unlock()
+		if conflict := post(appended, packed, wire); conflict.Code != 412 {
+			t.Fatalf("CAS conflict: %d", conflict.Code)
+		}
+		reclaimed := deletes.deleted()[beforeDeletes:]
+		if len(reclaimed) != 2 {
+			t.Fatalf("got %d orphan deletes, want 2", len(reclaimed))
+		}
+		for _, fid := range reclaimed {
+			if fid != fmt.Sprintf("3,%08x01", firstRejected) && fid != fmt.Sprintf("3,%08x01", firstRejected+1) {
+				t.Fatal("attempted to reclaim a retained chunk")
+			}
+		}
+		if reclaimed[0] == reclaimed[1] {
+			t.Fatal("duplicate orphan deletion")
+		}
+		winner := fakeFiler.entry(full)
+		if winner.Attributes.Ctime != appended.Attributes.Ctime+1 || objectETag(winner) != objectETag(appended) {
+			t.Fatal("concurrent metadata lost")
+		}
+		for _, c := range winner.Chunks {
+			if len(vol.stored(c.GetFileIdString())) == 0 {
+				t.Fatal("failed publication reclaimed a live chunk")
+			}
+		}
+		check(winner, expected)
 	})
 	t.Run("conditional replacement preserves POSIX attributes and decrypts new bytes", func(t *testing.T) {
 		const object = "alice/posix.bin"

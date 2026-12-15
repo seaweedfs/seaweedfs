@@ -90,6 +90,22 @@ func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
+	if ranges, ok := query[s3_constants.MountSSES3RangesQuery]; ok {
+		expectedQueries++
+		if inode == 0 || len(ranges) != 1 || ranges[0] == "" || query.Get(s3_constants.MountSSES3UploadQuery) == "" ||
+			r.ContentLength <= 0 || r.Header.Get(s3_constants.AmzChecksumSHA256) == "" {
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+			return
+		}
+		// Reusing old data is a read as well as a write, even for a pure append.
+		if ranges[0] != s3_constants.MountSSES3Full {
+			if code := s3a.authorizeCopySource(r, bucket, object, ""); code != s3err.ErrNone &&
+				s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, bucket, object, "", string(s3_constants.ACTION_READ), "putMountSSES3Object") != s3err.ErrNone {
+				s3err.WriteErrorResponse(w, r, code)
+				return
+			}
+		}
+	}
 	if len(query) != expectedQueries || len(values) != 1 || !validMountSSES3Object(object) ||
 		r.Header.Get(s3_constants.AmzServerSideEncryption) != s3_constants.SSEAlgorithmAES256 ||
 		!validMountSSES3Condition(r.Header) || isExtractZip(r) {
@@ -192,7 +208,7 @@ func hasExtendedPrefix(entry *filer_pb.Entry, prefix string) bool {
 // These verdicts precede the entry write. A transport failure or an
 // uncoded error can hide a successful commit and must not reclaim data.
 func mountCreateRefused(err error) bool {
-	return errors.Is(err, filer_pb.ErrEntryNameTooLong) || errors.Is(err, filer_pb.ErrReadOnly)
+	return errors.Is(err, filer_pb.ErrEntryNameTooLong) || errors.Is(err, filer_pb.ErrReadOnly) || errors.Is(err, filer_pb.ErrTtlNotAllowed)
 }
 
 // An ordinary mount edit changes bytes, not grants or response metadata.
