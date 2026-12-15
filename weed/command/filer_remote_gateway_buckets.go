@@ -424,6 +424,9 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 						// produced when the backend reports it
 						if updated != nil {
 							remoteEntry = updated
+						} else if unstampedUploads.remembered(oldDest) != nil {
+							glog.V(2).Infof("skipping restamp of %s: its upload is unstamped", remote_storage.FormatLocation(oldDest))
+							return nil
 						}
 						return updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry, client, oldDest)
 					}

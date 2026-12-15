@@ -91,7 +91,7 @@ func (t *unstampedUploadTracker) deleteStamp(dest *remote_pb.RemoteStorageLocati
 	return eventStamp
 }
 
-// remembered reports dest's record, for tests.
+// remembered reports dest's record.
 func (t *unstampedUploadTracker) remembered(dest *remote_pb.RemoteStorageLocation) *filer_pb.RemoteEntry {
 	t.mu.Lock()
 	defer t.mu.Unlock()

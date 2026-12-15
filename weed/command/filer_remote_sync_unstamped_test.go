@@ -79,6 +79,12 @@ func (s *objectStore) StatFile(loc *remote_pb.RemoteStorageLocation) (*filer_pb.
 	return s.entryOf(loc, o), nil
 }
 
+// UpdateFileMetadata leaves the object as it is, as S3 does when the
+// extended attributes did not change.
+func (s *objectStore) UpdateFileMetadata(*remote_pb.RemoteStorageLocation, *filer_pb.Entry, *filer_pb.Entry) (*filer_pb.RemoteEntry, error) {
+	return nil, nil
+}
+
 func (s *objectStore) DeleteFile(loc *remote_pb.RemoteStorageLocation) error {
 	delete(s.objects, loc.Path)
 	return nil
@@ -309,5 +315,54 @@ func TestStampedUploadIsForgotten(t *testing.T) {
 	}
 	if got := unstampedUploads.remembered(dest); got != nil {
 		t.Errorf("remembered %v after a stamp landed", got)
+	}
+}
+
+// TestMetadataUpdateKeepsTheUnstampedUpload: a chmod during a rewrite's
+// upload refuses the rewrite's stamp, and the chmod's own event carries the
+// stamp of the object before the rewrite. Restamping with it neither
+// describes the object at the key nor may drop the record its delete needs.
+func TestMetadataUpdateKeepsTheUnstampedUpload(t *testing.T) {
+	for _, deletedFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("deleted before the chmod event %v", deletedFirst), func(t *testing.T) {
+			resetUnstampedUploads(t)
+			v0 := lockEntry("aaaa\n", 1786096669)
+			c, remote := newUnstampedFiler(t, v0), newObjectStore()
+			if err := processCreateEvent(c, c, "", remote, unstampedMount, unstampedMountLoc, createEvent(v0), false, ""); err != nil {
+				t.Fatal(err)
+			}
+			stamped := c.get("main.lock")
+			if stamped.GetRemoteEntry() == nil {
+				t.Fatal("precondition: the first upload was not stamped")
+			}
+			rewrite := proto.Clone(stamped).(*filer_pb.Entry)
+			rewrite.Content = []byte("bbbb\n")
+			rewrite.Attributes.Mtime = remote.now + 1
+			chmod := proto.Clone(rewrite).(*filer_pb.Entry)
+			chmod.Attributes.FileMode = 0600
+			c.set(rewrite)
+			remote.onWrite = func() { c.set(chmod); remote.onWrite = nil }
+			if err := processUpdateEvent(c, c, "", remote, unstampedMount, unstampedMountLoc, updateEvent(stamped, rewrite)); err != nil {
+				t.Fatal(err)
+			}
+			if deletedFirst {
+				c.remove("main.lock")
+			}
+			if err := processUpdateEvent(c, c, "", remote, unstampedMount, unstampedMountLoc, updateEvent(rewrite, chmod)); err != nil {
+				t.Fatal(err)
+			}
+			if !deletedFirst {
+				if got := c.get("main.lock").GetRemoteEntry(); !proto.Equal(got, chmod.GetRemoteEntry()) {
+					t.Errorf("entry restamped with %v, which does not describe the unstamped upload", got)
+				}
+				c.remove("main.lock")
+			}
+			if err := processDeleteEvent(c, remote, unstampedMount, unstampedMountLoc, deleteEvent(chmod)); err != nil {
+				t.Fatal(err)
+			}
+			if o, ok := remote.objects[lockKey]; ok {
+				t.Errorf("the remote still holds %s (%q)", lockKey, o.body)
+			}
+		})
 	}
 }

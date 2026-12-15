@@ -930,6 +930,11 @@ func processUpdateEvent(
 				// past RemoteMtime (a touch) keeps reading dirty, forever
 				glog.V(2).Infof("skipping restamp of synced entry: %s/%s ts_ns=%d", filer_pb.MetadataEventTargetDirectory(resp), message.GetNewEntry().GetName(), resp.TsNs)
 				return nil
+			} else if unstampedUploads.remembered(dest) != nil {
+				// the older stamp does not describe the unstamped upload at
+				// dest, and its key's delete still needs the record
+				glog.V(2).Infof("skipping restamp of %s: its upload is unstamped", remote_storage.FormatLocation(dest))
+				return nil
 			}
 			return updateLocalEntry(filerClient, message.NewParentPath, message.NewEntry, remoteEntry, client, dest)
 		}
