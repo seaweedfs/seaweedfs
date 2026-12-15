@@ -71,7 +71,7 @@ jobs:
             exit 1
           fi
           # The notes this tag publishes, or a refusal, before any image is built or pushed.
-          notes="$(bash seaweed-block/scripts/release-notes-check.sh "${version}")"
+          notes="$(bash seaweed-block/.github/scripts/release-notes-check.sh "${version}")"
           echo "notes=${notes}" >> "$GITHUB_OUTPUT"
           stable=false
           move_alpha=false

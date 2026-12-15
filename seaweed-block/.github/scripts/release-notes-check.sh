@@ -13,7 +13,7 @@
 set -euo pipefail
 [ "$#" -ge 1 ] && [ "$#" -le 2 ] || { echo "usage: release-notes-check.sh VERSION [MODULE]" >&2; exit 2; }
 version=$1
-module=${2:-$(cd "$(dirname "$0")/.." && pwd)}
+module=${2:-$(cd "$(dirname "$0")/../.." && pwd)}
 if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
   echo "refusing to publish: tag $version is not vX.Y.Z or vX.Y.Z-pre" >&2
   exit 1

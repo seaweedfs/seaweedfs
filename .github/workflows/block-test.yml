@@ -104,7 +104,7 @@ jobs:
 
       - name: Release notes contract
         if: matrix.suite == 'unit'
-        run: bash scripts/release-notes-check-test.sh
+        run: bash .github/scripts/release-notes-check-test.sh
 
       - name: Runner disk is NVMe
         # A self-hosted runner whose work, temp or Go cache directory sits on a

@@ -12,7 +12,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 check=${RELEASE_NOTES_CHECK:-$here/release-notes-check.sh}
-workflow=$(cd "$here/../.." && pwd)/.github/workflows/block-release.yml
+workflow=$(cd "$here/../../.." && pwd)/.github/workflows/block-release.yml
 t=$(mktemp -d); trap 'rm -rf -- "${t:?}"' EXIT
 n=0
 notes() { # notes VERSION TEXT...: a module in $t/m<n> whose notes for VERSION hold TEXT (printf format)
@@ -72,7 +72,7 @@ tr -d '\r' < "$workflow" > "$t/workflow.yml"
 # The call is a plain assignment: under "set -e" its status is the script's.
 # "export x=$(...)", "readonly", "local", a "|| true" and a substitution
 # inside another command's words all hide that status (part 3).
-call='notes="$(bash seaweed-block/scripts/release-notes-check.sh "${version}")"'
+call='notes="$(bash seaweed-block/.github/scripts/release-notes-check.sh "${version}")"'
 awk '
   $0 == "      - name: Compute image tags" { step = 1; next }
   step && /^      - name:/ { exit }
@@ -84,7 +84,7 @@ grep -qx '        shell: bash' "$t/step.head" || { echo "FAIL: the tag step does
 [ "$(head -n 1 "$t/step.sh")" = 'set -euo pipefail' ] || { echo "FAIL: the tag step does not begin with set -euo pipefail"; exit 1; }
 [ "$(grep -c 'release-notes-check.sh' "$t/step.sh")" = 1 ] && grep -qxF "$call" "$t/step.sh" || { echo "FAIL: the tag step's call is not exactly: $call"; grep -n 'release-notes-check.sh' "$t/step.sh" || true; exit 1; }
 echo "ok: the tag step calls the script in a plain assignment under set -euo pipefail"
-checked=$(grep -n -m 1 'bash seaweed-block/scripts/release-notes-check.sh' "$t/workflow.yml" | cut -d: -f1)
+checked=$(grep -n -m 1 'bash seaweed-block/.github/scripts/release-notes-check.sh' "$t/workflow.yml" | cut -d: -f1)
 pushed=$(grep -n -m 1 'push: true' "$t/workflow.yml" | cut -d: -f1)
 [ -n "$pushed" ] && [ "$checked" -lt "$pushed" ] || { echo "FAIL: the notes check (line $checked) does not come before the first push (line ${pushed:-none})"; exit 1; }
 echo "ok: the workflow checks the notes before its first push"
@@ -93,8 +93,8 @@ printf '#!/bin/sh\necho seaweed-block/v9.9.9\n' > "$t/tools/git"; chmod +x "$t/t
 run_step() { # run_step FILE TAG TEXT...: run a tag step for TAG over notes holding TEXT, as the runner does; sets r and rc
   local file=$1 tag=$2; shift 2
   n=$((n+1)); r="$t/r$n"; rc=0
-  mkdir -p "$r/seaweed-block/scripts" "$r/seaweed-block/docs/releases"
-  cp "$check" "$r/seaweed-block/scripts/release-notes-check.sh"
+  mkdir -p "$r/seaweed-block/.github/scripts" "$r/seaweed-block/docs/releases"
+  cp "$check" "$r/seaweed-block/.github/scripts/release-notes-check.sh"
   # shellcheck disable=SC2059
   printf "$@" > "$r/seaweed-block/docs/releases/v9.9.9.md"
   (cd "$r" && PATH="$t/tools:$PATH" GITHUB_SHA=0123456789abcdef0123456789abcdef01234567 GITHUB_REF_NAME="seaweed-block/$tag" \
@@ -127,7 +127,7 @@ step fail "placeholder notes, final version" v9.9.9 "$placeholder"
 # script's refusal from the shell; the step then passes over placeholder notes
 # and writes image tags, which is what "step fail" refuses. ("local" outside a
 # function is an error by itself, so its mutant is a function.)
-sub='$(bash seaweed-block/scripts/release-notes-check.sh "${version}")'
+sub='$(bash seaweed-block/.github/scripts/release-notes-check.sh "${version}")'
 written='echo "notes=${notes}" >> "$GITHUB_OUTPUT"'
 mutant() { # mutant hides|stops NAME LINE [drop]: the step with its call replaced by LINE (drop: without its next line)
   local want=$1 name=$2
@@ -148,7 +148,7 @@ mutant hides "local, in a function that writes the output" "f() { local notes=\"
 mutant hides "the call followed by || true" "notes=\"$sub\" || true"
 mutant hides "the substitution inside another command" "echo \"notes=$sub\" >> \"\$GITHUB_OUTPUT\"" drop
 # A pipeline inside the substitution is stopped by pipefail, and only by it.
-piped="notes=\"\$(bash seaweed-block/scripts/release-notes-check.sh \"\${version}\" | tail -n 1)\""
+piped="notes=\"\$(bash seaweed-block/.github/scripts/release-notes-check.sh \"\${version}\" | tail -n 1)\""
 mutant stops "a pipeline inside the substitution, under pipefail" "$piped"
 sed -i '1s/^set -euo pipefail$/set -eu/' "$t/step.sh"
 shell_flags=-e mutant hides "the same pipeline, with pipefail taken from the step and from the shell" "$piped"
