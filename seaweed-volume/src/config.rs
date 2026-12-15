@@ -4,6 +4,7 @@ use std::net::UdpSocket;
 use std::path::PathBuf;
 
 use crate::security::tls::TlsPolicy;
+use crate::storage::dat_read_mode::DatReadMode;
 
 /// How this module reads the environment.
 ///
@@ -121,6 +122,12 @@ pub struct Cli {
     /// [local|proxy|redirect] how to deal with non-local volume.
     #[arg(long = "readMode", default_value = "proxy")]
     pub read_mode: String,
+
+    /// <experimental> how volume .dat files are read: [buffered|random|dontcache|direct].
+    /// random disables readahead, dontcache drops pages after each read (Linux 6.14+),
+    /// direct uses O_DIRECT; all but buffered are Linux-only.
+    #[arg(long = "dat.readMode", default_value = "buffered")]
+    pub dat_read_mode: String,
 
     /// CPU profile output file.
     #[arg(long = "cpuprofile", default_value = "")]
@@ -297,6 +304,7 @@ pub struct VolumeServerConfig {
     pub white_list: Vec<String>,
     pub fix_jpg_orientation: bool,
     pub read_mode: ReadMode,
+    pub dat_read_mode: DatReadMode,
     pub cpu_profile: String,
     pub mem_profile: String,
     pub compaction_byte_per_second: i64,
@@ -993,6 +1001,8 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         "redirect" => ReadMode::Redirect,
         other => panic!("Unknown readMode: {}. Use local|proxy|redirect", other),
     };
+    let dat_read_mode =
+        DatReadMode::parse(&cli.dat_read_mode).unwrap_or_else(|e| panic!("-dat.readMode: {e}"));
 
     // Parse security config from TOML file
     let sec = parse_security_config_with_env(&cli.security_file, env);
@@ -1031,6 +1041,7 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         white_list,
         fix_jpg_orientation: cli.fix_jpg_orientation,
         read_mode,
+        dat_read_mode,
         cpu_profile: cli.cpu_profile,
         mem_profile: cli.mem_profile,
         compaction_byte_per_second: cli.compaction_mb_per_second as i64 * 1024 * 1024,
@@ -2116,6 +2127,18 @@ mod tests {
                 resolve_config_with_env(Cli::parse_from(["bin", "--index", input]), &|_| None);
             assert_eq!(cfg.index_type, expected, "input={}", input);
         }
+    }
+
+    #[test]
+    fn test_resolve_config_dat_read_mode() {
+        let _guard = process_state_lock();
+        let cfg = resolve_config_with_env(Cli::parse_from(["bin"]), &|_| None);
+        assert_eq!(cfg.dat_read_mode, DatReadMode::Buffered);
+        let cfg = resolve_config_with_env(
+            Cli::parse_from(["bin", "--dat.readMode", "direct"]),
+            &|_| None,
+        );
+        assert_eq!(cfg.dat_read_mode, DatReadMode::Direct);
     }
 
     #[test]

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tracing::{debug, error, info, warn};
 
+use crate::storage::dat_read_mode::DatReader;
 use crate::storage::disk_location::is_read_only_mount;
 use crate::storage::idx;
 use crate::storage::io::read_exact_at;
@@ -688,6 +689,13 @@ pub(crate) mod needle_write_hook {
 /// without loading the entire payload into memory.
 pub(crate) enum NeedleStreamSource {
     Local(File),
+    /// A volume's `.dat` read in its `-dat.readMode`; `read_only` is the
+    /// volume state when the stream began.
+    Dat {
+        file: File,
+        reader: Arc<DatReader>,
+        read_only: bool,
+    },
     Remote(RemoteDatFile),
 }
 
@@ -695,6 +703,11 @@ impl NeedleStreamSource {
     pub(crate) fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         match self {
             NeedleStreamSource::Local(file) => read_exact_at(file, buf, offset),
+            NeedleStreamSource::Dat {
+                file,
+                reader,
+                read_only,
+            } => reader.read_exact_at(file, buf, offset, *read_only),
             NeedleStreamSource::Remote(remote) => remote.read_exact_at(buf, offset),
         }
     }
@@ -1713,6 +1726,8 @@ fn read_remote_super_block(
 /// `*_io` or `*_locked` and must never re-lock `self.io`.
 pub(crate) struct VolumeIo {
     dat_file: Option<File>,
+    /// How `dat_file` is read, per `-dat.readMode`; replaced with it.
+    dat_reader: Option<Arc<DatReader>>,
     remote_dat_file: Option<RemoteDatFile>,
     nm: Option<NeedleMap>,
     /// Make the next .dat or .idx flush fail, so tests can exercise the durable
@@ -1904,6 +1919,7 @@ impl Volume {
             collection: collection.to_string(),
             io: RwLock::new(VolumeIo {
                 dat_file: None,
+                dat_reader: None,
                 remote_dat_file: None,
                 nm: None,
                 #[cfg(test)]
@@ -1966,6 +1982,7 @@ impl Volume {
             collection: collection.to_string(),
             io: RwLock::new(VolumeIo {
                 dat_file: None,
+                dat_reader: None,
                 remote_dat_file: None,
                 nm: None,
                 #[cfg(test)]
@@ -2240,6 +2257,10 @@ impl Volume {
             )));
         }
 
+        io.dat_reader = io
+            .dat_file
+            .as_ref()
+            .map(|f| Arc::new(DatReader::open(f, &dat_path)));
         let mut remote_super_block_failed = false;
         if already_has_super_block {
             match self.read_super_block(io) {
@@ -2705,6 +2726,7 @@ impl Volume {
         };
 
         io.dat_file = None;
+        io.dat_reader = None;
         io.remote_dat_file = Some(RemoteDatFile {
             backend,
             key: storage_key,
@@ -2724,7 +2746,10 @@ impl Volume {
         offset: u64,
     ) -> Result<(), VolumeError> {
         if let Some(dat_file) = io.dat_file.as_ref() {
-            read_exact_at(dat_file, buf, offset)?;
+            match io.dat_reader.as_ref() {
+                Some(r) => r.read_exact_at(dat_file, buf, offset, self.is_read_only())?,
+                None => read_exact_at(dat_file, buf, offset)?,
+            }
             Ok(())
         } else if let Some(remote_dat_file) = io.remote_dat_file.as_ref() {
             remote_dat_file.read_exact_at(buf, offset)?;
@@ -3216,10 +3241,18 @@ impl Volume {
             // `seek_read`, which moves it under a concurrent append. Opened
             // while the caller's io guard excludes a vacuum swap, the path
             // names the inode `dat_file` holds.
-            Ok(NeedleStreamSource::Local(open_volume_file(
-                OpenOptions::new().read(true),
-                self.file_name(".dat"),
-            )?))
+            let file = open_volume_file(OpenOptions::new().read(true), self.file_name(".dat"))?;
+            Ok(match io.dat_reader.clone() {
+                Some(reader) => {
+                    reader.prepare(&file);
+                    NeedleStreamSource::Dat {
+                        file,
+                        reader,
+                        read_only: self.is_read_only(),
+                    }
+                }
+                None => NeedleStreamSource::Local(file),
+            })
         } else if let Some(remote) = io.remote_dat_file.clone() {
             Ok(NeedleStreamSource::Remote(remote))
         } else {
@@ -5335,6 +5368,7 @@ impl Volume {
         let file = open_volume_file(OpenOptions::new().read(true).write(true), self.dat_path())?;
         let mut io = self.io.write().unwrap();
         io.remote_dat_file = None;
+        io.dat_reader = Some(Arc::new(DatReader::open(&file, &self.dat_path())));
         io.dat_file = Some(file);
         Ok(())
     }
@@ -6374,6 +6408,7 @@ impl Volume {
                 let _ = dat_file.sync_all();
             }
             io.dat_file = None;
+            io.dat_reader = None;
             io.remote_dat_file = None;
             vacuum_record
         };
@@ -6783,6 +6818,7 @@ impl Volume {
             true
         };
         io.dat_file = None;
+        io.dat_reader = None;
         io.remote_dat_file = None;
         // When the .dat flushed, checkpoint the index so the next load starts
         // from the recorded .idx size. When it did not, skip the checkpoint:

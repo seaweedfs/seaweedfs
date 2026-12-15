@@ -131,6 +131,7 @@ mod tests {
             white_list: vec![],
             fix_jpg_orientation: false,
             read_mode: ReadMode::Local,
+            dat_read_mode: crate::storage::dat_read_mode::DatReadMode::Buffered,
             allow_untrusted_remote_endpoints: false,
             fsync_min_batch_bytes: 1024 * 1024,
             fsync_min_batch_requests: 128,
