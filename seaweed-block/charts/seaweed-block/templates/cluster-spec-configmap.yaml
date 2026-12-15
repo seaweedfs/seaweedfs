@@ -11,7 +11,7 @@ data:
 {{- range $i, $node := .Values.blockNodes }}
 {{- $internalIP := required "blockNodes[].internalIP is required" $node.internalIP }}
 {{- if hasKey $node "ctrlPort" }}
-{{- fail (printf "blockNodes[%d].ctrlPort is not a key: set the control port as controlPort (it was ignored and 19102 used)" $i) }}
+{{- fail (printf "blockNodes[%d].ctrlPort is not a key and was always ignored: remove it; this node's control port is %v (its controlPort, or the default 19102)" $i (default 19102 $node.controlPort)) }}
 {{- end }}
 {{- $frontendIP := default $internalIP $node.frontendIP }}
 {{- $managementIP := default $internalIP $node.managementIP }}
