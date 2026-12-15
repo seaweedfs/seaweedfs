@@ -150,8 +150,8 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 	if err != nil {
 		return err
 	}
-	volumeReplicas, allLocations := collectVolumeReplicaLocations(topologyInfo)
 	if *readQuietPeriod > 0 {
+		volumeReplicas, _ := collectVolumeReplicaLocations(topologyInfo)
 		volumeIds = keepReadQuietVolumes(writer, volumeIds, volumeReplicas, *readQuietPeriod, time.Now(), func(server pb.ServerAddress, vid needle.VolumeId) (*volume_server_pb.VolumeStatusResponse, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -160,23 +160,48 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 	}
 	fmt.Printf("tier move volumes: %v\n", volumeIds)
 
+	return c.moveVolumes(commandEnv, writer, topologyInfo, volumeIds, tierMoveOptions{
+		toDiskType:      toDiskType,
+		toDataCenter:    *toDataCenter,
+		toReplication:   *replicationString,
+		parallelLimit:   *parallelLimit,
+		ioBytePerSecond: *ioBytePerSecond,
+		apply:           *applyChange,
+	})
+}
+
+// tierMoveOptions says where moveVolumes puts the volumes, and how fast.
+type tierMoveOptions struct {
+	toDiskType      types.DiskType
+	toDataCenter    string // "" places the volumes in any data center
+	toReplication   string // "" keeps each volume's replication
+	parallelLimit   int    // copies at once, 0 for no limit
+	ioBytePerSecond int64  // per copy, 0 for no limit
+	apply           bool   // false only says what would move
+}
+
+// moveVolumes moves the volumes to opts.toDiskType: it reconciles each volume's
+// replicas and queues the move on a destination of that disk type, whose
+// worker moves it. topologyInfo is the topology the volumes were picked from.
+func (c *commandVolumeTierMove) moveVolumes(commandEnv *CommandEnv, writer io.Writer, topologyInfo *master_pb.TopologyInfo, volumeIds []needle.VolumeId, opts tierMoveOptions) (err error) {
 	// Collect volume ID to collection name mapping for the sync operation
 	volumeIdToCollection := collectVolumeIdToCollection(topologyInfo, volumeIds)
 
-	allLocations = filterLocationsByDiskType(allLocations, toDiskType)
-	if *toDataCenter != "" {
-		allLocations = filterLocationsByDataCenter(allLocations, *toDataCenter)
+	volumeReplicas, allLocations := collectVolumeReplicaLocations(topologyInfo)
+	allLocations = filterLocationsByDiskType(allLocations, opts.toDiskType)
+	if opts.toDataCenter != "" {
+		allLocations = filterLocationsByDataCenter(allLocations, opts.toDataCenter)
 	}
-	keepDataNodesSorted(allLocations, toDiskType)
+	keepDataNodesSorted(allLocations, opts.toDiskType)
 	if len(allLocations) == 0 {
-		return fmt.Errorf("no volume server found with disk type %s%s", toDiskType.ReadableString(), dataCenterSuffix(*toDataCenter))
+		return fmt.Errorf("no volume server found with disk type %s%s", opts.toDiskType.ReadableString(), dataCenterSuffix(opts.toDataCenter))
 	}
 
 	c.queues = make(map[pb.ServerAddress]chan volumeTierMoveJob)
 	for _, dst := range allLocations {
 		c.queues[pb.NewServerAddressFromDataNode(dst.dataNode)] = make(chan volumeTierMoveJob, tierMoveQueueLength)
 	}
-	wait := startTierMoveWorkers(allLocations, c.queues, *parallelLimit, c.Lock, func(dst location, job volumeTierMoveJob) {
+	wait := startTierMoveWorkers(allLocations, c.queues, opts.parallelLimit, c.Lock, func(dst location, job volumeTierMoveJob) {
 		locations, found := commandEnv.MasterClient.GetLocationsClone(uint32(job.vid))
 		if !found {
 			fmt.Fprintf(writer, "volume %d not found\n", job.vid)
@@ -192,11 +217,11 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 		if job.alreadyPlaced {
 			fmt.Fprintf(writer, "completing move of volume %d already on %s ...\n", job.vid, dst.dataNode.Id)
 		} else {
-			fmt.Fprintf(writer, "moving volume %d from %s to %s with disk type %s ...\n", job.vid, job.src, dst.dataNode.Id, toDiskType.ReadableString())
+			fmt.Fprintf(writer, "moving volume %d from %s to %s with disk type %s ...\n", job.vid, job.src, dst.dataNode.Id, opts.toDiskType.ReadableString())
 		}
 
-		if *applyChange {
-			if err := c.doMoveOneVolume(commandEnv, writer, job.vid, toDiskType, *toDataCenter, locations, job.src, dst, *ioBytePerSecond, replicationString, job.alreadyPlaced); err != nil {
+		if opts.apply {
+			if err := c.doMoveOneVolume(commandEnv, writer, job.vid, opts.toDiskType, opts.toDataCenter, locations, job.src, dst, opts.ioBytePerSecond, &opts.toReplication, job.alreadyPlaced); err != nil {
 				fmt.Fprintf(writer, "move volume %d %s => %s: %v\n", job.vid, job.src, dst.dataNode.Id, err)
 			}
 		}
@@ -204,7 +229,7 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 
 	for _, vid := range volumeIds {
 		collection := volumeIdToCollection[vid]
-		if err = c.doVolumeTierMove(commandEnv, writer, vid, collection, toDiskType, *toDataCenter, allLocations, volumeReplicas[uint32(vid)], *replicationString, *applyChange); err != nil {
+		if err = c.doVolumeTierMove(commandEnv, writer, vid, collection, opts.toDiskType, opts.toDataCenter, allLocations, volumeReplicas[uint32(vid)], opts.toReplication, opts.apply); err != nil {
 			fmt.Printf("tier move volume %d: %v\n", vid, err)
 		}
 		allLocations = rotateDataNodes(allLocations)
