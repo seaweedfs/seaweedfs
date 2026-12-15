@@ -103,3 +103,30 @@ func TestS3TablesIdentityPolicyBucketTagDeny(t *testing.T) {
 		Credentials: []*iam_pb.Credential{{AccessKey: "owner", SecretKey: "owner-secret"}}}))
 	require.NotEqual(t, http.StatusOK, getTableBucket())
 }
+
+// The Iceberg catalog judges a policy's aws:SourceIp condition by the
+// catalog caller's address, as the S3 Tables API does.
+func TestS3TablesIdentityPolicySourceIp(t *testing.T) {
+	s3a, router, _ := newRowsTestServerOnFiler(t)
+	require.NoError(t, s3a.iam.PutPolicy("FromOffice", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",`+
+		`"Action":"s3tables:ListNamespaces","Resource":"*","Condition":{"IpAddress":{"aws:SourceIp":"192.0.2.0/24"}}}]}`))
+	require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: "member", PolicyNames: []string{"FromOffice"},
+		Credentials: []*iam_pb.Credential{{AccessKey: "member", SecretKey: "member-secret"}}}))
+	catalog := mux.NewRouter().SkipClean(true)
+	iceberg.NewServer(s3a, s3a).RegisterRoutes(catalog)
+	serve := func(handler http.Handler, target, remoteAddr string) int {
+		r := httptest.NewRequest(http.MethodGet, "http://localhost:8333"+target, nil)
+		r.RemoteAddr = remoteAddr
+		signRowsRequest(t, r, "member", nil)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, r)
+		return rr.Code
+	}
+	for _, c := range []struct {
+		remoteAddr string
+		code       int
+	}{{"192.0.2.7:4321", http.StatusOK}, {"198.51.100.7:4321", http.StatusNotFound}} {
+		require.Equal(t, c.code, serve(router, "/namespaces/"+rowsTestBucketPath, c.remoteAddr), c.remoteAddr)
+		require.Equal(t, c.code, serve(catalog, "/v1/"+rowsTestBucket+"/namespaces", c.remoteAddr), c.remoteAddr)
+	}
+}

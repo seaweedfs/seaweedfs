@@ -239,10 +239,30 @@ func (m *Manager) GetTableBucketEntry(ctx context.Context, filerClient FilerClie
 	return nil, nil, getErr
 }
 
+type callerKey struct{}
+
+// WithCaller makes the requests a Manager builds under ctx carry r's client
+// address, TLS state and request headers that policy conditions read, so an
+// operation run for r is judged as r itself would be.
+func WithCaller(ctx context.Context, r *http.Request) context.Context {
+	caller := &http.Request{RemoteAddr: r.RemoteAddr, TLS: r.TLS, Header: make(http.Header)}
+	for _, key := range []string{"X-Forwarded-For", "User-Agent", "Referer"} {
+		if values := r.Header.Values(key); len(values) > 0 {
+			caller.Header[key] = values
+		}
+	}
+	return context.WithValue(ctx, callerKey{}, caller)
+}
+
 func newManagerRequest(ctx context.Context, operation string, body []byte, identity string) (*http.Request, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
+	}
+	if caller, ok := ctx.Value(callerKey{}).(*http.Request); ok {
+		httpReq.RemoteAddr = caller.RemoteAddr
+		httpReq.TLS = caller.TLS
+		httpReq.Header = caller.Header.Clone()
 	}
 	httpReq.Header.Set("Content-Type", "application/x-amz-json-1.1")
 	httpReq.Header.Set("X-Amz-Target", "S3Tables."+operation)
