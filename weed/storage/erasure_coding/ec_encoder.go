@@ -10,6 +10,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -528,7 +529,7 @@ func loadRebuildSidecar(baseFileName string, ctx *ECContext, additionalDirs []st
 	return prot, BitrotOn
 }
 
-func encodeData(file *os.File, enc reedsolomon.Encoder, startOffset, blockSize int64, buffers [][]byte, outputs []*os.File, ctx *ECContext, builders []*shardChecksumBuilder) error {
+func encodeData(file *os.File, enc reedsolomon.Encoder, startOffset, blockSize int64, buffers [][]byte, outputs []*os.File, ctx *ECContext, builders []*shardChecksumBuilder, cache *encodeCacheDroppers) error {
 
 	bufferSize := int64(len(buffers[0]))
 	if bufferSize == 0 {
@@ -541,7 +542,7 @@ func encodeData(file *os.File, enc reedsolomon.Encoder, startOffset, blockSize i
 	}
 
 	for b := int64(0); b < batchCount; b++ {
-		err := encodeDataOneBatch(file, enc, startOffset+b*bufferSize, blockSize, buffers, outputs, ctx, builders)
+		err := encodeDataOneBatch(file, enc, startOffset+b*bufferSize, blockSize, buffers, outputs, ctx, builders, cache)
 		if err != nil {
 			return err
 		}
@@ -574,11 +575,12 @@ func closeEcFiles(files []*os.File) {
 	}
 }
 
-func encodeDataOneBatch(file *os.File, enc reedsolomon.Encoder, startOffset, blockSize int64, buffers [][]byte, outputs []*os.File, ctx *ECContext, builders []*shardChecksumBuilder) error {
+func encodeDataOneBatch(file *os.File, enc reedsolomon.Encoder, startOffset, blockSize int64, buffers [][]byte, outputs []*os.File, ctx *ECContext, builders []*shardChecksumBuilder, cache *encodeCacheDroppers) error {
 
 	// read data into buffers
 	for i := 0; i < ctx.DataShards; i++ {
 		n, err := file.ReadAt(buffers[i], startOffset+blockSize*int64(i))
+		cache.dat.Done(startOffset+blockSize*int64(i), int64(n))
 		if err != nil {
 			if err != io.EOF {
 				return err
@@ -601,6 +603,7 @@ func encodeDataOneBatch(file *os.File, enc reedsolomon.Encoder, startOffset, blo
 		if err != nil {
 			return err
 		}
+		cache.shards[i].Wrote(int64(len(buffers[i])))
 		// Accumulate this shard's block CRC over exactly the bytes written.
 		if builders != nil && builders[i] != nil {
 			builders[i].write(buffers[i])
@@ -608,6 +611,36 @@ func encodeDataOneBatch(file *os.File, enc reedsolomon.Encoder, startOffset, blo
 	}
 
 	return nil
+}
+
+// encodeCacheDroppers keeps an encode or rebuild pass out of the page cache:
+// the source is read once and the shards it writes are not read back.
+type encodeCacheDroppers struct {
+	dat    *backend.ReadCacheDropper
+	inputs []*backend.ReadCacheDropper
+	shards []*backend.WriteCacheDropper
+}
+
+func newEncodeCacheDroppers(dat *os.File, outputs []*os.File) *encodeCacheDroppers {
+	c := &encodeCacheDroppers{
+		// The data shards read the row in parallel stripes, not one stream.
+		dat:    backend.NewReadCacheDropper(dat, backend.BackgroundOpEcEncode, false),
+		shards: make([]*backend.WriteCacheDropper, len(outputs)),
+	}
+	for i, f := range outputs {
+		c.shards[i] = backend.NewWriteCacheDropper(f, backend.BackgroundOpEcEncode, 0)
+	}
+	return c
+}
+
+func (c *encodeCacheDroppers) close() {
+	c.dat.Close()
+	for _, d := range c.inputs {
+		d.Close()
+	}
+	for _, d := range c.shards {
+		d.Close()
+	}
 }
 
 func encodeDatFile(remainingSize int64, baseFileName string, bufferSize int, largeBlockSize int64, file *os.File, smallBlockSize int64, ctx *ECContext, builders []*shardChecksumBuilder) error {
@@ -629,13 +662,15 @@ func encodeDatFile(remainingSize int64, baseFileName string, bufferSize int, lar
 	if err != nil {
 		return fmt.Errorf("failed to open ec files %s: %v", baseFileName, err)
 	}
+	cache := newEncodeCacheDroppers(file, outputs)
+	defer cache.close()
 
 	// Pre-calculate row sizes to avoid redundant calculations in loops
 	largeRowSize := largeBlockSize * int64(ctx.DataShards)
 	smallRowSize := smallBlockSize * int64(ctx.DataShards)
 
 	for remainingSize >= largeRowSize {
-		err = encodeData(file, enc, processedSize, largeBlockSize, buffers, outputs, ctx, builders)
+		err = encodeData(file, enc, processedSize, largeBlockSize, buffers, outputs, ctx, builders, cache)
 		if err != nil {
 			return fmt.Errorf("failed to encode large chunk data: %w", err)
 		}
@@ -643,7 +678,7 @@ func encodeDatFile(remainingSize int64, baseFileName string, bufferSize int, lar
 		processedSize += largeRowSize
 	}
 	for remainingSize > 0 {
-		err = encodeData(file, enc, processedSize, smallBlockSize, buffers, outputs, ctx, builders)
+		err = encodeData(file, enc, processedSize, smallBlockSize, buffers, outputs, ctx, builders, cache)
 		if err != nil {
 			return fmt.Errorf("failed to encode small chunk data: %w", err)
 		}
@@ -695,6 +730,19 @@ func rebuildEcFiles(shardHasData []bool, inputFiles []*os.File, outputFiles []*o
 		}
 	}
 
+	cache := &encodeCacheDroppers{
+		inputs: make([]*backend.ReadCacheDropper, ctx.Total()),
+		shards: make([]*backend.WriteCacheDropper, ctx.Total()),
+	}
+	for i := 0; i < ctx.Total(); i++ {
+		if shardHasData[i] {
+			cache.inputs[i] = backend.NewReadCacheDropper(inputFiles[i], backend.BackgroundOpEcRebuild, true)
+		} else {
+			cache.shards[i] = backend.NewWriteCacheDropper(outputFiles[i], backend.BackgroundOpEcRebuild, 0)
+		}
+	}
+	defer cache.close()
+
 	for startOffset := int64(0); startOffset < expectedShardSize; {
 		thisBlock := int64(ErasureCodingSmallBlockSize)
 		if remaining := expectedShardSize - startOffset; remaining < thisBlock {
@@ -709,6 +757,7 @@ func rebuildEcFiles(shardHasData []bool, inputFiles []*os.File, outputFiles []*o
 			}
 			b := buffers[i][:thisBlock]
 			n, readErr := inputFiles[i].ReadAt(b, startOffset)
+			cache.inputs[i].Done(startOffset, int64(n))
 			if readErr != nil && readErr != io.EOF {
 				return fmt.Errorf("ec rebuild read shard %d at %d: %w", i, startOffset, readErr)
 			}
@@ -733,6 +782,7 @@ func rebuildEcFiles(shardHasData []bool, inputFiles []*os.File, outputFiles []*o
 			if int64(n) != thisBlock {
 				return fmt.Errorf("ec rebuild short write shard %d at %d: got %d want %d", i, startOffset, n, thisBlock)
 			}
+			cache.shards[i].Wrote(thisBlock)
 		}
 		startOffset += thisBlock
 	}

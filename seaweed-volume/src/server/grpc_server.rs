@@ -2674,6 +2674,12 @@ impl VolumeServer for VolumeGrpcService {
             use std::io::Read;
             let buffer_size = 2 * 1024 * 1024u64; // 2MB chunks
             let mut reader = std::io::BufReader::new(file);
+            let mut cache = crate::storage::page_cache::ReadCacheDropper::new(
+                Some(reader.get_ref()),
+                crate::storage::page_cache::OP_COPY,
+                true,
+            );
+            let mut read_offset = 0u64;
             let mut bytes_to_read = stop_offset;
             let mut first = true;
 
@@ -2683,6 +2689,8 @@ impl VolumeServer for VolumeGrpcService {
                 match reader.read(&mut buf) {
                     Ok(0) => break, // EOF
                     Ok(n) => {
+                        cache.done(read_offset, n as u64);
+                        read_offset += n as u64;
                         let n = std::cmp::min(n, bytes_to_read as usize);
                         buf.truncate(n);
                         let msg = volume_server_pb::CopyFileResponse {
@@ -7854,6 +7862,17 @@ where
             .open(dest_path)
             .map_err(|e| Status::internal(format!("open file {}: {}", dest_path, e)))?
     };
+    // An append open starts at the end: a preallocated .dat keeps its size at 0.
+    let write_base = if is_append {
+        file.metadata().map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut cache = crate::storage::page_cache::WriteCacheDropper::new(
+        Some(&file),
+        crate::storage::page_cache::OP_COPY,
+        write_base,
+    );
 
     let mut progressed_bytes: i64 = 0;
     let mut modified_ts_ns: i64 = 0;
@@ -7891,6 +7910,7 @@ where
             use std::io::Write;
             file.write_all(&resp.file_content)
                 .map_err(|e| Status::internal(format!("write file {}: {}", dest_path, e)))?;
+            cache.wrote(resp.file_content.len() as u64);
             progressed_bytes += resp.file_content.len() as i64;
             // Writes past settle_skip are new usage statfs can see; the
             // copy's headroom charge settles as they land.
@@ -7922,6 +7942,11 @@ where
         }
     }
 
+    // Nothing fsyncs the copy, so the dropper's writeback wait is the only
+    // place a failed write can surface.
+    cache
+        .finish()
+        .map_err(|e| Status::internal(format!("write file {}: {}", dest_path, e)))?;
     // If source file didn't exist (no modifiedTsNs received), remove empty file
     // Go only removes when !isAppend
     if modified_ts_ns == 0 && !is_append {

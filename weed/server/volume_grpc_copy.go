@@ -853,17 +853,20 @@ func writeToFile(client volume_server_pb.VolumeServer_CopyFileClient, fileName s
 	if err != nil {
 		return modifiedTsNs, fmt.Errorf("open file %s: %w", writePath, err)
 	}
+	cacheDropper := backend.NewWriteCacheDropper(dst, backend.BackgroundOpCopy, 0)
 	// Track the destination handle through a closer that runs at most once.
 	// On Windows os.Remove fails while the file is still open, so any path
 	// that wants to delete the file we just created must close the handle
 	// first. The deferred call here is the safety net for normal returns.
 	dstClosed := false
-	closeDst := func() {
+	closeDst := func() error {
 		if dstClosed {
-			return
+			return nil
 		}
 		dstClosed = true
+		dropErr := cacheDropper.Close()
 		_ = dst.Close()
+		return dropErr
 	}
 	defer closeDst()
 
@@ -902,6 +905,7 @@ func writeToFile(client volume_server_pb.VolumeServer_CopyFileClient, fileName s
 			removeIncomplete("write error")
 			return modifiedTsNs, fmt.Errorf("write file %s: %w", fileName, writeErr)
 		}
+		cacheDropper.Wrote(int64(len(resp.FileContent)))
 		progressedBytes += int64(len(resp.FileContent))
 		if progressFn != nil {
 			if !progressFn(progressedBytes) {
@@ -925,9 +929,14 @@ func writeToFile(client volume_server_pb.VolumeServer_CopyFileClient, fileName s
 		return modifiedTsNs, nil
 	}
 
+	// Nothing fsyncs the copy, so the dropper's writeback wait is the only
+	// place a failed write can surface.
+	if dropErr := closeDst(); dropErr != nil {
+		removeIncomplete("writeback error")
+		return modifiedTsNs, fmt.Errorf("write file %s: %w", fileName, dropErr)
+	}
 	// Commit the staged temp into place.
 	if stageThenCommit {
-		closeDst()
 		if renameErr := os.Rename(writePath, fileName); renameErr != nil {
 			os.Remove(writePath)
 			return modifiedTsNs, fmt.Errorf("commit copied file %s: %w", fileName, renameErr)
@@ -1068,10 +1077,15 @@ func (vs *VolumeServer) CopyFile(req *volume_server_pb.CopyFileRequest, stream v
 	}
 	fileModTsNs := fileInfo.ModTime().UnixNano()
 
+	cacheDropper := backend.NewReadCacheDropper(file, backend.BackgroundOpCopy, true)
+	defer cacheDropper.Close()
+	var readOffset int64
 	buffer := make([]byte, BufferSizeLimit)
 
 	for bytesToRead > 0 {
 		bytesread, err := file.Read(buffer)
+		cacheDropper.Done(readOffset, int64(bytesread))
+		readOffset += int64(bytesread)
 
 		// println(fileName, "read", bytesread, "bytes, with target", bytesToRead)
 

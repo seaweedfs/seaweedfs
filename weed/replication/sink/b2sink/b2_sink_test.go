@@ -58,4 +58,9 @@ func TestCreateEntryFinalization(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "SSE-C") || uploads.Load() != 2 {
 		t.Fatalf("source error: got %v, upload attempts %d", err, uploads.Load())
 	}
+
+	entry = &filer_pb.Entry{RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4}}
+	if err := sink.CreateEntry("file", entry, nil); err != nil || uploads.Load() != 2 {
+		t.Fatalf("uncached remote-only file: got %v, upload attempts %d", err, uploads.Load())
+	}
 }

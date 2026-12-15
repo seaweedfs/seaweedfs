@@ -244,7 +244,7 @@ func (localsink *LocalSink) CreateEntry(key string, entry *filer_pb.Entry, signa
 		return err
 	}
 	defer func() {
-		// Clean up temp file on any error (rename removes it on success)
+		// Clean up the temporary file on a failed or skipped copy.
 		if tmpFile != nil {
 			tmpFile.Close()
 			root.Remove(tmpName)
@@ -271,6 +271,11 @@ func (localsink *LocalSink) CreateEntry(key string, entry *filer_pb.Entry, signa
 	} else {
 		if err := repl_util.CopyFromChunkViews(chunkViews, localsink.filerSource, writeFunc, entry); err != nil {
 			return err
+		}
+		// The copier skips uncached remote data without failing the backup.
+		// Discard the empty temporary file so it cannot replace a previous copy.
+		if entry.IsInRemoteOnly() {
+			return nil
 		}
 	}
 

@@ -3,12 +3,15 @@ package broker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mq"
 	"github.com/seaweedfs/seaweedfs/weed/mq/pub_balancer"
+	"github.com/seaweedfs/seaweedfs/weed/mq/topic"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/mq_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/schema_pb"
@@ -292,5 +295,72 @@ func TestConfigureTopicSavesItsRepairWithTheUpdate(t *testing.T) {
 	stored := f.topicConf(t)
 	if got := stored.BrokerPartitionAssignments[0]; got.LeaderBroker != "127.0.0.1:18888" || got.Epoch != 2 || !proto.Equal(stored.Retention, retention) {
 		t.Fatalf("stored %s at epoch %d retention %v", got.LeaderBroker, got.Epoch, stored.Retention)
+	}
+}
+
+// A generation whose end never reached a balancer is reported by the next
+// broker asked to lead it, so the partition gets a new pair instead of every
+// setup refusing the fence: a broker that seals a generation while stopping
+// can go before its report lands, and a follower can stop mid-takeover.
+func TestAnEndedGenerationIsReportedByItsNextLeader(t *testing.T) {
+	fencePath := topic.PartitionFencePath(fenceTestTopic, fenceTestPartition)
+	for name, end := range map[string]func(held *filer_pb.Entry){
+		"sealed by its leader": func(held *filer_pb.Entry) {
+			held.Extended[mq.ExtendedAttrFenceSealed] = []byte("true")
+		},
+		"taken over by a follower that stopped": func(held *filer_pb.Entry) {
+			held.Extended[mq.ExtendedAttrFenceWriter] = []byte("127.0.0.1:19999")
+			held.Attributes.Mtime = time.Now().Add(-2 * fenceSealWait).Unix()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, b := newBalancer(t, "127.0.0.1:17777", "127.0.0.1:19999", "127.0.0.1:20000")
+			f.put(topicConfPath, topicConfEntry(pairAt("127.0.0.1:17777", "127.0.0.1:19999", 1)))
+			if _, err := b.writePartitionFence(context.Background(), fencePath, &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS}, 1, false); err != nil {
+				t.Fatal(err)
+			}
+			held := proto.Clone(f.entry(fencePath)).(*filer_pb.Entry)
+			end(held)
+			f.put(fencePath, held)
+
+			if _, err := b.takePartitionFence(context.Background(), fenceTestTopic, fenceTestPartition, 1); !errors.Is(err, errFenceLost) {
+				t.Fatalf("took the fence of an ended generation: %v", err)
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for f.topicConf(t).BrokerPartitionAssignments[0].Epoch == 1 {
+				if time.Now().After(deadline) {
+					t.Fatal("the ended generation was never reported")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
+	}
+}
+
+// A report still retrying for an earlier generation of the same range, which a
+// repartition replaced, does not hold back the report of the current one.
+func TestAnEndedGenerationIsReportedBesideAnEarlierOneOfItsRange(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:17777", "127.0.0.1:19999", "127.0.0.1:20000")
+	ctx, cancel := context.WithCancel(context.Background())
+	b.ctx = ctx
+	t.Cleanup(func() {
+		cancel()
+		for drained := false; !drained; time.Sleep(20 * time.Millisecond) {
+			drained = true
+			b.generationReports.Range(func(any, any) bool { drained = false; return false })
+		}
+	})
+	f.put(topicConfPath, topicConfEntry(pairAt("127.0.0.1:17777", "127.0.0.1:19999", 1)))
+	earlier := fenceTestPartition
+	earlier.UnixTimeNs--
+	b.reportGenerationEndedOnce(fenceTestTopic, earlier, 1)
+	b.reportGenerationEndedOnce(fenceTestTopic, fenceTestPartition, 1)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for f.topicConf(t).BrokerPartitionAssignments[0].Epoch == 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the current generation's report was held back by the earlier one")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

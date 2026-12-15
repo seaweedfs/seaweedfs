@@ -28,6 +28,7 @@ use crate::storage::needle::crc::CRC;
 use crate::storage::needle::needle::{self, Needle, NeedleError, get_actual_size};
 use crate::storage::needle_map::sorted_file::SortedFileNeedleMap;
 use crate::storage::needle_map::{CompactNeedleMap, NeedleMap, NeedleMapKind, RedbNeedleMap};
+use crate::storage::page_cache::{self, ReadCacheDropper, WriteCacheDropper};
 use crate::storage::super_block::{ReplicaPlacement, SUPER_BLOCK_SIZE, SuperBlock};
 use crate::storage::types::*;
 use crate::storage::volume_open::open_volume_file;
@@ -1137,6 +1138,17 @@ impl CompactionJob {
         preallocate_file(&dst, self.preallocate.max(sb_bytes.len() as u64 + live));
         dst.write_all(&sb_bytes)?;
         let mut new_offset = sb_bytes.len() as i64;
+        let mut dst_cache =
+            WriteCacheDropper::new(Some(&dst), page_cache::OP_VACUUM, new_offset as u64);
+        // A fresh open, read in .dat order.
+        let mut src_cache = ReadCacheDropper::new(
+            match &self.src_dat {
+                NeedleStreamSource::Local(f) => Some(f),
+                NeedleStreamSource::Remote(_) => None,
+            },
+            page_cache::OP_VACUUM,
+            true,
+        );
 
         // Build new index in memory
         let mut new_nm = CompactNeedleMap::new();
@@ -1170,6 +1182,10 @@ impl CompactionJob {
                 offset.to_actual_offset(),
                 size,
                 version,
+            );
+            src_cache.done(
+                offset.to_actual_offset() as u64,
+                get_actual_size(size, version) as u64,
             );
             if let Err(e) = read {
                 // Record EIO for health monitoring (parity with Go's checkReadWriteError).
@@ -1216,6 +1232,7 @@ impl CompactionJob {
             // Write needle to destination
             let bytes = n.write_bytes(version);
             dst.write_all(&bytes)?;
+            dst_cache.wrote(bytes.len() as u64);
 
             // Update new index
             new_nm.put(id, Offset::from_actual_offset(new_offset), n.size)?;
@@ -1240,6 +1257,8 @@ impl CompactionJob {
         }
 
         dst.sync_all()?;
+        drop(dst_cache);
+        drop(src_cache);
 
         let dst_dat_size = dst.metadata()?.len();
         if let Err(msg) = check_compacted_against_snapshot(
@@ -4875,6 +4894,7 @@ impl Volume {
 
         let mut count: u64 = 0;
         let mut total_read: i64 = 0;
+        let mut cache = ReadCacheDropper::new(io.dat_file.as_ref(), page_cache::OP_SCRUB, false);
         let walk =
             crate::storage::idx::walk_index_file(&mut idx_file, 0, |needle_id, offset, size| {
                 count += 1;
@@ -4900,13 +4920,18 @@ impl Volume {
                     ..Needle::default()
                 };
                 let mut read_option = ReadOption::default();
-                if let Err(e) = self.read_needle_data_at_unlocked(
+                let read = self.read_needle_data_at_unlocked(
                     &io,
                     &mut n,
                     actual_offset,
                     on_disk_size,
                     &mut read_option,
-                ) {
+                );
+                cache.done(
+                    actual_offset as u64,
+                    get_actual_size(on_disk_size, version) as u64,
+                );
+                if let Err(e) = read {
                     broken.push(format!(
                         "failed to read needle {} on volume {}: {}",
                         needle_id.0, self.id.0, e
@@ -4923,6 +4948,7 @@ impl Volume {
                 }
                 Ok(())
             });
+        drop(cache);
         if let Err(e) = walk {
             broken.push(format!("walk index file: {}", e));
         }
