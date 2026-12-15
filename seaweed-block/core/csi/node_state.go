@@ -74,6 +74,16 @@ func newNodeStateStore(stateDir string) (*nodeStateStore, error) {
 			return nil, fmt.Errorf("node state dir: %w", err)
 		}
 	}
+	// An existing directory is accepted only as this plugin's private one: a
+	// state directory that others may write, or a staged directory with any
+	// group or other bit, is refused; a state directory that others may only
+	// read (a hostPath the kubelet created 0755) is tightened below.
+	if err := checkPrivateDir(stateDir, 0o022); err != nil {
+		return nil, fmt.Errorf("node state dir: %w; it must be a private directory of this plugin", err)
+	}
+	if err := checkPrivateDir(dir, 0o077); err != nil {
+		return nil, fmt.Errorf("node state dir: %w; it must be a private directory of this plugin", err)
+	}
 	// A directory's entry is durable only once its parent is synced. Every
 	// open syncs the chain from the root down, so an earlier open that
 	// stopped before these syncs is completed here.
@@ -267,6 +277,15 @@ func (s *NodeServer) record(volumeID string) (nodeRecord, recordState, error) {
 	return s.state.read(volumeID)
 }
 
+// refuseOwnRecord refuses an operation whose volume's own record cannot be
+// used, naming the record's file so it can be cleared.
+func (s *NodeServer) refuseOwnRecord(volumeID string, err error) error {
+	if s.state != nil {
+		err = fmt.Errorf("%s: %w", s.state.path(volumeID), err)
+	}
+	return refuseRecord(volumeID, err)
+}
+
 func refuseRecord(volumeID string, err error) error {
 	return status.Errorf(codes.FailedPrecondition,
 		"volume %s: the node's record of it cannot be used (%v); nothing was changed", volumeID, err)
@@ -346,7 +365,7 @@ func (s *NodeServer) mountedIdentity(ctx context.Context, volumeID, stagingPath 
 	rec, state, err := s.record(volumeID)
 	switch state {
 	case recordUnknown:
-		return "", "", refuseRecord(volumeID, err)
+		return "", "", s.refuseOwnRecord(volumeID, err)
 	case recordValid:
 		if !sameStagingPath(rec.StagingPath, stagingPath) {
 			return "", "", status.Errorf(codes.FailedPrecondition, "volume %s is recorded at staging path %q, not %q", volumeID, rec.StagingPath, stagingPath)

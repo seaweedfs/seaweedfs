@@ -118,24 +118,32 @@ block.csi.seaweedfs.com
 
 The CSI node plugin keeps one record per staged volume in its state directory on the host (`--state-dir`, chart
 value `csiNode.stateDir`, default `/var/lib/sw-block-csi`, mode 0700; its parent directory must exist). It must be a
-`hostPath`, never an `emptyDir`.
+`hostPath`, never an `emptyDir`, on a host filesystem that survives a reboot. An existing state directory must be a
+directory owned by the plugin's user and not writable by others, and its `staged` directory mode 0700; otherwise the
+plugin refuses to use it.
 If the plugin cannot open the directory, it logs `node state directory: ...` at start and every stage, publish and
 unstage on that node fails. The plugin checks the directory only at start: repair it, then restart the node plugin
 pod on that node (`kubectl -n kube-system delete pod <sw-block-csi-node pod on the node>`) before retrying.
 
-A record that cannot be read fails the operations that need it with `node record <file> (volume "<id>") cannot be
-used`; all new stages on that node fail until it is cleared. To clear it on that node, as root:
+A record that cannot be read fails the operations that read it with `volume <id>: the node's record of it cannot be
+used (<file>: <cause>); nothing was changed`, and every new stage on that node fails with `node record <file> (volume
+"<id>") cannot be used: <cause>` until it is cleared. `<file>` is `<state-dir>/staged/<name>.json`, where `<name>` is the
+volume id in unpadded URL-safe base64 (`printf %s '<id>' | basenc --base64url | tr -d =`). To clear it on that node, as
+root:
 
 1. Stop the workloads using volume `<id>` on the node.
 2. Find the volume's device. iSCSI: while `iscsiadm -m session` lists `<IQN>`, `readlink -f
    /dev/disk/by-path/*<IQN>-lun-*` (for example `/dev/sdc`). NVMe: `grep -l '^<NQN>$'
    /sys/class/nvme-subsystem/*/subsysnqn` names the subsystem; its namespaces are the `nvme*n*` entries in that
    subsystem's directory (for example `/dev/nvme1n1`). If a session or controller exists but no device is found, stop.
+   With host multipath (iSCSI, `stage2Multipath`) the volume has several sessions and the staging mount is on the
+   device-mapper map: `ls /sys/block/<sdX>/holders/` for each of its disks names the map (for example `dm-0`); run
+   step 3 on `/dev/<dm-N>` as well as on each disk.
 3. `findmnt -S <device>` lists the staging mount and every bind mount of the device; unmount each listed target
    (`umount <target>`) and run it again: it must print nothing. The mount paths do not contain the volume id, so a
    name search is no proof.
 4. Disconnect its target: `nvme disconnect -n <NQN>` or `iscsiadm -m node -T <IQN> --logout`.
-5. Remove the record file named in the error. kubelet then stages the volume again when a workload needs it.
+5. Remove `<file>`, the record named in the error. kubelet then stages the volume again when a workload needs it.
 
 ### Same-Node Placement Control
 

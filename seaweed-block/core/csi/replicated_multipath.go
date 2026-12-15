@@ -58,7 +58,7 @@ func (s *NodeServer) mountedReplicationFactor(volumeContext map[string]string, v
 		rec, state, err := s.record(volumeID)
 		switch state {
 		case recordUnknown:
-			return "", refuseRecord(volumeID, err)
+			return "", s.refuseOwnRecord(volumeID, err)
 		case recordValid:
 			if !sameStagingPath(rec.StagingPath, stagingPath) {
 				return "", status.Errorf(codes.FailedPrecondition,
