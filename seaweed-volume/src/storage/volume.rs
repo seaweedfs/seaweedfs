@@ -1135,7 +1135,8 @@ impl CompactionJob {
             .create(true)
             .truncate(true)
             .open(cpd_path)?;
-        preallocate_file(&dst, self.preallocate.max(sb_bytes.len() as u64 + live));
+        let reserved = self.preallocate.max(sb_bytes.len() as u64 + live);
+        preallocate_file(&dst, reserved);
         dst.write_all(&sb_bytes)?;
         let mut new_offset = sb_bytes.len() as i64;
         let mut dst_cache =
@@ -1256,6 +1257,8 @@ impl CompactionJob {
             );
         }
 
+        // The reservation counted needles the copy then skipped as expired or unreadable.
+        trim_preallocation(&dst, self.preallocate, reserved);
         dst.sync_all()?;
         drop(dst_cache);
         drop(src_cache);
@@ -7437,6 +7440,47 @@ pub(crate) fn preallocate_file(file: &File, size: u64) {
     }
 }
 
+/// Frees what `preallocate_file` reserved past the end of a file that came out
+/// shorter than `reserved`, keeping at least `keep` bytes.
+pub(crate) fn trim_preallocation(file: &File, keep: u64, reserved: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        let size = meta.len();
+        if size.max(keep) >= reserved {
+            return;
+        }
+        // Truncating to the current size frees blocks past EOF; ext4 ignores
+        // a hole punched there.
+        let mut res = file.set_len(size);
+        if res.is_ok() && keep > size {
+            // SAFETY: `fd` is borrowed from the live `&File`; the rest are scalars.
+            let ret = unsafe {
+                libc::fallocate(
+                    file.as_raw_fd(),
+                    libc::FALLOC_FL_KEEP_SIZE,
+                    0,
+                    keep as libc::off_t,
+                )
+            };
+            if ret != 0 {
+                res = Err(io::Error::last_os_error());
+            }
+        }
+        if let Err(e) = res {
+            crate::metrics::DAT_LAYOUT_FAILURES
+                .with_label_values(&[DAT_LAYOUT_OP_PREALLOC])
+                .inc();
+            debug!(error = %e, "trim preallocation");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, keep, reserved);
+}
+
 /// struct fsxattr from linux/fs.h.
 #[cfg(target_os = "linux")]
 #[repr(C)]
@@ -7914,6 +7958,46 @@ mod tests {
             "allocated {}",
             md.blocks() * 512
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trim_preallocation_keeps_written_and_keep() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        use std::os::unix::io::AsRawFd;
+        const MIB: u64 = 1 << 20;
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("1.cpd");
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        // SAFETY: an all-zero statfs is a valid value of the plain C struct.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: fd is borrowed from f and st is a valid out-parameter.
+        assert_eq!(unsafe { libc::fstatfs(f.as_raw_fd(), &mut st) }, 0);
+        // SAFETY: fd is borrowed from the live f.
+        if st.f_type as i64 == 0x5846_5342
+            || unsafe { libc::fallocate(f.as_raw_fd(), 1, 0, (8 * MIB) as libc::off_t) } != 0
+        {
+            eprintln!("XFS rounds allocation or fallocate is unsupported, skipping");
+            return;
+        }
+        f.write_all_at(&vec![0u8; MIB as usize], 0).unwrap();
+        let allocated = || fs::metadata(&path).unwrap().blocks() * 512;
+
+        trim_preallocation(&f, 3 * MIB, 8 * MIB);
+        assert!(
+            (3 * MIB..=4 * MIB).contains(&allocated()),
+            "{}",
+            allocated()
+        );
+        trim_preallocation(&f, 0, 8 * MIB);
+        assert!((MIB..=2 * MIB).contains(&allocated()), "{}", allocated());
+        assert_eq!(fs::metadata(&path).unwrap().len(), MIB);
     }
 
     #[cfg(target_os = "linux")]
