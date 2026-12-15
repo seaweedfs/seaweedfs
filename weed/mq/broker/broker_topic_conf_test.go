@@ -336,3 +336,31 @@ func TestAnEndedGenerationIsReportedByItsNextLeader(t *testing.T) {
 		})
 	}
 }
+
+// A report still retrying for an earlier generation of the same range, which a
+// repartition replaced, does not hold back the report of the current one.
+func TestAnEndedGenerationIsReportedBesideAnEarlierOneOfItsRange(t *testing.T) {
+	f, b := newBalancer(t, "127.0.0.1:17777", "127.0.0.1:19999", "127.0.0.1:20000")
+	ctx, cancel := context.WithCancel(context.Background())
+	b.ctx = ctx
+	t.Cleanup(func() {
+		cancel()
+		for drained := false; !drained; time.Sleep(20 * time.Millisecond) {
+			drained = true
+			b.generationReports.Range(func(any, any) bool { drained = false; return false })
+		}
+	})
+	f.put(topicConfPath, topicConfEntry(pairAt("127.0.0.1:17777", "127.0.0.1:19999", 1)))
+	earlier := fenceTestPartition
+	earlier.UnixTimeNs--
+	b.reportGenerationEndedOnce(fenceTestTopic, earlier, 1)
+	b.reportGenerationEndedOnce(fenceTestTopic, fenceTestPartition, 1)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for f.topicConf(t).BrokerPartitionAssignments[0].Epoch == 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the current generation's report was held back by the earlier one")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

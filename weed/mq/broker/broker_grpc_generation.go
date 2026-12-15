@@ -106,10 +106,16 @@ func (b *MessageQueueBroker) sealAndReportGeneration(ctx context.Context, t topi
 	b.reportGenerationEndedOnce(t, p, epoch)
 }
 
+type generationReportKey struct {
+	topic     topic.Topic
+	partition topic.Partition
+	epoch     int64
+}
+
 // reportGenerationEndedOnce reports in the background unless a report of the
 // same generation is still being retried.
 func (b *MessageQueueBroker) reportGenerationEndedOnce(t topic.Topic, p topic.Partition, epoch int64) {
-	key := fmt.Sprintf("%s %s %d", t, p, epoch)
+	key := generationReportKey{t, p, epoch}
 	if _, retrying := b.generationReports.LoadOrStore(key, struct{}{}); retrying {
 		return
 	}
