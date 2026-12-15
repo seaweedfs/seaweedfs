@@ -177,7 +177,7 @@ impl DatReader {
         // A bad offset must fail as a read error, not disable the mode.
         if offset
             .checked_add(buf.len() as u64)
-            .is_none_or(|end| end > i64::MAX as u64)
+            .is_none_or(|end| end > i64::MAX as u64 - DIRECT_ALIGN)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -584,13 +584,16 @@ mod tests {
             // An offset that cannot be aligned fails without disabling the mode.
             let (mode_before, fallbacks_before) = (reader.mode(), fallbacks());
             let mut one = [0u8; 1];
-            assert_eq!(
-                reader
-                    .read_exact_at(&file, &mut one, u64::MAX, false)
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidInput
-            );
+            for off in [u64::MAX, i64::MAX as u64 - 100] {
+                assert_eq!(
+                    reader
+                        .read_exact_at(&file, &mut one, off, false)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidInput,
+                    "off={off}"
+                );
+            }
             assert_eq!(reader.mode(), mode_before);
             assert_eq!(fallbacks(), fallbacks_before);
 
