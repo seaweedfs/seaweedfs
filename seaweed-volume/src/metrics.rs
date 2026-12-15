@@ -87,17 +87,6 @@ pub static VACUUMING_COMMIT_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| 
 
 /// Live needles vacuum dropped because their data could not be read back
 /// intact, with label `collection`.
-pub static DAT_LAYOUT_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
-    IntCounterVec::new(
-        Opts::new(
-            "SeaweedFS_volumeServer_dat_layout_failures_total",
-            "Counter of .dat preallocations and extent size hints the filesystem refused.",
-        ),
-        &["op"],
-    )
-    .expect("metric can be created")
-});
-
 pub static VACUUMING_DROPPED_NEEDLES_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
     IntCounterVec::new(
         Opts::new(
@@ -105,6 +94,17 @@ pub static VACUUMING_DROPPED_NEEDLES_COUNTER: LazyLock<IntCounterVec> = LazyLock
             "Counter of live needles dropped by vacuum because their data could not be read back intact.",
         ),
         &["collection"],
+    )
+    .expect("metric can be created")
+});
+
+pub static DAT_LAYOUT_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "SeaweedFS_volumeServer_dat_layout_failures_total",
+            "Counter of .dat preallocations and extent size hints the filesystem refused.",
+        ),
+        &["op"],
     )
     .expect("metric can be created")
 });
