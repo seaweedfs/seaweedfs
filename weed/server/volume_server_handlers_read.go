@@ -229,7 +229,8 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 	}
 
 	// glog.V(4).Infoln("volume", volumeId, "reading", n)
-	hasVolume := vs.store.HasVolume(volumeId)
+	localVolume := vs.store.GetVolume(volumeId)
+	hasVolume := localVolume != nil
 	_, hasEcVolume := vs.store.FindEcVolume(volumeId)
 	if !hasVolume && !hasEcVolume {
 		if vs.ReadMode == "local" || r.URL.Query().Get(reqIsProxied) == "true" {
@@ -300,6 +301,9 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 		glog.V(0).Infof("request %s with cookie:%x expected:%x from %s agent %s", r.URL.Path, cookie, n.Cookie, r.RemoteAddr, r.UserAgent())
 		NotFound(w)
 		return
+	}
+	if hasVolume && r.Method == http.MethodGet {
+		localVolume.NoteClientRead()
 	}
 	if n.LastModified != 0 {
 		w.Header().Set("Last-Modified", time.Unix(int64(n.LastModified), 0).UTC().Format(http.TimeFormat))

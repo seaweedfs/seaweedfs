@@ -1424,6 +1424,11 @@ async fn get_or_head_handler_inner(
         ControlFlow::Continue(plan) => plan,
         ControlFlow::Break(resp) => return resp,
     };
+    if has_volume && method == Method::GET {
+        if let Some((_, vol)) = state.store.read().unwrap().find_volume(vid) {
+            vol.note_client_read();
+        }
+    }
 
     let (etag, last_modified_str) = etag_and_last_modified(&n);
     // A Range whose If-Range no longer matches is ignored and the whole
