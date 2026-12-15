@@ -15,12 +15,14 @@ import (
 
 // conflictDriver records the isolation level each transaction begins at and
 // the statements run, failing a statement that starts with a key of fail with
-// its error, and every commit with commitErr.
+// its error, and every commit with commitErr. A statement that starts with a
+// key of affected changes that many rows, any other one row.
 type conflictDriver struct {
 	mu         sync.Mutex
 	isolations []sql.IsolationLevel
 	statements []string
 	fail       map[string]error
+	affected   map[string]int64
 	commitErr  error
 }
 
@@ -59,6 +61,11 @@ func (c *conflictConn) ExecContext(_ context.Context, query string, _ []driver.N
 			return nil, err
 		}
 	}
+	for prefix, n := range c.d.affected {
+		if strings.HasPrefix(query, prefix) {
+			return driver.RowsAffected(n), nil
+		}
+	}
 	return driver.RowsAffected(1), nil
 }
 
@@ -81,8 +88,7 @@ func conflictRefusingStore(d *conflictDriver) *AbstractSqlStore {
 
 // A transaction that asks to refuse conflicts runs at REPEATABLE READ with its
 // lock waits bounded, and a write or commit the database refused for a
-// concurrent transaction fails with filer.ErrTransactionConflict. A refused
-// key-value insert is not retried as an update.
+// concurrent transaction fails with filer.ErrTransactionConflict.
 func TestTransactionThatAsksRefusesConflicts(t *testing.T) {
 	d := &conflictDriver{
 		fail:      map[string]error{"INSERT": errSerialization, "UPDATE": errSerialization, "DELETE": errSerialization},
@@ -118,7 +124,7 @@ func TestTransactionThatAsksRefusesConflicts(t *testing.T) {
 	if want := []sql.IsolationLevel{sql.LevelRepeatableRead}; !slices.Equal(isolations, want) {
 		t.Errorf("transactions began at %v, want %v", isolations, want)
 	}
-	want := []string{"SET LOCAL lock_timeout = '10s'", "INSERT entry", "UPDATE entry", "DELETE entry", "INSERT entry", "DELETE entry"}
+	want := []string{"SET LOCAL lock_timeout = '10s'", "INSERT entry", "UPDATE entry", "DELETE entry", "UPDATE entry", "DELETE entry"}
 	if !slices.Equal(statements, want) {
 		t.Errorf("statements %q, want %q", statements, want)
 	}
@@ -150,6 +156,37 @@ func TestRefusedWriteFailsTheRestOfItsTransactionAsAConflict(t *testing.T) {
 			}
 		}
 		store.DB.Close()
+	}
+}
+
+// A refused insert would abort the transaction, so a key-value write in one
+// that refuses conflicts updates the record a row holds, and inserts only the
+// one no row holds.
+func TestKvPutInATransactionThatAsksUpdatesBeforeItInserts(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		d := &conflictDriver{}
+		if !held {
+			d.affected = map[string]int64{"UPDATE": 0}
+		}
+		store := conflictRefusingStore(d)
+		ctx, err := store.BeginTransaction(filer.WithConflictsRefused(context.Background()))
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		if err := store.KvPut(ctx, []byte("hard-link-id"), []byte("record")); err != nil {
+			t.Fatalf("held %v: KvPut: %v", held, err)
+		}
+		store.RollbackTransaction(ctx)
+		store.DB.Close()
+
+		_, statements := d.record()
+		want := []string{"SET LOCAL lock_timeout = '10s'", "UPDATE entry"}
+		if !held {
+			want = append(want, "INSERT entry")
+		}
+		if !slices.Equal(statements, want) {
+			t.Errorf("held %v: statements %q, want %q", held, statements, want)
+		}
 	}
 }
 

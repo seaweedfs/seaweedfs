@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -39,9 +38,26 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 	rowKey := kvRowKey(key)
 
 	gen, table := store.kvSql()
+	if ctx.Value(conflictRefusingTxKey{}) != nil {
+		// A refused insert aborts the transaction, leaving no update to fall
+		// back to: update first, and insert the record no row held.
+		sqlText, args := gen.GetSqlUpdate(table, rowKey, value)
+		res, err := db.ExecContext(ctx, sqlText, args...)
+		if err != nil {
+			return fmt.Errorf("kv update: %w", err)
+		}
+		if updated, err := res.RowsAffected(); err != nil || updated > 0 {
+			return err
+		}
+		sqlText, args = gen.GetSqlInsert(table, rowKey, value)
+		if _, err := db.ExecContext(ctx, sqlText, args...); err != nil {
+			return fmt.Errorf("kv insert: %w", err)
+		}
+		return nil
+	}
 	sqlText, args := gen.GetSqlInsert(table, rowKey, value)
 	_, err = db.ExecContext(ctx, sqlText, args...)
-	if err == nil || errors.Is(err, filer.ErrTransactionConflict) {
+	if err == nil {
 		return
 	}
 
