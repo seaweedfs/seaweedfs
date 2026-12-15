@@ -2,8 +2,9 @@
 //! encode/rebuild, scrub) out of the page cache, matching Go's
 //! `backend.ReadCacheDropper` / `backend.WriteCacheDropper`.
 //!
-//! Each dropper holds its own duplicate of the descriptor, so it may outlive
-//! the file it was made from.
+//! Each dropper holds its own descriptor, so it may outlive the file it was
+//! made from. A write dropper's is a new open file description, since waiting
+//! on writeback consumes the error the caller's fsync must still report.
 
 use std::fs::File;
 
@@ -33,6 +34,14 @@ fn fd_of(f: &File) -> Option<Fd> {
     f.as_fd().try_clone_to_owned().ok().map(Fd)
 }
 
+#[cfg(target_os = "linux")]
+fn private_fd_of(f: &File) -> Option<Fd> {
+    use std::os::fd::AsRawFd;
+    File::open(format!("/proc/self/fd/{}", f.as_raw_fd()))
+        .ok()
+        .map(|f| Fd(f.into()))
+}
+
 #[cfg(not(target_os = "linux"))]
 struct Fd;
 #[cfg(not(target_os = "linux"))]
@@ -41,6 +50,10 @@ impl Fd {
 }
 #[cfg(not(target_os = "linux"))]
 fn fd_of(_f: &File) -> Option<Fd> {
+    None
+}
+#[cfg(not(target_os = "linux"))]
+fn private_fd_of(_f: &File) -> Option<Fd> {
     None
 }
 
@@ -260,8 +273,7 @@ impl Drop for ReadCacheDropper {
 
 /// Keeps a background sequential write out of the page cache: each window
 /// starts writeback when it fills, and the window before it is waited on and
-/// dropped. It never fsyncs; durability stays with the caller, whose fsync
-/// should come before this is dropped.
+/// dropped. It never fsyncs; durability stays with the caller.
 pub struct WriteCacheDropper {
     fd: Option<Fd>,
     op: &'static str,
@@ -276,7 +288,7 @@ impl WriteCacheDropper {
     /// Tracks writes that begin at offset `base`.
     pub fn new(f: Option<&File>, op: &'static str, base: u64) -> Self {
         Self {
-            fd: f.and_then(fd_of),
+            fd: f.and_then(private_fd_of),
             op,
             dropped: dropped_counter(op),
             base,
@@ -342,6 +354,8 @@ mod tests {
     use std::os::fd::AsRawFd;
 
     const FILE_SIZE: u64 = 3 * DROP_WINDOW + 12345;
+    // Tests run in parallel and the counters are process-wide.
+    const TEST_WRITE_OP: &str = "test_write_dropper";
 
     fn resident_fraction(f: &File, from: u64, to: u64) -> f64 {
         let page = page_size();
@@ -447,9 +461,9 @@ mod tests {
         let path = dir.path().join("1.cpd");
         let mut f = File::create(&path).unwrap();
         let before = crate::metrics::BACKGROUND_CACHE_DROPPED_BYTES
-            .with_label_values(&[OP_VACUUM])
+            .with_label_values(&[TEST_WRITE_OP])
             .get();
-        let mut d = WriteCacheDropper::new(Some(&f), OP_VACUUM, 0);
+        let mut d = WriteCacheDropper::new(Some(&f), TEST_WRITE_OP, 0);
         let buf = vec![7u8; 1 << 20];
         let mut written = 0u64;
         while written < FILE_SIZE {
@@ -462,7 +476,7 @@ mod tests {
         let r = File::open(&path).unwrap();
         assert!(resident_fraction(&r, 0, FILE_SIZE) < 0.01);
         let after = crate::metrics::BACKGROUND_CACHE_DROPPED_BYTES
-            .with_label_values(&[OP_VACUUM])
+            .with_label_values(&[TEST_WRITE_OP])
             .get();
         assert_eq!(after - before, FILE_SIZE);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), FILE_SIZE);
