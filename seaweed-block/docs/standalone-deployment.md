@@ -481,7 +481,9 @@ are not qualified here, and a master lacking the report is refused at the bound.
   default). The lookup below, and the CSI node plugin's, ask each `/sys/block/nvmeXnY` for its subsystem
   (`device/subsysnqn`), which is there in both modes. With multipath off the namespace is not listed under
   `/sys/class/nvme-subsystem/nvme-subsysN/`, so do not look for it there. To see the mode:
-  `cat /sys/module/nvme_core/parameters/multipath`. The other steps of this page were measured with multipath on.
+  `cat /sys/module/nvme_core/parameters/multipath`. With multipath off, connect one path only: each further path
+  is another block device of the same disk, and the CSI node plugin refuses a volume that shows more than one. The
+  other steps of this page were measured with multipath on.
 - **A partition longer than `--ctrl-loss-tmo` less about 50 s (about 130 s with the 180 s in the commands on this
   page) removes the disk from the guest:** the holder serves again about 50 s after the link is back, and by then
   the host has given up on the controller and the namespace's device has gone. A longer value, or
@@ -637,6 +639,7 @@ swb_start() {
 swb_show() {   # read-only: the namespace under our NQN, then the volume status
   local b found=
   for b in /sys/block/nvme*n*; do
+    [[ ${b##*/} =~ ^nvme[0-9]+n[0-9]+$ ]] || continue   # a namespace, not a hidden path device (nvme0c0n1)
     [ "$(cat "$b/device/subsysnqn" 2>/dev/null)" = "$NQN" ] && [ -b "/dev/${b##*/}" ] || continue
     ls -l "/dev/${b##*/}"; lsblk "/dev/${b##*/}"; found=1
   done

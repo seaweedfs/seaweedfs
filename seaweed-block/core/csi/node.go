@@ -2,6 +2,7 @@ package csi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -556,6 +557,11 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 
 	device, err := s.nvmeUtil.GetDeviceByNQN(ctx, nqn)
 	if err != nil {
+		// INV-CSI-NVME-DEVICE-UNIQUE-001: refused before any format or mount.
+		var notUnique *nvmeDeviceNotUniqueError
+		if errors.As(err, &notUnique) {
+			return nil, status.Errorf(codes.FailedPrecondition, "volume %s: %v; nothing was formatted or mounted", volumeID, err)
+		}
 		return nil, status.Errorf(codes.Internal, "get nvme device: %v", err)
 	}
 	if device == "" {
