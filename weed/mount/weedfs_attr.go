@@ -130,8 +130,12 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		}
 	}
 
-	// Check quota including uncommitted writes for real-time enforcement
-	if !sseResized && wfs.IsOverQuotaWithUncommitted() {
+	// Check quota including uncommitted writes for real-time enforcement.
+	// Over quota, a truncate is how space is freed: a call that sets a size
+	// is let through, with the other attributes it sets (a truncate carries
+	// its times, and the mode when it clears set-id bits), and resizeEntry
+	// refuses a size that grows the file.
+	if _, sizeSet := input.GetSize(); !sizeSet && !sseResized && wfs.IsOverQuotaWithUncommitted() {
 		return fuse.Status(syscall.ENOSPC)
 	}
 
@@ -224,14 +228,17 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			wfs.noteKernelAttr(input.NodeId, &out.Attr)
 		}
 	}()
+	var quotaCut *overQuotaCut // a cut made over quota, set under the locks below
 	if fh != nil {
-		if _, ok := input.GetSize(); ok && path != "" && (!wfs.option.WritebackCache || wfs.option.NfsExport) {
+		if _, ok := input.GetSize(); ok && path != "" {
 			// A size change is stored before the reply, as it is without an
-			// open handle. Deferred ahead of the unlocks below so it runs
-			// after them: the flush takes these locks itself.
+			// open handle; with the writeback cache only under an NFS export,
+			// or over quota, where the close's flush would refuse it.
+			// Deferred ahead of the unlocks below so it runs after them: the
+			// flush takes these locks itself.
 			defer func() {
-				if code == fuse.OK {
-					code = wfs.doFlush(context.Background(), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
+				if code == fuse.OK && (quotaCut != nil || !wfs.option.WritebackCache || wfs.option.NfsExport) {
+					code = wfs.doFlush(withOverQuotaCut(context.Background(), quotaCut), fh, input.Uid, input.Gid, false, metadataFlushTimeout)
 				}
 			}()
 		}
@@ -256,6 +263,14 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 	wormEnforced, _ := wfs.wormEnforcedForEntry(path, entry)
 	if wormEnforced {
 		return fuse.EPERM
+	}
+	if _, ok := input.GetSize(); ok && fh != nil && path != "" && wfs.IsOverQuotaWithUncommitted() {
+		// Over quota, the flush stores a cut but not the handle's other
+		// unstored changes: refused before anything is cut.
+		if fh.dirtyMetadata || fh.dirtyPages.HasPendingUploads() {
+			return fuse.Status(syscall.ENOSPC)
+		}
+		quotaCut = &overQuotaCut{}
 	}
 
 	if size, ok := input.GetSize(); ok {
@@ -301,6 +316,9 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		fh.dirtyMetadata = true
 		if includeSize {
 			fh.dirtyContent = true
+			if quotaCut != nil {
+				quotaCut.writes = fh.pageWrites.Load()
+			}
 		}
 		return fuse.OK
 	}

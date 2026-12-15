@@ -214,9 +214,12 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	}
 	publication := &contentPublication{failure: fh.writebackContentError, writes: fh.pageWrites.Load()}
 
-	// Check quota including uncommitted writes for real-time enforcement
-	isOverQuota := wfs.IsOverQuotaWithUncommitted()
-	if !isOverQuota {
+	// Check quota including uncommitted writes for real-time enforcement.
+	// A cut made over quota has no pages to upload; whether it is still all
+	// the flush stores is decided under the flush's locks.
+	cut := overQuotaCutFrom(ctx)
+	isOverQuota := cut == nil && wfs.IsOverQuotaWithUncommitted()
+	if cut == nil && !isOverQuota {
 		if err := fh.dirtyPages.FlushData(); err != nil {
 			glog.Errorf("%v doFlush: %v", fileFullPath, err)
 			return writeErrorToFuseStatus(err)
@@ -247,7 +250,7 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	if err := retryMetadataFlushIf(ctx, func() error {
 		return wfs.flushMetadataToFiler(ctx, fh, dir, name, uid, gid, commit, publication)
 	}, func(err error) bool {
-		return !commit.spent() && !isPageUploadError(err) && !isAppendOutcomeError(err) && !isAppendRefusedError(err) && isRetryableFilerError(err)
+		return !commit.spent() && !isPageUploadError(err) && !isAppendOutcomeError(err) && !isAppendRefusedError(err) && !errors.Is(err, errFlushOverQuota) && isRetryableFilerError(err)
 	}, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
 		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d/%d) after %v: %v",
 			fileFullPath, fh.fh, nextAttempt, totalAttempts, backoff, err)
@@ -279,8 +282,40 @@ func isPageUploadError(err error) bool {
 	return errors.As(err, &upload)
 }
 
+// overQuotaCut is a truncate made through a handle while over quota, which
+// had no other unstored change: storing it frees space, so its flush runs
+// over quota as long as no write came after it. writes is the handle's
+// pageWrites when the cut was made.
+type overQuotaCut struct {
+	writes uint64
+}
+
+type overQuotaCutKey struct{}
+
+func withOverQuotaCut(ctx context.Context, cut *overQuotaCut) context.Context {
+	if cut == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, overQuotaCutKey{}, cut)
+}
+
+func overQuotaCutFrom(ctx context.Context) *overQuotaCut {
+	cut, _ := ctx.Value(overQuotaCutKey{}).(*overQuotaCut)
+	return cut
+}
+
+// pending reports whether no write reached fh since the cut.
+func (c *overQuotaCut) pending(fh *FileHandle) bool {
+	return c != nil && fh.pageWrites.Load() == c.writes && !fh.dirtyPages.HasPendingUploads()
+}
+
+var errFlushOverQuota = errors.New("a truncate made over quota: more than the cut to store")
+
 // flushErrorToFuseStatus maps a failed metadata flush to a FUSE status.
 func flushErrorToFuseStatus(err error) fuse.Status {
+	if errors.Is(err, errFlushOverQuota) {
+		return fuse.Status(syscall.ENOSPC)
+	}
 	var upload *pageUploadError
 	if errors.As(err, &upload) {
 		return writeErrorToFuseStatus(upload.err)
@@ -326,6 +361,13 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	// a rename moving the file at that moment fails on that write.
 	if !fh.dirtyMetadata {
 		return nil
+	}
+	// A cut stored over quota stores no write that came after it: that is
+	// refused, and no merged or manifest chunks are uploaded for it.
+	cut := overQuotaCutFrom(ctx)
+	cutOnly := cut.pending(fh)
+	if cut != nil && !cutOnly {
+		return errFlushOverQuota
 	}
 	// Rename marks under these locks too, so a deferred flush that waited
 	// for a rename reads how it ended. With the outcome unknown neither name
@@ -396,7 +438,9 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 	}
 
 	rewrote := false
-	if deferMerge {
+	if cutOnly {
+		glog.V(3).Infof("%s: a cut over quota, leaving the chunk merge to a later flush", fileFullPath)
+	} else if deferMerge {
 		glog.V(3).Infof("%s: uploads pending, leaving the chunk merge to a later flush", fileFullPath)
 	} else if mergedChunks, mergeErr := wfs.maybeMergeChunks(fileFullPath, chunks, manifestChunks); mergeErr != nil {
 		glog.V(0).Infof("maybeMergeChunks %s: %v", fileFullPath, mergeErr)
@@ -409,7 +453,10 @@ func (wfs *WFS) flushMetadataToFiler(ctx context.Context, fh *FileHandle, dir, n
 
 	// no chunk deleter here: a failed fold reports the blobs it saved
 	unfolded := chunks
-	chunks, manifestErr := wfs.maybeManifestize(fileFullPath, chunks)
+	var manifestErr error
+	if !cutOnly {
+		chunks, manifestErr = wfs.maybeManifestize(fileFullPath, chunks)
+	}
 	if manifestErr != nil {
 		// not good, but should be ok
 		glog.V(0).Infof("MaybeManifestize: %v", manifestErr)
