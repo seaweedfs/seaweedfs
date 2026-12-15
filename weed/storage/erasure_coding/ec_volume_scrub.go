@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -63,12 +64,14 @@ func (ecv *EcVolume) ChecksumScrub() (blocksScanned int64, brokenShards []*volum
 		buf := make([]byte, blockSize)
 		var offset int64
 		shardBad := false
+		cacheDropper := backend.NewReadCacheDropper(shard.ecdFile, backend.BackgroundOpEcScrub, false)
 		for i := 0; i < len(want); i++ {
 			toRead := blockSize
 			if rem := entry.CoveredSize - offset; rem < toRead {
 				toRead = rem
 			}
 			n, rerr := shard.ReadAt(buf[:toRead], offset)
+			cacheDropper.Done(offset, int64(n))
 			if rerr != nil || int64(n) != toRead {
 				errs = append(errs, fmt.Errorf("ec volume %d shard %d: read block %d at %d: %v (got %d/%d)",
 					ecv.VolumeId, shard.ShardId, i, offset, rerr, n, toRead))
@@ -83,6 +86,7 @@ func (ecv *EcVolume) ChecksumScrub() (blocksScanned int64, brokenShards []*volum
 			offset += int64(n)
 			blocksScanned++
 		}
+		cacheDropper.Close()
 		if shardBad {
 			broken = append(broken, shard)
 		}
@@ -216,6 +220,12 @@ func (ecv *EcVolume) ScrubLocal() (int64, []*volume_server_pb.EcShardInfo, []err
 
 	brokenShardsMap := map[ShardId]*EcVolumeShard{}
 	var count int64
+	cacheDroppers := map[ShardId]*backend.ReadCacheDropper{}
+	defer func() {
+		for _, d := range cacheDroppers {
+			d.Close()
+		}
+	}()
 
 	flagShardBroken := func(ecs *EcVolumeShard, errFmt string, a ...any) {
 		// reads for EC chunks can hit the same shard multiple times, so dedupe upon read errors
@@ -257,6 +267,10 @@ func (ecv *EcVolume) ScrubLocal() (int64, []*volume_server_pb.EcShardInfo, []err
 
 			chunk := make([]byte, ssize)
 			got, err := shard.ReadAt(chunk, soffset)
+			if cacheDroppers[sid] == nil {
+				cacheDroppers[sid] = backend.NewReadCacheDropper(shard.ecdFile, backend.BackgroundOpEcScrub, false)
+			}
+			cacheDroppers[sid].Done(soffset, int64(got))
 			if err != nil {
 				flagShardBroken(shard, "failed to read chunk %d/%d for needle %d from local shard %d at offset %d: %v", i+1, len(locations), id, sid, soffset, err)
 				continue

@@ -31,6 +31,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
@@ -380,6 +381,8 @@ func verifyShardFileBlocks(path string, entry *volume_server_pb.EcShardChecksums
 	want := unpackUint32LE(entry.BlockCrc32C)
 	buf := make([]byte, blockSize)
 	var offset int64
+	cacheDropper := backend.NewReadCacheDropper(f, backend.BackgroundOpEcScrub, true)
+	defer cacheDropper.Close()
 	for i := 0; i < len(want); i++ {
 		toRead := blockSize
 		if rem := entry.CoveredSize - offset; rem < toRead {
@@ -390,6 +393,7 @@ func verifyShardFileBlocks(path string, entry *volume_server_pb.EcShardChecksums
 		// A short read (n < toRead) means the shard is truncated and the EOF is
 		// propagated as an error.
 		n, rerr := f.ReadAt(buf[:toRead], offset)
+		cacheDropper.Done(offset, int64(n))
 		if rerr == io.EOF && int64(n) == toRead {
 			rerr = nil
 		}

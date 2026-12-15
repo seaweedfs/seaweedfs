@@ -98,6 +98,30 @@ pub static VACUUMING_DROPPED_NEEDLES_COUNTER: LazyLock<IntCounterVec> = LazyLock
     .expect("metric can be created")
 });
 
+/// Bytes read by background passes over volume and shard files, with label `op`.
+pub static BACKGROUND_READ_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "SeaweedFS_volumeServer_background_read_bytes_total",
+            "Bytes read by background passes over volume and shard files (copy, vacuum, ec encode/rebuild, scrub).",
+        ),
+        &["op"],
+    )
+    .expect("metric can be created")
+});
+
+/// Bytes a background pass advised the kernel to drop from the page cache, with label `op`.
+pub static BACKGROUND_CACHE_DROPPED_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "SeaweedFS_volumeServer_background_cache_dropped_bytes_total",
+            "Bytes a background pass advised the kernel to drop from the page cache after reading or writing them.",
+        ),
+        &["op"],
+    )
+    .expect("metric can be created")
+});
+
 /// Vacuuming duration histogram with label `type` (compact/commit).
 pub static VACUUMING_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
     HistogramVec::new(
@@ -449,6 +473,8 @@ pub fn register_metrics() {
             Box::new(VACUUMING_COMMIT_COUNTER.clone()),
             Box::new(VACUUMING_HISTOGRAM.clone()),
             Box::new(VACUUMING_DROPPED_NEEDLES_COUNTER.clone()),
+            Box::new(BACKGROUND_READ_BYTES.clone()),
+            Box::new(BACKGROUND_CACHE_DROPPED_BYTES.clone()),
             Box::new(VOLUME_GAUGE.clone()),
             Box::new(READ_ONLY_VOLUME_GAUGE.clone()),
             Box::new(EC_SHARD_DISK_MISMATCH_GAUGE.clone()),

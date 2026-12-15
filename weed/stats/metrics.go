@@ -541,6 +541,22 @@ var (
 			Help:      "Counter of live needles dropped by vacuum because their data could not be read back intact.",
 		}, []string{"collection"})
 
+	VolumeServerBackgroundReadBytesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "background_read_bytes_total",
+			Help:      "Bytes read by background passes over volume and shard files (copy, vacuum, ec encode/rebuild, scrub).",
+		}, []string{"op"})
+
+	VolumeServerBackgroundCacheDroppedBytesCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "background_cache_dropped_bytes_total",
+			Help:      "Bytes a background pass advised the kernel to drop from the page cache after reading or writing them.",
+		}, []string{"op"})
+
 	VolumeServerVacuumingHistogram = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: Namespace,
@@ -1305,6 +1321,8 @@ func init() {
 	Gather.MustRegister(VolumeServerVacuumingCommitCounter)
 	Gather.MustRegister(VolumeServerVacuumingHistogram)
 	Gather.MustRegister(VolumeServerVacuumingDroppedNeedlesCounter)
+	Gather.MustRegister(VolumeServerBackgroundReadBytesCounter)
+	Gather.MustRegister(VolumeServerBackgroundCacheDroppedBytesCounter)
 	Gather.MustRegister(VolumeServerVolumeGauge)
 	Gather.MustRegister(VolumeServerMaxVolumeCounter)
 	Gather.MustRegister(VolumeServerReadOnlyVolumeGauge)
