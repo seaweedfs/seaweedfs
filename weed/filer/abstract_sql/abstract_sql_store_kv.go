@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -16,7 +17,7 @@ import (
 // inside its own callback, still holding the connection its rows are on.
 func (store *AbstractSqlStore) kvDB(ctx context.Context) TxOrDB {
 	if tx, ok := ctx.Value("tx").(*sql.Tx); ok {
-		return tx
+		return store.txOf(ctx, tx)
 	}
 	if store.KvDB != nil {
 		return store.KvDB
@@ -40,7 +41,7 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 	gen, table := store.kvSql()
 	sqlText, args := gen.GetSqlInsert(table, rowKey, value)
 	_, err = db.ExecContext(ctx, sqlText, args...)
-	if err == nil {
+	if err == nil || errors.Is(err, filer.ErrTransactionConflict) {
 		return
 	}
 
@@ -55,7 +56,7 @@ func (store *AbstractSqlStore) KvPut(ctx context.Context, key []byte, value []by
 	sqlText, args = gen.GetSqlUpdate(table, rowKey, value)
 	res, err := db.ExecContext(ctx, sqlText, args...)
 	if err != nil {
-		return fmt.Errorf("kv upsert: %s", err)
+		return fmt.Errorf("kv upsert: %w", err)
 	}
 
 	_, err = res.RowsAffected()
@@ -139,7 +140,7 @@ func (store *AbstractSqlStore) KvDelete(ctx context.Context, key []byte) (err er
 	sqlText, args := gen.GetSqlDelete(table, kvRowKey(key))
 	res, err := db.ExecContext(ctx, sqlText, args...)
 	if err != nil {
-		return fmt.Errorf("kv delete: %s", err)
+		return fmt.Errorf("kv delete: %w", err)
 	}
 
 	_, err = res.RowsAffected()

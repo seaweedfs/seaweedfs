@@ -571,12 +571,19 @@ func (fsw *FilerStoreWrapper) transactionCovers(paths ...util.FullPath) bool {
 }
 
 // refusesConflictingCommits reports whether a transaction of the default store
-// that read and wrote the entry at path is refused when another writer
-// committed that entry meanwhile: the store's commits are (ConflictRefusingStore)
-// and it holds the entry.
-func (fsw *FilerStoreWrapper) refusesConflictingCommits(path util.FullPath) bool {
-	refusing, ok := fsw.defaultStore.(ConflictRefusingStore)
-	return ok && refusing.RefusesConflictingCommits() && fsw.getActualStore(path) == fsw.defaultStore
+// begun under ctx that read and wrote the entry at path is refused when another
+// writer committed that entry meanwhile: the store holds the entry, and its
+// commits are (ConflictRefusingStore) or are on request and ctx asks for it
+// (ConflictRefusingOnRequestStore).
+func (fsw *FilerStoreWrapper) refusesConflictingCommits(ctx context.Context, path util.FullPath) bool {
+	if fsw.getActualStore(path) != fsw.defaultStore {
+		return false
+	}
+	if refusing, ok := fsw.defaultStore.(ConflictRefusingStore); ok && refusing.RefusesConflictingCommits() {
+		return true
+	}
+	onRequest, ok := fsw.defaultStore.(ConflictRefusingOnRequestStore)
+	return ok && ConflictsRefused(ctx) && onRequest.RefusesConflictsOnRequest()
 }
 
 // overwritesAtOnce reports whether an entry inserted at path replaces what is
