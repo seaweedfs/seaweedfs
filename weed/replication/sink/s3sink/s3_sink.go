@@ -167,8 +167,11 @@ func (s3sink *S3Sink) DeleteEntry(key string, isDirectory, deleteIncludeChunks b
 func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) (err error) {
 	key = cleanKey(key)
 
-	if entry.IsDirectory || repl_util.SkipRemoteOnly(key, entry) {
+	if entry.IsDirectory {
 		return nil
+	}
+	if skip, err := repl_util.SkipRemoteOnly(key, entry); skip || err != nil {
+		return err
 	}
 
 	reader := filer.NewFileReader(s3sink.filerSource, entry)

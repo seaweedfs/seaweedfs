@@ -2,6 +2,7 @@ package repl_util
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 
@@ -9,6 +10,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
+
+var errSSECNotDecryptable = errors.New("SSE-C encrypted object cannot be decrypted during replication (customer key not available)")
 
 // MaybeDecryptReader wraps reader with SSE decryption if the entry has encrypted chunks.
 // Returns the original reader unchanged if no SSE encryption is detected.
@@ -31,7 +34,7 @@ func MaybeDecryptReader(reader io.Reader, entry *filer_pb.Entry) (io.Reader, err
 	case filer_pb.SSEType_SSE_KMS:
 		return decryptSSEKMS(reader, entry)
 	case filer_pb.SSEType_SSE_C:
-		return nil, fmt.Errorf("SSE-C encrypted object cannot be decrypted during replication (customer key not available)")
+		return nil, errSSECNotDecryptable
 	}
 
 	return nil, fmt.Errorf("unsupported SSE type: %v", sseType)

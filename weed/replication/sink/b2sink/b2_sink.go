@@ -99,8 +99,11 @@ func (g *B2Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int
 
 	key = cleanKey(key)
 
-	if entry.IsDirectory || repl_util.SkipRemoteOnly(key, entry) {
+	if entry.IsDirectory {
 		return nil
+	}
+	if skip, err := repl_util.SkipRemoteOnly(key, entry); skip || err != nil {
+		return err
 	}
 
 	totalSize := filer.FileSize(entry)
