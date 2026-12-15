@@ -165,6 +165,13 @@ func TestValidateReplicatedChunkSize(t *testing.T) {
 			wantErr:      false,
 		},
 		{
+			name:         "truncated chunk written under digest sha256",
+			expectedSize: 5171,
+			readSize:     8192,
+			etag:         util.Base64Encode(util.Md5For(util.DigestSha256, make([]byte, 8192))),
+			wantErr:      false,
+		},
+		{
 			name:         "over-read of other bytes than the ETag names",
 			expectedSize: 5171,
 			readSize:     8192,

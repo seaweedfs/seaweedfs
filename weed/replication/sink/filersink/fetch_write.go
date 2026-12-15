@@ -3,6 +3,7 @@ package filersink
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"errors"
 	"fmt"
 	"io"
@@ -613,14 +614,25 @@ func validateReplicatedRead(sourceChunk *filer_pb.FileChunk, data []byte) error 
 	if uint64(len(data)) == sourceChunk.Size {
 		return nil
 	}
-	if uint64(len(data)) > sourceChunk.Size {
-		if digest := util.Base64Md5ToBytes(sourceChunk.ETag); len(digest) > 0 && bytes.Equal(digest, util.Md5(data)) {
-			return nil
-		}
+	if uint64(len(data)) > sourceChunk.Size && etagNamesData(sourceChunk.ETag, data) {
+		return nil
 	}
 	return fmt.Errorf("%w: read %s got %d bytes, source metadata says %d",
 		errChunkSizeMismatch, sourceChunk.GetFileIdString(),
 		len(data), sourceChunk.Size)
+}
+
+// etagNamesData reports whether etag is the digest of data. The chunk was
+// hashed in its filer's digest mode, which filer.sync does not adopt.
+func etagNamesData(etag string, data []byte) bool {
+	digest := util.Base64Md5ToBytes(etag)
+	if len(digest) != md5.Size {
+		return false
+	}
+	if bytes.Equal(digest, util.Md5For(util.DigestSha256, data)) {
+		return true
+	}
+	return util.CheckDigest(util.DigestMd5) == nil && bytes.Equal(digest, util.Md5For(util.DigestMd5, data))
 }
 
 func (fs *FilerSink) newMissingSourceChunkGate(fileId string) *missingSourceChunkGate {
