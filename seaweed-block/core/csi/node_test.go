@@ -132,7 +132,8 @@ type mockNVMeUtil struct {
 	nativeMultipathOff        bool   // NativeMultipath answers false
 	nativeMultipathErr        error
 	nativeMultipathAsked      int
-	extraPaths                []NVMeConnectedPath // further paths ListPaths also returns
+	nativeMultipathAnswers    []nativeMultipathAnswer // one per read, in order; then the fields above
+	extraPaths                []NVMeConnectedPath     // further paths ListPaths also returns
 }
 
 func newMockNVMeUtil() *mockNVMeUtil {
@@ -197,9 +198,17 @@ func (m *mockNVMeUtil) DisconnectPath(_ context.Context, controller string) erro
 	return nil
 }
 
+type nativeMultipathAnswer struct {
+	native bool
+	err    error
+}
+
 // NativeMultipath is not recorded in calls: tests pin those sequences.
 func (m *mockNVMeUtil) NativeMultipath(context.Context) (bool, error) {
 	m.nativeMultipathAsked++
+	if n := m.nativeMultipathAsked; n <= len(m.nativeMultipathAnswers) {
+		return m.nativeMultipathAnswers[n-1].native, m.nativeMultipathAnswers[n-1].err
+	}
 	return !m.nativeMultipathOff, m.nativeMultipathErr
 }
 
