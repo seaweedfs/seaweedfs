@@ -179,10 +179,12 @@ func (h *SCSIHandler) HandleCommand(ctx context.Context, cdb [16]byte, dataOut [
 		return h.requestSense(cdb)
 	case ScsiInquiry:
 		return h.inquiry(cdb)
-	// Batch 10.5: MODE_SELECT + START_STOP_UNIT — trivial Good
-	// stubs paired with MODE_SENSE (see port plan §3.1.a).
+	// MODE_SELECT applies nothing: it accepts a parameter list that
+	// keeps the mode pages MODE_SENSE reports and refuses one that
+	// clears the write cache (modeSelect). START_STOP_UNIT is a Good
+	// stub (see port plan §3.1.a).
 	case ScsiModeSelect6, ScsiModeSelect10:
-		return SCSIResult{Status: StatusGood}
+		return h.modeSelect(cdb, dataOut)
 	case ScsiStartStopUnit:
 		return SCSIResult{Status: StatusGood}
 	// Batch 10.5: MODE_SENSE(6/10).
@@ -674,11 +676,11 @@ func (h *SCSIHandler) buildModePages(pageCode uint8) []byte {
 	}
 }
 
-// modePage08 is the Caching mode page (SBC-4 §7.5.5). WCE=1 tells
-// Windows/Linux the device supports a write cache — matches V2's
-// Windows-tuned value. SYNC_CACHE is a no-op in T2 (memback is
-// non-durable per port plan §3.3 N2); WCE=1 just means the
-// kernel may send flushes more eagerly, which we accept.
+// modePage08 is the Caching mode page (SBC-4 §7.5.5). WCE=1: a
+// completed write may still be buffered, and SYNCHRONIZE_CACHE makes
+// it durable (backend.Sync), so the host must keep sending flushes.
+// The cache cannot be switched off: modeSelect refuses a page that
+// clears WCE, as NVMe Set Features refuses the volatile write cache.
 func modePage08() []byte {
 	page := make([]byte, 20)
 	page[0] = 0x08 // page code
@@ -694,6 +696,67 @@ func modePage0A() []byte {
 	page[0] = 0x0a // page code
 	page[1] = 10   // page length (12 - 2)
 	return page
+}
+
+// modeSelect checks a MODE_SELECT(6/10) parameter list and applies
+// nothing. The Caching page reports WCE=1 (writes are durable only at
+// SYNCHRONIZE_CACHE), so a list whose Caching page clears WCE, or gives
+// it in subpage format, is refused with INVALID FIELD IN PARAMETER LIST:
+// accepting it would let the host stop flushing while completions stay
+// buffered. A list that cannot be read whole (shorter than the CDB says,
+// or a block descriptor or page running past it) may hold such a page
+// and is refused with PARAMETER LIST LENGTH ERROR. Any other list,
+// including an empty one, is accepted.
+func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
+	listLen, headerLen := int(cdb[4]), 4
+	if cdb[0] == ScsiModeSelect10 {
+		listLen, headerLen = int(binary.BigEndian.Uint16(cdb[7:9])), 8
+	}
+	if listLen == 0 {
+		return SCSIResult{Status: StatusGood}
+	}
+	unreadable := func(what string) SCSIResult {
+		return illegalRequest(ASCParameterListLengthError, 0x00, "MODE_SELECT parameter list: "+what)
+	}
+	if len(dataOut) < listLen {
+		return unreadable("shorter than its length")
+	}
+	params := dataOut[:listLen]
+	if len(params) < headerLen {
+		return unreadable("shorter than its header")
+	}
+	descLen := int(params[3])
+	if headerLen == 8 {
+		descLen = int(binary.BigEndian.Uint16(params[6:8]))
+	}
+	off := headerLen + descLen
+	if off > len(params) {
+		return unreadable("block descriptors run past it")
+	}
+	for off < len(params) {
+		code, subpageFormat := params[off]&0x3f, params[off]&0x40 != 0
+		hdr := 2
+		if subpageFormat {
+			hdr = 4
+		}
+		if off+hdr > len(params) {
+			return unreadable("page header runs past it")
+		}
+		pageLen := int(params[off+1])
+		if subpageFormat {
+			pageLen = int(binary.BigEndian.Uint16(params[off+2 : off+4]))
+		}
+		end := off + hdr + pageLen
+		if end > len(params) {
+			return unreadable("page runs past it")
+		}
+		if code == 0x08 && (subpageFormat || pageLen < 1 || params[off+2]&0x04 == 0) {
+			return illegalRequest(ASCInvalidFieldInParamList, 0x00,
+				"MODE_SELECT would clear the write cache (WCE): writes are durable only at SYNCHRONIZE_CACHE")
+		}
+		off = end
+	}
+	return SCSIResult{Status: StatusGood}
 }
 
 func (h *SCSIHandler) reportLuns(cdb [16]byte) SCSIResult {
