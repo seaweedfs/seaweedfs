@@ -14,7 +14,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/placement"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/operation/volume_move"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -26,7 +25,6 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/volume_replica"
-	"google.golang.org/grpc"
 )
 
 func init() {
@@ -154,7 +152,9 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 	}
 	volumeReplicas, allLocations := collectVolumeReplicaLocations(topologyInfo)
 	if *readQuietPeriod > 0 {
-		volumeIds = keepReadQuietVolumes(writer, volumeIds, volumeReplicas, *readQuietPeriod, time.Now(), askVolumeStatus(commandEnv.option.GrpcDialOption))
+		volumeIds = keepReadQuietVolumes(writer, volumeIds, volumeReplicas, *readQuietPeriod, time.Now(), func(server pb.ServerAddress, vid needle.VolumeId) (*volume_server_pb.VolumeStatusResponse, error) {
+			return readVolumeStatus(commandEnv.option.GrpcDialOption, server, vid)
+		})
 	}
 	fmt.Printf("tier move volumes: %v\n", volumeIds)
 
@@ -932,20 +932,6 @@ const readStatusConcurrency = 16
 
 // volumeStatusFunc asks a volume server for the status of one of its volumes.
 type volumeStatusFunc func(server pb.ServerAddress, vid needle.VolumeId) (*volume_server_pb.VolumeStatusResponse, error)
-
-func askVolumeStatus(grpcDialOption grpc.DialOption) volumeStatusFunc {
-	return func(server pb.ServerAddress, vid needle.VolumeId) (*volume_server_pb.VolumeStatusResponse, error) {
-		var status *volume_server_pb.VolumeStatusResponse
-		err := operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			resp, statusErr := client.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: uint32(vid)})
-			status = resp
-			return statusErr
-		})
-		return status, err
-	}
-}
 
 // keepReadQuietVolumes keeps the volumes no client read on any replica for
 // quietPeriod, and says why each other one stays.
