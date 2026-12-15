@@ -562,3 +562,19 @@ func TestAMountedRetrySettlesARecordWhoseCommitFailed(t *testing.T) {
 		t.Fatal("the mounted retry succeeded without settling the record")
 	}
 }
+
+// A refusal for an unusable record names the record's file, so an operator
+// can clear it.
+func TestARefusalForAnUnusableRecordNamesItsFile(t *testing.T) {
+	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+	ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+	if err := os.WriteFile(ns.state.path("v1"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staging := t.TempDir()
+	mm.mounted[staging] = true
+	_, err := ns.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: "v1", StagingTargetPath: staging})
+	if err == nil || !strings.Contains(err.Error(), ns.state.path("v1")) {
+		t.Fatalf("refusal %v does not name the record file %s", err, ns.state.path("v1"))
+	}
+}

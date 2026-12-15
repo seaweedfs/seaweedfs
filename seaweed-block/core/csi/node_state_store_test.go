@@ -267,3 +267,56 @@ func TestNodeStateStoreRequiresAnExistingProvisionedRoot(t *testing.T) {
 		t.Fatalf("the missing root was created (err=%v)", err)
 	}
 }
+
+// An existing state directory or staged directory is accepted only as the
+// plugin's own private directory: a symlink, a group- or other-writable state
+// directory, or a staged directory with any group or other bit is refused.
+// A state directory that is only readable by others (as a hostPath created by
+// the kubelet, 0755) is tightened to 0700.
+func TestNodeStateStoreRefusesAnExistingDirectoryThatIsNotPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX modes and symlinks")
+	}
+	for name, setup := range map[string]func(t *testing.T, stateDir string){
+		"state dir 0777": func(t *testing.T, stateDir string) {
+			mkdirMode(t, stateDir, 0o777)
+		},
+		"state dir a symlink": func(t *testing.T, stateDir string) {
+			real := filepath.Join(filepath.Dir(stateDir), "elsewhere")
+			mkdirMode(t, real, 0o700)
+			if err := os.Symlink(real, stateDir); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"staged 0755": func(t *testing.T, stateDir string) {
+			mkdirMode(t, stateDir, 0o700)
+			mkdirMode(t, filepath.Join(stateDir, "staged"), 0o755)
+		},
+		"staged a symlink": func(t *testing.T, stateDir string) {
+			mkdirMode(t, stateDir, 0o700)
+			real := filepath.Join(filepath.Dir(stateDir), "elsewhere")
+			mkdirMode(t, real, 0o700)
+			if err := os.Symlink(real, filepath.Join(stateDir, "staged")); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stateDir := filepath.Join(t.TempDir(), "state")
+			setup(t, stateDir)
+			if _, err := newNodeStateStore(stateDir); err == nil {
+				t.Fatalf("%s: open succeeded", name)
+			}
+		})
+	}
+}
+
+func mkdirMode(t *testing.T, dir string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Mkdir(dir, mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, mode); err != nil {
+		t.Fatal(err)
+	}
+}
