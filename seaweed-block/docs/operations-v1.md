@@ -117,7 +117,8 @@ block.csi.seaweedfs.com
 ### CSI Node Records
 
 The CSI node plugin keeps one record per staged volume in its state directory on the host (`--state-dir`, chart
-value `csiNode.stateDir`, default `/var/lib/sw-block-csi`, mode 0700; its parent directory must exist). It must be a
+value `csiNode.stateDir`, default `/var/lib/sw-block-csi`, mode 0700; its parent directory must exist and be writable
+only by root). It must be a
 `hostPath`, never an `emptyDir`, on a host filesystem that survives a reboot. An existing state directory must be a
 directory owned by the plugin's user and not writable by others, and its `staged` directory mode 0700; otherwise the
 plugin refuses to use it.

@@ -74,6 +74,8 @@ func newNodeStateStore(stateDir string) (*nodeStateStore, error) {
 			return nil, fmt.Errorf("node state dir: %w", err)
 		}
 	}
+	// The root itself is not checked: it must be writable only by root, or
+	// the state directory could be swapped between these checks and its use.
 	// An existing directory is accepted only as this plugin's private one: a
 	// state directory that others may write, or a staged directory with any
 	// group or other bit, is refused; a state directory that others may only
