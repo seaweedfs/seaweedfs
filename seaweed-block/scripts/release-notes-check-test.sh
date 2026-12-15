@@ -51,6 +51,19 @@ notes v9.9.9 '# v9.9.9 - UNRELEASED\n'; expect fail "placeholder without bracket
 notes v9.9.9 '\n\n# v9.9.9 (unreleased)\n'; expect fail "placeholder after blank lines" v9.9.9 "unreleased placeholder"
 notes v9.9.9 '\xEF\xBB\xBF# v9.9.9 (unreleased)\r\n'; expect fail "placeholder behind a byte order mark, CRLF" v9.9.9 "unreleased placeholder"
 notes v9.9.9 '# v9.9.9\n\nChanges since v9.9.8 (unreleased work is not listed).\n'; expect pass "the word below the first line, final version" v9.9.9
+# The verdict does not rest on a tool's exit status: with a grep that fails
+# (exit 2, as on a bad option or a broken install) the placeholder is still refused.
+mkdir -p "$t/badgrep"; printf '#!/bin/sh\nexit 2\n' > "$t/badgrep/grep"; chmod +x "$t/badgrep/grep"
+notes v9.9.9 "$placeholder"; PATH="$t/badgrep:$PATH" expect fail "placeholder notes, final version, with a failing grep" v9.9.9 "unreleased placeholder"
+notes v9.9.9 "$real"; PATH="$t/badgrep:$PATH" expect pass "released notes, final version, with a failing grep" v9.9.9
+# The one tool the script does call fails closed: with an awk that fails, released notes are refused.
+mkdir -p "$t/badawk"; printf '#!/bin/sh\nexit 2\n' > "$t/badawk/awk"; chmod +x "$t/badawk/awk"
+notes v9.9.9 "$real"; PATH="$t/badawk:$PATH" expect fail "released notes, final version, with a failing awk" v9.9.9 "cannot be read"
+# Long notes: reading stops at the first line of text, and nothing upstream of it may die of a closed pipe.
+long() { printf "$1"; for ((i = 0; i < 16500; i++)); do echo "An ordinary line of the notes, number $i."; done; }
+notes v9.9.9 ''; long "$real" > "$m/docs/releases/v9.9.9.md"; expect pass "released notes of 16,500 lines, final version" v9.9.9
+notes v9.9.9 ''; long "$placeholder" > "$m/docs/releases/v9.9.9.md"; expect fail "placeholder notes of 16,500 lines, final version" v9.9.9 "unreleased placeholder"
+notes v9.9.9 ''; long "$placeholder" > "$m/docs/releases/v9.9.9.md"; expect pass "placeholder notes of 16,500 lines, release candidate" v9.9.9-rc1
 
 # Part 2: the workflow's tag step, in a stand-in repository whose only tag is
 # the one being published.
@@ -71,8 +84,8 @@ grep -qx '        shell: bash' "$t/step.head" || { echo "FAIL: the tag step does
 [ "$(head -n 1 "$t/step.sh")" = 'set -euo pipefail' ] || { echo "FAIL: the tag step does not begin with set -euo pipefail"; exit 1; }
 [ "$(grep -c 'release-notes-check.sh' "$t/step.sh")" = 1 ] && grep -qxF "$call" "$t/step.sh" || { echo "FAIL: the tag step's call is not exactly: $call"; grep -n 'release-notes-check.sh' "$t/step.sh" || true; exit 1; }
 echo "ok: the tag step calls the script in a plain assignment under set -euo pipefail"
-checked=$(grep -n 'bash seaweed-block/scripts/release-notes-check.sh' "$t/workflow.yml" | head -n 1 | cut -d: -f1)
-pushed=$(grep -n 'push: true' "$t/workflow.yml" | head -n 1 | cut -d: -f1)
+checked=$(grep -n -m 1 'bash seaweed-block/scripts/release-notes-check.sh' "$t/workflow.yml" | cut -d: -f1)
+pushed=$(grep -n -m 1 'push: true' "$t/workflow.yml" | cut -d: -f1)
 [ -n "$pushed" ] && [ "$checked" -lt "$pushed" ] || { echo "FAIL: the notes check (line $checked) does not come before the first push (line ${pushed:-none})"; exit 1; }
 echo "ok: the workflow checks the notes before its first push"
 mkdir -p "$t/tools"
@@ -98,7 +111,7 @@ step() { # step pass|fail NAME TAG TEXT...
     if published; then echo "FAIL: $name: image tags written after the refusal"; cat "$r/output"; exit 1; fi
   else
     [ $rc -eq 0 ] || { echo "FAIL: $name: the step failed"; cat "$r/log"; exit 1; }
-    grep -q "^notes=.*seaweed-block/docs/releases/v9.9.9.md\$" "$r/output" || { echo "FAIL: $name: no notes output"; cat "$r/output"; exit 1; }
+    grep -qxF "notes=$r/seaweed-block/docs/releases/v9.9.9.md" "$r/output" || { echo "FAIL: $name: the notes output is not the checked file"; cat "$r/output"; exit 1; }
     grep -q "^example.invalid/block:$tag\$" "$r/output" || { echo "FAIL: $name: no image tag for $tag"; cat "$r/output"; exit 1; }
   fi
   echo "ok: workflow step: $name"
