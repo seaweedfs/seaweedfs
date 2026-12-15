@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -481,6 +482,39 @@ func TestMergeContentEntry(t *testing.T) {
 	}
 	if _, ok := mergeContentEntry(appended, empty, inline, inline, -1, false); ok {
 		t.Fatal("merged inline content next to chunks")
+	}
+}
+
+// A digest a peer's resize stored goes when the handle's write is merged in,
+// and stays over a merge of metadata only.
+func TestMergeContentEntryDropsPeerDigest(t *testing.T) {
+	base := flushConditionEntry(1)
+	stored := proto.Clone(base).(*filer_pb.Entry)
+	stored.Attributes.FileSize = 4096
+	filer.ResetResizedDigest(stored)
+	etag := stored.Extended[s3_constants.ExtETagKey]
+	if len(etag) == 0 {
+		t.Fatal("resize stored no ETag")
+	}
+
+	wrote := proto.Clone(base).(*filer_pb.Entry)
+	wrote.Chunks = append(wrote.Chunks, &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 7, Cookie: 1}, Offset: 1, Size: 1, ModifiedTsNs: 7})
+	merged, ok := mergeContentEntry(stored, base, wrote, wrote, -1, false)
+	if !ok {
+		t.Fatal("write over a peer resize not merged")
+	}
+	if got := merged.Extended[s3_constants.ExtETagKey]; got != nil || merged.Attributes.FileSize != 4096 {
+		t.Fatalf("merged write kept ETag %q, size %d", got, merged.Attributes.FileSize)
+	}
+
+	chmod := proto.Clone(base).(*filer_pb.Entry)
+	chmod.Attributes.FileMode = 0600
+	merged, ok = mergeContentEntry(stored, base, chmod, chmod, -1, false)
+	if !ok {
+		t.Fatal("chmod over a peer resize not merged")
+	}
+	if got := merged.Extended[s3_constants.ExtETagKey]; string(got) != string(etag) {
+		t.Fatalf("merged chmod has ETag %q, want %q", got, etag)
 	}
 }
 
