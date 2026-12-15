@@ -44,6 +44,12 @@ func (h *S3TablesHandler) identityPolicyFor(r *http.Request) func(action, resour
 	}
 }
 
+// readsBucketTags reports whether checking r may read the table bucket's tags:
+// its policy or the caller's attached policies can be conditioned on them.
+func (h *S3TablesHandler) readsBucketTags(r *http.Request, bucketPolicy string) bool {
+	return bucketPolicy != "" || h.identityPolicyFor(r) != nil
+}
+
 func (h *S3TablesHandler) shouldUseIAM(r *http.Request, identityActions, identityPolicyNames []string) bool {
 	if h.iamAuthorizer == nil || r == nil {
 		return false

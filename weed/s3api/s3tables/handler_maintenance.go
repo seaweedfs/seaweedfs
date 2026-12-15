@@ -347,7 +347,7 @@ func (h *S3TablesHandler) authorizeMaintenanceBucket(r *http.Request, filerClien
 		if err := json.Unmarshal(data, &bucketMetadata); err != nil {
 			return fmt.Errorf("failed to unmarshal bucket metadata: %w", err)
 		}
-		if bucketPolicy = policyFromEntry(entry); bucketPolicy == "" {
+		if bucketPolicy = policyFromEntry(entry); !h.readsBucketTags(r, bucketPolicy) {
 			return nil
 		}
 		bucketTags, err = tagsFromEntry(entry)

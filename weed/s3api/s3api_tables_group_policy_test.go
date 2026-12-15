@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/stretchr/testify/require"
 )
 
@@ -39,7 +41,9 @@ func TestS3TablesGroupPolicies(t *testing.T) {
 	listNamespaces := func(identity string) (tablesAPI, icebergCatalog int) {
 		tablesAPI, body := serve(router, identity, "/namespaces/"+rowsTestBucketPath)
 		if tablesAPI == http.StatusOK {
-			var resp struct{ Namespaces []struct{ Namespace []string } }
+			var resp struct {
+				Namespaces []struct{ Namespace []string }
+			}
 			require.NoError(t, json.Unmarshal([]byte(body), &resp), body)
 			require.Len(t, resp.Namespaces, 1, body)
 			require.Equal(t, []string{"ns"}, resp.Namespaces[0].Namespace)
@@ -72,4 +76,30 @@ func TestS3TablesGroupPolicies(t *testing.T) {
 	tablesAPI, icebergCatalog = listNamespaces("member")
 	require.NotEqual(t, http.StatusOK, tablesAPI)
 	require.NotEqual(t, http.StatusOK, icebergCatalog)
+}
+
+// A Deny conditioned on a table bucket tag applies to a bucket that has no
+// bucket policy, even for the bucket's owner.
+func TestS3TablesIdentityPolicyBucketTagDeny(t *testing.T) {
+	s3a, router, fs := newRowsTestServerOnFiler(t)
+	manager := s3tables.NewManager()
+	manager.SetTrusted(true)
+	require.NoError(t, manager.Execute(context.Background(), s3tables.NewManagerClient(fs.Client), "TagResource",
+		&s3tables.TagResourceRequest{ResourceARN: "arn:aws:s3tables:us-east-1:000000000000:bucket/" + rowsTestBucket,
+			Tags: map[string]string{"team": "restricted"}}, nil, "owner"))
+	require.NoError(t, s3a.iam.PutPolicy("DenyRestricted", `{"Version":"2012-10-17","Statement":[{"Effect":"Deny",`+
+		`"Action":"s3tables:GetTableBucket","Resource":"*","Condition":{"StringEquals":{"s3tables:TableBucketTag/team":"restricted"}}}]}`))
+	getTableBucket := func() int {
+		r := httptest.NewRequest(http.MethodGet, "http://localhost:8333/buckets/"+rowsTestBucketPath, nil)
+		signRowsRequest(t, r, "owner", nil)
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, r)
+		return rr.Code
+	}
+	require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: "owner",
+		Credentials: []*iam_pb.Credential{{AccessKey: "owner", SecretKey: "owner-secret"}}}))
+	require.Equal(t, http.StatusOK, getTableBucket())
+	require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: "owner", PolicyNames: []string{"DenyRestricted"},
+		Credentials: []*iam_pb.Credential{{AccessKey: "owner", SecretKey: "owner-secret"}}}))
+	require.NotEqual(t, http.StatusOK, getTableBucket())
 }

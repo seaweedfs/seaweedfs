@@ -340,7 +340,7 @@ func (h *S3TablesHandler) handleDeleteTableBucketPolicy(w http.ResponseWriter, r
 		if err := json.Unmarshal(data, &bucketMetadata); err != nil {
 			return fmt.Errorf("failed to unmarshal bucket metadata: %w", err)
 		}
-		if bucketPolicy = policyFromEntry(bucket); bucketPolicy != "" {
+		if bucketPolicy = policyFromEntry(bucket); h.readsBucketTags(r, bucketPolicy) {
 			bucketTags, err = tagsFromEntry(bucket)
 		}
 		return err

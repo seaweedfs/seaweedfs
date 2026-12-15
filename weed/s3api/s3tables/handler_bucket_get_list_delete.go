@@ -74,7 +74,7 @@ func (h *S3TablesHandler) getTableBucket(w http.ResponseWriter, r *http.Request,
 		} else if !errors.Is(err, ErrAttributeNotFound) {
 			return fmt.Errorf("failed to fetch bucket policy: %v", err)
 		}
-		if bucketPolicy != "" {
+		if h.readsBucketTags(r, bucketPolicy) {
 			if bucketTags, err = tagsFromEntry(entry); err != nil {
 				return err
 			}
@@ -210,7 +210,7 @@ func (h *S3TablesHandler) handleListTableBuckets(w http.ResponseWriter, r *http.
 
 				bucketPolicy := string(entry.Entry.Extended[ExtendedKeyPolicy])
 				var bucketTags map[string]string
-				if tagData, ok := entry.Entry.Extended[ExtendedKeyTags]; ok && bucketPolicy != "" {
+				if tagData, ok := entry.Entry.Extended[ExtendedKeyTags]; ok && h.readsBucketTags(r, bucketPolicy) {
 					if err := json.Unmarshal(tagData, &bucketTags); err != nil {
 						continue
 					}
@@ -348,7 +348,7 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 
 		bucketPolicy = policyFromEntry(bucket)
 		var bucketTags map[string]string
-		if bucketPolicy != "" {
+		if h.readsBucketTags(r, bucketPolicy) {
 			if bucketTags, err = tagsFromEntry(bucket); err != nil {
 				return err
 			}
