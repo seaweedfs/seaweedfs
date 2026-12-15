@@ -67,10 +67,14 @@ func TestDatReadModesReadTheSameBytes(t *testing.T) {
 			}
 
 			// Bad offsets fail without disabling the mode.
+			modeBefore, fallbacksBefore := df.reader.mode.Load(), fallbacks()
 			for _, off := range []int64{-1, math.MaxInt64} {
 				if _, err := df.ReadAt(make([]byte, 2), off); err == nil {
 					t.Fatalf("ReadAt(off=%d) succeeded", off)
 				}
+			}
+			if df.reader.mode.Load() != modeBefore || fallbacks() != fallbacksBefore {
+				t.Fatalf("bad offsets changed the mode or counted a fallback")
 			}
 
 			// A needle appended and read back before writeback.
