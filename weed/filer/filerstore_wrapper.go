@@ -249,7 +249,7 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 		return fsw.changeLinkRecord(ctx, entry, func(ctx context.Context) error {
 			var err error
 			if names, err = fsw.saveHardLink(ctx, entry, true); err != nil {
-				return fmt.Errorf("setHardLink %x: %v", entry.HardLinkId, err)
+				return fmt.Errorf("setHardLink %x: %w", entry.HardLinkId, err)
 			}
 			if err = fsw.recordLinkNames(ctx, names); err != nil || store != nil {
 				return err // outside the record's transaction: stored after it

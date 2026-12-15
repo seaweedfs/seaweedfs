@@ -986,7 +986,7 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		f.stampEntryCommitTsNs(dirEntry)
 		if updateErr := f.Store.UpdateEntry(ctx, dirEntry); updateErr != nil {
 			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
-			return fmt.Errorf("promote %s to directory: %v", dirPath, updateErr)
+			return fmt.Errorf("promote %s to directory: %w", dirPath, updateErr)
 		}
 		if metadataEventsSuppressed(ctx) {
 			if !recordCreatedParent(ctx, dirEntry) {
