@@ -36,6 +36,9 @@ func Layout(collection string, chunks []*filer_pb.FileChunk) []byte {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00", collection)
 	for _, c := range chunks {
+		if c == nil {
+			return nil
+		}
 		// GetFileIdString memoizes the string representation. Don't mutate
 		// the original proto, which is also the IF_ENTRY_EQUAL precondition.
 		id := filer_pb.FileChunk{FileId: c.FileId, Fid: c.Fid}
@@ -44,24 +47,36 @@ func Layout(collection string, chunks []*filer_pb.FileChunk) []byte {
 	return []byte(hex.EncodeToString(h.Sum(nil)))
 }
 
-// Eligible accepts only a complete, ordered, non-overlapping flat layout.
-// In particular, never carry a per-volume expiration into a new revision.
-func Eligible(e *filer_pb.Entry, collection string) bool {
-	a := e.GetAttributes()
-	if collection == "" || a == nil || a.TtlSec != 0 || a.FileSize == 0 || a.FileSize > s3_constants.S3MaxPartSize ||
-		len(e.Content) > 0 || len(e.Chunks) == 0 || len(e.Chunks) >= filer.ManifestBatch ||
-		len(e.Extended[s3_constants.MountSSES3LayoutKey]) == 0 || len(e.Extended[s3_constants.ExtETagKey]) == 0 {
+// The next offset is a chunk's end only when the layout covers the file
+// exactly once. Parse must be able to rely on this even when used alone.
+func validLayout(e *filer_pb.Entry) bool {
+	size := e.GetAttributes().GetFileSize()
+	if size == 0 || size > s3_constants.S3MaxPartSize || len(e.Chunks) >= filer.ManifestBatch {
 		return false
 	}
 	var pos uint64
 	for _, c := range e.Chunks {
-		if c == nil || c.IsChunkManifest || c.Offset != int64(pos) || c.Size == 0 || c.Size > a.FileSize-pos ||
-			c.SseType != filer_pb.SSEType_SSE_S3 || len(c.SseMetadata) == 0 || (c.FileId == "" && c.Fid == nil) {
+		if c == nil || c.IsChunkManifest || c.Offset != int64(pos) || c.Size == 0 || c.Size > size-pos {
 			return false
 		}
 		pos += c.Size
 	}
-	return pos == a.FileSize && bytes.Equal(e.Extended[s3_constants.MountSSES3LayoutKey], Layout(collection, e.Chunks))
+	return pos == size
+}
+
+// Eligible accepts only a complete, ordered, non-overlapping flat layout.
+// In particular, never carry a per-volume expiration into a new revision.
+func Eligible(e *filer_pb.Entry, collection string) bool {
+	if collection == "" || !validLayout(e) || e.Attributes.TtlSec != 0 || len(e.Content) > 0 ||
+		len(e.Extended[s3_constants.MountSSES3LayoutKey]) == 0 || len(e.Extended[s3_constants.ExtETagKey]) == 0 {
+		return false
+	}
+	for _, c := range e.Chunks {
+		if c.SseType != filer_pb.SSEType_SSE_S3 || len(c.SseMetadata) == 0 || (c.FileId == "" && c.Fid == nil) {
+			return false
+		}
+	}
+	return bytes.Equal(e.Extended[s3_constants.MountSSES3LayoutKey], Layout(collection, e.Chunks))
 }
 
 // Parse checks the exact packed body length and both boundaries of each
@@ -69,7 +84,7 @@ func Eligible(e *filer_pb.Entry, collection string) bool {
 // packed stream uses a fresh CTR key, so each non-final cut must be at a
 // block boundary. The caller falls back to a normal upload otherwise.
 func Parse(wire string, body int64, e *filer_pb.Entry) Ranges {
-	if len(wire) == 0 || len(wire) > 2048 || body <= 0 || body > s3_constants.S3MaxPartSize {
+	if len(wire) == 0 || len(wire) > 2048 || body <= 0 || body > s3_constants.S3MaxPartSize || !validLayout(e) {
 		return nil
 	}
 	size := int64(e.Attributes.FileSize)
@@ -111,24 +126,43 @@ func Parse(wire string, body int64, e *filer_pb.Entry) Ranges {
 	return rs
 }
 
-// FitsFlat bounds the metadata growth of repeated small appends. Estimate
-// conservatively at the gateway's minimum upload chunk size of 1 MiB.
-// Rechunk with a full upload before the Filer would need a manifest.
+// FitsFlat merges sorted whole-chunk replacements with the retained chunks.
+// Only consecutive small chunks count toward the Filer's small-chunk limit.
 func (rs Ranges) FitsFlat(base []*filer_pb.FileChunk) bool {
 	const mb = 1 << 20
-	count, small := 0, 0
-	for _, c := range base {
-		count++
-		if c.Size < mb {
-			small++
+	count, run := 0, 0
+	for len(base) > 0 || len(rs) > 0 {
+		var n uint64
+		if len(rs) == 0 || len(base) > 0 && base[0].GetOffset() < rs[0].Start {
+			// A retained chunk counts once, even if it is larger than 1 MiB.
+			n = min(base[0].GetSize(), mb)
+			base = base[1:]
+		} else {
+			r := rs[0]
+			rs = rs[1:]
+			for len(base) > 0 && base[0].GetOffset() < r.End {
+				if base[0] == nil || base[0].Offset+int64(base[0].Size) > r.End {
+					return false
+				}
+				base = base[1:]
+			}
+			n = uint64(r.End - r.Start)
 		}
-	}
-	for _, r := range rs {
-		n := r.End - r.Start
+		if n == 0 {
+			return false
+		}
+		// The gateway splits each range at a positive multiple of 1 MiB.
+		// Use the smallest split for the count. Only the tail can be small.
 		count += int((n + mb - 1) / mb)
+		if n >= mb {
+			run = 0
+		}
 		if n%mb != 0 {
-			small++
+			run++
+		}
+		if count >= filer.ManifestBatch || run >= filer.SmallChunkManifestBatch {
+			return false
 		}
 	}
-	return count < filer.ManifestBatch && small < filer.SmallChunkManifestBatch
+	return true
 }
