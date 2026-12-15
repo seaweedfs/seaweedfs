@@ -32,7 +32,9 @@ func TestFileExtents(t *testing.T) {
 		t.Fatal(err)
 	}
 	extents, err := FileExtents(f)
-	if err != nil {
+	if errors.Is(err, ErrEncoded) {
+		t.Skip(err)
+	} else if err != nil {
 		t.Fatal(err)
 	}
 	var covered int64
@@ -92,7 +94,7 @@ func TestMeasurePendingCompactionSwap(t *testing.T) {
 	if err := os.WriteFile(idx, nil, 0644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Measure(dat, idx); errors.Is(err, ErrUnsupported) {
+	if _, err := Measure(dat, idx); errors.Is(err, ErrUnsupported) || errors.Is(err, ErrEncoded) {
 		t.Skip(err)
 	} else if err != nil {
 		t.Fatal(err)
