@@ -2053,9 +2053,10 @@ func (f *racingPutFiler) store(entry *filer_pb.Entry) *filer_pb.Entry {
 	f.stamp++
 	f.stored = proto.Clone(entry).(*filer_pb.Entry)
 	f.stored.CommitTsNs = f.stamp
-	// like the filer, an entry stored without an inode gets a new one
+	// like the filer, an entry stored without an inode gets one derived from
+	// its path and Crtime
 	if a := f.stored.GetAttributes(); a != nil && a.Inode == 0 {
-		a.Inode = uint64(1000 + f.stamp)
+		a.Inode = util.FullPath("/f.txt").AsInode(a.Crtime)
 	}
 	return f.stored
 }
@@ -2227,6 +2228,7 @@ func TestPutCreatedFileIsWrittenIntoItsOwnEntry(t *testing.T) {
 		Chunks:     []*filer_pb.FileChunk{{FileId: "9,0123456789", Offset: 0, Size: 8}},
 	}
 	dir := &filer_pb.Entry{Name: "f.txt", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
+	var movedInode uint64
 	for _, tc := range []struct {
 		name        string
 		noEvent     bool
@@ -2243,7 +2245,7 @@ func TestPutCreatedFileIsWrittenIntoItsOwnEntry(t *testing.T) {
 		{name: "nothing in between", wantCode: http.StatusCreated, wantFids: []string{uploadFid(1)}, wantSize: 2, wantCreates: 2},
 		{name: "another writer stores the path", meanwhile: func(f *racingPutFiler) { f.store(other) },
 			wantCode: http.StatusNoContent, wantFids: []string{uploadFid(1)}, wantSize: 2, wantCreates: 2},
-		{name: "another writer removes the path", meanwhile: func(f *racingPutFiler) { f.stored = nil },
+		{name: "another writer removes the path", meanwhile: func(f *racingPutFiler) { movedInode = f.stored.GetAttributes().GetInode(); f.stored = nil },
 			wantCode: http.StatusCreated, wantFids: []string{uploadFid(1)}, wantSize: 2, wantCreates: 2, newInode: true},
 		{name: "the path becomes a directory", meanwhile: func(f *racingPutFiler) { f.store(dir) },
 			wantCode: http.StatusMethodNotAllowed, wantDeleted: []string{uploadFid(1)}, wantCreates: 2},
@@ -2286,8 +2288,8 @@ func TestPutCreatedFileIsWrittenIntoItsOwnEntry(t *testing.T) {
 			assert.ElementsMatch(t, tc.wantDeleted, volume.fileIds(), "chunks deleted")
 			assert.Equal(t, tc.wantCreates, filer.creates, "creates")
 			if tc.newInode {
-				// the placeholder's inode (the first entry stored) went with it
-				assert.NotEqual(t, uint64(1001), filer.stored.GetAttributes().GetInode(), "inode of the stored file")
+				assert.NotZero(t, movedInode)
+				assert.NotEqual(t, movedInode, filer.stored.GetAttributes().GetInode(), "the moved placeholder keeps its inode to itself")
 			}
 		})
 	}
