@@ -115,6 +115,18 @@ func TestNVMeDeviceNotReturnedBesideAnUnreadableNamespace(t *testing.T) {
 	refusedNaming(t, "an unreadable namespace beside the volume's", device, err)
 }
 
+// The same for a controller whose subsystem cannot be read: it may be the
+// volume's second path.
+func TestNVMeDeviceNotReturnedBesideAnUnreadableController(t *testing.T) {
+	device, err := lookupDevice(t, map[string]string{
+		"module/nvme_core/parameters/multipath": "N\n",
+		"class/nvme/nvme0/subsysnqn":            nvmeSubsysNQN + "\n",
+		"class/nvme/nvme1/subsysnqn/":           "/", // a directory: the read fails
+		"block/nvme0n1/device/subsysnqn":        nvmeSubsysNQN + "\n",
+	})
+	refusedNaming(t, "an unreadable controller beside the volume's", device, err, "nvme1")
+}
+
 // The stage answers the refusal as FailedPrecondition, formats and mounts
 // nothing and records no staging. A single-replica volume's stage takes back
 // the path it connected; a replicated volume's stage never disconnects

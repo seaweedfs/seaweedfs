@@ -451,6 +451,9 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 		return nil, status.Errorf(codes.FailedPrecondition, "NVMe multipath requires at least two portals, got %d", len(addrs))
 	}
 	connectAllPaths := multipathRequested || len(addrs) > 1
+	if err := s.refuseSeveralNVMePortalsWithoutNativeMultipath(ctx, volumeID, nqn, addrs); err != nil {
+		return nil, err
+	}
 	connected, err := s.nvmeUtil.IsConnected(ctx, nqn)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "check nvme connect: %v", err)
@@ -782,6 +785,10 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 	}
 
 	connectAllPaths := multipathRequested || len(addrs) > 1
+	// Before any path is added: the same rule as a fresh stage.
+	if err := s.refuseSeveralNVMePortalsWithoutNativeMultipath(ctx, volumeID, nqn, addrs); err != nil {
+		return mountedNVMeReconcileOutcome{}, err
+	}
 	outcome := mountedNVMeReconcileOutcome{}
 	if connectAllPaths {
 		for _, pathAddr := range addrs {
@@ -844,6 +851,30 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 		s.reportCSIReattachObserved(ctx, volumeID, transportNVMe, addr, publish)
 	}
 	return outcome, nil
+}
+
+// refuseSeveralNVMePortalsWithoutNativeMultipath is the first line of
+// INV-CSI-NVME-DEVICE-UNIQUE-001, judged on what was requested and before
+// anything is connected: without native NVMe multipath (off, or not known)
+// each of several portals would be its own block device of the same disk.
+// What sysfs shows at one instant is not enough: a path that is gone at the
+// scan would come back later as a second device of the mounted disk. addrs
+// holds each requested portal once.
+func (s *NodeServer) refuseSeveralNVMePortalsWithoutNativeMultipath(ctx context.Context, volumeID, nqn string, addrs []string) error {
+	if len(addrs) < 2 {
+		return nil
+	}
+	native, err := s.nvmeUtil.NativeMultipath(ctx)
+	if err == nil && native {
+		return nil
+	}
+	state := "off"
+	if err != nil {
+		state = fmt.Sprintf("not known (%v)", err)
+	}
+	return status.Errorf(codes.FailedPrecondition,
+		"volume %s: %d NVMe portals are requested for %s (%s) and native NVMe multipath is %s on this node; each portal would be its own block device of the same disk: enable native NVMe multipath (nvme_core.multipath=Y) or publish a single portal; nothing was connected",
+		volumeID, len(addrs), nqn, strings.Join(addrs, ", "), state)
 }
 
 func (s *NodeServer) pruneStaleMountedNVMePaths(ctx context.Context, nqn string, transport FrontendTransport, desiredAddrs []string) (bool, error) {

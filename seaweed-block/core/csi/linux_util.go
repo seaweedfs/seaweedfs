@@ -521,7 +521,9 @@ func (r *realNVMeUtil) GetDeviceByNQN(ctx context.Context, nqn string) (string, 
 // sysfs: "" when none has appeared. More than one device is refused. So are
 // several controllers (paths) of the subsystem without native NVMe multipath,
 // whatever devices show yet: the second path's namespace may not have
-// appeared. Anything it cannot read is an error, never "no device".
+// appeared. Anything it cannot read is an error, never "no device". That is
+// a cost for the whole node: one NVMe namespace or controller whose
+// subsystem cannot be read keeps every NVMe stage waiting until its bound.
 func uniqueNVMeDevice(sysRoot, nqn string) (string, error) {
 	controllers, err := nvmeControllers(sysRoot, nqn)
 	if err != nil {
