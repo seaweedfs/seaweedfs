@@ -71,6 +71,8 @@ type MessageQueueBroker struct {
 	// new generations saved to topic.conf that their leaders have not taken yet
 	pendingGenerations pendingGenerations
 	generationsPending chan struct{}
+	// ended generations whose report to the balancer is still being retried
+	generationReports sync.Map
 
 	// TODO: Add native offset management to broker
 	// ASSUMPTION: BrokerOffsetManager handles all partition offset assignment
