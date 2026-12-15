@@ -4981,7 +4981,12 @@ async fn read_chunk_needle(
             vol.read_needle(&mut n)
                 .map_err(|e| format!("{}", e))
                 .and_then(|_| cookie_checked_chunk(n, cookie))
-                .map(|data| ChunkBytes { origin: 0, data })
+                .map(|data| {
+                    // The Go server fetches every chunk with an HTTP GET, which
+                    // counts as a client read of the chunk's volume.
+                    vol.note_client_read();
+                    ChunkBytes { origin: 0, data }
+                })
         }
         Placement::Ec => {
             match crate::server::store_ec::read_ec_shard_needle_distributed(state, vid, nid).await {
