@@ -99,7 +99,7 @@ func (g *B2Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int
 
 	key = cleanKey(key)
 
-	if entry.IsDirectory {
+	if entry.IsDirectory || repl_util.SkipRemoteOnly(key, entry) {
 		return nil
 	}
 

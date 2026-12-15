@@ -112,7 +112,7 @@ func (g *GcsSink) DeleteEntry(key string, isDirectory, deleteIncludeChunks bool,
 
 func (g *GcsSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
 
-	if entry.IsDirectory {
+	if entry.IsDirectory || repl_util.SkipRemoteOnly(key, entry) {
 		return nil
 	}
 

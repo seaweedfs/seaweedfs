@@ -126,7 +126,7 @@ func (g *AzureSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []
 
 	key = cleanKey(key)
 
-	if entry.IsDirectory {
+	if entry.IsDirectory || repl_util.SkipRemoteOnly(key, entry) {
 		return nil
 	}
 
