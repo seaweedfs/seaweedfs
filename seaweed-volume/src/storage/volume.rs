@@ -4263,13 +4263,9 @@ impl Volume {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        // try_update needs 1.95; rust-version is 1.91.1.
-        #[allow(deprecated)]
-        let _ = self
-            .last_read_at_second
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
-                (last < now).then_some(now)
-            });
+        if self.last_read_at_second.load(Ordering::Relaxed) < now {
+            self.last_read_at_second.fetch_max(now, Ordering::Relaxed);
+        }
     }
 
     /// The unix second of the last client read, 0 if none yet, and the
