@@ -173,7 +173,8 @@ operator's choice: the chart does not check it. With the default values it is
 the node's root disk unless another filesystem is mounted there.
 
 Put it on low-latency local storage (NVMe or equivalent) on every node that
-holds volumes: every guest flush waits for an fsync there. See
+holds volumes: guest flush latency depends on this directory's sync latency
+when writes need syncing. See
 [where to put the durable root](../../docs/standalone-deployment.md#durable-root-storage).
 
 ## Current Boundary

@@ -208,8 +208,8 @@ flowchart LR
 1. The guest's write goes to `blockvolume`, which records it in its **write-ahead log (WAL)**: a log on the local
    disk that is written first, so that after a crash the write can be replayed.
 2. `fsync` completes once the data is synced to the local disk. In the background, logged writes are applied to the
-   data file. That disk's sync latency is the floor of the guest's `fsync` latency: put the volume's local data on
-   low-latency local storage (NVMe or equivalent). See
+   data file. Guest `fsync` latency depends on that disk's sync latency when writes need syncing: put the volume's
+   local data on low-latency local storage (NVMe or equivalent). See
    [where to put the durable root](docs/standalone-deployment.md#durable-root-storage).
 3. A checkpoint uploads every 4 MiB chunk that changed since the previous one, then records the new image in
    SeaweedFS. Only a confirmed checkpoint counts if the host is lost.

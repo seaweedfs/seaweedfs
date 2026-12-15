@@ -470,14 +470,14 @@ are not qualified here, and a master lacking the report is refused at the bound.
   authentication. Keep them on loopback or a trusted network.
 - A volume's geometry is fixed when it is created. Changing
   `SWB_DURABLE_BLOCKS` later has no effect on an existing volume.
-- <a id="durable-root-storage"></a>**Put the durable root (`SWB_DURABLE_ROOT`, `--durable-root`), which holds the WAL, on low-latency local storage (NVMe or equivalent).** Every guest flush waits for an fsync there, and a slow disk also delays snapshots and cuts.
-  - **Why:** the root holds the volume's WAL, and every guest flush is acknowledged only after an fsync there. The root's fsync latency is therefore the floor of the guest's flush latency, at all times.
+- <a id="durable-root-storage"></a>**Put the durable root (`SWB_DURABLE_ROOT`, `--durable-root`), which holds the WAL, on low-latency local storage (NVMe or equivalent).** Guest flush latency depends on the durable root's sync latency when writes need syncing. Snapshots and cuts that sync the store can also take longer on slower storage.
+  - **Why:** the root holds the volume's WAL. A guest flush that covers writes not yet synced is acknowledged only after an fsync there, so it cannot be faster than that fsync. A flush that finds every write already synced may be answered without a new one.
   - **Attach shows it too:** attaching or taking over a volume runs synchronous writes on the root (the store open and recovery, then the HEAD claim's local seed: an fsync and a checkpoint publish).
     - **Measured on one host,** with its root on another disk (not NVMe), in half of the attaches: that fsync took 158-171 ms and the checkpoint publish 0.5-1.0 s.
     - **On an NVMe root,** and in that disk's other attaches: the fsync took 50-75 microseconds and the publish 2-3 milliseconds.
     - **Cause:** not yet established.
   - **Check the device:** `lsblk -d -o NAME,ROTA,TRAN,MODEL`, and the line blockvolume logs at start, `storage: WAL/extent sync=... file=... reason=...`, whose reason names the root's device.
-  - **Nothing checks it for you, and the defaults do not choose a disk:** blockvolume starts on any disk. The shipped units and `sw-block volume start` put the root under `/var/lib/sw-block-volume`, and the Helm chart puts it under `/var/lib/sw-block` on each node. That is the host's root disk unless another filesystem is mounted there.
+  - **Nothing checks it for you, and the defaults do not choose a disk:** blockvolume does not check the disk's latency or media type. The shipped units and `sw-block volume start` put the root under `/var/lib/sw-block-volume`. With the Helm chart the root is under `/var/lib/sw-block` inside the pod, and the node directory behind it is `/var/lib/sw-block/k8s/volumes` by default, set with `restartPersistence.stateHostPath`. Both defaults are on the host's root disk unless another filesystem is mounted there.
 - **NVMe/TCP needs native NVMe multipath on the host (`nvme_core multipath=Y`, the Ubuntu default).**
   The device lookup below, and the CSI node plugin's, find the namespace as an `nvmeXnY` entry under
   `/sys/class/nvme-subsystem/nvme-subsysN/`; with multipath off that directory holds no namespace entry and
