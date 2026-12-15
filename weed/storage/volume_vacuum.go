@@ -94,6 +94,17 @@ func loadIdxSnapshot(nm *needle_map.MemDb, idxPath string) (live liveTally, err 
 	return live, err
 }
 
+// liveDatSize is how many .dat bytes the live entries of nm take.
+func liveDatSize(nm *needle_map.MemDb, version needle.Version) (total int64) {
+	nm.AscendingVisit(func(value needle_map.NeedleValue) error {
+		if isLiveIndexEntry(value.Offset, value.Size) {
+			total += needle.GetActualSize(value.Size, version)
+		}
+		return nil
+	})
+	return total
+}
+
 // checkCompactedAgainstSnapshot fails when the copy did not account for
 // every live entry of the snapshot, or the compacted .dat is short of them.
 func checkCompactedAgainstSnapshot(vid needle.VolumeId, snapshot, copied, expired, unreadable liveTally, dstDatSize int64) error {
@@ -946,7 +957,15 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 		copied, expired, unreadable  liveTally
 		dstCacheDropper              *backend.WriteCacheDropper
 	)
-	if dstDatBackend, err = backend.CreateVolumeFile(opts.destDatPath, opts.PreallocateBytes, 0); err != nil {
+	oldNm := needle_map.NewMemDb()
+	defer oldNm.Close()
+	newNm := needle_map.NewMemDb()
+	defer newNm.Close()
+	if snapshot, err = loadIdxSnapshot(oldNm, opts.srcIdxPath); err != nil {
+		return err
+	}
+	preallocate := max(opts.PreallocateBytes, int64(opts.superBlock.BlockSize())+liveDatSize(oldNm, opts.version))
+	if dstDatBackend, err = backend.CreateVolumeFile(opts.destDatPath, preallocate, 0); err != nil {
 		return err
 	}
 	defer func() {
@@ -963,13 +982,6 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 		}
 	}()
 
-	oldNm := needle_map.NewMemDb()
-	defer oldNm.Close()
-	newNm := needle_map.NewMemDb()
-	defer newNm.Close()
-	if snapshot, err = loadIdxSnapshot(oldNm, opts.srcIdxPath); err != nil {
-		return err
-	}
 	if dataFile, err = os.Open(opts.srcDatPath); err != nil {
 		return err
 	}
@@ -1061,6 +1073,8 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 	if err = checkCompactedAgainstSnapshot(v.Id, snapshot, copied, expired, unreadable, dstDatSize); err != nil {
 		return err
 	}
+	// The reservation counted needles the copy then skipped as expired or unreadable.
+	backend.TrimPreallocation(dstDatBackend, opts.PreallocateBytes, preallocate)
 	err = newNm.SaveToIdx(opts.destIdxPath)
 	if err != nil {
 		return err

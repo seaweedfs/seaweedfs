@@ -22,3 +22,5 @@ func CreateVolumeFile(fileName string, preallocate int64, memoryMapSizeMB uint32
 	}
 	return NewDiskFile(file), nil
 }
+
+func TrimPreallocation(b BackendStorageFile, keep, reserved int64) {}

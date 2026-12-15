@@ -557,6 +557,14 @@ var (
 			Help:      "Bytes a background pass advised the kernel to drop from the page cache after reading or writing them.",
 		}, []string{"op"})
 
+	VolumeServerDatLayoutFailuresCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "dat_layout_failures_total",
+			Help:      "Counter of .dat preallocations and extent size hints the filesystem refused.",
+		}, []string{"op"})
+
 	VolumeServerDatReadBytesCounter = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: Namespace,
@@ -1356,6 +1364,7 @@ func init() {
 	Gather.MustRegister(VolumeServerVacuumingDroppedNeedlesCounter)
 	Gather.MustRegister(VolumeServerBackgroundReadBytesCounter)
 	Gather.MustRegister(VolumeServerBackgroundCacheDroppedBytesCounter)
+	Gather.MustRegister(VolumeServerDatLayoutFailuresCounter)
 	Gather.MustRegister(VolumeServerDatReadBytesCounter)
 	Gather.MustRegister(VolumeServerDatReadHistogram)
 	Gather.MustRegister(VolumeServerDatReadFallbackCounter)

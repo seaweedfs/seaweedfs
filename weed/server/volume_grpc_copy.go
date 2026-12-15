@@ -249,12 +249,16 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		}
 
 		var copyDatAllocated uint64
-		if preallocateSize > 0 && !hasRemoteDatFile {
+		if !hasRemoteDatFile {
+			// The final size is known, so reserve it up front and the copy
+			// lands in as few extents as the filesystem can give it.
+			datPreallocate := max(preallocateSize, int64(volFileInfoResp.DatFileSize))
 			volumeFile := stagedDataBaseFileName + ".dat"
-			_, err := backend.CreateVolumeFile(volumeFile, preallocateSize, 0)
+			created, err := backend.CreateVolumeFile(volumeFile, datPreallocate, 0)
 			if err != nil {
 				return fmt.Errorf("create volume file %s: %v", volumeFile, err)
 			}
+			created.Close()
 			// fallocate already holds those bytes on disk; when the
 			// filesystem did not reserve them the write progress below
 			// settles the charge as the bytes land instead.
@@ -282,7 +286,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			datProgress := newCopyProgress(copyDatAllocated)
 			// Write into the .dat CreateVolumeFile just made so the
 			// fallocated blocks carry over to the final name at rename.
-			if modifiedTsNs, err = vs.doCopyFileWithThrottler(client, false, req.Collection, req.VolumeId, volFileInfoResp.CompactionRevision, volFileInfoResp.DatFileSize, stagedDataBaseFileName, ".dat", preallocateSize > 0, true, func(processed int64) bool {
+			if modifiedTsNs, err = vs.doCopyFileWithThrottler(client, false, req.Collection, req.VolumeId, volFileInfoResp.CompactionRevision, volFileInfoResp.DatFileSize, stagedDataBaseFileName, ".dat", true, true, func(processed int64) bool {
 				datProgress(processed)
 				if processed > nextReportTarget {
 					copyResponse.ProcessedBytes = processed

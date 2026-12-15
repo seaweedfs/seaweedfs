@@ -34,3 +34,5 @@ func CreateVolumeFile(fileName string, preallocate int64, memoryMapSizeMB uint32
 	}
 
 }
+
+func TrimPreallocation(b BackendStorageFile, keep, reserved int64) {}
