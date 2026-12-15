@@ -10,6 +10,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"github.com/stretchr/testify/require"
 )
@@ -114,19 +115,29 @@ func TestS3TablesIdentityPolicySourceIp(t *testing.T) {
 		Credentials: []*iam_pb.Credential{{AccessKey: "member", SecretKey: "member-secret"}}}))
 	catalog := mux.NewRouter().SkipClean(true)
 	iceberg.NewServer(s3a, s3a).RegisterRoutes(catalog)
-	serve := func(handler http.Handler, target, remoteAddr string) int {
+	s3a.iam.SetTrustedProxies(policy_engine.NewTrustedProxies([]string{"10.0.0.1"}))
+	serve := func(handler http.Handler, target, remoteAddr, realIP string) int {
 		r := httptest.NewRequest(http.MethodGet, "http://localhost:8333"+target, nil)
 		r.RemoteAddr = remoteAddr
 		signRowsRequest(t, r, "member", nil)
+		if realIP != "" {
+			r.Header.Set("X-Real-Ip", realIP)
+		}
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, r)
 		return rr.Code
 	}
 	for _, c := range []struct {
-		remoteAddr string
-		code       int
-	}{{"192.0.2.7:4321", http.StatusOK}, {"198.51.100.7:4321", http.StatusNotFound}} {
-		require.Equal(t, c.code, serve(router, "/namespaces/"+rowsTestBucketPath, c.remoteAddr), c.remoteAddr)
-		require.Equal(t, c.code, serve(catalog, "/v1/"+rowsTestBucket+"/namespaces", c.remoteAddr), c.remoteAddr)
+		remoteAddr, realIP string
+		code               int
+	}{
+		{"192.0.2.7:4321", "", http.StatusOK},
+		{"198.51.100.7:4321", "", http.StatusNotFound},
+		{"10.0.0.1:4321", "192.0.2.7", http.StatusOK},
+		{"198.51.100.7:4321", "192.0.2.7", http.StatusNotFound},
+	} {
+		name := c.remoteAddr + " " + c.realIP
+		require.Equal(t, c.code, serve(router, "/namespaces/"+rowsTestBucketPath, c.remoteAddr, c.realIP), name)
+		require.Equal(t, c.code, serve(catalog, "/v1/"+rowsTestBucket+"/namespaces", c.remoteAddr, c.realIP), name)
 	}
 }

@@ -246,7 +246,7 @@ type callerKey struct{}
 // operation run for r is judged as r itself would be.
 func WithCaller(ctx context.Context, r *http.Request) context.Context {
 	caller := &http.Request{RemoteAddr: r.RemoteAddr, TLS: r.TLS, Header: make(http.Header)}
-	for _, key := range []string{"X-Forwarded-For", "User-Agent", "Referer"} {
+	for _, key := range []string{"X-Forwarded-For", "X-Real-Ip", "User-Agent", "Referer"} {
 		if values := r.Header.Values(key); len(values) > 0 {
 			caller.Header[key] = values
 		}
