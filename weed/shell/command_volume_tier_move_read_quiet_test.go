@@ -2,12 +2,18 @@ package shell
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -77,5 +83,30 @@ func TestKeepReadQuietVolumes(t *testing.T) {
 		if !strings.Contains(out.String(), line) {
 			t.Errorf("output lacks %q:\n%s", line, out.String())
 		}
+	}
+}
+
+type hungVolumeStatusServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+}
+
+func (hungVolumeStatusServer) VolumeStatus(ctx context.Context, _ *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A volume server that takes the call and never answers must not hold up
+// -readQuietFor: the status call ends at the caller's deadline.
+func TestReadVolumeStatusEndsAtTheCallersDeadline(t *testing.T) {
+	dataNode := startConfigureReplicationTestVolumeServer(t, hungVolumeStatusServer{}, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := readVolumeStatus(ctx, grpc.WithTransportCredentials(insecure.NewCredentials()), pb.NewServerAddressFromDataNode(dataNode), 1)
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("readVolumeStatus err = %v, want DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("readVolumeStatus took %v", elapsed)
 	}
 }

@@ -153,7 +153,9 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 	volumeReplicas, allLocations := collectVolumeReplicaLocations(topologyInfo)
 	if *readQuietPeriod > 0 {
 		volumeIds = keepReadQuietVolumes(writer, volumeIds, volumeReplicas, *readQuietPeriod, time.Now(), func(server pb.ServerAddress, vid needle.VolumeId) (*volume_server_pb.VolumeStatusResponse, error) {
-			return readVolumeStatus(commandEnv.option.GrpcDialOption, server, vid)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			return readVolumeStatus(ctx, commandEnv.option.GrpcDialOption, server, vid)
 		})
 	}
 	fmt.Printf("tier move volumes: %v\n", volumeIds)
