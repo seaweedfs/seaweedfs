@@ -541,6 +541,14 @@ var (
 			Help:      "Counter of live needles dropped by vacuum because their data could not be read back intact.",
 		}, []string{"collection"})
 
+	VolumeServerDatLayoutFailuresCounter = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: Namespace,
+			Subsystem: subsystemVolumeServer,
+			Name:      "dat_layout_failures_total",
+			Help:      "Counter of .dat preallocations and extent size hints the filesystem refused.",
+		}, []string{"op"})
+
 	VolumeServerVacuumingHistogram = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: Namespace,
@@ -1305,6 +1313,7 @@ func init() {
 	Gather.MustRegister(VolumeServerVacuumingCommitCounter)
 	Gather.MustRegister(VolumeServerVacuumingHistogram)
 	Gather.MustRegister(VolumeServerVacuumingDroppedNeedlesCounter)
+	Gather.MustRegister(VolumeServerDatLayoutFailuresCounter)
 	Gather.MustRegister(VolumeServerVolumeGauge)
 	Gather.MustRegister(VolumeServerMaxVolumeCounter)
 	Gather.MustRegister(VolumeServerReadOnlyVolumeGauge)

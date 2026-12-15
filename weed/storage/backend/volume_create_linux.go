@@ -8,6 +8,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 )
 
 // PreallocateSupported reports whether CreateVolumeFile reserves the
@@ -19,8 +20,13 @@ func CreateVolumeFile(fileName string, preallocate int64, memoryMapSizeMB uint32
 	if e != nil {
 		return nil, e
 	}
+	if _, err := setExtentSizeHint(file); err != nil {
+		stats.VolumeServerDatLayoutFailuresCounter.WithLabelValues(DatLayoutOpExtentHint).Inc()
+		warnExtentHint(fileName, err)
+	}
 	if preallocate != 0 {
 		if err := unix.Fallocate(int(file.Fd()), unix.FALLOC_FL_KEEP_SIZE, 0, preallocate); err != nil {
+			stats.VolumeServerDatLayoutFailuresCounter.WithLabelValues(DatLayoutOpPrealloc).Inc()
 			glog.Warningf("Preallocate %d bytes disk space for %s: %v", preallocate, fileName, err)
 		} else {
 			glog.V(1).Infof("Preallocated %d bytes disk space for %s", preallocate, fileName)
