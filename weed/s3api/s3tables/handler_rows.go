@@ -100,6 +100,7 @@ func (h *S3TablesHandler) AuthorizeTableActions(r *http.Request, filerClient Fil
 		if grant == nil ||
 			matchesDenyStatement(action, principal, auth.resourcePolicy, arn, ctx) ||
 			matchesDenyStatement(action, principal, auth.bucketPolicy, bucketARN, ctx) ||
+			identityPolicyDenies(action, bucketARN, ctx) ||
 			!grant(action, arn, ctx) {
 			return nil, NewAuthError(action, principal, "not authorized to "+action)
 		}

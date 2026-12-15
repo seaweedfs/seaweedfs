@@ -574,7 +574,7 @@ func isAuthError(err error) bool {
 // applies its metadata and policy, and one that cannot be read refuses; with
 // no bucket to evaluate, only an identity-level grant on the operation, the
 // admin, or a default-allow deployment passes. A non-nil grant also passes an action it
-// allows on the target's canonical ARN, unless a bucket policy Deny vetoes it.
+// allows on the target's canonical ARN, unless a Deny on the bucket vetoes it.
 func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient FilerClient, operation, bucketName, namespace, name, resourceARN string, grant iamGrant) bool {
 	principal := h.getAccountID(r)
 	if principal == "" {
@@ -647,6 +647,7 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		return true
 	}
 	return grant != nil && !matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) &&
+		!identityPolicyDenies(operation, bucketARN, ctx) &&
 		grant(operation, canonicalARN, ctx)
 }
 
