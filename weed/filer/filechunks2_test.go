@@ -63,6 +63,20 @@ func TestDoMinusChunksBySourceFileIdKeepsNativeChunks(t *testing.T) {
 	}
 }
 
+// Events carry chunk ids in their serialized form, the source id in SourceFid.
+func TestDoMinusChunksBySourceFileIdMatchesSerializedSourceFid(t *testing.T) {
+	existing := []*filer_pb.FileChunk{{FileId: "5,01637037d6"}, {FileId: "5,03637037d6"}}
+	deleted := []*filer_pb.FileChunk{{FileId: "7,02637037d6", SourceFileId: "5,01637037d6"}}
+	filer_pb.BeforeEntrySerialization(deleted)
+	if deleted[0].SourceFid == nil {
+		t.Fatal("the deleted chunk must name its source in SourceFid")
+	}
+	kept := DoMinusChunksBySourceFileId(existing, deleted)
+	if len(kept) != 1 || kept[0].FileId != "5,03637037d6" {
+		t.Fatalf("kept %v, want only the chunk the deleted copy does not name", kept)
+	}
+}
+
 func TestDoMinusChunksByNeedle(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
