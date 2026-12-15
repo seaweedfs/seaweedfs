@@ -25,6 +25,16 @@ func TestMemDbLoadFromIdxMissingAndEmpty(t *testing.T) {
 	}
 }
 
+func TestMemDbSaveToIdxOpenError(t *testing.T) {
+	db := NewMemDb()
+	defer db.Close()
+	path := filepath.Join(t.TempDir(), "missing", "volume.cpx")
+
+	if err := db.SaveToIdx(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("saving to an unopenable index: got %v, want os.ErrNotExist", err)
+	}
+}
+
 func BenchmarkMemDb(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {

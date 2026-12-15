@@ -115,7 +115,7 @@ func (cm *MemDb) DescendingVisit(visit func(NeedleValue) error) (ret error) {
 func (cm *MemDb) SaveToIdx(idxName string) (ret error) {
 	idxFile, err := os.OpenFile(idxName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 	if err != nil {
-		return
+		return err
 	}
 	defer func() {
 		// The .cpx generated here is renamed to .idx at commit, so a discarded
