@@ -471,7 +471,7 @@ are not qualified here, and a master lacking the report is refused at the bound.
 - A volume's geometry is fixed when it is created. Changing
   `SWB_DURABLE_BLOCKS` later has no effect on an existing volume.
 - <a id="durable-root-storage"></a>**Put the durable root (`SWB_DURABLE_ROOT`, `--durable-root`), which holds the WAL, on low-latency local storage (NVMe or equivalent).** Guest flush latency depends on the durable root's sync latency when writes need syncing. Snapshots and cuts that sync the store can also take longer on slower storage.
-  - **Why:** the root holds the volume's WAL. A guest flush that covers writes not yet synced is acknowledged only after an fsync there, so it cannot be faster than that fsync. A flush that finds every write already synced may be answered without a new one.
+  - **Why:** the root holds the volume's WAL. blockvolume acknowledges a flush that covers unsynced writes only after the required sync there, so that acknowledgement cannot be faster than the sync. A flush that finds every write already synced may be answered without a new one.
   - **Attach shows it too:** attaching or taking over a volume runs synchronous writes on the root (the store open and recovery, then the HEAD claim's local seed: an fsync and a checkpoint publish).
     - **Measured on one host,** with its root on another disk (not NVMe), in half of the attaches: that fsync took 158-171 ms and the checkpoint publish 0.5-1.0 s.
     - **On an NVMe root,** and in that disk's other attaches: the fsync took 50-75 microseconds and the publish 2-3 milliseconds.
