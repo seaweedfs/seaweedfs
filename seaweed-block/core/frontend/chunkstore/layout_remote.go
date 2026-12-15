@@ -168,10 +168,10 @@ func NewLayoutRemote(cat *BCatalog, v VolumeRef, me layout.HolderID) (*LayoutRem
 }
 
 // SetSnapshot names the snapshot the next commit at or past position from
-// records, with its retention facts: from is the last write this process
-// had acknowledged when the attempt ran, so every such write is in the
-// image. It is held in memory only: a holder crash drops it, and the resumed
-// attempt passes the position it finds after recovery. A commit
+// records, with its retention facts: from is the last written log position
+// when the attempt ran (the caller's NextLSN()-1), so every write up to it
+// is in the image. It is held in memory only: a holder crash drops it, and
+// the resumed attempt passes the position it finds after recovery. A commit
 // before it (a cut already past its barrier) commits unnamed and leaves the
 // name pending for the request's own cut; the commit that records it
 // consumes it.
