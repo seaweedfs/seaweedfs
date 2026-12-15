@@ -128,7 +128,10 @@ type mockNVMeUtil struct {
 	pathStates                map[string]string // path key -> state; "live" when absent
 	calls                     []string
 	connectTransports         []FrontendTransport
-	afterConnect              func()              // runs after Connect, whatever its result
+	afterConnect              func() // runs after Connect, whatever its result
+	nativeMultipathOff        bool   // NativeMultipath answers false
+	nativeMultipathErr        error
+	nativeMultipathAsked      int
 	extraPaths                []NVMeConnectedPath // further paths ListPaths also returns
 }
 
@@ -192,6 +195,12 @@ func (m *mockNVMeUtil) DisconnectPath(_ context.Context, controller string) erro
 		}
 	}
 	return nil
+}
+
+// NativeMultipath is not recorded in calls: tests pin those sequences.
+func (m *mockNVMeUtil) NativeMultipath(context.Context) (bool, error) {
+	m.nativeMultipathAsked++
+	return !m.nativeMultipathOff, m.nativeMultipathErr
 }
 
 func (m *mockNVMeUtil) GetDeviceByNQN(_ context.Context, nqn string) (string, error) {

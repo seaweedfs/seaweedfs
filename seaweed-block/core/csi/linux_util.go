@@ -477,6 +477,10 @@ func (e *nvmeDeviceNotUniqueError) Error() string {
 		e.nqn, len(e.names), e.what, strings.Join(e.names, ", "))
 }
 
+func (r *realNVMeUtil) NativeMultipath(context.Context) (bool, error) {
+	return nvmeNativeMultipath(r.sys()), nil
+}
+
 // GetDeviceByNQN waits for the one block device of the subsystem nqn. It
 // refuses at once, with nvmeDeviceNotUniqueError, when the kernel shows more
 // than one; what it cannot read yet it reads again until its bound.

@@ -50,6 +50,10 @@ type NVMeUtil interface {
 	Disconnect(ctx context.Context, nqn string) error
 	DisconnectPath(ctx context.Context, controller string) error
 	GetDeviceByNQN(ctx context.Context, nqn string) (string, error)
+	// NativeMultipath reports whether the kernel's native NVMe multipath is
+	// on: with it several paths of a subsystem are one block device, without
+	// it each path is its own.
+	NativeMultipath(ctx context.Context) (bool, error)
 	IsConnected(ctx context.Context, nqn string) (bool, error)
 	IsPathConnected(ctx context.Context, nqn string, transport FrontendTransport, addr string) (bool, error)
 	ListPaths(ctx context.Context, nqn string) ([]NVMeConnectedPath, error)
