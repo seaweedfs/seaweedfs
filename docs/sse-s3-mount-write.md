@@ -222,7 +222,15 @@ For the incremental test, use `weed filer -maxMB=4` or `-maxMB=8`.
 For `weed server` or `weed mini`, use `-filer.maxMB=4` or `-filer.maxMB=8`.
 Set `WEED_TEST_S3_INCREMENTAL=1` with the mount and gateway settings above.
 `TestMountedSSES3IncrementalWrite` checks file IDs after an edit and an
-append and a 64-append tail fold, then compares SHA-256 through the reopened file and S3 GET.
+append and a 64-append tail fold. It compares SHA-256 through the reopened
+file and S3 GET.
+
+Optionally set `WEED_TEST_FULL_MOUNT_DIR` to a separate, disposable mount
+on the same gateway with incremental writes disabled. On an isolated node,
+`TestMountedSSES3AppendThroughput` times 128 synced writes of 64 KiB in
+each mode. It checks the reopened contents and requires the median of
+three incremental runs to beat the full-upload median. Omit the second
+mount on shared CI workers where contention makes timings unreliable.
 
 Set `WEED_TEST_SSE_QUOTA_DIR` to a second writable SSE-S3 mount backed by
 a separate empty collection with `-collectionQuotaMB=4`. The middle-write

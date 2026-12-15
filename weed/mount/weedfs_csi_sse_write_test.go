@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/mount_write"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/server/constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -345,9 +346,6 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 				return
 			}
 			g.postBytes.Add(int64(len(body)))
-			sum := md5.Sum(body)
-			hexMD5 := hex.EncodeToString(sum[:])
-			quotedETag := `"` + hexMD5 + `"`
 
 			base := fakeFiler.stored(filerPath)
 			if base == nil {
@@ -366,6 +364,27 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 				_, _ = w.Write([]byte(`<Error><Code>PreconditionFailed</Code></Error>`))
 				return
 			}
+			// Count only bytes received over HTTP. Apply the transmitted ranges
+			// to the last stored plaintext independently of the mount's stage.
+			wire := q.Get(s3_constants.MountSSES3RangesQuery)
+			if wire != "" && wire != s3_constants.MountSSES3Full {
+				rs := mount_write.Parse(wire, int64(len(body)), base)
+				old, ok := g.decrypted(key)
+				if !ok || rs == nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				data := make([]byte, max(int64(len(old)), rs[len(rs)-1].End))
+				copy(data, old)
+				for _, r := range rs {
+					n := copy(data[r.Start:r.End], body)
+					body = body[n:]
+				}
+				body = data
+			}
+			sum := md5.Sum(body)
+			hexMD5 := hex.EncodeToString(sum[:])
+			quotedETag := `"` + hexMD5 + `"`
 			next := proto.Clone(base).(*filer_pb.Entry)
 			next.CommitTsNs++
 			if next.Attributes == nil {
@@ -400,6 +419,17 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			next.Extended[s3_constants.ExtETagKey] = []byte(hexMD5)
 			next.Extended[s3_constants.AmzServerSideEncryption] = []byte(s3_constants.SSEAlgorithmAES256)
 			next.Extended[s3_constants.MountSSES3UploadKey] = []byte(q.Get(s3_constants.MountSSES3UploadQuery))
+			if wire != "" {
+				next.Chunks = nil
+				for off := 0; off < len(body); off += sseStagePageSize {
+					next.Chunks = append(next.Chunks, &filer_pb.FileChunk{
+						FileId: fmt.Sprintf("1,%08x01", off+1), Offset: int64(off),
+						Size:    uint64(min(sseStagePageSize, int64(len(body)-off))),
+						SseType: filer_pb.SSEType_SSE_S3, SseMetadata: []byte("wrapped"),
+					})
+				}
+				next.Extended[s3_constants.MountSSES3LayoutKey] = mount_write.Layout(q.Get(s3_constants.MountSSES3CollectionQuery), next.Chunks)
+			}
 			iv := make([]byte, aes.BlockSize)
 			if _, err := rand.Read(iv); err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
