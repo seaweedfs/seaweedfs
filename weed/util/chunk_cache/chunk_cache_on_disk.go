@@ -66,23 +66,19 @@ func LoadOrCreateChunkCacheVolume(fileName string, sizeLimit int64) (*ChunkCache
 		if !canWrite {
 			return nil, fmt.Errorf("cannot write cache file %s.dat", v.fileName)
 		}
-		var dataFile *os.File
-		if dataFile, err = os.OpenFile(v.fileName+".dat", os.O_RDWR|os.O_CREATE, 0644); err != nil {
-			return nil, fmt.Errorf("cannot create cache file %s.dat: %v", v.fileName, err)
-		}
-		v.DataBackend = backend.NewDiskFile(dataFile)
 		v.lastModTime = modTime
 		v.fileSize = fileSize
 	} else {
-		if v.DataBackend, err = backend.CreateVolumeFile(v.fileName+".dat", 0, 0); err != nil {
-			return nil, fmt.Errorf("cannot create cache file %s.dat: %v", v.fileName, err)
-		}
 		v.lastModTime = time.Now()
 	}
-	if diskFile, ok := v.DataBackend.(*backend.DiskFile); ok {
-		v.reserved = allocatedSize(diskFile.File)
+	// Not CreateVolumeFile: a volume's extent size hint would make each cache
+	// file hold far more disk than the chunks it writes.
+	var dataFile *os.File
+	if dataFile, err = os.OpenFile(v.fileName+".dat", os.O_RDWR|os.O_CREATE, 0644); err != nil {
+		return nil, fmt.Errorf("cannot create cache file %s.dat: %v", v.fileName, err)
 	}
-	v.reserved = max(v.reserved, v.fileSize)
+	v.DataBackend = backend.NewDiskFile(dataFile)
+	v.reserved = max(allocatedSize(dataFile), v.fileSize)
 
 	if indexFile, err = os.OpenFile(v.fileName+".idx", os.O_RDWR|os.O_CREATE, 0644); err != nil {
 		return nil, fmt.Errorf("cannot write cache index %s.idx: %v", v.fileName, err)
