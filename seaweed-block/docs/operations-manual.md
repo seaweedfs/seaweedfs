@@ -1025,17 +1025,21 @@ writing the v1.0 format until you finalize. Until then you can go back.
    (`--workspace-max-clock-skew`, 20 s by default), so about 50 s with defaults. Run the same command again after
    that.
 
-The finalize is **one-way**. Afterwards, old binaries refuse the new format:
+The finalize is **one-way**. Afterwards, never start a v1.0.x binary in the cluster, including to roll back: roll
+back only to v1.1.x. Old binaries refuse the new format, except in one case:
 
 - **A v1.0.x blockmaster** on the store restarts in a loop, with `corrupt record: envelope version 2 unsupported` and
   `json: cannot unmarshal number into Go value of type master.attestedStores`.
 - **A v1.0.x holder with its local store** exits 1 on every start, with `storage: invalid superblock: neither
   descriptor slot is valid (... reserved byte 306 is nonzero ...)`.
-- **A v1.0.x holder without a local store** gets no volume and exits 75 (`assignment_timeout`).
+- **A v1.0.x holder without a local store** gets no volume and exits 75 (`assignment_timeout`), except when it
+  replaces the holder of a volume on the same server: then blockmaster can grant or renew it that volume's lease on
+  the previous process's report, although it cannot read the finalized format, and this can happen again after its
+  first heartbeat. This is the case the rule above prevents.
 - **Cluster status** shows `binary_too_old` for either holder (section 9).
 
-None of this means damage: do not rebuild anything. Install v1.1 again. A holder that restarted in a loop has hit its
-unit's start limit, so clear it before you restart:
+The refusals above do not mean damage: do not rebuild anything. Install v1.1 again. A holder that restarted in a
+loop has hit its unit's start limit, so clear it before you restart:
 
 ```sh
 sudo systemctl reset-failed sw-blockvolume@<volume>
