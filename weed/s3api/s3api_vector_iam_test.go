@@ -75,3 +75,20 @@ func TestTablesIAMPolicyBoundary(t *testing.T) {
 	require.False(t, allowed, "the parent's Allow stays inside the service account's boundary")
 	require.False(t, denied)
 }
+
+func TestTablesIAMPolicyConditionKeys(t *testing.T) {
+	iam := &IdentityAccessManagement{isAuthEnabled: true}
+	require.NoError(t, iam.PutPolicy("tables", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3tables:*","Resource":"*"},`+
+		`{"Effect":"Deny","Action":"s3tables:GetTable","Resource":"*","Condition":{"StringEquals":{"s3tables:namespace":"secret"}}}]}`))
+	identity := &Identity{Name: "reader", PolicyNames: []string{"tables"}}
+	r := httptest.NewRequest("POST", "/", nil)
+	r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), identity))
+	server := &S3ApiServer{iam: iam}
+	const table = "arn:aws:s3tables:us-east-1:000000000000:bucket/warehouse/table/orders"
+	allowed, denied := server.EvaluateIAMPolicy(r, "s3tables:GetTable", table, &s3tables.PolicyContext{Namespace: "public", TableName: "orders"})
+	require.True(t, allowed)
+	require.False(t, denied)
+	allowed, denied = server.EvaluateIAMPolicy(r, "s3tables:GetTable", table, &s3tables.PolicyContext{Namespace: "secret", TableName: "orders"})
+	require.False(t, allowed)
+	require.True(t, denied)
+}

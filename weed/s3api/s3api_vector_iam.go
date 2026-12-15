@@ -27,6 +27,20 @@ func (s3a *S3ApiServer) EvaluateIAMPolicy(r *http.Request, action, resource stri
 	for key, value := range policyContext.TableBucketTags {
 		conditions[bucketTagKey+key] = []string{value}
 	}
+	if tables {
+		for key, value := range map[string]string{
+			"s3tables:namespace":       policyContext.Namespace,
+			"s3tables:tableName":       policyContext.TableName,
+			"s3tables:tableBucketName": policyContext.TableBucketName,
+			"s3tables:SSEAlgorithm":    policyContext.SSEAlgorithm,
+			"s3tables:KMSKeyArn":       policyContext.KMSKeyArn,
+			"s3tables:StorageClass":    policyContext.StorageClass,
+		} {
+			if value != "" {
+				conditions[key] = []string{value}
+			}
+		}
+	}
 	for key, value := range policyContext.RequestTags {
 		conditions["aws:RequestTag/"+key] = []string{value}
 	}
