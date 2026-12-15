@@ -913,7 +913,7 @@ filesystem; nothing is read from inside a volume.
 ```mermaid
 stateDiagram-v2
     [*] --> none
-    none --> retained: stage, record written
+    none --> retained: stage, records usable, path held by no other volume, record written
     retained --> recorded: plugin restart
     recorded --> recorded: mounted retry or publish, kernel match, record durable
     unadopted --> recorded: adoption, kernel shows the derived target
