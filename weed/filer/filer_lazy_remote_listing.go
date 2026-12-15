@@ -150,11 +150,11 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 							}
 							// the local copy is the previous remote object
 							staleCopy = existingEntry.ShallowClone()
-							existingEntry.Extended = maps.Clone(existingEntry.Extended)
 							existingEntry.Chunks = nil
 							existingEntry.Content = nil
 						}
-						existingEntry.Attr.Md5 = nil
+						existingEntry.Extended = maps.Clone(existingEntry.Extended)
+						existingEntry.ClearContentDigest()
 					}
 				}
 				// Merge: update remote metadata while preserving local state
