@@ -72,6 +72,9 @@ func parseFlags(args []string) (flags, error) {
 	if f.endpoint == "" {
 		return flags{}, fmt.Errorf("--endpoint is required")
 	}
+	if f.stateDir == "" {
+		return flags{}, fmt.Errorf("--state-dir must name a directory: the node keeps its records of staged volumes there")
+	}
 	if f.masterAddr == "" && (f.stage2Multipath || f.nvmeReconnectOwner || f.rejectLoopbackPublishTargets || f.pvcUIDLookup || f.swBlockVolumeCRNamespace != "") {
 		return flags{}, fmt.Errorf("--stage2-multipath, --nvme-reconnect-owner, --reject-loopback-publish-targets, --kubernetes-pvc-uid-lookup, and --swblockvolume-cr-namespace require --master")
 	}

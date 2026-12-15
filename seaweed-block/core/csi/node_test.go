@@ -2080,7 +2080,8 @@ func TestNodeUnstage_RestartFallbackUsesTransportFileAndDerivedIQN(t *testing.T)
 	}
 	found := false
 	for _, call := range mi.calls {
-		if call == "logout:iqn.2026-05.example.v3:vol-a" {
+		// The master's name for the volume: the prefix and the raw id.
+		if call == "logout:iqn.2026-05.example.v3:Vol-A" {
 			found = true
 		}
 	}

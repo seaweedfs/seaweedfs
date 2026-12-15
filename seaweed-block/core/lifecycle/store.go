@@ -586,6 +586,17 @@ func normalizeVolumeSpec(spec VolumeSpec) VolumeSpec {
 	return spec
 }
 
+// ValidVolumeID reports whether volumeID is one the master accepts.
+func ValidVolumeID(volumeID string) bool {
+	return volumeIDPattern.MatchString(volumeID)
+}
+
+// TargetName is a volume's iSCSI IQN or NVMe NQN: the prefix and the raw
+// volume id. A CSI node with no record of the volume derives the same name.
+func TargetName(prefix, volumeID string) string {
+	return prefix + ":" + volumeID
+}
+
 func validateVolumeID(volumeID string) error {
 	if volumeID == "" {
 		return fmt.Errorf("%w: empty volume id", ErrInvalidVolumeSpec)

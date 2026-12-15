@@ -119,15 +119,22 @@ block.csi.seaweedfs.com
 The CSI node plugin keeps one record per staged volume in its state directory on the host (`--state-dir`, chart
 value `csiNode.stateDir`, default `/var/lib/sw-block-csi`, mode 0700). It must be a `hostPath`, never an `emptyDir`.
 If the plugin cannot open the directory, it logs `node state directory: ...` at start and every stage, publish and
-unstage on that node fails until the directory is usable.
+unstage on that node fails. The plugin checks the directory only at start: repair it, then restart the node plugin
+pod on that node (`kubectl -n kube-system delete pod <sw-block-csi-node pod on the node>`) before retrying.
 
 A record that cannot be read fails the operations that need it with `node record <file> (volume "<id>") cannot be
-used`; all new stages on that node fail until it is cleared. To clear it on that node:
+used`; all new stages on that node fail until it is cleared. To clear it on that node, as root:
 
 1. Stop the workloads using volume `<id>` on the node.
-2. If its staging path is still mounted (`findmnt | grep <id>`), unmount it (`umount <staging path>`).
-3. Disconnect its target: `nvme disconnect -n <NQN>` or `iscsiadm -m node -T <IQN> --logout`.
-4. Remove the record file named in the error. kubelet then stages the volume again when a workload needs it.
+2. Find the volume's device. iSCSI: while `iscsiadm -m session` lists `<IQN>`, `readlink -f
+   /dev/disk/by-path/*<IQN>-lun-*` (for example `/dev/sdc`). NVMe: `grep -l '^<NQN>$'
+   /sys/class/nvme-subsystem/*/subsysnqn` names the subsystem; its namespaces are the `nvme*n*` entries in that
+   subsystem's directory (for example `/dev/nvme1n1`). If a session or controller exists but no device is found, stop.
+3. `findmnt -S <device>` lists the staging mount and every bind mount of the device; unmount each listed target
+   (`umount <target>`) and run it again: it must print nothing. The mount paths do not contain the volume id, so a
+   name search is no proof.
+4. Disconnect its target: `nvme disconnect -n <NQN>` or `iscsiadm -m node -T <IQN> --logout`.
+5. Remove the record file named in the error. kubelet then stages the volume again when a workload needs it.
 
 ### Same-Node Placement Control
 

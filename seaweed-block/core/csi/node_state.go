@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -44,7 +45,9 @@ const nodeRecordTempPrefix = ".tmp-"
 // nodeStateStore keeps one record per staged volume under dir/staged. The
 // directory is created mode 0700. Writes are atomic and durable: a temp file
 // in the same directory is written and synced, renamed over the record, and
-// the directory is synced, so a crash leaves the previous record or none.
+// the directory is synced. A write stopped before the rename leaves the
+// previous record or none; after it, the new record, which may not be durable
+// until the directory sync succeeds. No partial record is ever visible.
 //
 // A staging path is held by at most one record: write refuses a record for a
 // path that a record with a different volume id holds. The check and the
@@ -59,8 +62,15 @@ type nodeStateStore struct {
 
 func newNodeStateStore(stateDir string) (*nodeStateStore, error) {
 	dir := filepath.Join(stateDir, "staged")
+	created := missingDirs(dir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("node state dir: %w", err)
+	}
+	// A new directory's entry is durable only once its parent is synced.
+	for _, d := range created {
+		if err := syncDirPath(filepath.Dir(d)); err != nil {
+			return nil, fmt.Errorf("node state dir: %w", err)
+		}
 	}
 	if err := os.Chmod(stateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("node state dir: %w", err)
@@ -78,6 +88,18 @@ func newNodeStateStore(stateDir string) (*nodeStateStore, error) {
 		}
 	}
 	return &nodeStateStore{dir: dir}, nil
+}
+
+// missingDirs lists dir and each ancestor of it that does not exist yet,
+// deepest first.
+func missingDirs(dir string) []string {
+	var out []string
+	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+		if _, err := os.Stat(d); err == nil || filepath.Dir(d) == d {
+			return out
+		}
+		out = append(out, d)
+	}
 }
 
 func (st *nodeStateStore) path(volumeID string) string {
@@ -263,14 +285,19 @@ func (s *NodeServer) saveRecord(rec nodeRecord) error {
 	return s.state.write(rec)
 }
 
-// derivedTarget is the IQN or NQN the node derives from the volume id, as
-// the master names it; "" when no prefix is configured for the transport.
+// derivedTarget is the IQN or NQN the node derives from the volume id, the
+// master's name for it (lifecycle.TargetName: the prefix and the raw id, so
+// distinct ids have distinct names); "" when no prefix is configured for the
+// transport or the master would not accept the id.
 func (s *NodeServer) derivedTarget(transport, volumeID string) string {
+	if !lifecycle.ValidVolumeID(volumeID) {
+		return ""
+	}
 	switch {
 	case transport == transportISCSI && s.iqnPrefix != "":
-		return s.iqnPrefix + ":" + sanitizeIQN(volumeID)
+		return lifecycle.TargetName(s.iqnPrefix, volumeID)
 	case transport == transportNVMe && s.nqnPrefix != "":
-		return s.nqnPrefix + ":" + sanitizeIQN(volumeID)
+		return lifecycle.TargetName(s.nqnPrefix, volumeID)
 	}
 	return ""
 }
@@ -337,6 +364,12 @@ func (s *NodeServer) mountedIdentity(ctx context.Context, volumeID, stagingPath 
 			return "", "", status.Errorf(codes.FailedPrecondition,
 				"staging path %q holds %s target %q, not volume %s's recorded %s target %q; nothing was changed; unstage and restage the volume",
 				stagingPath, transport, target, volumeID, rec.Transport, rec.Target)
+		}
+		// A stage whose directory sync failed leaves its record visible but
+		// not durable; settle it before relying on it.
+		if err := s.state.syncDir(); err != nil {
+			return "", "", status.Errorf(codes.Internal,
+				"volume %s: its record is not yet durable (%v); nothing was changed", volumeID, err)
 		}
 		return rec.Transport, rec.Target, nil
 	}

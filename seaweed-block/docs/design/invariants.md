@@ -36,6 +36,7 @@ The design is described in three documents, and this one collects their machines
   - [M6 Chunk lifecycle](#m6-chunk-lifecycle)
   - [M7. Host background-cut admission](#m7-host-background-cut-admission)
   - [M9 Snapshot kernel: HEAD transactions over the content-named layout](#m9-snapshot-kernel-head-transactions-over-the-content-named-layout)
+  - [CSI node record](#csi-node-record)
 - [Part B. Invariant ledger](#part-b-invariant-ledger)
 - [Part C. Change rules](#part-c-change-rules)
 - [Part D. Wait ownership](#part-d-wait-ownership)
@@ -885,6 +886,44 @@ stateDiagram-v2
 FormatGate r12 (checked outside the repository) models this interval as Begin, durable raise and Abort, refining r11's atomic `Finalize`.
 The intent closes level-0 serving admission while the store write runs outside the grant locks. It neither grants authority nor raises a holder's effective level.
 
+### CSI node record
+
+The CSI node plugin keeps one record per staged volume in its state directory (`--state-dir`, mode 0700): transport,
+target, staging path and replicationFactor. Records replace the state files earlier plugins wrote into the volume's
+filesystem; nothing is read from inside a volume.
+
+| State | Meaning |
+|---|---|
+| none | The node has no record and no retained state for the volume. |
+| retained | This plugin process staged the volume: its record is written and kept in memory. |
+| recorded | A record from an earlier process of the plugin; nothing in memory. |
+| unadopted | Mounted by an earlier plugin that wrote state files into the volume; no record. |
+| unusable | The record cannot be read or is malformed. |
+
+| Transition | Guard | Enforced in | Rows |
+|---|---|---|---|
+| none -> retained (stage) | The record is written atomically after the mount and before the stage reports success; if it cannot be, the stage undoes its own mount, and keeps every session and path when that unmount fails. | `core/csi/node_state.go` `commitStageRecord`; `core/csi/node.go` `stageISCSI`, `stageNVMe` | `INV-CSI-NODE-RECORD-DURABLE-001`, `INV-CSI-RECORD-WRITE-FAILURE-KEEPS-PATHS-001` |
+| retained -> recorded | The plugin process restarts; the record stays. | `core/csi/node.go` `NewNodeServer` | `INV-CSI-NODE-STATE-OUTSIDE-VOLUME-001` |
+| recorded -> recorded (mounted stage retry, publish) | The kernel shows the recorded target mounted at the recorded staging path, and the record is durable (the directory is synced first); otherwise refused with nothing changed. | `core/csi/node_state.go` `mountedIdentity` | `INV-CSI-RECORD-NEEDS-KERNEL-MATCH-001`, `INV-CSI-RECORD-SETTLED-BEFORE-USE-001`, `INV-CSI-PUBLISH-NEEDS-MOUNTED-STAGING-001` |
+| unadopted -> recorded (adoption) | The kernel shows the mounted device is the volume's derived target (the master's name) over the requested transport; the record is written from the request and the old state files are removed. | `core/csi/node_state.go` `mountedIdentity`, `derivedTarget` | `INV-CSI-ADOPT-ON-KERNEL-EVIDENCE-001`, `INV-CSI-DERIVED-TARGET-IS-MASTERS-NAME-001` |
+| retained, recorded -> none (unstage) | The staging path is the retained or recorded one and is unmounted first; then the session or path is dropped and the record removed. A failed unmount keeps everything. | `core/csi/node.go` `NodeUnstageVolume` | `INV-CSI-UNSTAGE-UNMOUNT-FIRST-001` |
+| none -> none (unstage) | Only the volume's derived targets, the master's names, are logged out or disconnected; an id the master rejects derives none. | `core/csi/node.go` `NodeUnstageVolume`; `core/csi/node_state.go` `derivedTarget` | `INV-CSI-NODE-STATE-OUTSIDE-VOLUME-001`, `INV-CSI-DERIVED-TARGET-IS-MASTERS-NAME-001` |
+| any -> unusable | Stage, publish and unstage of the volume refuse with nothing changed; an operator clears the record (operations manual, "CSI Node Records"). | `core/csi/node_state.go` `record`, `refuseRecord` | `INV-CSI-NODE-STATE-OUTSIDE-VOLUME-001` |
+
+```mermaid
+stateDiagram-v2
+    [*] --> none
+    none --> retained: stage, record written
+    retained --> recorded: plugin restart
+    recorded --> recorded: mounted retry or publish, kernel match, record durable
+    unadopted --> recorded: adoption, kernel shows the derived target
+    retained --> none: unstage, unmount first
+    recorded --> none: unstage, unmount first
+    none --> none: unstage, derived names only
+    recorded --> unusable: record unreadable
+    unusable --> none: operator clears the record
+```
+
 ## Part B. Invariant ledger
 
 
@@ -1565,7 +1604,9 @@ Notes:
 | `INV-CSI-ONE-STAGING-PATH-PER-REPLICATED-VOLUME-001` | A fresh stage of a volume whose replicationFactor is not 1 never logs out or disconnects anything, at any step or failure; it reuses only a session or path to exactly its target address and refuses beside any other or unidentified one, or another staging path not proven unmounted. | CSI NodeStageVolume (fresh stage) | `core/csi/node.go` `NodeStageVolume`, `stageISCSI`, `stageNVMe`; `core/csi/replicated_multipath.go` `refuseLeftoverPaths`, `refuseAnotherStagingPath`; `core/csi/linux_util.go` `realMountUtil.IsMounted`, `mountedAt`, `deviceMountPoints`; `core/csi/replicated_multipath.go` `refuseDeviceMountedElsewhere` | `TestFreshStageOfAReplicatedVolumeWithALeftoverPathIsRefused`, `TestRetryOfAReplicatedStageReusesItsOwnSessionOrPath`, `TestReplicatedStageNeverDropsAPathAtAnyStep`, `TestReplicatedStageNeedsExactlyOneSessionOrLivePathAtItsFinalCheck`, `TestReplicatedStageRefusesADeviceAlreadyMountedElsewhere`, `TestStageOfAReplicatedVolumeElsewhereOrWithAContradictoryTargetIsRefused`, `TestStageOfAReplicatedVolumeAtANewPathAfterTheOldOneIsUnmounted` (`core/csi/second_staging_path_test.go`); `TestMountedAtReadsMountinfo`, `TestDeviceMountPointsReadsSysfsAndMountinfo`, `TestDeviceMountPointsReportsAPartitionLookupError`, `TestDeviceMountPointsReportsAHeldDevice` (`core/csi/linux_util_test.go`) | — | ACTIVE |
 | `INV-CSI-UNRECORDED-RF-FROM-REQUEST-001` | A mounted staging with no node record of its replicationFactor (staged by an earlier plugin) takes the request's value once adopted, as a fresh stage does; an unreadable record is refused, and a missing value still counts as replicated. | CSI NodeStageVolume (mounted retry), NodePublishVolume | `core/csi/replicated_multipath.go` `mountedReplicationFactor`; `core/csi/node_state.go` `mountedIdentity` | `TestMountedVolumeStagedWithoutTheMarkerTakesTheRequestRF`, `TestMountedVolumeWithAnUnreadableRecordIsRefused` (`core/csi/mounted_replicated_rf_test.go`); `TestAnUpgradedVolumeIsAdoptedFromTheRequest` (`core/csi/node_state_wiring_test.go`) | — | ACTIVE |
 | `INV-CSI-NODE-STATE-OUTSIDE-VOLUME-001` | No node action reads a fact from inside a volume's filesystem: a staged volume's transport, target, staging path and replicationFactor live in a node-private record; with no record, unstage acts only on the names derived from the volume id. | CSI NodeStageVolume, NodeUnstageVolume, NodePublishVolume | `core/csi/node_state.go` `nodeStateStore`, `mountedIdentity`, `derivedTarget`; `core/csi/node.go` `NodeUnstageVolume`; `core/csi/replicated_multipath.go` `mountedTransport`, `mountedTarget` | `TestUnstageWithoutARecordUsesTheDerivedTarget`, `TestFreshStageWritesNoFilesToTheStagingRoot` (`core/csi/node_state_test.go`); `TestReplicationFactorComesFromTheNodeRecordOrRequest`, `TestUnstageOfAStaleRecordUsesTheRecordedTarget`, `TestUnstageWithAnUnreadableRecordTouchesNothing`, `TestNodeRecordsRequireUniqueStagingPaths`, `TestUnstageWithoutARecordDisconnectsNothingWhenThePrefixDiffers` (`core/csi/node_state_wiring_test.go`) | NodeSource (NodeOps r2): record_kernel, volume_disconnect | ACTIVE |
-| `INV-CSI-NODE-RECORD-DURABLE-001` | A node record is written atomically (temp file, fsync, rename, directory fsync) in a 0700 directory and owns its staging path: a stopped write leaves the previous record or none, and a staging path is held by at most one record. | CSI NodeStageVolume, node record store | `core/csi/node_state.go` `nodeStateStore.write`, `read`, `volumeAtStagingPath` | `TestNodeStateStoreRoundTripAndRemove`, `TestNodeStateStoreUnreadableOrMalformedRecordIsUnknown`, `TestNodeStateStoreWriteStoppedBeforeRenameKeepsThePreviousRecord`, `TestNodeStateStoreDirIsPrivate`, `TestNodeStateStoreRefusesToWriteAMalformedRecord`, `TestNodeStateStoreARecordOwnsItsStagingPath`, `TestNodeStateStoreComparesCleanStagingPaths` (`core/csi/node_state_store_test.go`) | — | ACTIVE |
+| `INV-CSI-NODE-RECORD-DURABLE-001` | A node record is written atomically (temp file, fsync, rename, directory fsync) in a 0700 directory and owns its staging path: a write stopped before the rename leaves the previous record or none, after it the new one; never a partial record. A staging path has at most one record. | CSI NodeStageVolume, node record store | `core/csi/node_state.go` `nodeStateStore.write`, `read`, `volumeAtStagingPath` | `TestNodeStateStoreRoundTripAndRemove`, `TestNodeStateStoreUnreadableOrMalformedRecordIsUnknown`, `TestNodeStateStoreWriteStoppedBeforeRenameKeepsThePreviousRecord`, `TestNodeStateStoreDirIsPrivate`, `TestNodeStateStoreRefusesToWriteAMalformedRecord`, `TestNodeStateStoreARecordOwnsItsStagingPath`, `TestNodeStateStoreComparesCleanStagingPaths` (`core/csi/node_state_store_test.go`) | — | ACTIVE |
+| `INV-CSI-DERIVED-TARGET-IS-MASTERS-NAME-001` | With no record, the node derives a volume's target only as the master names it, the prefix and the raw volume id, and none for an id the master rejects, so distinct ids never share a derived target. | CSI node record: unstage without a record, adoption | `core/csi/node_state.go` `derivedTarget`; `core/lifecycle/store.go` `TargetName`, `ValidVolumeID`; `core/lifecycle/workload_plan.go` | `TestUnstageWithoutARecordDerivesTheMastersTargetName`, `TestUnstageWithoutARecordDerivesNoTargetForAnIDTheMasterRejects`, `TestTheDerivedTargetIsTheMastersName`, `TestARecordlessMountIsAdoptedForAnIDWithUppercaseOrPunctuation` (`core/csi/node_state_wiring_test.go`); `TestNodeUnstage_RestartFallbackUsesTransportFileAndDerivedIQN` (`core/csi/node_test.go`) | NodeSource (NodeOps r2): volume_disconnect | ACTIVE |
+| `INV-CSI-RECORD-SETTLED-BEFORE-USE-001` | A visible record is relied on only once durable: a mounted retry or publish syncs the state directory before using it and refuses with nothing changed when it cannot. The store syncs the parent of each directory it creates; --state-dir must not be empty. | CSI node record: recorded -> recorded | `core/csi/node_state.go` `mountedIdentity`, `newNodeStateStore`; `cmd/blockcsi/main.go` `parseFlags` | `TestAMountedRetrySettlesARecordWhoseCommitFailed` (`core/csi/node_state_wiring_test.go`); `TestNodeStateStoreSyncsTheParentsOfTheDirectoriesItCreates` (`core/csi/node_state_store_test.go`); `TestParseFlags_RejectsAnEmptyStateDir` (`cmd/blockcsi/main_test.go`) | — | ACTIVE |
 | `INV-CSI-ADOPT-ON-KERNEL-EVIDENCE-001` | A mounted staging with no record is adopted only when the kernel (mountinfo, sysfs) shows its mounted device is the volume's derived target over the requested transport; absent, ambiguous or different evidence refuses with nothing changed. | CSI NodeStageVolume (mounted retry), NodePublishVolume | `core/csi/node_state.go` `mountedIdentity`; `core/csi/mounted_target.go` `mountedTarget`, `blockDeviceTarget` | `TestARecordlessMountIsAdoptedOnlyWhenItsDeviceIsTheVolumesTarget`, `TestAnUpgradedVolumeIsAdoptedFromTheRequest` (`core/csi/node_state_wiring_test.go`); `TestMountedTargetReadsTheKernelFacts`, `TestMountedTargetRefusesWhatItCannotProve` (`core/csi/mounted_target_test.go`) | NodeSource (NodeOps r2): record_kernel, record_noevidence | ACTIVE |
 | `INV-CSI-RECORD-WRITE-FAILURE-KEEPS-PATHS-001` | A stage whose record cannot be written after its mount undoes only that mount; it drops no session or path of a replicated volume, nor of any volume while that mount could not be undone. | CSI NodeStageVolume (fresh stage) | `core/csi/node_state.go` `commitStageRecord`; `core/csi/node.go` `stageISCSI`, `stageNVMe` | `TestARecordWriteFailureAfterTheMountKeepsReplicatedPaths` (`core/csi/node_state_wiring_test.go`) | — | ACTIVE |
 | `INV-CSI-UNSTAGE-UNMOUNT-FIRST-001` | NodeUnstageVolume logs out or disconnects only after the staging path is unmounted; a failed unmount returns Internal with every session, path and the record kept for the retry. Retained state or a record for another staging path refuses the unstage with nothing changed. | CSI NodeUnstageVolume | `core/csi/node.go` `NodeUnstageVolume` | `TestUnstageWhoseUnmountFailsKeepsSessionsPathsAndRecord`, `TestUnstageAtAPathOtherThanTheRecordedOneTouchesNothing`, `TestUnstageAtAPathOtherThanTheRetainedOneTouchesNothing` (`core/csi/node_state_wiring_test.go`) | — | ACTIVE |

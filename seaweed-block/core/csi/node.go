@@ -1381,19 +1381,3 @@ func validateISCSIAuth(auth ISCSIAuth) error {
 	}
 	return nil
 }
-
-func sanitizeIQN(s string) string {
-	out := make([]byte, 0, len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
-			out = append(out, c)
-		case c >= 'A' && c <= 'Z':
-			out = append(out, c+'a'-'A')
-		default:
-			out = append(out, '-')
-		}
-	}
-	return string(out)
-}
