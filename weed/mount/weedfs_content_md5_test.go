@@ -44,6 +44,16 @@ func requireContentDigestsCleared(t *testing.T, entry *filer_pb.Entry) {
 	require.Equal(t, []byte("admin"), entry.Extended["Seaweed-X-Amz-Owner"])
 }
 
+// requireResizedDigest checks a size change without new bytes: the cut or
+// padded chunks still name the bytes before, so the entry has an ETag of its
+// own in the multipart form, and no other digest.
+func requireResizedDigest(t *testing.T, entry *filer_pb.Entry) {
+	t.Helper()
+	require.Regexp(t, `^[0-9a-f]{32}-\d+$`, string(entry.Extended[s3_constants.ExtETagKey]))
+	delete(entry.Extended, s3_constants.ExtETagKey)
+	requireContentDigestsCleared(t, entry)
+}
+
 func requireContentDigestsKept(t *testing.T, entry *filer_pb.Entry) {
 	t.Helper()
 	require.Equal(t, storedContentMd5, entry.Attributes.Md5)
@@ -74,7 +84,7 @@ func TestContentChangeClearsMd5(t *testing.T) {
 	t.Run("fallocate past the end", func(t *testing.T) {
 		wfs, fh := openHandleWithMd5(t, 10)
 		require.Equal(t, fuse.OK, wfs.Fallocate(nil, &fuse.FallocateIn{Fh: uint64(fh.fh), Offset: 4096, Length: 4096}))
-		requireContentDigestsCleared(t, fh.GetEntry().GetEntry())
+		requireResizedDigest(t, fh.GetEntry().GetEntry())
 	})
 	t.Run("fallocate inside the file", func(t *testing.T) {
 		wfs, fh := openHandleWithMd5(t, 10)
@@ -124,7 +134,7 @@ func TestContentDigestClearRacesGetXAttr(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
-	requireContentDigestsCleared(t, fh.GetEntry().GetEntry())
+	requireResizedDigest(t, fh.GetEntry().GetEntry())
 }
 
 // A write after a resize drops the ETag the resize stored.
@@ -180,13 +190,9 @@ func TestTruncateClearsMd5(t *testing.T) {
 			require.Equal(t, tc.size, fake.entry.Attributes.FileSize)
 			if tc.keepMd5 {
 				requireContentDigestsKept(t, fake.entry)
+			} else if tc.size != 0 {
+				requireResizedDigest(t, fake.entry)
 			} else {
-				if tc.size != 0 {
-					// the cut or padded chunks still name the bytes before
-					etag := string(fake.entry.Extended[s3_constants.ExtETagKey])
-					require.Regexp(t, `^[0-9a-f]{32}-\d+$`, etag)
-					delete(fake.entry.Extended, s3_constants.ExtETagKey)
-				}
 				requireContentDigestsCleared(t, fake.entry)
 			}
 		})
