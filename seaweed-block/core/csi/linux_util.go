@@ -546,7 +546,8 @@ func uniqueNVMeDevice(sysRoot, nqn string) (string, error) {
 }
 
 // nvmeNativeMultipath reports whether the kernel's native NVMe multipath is
-// on. A parameter that is missing or not "Y" counts as off.
+// on. A parameter that is missing, unreadable or not "Y" counts as off, so
+// the refusals that rest on it say "off or not available".
 func nvmeNativeMultipath(sysRoot string) bool {
 	raw, err := os.ReadFile(filepath.Join(sysRoot, "module", "nvme_core", "parameters", "multipath"))
 	return err == nil && strings.TrimSpace(string(raw)) == "Y"

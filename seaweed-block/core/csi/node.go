@@ -882,7 +882,7 @@ func (s *NodeServer) refuseSeveralNVMePortalsWithoutNativeMultipath(ctx context.
 	if err == nil && native {
 		return nil
 	}
-	state := "off"
+	state := "off or not available"
 	if err != nil {
 		state = fmt.Sprintf("not known (%v)", err)
 	}
@@ -896,7 +896,7 @@ func (s *NodeServer) refuseSeveralNVMePortalsWithoutNativeMultipath(ctx context.
 // NVMe multipath (INV-CSI-NVME-DEVICE-UNIQUE-001). The reconcile changes
 // nothing; the volume needs a restage.
 func refuseMountedNVMePathChangeWithoutNativeMultipath(volumeID, nqn, addr string, paths []NVMeConnectedPath, nativeErr error) error {
-	state := "off"
+	state := "off or not available"
 	if nativeErr != nil {
 		state = fmt.Sprintf("not known (%v)", nativeErr)
 	}
