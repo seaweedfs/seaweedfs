@@ -470,13 +470,14 @@ are not qualified here, and a master lacking the report is refused at the bound.
   authentication. Keep them on loopback or a trusted network.
 - A volume's geometry is fixed when it is created. Changing
   `SWB_DURABLE_BLOCKS` later has no effect on an existing volume.
-- **Put `SWB_DURABLE_ROOT` on low-latency storage (NVMe or equivalent).**
+- <a id="durable-root-storage"></a>**Put the durable root (`SWB_DURABLE_ROOT`, `--durable-root`), which holds the WAL, on low-latency local storage (NVMe or equivalent).** Every guest flush waits for an fsync there, and a slow disk also delays snapshots and cuts.
   - **Why:** the root holds the volume's WAL, and every guest flush is acknowledged only after an fsync there. The root's fsync latency is therefore the floor of the guest's flush latency, at all times.
   - **Attach shows it too:** attaching or taking over a volume runs synchronous writes on the root (the store open and recovery, then the HEAD claim's local seed: an fsync and a checkpoint publish).
     - **Measured on one host,** with its root on another disk (not NVMe), in half of the attaches: that fsync took 158-171 ms and the checkpoint publish 0.5-1.0 s.
     - **On an NVMe root,** and in that disk's other attaches: the fsync took 50-75 microseconds and the publish 2-3 milliseconds.
     - **Cause:** not yet established.
   - **Check the device:** `lsblk -d -o NAME,ROTA,TRAN,MODEL`, and the line blockvolume logs at start, `storage: WAL/extent sync=... file=... reason=...`, whose reason names the root's device.
+  - **Nothing checks it for you, and the defaults do not choose a disk:** blockvolume starts on any disk. The shipped units and `sw-block volume start` put the root under `/var/lib/sw-block-volume`, and the Helm chart puts it under `/var/lib/sw-block` on each node. That is the host's root disk unless another filesystem is mounted there.
 - **NVMe/TCP needs native NVMe multipath on the host (`nvme_core multipath=Y`, the Ubuntu default).**
   The device lookup below, and the CSI node plugin's, find the namespace as an `nvmeXnY` entry under
   `/sys/class/nvme-subsystem/nvme-subsysN/`; with multipath off that directory holds no namespace entry and

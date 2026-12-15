@@ -164,6 +164,18 @@ The chart rejects unsafe combinations such as execution with `dryRun: true`,
 missing execution policy, or both HTTP and gRPC runtime addresses. This wiring
 does not enable automatic failback by default.
 
+## Where Volume Data Lives
+
+Each generated blockvolume keeps its WAL and local data in a directory on its
+node: `restartPersistence.stateHostPath`, by default
+`/var/lib/sw-block/k8s/volumes`. Which disk that directory is on is the
+operator's choice: the chart does not check it. With the default values it is
+the node's root disk unless another filesystem is mounted there.
+
+Put it on low-latency local storage (NVMe or equivalent) on every node that
+holds volumes: every guest flush waits for an fsync there. See
+[where to put the durable root](../../docs/standalone-deployment.md#durable-root-storage).
+
 ## Current Boundary
 
 - Use immutable image tags such as `sha-<commit>` for QA and release checks.
