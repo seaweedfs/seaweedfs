@@ -392,6 +392,9 @@ func (r *Plugin) runJobTypeIteration(jobType string, policy schedulerPolicy) boo
 
 	if report.Complete.GetSkippedReason() != "" {
 		r.recordSchedulerDetectionSkip(jobType, report.Complete.GetSkippedReason())
+		if eligibleAfter := report.Complete.GetEligibleAfter(); eligibleAfter != nil {
+			r.bringDetectionForward(jobType, max(time.Until(eligibleAfter.AsTime()), r.schedulerTick))
+		}
 		r.recordSchedulerRunComplete(jobType, "skipped")
 		return false
 	}
