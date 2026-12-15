@@ -481,8 +481,39 @@ func (e *nvmeDeviceNotUniqueError) Error() string {
 		e.nqn, len(e.names), e.what, strings.Join(e.names, ", "))
 }
 
-func (r *realNVMeUtil) NativeMultipath(context.Context) (bool, error) {
+// NativeMultipath reads nvme_core's multipath parameter. The parameter exists
+// in sysfs only once the nvme_core module is loaded: on a node where nothing
+// has loaded it yet, a missing parameter says nothing about the mode, so the
+// module is loaded first. A module that cannot be loaded leaves the mode
+// unknown (an error, with the reason). With the module loaded, a missing
+// parameter counts as off (nvmeNativeMultipath).
+func (r *realNVMeUtil) NativeMultipath(ctx context.Context) (bool, error) {
+	core := filepath.Join(r.sys(), "module", "nvme_core")
+	if _, err := os.Stat(core); errors.Is(err, os.ErrNotExist) {
+		load := r.loadCore
+		if load == nil {
+			load = modprobeNVMeCore
+		}
+		if err := load(ctx); err != nil {
+			return false, fmt.Errorf("the nvme_core kernel module is not loaded and could not be loaded: %w", err)
+		}
+		if _, err := os.Stat(core); err != nil {
+			return false, fmt.Errorf("the nvme_core kernel module is not loaded (%s is missing after the load)", core)
+		}
+	} else if err != nil {
+		return false, fmt.Errorf("the nvme_core kernel module's state cannot be read: %w", err)
+	}
 	return nvmeNativeMultipath(r.sys()), nil
+}
+
+// modprobeNVMeCore loads the nvme_core kernel module; loading a loaded module
+// changes nothing.
+func modprobeNVMeCore(ctx context.Context) error {
+	out, err := exec.CommandContext(ctx, "modprobe", "nvme_core").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("modprobe nvme_core: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
 }
 
 // GetDeviceByNQN waits for the one block device of the subsystem nqn. It
@@ -551,7 +582,10 @@ func uniqueNVMeDevice(sysRoot, nqn string) (string, error) {
 
 // nvmeNativeMultipath reports whether the kernel's native NVMe multipath is
 // on. A parameter that is missing, unreadable or not "Y" counts as off, so
-// the refusals that rest on it say "off or not available".
+// the refusals that rest on it say "off or not available". This is a known
+// refusal: a kernel that has native multipath and does not expose the
+// parameter is treated as one without it (fail-safe; no such kernel's sysfs
+// layout has been measured).
 func nvmeNativeMultipath(sysRoot string) bool {
 	raw, err := os.ReadFile(filepath.Join(sysRoot, "module", "nvme_core", "parameters", "multipath"))
 	return err == nil && strings.TrimSpace(string(raw)) == "Y"
