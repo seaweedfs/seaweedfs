@@ -138,10 +138,10 @@ func (cm *MemDb) SaveToIdx(idxName string) (ret error) {
 
 }
 
-func (cm *MemDb) LoadFromIdx(idxName string) (ret error) {
+func (cm *MemDb) LoadFromIdx(idxName string) error {
 	idxFile, err := os.OpenFile(idxName, os.O_RDONLY, 0644)
 	if err != nil {
-		return
+		return err
 	}
 	defer idxFile.Close()
 
