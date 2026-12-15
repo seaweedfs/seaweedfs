@@ -1103,6 +1103,7 @@ pub(crate) struct CompactionJob {
     cpx_path: String,
     version: Version,
     super_block: SuperBlock,
+    preallocate: u64,
     io_errors: Arc<IoErrorTracker>,
     _claim: CompactionClaim,
 }
@@ -1121,12 +1122,19 @@ impl CompactionJob {
         new_sb.compaction_revision += 1;
         let sb_bytes = new_sb.to_bytes();
 
+        let (entries, snapshot) = self.live_entries()?;
+        let live: u64 = entries
+            .iter()
+            .map(|&(_, _, size)| get_actual_size(size, version) as u64)
+            .sum();
+
         let mut dst = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(cpd_path)?;
+        preallocate_file(&dst, self.preallocate.max(sb_bytes.len() as u64 + live));
         dst.write_all(&sb_bytes)?;
         let mut new_offset = sb_bytes.len() as i64;
 
@@ -1136,8 +1144,6 @@ impl CompactionJob {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-
-        let (entries, snapshot) = self.live_entries()?;
 
         let mut copied = LiveTally::default();
         let mut expired = LiveTally::default();
@@ -2229,9 +2235,7 @@ impl Volume {
                 OpenOptions::new().read(true).write(true).create(true),
                 &dat_path,
             )?;
-            if preallocate > 0 {
-                preallocate_file(&file, preallocate);
-            }
+            preallocate_file(&file, preallocate);
             io.dat_file = Some(file);
         } else {
             return Err(VolumeError::Io(io::Error::new(
@@ -6215,14 +6219,14 @@ impl Volume {
     /// Call `commit_compact()` after to swap the files.
     pub fn compact_by_index<F>(
         &self,
-        _preallocate: u64,
+        preallocate: u64,
         _max_bytes_per_second: i64,
         progress_fn: F,
     ) -> Result<(), VolumeError>
     where
         F: Fn(i64) -> bool,
     {
-        match self.begin_compact_by_index()? {
+        match self.begin_compact_by_index(preallocate)? {
             Some(job) => job.run(progress_fn),
             None => Err(self.compacting_error()),
         }
@@ -6231,7 +6235,10 @@ impl Volume {
     /// Claim the compaction, record the `makeup_diff` watermark, and open the
     /// sources the copy reads, so the caller can run the copy after dropping
     /// its store guard. `None` means a compaction is already running.
-    pub(crate) fn begin_compact_by_index(&self) -> Result<Option<CompactionJob>, VolumeError> {
+    pub(crate) fn begin_compact_by_index(
+        &self,
+        preallocate: u64,
+    ) -> Result<Option<CompactionJob>, VolumeError> {
         let Some(claim) = CompactionClaim::try_claim(&self.is_compacting) else {
             return Ok(None);
         };
@@ -6287,6 +6294,7 @@ impl Volume {
             cpx_path: self.file_name(".cpx"),
             version: self.version(),
             super_block: old_super_block,
+            preallocate,
             io_errors: self.io_errors.clone(),
             _claim: claim,
         }))
@@ -7344,13 +7352,37 @@ pub fn scan_volume_file(
 /// is a no-op, so a create must not be charged for space it will not reserve.
 pub(crate) const PREALLOCATE_SUPPORTED: bool = cfg!(target_os = "linux");
 
-/// Reserve disk blocks for a file without changing its visible size.
-/// On Linux, uses `fallocate(FALLOC_FL_KEEP_SIZE)` to actually reserve blocks.
-/// On other platforms, this is a no-op.
+#[cfg(target_os = "linux")]
+pub(crate) const DAT_LAYOUT_OP_PREALLOC: &str = "prealloc";
+#[cfg(target_os = "linux")]
+pub(crate) const DAT_LAYOUT_OP_EXTENT_HINT: &str = "extent_hint";
+
+#[cfg(target_os = "linux")]
+/// The XFS extent size hint set on each new .dat, so volumes growing side by
+/// side on one disk do not interleave their extents.
+pub(crate) const EXTENT_SIZE_HINT: u32 = 64 << 20;
+
+/// Lay out a new, empty .dat: set the XFS extent size hint, then reserve
+/// `size` bytes without changing its visible size. Failures only log and
+/// count. Off Linux this is a no-op.
 pub(crate) fn preallocate_file(file: &File, size: u64) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
+        static HINT_WARNED: AtomicBool = AtomicBool::new(false);
+        if let Err(e) = set_extent_size_hint(file) {
+            crate::metrics::DAT_LAYOUT_FAILURES
+                .with_label_values(&[DAT_LAYOUT_OP_EXTENT_HINT])
+                .inc();
+            if !HINT_WARNED.swap(true, Ordering::Relaxed) {
+                warn!(error = %e, "set extent size hint");
+            } else {
+                debug!(error = %e, "set extent size hint");
+            }
+        }
+        if size == 0 {
+            return;
+        }
         let fd = file.as_raw_fd();
         // FALLOC_FL_KEEP_SIZE = 1: allocate blocks without changing file size.
         //
@@ -7362,6 +7394,9 @@ pub(crate) fn preallocate_file(file: &File, size: u64) {
         if ret == 0 {
             tracing::info!(bytes = size, "preallocated disk space");
         } else {
+            crate::metrics::DAT_LAYOUT_FAILURES
+                .with_label_values(&[DAT_LAYOUT_OP_PREALLOC])
+                .inc();
             tracing::warn!(
                 bytes = size,
                 error = %io::Error::last_os_error(),
@@ -7374,6 +7409,80 @@ pub(crate) fn preallocate_file(file: &File, size: u64) {
         let _ = (file, size);
         tracing::debug!(bytes = size, "preallocation not supported on this platform");
     }
+}
+
+/// struct fsxattr from linux/fs.h.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Default)]
+struct FsXattr {
+    xflags: u32,
+    extsize: u32,
+    nextents: u32,
+    projid: u32,
+    cowextsize: u32,
+    pad: [u8; 8],
+}
+
+#[cfg(target_os = "linux")]
+const FS_XFLAG_EXTSIZE: u32 = 0x0000_0800;
+
+// _IOR('X', 31, struct fsxattr) and _IOW('X', 32, struct fsxattr).
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc64"
+    ))
+))]
+const FS_IOC_FSXATTR: (u32, u32) = (0x801c_581f, 0x401c_5820);
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc64"
+    )
+))]
+const FS_IOC_FSXATTR: (u32, u32) = (0x401c_581f, 0x801c_5820);
+
+#[cfg(target_os = "linux")]
+fn fsxattr_ioctl(fd: libc::c_int, req: u32, attr: &mut FsXattr) -> io::Result<()> {
+    // SAFETY: `attr` is a live, exclusively borrowed struct fsxattr of the
+    // size the request encodes.
+    if unsafe { libc::ioctl(fd, req as _, attr as *mut FsXattr) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Set EXTENT_SIZE_HINT on an empty file on XFS. Other filesystems are
+/// skipped and report Ok(false).
+#[cfg(target_os = "linux")]
+pub(crate) fn set_extent_size_hint(file: &File) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
+    let fd = file.as_raw_fd();
+    // SAFETY: an all-zero statfs is a valid value of the plain C struct.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: fd is borrowed from the live File and st is a valid out-parameter.
+    if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if st.f_type as i64 != XFS_SUPER_MAGIC {
+        return Ok(false);
+    }
+    let mut attr = FsXattr::default();
+    fsxattr_ioctl(fd, FS_IOC_FSXATTR.0, &mut attr)?;
+    attr.xflags |= FS_XFLAG_EXTSIZE;
+    attr.extsize = EXTENT_SIZE_HINT;
+    fsxattr_ioctl(fd, FS_IOC_FSXATTR.1, &mut attr)?;
+    Ok(true)
 }
 
 /// Bytes the filesystem holds for the file, which exceeds its size after a
@@ -7746,6 +7855,54 @@ mod tests {
                 .filter(|&append_at_ns| append_at_ns > newest_ns)
                 .collect();
         assert_eq!(shipped.len(), 1, "the tail must ship the tombstone");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compact_preallocates_cpd() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        const PREALLOCATE: u64 = 1 << 20;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let probe = File::create(tmp.path().join("probe")).unwrap();
+        // SAFETY: fd is borrowed from the live probe File.
+        if unsafe { libc::fallocate(probe.as_raw_fd(), 1, 0, PREALLOCATE as libc::off_t) } != 0 {
+            eprintln!("fallocate unsupported here, skipping");
+            return;
+        }
+        let v = make_test_volume(dir);
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(0x12345678),
+            data: vec![7; 64],
+            data_size: 64,
+            ..Needle::default()
+        };
+        v.write_needle(&mut n, true, false).unwrap();
+        v.compact_by_index(PREALLOCATE, 0, |_| true).unwrap();
+        let md = fs::metadata(v.file_name(".cpd")).unwrap();
+        assert!(md.len() < PREALLOCATE, ".cpd size {}", md.len());
+        assert!(
+            md.blocks() * 512 >= PREALLOCATE,
+            "allocated {}",
+            md.blocks() * 512
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extent_size_hint_skips_other_filesystems() {
+        use std::os::unix::io::AsRawFd;
+        assert_eq!(std::mem::size_of::<FsXattr>(), 28);
+        let tmp = TempDir::new().unwrap();
+        let f = File::create(tmp.path().join("1.dat")).unwrap();
+        // SAFETY: an all-zero statfs is a valid value of the plain C struct.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: fd is borrowed from f and st is a valid out-parameter.
+        assert_eq!(unsafe { libc::fstatfs(f.as_raw_fd(), &mut st) }, 0);
+        let applied = set_extent_size_hint(&f).unwrap();
+        assert_eq!(applied, st.f_type as i64 == 0x5846_5342);
     }
 
     #[test]

@@ -7049,10 +7049,14 @@ impl VolumeCopyJob {
     async fn preallocate_dat(&self) -> Result<u64, Status> {
         let (data_base_name, has_remote_dat) =
             (&self.dest.data_base_name, self.dest.has_remote_dat);
-        let preallocate_size = self.preallocate_size;
-        if preallocate_size <= 0 || has_remote_dat {
+        if has_remote_dat {
             return Ok(0);
         }
+        // The final size is known, so reserve it up front and the copy
+        // lands in as few extents as the filesystem can give it.
+        let preallocate_size = self
+            .preallocate_size
+            .max(self.source.dat_file_size as i64);
         let dat_path = format!("{}.dat", data_base_name);
         let file = std::fs::File::create(&dat_path).map_err(|e| {
             Status::internal(format!(
@@ -7097,7 +7101,7 @@ impl VolumeCopyJob {
                     stop_offset: vol_info.dat_file_size,
                     dest_path: &dat_path,
                     ext: ".dat",
-                    is_append: self.preallocate_size > 0,
+                    is_append: true,
                     ignore_source_not_found: true,
                     report_progress: true,
                     settle_skip: dat_on_disk as i64,

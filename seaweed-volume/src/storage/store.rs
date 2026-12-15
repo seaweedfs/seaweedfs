@@ -1921,7 +1921,7 @@ impl Store {
         let (_, v) = self
             .find_volume(vid)
             .ok_or(VolumeError::VolumeNotFound(vid))?;
-        v.begin_compact_by_index()
+        v.begin_compact_by_index(preallocate)
     }
 
     /// Rewrite the volume in `dir`/`dir_idx`, which is not mounted, with its
@@ -3388,9 +3388,13 @@ mod tests {
 
         let plain = store.find_volume(VolumeId(72)).unwrap().1;
         let plain_dat = plain.dat_file_size().unwrap();
-        // The filesystem may round a small file up to a larger allocation unit.
+        // The filesystem may round a small file up to a larger allocation
+        // unit, or past LIMIT under an XFS extent size hint.
         let plain_used = plain_dat.max(plain.dat_allocated_size()) + plain.idx_file_size();
-        assert_eq!(store.locations[0].unused_space(LIMIT), LIMIT - plain_used);
+        assert_eq!(
+            store.locations[0].unused_space(LIMIT),
+            LIMIT.saturating_sub(plain_used)
+        );
     }
 
     #[test]
