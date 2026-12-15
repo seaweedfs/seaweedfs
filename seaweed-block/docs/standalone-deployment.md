@@ -483,9 +483,11 @@ are not qualified here, and a master lacking the report is refused at the bound.
   `/sys/class/nvme-subsystem/nvme-subsysN/`, so do not look for it there. To see the mode:
   `cat /sys/module/nvme_core/parameters/multipath`. With multipath off, connect one path only: each further path
   is another block device of the same disk. The CSI node plugin refuses a volume published with several portals on
-  such a node before it connects anything, and one that shows more than one device. It also stages no NVMe volume
-  on a node while any NVMe namespace or controller there cannot be read in sysfs (each stage waits 30 s and names
-  the entry). The other steps of this page were measured with multipath on.
+  such a node before it connects anything, and one that shows more than one device. Under a mount it adds or
+  replaces no path there: a volume whose published portal changes, or whose path is lost, must be unstaged and
+  staged again. It also stages no NVMe volume on a node while any NVMe namespace or controller there cannot be
+  read in sysfs (each stage waits 30 s and names the entry). The other steps of this page were measured with
+  multipath on.
 - **A partition longer than `--ctrl-loss-tmo` less about 50 s (about 130 s with the 180 s in the commands on this
   page) removes the disk from the guest:** the holder serves again about 50 s after the link is back, and by then
   the host has given up on the controller and the namespace's device has gone. A longer value, or

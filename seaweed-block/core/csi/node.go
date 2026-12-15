@@ -790,7 +790,21 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 		return mountedNVMeReconcileOutcome{}, err
 	}
 	outcome := mountedNVMeReconcileOutcome{}
-	if connectAllPaths {
+	// Without native NVMe multipath (off, or not known) the mount is on the
+	// block device of the path the volume was staged over. Another path is
+	// another device, and dropping the staged path takes the mounted device
+	// away. So nothing is connected or disconnected under the mount: the one
+	// requested portal must be the volume's sole path, and live.
+	native, nativeErr := s.nvmeUtil.NativeMultipath(ctx)
+	if nativeErr != nil || !native {
+		paths, err := s.nvmeUtil.ListPaths(ctx, nqn)
+		if err != nil {
+			return mountedNVMeReconcileOutcome{}, status.Errorf(codes.Internal, "list mounted nvme paths: %v", err)
+		}
+		if !replicatedPathsAdmit(paths, addr, nvmeTransport, true) {
+			return mountedNVMeReconcileOutcome{}, refuseMountedNVMePathChangeWithoutNativeMultipath(volumeID, nqn, addr, paths, nativeErr)
+		}
+	} else if connectAllPaths {
 		for _, pathAddr := range addrs {
 			pathConnected, err := s.nvmeUtil.IsPathConnected(ctx, nqn, nvmeTransport, pathAddr)
 			if err != nil {
@@ -875,6 +889,24 @@ func (s *NodeServer) refuseSeveralNVMePortalsWithoutNativeMultipath(ctx context.
 	return status.Errorf(codes.FailedPrecondition,
 		"volume %s: %d NVMe portals are requested for %s (%s) and native NVMe multipath is %s on this node; each portal would be its own block device of the same disk: enable native NVMe multipath (nvme_core.multipath=Y) or publish a single portal; nothing was connected",
 		volumeID, len(addrs), nqn, strings.Join(addrs, ", "), state)
+}
+
+// refuseMountedNVMePathChangeWithoutNativeMultipath: a mounted volume's paths
+// are not exactly the one requested portal, live, on a node without native
+// NVMe multipath (INV-CSI-NVME-DEVICE-UNIQUE-001). The reconcile changes
+// nothing; the volume needs a restage.
+func refuseMountedNVMePathChangeWithoutNativeMultipath(volumeID, nqn, addr string, paths []NVMeConnectedPath, nativeErr error) error {
+	state := "off"
+	if nativeErr != nil {
+		state = fmt.Sprintf("not known (%v)", nativeErr)
+	}
+	found := make([]string, 0, len(paths))
+	for _, p := range paths {
+		found = append(found, fmt.Sprintf("%s %s", p.Addr, p.State))
+	}
+	return status.Errorf(codes.FailedPrecondition,
+		"volume %s is mounted over NVMe (%s) on a node where native NVMe multipath is %s, and its paths are not exactly the requested portal %s, live (found: %s): a path cannot be added or replaced under a mount in this mode; stop the workload, unstage and restage the volume; nothing was connected or disconnected",
+		volumeID, nqn, state, addr, strings.Join(found, ", "))
 }
 
 func (s *NodeServer) pruneStaleMountedNVMePaths(ctx context.Context, nqn string, transport FrontendTransport, desiredAddrs []string) (bool, error) {

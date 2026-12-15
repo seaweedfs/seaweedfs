@@ -171,3 +171,83 @@ func TestReplicatedNVMeStageDoesNotMeetTheNativeMultipathRule(t *testing.T) {
 		t.Fatalf("the answers differ by mode or from the rule's own: %q / %q", answers[0], answers[1])
 	}
 }
+
+// Without native NVMe multipath the mount is on the block device of the path
+// the volume was staged over. A new path is another device, and dropping the
+// staged path takes the mounted device away. So the mounted reconcile neither
+// connects nor disconnects in that mode: it admits only the one requested
+// portal as the volume's sole live path, and otherwise asks for a restage.
+func TestMountedNVMeReconcileWithoutNativeMultipathChangesNoPath(t *testing.T) {
+	a, b := "127.0.0.1:4420", "127.0.0.1:4421"
+	for name, tc := range map[string]struct {
+		set       func(*mockNVMeUtil)
+		connected []string // portals with a live path before the reconcile
+		desired   string   // the one portal the master now publishes
+		refused   bool
+	}{
+		"the staged path, live, still published":      {func(m *mockNVMeUtil) { m.nativeMultipathOff = true }, []string{a}, a, false},
+		"another portal is published now":             {func(m *mockNVMeUtil) { m.nativeMultipathOff = true }, []string{a}, b, true},
+		"the staged path is gone":                     {func(m *mockNVMeUtil) { m.nativeMultipathOff = true }, nil, a, true},
+		"a second path beside the staged one":         {func(m *mockNVMeUtil) { m.nativeMultipathOff = true }, []string{a, b}, a, true},
+		"another portal is published, mode not known": {func(m *mockNVMeUtil) { m.nativeMultipathErr = errors.New("cannot read the parameter") }, []string{a}, b, true},
+		"the staged path, live, mode not known":       {func(m *mockNVMeUtil) { m.nativeMultipathErr = errors.New("cannot read the parameter") }, []string{a}, a, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mn, mm := newMockNVMeUtil(), newMockMountUtil()
+			tc.set(mn)
+			mn.connected[nvmeSubsysNQN] = len(tc.connected) > 0
+			for _, addr := range tc.connected {
+				mn.connectedPaths[mockNVMePathKey(nvmeSubsysNQN, FrontendTransportTCP, addr)] = true
+			}
+			ns := NewNodeServer(NodeConfig{
+				NodeID: "node-a", IQNPrefix: "iqn.2026-05.example.v3", NVMeUtil: mn, MountUtil: mm,
+				Lookup: &sequenceLookup{targets: []PublishTarget{{
+					VolumeID: "v1", ReplicaID: "r1", Protocol: ProtocolNVMe, NVMeAddr: tc.desired, NVMeAddrs: []string{tc.desired}, NQN: nvmeSubsysNQN, NSID: 1,
+				}}},
+				EventReporter: &recordingEventReporter{},
+			})
+			staging := t.TempDir()
+			mm.mounted[staging] = true
+			for _, err := range []error{writeTransportFile(staging, transportNVMe), writeVolumeFile(staging, "v1"), writeTargetFile(staging, nvmeSubsysNQN)} {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := &stagedVolumeInfo{nqn: nvmeSubsysNQN, nvmeAddr: a, nvmeAddrs: []string{a}, transport: transportNVMe, stagingPath: staging, replicationFactor: "1"}
+			ns.staged["v1"] = before
+
+			_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+				VolumeId:          "v1",
+				StagingTargetPath: staging,
+				VolumeCapability:  testVolumeCapability(),
+				PublishContext:    map[string]string{"protocol": "nvme", "nvmeAddr": a, "nqn": nvmeSubsysNQN},
+				VolumeContext:     map[string]string{"replicationFactor": "1"},
+			})
+			for _, call := range mn.calls {
+				if strings.HasPrefix(call, "connect:") || strings.HasPrefix(call, "disconnect") {
+					t.Fatalf("the reconcile changed a path without native multipath: %v (err=%v)", mn.calls, err)
+				}
+			}
+			if tc.refused {
+				if status.Code(err) != codes.FailedPrecondition {
+					t.Fatalf("NodeStageVolume (mounted): %v, want FailedPrecondition", err)
+				}
+				for _, want := range []string{"unstage and restage", "nothing was connected or disconnected"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("the refusal does not say %q: %v", want, err)
+					}
+				}
+				if ns.staged["v1"] != before {
+					t.Fatalf("the staged record was rewritten after the refusal: %+v", ns.staged["v1"])
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NodeStageVolume (mounted) over its unchanged sole path: %v", err)
+			}
+			if got := ns.staged["v1"]; got == nil || got.nvmeAddr != a || len(got.nvmeAddrs) != 1 {
+				t.Fatalf("staged after the admitted reconcile: %+v, want the one portal %s", got, a)
+			}
+		})
+	}
+}
