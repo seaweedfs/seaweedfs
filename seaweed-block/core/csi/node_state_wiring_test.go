@@ -186,7 +186,7 @@ func TestARecordWriteFailureAfterTheMountKeepsReplicatedPaths(t *testing.T) {
 
 func TestUnstageOfAStaleRecordUsesTheRecordedTarget(t *testing.T) {
 	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-	stateDir, staging := t.TempDir(), t.TempDir()
+	stateDir, staging := privateDir(t), t.TempDir()
 	st, err := newNodeStateStore(stateDir)
 	if err != nil {
 		t.Fatal(err)
