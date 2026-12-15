@@ -374,7 +374,15 @@ func (r *realISCSIUtil) RescanDevice(ctx context.Context, iqn string) error {
 	return nil
 }
 
-type realNVMeUtil struct{}
+// realNVMeUtil reads the kernel's NVMe state under sysRoot ("/sys" when empty).
+type realNVMeUtil struct{ sysRoot string }
+
+func (r *realNVMeUtil) sys() string {
+	if r.sysRoot == "" {
+		return "/sys"
+	}
+	return r.sysRoot
+}
 
 func (r *realNVMeUtil) Connect(ctx context.Context, transport FrontendTransport, addr, nqn string) error {
 	transport = normalizeFrontendTransport(ProtocolNVMe, transport)
@@ -464,7 +472,7 @@ func (r *realNVMeUtil) GetDeviceByNQN(ctx context.Context, nqn string) (string, 
 		case <-deadline:
 			return "", fmt.Errorf("timeout waiting for NVMe namespace for NQN %s", nqn)
 		case <-ticker.C:
-			devices, err := nvmeNamespaceDevices("/sys", nqn)
+			devices, err := nvmeNamespaceDevices(r.sys(), nqn)
 			if err != nil {
 				continue
 			}
