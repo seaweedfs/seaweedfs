@@ -46,3 +46,35 @@ func TestFileExtents(t *testing.T) {
 		t.Fatalf("written range not covered: %d pieces, %+v", n, extents)
 	}
 }
+
+func TestReplaced(t *testing.T) {
+	dir := t.TempDir()
+	dat := filepath.Join(dir, "1.dat")
+	if err := os.WriteFile(dat, []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(dat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if replaced(f) {
+		t.Fatal("an unchanged file reads as replaced")
+	}
+	cpd := filepath.Join(dir, "1.cpd")
+	if err := os.WriteFile(cpd, []byte("new"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(cpd, dat); err != nil {
+		t.Fatal(err)
+	}
+	if !replaced(f) {
+		t.Fatal("a file renamed over the open one is not reported")
+	}
+	if err := os.Remove(dat); err != nil {
+		t.Fatal(err)
+	}
+	if !replaced(f) {
+		t.Fatal("a removed file is not reported")
+	}
+}

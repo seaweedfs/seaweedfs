@@ -1,6 +1,7 @@
 package fragmentation
 
 import (
+	"fmt"
 	"os"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
@@ -10,8 +11,7 @@ import (
 )
 
 // Measure maps every live needle in idxPath onto the extents of datPath. A
-// needle the extents do not cover, as when a compaction swaps the files
-// mid-scan, is counted as Unmapped.
+// needle the extents do not cover is counted as Unmapped.
 func Measure(datPath, idxPath string) (*Report, error) {
 	dat, err := os.Open(datPath)
 	if err != nil {
@@ -37,6 +37,9 @@ func Measure(datPath, idxPath string) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	if replaced(dat) || replaced(idx) {
+		return nil, fmt.Errorf("%s or %s was replaced during the scan, as by a compaction; run again", datPath, idxPath)
+	}
 	merged := Merge(extents)
 	r := &Report{Extents: len(extents), Pieces: len(merged)}
 	err = nm.AscendingVisit(func(nv needle_map.NeedleValue) error {
@@ -44,4 +47,14 @@ func Measure(datPath, idxPath string) (*Report, error) {
 		return nil
 	})
 	return r, err
+}
+
+// replaced reports whether f's path no longer names the file f has open.
+func replaced(f *os.File) bool {
+	opened, err := f.Stat()
+	if err != nil {
+		return true
+	}
+	current, err := os.Stat(f.Name())
+	return err != nil || !os.SameFile(opened, current)
 }
