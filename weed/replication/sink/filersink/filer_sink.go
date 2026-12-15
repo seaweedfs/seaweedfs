@@ -573,14 +573,23 @@ func dataChunks(chunks []*filer_pb.FileChunk) (data []*filer_pb.FileChunk) {
 // takeSourceChunkSizes gives the destination's copies the sizes the source's
 // chunks have now. A truncate shortens a chunk and keeps its file id, so the
 // diff by file id does not see it, and the cut bytes stayed in the copy.
+// In two-way sync the destination may hold the original the source chunk was
+// copied from, so both ids are matched, as DoMinusChunksBySourceFileId does.
 func takeSourceChunkSizes(existing, sourceChunks []*filer_pb.FileChunk) {
-	sizes := make(map[string]uint64, len(sourceChunks))
+	sizes := make(map[string]uint64, 2*len(sourceChunks))
 	for _, chunk := range sourceChunks {
-		sizes[filer.ChunkIdentity(chunk.GetFileIdString())] = chunk.Size
+		for _, id := range []string{chunk.GetFileIdString(), chunk.GetSourceFileId()} {
+			if id != "" {
+				sizes[filer.ChunkIdentity(id)] = chunk.Size
+			}
+		}
 	}
 	for _, chunk := range existing {
-		if size, found := sizes[filer.ChunkIdentity(chunk.GetSourceFileId())]; found {
-			chunk.Size = size
+		for _, id := range []string{chunk.GetSourceFileId(), chunk.GetFileIdString()} {
+			if size, found := sizes[filer.ChunkIdentity(id)]; id != "" && found {
+				chunk.Size = size
+				break
+			}
 		}
 	}
 }

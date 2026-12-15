@@ -1758,6 +1758,35 @@ func TestUpdateEntryShortensTruncatedChunk(t *testing.T) {
 	}
 }
 
+// In two-way sync the truncate can come from the side holding the copy: the
+// destination holds the original chunk the source's copy names.
+func TestUpdateEntryShortensOriginalOfTruncatedCopy(t *testing.T) {
+	entry := func(mtime int64, size uint64, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileSize: size}, Chunks: chunks}
+	}
+	before := entry(100, 10, &filer_pb.FileChunk{FileId: "7,0c1", SourceFileId: "5,0b1", Size: 10})
+	after := entry(200, 3, &filer_pb.FileChunk{FileId: "7,0c1", SourceFileId: "5,0b1", Size: 3})
+	existing := entry(100, 10, &filer_pb.FileChunk{FileId: "5,0b1", Size: 10})
+	filerSrc := startSourceFilerServer(t, &sourceFilerServer{entry: after})
+	dst, dstAddr := startRecordingFiler(t, existing)
+	fs := &FilerSink{
+		filerSource:    filerSrc,
+		dir:            "/dst",
+		grpcAddress:    dstAddr,
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		executor:       util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+	if _, err := fs.UpdateEntry("/dst/x.bin", before, "", after, true, nil); err != nil {
+		t.Fatalf("applying the truncate should succeed: %v", err)
+	}
+	updated := dst.lastUpdate.Load()
+	if updated == nil || len(updated.GetChunks()) != 1 || updated.GetChunks()[0].Size != 3 {
+		t.Fatalf("the original chunk must end where the source's copy does, got %+v", updated)
+	}
+}
+
 // A truncate through a manifest leaves the chunks it held in its place. They
 // are not new to the source, but the destination holds them only through its
 // copy of the manifest, which goes away: they must be copied.
