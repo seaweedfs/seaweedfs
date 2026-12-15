@@ -175,6 +175,16 @@ impl DatReader {
         offset: u64,
         read_only: bool,
     ) -> io::Result<()> {
+        // A bad offset must fail as a read error, not disable the mode.
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > i64::MAX as u64)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("dat read at {offset}+{} is out of range", buf.len()),
+            ));
+        }
         let start = Instant::now();
         let mut mode = DatReadMode::from_u8(self.mode.load(Ordering::Relaxed));
         let mut got = match mode {
@@ -225,8 +235,9 @@ struct AlignedBuf {
 impl AlignedBuf {
     fn new(len: usize) -> AlignedBuf {
         let layout = Layout::from_size_align(len, DIRECT_ALIGN as usize).expect("aligned layout");
+        // Zeroed so the slice handed out is always initialized.
         // SAFETY: the layout has a non-zero size; null is handled below.
-        let ptr = unsafe { alloc::alloc(layout) };
+        let ptr = unsafe { alloc::alloc_zeroed(layout) };
         if ptr.is_null() {
             alloc::handle_alloc_error(layout);
         }
@@ -243,7 +254,7 @@ impl AlignedBuf {
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
         let layout = Layout::from_size_align(self.len, DIRECT_ALIGN as usize).unwrap();
-        // SAFETY: `ptr` came from `alloc` with this same layout.
+        // SAFETY: `ptr` came from `alloc_zeroed` with this same layout.
         unsafe { alloc::dealloc(self.ptr, layout) };
     }
 }
@@ -323,7 +334,7 @@ mod sys {
     pub(super) fn unsupported(err: &io::Error) -> bool {
         matches!(
             err.raw_os_error(),
-            Some(libc::EOPNOTSUPP) | Some(libc::EINVAL)
+            Some(libc::EOPNOTSUPP) | Some(libc::EINVAL) | Some(libc::ENOSYS)
         )
     }
 
@@ -558,6 +569,16 @@ mod tests {
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::UnexpectedEof
+            );
+
+            // An offset that cannot be aligned fails without disabling the mode.
+            let mut one = [0u8; 1];
+            assert_eq!(
+                reader
+                    .read_exact_at(&file, &mut one, u64::MAX, false)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
             );
 
             // A needle appended and read back before writeback.
