@@ -12,3 +12,15 @@ const MountSSES3UploadQuery = "weed-mount-upload"
 
 // MountSSES3UploadKey identifies the last publication after a lost response.
 const MountSSES3UploadKey = "seaweed.mount.upload"
+
+// MountSSES3RangesQuery lists the half-open, whole-chunk replacements in a
+// conditional mount POST. Older gateways reject the extra query parameter.
+const MountSSES3RangesQuery = "weed-mount-ranges"
+
+// MountSSES3Full opts a full replacement into placement tracking. No
+// bytes from the previous revision are reused in this request.
+const MountSSES3Full = "full"
+
+// MountSSES3LayoutKey binds a verified collection to the uploaded chunks.
+// A copy to new needles or a native rewrite invalidates the binding.
+const MountSSES3LayoutKey = SeaweedFSInternalPrefix + "mount-layout"
