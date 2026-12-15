@@ -32,6 +32,24 @@ func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerS
 	return copyChunkViews(chunkViews, filerSource.LookupFileId, writeFunc, int64(max(filer.TotalSize(entry.GetChunks()), entry.GetAttributes().GetFileSize())))
 }
 
+// SkipRemoteOnly reports, with a warning, a file whose data is only in remote
+// storage: a sink writing it would replace its copy with an empty object.
+// SSE metadata that would fail the copy is returned as an error instead.
+func SkipRemoteOnly(key string, entry *filer_pb.Entry) (bool, error) {
+	if len(entry.GetContent()) > 0 || !entry.IsInRemoteOnly() {
+		return false, nil
+	}
+	sseType, err := detectSSEType(entry)
+	if err != nil {
+		return false, err
+	}
+	if sseType == filer_pb.SSEType_SSE_C {
+		return false, errSSECNotDecryptable
+	}
+	glog.Warningf("skip copying remote-only file %q: its data is not cached locally", key)
+	return true, nil
+}
+
 func copyWithDecryption(filerSource *source.FilerSource, entry *filer_pb.Entry, writeFunc func(data []byte) error) error {
 	reader := filer.NewFileReader(filerSource, entry)
 	decrypted, err := MaybeDecryptReader(reader, entry)

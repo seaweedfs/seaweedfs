@@ -107,6 +107,20 @@ func TestS3SinkCreateEntryPassesMimeAsContentType(t *testing.T) {
 	require.Equal(t, "text/html", rt.uploadReq.Header.Get("Content-Type"))
 }
 
+func TestS3SinkCreateEntrySkipsRemoteOnlyFile(t *testing.T) {
+	sink, rt := newCapturingS3Sink(t)
+	entry := &filer_pb.Entry{
+		Attributes:  &filer_pb.FuseAttributes{FileSize: 4},
+		RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4},
+	}
+	require.NoError(t, sink.CreateEntry("/dir/file", entry, nil))
+	require.Nil(t, rt.uploadReq, "an uncached remote-only file must not replace the backup")
+
+	entry.Extended = map[string][]byte{s3_constants.SeaweedFSSSEIV: {0x01}}
+	require.ErrorContains(t, sink.CreateEntry("/dir/file", entry, nil), "SSE-C")
+	require.Nil(t, rt.uploadReq)
+}
+
 func TestS3SinkCreateEntryOmitsContentTypeWhenMimeMissing(t *testing.T) {
 	sink, rt := newCapturingS3Sink(t)
 	entry := &filer_pb.Entry{

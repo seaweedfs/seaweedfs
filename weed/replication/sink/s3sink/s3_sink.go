@@ -170,6 +170,9 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	if entry.IsDirectory {
 		return nil
 	}
+	if skip, err := repl_util.SkipRemoteOnly(key, entry); skip || err != nil {
+		return err
+	}
 
 	reader := filer.NewFileReader(s3sink.filerSource, entry)
 
