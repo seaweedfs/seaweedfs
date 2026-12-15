@@ -184,12 +184,13 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 		// back, where an absent entry would delete as success while the owner
 		// still holds the version. Lifecycle never bypasses retention.
 		versionDeleted := false
+		var logTsNs int64
 		if owner := s3a.routableWriteOwner(req.Bucket, req.ObjectPath); owner != "" {
 			worm, lockErr := s3a.isObjectLockEnabled(req.Bucket)
 			if lockErr == nil {
 				// The "null" version is the object entry, not a .versions file.
 				if req.VersionId == "null" {
-					_, code, settled := s3a.routedDeleteNullVersion(owner, req.Bucket, req.ObjectPath, worm, false, metadataOnly, nil)
+					tsNs, code, settled := s3a.routedDeleteNullVersion(owner, req.Bucket, req.ObjectPath, worm, false, metadataOnly, nil)
 					if settled {
 						if code == s3err.ErrAccessDenied {
 							return retryLater("ACCESS_DENIED: deleteSpecificVersion: object lock"), nil
@@ -197,12 +198,12 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 						if code != s3err.ErrNone {
 							return retryLater("TRANSPORT_ERROR: routedDeleteNullVersion: " + s3err.GetAPIError(code).Code), nil
 						}
-						versionDeleted = true
+						versionDeleted, logTsNs = true, tsNs
 					}
 				} else {
-					switch _, code := s3a.routedDeleteSpecificVersion(owner, req.Bucket, req.ObjectPath, req.VersionId, worm && !isDeleteMarkerEntry(entry), false, metadataOnly, nil); code {
+					switch tsNs, code := s3a.routedDeleteSpecificVersion(owner, req.Bucket, req.ObjectPath, req.VersionId, worm && !isDeleteMarkerEntry(entry), false, metadataOnly, nil); code {
 					case s3err.ErrNone:
-						versionDeleted = true
+						versionDeleted, logTsNs = true, tsNs
 					case s3err.ErrAccessDenied:
 						return retryLater("ACCESS_DENIED: deleteSpecificVersion: object lock"), nil
 					default:
@@ -220,7 +221,7 @@ func (s3a *S3ApiServer) lifecycleDispatch(ctx context.Context, req *s3_lifecycle
 			}
 		}
 		recordMetadataOnlyIf(metadataOnly, req)
-		s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath, VersionID: req.VersionId})
+		s3a.publishEvents(ctx, lifecycleOrigin(), s3notification.Event{Name: s3notification.EventLifecycleExpirationDelete, Bucket: req.Bucket, Key: req.ObjectPath, VersionID: req.VersionId, LogTsNs: logTsNs})
 		return done(), nil
 
 	case s3_lifecycle_pb.ActionKind_ABORT_MPU:

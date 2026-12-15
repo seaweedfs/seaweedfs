@@ -95,5 +95,6 @@ func TestLifecycleExpirationPublishesWhatItDeleted(t *testing.T) {
 		expired := publishedRecords(t, publisher)["expired"]
 		require.Equal(t, "LifecycleExpiration:Delete", expired.Name)
 		require.Equal(t, older, expired.VersionID)
+		require.Equal(t, f.lastStamp(), expired.Sequencer, "the owner's commit stamp orders the event")
 	})
 }
