@@ -790,6 +790,9 @@ retries or polls automatically.
 
 **Consistency.** A snapshot is crash-consistent:
 - it holds every write the volume acknowledged up to the cut;
+- that holds while the holder keeps running from the request to the cut. If the holder crashes in between, a write
+  that was acknowledged but not flushed can be lost, as by any crash, and a snapshot completed by repeating the
+  request shows the volume as it recovered. Flush before the request when the snapshot must hold a particular write;
 - a guest file system restored from it replays its journal;
 - data an application had not fsynced may be missing.
 

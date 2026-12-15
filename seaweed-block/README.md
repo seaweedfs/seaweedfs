@@ -160,8 +160,8 @@ the host's local disk. It is not in SeaweedFS until the next checkpoint or snaps
 ./sw-block ops chunk snapshots --master 127.0.0.1:9180 --volume v1 --chunk-filer 127.0.0.1:18888
 ```
 
-The list is a JSON array with one entry per snapshot; it now holds `first`. The snapshot holds every write the disk
-had acknowledged, `hello.txt` included.
+The list is a JSON array with one entry per snapshot; it now holds `first`. The snapshot holds what the disk held
+when it was taken, `hello.txt` included: the `sync` of step 5 had flushed it.
 
 **7. Stop.** Unmount and detach the disk first (else the kernel retries a stopped target for 3 minutes), then press
 Ctrl-C in terminal 1:
