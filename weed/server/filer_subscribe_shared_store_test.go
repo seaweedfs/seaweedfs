@@ -4,6 +4,7 @@ package weed_server
 // the log directory holds the files of every filer.
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"sort"
@@ -127,7 +128,7 @@ func TestSubscribeLoop_SharedStoreLocalRefsAreOwnFiles(t *testing.T) {
 
 	// Apply the refs the way the peer's aggregator does.
 	var applied []int64
-	_, err := pb.ReadLogFileRefs(refs,
+	_, err := pb.ReadLogFileRefs(context.Background(), refs,
 		func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
 			return &chunkStreamReader{vol: h.vol, chunks: chunks}, nil
 		},

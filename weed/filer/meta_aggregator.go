@@ -974,7 +974,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 
 			// Process accumulated refs (transition from disk to in-memory)
 			if len(pendingRefs) > 0 {
-				lastTs, readErr := pb.ReadLogFileRefs(pendingRefs, logFileReaderFn,
+				lastTs, readErr := pb.ReadLogFileRefs(ctx, pendingRefs, logFileReaderFn,
 					lastTsNs, 0, pb.PathFilter{PathPrefix: "/"},
 					func(event *filer_pb.SubscribeMetadataResponse) error {
 						return processOne(event)

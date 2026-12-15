@@ -63,7 +63,7 @@ func TestChunkStreamReaderKeepsAnUnansweredLookup(t *testing.T) {
 		FileTsNs: 1,
 		Chunks:   []*filer_pb.FileChunk{{FileId: "7,01637037d6", Size: 8}},
 	}}
-	_, err := pb.ReadLogFileRefs(refs, func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
+	_, err := pb.ReadLogFileRefs(context.Background(), refs, func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
 		return NewChunkStreamReaderFromLookup(context.Background(), lookup, chunks), nil
 	}, 0, 0, pb.PathFilter{PathPrefix: "/"}, func(*filer_pb.SubscribeMetadataResponse) error { return nil }, nil)
 	if !errors.Is(err, pb.ErrLookupUnanswered) {

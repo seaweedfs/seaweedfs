@@ -886,3 +886,123 @@ func TestParentContextCancelEndsStream(t *testing.T) {
 		t.Fatal("cancelling ParentContext did not end the subscription")
 	}
 }
+
+// followWedgedReplay starts a follow whose stream hands it one log file ref
+// and whose reader for that file never returns, like a chunk read deep in the
+// replay of a subscription that resumed far back. It returns once the replay
+// has opened the file.
+func followWedgedReplay(t *testing.T, option *MetadataFollowOption) <-chan error {
+	t.Helper()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	opened := make(chan struct{})
+	var once sync.Once
+	option.LogFileReaderFn = func([]*filer_pb.FileChunk) (io.ReadCloser, error) {
+		once.Do(func() { close(opened) })
+		return &blockingReader{release: release}, nil
+	}
+	client := &fakeFilerClient{stream: &fakeSubscribeStream{responses: []*filer_pb.SubscribeMetadataResponse{
+		{LogFileRefs: []*filer_pb.LogFileChunkRef{{
+			FilerId: "f0",
+			Chunks:  []*filer_pb.FileChunk{{FileId: "log-1"}},
+		}}},
+		{EventNotification: &filer_pb.EventNotification{}, TsNs: 200},
+	}}}
+	done := make(chan error, 1)
+	go func() {
+		done <- makeSubscribeMetadataFunc(option, func(*filer_pb.SubscribeMetadataResponse) error {
+			return nil
+		})(client)
+	}()
+	select {
+	case <-opened:
+	case err := <-done:
+		t.Fatalf("the follow ended before its replay: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the replay did not open its log file")
+	}
+	return done
+}
+
+// Cancelling ParentContext must end a log file replay in progress, as it ends
+// Recv: a mount that unmounts or hands over waits for its follow to end. The
+// follow reports the cancellation, not a log file read failure.
+func TestParentContextCancelEndsLogFileReplay(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := followWedgedReplay(t, &MetadataFollowOption{
+		ClientName:     "mount",
+		EventErrorType: DontLogError,
+		ParentContext:  ctx,
+	})
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || errors.Is(err, ErrLogFileRead) {
+			t.Fatalf("expected the cancellation, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelling ParentContext did not end the log file replay")
+	}
+}
+
+// A resubscribe asked for mid-replay ends the follow with ErrResubscribe, as
+// it does on Recv, instead of after the rest of the backlog.
+func TestResubscribeSignalEndsLogFileReplay(t *testing.T) {
+	resubscribe := make(chan struct{})
+	done := followWedgedReplay(t, &MetadataFollowOption{
+		ClientName:     "mount",
+		EventErrorType: DontLogError,
+		Resubscribe:    resubscribe,
+	})
+
+	close(resubscribe)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrResubscribe) {
+			t.Fatalf("expected ErrResubscribe, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the resubscribe signal did not end the log file replay")
+	}
+}
+
+// A consumer that reports the end of its follow while cancelling it, as a
+// mount closing its cache on unmount does, keeps ErrStopFollowing: only the
+// error the cancellation itself caused reads as the cancellation.
+func TestStopFollowingInCancelledReplayKeepsItsMeaning(t *testing.T) {
+	logData := buildLogFileData([]*filer_pb.SubscribeMetadataResponse{
+		makeSubEvent("/watched", "f0", 101),
+		makeSubEvent("/watched", "f1", 102),
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	option := &MetadataFollowOption{
+		ClientName:     "mount",
+		EventErrorType: DontLogError,
+		ParentContext:  ctx,
+		StartTsNs:      100,
+		PathPrefix:     "/watched/",
+		LogFileReaderFn: func([]*filer_pb.FileChunk) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(logData)), nil
+		},
+	}
+	client := &fakeFilerClient{stream: &fakeSubscribeStream{responses: []*filer_pb.SubscribeMetadataResponse{
+		{LogFileRefs: []*filer_pb.LogFileChunkRef{{
+			FilerId: "f0",
+			Chunks:  []*filer_pb.FileChunk{{FileId: "log-1"}},
+		}}},
+		{EventNotification: &filer_pb.EventNotification{}, TsNs: 200},
+	}}}
+
+	err := makeSubscribeMetadataFunc(option, func(*filer_pb.SubscribeMetadataResponse) error {
+		cancel()
+		return ErrStopFollowing
+	})(client)
+	if !errors.Is(err, ErrStopFollowing) {
+		t.Fatalf("expected ErrStopFollowing, got %v", err)
+	}
+}

@@ -701,7 +701,7 @@ func TestSubscribeLoop_ChunkModeMarkerMatchesClientReplay(t *testing.T) {
 
 	// Apply the refs exactly the way the real client does.
 	var applied []int64
-	clientLastTs, err := pb.ReadLogFileRefs(refs,
+	clientLastTs, err := pb.ReadLogFileRefs(context.Background(), refs,
 		func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
 			return &chunkStreamReader{vol: h.vol, chunks: chunks}, nil
 		},
@@ -774,7 +774,7 @@ func TestSubscribeLoop_ChunkModeDeadVolumeAgreesWithClient(t *testing.T) {
 	}
 
 	var applied []int64
-	clientLastTs, err := pb.ReadLogFileRefs(refs,
+	clientLastTs, err := pb.ReadLogFileRefs(context.Background(), refs,
 		func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
 			return &chunkStreamReader{vol: h.vol, chunks: chunks}, nil
 		},
