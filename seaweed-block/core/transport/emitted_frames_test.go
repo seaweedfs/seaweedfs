@@ -24,7 +24,7 @@ func TestEmittedFramesCountsOnlyWireWrites(t *testing.T) {
 	t.Cleanup(e.Stop) // joins the shipper's timer before the store closes
 	sh := e.WalShipperFor("r2")
 	_ = sh.emit(EmitKindLive, 0, 1, make([]byte, 4096)) // no connection: nothing is written
-	if n := e.EmittedFrames("r2"); n != 0 {
+	if n := e.EmittedFrames("r2").Load(); n != 0 {
 		t.Fatalf("EmittedFrames = %d after an emit with no connection; want 0 (nothing reached the wire)", n)
 	}
 	client, server := net.Pipe()
@@ -34,7 +34,7 @@ func TestEmittedFramesCountsOnlyWireWrites(t *testing.T) {
 	if err := sh.emit(EmitKindLive, 0, 1, make([]byte, 4096)); err != nil {
 		t.Fatalf("an emit on a connection: %v", err)
 	}
-	if n := e.EmittedFrames("r2"); n != 1 {
+	if n := e.EmittedFrames("r2").Load(); n != 1 {
 		t.Fatalf("EmittedFrames = %d after one frame written on the wire; want 1", n)
 	}
 }
@@ -54,7 +54,7 @@ func TestEmittedFramesTakesNoShipperLock(t *testing.T) {
 	_ = e.WalShipperFor("r2")
 	e.walShipperMu.Lock()
 	done := make(chan uint64, 1)
-	go func() { done <- e.EmittedFrames("r2") }()
+	go func() { done <- e.EmittedFrames("r2").Load() }()
 	select {
 	case <-done:
 		e.walShipperMu.Unlock()

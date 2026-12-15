@@ -76,6 +76,35 @@ func TestSSES3GatewayReadAt(t *testing.T) {
 	}
 }
 
+// A gateway run with -allowBackslashInKey serves '\' names, so reads still ask for them.
+func TestSSES3GatewayReadAtBackslashName(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "local-test-reader")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "local-test-secret")
+	t.Setenv("AWS_SESSION_TOKEN", "")
+	t.Setenv("AWS_REGION", "us-east-1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != `/bucket/user/a\b` {
+			t.Errorf("read %q", req.URL.Path)
+		}
+		w.Header().Set("ETag", `"fixture"`)
+		w.Header().Set("Content-Range", "bytes 0-2/3")
+		w.Header().Set("Content-Length", "3")
+		w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("abc"))
+	}))
+	defer server.Close()
+	reader, err := NewSSES3ReaderForMount(context.Background(), "/buckets", "/buckets/bucket/user", "https://gateway.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.endpoints = func(context.Context) ([]string, error) { return []string{server.URL}, nil }
+	buf := make([]byte, 3)
+	if n, err := reader.readAt(context.Background(), `/buckets/bucket/user/a\b`, `"fixture"`, "", 3, buf, 0); err != nil || n != 3 || string(buf) != "abc" {
+		t.Fatalf("read = %d, %v, bytes %q", n, err, buf)
+	}
+}
+
 func TestSSES3GatewayReadAtVersionFile(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "local-test-reader")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "local-test-secret")

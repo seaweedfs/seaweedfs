@@ -567,7 +567,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	glog.V(4).Infof("dir Rename %s => %s", oldPath, newPath)
 
 	// Held before the DLM locks, the order a create below it takes them in.
-	if oldEntry != nil && oldEntry.IsDirectory {
+	if wfs.option.SSES3CSIWrite || (oldEntry != nil && oldEntry.IsDirectory) {
 		defer wfs.lockDirRename(oldPath)()
 	}
 
@@ -678,9 +678,10 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 		mappedSourceInode = sourceInode
 	}
 	if sourceMapped {
-		// Case 1: handle still open with deferred metadata — flush synchronously
-		// BEFORE any async flush interference.
-		if fh, ok := wfs.fhMap.FindFileHandle(sourceInode); ok && fh.dirtyMetadata {
+		// Case 1: handle still open with deferred metadata, or with staged
+		// SSE-S3 writes conditioned on the revision the rename replaces —
+		// flush synchronously BEFORE any async flush interference.
+		if fh, ok := wfs.fhMap.FindFileHandle(sourceInode); ok && (fh.dirtyMetadata || fh.hasDirtySSEStage()) {
 			glog.V(4).Infof("dir Rename %s: flushing deferred metadata before rename", oldPath)
 			// Prerequisite for the rename, so it must complete: non-cancellable
 			// context and no commit deadline.
@@ -851,7 +852,7 @@ func (wfs *WFS) lockRenamePublication(oldPath, newPath util.FullPath, below ...u
 	}
 }
 
-// publishHandlesBelow publishes the deferred creates of the handles open below
+// publishHandlesBelow publishes deferred creates and staged SSE writes below
 // dir and waits for their queued flushes, as Rename does for a file it moves.
 // It returns the names of the handles below dir, for the rename to hold.
 func (wfs *WFS) publishHandlesBelow(dir util.FullPath) ([]util.FullPath, fuse.Status) {
@@ -873,7 +874,7 @@ func (wfs *WFS) publishHandlesBelow(dir util.FullPath) ([]util.FullPath, fuse.St
 		// closed meanwhile is left to its queued flush, waited for below. The
 		// handle is held open across the flush, so a release meanwhile leaves
 		// it, or its drain, to this one.
-		if wfs.deferredCreatePending(fh) {
+		if wfs.deferredCreatePending(fh) || fh.hasDirtySSEStage() {
 			if held, open := wfs.fhMap.hold(fh); open {
 				glog.V(4).Infof("dir Rename %s: publishing %s before rename", dir, path)
 				closed := fh.asyncFlushPending
@@ -903,7 +904,33 @@ func (wfs *WFS) lockDirRename(dir util.FullPath) func() {
 	return unlock
 }
 
-// lockCreateDir resolves the directory of a deferred create of name and holds
+// lockCSIWritePath takes the path and ancestor locks a rename takes, then the
+// handle lock. A writer waiting for either may have moved to another
+// directory, by a peer rename too, so its path is checked again under both.
+func (wfs *WFS) lockCSIWritePath(fh *FileHandle) (func(), fuse.Status) {
+	// An unlinked handle's write fails under its own lock. A create of the
+	// freed name can hold the path while it waits for this handle's DLM.
+	if wfs.handleDeleted(fh) {
+		fhActiveLock := wfs.fhLockTable.AcquireLock("sseS3CSIWrite", fh.fh, util.ExclusiveLock)
+		return func() { wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock) }, fuse.OK
+	}
+	for attempt := 0; attempt < 4; attempt++ {
+		path := fh.FullPath()
+		unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "SSE write", "", path)
+		fhActiveLock := wfs.fhLockTable.AcquireLock("sseS3CSIWrite", fh.fh, util.ExclusiveLock)
+		if fh.FullPath() == path {
+			return func() {
+				wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+				unlock()
+			}, fuse.OK
+		}
+		wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+		unlock()
+	}
+	return nil, fuse.Status(syscall.EAGAIN)
+}
+
+// lockCreateDir resolves the directory of a deferred or SSE-S3 create of name and holds
 // it, and those above it, against a rename until the returned func, as
 // lockDirRename describes. A directory renamed while the create waited is
 // resolved again.

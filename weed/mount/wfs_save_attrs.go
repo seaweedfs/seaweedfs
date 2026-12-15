@@ -102,7 +102,11 @@ func (wfs *WFS) saveEntryAttributes(ctx context.Context, path util.FullPath, bas
 		}
 		wfs.applySavedEntry(path, next, resp)
 		restoreNext()
-		wfs.retainAcknowledgedAttributes(path, next, retain)
+		committed := next.CommitTsNs
+		if stored := resp.GetMetadataEvent().GetEventNotification().GetNewEntry(); stored != nil {
+			committed = stored.CommitTsNs
+		}
+		wfs.retainAcknowledgedAttributes(path, next, committed, retain)
 		return next, fuse.OK
 	}
 	return nil, fuse.Status(syscall.EAGAIN)
@@ -125,7 +129,8 @@ func mapIdsToFiler(entry *filer_pb.Entry, toFiler func(uid, gid uint32) (uint32,
 // only the acknowledged attribute delta there, so the next content flush
 // cannot undo a successful syscall. Do not recheck CREATE/REPLACE or WORM:
 // those preconditions were already validated by the acknowledged mutation.
-func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb.Entry, retain func(live, acked *filer_pb.Entry)) {
+// committed is the revision the filer stored, which acked does not carry.
+func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb.Entry, committed int64, retain func(live, acked *filer_pb.Entry)) {
 	inode, found := wfs.inodeToPath.GetInode(path)
 	if !found {
 		return
@@ -139,7 +144,7 @@ func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb
 	defer wfs.fhLockTable.ReleaseLock(fh.fh, lock)
 	fh.entryLock.Lock()
 	defer fh.entryLock.Unlock()
-	if !fh.dirtyMetadata || fh.isDeleted {
+	if (!fh.dirtyMetadata && fh.sseStage == nil) || fh.isDeleted {
 		return
 	}
 	fh.entry.Lock()
@@ -148,7 +153,33 @@ func (wfs *WFS) retainAcknowledgedAttributes(path util.FullPath, acked *filer_pb
 	if acked.GetAttributes().GetInode() != 0 && live.GetAttributes().GetInode() != acked.GetAttributes().GetInode() {
 		return
 	}
+	stage := fh.sseStage
+	// A write staged on the acknowledged revision or a later one followed
+	// the commit, so its times win.
+	writeFollowed := stage != nil && committed != 0 && stage.writeRevision >= committed
+	if stage != nil && committed != 0 && stage.base.CommitTsNs > committed {
+		// A newer metadata event already supplied its mtime. Only
+		// retain a local timestamp if that revision still carries it.
+		if newer := stage.base.GetAttributes(); !writeFollowed && newer.GetMtime() == acked.GetAttributes().GetMtime() && newer.GetMtimeNs() == acked.GetAttributes().GetMtimeNs() {
+			probe := &filer_pb.Entry{Attributes: proto.Clone(live.Attributes).(*filer_pb.FuseAttributes)}
+			retain(probe, acked)
+			live.Attributes.Mtime, live.Attributes.MtimeNs = probe.Attributes.Mtime, probe.Attributes.MtimeNs
+			stage.keepAcknowledgedMtime(live, acked)
+		}
+		return
+	}
+	a := live.GetAttributes()
+	mtime, mtimeNs, ctime, ctimeNs := a.GetMtime(), a.GetMtimeNs(), a.GetCtime(), a.GetCtimeNs()
 	retain(live, acked)
+	if writeFollowed {
+		a = live.Attributes
+		a.Mtime, a.MtimeNs, a.Ctime, a.CtimeNs = mtime, mtimeNs, ctime, ctimeNs
+	}
+	if stage != nil && sameEntryContent(acked, stage.base) && sameContentFile(acked, stage.base) && committed > stage.base.CommitTsNs {
+		stage.base = proto.Clone(acked).(*filer_pb.Entry)
+		stage.base.CommitTsNs = committed
+	}
+	fh.sseStage.keepAcknowledgedMtime(live, acked)
 }
 
 // A path lock covers the owner RPC through local installation/retention, and

@@ -46,6 +46,18 @@ func (wfs *WFS) isAppendWrite(in *fuse.WriteIn) bool {
  * @param fi file information
  */
 func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (written uint32, code fuse.Status) {
+	if wfs.option.SSES3CSIWrite {
+		fh := wfs.GetHandle(FileHandleId(in.Fh))
+		if fh == nil {
+			return 0, fuse.EBADF
+		}
+		ctx, close := ctxFromCancel(cancel)
+		defer close()
+		if code := wfs.stageCSIEncryptedWrite(ctx, fh, in.Offset, data, wfs.isAppendWrite(in)); code != fuse.OK {
+			return 0, code
+		}
+		return uint32(len(data)), fuse.OK
+	}
 
 	// Check quota including uncommitted writes for real-time enforcement
 	if wfs.IsOverQuotaWithUncommitted() {

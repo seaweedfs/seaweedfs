@@ -20,8 +20,9 @@ import (
 type putObjectACLContextKey struct{}
 
 type putObjectACLMetadata struct {
-	extended map[string][]byte
-	canned   string
+	extended         map[string][]byte
+	canned           string
+	preserveMountACL bool
 }
 
 // putObjectACLValue ignores unsigned V2 query ACLs and rejects ambiguity.
@@ -65,8 +66,10 @@ func putObjectACLValue(r *http.Request, query url.Values, header string) (string
 // putObjectACLPolicyRequest exposes upload and copy ACLs to policy conditions only
 // after authentication. Other operations keep their original request semantics.
 func putObjectACLPolicyRequest(r *http.Request, action Action, bucket, object string) (*http.Request, s3err.ErrorCode) {
+	// The placement-checked mount POST uses the same upload ACLs as PUT.
+	mountPost := r.Method == http.MethodPost && r.URL.Query().Has(s3_constants.MountSSES3CollectionQuery)
 	if (action != s3_constants.ACTION_WRITE && action != s3_constants.ACTION_WRITE_ACP) ||
-		r.Method != http.MethodPut || object == "" || object == "/" ||
+		(r.Method != http.MethodPut && !mountPost) || object == "" || object == "/" ||
 		ResolveS3Action(r, string(s3_constants.ACTION_WRITE), bucket, object) != s3_constants.S3_ACTION_PUT_OBJECT {
 		return r, s3err.ErrNone
 	}
@@ -281,7 +284,9 @@ func (s3a *S3ApiServer) attachPutObjectACL(r, aclRequest *http.Request, metadata
 	if code = AssembleEntryWithAcp(entry, owner, grants); code != s3err.ErrNone {
 		return r, code
 	}
-	prepared := putObjectACLMetadata{extended: entry.Extended, canned: canned}
+	prepared := putObjectACLMetadata{extended: entry.Extended, canned: canned,
+		preserveMountACL: canned == "" && !custom && metadata.Ownership != s3_constants.OwnershipBucketOwnerEnforced,
+	}
 	return r.WithContext(context.WithValue(r.Context(), putObjectACLContextKey{}, prepared)), s3err.ErrNone
 }
 

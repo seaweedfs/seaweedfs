@@ -50,6 +50,34 @@ writing guest:
    mounted checks the target it was staged with, not the new published address, so it can succeed on the old path. On upgrade, a volume whose context has no `replicationFactor` is treated
    as replicated and refused multipath.
 
+### Known issue (added after release): a replicated volume may not fail over after a replica rebuild
+
+Applies to replicated volumes (Preview) with three replicas and the `sync-quorum` acknowledgement.
+
+After a heavy write burst, the primary can rebuild a replica that fell behind. On v1.1.3 that replica then stays
+not ready. If the primary is lost afterwards, the volume does not fail over automatically, and v1.1.3 has no
+supported command that brings it back: `sw-block ops failover` is refused in this state, and removing and
+re-adding the rebuilt replica or restarting the old primary does not restore a primary.
+
+In the runs behind this note, no acknowledged write was lost: the surviving ready replica held the volume's data up
+to the old primary's end. This is not guaranteed: `sync-quorum` acknowledges a write once the primary and one other
+replica hold it, not necessarily the survivor, and a survivor that was itself rebuilt while the volume was in use
+can hold a wrong image (see the v1.1.3 known issue [a rebuild in the default recovery mode can leave a replica with
+a wrong image](v1.1.3.md#known-issue-a-rebuild-in-the-default-recovery-mode-can-leave-a-replica-with-a-wrong-image-replicated-volumes-preview)).
+
+What to do on v1.1.3:
+- Do not rely on automatic failover for replicated volumes with three replicas and the `sync-quorum`
+  acknowledgement, or keep a recent copy of the data outside the volume.
+- If a volume is in this state, keep every node's data directory unchanged (in particular, do not wipe the ready
+  survivor), and report it.
+
+### Known issue (added after release): after an unplanned failover, recover the guest as after a crash
+
+After an unplanned failover, writes the guest saw complete after its last flush may be missing on the promoted
+replica. Do not let the guest keep running on it as the same disk: stop the workload, reattach, and let the filesystem
+recover as after a crash. Do not configure host multipath across a volume's replica targets. Planned switchovers are
+not affected.
+
 **Planned for a later release.** Supported replicated volumes are planned for a later release; v1.1.x keeps every replicated
 configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped
 by a lease and may serve stale reads to a guest still connected to it; do not use replicated volumes for data you

@@ -64,7 +64,7 @@ func (wfs *WFS) Lseek(cancel <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekO
 
 	// Pending uploads are not in the chunk group either; report one data
 	// range up to the end of the file, as lseek(2) allows.
-	if dataOutsideChunks || fh.dirtyPages.HasPendingUploads() {
+	if fh.hasDirtySSEStage() || dataOutsideChunks || fh.dirtyPages.HasPendingUploads() {
 		if in.Whence == SEEK_DATA {
 			out.Offset = uint64(offset)
 		} else {

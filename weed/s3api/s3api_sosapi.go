@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
-	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
@@ -147,21 +146,19 @@ func (s3a *S3ApiServer) getCapacityInfo(ctx context.Context, bucket string) (cap
 	}
 
 	// 2. Get cluster topology from master
-	if len(s3a.option.Masters) == 0 {
+	if s3a.masterClient == nil {
 		return 0, 0, 0, fmt.Errorf("no master servers configured")
 	}
-
-	masterMap := make(map[string]pb.ServerAddress)
-	for _, master := range s3a.option.Masters {
-		masterMap[string(master)] = master
-	}
+	ctx, cancel := context.WithTimeout(ctx, masterQueryTimeout)
+	defer cancel()
 
 	// Cluster capacity below is read from disk counters, which a filtered
 	// listing still reports in full.
 	collectionName := s3a.getCollectionName(bucket)
 
-	// Connect to any available master and get volume list (topology)
-	err = pb.WithOneOfGrpcMasterClients(false, masterMap, s3a.option.GrpcDialOption, func(client master_pb.SeaweedClient) error {
+	// Get the volume list (topology) from the leader, the only master that
+	// answers it.
+	err = s3a.masterClient.WithClient(ctx, false, func(client master_pb.SeaweedClient) error {
 		resp, vErr := client.VolumeList(ctx, &master_pb.VolumeListRequest{Collection: collectionName})
 		if vErr != nil {
 			return vErr

@@ -79,6 +79,7 @@ var resourceList = []string{
 	"versioning",
 	"versions",
 	"website",
+	s3_constants.MountSSES3CollectionQuery,
 }
 
 // Verify if request has AWS Signature Version '2'.

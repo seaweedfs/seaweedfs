@@ -94,6 +94,7 @@ const testObjectNotificationXML = `<NotificationConfiguration>
     <Filter><S3Key><FilterRule><Name>prefix</Name><Value>stale/</Value></FilterRule></S3Key></Filter></QueueConfiguration>
   <QueueConfiguration><Id>changes</Id><Queue>arn:aws:sqs:::raw</Queue>
     <Event>s3:ObjectTagging:*</Event><Event>s3:ObjectAcl:Put</Event><Event>s3:ObjectRetention:Put</Event></QueueConfiguration>
+  <QueueConfiguration><Id>expired</Id><Queue>arn:aws:sqs:::raw</Queue><Event>s3:LifecycleExpiration:*</Event></QueueConfiguration>
 </NotificationConfiguration>`
 
 // withNotifications gives s3a bucket b with testObjectNotificationXML, the

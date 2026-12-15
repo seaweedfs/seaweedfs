@@ -722,3 +722,15 @@ func TestPutObjectACLPolicyScope(t *testing.T) {
 		})
 	}
 }
+
+func TestMountSSES3PostUsesUploadACLPolicy(t *testing.T) {
+	for _, action := range []Action{s3_constants.ACTION_WRITE, s3_constants.ACTION_WRITE_ACP} {
+		req := httptest.NewRequest(http.MethodPost, "/bucket/prefix/key?"+s3_constants.MountSSES3CollectionQuery+"=tenant", nil)
+		req.Header.Add(s3_constants.AmzAclRead, `id="first"`)
+		req.Header.Add(s3_constants.AmzAclRead, `id="second"`)
+		policyRequest, code := putObjectACLPolicyRequest(req, action, "bucket", "prefix/key")
+		require.Equal(t, s3err.ErrNone, code)
+		require.Equal(t, []string{`id="first",id="second"`}, policyRequest.Header.Values(s3_constants.AmzAclRead))
+		require.Equal(t, []string{`id="first"`, `id="second"`}, req.Header.Values(s3_constants.AmzAclRead))
+	}
+}

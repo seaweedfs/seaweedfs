@@ -2,6 +2,8 @@ package mount
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -44,7 +46,9 @@ func TestDiskSizes(t *testing.T) {
 type statsFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
 	calls   atomic.Int32
+	used    atomic.Uint64
 	total   uint64
+	files   uint64
 	release chan struct{}
 }
 
@@ -57,7 +61,7 @@ func (f *statsFiler) Statistics(ctx context.Context, req *filer_pb.StatisticsReq
 			return nil, ctx.Err()
 		}
 	}
-	return &filer_pb.StatisticsResponse{TotalSize: f.total}, nil
+	return &filer_pb.StatisticsResponse{TotalSize: f.total, UsedSize: f.used.Load(), FileCount: f.files}, nil
 }
 
 func statfsBlocks(t *testing.T, wfs *WFS) uint64 {
@@ -112,5 +116,95 @@ func TestStatFsDoesNotWaitForASlowFiler(t *testing.T) {
 	}
 	if calls := filer.calls.Load(); calls != 1 {
 		t.Fatalf("%d stats requests reached the filer, want 1", calls)
+	}
+}
+
+// The first statfs, held behind the startup quota poll, answers from that
+// poll's stats instead of waiting for its own.
+func TestStatFsTakesTheQuotaPollSnapshot(t *testing.T) {
+	f := &statsFiler{total: 1 << 30, release: make(chan struct{})}
+	defer close(f.release)
+	w := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, w, f)
+	w.option.Quota = 4 << 20
+	w.stats.poll.Lock()
+	var unlockPoll sync.Once
+	t.Cleanup(func() { unlockPoll.Do(w.stats.poll.Unlock) })
+	cancel := make(chan struct{})
+	t.Cleanup(func() { close(cancel) })
+	answered := make(chan uint64, 1)
+	go func() {
+		var out fuse.StatfsOut
+		w.StatFs(cancel, &fuse.InHeader{}, &out)
+		answered <- out.Blocks
+	}()
+	waitUntil(t, "statfs to wait for the first stats", func() bool {
+		w.stats.Lock()
+		defer w.stats.Unlock()
+		return w.stats.lastChecked != 0
+	})
+	w.quotaMu.Lock()
+	w.installQuotaStats(&filer_pb.StatisticsResponse{TotalSize: 1 << 20}, time.Now(), 0)
+	w.quotaMu.Unlock()
+	unlockPoll.Do(w.stats.poll.Unlock)
+	select {
+	case blocks := <-answered:
+		if blocks != (1<<20)/blockSize {
+			t.Fatalf("statfs reported %d blocks, want the quota poll's %d", blocks, (1<<20)/blockSize)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("statfs waited for its own poll after the quota poll installed stats")
+	}
+}
+
+type refusingStatsFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	calls atomic.Int32
+	fail  chan struct{}
+	hold  chan struct{}
+}
+
+func (f *refusingStatsFiler) Statistics(ctx context.Context, _ *filer_pb.StatisticsRequest) (*filer_pb.StatisticsResponse, error) {
+	wait := f.hold
+	if f.calls.Add(1) == 1 {
+		wait = f.fail
+	}
+	select {
+	case <-wait:
+	case <-ctx.Done():
+	}
+	return nil, errors.New("statistics refused")
+}
+
+// When the startup quota poll fails, the first statfs answers from the last
+// known stats instead of waiting for a poll of its own.
+func TestStatFsSharesAFailedQuotaPoll(t *testing.T) {
+	f := &refusingStatsFiler{fail: make(chan struct{}), hold: make(chan struct{})}
+	defer close(f.hold)
+	w := newPagingWFS(t, util.FullPath("/"), nil, 0)
+	startFakeFiler(t, w, f)
+	w.option.Quota = 4 << 20
+	go w.checkQuotaOnce()
+	waitUntil(t, "the quota poll to reach the filer", func() bool { return f.calls.Load() > 0 })
+	cancel := make(chan struct{})
+	t.Cleanup(func() { close(cancel) })
+	answered := make(chan fuse.Status, 1)
+	go func() {
+		var out fuse.StatfsOut
+		answered <- w.StatFs(cancel, &fuse.InHeader{}, &out)
+	}()
+	waitUntil(t, "statfs to wait for the first stats", func() bool {
+		w.stats.Lock()
+		defer w.stats.Unlock()
+		return w.stats.lastChecked != 0
+	})
+	close(f.fail)
+	select {
+	case st := <-answered:
+		if st != fuse.OK {
+			t.Fatalf("statfs: %v", st)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("statfs waited for its own poll after the quota poll failed")
 	}
 }

@@ -2,6 +2,7 @@ package mount
 
 import (
 	"fmt"
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"slices"
 	"sync/atomic"
 
@@ -34,6 +35,7 @@ import (
 //	                            current base; empty of failed-flush folds, sent chunks and sent
 //	                            entries. grew does not cross: a truncate makes the handle dirty,
 //	                            and a dirty handle does not cross (an unlinked file's never flushes).
+//	sseStage, sseWriteErr       empty: local encrypted pages and failed sequences cannot cross.
 //	dirtyMetadata, dirtyContent, pendingAppend, pendingAppendOffset
 //	                            cross, but only an unlinked file's handle may carry them set: its
 //	                            flushes are skipped, so it stays dirty for good and its entry, with
@@ -65,6 +67,8 @@ func (fh *FileHandle) handoverBlocker() string {
 		return fmt.Sprintf("%s: dirty pages or uploads in flight", name)
 	case fh.appendUnsettled:
 		return fmt.Sprintf("%s: an append of unknown outcome is not settled", name)
+	case fh.sseStage != nil || fh.sseWriteErr != fuse.OK:
+		return fmt.Sprintf("%s: unflushed SSE-S3 state", name)
 	case fh.isDeleted:
 		// Never published again; its dirty flags cross as they are.
 	case fh.unpublishedCreate():

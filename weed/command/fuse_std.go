@@ -238,6 +238,14 @@ func runFuse(cmd *Command, args []string) bool {
 			} else {
 				panic(fmt.Errorf("sseS3Read: %s", err))
 			}
+		case "sseS3Write":
+			parsed, err := strconv.ParseBool(parameter.value)
+			if err != nil {
+				panic(fmt.Errorf("sseS3Write: %s", err))
+			}
+			mountOptions.sseS3Write = &parsed
+		case "sseS3Write.endpoint":
+			mountOptions.sseS3WriteEndpoint = &parameter.value
 		case "sseS3Read.endpoint":
 			mountOptions.sseS3ReadEndpoint = &parameter.value
 		case "map.uid":
@@ -335,10 +343,18 @@ func runFuse(cmd *Command, args []string) bool {
 	if err := checkIdmap(runtime.GOOS, *mountOptions.idmap, *mountOptions.defaultPermissions); err != nil {
 		panic(err)
 	}
-	// The child checks it as well, but by then the parent only waits for
-	// its signal, so a bad value has to fail here.
+	// The child checks it as well, but its output is discarded, so a bad
+	// value has to fail here with a readable error.
 	if _, err := parseCacheMinFreeSpace(&mountOptions); err != nil {
 		panic(err)
+	}
+	if err := checkSSES3Write(runtime.GOOS, &mountOptions); err != nil {
+		panic(err)
+	}
+	if *mountOptions.sseS3Write {
+		if err := mount.CheckSSES3WriteEndpoint(*mountOptions.sseS3WriteEndpoint); err != nil {
+			panic(err)
+		}
 	}
 	if *mountOptions.sseS3Read {
 		if err := mount.CheckSSES3ReadEndpoint(*mountOptions.sseS3ReadEndpoint); err != nil {
@@ -348,7 +364,7 @@ func runFuse(cmd *Command, args []string) bool {
 
 	util_http.InitGlobalHttpClient()
 
-	// the master start the child, release it then finish himself
+	// the master starts the child and exits once the child mounted or failed
 	if masterProcess {
 		arg0, err := os.Executable()
 		if err != nil {
@@ -371,16 +387,8 @@ func runFuse(cmd *Command, args []string) bool {
 			panic(fmt.Errorf("master process can not start child process: %s", err))
 		}
 
-		err = child.Release()
-
-		if err != nil {
-			panic(fmt.Errorf("master process can not release child process: %s", err))
-		}
-
-		select {
-		case <-c:
-			return true
-		}
+		SetCommandExitStatus(waitForMountChild(c, child))
+		return true
 	}
 
 	if fusermountPath != "" {
@@ -397,4 +405,32 @@ func runFuse(cmd *Command, args []string) bool {
 
 	// just call "weed mount" command
 	return runMount(cmdMount, []string{})
+}
+
+// waitForMountChild returns 0 once the child signals that the mount is ready,
+// or a non-zero exit status when the child exits before that.
+func waitForMountChild(ready <-chan os.Signal, child *os.Process) int {
+	exited := make(chan int, 1)
+	go func() {
+		state, err := child.Wait()
+		if err != nil || state.ExitCode() <= 0 {
+			exited <- 1
+			return
+		}
+		exited <- state.ExitCode()
+	}()
+
+	select {
+	case <-ready:
+		return 0
+	case status := <-exited:
+		// the ready signal may still be in flight when the child exits right after sending it
+		select {
+		case <-ready:
+			return 0
+		case <-time.After(time.Second):
+		}
+		fmt.Fprintf(os.Stderr, "mount process %d exited before the mount was ready\n", child.Pid)
+		return status
+	}
 }

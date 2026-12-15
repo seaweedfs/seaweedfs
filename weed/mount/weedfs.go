@@ -95,6 +95,7 @@ type Option struct {
 
 	VolumeServerAccess   string // how to access volume servers
 	SSES3Reader          *SSES3Reader
+	SSES3CSIWrite        bool
 	Cipher               bool // whether encrypt data on volume server
 	UidGidMapper         *meta_cache.UidGidMapper
 	IncludeSystemEntries bool
@@ -209,6 +210,10 @@ type WFS struct {
 	fhMap                 *FileHandleToInode
 	dhMap                 *DirectoryHandleToInode
 	fuseServer            *fuse.Server
+	quotaMu               sync.Mutex
+	ssePendingQuota       int64 // growth reserved by dirty handles
+	ssePublishedQuota     int64 // growth published but not yet in the statistics
+	ssePublished          []ssePublication
 	IsOverQuota           bool
 	accessReporter        *accessReporter // nil unless -accessReport
 	// Handle lock nesting order is defined at FileHandle.entryLock.
@@ -1547,6 +1552,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 			detached = wfs.inodeToPath.RemovePathOf(inode, filePath)
 			fh.isDeleted = true
 			fh.deleteEpoch++
+			wfs.dropNameLease(fh)
 		}
 		if !fh.dirtyMetadata {
 			fh.dirtyPages.Destroy()
@@ -1571,6 +1577,30 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 	// A dirty handle replays its own changes onto the peer's entry, keeping
 	// its pages. An unmergeable change or a replaced file keeps the writes;
 	// the flush reports the conflict.
+	if stage := fh.sseStage; stage != nil && !replacedByAnotherFile(candidate, stage.base) {
+		// A metadata-only event must not erase local bytes or change their size.
+		if sameContentFile(candidate, stage.base) && sameEntryContent(candidate, stage.base) && candidate.CommitTsNs > stage.base.CommitTsNs {
+			oldBase := stage.base.GetAttributes()
+			mtimeChanged := candidate.Attributes.Mtime != oldBase.GetMtime() || candidate.Attributes.MtimeNs != oldBase.GetMtimeNs()
+			stage.base = proto.Clone(candidate).(*filer_pb.Entry)
+			fh.baseEntry.Store(stage.base)
+			fh.entry.Lock()
+			old := fh.entry.Entry.Attributes
+			if stage.dirty {
+				candidate.Attributes.FileSize = uint64(stage.data.size)
+			}
+			if !mtimeChanged {
+				candidate.Attributes.Mtime, candidate.Attributes.MtimeNs = old.Mtime, old.MtimeNs
+			} else {
+				stage.mtime = ""
+			}
+			clearSSEPublishedPrivileges(candidate)
+			fh.entry.Entry = candidate
+			fh.entry.Unlock()
+			fh.advanceEntryVersion(candidateTsNs, 0)
+		}
+		return
+	}
 	if fh.dirtyMetadata && base != nil {
 		if sameContentFile(candidate, base) && fh.mergePeerContent(candidate, base) {
 			fh.adoptPeerBase(proto.Clone(candidate).(*filer_pb.Entry))
@@ -1604,6 +1634,7 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 		detached = true
 		fh.isDeleted = true
 		fh.deleteEpoch++
+		wfs.dropNameLease(fh)
 		fh.advanceEntryVersion(candidateTsNs, 0)
 		return
 	}
