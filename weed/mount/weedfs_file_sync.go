@@ -309,7 +309,13 @@ func overQuotaCutFrom(ctx context.Context) *overQuotaCut {
 // pending reports whether no write reached fh since the cut and no fallocate
 // grew it.
 func (c *overQuotaCut) pending(fh *FileHandle) bool {
-	return c != nil && fh.pageWrites.Load() == c.writes && filer.FileSize(fh.GetEntry().GetEntry()) <= c.size && !fh.dirtyPages.HasPendingUploads()
+	if c == nil || fh.pageWrites.Load() != c.writes {
+		return false
+	}
+	fh.entry.RLock()
+	size := filer.FileSize(fh.entry.Entry)
+	fh.entry.RUnlock()
+	return size <= c.size && !fh.dirtyPages.HasPendingUploads()
 }
 
 var errFlushOverQuota = errors.New("a truncate made over quota: more than the cut to store")
