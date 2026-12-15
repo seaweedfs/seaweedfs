@@ -67,7 +67,7 @@ func (s *onRequestTxnStore) BeginTransaction(ctx context.Context) (context.Conte
 func (s *onRequestTxnStore) CommitTransaction(ctx context.Context) error {
 	if txn := onRequestTxnOf(ctx); txn != nil && txn.aborted.Load() {
 		clear(txnWrites(ctx))
-		return errors.New("commit unexpectedly resulted in rollback")
+		return fmt.Errorf("%w: the database refused a write of the transaction", filer.ErrTransactionConflict)
 	}
 	written := slices.Collect(maps.Keys(txnWrites(ctx)))
 	s.commitMu.Lock()
@@ -307,9 +307,9 @@ func TestConditionRefusedInTheTransactionIsReplayed(t *testing.T) {
 	}
 }
 
-// A PUT that commits nothing, because the store kept refusing it or its commit
-// has an unknown outcome, answers an error that decides nothing: it sends no
-// event, deletes no chunks, and a retry of the request runs it again.
+// A PUT that commits nothing, because the store kept refusing it, answers an
+// error that decides nothing: it sends no event, deletes no chunks, and a retry
+// of the request runs it again.
 func TestConditionalPutWithoutACommitIsNotRecorded(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -325,15 +325,6 @@ func TestConditionalPutWithoutACommitIsNotRecorded(t *testing.T) {
 				}
 			}
 		}, entryUpdateAttempts},
-		{"commit outcome unknown", func(t *testing.T) (*FilerServer, *versionedTxnStore, *captureQueue, func(bool)) {
-			a, _, store, queue := twoFilersOnOneStore(t)
-			return a, store, queue, func(refused bool) {
-				store.refuse = nil
-				if refused {
-					store.refuse = func(int) error { return errors.New("commit result undetermined") }
-				}
-			}
-		}, 1},
 		{"write refused every time", func(t *testing.T) (*FilerServer, *versionedTxnStore, *captureQueue, func(bool)) {
 			a, _, store, queue := twoFilersOnRequest(t)
 			return a, store.versionedTxnStore, queue, func(refused bool) { store.refuseWrite = refused }
@@ -365,6 +356,39 @@ func TestConditionalPutWithoutACommitIsNotRecorded(t *testing.T) {
 			checkChunk(t, store.txnRenameStore, "/ckpt/run/f", updatedChunk)
 		})
 	}
+}
+
+// A PUT whose commit has an unknown outcome may have been stored, so it fails
+// its mutation and a retry of the request replays that rather than writing the
+// PUT again over whatever replaced it since.
+func TestConditionalPutWhoseCommitIsUnknownIsReplayed(t *testing.T) {
+	a, _, store, queue := twoFilersOnOneStore(t)
+	base := fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
+	store.entries["/ckpt/run/f"] = base
+	store.refuse = func(int) error { return errors.New("commit result undetermined") }
+	put := func() (*filer_pb.ObjectTransactionResponse, error) {
+		return a.ObjectTransaction(context.Background(), putOfF("a", &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_EXISTS}, updatedChunk))
+	}
+
+	resp, err := put()
+
+	if err != nil || resp.Error == "" || resp.FailedMutation == nil || *resp.FailedMutation != 0 {
+		t.Fatalf("ObjectTransaction: %v %v, want mutation 0 failed", err, resp)
+	}
+	checkDeletions(t, a.filer)
+	checkEvents(t, queue)
+	checkNoStampInFlight(t, a)
+
+	store.refuse = nil
+	replayed, err := put()
+
+	if err != nil || replayed.Error != resp.Error || replayed.FailedMutation == nil || *replayed.FailedMutation != 0 {
+		t.Fatalf("retry: %v %v, want the recorded failure %q", err, replayed, resp.Error)
+	}
+	if commits := store.commitCount(); commits != 1 {
+		t.Fatalf("%d commits tried, want only the first", commits)
+	}
+	checkChunk(t, store.txnRenameStore, "/ckpt/run/f", storedChunk)
 }
 
 // A PUT that cannot be stored fails its mutation, as before the transaction:

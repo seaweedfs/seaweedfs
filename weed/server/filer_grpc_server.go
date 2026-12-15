@@ -404,7 +404,7 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 	ctx, eventSink := filer.WithMetadataEventSink(ctx)
 	var createErr error
 	if transactional {
-		createErr = fs.createEntryInTransaction(ctx, req, newEntry, existing, so.MaxFileNameLength)
+		_, createErr = fs.createEntryInTransaction(ctx, req, newEntry, existing, so.MaxFileNameLength)
 	} else {
 		createErr = fs.filer.CreateEntry(ctx, newEntry, existing, req.OExcl, req.IsFromOtherCluster, req.Signatures, req.SkipCheckParentDirectory, so.MaxFileNameLength)
 	}
@@ -433,7 +433,8 @@ func (fs *FilerServer) applyCreateEntry(ctx context.Context, req *filer_pb.Creat
 // instead of being overwritten. existing is the entry the caller checked; a
 // create that keeps its manifests or was scope-checked against it is taken
 // only over that same entry. Events and chunk deletion wait for the commit.
-func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_pb.CreateEntryRequest, newEntry, existing *filer.Entry, maxFilenameLength uint32) error {
+// On error, uncertain is true if the commit's outcome is unknown.
+func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_pb.CreateEntryRequest, newEntry, existing *filer.Entry, maxFilenameLength uint32) (uncertain bool, err error) {
 	keepsManifests := mayReuseManifests(existing, req.Entry) && len(req.Entry.GetChunks()) >= filer.SmallChunkManifestBatch
 	var observed *filer_pb.WriteCondition_Clause
 	if scopeKeepOnly(ctx) || keepsManifests {
@@ -497,7 +498,7 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 		stamp = newEntry.CommitTsNs
 		return nil
 	}
-	uncertain, err := fs.runEntryTransaction(ctx, newEntry.FullPath, attempt)
+	uncertain, err = fs.runEntryTransaction(ctx, newEntry.FullPath, attempt)
 	var expired *filer.ExpiredEntryError
 	for expiries := 1; errors.As(err, &expired) && expiries < entryUpdateAttempts; expiries++ {
 		if _, findErr := fs.filer.FindEntry(ctx, expired.Path); findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
@@ -516,17 +517,17 @@ func (fs *FilerServer) createEntryInTransaction(ctx context.Context, req *filer_
 			}
 			fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(newEntry.GetChunks(), kept))
 		}
-		return err
+		return uncertain, err
 	}
 	if stamp == 0 { // CreateEntry leaves the root unwritten
-		return nil
+		return false, nil
 	}
 	for _, parent := range parents {
 		fs.filer.NotifyUpdateEvent(ctx, nil, parent, false, req.IsFromOtherCluster, nil)
 	}
 	fs.filer.NotifyUpdateEvent(ctx, replaced, newEntry, true, req.IsFromOtherCluster, req.Signatures)
 	fs.filer.DeleteChunksIfNotNew(ctx, replaced, newEntry)
-	return nil
+	return false, nil
 }
 
 // filerErrorCode maps a filer error to its proto code so a client can match it
@@ -799,9 +800,9 @@ func conditionedPut(req *filer_pb.ObjectTransactionRequest) *filer_pb.ObjectMuta
 // on as a routed create does: the condition is checked again in the store
 // transaction that writes the entry, so another filer's write committed since
 // the check fails the condition instead of being overwritten. A failed
-// condition answers as the check before the transaction does. An error means
-// nothing was decided: no commit, an exhausted conflict retry, or a commit
-// whose outcome is unknown.
+// condition answers as the check before the transaction does. A commit whose
+// outcome is unknown fails the mutation, so that a replay does not write the
+// PUT again; an error means nothing was committed.
 func (fs *FilerServer) putInTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest, put *filer_pb.ObjectMutation) (*filer_pb.ObjectTransactionResponse, error) {
 	newEntry := filer.FromPbEntry(put.Directory, put.Entry)
 	so, err := fs.applyStorageDefaultsToEntry(ctx, newEntry)
@@ -820,14 +821,14 @@ func (fs *FilerServer) putInTransaction(ctx context.Context, req *filer_pb.Objec
 	}
 	// Held to the condition alone: the caller prepared the chunks, so none of
 	// the checked entry's manifests are kept.
-	err = fs.createEntryInTransaction(ctx, create, newEntry, nil, so.MaxFileNameLength)
+	uncertain, err := fs.createEntryInTransaction(ctx, create, newEntry, nil, so.MaxFileNameLength)
 	switch {
 	case err == nil:
 		return &filer_pb.ObjectTransactionResponse{LogTsNs: fs.filer.LogFenceTsNs()}, nil
 	case errors.Is(err, filer_pb.ErrPreconditionFailed):
 		glog.V(3).InfofCtx(ctx, "ObjectTransaction %s: precondition failed in the transaction: %v", req.LockKey, err)
 		return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
-	case filerErrorCode(err) != filer_pb.FilerError_OK:
+	case uncertain || filerErrorCode(err) != filer_pb.FilerError_OK:
 		glog.V(2).InfofCtx(ctx, "ObjectTransaction %s mutation 0 (%v): %v", req.LockKey, put.Type, err)
 		return failedMutation(0, err), nil
 	}
