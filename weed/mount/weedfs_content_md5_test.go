@@ -127,6 +127,16 @@ func TestContentDigestClearRacesGetXAttr(t *testing.T) {
 	requireContentDigestsCleared(t, fh.GetEntry().GetEntry())
 }
 
+// A write after a resize drops the ETag the resize stored.
+func TestWriteDropsResizedETag(t *testing.T) {
+	wfs, fh := openHandleWithMd5(t, 10)
+	filer.ResetResizedDigest(fh.GetEntry().GetEntry())
+	require.Contains(t, fh.GetEntry().GetEntry().Extended, s3_constants.ExtETagKey)
+	_, status := wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh.fh), Offset: 2, Size: 3}, []byte("abc"))
+	require.Equal(t, fuse.OK, status)
+	requireContentDigestsCleared(t, fh.GetEntry().GetEntry())
+}
+
 func TestTruncateClearsMd5(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -171,6 +181,12 @@ func TestTruncateClearsMd5(t *testing.T) {
 			if tc.keepMd5 {
 				requireContentDigestsKept(t, fake.entry)
 			} else {
+				if tc.size != 0 {
+					// the cut or padded chunks still name the bytes before
+					etag := string(fake.entry.Extended[s3_constants.ExtETagKey])
+					require.Regexp(t, `^[0-9a-f]{32}-\d+$`, etag)
+					delete(fake.entry.Extended, s3_constants.ExtETagKey)
+				}
 				requireContentDigestsCleared(t, fake.entry)
 			}
 		})
