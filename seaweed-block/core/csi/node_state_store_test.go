@@ -186,6 +186,9 @@ func TestNodeStateStoreARecordOwnsItsStagingPath(t *testing.T) {
 	if _, err := st.volumeAtStagingPath("/staging/free"); err == nil {
 		t.Fatal("an unreadable record was skipped when looking for a path's owner")
 	}
+	if _, err := st.volumeAtStagingPath(v2.StagingPath); err == nil {
+		t.Fatal("an unreadable record after the path's owner was skipped")
+	}
 }
 
 func TestNodeStateStoreComparesCleanStagingPaths(t *testing.T) {

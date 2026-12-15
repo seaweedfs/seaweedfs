@@ -609,6 +609,16 @@ func TestAFreshStageRefusesBeforeAttachingWhenItsRecordCannotBeWritten(t *testin
 			}
 			return ns
 		}},
+		{"own record usable, a later one unusable", func(t *testing.T, mi *mockISCSIUtil, mn *mockNVMeUtil, mm *mockMountUtil, staging string) *NodeServer {
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
+			if err := ns.state.write(nodeRecord{VolumeID: "v1", Transport: transportNVMe, Target: stateV1NQN, StagingPath: staging, ReplicationFactor: "1"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(ns.state.path("v2"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return ns
+		}},
 		{"staging path recorded for another volume", func(t *testing.T, mi *mockISCSIUtil, mn *mockNVMeUtil, mm *mockMountUtil, staging string) *NodeServer {
 			ns := newStateNode(t, privateDir(t), mi, mn, mm)
 			if err := ns.state.write(nodeRecord{VolumeID: "v2", Transport: transportNVMe, Target: stateV2NQN, StagingPath: staging, ReplicationFactor: "1"}); err != nil {
