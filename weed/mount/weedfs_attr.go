@@ -377,15 +377,15 @@ func (wfs *WFS) resizeEntry(ctx context.Context, inode uint64, path util.FullPat
 	entry.Attributes.Mtime = truncNow.Unix()
 	entry.Attributes.MtimeNs = int32(truncNow.Nanosecond())
 	entry.Attributes.FileSize = size
-	if size != oldFileSize {
-		filer.ResetResizedDigest(entry)
-	}
 	if size == 0 {
 		entry.MarkRemoteCut()
 		entry.ClearSSE()
 		if fh != nil {
 			fh.entry.sseCheck = sync.Once{}
 		}
+	}
+	if size != oldFileSize {
+		filer.ResetResizedDigest(entry)
 	}
 	if size > oldFileSize {
 		grown = size - oldFileSize

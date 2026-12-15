@@ -6,6 +6,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/stretchr/testify/require"
@@ -153,16 +154,21 @@ func TestTruncateClearsMd5(t *testing.T) {
 		size    uint64
 		keepMd5 bool
 		oTrunc  bool
+		remote  bool
 	}{
 		{name: "shorter", size: 300},
 		{name: "longer", size: 4096},
 		{name: "same size", size: 768, keepMd5: true},
 		{name: "open with O_TRUNC", size: 0, oTrunc: true},
+		{name: "to zero, remote copy ahead of the clock", size: 0, remote: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
 			current := attributeAppendEntry(3)
 			stampContentDigests(current)
+			if tc.remote {
+				current.RemoteEntry = &filer_pb.RemoteEntry{RemoteMtime: time.Now().Add(time.Hour).Unix(), RemoteSize: 768}
+			}
 			fake := &attributeCASFiler{entry: proto.Clone(current).(*filer_pb.Entry)}
 			startFakeFiler(t, wfs, fake)
 			path := util.FullPath("/dir/file")
