@@ -24,6 +24,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -149,6 +150,125 @@ func TestMountedSSES3Write(t *testing.T) {
 				t.Fatalf("FUSE or S3 returned different data; source SHA-256 %x", want)
 			}
 		})
+	}
+}
+
+// Run only on an explicitly opted-in, disposable Linux mount. The Filer
+// and gateway are independent observers of the actual filesystem writes.
+func TestMountedSSES3IncrementalWrite(t *testing.T) {
+	if os.Getenv("WEED_TEST_S3_INCREMENTAL") != "1" {
+		t.Skip("requires -sseS3Write.incremental")
+	}
+	dir, addr := os.Getenv("WEED_TEST_MOUNT_DIR"), os.Getenv("WEED_TEST_FILER")
+	bucket, prefix, endpoint := os.Getenv("WEED_TEST_S3_BUCKET"), os.Getenv("WEED_TEST_S3_PREFIX"), os.Getenv("WEED_TEST_S3_ENDPOINT")
+	if dir == "" || addr == "" || bucket == "" || prefix == "" || endpoint == "" {
+		t.Fatal("missing disposable mount, Filer or S3 settings")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	f, err := os.CreateTemp(dir, "incremental-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Remove(f.Name()); err != nil {
+			t.Error(err)
+		}
+	}()
+	defer f.Close()
+	key := path.Join(prefix, filepath.Base(f.Name()))
+	wfs, _ := newCreateTestWFS(t)
+	wfs.option.FilerAddresses = []pb.ServerAddress{pb.ServerAddress(addr)}
+	lookup := func() []*filer_pb.FileChunk {
+		t.Helper()
+		entry, _, err := wfs.lookupFilerEntry(ctx, util.FullPath(path.Join("/buckets", bucket, key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range entry.Chunks {
+			if c.SseType != filer_pb.SSEType_SSE_S3 || len(c.SseMetadata) == 0 || c.IsChunkManifest {
+				t.Fatal("expected flat SSE-S3 chunks")
+			}
+		}
+		return entry.Chunks
+	}
+	body := make([]byte, 17<<20+33)
+	rand.Read(body)
+	syncWrite := func(b []byte, off int64) {
+		t.Helper()
+		if _, err := f.WriteAt(b, off); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Sync(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncWrite(body, 0)
+	before := lookup()
+	if len(before) < 3 || before[1].Size < 8192 {
+		t.Fatal("use -filer.maxMB=4 or 8")
+	}
+	start := before[1].Offset + 123
+	rand.Read(body[start : start+4096])
+	syncWrite(body[start:start+4096], start)
+	edited := lookup()
+	if len(edited) != len(before) {
+		t.Fatal("edit changed chunk count")
+	}
+	for i, c := range before {
+		if (c.GetFileIdString() != edited[i].GetFileIdString()) != (i == 1) {
+			t.Fatalf("wrong file ID change at chunk %d", i)
+		}
+	}
+	tail := make([]byte, 1<<20)
+	rand.Read(tail)
+	syncWrite(tail, int64(len(body)))
+	body = append(body, tail...)
+	appended := lookup()
+	if len(appended) != len(edited)+1 {
+		t.Fatal("expected a single new chunk")
+	}
+	for i, c := range edited {
+		if c.GetFileIdString() != appended[i].GetFileIdString() {
+			t.Fatalf("append replaced chunk %d", i)
+		}
+	}
+	// The first 63 small appends should fold into a single 4 MiB tail
+	// with the 64th. All previous file IDs must survive the fold.
+	block := make([]byte, 64<<10)
+	for range 64 {
+		rand.Read(block)
+		syncWrite(block, int64(len(body)))
+		body = append(body, block...)
+	}
+	folded := lookup()
+	if len(folded) != len(appended)+1 || folded[len(appended)].Size != 4<<20 {
+		t.Fatal("small append tail was not coalesced")
+	}
+	for i, c := range appended {
+		if c.GetFileIdString() != folded[i].GetFileIdString() {
+			t.Fatalf("tail coalescing replaced chunk %d", i)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	expected := sha256.Sum256(body)
+	if local, err := os.ReadFile(f.Name()); err != nil || sha256.Sum256(local) != expected {
+		t.Fatalf("mount SHA-256 mismatch: %v", err)
+	}
+	client, _, err := gatewayReader(t, "/buckets/"+bucket, endpoint).gatewayClient(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: &key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, res.Body); err != nil || !bytes.Equal(h.Sum(nil), expected[:]) || res.ServerSideEncryption != types.ServerSideEncryptionAes256 {
+		t.Fatalf("gateway SHA-256 or encryption mismatch: %v", err)
 	}
 }
 

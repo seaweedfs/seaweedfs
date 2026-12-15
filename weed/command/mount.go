@@ -41,6 +41,7 @@ type MountOptions struct {
 	sseS3Read            *bool
 	sseS3ReadEndpoint    *string
 	sseS3Write           *bool
+	sseS3Incremental     *bool
 	sseS3WriteEndpoint   *string
 	uidMap               *string
 	gidMap               *string
@@ -141,6 +142,7 @@ func init() {
 	mountOptions.sseS3Read = cmdMount.Flag.Bool("sseS3Read", false, "read SSE-S3 objects through the S3 gateway set by -sseS3Read.endpoint using the mount user's AWS credentials (single-user, read-only bucket mount)")
 	mountOptions.sseS3ReadEndpoint = cmdMount.Flag.String("sseS3Read.endpoint", "", "URL of the S3 gateway -sseS3Read sends its signed requests to, e.g. https://s3.internal:8333; required with -sseS3Read")
 	mountOptions.sseS3Write = cmdMount.Flag.Bool("sseS3Write", false, "read and write SSE-S3 files through -sseS3Write.endpoint (Linux only, experimental, up to 5 GiB)")
+	mountOptions.sseS3Incremental = cmdMount.Flag.Bool("sseS3Write.incremental", false, "reuse unchanged SSE-S3 chunks on eligible -sseS3Write updates (requires a supporting gateway and GetObject)")
 	mountOptions.sseS3WriteEndpoint = cmdMount.Flag.String("sseS3Write.endpoint", "", "HTTPS gateway for signed reads and writes with -sseS3Write")
 	mountOptions.uidMap = cmdMount.Flag.String("map.uid", "", "map local uid to uid on filer, comma-separated <local_uid>:<filer_uid>")
 	mountOptions.gidMap = cmdMount.Flag.String("map.gid", "", "map local gid to gid on filer, comma-separated <local_gid>:<filer_gid>")

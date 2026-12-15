@@ -39,8 +39,8 @@ regular files are supported; existing SSE-KMS and SSE-C objects are refused.
 
 Dirty data is staged in an unlinked temporary file in the mount's write cache.
 The file contains authenticated encrypted pages with a per-handle key held in
-memory. Sparse holes require no pages, but a partial edit or truncation of a
-published file stages all of its retained bytes, zero ranges included. Each
+memory. Sparse holes require no pages. By default a partial edit or truncation
+stages all retained bytes of a published file, including zero ranges. Each
 modified 64 KiB page may occupy two ciphertext slots during overwrite. Reserve
 cache space accordingly. A single conditional gateway upload publishes the
 whole file on flush, fsync or close. A flush that fails with a 5xx, a transport
@@ -72,19 +72,86 @@ remote client never sent. Direct I/O also limits shared writable mappings.
 The gateway requests synchronous chunk and metadata writes. Crash durability
 depends on the backing stores implementing those requests.
 
-If initial publication fails, cleanup compares the original placeholder revision
-and deletes it in one Filer transaction. A changed entry survives. If the Filer
-cannot confirm the revision or authorize the transaction, the placeholder may
-remain. NFS export, writeback cache and `-ttl` are unsupported. File names that
+Create publishes an encrypted empty file before the first data write. If
+that write fails, retryable data stays available until the last descriptor
+closes. If the final flush also fails, the mount removes the empty file
+only if it still matches the exact revision acknowledged at creation.
+FUSE can deliver the final release after close returns. An intentional
+empty file, an existing file opened for writing and a replacement survive.
+The rollback revision belongs to the creating process. A live mount
+handover is refused while the new empty file is still awaiting its first
+data publication or close. Retry the handover after the file is synced
+with data or closed.
+
+Both this cleanup and rollback of a failed initial publication compare and
+delete in one Filer transaction. If the Filer cannot confirm the revision
+or authorize the transaction, the placeholder may remain. NFS export,
+writeback cache and `-ttl` are unsupported. File names that
 contain `\` cannot be written: creating, writing or truncating one fails before
 any bytes are staged, because the mount cannot tell whether the gateway keeps
 `\` literally (`-allowBackslashInKey`). Such files can still be read. CSI
 validation uses a test mount wrapper to supply flags and credentials.
 
 For a new file written sequentially and synced once, staging, checksumming and
-the gateway upload each process the file a constant number of times. Each
-additional fsync of dirty data publishes another full object. Calling fsync
-after every small append to a growing file can transfer quadratic total bytes.
+the gateway upload each process the file a constant number of times. By
+default each additional fsync of dirty data publishes another full object.
+Calling fsync after every small append can transfer quadratic total bytes.
+
+## Incremental updates
+
+Add `-sseS3Write.incremental` to the Linux `-sseS3Write` mount after upgrading
+the gateway. The option is off by default. It requires the Filer's collection
+and no-TTL checks. Use a prefix without a TTL. The caller needs both GetObject
+and PutObject for a partial publication, including an append. The 5 GiB file
+limit, kernel permission checks, quota reservations and conditional commit
+rules still apply.
+
+A full publication opts in with `weed-mount-ranges=full`. The gateway records
+a digest of the verified collection and ordered file IDs, offsets and lengths.
+Existing files without this marker, including files uploaded through ordinary
+S3 PUT, need one full publication before they can reuse chunks. A changed
+collection or a copy to new file IDs invalidates the marker. A gateway that
+does not understand the query refuses the request. Disable the option before
+downgrading the gateway.
+
+On the first partial edit to a chunk the mount reads that chunk with a
+single conditional S3 Range GET, streaming the response into encrypted
+pages. A complete overwrite of a chunk needs no read of its previous bytes.
+Reads through a dirty handle combine staged bytes with conditional reads of
+the original revision. Before unlink, replacement by rename, or resize, the
+mount fills in the missing bytes needed by open handles.
+
+A pure append usually sends only new bytes. To keep long runs of small
+chunks below the manifest threshold, the mount occasionally folds up to
+64 chunks into a tail of at most 4 MiB. Smaller groups carry into larger
+size classes. For example, syncing after each 64 KiB append sends 63 small
+POSTs, then reads those 63 chunks in one GET and sends a 4 MiB POST.
+Subsequent folds leave the completed prefix in place. This bounds the
+payload per fold. Metadata processing and the full-upload fallbacks below
+still depend on the layout.
+
+The signed mount POST carries sorted half-open byte ranges, such as
+`weed-mount-ranges=4194304-8388608,12582912-16777216`, and their concatenated
+contents. Each range covers whole chunks and the last can extend past EOF.
+The gateway validates the boundaries, body length, checksum and original
+entry. It encrypts the packed stream with fresh key material and derives each
+chunk IV from its offset in that stream before assigning the final file
+offsets. The Filer compares the original entry under the path lock. Cleanup
+of rejected uploads only targets newly assigned file IDs. The Filer handles
+superseded chunks through its normal overwrite path.
+
+The request checksum covers just the transmitted bytes. A composite object
+has an opaque ETag and carries no full-object MD5 or S3 checksum. The ETag
+can change even when the plaintext is identical.
+
+The mount uses a full upload for truncation, unsupported or fragmented
+layouts, a range list over 2 KiB, a non-final split inside an AES block,
+or a layout approaching the Filer's manifest thresholds. A new TTL or a
+changed placement rule during a partial publication can cause the gateway
+to refuse it. Data transfer scales with changed chunks on the incremental
+path. Each sync still processes metadata for the complete chunk list.
+
+## Integration tests
 
 The integration tests accept a disposable mount in `WEED_TEST_MOUNT_DIR`, its
 Filer in `WEED_TEST_FILER`, the matching `WEED_TEST_S3_BUCKET` and
@@ -99,10 +166,16 @@ Keep `-defaultPermissions` enabled. The UID needs search permission on each
 parent and read permission on the gateway-created file. Do not change
 shared bucket permissions to run this test.
 
+For the incremental test, use `-filer.maxMB=4` or `8` and set
+`WEED_TEST_S3_INCREMENTAL=1` with the mount and gateway settings above.
+`TestMountedSSES3IncrementalWrite` checks file IDs after an edit and an
+append and a 64-append tail fold, then compares SHA-256 through the reopened file and S3 GET.
+
 Set `WEED_TEST_SSE_QUOTA_DIR` to a second writable SSE-S3 mount backed by
-a separate empty collection with `-collectionQuotaMB=4` for the failed
-middle-write test. It checks a quota failure followed by a write at a later
-offset, sync, close and a SHA-256 comparison after reopening.
+a separate empty collection with `-collectionQuotaMB=4`. The first-write
+test checks ENOSPC and waits for the new name to disappear. The middle-write
+test checks a quota failure followed by a write at a later offset, sync,
+close and a SHA-256 comparison with the committed bytes after reopening.
 
 ```sh
 go test -tags integration ./weed/mount -run '^TestMountedSSES3' -count=1
