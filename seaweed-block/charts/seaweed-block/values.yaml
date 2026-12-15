@@ -303,6 +303,9 @@ csiNode:
   kubeletPath: /var/lib/kubelet
   pluginPath: /var/lib/kubelet/plugins/block.csi.seaweedfs.com
   registrationPath: /var/lib/kubelet/plugins_registry
+  # Host directory for the node's records of staged volumes. It must persist
+  # across plugin restarts (a hostPath, never an emptyDir).
+  stateDir: /var/lib/sw-block-csi
   loadKernelModules: true
   # Refused with storageClass.replicationFactor > 1: unplanned failover may
   # lose completed unflushed writes silently.
