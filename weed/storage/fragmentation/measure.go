@@ -3,11 +3,13 @@ package fragmentation
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // Measure maps every live needle in idxPath onto the extents of datPath. A
@@ -37,7 +39,9 @@ func Measure(datPath, idxPath string) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	if replaced(dat) || replaced(idx) {
+	// The marker first: a compaction writes it before renaming .cpd over the
+	// .dat and clears it only after renaming .cpx over the .idx.
+	if util.FileExists(strings.TrimSuffix(datPath, ".dat")+".cpc") || replaced(dat) || replaced(idx) {
 		return nil, fmt.Errorf("%s or %s was replaced during the scan, as by a compaction; run again", datPath, idxPath)
 	}
 	merged := Merge(extents)

@@ -5,6 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 )
 
 func TestFileExtents(t *testing.T) {
@@ -76,5 +79,29 @@ func TestReplaced(t *testing.T) {
 	}
 	if !replaced(f) {
 		t.Fatal("a removed file is not reported")
+	}
+}
+
+func TestMeasurePendingCompactionSwap(t *testing.T) {
+	dir := t.TempDir()
+	dat, idx := filepath.Join(dir, "1.dat"), filepath.Join(dir, "1.idx")
+	sb := super_block.SuperBlock{Version: needle.GetCurrentVersion(), ReplicaPlacement: &super_block.ReplicaPlacement{}, Ttl: &needle.TTL{}}
+	if err := os.WriteFile(dat, sb.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(idx, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Measure(dat, idx); errors.Is(err, ErrUnsupported) {
+		t.Skip(err)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	// Between the .dat and .idx renames, or after a crash there.
+	if err := os.WriteFile(filepath.Join(dir, "1.cpc"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Measure(dat, idx); err == nil {
+		t.Fatal("measured a volume whose compaction swap is still pending")
 	}
 }
