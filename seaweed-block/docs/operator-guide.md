@@ -485,8 +485,8 @@ so such a rerun did not finish either.
 
 Replicated volumes (`replication_factor` above 1) are a preview in v1.x (v1.0 and v1.1.x). In the acknowledging modes (`sync-quorum`,
 `sync-all`) they keep acknowledged data. The default `best-effort` acknowledges a write with no replica, and a
-`best-effort` volume is not failed over automatically: blockmaster holds it, and only the operator's forced failover
-(`sw-block ops failover`) moves it, which may lose the writes acknowledged last.
+`best-effort` volume is not failed over automatically: blockmaster holds it, `sw-block ops failover` refuses it, and
+the volume waits for its primary to return.
 Under a writing guest a single fault can stop writes until an operator
 acts. The limits, as they show on a running system:
 
