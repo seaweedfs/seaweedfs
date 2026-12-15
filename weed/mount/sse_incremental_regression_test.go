@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"crypto/rand"
 	"fmt"
+	"net/http"
 	"syscall"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"google.golang.org/protobuf/proto"
 )
 
 // Count the bytes read from the signed HTTP requests after each sync.
@@ -264,4 +266,251 @@ func TestIncrementalSSES3MatchesFullWrite(t *testing.T) {
 		checkSSERead(t, w, in, want)
 		w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
 	}
+}
+
+// Start from a committed, eligible file so a successful first write really
+// uses the incremental path. A later offset must never hide a failed segment.
+func TestIncrementalSSES3FailedMiddleWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status fuse.Status
+	}{{"quota", fuse.Status(syscall.ENOSPC)}, {"staging", fuse.EIO}, {"range GET", fuse.EACCES}} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, f, g, fh, in := newSSEHandle(t)
+			w.option.SSES3Incremental = true
+			base := make([]byte, 3*sseStagePageSize)
+			rand.Read(base)
+			w.option.Quota = int64(len(base) + 1)
+			sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+			write := func(off int, data []byte) fuse.Status {
+				in.Offset, in.Size = uint64(off), uint32(len(data))
+				_, st := w.Write(nil, &in, data)
+				return st
+			}
+			if write(0, base) != fuse.OK || sync() != fuse.OK {
+				t.Fatal("seed failed")
+			}
+			path := fh.FullPath()
+			before, posts := f.stored(path), g.postCalls.Load()
+			if write(len(base), []byte{1}) != fuse.OK || fh.sseStage == nil || fh.sseStage.partial == nil {
+				t.Fatal("missing incremental stage")
+			}
+			off := len(base) + 1
+			switch tc.name {
+			case "staging":
+				off = len(base)
+				if err := fh.sseStage.data.file.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "range GET":
+				off = sseStagePageSize + 7
+				g.denyGET.Store(true)
+			}
+			if st := write(off, []byte{2}); st != tc.status {
+				t.Fatalf("middle write: %v, want %v", st, tc.status)
+			}
+			w.option.Quota *= 2
+			g.denyGET.Store(false)
+			later := write(len(base)+2, []byte{3})
+			synced := sync()
+			flushed := w.Flush(nil, &fuse.FlushIn{InHeader: in.InHeader, Fh: in.Fh})
+			if later != tc.status || synced != tc.status || flushed != tc.status {
+				t.Fatalf("lost middle error: write=%v fsync=%v flush=%v", later, synced, flushed)
+			}
+			checkSSERead(t, w, in, base)
+			w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+			if g.postCalls.Load() != posts || !proto.Equal(f.stored(path), before) || w.ssePendingQuota != 0 {
+				t.Fatal("aborted write published data, changed metadata or leaked quota")
+			}
+			if got, ok := g.decrypted("/b/pvc1/stage"); !ok || !bytes.Equal(got, base) {
+				t.Fatal("failed sequence changed the original bytes")
+			}
+		})
+	}
+}
+
+// A refused POST, a lost reply and a delayed commit need different retries.
+// Start with clean remote chunks so replaying the tail as a full file fails.
+func TestIncrementalSSES3FlushRecovery(t *testing.T) {
+	for _, scenario := range []string{"throttle", "expired token", "denied", "lost reply", "dropped reply", "refresh", "late commit", "late edit", "late failure", "other writer"} {
+		t.Run(scenario, func(t *testing.T) {
+			w, f, g, fh, in := newSSEHandle(t)
+			w.option.SSES3Incremental = true
+			w.option.Quota = 4 << 20
+			defer w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+			sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+			base := make([]byte, 2*sseStagePageSize)
+			rand.Read(base)
+			if _, st := w.Write(nil, &in, base); st != fuse.OK || sync() != fuse.OK {
+				t.Fatal("seed failed")
+			}
+			before, posts := f.stored(fh.FullPath()), g.postCalls.Load()
+			in.Flags = syscall.O_APPEND
+			if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK || fh.sseStage == nil || fh.sseStage.partial == nil {
+				t.Fatal("missing incremental append")
+			}
+			want, attempts := append(bytes.Clone(base), "abc"...), int32(1)
+			switch scenario {
+			case "throttle", "expired token", "denied":
+				g.mu.Lock()
+				g.failPUT = http.StatusTooManyRequests
+				if scenario == "expired token" {
+					g.failPUT, g.failCode = http.StatusBadRequest, "ExpiredToken"
+				} else if scenario == "denied" {
+					g.failPUT = http.StatusForbidden
+				}
+				g.mu.Unlock()
+				st := sync()
+				g.mu.Lock()
+				g.failPUT, g.failCode = 0, ""
+				g.mu.Unlock()
+				if st == fuse.OK || !proto.Equal(before, f.stored(fh.FullPath())) {
+					t.Fatal("refused append was acknowledged")
+				}
+				if scenario == "denied" {
+					if st != fuse.EACCES || sync() != fuse.EACCES || fh.hasDirtySSEStage() || g.postCalls.Load()-posts != 1 {
+						t.Fatal("denied append was retried or kept")
+					}
+					checkSSERead(t, w, in, base)
+					return
+				}
+				checkSSERead(t, w, in, want)
+				attempts = 2
+			case "lost reply":
+				g.loseReply.Store(true)
+			case "dropped reply":
+				g.dropReply.Store(true)
+			case "refresh":
+				g.failRefresh.Store(true)
+				if sync() != fuse.EIO {
+					t.Fatal("missed refresh failure")
+				}
+				f.failLookup.Store(false)
+			case "late commit", "late edit", "late failure", "other writer":
+				g.delayCommit.Store(true)
+				if sync() != fuse.EIO {
+					t.Fatal("missed uncertain upload")
+				}
+				if _, st := w.Write(nil, &in, []byte("def")); st != fuse.OK {
+					t.Fatal(st)
+				}
+				g.mu.Lock()
+				commit := g.commitLater
+				g.mu.Unlock()
+				if commit == nil {
+					t.Fatal("gateway never received the delayed upload")
+				}
+				commit()
+				want = append(want, "def"...)
+				attempts = 3 // Lost response, stale revision, rebased upload.
+				if scenario == "late commit" {
+					break
+				}
+				// Trigger a conditional GET before the next flush.
+				in.Flags, in.Offset = 0, 9
+				if scenario == "other writer" {
+					peer := f.stored(fh.FullPath())
+					peer.Extended[s3_constants.MountSSES3UploadKey] = []byte("peer")
+					f.put(fh.FullPath(), peer)
+				}
+				g.denyGET.Store(scenario == "late failure")
+				_, st := w.Write(nil, &in, []byte{3})
+				g.denyGET.Store(false)
+				if scenario != "late edit" {
+					expected := fuse.EACCES
+					if scenario == "other writer" {
+						expected = fuse.Status(syscall.ESTALE)
+					}
+					if st != expected || sync() != expected || g.postCalls.Load() != posts+1 || w.ssePendingQuota != 0 {
+						t.Fatalf("rejected edit: %v, pending quota %d", st, w.ssePendingQuota)
+					}
+					if scenario == "late failure" && w.ssePublishedQuota != int64(len(base)+3) {
+						t.Fatal("refunded committed growth")
+					}
+					checkSSERead(t, w, in, want[:len(base)+3])
+					return
+				}
+				if st != fuse.OK || w.ssePendingQuota != 3 || w.ssePublishedQuota != int64(len(base)+3) {
+					t.Fatalf("late edit: %v, pending %d, published %d", st, w.ssePendingQuota, w.ssePublishedQuota)
+				}
+				want[9] = 3
+				attempts = 2
+			}
+			if st := sync(); st != fuse.OK || g.postCalls.Load()-posts != attempts || fh.hasDirtySSEStage() {
+				t.Fatalf("recovery: %v, %d POSTs, want %d", st, g.postCalls.Load()-posts, attempts)
+			}
+			checkSSERead(t, w, in, want)
+		})
+	}
+}
+
+// Unlike a lost reply, a disconnect during the request body must leave
+// the owner untouched and retain a complete stage for an explicit retry.
+func TestIncrementalSSES3InterruptedUpload(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	w.option.SSES3Incremental = true
+	w.option.Quota = 4 << 20
+	defer w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+	in.Flags = syscall.O_APPEND
+	data := make([]byte, 1<<20)
+	rand.Read(data)
+	const half = 1 << 19
+	if _, st := w.Write(nil, &in, data[:half]); st != fuse.OK || sync() != fuse.OK {
+		t.Fatal("seed failed")
+	}
+	before, posts, sent := f.stored(fh.FullPath()), g.postCalls.Load(), g.postBytes.Load()
+	if _, st := w.Write(nil, &in, data[half:]); st != fuse.OK {
+		t.Fatal(st)
+	}
+	g.cutBody.Store(true)
+	if st := sync(); st != fuse.EIO || !fh.hasDirtySSEStage() || g.postCalls.Load() != posts+1 || g.postBytes.Load() != sent+half/2 {
+		t.Fatalf("interrupted sync: %v, body bytes %d", st, g.postBytes.Load()-sent)
+	}
+	got, ok := g.decrypted("/b/pvc1/stage")
+	if !ok || !bytes.Equal(got, data[:half]) || !proto.Equal(before, f.stored(fh.FullPath())) || w.ssePendingQuota != half {
+		t.Fatal("partial publish or quota leak")
+	}
+	checkSSERead(t, w, in, data)
+	if sync() != fuse.OK || sync() != fuse.OK || g.postCalls.Load() != posts+2 || w.ssePendingQuota != 0 || w.ssePublishedQuota != int64(len(data)) {
+		t.Fatal("retry failed or charged twice")
+	}
+	if got, ok := g.decrypted("/b/pvc1/stage"); !ok || !bytes.Equal(got, data) {
+		t.Fatal("retry lost or duplicated bytes")
+	}
+}
+
+func TestIncrementalSSES3RenameOverOpenTarget(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	w.option.SSES3Incremental = true
+	defer w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	data := make([]byte, 2*sseStagePageSize)
+	rand.Read(data)
+	if _, st := w.Write(nil, &in, data); st != fuse.OK || w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) != fuse.OK {
+		t.Fatal("seed failed")
+	}
+	data[7] ^= 1
+	in.Offset = 7
+	if _, st := w.Write(nil, &in, data[7:8]); st != fuse.OK || fh.sseStage.partial == nil {
+		t.Fatal("missing partial edit")
+	}
+	var out fuse.CreateOut
+	if st := w.Create(nil, createIn(syscall.O_CREAT|syscall.O_RDWR), "replacement", &out); st != fuse.OK {
+		t.Fatal(st)
+	}
+	w.Release(nil, &fuse.ReleaseIn{InHeader: fuse.InHeader{NodeId: out.NodeId}, Fh: out.Fh})
+	path := fh.FullPath()
+	before := f.stored(path)
+	replace := func() fuse.Status { return renameWithFlags(w, 1, "replacement", "stage", 0) }
+	g.denyGET.Store(true)
+	if st := replace(); st != fuse.EACCES || !proto.Equal(f.stored(path), before) || fh.isDeleted {
+		t.Fatalf("rename lost unreadable target: %v", st)
+	}
+	g.denyGET.Store(false)
+	if st := replace(); st != fuse.OK || !fh.isDeleted || f.stored(path).Attributes.FileSize != 0 {
+		t.Fatalf("rename: %v", st)
+	}
+	// The old name is no longer a source of bytes for this descriptor.
+	g.denyGET.Store(true)
+	checkSSERead(t, w, in, data)
 }

@@ -220,6 +220,7 @@ type fakeSSES3Gateway struct {
 	onRefusal   func()
 	loseReply   atomic.Bool
 	dropReply   atomic.Bool
+	cutBody     atomic.Bool
 	delayCommit atomic.Bool
 	commitLater func()
 	failRefresh atomic.Bool
@@ -230,6 +231,7 @@ type fakeSSES3Gateway struct {
 	getCalls    atomic.Int32
 	getBytes    atomic.Int64
 	chunkID     atomic.Uint64
+	denyGET     atomic.Bool
 	postCalls   atomic.Int32
 	postBytes   atomic.Int64
 }
@@ -320,6 +322,10 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 		switch r.Method {
 		case http.MethodGet:
 			g.getCalls.Add(1)
+			if g.denyGET.Load() {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			g.mu.Lock()
 			obj, ok := g.objects[key]
 			g.mu.Unlock()
@@ -370,6 +376,19 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 				w.WriteHeader(failStatus)
 				if failCode != "" {
 					_, _ = w.Write([]byte(`<Error><Code>` + failCode + `</Code><Message>rejected</Message></Error>`))
+				}
+				return
+			}
+			if g.cutBody.Swap(false) {
+				n, err := io.CopyN(io.Discard, r.Body, r.ContentLength/2)
+				if err != nil || n == 0 || n == r.ContentLength {
+					t.Errorf("interrupt POST at %d/%d: %v", n, r.ContentLength, err)
+				}
+				g.postBytes.Add(n)
+				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					conn.Close()
+				} else {
+					t.Error(err)
 				}
 				return
 			}
