@@ -117,7 +117,8 @@ block.csi.seaweedfs.com
 ### CSI Node Records
 
 The CSI node plugin keeps one record per staged volume in its state directory on the host (`--state-dir`, chart
-value `csiNode.stateDir`, default `/var/lib/sw-block-csi`, mode 0700). It must be a `hostPath`, never an `emptyDir`.
+value `csiNode.stateDir`, default `/var/lib/sw-block-csi`, mode 0700; its parent directory must exist). It must be a
+`hostPath`, never an `emptyDir`.
 If the plugin cannot open the directory, it logs `node state directory: ...` at start and every stage, publish and
 unstage on that node fails. The plugin checks the directory only at start: repair it, then restart the node plugin
 pod on that node (`kubectl -n kube-system delete pod <sw-block-csi-node pod on the node>`) before retrying.

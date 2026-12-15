@@ -53,7 +53,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.StringVar(&f.nodeID, "node-id", "", "CSI node ID; defaults to hostname")
 	fs.StringVar(&f.iqnPrefix, "iqn-prefix", "iqn.2026-05.io.seaweedfs", "fallback IQN prefix for unstage after plugin restart")
 	fs.StringVar(&f.nqnPrefix, "nqn-prefix", "nqn.2026-05.io.seaweedfs", "fallback NQN prefix for unstage of a volume the node has no record of; must match the master's")
-	fs.StringVar(&f.stateDir, "state-dir", "/var/lib/sw-block-csi", "node-private directory (created 0700) holding the node's records of staged volumes; must persist across plugin restarts")
+	fs.StringVar(&f.stateDir, "state-dir", "/var/lib/sw-block-csi", "node-private directory (created 0700; its parent must exist) holding the node's records of staged volumes; must persist across plugin restarts")
 	fs.BoolVar(&f.pvcUIDLookup, "kubernetes-pvc-uid-lookup", false, "opt-in: resolve PVC UID through the in-cluster Kubernetes API before CreateVolume is sent to blockmaster")
 	fs.StringVar(&f.swBlockVolumeCRNamespace, "swblockvolume-cr-namespace", "", "opt-in: create or update SwBlockVolume CR identity objects in this namespace after successful CreateVolume")
 	fs.BoolVar(&f.stage2Multipath, "stage2-multipath", false, "opt-in: consume multiple iSCSI frontend targets as one host multipath device; refused for volumes with replicationFactor other than 1 (unplanned failover may lose completed unflushed writes silently)")

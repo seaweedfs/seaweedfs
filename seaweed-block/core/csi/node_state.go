@@ -61,14 +61,24 @@ type nodeStateStore struct {
 }
 
 func newNodeStateStore(stateDir string) (*nodeStateStore, error) {
+	stateDir = filepath.Clean(stateDir)
+	root := filepath.Dir(stateDir)
 	dir := filepath.Join(stateDir, "staged")
-	created := missingDirs(dir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("node state dir: %w", err)
+	// The state directory's parent is the provisioned root and must exist;
+	// the store creates only the state directory and staged under it.
+	if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
+		return nil, fmt.Errorf("node state dir: the parent %q of the state directory must be an existing directory", root)
 	}
-	// A new directory's entry is durable only once its parent is synced.
-	for _, d := range created {
-		if err := syncDirPath(filepath.Dir(d)); err != nil {
+	for _, d := range []string{stateDir, dir} {
+		if err := os.Mkdir(d, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, fmt.Errorf("node state dir: %w", err)
+		}
+	}
+	// A directory's entry is durable only once its parent is synced. Every
+	// open syncs the chain from the root down, so an earlier open that
+	// stopped before these syncs is completed here.
+	for _, d := range []string{root, stateDir} {
+		if err := syncDirPath(d); err != nil {
 			return nil, fmt.Errorf("node state dir: %w", err)
 		}
 	}
@@ -88,18 +98,6 @@ func newNodeStateStore(stateDir string) (*nodeStateStore, error) {
 		}
 	}
 	return &nodeStateStore{dir: dir}, nil
-}
-
-// missingDirs lists dir and each ancestor of it that does not exist yet,
-// deepest first.
-func missingDirs(dir string) []string {
-	var out []string
-	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
-		if _, err := os.Stat(d); err == nil || filepath.Dir(d) == d {
-			return out
-		}
-		out = append(out, d)
-	}
 }
 
 func (st *nodeStateStore) path(volumeID string) string {
