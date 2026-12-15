@@ -15,7 +15,7 @@ func testRecord(volumeID string) nodeRecord {
 }
 
 func TestNodeStateStoreRoundTripAndRemove(t *testing.T) {
-	st, err := newNodeStateStore(t.TempDir())
+	st, err := newNodeStateStore(privateDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestNodeStateStoreRoundTripAndRemove(t *testing.T) {
 }
 
 func TestNodeStateStoreUnreadableOrMalformedRecordIsUnknown(t *testing.T) {
-	st, err := newNodeStateStore(t.TempDir())
+	st, err := newNodeStateStore(privateDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestNodeStateStoreUnreadableOrMalformedRecordIsUnknown(t *testing.T) {
 }
 
 func TestNodeStateStoreWriteStoppedBeforeRenameKeepsThePreviousRecord(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateDir(t)
 	st, err := newNodeStateStore(stateDir)
 	if err != nil {
 		t.Fatal(err)
@@ -142,7 +142,7 @@ func TestNodeStateStoreDirIsPrivate(t *testing.T) {
 }
 
 func TestNodeStateStoreRefusesToWriteAMalformedRecord(t *testing.T) {
-	st, err := newNodeStateStore(t.TempDir())
+	st, err := newNodeStateStore(privateDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestNodeStateStoreRefusesToWriteAMalformedRecord(t *testing.T) {
 }
 
 func TestNodeStateStoreARecordOwnsItsStagingPath(t *testing.T) {
-	st, err := newNodeStateStore(t.TempDir())
+	st, err := newNodeStateStore(privateDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func TestNodeStateStoreARecordOwnsItsStagingPath(t *testing.T) {
 }
 
 func TestNodeStateStoreComparesCleanStagingPaths(t *testing.T) {
-	st, err := newNodeStateStore(t.TempDir())
+	st, err := newNodeStateStore(privateDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,4 +319,15 @@ func mkdirMode(t *testing.T, dir string, mode os.FileMode) {
 	if err := os.Chmod(dir, mode); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// privateDir is a temporary directory the state store accepts as its own:
+// t.TempDir follows the umask, which can leave it group-writable.
+func privateDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	if err := os.Chmod(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return d
 }

@@ -358,7 +358,7 @@ func TestMountedVolumeWithAnUnreadableRecordIsRefused(t *testing.T) {
 	_, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
 	mn.connected[nqn] = true
 	mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4420")] = true
-	ns := NewNodeServer(NodeConfig{NodeID: "node-a", NQNPrefix: "nqn.2026-05.io.seaweedfs", NVMeUtil: mn, MountUtil: mm, StateDir: t.TempDir()})
+	ns := NewNodeServer(NodeConfig{NodeID: "node-a", NQNPrefix: "nqn.2026-05.io.seaweedfs", NVMeUtil: mn, MountUtil: mm, StateDir: privateDir(t)})
 	staging := t.TempDir()
 	mm.mounted[staging] = true
 	mm.mountedTargets = map[string][2]string{staging: {transportNVMe, nqn}}

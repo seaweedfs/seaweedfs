@@ -71,7 +71,7 @@ func TestReplicationFactorComesFromTheNodeRecordOrRequest(t *testing.T) {
 			staging := legacyNVMeStaging(t, mn, mm, map[string]string{transportFile: transportNVMe, volumeFile: "v1",
 				targetFile: stateV1NQN, replicationFactorFile: "1"}, "127.0.0.1:4420", "127.0.0.1:4421")
 			mm.mountedTargets = map[string][2]string{staging: {transportNVMe, stateV1NQN}}
-			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
 			mn.calls = nil
 			vc := map[string]string{"stage2_multipath": "true"}
 			if requested != "" {
@@ -101,7 +101,7 @@ func TestARecordlessMountIsAdoptedOnlyWhenItsDeviceIsTheVolumesTarget(t *testing
 			staging := legacyNVMeStaging(t, mn, mm, map[string]string{transportFile: transportNVMe, volumeFile: "v1", targetFile: stateV1NQN},
 				"127.0.0.1:4420")
 			setup(mm, staging)
-			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
 			mn.calls = nil
 			pub := map[string]string{"protocol": "nvme", "nvmeAddr": "127.0.0.1:4420", "nqn": stateV1NQN}
 			pubErr, stageErr := publishAndMountedRetry(ns, staging, map[string]string{"replicationFactor": "1"}, pub)
@@ -123,7 +123,7 @@ func TestAnUpgradedVolumeIsAdoptedFromTheRequest(t *testing.T) {
 			staging := legacyNVMeStaging(t, mn, mm, map[string]string{transportFile: transportNVMe, volumeFile: "v1", targetFile: stateV1NQN},
 				"127.0.0.1:4420", "127.0.0.1:4421")
 			mm.mountedTargets = map[string][2]string{staging: {transportNVMe, stateV1NQN}}
-			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
 			mn.calls = nil
 			pubErr, stageErr := publishAndMountedRetry(ns, staging, map[string]string{"replicationFactor": rf, "stage2_multipath": "true"}, twoPathPublish)
 			if rf == "3" {
@@ -156,7 +156,7 @@ func TestARecordWriteFailureAfterTheMountKeepsReplicatedPaths(t *testing.T) {
 	}{{"1", false}, {"3", false}, {"1", true}, {"3", true}} {
 		t.Run("rf="+tc.rf+map[bool]string{true: "/unmount fails", false: ""}[tc.unmountFail], func(t *testing.T) {
 			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
 			ns.state.afterTempWrite = func() error { return errors.New("disk full") }
 			if tc.unmountFail {
 				mm.unmountErr = errors.New("busy")
@@ -212,7 +212,7 @@ func TestUnstageOfAStaleRecordUsesTheRecordedTarget(t *testing.T) {
 
 func TestUnstageWithAnUnreadableRecordTouchesNothing(t *testing.T) {
 	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-	ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+	ns := newStateNode(t, privateDir(t), mi, mn, mm)
 	if err := os.WriteFile(ns.state.path("v1"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestUnstageWithAnUnreadableRecordTouchesNothing(t *testing.T) {
 
 func TestNodeRecordsRequireUniqueStagingPaths(t *testing.T) {
 	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-	stateDir := t.TempDir()
+	stateDir := privateDir(t)
 	staging := legacyNVMeStaging(t, mn, mm, nil, "127.0.0.1:4420")
 	st, err := newNodeStateStore(stateDir)
 	if err != nil {
@@ -252,7 +252,7 @@ func TestNodeRecordsRequireUniqueStagingPaths(t *testing.T) {
 
 func TestUnstageWithoutARecordDisconnectsNothingWhenThePrefixDiffers(t *testing.T) {
 	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-	ns := NewNodeServer(NodeConfig{NodeID: "node-a", NQNPrefix: "nqn.2000-01.example.other", ISCSIUtil: mi, NVMeUtil: mn, MountUtil: mm, StateDir: t.TempDir()})
+	ns := NewNodeServer(NodeConfig{NodeID: "node-a", NQNPrefix: "nqn.2000-01.example.other", ISCSIUtil: mi, NVMeUtil: mn, MountUtil: mm, StateDir: privateDir(t)})
 	mn.connected[stateV1NQN] = true
 	staging := t.TempDir()
 	_, _ = ns.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: "v1", StagingTargetPath: staging})
@@ -270,7 +270,7 @@ func TestUnstageWhoseUnmountFailsKeepsSessionsPathsAndRecord(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
 			staging := t.TempDir()
 			rec.StagingPath = staging
 			if err := ns.state.write(rec); err != nil {
@@ -296,7 +296,7 @@ func TestPublishNeedsTheStagingPathMountedEvenWithARecord(t *testing.T) {
 	for _, mounted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("staging mounted=%v", mounted), func(t *testing.T) {
 			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
 			staging := t.TempDir()
 			if err := ns.state.write(nodeRecord{VolumeID: "v1", Transport: transportNVMe, Target: stateV1NQN,
 				StagingPath: staging, ReplicationFactor: "1"}); err != nil {
@@ -332,7 +332,7 @@ func TestPublishNeedsTheStagingPathMountedEvenWithARecord(t *testing.T) {
 
 func TestUnstageAtAPathOtherThanTheRecordedOneTouchesNothing(t *testing.T) {
 	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-	ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+	ns := newStateNode(t, privateDir(t), mi, mn, mm)
 	recorded, requested := t.TempDir(), t.TempDir()
 	if err := ns.state.write(nodeRecord{VolumeID: "v1", Transport: transportNVMe, Target: stateV1NQN,
 		StagingPath: recorded, ReplicationFactor: "1"}); err != nil {
@@ -366,7 +366,7 @@ func TestARecordAdmitsAMountedStagingOnlyWithItsOwnKernelTarget(t *testing.T) {
 	for name, mountedAs := range cases {
 		t.Run(name, func(t *testing.T) {
 			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
 			staging := t.TempDir()
 			if err := ns.state.write(nodeRecord{VolumeID: "v1", Transport: transportNVMe, Target: stateV1NQN,
 				StagingPath: staging, ReplicationFactor: "1"}); err != nil {
@@ -405,7 +405,7 @@ func TestARecordAdmitsAMountedStagingOnlyWithItsOwnKernelTarget(t *testing.T) {
 
 func TestUnstageAtAPathOtherThanTheRetainedOneTouchesNothing(t *testing.T) {
 	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-	ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+	ns := newStateNode(t, privateDir(t), mi, mn, mm)
 	retained, requested := t.TempDir(), t.TempDir()
 	ns.staged["v1"] = &stagedVolumeInfo{nqn: stateV1NQN, transport: transportNVMe, stagingPath: retained, replicationFactor: "1"}
 	mm.mounted[requested] = true
@@ -436,7 +436,7 @@ func TestUnstageWithoutARecordDerivesTheMastersTargetName(t *testing.T) {
 		id, other := pair[0], pair[1]
 		t.Run(id, func(t *testing.T) {
 			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
 			own := stateNQNPrefix + ":" + id
 			mn.connected[own] = true
 			mn.connected[stateNQNPrefix+":"+other] = true
@@ -464,7 +464,7 @@ func TestUnstageWithoutARecordDerivesNoTargetForAnIDTheMasterRejects(t *testing.
 	for _, id := range []string{"a b", "a/b", "a:b"} {
 		t.Run(id, func(t *testing.T) {
 			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
 			mn.connected[stateNQNPrefix+":a-b"] = true
 			mn.connected[stateNQNPrefix+":"+id] = true
 			staging := t.TempDir()
@@ -482,7 +482,7 @@ func TestUnstageWithoutARecordDerivesNoTargetForAnIDTheMasterRejects(t *testing.
 // The derived target is the master's name, prefix:volume id, for both transports.
 func TestTheDerivedTargetIsTheMastersName(t *testing.T) {
 	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-	ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+	ns := newStateNode(t, privateDir(t), mi, mn, mm)
 	for _, id := range []string{"v1", "V1", "a_b", "v.1", "pvc-0a1b"} {
 		if got, want := ns.derivedTarget(transportNVMe, id), stateNQNPrefix+":"+id; got != want {
 			t.Fatalf("NVMe target of %q = %q, want %q", id, got, want)
@@ -505,7 +505,7 @@ func TestARecordlessMountIsAdoptedForAnIDWithUppercaseOrPunctuation(t *testing.T
 			mn.connected[nqn] = true
 			mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4420")] = true
 			mm.mountedTargets = map[string][2]string{staging: {transportNVMe, nqn}}
-			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
 			_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
 				VolumeId: id, StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
 				VolumeContext:  map[string]string{"replicationFactor": "1"},
@@ -527,7 +527,7 @@ func TestARecordlessMountIsAdoptedForAnIDWithUppercaseOrPunctuation(t *testing.T
 // while it cannot.
 func TestAMountedRetrySettlesARecordWhoseCommitFailed(t *testing.T) {
 	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-	ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+	ns := newStateNode(t, privateDir(t), mi, mn, mm)
 	orig := syncDirPath
 	t.Cleanup(func() { syncDirPath = orig })
 	syncDirPath = func(string) error { return errors.New("io error") }
@@ -567,7 +567,7 @@ func TestAMountedRetrySettlesARecordWhoseCommitFailed(t *testing.T) {
 // can clear it.
 func TestARefusalForAnUnusableRecordNamesItsFile(t *testing.T) {
 	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-	ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+	ns := newStateNode(t, privateDir(t), mi, mn, mm)
 	if err := os.WriteFile(ns.state.path("v1"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -38,7 +38,7 @@ func readLegacyStateFile(stagingPath, name string) string {
 func recordStaged(t *testing.T, ns *NodeServer, staging, transport, target, replicationFactor string) {
 	t.Helper()
 	if ns.state == nil {
-		st, err := newNodeStateStore(t.TempDir())
+		st, err := newNodeStateStore(privateDir(t))
 		if err != nil {
 			t.Fatal(err)
 		}
