@@ -56,3 +56,59 @@ func TestNVMeNamespaceDevicesWithNativeMultipathOn(t *testing.T) {
 		t.Fatalf("devices of an NQN that is not connected: %v err=%v, want none", got, err)
 	}
 }
+
+// With native NVMe multipath off (nvme_core.multipath=N), the subsystem's
+// class directory lists the controller and NO namespace; the namespace is
+// the controller's (measured on a host with one NVMe/TCP volume attached).
+// The lookup must still find it. A hidden path device of a multipath host
+// (nvme0c0n1) is never returned.
+func TestNVMeNamespaceDevicesWithNativeMultipathOff(t *testing.T) {
+	sys := plainSysfs(t, map[string]string{
+		"class/nvme-subsystem/nvme-subsys0/subsysnqn": nvmeSubsysNQN + "\n",
+		"class/nvme-subsystem/nvme-subsys0/nvme0/":    "/",
+		"class/nvme/nvme0/subsysnqn":                  nvmeSubsysNQN + "\n",
+		"class/nvme/nvme0/nvme0n1/":                   "/",
+		"block/nvme0n1/device/subsysnqn":              nvmeSubsysNQN + "\n",
+		"block/nvme0c0n1/device/subsysnqn":            nvmeSubsysNQN + "\n",
+		"class/nvme/nvme1/subsysnqn":                  otherNQN + "\n",
+		"block/nvme1n1/device/subsysnqn":              otherNQN + "\n",
+		"block/sda/device/":                           "/",
+	})
+	want := []string{filepath.Join("/dev", "nvme0n1")}
+	got, err := nvmeNamespaceDevices(sys, nvmeSubsysNQN)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("devices of %s with multipath off: %v err=%v, want %v", nvmeSubsysNQN, got, err, want)
+	}
+}
+
+// The same two hosts with sysfs's own links (fakeSysfs: Linux only). On is
+// the head under the subsystem; off is the namespace under the controller.
+func TestNVMeNamespaceDevicesFollowsSysfsLinks(t *testing.T) {
+	for name, entries := range map[string]map[string]string{
+		"multipath on": {
+			"devices/virtual/nvme-subsystem/nvme-subsys0/subsysnqn":      nvmeSubsysNQN + "\n",
+			"devices/virtual/nvme-subsystem/nvme-subsys0/nvme0n1/device": "->devices/virtual/nvme-subsystem/nvme-subsys0",
+			"class/nvme-subsystem/nvme-subsys0":                          "->devices/virtual/nvme-subsystem/nvme-subsys0",
+			"block/nvme0n1":                                              "->devices/virtual/nvme-subsystem/nvme-subsys0/nvme0n1",
+		},
+		"multipath off": {
+			"devices/virtual/nvme-subsystem/nvme-subsys0/subsysnqn": nvmeSubsysNQN + "\n",
+			"devices/virtual/nvme-subsystem/nvme-subsys0/nvme0":     "->devices/virtual/nvme-fabrics/ctl/nvme0",
+			"devices/virtual/nvme-fabrics/ctl/nvme0/subsysnqn":      nvmeSubsysNQN + "\n",
+			"devices/virtual/nvme-fabrics/ctl/nvme0/nvme0n1/device": "->devices/virtual/nvme-fabrics/ctl/nvme0",
+			"class/nvme-subsystem/nvme-subsys0":                     "->devices/virtual/nvme-subsystem/nvme-subsys0",
+			"class/nvme/nvme0":                                      "->devices/virtual/nvme-fabrics/ctl/nvme0",
+			"block/nvme0n1":                                         "->devices/virtual/nvme-fabrics/ctl/nvme0/nvme0n1",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sys := t.TempDir()
+			fakeSysfs(t, sys, entries)
+			want := []string{filepath.Join("/dev", "nvme0n1")}
+			got, err := nvmeNamespaceDevices(sys, nvmeSubsysNQN)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("devices of %s: %v err=%v, want %v", nvmeSubsysNQN, got, err, want)
+			}
+		})
+	}
+}

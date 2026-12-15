@@ -622,29 +622,29 @@ func iterNVMeSubsystems(node any) []map[string]any {
 }
 
 // nvmeNamespaceDevices lists the block devices of the NVMe subsystem nqn,
-// read from sysfs under sysRoot.
+// read from sysfs under sysRoot. It asks each NVMe namespace block device for
+// its own subsystem (block/nvmeXnY/device/subsysnqn): that device is the
+// subsystem's head with native NVMe multipath on and the controller's
+// namespace with it off (nvme_core.multipath=N). The subsystem's class
+// directory lists a namespace only with multipath on, so it is not read. A
+// hidden path device (nvmeXcYnZ) is never returned.
 func nvmeNamespaceDevices(sysRoot, nqn string) ([]string, error) {
-	nqnFiles, err := filepath.Glob(filepath.Join(sysRoot, "class", "nvme-subsystem", "*", "subsysnqn"))
+	entries, err := os.ReadDir(filepath.Join(sysRoot, "block"))
 	if err != nil {
 		return nil, err
 	}
 	nsPattern := regexp.MustCompile(`^nvme[0-9]+n[0-9]+$`)
 	var devices []string
-	for _, nqnFile := range nqnFiles {
-		raw, err := os.ReadFile(nqnFile)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !nsPattern.MatchString(name) {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(sysRoot, "block", name, "device", "subsysnqn"))
 		if err != nil || strings.TrimSpace(string(raw)) != nqn {
 			continue
 		}
-		entries, err := os.ReadDir(filepath.Dir(nqnFile))
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			name := entry.Name()
-			if nsPattern.MatchString(name) {
-				devices = append(devices, filepath.Join("/dev", name))
-			}
-		}
+		devices = append(devices, filepath.Join("/dev", name))
 	}
 	return devices, nil
 }

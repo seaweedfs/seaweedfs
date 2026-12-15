@@ -135,8 +135,8 @@ root:
 1. Stop the workloads using volume `<id>` on the node.
 2. Find the volume's device. iSCSI: while `iscsiadm -m session` lists `<IQN>`, `readlink -f
    /dev/disk/by-path/*<IQN>-lun-*` (for example `/dev/sdc`). NVMe: `grep -l '^<NQN>$'
-   /sys/class/nvme-subsystem/*/subsysnqn` names the subsystem; its namespaces are the `nvme*n*` entries in that
-   subsystem's directory (for example `/dev/nvme1n1`). If a session or controller exists but no device is found, stop.
+   /sys/block/nvme*n*/device/subsysnqn` names the volume's namespaces (for example `/sys/block/nvme1n1/...` for
+   `/dev/nvme1n1`), with native NVMe multipath on or off. If a session or controller exists but no device is found, stop.
    With host multipath (iSCSI, `stage2Multipath`) the volume has several sessions and the staging mount is on the
    device-mapper map: `ls /sys/block/<sdX>/holders/` for each of its disks names the map (for example `dm-0`); run
    step 3 on `/dev/<dm-N>` as well as on each disk.
