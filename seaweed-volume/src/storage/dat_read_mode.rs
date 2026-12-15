@@ -290,7 +290,7 @@ pub(crate) fn read_aligned(
             Ok((got, copied))
         })?;
         n += copied;
-        if got < aligned_len {
+        if got < skip + want {
             break;
         }
     }
@@ -469,6 +469,14 @@ mod tests {
             (size - 100, 4096),
             (size, 10),
             (DIRECT_MAX_CHUNK as u64 - 3, 10),
+            (
+                size - DIRECT_MAX_CHUNK as u64 - 10,
+                DIRECT_MAX_CHUNK as u64 + 10,
+            ),
+            (
+                size - DIRECT_MAX_CHUNK as u64 - 10,
+                DIRECT_MAX_CHUNK as u64 + 100,
+            ),
         ];
         for _ in 0..200 {
             spans.push((lcg(&mut seed) % size, lcg(&mut seed) % (2 << 20)));
