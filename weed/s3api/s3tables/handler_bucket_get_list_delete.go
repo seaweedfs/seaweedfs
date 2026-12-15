@@ -103,6 +103,7 @@ func (h *S3TablesHandler) getTableBucket(w http.ResponseWriter, r *http.Request,
 		TableBucketTags:  bucketTags,
 		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusNotFound, ErrCodeNoSuchBucket, fmt.Sprintf("table bucket %s not found", bucketName))
@@ -225,6 +226,7 @@ func (h *S3TablesHandler) handleListTableBuckets(w http.ResponseWriter, r *http.
 					TableBucketTags:  bucketTags,
 					ResourceTags:     bucketTags,
 					IdentityActions:  identityActions,
+					IdentityPolicy:   h.identityPolicyFor(r),
 					DefaultAllow:     h.defaultAllowFor(r),
 				}) {
 					continue
@@ -363,6 +365,7 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 			TableBucketTags:  bucketTags,
 			ResourceTags:     bucketTags,
 			IdentityActions:  identityActions,
+			IdentityPolicy:   h.identityPolicyFor(r),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}) {
 			return NewAuthError("DeleteTableBucket", principal, fmt.Sprintf("not authorized to delete bucket %s", bucketName))

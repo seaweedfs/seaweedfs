@@ -84,6 +84,7 @@ type S3TablesHandler struct {
 	defaultAllow    bool // Whether to allow access by default (for zero-config IAM)
 	trusted         bool // Trusted local tooling (shell/admin) bypasses authorization
 	iamAuthorizer   IAMAuthorizer
+	iamPolicy       IAMPolicyEvaluator
 	localAccountIDs func(string) bool
 	oidcIssuers     func(context.Context) []string
 	canEncrypt      func() bool
@@ -628,6 +629,7 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		TableName:        name,
 		TableBucketTags:  bucketTags,
 		IdentityActions:  getIdentityActions(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if canonicalARN == bucketARN {

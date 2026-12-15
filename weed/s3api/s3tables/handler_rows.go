@@ -85,6 +85,7 @@ func (h *S3TablesHandler) AuthorizeTableActions(r *http.Request, filerClient Fil
 		TableBucketTags:  auth.bucketTags,
 		ResourceTags:     tableTags,
 		IdentityActions:  getIdentityActions(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	for _, action := range actions {

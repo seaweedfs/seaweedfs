@@ -57,6 +57,11 @@ func (m *Manager) SetTrustedIssuerSource(fn func(context.Context) []string) {
 	m.handler.SetTrustedIssuerSource(fn)
 }
 
+// SetIAMPolicyEvaluator sets the handler's attached IAM policy evaluator.
+func (m *Manager) SetIAMPolicyEvaluator(evaluator IAMPolicyEvaluator) {
+	m.handler.SetIAMPolicyEvaluator(evaluator)
+}
+
 // SetEncryptionChecker sets the handler's SSE-S3 availability predicate.
 func (m *Manager) SetEncryptionChecker(fn func() bool) {
 	m.handler.SetEncryptionChecker(fn)
