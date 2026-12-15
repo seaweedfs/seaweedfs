@@ -7938,7 +7938,11 @@ where
         }
     }
 
-    drop(cache);
+    // Nothing fsyncs the copy, so the dropper's writeback wait is the only
+    // place a failed write can surface.
+    cache
+        .finish()
+        .map_err(|e| Status::internal(format!("write file {}: {}", dest_path, e)))?;
     // If source file didn't exist (no modifiedTsNs received), remove empty file
     // Go only removes when !isAppend
     if modified_ts_ns == 0 && !is_append {

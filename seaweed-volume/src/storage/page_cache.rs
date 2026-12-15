@@ -278,6 +278,7 @@ pub struct WriteCacheDropper {
     fd: Option<Fd>,
     op: &'static str,
     dropped: IntCounter,
+    err: Option<std::io::Error>,
     base: u64,
     prev: u64,
     start: u64,
@@ -291,6 +292,7 @@ impl WriteCacheDropper {
             fd: f.and_then(private_fd_of),
             op,
             dropped: dropped_counter(op),
+            err: None,
             base,
             prev: base,
             start: base,
@@ -308,11 +310,11 @@ impl WriteCacheDropper {
             return;
         }
         if let Err(e) = sys::start_writeback(fd, self.start, self.pos - self.start) {
-            return self.disable(e);
+            return self.fail(e);
         }
         if self.start > self.prev {
             if let Err(e) = sys::wait_writeback(fd, self.prev, self.start - self.prev) {
-                return self.disable(e);
+                return self.fail(e);
             }
             let (off, n) = page_aligned_range(self.prev, self.start);
             if let Err(e) = sys::drop_pages(fd, off, n) {
@@ -328,22 +330,42 @@ impl WriteCacheDropper {
         tracing::debug!(op = self.op, error = %e, "page cache drop disabled");
         self.fd = None;
     }
+
+    /// Keeps a writeback error for `finish`. Once the wait has reported it, a
+    /// descriptor opened later no longer sees it, so a caller that never
+    /// fsyncs must fail on it.
+    fn fail(&mut self, e: std::io::Error) {
+        if self.err.is_none() {
+            self.err = Some(std::io::Error::new(
+                e.kind(),
+                format!("{} writeback: {}", self.op, e),
+            ));
+        }
+        self.disable(e);
+    }
+
+    /// Waits for the trailing windows and drops the whole range written.
+    /// Returns any writeback error seen since the dropper was made.
+    pub fn finish(&mut self) -> std::io::Result<()> {
+        if let Some(fd) = self.fd.as_ref().map(Fd::raw)
+            && self.pos > self.prev
+        {
+            match sys::wait_writeback(fd, self.prev, self.pos - self.prev) {
+                Ok(()) => self.dropped.inc_by(self.pos - self.prev),
+                Err(e) => self.fail(e),
+            }
+        }
+        if let Some(own) = self.fd.take() {
+            let (off, n) = page_aligned_range(self.base, self.pos);
+            let _ = sys::drop_pages(own.raw(), off, n);
+        }
+        self.err.take().map_or(Ok(()), Err)
+    }
 }
 
 impl Drop for WriteCacheDropper {
-    /// Waits for the trailing windows and drops the whole range written.
     fn drop(&mut self) {
-        let Some(fd) = self.fd.as_ref().map(Fd::raw) else {
-            return;
-        };
-        if self.pos > self.prev {
-            if sys::wait_writeback(fd, self.prev, self.pos - self.prev).is_err() {
-                return;
-            }
-            self.dropped.inc_by(self.pos - self.prev);
-        }
-        let (off, n) = page_aligned_range(self.base, self.pos);
-        let _ = sys::drop_pages(fd, off, n);
+        let _ = self.finish();
     }
 }
 
@@ -480,5 +502,24 @@ mod tests {
             .get();
         assert_eq!(after - before, FILE_SIZE);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), FILE_SIZE);
+    }
+
+    /// sync_file_range fails on a pipe, standing in for a failed writeback.
+    #[test]
+    fn write_dropper_returns_writeback_error() {
+        use std::os::fd::FromRawFd;
+        for n in [100, DROP_WINDOW + 100] {
+            let mut fds = [0; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let (r, w) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+            let mut d = WriteCacheDropper::new(Some(&w), OP_COPY, 0);
+            d.wrote(n);
+            assert!(
+                d.finish().is_err(),
+                "wrote {}: finish returned Ok after a failed writeback",
+                n
+            );
+            drop((r, w));
+        }
     }
 }
