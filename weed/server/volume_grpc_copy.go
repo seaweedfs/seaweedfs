@@ -855,13 +855,14 @@ func writeToFile(client volume_server_pb.VolumeServer_CopyFileClient, fileName s
 	// that wants to delete the file we just created must close the handle
 	// first. The deferred call here is the safety net for normal returns.
 	dstClosed := false
-	closeDst := func() {
+	closeDst := func() error {
 		if dstClosed {
-			return
+			return nil
 		}
 		dstClosed = true
-		cacheDropper.Close()
+		dropErr := cacheDropper.Close()
 		_ = dst.Close()
+		return dropErr
 	}
 	defer closeDst()
 
@@ -924,9 +925,14 @@ func writeToFile(client volume_server_pb.VolumeServer_CopyFileClient, fileName s
 		return modifiedTsNs, nil
 	}
 
+	// Nothing fsyncs the copy, so the dropper's writeback wait is the only
+	// place a failed write can surface.
+	if dropErr := closeDst(); dropErr != nil {
+		removeIncomplete("writeback error")
+		return modifiedTsNs, fmt.Errorf("write file %s: %w", fileName, dropErr)
+	}
 	// Commit the staged temp into place.
 	if stageThenCommit {
-		closeDst()
 		if renameErr := os.Rename(writePath, fileName); renameErr != nil {
 			os.Remove(writePath)
 			return modifiedTsNs, fmt.Errorf("commit copied file %s: %w", fileName, renameErr)

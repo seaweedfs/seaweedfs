@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"fmt"
 	"os"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -142,6 +143,7 @@ type WriteCacheDropper struct {
 	f                      *os.File
 	op                     string
 	dropped                prometheus.Counter
+	err                    error
 	base, prev, start, pos int64
 }
 
@@ -172,12 +174,12 @@ func (d *WriteCacheDropper) Wrote(n int64) {
 		return
 	}
 	if err := startWriteback(d.f, d.start, d.pos-d.start); err != nil {
-		d.disable(err)
+		d.fail(err)
 		return
 	}
 	if d.start > d.prev {
 		if err := waitWriteback(d.f, d.prev, d.start-d.prev); err != nil {
-			d.disable(err)
+			d.fail(err)
 			return
 		}
 		d.drop(d.prev, d.start)
@@ -200,15 +202,29 @@ func (d *WriteCacheDropper) disable(err error) {
 	d.f = nil
 }
 
-// Close waits for the trailing windows and drops the whole range written.
-func (d *WriteCacheDropper) Close() {
-	if d == nil || d.f == nil {
-		return
+// fail keeps a writeback error for Close. Once the wait has reported it, a
+// descriptor opened later no longer sees it, so a caller that never fsyncs
+// must fail on it.
+func (d *WriteCacheDropper) fail(err error) {
+	if d.err == nil {
+		d.err = fmt.Errorf("%s writeback: %w", d.op, err)
+	}
+	d.disable(err)
+}
+
+// Close waits for the trailing windows and drops the whole range written. It
+// returns any writeback error seen since the dropper was made.
+func (d *WriteCacheDropper) Close() error {
+	if d == nil {
+		return nil
+	}
+	if d.f == nil {
+		return d.err
 	}
 	if d.pos > d.prev {
 		if err := waitWriteback(d.f, d.prev, d.pos-d.prev); err != nil {
-			d.disable(err)
-			return
+			d.fail(err)
+			return d.err
 		}
 		d.dropped.Add(float64(d.pos - d.prev))
 	}
@@ -217,4 +233,5 @@ func (d *WriteCacheDropper) Close() {
 	}
 	d.f.Close()
 	d.f = nil
+	return nil
 }

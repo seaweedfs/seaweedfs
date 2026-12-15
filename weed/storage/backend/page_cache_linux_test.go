@@ -189,3 +189,23 @@ func TestReadCacheDropperKeepsPagesItDidNotReach(t *testing.T) {
 		t.Errorf("pages past the read range were dropped: resident fraction %.2f", got)
 	}
 }
+
+// sync_file_range fails on a pipe, standing in for a failed writeback.
+func TestWriteCacheDropperReturnsWritebackError(t *testing.T) {
+	for _, n := range []int64{100, pageCacheDropWindow + 100} {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := NewWriteCacheDropper(w, BackgroundOpCopy, 0)
+		d.Wrote(n)
+		if err := d.Close(); err == nil {
+			t.Errorf("wrote %d: Close returned nil after a failed writeback", n)
+		}
+		if err := d.Close(); err == nil {
+			t.Errorf("wrote %d: a second Close lost the writeback error", n)
+		}
+		r.Close()
+		w.Close()
+	}
+}
