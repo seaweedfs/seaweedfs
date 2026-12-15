@@ -60,9 +60,10 @@ type MetadataFollowOption struct {
 	// stream has merely seen.
 	GetResumeTsNs func() int64
 	// ParentContext bounds the subscription itself. Cancelling it ends the
-	// stream, so a consumer that is shutting down can quiesce the follow
-	// before closing what the events are applied to. Nil follows the stream's
-	// own lifetime, which is the subscription call alone.
+	// stream, and a replay of persisted log files in progress, so a consumer
+	// that is shutting down can quiesce the follow before closing what the
+	// events are applied to. Nil follows the stream's own lifetime, which is
+	// the subscription call alone.
 	ParentContext context.Context
 	// Resubscribe, when closed, drops the stream with ErrResubscribe so the
 	// caller's reconnect loop resubscribes from GetResumeTsNs and replays the
@@ -305,7 +306,7 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 					}
 				}
 			}
-			lastTs, readErr := ReadLogFileRefs(pendingRefs, option.LogFileReaderFn,
+			lastTs, readErr := ReadLogFileRefs(ctx, pendingRefs, option.LogFileReaderFn,
 				readFromNs, option.StopTsNs,
 				PathFilter{
 					PathPrefix:             option.PathPrefix,
@@ -314,6 +315,13 @@ func makeSubscribeMetadataFunc(option *MetadataFollowOption, processEventFn Proc
 				},
 				processEventFn, progressFn)
 			if readErr != nil {
+				// Cancelled mid-replay, to stop or to resubscribe: end the
+				// follow as a cancelled stream does. What the cancellation cut
+				// short is no log file read failure. Any other error, such as a
+				// consumer's ErrStopFollowing, keeps its meaning.
+				if ctx.Err() != nil && errors.Is(readErr, ctx.Err()) {
+					return resubscribeOr(ctx.Err())
+				}
 				if errors.Is(readErr, ErrLookupUnanswered) {
 					option.decodeOnFiler = true
 					for _, ref := range pendingRefs {
