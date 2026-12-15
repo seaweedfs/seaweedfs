@@ -40,12 +40,19 @@ const recentUploadsRemembered = 1 << 16
 // by its event's stamp, as before.
 type uploadTracker struct {
 	mu       sync.Mutex
-	current  map[string]*filer_pb.RemoteEntry
-	previous map[string]*filer_pb.RemoteEntry
+	current  map[string]remoteUpload
+	previous map[string]remoteUpload
+}
+
+// remoteUpload is the object written at a key, and whether the filer took its
+// stamp.
+type remoteUpload struct {
+	written *filer_pb.RemoteEntry
+	stamped bool
 }
 
 func newUploadTracker() *uploadTracker {
-	return &uploadTracker{current: map[string]*filer_pb.RemoteEntry{}}
+	return &uploadTracker{current: map[string]remoteUpload{}}
 }
 
 var recentUploads = newUploadTracker()
@@ -54,8 +61,9 @@ func uploadKey(dest *remote_pb.RemoteStorageLocation) string {
 	return remote_storage.FormatLocation(dest)
 }
 
-// remember records the object this process wrote at dest.
-func (t *uploadTracker) remember(dest *remote_pb.RemoteStorageLocation, written *filer_pb.RemoteEntry) {
+// remember records the object this process wrote at dest, and whether its
+// stamp landed.
+func (t *uploadTracker) remember(dest *remote_pb.RemoteStorageLocation, written *filer_pb.RemoteEntry, stamped bool) {
 	if t == nil || dest == nil || written == nil {
 		return
 	}
@@ -64,9 +72,9 @@ func (t *uploadTracker) remember(dest *remote_pb.RemoteStorageLocation, written 
 	key := uploadKey(dest)
 	delete(t.previous, key)
 	if _, ok := t.current[key]; !ok && len(t.current) >= recentUploadsRemembered/2 {
-		t.previous, t.current = t.current, map[string]*filer_pb.RemoteEntry{}
+		t.previous, t.current = t.current, map[string]remoteUpload{}
 	}
-	t.current[key] = proto.Clone(written).(*filer_pb.RemoteEntry)
+	t.current[key] = remoteUpload{written: proto.Clone(written).(*filer_pb.RemoteEntry), stamped: stamped}
 }
 
 // forget drops dest's record: the key's delete is done, or the object went
@@ -82,15 +90,16 @@ func (t *uploadTracker) forget(dest *remote_pb.RemoteStorageLocation) {
 	delete(t.previous, key)
 }
 
-// lookup returns dest's record, or nil.
+// lookup returns dest's record.
 //
 // Call with t.mu held.
-func (t *uploadTracker) lookup(dest *remote_pb.RemoteStorageLocation) *filer_pb.RemoteEntry {
+func (t *uploadTracker) lookup(dest *remote_pb.RemoteStorageLocation) (remoteUpload, bool) {
 	key := uploadKey(dest)
-	if written, ok := t.current[key]; ok {
-		return written
+	if u, ok := t.current[key]; ok {
+		return u, true
 	}
-	return t.previous[key]
+	u, ok := t.previous[key]
+	return u, ok
 }
 
 // deleteStamps returns the stamps a delete of dest goes by: the object this
@@ -104,33 +113,37 @@ func (t *uploadTracker) deleteStamps(dest *remote_pb.RemoteStorageLocation, even
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	written := t.lookup(dest)
-	if written == nil {
+	u, ok := t.lookup(dest)
+	if !ok {
 		return []*filer_pb.RemoteEntry{eventStamp}
 	}
+	written := u.written
 	if eventStamp == nil || remote_storage.StillCurrent(written, eventStamp) {
 		return []*filer_pb.RemoteEntry{written}
 	}
 	return []*filer_pb.RemoteEntry{written, eventStamp}
 }
 
-// supersedes reports whether the object this process last wrote at dest is
-// not the one stamp describes: an upload whose stamp the filer refused, which
-// an event still carrying the older stamp must not restamp over, since the
-// key's delete needs the record of what it holds.
+// supersedes reports whether the object this process last wrote at dest, with
+// a stamp the filer refused, is not the one stamp describes: an event still
+// carrying the older stamp must not restamp over it, since the key's delete
+// needs the record of what it holds. A stamp that landed is on the entry, so a
+// different one an event carries is newer (remote.meta.sync brought in another
+// object) and restamps as usual.
 func (t *uploadTracker) supersedes(dest *remote_pb.RemoteStorageLocation, stamp *filer_pb.RemoteEntry) bool {
 	if t == nil || dest == nil {
 		return false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	written := t.lookup(dest)
-	return written != nil && !remote_storage.StillCurrent(stamp, written)
+	u, ok := t.lookup(dest)
+	return ok && !u.stamped && !remote_storage.StillCurrent(stamp, u.written)
 }
 
 // remembered reports dest's record, for tests.
 func (t *uploadTracker) remembered(dest *remote_pb.RemoteStorageLocation) *filer_pb.RemoteEntry {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.lookup(dest)
+	u, _ := t.lookup(dest)
+	return u.written
 }

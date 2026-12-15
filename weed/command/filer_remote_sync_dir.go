@@ -1856,7 +1856,7 @@ func updateLocalEntry(filerClient filer_pb.FilerClient, dir string, entry *filer
 			glog.Errorf("skipping stale stamp of %s: %v", util.NewFullPath(dir, entry.Name), err)
 		}
 		if client != nil && !holdsRemoteContent(expected) {
-			recentUploads.remember(dest, remoteEntry)
+			recentUploads.remember(dest, remoteEntry, err == nil)
 		} else {
 			recentUploads.forget(dest)
 		}
