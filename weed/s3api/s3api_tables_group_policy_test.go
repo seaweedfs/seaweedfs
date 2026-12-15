@@ -1,0 +1,75 @@
+package s3api
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/gorilla/mux"
+	"github.com/seaweedfs/seaweedfs/weed/pb/iam_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/iceberg"
+	"github.com/stretchr/testify/require"
+)
+
+// Policies attached to a caller's IAM groups grant and deny S3 Tables
+// operations on the S3 Tables API and the Iceberg catalog alike, and stop
+// applying once the caller leaves the group.
+func TestS3TablesGroupPolicies(t *testing.T) {
+	s3a, router, _ := newRowsTestServerOnFiler(t)
+	require.NoError(t, s3a.iam.PutPolicy("ListNamespaces", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",`+
+		`"Action":["s3tables:ListNamespaces","s3tables:GetNamespace"],"Resource":"arn:aws:s3tables:*:*:bucket/`+rowsTestBucket+`"}]}`))
+	require.NoError(t, s3a.iam.PutPolicy("DenyGetNamespace", `{"Version":"2012-10-17","Statement":[{"Effect":"Deny",`+
+		`"Action":"s3tables:GetNamespace","Resource":"*"}]}`))
+	for _, name := range []string{"member", "outsider"} {
+		require.NoError(t, s3a.iam.UpsertIdentity(&iam_pb.Identity{Name: name,
+			Credentials: []*iam_pb.Credential{{AccessKey: name, SecretKey: name + "-secret"}}}))
+	}
+	require.NoError(t, s3a.iam.PutGroup(&iam_pb.Group{Name: "admin", Members: []string{"member"}, PolicyNames: []string{"ListNamespaces"}}))
+
+	catalog := mux.NewRouter().SkipClean(true)
+	iceberg.NewServer(s3a, s3a).RegisterRoutes(catalog)
+	serve := func(handler http.Handler, identity, target string) (int, string) {
+		r := httptest.NewRequest(http.MethodGet, "http://localhost:8333"+target, nil)
+		signRowsRequest(t, r, identity, nil)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, r)
+		return rr.Code, rr.Body.String()
+	}
+	listNamespaces := func(identity string) (tablesAPI, icebergCatalog int) {
+		tablesAPI, body := serve(router, identity, "/namespaces/"+rowsTestBucketPath)
+		if tablesAPI == http.StatusOK {
+			var resp struct{ Namespaces []struct{ Namespace []string } }
+			require.NoError(t, json.Unmarshal([]byte(body), &resp), body)
+			require.Len(t, resp.Namespaces, 1, body)
+			require.Equal(t, []string{"ns"}, resp.Namespaces[0].Namespace)
+		}
+		icebergCatalog, body = serve(catalog, identity, "/v1/"+rowsTestBucket+"/namespaces")
+		if icebergCatalog == http.StatusOK {
+			require.JSONEq(t, `{"namespaces":[["ns"]]}`, body)
+		}
+		return tablesAPI, icebergCatalog
+	}
+	getNamespace := func(identity string) int {
+		code, _ := serve(router, identity, "/namespaces/"+rowsTestBucketPath+"/ns")
+		return code
+	}
+
+	tablesAPI, icebergCatalog := listNamespaces("member")
+	require.Equal(t, http.StatusOK, tablesAPI)
+	require.Equal(t, http.StatusOK, icebergCatalog)
+	require.Equal(t, http.StatusOK, getNamespace("member"))
+	tablesAPI, icebergCatalog = listNamespaces("outsider")
+	require.NotEqual(t, http.StatusOK, tablesAPI)
+	require.NotEqual(t, http.StatusOK, icebergCatalog)
+
+	require.NoError(t, s3a.iam.PutGroup(&iam_pb.Group{Name: "admin", Members: []string{"member"}, PolicyNames: []string{"ListNamespaces", "DenyGetNamespace"}}))
+	require.NotEqual(t, http.StatusOK, getNamespace("member"), "a group Deny vetoes the group's own Allow")
+	tablesAPI, _ = listNamespaces("member")
+	require.Equal(t, http.StatusOK, tablesAPI)
+
+	require.NoError(t, s3a.iam.PutGroup(&iam_pb.Group{Name: "admin", PolicyNames: []string{"ListNamespaces"}}))
+	tablesAPI, icebergCatalog = listNamespaces("member")
+	require.NotEqual(t, http.StatusOK, tablesAPI)
+	require.NotEqual(t, http.StatusOK, icebergCatalog)
+}

@@ -78,6 +78,9 @@ func NewServer(filerClient FilerClient, authenticator S3Authenticator) *Server {
 	if checker, ok := authenticator.(interface{ IsConfiguredAccountID(string) bool }); ok {
 		manager.SetLocalAccountChecker(checker.IsConfiguredAccountID)
 	}
+	if evaluator, ok := authenticator.(s3tables.IAMPolicyEvaluator); ok {
+		manager.SetIAMPolicyEvaluator(evaluator)
+	}
 	if source, ok := authenticator.(interface {
 		TrustedOIDCIssuers(context.Context) []string
 	}); ok {

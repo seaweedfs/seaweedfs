@@ -78,6 +78,9 @@ func NewServer(filerClient FilerClient, authenticator S3Authenticator) *Server {
 	if authenticator != nil {
 		manager.SetDefaultAllow(authenticator.DefaultAllow())
 	}
+	if evaluator, ok := authenticator.(s3tables.IAMPolicyEvaluator); ok {
+		manager.SetIAMPolicyEvaluator(evaluator)
+	}
 	internal := s3tables.NewManager()
 	internal.SetTrusted(true)
 	return &Server{
