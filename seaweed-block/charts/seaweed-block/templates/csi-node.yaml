@@ -45,6 +45,7 @@ spec:
             - "--endpoint=unix:///csi/csi.sock"
             - "--master=$(BLOCKMASTER_ADDR)"
             - "--node-id=$(NODE_NAME)"
+            - "--state-dir=/var/lib/sw-block-csi"
             {{- include "seaweed-block.masterTLSClientFlags" . | nindent 12 }}
             {{- if .Values.stage2Multipath.enabled }}
             - "--stage2-multipath"
@@ -71,6 +72,10 @@ spec:
             - name: kubelet-dir
               mountPath: /var/lib/kubelet
               mountPropagation: Bidirectional
+            # The node's records of staged volumes; a hostPath so they
+            # survive plugin restarts.
+            - name: node-state
+              mountPath: /var/lib/sw-block-csi
             - name: dev
               mountPath: /dev
             - name: iscsi-dir
@@ -99,6 +104,10 @@ spec:
           hostPath:
             path: {{ .Values.csiNode.kubeletPath | quote }}
             type: Directory
+        - name: node-state
+          hostPath:
+            path: {{ .Values.csiNode.stateDir | quote }}
+            type: DirectoryOrCreate
         - name: dev
           hostPath:
             path: /dev

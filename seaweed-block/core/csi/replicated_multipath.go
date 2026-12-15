@@ -37,11 +37,11 @@ func refuseMountedSeveralPaths(volumeID, replicationFactor string, paths int) er
 
 // mountedReplicationFactor is the only place a mounted volume's replication
 // factor is read. It is a node fact: the retained staged state for this same
-// staging path, else the marker written at stage. Staged state for another
+// staging path, else the node's record. Staged state or a record for another
 // staging path, or a request replicationFactor that contradicts the node fact,
-// is refused. A staging with no node fact (no marker: made before it existed)
-// takes the request's value, as a fresh stage does; a marker that cannot be
-// read is refused. Empty counts as replicated.
+// is refused. A staging with no node fact takes the request's value, as a
+// fresh stage does; a record that cannot be read is refused. Empty counts as
+// replicated.
 func (s *NodeServer) mountedReplicationFactor(volumeContext map[string]string, volumeID, stagingPath string) (string, error) {
 	s.stagedMu.Lock()
 	info := s.staged[volumeID]
@@ -55,13 +55,18 @@ func (s *NodeServer) mountedReplicationFactor(volumeContext map[string]string, v
 		}
 		fact = info.replicationFactor
 	} else {
-		marker, err := readReplicationFactorFile(stagingPath)
-		if err != nil {
-			return "", status.Errorf(codes.FailedPrecondition,
-				"volume %s: cannot read its replication-factor marker at %q (%v); stop the workload, unstage and restage the volume with one path",
-				volumeID, stagingPath, err)
+		rec, state, err := s.record(volumeID)
+		switch state {
+		case recordUnknown:
+			return "", s.refuseOwnRecord(volumeID, err)
+		case recordValid:
+			if !sameStagingPath(rec.StagingPath, stagingPath) {
+				return "", status.Errorf(codes.FailedPrecondition,
+					"volume %s is recorded at %q, not %q; stop the workload, unstage and restage the volume with one path",
+					volumeID, rec.StagingPath, stagingPath)
+			}
+			fact = rec.ReplicationFactor
 		}
-		fact = marker
 	}
 	requested := strings.TrimSpace(volumeContext["replicationFactor"])
 	if fact == "" {
@@ -139,7 +144,7 @@ func (s *NodeServer) checkMountedReplicatedPaths(ctx context.Context, volumeID, 
 }
 
 // mountedTransport is the transport a mounted volume was staged with: the
-// retained staged state first, then the staging transport marker.
+// retained staged state first, then the node's record.
 func (s *NodeServer) mountedTransport(volumeID, stagingPath string) string {
 	s.stagedMu.Lock()
 	info := s.staged[volumeID]
@@ -147,11 +152,14 @@ func (s *NodeServer) mountedTransport(volumeID, stagingPath string) string {
 	if info != nil && info.stagingPath == stagingPath && info.transport != "" {
 		return info.transport
 	}
-	return readTransportFile(stagingPath)
+	if rec, state, _ := s.record(volumeID); state == recordValid && sameStagingPath(rec.StagingPath, stagingPath) {
+		return rec.Transport
+	}
+	return ""
 }
 
 // mountedTarget is the IQN or NQN a mounted volume was staged with: the
-// retained staged state first, then the staging target marker. Empty when
+// retained staged state first, then the node's record. Empty when
 // neither proves it.
 func (s *NodeServer) mountedTarget(volumeID, stagingPath, transport string) string {
 	s.stagedMu.Lock()
@@ -165,7 +173,10 @@ func (s *NodeServer) mountedTarget(volumeID, stagingPath, transport string) stri
 			return info.iqn
 		}
 	}
-	return readTargetFile(stagingPath)
+	if rec, state, _ := s.record(volumeID); state == recordValid && sameStagingPath(rec.StagingPath, stagingPath) && rec.Transport == transport {
+		return rec.Target
+	}
+	return ""
 }
 
 func refuseMountedUnknownTarget(volumeID, replicationFactor string) error {

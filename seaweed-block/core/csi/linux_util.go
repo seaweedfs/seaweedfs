@@ -22,9 +22,18 @@ func NewDefaultNodeServerWithLookup(nodeID, iqnPrefix string, lookup PublishTarg
 }
 
 func NewDefaultNodeServerWithLookupAndEventReporter(nodeID, iqnPrefix string, lookup PublishTargetLookup, reporter EventReporter) *NodeServer {
+	return NewDefaultNodeServerWithState(nodeID, iqnPrefix, "", "", lookup, reporter)
+}
+
+// NewDefaultNodeServerWithState is the production node server: its records
+// of staged volumes are kept under stateDir, which must persist across
+// plugin restarts.
+func NewDefaultNodeServerWithState(nodeID, iqnPrefix, nqnPrefix, stateDir string, lookup PublishTargetLookup, reporter EventReporter) *NodeServer {
 	return NewNodeServer(NodeConfig{
 		NodeID:        nodeID,
 		IQNPrefix:     iqnPrefix,
+		NQNPrefix:     nqnPrefix,
+		StateDir:      stateDir,
 		ISCSIUtil:     &realISCSIUtil{},
 		NVMeUtil:      &realNVMeUtil{},
 		MountUtil:     &realMountUtil{},

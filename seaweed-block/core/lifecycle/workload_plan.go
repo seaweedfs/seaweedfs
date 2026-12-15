@@ -121,9 +121,9 @@ func PlanBlockVolumeWorkloads(volume VolumeRecord, placement PlacementIntent, no
 			DataAddr:             dataAddr,
 			CtrlAddr:             ctrlAddr,
 			ISCSIListenPort:      iscsiListenPort,
-			ISCSIQualifiedName:   fmt.Sprintf("%s:%s", cfg.IQNPrefix, volume.Spec.VolumeID),
+			ISCSIQualifiedName:   TargetName(cfg.IQNPrefix, volume.Spec.VolumeID),
 			NVMeListenPort:       nvmeListenPort,
-			NVMeSubsystemNQN:     fmt.Sprintf("%s:%s", cfg.NQNPrefix, volume.Spec.VolumeID),
+			NVMeSubsystemNQN:     TargetName(cfg.NQNPrefix, volume.Spec.VolumeID),
 			NVMeNSID:             1,
 		})
 	}
