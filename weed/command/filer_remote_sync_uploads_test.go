@@ -235,6 +235,28 @@ func TestFileCreatedAndDeletedQuicklyLeavesNoRemoteCopy(t *testing.T) {
 		assertNoCopy(t, remote)
 	})
 
+	t.Run("rewritten under a pending rename's marker, deleted before its stamp", func(t *testing.T) {
+		// an unscoped mount rewriting the file keeps the marker of a rename
+		// whose copy is pending: the rewrite's data is the content now, and
+		// its upload is what the delete removes
+		resetRecentUploads(t)
+		pending := lockEntry("", 1786096669)
+		pending.Extended = map[string][]byte{filer.ExtRemoteRenameSourceKey: []byte(syncDir + "/main.old")}
+		pending.RemoteEntry = &filer_pb.RemoteEntry{StorageName: "drive", RemoteETag: `"old"`, RemoteSize: 5, RemoteMtime: 1786096600}
+		rewritten := lockEntry("bbbb\n", 1786096670)
+		rewritten.Extended = pending.Extended
+		rewritten.RemoteEntry = pending.RemoteEntry
+		c, remote := newSyncFiler(t, rewritten), newObjectStore()
+		uploaded := false
+		remote.onWrite = func() { uploaded = true; c.remove("main.lock") }
+		process(t, c, remote, updateEvent(pending, rewritten))
+		if !uploaded {
+			t.Fatal("precondition: the rewrite was not uploaded")
+		}
+		process(t, c, remote, deleteEvent(rewritten))
+		assertNoCopy(t, remote)
+	})
+
 	t.Run("deleted after the remote wrote it back", func(t *testing.T) {
 		// stamped, then the gateway's write-back reports a later
 		// LastModified for the same bytes; the delete comes after that

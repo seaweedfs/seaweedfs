@@ -1113,11 +1113,12 @@ func isRemoteOnly(entry *filer_pb.Entry) bool {
 }
 
 // holdsRemoteContent reports an entry whose content an object holds: a
-// remote-only entry, or one whose pending-rename marker still reads its
-// source. An empty file has no data either, but none of its content lives
-// on the remote.
+// remote-only entry, or one without local data whose pending-rename marker
+// still reads its source. A mount rewriting the file can keep the marker, but
+// its data is then the content. An empty file has no data either, but none
+// of its content lives on the remote.
 func holdsRemoteContent(entry *filer_pb.Entry) bool {
-	return isRemoteOnly(entry) || len(entry.GetExtended()[filer.ExtRemoteRenameSourceKey]) > 0
+	return isRemoteOnly(entry) || !filer.HasData(entry) && len(entry.GetExtended()[filer.ExtRemoteRenameSourceKey]) > 0
 }
 
 // isDroppedLocalCopy reports a remote-only entry whose size is still the
