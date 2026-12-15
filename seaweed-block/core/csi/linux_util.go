@@ -464,7 +464,7 @@ func (r *realNVMeUtil) GetDeviceByNQN(ctx context.Context, nqn string) (string, 
 		case <-deadline:
 			return "", fmt.Errorf("timeout waiting for NVMe namespace for NQN %s", nqn)
 		case <-ticker.C:
-			devices, err := nvmeNamespaceDevices(nqn)
+			devices, err := nvmeNamespaceDevices("/sys", nqn)
 			if err != nil {
 				continue
 			}
@@ -621,8 +621,10 @@ func iterNVMeSubsystems(node any) []map[string]any {
 	return out
 }
 
-func nvmeNamespaceDevices(nqn string) ([]string, error) {
-	nqnFiles, err := filepath.Glob("/sys/class/nvme-subsystem/*/subsysnqn")
+// nvmeNamespaceDevices lists the block devices of the NVMe subsystem nqn,
+// read from sysfs under sysRoot.
+func nvmeNamespaceDevices(sysRoot, nqn string) ([]string, error) {
+	nqnFiles, err := filepath.Glob(filepath.Join(sysRoot, "class", "nvme-subsystem", "*", "subsysnqn"))
 	if err != nil {
 		return nil, err
 	}
