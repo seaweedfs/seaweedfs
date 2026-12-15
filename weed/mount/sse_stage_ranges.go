@@ -1,0 +1,264 @@
+package mount
+
+import (
+	"context"
+	"io"
+	"sort"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/mount_write"
+)
+
+// A clean chunk is still in the gateway, even if it shares a staging page
+// with a dirty one. A dirty chunk and the entire tail past the original EOF
+// (including holes) are authoritative in the encrypted stage.
+type sseStageRanges struct {
+	reader     *SSES3Reader
+	path, etag string
+	remoteSize int64
+	chunks     []*filer_pb.FileChunk
+	dirty      []bool
+	rebased    bool
+}
+
+func (s *sseCSIStage) startRanges(reader *SSES3Reader, path string) {
+	s.data.size = int64(s.baseSize)
+	s.partial = &sseStageRanges{reader: reader, path: path, etag: s.baseETag, remoteSize: s.data.size,
+		chunks: s.base.Chunks, dirty: make([]bool, len(s.base.Chunks))}
+}
+
+func (p *sseStageRanges) first(off int64) int {
+	return sort.Search(len(p.chunks), func(i int) bool {
+		c := p.chunks[i]
+		return c.Offset+int64(c.Size) > off
+	})
+}
+
+func (p *sseStageRanges) fetch(ctx context.Context, b []byte, off int64) error {
+	n, err := p.reader.readAt(ctx, p.path, p.etag, "", p.remoteSize, b, off)
+	if err == nil && n != int64(len(b)) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+// Stream each clean extent in one conditional GET. A separate GET for
+// every buffer would decrypt the same chunk prefix over and over.
+func (s *sseCSIStage) loadRange(ctx context.Context, off, end int64) error {
+	ctx, cancel := sseTransferContext(ctx, uint64(end-off))
+	defer cancel()
+	p := s.partial
+	body, n, err := p.reader.openRange(ctx, p.path, p.etag, "", p.remoteSize, off, end-off)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		defer body.Close()
+	}
+	if n != end-off {
+		return io.ErrUnexpectedEOF
+	}
+	// Fill a buffer before each write so short network reads don't force
+	// repeated encryption of a partially filled staging page.
+	buf := make([]byte, min(n, 1<<20))
+	defer clear(buf)
+	for off < end {
+		b := buf[:min(int64(len(buf)), end-off)]
+		if _, err := io.ReadFull(body, b); err != nil {
+			return err
+		}
+		if _, err := s.data.WriteAt(b, off); err != nil {
+			return err
+		}
+		off += int64(len(b))
+	}
+	return nil
+}
+
+// Caller holds the handle's entry lock. Publish dirty bits only after the
+// local write succeeds, so an interrupted write cannot turn data into holes.
+func (s *sseCSIStage) writeAt(ctx context.Context, data []byte, off int64) error {
+	p := s.partial
+	if p == nil {
+		_, err := s.data.WriteAt(data, off)
+		return err
+	}
+	start, end := p.first(off), off+int64(len(data))
+	i := start
+	for ; i < len(p.chunks) && p.chunks[i].Offset < end; i++ {
+		c := p.chunks[i]
+		if !p.dirty[i] && (off > c.Offset || end < c.Offset+int64(c.Size)) {
+			if err := s.loadRange(ctx, c.Offset, c.Offset+int64(c.Size)); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := s.data.WriteAt(data, off); err != nil {
+		return err
+	}
+	for j := start; j < i; j++ {
+		p.dirty[j] = true
+	}
+	return nil
+}
+
+func (s *sseCSIStage) readAt(ctx context.Context, b []byte, off int64) (int, error) {
+	n, err := s.data.ReadAt(b, off)
+	p := s.partial
+	if p == nil || n == 0 || err != nil && err != io.EOF {
+		return n, err
+	}
+	end := off + int64(n)
+	for i := p.first(off); i < len(p.chunks) && p.chunks[i].Offset < end; i++ {
+		if p.dirty[i] {
+			continue
+		}
+		c := p.chunks[i]
+		lo, hi := max(c.Offset, off), min(c.Offset+int64(c.Size), end)
+		if fetchErr := p.fetch(ctx, b[lo-off:hi-off], lo); fetchErr != nil {
+			return 0, fetchErr
+		}
+	}
+	return n, err
+}
+
+// Before unlink, resize, or any fallback to a full upload, remove the
+// dependency on the old object. Never serve an unfetched extent as zeros.
+func (s *sseCSIStage) materialize(ctx context.Context) error {
+	if s == nil || s.partial == nil {
+		return nil
+	}
+	p := s.partial
+	for i := 0; i < len(p.chunks); {
+		if p.dirty[i] {
+			i++
+			continue
+		}
+		start := p.chunks[i].Offset
+		for i < len(p.chunks) && !p.dirty[i] {
+			i++
+		}
+		last := p.chunks[i-1]
+		if err := s.loadRange(ctx, start, last.Offset+int64(last.Size)); err != nil {
+			return err
+		}
+	}
+	s.partial = nil
+	return nil
+}
+
+// Fold only the tail of a pure append. Carry a group of 64 small chunks
+// into the next size class, leaving the sealed prefix untouched. Even
+// one-byte appends need at most four levels before reaching 1 MiB. The
+// four incomplete groups fit below the Filer's 256-small-chunk limit.
+func (p *sseStageRanges) appendStart(added int64) int {
+	const fanout = 64
+	const maxTail = 4 << 20
+	i := len(p.chunks)
+	for _, limit := range [...]int64{fanout, fanout * fanout, fanout * fanout * fanout, 1 << 20} {
+		if added >= limit {
+			continue
+		}
+		j, total := i, added
+		for i-j < fanout-1 && total < maxTail {
+			// Stop at the first incomplete level. Otherwise even one-byte
+			// appends would repeatedly rewrite the higher levels.
+			if j == 0 || int64(p.chunks[j-1].Size) >= limit {
+				return i
+			}
+			n := int64(p.chunks[j-1].Size)
+			if total+n > maxTail {
+				break
+			}
+			j--
+			total += n
+		}
+		i, added = j, total
+	}
+	return i
+}
+
+// Only a pure append can expand a planned range into clean bytes.
+// Do not expose those bytes to the uploader until the GET is complete.
+func (s *sseCSIStage) prepareUpload(ctx context.Context, rs mount_write.Ranges) error {
+	p := s.partial
+	if p == nil {
+		return nil
+	}
+	if len(rs) == 0 {
+		return s.materialize(ctx)
+	}
+	if len(rs) == 1 && rs[0].End > p.remoteSize && rs[0].Start < p.remoteSize {
+		i := p.first(rs[0].Start)
+		if !p.dirty[i] {
+			if err := s.loadRange(ctx, rs[0].Start, p.remoteSize); err != nil {
+				return err
+			}
+			for ; i < len(p.chunks); i++ {
+				p.dirty[i] = true
+			}
+		}
+	}
+	return nil
+}
+
+func (s *sseCSIStage) planRanges() (mount_write.Ranges, int64) {
+	p := s.partial
+	if p == nil || p.rebased {
+		return nil, s.data.size
+	}
+	var rs mount_write.Ranges
+	var packed int64
+	add := func(start, end int64) {
+		packed += end - start
+		if n := len(rs); n > 0 && rs[n-1].End == start {
+			rs[n-1].End = end
+		} else {
+			rs = append(rs, mount_write.Range{Start: start, End: end})
+		}
+	}
+	for i, c := range p.chunks {
+		if p.dirty[i] {
+			add(c.Offset, c.Offset+int64(c.Size))
+		}
+	}
+	if s.data.size > p.remoteSize {
+		start := p.remoteSize
+		if len(rs) == 0 {
+			if i := p.appendStart(s.data.size - start); i < len(p.chunks) {
+				start = p.chunks[i].Offset
+			}
+		}
+		add(start, s.data.size)
+	}
+	if !rs.FitsFlat(p.chunks) || mount_write.Parse(rs.String(), packed, s.base) == nil {
+		return nil, s.data.size
+	}
+	return rs, packed
+}
+
+// A seekable view for the SDK checksum pass and the single signed POST.
+// No second plaintext file and no concatenation buffer.
+type packedSSEStage struct {
+	data   *sseStageFile
+	ranges mount_write.Ranges
+}
+
+func (p packedSSEStage) ReadAt(b []byte, off int64) (int, error) {
+	n := 0
+	for _, r := range p.ranges {
+		length := r.End - r.Start
+		if off >= length {
+			off -= length
+			continue
+		}
+		step := min(int64(len(b)-n), length-off)
+		got, err := p.data.ReadAt(b[n:n+int(step)], r.Start+off)
+		n += got
+		if err != nil || n == len(b) {
+			return n, err
+		}
+		off = 0
+	}
+	return n, io.EOF
+}
