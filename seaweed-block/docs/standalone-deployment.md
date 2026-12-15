@@ -227,11 +227,9 @@ Do these steps before you start blockvolume:
      - With `best-effort` (the default of `--replication-ack`) a write is
        acknowledged after the primary's own sync, with no replica, so
        blockmaster does not replace a lost primary by itself: the volume
-       waits and is shown as `best_effort_no_automatic_failover`. Only the
-       operator's failover changes its primary, and it can lose the writes
-       acknowledged last; an old primary that is only partitioned keeps
-       accepting writes that the new primary never sees. For a replicated
-       volume whose acknowledged writes must survive a failover, set
+       waits and is shown as `best_effort_no_automatic_failover`, and
+       `sw-block ops failover` refuses it. For a replicated volume whose
+       acknowledged writes must survive the loss of its primary, set
        `--replication-ack` to `sync-quorum` (or `sync-all`).
      - A volume whose replicas answer with no profile, or with another one
        than blockmaster's `--launcher-replication-ack`, is not replaced by
@@ -258,9 +256,10 @@ Do these steps before you start blockvolume:
      but still reachable by its clients can serve reads of its old data until
      the partition ends. With `sync-quorum` or `sync-all` its writes are
      refused, because the replicas it replicates to are fenced at the new
-     epoch; with `best-effort` it keeps accepting them (above). The same holds
-     after the operator's failover. Power the old node off or cut it from its clients to
-     end this window.
+     epoch; with `best-effort` nothing fences it, so it keeps accepting them,
+     and blockmaster does not replace it. With `sync-quorum` or `sync-all` the
+     same holds after the operator's failover. Power the old node off or cut it
+     from its clients to end this window.
 
 3. **Start blockvolume with the identity of one slot.** `--volume-id`,
    `--replica-id` and `--server-id` (`SWB_VOLUME_ID`, `SWB_REPLICA_ID`,

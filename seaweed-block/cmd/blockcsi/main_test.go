@@ -464,3 +464,14 @@ func TestParseFlags_MasterTLS(t *testing.T) {
 		t.Fatal("a partial TLS set was accepted")
 	}
 }
+
+func TestParseFlags_RejectsAnEmptyStateDir(t *testing.T) {
+	base := []string{"--endpoint", "unix:///var/run/blockcsi-test.sock", "--node-id", "node-a"}
+	if _, err := parseFlags(append(base, "--state-dir=")); err == nil {
+		t.Fatal("an empty --state-dir was accepted")
+	}
+	f, err := parseFlags(base)
+	if err != nil || f.stateDir != "/var/lib/sw-block-csi" {
+		t.Fatalf("default --state-dir: %q err=%v", f.stateDir, err)
+	}
+}

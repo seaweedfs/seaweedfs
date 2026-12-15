@@ -102,6 +102,9 @@ func (g *B2Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int
 	if entry.IsDirectory {
 		return nil
 	}
+	if skip, err := repl_util.SkipRemoteOnly(key, entry); skip || err != nil {
+		return err
+	}
 
 	totalSize := filer.FileSize(entry)
 	chunkViews, err := filer.ViewFromChunks(context.Background(), g.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
