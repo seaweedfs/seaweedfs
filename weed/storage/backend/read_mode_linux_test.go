@@ -68,7 +68,7 @@ func TestDatReadModesReadTheSameBytes(t *testing.T) {
 
 			// Bad offsets fail without disabling the mode.
 			modeBefore, fallbacksBefore := df.reader.mode.Load(), fallbacks()
-			for _, off := range []int64{-1, math.MaxInt64} {
+			for _, off := range []int64{-1, math.MaxInt64, math.MaxInt64 - 100} {
 				if _, err := df.ReadAt(make([]byte, 2), off); err == nil {
 					t.Fatalf("ReadAt(off=%d) succeeded", off)
 				}

@@ -55,7 +55,7 @@ func (df *DiskFile) ReadAt(p []byte, off int64) (n int, err error) {
 	if df.File == nil {
 		return 0, os.ErrClosed
 	}
-	if df.reader != nil && off >= 0 && int64(len(p)) <= math.MaxInt64-off {
+	if df.reader != nil && off >= 0 && int64(len(p)) <= math.MaxInt64-directAlign-off {
 		n, err = df.readAtMode(df.reader, p, off)
 	} else {
 		n, err = df.File.ReadAt(p, off)
