@@ -182,6 +182,10 @@ impl EcVolumeShard {
     /// that was mounted, whatever later happens to the path. `dup` shares the
     /// kernel file offset, which is why every read through it must be
     /// positional (`read_at`), never seek-based.
+    pub(crate) fn file(&self) -> Option<&File> {
+        self.ecd_file.as_ref()
+    }
+
     pub fn try_clone_file(&self) -> io::Result<File> {
         self.ecd_file
             .as_ref()

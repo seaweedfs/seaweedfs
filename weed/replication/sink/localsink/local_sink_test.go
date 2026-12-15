@@ -9,6 +9,43 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 )
 
+func TestLocalSinkSkipsRemoteOnlyFile(t *testing.T) {
+	sink := &LocalSink{Dir: t.TempDir()}
+	sink.SetSourceFiler(&source.FilerSource{})
+	entry := &filer_pb.Entry{
+		Name:        "file",
+		Attributes:  &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 4},
+		RemoteEntry: &filer_pb.RemoteEntry{RemoteSize: 4},
+	}
+	key := filepath.Join(sink.Dir, entry.Name)
+	if err := sink.CreateEntry(key, entry, nil); err != nil {
+		t.Fatal(err)
+	}
+	if files, err := os.ReadDir(sink.Dir); err != nil || len(files) != 0 {
+		t.Errorf("expected no placeholder or temporary file, got %v, err=%v", files, err)
+	}
+
+	if err := os.WriteFile(key, []byte("keep"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := sink.UpdateEntry(key, nil, "", entry, false, nil); err != nil || !found {
+		t.Fatalf("update: found=%v, err=%v", found, err)
+	}
+	if got, err := os.ReadFile(key); err != nil || string(got) != "keep" {
+		t.Errorf("backup after uncached update: got %q, err=%v", got, err)
+	}
+
+	// An explicit truncate is a real local change even with the remote stamp.
+	entry.MarkRemoteCut()
+	entry.Attributes.FileSize = 0
+	if err := sink.CreateEntry(key, entry, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(key); err != nil || len(got) != 0 {
+		t.Errorf("backup after truncate: got %q, err=%v", got, err)
+	}
+}
+
 // TestCreateEntry_OverwriteReadOnlyFile reproduces a bug where
 // filer.backup receives a create event (0-byte, mode 0400) followed by
 // an update event (with chunks) for the same file. The update event

@@ -15,6 +15,7 @@ use crate::storage::erasure_coding::ec_bitrot::{
 };
 use crate::storage::erasure_coding::ec_shard::*;
 use crate::storage::idx;
+use crate::storage::page_cache::{self, ReadCacheDropper, WriteCacheDropper};
 use crate::storage::types::*;
 use crate::storage::volume::volume_file_name;
 
@@ -324,6 +325,22 @@ pub fn rebuild_ec_files(
         }
     }
 
+    let mut input_caches: Vec<Option<ReadCacheDropper>> = shards
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            (!is_rebuild[i])
+                .then(|| ReadCacheDropper::new(s.file(), page_cache::OP_EC_REBUILD, true))
+        })
+        .collect();
+    let mut output_caches: Vec<Option<WriteCacheDropper>> = outputs
+        .iter()
+        .map(|slot| {
+            slot.as_ref()
+                .map(|s| WriteCacheDropper::new(s.2.as_ref(), page_cache::OP_EC_REBUILD, 0))
+        })
+        .collect();
+
     let block_size = ERASURE_CODING_SMALL_BLOCK_SIZE;
     let mut remaining = shard_size;
     let mut offset: u64 = 0;
@@ -342,6 +359,9 @@ pub fn rebuild_ec_files(
             if !is_rebuild[i] {
                 let mut buf = vec![0u8; to_process];
                 let n = shard.read_at(&mut buf, offset)?;
+                if let Some(c) = input_caches[i].as_mut() {
+                    c.done(offset, n as u64);
+                }
                 if n != to_process {
                     cleanup_outputs(std::mem::take(&mut outputs));
                     return Err(io::Error::new(
@@ -374,6 +394,9 @@ pub fn rebuild_ec_files(
                             cleanup_outputs(std::mem::take(&mut outputs));
                             return Err(e);
                         }
+                        if let Some(c) = output_caches[i].as_mut() {
+                            c.wrote(buf.len() as u64);
+                        }
                     }
                 }
             }
@@ -382,6 +405,8 @@ pub fn rebuild_ec_files(
         offset += to_process as u64;
         remaining -= to_process as i64;
     }
+    drop(input_caches);
+    drop(output_caches);
 
     // Verify regenerated shards against the sidecar. Reed-Solomon is
     // deterministic, so a regenerated shard that does NOT match the sidecar
@@ -543,6 +568,18 @@ pub fn verify_ec_shards(
         return Ok((broken_vec, details));
     }
 
+    // Own handles, read front to back.
+    let mut caches: Vec<ReadCacheDropper> = shards
+        .iter()
+        .map(|s| {
+            ReadCacheDropper::new(
+                s.as_ref().and_then(|s| s.file()),
+                page_cache::OP_EC_SCRUB,
+                true,
+            )
+        })
+        .collect();
+
     let block_size = ERASURE_CODING_SMALL_BLOCK_SIZE;
     let mut remaining = shard_size;
     let mut offset: u64 = 0;
@@ -564,6 +601,9 @@ pub fn verify_ec_shards(
                     Some(shard) => shard.read_at(&mut buffers[i], offset),
                     None => Err(io::Error::new(io::ErrorKind::NotFound, "shard not mounted")),
                 };
+                if let Ok(n) = read {
+                    caches[i].done(offset, n as u64);
+                }
                 if let Err(e) = read {
                     broken_shards.insert(i as u32);
                     details.push(format!("read error shard {}: {}", i, e));
@@ -609,6 +649,7 @@ pub fn verify_ec_shards(
         remaining -= to_process as i64;
     }
 
+    drop(caches);
     // Close all shards
     for shard in shards.iter_mut().flatten() {
         shard.close();
@@ -945,6 +986,10 @@ pub(crate) fn encode_dat_file(
     } = layout;
     let total_shards = data_shards + parity_shards;
     let mut buffers: Vec<Vec<u8>> = (0..total_shards).map(|_| vec![0u8; buffer_size]).collect();
+    let shard_caches = shards
+        .iter()
+        .map(|s| WriteCacheDropper::new(s.file(), page_cache::OP_EC_ENCODE, 0))
+        .collect();
     let mut run = EncodeRun {
         dat_file,
         rs,
@@ -952,6 +997,9 @@ pub(crate) fn encode_dat_file(
         shards,
         builders,
         data_shards,
+        // The data shards read the row in parallel stripes, not one stream.
+        dat_cache: ReadCacheDropper::new(Some(dat_file), page_cache::OP_EC_ENCODE, false),
+        shard_caches,
     };
 
     let mut remaining = dat_size;
@@ -988,6 +1036,8 @@ struct EncodeRun<'a> {
     shards: &'a mut [EcVolumeShard],
     builders: &'a mut [ShardChecksumBuilder],
     data_shards: usize,
+    dat_cache: ReadCacheDropper,
+    shard_caches: Vec<WriteCacheDropper>,
 }
 
 impl EncodeRun<'_> {
@@ -1021,6 +1071,7 @@ impl EncodeRun<'_> {
         for (i, buf) in self.buffers[..self.data_shards].iter_mut().enumerate() {
             let read_offset = offset + (i * block_size) as u64;
             let n = crate::storage::io::read_full_at(self.dat_file, buf, read_offset)?;
+            self.dat_cache.done(read_offset, n as u64);
             buf[n..].fill(0);
         }
 
@@ -1034,6 +1085,7 @@ impl EncodeRun<'_> {
         // length.
         for (i, buf) in self.buffers.iter().enumerate() {
             self.shards[i].write_all(buf)?;
+            self.shard_caches[i].wrote(buf.len() as u64);
             self.builders[i].write(buf);
         }
 

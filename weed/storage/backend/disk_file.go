@@ -42,6 +42,14 @@ func NewDiskFile(f *os.File) *DiskFile {
 	}
 }
 
+// OsFile returns the local file behind b, or nil when b is not a local disk file.
+func OsFile(b BackendStorageFile) *os.File {
+	if df, ok := b.(*DiskFile); ok {
+		return df.File
+	}
+	return nil
+}
+
 func (df *DiskFile) ReadAt(p []byte, off int64) (n int, err error) {
 	if df.File == nil {
 		return 0, os.ErrClosed
