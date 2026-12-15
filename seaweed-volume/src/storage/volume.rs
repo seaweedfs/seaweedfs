@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tracing::{debug, error, info, warn};
 
-use crate::storage::dat_read_mode::DatReader;
+use crate::storage::dat_read_mode::{DatReader, dat_read_mode};
 use crate::storage::disk_location::is_read_only_mount;
 use crate::storage::idx;
 use crate::storage::io::read_exact_at;
@@ -2279,7 +2279,7 @@ impl Volume {
         io.dat_reader = io
             .dat_file
             .as_ref()
-            .map(|f| Arc::new(DatReader::open(f, &dat_path)));
+            .map(|f| Arc::new(DatReader::open(f, &dat_path, dat_read_mode())));
         let mut remote_super_block_failed = false;
         if already_has_super_block {
             match self.read_super_block(io) {
@@ -5394,7 +5394,11 @@ impl Volume {
         let file = open_volume_file(OpenOptions::new().read(true).write(true), self.dat_path())?;
         let mut io = self.io.write().unwrap();
         io.remote_dat_file = None;
-        io.dat_reader = Some(Arc::new(DatReader::open(&file, &self.dat_path())));
+        io.dat_reader = Some(Arc::new(DatReader::open(
+            &file,
+            &self.dat_path(),
+            dat_read_mode(),
+        )));
         io.dat_file = Some(file);
         Ok(())
     }

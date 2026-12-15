@@ -89,8 +89,7 @@ pub(crate) struct DatReader {
 static FALLBACK_WARNED: Mutex<Vec<(DatReadMode, &'static str)>> = Mutex::new(Vec::new());
 
 impl DatReader {
-    pub(crate) fn open(file: &File, path: &str) -> DatReader {
-        let mode = dat_read_mode();
+    pub(crate) fn open(file: &File, path: &str, mode: DatReadMode) -> DatReader {
         let mut r = DatReader {
             mode: AtomicU8::new(mode as u8),
             direct: None,
@@ -366,13 +365,19 @@ mod sys {
                 iov_base: buf[n..].as_mut_ptr().cast(),
                 iov_len: buf.len() - n,
             };
+            // The raw syscall, since musl before 1.2.5 has no preadv2 symbol.
+            // The kernel takes the offset as two longs, low then high.
+            let pos = offset + n as u64;
+            let half = libc::c_ulong::BITS / 2;
             // SAFETY: `iov` points into `buf`, valid for writes of `iov_len` bytes.
             let r = unsafe {
-                libc::preadv2(
+                libc::syscall(
+                    libc::SYS_preadv2,
                     file.as_raw_fd(),
                     &iov,
                     1,
-                    (offset + n as u64) as libc::off_t,
+                    pos as libc::c_ulong,
+                    (pos >> half >> half) as libc::c_ulong,
                     libc::RWF_DONTCACHE,
                 )
             };
@@ -522,14 +527,19 @@ mod tests {
         let path = path.to_str().unwrap().to_string();
         let size = data.len() as u64;
 
-        for mode in MODES {
-            set_dat_read_mode(mode);
+        // The process-wide mode stays buffered: volumes other tests open in
+        // parallel take it.
+        set_dat_read_mode(DatReadMode::Buffered);
+        for m in MODES {
+            let want = i64::from(m == DatReadMode::Buffered);
             assert_eq!(
                 metrics::DAT_READ_MODE
-                    .with_label_values(&[mode.as_str()])
+                    .with_label_values(&[m.as_str()])
                     .get(),
-                1
+                want
             );
+        }
+        for mode in MODES {
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -546,7 +556,7 @@ mod tests {
                     .sum()
             };
             let before = fallbacks();
-            let reader = DatReader::open(&file, &path);
+            let reader = DatReader::open(&file, &path, mode);
 
             let mut spans = vec![(0, size), (size - 1, 1), (size - 100, 100), (4095, 2)];
             for _ in 0..300 {
@@ -572,6 +582,7 @@ mod tests {
             );
 
             // An offset that cannot be aligned fails without disabling the mode.
+            let (mode_before, fallbacks_before) = (reader.mode(), fallbacks());
             let mut one = [0u8; 1];
             assert_eq!(
                 reader
@@ -580,6 +591,8 @@ mod tests {
                     .kind(),
                 io::ErrorKind::InvalidInput
             );
+            assert_eq!(reader.mode(), mode_before);
+            assert_eq!(fallbacks(), fallbacks_before);
 
             // A needle appended and read back before writeback.
             let fresh: Vec<u8> = (0..10000).map(|_| lcg(&mut seed) as u8).collect();
@@ -604,6 +617,5 @@ mod tests {
                     > 0
             );
         }
-        set_dat_read_mode(DatReadMode::Buffered);
     }
 }
