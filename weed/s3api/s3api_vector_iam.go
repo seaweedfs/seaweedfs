@@ -46,7 +46,7 @@ func (s3a *S3ApiServer) EvaluateIAMPolicy(r *http.Request, action, resource stri
 		allowed = s3a.iam.VerifyActionPermission(r, identity, Action(action), resource, "") == s3err.ErrNone
 		return allowed, hasSessionToken(r) && !allowed
 	}
-	return result == attachedIAMPolicyAllow, false
+	return result == attachedIAMPolicyAllow && identity.allowsPermissionBoundary(r, Action(action), resource, ""), false
 }
 
 type vectorIAMConditionsKey struct{}

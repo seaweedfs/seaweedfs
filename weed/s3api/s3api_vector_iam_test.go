@@ -60,3 +60,18 @@ func TestVectorIAMBucketTagDeny(t *testing.T) {
 	require.False(t, allowed)
 	require.True(t, denied)
 }
+
+func TestTablesIAMPolicyBoundary(t *testing.T) {
+	iam := &IdentityAccessManagement{isAuthEnabled: true}
+	require.NoError(t, iam.PutPolicy("tables", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3tables:*","Resource":"*"}]}`))
+	identity := &Identity{Name: "reader", PolicyNames: []string{"tables"}, permissionBoundary: []Action{"s3tables:ListNamespaces"}}
+	r := httptest.NewRequest("POST", "/", nil)
+	r = r.WithContext(s3_constants.SetIdentityInContext(r.Context(), identity))
+	server := &S3ApiServer{iam: iam}
+	const bucket = "arn:aws:s3tables:us-east-1:000000000000:bucket/warehouse"
+	allowed, _ := server.EvaluateIAMPolicy(r, "s3tables:ListNamespaces", bucket, &s3tables.PolicyContext{})
+	require.True(t, allowed)
+	allowed, denied := server.EvaluateIAMPolicy(r, "s3tables:DeleteTableBucket", bucket, &s3tables.PolicyContext{})
+	require.False(t, allowed, "the parent's Allow stays inside the service account's boundary")
+	require.False(t, denied)
+}
