@@ -95,8 +95,7 @@ func uploadReaderInChunks(ctx context.Context, reader io.Reader, opt *ChunkedUpl
 	var chunkOffset int64 = 0
 
 	var wg sync.WaitGroup
-	const bytesBufferCounter = 4
-	bytesBufferLimitChan := make(chan struct{}, bytesBufferCounter)
+	bytesBufferLimitChan := make(chan struct{}, util.ChunkBuffers(ctx, int64(opt.ChunkSize)))
 
 	// objectFailed reports whether another chunk has already doomed the upload,
 	// so an in-flight chunk stops spending its retry budget on bytes nobody
