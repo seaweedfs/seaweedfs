@@ -117,18 +117,18 @@ func (c *liveFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntryRequ
 }
 
 const (
-	unstampedMount = "/buckets/repos"
-	unstampedDir   = "/buckets/repos/app.git/refs/heads"
-	lockKey        = "/app.git/refs/heads/main.lock"
+	syncMount = "/buckets/repos"
+	syncDir   = "/buckets/repos/app.git/refs/heads"
+	lockKey   = "/app.git/refs/heads/main.lock"
 )
 
-var unstampedMountLoc = &remote_pb.RemoteStorageLocation{Name: "drive", Bucket: "repos", Path: "/"}
+var syncMountLoc = &remote_pb.RemoteStorageLocation{Name: "drive", Bucket: "repos", Path: "/"}
 
-// newUnstampedFiler is a filer holding the mount table and the given entries
-// of unstampedDir, by name.
-func newUnstampedFiler(t *testing.T, entries ...*filer_pb.Entry) *liveFiler {
+// newSyncFiler is a filer holding the mount table and the given entries
+// of syncDir, by name.
+func newSyncFiler(t *testing.T, entries ...*filer_pb.Entry) *liveFiler {
 	t.Helper()
-	content, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{unstampedMount: unstampedMountLoc}})
+	content, err := proto.Marshal(&remote_pb.RemoteStorageMapping{Mappings: map[string]*remote_pb.RemoteStorageLocation{syncMount: syncMountLoc}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,33 +142,33 @@ func newUnstampedFiler(t *testing.T, entries ...*filer_pb.Entry) *liveFiler {
 }
 
 func (c *liveFiler) set(e *filer_pb.Entry) {
-	c.entries[unstampedDir+"/"+e.Name] = proto.Clone(e).(*filer_pb.Entry)
+	c.entries[syncDir+"/"+e.Name] = proto.Clone(e).(*filer_pb.Entry)
 }
 
-func (c *liveFiler) remove(name string) { delete(c.entries, unstampedDir+"/"+name) }
+func (c *liveFiler) remove(name string) { delete(c.entries, syncDir+"/"+name) }
 
-func (c *liveFiler) get(name string) *filer_pb.Entry { return c.entries[unstampedDir+"/"+name] }
+func (c *liveFiler) get(name string) *filer_pb.Entry { return c.entries[syncDir+"/"+name] }
 
 func lockEntry(content string, mtime int64) *filer_pb.Entry {
 	return &filer_pb.Entry{Name: "main.lock", Content: []byte(content), Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileSize: uint64(len(content)), FileMode: 0644}}
 }
 
 func createEvent(e *filer_pb.Entry) *filer_pb.SubscribeMetadataResponse {
-	return &filer_pb.SubscribeMetadataResponse{Directory: unstampedDir, EventNotification: &filer_pb.EventNotification{NewEntry: e, NewParentPath: unstampedDir}}
+	return &filer_pb.SubscribeMetadataResponse{Directory: syncDir, EventNotification: &filer_pb.EventNotification{NewEntry: e, NewParentPath: syncDir}}
 }
 
 func updateEvent(oldEntry, newEntry *filer_pb.Entry) *filer_pb.SubscribeMetadataResponse {
-	return &filer_pb.SubscribeMetadataResponse{Directory: unstampedDir, EventNotification: &filer_pb.EventNotification{OldEntry: oldEntry, NewEntry: newEntry, NewParentPath: unstampedDir}}
+	return &filer_pb.SubscribeMetadataResponse{Directory: syncDir, EventNotification: &filer_pb.EventNotification{OldEntry: oldEntry, NewEntry: newEntry, NewParentPath: syncDir}}
 }
 
 func deleteEvent(e *filer_pb.Entry) *filer_pb.SubscribeMetadataResponse {
-	return &filer_pb.SubscribeMetadataResponse{Directory: unstampedDir, EventNotification: &filer_pb.EventNotification{OldEntry: e, DeleteChunks: true}}
+	return &filer_pb.SubscribeMetadataResponse{Directory: syncDir, EventNotification: &filer_pb.EventNotification{OldEntry: e, DeleteChunks: true}}
 }
 
-func resetUnstampedUploads(t *testing.T) {
+func resetRecentUploads(t *testing.T) {
 	t.Helper()
-	unstampedUploads = newUnstampedUploadTracker()
-	t.Cleanup(func() { unstampedUploads = newUnstampedUploadTracker() })
+	recentUploads = newUploadTracker()
+	t.Cleanup(func() { recentUploads = newUploadTracker() })
 }
 
 // TestFileCreatedAndDeletedQuicklyLeavesNoRemoteCopy: a file under a remote
@@ -183,11 +183,11 @@ func TestFileCreatedAndDeletedQuicklyLeavesNoRemoteCopy(t *testing.T) {
 		var err error
 		switch {
 		case filer_pb.IsCreate(resp):
-			err = processCreateEvent(c, c, "", remote, unstampedMount, unstampedMountLoc, resp, false, "")
+			err = processCreateEvent(c, c, "", remote, syncMount, syncMountLoc, resp, false, "")
 		case filer_pb.IsDelete(resp):
-			err = processDeleteEvent(c, remote, unstampedMount, unstampedMountLoc, resp)
+			err = processDeleteEvent(c, remote, syncMount, syncMountLoc, resp)
 		default:
-			err = processUpdateEvent(c, c, "", remote, unstampedMount, unstampedMountLoc, resp)
+			err = processUpdateEvent(c, c, "", remote, syncMount, syncMountLoc, resp)
 		}
 		if err != nil {
 			t.Fatalf("event: %v", err)
@@ -205,9 +205,9 @@ func TestFileCreatedAndDeletedQuicklyLeavesNoRemoteCopy(t *testing.T) {
 		// the first upload is in flight, then unlinks it: the first stamp
 		// is refused as stale, the rewrite's event finds the entry gone, and
 		// the delete's event carries no stamp
-		resetUnstampedUploads(t)
+		resetRecentUploads(t)
 		v1, v2 := lockEntry("aaaa\n", 1786096669), lockEntry("bbbb\n", 1786096670)
-		c, remote := newUnstampedFiler(t, v1), newObjectStore()
+		c, remote := newSyncFiler(t, v1), newObjectStore()
 		remote.onWrite = func() { c.set(v2); remote.onWrite = nil }
 		process(t, c, remote, createEvent(v1))
 		c.remove("main.lock")
@@ -220,11 +220,11 @@ func TestFileCreatedAndDeletedQuicklyLeavesNoRemoteCopy(t *testing.T) {
 		// maintenance.lock and gc locks are empty: a chmod reaches the
 		// upload as never replicated, the entry is gone when the stamp
 		// lands, and an entry without data was taken for a remote-only one
-		resetUnstampedUploads(t)
+		resetRecentUploads(t)
 		empty := lockEntry("", 1786096669)
 		chmod := proto.Clone(empty).(*filer_pb.Entry)
 		chmod.Attributes.FileMode = 0600
-		c, remote := newUnstampedFiler(t, chmod), newObjectStore()
+		c, remote := newSyncFiler(t, chmod), newObjectStore()
 		uploaded := false
 		remote.onWrite = func() { uploaded = true; c.remove("main.lock") }
 		process(t, c, remote, updateEvent(empty, chmod))
@@ -238,9 +238,9 @@ func TestFileCreatedAndDeletedQuicklyLeavesNoRemoteCopy(t *testing.T) {
 	t.Run("deleted after the remote wrote it back", func(t *testing.T) {
 		// stamped, then the gateway's write-back reports a later
 		// LastModified for the same bytes; the delete comes after that
-		resetUnstampedUploads(t)
+		resetRecentUploads(t)
 		v1 := lockEntry("aaaa\n", 1786096669)
-		c, remote := newUnstampedFiler(t, v1), newObjectStore()
+		c, remote := newSyncFiler(t, v1), newObjectStore()
 		process(t, c, remote, createEvent(v1))
 		stamped := c.get("main.lock")
 		if stamped.GetRemoteEntry() == nil {
@@ -252,12 +252,28 @@ func TestFileCreatedAndDeletedQuicklyLeavesNoRemoteCopy(t *testing.T) {
 		assertNoCopy(t, remote)
 	})
 
+	t.Run("deleted through a filer that had not seen its stamp", func(t *testing.T) {
+		// with several filers the stamp reaches the one serving the mount
+		// asynchronously, and a delete there within milliseconds logs the
+		// entry as it was before the stamp
+		resetRecentUploads(t)
+		v1 := lockEntry("aaaa\n", 1786096669)
+		c, remote := newSyncFiler(t, v1), newObjectStore()
+		process(t, c, remote, createEvent(v1))
+		if c.get("main.lock").GetRemoteEntry() == nil {
+			t.Fatal("precondition: the upload was not stamped")
+		}
+		c.remove("main.lock")
+		process(t, c, remote, deleteEvent(v1))
+		assertNoCopy(t, remote)
+	})
+
 	t.Run("renamed onto the ref after an unstamped upload", func(t *testing.T) {
 		// the rename's old key is deleted outright; nothing is left to
 		// remember for it
-		resetUnstampedUploads(t)
+		resetRecentUploads(t)
 		v1, v2 := lockEntry("aaaa\n", 1786096669), lockEntry("bbbb\n", 1786096670)
-		c, remote := newUnstampedFiler(t, v1), newObjectStore()
+		c, remote := newSyncFiler(t, v1), newObjectStore()
 		remote.onWrite = func() { c.set(v2); remote.onWrite = nil }
 		process(t, c, remote, createEvent(v1))
 		renamed := proto.Clone(v2).(*filer_pb.Entry)
@@ -266,55 +282,99 @@ func TestFileCreatedAndDeletedQuicklyLeavesNoRemoteCopy(t *testing.T) {
 		c.set(renamed)
 		process(t, c, remote, updateEvent(v2, renamed))
 		assertNoCopy(t, remote)
-		if got := unstampedUploads.remembered(&remote_pb.RemoteStorageLocation{Name: "drive", Bucket: "repos", Path: lockKey}); got != nil {
+		if got := recentUploads.remembered(&remote_pb.RemoteStorageLocation{Name: "drive", Bucket: "repos", Path: lockKey}); got != nil {
 			t.Errorf("remembered %v after the key was deleted", got)
 		}
 	})
 }
 
-// TestUnstampedUploadKeepsAnObjectWrittenOverIt: the remembered upload is the
-// object this process wrote. Anything written over the key since, by another
-// writer or a rename's copy, is not it and stays.
-func TestUnstampedUploadKeepsAnObjectWrittenOverIt(t *testing.T) {
-	resetUnstampedUploads(t)
-	v1, v2 := lockEntry("aaaa\n", 1786096669), lockEntry("bbbb\n", 1786096670)
-	c, remote := newUnstampedFiler(t, v1), newObjectStore()
-	remote.onWrite = func() { c.set(v2); remote.onWrite = nil }
-	if err := processCreateEvent(c, c, "", remote, unstampedMount, unstampedMountLoc, createEvent(v1), false, ""); err != nil {
-		t.Fatal(err)
-	}
-	c.remove("main.lock")
-	remote.put(lockKey, []byte("someone else's\n"))
-	if err := processDeleteEvent(c, remote, unstampedMount, unstampedMountLoc, deleteEvent(v2)); err != nil {
-		t.Fatal(err)
-	}
-	if got := string(remote.objects[lockKey].body); got != "someone else's\n" {
-		t.Errorf("object = %q, want the one written over the upload kept", got)
+// TestRememberedUploadKeepsAnObjectWrittenOverIt: the remembered upload is
+// the object this process wrote. Anything written over the key since, by
+// another writer or a rename's copy, is not it and stays.
+func TestRememberedUploadKeepsAnObjectWrittenOverIt(t *testing.T) {
+	for _, refused := range []bool{true, false} {
+		name := "stamp landed"
+		if refused {
+			name = "stamp refused"
+		}
+		t.Run(name, func(t *testing.T) {
+			resetRecentUploads(t)
+			v1, v2 := lockEntry("aaaa\n", 1786096669), lockEntry("bbbb\n", 1786096670)
+			c, remote := newSyncFiler(t, v1), newObjectStore()
+			if refused {
+				remote.onWrite = func() { c.set(v2); remote.onWrite = nil }
+			}
+			if err := processCreateEvent(c, c, "", remote, syncMount, syncMountLoc, createEvent(v1), false, ""); err != nil {
+				t.Fatal(err)
+			}
+			c.remove("main.lock")
+			remote.put(lockKey, []byte("someone else's\n"))
+			if err := processDeleteEvent(c, remote, syncMount, syncMountLoc, deleteEvent(v1)); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(remote.objects[lockKey].body); got != "someone else's\n" {
+				t.Errorf("object = %q, want the one written over the upload kept", got)
+			}
+		})
 	}
 }
 
-// TestStampedUploadIsForgotten: once a stamp lands on the key the entry
-// carries it, and the remembered upload has nothing left to say.
-func TestStampedUploadIsForgotten(t *testing.T) {
-	resetUnstampedUploads(t)
+// TestStampReplacesTheRememberedUpload: a later upload to the key, stamped,
+// is what the key holds now, and what its delete goes by.
+func TestStampReplacesTheRememberedUpload(t *testing.T) {
+	resetRecentUploads(t)
 	v1, v2 := lockEntry("aaaa\n", 1786096669), lockEntry("bbbb\n", 1786096670)
-	c, remote := newUnstampedFiler(t, v1), newObjectStore()
+	c, remote := newSyncFiler(t, v1), newObjectStore()
 	remote.onWrite = func() { c.set(v2); remote.onWrite = nil }
-	if err := processCreateEvent(c, c, "", remote, unstampedMount, unstampedMountLoc, createEvent(v1), false, ""); err != nil {
+	if err := processCreateEvent(c, c, "", remote, syncMount, syncMountLoc, createEvent(v1), false, ""); err != nil {
 		t.Fatal(err)
 	}
 	dest := &remote_pb.RemoteStorageLocation{Name: "drive", Bucket: "repos", Path: lockKey}
-	if unstampedUploads.remembered(dest) == nil {
+	refused := recentUploads.remembered(dest)
+	if refused == nil {
 		t.Fatal("precondition: the refused stamp was not remembered")
 	}
-	if err := processUpdateEvent(c, c, "", remote, unstampedMount, unstampedMountLoc, updateEvent(v1, v2)); err != nil {
+	if err := processUpdateEvent(c, c, "", remote, syncMount, syncMountLoc, updateEvent(v1, v2)); err != nil {
 		t.Fatal(err)
 	}
-	if c.get("main.lock").GetRemoteEntry() == nil {
+	stamp := c.get("main.lock").GetRemoteEntry()
+	if stamp == nil {
 		t.Fatal("precondition: the rewrite was not stamped")
 	}
-	if got := unstampedUploads.remembered(dest); got != nil {
-		t.Errorf("remembered %v after a stamp landed", got)
+	got := recentUploads.remembered(dest)
+	if got.GetRemoteETag() != stamp.GetRemoteETag() || got.GetRemoteETag() == refused.GetRemoteETag() {
+		t.Errorf("remembered ETag %q, want the rewrite's %q", got.GetRemoteETag(), stamp.GetRemoteETag())
+	}
+}
+
+// TestUploadTrackerKeepsTwoGenerations: at the bound the tracker starts a new
+// generation and still answers for the previous one, so the uploads of the
+// last moments are never all dropped at once.
+func TestUploadTrackerKeepsTwoGenerations(t *testing.T) {
+	tr := newUploadTracker()
+	loc := func(i int) *remote_pb.RemoteStorageLocation {
+		return &remote_pb.RemoteStorageLocation{Name: "drive", Bucket: "repos", Path: fmt.Sprintf("/k%d", i)}
+	}
+	remember := func(from, to int) {
+		for i := from; i < to; i++ {
+			tr.remember(loc(i), &filer_pb.RemoteEntry{RemoteETag: fmt.Sprint(i)})
+		}
+	}
+	half := recentUploadsRemembered / 2
+	remember(0, half+1) // the last one starts the second generation
+	if tr.remembered(loc(0)) == nil || tr.remembered(loc(half)) == nil {
+		t.Fatal("a new generation dropped the previous one")
+	}
+	remember(half+1, 2*half) // fills the second generation
+	if tr.remembered(loc(0)) == nil {
+		t.Fatal("dropped a record of the previous generation early")
+	}
+	remember(2*half, 2*half+1) // starts the third
+	if got := tr.remembered(loc(0)); got != nil {
+		t.Errorf("remembered %v two generations later", got)
+	}
+	if tr.remembered(loc(half)) == nil || tr.remembered(loc(2*half)) == nil {
+		t.Error("dropped the records of the last two generations")
 	}
 }
 
@@ -325,10 +385,10 @@ func TestStampedUploadIsForgotten(t *testing.T) {
 func TestMetadataUpdateKeepsTheUnstampedUpload(t *testing.T) {
 	for _, deletedFirst := range []bool{true, false} {
 		t.Run(fmt.Sprintf("deleted before the chmod event %v", deletedFirst), func(t *testing.T) {
-			resetUnstampedUploads(t)
+			resetRecentUploads(t)
 			v0 := lockEntry("aaaa\n", 1786096669)
-			c, remote := newUnstampedFiler(t, v0), newObjectStore()
-			if err := processCreateEvent(c, c, "", remote, unstampedMount, unstampedMountLoc, createEvent(v0), false, ""); err != nil {
+			c, remote := newSyncFiler(t, v0), newObjectStore()
+			if err := processCreateEvent(c, c, "", remote, syncMount, syncMountLoc, createEvent(v0), false, ""); err != nil {
 				t.Fatal(err)
 			}
 			stamped := c.get("main.lock")
@@ -342,13 +402,13 @@ func TestMetadataUpdateKeepsTheUnstampedUpload(t *testing.T) {
 			chmod.Attributes.FileMode = 0600
 			c.set(rewrite)
 			remote.onWrite = func() { c.set(chmod); remote.onWrite = nil }
-			if err := processUpdateEvent(c, c, "", remote, unstampedMount, unstampedMountLoc, updateEvent(stamped, rewrite)); err != nil {
+			if err := processUpdateEvent(c, c, "", remote, syncMount, syncMountLoc, updateEvent(stamped, rewrite)); err != nil {
 				t.Fatal(err)
 			}
 			if deletedFirst {
 				c.remove("main.lock")
 			}
-			if err := processUpdateEvent(c, c, "", remote, unstampedMount, unstampedMountLoc, updateEvent(rewrite, chmod)); err != nil {
+			if err := processUpdateEvent(c, c, "", remote, syncMount, syncMountLoc, updateEvent(rewrite, chmod)); err != nil {
 				t.Fatal(err)
 			}
 			if !deletedFirst {
@@ -357,12 +417,46 @@ func TestMetadataUpdateKeepsTheUnstampedUpload(t *testing.T) {
 				}
 				c.remove("main.lock")
 			}
-			if err := processDeleteEvent(c, remote, unstampedMount, unstampedMountLoc, deleteEvent(chmod)); err != nil {
+			if err := processDeleteEvent(c, remote, syncMount, syncMountLoc, deleteEvent(chmod)); err != nil {
 				t.Fatal(err)
 			}
 			if o, ok := remote.objects[lockKey]; ok {
 				t.Errorf("the remote still holds %s (%q)", lockKey, o.body)
 			}
 		})
+	}
+}
+
+// TestDeleteGoesByAnImportedStamp: after this process uploaded and stamped a
+// key, another writer replaced the object and remote.meta.sync brought it in.
+// The delete's event carries the newer object's stamp, and that object goes
+// although the remembered upload no longer describes the key.
+func TestDeleteGoesByAnImportedStamp(t *testing.T) {
+	resetRecentUploads(t)
+	v0 := lockEntry("aaaa\n", 1786096669)
+	c, remote := newSyncFiler(t, v0), newObjectStore()
+	if err := processCreateEvent(c, c, "", remote, syncMount, syncMountLoc, createEvent(v0), false, ""); err != nil {
+		t.Fatal(err)
+	}
+	stamped := c.get("main.lock")
+	if stamped.GetRemoteEntry() == nil || recentUploads.remembered(&remote_pb.RemoteStorageLocation{Name: syncMountLoc.Name, Bucket: syncMountLoc.Bucket, Path: lockKey}) == nil {
+		t.Fatal("precondition: the upload was not stamped and remembered")
+	}
+	replaced := remote.entryOf(syncMountLoc, remote.put(lockKey, []byte("bbbbbb\n")))
+	imported := proto.Clone(stamped).(*filer_pb.Entry)
+	imported.Content = nil
+	imported.RemoteEntry = replaced
+	imported.Attributes.Mtime = replaced.RemoteMtime
+	imported.Attributes.FileSize = uint64(replaced.RemoteSize)
+	c.set(imported)
+	if err := processUpdateEvent(c, c, "", remote, syncMount, syncMountLoc, updateEvent(stamped, imported)); err != nil {
+		t.Fatal(err)
+	}
+	c.remove("main.lock")
+	if err := processDeleteEvent(c, remote, syncMount, syncMountLoc, deleteEvent(imported)); err != nil {
+		t.Fatal(err)
+	}
+	if o, ok := remote.objects[lockKey]; ok {
+		t.Errorf("the remote still holds %s (%q)", lockKey, o.body)
 	}
 }
