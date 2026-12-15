@@ -124,6 +124,35 @@ func TestTransactionThatAsksRefusesConflicts(t *testing.T) {
 	}
 }
 
+// A refused write aborts the transaction: what fails after it, the commit too,
+// fails for the conflict even when the caller went on past the refusal, while
+// a transaction with no refused write keeps the database's errors.
+func TestRefusedWriteFailsTheRestOfItsTransactionAsAConflict(t *testing.T) {
+	aborted := errors.New("current transaction is aborted, commands ignored until end of transaction block")
+	rolledBack := errors.New("commit unexpectedly resulted in rollback")
+	for _, refused := range []bool{false, true} {
+		d := &conflictDriver{fail: map[string]error{"INSERT": errSerialization, "UPDATE": aborted}, commitErr: rolledBack}
+		store := conflictRefusingStore(d)
+		ctx, err := store.BeginTransaction(filer.WithConflictsRefused(context.Background()))
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		if refused {
+			if err := store.InsertEntry(ctx, &filer.Entry{FullPath: "/dir/f"}); !errors.Is(err, filer.ErrTransactionConflict) {
+				t.Fatalf("InsertEntry: %v, want a transaction conflict", err)
+			}
+		}
+		updateErr := store.UpdateEntry(ctx, &filer.Entry{FullPath: "/dir/g"})
+		commitErr := store.CommitTransaction(ctx)
+		for name, err := range map[string]error{"UpdateEntry": updateErr, "CommitTransaction": commitErr} {
+			if errors.Is(err, filer.ErrTransactionConflict) != refused || err == nil {
+				t.Errorf("refused %v: %s: %v, want a transaction conflict %v", refused, name, err, refused)
+			}
+		}
+		store.DB.Close()
+	}
+}
+
 // The store's other transactions keep READ COMMITTED and the database's errors.
 func TestTransactionThatDoesNotAskKeepsItsErrors(t *testing.T) {
 	d := &conflictDriver{fail: map[string]error{"INSERT": errSerialization}, commitErr: errSerialization}

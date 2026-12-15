@@ -171,7 +171,8 @@ type ConflictRefusingStore interface {
 // protect a read-modify-write as ConflictRefusingStore describes only when
 // BeginTransaction is given a context from WithConflictsRefused. Such a
 // transaction may refuse a conflicting write as it is made instead of at the
-// commit, with ErrTransactionConflict either way. Its other transactions keep
+// commit, with ErrTransactionConflict either way, and then fails the rest of
+// it, the commit too, with ErrTransactionConflict. Its other transactions keep
 // the store's usual isolation. The PostgreSQL stores implement it.
 type ConflictRefusingOnRequestStore interface {
 	RefusesConflictsOnRequest() bool
