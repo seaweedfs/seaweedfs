@@ -225,3 +225,45 @@ func TestNodeStateStoreSyncsTheParentsOfTheDirectoriesItCreates(t *testing.T) {
 		}
 	}
 }
+
+// The state directory's parent is the provisioned root: every open syncs the
+// chain from the root down, so a first open that stopped before its parent
+// sync is completed by the next one.
+func TestNodeStateStoreReopenSyncsTheParentChainAgain(t *testing.T) {
+	orig := syncDirPath
+	t.Cleanup(func() { syncDirPath = orig })
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	syncDirPath = func(dir string) error {
+		if filepath.Clean(dir) == root {
+			return errors.New("io error")
+		}
+		return nil
+	}
+	if _, err := newNodeStateStore(stateDir); err == nil {
+		t.Fatal("open succeeded although the parent sync failed")
+	}
+	var synced []string
+	syncDirPath = func(dir string) error { synced = append(synced, filepath.Clean(dir)); return nil }
+	if _, err := newNodeStateStore(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{root, stateDir} {
+		if !slices.Contains(synced, want) {
+			t.Fatalf("reopen synced %v; want %s among them", synced, want)
+		}
+	}
+}
+
+// The provisioned root must exist: the store creates only the state
+// directory and its staged directory, never the root's ancestors.
+func TestNodeStateStoreRequiresAnExistingProvisionedRoot(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "missing", "state")
+	if _, err := newNodeStateStore(stateDir); err == nil {
+		t.Fatal("open succeeded under a missing provisioned root")
+	}
+	if _, err := os.Stat(filepath.Join(root, "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the missing root was created (err=%v)", err)
+	}
+}
