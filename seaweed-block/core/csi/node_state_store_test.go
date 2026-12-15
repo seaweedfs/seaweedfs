@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 )
 
@@ -203,5 +204,24 @@ func TestNodeStateStoreComparesCleanStagingPaths(t *testing.T) {
 	v2.StagingPath = "/staging/x/../v1/."
 	if err := st.write(v2); err == nil {
 		t.Fatal("two records hold one staging path, spelled differently")
+	}
+}
+
+// Opening the store makes the directories it created durable: it syncs their
+// parents, so a crash after the first record cannot lose them.
+func TestNodeStateStoreSyncsTheParentsOfTheDirectoriesItCreates(t *testing.T) {
+	var synced []string
+	orig := syncDirPath
+	t.Cleanup(func() { syncDirPath = orig })
+	syncDirPath = func(dir string) error { synced = append(synced, filepath.Clean(dir)); return nil }
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	if _, err := newNodeStateStore(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{root, stateDir} {
+		if !slices.Contains(synced, want) {
+			t.Fatalf("synced %v; want %s among them", synced, want)
+		}
 	}
 }

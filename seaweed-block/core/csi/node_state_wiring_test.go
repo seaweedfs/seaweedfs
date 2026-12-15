@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -422,5 +423,142 @@ func TestUnstageAtAPathOtherThanTheRetainedOneTouchesNothing(t *testing.T) {
 	}
 	if ns.staged["v1"] == nil {
 		t.Fatal("retained state was dropped")
+	}
+}
+
+// The node derives a volume's target exactly as the master names it: the
+// prefix and the raw volume id. Ids that differ only in case, '.', '_' or '-'
+// have different targets, so an unstage without a record never reaches another
+// volume's target.
+func TestUnstageWithoutARecordDerivesTheMastersTargetName(t *testing.T) {
+	const iqnPrefix = "iqn.2026-05.example.v3"
+	for _, pair := range [][2]string{{"a_b", "a-b"}, {"A", "a"}, {"v.1", "v-1"}} {
+		id, other := pair[0], pair[1]
+		t.Run(id, func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			own := stateNQNPrefix + ":" + id
+			mn.connected[own] = true
+			mn.connected[stateNQNPrefix+":"+other] = true
+			staging := t.TempDir()
+			mm.mounted[staging] = true
+			if _, err := ns.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: id, StagingTargetPath: staging}); err != nil {
+				t.Fatalf("unstage %q: %v", id, err)
+			}
+			calls := append(append([]string(nil), mi.calls...), mn.calls...)
+			for _, call := range calls {
+				if strings.HasSuffix(call, ":"+other) {
+					t.Fatalf("unstage of %q reached the target of %q: %v", id, other, calls)
+				}
+			}
+			if !slices.Contains(mn.calls, "disconnect:"+own) || !slices.Contains(mi.calls, "logout:"+iqnPrefix+":"+id) {
+				t.Fatalf("unstage of %q did not act on its own targets: %v", id, calls)
+			}
+		})
+	}
+}
+
+// An id the master would not accept has no derived target: an unstage without
+// a record logs out and disconnects nothing.
+func TestUnstageWithoutARecordDerivesNoTargetForAnIDTheMasterRejects(t *testing.T) {
+	for _, id := range []string{"a b", "a/b", "a:b"} {
+		t.Run(id, func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			mn.connected[stateNQNPrefix+":a-b"] = true
+			mn.connected[stateNQNPrefix+":"+id] = true
+			staging := t.TempDir()
+			mm.mounted[staging] = true
+			_, _ = ns.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: id, StagingTargetPath: staging})
+			for _, call := range append(append([]string(nil), mi.calls...), mn.calls...) {
+				if strings.HasPrefix(call, "logout:") || strings.HasPrefix(call, "disconnect") {
+					t.Fatalf("unstage of %q acted on a derived target: %v %v", id, mi.calls, mn.calls)
+				}
+			}
+		})
+	}
+}
+
+// The derived target is the master's name, prefix:volume id, for both transports.
+func TestTheDerivedTargetIsTheMastersName(t *testing.T) {
+	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+	ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+	for _, id := range []string{"v1", "V1", "a_b", "v.1", "pvc-0a1b"} {
+		if got, want := ns.derivedTarget(transportNVMe, id), stateNQNPrefix+":"+id; got != want {
+			t.Fatalf("NVMe target of %q = %q, want %q", id, got, want)
+		}
+		if got, want := ns.derivedTarget(transportISCSI, id), "iqn.2026-05.example.v3:"+id; got != want {
+			t.Fatalf("iSCSI target of %q = %q, want %q", id, got, want)
+		}
+	}
+}
+
+// A recordless mount of a volume whose id has uppercase letters or
+// punctuation is adopted when the kernel shows the master's target for it.
+func TestARecordlessMountIsAdoptedForAnIDWithUppercaseOrPunctuation(t *testing.T) {
+	for _, id := range []string{"V1", "v.1", "a_b"} {
+		t.Run(id, func(t *testing.T) {
+			mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+			nqn := stateNQNPrefix + ":" + id
+			staging := t.TempDir()
+			mm.mounted[staging] = true
+			mn.connected[nqn] = true
+			mn.connectedPaths[mockNVMePathKey(nqn, FrontendTransportTCP, "127.0.0.1:4420")] = true
+			mm.mountedTargets = map[string][2]string{staging: {transportNVMe, nqn}}
+			ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+			_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+				VolumeId: id, StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
+				VolumeContext:  map[string]string{"replicationFactor": "1"},
+				PublishContext: map[string]string{"protocol": "nvme", "nvmeAddr": "127.0.0.1:4420", "nqn": nqn},
+			})
+			if err != nil {
+				t.Fatalf("mounted retry of %q: %v", id, err)
+			}
+			if rec, state, err := ns.state.read(id); state != recordValid || rec.Target != nqn {
+				t.Fatalf("record of %q after adoption: %+v state=%v err=%v", id, rec, state, err)
+			}
+		})
+	}
+}
+
+// A record whose rename succeeded but whose directory sync failed is visible
+// but not durable. A mounted retry that finds it settles it (syncs the
+// directory) before succeeding, and refuses, keeping the mount and its paths,
+// while it cannot.
+func TestAMountedRetrySettlesARecordWhoseCommitFailed(t *testing.T) {
+	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+	ns := newStateNode(t, t.TempDir(), mi, mn, mm)
+	orig := syncDirPath
+	t.Cleanup(func() { syncDirPath = orig })
+	syncDirPath = func(string) error { return errors.New("io error") }
+	mm.unmountErr = errors.New("busy")
+	staging := t.TempDir()
+	req := &csipb.NodeStageVolumeRequest{
+		VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
+		VolumeContext:  map[string]string{"replicationFactor": "1"},
+		PublishContext: map[string]string{"protocol": "nvme", "nvmeAddr": "127.0.0.1:4420", "nqn": stateV1NQN},
+	}
+	if _, err := ns.NodeStageVolume(context.Background(), req); err == nil {
+		t.Fatal("stage succeeded although its record commit failed")
+	}
+	if !mm.mounted[staging] {
+		t.Fatal("the mount was not kept after its unmount failed")
+	}
+	if _, state, _ := ns.state.read("v1"); state != recordValid {
+		t.Fatalf("record state %v after a failed directory sync, want visible", state)
+	}
+	mm.mountedTargets = map[string][2]string{staging: {transportNVMe, stateV1NQN}}
+	mi.calls, mn.calls = nil, nil
+	if _, err := ns.NodeStageVolume(context.Background(), req); err == nil {
+		t.Fatal("mounted retry succeeded although the record is still not durable")
+	}
+	assertNoPathChange(t, append(mi.calls, mn.calls...))
+	synced := 0
+	syncDirPath = func(string) error { synced++; return nil }
+	if _, err := ns.NodeStageVolume(context.Background(), req); err != nil {
+		t.Fatalf("mounted retry once the directory syncs: %v", err)
+	}
+	if synced == 0 {
+		t.Fatal("the mounted retry succeeded without settling the record")
 	}
 }

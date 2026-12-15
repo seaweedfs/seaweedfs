@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,11 +14,14 @@ import (
 // With no retained state and no record, NodeUnstage uses the target derived
 // from the volume id.
 func TestUnstageWithoutARecordUsesTheDerivedTarget(t *testing.T) {
+	const ownNQN = "nqn.2026-05.io.seaweedfs:v1"
 	const otherNQN = "nqn.2026-05.io.seaweedfs:v2"
 	mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
-	ns := newTestNodeWithNVMe(mi, mn, mm)
+	ns := NewNodeServer(NodeConfig{NodeID: "node-a", IQNPrefix: "iqn.2026-05.example.v3", NQNPrefix: "nqn.2026-05.io.seaweedfs",
+		ISCSIUtil: mi, NVMeUtil: mn, MountUtil: mm})
 	staging := t.TempDir()
 	mm.mounted[staging] = true
+	mn.connected[ownNQN] = true
 	mn.connected[otherNQN] = true
 	// The volume root holds unrelated files.
 	for name, value := range map[string]string{transportFile: transportNVMe, volumeFile: "v1", targetFile: otherNQN} {
@@ -25,12 +29,17 @@ func TestUnstageWithoutARecordUsesTheDerivedTarget(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, _ = ns.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: "v1", StagingTargetPath: staging})
+	if _, err := ns.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: "v1", StagingTargetPath: staging}); err != nil {
+		t.Fatalf("unstage v1: %v", err)
+	}
 	calls := append(append([]string(nil), mi.calls...), mn.calls...)
 	for _, call := range calls {
 		if strings.Contains(call, otherNQN) {
 			t.Fatalf("unstage of v1 used a target other than its own: %v", calls)
 		}
+	}
+	if !slices.Contains(mn.calls, "isconnected:"+ownNQN) || !slices.Contains(mn.calls, "disconnect:"+ownNQN) {
+		t.Fatalf("unstage of v1 did not check and disconnect its derived NQN: %v", mn.calls)
 	}
 }
 

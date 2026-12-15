@@ -197,10 +197,16 @@ func (st *nodeStateStore) remove(volumeID string) error {
 }
 
 func (st *nodeStateStore) syncDir() error {
+	return syncDirPath(st.dir)
+}
+
+// syncDirPath makes the entries of dir durable. A variable so tests can fail
+// it or observe which directories are synced.
+var syncDirPath = func(dir string) error {
 	if runtime.GOOS == "windows" {
 		return nil // directories cannot be opened for sync there
 	}
-	d, err := os.Open(st.dir)
+	d, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("sync node state dir: %w", err)
 	}
