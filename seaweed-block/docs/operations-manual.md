@@ -1068,7 +1068,7 @@ but the shipped units set no I/O limit. Setting a property enables the `io` cont
 the disk that holds each process's data. Read the disk from the mount, and never copy a device name:
 
 ```sh
-VDISK=$(findmnt -no SOURCE -T /var/lib/sw-block-volume)   # or your --durable-root
+VDISK=$(findmnt -no SOURCE -T /var/lib/sw-block-volume/v1)   # v1's own durable root (its --durable-root)
 MDISK=$(findmnt -no SOURCE -T /var/lib/sw-block-master)
 WDISK=$(findmnt -no SOURCE -T /data/weed)
 sudo systemctl set-property sw-blockvolume@v1 "IOWriteBandwidthMax=$VDISK 400M"

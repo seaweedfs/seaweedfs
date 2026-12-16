@@ -192,7 +192,10 @@ Do these steps before you start blockvolume:
    ```
 
    **Replicated volumes in this release** are a preview: under a writing guest
-   a replica that misses writes is not caught up by itself, a durability
+   a replica that misses writes is caught up only while the primary's log
+   still holds them (past that, the default recovery mode refuses the rebuild;
+   see the
+   [replacement procedure](releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview)), a durability
    shortfall becomes an I/O error once the host's retries run out, and
    `sync-all` refuses writes while any replica is down (see
    [replicated volumes (preview)](operator-guide.md#replicated-volumes-preview)).

@@ -862,20 +862,19 @@ install, PVC binding, or blockvolume generation rather than replica status.
 
 ### Replacing A Replica
 
-A brand-new replica added to a volume that holds data (a lost node replaced)
-is rebuilt from the primary and heals.
+In v1.1.4, a replica whose missed writes are still in the primary's log is
+caught up. Past that it needs a rebuild, and the default recovery mode refuses
+rebuilds: the replica stays degraded (`RebuildRefused: "legacy_rebuild_refused"`
+in the primary's `/status/peers`). Replace a replica only with the workload
+stopped and `--recovery-mode dual-lane` on the primary and its replicas, by the
+[replacement procedure](releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview),
+including its single-block trigger. A replica whose data differs from the
+primary's is not recovered in this release: keep its data directory and report
+it.
 
-A replica removed and added back with its older data directory does not heal
-in v1: its store still holds the earlier rebuild's base, and the next rebuild
-is refused. The replica reports it on its heartbeat slot, named, and stays
-ineligible:
-
-```text
-unhealthy_reason=rebuild_retained_base
-```
-
-To recover it: stop that replica, wipe its data directory, and add it back as
-a new replica. It is then rebuilt from the primary.
+Through v1.1.3, a replica removed and added back with its older data directory
+reported `unhealthy_reason=rebuild_retained_base` and was recovered by wiping
+its data directory and adding it back. That is not a procedure for v1.1.4.
 
 ## 9. Retry After Interruption
 
