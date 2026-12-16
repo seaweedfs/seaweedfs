@@ -138,5 +138,6 @@ func TestAssumeRole_ChainedSessionIsBoundedBySessionPolicy(t *testing.T) {
 	}
 
 	assert.Equal(t, http.StatusForbidden, chain(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}`))
+	assert.Equal(t, http.StatusForbidden, chain(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"arn:aws:iam::`+defaultAccountID+`:role/OtherRole"}]}`))
 	assert.Equal(t, http.StatusOK, chain(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"`+sharedRole+`"}]}`))
 }

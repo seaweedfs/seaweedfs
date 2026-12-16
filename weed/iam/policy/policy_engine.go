@@ -601,13 +601,9 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 		return false
 	}
 
-	// Check resource match (optional for trust policies)
-	// For STS trust policy evaluations (AssumeRole*), resource matching should be skipped
-	// Trust policies typically don't include Resource, and enforcing resource matching
-	// here may cause valid trust statements to be rejected.
-	if strings.HasPrefix(evalCtx.Action, "sts:") {
-		// Skip resource checks for trust policy evaluation
-	} else if len(statement.Resource) > 0 {
+	// A trust policy statement names principals, not resources, so only
+	// statements without a Principal are matched on Resource.
+	if statement.Principal == nil && len(statement.Resource) > 0 {
 		if !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
 			return false
 		}

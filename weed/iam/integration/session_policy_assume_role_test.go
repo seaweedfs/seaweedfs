@@ -44,6 +44,7 @@ func TestSessionPolicyBoundsAssumeRole(t *testing.T) {
 
 	scoped := sessionWithPolicy(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sts:AssumeRole"],"Resource":["` + readerRole + `"]}]}`)
 	assert.False(t, denied(scoped, "sts:AssumeRole", readerRole))
+	assert.True(t, denied(scoped, "sts:AssumeRole", "arn:aws:iam::000000000000:role/Admin"))
 
 	unrestricted := sessionWithPolicy("")
 	assert.False(t, denied(unrestricted, "sts:AssumeRole", readerRole), "a session without a session policy is not bounded by one")
