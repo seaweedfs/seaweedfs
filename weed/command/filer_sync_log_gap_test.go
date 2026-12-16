@@ -16,8 +16,10 @@ func TestMetadataLogGap(t *testing.T) {
 		filer.SystemLogDir: {
 			{Name: "2026-12-01", IsDirectory: true},
 			{Name: "2026-11-30", IsDirectory: true},
+			{Name: "2026-11-29", IsDirectory: true},
 			{Name: "not-a-day", IsDirectory: true},
 		},
+		filer.SystemLogDir + "/2026-11-29": {},
 		filer.SystemLogDir + "/2026-11-30": {
 			{Name: "05-00.0000000a"},
 			{Name: "03-07.0000000b"},
