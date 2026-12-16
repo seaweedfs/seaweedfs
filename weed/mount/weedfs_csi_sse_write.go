@@ -157,6 +157,10 @@ func (wfs *WFS) abortCSIStageLocked(ctx context.Context, fh *FileHandle, status 
 		fh.setAuthoritativeBase(proto.Clone(restored).(*filer_pb.Entry))
 		fh.advanceEntryVersion(version.tsNs, version.signature)
 	}
+	if len(stage.priorIDs) != 0 && wfs.lockClient == nil {
+		// Dropping the stage must not lose the fact that a POST can still land.
+		fh.sseCreate = nil
+	}
 	fh.sseStage = nil
 	fh.entryLock.Unlock()
 	// A previously sent POST can still win if the base is unchanged or
@@ -189,7 +193,12 @@ func (wfs *WFS) dropCSIStageLocked(fh *FileHandle) {
 	// or a replacement changes the entry and fails the atomic comparison.
 	created := fh.sseCreate
 	fh.sseCreate = nil
-	if created != nil && !fh.isDeleted && (fh.sseWriteErr != fuse.OK || stage != nil && stage.dirty) {
+	// A single address need not identify a single owner. A delete there
+	// cannot fence a POST still in flight at a previous owner. Keep both
+	// the entry and the charge when we cannot check ownership.
+	unconfirmed := stage != nil && (stage.uploadID != "" || len(stage.priorIDs) != 0)
+	if created != nil && !fh.isDeleted && (!unconfirmed || wfs.lockClient != nil) &&
+		(fh.sseWriteErr != fuse.OK || stage != nil && stage.dirty) {
 		if wfs.deleteSSEPlaceholder(created.path, fh.inode, created.entry) && stage != nil {
 			// No outstanding conditional POST can now commit against this base.
 			stage.settled = true

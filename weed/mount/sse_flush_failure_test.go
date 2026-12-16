@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -599,6 +600,10 @@ func TestCSISSELostShrinkKeepsEarlierUploadCharged(t *testing.T) {
 					t.Fatal(st)
 				}
 				afterAppend(t, w, f, g, fh)
+				// Exercise both outcomes of the conditional delete with a
+				// known owner. A mount without an owner is covered separately.
+				w.lockClient = cluster.NewLockClient(w.option.GrpcDialOption, w.option.FilerAddresses[0])
+				w.lockClient.SetRing(w.option.FilerAddresses, 1)
 				path := fh.FullPath()
 				before := f.stored(path)
 				f.refuseRollback.Store(refused)
@@ -868,5 +873,35 @@ func TestCSISSERenameFirstWriteRollback(t *testing.T) {
 				t.Fatal("changed an intentional empty file or a replacement")
 			}
 		})
+	}
+}
+
+func TestCSISSEUnconfirmedFirstUploadKeepsQuotaWithoutOwner(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	w.option.Quota = 4
+	path := fh.FullPath()
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	g.delayCommit.Store(true)
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.EIO {
+		t.Fatalf("unconfirmed upload: %v", st)
+	}
+	g.mu.Lock()
+	commit := g.commitLater
+	g.failPUT = http.StatusTooManyRequests
+	g.mu.Unlock()
+	if commit == nil {
+		t.Fatal("missing deferred commit")
+	}
+	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	if f.deletes != 0 || f.stored(path) == nil || !w.isOverQuotaAfter(2) {
+		t.Fatal("rolled back or refunded an upload without a known owner")
+	}
+	// Model a previous owner finishing a checked transaction after the
+	// reply from a different owner. A local delete cannot rule that out.
+	commit()
+	if f.stored(path).GetAttributes().GetFileSize() != 3 || !w.isOverQuotaAfter(2) || w.isOverQuotaAfter(1) {
+		t.Fatalf("late upload lost its charge: pending %d, published %d", w.ssePendingQuota, w.ssePublishedQuota)
 	}
 }
