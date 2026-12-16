@@ -734,7 +734,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				// Size filters apply to the resulting object, not the packed body.
 				size := max(mountBase.Attributes.FileSize, uint64(ranges[len(ranges)-1].End))
 				if s3a.lifecycleTTLForObjectWrite(bucket, object, int64(size)) != 0 {
-					return "", s3err.ErrPreconditionFailed, SSEResponseMetadata{}
+					return "", s3err.ErrMountFullUploadRequired, SSEResponseMetadata{}
 				}
 				lifecycleTTLSec, trackLayout = 0, true
 			}
@@ -2071,6 +2071,8 @@ func filerErrorToS3Error(err error) s3err.ErrorCode {
 
 	// Filer sentinel errors — matched via errors.Is() after crossing gRPC boundary
 	switch {
+	case errors.Is(err, filer_pb.ErrTtlNotAllowed):
+		return s3err.ErrMountFullUploadRequired
 	case errors.Is(err, filer_pb.ErrEntryNameTooLong):
 		return s3err.ErrKeyTooLongError
 	case errors.Is(err, filer_pb.ErrParentIsFile), errors.Is(err, filer_pb.ErrExistingIsFile):
@@ -2158,6 +2160,8 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 	switch {
 	case errors.Is(reqCtx.Err(), context.Canceled):
 		return s3err.ErrClientDisconnected
+	case errors.Is(err, filer_pb.ErrTtlNotAllowed):
+		return s3err.ErrMountFullUploadRequired
 	case errors.Is(err, weed_server.ErrReadOnly), errors.Is(err, errMountSSES3Placement):
 		return s3err.ErrAccessDenied
 	case strings.Contains(err.Error(), s3err.ErrMsgContentSha256Mismatch):

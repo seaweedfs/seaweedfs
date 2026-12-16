@@ -21,6 +21,10 @@ const MountSSES3RangesQuery = "weed-mount-ranges"
 // bytes from the previous revision are reused in this request.
 const MountSSES3Full = "full"
 
+// MountSSES3FullRequired identifies a definitive TTL refusal of a range
+// POST. A generic 412 can also mean that another writer won the revision.
+const MountSSES3FullRequired = "MountFullUploadRequired"
+
 // MountSSES3LayoutKey binds a verified collection to the uploaded chunks.
 // A copy to new needles or a native rewrite invalidates the binding.
 const MountSSES3LayoutKey = SeaweedFSInternalPrefix + "mount-layout"

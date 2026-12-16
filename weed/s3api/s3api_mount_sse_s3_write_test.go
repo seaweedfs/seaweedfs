@@ -440,6 +440,7 @@ type sseS3RoundTripFiler struct {
 	assignedCollection string
 	deletePort         uint32
 	ttlSec             int32
+	ttlAtCommit        bool
 	mu                 sync.Mutex
 	entries            map[string]*filer_pb.Entry
 	nextKey            uint64
@@ -461,9 +462,9 @@ func newSSES3RoundTripFiler(vol *sseS3RoundTripVolume, collection string) *sseS3
 
 func (f *sseS3RoundTripFiler) AssignVolume(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	f.mu.Lock()
-	if req.RequireNoTtl && f.ttlSec != 0 {
+	if req.RequireNoTtl && f.ttlSec != 0 && !f.ttlAtCommit {
 		f.mu.Unlock()
-		return nil, fmt.Errorf("%w: %s resolves to ttl %ds", filer_pb.ErrTtlNotAllowed, req.Path, f.ttlSec)
+		return &filer_pb.AssignVolumeResponse{Error: filer_pb.ErrTtlNotAllowed.Error(), ErrorCode: filer_pb.FilerError_TTL_NOT_ALLOWED}, nil
 	}
 	f.nextKey++
 	fid := fmt.Sprintf("3,%08x01", f.nextKey)
@@ -1007,8 +1008,14 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		}
 		setTTL(3600)
 		defer setTTL(0)
-		if rec := post(base, data[:1<<20], fmt.Sprintf("0-%d", 1<<20)); rec.Code == 200 {
-			t.Fatal("partial publication reused chunks under a TTL rule")
+		for _, atCommit := range []bool{false, true} {
+			fakeFiler.mu.Lock()
+			fakeFiler.ttlAtCommit = atCommit
+			fakeFiler.mu.Unlock()
+			rec := post(base, data[:1<<20], fmt.Sprintf("0-%d", 1<<20))
+			if rec.Code != http.StatusPreconditionFailed || !bytes.Contains(rec.Body.Bytes(), []byte("<Code>MountFullUploadRequired</Code>")) {
+				t.Errorf("TTL at commit=%t: expected a definite full-upload refusal, got HTTP %d", atCommit, rec.Code)
+			}
 		}
 		if !proto.Equal(fakeFiler.entry(full), base) {
 			t.Fatal("refused partial publication changed the entry")
@@ -1062,7 +1069,7 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		rule.FilterSizeGreaterThan = 2 << 20
 		cfg.LifecycleTTL = mustResolver(t, rule)
 		tail := []byte("sixteen byte end")
-		if rec := post(base, tail, fmt.Sprintf("%d-%d", len(data), len(data)+len(tail))); rec.Code != http.StatusPreconditionFailed {
+		if rec := post(base, tail, fmt.Sprintf("%d-%d", len(data), len(data)+len(tail))); rec.Code != http.StatusPreconditionFailed || !bytes.Contains(rec.Body.Bytes(), []byte("<Code>MountFullUploadRequired</Code>")) {
 			t.Fatalf("append past a size filter: %d", rec.Code)
 		}
 		if !proto.Equal(fakeFiler.entry(full), base) {
