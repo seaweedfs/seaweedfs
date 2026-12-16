@@ -66,23 +66,10 @@ func (f *blockingFSM) unblock() { f.releaseOnce.Do(func() { close(f.release) }) 
 // entry until unblock, so barriers and applies stay pending.
 func newStuckFSMRaft(t *testing.T) (*hashicorpRaft.Raft, *blockingFSM) {
 	t.Helper()
-	conf := hashicorpRaft.DefaultConfig()
-	conf.LocalID = "m1"
-	conf.HeartbeatTimeout = 50 * time.Millisecond
-	conf.ElectionTimeout = 50 * time.Millisecond
-	conf.LeaderLeaseTimeout = 50 * time.Millisecond
-	conf.CommitTimeout = 5 * time.Millisecond
-	conf.LogOutput = io.Discard
-	store := hashicorpRaft.NewInmemStore()
-	addr, transport := hashicorpRaft.NewInmemTransport("")
 	fsm := &blockingFSM{release: make(chan struct{})}
-	r, err := hashicorpRaft.NewRaft(conf, fsm, store, store, hashicorpRaft.NewInmemSnapshotStore(), transport)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { r.Shutdown().Error() })
+	r, addr, _ := newRaftNode(t, "m1", fsm)
 	t.Cleanup(fsm.unblock)
-	if err := r.BootstrapCluster(hashicorpRaft.Configuration{Servers: []hashicorpRaft.Server{{ID: conf.LocalID, Address: addr}}}).Error(); err != nil {
+	if err := r.BootstrapCluster(hashicorpRaft.Configuration{Servers: []hashicorpRaft.Server{{ID: "m1", Address: addr}}}).Error(); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -146,5 +133,81 @@ func TestDoBarrierReusesOnlySameTermBarrier(t *testing.T) {
 	earlier := &Topology{HashicorpRaft: r, barrierDone: true, barrierTerm: term - 1}
 	if earlier.DoBarrier() {
 		t.Fatal("barrier from an earlier term was reused without a new barrier")
+	}
+}
+
+func newRaftNode(t *testing.T, id string, fsm hashicorpRaft.FSM) (*hashicorpRaft.Raft, hashicorpRaft.ServerAddress, *hashicorpRaft.InmemTransport) {
+	t.Helper()
+	conf := hashicorpRaft.DefaultConfig()
+	conf.LocalID = hashicorpRaft.ServerID(id)
+	conf.HeartbeatTimeout = 50 * time.Millisecond
+	conf.ElectionTimeout = 50 * time.Millisecond
+	conf.LeaderLeaseTimeout = 50 * time.Millisecond
+	conf.CommitTimeout = 5 * time.Millisecond
+	conf.LogOutput = io.Discard
+	store := hashicorpRaft.NewInmemStore()
+	addr, transport := hashicorpRaft.NewInmemTransport("")
+	r, err := hashicorpRaft.NewRaft(conf, fsm, store, store, hashicorpRaft.NewInmemSnapshotStore(), transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Shutdown().Error() })
+	return r, addr, transport
+}
+
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestDoBarrierFailsWhenTheTermMovesDuringTheWait(t *testing.T) {
+	defer func(old time.Duration) { raftWaitTimeout = old }(raftWaitTimeout)
+	raftWaitTimeout = 10 * time.Second
+
+	stuck := &blockingFSM{release: make(chan struct{})}
+	free := &blockingFSM{release: make(chan struct{})}
+	free.unblock()
+	r1, addr1, trans1 := newRaftNode(t, "m1", stuck)
+	_, addr2, trans2 := newRaftNode(t, "m2", free)
+	t.Cleanup(stuck.unblock)
+	trans1.Connect(addr2, trans2)
+	trans2.Connect(addr1, trans1)
+	if err := r1.BootstrapCluster(hashicorpRaft.Configuration{Servers: []hashicorpRaft.Server{
+		{ID: "m1", Address: addr1},
+		{ID: "m2", Address: addr2},
+	}}).Error(); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "m1 to lead", func() bool { return r1.State() == hashicorpRaft.Leader })
+
+	r1.Apply([]byte("stuck"), time.Second)
+	waitUntil(t, "the stuck entry to commit", func() bool { return r1.CommitIndex() == r1.LastIndex() })
+	committed := r1.CommitIndex()
+	term := r1.CurrentTerm()
+
+	topo := &Topology{HashicorpRaft: r1}
+	result := make(chan bool, 1)
+	go func() { result <- topo.DoBarrier() }()
+	waitUntil(t, "the barrier to commit", func() bool { return r1.CommitIndex() > committed })
+
+	if err := r1.LeadershipTransfer().Error(); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "a new term", func() bool { return r1.CurrentTerm() > term })
+	stuck.unblock()
+
+	select {
+	case done := <-result:
+		if done {
+			t.Fatal("a barrier queued in an earlier term was reported done")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("DoBarrier did not return")
 	}
 }

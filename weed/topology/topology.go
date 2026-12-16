@@ -811,6 +811,10 @@ func (t *Topology) DoBarrier() bool {
 		glog.Errorf("failed to wait for barrier, error %s", err)
 		return false
 	}
+	if now := t.HashicorpRaft.CurrentTerm(); now != term {
+		glog.Warningf("raft term moved from %d to %d during the barrier", term, now)
+		return false
+	}
 
 	t.barrierDone = true
 	t.barrierTerm = term
