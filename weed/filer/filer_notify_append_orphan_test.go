@@ -84,6 +84,18 @@ func TestCommitAppendedChunkAppendsAfterExistingChunks(t *testing.T) {
 	assert.False(t, queuedForDeletion(f, "7,0abd"))
 }
 
+func TestCommitAppendedChunkReleasesChunkWhenTheNewFileWouldExpire(t *testing.T) {
+	store := newStubFilerStore()
+	f := newAppendTestFiler(store)
+
+	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5, ModifiedTsNs: time.Now().Add(-2 * time.Minute).UnixNano()}, 60)
+
+	require.Error(t, err, "the flush must retry a piece whose new file would be stored expired")
+	_, findErr := store.FindEntry(context.Background(), appendTestLog)
+	assert.ErrorIs(t, findErr, filer_pb.ErrNotFound)
+	assert.True(t, queuedForDeletion(f, "7,0abc"), "a chunk no entry references must be released")
+}
+
 func TestCommitAppendedChunkWaitsForExpiryCleanup(t *testing.T) {
 	store := newStubFilerStore()
 	f := newAppendTestFiler(store)

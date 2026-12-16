@@ -54,6 +54,10 @@ func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath,
 				TtlSec: ttlSec,
 			},
 		}
+		if ttlSec > 0 && entry.Crtime.Add(time.Duration(ttlSec)*time.Second).Before(time.Now()) {
+			f.DeleteUncommittedChunks(ctx, []*filer_pb.FileChunk{chunk})
+			return fmt.Errorf("%s expired before its commit", fullpath)
+		}
 	} else if err != nil {
 		f.DeleteUncommittedChunks(ctx, []*filer_pb.FileChunk{chunk})
 		return fmt.Errorf("find %s: %v", fullpath, err)
