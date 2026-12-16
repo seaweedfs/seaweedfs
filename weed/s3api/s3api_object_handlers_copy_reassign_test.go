@@ -18,6 +18,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
@@ -388,6 +389,50 @@ func TestCopyChunkReassignsBoundedTimes(t *testing.T) {
 			}
 			if fids := filer.assigned(); len(fids) != c.want {
 				t.Errorf("assigned %d volumes %v, want %d", len(fids), fids, c.want)
+			}
+		})
+	}
+}
+
+// A streamed copy whose volumes refuse the write for lack of upload budget is
+// load the client should back off from: SlowDown, as when the uploader meets
+// the same refusal, not a 500. Any other failure of the volume stays a 500.
+func TestStreamedCopyOverloadIsSlowDown(t *testing.T) {
+	data := bytes.Repeat([]byte("x"), 1000)
+	plain := &filer_pb.FileChunk{FileId: "7,01637037d6", Size: uint64(len(data))}
+	copyWhole := func(s3a *S3ApiServer) error {
+		_, err := s3a.copySingleChunk(plain, "/buckets/b/k")
+		return err
+	}
+	copyRange := func(s3a *S3ApiServer) error {
+		_, err := s3a.copySingleChunkForRange(plain, &filer_pb.FileChunk{Offset: 0, Size: 100}, 100, 199, "/buckets/b/k")
+		return err
+	}
+	cases := []struct {
+		name   string
+		status int // how every volume answers the write, 0 drops the connection
+		copy   func(s3a *S3ApiServer) error
+		want   s3err.ErrorCode
+	}{
+		{"chunk, volumes out of upload budget", http.StatusServiceUnavailable, copyWhole, s3err.ErrTooManyRequest},
+		{"chunk, volumes answering 429", http.StatusTooManyRequests, copyWhole, s3err.ErrTooManyRequest},
+		{"range, volumes out of upload budget", http.StatusServiceUnavailable, copyRange, s3err.ErrTooManyRequest},
+		{"range, volumes answering 429", http.StatusTooManyRequests, copyRange, s3err.ErrTooManyRequest},
+		{"chunk, volume error", http.StatusInternalServerError, copyWhole, s3err.ErrInternalError},
+		{"chunk, gateway error", http.StatusBadGateway, copyWhole, s3err.ErrInternalError},
+		{"chunk, volume refuses the request", http.StatusBadRequest, copyWhole, s3err.ErrInternalError},
+		{"chunk, connection lost", 0, copyWhole, s3err.ErrInternalError},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s3a, _ := newReassignCopyServer(t, data, 0, newCopyVolume(t, c.status))
+			err := c.copy(s3a)
+			if err == nil {
+				t.Fatal("copy succeeded")
+			}
+			// the handlers map the error wrapped with the chunk it came from
+			if got := s3a.mapCopyErrorToS3Error(fmt.Errorf("chunk 0: %w", err)); got != c.want {
+				t.Errorf("mapCopyErrorToS3Error(%v) = %v, want %v", err, got, c.want)
 			}
 		})
 	}
