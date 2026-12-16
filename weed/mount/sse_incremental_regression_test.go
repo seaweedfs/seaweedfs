@@ -9,6 +9,7 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 // Count the bytes read from the signed HTTP requests after each sync.
@@ -130,7 +131,11 @@ func TestIncrementalSSES3FoldTransfer(t *testing.T) {
 	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
 		t.Fatal(st)
 	}
-	original := f.stored(fh.FullPath()).Chunks
+	full := f.stored(fh.FullPath())
+	if len(full.GetAttributes().GetMd5()) != 16 {
+		t.Fatal("missing full-upload MD5")
+	}
+	original := full.Chunks
 	if len(original) != 127 {
 		t.Fatalf("initial layout: %d chunks", len(original))
 	}
@@ -156,7 +161,13 @@ func TestIncrementalSSES3FoldTransfer(t *testing.T) {
 	if g.getCalls.Load() != 1 || g.getBytes.Load() != 63*block || g.postCalls.Load() != posts+1 || g.postBytes.Load()-before != 64*block {
 		t.Fatalf("fold: %d GETs (%d bytes), %d POSTs (%d bytes)", g.getCalls.Load(), g.getBytes.Load(), g.postCalls.Load()-posts, g.postBytes.Load()-before)
 	}
-	folded := f.stored(fh.FullPath()).Chunks
+	published := f.stored(fh.FullPath())
+	folded := published.Chunks
+	layout := published.Extended[s3_constants.MountSSES3LayoutKey]
+	wantETag := fmt.Sprintf("%s-%d", layout, len(folded))
+	if len(layout) == 0 || len(published.Attributes.Md5) != 0 || string(published.Extended[s3_constants.ExtETagKey]) != wantETag {
+		t.Fatal("the range upload must have a layout ETag and no full-object MD5")
+	}
 	if len(folded) != 65 || folded[64].Size != 64*block || folded[64].Offset != 64*block {
 		t.Fatalf("expected a 4 MiB tail after 64 retained chunks, got %d chunks", len(folded))
 	}

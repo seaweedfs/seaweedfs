@@ -416,9 +416,6 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 				}
 				body = data
 			}
-			sum := md5.Sum(body)
-			hexMD5 := hex.EncodeToString(sum[:])
-			quotedETag := `"` + hexMD5 + `"`
 			next := proto.Clone(base).(*filer_pb.Entry)
 			next.CommitTsNs++
 			if next.Attributes == nil {
@@ -435,7 +432,6 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 				}}
 			}
 			next.Attributes.FileSize = uint64(len(body))
-			next.Attributes.Md5 = sum[:]
 			next.Attributes.FileMode &^= 0o6000
 			next.Attributes.Mtime = time.Now().Unix()
 			next.Attributes.Ctime = next.Attributes.Mtime
@@ -450,13 +446,23 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			if next.Extended == nil {
 				next.Extended = map[string][]byte{}
 			}
-			next.Extended[s3_constants.ExtETagKey] = []byte(hexMD5)
 			next.Extended[s3_constants.AmzServerSideEncryption] = []byte(s3_constants.SSEAlgorithmAES256)
 			next.Extended[s3_constants.MountSSES3UploadKey] = []byte(q.Get(s3_constants.MountSSES3UploadQuery))
 			if wire != "" {
 				next.Chunks = g.splitUpload(base.Chunks, rs, int64(len(body)))
 				next.Extended[s3_constants.MountSSES3LayoutKey] = mount_write.Layout(q.Get(s3_constants.MountSSES3CollectionQuery), next.Chunks)
 			}
+			var etag string
+			if rs != nil {
+				next.Attributes.Md5 = nil
+				etag = fmt.Sprintf("%s-%d", next.Extended[s3_constants.MountSSES3LayoutKey], len(next.Chunks))
+			} else {
+				sum := md5.Sum(body)
+				next.Attributes.Md5 = sum[:]
+				etag = hex.EncodeToString(sum[:])
+			}
+			next.Extended[s3_constants.ExtETagKey] = []byte(etag)
+			quotedETag := `"` + etag + `"`
 			iv := make([]byte, aes.BlockSize)
 			if _, err := rand.Read(iv); err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
