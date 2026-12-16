@@ -271,7 +271,7 @@ flowchart LR
 | Flush policy | When `fsync` completes | When replicas are missing | Automatic failover |
 |---|---|---|---|
 | `best-effort` (default) | After every replica has answered, success or failure; it completes once the primary's local disk has the data, even if every replica fails | Writes go on; a replica that missed writes can still show `healthy` | No. Neither blockmaster nor `sw-block ops failover` moves it (`best_effort` acknowledges a write without any replica, so no round can show a survivor holds it); the volume waits for its primary |
-| `sync-quorum` | Once the primary and enough replicas for a majority have it (2 of 3 copies with three replicas) | The target answers not ready and the guest's host retries; the write or flush fails with an I/O error only if no majority answers within the host's retry budget (v1.1.3: at once) | Yes. With three replicas, a second failover can lose an acknowledged write (known issue) |
+| `sync-quorum` | Once the primary and enough replicas for a majority have it (2 of 3 copies with three replicas) | The target answers not ready and the guest's host retries; the write or flush fails with an I/O error only if no majority answers within the host's retry budget (v1.1.3: at once) | Yes (v1.1.3: with three replicas, a second failover can lose an acknowledged write) |
 | `sync-all` | Once the primary and every replica have it | Every write is refused while any replica is down | Yes |
 
 **Failover, step by step:**
@@ -367,8 +367,6 @@ From the v1.1.3 [known issues](docs/releases/v1.1.3.md#known-issues), the
   replicas, rebuilds it. A rebuild may not finish while the volume takes writes: stop the workload to let it
   complete. (In v1.1.3 such a replica was rebuilt by a copy that could leave a wrong image: treat a replica
   rebuilt under v1.1.3 as suspect.)
-- "With three replicas and the sync-quorum acknowledgement profile ... a second failover can lose an acknowledged
-  write." Until a fix: "keep replicated volumes on the default best-effort profile, which holds automatic failover."
 - Under `best-effort`, a dropped connection can leave a replica showing healthy; "`sync-all` refuses writes while
   any replica is down."
 - "A primary cut off from the block master is not stopped by a lease and may serve stale reads".
