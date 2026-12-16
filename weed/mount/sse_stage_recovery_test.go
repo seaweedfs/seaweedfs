@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
@@ -165,5 +166,35 @@ func TestIncrementalSSES3ReadAfterLateCommitWithPendingUpload(t *testing.T) {
 	}
 	if !fh.hasDirtySSEStage() || fh.sseStage.uploadID != "" || len(fh.sseStage.priorIDs) != 0 {
 		t.Fatal("rebase must keep the edit for the next flush")
+	}
+}
+
+func TestCSISSERollbackHoldsShutdownDrain(t *testing.T) {
+	w, f, _, _, in := newSSEHandle(t)
+	w.option.Quota = 1
+	if _, st := w.Write(nil, &in, []byte("ab")); st != fuse.Status(syscall.ENOSPC) {
+		t.Fatal(st)
+	}
+	drained := make(chan struct{})
+	early := true
+	f.beforeRollback = func(*filer_pb.Entry) {
+		go func() {
+			w.WaitForAsyncFlush()
+			close(drained)
+		}()
+		select {
+		case <-drained:
+		case <-time.After(100 * time.Millisecond):
+			early = false
+		}
+	}
+	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	if early {
+		t.Fatal("shutdown drain did not wait for the rollback")
+	}
+	select {
+	case <-drained:
+	case <-time.After(5 * time.Second):
+		t.Fatal("drain still waiting after the rollback")
 	}
 }
