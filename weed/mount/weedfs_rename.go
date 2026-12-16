@@ -213,7 +213,7 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	// the directory is being built, would otherwise find the handle still at
 	// the old name and mark it deleted.
 	if sourceInode != 0 {
-		wfs.moveRenamedLocally(oldPath, newPath, request.NewName, sourceInode, newPath, newPathLock)
+		wfs.moveRenamedLocally(oldPath, newPath, nil, sourceInode, newPath, newPathLock)
 		wfs.catchUpMovedHandle(newPath, sourceInode, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	} else if wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode()) {
 		wfs.catchUpMovedHandle(newPath, 0, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
@@ -1003,7 +1003,7 @@ func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamR
 		oldPath := oldParent.Child(oldName)
 		newPath := newParent.Child(newName)
 
-		wfs.moveRenamedLocally(oldPath, newPath, newName, 0, renameNewPath, renameNewPathLock)
+		wfs.moveRenamedLocally(oldPath, newPath, resp.EventNotification, 0, renameNewPath, renameNewPathLock)
 
 	} else if resp.EventNotification.OldEntry != nil {
 		// without new entry, only old entry name exists. This is the second step to delete old entry
@@ -1021,11 +1021,17 @@ func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamR
 // to newPath: the inode's path, and an open handle's name, remembered path and
 // DLM lock. fileInode, when not 0, is the file's inode: a name the table maps
 // to another file is left alone.
-func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, newName string, fileInode uint64, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock) {
+func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_pb.EventNotification, fileInode uint64, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock) {
 	sourceInode, targetInode := wfs.inodeToPath.MovePath(oldPath, newPath, fileInode)
 	if sourceInode != 0 {
 		fh, foundFh := wfs.fhMap.FindFileHandle(sourceInode)
 		if foundFh {
+			_, newName := newPath.DirAndName()
+			if wfs.option.SSES3CSIWrite {
+				lock := wfs.fhLockTable.AcquireLock("renameSSECreate", fh.fh, util.ExclusiveLock)
+				fh.moveSSECreateLocked(oldPath, newPath, event)
+				wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+			}
 			if entry := fh.GetEntry(); entry != nil {
 				entry.Name = newName
 			}

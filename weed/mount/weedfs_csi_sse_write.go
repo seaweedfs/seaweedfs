@@ -35,6 +35,28 @@ type sseEmptyCreate struct {
 	entry *filer_pb.Entry
 }
 
+// An older Filer or a recovered rename may not identify the source
+// revision. Disarm cleanup in that case, even for an identical empty file.
+func (fh *FileHandle) moveSSECreateLocked(oldPath, newPath util.FullPath, event *filer_pb.EventNotification) {
+	created := fh.sseCreate
+	if created == nil || created.path != oldPath {
+		return
+	}
+	fh.sseCreate = nil
+	moved := event.GetNewEntry()
+	if created.entry.CommitTsNs == 0 || event.GetOldEntry().GetCommitTsNs() != created.entry.CommitTsNs ||
+		moved.GetCommitTsNs() == 0 || moved.CommitTsNs == created.entry.CommitTsNs {
+		return
+	}
+	// A rename preserves the entry except for the name and commit stamp.
+	// The eventual delete still compares the entire destination revision.
+	expected := proto.Clone(created.entry).(*filer_pb.Entry)
+	expected.Name, expected.CommitTsNs = moved.Name, moved.CommitTsNs
+	if proto.Equal(expected, moved) {
+		fh.sseCreate = &sseEmptyCreate{path: newPath, entry: expected}
+	}
+}
+
 // sseCSIStage holds staged writes for one open SSE-S3 file handle
 // until Flush/Fsync/Release publishes them in a single conditional S3 upload.
 // Mutations are serialized under wfs.fhLockTable[fh.fh] (ExclusiveLock) and

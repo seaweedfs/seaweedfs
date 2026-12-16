@@ -283,6 +283,10 @@ func (f *csiSSETestFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 		f.mu.Unlock()
 		return fmt.Errorf("%s not found: %w", oldPath, filer_pb.ErrNotFound)
 	}
+	sourceRevision := moved.CommitTsNs
+	if f.logTs < sourceRevision {
+		f.logTs = sourceRevision
+	}
 	moved = proto.Clone(moved).(*filer_pb.Entry)
 	moved.Name = r.NewName
 	moved.CommitTsNs = f.nextTsLocked()
@@ -292,7 +296,7 @@ func (f *csiSSETestFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 	if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
 		Directory: r.OldDirectory,
 		EventNotification: &filer_pb.EventNotification{
-			OldEntry:      &filer_pb.Entry{Name: r.OldName},
+			OldEntry:      &filer_pb.Entry{Name: r.OldName, CommitTsNs: sourceRevision},
 			NewEntry:      proto.Clone(moved).(*filer_pb.Entry),
 			NewParentPath: r.NewDirectory,
 		},
@@ -803,5 +807,66 @@ func TestCSISSEAcceptedStageAdoptsOwnerFromReadback(t *testing.T) {
 	}
 	if st := sync(); st != fuse.OK {
 		t.Fatal(st)
+	}
+}
+
+func TestCSISSERenameFirstWriteRollback(t *testing.T) {
+	for _, scenario := range []string{"denied", "quota", "intentional empty", "replaced before rename", "replaced at delete"} {
+		t.Run(scenario, func(t *testing.T) {
+			w, f, g, fh, in := newSSEHandle(t)
+			old := fh.FullPath()
+			original := f.stored(old)
+			if scenario == "replaced before rename" {
+				f.beforeRename = func() {
+					peer := f.stored(old)
+					peer.CommitTsNs++
+					f.put(old, peer)
+				}
+			}
+			if st := renameWithFlags(w, 1, "stage", "renamed", 0); st != fuse.OK {
+				t.Fatal(st)
+			}
+			dst := fh.FullPath()
+			moved := f.stored(dst)
+			if dst == old || moved == nil || f.stored(old) != nil {
+				t.Fatal("rename did not move the placeholder")
+			}
+			// Reuse the old name, including the original inode and metadata.
+			original.CommitTsNs = moved.CommitTsNs + 1
+			f.put(old, original)
+			if scenario != "intentional empty" {
+				if scenario == "denied" {
+					g.mu.Lock()
+					g.failPUT = http.StatusForbidden
+					g.mu.Unlock()
+					if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+						t.Fatal(st)
+					}
+					if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.EACCES {
+						t.Fatalf("publication: %v", st)
+					}
+				} else {
+					w.option.Quota = 1
+					if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.Status(syscall.ENOSPC) {
+						t.Fatalf("staging: %v", st)
+					}
+				}
+			}
+			if scenario == "replaced at delete" {
+				f.beforeRollback = func(entry *filer_pb.Entry) { entry.CommitTsNs++ }
+				moved.CommitTsNs++
+			}
+			w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+			if !proto.Equal(f.stored(old), original) {
+				t.Fatal("touched the reused old name")
+			}
+			if scenario == "denied" || scenario == "quota" {
+				if f.stored(dst) != nil || f.deletes != 1 {
+					t.Fatal("abandoned renamed placeholder")
+				}
+			} else if !proto.Equal(f.stored(dst), moved) || f.deletes != 0 {
+				t.Fatal("changed an intentional empty file or a replacement")
+			}
+		})
 	}
 }
