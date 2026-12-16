@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -68,6 +69,15 @@ type AbstractSqlStore struct {
 	dbs                    map[string]bool
 	dbsLock                sync.Mutex
 	RetryableErrorCallback func(err error) bool
+	// ConflictErrorCallback, when set, has the store refuse conflicts on
+	// request (filer.ConflictRefusingOnRequestStore): a transaction begun
+	// under filer.WithConflictsRefused runs at REPEATABLE READ, where the
+	// database refuses its write of a row another transaction changed after
+	// its snapshot, and an error of its writes or commit that the callback
+	// accepts comes back marked filer.ErrTransactionConflict. LockTimeoutQuery,
+	// if set, runs first in such a transaction to bound its waits for row locks.
+	ConflictErrorCallback func(err error) bool
+	LockTimeoutQuery      string
 }
 
 var _ filer.BucketAware = (*AbstractSqlStore)(nil)
@@ -123,19 +133,68 @@ func (store *AbstractSqlStore) IsolatesTransactions() bool {
 
 var _ filer.IsolatingTransactionStore = (*AbstractSqlStore)(nil)
 
+// RefusesConflictsOnRequest: see ConflictErrorCallback.
+func (store *AbstractSqlStore) RefusesConflictsOnRequest() bool {
+	return store.ConflictErrorCallback != nil
+}
+
+var _ filer.ConflictRefusingOnRequestStore = (*AbstractSqlStore)(nil)
+
+// conflictRefusingTxKey marks the context of a transaction begun to refuse
+// conflicts, holding its *conflictRefusingTx.
+type conflictRefusingTxKey struct{}
+
+// conflictRefusingTx records whether the database refused a statement of the
+// transaction for a concurrent one.
+type conflictRefusingTx struct {
+	refused atomic.Bool
+}
+
+// mark returns err as filer.ErrTransactionConflict when the database refused
+// it, or an earlier statement, for a concurrent transaction. That refusal
+// aborted the transaction, so what fails after it, the commit too, fails for
+// the conflict even when a caller went on past the refused write.
+func (t *conflictRefusingTx) mark(err error, isConflict func(err error) bool) error {
+	if err == nil {
+		return nil
+	}
+	if isConflict(err) {
+		t.refused.Store(true)
+	} else if !t.refused.Load() {
+		return err
+	}
+	return fmt.Errorf("%w: %w", filer.ErrTransactionConflict, err)
+}
+
 func (store *AbstractSqlStore) BeginTransaction(ctx context.Context) (context.Context, error) {
+	refusing := store.RefusesConflictsOnRequest() && filer.ConflictsRefused(ctx)
+	isolation := sql.LevelReadCommitted
+	if refusing {
+		isolation = sql.LevelRepeatableRead
+	}
 	tx, err := store.DB.BeginTx(ctx, &sql.TxOptions{
-		Isolation: sql.LevelReadCommitted,
+		Isolation: isolation,
 		ReadOnly:  false,
 	})
 	if err != nil {
 		return ctx, err
 	}
-
-	return context.WithValue(ctx, "tx", tx), nil
+	if !refusing {
+		return context.WithValue(ctx, "tx", tx), nil
+	}
+	if store.LockTimeoutQuery != "" {
+		if _, err := tx.ExecContext(ctx, store.LockTimeoutQuery); err != nil {
+			tx.Rollback()
+			return ctx, fmt.Errorf("%s: %w", store.LockTimeoutQuery, err)
+		}
+	}
+	return context.WithValue(context.WithValue(ctx, "tx", tx), conflictRefusingTxKey{}, &conflictRefusingTx{}), nil
 }
 func (store *AbstractSqlStore) CommitTransaction(ctx context.Context) error {
 	if tx, ok := ctx.Value("tx").(*sql.Tx); ok {
+		if refusing, ok := ctx.Value(conflictRefusingTxKey{}).(*conflictRefusingTx); ok {
+			return refusing.mark(tx.Commit(), store.ConflictErrorCallback)
+		}
 		return tx.Commit()
 	}
 	return nil
@@ -145,6 +204,28 @@ func (store *AbstractSqlStore) RollbackTransaction(ctx context.Context) error {
 		return tx.Rollback()
 	}
 	return nil
+}
+
+// txOf returns the transaction in ctx to run statements through; the writes of
+// one begun to refuse conflicts mark the errors the database refused them with.
+func (store *AbstractSqlStore) txOf(ctx context.Context, tx *sql.Tx) TxOrDB {
+	if refusing, ok := ctx.Value(conflictRefusingTxKey{}).(*conflictRefusingTx); ok {
+		return conflictMarkingTx{Tx: tx, isConflict: store.ConflictErrorCallback, refusing: refusing}
+	}
+	return tx
+}
+
+// conflictMarkingTx returns a write the database refused for a concurrent
+// transaction as filer.ErrTransactionConflict.
+type conflictMarkingTx struct {
+	*sql.Tx
+	isConflict func(err error) bool
+	refusing   *conflictRefusingTx
+}
+
+func (tx conflictMarkingTx) ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
+	result, err := tx.Tx.ExecContext(ctx, query, args...)
+	return result, tx.refusing.mark(err, tx.isConflict)
 }
 
 // A listing holds its connection for the whole row iteration while its callback
@@ -196,7 +277,7 @@ func (store *AbstractSqlStore) getTxOrDB(ctx context.Context, fullpath util.Full
 	bucket = DEFAULT_TABLE
 
 	if tx, ok := ctx.Value("tx").(*sql.Tx); ok {
-		txOrDB = tx
+		txOrDB = store.txOf(ctx, tx)
 	} else {
 		txOrDB = store.DB
 	}
@@ -476,7 +557,7 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 
 	// A transaction has one connection, and the callback may query on it (a
 	// hard link's KvGet), so its entries are handed over after the rows close.
-	_, inTx := db.(*sql.Tx)
+	_, inTx := ctx.Value("tx").(*sql.Tx)
 	var entries []*filer.Entry
 
 	stoppedEarly := false

@@ -167,6 +167,30 @@ type ConflictRefusingStore interface {
 	RefusesConflictingCommits() bool
 }
 
+// ConflictRefusingOnRequestStore is implemented by a store whose transactions
+// protect a read-modify-write as ConflictRefusingStore describes only when
+// BeginTransaction is given a context from WithConflictsRefused. Such a
+// transaction may refuse a conflicting write as it is made instead of at the
+// commit, with ErrTransactionConflict either way, and then fails the rest of
+// it, the commit too, with ErrTransactionConflict. Its other transactions keep
+// the store's usual isolation. The PostgreSQL stores implement it.
+type ConflictRefusingOnRequestStore interface {
+	RefusesConflictsOnRequest() bool
+}
+
+type conflictsRefusedKey struct{}
+
+// WithConflictsRefused asks that a transaction begun under ctx refuse a
+// conflicting write, on a store that does so on request.
+func WithConflictsRefused(ctx context.Context) context.Context {
+	return context.WithValue(ctx, conflictsRefusedKey{}, true)
+}
+
+// ConflictsRefused reports whether ctx carries WithConflictsRefused.
+func ConflictsRefused(ctx context.Context) bool {
+	return ctx.Value(conflictsRefusedKey{}) != nil
+}
+
 // ExpiredLeftoverStore is implemented by a store whose rows expire on their
 // own and can leave part of an entry behind, as the redis stores leave its
 // name in the parent directory's list.
