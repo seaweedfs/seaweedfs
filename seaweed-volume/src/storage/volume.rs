@@ -1038,11 +1038,11 @@ fn needle_expired(n: &Needle) -> bool {
     let written_at_ns = if n.append_at_ns != 0 {
         n.append_at_ns
     } else if n.last_modified != 0 {
-        n.last_modified * 1_000_000_000
+        n.last_modified.saturating_mul(1_000_000_000)
     } else {
         return false;
     };
-    let expire_at_ns = written_at_ns + (ttl_minutes as u64) * 60 * 1_000_000_000;
+    let expire_at_ns = written_at_ns.saturating_add((ttl_minutes as u64) * 60 * 1_000_000_000);
     let now_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -12284,6 +12284,9 @@ mod tests {
             &TTL::EMPTY,
             secs
         ));
+        let mut far_future = without_append_time(ttl_needle(ttl_1h, 0));
+        far_future.last_modified = (1 << 40) - 1;
+        assert!(!vacuum_ttl_expired(&far_future, &TTL::EMPTY, secs));
     }
 
     #[test]
