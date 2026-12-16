@@ -114,3 +114,18 @@ func TestDoBarrierGivesUpWhileFSMIsStuck(t *testing.T) {
 		t.Fatal("barrier failed after the FSM caught up")
 	}
 }
+
+func TestNextVolumeIdGivesUpWhileFSMIsStuck(t *testing.T) {
+	defer func(old time.Duration) { raftWaitTimeout = old }(raftWaitTimeout)
+	raftWaitTimeout = 200 * time.Millisecond
+
+	r, _ := newStuckFSMRaft(t)
+	topo := &Topology{HashicorpRaft: r, barrierDone: true}
+	start := time.Now()
+	if vid, err := topo.NextVolumeId(); err == nil {
+		t.Fatalf("volume id %d handed out before raft applied it", vid)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("NextVolumeId took %v", elapsed)
+	}
+}

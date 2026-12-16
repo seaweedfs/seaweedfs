@@ -951,8 +951,8 @@ func (t *Topology) NextVolumeId() (needle.VolumeId, error) {
 		if err != nil {
 			return 0, fmt.Errorf("failed marshal NewMaxVolumeIdCommand: %+v", err)
 		}
-		if future := t.HashicorpRaft.Apply(b, time.Second); future.Error() != nil {
-			return 0, future.Error()
+		if err := waitRaftFuture(t.HashicorpRaft.Apply(b, time.Second), raftWaitTimeout); err != nil {
+			return 0, err
 		}
 	}
 	return next, nil
