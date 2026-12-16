@@ -194,7 +194,7 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 	}
 	fmt.Printf("tier move volumes: %v\n", volumeIds)
 
-	_, err = c.moveVolumes(commandEnv, writer, topologyInfo, volumeIds, TierMoveOptions{
+	_, err = c.moveVolumes(context.Background(), commandEnv, writer, topologyInfo, volumeIds, TierMoveOptions{
 		ToDiskType:      toDiskType,
 		ToDataCenter:    *f.toDataCenter,
 		ToReplication:   *f.toReplication,
@@ -252,14 +252,16 @@ type TierMoveOptions struct {
 
 // MoveVolumesToTier moves the volumes as volume.tier.move does and returns the
 // ones it moved. topologyInfo is the topology the volumes were picked from.
-func MoveVolumesToTier(commandEnv *CommandEnv, writer io.Writer, topologyInfo *master_pb.TopologyInfo, volumeIds []needle.VolumeId, opts TierMoveOptions) ([]needle.VolumeId, error) {
-	return (&commandVolumeTierMove{}).moveVolumes(commandEnv, writer, topologyInfo, volumeIds, opts)
+// Canceling ctx stops the copies; a move that stops cleans up as a failed one
+// does, and the volumes not started stay where they are.
+func MoveVolumesToTier(ctx context.Context, commandEnv *CommandEnv, writer io.Writer, topologyInfo *master_pb.TopologyInfo, volumeIds []needle.VolumeId, opts TierMoveOptions) ([]needle.VolumeId, error) {
+	return (&commandVolumeTierMove{}).moveVolumes(ctx, commandEnv, writer, topologyInfo, volumeIds, opts)
 }
 
 // moveVolumes moves the volumes to opts.ToDiskType: it reconciles each volume's
 // replicas and queues the move on a destination of that disk type, whose
 // worker moves it. It returns the volumes moved.
-func (c *commandVolumeTierMove) moveVolumes(commandEnv *CommandEnv, writer io.Writer, topologyInfo *master_pb.TopologyInfo, volumeIds []needle.VolumeId, opts TierMoveOptions) (moved []needle.VolumeId, err error) {
+func (c *commandVolumeTierMove) moveVolumes(ctx context.Context, commandEnv *CommandEnv, writer io.Writer, topologyInfo *master_pb.TopologyInfo, volumeIds []needle.VolumeId, opts TierMoveOptions) (moved []needle.VolumeId, err error) {
 	// Collect volume ID to collection name mapping for the sync operation
 	volumeIdToCollection := collectVolumeIdToCollection(topologyInfo, volumeIds)
 
@@ -299,7 +301,11 @@ func (c *commandVolumeTierMove) moveVolumes(commandEnv *CommandEnv, writer io.Wr
 		}
 
 		if opts.Apply {
-			if err := c.doMoveOneVolume(commandEnv, writer, job.vid, opts.ToDiskType, opts.ToDataCenter, locations, job.src, dst, opts.IoBytePerSecond, &opts.ToReplication, job.alreadyPlaced); err != nil {
+			if ctx.Err() != nil {
+				fmt.Fprintf(writer, "volume %d not moved: %v\n", job.vid, ctx.Err())
+				return
+			}
+			if err := c.doMoveOneVolume(ctx, commandEnv, writer, job.vid, opts.ToDiskType, opts.ToDataCenter, locations, job.src, dst, opts.IoBytePerSecond, &opts.ToReplication, job.alreadyPlaced); err != nil {
 				fmt.Fprintf(writer, "move volume %d %s => %s: %v\n", job.vid, job.src, dst.dataNode.Id, err)
 			} else {
 				movedLock.Lock()
@@ -310,6 +316,9 @@ func (c *commandVolumeTierMove) moveVolumes(commandEnv *CommandEnv, writer io.Wr
 	})
 
 	for _, vid := range volumeIds {
+		if ctx.Err() != nil {
+			break
+		}
 		collection := volumeIdToCollection[vid]
 		if err = c.doVolumeTierMove(commandEnv, writer, vid, collection, opts.ToDiskType, opts.ToDataCenter, allLocations, volumeReplicas[uint32(vid)], opts.ToReplication, opts.Apply); err != nil {
 			fmt.Fprintf(writer, "tier move volume %d: %v\n", vid, err)
@@ -575,7 +584,7 @@ func (c *commandVolumeTierMove) doVolumeTierMove(commandEnv *CommandEnv, writer 
 	return nil
 }
 
-func (c *commandVolumeTierMove) doMoveOneVolume(commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, toDiskType types.DiskType, toDataCenter string, locations []wdclient.Location, sourceVolumeServer pb.ServerAddress, dst location, ioBytePerSecond int64, replicationString *string, alreadyPlaced bool) (err error) {
+func (c *commandVolumeTierMove) doMoveOneVolume(ctx context.Context, commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, toDiskType types.DiskType, toDataCenter string, locations []wdclient.Location, sourceVolumeServer pb.ServerAddress, dst location, ioBytePerSecond int64, replicationString *string, alreadyPlaced bool) (err error) {
 
 	if !commandEnv.isLocked() {
 		return fmt.Errorf("lock is lost")
@@ -592,7 +601,7 @@ func (c *commandVolumeTierMove) doMoveOneVolume(commandEnv *CommandEnv, writer i
 	if alreadyPlaced {
 		deletedSource = ""
 	} else if moveErr := c.copyInto(dst.dataNode.Id, func() error {
-		return LiveMoveVolume(context.Background(), commandEnv.option.GrpcDialOption, writer, vid, sourceVolumeServer, newAddress, 5*time.Second, toDiskType.ReadableString(), ioBytePerSecond)
+		return LiveMoveVolume(ctx, commandEnv.option.GrpcDialOption, writer, vid, sourceVolumeServer, newAddress, 5*time.Second, toDiskType.ReadableString(), ioBytePerSecond)
 	}); moveErr != nil {
 		// A move that deliberately kept the source readonly (its delete may
 		// have happened, leaving the target authoritative) must not be thawed
@@ -621,7 +630,7 @@ func (c *commandVolumeTierMove) doMoveOneVolume(commandEnv *CommandEnv, writer i
 	// deleting old replicas to avoid data-loss risk.
 	// Use the explicit -toReplication if given, otherwise preserve the volume's
 	// existing replication from the source tier.
-	preserveServers, replicateErr := c.ensureReplicationFulfilled(commandEnv, writer, vid, toDiskType, toDataCenter, dst, *replicationString, ioBytePerSecond)
+	preserveServers, replicateErr := c.ensureReplicationFulfilled(ctx, commandEnv, writer, vid, toDiskType, toDataCenter, dst, *replicationString, ioBytePerSecond)
 	if replicateErr != nil {
 		// Replication not fully achieved — do NOT delete old replicas.
 		restoreSurvivingReplicasWritable(commandEnv, vid, locations, deletedSource)
@@ -735,7 +744,7 @@ func restoreSurvivingReplicasWritable(commandEnv *CommandEnv, vid needle.VolumeI
 // move so it can see the newly placed volume and find suitable destinations for additional copies.
 // It returns a set of server URLs (from the original locations) that host target-tier replicas
 // counted toward fulfillment, so the caller can avoid deleting them during cleanup.
-func (c *commandVolumeTierMove) ensureReplicationFulfilled(commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, toDiskType types.DiskType, toDataCenter string, movedDst location, replicationString string, ioBytePerSecond int64) (preserveServers map[string]bool, err error) {
+func (c *commandVolumeTierMove) ensureReplicationFulfilled(ctx context.Context, commandEnv *CommandEnv, writer io.Writer, vid needle.VolumeId, toDiskType types.DiskType, toDataCenter string, movedDst location, replicationString string, ioBytePerSecond int64) (preserveServers map[string]bool, err error) {
 	preserveServers = make(map[string]bool)
 	// keeps an anchored pre-existing replica writable on the early-return paths
 	preserveServers[dataNodeUrl(movedDst.dataNode)] = true
@@ -849,7 +858,7 @@ func (c *commandVolumeTierMove) ensureReplicationFulfilled(commandEnv *CommandEn
 				return leavesRoomForRest(replicaPlacement, targetTierReplicas, newLocation(dc, rack, dn), spare, rest)
 			},
 		}, func(dst *master_pb.DataNodeInfo) error {
-			return replicateVolumeToServer(context.Background(), commandEnv.option.GrpcDialOption, writer, vid, sourceAddress, pb.NewServerAddressFromDataNode(dst), toDiskType.ReadableString(), ioBytePerSecond)
+			return replicateVolumeToServer(ctx, commandEnv.option.GrpcDialOption, writer, vid, sourceAddress, pb.NewServerAddressFromDataNode(dst), toDiskType.ReadableString(), ioBytePerSecond)
 		})
 		if dst == nil {
 			break
@@ -1003,6 +1012,16 @@ func collectVolumeIdsForTierChange(topologyInfo *master_pb.TopologyInfo, volumeS
 
 	fmt.Printf("collect %s volumes quiet for: %d seconds\n", sourceTier, quietSeconds)
 
+	// A volume is quiet only when none of its replicas was written within the period.
+	lastWrite := make(map[uint32]int64)
+	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
+		for _, diskInfo := range dn.DiskInfos {
+			for _, v := range diskInfo.VolumeInfos {
+				lastWrite[v.Id] = max(lastWrite[v.Id], v.ModifiedAtSecond)
+			}
+		}
+	})
+
 	vidMap := make(map[uint32]bool)
 	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
 		if sourceDataCenter != "" && string(dc) != sourceDataCenter {
@@ -1014,7 +1033,7 @@ func collectVolumeIdsForTierChange(topologyInfo *master_pb.TopologyInfo, volumeS
 					continue
 				}
 
-				if v.ModifiedAtSecond+quietSeconds < nowUnixSeconds && types.ToDiskType(v.DiskType) == sourceTier {
+				if lastWrite[v.Id]+quietSeconds < nowUnixSeconds && types.ToDiskType(v.DiskType) == sourceTier {
 					if float64(v.Size) > fullPercentage/100*float64(volumeSizeLimitMb)*1024*1024 {
 						vidMap[v.Id] = true
 					}

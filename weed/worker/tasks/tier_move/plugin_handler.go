@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -29,6 +30,12 @@ const (
 	// locationsWait bounds how long a job waits for its master client to
 	// learn where the volume's replicas are before giving up on the move.
 	locationsWait = 30 * time.Second
+
+	// maxSeconds is the longest period a seconds field can hold as a Duration.
+	maxSeconds = int64(math.MaxInt64 / int64(time.Second))
+
+	// estimatedCopyRate sizes a job's runtime when io_byte_per_second is unset.
+	estimatedCopyRate = int64(20 << 20)
 )
 
 func init() {
@@ -142,10 +149,11 @@ func (h *TierMoveHandler) Descriptor() *plugin_pb.JobTypeDescriptor {
 						{
 							Name:        "quiet_for_seconds",
 							Label:       "No Write For (s)",
-							Description: "Seconds since the volume was last written, as -quietFor.",
+							Description: "Seconds since any replica of the volume was last written, as -quietFor.",
 							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
 							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+							MaxValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: maxSeconds}},
 						},
 						{
 							Name:        "read_quiet_for_seconds",
@@ -154,6 +162,7 @@ func (h *TierMoveHandler) Descriptor() *plugin_pb.JobTypeDescriptor {
 							FieldType:   plugin_pb.ConfigFieldType_CONFIG_FIELD_TYPE_INT64,
 							Widget:      plugin_pb.ConfigWidget_CONFIG_WIDGET_NUMBER,
 							MinValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: 0}},
+							MaxValue:    &plugin_pb.ConfigValue{Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: maxSeconds}},
 						},
 					},
 				},
@@ -231,21 +240,47 @@ func deriveConfig(adminValues, workerValues map[string]*plugin_pb.ConfigValue) (
 			return tierMoveConfig{}, fmt.Errorf("to_replication %q: %w", replication, err)
 		}
 	}
+	fullness := pluginworker.ReadDoubleConfig(workerValues, "fullness_ratio", defaultFullnessRatio)
+	if fullness < 0 || fullness > 1 {
+		return tierMoveConfig{}, fmt.Errorf("fullness_ratio %v is outside 0..1", fullness)
+	}
+	quietFor, err := readSeconds(workerValues, "quiet_for_seconds", defaultQuietForSeconds)
+	if err != nil {
+		return tierMoveConfig{}, err
+	}
+	readQuietFor, err := readSeconds(workerValues, "read_quiet_for_seconds", 0)
+	if err != nil {
+		return tierMoveConfig{}, err
+	}
+	ioBytePerSecond := pluginworker.ReadInt64Config(workerValues, "io_byte_per_second", 0)
+	if ioBytePerSecond < 0 {
+		return tierMoveConfig{}, fmt.Errorf("io_byte_per_second %d is negative", ioBytePerSecond)
+	}
 	return tierMoveConfig{
 		selection: shell.TierMoveSelection{
 			FromDiskType:      from,
 			CollectionPattern: strings.TrimSpace(pluginworker.ReadStringConfig(adminValues, "collection_filter", "")),
-			FullPercent:       pluginworker.ReadDoubleConfig(workerValues, "fullness_ratio", defaultFullnessRatio) * 100,
-			QuietFor:          time.Duration(pluginworker.ReadInt64Config(workerValues, "quiet_for_seconds", defaultQuietForSeconds)) * time.Second,
-			ReadQuietFor:      time.Duration(pluginworker.ReadInt64Config(workerValues, "read_quiet_for_seconds", 0)) * time.Second,
+			FullPercent:       fullness * 100,
+			QuietFor:          quietFor,
+			ReadQuietFor:      readQuietFor,
 		},
 		options: shell.TierMoveOptions{
 			ToDiskType:      to,
 			ToReplication:   replication,
-			IoBytePerSecond: pluginworker.ReadInt64Config(workerValues, "io_byte_per_second", 0),
+			IoBytePerSecond: ioBytePerSecond,
 			Apply:           true,
 		},
 	}, nil
+}
+
+// readSeconds reads a seconds field as a Duration, refusing values a Duration
+// cannot hold rather than letting them wrap.
+func readSeconds(values map[string]*plugin_pb.ConfigValue, field string, fallback int64) (time.Duration, error) {
+	seconds := pluginworker.ReadInt64Config(values, field, fallback)
+	if seconds < 0 || seconds > maxSeconds {
+		return 0, fmt.Errorf("%s %d is outside 0..%d", field, seconds, maxSeconds)
+	}
+	return time.Duration(seconds) * time.Second, nil
 }
 
 func (h *TierMoveHandler) Detect(ctx context.Context, request *plugin_pb.RunDetectionRequest, sender pluginworker.DetectionSender) error {
@@ -287,10 +322,10 @@ func (h *TierMoveHandler) Detect(ctx context.Context, request *plugin_pb.RunDete
 		vids = vids[:maxResults]
 	}
 
-	collections := volumeCollections(volumeList.TopologyInfo)
+	facts := volumeFacts(volumeList.TopologyInfo)
 	proposals := make([]*plugin_pb.JobProposal, 0, len(vids))
 	for _, vid := range vids {
-		proposals = append(proposals, buildProposal(vid, collections[uint32(vid)], cfg))
+		proposals = append(proposals, buildProposal(vid, facts[uint32(vid)], cfg))
 	}
 
 	summary := fmt.Sprintf("TIER MOVE: %d volume(s) to move from %s to %s", len(proposals), cfg.selection.FromDiskType.ReadableString(), cfg.options.ToDiskType.ReadableString())
@@ -381,13 +416,13 @@ func (h *TierMoveHandler) Execute(ctx context.Context, request *plugin_pb.Execut
 		return fail(err)
 	}
 	defer cancel()
-	if err := waitForLocations(ctx, commandEnv, vid, replicaCount(volumeList.TopologyInfo, vid)); err != nil {
+	if err := waitForLocations(ctx, commandEnv, vid, volumeFacts(volumeList.TopologyInfo)[uint32(vid)].replicas); err != nil {
 		return fail(err)
 	}
 	if err := progress(plugin_pb.JobState_JOB_STATE_RUNNING, 10, "moving", fmt.Sprintf("moving volume %d from %s to %s", vid, from, to)); err != nil {
 		return err
 	}
-	moved, err := shell.MoveVolumesToTier(commandEnv, &out, volumeList.TopologyInfo, picked, cfg.options)
+	moved, err := shell.MoveVolumesToTier(ctx, commandEnv, &out, volumeList.TopologyInfo, picked, cfg.options)
 	if err == nil && !slices.Contains(moved, vid) {
 		err = fmt.Errorf("volume %d was not moved: %s", vid, strings.TrimSpace(lastLines(out.String(), 5)))
 	}
@@ -432,24 +467,6 @@ func waitForLocations(ctx context.Context, commandEnv *shell.CommandEnv, vid nee
 	}
 }
 
-// replicaCount returns how many volume servers hold the volume in topologyInfo.
-func replicaCount(topologyInfo *master_pb.TopologyInfo, vid needle.VolumeId) (count int) {
-	for _, dc := range topologyInfo.GetDataCenterInfos() {
-		for _, rack := range dc.GetRackInfos() {
-			for _, node := range rack.GetDataNodeInfos() {
-				for _, disk := range node.GetDiskInfos() {
-					for _, volume := range disk.GetVolumeInfos() {
-						if volume.Id == uint32(vid) {
-							count++
-						}
-					}
-				}
-			}
-		}
-	}
-	return count
-}
-
 func fetchVolumeList(ctx context.Context, clusterContext *plugin_pb.ClusterContext, grpcDialOption grpc.DialOption) (*master_pb.VolumeListResponse, error) {
 	if clusterContext == nil || len(clusterContext.MasterGrpcAddresses) == 0 {
 		return nil, fmt.Errorf("no master addresses in the cluster context")
@@ -468,23 +485,46 @@ func fetchVolumeList(ctx context.Context, clusterContext *plugin_pb.ClusterConte
 	return nil, fmt.Errorf("read the volume list from the masters: %w", lastErr)
 }
 
-func volumeCollections(topologyInfo *master_pb.TopologyInfo) map[uint32]string {
-	collections := make(map[uint32]string)
+// volumeFact is what a job needs to know about a volume from the topology.
+type volumeFact struct {
+	collection string
+	size       uint64 // of the largest replica
+	replicas   int    // volume servers holding it
+}
+
+func volumeFacts(topologyInfo *master_pb.TopologyInfo) map[uint32]volumeFact {
+	facts := make(map[uint32]volumeFact)
 	for _, dc := range topologyInfo.GetDataCenterInfos() {
 		for _, rack := range dc.GetRackInfos() {
 			for _, node := range rack.GetDataNodeInfos() {
 				for _, disk := range node.GetDiskInfos() {
 					for _, volume := range disk.GetVolumeInfos() {
-						collections[volume.Id] = volume.Collection
+						fact := facts[volume.Id]
+						fact.collection = volume.Collection
+						fact.size = max(fact.size, volume.Size)
+						fact.replicas++
+						facts[volume.Id] = fact
 					}
 				}
 			}
 		}
 	}
-	return collections
+	return facts
 }
 
-func buildProposal(vid needle.VolumeId, collection string, cfg tierMoveConfig) *plugin_pb.JobProposal {
+// estimatedRuntimeSeconds sizes a job's execution timeout: a copy of every
+// replica at the configured rate, or at estimatedCopyRate, and a few minutes
+// for the rest of the move.
+func estimatedRuntimeSeconds(fact volumeFact, ioBytePerSecond int64) int64 {
+	rate := ioBytePerSecond
+	if rate <= 0 {
+		rate = estimatedCopyRate
+	}
+	return int64(fact.size)/rate*int64(max(fact.replicas, 1)) + 300
+}
+
+func buildProposal(vid needle.VolumeId, fact volumeFact, cfg tierMoveConfig) *plugin_pb.JobProposal {
+	collection := fact.collection
 	return &plugin_pb.JobProposal{
 		ProposalId: fmt.Sprintf("%s-%d-%d", jobType, vid, time.Now().UnixNano()),
 		DedupeKey:  fmt.Sprintf("%s:%d", jobType, vid),
@@ -492,8 +532,9 @@ func buildProposal(vid needle.VolumeId, collection string, cfg tierMoveConfig) *
 		Priority:   plugin_pb.JobPriority_JOB_PRIORITY_NORMAL,
 		Summary:    fmt.Sprintf("Move volume %d from %s to %s", vid, cfg.selection.FromDiskType.ReadableString(), cfg.options.ToDiskType.ReadableString()),
 		Parameters: map[string]*plugin_pb.ConfigValue{
-			"volume_id":  {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: int64(vid)}},
-			"collection": {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: collection}},
+			"volume_id":                 {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: int64(vid)}},
+			"collection":                {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: collection}},
+			"estimated_runtime_seconds": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: estimatedRuntimeSeconds(fact, cfg.options.IoBytePerSecond)}},
 		},
 		Labels: map[string]string{
 			"task_type":  jobType,

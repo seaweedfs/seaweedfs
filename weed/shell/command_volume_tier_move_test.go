@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -545,4 +546,29 @@ func TestTierMoveExtraReplicaRoomWithManyRacksAnswersAtOnce(t *testing.T) {
 	// 099 needs ten racks and ten copies on one of them; no rack has a second node
 	assert.False(t, leavesRoomForRest(rp, []*VolumeReplica{{location: &moved}}, spare[0], spare, 17))
 	assert.True(t, leavesRoomForRest(rp, []*VolumeReplica{{location: &moved}}, spare[0], spare, 8))
+}
+
+func TestVolumeSelectionNeedsEveryReplicaQuiet(t *testing.T) {
+	now := time.Now()
+	replica := func(id uint32, modifiedAt time.Time) *master_pb.DataNodeInfo {
+		return &master_pb.DataNodeInfo{Id: fmt.Sprintf("node-%d-%d", id, modifiedAt.Unix()), DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {
+			VolumeInfos: []*master_pb.VolumeInformationMessage{{Id: id, Size: 900 << 20, ModifiedAtSecond: modifiedAt.Unix(), DiskType: "hdd"}},
+		}}}
+	}
+	twoDaysAgo, aMinuteAgo := now.Add(-48*time.Hour), now.Add(-time.Minute)
+	topologyInfo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		Id: "dc1",
+		RackInfos: []*master_pb.RackInfo{
+			{Id: "r1", DataNodeInfos: []*master_pb.DataNodeInfo{replica(1, twoDaysAgo), replica(2, twoDaysAgo)}},
+			{Id: "r2", DataNodeInfos: []*master_pb.DataNodeInfo{replica(1, aMinuteAgo), replica(2, twoDaysAgo)}},
+		},
+	}}}
+
+	vids, err := collectVolumeIdsForTierChange(topologyInfo, 1000, types.ToDiskType(types.HddType), "", "", 50, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("collectVolumeIdsForTierChange: %v", err)
+	}
+	if !slices.Equal(vids, []needle.VolumeId{2}) {
+		t.Errorf("selected %v, want only volume 2: volume 1 has a replica written a minute ago", vids)
+	}
 }

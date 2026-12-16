@@ -35,6 +35,24 @@ func TestDeriveConfigNeedsTwoDifferentDiskTypes(t *testing.T) {
 	}
 }
 
+func TestDeriveConfigRefusesValuesOutOfRange(t *testing.T) {
+	admin := map[string]*plugin_pb.ConfigValue{"source_disk_type": stringValue("hdd"), "target_disk_type": stringValue("cold")}
+	for name, worker := range map[string]map[string]*plugin_pb.ConfigValue{
+		"read quiet past a Duration": {"read_quiet_for_seconds": int64Value(10000000000)},
+		"quiet negative":             {"quiet_for_seconds": int64Value(-1)},
+		"fullness above 1":           {"fullness_ratio": {Kind: &plugin_pb.ConfigValue_DoubleValue{DoubleValue: 1.5}}},
+		"rate negative":              {"io_byte_per_second": int64Value(-1)},
+	} {
+		if _, err := deriveConfig(admin, worker); err == nil {
+			t.Errorf("%s: deriveConfig accepted %v", name, worker)
+		}
+	}
+	cfg, err := deriveConfig(admin, map[string]*plugin_pb.ConfigValue{"read_quiet_for_seconds": int64Value(maxSeconds)})
+	if err != nil || cfg.selection.ReadQuietFor <= 0 {
+		t.Errorf("read_quiet_for_seconds at the limit: err %v, ReadQuietFor %v", err, cfg.selection.ReadQuietFor)
+	}
+}
+
 func TestDeriveConfigMapsTheCommandFlags(t *testing.T) {
 	cfg, err := deriveConfig(map[string]*plugin_pb.ConfigValue{
 		"source_disk_type":  stringValue("hdd"),
@@ -105,12 +123,16 @@ func TestBuildProposalNamesTheVolume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("deriveConfig: %v", err)
 	}
-	proposal := buildProposal(7, "logs", cfg)
+	proposal := buildProposal(7, volumeFact{collection: "logs", size: 300 << 20, replicas: 2}, cfg)
 	if proposal.DedupeKey != "volume_tier_move:7" || proposal.JobType != jobType {
 		t.Errorf("proposal = %+v", proposal)
 	}
 	if proposal.Parameters["volume_id"].GetInt64Value() != 7 || proposal.Parameters["collection"].GetStringValue() != "logs" {
 		t.Errorf("parameters = %v", proposal.Parameters)
+	}
+	// two 300 MiB copies at the default 20 MiB/s, and five minutes more
+	if got := proposal.Parameters["estimated_runtime_seconds"].GetInt64Value(); got != 330 {
+		t.Errorf("estimated_runtime_seconds = %d, want 330", got)
 	}
 	if proposal.Summary != "Move volume 7 from ssd to hdd" {
 		t.Errorf("summary = %q", proposal.Summary)
@@ -131,24 +153,24 @@ func TestExecuteNeedsAVolume(t *testing.T) {
 	}
 }
 
-func TestReplicaCountCountsEveryServerHoldingTheVolume(t *testing.T) {
-	node := func(ids ...uint32) *master_pb.DataNodeInfo {
-		var volumes []*master_pb.VolumeInformationMessage
-		for _, id := range ids {
-			volumes = append(volumes, &master_pb.VolumeInformationMessage{Id: id})
-		}
+func TestVolumeFactsCountReplicasAndKeepTheLargest(t *testing.T) {
+	node := func(volumes ...*master_pb.VolumeInformationMessage) *master_pb.DataNodeInfo {
 		return &master_pb.DataNodeInfo{DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {VolumeInfos: volumes}}}
+	}
+	volume := func(id uint32, size uint64) *master_pb.VolumeInformationMessage {
+		return &master_pb.VolumeInformationMessage{Id: id, Collection: "logs", Size: size}
 	}
 	topology := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
 		RackInfos: []*master_pb.RackInfo{
-			{DataNodeInfos: []*master_pb.DataNodeInfo{node(7, 8), node(7)}},
-			{DataNodeInfos: []*master_pb.DataNodeInfo{node(7)}},
+			{DataNodeInfos: []*master_pb.DataNodeInfo{node(volume(7, 100), volume(8, 5)), node(volume(7, 120))}},
+			{DataNodeInfos: []*master_pb.DataNodeInfo{node(volume(7, 110))}},
 		},
 	}}}
-	if got := replicaCount(topology, 7); got != 3 {
-		t.Errorf("replicaCount(7) = %d, want 3", got)
+	facts := volumeFacts(topology)
+	if got, want := facts[7], (volumeFact{collection: "logs", size: 120, replicas: 3}); got != want {
+		t.Errorf("facts[7] = %+v, want %+v", got, want)
 	}
-	if got := replicaCount(topology, 9); got != 0 {
-		t.Errorf("replicaCount(9) = %d, want 0", got)
+	if got := facts[9]; got.replicas != 0 {
+		t.Errorf("facts[9] = %+v, want no replicas", got)
 	}
 }
