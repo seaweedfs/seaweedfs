@@ -673,3 +673,44 @@ func TestIdenticalRewriteOfTtlNeedleAppends(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteNeedleBlobAppendsTtlChange(t *testing.T) {
+	dir := t.TempDir()
+	newVolume := func(id needle.VolumeId) *Volume {
+		v, err := NewVolume(dir, dir, "", id, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+		if err != nil {
+			t.Fatalf("volume creation: %v", err)
+		}
+		t.Cleanup(v.Close)
+		return v
+	}
+	src, dst := newVolume(1), newVolume(2)
+
+	data := []byte("payload")
+	for _, ttlString := range []string{"1m", "1h"} {
+		ttl, _ := needle.ReadTTL(ttlString)
+		n := &needle.Needle{Id: 1, Cookie: 0x1234, Data: data, Checksum: needle.NewCRC(data), Ttl: ttl}
+		n.LastModified = uint64(time.Now().Unix())
+		n.SetHasLastModifiedDate()
+		n.SetHasTtl()
+		offset, _, _, err := src.writeNeedle2(n, true, false, false)
+		if err != nil {
+			t.Fatalf("write %s: %v", ttlString, err)
+		}
+		blob, err := src.ReadNeedleBlob(int64(offset), n.Size)
+		if err != nil {
+			t.Fatalf("read blob %s: %v", ttlString, err)
+		}
+		if err = dst.WriteNeedleBlob(n.Id, blob, n.Size); err != nil {
+			t.Fatalf("write blob %s: %v", ttlString, err)
+		}
+	}
+
+	got := &needle.Needle{Id: 1}
+	if _, err := dst.readNeedle(got, nil, nil); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if got.Ttl.String() != "1h" {
+		t.Errorf("stored ttl = %s, want 1h", got.Ttl.String())
+	}
+}
