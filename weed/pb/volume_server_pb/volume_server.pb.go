@@ -1990,8 +1990,14 @@ type VolumeStatusResponse struct {
 	VolumeSize       uint64                 `protobuf:"varint,2,opt,name=volume_size,json=volumeSize,proto3" json:"volume_size,omitempty"`
 	FileCount        uint64                 `protobuf:"varint,3,opt,name=file_count,json=fileCount,proto3" json:"file_count,omitempty"`
 	FileDeletedCount uint64                 `protobuf:"varint,4,opt,name=file_deleted_count,json=fileDeletedCount,proto3" json:"file_deleted_count,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Client reads of the volume on this server, counted in memory: the unix
+	// second of the last HTTP GET that found a needle, 0 if none yet, and the
+	// second the server started counting, when it opened the volume. A server
+	// that does not count reads leaves both 0.
+	LastReadAtSecond        int64 `protobuf:"varint,5,opt,name=last_read_at_second,json=lastReadAtSecond,proto3" json:"last_read_at_second,omitempty"`
+	ReadsCountedSinceSecond int64 `protobuf:"varint,6,opt,name=reads_counted_since_second,json=readsCountedSinceSecond,proto3" json:"reads_counted_since_second,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *VolumeStatusResponse) Reset() {
@@ -2048,6 +2054,20 @@ func (x *VolumeStatusResponse) GetFileCount() uint64 {
 func (x *VolumeStatusResponse) GetFileDeletedCount() uint64 {
 	if x != nil {
 		return x.FileDeletedCount
+	}
+	return 0
+}
+
+func (x *VolumeStatusResponse) GetLastReadAtSecond() int64 {
+	if x != nil {
+		return x.LastReadAtSecond
+	}
+	return 0
+}
+
+func (x *VolumeStatusResponse) GetReadsCountedSinceSecond() int64 {
+	if x != nil {
+		return x.ReadsCountedSinceSecond
 	}
 	return 0
 }
@@ -7508,7 +7528,7 @@ const file_volume_server_proto_rawDesc = "" +
 	"\x17VolumeConfigureResponse\x12\x14\n" +
 	"\x05error\x18\x01 \x01(\tR\x05error\"2\n" +
 	"\x13VolumeStatusRequest\x12\x1b\n" +
-	"\tvolume_id\x18\x01 \x01(\rR\bvolumeId\"\xa6\x01\n" +
+	"\tvolume_id\x18\x01 \x01(\rR\bvolumeId\"\x92\x02\n" +
 	"\x14VolumeStatusResponse\x12 \n" +
 	"\fis_read_only\x18\x01 \x01(\bR\n" +
 	"isReadOnly\x12\x1f\n" +
@@ -7516,7 +7536,9 @@ const file_volume_server_proto_rawDesc = "" +
 	"volumeSize\x12\x1d\n" +
 	"\n" +
 	"file_count\x18\x03 \x01(\x04R\tfileCount\x12,\n" +
-	"\x12file_deleted_count\x18\x04 \x01(\x04R\x10fileDeletedCount\"\x11\n" +
+	"\x12file_deleted_count\x18\x04 \x01(\x04R\x10fileDeletedCount\x12-\n" +
+	"\x13last_read_at_second\x18\x05 \x01(\x03R\x10lastReadAtSecond\x12;\n" +
+	"\x1areads_counted_since_second\x18\x06 \x01(\x03R\x17readsCountedSinceSecond\"\x11\n" +
 	"\x0fGetStateRequest\"M\n" +
 	"\x10GetStateResponse\x129\n" +
 	"\x05state\x18\x01 \x01(\v2#.volume_server_pb.VolumeServerStateR\x05state\"L\n" +

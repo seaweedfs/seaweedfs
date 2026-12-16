@@ -318,6 +318,12 @@ message VolumeStatusResponse {
     uint64 volume_size = 2;
     uint64 file_count = 3;
     uint64 file_deleted_count = 4;
+    // Client reads of the volume on this server, counted in memory: the unix
+    // second of the last HTTP GET that found a needle, 0 if none yet, and the
+    // second the server started counting, when it opened the volume. A server
+    // that does not count reads leaves both 0.
+    int64 last_read_at_second = 5;
+    int64 reads_counted_since_second = 6;
 }
 
 message GetStateRequest {

@@ -82,6 +82,12 @@ type Volume struct {
 	loadGeneration         atomic.Uint64 // changes on every load, including a compaction commit
 	lastDiskCheckNs        atomic.Int64  // unix time in nanoseconds for phantom volume detection
 
+	// Client reads, kept in memory for picking volumes by read recency: the
+	// unix second of the last one, and the second counting started, when the
+	// volume was first loaded. A compaction commit reloads but keeps both.
+	lastReadAtSecond  atomic.Int64
+	readsCountedSince atomic.Int64
+
 	volumeInfoRWLock sync.RWMutex
 	volumeInfo       *volume_server_pb.VolumeInfo
 	location         *DiskLocation
