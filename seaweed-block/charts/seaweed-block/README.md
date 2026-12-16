@@ -167,10 +167,14 @@ does not enable automatic failback by default.
 ## Where Volume Data Lives
 
 Each generated blockvolume keeps its WAL and local data in a directory on its
-node: `restartPersistence.stateHostPath`, by default
-`/var/lib/sw-block/k8s/volumes`. Which disk that directory is on is the
-operator's choice: the chart does not check it. With the default values it is
-the node's root disk unless another filesystem is mounted there.
+node, `restartPersistence.stateHostPath`. When that is empty (the default), the
+directory follows `blockmaster.stateHostPath`: if that path ends in `/master`,
+it is the `volumes` directory beside it, `/var/lib/sw-block/k8s/volumes` with
+the default values; otherwise it is that path itself, as in a v1.1.0 install,
+and a new install with that combination fails. The install notes print the
+directory in use. Which disk it is on is the operator's choice: the chart does
+not check it. With the default values it is the node's root disk unless another
+filesystem is mounted there.
 
 This holds while `blockmaster.stateHostPath` is set, as it is by default. When
 it is empty, the state is ephemeral: `restartPersistence.stateHostPath` is not
