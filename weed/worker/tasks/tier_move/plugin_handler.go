@@ -580,8 +580,14 @@ func unfinishedMove(topologyInfo *master_pb.TopologyInfo, vid needle.VolumeId, c
 	if onTarget >= want {
 		return nil
 	}
-	return fmt.Errorf("volume %d is on %s with %d of its %d copies: an earlier move did not finish its replication; volume.fix.replication adds the missing copies",
-		vid, cfg.options.ToDiskType.ReadableString(), onTarget, want)
+	fix := "volume.fix.replication adds the missing copies"
+	if cfg.options.ToReplication != "" {
+		// The copy left may still carry its old replication, which
+		// volume.fix.replication would take as complete.
+		fix = fmt.Sprintf("volume.configure.replication -volumeId=%d -replication=%s, then volume.fix.replication, adds the missing copies", vid, cfg.options.ToReplication)
+	}
+	return fmt.Errorf("volume %d is on %s with %d of its %d copies: an earlier move did not finish its replication; %s",
+		vid, cfg.options.ToDiskType.ReadableString(), onTarget, want, fix)
 }
 
 func buildProposal(vid needle.VolumeId, fact volumeFact, cfg tierMoveConfig) *plugin_pb.JobProposal {
