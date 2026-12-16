@@ -3,8 +3,10 @@ package mount
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
+	"syscall"
 	"testing"
 	"testing/iotest"
 
@@ -15,14 +17,18 @@ import (
 
 // A nonzero keep cuts every longer body after keep bytes.
 type deadlineSSEClient struct {
-	t      *testing.T
-	client *http.Client
-	keep   int64
+	t          *testing.T
+	client     *http.Client
+	keep       int64
+	firstRange string
 }
 
-func (c deadlineSSEClient) Do(r *http.Request) (*http.Response, error) {
+func (c *deadlineSSEClient) Do(r *http.Request) (*http.Response, error) {
 	if _, ok := r.Context().Deadline(); !ok {
 		c.t.Error("unbounded staged range GET")
+	}
+	if c.firstRange != "" && r.Header.Get("Range") != c.firstRange {
+		c.t.Errorf("first range %q, want %q", r.Header.Get("Range"), c.firstRange)
 	}
 	resp, err := c.client.Do(r)
 	if err == nil && c.keep > 0 && resp.ContentLength > c.keep {
@@ -35,36 +41,51 @@ func (c deadlineSSEClient) Do(r *http.Request) (*http.Response, error) {
 }
 
 func TestIncrementalSSES3ReadAhead(t *testing.T) {
-	t.Run("full", func(t *testing.T) { testIncrementalSSES3ReadAhead(t, false) })
-	t.Run("short lookahead", func(t *testing.T) { testIncrementalSSES3ReadAhead(t, true) })
+	t.Run("full", func(t *testing.T) { testIncrementalSSES3ReadAhead(t, 4<<20, 128<<10, 0) })
+	t.Run("small reads", func(t *testing.T) { testIncrementalSSES3ReadAhead(t, 1<<20, 512, 0) })
+	t.Run("short lookahead", func(t *testing.T) { testIncrementalSSES3ReadAhead(t, 4<<20, 128<<10, 128<<10) })
+	t.Run("short requested", func(t *testing.T) { testIncrementalSSES3ReadAhead(t, 4<<20, 128<<10, (128<<10)-1) })
 }
 
-func testIncrementalSSES3ReadAhead(t *testing.T, short bool) {
+func testIncrementalSSES3ReadAhead(t *testing.T, chunk, step int, keep int64) {
 	w, _, g := newCSISSES3TestMount(t)
 	const key, etag = "/b/pvc1/prefix", "\"seed\""
-	const chunk, step = 4 << 20, 128 << 10
-	src := bytes.Repeat([]byte("abcdefgh"), chunk/8)
+	src := make([]byte, chunk)
+	for i := range src {
+		src[i] = byte(i/step) ^ byte(i)
+	}
 	iv := make([]byte, 16)
 	g.objects[key] = encryptedFakeObject{ciphertext: g.cryptCTR(iv, src), iv: iv, etag: etag}
 	reader := w.option.SSES3Reader
-	client := deadlineSSEClient{t: t, client: g.server.Client()}
-	if short {
-		client.keep = step
-	}
-	reader.cfg.HTTPClient = client
-	s := &sseCSIStage{data: sseStageFile{dir: t.TempDir()}, base: &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{Size: chunk}}}, baseSize: chunk, baseETag: etag}
+	client := deadlineSSEClient{t: t, client: g.server.Client(), firstRange: fmt.Sprintf("bytes=0-%d", step-1)}
+	reader.cfg.HTTPClient = &client
+	s := &sseCSIStage{data: sseStageFile{dir: t.TempDir()}, base: &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{Size: uint64(chunk)}}}, baseSize: uint64(chunk), baseETag: etag}
 	defer s.data.close()
 	s.startRanges(reader, "/buckets"+key)
-	if err := s.writeAt(t.Context(), []byte{3}, chunk); err != nil {
+	if err := s.writeAt(t.Context(), []byte{3}, int64(chunk)); err != nil {
 		t.Fatal(err)
 	}
 	b := make([]byte, step)
 	for i := 0; i < chunk; i += step {
-		if n, err := s.readAt(context.Background(), b, int64(i)); err != nil || n != len(b) || !bytes.Equal(b, src[i:i+step]) {
+		if i == step {
+			client.firstRange, client.keep = "", keep
+		}
+		n, err := s.readAt(context.Background(), b, int64(i))
+		if i == step && keep > 0 && keep < int64(step) {
+			if err == nil || n != 0 || len(s.partial.window) != 0 {
+				t.Fatal("short requested read succeeded or was cached")
+			}
+			return
+		}
+		if err != nil || n != len(b) || !bytes.Equal(b, src[i:i+step]) {
 			t.Fatalf("offset %d: %d, %v", i, n, err)
 		}
 	}
-	if got := g.getCalls.Load(); !short && got > 2 || got == 0 || s.partial.dirty[0] {
+	// One isolated GET then up to 64 caller buffers per sequential GET.
+	maxGETs := int32(1 + (chunk-step+64*step-1)/(64*step))
+	got := g.getCalls.Load()
+	t.Logf("%d bytes in %d-byte reads: %d GETs", chunk, step, got)
+	if (keep == 0 && got > maxGETs) || got < 2 || s.partial.dirty[0] {
 		t.Fatalf("GETs %d, dirty %v", got, s.partial.dirty)
 	}
 }
@@ -95,5 +116,18 @@ func TestIncrementalSSES3PeerRename(t *testing.T) {
 	}
 	if _, err := s.readAt(t.Context(), b, 0); err != nil || string(b) != "ABCDeFgh" {
 		t.Fatalf("edit after rename: %v", err)
+	}
+}
+
+func TestIncrementalSSES3EmptyEdit(t *testing.T) {
+	w, _, g := newCSISSES3TestMount(t)
+	s := &sseCSIStage{base: &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{Size: 8192}}}, baseSize: 8192}
+	defer s.data.close()
+	s.startRanges(w.option.SSES3Reader, "/buckets/b/pvc1/not-needed")
+	if err := s.writeAt(t.Context(), nil, 1); err != nil || s.partial.dirty[0] || g.getCalls.Load() != 0 {
+		t.Fatalf("empty edit: %v, GETs %d", err, g.getCalls.Load())
+	}
+	if err := s.writeAt(t.Context(), nil, -1); err != syscall.EINVAL {
+		t.Fatalf("negative offset: %v", err)
 	}
 }

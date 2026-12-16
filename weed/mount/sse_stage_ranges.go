@@ -56,7 +56,7 @@ func (p *sseStageRanges) fetch(ctx context.Context, b []byte, off, chunkEnd int6
 	}
 	// Wait for a second consecutive request. An isolated random read
 	// should not download the remainder of a multi-MiB chunk.
-	ahead := off != 0 && off == p.next && end < chunkEnd && len(b) >= 4096 && len(b) < maxWindow
+	ahead := off != 0 && off == p.next && end < chunkEnd && len(b) > 0 && len(b) < maxWindow
 	p.readMu.Unlock()
 
 	length := int64(len(b))
@@ -133,7 +133,7 @@ func (s *sseCSIStage) loadRange(ctx context.Context, off, end int64) error {
 // local write succeeds, so an interrupted write cannot turn data into holes.
 func (s *sseCSIStage) writeAt(ctx context.Context, data []byte, off int64) error {
 	p := s.partial
-	if p == nil {
+	if p == nil || len(data) == 0 || off < 0 {
 		_, err := s.data.WriteAt(data, off)
 		return err
 	}
