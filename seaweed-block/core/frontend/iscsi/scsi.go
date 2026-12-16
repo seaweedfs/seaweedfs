@@ -721,7 +721,9 @@ func mapBackendError(ctx context.Context, err error, op string) SCSIResult {
 		result.ASCQ = ASCNotReadyManualIntv
 	default:
 		result.SenseKey, result.ASC = SenseMediumError, 0x11
-		if op == "sync" {
+		// A failed Sync, by SYNCHRONIZE CACHE or by a FUA write, is a
+		// WRITE ERROR (0x0C/00).
+		if op == "sync" || op == "FUA sync" {
 			result.ASC = ASCWriteError
 		}
 	}
