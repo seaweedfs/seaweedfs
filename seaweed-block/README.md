@@ -260,8 +260,8 @@ flowchart LR
    in `best-effort` a failed replica does not fail the write. Replicas make it durable at `fsync`.
 2. On `fsync`, the primary syncs its local disk and asks every replica to confirm in parallel. When `fsync`
    completes depends on the flush policy (`blockvolume --replication-ack`, below).
-3. A replica that misses writes is marked `degraded`. It catches up by itself while the writes it missed are still
-   in the primary's WAL; past that it needs a rebuild, which only the dual-lane recovery mode runs (see
+3. A degraded replica can catch up while the writes it missed are still in the primary's WAL; past that it needs a
+   rebuild, which only the dual-lane recovery mode runs (see
    [replacing a replica](docs/releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview)).
    A rebuild may not finish while the volume takes writes: stop the workload to let it complete. (See the
    [known limits](#replicated-volumes-preview).)
@@ -291,12 +291,12 @@ flowchart LR
    `sw-block ops failover` runs the same fencing round and is refused too. That command (power the old node off
    first, then pass `--confirm-old-node-off`; it needs `--failback-runtime-rpc` and an admin certificate) is how an
    operator moves a volume on a static `--topology`; it refuses a `best-effort` volume.
-6. Promotion also waits when no eligible replica is ready: a replica whose catch-up was cut short by the loss of the
-   primary stays not ready (see the
-   [known issue](docs/releases/v1.1.4.md#known-issue-a-replica-whose-catch-up-was-cut-short-can-stay-not-ready-replicated-volumes-preview)).
+6. Promotion can wait if no eligible replica is ready. A replica whose catch-up is interrupted by the loss of the
+   primary can remain not ready. See the
+   [known issue](docs/releases/v1.1.4.md#known-issue-a-replica-whose-catch-up-was-cut-short-can-stay-not-ready-replicated-volumes-preview).
 
-**What the replicated mode does not have:** snapshots, restore, moves, or a copy in SeaweedFS. A replica behind the
-primary's WAL is rebuilt only in the dual-lane recovery mode (see
+**What the replicated mode does not have:** snapshots, restore, moves, or a copy in SeaweedFS. A replica whose missed
+writes are no longer in the primary's WAL can be rebuilt only in dual-lane recovery mode (see
 [replacing a replica](docs/releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview)),
 and after an unplanned failover the guest must recover as after a crash. A rebuild may not finish while the volume
 takes writes: stop the workload to let it complete.
