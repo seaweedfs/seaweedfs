@@ -54,6 +54,7 @@ func (s *RaftServer) monitorLeaderLoop(updatePeers bool) {
 		case isLeader := <-s.RaftHashicorp.LeaderCh():
 			leader, _ := s.RaftHashicorp.LeaderWithID()
 			s.topo.SetLastLeaderChangeTime(time.Now())
+			s.topo.BarrierReset()
 			if isLeader {
 
 				if updatePeers {
@@ -84,8 +85,6 @@ func (s *RaftServer) monitorLeaderLoop(updatePeers bool) {
 				})
 
 				stats.MasterLeaderChangeCounter.WithLabelValues(fmt.Sprintf("%+v", leader)).Inc()
-			} else {
-				s.topo.BarrierReset()
 			}
 			glog.V(0).Infof("is leader %+v change event: %+v => %+v", isLeader, prevLeader, leader)
 			prevLeader = leader
