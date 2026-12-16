@@ -500,10 +500,26 @@ PV, the writer or reader pod, the generated blockvolume Deployment). Remove them
 before running the helper again or uninstalling:
 
 ```bash
+PV=$(kubectl get pvc sw-block-example-pvc -o jsonpath='{.spec.volumeName}')   # record it before the delete
+echo "PV=$PV"
 kubectl delete pod sw-block-example-writer sw-block-example-reader --ignore-not-found
 kubectl delete -f examples/kubernetes/basic-app/storageclass-pvc.yaml --ignore-not-found
-kubectl get pv,deploy -A | grep sw-block-example || echo "example resources gone"
 ```
+
+Then check by the recorded name, and only from a query that succeeded. Neither
+the PV nor the generated Deployment (`sw-blockvolume-<volume id>-<replica>` in
+the release namespace) carries the example's name: both are named from the
+provisioned volume (`pvc-...`), so a search for `sw-block-example` cannot show
+they are gone:
+
+```bash
+[ -n "$PV" ] && out=$(kubectl get pv,deploy -A -o name) &&
+  { printf '%s\n' "$out" | grep -F -- "$PV" || echo "PV $PV and its Deployment gone"; }
+```
+
+If the query fails, nothing is shown about absence: fix access and run it
+again. If the PV is listed, `kubectl describe pv "$PV"` shows whether its
+delete is pending (below).
 
 The PV and the generated Deployment may stay: in v1.1.x a provisioned volume's
 PVC delete can answer `delete pending` (its generated blockvolume pod has
@@ -605,11 +621,16 @@ checks the same residue classes used by release QA, on that host; its
 Manual spot checks, on every node:
 
 ```bash
-kubectl get sc | grep sw-block || echo "no sw-block StorageClass"
-kubectl get deploy -A | grep sw-block || echo "no sw-block deployments"
+sc=$(kubectl get sc -o name) && { printf '%s\n' "$sc" | grep sw-block || echo "no sw-block StorageClass"; }
+dep=$(kubectl get deploy -A -o name) && { printf '%s\n' "$dep" | grep sw-block || echo "no sw-block deployments"; }
 sudo iscsiadm -m session || true
 sudo iscsiadm -m node | grep io.seaweedfs || echo "no Seaweed Block iSCSI node records"
 ```
+
+Each `no ...` line is shown only when its `kubectl` query succeeded; a failed
+query prints its error and nothing else. `iscsiadm -m node` exits non-zero with
+no records, so check its error text before reading the last line as absence.
+A PV whose delete is pending stays listed by `kubectl get pv` (see above).
 
 Expected clean state:
 

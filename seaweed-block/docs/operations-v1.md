@@ -129,7 +129,7 @@ pod on that node (`kubectl -n kube-system delete pod <sw-block-csi-node pod on t
 A record that cannot be read fails the operations that read it with `volume <id>: the node's record of it cannot be
 used (<file>: <cause>); nothing was changed`, and every new stage on that node fails with `node record <file> (volume
 "<id>") cannot be used: <cause>` until it is cleared. `<file>` is `<state-dir>/staged/<name>.json`, where `<name>` is the
-volume id in unpadded URL-safe base64 (`printf %s '<id>' | basenc --base64url | tr -d =`). To clear it on that node, as
+volume id in unpadded URL-safe base64 (`printf %s '<id>' | basenc --base64url -w 0 | tr -d =`: `-w 0` keeps a long id on one line). To clear it on that node, as
 root:
 
 1. Stop the workloads using volume `<id>` on the node.
@@ -176,6 +176,12 @@ export SW_BLOCK_ALPHA_NODE_NAME=m02
 bash scripts/install-k8s-alpha.sh "$PWD"
 ```
 
+**Before either demo or the restart wrapper**, use an isolated, disposable
+cluster with no Seaweed Block holders other than the ones the demo creates. On
+its normal completion path the demo deletes every generated holder Deployment in
+`kube-system` by the label `app=sw-blockvolume`, not only the demo PVC's, so on a
+cluster with other Seaweed Block volumes it removes their holders too.
+
 For the demo, the app node defaults to the same value:
 
 ```bash
@@ -197,7 +203,8 @@ The fastest full check is the demo script:
 bash scripts/run-alpha-app-demo.sh "$PWD"
 ```
 
-Expected final line:
+Expected PASS marker in `run.log` (the run logs an `artifacts=` line after it,
+so it is not the last line):
 
 ```text
 [app-demo] PASS: app pod wrote data, replacement app pod read it back through the same PVC, cleanup complete
@@ -237,7 +244,8 @@ export SW_BLOCK_LAUNCHER_STATE_HOSTPATH="/var/lib/sw-block/testops-${RUN_ID}-res
 bash scripts/run-k8s-blockvolume-restart.sh "$PWD"
 ```
 
-Expected final line:
+Expected PASS marker in `run.log` (the run logs an `artifacts=` line after it,
+so it is not the last line):
 
 ```text
 [app-demo] PASS: app pod wrote data, replacement app pod read it back through the same PVC, cleanup complete
@@ -276,8 +284,25 @@ Useful restart artifacts:
 - `blockvolume-generated.after-restart.log`
 - `lifecycle-volumes.after-blockvolume-restart.json`
 
-For a support bundle after the restart, run inventory while the cluster is
-still reachable:
+The wrapper already captured inventory before its cleanup (when inventory
+collection is on): inspect that capture in `$ARTIFACT_DIR` first. For a later
+support bundle, run inventory while the cluster is still reachable, into a
+separate output directory.
+
+blockmaster requires a client certificate, and a port-forward does not supply
+one. In the shell that runs the command below, point the TLS variables at the
+`operator-status` certificate the installer issued, in `$SW_BLOCK_TLS_DIR` when
+it was set, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls`
+(do not copy the key into a report or artifact directory):
+
+```bash
+TLS_DIR="${SW_BLOCK_TLS_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls}"
+export SW_BLOCK_TLS_CERT="$TLS_DIR/operator-status.crt"
+export SW_BLOCK_TLS_KEY="$TLS_DIR/operator-status.key"
+export SW_BLOCK_TLS_CA="$TLS_DIR/ca.crt"
+```
+
+Then port-forward:
 
 ```bash
 kubectl -n kube-system port-forward svc/blockmaster 9333:9333
@@ -289,35 +314,49 @@ In another terminal:
 sw-block ops inventory \
   --namespace default \
   --master 127.0.0.1:9333 \
-  --out "$ARTIFACT_DIR/ops-inventory-after-restart"
+  --out "$ARTIFACT_DIR/ops-inventory-later"
 
-cat "$ARTIFACT_DIR/ops-inventory-after-restart/volume-inventory-summary.txt"
+cat "$ARTIFACT_DIR/ops-inventory-later/volume-inventory-summary.txt"
 ```
 
 If inventory records a `support_bundle=volumes/<volume>/<replica>` path, inspect
 the nested durable status summary:
 
 ```bash
-cat "$ARTIFACT_DIR/ops-inventory-after-restart/volumes/<volume>/<replica>/volume-status-summary.txt"
+cat "$ARTIFACT_DIR/ops-inventory-later/volumes/<volume>/<replica>/volume-status-summary.txt"
 ```
 
 Cleanup semantics:
 
-- Run-scoped paths under `/var/lib/sw-block/testops-*` are treated as test-owned
-  and are removed by the restart wrapper cleanup.
+- Run-scoped paths under `/var/lib/sw-block/testops-*` are treated as test-owned.
+  The restart wrapper's cleanup only attempts to remove them (a failure is
+  logged in `cleanup.log`, not reported): check on the node that the path is
+  gone.
 - A stable host path such as `/var/lib/sw-block/sw-block-alpha-restart` is
   treated as user-owned retained data. Remove it only when you intentionally
-  want a clean lab:
-
-```bash
-sudo rm -rf -- "$SW_BLOCK_LAUNCHER_STATE_HOSTPATH"
-```
+  want a clean lab, on the node that holds it, and only after
+  `kubectl -n kube-system get deploy,pods -l app=sw-blockvolume` succeeds and
+  lists no holder Deployment or Pod that uses it. Check the path itself before
+  removing it; never remove a shared parent such as `/var/lib/sw-block`.
 
 Do not point `SW_BLOCK_LAUNCHER_STATE_HOSTPATH` at a shared or production data
 directory in this alpha path. This is a restart durability proof, not upgrade,
 node-loss, backup, or restore safety.
 
 ## 6. Inspect Cluster Inventory
+
+blockmaster requires a client certificate, and a port-forward does not supply
+one. In the shell that runs the command below, point the TLS variables at the
+`operator-status` certificate the installer issued, in `$SW_BLOCK_TLS_DIR` when
+it was set, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls`
+(do not copy the key into a report or artifact directory):
+
+```bash
+TLS_DIR="${SW_BLOCK_TLS_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls}"
+export SW_BLOCK_TLS_CERT="$TLS_DIR/operator-status.crt"
+export SW_BLOCK_TLS_KEY="$TLS_DIR/operator-status.key"
+export SW_BLOCK_TLS_CA="$TLS_DIR/ca.crt"
+```
 
 Port-forward blockmaster:
 
@@ -371,7 +410,8 @@ product-owned cluster snapshot and timeline that a user, support engineer,
 dashboard, CI job, or AI assistant can read without reconstructing events from
 TestOps logs.
 
-Port-forward the running `blockmaster` Deployment:
+Port-forward the running `blockmaster` Deployment (with the TLS variables of
+section 6 set in the shell that runs `sw-block ops`):
 
 ```bash
 kubectl -n kube-system port-forward deploy/sw-blockmaster 9333:9333
@@ -519,16 +559,23 @@ and the CSI delete answers `delete pending: blockmaster keeps the volume (the vo
 it; ...): <blockmaster's reason>` (FailedPrecondition; `kubectl describe pv` shows it). The PV stays.
 Where the volume's data is decides how long it stays:
 
-- With the default restart persistence (`hostpath`, from v1.1.1), it is
-  `<restartPersistence.stateHostPath>/<replica>/<volume>-<id>/` on the node (by default under
-  `/var/lib/sw-block/k8s/volumes`) and stays there.
+- With the default restart persistence (`hostpath`, from v1.1.1), it is a directory
+  `<replica>/<volume>-<id>/` under the holder's host path, on the holder's node, and stays there.
+  `restartPersistence.stateHostPath` is empty by default and the launcher derives the path, so read the
+  host path and node from the generated holder Deployment instead of assuming one:
+  `kubectl -n kube-system get deploy <holder> -o jsonpath='{.spec.template.spec.volumes[*].hostPath.path} {.spec.template.spec.nodeSelector}'`.
 - With the opt-in `ephemeral` restart persistence (`blockmaster.stateHostPath: ""`), the generated pod's state
-  directory is an emptyDir: the data lives only as long as that pod. Deleting the generated Deployment
-  (`helm uninstall`), a node drain or a reschedule removes it.
+  directory is an emptyDir: the data lives only as long as that pod. A container restart in the same pod keeps
+  it; removing or replacing the pod (deleting the generated Deployment, a node drain, a reschedule) loses it.
+
+Before any manual cleanup of a node's data, check that the holder Deployment and its Pods are gone:
+`kubectl -n kube-system get deploy,pods -l app=sw-blockvolume` must succeed and list none of them.
+`helm uninstall` returning is not that check.
 
 Removing such a volume comes with v1.2.
 
-Run inventory again. Empty cluster is a valid result:
+Run inventory again. Empty cluster is a valid result, unless a volume's delete is still pending (above): then
+its PV and data remain, whatever the inventory lists:
 
 ```text
 inventory_status: ok
@@ -537,12 +584,14 @@ issues: none
 ```
 
 Do not use broad cleanup such as `kubectl delete deploy -A -l
-app=sw-blockvolume` in a shared cluster. Product-owned cleanup and PVC
+app=sw-blockvolume` in a shared cluster (the demo's own cleanup is that broad
+within `kube-system`; see the isolated-cluster requirement in section 3). Product-owned cleanup and PVC
 owner-reference cleanup should only affect matching Seaweed Block workloads.
 
 ## 8. Failure Collection
 
-If the PVC or generated `blockvolume` exists, collect inventory first:
+If the PVC or generated `blockvolume` exists, collect inventory first, with
+blockmaster port-forwarded and the TLS variables of section 6 set:
 
 ```bash
 sw-block ops inventory \
