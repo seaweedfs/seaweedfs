@@ -6055,6 +6055,8 @@ impl Volume {
                 if new_needle
                     .read_bytes(needle_blob, nv.offset.to_actual_offset(), size, version)
                     .is_ok()
+                    && !old_needle.has_ttl()
+                    && !new_needle.has_ttl()
                     && old_needle.cookie == new_needle.cookie
                     && old_needle.checksum == new_needle.checksum
                     && old_needle.data == new_needle.data
@@ -11659,6 +11661,45 @@ mod tests {
         NeedleId(2).to_bytes(&mut blob[COOKIE_SIZE..COOKIE_SIZE + NEEDLE_ID_SIZE]);
         v.write_needle_blob_and_index(NeedleId(2), &blob, n.size)
             .unwrap();
+    }
+
+    #[test]
+    fn test_write_needle_blob_appends_ttl_change() {
+        use crate::storage::needle::ttl::TTL;
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        let src = make_test_volume(src_dir.path().to_str().unwrap());
+        let dst = make_test_volume(dst_dir.path().to_str().unwrap());
+
+        let data = b"payload".to_vec();
+        for ttl in ["1m", "1h"] {
+            let mut n = Needle {
+                id: NeedleId(1),
+                cookie: Cookie(0x1234),
+                data_size: data.len() as u32,
+                checksum: CRC::new(&data),
+                data: data.clone(),
+                ttl: Some(TTL::read(ttl).unwrap()),
+                last_modified: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                ..Needle::default()
+            };
+            n.set_has_ttl();
+            n.set_has_last_modified_date();
+            let (offset, _, _) = src.write_needle(&mut n, true, false).unwrap();
+            let blob = src.read_needle_blob(offset as i64, n.size).unwrap();
+            dst.write_needle_blob_and_index(NeedleId(1), &blob, n.size)
+                .unwrap();
+        }
+
+        let mut got = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        dst.read_needle(&mut got).unwrap();
+        assert_eq!(got.ttl, Some(TTL::read("1h").unwrap()));
     }
 
     // A blob shorter or longer than its record size leaves .dat off the record
