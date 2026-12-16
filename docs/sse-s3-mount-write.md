@@ -76,15 +76,18 @@ Create publishes an encrypted empty file before the first data write. If
 that write fails, retryable data stays available until the last descriptor
 closes. If the final flush also fails, the mount removes the empty file
 only if it still matches the exact revision acknowledged at creation.
-FUSE can deliver the final release after close returns. A reopen on this
-mount waits for the rollback. Intentional empty files and existing files
+FUSE can deliver the final release after close returns. Once that release
+starts the rollback, a reopen on this mount waits for it. A reopen before
+the release shares the failed handle: its writes fail, and cleanup waits
+until that descriptor closes too. Intentional empty files and existing files
 opened for writing are excluded. Live mount handover is unavailable for
 `-sseS3Write` mounts.
 
 Rollback uses a conditional delete under the Filer's local path lock. It
 protects replacements only when all writers reach the same write owner.
-The mount skips cleanup with multiple configured Filer addresses or when
-its lock client cannot confirm a stable owner at the configured address.
+The mount skips cleanup with multiple configured Filer addresses. With
+`-dlm`, it also skips cleanup when the lock client cannot confirm a stable
+owner at the configured address. Without `-dlm` it does not check the owner.
 A single address can still hide multiple Filers. Do not rely on rollback
 during split brain. A skipped or rejected delete can leave an empty file.
 
