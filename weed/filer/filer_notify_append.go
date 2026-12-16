@@ -39,7 +39,9 @@ func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath,
 		entry = &Entry{
 			FullPath: fullpath,
 			Attr: Attr{
-				Crtime: time.Now(),
+				// The volume counts the chunk's TTL from its append, so the
+				// row's must not start later.
+				Crtime: time.Unix(0, chunk.ModifiedTsNs),
 				Mtime:  time.Now(),
 				Mode:   os.FileMode(0644),
 				Uid:    OS_UID,
@@ -190,6 +192,7 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 			}
 		}
 	}
+	assignedTsNs := time.Now().UnixNano()
 	assignResult, err := f.assignMetaLogPiece(ctx, requests)
 	if err != nil {
 		return nil, 0, fmt.Errorf("AssignVolume: %w", err)
@@ -219,5 +222,5 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 	if err != nil {
 		return nil, 0, fmt.Errorf("upload data %s: %v", targetUrl, err)
 	}
-	return uploadResult.ToPbFileChunk(assignResult.Fid, 0, time.Now().UnixNano()), ttlSec, nil
+	return uploadResult.ToPbFileChunk(assignResult.Fid, 0, assignedTsNs), ttlSec, nil
 }

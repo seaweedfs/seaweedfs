@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -69,13 +70,15 @@ func TestCommitAppendedChunkAppendsAfterExistingChunks(t *testing.T) {
 	f := newAppendTestFiler(store)
 	ctx := context.Background()
 
-	require.NoError(t, f.commitAppendedChunk(ctx, appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5}, 3600))
-	require.NoError(t, f.commitAppendedChunk(ctx, appendTestLog, &filer_pb.FileChunk{FileId: "7,0abd", Size: 3}, 7200))
+	uploaded := time.Now().Add(-time.Minute)
+	require.NoError(t, f.commitAppendedChunk(ctx, appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5, ModifiedTsNs: uploaded.UnixNano()}, 3600))
+	require.NoError(t, f.commitAppendedChunk(ctx, appendTestLog, &filer_pb.FileChunk{FileId: "7,0abd", Size: 3, ModifiedTsNs: time.Now().UnixNano()}, 7200))
 
 	stored, err := store.FindEntry(ctx, appendTestLog)
 	require.NoError(t, err)
 	require.Len(t, stored.Chunks, 2)
 	assert.Equal(t, int32(3600), stored.TtlSec, "a later append keeps the file TTL")
+	assert.True(t, stored.Crtime.Equal(uploaded), "the file TTL must not outlast its first chunk's")
 	assert.Equal(t, int64(5), stored.Chunks[1].Offset)
 	assert.False(t, queuedForDeletion(f, "7,0abc"))
 	assert.False(t, queuedForDeletion(f, "7,0abd"))
