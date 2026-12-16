@@ -1424,6 +1424,11 @@ async fn get_or_head_handler_inner(
         ControlFlow::Continue(plan) => plan,
         ControlFlow::Break(resp) => return resp,
     };
+    if has_volume && method == Method::GET {
+        if let Some((_, vol)) = state.store.read().unwrap().find_volume(vid) {
+            vol.note_client_read();
+        }
+    }
 
     let (etag, last_modified_str) = etag_and_last_modified(&n);
     // A Range whose If-Range no longer matches is ignored and the whole
@@ -4976,7 +4981,12 @@ async fn read_chunk_needle(
             vol.read_needle(&mut n)
                 .map_err(|e| format!("{}", e))
                 .and_then(|_| cookie_checked_chunk(n, cookie))
-                .map(|data| ChunkBytes { origin: 0, data })
+                .map(|data| {
+                    // The Go server fetches every chunk with an HTTP GET, which
+                    // counts as a client read of the chunk's volume.
+                    vol.note_client_read();
+                    ChunkBytes { origin: 0, data }
+                })
         }
         Placement::Ec => {
             match crate::server::store_ec::read_ec_shard_needle_distributed(state, vid, nid).await {

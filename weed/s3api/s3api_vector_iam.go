@@ -2,11 +2,12 @@ package s3api
 
 import (
 	"context"
-	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"net/http"
+	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 )
 
 func (s3a *S3ApiServer) EvaluateIAMPolicy(r *http.Request, action, resource string, policyContext *s3tables.PolicyContext) (allowed, denied bool) {
@@ -18,8 +19,27 @@ func (s3a *S3ApiServer) EvaluateIAMPolicy(r *http.Request, action, resource stri
 	for key, value := range policyContext.ResourceTags {
 		conditions["aws:ResourceTag/"+key] = []string{value}
 	}
+	bucketTagKey := "s3vectors:VectorBucketTag/"
+	tables := strings.HasPrefix(action, "s3tables:")
+	if tables {
+		bucketTagKey = "s3tables:TableBucketTag/"
+	}
 	for key, value := range policyContext.TableBucketTags {
-		conditions["s3vectors:VectorBucketTag/"+key] = []string{value}
+		conditions[bucketTagKey+key] = []string{value}
+	}
+	if tables {
+		for key, value := range map[string]string{
+			"s3tables:namespace":       policyContext.Namespace,
+			"s3tables:tableName":       policyContext.TableName,
+			"s3tables:tableBucketName": policyContext.TableBucketName,
+			"s3tables:SSEAlgorithm":    policyContext.SSEAlgorithm,
+			"s3tables:KMSKeyArn":       policyContext.KMSKeyArn,
+			"s3tables:StorageClass":    policyContext.StorageClass,
+		} {
+			if value != "" {
+				conditions[key] = []string{value}
+			}
+		}
 	}
 	for key, value := range policyContext.RequestTags {
 		conditions["aws:RequestTag/"+key] = []string{value}
@@ -34,11 +54,13 @@ func (s3a *S3ApiServer) EvaluateIAMPolicy(r *http.Request, action, resource stri
 	if denied {
 		return false, true
 	}
-	if s3a.iam.authorizationRoute(r, identity) == authorizeViaIAMIntegration {
+	// S3 Tables keeps a session's owner and table bucket policy grants, so a
+	// session whose role does not allow the action is not refused here.
+	if !tables && s3a.iam.authorizationRoute(r, identity) == authorizeViaIAMIntegration {
 		allowed = s3a.iam.VerifyActionPermission(r, identity, Action(action), resource, "") == s3err.ErrNone
 		return allowed, hasSessionToken(r) && !allowed
 	}
-	return result == attachedIAMPolicyAllow, false
+	return result == attachedIAMPolicyAllow && identity.allowsPermissionBoundary(r, Action(action), resource, ""), false
 }
 
 type vectorIAMConditionsKey struct{}

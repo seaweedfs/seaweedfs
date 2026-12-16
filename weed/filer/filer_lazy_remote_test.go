@@ -1563,7 +1563,8 @@ func cachedRemoteEntry(chunks []*filer_pb.FileChunk, syncTsNs int64) *Entry {
 		},
 		Chunks: chunks,
 		Extended: map[string][]byte{
-			"user.custom": []byte("myvalue"),
+			"user.custom":           []byte("myvalue"),
+			s3_constants.ExtETagKey: []byte("old-etag-1"),
 		},
 		Remote: &filer_pb.RemoteEntry{
 			RemoteMtime:       1700000000,
@@ -1602,6 +1603,7 @@ func TestMaybeLazyListFromRemote_MergesExistingRemoteEntry(t *testing.T) {
 	// The cached copy is the previous object: reads must go to the remote
 	assert.Empty(t, merged.Chunks, "stale cached chunks must be dropped")
 	assert.Nil(t, merged.Md5)
+	assert.NotContains(t, merged.Extended, s3_constants.ExtETagKey, "the old object's ETag must not describe the new one")
 	assert.True(t, merged.IsInRemoteOnly())
 	var deleted []string
 	f.FileIdDeletionQueue.Consume(func(ids []string) { deleted = append(deleted, ids...) })
@@ -1674,6 +1676,7 @@ func TestMaybeLazyListFromRemote_RefreshesRemoteOnlyEntry(t *testing.T) {
 	assert.Equal(t, "new-etag", refreshed.Remote.RemoteETag)
 	assert.Equal(t, uint64(200), refreshed.FileSize)
 	assert.Nil(t, refreshed.Md5, "the old object's md5 must not describe the new one")
+	assert.NotContains(t, refreshed.Extended, s3_constants.ExtETagKey, "the old object's ETag must not describe the new one")
 	assert.True(t, refreshed.IsInRemoteOnly())
 }
 

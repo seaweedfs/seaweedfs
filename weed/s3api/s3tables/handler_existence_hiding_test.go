@@ -3,6 +3,7 @@ package s3tables
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -461,4 +462,29 @@ func TestCreateExistingViewAnswersOnlyAReaderWithIt(t *testing.T) {
 	var created CreateViewResponse
 	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&created))
 	assert.Equal(t, "s3://"+renameTestBucket+"/ns/v/metadata/v1.metadata.json", created.MetadataLocation)
+}
+
+type denyResource string
+
+func (d denyResource) EvaluateIAMPolicy(_ *http.Request, _, resource string, _ *PolicyContext) (bool, bool) {
+	return false, resource == string(d)
+}
+
+// An attached-policy Deny on an absent table refuses the IAM grant fallback,
+// as the same Deny refuses the table once it exists.
+func TestAbsentTargetGrantHonorsTableIdentityDeny(t *testing.T) {
+	fs, m := startRenameManager(t)
+	arn, err := BuildTableARN(DefaultRegion, DefaultAccountID, renameTestBucket, "ns", "ghost")
+	require.NoError(t, err)
+	identity := &testIdentity{Name: "alice", Account: &testIdentityAccount{Id: "111111111111"}, Actions: []string{}}
+	req, err := newManagerRequest(s3_constants.SetIdentityInContext(assignedCtx(), identity), "GetTable", nil, "alice")
+	require.NoError(t, err)
+	grant := func(string, string, *PolicyContext) bool { return true }
+	authorize := func(deny string) bool {
+		m.handler.iamPolicy = denyResource(deny)
+		return m.handler.authorizeAbsentTarget(req, NewManagerClient(fs.Client), "GetTable", renameTestBucket, "ns", "ghost", arn, grant)
+	}
+
+	require.True(t, authorize(""), "the grant lets the caller learn the table is absent")
+	require.False(t, authorize(arn), "a Deny on the table refuses")
 }

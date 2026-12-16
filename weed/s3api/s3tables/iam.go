@@ -22,6 +22,34 @@ func (h *S3TablesHandler) SetIAMAuthorizer(authorizer IAMAuthorizer) {
 	h.iamAuthorizer = authorizer
 }
 
+// IAMPolicyEvaluator judges an action on a resource under the IAM policies
+// attached to the caller of r and to its groups.
+type IAMPolicyEvaluator interface {
+	EvaluateIAMPolicy(r *http.Request, action, resource string, policyContext *PolicyContext) (allowed, denied bool)
+}
+
+// SetIAMPolicyEvaluator injects the evaluator of the caller's attached IAM policies.
+func (h *S3TablesHandler) SetIAMPolicyEvaluator(evaluator IAMPolicyEvaluator) {
+	h.iamPolicy = evaluator
+}
+
+// identityPolicyFor binds the attached IAM policy evaluator to the caller of r,
+// or is nil when there is no evaluator or no authenticated identity.
+func (h *S3TablesHandler) identityPolicyFor(r *http.Request) func(action, resource string, ctx *PolicyContext) (bool, bool) {
+	if h.iamPolicy == nil || r == nil || s3_constants.GetIdentityFromContext(r) == nil {
+		return nil
+	}
+	return func(action, resource string, ctx *PolicyContext) (bool, bool) {
+		return h.iamPolicy.EvaluateIAMPolicy(r, action, resource, ctx)
+	}
+}
+
+// readsBucketTags reports whether checking r may read the table bucket's tags:
+// its policy or the caller's attached policies can be conditioned on them.
+func (h *S3TablesHandler) readsBucketTags(r *http.Request, bucketPolicy string) bool {
+	return bucketPolicy != "" || h.identityPolicyFor(r) != nil
+}
+
 func (h *S3TablesHandler) shouldUseIAM(r *http.Request, identityActions, identityPolicyNames []string) bool {
 	if h.iamAuthorizer == nil || r == nil {
 		return false

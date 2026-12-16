@@ -36,6 +36,7 @@ import (
 //	                            entries. grew does not cross: a truncate makes the handle dirty,
 //	                            and a dirty handle does not cross (an unlinked file's never flushes).
 //	sseStage, sseWriteErr       empty: local encrypted pages and failed sequences cannot cross.
+//	sseCreate                   empty: only the creator knows the exact revision it can roll back.
 //	dirtyMetadata, dirtyContent, pendingAppend, pendingAppendOffset
 //	                            cross, but only an unlinked file's handle may carry them set: its
 //	                            flushes are skipped, so it stays dirty for good and its entry, with
@@ -69,6 +70,8 @@ func (fh *FileHandle) handoverBlocker() string {
 		return fmt.Sprintf("%s: an append of unknown outcome is not settled", name)
 	case fh.sseStage != nil || fh.sseWriteErr != fuse.OK:
 		return fmt.Sprintf("%s: unflushed SSE-S3 state", name)
+	case fh.sseCreate != nil:
+		return fmt.Sprintf("%s: SSE-S3 create awaiting first publication or close", name)
 	case fh.isDeleted:
 		// Never published again; its dirty flags cross as they are.
 	case fh.unpublishedCreate():

@@ -2,20 +2,27 @@ package repl_util
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"slices"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
 var errSSECNotDecryptable = errors.New("SSE-C encrypted object cannot be decrypted during replication (customer key not available)")
 
 // MaybeDecryptReader wraps reader with SSE decryption if the entry has encrypted chunks.
 // Returns the original reader unchanged if no SSE encryption is detected.
-func MaybeDecryptReader(reader io.Reader, entry *filer_pb.Entry) (io.Reader, error) {
+// lookupFileId resolves chunk manifests; it may be nil for inline content.
+func MaybeDecryptReader(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient.LookupFileIdFunctionType) (io.Reader, error) {
 	if entry == nil {
 		return reader, nil
 	}
@@ -30,7 +37,7 @@ func MaybeDecryptReader(reader io.Reader, entry *filer_pb.Entry) (io.Reader, err
 
 	switch sseType {
 	case filer_pb.SSEType_SSE_S3:
-		return decryptSSES3(reader, entry)
+		return decryptSSES3(reader, entry, lookupFileId)
 	case filer_pb.SSEType_SSE_KMS:
 		return decryptSSEKMS(reader, entry)
 	case filer_pb.SSEType_SSE_C:
@@ -56,7 +63,7 @@ func MaybeDecryptContent(content []byte, entry *filer_pb.Entry) ([]byte, error) 
 	}
 
 	reader := bytes.NewReader(content)
-	decrypted, err := MaybeDecryptReader(reader, entry)
+	decrypted, err := MaybeDecryptReader(reader, entry, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +117,30 @@ func detectSSEType(entry *filer_pb.Entry) (filer_pb.SSEType, error) {
 	return filer_pb.SSEType_NONE, nil
 }
 
-func decryptSSES3(reader io.Reader, entry *filer_pb.Entry) (io.Reader, error) {
+func decryptSSES3(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient.LookupFileIdFunctionType) (io.Reader, error) {
+	chunks := entry.GetChunks()
+	if filer.HasChunkManifest(chunks) {
+		if lookupFileId == nil {
+			return nil, fmt.Errorf("SSE-S3 entry has chunk manifests but no lookup to resolve them")
+		}
+		var err error
+		if chunks, _, err = filer.ResolveChunkManifest(context.Background(), lookupFileId, chunks, 0, math.MaxInt64, nil, true); err != nil {
+			return nil, fmt.Errorf("resolve SSE-S3 chunk manifests: %w", err)
+		}
+	}
+	tracked := len(entry.Extended[s3_constants.MountSSES3LayoutKey]) > 0
+	sses3Chunks := 0
+	for _, chunk := range chunks {
+		if chunk.GetSseType() == filer_pb.SSEType_SSE_S3 && len(chunk.GetSseMetadata()) > 0 {
+			sses3Chunks++
+		} else if tracked {
+			return nil, fmt.Errorf("missing SSE-S3 metadata for tracked chunk %s", chunk.GetFileIdString())
+		}
+	}
+	if sses3Chunks > 1 {
+		return decryptSSES3Chunks(reader, chunks)
+	}
+
 	if entry.Extended == nil {
 		return nil, fmt.Errorf("SSE-S3 encrypted entry has no extended metadata")
 	}
@@ -132,6 +162,53 @@ func decryptSSES3(reader io.Reader, entry *filer_pb.Entry) (io.Reader, error) {
 	}
 
 	return s3api.CreateSSES3DecryptedReader(reader, sseS3Key, iv)
+}
+
+// MultiReader treats EOF as a completed chunk. Report a truncated stream
+// before the sink can accept a shorter object as a successful copy.
+type sseChunkReader struct{ io.LimitedReader }
+
+func (r *sseChunkReader) Read(p []byte) (int, error) {
+	n, err := r.LimitedReader.Read(p)
+	if err == io.EOF && r.N != 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+// Multipart parts and mount range writes each start their own encryption
+// stream, so every chunk is decrypted with its own key and IV, as on GET.
+func decryptSSES3Chunks(reader io.Reader, chunks []*filer_pb.FileChunk) (io.Reader, error) {
+	chunks = slices.SortedFunc(slices.Values(chunks), func(a, b *filer_pb.FileChunk) int {
+		return cmp.Compare(a.GetOffset(), b.GetOffset())
+	})
+	keyManager := s3api.GetSSES3KeyManager()
+	readers := make([]io.Reader, 0, len(chunks))
+	var offset int64
+	for _, chunk := range chunks {
+		if chunk.GetOffset() != offset {
+			return nil, fmt.Errorf("SSE-S3 chunk %s at offset %d, expected %d", chunk.GetFileIdString(), chunk.GetOffset(), offset)
+		}
+		offset += int64(chunk.GetSize())
+		part := &sseChunkReader{io.LimitedReader{R: reader, N: int64(chunk.GetSize())}}
+		if chunk.GetSseType() != filer_pb.SSEType_SSE_S3 {
+			readers = append(readers, part)
+			continue
+		}
+		if len(chunk.GetSseMetadata()) == 0 {
+			return nil, fmt.Errorf("SSE-S3 chunk %s missing per-chunk metadata", chunk.GetFileIdString())
+		}
+		key, err := s3api.DeserializeSSES3Metadata(chunk.GetSseMetadata(), keyManager)
+		if err != nil {
+			return nil, fmt.Errorf("deserialize SSE-S3 metadata for chunk %s: %w", chunk.GetFileIdString(), err)
+		}
+		decrypted, err := s3api.CreateSSES3DecryptedReader(part, key, key.IV)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt SSE-S3 chunk %s: %w", chunk.GetFileIdString(), err)
+		}
+		readers = append(readers, decrypted)
+	}
+	return io.MultiReader(readers...), nil
 }
 
 func decryptSSEKMS(reader io.Reader, entry *filer_pb.Entry) (io.Reader, error) {

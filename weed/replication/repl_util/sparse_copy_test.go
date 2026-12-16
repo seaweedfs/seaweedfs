@@ -110,3 +110,45 @@ func TestCopyFromChunkViewsCachedRemoteFile(t *testing.T) {
 		t.Fatalf("cached file with a stale remote size: got %q, %v", got, err)
 	}
 }
+
+func TestCopyInlineContent(t *testing.T) {
+	entry := &filer_pb.Entry{Content: []byte("abc"), Attributes: &filer_pb.FuseAttributes{}}
+	for _, tc := range []struct {
+		size   uint64
+		remote *filer_pb.RemoteEntry
+		want   string
+	}{
+		{6, nil, "abc\x00\x00\x00"},
+		{3, nil, "abc"},
+		{2, nil, "abc"},
+		// A remote object may supply the rest of the file.
+		{6, &filer_pb.RemoteEntry{RemoteSize: 6}, "abc"},
+	} {
+		entry.Attributes.FileSize = tc.size
+		entry.RemoteEntry = tc.remote
+		var out bytes.Buffer
+		err := CopyInlineContent(entry, func(p []byte) error { _, err := out.Write(p); return err })
+		if err != nil || out.String() != tc.want {
+			t.Errorf("size %d: got %q, %v, want %q", tc.size, out.Bytes(), err, tc.want)
+		}
+	}
+}
+
+func TestCopyInlineContentPaddingError(t *testing.T) {
+	entry := &filer_pb.Entry{Content: []byte("abc"), Attributes: &filer_pb.FuseAttributes{FileSize: 1 << 20}}
+	wantErr := errors.New("sink full")
+	writes := 0
+	err := CopyInlineContent(entry, func(p []byte) error {
+		writes++
+		if writes == 1 {
+			return nil
+		}
+		if len(p) > 256*1024 {
+			t.Fatalf("padding write too large: %d", len(p))
+		}
+		return wantErr
+	})
+	if !errors.Is(err, wantErr) || writes != 2 {
+		t.Fatalf("got %d writes and %v, want 2 writes and %v", writes, err, wantErr)
+	}
+}

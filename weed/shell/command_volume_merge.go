@@ -558,7 +558,7 @@ func ensureVolumeReadonly(commandEnv *CommandEnv, replicas []*VolumeReplica) ([]
 	var writableReplicaIndices []int
 	for i, replica := range replicas {
 		server := pb.NewServerAddressFromDataNode(replica.location.dataNode)
-		status, err := readVolumeStatus(commandEnv.option.GrpcDialOption, server, needle.VolumeId(replica.info.Id))
+		status, err := readVolumeStatus(context.Background(), commandEnv.option.GrpcDialOption, server, needle.VolumeId(replica.info.Id))
 		if err != nil {
 			return nil, err
 		}
@@ -577,14 +577,14 @@ func ensureVolumeReadonly(commandEnv *CommandEnv, replicas []*VolumeReplica) ([]
 // verifyMergedVolume checks the freshly merged copy is at least as complete as the
 // most complete source replica before the originals are overwritten.
 func verifyMergedVolume(grpcDialOption grpc.DialOption, volumeId needle.VolumeId, targetServer pb.ServerAddress, replicas []*VolumeReplica, mergedDeleted uint64) error {
-	merged, err := readVolumeStatus(grpcDialOption, targetServer, volumeId)
+	merged, err := readVolumeStatus(context.Background(), grpcDialOption, targetServer, volumeId)
 	if err != nil {
 		return fmt.Errorf("read merged volume %d on %s: %w", volumeId, targetServer, err)
 	}
 	replicaLive := make(map[pb.ServerAddress]uint64, len(replicas))
 	for _, replica := range replicas {
 		server := pb.NewServerAddressFromDataNode(replica.location.dataNode)
-		status, err := readVolumeStatus(grpcDialOption, server, volumeId)
+		status, err := readVolumeStatus(context.Background(), grpcDialOption, server, volumeId)
 		if err != nil {
 			return fmt.Errorf("read replica volume %d on %s: %w", volumeId, server, err)
 		}
@@ -622,10 +622,10 @@ func liveNeedleCount(status *volume_server_pb.VolumeStatusResponse) uint64 {
 	return status.FileCount - status.FileDeletedCount
 }
 
-func readVolumeStatus(grpcDialOption grpc.DialOption, server pb.ServerAddress, volumeId needle.VolumeId) (*volume_server_pb.VolumeStatusResponse, error) {
+func readVolumeStatus(ctx context.Context, grpcDialOption grpc.DialOption, server pb.ServerAddress, volumeId needle.VolumeId) (*volume_server_pb.VolumeStatusResponse, error) {
 	var resp *volume_server_pb.VolumeStatusResponse
 	err := operation.WithVolumeServerClient(false, server, grpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
-		r, statusErr := client.VolumeStatus(context.Background(), &volume_server_pb.VolumeStatusRequest{VolumeId: uint32(volumeId)})
+		r, statusErr := client.VolumeStatus(ctx, &volume_server_pb.VolumeStatusRequest{VolumeId: uint32(volumeId)})
 		if statusErr != nil {
 			return statusErr
 		}

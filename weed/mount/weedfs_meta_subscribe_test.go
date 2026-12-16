@@ -282,3 +282,80 @@ func TestSubscriptionGapDropsKernelListings(t *testing.T) {
 		t.Fatalf("kernel listings dropped for inodes %v, want root %d and dir %d", notified, rootInode, dirInode)
 	}
 }
+
+// markerGapFilerServer serves the first subscription one event of the
+// mount's subtree, then a marker for the events outside it, as a busy filer
+// does for a quiet volume, and breaks it. Every later subscription reports
+// where it resumed from and is held open.
+type markerGapFilerServer struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	responses []*filer_pb.SubscribeMetadataResponse
+	attempts  atomic.Int32
+	resumedAt chan int64
+}
+
+func (s *markerGapFilerServer) SubscribeMetadata(req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeMetadataServer) error {
+	if s.attempts.Add(1) == 1 {
+		for _, resp := range s.responses {
+			if err := stream.Send(resp); err != nil {
+				return err
+			}
+		}
+		return status.Error(codes.Internal, "stream broken")
+	}
+	select {
+	case s.resumedAt <- req.SinceNs:
+	default:
+	}
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+// A handover passes on the position the stream itself resumes from. On a quiet
+// volume the filer's markers move it while the volume's last event stays a day
+// back, and a successor resuming at that event would replay every log file
+// since.
+func TestHandoverResumesWhereTheStreamWould(t *testing.T) {
+	wfs, _ := newMetaSubscriberMount(t)
+	lastEvent := time.Now().Add(-48 * time.Hour).UnixNano()
+	marker := lastEvent + int64(24*time.Hour)
+	fake := &markerGapFilerServer{
+		resumedAt: make(chan int64, 1),
+		responses: []*filer_pb.SubscribeMetadataResponse{
+			{Directory: "/dir", TsNs: lastEvent, EventNotification: &filer_pb.EventNotification{
+				NewEntry: &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{}},
+			}},
+			{TsNs: marker, EventNotification: &filer_pb.EventNotification{}},
+		},
+	}
+	wfs.option.FilerAddresses = []pb.ServerAddress{listenFiler(t, fake)}
+	wfs.followMetadataUpdates(time.Unix(0, lastEvent-1), &meta_cache.MetadataFollower{
+		PathPrefixToWatch: "/etc/seaweedfs/",
+		ProcessEventFn:    func(*filer_pb.SubscribeMetadataResponse) error { return nil },
+	})
+	t.Cleanup(func() {
+		wfs.stopMetadataFollow()
+		wfs.metaCache.Shutdown()
+	})
+
+	// The reconnect after the break shows the stream took the marker.
+	select {
+	case since := <-fake.resumedAt:
+		if since != marker {
+			t.Fatalf("the stream resumed from %d, want the marker's %d", since, marker)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the follow never resubscribed after the break")
+	}
+
+	if err := wfs.PauseMetadataFollow(); err != nil {
+		t.Fatalf("pause the follow: %v", err)
+	}
+	resumeTsNs, blockers := wfs.settleMetadataEvents()
+	if err := blockers.err(); err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+	if resumeTsNs != marker {
+		t.Fatalf("a successor resumes from %v, want the marker's %v", time.Unix(0, resumeTsNs).UTC(), time.Unix(0, marker).UTC())
+	}
+}

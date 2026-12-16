@@ -15,11 +15,11 @@ import (
 // can be acknowledged without the target holding it (RF3 sync_quorum: the
 // other replica acks alone), so a planned move is safe only after the old
 // primary stops acknowledging (a seal), which v1 does not have.
-var ErrPlannedMoveNeedsSeal = errors.New("planned move: the target is not in every acknowledgement set; it needs the old primary sealed first (not available), or use a forced move with its lost range")
+var ErrPlannedMoveNeedsSeal = errors.New("planned move: the target is not in every acknowledgement set; it needs the old primary sealed first, which v1 does not have")
 
 // ErrPlannedMoveBestEffort: best_effort acknowledges a write without any
 // replica, so a planned move can drop acknowledged writes by definition.
-var ErrPlannedMoveBestEffort = errors.New("planned move: best_effort acknowledges writes without a replica; only a forced move (its lost range reported) can change the primary")
+var ErrPlannedMoveBestEffort = errors.New("planned move: best_effort acknowledges writes without a replica, so no replica can take the primary's place; the volume waits for its primary")
 
 // plannedMoveAllowed is the guard of a planned move (an operator moving the
 // primary to a live, caught-up replica without a seal): the target must be

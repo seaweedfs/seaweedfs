@@ -135,8 +135,8 @@ func (p *putStages) upload(ctx context.Context, reader io.Reader, opt *operation
 	readBefore := bodyReadTime(p.r)
 	start := time.Now()
 	result, err := operation.UploadReaderInChunks(ctx, reader, opt)
-	p.uploading = time.Since(start)
-	p.readDuring = bodyReadTime(p.r) - readBefore
+	p.uploading += time.Since(start)
+	p.readDuring += bodyReadTime(p.r) - readBefore
 	if err == nil {
 		p.uploaded = time.Now()
 	}

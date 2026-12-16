@@ -99,6 +99,40 @@ func TestMountedSSES3ReadExistingObject(t *testing.T) {
 	}
 }
 
+// A new file has an encrypted empty revision before the first data write.
+// A failed first write must leave no name once FUSE delivers RELEASE.
+func TestMountedSSES3FailedFirstWrite(t *testing.T) {
+	dir := os.Getenv("WEED_TEST_SSE_QUOTA_DIR")
+	if dir == "" {
+		t.Skip("requires a separate disposable 4 MiB SSE-S3 mount")
+	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs(dir, &fs); err != nil || fs.Type != unix.FUSE_SUPER_MAGIC {
+		t.Fatalf("expected a FUSE mount: %v", err)
+	}
+	f, err := os.CreateTemp(dir, "failed-first-write-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := f.WriteAt([]byte{1}, 4<<20)
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if !errors.Is(writeErr, unix.ENOSPC) || !errors.Is(syncErr, unix.ENOSPC) || !errors.Is(closeErr, unix.ENOSPC) {
+		t.Fatalf("expected ENOSPC on write, sync and close: %v, %v, %v", writeErr, syncErr, closeErr)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		_, err := os.Stat(f.Name())
+		if errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("expected ENOENT after failed first write, got %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // Use a dedicated, otherwise empty collection with -collectionQuotaMB=4.
 // A second dirty handle consumes space temporarily, so the last write
 // would fit again if the first handle forgot its failed middle write.

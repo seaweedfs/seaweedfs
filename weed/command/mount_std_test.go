@@ -120,3 +120,10 @@ func TestCheckSSES3Write(t *testing.T) {
 		})
 	}
 }
+
+func TestIncrementalRequiresSSES3Write(t *testing.T) {
+	enabled := true
+	if err := checkSSES3Write("linux", &MountOptions{sseS3Incremental: &enabled}); err == nil {
+		t.Fatal("incremental without encrypted writes must fail")
+	}
+}

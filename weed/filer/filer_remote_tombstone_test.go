@@ -594,3 +594,51 @@ func TestMaybeLazyFetchFromRemote_WaitsForRebuild(t *testing.T) {
 	require.NotNil(t, entry)
 	assert.Equal(t, 1, stub.statCalls)
 }
+
+// TestLookupOfAQuicklyDeletedFileRecreatesNothing: a file written under a
+// mount and deleted at once (a git lock) may already have a copy on the
+// remote. Until the write-back has applied the delete, the tombstone keeps a
+// lookup from bringing the copy back; once it has, the copy is gone and the
+// lookup finds nothing either. A lookup only ever sees what the write-back
+// left on the remote, which is why filer.remote.sync must not keep the copy
+// of a deleted file.
+func TestLookupOfAQuicklyDeletedFileRecreatesNothing(t *testing.T) {
+	const storageType = "stub_tomb_quick_delete"
+	stub := &countingRemoteClient{
+		stubRemoteClient: stubRemoteClient{
+			statResult: &filer_pb.RemoteEntry{RemoteETag: `"e1"`, RemoteMtime: time.Now().Unix(), RemoteSize: 5},
+		},
+	}
+	f, store := newMountedTestFiler(t, storageType, stub, 0)
+	putDirEntry(store, "/buckets/mybucket/repo.git")
+	lockPath := util.FullPath("/buckets/mybucket/repo.git/HEAD.lock")
+	store.entries[string(lockPath)] = &Entry{
+		FullPath: lockPath,
+		Attr:     Attr{Mtime: time.Now(), Crtime: time.Now(), Mode: 0644, FileSize: 5},
+		Content:  []byte("ref:\n"),
+	}
+
+	require.NoError(t, f.DeleteEntryMetaAndData(context.Background(), lockPath, false, false, false, false, nil, time.Time{}))
+	deleteTsNs := time.Now().UnixNano()
+	f.onMetadataChangeEvent(&filer_pb.SubscribeMetadataResponse{
+		Directory:         "/buckets/mybucket/repo.git",
+		TsNs:              deleteTsNs,
+		EventNotification: &filer_pb.EventNotification{OldEntry: &filer_pb.Entry{Name: "HEAD.lock"}},
+	})
+
+	// the copy is still on the remote, the write-back has not got there
+	putRemoteSyncOffset(t, store, "/buckets/mybucket", deleteTsNs-1)
+	entry, err := f.FindEntry(context.Background(), lockPath)
+	assert.ErrorIs(t, err, filer_pb.ErrNotFound)
+	assert.Nil(t, entry)
+	assert.Equal(t, 0, stub.statCalls)
+
+	// the write-back deleted the copy and moved past the delete
+	stub.statResult, stub.statErr = nil, remote_storage.ErrRemoteObjectNotFound
+	putRemoteSyncOffset(t, store, "/buckets/mybucket", deleteTsNs)
+	entry, err = f.FindEntry(context.Background(), lockPath)
+	assert.ErrorIs(t, err, filer_pb.ErrNotFound)
+	assert.Nil(t, entry)
+	_, stored := store.entries[string(lockPath)]
+	assert.False(t, stored, "the lookup must not persist an entry for the deleted path")
+}

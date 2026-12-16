@@ -49,7 +49,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		fmt.Println("-idmap is only supported on Linux")
 		return false
 	}
-	if *option.sseS3Write {
+	if *option.sseS3Write || option.sseS3Incremental != nil && *option.sseS3Incremental {
 		fmt.Println("-sseS3Write is only supported on Linux")
 		return false
 	}

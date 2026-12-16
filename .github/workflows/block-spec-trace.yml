@@ -96,6 +96,12 @@ jobs:
           bash .github/scripts/public-text-check-test.sh
           printf '%s' "$TITLE" >title.txt
           bash ../.github/block/scripts/public-text-check.sh "$mb" "$HEAD" title.txt body.txt
+          # The test wait allowlist only shrinks: no (path, kind) total above
+          # the merge base's (Git objects only). Runs once the base has it.
+          if [ -f .github/scripts/test-wait-ratchet.py ]; then
+            python3 -B .github/scripts/test-wait-ratchet-test.py
+            python3 -I .github/scripts/test-wait-ratchet.py "$mb" "$HEAD"
+          fi
 
       - name: Invariants ledger anchors (report only)
         # Every code and test anchor of docs/design/invariants.md must exist at

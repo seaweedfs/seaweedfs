@@ -200,6 +200,7 @@ func (st *nodeStateStore) volumeAtStagingPathLocked(stagingPath string) (string,
 	if err != nil {
 		return "", fmt.Errorf("node state dir: %w", err)
 	}
+	owner := ""
 	for _, e := range entries {
 		name := e.Name()
 		if strings.HasPrefix(name, nodeRecordTempPrefix) || !strings.HasSuffix(name, ".json") {
@@ -213,11 +214,11 @@ func (st *nodeStateStore) volumeAtStagingPathLocked(stagingPath string) (string,
 		if state != recordValid {
 			return "", fmt.Errorf("node record %s (volume %q) cannot be used: %v", filepath.Join(st.dir, name), string(raw), err)
 		}
-		if sameStagingPath(rec.StagingPath, stagingPath) {
-			return rec.VolumeID, nil
+		if owner == "" && sameStagingPath(rec.StagingPath, stagingPath) {
+			owner = rec.VolumeID
 		}
 	}
-	return "", nil
+	return owner, nil
 }
 
 func (st *nodeStateStore) remove(volumeID string) error {

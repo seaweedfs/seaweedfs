@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation/volume_move"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
@@ -64,13 +65,19 @@ func (c *commandVolumeTierMove) Name() string {
 func (c *commandVolumeTierMove) Help() string {
 	return `change a volume from one disk type or data center to another
 
-	volume.tier.move -fromDiskType=hdd -toDiskType=ssd [-collectionPattern=""] [-fullPercent=95] [-quietFor=1h] [-parallelLimit=4] [-toReplication=XYZ]
+	volume.tier.move -fromDiskType=hdd -toDiskType=ssd [-collectionPattern=""] [-fullPercent=95] [-quietFor=1h] [-readQuietFor=720h] [-parallelLimit=4] [-toReplication=XYZ]
 	volume.tier.move -fromDataCenter=dc1 -toDataCenter=dc2 [-collectionPattern=""] [-fullPercent=95] [-quietFor=1h]
 
 	-fromDataCenter limits the volumes to move to those with a replica in that data center.
 	-toDataCenter places the moved volumes in that data center.
 	When fromDiskType and toDiskType are the same, both data center flags are required,
 	and volumes are moved between data centers on the same disk type.
+
+	-quietFor looks at writes only. -readQuietFor also keeps a volume in place while any
+	of its replicas was read by a client within that period. Volume servers count reads in
+	memory from when they opened the volume, so after a restart a volume qualifies again
+	only once its servers have held it that long, and a volume server that does not count
+	reads keeps its volumes in place.
 
 	The command ensures the target replication is fully achieved on the destination tier
 	before deleting old replicas. This prevents data loss if a destination disk fails
@@ -98,6 +105,7 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 	collectionPattern := tierCommand.String("collectionPattern", "", "comma-separated collection names, with '*' and '?' wildcards; empty matches all")
 	fullPercentage := tierCommand.Float64("fullPercent", 95, "the volume reaches the percentage of max volume size")
 	quietPeriod := tierCommand.Duration("quietFor", 24*time.Hour, "select volumes without no writes for this period")
+	readQuietPeriod := tierCommand.Duration("readQuietFor", 0, "also require no client reads of any replica for this period; 0 skips the check")
 	source := tierCommand.String("fromDiskType", "", "the source disk type")
 	target := tierCommand.String("toDiskType", "", "the target disk type")
 	fromDataCenter := tierCommand.String("fromDataCenter", "", "only move volumes with a replica in this data center")
@@ -142,12 +150,19 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 	if err != nil {
 		return err
 	}
+	volumeReplicas, allLocations := collectVolumeReplicaLocations(topologyInfo)
+	if *readQuietPeriod > 0 {
+		volumeIds = keepReadQuietVolumes(writer, volumeIds, volumeReplicas, *readQuietPeriod, time.Now(), func(server pb.ServerAddress, vid needle.VolumeId) (*volume_server_pb.VolumeStatusResponse, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			return readVolumeStatus(ctx, commandEnv.option.GrpcDialOption, server, vid)
+		})
+	}
 	fmt.Printf("tier move volumes: %v\n", volumeIds)
 
 	// Collect volume ID to collection name mapping for the sync operation
 	volumeIdToCollection := collectVolumeIdToCollection(topologyInfo, volumeIds)
 
-	volumeReplicas, allLocations := collectVolumeReplicaLocations(topologyInfo)
 	allLocations = filterLocationsByDiskType(allLocations, toDiskType)
 	if *toDataCenter != "" {
 		allLocations = filterLocationsByDataCenter(allLocations, *toDataCenter)
@@ -911,6 +926,73 @@ func collectVolumeIdsForTierChange(topologyInfo *master_pb.TopologyInfo, volumeS
 	}
 
 	return
+}
+
+// readStatusConcurrency is how many VolumeStatus calls -readQuietFor keeps in
+// flight.
+const readStatusConcurrency = 16
+
+// volumeStatusFunc asks a volume server for the status of one of its volumes.
+type volumeStatusFunc func(server pb.ServerAddress, vid needle.VolumeId) (*volume_server_pb.VolumeStatusResponse, error)
+
+// keepReadQuietVolumes keeps the volumes no client read on any replica for
+// quietPeriod, and says why each other one stays.
+func keepReadQuietVolumes(writer io.Writer, vids []needle.VolumeId, replicas map[uint32][]*VolumeReplica, quietPeriod time.Duration, now time.Time, volumeStatus volumeStatusFunc) []needle.VolumeId {
+	reasons := make([]string, len(vids))
+	slots := make(chan struct{}, readStatusConcurrency)
+	var wg sync.WaitGroup
+	for i, vid := range vids {
+		wg.Add(1)
+		slots <- struct{}{}
+		go func() {
+			defer func() {
+				<-slots
+				wg.Done()
+			}()
+			reasons[i] = readActivity(vid, replicas[uint32(vid)], quietPeriod, now, volumeStatus)
+		}()
+	}
+	wg.Wait()
+
+	var quiet []needle.VolumeId
+	for i, vid := range vids {
+		if reasons[i] != "" {
+			fmt.Fprintf(writer, "volume %d stays: %s\n", vid, reasons[i])
+			continue
+		}
+		quiet = append(quiet, vid)
+	}
+	fmt.Fprintf(writer, "%d of %d volumes had no client reads for %v\n", len(quiet), len(vids), quietPeriod)
+	return quiet
+}
+
+// readActivity returns why a volume may have been read within quietPeriod, or
+// "" when no replica was. A server counts reads in memory from when it opened
+// the volume, so one that opened it within quietPeriod, does not count reads,
+// or cannot be asked, cannot rule a read out. Both times are whole seconds, so
+// the cutoff second itself counts as within the period.
+func readActivity(vid needle.VolumeId, replicas []*VolumeReplica, quietPeriod time.Duration, now time.Time, volumeStatus volumeStatusFunc) string {
+	if len(replicas) == 0 {
+		return "no replica found"
+	}
+	quietSince := now.Add(-quietPeriod).Unix()
+	for _, replica := range replicas {
+		server := pb.NewServerAddressFromDataNode(replica.location.dataNode)
+		status, err := volumeStatus(server, vid)
+		if err != nil {
+			return fmt.Sprintf("read status from %s: %v", server, err)
+		}
+		lastRead, countedSince := status.GetLastReadAtSecond(), status.GetReadsCountedSinceSecond()
+		switch {
+		case countedSince == 0:
+			return fmt.Sprintf("%s does not count reads", server)
+		case lastRead >= quietSince:
+			return fmt.Sprintf("read on %s at %s", server, time.Unix(lastRead, 0).UTC().Format(time.RFC3339))
+		case countedSince >= quietSince:
+			return fmt.Sprintf("%s has counted reads only since %s", server, time.Unix(countedSince, 0).UTC().Format(time.RFC3339))
+		}
+	}
+	return ""
 }
 
 // topologyFromLocations rebuilds a topology snapshot from the locations a
