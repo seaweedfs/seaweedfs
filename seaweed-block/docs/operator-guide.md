@@ -317,11 +317,12 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
     the unit again.
   - **A write or sync to the local store failed** (an `io_error` status, or kernel write errors on the disk): freeing
     space does not show that a restart in the same boot is safe or that the store is still durable. Stop the
-    application I/O, keep the volume from restarting by itself, save the logs and follow the stop, report and
-    reboot steps of
+    application I/O, keep the volume from restarting by itself and save the logs. If the volume may have reopened
+    in the same host boot as the error, or you are unsure, stop there, even if the host later crashed or rebooted: do
+    not restart the host or the volume to retry; keep it out of service and report the error and its restart history.
+    Otherwise resolve the storage fault, restart the host before reopening the volume, then verify the data. Both steps are in
     [after a local write or sync error](operations-manual.md#after-a-local-write-or-sync-error) and the
-    [v1.1.4 notes](releases/v1.1.4.md#known-issue-restarting-a-volume-after-a-local-disk-write-error): restart the
-    host before reopening the volume, then verify the data.
+    [v1.1.4 notes](releases/v1.1.4.md#known-issue-restarting-a-volume-after-a-local-disk-write-error).
 - **`--host-limit-dir`:** keep it on a local file system with free space. When it cannot be written, background cuts
   are refused (they fail closed); the seal at stop still runs.
 - **SeaweedFS space:** every cut and snapshot stores the chunks that changed since the previous one. Space comes
@@ -494,8 +495,12 @@ so such a rerun did not finish either.
 ## Replicated volumes (preview)
 
 Replicated volumes (`replication_factor` above 1) are a preview in v1.x (v1.0 and v1.1.x). In the acknowledging modes (`sync-quorum`,
-`sync-all`) they keep the data of a flush (`fsync`) that completed. A write the guest saw complete after its last
-completed flush can be missing after an unplanned failover. The default `best-effort` acknowledges a write with no replica, and a
+`sync-all`) they keep acknowledged data, with one v1.1.4 limit: after an unplanned failover, writes the guest saw
+complete after its last successful flush (`fsync`) may be missing on the promoted replica, so stop the workload and
+recover the guest as after a crash (below). Over NVMe/TCP with native multipath, a flush in flight when the
+target stopped can be reported successful
+([known issue](releases/v1.1.4.md#known-issue-a-flush-in-flight-when-the-target-stops-can-be-reported-successful-over-nvmetcp-native-multipath)),
+so a successful flush there is not proof either. The default `best-effort` acknowledges a write with no replica, and a
 `best-effort` volume is not failed over automatically: blockmaster holds it, `sw-block ops failover` refuses it, and
 the volume waits for its primary to return.
 Under a writing guest a single fault can stop writes until an operator
@@ -509,7 +514,9 @@ acts. The limits, as they show on a running system:
   the replicas may not hold.
 
 - **A replica that misses writes is caught up only while the primary's log still holds them.** A replica whose next
-  write is still in the primary's write-ahead log is caught up, in either recovery mode. Past that it needs a
+  write is still in the primary's write-ahead log can be caught up, in either recovery mode, when the gap is detected
+  and the catch-up is not interrupted: a catch-up cut short can leave the replica not ready
+  ([known issue](releases/v1.1.4.md#known-issue-a-replica-whose-catch-up-was-cut-short-can-stay-not-ready-replicated-volumes-preview)). Past that it needs a
   rebuild. The default recovery mode refuses rebuilds: the replica stays `degraded`, and `/status/peers` shows
   `RebuildRefused: "legacy_rebuild_refused"`. To replace a replica in v1.1.4, stop the workload and follow the
   [replacement procedure](releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview), with

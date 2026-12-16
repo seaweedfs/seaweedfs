@@ -609,33 +609,52 @@ under systemd). That lock does not see a unit's or another mini's lock, so it
 does not keep them out: run the trial only on a host where no
 `sw-blockvolume@v1` unit, mini or other process serves volume `v1`.
 
-Start from a new, empty directory: the block below stops if `swb` exists or
-cannot be created.
+Start from a new, empty directory: the block below fails if `swb` exists or
+cannot be set up, and `swb_start` then refuses to run.
 
 ```bash
 NQN=nqn.2026-05.io.seaweedfs:v1
+SWB_SETUP=
 sudo modprobe nvme_tcp &&
   mkdir swb && mkdir swb/master swb/vol && cd swb &&
-  printf 'volumes:\n  - volume_id: v1\n    slots:\n      - replica_id: r1\n        server_id: s1\n' > topology.yaml ||
-  echo "STOP: swb exists or could not be set up; do not run the next blocks"
+  printf 'volumes:\n  - volume_id: v1\n    slots:\n      - replica_id: r1\n        server_id: s1\n' > topology.yaml &&
+  SWB_SETUP=1 ||
+  { echo "STOP: swb exists or could not be set up"; false; }
 
 swb_alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
 swb_owns()  { ss -ltnpH "sport = :$1" | grep -q "pid=$2,"; }   # port $1 held by pid $2
+swb_nqn() {   # prints connected or absent; fails when a subsystem record cannot be read
+  local s n st=absent
+  for s in /sys/class/nvme-subsystem/nvme-subsys*; do
+    [ -e "$s" ] || continue
+    read -r n < "$s/subsysnqn" || { echo "STOP: ${s##*/} cannot be read" >&2; return 1; }
+    [ "$n" != "$NQN" ] || st=connected
+  done
+  echo "$st"
+}
 swb_stop() {   # idempotent: undoes only what swb_start did; safe to run again
-  if [ -n "$SWB_OWN_NQN" ] && grep -qsxF -- "$NQN" /sys/class/nvme-subsystem/nvme-subsys*/subsysnqn; then
-    sudo nvme disconnect -n "$NQN" >/dev/null ||
-      { echo "nvme disconnect failed: $NQN is still connected; nothing stopped"; return 1; }
+  local p st
+  if [ -n "$SWB_OWN_NQN" ]; then
+    st=$(swb_nqn) || { echo "cannot tell whether $NQN is connected: nothing stopped"; return 1; }
+    if [ "$st" = connected ]; then
+      sudo nvme disconnect -n "$NQN" >/dev/null ||
+        { echo "nvme disconnect failed: $NQN is still connected; nothing stopped"; return 1; }
+    fi
   fi
-  local p
   for p in $VPID $MPID; do swb_alive "$p" && kill "$p"; done
   [ -n "$VPID$MPID" ] && wait $VPID $MPID 2>/dev/null
+  for p in $VPID $MPID; do
+    swb_alive "$p" && { echo "process $p still runs: run swb_stop again"; return 1; }
+  done
   SWB_OWN_NQN= VPID= MPID=
   echo stopped
 }
 swb_start() {
+  [ "$SWB_SETUP" = 1 ] || { echo "refusing: the setup block did not succeed"; return 1; }
   [ -z "$VPID$MPID" ] || { echo "refusing: run swb_stop first"; return 1; }
-  grep -qsxF -- "$NQN" /sys/class/nvme-subsystem/nvme-subsys*/subsysnqn &&
-    { echo "refusing: $NQN is already connected"; return 1; }
+  local st
+  st=$(swb_nqn) || { echo "refusing: cannot tell whether $NQN is connected"; return 1; }
+  [ "$st" = absent ] || { echo "refusing: $NQN is already connected"; return 1; }
   SWB_OWN_NQN=1   # from here on, a connection with this NQN is this run's
   ../blockmaster --authority-store ./master --listen 127.0.0.1:9180 \
     --topology ./topology.yaml --expected-slots-per-volume 1 > master.log 2>&1 &

@@ -150,8 +150,9 @@ The new 256M device has the model `SeaweedFS V3 BlockVol` (for example `nvme0n1`
 **5. Make a filesystem and write a file.** `mkfs.ext4` erases the device. On many cloud hosts `nvme0n1` is the
 boot disk, and every Seaweed Block disk has the same model, so find the device by the trial's NQN, never by a
 guessed name. The commands below format the device only when every check passes: every subsystem record could be
-read, exactly one namespace has the NQN, and it is a 256M `SeaweedFS V3 BlockVol` disk with no filesystem or
-partition table.
+read, exactly one namespace has the NQN, it is a 256 MiB `SeaweedFS V3 BlockVol` disk, `wipefs` finds no signature
+on it (no filesystem, partition table or RAID member), and it has no partitions, no holders (device-mapper or md) and
+no mount. Each value is read into a variable first, and a failed read stops the line.
 
 ```bash
 DEVS=()
@@ -162,10 +163,13 @@ for b in /sys/block/nvme*; do
   [ "$n" != "$NQN" ] || DEVS+=("/dev/${b##*/}")
 done
 echo "${DEVS[@]}"
-[ "$ok" = 1 ] && [ "${#DEVS[@]}" = 1 ] && DEV=${DEVS[0]} && [ -b "$DEV" ] &&
-  [ "$(lsblk -dno SIZE -- "$DEV" | tr -d ' ')" = 256M ] &&
-  [ "$(lsblk -dno MODEL -- "$DEV" | sed 's/ *$//')" = 'SeaweedFS V3 BlockVol' ] &&
-  META=$(lsblk -no FSTYPE,PTTYPE -- "$DEV") && [ -z "$(printf %s "$META" | tr -d '[:space:]')" ] && sudo mkfs.ext4 "$DEV" &&
+[ "$ok" = 1 ] && [ "${#DEVS[@]}" = 1 ] && DEV=${DEVS[0]} && N=${DEV#/dev/} && [ -b "$DEV" ] &&
+  read -r SECTORS < "/sys/block/$N/size" && [ "$SECTORS" = 524288 ] &&            # 256 MiB in 512-byte sectors
+  read -r MODEL < "/sys/block/$N/device/model" && [ "$MODEL" = 'SeaweedFS V3 BlockVol' ] &&
+  HOLDERS=$(ls -A "/sys/block/$N/holders") && [ -z "$HOLDERS" ] &&
+  ! compgen -G "/sys/block/$N/${N}p*" >/dev/null &&                                # no partitions
+  MOUNTS=$(cat /proc/self/mounts) && ! printf '%s\n' "$MOUNTS" | awk -v d="$DEV" '$1 == d {f=1} END {exit !f}' &&
+  SIG=$(sudo wipefs -- "$DEV") && [ -z "$SIG" ] && sudo mkfs.ext4 "$DEV" &&
   sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1 &&
   echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt >/dev/null && sudo sync /mnt/v1/hello.txt /mnt/v1 && echo 'hello.txt written'
 ```
@@ -191,8 +195,8 @@ for 3 minutes):
 sudo umount /mnt/v1 && sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached
 ```
 
-Press Ctrl-C in terminal 1 only after it prints `detached`. If `umount` fails, a process still uses the filesystem:
-stop it and run the line again. Never disconnect a disk that is still mounted.
+Press Ctrl-C in terminal 1 only after it prints `detached`. If `umount` fails, read its error (often a process
+still using the filesystem) and resolve the cause before running the line again. Never disconnect a disk that is still mounted.
 
 The data stays in `./swb-mini`. `mini` prints the `--reuse` command that starts the same trial again.
 

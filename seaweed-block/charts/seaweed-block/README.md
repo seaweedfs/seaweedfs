@@ -33,6 +33,9 @@ development certificates, one node certificate per server id). The server ids
 are the rendered ones: each `blockNodes[]` entry's `serverID`, or its `name`
 when no `serverID` is set.
 
+Set `TAG` to the release you checked out (the chart and the images must be the
+same release), for example `TAG=v1.1.4`:
+
 ```bash
 sw-block ops generate-helm-values --out values.day1.yaml \
   --image ghcr.io/seaweedfs/seaweed-block:$TAG \
@@ -45,19 +48,31 @@ helm install sw-block charts/seaweed-block \
   -f values.day1.yaml
 ```
 
-The raw chart defaults are render/development defaults only. Do not treat a
-plain `helm install sw-block charts/seaweed-block` as a release-gated install:
-it does not run preflight, does not discover the live Kubernetes node set, and
-can leave placement/launcher evidence incomplete on real labs.
+The raw chart defaults are not an install: a plain
+`helm install sw-block charts/seaweed-block` is refused at render, because the
+default `blockmaster.stateHostPath` needs `blockmaster.nodeSelector`
+`kubernetes.io/hostname`. Even with that set, it runs no preflight and does
+not discover the live Kubernetes node set.
 
 A complete three-node example is in
 [`examples/values-3node.yaml`](examples/values-3node.yaml): image tags, network
 and compat settings, CHAP, the StorageClass replication factor, and three
 `blockNodes` (`node-a`, `node-b`, `node-c`, with RFC 5737 documentation
-addresses). Copy it and replace the node names and addresses with your own:
+addresses). Copy it and replace the node names and addresses with your own,
+the image tags (`sha-<commit>`) with the release's, and the CHAP secret with a
+real one. blockmaster keeps its stores on one node's host path, so also pin it
+to that node; the chart refuses to render without it:
+
+```yaml
+blockmaster:
+  nodeSelector:
+    kubernetes.io/hostname: node-a   # the node label of the node that keeps blockmaster's stores
+```
+
+Install into the namespace that holds the TLS Secrets:
 
 ```bash
-helm install sw-block charts/seaweed-block -f my-values.yaml
+helm install sw-block charts/seaweed-block --namespace kube-system -f my-values.yaml
 ```
 
 `blockNodes[*].kubernetesNode` must match a real Kubernetes node name. The
@@ -119,7 +134,9 @@ knob.
 
 ## RF=3 Sync-Quorum Profile
 
-For the gated RF=3 recovery shape. `replication.ackProfile` reaches the
+For the gated RF=3 recovery shape, add these values to a complete values file,
+such as the generated host-path one, which pins blockmaster to a node; on their
+own they do not render. `replication.ackProfile` reaches the
 volumes only when `compat.launcherReplicationAckFlag` is true: without it the
 chart omits `--launcher-replication-ack` and blockmaster starts every holder
 `best-effort`, whatever `ackProfile` says. Set the gate only with an image of

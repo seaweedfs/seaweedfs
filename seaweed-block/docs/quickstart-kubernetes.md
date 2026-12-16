@@ -500,11 +500,24 @@ PV, the writer or reader pod, the generated blockvolume Deployment). Remove them
 before running the helper again or uninstalling:
 
 ```bash
-PV=$(kubectl get pvc sw-block-example-pvc -o jsonpath='{.spec.volumeName}')   # record it before the delete
-echo "PV=$PV"
-kubectl delete pod sw-block-example-writer sw-block-example-reader --ignore-not-found
-kubectl delete -f examples/kubernetes/basic-app/storageclass-pvc.yaml --ignore-not-found
+PV=$(kubectl get pvc sw-block-example-pvc -o jsonpath='{.spec.volumeName}') && [ -n "$PV" ] &&
+  echo "PV=$PV" &&                                                   # record it before the delete
+  kubectl delete pod sw-block-example-writer sw-block-example-reader --ignore-not-found &&
+  kubectl delete -f examples/kubernetes/basic-app/storageclass-pvc.yaml --ignore-not-found &&
+  echo 'example deleted'
 ```
+
+It deletes only after it recorded the PV, and the PVC only after the pods were
+deleted. If it stops at the first line:
+
+- **The PVC is not found:** it was deleted earlier. Find its PV by the claim it
+  recorded, `kubectl get pv -o custom-columns=NAME:.metadata.name,CLAIM:.spec.claimRef.name`
+  (the row whose claim is `sw-block-example-pvc`), set `PV` to it, delete the
+  pods and the example file, then check as below.
+- **`PV=` would be empty** (the PVC exists but never bound): no volume was
+  provisioned. Delete the pods and the example file; there is no PV to check.
+- **Any other error:** fix access and run it again; it is not a sign that
+  anything is gone.
 
 Then check by the recorded name, and only from a query that succeeded. Neither
 the PV nor the generated Deployment (`sw-blockvolume-<volume id>-<replica>` in
@@ -623,14 +636,17 @@ Manual spot checks, on every node:
 ```bash
 sc=$(kubectl get sc -o name) && { printf '%s\n' "$sc" | grep sw-block || echo "no sw-block StorageClass"; }
 dep=$(kubectl get deploy -A -o name) && { printf '%s\n' "$dep" | grep sw-block || echo "no sw-block deployments"; }
-sudo iscsiadm -m session || true
-sudo iscsiadm -m node | grep io.seaweedfs || echo "no Seaweed Block iSCSI node records"
+sudo iscsiadm -m session; echo "rc=$?"
+sudo iscsiadm -m node; echo "rc=$?"
 ```
 
-Each `no ...` line is shown only when its `kubectl` query succeeded; a failed
-query prints its error and nothing else. `iscsiadm -m node` exits non-zero with
-no records, so check its error text before reading the last line as absence.
-A PV whose delete is pending stays listed by `kubectl get pv` (see above).
+The two `no ...` lines are shown only when their `kubectl` query succeeded; a
+failed query prints its error and nothing else. For `iscsiadm`, `rc=21`
+(`No active sessions`, `No records found`) is the clean result; `rc=0` lists
+sessions or records, and any line naming `io.seaweedfs` is Seaweed Block
+residue; any other code is an error (permission, service or device) that shows
+nothing about absence. A PV whose delete is pending stays listed by
+`kubectl get pv` (see above).
 
 Expected clean state:
 
@@ -644,7 +660,9 @@ hostpath_residue_count=0
 no sw-block StorageClass
 no sw-block deployments
 iscsiadm: No active sessions.
-no Seaweed Block iSCSI node records
+rc=21
+iscsiadm: No records found
+rc=21
 ```
 
 and on every node, the removed volumes' state directories and lock files are gone.

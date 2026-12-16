@@ -290,19 +290,11 @@ support bundle, run inventory while the cluster is still reachable, into a
 separate output directory.
 
 blockmaster requires a client certificate, and a port-forward does not supply
-one. In the shell that runs the command below, point the TLS variables at the
+one. In the terminal that runs `sw-block ops`, set the TLS variables to the
 `operator-status` certificate the installer issued, in `$SW_BLOCK_TLS_DIR` when
 it was set, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls`
-(do not copy the key into a report or artifact directory):
-
-```bash
-TLS_DIR="${SW_BLOCK_TLS_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls}"
-export SW_BLOCK_TLS_CERT="$TLS_DIR/operator-status.crt"
-export SW_BLOCK_TLS_KEY="$TLS_DIR/operator-status.key"
-export SW_BLOCK_TLS_CA="$TLS_DIR/ca.crt"
-```
-
-Then port-forward:
+(do not copy the key into a report or artifact directory). Set `ARTIFACT_DIR` in that terminal
+too. First port-forward:
 
 ```bash
 kubectl -n kube-system port-forward svc/blockmaster 9333:9333
@@ -311,6 +303,11 @@ kubectl -n kube-system port-forward svc/blockmaster 9333:9333
 In another terminal:
 
 ```bash
+ARTIFACT_DIR="$(ls -td /tmp/sw-block-app-demo-* | head -1)"   # the run's artifact directory
+TLS_DIR="${SW_BLOCK_TLS_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls}"
+export SW_BLOCK_TLS_CERT="$TLS_DIR/operator-status.crt"
+export SW_BLOCK_TLS_KEY="$TLS_DIR/operator-status.key"
+export SW_BLOCK_TLS_CA="$TLS_DIR/ca.crt"
 sw-block ops inventory \
   --namespace default \
   --master 127.0.0.1:9333 \
@@ -346,17 +343,10 @@ node-loss, backup, or restore safety.
 ## 6. Inspect Cluster Inventory
 
 blockmaster requires a client certificate, and a port-forward does not supply
-one. In the shell that runs the command below, point the TLS variables at the
+one. In the terminal that runs `sw-block ops`, set the TLS variables to the
 `operator-status` certificate the installer issued, in `$SW_BLOCK_TLS_DIR` when
 it was set, otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls`
-(do not copy the key into a report or artifact directory):
-
-```bash
-TLS_DIR="${SW_BLOCK_TLS_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls}"
-export SW_BLOCK_TLS_CERT="$TLS_DIR/operator-status.crt"
-export SW_BLOCK_TLS_KEY="$TLS_DIR/operator-status.key"
-export SW_BLOCK_TLS_CA="$TLS_DIR/ca.crt"
-```
+(do not copy the key into a report or artifact directory).
 
 Port-forward blockmaster:
 
@@ -364,9 +354,13 @@ Port-forward blockmaster:
 kubectl -n kube-system port-forward svc/blockmaster 9333:9333
 ```
 
-In another terminal:
+In another terminal, set the TLS variables, then run inventory:
 
 ```bash
+TLS_DIR="${SW_BLOCK_TLS_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/sw-block-alpha-tls}"
+export SW_BLOCK_TLS_CERT="$TLS_DIR/operator-status.crt"
+export SW_BLOCK_TLS_KEY="$TLS_DIR/operator-status.key"
+export SW_BLOCK_TLS_CA="$TLS_DIR/ca.crt"
 sw-block ops inventory \
   --namespace default \
   --master 127.0.0.1:9333 \
@@ -911,8 +905,10 @@ install, PVC binding, or blockvolume generation rather than replica status.
 
 ### Replacing A Replica
 
-In v1.1.4, a replica whose missed writes are still in the primary's log is
-caught up. Past that it needs a rebuild, and the default recovery mode refuses
+In v1.1.4, a replica whose missed writes are still in the primary's log can be
+caught up, when the gap is detected and the catch-up is not interrupted (a
+catch-up cut short can leave the replica not ready, a
+[v1.1.4 known issue](releases/v1.1.4.md#known-issue-a-replica-whose-catch-up-was-cut-short-can-stay-not-ready-replicated-volumes-preview)). Past that it needs a rebuild, and the default recovery mode refuses
 rebuilds: the replica stays degraded (`RebuildRefused: "legacy_rebuild_refused"`
 in the primary's `/status/peers`). Replace a replica only with the workload
 stopped and `--recovery-mode dual-lane` on the primary and its replicas, by the

@@ -557,24 +557,48 @@ until `sudo systemctl restart sw-blockmaster`.
    Running it again with the same flags answers `unchanged`. Different flags are refused
    (`exists with other settings ... pass --replace`).
 
-3. **Attach the guest.** For NVMe/TCP, use the command the start printed:
+3. **Attach the guest**, only when this volume has no session or connection yet (the later steps act on every
+   device of its NQN or IQN). For NVMe/TCP, in bash, with the command the start printed:
 
-   ```sh
-   sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n nqn.2026-05.io.seaweedfs:v1 --ctrl-loss-tmo=180 --reconnect-delay=2
+   ```bash
+   NQN=nqn.2026-05.io.seaweedfs:v1
+   ok=1
+   for s in /sys/class/nvme-subsystem/nvme-subsys*; do
+     [ -e "$s" ] || continue
+     read -r n < "$s/subsysnqn" || { echo "STOP: ${s##*/} cannot be read"; ok=0; continue; }
+     [ "$n" != "$NQN" ] || { echo "STOP: $NQN is already connected"; ok=0; }
+   done
+   [ "$ok" = 1 ] && sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n "$NQN" --ctrl-loss-tmo=180 --reconnect-delay=2 &&
+     echo connected
    ```
 
-   Every Seaweed Block disk has the model `SeaweedFS V3 BlockVol`, so find this volume's device by its NQN, not by
-   size, model or order: use the namespace loop of the
+   Continue only after it prints `connected`. Every Seaweed Block disk has the model `SeaweedFS V3 BlockVol`, so
+   find this volume's device by its NQN, not by size, model or order: use the namespace loop of the
    [Kubernetes alpha manual](operations-v1.md) (staged-record recovery, step 2) with `nqn.2026-05.io.seaweedfs:v1`.
    It must print exactly one device and no `STOP`; otherwise stop here.
 
-   For iSCSI:
+   For iSCSI, in bash (`iscsiadm -m session` exits 21 when there is no session):
 
-   ```sh
-   sudo iscsiadm -m discovery -t sendtargets -p 127.0.0.1:3260
-   sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 127.0.0.1:3260 --login
-   lsblk -o NAME,SIZE,VENDOR,MODEL           # the new 4G sd device, vendor "SeaweedF", model "BlockVol"
+   ```bash
+   IQN=iqn.2026-12.io.seaweedfs:v1
+   S=$(sudo iscsiadm -m session 2>&1); rc=$?
+   if [ "$rc" = 21 ] || { [ "$rc" = 0 ] && ! printf '%s\n' "$S" | awk -v t="$IQN" '$4 == t {f=1} END {exit !f}'; }; then
+     sudo iscsiadm -m discovery -t sendtargets -p 127.0.0.1:3260 &&
+       sudo iscsiadm -m node -T "$IQN" -p 127.0.0.1:3260 --login && echo 'logged in'
+   else
+     echo "STOP: $IQN already has a session, or the session list cannot be read: $S"
+   fi
    ```
+
+   Continue only after it prints `logged in`. The device is the one named by this IQN, portal and LUN, even when it
+   is the only disk the login added; vendor, size or order do not identify it:
+
+   ```bash
+   P="/dev/disk/by-path/ip-127.0.0.1:3260-iscsi-$IQN-lun-0"
+   [ -L "$P" ] && DEV=$(readlink -f -- "$P") && [ -b "$DEV" ] && echo "$DEV"   # for example /dev/sdc
+   ```
+
+   If it prints nothing, stop here.
 
    - **iscsid and the initiator name.** `iscsid` starts on first use, and it creates `/etc/iscsi/initiatorname.iscsi`
      then. You don't need to enable or configure either.
@@ -626,7 +650,8 @@ sudo umount /mnt/v1 && sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 1
   sudo /usr/local/bin/sw-block volume stop v1
 ```
 
-If `umount` fails, a process still uses the filesystem: stop it and rerun the line. Never disconnect or log out
+If `umount` fails, read its error (often a process still using the filesystem) and resolve the cause before
+rerunning the line. Never disconnect or log out
 a guest whose filesystem is still mounted. The stop counts only the guests connected when it runs, so a guest
 disconnected with its filesystem still mounted is not counted.
 
@@ -830,8 +855,11 @@ A deleted name is never created again. To delete the restored volume `v2`:
        mounted_at=$(sudo findmnt --noheadings --list --output TARGET --target "$root") &&
        test "$mounted_at" = "$expected_mount" &&
        dir="$root/v2-<id8>" &&
+       mounts=$(sudo findmnt --noheadings --list --output TARGET) &&
+       ! printf '%s\n' "$mounts" | awk -v d="$dir" '$0 == d || index($0, d "/") == 1 {f=1} END {exit !f}' &&
        {
          if sudo test -d "$dir" && sudo test ! -L "$dir"; then
+           test "$(sudo findmnt --noheadings --list --output TARGET --target "$dir")" = "$expected_mount" &&
            sudo rm -rf --one-file-system -- "$dir"
          else
            sudo test ! -e "$dir" && sudo test ! -L "$dir"
@@ -843,7 +871,9 @@ A deleted name is never created again. To delete the restored volume `v2`:
    ```
 
    The transient unit reads `SWB_DURABLE_ROOT` with the same `EnvironmentFile` quoting rules as the holder. The
-   snippet checks that the durable root is on the expected mount before removing anything. If the filesystem is
+   snippet checks that the durable root and the directory itself are on the expected mount, and that nothing is
+   mounted at or under the directory (`rm --one-file-system` does not skip a mount at the directory it is given),
+   before removing anything; if the mount list cannot be read, it removes nothing. If the filesystem is
    missing, mount it and rerun. If removing the settings file fails after the directory is gone, fix the cause and
    rerun. With the expected filesystem mounted, the snippet skips the absent directory and retries the settings file.
 
@@ -1798,7 +1828,8 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
 7. **On A**, only after step 6 passed, remove A's retired copy so it cannot start an old copy later. The holder's
    directory is the layout child `<durable root>/v1-<id8>`, where `<id8>` is the first 8 hex digits of the
    `--layout-id` in A's settings file. Read both from that file before removing it, and remove exactly that
-   directory, with the checks of section 6, step 4. Set `expected_mount` as there:
+   directory, with the checks of section 6, step 4: the settings must hold exactly one `--layout-id` with a full
+   32-hex-digit id, and nothing may be mounted at or under the directory. Set `expected_mount` as there:
 
    ```sh
    expected_mount='<configured mount point>'
@@ -1806,12 +1837,17 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
      env=$(systemd-run --quiet --wait --pipe --collect --uid=sw-block --gid=sw-block \
        --property=EnvironmentFile=/etc/sw-block/volumes/v1.env /usr/bin/printenv SWB_DURABLE_ROOT SWB_VOLUME_EXTRA_ARGS) &&
      root=$(printf '%s\n' "$env" | sed -n 1p) &&
-     id=$(printf '%s\n' "$env" | sed -n 2p | sed -n 's/.*--layout-id[ =]\([0-9a-f]\{8\}\).*/\1/p') &&
+     id=$(printf '%s\n' "$env" | sed -n 2p | awk '{for (i = 1; i <= NF; i++) if ($i == "--layout-id") {n++; v = $(i + 1)}}
+       END {if (n == 1 && length(v) == 32 && v !~ /[^0-9a-f]/) print v}') &&
      test -n "$root" && test -n "$id" && test -d "$root" &&
      test "$(findmnt --noheadings --list --output TARGET --target "$root")" = "$expected_mount" &&
-     dir="$root/v1-$id" &&
+     dir="$root/v1-$(printf %.8s "$id")" &&
+     mounts=$(findmnt --noheadings --list --output TARGET) &&
+     ! printf '%s\n' "$mounts" | awk -v d="$dir" '$0 == d || index($0, d "/") == 1 {f=1} END {exit !f}' &&
      {
-       if test -d "$dir" && test ! -L "$dir"; then rm -rf --one-file-system -- "$dir"
+       if test -d "$dir" && test ! -L "$dir"; then
+         test "$(findmnt --noheadings --list --output TARGET --target "$dir")" = "$expected_mount" &&
+         rm -rf --one-file-system -- "$dir"
        else test ! -e "$dir" && test ! -L "$dir"; fi
      } && rm /etc/sw-block/volumes/v1.env && echo 'retired copy removed' ||
      echo 'cleanup incomplete: check the expected mount, the layout id, the directory and the settings file'
