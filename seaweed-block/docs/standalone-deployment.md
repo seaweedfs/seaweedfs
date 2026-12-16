@@ -796,6 +796,13 @@ retries or polls automatically.
 
 **Consistency.** A snapshot is crash-consistent:
 - it holds every write the volume acknowledged up to the cut;
+- that holds while the holder keeps running from the request to the cut. A write can be acknowledged before it is
+  durable. If the holder crashes before the write is flushed, the recovered volume and a snapshot completed by
+  retrying with the same request ID may omit that write. When the snapshot must hold a particular write, flush it
+  first. A flush that succeeds after the write and before the snapshot request, with the same holder serving
+  throughout, makes the write durable on local storage. If that storage is lost, recovery uses the last published
+  cut. Writes that cut did not include may be missing from the recovered volume and a snapshot completed by retrying
+  the request;
 - a guest file system restored from it replays its journal;
 - data an application had not fsynced may be missing.
 
