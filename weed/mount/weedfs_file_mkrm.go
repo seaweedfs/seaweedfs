@@ -703,7 +703,10 @@ func (fh *FileHandle) materializeBeforeDelete(ctx context.Context) error {
 	}
 	fh.entryLock.Lock()
 	defer fh.entryLock.Unlock()
-	return fh.sseStage.materialize(ctx)
+	if err := fh.sseStage.materialize(ctx); !sseRevisionGone(err) {
+		return err
+	}
+	return nil
 }
 
 // handleDeleted reads the unlink mark under the handle's lock, which Unlink

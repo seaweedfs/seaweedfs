@@ -881,6 +881,13 @@ func csiEncryptedWriteError(err error) fuse.Status {
 	return fuse.EIO
 }
 
+// A peer replaced or removed the revision, so its bytes are already gone.
+func sseRevisionGone(err error) bool {
+	var respErr *smithyhttp.ResponseError
+	return err != nil && (csiEncryptedWriteError(err) == fuse.Status(syscall.ESTALE) || errors.As(err, &respErr) &&
+		(respErr.HTTPStatusCode() == http.StatusNotFound || respErr.HTTPStatusCode() == http.StatusPreconditionFailed))
+}
+
 // The staged size is set before setAttrByPbEntry records the reply.
 func (wfs *WFS) setCSIHandleAttrLocked(attr *fuse.Attr, inode uint64, fh *FileHandle) {
 	size, staged := fh.stagedSizeLocked()
