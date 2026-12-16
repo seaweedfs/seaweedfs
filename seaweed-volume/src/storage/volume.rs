@@ -6104,10 +6104,9 @@ impl Volume {
         let dat_size = self.current_dat_file_size_io(&io)? as i64;
         let written = self.write_needle_blob_io(&mut io, dat_size, blob_to_write);
         #[cfg(test)]
-        let written = if io.fail_append_for_test.contains(&needle_id) {
-            Err(VolumeError::Io(media_error_for_test()))
-        } else {
-            written
+        let written = match io.fail_append_for_test.get(&needle_id) {
+            Some(_) => Err(VolumeError::Io(media_error_for_test())),
+            None => written,
         };
         if let Err(e) = written {
             self.undo_unsynced_append(&io, dat_size as u64);
