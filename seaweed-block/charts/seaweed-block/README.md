@@ -166,19 +166,23 @@ does not enable automatic failback by default.
 
 ## Where Volume Data Lives
 
-Each generated blockvolume keeps its WAL and local data in a directory on its
-node, `restartPersistence.stateHostPath`. When that is empty (the default), the
-directory follows `blockmaster.stateHostPath`: if that path ends in `/master`,
-it is the `volumes` directory beside it, `/var/lib/sw-block/k8s/volumes` with
-the default values; otherwise it is that path itself, as in a v1.1.0 install,
-and a new install with that combination fails. The install notes print the
-directory in use. Which disk it is on is the operator's choice: the chart does
-not check it. With the default values it is the node's root disk unless another
-filesystem is mounted there.
+When `blockmaster.stateHostPath` is set, as it is by default, each generated
+blockvolume keeps its WAL and local data in a directory on its node:
 
-This holds while `blockmaster.stateHostPath` is set, as it is by default. When
-it is empty, the state is ephemeral: `restartPersistence.stateHostPath` is not
-used, and each generated holder Pod stores its local state in an `emptyDir`.
+- `restartPersistence.stateHostPath`, if it is specified.
+- Otherwise, if the last component of the `blockmaster.stateHostPath` path is
+  `master`, the `volumes` directory beside it. With the default values this is
+  `/var/lib/sw-block/k8s/volumes`.
+- Otherwise `blockmaster.stateHostPath` itself, shared with blockmaster, on
+  existing installs. A new install with that combination is refused.
+
+The install notes print the directory in use. Which disk it is on is the
+operator's choice: the chart does not check it. With the default values it is
+the node's root disk unless another filesystem is mounted there.
+
+When `blockmaster.stateHostPath` is empty, the state is ephemeral:
+`restartPersistence.stateHostPath` is not used, and each generated holder Pod
+stores its local state in an `emptyDir`.
 That state is discarded when the Pod is removed from its node or replaced. It
 survives a container restart within the same Pod.
 
