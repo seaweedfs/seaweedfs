@@ -1004,6 +1004,44 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			t.Fatal("a TTL'd revision must not be eligible for chunk reuse")
 		}
 	})
+	t.Run("a size-filtered lifecycle rule sees the resulting object size", func(t *testing.T) {
+		const object = "alice/sized.bin"
+		const full = "/buckets/b/" + object
+		fakeFiler.seed(full, &filer_pb.Entry{Name: "sized.bin", Attributes: &filer_pb.FuseAttributes{Inode: 79, FileMode: 0100640, Uid: 1000, Gid: 100}})
+		post := func(old *filer_pb.Entry, body []byte, wire string) *httptest.ResponseRecorder {
+			return doMountUpload(object, body, objectETag(old), 79, fmt.Sprintf("weed-mount-revision=%d", old.CommitTsNs),
+				"weed-mount-upload="+uuid.NewString(), "weed-mount-ranges="+wire)
+		}
+		data := make([]byte, 2<<20)
+		if _, err := rand.Read(data); err != nil {
+			t.Fatal(err)
+		}
+		if rec := post(fakeFiler.entry(full), data, "full"); rec.Code != 200 {
+			t.Fatalf("seed POST %d", rec.Code)
+		}
+		base := fakeFiler.entry(full)
+		cfg, errCode := s3a.getBucketConfig("b")
+		if errCode != s3err.ErrNone {
+			t.Fatal(errCode)
+		}
+		rule := enabledRule("", 1)
+		rule.FilterSizeGreaterThan = 2 << 20
+		cfg.LifecycleTTL = mustResolver(t, rule)
+		defer func() { cfg.LifecycleTTL = nil }()
+		tail := []byte("sixteen byte end")
+		if rec := post(base, tail, fmt.Sprintf("%d-%d", len(data), len(data)+len(tail))); rec.Code != http.StatusPreconditionFailed {
+			t.Fatalf("append past a size filter: %d", rec.Code)
+		}
+		if !proto.Equal(fakeFiler.entry(full), base) {
+			t.Fatal("refused append changed the entry")
+		}
+		if rec := post(base, append(bytes.Clone(data), tail...), "full"); rec.Code != 200 {
+			t.Fatalf("full publication: %d", rec.Code)
+		}
+		if e := fakeFiler.entry(full); e.Attributes.TtlSec != 86400 || mount_write.Eligible(e, "tenant-a") {
+			t.Fatalf("lifecycle TTL %d", e.Attributes.TtlSec)
+		}
+	})
 	t.Run("conditional replacement preserves POSIX attributes and decrypts new bytes", func(t *testing.T) {
 		const object = "alice/posix.bin"
 		const fullPath = "/buckets/b/" + object

@@ -724,13 +724,19 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				if code := s3a.recheckCopySourcePolicy(r, bucket, object, "", mountBase.Extended, "putMountSSES3Object"); code != s3err.ErrNone {
 					return "", code, SSEResponseMetadata{}
 				}
-				if !trackLayout || !mount_write.Eligible(mountBase, expectedCollection) {
+				if !mount_write.Eligible(mountBase, expectedCollection) {
 					return "", s3err.ErrPreconditionFailed, SSEResponseMetadata{}
 				}
 				ranges = mount_write.Parse(wire, r.ContentLength, mountBase)
 				if ranges == nil || !ranges.FitsFlat(mountBase.Chunks) {
 					return "", s3err.ErrInvalidRequest, SSEResponseMetadata{}
 				}
+				// Size filters apply to the resulting object, not the packed body.
+				size := max(mountBase.Attributes.FileSize, uint64(ranges[len(ranges)-1].End))
+				if s3a.lifecycleTTLForObjectWrite(bucket, object, int64(size)) != 0 {
+					return "", s3err.ErrPreconditionFailed, SSEResponseMetadata{}
+				}
+				lifecycleTTLSec, trackLayout = 0, true
 			}
 		}
 	}
