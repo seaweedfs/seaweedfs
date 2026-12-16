@@ -914,7 +914,7 @@ filesystem; nothing is read from inside a volume.
 ```mermaid
 stateDiagram-v2
     [*] --> none
-    none --> retained: stage, records usable, path held by no other volume, one NVMe device, record written
+    none --> retained: stage, records usable, path held by no other volume, several NVMe portals only with native multipath, one NVMe device, record written
     retained --> retained: mounted retry, paths admitted
     retained --> recorded: plugin restart
     recorded --> recorded: mounted retry or publish, kernel match, record durable, paths admitted
