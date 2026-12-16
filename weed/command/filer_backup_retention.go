@@ -63,6 +63,7 @@ func purgeExpiredIncrementalBackups(dataSink sink.ReplicationSink, targetPath st
 	key := util.Join(targetPath, cutoff)
 	if err := dataSink.DeleteEntry(key, true, true, nil); err != nil {
 		glog.Warningf("incremental backup delete directory %s: %v", key, err)
+		return
 	}
 	glog.V(0).Infof("incremental backup delete directory:%s", key)
 }
