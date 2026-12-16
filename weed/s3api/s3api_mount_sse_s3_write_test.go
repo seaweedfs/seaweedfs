@@ -1011,10 +1011,20 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		for _, atCommit := range []bool{false, true} {
 			fakeFiler.mu.Lock()
 			fakeFiler.ttlAtCommit = atCommit
+			fresh := fmt.Sprintf("3,%08x01", fakeFiler.nextKey+1)
 			fakeFiler.mu.Unlock()
+			beforeDeletes := len(deletes.deleted())
 			rec := post(base, data[:1<<20], fmt.Sprintf("0-%d", 1<<20))
 			if rec.Code != http.StatusPreconditionFailed || !bytes.Contains(rec.Body.Bytes(), []byte("<Code>MountFullUploadRequired</Code>")) {
 				t.Errorf("TTL at commit=%t: expected a definite full-upload refusal, got HTTP %d", atCommit, rec.Code)
+			}
+			got := deletes.deleted()[beforeDeletes:]
+			if atCommit {
+				if len(got) != 1 || got[0] != fresh {
+					t.Fatalf("commit refusal deleted %v, want only %s", got, fresh)
+				}
+			} else if len(got) != 0 {
+				t.Fatalf("assignment refusal deleted %v", got)
 			}
 		}
 		if !proto.Equal(fakeFiler.entry(full), base) {
