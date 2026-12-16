@@ -1,0 +1,116 @@
+package topology
+
+import (
+	"errors"
+	"io"
+	"sync"
+	"testing"
+	"time"
+
+	hashicorpRaft "github.com/hashicorp/raft"
+)
+
+type pendingRaftFuture struct {
+	ch chan error
+}
+
+func (f pendingRaftFuture) Error() error { return <-f.ch }
+
+func TestWaitRaftFutureTimesOutOnPendingFuture(t *testing.T) {
+	future := pendingRaftFuture{ch: make(chan error)}
+	defer close(future.ch)
+
+	start := time.Now()
+	if err := waitRaftFuture(future, 50*time.Millisecond); err == nil {
+		t.Fatal("expected a timeout for a future that never completes")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("wait took %v", elapsed)
+	}
+}
+
+func TestWaitRaftFutureReturnsFutureResult(t *testing.T) {
+	future := pendingRaftFuture{ch: make(chan error, 1)}
+	future.ch <- nil
+	if err := waitRaftFuture(future, time.Minute); err != nil {
+		t.Fatalf("completed future: %v", err)
+	}
+
+	failed := pendingRaftFuture{ch: make(chan error, 1)}
+	errLost := errors.New("leadership lost")
+	failed.ch <- errLost
+	if err := waitRaftFuture(failed, time.Minute); !errors.Is(err, errLost) {
+		t.Fatalf("got %v, want %v", err, errLost)
+	}
+}
+
+type blockingFSM struct {
+	release     chan struct{}
+	releaseOnce sync.Once
+}
+
+func (f *blockingFSM) Apply(*hashicorpRaft.Log) interface{} {
+	<-f.release
+	return nil
+}
+
+func (f *blockingFSM) Snapshot() (hashicorpRaft.FSMSnapshot, error) {
+	return nil, errors.New("not supported")
+}
+
+func (f *blockingFSM) Restore(io.ReadCloser) error { return nil }
+
+func (f *blockingFSM) unblock() { f.releaseOnce.Do(func() { close(f.release) }) }
+
+// newStuckFSMRaft starts a single-node leader whose FSM holds every log
+// entry until unblock, so barriers and applies stay pending.
+func newStuckFSMRaft(t *testing.T) (*hashicorpRaft.Raft, *blockingFSM) {
+	t.Helper()
+	conf := hashicorpRaft.DefaultConfig()
+	conf.LocalID = "m1"
+	conf.HeartbeatTimeout = 50 * time.Millisecond
+	conf.ElectionTimeout = 50 * time.Millisecond
+	conf.LeaderLeaseTimeout = 50 * time.Millisecond
+	conf.CommitTimeout = 5 * time.Millisecond
+	conf.LogOutput = io.Discard
+	store := hashicorpRaft.NewInmemStore()
+	addr, transport := hashicorpRaft.NewInmemTransport("")
+	fsm := &blockingFSM{release: make(chan struct{})}
+	r, err := hashicorpRaft.NewRaft(conf, fsm, store, store, hashicorpRaft.NewInmemSnapshotStore(), transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Shutdown().Error() })
+	t.Cleanup(fsm.unblock)
+	if err := r.BootstrapCluster(hashicorpRaft.Configuration{Servers: []hashicorpRaft.Server{{ID: conf.LocalID, Address: addr}}}).Error(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-r.LeaderCh():
+	case <-time.After(5 * time.Second):
+		t.Fatal("no leader")
+	}
+	return r, fsm
+}
+
+func TestDoBarrierGivesUpWhileFSMIsStuck(t *testing.T) {
+	defer func(old time.Duration) { raftWaitTimeout = old }(raftWaitTimeout)
+	raftWaitTimeout = 200 * time.Millisecond
+
+	r, fsm := newStuckFSMRaft(t)
+	r.Apply([]byte("stuck"), time.Second)
+
+	topo := &Topology{HashicorpRaft: r}
+	start := time.Now()
+	if topo.DoBarrier() {
+		t.Fatal("barrier reported done while the FSM had not applied the log")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("DoBarrier took %v", elapsed)
+	}
+
+	fsm.unblock()
+	if !topo.DoBarrier() {
+		t.Fatal("barrier failed after the FSM caught up")
+	}
+}

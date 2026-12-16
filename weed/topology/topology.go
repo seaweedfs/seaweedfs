@@ -793,6 +793,8 @@ func (t *Topology) IsLeaderAndCanRead() bool {
 	}
 }
 
+var raftWaitTimeout = 2 * time.Minute
+
 func (t *Topology) DoBarrier() bool {
 	t.barrierLock.Lock()
 	defer t.barrierLock.Unlock()
@@ -801,16 +803,30 @@ func (t *Topology) DoBarrier() bool {
 	}
 
 	glog.V(0).Infof("raft do barrier")
-	barrier := t.HashicorpRaft.Barrier(2 * time.Minute)
-	if err := barrier.Error(); err != nil {
+	barrier := t.HashicorpRaft.Barrier(raftWaitTimeout)
+	if err := waitRaftFuture(barrier, raftWaitTimeout); err != nil {
 		glog.Errorf("failed to wait for barrier, error %s", err)
 		return false
-
 	}
 
 	t.barrierDone = true
 	glog.V(0).Infof("raft do barrier success")
 	return true
+}
+
+// waitRaftFuture bounds the wait on a future that raft has already queued:
+// the timeout given to Barrier or Apply only covers queueing it.
+func waitRaftFuture(future hashicorpRaft.Future, timeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() { done <- future.Error() }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("raft did not respond within %v", timeout)
+	}
 }
 
 func (t *Topology) BarrierReset() {
