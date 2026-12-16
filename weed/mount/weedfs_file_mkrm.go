@@ -192,15 +192,20 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 func (wfs *WFS) deleteSSEPlaceholder(entryFullPath util.FullPath, inode uint64, placeholder *filer_pb.Entry) bool {
 	dir, name := entryFullPath.DirAndName()
 	dirFullPath := util.FullPath(dir)
-	if placeholder.GetCommitTsNs() == 0 || filer.FileSize(placeholder) != 0 {
-		// A filer without a revision cannot distinguish an identical re-create.
+	// This comparison is protected by the write owner's local path lock.
+	// Prefer leaving an empty file to deleting a replacement if the mount
+	// sees multiple Filers, an unknown owner or a recent change of owner.
+	routeKey := s3_constants.ObjectWriteRouteKeyPrefix + string(entryFullPath)
+	if placeholder.GetCommitTsNs() == 0 || filer.FileSize(placeholder) != 0 ||
+		len(wfs.option.FilerAddresses) != 1 || wfs.lockClient != nil &&
+		(wfs.lockClient.PrimaryForKey(routeKey) != wfs.option.FilerAddresses[0] || wfs.lockClient.PriorOwnerForKey(routeKey) != "") {
 		wfs.inodeToPath.InvalidateChildrenCache(dirFullPath)
 		return false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	req := &filer_pb.ObjectTransactionRequest{
-		LockKey: string(entryFullPath), RouteKey: s3_constants.ObjectWriteRouteKeyPrefix + string(entryFullPath),
+		LockKey: string(entryFullPath), RouteKey: routeKey,
 		Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
 			Kind: filer_pb.WriteCondition_IF_ENTRY_EQUAL, ExpectedEntry: placeholder,
 		}}},

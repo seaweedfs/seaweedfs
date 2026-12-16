@@ -343,9 +343,11 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 		return fuse.EIO
 	}
 	// Never allow a later offset to turn a failed middle write into a hole.
-	// An interrupted write changed nothing and is retried as is.
+	// An interrupted write or a failed owner lookup before writing any
+	// bytes can be retried without losing earlier acknowledged writes.
+	var uncertainOwner bool
 	defer func() {
-		if result != fuse.OK && result != fuse.EINTR {
+		if result != fuse.OK && result != fuse.EINTR && !uncertainOwner {
 			wfs.abortCSIStageLocked(ctx, fh, result)
 		}
 	}()
@@ -407,6 +409,10 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 		fh.entryLock.Unlock()
 		ack, _, lookupErr := wfs.lookupFilerEntry(ctx, fh.FullPath())
 		retry := lookupErr == nil && wfs.rebaseOnPriorCSIPublication(fh, stage, ack)
+		if lookupErr != nil && !errors.Is(lookupErr, filer_pb.ErrNotFound) {
+			uncertainOwner = true
+			err = lookupErr
+		}
 		fh.entryLock.Lock()
 		if retry {
 			err = stage.writeAt(ctx, data, int64(offset))
@@ -655,6 +661,31 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 	return st
 }
 
+// recoverCSIReadLocked runs under the exclusive handle lock. A matching
+// ETag alone cannot identify a writer. Use the same owner and upload ID
+// checks as fsync without issuing another POST.
+func (wfs *WFS) recoverCSIReadLocked(ctx context.Context, fh *FileHandle, stage *sseCSIStage) fuse.Status {
+	if ctx.Err() != nil {
+		return fuse.EINTR
+	}
+	if fh.isDeleted || (len(stage.priorIDs) == 0 && stage.uploadID == "") {
+		return fuse.Status(syscall.ESTALE)
+	}
+	path := fh.FullPath()
+	if stage.uploadID != "" {
+		dir, _ := path.DirAndName()
+		return wfs.acceptCSIStageLocked(ctx, fh, path, dir, stage, stage.acceptedETag)
+	}
+	ack, _, err := wfs.lookupFilerEntry(ctx, path)
+	if err != nil {
+		return csiEncryptedWriteError(err)
+	}
+	if !wfs.rebaseOnPriorCSIPublication(fh, stage, ack) {
+		return fuse.Status(syscall.ESTALE)
+	}
+	return fuse.OK
+}
+
 func hasCSIUploadDigest(ack *filer_pb.Entry) bool {
 	return len(ack.GetAttributes().GetMd5()) != 0 || len(ack.Extended[s3_constants.ExtETagKey]) != 0
 }
@@ -766,10 +797,11 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 		candidate.chargedQuota += extra
 	}
 	if stage.partial != nil {
-		// A truncate to zero keeps none of the old bytes.
+		// Fetch only retained bytes. A failed resize must leave the
+		// previous partial view (including its unmodified tail) readable.
 		if size > 0 {
 			fh.entryLock.Lock()
-			err := stage.materialize(ctx)
+			err := stage.loadPrefix(ctx, int64(size))
 			fh.entryLock.Unlock()
 			if err != nil {
 				wfs.settleSSEQuota(extra, 0)
