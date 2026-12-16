@@ -3954,9 +3954,12 @@ impl Volume {
     /// Check if the needle is unchanged from the existing one on disk.
     /// Returns `Some(old_data_size)` if unchanged, `None` otherwise.
     /// Matches Go's isFileUnchanged which also sets n.DataSize = oldNeedle.DataSize.
+    /// A needle with a TTL is always rewritten, so the rewrite restarts its
+    /// expiry on every replica.
     fn is_file_unchanged(&self, io: &VolumeIo, n: &Needle) -> Option<u32> {
-        // Don't dedup for volumes with TTL
-        if self.super_block.read().unwrap().ttl != crate::storage::needle::ttl::TTL::EMPTY {
+        if self.super_block.read().unwrap().ttl != crate::storage::needle::ttl::TTL::EMPTY
+            || n.has_ttl()
+        {
             return None;
         }
 
@@ -3986,6 +3989,7 @@ impl Volume {
                         &mut ro,
                     )
                     .is_ok()
+                    && !old.has_ttl()
                     && old.cookie == n.cookie
                     && old.checksum == n.checksum
                     && old.data == n.data
@@ -9875,6 +9879,65 @@ mod tests {
         n2.checksum = CRC::new(&n2.data);
         let (_, _, unchanged) = v.write_needle(&mut n2, true, false).unwrap();
         assert!(unchanged);
+    }
+
+    #[test]
+    fn test_volume_write_rewrites_ttl_needle() {
+        use crate::storage::needle::ttl::TTL;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+
+        let ttl = TTL::read("1m").unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let new_needle = |id: u64, with_ttl: bool| {
+            let data = format!("payload {}", id).into_bytes();
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x1234),
+                data_size: data.len() as u32,
+                checksum: CRC::new(&data),
+                data,
+                last_modified: now.as_secs(),
+                ..Needle::default()
+            };
+            n.set_has_last_modified_date();
+            if with_ttl {
+                n.ttl = Some(ttl);
+                n.set_has_ttl();
+            }
+            n
+        };
+        let cases = [
+            ("same ttl", true, true, false),
+            ("ttl added", false, true, false),
+            ("ttl dropped", true, false, false),
+            ("no ttl", false, false, true),
+        ];
+        for (i, (name, first, second, want_unchanged)) in cases.into_iter().enumerate() {
+            let id = i as u64 + 1;
+            let (first_offset, _, _) = v
+                .write_needle(&mut new_needle(id, first), true, false)
+                .unwrap();
+            let (second_offset, _, unchanged) = v
+                .write_needle(&mut new_needle(id, second), true, false)
+                .unwrap();
+            assert_eq!(unchanged, want_unchanged, "{}", name);
+            if !want_unchanged {
+                assert_ne!(
+                    second_offset, first_offset,
+                    "{}: rewrite did not append",
+                    name
+                );
+            }
+            let mut got = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x1234),
+                ..Needle::default()
+            };
+            v.read_needle(&mut got).unwrap();
+            assert_eq!(got.has_ttl(), second, "{}: stored ttl flag", name);
+        }
     }
 
     #[test]
