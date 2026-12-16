@@ -1031,6 +1031,17 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		if e := fakeFiler.entry(full); e.Attributes.TtlSec != 3600 || mount_write.Eligible(e, "tenant-a") {
 			t.Fatal("a TTL'd revision must not be eligible for chunk reuse")
 		}
+		// The rule is removed after its chunks were assigned to TTL volumes.
+		fakeFiler.mu.Lock()
+		fakeFiler.ttlAtCommit = false
+		fakeFiler.beforeCommit = func(*filer_pb.Entry) { fakeFiler.ttlSec = 0 }
+		fakeFiler.mu.Unlock()
+		if rec := post(fakeFiler.entry(full), data, "full"); rec.Code != 200 {
+			t.Fatalf("full publication across a TTL rule removal: %d %s", rec.Code, rec.Body)
+		}
+		if e := fakeFiler.entry(full); e.Attributes.TtlSec != 0 || mount_write.Eligible(e, "tenant-a") {
+			t.Fatal("chunks assigned under a TTL rule must not be eligible for reuse")
+		}
 	})
 	t.Run("a size-filtered lifecycle rule sees the resulting object size", func(t *testing.T) {
 		const object = "alice/sized.bin"

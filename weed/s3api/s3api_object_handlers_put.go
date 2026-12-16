@@ -15,6 +15,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -877,8 +878,11 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	}
 
 	// Create assign function for chunked upload
+	// A later range write retains these chunks, so a full publication marks
+	// its layout only if no chunk was assigned under a TTL path rule.
+	var assignedTTL atomic.Bool
 	assignFunc := func(ctx context.Context, count int, expectedDataSize uint64) (*operation.VolumeAssignRequest, *operation.AssignResult, error) {
-		assignResult, err := s3a.assignUploadVolume(ctx, &filer_pb.AssignVolumeRequest{
+		assignReq := &filer_pb.AssignVolumeRequest{
 			Count:            int32(count),
 			Replication:      "",
 			Collection:       collection,
@@ -887,8 +891,14 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			Path:             assignPath,
 			ExpectedDataSize: expectedDataSize,
 			TtlSec:           lifecycleTTLSec,
-			RequireNoTtl:     ranges != nil,
-		})
+			RequireNoTtl:     ranges != nil || trackLayout && !assignedTTL.Load(),
+		}
+		assignResult, err := s3a.assignUploadVolume(ctx, assignReq)
+		if ranges == nil && assignReq.RequireNoTtl && errors.Is(err, filer_pb.ErrTtlNotAllowed) {
+			assignedTTL.Store(true)
+			assignReq.RequireNoTtl = false
+			assignResult, err = s3a.assignUploadVolume(ctx, assignReq)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1096,7 +1106,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		entry.Chunks = merged
 		entry.Attributes.FileSize = max(mountBase.Attributes.FileSize, uint64(ranges[len(ranges)-1].End))
 	}
-	if trackLayout && len(entry.Chunks) > 0 {
+	if trackLayout && !assignedTTL.Load() && len(entry.Chunks) > 0 {
 		entry.Extended[s3_constants.MountSSES3LayoutKey] = mount_write.Layout(expectedCollection, entry.Chunks)
 	}
 	if ranges == nil {
