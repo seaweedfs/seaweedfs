@@ -82,8 +82,10 @@ for its name and revision. An older Filer that omits the source revision
 cannot provide that proof. In that case the mount leaves the file in place.
 FUSE can deliver the final release after close returns. Once that release
 starts the rollback, a reopen on this mount waits for it. A reopen before
-the release shares the failed handle: its writes fail, and cleanup waits
-until that descriptor closes too. Intentional empty files and existing files
+the release shares the failed handle, and cleanup waits until that
+descriptor closes too. After a definitive failure its writes fail. After a
+retryable failure it can repeat the failed write or flush, and a successful
+flush keeps the file. Intentional empty files and existing files
 opened for writing are excluded. Live mount handover is unavailable for
 `-sseS3Write` mounts.
 
