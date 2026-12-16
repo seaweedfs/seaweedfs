@@ -76,15 +76,19 @@ Create publishes an encrypted empty file before the first data write. If
 that write fails, retryable data stays available until the last descriptor
 closes. If the final flush also fails, the mount removes the empty file
 only if it still matches the exact revision acknowledged at creation.
-FUSE can deliver the final release after close returns. An intentional
-empty file, an existing file opened for writing and a replacement survive.
-The rollback revision belongs to the creating process. Live mount
-handover is not available for `-sseS3Write` mounts.
+FUSE can deliver the final release after close returns. A reopen on this
+mount waits for the rollback. Intentional empty files and existing files
+opened for writing are excluded. Live mount handover is unavailable for
+`-sseS3Write` mounts.
 
-Both this cleanup and rollback of a failed initial publication compare and
-delete in one Filer transaction. If the Filer cannot confirm the revision
-or authorize the transaction, the placeholder may remain. NFS export,
-writeback cache and `-ttl` are unsupported. File names that
+Rollback uses a conditional delete under the Filer's local path lock. It
+protects replacements only when all writers reach the same write owner.
+The mount skips cleanup with multiple configured Filer addresses or when
+its lock client cannot confirm a stable owner at the configured address.
+A single address can still hide multiple Filers. Do not rely on rollback
+during split brain. A skipped or rejected delete can leave an empty file.
+
+NFS export, writeback cache and `-ttl` are unsupported. File names that
 contain `\` cannot be written: creating, writing or truncating one fails before
 any bytes are staged, because the mount cannot tell whether the gateway keeps
 `\` literally (`-allowBackslashInKey`). Such files can still be read. CSI
@@ -116,8 +120,18 @@ On the first partial edit to a chunk the mount reads that chunk with a
 single conditional S3 Range GET, streaming the response into encrypted
 pages. A complete overwrite of a chunk needs no read of its previous bytes.
 Reads through a dirty handle combine staged bytes with conditional reads of
-the original revision. Before unlink, replacement by rename, or resize, the
-mount fills in the missing bytes needed by open handles.
+the original revision. Sequential reads can look ahead up to 8 MiB within
+one clean chunk. This memory is separate from the encrypted staging file.
+A resize fetches only missing bytes in the retained prefix. Before a local
+unlink or rename over an open file, the mount tries to preserve its bytes.
+
+If a sync succeeds after its reply was lost, the next read can verify the
+mount's upload ID and inode against the Filer and retry without another
+upload. A peer rename updates the path used for range reads. If another
+client replaces or removes an unversioned object, the old revision may no
+longer exist. A read that needs unavailable bytes reports `ESTALE`. Bytes
+already staged remain readable while the stage is open. The mount never
+fills gaps from the peer's replacement.
 
 A pure append usually sends only new bytes. To keep long runs of small
 chunks below the manifest threshold, the mount occasionally folds up to
@@ -164,8 +178,9 @@ Keep `-defaultPermissions` enabled. The UID needs search permission on each
 parent and read permission on the gateway-created file. Do not change
 shared bucket permissions to run this test.
 
-For the incremental test, use `-filer.maxMB=4` or `8` and set
-`WEED_TEST_S3_INCREMENTAL=1` with the mount and gateway settings above.
+For the incremental test, use `weed filer -maxMB=4` or `-maxMB=8`.
+For `weed server` or `weed mini`, use `-filer.maxMB=4` or `-filer.maxMB=8`.
+Set `WEED_TEST_S3_INCREMENTAL=1` with the mount and gateway settings above.
 `TestMountedSSES3IncrementalWrite` checks file IDs after an edit and an
 append and a 64-append tail fold, then compares SHA-256 through the reopened file and S3 GET.
 
