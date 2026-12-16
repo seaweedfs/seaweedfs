@@ -1,8 +1,10 @@
 """Plan the default unit groups from the full go-list inventory.
 
 Usage: go list ./... | python3 unit-test-shards.py MODULE OUT_DIR EVENT HEAD_REF CHANGED_FILE
-The complete partition covers every package exactly once. Existing scope rules
-then select heavy packages only on ordinary PRs that touch their direct files.
+The complete partition covers every package exactly once. When the unit job
+runs, a push to the default branch or a PR from a train/* branch selects every
+package. An ordinary PR selects a heavy package only when it touches a file
+directly in that package.
 """
 from pathlib import Path
 import sys
@@ -24,11 +26,12 @@ def partition(module, packages):
 
 
 def select(module, groups, event, head_ref, changed):
+    if event == "push" or head_ref.startswith("train/"):
+        return {name: list(packages) for name, packages in groups.items()}
     selected = set()
-    if event != "push" and not head_ref.startswith("train/"):
-        for p in HEAVY:
-            if any(f.startswith(p + "/") and f[len(p) + 1:] and "/" not in f[len(p) + 1:] for f in changed):
-                selected.add(module + "/" + p)
+    for p in HEAVY:
+        if any(f.startswith(p + "/") and f[len(p) + 1:] and "/" not in f[len(p) + 1:] for f in changed):
+            selected.add(module + "/" + p)
     return {name: [p for p in packages if name == "g3" or p in selected]
             for name, packages in groups.items()}
 

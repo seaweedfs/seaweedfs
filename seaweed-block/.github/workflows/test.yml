@@ -153,10 +153,12 @@ jobs:
 
       - name: Test default configuration
         if: matrix.suite == 'unit'
-        # Preserve the existing scope: main/train omit the four heavy packages;
-        # ordinary PRs add each only when its direct package files are touched.
-        # Three subprocesses share this ONE runner: storage, durable plus touched
-        # master/authority, and the remaining selected packages at -p=4.
+        # When the unit job runs, a push to the default branch or a PR from a
+        # train/* branch selects every package. An ordinary PR selects each of
+        # the four heavy packages only when it touches a file directly in it; the
+        # full run tests them even when the PR touched only a dependency.
+        # Three subprocesses share this ONE runner: storage; durable, master and
+        # authority as selected; and the remaining packages at -p=4.
         env:
           EVENT: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
@@ -168,8 +170,9 @@ jobs:
           mkdir -p "$plan"
           go list ./... >"$plan/all.txt"
           mod=$(go list -m)
-          # Main pushes need no changed-path list; a shallow initial push may
-          # have no parent. Ordinary PRs use the merge commit's base parent.
+          # A push and a train PR run everything and need no changed-path list; a
+          # shallow initial push may have no parent. Ordinary PRs use the merge
+          # commit's base parent.
           : >"$plan/changed.txt"
           if [ "$EVENT" != push ] && [[ "$HEAD_REF" != train/* ]]; then
             git diff --name-only HEAD^1 HEAD >"$plan/changed.txt"
