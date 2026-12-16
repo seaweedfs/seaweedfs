@@ -600,26 +600,41 @@ the binaries from the [quick start's download](../README.md#quick-start-explaine
 Paste the blocks into one bash shell. A failed check returns an error instead
 of exiting your shell.
 
+This trial runs `blockvolume` as your own user. The service's volume lock
+directory (`/run/sw-block/locks`) belongs to the `sw-block` user with mode
+0700, so an ordinary user cannot use it; do not change its permissions. Like
+`sw-block mini`, the trial keeps its volume lock in a private directory of its
+own (`--volume-lock-dir-test-only ./locks`, which `blockvolume` creates; refused
+under systemd). That lock does not see a unit's or another mini's lock, so it
+does not keep them out: run the trial only on a host where no
+`sw-blockvolume@v1` unit, mini or other process serves volume `v1`.
+
+Start from a new, empty directory: the block below stops if `swb` exists or
+cannot be created.
+
 ```bash
 NQN=nqn.2026-05.io.seaweedfs:v1
-sudo modprobe nvme_tcp
-mkdir -p swb/master swb/vol && cd swb
-printf 'volumes:\n  - volume_id: v1\n    slots:\n      - replica_id: r1\n        server_id: s1\n' > topology.yaml
+sudo modprobe nvme_tcp &&
+  mkdir swb && mkdir swb/master swb/vol && cd swb &&
+  printf 'volumes:\n  - volume_id: v1\n    slots:\n      - replica_id: r1\n        server_id: s1\n' > topology.yaml ||
+  echo "STOP: swb exists or could not be set up; do not run the next blocks"
 
 swb_alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
 swb_owns()  { ss -ltnpH "sport = :$1" | grep -q "pid=$2,"; }   # port $1 held by pid $2
 swb_stop() {   # idempotent: undoes only what swb_start did; safe to run again
-  [ -n "$SWB_OWN_NQN" ] && grep -qsx "$NQN" /sys/class/nvme-subsystem/nvme-subsys*/subsysnqn &&
-    sudo nvme disconnect -n "$NQN" >/dev/null
+  if [ -n "$SWB_OWN_NQN" ] && grep -qsxF -- "$NQN" /sys/class/nvme-subsystem/nvme-subsys*/subsysnqn; then
+    sudo nvme disconnect -n "$NQN" >/dev/null ||
+      { echo "nvme disconnect failed: $NQN is still connected; nothing stopped"; return 1; }
+  fi
   local p
   for p in $VPID $MPID; do swb_alive "$p" && kill "$p"; done
   [ -n "$VPID$MPID" ] && wait $VPID $MPID 2>/dev/null
   SWB_OWN_NQN= VPID= MPID=
-  return 0
+  echo stopped
 }
 swb_start() {
   [ -z "$VPID$MPID" ] || { echo "refusing: run swb_stop first"; return 1; }
-  grep -qsx "$NQN" /sys/class/nvme-subsystem/nvme-subsys*/subsysnqn &&
+  grep -qsxF -- "$NQN" /sys/class/nvme-subsystem/nvme-subsys*/subsysnqn &&
     { echo "refusing: $NQN is already connected"; return 1; }
   SWB_OWN_NQN=1   # from here on, a connection with this NQN is this run's
   ../blockmaster --authority-store ./master --listen 127.0.0.1:9180 \
@@ -629,7 +644,8 @@ swb_start() {
   ../blockvolume --master 127.0.0.1:9180 --server-id s1 --volume-id v1 --replica-id r1 \
     --data-addr 127.0.0.1:9201 --ctrl-addr 127.0.0.1:9202 --status-addr 127.0.0.1:9203 \
     --durable-root ./vol --durable-impl walstore --durable-blocks 65536 \
-    --nvme-listen 127.0.0.1:4420 --nvme-subsysnqn "$NQN" > volume.log 2>&1 &
+    --nvme-listen 127.0.0.1:4420 --nvme-subsysnqn "$NQN" \
+    --volume-lock-dir-test-only ./locks > volume.log 2>&1 &
   VPID=$!
   # Ready within 30 s: both processes alive, port 9180 held by our blockmaster
   # and port 4420 by our blockvolume.
@@ -696,7 +712,10 @@ SW_BLOCK_DURABLE_IMPL=walstore bash scripts/run-nvme-os-smoke.sh "$PWD"
 ```
 
 `scripts/run-nvme-os-smoke.sh` runs under `set -euo pipefail`, so any failed
-step stops it. In order, it:
+step stops it. It starts `blockvolume` as the calling user with the service's
+lock directory, so run it as a user that can write `/run/sw-block/locks`
+(provisioned by the shipped tmpfiles entry for the `sw-block` user), on a host
+where nothing else serves its volume. In order, it:
 
 - builds `blockmaster` and `blockvolume` into its work directory
   (`SW_BLOCK_NVME_WORK_DIR`, default `/tmp/sw-block-nvme-os`), unless binaries
