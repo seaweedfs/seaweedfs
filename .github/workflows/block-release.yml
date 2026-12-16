@@ -70,11 +70,8 @@ jobs:
             echo "refusing to publish: tag ${version} is not vX.Y.Z or vX.Y.Z-pre" >&2
             exit 1
           fi
-          notes="seaweed-block/docs/releases/${version%%-*}.md"
-          if [[ ! -s "${notes}" ]]; then
-            echo "refusing to publish: release notes ${notes} are missing or empty" >&2
-            exit 1
-          fi
+          # The notes this tag publishes, or a refusal, before any image is built or pushed.
+          notes="$(bash seaweed-block/.github/scripts/release-notes-check.sh "${version}")"
           echo "notes=${notes}" >> "$GITHUB_OUTPUT"
           stable=false
           move_alpha=false

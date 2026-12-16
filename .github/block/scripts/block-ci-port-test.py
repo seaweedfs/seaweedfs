@@ -168,7 +168,7 @@ class PortTests(unittest.TestCase):
         self.assertNotIn("BLOCK_RUNNER_LABEL", text)
         self.assertIn('sw-block-${version}-linux-amd64.tar.gz', text)
         self.assertNotIn("go build", text)
-        self.assertLess(text.index("refusing to publish: release notes"), text.index("docker/build-push-action"))
+        self.assertLess(text.index("bash seaweed-block/.github/scripts/release-notes-check.sh"), text.index("docker/build-push-action"))
         for name in ("sw-block", "blockcsi"):
             recipe = (ROOT / (".github/dockerfiles/block-" + name + ".Dockerfile")).read_text()
             self.assertIn("WORKDIR /src/seaweed-block", recipe)
