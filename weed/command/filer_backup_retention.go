@@ -1,13 +1,17 @@
 package command
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
+	"github.com/seaweedfs/seaweedfs/weed/replication/sink/filersink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/localsink"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -50,9 +54,12 @@ func purgeExpiredIncrementalBackups(dataSink sink.ReplicationSink, targetPath st
 	}
 	cutoff := now.AddDate(0, 0, -retentionDays).Format(incrementalBackupDateLayout)
 
-	switch dataSink.(type) {
+	switch s := dataSink.(type) {
 	case *localsink.LocalSink, *localsink.LocalIncSink:
 		purgeExpiredLocalDateDirs(targetPath, cutoff)
+		return
+	case *filersink.FilerSink:
+		purgeExpiredFilerDateDirs(s, s, targetPath, cutoff)
 		return
 	}
 
@@ -81,10 +88,7 @@ func purgeExpiredLocalDateDirs(dir, cutoff string) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.IsDir() || name > cutoff {
-			continue
-		}
-		if _, err := time.Parse(incrementalBackupDateLayout, name); err != nil {
+		if !entry.IsDir() || !isExpiredDateDir(name, cutoff) {
 			continue
 		}
 		path := filepath.Join(dir, name)
@@ -96,4 +100,36 @@ func purgeExpiredLocalDateDirs(dir, cutoff string) {
 		}
 		glog.V(0).Infof("incremental backup delete directory:%s", path)
 	}
+}
+
+// purgeExpiredFilerDateDirs lists dir on the target filer and removes every
+// expired date directory through dataSink.
+func purgeExpiredFilerDateDirs(lister filer_pb.FilerClient, dataSink sink.ReplicationSink, dir, cutoff string) {
+	var expired []string
+	err := filer_pb.ReadDirAllEntries(context.Background(), lister, util.FullPath(dir), "", func(entry *filer_pb.Entry, isLast bool) error {
+		if entry.IsDirectory && isExpiredDateDir(entry.Name, cutoff) {
+			expired = append(expired, entry.Name)
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		glog.Warningf("incremental backup retention: list %s: %v", dir, err)
+		return
+	}
+	for _, name := range expired {
+		key := util.Join(dir, name)
+		if err := dataSink.DeleteEntry(key, true, true, nil); err != nil {
+			glog.Warningf("incremental backup retention: remove %s: %v", key, err)
+			continue
+		}
+		glog.V(0).Infof("incremental backup delete directory:%s", key)
+	}
+}
+
+func isExpiredDateDir(name, cutoff string) bool {
+	if name > cutoff {
+		return false
+	}
+	_, err := time.Parse(incrementalBackupDateLayout, name)
+	return err == nil
 }

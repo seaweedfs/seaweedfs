@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/filersink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/localsink"
@@ -110,6 +111,20 @@ func TestPurgeExpiredIncrementalBackupsOtherSinkKey(t *testing.T) {
 	rec := &recordingSink{ReplicationSink: &filersink.FilerSink{}}
 	purgeExpiredIncrementalBackups(rec, "/backup", 20, now)
 	want := []string{"/backup/2026-11-26"}
+	if !reflect.DeepEqual(rec.deleted, want) {
+		t.Fatalf("deleted keys got %v, want %v", rec.deleted, want)
+	}
+}
+
+func TestPurgeExpiredFilerDateDirs(t *testing.T) {
+	entries := map[string]*filer_pb.Entry{}
+	for _, name := range []string{"2026-11-01", "2026-11-25", "2026-11-26", "2026-11-27", "2026-12-16", "notes"} {
+		entries["/backup/"+name] = &filer_pb.Entry{Name: name, IsDirectory: true}
+	}
+	entries["/backup/2020-01-01"] = &filer_pb.Entry{Name: "2020-01-01"}
+	rec := &recordingSink{ReplicationSink: &filersink.FilerSink{}}
+	purgeExpiredFilerDateDirs(&stubFilerClient{entries: entries}, rec, "/backup", "2026-11-26")
+	want := []string{"/backup/2026-11-01", "/backup/2026-11-25", "/backup/2026-11-26"}
 	if !reflect.DeepEqual(rec.deleted, want) {
 		t.Fatalf("deleted keys got %v, want %v", rec.deleted, want)
 	}
