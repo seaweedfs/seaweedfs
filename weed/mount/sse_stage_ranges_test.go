@@ -301,7 +301,11 @@ func openIncrementalSSES3(t *testing.T) (*WFS, *csiSSETestFiler, *fakeSSES3Gatew
 	if st := wfs.Open(nil, &fuse.OpenIn{InHeader: header, Flags: syscall.O_RDWR}, &out); st != fuse.OK {
 		t.Fatal(st)
 	}
-	t.Cleanup(func() { wfs.Release(nil, &fuse.ReleaseIn{InHeader: header, Fh: out.Fh}) })
+	t.Cleanup(func() {
+		if wfs.GetHandle(FileHandleId(out.Fh)) != nil {
+			wfs.Release(nil, &fuse.ReleaseIn{InHeader: header, Fh: out.Fh})
+		}
+	})
 	return wfs, f, g, wfs.GetHandle(FileHandleId(out.Fh)), header, out.Fh
 }
 

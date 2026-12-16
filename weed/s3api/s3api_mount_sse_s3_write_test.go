@@ -463,6 +463,7 @@ type sseS3RoundTripFiler struct {
 	mu                 sync.Mutex
 	entries            map[string]*filer_pb.Entry
 	nextKey            uint64
+	wrongCollectionAt  uint64
 	revision           int64
 	assignBarrier      chan struct{}
 	barrierRemaining   int
@@ -487,6 +488,10 @@ func (f *sseS3RoundTripFiler) AssignVolume(ctx context.Context, req *filer_pb.As
 	}
 	f.nextKey++
 	fid := fmt.Sprintf("3,%08x01", f.nextKey)
+	collection := f.assignedCollection
+	if f.nextKey == f.wrongCollectionAt {
+		collection = "other-tenant"
+	}
 	barrier := f.assignBarrier
 	if barrier != nil {
 		f.barrierRemaining--
@@ -507,7 +512,7 @@ func (f *sseS3RoundTripFiler) AssignVolume(ctx context.Context, req *filer_pb.As
 		FileId:     fid,
 		Count:      1,
 		Location:   &filer_pb.Location{Url: f.volume.addr, PublicUrl: f.volume.addr},
-		Collection: f.assignedCollection,
+		Collection: collection,
 	}, nil
 }
 
@@ -899,6 +904,29 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		copy(next[3*mb+12:], bytes.Repeat([]byte{0x2f}, 4096))
 		wire := fmt.Sprintf("%d-%d,%d-%d", mb, 2*mb, 3*mb, 4*mb)
 		packed := append(bytes.Clone(next[mb:2*mb]), next[3*mb:4*mb]...)
+		t.Run("second range loses collection placement", func(t *testing.T) {
+			// The first replacement is already on the volume when the Filer
+			// assigns the second to a different collection.
+			fakeFiler.mu.Lock()
+			first := fakeFiler.nextKey + 1
+			fakeFiler.wrongCollectionAt = first + 1
+			fakeFiler.mu.Unlock()
+			before := len(deletes.deleted())
+			if got := post(old, packed, wire); got.Code != http.StatusForbidden {
+				t.Fatalf("second range refusal: %d", got.Code)
+			}
+			removed := deletes.deleted()[before:]
+			fid := fmt.Sprintf("3,%08x01", first)
+			if len(vol.stored(fid)) != mb || len(removed) != 1 || removed[0] != fid {
+				t.Fatal("expected cleanup of only the first replacement")
+			}
+			if !proto.Equal(fakeFiler.entry(full), old) || len(vol.stored(fmt.Sprintf("3,%08x01", first+1))) != 0 {
+				t.Fatal("changed the original entry or uploaded into the wrong collection")
+			}
+			if got := doGet(object, ""); got.Code != http.StatusOK || !bytes.Equal(got.Body.Bytes(), data) {
+				t.Fatal("failed second range changed the original object")
+			}
+		})
 		fakeFiler.mu.Lock()
 		before := fakeFiler.nextKey
 		fakeFiler.mu.Unlock()
