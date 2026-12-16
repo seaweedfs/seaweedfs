@@ -42,6 +42,7 @@ func TestMetadataLogGap(t *testing.T) {
 		{name: "position inside the log", offsetTsNs: after.UnixNano()},
 		{name: "position at the oldest file", offsetTsNs: logStart.UnixNano()},
 		{name: "position before the log", offsetTsNs: before.UnixNano(), want: "after the saved sync position 2026-11-30T02:07:00Z"},
+		{name: "every kept day expired", dirs: map[string][]*filer_pb.Entry{filer.SystemLogDir: {{Name: "2026-11-29", IsDirectory: true}}}, offsetTsNs: after.UnixNano(), want: "after the saved sync position 2026-11-30T04:07:00Z"},
 		{name: "fresh sync, every entry in the log", dirs: map[string][]*filer_pb.Entry{"/buckets": {child("recent", after.UnixNano(), before)}}, sourcePath: "/buckets"},
 		{name: "fresh sync, entry changed before the log", dirs: map[string][]*filer_pb.Entry{"/buckets": {child("recent", after.UnixNano(), after), child("historical", before.UnixNano(), before)}}, sourcePath: "/buckets", want: "/buckets/historical was last changed at 2026-11-30T02:07:00Z"},
 		{name: "fresh sync, entry without commit time", dirs: map[string][]*filer_pb.Entry{"/buckets": {child("historical", 0, before)}}, sourcePath: "/buckets", want: "/buckets/historical"},

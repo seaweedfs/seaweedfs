@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"time"
 
@@ -49,12 +50,33 @@ func isNotSynced(p string, excludePaths []string) bool {
 		isSyncCursor(util.FullPath(p)) || isMultipartUploadDir(p+"/") || matchesExcludePath(p, excludePaths)
 }
 
+func keepsLogDays(ctx context.Context, client filer_pb.SeaweedFilerClient) (bool, error) {
+	kept := false
+	err := filer_pb.SeaweedList(ctx, client, filer.SystemLogDir, "", func(entry *filer_pb.Entry, isLast bool) error {
+		if _, parseErr := time.Parse("2006-01-02", entry.Name); parseErr == nil && entry.IsDirectory {
+			kept = true
+		}
+		return nil
+	}, "", false, math.MaxInt32)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return false, nil
+	}
+	return kept, err
+}
+
 // metadataLogGap describes what a sync starting at offsetTsNs cannot replay
 // because the source no longer keeps the metadata log for it, or "".
 func metadataLogGap(ctx context.Context, client filer_pb.SeaweedFilerClient, sourcePath string, excludePaths []string, offsetTsNs int64) (string, error) {
 	logStartTsNs, err := treewalk.LogStartTsNs(ctx, client)
-	if err != nil || logStartTsNs == 0 {
+	if err != nil {
 		return "", err
+	}
+	if logStartTsNs == 0 {
+		if kept, err := keepsLogDays(ctx, client); err != nil || !kept {
+			return "", err
+		}
+		// every file the kept days held has expired
+		logStartTsNs = time.Now().UnixNano()
 	}
 	logStart := time.Unix(0, logStartTsNs)
 	if offsetTsNs > 0 {
