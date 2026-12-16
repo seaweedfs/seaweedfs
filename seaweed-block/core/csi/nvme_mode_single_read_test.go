@@ -11,7 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// INV-CSI-NVME-DEVICE-UNIQUE-001: one pass of the mounted reconcile reads the
+// INV-CSI-NVME-MODE-READ-ONCE-001: one pass of the mounted reconcile reads the
 // native multipath mode ONCE and decides everything on that one answer. A
 // fixed kernel mode does not make every read of it agree: the parameter can
 // be unreadable a moment after it read "Y". Two reads let the first admit

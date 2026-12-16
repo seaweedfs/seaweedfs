@@ -11,7 +11,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// INV-CSI-NVME-DEVICE-UNIQUE-001, judged on what was REQUESTED: what sysfs
+// INV-CSI-NVME-PORTALS-NEED-MULTIPATH-001 and
+// INV-CSI-NVME-MOUNTED-PATH-FIXED-001, judged on what was REQUESTED: what sysfs
 // shows at one instant is not what was configured. A path that vanishes
 // before the scan would pass a count of visible devices and come back later
 // as a second block device of the mounted disk.

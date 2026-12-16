@@ -878,8 +878,8 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 	return outcome, nil
 }
 
-// refuseSeveralNVMePortalsWithoutNativeMultipath is the first line of
-// INV-CSI-NVME-DEVICE-UNIQUE-001, judged on what was requested and before
+// refuseSeveralNVMePortalsWithoutNativeMultipath is
+// INV-CSI-NVME-PORTALS-NEED-MULTIPATH-001, judged on what was requested and before
 // anything is connected: without native NVMe multipath (off, or not known)
 // each of several portals would be its own block device of the same disk.
 // What sysfs shows at one instant is not enough: a path that is gone at the
@@ -905,7 +905,7 @@ func refuseSeveralNVMePortalsWithoutNativeMultipath(volumeID, nqn string, addrs 
 
 // refuseMountedNVMePathChangeWithoutNativeMultipath: a mounted volume's paths
 // are not exactly the one requested portal, live, on a node without native
-// NVMe multipath (INV-CSI-NVME-DEVICE-UNIQUE-001). The reconcile changes
+// NVMe multipath (INV-CSI-NVME-MOUNTED-PATH-FIXED-001). The reconcile changes
 // nothing; the volume needs a restage.
 func refuseMountedNVMePathChangeWithoutNativeMultipath(volumeID, nqn, addr string, paths []NVMeConnectedPath, nativeErr error) error {
 	state := "off or not available"
