@@ -146,8 +146,11 @@ func (s3a *S3ApiServer) recheckMountRead(r *http.Request, bucket, object string,
 // mountAwsChunked reports an aws-chunked body. The mount sends a fixed-length
 // body, and only a PUT has its aws-chunked body decoded.
 func mountAwsChunked(r *http.Request) bool {
-	if isRowsAwsChunked(r) {
-		return true
+	for _, v := range r.Header.Values("X-Amz-Content-Sha256") {
+		switch v {
+		case streamingContentSHA256, streamingContentSHA256Trailer, streamingUnsignedPayload:
+			return true
+		}
 	}
 	for _, v := range r.Header.Values("Content-Encoding") {
 		for part := range strings.SplitSeq(v, ",") {
