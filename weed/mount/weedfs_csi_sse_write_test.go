@@ -228,8 +228,39 @@ type fakeSSES3Gateway struct {
 	blockHit    chan struct{}
 	calls       atomic.Int32
 	getCalls    atomic.Int32
+	getBytes    atomic.Int64
+	chunkID     atomic.Uint64
 	postCalls   atomic.Int32
 	postBytes   atomic.Int64
+}
+
+// splitUpload models a 64 KiB initial layout and a gateway that writes
+// each replacement in chunks up to 4 MiB. Retained chunks keep their IDs.
+func (g *fakeSSES3Gateway) splitUpload(base []*filer_pb.FileChunk, ranges mount_write.Ranges, size int64) []*filer_pb.FileChunk {
+	split := int64(4 << 20)
+	if len(ranges) == 0 {
+		base = nil
+		ranges = mount_write.Ranges{{Start: 0, End: size}}
+		split = sseStagePageSize
+	}
+	var chunks []*filer_pb.FileChunk
+	for _, r := range ranges {
+		for len(base) > 0 && base[0].Offset < r.Start {
+			chunks = append(chunks, base[0])
+			base = base[1:]
+		}
+		for len(base) > 0 && base[0].Offset < r.End {
+			base = base[1:]
+		}
+		for off := r.Start; off < r.End; off += split {
+			chunks = append(chunks, &filer_pb.FileChunk{
+				FileId: fmt.Sprintf("1,%x00000001", g.chunkID.Add(1)), Offset: off,
+				Size:    uint64(min(split, r.End-off)),
+				SseType: filer_pb.SSEType_SSE_S3, SseMetadata: []byte("wrapped"),
+			})
+		}
+	}
+	return append(chunks, base...)
 }
 
 func (g *fakeSSES3Gateway) cryptCTR(iv, src []byte) []byte {
@@ -317,13 +348,15 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(plain)))
 					w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
 					w.WriteHeader(http.StatusPartialContent)
-					_, _ = w.Write(slice)
+					n, _ := w.Write(slice)
+					g.getBytes.Add(int64(n))
 					return
 				}
 			}
 			w.Header().Set("Content-Length", strconv.Itoa(len(plain)))
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(plain)
+			n, _ := w.Write(plain)
+			g.getBytes.Add(int64(n))
 		case http.MethodPost:
 			g.postCalls.Add(1)
 			g.mu.Lock()
@@ -367,8 +400,9 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			// Count only bytes received over HTTP. Apply the transmitted ranges
 			// to the last stored plaintext independently of the mount's stage.
 			wire := q.Get(s3_constants.MountSSES3RangesQuery)
+			var rs mount_write.Ranges
 			if wire != "" && wire != s3_constants.MountSSES3Full {
-				rs := mount_write.Parse(wire, int64(len(body)), base)
+				rs = mount_write.Parse(wire, int64(len(body)), base)
 				old, ok := g.decrypted(key)
 				if !ok || rs == nil {
 					w.WriteHeader(http.StatusBadRequest)
@@ -420,14 +454,7 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			next.Extended[s3_constants.AmzServerSideEncryption] = []byte(s3_constants.SSEAlgorithmAES256)
 			next.Extended[s3_constants.MountSSES3UploadKey] = []byte(q.Get(s3_constants.MountSSES3UploadQuery))
 			if wire != "" {
-				next.Chunks = nil
-				for off := 0; off < len(body); off += sseStagePageSize {
-					next.Chunks = append(next.Chunks, &filer_pb.FileChunk{
-						FileId: fmt.Sprintf("1,%08x01", off+1), Offset: int64(off),
-						Size:    uint64(min(sseStagePageSize, int64(len(body)-off))),
-						SseType: filer_pb.SSEType_SSE_S3, SseMetadata: []byte("wrapped"),
-					})
-				}
+				next.Chunks = g.splitUpload(base.Chunks, rs, int64(len(body)))
 				next.Extended[s3_constants.MountSSES3LayoutKey] = mount_write.Layout(q.Get(s3_constants.MountSSES3CollectionQuery), next.Chunks)
 			}
 			iv := make([]byte, aes.BlockSize)

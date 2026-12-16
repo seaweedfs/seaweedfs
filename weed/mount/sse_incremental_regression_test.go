@@ -112,7 +112,7 @@ func TestIncrementalSSES3SmallAppendBudget(t *testing.T) {
 // Start just before a fold. Count actual gateway traffic and check that
 // the signed POST preserves the old tail, not just its length.
 func TestIncrementalSSES3FoldTransfer(t *testing.T) {
-	w, _, g, fh, in := newSSEHandle(t)
+	w, f, g, fh, in := newSSEHandle(t)
 	w.option.SSES3Incremental = true
 	defer w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
 	const block = 64 << 10
@@ -129,6 +129,10 @@ func TestIncrementalSSES3FoldTransfer(t *testing.T) {
 	write(want[:127*block])
 	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
 		t.Fatal(st)
+	}
+	original := f.stored(fh.FullPath()).Chunks
+	if len(original) != 127 {
+		t.Fatalf("initial layout: %d chunks", len(original))
 	}
 	before, posts := g.postBytes.Load(), g.postCalls.Load()
 	// Count reads and writes through the encrypted backing file. A full
@@ -149,8 +153,31 @@ func TestIncrementalSSES3FoldTransfer(t *testing.T) {
 	if writes, reads := work.seals.Load(), work.opens.Load(); writes != 63 || reads < 64 || reads > 8*64 {
 		t.Fatalf("encrypted staging page I/O: %d writes, %d reads", writes, reads)
 	}
-	if g.getCalls.Load() != 1 || g.postCalls.Load() != posts+1 || g.postBytes.Load()-before != 64*block {
-		t.Fatalf("fold: GETs=%d POSTs=%d bytes=%d", g.getCalls.Load(), g.postCalls.Load()-posts, g.postBytes.Load()-before)
+	if g.getCalls.Load() != 1 || g.getBytes.Load() != 63*block || g.postCalls.Load() != posts+1 || g.postBytes.Load()-before != 64*block {
+		t.Fatalf("fold: %d GETs (%d bytes), %d POSTs (%d bytes)", g.getCalls.Load(), g.getBytes.Load(), g.postCalls.Load()-posts, g.postBytes.Load()-before)
+	}
+	folded := f.stored(fh.FullPath()).Chunks
+	if len(folded) != 65 || folded[64].Size != 64*block || folded[64].Offset != 64*block {
+		t.Fatalf("expected a 4 MiB tail after 64 retained chunks, got %d chunks", len(folded))
+	}
+	for i, c := range original {
+		if i < 64 && c.FileId != folded[i].FileId {
+			t.Fatalf("prefix chunk %d replaced", i)
+		}
+		if c.FileId == folded[64].FileId {
+			t.Fatalf("fold reused chunk %d", i)
+		}
+	}
+	// The next append must use the new layout without folding it again.
+	want = append(want, bytes.Repeat([]byte{7}, block)...)
+	write(want[128*block:])
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	after := f.stored(fh.FullPath()).Chunks
+	if len(after) != 66 || after[64].FileId != folded[64].FileId || after[65].Size != block ||
+		g.getCalls.Load() != 1 || g.postCalls.Load() != posts+2 || g.postBytes.Load()-before != 65*block {
+		t.Fatalf("post-fold append: %d chunks, %d GETs, %d POSTs (%d bytes)", len(after), g.getCalls.Load(), g.postCalls.Load()-posts, g.postBytes.Load()-before)
 	}
 	if actual, ok := g.decrypted("/b/pvc1/stage"); !ok || !bytes.Equal(actual, want) {
 		t.Fatal("fold lost or duplicated data")
