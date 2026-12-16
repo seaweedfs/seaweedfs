@@ -1035,7 +1035,14 @@ fn needle_expired(n: &Needle) -> bool {
     if ttl_minutes == 0 || !n.has_last_modified_date() {
         return false;
     }
-    let expire_at_ns = n.append_at_ns + (ttl_minutes as u64) * 60 * 1_000_000_000;
+    let written_at_ns = if n.append_at_ns != 0 {
+        n.append_at_ns
+    } else if n.last_modified != 0 {
+        n.last_modified * 1_000_000_000
+    } else {
+        return false;
+    };
+    let expire_at_ns = written_at_ns + (ttl_minutes as u64) * 60 * 1_000_000_000;
     let now_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -12222,6 +12229,79 @@ mod tests {
             secs
         ));
         assert!(vacuum_ttl_expired(&ttl_needle(ttl_7d, 7200), &ttl_1h, secs));
+        let without_append_time = |mut n: Needle| {
+            n.append_at_ns = 0;
+            n
+        };
+        assert!(!vacuum_ttl_expired(
+            &without_append_time(ttl_needle(ttl_7d, 3600)),
+            &TTL::EMPTY,
+            secs
+        ));
+        assert!(vacuum_ttl_expired(
+            &without_append_time(ttl_needle(ttl_1h, 7200)),
+            &TTL::EMPTY,
+            secs
+        ));
+    }
+
+    #[test]
+    fn test_read_version2_needle_with_own_ttl() {
+        use crate::storage::needle::ttl::TTL;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = Volume::new(
+            dir,
+            dir,
+            VolumeId(1),
+            NeedleMapKind::InMemory,
+            &VolumeSpec {
+                version: VERSION_2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(v.version(), VERSION_2);
+
+        let ttl = TTL::read("1h").unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for (id, age_secs) in [(1u64, 0u64), (2, 7200)] {
+            let data = format!("payload {}", id).into_bytes();
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x1234),
+                data_size: data.len() as u32,
+                data,
+                ttl: Some(ttl),
+                last_modified: now - age_secs,
+                ..Needle::default()
+            };
+            n.set_has_ttl();
+            n.set_has_last_modified_date();
+            v.write_needle(&mut n, true, false).unwrap();
+        }
+
+        let mut fresh = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(0x1234),
+            ..Needle::default()
+        };
+        assert!(
+            v.read_needle(&mut fresh).is_ok(),
+            "unexpired needle on a version 2 volume"
+        );
+        let mut expired = Needle {
+            id: NeedleId(2),
+            cookie: Cookie(0x1234),
+            ..Needle::default()
+        };
+        assert!(matches!(
+            v.read_needle(&mut expired),
+            Err(VolumeError::NotFound)
+        ));
     }
 
     #[test]
