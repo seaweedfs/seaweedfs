@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestDetectSSEType(t *testing.T) {
@@ -147,7 +150,7 @@ func TestMaybeDecryptReader_Plaintext(t *testing.T) {
 	entry := &filer_pb.Entry{}
 	reader := bytes.NewReader(content)
 
-	got, err := MaybeDecryptReader(reader, entry)
+	got, err := MaybeDecryptReader(reader, entry, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -164,7 +167,7 @@ func TestMaybeDecryptReader_NilEntry(t *testing.T) {
 	content := []byte("hello")
 	reader := bytes.NewReader(content)
 
-	got, err := MaybeDecryptReader(reader, nil)
+	got, err := MaybeDecryptReader(reader, nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -185,7 +188,7 @@ func TestMaybeDecryptReader_SSEC_Error(t *testing.T) {
 	}
 	reader := bytes.NewReader([]byte("data"))
 
-	_, err := MaybeDecryptReader(reader, entry)
+	_, err := MaybeDecryptReader(reader, entry, nil)
 	if err == nil {
 		t.Fatal("expected error for SSE-C")
 	}
@@ -334,7 +337,7 @@ func TestMaybeDecryptReader_SSES3(t *testing.T) {
 	}
 
 	// Test full path: MaybeDecryptReader → decryptSSES3 → DeserializeSSES3Metadata → CreateSSES3DecryptedReader
-	decrypted, err := MaybeDecryptReader(bytes.NewReader(ciphertext), entry)
+	decrypted, err := MaybeDecryptReader(bytes.NewReader(ciphertext), entry, nil)
 	if err != nil {
 		t.Fatalf("MaybeDecryptReader: %v", err)
 	}
@@ -344,6 +347,92 @@ func TestMaybeDecryptReader_SSES3(t *testing.T) {
 	}
 	if !bytes.Equal(result, plaintext) {
 		t.Errorf("SSE-S3 round-trip failed: got %q, want %q", result, plaintext)
+	}
+}
+
+func TestMaybeDecryptReader_SSES3ChunksWithOwnKeys(t *testing.T) {
+	_, cleanup := setupTestSSES3(t)
+	defer cleanup()
+
+	encryptChunk := func(plaintext []byte, offset int64) (*filer_pb.FileChunk, []byte) {
+		sseKey, err := s3api.GenerateSSES3Key()
+		if err != nil {
+			t.Fatal(err)
+		}
+		encReader, encIV, err := s3api.CreateSSES3EncryptedReader(bytes.NewReader(plaintext), sseKey)
+		if err != nil {
+			t.Fatalf("encrypt: %v", err)
+		}
+		ciphertext, err := io.ReadAll(encReader)
+		if err != nil {
+			t.Fatalf("read ciphertext: %v", err)
+		}
+		sseKey.IV = encIV
+		metadata, err := s3api.SerializeSSES3Metadata(sseKey)
+		if err != nil {
+			t.Fatalf("serialize metadata: %v", err)
+		}
+		return &filer_pb.FileChunk{
+			FileId:      fmt.Sprintf("1,%x", offset+1),
+			Offset:      offset,
+			Size:        uint64(len(plaintext)),
+			SseType:     filer_pb.SSEType_SSE_S3,
+			SseMetadata: metadata,
+		}, ciphertext
+	}
+
+	// A range write replaced the first chunk; the second keeps the key and
+	// IV of the original upload, and the entry describes only the new one.
+	retained := []byte("second chunk kept from the original upload")
+	rewritten := []byte("first chunk rewritten by a range write")
+	first, firstCipher := encryptChunk(rewritten, 0)
+	second, secondCipher := encryptChunk(retained, int64(len(rewritten)))
+
+	entry := &filer_pb.Entry{
+		Chunks: []*filer_pb.FileChunk{second, first},
+		Extended: map[string][]byte{
+			s3_constants.SeaweedFSSSES3Key: first.SseMetadata,
+		},
+	}
+	decrypted, err := MaybeDecryptReader(bytes.NewReader(append(firstCipher, secondCipher...)), entry, nil)
+	if err != nil {
+		t.Fatalf("MaybeDecryptReader: %v", err)
+	}
+	result, err := io.ReadAll(decrypted)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	want := append(rewritten, retained...)
+	if !bytes.Equal(result, want) {
+		t.Errorf("got %q, want %q", result, want)
+	}
+
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: []*filer_pb.FileChunk{first, second}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(manifest)
+	}))
+	defer srv.Close()
+	folded := &filer_pb.Entry{
+		Chunks:   []*filer_pb.FileChunk{{FileId: "9,abc", Size: uint64(len(want)), IsChunkManifest: true}},
+		Extended: entry.Extended,
+	}
+	lookup := func(_ context.Context, fileId string) ([]string, error) {
+		return []string{srv.URL + "/" + fileId}, nil
+	}
+	decrypted, err = MaybeDecryptReader(bytes.NewReader(append(firstCipher, secondCipher...)), folded, lookup)
+	if err != nil {
+		t.Fatalf("MaybeDecryptReader with a manifest: %v", err)
+	}
+	if result, err = io.ReadAll(decrypted); err != nil || !bytes.Equal(result, want) {
+		t.Errorf("manifest: got %q, %v, want %q", result, err, want)
+	}
+
+	second.Offset++
+	if _, err := MaybeDecryptReader(bytes.NewReader(nil), entry, nil); err == nil {
+		t.Error("expected an error for a gap between SSE-S3 chunks")
 	}
 }
 
@@ -468,7 +557,7 @@ func TestMaybeDecryptReader_SSEKMS(t *testing.T) {
 
 	// Test MaybeDecryptReader
 	reader := bytes.NewReader(ciphertext)
-	decrypted, err := MaybeDecryptReader(reader, entry)
+	decrypted, err := MaybeDecryptReader(reader, entry, nil)
 	if err != nil {
 		t.Fatalf("MaybeDecryptReader: %v", err)
 	}

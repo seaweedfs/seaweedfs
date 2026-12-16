@@ -177,7 +177,7 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	reader := filer.NewFileReader(s3sink.filerSource, entry)
 
 	// Decrypt SSE-encrypted objects so the destination receives plaintext
-	decryptedReader, err := repl_util.MaybeDecryptReader(reader, entry)
+	decryptedReader, err := repl_util.MaybeDecryptReader(reader, entry, s3sink.filerSource.LookupFileId)
 	if err != nil {
 		repl_util.CloseReader(reader)
 		return fmt.Errorf("decrypt SSE object: %w", err)
