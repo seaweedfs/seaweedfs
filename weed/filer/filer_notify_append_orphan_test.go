@@ -83,3 +83,23 @@ func TestCommitAppendedChunkAppendsAfterExistingChunks(t *testing.T) {
 	assert.False(t, queuedForDeletion(f, "7,0abc"))
 	assert.False(t, queuedForDeletion(f, "7,0abd"))
 }
+
+func TestCommitAppendedChunkWaitsForExpiryCleanup(t *testing.T) {
+	store := newStubFilerStore()
+	f := newAppendTestFiler(store)
+	lock := f.EntryLockTable.AcquireLock("deleteExpiredEntry", appendTestLog, util.ExclusiveLock)
+	done := make(chan error, 1)
+	go func() {
+		done <- f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5, ModifiedTsNs: time.Now().UnixNano()}, 3600)
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("append committed while expiry cleanup held the path: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	f.EntryLockTable.ReleaseLock(appendTestLog, lock)
+	require.NoError(t, <-done)
+	stored, err := store.FindEntry(context.Background(), appendTestLog)
+	require.NoError(t, err)
+	require.Len(t, stored.Chunks, 1)
+}

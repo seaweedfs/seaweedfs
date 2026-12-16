@@ -33,7 +33,12 @@ func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte
 // commitAppendedChunk appends an uploaded chunk to the file, releasing the
 // chunk when it cannot be committed: the flush retries with a new upload.
 func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath, chunk *filer_pb.FileChunk, ttlSec int32) error {
-	// find out existing entry
+	// Expiry cleanup deletes by path under this lock, so it cannot remove the
+	// row this append writes after the old one expired.
+	if lt := f.EntryLockTable; lt != nil {
+		lock := lt.AcquireLock("appendToFile", fullpath, util.ExclusiveLock)
+		defer lt.ReleaseLock(fullpath, lock)
+	}
 	entry, err := f.FindEntry(ctx, fullpath)
 	if err == filer_pb.ErrNotFound {
 		entry = &Entry{
