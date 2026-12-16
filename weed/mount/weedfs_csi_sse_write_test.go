@@ -232,6 +232,7 @@ type fakeSSES3Gateway struct {
 	getBytes    atomic.Int64
 	chunkID     atomic.Uint64
 	denyGET     atomic.Bool
+	requireFull atomic.Bool
 	postCalls   atomic.Int32
 	postBytes   atomic.Int64
 }
@@ -421,6 +422,12 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			wire := q.Get(s3_constants.MountSSES3RangesQuery)
 			var rs mount_write.Ranges
 			if wire != "" && wire != s3_constants.MountSSES3Full {
+				if g.requireFull.Load() {
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = w.Write([]byte("<Error><Code>MountFullUploadRequired</Code></Error>"))
+					return
+				}
 				rs = mount_write.Parse(wire, int64(len(body)), base)
 				old, ok := g.decrypted(key)
 				if !ok || rs == nil {

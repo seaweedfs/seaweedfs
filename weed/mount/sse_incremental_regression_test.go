@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -570,4 +571,132 @@ func TestIncrementalSSES3ShrinkReadsOnlyRetainedBytes(t *testing.T) {
 		t.Fatal(st)
 	}
 	checkSSERead(t, w, in, want[:17])
+}
+
+// A missing response must not turn our own commit into a peer replacement.
+func TestIncrementalSSES3DelayedPublication(t *testing.T) {
+	for _, action := range []string{"unlink", "abort", "abort lookup unavailable", "cancel unlink", "denied unlink"} {
+		t.Run(action, func(t *testing.T) {
+			w, f, g, fh, header, handle := openIncrementalSSES3(t)
+			w.option.Quota = 4 << 20
+			path := fh.FullPath()
+			in := fuse.WriteIn{InHeader: header, Fh: handle, Offset: 128 << 10, Size: 3}
+			appendBytes := func(b string) {
+				t.Helper()
+				in.Flags = syscall.O_APPEND
+				if _, st := w.Write(nil, &in, []byte(b)); st != fuse.OK {
+					t.Fatal(st)
+				}
+			}
+			appendBytes("abc")
+			g.delayCommit.Store(true)
+			if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: header, Fh: handle}); st != fuse.EIO {
+				t.Fatalf("lost reply: %v", st)
+			}
+			appendBytes("def")
+			g.mu.Lock()
+			commit := g.commitLater
+			g.mu.Unlock()
+			if commit == nil {
+				t.Fatal("missing deferred commit")
+			}
+			if action == "abort" || action == "abort lookup unavailable" {
+				g.denyGET.Store(true)
+				f.failLookup.Store(action == "abort lookup unavailable")
+				in.Flags, in.Offset, in.Size = 0, 9, 1
+				_, st := w.Write(nil, &in, []byte{7})
+				f.failLookup.Store(false)
+				g.denyGET.Store(false)
+				if st != fuse.EACCES || w.ssePendingQuota != 0 || w.ssePublishedQuota != 3 {
+					t.Fatalf("abort: %v, pending %d, published %d", st, w.ssePendingQuota, w.ssePublishedQuota)
+				}
+				commit()
+				if got := f.stored(path).Attributes.FileSize; got != 128<<10+3 {
+					t.Fatalf("late size: %d", got)
+				}
+				return
+			}
+			dir, _ := w.inodeToPath.GetInode("/buckets/b/pvc1")
+			unlink := func(cancel <-chan struct{}) fuse.Status {
+				return w.Unlink(cancel, &fuse.InHeader{NodeId: dir}, "peer")
+			}
+			if action == "cancel unlink" {
+				block, hit := make(chan struct{}), make(chan struct{}, 1)
+				g.block, g.blockHit = block, hit
+				cancel, done := make(chan struct{}), make(chan fuse.Status, 1)
+				go func() { done <- unlink(cancel) }()
+				select {
+				case <-hit:
+					close(cancel)
+				case <-time.After(5 * time.Second):
+					close(block)
+					t.Fatal("missing range GET")
+				}
+				select {
+				case st := <-done:
+					close(block)
+					if st != fuse.EINTR || fh.isDeleted || f.stored(path) == nil {
+						t.Fatalf("cancelled unlink: %v", st)
+					}
+				case <-time.After(5 * time.Second):
+					close(block)
+					<-done
+					t.Fatal("GET ignored FUSE cancellation")
+				}
+			}
+			if action == "denied unlink" {
+				g.denyGET.Store(true)
+				st := unlink(nil)
+				g.denyGET.Store(false)
+				if st != fuse.EACCES || fh.isDeleted || f.stored(path) == nil {
+					t.Fatalf("lost the only source for clean bytes: %v", st)
+				}
+			}
+			commit()
+			if st := unlink(nil); st != fuse.OK || !fh.isDeleted || f.stored(path) != nil {
+				t.Fatalf("unlink: %v", st)
+			}
+			g.denyGET.Store(true)
+			checkSSERead(t, w, in, append(bytes.Repeat([]byte{5}, 128<<10), "abcdef"...))
+		})
+	}
+}
+
+func TestIncrementalSSES3TTLRefusal(t *testing.T) {
+	for _, scenario := range []string{"new TTL", "stale base", "ambiguous"} {
+		t.Run(scenario, func(t *testing.T) {
+			w, f, g, fh, header, handle := openIncrementalSSES3(t)
+			w.option.Quota = 4 << 20
+			base := f.stored(fh.FullPath())
+			in := fuse.WriteIn{InHeader: header, Fh: handle, Offset: 128 << 10, Size: 3}
+			if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+				t.Fatal(st)
+			}
+			switch scenario {
+			case "new TTL":
+				g.requireFull.Store(true)
+			case "stale base":
+				g.mu.Lock()
+				g.failPUT, g.failCode = http.StatusPreconditionFailed, "PreconditionFailed"
+				g.mu.Unlock()
+			case "ambiguous":
+				g.mu.Lock()
+				g.failPUT, g.failCode = http.StatusInternalServerError, "MountFullUploadRequired"
+				g.mu.Unlock()
+			}
+			st := w.Fsync(nil, &fuse.FsyncIn{InHeader: header, Fh: handle})
+			if scenario != "new TTL" {
+				if st == fuse.OK || g.getCalls.Load() != 0 || g.postCalls.Load() != 1 || !proto.Equal(base, f.stored(fh.FullPath())) {
+					t.Fatalf("unexpected retry on %s: %v, %d POSTs", scenario, st, g.postCalls.Load())
+				}
+				return
+			}
+			want := append(bytes.Repeat([]byte{5}, 128<<10), "abc"...)
+			if st != fuse.OK || g.postCalls.Load() != 2 || g.postBytes.Load() != int64(3+len(want)) || g.getBytes.Load() != 128<<10 ||
+				w.ssePublishedQuota != 3 || w.ssePendingQuota != 0 {
+				t.Fatalf("TTL retry: %v, %d POSTs, %d GET bytes, %d published", st, g.postCalls.Load(), g.getBytes.Load(), w.ssePublishedQuota)
+			}
+			checkSSERead(t, w, in, want)
+		})
+	}
 }
