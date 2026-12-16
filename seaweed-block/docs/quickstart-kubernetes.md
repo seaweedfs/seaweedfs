@@ -51,6 +51,13 @@ Run from a Linux host with access to your Kubernetes cluster:
 - `iscsiadm` available on nodes that will stage volumes.
 - the `sw-block` CLI and a checkout of the release tag (Step 0).
 
+**Disk for volume data.** Each volume keeps its WAL and local data on its node,
+under `/var/lib/sw-block/k8s/volumes` with the default values. For anything
+beyond a first look, put that directory on low-latency local storage (NVMe or
+equivalent): guest flush latency depends on its sync latency when writes need
+syncing. See
+[where to put the durable root](standalone-deployment.md#durable-root-storage).
+
 **kubectl access.** On k3s, `/etc/rancher/k3s/k3s.yaml` is readable only by root
 unless k3s was installed with `--write-kubeconfig-mode 0644`. Give your user its
 own copy:
