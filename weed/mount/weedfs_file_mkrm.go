@@ -190,6 +190,15 @@ func (wfs *WFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, o
 // Delete only the acknowledged placeholder. The filer compares and deletes it
 // under the same object lock as the gateway's conditional publication.
 func (wfs *WFS) deleteSSEPlaceholder(entryFullPath util.FullPath, inode uint64, placeholder *filer_pb.Entry) bool {
+	wfs.pendingAsyncFlushMu.Lock()
+	if wfs.sseRollbackClosed {
+		wfs.pendingAsyncFlushMu.Unlock()
+		return false
+	}
+	wfs.asyncFlushWg.Add(1)
+	wfs.pendingAsyncFlushMu.Unlock()
+	defer wfs.asyncFlushWg.Done()
+
 	dir, name := entryFullPath.DirAndName()
 	dirFullPath := util.FullPath(dir)
 	// This comparison is protected by the write owner's local path lock.
