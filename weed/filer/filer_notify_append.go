@@ -197,7 +197,6 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 			}
 		}
 	}
-	assignedTsNs := time.Now().UnixNano()
 	assignResult, err := f.assignMetaLogPiece(ctx, requests)
 	if err != nil {
 		return nil, 0, fmt.Errorf("AssignVolume: %w", err)
@@ -205,6 +204,7 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 	if assignResult.Error != "" {
 		return nil, 0, fmt.Errorf("AssignVolume error: %v", assignResult.Error)
 	}
+	assignedTsNs := time.Now().UnixNano()
 
 	// upload data
 	targetUrl := "http://" + assignResult.Url + "/" + assignResult.Fid
