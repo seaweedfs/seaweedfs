@@ -371,7 +371,8 @@ From the v1.1.4 [known issues](docs/releases/v1.1.4.md#known-issues) and the
   on the primary and its replicas and follow the
   [v1.1.4 replacement procedure](docs/releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview).
   A rebuild may not finish while the volume takes writes: stop the workload to let it complete. Treat replicas
-  rebuilt in v1.1.3 as suspect: its default recovery mode could leave a wrong image.
+  rebuilt in v1.1.3 as suspect: v1.1.3 refused every catch-up, so each replica that fell behind was rebuilt, and in
+  the default recovery mode by a copy that could leave a wrong image.
 - Under `best-effort`, a dropped connection can leave a replica that missed writes showing healthy. (v1.1.4 fixes a
   separate race in which an earlier health check could mark a replica healthy after it had been degraded or moved
   into recovery or divergence.) "`sync-all` refuses writes while any replica is down."
