@@ -261,8 +261,8 @@ func TestFsVerifyVerifyEntryPrunability(t *testing.T) {
 	})
 }
 
-// With a restore source, a chunk on a volume the cluster does not know does
-// not hide a later missing chunk that may be restorable.
+// With a restore source, a chunk on a volume the cluster does not know is
+// missing too, and does not hide a later missing chunk.
 func TestFsVerifyRestoreChecksChunksPastAnUnknownVolume(t *testing.T) {
 	unknown := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 99, FileKey: 1}}
 	lost := &filer_pb.FileChunk{Fid: &filer_pb.FileId{VolumeId: 7, FileKey: 42}}
@@ -278,8 +278,8 @@ func TestFsVerifyRestoreChecksChunksPastAnUnknownVolume(t *testing.T) {
 	}
 	c.restore = &restoreSource{}
 	verified, missing, unknownVolume := c.verifyEntry("/buckets/b/file", []*filer_pb.FileChunk{unknown, lost}, atomic.NewUint64(0), &sync.WaitGroup{})
-	if verified || len(missing) != 1 || missing[0] != lost || !unknownVolume {
-		t.Fatalf("with a restore source: verified=%v missing=%v unknownVolume=%v, want the lost chunk and the unknown volume reported", verified, missing, unknownVolume)
+	if verified || len(missing) != 2 || missing[0] != unknown || missing[1] != lost || !unknownVolume {
+		t.Fatalf("with a restore source: verified=%v missing=%v unknownVolume=%v, want both chunks and the unknown volume reported", verified, missing, unknownVolume)
 	}
 }
 
