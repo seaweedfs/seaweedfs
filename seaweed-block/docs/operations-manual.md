@@ -1246,8 +1246,8 @@ Exit codes differ per command, and each command's `--help` states them. Most com
 ### After a local write or sync error
 
 A write or sync of the volume's local store can fail while the volume runs or while it starts. Warning signs include
-write errors on the volume's disk in the kernel log, and `io_error` in the volume status. `io_error` is set only when
-a start fails, so a running volume does not show it.
+write errors on the volume's disk in the kernel log, guest I/O errors on the volume, and `io_error` in the volume
+status. `io_error` is set only when a start fails, so a running volume does not show it.
 
 **Do not restart the volume during the same host boot**, even if the disk looks healthy again. A failed metadata
 update may still look current in the host cache. If the store is reopened during the same host boot, recovery can
@@ -1259,8 +1259,8 @@ running system.
 2. Prevent automatic restart of the volume. A service, pod or container restart can reopen the store during the same
    host boot.
 3. Save the logs, and investigate the storage fault.
-4. As a precaution, restart the host before reopening the volume. Then verify the data before returning the volume to
-   service.
+4. As a precaution, restart the host before reopening the volume (a full reboot; resuming from suspend does not
+   count). Then verify the data before returning the volume to service.
 
 If the volume may already have reopened since the error without a host reboot, keep it out of service and report the
 error and restart history before retrying.
