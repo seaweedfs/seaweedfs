@@ -1483,6 +1483,11 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 				replacedInode = replaced
 			}
 			fh.RememberPath(invalidation.RenamedTo)
+			// The inode moved with the same contents. Keep If-Match pinned
+			// to the original revision while following its new name.
+			if stage := fh.sseStage; stage != nil && stage.partial != nil {
+				stage.partial.path = string(invalidation.RenamedTo)
+			}
 			if _, newName := invalidation.RenamedTo.DirAndName(); newName != "" {
 				fh.UpdateEntry(func(entry *filer_pb.Entry) {
 					if entry != nil {

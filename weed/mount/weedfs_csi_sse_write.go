@@ -45,6 +45,7 @@ type sseCSIStage struct {
 	baseCrtime   int64
 	baseSize     uint64
 	data         sseStageFile
+	partial      *sseStageRanges
 	chargedQuota int64
 	dirty        bool
 	// writeRevision is base.CommitTsNs when the last write was staged.
