@@ -923,7 +923,7 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			PathPrefix:                   "/",
 			SinceNs:                      lastTsNs,
 			ClientId:                     ma.filer.UniqueFilerId,
-			ClientEpoch:                  atomic.LoadInt32(&ma.filer.UniqueFilerEpoch),
+			ClientEpoch:                  int64(atomic.LoadInt32(&ma.filer.UniqueFilerEpoch)),
 			ClientSupportsBatching:       true,
 			ClientSupportsMetadataChunks: true,
 			// Idle heartbeats keep a quiet peer from freezing the low-watermark.

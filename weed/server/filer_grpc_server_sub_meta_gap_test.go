@@ -272,7 +272,7 @@ func TestInclusiveDiskCursorOnWatermarkStillAdvances(t *testing.T) {
 // exits must run before the reporter marks the stream parked, or a healthy
 // completion leaves a phantom "still behind" trace.
 func TestParkOnGapExits(t *testing.T) {
-	fs := &FilerServer{knownListeners: map[int32]int32{7: 3}}
+	fs := &FilerServer{knownListeners: map[int32]int64{7: 3}}
 	req := &filer_pb.SubscribeMetadataRequest{ClientId: 7, ClientEpoch: 3}
 	cursorTs := time.Now().UnixNano()
 	cursor := log_buffer.NewMessagePosition(cursorTs, -2)
@@ -465,7 +465,7 @@ func TestReportUnprovenAggregatedCrossing(t *testing.T) {
 // the unproven-crossing counter records the loss. A stall with nothing evicted
 // past the cursor has nothing to skip and keeps waiting on a fresh cycle.
 func TestParkOnGapStallOutcomes(t *testing.T) {
-	fs := &FilerServer{knownListeners: map[int32]int32{7: 3}}
+	fs := &FilerServer{knownListeners: map[int32]int64{7: 3}}
 	req := &filer_pb.SubscribeMetadataRequest{ClientId: 7, ClientEpoch: 3}
 
 	lb := log_buffer.NewLogBuffer("park-stall", time.Minute, nil, nil, nil)
@@ -696,7 +696,7 @@ func TestGapPassEndsTheStallWhenMemoryServesTheCursor(t *testing.T) {
 	var earliest time.Time // the ring is empty
 	var evicted, flushed int64
 	p := &gapPass{
-		fs:        &FilerServer{knownListeners: map[int32]int32{7: 3}},
+		fs:        &FilerServer{knownListeners: map[int32]int64{7: 3}},
 		req:       &filer_pb.SubscribeMetadataRequest{ClientId: 7, ClientEpoch: 3},
 		gapStall:  &gapStallReporter{scope: "aggregated", clientName: "c", pathPrefix: "/"},
 		earliest:  func() time.Time { return earliest },

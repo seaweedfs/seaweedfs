@@ -44,7 +44,7 @@ type MetaCache struct {
 	isCachedFn           func(fullpath util.FullPath) bool
 	invalidateFunc       func(EntryInvalidation)
 	onDirectoryUpdate    func(dir util.FullPath)
-	subscriptionEpoch    atomic.Int32            // first client epoch of the subscription, 0 for 1; see SetSubscriptionEpoch
+	subscriptionEpoch    atomic.Int64            // first client epoch of the subscription, 0 for 1; see SetSubscriptionEpoch
 	subscribedTsNs       atomic.Int64            // log position a successor resumes the subscription from; see SubscribedTsNs
 	pinnedChildFn        func(*filer.Entry) bool // a child a rebuild must not drop (local-only, not yet on the filer); nil disables
 	dropListingFn        func(dir util.FullPath) // drops a directory's cached listing; see dropListingsOf. nil disables
@@ -1991,7 +1991,7 @@ func removalBy(resp *filer_pb.SubscribeMetadataResponse) EntryInvalidation {
 // subscription of the same client id and epoch while it still knows the first,
 // and replaces one of a lower epoch. A mount that took another over keeps its
 // client id, so it starts above the epoch its predecessor reached.
-func (mc *MetaCache) SetSubscriptionEpoch(epoch int32) {
+func (mc *MetaCache) SetSubscriptionEpoch(epoch int64) {
 	mc.subscriptionEpoch.Store(epoch)
 }
 

@@ -29,7 +29,7 @@ const (
 type MetadataFollowOption struct {
 	ClientName             string
 	ClientId               int32
-	ClientEpoch            int32
+	ClientEpoch            int64
 	SelfSignature          int32
 	PathPrefix             string
 	AdditionalPathPrefixes []string

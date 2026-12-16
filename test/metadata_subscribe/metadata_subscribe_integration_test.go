@@ -1037,7 +1037,7 @@ func followMetadataSlowly(
 	option := &pb.MetadataFollowOption{
 		ClientName:     "slow_consumer_test",
 		ClientId:       util.RandomInt32(),
-		ClientEpoch:    int32(time.Now().Unix()),
+		ClientEpoch:    time.Now().Unix(),
 		PathPrefix:     pathPrefix,
 		StartTsNs:      sinceNs,
 		EventErrorType: pb.DontLogError,
