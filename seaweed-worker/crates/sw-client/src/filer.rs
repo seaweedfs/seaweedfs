@@ -1024,7 +1024,7 @@ impl FilerClient {
         &mut self,
         client_name: &str,
         client_id: i32,
-        client_epoch: i32,
+        client_epoch: i64,
         since_ns: i64,
     ) -> Result<tonic::Streaming<SubscribeMetadataResponse>> {
         let req = SubscribeMetadataRequest {
