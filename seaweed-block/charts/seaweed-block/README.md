@@ -164,6 +164,35 @@ The chart rejects unsafe combinations such as execution with `dryRun: true`,
 missing execution policy, or both HTTP and gRPC runtime addresses. This wiring
 does not enable automatic failback by default.
 
+## Where Volume Data Lives
+
+When `blockmaster.stateHostPath` is set, as it is by default, each generated
+blockvolume keeps its WAL and local data in a directory on its node:
+
+- `restartPersistence.stateHostPath`, if it is specified.
+- Otherwise, if the last component of the `blockmaster.stateHostPath` path is
+  `master`, the `volumes` directory beside it. With the default values this is
+  `/var/lib/sw-block/k8s/volumes`.
+- Otherwise `blockmaster.stateHostPath` itself, shared with blockmaster, on
+  existing installs. A new install with that combination is refused.
+
+The install notes print the directory in use. Which disk it is on is the
+operator's choice: the chart does not check it. With the default values it is
+the node's root disk unless another filesystem is mounted there.
+
+When `blockmaster.stateHostPath` is empty, the state is ephemeral:
+`restartPersistence.stateHostPath` is not used, and each generated holder Pod
+stores its local state in an `emptyDir`.
+That state is discarded when the Pod is removed from its node or replaced. It
+survives a container restart within the same Pod.
+
+Put it on low-latency local storage (NVMe or equivalent) on every node that
+holds volumes: guest flush latency depends on this directory's sync latency
+when writes need syncing. Mount that storage before the first volume is
+created: a disk mounted over the directory hides the volume data already in
+it. See
+[where to put the durable root](../../docs/standalone-deployment.md#durable-root-storage).
+
 ## Current Boundary
 
 - Use immutable image tags such as `sha-<commit>` for QA and release checks.

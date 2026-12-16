@@ -470,13 +470,14 @@ are not qualified here, and a master lacking the report is refused at the bound.
   authentication. Keep them on loopback or a trusted network.
 - A volume's geometry is fixed when it is created. Changing
   `SWB_DURABLE_BLOCKS` later has no effect on an existing volume.
-- **Put `SWB_DURABLE_ROOT` on low-latency storage (NVMe or equivalent).**
-  - **Why:** the root holds the volume's WAL, and every guest flush is acknowledged only after an fsync there. The root's fsync latency is therefore the floor of the guest's flush latency, at all times.
+- <a id="durable-root-storage"></a>**Put the durable root (`SWB_DURABLE_ROOT`, `--durable-root`), which holds the WAL, on low-latency local storage (NVMe or equivalent).** Guest flush latency depends on the durable root's sync latency when writes need syncing. Snapshots and cuts that sync the store can also take longer on slower storage.
+  - **Why:** the root holds the volume's WAL. blockvolume acknowledges a flush that covers unsynced writes only after the required sync there, so that acknowledgement cannot be faster than the sync. A flush that finds every write already synced may be answered without a new one.
   - **Attach shows it too:** attaching or taking over a volume runs synchronous writes on the root (the store open and recovery, then the HEAD claim's local seed: an fsync and a checkpoint publish).
     - **Measured on one host,** with its root on another disk (not NVMe), in half of the attaches: that fsync took 158-171 ms and the checkpoint publish 0.5-1.0 s.
     - **On an NVMe root,** and in that disk's other attaches: the fsync took 50-75 microseconds and the publish 2-3 milliseconds.
     - **Cause:** not yet established.
   - **Check the device:** `lsblk -d -o NAME,ROTA,TRAN,MODEL`, and the line blockvolume logs at start, `storage: WAL/extent sync=... file=... reason=...`, whose reason names the root's device.
+  - **Nothing checks it for you, and the defaults do not choose a disk:** blockvolume does not check the disk's latency or media type. The shipped units and `sw-block volume start` put the root under `/var/lib/sw-block-volume`, and the ublk unit (`sw-blockvolume-ublk.service`) under `/var/lib/sw-block-volume-ublk`. The units use `ProtectSystem=strict` and grant persistent volume storage under their own `StateDirectory`; changing the durable root alone does not grant write access to another disk. Keep the path and mount the disk there or above it, before the volume is created: a disk mounted over an existing root hides the local data already there. With the Helm chart the root is under `/var/lib/sw-block` inside the pod. With the chart's default values, the node directory behind it is `/var/lib/sw-block/k8s/volumes`; for other values see [where volume data lives](../charts/seaweed-block/README.md#where-volume-data-lives). All these defaults are on the host's root disk unless another filesystem is mounted there.
 - **The device lookups work with native NVMe multipath on or off** (`nvme_core.multipath`; `Y` is the Ubuntu
   default). The lookup below, and the CSI node plugin's, ask each `/sys/block/nvmeXnY` for its subsystem
   (`device/subsysnqn`), which is there in both modes. With multipath off the namespace is not listed under
