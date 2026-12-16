@@ -1849,6 +1849,12 @@ pub struct Volume {
     /// Changes on every load, including a compaction commit.
     load_generation: AtomicU64,
 
+    /// Client reads, kept in memory for picking volumes by read recency: the
+    /// unix second of the last one, and the second counting started, when the
+    /// volume was first loaded. A compaction commit reloads but keeps both.
+    last_read_at_second: AtomicI64,
+    reads_counted_since: AtomicI64,
+
     /// Protobuf VolumeInfo for tiered storage (.vif file), Go's
     /// volumeInfoRWLock domain.
     ///
@@ -1992,6 +1998,8 @@ impl Volume {
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
             load_generation: AtomicU64::new(0),
+            last_read_at_second: AtomicI64::new(0),
+            reads_counted_since: AtomicI64::new(0),
             volume_info: RwLock::new(PbVolumeInfo::default()),
         };
 
@@ -2051,6 +2059,8 @@ impl Volume {
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
             load_generation: AtomicU64::new(0),
+            last_read_at_second: AtomicI64::new(0),
+            reads_counted_since: AtomicI64::new(0),
             volume_info: RwLock::new(PbVolumeInfo::default()),
         }
     }
@@ -2189,6 +2199,17 @@ impl Volume {
     ) -> Result<(), VolumeError> {
         self.load_generation.store(
             VOLUME_LOADS.fetch_add(1, Ordering::Relaxed) + 1,
+            Ordering::Relaxed,
+        );
+        // Count client reads from the first load on; a reload keeps the counts.
+        let loaded_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let _ = self.reads_counted_since.compare_exchange(
+            0,
+            loaded_at,
+            Ordering::Relaxed,
             Ordering::Relaxed,
         );
         let dat_path = self.file_name(".dat");
@@ -4273,6 +4294,27 @@ impl Volume {
             .nm
             .as_ref()
             .map_or(0, |nm| nm.deleted_count())
+    }
+
+    /// Records a client read of the volume. It runs on every read, so within
+    /// the same second it only loads; the time never moves backwards.
+    pub fn note_client_read(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        if self.last_read_at_second.load(Ordering::Relaxed) < now {
+            self.last_read_at_second.fetch_max(now, Ordering::Relaxed);
+        }
+    }
+
+    /// The unix second of the last client read, 0 if none yet, and the
+    /// second counting started.
+    pub fn read_stats(&self) -> (i64, i64) {
+        (
+            self.last_read_at_second.load(Ordering::Relaxed),
+            self.reads_counted_since.load(Ordering::Relaxed),
+        )
     }
 
     pub fn max_file_key(&self) -> NeedleId {
@@ -11747,6 +11789,74 @@ mod tests {
 
         // Cleanup should be a no-op
         v.cleanup_compact().unwrap();
+    }
+
+    fn unix_now() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    #[test]
+    fn test_read_stats_start_at_the_first_load() {
+        let tmp = TempDir::new().unwrap();
+        let before = unix_now();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let after = unix_now();
+
+        let (last, since) = v.read_stats();
+        assert_eq!(last, 0, "last read of a volume nobody read");
+        assert!(
+            since >= before && since <= after,
+            "reads counted since {since}, want the load time in [{before}, {after}]"
+        );
+
+        v.note_client_read();
+        let (last, _) = v.read_stats();
+        let now = unix_now();
+        assert!(
+            last >= since && last <= now,
+            "last read after a read = {last}, want in [{since}, {now}]"
+        );
+    }
+
+    #[test]
+    fn test_note_client_read_never_moves_back() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let later = unix_now() + 3600;
+        v.last_read_at_second.store(later, Ordering::Relaxed);
+
+        v.note_client_read();
+
+        assert_eq!(v.read_stats().0, later);
+    }
+
+    #[test]
+    fn test_commit_compact_keeps_read_stats() {
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        write_ids(&v, &[1, 2, 3]);
+        let mut del = Needle {
+            id: NeedleId(2),
+            cookie: Cookie(2),
+            ..Needle::default()
+        };
+        v.delete_needle(&mut del, false).unwrap();
+        // As if the volume had been open, and read, for a while.
+        let (opened_at, read_at) = (1000, 2000);
+        v.reads_counted_since.store(opened_at, Ordering::Relaxed);
+        v.last_read_at_second.store(read_at, Ordering::Relaxed);
+
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.commit_compact().unwrap();
+
+        assert_eq!(
+            v.read_stats(),
+            (read_at, opened_at),
+            "read stats after the compaction reload"
+        );
     }
 
     fn write_ids(v: &Volume, ids: &[u64]) {

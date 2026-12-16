@@ -872,6 +872,11 @@ func (s3a *S3ApiServer) recheckPolicyForKeyWithLookup(r *http.Request, method, b
 	if s3a.policyEngine == nil || !s3a.policyEngine.HasPolicyForBucket(bucket) {
 		return s3err.ErrAccessDenied
 	}
+	// The first phase applied the permission boundary before any bucket policy.
+	identity, _ := GetIdentityFromContext(r).(*Identity)
+	if identity != nil && !identity.allowsPermissionBoundary(nil, Action(action), bucket, object) {
+		return s3err.ErrAccessDenied
+	}
 	versioningState, err := s3a.getVersioningState(bucket)
 	if err != nil {
 		glog.Errorf("%s: recheck versioning state for %s: %v", handlerName, bucket, err)
@@ -890,7 +895,6 @@ func (s3a *S3ApiServer) recheckPolicyForKeyWithLookup(r *http.Request, method, b
 	// A bucket-policy Allow never overrides an explicit Deny in the caller's
 	// own attached or session policies — the first phase applied that veto,
 	// so the tag-aware recheck must too.
-	identity, _ := GetIdentityFromContext(r).(*Identity)
 	if s3a.iam != nil && s3a.iam.isActionExplicitlyDeniedByApplicablePolicies(keyReq, identity, Action(action), bucket, object) {
 		return s3err.ErrAccessDenied
 	}

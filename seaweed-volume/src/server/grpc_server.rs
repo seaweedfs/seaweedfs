@@ -2327,12 +2327,15 @@ impl VolumeServer for VolumeGrpcService {
 
         // Go uses v.DataBackend.GetStat() which returns the actual .dat file size
         let volume_size = vol.dat_file_size().unwrap_or(0);
+        let (last_read_at_second, reads_counted_since_second) = vol.read_stats();
 
         Ok(Response::new(volume_server_pb::VolumeStatusResponse {
             is_read_only: vol.is_read_only(),
             volume_size,
             file_count: vol.file_count() as u64,
             file_deleted_count: vol.deleted_count() as u64,
+            last_read_at_second,
+            reads_counted_since_second,
         }))
     }
 

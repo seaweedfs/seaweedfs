@@ -17,6 +17,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -123,6 +124,7 @@ func TestValidateReplicatedChunkSize(t *testing.T) {
 		name         string
 		expectedSize uint64
 		readSize     int
+		etag         string
 		wantErr      bool
 	}{
 		{
@@ -155,13 +157,34 @@ func TestValidateReplicatedChunkSize(t *testing.T) {
 			readSize:     8192,
 			wantErr:      true,
 		},
+		{
+			name:         "truncated chunk: the whole needle its ETag names",
+			expectedSize: 5171,
+			readSize:     8192,
+			etag:         util.Base64Encode(util.Md5(make([]byte, 8192))),
+			wantErr:      false,
+		},
+		{
+			name:         "truncated chunk written under digest sha256",
+			expectedSize: 5171,
+			readSize:     8192,
+			etag:         util.Base64Encode(util.Md5For(util.DigestSha256, make([]byte, 8192))),
+			wantErr:      false,
+		},
+		{
+			name:         "over-read of other bytes than the ETag names",
+			expectedSize: 5171,
+			readSize:     8192,
+			etag:         util.Base64Encode(util.Md5([]byte("other"))),
+			wantErr:      true,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			chunk := &filer_pb.FileChunk{FileId: fid, Size: tc.expectedSize}
+			chunk := &filer_pb.FileChunk{FileId: fid, Size: tc.expectedSize, ETag: tc.etag}
 
-			gotErr := validateReplicatedReadSize(chunk, tc.readSize)
+			gotErr := validateReplicatedRead(chunk, make([]byte, tc.readSize))
 
 			if tc.wantErr {
 				if gotErr == nil {
@@ -1700,6 +1723,104 @@ func TestUpdateEntryAppliesSuccessorThatSetsMtimeBack(t *testing.T) {
 	updated := dst.lastUpdate.Load()
 	if updated == nil || string(updated.GetContent()) != "data" || updated.GetAttributes().GetMtime() != 100 {
 		t.Fatalf("the destination must get the written version, got %+v", updated)
+	}
+}
+
+// A truncate shortens a chunk and keeps its file id: the destination's copy of
+// the chunk must end where the source's does, without copying it again.
+func TestUpdateEntryShortensTruncatedChunk(t *testing.T) {
+	entry := func(mtime int64, size uint64, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileSize: size}, Chunks: chunks}
+	}
+	before := entry(100, 20, &filer_pb.FileChunk{FileId: "5,0b1", Size: 10}, &filer_pb.FileChunk{FileId: "5,0b2", Offset: 10, Size: 10})
+	after := entry(200, 13, &filer_pb.FileChunk{FileId: "5,0b1", Size: 10}, &filer_pb.FileChunk{FileId: "5,0b2", Offset: 10, Size: 3})
+	existing := entry(100, 20, &filer_pb.FileChunk{FileId: "7,0c1", SourceFileId: "5,0b1", Size: 10}, &filer_pb.FileChunk{FileId: "7,0c2", SourceFileId: "5,0b2", Offset: 10, Size: 10})
+	filerSrc := startSourceFilerServer(t, &sourceFilerServer{entry: after})
+	dst, dstAddr := startRecordingFiler(t, existing)
+	fs := &FilerSink{
+		filerSource:    filerSrc,
+		dir:            "/dst",
+		grpcAddress:    dstAddr,
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		executor:       util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+	if _, err := fs.UpdateEntry("/dst/x.bin", before, "", after, true, nil); err != nil {
+		t.Fatalf("applying the truncate should succeed: %v", err)
+	}
+	updated := dst.lastUpdate.Load()
+	if updated == nil || len(updated.GetChunks()) != 2 {
+		t.Fatalf("the destination must keep both chunks, got %+v", updated)
+	}
+	if first, second := updated.GetChunks()[0], updated.GetChunks()[1]; first.Size != 10 || second.Size != 3 || second.FileId != "7,0c2" {
+		t.Fatalf("chunk sizes %d and %d (%s), want 10 and 3 of the copies held", first.Size, second.Size, second.FileId)
+	}
+}
+
+// In two-way sync the truncate can come from the side holding the copy: the
+// destination holds the original chunk the source's copy names.
+func TestUpdateEntryShortensOriginalOfTruncatedCopy(t *testing.T) {
+	entry := func(mtime int64, size uint64, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileSize: size}, Chunks: chunks}
+	}
+	before := entry(100, 10, &filer_pb.FileChunk{FileId: "7,01637037d6", SourceFileId: "5,02637037d6", Size: 10})
+	after := entry(200, 3, &filer_pb.FileChunk{FileId: "7,01637037d6", SourceFileId: "5,02637037d6", Size: 3})
+	// the source's store hands events the ids in their serialized form
+	filer_pb.BeforeEntrySerialization(before.Chunks)
+	filer_pb.BeforeEntrySerialization(after.Chunks)
+	existing := entry(100, 10, &filer_pb.FileChunk{FileId: "5,02637037d6", Size: 10})
+	filerSrc := startSourceFilerServer(t, &sourceFilerServer{entry: after})
+	dst, dstAddr := startRecordingFiler(t, existing)
+	fs := &FilerSink{
+		filerSource:    filerSrc,
+		dir:            "/dst",
+		grpcAddress:    dstAddr,
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		executor:       util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+	if _, err := fs.UpdateEntry("/dst/x.bin", before, "", after, true, nil); err != nil {
+		t.Fatalf("applying the truncate should succeed: %v", err)
+	}
+	updated := dst.lastUpdate.Load()
+	if updated == nil || len(updated.GetChunks()) != 1 || updated.GetChunks()[0].Size != 3 {
+		t.Fatalf("the original chunk must end where the source's copy does, got %+v", updated)
+	}
+}
+
+// A truncate through a manifest leaves the chunks it held in its place. They
+// are not new to the source, but the destination holds them only through its
+// copy of the manifest, which goes away: they must be copied.
+func TestCompareChunksCopiesChunksOfTruncatedManifest(t *testing.T) {
+	held := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 10}, {FileId: "5,02637037d6", Offset: 10, Size: 10}}
+	packed := make([]*filer_pb.FileChunk, len(held))
+	for i := range packed {
+		packed[i] = proto.Clone(held[i]).(*filer_pb.FileChunk)
+	}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(manifest) }))
+	defer server.Close()
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		return []string{server.URL + "/" + fileId}, nil
+	}
+
+	before := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true}}}
+	after := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{held[0], {FileId: held[1].FileId, Offset: 10, Size: 3}}}
+	deleted, added, err := compareChunks(context.Background(), lookup, nil, before, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 1 || !deleted[0].IsChunkManifest {
+		t.Errorf("deleted %v, want the manifest", deleted)
+	}
+	if len(added) != 2 || added[0].Size != 10 || added[1].Size != 3 {
+		t.Errorf("to copy %v, want both chunks it held", added)
 	}
 }
 

@@ -96,6 +96,7 @@ type Option struct {
 	VolumeServerAccess   string // how to access volume servers
 	SSES3Reader          *SSES3Reader
 	SSES3CSIWrite        bool
+	SSES3Incremental     bool
 	Cipher               bool // whether encrypt data on volume server
 	UidGidMapper         *meta_cache.UidGidMapper
 	IncludeSystemEntries bool
@@ -338,6 +339,7 @@ type WFS struct {
 	// AcquireHandle checks this to wait for a pending flush before reopening
 	// the same inode, preventing stale metadata from overwriting the async flush.
 	pendingAsyncFlushMu sync.Mutex
+	sseRollbackClosed   bool // guarded by pendingAsyncFlushMu
 	pendingAsyncFlush   map[uint64]chan struct{}
 
 	// streamMutate is the multiplexed streaming gRPC connection for all filer
@@ -484,7 +486,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 			if !wfs.flushOpenFiles() {
 				glog.Warningf("some open files failed to flush before shutdown")
 			}
-			wfs.asyncFlushWg.Wait()
+			wfs.drainAsyncFlushes()
 			if wfs.dirTimes != nil {
 				// bounded by the wait below
 				wfs.dirTimes.saveNow(context.Background())
@@ -1483,6 +1485,11 @@ func (wfs *WFS) invalidateOpenFileHandle(invalidation meta_cache.EntryInvalidati
 				replacedInode = replaced
 			}
 			fh.RememberPath(invalidation.RenamedTo)
+			// The inode moved with the same contents. Keep If-Match pinned
+			// to the original revision while following its new name.
+			if stage := fh.sseStage; stage != nil && stage.partial != nil {
+				stage.partial.path = string(invalidation.RenamedTo)
+			}
 			if _, newName := invalidation.RenamedTo.DirAndName(); newName != "" {
 				fh.UpdateEntry(func(entry *filer_pb.Entry) {
 					if entry != nil {

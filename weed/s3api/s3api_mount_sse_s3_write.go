@@ -21,6 +21,7 @@ import (
 
 type mountSSES3CollectionKey struct{}
 type mountSSES3InodeKey struct{}
+type mountSSES3NeedsReadGrant struct{}
 type mountSSES3MtimeKey struct{}
 
 var errMountSSES3Placement = errors.New("filer did not assign the mount's collection")
@@ -90,6 +91,25 @@ func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
+	if ranges, ok := query[s3_constants.MountSSES3RangesQuery]; ok {
+		expectedQueries++
+		if inode == 0 || len(ranges) != 1 || ranges[0] == "" || query.Get(s3_constants.MountSSES3UploadQuery) == "" ||
+			r.ContentLength <= 0 || r.Header.Get(s3_constants.AmzChecksumSHA256) == "" {
+			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
+			return
+		}
+		// Reusing old data is a read as well as a write, even for a pure append.
+		if ranges[0] != s3_constants.MountSSES3Full {
+			if code := s3a.authorizeCopySource(r, bucket, object, ""); code != s3err.ErrNone {
+				if s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, bucket, object, "", string(s3_constants.ACTION_READ), "putMountSSES3Object") != s3err.ErrNone {
+					s3err.WriteErrorResponse(w, r, code)
+					return
+				}
+				// The preliminary lookup may have seen a different revision.
+				r = r.WithContext(context.WithValue(r.Context(), mountSSES3NeedsReadGrant{}, true))
+			}
+		}
+	}
 	if len(query) != expectedQueries || len(values) != 1 || !validMountSSES3Object(object) ||
 		r.Header.Get(s3_constants.AmzServerSideEncryption) != s3_constants.SSEAlgorithmAES256 ||
 		!validMountSSES3Condition(r.Header) || isExtractZip(r) {
@@ -105,6 +125,22 @@ func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Reque
 	ctx := context.WithValue(r.Context(), mountSSES3CollectionKey{}, collection)
 	ctx = context.WithValue(ctx, mountSSES3InodeKey{}, inode)
 	s3a.PutObjectHandler(w, r.WithContext(ctx))
+}
+
+func (s3a *S3ApiServer) recheckMountRead(r *http.Request, bucket, object string, entry map[string][]byte) s3err.ErrorCode {
+	if needsGrant, _ := r.Context().Value(mountSSES3NeedsReadGrant{}).(bool); !needsGrant {
+		return s3a.recheckCopySourcePolicy(r, bucket, object, "", entry, "putMountSSES3Object")
+	}
+	// Without an independent Read grant, a non-matching policy is a denial.
+	if s3a.isVersionFileKey(object, entry) {
+		return s3err.ErrAccessDenied
+	}
+	get := objectKeyPolicyRequest(r, http.MethodGet, bucket, object, "")
+	code, checked := s3a.checkPolicyWithEntry(get, bucket, object, string(s3_constants.ACTION_READ), "", entry)
+	if !checked {
+		return s3err.ErrAccessDenied
+	}
+	return code
 }
 
 func validMountSSES3Object(object string) bool {
@@ -192,7 +228,7 @@ func hasExtendedPrefix(entry *filer_pb.Entry, prefix string) bool {
 // These verdicts precede the entry write. A transport failure or an
 // uncoded error can hide a successful commit and must not reclaim data.
 func mountCreateRefused(err error) bool {
-	return errors.Is(err, filer_pb.ErrEntryNameTooLong) || errors.Is(err, filer_pb.ErrReadOnly)
+	return errors.Is(err, filer_pb.ErrEntryNameTooLong) || errors.Is(err, filer_pb.ErrReadOnly) || errors.Is(err, filer_pb.ErrTtlNotAllowed)
 }
 
 // An ordinary mount edit changes bytes, not grants or response metadata.

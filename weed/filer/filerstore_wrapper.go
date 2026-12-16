@@ -249,7 +249,7 @@ func (fsw *FilerStoreWrapper) InsertEntryKnownAbsent(ctx context.Context, entry 
 		return fsw.changeLinkRecord(ctx, entry, func(ctx context.Context) error {
 			var err error
 			if names, err = fsw.saveHardLink(ctx, entry, true); err != nil {
-				return fmt.Errorf("setHardLink %x: %v", entry.HardLinkId, err)
+				return fmt.Errorf("setHardLink %x: %w", entry.HardLinkId, err)
 			}
 			if err = fsw.recordLinkNames(ctx, names); err != nil || store != nil {
 				return err // outside the record's transaction: stored after it
@@ -571,12 +571,19 @@ func (fsw *FilerStoreWrapper) transactionCovers(paths ...util.FullPath) bool {
 }
 
 // refusesConflictingCommits reports whether a transaction of the default store
-// that read and wrote the entry at path is refused when another writer
-// committed that entry meanwhile: the store's commits are (ConflictRefusingStore)
-// and it holds the entry.
-func (fsw *FilerStoreWrapper) refusesConflictingCommits(path util.FullPath) bool {
-	refusing, ok := fsw.defaultStore.(ConflictRefusingStore)
-	return ok && refusing.RefusesConflictingCommits() && fsw.getActualStore(path) == fsw.defaultStore
+// begun under ctx that read and wrote the entry at path is refused when another
+// writer committed that entry meanwhile: the store holds the entry, and its
+// commits are (ConflictRefusingStore) or are on request and ctx asks for it
+// (ConflictRefusingOnRequestStore).
+func (fsw *FilerStoreWrapper) refusesConflictingCommits(ctx context.Context, path util.FullPath) bool {
+	if fsw.getActualStore(path) != fsw.defaultStore {
+		return false
+	}
+	if refusing, ok := fsw.defaultStore.(ConflictRefusingStore); ok && refusing.RefusesConflictingCommits() {
+		return true
+	}
+	onRequest, ok := fsw.defaultStore.(ConflictRefusingOnRequestStore)
+	return ok && ConflictsRefused(ctx) && onRequest.RefusesConflictsOnRequest()
 }
 
 // overwritesAtOnce reports whether an entry inserted at path replaces what is

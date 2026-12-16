@@ -3497,7 +3497,7 @@ func (iam *IdentityAccessManagement) authorizeWithIAM(r *http.Request, identity 
 // AuthorizeAction applies, so the native-permission floor's explicit-deny
 // check evaluates the same action and resource ARN as the policy engine.
 func resolveS3AuthTarget(action Action, bucket, object string, r *http.Request) (s3Action, resourceArn string) {
-	if strings.HasPrefix(string(action), "s3vectors:") {
+	if strings.HasPrefix(string(action), "s3vectors:") || strings.HasPrefix(string(action), "s3tables:") {
 		return string(action), bucket
 	}
 	resourceObjectKey := object

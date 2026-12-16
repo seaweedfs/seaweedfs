@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
 )
 
@@ -190,6 +191,7 @@ const (
 	// The SigV4 credential scope names a region other than the configured one.
 	ErrAuthorizationHeaderWrongRegion
 	ErrAuthorizationQueryWrongRegion
+	ErrMountFullUploadRequired
 )
 
 // Error message constants for checksum validation
@@ -624,6 +626,11 @@ var errorCodeResponse = map[ErrorCode]APIError{
 		Code:           "NotImplemented",
 		Description:    "A header you provided implies functionality that is not implemented",
 		HTTPStatusCode: http.StatusNotImplemented,
+	},
+	ErrMountFullUploadRequired: {
+		Code:           s3_constants.MountSSES3FullRequired,
+		Description:    "The current expiration rule requires a full mount upload",
+		HTTPStatusCode: http.StatusPreconditionFailed,
 	},
 	ErrPreconditionFailed: {
 		Code:           "PreconditionFailed",

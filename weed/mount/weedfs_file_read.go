@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"syscall"
 
 	"github.com/seaweedfs/seaweedfs/weed/mount/page_writer"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -47,16 +48,41 @@ func (wfs *WFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buff []byte) (fuse
 	}
 
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Read", fh.fh, util.SharedLock)
-	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	defer func() { fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock) }()
 
 	ctx, cancelFunc := ctxFromCancel(cancel)
 	defer cancelFunc()
 
 	offset := int64(in.Offset)
 	totalRead, err := readDataByFileHandleWithContext(ctx, buff, fh, offset)
+	// A conditional GET on a dirty stage can race our own delayed POST.
+	// The generic entry refresh cannot replace a dirty handle. Drop the
+	// shared lock before reconciling and retry at most once.
+	staged := fh.sseStage
+	if err != nil && staged != nil && staged.partial != nil && ctx.Err() == nil && sseRevisionGone(err) {
+		etag, path := staged.partial.etag, staged.partial.path
+		fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+		fhActiveLock = fh.wfs.fhLockTable.AcquireLock("reconcileSSERead", fh.fh, util.ExclusiveLock)
+		if wfs.GetHandle(FileHandleId(in.Fh)) != fh {
+			return nil, fuse.EBADF
+		}
+		// A peer rename can change the GET target without changing the ETag.
+		if fh.sseStage == staged && staged.partial != nil && staged.partial.etag == etag && staged.partial.path == path {
+			if st := wfs.recoverCSIReadLocked(ctx, fh, staged); st != fuse.OK {
+				if ctx.Err() != nil {
+					return nil, fuse.EINTR
+				}
+				return nil, st
+			}
+		}
+		totalRead, err = readDataByFileHandleWithContext(ctx, buff, fh, offset)
+		if sseRevisionGone(err) && ctx.Err() == nil {
+			return nil, fuse.Status(syscall.ESTALE)
+		}
+	}
 	// A failed read of buffered dirty data is not retried after a refresh: the
 	// filer entry has no say over bytes that are only in the swap file.
-	if err != nil && err != errNativeSSERead && err != errSSES3Permission && !errors.Is(err, page_writer.ErrDirtyDataUnreadable) && ctx.Err() == nil {
+	if staged == nil && err != nil && err != errNativeSSERead && err != errSSES3Permission && !errors.Is(err, page_writer.ErrDirtyDataUnreadable) && ctx.Err() == nil {
 		// The chunk views a read resolves can name data a concurrent overwrite
 		// already replaced: the filer queues replaced file ids for deletion at
 		// commit while this handle only learns the new list when the metadata

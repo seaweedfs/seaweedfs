@@ -65,7 +65,7 @@ func (i *FileHandleToInode) MarkInodeRenamed(inode uint64, renamed bool) {
 // Callers must treat a draining report as "wait for the pending flush, then
 // retry the whole acquire", not as success.
 func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, versionTsNs int64, signature int32, appendMode ...bool) (*FileHandle, FileHandleId, bool, bool) {
-	return i.acquireFileHandle(wfs, inode, entry, versionTsNs, signature, len(appendMode) > 0 && appendMode[0], nil)
+	return i.acquireFileHandle(wfs, inode, entry, versionTsNs, signature, len(appendMode) > 0 && appendMode[0], nil, nil)
 }
 
 // AcquireCreatedFileHandle is AcquireFileHandle for the file Create just made.
@@ -78,14 +78,14 @@ func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *fil
 // file, comes back as from AcquireFileHandle; the caller installs the create
 // under its lock.
 func (i *FileHandleToInode) AcquireCreatedFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, deferred, appendMode bool) (*FileHandle, FileHandleId, bool, bool) {
-	return i.acquireFileHandle(wfs, inode, entry, 0, 0, appendMode, func(fh *FileHandle) {
+	return i.acquireFileHandle(wfs, inode, entry, 0, 0, appendMode, nil, func(fh *FileHandle) {
 		fh.installCreated(entry, deferred)
 	})
 }
 
 // acquireFileHandle runs prepare, if given, on a new handle before the handle
 // is in the map.
-func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, versionTsNs int64, signature int32, appendMode bool, prepare func(fh *FileHandle)) (*FileHandle, FileHandleId, bool, bool) {
+func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry, versionTsNs int64, signature int32, appendMode bool, observed *FileHandle, prepare func(fh *FileHandle)) (*FileHandle, FileHandleId, bool, bool) {
 	// Bind before publishing the handle or queuing any async close. Capture
 	// under the inode-table lock, but release it before taking the fhMap lock.
 	var writebackError *atomic.Bool
@@ -101,6 +101,11 @@ func (i *FileHandleToInode) acquireFileHandle(wfs *WFS, inode uint64, entry *fil
 	i.Lock()
 	defer i.Unlock()
 	fh, found := i.inode2fh[inode]
+	if wfs.option.SSES3CSIWrite && observed != nil && observed != fh {
+		// The handle that supplied entry finished retiring during open.
+		// Rebuild the open from the post-rollback name and metadata.
+		return nil, 0, false, true
+	}
 	if !found {
 		fh = newFileHandle(wfs, FileHandleId(util.RandomUint64()), inode, entry)
 		fh.writebackContentError = writebackError
@@ -186,9 +191,9 @@ func (i *FileHandleToInode) ReleaseByHandle(fh FileHandleId) *FileHandle {
 
 	fhHandle.counter--
 	if fhHandle.counter <= 0 {
-		if fhHandle.asyncFlushPending {
-			// Handle stays in fhMap so rename/unlink can still find it
-			// via FindFileHandle during the background drain.
+		if fhHandle.asyncFlushPending || fhHandle.wfs.option.SSES3CSIWrite {
+			// Keep the zero-count handle visible until its deferred flush or
+			// synchronous SSE rollback finishes. Acquires must wait and retry.
 			return fhHandle
 		}
 		// Fence before a reopen can see the inode without this handle.

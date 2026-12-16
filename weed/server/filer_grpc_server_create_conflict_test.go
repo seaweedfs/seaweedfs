@@ -452,7 +452,7 @@ func TestCreateOfTheRootInTransactionAnnouncesNothing(t *testing.T) {
 	// a stamp the request carries is not one CreateEntry took
 	root := &filer.Entry{FullPath: "/", Attr: filer.Attr{Mode: os.ModeDir | 0755}, CommitTsNs: 1700000000000000000}
 
-	if err := a.createEntryInTransaction(context.Background(), req, root, filer.Root, a.filer.MaxFilenameLength); err != nil {
+	if _, err := a.createEntryInTransaction(context.Background(), req, root, filer.Root, a.filer.MaxFilenameLength); err != nil {
 		t.Fatalf("createEntryInTransaction: %v", err)
 	}
 	checkEvents(t, queue)
@@ -726,7 +726,7 @@ func TestExclusiveCreateInTransactionRefusesTheRemoteObjectItsLookupFound(t *tes
 		Remote:   &filer_pb.RemoteEntry{StorageName: "r1", RemoteSize: 3, RemoteMtime: 1700000000},
 	}
 
-	err := server.createEntryInTransaction(context.Background(), req, filer.FromPbEntry(req.Directory, req.Entry), found, server.filer.MaxFilenameLength)
+	_, err := server.createEntryInTransaction(context.Background(), req, filer.FromPbEntry(req.Directory, req.Entry), found, server.filer.MaxFilenameLength)
 
 	if !errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
 		t.Fatalf("exclusive create over the remote object: %v, want ErrEntryAlreadyExists", err)
@@ -791,7 +791,7 @@ func TestRefusedCreateInTransactionDeletesTheManifestsItWrote(t *testing.T) {
 			written.IsChunkManifest = true
 			newEntry.Chunks = append(slices.Clone(newEntry.Chunks), written, base.Chunks[0])
 
-			err := a.createEntryInTransaction(context.Background(), req, newEntry, base, a.filer.MaxFilenameLength)
+			_, err := a.createEntryInTransaction(context.Background(), req, newEntry, base, a.filer.MaxFilenameLength)
 
 			if err == nil {
 				t.Fatalf("createEntryInTransaction committed, want it refused")

@@ -46,7 +46,7 @@ func (f *Filer) deleteExpiredEntry(ctx context.Context, p util.FullPath) error {
 // commits the re-read and the delete share a transaction, so a replacement
 // written through another filer is kept.
 func (f *Filer) deleteIfExpired(ctx context.Context, p util.FullPath) (gone bool, err error) {
-	if !f.RefusesConflictingCommits(p) || ctx.Value(storeTransactionKey{}) != nil {
+	if !f.RefusesConflictingCommits(ctx, p) || ctx.Value(storeTransactionKey{}) != nil {
 		return f.deleteRowIfExpired(ctx, p)
 	}
 	txCtx, err := f.BeginTransaction(ctx)

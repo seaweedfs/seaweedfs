@@ -161,6 +161,14 @@ func SubscribeMetaEvents(ctx context.Context, mc *MetaCache, selfSignature int32
 			return filer.NewChunkStreamReaderFromLookup(context.Background(), lookupFn, chunks), nil
 		}
 	}
+	// A process that takes the mount over resumes from the position noted in
+	// the cache. Handled events of the subtree move it; on a quiet subtree
+	// only the stream's own resume position moves, on the markers the filer
+	// sends for the events it skipped and on the checkpoints of a log replay.
+	// So the follow notes that position when it ends: the successor resumes
+	// where a reconnect of this process would have, not at the subtree's last
+	// event, which can be days of log files back.
+	defer func() { mc.NoteSubscribedTsNs(metadataFollowOption.StartTsNs) }()
 	follow := func() error {
 		attemptCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
