@@ -1764,10 +1764,22 @@ func TestUpdateLocalEntryReleasesTheObjectOfADeletedEntry(t *testing.T) {
 		}
 	})
 
+	t.Run("the same bytes restamped by the remote's write-back are deleted", func(t *testing.T) {
+		// rclone serve s3 over Google Drive reports the time the object
+		// reached Drive, seconds after the upload the stamp read back
+		remote := remoteWith(`"e1"`, 200)
+		if err := stamp(remote, gone); err != nil {
+			t.Fatalf("err = %v, want nil", err)
+		}
+		if len(remote.deletes) != 1 || remote.deletes[0].Path != dest.Path {
+			t.Errorf("deletes = %v, want %s", remote.deletes, dest.Path)
+		}
+	})
+
 	t.Run("an object written over the key since is kept", func(t *testing.T) {
 		for name, remote := range map[string]*recordingRemote{
-			"newer":         remoteWith(`"e1"`, 200),
-			"other content": remoteWith(`"e2"`, 100),
+			"other content, newer": remoteWith(`"e2"`, 200),
+			"other content":        remoteWith(`"e2"`, 100),
 		} {
 			if err := stamp(remote, gone); err != nil {
 				t.Fatalf("%s: err = %v, want nil", name, err)
