@@ -147,3 +147,23 @@ func TestStreamRenameResponsesStampAboveEarlierEvents(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamRenameReportsSourceRevision(t *testing.T) {
+	store := newRenameTestStore()
+	store.entries["/a"] = newFileEntry("/a", 101)
+	store.entries["/a"].CommitTsNs = 77
+	stream, err := streamRename(t, store, "a", "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, resp := range stream.sent {
+		event := resp.EventNotification
+		if event.GetNewEntry().GetName() == "b" {
+			if event.GetOldEntry().GetCommitTsNs() != 77 || event.NewEntry.CommitTsNs <= 77 {
+				t.Fatalf("rename revisions %d -> %d", event.GetOldEntry().GetCommitTsNs(), event.NewEntry.CommitTsNs)
+			}
+			return
+		}
+	}
+	t.Fatal("missing destination event")
+}

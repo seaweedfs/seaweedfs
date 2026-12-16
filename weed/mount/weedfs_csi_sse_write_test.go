@@ -35,6 +35,7 @@ type csiSSETestFiler struct {
 	mu              sync.Mutex
 	entries         map[util.FullPath]*filer_pb.Entry
 	failLookup      atomic.Bool
+	refuseRollback  atomic.Bool
 	beforeLookup    func()
 	beforeRollback  func(*filer_pb.Entry)
 	beforeRename    func()
@@ -163,6 +164,9 @@ func (f *csiSSETestFiler) DeleteEntry(_ context.Context, r *filer_pb.DeleteEntry
 func (f *csiSSETestFiler) ObjectTransaction(_ context.Context, r *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.refuseRollback.Load() {
+		return nil, status.Error(codes.PermissionDenied, "conditional delete denied")
+	}
 	if len(r.Mutations) != 1 || len(r.GetCondition().GetClauses()) != 1 {
 		return nil, status.Error(codes.InvalidArgument, "expected a guarded delete")
 	}

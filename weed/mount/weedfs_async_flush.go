@@ -167,10 +167,19 @@ func (wfs *WFS) flushMetadataWithRetry(fh *FileHandle, dir, name string, fileFul
 	return err
 }
 
+// Stop admitting placeholder deletions before waiting. The interrupt
+// hook can run while FUSE is still delivering final releases.
+func (wfs *WFS) drainAsyncFlushes() {
+	wfs.pendingAsyncFlushMu.Lock()
+	wfs.sseRollbackClosed = true
+	wfs.pendingAsyncFlushMu.Unlock()
+	wfs.asyncFlushWg.Wait()
+}
+
 // WaitForAsyncFlush waits for all pending background flush work items to complete.
 // Called before unmount cleanup to ensure no data is lost.
 func (wfs *WFS) WaitForAsyncFlush() {
-	wfs.asyncFlushWg.Wait()
+	wfs.drainAsyncFlushes()
 	// Directory times waiting for their save go out before the mount does,
 	// unless the filer does not take them in time.
 	if wfs.dirTimes != nil {
