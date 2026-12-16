@@ -159,8 +159,12 @@ func (s *sseCSIStage) writeAt(ctx context.Context, data []byte, off int64) error
 func (s *sseCSIStage) readAt(ctx context.Context, b []byte, off int64) (int, error) {
 	n, err := s.data.ReadAt(b, off)
 	p := s.partial
-	if p == nil || n == 0 || err != nil && err != io.EOF {
+	if p == nil || n == 0 {
 		return n, err
+	}
+	// The counted bytes may include placeholders of unfetched clean pages.
+	if err != nil && err != io.EOF {
+		return 0, err
 	}
 	end := off + int64(n)
 	for i := p.first(off); i < len(p.chunks) && p.chunks[i].Offset < end; {

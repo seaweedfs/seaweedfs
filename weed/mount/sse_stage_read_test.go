@@ -131,3 +131,20 @@ func TestIncrementalSSES3EmptyEdit(t *testing.T) {
 		t.Fatalf("negative offset: %v", err)
 	}
 }
+
+func TestIncrementalSSES3DamagedStagePage(t *testing.T) {
+	w, _, g := newCSISSES3TestMount(t)
+	const page = sseStagePageSize
+	s := &sseCSIStage{data: sseStageFile{dir: t.TempDir()}, base: &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{Size: page}, {Offset: page, Size: page}}}, baseSize: 2 * page}
+	defer s.data.close()
+	s.startRanges(w.option.SSES3Reader, "/buckets/b/pvc1/not-needed")
+	if err := s.writeAt(t.Context(), make([]byte, page), page); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.data.file.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.readAt(t.Context(), make([]byte, 2*page), 0); n != 0 || err != io.ErrUnexpectedEOF || g.getCalls.Load() != 0 {
+		t.Fatalf("read over a damaged staged page: %d, %v, GETs %d", n, err, g.getCalls.Load())
+	}
+}
