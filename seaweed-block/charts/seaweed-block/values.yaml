@@ -169,7 +169,7 @@ blockNodes:
     frontendIP: ""
     frontendNetworkClass: management_lan
     dataPort: 19101
-    ctrlPort: 19102
+    controlPort: 19102
     poolID: pool-a
     totalBytes: 1073741824
     freeBytes: 1073741824
@@ -306,6 +306,14 @@ csiNode:
   # Host directory for the node's records of staged volumes. It must persist
   # across plugin restarts (a hostPath, never an emptyDir).
   stateDir: /var/lib/sw-block-csi
+  # An init container attempts to load iscsi_tcp, nvme_tcp, nvme_rdma,
+  # dm_multipath and scsi_dh_alua on each node; a load that fails is ignored,
+  # so this does not guarantee that a module is loaded. Turning it off
+  # requires the modules a node uses, nvme_core among them for NVMe, to be
+  # loaded on the host by other means: the plugin container does not mount
+  # /lib/modules and cannot load them. Without nvme_core loaded the plugin
+  # cannot read the native NVMe multipath mode, and a stage with several NVMe
+  # portals is refused.
   loadKernelModules: true
   # Refused with storageClass.replicationFactor > 1: unplanned failover may
   # lose completed unflushed writes silently.

@@ -147,7 +147,7 @@ DEV=$(for b in /sys/block/nvme*; do [ "$(cat "$b/device/subsysnqn" 2>/dev/null)"
 echo "$DEV"; lsblk -o NAME,SIZE,MODEL,FSTYPE "$DEV"   # must be one 256M SeaweedFS disk, with no FSTYPE
 [ -b "$DEV" ] && META=$(lsblk -no FSTYPE,PTTYPE -- "$DEV") && [ -z "$(printf %s "$META" | tr -d '[:space:]')" ] && sudo mkfs.ext4 "$DEV" &&
   sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1 &&
-  echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt >/dev/null && sync && echo 'hello.txt written'
+  echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt >/dev/null && sudo sync /mnt/v1/hello.txt /mnt/v1 && echo 'hello.txt written'
 ```
 
 It prints `hello.txt written` only when every step passed; if it does not, stop here. After `sync` the file is on
@@ -160,8 +160,8 @@ the host's local disk. It is not in SeaweedFS until the next checkpoint or snaps
 ./sw-block ops chunk snapshots --master 127.0.0.1:9180 --volume v1 --chunk-filer 127.0.0.1:18888
 ```
 
-The list is a JSON array with one entry per snapshot; it now holds `first`. The snapshot holds every write the disk
-had acknowledged, `hello.txt` included.
+The list is a JSON array with one entry per snapshot; it now holds `first`. The snapshot holds what the disk held
+when it was taken, `hello.txt` included: the `sync` of step 5 had flushed it.
 
 **7. Stop.** Unmount and detach the disk first (else the kernel retries a stopped target for 3 minutes), then press
 Ctrl-C in terminal 1:
@@ -208,7 +208,9 @@ flowchart LR
 1. The guest's write goes to `blockvolume`, which records it in its **write-ahead log (WAL)**: a log on the local
    disk that is written first, so that after a crash the write can be replayed.
 2. `fsync` completes once the data is synced to the local disk. In the background, logged writes are applied to the
-   data file.
+   data file. Guest `fsync` latency depends on that disk's sync latency when writes need syncing: put the volume's
+   local data on low-latency local storage (NVMe or equivalent). See
+   [where to put the durable root](docs/standalone-deployment.md#durable-root-storage).
 3. A checkpoint uploads every 4 MiB chunk that changed since the previous one, then records the new image in
    SeaweedFS. Only a confirmed checkpoint counts if the host is lost.
 4. Snapshots share the chunks they have in common. A restore makes a new volume from a snapshot. It serves at once
