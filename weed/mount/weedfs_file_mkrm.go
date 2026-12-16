@@ -428,7 +428,7 @@ func (wfs *WFS) Unlink(cancel <-chan struct{}, header *fuse.InHeader, name strin
 	// takes the handle with it.
 	markDeleted, unlockHandle, openHandle := wfs.lockHandleForDelete(markedInode)
 	if wfs.option.SSES3Incremental {
-		if err := openHandle.materializeBeforeDelete(context.Background()); err != nil {
+		if err := openHandle.materializeBeforeDelete(ctx); err != nil {
 			unlockHandle()
 			return csiEncryptedWriteError(err)
 		}
@@ -706,12 +706,40 @@ func (fh *FileHandle) materializeBeforeDelete(ctx context.Context) error {
 	if fh == nil {
 		return nil
 	}
-	fh.entryLock.Lock()
-	defer fh.entryLock.Unlock()
-	if err := fh.sseStage.materialize(ctx); !sseRevisionGone(err) {
+	stage := fh.sseStage
+	load := func() error {
+		fh.entryLock.Lock()
+		defer fh.entryLock.Unlock()
+		return stage.materialize(ctx)
+	}
+	if err := load(); !sseRevisionGone(err) {
 		return err
 	}
-	return nil
+	// A peer replacement has already made the original bytes unavailable.
+	// Our own delayed commit, however, still contains every clean range.
+	if stage.uploadID == "" && len(stage.priorIDs) == 0 {
+		return nil
+	}
+	ack, _, err := fh.wfs.lookupFilerEntry(ctx, fh.FullPath())
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !fh.wfs.rebaseOnPriorCSIPublication(fh, stage, ack) {
+		if stage.uploadID == "" || ack.GetAttributes().GetInode() != stage.baseInode ||
+			string(ack.Extended[s3_constants.MountSSES3UploadKey]) != stage.uploadID {
+			return nil
+		}
+		if !hasCSIUploadDigest(ack) || stage.resize != nil || filer.FileSize(ack) != stage.publicationSize() {
+			return filer_pb.ErrPreconditionFailed
+		}
+		fh.entryLock.Lock()
+		stage.partial.etag, stage.partial.remoteSize = sseObjectETag(ack), int64(filer.FileSize(ack))
+		fh.entryLock.Unlock()
+	}
+	return load()
 }
 
 // handleDeleted reads the unlink mark under the handle's lock, which Unlink

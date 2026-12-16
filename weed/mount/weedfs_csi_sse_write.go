@@ -134,6 +134,14 @@ func (wfs *WFS) abortCSIStageLocked(ctx context.Context, fh *FileHandle, status 
 	}
 	fh.sseStage = nil
 	fh.entryLock.Unlock()
+	// A previously sent POST can still win if the base is unchanged or
+	// the lookup failed. Never charge the unsent suffix of the failed edit.
+	if stage.acceptedETag == "" && stage.priorSize > stage.baseSize &&
+		(err != nil && !errors.Is(err, filer_pb.ErrNotFound) ||
+			latest.GetAttributes().GetInode() == stage.baseInode && latest.GetCommitTsNs() == stage.base.CommitTsNs) {
+		wfs.settleSSEQuota(stage.chargedQuota, int64(stage.priorSize-stage.baseSize))
+		stage.chargedQuota = 0
+	}
 	wfs.finishCSIStage(stage, stage.acceptedETag != "")
 	if restored != original {
 		path := fh.FullPath()
@@ -475,6 +483,26 @@ func (s *sseCSIStage) keepAcknowledgedMtime(live, acked *filer_pb.Entry) {
 // publishCSIStage sends a read-only view. The caller holds lockFlushTarget
 // until the gateway result has been applied to the handle.
 func (wfs *WFS) publishCSIStage(ctx context.Context, fh *FileHandle, path util.FullPath, stage *sseCSIStage) (string, error) {
+	etag, err := wfs.sendCSIStage(ctx, fh, path, stage)
+	var apiErr smithy.APIError
+	var respErr *smithyhttp.ResponseError
+	if stage.partial == nil || !errors.As(err, &respErr) || respErr.HTTPStatusCode() != http.StatusPreconditionFailed ||
+		!errors.As(err, &apiErr) || apiErr.ErrorCode() != s3_constants.MountSSES3FullRequired {
+		return etag, err
+	}
+	// A TTL now forbids reuse. This particular refusal rules out a commit.
+	// Retry once, still conditional on the same inode, revision and ETag.
+	stage.uploadID = ""
+	fh.entryLock.Lock()
+	err = stage.materialize(ctx)
+	fh.entryLock.Unlock()
+	if err != nil {
+		return "", err
+	}
+	return wfs.sendCSIStage(ctx, fh, path, stage)
+}
+
+func (wfs *WFS) sendCSIStage(ctx context.Context, fh *FileHandle, path util.FullPath, stage *sseCSIStage) (string, error) {
 	ranges, size := stage.planRanges()
 	var source io.ReaderAt = &stage.data
 	if stage.partial != nil {
