@@ -284,7 +284,7 @@ func TestSetstatSizeClearsMd5(t *testing.T) {
 			t.Fatalf("setstat size %d: %v", size, err)
 		}
 		got := fake.lastUpdate.Entry.Attributes
-		_, etag := fake.lastUpdate.Entry.Extended[s3_constants.ExtETagKey]
+		etag := string(fake.lastUpdate.Entry.Extended[s3_constants.ExtETagKey]) == "abcd"
 		if got.FileSize != size || (len(got.Md5) > 0) != keep || etag != keep {
 			t.Errorf("setstat size %d: FileSize=%d Md5=%x S3 ETag kept=%v, want both kept=%v", size, got.FileSize, got.Md5, etag, keep)
 		}

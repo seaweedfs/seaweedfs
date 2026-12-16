@@ -162,6 +162,9 @@ type PolicyContext struct {
 	// Subject is the caller's OIDC subject, matched against subject patterns
 	// written before issuer scoping once it is shown to hash to the principal.
 	Subject string
+	// IdentityPolicy judges an action on a resource under the IAM policies
+	// attached to the caller and its groups; nil when none can apply.
+	IdentityPolicy func(action, resource string, ctx *PolicyContext) (allowed, denied bool)
 }
 
 // CheckPermissionWithContext checks permission with optional resource and condition context.
@@ -192,7 +195,9 @@ func CheckTableOrBucketPermission(operation, principal, resourceOwner, resourceP
 		return true
 	}
 	if matchesDenyStatement(operation, principal, resourcePolicy, resourceARN, ctx) ||
-		matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) {
+		matchesDenyStatement(operation, principal, bucketPolicy, bucketARN, ctx) ||
+		identityPolicyDenies(operation, resourceARN, ctx) ||
+		identityPolicyDenies(operation, bucketARN, ctx) {
 		return false
 	}
 	// Each side fails closed when its owner is unknown, matching
@@ -353,7 +358,25 @@ func statementActions(spec interface{}) []string {
 // request. The admin account is exempt, matching CheckPermissionWithContext.
 func deniedByPolicy(operation, principal, resourcePolicy, resourceARN string, ctx *PolicyContext) bool {
 	return (principal != s3_constants.AccountAdminId || !adminCaller(operation, ctx)) &&
-		matchesDenyStatement(operation, principal, resourcePolicy, resourceARN, ctx)
+		(matchesDenyStatement(operation, principal, resourcePolicy, resourceARN, ctx) ||
+			identityPolicyDenies(operation, resourceARN, ctx))
+}
+
+// identityPolicy is the verdict of the caller's attached IAM policies on
+// operation against resourceARN.
+func identityPolicy(operation, resourceARN string, ctx *PolicyContext) (allowed, denied bool) {
+	if ctx == nil || ctx.IdentityPolicy == nil || resourceARN == "" {
+		return false, false
+	}
+	if !strings.Contains(operation, ":") {
+		operation = "s3tables:" + operation
+	}
+	return ctx.IdentityPolicy(operation, resourceARN, ctx)
+}
+
+func identityPolicyDenies(operation, resourceARN string, ctx *PolicyContext) bool {
+	_, denied := identityPolicy(operation, resourceARN, ctx)
+	return denied
 }
 
 // adminCaller reports whether the admin principal bypass applies. Trusted
@@ -408,13 +431,17 @@ func checkPermission(operation, principal, owner, resourcePolicy, resourceARN st
 	if matchesDenyStatement(operation, principal, resourcePolicy, resourceARN, ctx) {
 		return false
 	}
+	iamAllowed, iamDenied := identityPolicy(operation, resourceARN, ctx)
+	if iamDenied {
+		return false
+	}
 
 	// Owner always has permission.
 	if principal == owner || matchesLegacySubject(owner, principal, ctx) {
 		return true
 	}
 
-	if hasIdentityPermission(operation, ctx) {
+	if iamAllowed || hasIdentityPermission(operation, ctx) {
 		return true
 	}
 

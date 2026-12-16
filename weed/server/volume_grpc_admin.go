@@ -511,6 +511,7 @@ func (vs *VolumeServer) VolumeStatus(ctx context.Context, req *volume_server_pb.
 	resp.VolumeSize = uint64(volumeSize)
 	resp.FileCount = v.FileCount()
 	resp.FileDeletedCount = v.DeletedCount()
+	resp.LastReadAtSecond, resp.ReadsCountedSinceSecond = v.ReadStats()
 
 	return resp, nil
 }

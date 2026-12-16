@@ -39,7 +39,7 @@ func (fh *FileHandle) readFromChunksWithContext(ctx context.Context, buff []byte
 		if offset < 0 {
 			return 0, 0, errors.New("invalid read offset")
 		}
-		n, err := fh.sseStage.data.ReadAt(buff, offset)
+		n, err := fh.sseStage.readAt(ctx, buff, offset)
 		if n > 0 && err == io.EOF {
 			err = nil
 		}

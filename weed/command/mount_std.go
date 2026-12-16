@@ -336,6 +336,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	seaweedFileSystem := buildSeaweedFileSystem(option, fileSystemParams{
 		sseS3Reader:      sseReader,
 		sseS3CSIWrite:    sseWrite,
+		sseS3Incremental: option.sseS3Incremental != nil && *option.sseS3Incremental,
 		eagerFilerCreate: sseWrite,
 		dir:              dir,
 		mountRoot:        mountRoot,
@@ -460,6 +461,9 @@ func checkIdmap(goos string, idmap, defaultPermissions bool) error {
 
 func checkSSES3Write(goos string, option *MountOptions) error {
 	if option.sseS3Write == nil || !*option.sseS3Write {
+		if option.sseS3Incremental != nil && *option.sseS3Incremental {
+			return fmt.Errorf("-sseS3Write.incremental requires -sseS3Write")
+		}
 		return nil
 	}
 	switch {

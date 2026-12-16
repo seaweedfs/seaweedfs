@@ -78,6 +78,9 @@ func NewServer(filerClient FilerClient, authenticator S3Authenticator) *Server {
 	if authenticator != nil {
 		manager.SetDefaultAllow(authenticator.DefaultAllow())
 	}
+	if evaluator, ok := authenticator.(s3tables.IAMPolicyEvaluator); ok {
+		manager.SetIAMPolicyEvaluator(evaluator)
+	}
 	internal := s3tables.NewManager()
 	internal.SetTrusted(true)
 	return &Server{
@@ -198,6 +201,7 @@ func (s *Server) authEnabled() bool {
 // signing key, and the catalog is read on its behalf by the trusted manager.
 func (s *Server) Auth(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(s3tables.WithCaller(r.Context(), r))
 		if s.hasClusterToken(r) {
 			r = r.WithContext(withTrustedCaller(r.Context()))
 			if r.Header.Get("Authorization") == "" && r.Header.Get("x-api-key") == "" {

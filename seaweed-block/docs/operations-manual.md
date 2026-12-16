@@ -306,10 +306,10 @@ retains the earlier isolation guidance.
 
 1. **Get the repository at the release tag, then the binaries.** The repository holds the units in `deploy/`. The
    binaries are `blockmaster`, `blockvolume` and `sw-block`, all three from the same release. `TAG` is the release,
-   for example `v1.1.3`. Download the release tarball and check it:
+   for example `v1.1.4`. Download the release tarball and check it:
 
    ```sh
-   TAG=v1.1.3
+   TAG=v1.1.4
    git clone --depth 1 --branch seaweed-block/$TAG https://github.com/seaweedfs/seaweedfs && cd seaweedfs/seaweed-block   # git's detached-HEAD note here is expected
    curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/sw-block-$TAG-linux-amd64.tar.gz
    curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/SHA256SUMS

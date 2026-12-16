@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
@@ -54,8 +55,11 @@ func TestCSISSEFlushRecovery(t *testing.T) {
 				if fh.hasDirtySSEStage() || fh.entry.Entry.Attributes.FileSize != before.Attributes.FileSize {
 					t.Fatal("a concurrent reopen would see abandoned staged data")
 				}
+				if got := f.stored(path); got == nil || got.Attributes.FileSize != before.Attributes.FileSize || got.CommitTsNs != before.CommitTsNs {
+					t.Fatal("empty create changed before the last close")
+				}
 				w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
-				if got := f.stored(path); got.Attributes.FileSize != before.Attributes.FileSize || got.CommitTsNs != before.CommitTsNs || g.postCalls.Load() != 0 {
+				if f.stored(path) != nil || f.deletes != 1 || g.postCalls.Load() != 0 {
 					t.Fatal("partial file was published")
 				}
 				return
@@ -280,6 +284,14 @@ func (f *csiSSETestFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 		f.mu.Unlock()
 		return fmt.Errorf("%s not found: %w", oldPath, filer_pb.ErrNotFound)
 	}
+	if target := f.entries[newPath]; moved.IsDirectory && target != nil && !target.IsDirectory {
+		f.mu.Unlock()
+		return fmt.Errorf("%s is not directory", newPath)
+	}
+	sourceRevision := moved.CommitTsNs
+	if f.logTs < sourceRevision {
+		f.logTs = sourceRevision
+	}
 	moved = proto.Clone(moved).(*filer_pb.Entry)
 	moved.Name = r.NewName
 	moved.CommitTsNs = f.nextTsLocked()
@@ -289,7 +301,7 @@ func (f *csiSSETestFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 	if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
 		Directory: r.OldDirectory,
 		EventNotification: &filer_pb.EventNotification{
-			OldEntry:      &filer_pb.Entry{Name: r.OldName},
+			OldEntry:      &filer_pb.Entry{Name: r.OldName, CommitTsNs: sourceRevision},
 			NewEntry:      proto.Clone(moved).(*filer_pb.Entry),
 			NewParentPath: r.NewDirectory,
 		},
@@ -556,7 +568,8 @@ func checkCSILatePublicationQuota(t *testing.T, resize bool) {
 }
 
 func TestCSISSELostShrinkKeepsEarlierUploadCharged(t *testing.T) {
-	// Each close charges the 3 bytes the unconfirmed upload sent, not the
+	// Only a successful rollback rules out a late commit. Otherwise keep
+	// the 3 bytes the unconfirmed upload sent charged, excluding the
 	// 3 bytes appended after it that no request carried.
 	for name, afterAppend := range map[string]func(*testing.T, *WFS, *csiSSETestFiler, *fakeSSES3Gateway, *FileHandle){
 		"lost shrink": func(t *testing.T, w *WFS, f *csiSSETestFiler, g *fakeSSES3Gateway, fh *FileHandle) {
@@ -573,31 +586,49 @@ func TestCSISSELostShrinkKeepsEarlierUploadCharged(t *testing.T) {
 			g.mu.Unlock()
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			w, f, g, fh, in := newSSEHandle(t)
-			w.option.Quota = 32
-			if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
-				t.Fatal(st)
-			}
-			g.mu.Lock()
-			g.failPUT = http.StatusServiceUnavailable
-			g.mu.Unlock()
-			if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st == fuse.OK || len(fh.sseStage.priorIDs) != 1 {
-				t.Fatalf("flush = %v, unconfirmed publication not remembered", st)
-			}
-			in.Offset = 3
-			if _, st := w.Write(nil, &in, []byte("def")); st != fuse.OK {
-				t.Fatal(st)
-			}
-			afterAppend(t, w, f, g, fh)
-			w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
-			w.quotaMu.Lock()
-			pending, published := w.ssePendingQuota, w.ssePublishedQuota
-			w.quotaMu.Unlock()
-			if pending != 0 || published != 3 {
-				t.Fatalf("pending %d, published %d: want 0 and the earlier upload's 3 bytes", pending, published)
-			}
-		})
+		for _, refused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/refuseRollback=%t", name, refused), func(t *testing.T) {
+				w, f, g, fh, in := newSSEHandle(t)
+				w.option.Quota = 32
+				if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+					t.Fatal(st)
+				}
+				g.mu.Lock()
+				g.failPUT = http.StatusServiceUnavailable
+				g.mu.Unlock()
+				if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st == fuse.OK || len(fh.sseStage.priorIDs) != 1 {
+					t.Fatalf("flush = %v, unconfirmed publication not remembered", st)
+				}
+				in.Offset = 3
+				if _, st := w.Write(nil, &in, []byte("def")); st != fuse.OK {
+					t.Fatal(st)
+				}
+				afterAppend(t, w, f, g, fh)
+				// Exercise both outcomes of the conditional delete with a
+				// known owner. A mount without an owner is covered separately.
+				w.lockClient = cluster.NewLockClient(w.option.GrpcDialOption, w.option.FilerAddresses[0])
+				w.lockClient.SetRing(w.option.FilerAddresses, 1)
+				path := fh.FullPath()
+				before := f.stored(path)
+				f.refuseRollback.Store(refused)
+				w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+				var want int64
+				if refused {
+					if !proto.Equal(before, f.stored(path)) || f.deletes != 0 {
+						t.Fatal("fell back to an unconditional delete")
+					}
+					want = 3
+				} else if f.stored(path) != nil || f.deletes != 1 {
+					t.Fatal("abandoned create was not rolled back")
+				}
+				w.quotaMu.Lock()
+				pending, published := w.ssePendingQuota, w.ssePublishedQuota
+				w.quotaMu.Unlock()
+				if pending != 0 || published != want {
+					t.Fatalf("pending %d, published %d: want 0 and %d", pending, published, want)
+				}
+			})
+		}
 	}
 }
 
@@ -785,5 +816,96 @@ func TestCSISSEAcceptedStageAdoptsOwnerFromReadback(t *testing.T) {
 	}
 	if st := sync(); st != fuse.OK {
 		t.Fatal(st)
+	}
+}
+
+func TestCSISSERenameFirstWriteRollback(t *testing.T) {
+	for _, scenario := range []string{"denied", "quota", "intentional empty", "replaced before rename", "replaced at delete"} {
+		t.Run(scenario, func(t *testing.T) {
+			w, f, g, fh, in := newSSEHandle(t)
+			old := fh.FullPath()
+			original := f.stored(old)
+			if scenario == "replaced before rename" {
+				f.beforeRename = func() {
+					peer := f.stored(old)
+					peer.CommitTsNs++
+					f.put(old, peer)
+				}
+			}
+			if st := renameWithFlags(w, 1, "stage", "renamed", 0); st != fuse.OK {
+				t.Fatal(st)
+			}
+			dst := fh.FullPath()
+			moved := f.stored(dst)
+			if dst == old || moved == nil || f.stored(old) != nil {
+				t.Fatal("rename did not move the placeholder")
+			}
+			// Reuse the old name, including the original inode and metadata.
+			original.CommitTsNs = moved.CommitTsNs + 1
+			f.put(old, original)
+			if scenario != "intentional empty" {
+				if scenario == "denied" {
+					g.mu.Lock()
+					g.failPUT = http.StatusForbidden
+					g.mu.Unlock()
+					if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+						t.Fatal(st)
+					}
+					if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.EACCES {
+						t.Fatalf("publication: %v", st)
+					}
+				} else {
+					w.option.Quota = 1
+					if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.Status(syscall.ENOSPC) {
+						t.Fatalf("staging: %v", st)
+					}
+				}
+			}
+			if scenario == "replaced at delete" {
+				f.beforeRollback = func(entry *filer_pb.Entry) { entry.CommitTsNs++ }
+				moved.CommitTsNs++
+			}
+			w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+			if !proto.Equal(f.stored(old), original) {
+				t.Fatal("touched the reused old name")
+			}
+			if scenario == "denied" || scenario == "quota" {
+				if f.stored(dst) != nil || f.deletes != 1 {
+					t.Fatal("abandoned renamed placeholder")
+				}
+			} else if !proto.Equal(f.stored(dst), moved) || f.deletes != 0 {
+				t.Fatal("changed an intentional empty file or a replacement")
+			}
+		})
+	}
+}
+
+func TestCSISSEUnconfirmedFirstUploadKeepsQuotaWithoutOwner(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	w.option.Quota = 4
+	path := fh.FullPath()
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	g.delayCommit.Store(true)
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.EIO {
+		t.Fatalf("unconfirmed upload: %v", st)
+	}
+	g.mu.Lock()
+	commit := g.commitLater
+	g.failPUT = http.StatusTooManyRequests
+	g.mu.Unlock()
+	if commit == nil {
+		t.Fatal("missing deferred commit")
+	}
+	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	if f.deletes != 0 || f.stored(path) == nil || !w.isOverQuotaAfter(2) {
+		t.Fatal("rolled back or refunded an upload without a known owner")
+	}
+	// Model a previous owner finishing a checked transaction after the
+	// reply from a different owner. A local delete cannot rule that out.
+	commit()
+	if f.stored(path).GetAttributes().GetFileSize() != 3 || !w.isOverQuotaAfter(2) || w.isOverQuotaAfter(1) {
+		t.Fatalf("late upload lost its charge: pending %d, published %d", w.ssePendingQuota, w.ssePublishedQuota)
 	}
 }

@@ -55,6 +55,7 @@ func (store *PostgresStore) initialize(createTable, upsertQuery string, enableUp
 		UpsertQueryTemplate:    upsertQuery,
 	}
 	store.SqlGenerator = gen
+	RefuseConflictsOnRequest(&store.AbstractSqlStore)
 
 	if err = conn.Open(&store.AbstractSqlStore); err != nil {
 		return err

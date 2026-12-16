@@ -109,3 +109,24 @@ func TestCreateEntry_OverwriteReadOnlyFile(t *testing.T) {
 		t.Errorf("expected 0400 after update event, got %o", fi.Mode().Perm())
 	}
 }
+
+func TestLocalSinkGrownInlineFile(t *testing.T) {
+	sink := &LocalSink{Dir: t.TempDir()}
+	sink.SetSourceFiler(&source.FilerSource{})
+	entry := &filer_pb.Entry{
+		Name:       "file",
+		Content:    []byte("abc"),
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 6},
+	}
+	key := filepath.Join(sink.Dir, entry.Name)
+	if err := sink.CreateEntry(key, entry, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "abc\x00\x00\x00"; string(got) != want {
+		t.Fatalf("backup = %q, want %q", got, want)
+	}
+}

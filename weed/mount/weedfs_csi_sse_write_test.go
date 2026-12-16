@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/mount_write"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/server/constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -35,6 +36,7 @@ type csiSSETestFiler struct {
 	mu              sync.Mutex
 	entries         map[util.FullPath]*filer_pb.Entry
 	failLookup      atomic.Bool
+	refuseRollback  atomic.Bool
 	beforeLookup    func()
 	beforeRollback  func(*filer_pb.Entry)
 	beforeRename    func()
@@ -163,6 +165,9 @@ func (f *csiSSETestFiler) DeleteEntry(_ context.Context, r *filer_pb.DeleteEntry
 func (f *csiSSETestFiler) ObjectTransaction(_ context.Context, r *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.refuseRollback.Load() {
+		return nil, status.Error(codes.PermissionDenied, "conditional delete denied")
+	}
 	if len(r.Mutations) != 1 || len(r.GetCondition().GetClauses()) != 1 {
 		return nil, status.Error(codes.InvalidArgument, "expected a guarded delete")
 	}
@@ -215,6 +220,7 @@ type fakeSSES3Gateway struct {
 	onRefusal   func()
 	loseReply   atomic.Bool
 	dropReply   atomic.Bool
+	cutBody     atomic.Bool
 	delayCommit atomic.Bool
 	commitLater func()
 	failRefresh atomic.Bool
@@ -223,8 +229,41 @@ type fakeSSES3Gateway struct {
 	blockHit    chan struct{}
 	calls       atomic.Int32
 	getCalls    atomic.Int32
+	getBytes    atomic.Int64
+	chunkID     atomic.Uint64
+	denyGET     atomic.Bool
+	requireFull atomic.Bool
 	postCalls   atomic.Int32
 	postBytes   atomic.Int64
+}
+
+// splitUpload models a 64 KiB initial layout and a gateway that writes
+// each replacement in chunks up to 4 MiB. Retained chunks keep their IDs.
+func (g *fakeSSES3Gateway) splitUpload(base []*filer_pb.FileChunk, ranges mount_write.Ranges, size int64) []*filer_pb.FileChunk {
+	split := int64(4 << 20)
+	if len(ranges) == 0 {
+		base = nil
+		ranges = mount_write.Ranges{{Start: 0, End: size}}
+		split = sseStagePageSize
+	}
+	var chunks []*filer_pb.FileChunk
+	for _, r := range ranges {
+		for len(base) > 0 && base[0].Offset < r.Start {
+			chunks = append(chunks, base[0])
+			base = base[1:]
+		}
+		for len(base) > 0 && base[0].Offset < r.End {
+			base = base[1:]
+		}
+		for off := r.Start; off < r.End; off += split {
+			chunks = append(chunks, &filer_pb.FileChunk{
+				FileId: fmt.Sprintf("1,%x00000001", g.chunkID.Add(1)), Offset: off,
+				Size:    uint64(min(split, r.End-off)),
+				SseType: filer_pb.SSEType_SSE_S3, SseMetadata: []byte("wrapped"),
+			})
+		}
+	}
+	return append(chunks, base...)
 }
 
 func (g *fakeSSES3Gateway) cryptCTR(iv, src []byte) []byte {
@@ -284,6 +323,10 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 		switch r.Method {
 		case http.MethodGet:
 			g.getCalls.Add(1)
+			if g.denyGET.Load() {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			g.mu.Lock()
 			obj, ok := g.objects[key]
 			g.mu.Unlock()
@@ -312,13 +355,15 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(plain)))
 					w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
 					w.WriteHeader(http.StatusPartialContent)
-					_, _ = w.Write(slice)
+					n, _ := w.Write(slice)
+					g.getBytes.Add(int64(n))
 					return
 				}
 			}
 			w.Header().Set("Content-Length", strconv.Itoa(len(plain)))
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(plain)
+			n, _ := w.Write(plain)
+			g.getBytes.Add(int64(n))
 		case http.MethodPost:
 			g.postCalls.Add(1)
 			g.mu.Lock()
@@ -335,15 +380,25 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 				}
 				return
 			}
+			if g.cutBody.Swap(false) {
+				n, err := io.CopyN(io.Discard, r.Body, r.ContentLength/2)
+				if err != nil || n == 0 || n == r.ContentLength {
+					t.Errorf("interrupt POST at %d/%d: %v", n, r.ContentLength, err)
+				}
+				g.postBytes.Add(n)
+				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					conn.Close()
+				} else {
+					t.Error(err)
+				}
+				return
+			}
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
 			g.postBytes.Add(int64(len(body)))
-			sum := md5.Sum(body)
-			hexMD5 := hex.EncodeToString(sum[:])
-			quotedETag := `"` + hexMD5 + `"`
 
 			base := fakeFiler.stored(filerPath)
 			if base == nil {
@@ -362,6 +417,31 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 				_, _ = w.Write([]byte(`<Error><Code>PreconditionFailed</Code></Error>`))
 				return
 			}
+			// Count only bytes received over HTTP. Apply the transmitted ranges
+			// to the last stored plaintext independently of the mount's stage.
+			wire := q.Get(s3_constants.MountSSES3RangesQuery)
+			var rs mount_write.Ranges
+			if wire != "" && wire != s3_constants.MountSSES3Full {
+				if g.requireFull.Load() {
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = w.Write([]byte("<Error><Code>MountFullUploadRequired</Code></Error>"))
+					return
+				}
+				rs = mount_write.Parse(wire, int64(len(body)), base)
+				old, ok := g.decrypted(key)
+				if !ok || rs == nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				data := make([]byte, max(int64(len(old)), rs[len(rs)-1].End))
+				copy(data, old)
+				for _, r := range rs {
+					n := copy(data[r.Start:r.End], body)
+					body = body[n:]
+				}
+				body = data
+			}
 			next := proto.Clone(base).(*filer_pb.Entry)
 			next.CommitTsNs++
 			if next.Attributes == nil {
@@ -378,7 +458,6 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 				}}
 			}
 			next.Attributes.FileSize = uint64(len(body))
-			next.Attributes.Md5 = sum[:]
 			next.Attributes.FileMode &^= 0o6000
 			next.Attributes.Mtime = time.Now().Unix()
 			next.Attributes.Ctime = next.Attributes.Mtime
@@ -393,9 +472,23 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 			if next.Extended == nil {
 				next.Extended = map[string][]byte{}
 			}
-			next.Extended[s3_constants.ExtETagKey] = []byte(hexMD5)
 			next.Extended[s3_constants.AmzServerSideEncryption] = []byte(s3_constants.SSEAlgorithmAES256)
 			next.Extended[s3_constants.MountSSES3UploadKey] = []byte(q.Get(s3_constants.MountSSES3UploadQuery))
+			if wire != "" {
+				next.Chunks = g.splitUpload(base.Chunks, rs, int64(len(body)))
+				next.Extended[s3_constants.MountSSES3LayoutKey] = mount_write.Layout(q.Get(s3_constants.MountSSES3CollectionQuery), next.Chunks)
+			}
+			var etag string
+			if rs != nil {
+				next.Attributes.Md5 = nil
+				etag = fmt.Sprintf("%s-%d", next.Extended[s3_constants.MountSSES3LayoutKey], len(next.Chunks))
+			} else {
+				sum := md5.Sum(body)
+				next.Attributes.Md5 = sum[:]
+				etag = hex.EncodeToString(sum[:])
+			}
+			next.Extended[s3_constants.ExtETagKey] = []byte(etag)
+			quotedETag := `"` + etag + `"`
 			iv := make([]byte, aes.BlockSize)
 			if _, err := rand.Read(iv); err != nil {
 				w.WriteHeader(http.StatusInternalServerError)

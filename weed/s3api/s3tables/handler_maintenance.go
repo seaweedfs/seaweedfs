@@ -347,7 +347,7 @@ func (h *S3TablesHandler) authorizeMaintenanceBucket(r *http.Request, filerClien
 		if err := json.Unmarshal(data, &bucketMetadata); err != nil {
 			return fmt.Errorf("failed to unmarshal bucket metadata: %w", err)
 		}
-		if bucketPolicy = policyFromEntry(entry); bucketPolicy == "" {
+		if bucketPolicy = policyFromEntry(entry); !h.readsBucketTags(r, bucketPolicy) {
 			return nil
 		}
 		bucketTags, err = tagsFromEntry(entry)
@@ -367,6 +367,7 @@ func (h *S3TablesHandler) authorizeMaintenanceBucket(r *http.Request, filerClien
 		TableBucketTags:  bucketTags,
 		ResourceTags:     bucketTags,
 		IdentityActions:  getIdentityActions(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		return authorizedBucket{}, NewAuthError(operation, principal, "not authorized to "+operation)
@@ -430,6 +431,7 @@ func (h *S3TablesHandler) authorizeMaintenanceTable(r *http.Request, filerClient
 		TableBucketTags:  bucketTags,
 		ResourceTags:     tableTags,
 		IdentityActions:  getIdentityActions(r),
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if deniedByPolicy(operation, principal, tablePolicy, tableARN, ctx) ||

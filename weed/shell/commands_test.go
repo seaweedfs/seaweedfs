@@ -48,7 +48,7 @@ func (s *fakeDiscoveryServer) ListClusterNodes(context.Context, *master_pb.ListC
 	return resp, nil
 }
 
-func startFakeDiscoveryMaster(t *testing.T, srv *fakeDiscoveryServer) string {
+func startFakeDiscoveryMaster(t *testing.T, srv master_pb.SeaweedServer) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

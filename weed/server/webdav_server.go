@@ -122,7 +122,8 @@ func (h basicAuthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type putOutcomeKey struct{}
 
 // putOutcome records whether the PUT replaced an existing entry (decided by
-// the create at open, or at Close for a file the open found), so the PUT
+// the create that stores the file at Close, or by the create at open when
+// Close stores nothing over it), so the PUT
 // can answer 204 instead of 201, and the ETag of what Close committed:
 // webdav.Handler takes the ETag from a Stat made before Close
 type putOutcome struct {
@@ -612,7 +613,10 @@ type WebDavFile struct {
 	info             *FileInfo // what OpenFile found, for DeadProps; nil for created files
 	created          bool      // this open created the entry, so a failed upload removes it
 	replacing        bool      // Close replaces the file this open found with entry
-	createdTsNs      int64     // commit stamp of that entry; a version another writer stored is kept
+	createdTsNs      int64     // commit stamp of that entry; a failed or cut-short upload keeps a version another writer stored since
+	// entry is what this open's create stored, and Close stores the upload
+	// with a create, as for a replace, so the last writer wins
+	createdEntry bool
 	// a file this open created or replaces, written front to back, is hashed
 	// as it is written, so its content MD5 can be stored; any other write
 	// leaves the MD5 unknown
@@ -829,12 +833,13 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		// the filer fills OldEntry under its path lock while writing, so the
 		// outcome matches what the write did even against racing writers: a
 		// PUT that landed on an entry answers 204, a fresh create answers 201
+		// unless the create at Close lands on another writer's file
 		if resp.GetMetadataEvent().GetEventNotification().GetOldEntry() != nil {
 			if outcome, ok := ctx.Value(putOutcomeKey{}).(*putOutcome); ok {
 				outcome.replaced = true
 			}
 		}
-		return &WebDavFile{
+		f := &WebDavFile{
 			fs:          fs,
 			name:        fullFilePath,
 			isDirectory: false,
@@ -842,7 +847,15 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			ctx:         ctx,
 			created:     true,
 			createdTsNs: resp.GetMetadataEvent().GetEventNotification().GetNewEntry().GetCommitTsNs(),
-		}, nil
+		}
+		// the upload goes into the entry this open created: looking the
+		// path up at the first write could pick up another writer's file and
+		// mix its chunks and size into this one
+		if stored := resp.GetMetadataEvent().GetEventNotification().GetNewEntry(); stored.GetName() == name && stored.GetAttributes() != nil && stored.GetCommitTsNs() != 0 {
+			f.entry = stored
+			f.createdEntry = true
+		}
+		return f, nil
 	}
 
 	fi, err := fs.stat(ctx, fullFilePath)
@@ -1171,10 +1184,12 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 				f.entry.Chunks = manifestedChunks
 			}
 
+			// a cut-short upload is kept only over its own placeholder
+			byCreate := f.replacing || f.createdEntry && f.keptOver == nil
 			// checked after the manifest uploads, so a lock taken during
 			// them still refuses the commit
 			err := f.fs.checkWritable(ctx, f.name)
-			if err == nil && f.replacing {
+			if err == nil && byCreate {
 				// the create below would bring back a folder deleted meanwhile
 				err = f.fs.checkParentDir(ctx, dir)
 			}
@@ -1187,7 +1202,15 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 				f.entry.Attributes.Mtime = putMtime(f.requestContext())
 				f.entry.Attributes.Md5 = f.contentMd5()
 
-				if f.replacing {
+				if byCreate {
+					if f.createdEntry {
+						// the placeholder's inode stays with it, even when
+						// it was moved away meanwhile: the filer derives a
+						// new one from the path and a later Crtime, and an
+						// entry still at the path keeps its own
+						f.entry.Attributes.Inode = 0
+						f.entry.Attributes.Crtime = max(time.Now().Unix(), f.entry.Attributes.Crtime+1)
+					}
 					// as the create at open would have: the filer decides
 					// under its path lock whether this replaced a file
 					resp, err := filer_pb.CreateEntryWithResponse(ctx, client, &filer_pb.CreateEntryRequest{
@@ -1203,7 +1226,9 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 						return fmt.Errorf("create %s: %w", f.name, err)
 					}
 					if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok {
-						outcome.replaced = resp.GetMetadataEvent().GetEventNotification().GetOldEntry() != nil
+						// storing over this open's own placeholder replaces nothing
+						old := resp.GetMetadataEvent().GetEventNotification().GetOldEntry()
+						outcome.replaced = old != nil && !(f.created && old.GetCommitTsNs() == f.createdTsNs)
 					}
 					return nil
 				}
@@ -1532,7 +1557,7 @@ func (f *WebDavFile) Stat() (os.FileInfo, error) {
 
 	glog.V(2).Infof("WebDavFile.Stat %v", f.name)
 
-	if f.replacing && f.entry != nil {
+	if (f.replacing || f.createdEntry) && f.entry != nil {
 		// what Close stores, whether or not the file it replaces is still there
 		return toFileInfo(util.FullPath(f.name), f.entry), nil
 	}

@@ -244,9 +244,23 @@ func sseObjectETag(entry *filer_pb.Entry) string {
 }
 
 func (r *SSES3Reader) readAt(ctx context.Context, fullPath, etag, version string, size int64, buf []byte, offset int64) (int64, error) {
+	body, n, err := r.openRange(ctx, fullPath, etag, version, size, offset, int64(len(buf)))
+	if err != nil || n == 0 {
+		return 0, err
+	}
+	defer body.Close()
+	if _, err := io.ReadFull(body, buf[:n]); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// openRange validates the response before any bytes enter a staging file.
+// The caller owns the body when the returned length is nonzero.
+func (r *SSES3Reader) openRange(ctx context.Context, fullPath, etag, version string, size, offset, length int64) (io.ReadCloser, int64, error) {
 	key, ok := strings.CutPrefix(fullPath, r.root)
 	if !ok || key == "" || key == "." || key == ".." || path.IsAbs(key) || path.Clean(key) != key || strings.HasPrefix(key, "../") {
-		return 0, errNativeSSERead
+		return nil, 0, errNativeSSERead
 	}
 	versionFile := false
 	if dir, name := path.Split(key); version != "" && name == "v_"+version {
@@ -255,18 +269,18 @@ func (r *SSES3Reader) readAt(ctx context.Context, fullPath, etag, version string
 		}
 	}
 	if !strings.HasPrefix(key, r.mountPrefix) {
-		return 0, errSSES3Permission
+		return nil, 0, errSSES3Permission
 	}
-	if offset < 0 || size < 0 {
-		return 0, errors.New("invalid S3 object range")
+	if offset < 0 || size < 0 || length < 0 {
+		return nil, 0, errors.New("invalid S3 object range")
 	}
-	if len(buf) == 0 {
-		return 0, nil
+	if length == 0 {
+		return nil, 0, nil
 	}
 	if offset >= size {
-		return 0, io.EOF
+		return nil, 0, io.EOF
 	}
-	n := min(int64(len(buf)), size-offset)
+	n := min(length, size-offset)
 	last := offset + n - 1
 	req := &s3.GetObjectInput{
 		Bucket: aws.String(r.bucket), Key: aws.String(key),
@@ -286,21 +300,18 @@ func (r *SSES3Reader) readAt(ctx context.Context, fullPath, etag, version string
 	}
 	if err != nil {
 		if isS3PermissionError(err) {
-			return 0, errSSES3Permission
+			return nil, 0, errSSES3Permission
 		}
-		return 0, err
+		return nil, 0, err
 	}
-	defer obj.Body.Close()
 	wantRange := fmt.Sprintf("bytes %d-%d/%d", offset, last, size)
 	if aws.ToString(obj.ContentRange) != wantRange || aws.ToInt64(obj.ContentLength) != n ||
 		aws.ToString(obj.ETag) != etag || obj.ServerSideEncryption != types.ServerSideEncryptionAes256 ||
 		(version != "" && aws.ToString(obj.VersionId) != version && (req.VersionId != nil || aws.ToString(obj.VersionId) != "")) {
-		return 0, errors.New("S3 response did not match the encrypted object range")
+		obj.Body.Close()
+		return nil, 0, errors.New("S3 response did not match the encrypted object range")
 	}
-	if _, err := io.ReadFull(obj.Body, buf[:n]); err != nil {
-		return 0, err
-	}
-	return n, nil
+	return obj.Body, n, nil
 }
 
 func isS3PermissionError(err error) bool {

@@ -228,6 +228,17 @@ func (c *FileChunk) GetFileIdString() string {
 	return ""
 }
 
+func (c *FileChunk) GetSourceFileIdString() string {
+	if c.SourceFileId != "" {
+		return c.SourceFileId
+	}
+	if c.SourceFid != nil {
+		c.SourceFileId = c.SourceFid.toFileIdString()
+		return c.SourceFileId
+	}
+	return ""
+}
+
 // FileIdsString lists chunks by file id only, for logging that must not print
 // per-chunk fields like CipherKey.
 func FileIdsString(chunks []*FileChunk) []string {
