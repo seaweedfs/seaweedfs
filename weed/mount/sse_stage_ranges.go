@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"sort"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/mount_write"
@@ -19,6 +20,12 @@ type sseStageRanges struct {
 	chunks     []*filer_pb.FileChunk
 	dirty      []bool
 	rebased    bool
+
+	// Parallel FUSE reads share one bounded lookahead window. It is never
+	// part of the upload plan. Do not hold this mutex during network I/O.
+	readMu            sync.Mutex
+	next, windowStart int64
+	window            []byte
 }
 
 func (s *sseCSIStage) startRanges(reader *SSES3Reader, path string) {
@@ -34,12 +41,45 @@ func (p *sseStageRanges) first(off int64) int {
 	})
 }
 
-func (p *sseStageRanges) fetch(ctx context.Context, b []byte, off int64) error {
-	n, err := p.reader.readAt(ctx, p.path, p.etag, "", p.remoteSize, b, off)
-	if err == nil && n != int64(len(b)) {
+func (p *sseStageRanges) fetch(ctx context.Context, b []byte, off, chunkEnd int64) error {
+	const maxWindow = 8 << 20
+	end := off + int64(len(b))
+	p.readMu.Lock()
+	if off >= p.windowStart && end <= p.windowStart+int64(len(p.window)) {
+		copy(b, p.window[off-p.windowStart:])
+		if end == p.windowStart+int64(len(p.window)) {
+			p.window = nil
+		}
+		p.next = end
+		p.readMu.Unlock()
+		return nil
+	}
+	// Wait for a second consecutive request. An isolated random read
+	// should not download the remainder of a multi-MiB chunk.
+	ahead := off != 0 && off == p.next && end < chunkEnd && len(b) >= 4096 && len(b) < maxWindow
+	p.readMu.Unlock()
+
+	dst := b
+	if ahead {
+		dst = make([]byte, min(chunkEnd-off, min(maxWindow, int64(len(b))*64)))
+	}
+	ctx, cancel := sseTransferContext(ctx, uint64(len(dst)))
+	defer cancel()
+	n, err := p.reader.readAt(ctx, p.path, p.etag, "", p.remoteSize, dst, off)
+	if err != nil {
+		return err
+	}
+	if n != int64(len(dst)) {
 		return io.ErrUnexpectedEOF
 	}
-	return err
+	p.readMu.Lock()
+	if ahead {
+		copy(b, dst)
+		p.windowStart, p.window = off, dst
+	}
+	p.next = end
+	p.readMu.Unlock()
+	return nil
 }
 
 // Stream each clean extent in one conditional GET. A separate GET for
@@ -120,7 +160,7 @@ func (s *sseCSIStage) readAt(ctx context.Context, b []byte, off int64) (int, err
 		}
 		last := p.chunks[i-1]
 		hi := min(last.Offset+int64(last.Size), end)
-		if fetchErr := p.fetch(ctx, b[lo-off:hi-off], lo); fetchErr != nil {
+		if fetchErr := p.fetch(ctx, b[lo-off:hi-off], lo, last.Offset+int64(last.Size)); fetchErr != nil {
 			return 0, fetchErr
 		}
 	}
@@ -133,8 +173,18 @@ func (s *sseCSIStage) materialize(ctx context.Context) error {
 	if s == nil || s.partial == nil {
 		return nil
 	}
+	if err := s.loadPrefix(ctx, s.data.size); err != nil {
+		return err
+	}
+	s.partial = nil
+	return nil
+}
+
+// A resize candidate needs only its retained prefix. Keep the live range
+// map intact until the conditional upload succeeds.
+func (s *sseCSIStage) loadPrefix(ctx context.Context, end int64) error {
 	p := s.partial
-	for i := 0; i < len(p.chunks); {
+	for i := 0; i < len(p.chunks) && p.chunks[i].Offset < end; {
 		if p.dirty[i] {
 			i++
 			continue
@@ -144,11 +194,10 @@ func (s *sseCSIStage) materialize(ctx context.Context) error {
 			i++
 		}
 		last := p.chunks[i-1]
-		if err := s.loadRange(ctx, start, last.Offset+int64(last.Size)); err != nil {
+		if err := s.loadRange(ctx, start, min(end, last.Offset+int64(last.Size))); err != nil {
 			return err
 		}
 	}
-	s.partial = nil
 	return nil
 }
 
