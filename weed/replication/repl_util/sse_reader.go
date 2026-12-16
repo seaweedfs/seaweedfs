@@ -128,10 +128,13 @@ func decryptSSES3(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient
 			return nil, fmt.Errorf("resolve SSE-S3 chunk manifests: %w", err)
 		}
 	}
+	tracked := len(entry.Extended[s3_constants.MountSSES3LayoutKey]) > 0
 	sses3Chunks := 0
 	for _, chunk := range chunks {
 		if chunk.GetSseType() == filer_pb.SSEType_SSE_S3 && len(chunk.GetSseMetadata()) > 0 {
 			sses3Chunks++
+		} else if tracked {
+			return nil, fmt.Errorf("missing SSE-S3 metadata for tracked chunk %s", chunk.GetFileIdString())
 		}
 	}
 	if sses3Chunks > 1 {
@@ -161,6 +164,18 @@ func decryptSSES3(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient
 	return s3api.CreateSSES3DecryptedReader(reader, sseS3Key, iv)
 }
 
+// MultiReader treats EOF as a completed chunk. Report a truncated stream
+// before the sink can accept a shorter object as a successful copy.
+type sseChunkReader struct{ io.LimitedReader }
+
+func (r *sseChunkReader) Read(p []byte) (int, error) {
+	n, err := r.LimitedReader.Read(p)
+	if err == io.EOF && r.N != 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
 // Multipart parts and mount range writes each start their own encryption
 // stream, so every chunk is decrypted with its own key and IV, as on GET.
 func decryptSSES3Chunks(reader io.Reader, chunks []*filer_pb.FileChunk) (io.Reader, error) {
@@ -175,7 +190,7 @@ func decryptSSES3Chunks(reader io.Reader, chunks []*filer_pb.FileChunk) (io.Read
 			return nil, fmt.Errorf("SSE-S3 chunk %s at offset %d, expected %d", chunk.GetFileIdString(), chunk.GetOffset(), offset)
 		}
 		offset += int64(chunk.GetSize())
-		part := io.LimitReader(reader, int64(chunk.GetSize()))
+		part := &sseChunkReader{io.LimitedReader{R: reader, N: int64(chunk.GetSize())}}
 		if chunk.GetSseType() != filer_pb.SSEType_SSE_S3 {
 			readers = append(readers, part)
 			continue

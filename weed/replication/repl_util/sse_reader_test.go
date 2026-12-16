@@ -430,6 +430,26 @@ func TestMaybeDecryptReader_SSES3ChunksWithOwnKeys(t *testing.T) {
 		t.Errorf("manifest: got %q, %v, want %q", result, err, want)
 	}
 
+	// A short last chunk must fail the copy, even when no reader follows it.
+	truncated := append(bytes.Clone(firstCipher), secondCipher[:len(secondCipher)-1]...)
+	decrypted, err = MaybeDecryptReader(bytes.NewReader(truncated), entry, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(decrypted); err != io.ErrUnexpectedEOF {
+		t.Errorf("truncated ciphertext: %v", err)
+	}
+
+	// A tracked layout can contain independent streams. Missing metadata
+	// must not select the legacy single-stream fallback.
+	entry.Extended[s3_constants.MountSSES3LayoutKey] = []byte("tracked")
+	metadata := second.SseMetadata
+	second.SseMetadata = nil
+	if _, err := MaybeDecryptReader(bytes.NewReader(nil), entry, nil); err == nil {
+		t.Error("accepted a tracked layout with missing chunk metadata")
+	}
+	second.SseMetadata = metadata
+
 	second.Offset++
 	if _, err := MaybeDecryptReader(bytes.NewReader(nil), entry, nil); err == nil {
 		t.Error("expected an error for a gap between SSE-S3 chunks")
