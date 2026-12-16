@@ -63,12 +63,14 @@ func TestISCSIFUAWriteSurvivesProcessDeath(t *testing.T) {
 		}
 	}
 	// The child holds the store open; it dies now, with no Close.
-	if err := cmd.Process.Kill(); err != nil {
-		t.Fatalf("kill the child: %v (it must still be running, holding the store)", err)
+	killErr := cmd.Process.Kill()
+	_ = cmd.Wait() // always reaped, even when the kill failed
+	if killErr != nil {
+		t.Fatalf("kill the child: %v (it must still be running, holding the store)", killErr)
 	}
-	// A forced death, not a normal exit: Wait reports the kill.
-	if err := cmd.Wait(); err == nil || cmd.ProcessState.Success() {
-		t.Fatalf("the child exited normally (%v); want it killed", err)
+	// A forced death, not a normal exit (on Linux: ended by SIGKILL).
+	if err := forcedDeath(cmd.ProcessState); err != nil {
+		t.Fatal(err)
 	}
 	if got != "FUA-GOOD" {
 		t.Fatalf("child reported %q; want FUA-GOOD", got)
