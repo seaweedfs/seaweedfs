@@ -101,6 +101,12 @@ func (p *sseStageRanges) fetch(ctx context.Context, b []byte, off, chunkEnd int6
 	return nil
 }
 
+// A failed GET has not applied any caller bytes. Unlike a failed local
+// page write, it is safe to retry without losing earlier dirty ranges.
+type sseRangeReadError struct{ error }
+
+func (e sseRangeReadError) Unwrap() error { return e.error }
+
 // Stream each clean extent in one conditional GET. A separate GET for
 // every buffer would decrypt the same chunk prefix over and over.
 func (s *sseCSIStage) loadRange(ctx context.Context, off, end int64) error {
@@ -109,13 +115,13 @@ func (s *sseCSIStage) loadRange(ctx context.Context, off, end int64) error {
 	p := s.partial
 	body, n, err := p.reader.openRange(ctx, p.path, p.etag, "", p.remoteSize, off, end-off)
 	if err != nil {
-		return err
+		return sseRangeReadError{err}
 	}
 	if body != nil {
 		defer body.Close()
 	}
 	if n != end-off {
-		return io.ErrUnexpectedEOF
+		return sseRangeReadError{io.ErrUnexpectedEOF}
 	}
 	// Fill a buffer before each write so short network reads don't force
 	// repeated encryption of a partially filled staging page.
@@ -124,7 +130,7 @@ func (s *sseCSIStage) loadRange(ctx context.Context, off, end int64) error {
 	for off < end {
 		b := buf[:min(int64(len(buf)), end-off)]
 		if _, err := io.ReadFull(body, b); err != nil {
-			return err
+			return sseRangeReadError{err}
 		}
 		if _, err := s.data.WriteAt(b, off); err != nil {
 			return err
