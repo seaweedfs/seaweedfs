@@ -112,7 +112,9 @@ Calling fsync after every small append can transfer quadratic total bytes.
 ## Incremental updates
 
 Add `-sseS3Write.incremental` to the Linux `-sseS3Write` mount after upgrading
-the gateway. The option is off by default. It requires the Filer's collection
+the gateway and every `weed filer.replicate` and `weed filer.backup` process.
+Older versions decrypt a partially published object with a single key and
+copy wrong bytes. The option is off by default. It requires the Filer's collection
 and no-TTL checks. Use a prefix without a TTL. The caller needs both GetObject
 and PutObject for a partial publication, including an append. The 5 GiB file
 limit, kernel permission checks, quota reservations and conditional commit
