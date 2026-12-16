@@ -24,6 +24,7 @@ type deadlineSSEClient struct {
 	keep       int64
 	stall      bool
 	firstRange string
+	cuts       int
 }
 
 type stalledBody struct{ ctx context.Context }
@@ -42,6 +43,7 @@ func (c *deadlineSSEClient) Do(r *http.Request) (*http.Response, error) {
 	}
 	resp, err := c.client.Do(r)
 	if err == nil && c.keep > 0 && resp.ContentLength > c.keep {
+		c.cuts++
 		var rest io.Reader = iotest.ErrReader(io.ErrUnexpectedEOF)
 		if c.stall {
 			rest = stalledBody{r.Context()}
@@ -84,6 +86,7 @@ func testIncrementalSSES3ReadAhead(t *testing.T, chunk, step int, keep int64) {
 		if i == step {
 			client.firstRange, client.keep = "", keep
 		}
+		before := g.getCalls.Load()
 		n, err := s.readAt(context.Background(), b, int64(i))
 		if i == step && keep > 0 && keep < int64(step) {
 			if err == nil || n != 0 || len(s.partial.window) != 0 {
@@ -93,6 +96,10 @@ func testIncrementalSSES3ReadAhead(t *testing.T, chunk, step int, keep int64) {
 		}
 		if err != nil || n != len(b) || !bytes.Equal(b, src[i:i+step]) {
 			t.Fatalf("offset %d: %d, %v", i, n, err)
+		}
+		// The cut response serves the read without an exact-range retry.
+		if i == step && keep > 0 && (client.cuts != 1 || g.getCalls.Load() != before+1) {
+			t.Fatalf("cut lookahead: %d cuts, %d GETs", client.cuts, g.getCalls.Load()-before)
 		}
 	}
 	// One isolated GET then up to 64 caller buffers per sequential GET.
