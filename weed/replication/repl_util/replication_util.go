@@ -69,7 +69,7 @@ func SkipRemoteOnly(key string, entry *filer_pb.Entry) (bool, error) {
 
 func copyWithDecryption(filerSource *source.FilerSource, entry *filer_pb.Entry, writeFunc func(data []byte) error) error {
 	reader := filer.NewFileReader(filerSource, entry)
-	decrypted, err := MaybeDecryptReader(reader, entry)
+	decrypted, err := MaybeDecryptReader(reader, entry, filerSource.LookupFileId)
 	if err != nil {
 		CloseReader(reader)
 		return err
