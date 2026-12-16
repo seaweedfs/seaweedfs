@@ -578,3 +578,82 @@ func TestARefusalForAnUnusableRecordNamesItsFile(t *testing.T) {
 		t.Fatalf("refusal %v does not name the record file %s", err, ns.state.path("v1"))
 	}
 }
+
+// A fresh stage whose record cannot be written refuses before it logs in,
+// connects or mounts: an unusable state directory, an unusable record, or a
+// staging path another volume's record holds.
+func TestAFreshStageRefusesBeforeAttachingWhenItsRecordCannotBeWritten(t *testing.T) {
+	cases := []struct {
+		name string
+		node func(t *testing.T, mi *mockISCSIUtil, mn *mockNVMeUtil, mm *mockMountUtil, staging string) *NodeServer
+	}{
+		{"unusable state directory", func(t *testing.T, mi *mockISCSIUtil, mn *mockNVMeUtil, mm *mockMountUtil, staging string) *NodeServer {
+			ns := NewNodeServer(NodeConfig{NodeID: "node-a", IQNPrefix: "iqn.2026-05.example.v3", NQNPrefix: stateNQNPrefix,
+				ISCSIUtil: mi, NVMeUtil: mn, MountUtil: mm, StateDir: filepath.Join(t.TempDir(), "missing", "state")})
+			if ns.stateErr == nil {
+				t.Fatal("the state directory opened although its parent is missing")
+			}
+			return ns
+		}},
+		{"own record unusable", func(t *testing.T, mi *mockISCSIUtil, mn *mockNVMeUtil, mm *mockMountUtil, staging string) *NodeServer {
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
+			if err := os.WriteFile(ns.state.path("v1"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return ns
+		}},
+		{"another volume's record unusable", func(t *testing.T, mi *mockISCSIUtil, mn *mockNVMeUtil, mm *mockMountUtil, staging string) *NodeServer {
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
+			if err := os.WriteFile(ns.state.path("v2"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return ns
+		}},
+		{"own record usable, a later one unusable", func(t *testing.T, mi *mockISCSIUtil, mn *mockNVMeUtil, mm *mockMountUtil, staging string) *NodeServer {
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
+			if err := ns.state.write(nodeRecord{VolumeID: "v1", Transport: transportNVMe, Target: stateV1NQN, StagingPath: staging, ReplicationFactor: "1"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(ns.state.path("v2"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return ns
+		}},
+		{"staging path recorded for another volume", func(t *testing.T, mi *mockISCSIUtil, mn *mockNVMeUtil, mm *mockMountUtil, staging string) *NodeServer {
+			ns := newStateNode(t, privateDir(t), mi, mn, mm)
+			if err := ns.state.write(nodeRecord{VolumeID: "v2", Transport: transportNVMe, Target: stateV2NQN, StagingPath: staging, ReplicationFactor: "1"}); err != nil {
+				t.Fatal(err)
+			}
+			return ns
+		}},
+	}
+	publish := map[string]map[string]string{
+		"iscsi": {"iscsiAddr": "127.0.0.1:3260", "iqn": "iqn.2026-05.example.v3:v1"},
+		"nvme":  {"protocol": "nvme", "nvmeAddr": "127.0.0.1:4420", "nqn": stateV1NQN},
+	}
+	for _, tc := range cases {
+		for _, transport := range []string{"iscsi", "nvme"} {
+			for _, rf := range []string{"1", "3"} {
+				t.Run(tc.name+"/"+transport+"/rf="+rf, func(t *testing.T) {
+					mi, mn, mm := newMockISCSIUtil(), newMockNVMeUtil(), newMockMountUtil()
+					staging := t.TempDir()
+					ns := tc.node(t, mi, mn, mm, staging)
+					_, err := ns.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+						VolumeId: "v1", StagingTargetPath: staging, VolumeCapability: testVolumeCapability(),
+						VolumeContext: map[string]string{"replicationFactor": rf}, PublishContext: publish[transport],
+					})
+					if status.Code(err) != codes.FailedPrecondition {
+						t.Fatalf("fresh stage: %v, want FailedPrecondition", err)
+					}
+					for _, call := range slices.Concat(mi.calls, mn.calls, mm.calls) {
+						for _, attach := range []string{"discovery:", "login:", "connect:", "formatandmount:"} {
+							if strings.HasPrefix(call, attach) {
+								t.Fatalf("the refused stage attached the volume: iscsi=%v nvme=%v mount=%v", mi.calls, mn.calls, mm.calls)
+							}
+						}
+					}
+				})
+			}
+		}
+	}
+}
