@@ -1,0 +1,267 @@
+package mount
+
+import (
+	"bytes"
+	"crypto/rand"
+	"fmt"
+	"syscall"
+	"testing"
+
+	"github.com/seaweedfs/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+)
+
+// Count the bytes read from the signed HTTP requests after each sync.
+// A full rewrite of the prefix would grow from 2 MiB to 33 MiB here.
+func TestIncrementalSSES3AppendTransfer(t *testing.T) {
+	w, _, g, fh, in := newSSEHandle(t)
+	w.option.SSES3Incremental = true
+	defer w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	const step = 64 << 10
+	data := make([]byte, 32*step)
+	rand.Read(data)
+	in.Flags, in.Size = syscall.O_APPEND, step
+	posts := g.postCalls.Load()
+	for i := 1; i <= 32; i++ {
+		if n, st := w.Write(nil, &in, data[(i-1)*step:i*step]); st != fuse.OK || n != step {
+			t.Fatalf("append %d: %d bytes, %v", i, n, st)
+		}
+		if g.postCalls.Load()-posts != int32(i-1) {
+			t.Fatalf("append %d published before fsync", i)
+		}
+		fh.entryLock.Lock()
+		if fh.sseStage == nil || fh.sseStage.data.aead == nil {
+			fh.entryLock.Unlock()
+			t.Fatal("missing encrypted stage")
+		}
+		stage := &fh.sseStage.data
+		pages := len(stage.pages)
+		work := &countingStageAEAD{AEAD: stage.aead}
+		stage.aead = work
+		fh.entryLock.Unlock()
+		if pages != 1 {
+			t.Fatalf("append %d staged %d pages, want one new page", i, pages)
+		}
+		var reads int64
+		for pass := range 2 {
+			if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+				t.Fatalf("fsync %d: %v", i, st)
+			}
+			// Use the same checksum and SDK buffering allowance as
+			// TestCSISSES3SequentialWriteWork. A clean sync does no work.
+			if pass == 0 {
+				reads = work.opens.Load()
+			}
+			if reads == 0 || reads > 8 || work.opens.Load() != reads {
+				t.Fatalf("append %d, sync %d: %d page decryptions", i, pass, work.opens.Load())
+			}
+			if got, count, gets := g.postBytes.Load(), g.postCalls.Load()-posts, g.getCalls.Load(); got != int64(i*step) || count != int32(i) || gets != 0 {
+				t.Fatalf("append %d: sent %d bytes in %d POSTs, %d GETs", i, got, count, gets)
+			}
+		}
+	}
+	if got, ok := g.decrypted("/b/pvc1/stage"); !ok || !bytes.Equal(got, data) {
+		t.Fatal("append sequence lost or duplicated bytes")
+	}
+}
+
+// Model the gateway's split of the actual planned range, including a
+// coalesced tail. A full rewrite every 256 appends breaks the byte budget.
+func TestIncrementalSSES3SmallAppendBudget(t *testing.T) {
+	for _, step := range []int64{1, 4096, 64 << 10} {
+		for _, split := range []int64{1 << 20, 4 << 20} {
+			t.Run(fmt.Sprintf("%d/%d", step, split), func(t *testing.T) {
+				budget := int64(4)
+				if step == 64<<10 {
+					budget = 2
+				}
+				base := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{}}
+				var sent int64
+				for i := 1; i <= 16384; i++ {
+					s := &sseCSIStage{base: base, baseSize: base.Attributes.FileSize}
+					if i > 1 {
+						s.startRanges(nil, "")
+					}
+					s.data.size += step
+					rs, n := s.planRanges()
+					sent += n
+					start := s.data.size - n
+					if n < step || n > 4<<20 || len(rs) > 1 || (len(rs) == 0 && start != 0) ||
+						(len(rs) == 1 && (rs[0].Start != start || rs[0].End != s.data.size)) {
+						t.Fatalf("append %d: %v, %d bytes", i, rs, n)
+					}
+					// All downloaded bytes also appear in a replacement POST.
+					// Bound each prefix, including the first compaction.
+					if sent > budget*s.data.size {
+						t.Fatalf("append %d: sent %d bytes for %d", i, sent, s.data.size)
+					}
+					cs := base.Chunks
+					for len(cs) > 0 && cs[len(cs)-1].Offset >= start {
+						cs = cs[:len(cs)-1]
+					}
+					for off := start; off < s.data.size; off += split {
+						cs = append(cs, &filer_pb.FileChunk{Offset: off, Size: uint64(min(split, s.data.size-off))})
+					}
+					base.Chunks, base.Attributes.FileSize = cs, uint64(s.data.size)
+				}
+			})
+		}
+	}
+}
+
+// Start just before a fold. Count actual gateway traffic and check that
+// the signed POST preserves the old tail, not just its length.
+func TestIncrementalSSES3FoldTransfer(t *testing.T) {
+	w, f, g, fh, in := newSSEHandle(t)
+	w.option.SSES3Incremental = true
+	defer w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	const block = 64 << 10
+	want := make([]byte, 128*block)
+	rand.Read(want)
+	write := func(b []byte) {
+		t.Helper()
+		in.Flags, in.Size = syscall.O_APPEND, uint32(len(b))
+		if n, st := w.Write(nil, &in, b); st != fuse.OK || n != in.Size {
+			t.Fatalf("append: %d bytes, %v", n, st)
+		}
+	}
+	// The fixture splits the initial upload into 64 KiB chunks.
+	write(want[:127*block])
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	full := f.stored(fh.FullPath())
+	if len(full.GetAttributes().GetMd5()) != 16 {
+		t.Fatal("missing full-upload MD5")
+	}
+	original := full.Chunks
+	if len(original) != 127 {
+		t.Fatalf("initial layout: %d chunks", len(original))
+	}
+	before, posts := g.postBytes.Load(), g.postCalls.Load()
+	// Count reads and writes through the encrypted backing file. A full
+	// materialization would seal another 127 pages rather than 63.
+	write(want[127*block:])
+	fh.entryLock.Lock()
+	if fh.sseStage == nil || fh.sseStage.partial == nil {
+		fh.entryLock.Unlock()
+		t.Fatal("expected an incremental tail")
+	}
+	stage := &fh.sseStage.data
+	work := &countingStageAEAD{AEAD: stage.aead}
+	stage.aead = work
+	fh.entryLock.Unlock()
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if writes, reads := work.seals.Load(), work.opens.Load(); writes != 63 || reads < 64 || reads > 8*64 {
+		t.Fatalf("encrypted staging page I/O: %d writes, %d reads", writes, reads)
+	}
+	if g.getCalls.Load() != 1 || g.getBytes.Load() != 63*block || g.postCalls.Load() != posts+1 || g.postBytes.Load()-before != 64*block {
+		t.Fatalf("fold: %d GETs (%d bytes), %d POSTs (%d bytes)", g.getCalls.Load(), g.getBytes.Load(), g.postCalls.Load()-posts, g.postBytes.Load()-before)
+	}
+	published := f.stored(fh.FullPath())
+	folded := published.Chunks
+	layout := published.Extended[s3_constants.MountSSES3LayoutKey]
+	wantETag := fmt.Sprintf("%s-%d", layout, len(folded))
+	if len(layout) == 0 || len(published.Attributes.Md5) != 0 || string(published.Extended[s3_constants.ExtETagKey]) != wantETag {
+		t.Fatal("the range upload must have a layout ETag and no full-object MD5")
+	}
+	if len(folded) != 65 || folded[64].Size != 64*block || folded[64].Offset != 64*block {
+		t.Fatalf("expected a 4 MiB tail after 64 retained chunks, got %d chunks", len(folded))
+	}
+	for i, c := range original {
+		if i < 64 && c.FileId != folded[i].FileId {
+			t.Fatalf("prefix chunk %d replaced", i)
+		}
+		if c.FileId == folded[64].FileId {
+			t.Fatalf("fold reused chunk %d", i)
+		}
+	}
+	// The next append must use the new layout without folding it again.
+	want = append(want, bytes.Repeat([]byte{7}, block)...)
+	write(want[128*block:])
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	after := f.stored(fh.FullPath()).Chunks
+	if len(after) != 66 || after[64].FileId != folded[64].FileId || after[65].Size != block ||
+		g.getCalls.Load() != 1 || g.postCalls.Load() != posts+2 || g.postBytes.Load()-before != 65*block {
+		t.Fatalf("post-fold append: %d chunks, %d GETs, %d POSTs (%d bytes)", len(after), g.getCalls.Load(), g.postCalls.Load()-posts, g.postBytes.Load()-before)
+	}
+	if actual, ok := g.decrypted("/b/pvc1/stage"); !ok || !bytes.Equal(actual, want) {
+		t.Fatal("fold lost or duplicated data")
+	}
+}
+
+func checkSSERead(t *testing.T, w *WFS, in fuse.WriteIn, want []byte) {
+	t.Helper()
+	buf := make([]byte, len(want)+1) // Check EOF as well as content.
+	res, st := w.Read(nil, &fuse.ReadIn{InHeader: in.InHeader, Fh: in.Fh, Size: uint32(len(buf))}, buf)
+	if st != fuse.OK {
+		t.Fatal(st)
+	}
+	defer res.Done()
+	got, st := res.Bytes(buf)
+	if st != fuse.OK || !bytes.Equal(got, want) {
+		t.Fatalf("FUSE read: %v, got %d bytes, expected %d with identical content", st, len(got), len(want))
+	}
+}
+
+func TestIncrementalSSES3MatchesFullWrite(t *testing.T) {
+	const chunk = sseStagePageSize
+	base := make([]byte, 6*chunk+17)
+	rand.Read(base)
+	// Cross a chunk boundary, overwrite part of the first edit, change a
+	// disjoint chunk and extend past EOF with a zero-filled gap.
+	edits := []struct{ off, size int }{{chunk - 9, 38}, {chunk + 3, 13}, {4*chunk + 7, 117}, {len(base) + 11, 19}}
+	want := make([]byte, len(base)+30)
+	copy(want, base)
+	patches := make([][]byte, len(edits))
+	for i, e := range edits {
+		patches[i] = make([]byte, e.size)
+		rand.Read(patches[i])
+		copy(want[e.off:], patches[i])
+	}
+	for _, incremental := range []bool{false, true} {
+		w, _, g, _, in := newSSEHandle(t)
+		w.option.SSES3Incremental = incremental
+		write := func(off int, data []byte) {
+			t.Helper()
+			in.Offset, in.Size = uint64(off), uint32(len(data))
+			if n, st := w.Write(nil, &in, data); st != fuse.OK || n != in.Size {
+				t.Fatalf("write at %d: %d bytes, %v", off, n, st)
+			}
+		}
+		write(0, base)
+		if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+			t.Fatal(st)
+		}
+		for i, e := range edits {
+			write(e.off, patches[i])
+		}
+		checkSSERead(t, w, in, want)
+		if st := w.Flush(nil, &fuse.FlushIn{InHeader: in.InHeader, Fh: in.Fh}); st != fuse.OK {
+			t.Fatal(st)
+		}
+		w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+		sent := len(want)
+		if incremental {
+			sent = 3*chunk + 30
+		}
+		if got := g.postBytes.Load() - int64(len(base)); got != int64(sent) {
+			t.Fatalf("incremental=%v: sent %d bytes, want %d", incremental, got, sent)
+		}
+		if got, ok := g.decrypted("/b/pvc1/stage"); !ok || !bytes.Equal(got, want) {
+			t.Fatalf("incremental=%v: committed content differs", incremental)
+		}
+		var out fuse.OpenOut
+		if st := w.Open(nil, &fuse.OpenIn{InHeader: in.InHeader, Flags: syscall.O_RDONLY}, &out); st != fuse.OK {
+			t.Fatal(st)
+		}
+		in.Fh = out.Fh
+		checkSSERead(t, w, in, want)
+		w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	}
+}

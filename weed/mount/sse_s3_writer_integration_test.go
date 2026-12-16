@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -269,6 +270,62 @@ func TestMountedSSES3IncrementalWrite(t *testing.T) {
 	h := sha256.New()
 	if _, err := io.Copy(h, res.Body); err != nil || !bytes.Equal(h.Sum(nil), expected[:]) || res.ServerSideEncryption != types.ServerSideEncryptionAes256 {
 		t.Fatalf("gateway SHA-256 or encryption mismatch: %v", err)
+	}
+}
+
+// Opt in only with two disposable PVCs on the same gateway. Compare
+// medians rather than imposing a machine-specific throughput threshold.
+func TestMountedSSES3AppendThroughput(t *testing.T) {
+	dirs := []string{os.Getenv("WEED_TEST_MOUNT_DIR"), os.Getenv("WEED_TEST_FULL_MOUNT_DIR")}
+	if os.Getenv("WEED_TEST_S3_INCREMENTAL") != "1" || dirs[0] == "" || dirs[1] == "" {
+		t.Skip("set incremental and full-upload test mount directories")
+	}
+	if filepath.Clean(dirs[0]) == filepath.Clean(dirs[1]) {
+		t.Fatal("need different mounts")
+	}
+	const step = 64 << 10
+	data := make([]byte, 128*step)
+	rand.Read(data)
+	expected := sha256.Sum256(data)
+	measure := func(dir string) time.Duration {
+		t.Helper()
+		f, err := os.CreateTemp(dir, "sync-append-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+		start := time.Now()
+		for off := 0; off < len(data); off += step {
+			if _, err := f.Write(data[off : off+step]); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Sync(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		elapsed := time.Since(start)
+		if got, err := os.ReadFile(f.Name()); err != nil || sha256.Sum256(got) != expected {
+			t.Fatalf("reopened append result: %v", err)
+		}
+		return elapsed
+	}
+	var samples [2][]time.Duration
+	for round := range 3 {
+		for j := range 2 {
+			i := (round + j) % 2
+			samples[i] = append(samples[i], measure(dirs[i]))
+		}
+	}
+	for i, mode := range []string{"incremental", "full"} {
+		slices.Sort(samples[i])
+		t.Logf("%s: 128 synced writes, median %v (%.2f MiB/s)", mode, samples[i][1], 8/samples[i][1].Seconds())
+	}
+	if samples[0][1] >= samples[1][1] {
+		t.Fatal("incremental append was no faster than full upload")
 	}
 }
 

@@ -982,6 +982,24 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		}
 		expected := append(next, tail...)
 		check(appended, expected)
+		t.Run("same plaintext as a full mount upload", func(t *testing.T) {
+			const legacy = "alice/full-reference.bin"
+			if rec := doMountUpload(legacy, expected, "", 0); rec.Code != http.StatusOK {
+				t.Fatalf("legacy POST: %d", rec.Code)
+			}
+			for _, rg := range []string{"", fmt.Sprintf("bytes=%d-%d", mb-7, len(expected)-2)} {
+				a, b := doGet(legacy, rg), doGet(object, rg)
+				want := expected
+				status := http.StatusOK
+				if rg != "" {
+					want = expected[mb-7 : len(expected)-1]
+					status = http.StatusPartialContent
+				}
+				if a.Code != status || b.Code != status || !bytes.Equal(a.Body.Bytes(), want) || !bytes.Equal(a.Body.Bytes(), b.Body.Bytes()) {
+					t.Fatalf("decrypted GET %q differs between full and incremental uploads", rg)
+				}
+			}
+		})
 		fakeFiler.mu.Lock()
 		firstRejected := fakeFiler.nextKey + 1
 		beforeDeletes := len(deletes.deleted())
