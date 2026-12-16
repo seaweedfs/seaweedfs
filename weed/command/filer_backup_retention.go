@@ -59,7 +59,7 @@ func purgeExpiredIncrementalBackups(dataSink sink.ReplicationSink, targetPath st
 		purgeExpiredLocalDateDirs(targetPath, cutoff)
 		return
 	case *filersink.FilerSink:
-		purgeExpiredFilerDateDirs(s, s, targetPath, cutoff)
+		purgeExpiredFilerDateDirs(s, targetPath, cutoff)
 		return
 	}
 
@@ -103,10 +103,11 @@ func purgeExpiredLocalDateDirs(dir, cutoff string) {
 }
 
 // purgeExpiredFilerDateDirs lists dir on the target filer and removes every
-// expired date directory through dataSink.
-func purgeExpiredFilerDateDirs(lister filer_pb.FilerClient, dataSink sink.ReplicationSink, dir, cutoff string) {
+// expired date directory. Unlike a replicated delete, a failed child keeps its
+// date directory for the next pass, and lock marks are honored.
+func purgeExpiredFilerDateDirs(client filer_pb.FilerClient, dir, cutoff string) {
 	var expired []string
-	err := filer_pb.ReadDirAllEntries(context.Background(), lister, util.FullPath(dir), "", func(entry *filer_pb.Entry, isLast bool) error {
+	err := filer_pb.ReadDirAllEntries(context.Background(), client, util.FullPath(dir), "", func(entry *filer_pb.Entry, isLast bool) error {
 		if entry.IsDirectory && isExpiredDateDir(entry.Name, cutoff) {
 			expired = append(expired, entry.Name)
 		}
@@ -118,7 +119,7 @@ func purgeExpiredFilerDateDirs(lister filer_pb.FilerClient, dataSink sink.Replic
 	}
 	for _, name := range expired {
 		key := util.Join(dir, name)
-		if err := dataSink.DeleteEntry(key, true, true, nil); err != nil {
+		if err := filer_pb.Remove(context.Background(), client, dir, name, true, true, false, false, nil); err != nil {
 			glog.Warningf("incremental backup retention: remove %s: %v", key, err)
 			continue
 		}

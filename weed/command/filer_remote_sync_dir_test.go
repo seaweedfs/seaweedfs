@@ -429,6 +429,7 @@ type stubFilerClient struct {
 	lookups   int
 	updates   int
 	updated   *filer_pb.UpdateEntryRequest
+	deleted   []*filer_pb.DeleteEntryRequest
 }
 
 func (c *stubFilerClient) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest, _ ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -462,6 +463,11 @@ func (c *stubFilerClient) UpdateEntry(_ context.Context, req *filer_pb.UpdateEnt
 		c.entry = req.Entry
 	}
 	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func (c *stubFilerClient) DeleteEntry(_ context.Context, req *filer_pb.DeleteEntryRequest, _ ...grpc.CallOption) (*filer_pb.DeleteEntryResponse, error) {
+	c.deleted = append(c.deleted, req)
+	return &filer_pb.DeleteEntryResponse{}, nil
 }
 
 func (c *stubFilerClient) ListEntries(ctx context.Context, in *filer_pb.ListEntriesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[filer_pb.ListEntriesResponse], error) {

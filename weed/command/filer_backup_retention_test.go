@@ -122,10 +122,17 @@ func TestPurgeExpiredFilerDateDirs(t *testing.T) {
 		entries["/backup/"+name] = &filer_pb.Entry{Name: name, IsDirectory: true}
 	}
 	entries["/backup/2020-01-01"] = &filer_pb.Entry{Name: "2020-01-01"}
-	rec := &recordingSink{ReplicationSink: &filersink.FilerSink{}}
-	purgeExpiredFilerDateDirs(&stubFilerClient{entries: entries}, rec, "/backup", "2026-11-26")
+	client := &stubFilerClient{entries: entries}
+	purgeExpiredFilerDateDirs(client, "/backup", "2026-11-26")
+	var got []string
+	for _, req := range client.deleted {
+		if !req.IsRecursive || !req.IsDeleteData || req.IgnoreRecursiveError || req.IsFromOtherCluster {
+			t.Errorf("delete %s/%s: want a strict recursive local delete, got %+v", req.Directory, req.Name, req)
+		}
+		got = append(got, req.Directory+"/"+req.Name)
+	}
 	want := []string{"/backup/2026-11-01", "/backup/2026-11-25", "/backup/2026-11-26"}
-	if !reflect.DeepEqual(rec.deleted, want) {
-		t.Fatalf("deleted keys got %v, want %v", rec.deleted, want)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("deleted keys got %v, want %v", got, want)
 	}
 }
