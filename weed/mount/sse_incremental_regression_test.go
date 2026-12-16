@@ -798,3 +798,61 @@ func TestIncrementalSSES3FailedExtensionRecovery(t *testing.T) {
 		})
 	}
 }
+func TestIncrementalSSES3ShortGetKeepsAppend(t *testing.T) {
+	w, _, g, fh, header, handle := openIncrementalSSES3(t)
+	const end = 128 << 10
+	client := &deadlineSSEClient{t: t, client: g.server.Client(), keep: 1}
+	w.option.SSES3Reader.cfg.HTTPClient = client
+	write := func(off uint64, b byte) fuse.Status {
+		_, st := w.Write(nil, &fuse.WriteIn{InHeader: header, Fh: handle, Offset: off, Size: 1}, []byte{b})
+		return st
+	}
+	flush := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: header, Fh: handle}) }
+	if write(end, 7) != fuse.OK || write(9, 8) != fuse.EIO || client.cuts == 0 || fh.sseStage == nil || fh.sseWriteErr != fuse.OK {
+		t.Fatal("short GET discarded the stage or latched an error")
+	}
+	if write(10, 9) != fuse.EIO || flush() != fuse.EIO || g.postCalls.Load() != 0 {
+		t.Fatal("skipped the failed edit")
+	}
+	client.keep = 0
+	if write(9, 8) != fuse.OK || flush() != fuse.OK {
+		t.Fatal("retry failed")
+	}
+	want := append(bytes.Repeat([]byte{5}, end), 7)
+	want[9] = 8
+	if got, ok := g.decrypted("/b/pvc1/peer"); !ok || !bytes.Equal(got, want) {
+		t.Fatal("retry lost the earlier append")
+	}
+}
+
+func TestIncrementalSSES3TruncateAfterDelayedAppend(t *testing.T) {
+	for _, size := range []uint64{0, 17} {
+		w, f, g, fh, header, handle := openIncrementalSSES3(t)
+		const end = 128 << 10
+		in := &fuse.WriteIn{InHeader: header, Fh: handle, Offset: end, Size: 3}
+		if _, st := w.Write(nil, in, []byte("abc")); st != fuse.OK {
+			t.Fatal(st)
+		}
+		g.delayCommit.Store(true)
+		if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: header, Fh: handle}); st != fuse.EIO {
+			t.Fatal(st)
+		}
+		g.mu.Lock()
+		commit := g.commitLater
+		g.mu.Unlock()
+		if commit == nil {
+			t.Fatal("missing delayed append")
+		}
+		commit()
+		f.failLookup.Store(true)
+		in.Offset = end - 1
+		_, st := w.Write(nil, in, []byte("xyz"))
+		f.failLookup.Store(false)
+		if st != fuse.EIO {
+			t.Fatal(st)
+		}
+		if st := w.resizeCSIEncryptedFile(t.Context(), fh, size); st != fuse.OK || f.stored(fh.FullPath()).GetAttributes().GetFileSize() != size {
+			t.Fatalf("truncate to %d without intervening read: %v", size, st)
+		}
+	}
+}
