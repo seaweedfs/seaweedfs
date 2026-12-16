@@ -1,9 +1,12 @@
 package shell
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
+	"net"
 	"runtime"
 	"slices"
 	"sync"
@@ -20,6 +23,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -571,4 +576,43 @@ func TestVolumeSelectionNeedsEveryReplicaQuiet(t *testing.T) {
 	if !slices.Equal(vids, []needle.VolumeId{2}) {
 		t.Errorf("selected %v, want only volume 2: volume 1 has a replica written a minute ago", vids)
 	}
+}
+
+func TestVolumeSelectionReadCheckStopsWithContext(t *testing.T) {
+	// A volume server that accepts connections and never answers.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			defer conn.Close()
+		}
+	}()
+	port := listener.Addr().(*net.TCPAddr).Port
+	topologyInfo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		Id: "dc1",
+		RackInfos: []*master_pb.RackInfo{{Id: "r1", DataNodeInfos: []*master_pb.DataNodeInfo{{
+			Id: fmt.Sprintf("127.0.0.1:%d", port), GrpcPort: uint32(port),
+			DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {VolumeInfos: []*master_pb.VolumeInformationMessage{
+				{Id: 1, Size: 900 << 20, ModifiedAtSecond: time.Now().Add(-48 * time.Hour).Unix(), DiskType: "hdd"},
+			}}},
+		}}}},
+	}}}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	vids, err := SelectVolumesForTierMove(ctx, io.Discard, topologyInfo, 1000, grpc.WithTransportCredentials(insecure.NewCredentials()), TierMoveSelection{
+		FromDiskType: types.ToDiskType(types.HddType),
+		FullPercent:  50,
+		QuietFor:     24 * time.Hour,
+		ReadQuietFor: time.Hour,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, vids, "a volume whose read status is unknown stays")
+	assert.Less(t, time.Since(start), 10*time.Second, "the read check outlived its context")
 }

@@ -307,7 +307,7 @@ func (h *TierMoveHandler) Detect(ctx context.Context, request *plugin_pb.RunDete
 		return err
 	}
 	var out bytes.Buffer
-	vids, err := shell.SelectVolumesForTierMove(&out, volumeList.TopologyInfo, volumeList.VolumeSizeLimitMb, h.grpcDialOption, cfg.selection)
+	vids, err := shell.SelectVolumesForTierMove(ctx, &out, volumeList.TopologyInfo, volumeList.VolumeSizeLimitMb, h.grpcDialOption, cfg.selection)
 	if err != nil {
 		return err
 	}
@@ -398,7 +398,7 @@ func (h *TierMoveHandler) Execute(ctx context.Context, request *plugin_pb.Execut
 	var out bytes.Buffer
 	selection := cfg.selection
 	selection.VolumeIds = []needle.VolumeId{vid}
-	picked, err := shell.SelectVolumesForTierMove(&out, volumeList.TopologyInfo, volumeList.VolumeSizeLimitMb, h.grpcDialOption, selection)
+	picked, err := shell.SelectVolumesForTierMove(ctx, &out, volumeList.TopologyInfo, volumeList.VolumeSizeLimitMb, h.grpcDialOption, selection)
 	if err != nil {
 		return fail(err)
 	}

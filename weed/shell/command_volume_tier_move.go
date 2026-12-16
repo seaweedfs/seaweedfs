@@ -181,7 +181,7 @@ func (c *commandVolumeTierMove) Do(args []string, commandEnv *CommandEnv, writer
 	}
 
 	// collect all volumes that should change
-	volumeIds, err := SelectVolumesForTierMove(writer, topologyInfo, volumeSizeLimitMb, commandEnv.option.GrpcDialOption, TierMoveSelection{
+	volumeIds, err := SelectVolumesForTierMove(context.Background(), writer, topologyInfo, volumeSizeLimitMb, commandEnv.option.GrpcDialOption, TierMoveSelection{
 		FromDiskType:      fromDiskType,
 		FromDataCenter:    *f.fromDataCenter,
 		CollectionPattern: *f.collectionPattern,
@@ -217,9 +217,9 @@ type TierMoveSelection struct {
 }
 
 // SelectVolumesForTierMove returns the volumes in topologyInfo that sel picks.
-// For sel.ReadQuietFor it asks the volume servers for their read counts, and
-// says why each volume the check keeps out stays.
-func SelectVolumesForTierMove(writer io.Writer, topologyInfo *master_pb.TopologyInfo, volumeSizeLimitMb uint64, grpcDialOption grpc.DialOption, sel TierMoveSelection) ([]needle.VolumeId, error) {
+// For sel.ReadQuietFor it asks the volume servers for their read counts until
+// ctx is done, and says why each volume the check keeps out stays.
+func SelectVolumesForTierMove(ctx context.Context, writer io.Writer, topologyInfo *master_pb.TopologyInfo, volumeSizeLimitMb uint64, grpcDialOption grpc.DialOption, sel TierMoveSelection) ([]needle.VolumeId, error) {
 	volumeIds, err := collectVolumeIdsForTierChange(topologyInfo, volumeSizeLimitMb, sel.FromDiskType, sel.FromDataCenter, sel.CollectionPattern, sel.FullPercent, sel.QuietFor)
 	if err != nil {
 		return nil, err
@@ -234,7 +234,7 @@ func SelectVolumesForTierMove(writer io.Writer, topologyInfo *master_pb.Topology
 	}
 	volumeReplicas, _ := collectVolumeReplicaLocations(topologyInfo)
 	return keepReadQuietVolumes(writer, volumeIds, volumeReplicas, sel.ReadQuietFor, time.Now(), func(server pb.ServerAddress, vid needle.VolumeId) (*volume_server_pb.VolumeStatusResponse, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		return readVolumeStatus(ctx, grpcDialOption, server, vid)
 	}), nil
