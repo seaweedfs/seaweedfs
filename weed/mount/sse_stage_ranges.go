@@ -5,6 +5,7 @@ import (
 	"io"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/mount_write"
@@ -78,12 +79,16 @@ func (p *sseStageRanges) fetch(ctx context.Context, b []byte, off, chunkEnd int6
 	if _, err := io.ReadFull(body, b); err != nil {
 		return err
 	}
-	// The lookahead is optional: a body cut short still serves the request.
+	// The lookahead is optional: a body cut short or stalled still serves
+	// the request, after a wait sized for the optional bytes alone.
 	var window []byte
-	if n > int64(len(b)) {
+	if rest := n - int64(len(b)); rest > 0 {
 		window = make([]byte, n)
 		copy(window, b)
-		if _, err := io.ReadFull(body, window[len(b):]); err != nil {
+		stop := time.AfterFunc(time.Second+time.Duration(rest>>20)*time.Second, cancel)
+		_, err := io.ReadFull(body, window[len(b):])
+		stop.Stop()
+		if err != nil {
 			window = nil
 		}
 	}

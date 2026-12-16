@@ -9,18 +9,28 @@ import (
 	"syscall"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-// A nonzero keep cuts every longer body after keep bytes.
+// A nonzero keep cuts every longer body after keep bytes, or with stall
+// set, holds it there until the request ends.
 type deadlineSSEClient struct {
 	t          *testing.T
 	client     *http.Client
 	keep       int64
+	stall      bool
 	firstRange string
+}
+
+type stalledBody struct{ ctx context.Context }
+
+func (s stalledBody) Read([]byte) (int, error) {
+	<-s.ctx.Done()
+	return 0, s.ctx.Err()
 }
 
 func (c *deadlineSSEClient) Do(r *http.Request) (*http.Response, error) {
@@ -32,10 +42,14 @@ func (c *deadlineSSEClient) Do(r *http.Request) (*http.Response, error) {
 	}
 	resp, err := c.client.Do(r)
 	if err == nil && c.keep > 0 && resp.ContentLength > c.keep {
+		var rest io.Reader = iotest.ErrReader(io.ErrUnexpectedEOF)
+		if c.stall {
+			rest = stalledBody{r.Context()}
+		}
 		resp.Body = struct {
 			io.Reader
 			io.Closer
-		}{io.MultiReader(io.LimitReader(resp.Body, c.keep), iotest.ErrReader(io.ErrUnexpectedEOF)), resp.Body}
+		}{io.MultiReader(io.LimitReader(resp.Body, c.keep), rest), resp.Body}
 	}
 	return resp, err
 }
@@ -87,6 +101,32 @@ func testIncrementalSSES3ReadAhead(t *testing.T, chunk, step int, keep int64) {
 	t.Logf("%d bytes in %d-byte reads: %d GETs", chunk, step, got)
 	if (keep == 0 && got > maxGETs) || got < 2 || s.partial.dirty[0] {
 		t.Fatalf("GETs %d, dirty %v", got, s.partial.dirty)
+	}
+}
+
+func TestIncrementalSSES3StalledLookahead(t *testing.T) {
+	w, _, g := newCSISSES3TestMount(t)
+	const key, etag, chunk, step = "/b/pvc1/stall", "\"seed\"", 1 << 20, 4096
+	src := bytes.Repeat([]byte("0123456789abcdef"), chunk/16)
+	iv := make([]byte, 16)
+	g.objects[key] = encryptedFakeObject{ciphertext: g.cryptCTR(iv, src), iv: iv, etag: etag}
+	reader := w.option.SSES3Reader
+	reader.cfg.HTTPClient = &deadlineSSEClient{t: t, client: g.server.Client(), keep: step, stall: true}
+	s := &sseCSIStage{data: sseStageFile{dir: t.TempDir()}, base: &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{Size: chunk}}}, baseSize: chunk, baseETag: etag}
+	defer s.data.close()
+	s.startRanges(reader, "/buckets"+key)
+	b := make([]byte, step)
+	for off := int64(0); off < 2*step; off += step {
+		start := time.Now()
+		if n, err := s.readAt(t.Context(), b, off); err != nil || n != step || !bytes.Equal(b, src[off:off+step]) {
+			t.Fatalf("offset %d: %d, %v", off, n, err)
+		}
+		if waited := time.Since(start); waited > 30*time.Second {
+			t.Fatalf("offset %d waited %v for optional lookahead", off, waited)
+		}
+	}
+	if s.partial.window != nil {
+		t.Fatal("cached a stalled lookahead")
 	}
 }
 
