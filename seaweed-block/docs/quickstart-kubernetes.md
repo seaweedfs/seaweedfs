@@ -504,7 +504,7 @@ NS=default
 ID=$(kubectl -n "$NS" get pvc sw-block-example-pvc -o jsonpath='{.metadata.uid} {.spec.volumeName}') &&
   read -r CLAIM_UID PV <<<"$ID" && [ -n "$CLAIM_UID" ] &&
   echo "claim $NS/sw-block-example-pvc uid=$CLAIM_UID PV=${PV:-none recorded}" &&   # record before the delete
-  kubectl delete pod sw-block-example-writer sw-block-example-reader --ignore-not-found &&
+  kubectl -n "$NS" delete pod sw-block-example-writer sw-block-example-reader --ignore-not-found &&
   kubectl delete -f examples/kubernetes/basic-app/storageclass-pvc.yaml --ignore-not-found &&
   echo 'example deleted'
 ```
@@ -529,10 +529,20 @@ out=$(kubectl get pv -o jsonpath='{range .items[*]}{.metadata.name} {.spec.claim
 ```
 
 For each PV it lists, and for the recorded `PV`, check its generated Deployment
-the same way: `dep=$(kubectl get deploy -A -o name)`, then
-`printf '%s\n' "$dep" | grep -F -- "<pv>"`. Exit code 1 (no line) means none is
-left; a listed line is residue, and any other code is an error that shows
-nothing.
+(set `P` to the PV name):
+
+```bash
+if dep=$(kubectl get deploy -A -o name); then
+  printf '%s\n' "$dep" | grep -F -- "$P"
+  case $? in
+    0) echo "residue: a Deployment for $P is left" ;;
+    1) echo "no Deployment for $P" ;;
+    *) echo "STOP: grep failed; nothing shown" ;;
+  esac
+else
+  echo "STOP: the Deployment query failed; nothing shown"
+fi
+```
 
 **If the PVC was not found** at the first step, its UID is unknown. List the PVs
 whose claim names `default/sw-block-example-pvc` with the same query, matching
@@ -645,14 +655,20 @@ checks the same residue classes used by release QA, on that host; its
 Manual spot checks, on every node:
 
 ```bash
-sc=$(kubectl get sc -o name) && { printf '%s\n' "$sc" | grep sw-block || echo "no sw-block StorageClass"; }
-dep=$(kubectl get deploy -A -o name) && { printf '%s\n' "$dep" | grep sw-block || echo "no sw-block deployments"; }
+for q in sc 'deploy -A'; do
+  if out=$(kubectl get $q -o name); then
+    printf '%s\n' "$out" | grep sw-block
+    case $? in 0) echo "residue: $q" ;; 1) echo "no sw-block $q" ;; *) echo "STOP: grep failed for $q" ;; esac
+  else
+    echo "STOP: kubectl get $q failed; nothing shown"
+  fi
+done
 sudo iscsiadm -m session; echo "rc=$?"
 sudo iscsiadm -m node; echo "rc=$?"
 ```
 
-The two `no ...` lines are shown only when their `kubectl` query succeeded; a
-failed query prints its error and nothing else. For `iscsiadm`, `rc=21`
+A `no sw-block ...` line is shown only when its `kubectl` query succeeded and
+`grep` found nothing (exit 1); a failed query or `grep` prints `STOP`. For `iscsiadm`, `rc=21`
 (`No active sessions`, `No records found`) is the clean result; `rc=0` lists
 sessions or records, and any line naming `io.seaweedfs` is Seaweed Block
 residue; any other code is an error (permission, service or device) that shows
@@ -668,8 +684,8 @@ iscsi_residue_count=0
 multipath_residue_count=0
 process_residue_count=0
 hostpath_residue_count=0
-no sw-block StorageClass
-no sw-block deployments
+no sw-block sc
+no sw-block deploy -A
 iscsiadm: No active sessions.
 rc=21
 iscsiadm: No records found
