@@ -104,7 +104,7 @@ func purgeExpiredLocalDateDirs(dir, cutoff string) {
 
 // purgeExpiredFilerDateDirs lists dir on the target filer and removes every
 // expired date directory. Unlike a replicated delete, a failed child keeps its
-// date directory for the next pass, and lock marks are honored.
+// date directory for the next pass.
 func purgeExpiredFilerDateDirs(client filer_pb.FilerClient, dir, cutoff string) {
 	var expired []string
 	err := filer_pb.ReadDirAllEntries(context.Background(), client, util.FullPath(dir), "", func(entry *filer_pb.Entry, isLast bool) error {
