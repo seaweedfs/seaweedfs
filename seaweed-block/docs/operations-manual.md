@@ -106,9 +106,9 @@ systemd and root access.
 
 3. **A disk for the volume's local data.** Each volume keeps its WAL and local copy under
    `/var/lib/sw-block-volume/<volume>`, its durable root. That is on the root disk by default. Put it on
-   low-latency local storage (NVMe or equivalent): keep the path, and have that disk mounted at this directory or
-   above it. As shipped, the unit can write volume data only there (`ProtectSystem=strict` and its
-   `StateDirectory`), so a `--durable-root` outside it does not work. Guest flush latency depends on
+   low-latency local storage (NVMe or equivalent): keep the path, and mount that disk there or above it. The shipped
+   unit uses `ProtectSystem=strict` and grants persistent volume storage under its own `StateDirectory`; changing
+   `--durable-root` alone does not grant write access to another disk. Guest flush latency depends on
    the durable root's sync latency when writes need syncing. Snapshots and cuts that sync the store can also take
    longer on slower storage. See
    [where to put the durable root](standalone-deployment.md#durable-root-storage). To size the
