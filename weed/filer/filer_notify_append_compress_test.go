@@ -201,6 +201,20 @@ func TestMetaLogPieceFallsBackWhenMetaCollectionIsFull(t *testing.T) {
 	entry, err := f.FindEntry(ctx, appendTestLog)
 	require.NoError(t, err)
 	assert.Equal(t, int32(2*24*60*60), entry.TtlSec)
+
+	// A rule change must not expire later chunks before the file referencing them.
+	require.NoError(t, f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{
+		LocationPrefix: SystemLogDir + "/",
+		Ttl:            "1h",
+	}))
+	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("y")))
+	assert.Equal(t, "2d", (<-master.requests).GetTtl())
+	require.NoError(t, f.appendToFile(ctx, SystemLogDir+"/2026-11-05/10-01.00000001", []byte("z")))
+	assert.Equal(t, "1h", (<-master.requests).GetTtl())
+
+	f.FilerConf.DeleteLocationConf(SystemLogDir + "/")
+	require.NoError(t, f.appendToFile(ctx, string(appendTestLog), []byte("w")))
+	assert.Equal(t, "2d", (<-master.requests).GetTtl(), "removing the rule must not strand a permanent chunk")
 }
 
 func TestMetaLogPieceFallsBackWhileMetaCollectionKeepsGrowing(t *testing.T) {

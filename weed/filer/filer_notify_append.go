@@ -176,6 +176,20 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 	}
 
 	requests, ttlSec := f.metaLogAssignRequests(targetFile, len(data))
+	if f.metaLogUsePathTTL {
+		// Several flushes can append to the same minute file. A rule change
+		// takes effect on the next file, even when the old TTL was zero.
+		entry, err := f.FindEntry(ctx, util.FullPath(targetFile))
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			return nil, 0, fmt.Errorf("find %s before log assignment: %w", targetFile, err)
+		}
+		if entry != nil && entry.TtlSec != ttlSec {
+			ttlSec = entry.TtlSec
+			for _, request := range requests {
+				request.Ttl = needle.SecondsToTTL(ttlSec)
+			}
+		}
+	}
 	assignResult, err := f.assignMetaLogPiece(ctx, requests)
 	if err != nil {
 		return nil, 0, fmt.Errorf("AssignVolume: %w", err)
