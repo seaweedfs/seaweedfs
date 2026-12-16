@@ -216,7 +216,7 @@ func TestUnfinishedMoveFailsAVolumeShortOfCopiesOnTheTarget(t *testing.T) {
 			t.Errorf("volume %d: unfinishedMove = %v, want unfinished %v", vid, err, unfinished)
 		}
 	}
-	if err := unfinishedMove(topology, 1, cfg); err == nil || !strings.Contains(err.Error(), "volume.fix.replication adds") {
+	if err := unfinishedMove(topology, 1, cfg); err == nil || !strings.Contains(err.Error(), "volume.fix.replication -apply adds") {
 		t.Errorf("volume 1: unfinishedMove = %v, want it to point at volume.fix.replication", err)
 	}
 	cfg.options.ToReplication = "010"
@@ -225,7 +225,7 @@ func TestUnfinishedMoveFailsAVolumeShortOfCopiesOnTheTarget(t *testing.T) {
 		t.Fatalf("volume 4 with to_replication 010: unfinishedMove found nothing missing")
 	}
 	// the copy left may still carry replication 000, which volume.fix.replication takes as complete
-	if !strings.Contains(err.Error(), "volume.configure.replication -volumeId=4 -replication=010, then volume.fix.replication") {
+	if !strings.Contains(err.Error(), "volume.configure.replication -volumeId=4 -replication=010, then volume.fix.replication -apply,") {
 		t.Errorf("volume 4: unfinishedMove = %v, want it to configure the replication first", err)
 	}
 }
