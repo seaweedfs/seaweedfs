@@ -881,7 +881,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			Path:             assignPath,
 			ExpectedDataSize: expectedDataSize,
 			TtlSec:           lifecycleTTLSec,
-			RequireNoTtl:     trackLayout,
+			RequireNoTtl:     ranges != nil,
 		})
 		if err != nil {
 			return nil, nil, err
@@ -1248,7 +1248,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				Condition:          cond,
 				Fsync:              expectedCollection != "",
 				ExpectedCollection: expectedCollection,
-				RequireNoTtl:       trackLayout,
+				RequireNoTtl:       ranges != nil,
 			}
 			glog.V(3).Infof("putToFiler: Calling CreateEntry for %s", filePath)
 			createSubmitted = true

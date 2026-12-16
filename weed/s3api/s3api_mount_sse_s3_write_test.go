@@ -23,6 +23,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/mount_write"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
@@ -438,6 +439,7 @@ type sseS3RoundTripFiler struct {
 	volume             *sseS3RoundTripVolume
 	assignedCollection string
 	deletePort         uint32
+	ttlSec             int32
 	mu                 sync.Mutex
 	entries            map[string]*filer_pb.Entry
 	nextKey            uint64
@@ -457,8 +459,12 @@ func newSSES3RoundTripFiler(vol *sseS3RoundTripVolume, collection string) *sseS3
 	}
 }
 
-func (f *sseS3RoundTripFiler) AssignVolume(ctx context.Context, _ *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+func (f *sseS3RoundTripFiler) AssignVolume(ctx context.Context, req *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
 	f.mu.Lock()
+	if req.RequireNoTtl && f.ttlSec != 0 {
+		f.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s resolves to ttl %ds", filer_pb.ErrTtlNotAllowed, req.Path, f.ttlSec)
+	}
 	f.nextKey++
 	fid := fmt.Sprintf("3,%08x01", f.nextKey)
 	barrier := f.assignBarrier
@@ -511,13 +517,21 @@ func (f *sseS3RoundTripFiler) CreateEntry(_ context.Context, req *filer_pb.Creat
 	if req.ExpectedCollection != f.assignedCollection {
 		return nil, status.Error(codes.FailedPrecondition, "missing collection guard")
 	}
-	if len(req.Entry.Extended[s3_constants.MountSSES3LayoutKey]) != 0 && !req.RequireNoTtl {
-		return nil, status.Error(codes.FailedPrecondition, "missing TTL guard")
-	}
 	if !req.Fsync {
 		return nil, status.Error(codes.FailedPrecondition, "missing metadata fsync")
 	}
 	stored := f.entries[full]
+	// Retained chunks must never carry over into a TTL'd revision.
+	for _, c := range req.Entry.Chunks {
+		for _, old := range stored.GetChunks() {
+			if !req.RequireNoTtl && c.GetFileIdString() == old.GetFileIdString() {
+				return nil, status.Error(codes.FailedPrecondition, "missing TTL guard")
+			}
+		}
+	}
+	if req.RequireNoTtl && f.ttlSec != 0 {
+		return &filer_pb.CreateEntryResponse{Error: filer_pb.ErrTtlNotAllowed.Error(), ErrorCode: filer_pb.FilerError_TTL_NOT_ALLOWED}, nil
+	}
 	if f.beforeCommit != nil {
 		f.beforeCommit(stored)
 		f.beforeCommit = nil
@@ -535,6 +549,9 @@ func (f *sseS3RoundTripFiler) CreateEntry(_ context.Context, req *filer_pb.Creat
 		}
 	}
 	f.entries[full] = proto.Clone(req.Entry).(*filer_pb.Entry)
+	if f.ttlSec != 0 {
+		f.entries[full].Attributes.TtlSec = f.ttlSec
+	}
 	f.revision++
 	f.entries[full].CommitTsNs = 1<<50 + f.revision
 	return &filer_pb.CreateEntryResponse{LogTsNs: f.entries[full].CommitTsNs}, nil
@@ -945,6 +962,47 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			}
 		}
 		check(winner, expected)
+	})
+	t.Run("a TTL rule added later refuses only partial publication", func(t *testing.T) {
+		const object = "alice/ttl.bin"
+		const full = "/buckets/b/" + object
+		fakeFiler.seed(full, &filer_pb.Entry{Name: "ttl.bin", Attributes: &filer_pb.FuseAttributes{Inode: 78, FileMode: 0100640, Uid: 1000, Gid: 100}})
+		post := func(old *filer_pb.Entry, body []byte, wire string) *httptest.ResponseRecorder {
+			return doMountUpload(object, body, objectETag(old), 78, fmt.Sprintf("weed-mount-revision=%d", old.CommitTsNs),
+				"weed-mount-upload="+uuid.NewString(), "weed-mount-ranges="+wire)
+		}
+		data := make([]byte, 2<<20+7)
+		if _, err := rand.Read(data); err != nil {
+			t.Fatal(err)
+		}
+		if rec := post(fakeFiler.entry(full), data, "full"); rec.Code != 200 {
+			t.Fatalf("seed POST %d", rec.Code)
+		}
+		base := fakeFiler.entry(full)
+		setTTL := func(sec int32) {
+			fakeFiler.mu.Lock()
+			fakeFiler.ttlSec = sec
+			fakeFiler.mu.Unlock()
+		}
+		setTTL(3600)
+		defer setTTL(0)
+		if rec := post(base, data[:1<<20], fmt.Sprintf("0-%d", 1<<20)); rec.Code == 200 {
+			t.Fatal("partial publication reused chunks under a TTL rule")
+		}
+		if !proto.Equal(fakeFiler.entry(full), base) {
+			t.Fatal("refused partial publication changed the entry")
+		}
+		for _, c := range base.Chunks {
+			if len(vol.stored(c.GetFileIdString())) == 0 {
+				t.Fatal("refused partial publication reclaimed a retained chunk")
+			}
+		}
+		if rec := post(base, data, "full"); rec.Code != 200 {
+			t.Fatalf("full publication under a TTL rule: %d %s", rec.Code, rec.Body)
+		}
+		if e := fakeFiler.entry(full); e.Attributes.TtlSec != 3600 || mount_write.Eligible(e, "tenant-a") {
+			t.Fatal("a TTL'd revision must not be eligible for chunk reuse")
+		}
 	})
 	t.Run("conditional replacement preserves POSIX attributes and decrypts new bytes", func(t *testing.T) {
 		const object = "alice/posix.bin"
