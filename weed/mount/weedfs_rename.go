@@ -568,6 +568,11 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 
 	// Held before the DLM locks, the order a create below it takes them in.
 	if wfs.option.SSES3Incremental {
+		// Refuse locally. Skipping hydration and still sending the RPC
+		// would let a peer swap the directory for a regular file first.
+		if in.Flags == RenameEmptyFlag && oldEntry.GetIsDirectory() && newEntry != nil && !newEntry.IsDirectory {
+			return fuse.ENOTDIR
+		}
 		// Prevent a writer from starting a new partial stage after the
 		// destination has been materialized and before its name is gone.
 		unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "SSE rename", oldPath, newPath)
@@ -681,6 +686,14 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	var mappedSourceInode uint64
 	if sourceMapped {
 		mappedSourceInode = sourceInode
+		// A final release must see the moved placeholder before rollback.
+		if wfs.option.SSES3CSIWrite {
+			if fh, ok := wfs.fhMap.FindFileHandle(sourceInode); ok {
+				if id, held := wfs.fhMap.hold(fh); held {
+					defer wfs.ReleaseHandle(id)
+				}
+			}
+		}
 	}
 	if sourceMapped {
 		// Case 1: handle still open with deferred metadata, or with staged
@@ -758,8 +771,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	var failed fuse.Status
 	err := func() error {
 		defer wfs.lockRenamePublication(oldPath, newPath, below...)()
-		// The filer refuses a directory over a file and keeps the target.
-		if replacedInode != 0 && wfs.option.SSES3Incremental && !oldEntry.GetIsDirectory() {
+		if replacedInode != 0 && wfs.option.SSES3Incremental {
 			_, unlock, target := wfs.lockHandleForDelete(replacedInode)
 			err := target.materializeBeforeDelete(ctx)
 			unlock()

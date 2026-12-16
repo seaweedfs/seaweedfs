@@ -399,11 +399,11 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 			return fuse.EIO
 		}
 	}
-	var uncertainOwner bool
+	var retryWrite bool
 	defer func() {
 		switch {
 		case result == fuse.OK:
-		case result != fuse.EINTR && !uncertainOwner:
+		case result != fuse.EINTR && !retryWrite:
 			wfs.abortCSIStageLocked(ctx, fh, result)
 		case fh.sseStage != nil:
 			// A write past the size limit never lands, so it leaves no hole.
@@ -471,7 +471,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 		ack, _, lookupErr := wfs.lookupFilerEntry(ctx, fh.FullPath())
 		retry := lookupErr == nil && wfs.rebaseOnPriorCSIPublication(fh, stage, ack)
 		if lookupErr != nil && !errors.Is(lookupErr, filer_pb.ErrNotFound) {
-			uncertainOwner = true
+			retryWrite = true
 			err = lookupErr
 		}
 		fh.entryLock.Lock()
@@ -481,6 +481,10 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	}
 	if err != nil {
 		fh.entryLock.Unlock()
+		var readErr sseRangeReadError
+		if errors.As(err, &readErr) && csiEncryptedWriteError(err) == fuse.EIO && !isClientRejectedS3Error(err) {
+			retryWrite = true
+		}
 		wfs.settleSSEQuota(quotaDelta, 0)
 		stage.chargedQuota -= quotaDelta
 		if createdStage {
@@ -717,7 +721,13 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 			}
 		}
 		if err != nil && stage.uploadID == "" {
-			return csiEncryptedWriteError(err)
+			// A refused preparation GET is as definitive as a refused POST
+			// once no earlier publication could still have won.
+			status := csiEncryptedWriteError(err)
+			if status == fuse.Status(syscall.ESTALE) && len(stage.priorIDs) == 0 {
+				wfs.abortCSIStageLocked(ctx, fh, status)
+			}
+			return status
 		}
 		var respErr *smithyhttp.ResponseError
 		switch {
@@ -763,6 +773,9 @@ func (wfs *WFS) recoverCSIReadLocked(ctx context.Context, fh *FileHandle, stage 
 		dir, _ := path.DirAndName()
 		revision := stage.base.CommitTsNs
 		st := wfs.acceptCSIStageLocked(ctx, fh, path, dir, stage, stage.acceptedETag)
+		// A read never aborts the stage. A later flush needs a fresh owner
+		// observation, even if its own lookup returns NotFound.
+		stage.owner = nil
 		if st == fuse.EIO && fh.sseStage == stage && stage.base.CommitTsNs != revision {
 			// Rebased onto an earlier upload. Only the flush failed; the
 			// read source is restored.
@@ -873,6 +886,18 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 	if created != nil && (created.CommitTsNs == 0 || stage.base.CommitTsNs != created.CommitTsNs) {
 		wfs.finishCSIStage(stage, false)
 		return fuse.Status(syscall.ESTALE)
+	}
+
+	// A truncate may discard a failed edit before any read has reconciled
+	// a delayed upload. Only our own publication can replace the base.
+	if len(stage.priorIDs) != 0 && stage.failedWrite[1] != 0 {
+		ack, _, err := wfs.lookupFilerEntry(ctx, path)
+		if err != nil {
+			return csiEncryptedWriteError(err)
+		}
+		if ack.CommitTsNs != stage.base.CommitTsNs && !wfs.rebaseOnPriorCSIPublication(fh, stage, ack) {
+			return fuse.Status(syscall.ESTALE)
+		}
 	}
 
 	// The stage's pages are immutable while we hold the handle lock. Change

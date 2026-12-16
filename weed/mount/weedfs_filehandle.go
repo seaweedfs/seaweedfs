@@ -190,9 +190,8 @@ func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
 		wfs.pendingAsyncFlush[fhToRelease.inode] = done
 		if !fhToRelease.asyncFlushPending {
 			// Rollback can perform a Filer RPC. Fence only this inode, without
-			// holding the map mutex or delaying unrelated opens. Shutdown
-			// waits for it like an async flush.
-			wfs.asyncFlushWg.Add(1)
+			// holding the map mutex or delaying unrelated opens. The
+			// deletion itself joins the shutdown drain before its RPC.
 			wfs.pendingAsyncFlushMu.Unlock()
 			fhToRelease.ReleaseHandle()
 			wfs.pendingAsyncFlushMu.Lock()
@@ -200,7 +199,6 @@ func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
 			delete(wfs.pendingAsyncFlush, fhToRelease.inode)
 			close(done)
 			wfs.pendingAsyncFlushMu.Unlock()
-			wfs.asyncFlushWg.Done()
 			return
 		}
 		// Add(1) while holding the mutex so WaitForAsyncFlush cannot

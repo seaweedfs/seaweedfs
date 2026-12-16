@@ -206,6 +206,22 @@ func TestCSISSERollbackHoldsShutdownDrain(t *testing.T) {
 			w.WaitForAsyncFlush()
 			close(drained)
 		}()
+		// Wait until shutdown has closed admission, so an unscheduled
+		// waiter cannot make the blocked-drain assertion pass.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			w.pendingAsyncFlushMu.Lock()
+			closed := w.sseRollbackClosed
+			w.pendingAsyncFlushMu.Unlock()
+			if closed {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Error("shutdown never reached the drain")
+				return
+			}
+			runtime.Gosched()
+		}
 		select {
 		case <-drained:
 		case <-time.After(100 * time.Millisecond):
@@ -372,5 +388,76 @@ func TestCSISSEInterruptedAppendPastLimitHoldsNothing(t *testing.T) {
 	in.Offset = 0
 	if _, st := w.Write(nil, &in, []byte("a")); st != fuse.OK {
 		t.Fatalf("write after an append that could never land = %v", st)
+	}
+}
+
+func TestCSISSELateReleaseAfterDrain(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	path := fh.FullPath()
+	w.option.Quota = 1
+	if _, st := w.Write(nil, &in, []byte("ab")); st != fuse.Status(syscall.ENOSPC) {
+		t.Fatal(st)
+	}
+	w.WaitForAsyncFlush()
+	f.beforeRollback = func(*filer_pb.Entry) { t.Error("rollback started after shutdown") }
+	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	if _, ok := w.fhMap.FindFileHandle(fh.inode); ok || f.stored(path) == nil {
+		t.Fatal("late release must close the handle and leave the placeholder")
+	}
+}
+
+func TestCSISSEFinalReleaseDuringRename(t *testing.T) {
+	w, f, _, fh, in := newSSEHandle(t)
+	old := fh.FullPath()
+	w.option.Quota = 1
+	if _, st := w.Write(nil, &in, []byte("ab")); st != fuse.Status(syscall.ENOSPC) {
+		t.Fatal(st)
+	}
+	f.beforeRename = func() { w.ReleaseHandle(FileHandleId(in.Fh)) }
+	if st := renameWithFlags(w, 1, "stage", "renamed", 0); st != fuse.OK {
+		t.Fatal(st)
+	}
+	if f.stored(old) != nil || f.stored("/buckets/b/pvc1/renamed") != nil || f.deletes != 1 {
+		t.Fatal("final release did not retire the moved placeholder")
+	}
+}
+
+func TestIncrementalSSES3StalePreparation(t *testing.T) {
+	w, f, g, fh, header, handle := openIncrementalSSES3(t)
+	in := &fuse.WriteIn{InHeader: header, Fh: handle, Offset: 7, Size: 1}
+	if _, st := w.Write(nil, in, []byte{6}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	fh.sseStage.partial.rebased = true // force full preparation
+	peer := f.stored(fh.FullPath())
+	peer.CommitTsNs++
+	peer.Extended[s3_constants.ExtETagKey] = []byte("other")
+	f.put(fh.FullPath(), peer)
+	g.mu.Lock()
+	obj := g.objects["/b/pvc1/peer"]
+	obj.etag = "\"other\""
+	g.objects["/b/pvc1/peer"] = obj
+	g.mu.Unlock()
+	if st := w.Fsync(nil, &fuse.FsyncIn{InHeader: header, Fh: handle}); st != fuse.Status(syscall.ESTALE) || fh.sseStage != nil || g.postCalls.Load() != 0 {
+		t.Fatalf("stale preparation: %v, stage kept=%t", st, fh.sseStage != nil)
+	}
+	if _, st := w.Write(nil, in, []byte{9}); st != fuse.Status(syscall.ESTALE) {
+		t.Fatal(st)
+	}
+}
+
+func TestIncrementalSSES3ReadConflictDoesNotCacheOwner(t *testing.T) {
+	w, f, _, fh, header, handle := openIncrementalSSES3(t)
+	if _, st := w.Write(nil, &fuse.WriteIn{InHeader: header, Fh: handle, Offset: 128 << 10, Size: 1}, []byte{7}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	stage := fh.sseStage
+	stage.uploadID = "unconfirmed"
+	peer := f.stored(fh.FullPath())
+	peer.CommitTsNs++
+	peer.Extended[s3_constants.ExtETagKey] = []byte("peer")
+	f.put(fh.FullPath(), peer)
+	if st := w.recoverCSIReadLocked(t.Context(), fh, stage); st != fuse.Status(syscall.ESTALE) || stage.owner != nil {
+		t.Fatalf("read recovery: %v, stale snapshot retained=%t", st, stage.owner != nil)
 	}
 }
