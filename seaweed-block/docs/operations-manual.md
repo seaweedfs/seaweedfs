@@ -582,7 +582,7 @@ until `sudo systemctl restart sw-blockmaster`.
    ```bash
    IQN=iqn.2026-12.io.seaweedfs:v1
    S=$(sudo iscsiadm -m session 2>&1); rc=$?
-   if [ "$rc" = 21 ] || { [ "$rc" = 0 ] && ! printf '%s\n' "$S" | awk -v t="$IQN" '$4 == t {f=1} END {exit !f}'; }; then
+   if [ "$rc" = 21 ] || { [ "$rc" = 0 ] && printf '%s\n' "$S" | awk -v t="$IQN" '$4 == t {f=1} END {exit (f ? 1 : 0)}'; }; then
      sudo iscsiadm -m discovery -t sendtargets -p 127.0.0.1:3260 &&
        sudo iscsiadm -m node -T "$IQN" -p 127.0.0.1:3260 --login && echo 'logged in'
    else
@@ -851,12 +851,13 @@ A deleted name is never created again. To delete the restored volume `v2`:
      inactive|failed)
        root=$(sudo systemd-run --quiet --wait --pipe --collect --uid=sw-block --gid=sw-block \
          --property=EnvironmentFile=/etc/sw-block/volumes/v2.env /usr/bin/printenv SWB_DURABLE_ROOT) &&
-       test -n "$root" && sudo test -d "$root" &&
+       test -n "$root" && root=$(sudo realpath -e -- "$root") && sudo test -d "$root" &&
+       case "$root" in *[[:space:]\\]*) false ;; esac &&   # mount targets are compared as plain text
        mounted_at=$(sudo findmnt --noheadings --list --output TARGET --target "$root") &&
        test "$mounted_at" = "$expected_mount" &&
        dir="$root/v2-<id8>" &&
        mounts=$(sudo findmnt --noheadings --list --output TARGET) &&
-       ! printf '%s\n' "$mounts" | awk -v d="$dir" '$0 == d || index($0, d "/") == 1 {f=1} END {exit !f}' &&
+       printf '%s\n' "$mounts" | awk -v d="$dir" '$0 == d || index($0, d "/") == 1 {f=1} END {exit (f ? 1 : 0)}' &&
        {
          if sudo test -d "$dir" && sudo test ! -L "$dir"; then
            test "$(sudo findmnt --noheadings --list --output TARGET --target "$dir")" = "$expected_mount" &&
@@ -871,9 +872,11 @@ A deleted name is never created again. To delete the restored volume `v2`:
    ```
 
    The transient unit reads `SWB_DURABLE_ROOT` with the same `EnvironmentFile` quoting rules as the holder. The
-   snippet checks that the durable root and the directory itself are on the expected mount, and that nothing is
-   mounted at or under the directory (`rm --one-file-system` does not skip a mount at the directory it is given),
-   before removing anything; if the mount list cannot be read, it removes nothing. If the filesystem is
+   snippet resolves the durable root to its canonical path (a root with whitespace or a backslash is refused, since
+   mount targets are compared as text), checks that the root and the directory itself are on the expected mount, and
+   that nothing is mounted at or under the directory (`rm --one-file-system` does not skip a mount at the directory
+   it is given), before removing anything. Each check passes only on a successful positive answer: if the mount list
+   cannot be read or a check fails to run, it removes nothing. If the filesystem is
    missing, mount it and rerun. If removing the settings file fails after the directory is gone, fix the cause and
    rerun. With the expected filesystem mounted, the snippet skips the absent directory and retries the settings file.
 
@@ -1839,11 +1842,12 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
      root=$(printf '%s\n' "$env" | sed -n 1p) &&
      id=$(printf '%s\n' "$env" | sed -n 2p | awk '{for (i = 1; i <= NF; i++) if ($i == "--layout-id") {n++; v = $(i + 1)}}
        END {if (n == 1 && length(v) == 32 && v !~ /[^0-9a-f]/) print v}') &&
-     test -n "$root" && test -n "$id" && test -d "$root" &&
+     test -n "$root" && test -n "$id" && root=$(realpath -e -- "$root") && test -d "$root" &&
+     case "$root" in *[[:space:]\\]*) false ;; esac &&   # mount targets are compared as plain text
      test "$(findmnt --noheadings --list --output TARGET --target "$root")" = "$expected_mount" &&
      dir="$root/v1-$(printf %.8s "$id")" &&
      mounts=$(findmnt --noheadings --list --output TARGET) &&
-     ! printf '%s\n' "$mounts" | awk -v d="$dir" '$0 == d || index($0, d "/") == 1 {f=1} END {exit !f}' &&
+     printf '%s\n' "$mounts" | awk -v d="$dir" '$0 == d || index($0, d "/") == 1 {f=1} END {exit (f ? 1 : 0)}' &&
      {
        if test -d "$dir" && test ! -L "$dir"; then
          test "$(findmnt --noheadings --list --output TARGET --target "$dir")" = "$expected_mount" &&

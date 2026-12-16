@@ -495,9 +495,8 @@ so such a rerun did not finish either.
 ## Replicated volumes (preview)
 
 Replicated volumes (`replication_factor` above 1) are a preview in v1.x (v1.0 and v1.1.x). In the acknowledging modes (`sync-quorum`,
-`sync-all`) they keep acknowledged data, with one v1.1.4 limit: after an unplanned failover, writes the guest saw
-complete after its last successful flush (`fsync`) may be missing on the promoted replica, so stop the workload and
-recover the guest as after a crash (below). Over NVMe/TCP with native multipath, a flush in flight when the
+`sync-all`), after an unplanned failover, writes the guest saw complete after its last successful flush (`fsync`)
+may be missing on the promoted replica: stop the workload and recover the guest as after a crash (below). Over NVMe/TCP with native multipath, a flush in flight when the
 target stopped can be reported successful
 ([known issue](releases/v1.1.4.md#known-issue-a-flush-in-flight-when-the-target-stops-can-be-reported-successful-over-nvmetcp-native-multipath)),
 so a successful flush there is not proof either. The default `best-effort` acknowledges a write with no replica, and a

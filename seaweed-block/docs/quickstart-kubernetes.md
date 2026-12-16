@@ -500,39 +500,50 @@ PV, the writer or reader pod, the generated blockvolume Deployment). Remove them
 before running the helper again or uninstalling:
 
 ```bash
-PV=$(kubectl get pvc sw-block-example-pvc -o jsonpath='{.spec.volumeName}') && [ -n "$PV" ] &&
-  echo "PV=$PV" &&                                                   # record it before the delete
+NS=default
+ID=$(kubectl -n "$NS" get pvc sw-block-example-pvc -o jsonpath='{.metadata.uid} {.spec.volumeName}') &&
+  read -r CLAIM_UID PV <<<"$ID" && [ -n "$CLAIM_UID" ] &&
+  echo "claim $NS/sw-block-example-pvc uid=$CLAIM_UID PV=${PV:-none recorded}" &&   # record before the delete
   kubectl delete pod sw-block-example-writer sw-block-example-reader --ignore-not-found &&
   kubectl delete -f examples/kubernetes/basic-app/storageclass-pvc.yaml --ignore-not-found &&
   echo 'example deleted'
 ```
 
-It deletes only after it recorded the PV, and the PVC only after the pods were
-deleted. If it stops at the first line:
+It deletes only after it recorded the claim's identity, and the PVC only after
+the pods were deleted. `PV=none recorded` means the PVC had not recorded a bound
+volume yet, not that none was provisioned: a PV can exist before the claim
+records it. If the first line fails, nothing was deleted: fix access and run it
+again. If the PVC is not found, its identity is unknown; see below.
 
-- **The PVC is not found:** it was deleted earlier. Find its PV by the claim it
-  recorded, `kubectl get pv -o custom-columns=NAME:.metadata.name,CLAIM:.spec.claimRef.name`
-  (the row whose claim is `sw-block-example-pvc`), set `PV` to it, delete the
-  pods and the example file, then check as below.
-- **`PV=` would be empty** (the PVC exists but never bound): no volume was
-  provisioned. Delete the pods and the example file; there is no PV to check.
-- **Any other error:** fix access and run it again; it is not a sign that
-  anything is gone.
-
-Then check by the recorded name, and only from a query that succeeded. Neither
-the PV nor the generated Deployment (`sw-blockvolume-<volume id>-<replica>` in
-the release namespace) carries the example's name: both are named from the
-provisioned volume (`pvc-...`), so a search for `sw-block-example` cannot show
-they are gone:
+Then check by the recorded identity, and only from queries that succeeded.
+Neither the PV nor the generated Deployment (`sw-blockvolume-<volume id>-<replica>`
+in the release namespace) carries the example's name: both are named from the
+provisioned volume (`pvc-...`). Find every PV whose claim is this PVC (namespace,
+name and UID), so a PV the claim never recorded is found too:
 
 ```bash
-[ -n "$PV" ] && out=$(kubectl get pv,deploy -A -o name) &&
-  { printf '%s\n' "$out" | grep -F -- "$PV" || echo "PV $PV and its Deployment gone"; }
+out=$(kubectl get pv -o jsonpath='{range .items[*]}{.metadata.name} {.spec.claimRef.namespace} {.spec.claimRef.name} {.spec.claimRef.uid}{"\n"}{end}') &&
+  printf '%s\n' "$out" | awk -v ns="$NS" -v u="$CLAIM_UID" \
+    '$2 == ns && $3 == "sw-block-example-pvc" && $4 == u {print "PV still there: " $1; f=1} END {exit (f ? 1 : 0)}' &&
+  echo "no PV claims $NS/sw-block-example-pvc uid=$CLAIM_UID"
 ```
 
-If the query fails, nothing is shown about absence: fix access and run it
-again. If the PV is listed, `kubectl describe pv "$PV"` shows whether its
-delete is pending (below).
+For each PV it lists, and for the recorded `PV`, check its generated Deployment
+the same way: `dep=$(kubectl get deploy -A -o name)`, then
+`printf '%s\n' "$dep" | grep -F -- "<pv>"`. Exit code 1 (no line) means none is
+left; a listed line is residue, and any other code is an error that shows
+nothing.
+
+**If the PVC was not found** at the first step, its UID is unknown. List the PVs
+whose claim names `default/sw-block-example-pvc` with the same query, matching
+namespace and name only. One such PV, `Released`, from this run: record it and
+check its Deployment as above. More than one, or one you cannot tie to this run
+(an older claim with the same name): stop and inspect them by hand; do not treat
+the result as clean.
+
+If a query fails, nothing is shown about absence: fix access and run it
+again. If a PV is listed, `kubectl describe pv <pv>` shows whether its delete
+is pending (below).
 
 The PV and the generated Deployment may stay: in v1.1.x a provisioned volume's
 PVC delete can answer `delete pending` (its generated blockvolume pod has

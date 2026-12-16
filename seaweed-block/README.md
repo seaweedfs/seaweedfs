@@ -152,7 +152,8 @@ boot disk, and every Seaweed Block disk has the same model, so find the device b
 guessed name. The commands below format the device only when every check passes: every subsystem record could be
 read, exactly one namespace has the NQN, it is a 256 MiB `SeaweedFS V3 BlockVol` disk, `wipefs` finds no signature
 on it (no filesystem, partition table or RAID member), and it has no partitions, no holders (device-mapper or md) and
-no mount. Each value is read into a variable first, and a failed read stops the line.
+no mount (by device number, whatever path it was mounted through). Each value is read into a variable first, and a
+failed read or check stops the line.
 
 ```bash
 DEVS=()
@@ -168,7 +169,8 @@ echo "${DEVS[@]}"
   read -r MODEL < "/sys/block/$N/device/model" && [ "$MODEL" = 'SeaweedFS V3 BlockVol' ] &&
   HOLDERS=$(ls -A "/sys/block/$N/holders") && [ -z "$HOLDERS" ] &&
   ! compgen -G "/sys/block/$N/${N}p*" >/dev/null &&                                # no partitions
-  MOUNTS=$(cat /proc/self/mounts) && ! printf '%s\n' "$MOUNTS" | awk -v d="$DEV" '$1 == d {f=1} END {exit !f}' &&
+  read -r MAJMIN < "/sys/block/$N/dev" && MI=$(cat /proc/self/mountinfo) &&            # mounts by device number
+  printf '%s\n' "$MI" | awk -v m="$MAJMIN" '$3 == m {f=1} END {exit (f ? 1 : 0)}' &&
   SIG=$(sudo wipefs -- "$DEV") && [ -z "$SIG" ] && sudo mkfs.ext4 "$DEV" &&
   sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1 &&
   echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt >/dev/null && sudo sync /mnt/v1/hello.txt /mnt/v1 && echo 'hello.txt written'
