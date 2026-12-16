@@ -28,6 +28,7 @@ func TestWorkerDefaultJobTypes(t *testing.T) {
 		"s3tables_row_ingest",
 		"vacuum",
 		"volume_balance",
+		"volume_tier_move",
 	}
 	got := make([]string, 0, len(handlers))
 	for _, h := range handlers {
