@@ -2701,8 +2701,9 @@ func iamTargetUserName(action string, r *http.Request) string {
 // data-plane policy, which says nothing about administering the credential
 // store.
 //
-// By default users may run self-service actions against their own identity
-// without any IAM grant. With selfServiceRequiresGrant set they need the
+// By default users signing with their own keys may run self-service actions
+// against their own identity without any IAM grant, unless a policy explicitly
+// denies it. With selfServiceRequiresGrant set they need the
 // iam:<Action> grant as AWS requires, authorized against the target user's
 // ARN (the caller's own when UserName is empty), so a policy can confine it
 // to the caller's own keys.
@@ -2732,6 +2733,9 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	// A session caller's name is a federated subject or session id, not the
 	// local user of the same name.
 	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && !hasSessionToken(r) && (targetUserName == "" || targetUserName == identity.Name) {
+		if iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, Action("iam:"+action), fmt.Sprintf("arn:aws:iam:::user/%s", identity.Name), "") {
+			return s3err.ErrAccessDenied
+		}
 		return s3err.ErrNone
 	}
 	if identity.isAdmin() {

@@ -1,10 +1,12 @@
 package s3api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
@@ -261,4 +263,49 @@ func TestAuthorizeIamActionSelfServiceExcludesSessionCallers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func denyOwnKeysPolicy(resource string) string {
+	return `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["iam:CreateAccessKey","iam:DeleteAccessKey","iam:UpdateAccessKey","iam:ListAccessKeys","iam:GetUser"],"Resource":["` + resource + `"]}]}`
+}
+
+// An explicit Deny on a self-service action wins over the default carve-out.
+func TestAuthorizeIamActionSelfServiceHonorsExplicitDeny(t *testing.T) {
+	for _, resource := range []string{"*", "arn:aws:iam:::*", "arn:aws:iam:::user/key_owner", "arn:aws:iam:::user/${aws:username}"} {
+		t.Run(resource, func(t *testing.T) {
+			iam := newIamAuthzTestIam(t)
+			require.NoError(t, iam.PutPolicy("DenyOwnKeysPolicy", denyOwnKeysPolicy(resource)))
+			owner := &Identity{Name: "key_owner", PolicyNames: []string{"PowerUserPolicy", "DenyOwnKeysPolicy"}}
+
+			for _, action := range iamSelfServiceActionNames {
+				assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), owner, action, ""), "%s on itself, implicit", action)
+				assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), owner, action, "key_owner"), "%s on itself", action)
+			}
+		})
+	}
+
+	iam := newIamAuthzTestIam(t)
+	require.NoError(t, iam.PutPolicy("DenyOtherKeysPolicy", denyOwnKeysPolicy("arn:aws:iam:::user/someone_else")))
+	owner := &Identity{Name: "key_owner", PolicyNames: []string{"PowerUserPolicy", "DenyOtherKeysPolicy"}}
+	for _, action := range iamSelfServiceActionNames {
+		assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), owner, action, ""), action)
+	}
+}
+
+func TestAuthorizeIamActionSelfServiceHonorsIAMManagerDeny(t *testing.T) {
+	manager := newTestSTSIntegrationManager(t)
+	require.NoError(t, manager.CreatePolicy(context.Background(), "", "DenyOwnKeys", &policy.PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []policy.Statement{{
+			Effect:   "Deny",
+			Action:   []string{"iam:CreateAccessKey"},
+			Resource: []string{"arn:aws:iam:::user/key_owner"},
+		}},
+	}))
+	iam := &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(manager, "")}
+	owner := &Identity{Name: "key_owner", PolicyNames: []string{"DenyOwnKeys"}}
+
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), owner, "CreateAccessKey", ""))
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), owner, "CreateAccessKey", "key_owner"))
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), owner, "ListAccessKeys", ""))
 }
