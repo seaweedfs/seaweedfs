@@ -128,29 +128,50 @@ sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.t
 It prints every command before it runs it, and each process logs to `./swb-mini/<name>.log`. It does not attach the
 disk: it prints the commands for the next steps (attach, status, snapshot, detach). It takes no scheduled snapshot.
 
-**4. Attach the disk (terminal 2).** Run the `nvme connect` command that `mini` printed. With the default flags it is:
+**4. Attach the disk (terminal 2).** Run the `nvme connect` command that `mini` printed, in bash, and only on a
+host where the trial's NQN is not connected yet: steps 5 and 7 act on every device of that NQN. With the default flags:
 
 ```bash
-sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n nqn.2026-05.io.seaweedfs:v1 --ctrl-loss-tmo=180 --reconnect-delay=2
-lsblk -o NAME,SIZE,MODEL
+NQN=nqn.2026-05.io.seaweedfs:v1
+ok=1
+for s in /sys/class/nvme-subsystem/nvme-subsys*; do
+  [ -e "$s" ] || continue
+  read -r n < "$s/subsysnqn" || { echo "STOP: ${s##*/} cannot be read"; ok=0; continue; }
+  [ "$n" != "$NQN" ] || { echo "STOP: $NQN is already connected"; ok=0; }
+done
+[ "$ok" = 1 ] && sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n "$NQN" --ctrl-loss-tmo=180 --reconnect-delay=2 &&
+  echo connected
 ```
+
+If it prints `STOP`, or does not print `connected`, go no further.
 
 The new 256M device has the model `SeaweedFS V3 BlockVol` (for example `nvme0n1`; the name depends on the host).
 
 **5. Make a filesystem and write a file.** `mkfs.ext4` erases the device. On many cloud hosts `nvme0n1` is the
 boot disk, and every Seaweed Block disk has the same model, so find the device by the trial's NQN, never by a
-guessed name, and stop if the check below shows anything else.
+guessed name. The commands below format the device only when every check passes: every subsystem record could be
+read, exactly one namespace has the NQN, and it is a 256M `SeaweedFS V3 BlockVol` disk with no filesystem or
+partition table.
 
 ```bash
-NQN=nqn.2026-05.io.seaweedfs:v1
-DEV=$(for b in /sys/block/nvme*; do [ "$(cat "$b/device/subsysnqn" 2>/dev/null)" = "$NQN" ] && [ -b "/dev/${b##*/}" ] && echo "/dev/${b##*/}"; done)
-echo "$DEV"; lsblk -o NAME,SIZE,MODEL,FSTYPE "$DEV"   # must be one 256M SeaweedFS disk, with no FSTYPE
-[ -b "$DEV" ] && META=$(lsblk -no FSTYPE,PTTYPE -- "$DEV") && [ -z "$(printf %s "$META" | tr -d '[:space:]')" ] && sudo mkfs.ext4 "$DEV" &&
+DEVS=()
+ok=1
+for b in /sys/block/nvme*; do
+  [[ ${b##*/} =~ ^nvme[0-9]+n[0-9]+$ ]] || continue   # a namespace, not a hidden path device (nvme0c0n1)
+  read -r n < "$b/device/subsysnqn" || { echo "STOP: the subsystem of ${b##*/} cannot be read"; ok=0; continue; }
+  [ "$n" != "$NQN" ] || DEVS+=("/dev/${b##*/}")
+done
+echo "${DEVS[@]}"
+[ "$ok" = 1 ] && [ "${#DEVS[@]}" = 1 ] && DEV=${DEVS[0]} && [ -b "$DEV" ] &&
+  [ "$(lsblk -dno SIZE -- "$DEV" | tr -d ' ')" = 256M ] &&
+  [ "$(lsblk -dno MODEL -- "$DEV" | sed 's/ *$//')" = 'SeaweedFS V3 BlockVol' ] &&
+  META=$(lsblk -no FSTYPE,PTTYPE -- "$DEV") && [ -z "$(printf %s "$META" | tr -d '[:space:]')" ] && sudo mkfs.ext4 "$DEV" &&
   sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1 &&
   echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt >/dev/null && sudo sync /mnt/v1/hello.txt /mnt/v1 && echo 'hello.txt written'
 ```
 
-It prints `hello.txt written` only when every step passed; if it does not, stop here. After `sync` the file is on
+It prints `hello.txt written` only when every check and step passed; if it prints `STOP`, more or fewer than one
+device, or not `hello.txt written`, stop here. After `sync` the file is on
 the host's local disk. It is not in SeaweedFS until the next checkpoint or snapshot.
 
 **6. Take a snapshot.** Run the snapshot command that `mini` printed, then list the snapshots:
@@ -163,13 +184,15 @@ the host's local disk. It is not in SeaweedFS until the next checkpoint or snaps
 The list is a JSON array with one entry per snapshot; it now holds `first`. The snapshot holds what the disk held
 when it was taken, `hello.txt` included: the `sync` of step 5 had flushed it.
 
-**7. Stop.** Unmount and detach the disk first (else the kernel retries a stopped target for 3 minutes), then press
-Ctrl-C in terminal 1:
+**7. Stop.** Stop whatever uses `/mnt/v1`, then unmount and detach the disk (else the kernel retries a stopped target
+for 3 minutes):
 
 ```bash
-sudo umount /mnt/v1
-sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1
+sudo umount /mnt/v1 && sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached
 ```
+
+Press Ctrl-C in terminal 1 only after it prints `detached`. If `umount` fails, a process still uses the filesystem:
+stop it and run the line again. Never disconnect a disk that is still mounted.
 
 The data stays in `./swb-mini`. `mini` prints the `--reuse` command that starts the same trial again.
 
