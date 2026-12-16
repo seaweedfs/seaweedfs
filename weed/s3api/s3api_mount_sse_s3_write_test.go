@@ -647,6 +647,19 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 	}
 
 	t.Run("signed mount POST through router", func(t *testing.T) {
+		// Use a real tracked revision so a blanket rejection cannot pass the test.
+		const full = "/buckets/b/alice/append"
+		fakeFiler.seed(full, &filer_pb.Entry{Name: "append", Attributes: &filer_pb.FuseAttributes{Inode: 42, FileMode: 0100644}})
+		initial := fakeFiler.entry(full)
+		if seed := doMountUpload("alice/append", []byte("data"), objectETag(initial), initial.Attributes.Inode,
+			"weed-mount-revision=0", "weed-mount-upload="+uuid.NewString(), "weed-mount-ranges=full"); seed.Code != http.StatusOK {
+			t.Fatalf("seed: %d", seed.Code)
+		}
+		base := fakeFiler.entry(full)
+		if !mount_write.Eligible(base, "tenant-a") {
+			t.Fatal("untracked append base")
+		}
+
 		orig := s3a.iam
 		defer func() { s3a.iam = orig }()
 		s3a.iam = setupRoutingTestServer(t).iam
@@ -666,17 +679,25 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		if rr.Code != http.StatusOK || fakeFiler.entry("/buckets/b/alice/routed") == nil {
 			t.Fatalf("signed mount POST: %d", rr.Code)
 		}
-		// An append would retain existing bytes. PutObject alone is insufficient.
-		req = httptest.NewRequest(http.MethodPost, "/b/alice/routed?weed-mount-sse-s3=tenant-a&weed-mount-inode=42&weed-mount-revision=1&weed-mount-ranges=4-5&weed-mount-upload="+uuid.NewString(), strings.NewReader("x"))
-		req.Header.Set("If-Match", responseETag(rr.Header()))
-		req.Header.Set(s3_constants.AmzServerSideEncryption, "AES256")
-		sum := sha256.Sum256([]byte("x"))
-		req.Header.Set(s3_constants.AmzChecksumSHA256, base64.StdEncoding.EncodeToString(sum[:]))
-		signRoutingTestRequest(t, req, "x", "s3")
-		rr = httptest.NewRecorder()
-		router.ServeHTTP(rr, req)
-		if rr.Code != http.StatusForbidden {
-			t.Fatalf("write-only append status %d", rr.Code)
+		url := fmt.Sprintf("/b/alice/append?weed-mount-sse-s3=tenant-a&weed-mount-inode=%d&weed-mount-revision=%d&weed-mount-ranges=4-5&weed-mount-upload=%s",
+			base.Attributes.Inode, base.CommitTsNs, uuid.NewString())
+		post := func() int {
+			req := httptest.NewRequest(http.MethodPost, url, strings.NewReader("x"))
+			req.Header.Set("If-Match", objectETag(base))
+			req.Header.Set(s3_constants.AmzServerSideEncryption, "AES256")
+			sum := sha256.Sum256([]byte("x"))
+			req.Header.Set(s3_constants.AmzChecksumSHA256, base64.StdEncoding.EncodeToString(sum[:]))
+			signRoutingTestRequest(t, req, "x", "s3")
+			rr := httptest.NewRecorder()
+			router.ServeHTTP(rr, req)
+			return rr.Code
+		}
+		if code := post(); code != http.StatusForbidden || !proto.Equal(fakeFiler.entry(full), base) {
+			t.Fatalf("write-only append status %d or changed base", code)
+		}
+		identity.Actions = append(identity.Actions, "Read:b/alice/*")
+		if code := post(); code != http.StatusOK || fakeFiler.entry(full).Attributes.FileSize != 5 {
+			t.Fatalf("read/write append status %d or wrong size", code)
 		}
 	})
 	t.Run("literal name", func(t *testing.T) {
@@ -1024,10 +1045,22 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		if errCode != s3err.ErrNone {
 			t.Fatal(errCode)
 		}
+		defer func() { cfg.LifecycleTTL = nil }()
+		// Only the body matches this filter. Replacing the first chunk
+		// leaves the rest of the object in place.
+		short := enabledRule("", 1)
+		short.FilterSizeLessThan = 2 << 20
+		cfg.LifecycleTTL = mustResolver(t, short)
+		if rec := post(base, data[:1<<20], "0-1048576"); rec.Code != http.StatusOK {
+			t.Fatalf("replacement with a smaller body: %d", rec.Code)
+		}
+		base = fakeFiler.entry(full)
+		if base.Attributes.FileSize != uint64(len(data)) || !mount_write.Eligible(base, "tenant-a") {
+			t.Fatal("replacement did not retain the TTL-free tail")
+		}
 		rule := enabledRule("", 1)
 		rule.FilterSizeGreaterThan = 2 << 20
 		cfg.LifecycleTTL = mustResolver(t, rule)
-		defer func() { cfg.LifecycleTTL = nil }()
 		tail := []byte("sixteen byte end")
 		if rec := post(base, tail, fmt.Sprintf("%d-%d", len(data), len(data)+len(tail))); rec.Code != http.StatusPreconditionFailed {
 			t.Fatalf("append past a size filter: %d", rec.Code)
