@@ -701,7 +701,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	expectedCollection := mountSSES3Collection(r.Context())
 	var mountBase *filer_pb.Entry
 	var ranges mount_write.Ranges
-	var trackLayout bool
+	var mountRanges, trackLayout bool
 	if expectedCollection != "" && r.Header.Get("If-Match") != "" {
 		var baseErr error
 		mountBase, baseErr = s3a.getObjectEntryRoutedByKey(bucket, object)
@@ -718,11 +718,12 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			return "", s3err.ErrPreconditionFailed, SSEResponseMetadata{}
 		}
 		if wire := r.URL.Query().Get(s3_constants.MountSSES3RangesQuery); wire != "" {
+			mountRanges = true
 			trackLayout = lifecycleTTLSec == 0
 			if wire != s3_constants.MountSSES3Full {
 				// Check tag-conditioned read grants against the very entry
 				// that will be compared under the Filer path lock.
-				if code := s3a.recheckCopySourcePolicy(r, bucket, object, "", mountBase.Extended, "putMountSSES3Object"); code != s3err.ErrNone {
+				if code := s3a.recheckMountRead(r, bucket, object, mountBase.Extended); code != s3err.ErrNone {
 					return "", code, SSEResponseMetadata{}
 				}
 				if !mount_write.Eligible(mountBase, expectedCollection) {
@@ -934,7 +935,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	// metadata commit later run on context.Background(), so an aborted upload
 	// still has its already-written chunks deleted and a commit in flight is
 	// never cut short.
-	if trackLayout && (sseS3Key == nil || checksumHeaderName != s3_constants.AmzChecksumSHA256) {
+	if mountRanges && (sseS3Key == nil || checksumHeaderName != s3_constants.AmzChecksumSHA256) {
 		return "", s3err.ErrInvalidRequest, SSEResponseMetadata{}
 	}
 	chunkResult, err := stages.uploadRanges(r.Context(), dataReader, s3a.newPutChunkedUploadOption(r, bucket, object, collection, assignFunc), ranges)

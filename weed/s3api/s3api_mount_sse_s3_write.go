@@ -21,6 +21,7 @@ import (
 
 type mountSSES3CollectionKey struct{}
 type mountSSES3InodeKey struct{}
+type mountSSES3NeedsReadGrant struct{}
 type mountSSES3MtimeKey struct{}
 
 var errMountSSES3Placement = errors.New("filer did not assign the mount's collection")
@@ -92,17 +93,22 @@ func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Reque
 	}
 	if ranges, ok := query[s3_constants.MountSSES3RangesQuery]; ok {
 		expectedQueries++
-		if inode == 0 || len(ranges) != 1 || ranges[0] == "" || query.Get(s3_constants.MountSSES3UploadQuery) == "" ||
+		// The packed lengths describe plaintext bytes, excluding framing.
+		// The mount protocol requires a fixed-length, unframed body.
+		if isAwsChunkedUpload(r) || inode == 0 || len(ranges) != 1 || ranges[0] == "" || query.Get(s3_constants.MountSSES3UploadQuery) == "" ||
 			r.ContentLength <= 0 || r.Header.Get(s3_constants.AmzChecksumSHA256) == "" {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 			return
 		}
 		// Reusing old data is a read as well as a write, even for a pure append.
 		if ranges[0] != s3_constants.MountSSES3Full {
-			if code := s3a.authorizeCopySource(r, bucket, object, ""); code != s3err.ErrNone &&
-				s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, bucket, object, "", string(s3_constants.ACTION_READ), "putMountSSES3Object") != s3err.ErrNone {
-				s3err.WriteErrorResponse(w, r, code)
-				return
+			if code := s3a.authorizeCopySource(r, bucket, object, ""); code != s3err.ErrNone {
+				if s3a.recheckPolicyForKeyWithLookup(r, http.MethodGet, bucket, object, "", string(s3_constants.ACTION_READ), "putMountSSES3Object") != s3err.ErrNone {
+					s3err.WriteErrorResponse(w, r, code)
+					return
+				}
+				// The preliminary lookup may have seen a different revision.
+				r = r.WithContext(context.WithValue(r.Context(), mountSSES3NeedsReadGrant{}, true))
 			}
 		}
 	}
@@ -121,6 +127,22 @@ func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Reque
 	ctx := context.WithValue(r.Context(), mountSSES3CollectionKey{}, collection)
 	ctx = context.WithValue(ctx, mountSSES3InodeKey{}, inode)
 	s3a.PutObjectHandler(w, r.WithContext(ctx))
+}
+
+func (s3a *S3ApiServer) recheckMountRead(r *http.Request, bucket, object string, entry map[string][]byte) s3err.ErrorCode {
+	if needsGrant, _ := r.Context().Value(mountSSES3NeedsReadGrant{}).(bool); !needsGrant {
+		return s3a.recheckCopySourcePolicy(r, bucket, object, "", entry, "putMountSSES3Object")
+	}
+	// Without an independent Read grant, a non-matching policy is a denial.
+	if s3a.isVersionFileKey(object, entry) {
+		return s3err.ErrAccessDenied
+	}
+	get := objectKeyPolicyRequest(r, http.MethodGet, bucket, object, "")
+	code, checked := s3a.checkPolicyWithEntry(get, bucket, object, string(s3_constants.ACTION_READ), "", entry)
+	if !checked {
+		return s3err.ErrAccessDenied
+	}
+	return code
 }
 
 func validMountSSES3Object(object string) bool {

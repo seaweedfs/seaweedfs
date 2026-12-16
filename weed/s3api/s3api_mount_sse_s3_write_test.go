@@ -156,6 +156,25 @@ func TestMountSSES3RegularBaseRejectsNonSSES3(t *testing.T) {
 	}
 }
 
+func TestMountReadNeedsGrantOnSelectedRevision(t *testing.T) {
+	s3a := &S3ApiServer{policyEngine: NewBucketPolicyEngine()}
+	if err := s3a.policyEngine.engine.SetBucketPolicy("bucket", `{
+	  "Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*",
+	  "Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*",
+	  "Condition":{"StringEquals":{"s3:ExistingObjectTag/status":["public"]}}}]}`); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/bucket/alice/file", nil)
+	req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), &Identity{Name: "writer"}))
+	req = req.WithContext(context.WithValue(req.Context(), mountSSES3NeedsReadGrant{}, true))
+	for status, want := range map[string]s3err.ErrorCode{"public": s3err.ErrNone, "private": s3err.ErrAccessDenied} {
+		entry := map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "status": []byte(status)}
+		if got := s3a.recheckMountRead(req, "bucket", "alice/file", entry); got != want {
+			t.Fatalf("status %q: got %v, want %v", status, got, want)
+		}
+	}
+}
+
 func TestPutMountSSES3ObjectValidation(t *testing.T) {
 	s3a := &S3ApiServer{option: &S3ApiServerOption{FilerGroup: "fg"}}
 	authUser := &Identity{Name: "csi-writer"}
@@ -880,7 +899,16 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		copy(next[3*mb+12:], bytes.Repeat([]byte{0x2f}, 4096))
 		wire := fmt.Sprintf("%d-%d,%d-%d", mb, 2*mb, 3*mb, 4*mb)
 		packed := append(bytes.Clone(next[mb:2*mb]), next[3*mb:4*mb]...)
+		fakeFiler.mu.Lock()
+		before := fakeFiler.nextKey
+		fakeFiler.mu.Unlock()
 		rec := post(old, packed, wire)
+		fakeFiler.mu.Lock()
+		assigned := fakeFiler.nextKey - before
+		fakeFiler.mu.Unlock()
+		if assigned != 2 {
+			t.Fatalf("assigned %d chunks for two replacements", assigned)
+		}
 		if rec.Code != 200 {
 			t.Fatalf("patch POST %d %s", rec.Code, rec.Body)
 		}
@@ -1095,6 +1123,25 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		}
 		if !proto.Equal(fakeFiler.entry(full), base) {
 			t.Fatal("refused append changed the entry")
+		}
+		// A lifecycle TTL disables layout tracking, never body verification.
+		for header, value := range map[string]string{
+			s3_constants.AmzSdkChecksumAlgorithm: "CRC32",
+			"X-Amz-Content-Sha256":               "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+		} {
+			target := fmt.Sprintf("/b/%s?weed-mount-sse-s3=tenant-a&weed-mount-inode=79&weed-mount-revision=%d&weed-mount-upload=%s&weed-mount-ranges=full", object, base.CommitTsNs, uuid.NewString())
+			req := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(append(bytes.Clone(data), tail...)))
+			req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": object})
+			req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), authUser))
+			req.Header.Set("If-Match", objectETag(base))
+			req.Header.Set(s3_constants.AmzServerSideEncryption, "AES256")
+			req.Header.Set(s3_constants.AmzChecksumSHA256, "invalid")
+			req.Header.Set(header, value)
+			rec := httptest.NewRecorder()
+			s3a.putMountSSES3Object(rec, req)
+			if rec.Code != http.StatusBadRequest || !proto.Equal(fakeFiler.entry(full), base) {
+				t.Fatalf("invalid full upload with %s: HTTP %d or changed base", header, rec.Code)
+			}
 		}
 		if rec := post(base, append(bytes.Clone(data), tail...), "full"); rec.Code != 200 {
 			t.Fatalf("full publication: %d", rec.Code)
