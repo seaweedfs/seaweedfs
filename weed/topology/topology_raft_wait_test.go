@@ -129,3 +129,22 @@ func TestNextVolumeIdGivesUpWhileFSMIsStuck(t *testing.T) {
 		t.Fatalf("NextVolumeId took %v", elapsed)
 	}
 }
+
+func TestDoBarrierReusesOnlySameTermBarrier(t *testing.T) {
+	defer func(old time.Duration) { raftWaitTimeout = old }(raftWaitTimeout)
+	raftWaitTimeout = 200 * time.Millisecond
+
+	r, _ := newStuckFSMRaft(t)
+	r.Apply([]byte("stuck"), time.Second)
+	term := r.CurrentTerm()
+
+	current := &Topology{HashicorpRaft: r, barrierDone: true, barrierTerm: term}
+	if !current.DoBarrier() {
+		t.Fatal("barrier completed in the current term was not reused")
+	}
+
+	earlier := &Topology{HashicorpRaft: r, barrierDone: true, barrierTerm: term - 1}
+	if earlier.DoBarrier() {
+		t.Fatal("barrier from an earlier term was reused without a new barrier")
+	}
+}
