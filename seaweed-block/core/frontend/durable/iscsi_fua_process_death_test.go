@@ -16,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/iscsi"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 const fuaDeathLBA = 3
@@ -99,10 +100,18 @@ func TestISCSIFUAWriteSurvivesProcessDeathChild(t *testing.T) {
 	if path == "" {
 		t.Skip("run by TestISCSIFUAWriteSurvivesProcessDeath")
 	}
+	// The child only blocks until the parent kills it: a bounded wait on a
+	// channel nothing closes, with a budget far beyond the parent's kill.
+	killed := func() {
+		ctx, cancel := waits.Deadline(t, context.Background(), 2*time.Minute)
+		defer cancel()
+		_ = waits.Closed(ctx, "the parent kills the child", make(chan struct{}))
+	}
 	s, err := storage.CreateWALStore(path, 64, 4096)
 	if err != nil {
 		os.Stdout.WriteString("FUA-CREATE-FAILED " + err.Error() + "\n")
-		time.Sleep(time.Hour)
+		killed()
+		return
 	}
 	id := frontend.Identity{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1}
 	backend := durable.NewStorageBackend(s, newStubView(healthyProj(id)), id)
@@ -118,5 +127,5 @@ func TestISCSIFUAWriteSurvivesProcessDeathChild(t *testing.T) {
 	} else {
 		os.Stdout.WriteString("FUA-NOT-GOOD " + r.Reason + "\n")
 	}
-	time.Sleep(time.Hour) // killed by the parent: no Close
+	killed() // killed by the parent: no Close
 }
