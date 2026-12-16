@@ -2131,9 +2131,10 @@ func (fs *FilerServer) applyDeleteEntry(ctx context.Context, req *filer_pb.Delet
 	// The path lock is per filer, so two filers that both own the path while
 	// their rings disagree can both pass the check; a store that refuses
 	// conflicting commits decides between them in one transaction. A
-	// directory's delete lists or deletes its children, and one under a remote
-	// mount deletes the remote object, so those keep their path.
-	if checked != nil && !checked.IsDirectory() && fs.filer.RefusesConflictingCommits(ctx, fullpath) && !fs.filer.IsUnderRemoteMount(fullpath) {
+	// directory's delete lists or deletes its children, and one of a
+	// remote-backed file or under a remote mount deletes the remote object, so
+	// those keep their path.
+	if checked != nil && !checked.IsDirectory() && checked.Remote == nil && fs.filer.RefusesConflictingCommits(ctx, fullpath) && !fs.filer.IsUnderRemoteMount(fullpath) {
 		var refusal error
 		if refusal, err = fs.deleteEntryInTransaction(ctx, req, fullpath, cutoff); refusal != nil {
 			return &filer_pb.DeleteEntryResponse{}, refusal
@@ -2191,8 +2192,8 @@ func (fs *FilerServer) deleteEntryInTransaction(ctx context.Context, req *filer_
 		if refusal = validateUpdateEntryPreconditions(entry, req.ExpectedExtended); refusal != nil {
 			return refusal
 		}
-		if entry.IsDirectory() {
-			refusal = status.Errorf(codes.FailedPrecondition, "%s became a directory after it was checked", fullpath)
+		if entry.IsDirectory() || entry.Remote != nil {
+			refusal = status.Errorf(codes.FailedPrecondition, "%s became a directory or remote-backed after it was checked", fullpath)
 			return refusal
 		}
 		if !cutoff.IsZero() && entry.Attr.Mtime.After(cutoff) {
