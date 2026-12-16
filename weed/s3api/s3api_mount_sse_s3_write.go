@@ -93,9 +93,7 @@ func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Reque
 	}
 	if ranges, ok := query[s3_constants.MountSSES3RangesQuery]; ok {
 		expectedQueries++
-		// The packed lengths describe plaintext bytes, excluding framing.
-		// The mount protocol requires a fixed-length, unframed body.
-		if isAwsChunkedUpload(r) || inode == 0 || len(ranges) != 1 || ranges[0] == "" || query.Get(s3_constants.MountSSES3UploadQuery) == "" ||
+		if inode == 0 || len(ranges) != 1 || ranges[0] == "" || query.Get(s3_constants.MountSSES3UploadQuery) == "" ||
 			r.ContentLength <= 0 || r.Header.Get(s3_constants.AmzChecksumSHA256) == "" {
 			s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 			return
