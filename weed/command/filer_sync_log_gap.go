@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -50,38 +52,87 @@ func isNotSynced(p string, excludePaths []string) bool {
 		isSyncCursor(util.FullPath(p)) || isMultipartUploadDir(p+"/") || matchesExcludePath(p, excludePaths)
 }
 
-func keepsLogDays(ctx context.Context, client filer_pb.SeaweedFilerClient) (bool, error) {
-	kept := false
+func logDays(ctx context.Context, client filer_pb.SeaweedFilerClient) ([]string, error) {
+	var days []string
 	err := filer_pb.SeaweedList(ctx, client, filer.SystemLogDir, "", func(entry *filer_pb.Entry, isLast bool) error {
 		if _, parseErr := time.Parse("2006-01-02", entry.Name); parseErr == nil && entry.IsDirectory {
-			kept = true
+			days = append(days, entry.Name)
 		}
 		return nil
 	}, "", false, math.MaxInt32)
 	if errors.Is(err, filer_pb.ErrNotFound) {
-		return false, nil
+		return nil, nil
 	}
-	return kept, err
+	sort.Strings(days)
+	return days, err
+}
+
+// expiredLogSpan is the first span after offsetTsNs whose log files may have
+// expired while older ones are kept, as a path TTL that shrinks or newly
+// applies leaves: the TTL of a later file has run out since the file before
+// it was created.
+func expiredLogSpan(ctx context.Context, client filer_pb.SeaweedFilerClient, days []string, offsetTsNs int64, now time.Time) (from, to time.Time, ttl time.Duration, err error) {
+	offset := time.Unix(0, offsetTsNs)
+	kept := offset
+	firstDay := offset.UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	for _, day := range days {
+		if day < firstDay {
+			continue
+		}
+		var files []*filer_pb.Entry
+		err = filer_pb.SeaweedList(ctx, client, filer.SystemLogDir+"/"+day, "", func(entry *filer_pb.Entry, isLast bool) error {
+			if !entry.IsDirectory && len(entry.Name) >= 5 {
+				files = append(files, entry)
+			}
+			return nil
+		}, "", false, math.MaxInt32)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			return
+		}
+		slices.SortFunc(files, func(a, b *filer_pb.Entry) int { return strings.Compare(a.Name, b.Name) })
+		for _, file := range files {
+			started, parseErr := time.Parse("2006-01-02-15-04", day+"-"+file.Name[:5])
+			if parseErr != nil {
+				continue
+			}
+			ttl = time.Duration(file.GetAttributes().GetTtlSec()) * time.Second
+			if ttl > 0 && started.After(offset) && kept.Before(now.Add(-ttl)) {
+				return kept, now.Add(-ttl), ttl, nil
+			}
+			if crtime := time.Unix(file.GetAttributes().GetCrtime(), 0); crtime.After(kept) {
+				kept = crtime
+			}
+		}
+	}
+	return time.Time{}, time.Time{}, 0, nil
 }
 
 // metadataLogGap describes what a sync starting at offsetTsNs cannot replay
 // because the source no longer keeps the metadata log for it, or "".
 func metadataLogGap(ctx context.Context, client filer_pb.SeaweedFilerClient, sourcePath string, excludePaths []string, offsetTsNs int64) (string, error) {
+	now := time.Now()
 	logStartTsNs, err := treewalk.LogStartTsNs(ctx, client)
 	if err != nil {
 		return "", err
 	}
-	if logStartTsNs == 0 {
-		if kept, err := keepsLogDays(ctx, client); err != nil || !kept {
+	var days []string
+	if logStartTsNs == 0 || offsetTsNs > 0 {
+		if days, err = logDays(ctx, client); err != nil || len(days) == 0 {
 			return "", err
 		}
+	}
+	if logStartTsNs == 0 {
 		// every file the kept days held has expired
-		logStartTsNs = time.Now().UnixNano()
+		logStartTsNs = now.UnixNano()
 	}
 	logStart := time.Unix(0, logStartTsNs)
 	if offsetTsNs > 0 {
 		if logStartTsNs <= offsetTsNs {
-			return "", nil
+			from, to, ttl, err := expiredLogSpan(ctx, client, days, offsetTsNs, now)
+			if err != nil || ttl == 0 {
+				return "", err
+			}
+			return "files in its metadata log expire after " + ttl.String() + " while older ones are kept, so changes made between " + from.UTC().Format(time.RFC3339) + " and " + to.UTC().Format(time.RFC3339) + ", if any, may have expired and are not replicated", nil
 		}
 		return "its metadata log starts at " + logStart.UTC().Format(time.RFC3339) + ", after the saved sync position " + time.Unix(0, offsetTsNs).UTC().Format(time.RFC3339) + "; changes made in between, if any, were purged and are not replicated", nil
 	}
