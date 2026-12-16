@@ -31,7 +31,7 @@ func TestSerialISCSIWriteKeepsLegacyBudget(t *testing.T) {
 		b := &serialBudgetBackend{}
 		h := &SCSIHandler{backend: b, blockSize: 4096, volumeSize: 4096}
 		start := time.Now()
-		r := h.doWrite(context.Background(), 0, 1, make([]byte, 4096))
+		r := h.doWrite(context.Background(), 0, 1, make([]byte, 4096), false)
 		if r.Status != StatusGood || !b.legacy || b.deadline.IsZero() || b.deadline.After(start.Add(4*time.Second)) {
 			t.Fatalf("serial write status=%d legacy=%v deadline=%v", r.Status, b.legacy, b.deadline)
 		}
