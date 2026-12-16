@@ -959,6 +959,10 @@ func (fs *FilerServer) patchInTransaction(ctx context.Context, req *filer_pb.Obj
 		fs.filer.ReleaseEntryCommitTsNs(stamp)
 	} else if newEntry != nil {
 		fs.filer.NotifyUpdateEvent(ctx, oldEntry, newEntry, true, req.IsFromOtherCluster, req.Signatures)
+	} else {
+		// The transaction's lookup keeps an expired S3 entry; this one removes
+		// it, as the lookup of a patch outside a transaction does.
+		fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
 	}
 	return fs.transactionAnswer(ctx, req, uncertain, err)
 }

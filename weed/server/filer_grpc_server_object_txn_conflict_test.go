@@ -16,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -1155,6 +1156,18 @@ func TestObjectDeleteOrPatchInTransactionIsAnnouncedAsBefore(t *testing.T) {
 			Mutations: []*filer_pb.ObjectMutation{{
 				Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/ckpt/run", Name: "f",
 				SetExtended: map[string][]byte{"new": []byte("3")}, DeleteExtended: []string{"drop"}, SetContent: true, Content: []byte("content"),
+			}},
+		}},
+		{"PATCH of an expired S3 object", func(t *testing.T, store *txnRenameStore) {
+			entry := fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
+			entry.TtlSec = 1
+			entry.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+			store.entries["/ckpt/run/f"] = entry
+		}, &filer_pb.ObjectTransactionRequest{
+			LockKey: "/ckpt/run/f",
+			Mutations: []*filer_pb.ObjectMutation{{
+				Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/ckpt/run", Name: "f",
+				SetExtended: map[string][]byte{"new": []byte("3")},
 			}},
 		}},
 		{"PATCH of a directory, as of a bucket's configuration", func(t *testing.T, store *txnRenameStore) {
