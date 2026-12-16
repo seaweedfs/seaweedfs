@@ -172,6 +172,11 @@ node: `restartPersistence.stateHostPath`, by default
 operator's choice: the chart does not check it. With the default values it is
 the node's root disk unless another filesystem is mounted there.
 
+This holds while `blockmaster.stateHostPath` is set, as it is by default. When
+it is empty, the state is ephemeral: `restartPersistence.stateHostPath` is not
+used, each generated pod keeps its data in an `emptyDir`, and all data is lost
+whenever a holder pod restarts.
+
 Put it on low-latency local storage (NVMe or equivalent) on every node that
 holds volumes: guest flush latency depends on this directory's sync latency
 when writes need syncing. See

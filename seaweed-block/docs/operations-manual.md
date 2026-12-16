@@ -105,9 +105,12 @@ systemd and root access.
    address is then `127.0.0.1:18888`.
 
 3. **A disk for the volume's local data.** Each volume keeps its WAL and local copy under
-   `/var/lib/sw-block-volume/<volume>`. That is on the root disk by default; `--durable-root` moves it. Put it on
-   low-latency local storage (NVMe or equivalent). Guest flush latency depends on the durable root's sync latency
-   when writes need syncing. Snapshots and cuts that sync the store can also take longer on slower storage. See
+   `/var/lib/sw-block-volume/<volume>`, its durable root. That is on the root disk by default. Put it on
+   low-latency local storage (NVMe or equivalent): keep the path, and have that disk mounted at this directory or
+   above it. As shipped, the unit can write volume data only there (`ProtectSystem=strict` and its
+   `StateDirectory`), so a `--durable-root` outside it does not work. Guest flush latency depends on
+   the durable root's sync latency when writes need syncing. Snapshots and cuts that sync the store can also take
+   longer on slower storage. See
    [where to put the durable root](standalone-deployment.md#durable-root-storage). To size the
    host, see [size a host](operator-guide.md#size-a-host). If that directory is on its own mount, order each volume
    unit after it: `sudo systemctl edit sw-blockvolume@<volume>` and add `[Unit]` `RequiresMountsFor=<durable-root>`.
