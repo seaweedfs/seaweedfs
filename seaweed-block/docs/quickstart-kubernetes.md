@@ -197,6 +197,10 @@ echo $NODES                                   # your node names, for example nod
 bash scripts/k8s-alpha-certs.sh kube-system ~/.sw-block-alpha-tls $NODES
 ```
 
+The `awk` line reads only simple, unedited generated names. If you edited
+`blockNodes`, or set a `serverID`, list the server ids yourself: each entry's
+`serverID`, or its `name` when no `serverID` is set.
+
 It applies `sw-block-master-tls`, `sw-block-roles`, one Secret per in-cluster
 client (`sw-block-csi-controller-tls`, `sw-block-csi-node-tls`,
 `sw-block-operator-status-tls`, `sw-block-failback-executor-tls`, each with the
