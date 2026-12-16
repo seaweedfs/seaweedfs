@@ -70,7 +70,7 @@ func TestIncrementalSSES3AppendTransfer(t *testing.T) {
 // coalesced tail. A full rewrite every 256 appends breaks the byte budget.
 func TestIncrementalSSES3SmallAppendBudget(t *testing.T) {
 	for _, step := range []int64{1, 4096, 64 << 10} {
-		for _, split := range []int64{4 << 20, 8 << 20} {
+		for _, split := range []int64{1 << 20, 4 << 20} {
 			t.Run(fmt.Sprintf("%d/%d", step, split), func(t *testing.T) {
 				budget := int64(4)
 				if step == 64<<10 {
