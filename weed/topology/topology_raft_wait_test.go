@@ -47,9 +47,14 @@ func TestWaitRaftFutureReturnsFutureResult(t *testing.T) {
 type blockingFSM struct {
 	release     chan struct{}
 	releaseOnce sync.Once
+	applying    chan struct{}
 }
 
 func (f *blockingFSM) Apply(*hashicorpRaft.Log) interface{} {
+	select {
+	case f.applying <- struct{}{}:
+	default:
+	}
 	<-f.release
 	return nil
 }
@@ -170,7 +175,7 @@ func TestDoBarrierFailsWhenTheTermMovesDuringTheWait(t *testing.T) {
 	defer func(old time.Duration) { raftWaitTimeout = old }(raftWaitTimeout)
 	raftWaitTimeout = 10 * time.Second
 
-	stuck := &blockingFSM{release: make(chan struct{})}
+	stuck := &blockingFSM{release: make(chan struct{}), applying: make(chan struct{}, 1)}
 	free := &blockingFSM{release: make(chan struct{})}
 	free.unblock()
 	r1, addr1, trans1 := newRaftNode(t, "m1", stuck)
@@ -187,7 +192,11 @@ func TestDoBarrierFailsWhenTheTermMovesDuringTheWait(t *testing.T) {
 	waitUntil(t, "m1 to lead", func() bool { return r1.State() == hashicorpRaft.Leader })
 
 	r1.Apply([]byte("stuck"), time.Second)
-	waitUntil(t, "the stuck entry to commit", func() bool { return r1.CommitIndex() == r1.LastIndex() })
+	select {
+	case <-stuck.applying:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stuck entry never reached the FSM")
+	}
 	committed := r1.CommitIndex()
 	term := r1.CurrentTerm()
 
