@@ -62,8 +62,8 @@ require reading and uploading the entire object. A full local staging disk or th
 `-collectionQuotaMB` reports ENOSPC; a gateway that cannot store the upload
 reports EIO.
 
-A failed staging write aborts the uncommitted sequence of the file on this
-mount. Every descriptor of the file shares one handle, so the unflushed writes
+A definitive staging failure aborts the uncommitted sequence of the file
+on this mount. Every descriptor of the file shares one handle, so the unflushed writes
 of other processes are dropped too. Further writes, fsync and close report the
 error. Close all descriptors and retry from the last published revision. A write
 to a file after it is unlinked reports ESTALE. A publication holds the file's
@@ -76,6 +76,10 @@ Create publishes an encrypted empty file before the first data write. If
 that write fails, retryable data stays available until the last descriptor
 closes. If the final flush also fails, the mount removes the empty file
 only if it still matches the exact revision acknowledged at creation.
+After a local rename, cleanup follows the new name only when the Filer
+reports the exact source revision and the destination entry matches except
+for its name and revision. An older Filer that omits the source revision
+cannot provide that proof. In that case the mount leaves the file in place.
 FUSE can deliver the final release after close returns. Once that release
 starts the rollback, a reopen on this mount waits for it. A reopen before
 the release shares the failed handle: its writes fail, and cleanup waits
@@ -87,7 +91,10 @@ Rollback uses a conditional delete under the Filer's local path lock. It
 protects replacements only when all writers reach the same write owner.
 The mount skips cleanup with multiple configured Filer addresses. With
 `-dlm`, it also skips cleanup when the lock client cannot confirm a stable
-owner at the configured address. Without `-dlm` it does not check the owner.
+owner at the configured address. With the default `-dlm=false` the mount
+can remove a placeholder after a definitive rejection. If a POST might
+still commit, it leaves the entry in place and accounts for the possible
+growth until the usual statistics refresh.
 A single address can still hide multiple Filers. Do not rely on rollback
 during split brain. A skipped or rejected delete can leave an empty file.
 
@@ -112,7 +119,8 @@ limit, kernel permission checks, quota reservations and conditional commit
 rules still apply.
 
 A full publication opts in with `weed-mount-ranges=full`. The gateway records
-a digest of the verified collection and ordered file IDs, offsets and lengths.
+a digest of the verified collection and ordered file IDs, offsets and lengths
+only if the assigned chunks have no TTL.
 Existing files without this marker, including files uploaded through ordinary
 S3 PUT, need one full publication before they can reuse chunks. A changed
 collection or a copy to new file IDs invalidates the marker. A gateway that
@@ -124,13 +132,26 @@ single conditional S3 Range GET, streaming the response into encrypted
 pages. A complete overwrite of a chunk needs no read of its previous bytes.
 Reads through a dirty handle combine staged bytes with conditional reads of
 the original revision. Sequential reads can look ahead up to 8 MiB within
-one clean chunk. This memory is separate from the encrypted staging file.
+one clean chunk. A short read of the extra bytes discards the speculative
+tail. The requested bytes must still arrive in full. This memory is separate
+from the encrypted staging file.
 A resize fetches only missing bytes in the retained prefix. Before a local
 unlink or rename over an open file, the mount tries to preserve its bytes.
 
 If a sync succeeds after its reply was lost, the next read can verify the
 mount's upload ID and inode against the Filer and retry without another
-upload. A peer rename updates the path used for range reads. If another
+upload. Confirming an earlier upload allows reads to resume while newer
+edits still need a successful sync.
+
+If a write to an existing stage is interrupted, or a required owner lookup
+temporarily fails, the mount keeps earlier edits and records the failed
+range. Retry the entire range in one write on the same open handle. Until
+that succeeds, writes that skip any part of it, flush and fsync return
+`EIO`. A successful read cannot clear this error. Truncating to the start
+of the failed range or earlier explicitly discards it. A resize retaining
+any of the failed bytes returns `EIO`.
+
+A peer rename updates the path used for range reads. If another
 client replaces or removes an unversioned object, the old revision may no
 longer exist. A read that needs unavailable bytes reports `ESTALE`. Bytes
 already staged remain readable while the stage is open. The mount never
@@ -153,7 +174,9 @@ still depend on the layout.
 
 The signed mount POST carries sorted half-open byte ranges, such as
 `weed-mount-ranges=4194304-8388608,12582912-16777216`, and their concatenated
-contents. Each range covers whole chunks and the last can extend past EOF.
+contents. The client sends a fixed-length body with a SHA-256 checksum.
+The mount POST does not use the `aws-chunked` PUT protocol. Each range
+covers whole chunks and the last can extend past EOF.
 The gateway validates the boundaries, body length, checksum and original
 entry. It encrypts the packed stream with fresh key material and derives each
 chunk IV from its offset in that stream before assigning the final file
@@ -163,7 +186,9 @@ superseded chunks through its normal overwrite path.
 
 The request checksum covers just the transmitted bytes. A composite object
 has an opaque ETag and carries no full-object MD5 or S3 checksum. The ETag
-can change even when the plaintext is identical.
+can change even when the plaintext is identical. Filer replication to S3
+reads each chunk using its own encryption metadata so that reused chunks
+and newly written chunks can come from different uploads.
 
 The mount uses a full upload for truncation, unsupported or fragmented
 layouts, a range list over 2 KiB, a non-final split inside an AES block,
