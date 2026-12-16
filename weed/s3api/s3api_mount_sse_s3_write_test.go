@@ -730,6 +730,27 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			t.Errorf("normalized path status %d", rec.Code)
 		}
 	})
+	t.Run("an aws-chunked body is refused", func(t *testing.T) {
+		sig := ";chunk-signature=" + strings.Repeat("0", 64) + "\r\n"
+		for _, header := range [][2]string{
+			{"X-Amz-Content-Sha256", streamingContentSHA256},
+			{"X-Amz-Content-Sha256", streamingUnsignedPayload},
+			{"Content-Encoding", "aws-chunked"},
+		} {
+			req := httptest.NewRequest(http.MethodPost, "/b/alice/chunked?weed-mount-sse-s3=tenant-a", strings.NewReader("4"+sig+"data\r\n0"+sig+"\r\n"))
+			req = mux.SetURLVars(req, map[string]string{"bucket": "b", "object": "alice/chunked"})
+			req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), authUser))
+			req.Header.Set(s3_constants.AmzServerSideEncryption, s3_constants.SSEAlgorithmAES256)
+			req.Header.Set("If-None-Match", "*")
+			req.Header.Set("X-Amz-Decoded-Content-Length", "4")
+			req.Header.Set(header[0], header[1])
+			rec := httptest.NewRecorder()
+			s3a.putMountSSES3Object(rec, req)
+			if rec.Code != http.StatusBadRequest || fakeFiler.entry("/buckets/b/alice/chunked") != nil {
+				t.Fatalf("%s %s: status %d, GET %q", header[0], header[1], rec.Code, doGet("alice/chunked", "").Body.String())
+			}
+		}
+	})
 	t.Run("all-hole file", func(t *testing.T) {
 		base := &filer_pb.Entry{Name: "hole", Attributes: &filer_pb.FuseAttributes{Inode: 43, FileSize: 20}}
 		fakeFiler.seed("/buckets/b/alice/hole", base)
