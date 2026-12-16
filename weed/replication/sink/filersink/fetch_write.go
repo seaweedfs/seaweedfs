@@ -3,6 +3,7 @@ package filersink
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"errors"
 	"fmt"
 	"io"
@@ -461,7 +462,7 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 			fullData = data
 		}
 
-		if err := validateReplicatedReadSize(sourceChunk, len(fullData)); err != nil {
+		if err := validateReplicatedRead(sourceChunk, fullData); err != nil {
 			return err
 		}
 		fs.sourceServed(sourceChunk.GetFileIdString())
@@ -605,13 +606,33 @@ func isRetryableNetworkError(err error) bool {
 // errChunkSizeMismatch is a permanent (non-retriable) replication failure.
 var errChunkSizeMismatch = errors.New("chunk size mismatch")
 
-func validateReplicatedReadSize(sourceChunk *filer_pb.FileChunk, readSize int) error {
-	if uint64(readSize) != sourceChunk.Size {
-		return fmt.Errorf("%w: read %s got %d bytes, source metadata says %d",
-			errChunkSizeMismatch, sourceChunk.GetFileIdString(),
-			readSize, sourceChunk.Size)
+// validateReplicatedRead checks the bytes read for sourceChunk against its
+// metadata. A truncate shortens a chunk's Size and leaves its needle and ETag
+// as they were, so more bytes than Size are fine when they are the needle the
+// ETag names: the copy is stored the same way, whole under the shorter Size.
+func validateReplicatedRead(sourceChunk *filer_pb.FileChunk, data []byte) error {
+	if uint64(len(data)) == sourceChunk.Size {
+		return nil
 	}
-	return nil
+	if uint64(len(data)) > sourceChunk.Size && etagNamesData(sourceChunk.ETag, data) {
+		return nil
+	}
+	return fmt.Errorf("%w: read %s got %d bytes, source metadata says %d",
+		errChunkSizeMismatch, sourceChunk.GetFileIdString(),
+		len(data), sourceChunk.Size)
+}
+
+// etagNamesData reports whether etag is the digest of data. The chunk was
+// hashed in its filer's digest mode, which filer.sync does not adopt.
+func etagNamesData(etag string, data []byte) bool {
+	digest := util.Base64Md5ToBytes(etag)
+	if len(digest) != md5.Size {
+		return false
+	}
+	if bytes.Equal(digest, util.Md5For(util.DigestSha256, data)) {
+		return true
+	}
+	return util.CheckDigest(util.DigestMd5) == nil && bytes.Equal(digest, util.Md5For(util.DigestMd5, data))
 }
 
 func (fs *FilerSink) newMissingSourceChunkGate(fileId string) *missingSourceChunkGate {

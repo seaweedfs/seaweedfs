@@ -211,3 +211,36 @@ func TestRecheckPolicyForKeyWithLookupHonorsIdentityDeny(t *testing.T) {
 		s3a.recheckPolicyForKeyWithLookup(req, http.MethodGet, bpdBucket, "other/data.txt", "", s3_constants.ACTION_READ, "test"),
 		"a bucket-policy Allow on a prefix the identity does not deny must still grant")
 }
+
+// The first phase applies the caller's permission boundary before any bucket
+// policy, so the recheck must not let a bucket-policy Allow lift it.
+func TestRecheckPolicyForKeyWithLookupHonorsPermissionBoundary(t *testing.T) {
+	filerImpl := &ambiguousPutFiler{
+		entries: map[string]*filer_pb.Entry{
+			"/buckets/" + bpdBucket + "/other/data.txt": {Name: "data.txt"},
+		},
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+	iam := newBucketPolicyDenyIAM(t, bpdBucketPolicyDoc(t, "other/*"))
+	s3a.iam = iam
+	s3a.policyEngine = iam.policyEngine
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set(bpdBucket, &BucketConfig{Name: bpdBucket})
+
+	reader := bpdReader(t, iam)
+	reader.permissionBoundary = []Action{s3_constants.ACTION_WRITE}
+	req := httptest.NewRequest(http.MethodPut, "/victim-bucket/dst-key", nil)
+	req = req.WithContext(s3_constants.SetIdentityInContext(req.Context(), reader))
+
+	assert.Equal(t, s3err.ErrAccessDenied,
+		iam.AuthorizeCopySource(req, reader, bpdBucket, "other/data.txt", ""),
+		"the first phase must deny a read outside the boundary")
+	assert.Equal(t, s3err.ErrAccessDenied,
+		s3a.recheckPolicyForKeyWithLookup(req, http.MethodGet, bpdBucket, "other/data.txt", "", s3_constants.ACTION_READ, "test"),
+		"a bucket-policy Allow must not lift the permission boundary")
+
+	reader.permissionBoundary = append(reader.permissionBoundary, s3_constants.ACTION_READ)
+	assert.Equal(t, s3err.ErrNone,
+		s3a.recheckPolicyForKeyWithLookup(req, http.MethodGet, bpdBucket, "other/data.txt", "", s3_constants.ACTION_READ, "test"),
+		"a boundary that includes the read keeps the bucket-policy Allow")
+}

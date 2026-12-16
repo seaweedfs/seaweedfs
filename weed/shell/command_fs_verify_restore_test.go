@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
+	"go.uber.org/atomic"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
@@ -290,6 +292,57 @@ func TestFsVerifyRestoreKeepsEntryTheSourceMayHold(t *testing.T) {
 			}
 			if kept := len(filer.deleted) == 0; kept != c.kept {
 				t.Fatalf("kept=%v, want %v\n%s", kept, c.kept, output)
+			}
+		})
+	}
+}
+
+// A chunk whose volume left the topology with its server is restored from a
+// leftover volume file, and the entry is not pruned while it is unrestored.
+func TestFsVerifyRestoreChunkOnVolumeGoneFromTopology(t *testing.T) {
+	data := []byte("bytes of a lost server")
+	dir := t.TempDir()
+	v := newTestRestoreVolume(t, filepath.Join(dir, "backup-bucket_14"))
+	v.write(1, 0x11, data, false)
+	v.close()
+
+	attr := &filer_pb.FuseAttributes{Mtime: time.Now().Add(-time.Hour).Unix()}
+	held := testChunk(14, 1, 0x11, 0, len(data), etagOf(data))
+	notHeld := testChunk(15, 2, 0x22, int64(len(data)), 10, "")
+	path := util.NewFullPath("/buckets/backup-bucket", "file")
+	for _, c := range []struct {
+		name     string
+		chunks   []*filer_pb.FileChunk
+		restored uint64
+	}{
+		{"held by the source", []*filer_pb.FileChunk{held}, 1},
+		{"not held by the source", []*filer_pb.FileChunk{notHeld}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			entry := &filer_pb.Entry{Name: "file", Attributes: proto.Clone(attr).(*filer_pb.FuseAttributes), Chunks: c.chunks}
+			filer := &restoreTestFiler{stubFilerServer: stubFilerServer{entries: map[string]*filer_pb.Entry{string(path): entry}}}
+			cmd, output, uploads := newRestoreTestCommand(t, filer, dir)
+			prune := true
+			cmd.pruneEntries = &prune
+
+			verified, missing, unknownVolume := cmd.verifyEntry(string(path), c.chunks, atomic.NewUint64(0), &sync.WaitGroup{})
+			if verified || len(missing) != len(c.chunks) || !unknownVolume {
+				t.Fatalf("verified=%v missing=%d unknownVolume=%v, want every chunk missing on an unknown volume", verified, len(missing), unknownVolume)
+			}
+			var counts fsVerifyCounts
+			cmd.repairEntry(path, attr, c.chunks, missing, unknownVolume, &counts)
+			if counts.restored != c.restored || len(*uploads) != int(c.restored) || len(filer.deleted) != 0 {
+				t.Fatalf("counts=%+v uploads=%d deleted=%v, want %d restored and nothing pruned\n%s", counts, len(*uploads), filer.deleted, c.restored, output)
+			}
+			if c.restored > 0 {
+				if u := (*uploads)[0]; !bytes.Equal(u.data, data) || u.collection != "backup-bucket" {
+					t.Errorf("upload %+v, want the needle's bytes in collection backup-bucket", u)
+				}
+				if got := filer.entries[string(path)].Chunks[0].GetFileIdString(); got == held.GetFileIdString() {
+					t.Errorf("chunk still points at %s\n%s", got, output)
+				}
+			} else if !strings.Contains(output.String(), "not restorable "+string(path)+" chunk "+notHeld.GetFileIdString()) {
+				t.Errorf("output:\n%s", output)
 			}
 		})
 	}

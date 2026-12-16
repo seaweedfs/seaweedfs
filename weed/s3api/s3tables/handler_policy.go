@@ -176,6 +176,7 @@ func (h *S3TablesHandler) handlePutTableBucketPolicy(w http.ResponseWriter, r *h
 		TableBucketTags:  bucketTags,
 		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if deniedByPolicy("PutTableBucketPolicy", principal, bucketPolicy, bucketARN, ctx) ||
@@ -286,6 +287,7 @@ func (h *S3TablesHandler) handleGetTableBucketPolicy(w http.ResponseWriter, r *h
 		TableBucketTags:  bucketTags,
 		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to get table bucket policy")
@@ -338,7 +340,7 @@ func (h *S3TablesHandler) handleDeleteTableBucketPolicy(w http.ResponseWriter, r
 		if err := json.Unmarshal(data, &bucketMetadata); err != nil {
 			return fmt.Errorf("failed to unmarshal bucket metadata: %w", err)
 		}
-		if bucketPolicy = policyFromEntry(bucket); bucketPolicy != "" {
+		if bucketPolicy = policyFromEntry(bucket); h.readsBucketTags(r, bucketPolicy) {
 			bucketTags, err = tagsFromEntry(bucket)
 		}
 		return err
@@ -363,6 +365,7 @@ func (h *S3TablesHandler) handleDeleteTableBucketPolicy(w http.ResponseWriter, r
 		TableBucketTags:  bucketTags,
 		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
 		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to delete table bucket policy")
@@ -506,6 +509,7 @@ func (h *S3TablesHandler) handlePutTablePolicy(w http.ResponseWriter, r *http.Re
 		TableBucketTags:  bucketTags,
 		ResourceTags:     tableTags,
 		IdentityActions:  identityActions,
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if deniedByPolicy("PutTablePolicy", principal, tablePolicy, tableARN, ctx) ||
@@ -638,6 +642,7 @@ func (h *S3TablesHandler) handleGetTablePolicy(w http.ResponseWriter, r *http.Re
 		TableBucketTags:  bucketTags,
 		ResourceTags:     tableTags,
 		IdentityActions:  identityActions,
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if deniedByPolicy("GetTablePolicy", principal, string(policy), tableARN, ctx) ||
@@ -741,6 +746,7 @@ func (h *S3TablesHandler) handleDeleteTablePolicy(w http.ResponseWriter, r *http
 		TableBucketTags:  bucketTags,
 		ResourceTags:     tableTags,
 		IdentityActions:  identityActions,
+		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
 	if deniedByPolicy("DeleteTablePolicy", principal, tablePolicy, tableARN, ctx) ||
@@ -882,6 +888,7 @@ func (h *S3TablesHandler) handleTagResource(w http.ResponseWriter, r *http.Reque
 			TagKeys:          requestTagKeys,
 			ResourceTags:     existingTags,
 			IdentityActions:  identityActions,
+			IdentityPolicy:   h.identityPolicyFor(r),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}
 		if deniedByPolicy("TagResource", principal, tablePolicy, resourceARN, ctx) ||
@@ -1043,6 +1050,7 @@ func (h *S3TablesHandler) handleListTagsForResource(w http.ResponseWriter, r *ht
 			TableBucketTags:  bucketTags,
 			ResourceTags:     tags,
 			IdentityActions:  identityActions,
+			IdentityPolicy:   h.identityPolicyFor(r),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}
 		if deniedByPolicy("ListTagsForResource", principal, tablePolicy, resourceARN, ctx) ||
@@ -1174,6 +1182,7 @@ func (h *S3TablesHandler) handleUntagResource(w http.ResponseWriter, r *http.Req
 			TagKeys:          req.TagKeys,
 			ResourceTags:     tags,
 			IdentityActions:  identityActions,
+			IdentityPolicy:   h.identityPolicyFor(r),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}
 		if deniedByPolicy("UntagResource", principal, tablePolicy, resourceARN, ctx) ||

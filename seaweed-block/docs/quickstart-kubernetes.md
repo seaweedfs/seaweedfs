@@ -98,7 +98,7 @@ Run everything from a checkout of the **release tag** you install, so the chart,
 the scripts and the images match. Set `TAG` to that release:
 
 ```bash
-TAG=v1.1.3                         # not v1.1.0, see above; for v1.1.1 see below
+TAG=v1.1.4                         # not v1.1.0, see above; for v1.1.1 see below
 git clone --depth 1 --branch seaweed-block/$TAG https://github.com/seaweedfs/seaweedfs && cd seaweedfs/seaweed-block
 ```
 

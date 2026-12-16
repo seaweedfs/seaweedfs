@@ -172,6 +172,24 @@ func (v *Volume) NoteMetaOnlySuccess() {
 	v.checkReadWriteError(nil)
 }
 
+// NoteClientRead records a client read of the volume. It runs on every read,
+// so within the same second it only loads; the time never moves backwards.
+func (v *Volume) NoteClientRead() {
+	now := time.Now().Unix()
+	for {
+		last := v.lastReadAtSecond.Load()
+		if last >= now || v.lastReadAtSecond.CompareAndSwap(last, now) {
+			return
+		}
+	}
+}
+
+// ReadStats returns the unix second of the last client read, 0 if none yet,
+// and the second counting started.
+func (v *Volume) ReadStats() (lastReadAtSecond, countedSinceSecond int64) {
+	return v.lastReadAtSecond.Load(), v.readsCountedSince.Load()
+}
+
 // read needle at a specific offset
 func (v *Volume) readNeedleMetaAt(n *needle.Needle, offset int64, size int32) (err error) {
 	v.dataFileAccessLock.RLock()

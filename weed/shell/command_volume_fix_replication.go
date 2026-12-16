@@ -539,7 +539,7 @@ func verifyTrim(commandEnv *CommandEnv, writer io.Writer, doomed *VolumeReplica,
 		if replicaB.location.dataNode == doomed.location.dataNode {
 			continue
 		}
-		if _, err = readVolumeStatus(commandEnv.option.GrpcDialOption, pb.NewServerAddressFromDataNode(replicaB.location.dataNode), needle.VolumeId(replicaB.info.Id)); err != nil {
+		if _, err = readVolumeStatus(context.Background(), commandEnv.option.GrpcDialOption, pb.NewServerAddressFromDataNode(replicaB.location.dataNode), needle.VolumeId(replicaB.info.Id)); err != nil {
 			fmt.Fprintf(writer, "skip deleting volume %d from %s: %s no longer serves it: %v\n", doomed.info.Id, doomed.location.dataNode.Id, replicaB.location.dataNode.Id, err)
 			return 0, err
 		}

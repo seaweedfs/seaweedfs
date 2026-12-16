@@ -62,6 +62,7 @@ func (store *PostgresFlatStore) initialize(createTable, upsertQuery string, enab
 		UpsertQueryTemplate:    postgres.DefaultUpsertQuery,
 	}
 	store.KvTable = kvTable
+	postgres.RefuseConflictsOnRequest(&store.AbstractSqlStore)
 
 	if err = conn.Open(&store.AbstractSqlStore); err != nil {
 		return err

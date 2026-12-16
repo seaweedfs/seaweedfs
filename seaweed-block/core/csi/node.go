@@ -2,6 +2,7 @@ package csi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -49,6 +50,10 @@ type NVMeUtil interface {
 	Disconnect(ctx context.Context, nqn string) error
 	DisconnectPath(ctx context.Context, controller string) error
 	GetDeviceByNQN(ctx context.Context, nqn string) (string, error)
+	// NativeMultipath reports whether the kernel's native NVMe multipath is
+	// on: with it several paths of a subsystem are one block device, without
+	// it each path is its own.
+	NativeMultipath(ctx context.Context) (bool, error)
 	IsConnected(ctx context.Context, nqn string) (bool, error)
 	IsPathConnected(ctx context.Context, nqn string, transport FrontendTransport, addr string) (bool, error)
 	ListPaths(ctx context.Context, nqn string) ([]NVMeConnectedPath, error)
@@ -226,6 +231,19 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 		return &csipb.NodeStageVolumeResponse{}, nil
 	}
 
+	// A stage that could not record itself refuses before it attaches.
+	if s.stateErr != nil {
+		return nil, refuseRecord(volumeID, s.stateErr)
+	}
+	if s.state != nil {
+		owner, err := s.state.volumeAtStagingPath(stagingPath)
+		if err != nil {
+			return nil, refuseRecord(volumeID, err)
+		}
+		if owner != "" && owner != volumeID {
+			return nil, status.Errorf(codes.FailedPrecondition, "staging path %q belongs to volume %q; nothing was changed", stagingPath, owner)
+		}
+	}
 	if err := s.refuseAnotherStagingPath(ctx, req.GetVolumeContext(), volumeID, stagingPath); err != nil {
 		return nil, err
 	}
@@ -446,6 +464,12 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 		return nil, status.Errorf(codes.FailedPrecondition, "NVMe multipath requires at least two portals, got %d", len(addrs))
 	}
 	connectAllPaths := multipathRequested || len(addrs) > 1
+	if len(addrs) > 1 {
+		native, nativeErr := s.nvmeUtil.NativeMultipath(ctx)
+		if err := refuseSeveralNVMePortalsWithoutNativeMultipath(volumeID, nqn, addrs, native, nativeErr); err != nil {
+			return nil, err
+		}
+	}
 	connected, err := s.nvmeUtil.IsConnected(ctx, nqn)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "check nvme connect: %v", err)
@@ -556,6 +580,11 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 
 	device, err := s.nvmeUtil.GetDeviceByNQN(ctx, nqn)
 	if err != nil {
+		// INV-CSI-NVME-DEVICE-UNIQUE-001: refused before any format or mount.
+		var notUnique *nvmeDeviceNotUniqueError
+		if errors.As(err, &notUnique) {
+			return nil, status.Errorf(codes.FailedPrecondition, "volume %s: %v; nothing was formatted or mounted", volumeID, err)
+		}
 		return nil, status.Errorf(codes.Internal, "get nvme device: %v", err)
 	}
 	if device == "" {
@@ -600,6 +629,11 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	return &csipb.NodeStageVolumeResponse{}, nil
 }
 
+// ReconcileMountedNVMeVolumes is one pass over every mounted NVMe volume
+// (INV-CSI-NVME-RECONNECT-PASS-INDEPENDENT-001). A volume that is refused or
+// fails is counted, its error is kept, and the pass goes on to the next; only
+// the end of ctx stops it. Each volume has its own deadline, so a kernel that
+// hangs on several can hold one pass that long for each.
 func (s *NodeServer) ReconcileMountedNVMeVolumes(ctx context.Context) (MountedNVMeReconnectResult, error) {
 	if s.mountUtil == nil {
 		return MountedNVMeReconnectResult{}, status.Error(codes.FailedPrecondition, "mount utility is not configured")
@@ -615,14 +649,20 @@ func (s *NodeServer) ReconcileMountedNVMeVolumes(ctx context.Context) (MountedNV
 	s.stagedMu.Unlock()
 
 	var result MountedNVMeReconnectResult
+	var errs []error
 	for _, volumeID := range volumeIDs {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		checked, outcome, err := s.reconcileOneMountedNVMeVolume(ctx, volumeID)
 		if checked {
 			result.Checked++
 		}
 		if err != nil {
 			result.Failed++
-			return result, err
+			errs = append(errs, fmt.Errorf("volume %s: %w", volumeID, err))
+			continue
 		}
 		if outcome.connectedNewPath {
 			result.Reconnected++
@@ -631,7 +671,7 @@ func (s *NodeServer) ReconcileMountedNVMeVolumes(ctx context.Context) (MountedNV
 			result.Pruned++
 		}
 	}
-	return result, nil
+	return result, errors.Join(errs...)
 }
 
 // reconcileOneMountedNVMeVolume reconnects one mounted single-replica NVMe
@@ -772,8 +812,34 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 	}
 
 	connectAllPaths := multipathRequested || len(addrs) > 1
+	// The native multipath mode is read ONCE in this pass, and both the
+	// refusal of several portals and the choice of branch below rest on that
+	// one answer. A fixed kernel mode does not make every read of it agree
+	// (the parameter can be unreadable a moment after it read "Y"): a second
+	// read could send a request for several portals, admitted by the first,
+	// into the single-path branch, which would skip the other portals.
+	native, nativeErr := s.nvmeUtil.NativeMultipath(ctx)
+	// Before any path is added: the same rule as a fresh stage.
+	if err := refuseSeveralNVMePortalsWithoutNativeMultipath(volumeID, nqn, addrs, native, nativeErr); err != nil {
+		return mountedNVMeReconcileOutcome{}, err
+	}
 	outcome := mountedNVMeReconcileOutcome{}
-	if connectAllPaths {
+	// Without native NVMe multipath (off, or not known) the mount is on the
+	// block device of the path the volume was staged over. Another path is
+	// another device, and dropping the staged path takes the mounted device
+	// away. So nothing is connected or disconnected under the mount: the one
+	// requested portal must be the volume's sole path, and live. Several
+	// portals never reach this branch: they were refused just above on the
+	// same answer.
+	if nativeErr != nil || !native {
+		paths, err := s.nvmeUtil.ListPaths(ctx, nqn)
+		if err != nil {
+			return mountedNVMeReconcileOutcome{}, status.Errorf(codes.Internal, "list mounted nvme paths: %v", err)
+		}
+		if !replicatedPathsAdmit(paths, addr, nvmeTransport, true) {
+			return mountedNVMeReconcileOutcome{}, refuseMountedNVMePathChangeWithoutNativeMultipath(volumeID, nqn, addr, paths, nativeErr)
+		}
+	} else if connectAllPaths {
 		for _, pathAddr := range addrs {
 			pathConnected, err := s.nvmeUtil.IsPathConnected(ctx, nqn, nvmeTransport, pathAddr)
 			if err != nil {
@@ -834,6 +900,49 @@ func (s *NodeServer) reconcileMountedNVMePaths(ctx context.Context, req *csipb.N
 		s.reportCSIReattachObserved(ctx, volumeID, transportNVMe, addr, publish)
 	}
 	return outcome, nil
+}
+
+// refuseSeveralNVMePortalsWithoutNativeMultipath is
+// INV-CSI-NVME-PORTALS-NEED-MULTIPATH-001, judged on what was requested and before
+// anything is connected: without native NVMe multipath (off, or not known)
+// each of several portals would be its own block device of the same disk.
+// What sysfs shows at one instant is not enough: a path that is gone at the
+// scan would come back later as a second device of the mounted disk. addrs
+// holds each requested portal once. native and err are ONE read of the mode
+// (NVMeUtil.NativeMultipath), taken by the caller, which decides everything
+// else in its pass on the same read.
+func refuseSeveralNVMePortalsWithoutNativeMultipath(volumeID, nqn string, addrs []string, native bool, err error) error {
+	if len(addrs) < 2 {
+		return nil
+	}
+	if err == nil && native {
+		return nil
+	}
+	state := "off or not available"
+	if err != nil {
+		state = fmt.Sprintf("not known (%v)", err)
+	}
+	return status.Errorf(codes.FailedPrecondition,
+		"volume %s: %d NVMe portals are requested for %s (%s) and native NVMe multipath is %s on this node; each portal would be its own block device of the same disk: enable native NVMe multipath (nvme_core.multipath=Y) or publish a single portal; nothing was connected",
+		volumeID, len(addrs), nqn, strings.Join(addrs, ", "), state)
+}
+
+// refuseMountedNVMePathChangeWithoutNativeMultipath: a mounted volume's paths
+// are not exactly the one requested portal, live, on a node without native
+// NVMe multipath (INV-CSI-NVME-MOUNTED-PATH-FIXED-001). The reconcile changes
+// nothing; the volume needs a restage.
+func refuseMountedNVMePathChangeWithoutNativeMultipath(volumeID, nqn, addr string, paths []NVMeConnectedPath, nativeErr error) error {
+	state := "off or not available"
+	if nativeErr != nil {
+		state = fmt.Sprintf("not known (%v)", nativeErr)
+	}
+	found := make([]string, 0, len(paths))
+	for _, p := range paths {
+		found = append(found, fmt.Sprintf("%s %s", p.Addr, p.State))
+	}
+	return status.Errorf(codes.FailedPrecondition,
+		"volume %s is mounted over NVMe (%s) on a node where native NVMe multipath is %s, and its paths are not exactly the requested portal %s, live (found: %s): a path cannot be added or replaced under a mount in this mode; stop the workload, unstage and restage the volume; nothing was connected or disconnected",
+		volumeID, nqn, state, addr, strings.Join(found, ", "))
 }
 
 func (s *NodeServer) pruneStaleMountedNVMePaths(ctx context.Context, nqn string, transport FrontendTransport, desiredAddrs []string) (bool, error) {

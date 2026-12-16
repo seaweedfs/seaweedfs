@@ -35,8 +35,8 @@ const (
 	ReasonFenceRoundIncomplete = "fence_round_incomplete"
 	// The volume's ack profile is best_effort: a write may be acknowledged
 	// by the primary alone, so no replica is promoted in its place
-	// automatically; only the operator's forced move (its lost range
-	// reported) can change the primary.
+	// automatically, and the operator's failover refuses it: the volume
+	// waits for its primary.
 	ReasonBestEffortNoAutomaticFailover = "best_effort_no_automatic_failover"
 	// A replica of the volume answered the promotion probe with no ack
 	// profile, or with another than the master's (or the master's own is

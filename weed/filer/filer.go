@@ -560,13 +560,14 @@ func (f *Filer) TransactionCovers(ctx context.Context, paths ...util.FullPath) b
 	return ok && fsw.transactionCovers(paths...)
 }
 
-// RefusesConflictingCommits reports whether a store transaction that reads the
-// entry at path and writes it is refused when another writer commits that
-// entry meanwhile: the default store says that its commits are, and it holds
-// the entry.
-func (f *Filer) RefusesConflictingCommits(path util.FullPath) bool {
+// RefusesConflictingCommits reports whether a store transaction begun under ctx
+// that reads the entry at path and writes it is refused when another writer
+// commits that entry meanwhile: the default store holds the entry and says
+// that its commits are, or that they are on request and ctx asks for it
+// (WithConflictsRefused).
+func (f *Filer) RefusesConflictingCommits(ctx context.Context, path util.FullPath) bool {
 	fsw, ok := f.Store.(*FilerStoreWrapper)
-	return ok && fsw.refusesConflictingCommits(path)
+	return ok && fsw.refusesConflictingCommits(ctx, path)
 }
 
 // DefaultStoreHolds reports whether the entry at path, and everything under
@@ -714,7 +715,7 @@ func (f *Filer) CreateEntry(ctx context.Context, entry *Entry, existing *Entry, 
 		}
 		if err := insert(ctx, entry); err != nil {
 			glog.ErrorfCtx(ctx, "insert entry %s: %v", entry.FullPath, err)
-			return fmt.Errorf("insert entry %s: %v", entry.FullPath, err)
+			return fmt.Errorf("insert entry %s: %w", entry.FullPath, err)
 		}
 		unlockDirectory()
 
@@ -952,7 +953,7 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
 			if fEntry, err := f.FindEntry(findCtx, util.FullPath(dirPath)); err == filer_pb.ErrNotFound || fEntry == nil {
 				glog.V(3).InfofCtx(ctx, "mkdir %s: %v", dirPath, mkdirErr)
-				return fmt.Errorf("mkdir %s: %v", dirPath, mkdirErr)
+				return fmt.Errorf("mkdir %s: %w", dirPath, mkdirErr)
 			}
 		} else if !metadataEventsSuppressed(ctx) && !strings.HasPrefix("/"+util.Join(dirParts[:]...), SystemLogDir) {
 			f.NotifyUpdateEvent(ctx, nil, dirEntry, false, isFromOtherCluster, nil)
@@ -985,7 +986,7 @@ func (f *Filer) ensureParentDirectoryEntry(ctx context.Context, entry *Entry, di
 		f.stampEntryCommitTsNs(dirEntry)
 		if updateErr := f.Store.UpdateEntry(ctx, dirEntry); updateErr != nil {
 			f.releaseEntryCommitTsNs(dirEntry.CommitTsNs)
-			return fmt.Errorf("promote %s to directory: %v", dirPath, updateErr)
+			return fmt.Errorf("promote %s to directory: %w", dirPath, updateErr)
 		}
 		if metadataEventsSuppressed(ctx) {
 			if !recordCreatedParent(ctx, dirEntry) {

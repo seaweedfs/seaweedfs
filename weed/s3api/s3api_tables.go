@@ -56,6 +56,11 @@ func (st *S3TablesApiServer) SetIAMAuthorizer(authorizer s3tables.IAMAuthorizer)
 	st.handler.SetIAMAuthorizer(authorizer)
 }
 
+// SetIAMPolicyEvaluator injects the evaluator of the caller's attached IAM policies.
+func (st *S3TablesApiServer) SetIAMPolicyEvaluator(evaluator s3tables.IAMPolicyEvaluator) {
+	st.handler.SetIAMPolicyEvaluator(evaluator)
+}
+
 // SetLocalAccountChecker injects the predicate recognizing configured local
 // account IDs for S3 Tables legacy-owner checks.
 func (st *S3TablesApiServer) SetLocalAccountChecker(fn func(string) bool) {
@@ -90,6 +95,7 @@ func (s3a *S3ApiServer) registerS3TablesRoutes(router *mux.Router) {
 	s3TablesApi.SetEncryptionChecker(GetSSES3KeyManager().IsConfigured)
 	if s3a.iam != nil {
 		s3TablesApi.SetLocalAccountChecker(s3a.iam.isConfiguredAccountID)
+		s3TablesApi.SetIAMPolicyEvaluator(s3a)
 	}
 	if s3a.iam != nil && s3a.iam.iamIntegration != nil {
 		s3TablesApi.SetDefaultAllow(s3a.iam.iamIntegration.DefaultAllow())

@@ -102,6 +102,10 @@ jobs:
         if: matrix.suite == 'unit'
         run: python3 -I .github/scripts/release-binary-assets-test.py
 
+      - name: Release notes contract
+        if: matrix.suite == 'unit'
+        run: bash .github/scripts/release-notes-check-test.sh
+
       - name: Runner disk is NVMe
         # A self-hosted runner whose work, temp or Go cache directory sits on a
         # SATA system disk times the process-level tests out under disk load;

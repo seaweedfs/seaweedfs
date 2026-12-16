@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -185,6 +186,9 @@ func TestNodeStateStoreARecordOwnsItsStagingPath(t *testing.T) {
 	if _, err := st.volumeAtStagingPath("/staging/free"); err == nil {
 		t.Fatal("an unreadable record was skipped when looking for a path's owner")
 	}
+	if _, err := st.volumeAtStagingPath(v2.StagingPath); err == nil {
+		t.Fatal("an unreadable record after the path's owner was skipped")
+	}
 }
 
 func TestNodeStateStoreComparesCleanStagingPaths(t *testing.T) {
@@ -308,6 +312,30 @@ func TestNodeStateStoreRefusesAnExistingDirectoryThatIsNotPrivate(t *testing.T) 
 				t.Fatalf("%s: open succeeded", name)
 			}
 		})
+	}
+}
+
+// A state directory owned by another user is refused even when its mode is
+// private.
+func TestNodeStateStoreRefusesADirectoryOwnedByAnotherUser(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX owners")
+	}
+	if os.Geteuid() != 0 {
+		// "/" is root's, so another user's here; forbid no mode bit so only
+		// the owner can refuse it.
+		if err := checkPrivateDir("/", 0); err == nil || !strings.Contains(err.Error(), "owned by uid") {
+			t.Fatalf("checkPrivateDir(/) as uid %d: %v, want an owner refusal", os.Geteuid(), err)
+		}
+		return
+	}
+	stateDir := filepath.Join(t.TempDir(), "state")
+	mkdirMode(t, stateDir, 0o700)
+	if err := os.Chown(stateDir, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newNodeStateStore(stateDir); err == nil || !strings.Contains(err.Error(), "owned by uid") {
+		t.Fatalf("open of a state directory owned by uid 65534: %v, want an owner refusal", err)
 	}
 }
 

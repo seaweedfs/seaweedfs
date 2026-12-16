@@ -113,8 +113,8 @@ const (
 )
 
 // ResumeMetadataFollow starts the subscription again after PauseMetadataFollow,
-// from the log position of the last event it handled, with the filer.conf
-// follower it had. It does nothing if the subscription runs, or never started.
+// from the log position its stream would have resumed from, with the
+// filer.conf follower it had. It does nothing if the subscription runs, or never started.
 func (wfs *WFS) ResumeMetadataFollow() {
 	wfs.metaFollowMu.Lock()
 	running := wfs.metaFollowCancel != nil

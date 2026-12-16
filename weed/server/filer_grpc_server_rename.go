@@ -748,8 +748,11 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 		if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
 			Directory: string(oldParent),
 			EventNotification: &filer_pb.EventNotification{
+				// A client tracking a failed empty create needs the revision
+				// that actually moved, even if the old name was reused.
 				OldEntry: &filer_pb.Entry{
-					Name: entry.Name(),
+					Name:       entry.Name(),
+					CommitTsNs: sourceEntry.CommitTsNs,
 				},
 				NewEntry:           newEntry.ToProtoEntry(),
 				DeleteChunks:       false,

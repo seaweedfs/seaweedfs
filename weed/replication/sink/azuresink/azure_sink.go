@@ -188,32 +188,33 @@ func (g *AzureSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []
 		return writeErr
 	}
 
-	writeFunc := func(data []byte) error {
+	appendBlock := func(data []byte) error {
 		ctxWrite, cancelWrite := context.WithTimeout(context.Background(), azure.DefaultAzureOpTimeout)
 		defer cancelWrite()
 		_, writeErr := appendBlobClient.AppendBlock(ctxWrite, streaming.NopCloser(bytes.NewReader(data)), &appendblob.AppendBlockOptions{})
 		return writeErr
 	}
 
+	// Keep ordinary inline files on the single-append path. Coalesce
+	// trailing zeros just like chunk writes to stay within the block limit.
+	writeFunc := appendBlock
+	var blocks *bufio.Writer
+	if len(entry.Content) == 0 || entry.GetAttributes().GetFileSize() > uint64(len(entry.Content)) {
+		blocks = newAppendBlockWriter(appendBlock)
+		writeFunc = func(data []byte) error {
+			_, err := blocks.Write(data)
+			return err
+		}
+	}
 	if len(entry.Content) > 0 {
-		content, err := repl_util.MaybeDecryptContent(entry.Content, entry)
-		if err != nil {
-			return cleanupOnError(fmt.Errorf("decrypt inline SSE content: %w", err))
-		}
-		if err := writeFunc(content); err != nil {
-			return cleanupOnError(err)
-		}
-		return nil
+		err = repl_util.CopyInlineContent(entry, writeFunc)
+	} else {
+		err = repl_util.CopyFromChunkViews(chunkViews, g.filerSource, writeFunc, entry)
 	}
-
-	blocks := newAppendBlockWriter(writeFunc)
-	if err := repl_util.CopyFromChunkViews(chunkViews, g.filerSource, func(data []byte) error {
-		_, err := blocks.Write(data)
-		return err
-	}, entry); err != nil {
-		return cleanupOnError(err)
+	if err == nil && blocks != nil {
+		err = blocks.Flush()
 	}
-	if err := blocks.Flush(); err != nil {
+	if err != nil {
 		return cleanupOnError(err)
 	}
 

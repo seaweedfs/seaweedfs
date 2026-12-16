@@ -478,10 +478,18 @@ are not qualified here, and a master lacking the report is refused at the bound.
     - **Cause:** not yet established.
   - **Check the device:** `lsblk -d -o NAME,ROTA,TRAN,MODEL`, and the line blockvolume logs at start, `storage: WAL/extent sync=... file=... reason=...`, whose reason names the root's device.
   - **Nothing checks it for you, and the defaults do not choose a disk:** blockvolume does not check the disk's latency or media type. The shipped units and `sw-block volume start` put the root under `/var/lib/sw-block-volume`. With the Helm chart the root is under `/var/lib/sw-block` inside the pod, and the node directory behind it is `/var/lib/sw-block/k8s/volumes` by default, set with `restartPersistence.stateHostPath`. Both defaults are on the host's root disk unless another filesystem is mounted there.
-- **NVMe/TCP needs native NVMe multipath on the host (`nvme_core multipath=Y`, the Ubuntu default).**
-  The device lookup below, and the CSI node plugin's, find the namespace as an `nvmeXnY` entry under
-  `/sys/class/nvme-subsystem/nvme-subsysN/`; with multipath off that directory holds no namespace entry and
-  neither finds the device. Check: `cat /sys/module/nvme_core/parameters/multipath` must print `Y`.
+- **The device lookups work with native NVMe multipath on or off** (`nvme_core.multipath`; `Y` is the Ubuntu
+  default). The lookup below, and the CSI node plugin's, ask each `/sys/block/nvmeXnY` for its subsystem
+  (`device/subsysnqn`), which is there in both modes. With multipath off the namespace is not listed under
+  `/sys/class/nvme-subsystem/nvme-subsysN/`, so do not look for it there. To see the mode:
+  `cat /sys/module/nvme_core/parameters/multipath`. With multipath off, connect one path only: each further path
+  is another block device of the same disk. The CSI node plugin refuses a volume published with several portals on
+  such a node before it connects anything, and one that shows more than one device. Under a mount it adds or
+  replaces no path there: a volume whose published portal changes, or whose path is lost, must be unstaged and
+  staged again. It attempts to load `nvme_core` when the module is absent, leaves the mode unknown when that
+  fails, and treats a kernel that does not show the parameter as one without native multipath. It also stages no
+  NVMe volume on a node while any NVMe namespace or controller there cannot be read in sysfs (each stage waits
+  30 s and names the entry). The other steps of this page were measured with multipath on.
 - **A partition longer than `--ctrl-loss-tmo` less about 50 s (about 130 s with the 180 s in the commands on this
   page) removes the disk from the guest:** the holder serves again about 50 s after the link is back, and by then
   the host has given up on the controller and the namespace's device has gone. A longer value, or
@@ -635,13 +643,11 @@ swb_start() {
     { echo "nvme connect failed"; swb_stop; return 1; }
 }
 swb_show() {   # read-only: the namespace under our NQN, then the volume status
-  local s b found=
-  for s in /sys/class/nvme-subsystem/nvme-subsys*; do
-    [ "$(cat "$s/subsysnqn" 2>/dev/null)" = "$NQN" ] || continue
-    for b in "$s"/nvme*n*; do
-      [ -e "/sys/block/${b##*/}" ] || continue
-      ls -l "/dev/${b##*/}"; lsblk "/dev/${b##*/}"; found=1
-    done
+  local b found=
+  for b in /sys/block/nvme*n*; do
+    [[ ${b##*/} =~ ^nvme[0-9]+n[0-9]+$ ]] || continue   # a namespace, not a hidden path device (nvme0c0n1)
+    [ "$(cat "$b/device/subsysnqn" 2>/dev/null)" = "$NQN" ] && [ -b "/dev/${b##*/}" ] || continue
+    ls -l "/dev/${b##*/}"; lsblk "/dev/${b##*/}"; found=1
   done
   [ -n "$found" ] || echo "no namespace for $NQN yet"
   curl -s 'http://127.0.0.1:9203/status?volume=v1'; echo

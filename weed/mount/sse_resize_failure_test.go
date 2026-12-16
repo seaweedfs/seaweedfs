@@ -346,3 +346,39 @@ func TestCSISSEResizeAdoptsNewerOwnerRevision(t *testing.T) {
 	}
 	w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
 }
+
+func TestCSISSEConfirmTruncateAfterInterruptedWrite(t *testing.T) {
+	w, _, g, fh, in := newSSEHandle(t)
+	defer w.Release(nil, &fuse.ReleaseIn{InHeader: in.InHeader, Fh: in.Fh})
+	w.option.Quota = 8
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if st := w.stageCSIEncryptedWrite(ctx, fh, 3, []byte("def"), false); st != fuse.EINTR {
+		t.Fatal(st)
+	}
+	g.delayCommit.Store(true)
+	if st := w.resizeCSIEncryptedFile(t.Context(), fh, 3); st != fuse.EIO {
+		t.Fatalf("lost truncate reply: %v", st)
+	}
+	g.mu.Lock()
+	commit := g.commitLater
+	g.mu.Unlock()
+	if commit == nil {
+		t.Fatal("missing delayed truncate")
+	}
+	calls := g.postCalls.Load()
+	syncFile := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: in.InHeader, Fh: in.Fh}) }
+	if st := syncFile(); st != fuse.EIO || fh.sseStage == nil || fh.sseStage.failedWrite != [2]uint64{3, 6} || g.postCalls.Load() != calls {
+		t.Fatalf("an unconfirmed truncate must preserve the failed range without replay: %v", st)
+	}
+	commit()
+	if st := syncFile(); st != fuse.OK || fh.hasDirtySSEStage() || g.postCalls.Load() != calls {
+		t.Fatalf("late truncate must be confirmed without replay: %v", st)
+	}
+	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abc" || w.ssePendingQuota != 0 || w.ssePublishedQuota != 3 {
+		t.Fatalf("unexpected contents or charge after truncate: %d/%d", w.ssePendingQuota, w.ssePublishedQuota)
+	}
+}

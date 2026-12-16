@@ -301,6 +301,13 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 		NotFound(w)
 		return
 	}
+	if hasVolume && r.Method == http.MethodGet {
+		// Looked up after the read, so a remount in between credits the
+		// volume that serves it now.
+		if v := vs.store.GetVolume(volumeId); v != nil {
+			v.NoteClientRead()
+		}
+	}
 	if n.LastModified != 0 {
 		w.Header().Set("Last-Modified", time.Unix(int64(n.LastModified), 0).UTC().Format(http.TimeFormat))
 	}

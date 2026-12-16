@@ -68,7 +68,7 @@ func (fsw *FilerStoreWrapper) handleUpdateToHardLinks(ctx, findCtx context.Conte
 			entry.FullPath, entry.HardLinkId, entry.HardLinkCounter, len(entry.GetChunks()))
 		var saveErr error
 		if names, saveErr = fsw.saveHardLink(ctx, entry, !held); saveErr != nil {
-			return nil, nil, fmt.Errorf("setHardLink %d: %v", entry.HardLinkId, saveErr)
+			return nil, nil, fmt.Errorf("setHardLink %d: %w", entry.HardLinkId, saveErr)
 		}
 	}
 

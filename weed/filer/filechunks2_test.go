@@ -48,6 +48,35 @@ func TestDoMinusChunks(t *testing.T) {
 	assert.Equalf(t, firstNewEntry, emptiedChunksInA, "empty")
 }
 
+// In two-way sync a file can hold chunks written on both sides. A chunk
+// deleted on the other side that has no SourceFileId must not take the
+// chunks written here, which have none either, with it.
+func TestDoMinusChunksBySourceFileIdKeepsNativeChunks(t *testing.T) {
+	existing := []*filer_pb.FileChunk{
+		{FileId: "7,0c1", SourceFileId: "5,0b1"},
+		{FileId: "7,0c2"},
+	}
+	deleted := []*filer_pb.FileChunk{{FileId: "5,0b1"}}
+	kept := DoMinusChunksBySourceFileId(existing, deleted)
+	if len(kept) != 1 || kept[0].FileId != "7,0c2" {
+		t.Fatalf("kept %v, want only the chunk written here", kept)
+	}
+}
+
+// Events carry chunk ids in their serialized form, the source id in SourceFid.
+func TestDoMinusChunksBySourceFileIdMatchesSerializedSourceFid(t *testing.T) {
+	existing := []*filer_pb.FileChunk{{FileId: "5,01637037d6"}, {FileId: "5,03637037d6"}}
+	deleted := []*filer_pb.FileChunk{{FileId: "7,02637037d6", SourceFileId: "5,01637037d6"}}
+	filer_pb.BeforeEntrySerialization(deleted)
+	if deleted[0].SourceFid == nil {
+		t.Fatal("the deleted chunk must name its source in SourceFid")
+	}
+	kept := DoMinusChunksBySourceFileId(existing, deleted)
+	if len(kept) != 1 || kept[0].FileId != "5,03637037d6" {
+		t.Fatalf("kept %v, want only the chunk the deleted copy does not name", kept)
+	}
+}
+
 func TestDoMinusChunksByNeedle(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

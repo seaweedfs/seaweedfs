@@ -15,6 +15,11 @@ bash "$here/post-merge-review-changed.sh" "$mb" "$head" >"$work/changed.bin"
 bash "$here/changed-go-blobs.sh" "$mb" "$head" "$work/blobs"
 bash .github/scripts/spec-trace-check.sh "$body" "$work/blobs" .github/model-code-trace.tsv <"$work/changed.bin"
 bash "$here/public-text-check.sh" "$mb" "$head" "$title" "$body"
+# The test wait list only shrinks: no (path, kind) total above the merge
+# base's (Git objects only; skipped until the base carries the script).
+if [ -f .github/scripts/test-wait-ratchet.py ]; then
+  "${PYTHON:-python3}" -I .github/scripts/test-wait-ratchet.py "$mb" "$head"
+fi
 
 if [[ "$review" == post-merge-review ]]; then
   # The allow list covers module paths. Host paths require full review.

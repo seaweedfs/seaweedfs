@@ -261,11 +261,7 @@ func (localsink *LocalSink) CreateEntry(key string, entry *filer_pb.Entry, signa
 	}
 
 	if len(entry.Content) > 0 {
-		content, err := repl_util.MaybeDecryptContent(entry.Content, entry)
-		if err != nil {
-			return fmt.Errorf("decrypt inline SSE content: %w", err)
-		}
-		if err := writeFunc(content); err != nil {
+		if err := repl_util.CopyInlineContent(entry, writeFunc); err != nil {
 			return err
 		}
 	} else {

@@ -23,6 +23,7 @@ import (
 )
 
 type mountPublication struct {
+	ranges    string
 	revision  int64
 	attempted bool
 	mtime     string
@@ -41,7 +42,7 @@ func (r cancellableChecksumReader) Read(p []byte) (int, error) {
 	return r.reader.Read(p)
 }
 
-// putMountFile publishes one complete, seekable file. A new name must
+// putMountFile publishes one seekable file or packed set of ranges. A new name must
 // stay absent and a replacement must still have the ETag the mount observed at
 // open. When collection is non-empty, the request uses the dedicated mount
 // POST operation so an older gateway rejects it rather than falling back to
@@ -141,6 +142,9 @@ func (r *SSES3Reader) putMountFile(ctx context.Context, mountRoot, fullPath, pre
 					}
 					if publication != nil {
 						q.Set(s3_constants.MountSSES3RevisionQuery, strconv.FormatInt(publication.revision, 10))
+						if publication.ranges != "" {
+							q.Set(s3_constants.MountSSES3RangesQuery, publication.ranges)
+						}
 						if publication.mtime != "" {
 							q.Set(s3_constants.MountSSES3MtimeQuery, publication.mtime)
 						}
