@@ -1160,7 +1160,7 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 | `recovery_stalled` | No recovery step completed for a whole startup window. | Look for disk starvation (section 8). The volume serves no I/O and continues once the disk serves it. |
 | `binary_too_old` | The holder's binary reads an older format than the cluster's, so it gets no assignment. | Upgrade that host to v1.1 (section 7). |
 | `wal_corrupt` | The local WAL failed an integrity check. | Do not delete the store. Collect logs and status, and report it. |
-| `io_error` | A local I/O error latched the store. | Check the disk. Restart the volume once the disk is healthy. |
+| `io_error` | While starting, the volume could not open or recover its local store: a path or permission error, or a disk error. The process stays up and serves no I/O; its log names the error. | If the log names a path or permission error, and the kernel log shows no write error on the volume's disk since the host started, correct it and start the unit again. For any other error, or if you cannot tell, do not restart the volume: follow [after a local write or sync error](#after-a-local-write-or-sync-error). |
 | `missing_local_root` (exit 78, v1.1.3; before, 75 `assignment_timeout`) | HEAD names this holder at its own epoch, but its local root is empty: a wrong or unmounted data directory, or lost data. | Check the mount and the data directory, then start the unit again. Only if the data is gone, run the forced move: it records the lost range. |
 | `store_format_newer`, `head_newer_version` (exit 78) | A later version wrote the store or HEAD. | Run the later version. The unit does not restart after a final exit. |
 | `head_fenced` (exit 78) | The volume's HEAD is no longer the one this process published: another process took the volume over, or the filer lost acknowledged HEAD updates (for example, its host lost power without the fsync rule). | Check that no other process serves the volume, then restart it. After a filer loss, the restart publishes its local data again if HEAD still names this process's claim. Snapshots confirmed after the filer's last durable point may be gone, and later generation numbers repeat earlier ones, so take a new snapshot and do not compare by generation across the restart. If the restart is refused with "local root is from an earlier claim", the directory may still hold acknowledged writes that the volume lacks, for example after a forced move, or after the filer host lost power or crashed and rolled back past this host's claim. Whatever the cause, keep the directory, moved aside under a new name, and report it. Delete it only after you have confirmed that it holds no acknowledged writes that the volume lacks; verifying the volume alone does not show that. |
@@ -1242,6 +1242,28 @@ Exit codes differ per command, and each command's `--help` states them. Most com
 - **2** usage or refused;
 - **75** transient (retry);
 - **78** final (do not retry).
+
+### After a local write or sync error
+
+A write or sync of the volume's local store can fail while the volume runs or while it starts. Warning signs include
+write errors on the volume's disk in the kernel log, and `io_error` in the volume status. `io_error` is set only when
+a start fails, so a running volume does not show it.
+
+**Do not restart the volume during the same host boot**, even if the disk looks healthy again. A failed metadata
+update may still look current in the host cache. If the store is reopened during the same host boot, recovery can
+trust that update and overwrite the last confirmed copy. A host crash during that recovery can leave only an older
+valid metadata record or no valid record at all. We found this scenario in a model. It has not been reproduced on a
+running system.
+
+1. Stop application I/O.
+2. Prevent automatic restart of the volume. A service, pod or container restart can reopen the store during the same
+   host boot.
+3. Save the logs, and investigate the storage fault.
+4. As a precaution, restart the host before reopening the volume. Then verify the data before returning the volume to
+   service.
+
+If the volume may already have reopened since the error without a host reboot, keep it out of service and report the
+error and restart history before retrying.
 
 ## 11. Waits an operator meets
 
