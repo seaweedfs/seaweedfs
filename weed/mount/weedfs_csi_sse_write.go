@@ -57,6 +57,9 @@ type sseCSIStage struct {
 	chargedQuota int64
 	dirty        bool
 	creating     bool // initial zero-byte POST, including a deferred acknowledgement
+	// failedWrite is the [start, end) of a failed write that kept the stage.
+	// Until a write covers it, other writes and publications that keep it fail.
+	failedWrite [2]uint64
 	// writeRevision is base.CommitTsNs when the last write was staged.
 	writeRevision int64
 	settled       bool            // published and subsequently unlinked, retained for reads only
@@ -352,11 +355,27 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	}
 	// Never allow a later offset to turn a failed middle write into a hole.
 	// An interrupted write or a failed owner lookup before writing any
-	// bytes can be retried without losing earlier acknowledged writes.
+	// bytes keeps earlier acknowledged writes, and must be retried first.
+	span := func(s *sseCSIStage) [2]uint64 {
+		start := offset
+		if appendWrite {
+			start = uint64(s.data.size)
+		}
+		return [2]uint64{start, start + uint64(len(data))}
+	}
+	if stage := fh.sseStage; stage != nil && stage.failedWrite[1] > 0 {
+		if w := span(stage); w[0] > stage.failedWrite[0] || w[1] < stage.failedWrite[1] {
+			return fuse.EIO
+		}
+	}
 	var uncertainOwner bool
 	defer func() {
-		if result != fuse.OK && result != fuse.EINTR && !uncertainOwner {
+		switch {
+		case result == fuse.OK:
+		case result != fuse.EINTR && !uncertainOwner:
 			wfs.abortCSIStageLocked(ctx, fh, result)
+		case fh.sseStage != nil:
+			fh.sseStage.failedWrite = span(fh.sseStage)
 		}
 	}()
 	if !appendWrite && (offset > maxCSIEncryptedFileBytes || uint64(len(data)) > maxCSIEncryptedFileBytes-offset) {
@@ -437,6 +456,7 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 	}
 	stage.dirty = true
 	stage.writeRevision = stage.base.CommitTsNs
+	stage.failedWrite = [2]uint64{}
 	if createdStage {
 		fh.sseStage = stage
 	}
@@ -637,6 +657,9 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 		// Unlinked bytes still belong to open descriptors.
 		return fuse.OK
 	}
+	if stage.failedWrite[1] > 0 {
+		return fuse.EIO
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -790,6 +813,9 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 	if fh.sseStage != nil && (created != nil || fh.sseStage.uploadID != "") {
 		return fuse.Status(syscall.ESTALE)
 	}
+	if fh.sseStage != nil && fh.sseStage.failedWrite[1] > 0 && size > fh.sseStage.failedWrite[0] {
+		return fuse.EIO
+	}
 	if fh.isDeleted || fh.dirtyMetadata || wfs.shuttingDown.Load() {
 		return fuse.Status(syscall.ESTALE)
 	}
@@ -819,6 +845,7 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 	candidate := *stage
 	candidate.creating = created != nil
 	candidate.mtime = mtime
+	candidate.failedWrite = [2]uint64{} // cut off by the new size
 	candidate.data.size = int64(size)
 	var extra int64
 	if reserved := stage.baseSize + uint64(stage.chargedQuota); size > reserved {

@@ -198,3 +198,89 @@ func TestCSISSERollbackHoldsShutdownDrain(t *testing.T) {
 		t.Fatal("drain still waiting after the rollback")
 	}
 }
+
+// An edit that fails on an unreachable owner keeps the stage. A later write
+// past it must not let fsync publish zeros in its place.
+func TestIncrementalSSES3FailedEditBlocksLaterWrites(t *testing.T) {
+	const key, size = "/b/pvc1/peer", 128 << 10
+	w, f, g, fh, header, handle := openIncrementalSSES3(t)
+	path := fh.FullPath()
+	write := func(off uint64, data []byte) fuse.Status {
+		_, st := w.Write(nil, &fuse.WriteIn{InHeader: header, Fh: handle, Offset: off, Size: uint32(len(data))}, data)
+		return st
+	}
+	sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: header, Fh: handle}) }
+	if st := write(size, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	g.mu.Lock()
+	g.failPUT = http.StatusServiceUnavailable
+	g.mu.Unlock()
+	if sync() == fuse.OK || len(fh.sseStage.priorIDs) != 1 {
+		t.Fatal("unconfirmed upload not remembered")
+	}
+	g.mu.Lock()
+	g.failPUT = 0
+	g.mu.Unlock()
+	// The append commits after fsync reported the failure.
+	late := f.stored(path)
+	late.CommitTsNs += 10
+	late.Attributes.FileSize = size + 3
+	late.Extended[s3_constants.ExtETagKey] = []byte("late")
+	late.Extended[s3_constants.MountSSES3UploadKey] = []byte(fh.sseStage.priorIDs[0])
+	f.put(path, late)
+	g.mu.Lock()
+	obj := g.objects[key]
+	obj.ciphertext = g.cryptCTR(obj.iv, append(bytes.Repeat([]byte{5}, size), "abc"...))
+	obj.etag = sseCSIBaseETag(late, size+3)
+	g.objects[key] = obj
+	g.mu.Unlock()
+
+	f.failLookup.Store(true)
+	if st := write(size-1, []byte("12345678")); st == fuse.OK {
+		t.Fatal("edit against the replaced revision succeeded without the owner")
+	}
+	f.failLookup.Store(false)
+	if st := write(size+7, []byte{9}); st != fuse.EIO {
+		t.Fatalf("write past the failed edit = %v, want EIO", st)
+	}
+	if st := sync(); st != fuse.EIO {
+		t.Fatalf("fsync before the failed edit is retried = %v, want EIO", st)
+	}
+	if st := write(size-1, []byte("12345678")); st != fuse.OK {
+		t.Fatalf("retried edit: %v", st)
+	}
+	if st := write(size+7, []byte{9}); st != fuse.OK {
+		t.Fatalf("write after the retry: %v", st)
+	}
+	buf := make([]byte, 10)
+	if n, _, err := fh.readFromChunksWithContext(context.Background(), buf, size-1); err != nil || string(buf[:n]) != "12345678\x09" {
+		t.Fatalf("staged %q, %v", buf[:n], err)
+	}
+}
+
+func TestCSISSEInterruptedWriteBlocksOtherRanges(t *testing.T) {
+	w, _, g, fh, in := newSSEHandle(t)
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if st := w.stageCSIEncryptedWrite(ctx, fh, 3, []byte("def"), false); st != fuse.EINTR {
+		t.Fatal(st)
+	}
+	in.Offset = 6
+	if _, st := w.Write(nil, &in, []byte("g")); st != fuse.EIO {
+		t.Fatalf("write past the interrupted one = %v, want EIO", st)
+	}
+	if st := w.resizeCSIEncryptedFile(context.Background(), fh, 4); st != fuse.EIO {
+		t.Fatalf("resize keeping the interrupted range = %v, want EIO", st)
+	}
+	// Truncating below the interrupted write abandons it.
+	if st := w.resizeCSIEncryptedFile(context.Background(), fh, 3); st != fuse.OK {
+		t.Fatalf("resize below the interrupted range: %v", st)
+	}
+	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abc" {
+		t.Fatalf("published %q", data)
+	}
+}
