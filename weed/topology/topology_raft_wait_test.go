@@ -120,7 +120,7 @@ func TestNextVolumeIdGivesUpWhileFSMIsStuck(t *testing.T) {
 	raftWaitTimeout = 200 * time.Millisecond
 
 	r, _ := newStuckFSMRaft(t)
-	topo := &Topology{HashicorpRaft: r, barrierDone: true}
+	topo := &Topology{HashicorpRaft: r}
 	start := time.Now()
 	if vid, err := topo.NextVolumeId(); err == nil {
 		t.Fatalf("volume id %d handed out before raft applied it", vid)

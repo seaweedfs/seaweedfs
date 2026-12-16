@@ -74,6 +74,7 @@ type Topology struct {
 	HashicorpRaft        *hashicorpRaft.Raft
 	barrierLock          sync.Mutex
 	barrierDone          bool
+	barrierTerm          uint64
 
 	UuidAccessLock sync.RWMutex
 	UuidMap        map[string][]string
@@ -798,7 +799,8 @@ var raftWaitTimeout = 2 * time.Minute
 func (t *Topology) DoBarrier() bool {
 	t.barrierLock.Lock()
 	defer t.barrierLock.Unlock()
-	if t.barrierDone {
+	term := t.HashicorpRaft.CurrentTerm()
+	if t.barrierDone && t.barrierTerm == term {
 		return true
 	}
 
@@ -810,6 +812,7 @@ func (t *Topology) DoBarrier() bool {
 	}
 
 	t.barrierDone = true
+	t.barrierTerm = term
 	glog.V(0).Infof("raft do barrier success")
 	return true
 }
