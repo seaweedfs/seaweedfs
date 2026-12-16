@@ -65,8 +65,13 @@ func (p *DurableProvider) SnapshotVolume(ctx context.Context, volumeID, name str
 	if len(h.Snapshots) >= layout.MaxSnapshots {
 		return layout.Head{}, fmt.Errorf("%w: at most %d per volume; delete a snapshot, or let retention prune", layout.ErrTooManySnapshots, layout.MaxSnapshots)
 	}
-	// The name may only ride on a commit that holds every write acknowledged
-	// before this request: one at or past the last written position now.
+	// The name may only ride on a commit at or past the last written log
+	// position when this attempt runs (NextLSN()-1). Nothing is synced before
+	// the position is taken (the cut below syncs), and the request's durable
+	// record carries no position: an attempt resumed after a holder crash
+	// takes the position again, after recovery, so a write acknowledged but
+	// not flushed before the crash may be absent from both the recovered
+	// volume and the snapshot.
 	h0, _, err := p.chunkHandle(volumeID)
 	if err != nil {
 		return layout.Head{}, err
