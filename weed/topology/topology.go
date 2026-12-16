@@ -805,8 +805,9 @@ func (t *Topology) DoBarrier() bool {
 	}
 
 	glog.V(0).Infof("raft do barrier")
+	deadline := time.Now().Add(raftWaitTimeout)
 	barrier := t.HashicorpRaft.Barrier(raftWaitTimeout)
-	if err := waitRaftFuture(barrier, raftWaitTimeout); err != nil {
+	if err := waitRaftFuture(barrier, time.Until(deadline)); err != nil {
 		glog.Errorf("failed to wait for barrier, error %s", err)
 		return false
 	}
