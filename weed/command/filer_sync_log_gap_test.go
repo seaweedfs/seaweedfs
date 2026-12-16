@@ -85,13 +85,14 @@ func TestMetadataLogGap(t *testing.T) {
 
 func TestExpiredLogSpan(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	file := func(hhmm string, ttl time.Duration) *filer_pb.Entry {
+	fileOf := func(filerId, hhmm string, ttl time.Duration) *filer_pb.Entry {
 		created, err := time.Parse("2006-01-02 15:04", "2026-12-01 "+hhmm)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &filer_pb.Entry{Name: strings.ReplaceAll(hhmm, ":", "-") + ".0000000a", Attributes: &filer_pb.FuseAttributes{Crtime: created.Add(30 * time.Second).Unix(), TtlSec: int32(ttl.Seconds())}}
+		return &filer_pb.Entry{Name: strings.ReplaceAll(hhmm, ":", "-") + "." + filerId, Attributes: &filer_pb.FuseAttributes{Crtime: created.Add(30 * time.Second).Unix(), TtlSec: int32(ttl.Seconds())}}
 	}
+	file := func(hhmm string, ttl time.Duration) *filer_pb.Entry { return fileOf("0000000a", hhmm, ttl) }
 	at := func(hhmm string) int64 {
 		ts, err := time.Parse("2006-01-02 15:04", "2026-12-01 "+hhmm)
 		if err != nil {
@@ -114,6 +115,12 @@ func TestExpiredLogSpan(t *testing.T) {
 		{name: "TTL newly applied, expired after the position", files: []*filer_pb.Entry{file("09:00", 0), file("11:10", time.Hour)}, offset: at("10:00"), from: "2026-12-01T10:00:00Z"},
 		{name: "TTL newly applied, nothing expired yet", files: []*filer_pb.Entry{file("10:30", 0), file("11:02", 0), file("11:10", time.Hour), file("11:50", time.Hour)}, offset: at("10:45")},
 		{name: "TTL shortened", files: []*filer_pb.Entry{file("09:00", 7*24*time.Hour), file("11:20", time.Hour)}, offset: at("09:30"), from: "2026-12-01T09:30:00Z"},
+		{name: "another filer's newer file does not hide an expired span", files: []*filer_pb.Entry{
+			fileOf("0000000b", "09:00", 0), fileOf("0000000a", "11:00", 0), fileOf("0000000b", "11:10", time.Hour),
+		}, offset: at("09:15"), from: "2026-12-01T09:15:00Z"},
+		{name: "a restarted filer's first file follows the old log", files: []*filer_pb.Entry{
+			fileOf("0000000a", "09:00", 0), fileOf("0000000a", "11:05", 0), fileOf("0000000c", "11:10", time.Hour),
+		}, offset: at("09:15")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -70,10 +70,12 @@ func logDays(ctx context.Context, client filer_pb.SeaweedFilerClient) ([]string,
 // expiredLogSpan is the first span after offsetTsNs whose log files may have
 // expired while older ones are kept, as a path TTL that shrinks or newly
 // applies leaves: the TTL of a later file has run out since the file before
-// it was created.
+// it in the same filer's log was created. A filer's first file follows every
+// file before it, since each filer process starts a new log.
 func expiredLogSpan(ctx context.Context, client filer_pb.SeaweedFilerClient, days []string, offsetTsNs int64, now time.Time) (from, to time.Time, ttl time.Duration, err error) {
 	offset := time.Unix(0, offsetTsNs)
-	kept := offset
+	latest := offset
+	kept := map[string]time.Time{}
 	firstDay := offset.UTC().AddDate(0, 0, -1).Format("2006-01-02")
 	for _, day := range days {
 		if day < firstDay {
@@ -95,12 +97,22 @@ func expiredLogSpan(ctx context.Context, client filer_pb.SeaweedFilerClient, day
 			if parseErr != nil {
 				continue
 			}
-			ttl = time.Duration(file.GetAttributes().GetTtlSec()) * time.Second
-			if ttl > 0 && started.After(offset) && kept.Before(now.Add(-ttl)) {
-				return kept, now.Add(-ttl), ttl, nil
+			filerLog := file.Name[5:]
+			filerKept, seen := kept[filerLog]
+			if !seen {
+				filerKept = latest
 			}
-			if crtime := time.Unix(file.GetAttributes().GetCrtime(), 0); crtime.After(kept) {
-				kept = crtime
+			ttl = time.Duration(file.GetAttributes().GetTtlSec()) * time.Second
+			if ttl > 0 && started.After(offset) && filerKept.Before(now.Add(-ttl)) {
+				return filerKept, now.Add(-ttl), ttl, nil
+			}
+			crtime := time.Unix(file.GetAttributes().GetCrtime(), 0)
+			if crtime.After(filerKept) {
+				filerKept = crtime
+			}
+			kept[filerLog] = filerKept
+			if crtime.After(latest) {
+				latest = crtime
 			}
 		}
 	}
