@@ -108,7 +108,8 @@ systemd and root access.
    `/var/lib/sw-block-volume/<volume>`, its durable root. That is on the root disk by default. Put it on
    low-latency local storage (NVMe or equivalent): keep the path, and mount that disk there or above it. The shipped
    unit uses `ProtectSystem=strict` and grants persistent volume storage under its own `StateDirectory`; changing
-   `--durable-root` alone does not grant write access to another disk. Guest flush latency depends on
+   `--durable-root` alone does not grant write access to another disk. Mount the disk before you create the volume:
+   a disk mounted over an existing root hides the local data already there. Guest flush latency depends on
    the durable root's sync latency when writes need syncing. Snapshots and cuts that sync the store can also take
    longer on slower storage. See
    [where to put the durable root](standalone-deployment.md#durable-root-storage). To size the

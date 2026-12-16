@@ -180,7 +180,9 @@ survives a container restart within the same Pod.
 
 Put it on low-latency local storage (NVMe or equivalent) on every node that
 holds volumes: guest flush latency depends on this directory's sync latency
-when writes need syncing. See
+when writes need syncing. Mount that storage before the first volume is
+created: a disk mounted over the directory hides the volume data already in
+it. See
 [where to put the durable root](../../docs/standalone-deployment.md#durable-root-storage).
 
 ## Current Boundary
