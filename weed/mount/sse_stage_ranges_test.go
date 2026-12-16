@@ -47,6 +47,39 @@ func TestIncrementalSSES3SharedPage(t *testing.T) {
 	}
 }
 
+func TestIncrementalSSES3ReadCleanRun(t *testing.T) {
+	wfs, _, gw := newCSISSES3TestMount(t)
+	const key = "/b/pvc1/run"
+	const etag = "\"run\""
+	old := make([]byte, 64)
+	for i := range old {
+		old[i] = byte(i)
+	}
+	iv := make([]byte, 16)
+	gw.objects[key] = encryptedFakeObject{ciphertext: gw.cryptCTR(iv, old), iv: iv, etag: etag}
+	base := &filer_pb.Entry{Attributes: &filer_pb.FuseAttributes{FileSize: 64}}
+	for off := int64(0); off < 64; off += 8 {
+		base.Chunks = append(base.Chunks, &filer_pb.FileChunk{Offset: off, Size: 8})
+	}
+	s := &sseCSIStage{data: sseStageFile{dir: t.TempDir()}, base: base, baseSize: 64, baseETag: etag}
+	defer s.data.close()
+	ctx := context.Background()
+	s.startRanges(wfs.option.SSES3Reader, "/buckets"+key)
+	if err := s.writeAt(ctx, bytes.Repeat([]byte{7}, 8), 24); err != nil {
+		t.Fatal(err)
+	}
+	expected := bytes.Clone(old)
+	copy(expected[24:32], bytes.Repeat([]byte{7}, 8))
+	gw.getCalls.Store(0)
+	b := make([]byte, 60)
+	if _, err := s.readAt(ctx, b, 2); err != nil || !bytes.Equal(b, expected[2:62]) {
+		t.Fatalf("staged read: %v", err)
+	}
+	if got := gw.getCalls.Load(); got != 2 {
+		t.Fatalf("clean runs on both sides of one dirty chunk took %d GETs", got)
+	}
+}
+
 // A MiB per fsync stays incremental until the configured manifest limit.
 func TestIncrementalSSES3AppendBudget(t *testing.T) {
 	const mb = 1 << 20

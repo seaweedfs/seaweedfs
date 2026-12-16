@@ -109,12 +109,17 @@ func (s *sseCSIStage) readAt(ctx context.Context, b []byte, off int64) (int, err
 		return n, err
 	}
 	end := off + int64(n)
-	for i := p.first(off); i < len(p.chunks) && p.chunks[i].Offset < end; i++ {
+	for i := p.first(off); i < len(p.chunks) && p.chunks[i].Offset < end; {
 		if p.dirty[i] {
+			i++
 			continue
 		}
-		c := p.chunks[i]
-		lo, hi := max(c.Offset, off), min(c.Offset+int64(c.Size), end)
+		lo := max(p.chunks[i].Offset, off)
+		for i < len(p.chunks) && p.chunks[i].Offset < end && !p.dirty[i] {
+			i++
+		}
+		last := p.chunks[i-1]
+		hi := min(last.Offset+int64(last.Size), end)
 		if fetchErr := p.fetch(ctx, b[lo-off:hi-off], lo); fetchErr != nil {
 			return 0, fetchErr
 		}
