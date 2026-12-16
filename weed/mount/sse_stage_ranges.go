@@ -59,23 +59,37 @@ func (p *sseStageRanges) fetch(ctx context.Context, b []byte, off, chunkEnd int6
 	ahead := off != 0 && off == p.next && end < chunkEnd && len(b) >= 4096 && len(b) < maxWindow
 	p.readMu.Unlock()
 
-	dst := b
+	length := int64(len(b))
 	if ahead {
-		dst = make([]byte, min(chunkEnd-off, min(maxWindow, int64(len(b))*64)))
+		length = min(chunkEnd-off, min(maxWindow, length*64))
 	}
-	ctx, cancel := sseTransferContext(ctx, uint64(len(dst)))
+	ctx, cancel := sseTransferContext(ctx, uint64(length))
 	defer cancel()
-	n, err := p.reader.readAt(ctx, p.path, p.etag, "", p.remoteSize, dst, off)
+	body, n, err := p.reader.openRange(ctx, p.path, p.etag, "", p.remoteSize, off, length)
 	if err != nil {
 		return err
 	}
-	if n != int64(len(dst)) {
+	if body != nil {
+		defer body.Close()
+	}
+	if n < int64(len(b)) {
 		return io.ErrUnexpectedEOF
 	}
+	if _, err := io.ReadFull(body, b); err != nil {
+		return err
+	}
+	// The lookahead is optional: a body cut short still serves the request.
+	var window []byte
+	if n > int64(len(b)) {
+		window = make([]byte, n)
+		copy(window, b)
+		if _, err := io.ReadFull(body, window[len(b):]); err != nil {
+			window = nil
+		}
+	}
 	p.readMu.Lock()
-	if ahead {
-		copy(b, dst)
-		p.windowStart, p.window = off, dst
+	if window != nil {
+		p.windowStart, p.window = off, window
 	}
 	p.next = end
 	p.readMu.Unlock()

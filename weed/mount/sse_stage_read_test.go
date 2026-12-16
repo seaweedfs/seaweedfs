@@ -3,27 +3,43 @@ package mount
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"testing"
+	"testing/iotest"
 
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
+// A nonzero keep cuts every longer body after keep bytes.
 type deadlineSSEClient struct {
 	t      *testing.T
 	client *http.Client
+	keep   int64
 }
 
 func (c deadlineSSEClient) Do(r *http.Request) (*http.Response, error) {
 	if _, ok := r.Context().Deadline(); !ok {
 		c.t.Error("unbounded staged range GET")
 	}
-	return c.client.Do(r)
+	resp, err := c.client.Do(r)
+	if err == nil && c.keep > 0 && resp.ContentLength > c.keep {
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(io.LimitReader(resp.Body, c.keep), iotest.ErrReader(io.ErrUnexpectedEOF)), resp.Body}
+	}
+	return resp, err
 }
 
 func TestIncrementalSSES3ReadAhead(t *testing.T) {
+	t.Run("full", func(t *testing.T) { testIncrementalSSES3ReadAhead(t, false) })
+	t.Run("short lookahead", func(t *testing.T) { testIncrementalSSES3ReadAhead(t, true) })
+}
+
+func testIncrementalSSES3ReadAhead(t *testing.T, short bool) {
 	w, _, g := newCSISSES3TestMount(t)
 	const key, etag = "/b/pvc1/prefix", "\"seed\""
 	const chunk, step = 4 << 20, 128 << 10
@@ -31,7 +47,11 @@ func TestIncrementalSSES3ReadAhead(t *testing.T) {
 	iv := make([]byte, 16)
 	g.objects[key] = encryptedFakeObject{ciphertext: g.cryptCTR(iv, src), iv: iv, etag: etag}
 	reader := w.option.SSES3Reader
-	reader.cfg.HTTPClient = deadlineSSEClient{t, g.server.Client()}
+	client := deadlineSSEClient{t: t, client: g.server.Client()}
+	if short {
+		client.keep = step
+	}
+	reader.cfg.HTTPClient = client
 	s := &sseCSIStage{data: sseStageFile{dir: t.TempDir()}, base: &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{Size: chunk}}}, baseSize: chunk, baseETag: etag}
 	defer s.data.close()
 	s.startRanges(reader, "/buckets"+key)
@@ -44,7 +64,7 @@ func TestIncrementalSSES3ReadAhead(t *testing.T) {
 			t.Fatalf("offset %d: %d, %v", i, n, err)
 		}
 	}
-	if got := g.getCalls.Load(); got > 2 || got == 0 || s.partial.dirty[0] {
+	if got := g.getCalls.Load(); !short && got > 2 || got == 0 || s.partial.dirty[0] {
 		t.Fatalf("GETs %d, dirty %v", got, s.partial.dirty)
 	}
 }
