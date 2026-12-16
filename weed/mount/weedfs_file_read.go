@@ -69,6 +69,9 @@ func (wfs *WFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buff []byte) (fuse
 		// A peer rename can change the GET target without changing the ETag.
 		if fh.sseStage == staged && staged.partial != nil && staged.partial.etag == etag && staged.partial.path == path {
 			if st := wfs.recoverCSIReadLocked(ctx, fh, staged); st != fuse.OK {
+				if ctx.Err() != nil {
+					return nil, fuse.EINTR
+				}
 				return nil, st
 			}
 		}

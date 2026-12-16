@@ -125,6 +125,11 @@ func TestCSISSERollbackNeedsSingleOwner(t *testing.T) {
 // Our first upload commits late while a second one is still unconfirmed.
 // The clean-extent read that notices it rebases the stage and succeeds.
 func TestIncrementalSSES3ReadAfterLateCommitWithPendingUpload(t *testing.T) {
+	t.Run("rebased", func(t *testing.T) { testIncrementalSSES3ReadAfterLateCommit(t, false) })
+	t.Run("interrupted lookup", func(t *testing.T) { testIncrementalSSES3ReadAfterLateCommit(t, true) })
+}
+
+func testIncrementalSSES3ReadAfterLateCommit(t *testing.T, interrupt bool) {
 	const key = "/b/pvc1/peer"
 	w, f, g, fh, header, handle := openIncrementalSSES3(t)
 	path := fh.FullPath()
@@ -158,6 +163,22 @@ func TestIncrementalSSES3ReadAfterLateCommitWithPendingUpload(t *testing.T) {
 	g.mu.Unlock()
 
 	buf := make([]byte, 8)
+	if interrupt {
+		cancel, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		f.beforeLookup = func() {
+			select {
+			case <-cancel:
+			default:
+				close(cancel)
+			}
+			<-release
+		}
+		if _, st := w.Read(cancel, &fuse.ReadIn{InHeader: header, Fh: handle, Size: 8, Offset: 64 << 10}, buf); st != fuse.EINTR {
+			t.Fatalf("interrupted recovery lookup: %v, want EINTR", st)
+		}
+		return
+	}
 	r, st := w.Read(nil, &fuse.ReadIn{InHeader: header, Fh: handle, Size: 8, Offset: 64 << 10}, buf)
 	if st != fuse.OK {
 		t.Fatalf("clean extent after rebase: %v", st)
