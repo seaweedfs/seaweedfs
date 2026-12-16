@@ -1,0 +1,48 @@
+package fixture
+
+import (
+	"context"
+	"net"
+	tm "time"
+	. "time"
+
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
+	w "github.com/seaweedfs/seaweed-block/internal/testutil/waits"
+)
+
+var listenAddr = "127.0.0.1:0"
+
+type server struct{}
+
+func (s *server) start() {
+	tm.Sleep(tm.Millisecond)
+	_, _ = net.Listen("tcp", "localhost:0")
+}
+
+func dotted() {
+	Sleep(Millisecond)
+	<-After(Second)
+}
+
+func waitsInSelect(ctx context.Context, ch chan int) {
+	select {
+	case <-tm.After(tm.Second):
+	case v := <-tm.After(tm.Second):
+		_ = v
+	case <-ch:
+	}
+	<-tm.After(tm.Second)
+	go func() { tm.Sleep(tm.Millisecond) }()
+}
+
+func negative(ctx context.Context) {
+	_ = waits.Absent(ctx, "short", tm.Second, func() bool { return false })
+	_ = waits.AbsentLong(ctx, "long", 5*tm.Second, "a full lease", func() bool { return false })
+	_ = w.AbsentLong(ctx, "long", 5*tm.Second, "a full lease", func() bool { return false })
+}
+
+func notAddresses() {
+	_ = ":00"
+	_ = "127.0.0.1:8080"
+	_ = []string{"[::1]:0", ":0"}
+}
