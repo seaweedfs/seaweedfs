@@ -127,32 +127,32 @@ func metadataLogGap(ctx context.Context, client filer_pb.SeaweedFilerClient, sou
 	if err != nil {
 		return "", err
 	}
-	var days []string
-	if logStartTsNs == 0 || offsetTsNs > 0 {
-		if days, err = logDays(ctx, client); err != nil || len(days) == 0 {
-			return "", err
-		}
+	days, err := logDays(ctx, client)
+	if err != nil || len(days) == 0 {
+		return "", err
 	}
 	if logStartTsNs == 0 {
 		// every file the kept days held has expired
 		logStartTsNs = now.UnixNano()
 	}
 	logStart := time.Unix(0, logStartTsNs)
-	if offsetTsNs > 0 {
-		if logStartTsNs <= offsetTsNs {
-			from, to, ttl, err := expiredLogSpan(ctx, client, days, offsetTsNs, now)
-			if err != nil || ttl == 0 {
-				return "", err
-			}
-			return "files in its metadata log expire after " + ttl.String() + " while older ones are kept, so changes made between " + from.UTC().Format(time.RFC3339) + " and " + to.UTC().Format(time.RFC3339) + ", if any, may have expired and are not replicated", nil
-		}
+	if offsetTsNs > 0 && logStartTsNs > offsetTsNs {
 		return "its metadata log starts at " + logStart.UTC().Format(time.RFC3339) + ", after the saved sync position " + time.Unix(0, offsetTsNs).UTC().Format(time.RFC3339) + "; changes made in between, if any, were purged and are not replicated", nil
 	}
-	entry, err := entryChangedBefore(ctx, client, sourcePath, excludePaths, logStart)
-	if err != nil || entry == nil {
+	if offsetTsNs == 0 {
+		entry, err := entryChangedBefore(ctx, client, sourcePath, excludePaths, logStart)
+		if err != nil {
+			return "", err
+		}
+		if entry != nil {
+			return "there is no saved sync position, so the sync replays its metadata log from its oldest file at " + logStart.UTC().Format(time.RFC3339) + ", but " + string(util.NewFullPath(sourcePath, entry.Name)) + " was last changed at " + entryLastChange(entry).UTC().Format(time.RFC3339) + "; entries not changed since the log was purged are not copied, so seed the target with the existing data first", nil
+		}
+	}
+	from, to, ttl, err := expiredLogSpan(ctx, client, days, max(offsetTsNs, logStartTsNs), now)
+	if err != nil || ttl == 0 {
 		return "", err
 	}
-	return "there is no saved sync position, so the sync replays its metadata log from its oldest file at " + logStart.UTC().Format(time.RFC3339) + ", but " + string(util.NewFullPath(sourcePath, entry.Name)) + " was last changed at " + entryLastChange(entry).UTC().Format(time.RFC3339) + "; entries not changed since the log was purged are not copied, so seed the target with the existing data first", nil
+	return "files in its metadata log expire after " + ttl.String() + " while older ones are kept, so changes made between " + from.UTC().Format(time.RFC3339) + " and " + to.UTC().Format(time.RFC3339) + ", if any, may have expired and are not replicated", nil
 }
 
 func warnMetadataLogGap(sourceGrpcDialOption grpc.DialOption, sourceFiler pb.ServerAddress, sourceTokenSource security.FilerTokenSource, sourcePath string, excludePaths []string, targetFiler pb.ServerAddress, offsetTsNs int64) {

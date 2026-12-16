@@ -50,6 +50,12 @@ func TestMetadataLogGap(t *testing.T) {
 		{name: "fresh sync, every entry in the log", dirs: map[string][]*filer_pb.Entry{"/buckets": {child("recent", after.UnixNano(), before)}}, sourcePath: "/buckets"},
 		{name: "fresh sync, entry changed before the log", dirs: map[string][]*filer_pb.Entry{"/buckets": {child("recent", after.UnixNano(), after), child("historical", before.UnixNano(), before)}}, sourcePath: "/buckets", want: "/buckets/historical was last changed at 2026-11-30T02:07:00Z"},
 		{name: "fresh sync, entry without commit time", dirs: map[string][]*filer_pb.Entry{"/buckets": {child("historical", 0, before)}}, sourcePath: "/buckets", want: "/buckets/historical"},
+		{name: "fresh sync, a file whose TTL ran out after the oldest", dirs: map[string][]*filer_pb.Entry{
+			"/buckets": {child("recent", after.UnixNano(), after)},
+			filer.SystemLogDir + "/2026-11-30": {
+				{Name: "03-07.0000000b", Attributes: &filer_pb.FuseAttributes{Crtime: logStart.Unix()}},
+				{Name: "05-00.0000000b", Attributes: &filer_pb.FuseAttributes{Crtime: logStart.Add(2 * time.Hour).Unix(), TtlSec: 3600}},
+			}}, sourcePath: "/buckets", want: "changes made between 2026-11-30T03:07:00Z and "},
 		{name: "fresh sync of the root skips the log directory", dirs: map[string][]*filer_pb.Entry{"/": {child("topics", before.UnixNano(), before)}}, sourcePath: "/"},
 		{name: "fresh sync skips excluded entries", dirs: map[string][]*filer_pb.Entry{"/buckets": {child("archive", before.UnixNano(), before), child("recent", after.UnixNano(), after)}}, sourcePath: "/buckets", exclude: []string{"/buckets/archive"}},
 		{name: "fresh sync skips the sync cursors", dirs: map[string][]*filer_pb.Entry{"/etc/seaweedfs": {child("filer_sync", before.UnixNano(), before)}}, sourcePath: "/etc/seaweedfs"},
