@@ -107,7 +107,7 @@ If it says `Module nvme_tcp not found` (Ubuntu cloud kernels), run `sudo apt-get
 curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/4.53/linux_amd64.tar.gz
 tar -xzf linux_amd64.tar.gz
 
-TAG=v1.1.3
+TAG=v1.1.4
 curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/sw-block-$TAG-linux-amd64.tar.gz
 curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/seaweed-block/$TAG/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.tar.gz
@@ -401,7 +401,7 @@ From the v1.1.3 [known issues](docs/releases/v1.1.3.md#known-issues), the
 | Run on Kubernetes (alpha) | [Kubernetes quick start](docs/quickstart-kubernetes.md), [Kubernetes status](docs/kubernetes-status.md) |
 | Check the numbers | [Workspace measurements](docs/workspace-measurements.md) |
 | Read the design and formal specifications | [Agent workspace design](docs/design/agent-workspace-design.md), [core design](docs/design/block-design.md), [TLA+ specifications](docs/spec/README.md) |
-| See what each release supports | [Capabilities](docs/releases/capabilities.md), [release notes](docs/releases/README.md) (newest: [v1.1.3](docs/releases/v1.1.3.md)) |
+| See what each release supports | [Capabilities](docs/releases/capabilities.md), [release notes](docs/releases/README.md) (newest: [v1.1.4](docs/releases/v1.1.4.md)) |
 
 ## Community and license
 

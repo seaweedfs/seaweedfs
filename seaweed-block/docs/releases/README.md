@@ -6,6 +6,7 @@ is still outside the supported boundary.
 
 What each release line supports, in one table: [Capabilities by release](capabilities.md).
 
+- [v1.1.4](v1.1.4.md) (released 2026-12-16)
 - [v1.1.3](v1.1.3.md) (released 2026-12-13)
 - [v1.1.2](v1.1.2.md) (released 2026-12-07)
 - [v1.1.1](v1.1.1.md) (released 2026-12-04)
