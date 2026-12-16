@@ -133,6 +133,12 @@ longer exist. A read that needs unavailable bytes reports `ESTALE`. Bytes
 already staged remain readable while the stage is open. The mount never
 fills gaps from the peer's replacement.
 
+An unlink or rename over a dirty file can require a final conditional GET
+to keep open descriptors readable. If read permission was revoked, the
+operation fails with `EACCES` before changing either name. Restore access
+and retry, or close the descriptors before removing the file. Cancelling
+the GET interrupts removal without discarding the staged bytes.
+
 A pure append usually sends only new bytes. To keep long runs of small
 chunks below the manifest threshold, the mount occasionally folds up to
 64 chunks into a tail of at most 4 MiB. Smaller groups carry into larger
@@ -158,10 +164,12 @@ can change even when the plaintext is identical.
 
 The mount uses a full upload for truncation, unsupported or fragmented
 layouts, a range list over 2 KiB, a non-final split inside an AES block,
-or a layout approaching the Filer's manifest thresholds. A new TTL or a
-changed placement rule during a partial publication can cause the gateway
-to refuse it. Data transfer scales with changed chunks on the incremental
-path. Each sync still processes metadata for the complete chunk list.
+or a layout approaching the Filer's manifest thresholds. If a new TTL
+forbids reuse, the gateway returns HTTP 412 with `MountFullUploadRequired`.
+Only that explicit refusal triggers one full upload against the original
+revision. A stale revision, a placement refusal or an uncertain outcome
+does not trigger this fallback. Each incremental sync transfers changed
+chunks and processes metadata for the complete chunk list.
 
 ## Integration tests
 
