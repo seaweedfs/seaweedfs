@@ -128,12 +128,7 @@ func (g *B2Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int
 	}
 
 	if len(entry.Content) > 0 {
-		content, decryptErr := repl_util.MaybeDecryptContent(entry.Content, entry)
-		if decryptErr != nil {
-			err = fmt.Errorf("decrypt inline SSE content: %w", decryptErr)
-		} else {
-			err = writeFunc(content)
-		}
+		err = repl_util.CopyInlineContent(entry, writeFunc)
 	} else {
 		err = repl_util.CopyFromChunkViews(chunkViews, g.filerSource, writeFunc, entry)
 	}

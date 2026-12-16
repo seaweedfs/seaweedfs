@@ -13,6 +13,23 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
+// CopyInlineContent writes the decrypted content and any trailing hole left
+// by growing an inline file. A smaller recorded size never cuts off content.
+func CopyInlineContent(entry *filer_pb.Entry, writeFunc func([]byte) error) error {
+	content, err := MaybeDecryptContent(entry.Content, entry)
+	if err != nil {
+		return fmt.Errorf("decrypt inline SSE content: %w", err)
+	}
+	if err := writeFunc(content); err != nil {
+		return err
+	}
+	size := int64(entry.GetAttributes().GetFileSize())
+	if size > int64(len(content)) && entry.IsInlineFile() {
+		return writeBackupZeros(writeFunc, size-int64(len(content)))
+	}
+	return nil
+}
+
 // CopyFromChunkViews copies chunk data with optional SSE decryption.
 // If entry has SSE-encrypted chunks, data is decrypted before writing.
 func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerSource *source.FilerSource, writeFunc func(data []byte) error, entry *filer_pb.Entry) error {
