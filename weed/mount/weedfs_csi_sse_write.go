@@ -406,7 +406,10 @@ func (wfs *WFS) stageCSIEncryptedWrite(ctx context.Context, fh *FileHandle, offs
 		case result != fuse.EINTR && !uncertainOwner:
 			wfs.abortCSIStageLocked(ctx, fh, result)
 		case fh.sseStage != nil:
-			fh.sseStage.failedWrite = span(fh.sseStage)
+			// A write past the size limit never lands, so it leaves no hole.
+			if w := span(fh.sseStage); w[1] <= maxCSIEncryptedFileBytes {
+				fh.sseStage.failedWrite = w
+			}
 		}
 	}()
 	if !appendWrite && (offset > maxCSIEncryptedFileBytes || uint64(len(data)) > maxCSIEncryptedFileBytes-offset) {

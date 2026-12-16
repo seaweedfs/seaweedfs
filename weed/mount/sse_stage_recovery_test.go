@@ -357,3 +357,20 @@ func TestIncrementalSSES3RenameDuringRangeRead(t *testing.T) {
 		t.Fatalf("read across rename: %v, GETs %d", st, g.getCalls.Load())
 	}
 }
+
+func TestCSISSEInterruptedAppendPastLimitHoldsNothing(t *testing.T) {
+	w, _, _, fh, in := newSSEHandle(t)
+	in.Offset = maxCSIEncryptedFileBytes - 1
+	if _, st := w.Write(nil, &in, []byte("z")); st != fuse.OK {
+		t.Fatal(st)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if st := w.stageCSIEncryptedWrite(ctx, fh, 0, []byte("a"), true); st != fuse.EINTR {
+		t.Fatal(st)
+	}
+	in.Offset = 0
+	if _, st := w.Write(nil, &in, []byte("a")); st != fuse.OK {
+		t.Fatalf("write after an append that could never land = %v", st)
+	}
+}
