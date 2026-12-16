@@ -279,11 +279,35 @@ func TestIncrementalSSES3StreamLargeChunk(t *testing.T) {
 	}
 }
 
+// openIncrementalSSES3 opens an eligible two-chunk file at /buckets/b/pvc1/peer.
+func openIncrementalSSES3(t *testing.T) (*WFS, *csiSSETestFiler, *fakeSSES3Gateway, *FileHandle, fuse.InHeader, uint64) {
+	const chunk = 64 << 10
+	wfs, f, g := newCSISSES3TestMount(t)
+	wfs.option.SSES3Incremental = true
+	path := util.FullPath("/buckets/b/pvc1/peer")
+	base := &filer_pb.Entry{Name: "peer", CommitTsNs: 19,
+		Attributes: &filer_pb.FuseAttributes{FileSize: 2 * chunk, FileMode: 0100644, Inode: 902, Crtime: 10},
+		Extended:   map[string][]byte{s3_constants.ExtETagKey: []byte("base"), s3_constants.AmzServerSideEncryption: []byte("AES256"), s3_constants.SeaweedFSSSES3Key: []byte("test")}}
+	for i := 0; i < 2; i++ {
+		base.Chunks = append(base.Chunks, &filer_pb.FileChunk{Offset: int64(i * chunk), Size: chunk, FileId: fmt.Sprintf("1,%08x01", i+1), SseType: filer_pb.SSEType_SSE_S3, SseMetadata: []byte("wrapped")})
+	}
+	base.Extended[s3_constants.MountSSES3LayoutKey] = mount_write.Layout(wfs.option.Collection, base.Chunks)
+	f.put(path, base)
+	iv := make([]byte, 16)
+	g.objects["/b/pvc1/peer"] = encryptedFakeObject{ciphertext: g.cryptCTR(iv, bytes.Repeat([]byte{5}, 2*chunk)), iv: iv, etag: `"base"`}
+	header := fuse.InHeader{NodeId: wfs.inodeToPath.Lookup(path, 10, false, false, 902, true)}
+	var out fuse.OpenOut
+	if st := wfs.Open(nil, &fuse.OpenIn{InHeader: header, Flags: syscall.O_RDWR}, &out); st != fuse.OK {
+		t.Fatal(st)
+	}
+	t.Cleanup(func() { wfs.Release(nil, &fuse.ReleaseIn{InHeader: header, Fh: out.Fh}) })
+	return wfs, f, g, wfs.GetHandle(FileHandleId(out.Fh)), header, out.Fh
+}
+
 // Once a peer has replaced or removed the revision the stage reads clean
 // bytes from, those bytes are gone and cannot hold the name.
 func TestIncrementalSSES3UnlinkAfterPeerReplacement(t *testing.T) {
 	const key = "/b/pvc1/peer"
-	const chunk = 64 << 10
 	for name, peer := range map[string]func(*fakeSSES3Gateway){
 		"replaced": func(g *fakeSSES3Gateway) {
 			obj := g.objects[key]
@@ -293,36 +317,38 @@ func TestIncrementalSSES3UnlinkAfterPeerReplacement(t *testing.T) {
 		"removed": func(g *fakeSSES3Gateway) { delete(g.objects, key) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			wfs, f, g := newCSISSES3TestMount(t)
-			wfs.option.SSES3Incremental = true
-			path := util.FullPath("/buckets" + key)
-			base := &filer_pb.Entry{Name: "peer", CommitTsNs: 19,
-				Attributes: &filer_pb.FuseAttributes{FileSize: 2 * chunk, FileMode: 0100644, Inode: 902, Crtime: 10},
-				Extended:   map[string][]byte{s3_constants.ExtETagKey: []byte("base"), s3_constants.AmzServerSideEncryption: []byte("AES256"), s3_constants.SeaweedFSSSES3Key: []byte("test")}}
-			for i := 0; i < 2; i++ {
-				base.Chunks = append(base.Chunks, &filer_pb.FileChunk{Offset: int64(i * chunk), Size: chunk, FileId: fmt.Sprintf("1,%08x01", i+1), SseType: filer_pb.SSEType_SSE_S3, SseMetadata: []byte("wrapped")})
-			}
-			base.Extended[s3_constants.MountSSES3LayoutKey] = mount_write.Layout(wfs.option.Collection, base.Chunks)
-			f.put(path, base)
-			iv := make([]byte, 16)
-			g.objects[key] = encryptedFakeObject{ciphertext: g.cryptCTR(iv, bytes.Repeat([]byte{5}, 2*chunk)), iv: iv, etag: `"base"`}
-			header := fuse.InHeader{NodeId: wfs.inodeToPath.Lookup(path, 10, false, false, 902, true)}
-			var out fuse.OpenOut
-			if st := wfs.Open(nil, &fuse.OpenIn{InHeader: header, Flags: syscall.O_RDWR}, &out); st != fuse.OK {
-				t.Fatal(st)
-			}
-			defer wfs.Release(nil, &fuse.ReleaseIn{InHeader: header, Fh: out.Fh})
-			fh := wfs.GetHandle(FileHandleId(out.Fh))
-			if _, st := wfs.Write(nil, &fuse.WriteIn{InHeader: header, Fh: out.Fh, Offset: 7, Size: 1}, []byte{6}); st != fuse.OK || fh.sseStage.partial == nil {
+			wfs, f, g, fh, header, handle := openIncrementalSSES3(t)
+			if _, st := wfs.Write(nil, &fuse.WriteIn{InHeader: header, Fh: handle, Offset: 7, Size: 1}, []byte{6}); st != fuse.OK || fh.sseStage.partial == nil {
 				t.Fatalf("partial edit: %v", st)
 			}
 			g.mu.Lock()
 			peer(g)
 			g.mu.Unlock()
+			path := fh.FullPath()
 			dir, _ := wfs.inodeToPath.GetInode(util.FullPath("/buckets/b/pvc1"))
 			if st := wfs.Unlink(nil, &fuse.InHeader{NodeId: dir}, "peer"); st != fuse.OK || f.stored(path) != nil || !fh.isDeleted {
 				t.Fatalf("unlink: %v", st)
 			}
 		})
+	}
+}
+
+// A truncate to zero needs none of the clean bytes, even when GET fails.
+func TestIncrementalSSES3TruncateToZeroSkipsRead(t *testing.T) {
+	wfs, f, g, fh, header, handle := openIncrementalSSES3(t)
+	if _, st := wfs.Write(nil, &fuse.WriteIn{InHeader: header, Fh: handle, Offset: 128 << 10, Size: 3}, []byte("abc")); st != fuse.OK || fh.sseStage.partial == nil {
+		t.Fatalf("append: %v", st)
+	}
+	g.mu.Lock()
+	delete(g.objects, "/b/pvc1/peer")
+	g.mu.Unlock()
+	gets := g.getCalls.Load()
+	req := &fuse.SetAttrIn{}
+	req.NodeId, req.Fh, req.Valid, req.Size = header.NodeId, handle, fuse.FATTR_SIZE|fuse.FATTR_FH, 0
+	if st := wfs.SetAttr(nil, req, &fuse.AttrOut{}); st != fuse.OK || g.getCalls.Load() != gets {
+		t.Fatalf("truncate: %v, GET=%d", st, g.getCalls.Load()-gets)
+	}
+	if got := f.stored(fh.FullPath()); got == nil || got.Attributes.FileSize != 0 {
+		t.Fatal("truncate not published")
 	}
 }

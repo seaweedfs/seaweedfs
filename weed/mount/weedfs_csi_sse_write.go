@@ -766,12 +766,15 @@ func (wfs *WFS) resizeCSIAtRevision(ctx context.Context, fh *FileHandle, size ui
 		candidate.chargedQuota += extra
 	}
 	if stage.partial != nil {
-		fh.entryLock.Lock()
-		err := stage.materialize(ctx)
-		fh.entryLock.Unlock()
-		if err != nil {
-			wfs.settleSSEQuota(extra, 0)
-			return csiEncryptedWriteError(err)
+		// A truncate to zero keeps none of the old bytes.
+		if size > 0 {
+			fh.entryLock.Lock()
+			err := stage.materialize(ctx)
+			fh.entryLock.Unlock()
+			if err != nil {
+				wfs.settleSSEQuota(extra, 0)
+				return csiEncryptedWriteError(err)
+			}
 		}
 		candidate.partial = nil
 		candidate.data = stage.data
