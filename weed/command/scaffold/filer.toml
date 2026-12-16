@@ -29,6 +29,11 @@ recursive_delete = false
 # count; 0 uses the master's count. When the collection cannot grow, log
 # chunks go to the filer's -collection until it can.
 #metaLog.volumeGrowthCount = 2
+# Apply the matching fs.configure TTL (including inherited rules) to new
+# /topics/.system/log/ files and their chunks. A fixed TTL can expire logs
+# still needed by filer.sync or lifecycle replay. Leave this off to let
+# fs.log.purge or the meta_log_purge worker account for replay cursors.
+#metaLog.usePathTTL = false
 
 ####################################################
 # The following are filer store options

@@ -32,7 +32,7 @@ func TestCommitAppendedChunkReleasesChunkWhenCommitFails(t *testing.T) {
 	store.insertErr = errors.New("store unavailable")
 	f := newAppendTestFiler(store)
 
-	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5})
+	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5}, 0)
 
 	require.Error(t, err)
 	assert.True(t, queuedForDeletion(f, "7,0abc"), "a chunk no entry references must be released")
@@ -43,7 +43,7 @@ func TestCommitAppendedChunkReleasesChunkWhenLookupFails(t *testing.T) {
 	store.findErrByPath = map[string]error{string(appendTestLog): errors.New("store unavailable")}
 	f := newAppendTestFiler(store)
 
-	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5})
+	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5}, 0)
 
 	require.Error(t, err)
 	assert.True(t, queuedForDeletion(f, "7,0abc"), "a chunk no entry references must be released")
@@ -55,7 +55,7 @@ func TestCommitAppendedChunkKeepsChunkTheFailedCreateStored(t *testing.T) {
 	store.findErrByPath = map[string]error{parent: errors.New("store unavailable")}
 	f := newAppendTestFiler(store)
 
-	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5})
+	err := f.commitAppendedChunk(context.Background(), appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5}, 0)
 
 	require.NoError(t, err, "a stored piece must not be appended again by the flush retry")
 	stored, findErr := store.FindEntry(context.Background(), appendTestLog)
@@ -69,12 +69,13 @@ func TestCommitAppendedChunkAppendsAfterExistingChunks(t *testing.T) {
 	f := newAppendTestFiler(store)
 	ctx := context.Background()
 
-	require.NoError(t, f.commitAppendedChunk(ctx, appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5}))
-	require.NoError(t, f.commitAppendedChunk(ctx, appendTestLog, &filer_pb.FileChunk{FileId: "7,0abd", Size: 3}))
+	require.NoError(t, f.commitAppendedChunk(ctx, appendTestLog, &filer_pb.FileChunk{FileId: "7,0abc", Size: 5}, 3600))
+	require.NoError(t, f.commitAppendedChunk(ctx, appendTestLog, &filer_pb.FileChunk{FileId: "7,0abd", Size: 3}, 7200))
 
 	stored, err := store.FindEntry(ctx, appendTestLog)
 	require.NoError(t, err)
 	require.Len(t, stored.Chunks, 2)
+	assert.Equal(t, int32(3600), stored.TtlSec, "a later append keeps the file TTL")
 	assert.Equal(t, int64(5), stored.Chunks[1].Offset)
 	assert.False(t, queuedForDeletion(f, "7,0abc"))
 	assert.False(t, queuedForDeletion(f, "7,0abd"))

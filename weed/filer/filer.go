@@ -83,6 +83,7 @@ type Filer struct {
 	metaLogTargetCollection       string
 	metaLogTargetReplication      string
 	metaLogVolumeGrowthCount      uint32
+	metaLogUsePathTTL             bool
 	metaLogOwnAssignPausedUntil   atomic.Int64
 	DefaultDiskType               string
 	MetaAggregator                *MetaAggregator
@@ -199,9 +200,11 @@ func NewFiler(masters pb.ServerDiscovery, dialOptions *DialOptions, filerHost pb
 	v.SetDefault("filer.options.metaLog.collection", defaultMetaLogCollection)
 	v.SetDefault("filer.options.metaLog.replication", "")
 	v.SetDefault("filer.options.metaLog.volumeGrowthCount", 2)
+	v.SetDefault("filer.options.metaLog.usePathTTL", false)
 	f.metaLogTargetCollection = v.GetString("filer.options.metaLog.collection")
 	f.metaLogTargetReplication = v.GetString("filer.options.metaLog.replication")
 	f.metaLogVolumeGrowthCount = v.GetUint32("filer.options.metaLog.volumeGrowthCount")
+	f.metaLogUsePathTTL = v.GetBool("filer.options.metaLog.usePathTTL")
 	if f.metaLogTargetCollection != "" {
 		glog.V(0).Infof("system metadata logs will be stored in collection %q", f.metaLogTargetCollection)
 	}

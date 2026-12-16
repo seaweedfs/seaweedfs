@@ -97,10 +97,12 @@ func TestViperReadsMetaLogOverrides(t *testing.T) {
 	v := util.GetViper()
 	v.Set("filer.options.metaLog.collection", "meta-elsewhere")
 	v.Set("filer.options.metaLog.replication", "100")
+	v.Set("filer.options.metaLog.usePathTTL", true)
 	defer func() {
 		// nil drops the override, so later reads see the defaults again.
 		v.Set("filer.options.metaLog.collection", nil)
 		v.Set("filer.options.metaLog.replication", nil)
+		v.Set("filer.options.metaLog.usePathTTL", nil)
 	}()
 
 	f := NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
@@ -115,6 +117,9 @@ func TestViperReadsMetaLogOverrides(t *testing.T) {
 	}
 	if got := f.metaLogTargetReplication; got != "100" {
 		t.Fatalf("NewFiler did not read the replication override: %q", got)
+	}
+	if !f.metaLogUsePathTTL {
+		t.Fatal("NewFiler did not read metaLog.usePathTTL")
 	}
 }
 
@@ -152,6 +157,9 @@ func TestMetaLogDefaultsToOwnCollection(t *testing.T) {
 		f.LocalMetaLogBuffer.ShutdownLogBuffer()
 		f.LocalMetaLogBuffer.WaitForShutdown()
 	}()
+	if f.metaLogUsePathTTL {
+		t.Fatal("a path TTL must not expire the metadata log by default")
+	}
 	if f.metaLogTargetCollection != "_meta" || f.metaLogVolumeGrowthCount != 2 {
 		t.Fatalf("defaults: collection %q growth %d", f.metaLogTargetCollection, f.metaLogVolumeGrowthCount)
 	}
