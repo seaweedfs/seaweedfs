@@ -230,3 +230,35 @@ func TestAuthorizeIamActionSelfServiceDefaultUnchanged(t *testing.T) {
 		assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), powerUser, action, "power_user"), action)
 	}
 }
+
+// A federated or STS session caller is not the local user its name matches, so
+// it needs an iam:<Action> grant even for its own name.
+func TestAuthorizeIamActionSelfServiceExcludesSessionCallers(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	federated := &Identity{Name: "admin"}
+	granted := &Identity{Name: "iam_operator", PolicyNames: []string{"IamAdminPolicy"}}
+
+	sessionRequests := map[string]func() *http.Request{
+		"jwt": func() *http.Request {
+			r := iamPostRequest("")
+			r.Header.Set(s3_constants.SeaweedFSSessionTokenHeader, "token")
+			return r
+		},
+		"sigv4": func() *http.Request {
+			r := iamPostRequest("")
+			r.Header.Set("X-Amz-Security-Token", "token")
+			return r
+		},
+	}
+	for name, newRequest := range sessionRequests {
+		t.Run(name, func(t *testing.T) {
+			for _, action := range iamSelfServiceActionNames {
+				for _, target := range []string{"", federated.Name} {
+					assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(newRequest(), federated, action, target),
+						"%s on %q", action, target)
+				}
+				assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(newRequest(), granted, action, ""), action)
+			}
+		})
+	}
+}

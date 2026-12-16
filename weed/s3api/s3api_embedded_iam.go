@@ -2729,7 +2729,9 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	if !identity.allowsPermissionBoundary(r, Action("iam:"+action), resource, "") {
 		return s3err.ErrAccessDenied
 	}
-	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && (targetUserName == "" || targetUserName == identity.Name) {
+	// A session caller's name is a federated subject or session id, not the
+	// local user of the same name.
+	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && !hasSessionToken(r) && (targetUserName == "" || targetUserName == identity.Name) {
 		return s3err.ErrNone
 	}
 	if identity.isAdmin() {
