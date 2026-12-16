@@ -617,3 +617,59 @@ func TestWriteNeedleBlobRejectsAnotherNeedlesBlob(t *testing.T) {
 		t.Error("rejected blob was indexed under key 2")
 	}
 }
+
+func TestIdenticalRewriteOfTtlNeedleAppends(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+
+	ttl, _ := needle.ReadTTL("1m")
+	newNeedle := func(id uint64, data []byte, withTtl bool) *needle.Needle {
+		n := &needle.Needle{Id: types.Uint64ToNeedleId(id), Cookie: 0x1234, Data: data, Checksum: needle.NewCRC(data)}
+		n.LastModified = uint64(time.Now().Unix())
+		n.SetHasLastModifiedDate()
+		if withTtl {
+			n.Ttl = ttl
+			n.SetHasTtl()
+		}
+		return n
+	}
+	tests := []struct {
+		name          string
+		first, second bool
+		wantUnchanged bool
+	}{
+		{"same ttl", true, true, false},
+		{"ttl added", false, true, false},
+		{"ttl dropped", true, false, false},
+		{"no ttl", false, false, true},
+	}
+	for i, tt := range tests {
+		id := uint64(i + 1)
+		data := []byte(fmt.Sprintf("payload %d", id))
+		firstOffset, _, _, err := v.writeNeedle2(newNeedle(id, data, tt.first), true, false, false)
+		if err != nil {
+			t.Fatalf("%s: first write: %v", tt.name, err)
+		}
+		secondOffset, _, isUnchanged, err := v.writeNeedle2(newNeedle(id, data, tt.second), true, false, false)
+		if err != nil {
+			t.Fatalf("%s: second write: %v", tt.name, err)
+		}
+		if isUnchanged != tt.wantUnchanged {
+			t.Errorf("%s: unchanged = %v, want %v", tt.name, isUnchanged, tt.wantUnchanged)
+		}
+		if !tt.wantUnchanged && secondOffset == firstOffset {
+			t.Errorf("%s: rewrite did not append", tt.name)
+		}
+		got := &needle.Needle{Id: types.Uint64ToNeedleId(id)}
+		if _, err := v.readNeedle(got, nil, nil); err != nil {
+			t.Fatalf("%s: read: %v", tt.name, err)
+		}
+		if got.HasTtl() != tt.second {
+			t.Errorf("%s: stored ttl flag = %v, want %v", tt.name, got.HasTtl(), tt.second)
+		}
+	}
+}
