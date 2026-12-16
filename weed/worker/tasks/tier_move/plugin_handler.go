@@ -404,6 +404,9 @@ func (h *TierMoveHandler) Execute(ctx context.Context, request *plugin_pb.Execut
 	}
 	from, to := cfg.selection.FromDiskType.ReadableString(), cfg.options.ToDiskType.ReadableString()
 	if !slices.Contains(picked, vid) {
+		if err := unfinishedMove(volumeList.TopologyInfo, vid, cfg); err != nil {
+			return fail(err)
+		}
 		summary := fmt.Sprintf("volume %d no longer qualifies to move from %s to %s; left in place", vid, from, to)
 		if reason := lastLineWith(out.String(), "stays:"); reason != "" {
 			summary += ": " + reason
@@ -490,6 +493,7 @@ type volumeFact struct {
 	collection string
 	size       uint64 // of the largest replica
 	replicas   int    // volume servers holding it
+	copies     int    // copies its replication asks for
 }
 
 func volumeFacts(topologyInfo *master_pb.TopologyInfo) map[uint32]volumeFact {
@@ -503,6 +507,7 @@ func volumeFacts(topologyInfo *master_pb.TopologyInfo) map[uint32]volumeFact {
 						fact.collection = volume.Collection
 						fact.size = max(fact.size, volume.Size)
 						fact.replicas++
+						fact.copies = max(fact.copies, copyCount(volume.ReplicaPlacement))
 						facts[volume.Id] = fact
 					}
 				}
@@ -512,15 +517,71 @@ func volumeFacts(topologyInfo *master_pb.TopologyInfo) map[uint32]volumeFact {
 	return facts
 }
 
-// estimatedRuntimeSeconds sizes a job's execution timeout: a copy of every
-// replica at the configured rate, or at estimatedCopyRate, and a few minutes
-// for the rest of the move.
-func estimatedRuntimeSeconds(fact volumeFact, ioBytePerSecond int64) int64 {
-	rate := ioBytePerSecond
+// copyCount returns how many copies a replica placement byte asks for.
+func copyCount(replicaPlacement uint32) int {
+	rp, err := super_block.NewReplicaPlacementFromByte(byte(replicaPlacement))
+	if err != nil {
+		return 1
+	}
+	return rp.GetCopyCount()
+}
+
+// targetCopies returns how many copies the moved volume ends up with: what
+// to_replication asks for, or what the volume's replication does.
+func targetCopies(fact volumeFact, toReplication string) int {
+	if toReplication != "" {
+		if rp, err := super_block.NewReplicaPlacementFromString(toReplication); err == nil {
+			return rp.GetCopyCount()
+		}
+	}
+	return max(fact.copies, 1)
+}
+
+// estimatedRuntimeSeconds sizes a job's execution timeout: every copy the
+// move makes, at the configured rate or at estimatedCopyRate, and a few
+// minutes for the rest of the move.
+func estimatedRuntimeSeconds(fact volumeFact, options shell.TierMoveOptions) int64 {
+	rate := options.IoBytePerSecond
 	if rate <= 0 {
 		rate = estimatedCopyRate
 	}
-	return int64(fact.size)/rate*int64(max(fact.replicas, 1)) + 300
+	copies := max(fact.replicas, targetCopies(fact, options.ToReplication), 1)
+	return int64(fact.size)/rate*int64(copies) + 300
+}
+
+// unfinishedMove reports a volume that an earlier attempt moved to the target
+// tier without all the copies it should have there: it has left the source
+// tier, so picking it again cannot finish the move.
+func unfinishedMove(topologyInfo *master_pb.TopologyInfo, vid needle.VolumeId, cfg tierMoveConfig) error {
+	onSource, onTarget := 0, 0
+	for _, dc := range topologyInfo.GetDataCenterInfos() {
+		for _, rack := range dc.GetRackInfos() {
+			for _, node := range rack.GetDataNodeInfos() {
+				for _, disk := range node.GetDiskInfos() {
+					for _, volume := range disk.GetVolumeInfos() {
+						if volume.Id != uint32(vid) {
+							continue
+						}
+						switch types.ToDiskType(volume.DiskType) {
+						case cfg.selection.FromDiskType:
+							onSource++
+						case cfg.options.ToDiskType:
+							onTarget++
+						}
+					}
+				}
+			}
+		}
+	}
+	if onSource > 0 || onTarget == 0 {
+		return nil
+	}
+	want := targetCopies(volumeFacts(topologyInfo)[uint32(vid)], cfg.options.ToReplication)
+	if onTarget >= want {
+		return nil
+	}
+	return fmt.Errorf("volume %d is on %s with %d of its %d copies: an earlier move did not finish its replication; volume.fix.replication adds the missing copies",
+		vid, cfg.options.ToDiskType.ReadableString(), onTarget, want)
 }
 
 func buildProposal(vid needle.VolumeId, fact volumeFact, cfg tierMoveConfig) *plugin_pb.JobProposal {
@@ -534,7 +595,7 @@ func buildProposal(vid needle.VolumeId, fact volumeFact, cfg tierMoveConfig) *pl
 		Parameters: map[string]*plugin_pb.ConfigValue{
 			"volume_id":                 {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: int64(vid)}},
 			"collection":                {Kind: &plugin_pb.ConfigValue_StringValue{StringValue: collection}},
-			"estimated_runtime_seconds": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: estimatedRuntimeSeconds(fact, cfg.options.IoBytePerSecond)}},
+			"estimated_runtime_seconds": {Kind: &plugin_pb.ConfigValue_Int64Value{Int64Value: estimatedRuntimeSeconds(fact, cfg.options)}},
 		},
 		Labels: map[string]string{
 			"task_type":  jobType,

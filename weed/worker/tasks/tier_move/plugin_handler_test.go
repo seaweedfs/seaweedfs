@@ -8,6 +8,8 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
+	"github.com/seaweedfs/seaweedfs/weed/shell"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
 
@@ -158,7 +160,7 @@ func TestVolumeFactsCountReplicasAndKeepTheLargest(t *testing.T) {
 		return &master_pb.DataNodeInfo{DiskInfos: map[string]*master_pb.DiskInfo{"hdd": {VolumeInfos: volumes}}}
 	}
 	volume := func(id uint32, size uint64) *master_pb.VolumeInformationMessage {
-		return &master_pb.VolumeInformationMessage{Id: id, Collection: "logs", Size: size}
+		return &master_pb.VolumeInformationMessage{Id: id, Collection: "logs", Size: size, ReplicaPlacement: 10} // 010
 	}
 	topology := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
 		RackInfos: []*master_pb.RackInfo{
@@ -167,10 +169,55 @@ func TestVolumeFactsCountReplicasAndKeepTheLargest(t *testing.T) {
 		},
 	}}}
 	facts := volumeFacts(topology)
-	if got, want := facts[7], (volumeFact{collection: "logs", size: 120, replicas: 3}); got != want {
+	if got, want := facts[7], (volumeFact{collection: "logs", size: 120, replicas: 3, copies: 2}); got != want {
 		t.Errorf("facts[7] = %+v, want %+v", got, want)
 	}
 	if got := facts[9]; got.replicas != 0 {
 		t.Errorf("facts[9] = %+v, want no replicas", got)
+	}
+}
+
+func TestEstimatedRuntimeCountsTheCopiesTheMoveMakes(t *testing.T) {
+	const gib, mib = int64(1) << 30, int64(1) << 20
+	single := volumeFact{size: uint64(30 * gib), replicas: 1, copies: 1}
+	for name, tc := range map[string]struct {
+		fact    volumeFact
+		options shell.TierMoveOptions
+		want    int64
+	}{
+		"to_replication 002 adds two copies": {single, shell.TierMoveOptions{IoBytePerSecond: 10 * mib, ToReplication: "002"}, 3*3072 + 300},
+		"same replication":                   {single, shell.TierMoveOptions{IoBytePerSecond: 10 * mib}, 3072 + 300},
+		"two replicas at the default rate":   {volumeFact{size: uint64(30 * gib), replicas: 2, copies: 2}, shell.TierMoveOptions{}, 2*1536 + 300},
+	} {
+		if got := estimatedRuntimeSeconds(tc.fact, tc.options); got != tc.want {
+			t.Errorf("%s: estimatedRuntimeSeconds = %d, want %d", name, got, tc.want)
+		}
+	}
+}
+
+func TestUnfinishedMoveFailsAVolumeShortOfCopiesOnTheTarget(t *testing.T) {
+	replica := func(id uint32, diskType string, placement uint32) *master_pb.DataNodeInfo {
+		return &master_pb.DataNodeInfo{DiskInfos: map[string]*master_pb.DiskInfo{diskType: {VolumeInfos: []*master_pb.VolumeInformationMessage{
+			{Id: id, DiskType: diskType, ReplicaPlacement: placement},
+		}}}}
+	}
+	topology := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
+		replica(1, "ssd", 10),                        // moved, one of two copies
+		replica(2, "ssd", 10), replica(2, "ssd", 10), // moved, both copies
+		replica(3, "hdd", 10), replica(3, "ssd", 10), // half moved: picking it again completes it
+		replica(4, "ssd", 0), // moved, its one copy
+	}}}}}}
+	cfg, err := deriveConfig(map[string]*plugin_pb.ConfigValue{"source_disk_type": stringValue("hdd"), "target_disk_type": stringValue("ssd")}, nil)
+	if err != nil {
+		t.Fatalf("deriveConfig: %v", err)
+	}
+	for vid, unfinished := range map[needle.VolumeId]bool{1: true, 2: false, 3: false, 4: false} {
+		if err := unfinishedMove(topology, vid, cfg); (err != nil) != unfinished {
+			t.Errorf("volume %d: unfinishedMove = %v, want unfinished %v", vid, err, unfinished)
+		}
+	}
+	cfg.options.ToReplication = "010"
+	if err := unfinishedMove(topology, 4, cfg); err == nil {
+		t.Errorf("volume 4 with to_replication 010: unfinishedMove found nothing missing")
 	}
 }
