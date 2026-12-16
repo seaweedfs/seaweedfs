@@ -1,4 +1,4 @@
-"""Exact coverage before scope selection; old heavy-package rules afterward."""
+"""Exact coverage before scope selection; the heavy-package rules afterward."""
 import importlib.util
 from pathlib import Path
 import unittest
@@ -25,13 +25,19 @@ class UnitShardTests(unittest.TestCase):
         self.assertIn(MODULE + "/internal/newpackage", self.groups["g3"])
         self.assertIn(MODULE + "/core/storage/child", self.groups["g3"])
 
-    def test_existing_heavy_scope_on_main_train_and_prs(self):
-        all_changed = [p + "/changed.go" for p in HEAVY]
+    def test_master_and_train_run_every_package(self):
+        # No changed-path list is written for either, so the choice must not
+        # need one: a heavy package can break through a dependency, or through
+        # two pull requests that each passed alone.
         for event, ref in (("push", ""), ("pull_request", "train/next")):
-            selected = planner.select(MODULE, self.groups, event, ref, all_changed)
-            self.assertEqual(selected["g1"], [])
-            self.assertEqual(selected["g2"], [])
-            self.assertEqual(selected["g3"], self.groups["g3"])
+            for changed in ([], ["core/lifecycle/x.go"]):
+                with self.subTest(event=event, ref=ref, changed=changed):
+                    self.assertEqual(planner.select(MODULE, self.groups, event, ref, changed), self.groups)
+
+    def test_ordinary_pr_runs_the_heavy_packages_it_touches(self):
+        all_changed = [p + "/changed.go" for p in HEAVY]
+        untouched = planner.select(MODULE, self.groups, "pull_request", "fix/x", ["core/lifecycle/x.go"])
+        self.assertEqual(untouched, {"g1": [], "g2": [], "g3": self.groups["g3"]})
         self.assertEqual(planner.select(MODULE, self.groups, "pull_request", "fix/x", all_changed), self.groups)
         for path in HEAVY:
             selected = planner.select(MODULE, self.groups, "pull_request", "fix/x", [path + "/x.go"])
