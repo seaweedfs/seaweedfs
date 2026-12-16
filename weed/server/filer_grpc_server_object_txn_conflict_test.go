@@ -805,6 +805,35 @@ func TestConditionalObjectDeleteOfAFileDeletedMeanwhileAnnouncesNothing(t *testi
 	}
 }
 
+// A DELETE held to a condition that holds on nothing as well, of a file whose
+// S3 expiry ran out after the check, removes the expired file and announces
+// its deletion, as outside a store transaction.
+func TestConditionalObjectDeleteOfAFileExpiredMeanwhileRemovesIt(t *testing.T) {
+	unmodified := &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_UNMODIFIED_SINCE, UnixTime: 1800000000}
+	for _, stores := range conflictStores {
+		t.Run(stores.name, func(t *testing.T) {
+			a, _, store, queue := stores.filers(t)
+			store.entries["/ckpt/run/f"] = fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
+			meanwhile(store, "/ckpt/run/f", 1, func() {
+				expired := fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
+				expired.TtlSec = 1
+				expired.Extended = map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")}
+				if err := store.InsertEntry(context.Background(), expired); err != nil {
+					t.Error(err)
+				}
+			})
+
+			resp, err := a.ObjectTransaction(context.Background(), deleteOfF("a", unmodified))
+
+			checkApplied(t, resp, err)
+			checkNotStored(t, store, "/ckpt/run/f")
+			checkEvents(t, queue, "/ckpt/run/f")
+			checkDeletions(t, a.filer)
+			checkNoStampInFlight(t, a)
+		})
+	}
+}
+
 // Two patches of one entry through two filers, each setting a key of its own:
 // the second to commit is merged into what the first stored instead of
 // reverting it, or fails its condition when that no longer holds.

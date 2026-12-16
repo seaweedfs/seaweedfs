@@ -918,6 +918,10 @@ func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.Ob
 	})
 	if err == nil && deleted != nil {
 		fs.filer.AnnounceDeletedEntry(ctx, deleted, m.IsDeleteData, req.IsFromOtherCluster, req.Signatures)
+	} else if err == nil {
+		// The transaction's lookup keeps an expired S3 entry; this one removes
+		// it, as the lookup of a delete outside a transaction does.
+		fs.filer.FindEntryWithoutRemoteFetch(ctx, fullpath)
 	}
 	return fs.transactionAnswer(ctx, req, uncertain, err)
 }
