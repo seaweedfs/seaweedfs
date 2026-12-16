@@ -332,7 +332,7 @@ func TestIncrementalSSES3FailedMiddleWrite(t *testing.T) {
 // A refused POST, a lost reply and a delayed commit need different retries.
 // Start with clean remote chunks so replaying the tail as a full file fails.
 func TestIncrementalSSES3FlushRecovery(t *testing.T) {
-	for _, scenario := range []string{"throttle", "expired token", "denied", "lost reply", "dropped reply", "refresh", "late commit", "late edit", "late failure", "other writer"} {
+	for _, scenario := range []string{"throttle", "expired token", "denied", "lost reply", "dropped reply", "refresh", "late commit", "late sync", "late lookup", "late edit", "late failure", "other writer"} {
 		t.Run(scenario, func(t *testing.T) {
 			w, f, g, fh, in := newSSEHandle(t)
 			w.option.SSES3Incremental = true
@@ -386,7 +386,7 @@ func TestIncrementalSSES3FlushRecovery(t *testing.T) {
 					t.Fatal("missed refresh failure")
 				}
 				f.failLookup.Store(false)
-			case "late commit", "late edit", "late failure", "other writer":
+			case "late commit", "late sync", "late lookup", "late edit", "late failure", "other writer":
 				g.delayCommit.Store(true)
 				if sync() != fuse.EIO {
 					t.Fatal("missed uncertain upload")
@@ -403,7 +403,17 @@ func TestIncrementalSSES3FlushRecovery(t *testing.T) {
 				commit()
 				want = append(want, "def"...)
 				attempts = 3 // Lost response, stale revision, rebased upload.
+				if scenario == "late sync" {
+					break
+				}
 				if scenario == "late commit" {
+					// Read from offset zero before any further edit or sync.
+					// The old ETag fails, but this is our own earlier upload.
+					checkSSERead(t, w, in, want)
+					if g.postCalls.Load() != posts+1 || w.ssePendingQuota != 3 || w.ssePublishedQuota != int64(len(base)+3) {
+						t.Fatalf("read issued a POST or charged twice: pending %d, published %d", w.ssePendingQuota, w.ssePublishedQuota)
+					}
+					attempts = 2
 					break
 				}
 				// Trigger a conditional GET before the next flush.
@@ -412,11 +422,23 @@ func TestIncrementalSSES3FlushRecovery(t *testing.T) {
 					peer := f.stored(fh.FullPath())
 					peer.Extended[s3_constants.MountSSES3UploadKey] = []byte("peer")
 					f.put(fh.FullPath(), peer)
+					buf := make([]byte, 1)
+					if _, st := w.Read(nil, &fuse.ReadIn{InHeader: in.InHeader, Fh: in.Fh, Size: 1}, buf); st != fuse.Status(syscall.ESTALE) {
+						t.Fatalf("adopted a different upload: %v", st)
+					}
+				}
+				if scenario == "late lookup" {
+					f.failLookup.Store(true)
+					_, st := w.Write(nil, &in, []byte{4})
+					f.failLookup.Store(false)
+					if st != fuse.EIO || !fh.hasDirtySSEStage() || w.ssePendingQuota != 6 || g.postCalls.Load() != posts+1 {
+						t.Fatalf("lost a staged write on lookup failure: %v, pending %d", st, w.ssePendingQuota)
+					}
 				}
 				g.denyGET.Store(scenario == "late failure")
 				_, st := w.Write(nil, &in, []byte{3})
 				g.denyGET.Store(false)
-				if scenario != "late edit" {
+				if scenario != "late edit" && scenario != "late lookup" {
 					expected := fuse.EACCES
 					if scenario == "other writer" {
 						expected = fuse.Status(syscall.ESTALE)
@@ -513,4 +535,39 @@ func TestIncrementalSSES3RenameOverOpenTarget(t *testing.T) {
 	// The old name is no longer a source of bytes for this descriptor.
 	g.denyGET.Store(true)
 	checkSSERead(t, w, in, data)
+}
+
+func TestIncrementalSSES3ShrinkReadsOnlyRetainedBytes(t *testing.T) {
+	w, f, g, fh, header, handle := openIncrementalSSES3(t)
+	in := fuse.WriteIn{InHeader: header, Fh: handle, Offset: 128 << 10, Size: 3}
+	if _, st := w.Write(nil, &in, []byte("abc")); st != fuse.OK || fh.sseStage.partial == nil {
+		t.Fatalf("append: %v", st)
+	}
+	before := f.stored(fh.FullPath())
+	shrink := func() fuse.Status {
+		t.Helper()
+		req := &fuse.SetAttrIn{}
+		req.NodeId, req.Fh, req.Valid, req.Size = header.NodeId, handle, fuse.FATTR_SIZE|fuse.FATTR_FH, 17
+		start := g.getBytes.Load()
+		st := w.SetAttr(nil, req, &fuse.AttrOut{})
+		if got := g.getBytes.Load() - start; got != 17 {
+			t.Fatalf("shrink fetched %d bytes, want 17", got)
+		}
+		return st
+	}
+	g.mu.Lock()
+	g.failPUT = http.StatusForbidden
+	g.mu.Unlock()
+	if st := shrink(); st != fuse.EACCES || !proto.Equal(before, f.stored(fh.FullPath())) {
+		t.Fatalf("rejected shrink changed the published file: %v", st)
+	}
+	want := append(bytes.Repeat([]byte{5}, 128<<10), "abc"...)
+	checkSSERead(t, w, in, want)
+	g.mu.Lock()
+	g.failPUT = 0
+	g.mu.Unlock()
+	if st := shrink(); st != fuse.OK {
+		t.Fatal(st)
+	}
+	checkSSERead(t, w, in, want[:17])
 }
