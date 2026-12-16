@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -258,19 +259,37 @@ func (fh *FileHandle) rebaseEntry(merged, sent *filer_pb.Entry) {
 	merged = proto.Clone(merged).(*filer_pb.Entry)
 	filer_pb.AfterEntryDeserialization(merged.Chunks)
 	fh.wfs.readAuth.Track(fh.FullPath(), merged.Chunks)
+	// merged's digest does not count bytes the handle holds beyond sent
+	pending := fh.dirtyPages.HasPendingUploads()
+	ownBytes := pending
 	fh.UpdateEntry(func(e *filer_pb.Entry) {
-		chunks := merged.Chunks
+		final := &filer_pb.Entry{Attributes: merged.Attributes, Extended: merged.Extended, Content: merged.Content, Chunks: merged.Chunks}
 		for _, c := range e.Chunks {
 			if !inSent[contentChunkKey(c)] {
-				chunks = append(chunks, c)
+				final.Chunks = append(final.Chunks, c)
+				ownBytes = true
 			}
 		}
-		attrs := merged.Attributes
-		if size := e.GetAttributes().GetFileSize(); size > sent.GetAttributes().GetFileSize() && size > attrs.FileSize {
-			attrs.FileSize = size
+		if size := e.GetAttributes().GetFileSize(); size > sent.GetAttributes().GetFileSize() && size > final.Attributes.FileSize {
+			final.Attributes.FileSize = size
+			ownBytes = true
 		}
-		e.Attributes, e.Extended, e.Content, e.Chunks = attrs, merged.Extended, merged.Content, chunks
-		err := fh.entryChunkGroup.SetChunks(chunks)
+		if ownBytes {
+			copyContentDigest(final, e)
+			// the handle's digest names the handle's content; a resize ETag made
+			// from the merged chunks could repeat the peer's while writes are
+			// still on their way to chunks
+			hasDigest := len(e.GetAttributes().GetMd5()) != 0 || len(e.Extended[s3_constants.ExtETagKey]) != 0
+			if hasDigest && !sameEntryContent(final, e) {
+				if pending {
+					final.ClearContentDigest()
+				} else {
+					filer.ResetResizedDigest(final)
+				}
+			}
+		}
+		e.Attributes, e.Extended, e.Content, e.Chunks = final.Attributes, final.Extended, final.Content, final.Chunks
+		err := fh.entryChunkGroup.SetChunks(final.Chunks)
 		if err != nil {
 			glog.Warningf("rebase %s: resolve chunks: %v", fh.FullPath(), err)
 		}

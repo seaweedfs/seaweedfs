@@ -6,6 +6,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/stretchr/testify/require"
@@ -44,6 +45,16 @@ func requireContentDigestsCleared(t *testing.T, entry *filer_pb.Entry) {
 	require.Equal(t, []byte("admin"), entry.Extended["Seaweed-X-Amz-Owner"])
 }
 
+// requireResizedDigest checks a size change without new bytes: the cut or
+// padded chunks still name the bytes before, so the entry has an ETag of its
+// own in the multipart form, and no other digest.
+func requireResizedDigest(t *testing.T, entry *filer_pb.Entry) {
+	t.Helper()
+	require.Regexp(t, `^[0-9a-f]{32}-\d+$`, string(entry.Extended[s3_constants.ExtETagKey]))
+	delete(entry.Extended, s3_constants.ExtETagKey)
+	requireContentDigestsCleared(t, entry)
+}
+
 func requireContentDigestsKept(t *testing.T, entry *filer_pb.Entry) {
 	t.Helper()
 	require.Equal(t, storedContentMd5, entry.Attributes.Md5)
@@ -74,7 +85,7 @@ func TestContentChangeClearsMd5(t *testing.T) {
 	t.Run("fallocate past the end", func(t *testing.T) {
 		wfs, fh := openHandleWithMd5(t, 10)
 		require.Equal(t, fuse.OK, wfs.Fallocate(nil, &fuse.FallocateIn{Fh: uint64(fh.fh), Offset: 4096, Length: 4096}))
-		requireContentDigestsCleared(t, fh.GetEntry().GetEntry())
+		requireResizedDigest(t, fh.GetEntry().GetEntry())
 	})
 	t.Run("fallocate inside the file", func(t *testing.T) {
 		wfs, fh := openHandleWithMd5(t, 10)
@@ -124,6 +135,16 @@ func TestContentDigestClearRacesGetXAttr(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+	requireResizedDigest(t, fh.GetEntry().GetEntry())
+}
+
+// A write after a resize drops the ETag the resize stored.
+func TestWriteDropsResizedETag(t *testing.T) {
+	wfs, fh := openHandleWithMd5(t, 10)
+	filer.ResetResizedDigest(fh.GetEntry().GetEntry())
+	require.Contains(t, fh.GetEntry().GetEntry().Extended, s3_constants.ExtETagKey)
+	_, status := wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh.fh), Offset: 2, Size: 3}, []byte("abc"))
+	require.Equal(t, fuse.OK, status)
 	requireContentDigestsCleared(t, fh.GetEntry().GetEntry())
 }
 
@@ -133,16 +154,21 @@ func TestTruncateClearsMd5(t *testing.T) {
 		size    uint64
 		keepMd5 bool
 		oTrunc  bool
+		remote  bool
 	}{
 		{name: "shorter", size: 300},
 		{name: "longer", size: 4096},
 		{name: "same size", size: 768, keepMd5: true},
 		{name: "open with O_TRUNC", size: 0, oTrunc: true},
+		{name: "to zero, remote copy ahead of the clock", size: 0, remote: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wfs := newInvalidateTestWFS(t)
 			current := attributeAppendEntry(3)
 			stampContentDigests(current)
+			if tc.remote {
+				current.RemoteEntry = &filer_pb.RemoteEntry{RemoteMtime: time.Now().Add(time.Hour).Unix(), RemoteSize: 768}
+			}
 			fake := &attributeCASFiler{entry: proto.Clone(current).(*filer_pb.Entry)}
 			startFakeFiler(t, wfs, fake)
 			path := util.FullPath("/dir/file")
@@ -170,9 +196,74 @@ func TestTruncateClearsMd5(t *testing.T) {
 			require.Equal(t, tc.size, fake.entry.Attributes.FileSize)
 			if tc.keepMd5 {
 				requireContentDigestsKept(t, fake.entry)
+			} else if tc.size != 0 {
+				requireResizedDigest(t, fake.entry)
 			} else {
 				requireContentDigestsCleared(t, fake.entry)
 			}
 		})
+	}
+}
+
+// A rebase installs the digest of the merged entry, but not over bytes the
+// handle wrote that are still on their way to chunks: the merge did not see
+// them.
+func TestRebaseKeepsDigestOfBufferedWrite(t *testing.T) {
+	for _, buffered := range []bool{false, true} {
+		wfs, fh := newOpenFileHandle(t, 3)
+		t.Cleanup(fh.dirtyPages.Destroy)
+		if buffered {
+			_, status := wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh.fh), Offset: 0, Size: 3}, []byte("abc"))
+			require.Equal(t, fuse.OK, status)
+		}
+		sent := proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry)
+		merged := proto.Clone(sent).(*filer_pb.Entry)
+		merged.Attributes.FileSize = 4096
+		filer.ResetResizedDigest(merged)
+		fh.rebaseEntry(merged, sent)
+		entry := fh.GetEntry().GetEntry()
+		require.EqualValues(t, 4096, entry.Attributes.FileSize)
+		if buffered {
+			require.NotContains(t, entry.Extended, s3_constants.ExtETagKey)
+		} else {
+			require.Equal(t, merged.Extended[s3_constants.ExtETagKey], entry.Extended[s3_constants.ExtETagKey])
+		}
+	}
+}
+
+// The handle's resize ETag names its own size: a peer's grow merged in over
+// the handle's own bytes gets a new ETag, and none while writes are still on
+// their way to chunks, where one made from the chunks would repeat the peer's.
+func TestRebaseReplacesHandleDigestOfOtherContent(t *testing.T) {
+	for _, buffered := range []bool{false, true} {
+		wfs, fh := newOpenFileHandle(t, 3)
+		t.Cleanup(fh.dirtyPages.Destroy)
+		if buffered {
+			_, status := wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh.fh), Offset: 0, Size: 3}, []byte("abc"))
+			require.Equal(t, fuse.OK, status)
+		}
+		fh.UpdateEntry(func(e *filer_pb.Entry) {
+			e.Attributes.FileSize, e.Attributes.Mtime = 4096, 100
+			filer.ResetResizedDigest(e)
+		})
+		sent := proto.Clone(fh.GetEntry().GetEntry()).(*filer_pb.Entry)
+		if !buffered {
+			fh.AddChunks([]*filer_pb.FileChunk{{Fid: &filer_pb.FileId{VolumeId: 1, FileKey: 7, Cookie: 1}, ETag: "MTIzNDU2Nzg5MGFiY2RlZg==", Offset: 0, Size: 3, ModifiedTsNs: 7}})
+		}
+		merged := proto.Clone(sent).(*filer_pb.Entry)
+		merged.Attributes.FileSize, merged.Attributes.Mtime = 8192, 200
+		filer.ResetResizedDigest(merged)
+
+		fh.rebaseEntry(merged, sent)
+		entry := fh.GetEntry().GetEntry()
+		require.EqualValues(t, 8192, entry.Attributes.FileSize)
+		etag := entry.Extended[s3_constants.ExtETagKey]
+		if buffered {
+			require.Nil(t, etag)
+			continue
+		}
+		require.Regexp(t, `^[0-9a-f]{32}-\d+$`, string(etag))
+		require.NotEqual(t, sent.Extended[s3_constants.ExtETagKey], etag)
+		require.NotEqual(t, merged.Extended[s3_constants.ExtETagKey], etag)
 	}
 }

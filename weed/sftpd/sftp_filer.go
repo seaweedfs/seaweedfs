@@ -625,12 +625,12 @@ func (fs *SftpServer) setFileStat(absPath string, flags sftp.FileAttrFlags, attr
 		if resized {
 			// as truncate(2) and the mount's setattr do, so caches keyed on the
 			// mtime drop the old content; times the client sends win
-			entry.ClearContentDigest()
 			now := time.Now()
 			entry.Attributes.Ctime, entry.Attributes.CtimeNs = now.Unix(), int32(now.Nanosecond())
 			if !flags.Acmodtime {
 				entry.Attributes.Mtime, entry.Attributes.MtimeNs = now.Unix(), int32(now.Nanosecond())
 			}
+			filer.ResetResizedDigest(entry)
 		}
 		err = fs.updateEntry(dir, entry, read)
 		if !errors.Is(err, errEntryChanged) || attempt == setFileStatAttempts {

@@ -1083,7 +1083,6 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 			delete(merged.Extended, k)
 		}
 	}
-
 	if truncatedTo >= 0 {
 		size = int64(localSize)
 	}
@@ -1092,7 +1091,30 @@ func mergeContentEntry(stored, base, local, sent *filer_pb.Entry, truncatedTo in
 	if filer.FileSize(stored) < filer.FileSize(base) && contentGapAfter(merged, filer.FileSize(stored)) {
 		return nil, false
 	}
+	// A digest names the bytes of the side it came from; content that is
+	// neither side's gets an ETag of its own.
+	switch {
+	case sameEntryContent(merged, stored):
+		copyContentDigest(merged, stored)
+	case sameEntryContent(merged, local):
+		copyContentDigest(merged, sent)
+	default:
+		filer.ResetResizedDigest(merged)
+	}
 	return merged, true
+}
+
+func copyContentDigest(dst, src *filer_pb.Entry) {
+	dst.ClearContentDigest()
+	dst.Attributes.Md5 = bytes.Clone(src.GetAttributes().GetMd5())
+	for _, k := range filer_pb.S3ContentDigestKeys {
+		if v, found := src.Extended[k]; found {
+			if dst.Extended == nil {
+				dst.Extended = make(map[string][]byte)
+			}
+			dst.Extended[k] = v
+		}
+	}
 }
 
 // takesHandleTime reports whether a merge takes the time the handle sends:
