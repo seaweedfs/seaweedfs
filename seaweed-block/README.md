@@ -271,7 +271,7 @@ flowchart LR
 | Flush policy | When `fsync` completes | When replicas are missing | Automatic failover |
 |---|---|---|---|
 | `best-effort` (default) | After every replica has answered, success or failure; it completes once the primary's local disk has the data, even if every replica fails | Writes go on; a replica that missed writes can still show `healthy` | No. Neither blockmaster nor `sw-block ops failover` moves it (`best_effort` acknowledges a write without any replica, so no round can show a survivor holds it); the volume waits for its primary |
-| `sync-quorum` | Once the primary and enough replicas for a majority have it (2 of 3 copies with three replicas) | The target answers not ready and the guest's host retries; the write or flush fails with an I/O error only if no majority answers within the host's retry budget (v1.1.3: at once) | Yes (v1.1.3: with three replicas, a second failover can lose an acknowledged write) |
+| `sync-quorum` | Once the primary and enough replicas for a majority have it (2 of 3 copies with three replicas) | The target answers not ready and the guest's host retries; the write or flush fails with an I/O error only if no majority answers within the host's retry budget (v1.1.3: at once) | Yes, when automatic failover is enabled, enough replicas answer the fencing round, and a highest-ranked replica is ready. See Failover, step by step, for guest recovery. (v1.1.3: [with three replicas, a second failover can lose an acknowledged write](docs/releases/v1.1.4.md#fixed-v113-known-issues)) |
 | `sync-all` | Once the primary and every replica have it | Every write is refused while any replica is down | Yes |
 
 **Failover, step by step:**
@@ -355,8 +355,8 @@ Seaweed Block v1.1.x is a **Beta**. "Supported" means the configuration this Bet
 
 ### Replicated volumes (preview)
 
-From the v1.1.4 [known issues](docs/releases/v1.1.4.md#known-issues), the
-[preview notes](docs/releases/replicated-volumes-preview.md) and changes on master since v1.1.4:
+From the v1.1.4 [known issues](docs/releases/v1.1.4.md#known-issues) and the
+[preview notes](docs/releases/replicated-volumes-preview.md):
 - **After an unplanned failover, do not let the guest continue on the new primary.** A write completes once the
   primary's WAL has it and it has been sent to the replicas (sent, not stored), so writes that completed after the
   guest's last flush may be missing on the new primary (with `best-effort`, flushed writes too). Stop the workload
@@ -385,7 +385,7 @@ From the v1.1.4 [known issues](docs/releases/v1.1.4.md#known-issues), the
   can read or change any volume's chunks, which are stored unencrypted.
 - iSCSI off loopback requires CHAP; discovery is not authenticated, and no traffic is encrypted.
 - Run every endpoint on a trusted network, out of reach of the workloads in your sandboxes. Details:
-  [network trust](docs/releases/v1.1.2.md#network-trust), unchanged in v1.1.4 apart from the gRPC TLS option above.
+  [network trust](docs/releases/v1.1.2.md#network-trust), unchanged in v1.1.4 apart from the [gRPC TLS option](docs/releases/v1.1.4.md#seaweedfs-with-grpc-tls) above.
 
 ## Documentation
 
