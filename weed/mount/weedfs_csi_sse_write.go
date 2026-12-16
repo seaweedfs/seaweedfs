@@ -702,7 +702,14 @@ func (wfs *WFS) recoverCSIReadLocked(ctx context.Context, fh *FileHandle, stage 
 	path := fh.FullPath()
 	if stage.uploadID != "" {
 		dir, _ := path.DirAndName()
-		return wfs.acceptCSIStageLocked(ctx, fh, path, dir, stage, stage.acceptedETag)
+		revision := stage.base.CommitTsNs
+		st := wfs.acceptCSIStageLocked(ctx, fh, path, dir, stage, stage.acceptedETag)
+		if st == fuse.EIO && fh.sseStage == stage && stage.base.CommitTsNs != revision {
+			// Rebased onto an earlier upload. Only the flush failed; the
+			// read source is restored.
+			return fuse.OK
+		}
+		return st
 	}
 	ack, _, err := wfs.lookupFilerEntry(ctx, path)
 	if err != nil {

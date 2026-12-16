@@ -3,14 +3,17 @@ package mount
 import (
 	"bytes"
 	"context"
+	"net/http"
 	"syscall"
 	"testing"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 )
 
 func TestIncrementalSSES3PeerChangesWhileDirty(t *testing.T) {
@@ -113,4 +116,54 @@ func TestCSISSERollbackNeedsSingleOwner(t *testing.T) {
 	try()
 	w.lockClient.SetRing(addrs, 2)
 	try()
+}
+
+// Our first upload commits late while a second one is still unconfirmed.
+// The clean-extent read that notices it rebases the stage and succeeds.
+func TestIncrementalSSES3ReadAfterLateCommitWithPendingUpload(t *testing.T) {
+	const key = "/b/pvc1/peer"
+	w, f, g, fh, header, handle := openIncrementalSSES3(t)
+	path := fh.FullPath()
+	sync := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: header, Fh: handle}) }
+	if _, st := w.Write(nil, &fuse.WriteIn{InHeader: header, Fh: handle, Offset: 7, Size: 1}, []byte{6}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	g.mu.Lock()
+	g.failPUT = http.StatusServiceUnavailable
+	g.mu.Unlock()
+	if sync() == fuse.OK || len(fh.sseStage.priorIDs) != 1 {
+		t.Fatal("unconfirmed upload not remembered")
+	}
+	f.failLookup.Store(true)
+	if sync() == fuse.OK || fh.sseStage.uploadID == "" {
+		t.Fatal("second upload not pending")
+	}
+	f.failLookup.Store(false)
+	g.mu.Lock()
+	g.failPUT = 0
+	g.mu.Unlock()
+	late := f.stored(path)
+	late.CommitTsNs += 10
+	late.Extended[s3_constants.ExtETagKey] = []byte("late")
+	late.Extended[s3_constants.MountSSES3UploadKey] = []byte(fh.sseStage.priorIDs[0])
+	f.put(path, late)
+	g.mu.Lock()
+	obj := g.objects[key]
+	obj.etag = sseCSIBaseETag(late, filer.FileSize(late))
+	g.objects[key] = obj
+	g.mu.Unlock()
+
+	buf := make([]byte, 8)
+	r, st := w.Read(nil, &fuse.ReadIn{InHeader: header, Fh: handle, Size: 8, Offset: 64 << 10}, buf)
+	if st != fuse.OK {
+		t.Fatalf("clean extent after rebase: %v", st)
+	}
+	data, _ := r.Bytes(buf)
+	r.Done()
+	if !bytes.Equal(data, bytes.Repeat([]byte{5}, 8)) {
+		t.Fatalf("read %v", data)
+	}
+	if !fh.hasDirtySSEStage() || fh.sseStage.uploadID != "" || len(fh.sseStage.priorIDs) != 0 {
+		t.Fatal("rebase must keep the edit for the next flush")
+	}
 }
