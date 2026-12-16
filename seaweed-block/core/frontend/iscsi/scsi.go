@@ -261,7 +261,7 @@ func (h *SCSIHandler) read10(ctx context.Context, cdb [16]byte) SCSIResult {
 func (h *SCSIHandler) write10(ctx context.Context, cdb [16]byte, dataOut []byte) SCSIResult {
 	lba := uint64(binary.BigEndian.Uint32(cdb[2:6]))
 	transferLen := uint32(binary.BigEndian.Uint16(cdb[7:9]))
-	return h.doWrite(ctx, lba, transferLen, dataOut)
+	return h.doWrite(ctx, lba, transferLen, dataOut, cdb[1]&0x08 != 0)
 }
 
 func (h *SCSIHandler) doRead(ctx context.Context, lba uint64, transferLen uint32) SCSIResult {
@@ -281,7 +281,10 @@ func (h *SCSIHandler) doRead(ctx context.Context, lba uint64, transferLen uint32
 	return SCSIResult{Status: StatusGood, Data: buf}
 }
 
-func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint32, dataOut []byte) SCSIResult {
+// doWrite writes the blocks; with fua (the CDB's FUA bit, byte 1 bit 3) it
+// returns GOOD only after a durable Sync covers them, and a failed Sync is
+// not GOOD (INV-FE-FUA-SYNC-001, as NVMe/TCP and ublk).
+func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint32, dataOut []byte, fua bool) SCSIResult {
 	// The serial session must return to its reader before the initiator NOP window.
 	// Extended WAL holds require concurrent per-command session handling.
 	ctx, cancel := frontend.WithLegacyWriteBudget(ctx, time.Time{})
@@ -307,8 +310,19 @@ func (h *SCSIHandler) doWrite(ctx context.Context, lba uint64, transferLen uint3
 		return illegalRequest(ASCInvalidFieldInCDB, 0x00, "dataOut shorter than expected")
 	}
 	// Profiled like NVMe/TCP and ublk writes (WriteProfile.DurabilityLatency.Frontend).
-	writeCtx, trace := frontend.BeginDurabilityRequest(ctx, h.backend, "write")
+	kind := "write"
+	if fua {
+		kind = "fua"
+	}
+	writeCtx, trace := frontend.BeginDurabilityRequest(ctx, h.backend, kind)
 	_, err := h.backend.Write(writeCtx, int64(lba)*int64(h.blockSize), dataOut[:expectedBytes])
+	if err == nil && fua {
+		if err = h.backend.Sync(writeCtx); err != nil {
+			trace.Finish(true)
+			log.Printf("iscsi: SCSI WRITE FUA backend.Sync FAILED lba=%d: %v", lba, err)
+			return mapBackendError(ctx, err, "FUA sync")
+		}
+	}
 	trace.Finish(err != nil)
 	if err != nil {
 		log.Printf("iscsi: SCSI WRITE backend.Write FAILED lba=%d: %v", lba, err)
@@ -331,7 +345,7 @@ func (h *SCSIHandler) read16(ctx context.Context, cdb [16]byte) SCSIResult {
 func (h *SCSIHandler) write16(ctx context.Context, cdb [16]byte, dataOut []byte) SCSIResult {
 	lba := binary.BigEndian.Uint64(cdb[2:10])
 	transferLen := binary.BigEndian.Uint32(cdb[10:14])
-	return h.doWrite(ctx, lba, transferLen, dataOut)
+	return h.doWrite(ctx, lba, transferLen, dataOut, cdb[1]&0x08 != 0)
 }
 
 // --- metadata path ---
@@ -707,7 +721,9 @@ func mapBackendError(ctx context.Context, err error, op string) SCSIResult {
 		result.ASCQ = ASCNotReadyManualIntv
 	default:
 		result.SenseKey, result.ASC = SenseMediumError, 0x11
-		if op == "sync" {
+		// A failed Sync, by SYNCHRONIZE CACHE or by a FUA write, is a
+		// WRITE ERROR (0x0C/00).
+		if op == "sync" || op == "FUA sync" {
 			result.ASC = ASCWriteError
 		}
 	}
