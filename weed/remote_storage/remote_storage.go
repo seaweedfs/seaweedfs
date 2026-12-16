@@ -34,16 +34,22 @@ func Describes(stamp, object *filer_pb.RemoteEntry) bool {
 }
 
 // StillCurrent reports whether live can still be the object the stored stamp
-// described: not newer than the stamp, matching it on size, and not having
-// dropped an ETag the stamp carried.
+// described: matching it on size, and on the ETag the stamp carried, or,
+// without one to compare, not newer than the stamp.
+//
+// An equal ETag is the stamped content even when live reads newer: a gateway
+// that writes back to another store (rclone serve s3 over Google Drive, with
+// a write-back cache) reports the time the object reached that store, seconds
+// after the upload the stamp read back. Telling that apart from a rewrite by
+// the mtime alone kept every such object once its entry was deleted.
 func StillCurrent(stamp, live *filer_pb.RemoteEntry) bool {
-	if live != nil && live.RemoteMtime > stamp.GetRemoteMtime() {
-		return false
-	}
 	if !Describes(stamp, live) {
 		return false
 	}
-	return stamp.GetRemoteETag() == "" || live.RemoteETag != ""
+	if stamp.GetRemoteETag() != "" {
+		return live.RemoteETag == stamp.RemoteETag
+	}
+	return live.RemoteMtime <= stamp.GetRemoteMtime()
 }
 
 func parseBucketLocation(remote string) (loc *remote_pb.RemoteStorageLocation) {

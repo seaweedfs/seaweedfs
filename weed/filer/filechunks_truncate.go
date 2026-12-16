@@ -4,6 +4,8 @@ import (
 	"fmt"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -42,6 +44,30 @@ func CutChunksAt(chunks []*filer_pb.FileChunk, size int64) []*filer_pb.FileChunk
 		kept = append(kept, chunk)
 	}
 	return kept
+}
+
+// ResetResizedDigest replaces the stored digests of an entry whose size was
+// just changed without writing its bytes. A cut chunk keeps the digest of its
+// whole needle, and one followed by a hole that of its own bytes, so an ETag
+// derived from the chunks (ETagChunks) would still be the MD5 of the content
+// before. The entry gets an S3 ETag of its own instead, in the multipart form
+// that clients do not take for an MD5; the next write drops it. Call it once
+// the new chunks, size and mtime are set: the mtime tells apart contents whose
+// pending writes are not in the chunks yet.
+func ResetResizedDigest(entry *filer_pb.Entry) {
+	entry.ClearContentDigest()
+	if _, ok := ETagOfInlineContent(entry); ok {
+		return
+	}
+	h := util.NewMd5()
+	fmt.Fprintf(h, "%d,%d,%d;", FileSize(entry), entry.Attributes.Mtime, entry.Attributes.MtimeNs)
+	for _, chunk := range entry.GetChunks() {
+		fmt.Fprintf(h, "%s,%d,%d;", chunk.ETag, chunk.Offset, chunk.Size)
+	}
+	if entry.Extended == nil {
+		entry.Extended = make(map[string][]byte)
+	}
+	entry.Extended[s3_constants.ExtETagKey] = fmt.Appendf(nil, "%x-%d", h.Sum(nil), max(1, int64(len(entry.GetChunks()))))
 }
 
 // ExpandManifestsAt returns chunks with every manifest that a cut at size goes

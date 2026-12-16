@@ -7,6 +7,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/plugin_pb"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestScheduledDetectionDistinguishesSkipFromEmptyScan(t *testing.T) {
@@ -50,6 +51,64 @@ func TestScheduledDetectionDistinguishesSkipFromEmptyScan(t *testing.T) {
 				require.Equal(t, reason, info.lastSkippedReason)
 				require.Equal(t, "skipped", p.snapshotSchedulerRun("vacuum").lastRunStatus)
 			}
+		})
+	}
+}
+
+func TestScheduledDetectionSkipRedetectsWhenCooldownEnds(t *testing.T) {
+	const interval = 17 * time.Minute
+	for _, tc := range []struct {
+		name          string
+		eligibleAfter time.Duration
+		want          time.Duration
+	}{
+		{"cooldown ends before the next detection", 18 * time.Second, 18 * time.Second},
+		{"cooldown already over", -time.Minute, defaultSchedulerTick},
+		{"cooldown ends after the next detection", time.Hour, interval},
+		{"no eligible time", 0, interval},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := New(Options{})
+			require.NoError(t, err)
+			defer p.Shutdown()
+			p.clusterContextProvider = func(context.Context) (*plugin_pb.ClusterContext, error) {
+				return &plugin_pb.ClusterContext{}, nil
+			}
+			p.registry.UpsertFromHello(&plugin_pb.WorkerHello{
+				WorkerId: "worker-a", Capabilities: []*plugin_pb.JobTypeCapability{{JobType: "vacuum", CanDetect: true}},
+			})
+			session := &streamSession{workerID: "worker-a", outgoing: make(chan *plugin_pb.AdminToWorkerMessage, 1), done: make(chan struct{})}
+			p.putSession(session)
+
+			start := time.Now()
+			require.True(t, p.markDetectionDue("vacuum", interval, 0))
+			done := make(chan struct{})
+			go func() {
+				p.runJobTypeIteration("vacuum", schedulerPolicy{DetectionInterval: interval, DetectionTimeout: time.Second, JobTypeMaxRuntime: time.Second})
+				close(done)
+			}()
+			select {
+			case request := <-session.outgoing:
+				complete := &plugin_pb.DetectionComplete{
+					RequestId: request.RequestId, JobType: "vacuum", Success: true, SkippedReason: "Cooldown after last completed job (17m0s)",
+				}
+				if tc.eligibleAfter != 0 {
+					complete.EligibleAfter = timestamppb.New(start.Add(tc.eligibleAfter))
+				}
+				p.handleDetectionComplete("worker-a", complete)
+			case <-time.After(2 * time.Second):
+				t.Fatal("no detection request")
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("detection did not complete")
+			}
+
+			p.schedulerMu.Lock()
+			next := p.nextDetectionAt["vacuum"]
+			p.schedulerMu.Unlock()
+			require.WithinDuration(t, start.Add(tc.want), next, 2*time.Second)
 		})
 	}
 }

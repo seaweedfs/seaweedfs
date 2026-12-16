@@ -231,6 +231,19 @@ func (s *NodeServer) NodeStageVolume(ctx context.Context, req *csipb.NodeStageVo
 		return &csipb.NodeStageVolumeResponse{}, nil
 	}
 
+	// A stage that could not record itself refuses before it attaches.
+	if s.stateErr != nil {
+		return nil, refuseRecord(volumeID, s.stateErr)
+	}
+	if s.state != nil {
+		owner, err := s.state.volumeAtStagingPath(stagingPath)
+		if err != nil {
+			return nil, refuseRecord(volumeID, err)
+		}
+		if owner != "" && owner != volumeID {
+			return nil, status.Errorf(codes.FailedPrecondition, "staging path %q belongs to volume %q; nothing was changed", stagingPath, owner)
+		}
+	}
 	if err := s.refuseAnotherStagingPath(ctx, req.GetVolumeContext(), volumeID, stagingPath); err != nil {
 		return nil, err
 	}

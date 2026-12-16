@@ -64,9 +64,10 @@ func (c *commandFsVerify) Help() string {
 	truncation). The delete only applies when the entry is unchanged since
 	verification, so a re-uploaded file is never pruned.
 
-	-restoreFrom recovers needles missing from every location out of regular
-	volume files left on disk, <collection>_<vid>.dat/.idx or <vid>.dat/.idx in
-	the given directory, opened read-only. A needle is restorable when the last
+	-restoreFrom recovers needles missing from every location, or on a volume
+	the cluster no longer has, out of regular volume files left on disk,
+	<collection>_<vid>.dat/.idx or <vid>.dat/.idx in the given directory,
+	opened read-only. A needle is restorable when the last
 	live .idx record of its key holds the chunk's cookie, passes its CRC, covers
 	the chunk's size and, for an MD5-sized chunk ETag, matches it. A later
 	tombstone in the .idx does not prevent the restore: the filer still
@@ -420,7 +421,8 @@ func isNeedleMissingError(err error) bool {
 // verifyEntry verifies all chunks of an entry. It returns verified=false when
 // any chunk failed. missingChunks are the chunks whose needle is missing from
 // every volume location holding its volume, i.e. the data is lost rather than
-// a transient or routing error.
+// a transient or routing error, and, with a restore source, the chunks on a
+// volume the cluster does not know.
 func (c *commandFsVerify) verifyEntry(path string, chunks []*filer_pb.FileChunk, errorCount *atomic.Uint64, wg *sync.WaitGroup) (verified bool, missingChunks []*filer_pb.FileChunk, unknownVolume bool) {
 	fileMsg := fmt.Sprintf("file:%s", path)
 	itemIsVerifed := atomic.NewBool(true)
@@ -500,6 +502,7 @@ func (c *commandFsVerify) verifyEntry(path string, chunks []*filer_pb.FileChunk,
 			if c.restore == nil {
 				break
 			}
+			missingChunks = append(missingChunks, chunk)
 		}
 	}
 	return itemIsVerifed.Load(), missingChunks, unknownVolume

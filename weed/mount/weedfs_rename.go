@@ -213,7 +213,7 @@ func (wfs *WFS) renameLandedEarlier(ctx context.Context, request *filer_pb.Strea
 	// the directory is being built, would otherwise find the handle still at
 	// the old name and mark it deleted.
 	if sourceInode != 0 {
-		wfs.moveRenamedLocally(oldPath, newPath, request.NewName, sourceInode, newPath, newPathLock)
+		wfs.moveRenamedLocally(oldPath, newPath, nil, sourceInode, newPath, newPathLock)
 		wfs.catchUpMovedHandle(newPath, sourceInode, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
 	} else if wfs.inodeToPath.MoveForgotten(oldPath, newPath, source.GetAttributes().GetInode()) {
 		wfs.catchUpMovedHandle(newPath, 0, moved.GetAttributes().GetInode(), moved.GetCommitTsNs())
@@ -567,7 +567,17 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	glog.V(4).Infof("dir Rename %s => %s", oldPath, newPath)
 
 	// Held before the DLM locks, the order a create below it takes them in.
-	if wfs.option.SSES3CSIWrite || (oldEntry != nil && oldEntry.IsDirectory) {
+	if wfs.option.SSES3Incremental {
+		// Refuse locally. Skipping hydration and still sending the RPC
+		// would let a peer swap the directory for a regular file first.
+		if in.Flags == RenameEmptyFlag && oldEntry.GetIsDirectory() && newEntry != nil && !newEntry.IsDirectory {
+			return fuse.ENOTDIR
+		}
+		// Prevent a writer from starting a new partial stage after the
+		// destination has been materialized and before its name is gone.
+		unlock, _ := filer.LockEntryPaths(wfs.dirRenameTable(), "SSE rename", oldPath, newPath)
+		defer unlock()
+	} else if wfs.option.SSES3CSIWrite || (oldEntry != nil && oldEntry.IsDirectory) {
 		defer wfs.lockDirRename(oldPath)()
 	}
 
@@ -676,6 +686,14 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	var mappedSourceInode uint64
 	if sourceMapped {
 		mappedSourceInode = sourceInode
+		// A final release must see the moved placeholder before rollback.
+		if wfs.option.SSES3CSIWrite {
+			if fh, ok := wfs.fhMap.FindFileHandle(sourceInode); ok {
+				if id, held := wfs.fhMap.hold(fh); held {
+					defer wfs.ReleaseHandle(id)
+				}
+			}
+		}
 	}
 	if sourceMapped {
 		// Case 1: handle still open with deferred metadata, or with staged
@@ -717,7 +735,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	// makes it. Windows is where this bites: the close carrying the flush runs
 	// after the application's CloseHandle returned, so the flush can land on
 	// top of what the rename just put there.
-	var markTarget func()
+	var replacedInode uint64
 	if in.Flags == RenameEmptyFlag {
 		targetInode, targetMapped := wfs.inodeToPath.GetInode(newPath)
 		if !targetMapped && newEntry != nil && newEntry.Attributes != nil {
@@ -731,7 +749,7 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 			// replaced before a rename the filer then refused loses its
 			// writes, and a close takes the handle with it.
 			wfs.waitForPendingAsyncFlush(context.Background(), targetInode)
-			markTarget = func() { wfs.markHandleDeleted(targetInode) }
+			replacedInode = targetInode
 		}
 	}
 
@@ -753,13 +771,22 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	var failed fuse.Status
 	err := func() error {
 		defer wfs.lockRenamePublication(oldPath, newPath, below...)()
+		if replacedInode != 0 && wfs.option.SSES3Incremental {
+			_, unlock, target := wfs.lockHandleForDelete(replacedInode)
+			err := target.materializeBeforeDelete(ctx)
+			unlock()
+			if err != nil {
+				failed = csiEncryptedWriteError(err)
+				return err
+			}
+		}
 		source := wfs.renameSource(oldPath, mappedSourceInode, oldEntry)
 		err := wfs.doRename(context.Background(), request, oldPath, newPath, source, mappedSourceInode, &newPathLock)
-		if err == nil && markTarget != nil {
+		if err == nil && replacedInode != 0 {
 			// Under the publication locks: a flush of the destination that
 			// waited for the rename sees the mark and leaves the new content
 			// alone; after a refused rename it publishes.
-			markTarget()
+			wfs.markHandleDeleted(replacedInode)
 		}
 		// Also under the locks, so a flush of the source that waited for
 		// them reads the mark this rename left. A refusal moved nothing and
@@ -989,7 +1016,7 @@ func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamR
 		oldPath := oldParent.Child(oldName)
 		newPath := newParent.Child(newName)
 
-		wfs.moveRenamedLocally(oldPath, newPath, newName, 0, renameNewPath, renameNewPathLock)
+		wfs.moveRenamedLocally(oldPath, newPath, resp.EventNotification, 0, renameNewPath, renameNewPathLock)
 
 	} else if resp.EventNotification.OldEntry != nil {
 		// without new entry, only old entry name exists. This is the second step to delete old entry
@@ -1007,11 +1034,17 @@ func (wfs *WFS) handleRenameResponse(ctx context.Context, resp *filer_pb.StreamR
 // to newPath: the inode's path, and an open handle's name, remembered path and
 // DLM lock. fileInode, when not 0, is the file's inode: a name the table maps
 // to another file is left alone.
-func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, newName string, fileInode uint64, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock) {
+func (wfs *WFS) moveRenamedLocally(oldPath, newPath util.FullPath, event *filer_pb.EventNotification, fileInode uint64, renameNewPath util.FullPath, renameNewPathLock **cluster.LiveLock) {
 	sourceInode, targetInode := wfs.inodeToPath.MovePath(oldPath, newPath, fileInode)
 	if sourceInode != 0 {
 		fh, foundFh := wfs.fhMap.FindFileHandle(sourceInode)
 		if foundFh {
+			_, newName := newPath.DirAndName()
+			if wfs.option.SSES3CSIWrite {
+				lock := wfs.fhLockTable.AcquireLock("renameSSECreate", fh.fh, util.ExclusiveLock)
+				fh.moveSSECreateLocked(oldPath, newPath, event)
+				wfs.fhLockTable.ReleaseLock(fh.fh, lock)
+			}
 			if entry := fh.GetEntry(); entry != nil {
 				entry.Name = newName
 			}

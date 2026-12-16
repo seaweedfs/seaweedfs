@@ -412,6 +412,11 @@ func TestHandoverExportRefusals(t *testing.T) {
 			fh.baseEntry.Store(nil)
 			return func() {}
 		}, "unpublished create"},
+		{"empty SSE-S3 create", func(t *testing.T, wfs *WFS) func() {
+			fh := open(wfs, "/empty")
+			fh.sseCreate = &sseEmptyCreate{path: "/empty", entry: fh.baseEntry.Load()}
+			return func() { fh.sseCreate = nil }
+		}, "SSE-S3 create awaiting first publication or close"},
 		{"deferred close flush", func(t *testing.T, wfs *WFS) func() {
 			open(wfs, "/closed").asyncFlushPending = true
 			return func() {}
@@ -778,7 +783,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"fh": "crosses", "counter": "crosses", "fhs": "crosses", "entry": "crosses", "entryLock": "rebuilt",
 			"entryChunkGroup": "rebuilt", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
 			"pendingAppendOffset": "crosses", "writebackContentError": "rebuilt", "dirtyMetadata": "crosses",
-			"sseStage": "empty", "sseWriteErr": "empty",
+			"sseStage": "empty", "sseWriteErr": "empty", "sseCreate": "empty",
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
 			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedDir": "crosses",
 			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",

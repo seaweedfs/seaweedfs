@@ -39,7 +39,8 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		var entry *filer_pb.Entry
 		var entryVersionTsNs entryVersion
 		freshLookup := false
-		if existingFh, found := wfs.fhMap.FindFileHandle(inode); found {
+		existingFh, found := wfs.fhMap.FindFileHandle(inode)
+		if found {
 			entry = existingFh.UpdateEntry(func(entry *filer_pb.Entry) {
 				if entry != nil && existingFh.entry.Attributes == nil {
 					entry.Attributes = &filer_pb.FuseAttributes{}
@@ -72,7 +73,7 @@ func (wfs *WFS) AcquireHandle(ctx context.Context, inode uint64, flags, uid, gid
 		}
 		// need to AcquireFileHandle again to ensure correct handle counter
 		var existed, draining bool
-		fileHandle, openFh, existed, draining = wfs.fhMap.AcquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0)
+		fileHandle, openFh, existed, draining = wfs.fhMap.acquireFileHandle(wfs, inode, entry, entryVersionTsNs.tsNs, entryVersionTsNs.signature, flags&syscall.O_APPEND != 0, existingFh, nil)
 		if draining {
 			// A RELEASE slipped between waitForPendingAsyncFlush and this
 			// attach: the handle's last open closed and its deferred flush
@@ -181,9 +182,25 @@ func (wfs *WFS) ReleaseHandle(handleId FileHandleId) {
 	if fhToRelease != nil {
 		wfs.exportedHandles.ReleaseHandle(fhToRelease.inode)
 	}
-	if fhToRelease != nil && fhToRelease.asyncFlushPending {
+	if fhToRelease != nil && (fhToRelease.asyncFlushPending || wfs.option.SSES3CSIWrite) {
 		done := make(chan struct{})
+		if wfs.pendingAsyncFlush == nil {
+			wfs.pendingAsyncFlush = make(map[uint64]chan struct{})
+		}
 		wfs.pendingAsyncFlush[fhToRelease.inode] = done
+		if !fhToRelease.asyncFlushPending {
+			// Rollback can perform a Filer RPC. Fence only this inode, without
+			// holding the map mutex or delaying unrelated opens. The
+			// deletion itself joins the shutdown drain before its RPC.
+			wfs.pendingAsyncFlushMu.Unlock()
+			fhToRelease.ReleaseHandle()
+			wfs.pendingAsyncFlushMu.Lock()
+			wfs.fhMap.RemoveFileHandle(fhToRelease.fh, fhToRelease.inode)
+			delete(wfs.pendingAsyncFlush, fhToRelease.inode)
+			close(done)
+			wfs.pendingAsyncFlushMu.Unlock()
+			return
+		}
 		// Add(1) while holding the mutex so WaitForAsyncFlush cannot
 		// observe a zero counter and close the channel before we send.
 		wfs.asyncFlushWg.Add(1)

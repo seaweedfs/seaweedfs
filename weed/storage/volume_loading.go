@@ -3,6 +3,7 @@ package storage
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 
@@ -142,6 +143,8 @@ func (v *Volume) reopenIdxForWriteLocked() error {
 
 func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind NeedleMapKind, preallocate int64, ver needle.Version) (err error) {
 	v.loadGeneration.Store(volumeLoads.Add(1))
+	// Count client reads from the first load on; a reload keeps the counts.
+	v.readsCountedSince.CompareAndSwap(0, time.Now().Unix())
 	alreadyHasSuperBlock := false
 
 	hasLoadedVolume := false
