@@ -77,8 +77,18 @@ func TestISCSIWriteWithFUASyncsBeforeGood(t *testing.T) {
 			b := newFUABackend(errors.New("fsync failed"))
 			h := iscsi.NewSCSIHandler(iscsi.HandlerConfig{Backend: b})
 			r := h.HandleCommand(context.Background(), fuaWriteCDB(op.code, true), make([]byte, 4096))
-			if r.AsError() == nil {
-				t.Fatalf("FUA write whose Sync failed got GOOD (backend calls %q)", b.order)
+			// As SYNCHRONIZE CACHE reports a failed Sync: CHECK CONDITION,
+			// MEDIUM ERROR, WRITE ERROR (0x0C/00), after [write sync].
+			if r.Status != iscsi.StatusCheckCondition || r.SenseKey != iscsi.SenseMediumError || r.ASC != iscsi.ASCWriteError || r.ASCQ != 0 {
+				t.Fatalf("FUA write whose Sync failed: status 0x%02x sense 0x%02x ASC 0x%02x/0x%02x; want CHECK CONDITION, MEDIUM ERROR, WRITE ERROR 0x0C/00", r.Status, r.SenseKey, r.ASC, r.ASCQ)
+			}
+			if len(b.order) != 2 || b.order[0] != "write" || b.order[1] != "sync" {
+				t.Fatalf("FUA write backend calls %q; want [write sync]", b.order)
+			}
+			sync := newFUABackend(errors.New("fsync failed"))
+			sr := iscsi.NewSCSIHandler(iscsi.HandlerConfig{Backend: sync}).HandleCommand(context.Background(), [16]byte{0x35}, nil)
+			if sr.Status != r.Status || sr.SenseKey != r.SenseKey || sr.ASC != r.ASC || sr.ASCQ != r.ASCQ {
+				t.Fatalf("FUA sync failure sense 0x%02x/0x%02x/0x%02x differs from SYNCHRONIZE CACHE's 0x%02x/0x%02x/0x%02x", r.SenseKey, r.ASC, r.ASCQ, sr.SenseKey, sr.ASC, sr.ASCQ)
 			}
 		})
 		t.Run(op.name+"/no-fua", func(t *testing.T) {
