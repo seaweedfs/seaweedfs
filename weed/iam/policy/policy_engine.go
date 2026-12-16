@@ -601,9 +601,9 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 		return false
 	}
 
-	// A trust policy statement names principals, not resources, so only
-	// statements without a Principal are matched on Resource.
-	if statement.Principal == nil && len(statement.Resource) > 0 {
+	// A trust policy statement names principals, not resources.
+	trustStatement := statement.Principal != nil && strings.HasPrefix(evalCtx.Action, "sts:")
+	if !trustStatement && len(statement.Resource) > 0 {
 		if !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
 			return false
 		}
