@@ -134,7 +134,8 @@ func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSize
 	return -1, ErrorNotFound
 }
 
-// isNeedleTtlExpired applies the needle's own TTL, counted from its append time.
+// isNeedleTtlExpired applies the needle's own TTL, counted from its append
+// time, or from its last-modified time on versions that do not record one.
 func isNeedleTtlExpired(n *needle.Needle, now time.Time) bool {
 	if !n.HasTtl() || n.Ttl == nil || !n.HasLastModifiedDate() {
 		return false
@@ -143,7 +144,14 @@ func isNeedleTtlExpired(n *needle.Needle, now time.Time) bool {
 	if ttlMinutes == 0 {
 		return false
 	}
-	return !now.Before(time.Unix(0, int64(n.AppendAtNs)).Add(time.Duration(ttlMinutes) * time.Minute))
+	writtenAt := time.Unix(0, int64(n.AppendAtNs))
+	if n.AppendAtNs == 0 {
+		if n.LastModified == 0 {
+			return false
+		}
+		writtenAt = time.Unix(int64(n.LastModified), 0)
+	}
+	return !now.Before(writtenAt.Add(time.Duration(ttlMinutes) * time.Minute))
 }
 
 // LookupNeedle returns the needle map size of id without reading its record,
