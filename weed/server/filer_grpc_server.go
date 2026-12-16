@@ -797,9 +797,10 @@ func failedMutation(i int, err error) *filer_pb.ObjectTransactionResponse {
 // and writes lock_key, the entry the request's condition is checked on: a PUT
 // or DELETE under the request's condition, or a PATCH_EXTENDED with or without
 // one. It returns nil otherwise. checked is the entry the condition held on.
-// A delete of a directory lists or deletes its children, and one under a remote
-// mount deletes the remote object, so those keep their path, as does a patch
-// there, whose lookup imports the remote entry.
+// A delete of a directory lists or deletes its children, and one of a
+// remote-backed file or under a remote mount deletes the remote object, so those
+// keep their path, as does a patch under a remote mount, whose lookup imports
+// the remote entry.
 func (fs *FilerServer) transactedMutation(req *filer_pb.ObjectTransactionRequest, checked *filer.Entry) *filer_pb.ObjectMutation {
 	if req.ConditionAltKey != "" || len(req.Mutations) != 1 || (req.ConditionKey != "" && req.ConditionKey != req.LockKey) {
 		return nil
@@ -816,7 +817,7 @@ func (fs *FilerServer) transactedMutation(req *filer_pb.ObjectTransactionRequest
 		}
 	case filer_pb.ObjectMutation_DELETE:
 		if conditionIsSet(req.Condition) && util.NewFullPath(m.Directory, m.Name) == lockPath &&
-			len(m.MultipartParts) == 0 && !m.RemoveEmptyParent && (checked == nil || !checked.IsDirectory()) &&
+			len(m.MultipartParts) == 0 && !m.RemoveEmptyParent && (checked == nil || !checked.IsDirectory() && checked.Remote == nil) &&
 			!fs.filer.IsUnderRemoteMount(lockPath) {
 			return m
 		}
@@ -894,10 +895,10 @@ func (fs *FilerServer) deleteInTransaction(ctx context.Context, req *filer_pb.Ob
 			return fmt.Errorf("find entry %s: %w", fullpath, err)
 		}
 		if entry != nil && writeConditionSatisfied(req.Condition, entry) {
-			if entry.IsDirectory() {
+			if entry.IsDirectory() || entry.Remote != nil {
 				// Answered as an error that is not recorded: a retry finds the
-				// directory and takes a directory's path.
-				return fmt.Errorf("%s became a directory after it was checked", fullpath)
+				// directory or the remote-backed file and takes its path.
+				return fmt.Errorf("%s became a directory or remote-backed after it was checked", fullpath)
 			}
 			// Its own lookup misses a file whose TTL ran out since the read
 			// above, which leaves nothing there for the condition.

@@ -1027,48 +1027,58 @@ func TestObjectDeleteOrPatchWithoutACommit(t *testing.T) {
 	}
 }
 
-// A directory that took the place of the file a DELETE checked decides
-// nothing: the request answers an error, and run again it deletes the
-// directory as a DELETE of a directory does, outside a store transaction.
+// A directory or a remote-backed file that took the place of the file a DELETE
+// checked decides nothing: the request answers an error, and run again it
+// deletes what is there outside a store transaction, as a DELETE of it does.
 func TestConditionalObjectDeleteOfAFileADirectoryReplacedRunsAgain(t *testing.T) {
-	a, b, store, _ := twoFilersOnOneStore(t)
-	store.entries["/ckpt/run/f"] = fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
-	meanwhile(store, "/ckpt/run/f", 1, func() {
-		if resp, err := b.ObjectTransaction(context.Background(), deleteOfF("b", ifExists())); err != nil || resp.Error != "" {
-			t.Errorf("b's delete: %v %v", err, resp)
-		}
-		mkdir := &filer_pb.CreateEntryRequest{Directory: "/ckpt/run", Entry: &filer_pb.Entry{
-			Name: "f", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: uint32(os.ModeDir | 0755)},
-		}}
-		if resp, err := b.CreateEntry(context.Background(), mkdir); err != nil || resp.Error != "" {
-			t.Errorf("b's mkdir: %v %v", err, resp)
-		}
-	})
+	for _, tc := range []struct {
+		name  string
+		entry *filer_pb.Entry
+	}{
+		{"a directory", &filer_pb.Entry{Name: "f", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: uint32(os.ModeDir | 0755)}}},
+		{"a remote-backed file", &filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: 0644, FileSize: 10},
+			RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r1", RemoteSize: 10, RemoteMtime: 1700000000}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b, store, _ := twoFilersOnOneStore(t)
+			store.entries["/ckpt/run/f"] = fileEntryWithChunk("/ckpt/run/f", 101, storedChunk)
+			meanwhile(store, "/ckpt/run/f", 1, func() {
+				if resp, err := b.ObjectTransaction(context.Background(), deleteOfF("b", ifExists())); err != nil || resp.Error != "" {
+					t.Errorf("b's delete: %v %v", err, resp)
+				}
+				if resp, err := b.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/ckpt/run", Entry: tc.entry}); err != nil || resp.Error != "" {
+					t.Errorf("b's create: %v %v", err, resp)
+				}
+			})
 
-	resp, err := a.ObjectTransaction(context.Background(), deleteOfF("a", ifExists()))
+			resp, err := a.ObjectTransaction(context.Background(), deleteOfF("a", ifExists()))
 
-	if err == nil {
-		t.Fatalf("ObjectTransaction answered %v, want an error", resp)
-	}
-	if !storedEntry(t, store, "/ckpt/run/f").IsDirectory() {
-		t.Fatal("f is not the directory b made")
-	}
-	checkDeletions(t, a.filer)
-	commits := store.commitCount()
+			if err == nil {
+				t.Fatalf("ObjectTransaction answered %v, want an error", resp)
+			}
+			if stored := storedEntry(t, store, "/ckpt/run/f"); stored.IsDirectory() != tc.entry.IsDirectory || (stored.Remote == nil) != (tc.entry.RemoteEntry == nil) {
+				t.Fatalf("f is %+v, not what b made", stored)
+			}
+			checkDeletions(t, a.filer)
+			commits := store.commitCount()
 
-	store.afterFind = nil
-	resp, err = a.ObjectTransaction(context.Background(), deleteOfF("a", ifExists()))
+			store.afterFind = nil
+			resp, err = a.ObjectTransaction(context.Background(), deleteOfF("a", ifExists()))
 
-	checkApplied(t, resp, err)
-	checkNotStored(t, store, "/ckpt/run/f")
-	if more := store.commitCount() - commits; more != 0 {
-		t.Fatalf("%d more store transactions, want none", more)
+			checkApplied(t, resp, err)
+			checkNotStored(t, store, "/ckpt/run/f")
+			if more := store.commitCount() - commits; more != 0 {
+				t.Fatalf("%d more store transactions, want none", more)
+			}
+		})
 	}
 }
 
 // A DELETE or patch under a remote mount keeps its path: the delete deletes the
 // remote object, which a refused commit would not bring back, and the patch's
-// lookup imports a remote entry the store does not hold yet.
+// lookup imports a remote entry the store does not hold yet. So does a DELETE
+// of a remote-backed file outside a mount, which deletes the remote object once
+// a mount covers it again.
 func TestObjectDeleteOrPatchUnderARemoteMountKeepsItsPath(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -1077,13 +1087,15 @@ func TestObjectDeleteOrPatchUnderARemoteMountKeepsItsPath(t *testing.T) {
 	}{
 		{"DELETE", &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: "/data/m", Name: "obj.csv", IsDeleteData: true}, "delete origin/m/obj.csv"},
 		{"PATCH", &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/data/m", Name: "obj.csv", SetExtended: map[string][]byte{"tag": []byte("a")}}, ""},
+		{"DELETE of a remote-backed file outside a mount", &filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: "/data", Name: "obj.csv", IsDeleteData: true}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, base, client := remoteMountServer(t, nil)
-			base.entries["/data/m/obj.csv"] = remoteOnlyRenameEntry("/data/m/obj.csv", 170)
+			p := util.NewFullPath(tc.m.Directory, tc.m.Name)
+			base.entries[string(p)] = remoteOnlyRenameEntry(string(p), 170)
 
 			resp, err := server.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
-				LockKey:   "/data/m/obj.csv",
+				LockKey:   string(p),
 				Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{ifExists()}},
 				Mutations: []*filer_pb.ObjectMutation{tc.m},
 			})
