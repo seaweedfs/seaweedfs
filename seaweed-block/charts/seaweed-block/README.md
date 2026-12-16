@@ -174,8 +174,9 @@ the node's root disk unless another filesystem is mounted there.
 
 This holds while `blockmaster.stateHostPath` is set, as it is by default. When
 it is empty, the state is ephemeral: `restartPersistence.stateHostPath` is not
-used, each generated pod keeps its data in an `emptyDir`, and all data is lost
-whenever a holder pod restarts.
+used, and each generated pod keeps its local data in an `emptyDir`. The local
+data in that `emptyDir` is discarded when the holder Pod is removed or
+replaced. It survives a container restart within the same Pod.
 
 Put it on low-latency local storage (NVMe or equivalent) on every node that
 holds volumes: guest flush latency depends on this directory's sync latency
