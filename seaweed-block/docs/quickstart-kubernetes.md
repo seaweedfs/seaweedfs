@@ -55,7 +55,8 @@ Run from a Linux host with access to your Kubernetes cluster:
 under `/var/lib/sw-block/k8s/volumes` with the default values. For anything
 beyond a first look, put that directory on low-latency local storage (NVMe or
 equivalent): guest flush latency depends on its sync latency when writes need
-syncing. See
+syncing. Mount that storage before the first volume is created: a disk mounted
+over the directory hides the volume data already in it. See
 [where to put the durable root](standalone-deployment.md#durable-root-storage).
 
 **kubectl access.** On k3s, `/etc/rancher/k3s/k3s.yaml` is readable only by root

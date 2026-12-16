@@ -180,18 +180,18 @@ The install notes print the directory in use. Which disk it is on is the
 operator's choice: the chart does not check it. With the default values it is
 the node's root disk unless another filesystem is mounted there.
 
+Put this directory on low-latency local storage (NVMe or equivalent) on every
+node that holds volumes: guest flush latency depends on its sync latency when
+writes need syncing. Mount that storage before the directory is first used,
+never over existing blockmaster or volume data: the mount hides what is
+already there. See
+[where to put the durable root](../../docs/standalone-deployment.md#durable-root-storage).
+
 When `blockmaster.stateHostPath` is empty, the state is ephemeral:
 `restartPersistence.stateHostPath` is not used, and each generated holder Pod
-stores its local state in an `emptyDir`.
-That state is discarded when the Pod is removed from its node or replaced. It
-survives a container restart within the same Pod.
-
-Put it on low-latency local storage (NVMe or equivalent) on every node that
-holds volumes: guest flush latency depends on this directory's sync latency
-when writes need syncing. Mount that storage before the first volume is
-created: a disk mounted over the directory hides the volume data already in
-it. See
-[where to put the durable root](../../docs/standalone-deployment.md#durable-root-storage).
+stores its local state in an `emptyDir`, not in a node directory that you can
+mount. That state is discarded when the Pod is removed from its node or
+replaced. It survives a container restart within the same Pod.
 
 ## Current Boundary
 
