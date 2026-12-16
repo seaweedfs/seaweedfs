@@ -74,6 +74,12 @@ func TestCSISSEFirstWriteRollback(t *testing.T) {
 			release()
 			got := f.stored(path)
 			switch scenario {
+			case "unavailable":
+				// A 5xx can arrive after commit. Without a known owner, a
+				// conditional delete cannot rule out that late publication.
+				if !proto.Equal(got, empty) || f.deletes != 0 || w.ssePendingQuota != 0 || w.ssePublishedQuota != 5 {
+					t.Fatalf("uncertain create: deletes=%d quota=%d/%d", f.deletes, w.ssePendingQuota, w.ssePublishedQuota)
+				}
 			case "existing empty", "replacement":
 				if !proto.Equal(got, empty) || f.deletes != 0 {
 					t.Fatal("deleted or changed an unrelated empty file")

@@ -333,7 +333,7 @@ func TestIncrementalSSES3FailedMiddleWrite(t *testing.T) {
 // A refused POST, a lost reply and a delayed commit need different retries.
 // Start with clean remote chunks so replaying the tail as a full file fails.
 func TestIncrementalSSES3FlushRecovery(t *testing.T) {
-	for _, scenario := range []string{"throttle", "expired token", "denied", "lost reply", "dropped reply", "refresh", "late commit", "late sync", "late lookup", "late edit", "late failure", "other writer"} {
+	for _, scenario := range []string{"throttle", "expired token", "denied", "lost reply", "dropped reply", "refresh", "late commit", "late with pending upload", "late sync", "late lookup", "late edit", "late failure", "other writer"} {
 		t.Run(scenario, func(t *testing.T) {
 			w, f, g, fh, in := newSSEHandle(t)
 			w.option.SSES3Incremental = true
@@ -387,7 +387,7 @@ func TestIncrementalSSES3FlushRecovery(t *testing.T) {
 					t.Fatal("missed refresh failure")
 				}
 				f.failLookup.Store(false)
-			case "late commit", "late sync", "late lookup", "late edit", "late failure", "other writer":
+			case "late commit", "late with pending upload", "late sync", "late lookup", "late edit", "late failure", "other writer":
 				g.delayCommit.Store(true)
 				if sync() != fuse.EIO {
 					t.Fatal("missed uncertain upload")
@@ -401,20 +401,33 @@ func TestIncrementalSSES3FlushRecovery(t *testing.T) {
 				if commit == nil {
 					t.Fatal("gateway never received the delayed upload")
 				}
+				pending := scenario == "late with pending upload"
+				if pending {
+					g.delayCommit.Store(true)
+					f.failLookup.Store(true)
+					st := sync()
+					f.failLookup.Store(false)
+					if st != fuse.EIO || fh.sseStage == nil || fh.sseStage.uploadID == "" {
+						t.Fatalf("second sync did not leave a pending upload: %v", st)
+					}
+				}
 				commit()
 				want = append(want, "def"...)
 				attempts = 3 // Lost response, stale revision, rebased upload.
 				if scenario == "late sync" {
 					break
 				}
-				if scenario == "late commit" {
+				if scenario == "late commit" || pending {
+					attempts = 2
+					if pending {
+						attempts++
+					}
 					// Read from offset zero before any further edit or sync.
 					// The old ETag fails, but this is our own earlier upload.
 					checkSSERead(t, w, in, want)
-					if g.postCalls.Load() != posts+1 || w.ssePendingQuota != 3 || w.ssePublishedQuota != int64(len(base)+3) {
+					if g.postCalls.Load() != posts+attempts-1 || !fh.hasDirtySSEStage() || w.ssePendingQuota != 3 || w.ssePublishedQuota != int64(len(base)+3) {
 						t.Fatalf("read issued a POST or charged twice: pending %d, published %d", w.ssePendingQuota, w.ssePublishedQuota)
 					}
-					attempts = 2
 					break
 				}
 				// Trigger a conditional GET before the next flush.
@@ -463,6 +476,9 @@ func TestIncrementalSSES3FlushRecovery(t *testing.T) {
 				t.Fatalf("recovery: %v, %d POSTs, want %d", st, g.postCalls.Load()-posts, attempts)
 			}
 			checkSSERead(t, w, in, want)
+			if got, ok := g.decrypted("/b/pvc1/stage"); !ok || !bytes.Equal(got, want) {
+				t.Fatal("the gateway did not store the recovered file")
+			}
 		})
 	}
 }
@@ -697,6 +713,88 @@ func TestIncrementalSSES3TTLRefusal(t *testing.T) {
 				t.Fatalf("TTL retry: %v, %d POSTs, %d GET bytes, %d published", st, g.postCalls.Load(), g.getBytes.Load(), w.ssePublishedQuota)
 			}
 			checkSSERead(t, w, in, want)
+		})
+	}
+}
+
+// Exercise the failed range through FUSE and the delayed gateway commit.
+// Check actual published bytes, including the four bytes past the old EOF.
+func TestIncrementalSSES3FailedExtensionRecovery(t *testing.T) {
+	for _, scenario := range []string{"close", "exact retry", "covering retry", "truncate"} {
+		t.Run(scenario, func(t *testing.T) {
+			w, f, g, fh, header, handle := openIncrementalSSES3(t)
+			w.option.Quota = 4 << 20
+			const eof = 128 << 10
+			const key = "/b/pvc1/peer"
+			path := fh.FullPath()
+			in := fuse.WriteIn{InHeader: header, Fh: handle}
+			write := func(off uint64, data []byte, want fuse.Status) {
+				t.Helper()
+				in.Offset, in.Size = off, uint32(len(data))
+				n, st := w.Write(nil, &in, data)
+				if st != want || (want == fuse.OK && n != in.Size) || (want != fuse.OK && n != 0) {
+					t.Fatalf("write at %d: %d, %v, want %v", off, n, st, want)
+				}
+			}
+			syncFile := func() fuse.Status { return w.Fsync(nil, &fuse.FsyncIn{InHeader: header, Fh: handle}) }
+			write(eof, []byte("abc"), fuse.OK)
+			g.delayCommit.Store(true)
+			if st := syncFile(); st != fuse.EIO {
+				t.Fatalf("lost response: %v", st)
+			}
+			g.mu.Lock()
+			commit := g.commitLater
+			g.mu.Unlock()
+			if commit == nil {
+				t.Fatal("missing delayed publication")
+			}
+			commit()
+			before, posts := f.stored(path), g.postCalls.Load()
+			want := append(bytes.Repeat([]byte{5}, eof), "abc"...)
+			edit := []byte("12345678")
+			f.failLookup.Store(true)
+			write(eof-1, edit, fuse.EIO)
+			f.failLookup.Store(false)
+			// Recovering the base on read must not clear the failed edit.
+			checkSSERead(t, w, in, want)
+			write(eof+7, []byte{9}, fuse.EIO)
+			write(eof-1, edit[:7], fuse.EIO)
+			write(eof, edit[1:], fuse.EIO)
+			if syncFile() != fuse.EIO || w.Flush(nil, &fuse.FlushIn{InHeader: header, Fh: handle}) != fuse.EIO ||
+				w.resizeCSIEncryptedFile(t.Context(), fh, eof) != fuse.EIO {
+				t.Fatal("published or retained part of the failed range")
+			}
+			if g.postCalls.Load() != posts || !proto.Equal(before, f.stored(path)) || w.ssePendingQuota != 0 || w.ssePublishedQuota != 3 {
+				t.Fatalf("unexpected publication or charge before retry: pending %d, published %d", w.ssePendingQuota, w.ssePublishedQuota)
+			}
+			switch scenario {
+			case "close":
+				w.Release(nil, &fuse.ReleaseIn{InHeader: header, Fh: handle})
+				if !proto.Equal(before, f.stored(path)) || g.postCalls.Load() != posts {
+					t.Fatal("final release published an incomplete edit")
+				}
+			case "truncate":
+				if st := w.resizeCSIEncryptedFile(t.Context(), fh, eof-1); st != fuse.OK {
+					t.Fatalf("discard failed range: %v", st)
+				}
+				want = want[:eof-1]
+			default:
+				start := eof - 1
+				if scenario == "covering retry" {
+					start--
+					edit = append([]byte{4}, edit...)
+				}
+				write(uint64(start), edit, fuse.OK)
+				write(eof+7, []byte{9}, fuse.OK)
+				want = append(append(want[:start], edit...), 9)
+				if st := syncFile(); st != fuse.OK || w.ssePendingQuota != 0 || w.ssePublishedQuota != 8 {
+					t.Fatalf("retry: %v, pending %d, published %d", st, w.ssePendingQuota, w.ssePublishedQuota)
+				}
+				checkSSERead(t, w, in, want)
+			}
+			if got, ok := g.decrypted(key); !ok || !bytes.Equal(got, want) || f.stored(path).GetAttributes().GetFileSize() != uint64(len(want)) {
+				t.Fatal("published content or length differs from the expected revision")
+			}
 		})
 	}
 }
