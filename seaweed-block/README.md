@@ -355,8 +355,8 @@ Seaweed Block v1.1.x is a **Beta**. "Supported" means the configuration this Bet
 
 ### Replicated volumes (preview)
 
-From the v1.1.3 [known issues](docs/releases/v1.1.3.md#known-issues), the
-[preview notes](docs/releases/replicated-volumes-preview.md) and changes on master since v1.1.3:
+From the v1.1.4 [known issues](docs/releases/v1.1.4.md#known-issues), the
+[preview notes](docs/releases/replicated-volumes-preview.md) and changes on master since v1.1.4:
 - **After an unplanned failover, do not let the guest continue on the new primary.** A write completes once the
   primary's WAL has it and it has been sent to the replicas (sent, not stored), so writes that completed after the
   guest's last flush may be missing on the new primary (with `best-effort`, flushed writes too). Stop the workload
@@ -385,7 +385,7 @@ From the v1.1.3 [known issues](docs/releases/v1.1.3.md#known-issues), the
   can read or change any volume's chunks, which are stored unencrypted.
 - iSCSI off loopback requires CHAP; discovery is not authenticated, and no traffic is encrypted.
 - Run every endpoint on a trusted network, out of reach of the workloads in your sandboxes. Details:
-  [network trust](docs/releases/v1.1.2.md#network-trust), unchanged in v1.1.3.
+  [network trust](docs/releases/v1.1.2.md#network-trust), unchanged in v1.1.4 apart from the gRPC TLS option above.
 
 ## Documentation
 
