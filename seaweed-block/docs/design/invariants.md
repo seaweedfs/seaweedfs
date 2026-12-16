@@ -902,9 +902,10 @@ filesystem; nothing is read from inside a volume.
 
 | Transition | Guard | Enforced in | Rows |
 |---|---|---|---|
-| none -> retained (stage) | The record is written atomically after the mount and before the stage reports success; if it cannot be, the stage undoes its own mount, and keeps every session and path when that unmount fails. | `core/csi/node_state.go` `commitStageRecord`; `core/csi/node.go` `stageISCSI`, `stageNVMe` | `INV-CSI-NODE-RECORD-DURABLE-001`, `INV-CSI-RECORD-WRITE-FAILURE-KEEPS-PATHS-001` |
+| none -> retained (stage) | An NVMe stage first passes two checks: several portals only with native multipath, then exactly one block device for the NQN. The record is written atomically after the mount and before the stage reports success; if it cannot be, the stage undoes its own mount, and keeps every session and path when that unmount fails. | `core/csi/node_state.go` `commitStageRecord`; `core/csi/node.go` `stageISCSI`, `stageNVMe`; `core/csi/linux_util.go` `realNVMeUtil.GetDeviceByNQN` | `INV-CSI-NODE-RECORD-DURABLE-001`, `INV-CSI-RECORD-WRITE-FAILURE-KEEPS-PATHS-001`, `INV-CSI-NVME-PORTALS-NEED-MULTIPATH-001`, `INV-CSI-NVME-DEVICE-UNIQUE-001`, `INV-CSI-NVME-MODE-AFTER-LOAD-001`, `INV-CSI-NVME-UNREADABLE-IS-NOT-ABSENT-001` |
+| retained -> retained (mounted stage retry in the same process) | A single-replica NVMe retry without native multipath changes no path: the one requested portal must be the volume's sole live path, otherwise refused. The mode is read once. | `core/csi/node.go` `reconcileMountedNVMePaths` | `INV-CSI-NVME-MOUNTED-PATH-FIXED-001`, `INV-CSI-NVME-MODE-READ-ONCE-001` |
 | retained -> recorded | The plugin process restarts; the record stays. | `core/csi/node.go` `NewNodeServer` | `INV-CSI-NODE-STATE-OUTSIDE-VOLUME-001` |
-| recorded -> recorded (mounted stage retry, publish) | The kernel shows the recorded target mounted at the recorded staging path, and the record is durable (the directory is synced first); otherwise refused with nothing changed. | `core/csi/node_state.go` `mountedIdentity` | `INV-CSI-RECORD-NEEDS-KERNEL-MATCH-001`, `INV-CSI-RECORD-SETTLED-BEFORE-USE-001`, `INV-CSI-PUBLISH-NEEDS-MOUNTED-STAGING-001` |
+| recorded -> recorded (mounted stage retry, publish) | The kernel shows the recorded target mounted at the recorded staging path, and the record is durable (the directory is synced first); otherwise refused with nothing changed. A single-replica NVMe stage retry without native multipath changes no path. | `core/csi/node_state.go` `mountedIdentity`; `core/csi/node.go` `reconcileMountedNVMePaths` | `INV-CSI-RECORD-NEEDS-KERNEL-MATCH-001`, `INV-CSI-RECORD-SETTLED-BEFORE-USE-001`, `INV-CSI-PUBLISH-NEEDS-MOUNTED-STAGING-001`, `INV-CSI-NVME-MOUNTED-PATH-FIXED-001`, `INV-CSI-NVME-MODE-READ-ONCE-001` |
 | unadopted -> recorded (adoption) | The kernel shows the mounted device is the volume's derived target (the master's name) over the requested transport; the record is written from the request and the old state files are removed. | `core/csi/node_state.go` `mountedIdentity`, `derivedTarget` | `INV-CSI-ADOPT-ON-KERNEL-EVIDENCE-001`, `INV-CSI-DERIVED-TARGET-IS-MASTERS-NAME-001` |
 | retained, recorded -> none (unstage) | The staging path is the retained or recorded one and is unmounted first; then the session or path is dropped and the record removed. A failed unmount keeps everything. | `core/csi/node.go` `NodeUnstageVolume` | `INV-CSI-UNSTAGE-UNMOUNT-FIRST-001` |
 | none -> none (unstage) | Only the volume's derived targets, the master's names, are logged out or disconnected; an id the master rejects derives none. | `core/csi/node.go` `NodeUnstageVolume`; `core/csi/node_state.go` `derivedTarget` | `INV-CSI-NODE-STATE-OUTSIDE-VOLUME-001`, `INV-CSI-DERIVED-TARGET-IS-MASTERS-NAME-001` |
@@ -913,9 +914,10 @@ filesystem; nothing is read from inside a volume.
 ```mermaid
 stateDiagram-v2
     [*] --> none
-    none --> retained: stage, record written
+    none --> retained: stage, one NVMe device, record written
+    retained --> retained: mounted retry, paths admitted
     retained --> recorded: plugin restart
-    recorded --> recorded: mounted retry or publish, kernel match, record durable
+    recorded --> recorded: mounted retry or publish, kernel match, record durable, paths admitted
     unadopted --> recorded: adoption, kernel shows the derived target
     retained --> none: unstage, unmount first
     recorded --> none: unstage, unmount first

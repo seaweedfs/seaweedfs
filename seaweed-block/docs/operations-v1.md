@@ -136,8 +136,9 @@ root:
 2. Find the volume's device. iSCSI: while `iscsiadm -m session` lists `<IQN>`, `readlink -f
    /dev/disk/by-path/*<IQN>-lun-*` (for example `/dev/sdc`). NVMe: `grep -Fxl -- '<NQN>'
    /sys/block/nvme*n*/device/subsysnqn | grep -E '/nvme[0-9]+n[0-9]+/device/'` names the volume's namespace (for
-   example `/sys/block/nvme1n1/...` for `/dev/nvme1n1`), with native NVMe multipath on or off. If a session or
-   controller exists but no device is found, or more than one is, stop.
+   example `/sys/block/nvme1n1/...` for `/dev/nvme1n1`), with native NVMe multipath on or off. If `grep` reports an
+   entry it could not read, the list is incomplete: stop. If a session or controller exists but no device is found,
+   or more than one is, stop.
    With host multipath (iSCSI, `stage2Multipath`) the volume has several sessions and the staging mount is on the
    device-mapper map: `ls /sys/block/<sdX>/holders/` for each of its disks names the map (for example `dm-0`); run
    step 3 on `/dev/<dm-N>` as well as on each disk.
