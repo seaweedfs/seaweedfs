@@ -6102,7 +6102,20 @@ impl Volume {
 
         // Append blob at end of dat file
         let dat_size = self.current_dat_file_size_io(&io)? as i64;
-        self.write_needle_blob_io(&mut io, dat_size, blob_to_write)?;
+        let written = self.write_needle_blob_io(&mut io, dat_size, blob_to_write);
+        #[cfg(test)]
+        let written = if io.fail_append_for_test.contains(&needle_id) {
+            Err(VolumeError::Io(media_error_for_test()))
+        } else {
+            written
+        };
+        if let Err(e) = written {
+            self.undo_unsynced_append(&io, dat_size as u64);
+            if let VolumeError::Io(ioe) = &e {
+                self.check_read_write_error(Some(ioe));
+            }
+            return Err(e);
+        }
 
         // Update lastAppendAtNs (matches Go L352: v.lastAppendAtNs = appendAtNs)
         io.last_append_at_ns = append_at_ns;
@@ -11700,6 +11713,44 @@ mod tests {
         };
         dst.read_needle(&mut got).unwrap();
         assert_eq!(got.ttl, Some(TTL::read("1h").unwrap()));
+    }
+
+    #[test]
+    fn test_write_needle_blob_failed_append_truncates() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        let src = make_test_volume(src_dir.path().to_str().unwrap());
+        let dst = make_test_volume(dst_dir.path().to_str().unwrap());
+
+        let data = b"payload".to_vec();
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(0x1234),
+            data_size: data.len() as u32,
+            checksum: CRC::new(&data),
+            data: data.clone(),
+            ..Needle::default()
+        };
+        let (offset, _, _) = src.write_needle(&mut n, true, false).unwrap();
+        let blob = src.read_needle_blob(offset as i64, n.size).unwrap();
+
+        let before = dst.dat_file_size().unwrap();
+        dst.fail_append_for_test(&[NeedleId(1)]);
+        assert!(
+            dst.write_needle_blob_and_index(NeedleId(1), &blob, n.size)
+                .is_err()
+        );
+        assert_eq!(dst.dat_file_size().unwrap(), before);
+
+        dst.fail_append_for_test(&[]);
+        dst.write_needle_blob_and_index(NeedleId(1), &blob, n.size)
+            .unwrap();
+        let mut got = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        dst.read_needle(&mut got).unwrap();
+        assert_eq!(got.data, data);
     }
 
     // A blob shorter or longer than its record size leaves .dat off the record
