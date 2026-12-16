@@ -688,9 +688,6 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 		// Unlinked bytes still belong to open descriptors.
 		return fuse.OK
 	}
-	if stage.failedWrite[1] > 0 {
-		return fuse.EIO
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -698,6 +695,11 @@ func (wfs *WFS) flushCSIEncryptedFile(ctx context.Context, fh *FileHandle) fuse.
 	if stage.uploadID != "" {
 		st = wfs.acceptCSIStageLocked(ctx, fh, path, dirPath, stage, stage.acceptedETag)
 	} else {
+		// A truncate discarding the failed range may have committed late.
+		// Allow its readback above, but never start a new publication here.
+		if stage.failedWrite[1] > 0 {
+			return fuse.EIO
+		}
 		etag, err := wfs.publishCSIStage(ctx, fh, path, stage)
 		if len(stage.priorIDs) > 0 && csiEncryptedWriteError(err) == fuse.Status(syscall.ESTALE) {
 			ack, _, lookupErr := wfs.lookupFilerEntry(ctx, path)
