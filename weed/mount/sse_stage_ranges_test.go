@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -350,5 +351,26 @@ func TestIncrementalSSES3TruncateToZeroSkipsRead(t *testing.T) {
 	}
 	if got := f.stored(fh.FullPath()); got == nil || got.Attributes.FileSize != 0 {
 		t.Fatal("truncate not published")
+	}
+}
+
+// A refused directory-over-file rename must not fetch the target's clean bytes.
+func TestIncrementalSSES3DirectoryOverStagedFileKeepsStage(t *testing.T) {
+	wfs, f, g, fh, header, handle := openIncrementalSSES3(t)
+	if _, st := wfs.Write(nil, &fuse.WriteIn{InHeader: header, Fh: handle, Offset: 7, Size: 1}, []byte{6}); st != fuse.OK || fh.sseStage.partial == nil {
+		t.Fatalf("partial edit: %v", st)
+	}
+	sub := &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755), Inode: 903, Crtime: 10}}
+	f.put("/buckets/b/pvc1/dir", sub)
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/buckets/b/pvc1", sub), 1); err != nil {
+		t.Fatal(err)
+	}
+	dir, _ := wfs.inodeToPath.GetInode(util.FullPath("/buckets/b/pvc1"))
+	gets := g.getCalls.Load()
+	if st := renameWithFlags(wfs, dir, "dir", "peer", 0); st != fuse.ENOTDIR {
+		t.Fatalf("rename = %v, want ENOTDIR", st)
+	}
+	if g.getCalls.Load() != gets || fh.sseStage.partial == nil || fh.isDeleted {
+		t.Fatalf("refused rename fetched %d ranges, partial=%v, deleted=%v", g.getCalls.Load()-gets, fh.sseStage.partial != nil, fh.isDeleted)
 	}
 }

@@ -284,6 +284,10 @@ func (f *csiSSETestFiler) StreamRenameEntry(r *filer_pb.StreamRenameEntryRequest
 		f.mu.Unlock()
 		return fmt.Errorf("%s not found: %w", oldPath, filer_pb.ErrNotFound)
 	}
+	if target := f.entries[newPath]; moved.IsDirectory && target != nil && !target.IsDirectory {
+		f.mu.Unlock()
+		return fmt.Errorf("%s is not directory", newPath)
+	}
 	sourceRevision := moved.CommitTsNs
 	if f.logTs < sourceRevision {
 		f.logTs = sourceRevision

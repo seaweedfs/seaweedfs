@@ -758,7 +758,8 @@ func (wfs *WFS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName string
 	var failed fuse.Status
 	err := func() error {
 		defer wfs.lockRenamePublication(oldPath, newPath, below...)()
-		if replacedInode != 0 && wfs.option.SSES3Incremental {
+		// The filer refuses a directory over a file and keeps the target.
+		if replacedInode != 0 && wfs.option.SSES3Incremental && !oldEntry.GetIsDirectory() {
 			_, unlock, target := wfs.lockHandleForDelete(replacedInode)
 			err := target.materializeBeforeDelete(ctx)
 			unlock()
