@@ -78,10 +78,8 @@ closes. If the final flush also fails, the mount removes the empty file
 only if it still matches the exact revision acknowledged at creation.
 FUSE can deliver the final release after close returns. An intentional
 empty file, an existing file opened for writing and a replacement survive.
-The rollback revision belongs to the creating process. A live mount
-handover is refused while the new empty file is still awaiting its first
-data publication or close. Retry the handover after the file is synced
-with data or closed.
+The rollback revision belongs to the creating process. Live mount
+handover is not available for `-sseS3Write` mounts.
 
 Both this cleanup and rollback of a failed initial publication compare and
 delete in one Filer transaction. If the Filer cannot confirm the revision
@@ -172,8 +170,7 @@ For the incremental test, use `-filer.maxMB=4` or `8` and set
 append and a 64-append tail fold, then compares SHA-256 through the reopened file and S3 GET.
 
 Set `WEED_TEST_SSE_QUOTA_DIR` to a second writable SSE-S3 mount backed by
-a separate empty collection with `-collectionQuotaMB=4`. The first-write
-test checks ENOSPC and waits for the new name to disappear. The middle-write
+a separate empty collection with `-collectionQuotaMB=4`. The middle-write
 test checks a quota failure followed by a write at a later offset, sync,
 close and a SHA-256 comparison with the committed bytes after reopening.
 
