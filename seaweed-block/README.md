@@ -260,11 +260,11 @@ flowchart LR
    in `best-effort` a failed replica does not fail the write. Replicas make it durable at `fsync`.
 2. On `fsync`, the primary syncs its local disk and asks every replica to confirm in parallel. When `fsync`
    completes depends on the flush policy (`blockvolume --replication-ack`, below).
-3. A replica that misses writes is marked `degraded`. It catches up by itself while the writes it missed are still
-   in the primary's WAL; past that it needs a rebuild, which after v1.1.3 only the dual-lane recovery mode runs.
-   In v1.1.3 a catch-up is refused at its start, so every replica that falls behind is rebuilt, in the default mode
-   by a copy that can leave a wrong image. A rebuild may not finish while the volume takes writes: stop the workload
-   to let it complete. (See the [known limits](#replicated-volumes-preview).)
+3. A degraded replica can catch up while the writes it missed are still in the primary's WAL; past that it needs a
+   rebuild, which only the dual-lane recovery mode runs (see
+   [replacing a replica](docs/releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview)).
+   A rebuild may not finish while the volume takes writes: stop the workload to let it complete. (See the
+   [known limits](#replicated-volumes-preview).)
 4. `blockmaster` gives the primary an epoch. At a failover it raises the epoch and fences the remaining replicas at
    the new one, so they refuse the old primary's writes. A lease does not stop a primary cut off from `blockmaster`.
 
@@ -291,11 +291,15 @@ flowchart LR
    `sw-block ops failover` runs the same fencing round and is refused too. That command (power the old node off
    first, then pass `--confirm-old-node-off`; it needs `--failback-runtime-rpc` and an admin certificate) is how an
    operator moves a volume on a static `--topology`; it refuses a `best-effort` volume.
+6. Promotion also waits when no eligible replica is ready. If the primary is lost after a catch-up invalidated a
+   replica's epoch record but before the catch-up finished, that replica stays not ready (see the
+   [known issue](docs/releases/v1.1.4.md#known-issue-a-replica-whose-catch-up-was-cut-short-can-stay-not-ready-replicated-volumes-preview)).
 
-**What the replicated mode does not have:** snapshots, restore, moves, or a copy in SeaweedFS. A replica behind the
-primary's WAL is rebuilt only in the dual-lane recovery mode after v1.1.3 (in v1.1.3, by a copy that can leave a
-wrong image), and after an unplanned failover the guest must recover
-as after a crash. A rebuild may not finish while the volume takes writes: stop the workload to let it complete.
+**What the replicated mode does not have:** snapshots, restore, moves, or a copy in SeaweedFS. A replica whose missed
+writes are no longer in the primary's WAL can be rebuilt only in dual-lane recovery mode (see
+[replacing a replica](docs/releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview)),
+and after an unplanned failover the guest must recover as after a crash. A rebuild may not finish while the volume
+takes writes: stop the workload to let it complete.
 
 ## Performance
 
@@ -362,13 +366,16 @@ From the v1.1.4 [known issues](docs/releases/v1.1.4.md#known-issues) and the
   guest's last flush may be missing on the new primary (with `best-effort`, flushed writes too). Stop the workload
   and recover as after a crash. Do not configure host multipath across a volume's replica targets. Planned
   switchovers are not affected.
-- A replica that fell behind the primary's WAL needs a rebuild. The default recovery mode refuses it, and the
-  replica stays degraded (`legacy_rebuild_refused`); only `--recovery-mode dual-lane`, set on the primary and its
-  replicas, rebuilds it. A rebuild may not finish while the volume takes writes: stop the workload to let it
-  complete. (In v1.1.3 such a replica was rebuilt by a copy that could leave a wrong image: treat a replica
-  rebuilt under v1.1.3 as suspect.)
-- Under `best-effort`, a dropped connection can leave a replica showing healthy; "`sync-all` refuses writes while
-  any replica is down."
+- A replica catches up while the writes it missed are still in the primary's log. If it needs a rebuild, the
+  default recovery mode keeps it degraded (`legacy_rebuild_refused`). To rebuild it, set `--recovery-mode dual-lane`
+  on the primary and its replicas and follow the
+  [v1.1.4 replacement procedure](docs/releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview).
+  A rebuild may not finish while the volume takes writes: stop the workload to let it complete. Treat replicas
+  rebuilt in v1.1.3 as suspect. v1.1.3 refused catch-up at the start, so a replica that fell behind and needed
+  recovery had to be rebuilt. The default recovery mode used a copy that could leave a wrong image.
+- Under `best-effort`, a dropped connection can leave a replica that missed writes showing healthy. (v1.1.4 fixes a
+  separate race in which an earlier health check could mark a replica healthy after it had been degraded or moved
+  into recovery or divergence.) "`sync-all` refuses writes while any replica is down."
 - "A primary cut off from the block master is not stopped by a lease and may serve stale reads".
 - **Do not use replicated volumes for data you cannot lose.**
 
