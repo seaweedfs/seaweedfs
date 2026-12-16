@@ -98,7 +98,9 @@ can remove a placeholder after a definitive rejection. If a POST might
 still commit, it leaves the entry in place and accounts for the possible
 growth until the usual statistics refresh.
 A single address can still hide multiple Filers. Do not rely on rollback
-during split brain. A skipped or rejected delete can leave an empty file.
+during split brain. Shutdown waits for rollbacks already in progress and
+skips new ones once the drain starts. A skipped or rejected delete can
+leave an empty file.
 
 NFS export, writeback cache and `-ttl` are unsupported. File names that
 contain `\` cannot be written: creating, writing or truncating one fails before
@@ -128,8 +130,11 @@ only if the assigned chunks have no TTL.
 Existing files without this marker, including files uploaded through ordinary
 S3 PUT, need one full publication before they can reuse chunks. A changed
 collection or a copy to new file IDs invalidates the marker. A gateway that
-does not understand the query refuses the request. Disable the option before
-downgrading the gateway.
+does not understand the query refuses both full and partial publications.
+Before downgrading the gateway, stop new writes, successfully sync all
+dirty files, then remount with incremental writes disabled. Keep upgraded
+replication readers while any objects still contain chunks from multiple
+publications.
 
 On the first partial edit to a chunk the mount reads that chunk with a
 single conditional S3 Range GET, streaming the response into encrypted
@@ -147,9 +152,9 @@ mount's upload ID and inode against the Filer and retry without another
 upload. Confirming an earlier upload allows reads to resume while newer
 edits still need a successful sync.
 
-If a write to an existing stage is interrupted, or a required owner lookup
-temporarily fails, the mount keeps earlier edits and records the failed
-range. Retry the entire range in one write on the same open handle. Until
+If a write to an existing stage is interrupted, a required owner lookup
+temporarily fails, or a range GET times out or ends early, the mount
+keeps earlier edits and records the failed range. Retry the entire range in one write on the same open handle. Until
 that succeeds, writes that skip any part of it, flush and fsync return
 `EIO`. A successful read cannot clear this error. Truncating to the start
 of the failed range or earlier explicitly discards it. A resize retaining
