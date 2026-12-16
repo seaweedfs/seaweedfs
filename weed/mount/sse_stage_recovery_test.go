@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"runtime"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func TestIncrementalSSES3PeerChangesWhileDirty(t *testing.T) {
@@ -282,5 +285,54 @@ func TestCSISSEInterruptedWriteBlocksOtherRanges(t *testing.T) {
 	}
 	if data, ok := g.decrypted("/b/pvc1/stage"); !ok || string(data) != "abc" {
 		t.Fatalf("published %q", data)
+	}
+}
+
+func TestIncrementalSSES3RenameDuringRangeRead(t *testing.T) {
+	w, _, g, fh, header, handle := openIncrementalSSES3(t)
+	const eof = 128 << 10
+	if _, st := w.Write(nil, &fuse.WriteIn{InHeader: header, Fh: handle, Offset: eof, Size: 1}, []byte{6}); st != fuse.OK {
+		t.Fatal(st)
+	}
+	const old = "/b/pvc1/peer"
+	g.blockKey, g.block, g.blockHit = old, make(chan struct{}), make(chan struct{}, 1)
+	release := sync.OnceFunc(func() { close(g.block) })
+	defer release()
+	buf := make([]byte, eof+1)
+	read := make(chan fuse.Status, 1)
+	go func() {
+		r, st := w.Read(nil, &fuse.ReadIn{InHeader: header, Fh: handle, Size: uint32(len(buf))}, buf)
+		if st == fuse.OK {
+			r.Done()
+		}
+		read <- st
+	}()
+	select {
+	case <-g.blockHit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing GET at original name")
+	}
+	g.mu.Lock()
+	g.objects["/b/pvc1/moved"] = g.objects[old]
+	delete(g.objects, old)
+	g.mu.Unlock()
+	go w.invalidateOpenFileHandle(meta_cache.EntryInvalidation{Path: fh.FullPath(), RenamedTo: "/buckets/b/pvc1/moved", TsNs: 100})
+	// Queue the rename ahead of the read's lock upgrade. A second shared
+	// lock can only be refused once the exclusive waiter is in line.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		l, ok := w.fhLockTable.TryAcquireLock("probe", fh.fh, util.SharedLock)
+		if !ok {
+			break
+		}
+		w.fhLockTable.ReleaseLock(fh.fh, l)
+		if time.Now().After(deadline) {
+			t.Fatal("rename was not queued")
+		}
+		runtime.Gosched()
+	}
+	release()
+	if st := <-read; st != fuse.OK || !bytes.Equal(buf, append(bytes.Repeat([]byte{5}, eof), 6)) || g.getCalls.Load() != 2 {
+		t.Fatalf("read across rename: %v, GETs %d", st, g.getCalls.Load())
 	}
 }

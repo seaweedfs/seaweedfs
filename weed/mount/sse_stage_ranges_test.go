@@ -88,7 +88,7 @@ func TestIncrementalSSES3Transfer(t *testing.T) {
 					q := r.URL.Query()
 					if q.Get(s3_constants.MountSSES3RangesQuery) != fmt.Sprintf("%d-%d", off, off+tc.sent) ||
 						q.Get(s3_constants.MountSSES3RevisionQuery) != "19" || q.Get(s3_constants.MountSSES3CollectionQuery) != wfs.option.Collection ||
-						r.ContentLength != int64(tc.sent) {
+						r.ContentLength != int64(tc.sent) || r.Header.Get("Content-Encoding") == "aws-chunked" || len(r.TransferEncoding) != 0 {
 						t.Error("wrong publication boundaries, size or CAS guard")
 					}
 					data, err := io.ReadAll(io.LimitReader(r.Body, chunk+1))

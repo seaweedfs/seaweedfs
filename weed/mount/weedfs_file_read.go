@@ -60,13 +60,14 @@ func (wfs *WFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buff []byte) (fuse
 	// shared lock before reconciling and retry at most once.
 	staged := fh.sseStage
 	if err != nil && staged != nil && staged.partial != nil && ctx.Err() == nil && sseRevisionGone(err) {
-		etag := staged.partial.etag
+		etag, path := staged.partial.etag, staged.partial.path
 		fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 		fhActiveLock = fh.wfs.fhLockTable.AcquireLock("reconcileSSERead", fh.fh, util.ExclusiveLock)
 		if wfs.GetHandle(FileHandleId(in.Fh)) != fh {
 			return nil, fuse.EBADF
 		}
-		if fh.sseStage == staged && staged.partial != nil && staged.partial.etag == etag {
+		// A peer rename can change the GET target without changing the ETag.
+		if fh.sseStage == staged && staged.partial != nil && staged.partial.etag == etag && staged.partial.path == path {
 			if st := wfs.recoverCSIReadLocked(ctx, fh, staged); st != fuse.OK {
 				return nil, st
 			}
