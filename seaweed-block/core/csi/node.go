@@ -616,6 +616,11 @@ func (s *NodeServer) stageNVMe(ctx context.Context, req *csipb.NodeStageVolumeRe
 	return &csipb.NodeStageVolumeResponse{}, nil
 }
 
+// ReconcileMountedNVMeVolumes is one pass over every mounted NVMe volume
+// (INV-CSI-NVME-RECONNECT-PASS-INDEPENDENT-001). A volume that is refused or
+// fails is counted, its error is kept, and the pass goes on to the next; only
+// the end of ctx stops it. Each volume has its own deadline, so a kernel that
+// hangs on several can hold one pass that long for each.
 func (s *NodeServer) ReconcileMountedNVMeVolumes(ctx context.Context) (MountedNVMeReconnectResult, error) {
 	if s.mountUtil == nil {
 		return MountedNVMeReconnectResult{}, status.Error(codes.FailedPrecondition, "mount utility is not configured")
@@ -631,14 +636,20 @@ func (s *NodeServer) ReconcileMountedNVMeVolumes(ctx context.Context) (MountedNV
 	s.stagedMu.Unlock()
 
 	var result MountedNVMeReconnectResult
+	var errs []error
 	for _, volumeID := range volumeIDs {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		checked, outcome, err := s.reconcileOneMountedNVMeVolume(ctx, volumeID)
 		if checked {
 			result.Checked++
 		}
 		if err != nil {
 			result.Failed++
-			return result, err
+			errs = append(errs, fmt.Errorf("volume %s: %w", volumeID, err))
+			continue
 		}
 		if outcome.connectedNewPath {
 			result.Reconnected++
@@ -647,7 +658,7 @@ func (s *NodeServer) ReconcileMountedNVMeVolumes(ctx context.Context) (MountedNV
 			result.Pruned++
 		}
 	}
-	return result, nil
+	return result, errors.Join(errs...)
 }
 
 // reconcileOneMountedNVMeVolume reconnects one mounted single-replica NVMe
