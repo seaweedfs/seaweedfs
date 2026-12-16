@@ -105,7 +105,14 @@ systemd and root access.
    address is then `127.0.0.1:18888`.
 
 3. **A disk for the volume's local data.** Each volume keeps its WAL and local copy under
-   `/var/lib/sw-block-volume/<volume>`. That is on the root disk by default; `--durable-root` moves it. To size the
+   `/var/lib/sw-block-volume/<volume>`, its durable root. That is on the root disk by default. Put it on
+   low-latency local storage (NVMe or equivalent): keep the path, and mount that disk there or above it. The shipped
+   unit uses `ProtectSystem=strict` and grants persistent volume storage under its own `StateDirectory`; changing
+   `--durable-root` alone does not grant write access to another disk. Mount the disk before you create the volume:
+   a disk mounted over an existing root hides the local data already there. Guest flush latency depends on
+   the durable root's sync latency when writes need syncing. Snapshots and cuts that sync the store can also take
+   longer on slower storage. See
+   [where to put the durable root](standalone-deployment.md#durable-root-storage). To size the
    host, see [size a host](operator-guide.md#size-a-host). If that directory is on its own mount, order each volume
    unit after it: `sudo systemctl edit sw-blockvolume@<volume>` and add `[Unit]` `RequiresMountsFor=<durable-root>`.
    This orders the unit after the mount; it is not a check that the data filesystem is mounted. A workspace-chunk
@@ -802,7 +809,8 @@ A deleted name is never created again. To delete the restored volume `v2`:
    holder's directory `<durable root>/v2-<id8>` stays on the host, about the volume's size. Remove exactly the
    directory the delete's answer names (`"volume":"v2-<id8>"`), and only while the unit is not running. Set
    `expected_mount` to the mount point configured for the durable filesystem at setup (section 0, step 3). Use `/`
-   only if you configured the volume to use the root filesystem.
+   only if you configured the volume to use the root filesystem (the default of section 0, step 3, and
+   [not the recommended place](standalone-deployment.md#durable-root-storage)).
 
    ```sh
    expected_mount='<configured mount point>'
