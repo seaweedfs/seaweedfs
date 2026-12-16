@@ -169,7 +169,7 @@ blockNodes:
     frontendIP: ""
     frontendNetworkClass: management_lan
     dataPort: 19101
-    ctrlPort: 19102
+    controlPort: 19102
     poolID: pool-a
     totalBytes: 1073741824
     freeBytes: 1073741824

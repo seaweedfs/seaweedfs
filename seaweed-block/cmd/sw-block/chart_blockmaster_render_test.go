@@ -85,6 +85,18 @@ func renderChartText(t *testing.T, name string, edit func(values map[string]any)
 		}
 		return r.IsZero()
 	}
+	toInt := func(v any) int {
+		switch x := v.(type) {
+		case int:
+			return x
+		case float64:
+			return int(x)
+		case string:
+			n, _ := strconv.Atoi(x)
+			return n
+		}
+		return 0
+	}
 	var tp *template.Template
 	funcs := template.FuncMap{
 		"fail": func(msg string) (string, error) { return "", &templateFail{msg} },
@@ -133,10 +145,21 @@ func renderChartText(t *testing.T, name string, edit func(values map[string]any)
 			}
 			return running
 		},
-		"clean":      path.Clean,
-		"base":       path.Base,
-		"dir":        path.Dir,
-		"replace":    func(old, new, s string) string { return strings.ReplaceAll(s, old, new) },
+		"clean":   path.Clean,
+		"base":    path.Base,
+		"dir":     path.Dir,
+		"replace": func(old, new, s string) string { return strings.ReplaceAll(s, old, new) },
+		"required": func(msg string, v any) (any, error) {
+			if empty(v) {
+				return nil, &templateFail{msg}
+			}
+			return v, nil
+		},
+		"add": func(a, b any) int { return toInt(a) + toInt(b) },
+		"hasKey": func(m map[string]any, k string) bool {
+			_, ok := m[k]
+			return ok
+		},
 		"hasPrefix":  func(prefix, s string) bool { return strings.HasPrefix(s, prefix) },
 		"trimSuffix": func(suffix, s string) string { return strings.TrimSuffix(s, suffix) },
 		"trunc": func(n int, s string) string {
