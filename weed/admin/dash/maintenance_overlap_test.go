@@ -62,6 +62,17 @@ func TestScriptAppliedCommandsAcrossWork(t *testing.T) {
 	if got := scriptAppliedCommands("volume.balance\nec.encode -quietFor=soon"); len(got) != 0 {
 		t.Errorf("dry-run and rejected commands counted: %v", got)
 	}
+	for script, want := range map[string]bool{
+		"volume.tier.move -fromDiskType=hdd -toDiskType=cold -apply":   true,
+		"volume.tier.move -fromDiskType=hdd -toDiskType=cold -force":   true,
+		"volume.tier.move -fromDiskType=hdd -toDiskType=cold":          false,
+		"volume.tier.move -readQuietFor=soon -toDiskType=cold -apply":  false,
+		"volume.tier.move -toDiskType=cold -apply -force=false -apply": false,
+	} {
+		if got := scriptAppliedCommands(script)["volume.tier.move"]; got != want {
+			t.Errorf("scriptAppliedCommands(%q) has volume.tier.move = %v, want %v", script, got, want)
+		}
+	}
 }
 
 func TestMaintenanceOverlaps(t *testing.T) {
@@ -95,6 +106,11 @@ func TestMaintenanceOverlaps(t *testing.T) {
 			{Work: "volume balance", Runners: []string{"plugin volume_balance job", "admin_script job running volume.balance"}},
 			{Work: "vacuum", Runners: []string{"plugin vacuum job", "admin_script job running volume.vacuum"}},
 		}},
+		{"tier move job and script", maintenanceRunnerState{
+			PluginEnabled:      map[string]bool{"volume_tier_move": true, "admin_script": true},
+			AdminScriptEnabled: true,
+			AdminScript:        "volume.tier.move -fromDiskType=hdd -toDiskType=cold -apply",
+		}, []MaintenanceOverlap{{Work: "tier move", Runners: []string{"plugin volume_tier_move job", "admin_script job running volume.tier.move"}}}},
 		{"legacy and plugin encoding", maintenanceRunnerState{
 			PluginEnabled: map[string]bool{"erasure_coding": true},
 			LegacyEnabled: map[types.TaskType]bool{types.TaskTypeErasureCoding: true},

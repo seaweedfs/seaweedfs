@@ -30,13 +30,12 @@ func TestAdminScriptShellOptionsAuthenticateFilerCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := NewAdminScriptHandler(nil)
-	options, err := h.buildAdminScriptShellOptions(&plugin_pb.ClusterContext{
+	options, err := buildShellOptions(&plugin_pb.ClusterContext{
 		MasterGrpcAddresses: []string{"master:19333"},
 		FilerAddresses:      []string{"filer:8888.18890"},
-	})
+	}, nil)
 	if err != nil {
-		t.Fatalf("buildAdminScriptShellOptions returned err = %v", err)
+		t.Fatalf("buildShellOptions returned err = %v", err)
 	}
 	if options.FilerTokenSource == nil {
 		t.Fatal("admin script shell options carry no filer token source")
@@ -52,13 +51,12 @@ func TestAdminScriptFilerAddressKeepsGrpcPortOffConvention(t *testing.T) {
 	// shell derives the gRPC port from FilerAddress via ToGrpcAddress(); it must
 	// land on the real gRPC port even when that port is off the httpPort+10000
 	// convention, not double the offset into a non-existent filer:28890.
-	h := NewAdminScriptHandler(nil)
-	options, err := h.buildAdminScriptShellOptions(&plugin_pb.ClusterContext{
+	options, err := buildShellOptions(&plugin_pb.ClusterContext{
 		MasterGrpcAddresses: []string{"master:19333"},
 		FilerAddresses:      []string{"filer:8888.18890"},
-	})
+	}, nil)
 	if err != nil {
-		t.Fatalf("buildAdminScriptShellOptions returned err = %v", err)
+		t.Fatalf("buildShellOptions returned err = %v", err)
 	}
 	if grpc := options.FilerAddress.ToGrpcAddress(); grpc != "filer:18890" {
 		t.Fatalf("filer gRPC address = %q, want filer:18890 (not filer:28890)", grpc)
@@ -69,10 +67,9 @@ func TestAdminScriptFilerAddressKeepsGrpcPortOffConvention(t *testing.T) {
 }
 
 func TestAdminScriptShellOptionsRequireMasters(t *testing.T) {
-	h := NewAdminScriptHandler(nil)
-	if _, err := h.buildAdminScriptShellOptions(&plugin_pb.ClusterContext{
+	if _, err := buildShellOptions(&plugin_pb.ClusterContext{
 		FilerAddresses: []string{"filer:8888.18890"},
-	}); err == nil {
+	}, nil); err == nil {
 		t.Fatalf("expected error when master addresses are missing")
 	}
 }
