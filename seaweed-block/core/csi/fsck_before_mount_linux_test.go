@@ -33,9 +33,12 @@ func TestStagingChecksAnExistingFilesystemBeforeMount(t *testing.T) {
 				}
 			}
 			script("blkid", `echo '/dev/x: TYPE="ext4"'`)
-			script("fsck.ext4", `echo "fsck.ext4 $*" >> `+logf+`; exit `+tc.fsckExit)
-			script("mount", `echo "mount $*" >> `+logf)
-			script("mkfs.ext4", `echo "mkfs.ext4 $*" >> `+logf)
+			// The calls log reaches the stubs through the environment and is
+			// quoted, so a temp path with spaces still works.
+			t.Setenv("CALLS_LOG", logf)
+			script("fsck.ext4", `echo "fsck.ext4 $*" >> "$CALLS_LOG"; exit `+tc.fsckExit)
+			script("mount", `echo "mount $*" >> "$CALLS_LOG"`)
+			script("mkfs.ext4", `echo "mkfs.ext4 $*" >> "$CALLS_LOG"`)
 			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 
 			err := (&realMountUtil{}).FormatAndMount(context.Background(), "/dev/x", t.TempDir(), "ext4")
