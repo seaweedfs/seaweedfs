@@ -675,12 +675,16 @@ holders (such as a device-mapper layer). Retry only after it prints
 
 ```bash
 N=${DEV#/dev/} && m=$(cat "/sys/block/$N/dev") && H=$(ls -A "/sys/block/$N/holders") && [ -z "$H" ] &&
-  ! compgen -G "/sys/block/$N/$N*" >/dev/null && MI=$(cat /proc/self/mountinfo) &&
+  E=$(ls -A "/sys/block/$N") && printf '%s\n' "$E" | awk -v n="$N" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
+  MI=$(cat /proc/self/mountinfo) &&
   printf '%s\n' "$MI" | awk -v m="$m" '$5 == "/mnt/v1" || $3 == m {f=1} END {exit (f ? 1 : 0)}' && echo 'nothing mounted'
 ```
 
 Then fix the cause and run only the disconnect or logout, then the stop (for NVMe, in the same shell:
 `sudo nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] && sudo /usr/local/bin/sw-block volume stop v1`).
+If the disconnect succeeded but `nqn_left` then stopped (a subsystem record could not be read), the device may be
+gone: do not run the mount check. Resolve the read error and run only
+`L=$(nqn_left) && [ "$L" = no ] && sudo /usr/local/bin/sw-block volume stop v1`.
 
 If only `volume stop` failed (the line runs it only after the unmount and the disconnect or logout succeeded), the
 device may already be gone, so this check does not apply. Do not reattach the volume to check it. Read the stop's
@@ -1821,7 +1825,9 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
    only after it prints `detached` (the disconnect can exit 0 without removing a controller). If the unmount
    succeeded but the disconnect did not, set `DEV` to this volume's device as in section 3 and run section 4's
    mount check (it must print `nothing mounted`), fix the cause and run only
-   `nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] && echo detached`. Leave the holder running.
+   `nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] && echo detached`. If the disconnect succeeded but
+   `nqn_left` stopped on a record it could not read, do not run the mount check: resolve the read error and run
+   only `L=$(nqn_left) && [ "$L" = no ] && echo detached`. Leave the holder running.
 2. **On A**, read the current replica `R` and epoch `E`, then seal. Copy the returned sealed HEAD generation `G`:
 
    ```sh

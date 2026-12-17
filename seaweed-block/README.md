@@ -168,7 +168,8 @@ echo "${DEVS[@]}"
   read -r SECTORS < "/sys/block/$N/size" && [ "$SECTORS" = 524288 ] &&            # 256 MiB in 512-byte sectors
   read -r MODEL < "/sys/block/$N/device/model" && [ "$MODEL" = 'SeaweedFS V3 BlockVol' ] &&
   HOLDERS=$(ls -A "/sys/block/$N/holders") && [ -z "$HOLDERS" ] &&
-  ! compgen -G "/sys/block/$N/${N}p*" >/dev/null &&                                # no partitions
+  E=$(ls -A "/sys/block/$N") &&                                                    # no partitions:
+  printf '%s\n' "$E" | awk -v n="$N" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
   read -r MAJMIN < "/sys/block/$N/dev" && MI=$(cat /proc/self/mountinfo) &&            # mounts by device number
   printf '%s\n' "$MI" | awk -v m="$MAJMIN" '$3 == m {f=1} END {exit (f ? 1 : 0)}' &&
   SIG=$(sudo wipefs -- "$DEV") && [ -z "$SIG" ] && sudo mkfs.ext4 "$DEV" &&
@@ -221,12 +222,17 @@ table was read and shows neither `/mnt/v1` nor the device, under any path:
 
 ```bash
 N=${DEV#/dev/} && m=$(cat "/sys/block/$N/dev") && H=$(ls -A "/sys/block/$N/holders") && [ -z "$H" ] &&
-  ! compgen -G "/sys/block/$N/$N*" >/dev/null && MI=$(cat /proc/self/mountinfo) &&
+  E=$(ls -A "/sys/block/$N") && printf '%s\n' "$E" | awk -v n="$N" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
+  MI=$(cat /proc/self/mountinfo) &&
   printf '%s\n' "$MI" | awk -v m="$m" '$5 == "/mnt/v1" || $3 == m {f=1} END {exit (f ? 1 : 0)}' && echo 'nothing mounted'
 ```
 
 Then fix the cause and run only `sudo nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] && echo detached`
 in the same shell. Never disconnect a disk that is still mounted.
+
+If the disconnect succeeded but the check after it stopped (a subsystem record could not be read), the device may
+be gone: do not run the mount check. Resolve the read error and run only `L=$(nqn_left) && [ "$L" = no ] && echo
+detached` in the same shell.
 
 The data stays in `./swb-mini`. `mini` prints the `--reuse` command that starts the same trial again.
 
