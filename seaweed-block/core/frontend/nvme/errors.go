@@ -27,6 +27,8 @@ const (
 	SCAbortedCmdFencing    uint8 = 0x05
 	SCInternalError        uint8 = 0x06
 	SCCommandAbort         uint8 = 0x07
+	// SCInvalidNamespaceOrFormat: an NSID above the number of namespaces.
+	SCInvalidNamespaceOrFormat uint8 = 0x0B
 	SCNamespaceNotReady    uint8 = 0x82
 	SCLBAOutOfRange        uint8 = 0x80
 	SCCapacityExceeded     uint8 = 0x81
@@ -49,8 +51,11 @@ const (
 	// outstanding AER supported), so a second AER while one is
 	// parked gets this code. NVMe 1.3 §5.2.
 	SCAsyncEventRequestLimitExceeded uint8 = 0x05
-	// SCFeatureNotChangeable (SCT=1): Set Features for a value that is fixed.
-	SCFeatureNotChangeable uint8 = 0x0E
+	// Set Features refusals: a feature with no saveable value, a value that
+	// is fixed, and a namespace named for a feature of the controller.
+	SCFeatureNotSaveable          uint8 = 0x0D
+	SCFeatureNotChangeable        uint8 = 0x0E
+	SCFeatureNotNamespaceSpecific uint8 = 0x0F
 )
 
 // NVMe Status Codes within SCTPathRelated. These are the
