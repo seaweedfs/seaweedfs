@@ -52,6 +52,38 @@ func TestSTSActionMatchesStatementResource(t *testing.T) {
 	}
 }
 
+// The caller picks the RoleArn spelling, and every spelling resolves to the
+// same role, so a Deny on an sts: action does not depend on its Resource.
+func TestSTSActionDenyIgnoresRoleArnSpelling(t *testing.T) {
+	engine := newMemoryPolicyEngine(t)
+	doc := &PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []Statement{{
+			Effect:   "Deny",
+			Action:   []string{"sts:AssumeRole"},
+			Resource: []string{"arn:aws:iam::000000000000:role/Admin"},
+		}},
+	}
+	for _, roleArn := range []string{
+		"arn:aws:iam::000000000000:role/Admin",
+		"arn:aws:iam::role/Admin",
+		"arn:aws:iam::111111111111:role/Admin",
+	} {
+		res, err := engine.EvaluatePolicyDocument(context.Background(), &EvaluationContext{
+			Principal:      "arn:aws:iam::000000000000:user/alice",
+			Action:         "sts:AssumeRole",
+			Resource:       roleArn,
+			RequestContext: map[string]interface{}{},
+		}, "identity-policy", doc, EffectAllow)
+		if err != nil {
+			t.Fatalf("evaluate: %v", err)
+		}
+		if res.Effect != EffectDeny {
+			t.Errorf("%s got %s", roleArn, res.Effect)
+		}
+	}
+}
+
 // A trust policy statement names principals, not resources; a Resource on it
 // does not stop it from matching the role being assumed.
 func TestTrustPolicyStatementIgnoresResource(t *testing.T) {
