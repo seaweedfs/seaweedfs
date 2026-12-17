@@ -89,9 +89,8 @@ func TestStreamCopyChunkRangeFallsBackToNextReplica(t *testing.T) {
 		http.Error(w, "disk error", http.StatusInternalServerError)
 	}))
 	defer failing.Close()
-	down := httptest.NewServer(http.NotFoundHandler())
-	downURL := down.URL
-	down.Close()
+	// a closed server's port can be handed to a later test server
+	downURL := "http://127.0.0.1:1"
 	short := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", fmt.Sprint(len(payload)/2))
 		_, _ = w.Write(payload[:len(payload)/2])
