@@ -1883,3 +1883,131 @@ func TestMoveEntryReconcilesMovedContent(t *testing.T) {
 		t.Fatalf("the moved entry must carry the rename's content, got %+v", updated)
 	}
 }
+
+// With the source's chunks read through its filer, its volume servers are out
+// of reach: here they advertise an address only good on the source host. An
+// update of a manifested file must resolve the manifests the same way, or the
+// event fails on every replay and the sync never gets past it.
+func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
+	prevRetryWaitTime := util.RetryWaitTime
+	util.RetryWaitTime = 2 * time.Second // one retry; the loop needs more than its first wait to run
+	t.Cleanup(func() { util.RetryWaitTime = prevRetryWaitTime })
+
+	packed := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 10}, {FileId: "5,02637037d6", Offset: 10, Size: 10}}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proxied atomic.Int32
+	sourceHttp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		w.Write(manifest)
+	}))
+	defer sourceHttp.Close()
+
+	entry := func(mtime int64, chunk *filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileSize: 20}, Chunks: []*filer_pb.FileChunk{chunk}}
+	}
+	before := entry(100, &filer_pb.FileChunk{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true})
+	after := entry(200, &filer_pb.FileChunk{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true})
+	existing := entry(100, &filer_pb.FileChunk{FileId: "7,04637037d6", SourceFileId: "6,03637037d6", Size: 20, IsChunkManifest: true})
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, &sourceFilerServer{entry: after, volumeUrl: "127.0.0.1:1", resolvable: []string{"6"}})
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	filerSrc := &source.FilerSource{}
+	if err := filerSrc.DoInitialize(strings.TrimPrefix(sourceHttp.URL, "http://"), listener.Addr().String(), "/src", true); err != nil {
+		t.Fatal(err)
+	}
+	filerSrc.SetGrpcDialOption(grpc.WithTransportCredentials(insecure.NewCredentials()))
+
+	dst, dstAddr := startRecordingFiler(t, existing)
+	fs := &FilerSink{
+		filerSource:    filerSrc,
+		dir:            "/dst",
+		grpcAddress:    dstAddr,
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		executor:       util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+	if _, err := fs.UpdateEntry("/dst/x.bin", before, "", after, true, nil); err != nil {
+		t.Fatalf("the manifest is readable through the source filer: %v", err)
+	}
+	if proxied.Load() == 0 {
+		t.Error("the manifest was not read through the source filer")
+	}
+	updated := dst.lastUpdate.Load()
+	if updated == nil || updated.Attributes.Mtime != 200 || len(updated.GetChunks()) != 1 || updated.GetChunks()[0].FileId != "7,04637037d6" {
+		t.Fatalf("the destination must keep its copy and take the new attributes, got %+v", updated)
+	}
+}
+
+// An update that replaced the old entry's manifests leaves them to be deleted at
+// the source, so replaying it later finds them gone. The incoming entry is the
+// live one and complete: copy it whole instead of failing on every replay.
+func TestUpdateEntryCopiesWholeWhenOldManifestIsGone(t *testing.T) {
+	prevRetryWaitTime := util.RetryWaitTime
+	util.RetryWaitTime = 2 * time.Second // one retry; the loop needs more than its first wait to run
+	t.Cleanup(func() { util.RetryWaitTime = prevRetryWaitTime })
+
+	var proxied atomic.Int32
+	sourceHttp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		if strings.Contains(r.URL.RawQuery, "03637037d6") {
+			http.NotFound(w, r)
+			return
+		}
+		t.Errorf("unexpected read of %s", r.URL)
+	}))
+	defer sourceHttp.Close()
+
+	entry := func(mtime int64, chunk *filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileSize: 20}, Chunks: []*filer_pb.FileChunk{chunk}}
+	}
+	before := entry(100, &filer_pb.FileChunk{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true})
+	after := entry(200, nil)
+	after.Chunks, after.Content, after.Attributes.FileSize = nil, []byte("rewritten"), 9
+	existing := entry(100, &filer_pb.FileChunk{FileId: "7,04637037d6", SourceFileId: "6,03637037d6", Size: 20, IsChunkManifest: true})
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(server, &sourceFilerServer{entry: after, volumeUrl: "127.0.0.1:1", resolvable: []string{"6"}})
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	filerSrc := &source.FilerSource{}
+	if err := filerSrc.DoInitialize(strings.TrimPrefix(sourceHttp.URL, "http://"), listener.Addr().String(), "/src", true); err != nil {
+		t.Fatal(err)
+	}
+	filerSrc.SetGrpcDialOption(grpc.WithTransportCredentials(insecure.NewCredentials()))
+
+	dst, dstAddr := startRecordingFiler(t, existing)
+	fs := &FilerSink{
+		filerSource:    filerSrc,
+		dir:            "/dst",
+		grpcAddress:    dstAddr,
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		executor:       util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+
+	if _, err := fs.UpdateEntry("/dst/x.bin", before, "", after, true, nil); err != nil {
+		t.Fatalf("the incoming entry is complete without the old manifest: %v", err)
+	}
+	if proxied.Load() == 0 {
+		t.Error("the old manifest was not looked for through the source filer")
+	}
+	updated := dst.lastUpdate.Load()
+	if updated == nil || string(updated.Content) != "rewritten" || len(updated.GetChunks()) != 0 {
+		t.Fatalf("the destination must hold the incoming entry alone, got %+v", updated)
+	}
+}
