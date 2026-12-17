@@ -22,9 +22,9 @@ writing guest:
    v1.1.3 the write failed at once. With three replicas and `sync-quorum`, one left-out replica plus one more fault
    loses the quorum; one failover can be enough.
 3. **`sync-all` refuses writes while any replica is down.**
-4. **No path failover.** A target that is no longer the primary answers with a status the guest does not retry, so
-   the guest is started again on the new primary. No path failover in a standalone setup or the default Kubernetes
-   install. From v1.1.4 the CSI driver, the chart and `sw-block ops generate-helm-values` refuse host multipath and
+4. **No path failover.** A guest on one target has no replica path to switch to. When an NVMe/TCP target returns a
+   stale-primary completion, it sets Do Not Retry. After failover, restart the guest on the
+   new primary. No path failover in a standalone setup or the default Kubernetes install. From v1.1.4 the CSI driver, the chart and `sw-block ops generate-helm-values` refuse host multipath and
    the mounted NVMe reconnect for replicated volumes ([capabilities](capabilities.md)); planned mounted moves return
    in v1.2.
 5. **Under `best-effort`, a replica can fall behind while it shows `healthy`.** A `best-effort` write waits for no
