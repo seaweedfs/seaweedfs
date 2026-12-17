@@ -2,6 +2,9 @@ package s3api
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"net/http"
@@ -301,9 +304,18 @@ func TestVersionedConditionalDeleteRechecksInDeleteTransaction(t *testing.T) {
 
 				code := http.StatusNoContent
 				if tc.batch {
-					r := httptest.NewRequest(http.MethodPost, "/b?delete", nil)
-					if _, errCode := s3a.deleteVersionedObject(r, "b", "k", "", state, tc.ifMatch); errCode != s3err.ErrNone {
-						code = s3err.GetAPIError(errCode).HTTPStatusCode
+					body := `<Delete><Object><Key>k</Key><ETag>` + tc.ifMatch + `</ETag></Object></Delete>`
+					r := httptest.NewRequest(http.MethodPost, "/b?delete", strings.NewReader(body))
+					sum := md5.Sum([]byte(body))
+					r.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(sum[:]))
+					w := httptest.NewRecorder()
+					s3a.DeleteMultipleObjectsHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b"}))
+					require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+					var result DeleteObjectsResponse
+					require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &result))
+					if len(result.Errors) > 0 {
+						require.Equal(t, "PreconditionFailed", result.Errors[0].Code)
+						code = http.StatusPreconditionFailed
 					}
 				} else {
 					r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
