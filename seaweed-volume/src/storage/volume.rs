@@ -6115,6 +6115,7 @@ impl Volume {
             }
             return Err(e);
         }
+        let landed_at = self.io_errors.mark();
 
         // Update lastAppendAtNs (matches Go L352: v.lastAppendAtNs = appendAtNs)
         io.last_append_at_ns = append_at_ns;
@@ -6128,7 +6129,7 @@ impl Volume {
             nm.put(needle_id, offset, size)?;
         }
         if self.maybe_checkpoint_index(&mut io, false) {
-            self.check_read_write_error(None);
+            self.io_errors.record_success_at(landed_at);
         }
 
         Ok(())
