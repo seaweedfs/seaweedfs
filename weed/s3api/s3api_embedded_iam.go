@@ -2706,7 +2706,7 @@ func iamTargetUserName(action string, r *http.Request) string {
 // denies it. With selfServiceRequiresGrant set they need the
 // iam:<Action> grant as AWS requires, authorized against the target user's
 // ARN (the caller's own when UserName is empty), so a policy can confine it
-// to the caller's own keys.
+// to the caller's own keys. Session callers always need that grant.
 func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identity *Identity, action, targetUserName string) s3err.ErrorCode {
 	// The anonymous identity has no user of its own, so every self-service
 	// action it names would run against someone else's.
@@ -2720,7 +2720,7 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	if iamRequiresSelfTarget(action) && targetUserName != "" {
 		resource = fmt.Sprintf("arn:aws:iam:::user/%s", targetUserName)
 	}
-	if iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) {
+	if iamRequiresAdminForOthers(action) && (iam.selfServiceRequiresGrant || hasSessionToken(r)) {
 		target := targetUserName
 		if target == "" {
 			target = identity.Name

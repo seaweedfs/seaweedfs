@@ -265,6 +265,24 @@ func TestAuthorizeIamActionSelfServiceExcludesSessionCallers(t *testing.T) {
 	}
 }
 
+// A session caller's grant scoped to its own user ARN covers its self-service
+// actions, as it does with selfServiceRequiresGrant set.
+func TestAuthorizeIamActionSelfServiceSessionScopedGrant(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	require.NoError(t, iam.PutPolicy("OwnKeysPolicy", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:CreateAccessKey"],"Resource":["arn:aws:iam:::user/fed_user"]}]}`))
+	caller := &Identity{Name: "fed_user", PolicyNames: []string{"OwnKeysPolicy"}}
+	newRequest := func() *http.Request {
+		r := iamPostRequest("")
+		r.Header.Set("X-Amz-Security-Token", "token")
+		return r
+	}
+
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(newRequest(), caller, "CreateAccessKey", ""))
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(newRequest(), caller, "CreateAccessKey", "fed_user"))
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(newRequest(), caller, "CreateAccessKey", "someone_else"))
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(newRequest(), caller, "DeleteAccessKey", ""))
+}
+
 func denyOwnKeysPolicy(resource string) string {
 	return `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["iam:CreateAccessKey","iam:DeleteAccessKey","iam:UpdateAccessKey","iam:ListAccessKeys","iam:GetUser"],"Resource":["` + resource + `"]}]}`
 }
