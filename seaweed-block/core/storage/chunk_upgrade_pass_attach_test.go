@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"context"
 	"crypto/sha256"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,14 +49,32 @@ func TestV11UncleanUpgradeLeavesNoUnknownAfterThePass(t *testing.T) {
 	f.seedHead(t, head, syncedPos(s), 1)
 	cfg := ctConfig(2)
 	cfg.Bitmap = nil // and no CleanStop: an unclean stop
+	// The control samples chunk 1 before the pass compares anything: the
+	// pass is held at its first compare (the hook runs before any read or
+	// state change, and the pass compares one chunk at a time) until the
+	// control has read U. Without the hold, a fast pass legitimately turns
+	// chunk 1 from U to HP (it equals HEAD) before the sample.
+	release := make(chan struct{})
+	var once sync.Once
+	open := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(open)
+	oldHook := upgradeCompareTestHook
+	upgradeCompareTestHook = func(ctx context.Context, _ uint64) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+	t.Cleanup(func() { upgradeCompareTestHook = oldHook })
 	l := mustAttach(t, s, f, cfg).(*chunkLayerImpl)
 	// A slow scheduler between the attach and the sample (as on a loaded
-	// runner): the pass may run first, which the control must not depend on.
+	// runner): with the pass held, the sample still sees U.
 	time.Sleep(300 * time.Millisecond)
 
 	if k := shadowKind(l, 1); k != chunkkernel.Unknown {
 		t.Fatalf("the control needs an upgrade without a seed: chunk 1 opened %s, want U", k)
 	}
+	open()
 	bound := 20 * time.Second
 	for deadline := time.Now().Add(bound); ; time.Sleep(50 * time.Millisecond) {
 		var unknown []uint64
