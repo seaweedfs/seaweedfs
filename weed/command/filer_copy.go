@@ -470,23 +470,7 @@ func (worker *FileCopyWorker) uploadFileInChunks(task FileCopyTask, f *os.File, 
 		return cmp.Compare(a.Offset, b.Offset)
 	})
 
-	if uploadError != nil {
-		var fileIds []string
-		for _, chunk := range chunks {
-			fileIds = append(fileIds, chunk.FileId)
-		}
-		if len(worker.options.masters) == 0 {
-			return fmt.Errorf("upload data %v: %w (cleanup skipped: no masters configured)", fileName, uploadError)
-		}
-		operation.DeleteFileIds(func(_ context.Context) pb.ServerAddress {
-			return pb.ServerAddress(worker.options.masters[0])
-		}, false, worker.options.grpcDialOption, fileIds)
-		return uploadError
-	}
-
-	// A fold that fails midway aborts the copy, so the blobs its earlier
-	// batches wrote go the same way as the chunks of a failed upload.
-	deleteManifestChunks := func(saved []*filer_pb.FileChunk) {
+	deleteChunks := func(saved []*filer_pb.FileChunk) {
 		if len(worker.options.masters) == 0 {
 			return
 		}
@@ -499,7 +483,15 @@ func (worker *FileCopyWorker) uploadFileInChunks(task FileCopyTask, f *os.File, 
 		}, false, worker.options.grpcDialOption, fileIds)
 	}
 
-	manifestedChunks, manifestErr := filer.MaybeManifestize(worker.saveDataAsChunk, deleteManifestChunks, chunks)
+	if uploadError != nil {
+		if len(worker.options.masters) == 0 {
+			return fmt.Errorf("upload data %v: %w (cleanup skipped: no masters configured)", fileName, uploadError)
+		}
+		deleteChunks(chunks)
+		return uploadError
+	}
+
+	manifestedChunks, manifestErr := manifestizeCopyChunks(worker.saveDataAsChunk, deleteChunks, chunks)
 	if manifestErr != nil {
 		return fmt.Errorf("create manifest: %w", manifestErr)
 	}
@@ -534,6 +526,17 @@ func (worker *FileCopyWorker) uploadFileInChunks(task FileCopyTask, f *os.File, 
 	fmt.Printf("copied %s => http://%s%s%s\n", f.Name(), worker.filerAddress.ToHttpAddress(), task.destinationUrlPath, fileName)
 
 	return nil
+}
+
+func manifestizeCopyChunks(save filer.SaveDataAsChunkFunctionType, deleteChunks func([]*filer_pb.FileChunk), chunks []*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
+	manifested, err := filer.MaybeManifestize(save, deleteChunks, chunks)
+	if err != nil {
+		// MaybeManifestize rolls back its own manifests. CreateEntry has not
+		// been attempted yet, so the copy still owns all the data chunks.
+		deleteChunks(chunks)
+		return nil, err
+	}
+	return manifested, nil
 }
 
 func detectMimeType(f *os.File) string {

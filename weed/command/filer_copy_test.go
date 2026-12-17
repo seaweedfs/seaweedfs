@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -23,6 +24,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -348,5 +350,44 @@ func TestUploadFileInChunksStoresChunksInOffsetOrder(t *testing.T) {
 		if want := base64.StdEncoding.EncodeToString(sum[:]); c.ETag != want {
 			t.Fatalf("chunk %d ETag = %q, want the md5 of its data %q", i, c.ETag, want)
 		}
+	}
+}
+
+func TestManifestizeCopyChunksCleanup(t *testing.T) {
+	// Two contiguous batches let the second save fail after the first succeeded.
+	chunks := make([]*filer_pb.FileChunk, 2*filer.SmallChunkManifestBatch)
+	for i := range chunks {
+		chunks[i] = &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%x00000001", i+1), Offset: int64(i), Size: 1}
+	}
+	for _, failOn := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("failOn=%d", failOn), func(t *testing.T) {
+			saveErr := errors.New("manifest save failed")
+			saves := 0
+			var saved, deleted []*filer_pb.FileChunk
+			save := func(io.Reader, string, int64, int64, uint64) (*filer_pb.FileChunk, error) {
+				saves++
+				if saves == failOn {
+					return nil, saveErr
+				}
+				m := &filer_pb.FileChunk{FileId: fmt.Sprintf("2,%x00000001", saves)}
+				saved = append(saved, m)
+				return m, nil
+			}
+			cleanup := func(batch []*filer_pb.FileChunk) { deleted = append(deleted, batch...) }
+			result, err := manifestizeCopyChunks(save, cleanup, chunks)
+			if failOn == 0 {
+				if err != nil || len(result) != 2 || len(deleted) != 0 {
+					t.Fatalf("successful copy: %d manifests, %d deletes, err %v", len(result), len(deleted), err)
+				}
+				return
+			}
+			if !errors.Is(err, saveErr) {
+				t.Fatalf("expected manifest save failure, got %v", err)
+			}
+			want := append(saved, chunks...)
+			if !slices.Equal(deleted, want) {
+				t.Fatalf("expected cleanup of %d manifests and %d data chunks, got %d deletes", len(saved), len(chunks), len(deleted))
+			}
+		})
 	}
 }
