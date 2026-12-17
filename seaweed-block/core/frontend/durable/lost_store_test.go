@@ -102,3 +102,59 @@ func TestAMustExistOpenNeverRecreatesADisappearedStore(t *testing.T) {
 		t.Fatalf("a refused must-exist open created files: %v %v", entries, err)
 	}
 }
+
+// The recorded-store comparison precedes the WAL-fault refusal, from the
+// store's immutable UUID only. A faulted store that IS the recorded one still
+// gets the fault refusal (the comparison matches and changes nothing); a
+// faulted store that is NOT the recorded one is lost (a reboot or a clear can
+// never bring its data back); and a store whose slots do not decode keeps the
+// fault refusal first, whatever the record says.
+func TestTheRecordedStoreComparisonPrecedesTheFaultRefusal(t *testing.T) {
+	root, markers := t.TempDir(), t.TempDir()
+	provider := func(expect storage.StoreID) *DurableProvider {
+		t.Helper()
+		p, err := NewDurableProvider(ProviderConfig{Impl: ImplWALStore, StorageRoot: root, NumBlocks: 64, BlockSize: 4096,
+			ExpectStoreID: expect, FaultMarkerDir: markers}, lostStoreView{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		return p
+	}
+	creating := provider(storage.StoreID{})
+	s, err := creating.EnsureStorage("v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorded := storage.StoreIDOf(s)
+	path := creating.volumePath("v1")
+	if err := creating.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(storage.FaultMarkerPath(markers, path), []byte(`{"version":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := provider(recorded).EnsureStorage("v1"); !errors.Is(err, storage.ErrFaultMarked) || errors.Is(err, ErrLostStore) {
+		t.Fatalf("the faulted RECORDED store: %v; want the fault refusal, not ErrLostStore", err)
+	}
+	other := recorded
+	other[0] ^= 0xff
+	if _, err := provider(other).EnsureStorage("v1"); !errors.Is(err, ErrLostStore) {
+		t.Fatalf("a faulted store that is not the recorded one: %v; want ErrLostStore", err)
+	}
+
+	// Both slots unreadable: no UUID can be read, so the fault refusal stays
+	// first even under a record naming another store.
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(make([]byte, 8192), 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := provider(other).EnsureStorage("v1"); errors.Is(err, ErrLostStore) || err == nil {
+		t.Fatalf("a faulted store with no decodable slot: %v; want the fault refusal, never ErrLostStore", err)
+	}
+}

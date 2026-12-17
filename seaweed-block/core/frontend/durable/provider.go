@@ -1101,7 +1101,13 @@ func (p *DurableProvider) openExisting(volumeID, path string, impl ImplName) (*v
 		if p.testWALStoreFactory != nil {
 			ws, err = p.testWALStoreFactory(path, false)
 		} else {
-			ws, err = storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{RecoveryProgress: p.cfg.RecoveryProgress, FaultMarkerDir: p.cfg.FaultMarkerDir, FailStop: p.cfg.FailStop})
+			ws, err = storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{RecoveryProgress: p.cfg.RecoveryProgress, FaultMarkerDir: p.cfg.FaultMarkerDir, FailStop: p.cfg.FailStop,
+				ExpectStoreID: p.cfg.ExpectStoreID})
+		}
+		if errors.Is(err, storage.ErrStoreNotRecorded) {
+			// Checked on the locked descriptor before the fault guards: a
+			// store that is not the recorded one is lost, whatever its marks.
+			return nil, fmt.Errorf("%w: %s: %v: it was re-created, and its data is not here", ErrLostStore, path, err)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("durable: OpenWALStore %s: %w", path, err)

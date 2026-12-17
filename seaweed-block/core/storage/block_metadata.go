@@ -65,6 +65,12 @@ type WALStoreOptions struct {
 	// restart would serve the failed pages from the page cache, so the process
 	// must stop. blockvolume exits; nil does nothing (tests).
 	FailStop func(error)
+	// ExpectStoreID, when set, is the store the master recorded for this
+	// replica. An open whose store PROVABLY is another one (a CRC-valid
+	// descriptor slot with another UUID, read on the locked descriptor before
+	// any fault guard, replay or write) refuses with ErrStoreNotRecorded. An
+	// unreadable identity, or a match, continues into the fault guards.
+	ExpectStoreID StoreID
 	// unenrolledFactoryForTest lets ONE test fixture store bound to a
 	// metadata factory be created and opened without the (D) intent cell.
 	// Unexported: no caller outside this package can set it, and only
