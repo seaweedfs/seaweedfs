@@ -228,6 +228,9 @@ func resyncFile(path string) error {
 // treated as a failed write: the process is stopped (still fail-closed), and
 // waiting callers are released only after that stop.
 func (s *WALStore) recordFault(reason error) {
+	if h := recordFaultForTest; h != nil {
+		h()
+	}
 	defer s.markFaultRecorded()
 	if s.faultMarkerDir == "" {
 		return
@@ -247,6 +250,9 @@ func (s *WALStore) recordFault(reason error) {
 		}
 	}
 }
+
+// recordFaultForTest sees each recordFault call (a seam for tests).
+var recordFaultForTest func()
 
 // faultMarkerWriteDeadline bounds the fault marker's durable write; a write
 // that hangs past it stops the process instead of blocking every caller.
