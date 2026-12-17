@@ -128,9 +128,10 @@ func TestOpsStatusWritesArtifactsAndReturnsClean(t *testing.T) {
 func TestOpsInventoryWritesEmptyClusterArtifacts(t *testing.T) {
 	oldRunCommand := opsInventoryRunCommand
 	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{
-		"kubectl -n default get pvc -o json":                          `{"items":[]}`,
-		"kubectl get pv -o json":                                      `{"items":[]}`,
-		"kubectl -n default get deploy -l app=sw-blockvolume -o json": `{"items":[]}`,
+		"kubectl -n default get pvc -o json":                              `{"items":[]}`,
+		"kubectl get pv -o json":                                          `{"items":[]}`,
+		"kubectl -n default get deploy -l app=sw-blockvolume -o json":     `{"items":[]}`,
+		"kubectl -n kube-system get deploy -l app=sw-blockvolume -o json": `{"items":[]}`,
 	})
 	defer func() { opsInventoryRunCommand = oldRunCommand }()
 
@@ -184,9 +185,10 @@ func TestOpsInventoryWritesEmptyClusterArtifacts(t *testing.T) {
 func TestOpsListAliasesInventory(t *testing.T) {
 	oldRunCommand := opsInventoryRunCommand
 	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{
-		"kubectl -n default get pvc -o json":                          `{"items":[]}`,
-		"kubectl get pv -o json":                                      `{"items":[]}`,
-		"kubectl -n default get deploy -l app=sw-blockvolume -o json": `{"items":[]}`,
+		"kubectl -n default get pvc -o json":                              `{"items":[]}`,
+		"kubectl get pv -o json":                                          `{"items":[]}`,
+		"kubectl -n default get deploy -l app=sw-blockvolume -o json":     `{"items":[]}`,
+		"kubectl -n kube-system get deploy -l app=sw-blockvolume -o json": `{"items":[]}`,
 	})
 	defer func() { opsInventoryRunCommand = oldRunCommand }()
 
@@ -1945,9 +1947,10 @@ func TestLoadObservationVolumeUsesSharedInClusterNodeEvidenceEnrichment(t *testi
 	t.Setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
 	oldRunCommand := opsInventoryRunCommand
 	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{
-		"kubectl -n default get pvc -o json":                          cmdSinglePVCListJSON,
-		"kubectl get pv -o json":                                      cmdSinglePVListJSON,
-		"kubectl -n default get deploy -l app=sw-blockvolume -o json": cmdSingleDeploymentListJSON,
+		"kubectl -n default get pvc -o json":                              cmdSinglePVCListJSON,
+		"kubectl get pv -o json":                                          cmdSinglePVListJSON,
+		"kubectl -n default get deploy -l app=sw-blockvolume -o json":     cmdSingleDeploymentListJSON,
+		"kubectl -n kube-system get deploy -l app=sw-blockvolume -o json": `{"items":[]}`,
 	})
 	t.Cleanup(func() { opsInventoryRunCommand = oldRunCommand })
 
@@ -1967,9 +1970,10 @@ func TestLoadObservationVolumeUsesSharedInClusterNodeEvidenceEnrichment(t *testi
 func TestOpsExplainProjectsDeletingCRFromCleanupSummary(t *testing.T) {
 	oldInventoryRun := opsInventoryRunCommand
 	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{
-		"kubectl -n default get pvc -o json":                          `{"items":[]}`,
-		"kubectl get pv -o json":                                      `{"items":[]}`,
-		"kubectl -n default get deploy -l app=sw-blockvolume -o json": `{"items":[]}`,
+		"kubectl -n default get pvc -o json":                              `{"items":[]}`,
+		"kubectl get pv -o json":                                          `{"items":[]}`,
+		"kubectl -n default get deploy -l app=sw-blockvolume -o json":     `{"items":[]}`,
+		"kubectl -n kube-system get deploy -l app=sw-blockvolume -o json": `{"items":[]}`,
 	})
 	t.Cleanup(func() { opsInventoryRunCommand = oldInventoryRun })
 
@@ -2510,9 +2514,10 @@ func TestOpsInventoryRejectsBadClaimProfile(t *testing.T) {
 func TestOpsInventoryAcceptsStage2ClaimProfile(t *testing.T) {
 	oldRunCommand := opsInventoryRunCommand
 	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{
-		"kubectl -n default get pvc -o json":                          `{"items":[]}`,
-		"kubectl get pv -o json":                                      `{"items":[]}`,
-		"kubectl -n default get deploy -l app=sw-blockvolume -o json": `{"items":[]}`,
+		"kubectl -n default get pvc -o json":                              `{"items":[]}`,
+		"kubectl get pv -o json":                                          `{"items":[]}`,
+		"kubectl -n default get deploy -l app=sw-blockvolume -o json":     `{"items":[]}`,
+		"kubectl -n kube-system get deploy -l app=sw-blockvolume -o json": `{"items":[]}`,
 	})
 	defer func() { opsInventoryRunCommand = oldRunCommand }()
 
@@ -3535,9 +3540,10 @@ deployment.apps/sw-block-csi-controller 1/1 1 1 2m3s block-csi sw-block-csi:loca
 func TestOpsDescribeVolumeLiveInventory(t *testing.T) {
 	oldRunCommand := opsInventoryRunCommand
 	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{
-		"kubectl -n default get pvc -o json":                          cmdSinglePVCListJSON,
-		"kubectl get pv -o json":                                      cmdSinglePVListJSON,
-		"kubectl -n default get deploy -l app=sw-blockvolume -o json": cmdSingleDeploymentListJSON,
+		"kubectl -n default get pvc -o json":                              cmdSinglePVCListJSON,
+		"kubectl get pv -o json":                                          cmdSinglePVListJSON,
+		"kubectl -n default get deploy -l app=sw-blockvolume -o json":     cmdSingleDeploymentListJSON,
+		"kubectl -n kube-system get deploy -l app=sw-blockvolume -o json": `{"items":[]}`,
 	})
 	defer func() { opsInventoryRunCommand = oldRunCommand }()
 
@@ -3561,9 +3567,10 @@ func TestOpsDescribeVolumeLiveInventory(t *testing.T) {
 func TestOpsClusterAndVolumesLiveInventory(t *testing.T) {
 	oldRunCommand := opsInventoryRunCommand
 	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{
-		"kubectl -n default get pvc -o json":                          cmdSinglePVCListJSON,
-		"kubectl get pv -o json":                                      cmdSinglePVListJSON,
-		"kubectl -n default get deploy -l app=sw-blockvolume -o json": cmdSingleDeploymentListJSON,
+		"kubectl -n default get pvc -o json":                              cmdSinglePVCListJSON,
+		"kubectl get pv -o json":                                          cmdSinglePVListJSON,
+		"kubectl -n default get deploy -l app=sw-blockvolume -o json":     cmdSingleDeploymentListJSON,
+		"kubectl -n kube-system get deploy -l app=sw-blockvolume -o json": `{"items":[]}`,
 	})
 	defer func() { opsInventoryRunCommand = oldRunCommand }()
 

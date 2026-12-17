@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/seaweedfs/seaweed-block/core/launcher"
 )
 
 // The Helm chart runs every holder Deployment in the release namespace, while
@@ -162,5 +164,12 @@ func TestKubernetesInventoryCollector_UnlistableHolderNamespaceIsAnError(t *test
 		if strings.Contains(issue, "generated_deployment_missing") {
 			t.Fatalf("holders that could not be listed are reported missing: %v", issue)
 		}
+	}
+}
+
+// The launcher writes the annotation this collector reads.
+func TestHolderPVCNamespaceAnnotationIsTheLaunchers(t *testing.T) {
+	if holderPVCNamespaceAnnotation != launcher.AnnotationPVCNamespace {
+		t.Fatalf("%q, want the launcher's %q", holderPVCNamespaceAnnotation, launcher.AnnotationPVCNamespace)
 	}
 }

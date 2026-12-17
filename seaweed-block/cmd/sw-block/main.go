@@ -755,6 +755,7 @@ func runOpsOperatorStatus(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&fromBundle, "from-bundle", "", "existing inventory/support bundle directory to project")
 	fs.StringVar(&cleanupSummary, "cleanup-summary", "", "cleanup-summary.txt evidence to project into delete-safety status")
 	fs.StringVar(&namespace, "namespace", "default", "Kubernetes namespace for live read-only inventory")
+	holderNamespace := holderNamespaceFlag(fs)
 	fs.StringVar(&masterAddr, "master", "", "optional blockmaster gRPC address for live per-replica status evidence")
 	fs.StringVar(&masterAPIAddr, "master-api", "", "optional blockmaster gRPC address for ClusterEvidenceService read-only snapshot")
 	fs.StringVar(&outDir, "out", "", "optional directory for nested live status evidence")
@@ -771,7 +772,7 @@ func runOpsOperatorStatus(args []string, stdout, stderr io.Writer) int {
 		return ops.VolumeStatusExitInvalid
 	}
 	runOnce := func() int {
-		clusterArgs := []string{"--namespace", namespace, "--timeout", timeout.String()}
+		clusterArgs := []string{"--namespace", namespace, "--holder-namespace", *holderNamespace, "--timeout", timeout.String()}
 		if fromBundle != "" {
 			clusterArgs = append(clusterArgs, "--from-bundle", fromBundle)
 		}
@@ -936,7 +937,8 @@ func runOpsInventory(args []string, stdout, stderr io.Writer) int {
 		requiredFrontiers requiredFrontierFlags
 		timeout           time.Duration
 	)
-	fs.StringVar(&namespace, "namespace", "default", "Kubernetes namespace to inspect once live discovery is enabled")
+	fs.StringVar(&namespace, "namespace", "default", "Kubernetes namespace of the PVCs to inspect")
+	holderNamespace := holderNamespaceFlag(fs)
 	fs.StringVar(&masterAddr, "master", "", "optional blockmaster gRPC address; when set, collect per-replica ops status bundles for replicas with --status-addr")
 	fs.StringVar(&outDir, "out", "", "directory for volume-inventory.json, volume-inventory-summary.txt, and ops-inventory-bundle.json")
 	fs.StringVar(&productRevision, "product-revision", "", "product revision label to include in the inventory")
@@ -963,6 +965,7 @@ func runOpsInventory(args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	collector := ops.NewKubernetesVolumeInventoryCollector(ops.KubernetesInventoryConfig{
 		Namespace:         namespace,
+		HolderNamespace:   *holderNamespace,
 		MasterAddr:        masterAddr,
 		StatusBundleRoot:  outDir,
 		ProductRevision:   productRevision,
@@ -1067,6 +1070,7 @@ func loadObservationCluster(command string, args []string, stderr io.Writer) (op
 	fs.StringVar(&fromBundle, "from-bundle", "", "existing inventory/support bundle directory to explain")
 	fs.StringVar(&cleanupSummary, "cleanup-summary", "", "cleanup-summary.txt evidence to project into delete-safety status")
 	fs.StringVar(&namespace, "namespace", "default", "Kubernetes namespace for live read-only inventory")
+	holderNamespace := holderNamespaceFlag(fs)
 	fs.StringVar(&masterAddr, "master", "", "optional blockmaster gRPC address for live per-replica status evidence")
 	fs.StringVar(&masterAPIAddr, "master-api", "", "optional blockmaster gRPC address for ClusterEvidenceService read-only snapshot")
 	fs.StringVar(&out, "o", "text", "output format: text or json")
@@ -1105,6 +1109,7 @@ func loadObservationCluster(command string, args []string, stderr io.Writer) (op
 		defer cancel()
 		collector := ops.NewKubernetesVolumeInventoryCollector(ops.KubernetesInventoryConfig{
 			Namespace:         namespace,
+			HolderNamespace:   *holderNamespace,
 			MasterAddr:        masterAddr,
 			StatusBundleRoot:  outDir,
 			ProductRevision:   productRevision,
@@ -1179,6 +1184,17 @@ func applyCleanupSummaryProjection(namespace, cleanupSummary string, cluster ops
 		return ops.ClusterEvidence{}, err
 	}
 	return ops.ProjectSwBlockVolumeDeleteSafety(cluster, volumes), nil
+}
+
+// holderNamespaceFlag is where the generated blockvolume Deployments run. The
+// chart puts them in its release namespace, kube-system unless
+// SW_BLOCK_HELM_NAMESPACE says otherwise; the PVCs' namespace is listed too.
+func holderNamespaceFlag(fs *flag.FlagSet) *string {
+	release := strings.TrimSpace(os.Getenv("SW_BLOCK_HELM_NAMESPACE"))
+	if release == "" {
+		release = "kube-system"
+	}
+	return fs.String("holder-namespace", release, "Kubernetes namespace of the generated blockvolume Deployments, listed beside --namespace: the Helm release namespace (default SW_BLOCK_HELM_NAMESPACE, else kube-system)")
 }
 
 func liveNodeEvidenceNamespace(namespace string) string {
@@ -1410,6 +1426,7 @@ func runOpsReport(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&fromBundle, "from-bundle", "", "existing inventory/support bundle directory to render")
 	fs.StringVar(&cleanupSummary, "cleanup-summary", "", "cleanup-summary.txt evidence to project into delete-safety status")
 	fs.StringVar(&namespace, "namespace", "default", "Kubernetes namespace for live read-only inventory")
+	holderNamespace := holderNamespaceFlag(fs)
 	fs.StringVar(&masterAddr, "master", "", "optional blockmaster gRPC address for live per-replica status evidence")
 	fs.StringVar(&masterAPIAddr, "master-api", "", "optional blockmaster gRPC address for ClusterEvidenceService read-only snapshot")
 	fs.StringVar(&outDir, "out", "", "directory for index.html, cluster-evidence.json, timeline.jsonl, and summary.txt")
@@ -1454,6 +1471,7 @@ func runOpsReport(args []string, stdout, stderr io.Writer) int {
 		defer cancel()
 		collector := ops.NewKubernetesVolumeInventoryCollector(ops.KubernetesInventoryConfig{
 			Namespace:         namespace,
+			HolderNamespace:   *holderNamespace,
 			MasterAddr:        masterAddr,
 			StatusBundleRoot:  evidenceOutDir,
 			ProductRevision:   productRevision,
@@ -1516,6 +1534,7 @@ func runOpsDashboard(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&fromBundle, "from-bundle", "", "existing inventory/support bundle directory to serve")
 	fs.StringVar(&cleanupSummary, "cleanup-summary", "", "cleanup-summary.txt evidence to project into delete-safety status")
 	fs.StringVar(&namespace, "namespace", "default", "Kubernetes namespace for live read-only inventory")
+	holderNamespace := holderNamespaceFlag(fs)
 	fs.StringVar(&masterAddr, "master", "", "optional blockmaster gRPC address for live per-replica status evidence")
 	fs.StringVar(&masterAPIAddr, "master-api", "", "optional blockmaster gRPC address for ClusterEvidenceService read-only snapshot")
 	fs.StringVar(&evidenceOutDir, "evidence-out", "", "optional directory for nested live status evidence")
@@ -1538,6 +1557,7 @@ func runOpsDashboard(args []string, stdout, stderr io.Writer) int {
 		FromBundle:        fromBundle,
 		CleanupSummary:    cleanupSummary,
 		Namespace:         namespace,
+		HolderNamespace:   *holderNamespace,
 		MasterAddr:        masterAddr,
 		MasterAPIAddr:     masterAPIAddr,
 		MasterTLS:         masterTLS,
@@ -1611,6 +1631,7 @@ type dashboardClusterOptions struct {
 	FromBundle        string
 	CleanupSummary    string
 	Namespace         string
+	HolderNamespace   string
 	MasterAddr        string
 	MasterAPIAddr     string
 	MasterTLS         *link.TLSFiles
@@ -1647,6 +1668,7 @@ func loadDashboardCluster(options dashboardClusterOptions) (ops.ClusterEvidence,
 		defer cancel()
 		collector := ops.NewKubernetesVolumeInventoryCollector(ops.KubernetesInventoryConfig{
 			Namespace:         options.Namespace,
+			HolderNamespace:   options.HolderNamespace,
 			MasterAddr:        options.MasterAddr,
 			StatusBundleRoot:  options.EvidenceOutDir,
 			ProductRevision:   productRevision,
@@ -2201,6 +2223,7 @@ func loadObservationVolume(command string, args []string, stderr io.Writer) (ops
 	fs.StringVar(&fromBundle, "from-bundle", "", "existing inventory/support bundle directory to explain")
 	fs.StringVar(&cleanupSummary, "cleanup-summary", "", "cleanup-summary.txt evidence to project into delete-safety status")
 	fs.StringVar(&namespace, "namespace", "default", "Kubernetes namespace for live read-only inventory")
+	holderNamespace := holderNamespaceFlag(fs)
 	fs.StringVar(&masterAddr, "master", "", "optional blockmaster gRPC address for live per-replica status evidence")
 	fs.StringVar(&out, "o", "text", "output format: text, json, or jsonl where supported")
 	fs.StringVar(&outDir, "out", "", "optional directory for nested live status evidence")
@@ -2238,6 +2261,7 @@ func loadObservationVolume(command string, args []string, stderr io.Writer) (ops
 		defer cancel()
 		collector := ops.NewKubernetesVolumeInventoryCollector(ops.KubernetesInventoryConfig{
 			Namespace:         namespace,
+			HolderNamespace:   *holderNamespace,
 			MasterAddr:        masterAddr,
 			StatusBundleRoot:  outDir,
 			ProductRevision:   productRevision,
@@ -2276,6 +2300,7 @@ func normalizeObservationVolumeArgs(args []string) []string {
 		"--from-bundle":       true,
 		"--cleanup-summary":   true,
 		"--namespace":         true,
+		"--holder-namespace":  true,
 		"--master":            true,
 		"--out":               true,
 		"-o":                  true,
@@ -2317,7 +2342,7 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "  sw-block --version")
 	fmt.Fprintln(w, "  sw-block shell -master <addr> [-filer <addr>] [-chunkPath <path>] [-c <command>]")
 	fmt.Fprintln(w, "  sw-block ops status --volume <id> --master <addr> --status-addr <addr|url> --out <dir>")
-	fmt.Fprintln(w, "  sw-block ops inventory --namespace <ns> [--master <addr>] --out <dir>")
+	fmt.Fprintln(w, "  sw-block ops inventory --namespace <ns> [--holder-namespace <ns>] [--master <addr>] --out <dir>")
 	fmt.Fprintln(w, "  sw-block ops cluster --namespace <ns> [--master <addr>|--master-api <addr>] [-o json]")
 	fmt.Fprintln(w, "  sw-block ops volumes --namespace <ns> [--master <addr>] [-o json]")
 	fmt.Fprintln(w, "  sw-block ops describe volume --from-bundle <dir> <volume-id> [-o json]")
