@@ -37,29 +37,25 @@ func prepareFaultMarkerDir(markerDir string) error {
 	if markerDir == "" {
 		return nil
 	}
-	// The directories MkdirAll is about to create, deepest last: each new
-	// entry is made durable in its parent before the marker directory is
-	// used (a fault record synced inside an entry that was itself never
-	// synced can be lost with it).
-	var created []string
+	if err := os.MkdirAll(markerDir, 0o700); err != nil {
+		return fmt.Errorf("%w: %s: %v", ErrFaultMarkerDirUnwritable, markerDir, err)
+	}
+	// Every ancestor's directory is synced on EVERY attempt, up to the
+	// filesystem root, whether or not this attempt created the entry: an
+	// earlier attempt may have died after MkdirAll and before these syncs,
+	// and nothing else proves the path durable. A fault record synced inside
+	// a directory whose own entry is lost would be lost with it. A failed
+	// sync refuses the directory. The marker directory itself is synced by
+	// the probe below.
 	for dir := filepath.Clean(markerDir); ; {
-		if _, err := os.Stat(dir); err == nil {
-			break
-		}
-		created = append(created, dir)
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			break
 		}
-		dir = parent
-	}
-	if err := os.MkdirAll(markerDir, 0o700); err != nil {
-		return fmt.Errorf("%w: %s: %v", ErrFaultMarkerDirUnwritable, markerDir, err)
-	}
-	for i := len(created) - 1; i >= 0; i-- {
-		if err := markerDirSync(filepath.Dir(created[i])); err != nil {
-			return fmt.Errorf("%w: sync the entry of %s: %v", ErrFaultMarkerDirUnwritable, created[i], err)
+		if err := markerDirSync(parent); err != nil {
+			return fmt.Errorf("%w: sync %s (an ancestor of %s): %v", ErrFaultMarkerDirUnwritable, parent, markerDir, err)
 		}
+		dir = parent
 	}
 	return checkFaultMarkerDir(markerDir, "", deviceOf)
 }
