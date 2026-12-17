@@ -74,6 +74,7 @@ type Topology struct {
 	HashicorpRaft        *hashicorpRaft.Raft
 	barrierLock          sync.Mutex
 	barrierDone          bool
+	barrierTerm          uint64
 
 	UuidAccessLock sync.RWMutex
 	UuidMap        map[string][]string
@@ -793,24 +794,47 @@ func (t *Topology) IsLeaderAndCanRead() bool {
 	}
 }
 
+var raftWaitTimeout = 2 * time.Minute
+
 func (t *Topology) DoBarrier() bool {
 	t.barrierLock.Lock()
 	defer t.barrierLock.Unlock()
-	if t.barrierDone {
+	term := t.HashicorpRaft.CurrentTerm()
+	if t.barrierDone && t.barrierTerm == term {
 		return true
 	}
 
 	glog.V(0).Infof("raft do barrier")
-	barrier := t.HashicorpRaft.Barrier(2 * time.Minute)
-	if err := barrier.Error(); err != nil {
+	deadline := time.Now().Add(raftWaitTimeout)
+	barrier := t.HashicorpRaft.Barrier(raftWaitTimeout)
+	if err := waitRaftFuture(barrier, time.Until(deadline)); err != nil {
 		glog.Errorf("failed to wait for barrier, error %s", err)
 		return false
-
+	}
+	if now := t.HashicorpRaft.CurrentTerm(); now != term {
+		glog.Warningf("raft term moved from %d to %d during the barrier", term, now)
+		return false
 	}
 
 	t.barrierDone = true
+	t.barrierTerm = term
 	glog.V(0).Infof("raft do barrier success")
 	return true
+}
+
+// waitRaftFuture bounds the wait on a future that raft has already queued:
+// the timeout given to Barrier or Apply only covers queueing it.
+func waitRaftFuture(future hashicorpRaft.Future, timeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() { done <- future.Error() }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("raft did not respond within %v", timeout)
+	}
 }
 
 func (t *Topology) BarrierReset() {
@@ -935,8 +959,8 @@ func (t *Topology) NextVolumeId() (needle.VolumeId, error) {
 		if err != nil {
 			return 0, fmt.Errorf("failed marshal NewMaxVolumeIdCommand: %+v", err)
 		}
-		if future := t.HashicorpRaft.Apply(b, time.Second); future.Error() != nil {
-			return 0, future.Error()
+		if err := waitRaftFuture(t.HashicorpRaft.Apply(b, time.Second), raftWaitTimeout); err != nil {
+			return 0, err
 		}
 	}
 	return next, nil
