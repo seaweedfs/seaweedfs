@@ -580,7 +580,24 @@ func intentCellOpenRule(f io.ReaderAt, d descriptorV3, id slotIDV3, other *descr
 		return d, id, other, nil, fmt.Errorf("%w: enrollment incomplete (the descriptor slots disagree on the cell bit): re-enroll after a fresh boot", ErrDescriptorIntentAbsent)
 	}
 	if !fenced {
-		return d, id, other, nil, fmt.Errorf("%w: the store is not enrolled", ErrDescriptorIntentAbsent)
+		// A NEVER-enrolled store (created before the intent cell existed: no
+		// cell bit in either slot, and a cell page that is all zero or past
+		// EOF) opens as it did before, without the cell's protection: an
+		// upgrade must not make an existing volume unopenable. Any cell
+		// bytes on an un-fenced store mean an enrollment was started (it
+		// writes the cell before the fence), which still refuses.
+		off, err := cellOffsetFor(d)
+		if err != nil {
+			return d, id, other, nil, fmt.Errorf("%w: the store is not enrolled: %v", ErrDescriptorIntentAbsent, err)
+		}
+		page, err := readIntentCellPage(f, off)
+		if err != nil {
+			return d, id, other, nil, fmt.Errorf("storage: read the intent cell: %w", err)
+		}
+		if firstNonZero(page) < 0 {
+			return d, id, other, nil, nil
+		}
+		return d, id, other, nil, fmt.Errorf("%w: an enrollment was started and not completed (the cell page is written, no slot is fenced): finish it with the offline enrollment", ErrDescriptorIntentAbsent)
 	}
 	off, err := cellOffsetFor(d)
 	if err != nil {

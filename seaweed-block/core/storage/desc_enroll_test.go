@@ -76,11 +76,18 @@ func slotsCarryCellBit(t *testing.T, path string) [2]bool {
 
 func TestEnrollPreDStoreFencesBothSlotsThenOpens(t *testing.T) {
 	path := makePreDStore(t)
-	if s, err := OpenWALStore(path); err == nil {
-		_ = s.Close()
-		t.Fatal("a pre-(D) store opened without enrollment")
-	} else if !errors.Is(err, ErrDescriptorIntentAbsent) {
-		t.Fatalf("pre-(D) open: %v; want ErrDescriptorIntentAbsent", err)
+	// A never-enrolled store opens as before (unprotected by the cell), and
+	// that open leaves it never-enrolled: it writes no cell and no bit.
+	s0, err := OpenWALStore(path)
+	if err != nil {
+		t.Fatalf("a never-enrolled store does not open: %v", err)
+	}
+	if _, err := s0.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	_ = s0.Close()
+	if got := slotsCarryCellBit(t, path); got[0] || got[1] {
+		t.Fatalf("opening a never-enrolled store set the cell bit %v", got)
 	}
 	if err := EnrollIntentCell(t.TempDir(), path); err != nil {
 		t.Fatalf("enroll: %v", err)

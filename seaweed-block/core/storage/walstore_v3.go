@@ -498,9 +498,10 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		cellBoot, cellBootErr = opts.createBoot, nil // the create path's one read
 	}
 	if !(opts.unenrolledFactoryForTest && d.ChunkStateFormat&chunkStateCellBit == 0) {
-		if cellBootErr != nil {
+		if cellBootErr != nil && d.ChunkStateFormat&chunkStateCellBit != 0 {
 			// A writable enrolled store brackets every publication with
 			// records naming this boot: an unknown boot cannot write them.
+			// A never-enrolled store writes no records, as before.
 			_ = f.Close()
 			return nil, fmt.Errorf("storage: open: %w", cellBootErr)
 		}
