@@ -6127,7 +6127,9 @@ impl Volume {
         if let Some(ref mut nm) = io.nm {
             nm.put(needle_id, offset, size)?;
         }
-        self.maybe_checkpoint_index(&mut io, false);
+        if self.maybe_checkpoint_index(&mut io, false) {
+            self.check_read_write_error(None);
+        }
 
         Ok(())
     }
@@ -11740,10 +11742,12 @@ mod tests {
                 .is_err()
         );
         assert_eq!(dst.dat_file_size().unwrap(), before);
+        assert_eq!(dst.get_io_error_state().1, 1);
 
         dst.fail_append_for_test(&[]);
         dst.write_needle_blob_and_index(NeedleId(1), &blob, n.size)
             .unwrap();
+        assert_eq!(dst.get_io_error_state().1, 0);
         let mut got = Needle {
             id: NeedleId(1),
             ..Needle::default()
