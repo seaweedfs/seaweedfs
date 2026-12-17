@@ -275,22 +275,22 @@ func TestValidateConditionalCopyHeadersAcceptsHTTPDateFormats(t *testing.T) {
 
 func TestBuildDeleteCondition(t *testing.T) {
 	t.Run("no If-Match is unconditional", func(t *testing.T) {
-		if cond := buildDeleteCondition(reqWith(nil)); cond != nil {
+		if cond := buildDeleteCondition(""); cond != nil {
 			t.Fatalf("want nil, got %v", cond)
 		}
 	})
 	t.Run("If-Match * to IF_EXISTS", func(t *testing.T) {
-		if c := oneClause(t, buildDeleteCondition(reqWith(map[string]string{s3_constants.IfMatch: "*"}))); c.Kind != filer_pb.WriteCondition_IF_EXISTS {
+		if c := oneClause(t, buildDeleteCondition("*")); c.Kind != filer_pb.WriteCondition_IF_EXISTS {
 			t.Fatalf("kind = %v", c.Kind)
 		}
 	})
 	t.Run("If-Match etag to IF_ETAG_MATCH", func(t *testing.T) {
-		if c := oneClause(t, buildDeleteCondition(reqWith(map[string]string{s3_constants.IfMatch: `"e"`}))); c.Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || len(c.Etags) != 1 || c.Etags[0] != `"e"` {
+		if c := oneClause(t, buildDeleteCondition(`"e"`)); c.Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || len(c.Etags) != 1 || c.Etags[0] != `"e"` {
 			t.Fatalf("clause = %+v", c)
 		}
 	})
 	t.Run("an ETag list carries every candidate", func(t *testing.T) {
-		c := oneClause(t, buildDeleteCondition(reqWith(map[string]string{s3_constants.IfMatch: `"a", W/"b"`})))
+		c := oneClause(t, buildDeleteCondition(`"a", W/"b"`))
 		if c.Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || len(c.Etags) != 2 || c.Etags[0] != `"a"` || c.Etags[1] != `W/"b"` {
 			t.Fatalf("clause = %+v", c)
 		}

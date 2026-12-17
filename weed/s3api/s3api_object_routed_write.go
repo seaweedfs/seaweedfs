@@ -114,11 +114,12 @@ func buildWriteCondition(r *http.Request) (*filer_pb.WriteCondition, bool) {
 	return &filer_pb.WriteCondition{Clauses: clauses}, true
 }
 
-// buildDeleteCondition reduces a DeleteObject's If-Match header to a condition,
-// nil when unconditional; DeleteObject honors only If-Match, matching
-// checkDeleteIfMatch, whose comparison the filer applies to every listed ETag.
-func buildDeleteCondition(r *http.Request) *filer_pb.WriteCondition {
-	ifMatch := strings.TrimSpace(r.Header.Get(s3_constants.IfMatch))
+// buildDeleteCondition reduces a delete's If-Match value (the DeleteObject
+// header or a DeleteObjects ETag) to a condition, nil when unconditional;
+// deletes honor only If-Match, matching checkDeleteIfMatch, whose comparison
+// the filer applies to every listed ETag.
+func buildDeleteCondition(ifMatch string) *filer_pb.WriteCondition {
+	ifMatch = strings.TrimSpace(ifMatch)
 	switch {
 	case ifMatch == "":
 		return nil

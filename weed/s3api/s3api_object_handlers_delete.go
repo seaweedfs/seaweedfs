@@ -329,7 +329,7 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 	// routedObjectOwner excludes versioned/object-lock buckets.
 	if !deleteHandled && !versioningConfigured {
 		if owner, ownerOk := s3a.routedObjectOwner(bucket, object); ownerOk {
-			resp, err := s3a.routedDelete(owner, bucket, object, buildDeleteCondition(r))
+			resp, err := s3a.routedDelete(owner, bucket, object, buildDeleteCondition(r.Header.Get(s3_constants.IfMatch)))
 			switch {
 			case err != nil:
 				glog.Warningf("DeleteObjectHandler: routed delete to %s failed for %s/%s, falling back to lock: %v", owner, bucket, object, err)
@@ -368,7 +368,7 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 	if !deleteHandled && versionId != "" {
 		worm, lockErr := s3a.isObjectLockEnabled(bucket)
 		bypass := worm && s3a.evaluateGovernanceBypassRequest(r, bucket, object)
-		ifMatch := buildDeleteCondition(r)
+		ifMatch := buildDeleteCondition(r.Header.Get(s3_constants.IfMatch))
 		if lockErr == nil {
 			if owner := s3a.objectWriteOwner(bucket, object); owner != "" {
 				deleteResult.versionId = versionId
