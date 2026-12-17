@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -74,21 +75,19 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 		return emptyKubernetesInventory(cfg), fmt.Errorf("parse pv list: %w", err)
 	}
 
-	pvByClaim := map[string]k8sPV{}
-	claimNamespaceByVolume := map[string]string{}
+	pvByName := map[string]k8sPV{}
+	claimNamespaces := map[string][]string{} // by volume ID; a Released PV and its successor can share one
 	for _, pv := range pvs {
-		key := claimKey(pv.Spec.ClaimRef.Namespace, pv.Spec.ClaimRef.Name)
-		if key != "/" {
-			pvByClaim[key] = pv
-		}
+		pvByName[pv.Metadata.Name] = pv
 		if pv.Spec.CSI.Driver == seaweedBlockCSIDriver && pv.Spec.ClaimRef.Namespace != "" {
-			claimNamespaceByVolume[firstNonEmpty(pv.Spec.CSI.VolumeHandle, pv.Metadata.Name)] = pv.Spec.ClaimRef.Namespace
+			volumeID := firstNonEmpty(pv.Spec.CSI.VolumeHandle, pv.Metadata.Name)
+			claimNamespaces[volumeID] = append(claimNamespaces[volumeID], pv.Spec.ClaimRef.Namespace)
 		}
 	}
 	replicasByVolume := map[string][]VolumeInventoryReplicaInput{}
-	// Volumes with a holder here whose PVC is in another namespace: that
-	// namespace's inventory reports them.
-	otherNamespace := map[string]bool{}
+	// Volumes with a holder that another namespace's inventory reports. Only
+	// that Deployment is left out; a local process of it has a placement.
+	placedElsewhere := map[string]bool{}
 	for _, deploy := range deploys {
 		replica := replicaFromDeployment(deploy)
 		volumeID := deploy.Metadata.Labels["sw-block.seaweedfs.com/volume"]
@@ -98,18 +97,20 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 		if volumeID == "" {
 			continue
 		}
-		replicasByVolume[volumeID] = append(replicasByVolume[volumeID], replica)
-		claimNamespace := firstNonEmpty(claimNamespaceByVolume[volumeID], deploy.Metadata.Annotations[holderPVCNamespaceAnnotation])
-		if claimNamespace != "" && claimNamespace != cfg.Namespace {
-			otherNamespace[volumeID] = true
+		if servesAnotherNamespace(cfg, deploy, claimNamespaces[volumeID]) {
+			placedElsewhere[volumeID] = true
+			continue
 		}
+		replicasByVolume[volumeID] = append(replicasByVolume[volumeID], replica)
 	}
 	processReplicasByVolume := localBlockvolumeProcessReplicas(ctx, cfg.RunCommand)
 
 	volumes := make([]VolumeInventoryVolumeInput, 0, len(pvcs))
 	claimedVolumeIDs := map[string]bool{}
 	for _, pvc := range pvcs {
-		pv, hasPV := pvByClaim[claimKey(pvc.Metadata.Namespace, pvc.Metadata.Name)]
+		pv, hasPV := pvByName[pvc.Spec.VolumeName]
+		claimMismatch := hasPV && !pvIsBoundTo(pv, pvc)
+		hasPV = hasPV && !claimMismatch
 		if !isSeaweedBlockPVC(pvc, pv, hasPV) {
 			continue
 		}
@@ -138,6 +139,9 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 		if replicationFactorIssue != "" {
 			volume.Issues = append(volume.Issues, replicationFactorIssue)
 		}
+		if claimMismatch {
+			volume.Issues = append(volume.Issues, "pv_claim_mismatch="+pvc.Spec.VolumeName)
+		}
 		if len(volume.Replicas) == 0 {
 			volume.Issues = append(volume.Issues, "generated_deployment_missing")
 		}
@@ -147,7 +151,7 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 		claimedVolumeIDs[volumeID] = true
 	}
 	for volumeID, replicas := range replicasByVolume {
-		if claimedVolumeIDs[volumeID] || otherNamespace[volumeID] {
+		if claimedVolumeIDs[volumeID] {
 			continue
 		}
 		orphan := VolumeInventoryVolumeInput{
@@ -167,7 +171,7 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 		volumes = append(volumes, orphan)
 	}
 	for volumeID, replicas := range processReplicasByVolume {
-		if claimedVolumeIDs[volumeID] || len(replicasByVolume[volumeID]) > 0 {
+		if claimedVolumeIDs[volumeID] || placedElsewhere[volumeID] || len(replicasByVolume[volumeID]) > 0 {
 			continue
 		}
 		orphan := VolumeInventoryVolumeInput{
@@ -194,6 +198,30 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 		RunnerRevision:  cfg.RunnerRevision,
 		Volumes:         volumes,
 	}), nil
+}
+
+// servesAnotherNamespace says that a holder Deployment is for a PVC outside
+// cfg.Namespace. The holder namespace has the holders of all of them. It takes
+// evidence, and no evidence for this namespace: the claims of the volume's PVs
+// and the launcher's annotation all name another one. A Deployment beside the
+// PVCs is always shown.
+func servesAnotherNamespace(cfg KubernetesInventoryConfig, deploy k8sDeployment, claimNamespaces []string) bool {
+	if deploy.Metadata.Namespace != cfg.HolderNamespace {
+		return false
+	}
+	evidence := claimNamespaces
+	if annotated := deploy.Metadata.Annotations[holderPVCNamespaceAnnotation]; annotated != "" {
+		evidence = append([]string{annotated}, claimNamespaces...)
+	}
+	return len(evidence) > 0 && !slices.Contains(evidence, cfg.Namespace)
+}
+
+// pvIsBoundTo says that the PV's claim is this PVC, not an earlier one of the
+// same name.
+func pvIsBoundTo(pv k8sPV, pvc k8sPVC) bool {
+	claim := pv.Spec.ClaimRef
+	return claim.Namespace == pvc.Metadata.Namespace && claim.Name == pvc.Metadata.Name &&
+		(claim.UID == "" || pvc.Metadata.UID == "" || claim.UID == pvc.Metadata.UID)
 }
 
 // listHolderDeployments lists the holder Deployments of the PVCs' namespace
@@ -657,10 +685,6 @@ func hostReplicationFromReadiness(ready bool) string {
 		return "none"
 	}
 	return Unavailable
-}
-
-func claimKey(namespace, name string) string {
-	return namespace + "/" + name
 }
 
 func firstNonEmpty(values ...string) string {
