@@ -45,12 +45,25 @@ func newSharedRoleIAM(t *testing.T) (*integration.IAMManager, *IdentityAccessMan
 
 func assumeSharedRole(t *testing.T, manager *integration.IAMManager, iam *IdentityAccessManagement, accessKey, secretKey, sessionToken, sessionName string) AssumeRoleResult {
 	t.Helper()
-	body := url.Values{
+	rec := postAssumeSharedRole(t, manager, iam, accessKey, secretKey, sessionToken, sessionName, "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp AssumeRoleResponse
+	require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+	return resp.Result
+}
+
+func postAssumeSharedRole(t *testing.T, manager *integration.IAMManager, iam *IdentityAccessManagement, accessKey, secretKey, sessionToken, sessionName, sessionPolicy string) *httptest.ResponseRecorder {
+	t.Helper()
+	form := url.Values{
 		"Action":          {"AssumeRole"},
 		"Version":         {"2011-06-15"},
 		"RoleArn":         {"arn:aws:iam::" + defaultAccountID + ":role/SharedRole"},
 		"RoleSessionName": {sessionName},
-	}.Encode()
+	}
+	if sessionPolicy != "" {
+		form.Set("Policy", sessionPolicy)
+	}
+	body := form.Encode()
 	req, err := newTestRequest(http.MethodPost, "http://sts.seaweedfs.test/", int64(len(body)), strings.NewReader(body))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -61,10 +74,7 @@ func assumeSharedRole(t *testing.T, manager *integration.IAMManager, iam *Identi
 
 	rec := httptest.NewRecorder()
 	NewSTSHandlers(manager.GetSTSService(), iam).handleAssumeRole(rec, req)
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var resp AssumeRoleResponse
-	require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
-	return resp.Result
+	return rec
 }
 
 // A role session's ARN ends in the session name its caller chose, so a caller
@@ -110,4 +120,49 @@ func TestAssumeRole_ChainedSessionKeepsTheUser(t *testing.T) {
 	session, err := manager.GetSTSService().ValidateSessionToken(context.Background(), chained.SessionToken)
 	require.NoError(t, err)
 	assert.Equal(t, "bob", session.ExternalUserId)
+}
+
+// A role session whose inline policy does not allow sts:AssumeRole on a role
+// cannot chain into that role and shed the policy.
+func TestAssumeRole_ChainedSessionIsBoundedBySessionPolicy(t *testing.T) {
+	manager, iam := newSharedRoleIAM(t)
+	sharedRole := "arn:aws:iam::" + defaultAccountID + ":role/SharedRole"
+	chain := func(sessionPolicy string) int {
+		t.Helper()
+		rec := postAssumeSharedRole(t, manager, iam, sessionUserAccessKey, sessionUserSecretKey, "", "scoped", sessionPolicy)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp AssumeRoleResponse
+		require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+		first := resp.Result.Credentials
+		return postAssumeSharedRole(t, manager, iam, first.AccessKeyId, first.SecretAccessKey, first.SessionToken, "chained", "").Code
+	}
+
+	assert.Equal(t, http.StatusForbidden, chain(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}`))
+	assert.Equal(t, http.StatusForbidden, chain(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"arn:aws:iam::`+defaultAccountID+`:role/OtherRole"}]}`))
+	assert.Equal(t, http.StatusOK, chain(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"`+sharedRole+`"}]}`))
+}
+
+// A session's attributes reach the explicit-deny check, so a condition on
+// them applies there as it does on ordinary requests.
+func TestExplicitDenyCheckSeesIdentityClaims(t *testing.T) {
+	manager := newTestSTSIntegrationManager(t)
+	require.NoError(t, manager.CreatePolicy(context.Background(), "", "DenyEngAssume", &policy.PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []policy.Statement{{
+			Effect:    "Deny",
+			Action:    []string{"sts:AssumeRole"},
+			Resource:  []string{"*"},
+			Condition: map[string]map[string]interface{}{"StringEquals": {"aws:PrincipalTag/team": "eng"}},
+		}},
+	}))
+	iam := &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(manager, "")}
+	roleArn := "arn:aws:iam::" + defaultAccountID + ":role/SharedRole"
+	denied := func(team string) bool {
+		identity := &Identity{Name: "alice", PolicyNames: []string{"DenyEngAssume"}, Claims: map[string]interface{}{"aws:PrincipalTag/team": team}}
+		req := httptest.NewRequest(http.MethodPost, "http://sts.seaweedfs.test/", nil)
+		return iam.isActionExplicitlyDeniedByIAM(req, identity, "arn:aws:iam::"+defaultAccountID+":user/alice", "sts:AssumeRole", roleArn)
+	}
+
+	assert.True(t, denied("eng"))
+	assert.False(t, denied("ops"))
 }
