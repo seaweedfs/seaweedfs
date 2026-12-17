@@ -632,8 +632,10 @@ ops_status=unhealthy reason=authority_not_assigned ...
 
 `pv_claim_mismatch` is on a PVC whose `spec.volumeName` names a PV with
 another claim, for example the claim of an earlier PVC with the same name.
-`holder-claim-unresolved` is on that volume's holder. For either issue,
-establish which claim owns the volume before taking action. Neither issue
+`holder-claim-unresolved` is on that volume's holder. A holder in the holder
+namespace whose PV claims and annotation all name other namespaces is not
+listed here; run the inventory of that other namespace to see it. For either
+issue, establish which claim owns the volume before taking action. Neither issue
 establishes that a holder can be removed.
 
 ### Mounted Recovery ACK Profiles

@@ -383,3 +383,21 @@ func TestKubernetesInventoryCollector_ProcessOfAnotherNamespacesHolderIsPlaced(t
 		t.Fatalf("volumes=%+v, want none", inventory.Volumes)
 	}
 }
+
+// A PVC can name the PV of another namespace's claim. Its line says so. The
+// holder is not of unknown ownership: everything names that other namespace,
+// whose inventory lists it.
+func TestKubernetesInventoryCollector_PVCNamingAnotherNamespacesPVDoesNotListItsHolder(t *testing.T) {
+	inventory, err := collectHolderNS(t, "kube-system", map[string]string{
+		holderNSPVCList:   singlePVCListJSON, // default/app-a, volumeName pvc-a
+		holderNSPVList:    `{"items":[{"metadata":{"name":"pvc-a"},"spec":{"claimRef":{"namespace":"team-b","name":"app-b","uid":"uid-b"},"csi":{"driver":"block.csi.seaweedfs.com","volumeHandle":"pvc-a"}}}]}`,
+		holderNSAppList:   holderNSNone,
+		holderNSChartList: holderNSDeployments(holderNSDeployment("kube-system", "pvc-a", `"sw-block.seaweedfs.com/pvc-namespace":"team-b"`)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inventory.Volumes) != 1 || inventory.Volumes[0].PVCName != "app-a" || !containsString(inventory.Volumes[0].Issues, "pv_claim_mismatch=pvc-a") {
+		t.Fatalf("volumes=%+v, want the PVC with its mismatch and no holder of team-b", inventory.Volumes)
+	}
+}
