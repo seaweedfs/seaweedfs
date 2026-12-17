@@ -75,31 +75,33 @@ func TestTheFaultMarkerWriteTakesNoStoreLock(t *testing.T) {
 	}
 }
 
-// A marker write that hangs past the deadline: FailStop is called (it only
-// schedules the exit), the backstop is armed, and NO caller is released while
-// the process lives: the faulting Sync stays blocked, so the fault is never
-// reported without a durable marker. The test then releases the waiters with
-// the test-only seam and joins every worker before it restores the hooks.
-func TestAHungFaultMarkerWriteStopsTheProcessAndReleasesNoCaller(t *testing.T) {
+// A marker write that hangs past its deadline: the hard exit, armed at the
+// first latch BEFORE FailStop, fires at the fatal deadline even though the
+// FailStop callback itself blocks past it (nothing in or after the callback
+// extends the budget), and NO caller is released while the process lives.
+// The test then releases the waiters with the test-only seam and joins every
+// worker before it restores the hooks.
+func TestAHungFaultMarkerWriteHitsTheFatalDeadlineAndReleasesNoCaller(t *testing.T) {
 	path, markerDir := filepath.Join(t.TempDir(), "store.bin"), t.TempDir()
-	var stopped atomic.Bool
+	var stopped waits.Event
+	unblockStop := make(chan struct{})
 	s, err := CreateWALStoreWithOptions(path, 32, 4096, WALStoreOptions{WMode: WModeStrict, FaultMarkerDir: markerDir,
-		FailStop: func(error) { stopped.Store(true) }})
+		FailStop: func(error) { stopped.Mark(); <-unblockStop }}) // a FailStop that does not return in time
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.DisableAutoFlushForRecoveryTest()
 	markerPath := FaultMarkerPath(markerDir, path)
 	gate := waits.NewGate(t)
-	var backstop waits.Event
-	oldHook, oldDeadline, oldAfter, oldExit := writeDurableStepForTest, faultMarkerWriteDeadline, faultBackstopAfter, faultBackstopExit
+	var fatal waits.Event
+	oldHook, oldDeadline, oldFatal, oldExit := writeDurableStepForTest, faultMarkerWriteDeadline, faultFatalAfter, faultFatalExit
 	writeDurableStepForTest = func(p string, _ []byte, step string) {
 		if p == markerPath && step == "file-synced" {
 			gate.Arrive()
 		}
 	}
-	faultMarkerWriteDeadline, faultBackstopAfter = 200*time.Millisecond, 300*time.Millisecond
-	faultBackstopExit = func(error) { backstop.Mark() }
+	faultMarkerWriteDeadline, faultFatalAfter = 200*time.Millisecond, 400*time.Millisecond
+	faultFatalExit = func(error) { fatal.Mark() }
 
 	if _, err := s.Write(0, makeBlock(4096, 0x63)); err != nil {
 		t.Fatal(err)
@@ -112,17 +114,17 @@ func TestAHungFaultMarkerWriteStopsTheProcessAndReleasesNoCaller(t *testing.T) {
 	if err := gate.Arrived(ctx, "the marker write starts and hangs"); err != nil {
 		t.Fatal(err)
 	}
-	if err := backstop.Wait(ctx, "the backstop fires after FailStop"); err != nil {
+	if err := stopped.Wait(ctx, "FailStop is called after the marker deadline"); err != nil {
 		t.Fatal(err)
 	}
-	if !stopped.Load() {
-		t.Fatal("a hung marker write past its deadline did not call FailStop")
+	if err := fatal.Wait(ctx, "the hard exit fires at the fatal deadline while FailStop still blocks"); err != nil {
+		t.Fatal(err)
 	}
 	if len(syncDone) != 0 {
 		t.Fatal("the faulting Sync returned while the process lives, with no durable marker")
 	}
-	// Join everything before the hooks are restored: release the waiters,
-	// let the hung marker write finish, and collect the Sync.
+	// Join everything before the hooks are restored.
+	close(unblockStop)
 	s.releaseFaultWaitersForTest()
 	gate.Release()
 	if serr, err := waits.Recv(ctx, "the faulting Sync after the test release", syncDone); err != nil || serr == nil {
@@ -134,7 +136,37 @@ func TestAHungFaultMarkerWriteStopsTheProcessAndReleasesNoCaller(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = s.Close()
-	writeDurableStepForTest, faultMarkerWriteDeadline, faultBackstopAfter, faultBackstopExit = oldHook, oldDeadline, oldAfter, oldExit
+	writeDurableStepForTest, faultMarkerWriteDeadline, faultFatalAfter, faultFatalExit = oldHook, oldDeadline, oldFatal, oldExit
+}
+
+// A marker that becomes durable in time stops the armed fatal timer: no hard
+// exit follows a recorded fault.
+func TestADurableMarkerCancelsTheFatalDeadline(t *testing.T) {
+	path, markerDir := filepath.Join(t.TempDir(), "store.bin"), t.TempDir()
+	s, err := CreateWALStoreWithOptions(path, 32, 4096, WALStoreOptions{WMode: WModeStrict, FaultMarkerDir: markerDir,
+		FailStop: func(error) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	s.DisableAutoFlushForRecoveryTest()
+	var fatal atomic.Bool
+	oldFatal, oldExit := faultFatalAfter, faultFatalExit
+	faultFatalAfter = 200 * time.Millisecond
+	faultFatalExit = func(error) { fatal.Store(true) }
+	t.Cleanup(func() { faultFatalAfter, faultFatalExit = oldFatal, oldExit })
+	if _, err := s.Write(0, makeBlock(4096, 0x67)); err != nil {
+		t.Fatal(err)
+	}
+	s.syncWALFile = func() error { return syscall.EIO }
+	if _, err := s.Sync(); err == nil {
+		t.Fatal("the faulting Sync succeeded")
+	}
+	ctx, cancel := waits.Deadline(t, context.Background(), 10*time.Second)
+	defer cancel()
+	if err := waits.Absent(ctx, "a hard exit after a durable marker", 500*time.Millisecond, fatal.Load); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // Library use (no FailStop configured): a marker that cannot be written

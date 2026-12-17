@@ -222,17 +222,22 @@ func resyncFile(path string) error {
 // or append error: the fault is already fenced in memory, and every caller
 // that finds it (stickyIOFault, a later latch) waits until this records it.
 //
-//   - The marker is durable: every waiter is released with the fault.
-//   - The marker cannot be written (an error, or no completion within
-//     faultMarkerWriteDeadline): FailStop is called. It only SCHEDULES the
-//     supervisor's exit and returns, so the waiters, this caller included,
-//     are never released while the process lives: no fault is reported
-//     without a durable marker. If the process is still alive
-//     faultBackstopAfter later (the exit failed or hung), the backstop exits
-//     it hard, so a blocked caller ends with the process, never hangs.
-//   - No marker directory, or no FailStop (library use): the waiters are
-//     released with the fault. That mode has NO marker-before-report
-//     guarantee.
+// One absolute fatal deadline is owned by the first latch: when a marker
+// directory and a FailStop are configured, the hard exit is armed HERE, at
+// the latch, for faultFatalAfter (4 s), before the marker write starts and
+// before FailStop can be called, so nothing in or after the callback extends
+// it. It covers the marker write and the process and transport teardown.
+//
+//   - The marker is durable within faultMarkerWriteDeadline (3 s): the
+//     fatal timer is stopped and every waiter is released with the fault.
+//   - It is not (an error or the deadline): FailStop is called. It only
+//     schedules the supervisor's exit and returns, so the waiters, this
+//     caller included, are never released while the process lives: no
+//     fault is reported without a durable marker. The armed hard exit ends
+//     the process at 4 s from the latch at the latest.
+//   - No marker directory, or no FailStop (library use): no fatal timer, and
+//     the waiters are released with the fault. That mode has NO
+//     marker-before-report guarantee.
 func (s *WALStore) recordFault(reason error) {
 	if h := recordFaultForTest; h != nil {
 		h()
@@ -240,6 +245,12 @@ func (s *WALStore) recordFault(reason error) {
 	if s.faultMarkerDir == "" {
 		s.markFaultRecorded()
 		return
+	}
+	var fatal *time.Timer
+	if s.failStop != nil {
+		fatal = time.AfterFunc(faultFatalAfter, func() {
+			faultFatalExit(fmt.Errorf("the fault marker of %s was not durable within %s of the fault (%v)", s.path, faultFatalAfter, reason))
+		})
 	}
 	done := make(chan error, 1)
 	go func() { done <- s.persistFaultMarker(reason) }()
@@ -250,6 +261,9 @@ func (s *WALStore) recordFault(reason error) {
 		err = fmt.Errorf("the marker write did not finish within %s", faultMarkerWriteDeadline)
 	}
 	if err == nil {
+		if fatal != nil {
+			fatal.Stop()
+		}
 		s.markFaultRecorded()
 		return
 	}
@@ -258,25 +272,22 @@ func (s *WALStore) recordFault(reason error) {
 		s.markFaultRecorded() // library use: no marker-before-report guarantee
 		return
 	}
-	s.failStop(failErr)
-	time.AfterFunc(faultBackstopAfter, func() { faultBackstopExit(failErr) })
+	s.failStop(failErr)   // schedules the exit; the armed hard exit bounds it
 	s.waitFaultRecorded() // released only by the process exit (or a test's release seam)
 }
 
 // recordFaultForTest sees each recordFault call (a seam for tests).
 var recordFaultForTest func()
 
-// faultMarkerWriteDeadline bounds the fault marker's durable write (within
-// the foreground wait budget): a write that hangs past it is a failed write.
-var faultMarkerWriteDeadline = 5 * time.Second
-
-// faultBackstopAfter is how long after FailStop the process may still live
-// before the backstop exits it; faultBackstopExit is that hard exit (a seam
-// for tests).
+// The fatal-deadline budget, inside the 5 s guest-visible wait (C.W): the
+// marker write may take up to faultMarkerWriteDeadline; the hard exit fires
+// faultFatalAfter after the first latch (armed at the latch, before FailStop).
+// faultFatalExit is that hard exit (a seam for tests).
 var (
-	faultBackstopAfter = 30 * time.Second
-	faultBackstopExit  = func(err error) {
-		fmt.Fprintf(os.Stderr, "storage: exiting: the fault marker could not be made durable and the stop did not end the process: %v\n", err)
+	faultMarkerWriteDeadline = 3 * time.Second
+	faultFatalAfter          = 4 * time.Second
+	faultFatalExit           = func(err error) {
+		fmt.Fprintf(os.Stderr, "storage: exiting: %v\n", err)
 		os.Exit(70)
 	}
 )
