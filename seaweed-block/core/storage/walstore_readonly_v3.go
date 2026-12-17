@@ -81,7 +81,7 @@ func openReadOnlyV3(path string, opts WALStoreOptions) (_ *WALStoreReader, err e
 		if bootErr != nil && d.ChunkStateFormat&chunkStateCellBit != 0 {
 			return nil, fmt.Errorf("storage: open read-only: %w", bootErr)
 		}
-		if d, id, fallback, _, err = intentCellOpenRule(f, d, id, fallback, boot, bootErr); err != nil {
+		if d, id, fallback, _, err = intentCellOpenRule(f, d, id, fallback, slotFenced(otherRaw, accept), boot, bootErr); err != nil {
 			return nil, err
 		}
 	}

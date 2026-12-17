@@ -574,10 +574,23 @@ func createIntentCell(fd *os.File, d descriptorV3, boot string) error {
 // uncertain until the head publication into it completes through the
 // bracket, so the open admits no writes until then (nothing is
 // admitted while the head is pending).
-func intentCellOpenRule(f io.ReaderAt, d descriptorV3, id slotIDV3, other *descriptorV3, boot string, bootErr error) (descriptorV3, slotIDV3, *descriptorV3, *slotIDV3, error) {
+// slotFenced reports whether raw is a VALID descriptor slot (any migration
+// phase) carrying the cell bit. A slot that does not decode reports false:
+// its bit is unknown and is ignored.
+func slotFenced(raw []byte, accept slotImplAcceptor) bool {
+	d, err := decodeSlotV3(raw, accept)
+	return err == nil && d.ChunkStateFormat&chunkStateCellBit != 0
+}
+
+// peerFenced is slotFenced of the selected slot's peer, whatever its
+// migration phase (the never-enrolled rule counts every VALID slot).
+func intentCellOpenRule(f io.ReaderAt, d descriptorV3, id slotIDV3, other *descriptorV3, peerFenced bool, boot string, bootErr error) (descriptorV3, slotIDV3, *descriptorV3, *slotIDV3, error) {
 	fenced := d.ChunkStateFormat&chunkStateCellBit != 0
 	if other != nil && (other.ChunkStateFormat&chunkStateCellBit != 0) != fenced {
 		return d, id, other, nil, fmt.Errorf("%w: enrollment incomplete (the descriptor slots disagree on the cell bit): re-enroll after a fresh boot", ErrDescriptorIntentAbsent)
+	}
+	if !fenced && peerFenced {
+		return d, id, other, nil, fmt.Errorf("%w: enrollment incomplete (a valid peer slot carries the cell bit)", ErrDescriptorIntentAbsent)
 	}
 	if !fenced {
 		// A NEVER-enrolled store (created before the intent cell existed: no

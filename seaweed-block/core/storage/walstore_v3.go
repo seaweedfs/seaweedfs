@@ -510,7 +510,7 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 			_ = f.Close()
 			return nil, fmt.Errorf("storage: open: %w", cellBootErr)
 		}
-		if d, id, other, cellPendingDst, err = intentCellOpenRule(f, d, id, other, cellBoot, cellBootErr); err != nil {
+		if d, id, other, cellPendingDst, err = intentCellOpenRule(f, d, id, other, slotFenced(otherRaw, accept), cellBoot, cellBootErr); err != nil {
 			_ = f.Close()
 			return nil, err
 		}

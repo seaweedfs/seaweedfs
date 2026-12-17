@@ -162,7 +162,7 @@ func durableClearGeneration(f *os.File, accept slotImplAcceptor) (uint64, error)
 		other = &od
 	}
 	boot, bootErr := cellBootIdentity()
-	if d, _, _, _, err = intentCellOpenRule(f, d, id, other, boot, bootErr); err != nil {
+	if d, _, _, _, err = intentCellOpenRule(f, d, id, other, slotFenced(otherRaw, accept), boot, bootErr); err != nil {
 		return 0, err
 	}
 	return d.ClearGeneration, nil
