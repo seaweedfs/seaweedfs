@@ -651,9 +651,17 @@ sudo umount /mnt/v1 && sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 1
 ```
 
 If `umount` fails, read its error (often a process still using the filesystem) and resolve the cause before
-rerunning the line. If a later command fails, do not rerun the whole line: `findmnt /mnt/v1` must print nothing
-(the filesystem is unmounted), then fix the cause and run only the commands from the one that failed, in order
-(the disconnect or logout, then the stop). Never disconnect or log out
+rerunning the line. If a later command fails, do not rerun the whole line. First check that nothing is mounted from
+the disk: with `DEV` set to the volume's device (section 3), this prints `nothing mounted` only when the mount table
+was read and neither `/mnt/v1` nor the device, under any path, is mounted:
+
+```bash
+m=$(cat "/sys/block/${DEV#/dev/}/dev") && MI=$(cat /proc/self/mountinfo) &&
+  printf '%s\n' "$MI" | awk -v m="$m" '$5 == "/mnt/v1" || $3 == m {f=1} END {exit (f ? 1 : 0)}' && echo 'nothing mounted'
+```
+
+Then fix the cause and run only the commands from the one that failed, in order (the disconnect or logout, then the
+stop). Never disconnect or log out
 a guest whose filesystem is still mounted. The stop counts only the guests connected when it runs, so a guest
 disconnected with its filesystem still mounted is not counted.
 
@@ -1784,9 +1792,9 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
 1. **On A**, check the files against the saved manifest and stop their writer. Then unmount and disconnect, the
    disconnect only after the unmount succeeded:
    `umount /mnt/v1 && nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached`. Continue only after it
-   prints `detached`. If the unmount succeeded but the disconnect failed, check that `findmnt /mnt/v1` prints
-   nothing, fix the cause and run `nvme disconnect -n nqn.2026-05.io.seaweedfs:v1` alone. Leave the holder
-   running.
+   prints `detached`. If the unmount succeeded but the disconnect failed, run section 4's mount check (it must print
+   `nothing mounted`), fix the cause and run only
+   `nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached`. Leave the holder running.
 2. **On A**, read the current replica `R` and epoch `E`, then seal. Copy the returned sealed HEAD generation `G`:
 
    ```sh

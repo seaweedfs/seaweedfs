@@ -384,10 +384,10 @@ issues: none
 ```
 
 In this release the inventory reads generated holder Deployments only in its
-`--namespace`. When the holders run in `kube-system`, as the demo's do, a
-serving volume shows `generated_deployment_missing`, `observed_replicas=0` and
-no `support_bundle` instead (the same limitation the Kubernetes quick start
-describes). Use `sw-block ops cluster` (below) for the control plane's view of
+`--namespace`. With the `--namespace default` shown here and the holders in
+`kube-system`, as the demo's are, a serving volume shows
+`generated_deployment_missing` and `observed_replicas=0`, with no per-replica
+support bundle (the same limitation the Kubernetes quick start describes). Use `sw-block ops cluster` (below) for the control plane's view of
 the replicas.
 
 The per-replica status bundle is under:

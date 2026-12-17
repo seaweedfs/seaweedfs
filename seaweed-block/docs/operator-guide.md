@@ -316,7 +316,8 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
   (EREMOTEIO), and the guest file system may then go read-only. Tell the two cases apart before acting:
   - **Refused before any store I/O** (the creation refusal above, which names both numbers): free space and start
     the unit again.
-  - **A write or sync to the local store failed** (an `io_error` status, or kernel write errors on the disk): freeing
+  - **A write or sync to the local store failed** (kernel write errors on the disk, or an `io_error` status unless
+    it meets the before-any-store-I/O conditions in [operations manual section 10](operations-manual.md#10-typed-errors-and-what-to-do)): freeing
     space does not show that a restart in the same boot is safe or that the store is still durable. Stop the
     application I/O, keep the volume from restarting by itself and save the logs. If the volume may have reopened
     in the same host boot as the error, or you are unsure, stop there, even if the host later crashed or rebooted: do
@@ -562,12 +563,14 @@ replicated volume under `--cluster-spec` with the lifecycle loop on is failed
 over by blockmaster itself when its primary's heartbeat goes stale and enough
 replicas answer the fencing round. When the primary is unreachable, the operator's
 `sw-block ops failover` runs the same fencing round and promotes only a ready
-replica that holds the highest fenced end: it does not bypass a round that cannot
+replica that holds the best fenced log, ranked by data epoch first and then by end
+(a later data epoch outranks a longer log of an earlier one): it does not bypass a round that cannot
 decide, and while that replica is not ready the volume waits
 (`highest_end_not_ready`). When blockmaster still reaches the primary, the command
 is a planned move instead: it runs no fencing round, is allowed only for `sync-all`
-and two-replica `sync-quorum` volumes (a larger `sync-quorum` volume needs a seal
-first), and moves only to a ready replica. A `best-effort` volume is never
+and two-replica `sync-quorum` volumes, and moves only to a ready replica. For a
+`sync-quorum` volume with three or more replicas it is refused in v1.1.4: that
+move needs a seal this path does not provide. A `best-effort` volume is never
 failed over, by blockmaster or by `sw-block ops failover`: it waits for its primary
 to return (see [replicated volumes in this release](standalone-deployment.md)).
 

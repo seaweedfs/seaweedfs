@@ -178,9 +178,11 @@ echo "${DEVS[@]}"
 
 It prints `hello.txt written` only when every check and step passed; if it prints `STOP`, more or fewer than one
 device, or not `hello.txt written`, stop here. Do not rerun the line once `mkfs.ext4` succeeded: the check then
-refuses the disk, which now has a filesystem. If a step after `mkfs.ext4` failed, fix the cause and run the remaining
-commands yourself (`sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1`, then the write and `sync`), without
-formatting again. After `sync` the file is on
+refuses the disk, which now has a filesystem. Fix the cause and resume at the first step that failed, without
+formatting again: if the mount failed, run `sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1`; if the mount had
+succeeded, do not mount again, but check that `/mnt/v1` is still this device
+(`M=$(findmnt -no MAJ:MIN /mnt/v1) && D=$(cat "/sys/block/${DEV#/dev/}/dev") && [ -n "$M" ] && [ "$M" = "$D" ] &&
+echo 'still this device'`) before the write and `sync`. After `sync` the file is on
 the host's local disk. It is not in SeaweedFS until the next checkpoint or snapshot.
 
 **6. Take a snapshot.** Run the snapshot command that `mini` printed, then list the snapshots:
@@ -202,8 +204,15 @@ sudo umount /mnt/v1 && sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && ec
 
 Press Ctrl-C in terminal 1 only after it prints `detached`. If `umount` fails, read its error (often a process
 still using the filesystem) and resolve the cause before running the line again. If `umount` succeeded but the
-disconnect failed, check that `findmnt /mnt/v1` prints nothing, fix the cause and run only
-`sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached`. Never disconnect a disk that is still mounted.
+disconnect failed, first check that nothing is mounted from the disk: with `DEV` set as in step 5, this reads the
+mount table and prints `nothing mounted` only when neither `/mnt/v1` nor the device (under any path) is mounted:
+
+```bash
+m=$(cat "/sys/block/${DEV#/dev/}/dev") && MI=$(cat /proc/self/mountinfo) &&
+  printf '%s\n' "$MI" | awk -v m="$m" '$5 == "/mnt/v1" || $3 == m {f=1} END {exit (f ? 1 : 0)}' && echo 'nothing mounted'
+```
+
+Then fix the cause and run only `sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached`. Never disconnect a disk that is still mounted.
 
 The data stays in `./swb-mini`. `mini` prints the `--reuse` command that starts the same trial again.
 
