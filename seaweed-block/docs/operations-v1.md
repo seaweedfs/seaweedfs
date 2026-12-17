@@ -373,7 +373,7 @@ Read the summary:
 cat /tmp/sw-block-inventory/volume-inventory-summary.txt
 ```
 
-Healthy one-volume shape:
+Healthy one-volume shape (see the namespace note below):
 
 ```text
 inventory_status: ok
@@ -382,6 +382,13 @@ volume: id=pvc-... namespace=default pvc=sw-block-demo-pvc pv=pvc-... rf=1 desir
 replica: volume=pvc-... replica=r1 ... observed=true status=ok lifecycle_owner=pvc-owner-ref owner_ref=PersistentVolumeClaim/default/sw-block-demo-pvc ... support_bundle=volumes/pvc-.../r1
 issues: none
 ```
+
+In this release the inventory reads generated holder Deployments only in its
+`--namespace`. When the holders run in `kube-system`, as the demo's do, a
+serving volume shows `generated_deployment_missing`, `observed_replicas=0` and
+no `support_bundle` instead (the same limitation the Kubernetes quick start
+describes). Use `sw-block ops cluster` (below) for the control plane's view of
+the replicas.
 
 The per-replica status bundle is under:
 
@@ -913,7 +920,9 @@ rebuilds: the replica stays degraded (`RebuildRefused: "legacy_rebuild_refused"`
 in the primary's `/status/peers`). Replace a replica only with the workload
 stopped and `--recovery-mode dual-lane` on the primary and its replicas, by the
 [replacement procedure](releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview),
-including its single-block trigger. A replica whose data differs from the
+including its single-block trigger. A dual-lane rebuild connects to each
+replica's data port + 1, so the primary must reach that port as well as the
+data port. A replica whose data differs from the
 primary's is not recovered in this release: keep its data directory and report
 it.
 

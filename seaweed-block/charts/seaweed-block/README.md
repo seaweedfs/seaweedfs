@@ -20,8 +20,9 @@ the images, as in
 It reads the live Kubernetes nodes and writes the node names/IPs that the
 launcher uses for placement. On a single-node lab it keeps loopback/local-consumer
 mode; on a multi-node lab it switches to non-loopback iSCSI with CHAP. For the
-experimental NVMe/TCP path, pass `--protocol nvme` to that command; this
-switches to non-loopback NVMe/TCP, without enabling iSCSI CHAP.
+experimental NVMe/TCP path, pass `--protocol nvme` to that command, without
+iSCSI CHAP: on several nodes it publishes non-loopback NVMe/TCP; on a single
+node it stays on loopback (`127.0.0.1`), unless the transport is RDMA.
 
 Do not use `scripts/generate-helm-values-day1.sh` for a multi-node install: it
 always writes iSCSI and, on several nodes, `network.externalStatus: true`, which

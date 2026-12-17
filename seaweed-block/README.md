@@ -177,7 +177,10 @@ echo "${DEVS[@]}"
 ```
 
 It prints `hello.txt written` only when every check and step passed; if it prints `STOP`, more or fewer than one
-device, or not `hello.txt written`, stop here. After `sync` the file is on
+device, or not `hello.txt written`, stop here. Do not rerun the line once `mkfs.ext4` succeeded: the check then
+refuses the disk, which now has a filesystem. If a step after `mkfs.ext4` failed, fix the cause and run the remaining
+commands yourself (`sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1`, then the write and `sync`), without
+formatting again. After `sync` the file is on
 the host's local disk. It is not in SeaweedFS until the next checkpoint or snapshot.
 
 **6. Take a snapshot.** Run the snapshot command that `mini` printed, then list the snapshots:
@@ -198,7 +201,9 @@ sudo umount /mnt/v1 && sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && ec
 ```
 
 Press Ctrl-C in terminal 1 only after it prints `detached`. If `umount` fails, read its error (often a process
-still using the filesystem) and resolve the cause before running the line again. Never disconnect a disk that is still mounted.
+still using the filesystem) and resolve the cause before running the line again. If `umount` succeeded but the
+disconnect failed, check that `findmnt /mnt/v1` prints nothing, fix the cause and run only
+`sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached`. Never disconnect a disk that is still mounted.
 
 The data stays in `./swb-mini`. `mini` prints the `--reuse` command that starts the same trial again.
 

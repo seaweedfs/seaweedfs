@@ -582,11 +582,11 @@ until `sudo systemctl restart sw-blockmaster`.
    ```bash
    IQN=iqn.2026-12.io.seaweedfs:v1
    S=$(sudo iscsiadm -m session 2>&1); rc=$?
-   if [ "$rc" = 21 ] || { [ "$rc" = 0 ] && printf '%s\n' "$S" | awk -v t="$IQN" '$4 == t {f=1} END {exit (f ? 1 : 0)}'; }; then
+   if [ "$rc" = 21 ] || { [ "$rc" = 0 ] && printf '%s\n' "$S" | awk -v t="$IQN" 'NF < 4 {bad=1} $4 == t {f=1} END {exit (bad ? 2 : f ? 1 : 0)}'; }; then
      sudo iscsiadm -m discovery -t sendtargets -p 127.0.0.1:3260 &&
        sudo iscsiadm -m node -T "$IQN" -p 127.0.0.1:3260 --login && echo 'logged in'
    else
-     echo "STOP: $IQN already has a session, or the session list cannot be read: $S"
+     echo "STOP: $IQN already has a session, or the session list cannot be read or parsed: $S"
    fi
    ```
 
@@ -651,7 +651,9 @@ sudo umount /mnt/v1 && sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 1
 ```
 
 If `umount` fails, read its error (often a process still using the filesystem) and resolve the cause before
-rerunning the line. Never disconnect or log out
+rerunning the line. If a later command fails, do not rerun the whole line: `findmnt /mnt/v1` must print nothing
+(the filesystem is unmounted), then fix the cause and run only the commands from the one that failed, in order
+(the disconnect or logout, then the stop). Never disconnect or log out
 a guest whose filesystem is still mounted. The stop counts only the guests connected when it runs, so a guest
 disconnected with its filesystem still mounted is not counted.
 
@@ -1782,7 +1784,9 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
 1. **On A**, check the files against the saved manifest and stop their writer. Then unmount and disconnect, the
    disconnect only after the unmount succeeded:
    `umount /mnt/v1 && nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached`. Continue only after it
-   prints `detached`. Leave the holder running.
+   prints `detached`. If the unmount succeeded but the disconnect failed, check that `findmnt /mnt/v1` prints
+   nothing, fix the cause and run `nvme disconnect -n nqn.2026-05.io.seaweedfs:v1` alone. Leave the holder
+   running.
 2. **On A**, read the current replica `R` and epoch `E`, then seal. Copy the returned sealed HEAD generation `G`:
 
    ```sh

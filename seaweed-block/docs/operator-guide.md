@@ -307,8 +307,9 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
   it sealed, revoked and acknowledged, and a forced move is refused because the master knows no holder of it. To
   recover it, free space on that file system, or start it again on the same host with `--durable-root` on a local
   file system with room that the unit can write: the shipped unit grants write access only under its own
-  `StateDirectory` (`/var/lib/sw-block-volume/<volume>`), so mount that disk at or above that path, as in
-  [operations manual section 0, step 3](operations-manual.md); changing `--durable-root` alone does not grant it; then delete it with the usual steps if it is not wanted. The refused target still depends on
+  `StateDirectory` (`/var/lib/sw-block-volume/<volume>`), so mount that disk at that volume's own directory, not at
+  a parent that other volumes use (a mount over their data hides it), and changing `--durable-root` alone does not
+  grant it; then delete it with the usual steps if it is not wanted. The refused target still depends on
   its source snapshot: that snapshot and the source volume cannot be deleted until the target is deleted.
 
   Alert on local free space. On a full local disk, a Linux guest's writes fail after about 75 s with an I/O error
@@ -519,7 +520,8 @@ acts. The limits, as they show on a running system:
   rebuild. The default recovery mode refuses rebuilds: the replica stays `degraded`, and `/status/peers` shows
   `RebuildRefused: "legacy_rebuild_refused"`. To replace a replica in v1.1.4, stop the workload and follow the
   [replacement procedure](releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview), with
-  `--recovery-mode dual-lane` on the primary and its replicas and the documented single-block trigger. A replica
+  `--recovery-mode dual-lane` on the primary and its replicas and the documented single-block trigger. A dual-lane
+  rebuild connects to each replica's data port + 1, so the primary must reach that port as well. A replica
   whose data differs from the primary's is not recovered in this release: keep its data directory and report it.
   The wipe-and-add-again repair of v1.1.3 and earlier is not a procedure for v1.1.4.
 - **A durability shortfall is retried by the guest's host, then fails.** When the replicas that must acknowledge a
@@ -558,10 +560,14 @@ cannot lose.
 The steps below are for a single-replica volume. A `sync-quorum` or `sync-all`
 replicated volume under `--cluster-spec` with the lifecycle loop on is failed
 over by blockmaster itself when its primary's heartbeat goes stale and enough
-replicas answer the fencing round. The operator's `sw-block ops failover` runs the
-same fencing round and promotes only a ready replica that holds the highest fenced
-end: it does not bypass a round that cannot decide, and while that replica is not
-ready the volume waits (`highest_end_not_ready`). A `best-effort` volume is never
+replicas answer the fencing round. When the primary is unreachable, the operator's
+`sw-block ops failover` runs the same fencing round and promotes only a ready
+replica that holds the highest fenced end: it does not bypass a round that cannot
+decide, and while that replica is not ready the volume waits
+(`highest_end_not_ready`). When blockmaster still reaches the primary, the command
+is a planned move instead: it runs no fencing round, is allowed only for `sync-all`
+and two-replica `sync-quorum` volumes (a larger `sync-quorum` volume needs a seal
+first), and moves only to a ready replica. A `best-effort` volume is never
 failed over, by blockmaster or by `sw-block ops failover`: it waits for its primary
 to return (see [replicated volumes in this release](standalone-deployment.md)).
 
