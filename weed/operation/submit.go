@@ -191,6 +191,7 @@ func (fi *FilePart) Upload(maxMB int, masterFn GetMasterFn, usePublicUrl bool, j
 				Count:            uint64(chunks),
 				Replication:      fi.Pref.Replication,
 				Collection:       fi.Pref.Collection,
+				DataCenter:       fi.Pref.DataCenter,
 				Ttl:              fi.Pref.Ttl,
 				DiskType:         fi.Pref.DiskType,
 				ExpectedDataSize: uint64(chunkSize),
