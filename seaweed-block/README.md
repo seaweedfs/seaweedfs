@@ -134,6 +134,7 @@ host where the trial's NQN is not connected yet: steps 5 and 7 act on every devi
 ```bash
 NQN=nqn.2026-05.io.seaweedfs:v1
 ok=1
+[ ! -d /sys/class/nvme-subsystem ] || ls -A /sys/class/nvme-subsystem >/dev/null || { echo "STOP: the NVMe subsystem list cannot be read"; ok=0; }
 for s in /sys/class/nvme-subsystem/nvme-subsys*; do
   [ -e "$s" ] || continue
   read -r n < "$s/subsysnqn" || { echo "STOP: ${s##*/} cannot be read"; ok=0; continue; }
@@ -203,6 +204,7 @@ for 3 minutes):
 NQN=nqn.2026-05.io.seaweedfs:v1
 nqn_left() {   # prints yes or no; fails when a subsystem record cannot be read
   local s n left=no
+  [ ! -d /sys/class/nvme-subsystem ] || ls -A /sys/class/nvme-subsystem >/dev/null || { echo "STOP: the NVMe subsystem list cannot be read" >&2; return 1; }
   for s in /sys/class/nvme-subsystem/nvme-subsys*; do
     [ -e "$s" ] || continue
     read -r n < "$s/subsysnqn" || { echo "STOP: ${s##*/} cannot be read" >&2; return 1; }
