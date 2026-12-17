@@ -47,17 +47,34 @@ func prepareFaultMarkerDir(markerDir string) error {
 	// a directory whose own entry is lost would be lost with it. A failed
 	// sync refuses the directory. The marker directory itself is synced by
 	// the probe below.
-	for dir := filepath.Clean(markerDir); ; {
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		if err := markerDirSync(parent); err != nil {
-			return fmt.Errorf("%w: sync %s (an ancestor of %s): %v", ErrFaultMarkerDirUnwritable, parent, markerDir, err)
-		}
-		dir = parent
+	// Both chains, up to the root: the absolute path as given (a symlink's
+	// own entry lives there) and the resolved one (symlinks evaluated: the
+	// directories that actually hold the marker directory).
+	abs, err := filepath.Abs(markerDir)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %v", ErrFaultMarkerDirUnwritable, markerDir, err)
 	}
-	return checkFaultMarkerDir(markerDir, "", deviceOf)
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return fmt.Errorf("%w: resolve %s: %v", ErrFaultMarkerDirUnwritable, markerDir, err)
+	}
+	seen := map[string]bool{}
+	for _, start := range []string{abs, resolved} {
+		for dir := filepath.Clean(start); ; {
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			if !seen[parent] {
+				seen[parent] = true
+				if err := markerDirSync(parent); err != nil {
+					return fmt.Errorf("%w: sync %s (an ancestor of %s): %v", ErrFaultMarkerDirUnwritable, parent, markerDir, err)
+				}
+			}
+			dir = parent
+		}
+	}
+	return checkFaultMarkerDir(abs, "", deviceOf)
 }
 
 // CheckFaultMarkerDir is the start check of the fault marker directory
