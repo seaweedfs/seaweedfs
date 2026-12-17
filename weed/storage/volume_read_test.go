@@ -13,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -823,5 +825,41 @@ func TestReadNeedleMetaOnlyVersion1(t *testing.T) {
 		if tc.option.IsMetaOnly || got.Cookie != tc.want.Cookie || !bytes.Equal(got.Data, tc.want.Data) {
 			t.Errorf("%s: IsMetaOnly %v, cookie %x, %d bytes of data", tc.name, tc.option.IsMetaOnly, got.Cookie, len(got.Data))
 		}
+	}
+}
+
+func TestReadVersion2NeedleWithOwnTtl(t *testing.T) {
+	dir := t.TempDir()
+	if err := volume_info.SaveVolumeInfo(filepath.Join(dir, "1.vif"), &volume_server_pb.VolumeInfo{Version: uint32(needle.Version2)}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.Version2, 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+
+	ttl, _ := needle.ReadTTL("1h")
+	write := func(id uint64, lastModified time.Time) {
+		n := newRandomNeedle(id)
+		n.Ttl = ttl
+		n.SetHasTtl()
+		n.LastModified = uint64(lastModified.Unix())
+		n.SetHasLastModifiedDate()
+		if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+			t.Fatalf("write needle %d: %v", id, err)
+		}
+	}
+	if v.Version() != needle.Version2 {
+		t.Fatalf("volume version = %d, want 2", v.Version())
+	}
+	write(1, time.Now())
+	write(2, time.Now().Add(-2*time.Hour))
+
+	if _, err := v.readNeedle(&needle.Needle{Id: 1}, nil, nil); err != nil {
+		t.Errorf("unexpired needle on a version 2 volume: %v", err)
+	}
+	if _, err := v.readNeedle(&needle.Needle{Id: 2}, nil, nil); !errors.Is(err, ErrorNotFound) {
+		t.Errorf("expired needle on a version 2 volume: err = %v, want not found", err)
 	}
 }

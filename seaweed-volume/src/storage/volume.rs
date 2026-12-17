@@ -1035,7 +1035,14 @@ fn needle_expired(n: &Needle) -> bool {
     if ttl_minutes == 0 || !n.has_last_modified_date() {
         return false;
     }
-    let expire_at_ns = n.append_at_ns + (ttl_minutes as u64) * 60 * 1_000_000_000;
+    let written_at_ns = if n.append_at_ns != 0 {
+        n.append_at_ns
+    } else if n.last_modified != 0 {
+        n.last_modified.saturating_mul(1_000_000_000)
+    } else {
+        return false;
+    };
+    let expire_at_ns = written_at_ns.saturating_add((ttl_minutes as u64) * 60 * 1_000_000_000);
     let now_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -3954,9 +3961,12 @@ impl Volume {
     /// Check if the needle is unchanged from the existing one on disk.
     /// Returns `Some(old_data_size)` if unchanged, `None` otherwise.
     /// Matches Go's isFileUnchanged which also sets n.DataSize = oldNeedle.DataSize.
+    /// A needle with a TTL is always rewritten, so the rewrite restarts its
+    /// expiry on every replica.
     fn is_file_unchanged(&self, io: &VolumeIo, n: &Needle) -> Option<u32> {
-        // Don't dedup for volumes with TTL
-        if self.super_block.read().unwrap().ttl != crate::storage::needle::ttl::TTL::EMPTY {
+        if self.super_block.read().unwrap().ttl != crate::storage::needle::ttl::TTL::EMPTY
+            || n.has_ttl()
+        {
             return None;
         }
 
@@ -3986,6 +3996,7 @@ impl Volume {
                         &mut ro,
                     )
                     .is_ok()
+                    && !old.has_ttl()
                     && old.cookie == n.cookie
                     && old.checksum == n.checksum
                     && old.data == n.data
@@ -6044,6 +6055,8 @@ impl Volume {
                 if new_needle
                     .read_bytes(needle_blob, nv.offset.to_actual_offset(), size, version)
                     .is_ok()
+                    && !old_needle.has_ttl()
+                    && !new_needle.has_ttl()
                     && old_needle.cookie == new_needle.cookie
                     && old_needle.checksum == new_needle.checksum
                     && old_needle.data == new_needle.data
@@ -6089,7 +6102,20 @@ impl Volume {
 
         // Append blob at end of dat file
         let dat_size = self.current_dat_file_size_io(&io)? as i64;
-        self.write_needle_blob_io(&mut io, dat_size, blob_to_write)?;
+        let written = self.write_needle_blob_io(&mut io, dat_size, blob_to_write);
+        #[cfg(test)]
+        let written = match io.fail_append_for_test.get(&needle_id) {
+            Some(_) => Err(VolumeError::Io(media_error_for_test())),
+            None => written,
+        };
+        if let Err(e) = written {
+            self.undo_unsynced_append(&io, dat_size as u64);
+            if let VolumeError::Io(ioe) = &e {
+                self.check_read_write_error(Some(ioe));
+            }
+            return Err(e);
+        }
+        let landed_at = self.io_errors.mark();
 
         // Update lastAppendAtNs (matches Go L352: v.lastAppendAtNs = appendAtNs)
         io.last_append_at_ns = append_at_ns;
@@ -6102,7 +6128,9 @@ impl Volume {
         if let Some(ref mut nm) = io.nm {
             nm.put(needle_id, offset, size)?;
         }
-        self.maybe_checkpoint_index(&mut io, false);
+        if self.maybe_checkpoint_index(&mut io, false) {
+            self.io_errors.record_success_at(landed_at);
+        }
 
         Ok(())
     }
@@ -9878,6 +9906,65 @@ mod tests {
     }
 
     #[test]
+    fn test_volume_write_rewrites_ttl_needle() {
+        use crate::storage::needle::ttl::TTL;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+
+        let ttl = TTL::read("1m").unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let new_needle = |id: u64, with_ttl: bool| {
+            let data = format!("payload {}", id).into_bytes();
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x1234),
+                data_size: data.len() as u32,
+                checksum: CRC::new(&data),
+                data,
+                last_modified: now.as_secs(),
+                ..Needle::default()
+            };
+            n.set_has_last_modified_date();
+            if with_ttl {
+                n.ttl = Some(ttl);
+                n.set_has_ttl();
+            }
+            n
+        };
+        let cases = [
+            ("same ttl", true, true, false),
+            ("ttl added", false, true, false),
+            ("ttl dropped", true, false, false),
+            ("no ttl", false, false, true),
+        ];
+        for (i, (name, first, second, want_unchanged)) in cases.into_iter().enumerate() {
+            let id = i as u64 + 1;
+            let (first_offset, _, _) = v
+                .write_needle(&mut new_needle(id, first), true, false)
+                .unwrap();
+            let (second_offset, _, unchanged) = v
+                .write_needle(&mut new_needle(id, second), true, false)
+                .unwrap();
+            assert_eq!(unchanged, want_unchanged, "{}", name);
+            if !want_unchanged {
+                assert_ne!(
+                    second_offset, first_offset,
+                    "{}: rewrite did not append",
+                    name
+                );
+            }
+            let mut got = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x1234),
+                ..Needle::default()
+            };
+            v.read_needle(&mut got).unwrap();
+            assert_eq!(got.has_ttl(), second, "{}: stored ttl flag", name);
+        }
+    }
+
+    #[test]
     fn test_volume_delete() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap();
@@ -11591,6 +11678,85 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn test_write_needle_blob_appends_ttl_change() {
+        use crate::storage::needle::ttl::TTL;
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        let src = make_test_volume(src_dir.path().to_str().unwrap());
+        let dst = make_test_volume(dst_dir.path().to_str().unwrap());
+
+        let data = b"payload".to_vec();
+        for ttl in ["1m", "1h"] {
+            let mut n = Needle {
+                id: NeedleId(1),
+                cookie: Cookie(0x1234),
+                data_size: data.len() as u32,
+                checksum: CRC::new(&data),
+                data: data.clone(),
+                ttl: Some(TTL::read(ttl).unwrap()),
+                last_modified: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                ..Needle::default()
+            };
+            n.set_has_ttl();
+            n.set_has_last_modified_date();
+            let (offset, _, _) = src.write_needle(&mut n, true, false).unwrap();
+            let blob = src.read_needle_blob(offset as i64, n.size).unwrap();
+            dst.write_needle_blob_and_index(NeedleId(1), &blob, n.size)
+                .unwrap();
+        }
+
+        let mut got = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        dst.read_needle(&mut got).unwrap();
+        assert_eq!(got.ttl, Some(TTL::read("1h").unwrap()));
+    }
+
+    #[test]
+    fn test_write_needle_blob_failed_append_truncates() {
+        let src_dir = TempDir::new().unwrap();
+        let dst_dir = TempDir::new().unwrap();
+        let src = make_test_volume(src_dir.path().to_str().unwrap());
+        let dst = make_test_volume(dst_dir.path().to_str().unwrap());
+
+        let data = b"payload".to_vec();
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(0x1234),
+            data_size: data.len() as u32,
+            checksum: CRC::new(&data),
+            data: data.clone(),
+            ..Needle::default()
+        };
+        let (offset, _, _) = src.write_needle(&mut n, true, false).unwrap();
+        let blob = src.read_needle_blob(offset as i64, n.size).unwrap();
+
+        let before = dst.dat_file_size().unwrap();
+        dst.fail_append_for_test(&[NeedleId(1)]);
+        assert!(
+            dst.write_needle_blob_and_index(NeedleId(1), &blob, n.size)
+                .is_err()
+        );
+        assert_eq!(dst.dat_file_size().unwrap(), before);
+        assert_eq!(dst.get_io_error_state().1, 1);
+
+        dst.fail_append_for_test(&[]);
+        dst.write_needle_blob_and_index(NeedleId(1), &blob, n.size)
+            .unwrap();
+        assert_eq!(dst.get_io_error_state().1, 0);
+        let mut got = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        dst.read_needle(&mut got).unwrap();
+        assert_eq!(got.data, data);
+    }
+
     // A blob shorter or longer than its record size leaves .dat off the record
     // grid: later writes index at truncated offsets, or a scan reads the leftover
     // bytes as the next record.
@@ -12159,6 +12325,82 @@ mod tests {
             secs
         ));
         assert!(vacuum_ttl_expired(&ttl_needle(ttl_7d, 7200), &ttl_1h, secs));
+        let without_append_time = |mut n: Needle| {
+            n.append_at_ns = 0;
+            n
+        };
+        assert!(!vacuum_ttl_expired(
+            &without_append_time(ttl_needle(ttl_7d, 3600)),
+            &TTL::EMPTY,
+            secs
+        ));
+        assert!(vacuum_ttl_expired(
+            &without_append_time(ttl_needle(ttl_1h, 7200)),
+            &TTL::EMPTY,
+            secs
+        ));
+        let mut far_future = without_append_time(ttl_needle(ttl_1h, 0));
+        far_future.last_modified = (1 << 40) - 1;
+        assert!(!vacuum_ttl_expired(&far_future, &TTL::EMPTY, secs));
+    }
+
+    #[test]
+    fn test_read_version2_needle_with_own_ttl() {
+        use crate::storage::needle::ttl::TTL;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = Volume::new(
+            dir,
+            dir,
+            VolumeId(1),
+            NeedleMapKind::InMemory,
+            &VolumeSpec {
+                version: VERSION_2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(v.version(), VERSION_2);
+
+        let ttl = TTL::read("1h").unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for (id, age_secs) in [(1u64, 0u64), (2, 7200)] {
+            let data = format!("payload {}", id).into_bytes();
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x1234),
+                data_size: data.len() as u32,
+                data,
+                ttl: Some(ttl),
+                last_modified: now - age_secs,
+                ..Needle::default()
+            };
+            n.set_has_ttl();
+            n.set_has_last_modified_date();
+            v.write_needle(&mut n, true, false).unwrap();
+        }
+
+        let mut fresh = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(0x1234),
+            ..Needle::default()
+        };
+        assert!(
+            v.read_needle(&mut fresh).is_ok(),
+            "unexpired needle on a version 2 volume"
+        );
+        let mut expired = Needle {
+            id: NeedleId(2),
+            cookie: Cookie(0x1234),
+            ..Needle::default()
+        };
+        assert!(matches!(
+            v.read_needle(&mut expired),
+            Err(VolumeError::NotFound)
+        ));
     }
 
     #[test]
