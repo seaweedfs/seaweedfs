@@ -154,7 +154,7 @@ guessed name. The commands below format the device only when every check passes:
 read, exactly one namespace has the NQN, it is a 256 MiB `SeaweedFS V3 BlockVol` disk, `wipefs` finds no signature
 on it (no filesystem, partition table or RAID member), and it has no partitions, no holders (device-mapper or md) and
 no mount (by device number, whatever path it was mounted through). Each value is read into a variable first, and a
-failed read or check stops the line.
+failed read or check stops the line. First identify the device (this block formats nothing, and step 7 reuses it):
 
 ```bash
 DEVS=()
@@ -165,7 +165,14 @@ for b in /sys/block/nvme*; do
   [ "$n" != "$NQN" ] || DEVS+=("/dev/${b##*/}")
 done
 echo "${DEVS[@]}"
-[ "$ok" = 1 ] && [ "${#DEVS[@]}" = 1 ] && DEV=${DEVS[0]} && N=${DEV#/dev/} && [ -b "$DEV" ] &&
+DEV=
+[ "$ok" = 1 ] && [ "${#DEVS[@]}" = 1 ] && [ -b "${DEVS[0]}" ] && DEV=${DEVS[0]} && echo "device: $DEV"
+```
+
+Continue only after it prints `device:` and no `STOP`. Then check the device and format it, in the same shell:
+
+```bash
+[ -n "$DEV" ] && N=${DEV#/dev/} && [ -b "$DEV" ] &&
   read -r SECTORS < "/sys/block/$N/size" && [ "$SECTORS" = 524288 ] &&            # 256 MiB in 512-byte sectors
   read -r MODEL < "/sys/block/$N/device/model" && [ "$MODEL" = 'SeaweedFS V3 BlockVol' ] &&
   HOLDERS=/sys/block/$N/holders && [ -d "$HOLDERS" ] && [ -x "$HOLDERS" ] &&      # a searchable holders dir
@@ -179,8 +186,7 @@ echo "${DEVS[@]}"
   echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt >/dev/null && sudo sync /mnt/v1/hello.txt /mnt/v1 && echo 'hello.txt written'
 ```
 
-It prints `hello.txt written` only when every check and step passed; if it prints `STOP`, more or fewer than one
-device, or not `hello.txt written`, stop here. Do not rerun the line once `mkfs.ext4` succeeded: the check then
+It prints `hello.txt written` only when every check and step passed; otherwise stop here. Do not rerun the line once `mkfs.ext4` succeeded: the check then
 refuses the disk, which now has a filesystem. Fix the cause and resume at the first step that failed, without
 formatting again: if the mount failed, run `sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1`; if the mount had
 succeeded, do not mount again, but check that `/mnt/v1` is still this device
@@ -226,7 +232,7 @@ shows the NQN no longer connected afterwards; `NOT DETACHED` means the read succ
 connected, which is a failed disconnect. Press Ctrl-C in terminal 1 only after it prints `detached`. If `umount` fails, read its error (often a process
 still using the filesystem) and resolve the cause before running the line again. If `umount` succeeded but the
 disconnect failed or printed `NOT DETACHED`, the attachment is unconfirmed. Identify the device again: run step 5's
-device check; it must print exactly one device and no `STOP` (otherwise stop and report, below). Then check that
+first block (it formats nothing); it must print `device:` and no `STOP` (otherwise stop and report, below). Then check that
 nothing is mounted from the disk: with `DEV` set by that check, this prints
 `nothing mounted` only when the disk has no partitions and no holders (such as a device-mapper layer), and the mount
 table was read and shows neither `/mnt/v1` nor the device, under any path:

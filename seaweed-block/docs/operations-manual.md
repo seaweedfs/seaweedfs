@@ -909,7 +909,7 @@ A deleted name is never created again. To delete the restored volume `v2`:
        case "$root" in *[[:space:]\\]*) false ;; esac &&   # mount targets are compared as plain text
        mounted_at=$(sudo findmnt --noheadings --list --output TARGET --target "$root") &&
        test "$mounted_at" = "$expected_mount" &&
-       dir="$root/v2-<id8>" &&
+       dir="${root%/}/v2-<id8>" &&   # a root of / gives /v2-<id8>, not //v2-<id8>
        mounts=$(sudo findmnt --noheadings --list --output TARGET) &&
        printf '%s\n' "$mounts" | awk -v d="$dir" '$0 == d || index($0, d "/") == 1 {f=1} END {exit (f ? 1 : 0)}' &&
        {
@@ -1910,7 +1910,7 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
      test -n "$root" && test -n "$id" && root=$(realpath -e -- "$root") && test -d "$root" &&
      case "$root" in *[[:space:]\\]*) false ;; esac &&   # mount targets are compared as plain text
      test "$(findmnt --noheadings --list --output TARGET --target "$root")" = "$expected_mount" &&
-     dir="$root/v1-$(printf %.8s "$id")" &&
+     dir="${root%/}/v1-$(printf %.8s "$id")" &&   # a root of / gives /v1-..., not //v1-...
      mounts=$(findmnt --noheadings --list --output TARGET) &&
      printf '%s\n' "$mounts" | awk -v d="$dir" '$0 == d || index($0, d "/") == 1 {f=1} END {exit (f ? 1 : 0)}' &&
      {
