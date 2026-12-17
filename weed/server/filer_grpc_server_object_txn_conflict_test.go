@@ -1153,10 +1153,11 @@ func TestObjectDeleteOrPatchUnderARemoteMountKeepsItsPath(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			server, base, client := remoteMountServer(t, nil)
 			p := util.NewFullPath(tc.m.Directory, tc.m.Name)
-			base.entries[string(p)] = remoteOnlyRenameEntry(string(p), 170)
+			entry := remoteOnlyRenameEntry(string(p), 170)
 			if tc.local {
-				base.entries[string(p)] = fileEntryWithChunk(string(p), 170, storedChunk)
+				entry = fileEntryWithChunk(string(p), 170, storedChunk)
 			}
+			base.entries[string(p)] = entry
 
 			resp, err := server.ObjectTransaction(context.Background(), &filer_pb.ObjectTransactionRequest{
 				LockKey:   string(p),
