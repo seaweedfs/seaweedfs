@@ -51,6 +51,14 @@ type ProjectionView interface {
 	Projection() Projection
 }
 
+// LeaseView is an optional part of a ProjectionView: LeaseLapsed reports that
+// the holder's lease ended, so that an operation admitted before must not be
+// acknowledged now. It stays false while an orderly
+// stop drains admitted operations under a running lease.
+type LeaseView interface {
+	LeaseLapsed() bool
+}
+
 // Backend is a per-lineage handle for one open frontend session.
 //
 // Lifecycle ownership (BUG-005 2026-04-22):

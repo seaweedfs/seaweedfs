@@ -35,14 +35,21 @@ type WorkspaceLeaseGuard struct {
 	operation sync.Mutex // serial renew/drain/ACK, never acquired by Projection
 	mu        sync.Mutex // no RPC, Stop, or base projection call under mu
 	until     time.Time
-	// untilBoot and boot: the lease's deadline on the clock that counts suspended
-	// time. Not used yet.
+	// untilBoot is the same deadline on boot, the host clock that also counts
+	// suspended time (until is on the monotonic clock, which does not). The
+	// lease ends at whichever comes first.
 	untilBoot time.Duration
 	boot      func() (time.Duration, error)
 	fenced    bool
-	stopped   bool
-	headGen   uint64
-	revoked   bool
+	// lapsed: the lease ended by itself, or the boot clock could not be read,
+	// so an operation admitted before may no longer be acknowledged. It stays
+	// set: a clock that reads again does not show what passed meanwhile. A
+	// revocation and a shutdown fence without it: their drain finishes what was
+	// admitted while the lease runs.
+	lapsed  bool
+	stopped bool
+	headGen uint64
+	revoked bool
 	// cause says why the guard fenced (the first reason wins); logged once,
 	// because the shutdown it triggers is otherwise silent (issue #205).
 	cause  string
@@ -238,10 +245,57 @@ func (g *WorkspaceLeaseGuard) Held() bool {
 
 // heldLocked latches the expiry fence; the caller owns mu.
 func (g *WorkspaceLeaseGuard) heldLocked() bool {
-	if !g.until.IsZero() && !g.now().Before(g.until) {
-		g.fenceLocked(fmt.Sprintf("lease expired at %s without a successful renewal", g.until.UTC().Format(time.RFC3339Nano)))
+	if g.until.IsZero() {
+		return false // never granted; a guard published only to fence has no clock
 	}
-	return !g.fenced && !g.until.IsZero()
+	g.fenceIfExpiredLocked(g.now())
+	return !g.fenced
+}
+
+// Lapsed reports that this holder may no longer acknowledge an operation, one
+// admitted under the lease included (see lapsed). Never call with mu held.
+func (g *WorkspaceLeaseGuard) Lapsed() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.until.IsZero() {
+		g.fenceIfExpiredLocked(g.now())
+	}
+	return g.lapsed
+}
+
+// bootLocked reads the boot clock. If it cannot be read, nothing shows that the
+// host was not suspended past the lease: the guard fences and the lease lapses.
+func (g *WorkspaceLeaseGuard) bootLocked() (time.Duration, bool) {
+	boot, err := g.boot()
+	if err != nil {
+		g.lapsed = true
+		g.fenceLocked(fmt.Sprintf("the host's boot clock cannot be read: %v", err))
+		return 0, false
+	}
+	return boot, true
+}
+
+// expiredLocked: a lease was granted and has lapsed, now or before.
+func (g *WorkspaceLeaseGuard) expiredLocked(now time.Time) bool {
+	if g.until.IsZero() {
+		return false
+	}
+	boot, readable := g.bootLocked()
+	if !readable || !now.Before(g.until) || boot >= g.untilBoot {
+		g.lapsed = true
+	}
+	return g.lapsed
+}
+
+func (g *WorkspaceLeaseGuard) fenceIfExpiredLocked(now time.Time) {
+	if !g.expiredLocked(now) {
+		return
+	}
+	if now.Before(g.until) {
+		g.fenceLocked("lease expired while the host was suspended")
+		return
+	}
+	g.fenceLocked(fmt.Sprintf("lease expired at %s without a successful renewal", g.until.UTC().Format(time.RFC3339Nano)))
 }
 
 // maxRenewalValidity is the longest validity Refresh accepts in a reply.
@@ -256,9 +310,8 @@ func (g *WorkspaceLeaseGuard) Refresh(ctx context.Context) error {
 	defer g.operation.Unlock()
 	start := g.now()
 	g.mu.Lock()
-	if !g.until.IsZero() && !start.Before(g.until) {
-		g.fenceLocked(fmt.Sprintf("lease expired at %s without a successful renewal", g.until.UTC().Format(time.RFC3339Nano)))
-	}
+	startBoot, _ := g.bootLocked() // unreadable: fenced, no renewal is sent
+	g.fenceIfExpiredLocked(start)
 	fenced, until := g.fenced, g.until
 	g.mu.Unlock()
 	if fenced {
@@ -284,7 +337,7 @@ func (g *WorkspaceLeaseGuard) Refresh(ctx context.Context) error {
 		if g.until.IsZero() {
 			g.refusedBeforeGrant++
 		}
-		expired := !g.until.IsZero() && !end.Before(g.until)
+		expired := g.expiredLocked(end)
 		if expired {
 			g.fenceLocked(fmt.Sprintf("lease expired after a failed renewal (renewal failed after %s, %s: %v)", elapsed, hit, err))
 		}
@@ -308,6 +361,7 @@ func (g *WorkspaceLeaseGuard) Refresh(ctx context.Context) error {
 		return g.drainAfterFence(ctx, fmt.Errorf("invalid workspace lease reply"))
 	}
 	g.mu.Lock()
+	replyBoot, _ := g.bootLocked() // unreadable: fenced, the reply grants nothing
 	// Check the OLD deadline before accepting a newer grant. In particular a
 	// reply received after expiry cannot undo a fence latched by a frontend.
 	switch {
@@ -315,9 +369,9 @@ func (g *WorkspaceLeaseGuard) Refresh(ctx context.Context) error {
 		g.fenceLocked("shutdown while a renewal was in flight")
 	// A late reply is refused in all three cases; the cause names which limit
 	// it missed, so a valid lease is not reported as an expired one.
-	case !g.until.IsZero() && !g.now().Before(g.until):
+	case g.expiredLocked(g.now()):
 		g.fenceLocked(fmt.Sprintf("renewal reply arrived after the lease deadline (renewal took %s)", g.now().Sub(start).Round(time.Millisecond)))
-	case !g.now().Before(start.Add(time.Duration(reply.ValidForNs))):
+	case !g.now().Before(start.Add(time.Duration(reply.ValidForNs))) || replyBoot-startBoot >= time.Duration(reply.ValidForNs):
 		g.fenceLocked(fmt.Sprintf("renewal reply arrived after its own grant ended (renewal took %s)", g.now().Sub(start).Round(time.Millisecond)))
 	case rpcCtx.Err() != nil:
 		g.fenceLocked(fmt.Sprintf("renewal reply arrived after the renewal call's context ended (renewal took %s; lease still valid until %s)", g.now().Sub(start).Round(time.Millisecond), g.until.UTC().Format(time.RFC3339Nano)))
@@ -325,7 +379,7 @@ func (g *WorkspaceLeaseGuard) Refresh(ctx context.Context) error {
 	firstGrant := !g.fenced && g.until.IsZero()
 	refused := g.refusedBeforeGrant
 	if !g.fenced {
-		g.until = start.Add(time.Duration(reply.ValidForNs))
+		g.until, g.untilBoot = start.Add(time.Duration(reply.ValidForNs)), startBoot+time.Duration(reply.ValidForNs)
 	}
 	if reply.Revoking {
 		g.fenceLocked("revoked by the master")
@@ -429,7 +483,7 @@ func (g *WorkspaceLeaseGuard) drain(parent context.Context, ack bool) error {
 		}
 		g.mu.Lock()
 		until := g.until
-		valid := !until.IsZero() && g.now().Before(until)
+		valid := !until.IsZero() && !g.expiredLocked(g.now())
 		g.mu.Unlock()
 		if !valid {
 			return fmt.Errorf("workspace lease expired before clean ACK")
@@ -456,6 +510,9 @@ func (g *WorkspaceLeaseGuard) drain(parent context.Context, ack bool) error {
 			case <-leaseCtx.Done():
 				return err
 			case <-time.After(ackRetryPause):
+			}
+			if g.Lapsed() {
+				return err // in a suspend, which leaseCtx's timer does not count
 			}
 		}
 	}
