@@ -134,7 +134,7 @@ host where the trial's NQN is not connected yet: steps 5 and 7 act on every devi
 ```bash
 NQN=nqn.2026-05.io.seaweedfs:v1
 ok=1
-subs=$(ls -A /sys/class/nvme-subsystem) || { echo "STOP: the NVMe subsystem list cannot be read"; ok=0; }
+{ [ -d /sys/class/nvme-subsystem ] && [ -x /sys/class/nvme-subsystem ] && subs=$(ls -A /sys/class/nvme-subsystem); } || { echo "STOP: the NVMe subsystem list cannot be searched or read"; ok=0; }
 for s in $subs; do   # names from the listing above; every subsystem record must be readable
   case "$s" in nvme-subsys*) ;; *) continue ;; esac
   read -r n < "/sys/class/nvme-subsystem/$s/subsysnqn" || { echo "STOP: $s cannot be read"; ok=0; continue; }
@@ -168,7 +168,8 @@ echo "${DEVS[@]}"
 [ "$ok" = 1 ] && [ "${#DEVS[@]}" = 1 ] && DEV=${DEVS[0]} && N=${DEV#/dev/} && [ -b "$DEV" ] &&
   read -r SECTORS < "/sys/block/$N/size" && [ "$SECTORS" = 524288 ] &&            # 256 MiB in 512-byte sectors
   read -r MODEL < "/sys/block/$N/device/model" && [ "$MODEL" = 'SeaweedFS V3 BlockVol' ] &&
-  HOLDERS=$(ls -A "/sys/block/$N/holders") && [ -z "$HOLDERS" ] &&
+  HOLDERS=/sys/block/$N/holders && [ -d "$HOLDERS" ] && [ -x "$HOLDERS" ] &&      # a searchable holders dir
+  HOLDERS=$(ls -A "$HOLDERS") && [ -z "$HOLDERS" ] &&
   E=$(ls -A "/sys/block/$N") &&                                                    # no partitions:
   printf '%s\n' "$E" | awk -v n="$N" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
   read -r MAJMIN < "/sys/block/$N/dev" && MI=$(cat /proc/self/mountinfo) &&            # mounts by device number
@@ -204,7 +205,7 @@ for 3 minutes):
 NQN=nqn.2026-05.io.seaweedfs:v1
 nqn_left() {   # prints yes or no; fails when a subsystem record cannot be read
   local s n subs left=no
-  subs=$(ls -A /sys/class/nvme-subsystem) || { echo "STOP: the NVMe subsystem list cannot be read" >&2; return 1; }
+  { [ -d /sys/class/nvme-subsystem ] && [ -x /sys/class/nvme-subsystem ] && subs=$(ls -A /sys/class/nvme-subsystem); } || { echo "STOP: the NVMe subsystem list cannot be searched or read" >&2; return 1; }
   for s in $subs; do   # names from the listing above; every subsystem record must be readable
     case "$s" in nvme-subsys*) ;; *) continue ;; esac
     read -r n < "/sys/class/nvme-subsystem/$s/subsysnqn" || { echo "STOP: $s cannot be read" >&2; return 1; }
@@ -212,30 +213,39 @@ nqn_left() {   # prints yes or no; fails when a subsystem record cannot be read
   done
   echo "$left"
 }
-sudo umount /mnt/v1 && sudo nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] && echo detached
+nqn_gone() {   # succeeds only when a successful read shows the NQN gone
+  local L
+  L=$(nqn_left) || return 1
+  [ "$L" = no ] || { echo "NOT DETACHED: $NQN is still connected" >&2; return 1; }
+}
+sudo umount /mnt/v1 && sudo nvme disconnect -n "$NQN" && nqn_gone && echo detached
 ```
 
-`nvme disconnect` can exit 0 without removing a controller, so `detached` is printed only when the NQN is no longer
-connected afterwards. Press Ctrl-C in terminal 1 only after it prints `detached`. If `umount` fails, read its error (often a process
+`nvme disconnect` can exit 0 without removing a controller, so `detached` is printed only when a successful read
+shows the NQN no longer connected afterwards; `NOT DETACHED` means the read succeeded and the NQN is still
+connected, which is a failed disconnect. Press Ctrl-C in terminal 1 only after it prints `detached`. If `umount` fails, read its error (often a process
 still using the filesystem) and resolve the cause before running the line again. If `umount` succeeded but the
-disconnect failed, first check that nothing is mounted from the disk: with `DEV` set as in step 5, this prints
+disconnect failed or printed `NOT DETACHED`, the attachment is unconfirmed. Identify the device again: run step 5's
+device check; it must print exactly one device and no `STOP` (otherwise stop and report, below). Then check that
+nothing is mounted from the disk: with `DEV` set by that check, this prints
 `nothing mounted` only when the disk has no partitions and no holders (such as a device-mapper layer), and the mount
 table was read and shows neither `/mnt/v1` nor the device, under any path:
 
 ```bash
-N=${DEV#/dev/} && m=$(cat "/sys/block/$N/dev") && H=$(ls -A "/sys/block/$N/holders") && [ -z "$H" ] &&
+N=${DEV#/dev/} && m=$(cat "/sys/block/$N/dev") && H=/sys/block/$N/holders && [ -d "$H" ] && [ -x "$H" ] &&
+  H=$(ls -A "$H") && [ -z "$H" ] &&
   E=$(ls -A "/sys/block/$N") && printf '%s\n' "$E" | awk -v n="$N" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
   MI=$(cat /proc/self/mountinfo) &&
   printf '%s\n' "$MI" | awk -v m="$m" '$5 == "/mnt/v1" || $3 == m {f=1} END {exit (f ? 1 : 0)}' && echo 'nothing mounted'
 ```
 
-Then fix the cause and run only `sudo nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] && echo detached`
+Then fix the cause and run only `sudo nvme disconnect -n "$NQN" && nqn_gone && echo detached`
 in the same shell. Never disconnect a disk that is still mounted.
 
 If the disconnect succeeded but the check after it stopped (a subsystem record could not be read), the device may
-be gone: do not run the mount check. Resolve the read error and run only `L=$(nqn_left) && [ "$L" = no ] && echo
-detached` in the same shell. If `echo "$L"` then prints `yes`, the NQN is still connected: the disconnect did not finish, so handle it as a
-failed disconnect (above): the mount check, then the disconnect with its NQN check again.
+be gone: do not run the mount check. Resolve the read error and run only `nqn_gone && echo detached` in the same
+shell. If it prints `NOT DETACHED`, the disconnect did not finish: handle it as a failed disconnect (above), from
+identifying the device again.
 
 **Any state these steps do not cover** (a check that cannot read what it needs, or a controller left without its
 namespace): stop, leave the guest and the volume as they are, save the status and logs, and report it. Do not force
