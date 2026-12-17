@@ -109,11 +109,11 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 	claimedVolumeIDs := map[string]bool{}
 	for _, pvc := range pvcs {
 		pv, hasPV := pvByName[pvc.Spec.VolumeName]
-		claimMismatch := hasPV && !pvIsBoundTo(pv, pvc)
-		hasPV = hasPV && !claimMismatch
 		if !isSeaweedBlockPVC(pvc, pv, hasPV) {
 			continue
 		}
+		claimMismatch := hasPV && !pvIsBoundTo(pv, pvc)
+		hasPV = hasPV && !claimMismatch
 		pvName := pvc.Spec.VolumeName
 		volumeID := pvc.Spec.VolumeName
 		var replicationFactorIssue string
@@ -204,7 +204,8 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 // cfg.Namespace. The holder namespace has the holders of all of them. It takes
 // evidence, and no evidence for this namespace: the claims of the volume's PVs
 // and the launcher's annotation all name another one. A Deployment beside the
-// PVCs is always shown.
+// PVCs is always shown, unless their namespace is the holder namespace itself:
+// there, serving holders of other applications are not orphans.
 func servesAnotherNamespace(cfg KubernetesInventoryConfig, deploy k8sDeployment, claimNamespaces []string) bool {
 	if deploy.Metadata.Namespace != cfg.HolderNamespace {
 		return false

@@ -312,17 +312,38 @@ func TestKubernetesInventoryCollector_RecreatedPVCDoesNotTakeTheOldVolume(t *tes
 // spec.volumeName alone is not a binding: a PV that names another claim, or
 // this claim's predecessor by UID, is said to be so.
 func TestKubernetesInventoryCollector_PVOfAnotherClaimIsNotTakenSilently(t *testing.T) {
-	inventory, err := collectHolderNS(t, "kube-system", map[string]string{
-		holderNSPVCList:   singlePVCListJSON, // app-a, uid-a, volumeName pvc-a
-		holderNSPVList:    `{"items":[{"metadata":{"name":"pvc-a"},"spec":{"claimRef":{"namespace":"default","name":"app-a","uid":"uid-before"},"csi":{"driver":"block.csi.seaweedfs.com","volumeHandle":"pvc-a"}}}]}`,
-		holderNSAppList:   holderNSNone,
-		holderNSChartList: holderNSDeployments(holderNSDeployment("kube-system", "pvc-a", "")),
+	// The class name says nothing for a class of the operator's own: the PV's
+	// driver does.
+	for _, class := range []string{"sw-block-dynamic", "fast-block"} {
+		inventory, err := collectHolderNS(t, "kube-system", map[string]string{
+			holderNSPVCList:   strings.ReplaceAll(singlePVCListJSON, "sw-block-dynamic", class), // app-a, uid-a, volumeName pvc-a
+			holderNSPVList:    `{"items":[{"metadata":{"name":"pvc-a"},"spec":{"claimRef":{"namespace":"default","name":"app-a","uid":"uid-before"},"csi":{"driver":"block.csi.seaweedfs.com","volumeHandle":"pvc-a"}}}]}`,
+			holderNSAppList:   holderNSNone,
+			holderNSChartList: holderNSDeployments(holderNSDeployment("kube-system", "pvc-a", "")),
+		})
+		if err != nil {
+			t.Fatalf("%s: collect: %v", class, err)
+		}
+		if len(inventory.Volumes) != 1 || !containsString(inventory.Volumes[0].Issues, "pv_claim_mismatch=pvc-a") {
+			t.Fatalf("%s: volumes=%+v, want the mismatch named", class, inventory.Volumes)
+		}
+	}
+}
+
+// An inventory of the holder namespace itself (--namespace kube-system) sees
+// the holders of every application. Calling them orphans would tell an
+// operator to remove the holders of serving volumes.
+func TestKubernetesInventoryCollector_InventoryOfTheHolderNamespaceDoesNotCallOthersHoldersOrphans(t *testing.T) {
+	inventory, err := collectHolderNS(t, "default", map[string]string{ // --namespace is default here
+		holderNSPVCList: holderNSNone,
+		holderNSPVList:  holderNSDeployments(holderNSPV("pvc-b", "team-b", "app-b")),
+		holderNSAppList: holderNSDeployments(holderNSDeployment("default", "pvc-b", `"sw-block.seaweedfs.com/pvc-namespace":"team-b"`), holderNSDeployment("default", "pvc-orphan", "")),
 	})
 	if err != nil {
 		t.Fatalf("collect: %v", err)
 	}
-	if len(inventory.Volumes) != 1 || !containsString(inventory.Volumes[0].Issues, "pv_claim_mismatch=pvc-a") {
-		t.Fatalf("volumes=%+v, want the mismatch named", inventory.Volumes)
+	if ids := holderNSVolumeIDs(inventory); len(ids) != 1 || ids[0] != "pvc-orphan" {
+		t.Fatalf("volumes=%v, want only pvc-orphan", ids)
 	}
 }
 
