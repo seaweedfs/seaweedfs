@@ -426,6 +426,18 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		_ = f.Close()
 		return nil, errIntentCellFactory
 	}
+	// The recorded-store comparison precedes the fault guards, from the
+	// immutable UUID alone on this locked descriptor: written once at
+	// creation, before the master records the store, and never rewritten, so
+	// stale or failed-writeback pages cannot turn the recorded store into
+	// another. Only a CRC-valid slot with ANOTHER UUID refuses; an unreadable
+	// identity or a match continues into the guards below unchanged.
+	if !creating && !opts.ExpectStoreID.IsZero() {
+		if uuid, idErr := storeIdentityAt(f); idErr == nil && StoreIDFromBytes(uuid[:]) != opts.ExpectStoreID {
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: the store holds %x, the record names %x", ErrStoreNotRecorded, uuid[:], opts.ExpectStoreID[:])
+		}
+	}
 	if !creating {
 		if err := refuseIfFaultMarked(opts.FaultMarkerDir, path); err != nil {
 			_ = f.Close()
