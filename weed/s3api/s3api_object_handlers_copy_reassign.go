@@ -34,6 +34,13 @@ type copyUploadError struct {
 func (e *copyUploadError) Error() string { return e.err.Error() }
 func (e *copyUploadError) Unwrap() error { return e.err }
 
+// overloaded reports whether the volume refused a streamed copy's POST for
+// lack of capacity (429 or 503), as operation.IsUploadOverloaded reports for
+// the uploader's errors.
+func (e *copyUploadError) overloaded() bool {
+	return !e.fromUploader && (e.status == http.StatusTooManyRequests || e.status == http.StatusServiceUnavailable)
+}
+
 // reassignable reports whether another volume might take a chunk whose upload
 // failed with err, and whether the failure is back-pressure, which earns one
 // fresh volume only. The uploader's errors are judged as PutObject judges its
@@ -49,7 +56,7 @@ func reassignable(err error) (retry, backpressure bool) {
 	if ue.fromUploader {
 		return operation.ShouldReassignUpload(ue.err), operation.IsUploadBackpressure(ue.err)
 	}
-	overloaded := ue.status == http.StatusTooManyRequests || ue.status == http.StatusServiceUnavailable
+	overloaded := ue.overloaded()
 	refusedBeforeAppend := ue.status == http.StatusConflict && ue.outcome == util_http.WriteOutcomeRefusedBeforeAppend ||
 		ue.status == http.StatusUnauthorized && ue.outcome == util_http.WriteOutcomeExpiredJwtBeforeAppend
 	return ue.status == 0 || ue.status >= http.StatusInternalServerError || overloaded || refusedBeforeAppend, overloaded
