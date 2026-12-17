@@ -692,6 +692,10 @@ device may already be gone, so this check does not apply. Do not reattach the vo
 error (for example a guest still connected from another host, exit 2 below), resolve it and run only the
 `volume stop` again.
 
+**Any state these steps do not cover** (a check that cannot read what it needs, or a controller left without its
+namespace): stop, leave the guest and the volume as they are, save the status and logs, and report it. Do not force
+a disconnect or a stop.
+
 Never disconnect or log out a guest whose filesystem is still mounted. The stop counts only the guests connected when it runs, so a guest
 disconnected with its filesystem still mounted is not counted.
 
@@ -1830,7 +1834,9 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
    `nqn_left` stopped on a record it could not read, do not run the mount check: resolve the read error and run
    only `L=$(nqn_left) && [ "$L" = no ] && echo detached`. If `echo "$L"` then prints `yes`, the NQN is still
    connected: handle it as a failed disconnect (the mount check, then the disconnect with its NQN check again).
-   Leave the holder running.
+   In any state these steps do not cover (a check that cannot read what it needs, or a controller left without its
+   namespace), stop: leave the guest, the volume and the holder as they are, save the status and logs, and report
+   it; do not force a disconnect, and do not continue the move. Leave the holder running.
 2. **On A**, read the current replica `R` and epoch `E`, then seal. Copy the returned sealed HEAD generation `G`:
 
    ```sh

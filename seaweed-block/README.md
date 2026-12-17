@@ -235,6 +235,10 @@ be gone: do not run the mount check. Resolve the read error and run only `L=$(nq
 detached` in the same shell. If `echo "$L"` then prints `yes`, the NQN is still connected: the disconnect did not finish, so handle it as a
 failed disconnect (above): the mount check, then the disconnect with its NQN check again.
 
+**Any state these steps do not cover** (a check that cannot read what it needs, or a controller left without its
+namespace): stop, leave the guest and the volume as they are, save the status and logs, and report it. Do not force
+a disconnect or a stop.
+
 The data stays in `./swb-mini`. `mini` prints the `--reuse` command that starts the same trial again.
 
 **Next.** A restore into a new volume does not run inside `mini` in v1.1.x, and the trial's snapshot cannot be
