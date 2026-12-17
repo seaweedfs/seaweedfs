@@ -469,11 +469,10 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 	if action == updateNormal {
 		// source-side chunks resolve via source filer; sink volume IDs may collide.
 		deletedChunks, newChunks, err = compareChunks(context.Background(), fs.filerSource.LookupFileId, fs.filerSource.FilerJwt(), oldEntry, newEntry)
-		if errors.Is(err, util_http.ErrNotFound) {
-			// The update being replayed replaced oldEntry's manifests, and the
-			// source has since deleted them: the diff can never be computed again.
-			// The incoming entry is complete without it.
-			glog.Warningf("%s: a manifest to compare with is gone from the source: %v", key, err)
+		if errors.Is(err, util_http.ErrNotFound) || errors.Is(err, errOldManifestVolumeNotFound) {
+			// The incoming entry can be copied without resolving old manifests
+			// that are only needed to compute the diff.
+			glog.Warningf("%s: a manifest to compare with is unavailable on the source: %v", key, err)
 			action = updateRepair
 		} else if err != nil {
 			return true, fmt.Errorf("replicate %s compare chunks error: %w", key, err)
@@ -545,14 +544,22 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 	})
 
 }
+
+var errOldManifestVolumeNotFound = errors.New("old manifest volume not found")
+
 func compareChunks(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, filerJwtFn security.FilerJwtProvider, oldEntry, newEntry *filer_pb.Entry) (deletedChunks, newChunks []*filer_pb.FileChunk, err error) {
 	aData, aMeta, aErr := filer.ResolveChunkManifestWithFilerJwt(ctx, lookupFileIdFn, filerJwtFn, oldEntry.GetChunks(), 0, math.MaxInt64, nil)
-	if aErr != nil {
+	if aErr != nil && !errors.Is(aErr, source.ErrVolumeNotFound) {
 		return nil, nil, aErr
 	}
 	bData, bMeta, bErr := filer.ResolveChunkManifestWithFilerJwt(ctx, lookupFileIdFn, filerJwtFn, newEntry.GetChunks(), 0, math.MaxInt64, nil)
 	if bErr != nil {
 		return nil, nil, bErr
+	}
+	if aErr != nil {
+		// Only the old entry needs the missing volume. The two can share a
+		// manifest, so this is known only once the incoming one is resolved.
+		return nil, nil, fmt.Errorf("%w: %w", errOldManifestVolumeNotFound, aErr)
 	}
 
 	deletedChunks = append(deletedChunks, filer.DoMinusChunks(aData, bData)...)

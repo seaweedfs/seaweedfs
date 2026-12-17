@@ -468,6 +468,8 @@ type sourceFilerServer struct {
 	lookupDelay   time.Duration
 	lookupFn      func(dir, name string) (*filer_pb.Entry, error)
 	volumeLookups *atomic.Int32
+	// unanswered makes lookups fail as when the filer gets no answer from its master
+	unanswered bool
 }
 
 func (s *sourceFilerServer) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
@@ -480,7 +482,13 @@ func (s *sourceFilerServer) LookupVolume(ctx context.Context, req *filer_pb.Look
 			locationsMap[vid] = &filer_pb.Locations{
 				Locations: []*filer_pb.Location{{Url: s.volumeUrl}},
 			}
+			continue
 		}
+		// a filer fails the whole call, and gRPC drops the response
+		if s.unanswered {
+			return nil, fmt.Errorf("provider lookup failed: no answer to the volume lookup: no master available\nvolume %s not found", vid)
+		}
+		return nil, fmt.Errorf("provider lookup failed: master volume lookup errors: volume %s: volume id %s not found\nvolume %s not found", vid, vid, vid)
 	}
 	return &filer_pb.LookupVolumeResponse{LocationsMap: locationsMap}, nil
 }
@@ -1790,6 +1798,26 @@ func TestUpdateEntryShortensOriginalOfTruncatedCopy(t *testing.T) {
 	}
 }
 
+func TestCompareChunksKeepsIncomingManifestVolumeError(t *testing.T) {
+	incoming := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{
+		{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true},
+	}}
+	lookup := func(context.Context, string) ([]string, error) {
+		return nil, source.ErrVolumeNotFound
+	}
+	for name, old := range map[string]*filer_pb.Entry{
+		"only the incoming entry has it": {},
+		"both entries have it":           incoming,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := compareChunks(context.Background(), lookup, nil, old, incoming)
+			if !errors.Is(err, source.ErrVolumeNotFound) || errors.Is(err, errOldManifestVolumeNotFound) {
+				t.Fatalf("missing incoming volume must remain a retryable lookup error, got %v", err)
+			}
+		})
+	}
+}
+
 // A truncate through a manifest leaves the chunks it held in its place. They
 // are not new to the source, but the destination holds them only through its
 // copy of the manifest, which goes away: they must be copied.
@@ -1953,6 +1981,16 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 // the source, so replaying it later finds them gone. The incoming entry is the
 // live one and complete: copy it whole instead of failing on every replay.
 func TestUpdateEntryCopiesWholeWhenOldManifestIsGone(t *testing.T) {
+	t.Run("manifest returns HTTP 404", func(t *testing.T) {
+		testUpdateEntryWithMissingOldManifest(t, []string{"6"})
+	})
+	t.Run("manifest volume has no location", func(t *testing.T) {
+		testUpdateEntryWithMissingOldManifest(t, nil)
+	})
+}
+
+func testUpdateEntryWithMissingOldManifest(t *testing.T, resolvableVolumeIDs []string) {
+	t.Helper()
 	prevRetryWaitTime := util.RetryWaitTime
 	util.RetryWaitTime = 2 * time.Second // one retry; the loop needs more than its first wait to run
 	t.Cleanup(func() { util.RetryWaitTime = prevRetryWaitTime })
@@ -1981,7 +2019,7 @@ func TestUpdateEntryCopiesWholeWhenOldManifestIsGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := grpc.NewServer()
-	filer_pb.RegisterSeaweedFilerServer(server, &sourceFilerServer{entry: after, volumeUrl: "127.0.0.1:1", resolvable: []string{"6"}})
+	filer_pb.RegisterSeaweedFilerServer(server, &sourceFilerServer{entry: after, volumeUrl: "127.0.0.1:1", resolvable: resolvableVolumeIDs})
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 	filerSrc := &source.FilerSource{}
@@ -2003,11 +2041,75 @@ func TestUpdateEntryCopiesWholeWhenOldManifestIsGone(t *testing.T) {
 	if _, err := fs.UpdateEntry("/dst/x.bin", before, "", after, true, nil); err != nil {
 		t.Fatalf("the incoming entry is complete without the old manifest: %v", err)
 	}
-	if proxied.Load() == 0 {
-		t.Error("the old manifest was not looked for through the source filer")
+	if got, want := proxied.Load() > 0, len(resolvableVolumeIDs) > 0; got != want {
+		t.Errorf("source filer received a manifest read: got %t, want %t", got, want)
 	}
 	updated := dst.lastUpdate.Load()
 	if updated == nil || string(updated.Content) != "rewritten" || len(updated.GetChunks()) != 0 {
 		t.Fatalf("the destination must hold the incoming entry alone, got %+v", updated)
+	}
+}
+
+// Without the old manifest the incoming entry is copied whole only when that is
+// possible and the volume is known to be missing. Otherwise the event must fail,
+// so it is retried, and leave the destination as it is.
+func TestUpdateEntryKeepsFailingOnUnreadableManifest(t *testing.T) {
+	// A whole copy gives up on the missing manifest after the grace, and skips
+	// the event because the source still serves other chunks.
+	prevRetryWaitTime, prevGrace := util.RetryWaitTime, sourceRecoveryGrace
+	util.RetryWaitTime = 2 * time.Second // one retry; the loop needs more than its first wait to run
+	sourceRecoveryGrace = 500 * time.Millisecond
+	t.Cleanup(func() { util.RetryWaitTime, sourceRecoveryGrace = prevRetryWaitTime, prevGrace })
+
+	entry := func(mtime int64, chunks ...*filer_pb.FileChunk) *filer_pb.Entry {
+		return &filer_pb.Entry{Name: "x.bin", Attributes: &filer_pb.FuseAttributes{Mtime: mtime, FileSize: 20}, Chunks: chunks}
+	}
+	manifest := &filer_pb.FileChunk{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true}
+	rewritten := entry(200)
+	rewritten.Content, rewritten.Attributes.FileSize = []byte("rewritten"), 9
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "05637037d6") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write([]byte("chunk bytes"))
+	}))
+	defer volume.Close()
+
+	for _, tc := range []struct {
+		name       string
+		after      *filer_pb.Entry
+		unanswered bool
+	}{
+		{"both entries share the manifest of a missing volume", entry(200, manifest), false},
+		{"the volume lookup got no answer", rewritten, true},
+		{"no answer for the old manifest, 404 for the incoming one", entry(200, &filer_pb.FileChunk{FileId: "5,05637037d6", Size: 20, IsChunkManifest: true}), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst, dstAddr := startRecordingFiler(t, entry(100, &filer_pb.FileChunk{FileId: "7,04637037d6", SourceFileId: "6,03637037d6", Size: 20, IsChunkManifest: true}))
+			fs := &FilerSink{
+				filerSource:    startSourceFilerServer(t, &sourceFilerServer{entry: tc.after, volumeUrl: strings.TrimPrefix(volume.URL, "http://"), resolvable: []string{"5"}, unanswered: tc.unanswered}),
+				dir:            "/dst",
+				grpcAddress:    dstAddr,
+				grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+				executor:       util.NewLimitedConcurrentExecutor(1),
+			}
+			fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+			fs.sourceServed("5,01637037d6")
+
+			// the sink remembers what was missing, so a replay after the grace
+			// can skip an event that failed the first time
+			for attempt := 1; attempt <= 2; attempt++ {
+				if _, err := fs.UpdateEntry("/dst/x.bin", entry(100, manifest), "", tc.after, true, nil); err == nil {
+					t.Errorf("attempt %d: the event must fail so that it is retried", attempt)
+				}
+				if attempt == 1 {
+					time.Sleep(sourceRecoveryGrace + 100*time.Millisecond)
+				}
+			}
+			if updated := dst.lastUpdate.Load(); updated != nil {
+				t.Errorf("the destination must be left as it is, got %+v", updated)
+			}
+		})
 	}
 }
