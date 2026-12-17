@@ -391,3 +391,47 @@ func TestManifestizeCopyChunksCleanup(t *testing.T) {
 		})
 	}
 }
+
+type stalledDeleteVolume struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+}
+
+func (stalledDeleteVolume) BatchDelete(ctx context.Context, _ *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestDeleteChunksGivesUpOnStalledVolumeServer(t *testing.T) {
+	prev := chunkCleanupTimeout
+	chunkCleanupTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { chunkCleanupTimeout = prev })
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := lis.Addr().(*net.TCPAddr).Port
+	host := lis.Addr().String()
+	srv := grpc.NewServer()
+	master_pb.RegisterSeaweedServer(srv, &copyTestMaster{location: &master_pb.Location{Url: host, GrpcPort: uint32(port)}})
+	volume_server_pb.RegisterVolumeServerServer(srv, stalledDeleteVolume{})
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	operation.InvalidateVolumeIdLocationCache(copyTestVolumeID)
+	t.Cleanup(func() { operation.InvalidateVolumeIdLocationCache(copyTestVolumeID) })
+
+	worker := &FileCopyWorker{options: &CopyOptions{
+		masters:        []string{string(pb.NewServerAddressWithGrpcPort(host, port))},
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}}
+	done := make(chan struct{})
+	go func() {
+		worker.deleteChunks([]*filer_pb.FileChunk{{FileId: copyTestVolumeID + ",0100000001"}})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("cleanup still waiting on a stalled volume server")
+	}
+}

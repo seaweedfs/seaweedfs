@@ -470,28 +470,15 @@ func (worker *FileCopyWorker) uploadFileInChunks(task FileCopyTask, f *os.File, 
 		return cmp.Compare(a.Offset, b.Offset)
 	})
 
-	deleteChunks := func(saved []*filer_pb.FileChunk) {
-		if len(worker.options.masters) == 0 {
-			return
-		}
-		var fileIds []string
-		for _, chunk := range saved {
-			fileIds = append(fileIds, chunk.GetFileIdString())
-		}
-		operation.DeleteFileIds(func(_ context.Context) pb.ServerAddress {
-			return pb.ServerAddress(worker.options.masters[0])
-		}, false, worker.options.grpcDialOption, fileIds)
-	}
-
 	if uploadError != nil {
 		if len(worker.options.masters) == 0 {
 			return fmt.Errorf("upload data %v: %w (cleanup skipped: no masters configured)", fileName, uploadError)
 		}
-		deleteChunks(chunks)
+		worker.deleteChunks(chunks)
 		return uploadError
 	}
 
-	manifestedChunks, manifestErr := manifestizeCopyChunks(worker.saveDataAsChunk, deleteChunks, chunks)
+	manifestedChunks, manifestErr := manifestizeCopyChunks(worker.saveDataAsChunk, worker.deleteChunks, chunks)
 	if manifestErr != nil {
 		return fmt.Errorf("create manifest: %w", manifestErr)
 	}
@@ -526,6 +513,28 @@ func (worker *FileCopyWorker) uploadFileInChunks(task FileCopyTask, f *os.File, 
 	fmt.Printf("copied %s => http://%s%s%s\n", f.Name(), worker.filerAddress.ToHttpAddress(), task.destinationUrlPath, fileName)
 
 	return nil
+}
+
+// chunkCleanupTimeout bounds the best-effort deletes of a failed copy, so a
+// stalled master or volume server cannot hold the worker.
+var chunkCleanupTimeout = time.Minute
+
+func (worker *FileCopyWorker) deleteChunks(chunks []*filer_pb.FileChunk) {
+	if len(worker.options.masters) == 0 {
+		return
+	}
+	var fileIds []string
+	for _, chunk := range chunks {
+		fileIds = append(fileIds, chunk.GetFileIdString())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), chunkCleanupTimeout)
+	defer cancel()
+	masterFn := func(context.Context) pb.ServerAddress {
+		return pb.ServerAddress(worker.options.masters[0])
+	}
+	operation.DeleteFileIdsWithLookupVolumeId(ctx, worker.options.grpcDialOption, fileIds, false, func(vids []string) (map[string]*operation.LookupResult, error) {
+		return operation.LookupVolumeIdsWithContext(ctx, masterFn, worker.options.grpcDialOption, vids)
+	})
 }
 
 func manifestizeCopyChunks(save filer.SaveDataAsChunkFunctionType, deleteChunks func([]*filer_pb.FileChunk), chunks []*filer_pb.FileChunk) ([]*filer_pb.FileChunk, error) {
