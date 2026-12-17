@@ -293,19 +293,23 @@ func TestAuthorizeIamActionSelfServiceHonorsExplicitDeny(t *testing.T) {
 }
 
 func TestAuthorizeIamActionSelfServiceHonorsIAMManagerDeny(t *testing.T) {
-	manager := newTestSTSIntegrationManager(t)
-	require.NoError(t, manager.CreatePolicy(context.Background(), "", "DenyOwnKeys", &policy.PolicyDocument{
-		Version: "2012-10-17",
-		Statement: []policy.Statement{{
-			Effect:   "Deny",
-			Action:   []string{"iam:CreateAccessKey"},
-			Resource: []string{"arn:aws:iam:::user/key_owner"},
-		}},
-	}))
-	iam := &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(manager, "")}
-	owner := &Identity{Name: "key_owner", PolicyNames: []string{"DenyOwnKeys"}}
+	for _, resource := range []string{"arn:aws:iam:::user/key_owner", "arn:aws:iam:::user/${aws:username}"} {
+		t.Run(resource, func(t *testing.T) {
+			manager := newTestSTSIntegrationManager(t)
+			require.NoError(t, manager.CreatePolicy(context.Background(), "", "DenyOwnKeys", &policy.PolicyDocument{
+				Version: "2012-10-17",
+				Statement: []policy.Statement{{
+					Effect:   "Deny",
+					Action:   []string{"iam:CreateAccessKey"},
+					Resource: []string{resource},
+				}},
+			}))
+			iam := &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(manager, "")}
+			owner := &Identity{Name: "key_owner", PolicyNames: []string{"DenyOwnKeys"}}
 
-	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), owner, "CreateAccessKey", ""))
-	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), owner, "CreateAccessKey", "key_owner"))
-	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), owner, "ListAccessKeys", ""))
+			assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), owner, "CreateAccessKey", ""))
+			assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), owner, "CreateAccessKey", "key_owner"))
+			assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), owner, "ListAccessKeys", ""))
+		})
+	}
 }
