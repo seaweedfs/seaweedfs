@@ -169,7 +169,9 @@ DEV=
 [ "$ok" = 1 ] && [ "${#DEVS[@]}" = 1 ] && [ -b "${DEVS[0]}" ] && DEV=${DEVS[0]} && echo "device: $DEV"
 ```
 
-Continue only after it prints `device:` and no `STOP`. Then check the device and format it, in the same shell:
+Continue only after it prints `device:` and no `STOP`. Then check the device and format it, in the same shell. The
+`sudo sh -c` part opens the device first and holds it open while it checks the NQN and device number again, runs
+`wipefs`, `mkfs.ext4` and the mount: an open disk keeps its name and number, so no other disk can take them meanwhile.
 
 ```bash
 [ -n "$DEV" ] && N=${DEV#/dev/} && [ -b "$DEV" ] &&
@@ -182,12 +184,13 @@ Continue only after it prints `device:` and no `STOP`. Then check the device and
   printf '%s\n' "$E" | awk -v n="$N" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
   read -r MAJMIN < "/sys/block/$N/dev" && MI=$(cat /proc/self/mountinfo) &&            # mounts by device number
   printf '%s\n' "$MI" | awk -v m="$MAJMIN" '$3 == m {f=1} END {exit (f ? 1 : 0)}' &&
-  read -r n < "/sys/block/$N/device/subsysnqn" && [ "$n" = "$NQN" ] &&            # and again just before the format
-  read -r M2 < "/sys/block/$N/dev" && [ "$M2" = "$MAJMIN" ] &&
-  SIG=$(sudo wipefs -- "$DEV") && [ -z "$SIG" ] &&
   FSUUID=$(cat /proc/sys/kernel/random/uuid) && [ -n "$FSUUID" ] &&               # chosen before the format
-  sudo mkfs.ext4 -U "$FSUUID" "$DEV" &&
-  sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1 &&
+  sudo mkdir -p /mnt/v1 &&
+  sudo sh -c 'exec 3< "$1" &&
+    read -r n < "/sys/block/${1#/dev/}/device/subsysnqn" && [ "$n" = "$2" ] &&
+    read -r M2 < "/sys/block/${1#/dev/}/dev" && [ "$M2" = "$3" ] &&
+    SIG=$(wipefs -- "$1") && [ -z "$SIG" ] && mkfs.ext4 -U "$4" "$1" && mount "$1" /mnt/v1' \
+    sh "$DEV" "$NQN" "$MAJMIN" "$FSUUID" &&
   echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt >/dev/null && sudo sync /mnt/v1/hello.txt /mnt/v1 && echo 'hello.txt written'
 ```
 
