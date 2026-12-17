@@ -7,6 +7,8 @@ package storage
 // misses the refusal.
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -37,10 +39,28 @@ func TestPrepareFaultMarkerDirSyncsTheParentOfEveryNewDirectory(t *testing.T) {
 	}
 }
 
-// An existing marker directory adds no entry: only the directory itself is
-// synced (its probe), and no ancestor.
-func TestPrepareFaultMarkerDirOnAnExistingDirectorySyncsOnlyIt(t *testing.T) {
-	markerDir := t.TempDir()
+// ancestorsOf lists dir and every ancestor up to the filesystem root.
+func ancestorsOf(dir string) []string {
+	var out []string
+	for d := filepath.Clean(dir); ; {
+		out = append(out, d)
+		p := filepath.Dir(d)
+		if p == d {
+			return out
+		}
+		d = p
+	}
+}
+
+// A retry after a crash between MkdirAll and the parent syncs finds the
+// whole path existing. It must still sync every ancestor up to the root:
+// whether this attempt created an entry or an earlier one did, nothing
+// proves the entry durable, so the marker directory is not used before.
+func TestPrepareFaultMarkerDirRetrySyncsEveryAncestorEvenIfTheyExist(t *testing.T) {
+	markerDir := filepath.Join(t.TempDir(), "a", "b", "c")
+	if err := os.MkdirAll(markerDir, 0o700); err != nil { // the interrupted attempt's MkdirAll
+		t.Fatal(err)
+	}
 	var mu sync.Mutex
 	synced := map[string]bool{}
 	old := markerDirSync
@@ -54,7 +74,26 @@ func TestPrepareFaultMarkerDirOnAnExistingDirectorySyncsOnlyIt(t *testing.T) {
 	if err := prepareFaultMarkerDir(markerDir); err != nil {
 		t.Fatal(err)
 	}
-	if len(synced) != 1 || !synced[filepath.Clean(markerDir)] {
-		t.Fatalf("synced %v; want only the marker directory", synced)
+	for _, dir := range ancestorsOf(markerDir) {
+		if !synced[dir] {
+			t.Errorf("the retry did not sync %s (an ancestor of the marker directory)", dir)
+		}
+	}
+}
+
+// A failed ancestor sync refuses the marker directory.
+func TestPrepareFaultMarkerDirRefusesWhenAnAncestorSyncFails(t *testing.T) {
+	markerDir := filepath.Join(t.TempDir(), "m")
+	parent := filepath.Dir(markerDir)
+	old := markerDirSync
+	markerDirSync = func(dir string) error {
+		if filepath.Clean(dir) == filepath.Clean(parent) {
+			return errors.New("injected: ancestor sync failed")
+		}
+		return old(dir)
+	}
+	t.Cleanup(func() { markerDirSync = old })
+	if err := prepareFaultMarkerDir(markerDir); !errors.Is(err, ErrFaultMarkerDirUnwritable) {
+		t.Fatalf("a failed ancestor sync: %v; want ErrFaultMarkerDirUnwritable", err)
 	}
 }
