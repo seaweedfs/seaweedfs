@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -18,8 +19,9 @@ import (
 
 // ErrSourceKeptReadonly marks a move failure whose recovery deliberately keeps
 // the source volume readonly — the target copy may hold data the source lacks
-// (an ambiguous source delete, or an undeletable stale copy). Callers that
-// froze the source themselves must not thaw it on this error.
+// (an ambiguous source delete, an undeletable stale copy, or a copy that may
+// have taken writes and is kept). Callers that froze the source themselves
+// must not thaw it on this error.
 var ErrSourceKeptReadonly = errors.New("the source volume is deliberately kept readonly")
 
 // VolumeMoveOptions control LiveMoveVolume.
@@ -115,7 +117,14 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 			}
 			if cleanupTarget {
 				// The target copy may be missing tailed entries; remove it so
-				// the source stays the only replica.
+				// the source stays the only replica — unless it may hold
+				// writes the source never saw.
+				if keepErr := m.checkCopyTookNoWrites(cleanupCtx, volumeId, source, target, opts.DiskType); keepErr != nil {
+					fmt.Fprintf(opts.Writer, "volume %d is left readonly on %s and its copy on %s is kept: %v; keep one copy: delete the other, then volume.mark -node <the kept one> -volumeId %d -writable\n", volumeId, source, target, keepErr, volumeId)
+					glog.Warningf("volume %d is left readonly on %s and its copy on %s is kept: %v; keep one copy: delete the other, then volume.mark -node <the kept one> -volumeId %d -writable", volumeId, source, target, keepErr, volumeId)
+					err = fmt.Errorf("%w: %v: %w", ErrSourceKeptReadonly, keepErr, err)
+					return
+				}
 				if dErr := m.DeleteVolume(cleanupCtx, volumeId, target, false, false, true); dErr != nil {
 					// Restoring the source while the stale target stays mounted
 					// risks divergent replicas; keep the source readonly. A
@@ -342,6 +351,52 @@ func (m *Mover) probeVolume(ctx context.Context, volumeId needle.VolumeId, serve
 		return false, true
 	}
 	return false, false
+}
+
+// checkCopyTookNoWrites fails unless the copy on target is shown to hold no
+// write the source lacks. A copy on the source's disk type shares its volume
+// layout with the readonly source, where the master hands out no writes, so it
+// goes as before. A copy on another disk type sits in a layout of its own:
+// for a volume with a single copy, the master can hand it out for writes
+// before its duplicate volume id check, which runs after the registration,
+// marks every copy readonly. That copy is frozen, across restarts, and goes
+// only while it equals the source in .dat and .idx size, file count and
+// compaction revision. A copy that took a delete no longer equals the source
+// and is kept too, as is one that lacks a source write the tail did not
+// deliver. diskType is the move's requested disk type, used when a status
+// cannot be read.
+func (m *Mover) checkCopyTookNoWrites(ctx context.Context, volumeId needle.VolumeId, source, target pb.ServerAddress, diskType string) error {
+	sourceStatus, sourceErr := m.ReadVolumeFileStatus(ctx, volumeId, source)
+	targetStatus, targetErr := m.ReadVolumeFileStatus(ctx, volumeId, target)
+	sameDiskType := false
+	switch {
+	case sourceErr == nil && targetErr == nil:
+		sameDiskType = types.ToDiskType(sourceStatus.DiskType) == types.ToDiskType(targetStatus.DiskType)
+	case diskType == "":
+		sameDiskType = true // the copy keeps the source's disk type
+	case sourceErr == nil:
+		sameDiskType = types.ToDiskType(sourceStatus.DiskType) == types.ToDiskType(diskType)
+	}
+	if sameDiskType {
+		return nil
+	}
+	if err := m.MarkVolumeWritable(ctx, volumeId, target, false, true); err != nil {
+		return fmt.Errorf("the copy on %s could not be marked readonly and may still take writes: %v", target, err)
+	}
+	if sourceErr != nil {
+		return fmt.Errorf("read volume %d status on %s: %v", volumeId, source, sourceErr)
+	}
+	// Read the copy again: a write can land before the mark.
+	if targetStatus, targetErr = m.ReadVolumeFileStatus(ctx, volumeId, target); targetErr != nil {
+		return fmt.Errorf("read volume %d status on %s: %v", volumeId, target, targetErr)
+	}
+	if targetStatus.DatFileSize != sourceStatus.DatFileSize || targetStatus.IdxFileSize != sourceStatus.IdxFileSize ||
+		targetStatus.FileCount != sourceStatus.FileCount || targetStatus.CompactionRevision != sourceStatus.CompactionRevision {
+		return fmt.Errorf("the copy differs from the source: .dat %d vs %d bytes, .idx %d vs %d bytes, %d vs %d files, compaction revision %d vs %d; the copy may hold writes the source lacks, the source writes the tail did not deliver",
+			targetStatus.DatFileSize, sourceStatus.DatFileSize, targetStatus.IdxFileSize, sourceStatus.IdxFileSize,
+			targetStatus.FileCount, sourceStatus.FileCount, targetStatus.CompactionRevision, sourceStatus.CompactionRevision)
+	}
+	return nil
 }
 
 // restoreVolumeWritable undoes a readonly mark after a failed move, including

@@ -370,6 +370,188 @@ func TestLiveMoveVolumeTailErrorAborts(t *testing.T) {
 	}
 }
 
+// callIndex returns the position of call in calls, or -1.
+func callIndex(calls []string, call string) int {
+	for i, c := range calls {
+		if c == call {
+			return i
+		}
+	}
+	return -1
+}
+
+// onDisk sets the disk type a status reports.
+func onDisk(diskType string, s *volume_server_pb.ReadVolumeFileStatusResponse) *volume_server_pb.ReadVolumeFileStatusResponse {
+	s.DiskType = diskType
+	return s
+}
+
+// copyOnAnotherDisk sets up a move to ssd whose tail fails after the copy, the
+// copy on dst reporting copyStatus.
+func copyOnAnotherDisk(copyStatus *volume_server_pb.ReadVolumeFileStatusResponse) *fakeCluster {
+	cluster := newFakeCluster()
+	cluster.status[string(srcAddr)] = volumeStatus(1000, 100, 10)
+	cluster.status[string(dstAddr)] = onDisk("ssd", copyStatus)
+	cluster.statusFailures[string(dstAddr)] = 1 // no volume on the target before the copy
+	cluster.errs["dst:8080 VolumeTailReceiver"] = errors.New("tail failed")
+	return cluster
+}
+
+func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskThatDiffers(t *testing.T) {
+	// A copy on another disk type sits in a volume layout of its own, and the
+	// master can hand it writes before it marks the duplicate readonly.
+	// Deleting it on abort could lose them, so any difference keeps it.
+	compacted := volumeStatus(1000, 100, 10)
+	compacted.CompactionRevision = 1
+	for name, copyStatus := range map[string]*volume_server_pb.ReadVolumeFileStatusResponse{
+		"took a write":           volumeStatus(1100, 116, 11),
+		"took a delete":          volumeStatus(1100, 116, 10),
+		"lacks a source write":   volumeStatus(900, 84, 9),
+		"compacted since a copy": compacted,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster := copyOnAnotherDisk(copyStatus)
+
+			err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
+			if !errors.Is(err, ErrSourceKeptReadonly) || !strings.Contains(err.Error(), "the copy differs from the source") {
+				t.Fatalf("expected both copies kept, got: %v", err)
+			}
+			calls := cluster.callList()
+			if callIndex(calls, "dst:8080 VolumeDelete") >= 0 {
+				t.Fatalf("deleted a copy that may hold writes the source lacks: %v", calls)
+			}
+			if callIndex(calls, "src:8080 VolumeMarkWritable") >= 0 {
+				t.Fatalf("reopened the source beside the kept copy: %v", calls)
+			}
+			if callIndex(calls, "dst:8080 VolumeMarkReadonly") < 0 {
+				t.Fatalf("left the copy writable: %v", calls)
+			}
+			if last := cluster.readonlyReqs[len(cluster.readonlyReqs)-1]; !last.Persist {
+				t.Errorf("the kept copy's freeze is not persisted: %+v", last)
+			}
+		})
+	}
+}
+
+func TestLiveMoveVolumeAbortDeletesACopyOnAnotherDiskThatMatchesTheSource(t *testing.T) {
+	cluster := copyOnAnotherDisk(volumeStatus(1000, 100, 10))
+
+	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
+	if err == nil || errors.Is(err, ErrSourceKeptReadonly) {
+		t.Fatalf("expected a plain abort, got: %v", err)
+	}
+	calls := cluster.callList()
+	frozen, deleted := callIndex(calls, "dst:8080 VolumeMarkReadonly"), callIndex(calls, "dst:8080 VolumeDelete")
+	if frozen < 0 || deleted < frozen {
+		t.Fatalf("expected the copy frozen before it is checked and deleted: %v", calls)
+	}
+	if fmt.Sprint(calls[len(calls)-2:]) != fmt.Sprint([]string{"dst:8080 VolumeDelete", "src:8080 VolumeMarkWritable"}) {
+		t.Fatalf("expected target cleanup then source restore, got: %v", calls)
+	}
+}
+
+func TestLiveMoveVolumeAbortKeepsAnUnreadableCopyOnAnotherDisk(t *testing.T) {
+	cluster := copyOnAnotherDisk(volumeStatus(1000, 100, 10))
+	cluster.statusFailures[string(dstAddr)] = 3 // none before the copy, then unreadable on both checks
+
+	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
+	if !errors.Is(err, ErrSourceKeptReadonly) {
+		t.Fatalf("expected both copies kept, got: %v", err)
+	}
+	if callIndex(cluster.callList(), "dst:8080 VolumeDelete") >= 0 {
+		t.Fatalf("deleted a copy it could not check: %v", cluster.callList())
+	}
+}
+
+func TestLiveMoveVolumeCanceledMoveKeepsACopyOnAnotherDiskThatTookWrites(t *testing.T) {
+	// A caller that froze the source itself, as volume.tier.move does, cancels
+	// the move after the copy while the copy has taken a write.
+	cluster := copyOnAnotherDisk(volumeStatus(1100, 116, 11))
+	cluster.readonly[string(srcAddr)] = true
+	cluster.errs["dst:8080 VolumeTailReceiver"] = context.Canceled
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := cluster.mover().LiveMoveVolume(ctx, 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd", IdleTimeout: time.Minute})
+	if !errors.Is(err, ErrSourceKeptReadonly) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected the canceled move to keep both copies, got: %v", err)
+	}
+	if callIndex(cluster.callList(), "dst:8080 VolumeDelete") >= 0 {
+		t.Fatalf("deleted a copy that may hold writes the source lacks: %v", cluster.callList())
+	}
+}
+
+func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskItCannotFreeze(t *testing.T) {
+	cluster := copyOnAnotherDisk(volumeStatus(1000, 100, 10))
+	cluster.errs["dst:8080 VolumeMarkReadonly"] = errors.New("target unreachable")
+
+	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
+	if !errors.Is(err, ErrSourceKeptReadonly) || !strings.Contains(err.Error(), "may still take writes") {
+		t.Fatalf("expected the copy kept and reported as possibly writable, got: %v", err)
+	}
+	if callIndex(cluster.callList(), "dst:8080 VolumeDelete") >= 0 {
+		t.Fatalf("deleted a copy it could not freeze: %v", cluster.callList())
+	}
+}
+
+func TestLiveMoveVolumeAbortDeletesAnUnreadableCopyOnTheSourceDisk(t *testing.T) {
+	// volume.balance asks for the volume's own disk type. With the copy's
+	// status unreadable, the source's disk type shows the copy shares its
+	// layout, and the abort removes the copy as before.
+	cluster := newFakeCluster()
+	cluster.status[string(srcAddr)] = onDisk("ssd", volumeStatus(1000, 100, 10))
+	cluster.status[string(dstAddr)] = onDisk("ssd", volumeStatus(1000, 100, 10))
+	cluster.statusFailures[string(dstAddr)] = 2 // none before the copy, then unreadable
+	cluster.errs["dst:8080 VolumeTailReceiver"] = errors.New("tail failed")
+
+	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
+	if err == nil || errors.Is(err, ErrSourceKeptReadonly) {
+		t.Fatalf("expected a plain abort, got: %v", err)
+	}
+	calls := cluster.callList()
+	if fmt.Sprint(calls[len(calls)-2:]) != fmt.Sprint([]string{"dst:8080 VolumeDelete", "src:8080 VolumeMarkWritable"}) {
+		t.Fatalf("expected target cleanup then source restore, got: %v", calls)
+	}
+}
+
+func TestLiveMoveVolumeAbortTakesHddAndAnEmptyDiskTypeAsOne(t *testing.T) {
+	cluster := newFakeCluster()
+	cluster.status[string(srcAddr)] = volumeStatus(1000, 100, 10)
+	cluster.status[string(dstAddr)] = onDisk("hdd", volumeStatus(1100, 116, 11))
+	cluster.statusFailures[string(dstAddr)] = 1 // no volume on the target before the copy
+	cluster.errs["dst:8080 VolumeTailReceiver"] = errors.New("tail failed")
+
+	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "hdd"})
+	if err == nil || errors.Is(err, ErrSourceKeptReadonly) {
+		t.Fatalf("expected a plain abort, got: %v", err)
+	}
+	if callIndex(cluster.callList(), "dst:8080 VolumeMarkReadonly") >= 0 {
+		t.Fatalf("froze a copy on the source's disk type: %v", cluster.callList())
+	}
+}
+
+func TestLiveMoveVolumeAbortDeletesACopyOnTheSourceDisk(t *testing.T) {
+	// Beside the readonly source in one layout the copy is handed no writes;
+	// only deletes reach it, and the abort removes it as before.
+	cluster := newFakeCluster()
+	cluster.status[string(srcAddr)] = onDisk("ssd", volumeStatus(1000, 100, 10))
+	cluster.status[string(dstAddr)] = onDisk("ssd", volumeStatus(1100, 132, 10))
+	cluster.statusFailures[string(dstAddr)] = 1 // no volume on the target before the copy
+	cluster.errs["dst:8080 VolumeTailReceiver"] = errors.New("tail failed")
+
+	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
+	if err == nil || errors.Is(err, ErrSourceKeptReadonly) {
+		t.Fatalf("expected a plain abort, got: %v", err)
+	}
+	calls := cluster.callList()
+	if callIndex(calls, "dst:8080 VolumeMarkReadonly") >= 0 {
+		t.Fatalf("froze a copy on the source's disk type: %v", calls)
+	}
+	if fmt.Sprint(calls[len(calls)-2:]) != fmt.Sprint([]string{"dst:8080 VolumeDelete", "src:8080 VolumeMarkWritable"}) {
+		t.Fatalf("expected target cleanup then source restore, got: %v", calls)
+	}
+}
+
 func TestLiveMoveVolumeTailErrorToleratedForReadonlySource(t *testing.T) {
 	// A volume that was already readonly before the move was frozen for the
 	// whole copy, so a failed tail has nothing to deliver.
