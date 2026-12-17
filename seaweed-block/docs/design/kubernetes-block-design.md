@@ -9,7 +9,7 @@ The three design documents:
 | Document | Covers |
 |---|---|
 | [Core design](block-design.md) | The shared core: frontends and the Backend contract, walstore, the removed experimental engines, durability and `Sync`, authority and epochs, the replication engine, recovery; verification, lessons and known issues across the codebase |
-| [Agent workspace design](agent-workspace-design.md) | Agent workspace disks (proof of concept): one local replica per workspace, cuts to SeaweedFS, snapshots, forks, GC, host moves |
+| [Agent workspace design](agent-workspace-design.md) | Agent workspace disks (checkpointed mode): one local replica per workspace, cuts to SeaweedFS, snapshots, forks, GC, host moves |
 | Kubernetes block design (this document) | The product view of Kubernetes volumes: CSI, Helm and the operator controllers, replication and failover, multipath, promotion, readiness, the operation layer |
 
 The replication engine itself (shipping by LSN, barriers, durability modes, replica fencing, catch-up and rebuild decisions) is a core component and is described in [core §1.6](block-design.md#16-replication-and-failover). Conventions are those of the core document: code references name a file and a function; test references name the test function and its file. The state machines and invariants of this document are also in the shared ledger, [Invariants and state machines](invariants.md).
@@ -279,7 +279,7 @@ Status per feature is in [Kubernetes status](../kubernetes-status.md) and [what 
 - **Access modes:** `ReadWriteOnce` only (`SINGLE_NODE_WRITER`); RWX and ROX are refused.
 - **Raw block volumes** are accepted at create, but stage always formats and mounts, and publish is a bind mount (code reading; no test covers raw block).
 - **No topology-aware provisioning**, one RF per cluster on the failover path, and a single blockmaster (no master high availability).
-- **Security:** iSCSI CHAP is the only authentication. CSI, blockvolume and the controllers talk to blockmaster over plaintext, unauthenticated gRPC; NVMe/TCP has no authentication; there is no encryption.
+- **Security:** the chart's clients that call blockmaster (the CSI controller and node plugin, the status operator, the failback executor and the volume hosts) use mutual TLS, using client certificates mapped to roles; volume hosts have one certificate per host, not per volume. The chart runs blockmaster on the pod network only with mutual TLS. On the data path, iSCSI can use CHAP (off by default); NVMe/TCP has no authentication. Neither is encrypted.
 
 ## 10. Invariants and tests
 
@@ -320,5 +320,5 @@ These are found by reading the code at this revision; most are tracked for fixes
 - **The CSI node uses the controller's service account**, with write access to PVs, PVCs and `SwBlockVolume` objects.
 - **A create conflict surfaces as `Internal`.** blockmaster returns gRPC `AlreadyExists`, which `ControllerServer.CreateVolume` does not map to its conflict error.
 - **Nothing in Go code deletes the `SwBlockVolume` CR**; the gate scripts do.
-- **No authentication or encryption** on the control plane (see §9).
+- **No encryption on the data path**, and no authentication beyond optional iSCSI CHAP; the chart's blockmaster clients use mutual TLS (see §9).
 - **Single blockmaster.** Volumes cannot fail over while it is down.
