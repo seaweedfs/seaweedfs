@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/engine"
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 )
 
@@ -116,7 +116,8 @@ func TestStatusServer_WorkspacePrimaryNotReadyWithoutHeldLease(t *testing.T) {
 	view.workspaceGuard.Store(g)
 	check("guard without a grant", false)
 	g.mu.Lock()
-	g.until = now.Add(10 * time.Second)
+	g.boot = func() (time.Duration, error) { return time.Hour, nil }
+	g.until, g.untilBoot = now.Add(10*time.Second), time.Hour+10*time.Second
 	g.mu.Unlock()
 	check("lease held", true)
 	g.mu.Lock()

@@ -8,6 +8,12 @@ import "errors"
 // projection; open-time validation alone is insufficient.
 var ErrStalePrimary = errors.New("frontend: stale primary lineage")
 
+// ErrEffectUncertain is joined to a refusal that came after the operation may
+// have taken effect. ErrStalePrimary alone refuses before any effect, so a
+// session may repeat that operation on a reopened backend; with this one beside
+// it, it must not.
+var ErrEffectUncertain = errors.New("frontend: the operation may have taken effect")
+
 // ErrNotReady is returned by Provider.Open when the projection
 // never reports healthy before the context deadline, and by a Backend
 // while local recovery or chunk attachment is not yet operational.
