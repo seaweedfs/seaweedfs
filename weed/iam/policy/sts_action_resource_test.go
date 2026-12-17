@@ -84,6 +84,32 @@ func TestSTSActionDenyIgnoresRoleArnSpelling(t *testing.T) {
 	}
 }
 
+// Self-assumption and federation name no role, so an sts: Allow's Resource
+// does not narrow them.
+func TestSTSActionAllowWithoutRoleIgnoresResource(t *testing.T) {
+	engine := newMemoryPolicyEngine(t)
+	doc := &PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []Statement{{
+			Effect:   "Allow",
+			Action:   []string{"sts:GetFederationToken"},
+			Resource: []string{"arn:aws:sts::000000000000:federated-user/alice"},
+		}},
+	}
+	res, err := engine.EvaluatePolicyDocument(context.Background(), &EvaluationContext{
+		Principal:      "arn:aws:iam::000000000000:user/alice",
+		Action:         "sts:GetFederationToken",
+		Resource:       "arn:aws:s3:::*",
+		RequestContext: map[string]interface{}{},
+	}, "identity-policy", doc, EffectDeny)
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	if res.Effect != EffectAllow {
+		t.Errorf("got %s", res.Effect)
+	}
+}
+
 // A trust policy statement names principals, not resources; a Resource on it
 // does not stop it from matching the role being assumed.
 func TestTrustPolicyStatementIgnoresResource(t *testing.T) {
