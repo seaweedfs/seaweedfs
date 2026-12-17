@@ -667,7 +667,8 @@ const pcChangeable = 0x01
 // buildModePages returns the requested pages. With changeable set it
 // returns the changeable-values mask instead: no parameter can be
 // changed (MODE SELECT applies nothing and refuses clearing WCE), so
-// every parameter byte is zero and only the page headers remain.
+// the page headers and lengths are preserved, and the parameter bytes
+// are zero.
 func (h *SCSIHandler) buildModePages(pageCode uint8, changeable bool) []byte {
 	var pages [][]byte
 	switch pageCode {
@@ -715,13 +716,13 @@ func modePage0A() []byte {
 // modeSelect checks a MODE_SELECT(6/10) parameter list and applies
 // nothing. The Caching page reports WCE=1: a completed write may still
 // be buffered, SYNCHRONIZE_CACHE requests a backend sync, and FUA writes
-// keep their separate sync path. A Caching page in subpage format,
-// without a WCE byte, or with WCE cleared is refused with INVALID FIELD
-// IN PARAMETER LIST. A list that cannot be read whole (shorter than the
-// CDB says, or a block descriptor or page running past it) may hold such
-// a page and is refused with PARAMETER LIST LENGTH ERROR. A non-empty
-// list with SP=1 is refused with SAVING PARAMETERS NOT SUPPORTED: no page
-// can be saved. Other readable lists and the empty list return GOOD.
+// keep their separate sync path. An empty list returns GOOD. A nonempty
+// list with SP=1 returns SAVING PARAMETERS NOT SUPPORTED before parsing:
+// no page can be saved. For SP=0, an unreadable list (shorter than the
+// CDB says, or a block descriptor or page running past it) returns
+// PARAMETER LIST LENGTH ERROR, because it may hold a Caching page; a
+// Caching page in subpage format, without a WCE byte, or with WCE cleared
+// returns INVALID FIELD IN PARAMETER LIST; any other list returns GOOD.
 func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
 	listLen, headerLen := int(cdb[4]), 4
 	if cdb[0] == ScsiModeSelect10 {
@@ -770,7 +771,7 @@ func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
 		}
 		if code == 0x08 && (subpageFormat || pageLen < 1 || params[off+2]&0x04 == 0) {
 			return illegalRequest(ASCInvalidFieldInParamList, 0x00,
-				"MODE_SELECT would clear the write cache (WCE): a completed write may still be buffered until SYNCHRONIZE_CACHE")
+				"MODE_SELECT requires a Caching page in page format with WCE set")
 		}
 		off = end
 	}
