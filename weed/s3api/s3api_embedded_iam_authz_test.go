@@ -1,10 +1,12 @@
 package s3api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/stretchr/testify/assert"
@@ -228,5 +230,104 @@ func TestAuthorizeIamActionSelfServiceDefaultUnchanged(t *testing.T) {
 	for _, action := range iamSelfServiceActionNames {
 		assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), powerUser, action, ""), action)
 		assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), powerUser, action, "power_user"), action)
+	}
+}
+
+// A federated or STS session caller is not the local user its name matches, so
+// it needs an iam:<Action> grant even for its own name.
+func TestAuthorizeIamActionSelfServiceExcludesSessionCallers(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	federated := &Identity{Name: "admin"}
+	granted := &Identity{Name: "iam_operator", PolicyNames: []string{"IamAdminPolicy"}}
+
+	sessionRequests := map[string]func() *http.Request{
+		"jwt": func() *http.Request {
+			r := iamPostRequest("")
+			r.Header.Set(s3_constants.SeaweedFSSessionTokenHeader, "token")
+			return r
+		},
+		"sigv4": func() *http.Request {
+			r := iamPostRequest("")
+			r.Header.Set("X-Amz-Security-Token", "token")
+			return r
+		},
+	}
+	for name, newRequest := range sessionRequests {
+		t.Run(name, func(t *testing.T) {
+			for _, action := range iamSelfServiceActionNames {
+				for _, target := range []string{"", federated.Name} {
+					assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(newRequest(), federated, action, target),
+						"%s on %q", action, target)
+				}
+				assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(newRequest(), granted, action, ""), action)
+			}
+		})
+	}
+}
+
+// A session caller's grant scoped to its own user ARN covers its self-service
+// actions, as it does with selfServiceRequiresGrant set.
+func TestAuthorizeIamActionSelfServiceSessionScopedGrant(t *testing.T) {
+	iam := newIamAuthzTestIam(t)
+	require.NoError(t, iam.PutPolicy("OwnKeysPolicy", `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["iam:CreateAccessKey"],"Resource":["arn:aws:iam:::user/fed_user"]}]}`))
+	caller := &Identity{Name: "fed_user", PolicyNames: []string{"OwnKeysPolicy"}}
+	newRequest := func() *http.Request {
+		r := iamPostRequest("")
+		r.Header.Set("X-Amz-Security-Token", "token")
+		return r
+	}
+
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(newRequest(), caller, "CreateAccessKey", ""))
+	assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(newRequest(), caller, "CreateAccessKey", "fed_user"))
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(newRequest(), caller, "CreateAccessKey", "someone_else"))
+	assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(newRequest(), caller, "DeleteAccessKey", ""))
+}
+
+func denyOwnKeysPolicy(resource string) string {
+	return `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["iam:CreateAccessKey","iam:DeleteAccessKey","iam:UpdateAccessKey","iam:ListAccessKeys","iam:GetUser"],"Resource":["` + resource + `"]}]}`
+}
+
+// An explicit Deny on a self-service action wins over the default carve-out.
+func TestAuthorizeIamActionSelfServiceHonorsExplicitDeny(t *testing.T) {
+	for _, resource := range []string{"*", "arn:aws:iam:::*", "arn:aws:iam:::user/key_owner", "arn:aws:iam:::user/${aws:username}"} {
+		t.Run(resource, func(t *testing.T) {
+			iam := newIamAuthzTestIam(t)
+			require.NoError(t, iam.PutPolicy("DenyOwnKeysPolicy", denyOwnKeysPolicy(resource)))
+			owner := &Identity{Name: "key_owner", PolicyNames: []string{"PowerUserPolicy", "DenyOwnKeysPolicy"}}
+
+			for _, action := range iamSelfServiceActionNames {
+				assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), owner, action, ""), "%s on itself, implicit", action)
+				assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), owner, action, "key_owner"), "%s on itself", action)
+			}
+		})
+	}
+
+	iam := newIamAuthzTestIam(t)
+	require.NoError(t, iam.PutPolicy("DenyOtherKeysPolicy", denyOwnKeysPolicy("arn:aws:iam:::user/someone_else")))
+	owner := &Identity{Name: "key_owner", PolicyNames: []string{"PowerUserPolicy", "DenyOtherKeysPolicy"}}
+	for _, action := range iamSelfServiceActionNames {
+		assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), owner, action, ""), action)
+	}
+}
+
+func TestAuthorizeIamActionSelfServiceHonorsIAMManagerDeny(t *testing.T) {
+	for _, resource := range []string{"arn:aws:iam:::user/key_owner", "arn:aws:iam:::user/${aws:username}"} {
+		t.Run(resource, func(t *testing.T) {
+			manager := newTestSTSIntegrationManager(t)
+			require.NoError(t, manager.CreatePolicy(context.Background(), "", "DenyOwnKeys", &policy.PolicyDocument{
+				Version: "2012-10-17",
+				Statement: []policy.Statement{{
+					Effect:   "Deny",
+					Action:   []string{"iam:CreateAccessKey"},
+					Resource: []string{resource},
+				}},
+			}))
+			iam := &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(manager, "")}
+			owner := &Identity{Name: "key_owner", PolicyNames: []string{"DenyOwnKeys"}}
+
+			assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), owner, "CreateAccessKey", ""))
+			assert.Equal(t, s3err.ErrAccessDenied, iam.AuthorizeIamAction(iamPostRequest(""), owner, "CreateAccessKey", "key_owner"))
+			assert.Equal(t, s3err.ErrNone, iam.AuthorizeIamAction(iamPostRequest(""), owner, "ListAccessKeys", ""))
+		})
 	}
 }

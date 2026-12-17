@@ -2701,11 +2701,12 @@ func iamTargetUserName(action string, r *http.Request) string {
 // data-plane policy, which says nothing about administering the credential
 // store.
 //
-// By default users may run self-service actions against their own identity
-// without any IAM grant. With selfServiceRequiresGrant set they need the
+// By default users signing with their own keys may run self-service actions
+// against their own identity without any IAM grant, unless a policy explicitly
+// denies it. With selfServiceRequiresGrant set they need the
 // iam:<Action> grant as AWS requires, authorized against the target user's
 // ARN (the caller's own when UserName is empty), so a policy can confine it
-// to the caller's own keys.
+// to the caller's own keys. Session callers always need that grant.
 func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identity *Identity, action, targetUserName string) s3err.ErrorCode {
 	// The anonymous identity has no user of its own, so every self-service
 	// action it names would run against someone else's.
@@ -2719,7 +2720,7 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	if iamRequiresSelfTarget(action) && targetUserName != "" {
 		resource = fmt.Sprintf("arn:aws:iam:::user/%s", targetUserName)
 	}
-	if iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) {
+	if iamRequiresAdminForOthers(action) && (iam.selfServiceRequiresGrant || hasSessionToken(r)) {
 		target := targetUserName
 		if target == "" {
 			target = identity.Name
@@ -2729,7 +2730,12 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	if !identity.allowsPermissionBoundary(r, Action("iam:"+action), resource, "") {
 		return s3err.ErrAccessDenied
 	}
-	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && (targetUserName == "" || targetUserName == identity.Name) {
+	// A session caller's name is a federated subject or session id, not the
+	// local user of the same name.
+	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && !hasSessionToken(r) && (targetUserName == "" || targetUserName == identity.Name) {
+		if iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, Action("iam:"+action), fmt.Sprintf("arn:aws:iam:::user/%s", identity.Name), "") {
+			return s3err.ErrAccessDenied
+		}
 		return s3err.ErrNone
 	}
 	if identity.isAdmin() {
