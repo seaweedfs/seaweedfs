@@ -24,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/core/storeident"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -1622,11 +1623,21 @@ func (h *Host) emitSupportingReadyMarker(info adapter.AssignmentInfo) {
 }
 
 // ReplicaStoreRecord asks the master for this replica's store record
-// (LifecycleService.GetReplicaStore) before the local store is opened.
+// (LifecycleService.GetReplicaStore) before the local store is opened. An error
+// is ErrMasterUnreachable when the call never had a connection: the status code
+// does not tell, a master that cannot read the record answers Unavailable too.
 func (h *Host) ReplicaStoreRecord(ctx context.Context) (*control.GetReplicaStoreResponse, error) {
-	return control.NewLifecycleServiceClient(h.conn).GetReplicaStore(ctx, &control.GetReplicaStoreRequest{
-		ServerId: h.cfg.ServerID, VolumeId: h.cfg.VolumeID, ReplicaId: h.cfg.ReplicaID})
+	var master peer.Peer // set only for a call that got a connection
+	rec, err := control.NewLifecycleServiceClient(h.conn).GetReplicaStore(ctx, &control.GetReplicaStoreRequest{
+		ServerId: h.cfg.ServerID, VolumeId: h.cfg.VolumeID, ReplicaId: h.cfg.ReplicaID}, grpc.Peer(&master))
+	if err != nil && master.Addr == nil {
+		return rec, fmt.Errorf("%w: %w", ErrMasterUnreachable, err)
+	}
+	return rec, err
 }
+
+// ErrMasterUnreachable: a call ended without a connection to the master.
+var ErrMasterUnreachable = errors.New("no connection to blockmaster")
 
 // epochStartTimeout bounds a primary's epoch-start entry at admission: the
 // local read, write and sync of LBA 0 and handing the entry to the peers'

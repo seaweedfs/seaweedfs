@@ -17,6 +17,7 @@ import (
 	"time"
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -26,12 +27,12 @@ import (
 type storeRecordMaster struct {
 	control.UnimplementedLifecycleServiceServer
 	mu   sync.Mutex
-	mode string // "creating", "ended", "older", "unavailable"
+	mode string // "creating", "ended", "older", "unavailable", "hang"
 }
 
 func (m *storeRecordMaster) set(mode string) { m.mu.Lock(); m.mode = mode; m.mu.Unlock() }
 
-func (m *storeRecordMaster) GetReplicaStore(_ context.Context, q *control.GetReplicaStoreRequest) (*control.GetReplicaStoreResponse, error) {
+func (m *storeRecordMaster) GetReplicaStore(ctx context.Context, q *control.GetReplicaStoreRequest) (*control.GetReplicaStoreResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch m.mode {
@@ -43,6 +44,9 @@ func (m *storeRecordMaster) GetReplicaStore(_ context.Context, q *control.GetRep
 		return &control.GetReplicaStoreResponse{Listed: true, CreationEnded: true}, nil
 	case "older":
 		return nil, status.Error(codes.Unimplemented, "unknown method GetReplicaStore")
+	case "hang": // connected, and no answer within the holder's limit
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	return nil, status.Error(codes.Unavailable, "lifecycle store unavailable")
 }
@@ -196,7 +200,7 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	}
 	empty(t, exitWorkspaceSuperseded, "store_lost")
 
-	for mode, reason := range map[string]string{"older": "master_too_old", "unavailable": "store_record_unreadable"} {
+	for mode, reason := range map[string]string{"older": "master_too_old", "unavailable": "store_record_unreadable", "hang": "store_record_unreadable"} {
 		m.set(mode)
 		if code, _, out := runHolder(t, bin, ln.Addr().String(), root, locks, nil, 60*time.Second); code != exitWorkspaceRetry || !strings.Contains(out, reason) {
 			t.Fatalf("%s master, empty state: exit %d, want 75 %s\n%s", mode, code, reason, out)
@@ -206,11 +210,7 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 
 	// No connection to the master is not a fault of the store or its record:
 	// no process listens there, or one accepts and never speaks.
-	silent, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer silent.Close()
+	silent := waits.Listen(t)
 	srv.Stop() // closes ln
 	for name, addr := range map[string]string{"stopped": ln.Addr().String(), "silent": silent.Addr().String()} {
 		if code, _, out := runHolder(t, bin, addr, root, locks, nil, 60*time.Second); code != exitWorkspaceRetry || !strings.Contains(out, "reason=master_unreachable") {
