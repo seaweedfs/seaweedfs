@@ -624,11 +624,11 @@ sudo modprobe nvme_tcp &&
 swb_alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
 swb_owns()  { ss -ltnpH "sport = :$1" | grep -q "pid=$2,"; }   # port $1 held by pid $2
 swb_nqn() {   # prints connected or absent; fails when a subsystem record cannot be read
-  local s n st=absent
-  ls -A /sys/class/nvme-subsystem >/dev/null || { echo "STOP: the NVMe subsystem list cannot be read" >&2; return 1; }
-  for s in /sys/class/nvme-subsystem/nvme-subsys*; do
-    [ -e "$s" ] || continue
-    read -r n < "$s/subsysnqn" || { echo "STOP: ${s##*/} cannot be read" >&2; return 1; }
+  local s n subs st=absent
+  subs=$(ls -A /sys/class/nvme-subsystem) || { echo "STOP: the NVMe subsystem list cannot be read" >&2; return 1; }
+  for s in $subs; do   # names from the listing above; every subsystem record must be readable
+    case "$s" in nvme-subsys*) ;; *) continue ;; esac
+    read -r n < "/sys/class/nvme-subsystem/$s/subsysnqn" || { echo "STOP: $s cannot be read" >&2; return 1; }
     [ "$n" != "$NQN" ] || st=connected
   done
   echo "$st"

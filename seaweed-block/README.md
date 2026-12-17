@@ -134,10 +134,10 @@ host where the trial's NQN is not connected yet: steps 5 and 7 act on every devi
 ```bash
 NQN=nqn.2026-05.io.seaweedfs:v1
 ok=1
-ls -A /sys/class/nvme-subsystem >/dev/null || { echo "STOP: the NVMe subsystem list cannot be read"; ok=0; }
-for s in /sys/class/nvme-subsystem/nvme-subsys*; do
-  [ -e "$s" ] || continue
-  read -r n < "$s/subsysnqn" || { echo "STOP: ${s##*/} cannot be read"; ok=0; continue; }
+subs=$(ls -A /sys/class/nvme-subsystem) || { echo "STOP: the NVMe subsystem list cannot be read"; ok=0; }
+for s in $subs; do   # names from the listing above; every subsystem record must be readable
+  case "$s" in nvme-subsys*) ;; *) continue ;; esac
+  read -r n < "/sys/class/nvme-subsystem/$s/subsysnqn" || { echo "STOP: $s cannot be read"; ok=0; continue; }
   [ "$n" != "$NQN" ] || { echo "STOP: $NQN is already connected"; ok=0; }
 done
 [ "$ok" = 1 ] && sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n "$NQN" --ctrl-loss-tmo=180 --reconnect-delay=2 &&
@@ -203,11 +203,11 @@ for 3 minutes):
 ```bash
 NQN=nqn.2026-05.io.seaweedfs:v1
 nqn_left() {   # prints yes or no; fails when a subsystem record cannot be read
-  local s n left=no
-  ls -A /sys/class/nvme-subsystem >/dev/null || { echo "STOP: the NVMe subsystem list cannot be read" >&2; return 1; }
-  for s in /sys/class/nvme-subsystem/nvme-subsys*; do
-    [ -e "$s" ] || continue
-    read -r n < "$s/subsysnqn" || { echo "STOP: ${s##*/} cannot be read" >&2; return 1; }
+  local s n subs left=no
+  subs=$(ls -A /sys/class/nvme-subsystem) || { echo "STOP: the NVMe subsystem list cannot be read" >&2; return 1; }
+  for s in $subs; do   # names from the listing above; every subsystem record must be readable
+    case "$s" in nvme-subsys*) ;; *) continue ;; esac
+    read -r n < "/sys/class/nvme-subsystem/$s/subsysnqn" || { echo "STOP: $s cannot be read" >&2; return 1; }
     [ "$n" != "$NQN" ] || left=yes
   done
   echo "$left"
