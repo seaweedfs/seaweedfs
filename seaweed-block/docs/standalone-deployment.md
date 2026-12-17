@@ -637,8 +637,8 @@ swb_stop() {   # idempotent: undoes only what swb_start did; safe to run again
   if [ -n "$SWB_OWN_NQN" ]; then
     st=$(swb_nqn) || { echo "cannot tell whether $NQN is connected: nothing stopped"; return 1; }
     if [ "$st" = connected ]; then
-      sudo nvme disconnect -n "$NQN" >/dev/null ||
-        { echo "nvme disconnect failed: $NQN is still connected; nothing stopped"; return 1; }
+      sudo nvme disconnect -n "$NQN" >/dev/null && st=$(swb_nqn) && [ "$st" = absent ] ||
+        { echo "nvme disconnect failed: $NQN may still be connected; nothing stopped"; return 1; }
     fi
   fi
   for p in $VPID $MPID; do swb_alive "$p" && kill "$p"; done

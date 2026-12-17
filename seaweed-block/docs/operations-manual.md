@@ -640,9 +640,21 @@ Sizes and start time:
 
 Stop the workload using `/mnt/v1` first. Each line runs the next command only when the one before it succeeded:
 
-```sh
-# NVMe/TCP guest
-sudo umount /mnt/v1 && sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && sudo /usr/local/bin/sw-block volume stop v1
+```bash
+# NVMe/TCP guest, in bash; nvme disconnect can exit 0 without removing a controller, so the stop
+# runs only when the NQN is no longer connected afterwards
+NQN=nqn.2026-05.io.seaweedfs:v1
+nqn_left() {   # prints yes or no; fails when a subsystem record cannot be read
+  local s n left=no
+  for s in /sys/class/nvme-subsystem/nvme-subsys*; do
+    [ -e "$s" ] || continue
+    read -r n < "$s/subsysnqn" || { echo "STOP: ${s##*/} cannot be read" >&2; return 1; }
+    [ "$n" != "$NQN" ] || left=yes
+  done
+  echo "$left"
+}
+sudo umount /mnt/v1 && sudo nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] &&
+  sudo /usr/local/bin/sw-block volume stop v1
 ```
 
 ```sh
@@ -657,15 +669,18 @@ rerunning the line. If a later command fails, do not rerun the whole line.
 If the disconnect or logout failed, the device is still attached. Before retrying it, check that nothing is mounted
 from the disk: with `DEV` set in this shell to the device section 3 identified (set again from that step, never a
 value left from another volume), this prints `nothing mounted` only when the mount
-table was read and neither `/mnt/v1` nor the device, under any path, is mounted. Retry only after it prints
+table was read and shows neither `/mnt/v1` nor the device, under any path, and the disk has no partitions and no
+holders (such as a device-mapper layer). Retry only after it prints
 `nothing mounted`; on any other output, stop:
 
 ```bash
-m=$(cat "/sys/block/${DEV#/dev/}/dev") && MI=$(cat /proc/self/mountinfo) &&
+N=${DEV#/dev/} && m=$(cat "/sys/block/$N/dev") && H=$(ls -A "/sys/block/$N/holders") && [ -z "$H" ] &&
+  ! compgen -G "/sys/block/$N/$N*" >/dev/null && MI=$(cat /proc/self/mountinfo) &&
   printf '%s\n' "$MI" | awk -v m="$m" '$5 == "/mnt/v1" || $3 == m {f=1} END {exit (f ? 1 : 0)}' && echo 'nothing mounted'
 ```
 
-Then fix the cause and run only the disconnect or logout, then the stop.
+Then fix the cause and run only the disconnect or logout, then the stop (for NVMe, in the same shell:
+`sudo nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] && sudo /usr/local/bin/sw-block volume stop v1`).
 
 If only `volume stop` failed (the line runs it only after the unmount and the disconnect or logout succeeded), the
 device may already be gone, so this check does not apply. Do not reattach the volume to check it. Read the stop's
@@ -1801,10 +1816,12 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
 
 1. **On A**, check the files against the saved manifest and stop their writer. Then unmount and disconnect, the
    disconnect only after the unmount succeeded:
-   `umount /mnt/v1 && nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached`. Continue only after it
-   prints `detached`. If the unmount succeeded but the disconnect failed, set `DEV` to this volume's device as in
-   section 3 and run section 4's mount check (it must print `nothing mounted`), fix the cause and run only
-   `nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached`. Leave the holder running.
+   in bash, with `NQN` and `nqn_left` defined as in section 4:
+   `umount /mnt/v1 && nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] && echo detached`. Continue
+   only after it prints `detached` (the disconnect can exit 0 without removing a controller). If the unmount
+   succeeded but the disconnect did not, set `DEV` to this volume's device as in section 3 and run section 4's
+   mount check (it must print `nothing mounted`), fix the cause and run only
+   `nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] && echo detached`. Leave the holder running.
 2. **On A**, read the current replica `R` and epoch `E`, then seal. Copy the returned sealed HEAD generation `G`:
 
    ```sh

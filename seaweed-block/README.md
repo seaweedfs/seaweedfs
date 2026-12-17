@@ -199,20 +199,34 @@ when it was taken, `hello.txt` included: the `sync` of step 5 had flushed it.
 for 3 minutes):
 
 ```bash
-sudo umount /mnt/v1 && sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached
+NQN=nqn.2026-05.io.seaweedfs:v1
+nqn_left() {   # prints yes or no; fails when a subsystem record cannot be read
+  local s n left=no
+  for s in /sys/class/nvme-subsystem/nvme-subsys*; do
+    [ -e "$s" ] || continue
+    read -r n < "$s/subsysnqn" || { echo "STOP: ${s##*/} cannot be read" >&2; return 1; }
+    [ "$n" != "$NQN" ] || left=yes
+  done
+  echo "$left"
+}
+sudo umount /mnt/v1 && sudo nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] && echo detached
 ```
 
-Press Ctrl-C in terminal 1 only after it prints `detached`. If `umount` fails, read its error (often a process
+`nvme disconnect` can exit 0 without removing a controller, so `detached` is printed only when the NQN is no longer
+connected afterwards. Press Ctrl-C in terminal 1 only after it prints `detached`. If `umount` fails, read its error (often a process
 still using the filesystem) and resolve the cause before running the line again. If `umount` succeeded but the
-disconnect failed, first check that nothing is mounted from the disk: with `DEV` set as in step 5, this reads the
-mount table and prints `nothing mounted` only when neither `/mnt/v1` nor the device (under any path) is mounted:
+disconnect failed, first check that nothing is mounted from the disk: with `DEV` set as in step 5, this prints
+`nothing mounted` only when the disk has no partitions and no holders (such as a device-mapper layer), and the mount
+table was read and shows neither `/mnt/v1` nor the device, under any path:
 
 ```bash
-m=$(cat "/sys/block/${DEV#/dev/}/dev") && MI=$(cat /proc/self/mountinfo) &&
+N=${DEV#/dev/} && m=$(cat "/sys/block/$N/dev") && H=$(ls -A "/sys/block/$N/holders") && [ -z "$H" ] &&
+  ! compgen -G "/sys/block/$N/$N*" >/dev/null && MI=$(cat /proc/self/mountinfo) &&
   printf '%s\n' "$MI" | awk -v m="$m" '$5 == "/mnt/v1" || $3 == m {f=1} END {exit (f ? 1 : 0)}' && echo 'nothing mounted'
 ```
 
-Then fix the cause and run only `sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached`. Never disconnect a disk that is still mounted.
+Then fix the cause and run only `sudo nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] && echo detached`
+in the same shell. Never disconnect a disk that is still mounted.
 
 The data stays in `./swb-mini`. `mini` prints the `--reuse` command that starts the same trial again.
 
