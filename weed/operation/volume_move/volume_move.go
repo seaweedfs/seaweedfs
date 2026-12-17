@@ -120,6 +120,12 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 				// the source stays the only replica — unless it may hold
 				// writes the source never saw.
 				if keepErr := m.checkCopyTookNoWrites(cleanupCtx, volumeId, source, target, opts.DiskType); keepErr != nil {
+					// The two copies may each hold what the other lacks, so the
+					// source stays frozen across restarts too, even where the
+					// move only added to a readonly status.
+					if mErr := m.MarkVolumeWritable(cleanupCtx, volumeId, source, false, true); mErr != nil {
+						keepErr = fmt.Errorf("%v; the source's readonly mark was not persisted: %v", keepErr, mErr)
+					}
 					fmt.Fprintf(opts.Writer, "volume %d is left readonly on %s and its copy on %s is kept: %v; keep one copy: delete the other, then volume.mark -node <the kept one> -volumeId %d -writable\n", volumeId, source, target, keepErr, volumeId)
 					glog.Warningf("volume %d is left readonly on %s and its copy on %s is kept: %v; keep one copy: delete the other, then volume.mark -node <the kept one> -volumeId %d -writable", volumeId, source, target, keepErr, volumeId)
 					err = fmt.Errorf("%w: %v: %w", ErrSourceKeptReadonly, keepErr, err)

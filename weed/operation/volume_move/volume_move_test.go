@@ -426,8 +426,9 @@ func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskThatDiffers(t *testing.T) {
 			if callIndex(calls, "dst:8080 VolumeMarkReadonly") < 0 {
 				t.Fatalf("left the copy writable: %v", calls)
 			}
-			if last := cluster.readonlyReqs[len(cluster.readonlyReqs)-1]; !last.Persist {
-				t.Errorf("the kept copy's freeze is not persisted: %+v", last)
+			// The copy's freeze, then the source's: both persisted.
+			if n := len(cluster.readonlyReqs); n < 3 || !cluster.readonlyReqs[n-2].Persist || !cluster.readonlyReqs[n-1].Persist || calls[len(calls)-1] != "src:8080 VolumeMarkReadonly" {
+				t.Errorf("both copies' freezes must be persisted, the source's last: %v %+v", calls, cluster.readonlyReqs)
 			}
 		})
 	}
@@ -478,6 +479,12 @@ func TestLiveMoveVolumeCanceledMoveKeepsACopyOnAnotherDiskThatTookWrites(t *test
 	}
 	if callIndex(cluster.callList(), "dst:8080 VolumeDelete") >= 0 {
 		t.Fatalf("deleted a copy that may hold writes the source lacks: %v", cluster.callList())
+	}
+	// The source was readonly before the move, so its first freeze was not
+	// persisted; keeping the copy persists it.
+	calls := cluster.callList()
+	if first, last := cluster.readonlyReqs[0], cluster.readonlyReqs[len(cluster.readonlyReqs)-1]; first.Persist || !last.Persist || calls[len(calls)-1] != "src:8080 VolumeMarkReadonly" {
+		t.Errorf("expected the source's freeze persisted only on the keep path: %v %+v", calls, cluster.readonlyReqs)
 	}
 }
 
