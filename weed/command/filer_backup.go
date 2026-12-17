@@ -108,7 +108,7 @@ func runFilerBackup(cmd *Command, args []string) bool {
 	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.client")
 
 	clientId := util.RandomInt32()
-	var clientEpoch int32
+	var clientEpoch int64
 	var resumeTsNs int64
 
 	for {
@@ -126,7 +126,7 @@ const (
 	BackupKeyPrefix = "backup."
 )
 
-func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOptions, reExcludeFileName *regexp.Regexp, excludeFileNames []*wildcard.WildcardMatcher, excludePathPatterns []*wildcard.WildcardMatcher, clientId int32, clientEpoch int32, resumeTsNs int64) (int64, error) {
+func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOptions, reExcludeFileName *regexp.Regexp, excludeFileNames []*wildcard.WildcardMatcher, excludePathPatterns []*wildcard.WildcardMatcher, clientId int32, clientEpoch int64, resumeTsNs int64) (int64, error) {
 
 	// find data sink
 	dataSink := findSink(util.GetViper())
@@ -342,15 +342,7 @@ func doFilerBackup(grpcDialOption grpc.DialOption, backupOption *FilerBackupOpti
 	})
 
 	if dataSink.IsIncremental() && *filerBackupOptions.retentionDays > 0 {
-		go func() {
-			for {
-				now := time.Now()
-				time.Sleep(time.Hour * 24)
-				key := util.Join(targetPath, now.Add(-1*time.Hour*24*time.Duration(*filerBackupOptions.retentionDays)).Format("2006-01-02"))
-				_ = dataSink.DeleteEntry(util.Join(targetPath, key), true, true, nil)
-				glog.V(0).Infof("incremental backup delete directory:%s", key)
-			}
-		}()
+		startIncrementalBackupRetention(dataSink, targetPath, *filerBackupOptions.retentionDays)
 	}
 
 	prefix := sourcePath

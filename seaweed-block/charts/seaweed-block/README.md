@@ -13,20 +13,34 @@ mutating dashboard, operator reconciliation, backup/restore, or upgrade safety.
 
 ## Quick Install
 
-Use generated values for the supported alpha install path. The generator reads
-the live Kubernetes nodes and writes the node names/IPs that the launcher uses
-for placement. On a single-node lab it keeps loopback/local-consumer mode; on a
-multi-node lab it switches to non-loopback iSCSI with CHAP. For the
-experimental NVMe/TCP path, pass `--protocol nvme`; this switches to
-non-loopback NVMe/TCP, without enabling iSCSI CHAP.
+Use generated values for the supported alpha install path: run
+`sw-block ops generate-helm-values` from the same release tag as the chart and
+the images, as in
+[the Kubernetes quick start](../../docs/quickstart-kubernetes.md#step-1--generate-helm-values).
+It reads the live Kubernetes nodes and writes the node names/IPs that the
+launcher uses for placement. On a single-node lab it keeps loopback/local-consumer
+mode; on a multi-node lab it switches to non-loopback iSCSI with CHAP. For the
+experimental NVMe/TCP path, pass `--protocol nvme` to that command, without
+iSCSI CHAP: on several nodes it publishes non-loopback NVMe/TCP; on a single
+node it stays on loopback (`127.0.0.1`), unless the transport is RDMA.
 
-blockmaster runs with mutual TLS, so create its Secrets before installing
-(`tls.*` values name them; the helper issues development certificates, one
-node certificate per server id).
+Do not use `scripts/generate-helm-values-day1.sh` for a multi-node install: it
+always writes iSCSI and, on several nodes, `network.externalStatus: true`, which
+this chart refuses.
+
+blockmaster runs with mutual TLS, so create its Secrets before installing, in
+the namespace you install into (`tls.*` values name them; the helper issues
+development certificates, one node certificate per server id). The server ids
+are the rendered ones: each `blockNodes[]` entry's `serverID`, or its `name`
+when no `serverID` is set.
+
+Set `TAG` to the release you checked out (the chart and the images must be the
+same release), for example `TAG=v1.1.4`:
 
 ```bash
-SW_BLOCK_HELM_VALUES_OUT=values.day1.yaml \
-  bash scripts/generate-helm-values-day1.sh "$PWD"
+sw-block ops generate-helm-values --out values.day1.yaml \
+  --image ghcr.io/seaweedfs/seaweed-block:$TAG \
+  --csi-image ghcr.io/seaweedfs/seaweed-block-csi:$TAG
 
 bash scripts/k8s-alpha-certs.sh kube-system ~/.sw-block-alpha-tls <server id>...
 
@@ -35,19 +49,31 @@ helm install sw-block charts/seaweed-block \
   -f values.day1.yaml
 ```
 
-The raw chart defaults are render/development defaults only. Do not treat a
-plain `helm install sw-block charts/seaweed-block` as a release-gated install:
-it does not run preflight, does not discover the live Kubernetes node set, and
-can leave placement/launcher evidence incomplete on real labs.
+The raw chart defaults are not an install: a plain
+`helm install sw-block charts/seaweed-block` is refused at render, because the
+default `blockmaster.stateHostPath` needs `blockmaster.nodeSelector`
+`kubernetes.io/hostname`. Even with that set, it runs no preflight and does
+not discover the live Kubernetes node set.
 
 A complete three-node example is in
 [`examples/values-3node.yaml`](examples/values-3node.yaml): image tags, network
 and compat settings, CHAP, the StorageClass replication factor, and three
 `blockNodes` (`node-a`, `node-b`, `node-c`, with RFC 5737 documentation
-addresses). Copy it and replace the node names and addresses with your own:
+addresses). Copy it and replace the node names and addresses with your own,
+the image tags (`sha-<commit>`) with the release's, and the CHAP secret with a
+real one. blockmaster keeps its stores on one node's host path, so also pin it
+to that node; the chart refuses to render without it:
+
+```yaml
+blockmaster:
+  nodeSelector:
+    kubernetes.io/hostname: node-a   # the node label of the node that keeps blockmaster's stores
+```
+
+Install into the namespace that holds the TLS Secrets:
 
 ```bash
-helm install sw-block charts/seaweed-block -f my-values.yaml
+helm install sw-block charts/seaweed-block --namespace kube-system -f my-values.yaml
 ```
 
 `blockNodes[*].kubernetesNode` must match a real Kubernetes node name. The
@@ -109,7 +135,16 @@ knob.
 
 ## RF=3 Sync-Quorum Profile
 
-For the gated RF=3 recovery shape:
+For the gated RF=3 recovery shape, add these values to a complete values file,
+such as the generated host-path one, which pins blockmaster to a node; on their
+own they do not render. `replication.ackProfile` reaches the
+volumes only when `compat.launcherReplicationAckFlag` is true: without it the
+chart omits `--launcher-replication-ack` and blockmaster starts every holder
+`best-effort`, whatever `ackProfile` says. Set the gate only with an image of
+the same release as the chart. `sw-block ops
+generate-helm-values --ack-profile sync-quorum` also leaves the gate off: set
+it in the generated file. Replace the CHAP secret placeholder with a real
+secret.
 
 ```yaml
 storageClass:
@@ -117,6 +152,8 @@ storageClass:
 replication:
   ackProfile: sync-quorum
   expectedSlotsPerVolume: 3
+compat:
+  launcherReplicationAckFlag: true
 network:
   externalISCSI: true
   externalNVMe: false
@@ -128,10 +165,19 @@ chap:
   secret: replace-with-a-real-secret
 ```
 
+Before using it, check that `helm template` renders
+`--launcher-replication-ack=sync-quorum` in the blockmaster container's
+arguments, and after install that the generated blockvolume Deployments run
+with `--replication-ack=sync-quorum`.
+
 ## Stage 2 Multipath Baseline
 
 Stage 2 iSCSI ALUA/dm-multipath requires host prerequisites and is intentionally
-opt-in:
+opt-in. It is for single-replica volumes only: Stage 2 mounted failover is
+withdrawn for replicated volumes in v1.1.4, and the chart refuses
+`stage2Multipath.enabled` (and `csiNode.nvmeReconnect.enabled`) with
+`storageClass.replicationFactor` above 1, so it cannot be combined with the
+RF=3 profile above:
 
 ```yaml
 stage2Multipath:

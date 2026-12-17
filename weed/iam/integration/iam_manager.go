@@ -1817,7 +1817,8 @@ func setPrincipalContext(requestContext map[string]interface{}, principal string
 // chained STS caller, the inline session policy carried by sessionToken. Unlike
 // IsActionAllowed it does not require an allow — the absence of a matching
 // statement is not a denial. Used to enforce AWS deny-always-wins when the allow
-// is granted elsewhere (e.g. a role trust policy for sts:AssumeRole).
+// is granted elsewhere (e.g. a role trust policy for sts:AssumeRole). The
+// session policy bounds a trust policy grant, so it must allow an sts: action.
 //
 // A chained session that fails validation, has been revoked, or outlived its
 // role yields an error so callers fail closed. Raw OIDC tokens are skipped here — they are validated on
@@ -1888,6 +1889,9 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 			return false, fmt.Errorf("session policy evaluation failed: %w", err)
 		}
 		if hasExplicitDeny(result.MatchingStatements) {
+			return true, nil
+		}
+		if strings.HasPrefix(action, "sts:") && result.Effect != policy.EffectAllow {
 			return true, nil
 		}
 	}

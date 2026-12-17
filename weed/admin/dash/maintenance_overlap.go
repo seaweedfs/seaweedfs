@@ -26,6 +26,7 @@ var duplicableMaintenanceWork = []maintenanceWork{
 	{"EC balance", "ec_balance", types.TaskTypeECBalance, "ec.balance"},
 	{"EC encoding", "erasure_coding", types.TaskTypeErasureCoding, "ec.encode"},
 	{"vacuum", "vacuum", types.TaskTypeVacuum, "volume.vacuum"},
+	{"tier move", "volume_tier_move", "", "volume.tier.move"},
 }
 
 // MaintenanceOverlap names work that more than one scheduler runs.

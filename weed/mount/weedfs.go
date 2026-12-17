@@ -720,7 +720,7 @@ func (wfs *WFS) metadataFollowStart() time.Time {
 		// subscription may not be gone from the filer yet, and the filer
 		// replaces a subscription only for a higher epoch. Seconds since the
 		// epoch grow with every generation and every reconnect adds only one.
-		wfs.metaCache.SetSubscriptionEpoch(int32(time.Now().Unix()))
+		wfs.metaCache.SetSubscriptionEpoch(time.Now().Unix())
 	}
 	wfs.metaCache.NoteSubscribedTsNs(startTime.UnixNano())
 	return startTime

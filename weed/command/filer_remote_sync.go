@@ -24,7 +24,7 @@ type RemoteSyncOptions struct {
 	allMounts          *bool
 	mountsCheck        *time.Duration
 	clientId           int32
-	clientEpoch        int32
+	clientEpoch        int64
 	resumeTsNs         int64
 	// what resumeTsNs was earned under: the directory's remote location, and
 	// the offset stored when it was kept (resumeFor)

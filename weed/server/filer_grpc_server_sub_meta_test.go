@@ -545,3 +545,29 @@ func TestFilteredEventsEmitMaxUnsyncedMarker(t *testing.T) {
 	}
 	t.Logf("source emits marker{EventNotification:&{}, TsNs:%d} after %d filtered events", marker.TsNs, total)
 }
+
+func TestHandoverEpochAfter2038ReplacesRegistration(t *testing.T) {
+	fs := &FilerServer{option: &FilerOption{}, knownListeners: map[int32]int64{}}
+	before := time.Date(2038, 1, 19, 3, 14, 0, 0, time.UTC).Unix()
+	after := time.Date(2038, 1, 19, 3, 15, 0, 0, time.UTC).Unix()
+	if replacing, _, _ := fs.addClient("", "mount", "10.0.0.1:1", "/", 7, before); !replacing {
+		t.Fatal("predecessor registration was not added")
+	}
+	if replacing, alreadyKnown, _ := fs.addClient("", "mount", "10.0.0.1:2", "/", 7, after); !replacing || alreadyKnown {
+		t.Fatalf("successor registration replacing=%v alreadyKnown=%v, want it to replace the predecessor", replacing, alreadyKnown)
+	}
+	if fs.hasClient(7, before) {
+		t.Fatal("predecessor subscription still counts as registered")
+	}
+	fs.deleteClient("", "mount@10.0.0.1:1", 7, before)
+	if !fs.hasClient(7, after) {
+		t.Fatal("predecessor exit removed the successor registration")
+	}
+	resp, err := fs.ListMetadataSubscribers(context.Background(), &filer_pb.ListMetadataSubscribersRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Subscribers) != 1 || resp.Subscribers[0].ClientEpoch != after {
+		t.Fatalf("subscribers %v, want one at epoch %d", resp.Subscribers, after)
+	}
+}

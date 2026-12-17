@@ -108,3 +108,13 @@ func listScanCheck(t *testing.T, store *listScanStore, req *filer_pb.ListEntries
 		t.Fatalf("the store was scanned %d times, want %d", got, scans)
 	}
 }
+
+func TestListEntriesStopsAtLimitAfterExpiredEntry(t *testing.T) {
+	const page = filer.PaginationSize
+	store := &listScanStore{renameTestStore: newRenameTestStore()}
+	names := listScanFill(store, page+3, 0)
+	// Only one response remains when page two starts with an expired entry.
+	store.entries["/dir/"+names[page]].TtlSec = 1
+	want := append(names[:page:page], names[page+1])
+	listScanCheck(t, store, &filer_pb.ListEntriesRequest{Directory: "/dir", Limit: page + 1}, want, 2)
+}

@@ -3390,13 +3390,10 @@ pub async fn post_handler(
         .unwrap_or_default()
         .as_secs();
 
-    // Parse custom timestamp from query param
-    let ts_str = form_value("ts").unwrap_or_default();
-    let last_modified = if !ts_str.is_empty() {
-        ts_str.parse::<u64>().unwrap_or(now)
-    } else {
-        now
-    };
+    let last_modified = form_value("ts")
+        .and_then(|ts| ts.parse::<u64>().ok())
+        .filter(|&ts| ts != 0)
+        .unwrap_or(now);
 
     // Prefer the multipart filename before deriving MIME and other metadata.
     let filename = if !parsed_filename.is_empty() {
@@ -10336,6 +10333,44 @@ pub(crate) mod tests {
                     "{text:?}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_upload_with_zero_ts_uses_now() {
+        use tower::ServiceExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let volume = state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1;
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for (id, query) in [(0x6e7a_0c30u64, "?ts=0"), (0x6e7a_0c31, "?ts=x")] {
+            let response = super::super::volume_server::build_admin_router(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/1,{id:x}{TEST_COOKIE:08x}{query}"))
+                        .body(Body::from("payload"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED, "{query}");
+            let mut stored = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(TEST_COOKIE),
+                ..Needle::default()
+            };
+            volume.read_needle(&mut stored).unwrap();
+            assert!(stored.last_modified >= before, "{query}");
         }
     }
 

@@ -1275,7 +1275,12 @@ func (f *Filer) doListDirectoryEntries(ctx context.Context, p util.FullPath, sta
 			}
 			// Track that we found at least one valid (non-expired) entry
 			hasValidEntries = true
-			return eachEntryFunc(entry)
+			more, eachErr := eachEntryFunc(entry)
+			if !more {
+				// Stop refilling the page, but still clean up expiredEntries below.
+				expiredCount = 0
+			}
+			return more, eachErr
 		}
 	})
 	if err != nil {

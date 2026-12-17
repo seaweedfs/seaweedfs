@@ -1008,12 +1008,18 @@ func TestIsVacuumTtlExpired(t *testing.T) {
 		return n
 	}
 	noTtl := &needle.TTL{}
+	withoutAppendTime := func(n *needle.Needle) *needle.Needle {
+		n.AppendAtNs = 0
+		return n
+	}
 	tests := []struct {
 		name      string
 		n         *needle.Needle
 		volumeTtl *needle.TTL
 		want      bool
 	}{
+		{"own ttl not expired without append time", withoutAppendTime(newTtlNeedle(ttl7d, time.Hour)), noTtl, false},
+		{"own ttl expired without append time", withoutAppendTime(newTtlNeedle(ttl1h, 2*time.Hour)), noTtl, true},
 		{"no ttl flag", &needle.Needle{}, ttl1h, false},
 		{"own ttl not expired on plain volume", newTtlNeedle(ttl7d, time.Hour), noTtl, false},
 		{"own ttl expired on plain volume", newTtlNeedle(ttl1h, 2*time.Hour), noTtl, true},

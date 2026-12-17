@@ -38,7 +38,7 @@ type FilerMetaBackupOptions struct {
 	pathFilter  *util.PathPrefixFilter
 	store       filer.FilerStore
 	clientId    int32
-	clientEpoch int32
+	clientEpoch int64
 }
 
 func init() {

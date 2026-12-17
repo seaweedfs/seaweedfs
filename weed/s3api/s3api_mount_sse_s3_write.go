@@ -112,7 +112,7 @@ func (s3a *S3ApiServer) putMountSSES3Object(w http.ResponseWriter, r *http.Reque
 	}
 	if len(query) != expectedQueries || len(values) != 1 || !validMountSSES3Object(object) ||
 		r.Header.Get(s3_constants.AmzServerSideEncryption) != s3_constants.SSEAlgorithmAES256 ||
-		!validMountSSES3Condition(r.Header) || isExtractZip(r) {
+		!validMountSSES3Condition(r.Header) || isExtractZip(r) || mountAwsChunked(r) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInvalidRequest)
 		return
 	}
@@ -141,6 +141,25 @@ func (s3a *S3ApiServer) recheckMountRead(r *http.Request, bucket, object string,
 		return s3err.ErrAccessDenied
 	}
 	return code
+}
+
+// mountAwsChunked reports an aws-chunked body. The mount sends a fixed-length
+// body, and only a PUT has its aws-chunked body decoded.
+func mountAwsChunked(r *http.Request) bool {
+	for _, v := range r.Header.Values("X-Amz-Content-Sha256") {
+		switch v {
+		case streamingContentSHA256, streamingContentSHA256Trailer, streamingUnsignedPayload:
+			return true
+		}
+	}
+	for _, v := range r.Header.Values("Content-Encoding") {
+		for part := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "aws-chunked") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func validMountSSES3Object(object string) bool {

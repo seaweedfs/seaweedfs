@@ -80,11 +80,12 @@ func LaneIdleSleep(lane SchedulerLane) time.Duration {
 // Job types not present here are assigned to LaneDefault.
 var jobTypeLaneMap = map[string]SchedulerLane{
 	// Volume management (default lane)
-	"vacuum":         LaneDefault,
-	"volume_balance": LaneDefault,
-	"ec_balance":     LaneDefault,
-	"erasure_coding": LaneDefault,
-	"admin_script":   LaneDefault,
+	"vacuum":           LaneDefault,
+	"volume_balance":   LaneDefault,
+	"ec_balance":       LaneDefault,
+	"erasure_coding":   LaneDefault,
+	"volume_tier_move": LaneDefault,
+	"admin_script":     LaneDefault,
 
 	// Iceberg table maintenance, MQ topic table appends and row ingestion
 	"iceberg_maintenance": LaneIceberg,

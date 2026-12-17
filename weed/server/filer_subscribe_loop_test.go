@@ -236,7 +236,7 @@ func newSubscribeHarness(t *testing.T) *subscribeHarness {
 	h.fs = &FilerServer{
 		filer:          f,
 		option:         &FilerOption{Host: pb.ServerAddress("test:8888")},
-		knownListeners: make(map[int32]int32),
+		knownListeners: make(map[int32]int64),
 	}
 	return h
 }

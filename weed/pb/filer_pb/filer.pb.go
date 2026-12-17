@@ -4787,7 +4787,7 @@ type SubscribeMetadataRequest struct {
 	PathPrefixes                 []string               `protobuf:"bytes,6,rep,name=path_prefixes,json=pathPrefixes,proto3" json:"path_prefixes,omitempty"`
 	ClientId                     int32                  `protobuf:"varint,7,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
 	UntilNs                      int64                  `protobuf:"varint,8,opt,name=until_ns,json=untilNs,proto3" json:"until_ns,omitempty"`
-	ClientEpoch                  int32                  `protobuf:"varint,9,opt,name=client_epoch,json=clientEpoch,proto3" json:"client_epoch,omitempty"`
+	ClientEpoch                  int64                  `protobuf:"varint,9,opt,name=client_epoch,json=clientEpoch,proto3" json:"client_epoch,omitempty"`
 	Directories                  []string               `protobuf:"bytes,10,rep,name=directories,proto3" json:"directories,omitempty"`                                                                            // exact directory to watch
 	ClientSupportsBatching       bool                   `protobuf:"varint,11,opt,name=client_supports_batching,json=clientSupportsBatching,proto3" json:"client_supports_batching,omitempty"`                     // client can unpack SubscribeMetadataResponse.events
 	ClientSupportsMetadataChunks bool                   `protobuf:"varint,12,opt,name=client_supports_metadata_chunks,json=clientSupportsMetadataChunks,proto3" json:"client_supports_metadata_chunks,omitempty"` // client can read log file chunks from volume servers
@@ -4875,7 +4875,7 @@ func (x *SubscribeMetadataRequest) GetUntilNs() int64 {
 	return 0
 }
 
-func (x *SubscribeMetadataRequest) GetClientEpoch() int32 {
+func (x *SubscribeMetadataRequest) GetClientEpoch() int64 {
 	if x != nil {
 		return x.ClientEpoch
 	}
@@ -5097,7 +5097,7 @@ type MetadataSubscriber struct {
 	Address       string                 `protobuf:"bytes,3,opt,name=address,proto3" json:"address,omitempty"`                         // client peer address
 	PathPrefix    string                 `protobuf:"bytes,4,opt,name=path_prefix,json=pathPrefix,proto3" json:"path_prefix,omitempty"` // subscribed path prefix
 	ClientId      int32                  `protobuf:"varint,5,opt,name=client_id,json=clientId,proto3" json:"client_id,omitempty"`
-	ClientEpoch   int32                  `protobuf:"varint,6,opt,name=client_epoch,json=clientEpoch,proto3" json:"client_epoch,omitempty"`
+	ClientEpoch   int64                  `protobuf:"varint,6,opt,name=client_epoch,json=clientEpoch,proto3" json:"client_epoch,omitempty"`
 	ConnectedAtNs int64                  `protobuf:"varint,7,opt,name=connected_at_ns,json=connectedAtNs,proto3" json:"connected_at_ns,omitempty"`
 	FilerAddress  string                 `protobuf:"bytes,8,opt,name=filer_address,json=filerAddress,proto3" json:"filer_address,omitempty"` // the filer this subscriber is connected to
 	unknownFields protoimpl.UnknownFields
@@ -5169,7 +5169,7 @@ func (x *MetadataSubscriber) GetClientId() int32 {
 	return 0
 }
 
-func (x *MetadataSubscriber) GetClientEpoch() int32 {
+func (x *MetadataSubscriber) GetClientEpoch() int64 {
 	if x != nil {
 		return x.ClientEpoch
 	}
@@ -8309,7 +8309,7 @@ const file_filer_proto_rawDesc = "" +
 	"\rpath_prefixes\x18\x06 \x03(\tR\fpathPrefixes\x12\x1b\n" +
 	"\tclient_id\x18\a \x01(\x05R\bclientId\x12\x19\n" +
 	"\buntil_ns\x18\b \x01(\x03R\auntilNs\x12!\n" +
-	"\fclient_epoch\x18\t \x01(\x05R\vclientEpoch\x12 \n" +
+	"\fclient_epoch\x18\t \x01(\x03R\vclientEpoch\x12 \n" +
 	"\vdirectories\x18\n" +
 	" \x03(\tR\vdirectories\x128\n" +
 	"\x18client_supports_batching\x18\v \x01(\bR\x16clientSupportsBatching\x12E\n" +
@@ -8336,7 +8336,7 @@ const file_filer_proto_rawDesc = "" +
 	"\vpath_prefix\x18\x04 \x01(\tR\n" +
 	"pathPrefix\x12\x1b\n" +
 	"\tclient_id\x18\x05 \x01(\x05R\bclientId\x12!\n" +
-	"\fclient_epoch\x18\x06 \x01(\x05R\vclientEpoch\x12&\n" +
+	"\fclient_epoch\x18\x06 \x01(\x03R\vclientEpoch\x12&\n" +
 	"\x0fconnected_at_ns\x18\a \x01(\x03R\rconnectedAtNs\x12#\n" +
 	"\rfiler_address\x18\b \x01(\tR\ffilerAddress\"w\n" +
 	"\x0fLogFileChunkRef\x12+\n" +

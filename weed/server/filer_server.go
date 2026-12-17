@@ -155,7 +155,7 @@ type FilerServer struct {
 
 	// track known metadata listeners
 	knownListenersLock sync.Mutex
-	knownListeners     map[int32]int32
+	knownListeners     map[int32]int64
 	// live metadata subscribers (FUSE mounts, S3, peer filers, ...) keyed by
 	// clientId, guarded by knownListenersLock. Exposed via ListMetadataSubscribers.
 	subscribers map[int32]*metadataSubscriber
@@ -281,7 +281,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		grpcDialOptionMaster:  security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.master"),
 		grpcDialOptionVolume:  security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.volume"),
 		grpcDialOptionS3:      security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.s3"),
-		knownListeners:        make(map[int32]int32),
+		knownListeners:        make(map[int32]int64),
 		subscribers:           make(map[int32]*metadataSubscriber),
 		inFlightDataLimitCond: sync.NewCond(new(sync.Mutex)),
 		recentCopyRequests:    make(map[string]recentCopyRequest),

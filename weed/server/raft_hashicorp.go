@@ -63,9 +63,7 @@ func (s *RaftServer) monitorLeaderLoop(updatePeers bool) {
 
 				s.syncRaftForTopologyId()
 
-				EnsureTopologyId(s.topo, func() bool {
-					return s.RaftHashicorp.State() == hashicorpRaft.Leader
-				}, func(topologyId string) error {
+				EnsureTopologyId(s.topo, s.topo.IsLeaderAndCanRead, func(topologyId string) error {
 					command := topology.NewMaxVolumeIdCommand(s.topo.GetMaxVolumeId(), topologyId)
 					b, err := json.Marshal(command)
 					if err != nil {
@@ -73,9 +71,7 @@ func (s *RaftServer) monitorLeaderLoop(updatePeers bool) {
 					}
 					return s.RaftHashicorp.Apply(b, 5*time.Second).Error()
 				})
-				EnsureStartedAt(s.topo, func() bool {
-					return s.RaftHashicorp.State() == hashicorpRaft.Leader
-				}, func(command *topology.MaxVolumeIdCommand) error {
+				EnsureStartedAt(s.topo, s.topo.IsLeaderAndCanRead, func(command *topology.MaxVolumeIdCommand) error {
 					b, err := json.Marshal(command)
 					if err != nil {
 						return err
