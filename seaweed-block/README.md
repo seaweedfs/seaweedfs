@@ -185,6 +185,7 @@ Continue only after it prints `device:` and no `STOP`. Then check the device and
   read -r n < "/sys/block/$N/device/subsysnqn" && [ "$n" = "$NQN" ] &&            # and again just before the format
   read -r M2 < "/sys/block/$N/dev" && [ "$M2" = "$MAJMIN" ] &&
   SIG=$(sudo wipefs -- "$DEV") && [ -z "$SIG" ] && sudo mkfs.ext4 "$DEV" &&
+  FSUUID=$(sudo blkid -o value -s UUID "$DEV") && [ -n "$FSUUID" ] &&             # this filesystem's identity
   sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1 &&
   echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt >/dev/null && sudo sync /mnt/v1/hello.txt /mnt/v1 && echo 'hello.txt written'
 ```
@@ -192,11 +193,13 @@ Continue only after it prints `device:` and no `STOP`. Then check the device and
 It prints `hello.txt written` only when every check and step passed; otherwise stop here. Do not rerun the line once `mkfs.ext4` succeeded: the check then
 refuses the disk, which now has a filesystem. Fix the cause and resume at the first step that failed, without
 formatting again. Another disk can take the name meanwhile, so first check, in the same shell, that `DEV` is still
-the trial's namespace with the device number the format block checked (`MAJMIN`):
+the trial's namespace with the device number the format block checked (`MAJMIN`) and the filesystem it made
+(`FSUUID`, recorded right after `mkfs.ext4`; if that read failed, stop and report):
 
 ```bash
 N=${DEV#/dev/} && read -r n < "/sys/block/$N/device/subsysnqn" && [ "$n" = "$NQN" ] &&
-  read -r D < "/sys/block/$N/dev" && [ -n "$MAJMIN" ] && [ "$D" = "$MAJMIN" ] && echo 'still the trial disk'
+  read -r D < "/sys/block/$N/dev" && [ -n "$MAJMIN" ] && [ "$D" = "$MAJMIN" ] &&
+  U=$(sudo blkid -o value -s UUID "$DEV") && [ -n "$FSUUID" ] && [ "$U" = "$FSUUID" ] && echo 'still the trial disk'
 ```
 
 If it prints nothing, stop. If the mount failed, run `sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1`; if it
