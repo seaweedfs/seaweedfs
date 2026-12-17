@@ -110,7 +110,8 @@ func (scanner *VolumeFileScanner4Export) selectNeedle(n *needle.Needle, offset i
 	nv, ok := scanner.needleMap.Get(n.Id)
 	glog.V(3).Infof("key %d offset %d size %d disk_size %d compressed %v ok %v nv %+v",
 		n.Id, offset, n.Size, n.DiskSize(scanner.version), n.IsCompressed(), ok, nv)
-	return *showDeleted && n.Size > 0 || ok && nv.Size.IsValid() && nv.Offset.ToActualOffset() == offset, ok
+	live := ok && nv.Size.IsValid() && nv.Offset.ToActualOffset() == offset
+	return live || (tarOutputFile == nil && *showDeleted && n.Size > 0), ok
 }
 
 func (scanner *VolumeFileScanner4Export) RequiresNeedleBody(n *needle.Needle, offset int64) bool {
