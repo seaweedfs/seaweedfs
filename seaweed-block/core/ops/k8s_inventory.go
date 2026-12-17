@@ -18,7 +18,11 @@ import (
 const seaweedBlockCSIDriver = "block.csi.seaweedfs.com"
 
 type KubernetesInventoryConfig struct {
-	Namespace         string
+	// Namespace is the PVCs' namespace.
+	Namespace string
+	// HolderNamespace is where the generated blockvolume Deployments run (the
+	// Helm release namespace). Empty means Namespace.
+	HolderNamespace   string
 	MasterAddr        string
 	StatusBundleRoot  string
 	ProductRevision   string
