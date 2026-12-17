@@ -383,12 +383,18 @@ replica: volume=pvc-... replica=r1 ... observed=true status=ok lifecycle_owner=p
 issues: none
 ```
 
-In this release the inventory reads generated holder Deployments only in its
-`--namespace`. With the `--namespace default` shown here and the holders in
-`kube-system`, as the demo's are, a serving volume shows
-`generated_deployment_missing` and `observed_replicas=0`, with no per-replica
-support bundle (the same limitation the Kubernetes quick start describes). Use `sw-block ops cluster` (below) for the control plane's view of
-the replicas.
+The inventory looks for generated holder Deployments in its `--namespace` and
+in the holder namespace, `--holder-namespace`. The default is the nonblank value
+of `SW_BLOCK_HELM_NAMESPACE` after trimming whitespace, or `kube-system` if
+unset or blank; the demo's holders are in `kube-system`. The inventory needs
+permission to list Deployments in both.
+
+v1.1.4 and earlier look only in `--namespace` and do not have that flag. When
+the holders run in a different namespace, as with the `--namespace default`
+shown here, they list a serving volume with `generated_deployment_missing` and
+`observed_replicas=0`, and without a per-replica support bundle. With those
+versions, use `sw-block ops cluster` (below) for the control plane's view of the
+replicas.
 
 The per-replica status bundle is under:
 
@@ -615,12 +621,22 @@ generated_deployment_missing
 observed_replicas=0 desired_replicas=2
 replica_slot_missing=unknown
 orphan-blockvolume-deploy=<deployment>
+pv_claim_mismatch=<pv>
+holder-claim-unresolved=<deployment>
 blockvolume-process-without-placement=<server>
 status_endpoint_unavailable
 status_endpoint_unreachable=<addr>
 unsupported_cross_node_loopback_attach
 ops_status=unhealthy reason=authority_not_assigned ...
 ```
+
+`pv_claim_mismatch` is on a PVC whose `spec.volumeName` names a PV with
+another claim, for example the claim of an earlier PVC with the same name.
+`holder-claim-unresolved` is on that volume's holder. A holder in the holder
+namespace whose PV claims and annotation all name other namespaces is not
+listed here; run the inventory of that other namespace to see it. For either
+issue, establish which claim owns the volume before taking action. Neither issue
+establishes that a holder can be removed.
 
 ### Mounted Recovery ACK Profiles
 

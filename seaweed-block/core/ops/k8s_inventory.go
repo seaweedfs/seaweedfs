@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,8 +18,16 @@ import (
 
 const seaweedBlockCSIDriver = "block.csi.seaweedfs.com"
 
+// holderPVCNamespaceAnnotation is launcher.AnnotationPVCNamespace: the launcher
+// names the PVC's namespace on the holder Deployment it generates.
+const holderPVCNamespaceAnnotation = "sw-block.seaweedfs.com/pvc-namespace"
+
 type KubernetesInventoryConfig struct {
-	Namespace         string
+	// Namespace is the PVCs' namespace.
+	Namespace string
+	// HolderNamespace is where the generated blockvolume Deployments run (the
+	// Helm release namespace). Empty means Namespace.
+	HolderNamespace   string
 	MasterAddr        string
 	StatusBundleRoot  string
 	ProductRevision   string
@@ -31,6 +40,9 @@ type KubernetesInventoryConfig struct {
 func NewKubernetesVolumeInventoryCollector(cfg KubernetesInventoryConfig) VolumeInventoryCollector {
 	if cfg.Namespace == "" {
 		cfg.Namespace = "default"
+	}
+	if cfg.HolderNamespace == "" {
+		cfg.HolderNamespace = cfg.Namespace
 	}
 	if cfg.RunCommand == nil {
 		cfg.RunCommand = DefaultRunCommand
@@ -49,9 +61,9 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 	if err != nil {
 		return emptyKubernetesInventory(cfg), fmt.Errorf("kubernetes_unreachable: list pv: %w", err)
 	}
-	deployRaw, err := cfg.RunCommand(ctx, "kubectl", "-n", cfg.Namespace, "get", "deploy", "-l", "app=sw-blockvolume", "-o", "json")
+	deploys, err := listHolderDeployments(ctx, cfg)
 	if err != nil {
-		return emptyKubernetesInventory(cfg), fmt.Errorf("kubernetes_unreachable: list blockvolume deployments namespace=%s: %w", cfg.Namespace, err)
+		return emptyKubernetesInventory(cfg), err
 	}
 
 	pvcs, err := decodeK8sList[k8sPVC](pvcRaw)
@@ -62,19 +74,20 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 	if err != nil {
 		return emptyKubernetesInventory(cfg), fmt.Errorf("parse pv list: %w", err)
 	}
-	deploys, err := decodeK8sList[k8sDeployment](deployRaw)
-	if err != nil {
-		return emptyKubernetesInventory(cfg), fmt.Errorf("parse blockvolume deployment list: %w", err)
-	}
 
-	pvByClaim := map[string]k8sPV{}
+	pvByName := map[string]k8sPV{}
+	claimNamespaces := map[string][]string{} // by volume ID; a Released PV and its successor can share one
 	for _, pv := range pvs {
-		key := claimKey(pv.Spec.ClaimRef.Namespace, pv.Spec.ClaimRef.Name)
-		if key != "/" {
-			pvByClaim[key] = pv
+		pvByName[pv.Metadata.Name] = pv
+		if pv.Spec.CSI.Driver == seaweedBlockCSIDriver && pv.Spec.ClaimRef.Namespace != "" {
+			volumeID := firstNonEmpty(pv.Spec.CSI.VolumeHandle, pv.Metadata.Name)
+			claimNamespaces[volumeID] = append(claimNamespaces[volumeID], pv.Spec.ClaimRef.Namespace)
 		}
 	}
 	replicasByVolume := map[string][]VolumeInventoryReplicaInput{}
+	// Volumes with a holder that another namespace's inventory reports. Only
+	// that Deployment is left out; a local process of it has a placement.
+	placedElsewhere := map[string]bool{}
 	for _, deploy := range deploys {
 		replica := replicaFromDeployment(deploy)
 		volumeID := deploy.Metadata.Labels["sw-block.seaweedfs.com/volume"]
@@ -84,15 +97,35 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 		if volumeID == "" {
 			continue
 		}
+		if servesAnotherNamespace(cfg, deploy, claimNamespaces[volumeID]) {
+			placedElsewhere[volumeID] = true
+			continue
+		}
 		replicasByVolume[volumeID] = append(replicasByVolume[volumeID], replica)
 	}
 	processReplicasByVolume := localBlockvolumeProcessReplicas(ctx, cfg.RunCommand)
 
 	volumes := make([]VolumeInventoryVolumeInput, 0, len(pvcs))
 	claimedVolumeIDs := map[string]bool{}
+	// Volumes whose PV a PVC names but is not bound to: whose they are is open.
+	unresolvedVolumeIDs := map[string]bool{}
 	for _, pvc := range pvcs {
-		pv, hasPV := pvByClaim[claimKey(pvc.Metadata.Namespace, pvc.Metadata.Name)]
+		pv, hasPV := pvByName[pvc.Spec.VolumeName]
 		if !isSeaweedBlockPVC(pvc, pv, hasPV) {
+			continue
+		}
+		if hasPV && !pvIsBoundTo(pv, pvc) {
+			unresolvedVolumeIDs[firstNonEmpty(pv.Spec.CSI.VolumeHandle, pv.Metadata.Name)] = true
+			unresolved := VolumeInventoryVolumeInput{
+				VolumeID:          Unavailable,
+				Namespace:         pvc.Metadata.Namespace,
+				PVCName:           pvc.Metadata.Name,
+				PVName:            pv.Metadata.Name,
+				ReplicationFactor: 1,
+				Issues:            []string{"pv_claim_mismatch=" + pv.Metadata.Name},
+			}
+			applyClaimProfile(&unresolved, cfg.ClaimProfile)
+			volumes = append(volumes, unresolved)
 			continue
 		}
 		pvName := pvc.Spec.VolumeName
@@ -145,11 +178,15 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 				"heartbeat-without-placement=" + strings.Join(replicaServerIDs(replicas), ",") + " state=unadmitted-by-master reason=no-matching-pvc-or-pv",
 			},
 		}
+		if unresolvedVolumeIDs[volumeID] {
+			// Not an orphan: no evidence that the holder may be removed.
+			orphan.Issues = []string{"holder-claim-unresolved=" + strings.Join(replicaDeploymentNames(replicas), ",")}
+		}
 		applyClaimProfile(&orphan, cfg.ClaimProfile)
 		volumes = append(volumes, orphan)
 	}
 	for volumeID, replicas := range processReplicasByVolume {
-		if claimedVolumeIDs[volumeID] || len(replicasByVolume[volumeID]) > 0 {
+		if claimedVolumeIDs[volumeID] || placedElsewhere[volumeID] || len(replicasByVolume[volumeID]) > 0 {
 			continue
 		}
 		orphan := VolumeInventoryVolumeInput{
@@ -176,6 +213,54 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 		RunnerRevision:  cfg.RunnerRevision,
 		Volumes:         volumes,
 	}), nil
+}
+
+// servesAnotherNamespace says that a holder Deployment is for a PVC outside
+// cfg.Namespace. The holder namespace has the holders of all of them. It takes
+// evidence, and no evidence for this namespace: the claims of the volume's PVs
+// and the launcher's annotation all name another one. A Deployment beside the
+// PVCs is always shown, unless their namespace is the holder namespace itself:
+// there, serving holders of other applications are not orphans.
+func servesAnotherNamespace(cfg KubernetesInventoryConfig, deploy k8sDeployment, claimNamespaces []string) bool {
+	if deploy.Metadata.Namespace != cfg.HolderNamespace {
+		return false
+	}
+	evidence := claimNamespaces
+	if annotated := deploy.Metadata.Annotations[holderPVCNamespaceAnnotation]; annotated != "" {
+		evidence = append([]string{annotated}, claimNamespaces...)
+	}
+	return len(evidence) > 0 && !slices.Contains(evidence, cfg.Namespace)
+}
+
+// pvIsBoundTo says that the PV's claim is this PVC, not an earlier one of the
+// same name.
+func pvIsBoundTo(pv k8sPV, pvc k8sPVC) bool {
+	claim := pv.Spec.ClaimRef
+	return claim.Namespace == pvc.Metadata.Namespace && claim.Name == pvc.Metadata.Name &&
+		(claim.UID == "" || pvc.Metadata.UID == "" || claim.UID == pvc.Metadata.UID)
+}
+
+// listHolderDeployments lists the holder Deployments of the PVCs' namespace
+// and, when it is another one, of the holder namespace. Both are needed: a
+// list that fails leaves the holders unknown, which is not "missing".
+func listHolderDeployments(ctx context.Context, cfg KubernetesInventoryConfig) ([]k8sDeployment, error) {
+	namespaces := []string{cfg.Namespace}
+	if cfg.HolderNamespace != cfg.Namespace {
+		namespaces = append(namespaces, cfg.HolderNamespace)
+	}
+	var deploys []k8sDeployment
+	for _, namespace := range namespaces {
+		raw, err := cfg.RunCommand(ctx, "kubectl", "-n", namespace, "get", "deploy", "-l", "app=sw-blockvolume", "-o", "json")
+		if err != nil {
+			return nil, fmt.Errorf("kubernetes_unreachable: list blockvolume deployments namespace=%s: %w", namespace, err)
+		}
+		items, err := decodeK8sList[k8sDeployment](raw)
+		if err != nil {
+			return nil, fmt.Errorf("parse blockvolume deployment list namespace=%s: %w", namespace, err)
+		}
+		deploys = append(deploys, items...)
+	}
+	return deploys, nil
 }
 
 func applyRequiredFrontierEvidence(volume *VolumeInventoryVolumeInput, required map[string]uint64) {
@@ -403,7 +488,7 @@ func statusAddressForKubernetesInventory(ctx context.Context, cfg KubernetesInve
 	if err != nil {
 		return "", nil, fmt.Errorf("create status port-forward log: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, "kubectl", "-n", cfg.Namespace, "port-forward", "deploy/"+replica.GeneratedDeployment, fmt.Sprintf("%d:%s", localPort, remotePort))
+	cmd := exec.CommandContext(ctx, "kubectl", statusPortForwardArgs(cfg, replica, localPort, remotePort)...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
@@ -429,6 +514,10 @@ func statusAddressForKubernetesInventory(ctx context.Context, cfg KubernetesInve
 		return "", nil, fmt.Errorf("status port-forward deploy/%s %d:%s not ready: %w", replica.GeneratedDeployment, localPort, remotePort, err)
 	}
 	return fmt.Sprintf("127.0.0.1:%d", localPort), cleanup, nil
+}
+
+func statusPortForwardArgs(cfg KubernetesInventoryConfig, replica VolumeInventoryReplicaInput, localPort int, remotePort string) []string {
+	return []string{"-n", firstNonEmpty(replica.DeploymentNamespace, cfg.Namespace), "port-forward", "deploy/" + replica.GeneratedDeployment, fmt.Sprintf("%d:%s", localPort, remotePort)}
 }
 
 func loopbackStatusPort(raw string) (string, bool) {
@@ -546,6 +635,7 @@ func replicaFromDeployment(deploy k8sDeployment) VolumeInventoryReplicaInput {
 		ServerID:             firstNonEmpty(argValue(args, "--server-id"), deploy.Spec.Template.Spec.NodeSelector["kubernetes.io/hostname"]),
 		NodeName:             firstNonEmpty(deploy.Spec.Template.Spec.NodeSelector["kubernetes.io/hostname"], argValue(args, "--server-id")),
 		GeneratedDeployment:  deploy.Metadata.Name,
+		DeploymentNamespace:  deploy.Metadata.Namespace,
 		LifecycleOwner:       lifecycleOwner,
 		OwnerReference:       ownerRef,
 		Protocol:             protocol,
@@ -613,10 +703,6 @@ func hostReplicationFromReadiness(ready bool) string {
 	return Unavailable
 }
 
-func claimKey(namespace, name string) string {
-	return namespace + "/" + name
-}
-
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
 		if value != "" {
@@ -659,6 +745,7 @@ type k8sObjectMeta struct {
 	Namespace       string            `json:"namespace"`
 	UID             string            `json:"uid"`
 	Labels          map[string]string `json:"labels"`
+	Annotations     map[string]string `json:"annotations"`
 	OwnerReferences []struct {
 		Kind string `json:"kind"`
 		Name string `json:"name"`

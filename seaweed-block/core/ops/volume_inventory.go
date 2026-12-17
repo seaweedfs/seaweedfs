@@ -45,6 +45,7 @@ type VolumeInventoryReplicaInput struct {
 	ServerID               string
 	NodeName               string
 	GeneratedDeployment    string
+	DeploymentNamespace    string // where GeneratedDeployment is; not the PVC's namespace in a Helm install
 	LifecycleOwner         string
 	OwnerReference         string
 	Protocol               string
