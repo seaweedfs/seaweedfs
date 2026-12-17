@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -451,6 +452,16 @@ func (f *ambiguousPutFiler) ObjectTransaction(_ context.Context, req *filer_pb.O
 				delete(f.entries, m.Directory+"/"+m.Name)
 			case filer_pb.ObjectMutation_RECOMPUTE_LATEST:
 				f.applyRecomputeLatest(m)
+			case filer_pb.ObjectMutation_PATCH_EXTENDED:
+				if e := f.entries[m.Directory+"/"+m.Name]; e != nil {
+					if e.Extended == nil {
+						e.Extended = map[string][]byte{}
+					}
+					maps.Copy(e.Extended, m.SetExtended)
+					for _, k := range m.DeleteExtended {
+						delete(e.Extended, k)
+					}
+				}
 			}
 		}
 	}

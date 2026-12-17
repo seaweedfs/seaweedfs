@@ -132,7 +132,8 @@ func (s3a *S3ApiServer) checkDeleteIfMatch(bucket, object, versionId, versioning
 
 // ifMatch, when set, is the delete's If-Match value. A routed PUT does not
 // take the object write lock, so a delete marker re-checks it in the
-// transaction that writes the marker.
+// transaction that writes the marker, and a suspended delete in the one
+// that also deletes the null version.
 func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, versionId, versioningState, ifMatch string) (deleteMutationResult, s3err.ErrorCode) {
 	var result deleteMutationResult
 
@@ -215,6 +216,16 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		nullDeleted := false
 		if owner := s3a.routableWriteOwner(bucket, object); owner != "" {
 			worm, lockErr := s3a.isObjectLockEnabled(bucket)
+			if lockErr == nil && ifMatch != "" {
+				logTsNs, code, settled := s3a.routedSuspendedDelete(owner, bucket, object, worm, worm && governanceBypassAllowed, buildDeleteCondition(ifMatch))
+				if settled {
+					if code != s3err.ErrNone {
+						return result, code
+					}
+					result.versionId, result.logTsNs, result.deleteMarker = "null", logTsNs, true
+					return result, s3err.ErrNone
+				}
+			}
 			if lockErr == nil {
 				logTsNs, code, settled := s3a.routedDeleteNullVersion(owner, bucket, object, worm, worm && governanceBypassAllowed, false, nil)
 				if settled {
