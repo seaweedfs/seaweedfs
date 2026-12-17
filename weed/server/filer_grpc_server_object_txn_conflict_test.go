@@ -932,6 +932,9 @@ func TestObjectPatchOfAnEntryDeletedMeanwhileAnnouncesNothing(t *testing.T) {
 			}
 			checkNotStored(t, store, "/ckpt/run/f")
 			checkEvents(t, queue, "/ckpt/run/f")
+			if event := queue.snapshot()[0].notification; event.OldEntry == nil || event.NewEntry != nil {
+				t.Fatalf("the event is %v, want b's delete", event)
+			}
 			checkNoStampInFlight(t, a, b)
 		})
 	}
