@@ -26,6 +26,9 @@ var (
 // is skipped there; the block volume serves on Linux).
 var errDeviceUnknown = errors.New("storage: device identity not available on this platform")
 
+// markerDirSync syncs one directory of the marker path (a seam for tests).
+var markerDirSync = syncDir
+
 // prepareFaultMarkerDir creates a missing marker directory (0700) and checks
 // it can take a durable file, before a store with it opens or is created.
 // Empty: no marker directory (library use; blockvolume
@@ -71,7 +74,7 @@ func checkFaultMarkerDir(markerDir, durableRoot string, devOf func(string) (uint
 		err = rerr
 	}
 	if err == nil {
-		err = syncDir(markerDir)
+		err = markerDirSync(markerDir)
 	}
 	if err != nil {
 		return fmt.Errorf("%w: %s: %v", ErrFaultMarkerDirUnwritable, markerDir, err)
