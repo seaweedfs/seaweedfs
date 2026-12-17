@@ -65,6 +65,19 @@ diagnostic sentinel, not a reason assigned to any status class.
 | 1 | `configfs_missing`, `frontend_geometry_failed`, `host_close_failed`, `host_open_failed`, `iscsi_start_failed`, `master_tls_failed`, `nbd_module_missing`, `nvme_rdma_listener_disabled`, `nvme_rdma_transport_unsupported`, `nvme_start_failed`, `nvmet_rdma_module_missing`, `peer_hook_failed`, `probe_config_failed`, `probe_start_failed`, `process_failed`, `profile_start_failed`, `provider_open_failed`, `rdma_bind_address_invalid`, `rdma_bind_address_unassigned`, `rdma_device_missing`, `rdma_port_conflict`, `rdma_preflight_failed`, `rdma_subsystem_conflict`, `rdma_target_permission_denied`, `rdma_target_start_failed`, `replica_floor_failed`, `replica_listener_failed`, `replication_profile_failed`, `replication_publish_failed`, `replication_store_missing`, `status_start_failed`, `storage_open_failed`, `ublk_start_failed` |
 | 2 | `invalid_arguments`, `invalid_logging` |
 | 74 | `durability_unknown` |
-| 75 | `assignment_timeout`, `lease_expired`, `master_too_old`, `remote_full`, `remote_unavailable`, `revoke_ack_unconfirmed`, `startup_probe_timeout`, `store_record_unreadable`, `volume_not_listed`, `volume_record_unavailable` |
+| 75 | `assignment_timeout`, `lease_expired`, `master_too_old`, `master_unreachable`, `remote_full`, `remote_unavailable`, `revoke_ack_unconfirmed`, `startup_probe_timeout`, `store_record_unreadable`, `volume_not_listed`, `volume_record_unavailable` |
 | 78 | `deleted`, `geometry_refused`, `head_fenced`, `head_newer_version`, `layout_identity_mismatch`, `missing_local_root`, `moved`, `store_format_newer`, `store_lost`, `superseded` |
 | 79 | `revoked` |
+
+Two reasons concern the question a holder asks blockmaster before it opens its
+local store. `master_unreachable`: the question failed before gRPC reported a
+peer for it. Start by checking connectivity to blockmaster: its address, its
+process, the network and, with TLS, the certificates. No reported peer does not
+prove there was no connection: an established connection with no free stream can
+produce the same result. `store_record_unreadable`: a peer was reported
+(blockmaster, or a proxy in front of it), but the question failed: an error, a
+dropped connection, or no answer in 10 seconds. Start with `detail` in the
+holder log, then check blockmaster or proxy logs for that request. This reason
+alone does not identify a storage fault. v1.1.4 and earlier give
+`store_record_unreadable` in both cases. After either, the holder has written
+nothing to its store, and exit 75 requests a retry.

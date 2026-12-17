@@ -2,8 +2,10 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/seaweedfs/seaweed-block/core/host/volume"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"google.golang.org/grpc/codes"
@@ -23,6 +25,7 @@ func TestStoreAdmissionCreatesOnlyOnAnExplicitCreatingAnswer(t *testing.T) {
 	replicated := &control.GetReplicaStoreResponse{Listed: true, CreationEnded: true, Replicated: true}
 	unlisted := &control.GetReplicaStoreResponse{}
 	older := status.Error(codes.Unimplemented, "unknown method")
+	unreachable := fmt.Errorf("%w: %w", volume.ErrMasterUnreachable, status.Error(codes.Unavailable, "connection refused"))
 	for _, tc := range []struct {
 		name       string
 		rec        *control.GetReplicaStoreResponse
@@ -43,7 +46,8 @@ func TestStoreAdmissionCreatesOnlyOnAnExplicitCreatingAnswer(t *testing.T) {
 		{"unlisted, empty", unlisted, nil, false, storeAdmission{}, "volume_not_listed", exitWorkspaceRetry},
 		{"older master, present", nil, older, true, storeAdmission{mustExist: true}, "", 0},
 		{"older master, empty", nil, older, false, storeAdmission{}, "master_too_old", exitWorkspaceRetry},
-		{"unreachable, empty", nil, status.Error(codes.Unavailable, "connection refused"), false, storeAdmission{}, "store_record_unreadable", exitWorkspaceRetry},
+		{"unreachable, empty", nil, unreachable, false, storeAdmission{}, "master_unreachable", exitWorkspaceRetry},
+		{"unreachable, present", nil, unreachable, true, storeAdmission{}, "master_unreachable", exitWorkspaceRetry},
 		{"unreadable record, present", nil, status.Error(codes.Unavailable, "invalid recorded store id"), true, storeAdmission{}, "store_record_unreadable", exitWorkspaceRetry},
 		{"timeout, present", nil, status.Error(codes.DeadlineExceeded, "deadline"), true, storeAdmission{}, "store_record_unreadable", exitWorkspaceRetry},
 		{"plain error, empty", nil, errors.New("boom"), false, storeAdmission{}, "store_record_unreadable", exitWorkspaceRetry},
