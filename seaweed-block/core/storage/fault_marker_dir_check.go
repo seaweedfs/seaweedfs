@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // The fault marker directory's start check (projection C12; model MarkerFS
@@ -29,52 +30,116 @@ var errDeviceUnknown = errors.New("storage: device identity not available on thi
 // markerDirSync syncs one directory of the marker path (a seam for tests).
 var markerDirSync = syncDir
 
-// prepareFaultMarkerDir creates a missing marker directory (0700) and checks
+// prepareFaultMarkerDir creates a missing marker directory, makes every entry
+// its path traverses durable, and returns the RESOLVED absolute path: the
+// store pins it and does all marker I/O through it (no later re-resolution
+// through links). It also (0700) and checks
 // it can take a durable file, before a store with it opens or is created.
 // Empty: no marker directory (library use; blockvolume
 // never passes it empty). The device check is not applied here.
-func prepareFaultMarkerDir(markerDir string) error {
+func prepareFaultMarkerDir(markerDir string) (string, error) {
 	if markerDir == "" {
-		return nil
+		return "", nil
 	}
 	if err := os.MkdirAll(markerDir, 0o700); err != nil {
-		return fmt.Errorf("%w: %s: %v", ErrFaultMarkerDirUnwritable, markerDir, err)
+		return "", fmt.Errorf("%w: %s: %v", ErrFaultMarkerDirUnwritable, markerDir, err)
 	}
-	// Every ancestor's directory is synced on EVERY attempt, up to the
-	// filesystem root, whether or not this attempt created the entry: an
-	// earlier attempt may have died after MkdirAll and before these syncs,
-	// and nothing else proves the path durable. A fault record synced inside
-	// a directory whose own entry is lost would be lost with it. A failed
-	// sync refuses the directory. The marker directory itself is synced by
-	// the probe below.
-	// Both chains, up to the root: the absolute path as given (a symlink's
-	// own entry lives there) and the resolved one (symlinks evaluated: the
-	// directories that actually hold the marker directory).
-	abs, err := filepath.Abs(markerDir)
+	// Every directory entry the path traverses is made durable on EVERY
+	// attempt, up to the root: the parent of each component of the absolute
+	// path, and, through every symlink on the way, the parent of each
+	// component of its target too (a chain of links included), whether this
+	// attempt created the entry or an earlier one did. Marker I/O goes
+	// through the configured path, so each of these entries must survive a
+	// crash for the path to resolve to the same directory. A failed sync
+	// refuses the directory. The resolved directory itself is synced by the
+	// probe below.
+	resolved, err := syncTraversedPath(markerDir, markerDirSync)
 	if err != nil {
-		return fmt.Errorf("%w: %s: %v", ErrFaultMarkerDirUnwritable, markerDir, err)
+		return "", fmt.Errorf("%w: %s: %v", ErrFaultMarkerDirUnwritable, markerDir, err)
 	}
-	resolved, err := filepath.EvalSymlinks(abs)
+	if err := checkFaultMarkerDir(resolved, "", deviceOf); err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+// resolvedMarkerDir is the marker directory's resolved absolute path, or dir
+// as given when it cannot be resolved (it does not exist yet).
+func resolvedMarkerDir(dir string) string {
+	if dir == "" {
+		return dir
+	}
+	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return fmt.Errorf("%w: resolve %s: %v", ErrFaultMarkerDirUnwritable, markerDir, err)
+		return dir
 	}
-	seen := map[string]bool{}
-	for _, start := range []string{abs, resolved} {
-		for dir := filepath.Clean(start); ; {
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			if !seen[parent] {
-				seen[parent] = true
-				if err := markerDirSync(parent); err != nil {
-					return fmt.Errorf("%w: sync %s (an ancestor of %s): %v", ErrFaultMarkerDirUnwritable, parent, markerDir, err)
-				}
-			}
-			dir = parent
+	if r, err := filepath.EvalSymlinks(abs); err == nil {
+		return r
+	}
+	return dir
+}
+
+// maxMarkerPathLinks bounds the symlinks one marker path may traverse.
+const maxMarkerPathLinks = 64
+
+// syncTraversedPath resolves path component by component, as the kernel
+// does, syncing the directory that holds each traversed entry (each parent
+// once), and returns the resolved absolute path.
+func syncTraversedPath(path string, sync func(string) error) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	vol := filepath.VolumeName(abs)
+	root := vol + string(filepath.Separator)
+	pending := splitPath(abs[len(vol):])
+	cur := root
+	synced := map[string]bool{}
+	links := 0
+	for len(pending) > 0 {
+		name := pending[0]
+		pending = pending[1:]
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
 		}
+		if !synced[cur] {
+			synced[cur] = true
+			if err := sync(cur); err != nil {
+				return "", fmt.Errorf("sync %s: %w", cur, err)
+			}
+		}
+		next := filepath.Join(cur, name)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if links++; links > maxMarkerPathLinks {
+			return "", fmt.Errorf("more than %d symlinks under %s", maxMarkerPathLinks, path)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			tv := filepath.VolumeName(target)
+			cur = tv + string(filepath.Separator)
+			target = target[len(tv):]
+		}
+		pending = append(splitPath(target), pending...)
 	}
-	return checkFaultMarkerDir(abs, "", deviceOf)
+	return cur, nil
+}
+
+func splitPath(p string) []string {
+	return strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == filepath.Separator })
 }
 
 // CheckFaultMarkerDir is the start check of the fault marker directory

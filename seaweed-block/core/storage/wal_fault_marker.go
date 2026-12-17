@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/internal/faultseam"
 	"os"
 	"path/filepath"
 	"time"
@@ -180,6 +181,9 @@ func (s *WALStore) persistFaultMarker(reason error) error {
 		return nil
 	}
 	path := FaultMarkerPath(s.faultMarkerDir, s.path)
+	if h := faultseam.MarkerWrite; h != nil { // a test seam; nil in production
+		h(path)
+	}
 	if present, err := faultMarkerPresent(s.faultMarkerDir, s.path); err != nil {
 		return err
 	} else if present {
@@ -286,10 +290,10 @@ var recordFaultForTest func()
 var (
 	faultMarkerWriteDeadline = 3 * time.Second
 	faultFatalAfter          = 4 * time.Second
-	faultFatalExit           = func(err error) {
-		fmt.Fprintf(os.Stderr, "storage: exiting: %v\n", err)
-		os.Exit(70)
-	}
+	// The hard exit does NO blocking work before it exits: no logging (a full
+	// or stopped stderr pipe could block it past the budget). The
+	// diagnostics are the supervisor's, from the FailStop path.
+	faultFatalExit = func(error) { os.Exit(70) }
 )
 
 // releaseFaultWaitersForTest ends the blocked waiters of a store whose marker

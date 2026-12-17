@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/internal/faultseam"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -245,9 +246,11 @@ func CreateWALStoreWithOptions(path string, numBlocks uint32, blockSize int, opt
 	if err := geometry.ValidateVolumeSize(uint64(numBlocks) * uint64(blockSize)); err != nil {
 		return nil, err
 	}
-	if err := prepareFaultMarkerDir(opts.FaultMarkerDir); err != nil {
+	resolved, err := prepareFaultMarkerDir(opts.FaultMarkerDir)
+	if err != nil {
 		return nil, err
 	}
+	opts.FaultMarkerDir = resolved // pinned: all marker I/O goes through the resolved path
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -265,9 +268,11 @@ func OpenWALStore(path string) (*WALStore, error) {
 }
 
 func OpenWALStoreWithOptions(path string, opts WALStoreOptions) (*WALStore, error) {
-	if err := prepareFaultMarkerDir(opts.FaultMarkerDir); err != nil {
+	resolved, err := prepareFaultMarkerDir(opts.FaultMarkerDir)
+	if err != nil {
 		return nil, err
 	}
+	opts.FaultMarkerDir = resolved // pinned: all marker I/O goes through the resolved path
 	return openWALStoreV3WithOptions(path, true, opts)
 }
 
@@ -301,6 +306,9 @@ func openInitializedV3(path string, f *os.File, sb *superblock, metadata BlockMe
 	s.walMutation.Store(1)
 	s.syncWALFile = func() error {
 		s.walSyncCalls.Add(1)
+		if err := walFsyncSeam(s.path); err != nil {
+			return err
+		}
 		return dataSync()
 	}
 	s.syncExtentFile = dataSync
@@ -1625,6 +1633,16 @@ func (s *WALStore) syncFile(write, sync func() error) error {
 		}
 	}
 	return s.noteFsyncFailure(sync())
+}
+
+// walFsyncSeam is the one "WAL fsync" read point of the faultseam test seam
+// (nil in production): the store file's fsync that makes the WAL durable,
+// in mode A (syncWALFile) and in mode C (the descriptor slot fsync).
+func walFsyncSeam(path string) error {
+	if h := faultseam.WALFsync; h != nil {
+		return h(path)
+	}
+	return nil
 }
 
 // stickyIOFault reports the latched I/O fault (fsync or append), if any. It

@@ -1,0 +1,17 @@
+// Package faultseam is a TEST SEAM that production never sets. Its hooks
+// let a test process inject a WAL fsync failure and hold the WAL fault
+// marker's write, so a test can observe the hung-marker exit and the
+// no-reply property end to end. Every hook is nil in production, where the
+// only cost is a nil check at the two read points (the WAL fsync of a store
+// and the fault marker's write). The hooks are assigned only in _test.go
+// files (a guard test fails on any other assignment in the module), and no
+// package may build behaviour on them.
+package faultseam
+
+// WALFsync, when set, runs before each WAL fsync of a store at path; a
+// non-nil error is the fsync's result (the real fsync is not run).
+var WALFsync func(path string) error
+
+// MarkerWrite, when set, runs before the WAL fault marker at path is written
+// (it may block, to hold the marker before it is durable).
+var MarkerWrite func(path string)

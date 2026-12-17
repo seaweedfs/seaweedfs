@@ -612,7 +612,10 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 			},
 			fsync: func() error {
 				end := s.ckpt.enter(ckptSlotFsync)
-				err := f.Sync()
+				err := walFsyncSeam(s.path)
+				if err == nil {
+					err = f.Sync()
+				}
 				end(0)
 				if h := descIOEventForTest; h != nil && err == nil {
 					h("slot-sync", -1)

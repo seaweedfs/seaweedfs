@@ -188,6 +188,7 @@ type ClearFaultResult struct {
 // ClearFault clears a store's WAL fault. It holds the store's flock (the one
 // every open takes) for its whole run, so no holder serves meanwhile.
 func ClearFault(opts ClearFaultOptions) (ClearFaultResult, error) {
+	opts.MarkerDir = resolvedMarkerDir(opts.MarkerDir) // the store's pinned, resolved marker path
 	if opts.MarkerDir == "" || opts.StorePath == "" {
 		return ClearFaultResult{}, errors.New("storage: ClearFault needs a marker directory and a store path")
 	}
