@@ -144,18 +144,8 @@ func TestModeSelectWithAnUnreadableParameterListIsRefused(t *testing.T) {
 // Over the wire: the parameter list arrives as the command's data, the
 // refusal is the command's status, and the session stays usable.
 func TestModeSelectClearingTheWriteCacheIsRefusedOverTheWire(t *testing.T) {
-	rec := testback.NewRecordingBackend(frontend.Identity{VolumeID: "v1", ReplicaID: "r1", Epoch: 1, EndpointVersion: 1})
-	tg := iscsi.NewTarget(iscsi.TargetConfig{
-		Listen:   "127.0.0.1:0",
-		IQN:      "iqn.2026-04.example.v3:v1",
-		VolumeID: "v1",
-		Provider: testback.NewStaticProvider(rec),
-	})
-	addr, err := tg.Start()
-	if err != nil {
-		t.Fatalf("target Start: %v", err)
-	}
-	defer tg.Close()
+	addr, cleanup := startSessionEdgeTarget(t)
+	defer cleanup()
 	cli := dialAndLogin(t, addr)
 	defer cli.logout(t)
 
