@@ -44,17 +44,20 @@ func TestExportUnreadableNeedleBody(t *testing.T) {
 	}
 }
 
-func TestExportDeletedFlagKeepsOnlyLiveTarMembers(t *testing.T) {
+func TestExportDeletedFlagTarMembers(t *testing.T) {
 	dir := t.TempDir()
+	gone := needle.Needle{Id: 2, Data: []byte("gone")}
 	old := needle.Needle{Id: 1, Data: []byte("old")}
 	current := needle.Needle{Id: 1, Data: []byte("current")}
-	writeTestVolume(t, dir, needle.GetCurrentVersion(), old, current)
+	writeTestVolume(t, dir, needle.GetCurrentVersion(), gone, old, current, needle.Needle{Id: 2})
 	doFixOneVolume(dir, "fix_7", "fix", 7, true)
 
 	saved := *showDeleted
 	t.Cleanup(func() { *showDeleted = saved })
-	*showDeleted = true
+	*showDeleted = false
 	checkTestExport(t, dir, 0, "", 0, current.Data)
+	*showDeleted = true
+	checkTestExport(t, dir, 0, "", 0, gone.Data, current.Data)
 }
 
 func TestExportDeletedFlagStillListsUnindexedRecords(t *testing.T) {
