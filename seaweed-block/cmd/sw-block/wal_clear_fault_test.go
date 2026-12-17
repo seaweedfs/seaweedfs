@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -64,6 +65,11 @@ func TestOpsWALClearFault(t *testing.T) {
 		}
 	})
 	t.Run("faulted store is cleared", func(t *testing.T) {
+		// The clear drops the store's page cache, which only Linux supports;
+		// elsewhere it refuses (ErrPageCacheNotDropped) and never clears.
+		if runtime.GOOS != "linux" {
+			t.Skip("the clear's page-cache drop is Linux-only")
+		}
 		path, markerDir := newStoreForClear(t)
 		// A fault recorded in an earlier boot (C7 B: a clear runs only after).
 		const earlier = `{"version":1,"orig_boot":"aaaaaaaa-0000-4000-8000-00000000000a","last_boot":"aaaaaaaa-0000-4000-8000-00000000000a"}`
