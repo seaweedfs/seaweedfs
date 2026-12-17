@@ -53,8 +53,9 @@ be on that allow list.
 
 The check reads the changed paths as the table spells them (`core/...`). A path
 with `seaweed-block/` in front matches no row, so the check refuses the list.
-The scripts that list the changes print the right form when they are started
-inside `seaweed-block/`.
+Start the scripts that list the changes in the directory `seaweed-block/`
+itself. In a directory below it they print shorter paths and leave out every
+change elsewhere, and the check cannot see that.
 
 ## Adding a model or file
 
