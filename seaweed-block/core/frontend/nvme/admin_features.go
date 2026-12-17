@@ -51,8 +51,9 @@ func (s *Session) isNamespace(nsid uint32) bool {
 // handleSetFeatures services admin opcode 0x09.
 //
 // Wire layout: CDW10 low 8 bits = Feature ID, bit 31 = SV
-// (save across reset — ignored). CDW11 carries the feature-
-// specific value.
+// (save across reset): refused by the Volatile Write Cache and
+// Host Behavior features, ignored by the others. CDW11 carries
+// the feature-specific value.
 func (s *Session) handleSetFeatures(req *Request) error {
 	cmd := &req.capsule
 	if s.ctrl == nil {
