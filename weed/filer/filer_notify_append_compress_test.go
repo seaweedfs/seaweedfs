@@ -179,7 +179,6 @@ func TestMetaLogPieceFallsBackWhenMetaCollectionIsFull(t *testing.T) {
 	f.metaLogTargetReplication = "001"
 	f.metaLogVolumeGrowthCount = 2
 	f.metaLogCollection = "mydata"
-	f.metaLogUsePathTTL = true
 	require.NoError(t, f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{
 		LocationPrefix: SystemLogDir + "/",
 		Ttl:            "2d",
@@ -289,19 +288,17 @@ func TestMetaLogPieceRetriesMetaCollectionWhenFallbackFails(t *testing.T) {
 func TestMetaLogAssignPathTTL(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		enabled bool
 		ttl     string
 		want    string
 		seconds int32
 	}{
-		{"default", false, "2d", "", 0},
-		{"unset", true, "", "", 0},
-		{"malformed", true, "bad", "", 0},
-		{"overflows entry TTL", true, "100y", "", 0},
-		{"enabled", true, "2d", "2d", 172800},
+		{"unset", "", "", 0},
+		{"malformed", "bad", "", 0},
+		{"overflows entry TTL", "100y", "", 0},
+		{"configured", "2d", "2d", 172800},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &Filer{FilerConf: NewFilerConf(), metaLogUsePathTTL: tc.enabled}
+			f := &Filer{FilerConf: NewFilerConf()}
 			require.NoError(t, f.FilerConf.SetLocationConf(&filer_pb.FilerConf_PathConf{
 				LocationPrefix: SystemLogDir + "/",
 				Collection:     "logs",
