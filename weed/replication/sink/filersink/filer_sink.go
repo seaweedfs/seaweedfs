@@ -468,7 +468,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 	var deletedChunks, newChunks []*filer_pb.FileChunk
 	if action == updateNormal {
 		// source-side chunks resolve via source filer; sink volume IDs may collide.
-		deletedChunks, newChunks, err = compareChunks(context.Background(), fs.filerSource.LookupFileId, fs.filerSource.FilerJwt(), oldEntry, newEntry)
+		deletedChunks, newChunks, err = compareChunks(context.Background(), fs.lookupSourceFileId, fs.filerSource.FilerJwt(), oldEntry, newEntry)
 		if errors.Is(err, util_http.ErrNotFound) || errors.Is(err, errOldManifestVolumeNotFound) {
 			// The incoming entry can be copied without resolving old manifests
 			// that are only needed to compute the diff.

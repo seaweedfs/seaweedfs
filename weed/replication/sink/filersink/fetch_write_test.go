@@ -2006,12 +2006,16 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 		executor:       util.NewLimitedConcurrentExecutor(1),
 	}
 	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+	fs.missingVolumes.Store("6", time.Now().Add(-2*sourceRecoveryGrace))
 
 	if _, err := fs.UpdateEntry("/dst/x.bin", before, "", after, true, nil); err != nil {
 		t.Fatalf("the manifest is readable through the source filer: %v", err)
 	}
 	if proxied.Load() == 0 {
 		t.Error("the manifest was not read through the source filer")
+	}
+	if _, found := fs.missingVolumes.Load("6"); found {
+		t.Error("locating the manifest's volume for the diff must end its missing wait")
 	}
 	updated := dst.lastUpdate.Load()
 	if updated == nil || updated.Attributes.Mtime != 200 || len(updated.GetChunks()) != 1 || updated.GetChunks()[0].FileId != "7,04637037d6" {

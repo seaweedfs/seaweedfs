@@ -663,6 +663,16 @@ func (fs *FilerSink) sourceServed(fileId string) {
 	fs.missingNeedles.Delete(fileId)
 }
 
+// lookupSourceFileId looks fileId up on the source. A volume located again ends
+// its missing wait, so a later outage gets a wait of its own.
+func (fs *FilerSink) lookupSourceFileId(ctx context.Context, fileId string) ([]string, error) {
+	urls, err := fs.filerSource.LookupFileId(ctx, fileId)
+	if err == nil {
+		fs.missingVolumes.Delete(filer.VolumeId(fileId))
+	}
+	return urls, err
+}
+
 // sourceStillServesChunks reports whether the source cluster can still produce the
 // last chunk it served. A volume with no locations reads the same whether it was
 // vacuumed away or every replica is down, so before an entry is written off the
