@@ -108,6 +108,8 @@ func (f *Filer) doListPatternMatchedEntries(ctx context.Context, p util.FullPath
 		}
 
 		if !res {
+			// Earlier pattern misses must not restart a stopped listing.
+			missedCount = 0
 			return false, nil
 		}
 
