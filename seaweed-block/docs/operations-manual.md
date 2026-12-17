@@ -575,7 +575,8 @@ until `sudo systemctl restart sw-blockmaster`.
    Continue only after it prints `connected`. Every Seaweed Block disk has the model `SeaweedFS V3 BlockVol`, so
    find this volume's device by its NQN, not by size, model or order: use the namespace loop of the
    [Kubernetes alpha manual](operations-v1.md) (staged-record recovery, step 2) with `nqn.2026-05.io.seaweedfs:v1`.
-   It must print exactly one device and no `STOP`; otherwise stop here.
+   It must print exactly one device and no `STOP`; otherwise stop here. Set `DEV` to the device it printed (for
+   example `DEV=/dev/nvme1n1`); section 4's retry check reads it.
 
    For iSCSI, in bash (`iscsiadm -m session` exits 21 when there is no session):
 
@@ -651,18 +652,27 @@ sudo umount /mnt/v1 && sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 1
 ```
 
 If `umount` fails, read its error (often a process still using the filesystem) and resolve the cause before
-rerunning the line. If a later command fails, do not rerun the whole line. First check that nothing is mounted from
-the disk: with `DEV` set to the volume's device (section 3), this prints `nothing mounted` only when the mount table
-was read and neither `/mnt/v1` nor the device, under any path, is mounted:
+rerunning the line. If a later command fails, do not rerun the whole line.
+
+If the disconnect or logout failed, the device is still attached. Before retrying it, check that nothing is mounted
+from the disk: with `DEV` set in this shell to the device section 3 identified (set again from that step, never a
+value left from another volume), this prints `nothing mounted` only when the mount
+table was read and neither `/mnt/v1` nor the device, under any path, is mounted. Retry only after it prints
+`nothing mounted`; on any other output, stop:
 
 ```bash
 m=$(cat "/sys/block/${DEV#/dev/}/dev") && MI=$(cat /proc/self/mountinfo) &&
   printf '%s\n' "$MI" | awk -v m="$m" '$5 == "/mnt/v1" || $3 == m {f=1} END {exit (f ? 1 : 0)}' && echo 'nothing mounted'
 ```
 
-Then fix the cause and run only the commands from the one that failed, in order (the disconnect or logout, then the
-stop). Never disconnect or log out
-a guest whose filesystem is still mounted. The stop counts only the guests connected when it runs, so a guest
+Then fix the cause and run only the disconnect or logout, then the stop.
+
+If only `volume stop` failed (the line runs it only after the unmount and the disconnect or logout succeeded), the
+device may already be gone, so this check does not apply. Do not reattach the volume to check it. Read the stop's
+error (for example a guest still connected from another host, exit 2 below), resolve it and run only the
+`volume stop` again.
+
+Never disconnect or log out a guest whose filesystem is still mounted. The stop counts only the guests connected when it runs, so a guest
 disconnected with its filesystem still mounted is not counted.
 
 While a guest is connected, the stop refuses with exit 2 (`guests: 1 guest connection(s) ... disconnect them
@@ -1792,8 +1802,8 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
 1. **On A**, check the files against the saved manifest and stop their writer. Then unmount and disconnect, the
    disconnect only after the unmount succeeded:
    `umount /mnt/v1 && nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached`. Continue only after it
-   prints `detached`. If the unmount succeeded but the disconnect failed, run section 4's mount check (it must print
-   `nothing mounted`), fix the cause and run only
+   prints `detached`. If the unmount succeeded but the disconnect failed, set `DEV` to this volume's device as in
+   section 3 and run section 4's mount check (it must print `nothing mounted`), fix the cause and run only
    `nvme disconnect -n nqn.2026-05.io.seaweedfs:v1 && echo detached`. Leave the holder running.
 2. **On A**, read the current replica `R` and epoch `E`, then seal. Copy the returned sealed HEAD generation `G`:
 
