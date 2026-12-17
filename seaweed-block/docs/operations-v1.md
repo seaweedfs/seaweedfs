@@ -384,15 +384,17 @@ issues: none
 ```
 
 The inventory looks for generated holder Deployments in its `--namespace` and
-in the holder namespace, `--holder-namespace`. The default holder namespace is
-`SW_BLOCK_HELM_NAMESPACE` if it is set, else `kube-system`, where the demo's
-holders are. It needs permission to list Deployments in both.
+in the holder namespace, `--holder-namespace`. The default is the nonblank value
+of `SW_BLOCK_HELM_NAMESPACE` after trimming whitespace, or `kube-system` if
+unset or blank; the demo's holders are in `kube-system`. The inventory needs
+permission to list Deployments in both.
 
-v1.1.4 and earlier look only in `--namespace` and do not have that flag. With
-the `--namespace default` shown here, they list a serving volume with
-`generated_deployment_missing` and `observed_replicas=0`, and without a
-per-replica support bundle. With those versions, use `sw-block ops cluster`
-(below) for the control plane's view of the replicas.
+v1.1.4 and earlier look only in `--namespace` and do not have that flag. When
+the holders run in a different namespace, as with the `--namespace default`
+shown here, they list a serving volume with `generated_deployment_missing` and
+`observed_replicas=0`, and without a per-replica support bundle. With those
+versions, use `sw-block ops cluster` (below) for the control plane's view of the
+replicas.
 
 The per-replica status bundle is under:
 
@@ -630,8 +632,9 @@ ops_status=unhealthy reason=authority_not_assigned ...
 
 `pv_claim_mismatch` is on a PVC whose `spec.volumeName` names a PV with
 another claim, for example the claim of an earlier PVC with the same name.
-`holder-claim-unresolved` is on that volume's holder. It does not show that the
-holder may be removed: find out whose volume it is first.
+`holder-claim-unresolved` is on that volume's holder. For either issue,
+establish which claim owns the volume before taking action. Neither issue
+establishes that a holder can be removed.
 
 ### Mounted Recovery ACK Profiles
 
