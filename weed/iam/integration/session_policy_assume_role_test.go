@@ -49,3 +49,34 @@ func TestSessionPolicyBoundsAssumeRole(t *testing.T) {
 	unrestricted := sessionWithPolicy("")
 	assert.False(t, denied(unrestricted, "sts:AssumeRole", readerRole), "a session without a session policy is not bounded by one")
 }
+
+// A session policy's identity conditions see the session's own user, not the
+// session name the caller picked.
+func TestSessionPolicyAssumeRoleIdentityConditions(t *testing.T) {
+	iamManager := setupIntegratedIAMSystem(t)
+	ctx := context.Background()
+	stsService := iamManager.GetSTSService()
+	readerRole := "arn:aws:iam::000000000000:role/Reader"
+	sessionPolicy := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sts:AssumeRole"],"Resource":["*"],"Condition":{"StringEquals":{"aws:username":"bob"}}}]}`
+
+	denied := func(sessionName, externalUserId string) bool {
+		t.Helper()
+		principal := "arn:aws:sts::000000000000:assumed-role/S3ReadOnlyRole/" + sessionName
+		sessionId, err := sts.GenerateSessionId()
+		require.NoError(t, err)
+		claims := sts.NewSTSSessionClaims(sessionId, stsService.Config.Issuer, time.Now().Add(time.Hour)).
+			WithSessionName(sessionName).
+			WithRoleInfo("arn:aws:iam::role/S3ReadOnlyRole", principal, principal).
+			WithIdentityProvider("test-oidc", externalUserId, "https://test-issuer.com").
+			WithSessionPolicy(sessionPolicy)
+		token, err := stsService.GetTokenGenerator().GenerateJWTWithClaims(claims)
+		require.NoError(t, err)
+		d, err := iamManager.IsPrincipalActionExplicitlyDenied(ctx, principal, "sts:AssumeRole", readerRole, nil, token, nil)
+		require.NoError(t, err)
+		return d
+	}
+
+	assert.False(t, denied("chain", "bob"), "the session's user satisfies the condition")
+	assert.True(t, denied("chain", "alice"), "another user does not")
+	assert.True(t, denied("bob", "alice"), "the session name is not the user")
+}
