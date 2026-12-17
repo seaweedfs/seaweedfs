@@ -126,8 +126,8 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 					if mErr := m.MarkVolumeWritable(cleanupCtx, volumeId, source, false, true); mErr != nil {
 						keepErr = fmt.Errorf("%v; the source's readonly mark was not persisted: %v", keepErr, mErr)
 					}
-					fmt.Fprintf(opts.Writer, "volume %d is left readonly on %s and its copy on %s is kept: %v; keep one copy: delete the other, then volume.mark -node <the kept one> -volumeId %d -writable\n", volumeId, source, target, keepErr, volumeId)
-					glog.Warningf("volume %d is left readonly on %s and its copy on %s is kept: %v; keep one copy: delete the other, then volume.mark -node <the kept one> -volumeId %d -writable", volumeId, source, target, keepErr, volumeId)
+					fmt.Fprintf(opts.Writer, "volume %d is left readonly on %s and its copy on %s is kept: %v; each copy may hold needles the other lacks, so reconcile them before deleting either, then reopen the one kept with volume.mark -node <its server> -volumeId %d -writable\n", volumeId, source, target, keepErr, volumeId)
+					glog.Warningf("volume %d is left readonly on %s and its copy on %s is kept: %v; each copy may hold needles the other lacks, so reconcile them before deleting either, then reopen the one kept with volume.mark -node <its server> -volumeId %d -writable", volumeId, source, target, keepErr, volumeId)
 					err = fmt.Errorf("%w: %v: %w", ErrSourceKeptReadonly, keepErr, err)
 					return
 				}
