@@ -706,10 +706,13 @@ swb_stop
 If you interrupt a step (Ctrl-C) or one fails midway, run `swb_stop` again.
 It disconnects the NQN only if this run connected it, and stops only the two
 recorded processes that are still alive, so repeating it is safe. If the shell
-itself was closed, the recorded PIDs are gone: find the processes with
-`pgrep -af 'blockvolume --master 127.0.0.1:9180'` and
-`pgrep -af 'blockmaster --authority-store ./master'`, stop them, and run
-`sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1` if it is still listed.
+itself was closed, the recorded PIDs are gone. Disconnect first, as `swb_stop`
+does: in a new bash shell, set `NQN=nqn.2026-05.io.seaweedfs:v1` and define
+`swb_nqn` again from the block above. If `swb_nqn` prints `connected`, run
+`sudo nvme disconnect -n "$NQN"`. Continue only when `swb_nqn` then prints
+`absent`; otherwise stop and leave both processes running. Then find the
+processes with `pgrep -af 'blockvolume --master 127.0.0.1:9180'` and
+`pgrep -af 'blockmaster --authority-store ./master'`, and stop them.
 
 For a same-host device without NVMe/TCP, use ublk instead (needs root and the
 `ublk_drv` kernel module). In `swb_start`: refuse if `/dev/ublkb0` already
