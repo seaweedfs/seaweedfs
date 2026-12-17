@@ -179,10 +179,12 @@ func (h *SCSIHandler) HandleCommand(ctx context.Context, cdb [16]byte, dataOut [
 		return h.requestSense(cdb)
 	case ScsiInquiry:
 		return h.inquiry(cdb)
-	// Batch 10.5: MODE_SELECT + START_STOP_UNIT — trivial Good
-	// stubs paired with MODE_SENSE (see port plan §3.1.a).
+	// MODE_SELECT applies nothing: it accepts a parameter list that
+	// keeps the mode pages MODE_SENSE reports and refuses one that
+	// clears the write cache (modeSelect). START_STOP_UNIT is a Good
+	// stub (see port plan §3.1.a).
 	case ScsiModeSelect6, ScsiModeSelect10:
-		return SCSIResult{Status: StatusGood}
+		return h.modeSelect(cdb, dataOut)
 	case ScsiStartStopUnit:
 		return SCSIResult{Status: StatusGood}
 	// Batch 10.5: MODE_SENSE(6/10).
@@ -622,16 +624,21 @@ func (h *SCSIHandler) readCapacity16(cdb [16]byte) SCSIResult {
 // Batch 10.5: MODE_SENSE(6) / MODE_SENSE(10). Build minimal mode
 // page data for pages 0x08 (Caching) and 0x0A (Control); 0x3F
 // returns all. Other pages produce an empty mode page set,
-// matching V2. No mode_select persistence (MODE_SELECT is no-op
-// Good). The header shape differs between 6-byte and 10-byte
+// matching V2. Page control 01 returns the changeable-values mask,
+// which is all zero: MODE_SELECT applies nothing. Page control 11
+// (saved values) returns SAVING PARAMETERS NOT SUPPORTED: no page is
+// saved. The header shape differs between 6-byte and 10-byte
 // variants; page body is shared via buildModePages.
 
 func (h *SCSIHandler) modeSense6(cdb [16]byte) SCSIResult {
+	if cdb[2]>>6 == pcSaved {
+		return illegalRequest(ASCSavingParamsNotSupported, 0x00, "MODE_SENSE: no mode page is saved")
+	}
 	allocLen := cdb[4]
 	if allocLen == 0 {
 		allocLen = 4
 	}
-	pages := h.buildModePages(cdb[2] & 0x3f)
+	pages := h.buildModePages(cdb[2]&0x3f, cdb[2]>>6 == pcChangeable)
 	data := make([]byte, 4+len(pages))
 	data[0] = byte(3 + len(pages)) // Mode data length (everything after byte 0)
 	// data[1..3]: medium type / device-specific / block descriptor length = 0
@@ -643,11 +650,14 @@ func (h *SCSIHandler) modeSense6(cdb [16]byte) SCSIResult {
 }
 
 func (h *SCSIHandler) modeSense10(cdb [16]byte) SCSIResult {
+	if cdb[2]>>6 == pcSaved {
+		return illegalRequest(ASCSavingParamsNotSupported, 0x00, "MODE_SENSE: no mode page is saved")
+	}
 	allocLen := binary.BigEndian.Uint16(cdb[7:9])
 	if allocLen == 0 {
 		allocLen = 8
 	}
-	pages := h.buildModePages(cdb[2] & 0x3f)
+	pages := h.buildModePages(cdb[2]&0x3f, cdb[2]>>6 == pcChangeable)
 	data := make([]byte, 8+len(pages))
 	binary.BigEndian.PutUint16(data[0:2], uint16(6+len(pages))) // Mode data length
 	// data[2..7]: medium type / device-specific / LONGLBA flag / block descriptor length = 0
@@ -658,27 +668,45 @@ func (h *SCSIHandler) modeSense10(cdb [16]byte) SCSIResult {
 	return SCSIResult{Status: StatusGood, Data: data}
 }
 
-func (h *SCSIHandler) buildModePages(pageCode uint8) []byte {
+// pcChangeable and pcSaved are the MODE SENSE page controls asking for
+// the changeable-values mask and the saved values (SPC-5 §6.14.1).
+const (
+	pcChangeable = 0x01
+	pcSaved      = 0x03
+)
+
+// buildModePages returns the requested pages. With changeable set it
+// returns the changeable-values mask instead: no parameter can be
+// changed (MODE SELECT applies nothing and refuses clearing WCE), so
+// the page headers and lengths are preserved, and the parameter bytes
+// are zero.
+func (h *SCSIHandler) buildModePages(pageCode uint8, changeable bool) []byte {
+	var pages [][]byte
 	switch pageCode {
 	case 0x08: // Caching
-		return modePage08()
+		pages = [][]byte{modePage08()}
 	case 0x0a: // Control
-		return modePage0A()
+		pages = [][]byte{modePage0A()}
 	case 0x3f: // All pages
-		var pages []byte
-		pages = append(pages, modePage08()...)
-		pages = append(pages, modePage0A()...)
-		return pages
+		pages = [][]byte{modePage08(), modePage0A()}
 	default:
 		return nil
 	}
+	var out []byte
+	for _, p := range pages {
+		if changeable {
+			clear(p[2:])
+		}
+		out = append(out, p...)
+	}
+	return out
 }
 
-// modePage08 is the Caching mode page (SBC-4 §7.5.5). WCE=1 tells
-// Windows/Linux the device supports a write cache — matches V2's
-// Windows-tuned value. SYNC_CACHE is a no-op in T2 (memback is
-// non-durable per port plan §3.3 N2); WCE=1 just means the
-// kernel may send flushes more eagerly, which we accept.
+// modePage08 is the Caching mode page (SBC-4 §7.5.5). WCE=1: a
+// completed write may still be buffered. SYNCHRONIZE_CACHE requests a
+// backend sync, and FUA writes keep their separate sync path. The cache
+// cannot be switched off: modeSelect refuses a page that clears WCE, as
+// NVMe Set Features refuses to disable the volatile write cache.
 func modePage08() []byte {
 	page := make([]byte, 20)
 	page[0] = 0x08 // page code
@@ -694,6 +722,71 @@ func modePage0A() []byte {
 	page[0] = 0x0a // page code
 	page[1] = 10   // page length (12 - 2)
 	return page
+}
+
+// modeSelect checks a MODE_SELECT(6/10) parameter list and applies
+// nothing. The Caching page reports WCE=1: a completed write may still
+// be buffered, SYNCHRONIZE_CACHE requests a backend sync, and FUA writes
+// keep their separate sync path. SP=1 returns INVALID FIELD IN CDB,
+// with or without a list: no page can be saved (SPC-5 MODE SELECT). An
+// empty list returns GOOD. An unreadable list (shorter than the CDB
+// says, or a block descriptor or page running past it) returns
+// PARAMETER LIST LENGTH ERROR, because it may hold a Caching page; a
+// Caching page in subpage format, without a WCE byte, or with WCE cleared
+// returns INVALID FIELD IN PARAMETER LIST; any other list returns GOOD.
+func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
+	if cdb[1]&0x01 != 0 { // SP: no page can be saved
+		return illegalRequest(ASCInvalidFieldInCDB, 0x00, "MODE_SELECT cannot save mode pages")
+	}
+	listLen, headerLen := int(cdb[4]), 4
+	if cdb[0] == ScsiModeSelect10 {
+		listLen, headerLen = int(binary.BigEndian.Uint16(cdb[7:9])), 8
+	}
+	if listLen == 0 {
+		return SCSIResult{Status: StatusGood}
+	}
+	unreadable := func(what string) SCSIResult {
+		return illegalRequest(ASCParameterListLengthError, 0x00, "MODE_SELECT parameter list: "+what)
+	}
+	if len(dataOut) < listLen {
+		return unreadable("shorter than its length")
+	}
+	params := dataOut[:listLen]
+	if len(params) < headerLen {
+		return unreadable("shorter than its header")
+	}
+	descLen := int(params[3])
+	if headerLen == 8 {
+		descLen = int(binary.BigEndian.Uint16(params[6:8]))
+	}
+	off := headerLen + descLen
+	if off > len(params) {
+		return unreadable("block descriptors run past it")
+	}
+	for off < len(params) {
+		code, subpageFormat := params[off]&0x3f, params[off]&0x40 != 0
+		hdr := 2
+		if subpageFormat {
+			hdr = 4
+		}
+		if off+hdr > len(params) {
+			return unreadable("page header runs past it")
+		}
+		pageLen := int(params[off+1])
+		if subpageFormat {
+			pageLen = int(binary.BigEndian.Uint16(params[off+2 : off+4]))
+		}
+		end := off + hdr + pageLen
+		if end > len(params) {
+			return unreadable("page runs past it")
+		}
+		if code == 0x08 && (subpageFormat || pageLen < 1 || params[off+2]&0x04 == 0) {
+			return illegalRequest(ASCInvalidFieldInParamList, 0x00,
+				"MODE_SELECT requires a Caching page in page format with WCE set")
+		}
+		off = end
+	}
+	return SCSIResult{Status: StatusGood}
 }
 
 func (h *SCSIHandler) reportLuns(cdb [16]byte) SCSIResult {

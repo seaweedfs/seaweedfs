@@ -41,6 +41,15 @@ const (
 	// here per SPC-5 §D.2.14 ("WRITE ERROR" 0x0C/00).
 	ASCWriteError uint8 = 0x0C
 
+	// ASCParameterListLengthError and ASCInvalidFieldInParamList
+	// refuse a MODE SELECT parameter list (SPC-5 Annex F, 0x1A/00
+	// and 0x26/00).
+	ASCParameterListLengthError uint8 = 0x1a
+	ASCInvalidFieldInParamList  uint8 = 0x26
+	// ASCSavingParamsNotSupported answers a MODE SENSE for saved
+	// values: no mode page is saved (SPC-5 Annex F, 0x39/00).
+	ASCSavingParamsNotSupported uint8 = 0x39
+
 	// Stale primary: 0x04 / 0x0A = "LOGICAL UNIT NOT READY,
 	// ASYMMETRIC ACCESS STATE TRANSITION" (SPC-5 Annex F). This
 	// ASC/ASCQ pair matches the semantics of a lineage move —
