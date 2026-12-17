@@ -2,8 +2,12 @@ package weed_server
 
 import (
 	"context"
+	"maps"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -265,103 +269,197 @@ func TestRecomputeLatestClearsChosenDemoteStamp(t *testing.T) {
 	}
 }
 
-// The promoted version's stamp is cleared under that version's entry lock, so
-// a writer holding it (a tagging update) is not overwritten with the entry
-// the recompute read.
-func TestRecomputeLatestLeavesLockedChosenVersion(t *testing.T) {
-	store := newRenameTestStore()
-	pointer := newDirectoryEntry("/buckets/b/obj.versions", 10)
-	pointer.Extended = map[string][]byte{"latest-file": []byte("v_200")}
-	store.entries["/buckets/b/obj.versions"] = pointer
+// A version another writer holds is not rewritten inside the transaction with
+// the entry read there. The returned retry waits for that writer, then clears
+// the promoted version's stamp, keeping the writer's update, while the pointer
+// still names it.
+func TestRecomputeLatestClearsLockedChosenVersionAfterUnlock(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		movePointer bool
+		wantStamp   string
+	}{
+		{name: "still current", wantStamp: ""},
+		{name: "replaced meanwhile", movePointer: true, wantStamp: "5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newRenameTestStore()
+			pointer := newDirectoryEntry("/buckets/b/obj.versions", 10)
+			pointer.Extended = map[string][]byte{"latest-file": []byte("v_200")}
+			store.entries["/buckets/b/obj.versions"] = pointer
 
-	older := newFileEntry("/buckets/b/obj.versions/v_100", 11)
-	older.Extended = map[string][]byte{"noncurrent-since": []byte("5")}
-	store.entries["/buckets/b/obj.versions/v_100"] = older
-	store.entries["/buckets/b/obj.versions/v_200"] = newFileEntry("/buckets/b/obj.versions/v_200", 12)
+			older := newFileEntry("/buckets/b/obj.versions/v_100", 11)
+			older.Extended = map[string][]byte{"noncurrent-since": []byte("5")}
+			store.entries["/buckets/b/obj.versions/v_100"] = older
+			store.entries["/buckets/b/obj.versions/v_200"] = newFileEntry("/buckets/b/obj.versions/v_200", 12)
 
-	swapNotificationQueue(t, &captureQueue{})
-	lockTable := util.NewLockTable[util.FullPath]()
-	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: lockTable}
-	held := lockTable.AcquireLock("UpdateEntry", "/buckets/b/obj.versions/v_100", util.ExclusiveLock)
-	defer lockTable.ReleaseLock("/buckets/b/obj.versions/v_100", held)
+			swapNotificationQueue(t, &captureQueue{})
+			server, release := serverWithHeldVersion(t, store, "/buckets/b/obj.versions/v_100")
 
-	m := &filer_pb.ObjectMutation{
-		Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
-		Directory: "/buckets/b",
-		Name:      "obj.versions",
-		Recompute: &filer_pb.Recompute{
-			ScanDir:     "/buckets/b/obj.versions",
-			Descending:  true,
-			NameToKey:   "latest-file",
-			DemoteKey:   "noncurrent-since",
-			DemoteValue: []byte("999"),
-			ExcludeName: "v_200",
-		},
-	}
-	if _, err := server.applyObjectMutation(context.Background(), m, false, nil); err != nil {
-		t.Fatalf("applyObjectMutation: %v", err)
-	}
+			retry, err := server.applyObjectMutation(context.Background(), &filer_pb.ObjectMutation{
+				Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
+				Directory: "/buckets/b",
+				Name:      "obj.versions",
+				Recompute: &filer_pb.Recompute{
+					ScanDir:     "/buckets/b/obj.versions",
+					Descending:  true,
+					NameToKey:   "latest-file",
+					DemoteKey:   "noncurrent-since",
+					DemoteValue: []byte("999"),
+					ExcludeName: "v_200",
+				},
+			}, false, nil)
+			if err != nil {
+				t.Fatalf("applyObjectMutation: %v", err)
+			}
+			if got := string(findTestEntry(t, store, "/buckets/b/obj.versions").Extended["latest-file"]); got != "v_100" {
+				t.Fatalf("pointer latest-file = %q, want v_100", got)
+			}
+			if got := string(findTestEntry(t, store, "/buckets/b/obj.versions/v_100").Extended["noncurrent-since"]); got != "5" {
+				t.Fatalf("locked promoted version was rewritten: noncurrent-since = %q, want 5", got)
+			}
 
-	gotPtr, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions")
-	if err != nil {
-		t.Fatalf("find pointer: %v", err)
-	}
-	if got := string(gotPtr.Extended["latest-file"]); got != "v_100" {
-		t.Fatalf("pointer latest-file = %q, want v_100", got)
-	}
-	gotOlder, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions/v_100")
-	if err != nil {
-		t.Fatalf("find promoted: %v", err)
-	}
-	if got := string(gotOlder.Extended["noncurrent-since"]); got != "5" {
-		t.Fatalf("locked promoted version was rewritten: noncurrent-since = %q, want 5", got)
+			holderWritesTag(t, store, "/buckets/b/obj.versions/v_100")
+			if tc.movePointer {
+				movePointer(t, store, "v_300")
+			}
+			runRetryAfterRelease(t, retry, release)
+
+			got := findTestEntry(t, store, "/buckets/b/obj.versions/v_100")
+			if stamp := string(got.Extended["noncurrent-since"]); stamp != tc.wantStamp {
+				t.Fatalf("noncurrent-since = %q, want %q", stamp, tc.wantStamp)
+			}
+			if string(got.Extended["tag"]) != "held" {
+				t.Fatalf("the holder's update was lost: %+v", got.Extended)
+			}
+		})
 	}
 }
 
-// The displaced version is stamped under its entry lock too; one a writer
-// holds is left unstamped rather than overwritten with the entry read here.
-func TestRecomputeLatestLeavesLockedPriorVersion(t *testing.T) {
-	store := newRenameTestStore()
-	pointer := newDirectoryEntry("/buckets/b/obj.versions", 10)
-	pointer.Extended = map[string][]byte{"latest-file": []byte("v_100")}
-	store.entries["/buckets/b/obj.versions"] = pointer
-	store.entries["/buckets/b/obj.versions/v_100"] = newFileEntry("/buckets/b/obj.versions/v_100", 11)
-	store.entries["/buckets/b/obj.versions/v_200"] = newFileEntry("/buckets/b/obj.versions/v_200", 12)
+// The displaced version is likewise stamped after the holder releases it, so a
+// stale stamp it carries cannot stand for the new noncurrent period, unless it
+// became current again meanwhile.
+func TestRecomputeLatestStampsLockedPriorVersionAfterUnlock(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		movePointer bool
+		wantStamp   string
+	}{
+		{name: "still noncurrent", wantStamp: "999"},
+		{name: "current again", movePointer: true, wantStamp: "5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newRenameTestStore()
+			pointer := newDirectoryEntry("/buckets/b/obj.versions", 10)
+			pointer.Extended = map[string][]byte{"latest-file": []byte("v_100")}
+			store.entries["/buckets/b/obj.versions"] = pointer
+			prior := newFileEntry("/buckets/b/obj.versions/v_100", 11)
+			prior.Extended = map[string][]byte{"noncurrent-since": []byte("5")}
+			store.entries["/buckets/b/obj.versions/v_100"] = prior
+			store.entries["/buckets/b/obj.versions/v_200"] = newFileEntry("/buckets/b/obj.versions/v_200", 12)
 
-	swapNotificationQueue(t, &captureQueue{})
+			swapNotificationQueue(t, &captureQueue{})
+			server, release := serverWithHeldVersion(t, store, "/buckets/b/obj.versions/v_100")
+
+			retry, err := server.applyObjectMutation(context.Background(), &filer_pb.ObjectMutation{
+				Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
+				Directory: "/buckets/b",
+				Name:      "obj.versions",
+				Recompute: &filer_pb.Recompute{
+					ScanDir:     "/buckets/b/obj.versions",
+					Descending:  true,
+					NameToKey:   "latest-file",
+					DemoteKey:   "noncurrent-since",
+					DemoteValue: []byte("999"),
+				},
+			}, false, nil)
+			if err != nil {
+				t.Fatalf("applyObjectMutation: %v", err)
+			}
+			if got := string(findTestEntry(t, store, "/buckets/b/obj.versions").Extended["latest-file"]); got != "v_200" {
+				t.Fatalf("pointer latest-file = %q, want v_200", got)
+			}
+			if got := string(findTestEntry(t, store, "/buckets/b/obj.versions/v_100").Extended["noncurrent-since"]); got != "5" {
+				t.Fatalf("locked prior version was rewritten: noncurrent-since = %q, want 5", got)
+			}
+
+			holderWritesTag(t, store, "/buckets/b/obj.versions/v_100")
+			if tc.movePointer {
+				movePointer(t, store, "v_100")
+			}
+			runRetryAfterRelease(t, retry, release)
+
+			got := findTestEntry(t, store, "/buckets/b/obj.versions/v_100")
+			if stamp := string(got.Extended["noncurrent-since"]); stamp != tc.wantStamp {
+				t.Fatalf("noncurrent-since = %q, want %q", stamp, tc.wantStamp)
+			}
+			if string(got.Extended["tag"]) != "held" {
+				t.Fatalf("the holder's update was lost: %+v", got.Extended)
+			}
+		})
+	}
+}
+
+func serverWithHeldVersion(t *testing.T, store *renameTestStore, path util.FullPath) (*FilerServer, func()) {
+	t.Helper()
 	lockTable := util.NewLockTable[util.FullPath]()
-	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: lockTable}
-	held := lockTable.AcquireLock("UpdateEntry", "/buckets/b/obj.versions/v_100", util.ExclusiveLock)
-	defer lockTable.ReleaseLock("/buckets/b/obj.versions/v_100", held)
+	held := lockTable.AcquireLock("UpdateEntry", path, util.ExclusiveLock)
+	var once sync.Once
+	release := func() { once.Do(func() { lockTable.ReleaseLock(path, held) }) }
+	t.Cleanup(release)
+	return &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: lockTable}, release
+}
 
-	m := &filer_pb.ObjectMutation{
-		Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
-		Directory: "/buckets/b",
-		Name:      "obj.versions",
-		Recompute: &filer_pb.Recompute{
-			ScanDir:     "/buckets/b/obj.versions",
-			Descending:  true,
-			NameToKey:   "latest-file",
-			DemoteKey:   "noncurrent-since",
-			DemoteValue: []byte("999"),
-		},
+func findTestEntry(t *testing.T, store *renameTestStore, path util.FullPath) *filer.Entry {
+	t.Helper()
+	entry, err := store.FindEntry(context.Background(), path)
+	if err != nil {
+		t.Fatalf("find %s: %v", path, err)
 	}
-	if _, err := server.applyObjectMutation(context.Background(), m, false, nil); err != nil {
-		t.Fatalf("applyObjectMutation: %v", err)
-	}
+	return entry
+}
 
-	gotPtr, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions")
-	if err != nil {
-		t.Fatalf("find pointer: %v", err)
+func holderWritesTag(t *testing.T, store *renameTestStore, path util.FullPath) {
+	t.Helper()
+	entry := findTestEntry(t, store, path).ShallowClone()
+	entry.Extended = maps.Clone(entry.Extended)
+	entry.Extended["tag"] = []byte("held")
+	if err := store.UpdateEntry(context.Background(), entry); err != nil {
+		t.Fatalf("holder update: %v", err)
 	}
-	if got := string(gotPtr.Extended["latest-file"]); got != "v_200" {
-		t.Fatalf("pointer latest-file = %q, want v_200", got)
+}
+
+func movePointer(t *testing.T, store *renameTestStore, latest string) {
+	t.Helper()
+	pointer := findTestEntry(t, store, "/buckets/b/obj.versions").ShallowClone()
+	pointer.Extended = maps.Clone(pointer.Extended)
+	pointer.Extended["latest-file"] = []byte(latest)
+	if err := store.UpdateEntry(context.Background(), pointer); err != nil {
+		t.Fatalf("move pointer: %v", err)
 	}
-	gotPrior, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions/v_100")
-	if err != nil {
-		t.Fatalf("find prior: %v", err)
+}
+
+// runRetryAfterRelease checks that retry waits for the held version lock and
+// completes once it is released.
+func runRetryAfterRelease(t *testing.T, retry func(), release func()) {
+	t.Helper()
+	if retry == nil {
+		t.Fatal("no retry returned for a version another writer holds")
 	}
-	if v, ok := gotPrior.Extended["noncurrent-since"]; ok {
-		t.Fatalf("locked prior version was rewritten with noncurrent-since %q", v)
+	done := make(chan struct{})
+	go func() {
+		retry()
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("retry ran while the version lock was held")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("retry did not finish after the version lock was released")
 	}
 }
