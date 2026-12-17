@@ -104,6 +104,9 @@ class ModelTraceTests(unittest.TestCase):
             self.assertEqual(run("unstructured prose", b"core/a.go\0"), 1)
             self.assertEqual(run("EngineAdapter.Begin", b"core/a.go"), 2)
             self.assertEqual(run("EngineAdapter.Begin", b"\0"), 2)
+            # Made outside the module: no path would match the map.
+            self.assertEqual(run("EngineAdapter.Begin", b"seaweed-block/core/a.go\0"), 2)
+            self.assertEqual(run("EngineAdapter.Begin", b"core/a.go\0seaweed-block/docs/a.md\0"), 2)
 
     def test_mapping_refuses_missing_empty_and_malformed_data(self):
         with tempfile.TemporaryDirectory() as tmp:
