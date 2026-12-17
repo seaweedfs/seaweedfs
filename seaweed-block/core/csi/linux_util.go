@@ -815,6 +815,9 @@ func (r *realMountUtil) FormatAndMount(ctx context.Context, device, target, fsTy
 			return err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("mount of %s not started: the request ended: %w", device, err)
+	}
 	cmd := exec.CommandContext(ctx, "mount", "-t", fsType, device, target)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -848,8 +851,19 @@ func (r *realMountUtil) checkExistingFilesystem(ctx context.Context, device, fsT
 	if len(points) > 0 {
 		return fmt.Errorf("%s is mounted at %s: not checked, not mounted", device, strings.Join(points, ", "))
 	}
-	cmd := exec.CommandContext(ctx, "fsck."+fsType, "-p", device)
+	// The preen is a repair: it is started only on a live request and, once
+	// started, waited for to its own exit, never killed by the request's
+	// deadline (kubelet's stage deadline is 2 min; Kubernetes mount-utils
+	// runs fsck without a context too). The stage holds the volume's lock
+	// meanwhile, so a retried stage or an unstage of the volume waits.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("check of %s not started: the request ended: %w (not mounted)", device, err)
+	}
+	cmd := exec.Command("fsck."+fsType, "-p", device)
 	out, err := cmd.CombinedOutput()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("check of %s finished after the request ended (%v): %w (not mounted; the next stage checks again)", device, err, ctxErr)
+	}
 	if err == nil {
 		return nil
 	}
