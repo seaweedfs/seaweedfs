@@ -353,6 +353,38 @@ func TestUpdateLatestVersionAfterDeletionClearsPromotedNoncurrentStamp(t *testin
 	require.False(t, stale, "promoted version kept its NoncurrentSinceNs")
 }
 
+// Off the ring, deleting the latest version re-points the pointer before the
+// blob goes, and that path must clear the promoted version's stamp as well.
+func TestDeleteLatestVersionOffRingClearsPromotedNoncurrentStamp(t *testing.T) {
+	versionEntry := func(id string, ext map[string][]byte) *filer_pb.Entry {
+		ext[s3_constants.ExtVersionIdKey] = []byte(id)
+		return &filer_pb.Entry{Name: "v_" + id, Attributes: &filer_pb.FuseAttributes{}, Extended: ext}
+	}
+	filer := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/bucket/key.versions": {
+			Name:        "key.versions",
+			IsDirectory: true,
+			Attributes:  &filer_pb.FuseAttributes{FileMode: uint32(0755) | 1<<31},
+			Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte("200"),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_200"),
+			},
+		},
+		"/buckets/bucket/key.versions/v_100": versionEntry("100", map[string][]byte{s3_constants.ExtNoncurrentSinceNsKey: []byte("5")}),
+		"/buckets/bucket/key.versions/v_200": versionEntry("200", map[string][]byte{}),
+	}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+
+	require.NoError(t, s3a.deleteVersionFile(context.Background(), "bucket", "key", "200", false))
+
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.Nil(t, filer.entries["/buckets/bucket/key.versions/v_200"])
+	require.Equal(t, "v_100", string(filer.entries["/buckets/bucket/key.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]))
+	_, stale := filer.entries["/buckets/bucket/key.versions/v_100"].Extended[s3_constants.ExtNoncurrentSinceNsKey]
+	require.False(t, stale, "promoted version kept its NoncurrentSinceNs")
+}
+
 // A tagging write that lands between the clear's read and its write must not be
 // rolled back by it.
 func TestClearVersionNoncurrentKeepsConcurrentUpdate(t *testing.T) {

@@ -1628,6 +1628,9 @@ func (s3a *S3ApiServer) repointLatestBeforeDeletion(ctx context.Context, bucket,
 	}); mkErr != nil {
 		return false, false, fmt.Errorf("persist repointed pointer: %w", mkErr)
 	}
+	if newLatestEntry != nil {
+		s3a.clearVersionNoncurrent(versionsDir, newLatestVersionFile)
+	}
 
 	return true, newLatestEntry == nil, nil
 }
