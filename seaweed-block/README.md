@@ -191,10 +191,18 @@ Continue only after it prints `device:` and no `STOP`. Then check the device and
 
 It prints `hello.txt written` only when every check and step passed; otherwise stop here. Do not rerun the line once `mkfs.ext4` succeeded: the check then
 refuses the disk, which now has a filesystem. Fix the cause and resume at the first step that failed, without
-formatting again: if the mount failed, run `sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1`; if the mount had
-succeeded, do not mount again, but check that `/mnt/v1` is still this device
-(`M=$(findmnt -no MAJ:MIN /mnt/v1) && D=$(cat "/sys/block/${DEV#/dev/}/dev") && [ -n "$M" ] && [ "$M" = "$D" ] &&
-echo 'still this device'`) before the write and `sync`. After `sync` the file is on
+formatting again. Another disk can take the name meanwhile, so first check, in the same shell, that `DEV` is still
+the trial's namespace with the device number the format block checked (`MAJMIN`):
+
+```bash
+N=${DEV#/dev/} && read -r n < "/sys/block/$N/device/subsysnqn" && [ "$n" = "$NQN" ] &&
+  read -r D < "/sys/block/$N/dev" && [ -n "$MAJMIN" ] && [ "$D" = "$MAJMIN" ] && echo 'still the trial disk'
+```
+
+If it prints nothing, stop. If the mount failed, run `sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1`; if it
+had succeeded, do not mount again. Before the write and `sync`, check that `/mnt/v1` is mounted from that disk
+(`M=$(findmnt -no MAJ:MIN /mnt/v1) && [ -n "$M" ] && [ "$M" = "$MAJMIN" ] && echo 'mounted from the trial disk'`);
+if it prints nothing, stop. After `sync` the file is on
 the host's local disk. It is not in SeaweedFS until the next checkpoint or snapshot.
 
 **6. Take a snapshot.** Run the snapshot command that `mini` printed, then list the snapshots:
