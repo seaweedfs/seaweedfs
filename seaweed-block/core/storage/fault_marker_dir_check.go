@@ -37,8 +37,29 @@ func prepareFaultMarkerDir(markerDir string) error {
 	if markerDir == "" {
 		return nil
 	}
+	// The directories MkdirAll is about to create, deepest last: each new
+	// entry is made durable in its parent before the marker directory is
+	// used (a fault record synced inside an entry that was itself never
+	// synced can be lost with it).
+	var created []string
+	for dir := filepath.Clean(markerDir); ; {
+		if _, err := os.Stat(dir); err == nil {
+			break
+		}
+		created = append(created, dir)
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
 	if err := os.MkdirAll(markerDir, 0o700); err != nil {
 		return fmt.Errorf("%w: %s: %v", ErrFaultMarkerDirUnwritable, markerDir, err)
+	}
+	for i := len(created) - 1; i >= 0; i-- {
+		if err := markerDirSync(filepath.Dir(created[i])); err != nil {
+			return fmt.Errorf("%w: sync the entry of %s: %v", ErrFaultMarkerDirUnwritable, created[i], err)
+		}
 	}
 	return checkFaultMarkerDir(markerDir, "", deviceOf)
 }
