@@ -886,7 +886,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 		if owner != "" {
 			_, err = s3a.routedMkFile(owner, s3a.objectRouteKey(dstBucket, normalizedObject), bucketDir+"/"+normalizedObject+s3_constants.VersionsFolder, versionFileName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 				copyEntryToTarget(entry, dstEntry)
-			}, nil, nil, "")
+			}, nil, nil, "", nil)
 		} else {
 			err = s3a.mkFile(bucketDir, versionObjectPath, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 				copyEntryToTarget(entry, dstEntry)
@@ -922,15 +922,21 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 		dstEntry.Extended[s3_constants.ExtETagKey] = []byte(etag)
 
 		owner := s3a.objectWriteOwner(dstBucket, normalizedObject)
+		var finalize []*filer_pb.ObjectMutation
+		if owner != "" {
+			finalize = s3a.suspendedNullFinalize(dstBucket, normalizedObject)
+		}
 		if logTsNs, err = s3a.writeMultipartObject(owner, s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
-		}, nil, nil, ""); err != nil {
+		}, nil, nil, "", finalize); err != nil {
 			return "", "", 0, err
 		}
 
-		// The ownership check reads the entry back where the write committed.
-		if err = s3a.finalizeSuspendedNullWrite(owner, dstBucket, normalizedObject, s3_constants.ExtETagKey, etag); err != nil {
-			glog.Warningf("CopyObjectHandler: failed to retire the null delete marker for %s/%s: %v", dstBucket, normalizedObject, err)
+		// A routed write finalized in its transaction.
+		if owner == "" {
+			if err = s3a.finalizeSuspendedNullWrite("", dstBucket, normalizedObject, s3_constants.ExtETagKey, etag); err != nil {
+				glog.Warningf("CopyObjectHandler: failed to retire the null delete marker for %s/%s: %v", dstBucket, normalizedObject, err)
+			}
 		}
 
 		return "", etag, logTsNs, nil
@@ -944,7 +950,7 @@ func (s3a *S3ApiServer) finalizeCopyDestination(dstBucket, dstObject, dstVersion
 		// default filer is invisible to the next copy until replication.
 		if logTsNs, err = s3a.writeMultipartObject(s3a.objectWriteOwner(dstBucket, normalizedObject), s3a.objectRouteKey(dstBucket, normalizedObject), dstDir, dstName, dstEntry.Chunks, func(entry *filer_pb.Entry) {
 			copyEntryToTarget(entry, dstEntry)
-		}, nil, nil, ""); err != nil {
+		}, nil, nil, "", nil); err != nil {
 			return "", "", 0, err
 		}
 

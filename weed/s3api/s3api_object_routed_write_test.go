@@ -675,12 +675,40 @@ func TestRoutedMkFileKeepsFilerErrorCode(t *testing.T) {
 		},
 	}
 
-	_, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, nil, nil, "")
+	_, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, nil, nil, "", nil)
 	if !errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 		t.Fatalf("writeMultipartObject returned %v, want ErrEntryNameTooLong", err)
 	}
 	if code := filerErrorToS3Error(err); code != s3err.ErrKeyTooLongError {
 		t.Fatalf("filerErrorToS3Error(%v) = %v, want KeyTooLongError", err, code)
+	}
+}
+
+// A suspended write's finalize rides in the object's transaction, after the
+// PUT and the upload removal, so no request sees the write without it.
+func TestWriteMultipartObjectCarriesFinalize(t *testing.T) {
+	filer := &fakeTxnFiler{}
+	owner := startFakeFiler(t, filer)
+	s3a := &S3ApiServer{
+		option: &S3ApiServerOption{
+			BucketsPath:    "/buckets",
+			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+	}
+	removal, err := s3a.routedUploadRemoval(owner, "/buckets/b/.uploads/up1", "b", "up1", nil)
+	if err != nil {
+		t.Fatalf("routedUploadRemoval: %v", err)
+	}
+	finalize := []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/buckets/b", Name: "o.versions"}}
+	if _, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, "", finalize); err != nil {
+		t.Fatalf("writeMultipartObject: %v", err)
+	}
+	req := filer.lastReq
+	if req == nil || len(req.Mutations) != 3 {
+		t.Fatalf("transaction = %+v, want PUT, upload removal and finalize", req)
+	}
+	if m := req.Mutations[2]; m.Type != filer_pb.ObjectMutation_PATCH_EXTENDED || m.Name != "o.versions" {
+		t.Fatalf("last mutation = %+v, want the finalize", m)
 	}
 }
 
@@ -703,7 +731,7 @@ func TestWriteMultipartObjectRemovesUploadDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("routedUploadRemoval: %v", err)
 	}
-	if _, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, ""); err != nil {
+	if _, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, "", nil); err != nil {
 		t.Fatalf("writeMultipartObject: %v", err)
 	}
 

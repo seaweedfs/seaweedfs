@@ -1040,6 +1040,10 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			// The condition checks the null slot first, then the latest version,
 			// same resolution the gateway's conditional check performs.
 			versionsDir := dirName + "/" + entryName + s3_constants.VersionsFolder
+			var finalize []*filer_pb.ObjectMutation
+			if owner != "" {
+				finalize = s3a.suspendedNullFinalize(*input.Bucket, normalizedKey)
+			}
 			logTsNs, err := s3a.writeMultipartObject(owner, routeKey, dirName, entryName, completionState.finalParts, func(entry *filer_pb.Entry) {
 				if entry.Extended == nil {
 					entry.Extended = make(map[string][]byte)
@@ -1089,7 +1093,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				}
 				entry.Attributes.FileSize = uint64(completionState.offset)
 				completedEntry = entry
-			}, removal, cond, versionsDir)
+			}, removal, cond, versionsDir, finalize)
 			if err != nil {
 				if errors.Is(err, errUploadRemoved) {
 					return s3err.ErrNoSuchUpload
@@ -1111,13 +1115,16 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 			completionState.uploadDirRemoved = removal != nil
 			noteObjectCommit(r.Context(), logTsNs, completionState.offset)
 
-			// A failed finalize leaves the key reading as deleted, so fail rather than
-			// return 200 — a non-ErrNone finalize keeps the upload directory, so the
-			// caller's retry replays.
-			if err := s3a.finalizeSuspendedNullWrite(owner, *input.Bucket, normalizedKey, s3_constants.SeaweedFSUploadId, *input.UploadId); err != nil {
-				completionState.manifestsReferenced = true
-				glog.Errorf("completeMultipartUpload: failed to retire the null delete marker for %s/%s: %v", *input.Bucket, normalizedKey, err)
-				return s3err.ErrInternalError
+			// A routed write finalized in its transaction. Off the ring a failed
+			// finalize leaves the key reading as deleted, so fail rather than
+			// return 200 — a non-ErrNone finalize keeps the upload directory, so
+			// the caller's retry replays.
+			if owner == "" {
+				if err := s3a.finalizeSuspendedNullWrite("", *input.Bucket, normalizedKey, s3_constants.SeaweedFSUploadId, *input.UploadId); err != nil {
+					completionState.manifestsReferenced = true
+					glog.Errorf("completeMultipartUpload: failed to retire the null delete marker for %s/%s: %v", *input.Bucket, normalizedKey, err)
+					return s3err.ErrInternalError
+				}
 			}
 
 			// Note: Suspended versioning should NOT return VersionId field according to AWS S3 spec
@@ -1192,7 +1199,7 @@ func (s3a *S3ApiServer) completeMultipartUpload(r *http.Request, input *s3.Compl
 				entry.Extended[s3_constants.SeaweedFSExpiresS3] = []byte("true")
 			}
 			completedEntry = entry
-		}, removal, cond, "")
+		}, removal, cond, "", nil)
 		if err != nil {
 			if errors.Is(err, errUploadRemoved) {
 				return s3err.ErrNoSuchUpload
