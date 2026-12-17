@@ -444,7 +444,7 @@ func statusAddressForKubernetesInventory(ctx context.Context, cfg KubernetesInve
 	if err != nil {
 		return "", nil, fmt.Errorf("create status port-forward log: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, "kubectl", "-n", cfg.Namespace, "port-forward", "deploy/"+replica.GeneratedDeployment, fmt.Sprintf("%d:%s", localPort, remotePort))
+	cmd := exec.CommandContext(ctx, "kubectl", statusPortForwardArgs(cfg, replica, localPort, remotePort)...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
@@ -470,6 +470,10 @@ func statusAddressForKubernetesInventory(ctx context.Context, cfg KubernetesInve
 		return "", nil, fmt.Errorf("status port-forward deploy/%s %d:%s not ready: %w", replica.GeneratedDeployment, localPort, remotePort, err)
 	}
 	return fmt.Sprintf("127.0.0.1:%d", localPort), cleanup, nil
+}
+
+func statusPortForwardArgs(cfg KubernetesInventoryConfig, replica VolumeInventoryReplicaInput, localPort int, remotePort string) []string {
+	return []string{"-n", cfg.Namespace, "port-forward", "deploy/" + replica.GeneratedDeployment, fmt.Sprintf("%d:%s", localPort, remotePort)}
 }
 
 func loopbackStatusPort(raw string) (string, bool) {

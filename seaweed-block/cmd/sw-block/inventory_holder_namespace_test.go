@@ -82,3 +82,43 @@ func TestLiveObservationCommandsFindHoldersInTheReleaseNamespace(t *testing.T) {
 		}
 	})
 }
+
+// Without permission to list the holder namespace the holders are unknown: no
+// command may answer as if it had looked.
+func TestLiveObservationCommandsFailWhenTheHolderNamespaceCannotBeListed(t *testing.T) {
+	t.Setenv("SW_BLOCK_HELM_NAMESPACE", "")
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	old := opsInventoryRunCommand
+	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{ // kube-system is not stubbed: the list fails
+		"kubectl -n default get pvc -o json":                          cmdSinglePVCListJSON,
+		"kubectl get pv -o json":                                      cmdSinglePVListJSON,
+		"kubectl -n default get deploy -l app=sw-blockvolume -o json": `{"items":[]}`,
+	})
+	t.Cleanup(func() { opsInventoryRunCommand = old })
+	for _, tc := range []struct {
+		name string
+		run  func(stdout, stderr *bytes.Buffer) int
+	}{
+		{"inventory", func(stdout, stderr *bytes.Buffer) int {
+			return runOpsInventory([]string{"--out", t.TempDir()}, stdout, stderr)
+		}},
+		{"cluster", func(stdout, stderr *bytes.Buffer) int { return runOpsCluster(nil, stdout, stderr) }},
+		{"volumes", func(stdout, stderr *bytes.Buffer) int { return runOpsVolumes(nil, stdout, stderr) }},
+		{"explain volume", func(stdout, stderr *bytes.Buffer) int {
+			return runOpsExplain([]string{"volume", "pvc-live"}, stdout, stderr)
+		}},
+		{"report", func(stdout, stderr *bytes.Buffer) int {
+			return runOpsReport([]string{"--out", t.TempDir()}, stdout, stderr)
+		}},
+		{"dashboard", func(stdout, stderr *bytes.Buffer) int {
+			return runOpsDashboard([]string{"--listen", "127.0.0.1:0", "--serve-duration", "1ms"}, stdout, stderr)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := tc.run(&stdout, &stderr); code != ops.VolumeStatusExitInvalid || !strings.Contains(stderr.String(), "namespace=kube-system") {
+				t.Fatalf("exit=%d, want %d and an error that names namespace=kube-system\nstdout: %s\nstderr: %s", code, ops.VolumeStatusExitInvalid, stdout.String(), stderr.String())
+			}
+		})
+	}
+}

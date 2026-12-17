@@ -173,3 +173,20 @@ func TestHolderPVCNamespaceAnnotationIsTheLaunchers(t *testing.T) {
 		t.Fatalf("%q, want the launcher's %q", holderPVCNamespaceAnnotation, launcher.AnnotationPVCNamespace)
 	}
 }
+
+// A holder's status is read through a port-forward to its Deployment, in the
+// Deployment's own namespace: the PVC's may have none of that name, or another
+// workload's.
+func TestStatusPortForwardGoesToTheHoldersNamespace(t *testing.T) {
+	cfg := KubernetesInventoryConfig{Namespace: "default", HolderNamespace: "kube-system"}
+	for _, namespace := range []string{"default", "kube-system"} {
+		deploys, err := decodeK8sList[k8sDeployment]([]byte(holderNSDeployments(holderNSDeployment(namespace, "pvc-a", ""))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Join(statusPortForwardArgs(cfg, replicaFromDeployment(deploys[0]), 4000, "23260"), " ")
+		if want := "-n " + namespace + " port-forward deploy/sw-blockvolume-pvc-a-r1 4000:23260"; got != want {
+			t.Fatalf("kubectl %s\nwant    %s", got, want)
+		}
+	}
+}
