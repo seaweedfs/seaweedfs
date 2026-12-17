@@ -97,3 +97,77 @@ func TestPrepareFaultMarkerDirRefusesWhenAnAncestorSyncFails(t *testing.T) {
 		t.Fatalf("a failed ancestor sync: %v; want ErrFaultMarkerDirUnwritable", err)
 	}
 }
+
+func recordMarkerSyncs(t *testing.T) func() map[string]bool {
+	t.Helper()
+	var mu sync.Mutex
+	synced := map[string]bool{}
+	old := markerDirSync
+	markerDirSync = func(dir string) error {
+		mu.Lock()
+		synced[filepath.Clean(dir)] = true
+		mu.Unlock()
+		return old(dir)
+	}
+	t.Cleanup(func() { markerDirSync = old })
+	return func() map[string]bool {
+		mu.Lock()
+		defer mu.Unlock()
+		out := map[string]bool{}
+		for k, v := range synced {
+			out[k] = v
+		}
+		return out
+	}
+}
+
+// A RELATIVE marker path is synced up to the filesystem root, not only up to
+// the current directory.
+func TestPrepareFaultMarkerDirRelativePathSyncsTheAbsoluteAncestry(t *testing.T) {
+	base := t.TempDir()
+	t.Chdir(base)
+	got := recordMarkerSyncs(t)
+	if err := prepareFaultMarkerDir(filepath.Join("rel", "m")); err != nil {
+		t.Fatal(err)
+	}
+	abs, err := filepath.Abs(filepath.Join("rel", "m"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	synced := got()
+	for _, dir := range ancestorsOf(abs) {
+		if !synced[dir] {
+			t.Errorf("relative marker path: %s (an ancestor of %s) was not synced", dir, abs)
+		}
+	}
+}
+
+// A marker path through a symlink: the target's real ancestry is synced (the
+// directory entries that actually hold the marker directory), as well as the
+// link's own.
+func TestPrepareFaultMarkerDirThroughASymlinkSyncsTheResolvedAncestry(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real", "deep")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks unavailable here: %v", err)
+	}
+	got := recordMarkerSyncs(t)
+	markerDir := filepath.Join(link, "m")
+	if err := prepareFaultMarkerDir(markerDir); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(markerDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synced := got()
+	for _, dir := range append(ancestorsOf(resolved), ancestorsOf(markerDir)...) {
+		if !synced[dir] {
+			t.Errorf("symlinked marker path: %s was not synced (resolved %s)", dir, resolved)
+		}
+	}
+}
