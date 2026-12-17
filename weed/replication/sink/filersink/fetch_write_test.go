@@ -1852,7 +1852,7 @@ func TestCompareChunksKeepsIncomingManifestVolumeError(t *testing.T) {
 		"both entries have it":           incoming,
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, _, err := compareChunks(context.Background(), lookup, nil, old, incoming)
+			_, _, err := (&FilerSink{}).compareChunks(context.Background(), lookup, nil, old, incoming)
 			if !errors.Is(err, source.ErrVolumeNotFound) || errors.Is(err, errOldManifestVolumeNotFound) {
 				t.Fatalf("missing incoming volume must remain a retryable lookup error, got %v", err)
 			}
@@ -1882,7 +1882,7 @@ func TestCompareChunksCopiesChunksOfTruncatedManifest(t *testing.T) {
 
 	before := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true}}}
 	after := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{held[0], {FileId: held[1].FileId, Offset: 10, Size: 3}}}
-	deleted, added, err := compareChunks(context.Background(), lookup, nil, before, after)
+	deleted, added, err := (&FilerSink{}).compareChunks(context.Background(), lookup, nil, before, after)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2007,6 +2007,7 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 	}
 	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
 	fs.missingVolumes.Store("6", time.Now().Add(-2*sourceRecoveryGrace))
+	fs.missingNeedles.Store("6,03637037d6", time.Now().Add(-2*sourceRecoveryGrace))
 
 	if _, err := fs.UpdateEntry("/dst/x.bin", before, "", after, true, nil); err != nil {
 		t.Fatalf("the manifest is readable through the source filer: %v", err)
@@ -2014,8 +2015,10 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 	if proxied.Load() == 0 {
 		t.Error("the manifest was not read through the source filer")
 	}
-	if _, found := fs.missingVolumes.Load("6"); found {
-		t.Error("locating the manifest's volume for the diff must end its missing wait")
+	_, volumeWaits := fs.missingVolumes.Load("6")
+	_, needleWaits := fs.missingNeedles.Load("6,03637037d6")
+	if volumeWaits || needleWaits {
+		t.Error("reading the manifest for the diff must end its missing waits")
 	}
 	updated := dst.lastUpdate.Load()
 	if updated == nil || updated.Attributes.Mtime != 200 || len(updated.GetChunks()) != 1 || updated.GetChunks()[0].FileId != "7,04637037d6" {
