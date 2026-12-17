@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // stagingStubs puts ONLY the given stub commands on PATH (no system PATH),
@@ -165,5 +166,43 @@ func TestStagingDetectsTheFilesystemTypeExactly(t *testing.T) {
 				t.Fatalf("mounted despite the refusal: %q", calls)
 			}
 		})
+	}
+}
+
+// The preen is a repair: once started it runs to its own end, whatever the
+// request's deadline (kubelet's stage deadline is 2 min). An ended request
+// then does not mount; the next stage checks afresh.
+func TestStagingCheckOutlivesTheRequest(t *testing.T) {
+	done := filepath.Join(t.TempDir(), "fsck-done")
+	t.Setenv("FSCK_DONE", done)
+	logf := stagingStubs(t, map[string]string{"blkid": blkidExt4, "mount": "exit 0", "mkfs.ext4": "exit 0",
+		"fsck.ext4": `/bin/sleep 1; : > "$FSCK_DONE"; exit 0`}) // absolute: the stub PATH holds only stubs
+	withDeviceMounts(t, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	err := (&realMountUtil{}).FormatAndMount(ctx, "/dev/x", t.TempDir(), "ext4")
+	if _, statErr := os.Stat(done); statErr != nil {
+		t.Fatalf("the check was killed with the request (no done marker): %v", statErr)
+	}
+	if err == nil {
+		t.Fatal("staging succeeded after its request ended")
+	}
+	if called(stagingCalls(t, logf), "mount") {
+		t.Fatal("mounted after the request ended")
+	}
+}
+
+// A request that has already ended starts no check and mounts nothing.
+func TestStagingStartsNoCheckOnAnEndedRequest(t *testing.T) {
+	logf := stagingStubs(t, map[string]string{"blkid": blkidExt4, "fsck.ext4": "exit 0", "mount": "exit 0", "mkfs.ext4": "exit 0"})
+	withDeviceMounts(t, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := (&realMountUtil{}).FormatAndMount(ctx, "/dev/x", t.TempDir(), "ext4"); err == nil {
+		t.Fatal("staging succeeded on an ended request")
+	}
+	calls := stagingCalls(t, logf)
+	if called(calls, "fsck.ext4") || called(calls, "mount") || called(calls, "mkfs.ext4") {
+		t.Fatalf("an ended request ran %q", calls)
 	}
 }
