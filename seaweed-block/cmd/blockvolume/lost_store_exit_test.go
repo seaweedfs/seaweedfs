@@ -103,7 +103,8 @@ func runHolder(t *testing.T, bin, master, root, locks string, until func() bool,
 // the volume is creating an empty state directory creates the store; once
 // creation ended, a store other than the recorded one, and a wiped state
 // directory, exit 78 store_lost; an older master (no GetReplicaStore) and an
-// unreadable record exit 75 without creating store or recovery metadata.
+// unreadable record exit 75 without creating store or recovery metadata, and
+// so does a master that cannot be reached, with a reason of its own.
 func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs the blockvolume binary")
@@ -201,5 +202,21 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 			t.Fatalf("%s master, empty state: exit %d, want 75 %s\n%s", mode, code, reason, out)
 		}
 		empty(t, exitWorkspaceRetry, reason)
+	}
+
+	// No connection to the master is not a fault of the store or its record:
+	// no process listens there, or one accepts and never speaks.
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	srv.Stop() // closes ln
+	for name, addr := range map[string]string{"stopped": ln.Addr().String(), "silent": silent.Addr().String()} {
+		if code, _, out := runHolder(t, bin, addr, root, locks, nil, 60*time.Second); code != exitWorkspaceRetry || !strings.Contains(out, "reason=master_unreachable") {
+			t.Errorf("%s master, empty state: exit %d, want 75 master_unreachable\n%s", name, code, out)
+			continue
+		}
+		empty(t, exitWorkspaceRetry, "master_unreachable")
 	}
 }
