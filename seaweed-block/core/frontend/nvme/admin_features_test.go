@@ -87,6 +87,40 @@ func TestT2Batch11b_SetFeatures_KeepAliveTimer_RoundTrips(t *testing.T) {
 	}
 }
 
+// Identify Controller says that a volatile write cache is present, so its
+// feature can be read. The cache cannot be turned off: a host that asks for it
+// must not be told that its writes are durable without a Flush.
+func TestVolatileWriteCacheFeatureIsEnabledAndCannotBeDisabled(t *testing.T) {
+	tg, cli := newFeaturesHarness(t)
+	defer tg.Close()
+	defer cli.close()
+	const fid, wce = 0x06, 1
+	enabled := func(when string) {
+		t.Helper()
+		for sel, name := range []string{"current", "default"} {
+			status, value := cli.adminGetFeatures(t, fid, uint8(sel))
+			expectStatusSuccess(t, status, "GetFeatures(VWC) "+name+", "+when)
+			if value != wce {
+				t.Errorf("GetFeatures(VWC) %s, %s: 0x%08x, want enabled (1)", name, when, value)
+			}
+		}
+	}
+	enabled("at connect")
+	if status, _ := cli.adminGetFeatures(t, fid, 3); status == 0 {
+		t.Error("GetFeatures(VWC) supported capabilities succeeded; no feature here answers that select")
+	}
+
+	status, _ := cli.adminSetFeatures(t, fid, 0)
+	if want := nvme.MakeStatusField(nvme.SCTCommandSpecific, nvme.SCFeatureNotChangeable, true); status != want {
+		t.Errorf("SetFeatures(VWC) disable: status 0x%04x, want Feature Not Changeable 0x%04x", status, want)
+	}
+	enabled("after the refused disable")
+
+	status, _ = cli.adminSetFeatures(t, fid, wce)
+	expectStatusSuccess(t, status, "SetFeatures(VWC) enable")
+	enabled("after enable")
+}
+
 func TestT2Batch11b_SetFeatures_UnknownFIDRejected(t *testing.T) {
 	tg, cli := newFeaturesHarness(t)
 	defer tg.Close()

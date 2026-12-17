@@ -49,6 +49,8 @@ const (
 	// outstanding AER supported), so a second AER while one is
 	// parked gets this code. NVMe 1.3 §5.2.
 	SCAsyncEventRequestLimitExceeded uint8 = 0x05
+	// SCFeatureNotChangeable (SCT=1): Set Features for a value that is fixed.
+	SCFeatureNotChangeable uint8 = 0x0E
 )
 
 // NVMe Status Codes within SCTPathRelated. These are the
