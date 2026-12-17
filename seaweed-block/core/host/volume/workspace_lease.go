@@ -35,6 +35,10 @@ type WorkspaceLeaseGuard struct {
 	operation sync.Mutex // serial renew/drain/ACK, never acquired by Projection
 	mu        sync.Mutex // no RPC, Stop, or base projection call under mu
 	until     time.Time
+	// untilBoot and boot: the lease's deadline on the clock that counts suspended
+	// time. Not used yet.
+	untilBoot time.Duration
+	boot      func() (time.Duration, error)
 	fenced    bool
 	stopped   bool
 	headGen   uint64
@@ -207,7 +211,7 @@ func NewWorkspaceLeaseGuard(base frontend.ProjectionView, client WorkspaceLeaseC
 	if now == nil {
 		now = time.Now
 	}
-	return &WorkspaceLeaseGuard{base: base, client: client, id: control.WorkspaceIdentity{VolumeId: id.VolumeId, ReplicaId: id.ReplicaId, ServerId: id.ServerId, Epoch: id.Epoch}, stop: stop, now: now, kick: make(chan struct{}, 1), after: time.After}, nil
+	return &WorkspaceLeaseGuard{base: base, client: client, id: control.WorkspaceIdentity{VolumeId: id.VolumeId, ReplicaId: id.ReplicaId, ServerId: id.ServerId, Epoch: id.Epoch}, stop: stop, now: now, boot: hostBootTime, kick: make(chan struct{}, 1), after: time.After}, nil
 }
 
 func (g *WorkspaceLeaseGuard) Projection() frontend.Projection {

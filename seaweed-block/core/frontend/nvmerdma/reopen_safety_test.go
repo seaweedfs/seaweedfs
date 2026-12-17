@@ -262,3 +262,44 @@ func TestProviderBackendQueuedOpenSharesDeadline(t *testing.T) {
 		t.Fatalf("waiters opened serially: %d", opens.Load())
 	}
 }
+
+// A lease that ended while an operation ran refuses it after its effect. None is
+// repeated on another handle: the volume may have moved, and a Sync there says
+// nothing about the writes made here.
+func TestProviderBackendDoesNotReplayAfterTheEffect(t *testing.T) {
+	ended := fmt.Errorf("%w: %w", frontend.ErrStalePrimary, frontend.ErrEffectUncertain)
+	for name, run := range map[string]func(*providerBackend) error{
+		"read": func(b *providerBackend) error { _, err := b.Read(context.Background(), 0, make([]byte, 4)); return err },
+		"write": func(b *providerBackend) error {
+			_, err := b.Write(context.Background(), 0, make([]byte, 4))
+			return err
+		},
+		"sync": func(b *providerBackend) error { return b.Sync(context.Background()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			old := &effectThenRefuse{err: ended}
+			provider := &reopenScriptProvider{backends: []frontend.Backend{old, &effectThenRefuse{}}}
+			err := run(&providerBackend{provider: provider, volumeID: "v1"})
+			if !errors.Is(err, frontend.ErrEffectUncertain) || provider.count() != 1 || old.calls != 1 {
+				t.Fatalf("err=%v opens=%d calls=%d, want the refusal and no second handle", err, provider.count(), old.calls)
+			}
+		})
+	}
+}
+
+// effectThenRefuse answers every operation with err.
+type effectThenRefuse struct {
+	reopenScriptBackend
+	err   error
+	calls int
+}
+
+func (b *effectThenRefuse) Read(context.Context, int64, []byte) (int, error) {
+	b.calls++
+	return 0, b.err
+}
+func (b *effectThenRefuse) Write(context.Context, int64, []byte) (int, error) {
+	b.calls++
+	return 0, b.err
+}
+func (b *effectThenRefuse) Sync(context.Context) error { b.calls++; return b.err }
