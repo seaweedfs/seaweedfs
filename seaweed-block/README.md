@@ -173,6 +173,7 @@ Continue only after it prints `device:` and no `STOP`. Then check the device and
 
 ```bash
 [ -n "$DEV" ] && N=${DEV#/dev/} && [ -b "$DEV" ] &&
+  read -r n < "/sys/block/$N/device/subsysnqn" && [ "$n" = "$NQN" ] &&            # still the trial's namespace
   read -r SECTORS < "/sys/block/$N/size" && [ "$SECTORS" = 524288 ] &&            # 256 MiB in 512-byte sectors
   read -r MODEL < "/sys/block/$N/device/model" && [ "$MODEL" = 'SeaweedFS V3 BlockVol' ] &&
   HOLDERS=/sys/block/$N/holders && [ -d "$HOLDERS" ] && [ -x "$HOLDERS" ] &&      # a searchable holders dir
@@ -181,6 +182,8 @@ Continue only after it prints `device:` and no `STOP`. Then check the device and
   printf '%s\n' "$E" | awk -v n="$N" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
   read -r MAJMIN < "/sys/block/$N/dev" && MI=$(cat /proc/self/mountinfo) &&            # mounts by device number
   printf '%s\n' "$MI" | awk -v m="$MAJMIN" '$3 == m {f=1} END {exit (f ? 1 : 0)}' &&
+  read -r n < "/sys/block/$N/device/subsysnqn" && [ "$n" = "$NQN" ] &&            # and again just before the format
+  read -r M2 < "/sys/block/$N/dev" && [ "$M2" = "$MAJMIN" ] &&
   SIG=$(sudo wipefs -- "$DEV") && [ -z "$SIG" ] && sudo mkfs.ext4 "$DEV" &&
   sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1 &&
   echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt >/dev/null && sudo sync /mnt/v1/hello.txt /mnt/v1 && echo 'hello.txt written'

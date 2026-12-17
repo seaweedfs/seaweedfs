@@ -575,7 +575,7 @@ until `sudo systemctl restart sw-blockmaster`.
 
    Continue only after it prints `connected`. Every Seaweed Block disk has the model `SeaweedFS V3 BlockVol`, so
    find this volume's device by its NQN, not by size, model or order: use the namespace loop of the
-   [Kubernetes alpha manual](operations-v1.md) (staged-record recovery, step 2) with `nqn.2026-05.io.seaweedfs:v1`.
+   [Kubernetes alpha manual](operations-v1.md#csi-node-records) (CSI Node Records, step 2) with `nqn.2026-05.io.seaweedfs:v1`.
    It must print exactly one device and no `STOP`; otherwise stop here. Set `DEV` to the device it printed (for
    example `DEV=/dev/nvme1n1`); section 4's retry check reads it.
 
