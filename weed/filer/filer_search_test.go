@@ -33,3 +33,29 @@ func TestStreamListKeepsTheLastNameWhenARefillListsNothing(t *testing.T) {
 		t.Fatalf("listed %d entries ending at %q, want 15 ending at f19", listed, last)
 	}
 }
+
+func TestStreamListStopsBeforeExpiryAndPatternRefills(t *testing.T) {
+	f, store := newTestFilerWithStubStore(t)
+	now := time.Now()
+	putSweepTestEntry(t, store, "/dir", true, 0, now)
+	putSweepTestEntry(t, store, "/dir/a", false, 60, now.Add(-time.Hour))
+	for _, name := range []string{"b", "c", "d", "e"} {
+		putSweepTestEntry(t, store, "/dir/"+name, false, 0, now)
+	}
+
+	// Both the expired a and the excluded b would normally trigger a refill.
+	listed := 0
+	last, err := f.StreamListDirectoryEntries(t.Context(), "/dir", "", false, 5, "", "", "b", func(*Entry) (bool, error) {
+		listed++
+		return false, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listed != 1 || last != "c" {
+		t.Fatalf("listed %d entries ending at %q, want one ending at c", listed, last)
+	}
+	if store.getEntry("/dir/a") != nil {
+		t.Fatal("stopping the listing skipped cleanup of the expired entry")
+	}
+}
