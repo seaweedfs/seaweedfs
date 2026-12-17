@@ -48,6 +48,9 @@ func TestV11UncleanUpgradeLeavesNoUnknownAfterThePass(t *testing.T) {
 	cfg := ctConfig(2)
 	cfg.Bitmap = nil // and no CleanStop: an unclean stop
 	l := mustAttach(t, s, f, cfg).(*chunkLayerImpl)
+	// A slow scheduler between the attach and the sample (as on a loaded
+	// runner): the pass may run first, which the control must not depend on.
+	time.Sleep(300 * time.Millisecond)
 
 	if k := shadowKind(l, 1); k != chunkkernel.Unknown {
 		t.Fatalf("the control needs an upgrade without a seed: chunk 1 opened %s, want U", k)
