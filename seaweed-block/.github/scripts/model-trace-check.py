@@ -66,6 +66,9 @@ def main():
         paths = [p.decode("utf-8") for p in raw.split(b"\0")[:-1]]
         if any(not p for p in paths):
             raise ValueError("empty changed path")
+        for path in paths:
+            if path.startswith("seaweed-block/"):
+                raise ValueError(f"{path} is not relative to the module: no row of the map can match it")
         problems = check(sys.argv[2], paths, mapping)
     except (OSError, UnicodeError, ValueError) as error:
         print(f"spec-trace: {error}", file=sys.stderr)

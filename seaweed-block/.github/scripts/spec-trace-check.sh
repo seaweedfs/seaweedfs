@@ -93,6 +93,7 @@ while IFS= read -r -d '' status; do
 	[[ $status == [ADMT] ]] || { echo "spec-trace: malformed change list: status ${status@Q}" >&2; exit 2; }
 	IFS= read -r -d '' path || { echo "spec-trace: malformed change list: status $status without a path" >&2; exit 2; }
 	[[ -n $path ]] || { echo "spec-trace: malformed change list: empty path" >&2; exit 2; }
+	[[ $path != seaweed-block/* ]] || { echo "spec-trace: $path is not relative to the module: make the change list inside seaweed-block/" >&2; exit 2; }
 	paths+=("$path")
 	if [[ $path == core/*.go || $path == cmd/*.go ]] && [[ $path != *_test.go ]]; then
 		core=1

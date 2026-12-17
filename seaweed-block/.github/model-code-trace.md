@@ -42,15 +42,19 @@ file as the table spells it, and `function` is one Go name, `Name` or
 `Type.Name`. Write one such citation for each changed function. If the function
 implements a module that the table does not list, add the row instead.
 
+For the reviewer: CI accepts a file as soon as one citation fits it. Compare
+the citations with all functions that the change touches in that file. A
+function without its own is a finding.
+
 Unmapped paths keep the existing spec-trace policy. Both `NONE` forms are
 review claims: CI checks the module, or the path and the form, not their truth.
 So a file of this table never takes the `post-merge-review` route: it may not
 be on that allow list.
 
 The check reads the changed paths as the table spells them (`core/...`). A path
-with `seaweed-block/` in front matches no row, and the check passes without
-looking at the file. The scripts that list the changes print the right form only
-when they are started inside `seaweed-block/`.
+with `seaweed-block/` in front matches no row, so the check refuses the list.
+The scripts that list the changes print the right form when they are started
+inside `seaweed-block/`.
 
 ## Adding a model or file
 
