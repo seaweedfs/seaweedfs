@@ -39,6 +39,15 @@ const (
 	featHostBehavior       uint8 = 0x16
 )
 
+// namesController: a feature of the controller is addressed with no namespace
+// or with all of them (NVMe 1.3d §7.8).
+func namesController(nsid uint32) bool { return nsid == 0 || nsid == 0xFFFFFFFF }
+
+// isNamespace: the one namespace of this target.
+func (s *Session) isNamespace(nsid uint32) bool {
+	return s.handler != nil && nsid == s.handler.NSID()
+}
+
 // handleSetFeatures services admin opcode 0x09.
 //
 // Wire layout: CDW10 low 8 bits = Feature ID, bit 31 = SV
@@ -72,9 +81,16 @@ func (s *Session) handleSetFeatures(req *Request) error {
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	case featVolatileWriteCache:
-		// A write is durable only after a Flush or with FUA. No mode syncs
-		// each write, so a disable must not be acknowledged.
-		if cmd.D11&volatileWriteCacheEnabled == 0 {
+		switch {
+		case s.isNamespace(cmd.NSID):
+			req.resp.Status = MakeStatusField(SCTCommandSpecific, SCFeatureNotNamespaceSpecific, true)
+		case !namesController(cmd.NSID):
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidNamespaceOrFormat, true)
+		case cmd.D10&(1<<31) != 0:
+			req.resp.Status = MakeStatusField(SCTCommandSpecific, SCFeatureNotSaveable, true)
+		case cmd.D11&volatileWriteCacheEnabled == 0:
+			// A write is durable only after a Flush or with FUA. No mode syncs
+			// each write, so a disable must not be acknowledged.
 			req.resp.Status = MakeStatusField(SCTCommandSpecific, SCFeatureNotChangeable, true)
 		}
 		s.enqueueResponse(&response{resp: req.resp})
@@ -118,6 +134,9 @@ func (s *Session) handleGetFeatures(req *Request) error {
 	}
 	fid := uint8(cmd.D10 & 0xFF)
 	sel := uint8((cmd.D10 >> 8) & 0x07)
+	if fid == featVolatileWriteCache && sel == 2 {
+		sel = 1 // it has no saved value: the default is returned (NVMe 1.3d §7.8)
+	}
 	if sel > 1 {
 		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		s.enqueueResponse(&response{resp: req.resp})
@@ -132,7 +151,11 @@ func (s *Session) handleGetFeatures(req *Request) error {
 		s.enqueueResponse(&response{resp: req.resp, c2hData: data})
 		return nil
 	case featVolatileWriteCache:
-		req.resp.DW0 = volatileWriteCacheEnabled // as Identify Controller advertises
+		if s.isNamespace(cmd.NSID) || namesController(cmd.NSID) {
+			req.resp.DW0 = volatileWriteCacheEnabled // as Identify Controller advertises
+		} else {
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidNamespaceOrFormat, true)
+		}
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	case featNumberOfQueues:
