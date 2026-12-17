@@ -55,7 +55,7 @@ var holderExitReasons = map[string]int{
 	"nvme_rdma_transport_unsupported": 1,
 	"nvme_rdma_listener_disabled":     1,
 	"host_close_failed":               1, "process_failed": 1,
-	"master_too_old": 75, "store_record_unreadable": 75, "volume_not_listed": 75,
+	"master_too_old": 75, "master_unreachable": 75, "store_record_unreadable": 75, "volume_not_listed": 75,
 	"revoke_ack_unconfirmed": 75, "lease_expired": 75, "assignment_timeout": 75,
 	"volume_record_unavailable": 75, "remote_full": 75,
 	"startup_probe_timeout": 75, "remote_unavailable": 75,
