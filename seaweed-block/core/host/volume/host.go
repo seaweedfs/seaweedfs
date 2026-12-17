@@ -1640,7 +1640,7 @@ func (h *Host) ReplicaStoreRecord(ctx context.Context) (*control.GetReplicaStore
 // ErrMasterUnreachable: a call failed before gRPC reported a peer for it. This
 // is a diagnostic: nearly always there was no connection, but a connection
 // without a free stream ends the same way.
-var ErrMasterUnreachable = errors.New("the call failed before gRPC reported a peer")
+var ErrMasterUnreachable = errors.New("no gRPC peer reported")
 
 // epochStartTimeout bounds a primary's epoch-start entry at admission: the
 // local read, write and sync of LBA 0 and handing the entry to the peers'

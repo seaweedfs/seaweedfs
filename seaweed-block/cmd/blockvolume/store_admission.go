@@ -50,10 +50,10 @@ func decideStoreAdmission(rec *control.GetReplicaStoreResponse, err error, local
 		}
 		if errors.Is(err, volume.ErrMasterUnreachable) {
 			return storeAdmission{}, &workspaceExit{code: exitWorkspaceRetry, reason: "master_unreachable",
-				detail: "blockmaster was not reached to ask for this replica's store record (" + err.Error() + "); nothing was written, and the start is retried"}
+				detail: "gRPC reported no peer for the failed store-record request (" + err.Error() + "); check the blockmaster address, process and network, and the certificates if using TLS; nothing was written, and exit 75 requests a retry"}
 		}
 		return storeAdmission{}, &workspaceExit{code: exitWorkspaceRetry, reason: "store_record_unreadable",
-			detail: "the master's record of this replica's store could not be read (" + err.Error() + "); nothing was written, and the start is retried"}
+			detail: "gRPC reported a peer, but the store-record request failed (" + err.Error() + "); check this error and the blockmaster or proxy logs; nothing was written, and exit 75 requests a retry"}
 	}
 	switch {
 	case rec.GetListed() && rec.GetReplicated():

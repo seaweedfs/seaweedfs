@@ -71,11 +71,13 @@ diagnostic sentinel, not a reason assigned to any status class.
 
 Two reasons concern the question a holder asks blockmaster before it opens its
 local store. `master_unreachable`: the question failed before gRPC reported a
-peer for it. Usually there was no connection to blockmaster: check its address,
-its process, the network and, with TLS, the certificates. It is not a proof: a
-connection that has no free stream ends the same way. `store_record_unreadable`:
-a peer was reported (blockmaster, or a proxy in front of it), but the question
-failed: an error, a dropped connection, or no answer in 10 seconds. By itself it
-does not show a storage fault; `detail` has the error. v1.1.4 and earlier give
+peer for it. Start by checking connectivity to blockmaster: its address, its
+process, the network and, with TLS, the certificates. No reported peer does not
+prove there was no connection: an established connection with no free stream can
+produce the same result. `store_record_unreadable`: a peer was reported
+(blockmaster, or a proxy in front of it), but the question failed: an error, a
+dropped connection, or no answer in 10 seconds. Start with `detail` in the
+holder log, then check blockmaster or proxy logs for that request. This reason
+alone does not identify a storage fault. v1.1.4 and earlier give
 `store_record_unreadable` in both cases. After either, the holder has written
-nothing to its store, and code 75 asks for another start.
+nothing to its store, and exit 75 requests a retry.
