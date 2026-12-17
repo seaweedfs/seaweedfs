@@ -807,6 +807,8 @@ func (r *realMountUtil) FormatAndMount(ctx context.Context, device, target, fsTy
 		if err != nil {
 			return fmt.Errorf("mkfs.%s: %s: %w", fsType, string(out), err)
 		}
+	} else if err := checkExistingFilesystem(ctx, device, fsType); err != nil {
+		return err
 	}
 	cmd := exec.CommandContext(ctx, "mount", "-t", fsType, device, target)
 	out, err := cmd.CombinedOutput()
@@ -814,6 +816,34 @@ func (r *realMountUtil) FormatAndMount(ctx context.Context, device, target, fsTy
 		return fmt.Errorf("mount: %s: %w", string(out), err)
 	}
 	return nil
+}
+
+// fsckErrorsUncorrected is fsck's exit bit for errors left uncorrected; any
+// status at or above it refuses the mount. 1 (errors corrected) and 2 (a
+// reboot is advised; this filesystem is not mounted) allow it.
+const fsckErrorsUncorrected = 4
+
+// checkExistingFilesystem preens an existing ext2/3/4 filesystem before it is
+// mounted (fsck.<type> -p, as Kubernetes SafeFormatAndMount does) and refuses
+// the mount when errors are left uncorrected or the checker cannot run. Other
+// types are mounted unchecked: XFS replays its log at mount, and xfs_repair
+// is never run here.
+func checkExistingFilesystem(ctx context.Context, device, fsType string) error {
+	switch fsType {
+	case "ext2", "ext3", "ext4":
+	default:
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, "fsck."+fsType, "-p", device)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() >= 0 && exitErr.ExitCode() < fsckErrorsUncorrected {
+		return nil
+	}
+	return fmt.Errorf("fsck.%s -p %s before mount: %s: %w (not mounted)", fsType, device, strings.TrimSpace(string(out)), err)
 }
 
 func (r *realMountUtil) BindMount(ctx context.Context, source, target string, readOnly bool) error {
