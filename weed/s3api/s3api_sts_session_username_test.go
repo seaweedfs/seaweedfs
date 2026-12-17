@@ -141,3 +141,28 @@ func TestAssumeRole_ChainedSessionIsBoundedBySessionPolicy(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, chain(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"arn:aws:iam::`+defaultAccountID+`:role/OtherRole"}]}`))
 	assert.Equal(t, http.StatusOK, chain(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"`+sharedRole+`"}]}`))
 }
+
+// A session's attributes reach the explicit-deny check, so a condition on
+// them applies there as it does on ordinary requests.
+func TestExplicitDenyCheckSeesIdentityClaims(t *testing.T) {
+	manager := newTestSTSIntegrationManager(t)
+	require.NoError(t, manager.CreatePolicy(context.Background(), "", "DenyEngAssume", &policy.PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []policy.Statement{{
+			Effect:    "Deny",
+			Action:    []string{"sts:AssumeRole"},
+			Resource:  []string{"*"},
+			Condition: map[string]map[string]interface{}{"StringEquals": {"aws:PrincipalTag/team": "eng"}},
+		}},
+	}))
+	iam := &IdentityAccessManagement{iamIntegration: NewS3IAMIntegration(manager, "")}
+	roleArn := "arn:aws:iam::" + defaultAccountID + ":role/SharedRole"
+	denied := func(team string) bool {
+		identity := &Identity{Name: "alice", PolicyNames: []string{"DenyEngAssume"}, Claims: map[string]interface{}{"aws:PrincipalTag/team": team}}
+		req := httptest.NewRequest(http.MethodPost, "http://sts.seaweedfs.test/", nil)
+		return iam.isActionExplicitlyDeniedByIAM(req, identity, "arn:aws:iam::"+defaultAccountID+":user/alice", "sts:AssumeRole", roleArn)
+	}
+
+	assert.True(t, denied("eng"))
+	assert.False(t, denied("ops"))
+}
