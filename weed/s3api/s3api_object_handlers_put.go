@@ -576,13 +576,13 @@ func (s3a *S3ApiServer) withObjectWriteLock(bucket, object string, preconditionF
 }
 
 // putFinalize folds an object write's finalize into its create. On the routed
-// path its mutations ride in the entry's PUT transaction under lockKey, committing
-// atomically (e.g. the .versions pointer flip); off the ring afterCreate does the
-// equivalent under the object write lock. A finalize with no routed form (suspended
-// IsLatest fixups) carries no mutations and runs only via afterCreate.
+// path the mutations it builds at commit time ride in the entry's PUT transaction
+// under lockKey, committing atomically (e.g. the .versions pointer flip); off the
+// ring afterCreate does the equivalent under the object write lock. A finalize
+// with no mutations runs only via afterCreate.
 type putFinalize struct {
 	lockKey     string
-	mutations   []*filer_pb.ObjectMutation
+	mutations   func() []*filer_pb.ObjectMutation
 	afterCreate func(entry *filer_pb.Entry) s3err.ErrorCode
 	// conditionAltKey names the entry a routed WriteCondition falls back to
 	// when the write path is absent — a suspended-versioning write points it
@@ -1351,8 +1351,8 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			// Routed mutations ride in the PUT's transaction (committing atomically),
 			// so lockKey is the object path they carry, not the version file path.
 			lockKey, finalizeMutations := filePath, []*filer_pb.ObjectMutation(nil)
-			if finalize != nil && len(finalize.mutations) > 0 {
-				lockKey, finalizeMutations = finalize.lockKey, finalize.mutations
+			if finalize != nil && finalize.mutations != nil {
+				lockKey, finalizeMutations = finalize.lockKey, finalize.mutations()
 			}
 			routeKey := s3a.objectRouteKey(bucket, object)
 			remintVersion()
@@ -2321,12 +2321,11 @@ func (s3a *S3ApiServer) putSuspendedVersioningObject(r *http.Request, bucket, ob
 
 	// Versioned/suspended bucket → resolver returns 0; pass it directly.
 	// afterCreate retires the null delete marker a preceding DELETE left, clears the
-	// prior latest pointer and stamps the displaced version with NoncurrentSinceNs —
-	// off-ring under the write lock, routed off-lock after the PUT. Only once the write
-	// has committed: retiring the marker for a write that then fails leaves the pointer
-	// naming a marker that is gone, and the read path heals that by promoting an older
-	// version, republishing the deleted key. Best-effort, as a stale flag self-heals on
-	// the next list.
+	// prior latest pointer and stamps the displaced version with NoncurrentSinceNs
+	// off-ring under the write lock; routed, the same writes ride in the PUT's
+	// transaction. Only once the write has committed: retiring the marker for a write
+	// that then fails leaves the pointer naming a marker that is gone, and the read
+	// path heals that by promoting an older version, republishing the deleted key.
 	// A conditional suspended write checks "the null slot if present, else the
 	// latest version". Naming the pointed-at version as the fallback lets the
 	// routed transaction evaluate that rule under the filer lock instead of
@@ -2340,6 +2339,10 @@ func (s3a *S3ApiServer) putSuspendedVersioningObject(r *http.Request, bucket, ob
 	}
 	etag, errCode, sseMetadata = s3a.putToFiler(r, filePath, body, bucket, normalizedObject, 1, 0, &putFinalize{
 		conditionAltKey: conditionAltKey,
+		lockKey:         filePath,
+		mutations: func() []*filer_pb.ObjectMutation {
+			return s3a.suspendedNullFinalize(bucket, normalizedObject)
+		},
 		afterCreate: func(entry *filer_pb.Entry) s3err.ErrorCode {
 			writtenETag := string(entry.Extended[s3_constants.ExtETagKey])
 			if err := s3a.finalizeSuspendedNullWrite("", bucket, normalizedObject, s3_constants.ExtETagKey, writtenETag); err != nil {

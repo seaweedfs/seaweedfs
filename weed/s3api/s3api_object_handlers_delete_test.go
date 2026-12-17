@@ -341,6 +341,54 @@ func TestVersionedConditionalDeleteRechecksInDeleteTransaction(t *testing.T) {
 	}
 }
 
+// A routed suspended PUT over a non-null latest version must make its null
+// version current in the transaction that stores it: a conditional delete that
+// commits right after it, matching the displaced version's ETag through the
+// stale pointer, would otherwise remove the data the PUT reported written.
+func TestSuspendedPutRetiresPointerBeforeConditionalDelete(t *testing.T) {
+	filerImpl, s3a := newVersionedPutFiler(t)
+	s3a.iam = &IdentityAccessManagement{}
+	filerAddr := s3a.option.Filers[0]
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, filerAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{filerAddr}, 1)
+	s3a.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
+		return noopObjectWriteLock{}, nil
+	}
+	filerImpl.mu.Lock()
+	filerImpl.entries["/buckets/b"].Extended[s3_constants.ExtVersioningKey] = []byte(s3_constants.VersioningSuspended)
+	displaced := string(filerImpl.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey])
+	filerImpl.mu.Unlock()
+
+	deleteCode := 0
+	filerImpl.afterTxn = func(req *filer_pb.ObjectTransactionRequest) {
+		if deleteCode != 0 || len(req.Mutations) == 0 || req.Mutations[0].Type != filer_pb.ObjectMutation_PUT || req.Mutations[0].Entry.GetName() != "k" {
+			return
+		}
+		r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
+		r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "k"})
+		r.Header.Set(s3_constants.IfMatch, `"abc123"`)
+		w := httptest.NewRecorder()
+		s3a.DeleteObjectHandler(w, r)
+		deleteCode = w.Code
+	}
+
+	r := httptest.NewRequest(http.MethodPut, "/b/k", strings.NewReader("new"))
+	etag, code, _ := s3a.putSuspendedVersioningObject(r, "b", "k", r.Body, "")
+	require.Equal(t, s3err.ErrNone, code)
+	require.Equal(t, http.StatusPreconditionFailed, deleteCode, "the delete must see the PUT's null version")
+
+	filerImpl.mu.Lock()
+	defer filerImpl.mu.Unlock()
+	null := filerImpl.entries["/buckets/b/k"]
+	require.NotNil(t, null, "the PUT's null version must survive")
+	require.Equal(t, strings.Trim(etag, `"`), strings.Trim(string(null.Extended[s3_constants.ExtETagKey]), `"`))
+	require.Nil(t, filerImpl.entries["/buckets/b/k.versions/v_null"])
+	pointer := filerImpl.entries["/buckets/b/k.versions"].Extended
+	require.Equal(t, "true", string(pointer[s3_constants.ExtNullVersionIsLatestKey]))
+	require.NotContains(t, pointer, s3_constants.ExtLatestVersionFileNameKey)
+	require.NotEmpty(t, filerImpl.entries["/buckets/b/k.versions/"+displaced].Extended[s3_constants.ExtNoncurrentSinceNsKey])
+}
+
 // A conditional delete of a specific version carries If-Match, ETag lists
 // included, into the owner's transaction.
 func TestVersionIdConditionalDeleteGuardsOnOwner(t *testing.T) {
