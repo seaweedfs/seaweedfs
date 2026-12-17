@@ -1497,12 +1497,13 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		}
 	}
 
-	// Stamp the displaced prior child (e.g. NoncurrentSinceNs for lifecycle).
+	// Stamp the displaced prior child (e.g. NoncurrentSinceNs for lifecycle),
+	// unless it is the excluded one this transaction is about to delete.
 	newName := ""
 	if chosen != nil {
 		newName = chosen.Name()
 	}
-	if rc.DemoteKey != "" && priorName != "" && priorName != newName {
+	if rc.DemoteKey != "" && priorName != "" && priorName != newName && priorName != rc.ExcludeName {
 		priorEntry, perr := fs.filer.FindEntry(ctx, util.NewFullPath(rc.ScanDir, priorName))
 		if perr == filer_pb.ErrNotFound {
 			return nil

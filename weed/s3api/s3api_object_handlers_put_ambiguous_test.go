@@ -593,7 +593,7 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 		if rc.DemoteKey != "" {
 			delete(chosen.Extended, rc.DemoteKey)
 		}
-		if rc.DemoteKey != "" && priorName != "" && priorName != chosen.Name {
+		if rc.DemoteKey != "" && priorName != "" && priorName != chosen.Name && priorName != rc.ExcludeName {
 			if prior := f.entries[rc.ScanDir+"/"+priorName]; prior != nil {
 				if prior.Extended == nil {
 					prior.Extended = make(map[string][]byte)

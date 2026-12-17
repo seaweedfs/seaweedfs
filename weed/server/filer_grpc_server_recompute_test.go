@@ -255,4 +255,11 @@ func TestRecomputeLatestClearsChosenDemoteStamp(t *testing.T) {
 	if v, ok := gotOlder.Extended["noncurrent-since"]; ok {
 		t.Fatalf("promoted version kept noncurrent-since %q", v)
 	}
+	gotDeleted, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions/v_200")
+	if err != nil {
+		t.Fatalf("find excluded: %v", err)
+	}
+	if v, ok := gotDeleted.Extended["noncurrent-since"]; ok {
+		t.Fatalf("excluded version about to be deleted was stamped %q", v)
+	}
 }
