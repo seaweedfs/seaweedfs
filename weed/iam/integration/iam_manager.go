@@ -1670,32 +1670,7 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 		// Print full request context for debugging
 	}
 
-	// Parse principal ARN to extract details for context variables (e.g. ${aws:username})
-	arnInfo := utils.ParsePrincipalARN(request.Principal)
-	if arnInfo.RoleName != "" && strings.HasPrefix(request.Principal, "arn:aws:sts::") {
-		// An assumed-role ARN ends in the session name the caller chose; the
-		// session's user is the one it was issued to.
-		if sessionInfo != nil && sessionInfo.ExternalUserId != "" {
-			evalCtx.RequestContext["aws:username"] = sessionInfo.ExternalUserId
-		} else {
-			delete(evalCtx.RequestContext, "aws:username")
-		}
-		evalCtx.RequestContext["aws:userid"] = arnInfo.RoleName
-	} else if arnInfo.RoleName != "" {
-		awsUsername := arnInfo.RoleName
-		if idx := strings.LastIndex(request.Principal, "/"); idx != -1 && idx < len(request.Principal)-1 {
-			awsUsername = request.Principal[idx+1:]
-		}
-
-		evalCtx.RequestContext["aws:username"] = awsUsername
-		evalCtx.RequestContext["aws:userid"] = arnInfo.RoleName
-	} else if userName := utils.ExtractUserNameFromPrincipal(request.Principal); userName != "" {
-		evalCtx.RequestContext["aws:username"] = userName
-		evalCtx.RequestContext["aws:userid"] = userName
-	}
-	if arnInfo.AccountID != "" {
-		evalCtx.RequestContext["aws:PrincipalAccount"] = arnInfo.AccountID
-	}
+	setPrincipalContext(evalCtx.RequestContext, request.Principal, sessionInfo)
 
 	// Determine if there is a bucket policy to evaluate
 	var bucketPolicyName string
@@ -1807,6 +1782,36 @@ func (m *IAMManager) IsActionAllowed(ctx context.Context, request *ActionRequest
 	return true, nil
 }
 
+// setPrincipalContext fills the principal's identity keys (e.g. ${aws:username})
+// into requestContext. sessionInfo is the principal's validated session, if any.
+func setPrincipalContext(requestContext map[string]interface{}, principal string, sessionInfo *sts.SessionInfo) {
+	arnInfo := utils.ParsePrincipalARN(principal)
+	if arnInfo.RoleName != "" && strings.HasPrefix(principal, "arn:aws:sts::") {
+		// An assumed-role ARN ends in the session name the caller chose; the
+		// session's user is the one it was issued to.
+		if sessionInfo != nil && sessionInfo.ExternalUserId != "" {
+			requestContext["aws:username"] = sessionInfo.ExternalUserId
+		} else {
+			delete(requestContext, "aws:username")
+		}
+		requestContext["aws:userid"] = arnInfo.RoleName
+	} else if arnInfo.RoleName != "" {
+		awsUsername := arnInfo.RoleName
+		if idx := strings.LastIndex(principal, "/"); idx != -1 && idx < len(principal)-1 {
+			awsUsername = principal[idx+1:]
+		}
+
+		requestContext["aws:username"] = awsUsername
+		requestContext["aws:userid"] = arnInfo.RoleName
+	} else if userName := utils.ExtractUserNameFromPrincipal(principal); userName != "" {
+		requestContext["aws:username"] = userName
+		requestContext["aws:userid"] = userName
+	}
+	if arnInfo.AccountID != "" {
+		requestContext["aws:PrincipalAccount"] = arnInfo.AccountID
+	}
+}
+
 // IsPrincipalActionExplicitlyDenied reports whether the action on the resource is
 // explicitly denied for the principal by either the named policies or, for a
 // chained STS caller, the inline session policy carried by sessionToken. Unlike
@@ -1823,11 +1828,36 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		return false, fmt.Errorf("IAM manager not initialized")
 	}
 
+	// A chained STS caller's session restricts what it may do. Skip raw OIDC
+	// tokens (validated on the JWT path); for our own session tokens, reject a
+	// revoked session.
+	var sessionInfo *sts.SessionInfo
+	if sessionToken != "" && m.stsService != nil && !isOIDCToken(sessionToken) {
+		var err error
+		sessionInfo, err = m.stsService.ValidateSessionToken(ctx, sessionToken)
+		if err != nil {
+			return false, fmt.Errorf("session validation failed: %w", err)
+		}
+		if sessionInfo != nil && sessionInfo.SessionId != "" {
+			revoked, rerr := m.IsSessionRevoked(ctx, sessionInfo.SessionId)
+			if rerr != nil {
+				return false, fmt.Errorf("revocation check failed: %w", rerr)
+			}
+			if revoked {
+				return false, fmt.Errorf("session has been revoked")
+			}
+		}
+		if _, err := m.checkSessionRoleBinding(ctx, sessionInfo); err != nil {
+			return false, err
+		}
+	}
+
 	if requestContext == nil {
 		requestContext = make(map[string]interface{})
 	}
 	requestContext["principal"] = principal
 	requestContext["aws:PrincipalArn"] = principal
+	setPrincipalContext(requestContext, principal, sessionInfo)
 
 	evalCtx := &policy.EvaluationContext{
 		Principal:      principal,
@@ -1848,41 +1878,21 @@ func (m *IAMManager) IsPrincipalActionExplicitlyDenied(ctx context.Context, prin
 		}
 	}
 
-	// A chained STS caller's session restricts what it may do. Skip raw OIDC
-	// tokens (validated on the JWT path); for our own session tokens, reject a
-	// revoked session and apply the inline session policy.
-	if sessionToken != "" && m.stsService != nil && !isOIDCToken(sessionToken) {
-		sessionInfo, err := m.stsService.ValidateSessionToken(ctx, sessionToken)
+	// Honor an explicit Deny in the session's inline policy.
+	if sessionInfo != nil && sessionInfo.SessionPolicy != "" {
+		var sessionPolicy policy.PolicyDocument
+		if err := json.Unmarshal([]byte(sessionInfo.SessionPolicy), &sessionPolicy); err != nil {
+			return false, fmt.Errorf("invalid session policy JSON: %w", err)
+		}
+		result, err := m.policyEngine.EvaluatePolicyDocument(ctx, evalCtx, "session-policy", &sessionPolicy, policy.EffectDeny)
 		if err != nil {
-			return false, fmt.Errorf("session validation failed: %w", err)
+			return false, fmt.Errorf("session policy evaluation failed: %w", err)
 		}
-		if sessionInfo != nil && sessionInfo.SessionId != "" {
-			revoked, rerr := m.IsSessionRevoked(ctx, sessionInfo.SessionId)
-			if rerr != nil {
-				return false, fmt.Errorf("revocation check failed: %w", rerr)
-			}
-			if revoked {
-				return false, fmt.Errorf("session has been revoked")
-			}
+		if hasExplicitDeny(result.MatchingStatements) {
+			return true, nil
 		}
-		if _, err := m.checkSessionRoleBinding(ctx, sessionInfo); err != nil {
-			return false, err
-		}
-		if sessionInfo != nil && sessionInfo.SessionPolicy != "" {
-			var sessionPolicy policy.PolicyDocument
-			if err := json.Unmarshal([]byte(sessionInfo.SessionPolicy), &sessionPolicy); err != nil {
-				return false, fmt.Errorf("invalid session policy JSON: %w", err)
-			}
-			result, err := m.policyEngine.EvaluatePolicyDocument(ctx, evalCtx, "session-policy", &sessionPolicy, policy.EffectDeny)
-			if err != nil {
-				return false, fmt.Errorf("session policy evaluation failed: %w", err)
-			}
-			if hasExplicitDeny(result.MatchingStatements) {
-				return true, nil
-			}
-			if strings.HasPrefix(action, "sts:") && result.Effect != policy.EffectAllow {
-				return true, nil
-			}
+		if strings.HasPrefix(action, "sts:") && result.Effect != policy.EffectAllow {
+			return true, nil
 		}
 	}
 	return false, nil
