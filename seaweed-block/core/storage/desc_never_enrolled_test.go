@@ -106,3 +106,88 @@ func TestServingANeverEnrolledStoreLeavesItNeverEnrolled(t *testing.T) {
 	}
 	_ = s2.Close()
 }
+
+// "No cell bit in any VALID slot": a valid peer slot that is not selectable
+// (a prepared migration phase) but carries the cell bit counts. The store is
+// not never-enrolled, and the open refuses. A slot that does not decode is
+// ignored (its bit is unknown).
+func TestAValidNonNormalPeerWithTheCellBitIsNotNeverEnrolled(t *testing.T) {
+	path := makePreDStore(t)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, slotSizeV3)
+	if _, err := f.ReadAt(raw, slotBOffsetV3); err != nil {
+		t.Fatal(err)
+	}
+	d, err := decodeSlotV3(raw, ossSlotImplAcceptor)
+	if err != nil {
+		t.Fatalf("setup: slot B does not decode: %v", err)
+	}
+	d.MigrationPhase = MigrationPrepared
+	d.SlotGen = 1 // a prepared slot is the first generation of a migration
+	d.ChunkStateFormat |= chunkStateCellBit
+	img := d.encode()
+	if _, err := decodeSlotV3(img, ossSlotImplAcceptor); err != nil {
+		t.Fatalf("setup: a prepared slot with the cell bit does not decode, so this case cannot occur here: %v", err)
+	}
+	if _, err := f.WriteAt(img, slotBOffsetV3); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	s, err := OpenWALStore(path)
+	if err == nil {
+		_ = s.Close()
+		t.Fatal("a store whose valid (prepared) peer slot carries the cell bit opened as never-enrolled")
+	}
+	if !errors.Is(err, ErrDescriptorIntentAbsent) {
+		t.Fatalf("open: %v; want ErrDescriptorIntentAbsent", err)
+	}
+}
+
+// A slot that does not decode is ignored: a never-enrolled store with one torn
+// slot still opens from the other.
+func TestATornPeerSlotIsIgnoredByTheNeverEnrolledRule(t *testing.T) {
+	path := makePreDStore(t)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(bytes.Repeat([]byte{0x5a}, slotSizeV3), slotBOffsetV3); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	s, err := OpenWALStore(path)
+	if err != nil {
+		t.Fatalf("a never-enrolled store with a torn peer slot: %v", err)
+	}
+	_ = s.Close()
+}
+
+// The same-boot dirty-mark rule is independent of enrollment: a never-enrolled
+// store whose dirty mark is of this boot refuses (wal_unclean), as any store.
+func TestTheSameBootDirtyMarkRuleAppliesToANeverEnrolledStore(t *testing.T) {
+	path := makePreDStore(t)
+	markers := t.TempDir()
+	if err := os.WriteFile(DirtyMarkPath(markers, path), []byte(mustCellBootSource(t)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenWALStoreWithOptions(path, WALStoreOptions{FaultMarkerDir: markers})
+	if err == nil {
+		_ = s.Close()
+	}
+	if !errors.Is(err, ErrWALUnclean) {
+		t.Fatalf("a never-enrolled store with this boot's dirty mark: %v; want ErrWALUnclean", err)
+	}
+}
+
+// mustCellBootSource is this boot's raw identity as the dirty mark records it.
+func mustCellBootSource(t *testing.T) string {
+	t.Helper()
+	id, err := currentBootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
