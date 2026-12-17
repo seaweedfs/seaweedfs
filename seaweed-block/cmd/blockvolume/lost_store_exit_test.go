@@ -17,6 +17,7 @@ import (
 	"time"
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -174,7 +175,7 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	}
 
 	m.set("creating")
-	created := func() bool { _, err := os.Stat(store); return err == nil }
+	created := func() bool { return storage.ProbeWALStoreV3(store) == nil }
 	if _, running, out := runHolder(t, bin, ln.Addr().String(), root, locks, created, 60*time.Second); !running || !created() {
 		t.Fatalf("a creating volume did not create its store:\n%s", out)
 	}
