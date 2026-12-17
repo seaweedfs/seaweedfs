@@ -6,10 +6,12 @@ import "time"
 //
 // Scope (port plan §7 Batch 11b):
 //   - Set Features  (opcode 0x09)
+//       FID 0x06  Volatile Write Cache   — always enabled; a disable is refused
 //       FID 0x07  Number of Queues       — grants NSQR/NCQR
 //       FID 0x0F  Keep Alive Timer       — store only (no timer)
 //       FID 0x16  Host Behavior Support -- negotiated ACRE only
 //   - Get Features  (opcode 0x0A)
+//       FID 0x06                         — enabled
 //       FID 0x07 / 0x0F                  — round-trip what was set
 //   - Keep Alive    (opcode 0x18)        — unconditional Success
 //   - Async Event Request (opcode 0x0C)  — non-blocking park
@@ -26,18 +28,32 @@ import "time"
 //   #3 CC.EN→CSTS.RDY synchronous in controller.go setCC.
 //   #4 OAES advertises ANA Change Notice only when an ANA provider exists.
 
+// volatileWriteCacheEnabled is WCE, bit 0 of that feature's value.
+const volatileWriteCacheEnabled uint32 = 1
+
 // Set Features / Get Features feature IDs (NVMe 1.3 §5.21).
 const (
-	featNumberOfQueues uint8 = 0x07
-	featKeepAliveTimer uint8 = 0x0F
-	featHostBehavior   uint8 = 0x16
+	featVolatileWriteCache uint8 = 0x06
+	featNumberOfQueues     uint8 = 0x07
+	featKeepAliveTimer     uint8 = 0x0F
+	featHostBehavior       uint8 = 0x16
 )
+
+// namesController: a feature of the controller is addressed with no namespace
+// or with all of them (NVMe 1.3d §7.8).
+func namesController(nsid uint32) bool { return nsid == 0 || nsid == 0xFFFFFFFF }
+
+// isNamespace: the one namespace of this target.
+func (s *Session) isNamespace(nsid uint32) bool {
+	return s.handler != nil && nsid == s.handler.NSID()
+}
 
 // handleSetFeatures services admin opcode 0x09.
 //
 // Wire layout: CDW10 low 8 bits = Feature ID, bit 31 = SV
-// (save across reset — ignored). CDW11 carries the feature-
-// specific value.
+// (save across reset): refused by the Volatile Write Cache and
+// Host Behavior features, ignored by the others. CDW11 carries
+// the feature-specific value.
 func (s *Session) handleSetFeatures(req *Request) error {
 	cmd := &req.capsule
 	if s.ctrl == nil {
@@ -62,6 +78,21 @@ func (s *Session) handleSetFeatures(req *Request) error {
 			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		} else {
 			s.ctrl.setACRE(req.payload[0] == 1)
+		}
+		s.enqueueResponse(&response{resp: req.resp})
+		return nil
+	case featVolatileWriteCache:
+		switch {
+		case s.isNamespace(cmd.NSID):
+			req.resp.Status = MakeStatusField(SCTCommandSpecific, SCFeatureNotNamespaceSpecific, true)
+		case !namesController(cmd.NSID):
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidNamespaceOrFormat, true)
+		case cmd.D10&(1<<31) != 0:
+			req.resp.Status = MakeStatusField(SCTCommandSpecific, SCFeatureNotSaveable, true)
+		case cmd.D11&volatileWriteCacheEnabled == 0:
+			// A write is durable only after a Flush or with FUA. No mode syncs
+			// each write, so a disable must not be acknowledged.
+			req.resp.Status = MakeStatusField(SCTCommandSpecific, SCFeatureNotChangeable, true)
 		}
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
@@ -104,6 +135,9 @@ func (s *Session) handleGetFeatures(req *Request) error {
 	}
 	fid := uint8(cmd.D10 & 0xFF)
 	sel := uint8((cmd.D10 >> 8) & 0x07)
+	if fid == featVolatileWriteCache && sel == 2 {
+		sel = 1 // it has no saved value: the default is returned (NVMe 1.3d §7.8)
+	}
 	if sel > 1 {
 		req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		s.enqueueResponse(&response{resp: req.resp})
@@ -116,6 +150,14 @@ func (s *Session) handleGetFeatures(req *Request) error {
 			data[0] = 1
 		}
 		s.enqueueResponse(&response{resp: req.resp, c2hData: data})
+		return nil
+	case featVolatileWriteCache:
+		if s.isNamespace(cmd.NSID) || namesController(cmd.NSID) {
+			req.resp.DW0 = volatileWriteCacheEnabled // as Identify Controller advertises
+		} else {
+			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidNamespaceOrFormat, true)
+		}
+		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	case featNumberOfQueues:
 		req.resp.DW0 = s.ctrl.getNumQueues()

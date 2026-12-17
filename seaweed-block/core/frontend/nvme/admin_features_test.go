@@ -87,6 +87,60 @@ func TestT2Batch11b_SetFeatures_KeepAliveTimer_RoundTrips(t *testing.T) {
 	}
 }
 
+// Identify Controller says that a volatile write cache is present, so its
+// feature must be supported (NVMe 1.3d 5.21.1.6). It belongs to the controller,
+// has no saveable value and cannot be turned off: a host that asks for that
+// must not be told that its writes are durable without a Flush.
+func TestVolatileWriteCacheFeatureIsEnabledAndCannotBeDisabled(t *testing.T) {
+	const (
+		get, set  = 0x0A, 0x09
+		fid       = 0x06
+		save      = 1 << 31
+		selDef    = 1 << 8
+		selSaved  = 2 << 8
+		selCaps   = 3 << 8
+		broadcast = 0xFFFFFFFF
+	)
+	specific := func(sc uint8) uint16 { return nvme.MakeStatusField(nvme.SCTCommandSpecific, sc, true) }
+	generic := func(sc uint8) uint16 { return nvme.MakeStatusField(nvme.SCTGeneric, sc, true) }
+	tg, cli := newFeaturesHarness(t) // one namespace, NSID 1
+	defer tg.Close()
+	defer cli.close()
+	for _, tc := range []struct {
+		name   string
+		op     uint8
+		nsid   uint32
+		d10    uint32 // beside the feature ID
+		d11    uint32
+		status uint16
+		value  uint32
+	}{
+		{"get current", get, 0, 0, 0, 0, 1},
+		{"get current, all namespaces", get, broadcast, 0, 0, 0, 1},
+		{"get current, the namespace", get, 1, 0, 0, 0, 1},
+		{"get current, no such namespace", get, 2, 0, 0, generic(nvme.SCInvalidNamespaceOrFormat), 0},
+		{"get default", get, 0, selDef, 0, 0, 1},
+		{"get saved: the default, nothing is saveable", get, 0, selSaved, 0, 0, 1},
+		{"get supported capabilities: not offered", get, 0, selCaps, 0, generic(nvme.SCInvalidField), 0},
+		{"enable", set, 0, 0, 1, 0, 0},
+		{"enable, all namespaces", set, broadcast, 0, 1, 0, 0},
+		{"enable, reserved bits are ignored", set, 0, 0, 0xFFFFFFFF, 0, 0},
+		{"disable", set, 0, 0, 0, specific(nvme.SCFeatureNotChangeable), 0},
+		{"disable, all namespaces", set, broadcast, 0, 0, specific(nvme.SCFeatureNotChangeable), 0},
+		{"enable and save", set, 0, save, 1, specific(nvme.SCFeatureNotSaveable), 0},
+		{"disable and save", set, 0, save, 0, specific(nvme.SCFeatureNotSaveable), 0},
+		{"enable, the namespace", set, 1, 0, 1, specific(nvme.SCFeatureNotNamespaceSpecific), 0},
+		{"disable, the namespace", set, 1, 0, 0, specific(nvme.SCFeatureNotNamespaceSpecific), 0},
+		{"enable, no such namespace", set, 2, 0, 1, generic(nvme.SCInvalidNamespaceOrFormat), 0},
+		{"get current after all of these", get, 0, 0, 0, 0, 1},
+	} {
+		status, value := cli.adminFeature(t, nvme.CapsuleCommand{OpCode: tc.op, NSID: tc.nsid, D10: fid | tc.d10, D11: tc.d11})
+		if status != tc.status || value != tc.value {
+			t.Errorf("%s: status=0x%04x value=0x%08x, want 0x%04x 0x%08x", tc.name, status, value, tc.status, tc.value)
+		}
+	}
+}
+
 func TestT2Batch11b_SetFeatures_UnknownFIDRejected(t *testing.T) {
 	tg, cli := newFeaturesHarness(t)
 	defer tg.Close()

@@ -485,6 +485,20 @@ func (c *nvmeClient) adminSetFeatures(t *testing.T, fid uint8, cdw11 uint32) (ui
 	return resp.Status, resp.DW0
 }
 
+// adminFeature sends a Get or Set Features command as given, with its own CID.
+func (c *nvmeClient) adminFeature(t *testing.T, cmd nvme.CapsuleCommand) (uint16, uint32) {
+	t.Helper()
+	cmd.CID = uint16(c.cid.Add(1))
+	if err := c.adminW.SendHeaderOnly(0x4, &cmd, 64); err != nil {
+		t.Fatalf("send feature command 0x%02x: %v", cmd.OpCode, err)
+	}
+	resp := recvCapsuleResp(t, c.adminR)
+	if resp.CID != cmd.CID {
+		t.Fatalf("feature command 0x%02x: resp CID=%d want %d", cmd.OpCode, resp.CID, cmd.CID)
+	}
+	return resp.Status, resp.DW0
+}
+
 // adminGetFeatures issues Get Features with the given FID + SEL.
 func (c *nvmeClient) adminGetFeatures(t *testing.T, fid uint8, sel uint8) (uint16, uint32) {
 	t.Helper()
