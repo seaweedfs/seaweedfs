@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1889,6 +1890,55 @@ func TestCompareChunksClearsWaitOfOldManifestWhenIncomingFails(t *testing.T) {
 	_, needleWaits := fs.missingNeedles.Load("6,03637037d6")
 	if volumeWaits || needleWaits {
 		t.Error("the old manifest was read, so its waits must end even though the incoming one failed")
+	}
+}
+
+func TestCompareChunksClearsWaitOfVolumeLocatedBeforeAFailure(t *testing.T) {
+	child := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 20, IsChunkManifest: true}}
+	filer_pb.BeforeEntrySerialization(child)
+	parent, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: child})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(parent) }))
+	defer server.Close()
+
+	located := &filer_pb.FileChunk{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true}
+	for name, chunks := range map[string][]*filer_pb.FileChunk{
+		"its child manifest fails": {located},
+		"a sibling manifest fails": {located, {FileId: "5,02637037d6", Offset: 20, Size: 20, IsChunkManifest: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var once sync.Once
+			found := make(chan struct{})
+			lookup := func(ctx context.Context, fileId string) ([]string, error) {
+				if strings.HasPrefix(fileId, "6,") {
+					once.Do(func() { close(found) })
+					return []string{server.URL + "/" + fileId}, nil
+				}
+				select { // fail after volume 6 is located, as a slower lookup would
+				case <-found:
+				case <-time.After(5 * time.Second):
+				}
+				return nil, source.ErrVolumeNotFound
+			}
+
+			fs := &FilerSink{}
+			expired := time.Now().Add(-2 * sourceRecoveryGrace)
+			fs.missingVolumes.Store("6", expired)
+			fs.missingVolumes.Store("5", expired)
+			old := &filer_pb.Entry{Chunks: chunks}
+			incoming := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "7,04637037d6", Size: 20}}}
+			if _, _, err := fs.compareChunks(context.Background(), lookup, nil, old, incoming); !errors.Is(err, errOldManifestVolumeNotFound) {
+				t.Fatalf("an old manifest has no volume, got %v", err)
+			}
+			if _, found := fs.missingVolumes.Load("6"); found {
+				t.Error("volume 6 was located, so its wait must end even though the resolution failed")
+			}
+			if _, found := fs.missingVolumes.Load("5"); !found {
+				t.Error("volume 5 has no location, so its wait must stay")
+			}
+		})
 	}
 }
 

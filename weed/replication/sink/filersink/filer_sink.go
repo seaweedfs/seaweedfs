@@ -548,8 +548,17 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 var errOldManifestVolumeNotFound = errors.New("old manifest volume not found")
 
 func (fs *FilerSink) compareChunks(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, filerJwtFn security.FilerJwtProvider, oldEntry, newEntry *filer_pb.Entry) (deletedChunks, newChunks []*filer_pb.FileChunk, err error) {
+	// A failed resolution returns no manifests, so a volume it located before
+	// the failure ends its wait here.
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		urls, err := lookupFileIdFn(ctx, fileId)
+		if err == nil {
+			fs.missingVolumes.Delete(filer.VolumeId(fileId))
+		}
+		return urls, err
+	}
 	resolve := func(entry *filer_pb.Entry) (data, manifests []*filer_pb.FileChunk, err error) {
-		data, manifests, err = filer.ResolveChunkManifestWithFilerJwt(ctx, lookupFileIdFn, filerJwtFn, entry.GetChunks(), 0, math.MaxInt64, nil)
+		data, manifests, err = filer.ResolveChunkManifestWithFilerJwt(ctx, lookup, filerJwtFn, entry.GetChunks(), 0, math.MaxInt64, nil)
 		for _, manifest := range manifests {
 			fs.sourceServed(manifest.GetFileIdString())
 		}
