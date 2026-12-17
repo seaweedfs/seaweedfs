@@ -203,3 +203,56 @@ func TestRecomputeLatestOnlyIfCurrentName(t *testing.T) {
 		}
 	})
 }
+
+// Deleting the latest version promotes an older one, which must not keep the
+// demote stamp from its earlier noncurrent period.
+func TestRecomputeLatestClearsChosenDemoteStamp(t *testing.T) {
+	store := newRenameTestStore()
+	pointer := newDirectoryEntry("/buckets/b/obj.versions", 10)
+	pointer.Extended = map[string][]byte{"latest-file": []byte("v_200"), "latest-vid": []byte("200")}
+	store.entries["/buckets/b/obj.versions"] = pointer
+
+	older := newFileEntry("/buckets/b/obj.versions/v_100", 11)
+	older.Extended = map[string][]byte{"vid": []byte("100"), "noncurrent-since": []byte("5")}
+	store.entries["/buckets/b/obj.versions/v_100"] = older
+
+	deleted := newFileEntry("/buckets/b/obj.versions/v_200", 12)
+	deleted.Extended = map[string][]byte{"vid": []byte("200")}
+	store.entries["/buckets/b/obj.versions/v_200"] = deleted
+
+	swapNotificationQueue(t, &captureQueue{})
+	server := &FilerServer{filer: newRenameTestFiler(t, store)}
+	m := &filer_pb.ObjectMutation{
+		Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
+		Directory: "/buckets/b",
+		Name:      "obj.versions",
+		Recompute: &filer_pb.Recompute{
+			ScanDir:           "/buckets/b/obj.versions",
+			Descending:        true,
+			NameToKey:         "latest-file",
+			CopyExtended:      map[string]string{"latest-vid": "vid"},
+			DemoteKey:         "noncurrent-since",
+			DemoteValue:       []byte("999"),
+			ExcludeName:       "v_200",
+			OnlyIfCurrentName: "v_200",
+		},
+	}
+	if _, err := server.applyObjectMutation(context.Background(), m, false, nil); err != nil {
+		t.Fatalf("applyObjectMutation: %v", err)
+	}
+
+	gotPtr, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions")
+	if err != nil {
+		t.Fatalf("find pointer: %v", err)
+	}
+	if got := string(gotPtr.Extended["latest-file"]); got != "v_100" {
+		t.Fatalf("pointer latest-file = %q, want v_100", got)
+	}
+	gotOlder, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions/v_100")
+	if err != nil {
+		t.Fatalf("find promoted: %v", err)
+	}
+	if v, ok := gotOlder.Extended["noncurrent-since"]; ok {
+		t.Fatalf("promoted version kept noncurrent-since %q", v)
+	}
+}

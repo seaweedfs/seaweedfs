@@ -1482,6 +1482,21 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 	// filers never learn the current version and ListObjects undercounts.
 	fs.filer.NotifyUpdateEvent(ctx, oldPointer, pointer, false, fromOtherCluster, signatures)
 
+	// The chosen child is current, so a demote stamp left from an earlier
+	// noncurrent period no longer applies. Best-effort: the pointer already moved.
+	if chosen != nil && rc.DemoteKey != "" {
+		if _, stale := chosen.Extended[rc.DemoteKey]; stale {
+			if _, err := fs.applyObjectMutation(ctx, &filer_pb.ObjectMutation{
+				Type:           filer_pb.ObjectMutation_PATCH_EXTENDED,
+				Directory:      rc.ScanDir,
+				Name:           chosen.Name(),
+				DeleteExtended: []string{rc.DemoteKey},
+			}, fromOtherCluster, signatures); err != nil {
+				glog.WarningfCtx(ctx, "recompute %s: clear %s on %s: %v", m.Name, rc.DemoteKey, chosen.Name(), err)
+			}
+		}
+	}
+
 	// Stamp the displaced prior child (e.g. NoncurrentSinceNs for lifecycle).
 	newName := ""
 	if chosen != nil {
