@@ -733,6 +733,48 @@ func TestMissingSourceChunkGate(t *testing.T) {
 	}
 }
 
+// A manifest read proves its volume is back, as a data chunk read does. A wait
+// left from an earlier outage would let the next one give up at its first lookup.
+func TestReplicateManifestClearsItsVolumeWait(t *testing.T) {
+	prevRetryWaitTime := util.RetryWaitTime
+	util.RetryWaitTime = 2 * time.Second // one retry; the loop needs more than its first wait to run
+	t.Cleanup(func() { util.RetryWaitTime = prevRetryWaitTime })
+
+	packed := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 10}}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(manifest) }))
+	defer volume.Close()
+
+	live := &filer_pb.Entry{
+		Name:       "x.bin",
+		Attributes: &filer_pb.FuseAttributes{Mtime: 5},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "6,03637037d6", Size: 10, IsChunkManifest: true}},
+	}
+	fs := &FilerSink{
+		filerSource: startSourceFilerWithEntry(t, live, strings.TrimPrefix(volume.URL, "http://"), "6"),
+		dir:         "/dst",
+		executor:    util.NewLimitedConcurrentExecutor(1),
+	}
+	fs.SetUploader(operation.NewUploaderWithHttpClient(http.DefaultClient))
+	expired := time.Now().Add(-2 * sourceRecoveryGrace)
+	fs.missingVolumes.Store("6", expired)
+	fs.missingVolumes.Store("5", expired)
+
+	if _, err := fs.replicateChunks(context.Background(), live.GetChunks(), "/dst/x.bin", live, ""); err == nil {
+		t.Fatal("the manifest's data chunk has no volume, so replication must fail")
+	}
+	if _, found := fs.missingVolumes.Load("6"); found {
+		t.Error("a manifest read must clear its volume's wait")
+	}
+	if _, found := fs.missingVolumes.Load("5"); !found {
+		t.Error("a failed read must keep its volume's wait")
+	}
+}
+
 func TestMissingSourceChunkGateConfirmedNotFound(t *testing.T) {
 	confirmed := source.ErrChunkNotFound
 	fs := &FilerSink{}
