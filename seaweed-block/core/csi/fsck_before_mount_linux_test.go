@@ -171,16 +171,38 @@ func TestStagingDetectsTheFilesystemTypeExactly(t *testing.T) {
 
 // The preen is a repair: once started it runs to its own end, whatever the
 // request's deadline (kubelet's stage deadline is 2 min). An ended request
-// then does not mount; the next stage checks afresh.
+// then does not mount; the next stage checks afresh. The request is ended
+// only AFTER the checker has signalled that it started, so the test does not
+// depend on how long setup and blkid take.
 func TestStagingCheckOutlivesTheRequest(t *testing.T) {
-	done := filepath.Join(t.TempDir(), "fsck-done")
+	dir := t.TempDir()
+	started, release, done := filepath.Join(dir, "started"), filepath.Join(dir, "release"), filepath.Join(dir, "done")
+	t.Setenv("FSCK_STARTED", started)
+	t.Setenv("FSCK_RELEASE", release)
 	t.Setenv("FSCK_DONE", done)
+	// absolute paths: the stub PATH holds only stubs; the wait is bounded (~10 s)
 	logf := stagingStubs(t, map[string]string{"blkid": blkidExt4, "mount": "exit 0", "mkfs.ext4": "exit 0",
-		"fsck.ext4": `/bin/sleep 1; : > "$FSCK_DONE"; exit 0`}) // absolute: the stub PATH holds only stubs
+		"fsck.ext4": `: > "$FSCK_STARTED"; i=0; while [ ! -e "$FSCK_RELEASE" ] && [ $i -lt 200 ]; do /bin/sleep 0.05; i=$((i+1)); done; : > "$FSCK_DONE"; exit 0`})
 	withDeviceMounts(t, nil, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	err := (&realMountUtil{}).FormatAndMount(ctx, "/dev/x", t.TempDir(), "ext4")
+	result := make(chan error, 1)
+	go func() { result <- (&realMountUtil{}).FormatAndMount(ctx, "/dev/x", t.TempDir(), "ext4") }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the checker never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel() // the request ends while the checker runs
+	if err := os.WriteFile(release, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := <-result
 	if _, statErr := os.Stat(done); statErr != nil {
 		t.Fatalf("the check was killed with the request (no done marker): %v", statErr)
 	}
