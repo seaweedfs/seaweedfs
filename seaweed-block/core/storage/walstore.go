@@ -176,6 +176,15 @@ type WALStore struct {
 	// ioFault latches the first fsync failure of the file (ErrFsyncFailed)
 	// or the first failed WAL append (ErrAppendFailed).
 	ioFault atomic.Pointer[RecoveryFailure]
+	// faultRecorded is closed once the latched fault has been recorded: its
+	// marker is durable, or the process was stopped because it could not be
+	// written, or no marker directory is set. The in-memory fence (ioFault)
+	// is immediate; the ERROR returned to a caller waits for this, so no
+	// caller sees a fault before its marker is durable.
+	faultRecordedOnce sync.Once
+	faultRecordedCh   chan struct{}
+	faultChOnce       sync.Once
+	faultRecordedDone atomic.Bool // set before the channel closes: a recorded fault needs no channel operation
 	// fileSyncMu serializes every fsync of the store's file (WAL, extent,
 	// superblock) with the latching of its failure, and each superblock
 	// publication holds it across its pwrite and fsync: a publication that
@@ -1614,10 +1623,32 @@ func (s *WALStore) syncFile(write, sync func() error) error {
 	return s.noteFsyncFailure(sync())
 }
 
-// stickyIOFault reports the latched I/O fault (fsync or append), if any.
+// stickyIOFault reports the latched I/O fault (fsync or append), if any. It
+// is the only reader of ioFault. A latched fault is returned only once it is
+// recorded (its marker durable, or the process stopped): a caller that finds
+// it waits for that, holding whatever it holds, which is safe because the
+// recording takes no store lock (writeDurable is file I/O only).
 func (s *WALStore) stickyIOFault() error {
 	if f := s.ioFault.Load(); f != nil {
+		if !s.faultRecordedDone.Load() {
+			<-s.faultRecorded()
+		}
 		return f
 	}
 	return nil
+}
+
+// faultRecorded is the channel closed when the latched fault is recorded.
+func (s *WALStore) faultRecorded() chan struct{} {
+	s.faultChOnce.Do(func() { s.faultRecordedCh = make(chan struct{}) })
+	return s.faultRecordedCh
+}
+
+// markFaultRecorded releases every caller waiting for the fault's record.
+func (s *WALStore) markFaultRecorded() {
+	ch := s.faultRecorded()
+	s.faultRecordedOnce.Do(func() {
+		s.faultRecordedDone.Store(true)
+		close(ch)
+	})
 }

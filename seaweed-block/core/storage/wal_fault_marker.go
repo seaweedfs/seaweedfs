@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // The durable WAL fault marker.
@@ -221,17 +222,35 @@ func resyncFile(path string) error {
 // fault is already fenced in memory; the marker is persisted before the error
 // is reported, and a marker that cannot be written stops the process, since
 // without it a restart would serve the cached pages.
+//
+// Callers that find the latched fault wait until this returns (stickyIOFault).
+// A marker write that does not finish within faultMarkerWriteDeadline is
+// treated as a failed write: the process is stopped (still fail-closed), and
+// waiting callers are released only after that stop.
 func (s *WALStore) recordFault(reason error) {
+	defer s.markFaultRecorded()
 	if s.faultMarkerDir == "" {
 		return
 	}
-	if err := s.persistFaultMarker(reason); err != nil {
+	done := make(chan error, 1)
+	go func() { done <- s.persistFaultMarker(reason) }()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(faultMarkerWriteDeadline):
+		err = fmt.Errorf("the marker write did not finish within %s", faultMarkerWriteDeadline)
+	}
+	if err != nil {
 		failErr := fmt.Errorf("storage: the WAL fault marker of %s could not be written: %w (fault: %v)", s.path, err, reason)
 		if s.failStop != nil {
 			s.failStop(failErr)
 		}
 	}
 }
+
+// faultMarkerWriteDeadline bounds the fault marker's durable write; a write
+// that hangs past it stops the process instead of blocking every caller.
+var faultMarkerWriteDeadline = 30 * time.Second
 
 func errString(err error) string {
 	if err == nil {
