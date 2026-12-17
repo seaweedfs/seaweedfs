@@ -535,8 +535,8 @@ acts. The limits, as they show on a running system:
 - **Under `best-effort` (the default), a replica can fall behind while it shows `healthy`.** A `best-effort` write
   waits for no replica, so a replica whose connection dropped can keep showing `healthy` in the primary's status
   while it misses writes. Use `sync-quorum` when the replicas must hold the data.
-- **No path failover in the guest.** A guest connects to one target, and a target that is no longer the primary
-  answers with a status the guest does not retry: its I/O fails with `EIO` instead of moving to another path. No path
+- **No path failover in the guest.** A guest connects to one target. Over NVMe/TCP, a target that is no longer the
+  primary answers with a status the guest does not retry: its I/O fails with `EIO` instead of moving to another path. No path
   failover in a standalone setup or any Kubernetes install: Stage 2 mounted failover (iSCSI ALUA/dm-multipath) is
   withdrawn for replicated volumes in v1.1.4, and the chart refuses it with a replication factor above 1
   ([v1.1.4 notes](releases/v1.1.4.md)). Do not configure host multipath across a volume's replica targets.
