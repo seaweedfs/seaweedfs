@@ -1497,7 +1497,15 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 		newName = chosen.Name()
 	}
 	if rc.DemoteKey != "" && priorName != "" && priorName != newName && priorName != rc.ExcludeName {
-		priorEntry, perr := fs.filer.FindEntry(ctx, util.NewFullPath(rc.ScanDir, priorName))
+		// Unstamped, lifecycle falls back to the successor's mtime.
+		priorPath := util.NewFullPath(rc.ScanDir, priorName)
+		unlock, acquired := fs.tryLockEntry("RecomputeLatest", priorPath)
+		if !acquired {
+			glog.V(1).InfofCtx(ctx, "recompute %s: %s is being written, leave it unstamped", m.Name, priorPath)
+			return nil
+		}
+		defer unlock()
+		priorEntry, perr := fs.filer.FindEntry(ctx, priorPath)
 		if perr == filer_pb.ErrNotFound {
 			return nil
 		}

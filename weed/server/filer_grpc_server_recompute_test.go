@@ -317,3 +317,51 @@ func TestRecomputeLatestLeavesLockedChosenVersion(t *testing.T) {
 		t.Fatalf("locked promoted version was rewritten: noncurrent-since = %q, want 5", got)
 	}
 }
+
+// The displaced version is stamped under its entry lock too; one a writer
+// holds is left unstamped rather than overwritten with the entry read here.
+func TestRecomputeLatestLeavesLockedPriorVersion(t *testing.T) {
+	store := newRenameTestStore()
+	pointer := newDirectoryEntry("/buckets/b/obj.versions", 10)
+	pointer.Extended = map[string][]byte{"latest-file": []byte("v_100")}
+	store.entries["/buckets/b/obj.versions"] = pointer
+	store.entries["/buckets/b/obj.versions/v_100"] = newFileEntry("/buckets/b/obj.versions/v_100", 11)
+	store.entries["/buckets/b/obj.versions/v_200"] = newFileEntry("/buckets/b/obj.versions/v_200", 12)
+
+	swapNotificationQueue(t, &captureQueue{})
+	lockTable := util.NewLockTable[util.FullPath]()
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: lockTable}
+	held := lockTable.AcquireLock("UpdateEntry", "/buckets/b/obj.versions/v_100", util.ExclusiveLock)
+	defer lockTable.ReleaseLock("/buckets/b/obj.versions/v_100", held)
+
+	m := &filer_pb.ObjectMutation{
+		Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
+		Directory: "/buckets/b",
+		Name:      "obj.versions",
+		Recompute: &filer_pb.Recompute{
+			ScanDir:     "/buckets/b/obj.versions",
+			Descending:  true,
+			NameToKey:   "latest-file",
+			DemoteKey:   "noncurrent-since",
+			DemoteValue: []byte("999"),
+		},
+	}
+	if _, err := server.applyObjectMutation(context.Background(), m, false, nil); err != nil {
+		t.Fatalf("applyObjectMutation: %v", err)
+	}
+
+	gotPtr, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions")
+	if err != nil {
+		t.Fatalf("find pointer: %v", err)
+	}
+	if got := string(gotPtr.Extended["latest-file"]); got != "v_200" {
+		t.Fatalf("pointer latest-file = %q, want v_200", got)
+	}
+	gotPrior, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions/v_100")
+	if err != nil {
+		t.Fatalf("find prior: %v", err)
+	}
+	if v, ok := gotPrior.Extended["noncurrent-since"]; ok {
+		t.Fatalf("locked prior version was rewritten with noncurrent-since %q", v)
+	}
+}
