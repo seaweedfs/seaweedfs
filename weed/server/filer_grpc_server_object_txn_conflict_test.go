@@ -1175,6 +1175,17 @@ func TestObjectDeleteOrPatchUnderARemoteMountKeepsItsPath(t *testing.T) {
 			if tc.call != "" && !slices.Contains(client.recorded(), tc.call) {
 				t.Fatalf("remote calls %v, want %q", client.recorded(), tc.call)
 			}
+			if tc.local {
+				base.mu.Lock()
+				_, stored := base.entries[string(p)]
+				base.mu.Unlock()
+				if stored {
+					t.Fatalf("%s is still stored", p)
+				}
+				if slices.Contains(client.recorded(), "delete origin/m/new.csv") {
+					t.Fatalf("remote calls %v, want no remote delete", client.recorded())
+				}
+			}
 		})
 	}
 }
