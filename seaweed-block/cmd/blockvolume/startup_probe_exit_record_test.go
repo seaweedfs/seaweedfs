@@ -58,7 +58,7 @@ func TestStartupProbeExitRecordChild(t *testing.T) {
 		"--master", os.Getenv("STARTUP_PROBE_MASTER"), "--server-id", "server-a",
 		"--volume-id", "volume-a", "--replica-id", "replica-a",
 		"--data-addr", "127.0.0.1:0", "--ctrl-addr", "127.0.0.1:0",
-		"--durable-root", os.Getenv("STARTUP_PROBE_ROOT"), "--durable-impl", "walstore-chunk",
+		"--durable-root", os.Getenv("STARTUP_PROBE_ROOT"), "--fault-marker-dir", os.Getenv("STARTUP_PROBE_ROOT") + "-faults", "--durable-impl", "walstore-chunk",
 		"--workspace-lease", "--chunk-filer", os.Getenv("STARTUP_PROBE_FILER"),
 		"--chunk-snapshot-schedule", "off",
 	})

@@ -566,123 +566,15 @@ func TestChunkCoverageInitializationRefusesActiveBaseBeforeWriting(t *testing.T)
 	}
 }
 
-// The legacy allocator sees only the unmarked slot's root. Its next candidate
-// may reuse pages named solely by the marked slot before it publishes a slot.
-func TestChunkCoverageHalfFenceReusedMapOpensTheIntactLegacySlot(t *testing.T) {
-	s, path := newMappedCheckpointStoreV3(t)
-	s.HoldExtentDrainUntilChunkLayer()
-	if _, err := s.Recover(); err != nil {
-		t.Fatal(err)
-	}
-	payload := make([]byte, 4096)
-	payload[0] = 0xa7
-	if _, err := s.Write(1, payload); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	writes := 0
-	s.v3.testBeforeSlotWrite = func() error {
-		writes++
-		if writes == 2 {
-			return errors.New("half fence")
-		}
-		return nil
-	}
-	if err := s.InitializeChunkCoverage(context.Background(), 7, func(chunk, _ uint64) (ChunkCoverageSeed, error) {
-		if chunk == 0 {
-			return ChunkCoverageSeed{Blocks: []uint64{1}}, nil
-		}
-		return ChunkCoverageSeed{}, nil
-	}, coverageNoPages); err == nil {
-		t.Fatal("half fence completed")
-	}
-	marked := s.v3.pub.current()
-	legacy := s.v3.pub.other
-	if marked.MapFormatID != mapFormatIDCoverage || legacy.ChunkStateFormat != 0 {
-		t.Fatal("control did not leave one marked and one legacy slot")
-	}
-	s.v3.testBeforeSlotWrite = nil
-	_ = s.Close()
-	// Use the unchanged format-1 allocator with exactly the slot/root the old
-	// decoder can see. Stop after preparing pages, before publishing its slot.
-	oldMap, prior, err := openChunkLSNMapV3(path+".chunkmap", legacy, 4)
-	if err != nil {
-		t.Fatal(err)
-	}
-	entries := prior.entries.all()
-	entries[0].Unknown = !entries[0].Unknown
-	_, err = oldMap.Prepare(prior.generation+1, prior.covered, entries, prior)
-	if err != nil {
-		oldMap.Close()
-		t.Fatal(err)
-	}
-	// Verify the modeled old allocation really destroyed the marked dependency,
-	// and that the unmarked slot's dependency is still independently readable.
-	if _, _, err := readChunkLSNMapV3(oldMap.fd, marked, 4); err == nil {
-		oldMap.Close()
-		t.Fatal("control did not reuse the marked map")
-	}
-	if _, _, err := readChunkLSNMapV3(oldMap.fd, legacy, 4); err != nil {
-		oldMap.Close()
-		t.Fatalf("legacy dependency damaged: %v", err)
-	}
-	if err := oldMap.Close(); err != nil {
-		t.Fatal(err)
-	}
-	var events []RecoveryEvent
-	next, err := openWALStoreV3WithOptions(path, true, WALStoreOptions{RecoveryEvent: func(event RecoveryEvent) { events = append(events, event) }})
-	if err != nil {
-		t.Fatalf("intact legacy slot could not reopen after half-fence page reuse: %v", err)
-	}
-	defer next.Close()
-	if len(events) != 1 || events[0].Kind != RecoveryHalfFenceFallback || events[0].DiscardedSlotGeneration != marked.SlotGen || events[0].SelectedSlotGeneration != legacy.SlotGen || next.ChunkMapStatsV3().HalfFenceFallbacks != 1 {
-		t.Fatalf("missing typed fallback receipt: events=%+v stats=%+v", events, next.ChunkMapStatsV3())
-	}
-	next.DisableAutoFlushForRecoveryTest()
-	next.HoldExtentDrainUntilChunkLayer()
-	if next.v3.pub.current().ChunkStateFormat != 0 {
-		t.Fatal("reused marked map was trusted")
-	}
-	if _, err := next.Recover(); err != nil {
-		t.Fatal(err)
-	}
-	got, err := next.Read(1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != string(payload) {
-		t.Fatal("legacy fallback lost acknowledged bytes")
-	}
-	if err := next.InitializeChunkCoverage(context.Background(), 7, func(chunk, _ uint64) (ChunkCoverageSeed, error) {
-		if chunk == 0 {
-			return ChunkCoverageSeed{Blocks: []uint64{1}}, nil
-		}
-		return ChunkCoverageSeed{}, nil
-	}, coverageNoPages); err != nil {
-		t.Fatalf("upgrade after fallback did not converge: %v", err)
-	}
-	if err := next.Close(); err != nil {
-		t.Fatal(err)
-	}
-	again, err := openWALStoreV3WithOptions(path, true, WALStoreOptions{RecoveryEvent: func(event RecoveryEvent) { events = append(events, event) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer again.Close()
-	again.DisableAutoFlushForRecoveryTest()
-	again.HoldExtentDrainUntilChunkLayer()
-	if len(events) != 1 || again.ChunkMapStatsV3().HalfFenceFallbacks != 0 {
-		t.Fatal("normal reopen reported another fallback")
-	}
-	if _, err := again.Recover(); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := again.Read(1); err != nil || string(got) != string(payload) {
-		t.Fatalf("completed upgrade lost acknowledged bytes: %v", err)
-	}
-}
+// RETIRED on enrolled stores:
+// TestChunkCoverageHalfFenceReusedMapOpensTheIntactLegacySlot modelled a
+// format-1 allocator that sees only the unmarked slot of a half-done
+// coverage fence. Under (D) every slot of an enrolled store carries the
+// cell bit, so the shipped v1.1.4 reader refuses BOTH slots and that
+// allocator never runs (TestShippedV114ReaderRefusesBothEnrolledSlots),
+// and an un-enrolled store is refused by the open rule. A half-done
+// format-1 upgrade on a pre-(D) store is refused by enrollment
+// (TestEnrollRefusesAHalfDoneChunkStateUpgrade).
 
 func TestChunkCoveragePreparedReaderRemainsImmutableAfterWrites(t *testing.T) {
 	s, _ := newMappedCheckpointStoreV3(t)
@@ -757,7 +649,7 @@ func TestChunkCoverageBothMarkedDamagedMapNeverFallsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	marked, other := s.v3.pub.current(), s.v3.pub.other
-	if marked.ChunkStateFormat == 0 || other.ChunkStateFormat == 0 || marked.MapRootLocator == other.MapRootLocator {
+	if !chunkStateChunk(marked.ChunkStateFormat) || !chunkStateChunk(other.ChunkStateFormat) || marked.MapRootLocator == other.MapRootLocator {
 		t.Fatal("control did not create two independent marked roots")
 	}
 	if err := s.Close(); err != nil {

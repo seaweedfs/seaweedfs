@@ -57,6 +57,24 @@ type WALStoreOptions struct {
 	ChunkBlocks uint32
 	// WMode is C (lagged) by default; A (strict) is an opt-in per volume.
 	WMode WMode
+	// FaultMarkerDir is the directory, on another filesystem than the store
+	// (the root filesystem), that holds the store's durable WAL fault marker.
+	// Empty disables the marker (tests and tools that never serve).
+	FaultMarkerDir string
+	// FailStop is called when the fault marker cannot be written: without it a
+	// restart would serve the failed pages from the page cache, so the process
+	// must stop. blockvolume exits; nil does nothing (tests).
+	FailStop func(error)
+	// unenrolledFactoryForTest lets ONE test fixture store bound to a
+	// metadata factory be created and opened without the (D) intent cell.
+	// Unexported: no caller outside this package can set it, and only
+	// _test.go helpers set it inside (TestFactorySeamIsSetOnlyInTests).
+	// Production never enrolls a factory store; with it false a factory
+	// create refuses with errIntentCellFactory before any file or callback.
+	unenrolledFactoryForTest bool
+	// createBoot carries the create path's ONE verified boot read into the
+	// cell it writes and the initial open (set only by the create path).
+	createBoot string
 }
 
 func bindBlockMetadata(f *os.File, sb *superblock, opts WALStoreOptions, creating, readonly bool) (BlockMetadata, int64, error) {

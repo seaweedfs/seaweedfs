@@ -158,6 +158,18 @@ func finishWorkspaceExit(out workspaceExit, finished <-chan int, deadline <-chan
 // latches its outcome; it must never do filesystem or stderr I/O under a lock.
 func reportWorkspaceExit(out workspaceExit) int { return out.code }
 
+// walFaultFailStop stops the process when a WAL fault marker or dirty mark
+// cannot be written: without the marker a restart would serve the failed
+// pages from the page cache. It latches 78 wal_fault through the typed exit
+// (the supervisor bounds the drain and writes the last-exit record); the
+// store has already refused the write or sync that failed. Safe under the
+// store's lock: choose does no I/O.
+func (e *processExit) walFaultFailStop(err error) {
+	e.choose(workspaceExit{code: exitWorkspaceSuperseded, reason: "wal_fault",
+		detail: "the WAL fault marker could not be written: check the fault marker directory's filesystem, then clear the WAL fault",
+		facts:  holderExitFacts{Cause: boundedExitCause(err.Error())}})
+}
+
 func (e *processExit) result(out workspaceExit) int {
 	e.choose(out)
 	return out.code
@@ -190,6 +202,24 @@ func durableOpenFatalExit(err error) (int, string) {
 	}
 	if errors.Is(err, durable.ErrLostStore) {
 		return exitWorkspaceSuperseded, "store_lost"
+	}
+	// A WAL fault: not restarted until an operator clears it (or, for the
+	// same-boot dirty mark, a host reboot).
+	if errors.Is(err, storage.ErrFaultMarked) {
+		return exitWorkspaceSuperseded, "wal_fault"
+	}
+	if errors.Is(err, storage.ErrWALUnclean) {
+		return exitWorkspaceSuperseded, "wal_unclean"
+	}
+	if errors.Is(err, storage.ErrFaultMarkerDirUnwritable) {
+		return exitWorkspaceSuperseded, "fault_marker_dir_unwritable"
+	}
+	// A held lock: retryable, so the start comes back once the holder ends.
+	if errors.Is(err, storage.ErrLockedByClear) {
+		return exitWorkspaceRetry, "lock_held_by_clear"
+	}
+	if errors.Is(err, storage.ErrWALStoreLocked) {
+		return exitWorkspaceRetry, "lock_held"
 	}
 	return 1, "storage_open_failed"
 }
@@ -399,6 +429,16 @@ func durableStartupFailure(err error, fallbackReason string) workspaceExit {
 		out.detail = lostStoreDetail
 	case "store_format_newer":
 		out.detail = "the local store was written by a newer version: run a newer binary"
+	case "wal_fault":
+		out.detail = "a write or flush of the WAL failed and the fault is recorded: check the disk, then clear the WAL fault (operator guide: Clearing a WAL fault) or move the volume"
+	case "wal_unclean":
+		out.detail = "the previous process stopped with unflushed writes in this boot: clear the WAL fault (operator guide: Clearing a WAL fault), or reboot the host"
+	case "fault_marker_dir_unwritable":
+		out.detail = "the WAL fault marker directory cannot be created or cannot take a durable file: fix it (--fault-marker-dir, default /var/lib/sw-block/faults) and restart"
+	case "lock_held_by_clear":
+		out.detail = "an operator clear of a WAL fault holds the volume: the unit restarts once it is done"
+	case "lock_held":
+		out.detail = "another process holds the volume's lock: the unit restarts once it is released"
 	}
 	return out
 }

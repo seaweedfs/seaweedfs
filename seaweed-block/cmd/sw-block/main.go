@@ -159,6 +159,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runOpsVolume(args[2:], stdout, stderr)
 	case "volume-unheld":
 		return runOpsVolumeUnheld(args[2:], stdout, stderr)
+	case "wal-clear-fault":
+		return runOpsWALClearFault(args[2:], stdout, stderr)
 	case "workspace":
 		return runOpsWorkspace(args[2:], stdout, stderr)
 	case "failover":

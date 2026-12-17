@@ -33,6 +33,10 @@ EnvironmentFile=/etc/sw-block/volumes/%i.env
 # per instance
 StateDirectory=sw-block-volume/%i
 StateDirectoryMode=0750
+# The WAL fault markers and dirty marks: on the root filesystem, apart from
+# the durable root; a store whose marker is there is not opened until an
+# operator clears the fault (sw-block ops wal-clear-fault).
+StateDirectory=sw-block/faults
 ExecStart=/usr/local/bin/blockvolume \
   --master=${SWB_MASTER_ADDR} \
   --server-id=${SWB_SERVER_ID} \
@@ -44,6 +48,7 @@ ExecStart=/usr/local/bin/blockvolume \
   --heartbeat-interval=${SWB_HEARTBEAT_INTERVAL} \
   --recover-timeout=${SWB_RECOVER_TIMEOUT} \
   --durable-root=${SWB_DURABLE_ROOT} \
+  --fault-marker-dir=/var/lib/sw-block/faults \
   --durable-impl=${SWB_DURABLE_IMPL} \
   --durable-blocks=${SWB_DURABLE_BLOCKS} \
   --durable-blocksize=${SWB_DURABLE_BLOCKSIZE} \

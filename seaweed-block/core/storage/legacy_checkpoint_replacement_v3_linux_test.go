@@ -38,15 +38,14 @@ func TestNativeReplacementCheckpointSIGKILL(t *testing.T) {
 				s.v3.pub.io.fsync = kill
 			}
 		case "slot_sync":
-			real := s.v3.pub.io.fsync
+			// The named destination-slot sync boundary of the bracketed
+			// publication (after the real fsync), not an fsync ordinal.
 			if os.Getenv(skipHookEnv) != phase {
-				s.v3.pub.io.fsync = func() error {
-					if err := real(); err != nil {
-						return err
-					}
-					return kill()
-				}
+				s.v3.pub.testSlotSyncErr = func(slotIDV3) error { return kill() }
 			}
+		case "slot_retired":
+			// After the intent's retirement is durable, before the ack.
+			s.v3.pub.testAfterRetireErr = func(slotIDV3) error { return kill() }
 		case "tail_publication":
 		default:
 			t.Fatal("unknown native checkpoint crash phase", phase)
@@ -60,7 +59,7 @@ func TestNativeReplacementCheckpointSIGKILL(t *testing.T) {
 		}
 		t.Fatal("flush returned without reaching crash hook", phase)
 	}
-	for _, phase := range []string{"extent_sync", "slot_pwrite", "slot_sync", "tail_publication"} {
+	for _, phase := range []string{"extent_sync", "slot_pwrite", "slot_sync", "slot_retired", "tail_publication"} {
 		t.Run(phase, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "volume")
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -78,8 +77,14 @@ func TestNativeReplacementCheckpointSIGKILL(t *testing.T) {
 			}
 			r.DisableAutoFlushForRecoveryTest()
 			t.Cleanup(func() { _ = r.Close() })
+			// (D): a kill at slot_sync leaves this boot's intent pending, so the
+			// same-boot reopen EXCLUDES the durable but never-retired
+			// destination and selects the other slot (checkpoint 0). Once the
+			// intent is durably retired (slot_retired, tail_publication) the
+			// destination is selected (checkpoint 1).
 			cp := r.CheckpointLSN()
-			if cp > 1 || (phase == "extent_sync" && cp != 0) || ((phase == "slot_sync" || phase == "tail_publication") && cp != 1) {
+			want := map[string]uint64{"extent_sync": 0, "slot_sync": 0, "slot_retired": 1, "tail_publication": 1}
+			if w, ok := want[phase]; cp > 1 || (ok && cp != w) {
 				t.Fatalf("%s checkpoint=%d", phase, cp)
 			}
 			if _, err := r.Recover(); err != nil {

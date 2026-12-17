@@ -29,6 +29,11 @@ EnvironmentFile=/etc/sw-block/blockvolume-ublk.env
 # Root-owned state, separate from every other unit's.
 StateDirectory=sw-block-volume-ublk
 StateDirectoryMode=0700
+# The WAL fault markers and dirty marks: on the root filesystem, apart from
+# the durable root; a store whose marker is there is not opened until an
+# operator clears the fault (sw-block ops wal-clear-fault).
+# Its own directory: the root-owned unit must not take over the shared one.
+StateDirectory=sw-block/faults-ublk
 ExecStart=/usr/local/bin/blockvolume \
   --master=${SWB_MASTER_ADDR} \
   --server-id=${SWB_SERVER_ID} \
@@ -40,6 +45,7 @@ ExecStart=/usr/local/bin/blockvolume \
   --heartbeat-interval=${SWB_HEARTBEAT_INTERVAL} \
   --recover-timeout=${SWB_RECOVER_TIMEOUT} \
   --durable-root=${SWB_DURABLE_ROOT} \
+  --fault-marker-dir=/var/lib/sw-block/faults-ublk \
   --durable-impl=${SWB_DURABLE_IMPL} \
   --durable-blocks=${SWB_DURABLE_BLOCKS} \
   --durable-blocksize=${SWB_DURABLE_BLOCKSIZE} \

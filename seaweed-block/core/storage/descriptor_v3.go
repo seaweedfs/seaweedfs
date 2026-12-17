@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sync"
@@ -42,6 +43,11 @@ var (
 // fsync error (DESIGN 5): the v2 leaf does not latch pwrite errors, so the
 // v3 publisher does it itself.
 type descriptorIOV3 struct {
+	// writeCell writes the (D) intent cell's page and fsyncCell syncs the
+	// store file after it (nil writeCell: the store has no cell path, e.g. a
+	// test publisher).
+	writeCell func(b []byte) error
+	fsyncCell func() error
 	writeSlot func(off int64, b []byte) error
 	readSlot  func(off int64, b []byte) error
 	fsync     func() error
@@ -86,6 +92,28 @@ type descriptorPublisherV3 struct {
 	// trace, when set by a test, records lock acquisitions and releases
 	// in order (the section 11 item 9 lock recorder).
 	trace func(event string)
+
+	// (D) intent cell: on an enrolled store every
+	// publication is bracketed by an intent and a retirement in the one
+	// cell. cellSeq is the cell's last sequence, snapshotted at open (the
+	// writer's own cursor, never reread); cellUUID/cellBoot fill the records.
+	cellSeq  uint64
+	cellUUID string
+	cellBoot string
+	// cellHeadPending: the open found a pending intent of THIS boot, so its
+	// destination is uncertain (excluded when it decoded). It is its own
+	// state, apart from the chosen slot: no writer is bound and no write is
+	// admitted until a bracketed publication INTO that destination has
+	// durably retired its intent (HeadStart -> Complete). Cleared only at
+	// that retirement.
+	cellHeadPending bool
+	cellHeadDst     slotIDV3
+	// Per-store test seams (nil in production): testSlotSyncErr fails the
+	// named destination-slot sync of a bracketed publication (after the real
+	// fsync); testAfterRetireErr fails after the retirement is durable and
+	// before the publication is acknowledged.
+	testSlotSyncErr    func(dst slotIDV3) error
+	testAfterRetireErr func(dst slotIDV3) error
 }
 
 func newDescriptorPublisherV3(cur descriptorV3, curSlot slotIDV3, other *descriptorV3, io descriptorIOV3) *descriptorPublisherV3 {
@@ -227,6 +255,14 @@ func (p *descriptorPublisherV3) publishLockedCoreV3(mutate func(next *descriptor
 		target, off = slotA, slotAOffsetV3
 	}
 	buf := next.encode()
+	// (D) PubBegin: on an enrolled store, the intent naming this destination
+	// is written and synced BEFORE the slot write.
+	bracket := next.ChunkStateFormat&chunkStateCellBit != 0 && p.io.writeCell != nil
+	if bracket {
+		if err := p.cellStepLocked(next, cellRecord{Kind: "intent", Dst: int(target), Q: p.cellSeq + 1, CV: sha256.Sum256(buf)}); err != nil {
+			return descriptorV3{}, err
+		}
+	}
 	wrote := false
 	err = p.io.syncFile(func() error {
 		p.note("hold fileSyncMu")
@@ -239,7 +275,15 @@ func (p *descriptorPublisherV3) publishLockedCoreV3(mutate func(next *descriptor
 			p.io.latch(fmt.Errorf("%w: %w", ErrDescriptorPublishUncertain, werr))
 		}
 		return werr
-	}, p.io.fsync)
+	}, func() error {
+		if err := p.io.fsync(); err != nil {
+			return err
+		}
+		if h := p.testSlotSyncErr; h != nil && bracket {
+			return h(target)
+		}
+		return nil
+	})
 	if err != nil {
 		if wrote {
 			// The slot write or its fsync failed: the fallback slot may hold
@@ -256,6 +300,29 @@ func (p *descriptorPublisherV3) publishLockedCoreV3(mutate func(next *descriptor
 			return descriptorV3{}, p.failed
 		}
 		return descriptorV3{}, err // refused before any I/O (a latched fault)
+	}
+	// (D) PubRetire: the retirement of that intent, its own write and sync
+	// into the same cell, before the publication is acknowledged.
+	if bracket {
+		if err := p.cellStepLocked(next, cellRecord{Kind: "none", Dst: int(target), Q: p.cellSeq + 1}); err != nil {
+			return descriptorV3{}, err
+		}
+		// The intent naming this destination is durably retired: a pending
+		// head into the excluded destination is complete.
+		if p.cellHeadPending && target == p.cellHeadDst {
+			p.cellHeadPending = false
+		}
+		if h := p.testAfterRetireErr; h != nil {
+			if err := h(target); err != nil {
+				uncertain := next
+				p.uncertain = &uncertain
+				p.failed = fmt.Errorf("%w: %w", ErrDescriptorPublishUncertain, err)
+				if p.io.latch != nil {
+					p.io.latch(p.failed)
+				}
+				return descriptorV3{}, p.failed
+			}
+		}
 	}
 	// Success boundary: a fault latched by another path while this
 	// publication was in flight still refuses it (#172). The slot write and
@@ -306,8 +373,13 @@ func checkCountersV3(d *descriptorV3) error {
 func mergeDescriptorV3(cur, next *descriptorV3) error { return mergeDescriptorV3Mode(cur, next, false) }
 
 func mergeDescriptorV3Mode(cur, next *descriptorV3, reset bool) error {
-	if next.ChunkStateFormat < cur.ChunkStateFormat || next.LocalWorkEpoch < cur.LocalWorkEpoch {
+	// The chunk-state field is bits (bit0 chunk, bit1 cell): no transition
+	// clears one, whatever the numeric order (1 -> 2 clears bit0).
+	if cur.ChunkStateFormat&^next.ChunkStateFormat != 0 || next.LocalWorkEpoch < cur.LocalWorkEpoch {
 		return fmt.Errorf("%w: chunk-state format or epoch moved backwards", errDescriptorTransition)
+	}
+	if next.ClearGeneration < cur.ClearGeneration {
+		return fmt.Errorf("%w: the identity generation moved backwards (%d -> %d)", errDescriptorTransition, cur.ClearGeneration, next.ClearGeneration)
 	}
 	if next.ImplKind != cur.ImplKind || next.ImplVersion != cur.ImplVersion || next.UUID != cur.UUID ||
 		next.CreatedAt != cur.CreatedAt || !sameGeometryV3(*cur, *next) {
@@ -439,4 +511,54 @@ func (p *descriptorPublisherV3) rolloverIfPinned() (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// cellStepLocked writes one record into the (D) intent cell and syncs the
+// store file. A failure is a publication failure: the cell (and so the
+// slot it guards) is uncertain, the store latches, and nothing is
+// acknowledged until reopen.
+func (p *descriptorPublisherV3) cellStepLocked(next descriptorV3, rec cellRecord) error {
+	rec.UUID, rec.Boot = p.cellUUID, p.cellBoot
+	b, err := encodeIntentCell(rec)
+	if err != nil {
+		return err
+	}
+	ev := "cell-write-none"
+	if rec.Kind == "intent" {
+		ev = "cell-write-intent"
+	}
+	err = p.io.syncFile(func() error {
+		if h := descIOEventForTest; h != nil {
+			if rec.Kind == "intent" {
+				h(ev, rec.Dst)
+			} else {
+				h(ev, -1)
+			}
+		}
+		return p.io.writeCell(b)
+	}, func() error {
+		if err := p.io.fsyncCell(); err != nil {
+			return err
+		}
+		if h := intentCellSyncErrForTest; h != nil {
+			if err := h(rec.Kind); err != nil {
+				return err
+			}
+		}
+		if h := descIOEventForTest; h != nil {
+			h("cell-sync", -1)
+		}
+		return nil
+	})
+	if err != nil {
+		uncertain := next
+		p.uncertain = &uncertain
+		p.failed = fmt.Errorf("%w: intent cell: %w", ErrDescriptorPublishUncertain, err)
+		if p.io.latch != nil {
+			p.io.latch(p.failed)
+		}
+		return p.failed
+	}
+	p.cellSeq = rec.Q
+	return nil
 }

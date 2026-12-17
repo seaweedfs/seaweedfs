@@ -36,7 +36,7 @@ func recordingOptions(h *recordingMetadata, version uint32) WALStoreOptions {
 		h.file = f
 		h.end = l.ExtentEnd
 		return BlockMetadataBinding{ImplVersion: version, AppendedBytes: 1, Hook: h}, nil
-	}}
+	}, unenrolledFactoryForTest: true} // the factory hook only: no evidence for the intent-cell rules
 }
 func metadataStore(t *testing.T, h *recordingMetadata) (*WALStore, string) {
 	t.Helper()

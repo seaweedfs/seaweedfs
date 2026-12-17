@@ -652,6 +652,73 @@ off or unreachable (derived as above): its reads and writes block (processes in 
 touch the volume time out), then fail. Recovery is by recreating the pod, which stages the volume again on the
 current primary ([operations](operations-v1.md)). The CSI node passing the settings above is planned for a later release.
 
+## Clearing a WAL fault
+
+`blockvolume` refuses to serve a volume whose write-ahead log (WAL) may hold writes that are not durable.
+
+> **Proposed.** The command, its flags, the log reasons and the service behaviour in this section are proposed. They
+> will be confirmed by the implementation and its process tests.
+
+**The two refusals.** Under the shipped systemd units, both exit 78 and the unit does not restart:
+
+| Log line | Meaning | What ends it |
+|---|---|---|
+| `blockvolume: exiting status=78 reason=wal_fault cure="..."` | A write or flush of the WAL failed, and the fault marker is recorded. Writes the guest saw complete may not be durable. | Only an operator clear. A reboot does not. |
+| `blockvolume: exiting status=78 reason=wal_unclean cure="..."` | The previous `blockvolume` of this volume stopped without a completed flush, and the host has not rebooted since. The page cache may hold writes that are not on the disk. | A host reboot (normal recovery then runs, and refuses if a fault marker exists), or an operator clear. |
+
+A clean stop whose final flush completed needs no clear. For `wal_fault`, check the disk first (`dmesg`, the
+device's error counters). Clear only on a disk you trust; otherwise [move the volume](#when-a-host-is-lost) off this
+host.
+
+**Steps** (single-replica volume, on the volume's host):
+
+1. Detach every user of the volume, and verify it. The guest sees the clear as a crash.
+   - Standalone: on every host attached to the volume, unmount it, then detach it (`nvme disconnect -n <NQN>`, or
+     `iscsiadm -m node -T <IQN> --logout`). Verify that `nvme list-subsys` or `iscsiadm -m session` no longer shows
+     the target.
+   - Kubernetes: scale the workload that uses the volume's claim to zero. A pod that has disappeared is not enough:
+     on the node, verify that the volume is unstaged. Nothing may be mounted at its staging path (`findmnt`), and the
+     node may hold no session to its target (`nvme list-subsys`, `iscsiadm -m session`).
+2. Stop the volume's holder and keep it from starting until the clear has succeeded. A non-`active` state alone can
+   still mean starting or stopping.
+   - systemd: stop the unit (`systemctl stop sw-blockvolume`), and check that `systemctl is-active sw-blockvolume`
+     prints `inactive` or `failed` and that no `blockvolume` process for the volume remains (`pgrep -a blockvolume`).
+     This proves only that it is stopped now. **Pending:** there is no tested way yet to keep the installed unit
+     from being started again until the clear has succeeded. Do not proceed to the clear until you have verified
+     that the holder cannot restart while the clear is in progress.
+   - Kubernetes: **pending.** The `blockvolume` pod is created by the blockmaster launcher, and how to hold the launcher
+     from recreating it is not yet documented. Do not clear a Kubernetes volume until it is.
+3. Run the clear with the volume's settings:
+
+   ```bash
+   sudo -u sw-block sw-block wal clear-fault --volume <id> \
+     --durable-root /var/lib/sw-block-volume --fault-marker-dir /var/lib/sw-block-faults
+   ```
+
+   - The clear refuses while a `blockvolume` holds the volume.
+   - With nothing to clear, it changes nothing and says so.
+   - Otherwise it excludes the stale cache, keeps the durable state that recovery validates, and drops writes that
+     never became durable. It then moves the volume to a new target name and device identity, prints the new name,
+     and removes the marker.
+   - Go on only after the clear reports success (exit status 0, and the line with the new name). If it fails or is
+     interrupted, leave the volume stopped. Do not start it: the recovery from an interrupted clear is documented
+     with the implementation. A disk error during the clear records the fault again.
+4. Start `blockvolume` (`systemctl start sw-blockvolume`). It serves under the new name.
+5. Check the filesystem before anything mounts the volume again, as after a crash.
+   - Standalone: connect to the printed name, then run the filesystem check on the device while it is not mounted
+     (for example `fsck`), then mount it. For NVMe/TCP the connect is
+     `nvme connect -t tcp -a <addr> -s <port> -n <new NQN>`; for iSCSI it is `iscsiadm` discovery, then a login to
+     the new IQN.
+   - Kubernetes: **pending.** There is no tested way yet to check the filesystem unmounted before the workload is
+     scaled up, and the CSI node plugin mounts the volume when it stages it under the new name.
+
+**Why the name changes.** A host that stayed attached through the clear still expects the writes it saw complete.
+The new name and device identity keep it from reconnecting to the cleared volume under the old name.
+
+**Known exception:** on NVMe/TCP with Linux native multipath on, a flush in flight when the target stopped was
+reported successful before any reconnect in our tests (see the known issues of this release). iSCSI returned an
+error in the same test.
+
 ## A volume waiting for blockmaster
 
 A `blockvolume` that cannot get its lease from blockmaster waits inside its process: the unit stays **active**

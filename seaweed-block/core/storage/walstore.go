@@ -62,7 +62,18 @@ type WALStore struct {
 
 	path string
 	fd   *os.File
-	sb   *superblock
+	// faultMarkerDir and failStop: the durable WAL fault marker
+	// (wal_fault_marker.go).
+	faultMarkerDir string
+	failStop       func(error)
+	// storeUUIDHex is the descriptor UUID, captured at open for the fault
+	// record: recording a fault must not take descMu (a slot fsync fails
+	// inside a publication that holds it).
+	storeUUIDHex  string
+	dirtyMarked   bool         // the dirty mark is on disk (guarded by mu)
+	recoveredUp   bool         // a Recover completed successfully on this open (guarded by mu)
+	syncsInFlight atomic.Int64 // Syncs between their target capture and their return
+	sb            *superblock
 
 	dm        *dirtyMap
 	committer *GroupCommitter
@@ -177,12 +188,13 @@ type WALStore struct {
 	testAfterAdmit func()
 	// testBeforeFileSync, when set, runs in syncFile just before fileSyncMu
 	// is taken. Tests only.
-	testBeforeFileSync   func()
-	testBeforeSyncCache  func()       // before a store Sync's file sync (syncWithPhases); tests only
-	testSyncCacheFault   func() error // after it: a non-nil error fails that Sync (nothing latched); tests only
-	testBeforeFenceWrite func() error // before each fence slice's zero writes (an error fails the write); tests only
-	testBeforeFenceFsync func() error // before each fence slice's fsync (an error fails the fsync); tests only
-	testAfterFenceFsync  func()       // after each fence slice's fsync returns; tests only
+	testBeforeFileSync    func()
+	testBeforeSyncCache   func()             // before a store Sync's file sync (syncWithPhases); tests only
+	testSyncCacheFault    func() error       // after it: a non-nil error fails that Sync (nothing latched); tests only
+	testBeforeFenceWrite  func() error       // before each fence slice's zero writes (an error fails the write); tests only
+	testFenceSliceWritten func(off, n int64) // a fence slice's write returned success (before its fsync)
+	testBeforeFenceFsync  func() error       // before each fence slice's fsync (an error fails the fsync); tests only
+	testAfterFenceFsync   func()             // after each fence slice's fsync returns; tests only
 
 	// A cut's hold on new flusher extent writes (holdExtentWrites): extentGate
 	// serializes the hold with extent-write admission, extentHeld says it is
@@ -224,6 +236,9 @@ func CreateWALStoreWithOptions(path string, numBlocks uint32, blockSize int, opt
 	if err := geometry.ValidateVolumeSize(uint64(numBlocks) * uint64(blockSize)); err != nil {
 		return nil, err
 	}
+	if err := prepareFaultMarkerDir(opts.FaultMarkerDir); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -241,6 +256,9 @@ func OpenWALStore(path string) (*WALStore, error) {
 }
 
 func OpenWALStoreWithOptions(path string, opts WALStoreOptions) (*WALStore, error) {
+	if err := prepareFaultMarkerDir(opts.FaultMarkerDir); err != nil {
+		return nil, err
+	}
 	return openWALStoreV3WithOptions(path, true, opts)
 }
 
@@ -497,7 +515,20 @@ func (s *WALStore) RecoverContext(ctx context.Context) (frontier uint64, err err
 	// before s.mu is released, so no read sees recovered bytes first.
 	defer s.noteChunkRecovery()
 
-	return s.recoverV3(ctx)
+	// The start's dirty mark (DirtyAtStart): before the replay sync, so a crash
+	// or a failed write during recovery still refuses a same-boot restart.
+	if err := s.ensureDirtyMarkLocked(true); err != nil {
+		return 0, err
+	}
+	s.recoveredUp = false
+	frontier, err = s.recoverV3(ctx)
+	if err == nil {
+		s.recoveredUp = true
+		if s.syncedLSN >= s.walHead {
+			s.clearDirtyMarkLocked()
+		}
+	}
+	return frontier, err
 
 }
 
@@ -657,6 +688,10 @@ func (s *WALStore) writeCaptured(ctx context.Context, deadline time.Time, lba ui
 		s.mu.Unlock()
 		return 0, err
 	}
+	if err := s.ensureDirtyMarkLocked(false); err != nil {
+		s.mu.Unlock()
+		return 0, err
+	}
 	lsn := s.nextLSN
 
 	appendStart := time.Now()
@@ -761,6 +796,10 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 		return nil, err
 	}
 	if err := s.writeBudgetError(ctx, deadline, nil); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
+	if err := s.ensureDirtyMarkLocked(false); err != nil {
 		s.mu.Unlock()
 		return nil, err
 	}
@@ -908,7 +947,13 @@ func (s *WALStore) readExtentBlock(lba uint32) ([]byte, error) {
 // becomes crash-survivable only when a Sync that covers its LSN
 // returns nil. Group commit batches concurrent Sync callers into one
 // fsync.
-func (s *WALStore) Sync() (uint64, error) { return s.syncWithPhases(nil) }
+func (s *WALStore) Sync() (uint64, error) {
+	lsn, err := s.syncWithPhases(nil)
+	if h := descIOEventForTest; h != nil && err == nil {
+		h("ack", -1)
+	}
+	return lsn, err
+}
 
 // Optional capture telemetry leaves the ordinary Sync contract and lock order
 // unchanged. Only the requesting goroutine updates these nested phase costs.
@@ -936,6 +981,8 @@ func (s *WALStore) syncWithPhases(phases *SyncPhaseStats) (uint64, error) {
 		return 0, err
 	}
 	targetHead := s.walHead
+	s.syncsInFlight.Add(1)
+	defer s.syncsInFlight.Add(-1)
 
 	var targetGen uint64
 
@@ -1016,6 +1063,11 @@ func (s *WALStore) syncWithPhases(phases *SyncPhaseStats) (uint64, error) {
 
 	if targetHead > s.syncedLSN {
 		s.syncedLSN = targetHead
+	}
+	// The dirty mark goes once synced reaches the head and no other Sync is
+	// in flight; s.mu is held, so no append can slip in before the unlink.
+	if s.syncedLSN >= s.walHead && s.syncsInFlight.Load() == 1 {
+		s.clearDirtyMarkLocked()
 	}
 	frontier := s.syncedLSN
 	s.mu.Unlock()
@@ -1366,6 +1418,12 @@ func (s *WALStore) Close() (err error) {
 		s.mu.Unlock()
 		return nil
 	}
+	// A clean close removes the dirty mark: only after a completed,
+	// successful recovery (before it the frontiers are not initialized and
+	// read as synced = head), with synced at the head and no sticky fault.
+	if s.recoveredUp && s.syncedLSN >= s.walHead && s.stickyIOFault() == nil {
+		s.clearDirtyMarkLocked()
+	}
 	s.closed = true
 	s.mu.Unlock()
 
@@ -1527,6 +1585,9 @@ func (s *WALStore) noteFsyncFailure(err error) error {
 		fmt.Errorf("%w: %w", ErrFsyncFailed, err),
 		"fsync failed; the open store refuses further Syncs, writes and checkpoints",
 	))
+	// Fenced in memory above; the marker is durable before the error is
+	// reported (the marker is persisted before the report).
+	s.recordFault(err)
 	return err
 }
 

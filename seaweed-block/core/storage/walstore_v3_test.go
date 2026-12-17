@@ -3,9 +3,11 @@ package storage
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -681,6 +683,43 @@ func TestWALStoreV3SameOpenRecoverResetsTheAcknowledgedFrontier(t *testing.T) {
 
 // A scan failure under an installing descriptor keeps the
 // typed not-ready outcome and leaves the file unchanged.
+// A truncated ENROLLED store lost its cell page with the WAL: the cell
+// refusal wins (operator recovery, no re-enroll advice), and the refused
+// open changes nothing.
+func TestWALStoreV3InstallingTruncatedStoreRefusesForTheOperator(t *testing.T) {
+	s, path := newStoreV3(t, WModeLagged)
+	if _, err := s.v3.pub.publish(nil, nil, func(n *descriptorV3) error {
+		n.BaseState, n.BaseLSN = BaseInstalling, 0
+		n.BaseCursor = n.RetainedHead
+		n.BaseInstallID[0] = 7
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	crashRecoveryHardeningStore(t, s)
+	if err := os.Truncate(path, walOffsetV3+100); err != nil { // the WAL region and the cell page are gone
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = reopenV3(t, path)
+	if !errors.Is(err, ErrDescriptorIntentLost) || errors.Is(err, ErrDescriptorIntentAbsent) || strings.Contains(err.Error(), "enroll it after a fresh boot") {
+		t.Fatalf("truncated enrolled store: err = %v, want ErrDescriptorIntentLost without the re-enroll advice", err)
+	}
+	after, err2 := os.ReadFile(path)
+	if err2 != nil {
+		t.Fatal(err2)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("a refused open changed the file")
+	}
+}
+
+// The installing scan's read fails (a short read) with the file and its cell
+// intact: the typed not-ready outcome, never labelled install damage, and
+// the refused recovery changes nothing.
 func TestWALStoreV3InstallingScanErrorIsTypedNotReady(t *testing.T) {
 	s, path := newStoreV3(t, WModeLagged)
 	if _, err := s.v3.pub.publish(nil, nil, func(n *descriptorV3) error {
@@ -692,14 +731,22 @@ func TestWALStoreV3InstallingScanErrorIsTypedNotReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	crashRecoveryHardeningStore(t, s)
-	if err := os.Truncate(path, walOffsetV3+100); err != nil { // the WAL region is now short
-		t.Fatal(err)
-	}
 	before, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = reopenV3(t, path)
+	r, err := openUnmappedWALStoreV3ForTest(path)
+	if err != nil {
+		t.Fatalf("open with the cell intact: %v", err)
+	}
+	r.DisableAutoFlushForRecoveryTest()
+	hits := 0
+	r.v3.testScanErr = func() error { hits++; return io.ErrUnexpectedEOF }
+	_, err = r.Recover()
+	crashRecoveryHardeningStore(t, r)
+	if hits != 1 {
+		t.Fatalf("the injected scan read ran %d times, want 1", hits)
+	}
 	if !errors.Is(err, ErrBaseIncomplete) || errors.Is(err, ErrInstallSuffixDamaged) {
 		t.Fatalf("installing scan error: err = %v, want ErrBaseIncomplete (not labelled damaged)", err)
 	}

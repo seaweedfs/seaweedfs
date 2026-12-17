@@ -31,7 +31,8 @@ func TestChunkStateUpgradeFencesBothSlotsBeforeCompletion(t *testing.T) {
 		if _, err := s.fd.ReadAt(raw, off); err != nil {
 			t.Fatal(err)
 		}
-		if binary.LittleEndian.Uint16(raw[306:308]) != 1 || binary.LittleEndian.Uint64(raw[312:320]) != 7 {
+		// The chunk marker is bit0 of the field (bit1 is the intent cell).
+		if binary.LittleEndian.Uint16(raw[306:308])&chunkStateChunkBit == 0 || binary.LittleEndian.Uint64(raw[312:320]) != 7 {
 			t.Fatalf("slot at %d does not fence the old reader at local-work epoch 7", off)
 		}
 		if got, want := binary.LittleEndian.Uint32(raw[slotCRCOffsetV3:]), crc32.Checksum(raw[:slotCRCOffsetV3], crc32cTable); got != want {
@@ -195,7 +196,7 @@ func TestChunkStateUpgradeOldReaderPublicationRestartsTheFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer next.Close()
-	if d := next.v3.pub.current(); d.ChunkStateFormat != 0 || d.LocalWorkEpoch != 0 {
+	if d := next.v3.pub.current(); chunkStateChunk(d.ChunkStateFormat) || d.LocalWorkEpoch != 0 {
 		t.Fatal("new reader trusted the marker erased by an old publication")
 	}
 	// The page owner must rebuild from legacy presence before calling the
@@ -212,8 +213,14 @@ func TestChunkStateUpgradeOldReaderPublicationRestartsTheFence(t *testing.T) {
 
 func TestChunkStateUpgradeReopenedCachedPairNeedsFreshSync(t *testing.T) {
 	s, path := newMappedCheckpointStoreV3(t)
+	// io.fsync is the SLOT sync only: the (D) intent and retirement syncs go
+	// through io.fsyncCell. So syncs == 2 is the destination-slot sync of the
+	// upgrade's second publication, not a raw fsync ordinal.
 	originalSync := s.v3.pub.io.fsync
 	syncs := 0
+	cellSyncs := 0
+	originalCellSync := s.v3.pub.io.fsyncCell
+	s.v3.pub.io.fsyncCell = func() error { cellSyncs++; return originalCellSync() }
 	s.v3.pub.io.fsync = func() error {
 		syncs++
 		if syncs == 2 {
@@ -224,6 +231,35 @@ func TestChunkStateUpgradeReopenedCachedPairNeedsFreshSync(t *testing.T) {
 	if err := s.FenceChunkStateUpgrade(7); !errors.Is(err, ErrDescriptorPublishUncertain) {
 		t.Fatalf("second-sync failure completed: %v", err)
 	}
+	if syncs != 2 || cellSyncs == 0 {
+		t.Fatalf("the failure did not hit the second publication's slot sync under a bracket: slot syncs %d, cell syncs %d", syncs, cellSyncs)
+	}
+	// Before the reopen: the pending current-boot intent names the
+	// destination, and that destination's cached image is readable (fenced).
+	d0 := s.v3.pub.current()
+	cellOff, err := cellOffsetFor(d0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := readIntentCellPage(s.fd, cellOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, st, err := decodeIntentCell(page, d0.UUID)
+	if err != nil || st != cellValid || intent.Kind != "intent" {
+		t.Fatalf("no pending intent after the failed slot sync: %+v state %v (%v)", intent, st, err)
+	}
+	dstOff := int64(slotAOffsetV3)
+	if slotIDV3(intent.Dst) == slotB {
+		dstOff = slotBOffsetV3
+	}
+	cached := make([]byte, slotSizeV3)
+	if _, err := s.fd.ReadAt(cached, dstOff); err != nil {
+		t.Fatal(err)
+	}
+	if cd, err := decodeSlotV3(cached, ossSlotImplAcceptor); err != nil || !chunkStateSlotMatches(cd, 7) {
+		t.Fatalf("the cached destination candidate is not readable as the fenced image: %v", err)
+	}
 	crashStore(t, s) // process-only close; deliberately retain the OS cache
 	next, err := openWALStoreV3MapInternalForTest(path, true)
 	if err != nil {
@@ -232,8 +268,15 @@ func TestChunkStateUpgradeReopenedCachedPairNeedsFreshSync(t *testing.T) {
 	next.DisableAutoFlushForRecoveryTest()
 	t.Cleanup(func() { next.Close() })
 	p := next.v3.pub
-	if !p.otherValid || !chunkStateSlotMatches(p.cur, 7) || !chunkStateSlotMatches(p.other, 7) {
-		t.Fatal("control did not retain both newly written slot images")
+	// (D) the failed second publication left a CURRENT-BOOT intent naming
+	// its slot, so the same-boot reopen excludes that cached, never-synced
+	// image (Untrusted) instead of retaining it: a stronger form of "a cached
+	// pair is not trusted without a fresh sync".
+	if p.otherValid || !chunkStateSlotMatches(p.cur, 7) {
+		t.Fatalf("the reopen kept the pending intent's slot (otherValid %v) or lost the durable fenced slot", p.otherValid)
+	}
+	if p.curSlot == slotIDV3(intent.Dst) {
+		t.Fatalf("the reopen selected the intent's destination slot %d instead of excluding it", intent.Dst)
 	}
 	calls := 0
 	realSync := p.io.fsync
@@ -255,12 +298,29 @@ func TestChunkStateUpgradeReopenedCachedPairNeedsFreshSync(t *testing.T) {
 	calls = 0
 	original := final.v3.pub.io.fsync
 	final.v3.pub.io.fsync = func() error { calls++; return original() }
-	before := final.v3.pub.current().SlotGen
+	// The excluded slot is republished through a fresh, synced publication
+	// (one slot fsync), so the pair completes at a new generation.
 	if err := final.FenceChunkStateUpgrade(7); err != nil || calls != 1 {
 		t.Fatalf("fresh confirmation did not complete: calls=%d err=%v", calls, err)
 	}
-	if final.v3.pub.current().SlotGen != before {
-		t.Fatal("confirmation changed descriptor generation")
+	if p := final.v3.pub; !p.otherValid || !chunkStateSlotMatches(p.cur, 7) || !chunkStateSlotMatches(p.other, 7) {
+		t.Fatal("the completed upgrade does not hold both fenced slots")
+	}
+	// The format-1 paired confirmation survives the exclusion: bit0 is
+	// durable in BOTH slots on disk, each slot decoding valid.
+	// Close first: Windows refuses a read of a file the store holds locked.
+	if err := final.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, off := range []int{slotAOffsetV3, slotBOffsetV3} {
+		d, err := decodeSlotV3(raw[off:off+slotSizeV3], ossSlotImplAcceptor)
+		if err != nil || d.ChunkStateFormat&chunkStateChunkBit == 0 {
+			t.Fatalf("the slot at %d is not a durable format-1 image after completion: format %d err %v", off, d.ChunkStateFormat, err)
+		}
 	}
 }
 

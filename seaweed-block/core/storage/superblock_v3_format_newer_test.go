@@ -68,7 +68,7 @@ func fileSum(t *testing.T, path string) [32]byte {
 func TestANewerStoreFormatIsRefusedTypedAndUntouched(t *testing.T) {
 	t.Run("both slots newer", func(t *testing.T) {
 		path, side := formatNewerStore(t, func(_ int, d *descriptorV3) {
-			d.ChunkStateFormat, d.LocalWorkEpoch = 2, 1
+			d.ChunkStateFormat, d.LocalWorkEpoch = 4, 1 // bit2: a bit this binary does not know (bits 0-1 are known)
 		})
 		before := fileSum(t, path)
 		s, err := OpenWALStore(path)
@@ -88,7 +88,7 @@ func TestANewerStoreFormatIsRefusedTypedAndUntouched(t *testing.T) {
 	t.Run("half-fence opens on the known slot", func(t *testing.T) {
 		path, _ := formatNewerStore(t, func(slot int, d *descriptorV3) {
 			if slot == 0 {
-				d.ChunkStateFormat, d.LocalWorkEpoch = 2, 1
+				d.ChunkStateFormat, d.LocalWorkEpoch = 4, 1 // bit2: a bit this binary does not know (bits 0-1 are known)
 			}
 		})
 		s, err := OpenWALStore(path)

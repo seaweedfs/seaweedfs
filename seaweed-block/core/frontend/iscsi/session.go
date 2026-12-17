@@ -156,6 +156,7 @@ func (s *Session) serve(ctx context.Context) error {
 		s.backend = backend
 		hcfg := s.hcfg
 		hcfg.Backend = backend
+		hcfg.TargetName = s.negResult.TargetName
 		s.handler = NewSCSIHandler(hcfg)
 	}
 	// Phase 3: Full-Feature dispatch loop.

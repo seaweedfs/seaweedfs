@@ -145,7 +145,7 @@ func (s *WALStore) InitializeChunkCoverage(ctx context.Context, epoch uint64, se
 		s.mu.RUnlock()
 		return err
 	}
-	if current.ChunkStateFormat != 0 {
+	if chunkStateChunk(current.ChunkStateFormat) {
 		if current.LocalWorkEpoch != epoch {
 			s.mu.RUnlock()
 			return &ChunkCoverageEpochMismatchError{StoredEpoch: current.LocalWorkEpoch, RequestedEpoch: epoch}
@@ -245,7 +245,11 @@ func (s *WALStore) InitializeChunkCoverage(ctx context.Context, epoch uint64, se
 		prepared.abandonV3()
 		return mapCoverageRefusal("coverage_initialization_changed")
 	}
-	_, err = v.pub.publishMapV3(nil, nil, prepared, func(d *descriptorV3) error { d.ChunkStateFormat = 1; d.LocalWorkEpoch = epoch; return nil })
+	_, err = v.pub.publishMapV3(nil, nil, prepared, func(d *descriptorV3) error {
+		d.ChunkStateFormat |= chunkStateChunkBit
+		d.LocalWorkEpoch = epoch
+		return nil
+	})
 	if err != nil {
 		return err
 	}
