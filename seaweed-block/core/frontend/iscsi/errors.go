@@ -46,6 +46,9 @@ const (
 	// and 0x26/00).
 	ASCParameterListLengthError uint8 = 0x1a
 	ASCInvalidFieldInParamList  uint8 = 0x26
+	// ASCSavingParamsNotSupported refuses a request to save mode
+	// pages, which this target cannot store (SPC-5 Annex F, 0x39/00).
+	ASCSavingParamsNotSupported uint8 = 0x39
 
 	// Stale primary: 0x04 / 0x0A = "LOGICAL UNIT NOT READY,
 	// ASYMMETRIC ACCESS STATE TRANSITION" (SPC-5 Annex F). This

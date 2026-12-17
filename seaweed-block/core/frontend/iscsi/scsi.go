@@ -624,8 +624,8 @@ func (h *SCSIHandler) readCapacity16(cdb [16]byte) SCSIResult {
 // Batch 10.5: MODE_SENSE(6) / MODE_SENSE(10). Build minimal mode
 // page data for pages 0x08 (Caching) and 0x0A (Control); 0x3F
 // returns all. Other pages produce an empty mode page set,
-// matching V2. No mode_select persistence (MODE_SELECT is no-op
-// Good). The header shape differs between 6-byte and 10-byte
+// matching V2. Page control 01 returns the changeable-values mask,
+// which is all zero: MODE_SELECT applies nothing. The header shape differs between 6-byte and 10-byte
 // variants; page body is shared via buildModePages.
 
 func (h *SCSIHandler) modeSense6(cdb [16]byte) SCSIResult {
@@ -633,7 +633,7 @@ func (h *SCSIHandler) modeSense6(cdb [16]byte) SCSIResult {
 	if allocLen == 0 {
 		allocLen = 4
 	}
-	pages := h.buildModePages(cdb[2] & 0x3f)
+	pages := h.buildModePages(cdb[2]&0x3f, cdb[2]>>6 == pcChangeable)
 	data := make([]byte, 4+len(pages))
 	data[0] = byte(3 + len(pages)) // Mode data length (everything after byte 0)
 	// data[1..3]: medium type / device-specific / block descriptor length = 0
@@ -649,7 +649,7 @@ func (h *SCSIHandler) modeSense10(cdb [16]byte) SCSIResult {
 	if allocLen == 0 {
 		allocLen = 8
 	}
-	pages := h.buildModePages(cdb[2] & 0x3f)
+	pages := h.buildModePages(cdb[2]&0x3f, cdb[2]>>6 == pcChangeable)
 	data := make([]byte, 8+len(pages))
 	binary.BigEndian.PutUint16(data[0:2], uint16(6+len(pages))) // Mode data length
 	// data[2..7]: medium type / device-specific / LONGLBA flag / block descriptor length = 0
@@ -660,27 +660,41 @@ func (h *SCSIHandler) modeSense10(cdb [16]byte) SCSIResult {
 	return SCSIResult{Status: StatusGood, Data: data}
 }
 
-func (h *SCSIHandler) buildModePages(pageCode uint8) []byte {
+// pcChangeable is the MODE SENSE page control asking for the
+// changeable-values mask (SPC-5 §6.14.1).
+const pcChangeable = 0x01
+
+// buildModePages returns the requested pages. With changeable set it
+// returns the changeable-values mask instead: no parameter can be
+// changed (MODE SELECT applies nothing and refuses clearing WCE), so
+// every parameter byte is zero and only the page headers remain.
+func (h *SCSIHandler) buildModePages(pageCode uint8, changeable bool) []byte {
+	var pages [][]byte
 	switch pageCode {
 	case 0x08: // Caching
-		return modePage08()
+		pages = [][]byte{modePage08()}
 	case 0x0a: // Control
-		return modePage0A()
+		pages = [][]byte{modePage0A()}
 	case 0x3f: // All pages
-		var pages []byte
-		pages = append(pages, modePage08()...)
-		pages = append(pages, modePage0A()...)
-		return pages
+		pages = [][]byte{modePage08(), modePage0A()}
 	default:
 		return nil
 	}
+	var out []byte
+	for _, p := range pages {
+		if changeable {
+			clear(p[2:])
+		}
+		out = append(out, p...)
+	}
+	return out
 }
 
 // modePage08 is the Caching mode page (SBC-4 §7.5.5). WCE=1: a
-// completed write may still be buffered, and SYNCHRONIZE_CACHE makes
-// it durable (backend.Sync), so the host must keep sending flushes.
-// The cache cannot be switched off: modeSelect refuses a page that
-// clears WCE, as NVMe Set Features refuses the volatile write cache.
+// completed write may still be buffered. SYNCHRONIZE_CACHE requests a
+// backend sync, and FUA writes keep their separate sync path. The cache
+// cannot be switched off: modeSelect refuses a page that clears WCE, as
+// NVMe Set Features refuses to disable the volatile write cache.
 func modePage08() []byte {
 	page := make([]byte, 20)
 	page[0] = 0x08 // page code
@@ -699,14 +713,15 @@ func modePage0A() []byte {
 }
 
 // modeSelect checks a MODE_SELECT(6/10) parameter list and applies
-// nothing. The Caching page reports WCE=1 (writes are durable only at
-// SYNCHRONIZE_CACHE), so a list whose Caching page clears WCE, or gives
-// it in subpage format, is refused with INVALID FIELD IN PARAMETER LIST:
-// accepting it would let the host stop flushing while completions stay
-// buffered. A list that cannot be read whole (shorter than the CDB says,
-// or a block descriptor or page running past it) may hold such a page
-// and is refused with PARAMETER LIST LENGTH ERROR. Any other list,
-// including an empty one, is accepted.
+// nothing. The Caching page reports WCE=1: a completed write may still
+// be buffered, SYNCHRONIZE_CACHE requests a backend sync, and FUA writes
+// keep their separate sync path. A Caching page in subpage format,
+// without a WCE byte, or with WCE cleared is refused with INVALID FIELD
+// IN PARAMETER LIST. A list that cannot be read whole (shorter than the
+// CDB says, or a block descriptor or page running past it) may hold such
+// a page and is refused with PARAMETER LIST LENGTH ERROR. A non-empty
+// list with SP=1 is refused with SAVING PARAMETERS NOT SUPPORTED: no page
+// can be saved. Other readable lists and the empty list return GOOD.
 func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
 	listLen, headerLen := int(cdb[4]), 4
 	if cdb[0] == ScsiModeSelect10 {
@@ -714,6 +729,9 @@ func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
 	}
 	if listLen == 0 {
 		return SCSIResult{Status: StatusGood}
+	}
+	if cdb[1]&0x01 != 0 { // SP: no page can be saved
+		return illegalRequest(ASCSavingParamsNotSupported, 0x00, "MODE_SELECT cannot save mode pages")
 	}
 	unreadable := func(what string) SCSIResult {
 		return illegalRequest(ASCParameterListLengthError, 0x00, "MODE_SELECT parameter list: "+what)
@@ -752,7 +770,7 @@ func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
 		}
 		if code == 0x08 && (subpageFormat || pageLen < 1 || params[off+2]&0x04 == 0) {
 			return illegalRequest(ASCInvalidFieldInParamList, 0x00,
-				"MODE_SELECT would clear the write cache (WCE): writes are durable only at SYNCHRONIZE_CACHE")
+				"MODE_SELECT would clear the write cache (WCE): a completed write may still be buffered until SYNCHRONIZE_CACHE")
 		}
 		off = end
 	}

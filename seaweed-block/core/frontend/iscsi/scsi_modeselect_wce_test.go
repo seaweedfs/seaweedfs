@@ -10,12 +10,10 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/testback"
 )
 
-// The target answers every write once it is buffered and makes it durable
-// at SYNCHRONIZE CACHE, so the Caching mode page reports WCE=1. A host that
-// switches the write cache off with MODE SELECT stops sending flushes; if
-// the target accepted that and applied nothing, completions would stay
-// buffered with nothing left to flush them. A MODE SELECT that clears WCE
-// (or that cannot be read whole) is refused; one that keeps WCE=1 is accepted.
+// The Caching mode page reports WCE=1: a completed write may still be
+// buffered, SYNCHRONIZE CACHE requests a backend sync, and FUA writes keep
+// their separate sync path. A MODE SELECT whose Caching page clears WCE (or
+// that cannot be read whole) is refused; one that keeps WCE=1 is accepted.
 
 const ascInvalidFieldInParameterList = 0x26
 
