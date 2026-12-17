@@ -32,6 +32,39 @@ class ModelTraceTests(unittest.TestCase):
         self.assertEqual(checker.check("NONE (pure function of EngineAdapter)", ["core/a.go"], self.mapping), [])
         self.assertEqual(len(checker.check("NONE (pure function of EngineAdapter)", ["core/b.go"], self.mapping)), 1)
 
+    def test_a_function_outside_the_files_modules_is_named_with_its_file(self):
+        for function in ("ReadStore", "Host.ReadStore"):
+            model = f"NONE (outside the modules of core/a.go: {function})"
+            with self.subTest(model=model):
+                self.assertEqual(checker.check(model, ["core/a.go"], self.mapping), [])
+                self.assertEqual(checker.check(model + "; MoveAdmission.Revoke", list(self.mapping), self.mapping), [])
+                # It answers for its own file only.
+                problems = checker.check(model, list(self.mapping), self.mapping)
+                self.assertEqual(len(problems), 1)
+                self.assertIn("core/b.go", problems[0])
+
+    def test_outside_citation_refuses_other_files_missing_functions_and_prose(self):
+        for model in ("NONE (outside the modules of core/b.go: ReadStore)",
+                      "NONE (outside the modules of a.go: ReadStore)",
+                      "NONE (outside the modules of seaweed-block/core/a.go: ReadStore)",
+                      "NONE (outside the modules of core/a_go: ReadStore)",
+                      "NONE (outside the modules of core/a.go)",
+                      "NONE (outside the modules of core/a.go: )",
+                      "NONE (outside the modules of core/a.go: no state changes)",
+                      "NONE (outside the modules of core/a.go: ReadStore, Other)",
+                      "NONE (outside the modules of core/a.go: a.b.c)",
+                      "NONE (outside the modules of core/a.go: ReadStore) extra",
+                      "example: NONE (outside the modules of core/a.go: ReadStore)",
+                      "NONE: outside the modules of core/a.go: ReadStore"):
+            with self.subTest(model=model):
+                self.assertEqual(len(checker.check(model, ["core/a.go"], self.mapping)), 1)
+
+    def test_a_refusal_names_every_accepted_form(self):
+        problem = checker.check("exhausted", ["core/a.go"], self.mapping)[0]
+        for form in ("EngineAdapter.Begin", "NONE (pure function of its module)",
+                     "NONE (outside the modules of core/a.go: <function>)"):
+            self.assertIn(form, problem)
+
     def test_unmapped_files_keep_existing_policy(self):
         self.assertEqual(checker.check("existing prose", ["docs/a.md", "core/a.go.bak"], self.mapping), [])
 
