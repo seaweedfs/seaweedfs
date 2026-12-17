@@ -274,3 +274,49 @@ func TestVersionIdConditionalDeleteGuardsOnOwner(t *testing.T) {
 		})
 	}
 }
+
+// Deleting the latest version by id makes the older version current again, so
+// its NoncurrentSinceNs from the first overwrite must go: a later demotion that
+// misses the re-stamp would otherwise expire it from that old time.
+func TestDeleteLatestVersionClearsPromotedNoncurrentStamp(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	volume := startFakeVolumeServer(t)
+	owner := &ambiguousPutFiler{volume: volume, apply: true, entries: map[string]*filer_pb.Entry{}}
+	ownerAddr := startFakeFiler(t, owner)
+	s3a := newPutTestServer(t, ownerAddr)
+	s3a.iam = &IdentityAccessManagement{}
+	s3a.bucketConfigCache = NewBucketConfigCache(time.Minute)
+	s3a.bucketConfigCache.Set("bucket", &BucketConfig{Name: "bucket", Versioning: s3_constants.VersioningEnabled})
+	s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, ownerAddr)
+	s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{ownerAddr}, 1)
+
+	put := func(body string) string {
+		r := httptest.NewRequest(http.MethodPut, "/bucket/key", strings.NewReader(body))
+		r = mux.SetURLVars(r, map[string]string{"bucket": "bucket", "object": "key"})
+		w := httptest.NewRecorder()
+		s3a.PutObjectHandler(w, r)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		return w.Header().Get("x-amz-version-id")
+	}
+	first := put("one")
+	second := put("two")
+	firstKey := "/buckets/bucket/key.versions/v_" + first
+
+	owner.mu.Lock()
+	require.NotEmpty(t, owner.entries[firstKey].Extended[s3_constants.ExtNoncurrentSinceNsKey], "first version not stamped when overwritten")
+	owner.mu.Unlock()
+
+	del := httptest.NewRequest(http.MethodDelete, "/bucket/key?versionId="+second, nil)
+	del = mux.SetURLVars(del, map[string]string{"bucket": "bucket", "object": "key"})
+	delResult := httptest.NewRecorder()
+	s3a.DeleteObjectHandler(delResult, del)
+	require.Equal(t, http.StatusNoContent, delResult.Code, delResult.Body.String())
+
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	pointer := owner.entries["/buckets/bucket/key.versions"]
+	require.NotNil(t, pointer)
+	require.Equal(t, "v_"+first, string(pointer.Extended[s3_constants.ExtLatestVersionFileNameKey]))
+	_, stale := owner.entries[firstKey].Extended[s3_constants.ExtNoncurrentSinceNsKey]
+	require.False(t, stale, "promoted version kept its NoncurrentSinceNs")
+}

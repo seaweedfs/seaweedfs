@@ -590,6 +590,9 @@ func (f *ambiguousPutFiler) applyRecomputeLatest(m *filer_pb.ObjectMutation) {
 		if rc.MtimeToKey != "" && chosen.Attributes != nil {
 			pointer.Extended[rc.MtimeToKey] = []byte(strconv.FormatInt(chosen.Attributes.Mtime, 10))
 		}
+		if rc.DemoteKey != "" {
+			delete(chosen.Extended, rc.DemoteKey)
+		}
 		if rc.DemoteKey != "" && priorName != "" && priorName != chosen.Name {
 			if prior := f.entries[rc.ScanDir+"/"+priorName]; prior != nil {
 				if prior.Extended == nil {

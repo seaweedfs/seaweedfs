@@ -34,7 +34,8 @@ func (s3a *S3ApiServer) objectWriteOwner(bucket, object string) pb.ServerAddress
 // latestPointerRecompute builds the RECOMPUTE_LATEST mutation that re-derives an
 // object's .versions pointer. excludeName, when set, omits a version about to be
 // deleted (so the pointer is repointed before the blob is removed); demote, when
-// set, stamps the displaced prior latest with NoncurrentSinceNs.
+// set, stamps the displaced prior latest with NoncurrentSinceNs and clears a stale
+// one from the version made current.
 func (s3a *S3ApiServer) latestPointerRecompute(bucket, object string, useInvertedFormat bool, excludeName string, demote bool) *filer_pb.ObjectMutation {
 	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	vdir, vname := util.FullPath(versionsPath).DirAndName()
@@ -319,7 +320,7 @@ func (s3a *S3ApiServer) routedDeleteNullMarker(owner pb.ServerAddress, bucket, o
 
 func (s3a *S3ApiServer) routedDeleteVersionFile(owner pb.ServerAddress, bucket, object, versionId string, useInvertedFormat, worm, bypass, metadataOnly bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
 	versionFileName := s3a.getVersionFileName(versionId)
-	recompute := s3a.latestPointerRecompute(bucket, object, useInvertedFormat, versionFileName, false)
+	recompute := s3a.latestPointerRecompute(bucket, object, useInvertedFormat, versionFileName, true)
 	recompute.GetRecompute().OnlyIfCurrentName = versionFileName
 	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
 	if ifMatch != nil {
