@@ -81,18 +81,27 @@ func (s3a *S3ApiServer) markVersionNoncurrent(bucketDir, versionsObjectPath, fil
 
 // clearVersionNoncurrent drops the NoncurrentSinceNs a version made current
 // again kept from its earlier noncurrent period, so a later demotion that misses
-// the re-stamp does not age it from that old time. Best-effort.
+// the re-stamp does not age it from that old time. The write holds only while the
+// entry is unchanged, so it cannot roll back a concurrent update such as a
+// tagging write; it then reads again. Best-effort.
 func (s3a *S3ApiServer) clearVersionNoncurrent(versionsDir, fileName string) {
-	entry, err := s3a.getEntry(versionsDir, fileName)
-	if err != nil {
-		return
-	}
-	if _, stale := entry.Extended[s3_constants.ExtNoncurrentSinceNsKey]; !stale {
-		return
-	}
-	delete(entry.Extended, s3_constants.ExtNoncurrentSinceNsKey)
-	if err := s3a.updateEntry(versionsDir, entry); err != nil {
-		glog.V(1).Infof("clearVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
+	for attempt := 0; attempt < 3; attempt++ {
+		entry, err := s3a.getEntry(versionsDir, fileName)
+		if err != nil {
+			return
+		}
+		if _, stale := entry.Extended[s3_constants.ExtNoncurrentSinceNsKey]; !stale {
+			return
+		}
+		cleared := proto.Clone(entry).(*filer_pb.Entry)
+		delete(cleared.Extended, s3_constants.ExtNoncurrentSinceNsKey)
+		err = s3a.conditionalUpdateEntry(versionsDir, cleared, entry)
+		if status.Code(err) != codes.FailedPrecondition {
+			if err != nil {
+				glog.V(1).Infof("clearVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
+			}
+			return
+		}
 	}
 }
 

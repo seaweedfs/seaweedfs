@@ -352,3 +352,37 @@ func TestUpdateLatestVersionAfterDeletionClearsPromotedNoncurrentStamp(t *testin
 	_, stale := filer.entries["/buckets/bucket/key.versions/v_100"].Extended[s3_constants.ExtNoncurrentSinceNsKey]
 	require.False(t, stale, "promoted version kept its NoncurrentSinceNs")
 }
+
+// A tagging write that lands between the clear's read and its write must not be
+// rolled back by it.
+func TestClearVersionNoncurrentKeepsConcurrentUpdate(t *testing.T) {
+	const key = "/buckets/bucket/key.versions/v_100"
+	filer := &ambiguousPutFiler{entries: map[string]*filer_pb.Entry{
+		key: {
+			Name:       "v_100",
+			Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{
+				s3_constants.ExtVersionIdKey:         []byte("100"),
+				s3_constants.ExtNoncurrentSinceNsKey: []byte("5"),
+			},
+		},
+	}}
+	updates := 0
+	filer.beforeUpdate = func() {
+		if updates == 0 {
+			filer.entries[key].Extended[s3_constants.AmzObjectTagging+"-k"] = []byte("v")
+		}
+		updates++
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+
+	s3a.clearVersionNoncurrent("/buckets/bucket/key.versions", "v_100")
+
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.Equal(t, 2, updates)
+	stored := filer.entries[key]
+	require.Equal(t, "v", string(stored.Extended[s3_constants.AmzObjectTagging+"-k"]), "concurrent tag write lost")
+	_, stale := stored.Extended[s3_constants.ExtNoncurrentSinceNsKey]
+	require.False(t, stale, "NoncurrentSinceNs not cleared after the retry")
+}
