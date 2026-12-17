@@ -128,29 +128,91 @@ sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-$TAG-linux-amd64.t
 It prints every command before it runs it, and each process logs to `./swb-mini/<name>.log`. It does not attach the
 disk: it prints the commands for the next steps (attach, status, snapshot, detach). It takes no scheduled snapshot.
 
-**4. Attach the disk (terminal 2).** Run the `nvme connect` command that `mini` printed. With the default flags it is:
+**4. Attach the disk (terminal 2).** Run the `nvme connect` command that `mini` printed, in bash, and only on a
+host where the trial's NQN is not connected yet: steps 5 and 7 act on every device of that NQN. With the default flags:
 
 ```bash
-sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n nqn.2026-05.io.seaweedfs:v1 --ctrl-loss-tmo=180 --reconnect-delay=2
-lsblk -o NAME,SIZE,MODEL
+NQN=nqn.2026-05.io.seaweedfs:v1
+ok=1
+{ [ -d /sys/class/nvme-subsystem ] && [ -x /sys/class/nvme-subsystem ] && subs=$(ls -A /sys/class/nvme-subsystem); } || { echo "STOP: the NVMe subsystem list cannot be searched or read"; ok=0; }
+for s in $subs; do   # names from the listing above; every subsystem record must be readable
+  case "$s" in nvme-subsys*) ;; *) continue ;; esac
+  read -r n < "/sys/class/nvme-subsystem/$s/subsysnqn" || { echo "STOP: $s cannot be read"; ok=0; continue; }
+  [ "$n" != "$NQN" ] || { echo "STOP: $NQN is already connected"; ok=0; }
+done
+[ "$ok" = 1 ] && sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n "$NQN" --ctrl-loss-tmo=180 --reconnect-delay=2 &&
+  echo connected
 ```
+
+If it prints `STOP`, or does not print `connected`, go no further.
 
 The new 256M device has the model `SeaweedFS V3 BlockVol` (for example `nvme0n1`; the name depends on the host).
 
 **5. Make a filesystem and write a file.** `mkfs.ext4` erases the device. On many cloud hosts `nvme0n1` is the
 boot disk, and every Seaweed Block disk has the same model, so find the device by the trial's NQN, never by a
-guessed name, and stop if the check below shows anything else.
+guessed name. The commands below format the device only when every check passes: every subsystem record could be
+read, exactly one namespace has the NQN, it is a 256 MiB `SeaweedFS V3 BlockVol` disk, `wipefs` finds no signature
+on it (no filesystem, partition table or RAID member), and it has no partitions, no holders (device-mapper or md) and
+no mount (by device number, whatever path it was mounted through). Each value is read into a variable first, and a
+failed read or check stops the line. First identify the device (this block formats nothing, and step 7 reuses it):
 
 ```bash
-NQN=nqn.2026-05.io.seaweedfs:v1
-DEV=$(for b in /sys/block/nvme*; do [ "$(cat "$b/device/subsysnqn" 2>/dev/null)" = "$NQN" ] && [ -b "/dev/${b##*/}" ] && echo "/dev/${b##*/}"; done)
-echo "$DEV"; lsblk -o NAME,SIZE,MODEL,FSTYPE "$DEV"   # must be one 256M SeaweedFS disk, with no FSTYPE
-[ -b "$DEV" ] && META=$(lsblk -no FSTYPE,PTTYPE -- "$DEV") && [ -z "$(printf %s "$META" | tr -d '[:space:]')" ] && sudo mkfs.ext4 "$DEV" &&
-  sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1 &&
+DEVS=()
+ok=1
+for b in /sys/block/nvme*; do
+  [[ ${b##*/} =~ ^nvme[0-9]+n[0-9]+$ ]] || continue   # a namespace, not a hidden path device (nvme0c0n1)
+  read -r n < "$b/device/subsysnqn" || { echo "STOP: the subsystem of ${b##*/} cannot be read"; ok=0; continue; }
+  [ "$n" != "$NQN" ] || DEVS+=("/dev/${b##*/}")
+done
+echo "${DEVS[@]}"
+DEV=
+[ "$ok" = 1 ] && [ "${#DEVS[@]}" = 1 ] && [ -b "${DEVS[0]}" ] && DEV=${DEVS[0]} && echo "device: $DEV"
+```
+
+Continue only after it prints `device:` and no `STOP`. Then check the device and format it, in the same shell. The
+`sudo sh -c` part opens the device first and holds it open while it checks the NQN and device number again (the
+number of the device node it opened, from `lsblk`, as well as sysfs), runs `wipefs`, `mkfs.ext4` and the mount: an
+open disk keeps its name and number, so no other disk can take them meanwhile. Do not reconnect the NQN or attach
+other disks while the trial runs.
+
+```bash
+[ -n "$DEV" ] && N=${DEV#/dev/} && [ -b "$DEV" ] &&
+  read -r n < "/sys/block/$N/device/subsysnqn" && [ "$n" = "$NQN" ] &&            # still the trial's namespace
+  read -r SECTORS < "/sys/block/$N/size" && [ "$SECTORS" = 524288 ] &&            # 256 MiB in 512-byte sectors
+  read -r MODEL < "/sys/block/$N/device/model" && [ "$MODEL" = 'SeaweedFS V3 BlockVol' ] &&
+  HOLDERS=/sys/block/$N/holders && [ -d "$HOLDERS" ] && [ -x "$HOLDERS" ] &&      # a searchable holders dir
+  HOLDERS=$(ls -A "$HOLDERS") && [ -z "$HOLDERS" ] &&
+  E=$(ls -A "/sys/block/$N") &&                                                    # no partitions:
+  printf '%s\n' "$E" | awk -v n="$N" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
+  read -r MAJMIN < "/sys/block/$N/dev" && MI=$(cat /proc/self/mountinfo) &&            # mounts by device number
+  printf '%s\n' "$MI" | awk -v m="$MAJMIN" '$3 == m {f=1} END {exit (f ? 1 : 0)}' &&
+  FSUUID=$(cat /proc/sys/kernel/random/uuid) && [ -n "$FSUUID" ] &&               # chosen before the format
+  sudo mkdir -p /mnt/v1 &&
+  sudo sh -c 'exec 3< "$1" && B=$(lsblk -dnr -o MAJ:MIN "$1") && [ "$B" = "$3" ] &&
+    read -r n < "/sys/block/${1#/dev/}/device/subsysnqn" && [ "$n" = "$2" ] &&
+    read -r M2 < "/sys/block/${1#/dev/}/dev" && [ "$M2" = "$3" ] &&
+    SIG=$(wipefs -- "$1") && [ -z "$SIG" ] && mkfs.ext4 -U "$4" "$1" && mount "$1" /mnt/v1' \
+    sh "$DEV" "$NQN" "$MAJMIN" "$FSUUID" &&
   echo 'hello from Seaweed Block' | sudo tee /mnt/v1/hello.txt >/dev/null && sudo sync /mnt/v1/hello.txt /mnt/v1 && echo 'hello.txt written'
 ```
 
-It prints `hello.txt written` only when every step passed; if it does not, stop here. After `sync` the file is on
+It prints `hello.txt written` only when every check and step passed; otherwise stop here. Do not rerun the line once `mkfs.ext4` succeeded: the check then
+refuses the disk, which now has a filesystem. Fix the cause and resume at the first step that failed, without
+formatting again. Another disk can take the name meanwhile, so first check, in the same shell, that `DEV` is still
+the trial's namespace with the device number the format block checked (`MAJMIN`) and the filesystem it made
+(`FSUUID`, which the format block chose and gave to `mkfs.ext4`):
+
+```bash
+N=${DEV#/dev/} && read -r n < "/sys/block/$N/device/subsysnqn" && [ "$n" = "$NQN" ] &&
+  read -r D < "/sys/block/$N/dev" && [ -n "$MAJMIN" ] && [ "$D" = "$MAJMIN" ] &&
+  B=$(lsblk -dnr -o MAJ:MIN "$DEV") && [ "$B" = "$MAJMIN" ] &&                     # the node DEV opens
+  U=$(sudo blkid -p -o value -s UUID "$DEV") && [ -n "$FSUUID" ] && [ "$U" = "$FSUUID" ] && echo 'still the trial disk'
+```
+
+If it prints nothing, stop. If the mount failed, run `sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1`; if it
+had succeeded, do not mount again. Before the write and `sync`, check that `/mnt/v1` is mounted from that disk
+(`M=$(findmnt -rno MAJ:MIN /mnt/v1) && [ -n "$M" ] && [ "$M" = "$MAJMIN" ] && echo 'mounted from the trial disk'`);
+if it prints nothing, stop. After `sync` the file is on
 the host's local disk. It is not in SeaweedFS until the next checkpoint or snapshot.
 
 **6. Take a snapshot.** Run the snapshot command that `mini` printed, then list the snapshots:
@@ -163,13 +225,58 @@ the host's local disk. It is not in SeaweedFS until the next checkpoint or snaps
 The list is a JSON array with one entry per snapshot; it now holds `first`. The snapshot holds what the disk held
 when it was taken, `hello.txt` included: the `sync` of step 5 had flushed it.
 
-**7. Stop.** Unmount and detach the disk first (else the kernel retries a stopped target for 3 minutes), then press
-Ctrl-C in terminal 1:
+**7. Stop.** Stop whatever uses `/mnt/v1`, then unmount and detach the disk (else the kernel retries a stopped target
+for 3 minutes):
 
 ```bash
-sudo umount /mnt/v1
-sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1
+NQN=nqn.2026-05.io.seaweedfs:v1
+nqn_left() {   # prints yes or no; fails when a subsystem record cannot be read
+  local s n subs left=no
+  { [ -d /sys/class/nvme-subsystem ] && [ -x /sys/class/nvme-subsystem ] && subs=$(ls -A /sys/class/nvme-subsystem); } || { echo "STOP: the NVMe subsystem list cannot be searched or read" >&2; return 1; }
+  for s in $subs; do   # names from the listing above; every subsystem record must be readable
+    case "$s" in nvme-subsys*) ;; *) continue ;; esac
+    read -r n < "/sys/class/nvme-subsystem/$s/subsysnqn" || { echo "STOP: $s cannot be read" >&2; return 1; }
+    [ "$n" != "$NQN" ] || left=yes
+  done
+  echo "$left"
+}
+nqn_gone() {   # succeeds only when a successful read shows the NQN gone
+  local L
+  L=$(nqn_left) || return 1
+  [ "$L" = no ] || { echo "NOT DETACHED: $NQN is still connected" >&2; return 1; }
+}
+sudo umount /mnt/v1 && sudo nvme disconnect -n "$NQN" && nqn_gone && echo detached
 ```
+
+`nvme disconnect` can exit 0 without removing a controller, so `detached` is printed only when a successful read
+shows the NQN no longer connected afterwards; `NOT DETACHED` means the read succeeded and the NQN is still
+connected, which is a failed disconnect. Press Ctrl-C in terminal 1 only after it prints `detached`. If `umount` fails, read its error (often a process
+still using the filesystem) and resolve the cause before running the line again. If `umount` succeeded but the
+disconnect failed or printed `NOT DETACHED`, the attachment is unconfirmed. Identify the device again: run step 5's
+first block (it formats nothing); it must print `device:` and no `STOP` (otherwise stop and report, below). Then check that
+nothing is mounted from the disk: with `DEV` set by that check, this prints
+`nothing mounted` only when the disk has no partitions and no holders (such as a device-mapper layer), and the mount
+table was read and shows neither `/mnt/v1` nor the device, under any path:
+
+```bash
+N=${DEV#/dev/} && m=$(cat "/sys/block/$N/dev") && H=/sys/block/$N/holders && [ -d "$H" ] && [ -x "$H" ] &&
+  H=$(ls -A "$H") && [ -z "$H" ] &&
+  E=$(ls -A "/sys/block/$N") && printf '%s\n' "$E" | awk -v n="$N" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
+  MI=$(cat /proc/self/mountinfo) &&
+  printf '%s\n' "$MI" | awk -v m="$m" '$5 == "/mnt/v1" || $3 == m {f=1} END {exit (f ? 1 : 0)}' && echo 'nothing mounted'
+```
+
+Then fix the cause and run only `sudo nvme disconnect -n "$NQN" && nqn_gone && echo detached`
+in the same shell. Never disconnect a disk that is still mounted.
+
+If the disconnect succeeded but the check after it stopped (a subsystem record could not be read), the device may
+be gone: do not run the mount check. Resolve the read error and run only `nqn_gone && echo detached` in the same
+shell. If it prints `NOT DETACHED`, the disconnect did not finish: handle it as a failed disconnect (above), from
+identifying the device again.
+
+**Any state these steps do not cover** (a check that cannot read what it needs, or a controller left without its
+namespace): stop, leave the guest and the volume as they are, save the status and logs, and report it. Do not force
+a disconnect or a stop.
 
 The data stays in `./swb-mini`. `mini` prints the `--reuse` command that starts the same trial again.
 

@@ -192,7 +192,10 @@ Do these steps before you start blockvolume:
    ```
 
    **Replicated volumes in this release** are a preview: under a writing guest
-   a replica that misses writes is not caught up by itself, a durability
+   a replica that misses writes is caught up only while the primary's log
+   still holds them (past that, the default recovery mode refuses the rebuild;
+   see the
+   [replacement procedure](releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview)), a durability
    shortfall becomes an I/O error once the host's retries run out, and
    `sync-all` refuses writes while any replica is down (see
    [replicated volumes (preview)](operator-guide.md#replicated-volumes-preview)).
@@ -597,27 +600,62 @@ the binaries from the [quick start's download](../README.md#quick-start-explaine
 Paste the blocks into one bash shell. A failed check returns an error instead
 of exiting your shell.
 
+This trial runs `blockvolume` as your own user. The service's volume lock
+directory (`/run/sw-block/locks`) belongs to the `sw-block` user with mode
+0700, so an ordinary user cannot use it; do not change its permissions. Like
+`sw-block mini`, the trial keeps its volume lock in a private directory of its
+own (`--volume-lock-dir-test-only ./locks`, which `blockvolume` creates; refused
+under systemd). That lock does not see a unit's or another mini's lock, so it
+does not keep them out: run the trial only on a host where no
+`sw-blockvolume@v1` unit, mini or other process serves volume `v1`.
+
+Start from a new, empty directory: the block below fails if `swb` exists or
+cannot be set up, and `swb_start` then refuses to run.
+
 ```bash
 NQN=nqn.2026-05.io.seaweedfs:v1
-sudo modprobe nvme_tcp
-mkdir -p swb/master swb/vol && cd swb
-printf 'volumes:\n  - volume_id: v1\n    slots:\n      - replica_id: r1\n        server_id: s1\n' > topology.yaml
+SWB_SETUP=
+sudo modprobe nvme_tcp &&
+  mkdir swb && mkdir swb/master swb/vol && cd swb &&
+  printf 'volumes:\n  - volume_id: v1\n    slots:\n      - replica_id: r1\n        server_id: s1\n' > topology.yaml &&
+  SWB_SETUP=1 ||
+  { echo "STOP: swb exists or could not be set up"; false; }
 
 swb_alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
 swb_owns()  { ss -ltnpH "sport = :$1" | grep -q "pid=$2,"; }   # port $1 held by pid $2
+swb_nqn() {   # prints connected or absent; fails when a subsystem record cannot be read
+  local s n subs st=absent
+  { [ -d /sys/class/nvme-subsystem ] && [ -x /sys/class/nvme-subsystem ] && subs=$(ls -A /sys/class/nvme-subsystem); } || { echo "STOP: the NVMe subsystem list cannot be searched or read" >&2; return 1; }
+  for s in $subs; do   # names from the listing above; every subsystem record must be readable
+    case "$s" in nvme-subsys*) ;; *) continue ;; esac
+    read -r n < "/sys/class/nvme-subsystem/$s/subsysnqn" || { echo "STOP: $s cannot be read" >&2; return 1; }
+    [ "$n" != "$NQN" ] || st=connected
+  done
+  echo "$st"
+}
 swb_stop() {   # idempotent: undoes only what swb_start did; safe to run again
-  [ -n "$SWB_OWN_NQN" ] && grep -qsx "$NQN" /sys/class/nvme-subsystem/nvme-subsys*/subsysnqn &&
-    sudo nvme disconnect -n "$NQN" >/dev/null
-  local p
+  local p st
+  if [ -n "$SWB_OWN_NQN" ]; then
+    st=$(swb_nqn) || { echo "cannot tell whether $NQN is connected: nothing stopped"; return 1; }
+    if [ "$st" = connected ]; then
+      sudo nvme disconnect -n "$NQN" >/dev/null && st=$(swb_nqn) && [ "$st" = absent ] ||
+        { echo "nvme disconnect failed: $NQN may still be connected; nothing stopped"; return 1; }
+    fi
+  fi
   for p in $VPID $MPID; do swb_alive "$p" && kill "$p"; done
   [ -n "$VPID$MPID" ] && wait $VPID $MPID 2>/dev/null
+  for p in $VPID $MPID; do
+    swb_alive "$p" && { echo "process $p still runs: run swb_stop again"; return 1; }
+  done
   SWB_OWN_NQN= VPID= MPID=
-  return 0
+  echo stopped
 }
 swb_start() {
+  [ "$SWB_SETUP" = 1 ] || { echo "refusing: the setup block did not succeed"; return 1; }
   [ -z "$VPID$MPID" ] || { echo "refusing: run swb_stop first"; return 1; }
-  grep -qsx "$NQN" /sys/class/nvme-subsystem/nvme-subsys*/subsysnqn &&
-    { echo "refusing: $NQN is already connected"; return 1; }
+  local st
+  st=$(swb_nqn) || { echo "refusing: cannot tell whether $NQN is connected"; return 1; }
+  [ "$st" = absent ] || { echo "refusing: $NQN is already connected"; return 1; }
   SWB_OWN_NQN=1   # from here on, a connection with this NQN is this run's
   ../blockmaster --authority-store ./master --listen 127.0.0.1:9180 \
     --topology ./topology.yaml --expected-slots-per-volume 1 > master.log 2>&1 &
@@ -626,7 +664,8 @@ swb_start() {
   ../blockvolume --master 127.0.0.1:9180 --server-id s1 --volume-id v1 --replica-id r1 \
     --data-addr 127.0.0.1:9201 --ctrl-addr 127.0.0.1:9202 --status-addr 127.0.0.1:9203 \
     --durable-root ./vol --durable-impl walstore --durable-blocks 65536 \
-    --nvme-listen 127.0.0.1:4420 --nvme-subsysnqn "$NQN" > volume.log 2>&1 &
+    --nvme-listen 127.0.0.1:4420 --nvme-subsysnqn "$NQN" \
+    --volume-lock-dir-test-only ./locks > volume.log 2>&1 &
   VPID=$!
   # Ready within 30 s: both processes alive, port 9180 held by our blockmaster
   # and port 4420 by our blockvolume.
@@ -667,10 +706,17 @@ swb_stop
 If you interrupt a step (Ctrl-C) or one fails midway, run `swb_stop` again.
 It disconnects the NQN only if this run connected it, and stops only the two
 recorded processes that are still alive, so repeating it is safe. If the shell
-itself was closed, the recorded PIDs are gone: find the processes with
-`pgrep -af 'blockvolume --master 127.0.0.1:9180'` and
-`pgrep -af 'blockmaster --authority-store ./master'`, stop them, and run
-`sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1` if it is still listed.
+itself was closed, the recorded PIDs and the record of whether this run
+connected the NQN are gone. Continue only if you can confirm that the NQN
+connection and both processes belong to this trial and that nothing uses the
+device (no mount); a matching NQN or `pgrep` line alone does not show that.
+If unsure, stop, leave everything running, and report it.
+Disconnect first, as `swb_stop` does: in a new bash shell, set `NQN=nqn.2026-05.io.seaweedfs:v1` and define
+`swb_nqn` again from the block above. If `swb_nqn` prints `connected`, run
+`sudo nvme disconnect -n "$NQN"`. Continue only when `swb_nqn` then prints
+`absent`; otherwise stop and leave both processes running. Then find the
+processes with `pgrep -af 'blockvolume --master 127.0.0.1:9180'` and
+`pgrep -af 'blockmaster --authority-store ./master'`, and stop them.
 
 For a same-host device without NVMe/TCP, use ublk instead (needs root and the
 `ublk_drv` kernel module). In `swb_start`: refuse if `/dev/ublkb0` already
@@ -693,7 +739,10 @@ SW_BLOCK_DURABLE_IMPL=walstore bash scripts/run-nvme-os-smoke.sh "$PWD"
 ```
 
 `scripts/run-nvme-os-smoke.sh` runs under `set -euo pipefail`, so any failed
-step stops it. In order, it:
+step stops it. It starts `blockvolume` as the calling user with the service's
+lock directory, so run it as a user that can write `/run/sw-block/locks`
+(provisioned by the shipped tmpfiles entry for the `sw-block` user), on a host
+where nothing else serves its volume. In order, it:
 
 - builds `blockmaster` and `blockvolume` into its work directory
   (`SW_BLOCK_NVME_WORK_DIR`, default `/tmp/sw-block-nvme-os`), unless binaries
