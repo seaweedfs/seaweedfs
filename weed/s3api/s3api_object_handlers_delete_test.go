@@ -320,3 +320,35 @@ func TestDeleteLatestVersionClearsPromotedNoncurrentStamp(t *testing.T) {
 	_, stale := owner.entries[firstKey].Extended[s3_constants.ExtNoncurrentSinceNsKey]
 	require.False(t, stale, "promoted version kept its NoncurrentSinceNs")
 }
+
+// The same promotion off the ring, where the gateway re-points the pointer.
+func TestUpdateLatestVersionAfterDeletionClearsPromotedNoncurrentStamp(t *testing.T) {
+	filer := &ambiguousPutFiler{apply: true, entries: map[string]*filer_pb.Entry{
+		"/buckets/bucket/key.versions": {
+			Name:        "key.versions",
+			IsDirectory: true,
+			Attributes:  &filer_pb.FuseAttributes{FileMode: uint32(0755) | 1<<31},
+			Extended: map[string][]byte{
+				s3_constants.ExtLatestVersionIdKey:       []byte("200"),
+				s3_constants.ExtLatestVersionFileNameKey: []byte("v_200"),
+			},
+		},
+		"/buckets/bucket/key.versions/v_100": {
+			Name:       "v_100",
+			Attributes: &filer_pb.FuseAttributes{},
+			Extended: map[string][]byte{
+				s3_constants.ExtVersionIdKey:         []byte("100"),
+				s3_constants.ExtNoncurrentSinceNsKey: []byte("5"),
+			},
+		},
+	}}
+	s3a := newPutTestServer(t, startFakeFiler(t, filer))
+
+	require.NoError(t, s3a.updateLatestVersionAfterDeletion(context.Background(), "bucket", "key"))
+
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.Equal(t, "v_100", string(filer.entries["/buckets/bucket/key.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey]))
+	_, stale := filer.entries["/buckets/bucket/key.versions/v_100"].Extended[s3_constants.ExtNoncurrentSinceNsKey]
+	require.False(t, stale, "promoted version kept its NoncurrentSinceNs")
+}

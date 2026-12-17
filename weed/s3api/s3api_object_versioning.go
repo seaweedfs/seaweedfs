@@ -79,6 +79,23 @@ func (s3a *S3ApiServer) markVersionNoncurrent(bucketDir, versionsObjectPath, fil
 	}
 }
 
+// clearVersionNoncurrent drops the NoncurrentSinceNs a version made current
+// again kept from its earlier noncurrent period, so a later demotion that misses
+// the re-stamp does not age it from that old time. Best-effort.
+func (s3a *S3ApiServer) clearVersionNoncurrent(versionsDir, fileName string) {
+	entry, err := s3a.getEntry(versionsDir, fileName)
+	if err != nil {
+		return
+	}
+	if _, stale := entry.Extended[s3_constants.ExtNoncurrentSinceNsKey]; !stale {
+		return
+	}
+	delete(entry.Extended, s3_constants.ExtNoncurrentSinceNsKey)
+	if err := s3a.updateEntry(versionsDir, entry); err != nil {
+		glog.V(1).Infof("clearVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
+	}
+}
+
 // setCachedListMetadata caches list metadata in the .versions directory entry for single-scan efficiency
 func setCachedListMetadata(versionsEntry, versionEntry *filer_pb.Entry) {
 	if versionEntry == nil || versionsEntry == nil {
@@ -1874,6 +1891,7 @@ func (s3a *S3ApiServer) updateLatestVersionAfterDeletion(ctx context.Context, bu
 		}); err != nil {
 			return fmt.Errorf("failed to update .versions directory metadata: %w", err)
 		}
+		s3a.clearVersionNoncurrent(versionsDir, latestVersionFileName)
 	} else {
 		// No version-tagged entries remain - try to delete the .versions
 		// directory. rm is non-recursive, so any stray non-version entries
