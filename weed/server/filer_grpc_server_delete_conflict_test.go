@@ -294,15 +294,25 @@ func TestConditionalDeleteInTransactionKeepsTheChunksAnotherHardLinkReads(t *tes
 }
 
 // A directory that took the place of the file checked is not deleted, with or
-// without its contents: its delete keeps its path.
+// without its contents: its delete keeps its path. Nor is a remote-backed file,
+// whose delete deletes the remote object once a mount covers it.
 func TestConditionalDeleteRefusesADirectoryThatTookTheCheckedFilesPlace(t *testing.T) {
+	directory := &filer_pb.Entry{
+		Name: "layout", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: uint32(os.ModeDir | 0755)}, Extended: map[string][]byte{"gen": []byte("1")},
+	}
+	remoteBacked := &filer_pb.Entry{
+		Name: "layout", Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: 0644, FileSize: 10}, Extended: map[string][]byte{"gen": []byte("1")},
+		RemoteEntry: &filer_pb.RemoteEntry{StorageName: "r1", RemoteSize: 10, RemoteMtime: 1700000000},
+	}
 	for _, tc := range []struct {
 		name      string
+		entry     *filer_pb.Entry
 		recursive bool
 		children  []string
 	}{
-		{"without its contents", false, nil},
-		{"with its contents", true, []string{"part"}},
+		{"without its contents", directory, false, nil},
+		{"with its contents", directory, true, []string{"part"}},
+		{"a remote-backed file", remoteBacked, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b, store, queue := twoFilersOnOneStore(t)
@@ -311,9 +321,7 @@ func TestConditionalDeleteRefusesADirectoryThatTookTheCheckedFilesPlace(t *testi
 				if resp, err := b.DeleteEntry(context.Background(), deleteOfLayout("1")); err != nil || resp.Error != "" {
 					t.Errorf("b's delete: %v %q", err, resp.GetError())
 				}
-				creates := []*filer_pb.CreateEntryRequest{{Directory: "/ckpt/run", Entry: &filer_pb.Entry{
-					Name: "layout", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: uint32(os.ModeDir | 0755)}, Extended: map[string][]byte{"gen": []byte("1")},
-				}}}
+				creates := []*filer_pb.CreateEntryRequest{{Directory: "/ckpt/run", Entry: tc.entry}}
 				for _, name := range tc.children {
 					creates = append(creates, &filer_pb.CreateEntryRequest{Directory: layoutPath, Entry: &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{Mtime: 1700000100, FileMode: 0644}}})
 				}
@@ -329,8 +337,8 @@ func TestConditionalDeleteRefusesADirectoryThatTookTheCheckedFilesPlace(t *testi
 			resp, err := a.DeleteEntry(context.Background(), req)
 
 			checkRefused(t, "a's delete", resp, err)
-			if !storedEntry(t, store, layoutPath).IsDirectory() {
-				t.Fatalf("%s is not the directory b made", layoutPath)
+			if stored := storedEntry(t, store, layoutPath); stored.IsDirectory() != tc.entry.IsDirectory || (stored.Remote == nil) != (tc.entry.RemoteEntry == nil) {
+				t.Fatalf("%s is %+v, not what b made", layoutPath, stored)
 			}
 			events := []string{layoutPath, layoutPath}
 			for _, name := range tc.children {
@@ -422,23 +430,40 @@ func TestConditionalDeleteInTransactionIsAnnouncedAsBefore(t *testing.T) {
 }
 
 // A delete under a remote mount deletes the remote object as well, which a
-// refused commit would not bring back, so it keeps its path.
+// refused commit would not bring back, so it keeps its path. So does a delete
+// of a remote-backed file outside a mount, which deletes the remote object once
+// a mount covers it again.
 func TestConditionalDeleteUnderARemoteMountKeepsItsPath(t *testing.T) {
-	server, base, client := remoteMountServer(t, nil)
-	entry := remoteOnlyRenameEntry("/data/m/obj.csv", 170)
-	entry.Extended = map[string][]byte{"gen": []byte("1")}
-	base.entries["/data/m/obj.csv"] = entry
+	for _, tc := range []struct {
+		name string
+		dir  string
+		call string
+	}{
+		{"under a remote mount", "/data/m", "delete origin/m/obj.csv"},
+		{"a remote-backed file outside a mount", "/data", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, base, client := remoteMountServer(t, nil)
+			p := util.NewFullPath(tc.dir, "obj.csv")
+			entry := remoteOnlyRenameEntry(string(p), 170)
+			entry.Extended = map[string][]byte{"gen": []byte("1")}
+			base.entries[string(p)] = entry
 
-	resp, err := server.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{
-		Directory: "/data/m", Name: "obj.csv", IsDeleteData: true, ExpectedExtended: map[string][]byte{"gen": []byte("1")},
-	})
+			resp, err := server.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{
+				Directory: tc.dir, Name: "obj.csv", IsDeleteData: true, ExpectedExtended: map[string][]byte{"gen": []byte("1")},
+			})
 
-	checkAnswered(t, "delete", resp, err)
-	if commits := client.store.commitCount(); commits != 0 {
-		t.Fatalf("%d store transactions, want none", commits)
-	}
-	if calls := client.recorded(); !slices.Contains(calls, "delete origin/m/obj.csv") {
-		t.Fatalf("remote calls %v, want the object deleted", calls)
+			checkAnswered(t, "delete", resp, err)
+			if commits := client.store.commitCount(); commits != 0 {
+				t.Fatalf("%d store transactions, want none", commits)
+			}
+			if tc.call != "" && !slices.Contains(client.recorded(), tc.call) {
+				t.Fatalf("remote calls %v, want the object deleted", client.recorded())
+			}
+			if _, err := base.FindEntry(context.Background(), p); !errors.Is(err, filer_pb.ErrNotFound) {
+				t.Fatalf("%s: %v, want it deleted", p, err)
+			}
+		})
 	}
 }
 
