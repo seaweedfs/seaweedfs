@@ -231,7 +231,7 @@ stateDiagram-v2
 | Each move request id gets exactly one epoch | `workspace.go` `MoveWorkspace`, `sameWorkspaceRequest` | `TestWorkspaceForcedMoveRequiresExplicitForceAndLeaseExpiry` (`core/authority/workspace_test.go`) | yes |
 | A deleted volume id is never created again | `core/host/master/services.go` (deletion reservations) | `TestMarkVolumeDeleting_ReservesUnknownIdsAndSurvivesDeleteAndRestart` (`core/host/master/volume_deleting_test.go`) | yes |
 
-**Review directions.** Any new way to publish an assignment must go through the publisher's epoch rule; nothing else may construct an epoch. The control plane has no authentication today (see Known issues), so every destructive RPC is reachable by anyone who can reach the port.
+**Review directions.** Any new way to publish an assignment must go through the publisher's epoch rule; nothing else may construct an epoch. The control plane authenticates callers only when blockmaster runs with mutual TLS and a role file, and otherwise accepts only loopback connections (see Known issues): without TLS every destructive RPC is reachable by any process on the blockmaster host, and with it by any caller whose certificate holds a role allowed to call it.
 
 ## 1.6 Replication and failover
 
