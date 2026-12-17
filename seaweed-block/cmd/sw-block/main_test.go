@@ -126,6 +126,7 @@ func TestOpsStatusWritesArtifactsAndReturnsClean(t *testing.T) {
 }
 
 func TestOpsInventoryWritesEmptyClusterArtifacts(t *testing.T) {
+	t.Setenv("SW_BLOCK_HELM_NAMESPACE", "") // the stubbed holder namespace is the default
 	oldRunCommand := opsInventoryRunCommand
 	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{
 		"kubectl -n default get pvc -o json":                              `{"items":[]}`,
@@ -183,6 +184,7 @@ func TestOpsInventoryWritesEmptyClusterArtifacts(t *testing.T) {
 }
 
 func TestOpsListAliasesInventory(t *testing.T) {
+	t.Setenv("SW_BLOCK_HELM_NAMESPACE", "") // the stubbed holder namespace is the default
 	oldRunCommand := opsInventoryRunCommand
 	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{
 		"kubectl -n default get pvc -o json":                              `{"items":[]}`,
@@ -1939,6 +1941,7 @@ func TestOpsReportMasterAPIUsesSharedInClusterNodeEvidenceEnrichment(t *testing.
 }
 
 func TestLoadObservationVolumeUsesSharedInClusterNodeEvidenceEnrichment(t *testing.T) {
+	t.Setenv("SW_BLOCK_HELM_NAMESPACE", "") // the stubbed holder namespace is the default
 	oldFactory := opsNodeEvidenceEnricherFactory
 	opsNodeEvidenceEnricherFactory = func() (ops.OperatorNodeEvidenceEnricher, error) {
 		return fakeNodeEvidenceEnricher{}, nil
@@ -1968,6 +1971,7 @@ func TestLoadObservationVolumeUsesSharedInClusterNodeEvidenceEnrichment(t *testi
 }
 
 func TestOpsExplainProjectsDeletingCRFromCleanupSummary(t *testing.T) {
+	t.Setenv("SW_BLOCK_HELM_NAMESPACE", "") // the stubbed holder namespace is the default
 	oldInventoryRun := opsInventoryRunCommand
 	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{
 		"kubectl -n default get pvc -o json":                              `{"items":[]}`,
@@ -2512,6 +2516,7 @@ func TestOpsInventoryRejectsBadClaimProfile(t *testing.T) {
 }
 
 func TestOpsInventoryAcceptsStage2ClaimProfile(t *testing.T) {
+	t.Setenv("SW_BLOCK_HELM_NAMESPACE", "") // the stubbed holder namespace is the default
 	oldRunCommand := opsInventoryRunCommand
 	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{
 		"kubectl -n default get pvc -o json":                              `{"items":[]}`,
@@ -3538,6 +3543,7 @@ deployment.apps/sw-block-csi-controller 1/1 1 1 2m3s block-csi sw-block-csi:loca
 }
 
 func TestOpsDescribeVolumeLiveInventory(t *testing.T) {
+	t.Setenv("SW_BLOCK_HELM_NAMESPACE", "") // the stubbed holder namespace is the default
 	oldRunCommand := opsInventoryRunCommand
 	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{
 		"kubectl -n default get pvc -o json":                              cmdSinglePVCListJSON,
@@ -3565,6 +3571,7 @@ func TestOpsDescribeVolumeLiveInventory(t *testing.T) {
 }
 
 func TestOpsClusterAndVolumesLiveInventory(t *testing.T) {
+	t.Setenv("SW_BLOCK_HELM_NAMESPACE", "") // the stubbed holder namespace is the default
 	oldRunCommand := opsInventoryRunCommand
 	opsInventoryRunCommand = fixtureCmdKubectl(map[string]string{
 		"kubectl -n default get pvc -o json":                              cmdSinglePVCListJSON,
