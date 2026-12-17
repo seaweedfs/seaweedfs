@@ -277,7 +277,7 @@ func (s3a *S3ApiServer) lifecycleDeleteMarkerIf(bucket, object, normalized, expe
 			Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
 			ExpectedEntry: pointer,
 		}}}
-		versionId, logTsNs, err := s3a.createDeleteMarkerIf(bucket, object, guard)
+		versionId, logTsNs, err := s3a.createDeleteMarkerIf(bucket, object, guard, nil)
 		if err != nil {
 			if errors.Is(err, errLatestVersionChanged) {
 				continue

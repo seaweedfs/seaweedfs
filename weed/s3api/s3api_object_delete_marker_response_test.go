@@ -279,7 +279,7 @@ func TestDeleteNullDeleteMarker(t *testing.T) {
 
 			r := mux.SetURLVars(httptest.NewRequest(http.MethodDelete, "/b/o?versionId=null", nil), map[string]string{"bucket": "b", "object": "o"})
 			if tc.batchPath {
-				result, code := s3a.deleteVersionedObject(r, "b", "o", "null", s3_constants.VersioningSuspended)
+				result, code := s3a.deleteVersionedObject(r, "b", "o", "null", s3_constants.VersioningSuspended, "")
 				require.Equal(t, s3err.ErrNone, code)
 				require.True(t, result.deleteMarker)
 				require.Equal(t, "null", result.versionId)

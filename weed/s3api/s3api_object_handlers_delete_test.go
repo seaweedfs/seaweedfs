@@ -197,7 +197,7 @@ func TestVersionedConditionalDeleteRechecksUnderLock(t *testing.T) {
 				s3a.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
 					if raced && !locked {
 						other := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
-						if _, code := s3a.deleteVersionedObject(other, bucket, object, "", state); code != s3err.ErrNone {
+						if _, code := s3a.deleteVersionedObject(other, bucket, object, "", state, ""); code != s3err.ErrNone {
 							t.Fatalf("competing delete: %v", code)
 						}
 					}
@@ -228,6 +228,83 @@ func TestVersionedConditionalDeleteRechecksUnderLock(t *testing.T) {
 				require.Equal(t, 1, markers, "exactly one delete may leave a marker")
 			})
 		}
+	}
+}
+
+// A routed PUT does not take the object write lock, so it can commit between
+// the If-Match check under that lock and the delete marker. The marker's own
+// transaction must re-check If-Match against the version the PUT made current.
+func TestVersionedConditionalDeleteRechecksInMarkerTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name, ifMatch, putETag string
+		batch                  bool
+		want                   int
+	}{
+		{"overwritten", `"abc123"`, "def456", false, http.StatusPreconditionFailed},
+		{"overwritten in a batch", `"abc123"`, "def456", true, http.StatusPreconditionFailed},
+		{"same content", `"abc123"`, "abc123", false, http.StatusNoContent},
+		{"any version", "*", "def456", false, http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filerImpl, s3a := newVersionedPutFiler(t)
+			s3a.iam = &IdentityAccessManagement{}
+			filerAddr := s3a.option.Filers[0]
+			s3a.objectWriteLockClient = cluster.NewLockClient(s3a.option.GrpcDialOption, filerAddr)
+			s3a.objectWriteLockClient.SetRing([]pb.ServerAddress{filerAddr}, 1)
+			s3a.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
+				return noopObjectWriteLock{}, nil
+			}
+
+			putId := generateVersionId(true)
+			putName := "v_" + putId
+			raced := false
+			filerImpl.mu.Lock()
+			filerImpl.txnCheck = func(*filer_pb.ObjectTransactionRequest) {
+				if raced {
+					return
+				}
+				raced = true
+				filerImpl.entries["/buckets/b/k.versions/"+putName] = &filer_pb.Entry{
+					Name:       putName,
+					Attributes: &filer_pb.FuseAttributes{FileSize: 1},
+					Extended: map[string][]byte{
+						s3_constants.ExtETagKey:      []byte(tc.putETag),
+						s3_constants.ExtVersionIdKey: []byte(putId),
+					},
+				}
+				pointer := filerImpl.entries["/buckets/b/k.versions"]
+				pointer.Extended[s3_constants.ExtLatestVersionIdKey] = []byte(putId)
+				pointer.Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte(putName)
+			}
+			filerImpl.mu.Unlock()
+
+			code := http.StatusNoContent
+			if tc.batch {
+				r := httptest.NewRequest(http.MethodPost, "/b?delete", nil)
+				if _, errCode := s3a.deleteVersionedObject(r, "b", "k", "", s3_constants.VersioningEnabled, tc.ifMatch); errCode != s3err.ErrNone {
+					code = s3err.GetAPIError(errCode).HTTPStatusCode
+				}
+			} else {
+				r := httptest.NewRequest(http.MethodDelete, "/b/k", nil)
+				r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "k"})
+				r.Header.Set(s3_constants.IfMatch, tc.ifMatch)
+				w := httptest.NewRecorder()
+				s3a.DeleteObjectHandler(w, r)
+				code = w.Code
+			}
+
+			require.True(t, raced, "the PUT must land after the check under the lock")
+			require.Equal(t, tc.want, code)
+			filerImpl.mu.Lock()
+			defer filerImpl.mu.Unlock()
+			latest := string(filerImpl.entries["/buckets/b/k.versions"].Extended[s3_constants.ExtLatestVersionFileNameKey])
+			if tc.want == http.StatusPreconditionFailed {
+				require.Equal(t, putName, latest, "the PUT's version must stay current")
+			} else {
+				require.NotEqual(t, putName, latest, "the marker must be current")
+				require.Equal(t, "true", string(filerImpl.entries["/buckets/b/k.versions/"+latest].Extended[s3_constants.ExtDeleteMarkerKey]))
+			}
+		})
 	}
 }
 

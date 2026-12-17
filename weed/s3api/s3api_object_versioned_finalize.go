@@ -76,9 +76,10 @@ func (s3a *S3ApiServer) latestPointerRecompute(bucket, object string, useInverte
 // into .versions in the same transaction, so the recompute's scan sees it even
 // when the gateway's own filer is not the owner; otherwise the version file is
 // already written on the owner. latestGuard, when set, must hold on the
-// .versions directory entry under the same lock. It returns the commit's
-// filer stamp.
-func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionEntry *filer_pb.Entry, latestGuard *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
+// .versions directory entry under the same lock; ifMatch, when set instead,
+// must hold on the object's current version, which the filer resolves through
+// that pointer. It returns the commit's filer stamp.
+func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionEntry *filer_pb.Entry, latestGuard, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
 	mutations := []*filer_pb.ObjectMutation{s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true)}
 	if versionEntry != nil {
 		mutations = append([]*filer_pb.ObjectMutation{{
@@ -92,9 +93,12 @@ func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, 
 		RouteKey:  s3a.objectRouteKey(bucket, object),
 		Mutations: mutations,
 	}
-	if latestGuard != nil {
-		req.Condition = latestGuard
-		req.ConditionKey = s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
+	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
+	switch {
+	case ifMatch != nil:
+		req.Condition, req.ConditionAltKey, req.ConditionPreferAlt = ifMatch, versionsPath, true
+	case latestGuard != nil:
+		req.Condition, req.ConditionKey = latestGuard, versionsPath
 	}
 	resp, err := s3a.objectTxnOnFiler(owner, req)
 	switch {
