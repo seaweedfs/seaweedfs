@@ -190,3 +190,155 @@ func TestStatusPortForwardGoesToTheHoldersNamespace(t *testing.T) {
 		}
 	}
 }
+
+// Only the Deployment that serves another namespace is left out, never the
+// whole volume: what is here under the same volume ID is still shown.
+func TestKubernetesInventoryCollector_MixedHoldersKeepTheLocalOnes(t *testing.T) {
+	teamB := `"sw-block.seaweedfs.com/pvc-namespace":"team-b"`
+	t.Run("a local orphan beside a holder of team-b", func(t *testing.T) {
+		inventory, err := collectHolderNS(t, "kube-system", map[string]string{
+			holderNSPVCList:   holderNSNone,
+			holderNSPVList:    holderNSNone,
+			holderNSAppList:   holderNSDeployments(holderNSDeployment("default", "pvc-x", "")),
+			holderNSChartList: holderNSDeployments(holderNSDeployment("kube-system", "pvc-x", teamB)),
+		})
+		if err != nil {
+			t.Fatalf("collect: %v", err)
+		}
+		if len(inventory.Volumes) != 1 || inventory.Volumes[0].ObservedReplicas != 1 || !containsString(inventory.Volumes[0].Issues, "orphan-blockvolume-deploy=sw-blockvolume-pvc-x-r1") {
+			t.Fatalf("volumes=%+v, want the orphan of namespace default and only it", inventory.Volumes)
+		}
+	})
+	t.Run("an unannotated orphan in the holder namespace beside one of team-b", func(t *testing.T) {
+		inventory, err := collectHolderNS(t, "kube-system", map[string]string{
+			holderNSPVCList:   holderNSNone,
+			holderNSPVList:    holderNSNone,
+			holderNSAppList:   holderNSNone,
+			holderNSChartList: holderNSDeployments(holderNSDeployment("kube-system", "pvc-x", teamB), holderNSDeployment("kube-system", "pvc-x", "")),
+		})
+		if err != nil {
+			t.Fatalf("collect: %v", err)
+		}
+		if len(inventory.Volumes) != 1 || inventory.Volumes[0].ObservedReplicas != 1 {
+			t.Fatalf("volumes=%+v, want the unannotated Deployment reported", inventory.Volumes)
+		}
+	})
+	t.Run("a Deployment beside the PVCs is shown also when its PV is claimed elsewhere", func(t *testing.T) {
+		inventory, err := collectHolderNS(t, "kube-system", map[string]string{
+			holderNSPVCList:   holderNSNone,
+			holderNSPVList:    holderNSDeployments(holderNSPV("pvc-x", "team-b", "app-b")),
+			holderNSAppList:   holderNSDeployments(holderNSDeployment("default", "pvc-x", "")),
+			holderNSChartList: holderNSNone,
+		})
+		if err != nil {
+			t.Fatalf("collect: %v", err)
+		}
+		if len(inventory.Volumes) != 1 {
+			t.Fatalf("volumes=%+v, want the Deployment in namespace default reported, as before", inventory.Volumes)
+		}
+	})
+}
+
+// Two PVs can carry one volume handle (a Released one and its successor). The
+// order of the PV list must not decide.
+func TestKubernetesInventoryCollector_AnyClaimHereKeepsTheHolder(t *testing.T) {
+	here := `{"metadata":{"name":"pv-here"},"spec":{"claimRef":{"namespace":"default","name":"app-gone","uid":"u1"},"csi":{"driver":"block.csi.seaweedfs.com","volumeHandle":"pvc-x"}}}`
+	there := `{"metadata":{"name":"pv-there"},"spec":{"claimRef":{"namespace":"team-b","name":"app-b","uid":"u2"},"csi":{"driver":"block.csi.seaweedfs.com","volumeHandle":"pvc-x"}}}`
+	for _, pvs := range [][]string{{here, there}, {there, here}} {
+		inventory, err := collectHolderNS(t, "kube-system", map[string]string{
+			holderNSPVCList:   holderNSNone,
+			holderNSPVList:    holderNSDeployments(pvs...),
+			holderNSAppList:   holderNSNone,
+			holderNSChartList: holderNSDeployments(holderNSDeployment("kube-system", "pvc-x", "")),
+		})
+		if err != nil {
+			t.Fatalf("collect: %v", err)
+		}
+		if len(inventory.Volumes) != 1 {
+			t.Fatalf("PV order %v: volumes=%+v, want the holder reported", pvs, inventory.Volumes)
+		}
+	}
+}
+
+// A PVC deleted and created again under its old name: the Released PV still
+// names it, with the old UID. The new PVC has the new PV and no holder yet;
+// the old volume's holder is an orphan.
+func TestKubernetesInventoryCollector_RecreatedPVCDoesNotTakeTheOldVolume(t *testing.T) {
+	pv := func(name, uid string) string {
+		return fmt.Sprintf(`{"metadata":{"name":%[1]q},"spec":{"claimRef":{"namespace":"default","name":"app","uid":%[2]q},"csi":{"driver":"block.csi.seaweedfs.com","volumeHandle":%[1]q}}}`, name, uid)
+	}
+	pvc := func(volumeName string) string {
+		return fmt.Sprintf(`{"items":[{"metadata":{"name":"app","namespace":"default","uid":"new"},"spec":{"volumeName":%q,"storageClassName":"sw-block-dynamic"},"status":{"phase":"Bound"}}]}`, volumeName)
+	}
+	byID := func(inventory VolumeInventory) map[string]VolumeInventoryVolume {
+		out := map[string]VolumeInventoryVolume{}
+		for _, volume := range inventory.Volumes {
+			out[volume.VolumeID] = volume
+		}
+		return out
+	}
+	for _, order := range [][]string{{pv("pv-new", "new"), pv("pv-old", "old")}, {pv("pv-old", "old"), pv("pv-new", "new")}} {
+		inventory, err := collectHolderNS(t, "kube-system", map[string]string{
+			holderNSPVCList:   pvc("pv-new"),
+			holderNSPVList:    holderNSDeployments(order...),
+			holderNSAppList:   holderNSNone,
+			holderNSChartList: holderNSDeployments(holderNSDeployment("kube-system", "pv-old", "")),
+		})
+		if err != nil {
+			t.Fatalf("collect: %v", err)
+		}
+		volumes := byID(inventory)
+		if len(volumes) != 2 || volumes["pv-new"].PVCName != "app" || !containsString(volumes["pv-new"].Issues, "generated_deployment_missing") ||
+			!containsString(volumes["pv-old"].Issues, "orphan-blockvolume-deploy=sw-blockvolume-pv-old-r1") {
+			t.Fatalf("PV order %v:\nvolumes=%+v\nwant pv-new bound to app without a holder, and pv-old an orphan", order, inventory.Volumes)
+		}
+	}
+	t.Run("not bound yet", func(t *testing.T) {
+		inventory, err := collectHolderNS(t, "kube-system", map[string]string{
+			holderNSPVCList:   pvc(""),
+			holderNSPVList:    holderNSDeployments(pv("pv-old", "old")),
+			holderNSAppList:   holderNSNone,
+			holderNSChartList: holderNSDeployments(holderNSDeployment("kube-system", "pv-old", "")),
+		})
+		if err != nil {
+			t.Fatalf("collect: %v", err)
+		}
+		if old := byID(inventory)["pv-old"]; old.PVCName != Unavailable || !containsString(old.Issues, "orphan-blockvolume-deploy=sw-blockvolume-pv-old-r1") {
+			t.Fatalf("volumes=%+v, want pv-old an orphan and not the unbound PVC's volume", inventory.Volumes)
+		}
+	})
+}
+
+// spec.volumeName alone is not a binding: a PV that names another claim, or
+// this claim's predecessor by UID, is said to be so.
+func TestKubernetesInventoryCollector_PVOfAnotherClaimIsNotTakenSilently(t *testing.T) {
+	inventory, err := collectHolderNS(t, "kube-system", map[string]string{
+		holderNSPVCList:   singlePVCListJSON, // app-a, uid-a, volumeName pvc-a
+		holderNSPVList:    `{"items":[{"metadata":{"name":"pvc-a"},"spec":{"claimRef":{"namespace":"default","name":"app-a","uid":"uid-before"},"csi":{"driver":"block.csi.seaweedfs.com","volumeHandle":"pvc-a"}}}]}`,
+		holderNSAppList:   holderNSNone,
+		holderNSChartList: holderNSDeployments(holderNSDeployment("kube-system", "pvc-a", "")),
+	})
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if len(inventory.Volumes) != 1 || !containsString(inventory.Volumes[0].Issues, "pv_claim_mismatch=pvc-a") {
+		t.Fatalf("volumes=%+v, want the mismatch named", inventory.Volumes)
+	}
+}
+
+// A holder process of another namespace's volume on this host has a placement.
+func TestKubernetesInventoryCollector_ProcessOfAnotherNamespacesHolderIsPlaced(t *testing.T) {
+	inventory, err := collectHolderNS(t, "kube-system", map[string]string{
+		holderNSPVCList:   holderNSNone,
+		holderNSPVList:    holderNSDeployments(holderNSPV("pvc-other", "team-b", "app-b")),
+		holderNSAppList:   holderNSNone,
+		holderNSChartList: holderNSDeployments(holderNSDeployment("kube-system", "pvc-other", "")),
+		"ps -eo args":     "blockvolume --server-id=m02 --volume-id=pvc-other --replica-id=r1 --status-addr=127.0.0.1:23260\n",
+	})
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if len(inventory.Volumes) != 0 {
+		t.Fatalf("volumes=%+v, want none", inventory.Volumes)
+	}
+}
