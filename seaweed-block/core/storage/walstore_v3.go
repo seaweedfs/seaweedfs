@@ -224,9 +224,14 @@ func (s *WALStore) FormatV3() bool { return s.v3 != nil }
 
 func (s *WALStore) latchV3(err error) {
 	if err != nil {
-		s.ioFault.CompareAndSwap(nil, NewSubstrateIOFailure(err,
-			"v3 durable persistence failed; the open store refuses further Syncs, writes and checkpoints"))
-		s.recordFault(err)
+		// Only the latch's winner records; a re-latch (the descriptor
+		// publisher latching a leaf failure again) waits on that attempt.
+		if s.ioFault.CompareAndSwap(nil, NewSubstrateIOFailure(err,
+			"v3 durable persistence failed; the open store refuses further Syncs, writes and checkpoints")) {
+			s.recordFault(err)
+		} else {
+			s.waitFaultRecorded()
+		}
 	}
 }
 

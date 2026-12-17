@@ -1590,13 +1590,17 @@ func (s *WALStore) noteFsyncFailure(err error) error {
 	if err == nil {
 		return nil
 	}
-	s.ioFault.CompareAndSwap(nil, NewSubstrateIOFailure(
+	// Fenced in memory at once. Only the latch's winner records the fault;
+	// a later latch of the same store waits on that one attempt, so the
+	// error is never returned before the marker is durable.
+	if s.ioFault.CompareAndSwap(nil, NewSubstrateIOFailure(
 		fmt.Errorf("%w: %w", ErrFsyncFailed, err),
 		"fsync failed; the open store refuses further Syncs, writes and checkpoints",
-	))
-	// Fenced in memory above; the marker is durable before the error is
-	// reported (the marker is persisted before the report).
-	s.recordFault(err)
+	)) {
+		s.recordFault(err)
+	} else {
+		s.waitFaultRecorded()
+	}
 	return err
 }
 
@@ -1630,12 +1634,19 @@ func (s *WALStore) syncFile(write, sync func() error) error {
 // recording takes no store lock (writeDurable is file I/O only).
 func (s *WALStore) stickyIOFault() error {
 	if f := s.ioFault.Load(); f != nil {
-		if !s.faultRecordedDone.Load() {
-			<-s.faultRecorded()
-		}
+		s.waitFaultRecorded()
 		return f
 	}
 	return nil
+}
+
+// waitFaultRecorded returns once the latched fault is recorded. On the
+// marker-failure path it does not return while the process lives (see
+// recordFault).
+func (s *WALStore) waitFaultRecorded() {
+	if !s.faultRecordedDone.Load() {
+		<-s.faultRecorded()
+	}
 }
 
 // faultRecorded is the channel closed when the latched fault is recorded.
