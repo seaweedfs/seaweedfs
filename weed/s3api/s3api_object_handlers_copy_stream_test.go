@@ -116,6 +116,11 @@ func TestStreamCopyChunkRangeFallsBackToNextReplica(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var uploads int
 			destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// this server can take the closed down replica's port
+				if r.Method != http.MethodPost {
+					http.NotFound(w, r)
+					return
+				}
 				uploads++
 				reader, err := r.MultipartReader()
 				if err != nil {
