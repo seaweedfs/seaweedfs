@@ -232,7 +232,8 @@ in the same shell. Never disconnect a disk that is still mounted.
 
 If the disconnect succeeded but the check after it stopped (a subsystem record could not be read), the device may
 be gone: do not run the mount check. Resolve the read error and run only `L=$(nqn_left) && [ "$L" = no ] && echo
-detached` in the same shell.
+detached` in the same shell. If `echo "$L"` then prints `yes`, the NQN is still connected: the disconnect did not finish, so handle it as a
+failed disconnect (above): the mount check, then the disconnect with its NQN check again.
 
 The data stays in `./swb-mini`. `mini` prints the `--reuse` command that starts the same trial again.
 

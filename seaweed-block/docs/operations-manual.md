@@ -684,7 +684,8 @@ Then fix the cause and run only the disconnect or logout, then the stop (for NVM
 `sudo nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] && sudo /usr/local/bin/sw-block volume stop v1`).
 If the disconnect succeeded but `nqn_left` then stopped (a subsystem record could not be read), the device may be
 gone: do not run the mount check. Resolve the read error and run only
-`L=$(nqn_left) && [ "$L" = no ] && sudo /usr/local/bin/sw-block volume stop v1`.
+`L=$(nqn_left) && [ "$L" = no ] && sudo /usr/local/bin/sw-block volume stop v1`. If `echo "$L"` then prints `yes`, the NQN is still connected: the disconnect did not finish, so handle it as a
+failed disconnect: the mount check, then the disconnect with its NQN check and the stop again.
 
 If only `volume stop` failed (the line runs it only after the unmount and the disconnect or logout succeeded), the
 device may already be gone, so this check does not apply. Do not reattach the volume to check it. Read the stop's
@@ -1827,7 +1828,9 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
    mount check (it must print `nothing mounted`), fix the cause and run only
    `nvme disconnect -n "$NQN" && L=$(nqn_left) && [ "$L" = no ] && echo detached`. If the disconnect succeeded but
    `nqn_left` stopped on a record it could not read, do not run the mount check: resolve the read error and run
-   only `L=$(nqn_left) && [ "$L" = no ] && echo detached`. Leave the holder running.
+   only `L=$(nqn_left) && [ "$L" = no ] && echo detached`. If `echo "$L"` then prints `yes`, the NQN is still
+   connected: handle it as a failed disconnect (the mount check, then the disconnect with its NQN check again).
+   Leave the holder running.
 2. **On A**, read the current replica `R` and epoch `E`, then seal. Copy the returned sealed HEAD generation `G`:
 
    ```sh
