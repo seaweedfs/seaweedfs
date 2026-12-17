@@ -82,3 +82,26 @@ func TestModeSelectSavingPagesIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// No page is saved, so MODE SENSE for the saved values is refused with
+// SAVING PARAMETERS NOT SUPPORTED instead of answering the current ones.
+func TestModeSenseForSavedValuesIsRefused(t *testing.T) {
+	for _, ten := range []bool{false, true} {
+		h := newHandlerForTest(t)
+		var cdb [16]byte
+		if ten {
+			cdb[0] = iscsi.ScsiModeSense10
+			binary.BigEndian.PutUint16(cdb[7:9], 255)
+		} else {
+			cdb[0] = iscsi.ScsiModeSense6
+			cdb[4] = 255
+		}
+		cdb[2] = 0x03<<6 | 0x08
+		r := h.HandleCommand(context.Background(), cdb, nil)
+		if r.Status != iscsi.StatusCheckCondition || r.SenseKey != iscsi.SenseIllegalRequest ||
+			r.ASC != iscsi.ASCSavingParamsNotSupported || r.ASCQ != 0 {
+			t.Fatalf("ten=%v: status=0x%02x sense=0x%02x asc=0x%02x ascq=0x%02x; want CHECK CONDITION, ILLEGAL REQUEST, SAVING PARAMETERS NOT SUPPORTED",
+				ten, r.Status, r.SenseKey, r.ASC, r.ASCQ)
+		}
+	}
+}

@@ -625,10 +625,15 @@ func (h *SCSIHandler) readCapacity16(cdb [16]byte) SCSIResult {
 // page data for pages 0x08 (Caching) and 0x0A (Control); 0x3F
 // returns all. Other pages produce an empty mode page set,
 // matching V2. Page control 01 returns the changeable-values mask,
-// which is all zero: MODE_SELECT applies nothing. The header shape differs between 6-byte and 10-byte
+// which is all zero: MODE_SELECT applies nothing. Page control 11
+// (saved values) returns SAVING PARAMETERS NOT SUPPORTED: no page is
+// saved. The header shape differs between 6-byte and 10-byte
 // variants; page body is shared via buildModePages.
 
 func (h *SCSIHandler) modeSense6(cdb [16]byte) SCSIResult {
+	if cdb[2]>>6 == pcSaved {
+		return illegalRequest(ASCSavingParamsNotSupported, 0x00, "MODE_SENSE: no mode page is saved")
+	}
 	allocLen := cdb[4]
 	if allocLen == 0 {
 		allocLen = 4
@@ -645,6 +650,9 @@ func (h *SCSIHandler) modeSense6(cdb [16]byte) SCSIResult {
 }
 
 func (h *SCSIHandler) modeSense10(cdb [16]byte) SCSIResult {
+	if cdb[2]>>6 == pcSaved {
+		return illegalRequest(ASCSavingParamsNotSupported, 0x00, "MODE_SENSE: no mode page is saved")
+	}
 	allocLen := binary.BigEndian.Uint16(cdb[7:9])
 	if allocLen == 0 {
 		allocLen = 8
@@ -660,9 +668,12 @@ func (h *SCSIHandler) modeSense10(cdb [16]byte) SCSIResult {
 	return SCSIResult{Status: StatusGood, Data: data}
 }
 
-// pcChangeable is the MODE SENSE page control asking for the
-// changeable-values mask (SPC-5 §6.14.1).
-const pcChangeable = 0x01
+// pcChangeable and pcSaved are the MODE SENSE page controls asking for
+// the changeable-values mask and the saved values (SPC-5 §6.14.1).
+const (
+	pcChangeable = 0x01
+	pcSaved      = 0x03
+)
 
 // buildModePages returns the requested pages. With changeable set it
 // returns the changeable-values mask instead: no parameter can be
