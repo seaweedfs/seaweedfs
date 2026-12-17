@@ -6,10 +6,12 @@ import "time"
 //
 // Scope (port plan §7 Batch 11b):
 //   - Set Features  (opcode 0x09)
+//       FID 0x06  Volatile Write Cache   — always enabled; a disable is refused
 //       FID 0x07  Number of Queues       — grants NSQR/NCQR
 //       FID 0x0F  Keep Alive Timer       — store only (no timer)
 //       FID 0x16  Host Behavior Support -- negotiated ACRE only
 //   - Get Features  (opcode 0x0A)
+//       FID 0x06                         — enabled
 //       FID 0x07 / 0x0F                  — round-trip what was set
 //   - Keep Alive    (opcode 0x18)        — unconditional Success
 //   - Async Event Request (opcode 0x0C)  — non-blocking park
@@ -26,11 +28,15 @@ import "time"
 //   #3 CC.EN→CSTS.RDY synchronous in controller.go setCC.
 //   #4 OAES advertises ANA Change Notice only when an ANA provider exists.
 
+// volatileWriteCacheEnabled is WCE, bit 0 of that feature's value.
+const volatileWriteCacheEnabled uint32 = 1
+
 // Set Features / Get Features feature IDs (NVMe 1.3 §5.21).
 const (
-	featNumberOfQueues uint8 = 0x07
-	featKeepAliveTimer uint8 = 0x0F
-	featHostBehavior   uint8 = 0x16
+	featVolatileWriteCache uint8 = 0x06
+	featNumberOfQueues     uint8 = 0x07
+	featKeepAliveTimer     uint8 = 0x0F
+	featHostBehavior       uint8 = 0x16
 )
 
 // handleSetFeatures services admin opcode 0x09.
@@ -62,6 +68,14 @@ func (s *Session) handleSetFeatures(req *Request) error {
 			req.resp.Status = MakeStatusField(SCTGeneric, SCInvalidField, true)
 		} else {
 			s.ctrl.setACRE(req.payload[0] == 1)
+		}
+		s.enqueueResponse(&response{resp: req.resp})
+		return nil
+	case featVolatileWriteCache:
+		// A write is durable only after a Flush or with FUA. No mode syncs
+		// each write, so a disable must not be acknowledged.
+		if cmd.D11&volatileWriteCacheEnabled == 0 {
+			req.resp.Status = MakeStatusField(SCTCommandSpecific, SCFeatureNotChangeable, true)
 		}
 		s.enqueueResponse(&response{resp: req.resp})
 		return nil
@@ -116,6 +130,10 @@ func (s *Session) handleGetFeatures(req *Request) error {
 			data[0] = 1
 		}
 		s.enqueueResponse(&response{resp: req.resp, c2hData: data})
+		return nil
+	case featVolatileWriteCache:
+		req.resp.DW0 = volatileWriteCacheEnabled // as Identify Controller advertises
+		s.enqueueResponse(&response{resp: req.resp})
 		return nil
 	case featNumberOfQueues:
 		req.resp.DW0 = s.ctrl.getNumQueues()
