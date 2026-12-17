@@ -172,7 +172,8 @@ DEV=
 Continue only after it prints `device:` and no `STOP`. Then check the device and format it, in the same shell. The
 `sudo sh -c` part opens the device first and holds it open while it checks the NQN and device number again (the
 number of the device node it opened, from `lsblk`, as well as sysfs), runs `wipefs`, `mkfs.ext4` and the mount: an
-open disk keeps its name and number, so no other disk can take them meanwhile.
+open disk keeps its name and number, so no other disk can take them meanwhile. Do not reconnect the NQN or attach
+other disks while the trial runs.
 
 ```bash
 [ -n "$DEV" ] && N=${DEV#/dev/} && [ -b "$DEV" ] &&
