@@ -186,6 +186,18 @@ if (cd "$repo" && bash "$changed" 0000000000000000000000000000000000000001 "$mai
 	fail=1
 fi
 
+# A file of the model map keeps the full review before the merge: its model
+# citation is a claim that a reviewer checks, and this route has none before.
+map=$here/../model-code-trace.tsv
+grep -v '^#' "$map" | cut -f1 | sort -u | while IFS= read -r path; do printf 'M\0%s\0' "$path"; done >"$changes"
+mapped=$(tr -cd '\000' <"$changes" | wc -c | tr -d ' ')
+((mapped > 100)) || { echo "FAIL model map: only $((mapped / 2)) files read"; fail=1; }
+denied=$(bash "$check" "$allow" <"$changes" | grep -c '^DENY ' || true)
+if [[ $denied != "$((mapped / 2))" ]]; then
+	echo "FAIL model map: $((mapped / 2 - denied)) of $((mapped / 2)) mapped files pass the allow list"
+	fail=1
+fi
+
 # The workflow reruns on every change that can change the verdict, including
 # a retarget (edited).
 types=$(sed -n 's/^ *types: *\[\(.*\)\].*/\1/p' "$workflow" | tr -d ' ')

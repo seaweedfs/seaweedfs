@@ -28,15 +28,34 @@ The mapping is the source of accepted citations; private model names and
 storage locations do not belong in the public map or PR description.
 
 For every changed mapped path, including deletions, the PR's `Model:` line
-must contain a listed action or `NONE (pure function of Module)` for that
-module. Separate multiple citations with semicolons, for example:
+must contain a listed action, `NONE (pure function of Module)` for that
+module, or `NONE (outside the modules of path: function)`. Separate multiple
+citations with semicolons, for example:
 
 ```text
 Model: EngineAdapter.Begin; MoveAdmission.Revoke; NONE (pure function of RestoreTarget)
 ```
 
-Unmapped paths keep the existing spec-trace policy. The pure-function
-declaration is a review claim; CI checks its module, not its truth.
+The table maps whole files. Use the last form when the changed function
+implements none of the modules that the table lists for its file. `path` is the
+file as the table spells it, and `function` is one Go name, `Name` or
+`Type.Name`. Write one such citation for each changed function. If the function
+implements a module that the table does not list, add the row instead.
+
+For the reviewer: CI accepts a file as soon as one citation fits it. Compare
+the citations with all functions that the change touches in that file. A
+function without its own is a finding.
+
+Unmapped paths keep the existing spec-trace policy. Both `NONE` forms are
+review claims: CI checks the module, or the path and the form, not their truth.
+So a file of this table never takes the `post-merge-review` route: it may not
+be on that allow list.
+
+The check reads the changed paths as the table spells them (`core/...`). A path
+with `seaweed-block/` in front matches no row, so the check refuses the list.
+Start the scripts that list the changes in the directory `seaweed-block/`
+itself. In a directory below it they print shorter paths and leave out every
+change elsewhere, and the check cannot see that.
 
 ## Adding a model or file
 

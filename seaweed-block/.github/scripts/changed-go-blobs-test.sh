@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Self-test of changed-go-blobs.sh and of the fetch setting the PR checks use:
-# a PR tree that names a '..' entry must neither write outside the output
-# directory nor be fetched at all.
+# Self-test of changed-go-blobs.sh, of post-merge-review-changed.sh, and of the
+# fetch setting the PR checks use: a PR tree that names a '..' entry must
+# neither write outside the output directory nor be fetched at all. Run inside
+# the module, both scripts name its files as the model map does.
 set -euo pipefail
-script=$(cd "$(dirname "$0")" && pwd)/changed-go-blobs.sh
+here=$(cd "$(dirname "$0")" && pwd)
+script=$here/changed-go-blobs.sh
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 fail() { echo "changed-go-blobs-test: FAIL: $*" >&2; exit 1; }
@@ -50,4 +52,27 @@ cd "$t/c"
 if git -c fetch.fsckObjects=true fetch -q --no-tags "$t/r" "+refs/pull/1/head:refs/remotes/pr/head" 2>"$t/err2"; then
   fail "fetch with fsckObjects accepted a '..' tree"
 fi
-echo "changed-go-blobs-test: PASS (3 cases)"
+
+# 4. The module is a subdirectory of the repository and the checks run inside
+# it. A path with the module's directory in front matches no line of the model
+# map, so a check that gets one passes and has looked at nothing.
+git init -q "$t/m"
+cd "$t/m"
+git config user.email t@example.com
+git config user.name t
+mkdir -p module/core other
+printf 'package core\n' >module/core/a.go
+printf 'package other\n' >other/b.go
+git add . && git commit -q -m base
+base=$(git rev-parse HEAD)
+printf 'package core\n\nvar X = 1\n' >module/core/a.go
+printf 'package other\n\nvar Y = 1\n' >other/b.go
+git add . && git commit -q -m change
+cd module
+got=$(bash "$here/post-merge-review-changed.sh" "$base" HEAD | tr '\0' ' ')
+[ "$got" = "M core/a.go " ] || fail "changed paths inside the module are '$got', want 'M core/a.go '"
+bash "$script" "$base" HEAD "$t/out4"
+got=$(cd "$t/out4" && find . -type f | sort | tr '\n' ' ')
+[ "$got" = "./new/core/a.go ./old/core/a.go " ] || fail "blobs inside the module are '$got'"
+grep -q 'var X' "$t/out4/new/core/a.go" || fail "the new blob inside the module is not the changed one"
+echo "changed-go-blobs-test: PASS (4 cases)"
