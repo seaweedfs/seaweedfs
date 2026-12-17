@@ -1860,6 +1860,38 @@ func TestCompareChunksKeepsIncomingManifestVolumeError(t *testing.T) {
 	}
 }
 
+func TestCompareChunksClearsWaitOfOldManifestWhenIncomingFails(t *testing.T) {
+	packed := []*filer_pb.FileChunk{{FileId: "5,01637037d6", Size: 20}}
+	filer_pb.BeforeEntrySerialization(packed)
+	manifest, err := proto.Marshal(&filer_pb.FileChunkManifest{Chunks: packed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(manifest) }))
+	defer server.Close()
+	lookup := func(ctx context.Context, fileId string) ([]string, error) {
+		if strings.HasPrefix(fileId, "6,") {
+			return []string{server.URL + "/" + fileId}, nil
+		}
+		return nil, source.ErrVolumeNotFound
+	}
+
+	fs := &FilerSink{}
+	expired := time.Now().Add(-2 * sourceRecoveryGrace)
+	fs.missingVolumes.Store("6", expired)
+	fs.missingNeedles.Store("6,03637037d6", expired)
+	old := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "6,03637037d6", Size: 20, IsChunkManifest: true}}}
+	incoming := &filer_pb.Entry{Chunks: []*filer_pb.FileChunk{{FileId: "7,04637037d6", Size: 20, IsChunkManifest: true}}}
+	if _, _, err := fs.compareChunks(context.Background(), lookup, nil, old, incoming); !errors.Is(err, source.ErrVolumeNotFound) {
+		t.Fatalf("the incoming manifest has no volume, got %v", err)
+	}
+	_, volumeWaits := fs.missingVolumes.Load("6")
+	_, needleWaits := fs.missingNeedles.Load("6,03637037d6")
+	if volumeWaits || needleWaits {
+		t.Error("the old manifest was read, so its waits must end even though the incoming one failed")
+	}
+}
+
 // A truncate through a manifest leaves the chunks it held in its place. They
 // are not new to the source, but the destination holds them only through its
 // copy of the manifest, which goes away: they must be copied.

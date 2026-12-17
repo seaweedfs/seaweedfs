@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -549,16 +548,20 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 var errOldManifestVolumeNotFound = errors.New("old manifest volume not found")
 
 func (fs *FilerSink) compareChunks(ctx context.Context, lookupFileIdFn wdclient.LookupFileIdFunctionType, filerJwtFn security.FilerJwtProvider, oldEntry, newEntry *filer_pb.Entry) (deletedChunks, newChunks []*filer_pb.FileChunk, err error) {
-	aData, aMeta, aErr := filer.ResolveChunkManifestWithFilerJwt(ctx, lookupFileIdFn, filerJwtFn, oldEntry.GetChunks(), 0, math.MaxInt64, nil)
+	resolve := func(entry *filer_pb.Entry) (data, manifests []*filer_pb.FileChunk, err error) {
+		data, manifests, err = filer.ResolveChunkManifestWithFilerJwt(ctx, lookupFileIdFn, filerJwtFn, entry.GetChunks(), 0, math.MaxInt64, nil)
+		for _, manifest := range manifests {
+			fs.sourceServed(manifest.GetFileIdString())
+		}
+		return
+	}
+	aData, aMeta, aErr := resolve(oldEntry)
 	if aErr != nil && !errors.Is(aErr, source.ErrVolumeNotFound) {
 		return nil, nil, aErr
 	}
-	bData, bMeta, bErr := filer.ResolveChunkManifestWithFilerJwt(ctx, lookupFileIdFn, filerJwtFn, newEntry.GetChunks(), 0, math.MaxInt64, nil)
+	bData, bMeta, bErr := resolve(newEntry)
 	if bErr != nil {
 		return nil, nil, bErr
-	}
-	for _, manifest := range slices.Concat(aMeta, bMeta) {
-		fs.sourceServed(manifest.GetFileIdString())
 	}
 	if aErr != nil {
 		// Only the old entry needs the missing volume. The two can share a
