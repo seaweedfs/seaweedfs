@@ -107,13 +107,27 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 
 	volumes := make([]VolumeInventoryVolumeInput, 0, len(pvcs))
 	claimedVolumeIDs := map[string]bool{}
+	// Volumes whose PV a PVC names but is not bound to: whose they are is open.
+	unresolvedVolumeIDs := map[string]bool{}
 	for _, pvc := range pvcs {
 		pv, hasPV := pvByName[pvc.Spec.VolumeName]
 		if !isSeaweedBlockPVC(pvc, pv, hasPV) {
 			continue
 		}
-		claimMismatch := hasPV && !pvIsBoundTo(pv, pvc)
-		hasPV = hasPV && !claimMismatch
+		if hasPV && !pvIsBoundTo(pv, pvc) {
+			unresolvedVolumeIDs[firstNonEmpty(pv.Spec.CSI.VolumeHandle, pv.Metadata.Name)] = true
+			unresolved := VolumeInventoryVolumeInput{
+				VolumeID:          Unavailable,
+				Namespace:         pvc.Metadata.Namespace,
+				PVCName:           pvc.Metadata.Name,
+				PVName:            pv.Metadata.Name,
+				ReplicationFactor: 1,
+				Issues:            []string{"pv_claim_mismatch=" + pv.Metadata.Name},
+			}
+			applyClaimProfile(&unresolved, cfg.ClaimProfile)
+			volumes = append(volumes, unresolved)
+			continue
+		}
 		pvName := pvc.Spec.VolumeName
 		volumeID := pvc.Spec.VolumeName
 		var replicationFactorIssue string
@@ -139,9 +153,6 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 		if replicationFactorIssue != "" {
 			volume.Issues = append(volume.Issues, replicationFactorIssue)
 		}
-		if claimMismatch {
-			volume.Issues = append(volume.Issues, "pv_claim_mismatch="+pvc.Spec.VolumeName)
-		}
 		if len(volume.Replicas) == 0 {
 			volume.Issues = append(volume.Issues, "generated_deployment_missing")
 		}
@@ -166,6 +177,10 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 				"orphan-blockvolume-deploy=" + strings.Join(replicaDeploymentNames(replicas), ","),
 				"heartbeat-without-placement=" + strings.Join(replicaServerIDs(replicas), ",") + " state=unadmitted-by-master reason=no-matching-pvc-or-pv",
 			},
+		}
+		if unresolvedVolumeIDs[volumeID] {
+			// Not an orphan: no evidence that the holder may be removed.
+			orphan.Issues = []string{"holder-claim-unresolved=" + strings.Join(replicaDeploymentNames(replicas), ",")}
 		}
 		applyClaimProfile(&orphan, cfg.ClaimProfile)
 		volumes = append(volumes, orphan)

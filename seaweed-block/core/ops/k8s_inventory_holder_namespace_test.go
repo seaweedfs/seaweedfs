@@ -29,9 +29,11 @@ func holderNSDeployment(namespace, volumeID, annotations string) string {
 		namespace, volumeID, annotations)
 }
 
+// holderNSPV is a PV bound to the claim app-<x>, whose UID is uid-<x> as in
+// singlePVCListJSON.
 func holderNSPV(volumeID, claimNamespace, claim string) string {
-	return fmt.Sprintf(`{"metadata":{"name":%[1]q},"spec":{"claimRef":{"namespace":%[2]q,"name":%[3]q,"uid":"uid"},"csi":{"driver":"block.csi.seaweedfs.com","volumeHandle":%[1]q}}}`,
-		volumeID, claimNamespace, claim)
+	return fmt.Sprintf(`{"metadata":{"name":%[1]q},"spec":{"claimRef":{"namespace":%[2]q,"name":%[3]q,"uid":%[4]q},"csi":{"driver":"block.csi.seaweedfs.com","volumeHandle":%[1]q}}}`,
+		volumeID, claimNamespace, claim, strings.Replace(claim, "app-", "uid-", 1))
 }
 
 func collectHolderNS(t *testing.T, holderNamespace string, outputs map[string]string) (VolumeInventory, error) {
