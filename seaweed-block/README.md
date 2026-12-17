@@ -170,8 +170,9 @@ DEV=
 ```
 
 Continue only after it prints `device:` and no `STOP`. Then check the device and format it, in the same shell. The
-`sudo sh -c` part opens the device first and holds it open while it checks the NQN and device number again, runs
-`wipefs`, `mkfs.ext4` and the mount: an open disk keeps its name and number, so no other disk can take them meanwhile.
+`sudo sh -c` part opens the device first and holds it open while it checks the NQN and device number again (the
+number of the device node it opened, from `lsblk`, as well as sysfs), runs `wipefs`, `mkfs.ext4` and the mount: an
+open disk keeps its name and number, so no other disk can take them meanwhile.
 
 ```bash
 [ -n "$DEV" ] && N=${DEV#/dev/} && [ -b "$DEV" ] &&
@@ -186,7 +187,7 @@ Continue only after it prints `device:` and no `STOP`. Then check the device and
   printf '%s\n' "$MI" | awk -v m="$MAJMIN" '$3 == m {f=1} END {exit (f ? 1 : 0)}' &&
   FSUUID=$(cat /proc/sys/kernel/random/uuid) && [ -n "$FSUUID" ] &&               # chosen before the format
   sudo mkdir -p /mnt/v1 &&
-  sudo sh -c 'exec 3< "$1" &&
+  sudo sh -c 'exec 3< "$1" && B=$(lsblk -dnr -o MAJ:MIN "$1") && [ "$B" = "$3" ] &&
     read -r n < "/sys/block/${1#/dev/}/device/subsysnqn" && [ "$n" = "$2" ] &&
     read -r M2 < "/sys/block/${1#/dev/}/dev" && [ "$M2" = "$3" ] &&
     SIG=$(wipefs -- "$1") && [ -z "$SIG" ] && mkfs.ext4 -U "$4" "$1" && mount "$1" /mnt/v1' \
@@ -203,7 +204,8 @@ the trial's namespace with the device number the format block checked (`MAJMIN`)
 ```bash
 N=${DEV#/dev/} && read -r n < "/sys/block/$N/device/subsysnqn" && [ "$n" = "$NQN" ] &&
   read -r D < "/sys/block/$N/dev" && [ -n "$MAJMIN" ] && [ "$D" = "$MAJMIN" ] &&
-  U=$(sudo blkid -o value -s UUID "$DEV") && [ -n "$FSUUID" ] && [ "$U" = "$FSUUID" ] && echo 'still the trial disk'
+  B=$(lsblk -dnr -o MAJ:MIN "$DEV") && [ "$B" = "$MAJMIN" ] &&                     # the node DEV opens
+  U=$(sudo blkid -p -o value -s UUID "$DEV") && [ -n "$FSUUID" ] && [ "$U" = "$FSUUID" ] && echo 'still the trial disk'
 ```
 
 If it prints nothing, stop. If the mount failed, run `sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1`; if it
