@@ -29,7 +29,7 @@ type storeAdmission struct {
 // exists:
 //
 //	answer                          store present        store absent
-//	no connection to the master     refuse 75            refuse 75 (both master_unreachable)
+//	error, no gRPC peer reported    refuse 75            refuse 75 (both master_unreachable)
 //	error / timeout                 refuse 75            refuse 75
 //	older master (Unimplemented)    open as before       refuse 75 master_too_old
 //	not listed                      open as before       refuse 75 volume_not_listed
@@ -50,7 +50,7 @@ func decideStoreAdmission(rec *control.GetReplicaStoreResponse, err error, local
 		}
 		if errors.Is(err, volume.ErrMasterUnreachable) {
 			return storeAdmission{}, &workspaceExit{code: exitWorkspaceRetry, reason: "master_unreachable",
-				detail: "the holder could not connect to blockmaster to ask for this replica's store record (" + err.Error() + "); nothing was written, and the start is retried"}
+				detail: "blockmaster was not reached to ask for this replica's store record (" + err.Error() + "); nothing was written, and the start is retried"}
 		}
 		return storeAdmission{}, &workspaceExit{code: exitWorkspaceRetry, reason: "store_record_unreadable",
 			detail: "the master's record of this replica's store could not be read (" + err.Error() + "); nothing was written, and the start is retried"}

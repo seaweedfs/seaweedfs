@@ -1624,10 +1624,11 @@ func (h *Host) emitSupportingReadyMarker(info adapter.AssignmentInfo) {
 
 // ReplicaStoreRecord asks the master for this replica's store record
 // (LifecycleService.GetReplicaStore) before the local store is opened. An error
-// is ErrMasterUnreachable when the call never had a connection: the status code
-// does not tell, a master that cannot read the record answers Unavailable too.
+// is ErrMasterUnreachable when the call failed before gRPC reported a peer. The
+// status code does not tell: a master that cannot read the record answers
+// Unavailable too.
 func (h *Host) ReplicaStoreRecord(ctx context.Context) (*control.GetReplicaStoreResponse, error) {
-	var master peer.Peer // set only for a call that got a connection
+	var master peer.Peer // gRPC fills it when the call has its stream
 	rec, err := control.NewLifecycleServiceClient(h.conn).GetReplicaStore(ctx, &control.GetReplicaStoreRequest{
 		ServerId: h.cfg.ServerID, VolumeId: h.cfg.VolumeID, ReplicaId: h.cfg.ReplicaID}, grpc.Peer(&master))
 	if err != nil && master.Addr == nil {
@@ -1636,8 +1637,10 @@ func (h *Host) ReplicaStoreRecord(ctx context.Context) (*control.GetReplicaStore
 	return rec, err
 }
 
-// ErrMasterUnreachable: a call ended without a connection to the master.
-var ErrMasterUnreachable = errors.New("no connection to blockmaster")
+// ErrMasterUnreachable: a call failed before gRPC reported a peer for it. This
+// is a diagnostic: nearly always there was no connection, but a connection
+// without a free stream ends the same way.
+var ErrMasterUnreachable = errors.New("the call failed before gRPC reported a peer")
 
 // epochStartTimeout bounds a primary's epoch-start entry at admission: the
 // local read, write and sync of LBA 0 and handing the entry to the peers'

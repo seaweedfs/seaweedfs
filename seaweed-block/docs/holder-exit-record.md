@@ -70,9 +70,12 @@ diagnostic sentinel, not a reason assigned to any status class.
 | 79 | `revoked` |
 
 Two reasons concern the question a holder asks blockmaster before it opens its
-local store. `master_unreachable`: there was no connection to blockmaster, so
-check its address, its process, the network and, with TLS, the certificates.
-`store_record_unreadable`: the holder was connected, but blockmaster answered
-with an error or did not answer in 10 seconds; `detail` has the error. v1.1.4
-and earlier give `store_record_unreadable` in both cases. After either, the
-holder has written nothing to its store, and code 75 asks for another start.
+local store. `master_unreachable`: the question failed before gRPC reported a
+peer for it. Usually there was no connection to blockmaster: check its address,
+its process, the network and, with TLS, the certificates. It is not a proof: a
+connection that has no free stream ends the same way. `store_record_unreadable`:
+a peer was reported (blockmaster, or a proxy in front of it), but the question
+failed: an error, a dropped connection, or no answer in 10 seconds. By itself it
+does not show a storage fault; `detail` has the error. v1.1.4 and earlier give
+`store_record_unreadable` in both cases. After either, the holder has written
+nothing to its store, and code 75 asks for another start.

@@ -208,7 +208,7 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 		empty(t, exitWorkspaceRetry, reason)
 	}
 
-	// No connection to the master is not a fault of the store or its record:
+	// A master that is not reached is not a fault of the store or its record:
 	// no process listens there, or one accepts and never speaks.
 	silent := waits.Listen(t)
 	srv.Stop() // closes ln
