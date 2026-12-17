@@ -984,3 +984,9 @@ func deviceMountPoints(sysBlock, name, mountinfo string) ([]string, error) {
 	}
 	return points, nil
 }
+
+// deviceMountPointsForCheck is the mount-point lookup used before a repair;
+// tests replace it.
+var deviceMountPointsForCheck = func(ctx context.Context, r *realMountUtil, device string) ([]string, error) {
+	return r.DeviceMountPoints(ctx, device)
+}

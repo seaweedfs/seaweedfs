@@ -4,55 +4,165 @@ package csi
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
+// stagingStubs puts ONLY the given stub commands on PATH (no system PATH),
+// so an unexpected command fails instead of running for real. Each stub logs
+// its argv to the calls file through CALLS_LOG.
+func stagingStubs(t *testing.T, stubs map[string]string) (logf string) {
+	t.Helper()
+	bin := t.TempDir()
+	logf = filepath.Join(t.TempDir(), "calls")
+	for name, body := range stubs {
+		script := "#!/bin/sh\necho \"" + name + " $*\" >> \"$CALLS_LOG\"\n" + body + "\n"
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("CALLS_LOG", logf)
+	t.Setenv("PATH", bin)
+	return logf
+}
+
+func stagingCalls(t *testing.T, logf string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(logf)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSpace(string(raw)), "\n")
+}
+
+func called(calls []string, cmd string) bool {
+	for _, c := range calls {
+		if c == cmd || strings.HasPrefix(c, cmd+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+// withDeviceMounts replaces the mount-point lookup FormatAndMount uses before
+// a repair (production: realMountUtil.DeviceMountPoints).
+func withDeviceMounts(t *testing.T, points []string, err error) {
+	t.Helper()
+	old := deviceMountPointsForCheck
+	deviceMountPointsForCheck = func(context.Context, *realMountUtil, string) ([]string, error) { return points, err }
+	t.Cleanup(func() { deviceMountPointsForCheck = old })
+}
+
+const blkidExt4 = `echo DEVNAME=/dev/x; echo TYPE=ext4`
+
 // The CSI node plugin stages a filesystem volume by mounting it, so the check
-// belongs to staging: an existing ext2/3/4 filesystem is checked (preen)
-// before it is mounted, and a check that leaves errors uncorrected (exit
-// status 4 or more) refuses the mount. An existing filesystem is never
-// formatted.
+// belongs to staging. An existing ext2/3/4 filesystem that is mounted nowhere
+// is preened (fsck.<type> -p <device>) before it is mounted. Only exit 0
+// (clean) and 1 (errors corrected) mount; 2 (reboot advised), 3, 4 or more,
+// or a checker that cannot run refuse the mount. An existing filesystem is
+// never formatted.
 func TestStagingChecksAnExistingFilesystemBeforeMount(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
-		fsckExit  string
+		fsckBody  string // "" = no checker installed
 		wantMount bool
 	}{
-		{"clean", "0", true},
-		{"errors corrected", "1", true},
-		{"errors left uncorrected", "4", false},
+		{"clean", "exit 0", true},
+		{"errors corrected", "exit 1", true},
+		{"reboot advised", "exit 2", false},
+		{"corrected and reboot advised", "exit 3", false},
+		{"errors left uncorrected", "exit 4", false},
+		{"no checker installed", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bin, logf := t.TempDir(), filepath.Join(t.TempDir(), "calls")
-			script := func(name, body string) {
-				if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
-					t.Fatal(err)
+			stubs := map[string]string{"blkid": blkidExt4, "mount": "exit 0", "mkfs.ext4": "exit 0"}
+			if tc.fsckBody != "" {
+				stubs["fsck.ext4"] = tc.fsckBody
+			}
+			logf := stagingStubs(t, stubs)
+			withDeviceMounts(t, nil, nil)
+			err := (&realMountUtil{}).FormatAndMount(context.Background(), "/dev/x", t.TempDir(), "ext4")
+			calls := stagingCalls(t, logf)
+			if tc.fsckBody != "" && !called(calls, "fsck.ext4 -p /dev/x") {
+				t.Fatalf("calls %q: want exactly 'fsck.ext4 -p /dev/x' before the mount", calls)
+			}
+			if mounted := called(calls, "mount"); mounted != tc.wantMount || (err == nil) != tc.wantMount {
+				t.Fatalf("calls %q err %v: want mounted=%v", calls, err, tc.wantMount)
+			}
+			if called(calls, "mkfs.ext4") {
+				t.Fatal("an existing filesystem was formatted")
+			}
+		})
+	}
+}
+
+// A device mounted anywhere (a surviving pod bind, another staging path) is
+// never preened: the repair would modify a mounted filesystem. A lookup that
+// fails refuses too. Nothing is checked, formatted or mounted.
+func TestStagingRefusesToCheckAMountedDevice(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		points []string
+		err    error
+	}{
+		{"mounted elsewhere", []string{"/var/lib/kubelet/pods/p/volumes/x/mount"}, nil},
+		{"lookup failed", nil, errors.New("injected mountinfo read error")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logf := stagingStubs(t, map[string]string{"blkid": blkidExt4, "fsck.ext4": "exit 0", "mount": "exit 0", "mkfs.ext4": "exit 0"})
+			withDeviceMounts(t, tc.points, tc.err)
+			err := (&realMountUtil{}).FormatAndMount(context.Background(), "/dev/x", t.TempDir(), "ext4")
+			calls := stagingCalls(t, logf)
+			if err == nil {
+				t.Fatalf("staging a device that is %s succeeded (calls %q)", tc.name, calls)
+			}
+			for _, c := range []string{"fsck.ext4", "mkfs.ext4", "mount"} {
+				if called(calls, c) {
+					t.Fatalf("%s ran on a device that is %s: calls %q", c, tc.name, calls)
 				}
 			}
-			script("blkid", `echo '/dev/x: TYPE="ext4"'`)
-			// The calls log reaches the stubs through the environment and is
-			// quoted, so a temp path with spaces still works.
-			t.Setenv("CALLS_LOG", logf)
-			script("fsck.ext4", `echo "fsck.ext4 $*" >> "$CALLS_LOG"; exit `+tc.fsckExit)
-			script("mount", `echo "mount $*" >> "$CALLS_LOG"`)
-			script("mkfs.ext4", `echo "mkfs.ext4 $*" >> "$CALLS_LOG"`)
-			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+		})
+	}
+}
 
+// The filesystem type is DETECTED, exactly: a partition table alone, a
+// different filesystem type than requested, or an unrecognised signature is
+// refused, never treated as blank (no format) and never preened as the
+// requested type. Only a device with no signature at all is formatted.
+func TestStagingDetectsTheFilesystemTypeExactly(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		blkid    string
+		wantMkfs bool
+		wantErr  bool
+	}{
+		{"partition table only", `echo DEVNAME=/dev/x; echo PTTYPE=gpt`, false, true},
+		{"other filesystem type", `echo DEVNAME=/dev/x; echo TYPE=xfs`, false, true},
+		{"signature without a type", `echo DEVNAME=/dev/x; echo USAGE=raid`, false, true},
+		{"blank device", `exit 2`, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logf := stagingStubs(t, map[string]string{"blkid": tc.blkid, "fsck.ext4": "exit 0", "mount": "exit 0", "mkfs.ext4": "exit 0"})
+			withDeviceMounts(t, nil, nil)
 			err := (&realMountUtil{}).FormatAndMount(context.Background(), "/dev/x", t.TempDir(), "ext4")
-			raw, _ := os.ReadFile(logf)
-			calls := strings.Split(strings.TrimSpace(string(raw)), "\n")
-			if len(calls) == 0 || !strings.HasPrefix(calls[0], "fsck.ext4 ") || !strings.Contains(calls[0], "-p") {
-				t.Fatalf("calls %q: the first must be a preen check (fsck.ext4 -p) of the existing filesystem", calls)
+			calls := stagingCalls(t, logf)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err %v; want error=%v (calls %q)", err, tc.wantErr, calls)
 			}
-			mounted := strings.Contains(string(raw), "mount ")
-			if mounted != tc.wantMount || (err == nil) != tc.wantMount {
-				t.Fatalf("fsck exit %s: mounted=%v err=%v; want mounted=%v", tc.fsckExit, mounted, err, tc.wantMount)
+			if called(calls, "mkfs.ext4") != tc.wantMkfs {
+				t.Fatalf("mkfs ran=%v; want %v (calls %q)", called(calls, "mkfs.ext4"), tc.wantMkfs, calls)
 			}
-			if strings.Contains(string(raw), "mkfs.ext4") {
-				t.Fatal("an existing filesystem was formatted")
+			if called(calls, "fsck.ext4") {
+				t.Fatalf("fsck.ext4 ran on a device that is not an existing ext4 filesystem: %q", calls)
+			}
+			if tc.wantErr && called(calls, "mount") {
+				t.Fatalf("mounted despite the refusal: %q", calls)
 			}
 		})
 	}
