@@ -22,9 +22,9 @@ docs/*
 # that); a test file in a denied directory stays denied.
 *_test.go
 
-# Status, metrics and observation files, by name.
+# Status, metrics and observation files, by name. A file of the model map
+# (model-code-trace.tsv) is never listed: the self-test refuses it.
 core/host/master/observation_service.go
-core/host/master/observation_snapshot.go
 core/host/volume/memory_status.go
 core/ops/observation.go
 core/ops/observation_bundle.go

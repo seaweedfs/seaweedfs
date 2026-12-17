@@ -144,6 +144,10 @@ expect_map 1 "mapped file rejects old prose" "docs/spec/EngineAdapter.tla, exhau
 expect_map 1 "deleted mapped file still needs model" "NONE: deletion has no new code" D core/x/s.go
 expect_map 1 "one citation cannot cover another module" "EngineAdapter.Begin" M core/x/s.go M core/y/s.go
 expect_map 0 "unmapped file keeps old policy" "docs/spec/EngineAdapter.tla, exhausted" M core/z/s.go
+# A list made outside the module matches no row of the map and no path rule.
+expect_map 2 "paths from the repository root" "NONE: no state changes" M seaweed-block/core/x/s.go
+expect_map 2 "one path from the repository root" "EngineAdapter.Begin" M core/x/s.go M seaweed-block/docs/a.md
+expect 2 "paths from the repository root, no map" "$ok" M seaweed-block/docs/a.md
 printf '# no canonical rows yet\n' >"$tmp/map.tsv"
 expect_map 2 "empty map is not silently disabled" "EngineAdapter.Begin" M core/x/s.go
 
