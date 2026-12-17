@@ -383,12 +383,16 @@ replica: volume=pvc-... replica=r1 ... observed=true status=ok lifecycle_owner=p
 issues: none
 ```
 
-In this release the inventory reads generated holder Deployments only in its
-`--namespace`. With the `--namespace default` shown here and the holders in
-`kube-system`, as the demo's are, a serving volume shows
-`generated_deployment_missing` and `observed_replicas=0`, with no per-replica
-support bundle (the same limitation the Kubernetes quick start describes). Use `sw-block ops cluster` (below) for the control plane's view of
-the replicas.
+The inventory looks for generated holder Deployments in its `--namespace` and
+in the holder namespace, `--holder-namespace`. The default holder namespace is
+`SW_BLOCK_HELM_NAMESPACE` if it is set, else `kube-system`, where the demo's
+holders are. It needs permission to list Deployments in both.
+
+v1.1.4 and earlier look only in `--namespace` and do not have that flag. With
+the `--namespace default` shown here, they list a serving volume with
+`generated_deployment_missing` and `observed_replicas=0`, and without a
+per-replica support bundle. With those versions, use `sw-block ops cluster`
+(below) for the control plane's view of the replicas.
 
 The per-replica status bundle is under:
 
@@ -615,12 +619,19 @@ generated_deployment_missing
 observed_replicas=0 desired_replicas=2
 replica_slot_missing=unknown
 orphan-blockvolume-deploy=<deployment>
+pv_claim_mismatch=<pv>
+holder-claim-unresolved=<deployment>
 blockvolume-process-without-placement=<server>
 status_endpoint_unavailable
 status_endpoint_unreachable=<addr>
 unsupported_cross_node_loopback_attach
 ops_status=unhealthy reason=authority_not_assigned ...
 ```
+
+`pv_claim_mismatch` is on a PVC whose `spec.volumeName` names a PV with
+another claim, for example the claim of an earlier PVC with the same name.
+`holder-claim-unresolved` is on that volume's holder. It does not show that the
+holder may be removed: find out whose volume it is first.
 
 ### Mounted Recovery ACK Profiles
 

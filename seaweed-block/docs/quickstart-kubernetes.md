@@ -297,13 +297,14 @@ StorageClass. The volume itself may stay: in v1.1.x, deleting a provisioned
 volume's PVC can answer `delete pending`, and the PV then stays `Released` (a
 known limitation; see [Cleanup](#cleanup)).
 
-`inventory_status=unhealthy` is expected in Helm mode, also on the first run:
-the helper runs `sw-block ops inventory --namespace default` (the app's
-namespace), while a Helm install runs the generated blockvolume Deployments in
-the release namespace (`kube-system`). The inventory then lists, for a volume
-that is serving, `generated_deployment_missing` and `observed_replicas=0` in
-`$APP_DIR/status/inventory/volume-inventory-summary.txt`. The inventory takes
-one namespace, so no flag shows both today. The proof of this step is
+With v1.1.4 and earlier, `inventory_status=unhealthy` is expected in Helm mode,
+also on the first run. The helper runs `sw-block ops inventory --namespace
+default` (the app's namespace), and those versions look for the generated
+blockvolume Deployments only there, while a Helm install runs them in the
+release namespace (`kube-system`). For a volume that is serving, the inventory
+then lists `generated_deployment_missing` and `observed_replicas=0` in
+`$APP_DIR/status/inventory/volume-inventory-summary.txt`. Later versions look
+in the release namespace too (`--holder-namespace`). The proof of this step is
 `writer_verified=true` and `reader_verified=true`, and
 `kubectl -n kube-system get pods -o wide | grep sw-blockvolume`
 shows the volume's generated pod `Running`.
