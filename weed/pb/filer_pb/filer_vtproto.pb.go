@@ -22288,7 +22288,7 @@ func (m *SubscribeMetadataRequest) UnmarshalVT(dAtA []byte) error {
 				}
 				b := dAtA[iNdEx]
 				iNdEx++
-				m.ClientEpoch |= int32(b&0x7F) << shift
+				m.ClientEpoch |= int64(b&0x7F) << shift
 				if b < 0x80 {
 					break
 				}
@@ -23009,7 +23009,7 @@ func (m *MetadataSubscriber) UnmarshalVT(dAtA []byte) error {
 				}
 				b := dAtA[iNdEx]
 				iNdEx++
-				m.ClientEpoch |= int32(b&0x7F) << shift
+				m.ClientEpoch |= int64(b&0x7F) << shift
 				if b < 0x80 {
 					break
 				}

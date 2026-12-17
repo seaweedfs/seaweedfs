@@ -17,7 +17,7 @@ type metadataSubscriber struct {
 	address       string
 	pathPrefix    string
 	clientId      int32
-	clientEpoch   int32
+	clientEpoch   int64
 	connectedAtNs int64
 }
 
