@@ -58,7 +58,7 @@ var (
 	output      = cmdExport.Flag.String("o", "", "output tar file name, must ends with .tar, or just a \"-\" for stdout")
 	format      = cmdExport.Flag.String("fileNameFormat", defaultFnFormat, "filename formatted with {{.Id}} {{.Name}} {{.Ext}}")
 	newer       = cmdExport.Flag.String("newer", "", "export only files newer than this time, default is all files. Must be specified in RFC3339 without timezone, e.g. 2006-01-02T15:04:05")
-	showDeleted = cmdExport.Flag.Bool("deleted", false, "export deleted files. only applies if -o is not specified")
+	showDeleted = cmdExport.Flag.Bool("deleted", false, "also export deleted files; without -o, also list overwritten records")
 	limit       = cmdExport.Flag.Int("limit", 0, "only show first n entries if specified")
 
 	tarOutputFile          *tar.Writer
@@ -110,7 +110,8 @@ func (scanner *VolumeFileScanner4Export) selectNeedle(n *needle.Needle, offset i
 	nv, ok := scanner.needleMap.Get(n.Id)
 	glog.V(3).Infof("key %d offset %d size %d disk_size %d compressed %v ok %v nv %+v",
 		n.Id, offset, n.Size, n.DiskSize(scanner.version), n.IsCompressed(), ok, nv)
-	return *showDeleted && n.Size > 0 || ok && nv.Size.IsValid() && nv.Offset.ToActualOffset() == offset, ok
+	live := ok && nv.Size.IsValid() && nv.Offset.ToActualOffset() == offset
+	return live || *showDeleted && n.Size > 0 && (tarOutputFile == nil || !ok), ok
 }
 
 func (scanner *VolumeFileScanner4Export) RequiresNeedleBody(n *needle.Needle, offset int64) bool {

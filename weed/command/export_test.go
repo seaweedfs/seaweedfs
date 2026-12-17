@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
 
@@ -40,6 +41,34 @@ func TestExportUnreadableNeedleBody(t *testing.T) {
 
 			checkTestExport(t, dir, tc.limit, "", tc.wantStatus, bytes.Repeat([]byte{1}, 1000))
 		})
+	}
+}
+
+func TestExportDeletedFlagTarMembers(t *testing.T) {
+	dir := t.TempDir()
+	gone := needle.Needle{Id: 2, Data: []byte("gone")}
+	old := needle.Needle{Id: 1, Data: []byte("old")}
+	current := needle.Needle{Id: 1, Data: []byte("current")}
+	writeTestVolume(t, dir, needle.GetCurrentVersion(), gone, old, current, needle.Needle{Id: 2})
+	doFixOneVolume(dir, "fix_7", "fix", 7, true)
+
+	saved := *showDeleted
+	t.Cleanup(func() { *showDeleted = saved })
+	*showDeleted = false
+	checkTestExport(t, dir, 0, "", 0, current.Data)
+	*showDeleted = true
+	checkTestExport(t, dir, 0, "", 0, gone.Data, current.Data)
+}
+
+func TestExportDeletedFlagStillListsUnindexedRecords(t *testing.T) {
+	saved, savedTar := *showDeleted, tarOutputFile
+	t.Cleanup(func() { *showDeleted, tarOutputFile = saved, savedTar })
+	*showDeleted, tarOutputFile = true, nil
+
+	scanner := VolumeFileScanner4Export{needleMap: needle_map.NewMemDb(), version: needle.GetCurrentVersion()}
+	defer scanner.needleMap.Close()
+	if selected, _ := scanner.selectNeedle(&needle.Needle{Id: 1, Size: 10}, 8); !selected {
+		t.Fatal("expected -deleted to include an unindexed record in listing mode")
 	}
 }
 
