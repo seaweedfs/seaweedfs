@@ -20,9 +20,10 @@ var ErrorSizeMismatch = errors.New("size mismatch")
 var ErrorReadOnly = errors.New("read only")
 
 // isFileUnchanged checks whether this needle to write is same as last one.
-// It requires serialized access in the same volume.
+// It requires serialized access in the same volume. A needle with a TTL is
+// always rewritten, so the rewrite restarts its expiry on every replica.
 func (v *Volume) isFileUnchanged(n *needle.Needle) bool {
-	if v.Ttl.String() != "" {
+	if v.Ttl.String() != "" || n.HasTtl() {
 		return false
 	}
 
@@ -36,7 +37,7 @@ func (v *Volume) isFileUnchanged(n *needle.Needle) bool {
 		}
 		if oldNeedle.Cookie == n.Cookie && oldNeedle.Checksum == n.Checksum && bytes.Equal(oldNeedle.Data, n.Data) {
 			n.DataSize = oldNeedle.DataSize
-			return true
+			return !oldNeedle.HasTtl()
 		}
 	}
 	return false
@@ -956,7 +957,7 @@ func (v *Volume) WriteNeedleBlob(needleId NeedleId, needleBlob []byte, size Size
 		if err == nil {
 			newNeedle := new(needle.Needle)
 			err = newNeedle.ReadBytes(needleBlob, nv.Offset.ToActualOffset(), size, v.Version())
-			if err == nil && oldNeedle.Cookie == newNeedle.Cookie && oldNeedle.Checksum == newNeedle.Checksum && bytes.Equal(oldNeedle.Data, newNeedle.Data) {
+			if err == nil && !oldNeedle.HasTtl() && !newNeedle.HasTtl() && oldNeedle.Cookie == newNeedle.Cookie && oldNeedle.Checksum == newNeedle.Checksum && bytes.Equal(oldNeedle.Data, newNeedle.Data) {
 				glog.V(0).Infof("needle %v already exists", needleId)
 				return nil
 			}

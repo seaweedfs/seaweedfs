@@ -84,8 +84,10 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 
 	// A destination volume short of upload budget, or a chunk write that
 	// stalled through its retries, is load the client should back off from:
-	// SlowDown, as for PutObject, not a 500 it cannot tell from a fault.
-	if operation.IsUploadOverloaded(err) || errors.Is(err, operation.ErrUploadStalled) {
+	// SlowDown, as for PutObject, not a 500 it cannot tell from a fault. A
+	// streamed copy's POST carries the volume's refusal in its own error.
+	var copyErr *copyUploadError
+	if operation.IsUploadOverloaded(err) || errors.Is(err, operation.ErrUploadStalled) || errors.As(err, &copyErr) && copyErr.overloaded() {
 		return s3err.ErrTooManyRequest
 	}
 

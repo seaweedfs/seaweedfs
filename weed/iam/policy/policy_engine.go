@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/iam/utils"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
 
@@ -601,13 +602,12 @@ func (e *PolicyEngine) statementMatches(statement *Statement, evalCtx *Evaluatio
 		return false
 	}
 
-	// Check resource match (optional for trust policies)
-	// For STS trust policy evaluations (AssumeRole*), resource matching should be skipped
-	// Trust policies typically don't include Resource, and enforcing resource matching
-	// here may cause valid trust statements to be rejected.
-	if strings.HasPrefix(evalCtx.Action, "sts:") {
-		// Skip resource checks for trust policy evaluation
-	} else if len(statement.Resource) > 0 {
+	// A trust policy statement names principals, not resources. Several role
+	// ARN spellings resolve to one role, so an sts: Deny matches every role.
+	// An sts: Allow is scoped only by the role it assumes.
+	stsAction := strings.HasPrefix(evalCtx.Action, "sts:")
+	skipResource := stsAction && (statement.Principal != nil || statement.Effect == "Deny" || utils.ExtractRoleNameFromArn(evalCtx.Resource) == "")
+	if !skipResource && len(statement.Resource) > 0 {
 		if !e.matchesResources(statement.Resource, evalCtx.Resource, evalCtx) {
 			return false
 		}

@@ -222,7 +222,7 @@ func (h *AdminScriptHandler) Execute(ctx context.Context, request *plugin_pb.Exe
 		})
 	}
 
-	commandEnv, cancel, err := h.buildAdminScriptCommandEnv(ctx, request.ClusterContext)
+	commandEnv, cancel, err := NewShellCommandEnv(ctx, request.ClusterContext, h.grpcDialOption)
 	if err != nil {
 		return sender.SendCompleted(&plugin_pb.JobCompleted{
 			Success:      false,
@@ -519,11 +519,16 @@ func buildAdminScriptProposal(script, scriptName string, commandCount int) *plug
 	}
 }
 
-func (h *AdminScriptHandler) buildAdminScriptCommandEnv(
+// NewShellCommandEnv connects a shell command environment to the cluster in
+// clusterContext, for a job that runs shell code. It skips the shell lock: the
+// admin server runs these jobs one at a time under its cluster lock. cancel
+// disconnects it.
+func NewShellCommandEnv(
 	ctx context.Context,
 	clusterContext *plugin_pb.ClusterContext,
+	grpcDialOption grpc.DialOption,
 ) (*shell.CommandEnv, context.CancelFunc, error) {
-	options, err := h.buildAdminScriptShellOptions(clusterContext)
+	options, err := buildShellOptions(clusterContext, grpcDialOption)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -537,10 +542,10 @@ func (h *AdminScriptHandler) buildAdminScriptCommandEnv(
 	return commandEnv, cancel, nil
 }
 
-// buildAdminScriptShellOptions maps a cluster context onto shell.ShellOptions.
-// It is split out from buildAdminScriptCommandEnv so the address handling is
-// testable without standing up a master client.
-func (h *AdminScriptHandler) buildAdminScriptShellOptions(clusterContext *plugin_pb.ClusterContext) (shell.ShellOptions, error) {
+// buildShellOptions maps a cluster context onto shell.ShellOptions. It is
+// split out from NewShellCommandEnv so the address handling is testable
+// without standing up a master client.
+func buildShellOptions(clusterContext *plugin_pb.ClusterContext, grpcDialOption grpc.DialOption) (shell.ShellOptions, error) {
 	if clusterContext == nil {
 		return shell.ShellOptions{}, fmt.Errorf("cluster context is required")
 	}
@@ -554,7 +559,7 @@ func (h *AdminScriptHandler) buildAdminScriptShellOptions(clusterContext *plugin
 	mastersValue := strings.Join(masters, ",")
 	options := shell.ShellOptions{
 		Masters:          &mastersValue,
-		GrpcDialOption:   h.grpcDialOption,
+		GrpcDialOption:   grpcDialOption,
 		FilerGroup:       &filerGroup,
 		Directory:        "/",
 		FilerTokenSource: security.FilerAdminToken,
@@ -567,7 +572,7 @@ func (h *AdminScriptHandler) buildAdminScriptShellOptions(clusterContext *plugin
 	if len(filers) > 0 {
 		options.FilerAddress = pb.ServerAddress(filers[0])
 	} else {
-		glog.V(1).Infof("admin script worker missing filer address; filer-dependent commands may fail")
+		glog.V(1).Infof("plugin worker shell environment has no filer address; filer-dependent commands may fail")
 	}
 
 	return options, nil

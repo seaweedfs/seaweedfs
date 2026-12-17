@@ -251,26 +251,7 @@ func (s3iam *S3IAMIntegration) AuthorizeAction(ctx context.Context, identity *IA
 
 	// Build resource ARN for the S3 operation
 
-	// Add identity claims to request context for policy variables
-	// Only add claim keys if they don't already exist (to avoid overwriting request-derived context)
-	if identity.Claims != nil {
-		for k, v := range identity.Claims {
-			// Only add the claim if this key doesn't already exist in request context
-			if _, exists := requestContext[k]; !exists && !requestOnlyConditionKey(k) {
-				requestContext[k] = v
-			}
-
-			// If the claim doesn't have a namespace prefix (e.g. "email"), add "jwt:" prefix
-			// This allows ${jwt:email} or ${jwt:preferred_username} to work
-			// Only add namespaced version if it doesn't already exist
-			if !strings.Contains(k, ":") {
-				jwtKey := "jwt:" + k
-				if _, exists := requestContext[jwtKey]; !exists {
-					requestContext[jwtKey] = v
-				}
-			}
-		}
-	}
+	addIdentityClaims(requestContext, identity.Claims)
 
 	// Determine the specific S3 action based on the HTTP request details. The
 	// prefix promoted into objectKey is not part of the URL; resolve against
@@ -398,6 +379,24 @@ func buildS3ResourceArn(bucket string, objectKey string) string {
 	objectKey = strings.TrimPrefix(objectKey, "/")
 
 	return "arn:aws:s3:::" + bucket + "/" + objectKey
+}
+
+// addIdentityClaims adds identity claims to requestContext for policy
+// variables and conditions, without overwriting request-derived keys.
+func addIdentityClaims(requestContext map[string]interface{}, claims map[string]interface{}) {
+	for k, v := range claims {
+		if _, exists := requestContext[k]; !exists && !requestOnlyConditionKey(k) {
+			requestContext[k] = v
+		}
+
+		// An unnamespaced claim (e.g. "email") is also reachable as ${jwt:email}.
+		if !strings.Contains(k, ":") {
+			jwtKey := "jwt:" + k
+			if _, exists := requestContext[jwtKey]; !exists {
+				requestContext[jwtKey] = v
+			}
+		}
+	}
 }
 
 // requestOnlyConditionKey reports whether only the request may set key, so an

@@ -30,7 +30,7 @@ type RemoteGatewayOptions struct {
 	remoteConfs      map[string]*remote_pb.RemoteConf
 	bucketsDir       string
 	clientId         int32
-	clientEpoch      int32
+	clientEpoch      int64
 	resumeTsNs       int64
 	filerTokenSource security.FilerTokenSource
 }

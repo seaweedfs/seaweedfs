@@ -355,15 +355,17 @@ func newFakeSSES3Gateway(t *testing.T, fakeFiler *csiSSETestFiler, bucketsPath s
 					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(plain)))
 					w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
 					w.WriteHeader(http.StatusPartialContent)
-					n, _ := w.Write(slice)
-					g.getBytes.Add(int64(n))
+					// Count before writing: the client can read the whole body
+					// before Write returns.
+					g.getBytes.Add(int64(len(slice)))
+					_, _ = w.Write(slice)
 					return
 				}
 			}
 			w.Header().Set("Content-Length", strconv.Itoa(len(plain)))
 			w.WriteHeader(http.StatusOK)
-			n, _ := w.Write(plain)
-			g.getBytes.Add(int64(n))
+			g.getBytes.Add(int64(len(plain)))
+			_, _ = w.Write(plain)
 		case http.MethodPost:
 			g.postCalls.Add(1)
 			g.mu.Lock()

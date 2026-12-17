@@ -13,5 +13,6 @@ import (
 	_ "github.com/seaweedfs/seaweedfs/weed/worker/tasks/iceberg"        // register iceberg_maintenance handler
 	_ "github.com/seaweedfs/seaweedfs/weed/worker/tasks/meta_log_purge" // register meta_log_purge handler
 	_ "github.com/seaweedfs/seaweedfs/weed/worker/tasks/s3_lifecycle"   // register s3_lifecycle handler
+	_ "github.com/seaweedfs/seaweedfs/weed/worker/tasks/tier_move"      // register volume_tier_move handler
 	_ "github.com/seaweedfs/seaweedfs/weed/worker/tasks/vacuum"         // register vacuum handler
 )

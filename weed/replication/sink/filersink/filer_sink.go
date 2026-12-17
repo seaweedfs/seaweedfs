@@ -465,6 +465,21 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 		}
 	}
 
+	var deletedChunks, newChunks []*filer_pb.FileChunk
+	if action == updateNormal {
+		// source-side chunks resolve via source filer; sink volume IDs may collide.
+		deletedChunks, newChunks, err = compareChunks(context.Background(), fs.filerSource.LookupFileId, fs.filerSource.FilerJwt(), oldEntry, newEntry)
+		if errors.Is(err, util_http.ErrNotFound) {
+			// The update being replayed replaced oldEntry's manifests, and the
+			// source has since deleted them: the diff can never be computed again.
+			// The incoming entry is complete without it.
+			glog.Warningf("%s: a manifest to compare with is gone from the source: %v", key, err)
+			action = updateRepair
+		} else if err != nil {
+			return true, fmt.Errorf("replicate %s compare chunks error: %w", key, err)
+		}
+	}
+
 	switch action {
 	case updateSkip:
 		// a newer, complete version already landed (out-of-order); leave it
@@ -488,12 +503,6 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 		existingEntry.Content = newEntry.Content
 		existingEntry.RemoteEntry = newEntry.RemoteEntry
 	default:
-		// source-side chunks resolve via source filer; sink volume IDs may collide.
-		deletedChunks, newChunks, err := compareChunks(context.Background(), filer.LookupFn(fs.filerSource), fs.filerSource.FilerJwt(), oldEntry, newEntry)
-		if err != nil {
-			return true, fmt.Errorf("replicate %s compare chunks error: %w", key, err)
-		}
-
 		// delete the chunks that are deleted from the source
 		if deleteIncludeChunks {
 			// remove the deleted chunks. Actual data deletion happens in filer UpdateEntry FindUnusedFileChunks

@@ -306,12 +306,25 @@ SeaweedFS on a trusted network; blockmaster's mTLS covers its own control API on
   the catalog but cannot start, and it can be neither deleted nor moved until it has started once: a delete wants
   it sealed, revoked and acknowledged, and a forced move is refused because the master knows no holder of it. To
   recover it, free space on that file system, or start it again on the same host with `--durable-root` on a local
-  file system with room; then delete it with the usual steps if it is not wanted. The refused target still depends on
+  file system with room that the unit can write: the shipped unit grants write access only under its own
+  `StateDirectory` (`/var/lib/sw-block-volume/<volume>`), so mount that disk at that volume's own directory, not at
+  a parent that other volumes use (a mount over their data hides it), and changing `--durable-root` alone does not
+  grant it; then delete it with the usual steps if it is not wanted. The refused target still depends on
   its source snapshot: that snapshot and the source volume cannot be deleted until the target is deleted.
 
   Alert on local free space. On a full local disk, a Linux guest's writes fail after about 75 s with an I/O error
-  (EREMOTEIO), and the guest file system may then go read-only. Once space is freed, new writes succeed without a
-  restart. Data the guest had already flushed is kept.
+  (EREMOTEIO), and the guest file system may then go read-only. Tell the two cases apart before acting:
+  - **Refused before any store I/O** (the creation refusal above, which names both numbers): free space and start
+    the unit again.
+  - **A write or sync to the local store failed** (kernel write errors on the disk, or an `io_error` status unless
+    it meets the before-any-store-I/O conditions in [operations manual section 10](operations-manual.md#10-typed-errors-and-what-to-do)): freeing
+    space does not show that a restart in the same boot is safe or that the store is still durable. Stop the
+    application I/O, keep the volume from restarting by itself and save the logs. If the volume may have reopened
+    in the same host boot as the error, or you are unsure, stop there, even if the host later crashed or rebooted: do
+    not restart the host or the volume to retry; keep it out of service and report the error and its restart history.
+    Otherwise resolve the storage fault, restart the host before reopening the volume, then verify the data. Both steps are in
+    [after a local write or sync error](operations-manual.md#after-a-local-write-or-sync-error) and the
+    [v1.1.4 notes](releases/v1.1.4.md#known-issue-restarting-a-volume-after-a-local-disk-write-error).
 - **`--host-limit-dir`:** keep it on a local file system with free space. When it cannot be written, background cuts
   are refused (they fail closed); the seal at stop still runs.
 - **SeaweedFS space:** every cut and snapshot stores the chunks that changed since the previous one. Space comes
@@ -484,7 +497,11 @@ so such a rerun did not finish either.
 ## Replicated volumes (preview)
 
 Replicated volumes (`replication_factor` above 1) are a preview in v1.x (v1.0 and v1.1.x). In the acknowledging modes (`sync-quorum`,
-`sync-all`) they keep acknowledged data. The default `best-effort` acknowledges a write with no replica, and a
+`sync-all`), after an unplanned failover, writes the guest saw complete after its last successful flush (`fsync`)
+may be missing on the promoted replica: stop the workload and recover the guest as after a crash (below). Over NVMe/TCP with native multipath, a flush in flight when the
+target stopped can be reported successful
+([known issue](releases/v1.1.4.md#known-issue-a-flush-in-flight-when-the-target-stops-can-be-reported-successful-over-nvmetcp-native-multipath)),
+so a successful flush there is not proof either. The default `best-effort` acknowledges a write with no replica, and a
 `best-effort` volume is not failed over automatically: blockmaster holds it, `sw-block ops failover` refuses it, and
 the volume waits for its primary to return.
 Under a writing guest a single fault can stop writes until an operator
@@ -497,23 +514,17 @@ acts. The limits, as they show on a running system:
   refuses any assignment with replica slots, because a chunk snapshot takes its position from the local log, which
   the replicas may not hold.
 
-- **A replica that misses writes is not caught up by itself.** While the guest writes, the primary keeps only a few
-  write-ahead-log entries beyond its last checkpoint. A replica that falls behind them (it was restarted, or a
-  failover fenced it) needs a rebuild, and a rebuild onto the data it already has is refused
-  (`re-add with a retained base is not supported in v1`). The replica stays out (`degraded`) until it is wiped and
-  added again. `--wal-retention-lsns` does not help in this release: with it set, a lagging replica still always
-  needed a rebuild.
-  - **Wipe and add again (not a tested procedure in this preview):** first confirm from the primary's status which
-    server is the left-out replica; never run this on the primary's host. On the replica's host, stop its `blockvolume`
-    unit, and remove that volume's data files from its `--durable-root`: `<vol>.bin`, every `<vol>.bin.*` and
-  `<vol>.epoch-table`, where `<vol>` is the volume id. This needs a `--durable-root` that holds this volume only (a
-  dedicated directory per replica): in a shared root those names can match another volume's files, so do not use
-  this repair there. Keep `<vol>.replica-floor` (an authority fence; keeping it only refuses more). Then start the
-  unit again with the same flags. It then
-    starts empty and takes a full rebuild from the primary; until that ends, the primary's status lists it as not
-    healthy, and the volume keeps serving while the remaining replicas meet the ack mode.
-  - **If the re-add stops midway** (the rebuild is interrupted), the replica refuses every later rebuild: wipe it
-    and add it again.
+- **A replica that misses writes is caught up only while the primary's log still holds them.** A replica whose next
+  write is still in the primary's write-ahead log can be caught up, in either recovery mode, when the gap is detected
+  and the catch-up is not interrupted: a catch-up cut short can leave the replica not ready
+  ([known issue](releases/v1.1.4.md#known-issue-a-replica-whose-catch-up-was-cut-short-can-stay-not-ready-replicated-volumes-preview)). Past that it needs a
+  rebuild. The default recovery mode refuses rebuilds: the replica stays `degraded`, and `/status/peers` shows
+  `RebuildRefused: "legacy_rebuild_refused"`. To replace a replica in v1.1.4, stop the workload and follow the
+  [replacement procedure](releases/v1.1.4.md#known-issue-replacing-a-replica-replicated-volumes-preview), with
+  `--recovery-mode dual-lane` on the primary and its replicas and the documented single-block trigger. A dual-lane
+  rebuild connects to each replica's data port + 1, so the primary must reach that port as well. A replica
+  whose data differs from the primary's is not recovered in this release: keep its data directory and report it.
+  The wipe-and-add-again repair of v1.1.3 and earlier is not a procedure for v1.1.4.
 - **A durability shortfall is retried by the guest's host, then fails.** When the replicas that must acknowledge a
   write or flush cannot (`sync-quorum`: a quorum; `sync-all`: every replica), the target answers it not ready (NVMe
   Namespace Not Ready with DNR clear, iSCSI NOT READY). The host retries it for its retry budget (NVMe retries, the
@@ -526,9 +537,13 @@ acts. The limits, as they show on a running system:
   while it misses writes. Use `sync-quorum` when the replicas must hold the data.
 - **No path failover in the guest.** A guest connects to one target, and a target that is no longer the primary
   answers with a status the guest does not retry: its I/O fails with `EIO` instead of moving to another path. No path
-  failover in a standalone setup or the default Kubernetes install; Kubernetes iSCSI ALUA/dm-multipath mounted failover
-  is gated, supported in the lab only ([capabilities](releases/capabilities.md)). After a failover the guest is started
-  on the new primary's host (see [host connect settings](#host-connect-settings)).
+  failover in a standalone setup or any Kubernetes install: Stage 2 mounted failover (iSCSI ALUA/dm-multipath) is
+  withdrawn for replicated volumes in v1.1.4, and the chart refuses it with a replication factor above 1
+  ([v1.1.4 notes](releases/v1.1.4.md)). Do not configure host multipath across a volume's replica targets.
+  After an unplanned failover, recover the guest as after a crash: stop the workload, disconnect the old sessions,
+  attach on the new primary's host (see [host connect settings](#host-connect-settings)) and let the filesystem
+  recover
+  ([known issue](releases/v1.1.4.md#known-issue-after-an-unplanned-failover-recover-the-guest-as-after-a-crash-replicated-volumes-preview)).
 - **The same holds on Kubernetes** for RF3 volumes. This preview has no remedy for a pod-backed replica that is
   left out: it stays out, and the volume serves while the remaining replicas meet the ack mode.
 
@@ -546,10 +561,18 @@ cannot lose.
 The steps below are for a single-replica volume. A `sync-quorum` or `sync-all`
 replicated volume under `--cluster-spec` with the lifecycle loop on is failed
 over by blockmaster itself when its primary's heartbeat goes stale and enough
-replicas answer the fencing round; the operator's `sw-block ops failover` is for
-when that round cannot decide, and for a `best-effort` volume, which is never
-failed over by itself (see
-[replicated volumes in this release](standalone-deployment.md)).
+replicas answer the fencing round. When the primary is unreachable, the operator's
+`sw-block ops failover` runs the same fencing round and promotes only a ready
+replica that holds the best fenced log, ranked by data epoch first and then by end
+(a later data epoch outranks a longer log of an earlier one): it does not bypass a round that cannot
+decide, and while that replica is not ready the volume waits
+(`highest_end_not_ready`). When blockmaster still reaches the primary, the command
+is a planned move instead: it runs no fencing round, is allowed only for `sync-all`
+and two-replica `sync-quorum` volumes, and moves only to a ready replica. For a
+`sync-quorum` volume with three or more replicas it is refused in v1.1.4: that
+move needs a seal this path does not provide. A `best-effort` volume is never
+failed over, by blockmaster or by `sw-block ops failover`: it waits for its primary
+to return (see [replicated volumes in this release](standalone-deployment.md)).
 
 1. Make sure the lost host stays down for this volume. The product does not power off an old holder.
    - If it comes back after the move, blockmaster refuses its lease: it does not serve, logs `exiting status=78
@@ -597,8 +620,8 @@ What the guest sees:
   about 3 s; the case of a guest on another host than the holder, which in v1 is a Kubernetes pod): the loss is
   noticed by keep-alive (5 s), then the 90 attempts take about 5 s each. Measured: a pending write failed with `EIO`
   after 464 s, about kato + 90 × (2 s + the connect timeout).
-- **Kernel defaults** (`ctrl_loss_tmo` 600 s, `reconnect_delay` 10 s: 60 attempts; every connect command shipped
-  today, including the CSI node): a target that does not come back holds I/O for about 600 s when its host refuses
+- **Kernel defaults** (`ctrl_loss_tmo` 600 s, `reconnect_delay` 10 s: 60 attempts; the CSI node's connect, which
+  sets neither; the `nvme connect` commands that `mini` and `volume start` print set the tuned values above): a target that does not come back holds I/O for about 600 s when its host refuses
   the connection (in one fault run two reads blocked for 552 s and 614 s, about 9 and 10 minutes, then failed with `EIO`), and for about 60 × (10 s + 3 s), some 13
   minutes, when its host is unreachable (derived from the attempt count and the per-attempt connect timeout
   measured above; not run).

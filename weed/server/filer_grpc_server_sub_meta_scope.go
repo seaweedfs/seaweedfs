@@ -109,7 +109,7 @@ type scopedMetadataStream struct {
 
 // scopedClientEpoch is below every other epoch, so a scoped registration
 // never replaces another one, even if its id gets taken after it was chosen.
-const scopedClientEpoch = math.MinInt32
+const scopedClientEpoch = math.MinInt64
 
 // unusedClientId gives a scoped caller a registration id of its own, so it
 // cannot replace or squat on another subscriber's registration.

@@ -232,7 +232,7 @@ func (f *Filer) deleteEntryMetaAndData(ctx context.Context, p util.FullPath, isR
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("delete file %s: %v", p, err)
+		return fmt.Errorf("delete file %s: %w", p, err)
 	}
 
 	if shouldDeleteChunks && !dropsCollection {

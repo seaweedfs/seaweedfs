@@ -557,20 +557,50 @@ until `sudo systemctl restart sw-blockmaster`.
    Running it again with the same flags answers `unchanged`. Different flags are refused
    (`exists with other settings ... pass --replace`).
 
-3. **Attach the guest.** For NVMe/TCP, use the command the start printed:
+3. **Attach the guest**, only when this volume has no session or connection yet (the later steps act on every
+   device of its NQN or IQN). For NVMe/TCP, in bash, with the command the start printed:
 
-   ```sh
-   sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n nqn.2026-05.io.seaweedfs:v1 --ctrl-loss-tmo=180 --reconnect-delay=2
-   lsblk -o NAME,SIZE,MODEL                  # the new 4G device, model "SeaweedFS V3 BlockVol"
+   ```bash
+   NQN=nqn.2026-05.io.seaweedfs:v1
+   ok=1
+   { [ -d /sys/class/nvme-subsystem ] && [ -x /sys/class/nvme-subsystem ] && subs=$(ls -A /sys/class/nvme-subsystem); } || { echo "STOP: the NVMe subsystem list cannot be searched or read"; ok=0; }
+   for s in $subs; do   # names from the listing above; every subsystem record must be readable
+     case "$s" in nvme-subsys*) ;; *) continue ;; esac
+     read -r n < "/sys/class/nvme-subsystem/$s/subsysnqn" || { echo "STOP: $s cannot be read"; ok=0; continue; }
+     [ "$n" != "$NQN" ] || { echo "STOP: $NQN is already connected"; ok=0; }
+   done
+   [ "$ok" = 1 ] && sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n "$NQN" --ctrl-loss-tmo=180 --reconnect-delay=2 &&
+     echo connected
    ```
 
-   For iSCSI:
+   Continue only after it prints `connected`. Every Seaweed Block disk has the model `SeaweedFS V3 BlockVol`, so
+   find this volume's device by its NQN, not by size, model or order: use the namespace loop of the
+   [Kubernetes alpha manual](operations-v1.md#csi-node-records) (CSI Node Records, step 2) with `nqn.2026-05.io.seaweedfs:v1`.
+   It must print exactly one device and no `STOP`; otherwise stop here. Set `DEV` to the device it printed (for
+   example `DEV=/dev/nvme1n1`); section 4's retry check reads it.
 
-   ```sh
-   sudo iscsiadm -m discovery -t sendtargets -p 127.0.0.1:3260
-   sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 127.0.0.1:3260 --login
-   lsblk -o NAME,SIZE,VENDOR,MODEL           # the new 4G sd device, vendor "SeaweedF", model "BlockVol"
+   For iSCSI, in bash (`iscsiadm -m session` exits 21 when there is no session):
+
+   ```bash
+   IQN=iqn.2026-12.io.seaweedfs:v1
+   S=$(sudo iscsiadm -m session 2>&1); rc=$?
+   if [ "$rc" = 21 ] || { [ "$rc" = 0 ] && printf '%s\n' "$S" | awk -v t="$IQN" 'NF < 4 {bad=1} $4 == t {f=1} END {exit (bad ? 2 : f ? 1 : 0)}'; }; then
+     sudo iscsiadm -m discovery -t sendtargets -p 127.0.0.1:3260 &&
+       sudo iscsiadm -m node -T "$IQN" -p 127.0.0.1:3260 --login && echo 'logged in'
+   else
+     echo "STOP: $IQN already has a session, or the session list cannot be read or parsed: $S"
+   fi
    ```
+
+   Continue only after it prints `logged in`. The device is the one named by this IQN, portal and LUN, even when it
+   is the only disk the login added; vendor, size or order do not identify it:
+
+   ```bash
+   P="/dev/disk/by-path/ip-127.0.0.1:3260-iscsi-$IQN-lun-0"
+   [ -L "$P" ] && DEV=$(readlink -f -- "$P") && [ -b "$DEV" ] && echo "$DEV"   # for example /dev/sdc
+   ```
+
+   If it prints nothing, stop here.
 
    - **iscsid and the initiator name.** `iscsid` starts on first use, and it creates `/etc/iscsi/initiatorname.iscsi`
      then. You don't need to enable or configure either.
@@ -581,11 +611,11 @@ until `sudo systemctl restart sw-blockmaster`.
      For iSCSI, run `ls -l /dev/disk/by-path/ | grep <iqn>` (for example `...:3261-iscsi-iqn...:v2-lun-0 -> ../../sdc`).
      For NVMe/TCP, run `sudo nvme list-subsys`, which shows each NQN with its controller.
 
-4. **Make a filesystem and mount it.** Run `mkfs` only the first time: it erases the volume.
+4. **Make a filesystem and mount it.** Run `mkfs` only the first time, and only on the device step 3 found: it
+   erases the volume. Mount only after it succeeded:
 
    ```sh
-   sudo mkfs.xfs /dev/<device>               # or mkfs.ext4
-   sudo mkdir -p /mnt/v1 && sudo mount /dev/<device> /mnt/v1
+   sudo mkfs.xfs /dev/<device> && sudo mkdir -p /mnt/v1 && sudo mount /dev/<device> /mnt/v1   # or mkfs.ext4
    ```
 
 Sizes and start time:
@@ -609,19 +639,75 @@ Sizes and start time:
 
 ## 4. Stop a volume
 
-```sh
-# NVMe/TCP guest
-sudo umount /mnt/v1
-sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1
-sudo /usr/local/bin/sw-block volume stop v1
+Stop the workload using `/mnt/v1` first. Each line runs the next command only when the one before it succeeded:
+
+```bash
+# NVMe/TCP guest, in bash; nvme disconnect can exit 0 without removing a controller, so the stop
+# runs only when the NQN is no longer connected afterwards
+NQN=nqn.2026-05.io.seaweedfs:v1
+nqn_left() {   # prints yes or no; fails when a subsystem record cannot be read
+  local s n subs left=no
+  { [ -d /sys/class/nvme-subsystem ] && [ -x /sys/class/nvme-subsystem ] && subs=$(ls -A /sys/class/nvme-subsystem); } || { echo "STOP: the NVMe subsystem list cannot be searched or read" >&2; return 1; }
+  for s in $subs; do   # names from the listing above; every subsystem record must be readable
+    case "$s" in nvme-subsys*) ;; *) continue ;; esac
+    read -r n < "/sys/class/nvme-subsystem/$s/subsysnqn" || { echo "STOP: $s cannot be read" >&2; return 1; }
+    [ "$n" != "$NQN" ] || left=yes
+  done
+  echo "$left"
+}
+nqn_gone() {   # succeeds only when a successful read shows the NQN gone
+  local L
+  L=$(nqn_left) || return 1
+  [ "$L" = no ] || { echo "NOT DETACHED: $NQN is still connected" >&2; return 1; }
+}
+sudo umount /mnt/v1 && sudo nvme disconnect -n "$NQN" && nqn_gone &&
+  sudo /usr/local/bin/sw-block volume stop v1
 ```
 
 ```sh
 # iSCSI guest
-sudo umount /mnt/v1
-sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 127.0.0.1:3260 --logout
-sudo /usr/local/bin/sw-block volume stop v1
+sudo umount /mnt/v1 && sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 127.0.0.1:3260 --logout &&
+  sudo /usr/local/bin/sw-block volume stop v1
 ```
+
+If `umount` fails, read its error (often a process still using the filesystem) and resolve the cause before
+rerunning the line. If a later command fails, do not rerun the whole line.
+
+If the disconnect or logout failed (for NVMe, also when it printed `NOT DETACHED`: a successful read shows the NQN
+still connected), the attachment is unconfirmed. Identify the device again with section 3's device step (never a
+value left from another volume); it must print exactly one device and no `STOP`, otherwise stop and report
+(below). Before retrying, check that nothing is mounted from the disk: with `DEV` set in this shell by that step,
+this prints `nothing mounted` only when the mount
+table was read and shows neither `/mnt/v1` nor the device, under any path, and the disk has no partitions and no
+holders (such as a device-mapper layer). Retry only after it prints
+`nothing mounted`; on any other output, stop:
+
+```bash
+N=${DEV#/dev/} && m=$(cat "/sys/block/$N/dev") && H=/sys/block/$N/holders && [ -d "$H" ] && [ -x "$H" ] &&
+  H=$(ls -A "$H") && [ -z "$H" ] &&
+  E=$(ls -A "/sys/block/$N") && printf '%s\n' "$E" | awk -v n="$N" 'index($0, n) == 1 {f=1} END {exit (f ? 1 : 0)}' &&
+  MI=$(cat /proc/self/mountinfo) &&
+  printf '%s\n' "$MI" | awk -v m="$m" '$5 == "/mnt/v1" || $3 == m {f=1} END {exit (f ? 1 : 0)}' && echo 'nothing mounted'
+```
+
+Then fix the cause and run only the disconnect or logout, then the stop (for NVMe, in the same shell:
+`sudo nvme disconnect -n "$NQN" && nqn_gone && sudo /usr/local/bin/sw-block volume stop v1`).
+If the disconnect succeeded but `nqn_left` then stopped (a subsystem record could not be read), the device may be
+gone: do not run the mount check. Resolve the read error and run only
+`nqn_gone && sudo /usr/local/bin/sw-block volume stop v1`. If it prints `NOT DETACHED`, the disconnect did not
+finish: handle it as a failed disconnect, from identifying the device again.
+
+If only `volume stop` failed (the line runs it only after the unmount and the disconnect or logout succeeded), the
+device may already be gone, so this check does not apply. Do not reattach the volume to check it. Read the stop's
+error (for example a guest still connected from another host, exit 2 below), resolve it and run only the
+`volume stop` again.
+
+**Any state these steps do not cover** (a check that cannot read what it needs, or a controller left without its
+namespace): stop, leave the guest and the volume as they are, save the status and logs, and report it. Do not force
+a disconnect or a stop.
+
+Never disconnect or log out a guest whose filesystem is still mounted. The stop counts only the guests connected when it runs, so a guest
+disconnected with its filesystem still mounted is not counted.
 
 While a guest is connected, the stop refuses with exit 2 (`guests: 1 guest connection(s) ... disconnect them
 first`). Otherwise it:
@@ -802,7 +888,7 @@ A deleted name is never created again. To delete the restored volume `v2`:
    after step 4, nothing can release it, and the source snapshot stays undeletable.
 
 4. **Remove the volume from the cluster spec** (edit it as root, as in section 2), restart blockmaster, and remove the
-   settings file on the host that runs the volume now. On a host the volume moved away from (appendix B step 3), the
+   settings file on the host that runs the volume now. On a host the volume moved away from (appendix B step 7), the
    file is already gone. If it was the last volume, leave the `volumes:` key with no entries (`volumes: []`).
 
    First, on that host, remove the volume's local data. The delete removes the volume from SeaweedFS only: its
@@ -819,12 +905,16 @@ A deleted name is never created again. To delete the restored volume `v2`:
      inactive|failed)
        root=$(sudo systemd-run --quiet --wait --pipe --collect --uid=sw-block --gid=sw-block \
          --property=EnvironmentFile=/etc/sw-block/volumes/v2.env /usr/bin/printenv SWB_DURABLE_ROOT) &&
-       test -n "$root" && sudo test -d "$root" &&
+       test -n "$root" && root=$(sudo realpath -e -- "$root") && sudo test -d "$root" &&
+       case "$root" in *[[:space:]\\]*) false ;; esac &&   # mount targets are compared as plain text
        mounted_at=$(sudo findmnt --noheadings --list --output TARGET --target "$root") &&
        test "$mounted_at" = "$expected_mount" &&
-       dir="$root/v2-<id8>" &&
+       dir="${root%/}/v2-<id8>" &&   # a root of / gives /v2-<id8>, not //v2-<id8>
+       mounts=$(sudo findmnt --noheadings --list --output TARGET) &&
+       printf '%s\n' "$mounts" | awk -v d="$dir" '$0 == d || index($0, d "/") == 1 {f=1} END {exit (f ? 1 : 0)}' &&
        {
          if sudo test -d "$dir" && sudo test ! -L "$dir"; then
+           test "$(sudo findmnt --noheadings --list --output TARGET --target "$dir")" = "$expected_mount" &&
            sudo rm -rf --one-file-system -- "$dir"
          else
            sudo test ! -e "$dir" && sudo test ! -L "$dir"
@@ -836,7 +926,11 @@ A deleted name is never created again. To delete the restored volume `v2`:
    ```
 
    The transient unit reads `SWB_DURABLE_ROOT` with the same `EnvironmentFile` quoting rules as the holder. The
-   snippet checks that the durable root is on the expected mount before removing anything. If the filesystem is
+   snippet resolves the durable root to its canonical path (a root with whitespace or a backslash is refused, since
+   mount targets are compared as text), checks that the root and the directory itself are on the expected mount, and
+   that nothing is mounted at or under the directory (`rm --one-file-system` does not skip a mount at the directory
+   it is given), before removing anything. Each check passes only on a successful positive answer: if the mount list
+   cannot be read or a check fails to run, it removes nothing. If the filesystem is
    missing, mount it and rerun. If removing the settings file fails after the directory is gone, fix the cause and
    rerun. With the expected filesystem mounted, the snippet skips the absent directory and retries the settings file.
 
@@ -1061,7 +1155,7 @@ but the shipped units set no I/O limit. Setting a property enables the `io` cont
 the disk that holds each process's data. Read the disk from the mount, and never copy a device name:
 
 ```sh
-VDISK=$(findmnt -no SOURCE -T /var/lib/sw-block-volume)   # or your --durable-root
+VDISK=$(findmnt -no SOURCE -T /var/lib/sw-block-volume/v1)   # v1's own durable root (its --durable-root)
 MDISK=$(findmnt -no SOURCE -T /var/lib/sw-block-master)
 WDISK=$(findmnt -no SOURCE -T /data/weed)
 sudo systemctl set-property sw-blockvolume@v1 "IOWriteBandwidthMax=$VDISK 400M"
@@ -1739,8 +1833,21 @@ and copy that manifest to B. Take a snapshot as in section 5 on A. Commands need
 Prepare B's certificates, override, binary and guest packages **before** moving. B must have no stale local copy
 of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` between sealing and the revocation ACK.
 
-1. **On A**, check the files against the saved manifest, stop their writer, unmount `/mnt/v1` and disconnect the
-   guest with `nvme disconnect -n nqn.2026-05.io.seaweedfs:v1`. Leave the holder running.
+1. **On A**, check the files against the saved manifest and stop their writer. Then unmount and disconnect, the
+   disconnect only after the unmount succeeded:
+   in bash, with `NQN`, `nqn_left` and `nqn_gone` defined as in section 4:
+   `umount /mnt/v1 && nvme disconnect -n "$NQN" && nqn_gone && echo detached`. Continue
+   only after it prints `detached` (the disconnect can exit 0 without removing a controller). If the unmount
+   succeeded but the disconnect did not (or printed `NOT DETACHED`), the attachment is unconfirmed: identify the
+   device again with section 3's device step (exactly one device, no `STOP`; otherwise stop as below), run section
+   4's mount check with that `DEV` (it must print `nothing mounted`), fix the cause and run only
+   `nvme disconnect -n "$NQN" && nqn_gone && echo detached`. If the disconnect succeeded but
+   `nqn_left` stopped on a record it could not read, do not run the mount check: resolve the read error and run
+   only `nqn_gone && echo detached`. If it prints `NOT DETACHED`, handle it as a failed disconnect (from identifying
+   the device again).
+   In any state these steps do not cover (a check that cannot read what it needs, or a controller left without its
+   namespace), stop: leave the guest, the volume and the holder as they are, save the status and logs, and report
+   it; do not force a disconnect, and do not continue the move. Leave the holder running.
 2. **On A**, read the current replica `R` and epoch `E`, then seal. Copy the returned sealed HEAD generation `G`:
 
    ```sh
@@ -1758,12 +1865,8 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
 
    Require `recorded ACK: R@E HEAD generation G`. The holder exits 0 by itself; a signal stop skips the ACK.
    Check `systemctl is-active sw-blockvolume@v1` reports inactive, then `systemctl disable sw-blockvolume@v1`
-   on A so it does not start there at boot. A's settings file and local store are no longer used; remove them so
-   they cannot start an old copy later:
-
-   ```sh
-   rm /etc/sw-block/volumes/v1.env && rm -rf /var/lib/sw-block-volume/v1
-   ```
+   on A so it does not start there at boot. Leave A's settings file and local store in place for now: step 7
+   removes them once B serves the volume.
 4. **On A**, move authority, keeping one request id for all retries:
 
    ```sh
@@ -1790,6 +1893,40 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
    the new epoch and the issued `move-v1-1`. Connect NVMe using section 3's **loopback** command, discover B's
    device and mount the existing filesystem at `/mnt/v1`. **Do not run mkfs again.** Check the copied SHA-256
    manifest against the mounted files before restarting their writer. A no longer has a connected guest.
+7. **On A**, only after step 6 passed, remove A's retired copy so it cannot start an old copy later. The holder's
+   directory is the layout child `<durable root>/v1-<id8>`, where `<id8>` is the first 8 hex digits of the
+   `--layout-id` in A's settings file. Read both from that file before removing it, and remove exactly that
+   directory, with the checks of section 6, step 4: the settings must hold exactly one `--layout-id` with a full
+   32-hex-digit id, and nothing may be mounted at or under the directory. Set `expected_mount` as there:
+
+   ```sh
+   expected_mount='<configured mount point>'
+   if [ "$(systemctl is-active sw-blockvolume@v1)" = inactive ] && [ "$(systemctl is-enabled sw-blockvolume@v1)" = disabled ]; then
+     env=$(systemd-run --quiet --wait --pipe --collect --uid=sw-block --gid=sw-block \
+       --property=EnvironmentFile=/etc/sw-block/volumes/v1.env /usr/bin/printenv SWB_DURABLE_ROOT SWB_VOLUME_EXTRA_ARGS) &&
+     root=$(printf '%s\n' "$env" | sed -n 1p) &&
+     id=$(printf '%s\n' "$env" | sed -n 2p | awk '{for (i = 1; i <= NF; i++) if ($i == "--layout-id") {n++; v = $(i + 1)}}
+       END {if (n == 1 && length(v) == 32 && v !~ /[^0-9a-f]/) print v}') &&
+     test -n "$root" && test -n "$id" && root=$(realpath -e -- "$root") && test -d "$root" &&
+     case "$root" in *[[:space:]\\]*) false ;; esac &&   # mount targets are compared as plain text
+     test "$(findmnt --noheadings --list --output TARGET --target "$root")" = "$expected_mount" &&
+     dir="${root%/}/v1-$(printf %.8s "$id")" &&   # a root of / gives /v1-..., not //v1-...
+     mounts=$(findmnt --noheadings --list --output TARGET) &&
+     printf '%s\n' "$mounts" | awk -v d="$dir" '$0 == d || index($0, d "/") == 1 {f=1} END {exit (f ? 1 : 0)}' &&
+     {
+       if test -d "$dir" && test ! -L "$dir"; then
+         test "$(findmnt --noheadings --list --output TARGET --target "$dir")" = "$expected_mount" &&
+         rm -rf --one-file-system -- "$dir"
+       else test ! -e "$dir" && test ! -L "$dir"; fi
+     } && rm /etc/sw-block/volumes/v1.env && echo 'retired copy removed' ||
+     echo 'cleanup incomplete: check the expected mount, the layout id, the directory and the settings file'
+   else
+     echo 'the unit on A is not inactive and disabled: nothing removed'
+   fi
+   ```
+
+   Never remove the durable root itself or a directory beside `v1-<id8>`: another volume's directory there is live
+   data.
 
 For iSCSI, use section 4's logout on A and section 3's loopback discovery/login on B instead of NVMe disconnect
 and connect. The same seal, ACK and move sequence applies. Stop, snapshots and holder-status commands now run on B;

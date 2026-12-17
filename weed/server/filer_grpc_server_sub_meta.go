@@ -1889,7 +1889,7 @@ func (fs *FilerServer) eachEventNotificationFn(req *filer_pb.SubscribeMetadataRe
 	}
 }
 
-func (fs *FilerServer) addClient(scope string, clientType string, clientAddress string, pathPrefix string, clientId int32, clientEpoch int32) (isReplacing, alreadyKnown bool, clientName string) {
+func (fs *FilerServer) addClient(scope string, clientType string, clientAddress string, pathPrefix string, clientId int32, clientEpoch int64) (isReplacing, alreadyKnown bool, clientName string) {
 	clientName = clientType + "@" + clientAddress
 	glog.V(0).Infof("+ %v listener %v clientId %v clientEpoch %v", scope, clientName, clientId, clientEpoch)
 	if clientId != 0 {
@@ -1918,7 +1918,7 @@ func (fs *FilerServer) addClient(scope string, clientType string, clientAddress 
 	return
 }
 
-func (fs *FilerServer) deleteClient(scope string, clientName string, clientId int32, clientEpoch int32) {
+func (fs *FilerServer) deleteClient(scope string, clientName string, clientId int32, clientEpoch int64) {
 	glog.V(0).Infof("- %v listener %v clientId %v clientEpoch %v", scope, clientName, clientId, clientEpoch)
 	if clientId != 0 {
 		fs.knownListenersLock.Lock()
@@ -1931,7 +1931,7 @@ func (fs *FilerServer) deleteClient(scope string, clientName string, clientId in
 	}
 }
 
-func (fs *FilerServer) hasClient(clientId int32, clientEpoch int32) bool {
+func (fs *FilerServer) hasClient(clientId int32, clientEpoch int64) bool {
 	if clientId != 0 {
 		fs.knownListenersLock.Lock()
 		defer fs.knownListenersLock.Unlock()

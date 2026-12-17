@@ -48,6 +48,7 @@ type VolumeServer struct {
 	volumeCopyCalls      int
 	volumeMountCalls     int
 	tailReceiverCalls    int
+	readStats            map[uint32][2]int64
 }
 
 // NewVolumeServer starts a test volume server using the provided base directory.
@@ -423,10 +424,25 @@ func (v *VolumeServer) VolumeMarkWritable(ctx context.Context, req *volume_serve
 	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
 }
 
+// SetReadStats makes VolumeStatus report these client read counts for the volume.
+func (v *VolumeServer) SetReadStats(volumeID uint32, lastReadAtSecond, readsCountedSinceSecond int64) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.readStats == nil {
+		v.readStats = make(map[uint32][2]int64)
+	}
+	v.readStats[volumeID] = [2]int64{lastReadAtSecond, readsCountedSinceSecond}
+}
+
 func (v *VolumeServer) VolumeStatus(ctx context.Context, req *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return &volume_server_pb.VolumeStatusResponse{IsReadOnly: v.readonlyVolumes[req.GetVolumeId()]}, nil
+	stats := v.readStats[req.GetVolumeId()]
+	return &volume_server_pb.VolumeStatusResponse{
+		IsReadOnly:              v.readonlyVolumes[req.GetVolumeId()],
+		LastReadAtSecond:        stats[0],
+		ReadsCountedSinceSecond: stats[1],
+	}, nil
 }
 
 func (v *VolumeServer) ReadVolumeFileStatus(ctx context.Context, req *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
