@@ -8,8 +8,6 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/iscsi"
 )
 
-const ascSavingParametersNotSupported = 0x39
-
 // modeSenseCaching asks for the Caching page with the given page control
 // (0 current, 1 changeable) and returns the page bytes.
 func modeSenseCaching(t *testing.T, ten bool, pc byte) []byte {
@@ -51,11 +49,24 @@ func TestModeSenseReportsTheWriteCacheAsNotChangeable(t *testing.T) {
 }
 
 // No page can be saved, so a MODE SELECT asking to save its pages is
-// refused, even one that keeps WCE=1.
+// refused with INVALID FIELD IN CDB, even one that keeps WCE=1 and even
+// one with an empty parameter list.
 func TestModeSelectSavingPagesIsRefused(t *testing.T) {
+	empty6 := func() ([16]byte, []byte) {
+		cdb, _ := modeSelect6(nil)
+		cdb[4] = 0
+		return cdb, nil
+	}
+	empty10 := func() ([16]byte, []byte) {
+		cdb, _ := modeSelect10(nil)
+		binary.BigEndian.PutUint16(cdb[7:9], 0)
+		return cdb, nil
+	}
 	cases := map[string]func() ([16]byte, []byte){
-		"select6":  func() ([16]byte, []byte) { return modeSelect6(nil, cachingPage(true)) },
-		"select10": func() ([16]byte, []byte) { return modeSelect10(nil, cachingPage(true)) },
+		"select6":        func() ([16]byte, []byte) { return modeSelect6(nil, cachingPage(true)) },
+		"select10":       func() ([16]byte, []byte) { return modeSelect10(nil, cachingPage(true)) },
+		"select6 empty":  empty6,
+		"select10 empty": empty10,
 	}
 	for name, build := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -64,8 +75,8 @@ func TestModeSelectSavingPagesIsRefused(t *testing.T) {
 			cdb[1] |= 0x01 // SP
 			r := h.HandleCommand(context.Background(), cdb, params)
 			if r.Status != iscsi.StatusCheckCondition || r.SenseKey != iscsi.SenseIllegalRequest ||
-				r.ASC != ascSavingParametersNotSupported || r.ASCQ != 0 {
-				t.Fatalf("status=0x%02x sense=0x%02x asc=0x%02x ascq=0x%02x; want CHECK CONDITION, ILLEGAL REQUEST, SAVING PARAMETERS NOT SUPPORTED",
+				r.ASC != iscsi.ASCInvalidFieldInCDB || r.ASCQ != 0 {
+				t.Fatalf("status=0x%02x sense=0x%02x asc=0x%02x ascq=0x%02x; want CHECK CONDITION, ILLEGAL REQUEST, INVALID FIELD IN CDB",
 					r.Status, r.SenseKey, r.ASC, r.ASCQ)
 			}
 		})

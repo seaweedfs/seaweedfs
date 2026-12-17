@@ -716,23 +716,23 @@ func modePage0A() []byte {
 // modeSelect checks a MODE_SELECT(6/10) parameter list and applies
 // nothing. The Caching page reports WCE=1: a completed write may still
 // be buffered, SYNCHRONIZE_CACHE requests a backend sync, and FUA writes
-// keep their separate sync path. An empty list returns GOOD. A nonempty
-// list with SP=1 returns SAVING PARAMETERS NOT SUPPORTED before parsing:
-// no page can be saved. For SP=0, an unreadable list (shorter than the
-// CDB says, or a block descriptor or page running past it) returns
+// keep their separate sync path. SP=1 returns INVALID FIELD IN CDB,
+// with or without a list: no page can be saved (SPC-5 MODE SELECT). An
+// empty list returns GOOD. An unreadable list (shorter than the CDB
+// says, or a block descriptor or page running past it) returns
 // PARAMETER LIST LENGTH ERROR, because it may hold a Caching page; a
 // Caching page in subpage format, without a WCE byte, or with WCE cleared
 // returns INVALID FIELD IN PARAMETER LIST; any other list returns GOOD.
 func (h *SCSIHandler) modeSelect(cdb [16]byte, dataOut []byte) SCSIResult {
+	if cdb[1]&0x01 != 0 { // SP: no page can be saved
+		return illegalRequest(ASCInvalidFieldInCDB, 0x00, "MODE_SELECT cannot save mode pages")
+	}
 	listLen, headerLen := int(cdb[4]), 4
 	if cdb[0] == ScsiModeSelect10 {
 		listLen, headerLen = int(binary.BigEndian.Uint16(cdb[7:9])), 8
 	}
 	if listLen == 0 {
 		return SCSIResult{Status: StatusGood}
-	}
-	if cdb[1]&0x01 != 0 { // SP: no page can be saved
-		return illegalRequest(ASCSavingParamsNotSupported, 0x00, "MODE_SELECT cannot save mode pages")
 	}
 	unreadable := func(what string) SCSIResult {
 		return illegalRequest(ASCParameterListLengthError, 0x00, "MODE_SELECT parameter list: "+what)
