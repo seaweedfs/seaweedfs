@@ -413,8 +413,8 @@ What isolates one workspace from another today:
 Not done yet:
 
 - **The control plane (blockmaster)** authenticates with mutual TLS when it is configured (required off loopback): client certificates verified against `--tls-client-ca`, pinned roles from `--role-file` (viewer, operator, admin, node), and an append-only `--audit-log` ([operator guide](../operator-guide.md#authenticate-the-control-api)).
-- **No authentication** on the status and chunk control endpoints (loopback-only by default), the replication channel or the filer client. Anyone who can reach the filer can read or change any volume's entries ([core known issues](block-design.md#24-known-issues-and-work-in-progress)).
-- No encryption of chunks in SeaweedFS or of traffic to it.
+- **No authentication** on the status and chunk control endpoints (loopback-only by default) or the replication channel. The filer gRPC client uses mutual TLS with all three chunk TLS files (`--chunk-tls-cert`, `--chunk-tls-key`, `--chunk-ca`) and a TLS-enabled filer. A partial set is refused at startup. With no files the client uses plaintext, which cannot connect to a filer requiring mutual TLS. Restrict filer access independently of the blockmaster control API.
+- Chunk data is stored unencrypted and transferred to the volume servers over plain HTTP.
 - ublk at high density: unprivileged per-volume servers need a privileged control broker, which is not done.
 
 ## 9. Invariants
@@ -484,7 +484,7 @@ These are tracked for fixes. Gaps that apply to the whole codebase (authenticati
 
 - **Moving back to a host with a surviving local file** fails closed with `ErrChunkStaleLocalRoot` (§7). (A follow-up to recreate the local root from HEAD automatically is withdrawn: it would discard acknowledged writes the root may hold, for example after a filer rollback.)
 - **Default RPO is about a day, not a bound.** A holder takes a scheduled snapshot once a day by default (keeping 7), which is attempted, not guaranteed; the periodic cut is off by default (§2).
-- **The master is a single point of failure.** A master outage longer than the lease stops I/O on every workspace, and recovery is a forced move.
+- **The master is a single point of failure.** A master outage longer than the lease stops I/O on every workspace: each holder exits when its lease runs out. Once blockmaster is back, the same recorded holder restarted by its unit can resume from its local data as soon as its lease is renewed or re-granted. Renewal may be immediate; an expired lease at blockmaster must wait for the applicable re-grant barrier. If a revocation or move was pending, see [after a crash](../volume-lifecycle.md#after-a-crash). A forced move instead can lose writes after the last published HEAD.
 - **Cut cost.** The barrier pause includes copying every non-staged candidate chunk (up to the dirty threshold, 512 chunks by default), held in RAM until upload. A 4 KiB write re-uploads its 4 MiB chunk, and a read miss after a move fetches the whole chunk with no request coalescing. **Proposed:** copy-before-write takes the copy out of the barrier (§5); it does not change the upload volume.
 - **GC is manual.** Needles uploaded without a persisted key binding are never reclaimed. An intent stamped by a host clock running ahead of the GC runner fails the whole pass (liveness, not safety).
 - **Filer conditional update: multi-filer and old-filer cases.** Reading the open-source SeaweedFS filer: `UpdateEntry` takes an exclusive lock on the path before it validates `expected_extended`. The concurrent case against one pinned filer is tested (#163). Not tested: several filers sharing a store, and a filer that predates the field (there is no capability probe). **Planned:** a multi-filer test and a probe.

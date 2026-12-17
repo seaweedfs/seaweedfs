@@ -1,7 +1,7 @@
 package main
 
 // --durable-impl=walstore-chunk: walstore with the chunk layer publishing
-// the volume to SeaweedFS (opt-in proof of concept). Each volume's HEAD and
+// the volume to SeaweedFS (opt-in; checkpointed mode). Each volume's HEAD and
 // chunk key bindings live under <--chunk-path>/<volume-id> on the filer
 // given by --chunk-filer; chunk bytes are needles on its volume servers.
 
