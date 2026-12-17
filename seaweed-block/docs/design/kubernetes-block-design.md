@@ -279,7 +279,7 @@ Status per feature is in [Kubernetes status](../kubernetes-status.md) and [what 
 - **Access modes:** `ReadWriteOnce` only (`SINGLE_NODE_WRITER`); RWX and ROX are refused.
 - **Raw block volumes** are accepted at create, but stage always formats and mounts, and publish is a bind mount (code reading; no test covers raw block).
 - **No topology-aware provisioning**, one RF per cluster on the failover path, and a single blockmaster (no master high availability).
-- **Security:** CSI, blockvolume and the operator controllers reach blockmaster over mutual TLS, each with its own certificate and role; the chart runs blockmaster on the pod network only with mutual TLS. On the data path, iSCSI CHAP is the only authentication and NVMe/TCP has none, and neither is encrypted.
+- **Security:** the chart's clients that call blockmaster (the CSI controller and node plugin, the status operator, the failback executor and the volume hosts) use mutual TLS, using client certificates mapped to roles; volume hosts have one certificate per host, not per volume. The chart runs blockmaster on the pod network only with mutual TLS. On the data path, iSCSI can use CHAP (off by default); NVMe/TCP has no authentication. Neither is encrypted.
 
 ## 10. Invariants and tests
 
@@ -320,5 +320,5 @@ These are found by reading the code at this revision; most are tracked for fixes
 - **The CSI node uses the controller's service account**, with write access to PVs, PVCs and `SwBlockVolume` objects.
 - **A create conflict surfaces as `Internal`.** blockmaster returns gRPC `AlreadyExists`, which `ControllerServer.CreateVolume` does not map to its conflict error.
 - **Nothing in Go code deletes the `SwBlockVolume` CR**; the gate scripts do.
-- **No authentication or encryption on the data path** (iSCSI CHAP aside); the control plane uses mutual TLS (see §9).
+- **No encryption on the data path**, and no authentication beyond optional iSCSI CHAP; the chart's blockmaster clients use mutual TLS (see §9).
 - **Single blockmaster.** Volumes cannot fail over while it is down.

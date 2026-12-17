@@ -413,8 +413,8 @@ What isolates one workspace from another today:
 Not done yet:
 
 - **The control plane (blockmaster)** authenticates with mutual TLS when it is configured (required off loopback): client certificates verified against `--tls-client-ca`, pinned roles from `--role-file` (viewer, operator, admin, node), and an append-only `--audit-log` ([operator guide](../operator-guide.md#authenticate-the-control-api)).
-- **No authentication** on the status and chunk control endpoints (loopback-only by default) or the replication channel. The filer client uses mutual TLS only when SeaweedFS's gRPC has TLS on and all three chunk TLS files are given (`--chunk-tls-cert`, `--chunk-tls-key`, `--chunk-ca`); otherwise anyone who can reach the filer can read or change any volume's entries ([core known issues](block-design.md#24-known-issues-and-work-in-progress)).
-- No encryption of chunks in SeaweedFS or of traffic to it.
+- **No authentication** on the status and chunk control endpoints (loopback-only by default) or the replication channel. The filer gRPC client uses mutual TLS with all three chunk TLS files (`--chunk-tls-cert`, `--chunk-tls-key`, `--chunk-ca`) and a TLS-enabled filer. A partial set is refused at startup. With no files the client uses plaintext, which cannot connect to a filer requiring mutual TLS. Restrict filer access independently of the blockmaster control API.
+- Chunk data is stored unencrypted and transferred to the volume servers over plain HTTP.
 - ublk at high density: unprivileged per-volume servers need a privileged control broker, which is not done.
 
 ## 9. Invariants
