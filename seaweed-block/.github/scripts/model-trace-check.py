@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 ACTION = re.compile(rf"{IDENT}\.{IDENT}")
 PURE = re.compile(rf"NONE \(pure function of ({IDENT})\)")
+OUTSIDE = re.compile(rf"NONE \(outside the modules of ([^\s:;()]+): {IDENT}(?:\.{IDENT})?\)")
 
 
 def read_mapping(path):
@@ -42,12 +43,14 @@ def check(model, paths, mapping):
     citations = {part.strip() for part in model.split(";")}
     actions = {part for part in citations if ACTION.fullmatch(part)}
     pure = {match.group(1) for part in citations if (match := PURE.fullmatch(part))}
+    outside = {match.group(1) for part in citations if (match := OUTSIDE.fullmatch(part))}
     problems = []
     for file in sorted(set(paths)):
         expected = mapping.get(file)
-        if expected and not (actions & expected or any(a.split(".")[0] in pure for a in expected)):
+        if expected and not (actions & expected or file in outside or any(a.split(".")[0] in pure for a in expected)):
             names = "; ".join(sorted(expected))
-            problems.append(f"{file}: Model must cite {names} or NONE (pure function of its module)")
+            problems.append(f"{file}: Model must cite {names}, NONE (pure function of its module)"
+                            f" or NONE (outside the modules of {file}: <function>)")
     return problems
 
 

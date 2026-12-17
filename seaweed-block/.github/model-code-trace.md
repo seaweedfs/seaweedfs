@@ -28,15 +28,27 @@ The mapping is the source of accepted citations; private model names and
 storage locations do not belong in the public map or PR description.
 
 For every changed mapped path, including deletions, the PR's `Model:` line
-must contain a listed action or `NONE (pure function of Module)` for that
-module. Separate multiple citations with semicolons, for example:
+must contain a listed action, `NONE (pure function of Module)` for that
+module, or `NONE (outside the modules of path: function)`. Separate multiple
+citations with semicolons, for example:
 
 ```text
 Model: EngineAdapter.Begin; MoveAdmission.Revoke; NONE (pure function of RestoreTarget)
 ```
 
-Unmapped paths keep the existing spec-trace policy. The pure-function
-declaration is a review claim; CI checks its module, not its truth.
+The table maps whole files. Use the last form when the changed function
+implements none of the modules that the table lists for its file. `path` is the
+file as the table spells it, and `function` is one Go name, `Name` or
+`Type.Name`. Write one such citation for each changed function. If the function
+implements a module that the table does not list, add the row instead.
+
+Unmapped paths keep the existing spec-trace policy. Both `NONE` forms are
+review claims: CI checks the module, or the path and the form, not their truth.
+
+To run the check locally, start inside `seaweed-block/` and list the changes
+with `.github/scripts/post-merge-review-changed.sh BASE HEAD`. Its paths must
+begin like those of the table (`core/...`); a path with `seaweed-block/` in
+front matches no row, and the check then passes without looking at the file.
 
 ## Adding a model or file
 
