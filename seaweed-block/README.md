@@ -208,7 +208,7 @@ N=${DEV#/dev/} && read -r n < "/sys/block/$N/device/subsysnqn" && [ "$n" = "$NQN
 
 If it prints nothing, stop. If the mount failed, run `sudo mkdir -p /mnt/v1 && sudo mount "$DEV" /mnt/v1`; if it
 had succeeded, do not mount again. Before the write and `sync`, check that `/mnt/v1` is mounted from that disk
-(`M=$(findmnt -no MAJ:MIN /mnt/v1) && [ -n "$M" ] && [ "$M" = "$MAJMIN" ] && echo 'mounted from the trial disk'`);
+(`M=$(findmnt -rno MAJ:MIN /mnt/v1) && [ -n "$M" ] && [ "$M" = "$MAJMIN" ] && echo 'mounted from the trial disk'`);
 if it prints nothing, stop. After `sync` the file is on
 the host's local disk. It is not in SeaweedFS until the next checkpoint or snapshot.
 
