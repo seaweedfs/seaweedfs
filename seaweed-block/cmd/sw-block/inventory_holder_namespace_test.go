@@ -111,7 +111,7 @@ func TestLiveObservationCommandsFailWhenTheHolderNamespaceCannotBeListed(t *test
 			return runOpsReport([]string{"--out", t.TempDir()}, stdout, stderr)
 		}},
 		{"dashboard", func(stdout, stderr *bytes.Buffer) int {
-			return runOpsDashboard([]string{"--listen", "127.0.0.1:0", "--serve-duration", "1ms"}, stdout, stderr)
+			return runOpsDashboard([]string{"--listen", "never-reached", "--serve-duration", "1ms"}, stdout, stderr)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

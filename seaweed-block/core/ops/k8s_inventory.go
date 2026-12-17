@@ -473,7 +473,7 @@ func statusAddressForKubernetesInventory(ctx context.Context, cfg KubernetesInve
 }
 
 func statusPortForwardArgs(cfg KubernetesInventoryConfig, replica VolumeInventoryReplicaInput, localPort int, remotePort string) []string {
-	return []string{"-n", cfg.Namespace, "port-forward", "deploy/" + replica.GeneratedDeployment, fmt.Sprintf("%d:%s", localPort, remotePort)}
+	return []string{"-n", firstNonEmpty(replica.DeploymentNamespace, cfg.Namespace), "port-forward", "deploy/" + replica.GeneratedDeployment, fmt.Sprintf("%d:%s", localPort, remotePort)}
 }
 
 func loopbackStatusPort(raw string) (string, bool) {
@@ -591,6 +591,7 @@ func replicaFromDeployment(deploy k8sDeployment) VolumeInventoryReplicaInput {
 		ServerID:             firstNonEmpty(argValue(args, "--server-id"), deploy.Spec.Template.Spec.NodeSelector["kubernetes.io/hostname"]),
 		NodeName:             firstNonEmpty(deploy.Spec.Template.Spec.NodeSelector["kubernetes.io/hostname"], argValue(args, "--server-id")),
 		GeneratedDeployment:  deploy.Metadata.Name,
+		DeploymentNamespace:  deploy.Metadata.Namespace,
 		LifecycleOwner:       lifecycleOwner,
 		OwnerReference:       ownerRef,
 		Protocol:             protocol,

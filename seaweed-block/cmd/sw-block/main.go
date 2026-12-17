@@ -1119,7 +1119,8 @@ func loadObservationCluster(command string, args []string, stderr io.Writer) (op
 		})
 		inventory, collectErr := collector.Collect(ctx)
 		if collectErr != nil {
-			inventory.CollectionErrors = append(inventory.CollectionErrors, strings.Split(collectErr.Error(), "\n")...)
+			fmt.Fprintf(stderr, "%s: %v\n", command, collectErr)
+			return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
 		}
 		cluster, err = ops.BuildObservationFromInventory(inventory, "", outDir)
 	}
@@ -1481,7 +1482,8 @@ func runOpsReport(args []string, stdout, stderr io.Writer) int {
 		})
 		inventory, collectErr := collector.Collect(ctx)
 		if collectErr != nil {
-			inventory.CollectionErrors = append(inventory.CollectionErrors, strings.Split(collectErr.Error(), "\n")...)
+			fmt.Fprintf(stderr, "sw-block ops report: %v\n", collectErr)
+			return ops.VolumeStatusExitInvalid
 		}
 		cluster, err = ops.BuildObservationFromInventory(inventory, "", evidenceOutDir)
 	}
@@ -1678,7 +1680,7 @@ func loadDashboardCluster(options dashboardClusterOptions) (ops.ClusterEvidence,
 		})
 		inventory, collectErr := collector.Collect(ctx)
 		if collectErr != nil {
-			inventory.CollectionErrors = append(inventory.CollectionErrors, strings.Split(collectErr.Error(), "\n")...)
+			return ops.ClusterEvidence{}, collectErr
 		}
 		cluster, err = ops.BuildObservationFromInventory(inventory, "", options.EvidenceOutDir)
 		live = true
@@ -2271,7 +2273,8 @@ func loadObservationVolume(command string, args []string, stderr io.Writer) (ops
 		})
 		inventory, collectErr := collector.Collect(ctx)
 		if collectErr != nil {
-			inventory.CollectionErrors = append(inventory.CollectionErrors, strings.Split(collectErr.Error(), "\n")...)
+			fmt.Fprintf(stderr, "%s: %v\n", command, collectErr)
+			return ops.ClusterEvidence{}, "", ops.VolumeStatusExitInvalid
 		}
 		cluster, err = ops.BuildObservationFromInventory(inventory, volumeID, outDir)
 		if err != nil && cleanupSummary != "" && strings.Contains(err.Error(), "not found in inventory") {
