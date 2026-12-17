@@ -324,8 +324,26 @@ func TestKubernetesInventoryCollector_PVOfAnotherClaimIsNotTakenSilently(t *test
 		if err != nil {
 			t.Fatalf("%s: collect: %v", class, err)
 		}
-		if len(inventory.Volumes) != 1 || !containsString(inventory.Volumes[0].Issues, "pv_claim_mismatch=pvc-a") {
-			t.Fatalf("%s: volumes=%+v, want the mismatch named", class, inventory.Volumes)
+		// The PVC is credited with no holder, and the holder is not lost. It is
+		// not called an orphan either: whose it is, is open.
+		var claim, holder *VolumeInventoryVolume
+		for i := range inventory.Volumes {
+			if volume := &inventory.Volumes[i]; volume.PVCName == "app-a" {
+				claim = volume
+			} else {
+				holder = volume
+			}
+		}
+		if len(inventory.Volumes) != 2 || claim == nil || holder == nil {
+			t.Fatalf("%s: volumes=%+v, want the PVC and the holder apart", class, inventory.Volumes)
+		}
+		if claim.ObservedReplicas != 0 || claim.VolumeID != Unavailable || claim.PVName != "pvc-a" ||
+			!containsString(claim.Issues, "pv_claim_mismatch=pvc-a") || containsString(claim.Issues, "generated_deployment_missing") {
+			t.Fatalf("%s: PVC row %+v, want the mismatch named, no holder credited and none called missing", class, *claim)
+		}
+		if holder.VolumeID != "pvc-a" || holder.ObservedReplicas != 1 || !containsString(holder.Issues, "holder-claim-unresolved=sw-blockvolume-pvc-a-r1") ||
+			strings.Contains(strings.Join(holder.Issues, " "), "orphan-blockvolume-deploy") {
+			t.Fatalf("%s: holder row %+v, want it shown as unresolved, not as an orphan", class, *holder)
 		}
 	}
 }
