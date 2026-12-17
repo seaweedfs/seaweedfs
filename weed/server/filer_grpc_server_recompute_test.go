@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // RECOMPUTE_LATEST must emit a metadata notification for the pointer it writes.
@@ -261,5 +262,58 @@ func TestRecomputeLatestClearsChosenDemoteStamp(t *testing.T) {
 	}
 	if v, ok := gotDeleted.Extended["noncurrent-since"]; ok {
 		t.Fatalf("excluded version about to be deleted was stamped %q", v)
+	}
+}
+
+// The promoted version's stamp is cleared under that version's entry lock, so
+// a writer holding it (a tagging update) is not overwritten with the entry
+// the recompute read.
+func TestRecomputeLatestLeavesLockedChosenVersion(t *testing.T) {
+	store := newRenameTestStore()
+	pointer := newDirectoryEntry("/buckets/b/obj.versions", 10)
+	pointer.Extended = map[string][]byte{"latest-file": []byte("v_200")}
+	store.entries["/buckets/b/obj.versions"] = pointer
+
+	older := newFileEntry("/buckets/b/obj.versions/v_100", 11)
+	older.Extended = map[string][]byte{"noncurrent-since": []byte("5")}
+	store.entries["/buckets/b/obj.versions/v_100"] = older
+	store.entries["/buckets/b/obj.versions/v_200"] = newFileEntry("/buckets/b/obj.versions/v_200", 12)
+
+	swapNotificationQueue(t, &captureQueue{})
+	lockTable := util.NewLockTable[util.FullPath]()
+	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: lockTable}
+	held := lockTable.AcquireLock("UpdateEntry", "/buckets/b/obj.versions/v_100", util.ExclusiveLock)
+	defer lockTable.ReleaseLock("/buckets/b/obj.versions/v_100", held)
+
+	m := &filer_pb.ObjectMutation{
+		Type:      filer_pb.ObjectMutation_RECOMPUTE_LATEST,
+		Directory: "/buckets/b",
+		Name:      "obj.versions",
+		Recompute: &filer_pb.Recompute{
+			ScanDir:     "/buckets/b/obj.versions",
+			Descending:  true,
+			NameToKey:   "latest-file",
+			DemoteKey:   "noncurrent-since",
+			DemoteValue: []byte("999"),
+			ExcludeName: "v_200",
+		},
+	}
+	if _, err := server.applyObjectMutation(context.Background(), m, false, nil); err != nil {
+		t.Fatalf("applyObjectMutation: %v", err)
+	}
+
+	gotPtr, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions")
+	if err != nil {
+		t.Fatalf("find pointer: %v", err)
+	}
+	if got := string(gotPtr.Extended["latest-file"]); got != "v_100" {
+		t.Fatalf("pointer latest-file = %q, want v_100", got)
+	}
+	gotOlder, err := store.FindEntry(context.Background(), "/buckets/b/obj.versions/v_100")
+	if err != nil {
+		t.Fatalf("find promoted: %v", err)
+	}
+	if got := string(gotOlder.Extended["noncurrent-since"]); got != "5" {
+		t.Fatalf("locked promoted version was rewritten: noncurrent-since = %q, want 5", got)
 	}
 }

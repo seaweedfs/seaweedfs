@@ -1486,14 +1486,7 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 	// noncurrent period no longer applies. Best-effort: the pointer already moved.
 	if chosen != nil && rc.DemoteKey != "" {
 		if _, stale := chosen.Extended[rc.DemoteKey]; stale {
-			if _, err := fs.applyObjectMutation(ctx, &filer_pb.ObjectMutation{
-				Type:           filer_pb.ObjectMutation_PATCH_EXTENDED,
-				Directory:      rc.ScanDir,
-				Name:           chosen.Name(),
-				DeleteExtended: []string{rc.DemoteKey},
-			}, fromOtherCluster, signatures); err != nil {
-				glog.WarningfCtx(ctx, "recompute %s: clear %s on %s: %v", m.Name, rc.DemoteKey, chosen.Name(), err)
-			}
+			fs.clearChosenDemoteStamp(ctx, m.Name, rc, chosen.Name(), fromOtherCluster, signatures)
 		}
 	}
 
@@ -1530,6 +1523,40 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 	}
 
 	return nil
+}
+
+// tryLockEntry takes the entry lock that writers of path hold, only if it is
+// free: a caller already holding other entry locks could deadlock waiting.
+func (fs *FilerServer) tryLockEntry(intention string, path util.FullPath) (unlock func(), acquired bool) {
+	lt := fs.entryLockTable
+	if lt == nil {
+		return func() {}, true
+	}
+	lock, acquired := lt.TryAcquireLock(intention, path, util.ExclusiveLock)
+	if !acquired {
+		return nil, false
+	}
+	return func() { lt.ReleaseLock(path, lock) }, true
+}
+
+// clearChosenDemoteStamp removes the demote stamp from the child a recompute
+// made current. A child another writer holds is left to that writer, stamp kept.
+func (fs *FilerServer) clearChosenDemoteStamp(ctx context.Context, pointerName string, rc *filer_pb.Recompute, childName string, fromOtherCluster bool, signatures []int32) {
+	childPath := util.NewFullPath(rc.ScanDir, childName)
+	unlock, acquired := fs.tryLockEntry("RecomputeLatest", childPath)
+	if !acquired {
+		glog.V(1).InfofCtx(ctx, "recompute %s: %s is being written, keep its %s", pointerName, childPath, rc.DemoteKey)
+		return
+	}
+	defer unlock()
+	if _, err := fs.applyObjectMutation(ctx, &filer_pb.ObjectMutation{
+		Type:           filer_pb.ObjectMutation_PATCH_EXTENDED,
+		Directory:      rc.ScanDir,
+		Name:           childName,
+		DeleteExtended: []string{rc.DemoteKey},
+	}, fromOtherCluster, signatures); err != nil {
+		glog.WarningfCtx(ctx, "recompute %s: clear %s on %s: %v", pointerName, rc.DemoteKey, childName, err)
+	}
 }
 
 func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
