@@ -698,7 +698,7 @@ func (b *StorageBackend) Sync(ctx context.Context) error {
 			return err
 		}
 		b.profile.recordBackendSync(time.Since(start))
-		return nil
+		return b.leaseRunsAtCompletion()
 	}
 	// No observer installed — observer-free path runs local sync only
 	// (T0 / bootstrap / single-replica dev configurations).
@@ -706,7 +706,7 @@ func (b *StorageBackend) Sync(ctx context.Context) error {
 		return fmt.Errorf("durable: storage sync: %w", err)
 	}
 	b.profile.recordBackendSync(time.Since(start))
-	return nil
+	return b.leaseRunsAtCompletion()
 }
 
 // Read copies up to len(p) bytes starting at offset. Reads past
@@ -731,6 +731,11 @@ func (b *StorageBackend) Read(ctx context.Context, offset int64, p []byte) (int,
 			return 0, gateErr
 		}
 		return n, fmt.Errorf("%w: %w", frontend.ErrBackendBusy, err)
+	}
+	if err == nil {
+		if err := b.leaseRunsAtCompletion(); err != nil {
+			return 0, err // the data may be older than the new holder's
+		}
 	}
 	return n, err
 }
@@ -862,7 +867,21 @@ func (b *StorageBackend) Write(ctx context.Context, offset int64, p []byte) (wri
 	if n > 0 {
 		b.profile.recordBackendWrite(n, time.Since(start))
 	}
+	if err == nil {
+		err = b.leaseRunsAtCompletion()
+	}
 	return n, err
+}
+
+// leaseRunsAtCompletion is asked after an admitted operation took effect and
+// before it is acknowledged: the host may have been suspended, or the operation
+// slow, until another holder had the volume. Its effect here is then uncertain
+// to the guest, which must not be told that it succeeded.
+func (b *StorageBackend) leaseRunsAtCompletion() error {
+	if v, ok := b.view.(frontend.LeaseView); ok && v.LeaseLapsed() {
+		return fmt.Errorf("%w: %w: the lease ended before the operation completed", frontend.ErrStalePrimary, frontend.ErrEffectUncertain)
+	}
+	return nil
 }
 
 func (b *StorageBackend) BeginDurabilityRequest(ctx context.Context, kind string) (context.Context, *iolatency.Request) {

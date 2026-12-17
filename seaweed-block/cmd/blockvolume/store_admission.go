@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/host/volume"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"google.golang.org/grpc/codes"
@@ -27,6 +29,7 @@ type storeAdmission struct {
 // exists:
 //
 //	answer                          store present        store absent
+//	error, no gRPC peer reported    refuse 75            refuse 75 (both master_unreachable)
 //	error / timeout                 refuse 75            refuse 75
 //	older master (Unimplemented)    open as before       refuse 75 master_too_old
 //	not listed                      open as before       refuse 75 volume_not_listed
@@ -45,8 +48,12 @@ func decideStoreAdmission(rec *control.GetReplicaStoreResponse, err error, local
 			return storeAdmission{}, &workspaceExit{code: exitWorkspaceRetry, reason: "master_too_old",
 				detail: "blockmaster does not answer this replica's store record (an older version) and the state directory has no store: upgrade blockmaster first; an empty state directory is never assumed new"}
 		}
+		if errors.Is(err, volume.ErrMasterUnreachable) {
+			return storeAdmission{}, &workspaceExit{code: exitWorkspaceRetry, reason: "master_unreachable",
+				detail: "gRPC reported no peer for the failed store-record request (" + err.Error() + "); check the blockmaster address, process and network, and the certificates if using TLS; nothing was written, and exit 75 requests a retry"}
+		}
 		return storeAdmission{}, &workspaceExit{code: exitWorkspaceRetry, reason: "store_record_unreadable",
-			detail: "the master's record of this replica's store could not be read (" + err.Error() + "); nothing was written, and the start is retried"}
+			detail: "gRPC reported a peer, but the store-record request failed (" + err.Error() + "); check this error and the blockmaster or proxy logs; nothing was written, and exit 75 requests a retry"}
 	}
 	switch {
 	case rec.GetListed() && rec.GetReplicated():

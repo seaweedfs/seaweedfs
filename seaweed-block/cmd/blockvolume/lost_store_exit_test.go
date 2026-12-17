@@ -17,6 +17,8 @@ import (
 	"time"
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -26,12 +28,12 @@ import (
 type storeRecordMaster struct {
 	control.UnimplementedLifecycleServiceServer
 	mu   sync.Mutex
-	mode string // "creating", "ended", "older", "unavailable"
+	mode string // "creating", "ended", "older", "unavailable", "hang"
 }
 
 func (m *storeRecordMaster) set(mode string) { m.mu.Lock(); m.mode = mode; m.mu.Unlock() }
 
-func (m *storeRecordMaster) GetReplicaStore(_ context.Context, q *control.GetReplicaStoreRequest) (*control.GetReplicaStoreResponse, error) {
+func (m *storeRecordMaster) GetReplicaStore(ctx context.Context, q *control.GetReplicaStoreRequest) (*control.GetReplicaStoreResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch m.mode {
@@ -43,6 +45,9 @@ func (m *storeRecordMaster) GetReplicaStore(_ context.Context, q *control.GetRep
 		return &control.GetReplicaStoreResponse{Listed: true, CreationEnded: true}, nil
 	case "older":
 		return nil, status.Error(codes.Unimplemented, "unknown method GetReplicaStore")
+	case "hang": // connected, and no answer within the holder's limit
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	return nil, status.Error(codes.Unavailable, "lifecycle store unavailable")
 }
@@ -103,7 +108,8 @@ func runHolder(t *testing.T, bin, master, root, locks string, until func() bool,
 // the volume is creating an empty state directory creates the store; once
 // creation ended, a store other than the recorded one, and a wiped state
 // directory, exit 78 store_lost; an older master (no GetReplicaStore) and an
-// unreadable record exit 75 without creating store or recovery metadata.
+// unreadable record exit 75 without creating store or recovery metadata, and
+// so does a master that cannot be reached, with a reason of its own.
 func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs the blockvolume binary")
@@ -169,7 +175,7 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	}
 
 	m.set("creating")
-	created := func() bool { _, err := os.Stat(store); return err == nil }
+	created := func() bool { return storage.ProbeWALStoreV3(store) == nil }
 	if _, running, out := runHolder(t, bin, ln.Addr().String(), root, locks, created, 60*time.Second); !running || !created() {
 		t.Fatalf("a creating volume did not create its store:\n%s", out)
 	}
@@ -195,11 +201,23 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	}
 	empty(t, exitWorkspaceSuperseded, "store_lost")
 
-	for mode, reason := range map[string]string{"older": "master_too_old", "unavailable": "store_record_unreadable"} {
+	for mode, reason := range map[string]string{"older": "master_too_old", "unavailable": "store_record_unreadable", "hang": "store_record_unreadable"} {
 		m.set(mode)
 		if code, _, out := runHolder(t, bin, ln.Addr().String(), root, locks, nil, 60*time.Second); code != exitWorkspaceRetry || !strings.Contains(out, reason) {
 			t.Fatalf("%s master, empty state: exit %d, want 75 %s\n%s", mode, code, reason, out)
 		}
 		empty(t, exitWorkspaceRetry, reason)
+	}
+
+	// A master that is not reached is not a fault of the store or its record:
+	// no process listens there, or one accepts and never speaks.
+	silent := waits.Listen(t)
+	srv.Stop() // closes ln
+	for name, addr := range map[string]string{"stopped": ln.Addr().String(), "silent": silent.Addr().String()} {
+		if code, _, out := runHolder(t, bin, addr, root, locks, nil, 60*time.Second); code != exitWorkspaceRetry || !strings.Contains(out, "reason=master_unreachable") {
+			t.Errorf("%s master, empty state: exit %d, want 75 master_unreachable\n%s", name, code, out)
+			continue
+		}
+		empty(t, exitWorkspaceRetry, "master_unreachable")
 	}
 }
