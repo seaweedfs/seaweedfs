@@ -44,6 +44,8 @@ implements a module that the table does not list, add the row instead.
 
 Unmapped paths keep the existing spec-trace policy. Both `NONE` forms are
 review claims: CI checks the module, or the path and the form, not their truth.
+So a file of this table never takes the `post-merge-review` route: it may not
+be on that allow list.
 
 To run the check locally, start inside `seaweed-block/` and list the changes
 with `.github/scripts/post-merge-review-changed.sh BASE HEAD`. Its paths must
