@@ -47,10 +47,23 @@ review claims: CI checks the module, or the path and the form, not their truth.
 So a file of this table never takes the `post-merge-review` route: it may not
 be on that allow list.
 
-To run the check locally, start inside `seaweed-block/` and list the changes
-with `.github/scripts/post-merge-review-changed.sh BASE HEAD`. Its paths must
-begin like those of the table (`core/...`); a path with `seaweed-block/` in
-front matches no row, and the check then passes without looking at the file.
+To run the check locally, start inside `seaweed-block/` with the description in
+`body.txt`:
+
+```sh
+base=$(git merge-base origin/master HEAD)
+work=$(mktemp -d)
+bash .github/scripts/post-merge-review-changed.sh "$base" HEAD >"$work/changed.bin"
+bash .github/scripts/changed-go-blobs.sh "$base" HEAD "$work/blobs"
+bash .github/scripts/spec-trace-check.sh body.txt "$work/blobs" \
+  .github/model-code-trace.tsv <"$work/changed.bin"
+```
+
+It prints each problem and exits 1, or prints nothing and exits 0. Set `PYTHON`
+if the interpreter is not named `python3`. The paths in `changed.bin` must begin
+like those of the table (`core/...`): a path with `seaweed-block/` in front
+matches no row, and the check passes without looking at the file. CI takes the
+checker and the table from the target branch, not from yours.
 
 ## Adding a model or file
 
