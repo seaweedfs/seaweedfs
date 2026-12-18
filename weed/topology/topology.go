@@ -77,7 +77,7 @@ type Topology struct {
 	barrierTerm          uint64
 
 	UuidAccessLock sync.RWMutex
-	UuidMap        map[string][]string
+	UuidMap        map[*DataNode][][]string // directory uuids each heartbeat stream of a data node registered
 
 	topologyId     string
 	topologyIdLock sync.RWMutex
@@ -1619,6 +1619,15 @@ func (t *Topology) findDuplicateVolumeLayouts(v storage.VolumeInfo, dn *DataNode
 		hits = append(hits, duplicateHit{collection: collection})
 	}
 	return hits
+}
+
+// HasVolumeAtAddress tells whether the lookup names a node at dn's address for
+// the regular volume vid, be it dn or another one.
+func (t *Topology) HasVolumeAtAddress(collection string, vid needle.VolumeId, dn *DataNode) bool {
+	c, found := t.FindCollection(collection)
+	return found && slices.ContainsFunc(c.Lookup(vid), func(n *DataNode) bool {
+		return n.MatchLocation(dn.Ip, dn.Port)
+	})
 }
 
 func (t *Topology) UnRegisterVolumeLayout(v storage.VolumeInfo, dn *DataNode) {

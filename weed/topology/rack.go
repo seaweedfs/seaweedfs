@@ -67,13 +67,17 @@ func (r *Rack) GetOrCreateDataNode(ip string, port int, grpcPort int, publicUrl 
 			oldAddr = dn.ServerAddress()
 			glog.V(0).Infof("DataNode %s address changed from %s:%d to %s:%d", nodeId, dn.Ip, dn.Port, ip, port)
 		}
-		// Update the IP/Port in case they changed
-		dn.Ip = ip
-		dn.Port = port
-		dn.GrpcPort = grpcPort
-		dn.PublicUrl = publicUrl
+		// Another stream of the node may be reading what has not changed.
+		if dn.GrpcPort != grpcPort {
+			dn.GrpcPort = grpcPort
+		}
+		if dn.PublicUrl != publicUrl {
+			dn.PublicUrl = publicUrl
+		}
 		dn.LastSeen = time.Now().Unix()
 		if addrChanged {
+			dn.Ip = ip
+			dn.Port = port
 			if topo := r.GetTopology(); topo != nil {
 				topo.unregisterDataNodeAddress(oldAddr, dn)
 				topo.registerDataNodeAddress(dn)

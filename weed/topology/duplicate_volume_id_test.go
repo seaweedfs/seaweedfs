@@ -849,6 +849,43 @@ func TestEcShardsQuarantineSurvivesHolderDisconnect(t *testing.T) {
 	requireReleasedLast(t, recorder.to(dn1))
 }
 
+func TestUnRegisterDataNodeDoesNotWaitForQuarantineRelease(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	var recorder quarantinePushRecorder
+	answer := make(chan struct{})
+	topo.QuarantineVolumeFn = func(dn *DataNode, vid needle.VolumeId, readOnly bool) error {
+		if !readOnly {
+			<-answer
+		}
+		return recorder.push(dn, vid, readOnly)
+	}
+	dn1, dn2 := NewDataNode("server1"), NewDataNode("server2")
+	dn1.Ip, dn2.Ip = "10.0.0.1", "10.0.0.2"
+
+	reportVolume(topo, dn1, false)
+	topo.ApplyVolumeChanges([]*master_pb.VolumeInformationMessage{{
+		Id: 7, Collection: "b", Version: uint32(needle.Version3),
+	}}, dn2)
+	topo.duplicateFlagChecks.Wait()
+	require.True(t, topo.isQuarantined(dn1, 7))
+
+	unregistered := make(chan struct{})
+	go func() {
+		topo.UnRegisterDataNode(dn2)
+		close(unregistered)
+	}()
+	select {
+	case <-unregistered:
+		close(answer)
+	case <-time.After(5 * time.Second):
+		close(answer)
+		t.Fatal("waited for the surviving server to answer")
+	}
+	topo.duplicateFlagChecks.Wait()
+	require.False(t, topo.isQuarantined(dn1, 7))
+	requireReleasedLast(t, recorder.to(dn1))
+}
+
 func TestQuarantineWritablePushKeepsNewerFreeze(t *testing.T) {
 	topo := NewTopology("topo", nil, 128, 3, false)
 	var recorder quarantinePushRecorder
