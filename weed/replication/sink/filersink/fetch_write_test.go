@@ -257,11 +257,10 @@ func TestValidateReplicatedEncryptedRead(t *testing.T) {
 		{"wrong logical size", stored, key, false, size + 1, tag(plain), true},
 		{"truncate", stored, key, false, size - 1, tag(plain), false},
 		{"truncate compressed", compressed, key, true, size - 1, tag(text), false},
-		{"truncate compressed default digest", compressed, key, true, size - 1, util.Base64Encode(util.Md5(text)), false},
-		{"truncate compressed missing ETag", compressed, key, true, size - 1, "", true},
-		{"truncate wrong digest", stored, key, false, size - 1, tag(text), true},
-		{"truncate ciphertext digest", stored, key, false, size - 1, tag(stored), true},
-		{"truncate gzip digest", compressed, key, true, size - 1, tag(gz), true},
+		{"truncate without ETag", stored, key, false, size - 1, "", false},
+		{"truncate compressed without ETag", compressed, key, true, size - 1, "", false},
+		{"truncate with the ETag of other bytes", stored, key, false, size - 1, tag(text), false},
+		{"truncate with wrong key", stored, util.GenCipherKey(), false, size - 1, tag(plain), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chunk := &filer_pb.FileChunk{

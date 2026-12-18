@@ -2,13 +2,11 @@ package filersink
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/md5"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -620,59 +618,56 @@ var errChunkSizeMismatch = errors.New("chunk size mismatch")
 // as they were, so more bytes than Size are fine when they are the needle the
 // ETag names: the copy is stored the same way, whole under the shorter Size.
 func validateReplicatedRead(sourceChunk *filer_pb.FileChunk, data []byte) error {
-	// Size and ETag describe the plaintext. Only encrypted chunks carry
-	// their compression inside the bytes returned by ReadPart.
-	compressed := false
 	if len(sourceChunk.CipherKey) != 0 {
-		plain, err := util.Decrypt(data, sourceChunk.CipherKey)
-		if err != nil {
-			return fmt.Errorf("%w: decrypt %s: %v", errChunkSizeMismatch, sourceChunk.GetFileIdString(), err)
-		}
-		data = plain
-		compressed = sourceChunk.IsCompressed
+		return validateEncryptedRead(sourceChunk, data)
 	}
-	size := uint64(len(data))
-	if compressed {
-		// A truncate can leave more than Size bytes. The original logical
-		// size must still fit in operation.UploadResult.Size (uint32).
-		gr, err := gzip.NewReader(bytes.NewReader(data))
-		if err != nil {
-			return fmt.Errorf("%w: invalid gzip header for %s", errChunkSizeMismatch, sourceChunk.GetFileIdString())
-		}
-		defer gr.Close()
-		n, err := io.Copy(io.Discard, io.LimitReader(gr, math.MaxUint32+1))
-		if err != nil || n > math.MaxUint32 {
-			return fmt.Errorf("%w: invalid gzip data for %s", errChunkSizeMismatch, sourceChunk.GetFileIdString())
-		}
-		size = uint64(n)
-	}
-	if size == sourceChunk.Size {
+	if uint64(len(data)) == sourceChunk.Size {
 		return nil
 	}
-	if size > sourceChunk.Size && etagNamesData(sourceChunk.ETag, data, compressed) {
+	if uint64(len(data)) > sourceChunk.Size && etagNamesData(sourceChunk.ETag, data) {
 		return nil
 	}
 	return fmt.Errorf("%w: read %s got %d bytes, source metadata says %d",
 		errChunkSizeMismatch, sourceChunk.GetFileIdString(),
-		size, sourceChunk.Size)
+		len(data), sourceChunk.Size)
+}
+
+// validateEncryptedRead checks the ciphertext read for sourceChunk, whose Size
+// counts the plaintext. The key is the chunk's own, so bytes it opens are the
+// chunk's needle, and more of them than Size are a truncate whatever the ETag.
+func validateEncryptedRead(sourceChunk *filer_pb.FileChunk, data []byte) error {
+	plain, err := util.Decrypt(data, sourceChunk.CipherKey)
+	if err != nil {
+		return fmt.Errorf("%w: decrypt %s: %v", errChunkSizeMismatch, sourceChunk.GetFileIdString(), err)
+	}
+	size := uint64(len(plain))
+	if sourceChunk.IsCompressed {
+		n, err := util.GunzipStream(io.Discard, bytes.NewReader(plain))
+		if err != nil {
+			// err can read "unexpected EOF", which passes for a network failure
+			return fmt.Errorf("%w: invalid gzip data for %s", errChunkSizeMismatch, sourceChunk.GetFileIdString())
+		}
+		size = uint64(n)
+	}
+	if size < sourceChunk.Size {
+		return fmt.Errorf("%w: decrypted %s to %d bytes, source metadata says %d",
+			errChunkSizeMismatch, sourceChunk.GetFileIdString(),
+			size, sourceChunk.Size)
+	}
+	return nil
 }
 
 // etagNamesData reports whether etag is the digest of data. The chunk was
 // hashed in its filer's digest mode, which filer.sync does not adopt.
-func etagNamesData(etag string, data []byte, compressed bool) bool {
+func etagNamesData(etag string, data []byte) bool {
 	digest := util.Base64Md5ToBytes(etag)
 	if len(digest) != md5.Size {
 		return false
 	}
-	matches := func(mode string) bool {
-		if !compressed {
-			return bytes.Equal(digest, util.Md5For(mode, data))
-		}
-		h := util.NewMd5For(mode)
-		_, err := util.GunzipStream(h, bytes.NewReader(data))
-		return err == nil && bytes.Equal(digest, h.Sum(nil))
+	if bytes.Equal(digest, util.Md5For(util.DigestSha256, data)) {
+		return true
 	}
-	return matches(util.DigestSha256) || (util.CheckDigest(util.DigestMd5) == nil && matches(util.DigestMd5))
+	return util.CheckDigest(util.DigestMd5) == nil && bytes.Equal(digest, util.Md5For(util.DigestMd5, data))
 }
 
 func (fs *FilerSink) newMissingSourceChunkGate(fileId string) *missingSourceChunkGate {
