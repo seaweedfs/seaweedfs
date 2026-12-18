@@ -688,29 +688,35 @@ host.
      that the holder cannot restart while the clear is in progress.
    - Kubernetes: **pending.** The `blockvolume` pod is created by the blockmaster launcher, and how to hold the launcher
      from recreating it is not yet documented. Do not clear a Kubernetes volume until it is.
-3. Run the clear with the volume's settings:
+3. Run the clear with the volume's settings (add `--volume-lock-dir DIR` if `blockvolume` uses a non-default one):
 
    ```bash
-   sudo -u sw-block sw-block wal clear-fault --volume <id> \
-     --durable-root /var/lib/sw-block-volume --fault-marker-dir /var/lib/sw-block-faults
+   sudo -u sw-block sw-block ops wal-clear-fault --path <store file> \
+     --fault-marker-dir /var/lib/sw-block-faults --volume-id <id>
    ```
 
-   - The clear refuses while a `blockvolume` holds the volume.
-   - With nothing to clear, it changes nothing and says so.
-   - Otherwise it excludes the stale cache, keeps the durable state that recovery validates, and drops writes that
-     never became durable. It then moves the volume to a new target name and device identity, prints the new name,
-     and removes the marker.
-   - Go on only after the clear reports success (exit status 0, and the line with the new name). If it fails or is
-     interrupted, leave the volume stopped. Do not start it: the recovery from an interrupted clear is documented
-     with the implementation. A disk error during the clear records the fault again.
-4. Start `blockvolume` (`systemctl start sw-blockvolume`). It serves under the new name.
+   - `held:` (exit 1): a `blockvolume` holds the volume; stop it (step 2), then clear.
+   - `reboot first:` or `converted:` (exit 1): the store was last written in this boot; reboot the host, keep the
+     volume stopped, then clear.
+   - `nothing to clear:` (exit 0): there is no fault; nothing changed.
+   - `cleared:` (exit 0): the clear excluded the stale cache, kept the durable state that recovery validates, dropped
+     writes that never became durable, moved the store to a new identity generation, and replaced the fault marker
+     with a durable cleared record for that generation.
+   - `already cleared:` (exit 0): an earlier clear had completed; its cleared record is made durable again and
+     nothing else changes.
+   - `outcome uncertain:` (exit 3): the cleared record is in place but not yet durable, so a crash could bring the
+     fault back. Run the clear again before anything else.
+   - Go on only after `cleared:` or `already cleared:` (exit 0). If the clear fails or is interrupted, leave the
+     volume stopped and run it again (after a reboot if it says so). A disk error during the clear records the fault
+     again.
+4. Start `blockvolume` (`systemctl start sw-blockvolume`).
 5. Check the filesystem before anything mounts the volume again, as after a crash.
-   - Standalone: connect to the printed name, then run the filesystem check on the device while it is not mounted
-     (for example `fsck`), then mount it. For NVMe/TCP the connect is
-     `nvme connect -t tcp -a <addr> -s <port> -n <new NQN>`; for iSCSI it is `iscsiadm` discovery, then a login to
-     the new IQN.
+   - Standalone: reconnect to the volume's configured target, then run the filesystem check on the device while it
+     is not mounted (for example `fsck`), then mount it. For NVMe/TCP the connect is
+     `nvme connect -t tcp -a <addr> -s <port> -n <NQN>`; for iSCSI it is `iscsiadm` discovery, then a login to the
+     IQN.
    - Kubernetes: **pending.** There is no tested way yet to check the filesystem unmounted before the workload is
-     scaled up, and the CSI node plugin mounts the volume when it stages it under the new name.
+     scaled up, and the CSI node plugin mounts the volume when it stages it.
 
 **Reattach explicitly.** The clear relies on step 1: every host was detached and verified detached before the clear,
 because a host that stayed attached still expects the writes it saw complete. Reattach each host explicitly after the
