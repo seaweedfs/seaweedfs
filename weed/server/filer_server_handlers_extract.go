@@ -316,6 +316,8 @@ func (fs *FilerServer) saveExtractedEntry(ctx context.Context, destPath string, 
 		glog.V(0).InfofCtx(ctx, "merge chunks %s: %v", destPath, mergeErr)
 		mergedChunks = fileChunks
 	}
+	// No entry references the member's own uploads yet.
+	fs.filer.DeleteUncommittedChunks(ctx, filer.DoMinusChunks(fileChunks, mergedChunks))
 	mergedChunks, manifestErr := filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, mergedChunks)
 	if manifestErr != nil {
 		fs.filer.DeleteUncommittedChunks(ctx, mergedChunks)
