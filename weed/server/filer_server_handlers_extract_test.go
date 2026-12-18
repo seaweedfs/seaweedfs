@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -427,4 +428,80 @@ func TestExtractedMemberReclaimsMergedChunks(t *testing.T) {
 			}
 		})
 	}
+}
+
+// renamingStore commits one member but reports an error, then lets a rename of
+// that member run before the lookup that follows the failed save.
+type renamingStore struct {
+	*renameTestStore
+	rename  func() error
+	armed   atomic.Bool
+	failed  atomic.Bool
+	renamed chan error
+}
+
+func (s *renamingStore) InsertEntry(ctx context.Context, entry *filer.Entry) error {
+	if err := s.renameTestStore.InsertEntry(ctx, entry); err != nil {
+		return err
+	}
+	if entry.IsDirectory() || !s.failed.CompareAndSwap(false, true) {
+		return nil
+	}
+	go func() { s.renamed <- s.rename() }()
+	s.armed.Store(true)
+	return errors.New("injected metadata failure")
+}
+
+func (s *renamingStore) FindEntry(ctx context.Context, path util.FullPath) (*filer.Entry, error) {
+	if path == "/dst/small.bin" && s.armed.CompareAndSwap(true, false) {
+		select {
+		case err := <-s.renamed:
+			s.renamed <- err
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	return s.renameTestStore.FindEntry(ctx, path)
+}
+
+func TestExtractedMemberRenamedAfterFailedSaveKeepsChunks(t *testing.T) {
+	ctx := context.Background()
+	store := newRenameTestStore()
+	f := newRenameTestFiler(t, store)
+	fs, _ := newInlineAppendUploadServer(t, f, 0, 4)
+	fs.entryLockTable = util.NewLockTable[util.FullPath]()
+	renaming := &renamingStore{renameTestStore: store, renamed: make(chan error, 1)}
+	renaming.rename = func() error {
+		unlock := fs.acquireRenamePathLocks("rename", "/dst/small.bin", "/dst/moved.bin")
+		defer unlock()
+		entry, err := store.FindEntry(ctx, "/dst/small.bin")
+		if err != nil {
+			return err
+		}
+		moved := entry.ShallowClone()
+		moved.FullPath = "/dst/moved.bin"
+		if err := store.InsertEntry(ctx, moved); err != nil {
+			return err
+		}
+		return store.DeleteEntry(ctx, "/dst/small.bin")
+	}
+	f.Store = filer.NewFilerStoreWrapper(renaming)
+
+	member := []byte("renamed member")
+	if _, err := fs.saveExtractedEntry(ctx, "/dst/small.bin", bytes.NewReader(member), int64(len(member)), "small.bin", 4<<20, &operation.StorageOption{}, time.Now(), 0660); err == nil {
+		t.Fatal("expected metadata failure")
+	}
+	if err := <-renaming.renamed; err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	moved, err := store.FindEntry(ctx, "/dst/moved.bin")
+	if err != nil || len(moved.GetChunks()) != 1 {
+		t.Fatalf("renamed member: %v, %v", moved, err)
+	}
+	f.FileIdDeletionQueue.Consume(func(ids []string) {
+		for _, id := range ids {
+			if id == moved.GetChunks()[0].GetFileIdString() {
+				t.Errorf("chunk %s of the renamed member was queued for deletion", id)
+			}
+		}
+	})
 }
