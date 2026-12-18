@@ -318,6 +318,11 @@ impl DiskLocation {
                 continue;
             }
 
+            if let Err(e) = self.finish_pending_swap(&collection, vid) {
+                warn!(volume_id = vid.0, error = %e, "not loading, its interrupted compaction cannot be finished");
+                continue;
+            }
+
             // Load existing data only; never create a phantom `.dat`. A lone
             // `.vif`/`.idx` (e.g. an EC sidecar whose `.ecx` is on a sibling
             // disk) would otherwise have Volume::new write an 8-byte stub that
@@ -517,6 +522,17 @@ impl DiskLocation {
                 warn!(volume_id = vid.0, error = %e, "reconcile interrupted compaction failed");
             }
         }
+    }
+
+    /// A decided swap that is still pending would later replace the files a load
+    /// takes writes on, so finish it first or refuse the load.
+    fn finish_pending_swap(&self, collection: &str, vid: VolumeId) -> Result<(), VolumeError> {
+        let marker = format!("{}.cpc", volume_file_name(&self.directory, collection, vid));
+        if !std::path::Path::new(&marker).exists() {
+            return Ok(());
+        }
+        Volume::new_unloaded(&self.directory, &self.idx_directory, collection, vid)
+            .reconcile_compact_state()
     }
 
     /// Reports whether the EC files for (collection, vid) on this disk may be
@@ -810,6 +826,7 @@ impl DiskLocation {
         needle_map_kind: NeedleMapKind,
         spec: &VolumeSpec<'_>,
     ) -> Result<(), VolumeError> {
+        self.finish_pending_swap(spec.collection, vid)?;
         let mut v = Volume::new(
             &self.directory,
             &self.idx_directory,

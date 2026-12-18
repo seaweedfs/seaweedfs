@@ -260,12 +260,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 	}
 	v.useDatReadMode()
 	if err == nil && alsoLoadIndex {
-		// adjust for existing volumes with .idx together with .dat files
-		if v.dirIdx != v.dir {
-			if util.FileExists(v.DataFileName() + ".idx") {
-				v.dirIdx = v.dir
-			}
-		}
+		v.useIndexBesideData()
 		var rebuiltIdx *os.File
 		// check volume idx files
 		if err := v.checkIdxFile(); err != nil {

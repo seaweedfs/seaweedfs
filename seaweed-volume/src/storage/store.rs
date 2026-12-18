@@ -2810,6 +2810,137 @@ mod tests {
         assert_eq!(got.data, b"hint me");
     }
 
+    /// A commit that fails after its marker leaves the volume closed. It must
+    /// not come back on the files the pending swap will replace; a mount
+    /// finishes the swap once it can.
+    #[cfg(unix)]
+    #[test]
+    fn test_pending_swap_keeps_volume_out_until_finished() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut store = make_test_store(&[dir]);
+        let vid = VolumeId(7);
+        store
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        let mut n = Needle {
+            id: NeedleId(1),
+            cookie: Cookie(0xaa),
+            data: b"kept".to_vec(),
+            data_size: 4,
+            ..Needle::default()
+        };
+        store.write_volume_needle(vid, &mut n, false).unwrap();
+        let (_, v) = store.find_volume(vid).unwrap();
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        let file = |ext: &str| v.file_name(ext);
+        let cpd = file(".cpd");
+        assert!(store.unmount_volume(vid).unwrap());
+
+        std::fs::write(file(".cpc"), b"").unwrap();
+        let lock = |ext: &str, mode| {
+            let locked = format!("{}/locked", file(ext));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        for ext in [".ldb", ".cpldb"] {
+            let locked = format!("{}/locked", file(ext));
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::write(format!("{}/f", locked), b"").unwrap();
+            lock(ext, 0o500);
+            if std::fs::remove_file(format!("{}/f", locked)).is_ok() {
+                return; // root ignores the permission
+            }
+        }
+
+        assert!(store.mount_volume_by_id(vid, None).is_err());
+        assert!(store.find_volume(vid).is_none());
+        store.locations[0]
+            .load_existing_volumes(NeedleMapKind::InMemory)
+            .unwrap();
+        assert!(store.find_volume(vid).is_none());
+        assert!(std::path::Path::new(&file(".cpc")).exists());
+
+        // a .cpldb that stays does not hold up the swap
+        lock(".ldb", 0o700);
+        store.mount_volume_by_id(vid, None).unwrap();
+        lock(".cpldb", 0o700);
+        assert!(!std::path::Path::new(&file(".cpc")).exists());
+        assert!(!std::path::Path::new(&cpd).exists());
+        let mut got = Needle {
+            id: NeedleId(1),
+            ..Needle::default()
+        };
+        store.read_volume_needle(vid, &mut got).unwrap();
+        assert_eq!(got.data, b"kept");
+    }
+
+    /// An .idx beside the .dat keeps serving after --dir.idx names another
+    /// directory, so a pending swap has to finish with the .cpx next to it.
+    #[test]
+    fn test_pending_swap_follows_index_beside_data() {
+        for startup in [true, false] {
+            let (tmp, idx_tmp) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let dir = tmp.path().to_str().unwrap();
+            let mut store = make_test_store(&[dir]);
+            let vid = VolumeId(7);
+            store
+                .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            let needle = |id: u64, data: &[u8]| Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0xaa),
+                data: data.to_vec(),
+                data_size: data.len() as u32,
+                ..Needle::default()
+            };
+            store
+                .write_volume_needle(vid, &mut needle(1, b"gone"), false)
+                .unwrap();
+            store
+                .write_volume_needle(vid, &mut needle(2, b"kept"), false)
+                .unwrap();
+            store
+                .delete_volume_needle(vid, &mut needle(1, b""), false)
+                .unwrap();
+            let (_, v) = store.find_volume(vid).unwrap();
+            v.compact_by_index(0, 0, |_| true).unwrap();
+            let leftovers = [".cpc", ".cpd", ".cpx"].map(|ext| v.file_name(ext));
+            std::fs::write(&leftovers[0], b"").unwrap();
+            assert!(store.unmount_volume(vid).unwrap());
+
+            let mut store = Store::new(NeedleMapKind::InMemory);
+            store.locations.push(
+                DiskLocation::new(
+                    dir,
+                    idx_tmp.path().to_str().unwrap(),
+                    10,
+                    DiskType::HardDrive,
+                    MinFreeSpace::Percent(1.0),
+                    Vec::new(),
+                )
+                .unwrap(),
+            );
+            if startup {
+                store.locations[0]
+                    .load_existing_volumes(NeedleMapKind::InMemory)
+                    .unwrap();
+            } else {
+                store.mount_volume_by_id(vid, None).unwrap();
+            }
+
+            let mut got = needle(2, b"");
+            store
+                .read_volume_needle(vid, &mut got)
+                .unwrap_or_else(|e| panic!("startup={startup}: {e}"));
+            assert_eq!(got.data, b"kept");
+            for path in &leftovers {
+                assert!(!std::path::Path::new(path).exists(), "{path} left behind");
+            }
+        }
+    }
+
     #[test]
     fn test_mount_volume_by_id_hint_accepts_double_dot_collection() {
         // A valid collection like "foo..bar" contains ".." but is not a parent
