@@ -276,6 +276,10 @@ func OpenWALStoreWithOptions(path string, opts WALStoreOptions) (*WALStore, erro
 	return openWALStoreV3WithOptions(path, true, opts)
 }
 
+// workersStartForTest sees the store right before its background workers
+// (the group committer and the flusher) start. Nil in production.
+var workersStartForTest func(*WALStore)
+
 // openInitializedV3 binds native state before starting background workers.
 func openInitializedV3(path string, f *os.File, sb *superblock, metadata BlockMetadata, init func(*WALStore) error) (*WALStore, error) {
 	dataSync, syncStatus, err := bindDataFileSync(f)
@@ -314,6 +318,9 @@ func openInitializedV3(path string, f *os.File, sb *superblock, metadata BlockMe
 	s.syncExtentFile = dataSync
 	if err := init(s); err != nil {
 		return nil, err
+	}
+	if h := workersStartForTest; h != nil { // a test seam; nil in production
+		h(s)
 	}
 	committer := NewGroupCommitter(GroupCommitterConfig{
 		SyncFunc: s.syncWALBatch,

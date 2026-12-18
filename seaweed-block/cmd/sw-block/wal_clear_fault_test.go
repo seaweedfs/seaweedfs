@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/internal/faultseam"
 )
 
 // newStoreForClear creates a closed store and its marker directory.
@@ -81,11 +83,45 @@ func TestOpsWALClearFault(t *testing.T) {
 		if code != ops.VolumeStatusExitOK || !strings.Contains(out.String(), "cleared") {
 			t.Fatalf("exit %d, stdout %q, stderr %q; want 0 and 'cleared'", code, out.String(), errb.String())
 		}
+		// No new-name claim: the export does not follow the clear's
+		// generation; the operator reattaches the hosts it detached.
+		if strings.Contains(out.String(), "new target name") || !strings.Contains(out.String(), "reattach") {
+			t.Fatalf("stdout %q: the clear must not promise a new target name, and must say to reattach the detached hosts", out.String())
+		}
 		s, err := storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{FaultMarkerDir: markerDir})
 		if err != nil {
 			t.Fatalf("open after the clear: %v", err)
 		}
 		_ = s.Close()
+	})
+	t.Run("an uncertain outcome is its own line", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("the clear's page-cache drop is Linux-only")
+		}
+		path, markerDir := newStoreForClear(t)
+		const earlier = `{"version":1,"orig_boot":"aaaaaaaa-0000-4000-8000-00000000000a","last_boot":"aaaaaaaa-0000-4000-8000-00000000000a"}`
+		if err := os.WriteFile(storage.FaultMarkerPath(markerDir, path), []byte(earlier), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The cleared record lands by its rename, and the directory sync
+		// after it fails.
+		faultseam.DurableDirSync = func(_ string, data []byte) error {
+			if strings.Contains(string(data), `"phase":"cleared"`) {
+				return errors.New("injected: the directory sync after the cleared record's rename")
+			}
+			return nil
+		}
+		var out, errb bytes.Buffer
+		code := run([]string{"ops", "wal-clear-fault", "--path", path, "--fault-marker-dir", markerDir, "--volume-id", "v1", "--volume-lock-dir", t.TempDir()}, &out, &errb)
+		faultseam.DurableDirSync = nil
+		if code != 3 || !strings.HasPrefix(out.String(), "outcome uncertain: ") || !strings.Contains(out.String(), "run the clear again") {
+			t.Fatalf("exit %d, stdout %q, stderr %q; want 3 and 'outcome uncertain: ... run the clear again'", code, out.String(), errb.String())
+		}
+		out.Reset()
+		errb.Reset()
+		if code := run([]string{"ops", "wal-clear-fault", "--path", path, "--fault-marker-dir", markerDir, "--volume-id", "v1", "--volume-lock-dir", t.TempDir()}, &out, &errb); code != ops.VolumeStatusExitOK || !strings.HasPrefix(out.String(), "cleared: ") {
+			t.Fatalf("the rerun: exit %d, stdout %q, stderr %q; want 0 and 'cleared: '", code, out.String(), errb.String())
+		}
 	})
 }
 

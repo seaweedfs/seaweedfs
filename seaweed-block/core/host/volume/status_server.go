@@ -243,6 +243,12 @@ type StatusProjection struct {
 	// (UntilMs, absent while there is no bound). Detail carries the master's
 	// diagnostic text for a typed final refusal, including a moved holder and epoch.
 	MasterWait *MasterWaitStatus `json:",omitempty"`
+	// FaultMarkerDirDevice is the WAL fault marker directory's device
+	// relative to the durable root, checked at start: separate, shared (one
+	// device failure can then also prevent the marker; the process stops and
+	// the fault may not be recognised after a reboot) or unknown. Shared and
+	// unknown also add a warning. Reported, never refused.
+	FaultMarkerDirDevice string `json:",omitempty"`
 }
 
 // MasterWaitStatus is MasterWait on /status (unix milliseconds).
@@ -252,6 +258,10 @@ type MasterWaitStatus struct {
 	SinceMs int64
 	UntilMs int64 `json:",omitempty"`
 }
+
+// SetFaultMarkerDirDevice records the start check of the fault marker
+// directory's device for /status. DECLARED: not wired yet.
+func (s *StatusServer) SetFaultMarkerDirDevice(state string) {}
 
 // SetMasterWait wires the host's master-wait reason into /status.
 func (s *StatusServer) SetMasterWait(f func() *MasterWait) {

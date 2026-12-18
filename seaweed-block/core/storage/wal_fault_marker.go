@@ -91,7 +91,14 @@ var writeDurableStepForTest func(path string, data []byte, step string)
 // ITSELF report an error (a writer that ignores it must fail the test).
 var (
 	durableFileSync = func(f *os.File, data []byte) error { return f.Sync() }
-	durableDirSync  = func(dir string, data []byte) error { return syncDir(dir) }
+	durableDirSync  = func(dir string, data []byte) error {
+		if h := faultseam.DurableDirSync; h != nil { // a test seam; nil in production
+			if err := h(dir, data); err != nil {
+				return err
+			}
+		}
+		return syncDir(dir)
+	}
 )
 
 func writeDurable(path string, data []byte) error {

@@ -26,3 +26,8 @@ var EnrollStep func(step string) error
 // BootID, when set, is the host's boot identity for the storage layer in
 // place of the kernel's (it lets a test model a later boot in one process).
 var BootID func() (string, error)
+
+// DurableDirSync, when set, runs before the directory sync of a durable
+// record write (a fault marker, a clear record) with the record's bytes; a
+// non-nil error is the sync's result (the real sync is not run).
+var DurableDirSync func(dir string, data []byte) error

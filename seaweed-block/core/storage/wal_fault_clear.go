@@ -36,6 +36,10 @@ var (
 	// ErrClearRecordMismatch: a resumed clear's record names another store or
 	// a generation it did not expect.
 	ErrClearRecordMismatch = errors.New("storage: the clear record does not match the store")
+	// ErrClearOutcomeUncertain: the clear's cleared record was renamed over
+	// the marker but its directory sync failed: the clear may or may not
+	// survive a crash. A rerun is idempotent.
+	ErrClearOutcomeUncertain = errors.New("storage: clear: the cleared record is in place but not durable: the outcome is uncertain: run the clear again")
 	// ErrClearSameBoot: the clear runs in the boot of the last potential
 	// mutation (declared; not returned yet).
 	// The operational cost: a clear's own Recover writes,
@@ -50,6 +54,9 @@ const (
 	clearPhaseLocked    = "locked"
 	clearPhaseRecovered = "recovered"
 	clearPhaseBumped    = "bumped"
+	// clearPhaseCleared: the record a completed clear publishes over the
+	// fault marker (it names the store and its new identity generation).
+	clearPhaseCleared = "cleared"
 )
 
 // ClearFaultOptions selects the store and its marker directory. The unexported

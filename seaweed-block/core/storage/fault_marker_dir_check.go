@@ -25,6 +25,21 @@ var (
 
 // errDeviceUnknown: this platform cannot tell devices apart (the device check
 // is skipped there; the block volume serves on Linux).
+// The marker directory's device relative to the durable root, as reported
+// (never refused): a shared device lets one device failure also prevent the
+// marker.
+const (
+	FaultMarkerDirDeviceSeparate = "separate"
+	FaultMarkerDirDeviceShared   = "shared"
+	FaultMarkerDirDeviceUnknown  = "unknown"
+)
+
+// faultMarkerDirDevice reports the marker directory's device relative to the
+// durable root. DECLARED: not implemented yet.
+func faultMarkerDirDevice(markerDir, durableRoot string, devOf func(string) (uint64, error)) string {
+	return ""
+}
+
 var errDeviceUnknown = errors.New("storage: device identity not available on this platform")
 
 // markerDirSync syncs one directory of the marker path (a seam for tests).
