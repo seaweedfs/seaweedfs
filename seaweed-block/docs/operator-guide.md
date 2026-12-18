@@ -719,9 +719,10 @@ The new name and device identity keep it from reconnecting to the cleared volume
 reported successful before any reconnect in our tests (see the known issues of this release). iSCSI returned an
 error in the same test.
 
-**Downgrade.** A store a clear has changed cannot be opened by v1.1.4 or earlier. Finish an interrupted clear on this
-release before any downgrade: until the clear completes, an older binary, which does not read the fault marks, can
-open the store at its state before the clear.
+**Downgrade.** Do not open a store with an older binary after a clear has started. Resume an interrupted clear with
+this release. Before the clear completes, an older binary that ignores the fault markers can select an older
+descriptor. A successfully completed clear updates both descriptor slots, and older releases that reserve the
+clear-generation field cannot open the store.
 
 ## Enrolling an existing store
 
