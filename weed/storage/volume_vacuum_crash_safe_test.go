@@ -135,6 +135,56 @@ func lockInside(t *testing.T, dir string) (unlock func()) {
 	return unlock
 }
 
+// A commit that fails after its marker leaves the volume closed. It must not
+// come back while the swap is pending; a mount finishes the swap once it can.
+func TestPendingSwapKeepsVolumeOutUntilFinished(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapLevelDb, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	want := newRandomNeedle(2)
+	for _, n := range []*needle.Needle{newRandomNeedle(1), want} {
+		if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := v.deleteNeedle2(newEmptyNeedle(1), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatal(err)
+	}
+	unlock := lockInside(t, v.FileName(".ldb"))
+	if err := v.CommitCompact(); err == nil {
+		t.Fatal("commit ignored a stale index it could not remove")
+	}
+	mustExist(t, v.FileName(".cpc"))
+	v.Close()
+
+	location := NewDiskLocation(dir, 10, util.MinFreeSpace{}, dir, "", nil, stats.DefaultDiskIOProbeConfig())
+	defer location.Close()
+	location.loadExistingVolumes(NeedleMapLevelDb, 0)
+	if _, found := location.FindVolume(1); found || location.LoadVolume(0, 1, NeedleMapLevelDb, nil, false) {
+		t.Fatal("volume loaded with its swap pending")
+	}
+
+	unlock()
+	if !location.LoadVolume(0, 1, NeedleMapLevelDb, nil, false) {
+		t.Fatal("volume did not load after its swap could finish")
+	}
+	mustNotExist(t, v.FileName(".cpc"))
+	loaded, _ := location.FindVolume(1)
+	got := &needle.Needle{Id: 2}
+	if _, err := loaded.readNeedle(got, nil, nil); err != nil || !bytes.Equal(got.Data, want.Data) {
+		t.Fatalf("needle 2 after the swap: %v", err)
+	}
+	if _, ok := loaded.nm.Get(1); ok {
+		t.Fatal("deleted needle resurrected")
+	}
+}
+
 func TestReconcileRollsForwardPastStuckCompactionDatabase(t *testing.T) {
 	dir := t.TempDir()
 	v := &Volume{dir: dir, dirIdx: dir, Id: 1}
