@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	nethttp "net/http"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -445,14 +446,18 @@ func isIgnorable404(err error) bool {
 	if errors.Is(err, http.ErrNotFound) {
 		return true
 	}
-	return strings.Contains(err.Error(), ignorable404ErrString)
+	// Local filesystem errors include user-controlled paths. A name can
+	// contain the same text as an unwrapped source status or lookup error.
+	var pathErr *os.PathError
+	return !errors.As(err, &pathErr) && strings.Contains(err.Error(), ignorable404ErrString)
 }
 
 // isSourceLookupError reports whether err is a source volume-lookup failure.
 // The same strings cover a transient race and a permanently gone volume, so
 // the caller must consult the live source to pick skip or retry.
 func isSourceLookupError(err error) bool {
-	if err == nil {
+	var pathErr *os.PathError
+	if err == nil || errors.As(err, &pathErr) {
 		return false
 	}
 	errStr := err.Error()

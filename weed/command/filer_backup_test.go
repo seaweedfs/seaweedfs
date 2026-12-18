@@ -68,6 +68,15 @@ func TestIsIgnorable404_BrokenUnwrapChain(t *testing.T) {
 	}
 }
 
+func TestBackupLocalPathCannotSignalSourceFailure(t *testing.T) {
+	key := "/backup/LookupFileId " + ignorable404ErrString
+	removeErr := &os.PathError{Op: "remove", Path: key, Err: os.ErrPermission}
+	err := fmt.Errorf("delete old entry %s: %w", key, removeErr)
+	if isIgnorable404(err) || isSourceLookupError(err) {
+		t.Fatalf("classified destination path as a source error: %v", err)
+	}
+}
+
 func TestIsIgnorable404_NonIgnorableError(t *testing.T) {
 	readErr := readUrlError(t, http.StatusForbidden)
 	genErr := fmt.Errorf("create entry1 : %w", readErr)
