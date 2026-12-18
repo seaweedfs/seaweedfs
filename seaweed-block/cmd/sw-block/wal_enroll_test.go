@@ -108,6 +108,33 @@ func TestOpsWALEnrollEnrollsAnExistingStoreThatThenServesItsData(t *testing.T) {
 	if after := slotChunkStates(t, path); after[0] <= 1 || after[1] <= 1 {
 		t.Fatalf("after enrollment the slots' chunk-state is %v; want both above 1 (refused by v1.1.4)", after)
 	}
+	// SW_BLOCK_ENROLL_OUT keeps a copy of the v1.1.4 store before and after
+	// enrollment, for the downgrade check by a binary built at v1.1.4.
+	if out := os.Getenv("SW_BLOCK_ENROLL_OUT"); out != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(out, "enrolled.bin"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if raw, err = os.ReadFile(path + ".chunkmap"); err == nil {
+			err = os.WriteFile(filepath.Join(out, "enrolled.bin.chunkmap"), raw, 0o600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		orig := v114StoreForEnroll(t)
+		for _, sfx := range []string{"", ".chunkmap"} {
+			raw, err := os.ReadFile(orig + sfx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(out, "original.bin"+sfx), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	s, err := storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{FaultMarkerDir: markers})
 	if err != nil {
 		t.Fatalf("open after enrollment: %v", err)
