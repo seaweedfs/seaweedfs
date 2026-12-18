@@ -67,8 +67,9 @@ func (r *Replicator) Replicate(ctx context.Context, key string, message *filer_p
 	// For rename events (both old and new entry present), check both paths
 	// against the source directory. Convert cross-boundary renames to
 	// create or delete so the sink stays consistent.
+	var newFullPath, targetParent string
 	if oldEntry != nil && newEntry != nil {
-		newFullPath, targetParent := metadataEventTarget(key, newEntry, newParentPath)
+		newFullPath, targetParent = metadataEventTarget(key, newEntry, newParentPath)
 		newInSource := util.IsEqualOrUnder(newFullPath, r.source.Dir) && !r.isExcluded(newFullPath)
 
 		if !oldInSource && !newInSource {
@@ -105,9 +106,8 @@ func (r *Replicator) Replicate(ctx context.Context, key string, message *filer_p
 	newSinkKey := oldSinkKey
 	newSinkParentPath := newParentPath
 	if oldEntry != nil && newEntry != nil {
-		targetSourceKey, targetSourceParent := metadataEventTarget(key, newEntry, newParentPath)
-		newSinkKey = r.sourceToSinkKey(targetSourceKey, dateKey)
-		newSinkParentPath = r.sourceToSinkPath(targetSourceParent, dateKey)
+		newSinkKey = r.sourceToSinkKey(newFullPath, dateKey)
+		newSinkParentPath = r.sourceToSinkPath(targetParent, dateKey)
 	} else if newParentPath != "" && util.IsEqualOrUnder(newParentPath, r.source.Dir) {
 		newSinkParentPath = r.sourceToSinkPath(newParentPath, dateKey)
 	}
@@ -135,7 +135,7 @@ func (r *Replicator) Replicate(ctx context.Context, key string, message *filer_p
 		// old, so a crash between the two leaves the entry visible under both names
 		// rather than gone.
 		glog.V(4).Infof("creating renamed %v", newSinkKey)
-		if err := r.sink.CreateEntry(newSinkKey, newEntry, message.Signatures); err != nil {
+		if err := sink.CreateRenameTarget(r.sink, newSinkKey, util.FullPath(newFullPath), newEntry, message.Signatures); err != nil {
 			return fmt.Errorf("create renamed entry %v: %w", newSinkKey, err)
 		}
 		return sink.DeleteEntryVersion(r.sink, oldSinkKey, oldEntry, 0, false, false, message.Signatures)

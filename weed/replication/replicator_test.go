@@ -448,9 +448,16 @@ func TestReplicateMetadataOnlyDeleteKeepsTheRemoteObject(t *testing.T) {
 type versionedSink struct {
 	*recordingSink
 	versionCalls []*filer_pb.Entry
+	renameSource util.FullPath
 }
 
 var _ sink.VersionedDeleter = (*versionedSink)(nil)
+
+func (s *versionedSink) CreateRenameTarget(key string, sourcePath util.FullPath, entry *filer_pb.Entry, signatures []int32) error {
+	// The newer target is already present. The old name still needs deletion.
+	s.renameSource = sourcePath
+	return nil
+}
 
 func (s *versionedSink) DeleteEntryVersion(key string, oldEntry *filer_pb.Entry, tsNs int64, deleteIncludeChunks bool, signatures []int32) error {
 	s.versionCalls = append(s.versionCalls, oldEntry)
@@ -468,11 +475,14 @@ func TestReplicateDeletesHandTheDeletedVersionToTheSink(t *testing.T) {
 	if err := r.Replicate(context.Background(), "/source/dir/old.bin", &filer_pb.EventNotification{
 		OldEntry:      renamed,
 		NewEntry:      &filer_pb.Entry{Name: "new.bin", Attributes: &filer_pb.FuseAttributes{}},
-		NewParentPath: "/source/dir",
+		NewParentPath: "/source/other",
 	}); err != nil {
 		t.Fatal(err)
 	}
 
+	if s.renameSource != "/source/other/new.bin" || len(s.createCalls) != 0 {
+		t.Fatalf("rename target checked at %q, writes = %v", s.renameSource, s.createCalls)
+	}
 	if len(s.versionCalls) != 2 || s.versionCalls[0] != deleted || s.versionCalls[1] != renamed {
 		t.Fatalf("versioned deletes = %v, want the deleted and the renamed entries", s.versionCalls)
 	}

@@ -833,7 +833,7 @@ func genProcessFunction(sourcePath string, targetPath string, excludePaths []str
 						}
 						// no native move: create the new entry first, then delete the
 						// old, so a crash between the two leaves the entry visible.
-						if err := dataSink.CreateEntry(newKey, message.NewEntry, message.Signatures); err != nil {
+						if err := sink.CreateRenameTarget(dataSink, newKey, sourceNewKey, message.NewEntry, message.Signatures); err != nil {
 							return fmt.Errorf("create entry2 : %w", err)
 						}
 						if err := sink.DeleteEntryVersion(dataSink, oldKey, message.OldEntry, mutationTsNs, false, false, message.Signatures); err != nil {
