@@ -746,6 +746,26 @@ func TestGenerateLevelDbFileDiscardsFailedRebuild(t *testing.T) {
 	}
 }
 
+// A delete that cannot read the row must not report success without a tombstone.
+func TestLevelDbNeedleMapDeleteReportsReadError(t *testing.T) {
+	dir := t.TempDir()
+	m := openLevelDbMapForTest(t, dir)
+	if err := m.Put(1, types.ToOffset(1024), 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.db.CompactRange(ldb_util.Range{}); err != nil {
+		t.Fatal(err)
+	}
+	m.Close()
+	corruptLevelDbTablesForTest(t, filepath.Join(dir, "snap.ldb"))
+
+	m = openLevelDbMapForTest(t, dir)
+	defer m.Close()
+	if err := m.Delete(1, types.ToOffset(2048)); err == nil {
+		t.Fatal("Delete succeeded on a row it cannot read")
+	}
+}
+
 // A row the .idx has and the database missed must be replayed on the next open,
 // even after later writes succeeded and crossed a watermark.
 func TestLevelDbNeedleMapReplaysRowItFailedToStore(t *testing.T) {

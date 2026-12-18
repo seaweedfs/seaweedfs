@@ -348,8 +348,11 @@ func (m *LevelDbNeedleMap) Delete(key NeedleId, offset Offset) error {
 		}
 		defer m.ldbAccessLock.RUnlock()
 	}
-	oldNeedle, found := m.getFromDb(key)
-	if !found || oldNeedle.Size.IsDeleted() {
+	oldNeedle, err := levelDbGet(m.db, key)
+	if err != nil {
+		return fmt.Errorf("read needle %d from %s: %w", key, m.dbFileName, err)
+	}
+	if oldNeedle == nil || oldNeedle.Size.IsDeleted() {
 		return nil
 	}
 	// write to index file first
