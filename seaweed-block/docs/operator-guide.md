@@ -719,6 +719,10 @@ The new name and device identity keep it from reconnecting to the cleared volume
 reported successful before any reconnect in our tests (see the known issues of this release). iSCSI returned an
 error in the same test.
 
+**Downgrade.** A store a clear has changed cannot be opened by v1.1.4 or earlier. Finish an interrupted clear on this
+release before any downgrade: until the clear completes, an older binary, which does not read the fault marks, can
+open the store at its state before the clear.
+
 ## Enrolling an existing store
 
 A store created before the descriptor intent cell opens as it always did, without its protection: after a failed WAL
