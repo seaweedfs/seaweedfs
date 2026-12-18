@@ -1489,7 +1489,7 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 	if chosen != nil && rc.DemoteKey != "" {
 		if _, stale := chosen.Extended[rc.DemoteKey]; stale {
 			var err error
-			if clearRetry, err = fs.setDemoteStamp(ctx, pointerPath, rc, chosen.Name(), nil, fromOtherCluster, signatures); err != nil {
+			if clearRetry, err = fs.setDemoteStamp(ctx, pointerPath, rc, chosen.Name(), nil, chosen.Name(), fromOtherCluster, signatures); err != nil {
 				glog.WarningfCtx(ctx, "recompute %s: clear %s on %s: %v", m.Name, rc.DemoteKey, chosen.Name(), err)
 			}
 		}
@@ -1503,7 +1503,7 @@ func (fs *FilerServer) applyRecomputeLatest(ctx context.Context, m *filer_pb.Obj
 	}
 	var stampErr error
 	if rc.DemoteKey != "" && priorName != "" && priorName != newName && priorName != rc.ExcludeName {
-		stampRetry, stampErr = fs.setDemoteStamp(ctx, pointerPath, rc, priorName, rc.DemoteValue, fromOtherCluster, signatures)
+		stampRetry, stampErr = fs.setDemoteStamp(ctx, pointerPath, rc, priorName, rc.DemoteValue, newName, fromOtherCluster, signatures)
 	}
 
 	if clearRetry == nil && stampRetry == nil {
@@ -1536,9 +1536,9 @@ func (fs *FilerServer) tryLockEntry(intention string, path util.FullPath) (unloc
 // value is nil, under the version's entry lock so a concurrent writer of that
 // version is not overwritten. The transaction's locks are held here, so the lock
 // is only tried; when a writer holds it, the returned func waits for it after
-// the transaction unlocks and applies the change if the pointer still agrees:
-// the version current for a removal, noncurrent for a stamp.
-func (fs *FilerServer) setDemoteStamp(ctx context.Context, pointerPath util.FullPath, rc *filer_pb.Recompute, name string, value []byte, fromOtherCluster bool, signatures []int32) (retry func(), err error) {
+// the transaction unlocks and applies the change only while the pointer still
+// names latest, the version this transaction made current.
+func (fs *FilerServer) setDemoteStamp(ctx context.Context, pointerPath util.FullPath, rc *filer_pb.Recompute, name string, value []byte, latest string, fromOtherCluster bool, signatures []int32) (retry func(), err error) {
 	path := util.NewFullPath(rc.ScanDir, name)
 	if unlock, acquired := fs.tryLockEntry("RecomputeLatest", path); acquired {
 		defer unlock()
@@ -1552,7 +1552,7 @@ func (fs *FilerServer) setDemoteStamp(ctx context.Context, pointerPath util.Full
 		if err != nil {
 			return
 		}
-		if current := string(pointer.Extended[rc.NameToKey]) == name; current != (value == nil) {
+		if string(pointer.Extended[rc.NameToKey]) != latest {
 			return
 		}
 		if err := fs.patchDemoteStamp(ctx, path, rc.DemoteKey, value, fromOtherCluster, signatures); err != nil {

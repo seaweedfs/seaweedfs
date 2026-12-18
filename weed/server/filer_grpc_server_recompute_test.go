@@ -341,12 +341,13 @@ func TestRecomputeLatestClearsLockedChosenVersionAfterUnlock(t *testing.T) {
 // became current again meanwhile.
 func TestRecomputeLatestStampsLockedPriorVersionAfterUnlock(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		movePointer bool
-		wantStamp   string
+		name      string
+		pointerTo string
+		wantStamp string
 	}{
 		{name: "still noncurrent", wantStamp: "999"},
-		{name: "current again", movePointer: true, wantStamp: "5"},
+		{name: "current again", pointerTo: "v_100", wantStamp: "5"},
+		{name: "demoted again", pointerTo: "v_300", wantStamp: "5"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newRenameTestStore()
@@ -384,8 +385,8 @@ func TestRecomputeLatestStampsLockedPriorVersionAfterUnlock(t *testing.T) {
 			}
 
 			holderWritesTag(t, store, "/buckets/b/obj.versions/v_100")
-			if tc.movePointer {
-				movePointer(t, store, "v_100")
+			if tc.pointerTo != "" {
+				movePointer(t, store, tc.pointerTo)
 			}
 			runRetryAfterRelease(t, retry, release)
 
