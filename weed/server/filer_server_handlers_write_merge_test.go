@@ -58,7 +58,7 @@ func TestMergedChunksAreReclaimedAfterMetadataCommit(t *testing.T) {
 				store := newRenameTestStore()
 				f := newRenameTestFiler(t, store)
 				fs, volume := newInlineAppendUploadServer(t, f, 0, 4)
-				entry := &filer.Entry{FullPath: "/merge.txt", Attr: filer.Attr{FileSize: MergeChunkMinCount - 1}}
+				entry := &filer.Entry{FullPath: "/merge.txt", Attr: filer.Attr{FileSize: uint64(MergeChunkMinCount - 1)}}
 				for i := 0; i < MergeChunkMinCount; i++ {
 					chunk := &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%08x", i+1000), Offset: int64(i), Size: 1, ModifiedTsNs: int64(i + 1)}
 					volume.data[chunk.FileId] = []byte{byte(i)}
@@ -128,7 +128,7 @@ func TestAppendManifestRollbackRetainsCommittedData(t *testing.T) {
 	store := newRenameTestStore()
 	f := newRenameTestFiler(t, store)
 	fs, _ := newInlineAppendUploadServer(t, f, 0, 4)
-	entry := &filer.Entry{FullPath: "/manifest.txt", Attr: filer.Attr{FileSize: MergeChunkMinCount - 1}}
+	entry := &filer.Entry{FullPath: "/manifest.txt", Attr: filer.Attr{FileSize: uint64(MergeChunkMinCount - 1)}}
 	for i := 0; i < MergeChunkMinCount-1; i++ {
 		entry.Chunks = append(entry.Chunks, &filer_pb.FileChunk{
 			FileId: fmt.Sprintf("1,%08x", i+1000), Offset: int64(i), Size: 1, SseType: 1,
