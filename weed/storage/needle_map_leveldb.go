@@ -3,7 +3,6 @@ package storage
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -50,31 +49,31 @@ type LevelDbNeedleMap struct {
 func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Options, ldbTimeout int64, version needle.Version) (m *LevelDbNeedleMap, err error) {
 	m = &LevelDbNeedleMap{dbFileName: dbFileName, version: version}
 	m.indexFile = indexFile
-	if isLevelDbFresh(dbFileName, indexFile) {
-		if m.db, err = openLevelDb(dbFileName, opts); err != nil {
-			return nil, err
-		}
-		// Opening a database is enough to make its LOG fresh; only a finished
-		// replay has a watermark.
-		if _, wmErr := m.db.Get(watermarkKey, nil); wmErr != nil {
-			glog.V(0).Infof("%s has no watermark, rebuilding: %v", dbFileName, wmErr)
+	idxStat, err := indexFile.Stat()
+	if err != nil {
+		glog.Fatalf("stat file %s: %v", indexFile.Name(), err)
+	}
+	// Only the counters a clean close saved for this .idx prove that the
+	// database holds every row.
+	var mm *mapMetric
+	var ok bool
+	if m.db, err = leveldb.OpenFile(dbFileName, opts); err == nil {
+		if mm, ok = takeMetricSnapshot(m.db, idxStat); !ok {
 			m.db.Close()
-			m.db = nil
 		}
 	}
-	if m.db == nil {
+	if !ok {
 		glog.V(1).Infof("Start to Generate %s from %s", dbFileName, indexFile.Name())
 		if err = generateLevelDbFile(dbFileName, indexFile); err != nil {
 			return nil, fmt.Errorf("rebuild %s: %w", dbFileName, err)
 		}
 		glog.V(1).Infof("Finished Generating %s from %s", dbFileName, indexFile.Name())
-		if m.db, err = openLevelDb(dbFileName, opts); err != nil {
+		if mm, err = newNeedleMapMetricFromIndexFile(indexFile, version); err != nil {
 			return nil, err
 		}
-	}
-	idxStat, err := indexFile.Stat()
-	if err != nil {
-		glog.Fatalf("stat file %s: %v", indexFile.Name(), err)
+		if m.db, err = leveldb.OpenFile(dbFileName, opts); err != nil {
+			return nil, err
+		}
 	}
 	m.indexFileOffset = idxStat.Size()
 	glog.V(1).Infof("Loading %s... , watermark: %d", dbFileName, getWatermark(m.db))
@@ -84,14 +83,6 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 	if err != nil {
 		glog.Fatalf("set watermark for %s error: %s\n", dbFileName, err)
 		return
-	}
-	mm, ok := takeMetricSnapshot(m.db, idxStat)
-	if !ok {
-		var indexLoadError error
-		if mm, indexLoadError = newNeedleMapMetricFromIndexFile(indexFile, version); indexLoadError != nil {
-			m.db.Close()
-			return nil, indexLoadError
-		}
 	}
 	m.mapMetric = *mm
 	m.ldbTimeout = ldbTimeout
@@ -104,30 +95,6 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 	return
 }
 
-func openLevelDb(dbFileName string, opts *opt.Options) (db *leveldb.DB, err error) {
-	if db, err = leveldb.OpenFile(dbFileName, opts); errors.IsCorrupted(err) {
-		db, err = leveldb.RecoverFile(dbFileName, opts)
-	}
-	return db, err
-}
-
-func isLevelDbFresh(dbFileName string, indexFile *os.File) bool {
-	// normally we always write to index file first
-	dbLogFile, err := os.Open(filepath.Join(dbFileName, "LOG"))
-	if err != nil {
-		return false
-	}
-	defer dbLogFile.Close()
-	dbStat, dbStatErr := dbLogFile.Stat()
-	indexStat, indexStatErr := indexFile.Stat()
-	if dbStatErr != nil || indexStatErr != nil {
-		glog.V(0).Infof("Can not stat file: %v and %v", dbStatErr, indexStatErr)
-		return false
-	}
-
-	return dbStat.ModTime().After(indexStat.ModTime())
-}
-
 func generateLevelDbFile(dbFileName string, indexFile *os.File) (err error) {
 	stat, err := indexFile.Stat()
 	if err != nil {
@@ -137,6 +104,9 @@ func generateLevelDbFile(dbFileName string, indexFile *os.File) (err error) {
 	db, openErr := leveldb.OpenFile(dbFileName, &opt.Options{ErrorIfMissing: true})
 	if openErr == nil {
 		watermark = getWatermark(db)
+	} else if !os.IsNotExist(openErr) && !errors.IsCorrupted(openErr) {
+		// for example, another process has it open
+		return openErr
 	}
 	// Compare in entries, not bytes: watermark*NeedleMapEntrySize can overflow
 	// uint64 for a corrupted watermark and wrap past the size check.
@@ -152,19 +122,11 @@ func generateLevelDbFile(dbFileName string, indexFile *os.File) (err error) {
 			return err
 		}
 		watermark = 0
-	} else if err = db.Delete(watermarkKey, &opt.WriteOptions{Sync: true}); err != nil {
-		db.Close()
-		return err
 	}
 	glog.V(1).Infof("generateLevelDbFile %s, watermark %d, idx size %d", dbFileName, watermark, stat.Size())
 	defer func() {
 		if closeErr := db.Close(); err == nil {
 			err = closeErr
-		}
-		if err != nil {
-			if removeErr := os.RemoveAll(dbFileName); removeErr != nil {
-				glog.Warningf("remove failed rebuild %s: %v", dbFileName, removeErr)
-			}
 		}
 	}()
 	return idx.WalkIndexFile(indexFile, watermark, func(key NeedleId, offset Offset, size Size) error {

@@ -136,6 +136,13 @@ func TestOnDisk(t *testing.T) {
 }
 
 func TestLoadOrCreateChunkCacheVolumeClosesFilesOnError(t *testing.T) {
+	// A plain file fails the database open, a partial row the counters after it.
+	for _, broken := range []string{".ldb", ".idx"} {
+		t.Run(broken, func(t *testing.T) { testClosesFilesOnError(t, broken) })
+	}
+}
+
+func testClosesFilesOnError(t *testing.T, broken string) {
 	tmpDir := t.TempDir()
 	fileName := filepath.Join(tmpDir, "cache")
 
@@ -144,8 +151,7 @@ func TestLoadOrCreateChunkCacheVolumeClosesFilesOnError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A partial .idx row fails NewLevelDbNeedleMap after it opened its database.
-	if err := os.WriteFile(fileName+".idx", []byte("torn"), 0644); err != nil {
+	if err := os.WriteFile(fileName+broken, []byte("broken"), 0644); err != nil {
 		t.Fatal(err)
 	}
 

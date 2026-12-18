@@ -156,9 +156,6 @@ func TestGenerateLevelDbFileReplaysFromWatermark(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Get(watermarkKey, nil); err != leveldb.ErrNotFound {
-		t.Fatalf("watermark kept through the replay: %v", err)
-	}
 	m := &LevelDbNeedleMap{db: db}
 	if got, ok := m.Get(1); !ok || got.Offset != types.ToOffset(8192) {
 		t.Fatalf("row below the watermark was replayed: %v, found=%t", got, ok)
@@ -168,11 +165,11 @@ func TestGenerateLevelDbFileReplaysFromWatermark(t *testing.T) {
 	}
 }
 
-// A replay cut short leaves a fresh LOG and no watermark, whether it started
-// from an empty database or from the watermark.
+// Opening the database refreshes its LOG, so a replay cut short at any point
+// leaves one that looks newer than the .idx.
 func TestLevelDbNeedleMapRebuildsAfterInterruptedReplay(t *testing.T) {
 	const rows = watermarkBatchSize + 10
-	for name, replayed := range map[string]uint64{"from empty": 5, "from watermark": watermarkBatchSize + 5} {
+	for name, replayed := range map[string]uint64{"from empty": 5, "before replaying": watermarkBatchSize, "from watermark": watermarkBatchSize + 5} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			indexFile, err := os.Create(filepath.Join(dir, "1.idx"))
@@ -198,11 +195,13 @@ func TestLevelDbNeedleMapRebuildsAfterInterruptedReplay(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if replayed >= watermarkBatchSize {
+				if err := setWatermark(db, watermarkBatchSize); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
-			}
-			if !isLevelDbFresh(dbPath, indexFile) {
-				t.Fatal("setup: the interrupted database must look fresh")
 			}
 
 			m, err := NewLevelDbNeedleMap(dbPath, indexFile, nil, 0, needle.GetCurrentVersion())
@@ -219,6 +218,27 @@ func TestLevelDbNeedleMapRebuildsAfterInterruptedReplay(t *testing.T) {
 				t.Fatalf("watermark = %d, want %d", got, watermarkBatchSize)
 			}
 		})
+	}
+}
+
+func TestGenerateLevelDbFileKeepsDatabaseInUse(t *testing.T) {
+	dir := t.TempDir()
+	indexFile, err := os.Create(filepath.Join(dir, "1.idx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexFile.Close()
+	dbPath := filepath.Join(dir, "1.ldb")
+	db, err := leveldb.OpenFile(dbPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := generateLevelDbFile(dbPath, indexFile); err == nil {
+		t.Fatal("rebuilt a database that is open elsewhere")
+	}
+	if _, err := os.Stat(filepath.Join(dbPath, "CURRENT")); err != nil {
+		t.Fatalf("database in use was removed: %v", err)
 	}
 }
 
