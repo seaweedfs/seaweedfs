@@ -630,8 +630,8 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		default:
 			// A local store can return an error after committing. Keep any
 			// newly uploaded data or manifests that the stored entry references.
-			uncommittedChunks = fs.uploadedChunksNotReferenced(ctx, util.FullPath(path), uncommittedChunks)
-			manifestChunks = fs.uploadedChunksNotReferenced(ctx, util.FullPath(path), manifestChunks)
+			unreferenced := fs.uploadedChunksNotReferenced(ctx, util.FullPath(path), append(uncommittedChunks, manifestChunks...))
+			manifestChunks, uncommittedChunks = filer.SeparateManifestChunks(unreferenced)
 		}
 	} else {
 		// Merging also supersedes uploads made by this request; the old entry's
@@ -665,7 +665,23 @@ func (fs *FilerServer) uploadedChunksNotReferenced(ctx context.Context, path uti
 	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
-	entry, err := fs.filer.FindEntry(verifyCtx, path)
+	type lookupResult struct {
+		entry *filer.Entry
+		err   error
+	}
+	// The store lookup ignores cancellation, so the deadline is kept here.
+	found := make(chan lookupResult, 1)
+	go func() {
+		entry, err := fs.filer.FindEntryWithoutRemoteFetch(verifyCtx, path)
+		found <- lookupResult{entry, err}
+	}()
+	var lookup lookupResult
+	select {
+	case lookup = <-found:
+	case <-verifyCtx.Done():
+		lookup.err = verifyCtx.Err()
+	}
+	entry, err := lookup.entry, lookup.err
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
 		glog.V(0).InfofCtx(verifyCtx, "cannot verify uploaded chunks for %s after metadata write failure: %v; retaining them", path, err)
 		return nil

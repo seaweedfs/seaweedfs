@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
@@ -157,4 +158,28 @@ func TestAppendManifestRollbackRetainsCommittedData(t *testing.T) {
 			t.Fatalf("committed chunk %s was queued", chunk.FileId)
 		}
 	}
+}
+
+type stalledFindStore struct {
+	*renameTestStore
+	release chan struct{}
+}
+
+func (s *stalledFindStore) FindEntry(ctx context.Context, path util.FullPath) (*filer.Entry, error) {
+	<-s.release
+	return s.renameTestStore.FindEntry(ctx, path)
+}
+
+func TestUploadedChunksAreKeptWhenTheLookupStalls(t *testing.T) {
+	store := newRenameTestStore()
+	f := newRenameTestFiler(t, store)
+	fs := &FilerServer{filer: f, option: &FilerOption{}}
+	synctest.Test(t, func(t *testing.T) {
+		stalled := &stalledFindStore{renameTestStore: store, release: make(chan struct{})}
+		defer close(stalled.release)
+		f.Store = filer.NewFilerStoreWrapper(stalled)
+		if got := fs.uploadedChunksNotReferenced(context.Background(), "/stalled.txt", []*filer_pb.FileChunk{{FileId: "1,00001000"}}); len(got) != 0 {
+			t.Fatalf("unverified chunks returned for deletion: %v", got)
+		}
+	})
 }
