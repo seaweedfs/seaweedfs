@@ -68,7 +68,7 @@ func TestSendHeartbeatOverlappingStreamsReleaseTheirOwnReferences(t *testing.T) 
 		t.Fatal("first stream did not finish")
 	}
 	assert.EqualValues(t, 1, dn.Counter.Load())
-	assert.Same(t, rack, dn.Parent())
+	assert.Same(t, rack, dn.GetRack())
 	assert.Equal(t, []string{"disk-a"}, ms.Topo.UuidMap["10.0.0.1:8080"])
 	stopSecond()
 	select {
@@ -137,7 +137,7 @@ func TestSendHeartbeatReconnectKeepsExistingRegistration(t *testing.T) {
 				}
 			}
 			assert.EqualValues(t, 1, dn.Counter.Load(), "only the first stream owns a reference now")
-			assert.Same(t, rack, dn.Parent(), "the original stream's node must stay attached")
+			assert.Same(t, rack, dn.GetRack(), "the original stream's node must stay attached")
 			assert.Same(t, dn, rack.FindDataNode(hb.Ip, int(hb.Port)))
 			_, err = dn.GetVolumesById(7)
 			require.NoError(t, err, "live volumes must not be removed")
