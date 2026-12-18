@@ -79,6 +79,32 @@ func (s3a *S3ApiServer) markVersionNoncurrent(bucketDir, versionsObjectPath, fil
 	}
 }
 
+// clearVersionNoncurrent drops the NoncurrentSinceNs a version made current
+// again kept from its earlier noncurrent period, so a later demotion that misses
+// the re-stamp does not age it from that old time. The write holds only while the
+// entry is unchanged, so it cannot roll back a concurrent update such as a
+// tagging write; it then reads again. Best-effort.
+func (s3a *S3ApiServer) clearVersionNoncurrent(versionsDir, fileName string) {
+	for attempt := 0; attempt < 3; attempt++ {
+		entry, err := s3a.getEntry(versionsDir, fileName)
+		if err != nil {
+			return
+		}
+		if _, stale := entry.Extended[s3_constants.ExtNoncurrentSinceNsKey]; !stale {
+			return
+		}
+		cleared := proto.Clone(entry).(*filer_pb.Entry)
+		delete(cleared.Extended, s3_constants.ExtNoncurrentSinceNsKey)
+		err = s3a.conditionalUpdateEntry(versionsDir, cleared, entry)
+		if status.Code(err) != codes.FailedPrecondition {
+			if err != nil {
+				glog.V(1).Infof("clearVersionNoncurrent: update %s/%s: %v", versionsDir, fileName, err)
+			}
+			return
+		}
+	}
+}
+
 // setCachedListMetadata caches list metadata in the .versions directory entry for single-scan efficiency
 func setCachedListMetadata(versionsEntry, versionEntry *filer_pb.Entry) {
 	if versionEntry == nil || versionsEntry == nil {
@@ -1603,6 +1629,9 @@ func (s3a *S3ApiServer) repointLatestBeforeDeletion(ctx context.Context, bucket,
 	}); mkErr != nil {
 		return false, false, fmt.Errorf("persist repointed pointer: %w", mkErr)
 	}
+	if newLatestEntry != nil {
+		s3a.clearVersionNoncurrent(versionsDir, newLatestVersionFile)
+	}
 
 	return true, newLatestEntry == nil, nil
 }
@@ -1875,6 +1904,7 @@ func (s3a *S3ApiServer) updateLatestVersionAfterDeletion(ctx context.Context, bu
 		}); err != nil {
 			return fmt.Errorf("failed to update .versions directory metadata: %w", err)
 		}
+		s3a.clearVersionNoncurrent(versionsDir, latestVersionFileName)
 	} else {
 		// No version-tagged entries remain - try to delete the .versions
 		// directory. rm is non-recursive, so any stray non-version entries
