@@ -152,8 +152,7 @@ func TestLinkReportsKernelNodeIdWhenEntryHasPersistedInode(t *testing.T) {
 }
 
 // link(2) changes the file's ctime and leaves its mtime alone. All names share
-// the entry, so an mtime set by the link shows on every name of the file:
-// https://github.com/seaweedfs/seaweedfs/issues/14044
+// the entry, so an mtime set by the link shows on every name of the file.
 func TestLinkKeepsMtime(t *testing.T) {
 	wfs, server := newCreateTestWFS(t)
 
