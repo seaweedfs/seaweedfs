@@ -1,7 +1,9 @@
 package filersink
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -202,6 +204,81 @@ func TestValidateReplicatedChunkSize(t *testing.T) {
 			}
 			if gotErr != nil {
 				t.Fatalf("unexpected read-size error: %v", gotErr)
+			}
+		})
+	}
+}
+
+func TestValidateReplicatedEncryptedRead(t *testing.T) {
+	key := util.GenCipherKey()
+	encrypt := func(data []byte) []byte {
+		t.Helper()
+		stored, err := util.Encrypt(data, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stored
+	}
+	plain := make([]byte, 24576)
+	rand.Read(plain)
+	stored := encrypt(plain)
+	corrupt := bytes.Clone(stored)
+	corrupt[len(corrupt)/2] ^= 1
+
+	// Use the same logical size for compressible and incompressible data.
+	text := bytes.Repeat(plain[:64], len(plain)/64)
+	gz, err := util.GzipData(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed := encrypt(gz)
+	size := uint64(len(plain))
+	tag := func(data []byte) string {
+		return util.Base64Encode(util.Md5For(util.DigestSha256, data))
+	}
+	for _, tc := range []struct {
+		name       string
+		data       []byte
+		key        []byte
+		compressed bool
+		size       uint64
+		etag       string
+		wantErr    bool
+	}{
+		{"encrypted", stored, key, false, size, "", false},
+		{"compressed then encrypted", compressed, key, true, size, "", false},
+		{"gzip already decoded by HTTP", text, nil, true, size, "", false},
+		{"wrong key", stored, util.GenCipherKey(), false, size, "", true},
+		{"short ciphertext matching size", stored[:size], key, false, size, "", true},
+		{"bit flip", corrupt, key, false, size, tag(plain), true},
+		{"bit flip matching size", corrupt, key, false, uint64(len(corrupt)), "", true},
+		{"invalid gzip header", encrypt([]byte("invalid")), key, true, size, "", true},
+		{"short gzip trailer", encrypt(gz[:len(gz)-1]), key, true, size, "", true},
+		{"wrong logical size", stored, key, false, size + 1, tag(plain), true},
+		{"truncate", stored, key, false, size - 1, tag(plain), false},
+		{"truncate compressed", compressed, key, true, size - 1, tag(text), false},
+		{"truncate compressed default digest", compressed, key, true, size - 1, util.Base64Encode(util.Md5(text)), false},
+		{"truncate compressed missing ETag", compressed, key, true, size - 1, "", true},
+		{"truncate wrong digest", stored, key, false, size - 1, tag(text), true},
+		{"truncate ciphertext digest", stored, key, false, size - 1, tag(stored), true},
+		{"truncate gzip digest", compressed, key, true, size - 1, tag(gz), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chunk := &filer_pb.FileChunk{
+				FileId: "74,047d16a94aa581", Size: tc.size, ETag: tc.etag,
+				CipherKey: tc.key, IsCompressed: tc.compressed,
+			}
+			data := bytes.Clone(tc.data)
+			err := validateReplicatedRead(chunk, data)
+			if tc.wantErr {
+				if !errors.Is(err, errChunkSizeMismatch) || isRetryableNetworkError(err) {
+					t.Fatalf("want permanent read mismatch, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(data, tc.data) {
+				t.Fatal("validation changed the bytes to upload")
 			}
 		})
 	}

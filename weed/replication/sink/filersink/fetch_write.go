@@ -2,11 +2,13 @@ package filersink
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/md5"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -27,6 +29,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/security"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -482,6 +485,11 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string,
 			RetryForever:      false,
 			SourceUrl:         savedSourceUrl,
 		}
+		if len(sourceChunk.CipherKey) != 0 {
+			// Forward the ciphertext as-is, including when it wraps gzip data.
+			uploadOption.IsReplication = true
+			uploadOption.ContentCrc32c = needle.ContentCrc32c(fullData)
+		}
 		if fs.writeChunkByFiler {
 			uploadOption.GenUploadUrl = operation.GenUploadUrlProxy(fs.address)
 			uploadOption.FilerJwt = fs.jwtForFiler
@@ -612,28 +620,59 @@ var errChunkSizeMismatch = errors.New("chunk size mismatch")
 // as they were, so more bytes than Size are fine when they are the needle the
 // ETag names: the copy is stored the same way, whole under the shorter Size.
 func validateReplicatedRead(sourceChunk *filer_pb.FileChunk, data []byte) error {
-	if uint64(len(data)) == sourceChunk.Size {
+	// Size and ETag describe the plaintext. Only encrypted chunks carry
+	// their compression inside the bytes returned by ReadPart.
+	compressed := false
+	if len(sourceChunk.CipherKey) != 0 {
+		plain, err := util.Decrypt(data, sourceChunk.CipherKey)
+		if err != nil {
+			return fmt.Errorf("%w: decrypt %s: %v", errChunkSizeMismatch, sourceChunk.GetFileIdString(), err)
+		}
+		data = plain
+		compressed = sourceChunk.IsCompressed
+	}
+	size := uint64(len(data))
+	if compressed {
+		// A truncate can leave more than Size bytes. The original logical
+		// size must still fit in operation.UploadResult.Size (uint32).
+		gr, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return fmt.Errorf("%w: invalid gzip header for %s", errChunkSizeMismatch, sourceChunk.GetFileIdString())
+		}
+		defer gr.Close()
+		n, err := io.Copy(io.Discard, io.LimitReader(gr, math.MaxUint32+1))
+		if err != nil || n > math.MaxUint32 {
+			return fmt.Errorf("%w: invalid gzip data for %s", errChunkSizeMismatch, sourceChunk.GetFileIdString())
+		}
+		size = uint64(n)
+	}
+	if size == sourceChunk.Size {
 		return nil
 	}
-	if uint64(len(data)) > sourceChunk.Size && etagNamesData(sourceChunk.ETag, data) {
+	if size > sourceChunk.Size && etagNamesData(sourceChunk.ETag, data, compressed) {
 		return nil
 	}
 	return fmt.Errorf("%w: read %s got %d bytes, source metadata says %d",
 		errChunkSizeMismatch, sourceChunk.GetFileIdString(),
-		len(data), sourceChunk.Size)
+		size, sourceChunk.Size)
 }
 
 // etagNamesData reports whether etag is the digest of data. The chunk was
 // hashed in its filer's digest mode, which filer.sync does not adopt.
-func etagNamesData(etag string, data []byte) bool {
+func etagNamesData(etag string, data []byte, compressed bool) bool {
 	digest := util.Base64Md5ToBytes(etag)
 	if len(digest) != md5.Size {
 		return false
 	}
-	if bytes.Equal(digest, util.Md5For(util.DigestSha256, data)) {
-		return true
+	matches := func(mode string) bool {
+		if !compressed {
+			return bytes.Equal(digest, util.Md5For(mode, data))
+		}
+		h := util.NewMd5For(mode)
+		_, err := util.GunzipStream(h, bytes.NewReader(data))
+		return err == nil && bytes.Equal(digest, h.Sum(nil))
 	}
-	return util.CheckDigest(util.DigestMd5) == nil && bytes.Equal(digest, util.Md5For(util.DigestMd5, data))
+	return matches(util.DigestSha256) || (util.CheckDigest(util.DigestMd5) == nil && matches(util.DigestMd5))
 }
 
 func (fs *FilerSink) newMissingSourceChunkGate(fileId string) *missingSourceChunkGate {
