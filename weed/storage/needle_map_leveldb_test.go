@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/opt"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -526,6 +527,30 @@ func TestLevelDbNeedleMapReopenUsesSavedCounters(t *testing.T) {
 	}
 	if _, err := m.db.Get(metricSnapshotKey, nil); err != leveldb.ErrNotFound {
 		t.Fatalf("saved counters still present after open: %v", err)
+	}
+}
+
+// Saved counters that cannot be dropped would still match the .idx after the
+// replay that follows was cut short.
+func TestLevelDbNeedleMapRefusesUndroppableCounters(t *testing.T) {
+	dir := t.TempDir()
+	m := openLevelDbMapForTest(t, dir)
+	writeMixForTest(t, m, 1)
+	m.Close()
+
+	indexFile, err := os.OpenFile(filepath.Join(dir, "snap.idx"), os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexFile.Close()
+	if _, err := NewLevelDbNeedleMap(filepath.Join(dir, "snap.ldb"), indexFile, &opt.Options{ReadOnly: true}, 0, needle.GetCurrentVersion()); err == nil {
+		t.Fatal("loaded an index whose saved counters could not be dropped")
+	}
+
+	m = openLevelDbMapForTest(t, dir)
+	defer m.Close()
+	if want := recountForTest(t, dir); m.mapMetric != want {
+		t.Fatalf("counters after the failed load = %+v, want %+v", m.mapMetric, want)
 	}
 }
 

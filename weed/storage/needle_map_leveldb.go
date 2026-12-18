@@ -58,8 +58,11 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 	var mm *mapMetric
 	var ok bool
 	if m.db, err = leveldb.OpenFile(dbFileName, opts); err == nil {
-		if mm, ok = takeMetricSnapshot(m.db, idxStat); !ok {
+		if mm, ok, err = takeMetricSnapshot(m.db, idxStat); !ok {
 			m.db.Close()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("load %s: %w", dbFileName, err)
 		}
 	}
 	if !ok {
@@ -233,22 +236,22 @@ func (m *LevelDbNeedleMap) saveMetricSnapshot() {
 }
 
 // consumed on open so a crash later in the session leaves nothing to trust
-func takeMetricSnapshot(db *leveldb.DB, idxStat os.FileInfo) (*mapMetric, bool) {
+func takeMetricSnapshot(db *leveldb.DB, idxStat os.FileInfo) (*mapMetric, bool, error) {
 	data, err := db.Get(metricSnapshotKey, nil)
 	if err != nil {
-		return nil, false
+		return nil, false, nil
 	}
+	// left in place, it would vouch for a replay cut short after this
 	if err = db.Delete(metricSnapshotKey, nil); err != nil {
-		glog.Warningf("drop saved counters: %v", err)
-		return nil, false
+		return nil, false, fmt.Errorf("drop saved counters: %w", err)
 	}
 	if len(data) != metricSnapshotSize {
-		return nil, false
+		return nil, false, nil
 	}
 	field := func(i int) uint64 { return util.BytesToUint64(data[i*8 : i*8+8]) }
 	if int64(field(0)) != idxStat.Size() || int64(field(1)) != idxStat.ModTime().UnixNano() {
 		glog.V(1).Infof("saved counters do not match %s (size %d, mtime %v); recounting", idxStat.Name(), idxStat.Size(), idxStat.ModTime())
-		return nil, false
+		return nil, false, nil
 	}
 	return &mapMetric{
 		FileCounter:         uint32(field(2)),
@@ -257,7 +260,7 @@ func takeMetricSnapshot(db *leveldb.DB, idxStat os.FileInfo) (*mapMetric, bool) 
 		DeletionByteCounter: field(5),
 		MaximumFileKey:      field(6),
 		MaximumNeedleEnd:    int64(field(7)),
-	}, true
+	}, true, nil
 }
 
 func getWatermark(db *leveldb.DB) uint64 {
