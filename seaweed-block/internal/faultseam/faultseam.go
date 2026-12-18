@@ -18,6 +18,11 @@ var MarkerWrite func(path string)
 
 // EnrollStep, when set, runs after each write step of an offline enrollment
 // of the store ("cell-written" after the first cell write, "published-1"
-// after the first slot publication); a non-nil error fails the enrollment
-// there, as a crash or an I/O error at that point would.
+// after the first slot publication, "slot-2-written" after the second slot
+// is written and before its intent is retired); a non-nil error fails the
+// enrollment there, as a crash or an I/O error at that point would.
 var EnrollStep func(step string) error
+
+// BootID, when set, is the host's boot identity for the storage layer in
+// place of the kernel's (it lets a test model a later boot in one process).
+var BootID func() (string, error)

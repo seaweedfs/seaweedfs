@@ -445,3 +445,146 @@ func TestOpsWALEnrollAFailureAfterTheFirstWriteIsOutcomeUncertain(t *testing.T) 
 		})
 	}
 }
+
+// cellPage is the store's intent-cell page (its last page once enrolled).
+func cellPage(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw[len(raw)-4096:]
+}
+
+// enrollCompletedAndServes checks the completion boundary after a reported
+// enrollment: both slots valid and fenced, the store opens (normal and
+// read-only) and serves the fixture's data.
+func enrollCompletedAndServes(t *testing.T, path, markers string) {
+	t.Helper()
+	if st := slotChunkStates(t, path); st[0]&2 == 0 || st[1]&2 == 0 {
+		t.Fatalf("after the enrollment the slots' chunk-state is %v; want both fenced", st)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw[305] != 0 || raw[4096+305] != 0 {
+		t.Fatalf("after the enrollment the migration phases are %d/%d; want both normal", raw[305], raw[4096+305])
+	}
+	r, err := storage.OpenReadOnly(path)
+	if err != nil {
+		t.Fatalf("read-only open after the enrollment: %v", err)
+	}
+	got, rerr := r.Read(3)
+	_ = r.Close()
+	if rerr != nil || !bytes.Equal(got, bytes.Repeat([]byte{0x5c}, 4096)) {
+		t.Fatalf("read-only LBA 3 after the enrollment: %v; want v1.1.4's 0x5c", rerr)
+	}
+	s, err := storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{FaultMarkerDir: markers})
+	if err != nil {
+		t.Fatalf("open after the enrollment: %v", err)
+	}
+	defer s.Close()
+	if _, err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Read(3); err != nil || !bytes.Equal(got, bytes.Repeat([]byte{0x5c}, 4096)) {
+		t.Fatalf("LBA 3 after the enrollment: %v; want v1.1.4's 0x5c", err)
+	}
+}
+
+// An enrolled store whose older slot is a valid PREPARED slot without the
+// cell bit is an interrupted enrollment, not an enrolled one: the command
+// completes it (or refuses unchanged), never "already enrolled".
+func TestOpsWALEnrollDoesNotReportPreparedPeerAsAlreadyEnrolled(t *testing.T) {
+	path, markers, locks := v114StoreForEnroll(t), t.TempDir(), t.TempDir()
+	if code, out, errb := runEnroll(t, path, markers, locks); code != ops.VolumeStatusExitOK || !strings.HasPrefix(out, "enrolled: ") {
+		t.Fatalf("setup enroll: exit %d %q %q", code, out, errb)
+	}
+	older := olderSlot(t, path)
+	patchSlot(t, path, older, func(b []byte) {
+		b[305] = 1                                     // MigrationPrepared
+		binary.LittleEndian.PutUint64(b[72:], 1)       // a prepared slot's slot generation
+		b[272] = 0                                     // BaseNone
+		cs := binary.LittleEndian.Uint16(b[306:]) &^ 2 // no cell bit
+		binary.LittleEndian.PutUint16(b[306:], cs)
+	})
+	// What the serving open does with this image is recorded, not judged
+	// here: today it selects the fenced normal slot and opens.
+	if s, err := storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{FaultMarkerDir: markers}); err == nil {
+		_ = s.Close()
+		t.Logf("the serving open accepts the prepared-peer image")
+	} else {
+		t.Logf("the serving open refuses the prepared-peer image: %v", err)
+	}
+	before := storeBytes(t, path)
+	code, out, errb := runEnroll(t, path, markers, locks)
+	switch {
+	case strings.HasPrefix(out, "already enrolled: "):
+		t.Fatalf("the prepared-peer image reported %q (exit %d): an incomplete enrollment is not a no-op", out, code)
+	case code == ops.VolumeStatusExitOK && strings.HasPrefix(out, "enrolled: "):
+		enrollCompletedAndServes(t, path, markers)
+	case code == ops.VolumeStatusExitUnhealthy && strings.HasPrefix(out, "refused: "):
+		if !bytes.Equal(before, storeBytes(t, path)) {
+			t.Fatal("the refusal changed the store")
+		}
+	default:
+		t.Fatalf("exit %d, stdout %q, stderr %q; want a completion ('enrolled: ') or an unchanged refusal", code, out, errb)
+	}
+}
+
+// The second slot written and its intent not yet retired (an interrupted
+// enrollment in an earlier boot): after a fresh boot the command completes it,
+// or refuses unchanged, never "already enrolled". A healthy retired pair is
+// still the byte-identical no-op.
+func TestOpsWALEnrollDoesNotReportPendingCellAsAlreadyEnrolled(t *testing.T) {
+	const bootA, bootB = "aaaaaaaa-0000-4000-8000-00000000000a", "bbbbbbbb-0000-4000-8000-00000000000b"
+	boot := bootA
+	faultseam.BootID = func() (string, error) { return boot, nil }
+	t.Cleanup(func() { faultseam.BootID = nil })
+	path, markers, locks := v114StoreForEnroll(t), t.TempDir(), t.TempDir()
+	faultseam.EnrollStep = func(step string) error {
+		if step == "slot-2-written" {
+			return errors.New("injected: the host dies before the second intent is retired")
+		}
+		return nil
+	}
+	code, out, errb := runEnroll(t, path, markers, locks)
+	faultseam.EnrollStep = nil
+	if code != 3 {
+		t.Fatalf("setup: the interrupted enroll: exit %d %q %q; want 3", code, out, errb)
+	}
+	if st := slotChunkStates(t, path); st[0]&2 == 0 || st[1]&2 == 0 {
+		t.Fatalf("setup: the slots' chunk-state is %v; want a fenced pair", st)
+	}
+	pending := cellPage(t, path)
+	boot = bootB // a fresh boot
+	before := storeBytes(t, path)
+	code, out, errb = runEnroll(t, path, markers, locks)
+	switch {
+	case strings.HasPrefix(out, "already enrolled: "):
+		t.Fatalf("a pending cell reported %q (exit %d): an interrupted enrollment is not a no-op", out, code)
+	case code == ops.VolumeStatusExitOK && strings.HasPrefix(out, "enrolled: "):
+		if bytes.Equal(pending, cellPage(t, path)) {
+			t.Fatal("'enrolled' with the cell still pending")
+		}
+		enrollCompletedAndServes(t, path, markers)
+	case code == ops.VolumeStatusExitUnhealthy && strings.HasPrefix(out, "refused: "):
+		if !bytes.Equal(before, storeBytes(t, path)) {
+			t.Fatal("the refusal changed the store")
+		}
+	default:
+		t.Fatalf("exit %d, stdout %q, stderr %q; want a completion ('enrolled: ') or an unchanged refusal", code, out, errb)
+	}
+	// Now healthy and retired: the next run is the byte-identical no-op.
+	healthy := storeBytes(t, path)
+	if code, out, errb := runEnroll(t, path, markers, locks); code != ops.VolumeStatusExitOK || !strings.HasPrefix(out, "already enrolled: ") {
+		if strings.HasPrefix(out, "refused: ") {
+			return // the refusal branch above: nothing completed, nothing to no-op
+		}
+		t.Fatalf("the healthy pair: exit %d %q %q; want 0 and 'already enrolled: '", code, out, errb)
+	}
+	if !bytes.Equal(healthy, storeBytes(t, path)) {
+		t.Fatal("the no-op changed the store")
+	}
+}

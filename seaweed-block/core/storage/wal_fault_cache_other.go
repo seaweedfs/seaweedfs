@@ -17,7 +17,7 @@ var dropFileCache = func(*os.File) error {
 // fixed identity makes every mark read as this boot's (the conservative
 // side: a mark always refuses until a clear).
 func currentBootID() (string, error) {
-	id, err := bootIDSource()
+	id, err := bootIDRead()
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrBootIdentityUnknown, err)
 	}

@@ -29,7 +29,7 @@ var fileCacheAdvise = func(f *os.File) error {
 // is stale, since that boot's page cache is gone. Unknown or invalid is an
 // error (ErrBootIdentityUnknown), never a value to compare.
 func currentBootID() (string, error) {
-	id, err := bootIDSource()
+	id, err := bootIDRead()
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrBootIdentityUnknown, err)
 	}

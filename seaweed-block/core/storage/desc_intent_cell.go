@@ -267,6 +267,15 @@ func bootKind(b string) string {
 // cellBootIdentity is ONE verified read of the boot identity a cell records:
 // this boot's canonical id (the dev identity on a development host), or an
 // ErrBootIdentityUnknown error. It never yields zeros.
+// bootIDRead is the boot identity source: bootIDSource, or the test seam
+// faultseam.BootID when a test sets it (nil in production).
+func bootIDRead() (string, error) {
+	if h := faultseam.BootID; h != nil {
+		return h()
+	}
+	return bootIDSource()
+}
+
 func cellBootIdentity() (string, error) {
 	id, err := currentBootID()
 	if err != nil {
@@ -422,13 +431,25 @@ func EnrollIntentCell(markerDir, path string) error {
 		otherRaw = a
 	}
 	var other *descriptorV3
-	if od, err := decodeSlotV3(otherRaw, ossSlotImplAcceptor); err == nil && od.MigrationPhase == MigrationNormal {
+	od, oerr := decodeSlotV3(otherRaw, ossSlotImplAcceptor)
+	if oerr == nil && od.MigrationPhase == MigrationNormal {
 		other = &od
 	}
-	if cur.ChunkStateFormat&chunkStateCellBit != 0 && (other == nil || other.ChunkStateFormat&chunkStateCellBit != 0) {
-		// Enrolled only with a VALID cell of this store: a fenced pair whose
-		// cell is absent or invalid is the operator-recovery case, refused and
-		// untouched (never re-enrolled).
+	// The enrollment state, by the open rule's slot classification (every
+	// VALID slot counts, whatever its migration phase):
+	//   - COMPLETE: both slots valid, normal and fenced, and the cell a valid
+	//     retirement of this store: "already enrolled", no write;
+	//   - STARTED (any valid slot fenced) but not complete (a slot prepared,
+	//     unfenced or torn, or an intent still pending): an interrupted
+	//     enrollment of this store, completed below through the same writes,
+	//     provided its cell is valid and a pending intent is of an earlier
+	//     boot; an absent or invalid cell, or an intent of this boot or of an
+	//     unknown boot, refuses untouched;
+	//   - NOT STARTED (no slot fenced): enrolled below (a non-zero cell page
+	//     must be this store's).
+	curFenced := cur.ChunkStateFormat&chunkStateCellBit != 0
+	peerFenced := oerr == nil && od.ChunkStateFormat&chunkStateCellBit != 0
+	if curFenced || peerFenced {
 		off, err := cellOffsetFor(cur)
 		if err != nil {
 			return err
@@ -437,10 +458,22 @@ func EnrollIntentCell(markerDir, path string) error {
 		if err != nil {
 			return fmt.Errorf("storage: enroll: read the intent-cell page: %w", err)
 		}
-		if _, st, err := decodeIntentCell(page, cur.UUID); st != cellValid {
-			return fmt.Errorf("%w: both slots are fenced but the intent cell at %d is absent or invalid (%v): operator recovery, not enrollment; nothing changed", ErrDescriptorIntentInvalid, off, err)
+		rec, st, err := decodeIntentCell(page, cur.UUID)
+		if st != cellValid {
+			return fmt.Errorf("%w: a slot is fenced but the intent cell at %d is absent or invalid (%v): operator recovery, not enrollment; nothing changed", ErrDescriptorIntentInvalid, off, err)
 		}
-		return ErrAlreadyEnrolled
+		if rec.Kind == "intent" {
+			boot, bootErr := cellBootIdentity()
+			thisBoot, err := pendingIntentOfThisBoot(rec, boot, bootErr)
+			if err != nil {
+				return fmt.Errorf("storage: enroll: %w; nothing changed", err)
+			}
+			if thisBoot {
+				return fmt.Errorf("%w: an intent of this boot is pending in the cell (a writer of this boot); reboot first; nothing changed", ErrDescriptorIntentInvalid)
+			}
+		} else if curFenced && peerFenced && other != nil {
+			return ErrAlreadyEnrolled
+		}
 	}
 	if chunkStateChunk(cur.ChunkStateFormat) || (other != nil && chunkStateChunk(other.ChunkStateFormat)) {
 		if other == nil || !chunkStateChunk(cur.ChunkStateFormat) || !chunkStateChunk(other.ChunkStateFormat) {
@@ -529,6 +562,12 @@ func enrollWrites(f *os.File, off int64, cur descriptorV3, curID slotIDV3, write
 		}
 		if err := f.Sync(); err != nil {
 			return fmt.Errorf("storage: enroll: sync slot %d: %w", target, err)
+		}
+		if seq == 2 {
+			// The second slot is written, its intent not yet retired.
+			if err := step("slot-2-written"); err != nil {
+				return err
+			}
 		}
 		if err := writeCell(cellRecord{Kind: "none", Dst: int(target), Q: seq + 2}); err != nil {
 			return err
@@ -621,6 +660,27 @@ func createIntentCell(fd *os.File, d descriptorV3, boot string) error {
 // uncertain until the head publication into it completes through the
 // bracket, so the open admits no writes until then (nothing is
 // admitted while the head is pending).
+// pendingIntentOfThisBoot classifies a pending intent's boot against this
+// boot's verified read (boot, bootErr): of this boot, of an earlier boot, or
+// refused (this boot unknown, a zero boot id, or mixed development/real
+// provenance, which never compare). The serving open and the offline
+// enrollment both classify through it.
+func pendingIntentOfThisBoot(rec cellRecord, boot string, bootErr error) (bool, error) {
+	if bootErr != nil {
+		return false, fmt.Errorf("%w: an intent is pending and this boot is unknown: %v", ErrBootIdentityUnknown, bootErr)
+	}
+	if rec.Boot == cellZeroBoot {
+		return false, fmt.Errorf("%w: a pending intent of unknown origin (zero boot id): never read as an earlier boot", ErrBootIdentityUnknown)
+	}
+	// Mixed provenance: the fixed development
+	// identity and a real boot id are not comparable, so neither proves the
+	// other is an earlier boot. Refuse; only same-kind identities compare.
+	if (rec.Boot == devCellBoot) != (boot == devCellBoot) {
+		return false, fmt.Errorf("%w: a pending intent recorded under a %s boot identity, read under a %s one: not comparable", ErrBootIdentityUnknown, bootKind(rec.Boot), bootKind(boot))
+	}
+	return rec.Boot == boot, nil
+}
+
 // slotFenced reports whether raw is a VALID descriptor slot (any migration
 // phase) carrying the cell bit. A slot that does not decode reports false:
 // its bit is unknown and is ignored.
@@ -677,20 +737,11 @@ func intentCellOpenRule(f io.ReaderAt, d descriptorV3, id slotIDV3, other *descr
 	if rec.Kind != "intent" {
 		return d, id, other, nil, nil
 	}
-	// One verified read of this boot (boot, bootErr), taken by the caller.
-	if bootErr != nil {
-		return d, id, other, nil, fmt.Errorf("%w: an intent is pending and this boot is unknown: %v", ErrBootIdentityUnknown, bootErr)
+	thisBoot, err := pendingIntentOfThisBoot(rec, boot, bootErr)
+	if err != nil {
+		return d, id, other, nil, err
 	}
-	if rec.Boot == cellZeroBoot {
-		return d, id, other, nil, fmt.Errorf("%w: a pending intent of unknown origin (zero boot id): never read as an earlier boot", ErrBootIdentityUnknown)
-	}
-	// Mixed provenance: the fixed development
-	// identity and a real boot id are not comparable, so neither proves the
-	// other is an earlier boot. Refuse; only same-kind identities compare.
-	if (rec.Boot == devCellBoot) != (boot == devCellBoot) {
-		return d, id, other, nil, fmt.Errorf("%w: a pending intent recorded under a %s boot identity, read under a %s one: not comparable", ErrBootIdentityUnknown, bootKind(rec.Boot), bootKind(boot))
-	}
-	if rec.Boot != boot {
+	if !thisBoot {
 		return d, id, other, nil, nil // an earlier boot's intent excludes nothing
 	}
 	dst := slotIDV3(rec.Dst)
