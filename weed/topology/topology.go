@@ -1621,6 +1621,15 @@ func (t *Topology) findDuplicateVolumeLayouts(v storage.VolumeInfo, dn *DataNode
 	return hits
 }
 
+// HasVolumeAtAddress tells whether the lookup names a node at dn's address for
+// the regular volume vid, be it dn or another one.
+func (t *Topology) HasVolumeAtAddress(collection string, vid needle.VolumeId, dn *DataNode) bool {
+	c, found := t.FindCollection(collection)
+	return found && slices.ContainsFunc(c.Lookup(vid), func(n *DataNode) bool {
+		return n.MatchLocation(dn.Ip, dn.Port)
+	})
+}
+
 func (t *Topology) UnRegisterVolumeLayout(v storage.VolumeInfo, dn *DataNode) {
 	glog.Infof("removing volume info: %+v from %v", v, dn.id)
 	defer t.releaseResolvedQuarantine(v.Id)

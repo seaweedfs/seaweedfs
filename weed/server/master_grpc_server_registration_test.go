@@ -283,42 +283,93 @@ func TestSendHeartbeatRejectedUuidDoesNotCreateNode(t *testing.T) {
 	assert.Equal(t, map[*topology.DataNode][]string{owner: {"disk-a"}}, ms.Topo.UuidMap)
 }
 
-func TestSendHeartbeatDepartedNodeLeavesVolumesServedAtItsAddress(t *testing.T) {
-	ms := newLeaderMaster()
+// sharedAddressMaster has vs-1 and then vs-2 register at one address, both
+// holding volume 7 and EC volume 17, and vs-1 alone holding 8 and 18.
+func sharedAddressMaster(t *testing.T) (ms *MasterServer, updates chan *master_pb.KeepConnectedResponse, report func(id string, vids, ecVids []uint32), stop map[string]func()) {
+	ms = newLeaderMaster()
 	ms.clientChans = make(map[string]chan *master_pb.KeepConnectedResponse)
-	_, updates := ms.addClient("", "filer", "10.0.0.9:8888")
-	rack := ms.Topo.GetOrCreateDataCenter("dc").GetOrCreateRack("rack")
-	start := func(id, uuid string, vids, ecVids []uint32) func() {
-		stop := startLiveRegistration(t, ms, &master_pb.Heartbeat{
-			Id: id, Ip: "10.0.0.1", Port: 8080, DataCenter: "dc", Rack: "rack", LocationUuids: []string{uuid},
-		})
-		var volumes []*master_pb.VolumeInformationMessage
+	_, updates = ms.addClient("", "filer", "10.0.0.9:8888")
+	uuids := map[string]string{"vs-1": "disk-a", "vs-2": "disk-b"}
+	heartbeat := func(id string) *master_pb.Heartbeat {
+		return &master_pb.Heartbeat{
+			Id: id, Ip: "10.0.0.1", Port: 8080, DataCenter: "dc", Rack: "rack", LocationUuids: []string{uuids[id]},
+		}
+	}
+	stop = map[string]func(){}
+	for _, id := range []string{"vs-1", "vs-2"} {
+		stop[id] = startLiveRegistration(t, ms, heartbeat(id))
+	}
+	report = func(id string, vids, ecVids []uint32) {
+		hb := heartbeat(id)
+		hb.HasNoVolumes, hb.HasNoEcShards = len(vids) == 0, len(ecVids) == 0
 		for _, vid := range vids {
-			volumes = append(volumes, &master_pb.VolumeInformationMessage{Id: vid, Version: 3})
+			hb.Volumes = append(hb.Volumes, &master_pb.VolumeInformationMessage{Id: vid, Version: 3})
 		}
-		var shards []*master_pb.VolumeEcShardInformationMessage
 		for _, vid := range ecVids {
-			shards = append(shards, &master_pb.VolumeEcShardInformationMessage{Id: vid, EcIndexBits: 1})
+			hb.EcShards = append(hb.EcShards, &master_pb.VolumeEcShardInformationMessage{Id: vid, EcIndexBits: 1})
 		}
-		dn := rack.FindDataNodeById(id)
-		ms.Topo.SyncDataNodeRegistration(volumes, dn)
-		ms.Topo.SyncDataNodeEcShards(shards, dn)
-		return stop
+		require.ErrorIs(t, ms.SendHeartbeat(&fakeHeartbeatStream{heartbeats: []*master_pb.Heartbeat{hb}}), io.EOF)
 	}
-	stopOld := start("vs-1", "disk-a", []uint32{7, 8}, []uint32{17, 18})
-	stopNew := start("vs-2", "disk-b", []uint32{7}, []uint32{17})
-	defer stopNew()
-	stopOld()
+	report("vs-1", []uint32{7, 8}, []uint32{17, 18})
+	report("vs-2", []uint32{7}, []uint32{17})
+	takeRemovals(updates)
+	return ms, updates, report, stop
+}
 
-	fresh := rack.FindDataNodeById("vs-2")
-	assert.Equal(t, []*topology.DataNode{fresh}, ms.Topo.Lookup("", 7))
-	assert.True(t, fresh.HasConsistentVolumeIndex())
-	assert.Empty(t, ms.Topo.Lookup("", 8))
-	select {
-	case update := <-updates:
-		assert.Equal(t, []uint32{8}, update.GetVolumeLocation().GetDeletedVids())
-		assert.Equal(t, []uint32{18}, update.GetVolumeLocation().GetDeletedEcVids())
-	default:
-		t.Fatal("clients were not told what left with the old node")
+// takeRemovals drains updates and returns the removals they told clients of.
+func takeRemovals(updates chan *master_pb.KeepConnectedResponse) (vids, ecVids []uint32) {
+	for {
+		select {
+		case update := <-updates:
+			vids = append(vids, update.GetVolumeLocation().GetDeletedVids()...)
+			ecVids = append(ecVids, update.GetVolumeLocation().GetDeletedEcVids()...)
+		default:
+			return vids, ecVids
+		}
 	}
+}
+
+// Clients know locations by address, so they are told of a removal only once
+// the lookup names no node there.
+func TestSendHeartbeatDepartedNodeLeavesVolumesServedAtItsAddress(t *testing.T) {
+	t.Run("old node leaves first", func(t *testing.T) {
+		ms, updates, _, stop := sharedAddressMaster(t)
+		stop["vs-1"]()
+		fresh := ms.Topo.GetOrCreateDataCenter("dc").GetOrCreateRack("rack").FindDataNodeById("vs-2")
+		assert.Equal(t, []*topology.DataNode{fresh}, ms.Topo.Lookup("", 7))
+		assert.True(t, fresh.HasConsistentVolumeIndex())
+		assert.Empty(t, ms.Topo.Lookup("", 8))
+		vids, ecVids := takeRemovals(updates)
+		assert.Equal(t, []uint32{8}, vids)
+		assert.Equal(t, []uint32{18}, ecVids)
+	})
+	t.Run("new node leaves first", func(t *testing.T) {
+		ms, updates, report, stop := sharedAddressMaster(t)
+		old := ms.Topo.GetOrCreateDataCenter("dc").GetOrCreateRack("rack").FindDataNodeById("vs-1")
+		stop["vs-2"]()
+		assert.Equal(t, []*topology.DataNode{old}, ms.Topo.Lookup("", 17))
+		vids, ecVids := takeRemovals(updates)
+		assert.Equal(t, []uint32{7}, vids, "the lookup entry went with the node it named")
+		assert.Empty(t, ecVids)
+		// the old node's next heartbeat is asked for the full list
+		assert.False(t, old.HasConsistentVolumeIndex())
+		report("vs-1", []uint32{7, 8}, []uint32{17, 18})
+		assert.Equal(t, []*topology.DataNode{old}, ms.Topo.Lookup("", 7))
+	})
+}
+
+func TestSendHeartbeatRemovalLeavesVolumesServedAtItsAddress(t *testing.T) {
+	ms, updates, report, _ := sharedAddressMaster(t)
+	fresh := ms.Topo.GetOrCreateDataCenter("dc").GetOrCreateRack("rack").FindDataNodeById("vs-2")
+	report("vs-1", nil, nil)
+	assert.Equal(t, []*topology.DataNode{fresh}, ms.Topo.Lookup("", 7))
+	assert.Equal(t, []*topology.DataNode{fresh}, ms.Topo.Lookup("", 17))
+	vids, ecVids := takeRemovals(updates)
+	assert.Equal(t, []uint32{8}, vids)
+	assert.Equal(t, []uint32{18}, ecVids)
+
+	report("vs-2", nil, nil)
+	vids, ecVids = takeRemovals(updates)
+	assert.Equal(t, []uint32{7}, vids)
+	assert.Equal(t, []uint32{17}, ecVids)
 }

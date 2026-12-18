@@ -427,12 +427,19 @@ func TestVolumeIndexDigestFollowsRemovedLookupEntry(t *testing.T) {
 	v := digestTestVolume(1)
 	topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{v}, old)
 
-	// fresh shares old's address, so unregistering through it removes old's
-	// lookup entry. The digest must come off the node that was actually removed.
+	// fresh shares old's address, but the lookup entry is old's to remove.
 	rp, _ := super_block.NewReplicaPlacementFromString("000")
 	vl := topo.GetVolumeLayout("c", rp, needle.EMPTY_TTL, types.HardDriveType)
 	vl.UnRegisterVolume(&storage.VolumeInfo{Id: 1}, fresh)
 
+	if got := topo.Lookup("c", needle.VolumeId(1)); len(got) != 1 || got[0] != old {
+		t.Fatalf("expected the lookup entry to stay with the old node, got %v", got)
+	}
+	if !old.HasConsistentVolumeIndex() {
+		t.Error("the old node kept its lookup entry, so its index must read as consistent")
+	}
+
+	vl.UnRegisterVolume(&storage.VolumeInfo{Id: 1}, old)
 	if got := topo.Lookup("c", needle.VolumeId(1)); got != nil {
 		t.Fatalf("expected the lookup entry to be gone, got %v", got)
 	}

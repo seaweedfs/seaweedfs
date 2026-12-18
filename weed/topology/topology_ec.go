@@ -212,6 +212,24 @@ func (t *Topology) ecShardsHeld(vid needle.VolumeId) (collection string, held bo
 	return "", false
 }
 
+// HasEcShardsAtAddress is HasVolumeAtAddress for the EC shards of vid.
+func (t *Topology) HasEcShardsAtAddress(vid needle.VolumeId, dn *DataNode) bool {
+	t.ecShardMapLock.RLock()
+	defer t.ecShardMapLock.RUnlock()
+	locations, found := t.ecShardMap[vid]
+	if !found {
+		return false
+	}
+	for _, nodes := range locations.Locations {
+		for _, n := range nodes {
+			if n.MatchLocation(dn.Ip, dn.Port) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (t *Topology) LookupEcShards(vid needle.VolumeId) (locations *EcShardLocations, found bool) {
 	t.ecShardMapLock.RLock()
 	defer t.ecShardMapLock.RUnlock()
