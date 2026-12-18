@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"google.golang.org/grpc"
@@ -601,25 +603,40 @@ func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskWithoutACopyRevision(t *testi
 }
 
 func TestLiveMoveVolumeAbortDeletesACopyOnAnotherDiskThatHoldsOnlySourceNeedles(t *testing.T) {
-	cases := map[string]*fakeCluster{
-		"matches": copyOnAnotherDisk(withEntries(), withEntries()),
-		// The delete only the copy took is undone, as before: the needle
-		// stays live on the source.
-		"took a delete": copyOnAnotherDisk(withEntries(), withEntries(idxEntry{2, 392, int32(types.TombstoneFileSize)})),
+	tombstone := int32(types.TombstoneFileSize)
+	cases := map[string]struct {
+		cluster *fakeCluster
+		// deletes are the needles the source must take before the copy goes.
+		deletes []uint64
+	}{
+		"matches": {copyOnAnotherDisk(withEntries(), withEntries()), nil},
+		// The source takes the delete only the copy took.
+		"took a delete": {copyOnAnotherDisk(withEntries(), withEntries(idxEntry{2, 392, tombstone})), []uint64{2}},
 		// The source keeps what the tail did not deliver.
-		"the tail missed a source write": copyOnAnotherDisk(withEntries(idxEntry{4, 392, 100}), withEntries()),
+		"the tail missed a source write": {copyOnAnotherDisk(withEntries(idxEntry{4, 392, 100}), withEntries()), nil},
 		// The tail delivered a source write behind a delete the copy took, so
 		// the two hold it at different offsets.
-		"took a delete, then the tail": func() *fakeCluster {
+		"took a delete, then the tail": func() struct {
+			cluster *fakeCluster
+			deletes []uint64
+		} {
 			cluster := copyOnAnotherDisk(withEntries(idxEntry{4, 392, 100}),
-				withEntries(idxEntry{2, 392, int32(types.TombstoneFileSize)}, idxEntry{4, 424, 100}))
+				withEntries(idxEntry{2, 392, tombstone}, idxEntry{4, 424, 100}))
 			cluster.setNeedleMeta(srcAddr, 4, &volume_server_pb.ReadNeedleMetaResponse{Cookie: 5, Crc: 9})
 			cluster.setNeedleMeta(dstAddr, 4, &volume_server_pb.ReadNeedleMetaResponse{Cookie: 5, Crc: 9})
-			return cluster
+			return struct {
+				cluster *fakeCluster
+				deletes []uint64
+			}{cluster, []uint64{2}}
 		}(),
+		// A tombstone for a needle the source does not hold live is no delete
+		// for the source to take.
+		"deleted a needle the source lacks too": {
+			copyOnAnotherDisk(withEntries(idxEntry{2, 392, tombstone}), withEntries(idxEntry{2, 392, tombstone})), nil},
 	}
-	for name, cluster := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			cluster := tc.cluster
 			err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
 			if err == nil || errors.Is(err, ErrSourceKeptReadonly) {
 				t.Fatalf("expected a plain abort, got: %v", err)
@@ -631,6 +648,46 @@ func TestLiveMoveVolumeAbortDeletesACopyOnAnotherDiskThatHoldsOnlySourceNeedles(
 			}
 			if fmt.Sprint(calls[len(calls)-2:]) != fmt.Sprint([]string{"dst:8080 VolumeDelete", "src:8080 VolumeMarkWritable"}) {
 				t.Fatalf("expected target cleanup then source restore, got: %v", calls)
+			}
+			reqs := cluster.batchDeleteReqs[string(srcAddr)]
+			if len(tc.deletes) == 0 {
+				if len(reqs) != 0 {
+					t.Fatalf("deleted on the source with nothing to take: %+v", reqs)
+				}
+				return
+			}
+			var want []string
+			for _, key := range tc.deletes {
+				want = append(want, needle.NewFileId(7, key, 0).String())
+			}
+			if len(reqs) != 1 || fmt.Sprint(reqs[0].FileIds) != fmt.Sprint(want) || !reqs[0].SkipCookieCheck {
+				t.Fatalf("expected the source to take deletes %v, got %+v", want, reqs)
+			}
+			if batch := callIndex(calls, "src:8080 BatchDelete"); batch > deleted {
+				t.Fatalf("dropped the copy before the source took its deletes: %v", calls)
+			}
+			last := cluster.readonlyReqs[len(cluster.readonlyReqs)-1]
+			if !last.CanDelete || !last.Persist {
+				t.Errorf("the source did not take deletes under a persisted mark: %+v", cluster.readonlyReqs)
+			}
+		})
+	}
+}
+
+func TestLiveMoveVolumeAbortKeepsACopyWhoseDeletesTheSourceRefuses(t *testing.T) {
+	for name, refuse := range map[string]func(*fakeCluster){
+		"the batch fails":     func(c *fakeCluster) { c.errs["src:8080 BatchDelete"] = errors.New("source unreachable") },
+		"a delete is refused": func(c *fakeCluster) { c.batchDeleteStatus[string(srcAddr)] = http.StatusInternalServerError },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster := copyOnAnotherDisk(withEntries(), withEntries(idxEntry{2, 392, int32(types.TombstoneFileSize)}))
+			refuse(cluster)
+			err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
+			if !errors.Is(err, ErrSourceKeptReadonly) || !strings.Contains(err.Error(), "apply the copy's") {
+				t.Fatalf("expected both copies kept, got: %v", err)
+			}
+			if callIndex(cluster.callList(), "dst:8080 VolumeDelete") >= 0 {
+				t.Fatalf("dropped a copy whose deletes the source did not take: %v", cluster.callList())
 			}
 		})
 	}

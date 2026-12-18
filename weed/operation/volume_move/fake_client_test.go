@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -50,23 +51,29 @@ type fakeCluster struct {
 
 	copyReqs     []*volume_server_pb.VolumeCopyRequest
 	readonlyReqs []*volume_server_pb.VolumeMarkReadonlyRequest
-	deleteReqs   []*volume_server_pb.VolumeDeleteRequest
-	ecCopyReqs   []*volume_server_pb.VolumeEcShardsCopyRequest
+	// batchDeleteReqs are the BatchDelete requests, and batchDeleteStatus the
+	// status each server answers every file with (default 202).
+	batchDeleteReqs   map[string][]*volume_server_pb.BatchDeleteRequest
+	batchDeleteStatus map[string]int32
+	deleteReqs        []*volume_server_pb.VolumeDeleteRequest
+	ecCopyReqs        []*volume_server_pb.VolumeEcShardsCopyRequest
 	// wrongTypeDisk is a disk of each server that refuses typed EC copies.
 	wrongTypeDisk map[string]uint32
 }
 
 func newFakeCluster() *fakeCluster {
 	return &fakeCluster{
-		errs:           make(map[string]error),
-		readonly:       make(map[string]bool),
-		status:         make(map[string]*volume_server_pb.ReadVolumeFileStatusResponse),
-		statusFailures: make(map[string]int),
-		statusSeq:      make(map[string][]*volume_server_pb.ReadVolumeFileStatusResponse),
-		ecShards:       make(map[string][]*volume_server_pb.EcShardInfo),
-		index:          make(map[string][]byte),
-		indexRevision:  make(map[string]uint32),
-		needleMeta:     make(map[string]map[uint64]*volume_server_pb.ReadNeedleMetaResponse),
+		errs:              make(map[string]error),
+		readonly:          make(map[string]bool),
+		status:            make(map[string]*volume_server_pb.ReadVolumeFileStatusResponse),
+		statusFailures:    make(map[string]int),
+		statusSeq:         make(map[string][]*volume_server_pb.ReadVolumeFileStatusResponse),
+		ecShards:          make(map[string][]*volume_server_pb.EcShardInfo),
+		index:             make(map[string][]byte),
+		indexRevision:     make(map[string]uint32),
+		batchDeleteReqs:   make(map[string][]*volume_server_pb.BatchDeleteRequest),
+		batchDeleteStatus: make(map[string]int32),
+		needleMeta:        make(map[string]map[uint64]*volume_server_pb.ReadNeedleMetaResponse),
 	}
 }
 
@@ -250,6 +257,24 @@ func (f *fakeClient) CopyFile(ctx context.Context, req *volume_server_pb.CopyFil
 		return nil, status.Error(codes.Unknown, fmt.Sprintf("volume %d is compacted", req.VolumeId))
 	}
 	return &fakeFileStream{resps: []*volume_server_pb.CopyFileResponse{{FileContent: data}}}, nil
+}
+
+func (f *fakeClient) BatchDelete(ctx context.Context, req *volume_server_pb.BatchDeleteRequest, opts ...grpc.CallOption) (*volume_server_pb.BatchDeleteResponse, error) {
+	if err := f.cluster.record(f.addr, "BatchDelete"); err != nil {
+		return nil, err
+	}
+	f.cluster.mu.Lock()
+	defer f.cluster.mu.Unlock()
+	f.cluster.batchDeleteReqs[f.addr] = append(f.cluster.batchDeleteReqs[f.addr], req)
+	code := f.cluster.batchDeleteStatus[f.addr]
+	if code == 0 {
+		code = http.StatusAccepted
+	}
+	resp := &volume_server_pb.BatchDeleteResponse{}
+	for _, fileId := range req.FileIds {
+		resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{FileId: fileId, Status: code})
+	}
+	return resp, nil
 }
 
 func (f *fakeClient) ReadNeedleMeta(ctx context.Context, req *volume_server_pb.ReadNeedleMetaRequest, opts ...grpc.CallOption) (*volume_server_pb.ReadNeedleMetaResponse, error) {
