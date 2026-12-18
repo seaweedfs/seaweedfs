@@ -118,15 +118,31 @@ func isLevelDbFresh(dbFileName string, indexFile *os.File) bool {
 }
 
 func generateLevelDbFile(dbFileName string, indexFile *os.File) (err error) {
-	// A stale database may belong to a different compaction generation. Its
-	// watermark and keys absent from the current index cannot be reused.
-	if err = os.RemoveAll(dbFileName); err != nil {
-		return err
-	}
-	db, err := leveldb.OpenFile(dbFileName, nil)
+	stat, err := indexFile.Stat()
 	if err != nil {
 		return err
 	}
+	var watermark uint64
+	db, openErr := leveldb.OpenFile(dbFileName, &opt.Options{ErrorIfMissing: true})
+	if openErr == nil {
+		watermark = getWatermark(db)
+	}
+	// Compare in entries, not bytes: watermark*NeedleMapEntrySize can overflow
+	// uint64 for a corrupted watermark and wrap past the size check.
+	if watermark == 0 || watermark > uint64(stat.Size())/NeedleMapEntrySize {
+		// Replaying over the old database would keep keys the index lacks.
+		if openErr == nil {
+			db.Close()
+		}
+		if err = os.RemoveAll(dbFileName); err != nil {
+			return err
+		}
+		if db, err = leveldb.OpenFile(dbFileName, nil); err != nil {
+			return err
+		}
+		watermark = 0
+	}
+	glog.V(1).Infof("generateLevelDbFile %s, watermark %d, idx size %d", dbFileName, watermark, stat.Size())
 	defer func() {
 		if closeErr := db.Close(); err == nil {
 			err = closeErr
@@ -139,7 +155,7 @@ func generateLevelDbFile(dbFileName string, indexFile *os.File) (err error) {
 			}
 		}
 	}()
-	return idx.WalkIndexFile(indexFile, 0, func(key NeedleId, offset Offset, size Size) error {
+	return idx.WalkIndexFile(indexFile, watermark, func(key NeedleId, offset Offset, size Size) error {
 		if !offset.IsZero() && !size.IsDeleted() {
 			return levelDbWrite(db, key, offset, size, false, 0)
 		}

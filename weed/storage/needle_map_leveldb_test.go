@@ -75,7 +75,7 @@ func TestGenerateLevelDbFileStaleWatermarkRebuilds(t *testing.T) {
 }
 
 func TestGenerateLevelDbFileReplacesPreviousGeneration(t *testing.T) {
-	for _, watermark := range []uint64{0, watermarkBatchSize} {
+	for _, watermark := range []uint64{0, 2 * watermarkBatchSize} {
 		t.Run(fmt.Sprint(watermark), func(t *testing.T) {
 			dir := t.TempDir()
 			indexFile, err := os.Create(filepath.Join(dir, "1.idx"))
@@ -122,6 +122,46 @@ func TestGenerateLevelDbFileReplacesPreviousGeneration(t *testing.T) {
 				t.Fatalf("dropped key survived rebuild: %v", got)
 			}
 		})
+	}
+}
+
+func TestGenerateLevelDbFileReplaysFromWatermark(t *testing.T) {
+	dir := t.TempDir()
+	indexFile, err := os.Create(filepath.Join(dir, "1.idx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexFile.Close()
+	for i := uint64(1); i <= watermarkBatchSize+1; i++ {
+		if _, err := indexFile.Write(needle_map.ToBytes(types.NeedleId(i), types.ToOffset(int64(i*1024)), 512)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dbPath := filepath.Join(dir, "1.ldb")
+	db, err := leveldb.OpenFile(dbPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// an offset the index does not have shows whether row 1 was replayed
+	if err := levelDbWrite(db, 1, types.ToOffset(8192), 512, true, watermarkBatchSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := generateLevelDbFile(dbPath, indexFile); err != nil {
+		t.Fatal(err)
+	}
+	if db, err = leveldb.OpenFile(dbPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	m := &LevelDbNeedleMap{db: db}
+	if got, ok := m.Get(1); !ok || got.Offset != types.ToOffset(8192) {
+		t.Fatalf("row below the watermark was replayed: %v, found=%t", got, ok)
+	}
+	if _, ok := m.Get(watermarkBatchSize + 1); !ok {
+		t.Fatal("row past the watermark was not replayed")
 	}
 }
 
