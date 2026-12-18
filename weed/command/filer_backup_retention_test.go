@@ -10,8 +10,8 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
-	"github.com/seaweedfs/seaweedfs/weed/replication/sink/filersink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/localsink"
+	s3sink "github.com/seaweedfs/seaweedfs/weed/replication/sink/s3sink"
 )
 
 func makeDateDirs(t *testing.T, dir string, now time.Time, fromDaysAgo, toDaysAgo int) {
@@ -54,7 +54,9 @@ func TestPurgeExpiredIncrementalBackupsLocal(t *testing.T) {
 	}
 
 	local := &localsink.LocalSink{Dir: dir}
-	purgeExpiredIncrementalBackups(local, dir, 20, now)
+	if !purgeExpiredIncrementalBackups(local, dir, 20, now) {
+		t.Fatal("local retention should continue on the next pass")
+	}
 
 	var want []string
 	// retentionDays=20 keeps 2026-11-27 .. 2026-12-16
@@ -106,13 +108,16 @@ func (r *recordingSink) DeleteEntry(key string, isDirectory, deleteIncludeChunks
 	return nil
 }
 
-func TestPurgeExpiredIncrementalBackupsOtherSinkKey(t *testing.T) {
-	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.Local)
-	rec := &recordingSink{ReplicationSink: &filersink.FilerSink{}}
-	purgeExpiredIncrementalBackups(rec, "/backup", 20, now)
-	want := []string{"/backup/2026-11-26"}
-	if !reflect.DeepEqual(rec.deleted, want) {
-		t.Fatalf("deleted keys got %v, want %v", rec.deleted, want)
+func TestPurgeExpiredIncrementalBackupsUnsupportedSink(t *testing.T) {
+	rec := &recordingSink{ReplicationSink: &s3sink.S3Sink{}}
+	if purgeExpiredIncrementalBackups(rec, "/backup", 20, time.Now()) {
+		t.Fatal("reported retention support for a sink without recursive cleanup")
+	}
+	if purgeExpiredIncrementalBackups(&s3sink.S3Sink{}, "/backup", 20, time.Now()) {
+		t.Fatal("reported retention support for S3")
+	}
+	if len(rec.deleted) != 0 {
+		t.Fatalf("retention tried to delete directory markers: %v", rec.deleted)
 	}
 }
 
