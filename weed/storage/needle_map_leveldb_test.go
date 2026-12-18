@@ -554,6 +554,64 @@ func TestLevelDbNeedleMapRefusesUndroppableCounters(t *testing.T) {
 	}
 }
 
+// A row the .idx has and the database missed must be replayed on the next open,
+// even after later writes succeeded and crossed a watermark.
+func TestLevelDbNeedleMapReplaysRowItFailedToStore(t *testing.T) {
+	for _, crash := range []bool{false, true} {
+		for _, deleted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("crash=%t deleted=%t", crash, deleted), func(t *testing.T) {
+				dir := t.TempDir()
+				m := openLevelDbMapForTest(t, dir)
+				if err := m.Put(1, types.ToOffset(1024), 100); err != nil {
+					t.Fatal(err)
+				}
+				reopen := func(opts *opt.Options) {
+					t.Helper()
+					if err := m.db.Close(); err != nil {
+						t.Fatal(err)
+					}
+					var err error
+					if m.db, err = leveldb.OpenFile(m.dbFileName, opts); err != nil {
+						t.Fatal(err)
+					}
+				}
+				reopen(&opt.Options{ReadOnly: true})
+				var err error
+				if deleted {
+					err = m.Delete(1, types.ToOffset(2048))
+				} else {
+					err = m.Put(1, types.ToOffset(2048), 100)
+				}
+				if err == nil {
+					t.Fatal("write to a read-only database succeeded")
+				}
+				reopen(nil)
+				for i := uint64(2); i <= watermarkBatchSize+1; i++ {
+					if err := m.Put(types.NeedleId(i), types.ToOffset(int64(i*4096)), 100); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if crash {
+					m.db.Close()
+					m.indexFile.Close()
+				} else {
+					m.Close()
+				}
+
+				m = openLevelDbMapForTest(t, dir)
+				defer m.Close()
+				got, ok := m.Get(1)
+				if deleted && ok && !got.Size.IsDeleted() {
+					t.Fatalf("deleted needle is back: %v", got)
+				}
+				if !deleted && (!ok || got.Offset != types.ToOffset(2048)) {
+					t.Fatalf("needle 1 = %v, found=%t, want the offset in the .idx", got, ok)
+				}
+			})
+		}
+	}
+}
+
 // Counters saved on close must not be trusted once .idx has changed since, and
 // a crash (no close) must not leave earlier counters to be picked up.
 func TestLevelDbNeedleMapSavedCountersInvalidated(t *testing.T) {

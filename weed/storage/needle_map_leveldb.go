@@ -181,13 +181,23 @@ func (m *LevelDbNeedleMap) Put(key NeedleId, offset Offset, size Size) error {
 	m.logPut(key, oldSize, size)
 	m.MaybeSetMaxNeedleEnd(offset, size, m.version)
 	m.recordCount++
-	if m.recordCount%watermarkBatchSize != 0 {
+	if m.recordCount%watermarkBatchSize != 0 || m.metricStale {
 		watermark = 0
 	} else {
 		watermark = (m.recordCount / watermarkBatchSize) * watermarkBatchSize
 		glog.V(1).Infof("put cnt:%d for %s,watermark: %d", m.recordCount, m.dbFileName, watermark)
 	}
-	return levelDbWrite(m.db, key, offset, size, watermark != 0, watermark)
+	return m.storeRow(key, offset, size, watermark)
+}
+
+// A row that only reached the .idx must be replayed on the next open: save no
+// counters that skip the replay, and no watermark past the row.
+func (m *LevelDbNeedleMap) storeRow(key NeedleId, offset Offset, size Size, watermark uint64) error {
+	err := levelDbWrite(m.db, key, offset, size, watermark != 0, watermark)
+	if err != nil {
+		m.metricStale = true
+	}
+	return err
 }
 
 func (m *LevelDbNeedleMap) truncateIndex(offset int64) error {
@@ -320,12 +330,12 @@ func (m *LevelDbNeedleMap) Delete(key NeedleId, offset Offset) error {
 	}
 	m.logDelete(oldNeedle.Size)
 	m.recordCount++
-	if m.recordCount%watermarkBatchSize != 0 {
+	if m.recordCount%watermarkBatchSize != 0 || m.metricStale {
 		watermark = 0
 	} else {
 		watermark = (m.recordCount / watermarkBatchSize) * watermarkBatchSize
 	}
-	return levelDbWrite(m.db, key, oldNeedle.Offset, -oldNeedle.Size, watermark != 0, watermark)
+	return m.storeRow(key, oldNeedle.Offset, -oldNeedle.Size, watermark)
 }
 
 func (m *LevelDbNeedleMap) Close() {
