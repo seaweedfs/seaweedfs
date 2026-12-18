@@ -166,12 +166,16 @@ func TestWALFaultFatalDeadlineClosesTransportWithoutReply(t *testing.T) {
 	}
 	_ = sigW.Close()
 	_ = errW.Close()
-	exited := make(chan error, 1)
-	var exitAt atomic.Int64
+	// The exit is stamped with time.Now() as is (a monotonic reading), and
+	// travels with the result: every elapsed time below is monotonic.
+	type childExit struct {
+		err error
+		at  time.Time
+	}
+	exited := make(chan childExit, 1)
 	go func() {
 		err := cmd.Wait()
-		exitAt.Store(time.Now().UnixNano())
-		exited <- err
+		exited <- childExit{err: err, at: time.Now()}
 	}()
 	defer func() {
 		if cmd.ProcessState == nil {
@@ -297,25 +301,25 @@ func TestWALFaultFatalDeadlineClosesTransportWithoutReply(t *testing.T) {
 			case err == nil:
 				t.Errorf("session %d received %s (status 0x%02x) before the process exit: a completion with no durable marker", i+1, iscsi.OpcodeName(pdu.Opcode()), pdu.SCSIStatusByte())
 			case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.ECONNRESET):
+				// the transport closed with no PDU: the expected end
 			default:
-				var ne net.Error
-				if errors.As(err, &ne) && ne.Timeout() {
-					t.Errorf("session %d: no transport close before the read deadline", i+1)
-				}
+				// Only EOF or a reset is the transport loss; a timeout or any
+				// other read error is not.
+				t.Errorf("session %d: the read ended with %v, not EOF or a reset", i+1, err)
 			}
 		}(i, s)
 	}
-	werr, err := waits.Recv(ctx, "the child exits", exited)
+	ce, err := waits.Recv(ctx, "the child exits", exited)
 	if err != nil {
 		t.Fatal(err)
 	}
+	werr := ce.err
 	wg.Wait()
 	var ee *exec.ExitError
 	if !errors.As(werr, &ee) || ee.ExitCode() != fatalExitCode {
 		t.Fatalf("child exit: %v; want status %d (the hard exit)\nstdout:\n%s", werr, fatalExitCode, stdout.String())
 	}
-	exit := time.Unix(0, exitAt.Load())
-	sinceLatch := exit.Sub(latch.at)
+	sinceLatch := ce.at.Sub(latch.at)
 	t.Logf("timings from the latch signal: follower waiting +%v, child exit +%v, session closes +%v/+%v (deadline %v, allowance %v)",
 		follower.at.Sub(latch.at), sinceLatch, closedAt[0].Sub(latch.at), closedAt[1].Sub(latch.at), fatalDeadline, fatalAllowance)
 	if sinceLatch > fatalDeadline+fatalAllowance {
@@ -323,6 +327,15 @@ func TestWALFaultFatalDeadlineClosesTransportWithoutReply(t *testing.T) {
 	}
 	if sinceLatch < fatalDeadline-500*time.Millisecond {
 		t.Fatalf("the child exited %v after the latch, before the %v deadline (an early exit is not the hard exit)", sinceLatch, fatalDeadline)
+	}
+	// Each socket's close is bounded by the same fatal budget (monotonic).
+	for i, at := range closedAt {
+		if at.IsZero() {
+			t.Fatalf("session %d: no close was observed", i+1)
+		}
+		if d := at.Sub(latch.at); d > fatalDeadline+fatalAllowance {
+			t.Fatalf("session %d closed %v after the latch; want within %v + %v", i+1, d, fatalDeadline, fatalAllowance)
+		}
 	}
 }
 
