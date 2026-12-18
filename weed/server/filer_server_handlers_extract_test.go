@@ -380,6 +380,7 @@ func TestExtractedMemberReclaimsMergedChunks(t *testing.T) {
 	}{
 		{name: "saved"},
 		{name: "refused", err: errors.New("injected metadata failure")},
+		{name: "failed after commit", err: errors.New("injected metadata failure"), committed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()

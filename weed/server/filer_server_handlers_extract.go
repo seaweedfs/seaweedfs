@@ -344,7 +344,8 @@ func (fs *FilerServer) saveExtractedEntry(ctx context.Context, destPath string, 
 		Chunks:  mergedChunks,
 	}
 	if err := fs.createExtractedEntry(ctx, entry, so); err != nil {
-		fs.filer.DeleteUncommittedChunks(ctx, mergedChunks)
+		// The store can return an error after committing the entry.
+		fs.filer.DeleteUncommittedChunks(ctx, fs.uploadedChunksNotReferenced(ctx, entry.FullPath, mergedChunks))
 		return nil, err
 	}
 	return &FilerPostResult{Name: fileName, Size: chunkOffset}, nil
