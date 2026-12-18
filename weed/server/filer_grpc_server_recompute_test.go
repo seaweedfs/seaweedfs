@@ -271,16 +271,18 @@ func TestRecomputeLatestClearsChosenDemoteStamp(t *testing.T) {
 
 // A version another writer holds is not rewritten inside the transaction with
 // the entry read there. The returned retry waits for that writer, then clears
-// the promoted version's stamp, keeping the writer's update, while the pointer
-// still names it.
+// the promoted version's stamp, keeping the writer's update. Once the version is
+// replaced meanwhile, only a stamp from before the promotion is cleared.
 func TestRecomputeLatestClearsLockedChosenVersionAfterUnlock(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		movePointer bool
+		laterStamp  string
 		wantStamp   string
 	}{
 		{name: "still current", wantStamp: ""},
-		{name: "replaced meanwhile", movePointer: true, wantStamp: "5"},
+		{name: "replaced meanwhile", movePointer: true, wantStamp: ""},
+		{name: "replaced and stamped", movePointer: true, laterStamp: "1500", wantStamp: "1500"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newRenameTestStore()
@@ -323,6 +325,9 @@ func TestRecomputeLatestClearsLockedChosenVersionAfterUnlock(t *testing.T) {
 			if tc.movePointer {
 				movePointer(t, store, "v_300")
 			}
+			if tc.laterStamp != "" {
+				stampTestVersion(t, store, "/buckets/b/obj.versions/v_100", tc.laterStamp)
+			}
 			runRetryAfterRelease(t, retry, release)
 
 			got := findTestEntry(t, store, "/buckets/b/obj.versions/v_100")
@@ -337,17 +342,20 @@ func TestRecomputeLatestClearsLockedChosenVersionAfterUnlock(t *testing.T) {
 }
 
 // The displaced version is likewise stamped after the holder releases it, so a
-// stale stamp it carries cannot stand for the new noncurrent period, unless it
-// became current again meanwhile.
+// stale stamp it carries cannot stand for the new noncurrent period. Once the
+// pointer has moved on, a stamp from before this move is dropped, and a newer
+// one from a later demotion stays.
 func TestRecomputeLatestStampsLockedPriorVersionAfterUnlock(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		pointerTo string
-		wantStamp string
+		name       string
+		pointerTo  string
+		laterStamp string
+		wantStamp  string
 	}{
 		{name: "still noncurrent", wantStamp: "999"},
-		{name: "current again", pointerTo: "v_100", wantStamp: "5"},
-		{name: "demoted again", pointerTo: "v_300", wantStamp: "5"},
+		{name: "current again", pointerTo: "v_100", wantStamp: ""},
+		{name: "pointer moved on", pointerTo: "v_300", wantStamp: ""},
+		{name: "demoted again", pointerTo: "v_300", laterStamp: "1500", wantStamp: "1500"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newRenameTestStore()
@@ -388,6 +396,9 @@ func TestRecomputeLatestStampsLockedPriorVersionAfterUnlock(t *testing.T) {
 			if tc.pointerTo != "" {
 				movePointer(t, store, tc.pointerTo)
 			}
+			if tc.laterStamp != "" {
+				stampTestVersion(t, store, "/buckets/b/obj.versions/v_100", tc.laterStamp)
+			}
 			runRetryAfterRelease(t, retry, release)
 
 			got := findTestEntry(t, store, "/buckets/b/obj.versions/v_100")
@@ -422,11 +433,22 @@ func findTestEntry(t *testing.T, store *renameTestStore, path util.FullPath) *fi
 
 func holderWritesTag(t *testing.T, store *renameTestStore, path util.FullPath) {
 	t.Helper()
+	setTestExtended(t, store, path, "tag", "held")
+}
+
+// stampTestVersion stands for a later demotion stamping the version.
+func stampTestVersion(t *testing.T, store *renameTestStore, path util.FullPath, stamp string) {
+	t.Helper()
+	setTestExtended(t, store, path, "noncurrent-since", stamp)
+}
+
+func setTestExtended(t *testing.T, store *renameTestStore, path util.FullPath, key, value string) {
+	t.Helper()
 	entry := findTestEntry(t, store, path).ShallowClone()
 	entry.Extended = maps.Clone(entry.Extended)
-	entry.Extended["tag"] = []byte("held")
+	entry.Extended[key] = []byte(value)
 	if err := store.UpdateEntry(context.Background(), entry); err != nil {
-		t.Fatalf("holder update: %v", err)
+		t.Fatalf("update %s %s: %v", path, key, err)
 	}
 }
 

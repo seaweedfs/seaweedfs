@@ -1536,8 +1536,10 @@ func (fs *FilerServer) tryLockEntry(intention string, path util.FullPath) (unloc
 // value is nil, under the version's entry lock so a concurrent writer of that
 // version is not overwritten. The transaction's locks are held here, so the lock
 // is only tried; when a writer holds it, the returned func waits for it after
-// the transaction unlocks and applies the change only while the pointer still
-// names latest, the version this transaction made current.
+// the transaction unlocks and applies the change while the pointer still names
+// latest, the version this transaction made current. Once the pointer has moved
+// on, it only drops a stamp older than this transaction, which predates the
+// version's latest move; lifecycle then ages the version from its successor.
 func (fs *FilerServer) setDemoteStamp(ctx context.Context, pointerPath util.FullPath, rc *filer_pb.Recompute, name string, value []byte, latest string, fromOtherCluster bool, signatures []int32) (retry func(), err error) {
 	path := util.NewFullPath(rc.ScanDir, name)
 	if unlock, acquired := fs.tryLockEntry("RecomputeLatest", path); acquired {
@@ -1553,12 +1555,26 @@ func (fs *FilerServer) setDemoteStamp(ctx context.Context, pointerPath util.Full
 			return
 		}
 		if string(pointer.Extended[rc.NameToKey]) != latest {
-			return
+			entry, err := fs.filer.FindEntry(ctx, path)
+			if err != nil || !demoteStampBefore(entry.Extended[rc.DemoteKey], rc.DemoteValue) {
+				return
+			}
+			value = nil
 		}
 		if err := fs.patchDemoteStamp(ctx, path, rc.DemoteKey, value, fromOtherCluster, signatures); err != nil {
 			glog.WarningfCtx(ctx, "recompute %s: update %s on %s: %v", pointerPath, rc.DemoteKey, path, err)
 		}
 	}, nil
+}
+
+// demoteStampBefore reports whether stamp is an earlier decimal timestamp than ref.
+func demoteStampBefore(stamp, ref []byte) bool {
+	s, err := strconv.ParseInt(string(stamp), 10, 64)
+	if err != nil {
+		return false
+	}
+	r, err := strconv.ParseInt(string(ref), 10, 64)
+	return err == nil && s < r
 }
 
 func (fs *FilerServer) patchDemoteStamp(ctx context.Context, path util.FullPath, key string, value []byte, fromOtherCluster bool, signatures []int32) error {
