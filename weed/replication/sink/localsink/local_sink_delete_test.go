@@ -227,3 +227,30 @@ func TestRedeliveredRenamePreservesNewerLocalFile(t *testing.T) {
 		})
 	}
 }
+
+func TestIncrementalRenameWritesDatedVersion(t *testing.T) {
+	// Tomorrow's live file belongs to a different directory. Today's
+	// rename must still replace today's earlier copy.
+	src := &liveSourceFiler{live: stampedEntry("new", 200, 86410, false)}
+	dst := &LocalSink{Dir: t.TempDir(), isIncremental: true}
+	dst.SetSourceFiler(startLiveSourceFiler(t, src))
+	key := filepath.Join(dst.Dir, "1970-01-01", "new")
+	if err := os.MkdirAll(filepath.Dir(key), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(key, []byte("v0"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	renamed := stampedEntry("new", 100, 10, false)
+	renamed.Content = []byte("v1")
+	renamed.Attributes.FileSize = uint64(len(renamed.Content))
+	if err := sink.CreateRenameTarget(dst, key, "/src/new", renamed, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(key); err != nil || string(got) != "v1" {
+		t.Fatalf("dated target = %q, %v, want v1", got, err)
+	}
+	if n := src.lookups.Load(); n != 0 {
+		t.Fatalf("incremental rename made %d live lookups", n)
+	}
+}

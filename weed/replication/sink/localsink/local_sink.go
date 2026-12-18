@@ -253,7 +253,8 @@ func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renam
 
 	// A redelivered rename may follow a successful write at the new name.
 	// Only check existing targets, before resolving potentially stale chunks.
-	if renameSource != "" && localsink.filerSource != nil {
+	// A newer live version may belong to a different incremental date.
+	if renameSource != "" && !localsink.isIncremental && localsink.filerSource != nil {
 		if info, statErr := root.Lstat(shortFileName); statErr == nil && info.Mode().IsRegular() {
 			if newer, err := localsink.sourceNewer(renameSource, entry, 0); err != nil || newer {
 				return err
