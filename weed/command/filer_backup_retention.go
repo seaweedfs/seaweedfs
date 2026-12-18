@@ -30,7 +30,10 @@ func startIncrementalBackupRetention(dataSink sink.ReplicationSink, targetPath s
 	incrementalBackupRetentionOnce.Do(func() {
 		go func() {
 			for {
-				purgeExpiredIncrementalBackups(dataSink, targetPath, retentionDays, time.Now())
+				if !purgeExpiredIncrementalBackups(dataSink, targetPath, retentionDays, time.Now()) {
+					glog.Warningf("filer.backup: -retentionDays is unsupported for sink %s, skipping cleanup", dataSink.GetName())
+					return
+				}
 				time.Sleep(incrementalBackupRetentionInterval)
 			}
 		}()
@@ -39,7 +42,7 @@ func startIncrementalBackupRetention(dataSink sink.ReplicationSink, targetPath s
 
 // purgeExpiredIncrementalBackups removes incremental backup date directories
 // (named YYYY-MM-DD after the file modification date) that are older than the
-// retention window.
+// retention window. It returns false if the sink cannot purge date directories.
 //
 // retentionDays = N keeps the N most recent days including today: a directory
 // dated D is expired when D <= today - N days. With N = 20 and today
@@ -48,31 +51,23 @@ func startIncrementalBackupRetention(dataSink sink.ReplicationSink, targetPath s
 // code aimed at (it deleted the directory dated exactly N days ago), but it
 // removes every expired directory, not just that single one, so directories
 // left behind by restarts, downtime or earlier failed cleanups are caught up.
-func purgeExpiredIncrementalBackups(dataSink sink.ReplicationSink, targetPath string, retentionDays int, now time.Time) {
+func purgeExpiredIncrementalBackups(dataSink sink.ReplicationSink, targetPath string, retentionDays int, now time.Time) (supported bool) {
 	if retentionDays <= 0 {
-		return
+		return true
 	}
 	cutoff := now.AddDate(0, 0, -retentionDays).Format(incrementalBackupDateLayout)
 
 	switch s := dataSink.(type) {
 	case *localsink.LocalSink, *localsink.LocalIncSink:
 		purgeExpiredLocalDateDirs(targetPath, cutoff)
-		return
 	case *filersink.FilerSink:
 		purgeExpiredFilerDateDirs(s, targetPath, cutoff)
-		return
+	default:
+		// A directory delete on an object sink may succeed without removing
+		// any objects under the date prefix (e.g. S3 ignores directories).
+		return false
 	}
-
-	// Other sinks cannot be listed through the ReplicationSink interface, so
-	// only the directory that expires today is removed, as before. Unlike
-	// before, the key is the date directory itself instead of targetPath
-	// joined twice.
-	key := util.Join(targetPath, cutoff)
-	if err := dataSink.DeleteEntry(key, true, true, nil); err != nil {
-		glog.Warningf("incremental backup delete directory %s: %v", key, err)
-		return
-	}
-	glog.V(0).Infof("incremental backup delete directory:%s", key)
+	return true
 }
 
 // purgeExpiredLocalDateDirs removes every date directory in dir whose name is a
