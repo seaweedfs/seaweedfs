@@ -291,6 +291,16 @@ func (v *Volume) CommitCompact() error {
 	if err := v.checkCompactFiles(); err != nil {
 		return err
 	}
+	// The swap drops these too, but failing there leaves the volume closed. A
+	// live LevelDB map still needs its .ldb.
+	if _, live := v.nm.(*LevelDbNeedleMap); !live {
+		if err := os.RemoveAll(v.FileName(".ldb")); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(v.FileName(".rdb")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if compactErr := v.makeupDiff(v.FileName(".cpd"), v.FileName(".cpx"), v.FileName(".dat"), v.FileName(".idx")); compactErr != nil {
 		glog.V(0).Infof("makeupDiff in CommitCompact volume %d failed %v", v.Id, compactErr)
 		if v.tmpNm != nil {

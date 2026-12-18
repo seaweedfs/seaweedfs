@@ -75,6 +75,44 @@ func TestReconcileMarkerAfterBothRenamesDropsStaleIndexes(t *testing.T) {
 	}
 }
 
+func TestCommitCompactKeepsServingWhenStaleIndexStays(t *testing.T) {
+	for _, kind := range []NeedleMapKind{NeedleMapInMemory, NeedleMapLevelDb} {
+		dir := t.TempDir()
+		v, err := NewVolume(dir, dir, "", 1, kind, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Close()
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := v.CompactByIndex(nil); err != nil {
+			t.Fatal(err)
+		}
+		// a directory with a file in it cannot be unlinked
+		blocker := filepath.Join(v.FileName(".rdb"), "keep")
+		if err := os.MkdirAll(blocker, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := v.CommitCompact(); err == nil {
+			t.Fatal("commit ignored a stale index it could not remove")
+		}
+		mustNotExist(t, v.FileName(".cpc"))
+		if _, err := v.readNeedle(&needle.Needle{Id: 1}, nil, nil); err != nil {
+			t.Fatalf("volume stopped serving: %v", err)
+		}
+		if err := os.RemoveAll(v.FileName(".rdb")); err != nil {
+			t.Fatal(err)
+		}
+		if err := v.CommitCompact(); err != nil {
+			t.Fatalf("retry: %v", err)
+		}
+		if _, err := v.readNeedle(&needle.Needle{Id: 1}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestReconcileRollBackRemovesCompactionDatabase(t *testing.T) {
 	for _, withCopy := range []bool{false, true} {
 		dir := t.TempDir()

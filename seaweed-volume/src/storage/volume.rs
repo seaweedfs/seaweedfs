@@ -6497,6 +6497,13 @@ impl Volume {
         let _status_hold = self.hold_status_for_commit();
         // A duplicate commit must fail before it closes the live files.
         self.check_compact_files()?;
+        // The swap drops these too, but failing there leaves the volume closed.
+        // A live redb map still needs its .rdb.
+        let redb_live = matches!(self.io.read().unwrap().nm, Some(NeedleMap::Redb(_)));
+        if !redb_live {
+            ignore_not_found(fs::remove_file(self.file_name(".rdb")))?;
+        }
+        ignore_not_found(fs::remove_dir_all(self.file_name(".ldb")))?;
         if let Err(e) = self.makeup_diff() {
             warn!("makeup_diff failed: {}", e);
             // Match Go: clean up .cpd/.cpx on makeup_diff failure
@@ -14961,6 +14968,33 @@ mod tests {
         for ext in [".dat", ".idx"] {
             assert!(Path::new(&v.file_name(ext)).exists(), "{} removed", ext);
         }
+    }
+
+    #[test]
+    fn test_commit_compact_keeps_serving_when_stale_index_stays() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut v = make_test_volume(dir);
+        write_test_needle(&mut v, 1, b"data");
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        // a directory cannot be unlinked as a file
+        fs::create_dir(v.file_name(".rdb")).unwrap();
+
+        assert!(v.commit_compact().is_err());
+        assert!(!Path::new(&v.file_name(".cpc")).exists());
+        let read = |v: &Volume| {
+            let mut n = Needle {
+                id: NeedleId(1),
+                ..Needle::default()
+            };
+            v.read_needle(&mut n).unwrap();
+            n.data
+        };
+        assert_eq!(read(&v), b"data");
+
+        fs::remove_dir(v.file_name(".rdb")).unwrap();
+        v.commit_compact().unwrap();
+        assert_eq!(read(&v), b"data");
     }
 
     /// With no .cpc marker, leftover .cpd/.cpx are an abandoned generation;
