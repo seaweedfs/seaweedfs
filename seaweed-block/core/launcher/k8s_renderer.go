@@ -117,8 +117,8 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 		if err != nil {
 			return nil, err
 		}
-		volumeMounts := []volumeMount{{Name: "state", MountPath: stateMountPath}, {Name: "locks", MountPath: durable.HostVolumeLockDir}}
-		volumes := []volume{stateVolume(cfg), lockVolume()}
+		volumeMounts := []volumeMount{{Name: "state", MountPath: stateMountPath}, {Name: "locks", MountPath: durable.HostVolumeLockDir}, {Name: "faults", MountPath: faultMarkerDir}}
+		volumes := []volume{stateVolume(cfg), lockVolume(), faultMarkerVolume()}
 		if cfg.MasterTLSSecretPrefix != "" {
 			secret, err := masterTLSSecretName(cfg.MasterTLSSecretPrefix, replica.ServerID)
 			if err != nil {
@@ -274,6 +274,7 @@ func blockVolumeArgs(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.B
 		"--data-addr=" + replica.DataAddr,
 		"--ctrl-addr=" + replica.CtrlAddr,
 		"--durable-root=" + rootArg,
+		"--fault-marker-dir=" + faultMarkerDir,
 		"--durable-impl=" + cfg.DurableImpl,
 		fmt.Sprintf("--durable-blocks=%d", plan.SizeBytes/4096),
 		"--durable-blocksize=4096",
@@ -414,6 +415,16 @@ func blockVolumeStatusPort(plan lifecycle.BlockVolumeWorkloadPlan, replica lifec
 // unless it needs privileges).
 const blockVolumeUID = "65532:65532"
 
+// faultMarkerDir is the node's WAL fault marker directory, on its root disk
+// (the blockvolume default; passed explicitly).
+const faultMarkerDir = "/var/lib/sw-block/faults"
+
+// faultMarkerVolume is the node's own fault marker directory: a marker must
+// outlive the pod, and a rescheduled holder on the node must find it.
+func faultMarkerVolume() volume {
+	return volume{Name: "faults", HostPath: &hostPath{Path: faultMarkerDir, Type: "DirectoryOrCreate"}}
+}
+
 // lockVolume is the node's host volume lock directory: one directory per
 // node, so a second process for a volume on that node is refused whichever
 // pod runs it.
@@ -433,6 +444,17 @@ func blockVolumeInitContainers(plan lifecycle.BlockVolumeWorkloadPlan, replica l
 		VolumeMounts: []volumeMount{{
 			Name:      "locks",
 			MountPath: durable.HostVolumeLockDir,
+		}},
+		SecurityContext: &containerSecurityContext{RunAsUser: int64Ptr(0)},
+	}, {
+		// The fault marker directory likewise (the kubelet creates it as root).
+		Name:    "fault-marker-permissions",
+		Image:   cfg.Image,
+		Command: []string{"/bin/sh", "-c"},
+		Args:    []string{fmt.Sprintf("chown %s %q && chmod 0700 %q", blockVolumeUID, faultMarkerDir, faultMarkerDir)},
+		VolumeMounts: []volumeMount{{
+			Name:      "faults",
+			MountPath: faultMarkerDir,
 		}},
 		SecurityContext: &containerSecurityContext{RunAsUser: int64Ptr(0)},
 	}}

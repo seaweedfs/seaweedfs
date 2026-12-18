@@ -126,7 +126,10 @@ type flags struct {
 	// --durable-blocks + --durable-blocksize are used on first-time
 	// storage create.
 	durableRoot string
-	durableImpl string // "" (auto) | "walstore" | "walstore-chunk"
+	// faultMarkerDir: the WAL fault markers and dirty marks, on another
+	// filesystem than the durable root (v1.1.5 option A).
+	faultMarkerDir string
+	durableImpl    string // "" (auto) | "walstore" | "walstore-chunk"
 	// --chunk-*: the SeaweedFS remote of --durable-impl=walstore-chunk.
 	chunk                                chunkFlags
 	durableBlocks                        uint
@@ -260,6 +263,7 @@ func parseFlagsWithOutput(args []string, readFile func(string) ([]byte, error), 
 	fs.IntVar(&f.ublkQueues, "ublk-queues", 0, "ublk hardware queues (one server thread each); 0 = default 1. Requires --ublk-device")
 	fs.IntVar(&f.ublkQueueDepth, "ublk-queue-depth", 0, "ublk in-flight requests per queue; 0 = default 64. Requires --ublk-device")
 	fs.StringVar(&f.durableRoot, "durable-root", "", "directory for persistent storage files; empty = memback (non-durable)")
+	fs.StringVar(&f.faultMarkerDir, "fault-marker-dir", "", "directory for the WAL fault markers and dirty marks (empty: /var/lib/sw-block/faults; created 0700 if missing; the start refuses one that cannot take a durable file); a WAL fsync error is recorded there before it is reported, and a store whose marker is there is not opened until an operator clears it")
 	fs.StringVar(&f.durableImpl, "durable-impl", "", "LogicalStorage impl: empty (default) = auto: an existing volume opens with its on-disk format (a walstore-chunk root needs the explicit walstore-chunk selector), a new volume is created as walstore; or walstore, or opt-in walstore-chunk (walstore published to SeaweedFS; proof of concept); ignored unless --durable-root is set")
 	registerHostLimitFlags(fs, &f.chunk.hostLimit)
 	chunkstore.RegisterSWFSFlags(fs, &f.chunk.filer, &f.chunk.path, &f.chunk.collection, &f.chunk.replication, &f.chunk.tls)
@@ -773,6 +777,8 @@ func runVolume(f flags, exits *processExit) int {
 			AuthorityWait:                 h.ReportAuthorityWait,
 			Impl:                          durable.ImplName(f.durableImpl),
 			StorageRoot:                   f.durableRoot,
+			FaultMarkerDir:                resolveFaultMarkerDir(f),
+			FailStop:                      exits.walFaultFailStop,
 			BlockSize:                     blockSize,
 			NumBlocks:                     blocks,
 			ChunkBlocks:                   durable.DefaultChunkBlocks,
@@ -994,6 +1000,19 @@ func runVolume(f flags, exits *processExit) int {
 		// once by a primary assignment; see openAndRecoverDurable.
 		outcome, evidence, sErr := openAndRecoverDurable(dp, h, f.volumeID, 10*time.Second)
 		chooseChunkStartupExit(exits, f, h, dp)
+		if outcome != durableStartupFatal {
+			// The open prepared the marker directory (a missing one is created;
+			// one that cannot take a durable file refused the open). Its device
+			// relative to the durable root is reported, never refused.
+			markerDev := storage.FaultMarkerDirDevice(resolveFaultMarkerDir(f), f.durableRoot)
+			if markerDev != storage.FaultMarkerDirDeviceSeparate {
+				fmt.Fprintf(os.Stderr, "blockvolume: warning: fault_marker_dir_device=%s marker_dir=%s durable_root=%s: on a shared device a device failure can also prevent the WAL fault marker; prefer another device (operator guide: Clearing a WAL fault)\n",
+					markerDev, resolveFaultMarkerDir(f), f.durableRoot)
+			}
+			if status != nil {
+				status.SetFaultMarkerDirDevice(markerDev)
+			}
+		}
 		switch outcome {
 		case durableStartupFatal:
 			return exits.storageStartupFailure(sErr, func() {
@@ -1838,4 +1857,21 @@ func replicaFloorPath(f flags) string {
 		return ""
 	}
 	return filepath.Join(f.durableRoot, f.volumeID+".replica-floor")
+}
+
+// defaultFaultMarkerDir is on the root filesystem; the shipped units, the
+// chart and the launcher pass it explicitly too.
+const defaultFaultMarkerDir = "/var/lib/sw-block/faults"
+
+// resolveFaultMarkerDir: an empty --fault-marker-dir is never "disabled".
+// With the test-only volume lock directory it is that
+// directory's faults/ (the marks stay on in tests), else the default.
+func resolveFaultMarkerDir(f flags) string {
+	switch {
+	case f.faultMarkerDir != "":
+		return f.faultMarkerDir
+	case f.volumeLockDirTestOnly != "":
+		return filepath.Join(f.volumeLockDirTestOnly, "faults")
+	}
+	return defaultFaultMarkerDir
 }

@@ -463,7 +463,13 @@ func TestChunkMapExtentsV3ProofStalePreparesStayBounded(t *testing.T) {
 // does not reuse its extents, and after a crash the reopen selects that
 // slot and its map validates. Mutant: treating that refusal like one before
 // slot I/O abandons the candidate and the preparer overwrites it.
-func TestChunkMapExtentsV3DurableButRefusedPublicationStaysPinned(t *testing.T) {
+// durableUnretiredMapStore publishes a map candidate whose destination slot
+// reaches disk while the publication is refused (the slot-sync or the
+// post-retirement seam fires), lets ten admitted preparers keep going, and
+// crashes. It returns the path, the candidate, the prior map generation and
+// the destination slot.
+func durableUnretiredMapStore(t *testing.T, afterRetire bool) (string, *chunkMapCandidateV3, uint64, slotIDV3) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "mapped")
 	s, err := createMappedWALStoreV3ForTest(path, 64, 4096, v3TestWAL, WModeStrict, 4)
 	if err != nil {
@@ -478,20 +484,31 @@ func TestChunkMapExtentsV3DurableButRefusedPublicationStaysPinned(t *testing.T) 
 	}
 	writeSynced(t, s, 9, 9)
 	cp := s.v3.pub.current().CheckpointLSN
+	priorGen := s.v3.pub.current().MapGeneration
 	prepared, err := s.prepareOwnedMapCheckpointV3(cp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	orig := s.v3.pub.io.fsync
-	s.v3.pub.io.fsync = func() error { // the slot reaches disk, then a fault latches
-		err := orig()
+	var dst slotIDV3
+	hits := 0
+	fault := func(d slotIDV3) error { // the slot is on disk, then a fault latches
+		hits++
+		dst = d
 		s.latchV3(os.ErrInvalid)
-		return err
+		return nil
+	}
+	if afterRetire {
+		s.v3.pub.testAfterRetireErr = func(d slotIDV3) error { _ = fault(d); return os.ErrInvalid }
+	} else {
+		s.v3.pub.testSlotSyncErr = fault
 	}
 	if _, err := s.v3.pub.publishMapV3(&s.mu, nil, prepared, nil); err == nil {
-		t.Fatal("a publication refused at its success boundary returned no error")
+		t.Fatal("a publication refused at its boundary returned no error")
 	}
-	s.v3.pub.io.fsync = orig
+	if hits != 1 {
+		t.Fatalf("the named boundary fired %d times, want 1", hits)
+	}
+	s.v3.pub.testSlotSyncErr, s.v3.pub.testAfterRetireErr = nil, nil
 	m := s.v3.ownedMap
 	for i := 0; i < 10; i++ { // an already admitted preparer keeps going
 		entries := s.v3.mapEntries.all()
@@ -501,14 +518,50 @@ func TestChunkMapExtentsV3DurableButRefusedPublicationStaysPinned(t *testing.T) 
 		}
 	}
 	crashRecoveryHardeningStore(t, s)
+	return path, prepared.candidate, priorGen, dst
+}
+
+// A destination that reached disk but whose intent was never retired, under
+// a current-boot intent: the same-boot reopen EXCLUDES it and selects the
+// other slot. The excluded candidate's
+// map pages stay intact (pinned: the admitted preparers did not reuse them)
+// until Recover's head publication lands in that slot.
+func TestChunkMapExtentsV3DurableButRefusedPublicationStaysPinned(t *testing.T) {
+	path, cand, priorGen, dst := durableUnretiredMapStore(t, false)
 	r, err := openWALStoreV3ForTest(path)
 	if err != nil {
-		t.Fatalf("reopen of the durable slot: %v", err)
+		t.Fatalf("reopen: %v", err)
 	}
 	r.DisableAutoFlushForRecoveryTest()
 	t.Cleanup(func() { crashRecoveryHardeningStore(t, r) })
-	if g := r.v3.pub.current().MapGeneration; g != prepared.candidate.generation {
-		t.Fatalf("reopen selected map generation %d, want the durable one %d", g, prepared.candidate.generation)
+	p := r.v3.pub
+	if g := p.current().MapGeneration; g != priorGen || p.curSlot == dst || !p.cellHeadPending {
+		t.Fatalf("reopen selected map generation %d in slot %d (head pending %v); want the prior %d, the destination %d excluded", g, p.curSlot, p.cellHeadPending, priorGen, dst)
+	}
+	if _, _, err := readChunkLSNMapV3(r.v3.ownedMap.fd, cand.descriptor(p.current()), 4); err != nil {
+		t.Fatalf("the excluded candidate's map pages were reused before its slot was republished: %v", err)
+	}
+	if _, err := r.Recover(); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if p.cellHeadPending || p.curSlot != dst {
+		t.Fatalf("Recover's head did not land in the excluded slot %d (cur %d, pending %v)", dst, p.curSlot, p.cellHeadPending)
+	}
+}
+
+// The positive twin: the intent was durably RETIRED and only the ack was
+// lost. The same-boot reopen selects the destination (the durable one).
+func TestChunkMapExtentsV3RetiredButUnackedPublicationIsSelected(t *testing.T) {
+	path, cand, _, dst := durableUnretiredMapStore(t, true)
+	r, err := openWALStoreV3ForTest(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	r.DisableAutoFlushForRecoveryTest()
+	t.Cleanup(func() { crashRecoveryHardeningStore(t, r) })
+	p := r.v3.pub
+	if g := p.current().MapGeneration; g != cand.generation || p.curSlot != dst || p.cellHeadPending {
+		t.Fatalf("reopen selected map generation %d in slot %d (head pending %v); want the durable %d in %d", g, p.curSlot, p.cellHeadPending, cand.generation, dst)
 	}
 }
 

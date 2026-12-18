@@ -188,7 +188,7 @@ func TestUpgradeChunkRecordCrashAfterTheFence(t *testing.T) {
 		if _, err := s.fd.ReadAt(raw, off); err != nil {
 			t.Fatal(err)
 		}
-		if d, err := decodeSlotV3(raw, nil); err != nil || d.ChunkStateFormat != 1 || d.LocalWorkEpoch != 7 {
+		if d, err := decodeSlotV3(raw, nil); err != nil || !chunkStateChunk(d.ChunkStateFormat) || d.LocalWorkEpoch != 7 {
 			t.Fatalf("slot %d not fenced before the header: %+v %v", off, d, err)
 		}
 	}

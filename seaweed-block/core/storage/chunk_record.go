@@ -332,5 +332,5 @@ func (s *WALStore) ChunkStateMarker() (marked bool, epoch uint64) {
 		return false, 0
 	}
 	d := s.v3.pub.current()
-	return d.ChunkStateFormat == 1, d.LocalWorkEpoch
+	return chunkStateChunk(d.ChunkStateFormat), d.LocalWorkEpoch
 }

@@ -59,7 +59,12 @@ var holderExitReasons = map[string]int{
 	"revoke_ack_unconfirmed": 75, "lease_expired": 75, "assignment_timeout": 75,
 	"volume_record_unavailable": 75, "remote_full": 75,
 	"startup_probe_timeout": 75, "remote_unavailable": 75,
+	// A start that finds the volume's lock held: retryable, never 78, so the
+	// shipped units start it again once the holder (an operator clear, or
+	// another process) is gone.
+	"lock_held_by_clear": 75, "lock_held": 75,
 	"store_format_newer": 78, "store_lost": 78, "superseded": 78,
+	"wal_fault": 78, "wal_unclean": 78, "fault_marker_dir_unwritable": 78,
 	"head_fenced": 78, "layout_identity_mismatch": 78, "head_newer_version": 78,
 	"moved": 78, "deleted": 78, "geometry_refused": 78, "missing_local_root": 78,
 	"revoked": 79, "durability_unknown": 74,

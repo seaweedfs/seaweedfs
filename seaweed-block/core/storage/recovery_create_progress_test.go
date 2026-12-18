@@ -64,7 +64,16 @@ func TestPrezeroReportsEachSyncedSlice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := uint64(fi.Size())
+	// The create pre-zeroes the store's computed size; the (D) intent cell
+	// lives on its own page past it (D2 PLACE), outside the pre-zeroed span.
+	cellAt, err := intentCellOffset(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uint64(fi.Size()) != uint64(cellAt)+slotSizeV3 {
+		t.Fatalf("file size %d; want the computed size %d plus the cell page", fi.Size(), cellAt)
+	}
+	want := uint64(cellAt)
 	slices := (want + fenceSliceBytes - 1) / fenceSliceBytes
 	if len(reports) == 0 || reports[len(reports)-1] != want || uint64(len(reports)) != slices {
 		t.Fatalf("create reports %v; want %d slices ending at the file size %d", reports, slices, want)

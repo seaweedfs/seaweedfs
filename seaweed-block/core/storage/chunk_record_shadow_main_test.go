@@ -30,6 +30,13 @@ func TestMain(m *testing.M) {
 	if os.Getenv("CHUNK_RECORD_V11") == "1" {
 		chunkFormatLevelTestFloor = 1
 	}
+	// The WAL fault's hard exit is armed at the latch and, by design, not
+	// cancelled while a marker is not durable: a test whose marker fails
+	// (with a FailStop) leaves it armed past its own end, and the real exit
+	// would end the whole test binary 4 s later. In this package it records
+	// instead; tests that assert it install their own. The real exit is
+	// proven in a process of its own (cmd/blockvolume's subprocess test).
+	faultFatalExit = func(err error) { fmt.Fprintf(os.Stderr, "(test binary) WAL fault fatal exit suppressed: %v\n", err) }
 	code := m.Run()
 	mu.Lock()
 	defer mu.Unlock()

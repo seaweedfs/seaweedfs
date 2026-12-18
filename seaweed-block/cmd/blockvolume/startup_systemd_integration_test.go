@@ -118,7 +118,7 @@ func TestSystemdExpiredStartupExits75ThenRegrantServes(t *testing.T) {
 		"--master-tls-cert", filepath.Join(tlsDir, "s1.crt"), "--master-tls-key", filepath.Join(tlsDir, "s1.key"), "--master-ca", filepath.Join(tlsDir, "ca.crt"),
 		"--volume-id", volume, "--replica-id", "r1", "--layout-id", layoutID.String(),
 		"--data-addr", dataAddr, "--ctrl-addr", ctrlAddr, "--heartbeat-interval", "200ms", "--t1-readiness", "--status-addr", statusAddr,
-		"--durable-root", filepath.Join(root, "store"), "--durable-impl", "walstore-chunk", "--durable-blocks", "64",
+		"--durable-root", filepath.Join(root, "store"), "--fault-marker-dir", filepath.Join(root, "faults"), "--durable-impl", "walstore-chunk", "--durable-blocks", "64",
 		"--chunk-filer", cluster.filerGRPC, "--chunk-path", base, "--chunk-control-endpoint", "--workspace-lease",
 		"--nvme-listen", nvmeAddr, "--nvme-subsysnqn", "nqn.2026-11.test:" + stem}
 	// Bootstrap is a different, non-restarting unit. Kill only this exact unit.

@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"strconv"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
+	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 )
 
 // SCSI opcodes (SBC-4 / SPC-5). Extended in Batch 10.5 to cover
@@ -105,6 +107,7 @@ type SCSIHandler struct {
 	productID  string // 16 bytes
 	serialNo   string
 	alua       ALUAProvider
+	targetName string // the IQN logged in to; its identity generation enters VPD 0x80/0x83
 }
 
 // HandlerConfig configures an SCSIHandler. Zero values pick
@@ -117,6 +120,11 @@ type HandlerConfig struct {
 	ProductID  string
 	SerialNo   string
 	ALUA       ALUAProvider
+	// TargetName is the IQN the session logged in to. Its identity
+	// generation (lifecycle.TargetGeneration) enters the VPD 0x80 serial and
+	// the VPD 0x83 NAA, so after an operator clear the device identity changes
+	// with the name. Empty, or generation 0, keeps today's identity.
+	TargetName string
 }
 
 // NewSCSIHandler constructs a handler. Backend MUST be non-nil.
@@ -155,6 +163,7 @@ func NewSCSIHandler(cfg HandlerConfig) *SCSIHandler {
 		productID:  product,
 		serialNo:   cfg.SerialNo,
 		alua:       cfg.ALUA,
+		targetName: cfg.TargetName,
 	}
 }
 
@@ -455,7 +464,7 @@ func (h *SCSIHandler) inquiryVPD(pageCode uint8, allocLen uint16) SCSIResult {
 		// symmetric gap per QA review 2026-04-22.
 		serialStr := h.serialNo
 		if serialStr == "" {
-			serialStr = serialFromVolumeID(h.backend.Identity().VolumeID)
+			serialStr = serialFromIdentity(h.targetName, h.backend.Identity().VolumeID)
 		}
 		serial := padRight(serialStr, len(serialStr))
 		data := make([]byte, 4+len(serial))
@@ -486,7 +495,7 @@ func (h *SCSIHandler) inquiryVPD83(allocLen uint16) SCSIResult {
 	// frontend.Backend's captured VolumeID — stable across the
 	// backend's lifetime. ALUA providers may override it with the
 	// frontend path's explicit device identity.
-	naa := naaFromVolumeID(h.backend.Identity().VolumeID)
+	naa := naaFromIdentity(h.targetName, h.backend.Identity().VolumeID)
 	if h.alua != nil {
 		naa = h.alua.DeviceNAA()
 	}
@@ -566,6 +575,37 @@ func naaFromVolumeID(volumeID string) [8]byte {
 func serialFromVolumeID(volumeID string) string {
 	sum := sha256.Sum256([]byte(volumeID))
 	return hex.EncodeToString(sum[:8])
+}
+
+// identityGeneration is the identity generation targetName carries for
+// volumeID (lifecycle.TargetGeneration); 0 for an empty or plain name.
+func identityGeneration(targetName, volumeID string) uint64 {
+	g, ok := lifecycle.TargetGeneration(targetName, volumeID)
+	if !ok {
+		return 0
+	}
+	return g
+}
+
+// naaFromIdentity is naaFromVolumeID at the target name's identity
+// generation: generation 0 is naaFromVolumeID (existing hosts keep their
+// WWID); a later one hashes the volume id with it.
+func naaFromIdentity(targetName, volumeID string) [8]byte {
+	g := identityGeneration(targetName, volumeID)
+	if g == 0 {
+		return naaFromVolumeID(volumeID)
+	}
+	return naaFromVolumeID(volumeID + "\x00gen=" + strconv.FormatUint(g, 10))
+}
+
+// serialFromIdentity is serialFromVolumeID at the target name's identity
+// generation, as naaFromIdentity.
+func serialFromIdentity(targetName, volumeID string) string {
+	g := identityGeneration(targetName, volumeID)
+	if g == 0 {
+		return serialFromVolumeID(volumeID)
+	}
+	return serialFromVolumeID(volumeID + "\x00gen=" + strconv.FormatUint(g, 10))
 }
 
 func (h *SCSIHandler) readCapacity10() SCSIResult {

@@ -652,6 +652,126 @@ off or unreachable (derived as above): its reads and writes block (processes in 
 touch the volume time out), then fail. Recovery is by recreating the pod, which stages the volume again on the
 current primary ([operations](operations-v1.md)). The CSI node passing the settings above is planned for a later release.
 
+## Clearing a WAL fault
+
+`blockvolume` refuses to serve a volume whose write-ahead log (WAL) may hold writes that are not durable.
+
+> **Proposed.** The command, its flags, the log reasons and the service behaviour in this section are proposed. They
+> will be confirmed by the implementation and its process tests.
+
+**The two refusals.** Under the shipped systemd units, both exit 78 and the unit does not restart:
+
+| Log line | Meaning | What ends it |
+|---|---|---|
+| `blockvolume: exiting status=78 reason=wal_fault cure="..."` | A write or flush of the WAL failed, and the fault marker is recorded. Writes the guest saw complete may not be durable. | Only an operator clear. A reboot does not. |
+| `blockvolume: exiting status=78 reason=wal_unclean cure="..."` | The previous `blockvolume` of this volume stopped without a completed flush, and the host has not rebooted since. The page cache may hold writes that are not on the disk. | A host reboot (normal recovery then runs, and refuses if a fault marker exists), or an operator clear. |
+
+A clean stop whose final flush completed needs no clear. For `wal_fault`, check the disk first (`dmesg`, the
+device's error counters). Clear only on a disk you trust; otherwise [move the volume](#when-a-host-is-lost) off this
+host.
+
+**Steps** (single-replica volume, on the volume's host):
+
+1. Detach every user of the volume, and verify it. The guest sees the clear as a crash.
+   - Standalone: on every host attached to the volume, unmount it, then detach it (`nvme disconnect -n <NQN>`, or
+     `iscsiadm -m node -T <IQN> --logout`). Verify that `nvme list-subsys` or `iscsiadm -m session` no longer shows
+     the target.
+   - Kubernetes: scale the workload that uses the volume's claim to zero. A pod that has disappeared is not enough:
+     on the node, verify that the volume is unstaged. Nothing may be mounted at its staging path (`findmnt`), and the
+     node may hold no session to its target (`nvme list-subsys`, `iscsiadm -m session`).
+2. Stop the volume's holder and keep it from starting until the clear has succeeded. A non-`active` state alone can
+   still mean starting or stopping.
+   - systemd: stop the unit (`systemctl stop sw-blockvolume`), and check that `systemctl is-active sw-blockvolume`
+     prints `inactive` or `failed` and that no `blockvolume` process for the volume remains (`pgrep -a blockvolume`).
+     This proves only that it is stopped now. **Pending:** there is no tested way yet to keep the installed unit
+     from being started again until the clear has succeeded. Do not proceed to the clear until you have verified
+     that the holder cannot restart while the clear is in progress.
+   - Kubernetes: **pending.** The `blockvolume` pod is created by the blockmaster launcher, and how to hold the launcher
+     from recreating it is not yet documented. Do not clear a Kubernetes volume until it is.
+3. Run the clear with the volume's settings (add `--volume-lock-dir DIR` if `blockvolume` uses a non-default one):
+
+   ```bash
+   sudo -u sw-block sw-block ops wal-clear-fault --path <store file> \
+     --fault-marker-dir /var/lib/sw-block-faults --volume-id <id>
+   ```
+
+   - `held:` (exit 1): a `blockvolume` holds the volume; stop it (step 2), then clear.
+   - `reboot first:` or `converted:` (exit 1): the store was last written in this boot; reboot the host, keep the
+     volume stopped, then clear.
+   - `nothing to clear:` (exit 0): there is no fault; nothing changed.
+   - `cleared:` (exit 0): the clear excluded the stale cache, kept the durable state that recovery validates, dropped
+     writes that never became durable, moved the store to a new identity generation, and replaced the fault marker
+     with a durable cleared record for that generation.
+   - `already cleared:` (exit 0): an earlier clear had completed; its cleared record is made durable again and
+     nothing else changes.
+   - `outcome uncertain:` (exit 3): the cleared record is in place but not yet durable, so a crash could bring the
+     fault back. Run the clear again before anything else.
+   - Go on only after `cleared:` or `already cleared:` (exit 0). If the clear fails or is interrupted, leave the
+     volume stopped and run it again (after a reboot if it says so). Before the cleared record is published, the
+     existing fault marker stays in place. If the record is renamed into place but the directory sync fails, the
+     command reports `outcome uncertain:`. In either case, keep the volume stopped and rerun the clear.
+4. Start `blockvolume` (`systemctl start sw-blockvolume`).
+5. Check the filesystem before anything mounts the volume again, as after a crash.
+   - Standalone: reconnect to the volume's configured target, then run the filesystem check on the device while it
+     is not mounted (for example `fsck`), then mount it. For NVMe/TCP the connect is
+     `nvme connect -t tcp -a <addr> -s <port> -n <NQN>`; for iSCSI it is `iscsiadm` discovery, then a login to the
+     IQN.
+   - Kubernetes: **pending.** There is no tested way yet to check the filesystem unmounted before the workload is
+     scaled up, and the CSI node plugin mounts the volume when it stages it.
+
+**Reattach explicitly.** The clear relies on step 1: every host was detached and verified detached before the clear,
+because a host that stayed attached still expects the writes it saw complete. Reattach each host explicitly after the
+clear. If the clear reports `outcome uncertain`, run it again: a crash may otherwise bring the
+fault back.
+
+**Marker directory.** Put `--fault-marker-dir` on a different filesystem and device from the store when you can.
+`blockvolume` reports at start whether they share a device (`/status`: `FaultMarkerDirDevice`, with a warning for
+`shared` or `unknown`); it does not refuse. On a shared device, one device failure can also stop the marker from being
+written: the process then stops, and after a reboot that fault may not be recognised.
+
+**Known exception:** on NVMe/TCP with Linux native multipath on, a flush in flight when the target stopped was
+reported successful before any reconnect in our tests (see the known issues of this release). iSCSI returned an
+error in the same test.
+
+**Downgrade.** Do not open a store with an older binary after a clear has started. Resume an interrupted clear with
+this release. Before the clear completes, an older binary that ignores the fault markers can select an older
+descriptor. A successfully completed clear updates both descriptor slots, and older releases that reserve the
+clear-generation field cannot open the store.
+
+## Enrolling an existing store
+
+A store created before the descriptor intent cell opens as it always did, without its protection: after a failed WAL
+flush in the same boot, it can still select a descriptor slot whose write never became durable. New stores are
+created enrolled. An existing store is enrolled once, offline:
+
+1. Stop the volume's holder and detach its users, as for [a clear](#clearing-a-wal-fault) (steps 1 and 2), and keep
+   the holder from starting.
+2. Reboot the host. Do not start the volume: nothing may open the store in this boot before the enrollment.
+3. Enroll, with the same fault marker directory, volume lock directory and volume ID as the volume's `blockvolume`
+   (the enrollment holds the host volume lock while it runs):
+
+   ```bash
+   sudo -u sw-block sw-block ops wal-enroll --path <store file> --fault-marker-dir /var/lib/sw-block-faults \
+     --volume-id <id> --after-fresh-boot
+   ```
+
+   `--after-fresh-boot` states step 2, which the store cannot prove. What it can see is checked: a store written in
+   this boot is refused.
+4. Start the volume's holder as before.
+
+| Line | Meaning |
+|---|---|
+| `enrolled: ...` | The store is enrolled. |
+| `already enrolled: ...` | Nothing to do (exit 0). |
+| `held: ...` | A live process holds the volume: stop it, then enroll. |
+| `fresh boot required: ...` | `--after-fresh-boot` is missing: follow steps 2 and 3. Nothing was changed. |
+| `reboot first: ...` | The store was written in this boot: reboot the host, do not start the volume, then enroll. Nothing was changed. |
+| `refused: ... unchanged: <reason>` | The store cannot be enrolled now (for example it has a WAL fault: clear it first, a format upgrade is half done, or its slots are fenced but its intent cell is missing or damaged). Refused before any write: nothing was changed. |
+| `outcome uncertain: ...` (exit 3) | The enrollment failed after its first write; the store may be partly enrolled. Do not start the volume. Reboot the host, then run the enrollment again with `--after-fresh-boot`: it completes the enrollment. |
+
+Enrollment is one-way. An enrolled store is refused by a binary from before the intent cell, so enroll only after the
+upgrade is final.
+
 ## A volume waiting for blockmaster
 
 A `blockvolume` that cannot get its lease from blockmaster waits inside its process: the unit stays **active**

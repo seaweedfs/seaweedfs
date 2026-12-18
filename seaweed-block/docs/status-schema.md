@@ -48,6 +48,7 @@ The volume's authority and health projection. Go type `volume.StatusProjection`.
 | `MasterWait.Detail` | string | — (omitted when empty) |
 | `MasterWait.SinceMs` | int64 | — |
 | `MasterWait.UntilMs` | int64 | — (omitted when empty) |
+| `FaultMarkerDirDevice` | string | FaultMarkerDirDevice is the WAL fault marker directory's device relative to the durable root, checked at start: separate, shared (one device failure can then also prevent the marker; the process stops and the fault may not be recognised after a reboot) or unknown. Shared and unknown also add a warning. Reported, never refused. (omitted when empty) |
 
 ### `GET /status/recovery-progress`
 

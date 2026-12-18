@@ -112,6 +112,11 @@ type descriptorV3 struct {
 	// legacy layout; format 1 carries the epoch of local work.
 	ChunkStateFormat uint16
 	LocalWorkEpoch   uint64
+	// ClearGeneration is the store's identity generation (GenStore =
+	// descriptor): the WAL fault clear's bump
+	// publishes tgtG here through the bracketed publisher, and every
+	// exporter derives its target name from it. It never moves backwards.
+	ClearGeneration uint64
 
 	// The layout identity of this local root: the claim id its marker
 	// carries (written before any claim) and whether the root is fresh
@@ -131,12 +136,21 @@ const (
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
-// chunkStateFormatKnownV3 is the newest chunk-state format this binary reads.
-const chunkStateFormatKnownV3 = 1
+// chunkStateFormatKnownV3 is the set of chunk-state bits this binary reads:
+// bit0 (chunkStateChunkBit) = chunk-state format 1, bit1 (chunkStateCellBit) =
+// the (D) intent cell enrolled. Any other bit is a newer store format.
+const (
+	chunkStateChunkBit      = 1
+	chunkStateFormatKnownV3 = chunkStateChunkBit | chunkStateCellBit
+)
+
+// chunkStateChunk reports bit0 of the chunk-state field: the one-way
+// chunk-state format 1 (LocalWorkEpoch). Every chunk predicate tests it.
+func chunkStateChunk(f uint16) bool { return f&chunkStateChunkBit != 0 }
 
 // reservedRangesV3 are the [start, end) byte ranges that must be zero.
 var reservedRangesV3 = [][2]int{
-	{9, 12}, {122, 128}, {164, 168}, {240, 256}, {273, 280}, {308, 312}, {320, slotCRCOffsetV3},
+	{9, 12}, {122, 128}, {164, 168}, {240, 256}, {273, 280}, {308, 312}, {328, slotCRCOffsetV3},
 }
 
 // encode serializes d into one sealed slot. It does not validate; callers
@@ -185,6 +199,7 @@ func (d *descriptorV3) encode() []byte {
 	b[305] = uint8(d.MigrationPhase)
 	le.PutUint16(b[306:], d.ChunkStateFormat)
 	le.PutUint64(b[312:], d.LocalWorkEpoch)
+	le.PutUint64(b[320:], d.ClearGeneration)
 	le.PutUint32(b[slotCRCOffsetV3:], crc32.Checksum(b[:slotCRCOffsetV3], crc32cTable))
 	return b
 }
@@ -221,7 +236,7 @@ func decodeSlotV3(b []byte, accept slotImplAcceptor) (descriptorV3, error) {
 	}
 	// A newer store format is told apart before any check of its bytes: an
 	// intact slot of a newer version is not an invalid one.
-	if f := le.Uint16(b[306:]); f > chunkStateFormatKnownV3 {
+	if f := le.Uint16(b[306:]); f&^chunkStateFormatKnownV3 != 0 {
 		return descriptorV3{}, fmt.Errorf("%w: chunk-state format %d, this binary knows %d", ErrStoreFormatNewer, f, chunkStateFormatKnownV3)
 	}
 	for _, r := range reservedRangesV3 {
@@ -262,6 +277,7 @@ func decodeSlotV3(b []byte, accept slotImplAcceptor) (descriptorV3, error) {
 	d.MigrationPhase = MigrationPhase(b[305])
 	d.ChunkStateFormat = le.Uint16(b[306:])
 	d.LocalWorkEpoch = le.Uint64(b[312:])
+	d.ClearGeneration = le.Uint64(b[320:])
 	if err := d.validate(accept); err != nil {
 		return descriptorV3{}, err
 	}
@@ -306,9 +322,9 @@ func invalidV3(format string, args ...any) error {
 
 // validate applies the field rules of DESIGN 2.1/2.2 that need no sidecar.
 func (d *descriptorV3) validate(accept slotImplAcceptor) error {
-	if (d.ChunkStateFormat == 0 && d.LocalWorkEpoch != 0) ||
-		(d.ChunkStateFormat == 1 && (d.LocalWorkEpoch == 0 || d.LocalWorkEpoch > counterMaxV3)) ||
-		d.ChunkStateFormat > 1 {
+	if (!chunkStateChunk(d.ChunkStateFormat) && d.LocalWorkEpoch != 0) ||
+		(chunkStateChunk(d.ChunkStateFormat) && (d.LocalWorkEpoch == 0 || d.LocalWorkEpoch > counterMaxV3)) ||
+		d.ChunkStateFormat&^chunkStateFormatKnownV3 != 0 {
 		return invalidV3("chunk-state format %d epoch %d", d.ChunkStateFormat, d.LocalWorkEpoch)
 	}
 	if accept == nil {
@@ -358,7 +374,7 @@ func (d *descriptorV3) validate(accept slotImplAcceptor) error {
 		return invalidV3("retained window %d exceeds WALSize %d", d.RetainedHead-d.RetainedTail, d.WALSize)
 	}
 	// Map fields named by the slot (2.1; 9.1 predicate 2, slot-local part).
-	if d.MapFormatID != mapFormatIDV1 && (d.MapFormatID != mapFormatIDCoverage || d.ChunkStateFormat != 1) {
+	if d.MapFormatID != mapFormatIDV1 && (d.MapFormatID != mapFormatIDCoverage || !chunkStateChunk(d.ChunkStateFormat)) {
 		return invalidV3("mapFormatID %d", d.MapFormatID)
 	}
 	if d.MapRootLocator%slotSizeV3 != 0 {

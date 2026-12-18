@@ -58,24 +58,25 @@ type StatusServer struct {
 	chunkStopping bool
 	view          *AdapterProjectionView
 
-	mu              sync.Mutex
-	ln              net.Listener
-	srv             *http.Server
-	addr            string
-	recoveryEnabled bool // G5-5: gates /status/recovery; off by default
-	runtimeEnabled  bool
-	allowExternal   bool
-	peerSource      peerStatusSource
-	durableSource   durableStatusSource
-	masterWait      func() *MasterWait // why a workspace primary holds no grant; nil: not wired
-	nvmeSource      nvmeStatusSource
-	guestSources    map[string]func() int // frontend -> guests connected now
-	ublkSource      ublkStatusSource
-	runtimeSource   runtimeRecoverySource
-	frontendCaps    []FrontendTransportCapability
-	nvmePending     bool         // configured listener has not started (or is stopping)
-	chunkEnabled    bool         // gates /chunk/*; off by default
-	chunkControl    ChunkControl // nil until SetChunkControl
+	mu                   sync.Mutex
+	ln                   net.Listener
+	srv                  *http.Server
+	addr                 string
+	recoveryEnabled      bool // G5-5: gates /status/recovery; off by default
+	runtimeEnabled       bool
+	allowExternal        bool
+	peerSource           peerStatusSource
+	durableSource        durableStatusSource
+	masterWait           func() *MasterWait // why a workspace primary holds no grant; nil: not wired
+	faultMarkerDirDevice string             // the start check of the fault marker directory's device; "": not checked
+	nvmeSource           nvmeStatusSource
+	guestSources         map[string]func() int // frontend -> guests connected now
+	ublkSource           ublkStatusSource
+	runtimeSource        runtimeRecoverySource
+	frontendCaps         []FrontendTransportCapability
+	nvmePending          bool         // configured listener has not started (or is stopping)
+	chunkEnabled         bool         // gates /chunk/*; off by default
+	chunkControl         ChunkControl // nil until SetChunkControl
 }
 
 // SetNVMeListenerReady gates only external readiness, not storage recovery or
@@ -243,6 +244,12 @@ type StatusProjection struct {
 	// (UntilMs, absent while there is no bound). Detail carries the master's
 	// diagnostic text for a typed final refusal, including a moved holder and epoch.
 	MasterWait *MasterWaitStatus `json:",omitempty"`
+	// FaultMarkerDirDevice is the WAL fault marker directory's device
+	// relative to the durable root, checked at start: separate, shared (one
+	// device failure can then also prevent the marker; the process stops and
+	// the fault may not be recognised after a reboot) or unknown. Shared and
+	// unknown also add a warning. Reported, never refused.
+	FaultMarkerDirDevice string `json:",omitempty"`
 }
 
 // MasterWaitStatus is MasterWait on /status (unix milliseconds).
@@ -251,6 +258,14 @@ type MasterWaitStatus struct {
 	Detail  string `json:",omitempty"`
 	SinceMs int64
 	UntilMs int64 `json:",omitempty"`
+}
+
+// SetFaultMarkerDirDevice records the start check of the fault marker
+// directory's device for /status (separate, shared or unknown).
+func (s *StatusServer) SetFaultMarkerDirDevice(state string) {
+	s.mu.Lock()
+	s.faultMarkerDirDevice = state
+	s.mu.Unlock()
 }
 
 // SetMasterWait wires the host's master-wait reason into /status.
@@ -631,7 +646,14 @@ func (s *StatusServer) statusProjection() StatusProjection {
 	p.FrontendPrimaryReady = p.FrontendPrimaryReady && !nvmePending
 	src := s.durableSource
 	masterWait := s.masterWait
+	p.FaultMarkerDirDevice = s.faultMarkerDirDevice
 	s.mu.Unlock()
+	switch p.FaultMarkerDirDevice {
+	case "shared":
+		p.Warnings = append(p.Warnings, "fault_marker_dir_shares_store_device")
+	case "unknown":
+		p.Warnings = append(p.Warnings, "fault_marker_dir_device_unknown")
+	}
 	// INV-FE-PRIMARY-READY-OPERATIONAL-001: not FrontendPrimaryReady while the
 	// local backend admits no I/O (before the storage claim of a chunk volume,
 	// after a refused claim: fenced, after a detach), and not when there is no

@@ -19,7 +19,7 @@ import (
 func cowFixture(t *testing.T) (*WALStore, *chunkLayerImpl, *fakeChunkRemote, *cowReadGate) {
 	t.Helper()
 	gate := &cowReadGate{entered: make(chan struct{}), release: make(chan struct{})}
-	s, err := CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "volume"), ctNumBlocks, ctBlockSize, WALStoreOptions{ChunkBlocks: ctChunkBlocks, MetadataFactory: func(_ BlockMetadataFile, layout BlockMetadataLayout) (BlockMetadataBinding, error) {
+	s, err := CreateWALStoreWithOptions(filepath.Join(t.TempDir(), "volume"), ctNumBlocks, ctBlockSize, WALStoreOptions{ChunkBlocks: ctChunkBlocks, unenrolledFactoryForTest: true, MetadataFactory: func(_ BlockMetadataFile, layout BlockMetadataLayout) (BlockMetadataBinding, error) {
 		return BlockMetadataBinding{ImplVersion: layout.ImplVersion, Hook: gate}, nil
 	}})
 	if err != nil {
@@ -322,7 +322,8 @@ func TestCutCOWV3_SpillIsEphemeralAndCleanupIsPrefixScoped(t *testing.T) {
 	if err := os.Mkdir(directory, 0700); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := OpenWALStore(path)
+	// The un-enrolled factory fixture store: the allowance is per store.
+	reopened, err := OpenWALStoreWithOptions(path, WALStoreOptions{unenrolledFactoryForTest: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,7 +652,7 @@ func TestCutCOWV3_DestructiveSnapshotRetriesFirstAttachment(t *testing.T) {
 func TestCutCOWV3_ProcessCrashDropsSideAndRestoresSyncedImage(t *testing.T) {
 	if path := os.Getenv("SWBLOCK_COW_CRASH_PATH"); path != "" {
 		gate := &cowReadGate{entered: make(chan struct{}), release: make(chan struct{})}
-		s, err := CreateWALStoreWithOptions(path, ctNumBlocks, ctBlockSize, WALStoreOptions{ChunkBlocks: ctChunkBlocks, MetadataFactory: func(_ BlockMetadataFile, layout BlockMetadataLayout) (BlockMetadataBinding, error) {
+		s, err := CreateWALStoreWithOptions(path, ctNumBlocks, ctBlockSize, WALStoreOptions{ChunkBlocks: ctChunkBlocks, unenrolledFactoryForTest: true, MetadataFactory: func(_ BlockMetadataFile, layout BlockMetadataLayout) (BlockMetadataBinding, error) {
 			return BlockMetadataBinding{ImplVersion: layout.ImplVersion, Hook: gate}, nil
 		}})
 		if err != nil {
@@ -741,7 +742,8 @@ func TestCutCOWV3_ProcessCrashDropsSideAndRestoresSyncedImage(t *testing.T) {
 	if head.RemoteLSN != 0 || len(head.Chunks) != 0 {
 		t.Fatal("OPEN crash changed old HEAD")
 	}
-	s, err := OpenWALStore(path)
+	// The child's un-enrolled factory fixture store: the allowance is per store.
+	s, err := OpenWALStoreWithOptions(path, WALStoreOptions{unenrolledFactoryForTest: true})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -221,6 +221,12 @@ type ProviderConfig struct {
 	ChunkLayoutRemoteFor func(string, layout.HolderID) (storage.ChunkRemote, error)
 	// ChunkBlocks is the number of blocks per chunk. Zero: 1024.
 	ChunkBlocks uint32
+	// FaultMarkerDir holds the stores' durable WAL fault markers and dirty
+	// marks, on another filesystem than the stores (storage.WALStoreOptions).
+	FaultMarkerDir string
+	// FailStop stops the process when a fault marker or dirty mark cannot be
+	// written (storage.WALStoreOptions).
+	FailStop func(error)
 	// ChunkAttachCheck, if set, runs before every chunk layer attach, ahead
 	// of any remote read or CAS, with the volume's local geometry. A
 	// non-nil error refuses the attach. blockvolume wires it to the VOLUME
@@ -1095,7 +1101,13 @@ func (p *DurableProvider) openExisting(volumeID, path string, impl ImplName) (*v
 		if p.testWALStoreFactory != nil {
 			ws, err = p.testWALStoreFactory(path, false)
 		} else {
-			ws, err = storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{RecoveryProgress: p.cfg.RecoveryProgress})
+			ws, err = storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{RecoveryProgress: p.cfg.RecoveryProgress, FaultMarkerDir: p.cfg.FaultMarkerDir, FailStop: p.cfg.FailStop,
+				ExpectStoreID: p.cfg.ExpectStoreID})
+		}
+		if errors.Is(err, storage.ErrStoreNotRecorded) {
+			// Checked on the locked descriptor before the fault guards: a
+			// store that is not the recorded one is lost, whatever its marks.
+			return nil, fmt.Errorf("%w: %s: %v: it was re-created, and its data is not here", ErrLostStore, path, err)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("durable: OpenWALStore %s: %w", path, err)
@@ -1143,7 +1155,7 @@ func (p *DurableProvider) createFresh(volumeID, path string, impl ImplName) (*vo
 		if p.testWALStoreFactory != nil {
 			ws, err = p.testWALStoreFactory(path, true)
 		} else {
-			ws, err = storage.CreateWALStoreWithOptions(path, p.cfg.NumBlocks, p.cfg.BlockSize, storage.WALStoreOptions{ChunkBlocks: p.cfg.ChunkBlocks, RecoveryProgress: p.cfg.RecoveryProgress})
+			ws, err = storage.CreateWALStoreWithOptions(path, p.cfg.NumBlocks, p.cfg.BlockSize, storage.WALStoreOptions{ChunkBlocks: p.cfg.ChunkBlocks, RecoveryProgress: p.cfg.RecoveryProgress, FaultMarkerDir: p.cfg.FaultMarkerDir, FailStop: p.cfg.FailStop})
 		}
 		if err != nil {
 			return nil, fmt.Errorf("durable: CreateWALStore %s: %w", path, err)

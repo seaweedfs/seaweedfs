@@ -39,6 +39,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"math/bits"
+	"strconv"
+
+	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 )
 
 // handleAdminIdentify decodes the CNS value from CDW10 and
@@ -90,7 +93,7 @@ func (s *Session) buildIdentifyController() []byte {
 	// D1 fix: derive from VolumeID rather than "SWF00001" stub.
 	// 16 hex chars = 16 ASCII bytes; pad the remaining 4 with
 	// spaces (SPC-5 §6.6.2 convention).
-	copyPaddedWithSpace(buf[4:24], serialFromVolumeIDNVMe(volumeID))
+	copyPaddedWithSpace(buf[4:24], serialFromIdentityNVMe(subNQN, volumeID))
 
 	// bytes 24-63: Model Number (40 bytes, space-padded ASCII).
 	copyPaddedWithSpace(buf[24:64], "SeaweedFS V3 BlockVol")
@@ -458,6 +461,21 @@ func nguidFromIdentity(subNQN, volumeID string) [16]byte {
 // iSCSI helper if the two packages ever share a file.
 func serialFromVolumeIDNVMe(volumeID string) string {
 	sum := sha256.Sum256([]byte(volumeID))
+	return hex.EncodeToString(sum[:8])
+}
+
+// serialFromIdentityNVMe is the serial at the subsystem NQN's identity
+// generation (lifecycle.TargetGeneration): generation 0 keeps
+// serialFromVolumeIDNVMe, so existing hosts see the same serial; a later
+// generation (after an operator clear) hashes the volume id with it, so the
+// device identity changes with the target name. The NGUID already hashes the
+// NQN, so it changes with the name by itself.
+func serialFromIdentityNVMe(subNQN, volumeID string) string {
+	g, ok := lifecycle.TargetGeneration(subNQN, volumeID)
+	if !ok || g == 0 {
+		return serialFromVolumeIDNVMe(volumeID)
+	}
+	sum := sha256.Sum256([]byte(volumeID + "\x00gen=" + strconv.FormatUint(g, 10)))
 	return hex.EncodeToString(sum[:8])
 }
 
