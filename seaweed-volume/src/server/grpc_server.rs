@@ -13299,6 +13299,28 @@ mod tests {
         );
     }
 
+    // A deleted needle keeps its offset in the needle map, for readDeleted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_read_all_needles_skips_deleted_needles() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        write_volume_needle(&service, 10, b"deleted");
+        write_volume_needle(&service, 20, b"kept");
+        {
+            let store = service.state.store.read().unwrap();
+            let (_, v) = store.find_volume(VolumeId(1)).unwrap();
+            let mut n = Needle {
+                id: NeedleId(10),
+                cookie: Cookie(0x1234),
+                ..Needle::default()
+            };
+            v.delete_needle(&mut n, false).unwrap();
+        }
+
+        let items = collect_read_all(read_all_needles_stream(&service, vec![1]).await).await;
+        let ids: Vec<u64> = items.into_iter().map(|r| r.unwrap().needle_id).collect();
+        assert_eq!(ids, vec![11, 20]);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn read_all_needles_fails_at_a_header_it_cannot_advance_past() {
         let (service, _tmp) = make_local_service_with_volume("", None);

@@ -5109,7 +5109,9 @@ impl Volume {
         self.check_plan_source(plan)?;
         let io = self.io.read().unwrap();
         let nv = self.nm_or_not_found(&io)?.get(key)?;
-        Ok(nv.is_some_and(|nv| nv.offset.to_actual_offset() == offset as i64))
+        Ok(nv.is_some_and(|nv| {
+            !nv.size.is_deleted() && nv.offset.to_actual_offset() == offset as i64
+        }))
     }
 
     /// A plan for the records appended since `plan` was taken, or `None` when
