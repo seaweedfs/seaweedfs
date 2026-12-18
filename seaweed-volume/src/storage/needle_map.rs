@@ -977,7 +977,7 @@ impl RedbNeedleMap {
                     if offset.is_zero() || size.is_deleted() {
                         // Delete: store a tombstone (negative size, original
                         // offset) over a live value; already deleted is a no-op.
-                        if let Ok(Some(old)) = nm.get_via_table(&table, key_u64)
+                        if let Some(old) = nm.get_via_table(&table, key_u64)?
                             && old.size.is_valid()
                         {
                             let deleted_nv = NeedleValue {

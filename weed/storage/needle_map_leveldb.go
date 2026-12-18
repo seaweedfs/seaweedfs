@@ -127,24 +127,34 @@ func generateLevelDbFile(dbFileName string, indexFile *os.File) (err error) {
 		watermark = 0
 	}
 	glog.V(1).Infof("generateLevelDbFile %s, watermark %d, idx size %d", dbFileName, watermark, stat.Size())
-	defer func() {
-		if closeErr := db.Close(); err == nil {
-			err = closeErr
-		}
-	}()
-	m := &LevelDbNeedleMap{db: db}
-	return idx.WalkIndexFile(indexFile, watermark, func(key NeedleId, offset Offset, size Size) error {
+	err = idx.WalkIndexFile(indexFile, watermark, func(key NeedleId, offset Offset, size Size) error {
 		if !offset.IsZero() && !size.IsDeleted() {
 			return levelDbWrite(db, key, offset, size, false, 0)
 		}
 		// like Delete, keep where the needle was for readDeleted
-		if old, ok := m.getFromDb(key); ok && old.Size.IsDeleted() {
+		old, getErr := levelDbGet(db, key)
+		if getErr != nil {
+			return getErr
+		}
+		if old != nil && old.Size.IsDeleted() {
 			return nil
-		} else if ok && old.Size.IsValid() {
+		} else if old != nil && old.Size.IsValid() {
 			return levelDbWrite(db, key, old.Offset, -old.Size, false, 0)
 		}
 		return levelDbDelete(db, key)
 	})
+	if closeErr := db.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil && watermark > 0 {
+		// The index has every row, so a damaged database need not fail the load.
+		glog.Warningf("replay %s into %s: %v; rebuilding it", indexFile.Name(), dbFileName, err)
+		if err = os.RemoveAll(dbFileName); err != nil {
+			return err
+		}
+		return generateLevelDbFile(dbFileName, indexFile)
+	}
+	return err
 }
 
 func (m *LevelDbNeedleMap) Get(key NeedleId) (element *needle_map.NeedleValue, ok bool) {
@@ -158,15 +168,8 @@ func (m *LevelDbNeedleMap) Get(key NeedleId) (element *needle_map.NeedleValue, o
 }
 
 func (m *LevelDbNeedleMap) getFromDb(key NeedleId) (element *needle_map.NeedleValue, ok bool) {
-	bytes := make([]byte, NeedleIdSize)
-	NeedleIdToBytes(bytes[0:NeedleIdSize], key)
-	data, err := m.db.Get(bytes, nil)
-	if err != nil || len(data) != OffsetSize+SizeSize {
-		return nil, false
-	}
-	offset := BytesToOffset(data[0:OffsetSize])
-	size := BytesToSize(data[OffsetSize : OffsetSize+SizeSize])
-	return &needle_map.NeedleValue{Key: key, Offset: offset, Size: size}, true
+	element, err := levelDbGet(m.db, key)
+	return element, err == nil && element != nil
 }
 
 func (m *LevelDbNeedleMap) Put(key NeedleId, offset Offset, size Size) error {
@@ -297,6 +300,24 @@ func setWatermark(db *leveldb.DB, watermark uint64) error {
 		return fmt.Errorf("failed to setWatermark: %w", err)
 	}
 	return nil
+}
+
+// levelDbGet returns nil when the key has no row.
+func levelDbGet(db *leveldb.DB, key NeedleId) (*needle_map.NeedleValue, error) {
+	bytes := make([]byte, NeedleIdSize)
+	NeedleIdToBytes(bytes, key)
+	data, err := db.Get(bytes, nil)
+	if err == leveldb.ErrNotFound || err == nil && len(data) != OffsetSize+SizeSize {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &needle_map.NeedleValue{
+		Key:    key,
+		Offset: BytesToOffset(data[0:OffsetSize]),
+		Size:   BytesToSize(data[OffsetSize : OffsetSize+SizeSize]),
+	}, nil
 }
 
 func levelDbWrite(db *leveldb.DB, key NeedleId, offset Offset, size Size, updateWatermark bool, watermark uint64) error {

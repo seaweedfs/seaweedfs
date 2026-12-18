@@ -555,6 +555,25 @@ func TestLevelDbNeedleMapRefusesUndroppableCounters(t *testing.T) {
 	}
 }
 
+// a table replaced by a compaction may still be on disk, so damage them all
+func corruptLevelDbTablesForTest(t *testing.T, dbPath string) {
+	t.Helper()
+	tables, err := filepath.Glob(filepath.Join(dbPath, "*.ldb"))
+	if err != nil || len(tables) == 0 {
+		t.Fatalf("tables = %v, %v", tables, err)
+	}
+	for _, name := range tables {
+		table, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		table[4] ^= 0xff
+		if err := os.WriteFile(name, table, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // Counters that cannot be read now may be readable on the next open, so they
 // have to go as well.
 func TestLevelDbNeedleMapDropsUnreadableCounters(t *testing.T) {
@@ -572,18 +591,7 @@ func TestLevelDbNeedleMapDropsUnreadableCounters(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	tables, err := filepath.Glob(filepath.Join(dbPath, "*.ldb"))
-	if err != nil || len(tables) != 1 {
-		t.Fatalf("tables = %v, %v", tables, err)
-	}
-	table, err := os.ReadFile(tables[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	table[4] ^= 0xff
-	if err := os.WriteFile(tables[0], table, 0644); err != nil {
-		t.Fatal(err)
-	}
+	corruptLevelDbTablesForTest(t, dbPath)
 
 	if db, err = leveldb.OpenFile(dbPath, nil); err != nil {
 		t.Fatal(err)
@@ -592,7 +600,7 @@ func TestLevelDbNeedleMapDropsUnreadableCounters(t *testing.T) {
 	if _, err := db.Get(metricSnapshotKey, nil); err == nil || err == leveldb.ErrNotFound {
 		t.Fatalf("the saved counters should be unreadable, got %v", err)
 	}
-	stat, err := os.Stat(tables[0])
+	stat, err := os.Stat(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -642,6 +650,64 @@ func TestLevelDbNeedleMapReplayKeepsDeletedLocator(t *testing.T) {
 				t.Fatalf("deleted empty needle is back: %v", got)
 			}
 		})
+	}
+}
+
+// The .idx has every row, so a database the replay cannot read is rebuilt
+// rather than losing rows or failing every load.
+func TestGenerateLevelDbFileRebuildsUnreadableDatabase(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "1.ldb")
+	db, err := leveldb.OpenFile(dbPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, offset := types.NeedleId(1), types.ToOffset(1024)
+	if err := levelDbWrite(db, key, offset, 100, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompactRange(ldb_util.Range{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	corruptLevelDbTablesForTest(t, dbPath)
+	if db, err = leveldb.OpenFile(dbPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := setWatermark(db, 1); err != nil {
+		t.Fatal(err)
+	}
+	keyBytes := make([]byte, types.NeedleIdSize)
+	types.NeedleIdToBytes(keyBytes, key)
+	if _, err := db.Get(keyBytes, nil); err == nil || err == leveldb.ErrNotFound {
+		t.Fatalf("the row should be unreadable, got %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	indexFile, err := os.Create(filepath.Join(dir, "1.idx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexFile.Close()
+	rows := append(needle_map.ToBytes(key, offset, 100), needle_map.ToBytes(key, types.ToOffset(2048), types.TombstoneFileSize)...)
+	if _, err := indexFile.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := generateLevelDbFile(dbPath, indexFile); err != nil {
+		t.Fatal(err)
+	}
+
+	if db, err = leveldb.OpenFile(dbPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	nv, ok := (&LevelDbNeedleMap{db: db}).getFromDb(key)
+	if !ok || nv.Offset != offset || nv.Size != -100 {
+		t.Fatalf("deleted row after the rebuild: %v, found=%t", nv, ok)
 	}
 }
 
