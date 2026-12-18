@@ -17,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/server/constants"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 
@@ -343,21 +344,11 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			ms.Topo.UnRegisterDataNode(dn)
 			glog.V(0).Infof("unregister disconnected volume server %s:%d", dn.Ip, dn.Port)
 
-			// Clients know locations by address, so what another node serves at
-			// this one has not gone.
-			for _, v := range volumes {
-				if !ms.Topo.HasVolumeAtAddress(v.Collection, v.Id, dn) {
-					message.DeletedVids = append(message.DeletedVids, uint32(v.Id))
-				}
-			}
 			for _, s := range ecShards {
-				if !ms.Topo.HasEcShardsAtAddress(s.VolumeId, dn) {
-					message.DeletedEcVids = append(message.DeletedEcVids, uint32(s.VolumeId))
-				}
+				message.DeletedEcVids = append(message.DeletedEcVids, uint32(s.VolumeId))
 			}
-
-			if ms.Topo.IsLeader() && (len(message.DeletedVids) > 0 || len(message.DeletedEcVids) > 0) {
-				ms.broadcastVolumeLocation(message)
+			if ms.Topo.IsLeader() {
+				ms.broadcastNodeChanges(message, dn, volumes)
 			}
 		}
 	}()
@@ -513,6 +504,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			DataCenter: dn.GetDataCenterId(),
 			GrpcPort:   uint32(dn.GrpcPort),
 		}
+		var removed []storage.VolumeInfo
 		if len(heartbeat.NewVolumes) > 0 {
 			stats.MasterReceivedHeartbeatCounter.WithLabelValues("newVolumes").Inc()
 		}
@@ -530,11 +522,10 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				announceVolume(message, volInfo.Id, false, volInfo.ReadOnly, volInfo.ReadOnlyCanDelete)
 			}
 			for _, volInfo := range heartbeat.DeletedVolumes {
-				if !shouldBroadcastVolumeRemoval(dn, needle.VolumeId(volInfo.Id)) ||
-					ms.Topo.HasVolumeAtAddress(volInfo.Collection, needle.VolumeId(volInfo.Id), dn) {
+				if !shouldBroadcastVolumeRemoval(dn, needle.VolumeId(volInfo.Id)) {
 					continue
 				}
-				message.DeletedVids = append(message.DeletedVids, volInfo.Id)
+				removed = append(removed, storage.VolumeInfo{Id: needle.VolumeId(volInfo.Id), Collection: volInfo.Collection})
 			}
 		}
 
@@ -572,10 +563,10 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			}
 			for _, v := range deletedVolumes {
 				glog.V(1).Infof("master see deleted volume %d from %s", uint32(v.Id), dn.Url())
-				if !shouldBroadcastVolumeRemoval(dn, v.Id) || ms.Topo.HasVolumeAtAddress(v.Collection, v.Id, dn) {
+				if !shouldBroadcastVolumeRemoval(dn, v.Id) {
 					continue
 				}
-				message.DeletedVids = append(message.DeletedVids, uint32(v.Id))
+				removed = append(removed, v)
 			}
 			ms.Topo.NoteWarmupReport(warmupTerm, dn, topology.WarmupVolumes)
 		}
@@ -598,9 +589,6 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				message.NewEcVids = append(message.NewEcVids, s.Id)
 			}
 			for _, s := range heartbeat.DeletedEcShards {
-				if ms.Topo.HasEcShardsAtAddress(needle.VolumeId(s.Id), dn) {
-					continue
-				}
 				message.DeletedEcVids = append(message.DeletedEcVids, s.Id)
 			}
 
@@ -616,16 +604,14 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				message.NewEcVids = append(message.NewEcVids, uint32(s.VolumeId))
 			}
 			for _, s := range deletedShards {
-				if dn.HasVolumesById(s.VolumeId) || ms.Topo.HasEcShardsAtAddress(s.VolumeId, dn) {
+				if dn.HasVolumesById(s.VolumeId) {
 					continue
 				}
 				message.DeletedEcVids = append(message.DeletedEcVids, uint32(s.VolumeId))
 			}
 			ms.Topo.NoteWarmupReport(warmupTerm, dn, topology.WarmupEcShards)
 		}
-		if len(message.NewVids) > 0 || len(message.DeletedVids) > 0 || len(message.NewEcVids) > 0 || len(message.DeletedEcVids) > 0 {
-			ms.broadcastVolumeLocation(message)
-		}
+		ms.broadcastNodeChanges(message, dn, removed)
 		dn.ReportLock.Unlock()
 
 		// Checked after everything the heartbeat carried has been applied, so a
@@ -997,6 +983,28 @@ func (ms *MasterServer) broadcastWritableChanges(ctx context.Context) {
 		case <-changed:
 			ms.broadcastVolumeLocationsToClients(ms.Topo.TakeWritableChanges())
 		}
+	}
+}
+
+// broadcastNodeChanges tells the clients what changed on dn, with the removed
+// volumes and message.DeletedEcVids as the removals. Clients know locations by
+// address, so what another node serves at dn's has not gone.
+func (ms *MasterServer) broadcastNodeChanges(message *master_pb.VolumeLocation, dn *topology.DataNode, removed []storage.VolumeInfo) {
+	if len(message.NewVids) == 0 && len(removed) == 0 && len(message.NewEcVids) == 0 && len(message.DeletedEcVids) == 0 {
+		return
+	}
+	ms.nodeChangesLock.Lock()
+	defer ms.nodeChangesLock.Unlock()
+	for _, v := range removed {
+		if !ms.Topo.HasVolumeAtAddress(v.Collection, v.Id, dn) {
+			message.DeletedVids = append(message.DeletedVids, uint32(v.Id))
+		}
+	}
+	message.DeletedEcVids = slices.DeleteFunc(message.DeletedEcVids, func(vid uint32) bool {
+		return ms.Topo.HasEcShardsAtAddress(needle.VolumeId(vid), dn)
+	})
+	if len(message.NewVids) > 0 || len(message.DeletedVids) > 0 || len(message.NewEcVids) > 0 || len(message.DeletedEcVids) > 0 {
+		ms.broadcastVolumeLocation(message)
 	}
 }
 

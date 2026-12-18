@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -372,6 +373,25 @@ func takeRemovals(updates chan *master_pb.KeepConnectedResponse) (vids, ecVids [
 	}
 }
 
+// applyUpdates follows updates as a client does, which knows one address here.
+func applyUpdates(updates chan *master_pb.KeepConnectedResponse, vids, ecVids map[uint32]bool) {
+	for len(updates) > 0 {
+		location := (<-updates).GetVolumeLocation()
+		for _, vid := range location.GetNewVids() {
+			vids[vid] = true
+		}
+		for _, vid := range location.GetDeletedVids() {
+			delete(vids, vid)
+		}
+		for _, vid := range location.GetNewEcVids() {
+			ecVids[vid] = true
+		}
+		for _, vid := range location.GetDeletedEcVids() {
+			delete(ecVids, vid)
+		}
+	}
+}
+
 // Clients know locations by address, so they are told of a removal only once
 // the lookup names no node there.
 func TestSendHeartbeatDepartedNodeLeavesVolumesServedAtItsAddress(t *testing.T) {
@@ -452,25 +472,54 @@ func TestSendHeartbeatOverlappingReportsLeaveClientsInStep(t *testing.T) {
 		}
 		close(start)
 		wg.Wait()
-		for len(updates) > 0 {
-			location := (<-updates).GetVolumeLocation()
-			for _, vid := range location.GetNewVids() {
-				clientVids[vid] = true
-			}
-			for _, vid := range location.GetDeletedVids() {
-				delete(clientVids, vid)
-			}
-			for _, vid := range location.GetNewEcVids() {
-				clientEcVids[vid] = true
-			}
-			for _, vid := range location.GetDeletedEcVids() {
-				delete(clientEcVids, vid)
-			}
-		}
+		applyUpdates(updates, clientVids, clientEcVids)
 		require.EqualValues(t, 10+round, dn.ToDataNodeInfo(topology.VolumeFilter{}).DiskInfos[""].MaxVolumeCount, "round %d: capacity", round)
 		require.True(t, dn.HasConsistentVolumeIndex(), "round %d: volume index", round)
 		require.Equal(t, len(ms.Topo.Lookup("", 7)) > 0, clientVids[7], "round %d: volume", round)
 		require.Equal(t, len(ms.Topo.Lookup("", 17)) > 0, clientEcVids[17], "round %d: ec volume", round)
 		require.Equal(t, dn.HasEcShards(17), clientEcVids[17], "round %d: ec shards", round)
+	}
+}
+
+// A removal checked before another node at the address took the volume over must
+// reach the clients before that node's addition does.
+func TestBroadcastNodeChangesSendsARemovalBeforeALaterAddition(t *testing.T) {
+	ms, updates, _, _ := sharedAddressMaster(t)
+	rack := ms.Topo.GetOrCreateDataCenter("dc").GetOrCreateRack("rack")
+	old, fresh := rack.FindDataNodeById("vs-1"), rack.FindDataNodeById("vs-2")
+	hold := func(dn *topology.DataNode) {
+		ms.Topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{{Id: 7, Version: 3}}, dn)
+		ms.Topo.SyncDataNodeEcShards([]*master_pb.VolumeEcShardInformationMessage{{Id: 17, EcIndexBits: 1}}, dn)
+	}
+	drop := func(dn *topology.DataNode) (removed []storage.VolumeInfo) {
+		_, removed, _ = ms.Topo.SyncDataNodeRegistration(nil, dn)
+		ms.Topo.SyncDataNodeEcShards(nil, dn)
+		return removed
+	}
+	for round := 0; round < 200; round++ {
+		drop(fresh)
+		hold(old)
+		clientVids, clientEcVids := map[uint32]bool{7: true}, map[uint32]bool{17: true}
+		var wg sync.WaitGroup
+		broadcast := func(message *master_pb.VolumeLocation, dn *topology.DataNode, removed []storage.VolumeInfo) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ms.broadcastNodeChanges(message, dn, removed)
+			}()
+			// long enough to get to the fence
+			time.Sleep(200 * time.Microsecond)
+		}
+
+		ms.fenceAnnouncementLock.Lock()
+		broadcast(&master_pb.VolumeLocation{DeletedEcVids: []uint32{17}}, old, drop(old))
+		hold(fresh)
+		broadcast(&master_pb.VolumeLocation{NewVids: []uint32{7}, NewEcVids: []uint32{17}}, fresh, nil)
+		ms.fenceAnnouncementLock.Unlock()
+		wg.Wait()
+
+		applyUpdates(updates, clientVids, clientEcVids)
+		require.True(t, clientVids[7], "round %d: volume", round)
+		require.True(t, clientEcVids[17], "round %d: ec volume", round)
 	}
 }
