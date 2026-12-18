@@ -1,12 +1,16 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/internal/testutil/waits"
 )
 
 // A failed fsync of the store's file leaves a durable fault marker on another
@@ -107,29 +111,46 @@ func TestWALStoreFaultMarkerWriteFailureStopsTheProcess(t *testing.T) {
 	if err := os.Mkdir(FaultMarkerPath(markerDir, path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	var stopped atomic.Pointer[error]
+	var stopped, fatal waits.Event
+	oldFatal, oldExit := faultFatalAfter, faultFatalExit
+	faultFatalAfter = 300 * time.Millisecond
+	faultFatalExit = func(error) { fatal.Mark() }
 	s, err := CreateWALStoreWithOptions(path, 32, 4096, WALStoreOptions{
 		WMode:          WModeStrict,
 		FaultMarkerDir: markerDir,
-		FailStop:       func(err error) { stopped.Store(&err) },
+		FailStop:       func(error) { stopped.Mark() },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = s.Close() })
 	s.DisableAutoFlushForRecoveryTest()
 	s.syncWALFile = func() error { return syscall.EIO }
 	if _, err := s.Write(0, makeBlock(4096, 0x53)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Sync(); err == nil {
-		t.Fatal("Sync succeeded with a failing fsync and no marker")
-	}
+	ctx, cancel := waits.Deadline(t, context.Background(), 20*time.Second)
+	defer cancel()
+	syncDone := make(chan error, 1)
+	go func() { _, err := s.Sync(); syncDone <- err }()
 	// Without a durable marker a restart would serve the cached pages: the
-	// process must stop rather than report and keep running.
-	if stopped.Load() == nil {
-		t.Fatal("the fault marker could not be written and FailStop was not called")
+	// process stops (FailStop, then the hard exit at the fatal deadline), and
+	// the faulting caller is not released while it lives.
+	if err := stopped.Wait(ctx, "FailStop is called: the fault marker cannot be written"); err != nil {
+		t.Fatal(err)
 	}
+	if err := fatal.Wait(ctx, "the hard exit fires at the fatal deadline"); err != nil {
+		t.Fatal(err)
+	}
+	if len(syncDone) != 0 {
+		t.Fatal("the faulting Sync returned while the process lives, with no durable marker")
+	}
+	// Join the caller before the hooks are restored (a test release only).
+	s.releaseFaultWaitersForTest()
+	if serr, err := waits.Recv(ctx, "the faulting Sync after the test release", syncDone); err != nil || serr == nil {
+		t.Fatalf("the Sync after the release: %v %v; want the fault", serr, err)
+	}
+	_ = s.Close()
+	faultFatalAfter, faultFatalExit = oldFatal, oldExit
 }
 
 func TestClearFaultRemovesTheMarkerAndTheStoreOpensAgain(t *testing.T) {
