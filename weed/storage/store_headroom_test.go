@@ -362,7 +362,7 @@ func TestCommitFreeLocationSettlesAsBytesLand(t *testing.T) {
 	}
 }
 
-func TestFindReplacedLocation(t *testing.T) {
+func TestReserveReplacedLocation(t *testing.T) {
 	const floor = 1000 * testMiB
 	const vid = needle.VolumeId(1)
 	s, loc, disk := newHeadroomStore(t, 2*floor, floor)
@@ -379,13 +379,21 @@ func TestFindReplacedLocation(t *testing.T) {
 		need     uint64
 		want     *DiskLocation
 	}{
-		{"under the floor", vid, types.HardDriveType, 30 * testMiB, loc},
 		{"more than the disk has", vid, types.HardDriveType, 50 * testMiB, nil},
 		{"no replica", vid + 1, types.HardDriveType, 30 * testMiB, nil},
 		{"other disk type", vid, types.SsdType, 30 * testMiB, nil},
+		{"under the floor", vid, types.HardDriveType, 30 * testMiB, loc},
+		{"already promised", vid, types.HardDriveType, 30 * testMiB, nil},
 	} {
-		if got := s.FindReplacedLocation(tc.vid, tc.diskType, tc.need); got != tc.want {
+		if got := s.ReserveReplacedLocation(tc.vid, tc.diskType, tc.need); got != tc.want {
 			t.Errorf("%s: location = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+	if got := loc.ReservedSpace.Load(); got != 30*testMiB {
+		t.Errorf("ReservedSpace = %d MiB; want 30", got/testMiB)
+	}
+	s.ReleaseFreeLocation(loc, 30*testMiB)
+	if got := loc.ReservedSpace.Load(); got != 0 {
+		t.Errorf("ReservedSpace after the release = %d; want 0", got)
 	}
 }

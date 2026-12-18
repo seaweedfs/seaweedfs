@@ -6949,8 +6949,7 @@ impl VolumeGrpcService {
                 Some(vid),
             );
             if location.is_none() && has_remote_dat {
-                location = store.find_replaced_location(vid, &requested_disk_type, needed_space);
-                needed_space = 0;
+                location = store.reserve_replaced_location(vid, &requested_disk_type, needed_space);
             }
             let Some(loc_idx) = location else {
                 return Err(Status::internal(format!(
@@ -12835,8 +12834,9 @@ mod tests {
             make_remote_only_service("copy_to_low_disk");
         let (port, _shutdown) = serve_source(source_service).await;
 
-        // available_space stays 0 without check_disk_space, so no disk has room.
         let (dest_service, dest_tmp) = make_local_service_with_volume("", None);
+        dest_service.state.store.write().unwrap().locations[0].min_free_space =
+            MinFreeSpace::Bytes(u64::MAX);
         let dest_dat = format!("{}/1.dat", dest_tmp.path().to_str().unwrap());
         assert!(std::path::Path::new(&dest_dat).exists());
 

@@ -415,6 +415,11 @@ impl Store {
             },
             replace_vid,
         )?;
+        self.reserve_space(loc_idx, need);
+        Some(loc_idx)
+    }
+
+    fn reserve_space(&self, loc_idx: usize, need: u64) {
         let loc = &self.locations[loc_idx];
         let (all, free) = (self.disk_stats_of)(&loc.directory);
         loc.reserved_space.fetch_add(need, Ordering::Relaxed);
@@ -424,27 +429,29 @@ impl Store {
                 .saturating_sub(loc.reserved_space.load(Ordering::Relaxed)),
             Ordering::Relaxed,
         );
-        Some(loc_idx)
     }
 
-    /// Mirrors Go's Store.FindReplacedLocation: the location where a
-    /// remote-backed copy can replace the replica of `vid` although
-    /// reserve_free_location refuses the disk as low on space. One .idx takes
-    /// the place of another and a local .dat goes away, so the disk only has
-    /// to hold `need` bytes.
-    pub fn find_replaced_location(
+    /// Mirrors Go's Store.ReserveReplacedLocation: reserves `need` on the
+    /// location where a remote-backed copy can replace the replica of `vid`
+    /// although reserve_free_location refuses the disk as low on space. One
+    /// .idx takes the place of another and a local .dat goes away, so the
+    /// disk only has to hold `need` bytes until the swap. The caller
+    /// holds the store write lock, so check and charge are one step.
+    pub fn reserve_replaced_location(
         &self,
         vid: VolumeId,
         disk_type: &DiskType,
         need: u64,
     ) -> Option<usize> {
-        self.locations.iter().position(|loc| {
+        let loc_idx = self.locations.iter().position(|loc| {
             loc.disk_type == *disk_type
                 && !loc.read_only_mount
                 && loc.find_volume(vid).is_some()
                 && (self.disk_stats_of)(&loc.directory).1
                     > loc.reserved_space.load(Ordering::Relaxed) + need
-        })
+        })?;
+        self.reserve_space(loc_idx, need);
+        Some(loc_idx)
     }
 
     /// Mirrors Go's Store.ReleaseFreeLocation: returns space
@@ -2559,9 +2566,9 @@ mod tests {
         assert_eq!(store.reserve_free_location(30 * MIB, pred, None), None);
     }
 
-    // Mirrors Go's TestFindReplacedLocation.
+    // Mirrors Go's TestReserveReplacedLocation.
     #[test]
-    fn test_find_replaced_location() {
+    fn test_reserve_replaced_location() {
         let _g = FAKE_DISK_LOCK.lock().unwrap();
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap();
@@ -2575,17 +2582,22 @@ mod tests {
 
         let hdd = DiskType::HardDrive;
         for (name, vid, disk_type, need, want) in [
-            ("under the floor", vid, &hdd, 30 * MIB, Some(0)),
             ("more than the disk has", vid, &hdd, 50 * MIB, None),
             ("no replica", VolumeId(2), &hdd, 30 * MIB, None),
             ("other disk type", vid, &DiskType::Ssd, 30 * MIB, None),
+            ("under the floor", vid, &hdd, 30 * MIB, Some(0)),
+            ("already promised", vid, &hdd, 30 * MIB, None),
         ] {
             assert_eq!(
-                store.find_replaced_location(vid, disk_type, need),
+                store.reserve_replaced_location(vid, disk_type, need),
                 want,
                 "{name}"
             );
         }
+        let reserved = || store.locations[0].reserved_space.load(Ordering::Relaxed);
+        assert_eq!(reserved(), 30 * MIB);
+        store.release_free_location(0, 30 * MIB);
+        assert_eq!(reserved(), 0);
     }
 
     // Mirrors Go's TestReleaseFreeLocationRestoresReservation: a failed copy

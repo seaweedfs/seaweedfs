@@ -405,21 +405,27 @@ func (s *Store) ReserveFreeLocation(need uint64, filterFn func(location *DiskLoc
 	if location == nil {
 		return nil
 	}
-	status := diskStatusOf(location.Directory)
-	location.ReservedSpace.Add(need)
-	if available := location.MinFreeSpace.AvailableSpace(status.Free, status.All); available > location.ReservedSpace.Load() {
-		location.AvailableSpace.Store(available - location.ReservedSpace.Load())
-	} else {
-		location.AvailableSpace.Store(0)
-	}
+	location.reserveSpace(need)
 	return location
 }
 
-// FindReplacedLocation returns the location where a remote-backed copy can
-// replace the replica of vid although ReserveFreeLocation refuses the disk as
-// low on space: one .idx takes the place of another and a local .dat goes
-// away, so the disk only has to hold need bytes until the swap.
-func (s *Store) FindReplacedLocation(vid needle.VolumeId, diskType DiskType, need uint64) *DiskLocation {
+func (l *DiskLocation) reserveSpace(need uint64) {
+	status := diskStatusOf(l.Directory)
+	l.ReservedSpace.Add(need)
+	if available := l.MinFreeSpace.AvailableSpace(status.Free, status.All); available > l.ReservedSpace.Load() {
+		l.AvailableSpace.Store(available - l.ReservedSpace.Load())
+	} else {
+		l.AvailableSpace.Store(0)
+	}
+}
+
+// ReserveReplacedLocation reserves need on the location where a remote-backed
+// copy can replace the replica of vid although ReserveFreeLocation refuses the
+// disk as low on space: one .idx takes the place of another and a local .dat
+// goes away, so the disk only has to hold need bytes until the swap.
+func (s *Store) ReserveReplacedLocation(vid needle.VolumeId, diskType DiskType, need uint64) *DiskLocation {
+	s.volumeCreateLock.Lock()
+	defer s.volumeCreateLock.Unlock()
 	for _, location := range s.Locations {
 		if location.DiskType != diskType || location.readOnlyMount || location.isDiskUnavailable.Load() {
 			continue
@@ -428,6 +434,7 @@ func (s *Store) FindReplacedLocation(vid needle.VolumeId, diskType DiskType, nee
 			continue
 		}
 		if diskStatusOf(location.Directory).Free > location.ReservedSpace.Load()+need {
+			location.reserveSpace(need)
 			return location
 		}
 	}
