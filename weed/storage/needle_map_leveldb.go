@@ -52,7 +52,9 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 	m.indexFile = indexFile
 	if !isLevelDbFresh(dbFileName, indexFile) {
 		glog.V(1).Infof("Start to Generate %s from %s", dbFileName, indexFile.Name())
-		generateLevelDbFile(dbFileName, indexFile)
+		if err = generateLevelDbFile(dbFileName, indexFile); err != nil {
+			return nil, fmt.Errorf("rebuild %s: %w", dbFileName, err)
+		}
 		glog.V(1).Infof("Finished Generating %s from %s", dbFileName, indexFile.Name())
 	}
 	idxStat, err := indexFile.Stat()
@@ -115,38 +117,33 @@ func isLevelDbFresh(dbFileName string, indexFile *os.File) bool {
 	return dbStat.ModTime().After(indexStat.ModTime())
 }
 
-func generateLevelDbFile(dbFileName string, indexFile *os.File) error {
+func generateLevelDbFile(dbFileName string, indexFile *os.File) (err error) {
+	// A stale database may belong to a different compaction generation. Its
+	// watermark and keys absent from the current index cannot be reused.
+	if err = os.RemoveAll(dbFileName); err != nil {
+		return err
+	}
 	db, err := leveldb.OpenFile(dbFileName, nil)
 	if err != nil {
 		return err
 	}
-	defer db.Close()
-
-	watermark := getWatermark(db)
-	if stat, err := indexFile.Stat(); err != nil {
-		glog.Fatalf("stat file %s: %v", indexFile.Name(), err)
-		return err
-	} else {
-		// A watermark past the end of the .idx means the .ldb is stale relative
-		// to the index it must mirror (e.g. an interrupted compaction left the
-		// old .ldb beside a freshly swapped, shorter .idx). Trusting it would
-		// replay zero entries and silently poison the needle map, so rebuild
-		// from offset 0 instead.
-		// Compare in entries, not bytes: watermark*NeedleMapEntrySize can
-		// overflow uint64 for a corrupted watermark and wrap past the size check.
-		if watermark > uint64(stat.Size())/NeedleMapEntrySize {
-			glog.Warningf("stale watermark %d for %s (filesize %d); rebuilding leveldb from start", watermark, dbFileName, stat.Size())
-			watermark = 0
+	defer func() {
+		if closeErr := db.Close(); err == nil {
+			err = closeErr
 		}
-		glog.V(1).Infof("generateLevelDbFile %s, watermark %d, num of entries:%d", dbFileName, watermark, (uint64(stat.Size())-watermark*NeedleMapEntrySize)/NeedleMapEntrySize)
-	}
-	return idx.WalkIndexFile(indexFile, watermark, func(key NeedleId, offset Offset, size Size) error {
+		if err != nil {
+			// Do not let the failed rebuild's fresh LOG timestamp make a partial
+			// database look usable on the next load.
+			if removeErr := os.RemoveAll(dbFileName); removeErr != nil {
+				glog.Warningf("remove failed rebuild %s: %v", dbFileName, removeErr)
+			}
+		}
+	}()
+	return idx.WalkIndexFile(indexFile, 0, func(key NeedleId, offset Offset, size Size) error {
 		if !offset.IsZero() && !size.IsDeleted() {
-			levelDbWrite(db, key, offset, size, false, 0)
-		} else {
-			levelDbDelete(db, key)
+			return levelDbWrite(db, key, offset, size, false, 0)
 		}
-		return nil
+		return levelDbDelete(db, key)
 	})
 }
 
@@ -435,6 +432,12 @@ func (m *LevelDbNeedleMap) DoOffsetLoading(v *Volume, indexFile *os.File, startF
 	}
 	m.version = version
 	dbFileName := v.FileName(".cpldb")
+	if startFrom == 0 {
+		// A new compaction must never inherit keys from an abandoned copy.
+		if err = os.RemoveAll(dbFileName); err != nil {
+			return err
+		}
+	}
 	db, dbErr := leveldb.OpenFile(dbFileName, nil)
 	defer func() {
 		if dbErr == nil {

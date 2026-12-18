@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -8,8 +9,141 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
+
+func TestReconcileMarkerAfterBothRenamesDropsStaleIndexes(t *testing.T) {
+	for _, splitIndex := range []bool{false, true} {
+		t.Run(map[bool]string{false: "same directory", true: "separate index directory"}[splitIndex], func(t *testing.T) {
+			dir, idxDir := t.TempDir(), ""
+			idxDir = dir
+			if splitIndex {
+				idxDir = t.TempDir()
+			}
+			v, err := NewVolume(dir, idxDir, "", 1, NeedleMapLevelDb, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := newRandomNeedle(2)
+			for _, n := range []*needle.Needle{newRandomNeedle(1), want} {
+				if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := v.deleteNeedle2(newEmptyNeedle(1), false); err != nil {
+				t.Fatal(err)
+			}
+			if err := v.CompactByIndex(nil); err != nil {
+				t.Fatal(err)
+			}
+			v.Close() // leaves the old .ldb with its freshly written LOG
+			if err := os.Rename(v.FileName(".cpd"), v.FileName(".dat")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(v.FileName(".cpx"), v.FileName(".idx")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(v.FileName(".rdb"), []byte("stale"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := v.writeCompactCommitMarker(); err != nil {
+				t.Fatal(err)
+			}
+			if err := v.reconcileCompactState(); err != nil {
+				t.Fatal(err)
+			}
+			for _, ext := range []string{".cpc", ".ldb", ".rdb"} {
+				mustNotExist(t, v.FileName(ext))
+			}
+			reloaded, err := NewVolume(dir, idxDir, "", 1, NeedleMapLevelDb, nil, nil, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reloaded.Close()
+			got := &needle.Needle{Id: types.NeedleId(2)}
+			if _, err := reloaded.readNeedle(got, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Data, want.Data) {
+				t.Fatal("compacted needle reads through a stale offset")
+			}
+			if _, ok := reloaded.nm.Get(1); ok {
+				t.Fatal("deleted needle resurrected")
+			}
+		})
+	}
+}
+
+func TestReconcileRollBackRemovesCompactionDatabase(t *testing.T) {
+	for _, withCopy := range []bool{false, true} {
+		dir := t.TempDir()
+		v := &Volume{dir: dir, dirIdx: dir, Id: 1}
+		if err := os.MkdirAll(v.FileName(".cpldb"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(v.FileName(".cpldb"), "stale"), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if withCopy {
+			for _, ext := range []string{".cpd", ".cpx"} {
+				if err := os.WriteFile(v.FileName(ext), nil, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := v.reconcileCompactState(); err != nil {
+			t.Fatal(err)
+		}
+		mustNotExist(t, v.FileName(".cpldb"))
+	}
+}
+
+func TestLevelDbCompactionRetryDoesNotResurrectDeletedKey(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapLevelDb, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	for i := uint64(1); i <= 3; i++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(i), true, false, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatal(err)
+	}
+	mustExist(t, v.FileName(".cpldb"))
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(4), true, false, false); err != nil {
+		t.Fatal(err)
+	}
+	v.lastCompactRevision++ // force makeupDiff to reject the copy
+	if err := v.CommitCompact(); err == nil {
+		t.Fatal("expected makeupDiff failure")
+	}
+	mustNotExist(t, v.FileName(".cpldb"))
+	if v.tmpNm != nil {
+		t.Fatal("abandoned temporary map retained")
+	}
+	if _, err := v.deleteNeedle2(newEmptyNeedle(2), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.CommitCompact(); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := v.nm.Get(2); ok {
+		t.Fatalf("deleted key resurrected after retry: %v", got)
+	}
+	for _, id := range []types.NeedleId{1, 3} {
+		if _, err := v.readNeedle(&needle.Needle{Id: id}, nil, nil); err != nil {
+			t.Fatalf("read %d: %v", id, err)
+		}
+	}
+}
 
 // fileExists is a tiny test helper for asserting file presence.
 func mustNotExist(t *testing.T, path string) {

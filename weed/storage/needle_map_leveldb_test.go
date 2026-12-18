@@ -10,6 +10,7 @@ import (
 
 	"github.com/syndtr/goleveldb/leveldb"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -70,6 +71,96 @@ func TestGenerateLevelDbFileStaleWatermarkRebuilds(t *testing.T) {
 		if _, err := db.Get(keyBytes, nil); err != nil {
 			t.Fatalf("needle %d missing after rebuild (stale watermark poisoned the map): %v", i, err)
 		}
+	}
+}
+
+func TestGenerateLevelDbFileReplacesPreviousGeneration(t *testing.T) {
+	for _, watermark := range []uint64{0, watermarkBatchSize} {
+		t.Run(fmt.Sprint(watermark), func(t *testing.T) {
+			dir := t.TempDir()
+			indexFile, err := os.Create(filepath.Join(dir, "1.idx"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer indexFile.Close()
+			for i := uint64(1); i <= watermarkBatchSize+1; i++ {
+				if _, err := indexFile.Write(needle_map.ToBytes(types.NeedleId(i), types.ToOffset(int64(i*1024)), 512)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dbPath := filepath.Join(dir, "1.ldb")
+			db, err := leveldb.OpenFile(dbPath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const dropped = types.NeedleId(watermarkBatchSize + 100)
+			if err := levelDbWrite(db, 1, types.ToOffset(8192), 512, false, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := levelDbWrite(db, dropped, types.ToOffset(16384), 512, false, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := setWatermark(db, watermark); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := generateLevelDbFile(dbPath, indexFile); err != nil {
+				t.Fatal(err)
+			}
+			db, err = leveldb.OpenFile(dbPath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			m := &LevelDbNeedleMap{db: db}
+			if got, ok := m.Get(1); !ok || got.Offset != types.ToOffset(1024) {
+				t.Fatalf("first key retained its old offset: %v, found=%t", got, ok)
+			}
+			if got, ok := m.Get(dropped); ok {
+				t.Fatalf("dropped key survived rebuild: %v", got)
+			}
+		})
+	}
+}
+
+func TestLevelDbOffsetLoadingClearsPreviousCompaction(t *testing.T) {
+	dir := t.TempDir()
+	v := &Volume{dir: dir, dirIdx: dir, Id: 1, volumeInfo: &volume_server_pb.VolumeInfo{Version: uint32(needle.GetCurrentVersion())}}
+	indexFile, err := os.Create(v.FileName(".cpx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexFile.Close()
+	if _, err := indexFile.Write(needle_map.ToBytes(1, types.ToOffset(1024), 512)); err != nil {
+		t.Fatal(err)
+	}
+	first := &LevelDbNeedleMap{}
+	if err := first.DoOffsetLoading(v, indexFile, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := indexFile.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := indexFile.WriteAt(needle_map.ToBytes(2, types.ToOffset(2048), 512), 0); err != nil {
+		t.Fatal(err)
+	}
+	second := &LevelDbNeedleMap{}
+	if err := second.DoOffsetLoading(v, indexFile, 0); err != nil {
+		t.Fatal(err)
+	}
+	db, err := leveldb.OpenFile(v.FileName(".cpldb"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	m := &LevelDbNeedleMap{db: db}
+	if _, ok := m.Get(1); ok {
+		t.Fatal("previous compaction key survived a fresh offset load")
+	}
+	if _, ok := m.Get(2); !ok {
+		t.Fatal("new compaction key missing")
 	}
 }
 
