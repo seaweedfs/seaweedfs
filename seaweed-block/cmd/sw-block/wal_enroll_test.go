@@ -68,10 +68,18 @@ func v114StoreForEnroll(t *testing.T) string {
 	return path
 }
 
+// runEnroll runs the enrollment with the operator's statement that the host
+// was freshly booted and nothing has opened the store since.
 func runEnroll(t *testing.T, path, markerDir, lockDir string) (int, string, string) {
 	t.Helper()
+	return runEnrollArgs(t, path, markerDir, lockDir, "--after-fresh-boot")
+}
+
+func runEnrollArgs(t *testing.T, path, markerDir, lockDir string, extra ...string) (int, string, string) {
+	t.Helper()
 	var out, errb bytes.Buffer
-	code := run([]string{"ops", "wal-enroll", "--path", path, "--fault-marker-dir", markerDir, "--volume-id", "v1", "--volume-lock-dir", lockDir}, &out, &errb)
+	args := append([]string{"ops", "wal-enroll", "--path", path, "--fault-marker-dir", markerDir, "--volume-id", "v1", "--volume-lock-dir", lockDir}, extra...)
+	code := run(args, &out, &errb)
 	return code, out.String(), errb.String()
 }
 
@@ -167,5 +175,49 @@ func TestOpsWALEnrollNeedsItsArguments(t *testing.T) {
 	var out, errb bytes.Buffer
 	if code := run([]string{"ops", "wal-enroll", "--path", "x"}, &out, &errb); code != ops.VolumeStatusExitInvalid {
 		t.Fatalf("enroll without --fault-marker-dir and --volume-id: exit %d; want %d", code, ops.VolumeStatusExitInvalid)
+	}
+}
+
+// The fresh-boot precondition is an operator statement the store cannot fully
+// observe: without --after-fresh-boot the enrollment refuses, prints the
+// procedure, and changes nothing.
+func TestOpsWALEnrollRequiresTheFreshBootStatement(t *testing.T) {
+	path, markers, locks := v114StoreForEnroll(t), t.TempDir(), t.TempDir()
+	before, _ := os.ReadFile(path)
+	code, out, errb := runEnrollArgs(t, path, markers, locks)
+	if code != ops.VolumeStatusExitUnhealthy || !strings.HasPrefix(out, "fresh boot required: ") ||
+		!strings.Contains(out, "reboot the host") || !strings.Contains(out, "--after-fresh-boot") {
+		t.Fatalf("enroll without --after-fresh-boot: exit %d, stdout %q, stderr %q; want 1, 'fresh boot required: ', the procedure and the flag", code, out, errb)
+	}
+	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
+		t.Fatal("the refused enroll changed the store")
+	}
+}
+
+// The part of the precondition the store can see: a dirty mark of this boot is
+// a potential mutation in this boot, and refuses even with the statement.
+func TestOpsWALEnrollRefusesADirtyMarkOfThisBoot(t *testing.T) {
+	path, markers, locks := v114StoreForEnroll(t), t.TempDir(), t.TempDir()
+	s, err := storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{FaultMarkerDir: markers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write(7, make([]byte, 4096)); err != nil { // unsynced: this boot's dirty mark
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	if _, err := os.Stat(storage.DirtyMarkPath(markers, path)); err != nil {
+		t.Fatalf("setup: no dirty mark of this boot: %v", err)
+	}
+	before, _ := os.ReadFile(path)
+	code, out, errb := runEnroll(t, path, markers, locks)
+	if code != ops.VolumeStatusExitUnhealthy || !strings.HasPrefix(out, "reboot first: ") {
+		t.Fatalf("enroll with a dirty mark of this boot: exit %d, stdout %q, stderr %q; want 1 and 'reboot first: '", code, out, errb)
+	}
+	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
+		t.Fatal("the refused enroll changed the store")
 	}
 }
