@@ -61,7 +61,7 @@ func (vs *VolumeServer) volumeLoadGuard(vid needle.VolumeId) (func(), bool) {
 }
 
 // VolumeCopy copy the .idx .dat .vif files, and mount the volume
-func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stream volume_server_pb.VolumeServer_VolumeCopyServer) error {
+func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stream volume_server_pb.VolumeServer_VolumeCopyServer) (copyErr error) {
 	if err := vs.checkGrpcAdminAuth(stream.Context()); err != nil {
 		return err
 	}
@@ -408,13 +408,17 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 					// displaced; put the preserved files back. A surviving
 					// partial — like an incoming .vif kept for a coexisting
 					// EC volume — is dropped so the original comes back.
-					restoreReplacedVolumeFiles(replacedLinks)
+					unrestored := restoreReplacedVolumeFiles(replacedLinks)
 					replacedLinks = nil
 					// Only a replica the store deleted gets remounted; an
-					// unmounted one goes back to files on disk, as found.
-					if replacedRemoved {
+					// unmounted one goes back to files on disk, as found. One
+					// with a file missing stays off.
+					if len(unrestored) > 0 {
+						copyErr = fmt.Errorf("%w; the replaced replica stays unmounted, its files are kept in %s", copyErr, strings.Join(unrestored, ", "))
+					} else if replacedRemoved {
 						if remountErr := vs.store.MountVolumeClaimed(needle.VolumeId(req.VolumeId), &req.Collection); remountErr != nil {
 							glog.Warningf("remount replaced replica of volume %d: %v", req.VolumeId, remountErr)
+							copyErr = fmt.Errorf("%w; remount replaced replica: %v", copyErr, remountErr)
 						}
 					}
 				}
@@ -503,6 +507,21 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		// the same cloud-tier object the existing volume references.
 		if delErr := vs.store.DeleteVolume(needle.VolumeId(req.VolumeId), false, false, true); delErr != nil {
 			err = fmt.Errorf("failed to delete existing volume %d: %v", req.VolumeId, delErr)
+			if datSize, _, _ := replaced.FileStat(); datSize > 0 {
+				// Refused before any file went: the replica stays open.
+				for _, link := range replacedLinks {
+					os.Remove(link)
+				}
+				replacedLinks = nil
+				return err
+			}
+			// The delete closed the replica and may have removed some of its
+			// files, so the rollback puts them back and mounts it again.
+			if unmountErr := vs.store.UnmountVolume(needle.VolumeId(req.VolumeId)); unmountErr != nil {
+				glog.Warningf("unmount volume %d after its failed delete: %v", req.VolumeId, unmountErr)
+			} else {
+				replacedRemoved = true
+			}
 			return err
 		}
 		replacedRemoved = true
@@ -657,20 +676,29 @@ func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete 
 // their base names after a failed swap. A leftover at the basename is a
 // surviving partial of the copy — it comes off first so the restored set
 // stays one generation. The link is kept whenever it cannot go back: an
-// existing path does not mean the copy's write succeeded.
-func restoreReplacedVolumeFiles(links []string) {
+// existing path does not mean the copy's write succeeded. Those links are
+// returned.
+func restoreReplacedVolumeFiles(links []string) (unrestored []string) {
 	for _, link := range links {
 		base := replacedBaseOf(link)
-		if _, err := os.Stat(base); err == nil {
+		if baseInfo, err := os.Stat(base); err == nil {
+			// A failed delete can leave the linked file itself in place.
+			if linkInfo, linkErr := os.Stat(link); linkErr == nil && os.SameFile(baseInfo, linkInfo) {
+				os.Remove(link)
+				continue
+			}
 			if rmErr := os.Remove(base); rmErr != nil {
 				glog.Warningf("restore replaced file %s: cannot remove leftover %s: %v", link, base, rmErr)
+				unrestored = append(unrestored, link)
 				continue
 			}
 		}
 		if err := os.Rename(link, base); err != nil {
 			glog.Warningf("restore replaced file %s: %v", link, err)
+			unrestored = append(unrestored, link)
 		}
 	}
+	return unrestored
 }
 
 func replacedBaseOf(link string) string {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -211,6 +212,81 @@ func TestVolumeCopyReplacesReplicaAtSlotLimit(t *testing.T) {
 	}
 	if targetStore.GetVolume(vid) == nil {
 		t.Fatal("replaced volume was not mounted")
+	}
+}
+
+// Deleting a replica takes its .dat before its .idx, so a disk that keeps the
+// .idx leaves half a replica behind.
+func TestVolumeCopyPutsReplicaBackWhenItsDeleteFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	const vid = needle.VolumeId(47)
+	sourceStore := newVolumeCopyTestStore(t, t.TempDir())
+	if err := sourceStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+		needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatalf("add source volume: %v", err)
+	}
+	source := &volumeCopyStatusServer{delegate: &VolumeServer{store: sourceStore}}
+	port := serveGrpc(t, func(server *grpc.Server) {
+		volume_server_pb.RegisterVolumeServerServer(server, source)
+	})
+
+	dataDir, idxDir := t.TempDir(), t.TempDir()
+	targetStore := storage.NewStore(
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		"127.0.0.1", 0, 0, "", "test-store",
+		[]string{dataDir}, []int32{10}, []util.MinFreeSpace{{}},
+		idxDir, storage.NeedleMapInMemory,
+		[]types.DiskType{types.HardDriveType}, [][]string{nil},
+		0, stats.DefaultDiskIOProbeConfig(),
+	)
+	targetStore.Locations[0].AvailableSpace.Store(^uint64(0))
+	t.Cleanup(targetStore.Close)
+	if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+		needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatalf("add target volume: %v", err)
+	}
+	written := &needle.Needle{Id: 11, Cookie: 0x3344, Data: []byte("replica"), Checksum: needle.NewCRC([]byte("replica"))}
+	if _, err := targetStore.WriteVolumeNeedle(vid, written, true, false); err != nil {
+		t.Fatalf("write to the replica: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(idxDir, "copying"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(idxDir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(idxDir, 0755) })
+	target := &VolumeServer{
+		store:                         targetStore,
+		grpcDialOption:                grpc.WithTransportCredentials(insecure.NewCredentials()),
+		AllowUntrustedRemoteEndpoints: true,
+	}
+	err := target.VolumeCopy(&volume_server_pb.VolumeCopyRequest{
+		VolumeId:       uint32(vid),
+		SourceDataNode: fmt.Sprintf("127.0.0.1:%d.%d", port-10000, port),
+	}, &fakeVolumeCopyStream{})
+	if err == nil || !strings.Contains(err.Error(), "failed to delete existing volume") {
+		t.Fatalf("a replica that cannot be deleted must refuse the copy, got: %v", err)
+	}
+
+	read := &needle.Needle{Id: 11, Cookie: 0x3344}
+	if _, err := targetStore.ReadVolumeNeedle(vid, read, nil, nil); err != nil {
+		t.Fatalf("read from the replica: %v", err)
+	}
+	if string(read.Data) != "replica" {
+		t.Errorf("read %q from the replica", read.Data)
+	}
+	for _, dir := range []string{dataDir, idxDir} {
+		backups, err := filepath.Glob(filepath.Join(dir, "copying", "replaced_*"))
+		if err != nil || len(backups) != 0 {
+			t.Errorf("backups left in %s: %v, %v", dir, backups, err)
+		}
+	}
+	if reserved := targetStore.Locations[0].ReservedSpace.Load(); reserved != 0 {
+		t.Errorf("%d bytes still reserved after the copy", reserved)
 	}
 }
 

@@ -3,6 +3,7 @@ package weed_server
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -128,5 +129,31 @@ func TestRestoreReplacedVolumeFilesReplacesSurvivingPartial(t *testing.T) {
 	}
 	if _, err := os.Stat(links[0]); !os.IsNotExist(err) {
 		t.Fatalf("link %s should be consumed by the restore", links[0])
+	}
+}
+
+func TestRestoreReplacedVolumeFilesReportsUnrestoredFile(t *testing.T) {
+	dir := t.TempDir()
+	dat := filepath.Join(dir, "1.dat")
+	if err := os.WriteFile(dat, []byte("replica"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	links, complete := linkReplacedVolumeFiles(dat)
+	if !complete || len(links) != 1 {
+		t.Fatalf("link setup failed: links=%v complete=%v", links, complete)
+	}
+	if err := os.Remove(dat); err != nil {
+		t.Fatal(err)
+	}
+	// a directory with a file in it cannot be removed as a leftover
+	if err := os.MkdirAll(filepath.Join(dat, "x"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if unrestored := restoreReplacedVolumeFiles(links); !slices.Equal(unrestored, links) {
+		t.Fatalf("unrestored = %v, want %v", unrestored, links)
+	}
+	if got, err := os.ReadFile(links[0]); err != nil || string(got) != "replica" {
+		t.Fatalf("the backup must stay: %q, %v", got, err)
 	}
 }
