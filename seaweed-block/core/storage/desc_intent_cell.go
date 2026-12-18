@@ -12,6 +12,8 @@ import (
 	"math"
 	"os"
 	"strings"
+
+	"github.com/seaweedfs/seaweed-block/internal/faultseam"
 )
 
 // The (D) descriptor-intent protocol, candidate B: one checksummed intent
@@ -455,7 +457,24 @@ func EnrollIntentCell(markerDir, path string) error {
 		}
 		return nil
 	}
+	return enrollWrites(f, off, cur, curID, writeCell)
+}
+
+// enrollWrites is the enrollment from its first write on: the initial cell,
+// the fenced pair (two publications, each bracketed in the cell), and the
+// read-back of the pair and the retired cell. Any failure here may leave the
+// store partly enrolled.
+func enrollWrites(f *os.File, off int64, cur descriptorV3, curID slotIDV3, writeCell func(cellRecord) error) error {
+	step := func(name string) error {
+		if h := faultseam.EnrollStep; h != nil { // a test seam; nil in production
+			return h(name)
+		}
+		return nil
+	}
 	if err := writeCell(cellRecord{Kind: "none", Dst: int(curID)}); err != nil {
+		return err
+	}
+	if err := step("cell-written"); err != nil {
 		return err
 	}
 	// The fenced pair: two publications, each bracketed in the cell.
@@ -493,6 +512,11 @@ func EnrollIntentCell(markerDir, path string) error {
 		}
 		seq += 2
 		cur, curID = next, target
+		if seq == 2 {
+			if err := step("published-1"); err != nil {
+				return err
+			}
+		}
 	}
 	// Confirm the pair and the cell from the file.
 	for _, o := range []int64{slotAOffsetV3, slotBOffsetV3} {
@@ -505,7 +529,7 @@ func EnrollIntentCell(markerDir, path string) error {
 			return fmt.Errorf("%w: the slot at %d does not read back fenced (%v)", ErrDescriptorIntentInvalid, o, err)
 		}
 	}
-	page, err = readIntentCellPage(f, off)
+	page, err := readIntentCellPage(f, off)
 	if err != nil {
 		return err
 	}

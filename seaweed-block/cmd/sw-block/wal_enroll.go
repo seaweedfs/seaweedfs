@@ -26,11 +26,18 @@ const walEnrollUsage = `usage: sw-block ops wal-enroll --path FILE --fault-marke
   Use the same --fault-marker-dir, --volume-lock-dir and --volume-id as the
   volume's blockvolume: the host volume lock is held through the enrollment.
 
-  A live holder of the volume refuses it ("held:"); a store the enrollment
-  cannot take (a WAL fault, a half-done upgrade, foreign bytes in the cell
-  page) is refused unchanged ("refused:"); an enrolled store needs nothing
-  ("already enrolled:").
+  A live holder of the volume or of the store file refuses it ("held:"); a
+  store the enrollment cannot take (a WAL fault, a half-done upgrade, foreign
+  bytes in the cell page, fenced slots without a valid cell) is refused
+  before any write and unchanged ("refused:"); an enrolled store needs
+  nothing ("already enrolled:"). A failure after the enrollment's first
+  write may leave the store partly enrolled ("outcome uncertain:", exit 3):
+  do not start the volume; reboot the host, then run the enrollment again
+  with --after-fresh-boot, which completes it.
 `
+
+// walEnrollExitUncertain: the enrollment failed after its first write.
+const walEnrollExitUncertain = 3
 
 // runOpsWALEnroll: the offline enrollment of an existing store.
 func runOpsWALEnroll(args []string, stdout, stderr io.Writer) int {

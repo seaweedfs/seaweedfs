@@ -11,6 +11,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/ops"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"github.com/seaweedfs/seaweed-block/internal/faultseam"
 )
 
 // v114StoreForEnroll rebuilds the v1.1.4 store's files in a temporary
@@ -246,5 +249,199 @@ func TestOpsWALEnrollRefusesADirtyMarkOfThisBoot(t *testing.T) {
 	}
 	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
 		t.Fatal("the refused enroll changed the store")
+	}
+}
+
+// storeBytes is the store file and its chunk map, for an unchanged check.
+func storeBytes(t *testing.T, path string) []byte {
+	t.Helper()
+	a, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path + ".chunkmap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(a, b...)
+}
+
+// patchSlot rewrites one descriptor slot (0 = A, 1 = B) with edit applied and
+// its CRC32C resealed, so the slot stays CRC-valid.
+func patchSlot(t *testing.T, path string, slot int, edit func(b []byte)) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	b := make([]byte, 4096)
+	if _, err := f.ReadAt(b, int64(slot)*4096); err != nil {
+		t.Fatal(err)
+	}
+	edit(b)
+	binary.LittleEndian.PutUint32(b[4092:], crc32.Checksum(b[:4092], crc32.MakeTable(crc32.Castagnoli)))
+	if _, err := f.WriteAt(b, int64(slot)*4096); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// olderSlot is the slot with the lower slot generation (bytes 72..80).
+func olderSlot(t *testing.T, path string) int {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binary.LittleEndian.Uint64(raw[72:]) < binary.LittleEndian.Uint64(raw[4096+72:]) {
+		return 0
+	}
+	return 1
+}
+
+// Each refusal before any write is a typed line with exit 1 and leaves the
+// store and its chunk map byte-identical.
+func TestOpsWALEnrollRefusalsAreTypedAndUnchanged(t *testing.T) {
+	cases := []struct {
+		name  string
+		flag  bool
+		setup func(t *testing.T, path, markers string) (release func())
+		// locks: setup holds a lock that keeps the file unreadable (Windows)
+		// until release, so the unchanged check runs after release.
+		locks  bool
+		prefix string
+	}{
+		{name: "the store file is locked by another opener", flag: true, locks: true, prefix: "held: ",
+			setup: func(t *testing.T, path, _ string) func() {
+				f, err := os.Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := storage.LockWALStoreFile(f); err != nil {
+					t.Fatal(err)
+				}
+				return func() { _ = f.Close() }
+			}},
+		{name: "foreign bytes in the cell page", flag: true, prefix: "refused: ",
+			setup: func(t *testing.T, path, _ string) func() {
+				f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				if _, err := f.Write(bytes.Repeat([]byte{0xab}, 4096)); err != nil {
+					t.Fatal(err)
+				}
+				return func() {}
+			}},
+		{name: "a half-done chunk-state format-1 upgrade", flag: true, prefix: "refused: ",
+			setup: func(t *testing.T, path, _ string) func() {
+				// The older slot is upgraded (format 1 with its epoch), the newer
+				// one is not: the valid slots disagree on format 1.
+				patchSlot(t, path, olderSlot(t, path), func(b []byte) {
+					binary.LittleEndian.PutUint16(b[306:], 1)
+					binary.LittleEndian.PutUint64(b[312:], 7)
+				})
+				return func() {}
+			}},
+		{name: "fenced slots with a damaged cell", flag: true, prefix: "refused: ",
+			setup: func(t *testing.T, path, markers string) func() {
+				if code, out, errb := runEnroll(t, path, markers, t.TempDir()); code != ops.VolumeStatusExitOK {
+					t.Fatalf("setup enroll: exit %d %q %q", code, out, errb)
+				}
+				f, err := os.OpenFile(path, os.O_RDWR, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				st, err := f.Stat()
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The cell is the store's last page: flip one byte of it.
+				b := make([]byte, 1)
+				off := st.Size() - 4096 + 40
+				if _, err := f.ReadAt(b, off); err != nil {
+					t.Fatal(err)
+				}
+				b[0] ^= 0xff
+				if _, err := f.WriteAt(b, off); err != nil {
+					t.Fatal(err)
+				}
+				return func() {}
+			}},
+		{name: "an earlier-boot dirty mark without the statement", flag: false, prefix: "fresh boot required: ",
+			setup: func(t *testing.T, path, markers string) func() {
+				if err := os.WriteFile(storage.DirtyMarkPath(markers, path), []byte("00000000-0000-4000-8000-0000000000e1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return func() {}
+			}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path, markers, locks := v114StoreForEnroll(t), t.TempDir(), t.TempDir()
+			var before []byte
+			if c.locks {
+				before = storeBytes(t, path)
+			}
+			release := c.setup(t, path, markers)
+			if !c.locks {
+				before = storeBytes(t, path)
+			}
+			var code int
+			var out, errb string
+			if c.flag {
+				code, out, errb = runEnroll(t, path, markers, locks)
+			} else {
+				code, out, errb = runEnrollArgs(t, path, markers, locks)
+			}
+			release()
+			if code != ops.VolumeStatusExitUnhealthy || !strings.HasPrefix(out, c.prefix) {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want 1 and %q", code, out, errb, c.prefix)
+			}
+			if !bytes.Equal(before, storeBytes(t, path)) {
+				t.Fatal("the refused enroll changed the store")
+			}
+		})
+	}
+}
+
+// A failure after the enrollment's first write is outcome-uncertain (its own
+// line, exit 3); after a fresh boot the rerun completes the enrollment and
+// the store serves its data.
+func TestOpsWALEnrollAFailureAfterTheFirstWriteIsOutcomeUncertain(t *testing.T) {
+	for _, at := range []string{"cell-written", "published-1"} {
+		t.Run(at, func(t *testing.T) {
+			path, markers, locks := v114StoreForEnroll(t), t.TempDir(), t.TempDir()
+			faultseam.EnrollStep = func(step string) error {
+				if step == at {
+					return errors.New("injected failure at " + step)
+				}
+				return nil
+			}
+			code, out, errb := runEnroll(t, path, markers, locks)
+			faultseam.EnrollStep = nil
+			if code != 3 || !strings.HasPrefix(out, "outcome uncertain: ") || !strings.Contains(out, "do not start the volume") {
+				t.Fatalf("enroll failing at %s: exit %d, stdout %q, stderr %q; want 3 and 'outcome uncertain: ... do not start the volume'", at, code, out, errb)
+			}
+			if code, out, errb := runEnroll(t, path, markers, locks); code != ops.VolumeStatusExitOK || !strings.HasPrefix(out, "enrolled: ") {
+				t.Fatalf("the rerun after %s: exit %d, stdout %q, stderr %q; want 0 and 'enrolled: '", at, code, out, errb)
+			}
+			if after := slotChunkStates(t, path); after[0] <= 1 || after[1] <= 1 {
+				t.Fatalf("after the rerun the slots' chunk-state is %v; want both fenced", after)
+			}
+			s, err := storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{FaultMarkerDir: markers})
+			if err != nil {
+				t.Fatalf("open after the rerun: %v", err)
+			}
+			defer s.Close()
+			if _, err := s.Recover(); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := s.Read(3); err != nil || !bytes.Equal(got, bytes.Repeat([]byte{0x5c}, 4096)) {
+				t.Fatalf("LBA 3 after the rerun: %v; want v1.1.4's 0x5c", err)
+			}
+		})
 	}
 }

@@ -15,3 +15,9 @@ var WALFsync func(path string) error
 // MarkerWrite, when set, runs before the WAL fault marker at path is written
 // (it may block, to hold the marker before it is durable).
 var MarkerWrite func(path string)
+
+// EnrollStep, when set, runs after each write step of an offline enrollment
+// of the store ("cell-written" after the first cell write, "published-1"
+// after the first slot publication); a non-nil error fails the enrollment
+// there, as a crash or an I/O error at that point would.
+var EnrollStep func(step string) error
