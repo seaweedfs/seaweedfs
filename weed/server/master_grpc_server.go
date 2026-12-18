@@ -491,6 +491,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			})
 		}
 
+		dn.ReportLock.Lock()
 		dn.AdjustMaxVolumeCounts(heartbeat.MaxVolumeCounts)
 		dn.AdjustDiskUsageBytes(heartbeat.DiskTotalBytes, heartbeat.DiskFreeBytes)
 		dn.UpdateDiskTags(heartbeat.DiskTags)
@@ -518,7 +519,6 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 		if len(heartbeat.DeletedVolumes) > 0 {
 			stats.MasterReceivedHeartbeatCounter.WithLabelValues("deletedVolumes").Inc()
 		}
-		dn.ReportLock.Lock()
 		if len(heartbeat.NewVolumes) > 0 || len(heartbeat.DeletedVolumes) > 0 {
 			// first, so the removals below see where the volumes ended up
 			ms.Topo.IncrementalSyncDataNodeRegistration(heartbeat.NewVolumes, heartbeat.DeletedVolumes, dn)

@@ -438,6 +438,8 @@ func TestSendHeartbeatOverlappingReportsLeaveClientsInStep(t *testing.T) {
 
 	clientVids, clientEcVids := map[uint32]bool{}, map[uint32]bool{}
 	for round := 0; round < 3000; round++ {
+		capacity := map[string]uint32{"": uint32(10 + round)}
+		holding.MaxVolumeCounts, empty.MaxVolumeCounts = capacity, capacity
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		for _, hb := range []*master_pb.Heartbeat{holding, empty} {
@@ -465,6 +467,7 @@ func TestSendHeartbeatOverlappingReportsLeaveClientsInStep(t *testing.T) {
 				delete(clientEcVids, vid)
 			}
 		}
+		require.EqualValues(t, 10+round, dn.ToDataNodeInfo(topology.VolumeFilter{}).DiskInfos[""].MaxVolumeCount, "round %d: capacity", round)
 		require.True(t, dn.HasConsistentVolumeIndex(), "round %d: volume index", round)
 		require.Equal(t, len(ms.Topo.Lookup("", 7)) > 0, clientVids[7], "round %d: volume", round)
 		require.Equal(t, len(ms.Topo.Lookup("", 17)) > 0, clientEcVids[17], "round %d: ec volume", round)
