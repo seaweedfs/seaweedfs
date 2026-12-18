@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -148,14 +149,17 @@ func (p *GCPKMSProvider) GenerateDataKey(ctx context.Context, req *seaweedkms.Ge
 		return nil, p.convertGCPError(err, req.KeyID)
 	}
 
-	// Create standardized envelope format for consistent API behavior
-	envelopeBlob, err := seaweedkms.CreateEnvelope("gcp", encryptResp.Name, string(encryptResp.Ciphertext), nil)
+	// The envelope is JSON, so the binary ciphertext goes in as base64: a raw string would
+	// have its invalid UTF-8 replaced. Decrypt takes the CryptoKey, not the version Encrypt
+	// reports.
+	keyName := cryptoKeyName(encryptResp.Name)
+	envelopeBlob, err := seaweedkms.CreateEnvelope("gcp", keyName, base64.StdEncoding.EncodeToString(encryptResp.Ciphertext), nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create ciphertext envelope: %w", err)
 	}
 
 	response := &seaweedkms.GenerateDataKeyResponse{
-		KeyID:          encryptResp.Name, // GCP returns the full resource name
+		KeyID:          keyName,
 		Plaintext:      dataKey,
 		CiphertextBlob: envelopeBlob, // Store in standardized envelope format
 	}
@@ -185,8 +189,10 @@ func (p *GCPKMSProvider) Decrypt(ctx context.Context, req *seaweedkms.DecryptReq
 		return nil, fmt.Errorf("envelope missing key ID")
 	}
 
-	// Convert string back to bytes
-	ciphertext := []byte(envelope.Ciphertext)
+	ciphertext, err := base64.StdEncoding.DecodeString(envelope.Ciphertext)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode ciphertext: %w", err)
+	}
 
 	// Build the decryption request
 	decryptReq := &kmspb.DecryptRequest{
@@ -305,10 +311,15 @@ func (p *GCPKMSProvider) encryptionContextToAAD(context map[string]string) strin
 		return ""
 	}
 
-	// Simple key=value&key=value format
-	var parts []string
-	for k, v := range context {
-		parts = append(parts, fmt.Sprintf("%s=%s", k, v))
+	// key=value&key=value, sorted by key: Decrypt must send the AAD Encrypt did.
+	keys := make([]string, 0, len(context))
+	for k := range context {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%s", k, context[k]))
 	}
 	return strings.Join(parts, "&")
 }
@@ -357,4 +368,13 @@ func (p *GCPKMSProvider) convertGCPError(err error, keyID string) error {
 		Message: fmt.Sprintf("Google Cloud KMS error: %v", err),
 		KeyID:   keyID,
 	}
+}
+
+// cryptoKeyName gives the CryptoKey a key or key version name belongs to. Encrypt reports
+// the version it used, but Decrypt takes the CryptoKey and finds the version itself.
+func cryptoKeyName(name string) string {
+	if i := strings.Index(name, "/cryptoKeyVersions/"); i >= 0 {
+		return name[:i]
+	}
+	return name
 }
