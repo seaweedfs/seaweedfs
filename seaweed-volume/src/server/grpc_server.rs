@@ -3119,7 +3119,7 @@ impl VolumeServer for VolumeGrpcService {
         Ok(Response::new(volume_server_pb::ReadNeedleMetaResponse {
             cookie: n.cookie.0,
             last_modified: n.last_modified,
-            crc: n.checksum.0,
+            crc: n.checksum.legacy_value(),
             ttl: ttl_str,
             append_at_ns: n.append_at_ns,
         }))
@@ -5999,7 +5999,7 @@ impl VolumeServer for VolumeGrpcService {
                                 cookie: n.cookie.0,
                                 size: n.size.0 as u32,
                                 last_modified: n.last_modified,
-                                crc: n.checksum.0,
+                                crc: n.checksum.legacy_value(),
                                 ttl: ttl_str,
                             },
                         ));
@@ -6029,7 +6029,7 @@ impl VolumeServer for VolumeGrpcService {
                         cookie: n.cookie.0,
                         size: n.size.0 as u32,
                         last_modified: n.last_modified,
-                        crc: n.checksum.0,
+                        crc: n.checksum.legacy_value(),
                         ttl: ttl_str,
                     },
                 ))
@@ -8308,7 +8308,7 @@ fn read_all_needles_of_volume(
                 needle_blob: n.data,
                 needle_blob_compressed: compressed,
                 last_modified: n.last_modified,
-                crc: n.checksum.0,
+                crc: n.checksum.legacy_value(),
                 name: n.name,
                 mime: n.mime,
             };
@@ -15156,6 +15156,32 @@ mod tests {
             .await
             .expect("the needle's shard is on a reachable peer");
         assert_eq!(got, want);
+    }
+
+    /// Needle meta answers carry the crc in Go's form, so callers comparing a
+    /// needle across Go and Rust servers see the same value.
+    #[tokio::test]
+    async fn test_needle_meta_crc_matches_go() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let want = crate::storage::needle::crc::CRC::new(b"ec-generate").legacy_value();
+        assert_eq!(needle_status(&service, 11).await.unwrap().crc, want);
+
+        let size = {
+            let store = service.state.store.read().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            vol.lookup_needle(NeedleId(11)).unwrap().unwrap()
+        };
+        let meta = service
+            .read_needle_meta(Request::new(volume_server_pb::ReadNeedleMetaRequest {
+                volume_id: 1,
+                needle_id: 11,
+                offset: crate::storage::super_block::SUPER_BLOCK_SIZE as i64,
+                size: size.0,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(meta.crc, want);
     }
 
     /// The local .ecx still shows the needle live; the peer's answer that it is
