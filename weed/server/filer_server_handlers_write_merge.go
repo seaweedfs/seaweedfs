@@ -80,12 +80,7 @@ func (fs *FilerServer) mergeChunks(ctx context.Context, so *operation.StorageOpt
 		}
 	}
 
-	garbage, err := filer.MinusChunks(ctx, fs.lookupFileId, inputChunks, mergedChunks, fs.filer.MasterClient)
-	if err != nil {
-		glog.ErrorfCtx(ctx, "Failed to resolve old entry chunks when delete old entry chunks. new: %s, old: %s",
-			mergedChunks, inputChunks)
-		return mergedChunks, err
-	}
-	fs.filer.DeleteChunksNotRecursive(garbage)
+	// inputChunks can still belong to the committed entry. CreateEntry reclaims
+	// replaced chunks only after the new metadata has been committed.
 	return
 }

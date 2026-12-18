@@ -351,7 +351,6 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	}
 
 	inlineAppendHandled := false
-	inlineAppendConverted := false
 	if entry != nil {
 		inlineCandidate := len(entry.Content) > 0 ||
 			(isAppend && entry.FileSize == 0 && entry.Remote == nil && len(entry.HardLinkId) == 0 && len(entry.GetChunks()) == 0)
@@ -451,7 +450,6 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 				entry.Content = nil
 				entry.FileSize = uint64(fileSize) + uint64(chunkOffset)
 				inlineAppendHandled = true
-				inlineAppendConverted = true
 				uncommittedChunks = newChunks
 			default:
 				replyerr = fmt.Errorf("inline append has no content or uploaded chunks")
@@ -506,23 +504,31 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		glog.V(0).InfofCtx(ctx, "merge chunks %s: %v", r.RequestURI, replyerr)
 		mergedChunks = newChunks
 	}
-	if inlineAppendConverted {
-		uncommittedChunks = mergedChunks
-	}
+	// Only chunks created by this request may be rolled back. A merge can
+	// retain committed chunks as well as upload new ones.
+	uncommittedChunks = append(uncommittedChunks, filer.DoMinusChunks(mergedChunks, newChunks)...)
 
 	// maybe compact entry chunks
 	unmanifested := mergedChunks
-	mergedChunks, replyerr = filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, mergedChunks)
+	var manifestChunks []*filer_pb.FileChunk
+	saveChunk := fs.saveAsChunk(ctx, so)
+	mergedChunks, replyerr = filer.MaybeManifestize(func(reader io.Reader, name string, offset int64, tsNs int64, size uint64) (*filer_pb.FileChunk, error) {
+		chunk, err := saveChunk(reader, name, offset, tsNs, size)
+		if err == nil {
+			manifestChunks = append(manifestChunks, chunk)
+		}
+		return chunk, err
+	}, fs.filer.DeleteChunksNotRecursive, mergedChunks)
 	if replyerr != nil {
 		glog.V(0).InfofCtx(ctx, "manifestize %s: %v", r.RequestURI, replyerr)
-		if inlineAppendConverted {
-			uncommittedChunks = mergedChunks
-		}
 		return
 	}
-	if inlineAppendConverted {
-		uncommittedChunks = mergedChunks
-	}
+	defer func() {
+		if replyerr != nil {
+			// A new manifest can reference committed data. Delete its blob only.
+			fs.filer.DeleteChunksNotRecursive(manifestChunks)
+		}
+	}()
 	entry.Chunks = mergedChunks
 	if isOffsetWrite {
 		entry.ClearContentDigest()
@@ -615,19 +621,22 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		case routed && errors.Is(dbErr, filer_pb.ErrPreconditionFailed):
 			replyerr = fmt.Errorf("entry %s changed during append; retry the request", path)
 		case routed && status.Code(dbErr) == codes.Unauthenticated:
-			// The owner refused the call before running it. A new manifest can
-			// list committed chunks, so only its own blob is deleted.
-			if !inlineAppendConverted {
-				fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(mergedChunks, unmanifested))
-			}
+			// The owner refused the call before running it.
 		case routed:
 			// The owner may have committed before the reply was lost, and a
 			// separate local store may not hold that commit yet.
 			uncommittedChunks = nil
-		case inlineAppendConverted:
-			uncommittedChunks = fs.inlineAppendChunksNotReferenced(ctx, util.FullPath(path), mergedChunks)
+			manifestChunks = nil
+		default:
+			// A local store can return an error after committing. Keep any
+			// newly uploaded data or manifests that the stored entry references.
+			unreferenced := fs.uploadedChunksNotReferenced(ctx, util.FullPath(path), append(uncommittedChunks, manifestChunks...))
+			manifestChunks, uncommittedChunks = filer.SeparateManifestChunks(unreferenced)
 		}
 	} else {
+		// Merging also supersedes uploads made by this request; the old entry's
+		// post-commit cleanup does not know about these chunks.
+		fs.filer.DeleteUncommittedChunks(ctx, filer.DoMinusChunks(uncommittedChunks, unmanifested))
 		uncommittedChunks = nil
 	}
 	return
@@ -649,26 +658,59 @@ func cloneEntryForAppend(entry *filer.Entry) *filer.Entry {
 	return cloned
 }
 
-func (fs *FilerServer) inlineAppendChunksNotReferenced(ctx context.Context, path util.FullPath, chunks []*filer_pb.FileChunk) []*filer_pb.FileChunk {
+// uploadVerifications caps the lookups that a stalled store can hold on to.
+var uploadVerifications = make(chan struct{}, 32)
+
+func (fs *FilerServer) uploadedChunksNotReferenced(ctx context.Context, path util.FullPath, chunks []*filer_pb.FileChunk) []*filer_pb.FileChunk {
+	if len(chunks) == 0 {
+		return nil
+	}
 	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
-	entry, err := fs.filer.FindEntry(verifyCtx, path)
+	type lookupResult struct {
+		entry *filer.Entry
+		err   error
+	}
+	// The store lookup ignores cancellation, so the deadline is kept here.
+	found := make(chan lookupResult, 1)
+	var lookup lookupResult
+	select {
+	case uploadVerifications <- struct{}{}:
+		go func() {
+			defer func() { <-uploadVerifications }()
+			entry, err := fs.filer.FindEntryWithoutRemoteFetch(verifyCtx, path)
+			found <- lookupResult{entry, err}
+		}()
+		select {
+		case lookup = <-found:
+		case <-verifyCtx.Done():
+			lookup.err = verifyCtx.Err()
+		}
+	case <-verifyCtx.Done():
+		lookup.err = verifyCtx.Err()
+	}
+	entry, err := lookup.entry, lookup.err
 	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-		glog.V(0).InfofCtx(verifyCtx, "cannot verify inline append chunks for %s after metadata write failure: %v; retaining them", path, err)
+		glog.V(0).InfofCtx(verifyCtx, "cannot verify uploaded chunks for %s after metadata write failure: %v; retaining them", path, err)
 		return nil
 	}
 
 	referenced := make(map[string]struct{})
 	if entry != nil {
-		for _, chunk := range entry.GetChunks() {
-			referenced[chunk.GetFileIdString()] = struct{}{}
+		data, manifests, resolveErr := filer.ResolveChunkManifest(verifyCtx, fs.lookupFileId, entry.GetChunks(), 0, math.MaxInt64, fs.filer.MasterClient, false)
+		if resolveErr != nil {
+			glog.V(0).InfofCtx(verifyCtx, "cannot resolve chunks for %s after metadata write failure: %v; retaining them", path, resolveErr)
+			return nil
+		}
+		for _, chunk := range append(data, manifests...) {
+			referenced[filer.ChunkIdentity(chunk.GetFileIdString())] = struct{}{}
 		}
 	}
 
 	var unreferenced []*filer_pb.FileChunk
 	for _, chunk := range chunks {
-		if _, found := referenced[chunk.GetFileIdString()]; !found {
+		if _, found := referenced[filer.ChunkIdentity(chunk.GetFileIdString())]; !found {
 			unreferenced = append(unreferenced, chunk)
 		}
 	}
