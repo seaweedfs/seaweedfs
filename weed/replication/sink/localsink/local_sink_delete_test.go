@@ -2,9 +2,11 @@ package localsink
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 
@@ -140,5 +142,53 @@ func TestDeleteEntryVersionSkipsLookupWhenDestinationIsGone(t *testing.T) {
 	}
 	if n := sourceFiler.lookups.Load(); n != 0 {
 		t.Fatalf("duplicate delete looked up the source %d times", n)
+	}
+}
+
+func TestDeleteEntryVersionLocalErrors(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "file")
+	if err := os.WriteFile(blocker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	deleted := stampedEntry("x", 100, 10, false)
+	// A regular file in place of the root prevents OpenRoot even as root.
+	sink := &LocalSink{Dir: blocker}
+	key := filepath.Join(blocker, "x")
+	if err := sink.DeleteEntryVersion(key, deleted, 200, true, nil); err == nil {
+		t.Fatal("acknowledged delete after failing to open the sink root")
+	}
+	// Unix reports ENOTDIR for a file in place of a parent. Windows
+	// may report a missing path, which is an idempotent delete.
+	if runtime.GOOS != "windows" {
+		sink.Dir = dir
+		if err := sink.DeleteEntryVersion(key, deleted, 200, true, nil); err == nil {
+			t.Fatal("acknowledged delete after failing to remove a file")
+		}
+	}
+	if err := localDeleteError(key, deleted, os.ErrPermission); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("permission failure not preserved: %v", err)
+	}
+	missing := &LocalSink{Dir: filepath.Join(dir, "missing")}
+	if err := missing.DeleteEntryVersion(filepath.Join(missing.Dir, "x"), deleted, 200, true, nil); err != nil {
+		t.Fatalf("delete under absent root: %v", err)
+	}
+}
+
+func TestDeleteEntryVersionKeepsNonEmptyDirectory(t *testing.T) {
+	sink := &LocalSink{Dir: t.TempDir()}
+	dir := filepath.Join(sink.Dir, "sub")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(dir, "child")
+	if err := os.WriteFile(child, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.DeleteEntryVersion(dir, stampedEntry("sub", 100, 10, true), 200, true, nil); err != nil {
+		t.Fatalf("non-empty directory would block replay: %v", err)
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Fatal(err)
 	}
 }

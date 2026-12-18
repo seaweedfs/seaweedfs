@@ -118,8 +118,7 @@ func (localsink *LocalSink) deleteEntry(sourceKey string, oldEntry *filer_pb.Ent
 	glog.V(4).Infof("Delete Entry key: %s", key)
 	root, err := os.OpenRoot(localsink.Dir)
 	if err != nil {
-		glog.V(0).Infof("remove entry key %s: %s", key, err)
-		return nil
+		return localDeleteError(key, oldEntry, err)
 	}
 	defer root.Close()
 	rel = localsink.resolveInsideDir(rel)
@@ -136,9 +135,20 @@ func (localsink *LocalSink) deleteEntry(sourceKey string, oldEntry *filer_pb.Ent
 			return nil
 		}
 	}
-	if err := root.Remove(rel); err != nil {
-		glog.V(0).Infof("remove entry key %s: %s", key, err)
+	return localDeleteError(key, oldEntry, root.Remove(rel))
+}
+
+// A failed file delete must reach the metadata processor before it advances
+// the checkpoint. Keep unversioned cleanup and directory deletes best effort:
+// a recursive delete may arrive as one event for a still-populated directory.
+func localDeleteError(key string, oldEntry *filer_pb.Entry, err error) error {
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return nil
 	}
+	if oldEntry != nil && !oldEntry.IsDirectory {
+		return fmt.Errorf("remove local backup file %s: %w", key, err)
+	}
+	glog.V(0).Infof("remove entry key %s: %s", key, err)
 	return nil
 }
 
