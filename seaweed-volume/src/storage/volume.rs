@@ -2155,6 +2155,17 @@ impl Volume {
         volume_file_name(&self.dir_idx.read().unwrap(), &self.collection, self.id)
     }
 
+    /// Adjust for existing volumes with .idx together with .dat files: an index
+    /// already beside the data keeps serving after --dir.idx named a different
+    /// directory.
+    fn use_index_beside_data(&self) {
+        if *self.dir_idx.read().unwrap() != self.dir
+            && Path::new(&format!("{}.idx", self.data_file_name())).exists()
+        {
+            *self.dir_idx.write().unwrap() = self.dir.clone();
+        }
+    }
+
     pub fn file_name(&self, ext: &str) -> String {
         match ext {
             ".idx" | ".cpx" | ".ldb" | ".cpldb" | ".rdb" => {
@@ -2342,14 +2353,7 @@ impl Volume {
         }
 
         if also_load_index {
-            // Adjust for existing volumes with .idx together with .dat files:
-            // an index already beside the data keeps serving after --dir.idx
-            // named a different directory.
-            if *self.dir_idx.read().unwrap() != self.dir
-                && Path::new(&format!("{}.idx", self.data_file_name())).exists()
-            {
-                *self.dir_idx.write().unwrap() = self.dir.clone();
-            }
+            self.use_index_beside_data();
 
             // A changed --dir.idx leaves the new directory without an index.
             // The .dat still holds every row, so rebuild rather than mount the
@@ -6698,6 +6702,7 @@ impl Volume {
     /// when it is absent any leftover .cpd/.cpx are an abandoned generation, so
     /// roll BACK by deleting them (and any stale .ldb beside a healthy .idx).
     pub fn reconcile_compact_state(&self) -> Result<(), VolumeError> {
+        self.use_index_beside_data();
         // Left by a Go volume server; the reload builds its map from .idx, so
         // one that stays must not hold up a decided swap.
         if let Err(e) = ignore_not_found(fs::remove_dir_all(self.file_name(".cpldb"))) {

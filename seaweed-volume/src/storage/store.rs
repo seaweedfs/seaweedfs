@@ -2876,6 +2876,71 @@ mod tests {
         assert_eq!(got.data, b"kept");
     }
 
+    /// An .idx beside the .dat keeps serving after --dir.idx names another
+    /// directory, so a pending swap has to finish with the .cpx next to it.
+    #[test]
+    fn test_pending_swap_follows_index_beside_data() {
+        for startup in [true, false] {
+            let (tmp, idx_tmp) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let dir = tmp.path().to_str().unwrap();
+            let mut store = make_test_store(&[dir]);
+            let vid = VolumeId(7);
+            store
+                .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            let needle = |id: u64, data: &[u8]| Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0xaa),
+                data: data.to_vec(),
+                data_size: data.len() as u32,
+                ..Needle::default()
+            };
+            store
+                .write_volume_needle(vid, &mut needle(1, b"gone"), false)
+                .unwrap();
+            store
+                .write_volume_needle(vid, &mut needle(2, b"kept"), false)
+                .unwrap();
+            store
+                .delete_volume_needle(vid, &mut needle(1, b""), false)
+                .unwrap();
+            let (_, v) = store.find_volume(vid).unwrap();
+            v.compact_by_index(0, 0, |_| true).unwrap();
+            let leftovers = [".cpc", ".cpd", ".cpx"].map(|ext| v.file_name(ext));
+            std::fs::write(&leftovers[0], b"").unwrap();
+            assert!(store.unmount_volume(vid).unwrap());
+
+            let mut store = Store::new(NeedleMapKind::InMemory);
+            store.locations.push(
+                DiskLocation::new(
+                    dir,
+                    idx_tmp.path().to_str().unwrap(),
+                    10,
+                    DiskType::HardDrive,
+                    MinFreeSpace::Percent(1.0),
+                    Vec::new(),
+                )
+                .unwrap(),
+            );
+            if startup {
+                store.locations[0]
+                    .load_existing_volumes(NeedleMapKind::InMemory)
+                    .unwrap();
+            } else {
+                store.mount_volume_by_id(vid, None).unwrap();
+            }
+
+            let mut got = needle(2, b"");
+            store
+                .read_volume_needle(vid, &mut got)
+                .unwrap_or_else(|e| panic!("startup={startup}: {e}"));
+            assert_eq!(got.data, b"kept");
+            for path in &leftovers {
+                assert!(!std::path::Path::new(path).exists(), "{path} left behind");
+            }
+        }
+    }
+
     #[test]
     fn test_mount_volume_by_id_hint_accepts_double_dot_collection() {
         // A valid collection like "foo..bar" contains ".." but is not a parent

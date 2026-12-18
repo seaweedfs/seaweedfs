@@ -185,6 +185,54 @@ func TestPendingSwapKeepsVolumeOutUntilFinished(t *testing.T) {
 	}
 }
 
+// An .idx beside the .dat keeps serving after -dir.idx names another
+// directory, so a pending swap has to finish with the .cpx next to it.
+func TestPendingSwapFollowsIndexBesideData(t *testing.T) {
+	for name, load := range map[string]func(*DiskLocation){
+		"startup": func(l *DiskLocation) { l.loadExistingVolumes(NeedleMapLevelDb, 0) },
+		"mount":   func(l *DiskLocation) { l.LoadVolume(0, 1, NeedleMapLevelDb, nil, false) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapLevelDb, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := newRandomNeedle(2)
+			for _, n := range []*needle.Needle{newRandomNeedle(1), want} {
+				if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := v.deleteNeedle2(newEmptyNeedle(1), false); err != nil {
+				t.Fatal(err)
+			}
+			if err := v.CompactByIndex(nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := v.writeCompactCommitMarker(); err != nil {
+				t.Fatal(err)
+			}
+			v.Close()
+
+			location := NewDiskLocation(dir, 10, util.MinFreeSpace{}, t.TempDir(), "", nil, stats.DefaultDiskIOProbeConfig())
+			defer location.Close()
+			load(location)
+			loaded, found := location.FindVolume(1)
+			if !found {
+				t.Fatal("volume did not load")
+			}
+			got := &needle.Needle{Id: 2}
+			if _, err := loaded.readNeedle(got, nil, nil); err != nil || !bytes.Equal(got.Data, want.Data) {
+				t.Fatalf("needle 2 after the swap: %v", err)
+			}
+			for _, ext := range []string{".cpc", ".cpd", ".cpx"} {
+				mustNotExist(t, v.FileName(ext))
+			}
+		})
+	}
+}
+
 func TestReconcileRollsForwardPastStuckCompactionDatabase(t *testing.T) {
 	dir := t.TempDir()
 	v := &Volume{dir: dir, dirIdx: dir, Id: 1}

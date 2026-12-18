@@ -130,6 +130,13 @@ func (v *Volume) IndexFileName() (fileName string) {
 	return VolumeFileName(v.dirIdx, v.Collection, int(v.Id))
 }
 
+// useIndexBesideData adjusts for existing volumes with .idx together with .dat files
+func (v *Volume) useIndexBesideData() {
+	if v.dirIdx != v.dir && util.FileExists(v.DataFileName()+".idx") {
+		v.dirIdx = v.dir
+	}
+}
+
 func (v *Volume) FileName(ext string) (fileName string) {
 	switch ext {
 	case ".idx", ".cpx", ".ldb", ".cpldb", ".rdb":
