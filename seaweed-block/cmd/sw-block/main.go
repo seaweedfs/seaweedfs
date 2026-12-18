@@ -161,6 +161,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runOpsVolumeUnheld(args[2:], stdout, stderr)
 	case "wal-clear-fault":
 		return runOpsWALClearFault(args[2:], stdout, stderr)
+	case "wal-enroll":
+		return runOpsWALEnroll(args[2:], stdout, stderr)
 	case "workspace":
 		return runOpsWorkspace(args[2:], stdout, stderr)
 	case "failover":

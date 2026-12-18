@@ -719,6 +719,39 @@ The new name and device identity keep it from reconnecting to the cleared volume
 reported successful before any reconnect in our tests (see the known issues of this release). iSCSI returned an
 error in the same test.
 
+## Enrolling an existing store
+
+A store created before the descriptor intent cell opens as it always did, without its protection: after a failed WAL
+flush in the same boot, it can still select a descriptor slot whose write never became durable. New stores are
+created enrolled. An existing store is enrolled once, offline:
+
+1. Stop the volume's holder and detach its users, as for [a clear](#clearing-a-wal-fault) (steps 1 and 2), and keep
+   the holder from starting.
+2. Reboot the host. Do not start the volume: nothing may open the store in this boot before the enrollment.
+3. Enroll, with the same fault marker directory, volume lock directory and volume ID as the volume's `blockvolume`
+   (the enrollment holds the host volume lock while it runs):
+
+   ```bash
+   sudo -u sw-block sw-block ops wal-enroll --path <store file> --fault-marker-dir /var/lib/sw-block-faults \
+     --volume-id <id> --after-fresh-boot
+   ```
+
+   `--after-fresh-boot` states step 2, which the store cannot prove. What it can see is checked: a store written in
+   this boot is refused.
+4. Start the volume's holder as before.
+
+| Line | Meaning |
+|---|---|
+| `enrolled: ...` | The store is enrolled. |
+| `already enrolled: ...` | Nothing to do (exit 0). |
+| `held: ...` | A live process holds the volume: stop it, then enroll. |
+| `fresh boot required: ...` | `--after-fresh-boot` is missing: follow steps 2 and 3. Nothing was changed. |
+| `reboot first: ...` | The store was written in this boot: reboot the host, do not start the volume, then enroll. Nothing was changed. |
+| `refused: ... unchanged: <reason>` | The store cannot be enrolled now (for example it has a WAL fault: clear it first, or a format upgrade is half done). Nothing was changed. |
+
+Enrollment is one-way. An enrolled store is refused by a binary from before the intent cell, so enroll only after the
+upgrade is final.
+
 ## A volume waiting for blockmaster
 
 A `blockvolume` that cannot get its lease from blockmaster waits inside its process: the unit stays **active**

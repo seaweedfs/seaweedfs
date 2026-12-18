@@ -106,8 +106,8 @@ func TestEnrollRefusesAnEnrolledStore(t *testing.T) {
 	path, s := newPlainStore(t)
 	_ = s.Close()
 	before, _ := os.ReadFile(path)
-	if err := EnrollIntentCell(t.TempDir(), path); !errors.Is(err, errAlreadyEnrolled) {
-		t.Fatalf("enroll of an enrolled store: %v; want errAlreadyEnrolled", err)
+	if err := EnrollIntentCell(t.TempDir(), path); !errors.Is(err, ErrAlreadyEnrolled) {
+		t.Fatalf("enroll of an enrolled store: %v; want ErrAlreadyEnrolled", err)
 	}
 	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
 		t.Fatal("the refused enrollment changed the store")

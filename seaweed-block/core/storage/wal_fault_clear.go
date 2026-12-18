@@ -600,6 +600,13 @@ func ClearRecordPhase(markerDir, storePath string) (string, error) {
 	return rec.Phase, nil
 }
 
+// DirtyMarkOfThisBoot reports whether the store's dirty mark exists and was
+// written in this boot (a potential mutation of the store in this boot). An
+// unreadable boot identity or mark is an error.
+func DirtyMarkOfThisBoot(markerDir, storePath string) (bool, error) {
+	return dirtyMarkOfThisBoot(markerDir, storePath)
+}
+
 // dirtyMarkOfThisBoot reports whether the store's dirty mark exists and was
 // written in this boot.
 func dirtyMarkOfThisBoot(markerDir, storePath string) (bool, error) {

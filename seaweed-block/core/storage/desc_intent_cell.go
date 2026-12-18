@@ -41,9 +41,9 @@ type cellRecord struct {
 	Kind string   // "intent" | "none" (retired)
 }
 
-// errAlreadyEnrolled: enrollment of a store whose valid slots all carry the
+// ErrAlreadyEnrolled: enrollment of a store whose valid slots all carry the
 // cell bit; a completed enrollment is never rewritten (D2 r5).
-var errAlreadyEnrolled = errors.New("storage: the store is already enrolled")
+var ErrAlreadyEnrolled = errors.New("storage: the store is already enrolled")
 
 // errEnrollChunkUpgradeIncomplete: enrollment of a store whose chunk-state
 // format-1 pair is not confirmed (a half-done format-1 upgrade: some valid
@@ -418,7 +418,7 @@ func EnrollIntentCell(markerDir, path string) error {
 		other = &od
 	}
 	if cur.ChunkStateFormat&chunkStateCellBit != 0 && (other == nil || other.ChunkStateFormat&chunkStateCellBit != 0) {
-		return errAlreadyEnrolled
+		return ErrAlreadyEnrolled
 	}
 	if chunkStateChunk(cur.ChunkStateFormat) || (other != nil && chunkStateChunk(other.ChunkStateFormat)) {
 		if other == nil || !chunkStateChunk(cur.ChunkStateFormat) || !chunkStateChunk(other.ChunkStateFormat) {
