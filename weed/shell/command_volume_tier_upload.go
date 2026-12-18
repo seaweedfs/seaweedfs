@@ -125,8 +125,11 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	}
 
 	// apply to all volumes in the collection
-	// reusing collectVolumeIdsForEcEncode for now
-	volumeIds, _, err := collectVolumeIdsForEcEncode(commandEnv, *collection, tierUploadDiskType(*disk), *fullPercentage, *quietPeriod, false)
+	topologyInfo, volumeSizeLimitMb, err := collectTopologyInfo(commandEnv, 0)
+	if err != nil {
+		return err
+	}
+	volumeIds, err := collectVolumeIdsForTierUpload(topologyInfo, volumeSizeLimitMb, tierUploadDiskType(*disk), *collection, *fullPercentage, *quietPeriod)
 	if err != nil {
 		return err
 	}
@@ -141,6 +144,54 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	}
 
 	return errors.Join(errs...)
+}
+
+// collectVolumeIdsForTierUpload selects the volumes that still have a local
+// copy, are full enough and were not written within quietPeriod on any replica,
+// least recently written first. Free volume slots do not matter: the upload
+// needs none, and a disk under -minFreeSpace reports none.
+func collectVolumeIdsForTierUpload(topologyInfo *master_pb.TopologyInfo, volumeSizeLimitMb uint64, sourceDiskType *types.DiskType, collectionPattern string, fullPercentage float64, quietPeriod time.Duration) (vids []needle.VolumeId, err error) {
+	collectionMatcher, err := compileCollectionPattern(collectionPattern)
+	if err != nil {
+		return nil, fmt.Errorf("invalid collection pattern '%s': %v", collectionPattern, err)
+	}
+
+	quietSeconds := int64(quietPeriod / time.Second)
+	nowUnixSeconds := time.Now().Unix()
+	sizeThreshold := fullPercentage / 100 * float64(volumeSizeLimitMb) * 1024 * 1024
+
+	lastWrite := make(map[needle.VolumeId]int64)
+	selected := make(map[needle.VolumeId]bool)
+	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
+		for _, diskInfo := range dn.DiskInfos {
+			for _, v := range diskInfo.VolumeInfos {
+				vid := needle.VolumeId(v.Id)
+				lastWrite[vid] = max(lastWrite[vid], v.ModifiedAtSecond)
+				if v.RemoteStorageName != "" || !collectionMatcher.Matches(v.Collection) {
+					continue
+				}
+				if sourceDiskType != nil && types.ToDiskType(v.DiskType) != *sourceDiskType {
+					continue
+				}
+				if float64(v.Size) > sizeThreshold {
+					selected[vid] = true
+				}
+			}
+		}
+	})
+
+	for vid := range selected {
+		if lastWrite[vid]+quietSeconds < nowUnixSeconds {
+			vids = append(vids, vid)
+		}
+	}
+	sort.Slice(vids, func(i, j int) bool {
+		if lastWrite[vids[i]] != lastWrite[vids[j]] {
+			return lastWrite[vids[i]] < lastWrite[vids[j]]
+		}
+		return vids[i] < vids[j]
+	})
+	return vids, nil
 }
 
 func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPattern string, vid needle.VolumeId, dest string, keepLocalDatFile bool, concurrency int) (err error) {
