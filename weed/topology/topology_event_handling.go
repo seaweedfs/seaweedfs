@@ -118,13 +118,12 @@ func (t *Topology) UnRegisterDataNode(dn *DataNode) {
 	// this node from a quick reconnect, whose volumes they take along.
 	t.retireFromWarmup(dn)
 	dn.IsTerminating = true
-	for _, v := range dn.GetVolumes() {
+	volumes := dn.GetVolumes()
+	for _, v := range volumes {
 		glog.V(0).Infoln("Removing Volume", v.Id, "from the dead volume server", dn.Id())
 		diskType := types.ToDiskType(v.DiskType)
 		vl := t.GetVolumeLayout(v.Collection, v.ReplicaPlacement, v.Ttl, diskType)
 		vl.SetVolumeUnavailable(dn, v.Id)
-		// this node may have been the conflicting copy pinning a quarantine
-		defer t.releaseResolvedQuarantine(v.Id)
 	}
 
 	// unregister ec shards when volume server disconnected. The node's own
@@ -148,4 +147,15 @@ func (t *Topology) UnRegisterDataNode(dn *DataNode) {
 	if dn.Parent() != nil {
 		dn.Parent().UnlinkChildNode(dn.Id())
 	}
+
+	// This node may have been the conflicting copy pinning a quarantine. The
+	// release calls other volume servers, and the caller holds up every
+	// registration until this returns.
+	t.duplicateFlagChecks.Add(1)
+	go func() {
+		defer t.duplicateFlagChecks.Done()
+		for _, v := range volumes {
+			t.releaseResolvedQuarantine(v.Id)
+		}
+	}()
 }
