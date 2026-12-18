@@ -248,10 +248,10 @@ func (m *LevelDbNeedleMap) saveMetricSnapshot() {
 // consumed on open so a crash later in the session leaves nothing to trust
 func takeMetricSnapshot(db *leveldb.DB, idxStat os.FileInfo) (*mapMetric, bool, error) {
 	data, err := db.Get(metricSnapshotKey, nil)
-	if err != nil {
+	if err == leveldb.ErrNotFound {
 		return nil, false, nil
 	}
-	// left in place, it would vouch for a replay cut short after this
+	// left in place, even unreadable, it could vouch for a replay cut short after this
 	if err = db.Delete(metricSnapshotKey, nil); err != nil {
 		return nil, false, fmt.Errorf("drop saved counters: %w", err)
 	}

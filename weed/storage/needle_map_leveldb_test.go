@@ -10,6 +10,7 @@ import (
 
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
+	ldb_util "github.com/syndtr/goleveldb/leveldb/util"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -551,6 +552,55 @@ func TestLevelDbNeedleMapRefusesUndroppableCounters(t *testing.T) {
 	defer m.Close()
 	if want := recountForTest(t, dir); m.mapMetric != want {
 		t.Fatalf("counters after the failed load = %+v, want %+v", m.mapMetric, want)
+	}
+}
+
+// Counters that cannot be read now may be readable on the next open, so they
+// have to go as well.
+func TestLevelDbNeedleMapDropsUnreadableCounters(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "1.ldb")
+	db, err := leveldb.OpenFile(dbPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put(metricSnapshotKey, make([]byte, metricSnapshotSize), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompactRange(ldb_util.Range{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tables, err := filepath.Glob(filepath.Join(dbPath, "*.ldb"))
+	if err != nil || len(tables) != 1 {
+		t.Fatalf("tables = %v, %v", tables, err)
+	}
+	table, err := os.ReadFile(tables[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	table[4] ^= 0xff
+	if err := os.WriteFile(tables[0], table, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if db, err = leveldb.OpenFile(dbPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Get(metricSnapshotKey, nil); err == nil || err == leveldb.ErrNotFound {
+		t.Fatalf("the saved counters should be unreadable, got %v", err)
+	}
+	stat, err := os.Stat(tables[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := takeMetricSnapshot(db, stat); ok || err != nil {
+		t.Fatalf("takeMetricSnapshot = %t, %v, want a rebuild", ok, err)
+	}
+	if _, err := db.Get(metricSnapshotKey, nil); err != leveldb.ErrNotFound {
+		t.Fatalf("unreadable counters left behind: %v", err)
 	}
 }
 
