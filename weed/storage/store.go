@@ -415,6 +415,25 @@ func (s *Store) ReserveFreeLocation(need uint64, filterFn func(location *DiskLoc
 	return location
 }
 
+// FindReplacedLocation returns the location where a remote-backed copy can
+// replace the replica of vid although ReserveFreeLocation refuses the disk as
+// low on space: one .idx takes the place of another and a local .dat goes
+// away, so the disk only has to hold need bytes until the swap.
+func (s *Store) FindReplacedLocation(vid needle.VolumeId, diskType DiskType, need uint64) *DiskLocation {
+	for _, location := range s.Locations {
+		if location.DiskType != diskType || location.readOnlyMount || location.isDiskUnavailable.Load() {
+			continue
+		}
+		if _, found := location.FindVolume(vid); !found {
+			continue
+		}
+		if diskStatusOf(location.Directory).Free > location.ReservedSpace.Load()+need {
+			return location
+		}
+	}
+	return nil
+}
+
 // ReleaseFreeLocation returns space ReserveFreeLocation charged when the copy
 // it paid for does not land. Removing the pending charge first keeps a probe
 // that already rebased the cache from seeing the refund twice.

@@ -171,6 +171,10 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			return location.DiskType == types.ToDiskType(diskType) &&
 				location.AvailableSpace.Load() > neededSpace
 		}, needle.VolumeId(req.VolumeId))
+		if location == nil && hasRemoteDatFile {
+			location = vs.store.FindReplacedLocation(needle.VolumeId(req.VolumeId), types.ToDiskType(diskType), neededSpace)
+			neededSpace = 0
+		}
 		if location == nil {
 			return fmt.Errorf("%s %s", util.ErrVolumeNoSpaceLeft, types.ToDiskType(diskType).ReadableString())
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -207,6 +209,69 @@ func TestVolumeCopyReplacesReplicaAtSlotLimit(t *testing.T) {
 	if targetStore.GetVolume(vid) == nil {
 		t.Fatal("replaced volume was not mounted")
 	}
+}
+
+// Tiering a replicated volume ends with a copy of the source's .idx and .vif
+// onto each other replica. It must land on a disk under -minFreeSpace: that
+// is what frees the replica's .dat there.
+func TestVolumeCopyOfTieredVolumeReplacesReplicaOnLowDisk(t *testing.T) {
+	b := &tierTestBackend{root: t.TempDir()}
+	backend.BackendStorages[tierTestBackendName] = b
+	t.Cleanup(func() { delete(backend.BackendStorages, tierTestBackendName) })
+
+	const vid = needle.VolumeId(46)
+	sourceDir := t.TempDir()
+	tierUpVolumeOnDisk(t, sourceDir, vid, b)
+	source := &volumeCopyStatusServer{delegate: &VolumeServer{store: newTierTestStore(t, sourceDir)}}
+	port := serveGrpc(t, func(server *grpc.Server) {
+		volume_server_pb.RegisterVolumeServerServer(server, source)
+	})
+
+	copyToLowDisk := func(t *testing.T, hasReplica bool) (*storage.Store, error) {
+		targetStore := newVolumeCopyTestStore(t, t.TempDir())
+		if hasReplica {
+			if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+				needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+				t.Fatalf("add target volume: %v", err)
+			}
+		}
+		location := targetStore.Locations[0]
+		location.MinFreeSpace = util.MinFreeSpace{Type: util.AsBytes, Bytes: math.MaxUint64}
+		location.AvailableSpace.Store(0)
+		target := &VolumeServer{
+			store:                         targetStore,
+			grpcDialOption:                grpc.WithTransportCredentials(insecure.NewCredentials()),
+			AllowUntrustedRemoteEndpoints: true,
+		}
+		err := target.VolumeCopy(&volume_server_pb.VolumeCopyRequest{
+			VolumeId:       uint32(vid),
+			SourceDataNode: fmt.Sprintf("127.0.0.1:%d.%d", port-10000, port),
+		}, &fakeVolumeCopyStream{})
+		if reserved := location.ReservedSpace.Load(); reserved != 0 {
+			t.Errorf("%d bytes still reserved after the copy", reserved)
+		}
+		return targetStore, err
+	}
+
+	t.Run("replica", func(t *testing.T) {
+		targetStore, err := copyToLowDisk(t, true)
+		if err != nil {
+			t.Fatalf("VolumeCopy should replace the replica: %v", err)
+		}
+		v := targetStore.GetVolume(vid)
+		if v == nil || !v.HasRemoteFile() {
+			t.Fatal("the replica was not replaced by the tiered volume")
+		}
+		if _, statErr := os.Stat(v.FileName(".dat")); !os.IsNotExist(statErr) {
+			t.Fatalf("the replaced .dat still takes space: %v", statErr)
+		}
+	})
+
+	t.Run("no replica", func(t *testing.T) {
+		if _, err := copyToLowDisk(t, false); err == nil || !strings.Contains(err.Error(), util.ErrVolumeNoSpaceLeft) {
+			t.Fatalf("VolumeCopy error = %v, want %q", err, util.ErrVolumeNoSpaceLeft)
+		}
+	})
 }
 
 // fakeVolumeCopyStream is a no-op VolumeServer_VolumeCopyServer; VolumeCopy

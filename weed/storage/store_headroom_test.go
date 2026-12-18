@@ -361,3 +361,31 @@ func TestCommitFreeLocationSettlesAsBytesLand(t *testing.T) {
 		t.Fatalf("AvailableSpace after second pick = %d MiB; want 10", got/testMiB)
 	}
 }
+
+func TestFindReplacedLocation(t *testing.T) {
+	const floor = 1000 * testMiB
+	const vid = needle.VolumeId(1)
+	s, loc, disk := newHeadroomStore(t, 2*floor, floor)
+	loc.MaxVolumeCount = 10
+	if err := s.AddVolume(vid, "", NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatal(err)
+	}
+	disk.free = 40 * testMiB
+
+	for _, tc := range []struct {
+		name     string
+		vid      needle.VolumeId
+		diskType types.DiskType
+		need     uint64
+		want     *DiskLocation
+	}{
+		{"under the floor", vid, types.HardDriveType, 30 * testMiB, loc},
+		{"more than the disk has", vid, types.HardDriveType, 50 * testMiB, nil},
+		{"no replica", vid + 1, types.HardDriveType, 30 * testMiB, nil},
+		{"other disk type", vid, types.SsdType, 30 * testMiB, nil},
+	} {
+		if got := s.FindReplacedLocation(tc.vid, tc.diskType, tc.need); got != tc.want {
+			t.Errorf("%s: location = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

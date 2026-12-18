@@ -6940,14 +6940,19 @@ impl VolumeGrpcService {
         // semantics; the slot of the replica being replaced counts as free.
         let ((data_base, idx_base, selected_disk_type), loc_idx) = {
             let mut store = self.state.store.write().unwrap();
-            let Some(loc_idx) = store.reserve_free_location(
+            let mut location = store.reserve_free_location(
                 needed_space,
                 |loc| {
                     loc.disk_type == requested_disk_type
                         && loc.available_space.load(Ordering::Relaxed) > needed_space
                 },
                 Some(vid),
-            ) else {
+            );
+            if location.is_none() && has_remote_dat {
+                location = store.find_replaced_location(vid, &requested_disk_type, needed_space);
+                needed_space = 0;
+            }
+            let Some(loc_idx) = location else {
                 return Err(Status::internal(format!(
                     "no space left {}",
                     requested_disk_type.readable_string()
@@ -12819,6 +12824,46 @@ mod tests {
             2,
             "the replica must hold the source's needles"
         );
+    }
+
+    // Tiering a replicated volume ends with a copy of the source's .idx and
+    // .vif onto each other replica. It must land on a disk under
+    // -minFreeSpace: that is what frees the replica's .dat there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_volume_copy_of_tiered_volume_replaces_replica_on_low_disk() {
+        let (source_service, _source_tmp, _s3_shutdown, _dat_bytes, _, _) =
+            make_remote_only_service("copy_to_low_disk");
+        let (port, _shutdown) = serve_source(source_service).await;
+
+        // available_space stays 0 without check_disk_space, so no disk has room.
+        let (dest_service, dest_tmp) = make_local_service_with_volume("", None);
+        let dest_dat = format!("{}/1.dat", dest_tmp.path().to_str().unwrap());
+        assert!(std::path::Path::new(&dest_dat).exists());
+
+        run_volume_copy(&dest_service, port)
+            .await
+            .expect("the tiered copy must replace the replica");
+        {
+            let mut store = dest_service.state.store.write().unwrap();
+            let (_, vol) = store
+                .find_volume(VolumeId(1))
+                .expect("the tiered volume must be mounted");
+            assert!(vol.has_remote_file());
+            drop(vol);
+            assert!(
+                !std::path::Path::new(&dest_dat).exists(),
+                "the replaced .dat still takes space"
+            );
+            assert_eq!(store.locations[0].reserved_space.load(Ordering::Relaxed), 0);
+            store
+                .delete_volume(VolumeId(1), false, false, true)
+                .unwrap();
+        }
+
+        let err = run_volume_copy(&dest_service, port)
+            .await
+            .expect_err("without a replica to replace, a full disk must refuse the copy");
+        assert!(err.message().contains("no space left"), "{err:?}");
     }
 
     // A deleted-count difference alone is counter drift, not a bad copy: the
