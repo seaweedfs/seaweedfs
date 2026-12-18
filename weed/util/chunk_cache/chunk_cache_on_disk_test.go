@@ -144,9 +144,8 @@ func TestLoadOrCreateChunkCacheVolumeClosesFilesOnError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Create .ldb as a regular file so NewLevelDbNeedleMap fails.
-	// leveldb.OpenFile expects a directory.
-	if err := os.WriteFile(fileName+".ldb", []byte("not a directory"), 0644); err != nil {
+	// A partial .idx row fails NewLevelDbNeedleMap after it opened its database.
+	if err := os.WriteFile(fileName+".idx", []byte("torn"), 0644); err != nil {
 		t.Fatal(err)
 	}
 

@@ -89,6 +89,7 @@ func NewLevelDbNeedleMap(dbFileName string, indexFile *os.File, opts *opt.Option
 	if !ok {
 		var indexLoadError error
 		if mm, indexLoadError = newNeedleMapMetricFromIndexFile(indexFile, version); indexLoadError != nil {
+			m.db.Close()
 			return nil, indexLoadError
 		}
 	}
