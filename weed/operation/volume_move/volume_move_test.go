@@ -441,12 +441,8 @@ func indexStatus(index []byte) *volume_server_pb.ReadVolumeFileStatusResponse {
 	return volumeStatus(1000, uint64(len(index)), files)
 }
 
-// setNeedleMeta gives a needle's cookie and checksum on server.
-func (c *fakeCluster) setNeedleMeta(server pb.ServerAddress, key uint64, cookie, crc uint32) {
-	c.setNeedleMetaFull(server, key, &volume_server_pb.ReadNeedleMetaResponse{Cookie: cookie, Crc: crc})
-}
-
-func (c *fakeCluster) setNeedleMetaFull(server pb.ServerAddress, key uint64, meta *volume_server_pb.ReadNeedleMetaResponse) {
+// setNeedleMeta gives a needle's ReadNeedleMeta answer on server.
+func (c *fakeCluster) setNeedleMeta(server pb.ServerAddress, key uint64, meta *volume_server_pb.ReadNeedleMetaResponse) {
 	if c.needleMeta[string(server)] == nil {
 		c.needleMeta[string(server)] = make(map[uint64]*volume_server_pb.ReadNeedleMetaResponse)
 	}
@@ -470,8 +466,8 @@ func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskThatHoldsANeedleTheSourceLack
 			why     string
 		} {
 			cluster := copyOnAnotherDisk(withEntries(), withEntries(idxEntry{2, 392, 100}))
-			cluster.setNeedleMeta(srcAddr, 2, 7, 1)
-			cluster.setNeedleMeta(dstAddr, 2, 7, 2)
+			cluster.setNeedleMeta(srcAddr, 2, &volume_server_pb.ReadNeedleMetaResponse{Cookie: 7, Crc: 1})
+			cluster.setNeedleMeta(dstAddr, 2, &volume_server_pb.ReadNeedleMetaResponse{Cookie: 7, Crc: 2})
 			return struct {
 				cluster *fakeCluster
 				why     string
@@ -482,8 +478,8 @@ func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskThatHoldsANeedleTheSourceLack
 			why     string
 		} {
 			cluster := copyOnAnotherDisk(withEntries(), withEntries(idxEntry{2, 392, 100}))
-			cluster.setNeedleMetaFull(srcAddr, 2, &volume_server_pb.ReadNeedleMetaResponse{Cookie: 7, Crc: 1, LastModified: 1000, Ttl: "3d"})
-			cluster.setNeedleMetaFull(dstAddr, 2, &volume_server_pb.ReadNeedleMetaResponse{Cookie: 7, Crc: 1, LastModified: 2000, Ttl: "3d"})
+			cluster.setNeedleMeta(srcAddr, 2, &volume_server_pb.ReadNeedleMetaResponse{Cookie: 7, Crc: 1, LastModified: 1000, Ttl: "3d"})
+			cluster.setNeedleMeta(dstAddr, 2, &volume_server_pb.ReadNeedleMetaResponse{Cookie: 7, Crc: 1, LastModified: 2000, Ttl: "3d"})
 			return struct {
 				cluster *fakeCluster
 				why     string
@@ -617,8 +613,8 @@ func TestLiveMoveVolumeAbortDeletesACopyOnAnotherDiskThatHoldsOnlySourceNeedles(
 		"took a delete, then the tail": func() *fakeCluster {
 			cluster := copyOnAnotherDisk(withEntries(idxEntry{4, 392, 100}),
 				withEntries(idxEntry{2, 392, int32(types.TombstoneFileSize)}, idxEntry{4, 424, 100}))
-			cluster.setNeedleMeta(srcAddr, 4, 5, 9)
-			cluster.setNeedleMeta(dstAddr, 4, 5, 9)
+			cluster.setNeedleMeta(srcAddr, 4, &volume_server_pb.ReadNeedleMetaResponse{Cookie: 5, Crc: 9})
+			cluster.setNeedleMeta(dstAddr, 4, &volume_server_pb.ReadNeedleMetaResponse{Cookie: 5, Crc: 9})
 			return cluster
 		}(),
 	}
