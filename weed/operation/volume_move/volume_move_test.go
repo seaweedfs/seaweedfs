@@ -140,15 +140,17 @@ func TestLiveMoveVolumeSequence(t *testing.T) {
 		t.Fatalf("LiveMoveVolume: %v", err)
 	}
 
-	// The source status read must come after the tail: a write in flight when
-	// the source was frozen can land after an earlier read, and verifying
-	// against that stale snapshot would miss a missed tail. The first target
-	// status read probes whether the target already held the volume, so a
-	// failed copy never cleans up someone else's replica.
+	// The source status read that verifies must come after the tail: a write
+	// in flight when the source was frozen can land after an earlier read, and
+	// verifying against that stale snapshot would miss a missed tail. The one
+	// before the copy records the compaction revision the copy starts from.
+	// The first target status read probes whether the target already held the
+	// volume, so a failed copy never cleans up someone else's replica.
 	assertCalls(t, cluster.callList(), []string{
 		"src:8080 VolumeStatus",
 		"src:8080 VolumeMarkReadonly",
 		"dst:8080 ReadVolumeFileStatus",
+		"src:8080 ReadVolumeFileStatus",
 		"dst:8080 VolumeCopy",
 		"dst:8080 VolumeMarkWritable",
 		"dst:8080 VolumeTailReceiver",
@@ -480,7 +482,7 @@ func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskThatHoldsANeedleTheSourceLack
 			return struct {
 				cluster *fakeCluster
 				why     string
-			}{cluster, "compacted apart"}
+			}{cluster, "compacted since the copy began"}
 		}(),
 		"index unreadable": {copyOnAnotherDisk(withEntries(), nil), "read the index"},
 		"source index unreadable": func() struct {
@@ -498,6 +500,23 @@ func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskThatHoldsANeedleTheSourceLack
 		// check cannot tell it from a write the copy took, so it keeps both.
 		"the source deleted a needle the copy holds": {
 			copyOnAnotherDisk(withEntries(idxEntry{2, 392, int32(types.TombstoneFileSize)}), withEntries()), "which the source does not"},
+		"compacted on both sides since the copy began": func() struct {
+			cluster *fakeCluster
+			why     string
+		} {
+			cluster := copyOnAnotherDisk(withEntries(), withEntries())
+			atCopy := indexStatus(withEntries())
+			cluster.statusSeq[string(srcAddr)] = []*volume_server_pb.ReadVolumeFileStatusResponse{atCopy}
+			cluster.status[string(srcAddr)].CompactionRevision = 1
+			cluster.status[string(dstAddr)].CompactionRevision = 1
+			cluster.indexRevision[string(srcAddr)] = 1
+			cluster.indexRevision[string(dstAddr)] = 1
+			return struct {
+				cluster *fakeCluster
+				why     string
+			}{cluster, "compacted since the copy began"}
+		}(),
+		"index ends in a partial row": {copyOnAnotherDisk(withEntries(), append(withEntries(), 1, 2, 3, 4, 5)), "not whole"},
 		"compacted before its index was read": func() struct {
 			cluster *fakeCluster
 			why     string
@@ -551,6 +570,21 @@ func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskThatHoldsANeedleTheSourceLack
 				t.Errorf("both copies' freezes must be persisted, the source's last: %v %+v", calls, cluster.readonlyReqs)
 			}
 		})
+	}
+}
+
+func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskWithoutACopyRevision(t *testing.T) {
+	// A move given no disk type records no revision, since its copy keeps the
+	// source's disk type; a copy that reports another one anyway is kept.
+	cluster := copyOnAnotherDisk(withEntries(), withEntries())
+
+	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{})
+	if !errors.Is(err, ErrSourceKeptReadonly) || !strings.Contains(err.Error(), "no compaction revision") {
+		t.Fatalf("expected both copies kept, got: %v", err)
+	}
+	calls := cluster.callList()
+	if callIndex(calls, "src:8080 ReadVolumeFileStatus") < callIndex(calls, "dst:8080 VolumeCopy") {
+		t.Fatalf("read the source status before a copy that keeps its disk type: %v", calls)
 	}
 }
 

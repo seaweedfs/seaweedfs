@@ -81,6 +81,9 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 	// the server applied the mark (e.g. its master notification failed).
 	var copyStarted, copyCompleted, sourceDeleteStarted bool
 	var targetHadVolume, targetStateKnown bool
+	// copyRevision is the source's compaction revision when the copy began,
+	// recorded by a move to a given disk type.
+	var copyRevision *uint32
 	defer func() {
 		if err != nil {
 			if sourceDeleteStarted {
@@ -129,7 +132,7 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 				// Comparing the copies can read both indexes, so it gets its
 				// own deadline, and the steps after it fresh ones.
 				checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(ctx), copyCheckTimeout)
-				keepErr := m.checkCopyTookNoWrites(checkCtx, volumeId, source, target, opts.DiskType)
+				keepErr := m.checkCopyTookNoWrites(checkCtx, volumeId, source, target, opts.DiskType, copyRevision)
 				checkCancel()
 				stepCtx, stepCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 				defer stepCancel()
@@ -191,6 +194,17 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 			err = fmt.Errorf("%w: volume %d already has a copy on %s while the source on %s is readonly — likely a previous move that did not finish; delete the source to keep that copy, or delete the copy before re-running the move", ErrSourceKeptReadonly, volumeId, target, source)
 			return err
 		}
+	}
+
+	// A copy on another disk type is compared with the source if the move
+	// fails, and only while neither has been compacted since the copy began.
+	// Without a disk type the copy keeps the source's, and is not compared.
+	if opts.DiskType != "" {
+		var startStatus *volume_server_pb.ReadVolumeFileStatusResponse
+		if startStatus, err = m.ReadVolumeFileStatus(ctx, volumeId, source); err != nil {
+			return fmt.Errorf("read volume %d status on %s: %v", volumeId, source, err)
+		}
+		copyRevision = &startStatus.CompactionRevision
 	}
 
 	opts.Progress(20, fmt.Sprintf("copying volume %d from %s to %s", volumeId, source, target))
@@ -382,10 +396,11 @@ func (m *Mover) probeVolume(ctx context.Context, volumeId needle.VolumeId, serve
 // marks every copy readonly. That copy is frozen, across restarts, and goes
 // only while every needle it holds live is one the source holds live, as
 // checkCopyNeedles compares them. A delete the copy took does not keep it: the
-// needle stays live on the source, as before. A copy compacted on either side
-// since the move began is kept, since its needles moved. diskType is the
+// needle stays live on the source, as before. A copy is kept when either side
+// has left copyRevision, the source's compaction revision when the copy began,
+// since its needles moved, or when no revision was recorded. diskType is the
 // move's requested disk type, used when a status cannot be read.
-func (m *Mover) checkCopyTookNoWrites(ctx context.Context, volumeId needle.VolumeId, source, target pb.ServerAddress, diskType string) error {
+func (m *Mover) checkCopyTookNoWrites(ctx context.Context, volumeId needle.VolumeId, source, target pb.ServerAddress, diskType string, copyRevision *uint32) error {
 	sourceStatus, sourceErr := m.ReadVolumeFileStatus(ctx, volumeId, source)
 	targetStatus, targetErr := m.ReadVolumeFileStatus(ctx, volumeId, target)
 	sameDiskType := false
@@ -410,9 +425,12 @@ func (m *Mover) checkCopyTookNoWrites(ctx context.Context, volumeId needle.Volum
 	if targetStatus, targetErr = m.ReadVolumeFileStatus(ctx, volumeId, target); targetErr != nil {
 		return fmt.Errorf("read volume %d status on %s: %v", volumeId, target, targetErr)
 	}
-	revision := sourceStatus.CompactionRevision
-	if targetStatus.CompactionRevision != revision {
-		return fmt.Errorf("the copy and the source were compacted apart (revision %d vs %d), so their needles cannot be compared", targetStatus.CompactionRevision, revision)
+	if copyRevision == nil {
+		return fmt.Errorf("the move recorded no compaction revision to compare the copy from")
+	}
+	revision := *copyRevision
+	if sourceStatus.CompactionRevision != revision || targetStatus.CompactionRevision != revision {
+		return fmt.Errorf("volume %d was compacted since the copy began (revision %d, now %d on the source and %d on the copy), so the two cannot be compared", volumeId, revision, sourceStatus.CompactionRevision, targetStatus.CompactionRevision)
 	}
 	if err := m.checkCopyNeedles(ctx, volumeId, sourceStatus.Collection, revision, source, target); err != nil {
 		return err
@@ -519,6 +537,9 @@ func (m *Mover) readLiveIndex(ctx context.Context, volumeId needle.VolumeId, col
 	})
 	if err != nil {
 		return nil, err
+	}
+	if buf.Len()%types.NeedleMapEntrySize != 0 {
+		return nil, fmt.Errorf("its %d bytes are not whole %d-byte rows", buf.Len(), types.NeedleMapEntrySize)
 	}
 	db := needle_map.NewMemDb()
 	if db == nil {
