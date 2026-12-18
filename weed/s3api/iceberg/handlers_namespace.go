@@ -27,6 +27,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	config := CatalogConfig{
 		Defaults:  map[string]string{},
 		Overrides: map[string]string{},
+		Endpoints: append([]string(nil), advertisedEndpoints...),
 	}
 	if warehouse := strings.TrimSpace(r.URL.Query().Get("warehouse")); warehouse != "" {
 		// Only the bucket portion of the warehouse is meaningful today —
