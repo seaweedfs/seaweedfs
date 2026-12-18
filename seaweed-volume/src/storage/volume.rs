@@ -6698,8 +6698,11 @@ impl Volume {
     /// when it is absent any leftover .cpd/.cpx are an abandoned generation, so
     /// roll BACK by deleting them (and any stale .ldb beside a healthy .idx).
     pub fn reconcile_compact_state(&self) -> Result<(), VolumeError> {
-        // Left by a Go volume server; the reload builds its map from .idx.
-        ignore_not_found(fs::remove_dir_all(self.file_name(".cpldb")))?;
+        // Left by a Go volume server; the reload builds its map from .idx, so
+        // one that stays must not hold up a decided swap.
+        if let Err(e) = ignore_not_found(fs::remove_dir_all(self.file_name(".cpldb"))) {
+            warn!("remove {}: {}", self.file_name(".cpldb"), e);
+        }
         let cpc_path = self.file_name(".cpc");
         if Path::new(&cpc_path).exists() {
             // Marker present: the swap was decided. Finish whichever rename is

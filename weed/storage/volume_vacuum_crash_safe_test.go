@@ -113,6 +113,46 @@ func TestCommitCompactKeepsServingWhenStaleIndexStays(t *testing.T) {
 	}
 }
 
+// lockInside makes dir impossible to remove until the returned func runs.
+func lockInside(t *testing.T, dir string) (unlock func()) {
+	t.Helper()
+	locked := filepath.Join(dir, "locked")
+	file := filepath.Join(locked, "f")
+	if err := os.MkdirAll(locked, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0500); err != nil {
+		t.Fatal(err)
+	}
+	unlock = func() { os.Chmod(locked, 0755) }
+	t.Cleanup(unlock)
+	if os.Remove(file) == nil {
+		t.Skip("directory permissions do not stop this user")
+	}
+	return unlock
+}
+
+func TestReconcileRollsForwardPastStuckCompactionDatabase(t *testing.T) {
+	dir := t.TempDir()
+	v := &Volume{dir: dir, dirIdx: dir, Id: 1}
+	for _, ext := range []string{".cpd", ".cpx", ".cpc"} {
+		if err := os.WriteFile(v.FileName(ext), []byte(ext), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lockInside(t, v.FileName(".cpldb"))
+	if err := v.reconcileCompactState(); err != nil {
+		t.Fatal(err)
+	}
+	mustNotExist(t, v.FileName(".cpc"))
+	if got, err := os.ReadFile(v.FileName(".dat")); err != nil || string(got) != ".cpd" {
+		t.Fatalf(".dat = %q, %v, want the compacted copy", got, err)
+	}
+}
+
 func TestReconcileRollBackRemovesCompactionDatabase(t *testing.T) {
 	for _, withCopy := range []bool{false, true} {
 		dir := t.TempDir()

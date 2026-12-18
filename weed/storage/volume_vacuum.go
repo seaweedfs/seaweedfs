@@ -528,9 +528,10 @@ func (v *Volume) finishCompactSwap() error {
 // healthy .idx). It is keyed only on .cpc/.cpd existence so a crash that left
 // just the marker, or an already-renamed .idx, is still handled.
 func (v *Volume) reconcileCompactState() error {
-	// The reload builds its map from .idx either way.
+	// The reload builds its map from .idx either way, so a .cpldb that stays
+	// must not hold up a decided swap.
 	if e := os.RemoveAll(v.FileName(".cpldb")); e != nil {
-		return e
+		glog.Warningf("remove %s: %v", v.FileName(".cpldb"), e)
 	}
 	cpcPath := v.FileName(".cpc")
 	if util.FileExists(cpcPath) {
