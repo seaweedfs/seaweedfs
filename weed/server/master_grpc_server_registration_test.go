@@ -86,6 +86,21 @@ func TestSendHeartbeatOverlappingStreamsReleaseTheirOwnReferences(t *testing.T) 
 	assert.Empty(t, ms.Topo.UuidMap)
 }
 
+func TestSendHeartbeatOldStreamKeepsUuidsOfItsReplacement(t *testing.T) {
+	ms := newLeaderMaster()
+	start := func(id, uuid string) func() {
+		return startLiveRegistration(t, ms, &master_pb.Heartbeat{
+			Id: id, Ip: "10.0.0.1", Port: 8080, DataCenter: "dc", Rack: "rack", LocationUuids: []string{uuid},
+		})
+	}
+	stopOld := start("vs-1", "disk-a")
+	stopNew := start("vs-2", "disk-b")
+	stopOld()
+	assert.Equal(t, []string{"disk-b"}, ms.Topo.UuidMap["10.0.0.1:8080"])
+	stopNew()
+	assert.Empty(t, ms.Topo.UuidMap)
+}
+
 // Volume layouts match replicas by address, so the old node's cleanup would
 // take the volumes of a new node admitted at its address.
 func TestSendHeartbeatRestartAsAnotherNodeWaitsForOldStream(t *testing.T) {

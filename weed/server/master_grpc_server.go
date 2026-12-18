@@ -339,7 +339,10 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			// no reconnect can reuse this node while it is being detached.
 			ms.Topo.UnRegisterDataNode(dn)
 			glog.V(0).Infof("unregister disconnected volume server %s:%d", dn.Ip, dn.Port)
-			ms.UnRegisterUuids(dn.Ip, dn.Port)
+			// unless another node has taken over the address with its own uuids
+			if ms.Topo.LookupDataNodeByAddress(dn.ServerAddress()) == nil {
+				ms.UnRegisterUuids(dn.Ip, dn.Port)
+			}
 
 			if ms.Topo.IsLeader() && (len(message.DeletedVids) > 0 || len(message.DeletedEcVids) > 0) {
 				ms.broadcastVolumeLocation(message)
