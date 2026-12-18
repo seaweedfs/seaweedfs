@@ -184,6 +184,9 @@ func ToShortFileName(path string) string {
 	if fileNameBytes := []byte(fileName); len(fileNameBytes) > maxFilenameLength {
 		shaStr := fmt.Sprintf("%x", sha256.Sum256(fileNameBytes))
 		fileNameBase := FileNameBase(fileName)
+		if len(fileName)-len(fileNameBase) > maxFilenameLength-8 {
+			fileNameBase = fileName
+		}
 		fileExt := fileName[len(fileNameBase):]
 		fileNameBaseBates := bytes.ToValidUTF8([]byte(fileNameBase)[:maxFilenameLength-len([]byte(fileExt))-8], []byte{})
 		shortFileName := string(fileNameBaseBates) + shaStr[len(shaStr)-8:]

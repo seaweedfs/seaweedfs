@@ -3,6 +3,7 @@ package util
 import (
 	"os/user"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -20,6 +21,11 @@ func TestToShortFileName(t *testing.T) {
 		if got != p.value {
 			t.Errorf("failed to test: got %v, want %v", got, p.value)
 		}
+	}
+	longExt := "/data/a/a." + strings.Repeat("x", 260)
+	got := ToShortFileName(longExt)
+	if base := filepath.Base(got); len(base) != maxFilenameLength || filepath.Dir(got) != "/data/a" {
+		t.Errorf("long extension: got %q (%d bytes)", got, len(base))
 	}
 }
 
