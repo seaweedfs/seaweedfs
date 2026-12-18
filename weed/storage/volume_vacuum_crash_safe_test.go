@@ -53,7 +53,7 @@ func TestReconcileMarkerAfterBothRenamesDropsStaleIndexes(t *testing.T) {
 			if err := v.reconcileCompactState(); err != nil {
 				t.Fatal(err)
 			}
-			for _, ext := range []string{".cpc", ".ldb", ".rdb"} {
+			for _, ext := range []string{".cpc", ".ldb", ".rdb", ".cpldb"} {
 				mustNotExist(t, v.FileName(ext))
 			}
 			reloaded, err := NewVolume(dir, idxDir, "", 1, NeedleMapLevelDb, nil, nil, 0, needle.GetCurrentVersion(), 0, 0)
