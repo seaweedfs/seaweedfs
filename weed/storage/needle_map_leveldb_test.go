@@ -604,6 +604,47 @@ func TestLevelDbNeedleMapDropsUnreadableCounters(t *testing.T) {
 	}
 }
 
+// A replayed delete leaves what Delete does: the old offset with a negated
+// size, which a readDeleted request needs.
+func TestLevelDbNeedleMapReplayKeepsDeletedLocator(t *testing.T) {
+	for name, before := range map[string]uint64{"from empty": 0, "from watermark": watermarkBatchSize} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			m := openLevelDbMapForTest(t, dir)
+			sized, empty := types.NeedleId(before+1), types.NeedleId(before+2)
+			for i := uint64(1); i <= before+1; i++ {
+				if err := m.Put(types.NeedleId(i), types.ToOffset(int64(i*1024)), 100); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Put(empty, types.ToOffset(int64(empty)*1024), 0); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []types.NeedleId{sized, empty} {
+				if err := m.Delete(key, types.ToOffset(int64(before+10)*1024)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want, ok := m.Get(sized)
+			if !ok || !want.Size.IsDeleted() {
+				t.Fatalf("after Delete: %v, found=%t", want, ok)
+			}
+			// no clean close: the next open replays
+			m.db.Close()
+			m.indexFile.Close()
+
+			m = openLevelDbMapForTest(t, dir)
+			defer m.Close()
+			if got, ok := m.Get(sized); !ok || *got != *want {
+				t.Fatalf("after the replay: %v, found=%t, want %v", got, ok, want)
+			}
+			if got, ok := m.Get(empty); ok && !got.Size.IsDeleted() {
+				t.Fatalf("deleted empty needle is back: %v", got)
+			}
+		})
+	}
+}
+
 // A row the .idx has and the database missed must be replayed on the next open,
 // even after later writes succeeded and crossed a watermark.
 func TestLevelDbNeedleMapReplaysRowItFailedToStore(t *testing.T) {

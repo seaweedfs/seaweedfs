@@ -1062,7 +1062,14 @@ impl RedbNeedleMap {
             let mut entries: BTreeMap<NeedleId, NeedleValue> = BTreeMap::new();
             idx::walk_index_file(reader, 0, |key, offset, size| {
                 if offset.is_zero() || size.is_deleted() {
-                    entries.remove(&key);
+                    // like delete, keep where the needle was for readDeleted
+                    match entries.get_mut(&key) {
+                        Some(nv) if nv.size.is_valid() => nv.size = Size(-nv.size.0),
+                        Some(nv) if nv.size.is_deleted() => {}
+                        _ => {
+                            entries.remove(&key);
+                        }
+                    }
                 } else {
                     entries.insert(key, NeedleValue { offset, size });
                 }
@@ -2107,7 +2114,10 @@ mod tests {
         let v1 = nm.get(NeedleId(1)).unwrap().unwrap();
         assert_eq!(v1.size, Size(200));
         assert_eq!(v1.offset, Offset::from_actual_offset(200));
-        assert!(nm.get(NeedleId(5)).unwrap().is_none());
+        // deleted, but readDeleted still needs where it was
+        let v5 = nm.get(NeedleId(5)).unwrap().unwrap();
+        assert_eq!(v5.size, Size(-75));
+        assert_eq!(v5.offset, Offset::from_actual_offset(384));
     }
 
     #[test]
@@ -2192,7 +2202,7 @@ mod tests {
         let v1 = nm.get(NeedleId(1)).unwrap().unwrap();
         assert_eq!(v1.size, Size(200));
         assert_eq!(v1.offset, Offset::from_actual_offset(200));
-        assert!(nm.get(NeedleId(2)).unwrap().is_none());
+        assert!(nm.get(NeedleId(2)).unwrap().unwrap().size.is_deleted());
         let v_n = nm.get(NeedleId(N)).unwrap().unwrap();
         assert_eq!(v_n.size, Size(N as i32));
         let v3 = nm.get(NeedleId(3)).unwrap().unwrap();
@@ -2200,8 +2210,8 @@ mod tests {
         assert_eq!(v3.offset, Offset::from_actual_offset(24));
 
         let mut live = 0u64;
-        nm.ascending_visit(|_, _| {
-            live += 1;
+        nm.ascending_visit(|_, nv| {
+            live += nv.size.is_valid() as u64;
             Ok::<(), String>(())
         })
         .unwrap();
@@ -2348,7 +2358,7 @@ mod tests {
         .unwrap();
 
         assert!(nm.get(NeedleId(1)).unwrap().is_some());
-        assert!(nm.get(NeedleId(2)).unwrap().is_none()); // deleted and removed
+        assert!(nm.get(NeedleId(2)).unwrap().unwrap().size == Size(-200));
         assert!(nm.get(NeedleId(3)).unwrap().is_some());
         // Same history as test_needle_map_load_from_idx: the counters must
         // match what the in-memory map (and a live volume) accumulates.

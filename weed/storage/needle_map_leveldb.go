@@ -132,9 +132,16 @@ func generateLevelDbFile(dbFileName string, indexFile *os.File) (err error) {
 			err = closeErr
 		}
 	}()
+	m := &LevelDbNeedleMap{db: db}
 	return idx.WalkIndexFile(indexFile, watermark, func(key NeedleId, offset Offset, size Size) error {
 		if !offset.IsZero() && !size.IsDeleted() {
 			return levelDbWrite(db, key, offset, size, false, 0)
+		}
+		// like Delete, keep where the needle was for readDeleted
+		if old, ok := m.getFromDb(key); ok && old.Size.IsDeleted() {
+			return nil
+		} else if ok && old.Size.IsValid() {
+			return levelDbWrite(db, key, old.Offset, -old.Size, false, 0)
 		}
 		return levelDbDelete(db, key)
 	})
