@@ -165,6 +165,10 @@ func (localsink *LocalSink) sourceRecreated(key string, oldEntry *filer_pb.Entry
 	if !ok {
 		return false, nil
 	}
+	return localsink.sourceNewer(sourcePath, oldEntry, tsNs)
+}
+
+func (localsink *LocalSink) sourceNewer(sourcePath util.FullPath, oldEntry *filer_pb.Entry, tsNs int64) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), sourceLookupTimeout)
 	defer cancel()
 	live, _, _, err := filer_pb.GetEntry(ctx, localsink.filerSource, sourcePath)
@@ -172,7 +176,7 @@ func (localsink *LocalSink) sourceRecreated(key string, oldEntry *filer_pb.Entry
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("look up source %s before deleting %s: %w", sourcePath, key, err)
+		return false, fmt.Errorf("look up source %s: %w", sourcePath, err)
 	}
 	if live == nil || live.IsDirectory != oldEntry.IsDirectory {
 		return false, nil
@@ -211,6 +215,14 @@ func mtimeNs(entry *filer_pb.Entry) int64 {
 }
 
 func (localsink *LocalSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
+	return localsink.createEntry(key, entry, "")
+}
+
+func (localsink *LocalSink) CreateRenameTarget(key string, sourcePath util.FullPath, entry *filer_pb.Entry, signatures []int32) error {
+	return localsink.createEntry(key, entry, sourcePath)
+}
+
+func (localsink *LocalSink) createEntry(key string, entry *filer_pb.Entry, renameSource util.FullPath) error {
 	key = sanitizeFsKey(key)
 	if entry.IsDirectory || localsink.isMultiPartEntry(key) {
 		return nil
@@ -220,12 +232,6 @@ func (localsink *LocalSink) CreateEntry(key string, entry *filer_pb.Entry, signa
 		return nil
 	}
 	glog.V(4).Infof("Create Entry key: %s", key)
-
-	totalSize := filer.FileSize(entry)
-	chunkViews, err := filer.ViewFromChunks(context.Background(), localsink.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
-	if err != nil {
-		return fmt.Errorf("resolve chunks of %s: %w", key, err)
-	}
 
 	if err := os.MkdirAll(localsink.Dir, 0755); err != nil {
 		return err
@@ -244,6 +250,24 @@ func (localsink *LocalSink) CreateEntry(key string, entry *filer_pb.Entry, signa
 
 	mode := os.FileMode(entry.Attributes.FileMode)
 	shortFileName := util.ToShortFileName(rel)
+
+	// A redelivered rename may follow a successful write at the new name.
+	// Only check existing targets, before resolving potentially stale chunks.
+	if renameSource != "" && localsink.filerSource != nil {
+		if info, statErr := root.Lstat(shortFileName); statErr == nil && info.Mode().IsRegular() {
+			if newer, err := localsink.sourceNewer(renameSource, entry, 0); err != nil || newer {
+				return err
+			}
+		} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+			return statErr
+		}
+	}
+
+	totalSize := filer.FileSize(entry)
+	chunkViews, err := filer.ViewFromChunks(context.Background(), localsink.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
+	if err != nil {
+		return fmt.Errorf("resolve chunks of %s: %w", key, err)
+	}
 
 	// Write to a temp file in the same directory, then atomically rename
 	// on success. This prevents leaving a truncated/empty file if

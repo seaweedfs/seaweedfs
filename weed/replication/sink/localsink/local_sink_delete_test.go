@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 )
 
@@ -190,5 +191,39 @@ func TestDeleteEntryVersionKeepsNonEmptyDirectory(t *testing.T) {
 	}
 	if _, err := os.Stat(child); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRedeliveredRenamePreservesNewerLocalFile(t *testing.T) {
+	renamed := stampedEntry("new", 100, 10, false)
+	renamed.Content = []byte("old")
+	renamed.Attributes.FileSize = uint64(len(renamed.Content))
+	for _, tc := range []struct {
+		name   string
+		live   *filer_pb.Entry
+		lookup error
+		want   string
+	}{
+		{"newer commit with preserved mtime", stampedEntry("new", 200, 10, false), nil, "newer"},
+		{"same version", renamed, nil, "old"},
+		{"source behind", stampedEntry("new", 50, 10, false), nil, "old"},
+		{"lookup failed", nil, status.Error(codes.Unavailable, "down"), "newer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &liveSourceFiler{live: tc.live, err: tc.lookup}
+			dst := &LocalSink{Dir: t.TempDir()}
+			dst.SetSourceFiler(startLiveSourceFiler(t, src))
+			key := filepath.Join(dst.Dir, "new")
+			if err := os.WriteFile(key, []byte("newer"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := sink.CreateRenameTarget(dst, key, "/src/new", renamed, nil)
+			if (err != nil) != (tc.lookup != nil) {
+				t.Fatalf("create rename target: %v", err)
+			}
+			if got, err := os.ReadFile(key); err != nil || string(got) != tc.want {
+				t.Fatalf("target = %q, %v, want %q", got, err, tc.want)
+			}
+		})
 	}
 }

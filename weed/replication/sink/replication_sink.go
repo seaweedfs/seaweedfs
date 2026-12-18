@@ -32,6 +32,20 @@ type EntryMover interface {
 	MoveEntry(oldKey, newKey string, oldEntry, newEntry *filer_pb.Entry, signatures []int32) error
 }
 
+// RenameTargetWriter can guard a queued rename against a newer write at the
+// target. A retry after the old name failed to delete must still retry that
+// delete even when the target has moved on.
+type RenameTargetWriter interface {
+	CreateRenameTarget(key string, sourcePath util.FullPath, entry *filer_pb.Entry, signatures []int32) error
+}
+
+func CreateRenameTarget(s ReplicationSink, key string, sourcePath util.FullPath, entry *filer_pb.Entry, signatures []int32) error {
+	if w, ok := s.(RenameTargetWriter); ok {
+		return w.CreateRenameTarget(key, sourcePath, entry, signatures)
+	}
+	return s.CreateEntry(key, entry, signatures)
+}
+
 // MetadataOnlyDeleter is an optional capability for sinks whose own delete
 // events reach remote write-back daemons: the destination filer re-emits a
 // replicated delete, so a source delete that kept the remote object must stay
