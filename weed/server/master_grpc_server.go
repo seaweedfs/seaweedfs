@@ -54,17 +54,18 @@ func (ms *MasterServer) heartbeatResponse() *master_pb.HeartbeatResponse {
 	}
 }
 
-func (ms *MasterServer) RegisterUuids(heartbeat *master_pb.Heartbeat) (duplicated_uuids []string, err error) {
+// RegisterUuids returns the data node of heartbeat's volume server with its
+// directories recorded, or the directories another node has already loaded.
+func (ms *MasterServer) RegisterUuids(heartbeat *master_pb.Heartbeat, rack *topology.Rack) (dn *topology.DataNode, duplicated_uuids []string, err error) {
 	ms.Topo.UuidAccessLock.Lock()
 	defer ms.Topo.UuidAccessLock.Unlock()
-	key := fmt.Sprintf("%s:%d", heartbeat.Ip, heartbeat.Port)
 	if ms.Topo.UuidMap == nil {
-		ms.Topo.UuidMap = make(map[string][]string)
+		ms.Topo.UuidMap = make(map[*topology.DataNode][]string)
 	}
-	reconnecting := ms.reconnectsToSameNode(heartbeat)
+	reconnected := reconnectedNode(heartbeat, rack)
 	// find whether new uuid exists
-	for k, v := range ms.Topo.UuidMap {
-		if k == key && reconnecting {
+	for node, v := range ms.Topo.UuidMap {
+		if node == reconnected {
 			continue
 		}
 		sort.Strings(v)
@@ -72,43 +73,41 @@ func (ms *MasterServer) RegisterUuids(heartbeat *master_pb.Heartbeat) (duplicate
 			index := sort.SearchStrings(v, id)
 			if index < len(v) && v[index] == id {
 				duplicated_uuids = append(duplicated_uuids, id)
-				glog.Errorf("directory of %s on %s has been loaded", id, k)
+				glog.Errorf("directory of %s on %s has been loaded", id, node.Url())
 			}
 		}
 	}
 	if len(duplicated_uuids) > 0 {
-		return duplicated_uuids, errors.New("volume: Duplicated volume directories were loaded")
+		return nil, duplicated_uuids, errors.New("volume: Duplicated volume directories were loaded")
 	}
 
-	ms.Topo.UuidMap[key] = heartbeat.LocationUuids
-	glog.V(0).Infof("found new uuid:%v %v , %v", key, heartbeat.LocationUuids, ms.Topo.UuidMap)
-	return nil, nil
+	dn = rack.GetOrCreateDataNode(heartbeat.Ip, int(heartbeat.Port), int(heartbeat.GrpcPort), heartbeat.PublicUrl, heartbeat.Id, heartbeat.MaxVolumeCounts)
+	ms.Topo.UuidMap[dn] = heartbeat.LocationUuids
+	glog.V(0).Infof("found new uuid:%v %v", dn.Url(), heartbeat.LocationUuids)
+	return dn, nil, nil
 }
 
-// reconnectsToSameNode tells whether heartbeat registers as the data node
-// already at its address. A server restarted under another id, data center or
-// rack does not, and waits for its old stream to end: volume layouts match
-// replicas by address, so the old node's cleanup would drop the new node's.
-func (ms *MasterServer) reconnectsToSameNode(heartbeat *master_pb.Heartbeat) bool {
-	dn := ms.Topo.LookupDataNodeByAddress(pb.NewServerAddress(heartbeat.Ip, int(heartbeat.Port), int(heartbeat.GrpcPort)))
+// reconnectedNode returns the data node that heartbeat registers again, or nil.
+// A server restarted under another id, address, data center or rack is not one,
+// and waits for its old stream to end: volume layouts match replicas by
+// address, so the old node's cleanup would drop the new node's.
+func reconnectedNode(heartbeat *master_pb.Heartbeat, rack *topology.Rack) *topology.DataNode {
+	dn := rack.FindDataNodeById(util.GetVolumeServerId(heartbeat.Id, heartbeat.Ip, int(heartbeat.Port)))
 	if dn == nil {
-		return true
+		// a node still named by its address takes on the id the server now sends
+		dn = rack.FindDataNodeById(util.JoinHostPort(heartbeat.Ip, int(heartbeat.Port)))
 	}
-	dcName, rackName := ms.Topo.Configuration.Locate(heartbeat.Ip, heartbeat.DataCenter, heartbeat.Rack)
-	if dn.GetDataCenterId() != dcName || string(dn.GetRack().Id()) != rackName {
-		return false
+	if dn == nil || !dn.MatchLocation(heartbeat.Ip, int(heartbeat.Port)) {
+		return nil
 	}
-	// a node still named by its address takes on the id the server now sends
-	return string(dn.Id()) == util.GetVolumeServerId(heartbeat.Id, heartbeat.Ip, int(heartbeat.Port)) ||
-		string(dn.Id()) == util.JoinHostPort(heartbeat.Ip, int(heartbeat.Port))
+	return dn
 }
 
-func (ms *MasterServer) UnRegisterUuids(ip string, port int) {
+func (ms *MasterServer) UnRegisterUuids(dn *topology.DataNode) {
 	ms.Topo.UuidAccessLock.Lock()
 	defer ms.Topo.UuidAccessLock.Unlock()
-	key := fmt.Sprintf("%s:%d", ip, port)
-	delete(ms.Topo.UuidMap, key)
-	glog.V(0).Infof("remove volume server %v, online volume server: %v", key, ms.Topo.UuidMap)
+	delete(ms.Topo.UuidMap, dn)
+	glog.V(0).Infof("remove volume server %v, online volume servers: %d", dn.Url(), len(ms.Topo.UuidMap))
 }
 
 // announceVolume records vid on the broadcast message. A remote-tier volume
@@ -339,10 +338,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			// no reconnect can reuse this node while it is being detached.
 			ms.Topo.UnRegisterDataNode(dn)
 			glog.V(0).Infof("unregister disconnected volume server %s:%d", dn.Ip, dn.Port)
-			// unless another node has taken over the address with its own uuids
-			if ms.Topo.LookupDataNodeByAddress(dn.ServerAddress()) == nil {
-				ms.UnRegisterUuids(dn.Ip, dn.Port)
-			}
+			ms.UnRegisterUuids(dn)
 
 			if ms.Topo.IsLeader() && (len(message.DeletedVids) > 0 || len(message.DeletedEcVids) > 0) {
 				ms.broadcastVolumeLocation(message)
@@ -438,7 +434,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			dc := ms.Topo.GetOrCreateDataCenter(dcName)
 			rack := dc.GetOrCreateRack(rackName)
 			ms.heartbeatRegistrationLock.Lock()
-			uuidlist, err := ms.RegisterUuids(heartbeat)
+			registered, uuidlist, err := ms.RegisterUuids(heartbeat, rack)
 			if err != nil {
 				ms.heartbeatRegistrationLock.Unlock()
 				if stream_err := sender.send(&master_pb.HeartbeatResponse{
@@ -449,7 +445,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				}
 				return err
 			}
-			dn = rack.GetOrCreateDataNode(heartbeat.Ip, int(heartbeat.Port), int(heartbeat.GrpcPort), heartbeat.PublicUrl, heartbeat.Id, heartbeat.MaxVolumeCounts)
+			dn = registered
 			// Own a reference before assigning any fallible stream work to the
 			// defer. A failed initial send releases only this stream's reference.
 			dn.Counter.Add(1)

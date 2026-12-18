@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -79,26 +80,53 @@ func TestSendHeartbeatOverlappingStreamsReleaseTheirOwnReferences(t *testing.T) 
 	assert.EqualValues(t, 1, dn.Counter.Load())
 	require.NotNil(t, dn.Parent())
 	assert.Same(t, rack, dn.GetRack())
-	assert.Equal(t, []string{"disk-a"}, ms.Topo.UuidMap["10.0.0.1:8080"])
+	assert.Equal(t, []string{"disk-a"}, ms.Topo.UuidMap[dn])
 	stopSecond()
 	assert.Zero(t, dn.Counter.Load())
 	assert.Nil(t, rack.FindDataNode("10.0.0.1", 8080))
 	assert.Empty(t, ms.Topo.UuidMap)
 }
 
-func TestSendHeartbeatOldStreamKeepsUuidsOfItsReplacement(t *testing.T) {
-	ms := newLeaderMaster()
-	start := func(id, uuid string) func() {
-		return startLiveRegistration(t, ms, &master_pb.Heartbeat{
-			Id: id, Ip: "10.0.0.1", Port: 8080, DataCenter: "dc", Rack: "rack", LocationUuids: []string{uuid},
+// Two nodes at one address keep their own directories, whichever leaves first.
+func TestSendHeartbeatNodesSharingAnAddressKeepTheirUuids(t *testing.T) {
+	for _, first := range []string{"old", "new"} {
+		t.Run(first+" leaves first", func(t *testing.T) {
+			ms := newLeaderMaster()
+			rack := ms.Topo.GetOrCreateDataCenter("dc").GetOrCreateRack("rack")
+			start := func(id, uuid string) func() {
+				return startLiveRegistration(t, ms, &master_pb.Heartbeat{
+					Id: id, Ip: "10.0.0.1", Port: 8080, DataCenter: "dc", Rack: "rack", LocationUuids: []string{uuid},
+				})
+			}
+			loadedElsewhere := func(uuid string) bool {
+				_, duplicates, _ := ms.RegisterUuids(&master_pb.Heartbeat{
+					Id: "vs-3", Ip: "10.0.0.3", Port: 8080, LocationUuids: []string{uuid, "disk-a", "disk-b"},
+				}, rack)
+				for _, duplicate := range duplicates {
+					if duplicate == uuid {
+						return true
+					}
+				}
+				return false
+			}
+			stopOld := start("vs-1", "disk-a")
+			stopNew := start("vs-2", "disk-b")
+			assert.True(t, loadedElsewhere("disk-a"))
+			assert.True(t, loadedElsewhere("disk-b"))
+			if first == "old" {
+				stopOld()
+				assert.False(t, loadedElsewhere("disk-a"))
+				assert.True(t, loadedElsewhere("disk-b"))
+				stopNew()
+			} else {
+				stopNew()
+				assert.True(t, loadedElsewhere("disk-a"))
+				assert.False(t, loadedElsewhere("disk-b"))
+				stopOld()
+			}
+			assert.Empty(t, ms.Topo.UuidMap)
 		})
 	}
-	stopOld := start("vs-1", "disk-a")
-	stopNew := start("vs-2", "disk-b")
-	stopOld()
-	assert.Equal(t, []string{"disk-b"}, ms.Topo.UuidMap["10.0.0.1:8080"])
-	stopNew()
-	assert.Empty(t, ms.Topo.UuidMap)
 }
 
 // Volume layouts match replicas by address, so the old node's cleanup would
@@ -152,7 +180,7 @@ func TestSendHeartbeatReconnectMayNameItsNode(t *testing.T) {
 	dn := ms.Topo.GetOrCreateDataCenter("dc").GetOrCreateRack("rack").FindDataNodeById("vs-1")
 	require.NotNil(t, dn)
 	assert.EqualValues(t, 1, dn.Counter.Load())
-	assert.Equal(t, []string{"disk-a"}, ms.Topo.UuidMap["10.0.0.1:8080"])
+	assert.Equal(t, []string{"disk-a"}, ms.Topo.UuidMap[dn])
 }
 
 type failingRegistrationStream struct {
@@ -164,16 +192,18 @@ func (s *failingRegistrationStream) Send(*master_pb.HeartbeatResponse) error { r
 
 func TestRegisterUuidsAllowsReconnectAndRejectsOtherServers(t *testing.T) {
 	ms := newLeaderMaster()
+	rack := ms.Topo.GetOrCreateDataCenter("dc").GetOrCreateRack("rack")
 	hb := &master_pb.Heartbeat{Ip: "10.0.0.1", Port: 8080, LocationUuids: []string{"disk-a"}}
-	_, err := ms.RegisterUuids(hb)
+	dn, _, err := ms.RegisterUuids(hb, rack)
 	require.NoError(t, err)
-	_, err = ms.RegisterUuids(hb)
+	again, _, err := ms.RegisterUuids(hb, rack)
 	require.NoError(t, err, "a reconnect must not collide with its own UUIDs")
-	duplicates, err := ms.RegisterUuids(&master_pb.Heartbeat{Ip: "10.0.0.2", Port: 8080, LocationUuids: hb.LocationUuids})
+	assert.Same(t, dn, again)
+	_, duplicates, err := ms.RegisterUuids(&master_pb.Heartbeat{Ip: "10.0.0.2", Port: 8080, LocationUuids: hb.LocationUuids}, rack)
 	require.Error(t, err)
 	assert.Equal(t, []string{"disk-a"}, duplicates)
-	assert.Equal(t, []string{"disk-a"}, ms.Topo.UuidMap["10.0.0.1:8080"])
-	assert.NotContains(t, ms.Topo.UuidMap, "10.0.0.2:8080")
+	assert.Equal(t, map[*topology.DataNode][]string{dn: {"disk-a"}}, ms.Topo.UuidMap)
+	assert.Nil(t, rack.FindDataNode("10.0.0.2", 8080))
 }
 
 func TestSendHeartbeatReconnectKeepsExistingRegistration(t *testing.T) {
@@ -191,11 +221,11 @@ func TestSendHeartbeatReconnectKeepsExistingRegistration(t *testing.T) {
 			// Model the first stream, which still owns this node while its
 			// replacement tries to register.
 			dn.Counter.Add(1)
-			_, err := ms.RegisterUuids(hb)
+			_, _, err := ms.RegisterUuids(hb, rack)
 			require.NoError(t, err)
 			ms.Topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{{Id: 7, Version: 3}}, dn)
 			if mode == "uuid rejection" || mode == "uuid rejection send failure" {
-				_, err := ms.RegisterUuids(&master_pb.Heartbeat{Ip: "10.0.0.2", Port: 8080, LocationUuids: []string{"disk-b"}})
+				_, _, err := ms.RegisterUuids(&master_pb.Heartbeat{Ip: "10.0.0.2", Port: 8080, LocationUuids: []string{"disk-b"}}, rack)
 				require.NoError(t, err)
 				hb.LocationUuids = []string{"disk-b"}
 			}
@@ -216,7 +246,7 @@ func TestSendHeartbeatReconnectKeepsExistingRegistration(t *testing.T) {
 			assert.Same(t, dn, rack.FindDataNode(hb.Ip, int(hb.Port)))
 			_, err = dn.GetVolumesById(7)
 			require.NoError(t, err, "live volumes must not be removed")
-			assert.Equal(t, []string{"disk-a"}, ms.Topo.UuidMap["10.0.0.1:8080"])
+			assert.Equal(t, []string{"disk-a"}, ms.Topo.UuidMap[dn])
 			select {
 			case update := <-updates:
 				assert.Empty(t, update.GetVolumeLocation().GetDeletedVids())
@@ -241,7 +271,8 @@ func TestSendHeartbeatFailedInitialSendRemovesOwnRegistration(t *testing.T) {
 
 func TestSendHeartbeatRejectedUuidDoesNotCreateNode(t *testing.T) {
 	ms := newLeaderMaster()
-	_, err := ms.RegisterUuids(&master_pb.Heartbeat{Ip: "10.0.0.2", Port: 8080, LocationUuids: []string{"disk-a"}})
+	rack := ms.Topo.GetOrCreateDataCenter("dc").GetOrCreateRack("rack")
+	owner, _, err := ms.RegisterUuids(&master_pb.Heartbeat{Ip: "10.0.0.2", Port: 8080, LocationUuids: []string{"disk-a"}}, rack)
 	require.NoError(t, err)
 	stream := &fakeHeartbeatStream{heartbeats: []*master_pb.Heartbeat{{
 		Ip: "10.0.0.1", Port: 8080, DataCenter: "dc", Rack: "rack", LocationUuids: []string{"disk-a"},
@@ -250,5 +281,5 @@ func TestSendHeartbeatRejectedUuidDoesNotCreateNode(t *testing.T) {
 	require.Error(t, err)
 	assert.False(t, errors.Is(err, io.EOF))
 	assert.False(t, ms.Topo.DataNodeExists("dc", "rack", "10.0.0.1:8080"))
-	assert.Equal(t, []string{"disk-a"}, ms.Topo.UuidMap["10.0.0.2:8080"])
+	assert.Equal(t, map[*topology.DataNode][]string{owner: {"disk-a"}}, ms.Topo.UuidMap)
 }
