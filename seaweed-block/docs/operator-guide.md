@@ -712,9 +712,9 @@ host.
    - Kubernetes: **pending.** There is no tested way yet to check the filesystem unmounted before the workload is
      scaled up, and the CSI node plugin mounts the volume when it stages it under the new name.
 
-**The target name does not change.** The clear relies on step 1: every host was detached and verified detached before
-the clear, because a host that stayed attached still expects the writes it saw complete. Reattach each host
-explicitly after the clear. If the clear reports `outcome uncertain`, run it again: a crash may otherwise bring the
+**Reattach explicitly.** The clear relies on step 1: every host was detached and verified detached before the clear,
+because a host that stayed attached still expects the writes it saw complete. Reattach each host explicitly after the
+clear. If the clear reports `outcome uncertain`, run it again: a crash may otherwise bring the
 fault back.
 
 **Marker directory.** Put `--fault-marker-dir` on a different filesystem and device from the store when you can.
