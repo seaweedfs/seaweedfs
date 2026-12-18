@@ -76,9 +76,10 @@ func (s3a *S3ApiServer) latestPointerRecompute(bucket, object string, useInverte
 // into .versions in the same transaction, so the recompute's scan sees it even
 // when the gateway's own filer is not the owner; otherwise the version file is
 // already written on the owner. latestGuard, when set, must hold on the
-// .versions directory entry under the same lock. It returns the commit's
-// filer stamp.
-func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionEntry *filer_pb.Entry, latestGuard *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
+// .versions directory entry under the same lock; ifMatch, when set instead,
+// must hold on the object's current version, which the filer resolves through
+// that pointer. It returns the commit's filer stamp.
+func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, object string, useInvertedFormat bool, versionEntry *filer_pb.Entry, latestGuard, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode) {
 	mutations := []*filer_pb.ObjectMutation{s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true)}
 	if versionEntry != nil {
 		mutations = append([]*filer_pb.ObjectMutation{{
@@ -92,9 +93,12 @@ func (s3a *S3ApiServer) routedVersionedFinalize(owner pb.ServerAddress, bucket, 
 		RouteKey:  s3a.objectRouteKey(bucket, object),
 		Mutations: mutations,
 	}
-	if latestGuard != nil {
-		req.Condition = latestGuard
-		req.ConditionKey = s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
+	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
+	switch {
+	case ifMatch != nil:
+		req.Condition, req.ConditionAltKey, req.ConditionPreferAlt = ifMatch, versionsPath, true
+	case latestGuard != nil:
+		req.Condition, req.ConditionKey = latestGuard, versionsPath
 	}
 	resp, err := s3a.objectTxnOnFiler(owner, req)
 	switch {
@@ -407,6 +411,88 @@ func (s3a *S3ApiServer) routedDeleteNullVersion(owner pb.ServerAddress, bucket, 
 	}
 }
 
+// routedSuspendedDelete applies a suspended-versioning delete in one transaction
+// on the owner filer: ifMatch is checked against the current version (the null
+// object, or the latest the .versions pointer names), then the null version is
+// deleted and the null delete marker written and made latest, so a routed PUT
+// cannot commit between the check and any of those writes. The WORM guards gate
+// the null version's delete. The last return reports whether the delete was
+// settled here; a null version other keys are nested under is left to the
+// caller. The first return is the commit's filer stamp.
+func (s3a *S3ApiServer) routedSuspendedDelete(owner pb.ServerAddress, bucket, object string, worm, bypass bool, ifMatch *filer_pb.WriteCondition) (int64, s3err.ErrorCode, bool) {
+	fullpath := util.NewFullPath(s3a.bucketDir(bucket), object)
+	dir, name := fullpath.DirAndName()
+	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
+	vdir, vname := util.FullPath(versionsPath).DirAndName()
+	markerName := s3a.getVersionFileName("null")
+	now := time.Now()
+	marker := &filer_pb.Entry{
+		Name: markerName,
+		Attributes: &filer_pb.FuseAttributes{
+			Mtime:    now.Unix(),
+			Crtime:   now.Unix(),
+			FileMode: uint32(0770),
+			Uid:      filer_pb.OS_UID,
+			Gid:      filer_pb.OS_GID,
+		},
+		Extended: map[string][]byte{
+			s3_constants.ExtVersionIdKey:    []byte("null"),
+			s3_constants.ExtDeleteMarkerKey: []byte("true"),
+		},
+	}
+	pointer := &filer_pb.Entry{Extended: map[string][]byte{}}
+	setCachedListMetadata(pointer, marker)
+	pointer.Extended[s3_constants.ExtLatestVersionIdKey] = []byte("null")
+	pointer.Extended[s3_constants.ExtLatestVersionFileNameKey] = []byte(markerName)
+	var cleared []string
+	for _, key := range []string{s3_constants.ExtLatestVersionSizeKey, s3_constants.ExtLatestVersionMtimeKey, s3_constants.ExtLatestVersionETagKey,
+		s3_constants.ExtLatestVersionOwnerKey, s3_constants.ExtLatestVersionIsDeleteMarker, s3_constants.ExtLatestVersionStorageClassKey, s3_constants.ExtNullVersionIsLatestKey} {
+		if _, set := pointer.Extended[key]; !set {
+			cleared = append(cleared, key)
+		}
+	}
+	mutations := []*filer_pb.ObjectMutation{
+		{Type: filer_pb.ObjectMutation_DELETE, Directory: dir, Name: name, IsDeleteData: true, Condition: wormDeleteCondition(worm, bypass)},
+		{Type: filer_pb.ObjectMutation_PUT, Directory: versionsPath, Entry: marker},
+	}
+	// Stamp the displaced latest before the pointer names the marker.
+	if demote := s3a.latestDemotion(bucket, object, markerName, now.UnixNano()); demote != nil {
+		mutations = append(mutations, demote)
+	}
+	mutations = append(mutations, &filer_pb.ObjectMutation{
+		Type:           filer_pb.ObjectMutation_PATCH_EXTENDED,
+		Directory:      vdir,
+		Name:           vname,
+		SetExtended:    pointer.Extended,
+		DeleteExtended: cleared,
+	})
+	resp, err := s3a.objectTxnOnFiler(owner, &filer_pb.ObjectTransactionRequest{
+		LockKey:            string(fullpath),
+		RouteKey:           s3a.objectRouteKey(bucket, object),
+		Condition:          ifMatch,
+		ConditionAltKey:    versionsPath,
+		ConditionPreferAlt: true,
+		Mutations:          mutations,
+	})
+	switch {
+	case err != nil:
+		glog.Errorf("routedSuspendedDelete: %s/%s on %s: %v", bucket, object, owner, err)
+		return 0, s3err.ErrInternalError, true
+	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED && resp.FailedMutation == nil:
+		return 0, s3err.ErrPreconditionFailed, true
+	case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
+		// Legal hold or retention in force on the null version.
+		return 0, s3err.ErrAccessDenied, true
+	case ownerRefusedNonEmpty(resp) && resp.GetFailedMutation() == 0:
+		return 0, s3err.ErrNone, false
+	case resp.Error != "":
+		glog.Errorf("routedSuspendedDelete: %s/%s on %s returned %q", bucket, object, owner, resp.Error)
+		return 0, s3err.ErrInternalError, true
+	default:
+		return resp.LogTsNs, s3err.ErrNone, true
+	}
+}
+
 // routedDemoteNullVersion removes the null version from the entry as read on
 // the owner: a directory, which other keys may be nested under, is stripped as
 // the lock path's demote does, and a file is deleted. The write is guarded by
@@ -488,8 +574,10 @@ func ownerRefusedNonEmpty(resp *filer_pb.ObjectTransactionResponse) bool {
 // updateLatestVersionInDirectory does it under the object write lock.
 func (s3a *S3ApiServer) versionedFinalize(bucket, object string, versionId *string, useInvertedFormat bool) *putFinalize {
 	return &putFinalize{
-		lockKey:   s3a.toFilerPath(bucket, object),
-		mutations: []*filer_pb.ObjectMutation{s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true)},
+		lockKey: s3a.toFilerPath(bucket, object),
+		mutations: func() []*filer_pb.ObjectMutation {
+			return []*filer_pb.ObjectMutation{s3a.latestPointerRecompute(bucket, object, useInvertedFormat, "", true)}
+		},
 		newVersion: func(entry *filer_pb.Entry) string {
 			*versionId = generateVersionId(useInvertedFormat)
 			entry.Name = s3a.getVersionFileName(*versionId)
@@ -504,6 +592,55 @@ func (s3a *S3ApiServer) versionedFinalize(bucket, object string, versionId *stri
 			return s3err.ErrNone
 		},
 	}
+}
+
+// latestDemotion stamps noncurrent the version the .versions pointer names as
+// read now, nil when the null version is current or the pointer names skip or
+// nothing. A patch of an entry that is gone by commit time is a no-op.
+func (s3a *S3ApiServer) latestDemotion(bucket, object, skip string, nowNs int64) *filer_pb.ObjectMutation {
+	key := s3_constants.NormalizeObjectKey(object)
+	prior, err := s3a.getObjectScopedEntryRoutedByKey(bucket, key, s3a.bucketDir(bucket), key+s3_constants.VersionsFolder)
+	if err != nil || nullVersionIsLatest(prior) {
+		return nil
+	}
+	prev := string(prior.Extended[s3_constants.ExtLatestVersionFileNameKey])
+	if prev == "" || prev == skip {
+		return nil
+	}
+	return &filer_pb.ObjectMutation{
+		Type:        filer_pb.ObjectMutation_PATCH_EXTENDED,
+		Directory:   s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder),
+		Name:        prev,
+		SetExtended: map[string][]byte{s3_constants.ExtNoncurrentSinceNsKey: []byte(strconv.FormatInt(nowNs, 10))},
+	}
+}
+
+// suspendedNullFinalize makes the null version a routed PUT writes at the
+// regular path current in the same transaction, so a conditional delete under
+// that lock sees either the prior latest or the new null version, never the new
+// data behind a stale pointer: the displaced latest is stamped noncurrent, the
+// pointer cleared with the null version marked latest, and the null delete
+// marker removed. Each is a no-op when its entry is absent.
+func (s3a *S3ApiServer) suspendedNullFinalize(bucket, object string) []*filer_pb.ObjectMutation {
+	versionsPath := s3a.toFilerPath(bucket, object+s3_constants.VersionsFolder)
+	vdir, vname := util.FullPath(versionsPath).DirAndName()
+	markerName := s3a.getVersionFileName("null")
+	var mutations []*filer_pb.ObjectMutation
+	if demote := s3a.latestDemotion(bucket, object, markerName, time.Now().UnixNano()); demote != nil {
+		mutations = append(mutations, demote)
+	}
+	return append(mutations,
+		&filer_pb.ObjectMutation{
+			Type:        filer_pb.ObjectMutation_PATCH_EXTENDED,
+			Directory:   vdir,
+			Name:        vname,
+			SetExtended: map[string][]byte{s3_constants.ExtNullVersionIsLatestKey: []byte("true")},
+			DeleteExtended: []string{s3_constants.ExtLatestVersionIdKey, s3_constants.ExtLatestVersionFileNameKey,
+				s3_constants.ExtLatestVersionSizeKey, s3_constants.ExtLatestVersionMtimeKey, s3_constants.ExtLatestVersionETagKey,
+				s3_constants.ExtLatestVersionOwnerKey, s3_constants.ExtLatestVersionIsDeleteMarker, s3_constants.ExtLatestVersionStorageClassKey},
+		},
+		&filer_pb.ObjectMutation{Type: filer_pb.ObjectMutation_DELETE, Directory: versionsPath, Name: markerName, IsDeleteData: true},
+	)
 }
 
 // finalizeSuspendedNullWrite retires the null delete marker a suspended DELETE left

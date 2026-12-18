@@ -275,22 +275,22 @@ func TestValidateConditionalCopyHeadersAcceptsHTTPDateFormats(t *testing.T) {
 
 func TestBuildDeleteCondition(t *testing.T) {
 	t.Run("no If-Match is unconditional", func(t *testing.T) {
-		if cond := buildDeleteCondition(reqWith(nil)); cond != nil {
+		if cond := buildDeleteCondition(""); cond != nil {
 			t.Fatalf("want nil, got %v", cond)
 		}
 	})
 	t.Run("If-Match * to IF_EXISTS", func(t *testing.T) {
-		if c := oneClause(t, buildDeleteCondition(reqWith(map[string]string{s3_constants.IfMatch: "*"}))); c.Kind != filer_pb.WriteCondition_IF_EXISTS {
+		if c := oneClause(t, buildDeleteCondition("*")); c.Kind != filer_pb.WriteCondition_IF_EXISTS {
 			t.Fatalf("kind = %v", c.Kind)
 		}
 	})
 	t.Run("If-Match etag to IF_ETAG_MATCH", func(t *testing.T) {
-		if c := oneClause(t, buildDeleteCondition(reqWith(map[string]string{s3_constants.IfMatch: `"e"`}))); c.Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || len(c.Etags) != 1 || c.Etags[0] != `"e"` {
+		if c := oneClause(t, buildDeleteCondition(`"e"`)); c.Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || len(c.Etags) != 1 || c.Etags[0] != `"e"` {
 			t.Fatalf("clause = %+v", c)
 		}
 	})
 	t.Run("an ETag list carries every candidate", func(t *testing.T) {
-		c := oneClause(t, buildDeleteCondition(reqWith(map[string]string{s3_constants.IfMatch: `"a", W/"b"`})))
+		c := oneClause(t, buildDeleteCondition(`"a", W/"b"`))
 		if c.Kind != filer_pb.WriteCondition_IF_ETAG_MATCH || len(c.Etags) != 2 || c.Etags[0] != `"a"` || c.Etags[1] != `W/"b"` {
 			t.Fatalf("clause = %+v", c)
 		}
@@ -675,12 +675,40 @@ func TestRoutedMkFileKeepsFilerErrorCode(t *testing.T) {
 		},
 	}
 
-	_, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, nil, nil, "")
+	_, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, nil, nil, "", nil)
 	if !errors.Is(err, filer_pb.ErrEntryNameTooLong) {
 		t.Fatalf("writeMultipartObject returned %v, want ErrEntryNameTooLong", err)
 	}
 	if code := filerErrorToS3Error(err); code != s3err.ErrKeyTooLongError {
 		t.Fatalf("filerErrorToS3Error(%v) = %v, want KeyTooLongError", err, code)
+	}
+}
+
+// A suspended write's finalize rides in the object's transaction, after the
+// PUT and the upload removal, so no request sees the write without it.
+func TestWriteMultipartObjectCarriesFinalize(t *testing.T) {
+	filer := &fakeTxnFiler{}
+	owner := startFakeFiler(t, filer)
+	s3a := &S3ApiServer{
+		option: &S3ApiServerOption{
+			BucketsPath:    "/buckets",
+			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+	}
+	removal, err := s3a.routedUploadRemoval(owner, "/buckets/b/.uploads/up1", "b", "up1", nil)
+	if err != nil {
+		t.Fatalf("routedUploadRemoval: %v", err)
+	}
+	finalize := []*filer_pb.ObjectMutation{{Type: filer_pb.ObjectMutation_PATCH_EXTENDED, Directory: "/buckets/b", Name: "o.versions"}}
+	if _, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, "", finalize); err != nil {
+		t.Fatalf("writeMultipartObject: %v", err)
+	}
+	req := filer.lastReq
+	if req == nil || len(req.Mutations) != 3 {
+		t.Fatalf("transaction = %+v, want PUT, upload removal and finalize", req)
+	}
+	if m := req.Mutations[2]; m.Type != filer_pb.ObjectMutation_PATCH_EXTENDED || m.Name != "o.versions" {
+		t.Fatalf("last mutation = %+v, want the finalize", m)
 	}
 }
 
@@ -703,7 +731,7 @@ func TestWriteMultipartObjectRemovesUploadDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("routedUploadRemoval: %v", err)
 	}
-	if _, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, ""); err != nil {
+	if _, err := s3a.writeMultipartObject(owner, "s3.object.write:/buckets/b/o", "/buckets/b", "o", nil, nil, removal, nil, "", nil); err != nil {
 		t.Fatalf("writeMultipartObject: %v", err)
 	}
 

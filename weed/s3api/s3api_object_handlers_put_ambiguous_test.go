@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -234,6 +235,9 @@ type ambiguousPutFiler struct {
 	beforeLookup func(key string)
 	// beforeDelete runs inside DeleteEntry's lock, before the entry is removed.
 	beforeDelete func()
+	// afterTxn runs once a transaction has committed, outside the lock, so a
+	// test can land a racing request before the caller sees the response.
+	afterTxn     func(req *filer_pb.ObjectTransactionRequest)
 	beforeAssign func()
 	stores       int
 	conds        []*filer_pb.WriteCondition
@@ -391,7 +395,15 @@ func (f *ambiguousPutFiler) LookupDirectoryEntry(_ context.Context, req *filer_p
 // key names, the way a real filer evaluates it under the path lock, then
 // applies PUT mutations. Routed-write tests use it to catch a condition sent
 // for an entry the gateway's conditional check never looked at.
-func (f *ambiguousPutFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+func (f *ambiguousPutFiler) ObjectTransaction(ctx context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	resp, err := f.objectTransaction(ctx, req)
+	if f.afterTxn != nil {
+		f.afterTxn(req)
+	}
+	return resp, err
+}
+
+func (f *ambiguousPutFiler) objectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.txnCount++
@@ -406,10 +418,11 @@ func (f *ambiguousPutFiler) ObjectTransaction(_ context.Context, req *filer_pb.O
 		key = req.ConditionKey
 	}
 	current := f.entries[key]
-	if current == nil && req.ConditionAltKey != "" && !f.ignoreAltKey {
+	if (current == nil || req.ConditionPreferAlt) && req.ConditionAltKey != "" && !f.ignoreAltKey {
 		// Mirrors the filer's fallback: the alt key is the object's .versions
 		// directory and the entry under test is the one its latest pointer
-		// names; a delete marker resolves to absent.
+		// names; a delete marker resolves to absent. Preferred, it overrides
+		// the primary entry whenever the pointer names a version.
 		if versionsEntry := f.entries[req.ConditionAltKey]; versionsEntry != nil {
 			if latest := string(versionsEntry.Extended[s3_constants.ExtLatestVersionFileNameKey]); latest != "" {
 				key = req.ConditionAltKey + "/" + latest
@@ -451,6 +464,16 @@ func (f *ambiguousPutFiler) ObjectTransaction(_ context.Context, req *filer_pb.O
 				delete(f.entries, m.Directory+"/"+m.Name)
 			case filer_pb.ObjectMutation_RECOMPUTE_LATEST:
 				f.applyRecomputeLatest(m)
+			case filer_pb.ObjectMutation_PATCH_EXTENDED:
+				if e := f.entries[m.Directory+"/"+m.Name]; e != nil {
+					if e.Extended == nil {
+						e.Extended = map[string][]byte{}
+					}
+					maps.Copy(e.Extended, m.SetExtended)
+					for _, k := range m.DeleteExtended {
+						delete(e.Extended, k)
+					}
+				}
 			}
 		}
 	}

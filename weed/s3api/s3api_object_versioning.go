@@ -209,13 +209,14 @@ var errLatestVersionChanged = errors.New("latest version changed")
 // returning its version id and the filer's stamp of the routed commit, 0 off
 // the owner.
 func (s3a *S3ApiServer) createDeleteMarker(bucket, object string) (string, int64, error) {
-	return s3a.createDeleteMarkerIf(bucket, object, nil)
+	return s3a.createDeleteMarkerIf(bucket, object, nil, nil)
 }
 
 // createDeleteMarkerIf is createDeleteMarker whose routed commit also requires
-// latestGuard to hold on the .versions directory entry. The unrouted path
-// has no transaction to check it in and writes unconditionally.
-func (s3a *S3ApiServer) createDeleteMarkerIf(bucket, object string, latestGuard *filer_pb.WriteCondition) (string, int64, error) {
+// latestGuard to hold on the .versions directory entry, or ifMatch on the
+// object's current version. The unrouted path has no transaction to check
+// either in and writes unconditionally.
+func (s3a *S3ApiServer) createDeleteMarkerIf(bucket, object string, latestGuard, ifMatch *filer_pb.WriteCondition) (string, int64, error) {
 	// Clean up the object path first
 	cleanObject := strings.TrimPrefix(object, "/")
 
@@ -252,7 +253,7 @@ func (s3a *S3ApiServer) createDeleteMarkerIf(bucket, object string, latestGuard 
 			},
 			Extended: deleteMarkerExtended,
 		}
-		logTsNs, code := s3a.routedVersionedFinalize(owner, bucket, cleanObject, useInvertedFormat, deleteMarkerEntry, latestGuard)
+		logTsNs, code := s3a.routedVersionedFinalize(owner, bucket, cleanObject, useInvertedFormat, deleteMarkerEntry, latestGuard, ifMatch)
 		if code == s3err.ErrPreconditionFailed {
 			return "", 0, errLatestVersionChanged
 		}

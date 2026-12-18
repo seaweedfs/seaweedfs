@@ -114,11 +114,12 @@ func buildWriteCondition(r *http.Request) (*filer_pb.WriteCondition, bool) {
 	return &filer_pb.WriteCondition{Clauses: clauses}, true
 }
 
-// buildDeleteCondition reduces a DeleteObject's If-Match header to a condition,
-// nil when unconditional; DeleteObject honors only If-Match, matching
-// checkDeleteIfMatch, whose comparison the filer applies to every listed ETag.
-func buildDeleteCondition(r *http.Request) *filer_pb.WriteCondition {
-	ifMatch := strings.TrimSpace(r.Header.Get(s3_constants.IfMatch))
+// buildDeleteCondition reduces a delete's If-Match value (the DeleteObject
+// header or a DeleteObjects ETag) to a condition, nil when unconditional;
+// deletes honor only If-Match, matching checkDeleteIfMatch, whose comparison
+// the filer applies to every listed ETag.
+func buildDeleteCondition(ifMatch string) *filer_pb.WriteCondition {
+	ifMatch = strings.TrimSpace(ifMatch)
 	switch {
 	case ifMatch == "":
 		return nil
@@ -237,8 +238,9 @@ func (s3a *S3ApiServer) routedPut(owner pb.ServerAddress, routeKey, lockKey, fil
 // default filer (e.g. multipart completion of a non-versioned object). cond is
 // the request's write condition, evaluated on the object under the transaction
 // lock; condAltKey falls back to the .versions directory when the object slot
-// is empty (suspended or versioned buckets). It returns the commit's filer stamp.
-func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string) (int64, error) {
+// is empty (suspended or versioned buckets). finalize rides in the same
+// transaction after the write. It returns the commit's filer stamp.
+func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string, finalize []*filer_pb.ObjectMutation) (int64, error) {
 	now := time.Now().Unix()
 	entry := &filer_pb.Entry{
 		Name: name,
@@ -257,12 +259,13 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 	filePath := parentDir + "/" + name
 	var putCondition *filer_pb.WriteCondition
 	var putConditionKey string
-	var finalize []*filer_pb.ObjectMutation
+	var mutations []*filer_pb.ObjectMutation
 	if removal != nil {
 		putCondition, putConditionKey = removal.putCondition, removal.putConditionKey
-		finalize = []*filer_pb.ObjectMutation{removal.mutation}
+		mutations = []*filer_pb.ObjectMutation{removal.mutation}
 	}
-	resp, err := s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, false, putCondition, putConditionKey, finalize)
+	mutations = append(mutations, finalize...)
+	resp, err := s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, false, putCondition, putConditionKey, mutations)
 	if err != nil {
 		return 0, err
 	}
@@ -270,7 +273,7 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 		// Other keys are nested under this one, so the object goes onto the
 		// directory they live in — the same retry mkFile makes off the ring.
 		entry.MarkPrefixObject()
-		resp, err = s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, false, putCondition, putConditionKey, finalize)
+		resp, err = s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, false, putCondition, putConditionKey, mutations)
 		if err != nil {
 			return 0, err
 		}
@@ -308,9 +311,9 @@ var errObjectPrecondition = errors.New("object precondition failed")
 // condition, enforced on the owner under the transaction lock; condAltKey is
 // the .versions directory a conditional check falls back to when the bucket
 // tracks versions. It returns the commit's filer stamp, 0 off the owner.
-func (s3a *S3ApiServer) writeMultipartObject(owner pb.ServerAddress, routeKey, dir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string) (int64, error) {
+func (s3a *S3ApiServer) writeMultipartObject(owner pb.ServerAddress, routeKey, dir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string, finalize []*filer_pb.ObjectMutation) (int64, error) {
 	if owner != "" {
-		return s3a.routedMkFile(owner, routeKey, dir, name, chunks, fn, removal, cond, condAltKey)
+		return s3a.routedMkFile(owner, routeKey, dir, name, chunks, fn, removal, cond, condAltKey, finalize)
 	}
 	return 0, s3a.mkFile(dir, name, chunks, fn)
 }
