@@ -404,15 +404,15 @@ func writeCellPageForTest(path string, off int64, b []byte) error {
 // not this store's cell (unchanged). A rerun completes a crash before the
 // fence (this store's cell, no slot fenced) and a half-fence.
 func EnrollIntentCell(markerDir, path string) error {
-	if err := refuseIfFaultMarked(markerDir, path); err != nil {
-		return err
-	}
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	if err := LockWALStoreFile(f); err != nil {
+		return err
+	}
+	if err := refuseIfFaultMarked(markerDir, path, f); err != nil {
 		return err
 	}
 	a, b := make([]byte, slotSizeV3), make([]byte, slotSizeV3)

@@ -119,8 +119,8 @@ func TestOpsWALClearFault(t *testing.T) {
 		}
 		out.Reset()
 		errb.Reset()
-		if code := run([]string{"ops", "wal-clear-fault", "--path", path, "--fault-marker-dir", markerDir, "--volume-id", "v1", "--volume-lock-dir", t.TempDir()}, &out, &errb); code != ops.VolumeStatusExitOK || !strings.HasPrefix(out.String(), "cleared: ") {
-			t.Fatalf("the rerun: exit %d, stdout %q, stderr %q; want 0 and 'cleared: '", code, out.String(), errb.String())
+		if code := run([]string{"ops", "wal-clear-fault", "--path", path, "--fault-marker-dir", markerDir, "--volume-id", "v1", "--volume-lock-dir", t.TempDir()}, &out, &errb); code != ops.VolumeStatusExitOK || !strings.HasPrefix(out.String(), "already cleared: ") {
+			t.Fatalf("the rerun: exit %d, stdout %q, stderr %q; want 0 and 'already cleared: '", code, out.String(), errb.String())
 		}
 	})
 }

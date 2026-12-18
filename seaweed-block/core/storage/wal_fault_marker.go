@@ -101,6 +101,11 @@ var (
 	}
 )
 
+// errDurableRenamedNotSynced: writeDurable's rename landed but the directory
+// sync after it failed: the new content is visible and may not survive a
+// crash (the old content may come back).
+var errDurableRenamedNotSynced = errors.New("storage: the record was renamed into place but its directory sync failed")
+
 func writeDurable(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
@@ -130,7 +135,7 @@ func writeDurable(path string, data []byte) error {
 		return err
 	}
 	if err := durableDirSync(dir, data); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errDurableRenamedNotSynced, err)
 	}
 	if h := writeDurableStepForTest; h != nil {
 		h(path, data, "dir-synced")
@@ -163,21 +168,72 @@ var ErrEntryBarrier = errors.New("storage: the WAL fault marker directory could 
 // serving-entry barrier: under the flock, the marker directory is
 // synced BEFORE the namespace is read, so a visibly unlinked marker means the
 // clear's finalization is durable; a failed sync refuses.
-func refuseIfFaultMarked(markerDir, storePath string) error {
+func refuseIfFaultMarked(markerDir, storePath string, f *os.File) error {
 	if markerDir == "" {
 		return nil
 	}
 	if err := entryBarrierSync(markerDir); err != nil {
 		return fmt.Errorf("%w: %s: %v", ErrEntryBarrier, markerDir, err)
 	}
+	st, _, err := readMarkerState(markerDir, storePath, f)
+	switch {
+	case st == markerNone && err == nil, st == markerCleared:
+		return nil
+	case err != nil && st == markerNone:
+		return fmt.Errorf("storage: read the WAL fault marker of %s: %w", storePath, err)
+	case err != nil:
+		return fmt.Errorf("%w (%s): %v", ErrFaultMarked, FaultMarkerPath(markerDir, storePath), err)
+	}
+	return fmt.Errorf("%w (%s)", ErrFaultMarked, FaultMarkerPath(markerDir, storePath))
+}
+
+// The marker file's state for a store: none, a fault (any record that is not
+// a matching cleared record), or the CLEARED record of a completed clear.
+type markerState int
+
+const (
+	markerNone markerState = iota
+	markerFault
+	markerCleared
+)
+
+// markerStoreGeneration is the store's durable identity generation, read on
+// the locked descriptor, that a cleared record must name (a seam: tests that
+// double the clear's generation double it too).
+var markerStoreGeneration = func(f *os.File) (uint64, error) { return durableClearGeneration(f, ossSlotImplAcceptor) }
+
+// readMarkerState classifies the store's marker file. A cleared record counts
+// as "no fault" ONLY when it names this store (its UUID) and the store's
+// CURRENT identity generation; any other cleared record, and an unreadable
+// or malformed file, is a fault, reported with the reason as err.
+func readMarkerState(markerDir, storePath string, f *os.File) (markerState, faultRecord, error) {
 	present, err := faultMarkerPresent(markerDir, storePath)
 	if err != nil {
-		return fmt.Errorf("storage: read the WAL fault marker of %s: %w", storePath, err)
+		return markerNone, faultRecord{}, err
 	}
-	if present {
-		return fmt.Errorf("%w (%s)", ErrFaultMarked, FaultMarkerPath(markerDir, storePath))
+	if !present {
+		return markerNone, faultRecord{}, nil
 	}
-	return nil
+	rec, err := readFaultRecord(FaultMarkerPath(markerDir, storePath))
+	if err != nil {
+		return markerFault, faultRecord{}, err
+	}
+	if rec.Phase != clearPhaseCleared {
+		return markerFault, rec, nil
+	}
+	uuid, err := storeIdentityAt(f)
+	if err != nil {
+		return markerFault, rec, fmt.Errorf("a cleared record, and the store's identity is unreadable: %w", err)
+	}
+	gen, err := markerStoreGeneration(f)
+	if err != nil {
+		return markerFault, rec, fmt.Errorf("a cleared record, and the store's generation is unreadable: %w", err)
+	}
+	if rec.TgtG == 0 || rec.StoreUUID != hex.EncodeToString(uuid[:]) || rec.TgtG != gen {
+		return markerFault, rec, fmt.Errorf("%w: the cleared record names store %q at generation %d; the store is %x at generation %d",
+			ErrClearRecordMismatch, rec.StoreUUID, rec.TgtG, uuid[:], gen)
+	}
+	return markerCleared, rec, nil
 }
 
 // persistFaultMarker records a fault the serving side consumed. An existing
@@ -194,7 +250,12 @@ func (s *WALStore) persistFaultMarker(reason error) error {
 	if present, err := faultMarkerPresent(s.faultMarkerDir, s.path); err != nil {
 		return err
 	} else if present {
-		return resyncFile(path)
+		// An earlier fault (or a clear in progress) is kept and synced again.
+		// A completed clear's CLEARED record, or an unreadable file, is
+		// superseded by this fault's record through the same atomic replace.
+		if rec, rerr := readFaultRecord(path); rerr == nil && rec.Phase != clearPhaseCleared {
+			return resyncFile(path)
+		}
 	}
 	// The UUID captured at open: a slot fsync can fail while its
 	// publication holds descMu, so no publisher lock is taken here.

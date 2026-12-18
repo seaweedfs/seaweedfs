@@ -175,8 +175,8 @@ func TestClearFaultRemovesTheMarkerAndTheStoreOpensAgain(t *testing.T) {
 	if res, err := ClearFault(ClearFaultOptions{MarkerDir: markerDir, StorePath: path}); err != nil || !res.Cleared {
 		t.Fatalf("ClearFault: cleared=%v err=%v", res.Cleared, err)
 	}
-	if markerPresent(t, markerDir, path) {
-		t.Fatal("ClearFault left the marker")
+	if !markerHoldsTheClearedRecord(t, markerDir, path) {
+		t.Fatal("ClearFault did not leave its cleared record in place of the marker")
 	}
 	s2, err := OpenWALStoreWithOptions(path, WALStoreOptions{FaultMarkerDir: markerDir})
 	if err != nil {

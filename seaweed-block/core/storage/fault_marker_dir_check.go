@@ -34,10 +34,31 @@ const (
 	FaultMarkerDirDeviceUnknown  = "unknown"
 )
 
-// faultMarkerDirDevice reports the marker directory's device relative to the
-// durable root. DECLARED: not implemented yet.
+// FaultMarkerDirDevice reports the marker directory's device relative to the
+// durable root (both resolved): separate, shared or unknown. It is reported
+// at start and never refused: the marker is durable before any outcome is
+// reported, or the process stops (FailStop), so a shared device yields a stop,
+// never an acknowledged loss; but after a reboot that fault may not be
+// recognised.
+func FaultMarkerDirDevice(markerDir, durableRoot string) string {
+	return faultMarkerDirDevice(resolvedMarkerDir(markerDir), resolvedMarkerDir(durableRoot), deviceOf)
+}
+
+// faultMarkerDirDevice compares the two paths' devices; an unknown device on
+// either side (or no durable root) is unknown, never "separate".
 func faultMarkerDirDevice(markerDir, durableRoot string, devOf func(string) (uint64, error)) string {
-	return ""
+	if markerDir == "" || durableRoot == "" {
+		return FaultMarkerDirDeviceUnknown
+	}
+	mdev, merr := devOf(filepath.Clean(markerDir))
+	rdev, rerr := devOf(filepath.Clean(durableRoot))
+	switch {
+	case merr != nil || rerr != nil:
+		return FaultMarkerDirDeviceUnknown
+	case mdev == rdev:
+		return FaultMarkerDirDeviceShared
+	}
+	return FaultMarkerDirDeviceSeparate
 }
 
 var errDeviceUnknown = errors.New("storage: device identity not available on this platform")

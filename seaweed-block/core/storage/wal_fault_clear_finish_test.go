@@ -22,10 +22,14 @@ func withGenerationDouble(t *testing.T) *int {
 	clearSelectedGeneration = func(*WALStore) (uint64, error) { return 7, nil }
 	clearBumpGeneration = func(*WALStore, *faultRecord) error { bumps++; return nil }
 	clearRevalidateGeneration = func(*WALStore, *faultRecord) error { return nil }
-	oldP := clearPairGeneration
+	oldP, oldG := clearPairGeneration, markerStoreGeneration
 	clearPairGeneration = func(*WALStore, *faultRecord) error { return nil } // the bump is a double
+	// The doubled bump lands at 8 (selected 7 + 1): the store's generation
+	// a cleared record is read against.
+	markerStoreGeneration = func(*os.File) (uint64, error) { return 8, nil }
 	t.Cleanup(func() {
 		clearBumpGeneration, clearRevalidateGeneration, clearSelectedGeneration, clearPairGeneration = oldB, oldR, oldS, oldP
+		markerStoreGeneration = oldG
 	})
 	return &bumps
 }
@@ -57,8 +61,8 @@ func TestC7FinishBumpsTheGenerationOnce(t *testing.T) {
 	if g, err := StoreGeneration(path); err != nil || g != g0+1 {
 		t.Fatalf("generation after the clear = %d (%v); want %d", g, err, g0+1)
 	}
-	if _, err := os.Stat(FaultMarkerPath(markerDir, path)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("the completed clear left the marker: %v", err)
+	if !markerHoldsTheClearedRecord(t, markerDir, path) {
+		t.Fatal("the completed clear did not leave its cleared record in place of the marker")
 	}
 }
 
@@ -75,7 +79,7 @@ func TestC7FinishRunsInOrderAndReleasesTheLockLast(t *testing.T) {
 		recoveryStoreForTest: func(s *WALStore) { cs = s },
 		finishStepForTest: func(step string) error {
 			steps = append(steps, step)
-			if step == "synced" {
+			if step == "published" {
 				heldAtSynced = lockContended(t, path)
 				// Both chunk holds are still in effect at the last step (the
 				// clear never attaches; nothing released them).
@@ -86,7 +90,7 @@ func TestC7FinishRunsInOrderAndReleasesTheLockLast(t *testing.T) {
 	if err != nil || !res.Cleared {
 		t.Fatalf("finish: %+v %v; want Cleared", res, err)
 	}
-	want := []string{"bumped", "quiesced", "revalidated", "undirty", "unlinked", "synced"}
+	want := []string{"bumped", "quiesced", "revalidated", "undirty", "published"}
 	if !reflect.DeepEqual(steps, want) {
 		t.Fatalf("finish steps %v; want %v", steps, want)
 	}
@@ -99,10 +103,11 @@ func TestC7FinishRunsInOrderAndReleasesTheLockLast(t *testing.T) {
 	if lockContended(t, path) {
 		t.Fatal("the store's flock is still held after the clear returned")
 	}
-	for _, p := range []string{FaultMarkerPath(markerDir, path), DirtyMarkPath(markerDir, path)} {
-		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("a mark remains after the finish: %s (%v)", p, err)
-		}
+	if _, err := os.Stat(DirtyMarkPath(markerDir, path)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the dirty mark remains after the finish: %v", err)
+	}
+	if !markerHoldsTheClearedRecord(t, markerDir, path) {
+		t.Fatal("after the finish the marker file does not hold the cleared record")
 	}
 }
 
@@ -140,13 +145,14 @@ func TestC7FinishResumeAfterTheBumpDoesNotBumpAgain(t *testing.T) {
 	}
 }
 
-// A failure after the unlink (its directory sync) restores the marker and
-// reports no success; a failed quiesce keeps both marks.
-func TestC7FinishFailuresKeepOrRestoreTheMarker(t *testing.T) {
+// A failed quiesce keeps both marks and reports no success; a failure after
+// the cleared record is published finds the clear completed (the record in
+// place, never an absent marker).
+func TestC7FinishFailuresKeepTheFaultOrComplete(t *testing.T) {
 	for _, tc := range []struct {
-		step      string
-		wantDirty bool
-	}{{"quiesced", true}, {"synced", false}} {
+		step        string
+		wantCleared bool
+	}{{"quiesced", false}, {"published", true}} {
 		t.Run(tc.step, func(t *testing.T) {
 			path, markerDir := faultedInBoot(t, bootA)
 			inBoot(t, bootB)
@@ -159,14 +165,18 @@ func TestC7FinishFailuresKeepOrRestoreTheMarker(t *testing.T) {
 					}
 					return nil
 				}})
-			if !errors.Is(err, boom) || res.Cleared {
-				t.Fatalf("failure at %s: %+v %v; want the failure, no success", tc.step, res, err)
+			if !errors.Is(err, boom) || res.Cleared != tc.wantCleared {
+				t.Fatalf("failure at %s: %+v %v; want the failure with Cleared=%v", tc.step, res, err, tc.wantCleared)
 			}
-			if _, err := os.Stat(FaultMarkerPath(markerDir, path)); err != nil {
-				t.Fatalf("after a failure at %s the marker is gone: %v", tc.step, err)
+			rec, rerr := readFaultRecord(FaultMarkerPath(markerDir, path))
+			if rerr != nil {
+				t.Fatalf("after a failure at %s the marker file is unreadable or gone: %v", tc.step, rerr)
+			}
+			if got := rec.Phase == clearPhaseCleared; got != tc.wantCleared {
+				t.Fatalf("after a failure at %s the marker holds phase %q; want cleared=%v", tc.step, rec.Phase, tc.wantCleared)
 			}
 			_, derr := os.Stat(DirtyMarkPath(markerDir, path))
-			if tc.wantDirty && derr != nil {
+			if !tc.wantCleared && derr != nil {
 				t.Fatalf("after a failure at %s the dirty mark is gone: %v", tc.step, derr)
 			}
 		})
@@ -174,44 +184,64 @@ func TestC7FinishFailuresKeepOrRestoreTheMarker(t *testing.T) {
 }
 
 // Failures injected at the finish's REAL operations (their returned errors):
-// a failed directory sync after the marker's unlink restores the BUMPED
-// record (still under the flock), reports no success, and the next boot
-// resumes with no second bump; a failed quiesce sync keeps both marks; a
-// failed restore reports no success either (the marker may then be absent).
+// the cleared record's directory sync failing after its rename is an
+// uncertain outcome (under the flock; the record in place) whose resume in
+// the next boot completes with no second bump; its file sync failing before
+// the rename keeps the bumped record; a failed quiesce sync keeps both marks.
 func TestC7FinishRealOperationFailures(t *testing.T) {
-	t.Run("marker directory sync fails after the unlink", func(t *testing.T) {
+	t.Run("the cleared record's directory sync fails after its rename", func(t *testing.T) {
 		path, markerDir := faultedInBoot(t, bootA)
 		inBoot(t, bootB)
 		bumps := withGenerationDouble(t)
-		old := clearFinishDirSync
-		t.Cleanup(func() { clearFinishDirSync = old })
-		oldR := clearRestoreRecord
-		t.Cleanup(func() { clearRestoreRecord = oldR })
-		calls := 0
-		heldAtRestore := false
-		clearFinishDirSync = func(dir string) error {
-			calls++
-			if calls == 2 { // 1: after the dirty mark's removal; 2: after the marker's unlink
+		old := durableDirSync
+		t.Cleanup(func() { durableDirSync = old })
+		held := false
+		durableDirSync = func(dir string, data []byte) error {
+			if strings.Contains(string(data), `"phase":"`+clearPhaseCleared+`"`) {
+				held = lockContended(t, path) // measured at the failure
 				return errors.New("injected marker directory sync EIO")
 			}
-			return old(dir)
-		}
-		clearRestoreRecord = func(p string, r faultRecord) error {
-			heldAtRestore = lockContended(t, path) // measured inside the restore
-			return oldR(p, r)
+			return old(dir, data)
 		}
 		res, err := ClearFault(ClearFaultOptions{MarkerDir: markerDir, StorePath: path})
-		if err == nil || res.Cleared {
-			t.Fatalf("finish with a failing marker-directory sync: %+v %v; want no success", res, err)
+		if !errors.Is(err, ErrClearOutcomeUncertain) || res.Cleared {
+			t.Fatalf("finish with a failing sync after the rename: %+v %v; want ErrClearOutcomeUncertain", res, err)
 		}
-		if !heldAtRestore {
-			t.Fatal("the flock was free during the marker restore")
+		if !held {
+			t.Fatal("the flock was free at the cleared record's sync")
 		}
-		rec, rerr := readFaultRecord(FaultMarkerPath(markerDir, path))
-		if rerr != nil || rec.Phase != clearPhaseBumped {
-			t.Fatalf("restored marker: %+v %v; want the bumped record", rec, rerr)
+		if rec, rerr := readFaultRecord(FaultMarkerPath(markerDir, path)); rerr != nil || rec.Phase != clearPhaseCleared {
+			t.Fatalf("marker after the uncertain outcome: %+v %v; want the cleared record", rec, rerr)
 		}
-		clearFinishDirSync = old
+		durableDirSync = old
+		inBoot(t, bootC)
+		if res, err := ClearFault(ClearFaultOptions{MarkerDir: markerDir, StorePath: path}); err != nil || !res.AlreadyCleared {
+			t.Fatalf("resume in the next boot: %+v %v; want AlreadyCleared (the record re-published)", res, err)
+		}
+		if *bumps != 1 {
+			t.Fatalf("%d bumps across the failure and the resume; want 1", *bumps)
+		}
+	})
+	t.Run("the cleared record's file sync fails before its rename", func(t *testing.T) {
+		path, markerDir := faultedInBoot(t, bootA)
+		inBoot(t, bootB)
+		bumps := withGenerationDouble(t)
+		old := durableFileSync
+		t.Cleanup(func() { durableFileSync = old })
+		durableFileSync = func(f *os.File, data []byte) error {
+			if strings.Contains(string(data), `"phase":"`+clearPhaseCleared+`"`) {
+				return errors.New("injected cleared record fsync EIO")
+			}
+			return old(f, data)
+		}
+		res, err := ClearFault(ClearFaultOptions{MarkerDir: markerDir, StorePath: path})
+		if err == nil || res.Cleared || errors.Is(err, ErrClearOutcomeUncertain) {
+			t.Fatalf("finish with a failing file sync before the rename: %+v %v; want a plain failure", res, err)
+		}
+		if rec, rerr := readFaultRecord(FaultMarkerPath(markerDir, path)); rerr != nil || rec.Phase != clearPhaseBumped {
+			t.Fatalf("marker after the failure: %+v %v; want the bumped record", rec, rerr)
+		}
+		durableFileSync = old
 		inBoot(t, bootC)
 		if res, err := ClearFault(ClearFaultOptions{MarkerDir: markerDir, StorePath: path}); err != nil || !res.Cleared {
 			t.Fatalf("resume in the next boot: %+v %v; want Cleared", res, err)
@@ -233,31 +263,6 @@ func TestC7FinishRealOperationFailures(t *testing.T) {
 		}
 		if _, err := os.Stat(FaultMarkerPath(markerDir, path)); err != nil {
 			t.Fatalf("a failed quiesce removed the marker: %v", err)
-		}
-	})
-	t.Run("restore fails too", func(t *testing.T) {
-		path, markerDir := faultedInBoot(t, bootA)
-		inBoot(t, bootB)
-		withGenerationDouble(t)
-		oldS, oldR := clearFinishDirSync, clearRestoreRecord
-		t.Cleanup(func() { clearFinishDirSync, clearRestoreRecord = oldS, oldR })
-		calls := 0
-		clearFinishDirSync = func(dir string) error {
-			calls++
-			if calls == 2 {
-				return errors.New("injected marker directory sync EIO")
-			}
-			return oldS(dir)
-		}
-		clearRestoreRecord = func(string, faultRecord) error { return errors.New("injected restore EIO") }
-		res, err := ClearFault(ClearFaultOptions{MarkerDir: markerDir, StorePath: path})
-		if err == nil || res.Cleared {
-			t.Fatalf("finish with a failing sync and a failing restore: %+v %v; want no success", res, err)
-		}
-		for _, want := range []string{"injected marker directory sync EIO", "injected restore EIO"} {
-			if !strings.Contains(err.Error(), want) {
-				t.Fatalf("the double failure's error %q lacks %q", err, want)
-			}
 		}
 	})
 }

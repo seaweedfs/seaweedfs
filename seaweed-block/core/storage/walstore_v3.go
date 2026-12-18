@@ -444,7 +444,7 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		}
 	}
 	if !creating {
-		if err := refuseIfFaultMarked(opts.FaultMarkerDir, path); err != nil {
+		if err := refuseIfFaultMarked(opts.FaultMarkerDir, path, f); err != nil {
 			_ = f.Close()
 			return nil, err
 		}
@@ -672,6 +672,13 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 			ownedMap.latchPersistence = s.latchV3
 		}
 		s.v3 = v
+		// The fault fields before the background workers start (they start
+		// right after init): a fault they meet at once is recorded under the
+		// configured marker directory and FailStop.
+		cur := v.pub.current()
+		s.storeUUIDHex = hex.EncodeToString(cur.UUID[:])
+		s.faultMarkerDir = opts.FaultMarkerDir
+		s.failStop = opts.FailStop
 		return nil
 	})
 	if err != nil {
@@ -684,10 +691,6 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 	if fallbackEvent != nil && opts.RecoveryEvent != nil {
 		opts.RecoveryEvent(*fallbackEvent)
 	}
-	cur := s.v3.pub.current()
-	s.storeUUIDHex = hex.EncodeToString(cur.UUID[:])
-	s.faultMarkerDir = opts.FaultMarkerDir
-	s.failStop = opts.FailStop
 	return s, nil
 }
 

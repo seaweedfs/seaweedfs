@@ -712,8 +712,15 @@ host.
    - Kubernetes: **pending.** There is no tested way yet to check the filesystem unmounted before the workload is
      scaled up, and the CSI node plugin mounts the volume when it stages it under the new name.
 
-**Why the name changes.** A host that stayed attached through the clear still expects the writes it saw complete.
-The new name and device identity keep it from reconnecting to the cleared volume under the old name.
+**The target name does not change.** The clear relies on step 1: every host was detached and verified detached before
+the clear, because a host that stayed attached still expects the writes it saw complete. Reattach each host
+explicitly after the clear. If the clear reports `outcome uncertain`, run it again: a crash may otherwise bring the
+fault back.
+
+**Marker directory.** Put `--fault-marker-dir` on a different filesystem and device from the store when you can.
+`blockvolume` reports at start whether they share a device (`/status`: `FaultMarkerDirDevice`, with a warning for
+`shared` or `unknown`); it does not refuse. On a shared device, one device failure can also stop the marker from being
+written: the process then stops, and after a reboot that fault may not be recognised.
 
 **Known exception:** on NVMe/TCP with Linux native multipath on, a flush in flight when the target stopped was
 reported successful before any reconnect in our tests (see the known issues of this release). iSCSI returned an

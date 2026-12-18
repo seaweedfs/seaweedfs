@@ -220,7 +220,6 @@ func durableClearGeneration(f *os.File, accept slotImplAcceptor) (uint64, error)
 var (
 	clearFinishDirSync = syncDir
 	clearQuiesceSync   = func(s *WALStore) error { _, err := s.Sync(); return err }
-	clearRestoreRecord = writeFaultRecord
 )
 
 // ClearFaultResult reports whether a fault was cleared (false: nothing to
@@ -230,6 +229,11 @@ type ClearFaultResult struct {
 	// Converted: a dirty mark of this boot was recorded as a fault (no store
 	// work); reboot the host, then clear (declared; not set yet).
 	Converted bool
+	// AlreadyCleared: the marker already held this store's cleared record at
+	// its current generation (a completed clear, or one whose outcome was
+	// uncertain); the record was published durably again, nothing else
+	// changed. Cleared stays false: this run cleared nothing.
+	AlreadyCleared bool
 }
 
 // ClearFault clears a store's WAL fault. It holds the store's flock (the one
@@ -257,13 +261,28 @@ func ClearFault(opts ClearFaultOptions) (ClearFaultResult, error) {
 
 	// C3: proceed only with a fault indication, under the lock.
 	markerPath := FaultMarkerPath(opts.MarkerDir, opts.StorePath)
-	marked, err := faultMarkerPresent(opts.MarkerDir, opts.StorePath)
+	mst, mrec, err := readMarkerState(opts.MarkerDir, opts.StorePath, f)
 	if err != nil {
+		// Unreadable, malformed, or a cleared record of another store or
+		// generation: refused, nothing changed.
 		return ClearFaultResult{}, err
 	}
+	marked := mst == markerFault
 	dirty, err := dirtyMarkOfThisBoot(opts.MarkerDir, opts.StorePath)
 	if err != nil {
 		return ClearFaultResult{}, err
+	}
+	if mst == markerCleared && !dirty {
+		// A completed clear (its record names this store at its current
+		// generation): a rerun, after an uncertain outcome included, publishes
+		// the SAME record durably again and changes nothing else.
+		if err := writeFaultRecord(markerPath, mrec); err != nil {
+			if errors.Is(err, errDurableRenamedNotSynced) {
+				return ClearFaultResult{}, fmt.Errorf("%w: %w", ErrClearOutcomeUncertain, err)
+			}
+			return ClearFaultResult{}, fmt.Errorf("storage: clear: re-publish the cleared record: %w", err)
+		}
+		return ClearFaultResult{AlreadyCleared: true}, nil
 	}
 	if !marked && !dirty {
 		// No fault record, and no dirty mark of this boot (a stale one is no
@@ -528,29 +547,27 @@ func ClearFault(opts ClearFaultOptions) (ClearFaultResult, error) {
 	if err := step("undirty"); err != nil {
 		return fail(err)
 	}
-	if err := os.Remove(markerPath); err != nil {
-		return fail(fmt.Errorf("storage: clear: remove the fault marker: %w", err))
-	}
-	restore := func(cause error) (ClearFaultResult, error) {
-		// A failure after the unlink: re-create the marker and sync it; the
-		// restore itself may fail (then a crash settles the old or the new
-		// directory state, and the entry barrier decides).
-		if rerr := clearRestoreRecord(markerPath, rec); rerr != nil {
-			return fail(fmt.Errorf("%w (the marker restore failed too: %v)", cause, rerr))
+	// Publish the CLEARED record over the marker by one atomic rename: the
+	// file never disappears, so there is no moment without fault evidence and
+	// nothing to restore. It names this store and the generation both slots
+	// now carry (paired above), and is published only after the dirty mark's
+	// removal is synced. Before the rename the marker is unchanged (the fault
+	// stands; a rerun resumes from the bumped phase). After the rename, a
+	// failed directory sync is an uncertain outcome: a crash may bring the
+	// fault record back, and a rerun is idempotent either way.
+	cleared := rec
+	cleared.Phase = clearPhaseCleared
+	cleared.StoreUUID = hex.EncodeToString(uuid[:])
+	if err := writeFaultRecord(markerPath, cleared); err != nil {
+		if errors.Is(err, errDurableRenamedNotSynced) {
+			return fail(fmt.Errorf("%w: %w", ErrClearOutcomeUncertain, err))
 		}
-		if rerr := resyncMarker(markerPath, nil); rerr != nil {
-			return fail(fmt.Errorf("%w (the restored marker's re-sync failed: %v)", cause, rerr))
-		}
-		return fail(cause)
+		return fail(fmt.Errorf("storage: clear: publish the cleared record: %w", err))
 	}
-	if err := step("unlinked"); err != nil {
-		return restore(err)
-	}
-	if err := clearFinishDirSync(dirOf(markerPath)); err != nil {
-		return restore(fmt.Errorf("storage: clear: sync after the marker's removal: %w", err))
-	}
-	if err := step("synced"); err != nil {
-		return restore(err)
+	if err := step("published"); err != nil {
+		// The cleared record is durable: the clear has completed.
+		_ = s.Close()
+		return ClearFaultResult{Cleared: true}, fmt.Errorf("storage: clear: after the cleared record was published (the clear completed): %w", err)
 	}
 	// Only now is the descriptor (and its flock) released.
 	if err := s.Close(); err != nil {
@@ -650,6 +667,9 @@ func ClearRecordPhase(markerDir, storePath string) (string, error) {
 	rec, err := readFaultRecord(FaultMarkerPath(markerDir, storePath))
 	if err != nil {
 		return "", err
+	}
+	if rec.Phase == clearPhaseCleared {
+		return "", nil // a completed clear, not a clear in progress
 	}
 	return rec.Phase, nil
 }

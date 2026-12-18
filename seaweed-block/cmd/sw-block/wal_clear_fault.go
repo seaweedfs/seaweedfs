@@ -24,6 +24,10 @@ const walClearFaultUsage = `usage: sw-block ops wal-clear-fault --path FILE --fa
   fault there is nothing to clear.
 `
 
+// walClearExitUncertain: the clear's cleared record is in place but its
+// directory sync failed (a crash may bring the fault back); rerun the clear.
+const walClearExitUncertain = 3
+
 // runOpsWALClearFault: the operator clear of a WAL fault (v1.1.5 option A).
 func runOpsWALClearFault(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("sw-block ops wal-clear-fault", flag.ContinueOnError)
@@ -60,17 +64,26 @@ func runOpsWALClearFault(args []string, stdout, stderr io.Writer) int {
 	case errors.Is(err, storage.ErrClearSameBoot):
 		fmt.Fprintf(stdout, "reboot first: the store's last potential mutation was in this boot (an interrupted clear's own recovery counts); reboot the host, then clear %s\n", *path)
 		return ops.VolumeStatusExitUnhealthy
+	case errors.Is(err, storage.ErrClearOutcomeUncertain):
+		fmt.Fprintf(stdout, "outcome uncertain: the cleared record of %s is in place but not durable (%v); a crash may bring the fault back; run the clear again\n", *path, err)
+		return walClearExitUncertain
+	case err != nil && res.Cleared:
+		fmt.Fprintf(stdout, "cleared: %s, with an error after the clear completed (%v); start blockvolume, then reattach the hosts you detached (the target name is unchanged)\n", *path, err)
+		return ops.VolumeStatusExitOK
 	case err != nil:
 		fmt.Fprintf(stderr, "clear failed: %v (the volume stays refused; run the clear again)\n", err)
 		return ops.VolumeStatusExitUnhealthy
 	case res.Converted:
 		fmt.Fprintf(stdout, "converted: %s stopped with unflushed writes in this boot; recorded as a WAL fault; reboot the host, then clear\n", *path)
 		return ops.VolumeStatusExitUnhealthy
+	case res.AlreadyCleared:
+		fmt.Fprintf(stdout, "already cleared: %s holds its completed clear's record (now durable); start blockvolume, then reattach the hosts you detached (the target name is unchanged)\n", *path)
+		return ops.VolumeStatusExitOK
 	case !res.Cleared:
 		fmt.Fprintf(stdout, "nothing to clear: %s has no WAL fault marker and no dirty mark of this boot\n", *path)
 		return ops.VolumeStatusExitOK
 	}
-	fmt.Fprintf(stdout, "cleared: %s; start blockvolume, then attach under its new target name\n", *path)
+	fmt.Fprintf(stdout, "cleared: %s; start blockvolume, then reattach the hosts you detached (the target name is unchanged)\n", *path)
 	return ops.VolumeStatusExitOK
 }
 

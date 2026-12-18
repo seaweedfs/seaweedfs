@@ -121,6 +121,7 @@ func TestClearFailureBeforeTheRenameKeepsTheFault(t *testing.T) {
 		}
 		t.Fatalf("open after a failure before the rename: %v; want ErrFaultMarked", err)
 	}
+	inBoot(t, bootC) // the failed clear armed boot B as the last mutating boot
 	if res, err := ClearFault(ClearFaultOptions{MarkerDir: markerDir, StorePath: path}); err != nil || !res.Cleared {
 		t.Fatalf("the rerun: %+v %v", res, err)
 	}
@@ -150,8 +151,8 @@ func TestClearSyncFailureAfterTheRenameIsUncertainAndTheRerunIsIdempotent(t *tes
 	}
 	first := readMarkerRecordForTest(t, markerDir, path)
 	res, err := ClearFault(ClearFaultOptions{MarkerDir: markerDir, StorePath: path})
-	if err != nil || !res.Cleared {
-		t.Fatalf("the rerun: %+v %v", res, err)
+	if err != nil || !res.AlreadyCleared {
+		t.Fatalf("the rerun: %+v %v; want AlreadyCleared", res, err)
 	}
 	if g, _ := StoreGeneration(path); g != g0+1 {
 		t.Fatalf("generation after the rerun %d; want %d (no second bump)", g, g0+1)
@@ -332,4 +333,12 @@ func TestNoProductionCodeBindsAMetadataFactory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// markerHoldsTheClearedRecord reports whether the store's marker file holds a
+// completed clear's record (the finish never leaves an absent marker).
+func markerHoldsTheClearedRecord(t *testing.T, markerDir, path string) bool {
+	t.Helper()
+	rec, err := readFaultRecord(FaultMarkerPath(markerDir, path))
+	return err == nil && rec.Phase == clearPhaseCleared
 }

@@ -1000,6 +1000,19 @@ func runVolume(f flags, exits *processExit) int {
 		// once by a primary assignment; see openAndRecoverDurable.
 		outcome, evidence, sErr := openAndRecoverDurable(dp, h, f.volumeID, 10*time.Second)
 		chooseChunkStartupExit(exits, f, h, dp)
+		if outcome != durableStartupFatal {
+			// The open prepared the marker directory (a missing one is created;
+			// one that cannot take a durable file refused the open). Its device
+			// relative to the durable root is reported, never refused.
+			markerDev := storage.FaultMarkerDirDevice(resolveFaultMarkerDir(f), f.durableRoot)
+			if markerDev != storage.FaultMarkerDirDeviceSeparate {
+				fmt.Fprintf(os.Stderr, "blockvolume: warning: fault_marker_dir_device=%s marker_dir=%s durable_root=%s: on a shared device a device failure can also prevent the WAL fault marker; prefer another device (operator guide: Clearing a WAL fault)\n",
+					markerDev, resolveFaultMarkerDir(f), f.durableRoot)
+			}
+			if status != nil {
+				status.SetFaultMarkerDirDevice(markerDev)
+			}
+		}
 		switch outcome {
 		case durableStartupFatal:
 			return exits.storageStartupFailure(sErr, func() {

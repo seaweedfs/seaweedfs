@@ -219,9 +219,9 @@ func TestPendingRestartHoldFinishClearsAllMarks(t *testing.T) {
 	if err != nil || !res.Cleared {
 		t.Fatalf("ClearFault: cleared=%v err=%v", res.Cleared, err)
 	}
-	if markerPresent(t, markerDir, path) || dirtyMarkPresent(t, markerDir, path) {
-		t.Fatalf("after the finish: marker=%v dirty=%v; want both cleared",
-			markerPresent(t, markerDir, path), dirtyMarkPresent(t, markerDir, path))
+	if !markerHoldsTheClearedRecord(t, markerDir, path) || dirtyMarkPresent(t, markerDir, path) {
+		t.Fatalf("after the finish: cleared record=%v dirty=%v; want the cleared record and no dirty mark",
+			markerHoldsTheClearedRecord(t, markerDir, path), dirtyMarkPresent(t, markerDir, path))
 	}
 	s2, err := OpenWALStoreWithOptions(path, WALStoreOptions{FaultMarkerDir: markerDir})
 	if err != nil {
