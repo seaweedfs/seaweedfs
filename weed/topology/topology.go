@@ -1301,12 +1301,14 @@ func (t *Topology) DeleteCollection(collectionName string) {
 	// the node's held and servable digests apart forever, and the master asks
 	// for the full volume list on every heartbeat from then on.
 	// Unpublish first so a racing registration re-resolves into a fresh collection.
-	collection, found := t.collectionMap.Delete(collectionName)
+	deleted, found := t.collectionMap.Delete(collectionName)
 	if !found {
 		return
 	}
+	collection := deleted.(*Collection)
+	collection.drop()
 	var vids []needle.VolumeId
-	for _, vl := range collection.(*Collection).GetAllVolumeLayouts() {
+	for _, vl := range collection.GetAllVolumeLayouts() {
 		vids = append(vids, vl.ListVids()...)
 		vl.releaseLookupOwnership()
 	}

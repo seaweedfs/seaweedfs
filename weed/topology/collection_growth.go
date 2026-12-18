@@ -175,7 +175,7 @@ func (t *Topology) deleteEmptyCollection(c *Collection) {
 		return
 	}
 	defer c.growth.lock.Unlock()
-	if !c.isDeleting() {
+	if !c.isDeleting() && c.dropIfEmpty() {
 		t.DeleteCollection(c.Name)
 	}
 }
