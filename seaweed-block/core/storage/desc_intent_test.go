@@ -780,10 +780,13 @@ func TestDescAuxiliaryADecodableSlotRemains(t *testing.T) {
 // not targets.
 func withGenerationSeams(t *testing.T, selected *uint64, bump func(rec *faultRecord) error) {
 	t.Helper()
-	oldS, oldB, oldR := clearSelectedGeneration, clearBumpGeneration, clearRevalidateGeneration
-	t.Cleanup(func() { clearSelectedGeneration, clearBumpGeneration, clearRevalidateGeneration = oldS, oldB, oldR })
+	oldS, oldB, oldR, oldP := clearSelectedGeneration, clearBumpGeneration, clearRevalidateGeneration, clearPairGeneration
+	t.Cleanup(func() {
+		clearSelectedGeneration, clearBumpGeneration, clearRevalidateGeneration, clearPairGeneration = oldS, oldB, oldR, oldP
+	})
 	clearSelectedGeneration = func(*WALStore) (uint64, error) { return *selected, nil }
 	clearRevalidateGeneration = func(*WALStore, *faultRecord) error { return nil }
+	clearPairGeneration = func(*WALStore, *faultRecord) error { return nil }
 	clearBumpGeneration = func(_ *WALStore, rec *faultRecord) error { return bump(rec) }
 }
 

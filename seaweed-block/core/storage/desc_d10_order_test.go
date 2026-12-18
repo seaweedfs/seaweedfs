@@ -52,8 +52,11 @@ type genDoubles struct {
 
 func withGenDoubles(t *testing.T, d *genDoubles) {
 	t.Helper()
-	oldS, oldB, oldR := clearSelectedGeneration, clearBumpGeneration, clearRevalidateGeneration
-	t.Cleanup(func() { clearSelectedGeneration, clearBumpGeneration, clearRevalidateGeneration = oldS, oldB, oldR })
+	oldS, oldB, oldR, oldP := clearSelectedGeneration, clearBumpGeneration, clearRevalidateGeneration, clearPairGeneration
+	t.Cleanup(func() {
+		clearSelectedGeneration, clearBumpGeneration, clearRevalidateGeneration, clearPairGeneration = oldS, oldB, oldR, oldP
+	})
+	clearPairGeneration = func(*WALStore, *faultRecord) error { return nil } // the bump is a double
 	clearSelectedGeneration = func(*WALStore) (uint64, error) {
 		d.selectedCalls++
 		return d.selected, d.selectedErr

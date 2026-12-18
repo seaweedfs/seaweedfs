@@ -22,7 +22,11 @@ func withGenerationDouble(t *testing.T) *int {
 	clearSelectedGeneration = func(*WALStore) (uint64, error) { return 7, nil }
 	clearBumpGeneration = func(*WALStore, *faultRecord) error { bumps++; return nil }
 	clearRevalidateGeneration = func(*WALStore, *faultRecord) error { return nil }
-	t.Cleanup(func() { clearBumpGeneration, clearRevalidateGeneration, clearSelectedGeneration = oldB, oldR, oldS })
+	oldP := clearPairGeneration
+	clearPairGeneration = func(*WALStore, *faultRecord) error { return nil } // the bump is a double
+	t.Cleanup(func() {
+		clearBumpGeneration, clearRevalidateGeneration, clearSelectedGeneration, clearPairGeneration = oldB, oldR, oldS, oldP
+	})
 	return &bumps
 }
 

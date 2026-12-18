@@ -82,6 +82,9 @@ type ClearFaultOptions struct {
 var (
 	clearBumpGeneration       = bumpClearGeneration
 	clearRevalidateGeneration = revalidateClearGeneration
+	// clearPairGeneration puts the bumped generation in both durable slots
+	// (a seam with the bump: a double of the bump pairs nothing on the media).
+	clearPairGeneration = pairClearGeneration
 	// clearSelectedGeneration reads the generation of the selected descriptor
 	// (GenStore=descriptor).
 	clearSelectedGeneration = func(s *WALStore) (uint64, error) {
@@ -115,6 +118,43 @@ func bumpClearGeneration(s *WALStore, rec *faultRecord) error {
 		return nil
 	}); err != nil {
 		return fmt.Errorf("storage: clear: publish the identity generation %d: %w", rec.TgtG, err)
+	}
+	return nil
+}
+
+// pairClearGeneration makes both durable slots carry rec.TgtG: if the slot
+// that is not current lacks it, the current descriptor is published once more
+// (a publication writes the other slot), then both slots are re-read from the
+// media and must decode at rec.TgtG.
+func pairClearGeneration(s *WALStore, rec *faultRecord) error {
+	if s == nil || s.v3 == nil || s.v3.pub == nil {
+		return errors.New("storage: clear: pairing the generation needs a v3 store")
+	}
+	both := func() (bool, error) {
+		for _, off := range []int64{slotAOffsetV3, slotBOffsetV3} {
+			b := make([]byte, slotSizeV3)
+			if _, err := s.fd.ReadAt(b, off); err != nil {
+				return false, err
+			}
+			d, err := decodeSlotV3(b, s.v3.pub.accept)
+			if err != nil || d.ClearGeneration != rec.TgtG {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
+	ok, err := both()
+	if err != nil {
+		return fmt.Errorf("storage: clear: read the slots to pair the generation: %w", err)
+	}
+	if ok {
+		return nil
+	}
+	if _, err := s.v3.pub.publish(nil, nil, func(*descriptorV3) error { return nil }); err != nil {
+		return fmt.Errorf("storage: clear: publish the generation %d into the other slot: %w", rec.TgtG, err)
+	}
+	if ok, err = both(); err != nil || !ok {
+		return fmt.Errorf("%w: after pairing, the slots do not both carry generation %d (%v)", ErrClearRecordMismatch, rec.TgtG, err)
 	}
 	return nil
 }
@@ -458,6 +498,13 @@ func ClearFault(opts ClearFaultOptions) (ClearFaultResult, error) {
 		}
 	}
 	if err := clearRevalidateGeneration(s, &rec); err != nil {
+		return fail(err)
+	}
+	// Pair: the new generation in BOTH slots before any mark goes. One slot
+	// alone leaves the other a descriptor of the old generation, which an
+	// older binary (whose reserved bytes the generation occupies) would select
+	// instead of refusing the store.
+	if err := clearPairGeneration(s, &rec); err != nil {
 		return fail(err)
 	}
 	if err := step("revalidated"); err != nil {

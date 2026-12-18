@@ -108,16 +108,24 @@ func TestAClearedV114StoreIsRefusedByV114InBothSlots(t *testing.T) {
 				slot, raw[320:328])
 		}
 	}
-	// SW_BLOCK_CLEARED_OUT keeps the cleared store for the real v1.1.4 decoder.
-	if out := os.Getenv("SW_BLOCK_CLEARED_OUT"); out != "" {
-		for _, sfx := range []string{"", ".chunkmap"} {
-			raw, err := os.ReadFile(path + sfx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(out, "cleared.bin"+sfx), raw, 0o600); err != nil {
-				t.Fatal(err)
-			}
+	keepClearedForV114(t, path, "cleared.bin")
+}
+
+// keepClearedForV114: with SW_BLOCK_CLEARED_OUT set (read by this test file
+// only), the cleared store is kept under name for the real v1.1.4 decoder.
+func keepClearedForV114(t *testing.T, path, name string) {
+	t.Helper()
+	out := os.Getenv("SW_BLOCK_CLEARED_OUT")
+	if out == "" {
+		return
+	}
+	for _, sfx := range []string{"", ".chunkmap"} {
+		raw, err := os.ReadFile(path + sfx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(out, name+sfx), raw, 0o600); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
@@ -145,4 +153,5 @@ func TestAClearPairsTheGenerationInBothSlotsWithoutAQuiescePublication(t *testin
 			t.Errorf("after the clear, slot %d does not carry the new generation (%v, generation %d)", slot, err, d.ClearGeneration)
 		}
 	}
+	keepClearedForV114(t, path, "cleared-noquiesce.bin")
 }
