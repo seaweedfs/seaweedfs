@@ -396,4 +396,16 @@ func TestReserveReplacedLocation(t *testing.T) {
 	if got := loc.ReservedSpace.Load(); got != 0 {
 		t.Errorf("ReservedSpace after the release = %d; want 0", got)
 	}
+
+	// The .idx lands in the index directory, whatever the data disk has left.
+	loc.IdxDirectory = t.TempDir()
+	diskStatusOf = func(dir string) *volume_server_pb.DiskStatus {
+		if dir == loc.IdxDirectory {
+			return &volume_server_pb.DiskStatus{All: disk.all, Free: 40 * testMiB}
+		}
+		return &volume_server_pb.DiskStatus{All: disk.all, Free: testMiB}
+	}
+	if got := s.ReserveReplacedLocation(vid, types.HardDriveType, 30*testMiB); got != loc {
+		t.Errorf("separate index disk: location = %v, want %v", got, loc)
+	}
 }

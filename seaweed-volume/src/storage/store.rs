@@ -435,7 +435,7 @@ impl Store {
     /// location where a remote-backed copy can replace the replica of `vid`
     /// although reserve_free_location refuses the disk as low on space. One
     /// .idx takes the place of another and a local .dat goes away, so the
-    /// disk only has to hold `need` bytes until the swap. The caller
+    /// index disk only has to hold `need` bytes until the swap. The caller
     /// holds the store write lock, so check and charge are one step.
     pub fn reserve_replaced_location(
         &self,
@@ -447,7 +447,7 @@ impl Store {
             loc.disk_type == *disk_type
                 && !loc.read_only_mount
                 && loc.find_volume(vid).is_some()
-                && (self.disk_stats_of)(&loc.directory).1
+                && (self.disk_stats_of)(&loc.idx_directory).1
                     > loc.reserved_space.load(Ordering::Relaxed) + need
         })?;
         self.reserve_space(loc_idx, need);
@@ -2387,6 +2387,11 @@ mod tests {
     static FAKE_FREE: AtomicU64 = AtomicU64::new(0);
     static FAKE_DISK_LOCK: Mutex<()> = Mutex::new(());
 
+    fn full_data_disk_stats(dir: &str) -> (u64, u64) {
+        let free = if dir.ends_with("idx") { 40 * MIB } else { MIB };
+        (10 * 1024 * MIB, free)
+    }
+
     fn fake_disk_stats(_: &str) -> (u64, u64) {
         (
             FAKE_ALL.load(Ordering::Relaxed),
@@ -2598,6 +2603,14 @@ mod tests {
         assert_eq!(reserved(), 30 * MIB);
         store.release_free_location(0, 30 * MIB);
         assert_eq!(reserved(), 0);
+
+        // The .idx lands in the index directory, whatever the data disk has left.
+        store.locations[0].idx_directory = format!("{dir}/idx");
+        store.disk_stats_of = full_data_disk_stats;
+        assert_eq!(
+            store.reserve_replaced_location(vid, &hdd, 30 * MIB),
+            Some(0)
+        );
     }
 
     // Mirrors Go's TestReleaseFreeLocationRestoresReservation: a failed copy
