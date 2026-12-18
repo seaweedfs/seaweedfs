@@ -6324,22 +6324,53 @@ fn link_replaced_volume_files(
     Ok(())
 }
 
-/// The free `copying/replaced_<name>` path that backs up `path`.
-fn replaced_backup_path(path: &str) -> std::io::Result<String> {
+/// The directory and `replaced_<name>` file name that back up `path`.
+fn replaced_backup_name(path: &str) -> (std::path::PathBuf, String) {
     let p = std::path::Path::new(path);
     let dir = p
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("copying");
-    std::fs::create_dir_all(&dir)?;
-    let backup = dir.join(format!(
+    let name = format!(
         "replaced_{}",
         p.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    if backup.exists() {
-        std::fs::remove_file(&backup)?;
+    );
+    (dir, name)
+}
+
+/// A free `copying/replaced_<name>` path that backs up `path`. A backup an
+/// earlier copy could not put back may be the only intact file, so it stays
+/// and this one gets a numbered name.
+fn replaced_backup_path(path: &str) -> std::io::Result<String> {
+    let (dir, name) = replaced_backup_name(path);
+    std::fs::create_dir_all(&dir)?;
+    let mut backup = dir.join(&name);
+    let mut n = 0;
+    while backup.symlink_metadata().is_ok() {
+        n += 1;
+        backup = dir.join(format!("{name}.{n}"));
     }
     Ok(backup.to_string_lossy().into_owned())
+}
+
+/// Removes every backup of `path`, numbered ones included.
+fn remove_replaced_backups(path: &str) {
+    let (dir, name) = replaced_backup_name(path);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(suffix) = file_name.to_str().and_then(|f| f.strip_prefix(&name)) else {
+            continue;
+        };
+        let numbered = suffix
+            .strip_prefix('.')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if suffix.is_empty() || numbered {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The source's record counts before and after the copy decide whether the
@@ -6485,8 +6516,11 @@ impl CopyDestination {
                 continue;
             }
             // A shared .vif outlives the replica's delete, so it may already
-            // be linked; the backup below takes over that link's path.
-            self.displaced_files.retain(|(_, base)| *base != path);
+            // be linked; the copy truncates that inode, so the link goes.
+            if let Some(i) = self.displaced_files.iter().position(|(_, b)| *b == path) {
+                std::fs::remove_file(&self.displaced_files[i].0)?;
+                self.displaced_files.remove(i);
+            }
             let backup = replaced_backup_path(&path)?;
             if shared_vif.as_deref() == Some(path.as_str()) {
                 std::fs::copy(p, &backup)?;
@@ -6560,10 +6594,14 @@ impl CopyDestination {
         }
     }
 
-    /// The copy landed: the displaced files it replaced are gone for good.
+    /// The copy landed: the files it replaced are gone for good, and so are
+    /// the backups that earlier failed copies of this volume kept.
     fn drop_displaced_files(&mut self) {
-        for (backup, _) in std::mem::take(&mut self.displaced_files) {
-            let _ = std::fs::remove_file(&backup);
+        let mut paths = self.partial_file_paths();
+        paths.push(format!("{}.vif", self.data_base_name));
+        paths.extend(self.displaced_files.drain(..).map(|(_, base)| base));
+        for path in &paths {
+            remove_replaced_backups(path);
         }
     }
 
@@ -13215,6 +13253,43 @@ mod tests {
         assert_eq!(restore().message(), "copy failed");
         assert!(!kept.exists());
         assert!(is_mounted());
+    }
+
+    // A backup that an earlier copy could not put back may be the only intact
+    // file, so only a copy that landed may remove it.
+    #[test]
+    fn test_earlier_replica_backup_stays_until_a_copy_lands() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("1").to_str().unwrap().to_string();
+        let copying = tmp.path().join("copying");
+        std::fs::create_dir(&copying).unwrap();
+        std::fs::write(copying.join("replaced_1.dat"), b"earlier").unwrap();
+        let others = ["replaced_1.dat.bak", "replaced_11.dat", "replaced_c_1.dat"];
+        for name in others {
+            std::fs::write(copying.join(name), b"other").unwrap();
+        }
+        std::fs::write(format!("{base}.dat"), b"replica").unwrap();
+
+        let mut dest = CopyDestination {
+            data_base_name: base.clone(),
+            idx_base_name: base.clone(),
+            disk_type: DiskType::HardDrive,
+            has_remote_dat: false,
+            loc_idx: 0,
+            reserved_space: std::sync::atomic::AtomicU64::new(0),
+            displaced_files: Vec::new(),
+            replaced_removed: false,
+        };
+        let earlier = || std::fs::read(copying.join("replaced_1.dat")).unwrap();
+        dest.displace_existing_files().unwrap();
+        assert_eq!(earlier(), b"earlier");
+        dest.restore_displaced_files();
+        assert_eq!(std::fs::read(format!("{base}.dat")).unwrap(), b"replica");
+        assert_eq!(earlier(), b"earlier");
+
+        dest.displace_existing_files().unwrap();
+        dest.drop_displaced_files();
+        assert_eq!(sorted_dir_names(copying.to_str().unwrap()), others);
     }
 
     // A deleted-count difference alone is counter drift, not a bad copy: the

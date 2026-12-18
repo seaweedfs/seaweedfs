@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -428,9 +429,13 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			}
 			vs.store.ReleaseFreeLocation(copyLocation, copyReservedSpace)
 		} else {
+			// Backups that earlier failed copies of this volume kept are
+			// obsolete too.
+			landed := []string{datFileName, idxFileName, vifFileName, dataBaseFileName + ".idx", dataBaseFileName + ".note"}
 			for _, link := range replacedLinks {
-				os.Remove(link)
+				landed = append(landed, replacedBaseOf(link))
 			}
+			removeReplacedBackups(landed...)
 			vs.store.CommitFreeLocation(copyLocation, copyReservedSpace)
 		}
 		// copying/ is shared by copies of other volumes on the disk, so it
@@ -661,7 +666,14 @@ func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete 
 			complete = false
 			continue
 		}
-		os.Remove(link)
+		// A backup an earlier copy could not put back may be the only intact
+		// file, so it stays and this one gets a numbered name.
+		for name, n := link, 1; ; n++ {
+			if _, err := os.Lstat(link); err != nil {
+				break
+			}
+			link = fmt.Sprintf("%s.%d", name, n)
+		}
 		if err := os.Link(base, link); err != nil {
 			glog.Warningf("preserve replaced file %s: %v", base, err)
 			complete = false
@@ -701,8 +713,33 @@ func restoreReplacedVolumeFiles(links []string) (unrestored []string) {
 	return unrestored
 }
 
+// replacedBaseOf is the file a replaced_<name> or replaced_<name>.<n> link
+// backs up.
 func replacedBaseOf(link string) string {
-	return filepath.Join(filepath.Dir(filepath.Dir(link)), strings.TrimPrefix(filepath.Base(link), "replaced_"))
+	name := strings.TrimPrefix(filepath.Base(link), "replaced_")
+	ext := filepath.Ext(name)
+	if _, err := strconv.Atoi(strings.TrimPrefix(ext, ".")); err == nil {
+		name = strings.TrimSuffix(name, ext)
+	}
+	return filepath.Join(filepath.Dir(filepath.Dir(link)), name)
+}
+
+// removeReplacedBackups removes every backup of the files, numbered ones
+// included.
+func removeReplacedBackups(baseFileNames ...string) {
+	for _, base := range baseFileNames {
+		dir := filepath.Join(filepath.Dir(base), "copying")
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			link := filepath.Join(dir, entry.Name())
+			if strings.HasPrefix(entry.Name(), "replaced_") && replacedBaseOf(link) == base {
+				os.Remove(link)
+			}
+		}
+	}
 }
 
 // removeStaleIndexFiles drops the needle-map files a mount would trust over
