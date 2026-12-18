@@ -668,9 +668,20 @@ func TestLiveMoveVolumeAbortDeletesACopyOnAnotherDiskThatHoldsOnlySourceNeedles(
 			if batch := callIndex(calls, "src:8080 BatchDelete"); batch > deleted {
 				t.Fatalf("dropped the copy before the source took its deletes: %v", calls)
 			}
-			last := cluster.readonlyReqs[len(cluster.readonlyReqs)-1]
-			if !last.CanDelete || !last.Persist {
-				t.Errorf("the source did not take deletes under a persisted mark: %+v", cluster.readonlyReqs)
+			// The source takes the deletes under a persisted canDelete mark
+			// and is frozen strictly again before the copy goes.
+			n := len(cluster.readonlyReqs)
+			if relax, freeze := cluster.readonlyReqs[n-2], cluster.readonlyReqs[n-1]; !relax.CanDelete || !relax.Persist || freeze.CanDelete || !freeze.Persist {
+				t.Errorf("expected a persisted canDelete mark, then a persisted strict one: %+v", cluster.readonlyReqs)
+			}
+			lastSourceMark := -1
+			for i, call := range calls {
+				if call == "src:8080 VolumeMarkReadonly" {
+					lastSourceMark = i
+				}
+			}
+			if lastSourceMark > deleted {
+				t.Fatalf("froze the source again only after the copy went: %v", calls)
 			}
 		})
 	}
@@ -680,6 +691,9 @@ func TestLiveMoveVolumeAbortKeepsACopyWhoseDeletesTheSourceRefuses(t *testing.T)
 	for name, refuse := range map[string]func(*fakeCluster){
 		"the batch fails":     func(c *fakeCluster) { c.errs["src:8080 BatchDelete"] = errors.New("source unreachable") },
 		"a delete is refused": func(c *fakeCluster) { c.batchDeleteStatus[string(srcAddr)] = http.StatusInternalServerError },
+		// The needle is live on the frozen source, so a delete that changed
+		// nothing did not land.
+		"a delete changes nothing": func(c *fakeCluster) { c.batchDeleteStatus[string(srcAddr)] = http.StatusNotModified },
 	} {
 		t.Run(name, func(t *testing.T) {
 			cluster := copyOnAnotherDisk(withEntries(), withEntries(idxEntry{2, 392, int32(types.TombstoneFileSize)}))
@@ -696,6 +710,24 @@ func TestLiveMoveVolumeAbortKeepsACopyWhoseDeletesTheSourceRefuses(t *testing.T)
 				t.Errorf("the kept source is not frozen strictly: %+v", cluster.readonlyReqs)
 			}
 		})
+	}
+}
+
+func TestLiveMoveVolumeAbortKeepsACopyItCannotDeleteBesideAStrictlyFrozenSource(t *testing.T) {
+	// The source took the copy's deletes, then the copy cannot be deleted:
+	// the source must not keep taking deletes the kept copy lacks.
+	cluster := copyOnAnotherDisk(withEntries(), withEntries(idxEntry{2, 392, int32(types.TombstoneFileSize)}))
+	cluster.errs["dst:8080 VolumeDelete"] = errors.New("target unreachable")
+
+	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
+	if !errors.Is(err, ErrSourceKeptReadonly) {
+		t.Fatalf("expected both copies kept, got: %v", err)
+	}
+	if len(cluster.batchDeleteReqs[string(srcAddr)]) != 1 {
+		t.Fatalf("expected the source to take the copy's delete first: %+v", cluster.batchDeleteReqs)
+	}
+	if last := cluster.readonlyReqs[len(cluster.readonlyReqs)-1]; last.CanDelete || !last.Persist {
+		t.Errorf("the source is left taking deletes beside the kept copy: %+v", cluster.readonlyReqs)
 	}
 }
 

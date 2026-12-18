@@ -584,10 +584,11 @@ func (m *Mover) readIndex(ctx context.Context, volumeId needle.VolumeId, collect
 // applyDeletes deletes on server the needles a copy deleted while it was
 // mounted, before the copy is dropped. The frozen source takes deletes only
 // once marked so, and a transient mark does not relax a strict freeze, so
-// the mark is persisted. Once the copy goes, the mark stays: a source left
-// readonly keeps taking deletes, and one reopened by the rollback or its
-// caller is writable. If a delete fails, the copy is kept, and the source is
-// frozen strictly again with it, as on every kept copy.
+// the mark is persisted; the strict freeze is persisted again right after,
+// so a copy that cannot be deleted is kept beside a strictly frozen source.
+// A source the rollback leaves readonly keeps that freeze until reopened.
+// Each needle is live on the frozen source, so only 202 shows its delete
+// landed.
 func (m *Mover) applyDeletes(ctx context.Context, volumeId needle.VolumeId, server pb.ServerAddress, keys []types.NeedleId) error {
 	if len(keys) == 0 {
 		return nil
@@ -618,9 +619,15 @@ func (m *Mover) applyDeletes(ctx context.Context, volumeId needle.VolumeId, serv
 		return fmt.Errorf("apply the copy's %d deletes to volume %d on %s: %v", len(keys), volumeId, server, err)
 	}
 	for _, result := range resp.Results {
-		if result.Status != http.StatusAccepted && result.Status != http.StatusNotModified {
+		if result.Status != http.StatusAccepted {
 			return fmt.Errorf("apply the copy's delete of %s on %s: %d %s", result.FileId, server, result.Status, result.Error)
 		}
+	}
+	if len(resp.Results) != len(fileIds) {
+		return fmt.Errorf("apply the copy's deletes on %s: %d results for %d deletes", server, len(resp.Results), len(fileIds))
+	}
+	if err = m.MarkVolumeWritable(ctx, volumeId, server, false, true); err != nil {
+		return fmt.Errorf("freeze volume %d on %s again after its deletes: %v", volumeId, server, err)
 	}
 	return nil
 }
