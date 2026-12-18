@@ -658,6 +658,9 @@ func cloneEntryForAppend(entry *filer.Entry) *filer.Entry {
 	return cloned
 }
 
+// uploadVerifications caps the lookups that a stalled store can hold on to.
+var uploadVerifications = make(chan struct{}, 32)
+
 func (fs *FilerServer) uploadedChunksNotReferenced(ctx context.Context, path util.FullPath, chunks []*filer_pb.FileChunk) []*filer_pb.FileChunk {
 	if len(chunks) == 0 {
 		return nil
@@ -671,13 +674,19 @@ func (fs *FilerServer) uploadedChunksNotReferenced(ctx context.Context, path uti
 	}
 	// The store lookup ignores cancellation, so the deadline is kept here.
 	found := make(chan lookupResult, 1)
-	go func() {
-		entry, err := fs.filer.FindEntryWithoutRemoteFetch(verifyCtx, path)
-		found <- lookupResult{entry, err}
-	}()
 	var lookup lookupResult
 	select {
-	case lookup = <-found:
+	case uploadVerifications <- struct{}{}:
+		go func() {
+			defer func() { <-uploadVerifications }()
+			entry, err := fs.filer.FindEntryWithoutRemoteFetch(verifyCtx, path)
+			found <- lookupResult{entry, err}
+		}()
+		select {
+		case lookup = <-found:
+		case <-verifyCtx.Done():
+			lookup.err = verifyCtx.Err()
+		}
 	case <-verifyCtx.Done():
 		lookup.err = verifyCtx.Err()
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
@@ -163,9 +164,11 @@ func TestAppendManifestRollbackRetainsCommittedData(t *testing.T) {
 type stalledFindStore struct {
 	*renameTestStore
 	release chan struct{}
+	started atomic.Int32
 }
 
 func (s *stalledFindStore) FindEntry(ctx context.Context, path util.FullPath) (*filer.Entry, error) {
+	s.started.Add(1)
 	<-s.release
 	return s.renameTestStore.FindEntry(ctx, path)
 }
@@ -181,5 +184,32 @@ func TestUploadedChunksAreKeptWhenTheLookupStalls(t *testing.T) {
 		if got := fs.uploadedChunksNotReferenced(context.Background(), "/stalled.txt", []*filer_pb.FileChunk{{FileId: "1,00001000"}}); len(got) != 0 {
 			t.Fatalf("unverified chunks returned for deletion: %v", got)
 		}
+	})
+}
+
+func TestStalledLookupsAreCapped(t *testing.T) {
+	store := newRenameTestStore()
+	f := newRenameTestFiler(t, store)
+	fs := &FilerServer{filer: f, option: &FilerOption{}}
+	synctest.Test(t, func(t *testing.T) {
+		saved := uploadVerifications
+		uploadVerifications = make(chan struct{}, 2)
+		stalled := &stalledFindStore{renameTestStore: store, release: make(chan struct{})}
+		f.Store = filer.NewFilerStoreWrapper(stalled)
+		for i := 0; i < 4; i++ {
+			if got := fs.uploadedChunksNotReferenced(context.Background(), "/stalled.txt", []*filer_pb.FileChunk{{FileId: "1,00001000"}}); len(got) != 0 {
+				t.Errorf("unverified chunks returned for deletion: %v", got)
+			}
+		}
+		if got := stalled.started.Load(); got != 2 {
+			t.Errorf("%d lookups reached the stalled store, want 2", got)
+		}
+		close(stalled.release)
+		synctest.Wait()
+		if got := fs.uploadedChunksNotReferenced(context.Background(), "/stalled.txt", []*filer_pb.FileChunk{{FileId: "1,00001000"}}); len(got) != 1 {
+			t.Errorf("recovered store: %d chunks returned for deletion, want 1", len(got))
+		}
+		synctest.Wait()
+		uploadVerifications = saved
 	})
 }
