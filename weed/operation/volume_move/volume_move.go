@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -562,7 +563,18 @@ func (m *Mover) readIndex(ctx context.Context, volumeId needle.VolumeId, collect
 	if db == nil {
 		return nil, fmt.Errorf("allocate an in-memory needle map")
 	}
-	if err = db.LoadFilterFromReaderAt(bytes.NewReader(buf.Bytes()), true, !keepDeleted); err != nil {
+	// A remote-tiered volume writes its tombstones at offset zero, so a
+	// kept tombstone counts at any offset; a live row at offset zero is
+	// no needle.
+	if err = idx.WalkIndexFile(bytes.NewReader(buf.Bytes()), 0, func(key types.NeedleId, offset types.Offset, size types.Size) error {
+		if size.IsDeleted() && keepDeleted {
+			return db.Set(key, offset, size)
+		}
+		if size.IsDeleted() || offset.IsZero() {
+			return db.Delete(key)
+		}
+		return db.Set(key, offset, size)
+	}); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -572,8 +584,10 @@ func (m *Mover) readIndex(ctx context.Context, volumeId needle.VolumeId, collect
 // applyDeletes deletes on server the needles a copy deleted while it was
 // mounted, before the copy is dropped. The frozen source takes deletes only
 // once marked so, and a transient mark does not relax a strict freeze, so
-// the mark is persisted. It stays: a source that ends up readonly keeps
-// taking deletes, and one reopened by the rollback or its caller is writable.
+// the mark is persisted. Once the copy goes, the mark stays: a source left
+// readonly keeps taking deletes, and one reopened by the rollback or its
+// caller is writable. If a delete fails, the copy is kept, and the source is
+// frozen strictly again with it, as on every kept copy.
 func (m *Mover) applyDeletes(ctx context.Context, volumeId needle.VolumeId, server pb.ServerAddress, keys []types.NeedleId) error {
 	if len(keys) == 0 {
 		return nil
@@ -596,6 +610,7 @@ func (m *Mover) applyDeletes(ctx context.Context, volumeId needle.VolumeId, serv
 			FileIds:          fileIds,
 			SkipCookieCheck:  true,
 			SkipReplicaCheck: true,
+			Fsync:            true, // the copy holding them goes next
 		})
 		return err
 	})

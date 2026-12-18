@@ -629,6 +629,8 @@ func TestLiveMoveVolumeAbortDeletesACopyOnAnotherDiskThatHoldsOnlySourceNeedles(
 				deletes []uint64
 			}{cluster, []uint64{2}}
 		}(),
+		// A remote-tiered volume writes its tombstones at offset zero.
+		"took a delete on a remote-tiered volume": {copyOnAnotherDisk(withEntries(), withEntries(idxEntry{2, 0, tombstone})), []uint64{2}},
 		// A tombstone for a needle the source does not hold live is no delete
 		// for the source to take.
 		"deleted a needle the source lacks too": {
@@ -660,7 +662,7 @@ func TestLiveMoveVolumeAbortDeletesACopyOnAnotherDiskThatHoldsOnlySourceNeedles(
 			for _, key := range tc.deletes {
 				want = append(want, needle.NewFileId(7, key, 0).String())
 			}
-			if len(reqs) != 1 || fmt.Sprint(reqs[0].FileIds) != fmt.Sprint(want) || !reqs[0].SkipCookieCheck {
+			if len(reqs) != 1 || fmt.Sprint(reqs[0].FileIds) != fmt.Sprint(want) || !reqs[0].SkipCookieCheck || !reqs[0].Fsync {
 				t.Fatalf("expected the source to take deletes %v, got %+v", want, reqs)
 			}
 			if batch := callIndex(calls, "src:8080 BatchDelete"); batch > deleted {
@@ -688,6 +690,10 @@ func TestLiveMoveVolumeAbortKeepsACopyWhoseDeletesTheSourceRefuses(t *testing.T)
 			}
 			if callIndex(cluster.callList(), "dst:8080 VolumeDelete") >= 0 {
 				t.Fatalf("dropped a copy whose deletes the source did not take: %v", cluster.callList())
+			}
+			// Kept with the copy, the source is frozen strictly again.
+			if last := cluster.readonlyReqs[len(cluster.readonlyReqs)-1]; last.CanDelete || !last.Persist {
+				t.Errorf("the kept source is not frozen strictly: %+v", cluster.readonlyReqs)
 			}
 		})
 	}
