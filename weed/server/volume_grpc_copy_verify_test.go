@@ -46,12 +46,15 @@ func (s *volumeCopyStatusServer) CopyFile(req *volume_server_pb.CopyFileRequest,
 	return s.delegate.CopyFile(req, stream)
 }
 
-func newVolumeCopyTestStore(t *testing.T, dir string) *storage.Store {
+func newVolumeCopyTestStore(t *testing.T, dir string, minFreeSpace ...util.MinFreeSpace) *storage.Store {
 	t.Helper()
+	if len(minFreeSpace) == 0 {
+		minFreeSpace = []util.MinFreeSpace{{}}
+	}
 	store := storage.NewStore(
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		"127.0.0.1", 0, 0, "", "test-store",
-		[]string{dir}, []int32{10}, []util.MinFreeSpace{{}},
+		[]string{dir}, []int32{10}, minFreeSpace,
 		dir, storage.NeedleMapInMemory,
 		[]types.DiskType{types.HardDriveType}, [][]string{nil},
 		0, stats.DefaultDiskIOProbeConfig(),
@@ -228,15 +231,20 @@ func TestVolumeCopyOfTieredVolumeReplacesReplicaOnLowDisk(t *testing.T) {
 	})
 
 	copyToLowDisk := func(t *testing.T, hasReplica bool) (*storage.Store, error) {
-		targetStore := newVolumeCopyTestStore(t, t.TempDir())
+		targetDir := t.TempDir()
 		if hasReplica {
-			if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+			// A low disk takes no new volume, so add it before the disk is low.
+			store := newVolumeCopyTestStore(t, targetDir)
+			if err := store.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
 				needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
 				t.Fatalf("add target volume: %v", err)
 			}
+			if err := store.UnmountVolume(vid); err != nil {
+				t.Fatalf("unmount target volume: %v", err)
+			}
 		}
+		targetStore := newVolumeCopyTestStore(t, targetDir, util.MinFreeSpace{Type: util.AsBytes, Bytes: math.MaxUint64})
 		location := targetStore.Locations[0]
-		location.MinFreeSpace = util.MinFreeSpace{Type: util.AsBytes, Bytes: math.MaxUint64}
 		location.AvailableSpace.Store(0)
 		target := &VolumeServer{
 			store:                         targetStore,
