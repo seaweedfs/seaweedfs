@@ -1853,8 +1853,6 @@ func (t *Topology) SyncDataNodeRegistration(volumes []*master_pb.VolumeInformati
 	for i := range volumeInfos {
 		volumeInfos[i] = t.enforceQuarantine(dn, volumeInfos[i])
 	}
-	dn.reportLock.Lock()
-	defer dn.reportLock.Unlock()
 	// find out the delta volumes
 	newVolumes, deletedVolumes, changedVolumes = dn.UpdateVolumes(volumeInfos)
 	for _, v := range newVolumes {
@@ -1930,8 +1928,6 @@ func (t *Topology) IncrementalSyncDataNodeRegistration(newVolumes, deletedVolume
 		}
 		oldVis = append(oldVis, vi)
 	}
-	dn.reportLock.Lock()
-	defer dn.reportLock.Unlock()
 	dn.DeltaUpdateVolumes(newVis, oldVis)
 
 	type layoutKey struct {
@@ -1986,8 +1982,6 @@ func (t *Topology) ApplyVolumeChanges(changed []*master_pb.VolumeInformationMess
 		volumeInfos = append(volumeInfos, t.enforceQuarantine(dn, vi))
 	}
 
-	dn.reportLock.Lock()
-	defer dn.reportLock.Unlock()
 	for _, vi := range volumeInfos {
 		isNew, isChanged, tierTransition := dn.AddOrUpdateVolume(vi)
 		if vi.ReplicaPlacement == nil {

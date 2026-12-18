@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -372,4 +373,59 @@ func TestSendHeartbeatRemovalLeavesVolumesServedAtItsAddress(t *testing.T) {
 	vids, ecVids = takeRemovals(updates)
 	assert.Equal(t, []uint32{7}, vids)
 	assert.Equal(t, []uint32{17}, ecVids)
+}
+
+// A reconnected server's old stream can still be applying a report while the
+// new one applies its own. Whichever ends up last, the lookup and the clients
+// must agree on what the node holds.
+func TestSendHeartbeatOverlappingReportsLeaveClientsInStep(t *testing.T) {
+	ms := newLeaderMaster()
+	ms.clientChans = make(map[string]chan *master_pb.KeepConnectedResponse)
+	_, updates := ms.addClient("", "filer", "10.0.0.9:8888")
+	heartbeat := func() *master_pb.Heartbeat {
+		return &master_pb.Heartbeat{Ip: "10.0.0.1", Port: 8080, DataCenter: "dc", Rack: "rack", LocationUuids: []string{"disk-a"}}
+	}
+	defer startLiveRegistration(t, ms, heartbeat())()
+	dn := ms.Topo.LookupDataNodeByAddress("10.0.0.1:8080")
+	require.NotNil(t, dn)
+
+	holding, empty := heartbeat(), heartbeat()
+	holding.Volumes = []*master_pb.VolumeInformationMessage{{Id: 7, Version: 3}}
+	holding.EcShards = []*master_pb.VolumeEcShardInformationMessage{{Id: 17, EcIndexBits: 1}}
+	empty.HasNoVolumes, empty.HasNoEcShards = true, true
+
+	clientVids, clientEcVids := map[uint32]bool{}, map[uint32]bool{}
+	for round := 0; round < 3000; round++ {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, hb := range []*master_pb.Heartbeat{holding, empty} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				ms.SendHeartbeat(&fakeHeartbeatStream{heartbeats: []*master_pb.Heartbeat{hb}})
+			}()
+		}
+		close(start)
+		wg.Wait()
+		for len(updates) > 0 {
+			location := (<-updates).GetVolumeLocation()
+			for _, vid := range location.GetNewVids() {
+				clientVids[vid] = true
+			}
+			for _, vid := range location.GetDeletedVids() {
+				delete(clientVids, vid)
+			}
+			for _, vid := range location.GetNewEcVids() {
+				clientEcVids[vid] = true
+			}
+			for _, vid := range location.GetDeletedEcVids() {
+				delete(clientEcVids, vid)
+			}
+		}
+		require.True(t, dn.HasConsistentVolumeIndex(), "round %d: volume index", round)
+		require.Equal(t, len(ms.Topo.Lookup("", 7)) > 0, clientVids[7], "round %d: volume", round)
+		require.Equal(t, len(ms.Topo.Lookup("", 17)) > 0, clientEcVids[17], "round %d: ec volume", round)
+		require.Equal(t, dn.HasEcShards(17), clientEcVids[17], "round %d: ec shards", round)
+	}
 }
