@@ -443,10 +443,14 @@ func indexStatus(index []byte) *volume_server_pb.ReadVolumeFileStatusResponse {
 
 // setNeedleMeta gives a needle's cookie and checksum on server.
 func (c *fakeCluster) setNeedleMeta(server pb.ServerAddress, key uint64, cookie, crc uint32) {
+	c.setNeedleMetaFull(server, key, &volume_server_pb.ReadNeedleMetaResponse{Cookie: cookie, Crc: crc})
+}
+
+func (c *fakeCluster) setNeedleMetaFull(server pb.ServerAddress, key uint64, meta *volume_server_pb.ReadNeedleMetaResponse) {
 	if c.needleMeta[string(server)] == nil {
 		c.needleMeta[string(server)] = make(map[uint64]*volume_server_pb.ReadNeedleMetaResponse)
 	}
-	c.needleMeta[string(server)][key] = &volume_server_pb.ReadNeedleMetaResponse{Cookie: cookie, Crc: crc}
+	c.needleMeta[string(server)][key] = meta
 }
 
 func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskThatHoldsANeedleTheSourceLacks(t *testing.T) {
@@ -471,7 +475,19 @@ func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskThatHoldsANeedleTheSourceLack
 			return struct {
 				cluster *fakeCluster
 				why     string
-			}{cluster, "other contents"}
+			}{cluster, "rewritten since"}
+		}(),
+		"refreshed a needle's TTL": func() struct {
+			cluster *fakeCluster
+			why     string
+		} {
+			cluster := copyOnAnotherDisk(withEntries(), withEntries(idxEntry{2, 392, 100}))
+			cluster.setNeedleMetaFull(srcAddr, 2, &volume_server_pb.ReadNeedleMetaResponse{Cookie: 7, Crc: 1, LastModified: 1000, Ttl: "3d"})
+			cluster.setNeedleMetaFull(dstAddr, 2, &volume_server_pb.ReadNeedleMetaResponse{Cookie: 7, Crc: 1, LastModified: 2000, Ttl: "3d"})
+			return struct {
+				cluster *fakeCluster
+				why     string
+			}{cluster, "rewritten since"}
 		}(),
 		"compacted apart": func() struct {
 			cluster *fakeCluster

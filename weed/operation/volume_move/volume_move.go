@@ -455,7 +455,8 @@ func (m *Mover) checkCopyTookNoWrites(ctx context.Context, volumeId needle.Volum
 // waits for writes in flight, and every append re-checks it under the same
 // lock. So each source record lies in what the copy step copied, and a copy
 // record at the same offset is that record. A copy record anywhere else is
-// one the copy appended, and it must hold the source's cookie and checksum.
+// one the copy appended, and it must hold the source's cookie, checksum,
+// upload time and TTL.
 // Needles the copy deleted do not count: the source keeps them.
 func (m *Mover) checkCopyNeedles(ctx context.Context, volumeId needle.VolumeId, collection string, revision uint32, source, target pb.ServerAddress) error {
 	sourceIndex, err := m.readLiveIndex(ctx, volumeId, collection, revision, source)
@@ -503,8 +504,11 @@ func (m *Mover) checkCopiedNeedle(ctx context.Context, volumeId needle.VolumeId,
 	if err != nil {
 		return fmt.Errorf("read needle %s of volume %d on %s: %v", copied.Key, volumeId, target, err)
 	}
-	if sourceMeta.Cookie != targetMeta.Cookie || sourceMeta.Crc != targetMeta.Crc {
-		return fmt.Errorf("the copy holds needle %s with other contents than the source", copied.Key)
+	// A rewrite of the same payload, such as a TTL refresh, keeps the cookie
+	// and checksum but not the upload time or TTL; the tail keeps both.
+	if sourceMeta.Cookie != targetMeta.Cookie || sourceMeta.Crc != targetMeta.Crc ||
+		sourceMeta.LastModified != targetMeta.LastModified || sourceMeta.Ttl != targetMeta.Ttl {
+		return fmt.Errorf("the copy holds needle %s rewritten since the source's", copied.Key)
 	}
 	return nil
 }
