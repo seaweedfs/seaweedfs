@@ -169,6 +169,9 @@ func (fs *FilerSource) LookupFileId(ctx context.Context, part string) (fileUrls 
 
 	if err != nil {
 		glog.V(1).InfofCtx(ctx, "LookupFileId volume id %s: %v", vid, err)
+		if isVolumeNotFoundAnswer(err, vid) {
+			return nil, fmt.Errorf("LookupFileId volume id %s: %w: %v", vid, ErrVolumeNotFound, err)
+		}
 		return nil, fmt.Errorf("LookupFileId volume id %s: %v", vid, err)
 	}
 
@@ -194,6 +197,15 @@ func (fs *FilerSource) LookupFileId(ctx context.Context, part string) (fileUrls 
 	}
 
 	return
+}
+
+// isVolumeNotFoundAnswer reports whether a failed lookup carries the master's
+// answer that it has no location for the volume. The filer returns that as an
+// error, which reaches this side only as gRPC status text. A filer that got no
+// answer from the master says "volume N not found", without "id": that is not
+// an answer about the volume.
+func isVolumeNotFoundAnswer(err error, vid string) bool {
+	return strings.Contains(err.Error(), fmt.Sprintf("volume id %s not found", vid))
 }
 
 func (fs *FilerSource) ReadPart(fileId string, offset int64) (filename string, header http.Header, resp *http.Response, err error) {
