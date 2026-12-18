@@ -63,6 +63,9 @@ func (ms *MasterServer) RegisterUuids(heartbeat *master_pb.Heartbeat) (duplicate
 	}
 	// find whether new uuid exists
 	for k, v := range ms.Topo.UuidMap {
+		if k == key {
+			continue
+		}
 		sort.Strings(v)
 		for _, id := range heartbeat.LocationUuids {
 			index := sort.SearchStrings(v, id)
@@ -293,9 +296,10 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 
 	defer func() {
 		if dn != nil {
-			dn.Counter--
-			if dn.Counter > 0 {
-				glog.V(0).Infof("disconnect phantom volume server %s:%d remaining %d", dn.Ip, dn.Port, dn.Counter)
+			ms.heartbeatRegistrationLock.Lock()
+			defer ms.heartbeatRegistrationLock.Unlock()
+			if remaining := dn.Counter.Add(-1); remaining > 0 {
+				glog.V(0).Infof("disconnect phantom volume server %s:%d remaining %d", dn.Ip, dn.Port, remaining)
 				return
 			}
 
@@ -312,8 +316,8 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				message.DeletedEcVids = append(message.DeletedEcVids, uint32(s.VolumeId))
 			}
 
-			// if the volume server disconnects and reconnects quickly
-			//  the unregister and register can race with each other
+			// Registration shares this lock through reference acquisition, so
+			// no reconnect can reuse this node while it is being detached.
 			ms.Topo.UnRegisterDataNode(dn)
 			glog.V(0).Infof("unregister disconnected volume server %s:%d", dn.Ip, dn.Port)
 			ms.UnRegisterUuids(dn.Ip, dn.Port)
@@ -411,20 +415,26 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			dcName, rackName := ms.Topo.Configuration.Locate(heartbeat.Ip, heartbeat.DataCenter, heartbeat.Rack)
 			dc := ms.Topo.GetOrCreateDataCenter(dcName)
 			rack := dc.GetOrCreateRack(rackName)
-			dn = rack.GetOrCreateDataNode(heartbeat.Ip, int(heartbeat.Port), int(heartbeat.GrpcPort), heartbeat.PublicUrl, heartbeat.Id, heartbeat.MaxVolumeCounts)
-			glog.V(0).Infof("added volume server %d: %v (id=%s, ip=%v:%d) %v", dn.Counter, dn.Id(), heartbeat.Id, heartbeat.GetIp(), heartbeat.GetPort(), heartbeat.LocationUuids)
-			if ms.Topo.DefaultPlacementStandsOut(dcName, rackName) {
-				glog.Warningf("volume server %v registered in data center %q rack %q while other volume servers name theirs; set -dataCenter and -rack on it", dn.Id(), dcName, rackName)
-			}
+			ms.heartbeatRegistrationLock.Lock()
 			uuidlist, err := ms.RegisterUuids(heartbeat)
 			if err != nil {
+				ms.heartbeatRegistrationLock.Unlock()
 				if stream_err := sender.send(&master_pb.HeartbeatResponse{
 					DuplicatedUuids: uuidlist,
 				}); stream_err != nil {
-					glog.Warningf("SendHeartbeat.Send DuplicatedDirectory response to %s:%d %v", dn.Ip, dn.Port, stream_err)
+					glog.Warningf("SendHeartbeat.Send DuplicatedDirectory response to %s:%d %v", heartbeat.Ip, heartbeat.Port, stream_err)
 					return stream_err
 				}
 				return err
+			}
+			dn = rack.GetOrCreateDataNode(heartbeat.Ip, int(heartbeat.Port), int(heartbeat.GrpcPort), heartbeat.PublicUrl, heartbeat.Id, heartbeat.MaxVolumeCounts)
+			// Own a reference before assigning any fallible stream work to the
+			// defer. A failed initial send releases only this stream's reference.
+			dn.Counter.Add(1)
+			ms.heartbeatRegistrationLock.Unlock()
+			glog.V(0).Infof("added volume server %d: %v (id=%s, ip=%v:%d) %v", dn.Counter.Load(), dn.Id(), heartbeat.Id, heartbeat.GetIp(), heartbeat.GetPort(), heartbeat.LocationUuids)
+			if ms.Topo.DefaultPlacementStandsOut(dcName, rackName) {
+				glog.Warningf("volume server %v registered in data center %q rack %q while other volume servers name theirs; set -dataCenter and -rack on it", dn.Id(), dcName, rackName)
 			}
 
 			response := ms.heartbeatResponse()
@@ -435,7 +445,6 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			}
 			echoedVid, echoedTopoId = needle.VolumeId(response.MaxVolumeId), response.TopologyId
 			stats.MasterReceivedHeartbeatCounter.WithLabelValues("dataNode").Inc()
-			dn.Counter++
 			// Without a pulse a volume server could not tell this leader from
 			// one that stopped answering (a stopped process, a hung host) until
 			// gRPC keepalive gives up on the connection, more than a minute

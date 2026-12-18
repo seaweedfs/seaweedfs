@@ -90,6 +90,9 @@ type MasterServer struct {
 	guard  *security.Guard
 
 	preallocateSize int64
+	// Orders heartbeat reference acquisition with last-stream removal, including
+	// UUID removal, so a reconnect cannot acquire a node being detached.
+	heartbeatRegistrationLock sync.Mutex
 
 	Topo                    *topology.Topology
 	vg                      *topology.VolumeGrowth
