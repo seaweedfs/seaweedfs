@@ -3697,11 +3697,7 @@ mod tests {
         *names.lock().unwrap() = silent.clone();
         let successor = "successor.example.com:9333.19333".to_string();
         let (knowing, _) = start_naming_follower(&successor).await;
-        let failing = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            format!("127.0.0.1:{}.{}", port, port)
-        };
+        let failing = start_closing_master().await;
         let mut config = test_config();
         config.master_addresses = vec![silent.clone(), failing.clone(), knowing];
         let temp_dir = tempfile::tempdir().unwrap();
