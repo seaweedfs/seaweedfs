@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
@@ -60,7 +60,7 @@ func (ms *MasterServer) RegisterUuids(heartbeat *master_pb.Heartbeat, rack *topo
 	ms.Topo.UuidAccessLock.Lock()
 	defer ms.Topo.UuidAccessLock.Unlock()
 	if ms.Topo.UuidMap == nil {
-		ms.Topo.UuidMap = make(map[*topology.DataNode][]string)
+		ms.Topo.UuidMap = make(map[*topology.DataNode][][]string)
 	}
 	reconnected := reconnectedNode(heartbeat, rack)
 	// find whether new uuid exists
@@ -68,10 +68,8 @@ func (ms *MasterServer) RegisterUuids(heartbeat *master_pb.Heartbeat, rack *topo
 		if node == reconnected {
 			continue
 		}
-		sort.Strings(v)
 		for _, id := range heartbeat.LocationUuids {
-			index := sort.SearchStrings(v, id)
-			if index < len(v) && v[index] == id {
+			if slices.ContainsFunc(v, func(uuids []string) bool { return slices.Contains(uuids, id) }) {
 				duplicated_uuids = append(duplicated_uuids, id)
 				glog.Errorf("directory of %s on %s has been loaded", id, node.Url())
 			}
@@ -82,7 +80,7 @@ func (ms *MasterServer) RegisterUuids(heartbeat *master_pb.Heartbeat, rack *topo
 	}
 
 	dn = rack.GetOrCreateDataNode(heartbeat.Ip, int(heartbeat.Port), int(heartbeat.GrpcPort), heartbeat.PublicUrl, heartbeat.Id, heartbeat.MaxVolumeCounts)
-	ms.Topo.UuidMap[dn] = heartbeat.LocationUuids
+	ms.Topo.UuidMap[dn] = append(ms.Topo.UuidMap[dn], heartbeat.LocationUuids)
 	glog.V(0).Infof("found new uuid:%v %v", dn.Url(), heartbeat.LocationUuids)
 	return dn, nil, nil
 }
@@ -102,9 +100,19 @@ func reconnectedNode(heartbeat *master_pb.Heartbeat, rack *topology.Rack) *topol
 	return dn
 }
 
-func (ms *MasterServer) UnRegisterUuids(dn *topology.DataNode) {
+// UnRegisterUuids drops the directories one stream of dn registered. Those of
+// its other streams stay.
+func (ms *MasterServer) UnRegisterUuids(dn *topology.DataNode, uuids []string) {
 	ms.Topo.UuidAccessLock.Lock()
 	defer ms.Topo.UuidAccessLock.Unlock()
+	registered := ms.Topo.UuidMap[dn]
+	if i := slices.IndexFunc(registered, func(v []string) bool { return slices.Equal(v, uuids) }); i >= 0 {
+		registered = slices.Delete(registered, i, i+1)
+	}
+	if len(registered) > 0 {
+		ms.Topo.UuidMap[dn] = registered
+		return
+	}
 	delete(ms.Topo.UuidMap, dn)
 	glog.V(0).Infof("remove volume server %v, online volume servers: %d", dn.Url(), len(ms.Topo.UuidMap))
 }
@@ -308,6 +316,7 @@ func heartbeatReceiver(stream master_pb.Seaweed_SendHeartbeatServer, timeout tim
 
 func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServer) error {
 	var dn *topology.DataNode
+	var uuids []string // what this stream registered for dn
 	recv, stopRecv := heartbeatReceiver(stream, volumeHeartbeatTimeout)
 	defer stopRecv()
 
@@ -315,6 +324,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 		if dn != nil {
 			ms.heartbeatRegistrationLock.Lock()
 			defer ms.heartbeatRegistrationLock.Unlock()
+			ms.UnRegisterUuids(dn, uuids)
 			if remaining := dn.Counter.Add(-1); remaining > 0 {
 				glog.V(0).Infof("disconnect phantom volume server %s:%d remaining %d", dn.Ip, dn.Port, remaining)
 				return
@@ -332,7 +342,6 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			// no reconnect can reuse this node while it is being detached.
 			ms.Topo.UnRegisterDataNode(dn)
 			glog.V(0).Infof("unregister disconnected volume server %s:%d", dn.Ip, dn.Port)
-			ms.UnRegisterUuids(dn)
 
 			// Clients know locations by address, so what another node serves at
 			// this one has not gone.
@@ -452,7 +461,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 				}
 				return err
 			}
-			dn = registered
+			dn, uuids = registered, heartbeat.LocationUuids
 			// Own a reference before assigning any fallible stream work to the
 			// defer. A failed initial send releases only this stream's reference.
 			dn.Counter.Add(1)

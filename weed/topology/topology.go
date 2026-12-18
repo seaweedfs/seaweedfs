@@ -77,7 +77,7 @@ type Topology struct {
 	barrierTerm          uint64
 
 	UuidAccessLock sync.RWMutex
-	UuidMap        map[*DataNode][]string // directory uuids of each registered data node
+	UuidMap        map[*DataNode][][]string // directory uuids each heartbeat stream of a data node registered
 
 	topologyId     string
 	topologyIdLock sync.RWMutex

@@ -81,7 +81,7 @@ func TestSendHeartbeatOverlappingStreamsReleaseTheirOwnReferences(t *testing.T) 
 	assert.EqualValues(t, 1, dn.Counter.Load())
 	require.NotNil(t, dn.Parent())
 	assert.Same(t, rack, dn.GetRack())
-	assert.Equal(t, []string{"disk-a"}, ms.Topo.UuidMap[dn])
+	assert.Equal(t, [][]string{{"disk-a"}}, ms.Topo.UuidMap[dn])
 	stopSecond()
 	assert.Zero(t, dn.Counter.Load())
 	assert.Nil(t, rack.FindDataNode("10.0.0.1", 8080))
@@ -180,7 +180,7 @@ func TestSendHeartbeatReconnectMayNameItsNode(t *testing.T) {
 	dn := ms.Topo.GetOrCreateDataCenter("dc").GetOrCreateRack("rack").FindDataNodeById("vs-1")
 	require.NotNil(t, dn)
 	assert.EqualValues(t, 1, dn.Counter.Load())
-	assert.Equal(t, []string{"disk-a"}, ms.Topo.UuidMap[dn])
+	assert.Equal(t, [][]string{{"disk-a"}}, ms.Topo.UuidMap[dn])
 }
 
 type failingRegistrationStream struct {
@@ -202,7 +202,7 @@ func TestRegisterUuidsAllowsReconnectAndRejectsOtherServers(t *testing.T) {
 	_, duplicates, err := ms.RegisterUuids(&master_pb.Heartbeat{Ip: "10.0.0.2", Port: 8080, LocationUuids: hb.LocationUuids}, rack)
 	require.Error(t, err)
 	assert.Equal(t, []string{"disk-a"}, duplicates)
-	assert.Equal(t, map[*topology.DataNode][]string{dn: {"disk-a"}}, ms.Topo.UuidMap)
+	assert.Equal(t, map[*topology.DataNode][][]string{dn: {{"disk-a"}, {"disk-a"}}}, ms.Topo.UuidMap)
 	assert.Nil(t, rack.FindDataNode("10.0.0.2", 8080))
 }
 
@@ -246,7 +246,7 @@ func TestSendHeartbeatReconnectKeepsExistingRegistration(t *testing.T) {
 			assert.Same(t, dn, rack.FindDataNode(hb.Ip, int(hb.Port)))
 			_, err = dn.GetVolumesById(7)
 			require.NoError(t, err, "live volumes must not be removed")
-			assert.Equal(t, []string{"disk-a"}, ms.Topo.UuidMap[dn])
+			assert.Equal(t, [][]string{{"disk-a"}}, ms.Topo.UuidMap[dn])
 			select {
 			case update := <-updates:
 				assert.Empty(t, update.GetVolumeLocation().GetDeletedVids())
@@ -254,6 +254,48 @@ func TestSendHeartbeatReconnectKeepsExistingRegistration(t *testing.T) {
 			}
 		})
 	}
+}
+
+// blockedRegistrationStream fails its initial response once released.
+type blockedRegistrationStream struct {
+	fakeHeartbeatStream
+	sending, release chan struct{}
+}
+
+func (s *blockedRegistrationStream) Send(*master_pb.HeartbeatResponse) error {
+	close(s.sending)
+	<-s.release
+	return io.ErrClosedPipe
+}
+
+// A reconnect that fails takes only its own directories with it, not those of
+// the stream before it or of a reconnect that got in meanwhile.
+func TestSendHeartbeatFailedReconnectLeavesOtherStreamsUuids(t *testing.T) {
+	ms := newLeaderMaster()
+	heartbeat := func(uuid string) *master_pb.Heartbeat {
+		return &master_pb.Heartbeat{Ip: "10.0.0.1", Port: 8080, DataCenter: "dc", Rack: "rack", LocationUuids: []string{uuid}}
+	}
+	defer startLiveRegistration(t, ms, heartbeat("disk-a"))()
+	dn := ms.Topo.LookupDataNodeByAddress("10.0.0.1:8080")
+	require.NotNil(t, dn)
+
+	failing := &blockedRegistrationStream{
+		fakeHeartbeatStream: fakeHeartbeatStream{heartbeats: []*master_pb.Heartbeat{heartbeat("disk-b")}},
+		sending:             make(chan struct{}), release: make(chan struct{}),
+	}
+	done := make(chan error, 1)
+	go func() { done <- ms.SendHeartbeat(failing) }()
+	<-failing.sending
+	defer startLiveRegistration(t, ms, heartbeat("disk-c"))()
+	close(failing.release)
+	require.ErrorIs(t, <-done, io.ErrClosedPipe)
+
+	assert.EqualValues(t, 2, dn.Counter.Load())
+	_, duplicates, err := ms.RegisterUuids(&master_pb.Heartbeat{
+		Ip: "10.0.0.2", Port: 8080, LocationUuids: []string{"disk-a", "disk-b", "disk-c"},
+	}, dn.GetRack())
+	require.Error(t, err)
+	assert.Equal(t, []string{"disk-a", "disk-c"}, duplicates)
 }
 
 func TestSendHeartbeatFailedInitialSendRemovesOwnRegistration(t *testing.T) {
@@ -281,7 +323,7 @@ func TestSendHeartbeatRejectedUuidDoesNotCreateNode(t *testing.T) {
 	require.Error(t, err)
 	assert.False(t, errors.Is(err, io.EOF))
 	assert.False(t, ms.Topo.DataNodeExists("dc", "rack", "10.0.0.1:8080"))
-	assert.Equal(t, map[*topology.DataNode][]string{owner: {"disk-a"}}, ms.Topo.UuidMap)
+	assert.Equal(t, map[*topology.DataNode][][]string{owner: {{"disk-a"}}}, ms.Topo.UuidMap)
 }
 
 // sharedAddressMaster has vs-1 and then vs-2 register at one address, both
