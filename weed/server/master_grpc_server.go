@@ -61,9 +61,10 @@ func (ms *MasterServer) RegisterUuids(heartbeat *master_pb.Heartbeat) (duplicate
 	if ms.Topo.UuidMap == nil {
 		ms.Topo.UuidMap = make(map[string][]string)
 	}
+	reconnecting := ms.reconnectsToSameNode(heartbeat)
 	// find whether new uuid exists
 	for k, v := range ms.Topo.UuidMap {
-		if k == key {
+		if k == key && reconnecting {
 			continue
 		}
 		sort.Strings(v)
@@ -82,6 +83,24 @@ func (ms *MasterServer) RegisterUuids(heartbeat *master_pb.Heartbeat) (duplicate
 	ms.Topo.UuidMap[key] = heartbeat.LocationUuids
 	glog.V(0).Infof("found new uuid:%v %v , %v", key, heartbeat.LocationUuids, ms.Topo.UuidMap)
 	return nil, nil
+}
+
+// reconnectsToSameNode tells whether heartbeat registers as the data node
+// already at its address. A server restarted under another id, data center or
+// rack does not, and waits for its old stream to end: volume layouts match
+// replicas by address, so the old node's cleanup would drop the new node's.
+func (ms *MasterServer) reconnectsToSameNode(heartbeat *master_pb.Heartbeat) bool {
+	dn := ms.Topo.LookupDataNodeByAddress(pb.NewServerAddress(heartbeat.Ip, int(heartbeat.Port), int(heartbeat.GrpcPort)))
+	if dn == nil {
+		return true
+	}
+	dcName, rackName := ms.Topo.Configuration.Locate(heartbeat.Ip, heartbeat.DataCenter, heartbeat.Rack)
+	if dn.GetDataCenterId() != dcName || string(dn.GetRack().Id()) != rackName {
+		return false
+	}
+	// a node still named by its address takes on the id the server now sends
+	return string(dn.Id()) == util.GetVolumeServerId(heartbeat.Id, heartbeat.Ip, int(heartbeat.Port)) ||
+		string(dn.Id()) == util.JoinHostPort(heartbeat.Ip, int(heartbeat.Port))
 }
 
 func (ms *MasterServer) UnRegisterUuids(ip string, port int) {
