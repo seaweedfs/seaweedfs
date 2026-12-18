@@ -2,6 +2,7 @@ package topology
 
 import (
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,6 +24,9 @@ type DataNode struct {
 	LastSeen      int64        // unix time in seconds
 	Counter       atomic.Int32 // active heartbeat streams sharing this node
 	IsTerminating bool
+	// reportLock keeps a report's volumes and shards in step with the lookup
+	// while another stream of the node reports too.
+	reportLock sync.Mutex
 	// retiredFromWarmup is set, under Topology.warmupLock, as the node is
 	// unregistered: nothing reported through it counts for a warm-up from
 	// then on, since its volumes leave the topology.

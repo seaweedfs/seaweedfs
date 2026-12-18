@@ -33,6 +33,8 @@ func (t *Topology) SyncDataNodeEcShards(shardInfos []*master_pb.VolumeEcShardInf
 
 		shards = append(shards, ecVolumeInfo)
 	}
+	dn.reportLock.Lock()
+	defer dn.reportLock.Unlock()
 	// find out the delta volumes
 	newShards, deletedShards = dn.UpdateEcShards(shards)
 	for _, v := range newShards {
@@ -80,6 +82,8 @@ func (t *Topology) IncrementalSyncDataNodeEcShards(newEcShards, deletedEcShards 
 		deletedShards = append(deletedShards, ecVolumeInfo)
 	}
 
+	dn.reportLock.Lock()
+	defer dn.reportLock.Unlock()
 	dn.DeltaUpdateEcShards(newShards, deletedShards)
 
 	for _, v := range newShards {
