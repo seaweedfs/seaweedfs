@@ -156,12 +156,69 @@ func TestGenerateLevelDbFileReplaysFromWatermark(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if _, err := db.Get(watermarkKey, nil); err != leveldb.ErrNotFound {
+		t.Fatalf("watermark kept through the replay: %v", err)
+	}
 	m := &LevelDbNeedleMap{db: db}
 	if got, ok := m.Get(1); !ok || got.Offset != types.ToOffset(8192) {
 		t.Fatalf("row below the watermark was replayed: %v, found=%t", got, ok)
 	}
 	if _, ok := m.Get(watermarkBatchSize + 1); !ok {
 		t.Fatal("row past the watermark was not replayed")
+	}
+}
+
+// A replay cut short leaves a fresh LOG and no watermark, whether it started
+// from an empty database or from the watermark.
+func TestLevelDbNeedleMapRebuildsAfterInterruptedReplay(t *testing.T) {
+	const rows = watermarkBatchSize + 10
+	for name, replayed := range map[string]uint64{"from empty": 5, "from watermark": watermarkBatchSize + 5} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			indexFile, err := os.Create(filepath.Join(dir, "1.idx"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := uint64(1); i <= rows; i++ {
+				if _, err := indexFile.Write(needle_map.ToBytes(types.NeedleId(i), types.ToOffset(int64(i*1024)), 512)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			past := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(indexFile.Name(), past, past); err != nil {
+				t.Fatal(err)
+			}
+			dbPath := filepath.Join(dir, "1.ldb")
+			db, err := leveldb.OpenFile(dbPath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := uint64(1); i <= replayed; i++ {
+				if err := levelDbWrite(db, types.NeedleId(i), types.ToOffset(int64(i*1024)), 512, false, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !isLevelDbFresh(dbPath, indexFile) {
+				t.Fatal("setup: the interrupted database must look fresh")
+			}
+
+			m, err := NewLevelDbNeedleMap(dbPath, indexFile, nil, 0, needle.GetCurrentVersion())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			for i := uint64(1); i <= rows; i++ {
+				if _, ok := m.Get(types.NeedleId(i)); !ok {
+					t.Fatalf("needle %d missing after an interrupted replay", i)
+				}
+			}
+			if got := getWatermark(m.db); got != watermarkBatchSize {
+				t.Fatalf("watermark = %d, want %d", got, watermarkBatchSize)
+			}
+		})
 	}
 }
 
