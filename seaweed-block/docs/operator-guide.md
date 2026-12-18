@@ -747,7 +747,8 @@ created enrolled. An existing store is enrolled once, offline:
 | `held: ...` | A live process holds the volume: stop it, then enroll. |
 | `fresh boot required: ...` | `--after-fresh-boot` is missing: follow steps 2 and 3. Nothing was changed. |
 | `reboot first: ...` | The store was written in this boot: reboot the host, do not start the volume, then enroll. Nothing was changed. |
-| `refused: ... unchanged: <reason>` | The store cannot be enrolled now (for example it has a WAL fault: clear it first, or a format upgrade is half done). Nothing was changed. |
+| `refused: ... unchanged: <reason>` | The store cannot be enrolled now (for example it has a WAL fault: clear it first, a format upgrade is half done, or its slots are fenced but its intent cell is missing or damaged). Refused before any write: nothing was changed. |
+| `outcome uncertain: ...` (exit 3) | The enrollment failed after its first write; the store may be partly enrolled. Do not start the volume. Reboot the host, then run the enrollment again with `--after-fresh-boot`: it completes the enrollment. |
 
 Enrollment is one-way. An enrolled store is refused by a binary from before the intent cell, so enroll only after the
 upgrade is final.

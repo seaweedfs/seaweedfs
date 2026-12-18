@@ -89,6 +89,9 @@ func runOpsWALEnroll(args []string, stdout, stderr io.Writer) int {
 	case errors.Is(err, storage.ErrWALStoreLocked):
 		fmt.Fprintf(stdout, "held: a live process on this host holds %s; stop it, then enroll\n", *path)
 		return ops.VolumeStatusExitUnhealthy
+	case errors.Is(err, storage.ErrEnrollOutcomeUncertain):
+		fmt.Fprintf(stdout, "outcome uncertain: %s may be partly enrolled (%v); do not start the volume; reboot the host, then run the enrollment again with --after-fresh-boot\n", *path, err)
+		return walEnrollExitUncertain
 	default:
 		fmt.Fprintf(stdout, "refused: %s was not enrolled and is unchanged: %v\n", *path, err)
 		return ops.VolumeStatusExitUnhealthy

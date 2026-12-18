@@ -51,6 +51,12 @@ var ErrAlreadyEnrolled = errors.New("storage: the store is already enrolled")
 // format-1 pair is not confirmed (a half-done format-1 upgrade: some valid
 // slot carries bit0 and not every slot of a valid pair does). Finish the
 // chunk-state upgrade first.
+// ErrEnrollOutcomeUncertain: the enrollment failed after its first write: the
+// store may be partly enrolled. It is not started; after a fresh boot the
+// enrollment is run again (a valid cell of this store with a half fence is
+// completed).
+var ErrEnrollOutcomeUncertain = errors.New("storage: enroll: failed after its first write: the store may be partly enrolled")
+
 var errEnrollChunkUpgradeIncomplete = errors.New("storage: enroll refused: the chunk-state format-1 upgrade is not confirmed in both slots; finish it first")
 
 var errDescIntentEncode = errors.New("storage: the intent cell record cannot be encoded")
@@ -420,6 +426,20 @@ func EnrollIntentCell(markerDir, path string) error {
 		other = &od
 	}
 	if cur.ChunkStateFormat&chunkStateCellBit != 0 && (other == nil || other.ChunkStateFormat&chunkStateCellBit != 0) {
+		// Enrolled only with a VALID cell of this store: a fenced pair whose
+		// cell is absent or invalid is the operator-recovery case, refused and
+		// untouched (never re-enrolled).
+		off, err := cellOffsetFor(cur)
+		if err != nil {
+			return err
+		}
+		page, err := readIntentCellPage(f, off)
+		if err != nil {
+			return fmt.Errorf("storage: enroll: read the intent-cell page: %w", err)
+		}
+		if _, st, err := decodeIntentCell(page, cur.UUID); st != cellValid {
+			return fmt.Errorf("%w: both slots are fenced but the intent cell at %d is absent or invalid (%v): operator recovery, not enrollment; nothing changed", ErrDescriptorIntentInvalid, off, err)
+		}
 		return ErrAlreadyEnrolled
 	}
 	if chunkStateChunk(cur.ChunkStateFormat) || (other != nil && chunkStateChunk(other.ChunkStateFormat)) {
@@ -457,7 +477,10 @@ func EnrollIntentCell(markerDir, path string) error {
 		}
 		return nil
 	}
-	return enrollWrites(f, off, cur, curID, writeCell)
+	if err := enrollWrites(f, off, cur, curID, writeCell); err != nil {
+		return fmt.Errorf("%w: %w", ErrEnrollOutcomeUncertain, err)
+	}
+	return nil
 }
 
 // enrollWrites is the enrollment from its first write on: the initial cell,
