@@ -76,6 +76,7 @@ func (c *Collection) GetAllVolumeLayouts() []*VolumeLayout {
 	return vls
 }
 
+// DeleteVolumeLayout deletes the layout unless a volume is registered in it.
 func (c *Collection) DeleteVolumeLayout(rp *super_block.ReplicaPlacement, ttl *needle.TTL, diskType types.DiskType) {
 	keyString := rp.String()
 	if ttl != nil {
@@ -84,9 +85,9 @@ func (c *Collection) DeleteVolumeLayout(rp *super_block.ReplicaPlacement, ttl *n
 	if diskType != types.HardDriveType {
 		keyString += string(diskType)
 	}
-	// Unpublish first so a racing registration re-resolves into a fresh layout.
-	if vl, found := c.storageType2VolumeLayout.Delete(keyString); found {
-		vl.(*VolumeLayout).releaseLookupOwnership()
+	// A racing registration retries until it resolves into a fresh layout.
+	if vl, found := c.storageType2VolumeLayout.Find(keyString); found && vl.(*VolumeLayout).dropIfEmpty() {
+		c.storageType2VolumeLayout.Delete(keyString)
 	}
 }
 
