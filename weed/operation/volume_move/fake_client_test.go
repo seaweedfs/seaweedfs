@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -37,6 +38,13 @@ type fakeCluster struct {
 	statusSeq map[string][]*volume_server_pb.ReadVolumeFileStatusResponse
 	// ecShards is each server's VolumeEcShardsInfo answer.
 	ecShards map[string][]*volume_server_pb.EcShardInfo
+	// index is each server's .idx of the volume, served by CopyFile.
+	index map[string][]byte
+	// indexRevision is each server's compaction revision as CopyFile checks
+	// it; it can run ahead of status to model a compaction after a read.
+	indexRevision map[string]uint32
+	// needleMeta is each server's ReadNeedleMeta answer, by needle id.
+	needleMeta map[string]map[uint64]*volume_server_pb.ReadNeedleMetaResponse
 
 	lastAppendAtNs uint64
 
@@ -56,6 +64,9 @@ func newFakeCluster() *fakeCluster {
 		statusFailures: make(map[string]int),
 		statusSeq:      make(map[string][]*volume_server_pb.ReadVolumeFileStatusResponse),
 		ecShards:       make(map[string][]*volume_server_pb.EcShardInfo),
+		index:          make(map[string][]byte),
+		indexRevision:  make(map[string]uint32),
+		needleMeta:     make(map[string]map[uint64]*volume_server_pb.ReadNeedleMetaResponse),
 	}
 }
 
@@ -222,6 +233,50 @@ func (f *fakeClient) VolumeEcShardsInfo(ctx context.Context, req *volume_server_
 		return nil, err
 	}
 	return &volume_server_pb.VolumeEcShardsInfoResponse{EcShardInfos: f.cluster.ecShards[f.addr]}, nil
+}
+
+func (f *fakeClient) CopyFile(ctx context.Context, req *volume_server_pb.CopyFileRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[volume_server_pb.CopyFileResponse], error) {
+	if err := f.cluster.record(f.addr, "CopyFile"); err != nil {
+		return nil, err
+	}
+	f.cluster.mu.Lock()
+	data, ok := f.cluster.index[f.addr]
+	revision := f.cluster.indexRevision[f.addr]
+	f.cluster.mu.Unlock()
+	if !ok || req.Ext != ".idx" {
+		return nil, status.Error(codes.Unknown, fmt.Sprintf("not found volume %d %s", req.VolumeId, req.Ext))
+	}
+	if req.CompactionRevision != math.MaxUint32 && req.CompactionRevision != revision {
+		return nil, status.Error(codes.Unknown, fmt.Sprintf("volume %d is compacted", req.VolumeId))
+	}
+	return &fakeFileStream{resps: []*volume_server_pb.CopyFileResponse{{FileContent: data}}}, nil
+}
+
+func (f *fakeClient) ReadNeedleMeta(ctx context.Context, req *volume_server_pb.ReadNeedleMetaRequest, opts ...grpc.CallOption) (*volume_server_pb.ReadNeedleMetaResponse, error) {
+	if err := f.cluster.record(f.addr, "ReadNeedleMeta"); err != nil {
+		return nil, err
+	}
+	f.cluster.mu.Lock()
+	defer f.cluster.mu.Unlock()
+	if meta, ok := f.cluster.needleMeta[f.addr][req.NeedleId]; ok {
+		return meta, nil
+	}
+	return nil, status.Error(codes.Unknown, fmt.Sprintf("needle %d not found", req.NeedleId))
+}
+
+// fakeFileStream feeds the canned CopyFile responses, then io.EOF.
+type fakeFileStream struct {
+	grpc.ClientStream
+	resps []*volume_server_pb.CopyFileResponse
+}
+
+func (s *fakeFileStream) Recv() (*volume_server_pb.CopyFileResponse, error) {
+	if len(s.resps) == 0 {
+		return nil, io.EOF
+	}
+	resp := s.resps[0]
+	s.resps = s.resps[1:]
+	return resp, nil
 }
 
 // fakeCopyStream feeds the canned VolumeCopy responses, then io.EOF.

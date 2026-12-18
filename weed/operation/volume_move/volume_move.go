@@ -1,21 +1,28 @@
 package volume_move
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// copyCheckTimeout bounds how long a failed move compares its copy with the
+// source before deciding whether the copy can go; it reads both indexes.
+var copyCheckTimeout = 10 * time.Minute
 
 // ErrSourceKeptReadonly marks a move failure whose recovery deliberately keeps
 // the source volume readonly — the target copy may hold data the source lacks
@@ -119,19 +126,26 @@ func (m *Mover) LiveMoveVolume(ctx context.Context, volumeId needle.VolumeId, so
 				// The target copy may be missing tailed entries; remove it so
 				// the source stays the only replica — unless it may hold
 				// writes the source never saw.
-				if keepErr := m.checkCopyTookNoWrites(cleanupCtx, volumeId, source, target, opts.DiskType); keepErr != nil {
+				// Comparing the copies can read both indexes, so it gets its
+				// own deadline, and the steps after it fresh ones.
+				checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(ctx), copyCheckTimeout)
+				keepErr := m.checkCopyTookNoWrites(checkCtx, volumeId, source, target, opts.DiskType)
+				checkCancel()
+				stepCtx, stepCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer stepCancel()
+				if keepErr != nil {
 					// The two copies may each hold what the other lacks, so the
 					// source stays frozen across restarts too, even where the
 					// move only added to a readonly status.
-					if mErr := m.MarkVolumeWritable(cleanupCtx, volumeId, source, false, true); mErr != nil {
+					if mErr := m.MarkVolumeWritable(stepCtx, volumeId, source, false, true); mErr != nil {
 						keepErr = fmt.Errorf("%v; the source's readonly mark was not persisted: %v", keepErr, mErr)
 					}
-					fmt.Fprintf(opts.Writer, "volume %d is left readonly on %s and its copy on %s is kept: %v; each copy may hold needles the other lacks, so reconcile them before deleting either, then reopen the one kept with volume.mark -node <its server> -volumeId %d -writable\n", volumeId, source, target, keepErr, volumeId)
-					glog.Warningf("volume %d is left readonly on %s and its copy on %s is kept: %v; each copy may hold needles the other lacks, so reconcile them before deleting either, then reopen the one kept with volume.mark -node <its server> -volumeId %d -writable", volumeId, source, target, keepErr, volumeId)
+					fmt.Fprintf(opts.Writer, "volume %d is left readonly on %s and its copy on %s is kept: %v; reconcile the two copies before deleting either, then reopen the one kept with volume.mark -node <its server> -volumeId %d -writable\n", volumeId, source, target, keepErr, volumeId)
+					glog.Warningf("volume %d is left readonly on %s and its copy on %s is kept: %v; reconcile the two copies before deleting either, then reopen the one kept with volume.mark -node <its server> -volumeId %d -writable", volumeId, source, target, keepErr, volumeId)
 					err = fmt.Errorf("%w: %v: %w", ErrSourceKeptReadonly, keepErr, err)
 					return
 				}
-				if dErr := m.DeleteVolume(cleanupCtx, volumeId, target, false, false, true); dErr != nil {
+				if dErr := m.DeleteVolume(stepCtx, volumeId, target, false, false, true); dErr != nil {
 					// Restoring the source while the stale target stays mounted
 					// risks divergent replicas; keep the source readonly. A
 					// re-run refuses while the copy exists, so name the fix.
@@ -366,11 +380,11 @@ func (m *Mover) probeVolume(ctx context.Context, volumeId needle.VolumeId, serve
 // for a volume with a single copy, the master can hand it out for writes
 // before its duplicate volume id check, which runs after the registration,
 // marks every copy readonly. That copy is frozen, across restarts, and goes
-// only while it equals the source in .dat and .idx size, file count and
-// compaction revision. A copy that took a delete no longer equals the source
-// and is kept too, as is one that lacks a source write the tail did not
-// deliver. diskType is the move's requested disk type, used when a status
-// cannot be read.
+// only while every needle it holds live is one the source holds live, as
+// checkCopyNeedles compares them. A delete the copy took does not keep it: the
+// needle stays live on the source, as before. A copy compacted on either side
+// since the move began is kept, since its needles moved. diskType is the
+// move's requested disk type, used when a status cannot be read.
 func (m *Mover) checkCopyTookNoWrites(ctx context.Context, volumeId needle.VolumeId, source, target pb.ServerAddress, diskType string) error {
 	sourceStatus, sourceErr := m.ReadVolumeFileStatus(ctx, volumeId, source)
 	targetStatus, targetErr := m.ReadVolumeFileStatus(ctx, volumeId, target)
@@ -396,13 +410,138 @@ func (m *Mover) checkCopyTookNoWrites(ctx context.Context, volumeId needle.Volum
 	if targetStatus, targetErr = m.ReadVolumeFileStatus(ctx, volumeId, target); targetErr != nil {
 		return fmt.Errorf("read volume %d status on %s: %v", volumeId, target, targetErr)
 	}
-	if targetStatus.DatFileSize != sourceStatus.DatFileSize || targetStatus.IdxFileSize != sourceStatus.IdxFileSize ||
-		targetStatus.FileCount != sourceStatus.FileCount || targetStatus.CompactionRevision != sourceStatus.CompactionRevision {
-		return fmt.Errorf("the copy differs from the source: .dat %d vs %d bytes, .idx %d vs %d bytes, %d vs %d files, compaction revision %d vs %d; the copy may hold writes the source lacks, the source writes the tail did not deliver",
-			targetStatus.DatFileSize, sourceStatus.DatFileSize, targetStatus.IdxFileSize, sourceStatus.IdxFileSize,
-			targetStatus.FileCount, sourceStatus.FileCount, targetStatus.CompactionRevision, sourceStatus.CompactionRevision)
+	revision := sourceStatus.CompactionRevision
+	if targetStatus.CompactionRevision != revision {
+		return fmt.Errorf("the copy and the source were compacted apart (revision %d vs %d), so their needles cannot be compared", targetStatus.CompactionRevision, revision)
+	}
+	if err := m.checkCopyNeedles(ctx, volumeId, sourceStatus.Collection, revision, source, target); err != nil {
+		return err
+	}
+	// The needle reads went by offset, which a compaction in the meantime
+	// would have moved.
+	for _, server := range []pb.ServerAddress{source, target} {
+		status, err := m.ReadVolumeFileStatus(ctx, volumeId, server)
+		if err != nil {
+			return fmt.Errorf("read volume %d status on %s: %v", volumeId, server, err)
+		}
+		if status.CompactionRevision != revision {
+			return fmt.Errorf("volume %d on %s was compacted while the copy was checked", volumeId, server)
+		}
 	}
 	return nil
+}
+
+// checkCopyNeedles fails unless every needle live on the copy on target is
+// live on source with the same size and contents. The source was frozen
+// before the copy began, and a frozen volume appends nothing: its freeze
+// waits for writes in flight, and every append re-checks it under the same
+// lock. So each source record lies in what the copy step copied, and a copy
+// record at the same offset is that record. A copy record anywhere else is
+// one the copy appended, and it must hold the source's cookie and checksum.
+// Needles the copy deleted do not count: the source keeps them.
+func (m *Mover) checkCopyNeedles(ctx context.Context, volumeId needle.VolumeId, collection string, revision uint32, source, target pb.ServerAddress) error {
+	sourceIndex, err := m.readLiveIndex(ctx, volumeId, collection, revision, source)
+	if err != nil {
+		return fmt.Errorf("read the index of volume %d on %s: %v", volumeId, source, err)
+	}
+	defer sourceIndex.Close()
+	targetIndex, err := m.readLiveIndex(ctx, volumeId, collection, revision, target)
+	if err != nil {
+		return fmt.Errorf("read the index of volume %d on %s: %v", volumeId, target, err)
+	}
+	defer targetIndex.Close()
+	// The visit runs to the end, which releases its iterator; after the first
+	// problem it only skips.
+	var problem error
+	if err = targetIndex.AscendingVisit(func(copied needle_map.NeedleValue) error {
+		if problem == nil {
+			problem = m.checkCopiedNeedle(ctx, volumeId, source, target, sourceIndex, copied)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return problem
+}
+
+// checkCopiedNeedle fails unless the needle live on the copy is the one the
+// source holds live.
+func (m *Mover) checkCopiedNeedle(ctx context.Context, volumeId needle.VolumeId, source, target pb.ServerAddress, sourceIndex *needle_map.MemDb, copied needle_map.NeedleValue) error {
+	original, found := sourceIndex.Get(copied.Key)
+	if !found {
+		return fmt.Errorf("the copy holds needle %s, which the source does not", copied.Key)
+	}
+	if original.Size != copied.Size {
+		return fmt.Errorf("the copy holds needle %s with %d bytes, the source with %d", copied.Key, copied.Size, original.Size)
+	}
+	if original.Offset == copied.Offset {
+		return nil
+	}
+	sourceMeta, err := m.readNeedleMeta(ctx, volumeId, source, *original)
+	if err != nil {
+		return fmt.Errorf("read needle %s of volume %d on %s: %v", copied.Key, volumeId, source, err)
+	}
+	targetMeta, err := m.readNeedleMeta(ctx, volumeId, target, copied)
+	if err != nil {
+		return fmt.Errorf("read needle %s of volume %d on %s: %v", copied.Key, volumeId, target, err)
+	}
+	if sourceMeta.Cookie != targetMeta.Cookie || sourceMeta.Crc != targetMeta.Crc {
+		return fmt.Errorf("the copy holds needle %s with other contents than the source", copied.Key)
+	}
+	return nil
+}
+
+// readLiveIndex reads server's .idx of the volume into a map of its live
+// needles. The server refuses it once the volume is past compaction revision.
+func (m *Mover) readLiveIndex(ctx context.Context, volumeId needle.VolumeId, collection string, revision uint32, server pb.ServerAddress) (*needle_map.MemDb, error) {
+	var buf bytes.Buffer
+	err := m.withClient(true, server, func(client volume_server_pb.VolumeServerClient) error {
+		stream, err := client.CopyFile(ctx, &volume_server_pb.CopyFileRequest{
+			VolumeId:           uint32(volumeId),
+			Ext:                ".idx",
+			CompactionRevision: revision,
+			StopOffset:         math.MaxInt64,
+			Collection:         collection,
+		})
+		if err != nil {
+			return err
+		}
+		for {
+			resp, recvErr := stream.Recv()
+			if recvErr == io.EOF {
+				return nil
+			}
+			if recvErr != nil {
+				return recvErr
+			}
+			buf.Write(resp.FileContent)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	db := needle_map.NewMemDb()
+	if db == nil {
+		return nil, fmt.Errorf("allocate an in-memory needle map")
+	}
+	if err = db.LoadFromReaderAt(bytes.NewReader(buf.Bytes())); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func (m *Mover) readNeedleMeta(ctx context.Context, volumeId needle.VolumeId, server pb.ServerAddress, nv needle_map.NeedleValue) (resp *volume_server_pb.ReadNeedleMetaResponse, err error) {
+	err = m.withClient(false, server, func(client volume_server_pb.VolumeServerClient) error {
+		resp, err = client.ReadNeedleMeta(ctx, &volume_server_pb.ReadNeedleMetaRequest{
+			VolumeId: uint32(volumeId),
+			NeedleId: uint64(nv.Key),
+			Offset:   nv.Offset.ToActualOffset(),
+			Size:     int32(nv.Size),
+		})
+		return err
+	})
+	return
 }
 
 // restoreVolumeWritable undoes a readonly mark after a failed move, including

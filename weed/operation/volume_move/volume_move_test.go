@@ -11,6 +11,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/erasure_coding"
+	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -386,35 +389,152 @@ func onDisk(diskType string, s *volume_server_pb.ReadVolumeFileStatusResponse) *
 	return s
 }
 
+// idxEntry is one .idx row; a size of types.TombstoneFileSize marks a delete.
+type idxEntry struct {
+	key    uint64
+	offset int64
+	size   int32
+}
+
+func idxBytes(entries ...idxEntry) []byte {
+	var b []byte
+	for _, e := range entries {
+		b = append(b, needle_map.ToBytes(types.NeedleId(e.key), types.ToOffset(e.offset), types.Size(e.size))...)
+	}
+	return b
+}
+
+// baseIndex is what both copies hold after the copy step.
+var baseIndex = []idxEntry{{1, 8, 100}, {2, 136, 100}, {3, 264, 100}}
+
+func withEntries(entries ...idxEntry) []byte {
+	return idxBytes(append(append([]idxEntry{}, baseIndex...), entries...)...)
+}
+
 // copyOnAnotherDisk sets up a move to ssd whose tail fails after the copy, the
-// copy on dst reporting copyStatus.
-func copyOnAnotherDisk(copyStatus *volume_server_pb.ReadVolumeFileStatusResponse) *fakeCluster {
+// source and the copy holding the given indexes.
+func copyOnAnotherDisk(sourceIndex, copyIndex []byte) *fakeCluster {
 	cluster := newFakeCluster()
-	cluster.status[string(srcAddr)] = volumeStatus(1000, 100, 10)
-	cluster.status[string(dstAddr)] = onDisk("ssd", copyStatus)
+	cluster.status[string(srcAddr)] = indexStatus(sourceIndex)
+	cluster.status[string(dstAddr)] = onDisk("ssd", indexStatus(copyIndex))
 	cluster.statusFailures[string(dstAddr)] = 1 // no volume on the target before the copy
 	cluster.errs["dst:8080 VolumeTailReceiver"] = errors.New("tail failed")
+	cluster.index[string(srcAddr)] = sourceIndex
+	if copyIndex != nil {
+		cluster.index[string(dstAddr)] = copyIndex
+	}
 	return cluster
 }
 
-func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskThatDiffers(t *testing.T) {
+// indexStatus reports the .idx size and file count an index gives: every row
+// appends to .idx, and every row but a delete counts as a file.
+func indexStatus(index []byte) *volume_server_pb.ReadVolumeFileStatusResponse {
+	var files uint64
+	for i := 0; i+types.NeedleMapEntrySize <= len(index); i += types.NeedleMapEntrySize {
+		_, _, size := idx.IdxFileEntry(index[i : i+types.NeedleMapEntrySize])
+		if !size.IsDeleted() {
+			files++
+		}
+	}
+	return volumeStatus(1000, uint64(len(index)), files)
+}
+
+// setNeedleMeta gives a needle's cookie and checksum on server.
+func (c *fakeCluster) setNeedleMeta(server pb.ServerAddress, key uint64, cookie, crc uint32) {
+	if c.needleMeta[string(server)] == nil {
+		c.needleMeta[string(server)] = make(map[uint64]*volume_server_pb.ReadNeedleMetaResponse)
+	}
+	c.needleMeta[string(server)][key] = &volume_server_pb.ReadNeedleMetaResponse{Cookie: cookie, Crc: crc}
+}
+
+func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskThatHoldsANeedleTheSourceLacks(t *testing.T) {
 	// A copy on another disk type sits in a volume layout of its own, and the
 	// master can hand it writes before it marks the duplicate readonly.
-	// Deleting it on abort could lose them, so any difference keeps it.
-	compacted := volumeStatus(1000, 100, 10)
-	compacted.CompactionRevision = 1
-	for name, copyStatus := range map[string]*volume_server_pb.ReadVolumeFileStatusResponse{
-		"took a write":           volumeStatus(1100, 116, 11),
-		"took a delete":          volumeStatus(1100, 116, 10),
-		"lacks a source write":   volumeStatus(900, 84, 9),
-		"compacted since a copy": compacted,
-	} {
+	// Deleting it on abort would lose them.
+	cases := map[string]struct {
+		cluster *fakeCluster
+		why     string
+	}{
+		"took a write": {copyOnAnotherDisk(withEntries(), withEntries(idxEntry{9, 392, 100})), "which the source does not"},
+		"lacks a source write and took one of its own": {
+			copyOnAnotherDisk(withEntries(idxEntry{4, 392, 100}), withEntries(idxEntry{9, 392, 100})), "which the source does not"},
+		"rewrote a needle at another size": {copyOnAnotherDisk(withEntries(), withEntries(idxEntry{2, 392, 120})), "with 120 bytes"},
+		"rewrote a needle at the same size": func() struct {
+			cluster *fakeCluster
+			why     string
+		} {
+			cluster := copyOnAnotherDisk(withEntries(), withEntries(idxEntry{2, 392, 100}))
+			cluster.setNeedleMeta(srcAddr, 2, 7, 1)
+			cluster.setNeedleMeta(dstAddr, 2, 7, 2)
+			return struct {
+				cluster *fakeCluster
+				why     string
+			}{cluster, "other contents"}
+		}(),
+		"compacted apart": func() struct {
+			cluster *fakeCluster
+			why     string
+		} {
+			cluster := copyOnAnotherDisk(withEntries(), withEntries())
+			cluster.status[string(dstAddr)].CompactionRevision = 1
+			return struct {
+				cluster *fakeCluster
+				why     string
+			}{cluster, "compacted apart"}
+		}(),
+		"index unreadable": {copyOnAnotherDisk(withEntries(), nil), "read the index"},
+		"source index unreadable": func() struct {
+			cluster *fakeCluster
+			why     string
+		} {
+			cluster := copyOnAnotherDisk(withEntries(), withEntries())
+			delete(cluster.index, string(srcAddr))
+			return struct {
+				cluster *fakeCluster
+				why     string
+			}{cluster, "read the index of volume 7 on src:8080"}
+		}(),
+		// Only a delete in flight at the freeze can reach a frozen source; the
+		// check cannot tell it from a write the copy took, so it keeps both.
+		"the source deleted a needle the copy holds": {
+			copyOnAnotherDisk(withEntries(idxEntry{2, 392, int32(types.TombstoneFileSize)}), withEntries()), "which the source does not"},
+		"compacted before its index was read": func() struct {
+			cluster *fakeCluster
+			why     string
+		} {
+			cluster := copyOnAnotherDisk(withEntries(), withEntries())
+			cluster.indexRevision[string(dstAddr)] = 1
+			return struct {
+				cluster *fakeCluster
+				why     string
+			}{cluster, "is compacted"}
+		}(),
+		"compacted while it was checked": func() struct {
+			cluster *fakeCluster
+			why     string
+		} {
+			cluster := copyOnAnotherDisk(withEntries(), withEntries())
+			compacted := onDisk("ssd", indexStatus(withEntries()))
+			compacted.CompactionRevision = 1
+			// The rollback reads the copy's status twice before the check
+			// and once after it.
+			cluster.statusSeq[string(dstAddr)] = []*volume_server_pb.ReadVolumeFileStatusResponse{
+				cluster.status[string(dstAddr)], cluster.status[string(dstAddr)], compacted,
+			}
+			return struct {
+				cluster *fakeCluster
+				why     string
+			}{cluster, "compacted while the copy was checked"}
+		}(),
+		"needle unreadable": {copyOnAnotherDisk(withEntries(idxEntry{4, 392, 100}),
+			withEntries(idxEntry{2, 392, int32(types.TombstoneFileSize)}, idxEntry{4, 424, 100})), "read needle 4"},
+	}
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			cluster := copyOnAnotherDisk(copyStatus)
-
+			cluster := tc.cluster
 			err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
-			if !errors.Is(err, ErrSourceKeptReadonly) || !strings.Contains(err.Error(), "the copy differs from the source") {
-				t.Fatalf("expected both copies kept, got: %v", err)
+			if !errors.Is(err, ErrSourceKeptReadonly) || !strings.Contains(err.Error(), tc.why) {
+				t.Fatalf("expected both copies kept (%s), got: %v", tc.why, err)
 			}
 			calls := cluster.callList()
 			if callIndex(calls, "dst:8080 VolumeDelete") >= 0 {
@@ -434,25 +554,44 @@ func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskThatDiffers(t *testing.T) {
 	}
 }
 
-func TestLiveMoveVolumeAbortDeletesACopyOnAnotherDiskThatMatchesTheSource(t *testing.T) {
-	cluster := copyOnAnotherDisk(volumeStatus(1000, 100, 10))
-
-	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
-	if err == nil || errors.Is(err, ErrSourceKeptReadonly) {
-		t.Fatalf("expected a plain abort, got: %v", err)
+func TestLiveMoveVolumeAbortDeletesACopyOnAnotherDiskThatHoldsOnlySourceNeedles(t *testing.T) {
+	cases := map[string]*fakeCluster{
+		"matches": copyOnAnotherDisk(withEntries(), withEntries()),
+		// The delete only the copy took is undone, as before: the needle
+		// stays live on the source.
+		"took a delete": copyOnAnotherDisk(withEntries(), withEntries(idxEntry{2, 392, int32(types.TombstoneFileSize)})),
+		// The source keeps what the tail did not deliver.
+		"the tail missed a source write": copyOnAnotherDisk(withEntries(idxEntry{4, 392, 100}), withEntries()),
+		// The tail delivered a source write behind a delete the copy took, so
+		// the two hold it at different offsets.
+		"took a delete, then the tail": func() *fakeCluster {
+			cluster := copyOnAnotherDisk(withEntries(idxEntry{4, 392, 100}),
+				withEntries(idxEntry{2, 392, int32(types.TombstoneFileSize)}, idxEntry{4, 424, 100}))
+			cluster.setNeedleMeta(srcAddr, 4, 5, 9)
+			cluster.setNeedleMeta(dstAddr, 4, 5, 9)
+			return cluster
+		}(),
 	}
-	calls := cluster.callList()
-	frozen, deleted := callIndex(calls, "dst:8080 VolumeMarkReadonly"), callIndex(calls, "dst:8080 VolumeDelete")
-	if frozen < 0 || deleted < frozen {
-		t.Fatalf("expected the copy frozen before it is checked and deleted: %v", calls)
-	}
-	if fmt.Sprint(calls[len(calls)-2:]) != fmt.Sprint([]string{"dst:8080 VolumeDelete", "src:8080 VolumeMarkWritable"}) {
-		t.Fatalf("expected target cleanup then source restore, got: %v", calls)
+	for name, cluster := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
+			if err == nil || errors.Is(err, ErrSourceKeptReadonly) {
+				t.Fatalf("expected a plain abort, got: %v", err)
+			}
+			calls := cluster.callList()
+			frozen, deleted := callIndex(calls, "dst:8080 VolumeMarkReadonly"), callIndex(calls, "dst:8080 VolumeDelete")
+			if frozen < 0 || deleted < frozen {
+				t.Fatalf("expected the copy frozen before it is checked and deleted: %v", calls)
+			}
+			if fmt.Sprint(calls[len(calls)-2:]) != fmt.Sprint([]string{"dst:8080 VolumeDelete", "src:8080 VolumeMarkWritable"}) {
+				t.Fatalf("expected target cleanup then source restore, got: %v", calls)
+			}
+		})
 	}
 }
 
 func TestLiveMoveVolumeAbortKeepsAnUnreadableCopyOnAnotherDisk(t *testing.T) {
-	cluster := copyOnAnotherDisk(volumeStatus(1000, 100, 10))
+	cluster := copyOnAnotherDisk(withEntries(), withEntries())
 	cluster.statusFailures[string(dstAddr)] = 3 // none before the copy, then unreadable on both checks
 
 	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
@@ -467,7 +606,7 @@ func TestLiveMoveVolumeAbortKeepsAnUnreadableCopyOnAnotherDisk(t *testing.T) {
 func TestLiveMoveVolumeCanceledMoveKeepsACopyOnAnotherDiskThatTookWrites(t *testing.T) {
 	// A caller that froze the source itself, as volume.tier.move does, cancels
 	// the move after the copy while the copy has taken a write.
-	cluster := copyOnAnotherDisk(volumeStatus(1100, 116, 11))
+	cluster := copyOnAnotherDisk(withEntries(), withEntries(idxEntry{9, 392, 100}))
 	cluster.readonly[string(srcAddr)] = true
 	cluster.errs["dst:8080 VolumeTailReceiver"] = context.Canceled
 
@@ -489,7 +628,7 @@ func TestLiveMoveVolumeCanceledMoveKeepsACopyOnAnotherDiskThatTookWrites(t *test
 }
 
 func TestLiveMoveVolumeAbortKeepsACopyOnAnotherDiskItCannotFreeze(t *testing.T) {
-	cluster := copyOnAnotherDisk(volumeStatus(1000, 100, 10))
+	cluster := copyOnAnotherDisk(withEntries(), withEntries())
 	cluster.errs["dst:8080 VolumeMarkReadonly"] = errors.New("target unreachable")
 
 	err := cluster.mover().LiveMoveVolume(context.Background(), 7, srcAddr, dstAddr, VolumeMoveOptions{DiskType: "ssd"})
