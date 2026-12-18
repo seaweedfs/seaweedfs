@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -88,9 +89,8 @@ func (ms *MasterServer) RegisterUuids(heartbeat *master_pb.Heartbeat, rack *topo
 }
 
 // reconnectedNode returns the data node that heartbeat registers again, or nil.
-// A server restarted under another id, address, data center or rack is not one,
-// and waits for its old stream to end: volume layouts match replicas by
-// address, so the old node's cleanup would drop the new node's.
+// A server restarted under another id, address, data center or rack is not one:
+// its directories stay the old node's until that node's stream ends.
 func reconnectedNode(heartbeat *master_pb.Heartbeat, rack *topology.Rack) *topology.DataNode {
 	dn := rack.FindDataNodeById(util.GetVolumeServerId(heartbeat.Id, heartbeat.Ip, int(heartbeat.Port)))
 	if dn == nil {
@@ -339,6 +339,17 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			ms.Topo.UnRegisterDataNode(dn)
 			glog.V(0).Infof("unregister disconnected volume server %s:%d", dn.Ip, dn.Port)
 			ms.UnRegisterUuids(dn)
+
+			// Clients know locations by address, so what another node serves at
+			// this one has not gone.
+			if other := ms.Topo.LookupDataNodeByAddress(dn.ServerAddress()); other != nil {
+				message.DeletedVids = slices.DeleteFunc(message.DeletedVids, func(vid uint32) bool {
+					return !shouldBroadcastVolumeRemoval(other, needle.VolumeId(vid))
+				})
+				message.DeletedEcVids = slices.DeleteFunc(message.DeletedEcVids, func(vid uint32) bool {
+					return other.HasEcShards(needle.VolumeId(vid))
+				})
+			}
 
 			if ms.Topo.IsLeader() && (len(message.DeletedVids) > 0 || len(message.DeletedEcVids) > 0) {
 				ms.broadcastVolumeLocation(message)

@@ -431,7 +431,7 @@ func TestVolumeIndexDigestFollowsRemovedLookupEntry(t *testing.T) {
 	// lookup entry. The digest must come off the node that was actually removed.
 	rp, _ := super_block.NewReplicaPlacementFromString("000")
 	vl := topo.GetVolumeLayout("c", rp, needle.EMPTY_TTL, types.HardDriveType)
-	vl.SetVolumeUnavailable(fresh, needle.VolumeId(1))
+	vl.UnRegisterVolume(&storage.VolumeInfo{Id: 1}, fresh)
 
 	if got := topo.Lookup("c", needle.VolumeId(1)); got != nil {
 		t.Fatalf("expected the lookup entry to be gone, got %v", got)

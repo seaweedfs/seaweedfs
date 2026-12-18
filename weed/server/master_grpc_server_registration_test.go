@@ -129,8 +129,7 @@ func TestSendHeartbeatNodesSharingAnAddressKeepTheirUuids(t *testing.T) {
 	}
 }
 
-// Volume layouts match replicas by address, so the old node's cleanup would
-// take the volumes of a new node admitted at its address.
+// The directories stay the old node's until its stream ends.
 func TestSendHeartbeatRestartAsAnotherNodeWaitsForOldStream(t *testing.T) {
 	for name, change := range map[string]func(*master_pb.Heartbeat){
 		"id":          func(hb *master_pb.Heartbeat) { hb.Id = "vs-2" },
@@ -282,4 +281,44 @@ func TestSendHeartbeatRejectedUuidDoesNotCreateNode(t *testing.T) {
 	assert.False(t, errors.Is(err, io.EOF))
 	assert.False(t, ms.Topo.DataNodeExists("dc", "rack", "10.0.0.1:8080"))
 	assert.Equal(t, map[*topology.DataNode][]string{owner: {"disk-a"}}, ms.Topo.UuidMap)
+}
+
+func TestSendHeartbeatDepartedNodeLeavesVolumesServedAtItsAddress(t *testing.T) {
+	ms := newLeaderMaster()
+	ms.clientChans = make(map[string]chan *master_pb.KeepConnectedResponse)
+	_, updates := ms.addClient("", "filer", "10.0.0.9:8888")
+	rack := ms.Topo.GetOrCreateDataCenter("dc").GetOrCreateRack("rack")
+	start := func(id, uuid string, vids, ecVids []uint32) func() {
+		stop := startLiveRegistration(t, ms, &master_pb.Heartbeat{
+			Id: id, Ip: "10.0.0.1", Port: 8080, DataCenter: "dc", Rack: "rack", LocationUuids: []string{uuid},
+		})
+		var volumes []*master_pb.VolumeInformationMessage
+		for _, vid := range vids {
+			volumes = append(volumes, &master_pb.VolumeInformationMessage{Id: vid, Version: 3})
+		}
+		var shards []*master_pb.VolumeEcShardInformationMessage
+		for _, vid := range ecVids {
+			shards = append(shards, &master_pb.VolumeEcShardInformationMessage{Id: vid, EcIndexBits: 1})
+		}
+		dn := rack.FindDataNodeById(id)
+		ms.Topo.SyncDataNodeRegistration(volumes, dn)
+		ms.Topo.SyncDataNodeEcShards(shards, dn)
+		return stop
+	}
+	stopOld := start("vs-1", "disk-a", []uint32{7, 8}, []uint32{17, 18})
+	stopNew := start("vs-2", "disk-b", []uint32{7}, []uint32{17})
+	defer stopNew()
+	stopOld()
+
+	fresh := rack.FindDataNodeById("vs-2")
+	assert.Equal(t, []*topology.DataNode{fresh}, ms.Topo.Lookup("", 7))
+	assert.True(t, fresh.HasConsistentVolumeIndex())
+	assert.Empty(t, ms.Topo.Lookup("", 8))
+	select {
+	case update := <-updates:
+		assert.Equal(t, []uint32{8}, update.GetVolumeLocation().GetDeletedVids())
+		assert.Equal(t, []uint32{18}, update.GetVolumeLocation().GetDeletedEcVids())
+	default:
+		t.Fatal("clients were not told what left with the old node")
+	}
 }

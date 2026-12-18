@@ -1297,6 +1297,10 @@ func (vl *VolumeLayout) SetVolumeUnavailable(dn *DataNode, vid needle.VolumeId) 
 	defer vl.accessLock.Unlock()
 
 	if location, ok := vl.vid2location[vid]; ok {
+		if i := location.indexOf(dn); i >= 0 && location.list[i] != dn {
+			// another node serves the volume at this address now
+			return false
+		}
 		if removed := location.Remove(dn); removed != nil {
 			moveLookupOwnership(vid, removed, nil)
 			wasWritable := false
