@@ -164,9 +164,8 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 	}
 
 	// CreateLink 1.2 : update new file to hardlink mode
+	// link(2) changes the file's ctime, not its mtime
 	linkNow := time.Now()
-	oldEntry.Attributes.Mtime = linkNow.Unix()
-	oldEntry.Attributes.MtimeNs = int32(linkNow.Nanosecond())
 	oldEntry.Attributes.Ctime = linkNow.Unix()
 	oldEntry.Attributes.CtimeNs = int32(linkNow.Nanosecond())
 	request := &filer_pb.CreateEntryRequest{
@@ -234,7 +233,6 @@ func (wfs *WFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *
 				// both writes carry the file as stored now, not as first read
 				oldEntry = stored
 				oldEntry.HardLinkCounter++
-				oldEntry.Attributes.Mtime, oldEntry.Attributes.MtimeNs = linkNow.Unix(), int32(linkNow.Nanosecond())
 				oldEntry.Attributes.Ctime, oldEntry.Attributes.CtimeNs = linkNow.Unix(), int32(linkNow.Nanosecond())
 				updateOldEntryRequest.Entry = oldEntry
 				request.Entry.Attributes, request.Entry.Chunks, request.Entry.Extended = oldEntry.Attributes, oldEntry.GetChunks(), oldEntry.Extended
