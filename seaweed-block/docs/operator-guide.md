@@ -707,8 +707,9 @@ host.
    - `outcome uncertain:` (exit 3): the cleared record is in place but not yet durable, so a crash could bring the
      fault back. Run the clear again before anything else.
    - Go on only after `cleared:` or `already cleared:` (exit 0). If the clear fails or is interrupted, leave the
-     volume stopped and run it again (after a reboot if it says so). A disk error during the clear records the fault
-     again.
+     volume stopped and run it again (after a reboot if it says so). A disk error during the clear does not write a
+     new marker: before the cleared record is published the existing fault marker stays in place, and after its
+     rename the clear reports `outcome uncertain:`. Either way the volume stays refused until a clear completes.
 4. Start `blockvolume` (`systemctl start sw-blockvolume`).
 5. Check the filesystem before anything mounts the volume again, as after a crash.
    - Standalone: reconnect to the volume's configured target, then run the filesystem check on the device while it
