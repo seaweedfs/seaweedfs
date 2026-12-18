@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/treewalk"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -16,44 +19,7 @@ import (
 	"google.golang.org/grpc"
 )
 
-const (
-	metadataLogGapProbeLimit = 1024
-	logDayLayout             = "2006-01-02"
-)
-
-// oldestMetadataLogTime is the start of the oldest metadata log file the
-// filer still keeps, or zero when it keeps none.
-func oldestMetadataLogTime(ctx context.Context, client filer_pb.SeaweedFilerClient) (time.Time, error) {
-	var oldestDay string
-	err := filer_pb.SeaweedList(ctx, client, filer.SystemLogDir, "", func(entry *filer_pb.Entry, isLast bool) error {
-		if _, parseErr := time.Parse(logDayLayout, entry.Name); parseErr == nil && entry.IsDirectory && (oldestDay == "" || entry.Name < oldestDay) {
-			oldestDay = entry.Name
-		}
-		return nil
-	}, "", false, math.MaxInt32)
-	if errors.Is(err, filer_pb.ErrNotFound) || (err == nil && oldestDay == "") {
-		return time.Time{}, nil
-	}
-	if err != nil {
-		return time.Time{}, err
-	}
-	dayStart, _ := time.Parse(logDayLayout, oldestDay)
-	var oldest time.Time
-	err = filer_pb.SeaweedList(ctx, client, string(util.NewFullPath(filer.SystemLogDir, oldestDay)), "", func(entry *filer_pb.Entry, isLast bool) error {
-		hourMinute, _, _ := strings.Cut(entry.Name, ".")
-		if t, parseErr := time.Parse(logDayLayout+" 15-04", oldestDay+" "+hourMinute); parseErr == nil && (oldest.IsZero() || t.Before(oldest)) {
-			oldest = t
-		}
-		return nil
-	}, "", false, math.MaxInt32)
-	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
-		return time.Time{}, err
-	}
-	if oldest.IsZero() {
-		return dayStart, nil
-	}
-	return oldest, nil
-}
+const metadataLogGapProbeLimit = 1024
 
 // entryChangedBefore is a synced child of dir whose last change is older than
 // t, so a replay of the log from t never writes it.
@@ -86,24 +52,107 @@ func isNotSynced(p string, excludePaths []string) bool {
 		isSyncCursor(util.FullPath(p)) || isMultipartUploadDir(p+"/") || matchesExcludePath(p, excludePaths)
 }
 
+func logDays(ctx context.Context, client filer_pb.SeaweedFilerClient) ([]string, error) {
+	var days []string
+	err := filer_pb.SeaweedList(ctx, client, filer.SystemLogDir, "", func(entry *filer_pb.Entry, isLast bool) error {
+		if _, parseErr := time.Parse("2006-01-02", entry.Name); parseErr == nil && entry.IsDirectory {
+			days = append(days, entry.Name)
+		}
+		return nil
+	}, "", false, math.MaxInt32)
+	if errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, nil
+	}
+	sort.Strings(days)
+	return days, err
+}
+
+// expiredLogSpan is the first span after offsetTsNs whose log files may have
+// expired while older ones are kept, as a path TTL that shrinks or newly
+// applies leaves: the TTL of a later file has run out since the file before
+// it in the same filer's log was created. A filer's first file follows every
+// file before it, since each filer process starts a new log.
+func expiredLogSpan(ctx context.Context, client filer_pb.SeaweedFilerClient, days []string, offsetTsNs int64, now time.Time) (from, to time.Time, ttl time.Duration, err error) {
+	offset := time.Unix(0, offsetTsNs)
+	latest := offset
+	kept := map[string]time.Time{}
+	firstDay := offset.UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	for _, day := range days {
+		if day < firstDay {
+			continue
+		}
+		var files []*filer_pb.Entry
+		err = filer_pb.SeaweedList(ctx, client, filer.SystemLogDir+"/"+day, "", func(entry *filer_pb.Entry, isLast bool) error {
+			if !entry.IsDirectory && len(entry.Name) >= 5 {
+				files = append(files, entry)
+			}
+			return nil
+		}, "", false, math.MaxInt32)
+		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+			return
+		}
+		slices.SortFunc(files, func(a, b *filer_pb.Entry) int { return strings.Compare(a.Name, b.Name) })
+		for _, file := range files {
+			started, parseErr := time.Parse("2006-01-02-15-04", day+"-"+file.Name[:5])
+			if parseErr != nil {
+				continue
+			}
+			filerLog := file.Name[5:]
+			filerKept, seen := kept[filerLog]
+			if !seen {
+				filerKept = latest
+			}
+			ttl = time.Duration(file.GetAttributes().GetTtlSec()) * time.Second
+			if ttl > 0 && started.After(offset) && filerKept.Before(now.Add(-ttl)) {
+				return filerKept, now.Add(-ttl), ttl, nil
+			}
+			crtime := time.Unix(file.GetAttributes().GetCrtime(), 0)
+			if crtime.After(filerKept) {
+				filerKept = crtime
+			}
+			kept[filerLog] = filerKept
+			if crtime.After(latest) {
+				latest = crtime
+			}
+		}
+	}
+	return time.Time{}, time.Time{}, 0, nil
+}
+
 // metadataLogGap describes what a sync starting at offsetTsNs cannot replay
 // because the source no longer keeps the metadata log for it, or "".
 func metadataLogGap(ctx context.Context, client filer_pb.SeaweedFilerClient, sourcePath string, excludePaths []string, offsetTsNs int64) (string, error) {
-	logStart, err := oldestMetadataLogTime(ctx, client)
-	if err != nil || logStart.IsZero() {
+	now := time.Now()
+	logStartTsNs, err := treewalk.LogStartTsNs(ctx, client)
+	if err != nil {
 		return "", err
 	}
-	if offsetTsNs > 0 {
-		if logStart.UnixNano() <= offsetTsNs {
-			return "", nil
-		}
+	days, err := logDays(ctx, client)
+	if err != nil || len(days) == 0 {
+		return "", err
+	}
+	if logStartTsNs == 0 {
+		// every file the kept days held has expired
+		logStartTsNs = now.UnixNano()
+	}
+	logStart := time.Unix(0, logStartTsNs)
+	if offsetTsNs > 0 && logStartTsNs > offsetTsNs {
 		return "its metadata log starts at " + logStart.UTC().Format(time.RFC3339) + ", after the saved sync position " + time.Unix(0, offsetTsNs).UTC().Format(time.RFC3339) + "; changes made in between, if any, were purged and are not replicated", nil
 	}
-	entry, err := entryChangedBefore(ctx, client, sourcePath, excludePaths, logStart)
-	if err != nil || entry == nil {
+	if offsetTsNs == 0 {
+		entry, err := entryChangedBefore(ctx, client, sourcePath, excludePaths, logStart)
+		if err != nil {
+			return "", err
+		}
+		if entry != nil {
+			return "there is no saved sync position, so the sync replays its metadata log from its oldest file at " + logStart.UTC().Format(time.RFC3339) + ", but " + string(util.NewFullPath(sourcePath, entry.Name)) + " was last changed at " + entryLastChange(entry).UTC().Format(time.RFC3339) + "; entries not changed since the log was purged are not copied, so seed the target with the existing data first", nil
+		}
+	}
+	from, to, ttl, err := expiredLogSpan(ctx, client, days, max(offsetTsNs, logStartTsNs), now)
+	if err != nil || ttl == 0 {
 		return "", err
 	}
-	return "there is no saved sync position, so the sync replays its metadata log from its oldest file at " + logStart.UTC().Format(time.RFC3339) + ", but " + string(util.NewFullPath(sourcePath, entry.Name)) + " was last changed at " + entryLastChange(entry).UTC().Format(time.RFC3339) + "; entries not changed since the log was purged are not copied, so seed the target with the existing data first", nil
+	return "files in its metadata log expire after " + ttl.String() + " while older ones are kept, so changes made between " + from.UTC().Format(time.RFC3339) + " and " + to.UTC().Format(time.RFC3339) + ", if any, may have expired and are not replicated", nil
 }
 
 func warnMetadataLogGap(sourceGrpcDialOption grpc.DialOption, sourceFiler pb.ServerAddress, sourceTokenSource security.FilerTokenSource, sourcePath string, excludePaths []string, targetFiler pb.ServerAddress, offsetTsNs int64) {

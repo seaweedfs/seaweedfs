@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"time"
@@ -11,38 +12,51 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func (f *Filer) appendToFile(ctx context.Context, targetFile string, data []byte) error {
 
-	assignResult, uploadResult, err2 := f.assignAndUpload(ctx, targetFile, data)
-	if err2 != nil {
-		return err2
+	chunk, ttlSec, err := f.assignAndUpload(ctx, targetFile, data)
+	if err != nil {
+		return err
 	}
 
 	// The piece is already uploaded; commit it on a detached context so an
 	// expired shutdown deadline does not strand the chunk.
 	ctx = context.WithoutCancel(ctx)
 
-	return f.commitAppendedChunk(ctx, util.FullPath(targetFile), uploadResult.ToPbFileChunk(assignResult.Fid, 0, time.Now().UnixNano()))
+	return f.commitAppendedChunk(ctx, util.FullPath(targetFile), chunk, ttlSec)
 }
 
 // commitAppendedChunk appends an uploaded chunk to the file, releasing the
 // chunk when it cannot be committed: the flush retries with a new upload.
-func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath, chunk *filer_pb.FileChunk) error {
-	// find out existing entry
+func (f *Filer) commitAppendedChunk(ctx context.Context, fullpath util.FullPath, chunk *filer_pb.FileChunk, ttlSec int32) error {
+	// Expiry cleanup deletes by path under this lock, so it cannot remove the
+	// row this append writes after the old one expired.
+	if lt := f.EntryLockTable; lt != nil {
+		lock := lt.AcquireLock("appendToFile", fullpath, util.ExclusiveLock)
+		defer lt.ReleaseLock(fullpath, lock)
+	}
 	entry, err := f.FindEntry(ctx, fullpath)
 	if err == filer_pb.ErrNotFound {
 		entry = &Entry{
 			FullPath: fullpath,
 			Attr: Attr{
-				Crtime: time.Now(),
+				// The volume counts the chunk's TTL from its append, so the
+				// row's must not start later.
+				Crtime: time.Unix(0, chunk.ModifiedTsNs),
 				Mtime:  time.Now(),
 				Mode:   os.FileMode(0644),
 				Uid:    OS_UID,
 				Gid:    OS_GID,
+				TtlSec: ttlSec,
 			},
+		}
+		if ttlSec > 0 && entry.Crtime.Add(time.Duration(ttlSec)*time.Second).Before(time.Now()) {
+			f.DeleteUncommittedChunks(ctx, []*filer_pb.FileChunk{chunk})
+			return fmt.Errorf("%s expired before its commit", fullpath)
 		}
 	} else if err != nil {
 		f.DeleteUncommittedChunks(ctx, []*filer_pb.FileChunk{chunk})
@@ -98,7 +112,8 @@ func (f *Filer) metaLogReplicationFor(ruleReplication string) string {
 // metaLogAssignRequests lists the assigns to try, in order, for a metadata log
 // piece: the meta log collection, then the collection the log uses without
 // it, so a meta log collection that cannot grow does not stall the log.
-func (f *Filer) metaLogAssignRequests(targetFile string, size int) []*operation.VolumeAssignRequest {
+// Resolve the entry TTL here too, since the rule can change during upload.
+func (f *Filer) metaLogAssignRequests(targetFile string, size int) ([]*operation.VolumeAssignRequest, int32) {
 	diskType, rule := f.resolveMetadataLogAssignDiskType(targetFile)
 	request := &operation.VolumeAssignRequest{
 		Count:               1,
@@ -108,8 +123,18 @@ func (f *Filer) metaLogAssignRequests(targetFile string, size int) []*operation.
 		WritableVolumeCount: rule.VolumeGrowthCount,
 		ExpectedDataSize:    uint64(size),
 	}
+	var ttlSec int32
+	if rule.Ttl != "" {
+		ttl, err := needle.ReadTTL(rule.Ttl)
+		if err != nil || ttl.ToSeconds() == 0 || ttl.ToSeconds() > math.MaxInt32 {
+			glog.Warningf("ignoring invalid metadata log TTL %q for %s", rule.Ttl, targetFile)
+		} else {
+			request.Ttl = rule.Ttl
+			ttlSec = int32(ttl.ToSeconds())
+		}
+	}
 	if f.metaLogTargetCollection == "" {
-		return []*operation.VolumeAssignRequest{request}
+		return []*operation.VolumeAssignRequest{request}, ttlSec
 	}
 	request.WritableVolumeCount = f.metaLogVolumeGrowthCount
 	shared := *request
@@ -117,9 +142,9 @@ func (f *Filer) metaLogAssignRequests(targetFile string, size int) []*operation.
 	shared.Replication = util.Nvl(f.metaLogReplication, rule.Replication)
 	shared.WritableVolumeCount = rule.VolumeGrowthCount
 	if shared.Collection == request.Collection {
-		return []*operation.VolumeAssignRequest{request}
+		return []*operation.VolumeAssignRequest{request}, ttlSec
 	}
-	return []*operation.VolumeAssignRequest{request, &shared}
+	return []*operation.VolumeAssignRequest{request, &shared}, ttlSec
 }
 
 var (
@@ -153,7 +178,7 @@ func (f *Filer) assignMetaLogPiece(ctx context.Context, requests []*operation.Vo
 	return assignResult, err
 }
 
-func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []byte) (*operation.AssignResult, *operation.UploadResult, error) {
+func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []byte) (*filer_pb.FileChunk, int32, error) {
 	// Consecutive events repeat whole chunk lists, but the uploader only
 	// samples the first bytes before deciding to compress.
 	isCompressed := false
@@ -161,13 +186,27 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 		data, isCompressed = compressed, true
 	}
 
-	assignResult, err := f.assignMetaLogPiece(ctx, f.metaLogAssignRequests(targetFile, len(data)))
+	requests, ttlSec := f.metaLogAssignRequests(targetFile, len(data))
+	// Several flushes can append to the same minute file. A rule change
+	// takes effect on the next file, even when the old TTL was zero.
+	entry, err := f.FindEntry(ctx, util.FullPath(targetFile))
+	if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		return nil, 0, fmt.Errorf("find %s before log assignment: %w", targetFile, err)
+	}
+	if entry != nil && entry.TtlSec != ttlSec {
+		ttlSec = entry.TtlSec
+		for _, request := range requests {
+			request.Ttl = needle.SecondsToTTL(ttlSec)
+		}
+	}
+	assignResult, err := f.assignMetaLogPiece(ctx, requests)
 	if err != nil {
-		return nil, nil, fmt.Errorf("AssignVolume: %w", err)
+		return nil, 0, fmt.Errorf("AssignVolume: %w", err)
 	}
 	if assignResult.Error != "" {
-		return nil, nil, fmt.Errorf("AssignVolume error: %v", assignResult.Error)
+		return nil, 0, fmt.Errorf("AssignVolume error: %v", assignResult.Error)
 	}
+	assignedTsNs := time.Now().UnixNano()
 
 	// upload data
 	targetUrl := "http://" + assignResult.Url + "/" + assignResult.Fid
@@ -183,13 +222,12 @@ func (f *Filer) assignAndUpload(ctx context.Context, targetFile string, data []b
 
 	uploader, err := operation.NewUploader()
 	if err != nil {
-		return nil, nil, fmt.Errorf("upload data %s: %v", targetUrl, err)
+		return nil, 0, fmt.Errorf("upload data %s: %v", targetUrl, err)
 	}
 
 	uploadResult, err := uploader.UploadData(ctx, data, uploadOption)
 	if err != nil {
-		return nil, nil, fmt.Errorf("upload data %s: %v", targetUrl, err)
+		return nil, 0, fmt.Errorf("upload data %s: %v", targetUrl, err)
 	}
-	// println("uploaded to", targetUrl)
-	return assignResult, uploadResult, nil
+	return uploadResult.ToPbFileChunk(assignResult.Fid, 0, assignedTsNs), ttlSec, nil
 }
