@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -252,5 +253,22 @@ func TestIncrementalRenameWritesDatedVersion(t *testing.T) {
 	}
 	if n := src.lookups.Load(); n != 0 {
 		t.Fatalf("incremental rename made %d live lookups", n)
+	}
+}
+
+func TestDeleteEntryVersionRemovesShortenedLongName(t *testing.T) {
+	dst := &LocalSink{Dir: t.TempDir()}
+	entry := stampedEntry(strings.Repeat("n", 300)+".txt", 100, 10, false)
+	entry.Content = []byte("data")
+	entry.Attributes.FileSize = uint64(len(entry.Content))
+	key := filepath.Join(dst.Dir, "sub", entry.Name)
+	if err := dst.CreateEntry(key, entry, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.DeleteEntryVersion(key, entry, 200, true, nil); err != nil {
+		t.Fatalf("delete long name: %v", err)
+	}
+	if names, err := os.ReadDir(filepath.Join(dst.Dir, "sub")); err != nil || len(names) != 0 {
+		t.Fatalf("left %v, %v", names, err)
 	}
 }

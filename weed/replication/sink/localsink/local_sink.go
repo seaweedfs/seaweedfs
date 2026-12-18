@@ -121,7 +121,7 @@ func (localsink *LocalSink) deleteEntry(sourceKey string, oldEntry *filer_pb.Ent
 		return localDeleteError(key, oldEntry, err)
 	}
 	defer root.Close()
-	rel = localsink.resolveInsideDir(rel)
+	rel = util.ToShortFileName(localsink.resolveInsideDir(rel))
 	if oldEntry != nil {
 		if _, statErr := root.Lstat(rel); errors.Is(statErr, fs.ErrNotExist) {
 			return nil
