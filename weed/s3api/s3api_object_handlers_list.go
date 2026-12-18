@@ -990,6 +990,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 			} else {
 				// start next loop
 				marker = nextMarker
+				cursor.resumesOwnPass = true
 			}
 		}
 
@@ -1036,6 +1037,11 @@ type ListingCursor struct {
 	maxKeys               uint16
 	isTruncated           bool
 	prefixEndsOnDelimiter bool
+	// resumesOwnPass marks a pass that starts from the last key a completed,
+	// untruncated pass of the same page emitted. That pass already flushed every
+	// directory whose "<name>/" block sorts past the key, so the marker-candidate
+	// lookups would only find blocks it emitted; they are skipped.
+	resumesOwnPass bool
 	// hideDeletedPrefixes turns on the dirHoldsOnlyHiddenEntries probe, which only has
 	// something to find once a bucket has version history to leave behind.
 	hideDeletedPrefixes bool
@@ -1368,7 +1374,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 	// Look up candidate directory prefixes that could have their "<name>/" block
 	// sort past the marker or contain the marker, and queue them into pendingDirs.
 	// Only direct children belong here; recursion handles the rest of the marker.
-	if marker != "" {
+	if marker != "" && !cursor.resumesOwnPass {
 		markerName, _, _ := strings.Cut(marker, "/")
 		for i := 1; i <= len(markerName); i++ {
 			if i == len(markerName) || markerName[i] <= '/' {
