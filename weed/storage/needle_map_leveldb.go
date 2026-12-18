@@ -146,15 +146,15 @@ func generateLevelDbFile(dbFileName string, indexFile *os.File) (err error) {
 	if closeErr := db.Close(); err == nil {
 		err = closeErr
 	}
-	if err != nil && watermark > 0 {
-		// The index has every row, so a damaged database need not fail the load.
-		glog.Warningf("replay %s into %s: %v; rebuilding it", indexFile.Name(), dbFileName, err)
-		if err = os.RemoveAll(dbFileName); err != nil {
-			return err
-		}
-		return generateLevelDbFile(dbFileName, indexFile)
+	if err == nil {
+		return nil
 	}
-	return err
+	// The index has every row, so a damaged database need not fail the load.
+	if rmErr := os.RemoveAll(dbFileName); rmErr != nil || watermark == 0 {
+		return err
+	}
+	glog.Warningf("replay %s into %s: %v; rebuilding it", indexFile.Name(), dbFileName, err)
+	return generateLevelDbFile(dbFileName, indexFile)
 }
 
 func (m *LevelDbNeedleMap) Get(key NeedleId) (element *needle_map.NeedleValue, ok bool) {

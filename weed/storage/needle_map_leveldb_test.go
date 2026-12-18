@@ -711,6 +711,41 @@ func TestGenerateLevelDbFileRebuildsUnreadableDatabase(t *testing.T) {
 	}
 }
 
+func TestGenerateLevelDbFileDiscardsFailedRebuild(t *testing.T) {
+	for _, watermark := range []uint64{0, 1} {
+		t.Run(fmt.Sprintf("watermark %d", watermark), func(t *testing.T) {
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "1.ldb")
+			db, err := leveldb.OpenFile(dbPath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := setWatermark(db, watermark); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// write-only, so reading the rows fails
+			indexFile, err := os.OpenFile(filepath.Join(dir, "1.idx"), os.O_CREATE|os.O_WRONLY, 0644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer indexFile.Close()
+			if _, err := indexFile.Write(needle_map.ToBytes(1, types.ToOffset(1024), 100)); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := generateLevelDbFile(dbPath, indexFile); err == nil {
+				t.Fatal("rebuilt from an index it cannot read")
+			}
+			if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+				t.Fatalf("failed rebuild left behind: %v", err)
+			}
+		})
+	}
+}
+
 // A row the .idx has and the database missed must be replayed on the next open,
 // even after later writes succeeded and crossed a watermark.
 func TestLevelDbNeedleMapReplaysRowItFailedToStore(t *testing.T) {
