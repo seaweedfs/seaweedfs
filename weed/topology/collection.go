@@ -2,6 +2,7 @@ package topology
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 
@@ -18,6 +19,8 @@ type Collection struct {
 	writableChanges          *writableChanges
 	storageType2VolumeLayout *util.ConcurrentReadMap
 	growth                   growthFence
+	dropLock                 sync.RWMutex
+	dropped                  bool // layouts created from now on refuse registrations
 }
 
 func NewCollection(name string, volumeSizeLimit uint64, replicationAsMin bool) *Collection {
@@ -42,8 +45,14 @@ func (c *Collection) GetOrCreateVolumeLayout(rp *super_block.ReplicaPlacement, t
 	if diskType != types.HardDriveType {
 		keyString += string(diskType)
 	}
+	if vl, found := c.storageType2VolumeLayout.Find(keyString); found {
+		return vl.(*VolumeLayout)
+	}
+	c.dropLock.RLock()
+	defer c.dropLock.RUnlock()
 	vl := c.storageType2VolumeLayout.Get(keyString, func() interface{} {
 		layout := NewVolumeLayout(rp, ttl, diskType, c.volumeSizeLimit, c.replicationAsMin)
+		layout.dropped = c.dropped
 		layout.maxWritableVolumes = c.maxWritableVolumes
 		layout.writableChanges = c.writableChanges
 		return layout
@@ -76,6 +85,26 @@ func (c *Collection) GetAllVolumeLayouts() []*VolumeLayout {
 	return vls
 }
 
+func (c *Collection) drop() {
+	c.dropLock.Lock()
+	defer c.dropLock.Unlock()
+	c.dropped = true
+}
+
+// dropIfEmpty drops a collection without layouts, and reports whether this call
+// did.
+func (c *Collection) dropIfEmpty() bool {
+	c.dropLock.Lock()
+	defer c.dropLock.Unlock()
+
+	if c.dropped || len(c.storageType2VolumeLayout.Items()) > 0 {
+		return false
+	}
+	c.dropped = true
+	return true
+}
+
+// DeleteVolumeLayout deletes the layout unless a volume is registered in it.
 func (c *Collection) DeleteVolumeLayout(rp *super_block.ReplicaPlacement, ttl *needle.TTL, diskType types.DiskType) {
 	keyString := rp.String()
 	if ttl != nil {
@@ -84,9 +113,9 @@ func (c *Collection) DeleteVolumeLayout(rp *super_block.ReplicaPlacement, ttl *n
 	if diskType != types.HardDriveType {
 		keyString += string(diskType)
 	}
-	// Unpublish first so a racing registration re-resolves into a fresh layout.
-	if vl, found := c.storageType2VolumeLayout.Delete(keyString); found {
-		vl.(*VolumeLayout).releaseLookupOwnership()
+	// A racing registration retries until it resolves into a fresh layout.
+	if vl, found := c.storageType2VolumeLayout.Find(keyString); found && vl.(*VolumeLayout).dropIfEmpty() {
+		c.storageType2VolumeLayout.Delete(keyString)
 	}
 }
 

@@ -680,6 +680,19 @@ func (vl *VolumeLayout) isEmpty() bool {
 	return len(vl.vid2location) == 0
 }
 
+// dropIfEmpty closes an empty layout to registrations, and reports whether this
+// call did.
+func (vl *VolumeLayout) dropIfEmpty() bool {
+	vl.accessLock.Lock()
+	defer vl.accessLock.Unlock()
+
+	if vl.dropped || len(vl.vid2location) > 0 {
+		return false
+	}
+	vl.dropped = true
+	return true
+}
+
 func (vl *VolumeLayout) ListVids() (vids []needle.VolumeId) {
 	vl.accessLock.RLock()
 	defer vl.accessLock.RUnlock()
