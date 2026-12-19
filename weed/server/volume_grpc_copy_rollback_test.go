@@ -54,6 +54,26 @@ func TestLinkReplacedVolumeFilesReportsUnpreservedFile(t *testing.T) {
 	}
 }
 
+// A replica that cannot be backed up takes writes again, and those can replace
+// files. A link left over would then put the old file back.
+func TestLinkReplacedVolumeFilesLeavesNoPartialBackup(t *testing.T) {
+	idxDir, dataDir := t.TempDir(), t.TempDir()
+	idx, dat := filepath.Join(idxDir, "vol_1.idx"), filepath.Join(dataDir, "vol_1.dat")
+	for _, f := range []string{idx, dat, filepath.Join(dataDir, "copying")} {
+		if err := os.WriteFile(f, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	links, complete := linkReplacedVolumeFiles(idx, dat)
+	if complete || len(links) != 0 {
+		t.Fatalf("links=%v complete=%v", links, complete)
+	}
+	if left, err := os.ReadDir(filepath.Join(idxDir, "copying")); err != nil || len(left) != 0 {
+		t.Fatalf("left behind: %v, %v", left, err)
+	}
+}
+
 func TestRestoreReplacedVolumeFilesPutsLinksBack(t *testing.T) {
 	dir := t.TempDir()
 	dat := filepath.Join(dir, "vol_1.dat")

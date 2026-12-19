@@ -735,8 +735,8 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 // path links once: data and index can share a directory and so a basename.
 // The .vif and the .dat come last, since restoreReplacedVolumeFiles puts the
 // files back in this order and the next start finds the volume by those two.
-// It reports false when a file that exists could not be preserved — deleting
-// the replica then would leave nothing to roll back to.
+// It reports false, and leaves no link, when a file that exists could not be
+// preserved — deleting the replica then would leave nothing to roll back to.
 func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete bool) {
 	complete = true
 	seen := make(map[string]bool)
@@ -773,7 +773,13 @@ func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete 
 		}
 		links = append(links, link)
 	}
-	return links, complete
+	if !complete {
+		for _, link := range links {
+			os.Remove(link)
+		}
+		return nil, false
+	}
+	return links, true
 }
 
 // restoreReplacedVolumeFiles puts linkReplacedVolumeFiles' links back at
