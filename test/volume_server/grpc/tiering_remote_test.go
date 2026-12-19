@@ -10,6 +10,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/test/volume_server/matrix"
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestFetchAndWriteNeedleMaintenanceAndMissingVolume(t *testing.T) {
@@ -86,6 +89,62 @@ func TestFetchAndWriteNeedleInvalidRemoteConfig(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "get remote client") {
 		t.Fatalf("FetchAndWriteNeedle invalid-remote error mismatch: %v", err)
+	}
+}
+
+func TestFetchAndWriteNeedleInvalidReadRequest(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	clusterHarness := framework.StartVolumeCluster(t, matrix.P1())
+	conn, grpcClient := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress())
+	defer conn.Close()
+
+	const volumeID = uint32(89)
+	framework.AllocateVolume(t, grpcClient, volumeID, "")
+
+	location := &remote_pb.RemoteStorageLocation{Name: "it-bounds", Bucket: "b", Path: "/k"}
+	for _, tc := range []struct {
+		name     string
+		offset   int64
+		size     int64
+		location *remote_pb.RemoteStorageLocation
+	}{
+		{name: "negative_size", size: -1, location: location},
+		{name: "oversized", size: 1 << 62, location: location},
+		{name: "over_needle_limit", size: needle.MaxNeedleDataSize + 1, location: location},
+		{name: "negative_offset", offset: -1, size: 1, location: location},
+		{name: "missing_location", size: 1},
+		{name: "empty_path", size: 1, location: &remote_pb.RemoteStorageLocation{Name: "it-bounds", Bucket: "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			_, err := grpcClient.FetchAndWriteNeedle(ctx, &volume_server_pb.FetchAndWriteNeedleRequest{
+				VolumeId: volumeID,
+				NeedleId: 1,
+				Offset:   tc.offset,
+				Size:     tc.size,
+				RemoteConf: &remote_pb.RemoteConf{
+					Name:             "it-bounds",
+					Type:             "s3",
+					S3AccessKey:      "fixture",
+					S3SecretKey:      "fixture",
+					S3Region:         "us-east-1",
+					S3Endpoint:       "http://127.0.0.1:1",
+					S3ForcePathStyle: true,
+				},
+				RemoteLocation: tc.location,
+			})
+			if status.Code(err) != codes.InvalidArgument {
+				t.Errorf("FetchAndWriteNeedle = %v, want InvalidArgument", err)
+			}
+			if _, err := grpcClient.GetState(ctx, &volume_server_pb.GetStateRequest{}); err != nil {
+				t.Errorf("volume server after the request: %v", err)
+			}
+		})
 	}
 }
 

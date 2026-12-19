@@ -5580,6 +5580,21 @@ impl VolumeServer for VolumeGrpcService {
                 .ok_or_else(|| Status::not_found(format!("not found volume id {}", vid)))?;
         }
 
+        if req.offset < 0
+            || req.size < 0
+            || req.size > crate::storage::needle::needle::MAX_NEEDLE_DATA_SIZE as i64
+        {
+            return Err(Status::invalid_argument(format!(
+                "invalid read range: offset {} size {}",
+                req.offset, req.size
+            )));
+        }
+        let remote_location = req
+            .remote_location
+            .as_ref()
+            .filter(|loc| !loc.path.is_empty())
+            .ok_or_else(|| Status::invalid_argument("remote storage location is required"))?;
+
         // Get remote storage configuration
         let remote_conf = req
             .remote_conf
@@ -5612,11 +5627,6 @@ impl VolumeServer for VolumeGrpcService {
                     remote_conf.name, e,
                 ))
             })?;
-
-        let remote_location = req
-            .remote_location
-            .as_ref()
-            .ok_or_else(|| Status::invalid_argument("remote storage location is required"))?;
 
         // Read data from remote storage
         let data = client
