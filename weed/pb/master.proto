@@ -75,6 +75,9 @@ message DiskTag {
   // Physical disk descriptor, reported for every location including empty ones.
   string type = 3;
   int64 max_volume_count = 4;
+  // capacity of the filesystem holding this disk, in bytes (0 if unknown)
+  uint64 total_bytes = 6;
+  uint64 free_bytes = 7;
 }
 
 message Heartbeat {

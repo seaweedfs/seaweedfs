@@ -151,3 +151,27 @@ func TestDropUnreportedVolumesKeepsWhatTheHeartbeatReports(t *testing.T) {
 		t.Errorf("announced %v, the heartbeat reports %v, want %v", kept, inHeartbeat, want)
 	}
 }
+
+func TestCollectHeartbeatReportsBytesPerDisk(t *testing.T) {
+	store := newTestStore(t, 3)
+	for i, free := range []uint64{10, 1000, 500} {
+		store.Locations[i].diskTotalBytes.Store(1000)
+		store.Locations[i].diskFreeBytes.Store(free)
+	}
+	store.Locations[2].isDiskUnavailable.Store(true)
+
+	heartbeat := store.CollectHeartbeat()
+	if len(heartbeat.DiskTags) != 3 {
+		t.Fatalf("want a tag for each of the 3 disks, got %d", len(heartbeat.DiskTags))
+	}
+	want := []struct{ total, free uint64 }{{1000, 10}, {1000, 1000}, {0, 0}}
+	for i, tag := range heartbeat.DiskTags {
+		if tag.DiskId != uint32(i) || tag.TotalBytes != want[i].total || tag.FreeBytes != want[i].free {
+			t.Errorf("disk %d: want %d total / %d free, got %v", i, want[i].total, want[i].free, tag)
+		}
+	}
+	diskType := string(store.Locations[0].DiskType)
+	if total, free := heartbeat.DiskTotalBytes[diskType], heartbeat.DiskFreeBytes[diskType]; total != 2000 || free != 1010 {
+		t.Errorf("per type: want 2000 total / 1010 free, got %d / %d", total, free)
+	}
+}
