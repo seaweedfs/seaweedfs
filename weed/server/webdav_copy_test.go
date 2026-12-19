@@ -117,3 +117,22 @@ func TestWebDavCopyFileOverCollectionRemovesIt(t *testing.T) {
 	deletes, _, _ := fake.counts()
 	assert.Equal(t, 1, deletes)
 }
+
+// storingCopyFiler also finds no volume
+type storingCopyFiler struct{ storingFiler }
+
+func (f storingCopyFiler) LookupVolume(ctx context.Context, req *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	return copyFiler{}.LookupVolume(ctx, req)
+}
+
+// A file of a copied collection that cannot be read is not stored in part.
+func TestWebDavCopyCollectionReadFailureStoresNoPartialFile(t *testing.T) {
+	fs, fake := newCopyFS(t)
+	fake.entries["/buckets/b/dir"] = &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
+	fake.entries["/buckets/b/dir/src.bin"] = fake.entries["/buckets/b/src.bin"]
+	fs.option.Filer = startFakeWebDavFiler(t, storingCopyFiler{storingFiler{fake}})
+	rec := serveDav(davHandler(fs), "COPY", "/buckets/b/dir", map[string]string{"Destination": "http://x/buckets/b/new"})
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Contains(t, fake.entries, "/buckets/b/new")
+	assert.NotContains(t, fake.entries, "/buckets/b/new/src.bin")
+}

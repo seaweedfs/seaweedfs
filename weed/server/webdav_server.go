@@ -119,7 +119,7 @@ func (h basicAuthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // putOutcomeKey carries the putOutcome the WebDavFileSystem calls of a PUT,
-// or of a file COPY, fill
+// or of a COPY, fill
 type putOutcomeKey struct{}
 
 // putOutcome records whether the PUT replaced an existing entry (decided by
@@ -137,7 +137,7 @@ type putOutcome struct {
 	// bodyErr is what cut the request body short: webdav.Handler closes the
 	// file even then, and Close must not take the upload for a finished one
 	bodyErr error
-	// copying marks a file COPY, written like a PUT: the destination is
+	// copying marks a COPY, whose files are written like a PUT: each is
 	// stored only at Close, and a failed read of the source is its bodyErr
 	copying bool
 }
@@ -546,9 +546,11 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		// the source, so a failed read would lose it: a file is copied as a
 		// PUT replaces one, and an existing file destination stays until
 		// Close commits the copy
-		if r.Method == "COPY" && !fi.IsDir() {
+		if r.Method == "COPY" {
 			r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, &putOutcome{copying: true}))
-			next = h.moveHandler(r)
+			if !fi.IsDir() {
+				next = h.moveHandler(r)
+			}
 		}
 	}
 	next.ServeHTTP(w, r)
