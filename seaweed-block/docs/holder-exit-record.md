@@ -10,8 +10,21 @@ store-admission facts. The registry below assigns each reason to one code.
 
 Parser notices and help retain their plain multiline form in the bounded output worker; they are not embedded in the record's detail.
 
-The unit's final journal line retains `blockvolume: exiting status=... reason=...`
-and adds `record=` followed by the same JSON object. It can be read through
+The decision line `blockvolume: exiting status=... reason=...` is printed when the
+exit is decided, before the drain, and adds `record=` followed by the same JSON
+object. Once the drain has ended, or its bound fired, the unit's final journal
+line is `blockvolume: exited status=... reason=... drained=true|false after=...s`.
+A clean stop (status 0) drains for at most 25 s, below the units'
+`TimeoutStopSec=30s`; past that bound the record is rewritten as `drain_timeout`
+(status 1) and the final line says `drained=false`. The exit status is always the
+one decided; the record and both lines are best effort within their budgets, the
+same as the decision record. The rewrite and the final line add at most one
+budget each, so a timed-out clean stop exits within 27 s. One process writes its
+records in order: the rewrite starts only after the decision's write returned, so
+a late decision write cannot replace it. If that write is still blocked when the
+rewrite's budget ends, the rewrite is not written; a
+`last-exit record unavailable` line says so, best effort like every diagnostic
+line. It can be read through
 `systemctl status` or `journalctl -u sw-blockvolume@<volume>`. A tool can instead
 read the JSON file directly after the process ends. Compare its process id and
 decision time with the unit invocation being investigated: an older record is
@@ -62,7 +75,7 @@ diagnostic sentinel, not a reason assigned to any status class.
 | Code | Reasons |
 |---|---|
 | 0 | `completed`, `released`, `signal` |
-| 1 | `configfs_missing`, `frontend_geometry_failed`, `host_close_failed`, `host_open_failed`, `iscsi_start_failed`, `master_tls_failed`, `nbd_module_missing`, `nvme_rdma_listener_disabled`, `nvme_rdma_transport_unsupported`, `nvme_start_failed`, `nvmet_rdma_module_missing`, `peer_hook_failed`, `probe_config_failed`, `probe_start_failed`, `process_failed`, `profile_start_failed`, `provider_open_failed`, `rdma_bind_address_invalid`, `rdma_bind_address_unassigned`, `rdma_device_missing`, `rdma_port_conflict`, `rdma_preflight_failed`, `rdma_subsystem_conflict`, `rdma_target_permission_denied`, `rdma_target_start_failed`, `replica_floor_failed`, `replica_listener_failed`, `replication_profile_failed`, `replication_publish_failed`, `replication_store_missing`, `status_start_failed`, `storage_open_failed`, `ublk_start_failed` |
+| 1 | `configfs_missing`, `drain_timeout`, `frontend_geometry_failed`, `host_close_failed`, `host_open_failed`, `iscsi_start_failed`, `master_tls_failed`, `nbd_module_missing`, `nvme_rdma_listener_disabled`, `nvme_rdma_transport_unsupported`, `nvme_start_failed`, `nvmet_rdma_module_missing`, `peer_hook_failed`, `probe_config_failed`, `probe_start_failed`, `process_failed`, `profile_start_failed`, `provider_open_failed`, `rdma_bind_address_invalid`, `rdma_bind_address_unassigned`, `rdma_device_missing`, `rdma_port_conflict`, `rdma_preflight_failed`, `rdma_subsystem_conflict`, `rdma_target_permission_denied`, `rdma_target_start_failed`, `replica_floor_failed`, `replica_listener_failed`, `replication_profile_failed`, `replication_publish_failed`, `replication_store_missing`, `status_start_failed`, `storage_open_failed`, `ublk_start_failed` |
 | 2 | `invalid_arguments`, `invalid_logging` |
 | 74 | `durability_unknown` |
 | 75 | `assignment_timeout`, `lease_expired`, `master_too_old`, `master_unreachable`, `remote_full`, `remote_unavailable`, `revoke_ack_unconfirmed`, `startup_probe_timeout`, `store_record_unreadable`, `volume_not_listed`, `volume_record_unavailable` |

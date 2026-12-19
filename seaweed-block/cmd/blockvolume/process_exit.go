@@ -35,7 +35,16 @@ const (
 	// (about 20 s after the last renewal); attempts still running here end
 	// as an unconfirmed ACK (exit 75), as before.
 	workspaceLeaseCloseoutTimeout = 19 * time.Second
+	// A clean stop (status 0: a signal, a completed run, a released lease)
+	// drains for at most this long after its decision. It covers that
+	// drain and the lease closeout (5 s + 19 s) and stays below the units'
+	// TimeoutStopSec=30s, so the process reports its own outcome before the
+	// service manager's kill. Past it the exit is drain_timeout (status 1).
+	processStopDrainTimeout = 25 * time.Second
 )
+
+// drainTimeoutDetail is drain_timeout's cure line.
+const drainTimeoutDetail = "the stop's drain did not end within its 25 s bound; look for the last component the log shows stopping"
 
 type workspaceExit struct {
 	output string // human-readable parser output, not an exit fact
@@ -109,7 +118,7 @@ func superviseProcess(ctx context.Context, work func(*processExit) int) int {
 
 func superviseProcessFor(ctx context.Context, f flags, work func(*processExit) int) int {
 	e := newProcessExit(ctx)
-	e.observe = func(out workspaceExit) <-chan struct{} { return beginExitDiagnostics(f, out, os.Stderr) }
+	e.observe = exitRecords(f, os.Stderr, writeLastExit)
 	defer func() {
 		if e.observed != nil {
 			<-e.observed
@@ -122,7 +131,6 @@ func superviseProcessFor(ctx context.Context, f flags, work func(*processExit) i
 	case code := <-finished:
 		select {
 		case out = <-e.decision:
-			return reportWorkspaceExit(out)
 		default:
 			reason := "completed"
 			if code != 0 {
@@ -130,28 +138,61 @@ func superviseProcessFor(ctx context.Context, f flags, work func(*processExit) i
 			}
 			e.choose(workspaceExit{code: code, reason: reason})
 			out = <-e.decision
-			return out.code
 		}
+		e.exited(out, true, 0)
+		return reportWorkspaceExit(out)
 	case <-ctx.Done():
 		e.choose(workspaceExit{reason: "signal"})
 		out = <-e.decision
 	case out = <-e.decision:
 	}
+	// Every exit's drain is bounded: a clean stop's by processStopDrainTimeout,
+	// a failure's by the workspace drain timeout.
+	decided := time.Now()
+	bound := volume.WorkspaceDrainTimeout
 	if out.code == 0 {
-		<-finished
-		return 0
+		bound = processStopDrainTimeout
 	}
-	timer := time.NewTimer(volume.WorkspaceDrainTimeout)
+	timer := time.NewTimer(bound)
 	defer timer.Stop()
-	return finishWorkspaceExit(out, finished, timer.C)
+	drained := waitDrain(finished, timer.C)
+	if !drained && out.code == 0 {
+		// The record and the decision line already say status 0. The
+		// decision is not chosen again; its record is rewritten, so the
+		// record, the final line and the exit status agree.
+		if e.observed != nil {
+			<-e.observed
+		}
+		out = workspaceExit{code: 1, reason: "drain_timeout", detail: drainTimeoutDetail, facts: out.facts}
+		e.observed = e.observe(out)
+	}
+	e.exited(out, drained, time.Since(decided))
+	return reportWorkspaceExit(out)
 }
 
 func finishWorkspaceExit(out workspaceExit, finished <-chan int, deadline <-chan time.Time) int {
+	waitDrain(finished, deadline)
+	return reportWorkspaceExit(out)
+}
+
+// waitDrain reports whether the drain ended before the deadline.
+func waitDrain(finished <-chan int, deadline <-chan time.Time) bool {
 	select {
 	case <-finished:
+		return true
 	case <-deadline:
+		return false
 	}
-	return reportWorkspaceExit(out)
+}
+
+// exited prints the final line once the drain has ended or its bound fired,
+// after the decision line, so a stop that hangs after its decision does not
+// look finished in the log.
+func (e *processExit) exited(out workspaceExit, drained bool, after time.Duration) {
+	if e.observed != nil {
+		<-e.observed
+	}
+	printExitedLine(os.Stderr, out, drained, after)
 }
 
 // Reporting is owned by the outer process supervisor. A decision site only

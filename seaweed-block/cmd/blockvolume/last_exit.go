@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -62,7 +63,39 @@ var holderExitReasons = map[string]int{
 	"store_format_newer": 78, "store_lost": 78, "superseded": 78,
 	"head_fenced": 78, "layout_identity_mismatch": 78, "head_newer_version": 78,
 	"moved": 78, "deleted": 78, "geometry_refused": 78, "missing_local_root": 78,
-	"revoked": 79, "durability_unknown": 74,
+	"revoked": 79, "durability_unknown": 74, "drain_timeout": 1,
+}
+
+// exitReason is the reason the record and both exit lines name for out: a
+// clean revoke is released, and a reason not registered for its status is
+// unregistered.
+func exitReason(out workspaceExit) (string, bool) {
+	reason := out.reason
+	if out.code == 0 && reason == "revoked" {
+		reason = "released"
+	}
+	if code, ok := holderExitReasons[reason]; !ok || code != out.code {
+		return "unregistered", false
+	}
+	return reason, true
+}
+
+// printExitedLine is the final line, printed once the drain has ended or its
+// bound fired. Like the decision line it cannot hold the exit: a stderr that
+// does not drain is given up after the diagnostic budget.
+func printExitedLine(stderr io.Writer, out workspaceExit, drained bool, after time.Duration) {
+	reason, _ := exitReason(out)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fmt.Fprintf(diagnosticOutput(stderr), "blockvolume: exited status=%d reason=%s drained=%t after=%.1fs\n", out.code, reason, drained, after.Seconds())
+	}()
+	timer := time.NewTimer(exitDiagnosticBudget)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }
 
 type holderExitFacts struct {
@@ -135,6 +168,38 @@ func writeLastExit(path string, data []byte, deadline time.Time) error {
 	return os.Rename(temp.Name(), path)
 }
 
+// exitRecords publishes each exit outcome of one process: the decision and,
+// after a clean stop's drain timed out, its rewrite. Both go to one path, so
+// it is their one owner: a write starts only after the previous write
+// returned, and a write whose deadline passed while it waited is refused
+// before it reaches the file. An earlier record is therefore never published
+// after a later one; a write still blocked at the later deadline leaves the
+// later record unwritten (its failure line is best effort, like every
+// diagnostic line).
+func exitRecords(f flags, stderr io.Writer, write func(string, []byte, time.Time) error) func(workspaceExit) <-chan struct{} {
+	var mu sync.Mutex
+	var previous <-chan struct{}
+	return func(out workspaceExit) <-chan struct{} {
+		// The place in the order is taken here, when the outcome is issued,
+		// not when its writer goroutine starts.
+		mu.Lock()
+		after, mine := previous, make(chan struct{})
+		previous = mine
+		mu.Unlock()
+		sequenced := func(path string, data []byte, deadline time.Time) error {
+			defer close(mine)
+			if after != nil {
+				<-after // never past the process: the diagnostics' budget bounds the exit
+			}
+			if !time.Now().Before(deadline) {
+				return fmt.Errorf("last-exit diagnostic deadline: the previous record write had not returned")
+			}
+			return write(path, data, deadline)
+		}
+		return beginExitDiagnosticsUsing(f, out, stderr, sequenced)
+	}
+}
+
 // Both I/O workers are independent of the owner and of each other. Even an
 // uninterruptible filesystem call or a full stderr pipe cannot hold the exit.
 func beginExitDiagnostics(f flags, out workspaceExit, stderr io.Writer) <-chan struct{} {
@@ -166,16 +231,8 @@ func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, wri
 		completed := make(chan struct{})
 		go func() {
 			defer close(completed)
-			reason := out.reason
-			if out.code == 0 && reason == "revoked" {
-				reason = "released"
-			}
-			registeredCode, registered := holderExitReasons[reason]
-			invalidReason := !registered || registeredCode != out.code
-			originalReason := reason
-			if invalidReason {
-				reason = "unregistered"
-			}
+			reason, registered := exitReason(out)
+			invalidReason, originalReason := !registered, out.reason
 			facts := out.facts
 			facts.Cause = boundedExitCause(facts.Cause)
 			facts.VolumeID, facts.ReplicaID = f.volumeID, f.replicaID
@@ -232,6 +289,7 @@ func beginExitDiagnosticsUsing(f flags, out workspaceExit, stderr io.Writer, wri
 func exitWithDiagnostics(f flags, out workspaceExit) {
 	signal.Ignore(syscall.SIGPIPE)
 	<-beginExitDiagnostics(f, out, os.Stderr)
+	printExitedLine(os.Stderr, out, true, 0) // nothing was started: nothing to drain
 	os.Exit(out.code)
 }
 
