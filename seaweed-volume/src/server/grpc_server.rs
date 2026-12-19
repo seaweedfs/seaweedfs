@@ -1632,12 +1632,16 @@ impl VolumeServer for VolumeGrpcService {
     ) -> Result<Response<volume_server_pb::DeleteCollectionResponse>, Status> {
         self.check_grpc_admin_auth(&request)?;
         let collection = &request.into_inner().collection;
-        let deleted = self
-            .state
-            .store
-            .write()
-            .unwrap()
-            .delete_collection(collection);
+        let deleted = {
+            let mut store = self.state.store.write().unwrap();
+            // A failed copy would put the replica back after the delete.
+            for (vid, replaced) in &store.replaced_collections {
+                if replaced == collection {
+                    refuse_during_copy(&self.state, *vid)?;
+                }
+            }
+            store.delete_collection(collection)
+        };
         // The delta the notify path derives is the only thing that tells the
         // master these slots came free: a heartbeat carries the whole list only
         // when the master asks, and a volume grown and destroyed between two of
@@ -6222,6 +6226,9 @@ fn delete_existing_replica(
                 Status::internal(format!("failed to delete existing volume {}: {}", vid, e))
             })?;
             access = ReplicaAccess::stop_writes(&vol, &claim);
+            store
+                .replaced_collections
+                .insert(vid, vol.collection.clone());
             link_replaced_volume_files(&vol, &mut links)
         }
         None => Ok(()),
@@ -7270,6 +7277,7 @@ impl VolumeGrpcService {
                 loc.idx_directory.clone(),
                 loc.disk_type.clone(),
             );
+            store.replaced_collections.remove(&vid);
             if had_existing_volume {
                 match delete_existing_replica(&mut store, vid, vol_info) {
                     Ok((links, access)) => {
@@ -13464,6 +13472,52 @@ mod tests {
         vol.write_needle(&mut late, true, true).unwrap();
         vol.set_read_only_persist(false, true).unwrap();
         vol.set_writable(false).unwrap();
+    }
+
+    // A failed copy puts the replaced replica back, so its collection must not
+    // be reported as deleted meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_delete_collection_refuses_while_a_copy_replaces_a_replica() {
+        let vid = VolumeId(1);
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        for loc in &service.state.store.read().unwrap().locations {
+            loc.check_disk_space();
+        }
+        let delete = |collection: &str| {
+            service.delete_collection(Request::new(volume_server_pb::DeleteCollectionRequest {
+                collection: collection.to_string(),
+            }))
+        };
+        let mounted = || {
+            let store = service.state.store.read().unwrap();
+            store.find_volume(vid).is_some()
+        };
+
+        let mut client = service
+            .connect_to_copy_source(vid, &format!("127.0.0.1:1.{port}"))
+            .await
+            .unwrap();
+        let source = SourceVolumeStatus::fetch(&mut client, 1).await.unwrap();
+        let claim = VolumeCopyClaim::try_new(&service.state, vid).unwrap();
+        let req = volume_server_pb::VolumeCopyRequest {
+            volume_id: 1,
+            ..Default::default()
+        };
+        let mut dest = service
+            .plan_copy_destination(&req, vid, &source, true, 0)
+            .unwrap();
+        assert!(!mounted());
+        let err = delete("").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
+        delete("other").await.unwrap();
+
+        dest.restore_replaced_replica(&service.state, vid, "", Status::cancelled("caller left"));
+        drop(claim);
+        assert!(mounted());
+        delete("").await.unwrap();
+        assert!(!mounted());
     }
 
     // The copy waits for the write in flight under the store lock, so a commit

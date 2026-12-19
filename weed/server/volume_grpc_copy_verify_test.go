@@ -13,8 +13,10 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
@@ -448,6 +450,53 @@ func TestVolumeCopyKeepsBackupsWhenDeletingTheCopyFails(t *testing.T) {
 	}
 	if reserved := targetStore.Locations[0].ReservedSpace.Load(); reserved != 0 {
 		t.Errorf("%d bytes still reserved after the copy", reserved)
+	}
+}
+
+// A failed copy puts the replaced replica back, so its collection must not be
+// reported as deleted meanwhile.
+func TestDeleteCollectionRefusesWhileACopyReplacesAReplica(t *testing.T) {
+	const vid = needle.VolumeId(52)
+	port := serveEmptyVolume(t, vid)
+	targetStore := newVolumeCopyTestStore(t, t.TempDir())
+	if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+		needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatalf("add target volume: %v", err)
+	}
+	target := &VolumeServer{
+		store:                         targetStore,
+		grpcDialOption:                grpc.WithTransportCredentials(insecure.NewCredentials()),
+		AllowUntrustedRemoteEndpoints: true,
+	}
+	expectDelete := func(collection string, want codes.Code) {
+		t.Helper()
+		_, err := target.DeleteCollection(context.Background(), &volume_server_pb.DeleteCollectionRequest{Collection: collection})
+		if got := status.Code(err); got != want {
+			t.Errorf("delete collection %q: %v, want %v", collection, err, want)
+		}
+	}
+
+	err := target.VolumeCopy(&volume_server_pb.VolumeCopyRequest{
+		VolumeId:       uint32(vid),
+		SourceDataNode: fmt.Sprintf("127.0.0.1:%d.%d", port-10000, port),
+	}, &fakeVolumeCopyStream{onSend: func() error {
+		expectDelete("", codes.Unavailable)
+		expectDelete("other", codes.OK)
+		return errors.New("caller left")
+	}})
+	if err == nil || !strings.Contains(err.Error(), "caller left") {
+		t.Fatalf("copy: %v", err)
+	}
+	if targetStore.GetVolume(vid) == nil {
+		t.Error("the replaced replica did not go back")
+	}
+
+	for len(targetStore.DeletedVolumesChan) > 0 {
+		<-targetStore.DeletedVolumesChan
+	}
+	expectDelete("", codes.OK)
+	if targetStore.GetVolume(vid) != nil {
+		t.Error("the collection's volume is still mounted")
 	}
 }
 

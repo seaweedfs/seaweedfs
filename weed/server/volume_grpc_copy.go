@@ -38,11 +38,38 @@ const BufferSizeLimit = 1024 * 1024 * 2
 type volumeCopyGuard struct {
 	sync.Mutex
 	copying bool
+	// replacedCollection is the collection of the replica the copy replaces,
+	// which a failed copy puts back.
+	replacedCollection *string
 }
 
 func (vs *VolumeServer) volumeCopyGuard(volumeId uint32) *volumeCopyGuard {
 	guard, _ := vs.volumeCopyGuards.LoadOrStore(volumeId, &volumeCopyGuard{})
 	return guard.(*volumeCopyGuard)
+}
+
+// replaceVolume returns the mounted replica a copy is about to replace, if
+// any. Its collection cannot be deleted until the guard lets go of it.
+func (vs *VolumeServer) replaceVolume(vid needle.VolumeId, guard *volumeCopyGuard) *storage.Volume {
+	vs.replacedLock.Lock()
+	defer vs.replacedLock.Unlock()
+	replaced := vs.store.GetVolume(vid)
+	if replaced != nil {
+		guard.replacedCollection = &replaced.Collection
+	}
+	return replaced
+}
+
+// checkCollectionDeletable refuses to delete a collection while a copy could
+// still put one of its volumes back. Callers hold replacedLock.
+func (vs *VolumeServer) checkCollectionDeletable(collection string) (err error) {
+	vs.volumeCopyGuards.Range(func(vid, guard any) bool {
+		if replaced := guard.(*volumeCopyGuard).replacedCollection; replaced != nil && *replaced == collection {
+			err = status.Errorf(codes.Unavailable, "volume %d is being copied", vid)
+		}
+		return err == nil
+	})
+	return err
 }
 
 // volumeLoadGuard is the storage-layer hook for volume loads: a vid with a
@@ -90,6 +117,9 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 	guard.copying = true
 	guard.Unlock()
 	defer func() {
+		vs.replacedLock.Lock()
+		guard.replacedCollection = nil
+		vs.replacedLock.Unlock()
 		guard.Lock()
 		guard.copying = false
 		guard.Unlock()
@@ -515,7 +545,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 
 	// A replica that mounted mid-copy must leave before the swap too, so check
 	// the store again rather than the stale pre-copy snapshot.
-	if replaced := vs.store.GetVolume(needle.VolumeId(req.VolumeId)); replaced != nil {
+	if replaced := vs.replaceVolume(needle.VolumeId(req.VolumeId), guard); replaced != nil {
 		glog.V(0).Infof("volume %d already exists. deleting before copying from %s...", req.VolumeId, req.SourceDataNode)
 		// A commit between two of the links would back up a .dat and an .idx
 		// that do not belong together.

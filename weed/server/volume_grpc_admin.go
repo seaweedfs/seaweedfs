@@ -84,6 +84,12 @@ func (vs *VolumeServer) DeleteCollection(ctx context.Context, req *volume_server
 		return resp, err
 	}
 
+	vs.replacedLock.RLock()
+	defer vs.replacedLock.RUnlock()
+	if err := vs.checkCollectionDeletable(req.Collection); err != nil {
+		return resp, err
+	}
+
 	err := vs.store.DeleteCollection(req.Collection)
 
 	if err != nil {
