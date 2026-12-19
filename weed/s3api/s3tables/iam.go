@@ -89,6 +89,9 @@ func (h *S3TablesHandler) iamGrantFor(r *http.Request) iamGrant {
 		return nil
 	}
 	return func(action, resource string, ctx *PolicyContext) bool {
+		if !withinActionBoundary(action, ctx) {
+			return false
+		}
 		allowed, err := h.authorizeIAMAction(r, policyNames, action, nil, ctx, resource)
 		return err == nil && allowed
 	}
@@ -108,6 +111,16 @@ func (h *S3TablesHandler) defaultAllowFor(r *http.Request) bool {
 	// The Manager path forwards only the identity name, so a name alone (no
 	// identity object) still counts as an authenticated principal.
 	return s3_constants.GetIdentityFromContext(r) == nil && s3_constants.GetIdentityNameFromContext(r) == ""
+}
+
+// actionBoundaryFor returns the actions a restricted service account key is
+// limited to, or nil when no limit applies: any other identity, and trusted
+// tooling acting after its caller was authorized.
+func (h *S3TablesHandler) actionBoundaryFor(r *http.Request) []string {
+	if h.trusted {
+		return nil
+	}
+	return identityActionList(r, "permissionBoundary")
 }
 
 func isAnonymousIdentity(r *http.Request) bool {
