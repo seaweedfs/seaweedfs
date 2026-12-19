@@ -324,6 +324,46 @@ func TestHeartbeatDoesNotAnnounceARemovedVolume(t *testing.T) {
 	}
 }
 
+// With both queued, the order they are picked in is random, so several servers
+// are tried.
+func TestHeartbeatSendsARemovalBeforeTheReplacement(t *testing.T) {
+	const replaced = needle.VolumeId(73)
+	for i := 0; i < 10; i++ {
+		leader := &fakeHeartbeatMaster{heartbeats: make(chan *master_pb.Heartbeat, 8)}
+		leaderAddr := startFakeMasterServerForLeaderLookup(t, leader)
+
+		vs := newHeartbeatTestVolumeServer(t)
+		vs.store.Locations[0].MaxVolumeCount = 10
+		vs.store.Locations[0].AvailableSpace.Store(^uint64(0))
+		addVolume := func() {
+			if err := vs.store.AddVolume(replaced, "", storage.NeedleMapInMemory, "000", "", 0,
+				needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+				t.Fatalf("add volume %d: %v", replaced, err)
+			}
+		}
+		addVolume()
+		if err := vs.store.DeleteVolume(replaced, false, false, false); err != nil {
+			t.Fatalf("delete volume %d: %v", replaced, err)
+		}
+		addVolume()
+		startHeartbeat(t, vs, leaderAddr)
+
+		var sawRemoval, sawReplacement bool
+		for !sawReplacement {
+			select {
+			case hb := <-leader.heartbeats:
+				sawRemoval = sawRemoval || len(hb.DeletedVolumes) > 0
+				sawReplacement = len(hb.NewVolumes) > 0
+			case <-time.After(5 * time.Second):
+				t.Fatalf("replacement volume %d was not announced", replaced)
+			}
+		}
+		if !sawRemoval {
+			t.Fatalf("replacement volume %d was announced before the removal", replaced)
+		}
+	}
+}
+
 // duplicateUUIDMaster answers every heartbeat the way a leader holding a stale
 // registration does: a duplicate-uuid response and nothing else.
 type duplicateUUIDMaster struct {
