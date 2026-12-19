@@ -6293,6 +6293,7 @@ impl Drop for ReplacedCollection {
 struct ReplicaAccess {
     /// The disk the replica was mounted from.
     loc_idx: usize,
+    separate_index: bool,
     no_write_or_delete: bool,
     no_write_can_delete: bool,
     unavailable: Option<String>,
@@ -6312,6 +6313,7 @@ impl ReplicaAccess {
         let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
         let access = Self {
             loc_idx,
+            separate_index: vol.file_name(".idx") != format!("{}.idx", vol.data_file_name()),
             no_write_or_delete: vol.is_no_write_or_delete(),
             no_write_can_delete: vol.is_no_write_can_delete(),
             unavailable: match vol.unavailable_error() {
@@ -6801,7 +6803,11 @@ impl CopyDestination {
             .sort_by_key(|(_, base)| restore_rank(base));
         // An .idx in a separate directory does not tell which disk its volume
         // is on, so there a failure counts for all of them.
-        let separate_index = self.data_base_name != self.idx_base_name;
+        let separate_index = self.data_base_name != self.idx_base_name
+            || self
+                .replaced_access
+                .as_ref()
+                .is_some_and(|access| access.separate_index);
         let volume_of = |base: &str| {
             let path = std::path::Path::new(base).with_extension("");
             match path.file_name() {
@@ -14049,6 +14055,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    // The copy may pick a disk that keeps its index beside the data, unlike the
+    // disk of the replica.
+    #[test]
+    fn test_restore_keeps_a_replica_without_its_separate_index_away() {
+        let vid = VolumeId(1);
+        let (mut store, data_tmp, idx_tmp) = make_split_dir_store();
+        let mut links = Vec::new();
+        let access = {
+            let (_, vol) = store.find_volume(vid).unwrap();
+            let claim = vol.claim_compaction().unwrap();
+            link_replaced_volume_files(&vol, &mut links).unwrap();
+            ReplicaAccess::stop_writes(0, &vol, &claim)
+        };
+        delete_replica_keep_remote(&mut store, vid).unwrap();
+        std::fs::remove_file(idx_tmp.path().join("copying").join("replaced_1.idx")).unwrap();
+
+        let disk = TempDir::new().unwrap();
+        let base = disk.path().join("1").to_str().unwrap().to_string();
+        let mut dest = CopyDestination {
+            data_base_name: base.clone(),
+            idx_base_name: base,
+            has_remote_dat: false,
+            loc_idx: 0,
+            reserved_space: std::sync::atomic::AtomicU64::new(0),
+            displaced_files: links,
+            replaced_access: Some(access),
+        };
+        dest.restore_displaced_files();
+        assert!(!data_tmp.path().join("1.dat").exists());
+        let copying = data_tmp.path().join("copying");
+        assert!(copying.join("replaced_1.dat").exists());
     }
 
     #[cfg(unix)]
