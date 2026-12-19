@@ -282,7 +282,7 @@ func TestVolumeCopyPutsReplicaBackWhenItsDeleteFails(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { os.Chmod(idxDir, 0755) })
-			err := copyVolume(targetStore, vid, port)
+			err := copyVolume(targetStore, vid, port, &fakeVolumeCopyStream{})
 			if err == nil || !strings.Contains(err.Error(), "failed to delete existing volume") {
 				t.Fatalf("a replica that cannot be deleted must refuse the copy, got: %v", err)
 			}
@@ -337,7 +337,7 @@ func serveEmptyVolume(t *testing.T, vid needle.VolumeId) int {
 	})
 }
 
-func copyVolume(targetStore *storage.Store, vid needle.VolumeId, port int) error {
+func copyVolume(targetStore *storage.Store, vid needle.VolumeId, port int, stream *fakeVolumeCopyStream) error {
 	target := &VolumeServer{
 		store:                         targetStore,
 		grpcDialOption:                grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -346,7 +346,70 @@ func copyVolume(targetStore *storage.Store, vid needle.VolumeId, port int) error
 	return target.VolumeCopy(&volume_server_pb.VolumeCopyRequest{
 		VolumeId:       uint32(vid),
 		SourceDataNode: fmt.Sprintf("127.0.0.1:%d.%d", port-10000, port),
-	}, &fakeVolumeCopyStream{})
+	}, stream)
+}
+
+// A caller that leaves once the copy is mounted has it deleted again. A delete
+// that fails partway breaks the copy, and the backups are all that is left.
+func TestVolumeCopyKeepsBackupsWhenDeletingTheCopyFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	const vid = needle.VolumeId(50)
+	dataDir, idxDir := t.TempDir(), t.TempDir()
+	targetStore := newVolumeCopyTestStoreOnDisks(t, idxDir, dataDir)
+	if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+		needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatalf("add target volume: %v", err)
+	}
+	written := &needle.Needle{Id: 11, Cookie: 0x3344, Data: []byte("replica"), Checksum: needle.NewCRC([]byte("replica"))}
+	if _, err := targetStore.WriteVolumeNeedle(vid, written, true, false); err != nil {
+		t.Fatalf("write to the replica: %v", err)
+	}
+	earlier := filepath.Join(dataDir, "copying", "replaced_50.dat")
+	if err := os.MkdirAll(filepath.Dir(earlier), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(earlier, []byte("earlier"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	readFile := func(name string) string {
+		t.Helper()
+		content, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(content)
+	}
+	dat := readFile(filepath.Join(dataDir, "50.dat"))
+	idx := readFile(filepath.Join(idxDir, "50.idx"))
+
+	t.Cleanup(func() { os.Chmod(idxDir, 0755) })
+	err := copyVolume(targetStore, vid, serveEmptyVolume(t, vid), &fakeVolumeCopyStream{onSend: func() error {
+		if targetStore.GetVolume(vid) == nil {
+			t.Error("the copy must be mounted by now")
+		}
+		return errors.Join(errors.New("caller left"), os.Chmod(idxDir, 0555))
+	}})
+	idxBackup := filepath.Join(idxDir, "copying", "replaced_50.idx")
+	if err == nil || !strings.Contains(err.Error(), "caller left") || !strings.Contains(err.Error(), idxBackup) {
+		t.Fatalf("the error must name the file that could not go back, got: %v", err)
+	}
+	if targetStore.GetVolume(vid) != nil {
+		t.Error("the broken copy is still mounted")
+	}
+	if readFile(filepath.Join(dataDir, "50.dat")) != dat {
+		t.Error("the replica's .dat did not go back")
+	}
+	if readFile(idxBackup) != idx {
+		t.Error("the backup of the replica's .idx changed")
+	}
+	if readFile(earlier) != "earlier" {
+		t.Error("the earlier backup changed")
+	}
+	if reserved := targetStore.Locations[0].ReservedSpace.Load(); reserved != 0 {
+		t.Errorf("%d bytes still reserved after the copy", reserved)
+	}
 }
 
 func TestVolumeCopyRemovesBackupsOnEveryDisk(t *testing.T) {
@@ -381,7 +444,7 @@ func TestVolumeCopyRemovesBackupsOnEveryDisk(t *testing.T) {
 				}
 			}
 
-			if err := copyVolume(targetStore, vid, serveEmptyVolume(t, vid)); err != nil {
+			if err := copyVolume(targetStore, vid, serveEmptyVolume(t, vid), &fakeVolumeCopyStream{}); err != nil {
 				t.Fatalf("VolumeCopy: %v", err)
 			}
 			for _, dir := range dirs {
@@ -414,7 +477,7 @@ func TestVolumeCopyDropsUnavailableMarkerOfUnmountedReplica(t *testing.T) {
 	if err := os.WriteFile(marker, []byte("unverified"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := copyVolume(targetStore, vid, serveEmptyVolume(t, vid)); err != nil {
+	if err := copyVolume(targetStore, vid, serveEmptyVolume(t, vid), &fakeVolumeCopyStream{}); err != nil {
 		t.Fatalf("VolumeCopy: %v", err)
 	}
 	if err := targetStore.GetVolume(vid).UnavailableError(); err != nil {
@@ -490,19 +553,25 @@ func TestVolumeCopyOfTieredVolumeReplacesReplicaOnLowDisk(t *testing.T) {
 	})
 }
 
-// fakeVolumeCopyStream is a no-op VolumeServer_VolumeCopyServer; VolumeCopy
-// errors out before sending anything in this test.
+// fakeVolumeCopyStream is a VolumeServer_VolumeCopyServer that drops what it
+// is sent, or hands it to onSend.
 type fakeVolumeCopyStream struct {
 	grpc.ServerStream
+	onSend func() error
 }
 
-func (s *fakeVolumeCopyStream) Send(*volume_server_pb.VolumeCopyResponse) error { return nil }
-func (s *fakeVolumeCopyStream) Context() context.Context                        { return context.Background() }
-func (s *fakeVolumeCopyStream) SetHeader(metadata.MD) error                     { return nil }
-func (s *fakeVolumeCopyStream) SendHeader(metadata.MD) error                    { return nil }
-func (s *fakeVolumeCopyStream) SetTrailer(metadata.MD)                          {}
-func (s *fakeVolumeCopyStream) SendMsg(any) error                               { return nil }
-func (s *fakeVolumeCopyStream) RecvMsg(any) error                               { return nil }
+func (s *fakeVolumeCopyStream) Send(*volume_server_pb.VolumeCopyResponse) error {
+	if s.onSend != nil {
+		return s.onSend()
+	}
+	return nil
+}
+func (s *fakeVolumeCopyStream) Context() context.Context     { return context.Background() }
+func (s *fakeVolumeCopyStream) SetHeader(metadata.MD) error  { return nil }
+func (s *fakeVolumeCopyStream) SendHeader(metadata.MD) error { return nil }
+func (s *fakeVolumeCopyStream) SetTrailer(metadata.MD)       {}
+func (s *fakeVolumeCopyStream) SendMsg(any) error            { return nil }
+func (s *fakeVolumeCopyStream) RecvMsg(any) error            { return nil }
 
 // TestVolumeCopy_KeepsExistingReplicaWhenSourceUnreachable verifies the
 // verify-before-destroy invariant: a pre-existing healthy local replica must

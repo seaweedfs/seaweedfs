@@ -2509,8 +2509,9 @@ impl VolumeServer for VolumeGrpcService {
             let mut mounted = false;
             match job.run(&mut client, &mut mounted).await {
                 Ok(()) => {
+                    job.dest.drop_displaced_files();
                     job.dest
-                        .drop_displaced_files(&job.state.store.read().unwrap());
+                        .drop_earlier_backups(&job.state.store.read().unwrap());
                     job.dest
                         .commit_reservation(&job.state.store.read().unwrap());
                 }
@@ -6265,6 +6266,22 @@ fn remount_replaced_replica(
     marked
 }
 
+/// A delete that fails partway leaves the replica closed but registered. Takes
+/// such a replica out of the store and returns its collection; one that
+/// refused the delete is still open and stays.
+fn unmount_closed_replica(
+    store: &mut crate::storage::store::Store,
+    vid: VolumeId,
+) -> Option<String> {
+    let collection = store.find_volume(vid).and_then(|(_, vol)| {
+        (!vol.is_compacting() && !vol.has_data_backend()).then(|| vol.collection.clone())
+    })?;
+    if let Err(e) = store.unmount_volume(vid) {
+        tracing::warn!("unmount volume {} after its failed delete: {}", vid, e);
+    }
+    Some(collection)
+}
+
 /// A delete that fails has closed the replica, and may have removed some of
 /// its files: put those back and mount it again. A refused delete leaves the
 /// replica open, so only the links go.
@@ -6275,18 +6292,12 @@ fn keep_existing_replica(
     no_write: (bool, bool),
     err: Status,
 ) -> Status {
-    let closed_collection = store.find_volume(vid).and_then(|(_, vol)| {
-        (!vol.is_compacting() && !vol.has_data_backend()).then(|| vol.collection.clone())
-    });
-    let Some(collection) = closed_collection else {
+    let Some(collection) = unmount_closed_replica(store, vid) else {
         for (link, _) in links {
             let _ = std::fs::remove_file(link);
         }
         return err;
     };
-    if let Err(e) = store.unmount_volume(vid) {
-        tracing::warn!("unmount volume {} after its failed delete: {}", vid, e);
-    }
     let mut unrestored = Vec::new();
     for (link, path) in links {
         // A file still there is the one the link was made from.
@@ -6635,13 +6646,16 @@ impl CopyDestination {
         }
     }
 
-    /// The copy landed: the files it replaced are gone for good, and so are
-    /// the backups that earlier failed copies of this volume kept, on
-    /// whichever disk they are.
-    fn drop_displaced_files(&mut self, store: &crate::storage::store::Store) {
+    /// The copy stays: the files it replaced are gone for good.
+    fn drop_displaced_files(&mut self) {
         for (backup, _) in self.displaced_files.drain(..) {
             remove_replaced_backup(std::path::Path::new(&backup));
         }
+    }
+
+    /// The copy landed, so the backups that earlier failed copies of this
+    /// volume kept are obsolete, on whichever disk they are.
+    fn drop_earlier_backups(&self, store: &crate::storage::store::Store) {
         let volume_name = std::path::Path::new(&self.data_base_name)
             .file_name()
             .unwrap_or_default()
@@ -7585,9 +7599,7 @@ impl VolumeCopyJob {
         if mounted {
             let mut store = state.store.write().unwrap();
             match delete_replica_keep_remote(&mut store, vid) {
-                Ok(()) => {
-                    state.volume_state_notify.notify_one();
-                }
+                Ok(()) => {}
                 Err(e) => {
                     tracing::warn!(
                         "volume {} copy cleanup could not delete the mounted replica: {}",
@@ -7595,17 +7607,19 @@ impl VolumeCopyJob {
                         e
                     );
                     // A refused delete (e.g. the volume is compacting)
-                    // leaves it registered; unlinking its files now would
-                    // strand a live replica.
+                    // leaves it open; unlinking its files now would strand
+                    // a live replica. One that failed partway broke the
+                    // copy, so the replaced replica goes back.
+                    unmount_closed_replica(&mut store, vid);
                     keep_files = store.find_volume(vid).is_some();
                 }
             }
+            state.volume_state_notify.notify_one();
         }
         if keep_files {
             // The mounted copy's files stay; the replica it displaced is
             // replaced for good.
-            self.dest
-                .drop_displaced_files(&state.store.read().unwrap());
+            self.dest.drop_displaced_files();
         } else {
             if let Err(e) = self.dest.remove_partial_files() {
                 tracing::warn!(
@@ -13334,6 +13348,101 @@ mod tests {
         assert!(store.find_volume(vid).is_none());
     }
 
+    // A caller that leaves once the copy is mounted has it deleted again. A
+    // refused delete leaves a live copy; one that fails partway breaks it, and
+    // the backups are all that is left.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_failed_delete_of_a_mounted_copy_keeps_backups() {
+        if is_root() {
+            return;
+        }
+        let vid = VolumeId(1);
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+        let source_data_node = format!("127.0.0.1:1.{port}");
+
+        for refused in [false, true] {
+            let (service, _tmp) = make_local_service_with_volume("", None);
+            let (mut store, data_tmp, idx_tmp) = make_split_dir_store();
+            let data_copying = data_tmp.path().join("copying");
+            let idx_copying = idx_tmp.path().join("copying");
+            std::fs::create_dir_all(&data_copying).unwrap();
+            std::fs::write(data_copying.join("replaced_1.dat"), b"earlier").unwrap();
+            let replica_dat = std::fs::read(data_tmp.path().join("1.dat")).unwrap();
+
+            let mut client = service
+                .connect_to_copy_source(vid, &source_data_node)
+                .await
+                .unwrap();
+            let source = SourceVolumeStatus::fetch(&mut client, 1).await.unwrap();
+            let (links, no_write) = delete_existing_replica(&mut store, vid, &source).unwrap();
+            store
+                .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            let claim = refused.then(|| {
+                let (_, copied) = store.find_volume(vid).unwrap();
+                copied.claim_compaction().unwrap()
+            });
+            *service.state.store.write().unwrap() = store;
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let mut job = VolumeCopyJob {
+                state: service.state.clone(),
+                req: volume_server_pb::VolumeCopyRequest {
+                    volume_id: 1,
+                    source_data_node: source_data_node.clone(),
+                    ..Default::default()
+                },
+                vid,
+                source,
+                source_status_before: None,
+                dest: CopyDestination {
+                    data_base_name: data_tmp.path().join("1").to_str().unwrap().to_string(),
+                    idx_base_name: idx_tmp.path().join("1").to_str().unwrap().to_string(),
+                    disk_type: DiskType::HardDrive,
+                    has_remote_dat: false,
+                    loc_idx: 0,
+                    reserved_space: std::sync::atomic::AtomicU64::new(0),
+                    displaced_files: links,
+                    replaced_no_write: Some(no_write),
+                },
+                preallocate_size: 0,
+                tx,
+                _copy_claim: VolumeCopyClaim::try_new(&service.state, vid).unwrap(),
+            };
+            set_mode(idx_tmp.path(), 0o555);
+            job.cleanup_failed_copy(Status::cancelled("caller left"), true)
+                .await;
+            set_mode(idx_tmp.path(), 0o755);
+            drop(claim);
+
+            let err = rx.recv().await.unwrap().unwrap_err();
+            assert!(err.message().starts_with("caller left"), "{err:?}");
+            let store = service.state.store.read().unwrap();
+            assert_eq!(store.find_volume(vid).is_some(), refused);
+            let idx_backups = sorted_dir_names(idx_copying.to_str().unwrap());
+            if refused {
+                assert!(idx_backups.is_empty(), "{idx_backups:?}");
+            } else {
+                assert_eq!(idx_backups, ["replaced_1.idx"]);
+                assert!(err.message().contains("replaced_1.idx"), "{err:?}");
+                assert_eq!(
+                    std::fs::read(data_tmp.path().join("1.dat")).unwrap(),
+                    replica_dat
+                );
+            }
+            assert_eq!(
+                sorted_dir_names(data_copying.to_str().unwrap()),
+                ["replaced_1.dat"]
+            );
+            assert_eq!(
+                std::fs::read(data_copying.join("replaced_1.dat")).unwrap(),
+                b"earlier"
+            );
+        }
+    }
+
     // A replica with a file missing must not be mounted: the next copy would
     // take the rest for a replica. The error names the files that were kept.
     #[tokio::test]
@@ -13445,7 +13554,8 @@ mod tests {
         assert_eq!(earlier(), b"earlier");
 
         dest.displace_existing_files().unwrap();
-        dest.drop_displaced_files(&store);
+        dest.drop_displaced_files();
+        dest.drop_earlier_backups(&store);
         assert_eq!(sorted_dir_names(copying.to_str().unwrap()), others);
         assert!(sorted_dir_names(other_copying.to_str().unwrap()).is_empty());
     }
@@ -13474,7 +13584,8 @@ mod tests {
         dest.displace_existing_files().unwrap();
         let copying = tmp.path().join("copying");
         set_mode(&copying, 0o300);
-        dest.drop_displaced_files(&store);
+        dest.drop_displaced_files();
+        dest.drop_earlier_backups(&store);
         set_mode(&copying, 0o755);
         assert!(sorted_dir_names(copying.to_str().unwrap()).is_empty());
     }

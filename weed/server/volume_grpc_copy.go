@@ -370,9 +370,17 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 				// the same cloud-tier object the source still references.
 				if delErr := vs.store.DeleteVolume(needle.VolumeId(req.VolumeId), false, false, true); delErr != nil {
 					glog.Warningf("discard mounted copy of volume %d: %v", req.VolumeId, delErr)
-					// A refused delete leaves it registered; unlinking its
-					// files now would strand a live replica.
-					keepFiles = vs.store.GetVolume(needle.VolumeId(req.VolumeId)) != nil
+					if copied, found := copyLocation.FindVolume(needle.VolumeId(req.VolumeId)); found {
+						// A refused delete leaves it open; unlinking its files
+						// now would strand a live replica. One that failed
+						// partway broke the copy, so the replaced replica goes
+						// back.
+						if datSize, _, _ := copied.FileStat(); datSize > 0 {
+							keepFiles = true
+						} else if unmountErr := vs.store.UnmountVolume(needle.VolumeId(req.VolumeId), copied); unmountErr != nil {
+							glog.Warningf("unmount volume %d after its failed delete: %v", req.VolumeId, unmountErr)
+						}
+					}
 				}
 			}
 			os.Remove(stagedIdxFileName)
