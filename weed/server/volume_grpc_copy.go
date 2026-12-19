@@ -517,6 +517,13 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 	// the store again rather than the stale pre-copy snapshot.
 	if replaced := vs.store.GetVolume(needle.VolumeId(req.VolumeId)); replaced != nil {
 		glog.V(0).Infof("volume %d already exists. deleting before copying from %s...", req.VolumeId, req.SourceDataNode)
+		// A commit between two of the links would back up a .dat and an .idx
+		// that do not belong together.
+		releaseCompaction, claimErr := replaced.ClaimCompaction()
+		if claimErr != nil {
+			err = fmt.Errorf("failed to delete existing volume %d: %v", req.VolumeId, claimErr)
+			return err
+		}
 		replacedNoWriteOrDelete, replacedNoWriteCanDelete, replacedUnavailable, replacedUnavailableReason = replaced.StopWrites()
 		// Hard-link the outgoing replica's files into copying/ first: the
 		// inodes survive the delete, so a failed swap can put the previous
@@ -531,8 +538,9 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			replaced.DataFileName()+".idx",
 			replaced.FileName(".unavailable"),
 		)
+		releaseCompaction()
 		if !backupComplete {
-			replaced.SetNoWriteOrDelete(replacedNoWriteOrDelete)
+			replaced.ResumeWrites()
 			err = fmt.Errorf("preserve files of existing volume %d for rollback", req.VolumeId)
 			return err
 		}
@@ -542,7 +550,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			err = fmt.Errorf("failed to delete existing volume %d: %v", req.VolumeId, delErr)
 			if datSize, _, _ := replaced.FileStat(); datSize > 0 {
 				// Refused before any file went: the replica stays open.
-				replaced.SetNoWriteOrDelete(replacedNoWriteOrDelete)
+				replaced.ResumeWrites()
 				for _, link := range replacedLinks {
 					os.Remove(link)
 				}

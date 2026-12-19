@@ -6219,9 +6219,12 @@ fn delete_existing_replica(
     let mut access = ReplicaAccess::default();
     let linked = match store.find_volume(vid) {
         Some((_, vol)) => {
-            access = ReplicaAccess::stop_writes(&vol).map_err(|e| {
+            // A commit between two of the links would back up a .dat and an
+            // .idx that do not belong together.
+            let claim = vol.claim_compaction().map_err(|e| {
                 Status::internal(format!("failed to delete existing volume {}: {}", vid, e))
             })?;
+            access = ReplicaAccess::stop_writes(&vol, &claim);
             link_replaced_volume_files(&vol, &mut links)
         }
         None => Ok(()),
@@ -6254,15 +6257,14 @@ struct ReplicaAccess {
 }
 
 impl ReplicaAccess {
-    /// Refuses writes and deletes from here on, and returns what the volume
-    /// refused before. It waits for the write in flight: one whose fsync fails
-    /// can still make the volume unavailable. The caller holds the store write
-    /// lock, so this claims the volume first, as destroy does, to refuse a
-    /// compaction commit instead of waiting it out.
+    /// Stops writes and deletes, and returns what the volume refused before.
+    /// It waits for the write in flight: one whose fsync fails can still make
+    /// the volume unavailable. Callers hold the claim, so that is never a
+    /// compaction commit.
     fn stop_writes(
         vol: &crate::storage::volume::Volume,
-    ) -> Result<Self, crate::storage::volume::VolumeError> {
-        let _claim = vol.claim_compaction()?;
+        _claim: &crate::storage::volume::CompactionClaim,
+    ) -> Self {
         let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
         let access = Self {
             no_write_or_delete: vol.is_no_write_or_delete(),
@@ -6272,8 +6274,8 @@ impl ReplicaAccess {
                 _ => None,
             },
         };
-        vol.set_no_write_or_delete(true);
-        Ok(access)
+        vol.stop_writes();
+        access
     }
 }
 
@@ -6337,7 +6339,7 @@ fn keep_existing_replica(
             let _ = std::fs::remove_file(link);
         }
         if let Some((_, vol)) = store.find_volume(vid) {
-            vol.set_no_write_or_delete(access.no_write_or_delete);
+            vol.resume_writes();
         }
         return err;
     };
@@ -13422,7 +13424,10 @@ mod tests {
         std::thread::scope(|s| {
             let sync_guard = vol.data_file_sync_lock().lock().unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
-            s.spawn(move || tx.send(ReplicaAccess::stop_writes(vol).unwrap()));
+            s.spawn(move || {
+                let claim = vol.claim_compaction().unwrap();
+                tx.send(ReplicaAccess::stop_writes(vol, &claim))
+            });
             assert!(
                 rx.recv_timeout(std::time::Duration::from_millis(100))
                     .is_err(),
@@ -13447,11 +13452,43 @@ mod tests {
             "a delete after the read can still make the volume unavailable"
         );
 
-        let _claim = vol.claim_compaction().unwrap();
+        vol.set_no_write_or_delete(true);
+        vol.resume_writes();
         assert!(
-            ReplicaAccess::stop_writes(vol).is_err(),
-            "a commit must be refused, not waited out"
+            vol.write_needle(&mut late, true, false).is_err(),
+            "a read-only mark set while the writes were stopped stays"
         );
+        vol.set_no_write_or_delete(false);
+        vol.write_needle(&mut late, true, true).unwrap();
+    }
+
+    // The copy waits for the write in flight under the store lock, so a commit
+    // must be refused there, not waited out.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_copy_refuses_a_replica_being_compacted() {
+        let vid = VolumeId(1);
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+        let (dest_service, _tmp) = make_local_service_with_volume("", None);
+        let (store, data_tmp, _idx_tmp) = make_split_dir_store();
+        let (_, vol) = store.find_volume(vid).unwrap();
+        *dest_service.state.store.write().unwrap() = store;
+
+        let claim = vol.claim_compaction().unwrap();
+        let err = run_volume_copy(&dest_service, port)
+            .await
+            .expect_err("a compacting replica must stay");
+        assert!(err.message().contains("compacting"), "{err:?}");
+        drop(claim);
+        assert!(!data_tmp.path().join("copying").exists());
+        let mut late = Needle {
+            id: NeedleId(12),
+            data: b"late".to_vec(),
+            data_size: 4,
+            ..Needle::default()
+        };
+        vol.write_needle(&mut late, true, false).unwrap();
     }
 
     #[tokio::test]

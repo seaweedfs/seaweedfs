@@ -60,8 +60,7 @@ func TestStopWritesRefusesLaterWritesUntilResumed(t *testing.T) {
 		t.Fatalf("write before the stop: %v", err)
 	}
 
-	noWriteOrDelete, _, _, _ := v.StopWrites()
-	if noWriteOrDelete {
+	if noWriteOrDelete, _, _, _ := v.StopWrites(); noWriteOrDelete {
 		t.Error("a writable volume reads as read-only")
 	}
 	for _, fsync := range []bool{false, true} {
@@ -73,8 +72,53 @@ func TestStopWritesRefusesLaterWritesUntilResumed(t *testing.T) {
 		}
 	}
 
-	v.SetNoWriteOrDelete(noWriteOrDelete)
+	v.ResumeWrites()
 	if err := write(true); err != nil {
 		t.Errorf("write after the resume: %v", err)
+	}
+}
+
+func TestResumeWritesKeepsReadOnlyMarkSetMeanwhile(t *testing.T) {
+	v := newStopWritesTestVolume(t)
+	location := newTestLocation(10, false, 0)
+	location.SetVolume(1, v)
+
+	v.StopWrites()
+	if err := (&Store{Locations: []*DiskLocation{location}}).MarkVolumeReadonly(1, false, false); err != nil {
+		t.Fatalf("mark read-only: %v", err)
+	}
+	v.ResumeWrites()
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); !errors.Is(err, ErrorReadOnly) {
+		t.Errorf("write to a volume marked read-only while its writes were stopped: %v", err)
+	}
+}
+
+// A commit reloads the index, which must stay writable for the resume.
+func TestResumeWritesAfterCompactionCommit(t *testing.T) {
+	v := newStopWritesTestVolume(t)
+	for id := uint64(1); id <= 2; id++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+
+	release, err := v.ClaimCompaction()
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	v.StopWrites()
+	if err := v.CommitCompact(); err == nil {
+		t.Error("a commit went through a claimed volume")
+	}
+	release()
+	if err := v.CommitCompact(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	v.ResumeWrites()
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(3), true, false, false); err != nil {
+		t.Errorf("write after the commit and the resume: %v", err)
 	}
 }

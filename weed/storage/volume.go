@@ -35,6 +35,7 @@ type Volume struct {
 	needleMapKind      NeedleMapKind
 	noWriteOrDelete    bool // if readonly, either noWriteOrDelete or noWriteCanDelete
 	noWriteCanDelete   bool // if readonly, either noWriteOrDelete or noWriteCanDelete
+	writesStopped      bool // between StopWrites and ResumeWrites
 	ioUnavailable      bool
 	ioUnavailableError string
 	noWriteLock        sync.RWMutex
@@ -684,7 +685,7 @@ func (v *Volume) CheckWritable() error {
 func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete, diskSpaceLow bool) {
 	v.noWriteLock.RLock()
 	noWriteOrDelete, noWriteCanDelete = v.noWriteOrDelete, v.noWriteCanDelete
-	if v.ioUnavailable {
+	if v.ioUnavailable || v.writesStopped {
 		noWriteOrDelete = true
 	}
 	v.noWriteLock.RUnlock()
@@ -710,21 +711,35 @@ func (v *Volume) UnavailableReason() (reason string, unavailable bool) {
 	return v.ioUnavailableError, v.ioUnavailable
 }
 
-// StopWrites refuses writes and deletes from here on, and returns what the
-// volume refused before. It waits for the write in flight: one whose fsync
-// fails can still make the volume unavailable.
+// ClaimCompaction keeps a compaction from swapping the volume's files until
+// release is called.
+func (v *Volume) ClaimCompaction() (release func(), err error) {
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return nil, v.compactingError()
+	}
+	return func() { v.isCompactionInProgress.Store(false) }, nil
+}
+
+// StopWrites refuses writes and deletes until ResumeWrites, and returns what
+// the volume refused before. It waits for the write in flight: one whose fsync
+// fails can still make the volume unavailable. The stop is not a read-only
+// mark, so marks set meanwhile stay.
 func (v *Volume) StopWrites() (noWriteOrDelete, noWriteCanDelete, unavailable bool, unavailableReason string) {
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()
 	_, noWriteOrDelete, noWriteCanDelete, _ = v.ReadOnlyReasons()
 	unavailableReason, unavailable = v.UnavailableReason()
-	v.SetNoWriteOrDelete(true)
+	v.setWritesStopped(true)
 	return
 }
 
-func (v *Volume) SetNoWriteOrDelete(noWriteOrDelete bool) {
+func (v *Volume) ResumeWrites() {
+	v.setWritesStopped(false)
+}
+
+func (v *Volume) setWritesStopped(stopped bool) {
 	v.noWriteLock.Lock()
-	v.noWriteOrDelete = noWriteOrDelete
+	v.writesStopped = stopped
 	v.noWriteLock.Unlock()
 }
 

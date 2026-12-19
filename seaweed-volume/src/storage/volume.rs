@@ -1820,6 +1820,10 @@ pub struct Volume {
     /// allowed). Read via `no_write_flags`.
     no_write: AtomicU8,
 
+    /// Set between `stop_writes` and `resume_writes`. Mirrors Go's
+    /// writesStopped.
+    writes_stopped: AtomicBool,
+
     /// Set when a failed recovery leaves the .dat/index pair unverified: all
     /// I/O is refused and a `.unavailable` marker keeps the volume quarantined
     /// across restarts. Mirrors Go's ioUnavailable.
@@ -1995,6 +1999,7 @@ impl Volume {
                 ..SuperBlock::default()
             }),
             no_write: AtomicU8::new(0),
+            writes_stopped: AtomicBool::new(false),
             io_unavailable: Arc::default(),
             location_disk_space_low: Arc::new(AtomicBool::new(false)),
             last_modified_ts_seconds: AtomicU64::new(0),
@@ -2056,6 +2061,7 @@ impl Volume {
             pending_writes: Arc::default(),
             super_block: RwLock::new(SuperBlock::default()),
             no_write: AtomicU8::new(0),
+            writes_stopped: AtomicBool::new(false),
             io_unavailable: Arc::default(),
             location_disk_space_low: Arc::new(AtomicBool::new(false)),
             last_modified_ts_seconds: AtomicU64::new(0),
@@ -4142,7 +4148,7 @@ impl Volume {
             if let Some(e) = self.unavailable_error() {
                 return Err(e);
             }
-            if self.no_write_flags().0 {
+            if self.no_write_flags().0 || self.writes_stopped.load(Ordering::Acquire) {
                 return Err(VolumeError::ReadOnly(self.id));
             }
             if !fsync {
@@ -4341,15 +4347,18 @@ impl Volume {
         let (no_write_or_delete, no_write_can_delete) = self.no_write_flags();
         no_write_or_delete
             || no_write_can_delete
+            || self.writes_stopped.load(Ordering::Acquire)
             || self.io_unavailable.is_set()
             || self.location_disk_space_low.load(Ordering::Relaxed)
     }
 
     /// Mirrors Go's ReadOnlyReasons: `no_write_or_delete` already covers the
-    /// io_unavailable quarantine.
+    /// io_unavailable quarantine and stopped writes.
     pub fn read_only_reasons(&self) -> (bool, bool, bool, bool) {
         let (flag_or_delete, no_write_can_delete) = self.no_write_flags();
-        let no_write_or_delete = flag_or_delete || self.io_unavailable.is_set();
+        let no_write_or_delete = flag_or_delete
+            || self.writes_stopped.load(Ordering::Acquire)
+            || self.io_unavailable.is_set();
         let disk_space_low = self.location_disk_space_low.load(Ordering::Relaxed);
         (
             no_write_or_delete || no_write_can_delete || disk_space_low,
@@ -4434,6 +4443,16 @@ impl Volume {
 
     pub fn set_no_write_or_delete(&self, value: bool) {
         self.set_no_write_flag(NO_WRITE_OR_DELETE, value);
+    }
+
+    /// Refuses writes and deletes until `resume_writes`. It is not a read-only
+    /// mark, so marks set meanwhile stay.
+    pub(crate) fn stop_writes(&self) {
+        self.writes_stopped.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn resume_writes(&self) {
+        self.writes_stopped.store(false, Ordering::Release);
     }
 
     pub fn is_no_write_can_delete(&self) -> bool {
