@@ -80,10 +80,9 @@ func (store *TarantoolStore) KvBatchGet(ctx context.Context, keys [][]byte) (map
 
 func kvGetRequest(ctx context.Context, key []byte) crud.GetRequest {
 	getOpts := crud.GetOpts{
-		Fields:        option.SomeAny([]interface{}{"value"}),
-		Mode:          option.SomeString("read"),
-		PreferReplica: option.SomeBool(true),
-		Balance:       option.SomeBool(true),
+		Fields: option.SomeAny([]interface{}{"value"}),
+		// read from the leader, a replica can miss the latest writes
+		Mode: option.SomeString("write"),
 	}
 
 	return crud.NewGetRequest(tarantoolKVSpaceName).

@@ -36,8 +36,8 @@ local filer_metadata = {
         local storages = require('vshard').router.routeall()
         -- on each storage
         for _, storage in pairs(storages) do
-            -- call local function
-            local result, err = storage:callro('filer_metadata.find_by_directory_idx_and_name', {
+            -- call local function on the leader, a replica can miss the latest writes
+            local result, err = storage:callrw('filer_metadata.find_by_directory_idx_and_name', {
                 dirPath,
                 startFileName,
                 includeStartFile,
