@@ -24,9 +24,11 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
@@ -610,10 +612,11 @@ type WebDavFile struct {
 	reader           *filer.ChunkReadAt
 	bufWriter        *buffered_writer.BufferedWriteCloser
 	ctx              context.Context
-	info             *FileInfo // what OpenFile found, for DeadProps; nil for created files
-	created          bool      // this open created the entry, so a failed upload removes it
-	replacing        bool      // Close replaces the file this open found with entry
-	createdTsNs      int64     // commit stamp of that entry; a failed or cut-short upload keeps a version another writer stored since
+	info             *FileInfo       // what OpenFile found, for DeadProps; nil for created files
+	created          bool            // this open created the entry, so a failed upload removes it
+	replacing        bool            // Close replaces the file this open found with entry
+	createdTsNs      int64           // commit stamp of that entry; a failed or cut-short upload keeps a version another writer stored since
+	placeholder      *filer_pb.Entry // immutable copy of the placeholder created at open, for conditional cleanup on failure
 	// entry is what this open's create stored, and Close stores the upload
 	// with a create, as for a replace, so the last writer wins
 	createdEntry bool
@@ -854,6 +857,7 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		if stored := resp.GetMetadataEvent().GetEventNotification().GetNewEntry(); stored.GetName() == name && stored.GetAttributes() != nil && stored.GetCommitTsNs() != 0 {
 			f.entry = stored
 			f.createdEntry = true
+			f.placeholder = proto.Clone(stored).(*filer_pb.Entry)
 		}
 		return f, nil
 	}
@@ -879,6 +883,53 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		info:        info,
 	}, nil
 
+}
+
+// deletePlaceholder removes the empty entry a failed PUT created, only if
+// the path still holds that exact entry. Checking the entry and deleting it
+// in one ObjectTransaction keeps a file another writer stored meanwhile; an
+// entry without a commit stamp cannot be distinguished from a later recreate,
+// so it is left alone.
+func (fs *WebDavFileSystem) deletePlaceholder(ctx context.Context, fullPath util.FullPath, placeholder *filer_pb.Entry) error {
+	if placeholder == nil || placeholder.GetCommitTsNs() == 0 {
+		return nil
+	}
+	deleteCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := fs.checkEntryProtected(deleteCtx, string(fullPath), placeholder); err != nil {
+		return err
+	}
+	dir, name := fullPath.DirAndName()
+	var resp *filer_pb.ObjectTransactionResponse
+	err := fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		var callErr error
+		resp, callErr = client.ObjectTransaction(deleteCtx, &filer_pb.ObjectTransactionRequest{
+			LockKey:  string(fullPath),
+			RouteKey: s3_constants.ObjectWriteRouteKeyPrefix + string(fullPath),
+			Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+				Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+				ExpectedEntry: placeholder,
+			}}},
+			Mutations: []*filer_pb.ObjectMutation{{
+				Type:      filer_pb.ObjectMutation_DELETE,
+				Directory: dir,
+				Name:      name,
+			}},
+			Signatures: []int32{fs.signature},
+		})
+		return callErr
+	})
+	if err != nil {
+		return err
+	}
+	if resp.GetErrorCode() == filer_pb.FilerError_PRECONDITION_FAILED {
+		glog.V(2).Infof("bufWriter.Flush keeping %s: placeholder changed before cleanup", fullPath)
+		return nil
+	}
+	if resp.GetError() != "" {
+		return errors.New(resp.GetError())
+	}
+	return nil
 }
 
 func (fs *WebDavFileSystem) removeAll(ctx context.Context, fullFilePath string, recursive bool) error {
@@ -1149,10 +1200,8 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 
 			if flushErr != nil {
 				if f.created {
-					if stored, _, _, _ := filer_pb.GetEntry(ctx, f.fs, fullPath); stored != nil && stored.CommitTsNs == f.createdTsNs {
-						if err := f.fs.removeAll(ctx, f.name, false); err != nil {
-							glog.Errorf("bufWriter.Flush remove file error: %+v", f.name)
-						}
+					if err := f.fs.deletePlaceholder(ctx, fullPath, f.placeholder); err != nil {
+						glog.Errorf("bufWriter.Flush remove file %s: %v", f.name, err)
 					}
 				}
 				return fmt.Errorf("%s upload result: %v", f.name, flushErr)
