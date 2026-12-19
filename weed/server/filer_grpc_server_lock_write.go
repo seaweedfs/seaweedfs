@@ -201,7 +201,7 @@ func (fs *FilerServer) deleteEntryUnderLock(ctx context.Context, req *filer_pb.D
 func (fs *FilerServer) atomicRenameEntryUnderLock(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest, oldPath, newPath util.FullPath) (*filer_pb.AtomicRenameEntryResponse, error) {
 	var resp *filer_pb.AtomicRenameEntryResponse
 	err := fs.underNamedLock(ctx, "AtomicRenameEntry", req.LockName, req.LockToken, req.IsMoved, []util.FullPath{oldPath, newPath}, func(ctx context.Context) (err error) {
-		resp, err = fs.atomicRenameEntry(ctx, req, false)
+		resp, err = fs.atomicRenameEntry(ctx, req, false, nil)
 		return err
 	}, func(primary pb.ServerAddress) error {
 		req.IsMoved = true
