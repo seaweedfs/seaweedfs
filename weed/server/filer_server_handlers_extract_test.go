@@ -3,16 +3,19 @@ package weed_server
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -350,4 +353,155 @@ func TestExtractZipArchiveInlineMemberIsBounded(t *testing.T) {
 	if err != nil || string(small.Content) != "{}" || len(small.GetChunks()) != 0 {
 		t.Fatalf("small member: %v, want inline {}", err)
 	}
+}
+
+type extractInsertStore struct {
+	*renameTestStore
+	err       error
+	committed bool
+}
+
+func (s *extractInsertStore) InsertEntry(ctx context.Context, entry *filer.Entry) error {
+	if entry.IsDirectory() || s.err == nil {
+		return s.renameTestStore.InsertEntry(ctx, entry)
+	}
+	if s.committed {
+		if err := s.renameTestStore.InsertEntry(ctx, entry); err != nil {
+			return err
+		}
+	}
+	return s.err
+}
+
+func TestExtractedMemberReclaimsMergedChunks(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		committed bool
+	}{
+		{name: "saved"},
+		{name: "refused", err: errors.New("injected metadata failure")},
+		{name: "failed after commit", err: errors.New("injected metadata failure"), committed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := newRenameTestStore()
+			f := newRenameTestFiler(t, store)
+			fs, volume := newInlineAppendUploadServer(t, f, 0, 4)
+			f.Store = filer.NewFilerStoreWrapper(&extractInsertStore{renameTestStore: store, err: tc.err, committed: tc.committed})
+
+			member := bytes.Repeat([]byte("z"), MergeChunkMinCount)
+			_, err := fs.saveExtractedEntry(ctx, "/dst/small.bin", bytes.NewReader(member), int64(len(member)), "small.bin", 1, &operation.StorageOption{}, time.Now(), 0660)
+			if (err != nil) != (tc.err != nil) {
+				t.Fatalf("save error = %v, want %v", err, tc.err)
+			}
+
+			kept := make(map[string]bool)
+			if stored, findErr := store.FindEntry(ctx, util.FullPath("/dst/small.bin")); findErr == nil {
+				for _, chunk := range stored.GetChunks() {
+					kept[chunk.GetFileIdString()] = true
+				}
+			}
+			if wantKept := tc.err == nil || tc.committed; wantKept != (len(kept) == 1) {
+				t.Fatalf("stored entry holds %d chunks, want one merged chunk = %t", len(kept), wantKept)
+			}
+			queued := make(map[string]bool)
+			f.FileIdDeletionQueue.Consume(func(ids []string) {
+				for _, id := range ids {
+					queued[id] = true
+				}
+			})
+			if volume.count() != MergeChunkMinCount+1 {
+				t.Fatalf("uploaded %d chunks, want the member's %d and the merged one", volume.count(), MergeChunkMinCount)
+			}
+			leaked, lost := 0, 0
+			for id := range volume.data {
+				switch {
+				case !kept[id] && !queued[id]:
+					leaked++
+				case kept[id] && queued[id]:
+					lost++
+				}
+			}
+			if leaked != 0 || lost != 0 {
+				t.Errorf("%d unreferenced chunks leaked, %d referenced chunks queued for deletion", leaked, lost)
+			}
+		})
+	}
+}
+
+// renamingStore commits one member but reports an error, then lets a rename of
+// that member run before the lookup that follows the failed save.
+type renamingStore struct {
+	*renameTestStore
+	rename  func() error
+	armed   atomic.Bool
+	failed  atomic.Bool
+	renamed chan error
+}
+
+func (s *renamingStore) InsertEntry(ctx context.Context, entry *filer.Entry) error {
+	if err := s.renameTestStore.InsertEntry(ctx, entry); err != nil {
+		return err
+	}
+	if entry.IsDirectory() || !s.failed.CompareAndSwap(false, true) {
+		return nil
+	}
+	go func() { s.renamed <- s.rename() }()
+	s.armed.Store(true)
+	return errors.New("injected metadata failure")
+}
+
+func (s *renamingStore) FindEntry(ctx context.Context, path util.FullPath) (*filer.Entry, error) {
+	if path == "/dst/small.bin" && s.armed.CompareAndSwap(true, false) {
+		select {
+		case err := <-s.renamed:
+			s.renamed <- err
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	return s.renameTestStore.FindEntry(ctx, path)
+}
+
+func TestExtractedMemberRenamedAfterFailedSaveKeepsChunks(t *testing.T) {
+	ctx := context.Background()
+	store := newRenameTestStore()
+	f := newRenameTestFiler(t, store)
+	fs, _ := newInlineAppendUploadServer(t, f, 0, 4)
+	fs.entryLockTable = util.NewLockTable[util.FullPath]()
+	renaming := &renamingStore{renameTestStore: store, renamed: make(chan error, 1)}
+	renaming.rename = func() error {
+		unlock := fs.acquireRenamePathLocks("rename", "/dst/small.bin", "/dst/moved.bin")
+		defer unlock()
+		entry, err := store.FindEntry(ctx, "/dst/small.bin")
+		if err != nil {
+			return err
+		}
+		moved := entry.ShallowClone()
+		moved.FullPath = "/dst/moved.bin"
+		if err := store.InsertEntry(ctx, moved); err != nil {
+			return err
+		}
+		return store.DeleteEntry(ctx, "/dst/small.bin")
+	}
+	f.Store = filer.NewFilerStoreWrapper(renaming)
+
+	member := []byte("renamed member")
+	if _, err := fs.saveExtractedEntry(ctx, "/dst/small.bin", bytes.NewReader(member), int64(len(member)), "small.bin", 4<<20, &operation.StorageOption{}, time.Now(), 0660); err == nil {
+		t.Fatal("expected metadata failure")
+	}
+	if err := <-renaming.renamed; err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	moved, err := store.FindEntry(ctx, "/dst/moved.bin")
+	if err != nil || len(moved.GetChunks()) != 1 {
+		t.Fatalf("renamed member: %v, %v", moved, err)
+	}
+	f.FileIdDeletionQueue.Consume(func(ids []string) {
+		for _, id := range ids {
+			if id == moved.GetChunks()[0].GetFileIdString() {
+				t.Errorf("chunk %s of the renamed member was queued for deletion", id)
+			}
+		}
+	})
 }

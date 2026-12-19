@@ -1242,11 +1242,31 @@ func (m *inlineAppendFakeMaster) Assign(_ context.Context, _ *master_pb.AssignRe
 	}, nil
 }
 
+func (m *inlineAppendFakeMaster) LookupVolume(_ context.Context, req *master_pb.LookupVolumeRequest) (*master_pb.LookupVolumeResponse, error) {
+	resp := &master_pb.LookupVolumeResponse{}
+	for _, id := range req.VolumeOrFileIds {
+		resp.VolumeIdLocations = append(resp.VolumeIdLocations, &master_pb.LookupVolumeResponse_VolumeIdLocation{
+			VolumeOrFileId: id,
+			Locations:      []*master_pb.Location{{Url: m.volumeHost, PublicUrl: m.volumeHost}},
+		})
+	}
+	return resp, nil
+}
+
 func newInlineAppendUploadServer(t *testing.T, f *filer.Filer, saveToFilerLimit int64, maxMB int) (*FilerServer, *inlineAppendVolumeData) {
 	t.Helper()
 
 	uploaded := &inlineAppendVolumeData{data: make(map[string][]byte)}
 	volumeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			data, ok := uploaded.get(strings.TrimPrefix(r.URL.Path, "/"))
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			http.ServeContent(w, r, "chunk", time.Time{}, bytes.NewReader(data))
+			return
+		}
 		multipartReader, err := r.MultipartReader()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
