@@ -453,6 +453,66 @@ func TestVolumeCopyKeepsBackupsWhenDeletingTheCopyFails(t *testing.T) {
 	}
 }
 
+// A copy whose reply fails is discarded with every mark and write it took,
+// unless it refuses its delete and stays.
+func TestVolumeCopyRefusesMarksAndWritesUntilItsReplyIsSent(t *testing.T) {
+	const vid = needle.VolumeId(53)
+	port := serveEmptyVolume(t, vid)
+	callerLeft := errors.New("caller left")
+	for _, tc := range []struct {
+		name    string
+		sendErr error
+		stays   bool
+	}{
+		{"reply sent", nil, true},
+		{"copy discarded", callerLeft, false},
+		{"copy refuses its delete", callerLeft, true},
+	} {
+		targetStore := newVolumeCopyTestStore(t, t.TempDir())
+		if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+			needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+			t.Fatalf("add target volume: %v", err)
+		}
+		mark := func() error { return targetStore.MarkVolumeReadonly(vid, false, false) }
+		write := func() error {
+			written := &needle.Needle{Id: 11, Cookie: 0x3344, Data: []byte("late"), Checksum: needle.NewCRC([]byte("late"))}
+			_, err := targetStore.WriteVolumeNeedle(vid, written, true, false)
+			return err
+		}
+
+		var copied *storage.Volume
+		release := func() {}
+		err := copyVolume(targetStore, vid, port, &fakeVolumeCopyStream{onSend: func() (err error) {
+			if err := write(); err == nil {
+				t.Errorf("%s: a write was accepted before the reply", tc.name)
+			}
+			if err := mark(); !errors.Is(err, storage.ErrVolumeBeingReplaced) {
+				t.Errorf("%s: mark before the reply: %v, want %v", tc.name, err, storage.ErrVolumeBeingReplaced)
+			}
+			copied = targetStore.GetVolume(vid)
+			if tc.sendErr != nil && tc.stays {
+				if release, err = copied.ClaimCompaction(); err != nil {
+					return err
+				}
+			}
+			return tc.sendErr
+		}})
+		release()
+		if !errors.Is(err, tc.sendErr) {
+			t.Fatalf("%s: copy: %v, want %v", tc.name, err, tc.sendErr)
+		}
+		if stays := targetStore.GetVolume(vid) == copied; stays != tc.stays {
+			t.Errorf("%s: copy still mounted = %v, want %v", tc.name, stays, tc.stays)
+		}
+		if err := write(); err != nil {
+			t.Errorf("%s: write after the copy: %v", tc.name, err)
+		}
+		if err := mark(); err != nil {
+			t.Errorf("%s: mark after the copy: %v", tc.name, err)
+		}
+	}
+}
+
 // A failed copy puts the replaced replica back, so its collection must not be
 // reported as deleted meanwhile.
 func TestDeleteCollectionRefusesWhileACopyReplacesAReplica(t *testing.T) {

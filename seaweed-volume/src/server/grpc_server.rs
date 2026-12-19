@@ -7596,7 +7596,7 @@ impl VolumeCopyJob {
 
         // Mount and validate the volume under one store lock, so a replica that
         // fails validation is unloaded before the next heartbeat can announce it.
-        {
+        let stopped = {
             let mut store = state.store.write().unwrap();
             store
                 .mount_volume(vid, &vol_info.collection, selected_disk_type)
@@ -7620,7 +7620,20 @@ impl VolumeCopyJob {
                 )));
             }
             *mounted = true;
-        }
+            // If the reply fails, the replaced replica goes back without the
+            // marks and writes this one took.
+            let stopped = self
+                .dest
+                .replaced_access
+                .as_ref()
+                .and_then(|_| store.find_volume(vid))
+                .map(|(_, v)| v);
+            if let Some(v) = &stopped {
+                let _sync_guard = v.data_file_sync_lock().lock().unwrap();
+                v.stop_writes();
+            }
+            stopped
+        };
         state.volume_state_notify.notify_one();
 
         // Send final response with last_append_at_ns. A failed send
@@ -7641,6 +7654,9 @@ impl VolumeCopyJob {
                 "volume {} copy cancelled by caller after mount",
                 vid
             )));
+        }
+        if let Some(v) = stopped {
+            v.resume_writes();
         }
 
         Ok(())
@@ -7687,7 +7703,10 @@ impl VolumeCopyJob {
                     // a live replica. One that failed partway broke the
                     // copy, so the replaced replica goes back.
                     unmount_closed_replica(&mut store, vid);
-                    keep_files = store.find_volume(vid).is_some();
+                    if let Some((_, v)) = store.find_volume(vid) {
+                        v.resume_writes();
+                        keep_files = true;
+                    }
                 }
             }
             state.volume_state_notify.notify_one();
@@ -13543,6 +13562,110 @@ mod tests {
         let _later = VolumeCopyClaim::try_new(&service.state, vid).unwrap();
         delete("").await.unwrap();
         assert!(!mounted());
+    }
+
+    // A copy whose reply fails is discarded with every mark and write it took,
+    // unless it refuses its delete and stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_copy_refuses_marks_and_writes_until_its_reply_is_sent() {
+        let vid = VolumeId(1);
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+        for (sent, stays) in [(true, true), (false, false), (false, true)] {
+            let (service, _tmp) = make_local_service_with_volume("", None);
+            for loc in &service.state.store.read().unwrap().locations {
+                loc.check_disk_space();
+            }
+            let find = || {
+                let store = service.state.store.read().unwrap();
+                store.find_volume(vid).map(|(_, v)| v)
+            };
+            let write = |vol: &crate::storage::volume::Volume| {
+                let mut late = Needle {
+                    id: NeedleId(12),
+                    data: b"late".to_vec(),
+                    data_size: 4,
+                    ..Needle::default()
+                };
+                vol.write_needle(&mut late, true, false)
+            };
+
+            let mut client = service
+                .connect_to_copy_source(vid, &format!("127.0.0.1:1.{port}"))
+                .await
+                .unwrap();
+            let source = SourceVolumeStatus::fetch(&mut client, 1).await.unwrap();
+            let req = volume_server_pb::VolumeCopyRequest {
+                volume_id: 1,
+                ..Default::default()
+            };
+            let mut dest = service
+                .plan_copy_destination(&req, vid, &source, true, 0)
+                .unwrap();
+            dest.displace_existing_files().unwrap();
+            dest.remove_partial_files().unwrap();
+            // The reply waits until the message before it is read.
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            tx.send(Ok(volume_server_pb::VolumeCopyResponse::default()))
+                .await
+                .unwrap();
+            let mut job = VolumeCopyJob {
+                state: service.state.clone(),
+                req,
+                vid,
+                source,
+                source_status_before: None,
+                dest,
+                preallocate_size: 0,
+                tx,
+                _copy_claim: VolumeCopyClaim::try_new(&service.state, vid).unwrap(),
+            };
+
+            let mut mounted = false;
+            let caller = async {
+                let copied = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    loop {
+                        if let Some(vol) = find() {
+                            return vol;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the copy must mount");
+                let refused = (
+                    copied.set_read_only_persist(false, false),
+                    write(&copied).is_err(),
+                );
+                if sent {
+                    rx.recv().await.unwrap().unwrap();
+                } else {
+                    rx.close();
+                }
+                (copied, refused)
+            };
+            let (result, (copied, (marked, write_refused))) =
+                tokio::join!(job.run(&mut client, &mut mounted), caller);
+            assert!(
+                matches!(
+                    marked,
+                    Err(crate::storage::volume::VolumeError::BeingReplaced(_))
+                ),
+                "a mark was accepted before the reply: {marked:?}"
+            );
+            assert!(write_refused, "a write was accepted before the reply");
+            assert_eq!(result.is_ok(), sent, "{result:?}");
+            if let Err(e) = result {
+                let claim = stays.then(|| copied.claim_compaction().unwrap());
+                job.cleanup_failed_copy(e, mounted).await;
+                drop(claim);
+            }
+
+            let vol = find().expect("a replica must be mounted");
+            assert_eq!(vol.file_count() == copied.file_count(), stays);
+            write(&vol).unwrap();
+            vol.set_read_only_persist(false, false).unwrap();
+        }
     }
 
     // The copy waits for the write in flight under the store lock, so a commit
