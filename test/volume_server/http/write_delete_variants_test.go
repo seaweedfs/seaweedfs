@@ -3,6 +3,9 @@ package volume_server_http_test
 import (
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
@@ -63,6 +66,92 @@ func TestWriteUnchangedAndDeleteEdgeVariants(t *testing.T) {
 	}
 	if payloadMap["size"] != 0 {
 		t.Fatalf("delete missing needle expected size=0, got %d", payloadMap["size"])
+	}
+}
+
+// A write of a file id the volume already holds is answered from the record
+// it replaces, on the inline and the durable write path alike: identical
+// bytes answer unchanged and append nothing, while a TTL on either copy, other
+// bytes and another cookie are decided as they always were.
+func TestRewriteIsAnsweredFromTheStoredRecord(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	clusterHarness := framework.StartVolumeCluster(t, matrix.P1())
+	conn, grpcClient := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress())
+	defer conn.Close()
+
+	const volumeID = uint32(88)
+	framework.AllocateVolume(t, grpcClient, volumeID, "")
+	client := framework.NewHTTPClient()
+	dat := filepath.Join(clusterHarness.BaseDir(), "volume", "88.dat")
+	datSize := func() int64 {
+		t.Helper()
+		info, err := os.Stat(dat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Size()
+	}
+
+	for i, mode := range []string{"inline", "durable"} {
+		t.Run(mode, func(t *testing.T) {
+			const cookie = uint32(0x5EED0001)
+			key := uint64(888001 + i)
+			fid := framework.NewFileID(volumeID, key, cookie)
+			upload := func(fid string, payload []byte, ttl string) int {
+				t.Helper()
+				query := []string{}
+				if mode == "durable" {
+					query = append(query, "fsync=true")
+				}
+				if ttl != "" {
+					query = append(query, "ttl="+ttl)
+				}
+				url := clusterHarness.VolumeAdminURL() + "/" + fid
+				if len(query) > 0 {
+					url += "?" + strings.Join(query, "&")
+				}
+				response := framework.DoRequest(t, client, newUploadRequest(t, url, payload))
+				_ = framework.ReadAllAndClose(t, response)
+				return response.StatusCode
+			}
+			payload := []byte("rewrite-compare-content")
+
+			steps := []struct {
+				name    string
+				fid     string
+				payload []byte
+				ttl     string
+				status  int
+			}{
+				{"first upload", fid, payload, "", http.StatusCreated},
+				{"identical rewrite", fid, payload, "", http.StatusNoContent},
+				{"identical rewrite with a ttl", fid, payload, "3d", http.StatusCreated},
+				{"identical rewrite of a stored ttl", fid, payload, "3d", http.StatusCreated},
+				{"identical rewrite without a ttl over a stored ttl", fid, payload, "", http.StatusCreated},
+				{"identical rewrite again", fid, payload, "", http.StatusNoContent},
+				{"another cookie", framework.NewFileID(volumeID, key, cookie+1), payload, "", http.StatusInternalServerError},
+				{"other bytes", fid, []byte("rewrite-compare-changed"), "", http.StatusCreated},
+			}
+			for _, step := range steps {
+				before := datSize()
+				if got := upload(step.fid, step.payload, step.ttl); got != step.status {
+					t.Fatalf("%s: status %d, want %d", step.name, got, step.status)
+				}
+				appended := datSize() > before
+				if want := step.status == http.StatusCreated; appended != want {
+					t.Fatalf("%s: appended %v, want %v", step.name, appended, want)
+				}
+			}
+
+			response := framework.ReadBytes(t, client, clusterHarness.VolumeAdminURL(), fid)
+			body := framework.ReadAllAndClose(t, response)
+			if response.StatusCode != http.StatusOK || string(body) != "rewrite-compare-changed" {
+				t.Fatalf("read after the rewrites: %d %q", response.StatusCode, body)
+			}
+		})
 	}
 }
 
