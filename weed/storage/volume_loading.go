@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -64,7 +63,7 @@ func loadVolumeWithoutWorker(dirname string, dirIdx string, collection string, i
 // whose Put returns os.ErrInvalid, so subsequent writes still fail.
 //
 // No-op when v.nm is already a writable form. An in-memory map loaded because
-// no .sdx could be built has its .idx closed, and is swapped the same way.
+// no .sdx could be built has its .idx read-only, and is swapped the same way.
 func (v *Volume) reopenIdxForWrite() error {
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()
@@ -80,7 +79,7 @@ func (v *Volume) reopenIdxForWriteLocked() error {
 	switch nm := oldNm.(type) {
 	case *SortedFileNeedleMap:
 	case *NeedleMap:
-		if _, err := nm.indexFile.Stat(); !errors.Is(err, os.ErrClosed) {
+		if !nm.indexReadOnly {
 			return nil
 		}
 	default:
@@ -365,14 +364,14 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 			}
 			if !useSortedFile {
 				// No usable .sdx and none can be written: index .idx in memory.
-				if v.nm, err = LoadCompactNeedleMap(indexFile, v.Version()); err != nil {
+				var nm *NeedleMap
+				if nm, err = LoadCompactNeedleMap(indexFile, v.Version()); err != nil {
 					glog.V(0).Infof("loading index %s to memory error: %v", v.FileName(".idx"), err)
 					v.nm = nil
-				}
-				// Without deletes the map has nothing to append, so release
-				// the descriptor like SortedFileNeedleMap.
-				if err != nil || v.noWriteOrDelete {
 					indexFile.Close()
+				} else {
+					nm.indexReadOnly = v.noWriteOrDelete
+					v.nm = nm
 				}
 			}
 		} else {

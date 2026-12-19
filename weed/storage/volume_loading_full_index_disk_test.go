@@ -7,6 +7,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
 
 // An index disk with no room for the .sdx used to leave a partial one, and the
@@ -55,6 +56,13 @@ func TestReadOnlyVolumeIndexesInMemoryWhenSortedFileDoesNotFit(t *testing.T) {
 		}
 		if _, err := v.readNeedle(&needle.Needle{Id: written.Id, Cookie: written.Cookie}, nil, nil); err != nil {
 			t.Errorf("canDelete=%v: read: %v", canDelete, err)
+		}
+		// A copy of the volume reads the index through these.
+		if _, idxSize, _ := v.FileStat(); idxSize != types.NeedleMapEntrySize {
+			t.Errorf("canDelete=%v: index size = %d", canDelete, idxSize)
+		}
+		if key, _, _, err := v.nm.ReadIndexEntry(0); err != nil || key != written.Id {
+			t.Errorf("canDelete=%v: first index entry = %v, %v", canDelete, key, err)
 		}
 		if _, err := os.Lstat(sdx + ".tmp"); !os.IsNotExist(err) {
 			t.Errorf("canDelete=%v: partial sorted index left behind: %v", canDelete, err)
