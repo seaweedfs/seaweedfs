@@ -779,11 +779,14 @@ impl DatScanPlan {
     /// It also fails on any read error, including a short read below `end`:
     /// every byte below `end` existed when the plan was taken, so a short read
     /// means the file was truncated under the plan and the pass is incomplete.
+    /// A break from `proceed`, which is also asked before a skipped record,
+    /// ends the pass `Ok` too.
     pub(crate) fn scan(
         &self,
+        proceed: impl FnMut() -> ControlFlow<()>,
         mut visit: impl FnMut(RawNeedle<'_>) -> ControlFlow<()>,
     ) -> Result<(), VolumeError> {
-        self.scan_records(|record| {
+        self.scan_records(proceed, |record| {
             let append_at_ns = record.parse()?.append_at_ns;
             Ok(visit(RawNeedle {
                 header: &record.bytes[..NEEDLE_HEADER_SIZE],
@@ -797,6 +800,7 @@ impl DatScanPlan {
     /// a body it did not need.
     pub(crate) fn scan_records(
         &self,
+        mut proceed: impl FnMut() -> ControlFlow<()>,
         mut visit: impl FnMut(DatRecord<'_>) -> Result<ControlFlow<()>, VolumeError>,
     ) -> Result<(), VolumeError> {
         let mut offset = self.from;
@@ -840,6 +844,9 @@ impl DatScanPlan {
                 break;
             }
 
+            if proceed().is_break() {
+                break;
+            }
             if self.since_ns > 0
                 && read_trailer_append_at_ns(offset, size, self.version, |buf, at| {
                     self.source
@@ -7976,7 +7983,7 @@ mod tests {
     /// Run a plan to completion, keeping owned copies of every record.
     fn scan_all(plan: &DatScanPlan) -> Vec<(Vec<u8>, Vec<u8>, u64)> {
         let mut records = Vec::new();
-        plan.scan(|needle| {
+        plan.scan(|| ControlFlow::Continue(()), |needle| {
             records.push((
                 needle.header.to_vec(),
                 needle.body.to_vec(),
@@ -8135,6 +8142,17 @@ mod tests {
         assert_eq!(ids(first.unwrap()), [2, 5], "the first pass after a vacuum");
         assert_eq!(ids(search(since)), [2, 5], "a tail from before the vacuum");
         assert!(search(since).is_none(), "nothing new after it");
+        let latest = write(5, b'b');
+        let skips_all = v.search_tail(latest, &mut TailPosition::default());
+        let mut asked = 0;
+        let proceed = || {
+            asked += 1;
+            ControlFlow::Break(())
+        };
+        let visit = |_: RawNeedle<'_>| panic!("a record the caller has");
+        skips_all.unwrap().unwrap().scan(proceed, visit).unwrap();
+        assert_eq!(asked, 1, "a scan ends before a record it skips");
+        assert_eq!(ids(search(since)), [5], "the overwrite");
         write(6, b'a');
         let plan = search(since);
         write(7, b'a');
@@ -8680,7 +8698,7 @@ mod tests {
 
         let mut visited = Vec::new();
         let err = plan
-            .scan(|n| {
+            .scan(|| ControlFlow::Continue(()), |n| {
                 visited.push(n.append_at_ns);
                 ControlFlow::Continue(())
             })
@@ -8727,7 +8745,7 @@ mod tests {
         let mut visited = 0;
         v.dat_scan_plan(v.super_block().block_size() as u64)
             .unwrap()
-            .scan(|_| {
+            .scan(|| ControlFlow::Continue(()), |_| {
                 visited += 1;
                 ControlFlow::Break(())
             })
@@ -8764,7 +8782,7 @@ mod tests {
                 .unwrap();
 
             let mut visited = 0;
-            let result = v.dat_scan_plan(sb_size).unwrap().scan(|_| {
+            let result = v.dat_scan_plan(sb_size).unwrap().scan(|| ControlFlow::Continue(()), |_| {
                 visited += 1;
                 ControlFlow::Continue(())
             });
@@ -8805,7 +8823,7 @@ mod tests {
 
         let mut visited = 0;
         let err = plan
-            .scan(|_| {
+            .scan(|| ControlFlow::Continue(()), |_| {
                 visited += 1;
                 ControlFlow::Continue(())
             })
@@ -8845,7 +8863,7 @@ mod tests {
             .unwrap();
         let mut visited = 0;
         let err = plan
-            .scan(|_| {
+            .scan(|| ControlFlow::Continue(()), |_| {
                 visited += 1;
                 ControlFlow::Continue(())
             })

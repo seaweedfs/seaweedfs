@@ -8128,9 +8128,8 @@ fn tail_pass(
 
     let version = plan.version.0 as u32;
     let mut sent_any = false;
-    let mut client_gone = false;
     let mut unavailable: Option<String> = None;
-    let scanned = plan.scan(|needle| {
+    let proceed = || {
         // The plan is detached from the volume, so a failed recovery marking
         // it unavailable mid-scan would otherwise keep streaming.
         {
@@ -8145,9 +8144,11 @@ fn tail_pass(
         // Notice a receiver that hung up between sends too, so a pass over
         // needles it already has does not read on for nobody.
         if tx.is_closed() {
-            client_gone = true;
             return ControlFlow::Break(());
         }
+        ControlFlow::Continue(())
+    };
+    let scanned = plan.scan(proceed, |needle| {
         sent_any = true;
         // Send body in chunks of BUFFER_SIZE_LIMIT
         // Go sends needle_header on every chunk
@@ -8161,7 +8162,6 @@ fn tail_pass(
                 version,
             };
             if tx.blocking_send(Ok(msg)).is_err() {
-                client_gone = true;
                 return ControlFlow::Break(());
             }
             i = end;
@@ -8172,7 +8172,7 @@ fn tail_pass(
     if let Some(reason) = unavailable {
         return TailPass::Failed(format!("volume {} is unavailable: {}", vid, reason));
     }
-    if client_gone {
+    if tx.is_closed() {
         return TailPass::ClientGone;
     }
     match scanned {
@@ -8205,12 +8205,11 @@ fn read_all_needles_of_volume(
     loop {
         let mut next = None;
         let mut failed = None;
-        let mut client_gone = false;
-        let scanned = plan.scan_records(|record| {
-            if tx.is_closed() {
-                client_gone = true;
-                return Ok(ControlFlow::Break(()));
-            }
+        let proceed = || match tx.is_closed() {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        };
+        let scanned = plan.scan_records(proceed, |record| {
             next = Some(record.offset + record.bytes.len() as u64);
             if record.size.0 <= 0 {
                 return Ok(ControlFlow::Continue(()));
@@ -8220,7 +8219,6 @@ fn read_all_needles_of_volume(
             // Wait for channel space before the liveness check, then enqueue
             // under the guard, so no overwrite can land between the two.
             let Ok(permit) = futures::executor::block_on(tx.reserve()) else {
-                client_gone = true;
                 return Ok(ControlFlow::Break(()));
             };
             let store = state.store.read().unwrap();
@@ -8254,7 +8252,7 @@ fn read_all_needles_of_volume(
             permit.send(Ok(msg));
             Ok(ControlFlow::Continue(()))
         });
-        if client_gone {
+        if tx.is_closed() {
             return Err(None);
         }
         if failed.is_some() {
