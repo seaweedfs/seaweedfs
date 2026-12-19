@@ -7665,22 +7665,12 @@ impl VolumeCopyJob {
         Ok(())
     }
 
-    /// Clear the .note, verify the copied sizes and return last_append_at_ns.
+    /// Verify the copied sizes and return last_append_at_ns.
     fn finish_copied_files(&self) -> Result<u64, Status> {
-        let (vid, vol_info, note_path) = (self.vid, &self.source, self.dest.note_path());
+        let vol_info = &self.source;
         let (data_base_name, has_remote_dat) =
             (&self.dest.data_base_name, self.dest.has_remote_dat);
         let idx_path = format!("{}.idx", self.dest.idx_base_name);
-        // Remove the .note file. A leftover note fails the load on the
-        // next restart, so a removal failure must fail the copy.
-        if let Err(e) = std::fs::remove_file(&note_path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(Status::internal(format!(
-                "remove .note for volume {}: {}",
-                vid, e
-            )));
-        }
 
         // Verify file sizes
         if !has_remote_dat {
@@ -7731,6 +7721,18 @@ impl VolumeCopyJob {
                 "source volume {} changed during copy; skip record count validation",
                 vid
             );
+        }
+
+        // The next start removes files that have a .note, so it stays until
+        // the copy is checked. One left behind would remove a good copy, so a
+        // removal failure must fail the copy.
+        if let Err(e) = std::fs::remove_file(self.dest.note_path())
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(Status::internal(format!(
+                "remove .note for volume {}: {}",
+                vid, e
+            )));
         }
 
         // Mount and validate the volume under one store lock, so a replica that
@@ -14088,6 +14090,52 @@ mod tests {
         assert!(!data_tmp.path().join("1.dat").exists());
         let copying = data_tmp.path().join("copying");
         assert!(copying.join("replaced_1.dat").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_copy_keeps_its_note_until_it_is_checked() {
+        let vid = VolumeId(1);
+        let (source_service, source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let mut client = service
+            .connect_to_copy_source(vid, &format!("127.0.0.1:1.{port}"))
+            .await
+            .unwrap();
+        let source = SourceVolumeStatus::fetch(&mut client, 1).await.unwrap();
+
+        let disk = TempDir::new().unwrap();
+        for name in ["1.dat", "1.idx"] {
+            std::fs::copy(source_tmp.path().join(name), disk.path().join(name)).unwrap();
+        }
+        let base = disk.path().join("1").to_str().unwrap().to_string();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let job = VolumeCopyJob {
+            state: service.state.clone(),
+            req: volume_server_pb::VolumeCopyRequest::default(),
+            vid,
+            source,
+            source_status_before: None,
+            dest: CopyDestination {
+                data_base_name: base.clone(),
+                idx_base_name: base,
+                has_remote_dat: false,
+                loc_idx: 0,
+                reserved_space: std::sync::atomic::AtomicU64::new(0),
+                displaced_files: Vec::new(),
+                replaced_access: None,
+            },
+            preallocate_size: 0,
+            tx,
+            _copy_claim: VolumeCopyClaim::try_new(&service.state, vid).unwrap(),
+        };
+        job.dest.write_note(vid, "source").unwrap();
+
+        job.finish_copied_files().unwrap();
+        assert!(disk.path().join("1.note").exists());
+        std::fs::write(disk.path().join("1.dat"), b"short").unwrap();
+        job.finish_copied_files().unwrap_err();
+        assert!(disk.path().join("1.note").exists());
     }
 
     #[cfg(unix)]
