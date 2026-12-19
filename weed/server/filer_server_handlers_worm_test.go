@@ -144,6 +144,51 @@ func TestMoveRefusesWriteOnceTarget(t *testing.T) {
 	}
 }
 
+// An entry becomes write-once under its path lock, so a delete or a move that
+// waited for that lock has to see it.
+func TestWriteOnceCheckRunsUnderThePathLocks(t *testing.T) {
+	const locked = "/b/keep/sub/locked.txt"
+	for _, tc := range []struct {
+		name   string
+		method string
+		target string
+	}{
+		{name: "delete file", method: http.MethodDelete, target: locked},
+		{name: "delete directory", method: http.MethodDelete, target: "/b/keep?recursive=true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store := newWormTreeServer(t, time.Time{}, 0)
+			rec := httptest.NewRecorder()
+
+			held := server.entryLockTable.AcquireLock("test", "/b", util.ExclusiveLock)
+			var change racingCall
+			change.start(t, func() error {
+				req := httptest.NewRequest(tc.method, tc.target, http.NoBody)
+				if tc.method == http.MethodDelete {
+					server.DeleteHandler(rec, req)
+				} else {
+					server.PostHandler(rec, req, 0)
+				}
+				return nil
+			})
+			store.mu.Lock()
+			entry := store.entries[locked].ShallowClone()
+			entry.WORMEnforcedAtTsNs = time.Now().UnixNano()
+			store.entries[locked] = entry
+			store.mu.Unlock()
+			server.entryLockTable.ReleaseLock("/b", held)
+			change.finish(t)
+
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("%s = %d, want %d; body=%q", tc.name, rec.Code, http.StatusForbidden, rec.Body.String())
+			}
+			if entry, err := store.FindEntry(context.Background(), locked); err != nil || string(entry.Content) != "kept" {
+				t.Errorf("write-once entry after a refused %s: %v, %v", tc.name, entry, err)
+			}
+		})
+	}
+}
+
 func TestWriteOnceCheckKeepsExpiredEntries(t *testing.T) {
 	const dir = "/test-buckets/b/w"
 	server, store := newWormTreeServer(t, time.Time{}, 0)
