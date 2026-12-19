@@ -12,7 +12,6 @@ import (
 
 	"google.golang.org/grpc"
 
-	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
@@ -607,9 +606,13 @@ func (scanner *tailScanner) VisitNeedle(n *needle.Needle, offset int64, needleHe
 			return nil
 		}
 	}
-	needleBody, err := n.ReadNeedleBody(scanner.datBackend, scanner.version, offset+NeedleHeaderSize, needle.NeedleBodyLength(n.Size, scanner.version))
-	if err != nil {
-		glog.V(0).Infof("cannot read needle %s body in %s at offset %d: %v", n.Id, scanner.datBackend.Name(), offset, err)
+	if n.Size < 0 {
+		return fmt.Errorf("needle %v at offset %d has size %d: %w", n.Id, offset, n.Size, needle.ErrorCorrupted)
+	}
+	// The receiver verifies the body, but cannot tell one that was not read.
+	needleBody := make([]byte, needle.NeedleBodyLength(n.Size, scanner.version))
+	if readCount, err := scanner.datBackend.ReadAt(needleBody, offset+NeedleHeaderSize); err != nil && (err != io.EOF || readCount < len(needleBody)) {
+		return fmt.Errorf("read needle %v body in %s at offset %d: %w", n.Id, scanner.datBackend.Name(), offset, err)
 	}
 	return scanner.visit(n, needleHeader, needleBody)
 }

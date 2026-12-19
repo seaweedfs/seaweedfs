@@ -16,12 +16,18 @@ import (
 
 type tailTestStream struct {
 	grpc.ServerStream
-	ctx    context.Context
-	sent   []types.NeedleId
-	onSend func()
+	ctx       context.Context
+	sent      []types.NeedleId
+	onContext func() // after a record's header is read, before its body
+	onSend    func()
 }
 
-func (s *tailTestStream) Context() context.Context { return s.ctx }
+func (s *tailTestStream) Context() context.Context {
+	if s.onContext != nil {
+		s.onContext()
+	}
+	return s.ctx
+}
 
 func (s *tailTestStream) Send(resp *volume_server_pb.VolumeTailSenderResponse) error {
 	if len(resp.NeedleHeader) > 0 {
@@ -70,10 +76,6 @@ func TestTailVacuumedDuringPass(t *testing.T) {
 	}
 
 	stream := &tailTestStream{ctx: context.Background()}
-	stream.onSend = func() {
-		stream.onSend = nil
-		vacuumTailTestVolume(t, v)
-	}
 	var position storage.TailPosition
 	pass := func(step string, wantSentAny bool, want ...types.NeedleId) {
 		t.Helper()
@@ -83,7 +85,16 @@ func TestTailVacuumedDuringPass(t *testing.T) {
 			t.Fatalf("%s: sent %v, sentAny %v, err %v, want %v, %v", step, stream.sent, sentAny, err, want, wantSentAny)
 		}
 	}
-	pass("a pass cut short by a vacuum", true, 2)
-	pass("the pass after it", true, 2, 3, 4)
+	stream.onContext = func() {
+		stream.onContext = nil
+		vacuumTailTestVolume(t, v)
+	}
+	pass("a vacuum between a header and its body", true)
+	stream.onSend = func() {
+		stream.onSend = nil
+		vacuumTailTestVolume(t, v)
+	}
+	pass("a vacuum after the first record", true, 2)
+	pass("the pass after them", true, 2, 3, 4)
 	pass("nothing new", false)
 }
