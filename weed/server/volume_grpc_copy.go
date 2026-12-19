@@ -838,10 +838,11 @@ func removeReplacedBackups(locations []*storage.DiskLocation, obsolete func(volu
 }
 
 // removeCollectionBackups removes the files failed copies kept of the
-// collection's volumes. A copy in flight still needs its backups. Callers hold
-// replacedLock, so none can start to replace a volume meanwhile.
+// collection's volumes. It fails if a copy in flight may still put some back.
+// Callers hold replacedLock, so none can start to replace a volume meanwhile.
 func (vs *VolumeServer) removeCollectionBackups(collection string) error {
-	return removeReplacedBackups(vs.store.Locations, func(volumeName string) bool {
+	var inFlight error
+	err := removeReplacedBackups(vs.store.Locations, func(volumeName string) bool {
 		volumeCollection, id := "", volumeName
 		if i := strings.LastIndex(volumeName, "_"); i > 0 {
 			volumeCollection, id = volumeName[:i], volumeName[i+1:]
@@ -852,8 +853,12 @@ func (vs *VolumeServer) removeCollectionBackups(collection string) error {
 		}
 		release, copying := vs.volumeLoadGuard(vid)
 		release()
+		if copying {
+			inFlight = fmt.Errorf("volume %d is %w", vid, storage.ErrVolumeBeingReplaced)
+		}
 		return !copying
 	})
+	return errors.Join(inFlight, err)
 }
 
 // removeStaleIndexFiles drops the needle-map files a mount would trust over

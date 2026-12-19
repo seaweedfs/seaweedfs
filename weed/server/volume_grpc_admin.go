@@ -90,9 +90,11 @@ func (vs *VolumeServer) DeleteCollection(ctx context.Context, req *volume_server
 		return resp, err
 	}
 
-	err := vs.store.DeleteCollection(req.Collection)
+	// The master only asks servers that list a volume of the collection, so the
+	// backups go first: a failure leaves the volumes for a retry to find.
+	err := vs.removeCollectionBackups(req.Collection)
 	if err == nil {
-		err = vs.removeCollectionBackups(req.Collection)
+		err = vs.store.DeleteCollection(req.Collection)
 	}
 
 	if err != nil {

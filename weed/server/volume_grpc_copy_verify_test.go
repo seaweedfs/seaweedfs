@@ -704,32 +704,56 @@ func TestDeleteCollectionRefusesWhileACopyReplacesAReplica(t *testing.T) {
 }
 
 // Files a failed copy could not put back belong to no mounted volume, yet they
-// hold the collection's data.
+// hold the collection's data. The master only asks servers that list a volume
+// of the collection, so the volumes stay until those files are gone.
 func TestDeleteCollectionRemovesKeptBackups(t *testing.T) {
+	const vid = needle.VolumeId(55)
 	idxDir := t.TempDir()
 	dirs := []string{t.TempDir(), t.TempDir(), idxDir}
 	target := &VolumeServer{store: newVolumeCopyTestStoreOnDisks(t, idxDir, dirs[:2]...)}
-	target.volumeCopyGuard(54).copying = true
-	kept := []string{"replaced_53.dat", "replaced_c_54.dat", "replaced_c_d_53.dat"}
+	if err := target.store.AddVolume(vid, "c", storage.NeedleMapInMemory, "000", "", 0,
+		needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatal(err)
+	}
+	others := []string{"replaced_53.dat", "replaced_c_d_53.dat"}
 	for _, dir := range dirs {
 		copying := filepath.Join(dir, "copying")
 		if err := os.MkdirAll(copying, 0755); err != nil {
 			t.Fatal(err)
 		}
-		for _, name := range append([]string{"replaced_c_53.dat", "replaced_c_53.idx.2"}, kept...) {
+		for _, name := range append([]string{"replaced_c_53.dat", "replaced_c_53.idx.2"}, others...) {
 			if err := os.WriteFile(filepath.Join(copying, name), []byte("kept"), 0644); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	deleteCollection := func() error {
+	expectDelete := func(want codes.Code) {
+		t.Helper()
 		_, err := target.DeleteCollection(context.Background(), &volume_server_pb.DeleteCollectionRequest{Collection: "c"})
-		return err
+		if got := status.Code(err); got != want {
+			t.Errorf("delete collection: %v, want %v", err, want)
+		}
+		if mounted := target.store.GetVolume(vid) != nil; mounted != (want != codes.OK) {
+			t.Errorf("after %v, volume mounted = %v", want, mounted)
+		}
 	}
 
-	if err := deleteCollection(); err != nil {
+	guard := target.volumeCopyGuard(53)
+	guard.copying = true
+	expectDelete(codes.Unavailable)
+	guard.copying = false
+
+	// a directory with a file in it cannot be removed as a backup
+	stuck := filepath.Join(dirs[0], "copying", "replaced_c_54.dat")
+	if err := os.MkdirAll(filepath.Join(stuck, "x"), 0755); err != nil {
 		t.Fatal(err)
 	}
+	expectDelete(codes.Unknown)
+	if err := os.RemoveAll(stuck); err != nil {
+		t.Fatal(err)
+	}
+
+	expectDelete(codes.OK)
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(filepath.Join(dir, "copying"))
 		if err != nil {
@@ -739,17 +763,9 @@ func TestDeleteCollectionRemovesKeptBackups(t *testing.T) {
 		for _, entry := range entries {
 			left = append(left, entry.Name())
 		}
-		if !slices.Equal(left, kept) {
-			t.Errorf("%s/copying holds %v, want %v", dir, left, kept)
+		if !slices.Equal(left, others) {
+			t.Errorf("%s/copying holds %v, want %v", dir, left, others)
 		}
-	}
-
-	// a directory with a file in it cannot be removed as a backup
-	if err := os.MkdirAll(filepath.Join(dirs[0], "copying", "replaced_c_53.dat", "x"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := deleteCollection(); err == nil {
-		t.Error("the delete succeeded with a backup left")
 	}
 }
 

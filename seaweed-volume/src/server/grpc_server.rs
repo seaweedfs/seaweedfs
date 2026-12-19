@@ -1640,17 +1640,26 @@ impl VolumeServer for VolumeGrpcService {
                     refuse_during_copy(&self.state, *vid)?;
                 }
             }
-            store.delete_collection(collection).and_then(|()| {
-                // A copy in flight still needs its backups.
-                remove_replaced_backups(&store, |name| {
-                    crate::storage::disk_location::parse_collection_volume_id_pub(name).is_some_and(
-                        |(coll, vid)| {
-                            coll == *collection && refuse_during_copy(&self.state, vid).is_ok()
-                        },
-                    )
-                })
-                .map_err(Into::into)
-            })
+            // The master only asks servers that list a volume of the collection,
+            // so the backups go first: a failure leaves the volumes for a retry
+            // to find. A copy in flight may still put its backups back.
+            let mut in_flight = Ok(());
+            let removed = remove_replaced_backups(&store, |name| {
+                match crate::storage::disk_location::parse_collection_volume_id_pub(name) {
+                    Some((coll, vid)) if coll == *collection => {
+                        let idle = refuse_during_copy(&self.state, vid);
+                        let obsolete = idle.is_ok();
+                        in_flight = std::mem::replace(&mut in_flight, Ok(())).and(idle);
+                        obsolete
+                    }
+                    _ => false,
+                }
+            });
+            in_flight?;
+            match removed {
+                Ok(()) => store.delete_collection(collection),
+                Err(e) => Err(e.into()),
+            }
         };
         // The delta the notify path derives is the only thing that tells the
         // master these slots came free: a heartbeat carries the whole list only
@@ -6482,7 +6491,7 @@ fn remove_replaced_backup(backup: &std::path::Path) {
 /// included, and returns the first error.
 fn remove_replaced_backups(
     store: &crate::storage::store::Store,
-    obsolete: impl Fn(&str) -> bool,
+    mut obsolete: impl FnMut(&str) -> bool,
 ) -> std::io::Result<()> {
     let mut first_error = None;
     let mut failed = |path: &std::path::Path, e: std::io::Error| {
@@ -6506,7 +6515,14 @@ fn remove_replaced_backups(
                 continue;
             }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    failed(&copying, e);
+                    continue;
+                }
+            };
             let file_name = entry.file_name();
             let Some(mut name) = file_name.to_str().and_then(|f| f.strip_prefix("replaced_"))
             else {
@@ -13590,32 +13606,46 @@ mod tests {
     }
 
     // Files a failed copy could not put back belong to no mounted volume, yet
-    // they hold the collection's data.
+    // they hold the collection's data. The master only asks servers that list a
+    // volume of the collection, so the volumes stay until those files are gone.
     #[tokio::test]
     async fn test_delete_collection_removes_kept_backups() {
-        let (service, tmp) = make_local_service_with_volume("", None);
+        let (service, tmp) = make_local_service_with_volume("c", None);
         let copying = tmp.path().join("copying");
         std::fs::create_dir_all(&copying).unwrap();
-        let kept = ["replaced_2.dat", "replaced_c_3.dat", "replaced_c_d_2.dat"];
+        let others = ["replaced_2.dat", "replaced_c_d_2.dat"];
         for name in ["replaced_c_2.dat", "replaced_c_2.idx.2"]
             .iter()
-            .chain(&kept)
+            .chain(&others)
         {
             std::fs::write(copying.join(name), b"kept").unwrap();
         }
-        let _in_flight = VolumeCopyClaim::try_new(&service.state, VolumeId(3)).unwrap();
         let delete = || {
             service.delete_collection(Request::new(volume_server_pb::DeleteCollectionRequest {
                 collection: "c".to_string(),
             }))
         };
+        let mounted = || {
+            let store = service.state.store.read().unwrap();
+            store.find_volume(VolumeId(1)).is_some()
+        };
 
-        delete().await.unwrap();
-        assert_eq!(sorted_dir_names(copying.to_str().unwrap()), kept);
+        let claim = VolumeCopyClaim::try_new(&service.state, VolumeId(2)).unwrap();
+        let err = delete().await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
+        assert!(mounted());
+        drop(claim);
 
         // A directory cannot be removed as a backup.
-        std::fs::create_dir(copying.join("replaced_c_2.dat")).unwrap();
+        let stuck = copying.join("replaced_c_3.dat");
+        std::fs::create_dir(&stuck).unwrap();
         delete().await.unwrap_err();
+        assert!(mounted());
+        std::fs::remove_dir(&stuck).unwrap();
+
+        delete().await.unwrap();
+        assert!(!mounted());
+        assert_eq!(sorted_dir_names(copying.to_str().unwrap()), others);
     }
 
     // A copy whose reply fails is discarded with every mark and write it took,
