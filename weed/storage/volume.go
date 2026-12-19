@@ -710,14 +710,22 @@ func (v *Volume) UnavailableReason() (reason string, unavailable bool) {
 	return v.ioUnavailableError, v.ioUnavailable
 }
 
-// AccessMode is what the volume refuses, read once no write is in flight: one
-// whose fsync fails can still make the volume unavailable.
-func (v *Volume) AccessMode() (noWriteOrDelete, noWriteCanDelete, unavailable bool, unavailableReason string) {
+// StopWrites refuses writes and deletes from here on, and returns what the
+// volume refused before. It waits for the write in flight: one whose fsync
+// fails can still make the volume unavailable.
+func (v *Volume) StopWrites() (noWriteOrDelete, noWriteCanDelete, unavailable bool, unavailableReason string) {
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()
 	_, noWriteOrDelete, noWriteCanDelete, _ = v.ReadOnlyReasons()
 	unavailableReason, unavailable = v.UnavailableReason()
+	v.SetNoWriteOrDelete(true)
 	return
+}
+
+func (v *Volume) SetNoWriteOrDelete(noWriteOrDelete bool) {
+	v.noWriteLock.Lock()
+	v.noWriteOrDelete = noWriteOrDelete
+	v.noWriteLock.Unlock()
 }
 
 func (v *Volume) UnavailableError() error {

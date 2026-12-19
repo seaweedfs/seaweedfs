@@ -332,6 +332,37 @@ func TestVolumeCopyPutsReplicaBackWhenItsDeleteFails(t *testing.T) {
 	}
 }
 
+func TestVolumeCopyLetsReplicaTakeWritesAgainWhenItCannotBeBackedUp(t *testing.T) {
+	const vid = needle.VolumeId(51)
+	port := serveEmptyVolume(t, vid)
+	for _, readOnly := range []bool{false, true} {
+		targetStore := newVolumeCopyTestStore(t, t.TempDir())
+		if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+			needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+			t.Fatalf("add target volume: %v", err)
+		}
+		if readOnly {
+			if err := targetStore.MarkVolumeReadonly(vid, false, false); err != nil {
+				t.Fatalf("mark the replica: %v", err)
+			}
+		}
+		// A file that cannot be read is one the backup would miss.
+		marker := targetStore.GetVolume(vid).FileName(".unavailable")
+		if err := os.Symlink(marker, marker); err != nil {
+			t.Fatal(err)
+		}
+
+		err := copyVolume(targetStore, vid, port, &fakeVolumeCopyStream{})
+		if err == nil || !strings.Contains(err.Error(), "preserve files") {
+			t.Fatalf("a replica that cannot be backed up must stay, got: %v", err)
+		}
+		written := &needle.Needle{Id: 11, Cookie: 0x3344, Data: []byte("late"), Checksum: needle.NewCRC([]byte("late"))}
+		if _, err := targetStore.WriteVolumeNeedle(vid, written, true, false); (err != nil) != readOnly {
+			t.Errorf("read-only before = %v, write after the refused copy: %v", readOnly, err)
+		}
+	}
+}
+
 // serveEmptyVolume serves a new volume to copy from and returns the port.
 func serveEmptyVolume(t *testing.T, vid needle.VolumeId) int {
 	t.Helper()

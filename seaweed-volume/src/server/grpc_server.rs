@@ -6219,7 +6219,7 @@ fn delete_existing_replica(
     let mut access = ReplicaAccess::default();
     let linked = match store.find_volume(vid) {
         Some((_, vol)) => {
-            access = ReplicaAccess::of(&vol).map_err(|e| {
+            access = ReplicaAccess::stop_writes(&vol).map_err(|e| {
                 Status::internal(format!("failed to delete existing volume {}: {}", vid, e))
             })?;
             link_replaced_volume_files(&vol, &mut links)
@@ -6254,23 +6254,26 @@ struct ReplicaAccess {
 }
 
 impl ReplicaAccess {
-    /// Read once no write is in flight: one whose fsync fails can still make
-    /// the volume unavailable. The caller holds the store write lock, so this
-    /// claims the volume first, as destroy does, to refuse a compaction
-    /// commit instead of waiting it out.
-    fn of(
+    /// Refuses writes and deletes from here on, and returns what the volume
+    /// refused before. It waits for the write in flight: one whose fsync fails
+    /// can still make the volume unavailable. The caller holds the store write
+    /// lock, so this claims the volume first, as destroy does, to refuse a
+    /// compaction commit instead of waiting it out.
+    fn stop_writes(
         vol: &crate::storage::volume::Volume,
     ) -> Result<Self, crate::storage::volume::VolumeError> {
         let _claim = vol.claim_compaction()?;
         let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
-        Ok(Self {
+        let access = Self {
             no_write_or_delete: vol.is_no_write_or_delete(),
             no_write_can_delete: vol.is_no_write_can_delete(),
             unavailable: match vol.unavailable_error() {
                 Some(crate::storage::volume::VolumeError::Unavailable(reason)) => Some(reason),
                 _ => None,
             },
-        })
+        };
+        vol.set_no_write_or_delete(true);
+        Ok(access)
     }
 }
 
@@ -6321,7 +6324,7 @@ fn unmount_closed_replica(
 
 /// A delete that fails has closed the replica, and may have removed some of
 /// its files: put those back and mount it again. A refused delete leaves the
-/// replica open, so only the links go.
+/// replica open, so only the links go and it takes writes again.
 fn keep_existing_replica(
     store: &mut crate::storage::store::Store,
     vid: VolumeId,
@@ -6332,6 +6335,9 @@ fn keep_existing_replica(
     let Some(collection) = unmount_closed_replica(store, vid) else {
         for (link, _) in links {
             let _ = std::fs::remove_file(link);
+        }
+        if let Some((_, vol)) = store.find_volume(vid) {
+            vol.set_no_write_or_delete(access.no_write_or_delete);
         }
         return err;
     };
@@ -13367,28 +13373,82 @@ mod tests {
     // moment it lets go of the volume.
     #[cfg(unix)]
     #[test]
-    fn test_replica_access_waits_for_the_write_in_flight() {
+    fn test_stop_writes_waits_for_the_write_in_flight() {
         let (store, _data_tmp, _idx_tmp) = make_split_dir_store();
         let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
         let vol = &vol;
         std::thread::scope(|s| {
             let sync_guard = vol.data_file_sync_lock().lock().unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
-            s.spawn(move || tx.send(ReplicaAccess::of(vol).is_ok()));
+            s.spawn(move || tx.send(ReplicaAccess::stop_writes(vol).unwrap()));
             assert!(
                 rx.recv_timeout(std::time::Duration::from_millis(100))
                     .is_err(),
                 "read while a write was in flight"
             );
             drop(sync_guard);
-            assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+            let access = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert!(!access.no_write_or_delete);
         });
+        let mut late = Needle {
+            id: NeedleId(12),
+            data: b"late".to_vec(),
+            data_size: 4,
+            ..Needle::default()
+        };
+        assert!(
+            vol.write_needle(&mut late, true, true).is_err(),
+            "a write after the read can still make the volume unavailable"
+        );
+        assert!(
+            vol.delete_needle(&mut late, true).is_err(),
+            "a delete after the read can still make the volume unavailable"
+        );
 
         let _claim = vol.claim_compaction().unwrap();
         assert!(
-            ReplicaAccess::of(vol).is_err(),
+            ReplicaAccess::stop_writes(vol).is_err(),
             "a commit must be refused, not waited out"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_replica_takes_writes_again_when_it_cannot_be_backed_up() {
+        if is_root() {
+            return;
+        }
+        let vid = VolumeId(1);
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+        for read_only in [false, true] {
+            let (dest_service, _tmp) = make_local_service_with_volume("", None);
+            let (store, data_tmp, _idx_tmp) = make_split_dir_store();
+            let copying = data_tmp.path().join("copying");
+            std::fs::create_dir_all(&copying).unwrap();
+            let (_, vol) = store.find_volume(vid).unwrap();
+            if read_only {
+                vol.set_read_only_persist(false, false).unwrap();
+            }
+            *dest_service.state.store.write().unwrap() = store;
+
+            set_mode(&copying, 0o555);
+            let result = run_volume_copy(&dest_service, port).await;
+            set_mode(&copying, 0o755);
+            let err = result.expect_err("a replica that cannot be backed up must stay");
+            assert!(err.message().contains("preserve files"), "{err:?}");
+            let mut late = Needle {
+                id: NeedleId(12),
+                data: b"late".to_vec(),
+                data_size: 4,
+                ..Needle::default()
+            };
+            assert_eq!(
+                vol.write_needle(&mut late, true, false).is_err(),
+                read_only,
+                "the replica must refuse what it refused before"
+            );
+        }
     }
 
     // A replica that a failed delete closed has no data behind it, so it must
