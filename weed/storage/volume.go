@@ -720,26 +720,26 @@ func (v *Volume) ClaimCompaction() (release func(), err error) {
 	return func() { v.isCompactionInProgress.Store(false) }, nil
 }
 
+// ErrVolumeBeingReplaced refuses a read-only or writable mark between
+// StopWrites and ResumeWrites.
+var ErrVolumeBeingReplaced = errors.New("being replaced by a copy")
+
 // StopWrites refuses writes and deletes until ResumeWrites, and returns what
 // the volume refused before. It waits for the write in flight: one whose fsync
-// fails can still make the volume unavailable. The stop is not a read-only
-// mark, so marks set meanwhile stay.
+// fails can still make the volume unavailable. Marks are refused too: a copy
+// that fails mounts the volume again with the ones returned here.
 func (v *Volume) StopWrites() (noWriteOrDelete, noWriteCanDelete, unavailable bool, unavailableReason string) {
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()
-	_, noWriteOrDelete, noWriteCanDelete, _ = v.ReadOnlyReasons()
-	unavailableReason, unavailable = v.UnavailableReason()
-	v.setWritesStopped(true)
-	return
+	v.noWriteLock.Lock()
+	defer v.noWriteLock.Unlock()
+	v.writesStopped = true
+	return v.noWriteOrDelete || v.ioUnavailable, v.noWriteCanDelete, v.ioUnavailable, v.ioUnavailableError
 }
 
 func (v *Volume) ResumeWrites() {
-	v.setWritesStopped(false)
-}
-
-func (v *Volume) setWritesStopped(stopped bool) {
 	v.noWriteLock.Lock()
-	v.writesStopped = stopped
+	v.writesStopped = false
 	v.noWriteLock.Unlock()
 }
 

@@ -78,18 +78,32 @@ func TestStopWritesRefusesLaterWritesUntilResumed(t *testing.T) {
 	}
 }
 
-func TestResumeWritesKeepsReadOnlyMarkSetMeanwhile(t *testing.T) {
+// A failed copy mounts the volume again with the marks StopWrites returned.
+func TestMarksAreRefusedWhileWritesAreStopped(t *testing.T) {
 	v := newStopWritesTestVolume(t)
 	location := newTestLocation(10, false, 0)
 	location.SetVolume(1, v)
+	store := &Store{Locations: []*DiskLocation{location}}
+	marks := map[string]func() error{
+		"read-only":  func() error { return store.MarkVolumeReadonly(1, false, true) },
+		"can delete": func() error { return store.MarkVolumeReadonly(1, true, false) },
+		"writable":   func() error { return store.MarkVolumeWritable(1, false) },
+	}
 
 	v.StopWrites()
-	if err := (&Store{Locations: []*DiskLocation{location}}).MarkVolumeReadonly(1, false, false); err != nil {
-		t.Fatalf("mark read-only: %v", err)
+	for name, mark := range marks {
+		if err := mark(); !errors.Is(err, ErrVolumeBeingReplaced) {
+			t.Errorf("%s mark while the writes are stopped: %v", name, err)
+		}
 	}
 	v.ResumeWrites()
-	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); !errors.Is(err, ErrorReadOnly) {
-		t.Errorf("write to a volume marked read-only while its writes were stopped: %v", err)
+	if readOnly, _, _, _ := v.ReadOnlyReasons(); readOnly {
+		t.Error("a refused mark was set")
+	}
+	for name, mark := range marks {
+		if err := mark(); err != nil {
+			t.Errorf("%s mark after the resume: %v", name, err)
+		}
 	}
 }
 

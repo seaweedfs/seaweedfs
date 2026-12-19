@@ -282,6 +282,9 @@ func volumeStatusError(err error) error {
 	if errors.Is(err, storage.ErrInsufficientSpace) {
 		return status.Error(codes.ResourceExhausted, err.Error())
 	}
+	if errors.Is(err, storage.ErrVolumeBeingReplaced) {
+		return status.Error(codes.Unavailable, err.Error())
+	}
 	return err
 }
 
@@ -469,7 +472,7 @@ func (vs *VolumeServer) VolumeMarkReadonly(ctx context.Context, req *volume_serv
 	}
 
 	if err := vs.makeVolumeReadonly(ctx, v, req.GetCanDelete(), req.GetPersist()); err != nil {
-		return resp, err
+		return resp, volumeStatusError(err)
 	}
 
 	return resp, nil
@@ -488,7 +491,7 @@ func (vs *VolumeServer) VolumeMarkWritable(ctx context.Context, req *volume_serv
 	}
 
 	if err := vs.makeVolumeWritable(ctx, v, req.OnlyCanDelete); err != nil {
-		return resp, err
+		return resp, volumeStatusError(err)
 	}
 
 	return resp, nil

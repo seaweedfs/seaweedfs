@@ -561,7 +561,7 @@ impl VolumeGrpcService {
                 crate::storage::volume::VolumeError::NotFound => {
                     Status::not_found(format!("volume {} not found", vid))
                 }
-                _ => Status::internal(e.to_string()),
+                e => Status::from(e),
             })?;
         self.state.volume_state_notify.notify_one();
 
@@ -2219,10 +2219,7 @@ impl VolumeServer for VolumeGrpcService {
             let res = store
                 .find_volume(vid)
                 .ok_or_else(|| Status::not_found(format!("volume {} not found", vid)))
-                .and_then(|(_, vol)| {
-                    vol.set_writable(req.only_can_delete)
-                        .map_err(|e| Status::internal(e.to_string()))
-                });
+                .and_then(|(_, vol)| vol.set_writable(req.only_can_delete).map_err(Status::from));
             if res.is_ok() {
                 self.state.volume_state_notify.notify_one();
             }
@@ -13452,14 +13449,21 @@ mod tests {
             "a delete after the read can still make the volume unavailable"
         );
 
-        vol.set_no_write_or_delete(true);
+        use crate::storage::volume::VolumeError;
+        for marked in [
+            vol.set_read_only_persist(false, true),
+            vol.set_read_only_persist(true, false),
+            vol.set_writable(false).map(|_| ()),
+        ] {
+            assert!(
+                matches!(marked, Err(VolumeError::BeingReplaced(_))),
+                "a failed copy would lose the mark: {marked:?}"
+            );
+        }
         vol.resume_writes();
-        assert!(
-            vol.write_needle(&mut late, true, false).is_err(),
-            "a read-only mark set while the writes were stopped stays"
-        );
-        vol.set_no_write_or_delete(false);
         vol.write_needle(&mut late, true, true).unwrap();
+        vol.set_read_only_persist(false, true).unwrap();
+        vol.set_writable(false).unwrap();
     }
 
     // The copy waits for the write in flight under the store lock, so a commit

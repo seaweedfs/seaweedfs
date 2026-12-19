@@ -1111,6 +1111,10 @@ func (s *Store) MarkVolumeReadonly(i needle.VolumeId, canDelete bool, persist bo
 		}
 	}
 	v.noWriteLock.Lock()
+	if v.writesStopped {
+		v.noWriteLock.Unlock()
+		return fmt.Errorf("volume %d is %w", i, ErrVolumeBeingReplaced)
+	}
 	if canDelete && !persist && v.noWriteOrDelete {
 		// a transient canDelete mark (the master's quarantine) must not
 		// relax a strict freeze, such as an encode's, that it raced
@@ -1167,6 +1171,10 @@ func (s *Store) MarkVolumeWritable(i needle.VolumeId, onlyCanDelete bool) error 
 	if v.ioUnavailable {
 		v.noWriteLock.Unlock()
 		return fmt.Errorf("volume %d cannot be marked writable: %w", i, v.UnavailableError())
+	}
+	if v.writesStopped {
+		v.noWriteLock.Unlock()
+		return fmt.Errorf("volume %d is %w", i, ErrVolumeBeingReplaced)
 	}
 	if onlyCanDelete && v.noWriteOrDelete {
 		v.noWriteLock.Unlock()

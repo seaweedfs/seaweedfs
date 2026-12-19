@@ -74,6 +74,9 @@ pub enum VolumeError {
     #[error("volume is unavailable: {0}")]
     Unavailable(String),
 
+    #[error("volume {0} is being replaced by a copy")]
+    BeingReplaced(VolumeId),
+
     #[error("volume size limit exceeded: current {current}, limit {limit}")]
     SizeLimitExceeded { current: u64, limit: u64 },
 
@@ -4445,14 +4448,24 @@ impl Volume {
         self.set_no_write_flag(NO_WRITE_OR_DELETE, value);
     }
 
-    /// Refuses writes and deletes until `resume_writes`. It is not a read-only
-    /// mark, so marks set meanwhile stay.
+    /// Refuses writes, deletes and marks until `resume_writes`. Callers hold
+    /// the data file sync lock.
     pub(crate) fn stop_writes(&self) {
         self.writes_stopped.store(true, Ordering::Release);
     }
 
     pub(crate) fn resume_writes(&self) {
         self.writes_stopped.store(false, Ordering::Release);
+    }
+
+    /// A copy that fails mounts the volume again with the marks it had when its
+    /// writes were stopped, so one set later would be lost. Callers hold the
+    /// data file sync lock.
+    fn check_not_being_replaced(&self) -> Result<(), VolumeError> {
+        if self.writes_stopped.load(Ordering::Acquire) {
+            return Err(VolumeError::BeingReplaced(self.id));
+        }
+        Ok(())
     }
 
     pub fn is_no_write_can_delete(&self) -> bool {
@@ -5183,6 +5196,7 @@ impl Volume {
         // racing mark-writable cannot interleave a save of half-applied state.
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _guard = self.data_file_access_control.write_lock();
+        self.check_not_being_replaced()?;
         self.set_read_only_persist_held(can_delete, persist)
     }
 
@@ -5276,6 +5290,7 @@ impl Volume {
         }
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _guard = self.data_file_access_control.write_lock();
+        self.check_not_being_replaced()?;
         let (was_no_write_or_delete, was_no_write_can_delete) = self.no_write_flags();
         if only_can_delete && was_no_write_or_delete {
             return Ok(false);
