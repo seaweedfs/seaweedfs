@@ -10,10 +10,8 @@ import (
 	"github.com/gorilla/mux"
 )
 
-// Clients take /v1/config's endpoints as the complete list of what they may
-// call: a route served but not advertised is never used (views were, until
-// this list existed), and one advertised but not served fails at the call.
-// The list must equal the /v1/{prefix} routes RegisterRoutes serves.
+// A route served but not advertised is never called, and one advertised but not
+// served fails at the call.
 func TestAdvertisedEndpointsMatchRoutes(t *testing.T) {
 	router := mux.NewRouter()
 	(&Server{}).RegisterRoutes(router)
