@@ -130,6 +130,9 @@ func (vs *VolumeServer) VolumeTailReceiver(ctx context.Context, req *volume_serv
 
 	emptyWrites := make(map[types.NeedleId]uint64)
 	return resp, operation.TailVolumeFromSource(pb.ServerAddress(req.SourceVolumeServer), v.Id, req.SinceNs, int(req.IdleTimeoutSeconds), func(n *needle.Needle) error {
+		if vs.store.GetVolume(v.Id) != v {
+			return fmt.Errorf("volume %d was unmounted or replaced during the tail", v.Id)
+		}
 		return writeTailedNeedle(vs.store, v.Id, n, emptyWrites)
 	}, vs.grpcDialOption, vs.guardedGrpcDialOption(req.SourceVolumeServer))
 

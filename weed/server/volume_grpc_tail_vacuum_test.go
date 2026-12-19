@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -206,5 +208,63 @@ func TestTailRepeatsEmptyWrite(t *testing.T) {
 	}
 	if err := read(2); !errors.Is(err, storage.ErrorDeleted) {
 		t.Errorf("an empty write and its delete, sent twice: err %v, want deleted", err)
+	}
+}
+
+// changedTargetServer sends the same records again once the target has applied
+// them and its volume has changed.
+type changedTargetServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	source, target *storage.Store
+	change         func() error
+}
+
+func (s *changedTargetServer) VolumeTailSender(req *volume_server_pb.VolumeTailSenderRequest, stream volume_server_pb.VolumeServer_VolumeTailSenderServer) error {
+	vid := needle.VolumeId(req.VolumeId)
+	send := func() error {
+		_, err := sendNeedlesSince(stream, s.source.GetVolume(vid), 0, &storage.TailPosition{})
+		return err
+	}
+	if err := send(); err != nil {
+		return err
+	}
+	for {
+		if _, err := s.target.ReadVolumeNeedle(vid, &needle.Needle{Id: 1}, nil, nil); err == nil {
+			break
+		}
+		if err := stream.Context().Err(); err != nil {
+			return err
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := s.change(); err != nil {
+		return err
+	}
+	return send()
+}
+
+// What the receiver has applied says nothing about a volume that took the
+// place of the one it started with.
+func TestTailFailsWhenTargetChanges(t *testing.T) {
+	const vid = needle.VolumeId(66)
+	for _, remount := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remount=%v", remount), func(t *testing.T) {
+			source, target := newTailTestStore(t, vid), newTailTestStore(t, vid)
+			writeTailTestNeedle(t, source, vid, 1, 7, nil)
+			change := func() error {
+				err := target.UnmountVolume(vid)
+				if err == nil && remount {
+					err = target.MountVolume(vid, nil)
+				}
+				return err
+			}
+			port := serveGrpc(t, func(s *grpc.Server) {
+				volume_server_pb.RegisterVolumeServerServer(s, &changedTargetServer{source: source, target: target, change: change})
+			})
+			err := runTailReceiver(t, target, pb.ServerAddress(fmt.Sprintf("127.0.0.1:%d.%d", port-10000, port)), vid, 0)
+			if err == nil || !strings.Contains(err.Error(), "unmounted or replaced") {
+				t.Errorf("tail: err %v, want the volume was unmounted or replaced", err)
+			}
+		})
 	}
 }
