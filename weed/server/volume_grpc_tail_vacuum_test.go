@@ -3,12 +3,14 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -164,5 +166,45 @@ func TestTailAfterCopyOfVacuumedVolume(t *testing.T) {
 		if _, err := target.ReadVolumeNeedle(vid, &needle.Needle{Id: types.Uint64ToNeedleId(k)}, nil, nil); err != nil {
 			t.Errorf("key %d after the copy and the tail: %v", k, err)
 		}
+	}
+}
+
+type repeatedTailServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	delegate *VolumeServer
+}
+
+func (s *repeatedTailServer) VolumeTailSender(req *volume_server_pb.VolumeTailSenderRequest, stream volume_server_pb.VolumeServer_VolumeTailSenderServer) error {
+	if err := s.delegate.VolumeTailSender(req, stream); err != nil {
+		return err
+	}
+	return s.delegate.VolumeTailSender(req, stream)
+}
+
+// A sender that starts again after a vacuum repeats the empty writes the
+// receiver has applied. They are not deletes.
+func TestTailRepeatsEmptyWrite(t *testing.T) {
+	const vid = needle.VolumeId(65)
+	source := newTailTestStore(t, vid)
+	writeTailTestNeedle(t, source, vid, 1, 7, nil)
+	writeTailTestNeedle(t, source, vid, 2, 7, nil)
+	deleteTailTestNeedle(t, source, vid, 2, 7)
+	port := serveGrpc(t, func(s *grpc.Server) {
+		volume_server_pb.RegisterVolumeServerServer(s, &repeatedTailServer{delegate: &VolumeServer{store: source}})
+	})
+
+	target := newTailTestStore(t, vid)
+	if err := runTailReceiver(t, target, pb.ServerAddress(fmt.Sprintf("127.0.0.1:%d.%d", port-10000, port)), vid, 0); err != nil {
+		t.Fatalf("tail: %v", err)
+	}
+	read := func(k uint64) error {
+		_, err := target.ReadVolumeNeedle(vid, &needle.Needle{Id: types.Uint64ToNeedleId(k)}, nil, nil)
+		return err
+	}
+	if err := read(1); err != nil {
+		t.Errorf("an empty write sent twice: %v", err)
+	}
+	if err := read(2); !errors.Is(err, storage.ErrorDeleted) {
+		t.Errorf("an empty write and its delete, sent twice: err %v, want deleted", err)
 	}
 }

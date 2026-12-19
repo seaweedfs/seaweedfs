@@ -12,6 +12,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
 
 func (vs *VolumeServer) VolumeTailSender(req *volume_server_pb.VolumeTailSenderRequest, stream volume_server_pb.VolumeServer_VolumeTailSenderServer) error {
@@ -127,17 +128,24 @@ func (vs *VolumeServer) VolumeTailReceiver(ctx context.Context, req *volume_serv
 
 	defer glog.V(1).Infof("receive tailing volume %d finished", v.Id)
 
+	emptyWrites := make(map[types.NeedleId]uint64)
 	return resp, operation.TailVolumeFromSource(pb.ServerAddress(req.SourceVolumeServer), v.Id, req.SinceNs, int(req.IdleTimeoutSeconds), func(n *needle.Needle) error {
-		return writeTailedNeedle(vs.store, v.Id, n)
+		return writeTailedNeedle(vs.store, v.Id, n, emptyWrites)
 	}, vs.grpcDialOption, vs.guardedGrpcDialOption(req.SourceVolumeServer))
 
 }
 
 // writeTailedNeedle applies one tailed .dat record. A delete and an empty
 // write both arrive as a size-0 record; it is a delete when the key already
-// has a record here, and an empty write otherwise.
-func writeTailedNeedle(store *storage.Store, vid needle.VolumeId, n *needle.Needle) error {
-	if v := store.GetVolume(vid); v != nil && n.Size == 0 {
+// has a record here, and an empty write otherwise. A sender that starts again
+// after a vacuum repeats records, so emptyWrites keeps the append time at the
+// source of each empty write applied.
+func writeTailedNeedle(store *storage.Store, vid needle.VolumeId, n *needle.Needle, emptyWrites map[types.NeedleId]uint64) error {
+	isEmpty, appendAtNs := n.Size == 0, n.AppendAtNs
+	if isEmpty && appendAtNs > 0 && emptyWrites[n.Id] == appendAtNs {
+		return nil
+	}
+	if v := store.GetVolume(vid); v != nil && isEmpty {
 		size, found, err := v.LookupNeedle(n.Id)
 		if err != nil {
 			return err
@@ -150,5 +158,8 @@ func writeTailedNeedle(store *storage.Store, vid needle.VolumeId, n *needle.Need
 		}
 	}
 	_, err := store.WriteVolumeNeedle(vid, n, false, false)
+	if err == nil && isEmpty {
+		emptyWrites[n.Id] = appendAtNs
+	}
 	return err
 }

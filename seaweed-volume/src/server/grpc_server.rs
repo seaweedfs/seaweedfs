@@ -3339,6 +3339,7 @@ impl VolumeServer for VolumeGrpcService {
             .into_inner();
 
         let state = self.state.clone();
+        let mut empty_writes = std::collections::HashMap::new();
 
         // Receive needles from source and write locally
         while let Some(resp) = stream
@@ -3405,6 +3406,13 @@ impl VolumeServer for VolumeGrpcService {
                         resp_version
                     )));
                 }
+                if version >= VERSION_3 {
+                    n.append_at_ns = u64::from_be_bytes(
+                        needle_body[NEEDLE_CHECKSUM_SIZE..min_footer]
+                            .try_into()
+                            .unwrap(),
+                    );
+                }
             }
 
             // Write needle to local volume
@@ -3412,7 +3420,7 @@ impl VolumeServer for VolumeGrpcService {
                 let store = state.store.read().unwrap();
                 store.writable_volume(vid)
             };
-            vol.and_then(|vol| write_tailed_needle(&vol, &mut n))
+            vol.and_then(|vol| write_tailed_needle(&vol, &mut n, &mut empty_writes))
                 .map_err(|e| Status::internal(format!("write needle: {}", e)))?;
         }
 
@@ -6163,12 +6171,19 @@ use copy_source::SourceVolumeStatus;
 
 /// Go's writeTailedNeedle: a delete and an empty write both arrive as a
 /// size-0 record; it is a delete when the key already has a record here,
-/// and an empty write otherwise.
+/// and an empty write otherwise. A sender that starts again after a vacuum
+/// repeats records, so `empty_writes` keeps the append time at the source of
+/// each empty write applied.
 fn write_tailed_needle(
     vol: &crate::storage::volume::Volume,
     n: &mut Needle,
+    empty_writes: &mut std::collections::HashMap<NeedleId, u64>,
 ) -> Result<(), crate::storage::volume::VolumeError> {
-    if n.size.0 == 0 {
+    let (is_empty, append_at_ns) = (n.size.0 == 0, n.append_at_ns);
+    if is_empty {
+        if append_at_ns > 0 && empty_writes.get(&n.id) == Some(&append_at_ns) {
+            return Ok(());
+        }
         if let Some(size) = vol.lookup_needle(n.id)? {
             if !size.is_deleted() {
                 vol.delete_needle(n, false)?;
@@ -6176,7 +6191,11 @@ fn write_tailed_needle(
             return Ok(());
         }
     }
-    vol.write_needle(n, true, false).map(|_| ())
+    vol.write_needle(n, true, false)?;
+    if is_empty {
+        empty_writes.insert(n.id, append_at_ns);
+    }
+    Ok(())
 }
 
 /// Deletes a VolumeCopy destination replica but keeps its remote data: its
@@ -13059,6 +13078,7 @@ mod tests {
             .find_volume(VolumeId(1))
             .unwrap()
             .1;
+        let mut empty_writes = std::collections::HashMap::new();
         let (live, deleted, fresh) = (NeedleId(1), NeedleId(2), NeedleId(3));
         let record = |id: NeedleId, data: &[u8]| Needle {
             id,
@@ -13067,13 +13087,13 @@ mod tests {
             data_size: data.len() as u32,
             ..Needle::default()
         };
-        write_tailed_needle(&vol, &mut record(live, b"live")).unwrap();
-        write_tailed_needle(&vol, &mut record(deleted, b"deleted")).unwrap();
+        write_tailed_needle(&vol, &mut record(live, b"live"), &mut empty_writes).unwrap();
+        write_tailed_needle(&vol, &mut record(deleted, b"deleted"), &mut empty_writes).unwrap();
         vol.delete_needle(&mut record(deleted, b""), false).unwrap();
         let (file_count, deleted_count) = (vol.file_count(), vol.deleted_count());
 
         for id in [live, deleted, fresh] {
-            write_tailed_needle(&vol, &mut record(id, b"")).unwrap();
+            write_tailed_needle(&vol, &mut record(id, b""), &mut empty_writes).unwrap();
         }
 
         let read = |id: NeedleId| vol.read_needle(&mut record(id, b""));
@@ -13083,8 +13103,23 @@ mod tests {
         assert_eq!(vol.file_count(), file_count + 1);
         assert_eq!(vol.deleted_count(), deleted_count + 1);
 
-        write_tailed_needle(&vol, &mut record(fresh, b"")).unwrap();
+        write_tailed_needle(&vol, &mut record(fresh, b""), &mut empty_writes).unwrap();
         assert!(matches!(read(fresh), Err(VolumeError::Deleted)));
+
+        let repeated = NeedleId(4);
+        let mut tail_at = |append_at_ns: u64| {
+            let mut n = record(repeated, b"");
+            n.append_at_ns = append_at_ns;
+            write_tailed_needle(&vol, &mut n, &mut empty_writes).unwrap();
+        };
+        tail_at(100);
+        tail_at(100);
+        assert!(matches!(read(repeated), Ok(0)), "an empty write sent twice");
+        tail_at(200);
+        assert!(
+            matches!(read(repeated), Err(VolumeError::Deleted)),
+            "its delete"
+        );
     }
 
     /// Go's TestTailAfterCopyOfVacuumedVolume, with the rows of a vacuumed
