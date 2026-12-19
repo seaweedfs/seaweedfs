@@ -176,8 +176,11 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 		MetadataVersion:  1,
 	}
 	// Nothing is written for a caller who may not create the view.
+	var namespaceCreatedAt time.Time
 	if err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.tablesManager.AuthorizeCreateView(r.Context(), s3tables.NewManagerClient(client), createReq, identityName)
+		var authErr error
+		namespaceCreatedAt, authErr = s.tablesManager.AuthorizeCreateView(r.Context(), s3tables.NewManagerClient(client), createReq, identityName)
+		return authErr
 	}); err != nil {
 		writeCreateError(err)
 		return
@@ -201,7 +204,8 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	var createResp s3tables.CreateViewResponse
 	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(r.Context()), mgrClient, "CreateView", createReq, &createResp, identityName)
+		createCtx := s3tables.WithNamespaceCreatedAt(s3tables.WithCatalogAssignedLocation(r.Context()), namespaceCreatedAt)
+		return s.tablesManager.Execute(createCtx, mgrClient, "CreateView", createReq, &createResp, identityName)
 	})
 	if err != nil {
 		// After any other failure a record may still name the file.

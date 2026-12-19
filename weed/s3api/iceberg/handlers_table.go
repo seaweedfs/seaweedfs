@@ -114,15 +114,18 @@ func (s *Server) handleListTables(w http.ResponseWriter, r *http.Request) {
 
 // authorizeCreateTable checks the caller may create the table at location, for
 // the create paths that touch the bucket before the catalog registers it.
-func (s *Server) authorizeCreateTable(ctx context.Context, bucketARN string, namespace []string, tableName, identityName, location string) error {
-	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		return s.tablesManager.AuthorizeCreateTable(ctx, s3tables.NewManagerClient(client), &s3tables.CreateTableRequest{
+func (s *Server) authorizeCreateTable(ctx context.Context, bucketARN string, namespace []string, tableName, identityName, location string) (namespaceCreatedAt time.Time, err error) {
+	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		var authErr error
+		namespaceCreatedAt, authErr = s.tablesManager.AuthorizeCreateTable(ctx, s3tables.NewManagerClient(client), &s3tables.CreateTableRequest{
 			TableBucketARN:   bucketARN,
 			Namespace:        namespace,
 			Name:             tableName,
 			MetadataLocation: location,
 		}, identityName)
+		return authErr
 	})
+	return namespaceCreatedAt, err
 }
 
 // placeNewEntry is the catalog-assigned location of a new table or view; a
@@ -261,6 +264,8 @@ type createTablePlan struct {
 	metadataLocation string
 	metadataBucket   string
 	metadataPath     string
+	// namespaceCreatedAt identifies the namespace the create was authorized in.
+	namespaceCreatedAt time.Time
 }
 
 // planCreateTable checks a create of req.Name in namespace and builds the
@@ -360,7 +365,8 @@ func (s *Server) planCreateTable(ctx context.Context, bucketName string, namespa
 	// Both branches below write into the table bucket, and stage-create never
 	// reaches the registration that carries the authorization, so the caller has
 	// to pass the CreateTable gate here.
-	if authErr := s.authorizeCreateTable(ctx, bucketARN, namespace, tableName, identityName, metadataLocation); authErr != nil {
+	namespaceCreatedAt, authErr := s.authorizeCreateTable(ctx, bucketARN, namespace, tableName, identityName, metadataLocation)
+	if authErr != nil {
 		return nil, managerRequestError(authErr)
 	}
 	// Registration confines the location to the table's namespace, but both
@@ -374,20 +380,21 @@ func (s *Server) planCreateTable(ctx context.Context, bucketName string, namespa
 		}
 	}
 	return &createTablePlan{
-		bucketName:       bucketName,
-		bucketARN:        bucketARN,
-		namespace:        namespace,
-		tableName:        tableName,
-		tableUUID:        tableUUID,
-		tablePath:        tablePath,
-		location:         location,
-		clientLocation:   clientLocation,
-		metadata:         metadata,
-		metadataBytes:    metadataBytes,
-		metadataFileName: metadataFileName,
-		metadataLocation: metadataLocation,
-		metadataBucket:   metadataBucket,
-		metadataPath:     metadataPath,
+		bucketName:         bucketName,
+		bucketARN:          bucketARN,
+		namespace:          namespace,
+		tableName:          tableName,
+		tableUUID:          tableUUID,
+		tablePath:          tablePath,
+		location:           location,
+		clientLocation:     clientLocation,
+		metadata:           metadata,
+		metadataBytes:      metadataBytes,
+		metadataFileName:   metadataFileName,
+		metadataLocation:   metadataLocation,
+		metadataBucket:     metadataBucket,
+		metadataPath:       metadataPath,
+		namespaceCreatedAt: namespaceCreatedAt,
 	}, nil
 }
 
@@ -431,7 +438,8 @@ func (s *Server) registerCreateTable(ctx context.Context, plan *createTablePlan,
 
 	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(ctx), mgrClient, "CreateTable", createReq, &createResp, identityName)
+		createCtx := s3tables.WithNamespaceCreatedAt(s3tables.WithCatalogAssignedLocation(ctx), plan.namespaceCreatedAt)
+		return s.tablesManager.Execute(createCtx, mgrClient, "CreateTable", createReq, &createResp, identityName)
 	})
 	if err == nil && createResp.MetadataLocation != metadataLocation {
 		// Another create registered the name first.
@@ -505,7 +513,7 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid metadata-location: "+err.Error())
 		return
 	}
-	if authErr := s.authorizeCreateTable(r.Context(), bucketARN, namespace, req.Name, identityName, req.MetadataLocation); authErr != nil {
+	if _, authErr := s.authorizeCreateTable(r.Context(), bucketARN, namespace, req.Name, identityName, req.MetadataLocation); authErr != nil {
 		writeManagerError(w, authErr)
 		return
 	}

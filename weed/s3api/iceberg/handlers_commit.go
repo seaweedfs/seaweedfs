@@ -192,7 +192,8 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 				// From here the commit creates the table, writing its metadata
 				// file before the create that authorizes it. The gate takes a
 				// metadata file's location, as that create passes it.
-				if authErr := s.authorizeCreateTable(authCtx, bucketARN, namespace, tableName, identityName, location+"/metadata/v1.metadata.json"); authErr != nil {
+				namespaceCreatedAt, authErr := s.authorizeCreateTable(authCtx, bucketARN, namespace, tableName, identityName, location+"/metadata/v1.metadata.json")
+				if authErr != nil {
 					writeManagerError(w, authErr)
 					return
 				}
@@ -229,7 +230,7 @@ func (s *Server) handleUpdateTable(w http.ResponseWriter, r *http.Request) {
 
 				repairManifests(location)
 
-				result, reqErr := s.finalizeCreateOnCommit(r.Context(), createOnCommitInput{
+				result, reqErr := s.finalizeCreateOnCommit(s3tables.WithNamespaceCreatedAt(r.Context(), namespaceCreatedAt), createOnCommitInput{
 					bucketARN:         bucketARN,
 					markerBucket:      bucketName,
 					namespace:         namespace,

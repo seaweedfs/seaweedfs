@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
@@ -415,5 +416,47 @@ func TestCreateViewThatLosesTheRaceCleansUpAfterADisconnect(t *testing.T) {
 		if strings.HasSuffix(p, ".metadata.json") && p != path.Join(s3tables.TablesPath, strings.TrimPrefix(won.MetadataLocation, "s3://")) {
 			t.Errorf("losing create left %s", p)
 		}
+	}
+}
+
+// Deleting a namespace takes the metadata file staged in it along, so a create
+// must not register that file in a namespace created again under the name.
+func TestCreateIsRefusedWhenItsNamespaceWasReplaced(t *testing.T) {
+	const bucket = "warehouse"
+	for name, create := range map[string]func(*Server, http.ResponseWriter){
+		"view": func(s *Server, w http.ResponseWriter) {
+			s.handleCreateView(w, newCreateViewRequest(t, "ns", "entry", "SELECT 1"))
+		},
+		"table": func(s *Server, w http.ResponseWriter) {
+			s.handleCreateTable(w, newCreateTableRequest(t, bucket, "ns", `{"name":"entry"}`, s3_constants.AccountAdminId))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fc := newMemFiler()
+			seedNamespace(fc, bucket, "ns", s3_constants.AccountAdminId)
+			staged := false
+			s := NewServer(&metadataWriteFiler{fc, func() error {
+				staged = true
+				namespacePath := s3tables.GetNamespacePath(bucket, "ns")
+				if _, err := fc.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: path.Dir(namespacePath), Name: path.Base(namespacePath)}); err != nil {
+					return err
+				}
+				meta, _ := json.Marshal(map[string]any{"namespace": []string{"ns"}, "ownerAccountId": s3_constants.AccountAdminId, "createdAt": time.Now()})
+				fc.seed(namespacePath, &filer_pb.Entry{Name: "ns", IsDirectory: true, Extended: map[string][]byte{s3tables.ExtendedKeyMetadata: meta}})
+				return nil
+			}}, nil)
+
+			w := httptest.NewRecorder()
+			create(s, w)
+			if !staged {
+				t.Fatal("no metadata file was staged")
+			}
+			if w.Code != http.StatusNotFound {
+				t.Errorf("status = %d, want %d (body: %s)", w.Code, http.StatusNotFound, w.Body.String())
+			}
+			if _, ok := fc.entries[s3tables.GetTablePath(bucket, "ns", "entry")]; ok {
+				t.Error("registered in the namespace that replaced the one the create was authorized in")
+			}
+		})
 	}
 }

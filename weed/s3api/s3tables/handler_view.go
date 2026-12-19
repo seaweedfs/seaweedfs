@@ -16,15 +16,14 @@ import (
 )
 
 // createViewTarget is the namespace a create resolved to, once the caller has
-// been authorized to put a view there. isNamespace accepts only the namespace
-// record the authorization read.
+// been authorized to put a view there.
 type createViewTarget struct {
-	bucketName     string
-	namespaceName  string
-	viewName       string
-	ownerAccountID string
-	auth           authContext
-	isNamespace    func(*filer_pb.Entry) bool
+	bucketName         string
+	namespaceName      string
+	viewName           string
+	ownerAccountID     string
+	auth               authContext
+	namespaceCreatedAt time.Time
 }
 
 // authorizeCreateView validates the names a create names and checks the caller
@@ -81,18 +80,18 @@ func (h *S3TablesHandler) authorizeCreateView(w http.ResponseWriter, r *http.Req
 		return nil, ErrAccessDenied
 	}
 	// The view is bound to the namespace record it was authorized against.
-	isNamespace := isNamespaceCreatedAt(namespaceMetadata.CreatedAt)
-	if err := h.refuseClaimedNamespace(w, r, filerClient, namespacePath, namespaceName, isNamespace); err != nil {
+	namespaceCreatedAt := boundNamespace(r.Context(), namespaceMetadata.CreatedAt)
+	if err := h.refuseClaimedNamespace(w, r, filerClient, namespacePath, namespaceName, isNamespaceCreatedAt(namespaceCreatedAt)); err != nil {
 		return nil, err
 	}
 
 	return &createViewTarget{
-		bucketName:     bucketName,
-		namespaceName:  namespaceName,
-		viewName:       viewName,
-		ownerAccountID: namespaceMetadata.OwnerAccountID,
-		auth:           auth,
-		isNamespace:    isNamespace,
+		bucketName:         bucketName,
+		namespaceName:      namespaceName,
+		viewName:           viewName,
+		ownerAccountID:     namespaceMetadata.OwnerAccountID,
+		auth:               auth,
+		namespaceCreatedAt: namespaceCreatedAt,
 	}, nil
 }
 
@@ -213,7 +212,7 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		if err := h.claimCatalogEntryAt(r.Context(), client, bucketName, viewPath, root, attrs, viewPath); err != nil {
 			return err
 		}
-		return h.confirmParent(r.Context(), client, GetNamespacePath(bucketName, namespaceName), target.isNamespace, viewPath, attrs, viewPath)
+		return h.confirmParent(r.Context(), client, GetNamespacePath(bucketName, namespaceName), isNamespaceCreatedAt(target.namespaceCreatedAt), viewPath, attrs, viewPath)
 	})
 	if err != nil {
 		if errors.Is(err, ErrNameTaken) {
