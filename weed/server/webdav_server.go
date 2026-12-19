@@ -1249,7 +1249,7 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 					}
 					resp, err := filer_pb.CreateEntryWithResponse(ctx, client, request)
 					if err != nil {
-						if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+						if filer_pb.IsFilerVerdict(err) {
 							// refused before anything was stored
 							f.fs.deleteChunks(append(f.saved, manifests...))
 						}
