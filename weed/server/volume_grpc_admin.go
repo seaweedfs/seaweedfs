@@ -84,7 +84,18 @@ func (vs *VolumeServer) DeleteCollection(ctx context.Context, req *volume_server
 		return resp, err
 	}
 
-	err := vs.store.DeleteCollection(req.Collection)
+	vs.replacedLock.RLock()
+	defer vs.replacedLock.RUnlock()
+	if err := vs.checkCollectionDeletable(req.Collection); err != nil {
+		return resp, err
+	}
+
+	// The master only asks servers that list a volume of the collection, so the
+	// backups go first: a failure leaves the volumes for a retry to find.
+	err := vs.removeCollectionBackups(req.Collection)
+	if err == nil {
+		err = vs.store.DeleteCollection(req.Collection)
+	}
 
 	if err != nil {
 		glog.Errorf("delete collection %s: %v", req.Collection, err)
@@ -282,6 +293,9 @@ func volumeStatusError(err error) error {
 	if errors.Is(err, storage.ErrInsufficientSpace) {
 		return status.Error(codes.ResourceExhausted, err.Error())
 	}
+	if errors.Is(err, storage.ErrVolumeBeingReplaced) {
+		return status.Error(codes.Unavailable, err.Error())
+	}
 	return err
 }
 
@@ -469,7 +483,7 @@ func (vs *VolumeServer) VolumeMarkReadonly(ctx context.Context, req *volume_serv
 	}
 
 	if err := vs.makeVolumeReadonly(ctx, v, req.GetCanDelete(), req.GetPersist()); err != nil {
-		return resp, err
+		return resp, volumeStatusError(err)
 	}
 
 	return resp, nil
@@ -488,7 +502,7 @@ func (vs *VolumeServer) VolumeMarkWritable(ctx context.Context, req *volume_serv
 	}
 
 	if err := vs.makeVolumeWritable(ctx, v, req.OnlyCanDelete); err != nil {
-		return resp, err
+		return resp, volumeStatusError(err)
 	}
 
 	return resp, nil

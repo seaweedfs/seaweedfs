@@ -30,6 +30,23 @@ func TestUnmountVolumeRemovesAllDuplicateCopies(t *testing.T) {
 	require.False(t, found1, "the stale twin on disk 1 must also be unmounted")
 }
 
+// A caller that closed one copy unmounts just that one.
+func TestUnmountVolumeKeepsCopiesNotGiven(t *testing.T) {
+	store := newTestStore(t, 2)
+	const vid = needle.VolumeId(4244)
+
+	closed := createTestVolume(vid, false)
+	store.Locations[0].SetVolume(vid, closed)
+	store.Locations[1].SetVolume(vid, createTestVolume(vid, false))
+
+	require.NoError(t, store.UnmountVolume(vid, closed))
+
+	_, found0 := store.Locations[0].FindVolume(vid)
+	_, found1 := store.Locations[1].FindVolume(vid)
+	require.False(t, found0, "the given copy must be unmounted")
+	require.True(t, found1, "the copy on disk 1 must stay mounted")
+}
+
 // DeleteVolume must likewise destroy every copy of a duplicate volume id, not just
 // the first match, so the stale twin cannot survive the delete.
 func TestDeleteVolumeRemovesAllDuplicateCopies(t *testing.T) {

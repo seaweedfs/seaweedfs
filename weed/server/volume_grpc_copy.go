@@ -2,11 +2,13 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +29,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -37,11 +40,38 @@ const BufferSizeLimit = 1024 * 1024 * 2
 type volumeCopyGuard struct {
 	sync.Mutex
 	copying bool
+	// replacedCollection is the collection of the replica the copy replaces,
+	// which a failed copy puts back.
+	replacedCollection *string
 }
 
 func (vs *VolumeServer) volumeCopyGuard(volumeId uint32) *volumeCopyGuard {
 	guard, _ := vs.volumeCopyGuards.LoadOrStore(volumeId, &volumeCopyGuard{})
 	return guard.(*volumeCopyGuard)
+}
+
+// replaceVolume returns the mounted replica a copy is about to replace, if
+// any. Its collection cannot be deleted until the guard lets go of it.
+func (vs *VolumeServer) replaceVolume(vid needle.VolumeId, guard *volumeCopyGuard) *storage.Volume {
+	vs.replacedLock.Lock()
+	defer vs.replacedLock.Unlock()
+	replaced := vs.store.GetVolume(vid)
+	if replaced != nil {
+		guard.replacedCollection = &replaced.Collection
+	}
+	return replaced
+}
+
+// checkCollectionDeletable refuses to delete a collection while a copy could
+// still put one of its volumes back. Callers hold replacedLock.
+func (vs *VolumeServer) checkCollectionDeletable(collection string) (err error) {
+	vs.volumeCopyGuards.Range(func(vid, guard any) bool {
+		if replaced := guard.(*volumeCopyGuard).replacedCollection; replaced != nil && *replaced == collection {
+			err = status.Errorf(codes.Unavailable, "volume %d is being copied", vid)
+		}
+		return err == nil
+	})
+	return err
 }
 
 // volumeLoadGuard is the storage-layer hook for volume loads: a vid with a
@@ -61,7 +91,7 @@ func (vs *VolumeServer) volumeLoadGuard(vid needle.VolumeId) (func(), bool) {
 }
 
 // VolumeCopy copy the .idx .dat .vif files, and mount the volume
-func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stream volume_server_pb.VolumeServer_VolumeCopyServer) error {
+func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stream volume_server_pb.VolumeServer_VolumeCopyServer) (copyErr error) {
 	if err := vs.checkGrpcAdminAuth(stream.Context()); err != nil {
 		return err
 	}
@@ -89,6 +119,9 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 	guard.copying = true
 	guard.Unlock()
 	defer func() {
+		vs.replacedLock.Lock()
+		guard.replacedCollection = nil
+		vs.replacedLock.Unlock()
 		guard.Lock()
 		guard.copying = false
 		guard.Unlock()
@@ -114,10 +147,14 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 	var stagedIdxFileName, stagedDatFileName, stagedVifFileName string
 	var movedFiles []string
 	var replacedLinks []string
+	var replaced *storage.Volume
 	var replacedRemoved, mounted bool
+	var replacedNoWriteOrDelete, replacedNoWriteCanDelete, replacedUnavailable bool
+	var replacedUnavailableReason string
 	var hasRemoteDatFile bool
 	var copyLocation *storage.DiskLocation
 	var copyReservedSpace uint64
+	var needsReplica bool // the disk is low on space and took the copy only to replace a replica
 	err := operation.WithVolumeServerClientOptions(true, pb.ServerAddress(req.SourceDataNode), func(client volume_server_pb.VolumeServerClient) (err error) {
 		sourceVolumeStatus, err = client.VolumeStatus(stream.Context(), &volume_server_pb.VolumeStatusRequest{
 			VolumeId: req.VolumeId,
@@ -171,6 +208,10 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			return location.DiskType == types.ToDiskType(diskType) &&
 				location.AvailableSpace.Load() > neededSpace
 		}, needle.VolumeId(req.VolumeId))
+		if location == nil && hasRemoteDatFile {
+			location = vs.store.ReserveReplacedLocation(needle.VolumeId(req.VolumeId), types.ToDiskType(diskType), neededSpace)
+			needsReplica = location != nil
+		}
 		if location == nil {
 			return fmt.Errorf("%s %s", util.ErrVolumeNoSpaceLeft, types.ToDiskType(diskType).ReadableString())
 		}
@@ -209,14 +250,6 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		// always clean up after itself.
 		stagedDataBaseFileName = filepath.Join(location.Directory, "copying", filepath.Base(dataBaseFileName))
 		stagedIndexBaseFileName = filepath.Join(location.IdxDirectory, "copying", filepath.Base(indexBaseFileName))
-		if mkErr := os.MkdirAll(filepath.Dir(stagedDataBaseFileName), 0755); mkErr != nil {
-			err = mkErr
-			return fmt.Errorf("create copying dir for volume %d: %w", req.VolumeId, mkErr)
-		}
-		if mkErr := os.MkdirAll(filepath.Dir(stagedIndexBaseFileName), 0755); mkErr != nil {
-			err = mkErr
-			return fmt.Errorf("create copying dir for volume %d: %w", req.VolumeId, mkErr)
-		}
 		stagedIdxFileName = stagedIndexBaseFileName + ".idx"
 		stagedDatFileName = stagedDataBaseFileName + ".dat"
 		stagedVifFileName = stagedDataBaseFileName + ".vif"
@@ -238,6 +271,15 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 				copyReservedSpace = 0
 			}
 		}()
+
+		if mkErr := os.MkdirAll(filepath.Dir(stagedDataBaseFileName), 0755); mkErr != nil {
+			err = mkErr
+			return fmt.Errorf("create copying dir for volume %d: %w", req.VolumeId, mkErr)
+		}
+		if mkErr := os.MkdirAll(filepath.Dir(stagedIndexBaseFileName), 0755); mkErr != nil {
+			err = mkErr
+			return fmt.Errorf("create copying dir for volume %d: %w", req.VolumeId, mkErr)
+		}
 
 		// The staging names are fixed per volume, so a crashed copy can
 		// leave files behind; an optional file the new source lacks (.vif,
@@ -365,9 +407,18 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 				// the same cloud-tier object the source still references.
 				if delErr := vs.store.DeleteVolume(needle.VolumeId(req.VolumeId), false, false, true); delErr != nil {
 					glog.Warningf("discard mounted copy of volume %d: %v", req.VolumeId, delErr)
-					// A refused delete leaves it registered; unlinking its
-					// files now would strand a live replica.
-					keepFiles = vs.store.GetVolume(needle.VolumeId(req.VolumeId)) != nil
+					if copied, found := copyLocation.FindVolume(needle.VolumeId(req.VolumeId)); found {
+						// A refused delete leaves it open; unlinking its files
+						// now would strand a live replica. One that failed
+						// partway broke the copy, so the replaced replica goes
+						// back.
+						if datSize, _, _ := copied.FileStat(); datSize > 0 {
+							keepFiles = true
+							vs.store.ResumeVolumeWrites(copied)
+						} else if unmountErr := vs.store.UnmountVolume(needle.VolumeId(req.VolumeId), copied); unmountErr != nil {
+							glog.Warningf("unmount volume %d after its failed delete: %v", req.VolumeId, unmountErr)
+						}
+					}
 				}
 			}
 			os.Remove(stagedIdxFileName)
@@ -405,24 +456,45 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 					// displaced; put the preserved files back. A surviving
 					// partial — like an incoming .vif kept for a coexisting
 					// EC volume — is dropped so the original comes back.
-					restoreReplacedVolumeFiles(replacedLinks)
+					unrestored, inPlace := restoreReplacedVolumeFiles(replacedLinks)
 					replacedLinks = nil
 					// Only a replica the store deleted gets remounted; an
-					// unmounted one goes back to files on disk, as found.
-					if replacedRemoved {
-						if remountErr := vs.store.MountVolumeClaimed(needle.VolumeId(req.VolumeId), &req.Collection); remountErr != nil {
+					// unmounted one goes back to files on disk, as found. One
+					// with a file missing stays off.
+					if len(unrestored) > 0 || len(inPlace) > 0 {
+						copyErr = fmt.Errorf("%w; the replaced replica stays unmounted, its files are kept in %s", copyErr, strings.Join(unrestored, ", "))
+						if len(inPlace) > 0 {
+							copyErr = fmt.Errorf("%w; could not take off %s", copyErr, strings.Join(inPlace, ", "))
+						}
+					} else if replacedRemoved {
+						// A read-only or unavailable mark that was not
+						// persisted is not in the files, so it is set again
+						// before the replica can be found.
+						if remountErr := vs.store.MountVolumeAt(replaced.Location(), needle.VolumeId(req.VolumeId), &req.Collection, func(v *storage.Volume) {
+							if _, unavailable := v.UnavailableReason(); replacedUnavailable && !unavailable {
+								v.MarkUnavailable(replacedUnavailableReason)
+							}
+							v.RestoreMarks(replacedNoWriteOrDelete, replacedNoWriteCanDelete)
+						}); remountErr != nil {
 							glog.Warningf("remount replaced replica of volume %d: %v", req.VolumeId, remountErr)
+							copyErr = fmt.Errorf("%w; remount replaced replica: %v", copyErr, remountErr)
 						}
 					}
 				}
 			}
 			for _, link := range replacedLinks {
-				os.Remove(link)
+				removeReplacedBackup(link)
 			}
 			vs.store.ReleaseFreeLocation(copyLocation, copyReservedSpace)
 		} else {
 			for _, link := range replacedLinks {
-				os.Remove(link)
+				removeReplacedBackup(link)
+			}
+			// Backups that earlier failed copies of this volume kept are
+			// obsolete too, on whichever disk they are.
+			volumeName := filepath.Base(dataBaseFileName)
+			if rmErr := removeReplacedBackups(vs.store.Locations, func(name string) (bool, error) { return name == volumeName, nil }); rmErr != nil {
+				glog.Warningf("remove earlier backups of volume %s: %v", volumeName, rmErr)
 			}
 			vs.store.CommitFreeLocation(copyLocation, copyReservedSpace)
 		}
@@ -478,8 +550,24 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 
 	// A replica that mounted mid-copy must leave before the swap too, so check
 	// the store again rather than the stale pre-copy snapshot.
-	if replaced := vs.store.GetVolume(needle.VolumeId(req.VolumeId)); replaced != nil {
+	replaced = vs.replaceVolume(needle.VolumeId(req.VolumeId), guard)
+	if needsReplica {
+		// A collection delete may have taken it during the copy.
+		if _, found := copyLocation.FindVolume(needle.VolumeId(req.VolumeId)); !found {
+			err = fmt.Errorf("%s %s", util.ErrVolumeNoSpaceLeft, copyLocation.DiskType.ReadableString())
+			return err
+		}
+	}
+	if replaced != nil {
 		glog.V(0).Infof("volume %d already exists. deleting before copying from %s...", req.VolumeId, req.SourceDataNode)
+		// A commit between two of the links would back up a .dat and an .idx
+		// that do not belong together.
+		releaseCompaction, claimErr := replaced.ClaimCompaction()
+		if claimErr != nil {
+			err = fmt.Errorf("failed to delete existing volume %d: %v", req.VolumeId, claimErr)
+			return err
+		}
+		replacedNoWriteOrDelete, replacedNoWriteCanDelete, replacedUnavailable, replacedUnavailableReason = replaced.StopWrites()
 		// Hard-link the outgoing replica's files into copying/ first: the
 		// inodes survive the delete, so a failed swap can put the previous
 		// replica back instead of leaving the node with none. The paths come
@@ -487,12 +575,15 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		// beside the .dat. A partial backup cannot restore the replica.
 		var backupComplete bool
 		replacedLinks, backupComplete = linkReplacedVolumeFiles(
-			replaced.DataFileName()+".dat",
+			replaced.FileName(".unavailable"),
 			replaced.IndexFileName()+".idx",
-			replaced.DataFileName()+".vif",
 			replaced.DataFileName()+".idx",
+			replaced.DataFileName()+".vif",
+			replaced.DataFileName()+".dat",
 		)
+		releaseCompaction()
 		if !backupComplete {
+			vs.store.ResumeVolumeWrites(replaced)
 			err = fmt.Errorf("preserve files of existing volume %d for rollback", req.VolumeId)
 			return err
 		}
@@ -500,6 +591,23 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		// the same cloud-tier object the existing volume references.
 		if delErr := vs.store.DeleteVolume(needle.VolumeId(req.VolumeId), false, false, true); delErr != nil {
 			err = fmt.Errorf("failed to delete existing volume %d: %v", req.VolumeId, delErr)
+			if datSize, _, _ := replaced.FileStat(); datSize > 0 {
+				// Refused before any file went: the replica stays open.
+				vs.store.ResumeVolumeWrites(replaced)
+				for _, link := range replacedLinks {
+					removeReplacedBackup(link)
+				}
+				replacedLinks = nil
+				return err
+			}
+			// The delete closed the replica and may have removed some of its
+			// files, so the rollback puts them back and mounts it again. A
+			// copy on another disk that refused the delete stays mounted.
+			if unmountErr := vs.store.UnmountVolume(needle.VolumeId(req.VolumeId), replaced); unmountErr != nil {
+				glog.Warningf("unmount volume %d after its failed delete: %v", req.VolumeId, unmountErr)
+			} else {
+				replacedRemoved = true
+			}
 			return err
 		}
 		replacedRemoved = true
@@ -513,17 +621,18 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		// cannot be preserved.
 		var backupComplete bool
 		replacedLinks, backupComplete = linkReplacedVolumeFiles(
-			datFileName,
-			idxFileName,
-			vifFileName,
-			dataBaseFileName+".idx",
 			dataBaseFileName+".note",
+			dataBaseFileName+".unavailable",
+			idxFileName,
+			dataBaseFileName+".idx",
+			vifFileName,
+			datFileName,
 		)
 		if !backupComplete {
 			err = fmt.Errorf("preserve files of existing volume %d for rollback", req.VolumeId)
 			return err
 		}
-		for _, replacedFile := range []string{datFileName, idxFileName, dataBaseFileName + ".idx"} {
+		for _, replacedFile := range []string{datFileName, idxFileName, dataBaseFileName + ".idx", dataBaseFileName + ".unavailable"} {
 			os.Remove(replacedFile)
 		}
 		// The .vif may be shared with an EC volume for the same id: while a
@@ -591,8 +700,12 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 
 	// Load and validate the volume before announcing it to the master. A failed
 	// validation is unloaded by the store without ever making the replica
-	// routable.
-	err = vs.store.MountVolumeClaimed(needle.VolumeId(req.VolumeId), &req.Collection, func(targetVolume *storage.Volume) error {
+	// routable. If the reply fails, the copy is deleted with every mark and
+	// write it took, so it takes none before.
+	var copied *storage.Volume
+	stopWrites := func(v *storage.Volume) { v.StopWrites() }
+	err = vs.store.MountVolumeAt(copyLocation, needle.VolumeId(req.VolumeId), &req.Collection, stopWrites, func(targetVolume *storage.Volume) error {
+		copied = targetVolume
 		if !shouldValidateCopyCounts {
 			return nil
 		}
@@ -607,6 +720,8 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		LastAppendAtNs: lastAppendAtNs,
 	}); err != nil {
 		glog.Errorf("send response: %v", err)
+	} else {
+		vs.store.ResumeVolumeWrites(copied)
 	}
 
 	return err
@@ -616,8 +731,10 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 // the inodes survive the replacement's delete and a failed swap can put the
 // previous replica's files back. The loader never scans copying/. A repeated
 // path links once: data and index can share a directory and so a basename.
-// It reports false when a file that exists could not be preserved — deleting
-// the replica then would leave nothing to roll back to.
+// The .vif and the .dat come last, since restoreReplacedVolumeFiles puts the
+// files back in this order and the next start finds the volume by those two.
+// It reports false, and leaves no link, when a file that exists could not be
+// preserved — deleting the replica then would leave nothing to roll back to.
 func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete bool) {
 	complete = true
 	seen := make(map[string]bool)
@@ -639,7 +756,14 @@ func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete 
 			complete = false
 			continue
 		}
-		os.Remove(link)
+		// A backup an earlier copy could not put back may be the only intact
+		// file, so it stays and this one gets a numbered name.
+		for name, n := link, 1; ; n++ {
+			if _, err := os.Lstat(link); err != nil {
+				break
+			}
+			link = fmt.Sprintf("%s.%d", name, n)
+		}
 		if err := os.Link(base, link); err != nil {
 			glog.Warningf("preserve replaced file %s: %v", base, err)
 			complete = false
@@ -647,31 +771,164 @@ func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete 
 		}
 		links = append(links, link)
 	}
-	return links, complete
+	if !complete {
+		for _, link := range links {
+			removeReplacedBackup(link)
+		}
+		return nil, false
+	}
+	return links, true
 }
 
-// restoreReplacedVolumeFiles puts linkReplacedVolumeFiles' links back at
-// their base names after a failed swap. A leftover at the basename is a
-// surviving partial of the copy — it comes off first so the restored set
-// stays one generation. The link is kept whenever it cannot go back: an
-// existing path does not mean the copy's write succeeded.
-func restoreReplacedVolumeFiles(links []string) {
-	for _, link := range links {
-		base := replacedBaseOf(link)
-		if _, err := os.Stat(base); err == nil {
-			if rmErr := os.Remove(base); rmErr != nil {
-				glog.Warningf("restore replaced file %s: cannot remove leftover %s: %v", link, base, rmErr)
-				continue
-			}
-		}
-		if err := os.Rename(link, base); err != nil {
-			glog.Warningf("restore replaced file %s: %v", link, err)
-		}
+func removeReplacedBackup(link string) {
+	if err := os.Remove(link); err != nil {
+		glog.Warningf("remove backup %s: %v", link, err)
 	}
 }
 
+// restoreReplacedVolumeFiles puts linkReplacedVolumeFiles' links back at
+// their base names after a failed swap. Leftovers at the base names are
+// surviving partials of the copy, so they come off first and the restored set
+// stays one generation. Once a file cannot go back, the others come off again
+// and stay away, or the next start would load the volume without it. Those
+// links are returned, and the base names where a file could not come off.
+func restoreReplacedVolumeFiles(links []string) (unrestored, inPlace []string) {
+	incomplete := false
+	for _, link := range links {
+		base := replacedBaseOf(link)
+		if isSameFile(link, base) {
+			continue
+		}
+		if err := os.Remove(base); err != nil && !os.IsNotExist(err) {
+			glog.Warningf("restore replaced file %s: cannot remove leftover %s: %v", link, base, err)
+			incomplete = true
+		}
+	}
+	restored := make(map[string]bool)
+	for _, link := range links {
+		base := replacedBaseOf(link)
+		// A failed delete can leave the linked file itself in place.
+		if isSameFile(link, base) || incomplete && !isLocalVif(link, base) {
+			continue
+		}
+		if err := os.Rename(link, base); err != nil {
+			glog.Warningf("restore replaced file %s: %v", link, err)
+			incomplete = true
+			continue
+		}
+		restored[link] = true
+	}
+	for _, link := range links {
+		base := replacedBaseOf(link)
+		var err error
+		switch {
+		case restored[link]:
+			if !incomplete || isLocalVif(base, base) {
+				continue
+			}
+			if err = os.Rename(base, link); err == nil {
+				unrestored = append(unrestored, link)
+			}
+		case isSameFile(link, base) && (!incomplete || isLocalVif(link, base)):
+			removeReplacedBackup(link)
+		default:
+			unrestored = append(unrestored, link)
+			if err = os.Remove(base); os.IsNotExist(err) {
+				err = nil
+			}
+		}
+		if err != nil {
+			glog.Warningf("take %s off, its volume is incomplete: %v", base, err)
+			inPlace = append(inPlace, base)
+		}
+	}
+	return unrestored, inPlace
+}
+
+func isSameFile(a, b string) bool {
+	aInfo, aErr := os.Stat(a)
+	bInfo, bErr := os.Stat(b)
+	return aErr == nil && bErr == nil && os.SameFile(aInfo, bInfo)
+}
+
+// isLocalVif reports whether link backs up a .vif without remote files. No
+// volume loads from that alone, and an EC volume may share it. One that cannot
+// be read may have remote files.
+func isLocalVif(link, base string) bool {
+	if filepath.Ext(base) != ".vif" {
+		return false
+	}
+	_, hasRemoteFile, _, err := volume_info.MaybeLoadVolumeInfo(link)
+	return err == nil && !hasRemoteFile
+}
+
+// replacedBaseOf is the file a replaced_<name> or replaced_<name>.<n> link
+// backs up.
 func replacedBaseOf(link string) string {
-	return filepath.Join(filepath.Dir(filepath.Dir(link)), strings.TrimPrefix(filepath.Base(link), "replaced_"))
+	name := strings.TrimPrefix(filepath.Base(link), "replaced_")
+	ext := filepath.Ext(name)
+	if _, err := strconv.Atoi(strings.TrimPrefix(ext, ".")); err == nil {
+		name = strings.TrimSuffix(name, ext)
+	}
+	return filepath.Join(filepath.Dir(filepath.Dir(link)), name)
+}
+
+// removeReplacedBackups removes every backup of the volumes obsolete accepts,
+// numbered ones included, or none if obsolete fails for one of them.
+func removeReplacedBackups(locations []*storage.DiskLocation, obsolete func(volumeName string) (bool, error)) error {
+	var errs []error
+	var links []string
+	for _, location := range locations {
+		for _, dir := range []string{location.Directory, location.IdxDirectory} {
+			copyingDir := filepath.Join(dir, "copying")
+			entries, err := os.ReadDir(copyingDir)
+			if err != nil && !os.IsNotExist(err) {
+				errs = append(errs, err)
+			}
+			for _, entry := range entries {
+				if !strings.HasPrefix(entry.Name(), "replaced_") {
+					continue
+				}
+				link := filepath.Join(copyingDir, entry.Name())
+				base := filepath.Base(replacedBaseOf(link))
+				remove, err := obsolete(strings.TrimSuffix(base, filepath.Ext(base)))
+				if err != nil {
+					return err
+				}
+				if remove {
+					links = append(links, link)
+				}
+			}
+		}
+	}
+	for _, link := range links {
+		if err := os.Remove(link); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// removeCollectionBackups removes the files failed copies kept of the
+// collection's volumes. It fails if a copy in flight may still put some back.
+// Callers hold replacedLock, so none can start to replace a volume meanwhile.
+func (vs *VolumeServer) removeCollectionBackups(collection string) error {
+	return removeReplacedBackups(vs.store.Locations, func(volumeName string) (bool, error) {
+		volumeCollection, id := "", volumeName
+		if i := strings.LastIndex(volumeName, "_"); i > 0 {
+			volumeCollection, id = volumeName[:i], volumeName[i+1:]
+		}
+		vid, err := needle.NewVolumeId(id)
+		if err != nil || volumeCollection != collection {
+			return false, nil
+		}
+		release, copying := vs.volumeLoadGuard(vid)
+		release()
+		if copying {
+			return false, fmt.Errorf("volume %d is %w", vid, storage.ErrVolumeBeingReplaced)
+		}
+		return true, nil
+	})
 }
 
 // removeStaleIndexFiles drops the needle-map files a mount would trust over

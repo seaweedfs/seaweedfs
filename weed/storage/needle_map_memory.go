@@ -13,7 +13,8 @@ import (
 
 type NeedleMap struct {
 	baseNeedleMapper
-	m needle_map.NeedleValueMap
+	m             needle_map.NeedleValueMap
+	indexReadOnly bool // indexFile takes no appends
 }
 
 func NewCompactNeedleMap(file *os.File) *NeedleMap {
