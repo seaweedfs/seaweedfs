@@ -1635,7 +1635,7 @@ impl VolumeServer for VolumeGrpcService {
         let deleted = {
             let mut store = self.state.store.write().unwrap();
             // A failed copy would put the replica back after the delete.
-            for (vid, replaced) in &store.replaced_collections {
+            for (vid, replaced) in store.replaced_collections.lock().unwrap().iter() {
                 if replaced == collection {
                     refuse_during_copy(&self.state, *vid)?;
                 }
@@ -6226,9 +6226,7 @@ fn delete_existing_replica(
                 Status::internal(format!("failed to delete existing volume {}: {}", vid, e))
             })?;
             access = ReplicaAccess::stop_writes(&vol, &claim);
-            store
-                .replaced_collections
-                .insert(vid, vol.collection.clone());
+            access.replaced = Some(ReplacedCollection::record(store, vid, &vol.collection));
             link_replaced_volume_files(&vol, &mut links)
         }
         None => Ok(()),
@@ -6251,6 +6249,30 @@ fn delete_existing_replica(
     }
 }
 
+/// Keeps the collection of a replaced replica in `replaced_collections` until
+/// the copy has landed or put the replica back.
+struct ReplacedCollection {
+    records: Arc<std::sync::Mutex<std::collections::HashMap<VolumeId, String>>>,
+    vid: VolumeId,
+}
+
+impl ReplacedCollection {
+    fn record(store: &crate::storage::store::Store, vid: VolumeId, collection: &str) -> Self {
+        let records = store.replaced_collections.clone();
+        records.lock().unwrap().insert(vid, collection.to_string());
+        Self { records, vid }
+    }
+}
+
+impl Drop for ReplacedCollection {
+    fn drop(&mut self) {
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.vid);
+    }
+}
+
 /// The marks on a replica that its files do not hold if they were not
 /// persisted.
 #[derive(Default)]
@@ -6258,6 +6280,7 @@ struct ReplicaAccess {
     no_write_or_delete: bool,
     no_write_can_delete: bool,
     unavailable: Option<String>,
+    replaced: Option<ReplacedCollection>,
 }
 
 impl ReplicaAccess {
@@ -6277,6 +6300,7 @@ impl ReplicaAccess {
                 Some(crate::storage::volume::VolumeError::Unavailable(reason)) => Some(reason),
                 _ => None,
             },
+            replaced: None,
         };
         vol.stop_writes();
         access
@@ -7277,7 +7301,6 @@ impl VolumeGrpcService {
                 loc.idx_directory.clone(),
                 loc.disk_type.clone(),
             );
-            store.replaced_collections.remove(&vid);
             if had_existing_volume {
                 match delete_existing_replica(&mut store, vid, vol_info) {
                     Ok((links, access)) => {
@@ -13516,6 +13539,8 @@ mod tests {
         dest.restore_replaced_replica(&service.state, vid, "", Status::cancelled("caller left"));
         drop(claim);
         assert!(mounted());
+        // A later copy replaces nothing until it takes a replica itself.
+        let _later = VolumeCopyClaim::try_new(&service.state, vid).unwrap();
         delete("").await.unwrap();
         assert!(!mounted());
     }

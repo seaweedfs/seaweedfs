@@ -122,10 +122,9 @@ pub struct Store {
     /// The copy-claim set installed on every location by
     /// set_volume_load_guard, kept here so a later add_location gets it too.
     load_guard: Option<Arc<Mutex<HashSet<VolumeId>>>>,
-    /// The collection of each replica a VolumeCopy took out of the store. It
-    /// only counts while that copy is in flight. Mirrors Go's
-    /// volumeCopyGuard.replacedCollection.
-    pub(crate) replaced_collections: HashMap<VolumeId, String>,
+    /// The collection of each replica a VolumeCopy took out of the store and
+    /// can still put back. Mirrors Go's volumeCopyGuard.replacedCollection.
+    pub(crate) replaced_collections: Arc<Mutex<HashMap<VolumeId, String>>>,
     /// The data directory of every disk this server loads, set before the
     /// first `add_location` so a disk's EC mounts can see its siblings.
     pub store_dirs: Vec<String>,
@@ -154,7 +153,7 @@ impl Store {
             vid_stamp_dirty: std::sync::atomic::AtomicBool::new(false),
             disk_stats_of: super::disk_location::get_disk_stats,
             load_guard: None,
-            replaced_collections: HashMap::new(),
+            replaced_collections: Arc::default(),
             preallocate_supported: PREALLOCATE_SUPPORTED,
             store_dirs: Vec::new(),
         }
