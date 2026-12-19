@@ -191,6 +191,29 @@ func (m *Manager) AuthorizeUpdateTable(ctx context.Context, filerClient FilerCli
 	return authErr
 }
 
+// AuthorizeCreateView checks that identity may create the view the request
+// describes at its metadata location, without creating anything.
+func (m *Manager) AuthorizeCreateView(ctx context.Context, filerClient FilerClient, req *CreateViewRequest, identity string) error {
+	httpReq, err := newManagerRequest(ctx, "CreateView", nil, identity)
+	if err != nil {
+		return err
+	}
+	recorder := httptest.NewRecorder()
+	target, authErr := m.handler.authorizeCreateView(recorder, httpReq, filerClient, req)
+	if authErr == nil {
+		viewPath := GetTablePath(target.bucketName, target.namespaceName, target.viewName)
+		if authErr = ValidateMetadataLocation(req.MetadataLocation, target.bucketName, target.namespaceName); authErr != nil {
+			m.handler.writeError(recorder, http.StatusBadRequest, ErrCodeInvalidRequest, authErr.Error())
+		} else if authErr = m.handler.refuseClaimedLocation(recorder, httpReq, filerClient, target.bucketName, viewPath, CatalogRecordRoot(target.bucketName, viewPath, req.MetadataLocation, "")); authErr == nil {
+			return nil
+		}
+	}
+	if decoded := decodeS3TablesHTTPResponse(recorder, nil); decoded != nil {
+		return decoded
+	}
+	return authErr
+}
+
 // AuthorizeUpdateView checks that identity may update the view the request
 // describes, without updating anything.
 func (m *Manager) AuthorizeUpdateView(ctx context.Context, filerClient FilerClient, req *UpdateViewRequest, identity string) error {
