@@ -530,26 +530,29 @@ func (v *Volume) SearchTail(sinceNs uint64, position *TailPosition) (scan TailSc
 	if position.revision == end.revision && position.rows <= end.rows {
 		sent = position.rows
 	}
-	if scan.start, scan.stop, err = v.datRangeOfIndexRows(sent, end.rows); err != nil {
-		return scan, err
-	}
-	if sent == 0 && sinceNs > 0 && scan.start < scan.stop {
+	searched := Offset{}
+	if sent == 0 && sinceNs > 0 {
 		// A vacuum writes records in key order, so a binary search by append
 		// time can miss some. A tiered volume takes no writes, and checking
 		// each of its records would be a remote read.
 		if end.revision > 0 && !v.HasRemoteFile() {
 			scan.sinceNs = sinceNs
 		} else {
-			offset, isLast, searchErr := v.binarySearchByAppendAtNsLocked(sinceNs)
-			if searchErr != nil {
-				return scan, searchErr
+			var isLast bool
+			if searched, isLast, err = v.binarySearchByAppendAtNsLocked(sinceNs); err != nil {
+				return scan, err
 			}
 			if isLast {
-				scan.start = scan.stop
-			} else {
-				scan.start = offset.ToActualOffset()
+				*position = end
+				return scan, nil
 			}
 		}
+	}
+	if scan.start, scan.stop, err = v.datRangeOfIndexRows(sent, end.rows); err != nil {
+		return scan, err
+	}
+	if !searched.IsZero() {
+		scan.start = searched.ToActualOffset()
 	}
 	*position = end
 	return scan, nil
