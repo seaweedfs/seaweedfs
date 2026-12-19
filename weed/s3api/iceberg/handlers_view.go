@@ -257,7 +257,12 @@ func (s *Server) handleViewExists(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := s.getView(r, namespace, viewName); err != nil {
-		w.WriteHeader(http.StatusNotFound)
+		if isViewNotFound(err) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		glog.V(1).Infof("Iceberg: ViewExists error: %v", err)
+		writeManagerError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
