@@ -28,12 +28,13 @@ func (vs *VolumeServer) VolumeTailSender(req *volume_server_pb.VolumeTailSenderR
 
 	lastTimestampNs := req.SinceNs
 	drainingSeconds := req.IdleTimeoutSeconds
+	var position storage.TailPosition
 
 	for {
 		if err := v.UnavailableError(); err != nil {
 			return err
 		}
-		lastProcessedTimestampNs, err := sendNeedlesSince(stream, v, lastTimestampNs)
+		lastProcessedTimestampNs, err := sendNeedlesSince(stream, v, lastTimestampNs, &position)
 		if err != nil {
 			glog.Infof("sendNeedlesSince: %v", err)
 			return fmt.Errorf("streamFollow: %w", err)
@@ -60,9 +61,9 @@ func (vs *VolumeServer) VolumeTailSender(req *volume_server_pb.VolumeTailSenderR
 
 }
 
-func sendNeedlesSince(stream volume_server_pb.VolumeServer_VolumeTailSenderServer, v *storage.Volume, lastTimestampNs uint64) (lastProcessedTimestampNs uint64, err error) {
+func sendNeedlesSince(stream volume_server_pb.VolumeServer_VolumeTailSenderServer, v *storage.Volume, lastTimestampNs uint64, position *storage.TailPosition) (lastProcessedTimestampNs uint64, err error) {
 
-	foundOffset, isLastOne, err := v.BinarySearchByAppendAtNs(lastTimestampNs)
+	foundOffset, isLastOne, err := v.SearchTail(lastTimestampNs, position)
 	if err != nil {
 		return 0, fmt.Errorf("fail to locate by appendAtNs %d: %s", lastTimestampNs, err)
 	}

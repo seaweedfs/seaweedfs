@@ -65,19 +65,17 @@ func TestSearchVolumesWithDeletedNeedles(t *testing.T) {
 
 }
 
-// The last record can be older than ones before it: a vacuum appends the records
-// written while it ran in map order. A caller at the last record is caught up.
-func TestSearchIsLastAtALastRecordOlderThanOthers(t *testing.T) {
+// The last record can be older than ones before it: a vacuum writes records in
+// key order. A tail sends those once, then only what was added, and after a
+// vacuum still finds a write it has not sent.
+func TestSearchTail(t *testing.T) {
 	dir := t.TempDir()
 	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.Version3, 0, 0)
 	if err != nil {
 		t.Fatalf("volume creation: %v", err)
 	}
 	defer v.Close()
-	write := func(id uint64) (types.Offset, uint64) {
-		if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
-			t.Fatalf("write needle %d: %v", id, err)
-		}
+	locate := func(id uint64) (types.Offset, uint64) {
 		nv, _ := v.nm.Get(types.NeedleId(id))
 		ts, err := v.readAppendAtNs(nv.Offset)
 		if err != nil {
@@ -85,41 +83,46 @@ func TestSearchIsLastAtALastRecordOlderThanOthers(t *testing.T) {
 		}
 		return nv.Offset, ts
 	}
-	search := func(sinceNs uint64) (types.Offset, bool) {
-		offset, isLast, err := v.BinarySearchByAppendAtNs(sinceNs)
-		if err != nil {
-			t.Fatalf("search %d: %v", sinceNs, err)
+	write := func(id uint64) (types.Offset, uint64) {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+			t.Fatalf("write needle %d: %v", id, err)
 		}
-		return offset, isLast
+		return locate(id)
+	}
+	vacuum := func() {
+		if err := v.CompactByIndex(nil); err != nil {
+			t.Fatalf("compact: %v", err)
+		}
+		if err := v.CommitCompact(); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+	}
+	var position TailPosition
+	expect := func(step string, sinceNs uint64, want types.Offset, wantLast bool) {
+		t.Helper()
+		offset, isLast, err := v.SearchTail(sinceNs, &position)
+		if err != nil || isLast != wantLast || offset != want {
+			t.Errorf("%s: offset %v, last %v, err %v, want offset %v, last %v", step, offset, isLast, err, want, wantLast)
+		}
 	}
 
-	_, first := write(1)
-	second, secondNs := write(2)
-	third, _ := write(3)
-	last, _ := write(4)
-	nv, _ := v.nm.Get(types.NeedleId(4))
-	stamp := make([]byte, types.TimestampSize)
-	util.Uint64toBytes(stamp, first+1)
-	if _, err := v.DataBackend.WriteAt(stamp, last.ToActualOffset()+types.NeedleHeaderSize+int64(nv.Size)+needle.NeedleChecksumSize); err != nil {
-		t.Fatalf("restamp: %v", err)
-	}
-
-	if _, isLast := search(first + 1); !isLast {
-		t.Error("a caller at the last record is not caught up")
-	}
-	if offset, isLast := search(first); isLast || offset != second {
-		t.Errorf("a caller before the last record: offset %v, last %v, want the second record", offset, isLast)
-	}
-	if offset, isLast := search(secondNs); isLast || offset != third {
-		t.Errorf("a caller without the third record: offset %v, last %v, want the third record", offset, isLast)
-	}
-	fifth, newest := write(5)
-	if offset, isLast := search(first + 1); isLast || offset != fifth {
-		t.Errorf("a caller before a new record: offset %v, last %v, want only the new record", offset, isLast)
-	}
-	if _, isLast := search(newest); !isLast {
-		t.Error("a caller at the new record is not caught up")
-	}
+	write(1)
+	write(2)
+	_, sent := write(3)
+	write(2)
+	vacuum()
+	overwrite, _ := locate(2)
+	expect("an overwrite moved before the caller's record", sent, overwrite, false)
+	expect("nothing new", sent, types.Offset{}, true)
+	added, _ := write(4)
+	expect("a new record", sent, added, false)
+	added, sent = write(5)
+	expect("another new record", sent, added, false)
+	write(1)
+	vacuum()
+	overwrite, _ = locate(1)
+	expect("an overwrite before a second vacuum", sent, overwrite, false)
+	expect("nothing new after it", sent, types.Offset{}, true)
 }
 
 func isFileExist(path string) (bool, error) {

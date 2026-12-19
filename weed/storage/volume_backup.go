@@ -395,10 +395,6 @@ func (v *Volume) ResumeByLastEntry(entryCount uint64, key NeedleId, cookie uint3
 	return
 }
 
-// searchTailRows is how many rows BinarySearchByAppendAtNs walks back from the
-// end of the index before it searches all of it.
-const searchTailRows = 32
-
 // on server side. The read lock is held for the whole search: it takes the
 // index size once and then probes .idx rows and .dat records, so a vacuum
 // commit (which swaps both files under the write lock) must not land
@@ -406,6 +402,10 @@ const searchTailRows = 32
 func (v *Volume) BinarySearchByAppendAtNs(sinceNs uint64) (offset Offset, isLast bool, err error) {
 	v.dataFileAccessLock.RLock()
 	defer v.dataFileAccessLock.RUnlock()
+	return v.binarySearchByAppendAtNsLocked(sinceNs)
+}
+
+func (v *Volume) binarySearchByAppendAtNsLocked(sinceNs uint64) (offset Offset, isLast bool, err error) {
 	if v.nm == nil {
 		return Offset{}, false, io.EOF
 	}
@@ -417,9 +417,6 @@ func (v *Volume) BinarySearchByAppendAtNs(sinceNs uint64) (offset Offset, isLast
 	}
 
 	entryCount := fileSize / NeedleMapEntrySize
-	if offset, isLast, found := v.searchTailLocked(entryCount, sinceNs); found {
-		return offset, isLast, nil
-	}
 	l := int64(0)
 	h := entryCount
 
@@ -492,32 +489,63 @@ func (v *Volume) BinarySearchByAppendAtNs(sinceNs uint64) (offset Offset, isLast
 
 }
 
-// searchTailLocked walks back from the end of the index to the caller's last
-// record, the one appended at sinceNs, and returns the record after it. An
-// older record does not end the walk: the index is not always in time order,
-// so the caller may lack newer records before it.
-func (v *Volume) searchTailLocked(entryCount int64, sinceNs uint64) (next Offset, isLast, found bool) {
-	if sinceNs == 0 {
-		return Offset{}, false, false
+// TailPosition is how much of a volume a tail has sent: the index rows it had
+// then, which count until a vacuum rewrites them.
+type TailPosition struct {
+	rows     int64
+	revision uint16
+}
+
+// SearchTail returns the first record a tail has not sent, and moves position
+// to the end of the index. Rows added after position are new whatever their
+// append time, which is not always in order. A tail without a position searches
+// for the first record after sinceNs.
+func (v *Volume) SearchTail(sinceNs uint64, position *TailPosition) (offset Offset, isLast bool, err error) {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
+	if v.nm == nil {
+		return Offset{}, false, io.EOF
 	}
-	for m := entryCount - 1; m >= max(0, entryCount-searchTailRows); m-- {
+	end := TailPosition{rows: int64(v.nm.IndexFileSize()) / NeedleMapEntrySize, revision: v.SuperBlock.CompactionRevision}
+	switch {
+	case position.rows == 0:
+		offset, isLast, err = v.binarySearchByAppendAtNsLocked(sinceNs)
+	case position.revision != end.revision || position.rows > end.rows:
+		offset, isLast, err = v.searchEveryRowLocked(end.rows, sinceNs)
+	default:
+		for m := position.rows; m < end.rows && offset.IsZero() && err == nil; m++ {
+			offset, err = v.readOffsetFromIndexLocked(m)
+		}
+		isLast = offset.IsZero()
+	}
+	if err != nil {
+		return Offset{}, false, err
+	}
+	*position = end
+	return offset, isLast, nil
+}
+
+// searchEveryRowLocked returns the first record in the .dat that was appended
+// after sinceNs. A vacuum writes records in key order, so a binary search by
+// append time can miss it.
+func (v *Volume) searchEveryRowLocked(rows int64, sinceNs uint64) (first Offset, isLast bool, err error) {
+	for m := int64(0); m < rows; m++ {
 		offset, err := v.readOffsetFromIndexLocked(m)
 		if err != nil {
-			return Offset{}, false, false
+			return Offset{}, false, err
 		}
-		if offset.IsZero() {
+		if offset.IsZero() || !first.IsZero() && offset.ToActualOffset() >= first.ToActualOffset() {
 			continue
 		}
 		ts, err := v.readAppendAtNs(offset)
 		if err != nil {
-			return Offset{}, false, false
+			return Offset{}, false, err
 		}
-		if ts == sinceNs {
-			return next, next.IsZero(), true
+		if ts > sinceNs {
+			first = offset
 		}
-		next = offset
 	}
-	return Offset{}, false, false
+	return first, first.IsZero(), nil
 }
 
 func (v *Volume) readRightNs(m, max int64) (index int64, offset Offset, ts uint64, err error) {
