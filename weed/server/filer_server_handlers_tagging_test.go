@@ -1,0 +1,81 @@
+package weed_server
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestTaggingRefusesWriteOnceEntry(t *testing.T) {
+	const path = "/b/keep/locked.txt"
+	for _, tc := range []struct {
+		name       string
+		enforcedAt time.Time
+		retention  uint64
+		want       int
+	}{
+		{name: "enforced", enforcedAt: time.Now(), want: http.StatusForbidden},
+		{name: "within retention", enforcedAt: time.Now(), retention: 3600, want: http.StatusForbidden},
+		{name: "retention over", enforcedAt: time.Now().Add(-2 * time.Hour), retention: 3600, want: http.StatusAccepted},
+		{name: "never enforced", want: http.StatusAccepted},
+	} {
+		for _, method := range []string{http.MethodPut, http.MethodDelete} {
+			t.Run(tc.name+"/"+method, func(t *testing.T) {
+				store := newRenameTestStore()
+				store.entries["/b"] = newDirectoryEntry("/b", 1)
+				store.entries["/b/keep"] = newDirectoryEntry("/b/keep", 2)
+				store.entries[path] = newFileEntry(path, 3)
+				store.entries[path].Extended = map[string][]byte{"Seaweed-Album": []byte("2026")}
+				if !tc.enforcedAt.IsZero() {
+					store.entries[path].WORMEnforcedAtTsNs = tc.enforcedAt.UnixNano()
+				}
+				server := &FilerServer{
+					filer:          newRenameTestFiler(t, store),
+					option:         &FilerOption{},
+					entryLockTable: util.NewLockTable[util.FullPath](),
+				}
+				if err := server.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{
+					LocationPrefix:           "/b/keep/",
+					Worm:                     proto.Bool(true),
+					WormRetentionTimeSeconds: tc.retention,
+				}); err != nil {
+					t.Fatalf("AddLocationConf: %v", err)
+				}
+
+				r := httptest.NewRequest(method, path+"?tagging", nil)
+				changed := ""
+				if method == http.MethodPut {
+					changed = "2027"
+					r.Header.Set("Seaweed-Album", changed)
+				}
+				rec := httptest.NewRecorder()
+				if method == http.MethodPut {
+					server.PutTaggingHandler(rec, r)
+				} else {
+					server.DeleteTaggingHandler(rec, r)
+				}
+				if rec.Code != tc.want {
+					t.Errorf("%s ?tagging = %d, want %d; body=%q", method, rec.Code, tc.want, rec.Body.String())
+				}
+
+				wantTag := changed
+				if tc.want == http.StatusForbidden {
+					wantTag = "2026"
+				}
+				entry, err := store.FindEntry(context.Background(), path)
+				if err != nil {
+					t.Fatalf("FindEntry: %v", err)
+				}
+				if got := string(entry.Extended["Seaweed-Album"]); got != wantTag {
+					t.Errorf("tag after %s = %q, want %q", method, got, wantTag)
+				}
+			})
+		}
+	}
+}
