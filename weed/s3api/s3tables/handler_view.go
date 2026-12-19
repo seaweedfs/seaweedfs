@@ -15,46 +15,26 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
-// handleCreateView creates a new view in a namespace. Views share the table
-// storage layout but are tagged ExtendedKeyEntryType="view". Names are unique
-// across tables and views in a namespace.
-func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Request, filerClient FilerClient) error {
-	var req CreateViewRequest
-	if err := h.readRequestBody(r, &req); err != nil {
-		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
-		return err
-	}
+// createViewTarget is the namespace a create resolved to, once the caller has
+// been authorized to put a view there.
+type createViewTarget struct {
+	bucketName         string
+	namespaceName      string
+	viewName           string
+	ownerAccountID     string
+	auth               authContext
+	namespaceCreatedAt time.Time
+}
 
-	if req.TableBucketARN == "" {
-		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "tableBucketARN is required")
-		return fmt.Errorf("tableBucketARN is required")
-	}
-	if req.MetadataLocation != "" && !catalogAssignedLocation(r.Context()) {
-		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, ErrClientTableLocation.Error())
-		return ErrClientTableLocation
-	}
-
-	namespaceName, err := validateNamespace(req.Namespace)
+// authorizeCreateView validates the names a create names and checks the caller
+// may create a view in that namespace, writing the error response itself. The
+// Iceberg catalog stages the view's metadata file before it registers the view,
+// so it runs this gate first through Manager.AuthorizeCreateView.
+func (h *S3TablesHandler) authorizeCreateView(w http.ResponseWriter, r *http.Request, filerClient FilerClient, req *CreateViewRequest) (*createViewTarget, error) {
+	bucketName, namespaceName, viewName, err := h.parseViewRef(req.TableBucketARN, req.Namespace, req.Name)
 	if err != nil {
 		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
-		return err
-	}
-
-	if req.Name == "" {
-		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "name is required")
-		return fmt.Errorf("name is required")
-	}
-
-	bucketName, err := parseBucketNameFromARN(req.TableBucketARN)
-	if err != nil {
-		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
-		return err
-	}
-
-	viewName, err := validateTableName(req.Name)
-	if err != nil {
-		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
-		return err
+		return nil, err
 	}
 
 	// Check if namespace exists
@@ -75,7 +55,7 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		} else {
 			h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to check namespace: %v", err))
 		}
-		return err
+		return nil, err
 	}
 
 	accountID := h.getAccountID(r)
@@ -83,7 +63,7 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 	auth, err := h.loadAuthContext(r, filerClient, namespace, bucketPath)
 	if err != nil {
 		h.writeError(w, http.StatusInternalServerError, ErrCodeInternalError, fmt.Sprintf("failed to fetch policies: %v", err))
-		return err
+		return nil, err
 	}
 
 	// A view is Iceberg metadata, so it belongs only in a bucket that holds
@@ -91,19 +71,51 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 	if auth.bucketMetadata.Format != "" && auth.bucketMetadata.Format != FormatIceberg {
 		message := fmt.Sprintf("table bucket %s holds %s tables and cannot hold views", bucketName, auth.bucketMetadata.Format)
 		h.writeError(w, http.StatusConflict, ErrCodeConflict, message)
-		return fmt.Errorf("%s", message)
+		return nil, fmt.Errorf("%s", message)
 	}
 
 	bucketARN := h.generateTableBucketARN(auth.bucketMetadata.OwnerAccountID, bucketName)
 	if !h.authorizeViewOp(r, "CreateView", accountID, namespaceMetadata.OwnerAccountID, auth.bucketMetadata.OwnerAccountID, auth.resourcePolicy, auth.bucketPolicy, bucketARN, bucketName, namespaceName, viewName, auth.bucketTags) {
 		h.writeError(w, http.StatusForbidden, ErrCodeAccessDenied, "not authorized to create view in this namespace")
-		return ErrAccessDenied
+		return nil, ErrAccessDenied
 	}
 	// The view is bound to the namespace record it was authorized against.
-	isNamespace := isNamespaceCreatedAt(namespaceMetadata.CreatedAt)
-	if err := h.refuseClaimedNamespace(w, r, filerClient, namespacePath, namespaceName, isNamespace); err != nil {
+	namespaceCreatedAt := boundNamespace(r.Context(), namespaceMetadata.CreatedAt)
+	if err := h.refuseClaimedNamespace(w, r, filerClient, namespacePath, namespaceName, isNamespaceCreatedAt(namespaceCreatedAt)); err != nil {
+		return nil, err
+	}
+
+	return &createViewTarget{
+		bucketName:         bucketName,
+		namespaceName:      namespaceName,
+		viewName:           viewName,
+		ownerAccountID:     namespaceMetadata.OwnerAccountID,
+		auth:               auth,
+		namespaceCreatedAt: namespaceCreatedAt,
+	}, nil
+}
+
+// handleCreateView creates a new view in a namespace. Views share the table
+// storage layout but are tagged ExtendedKeyEntryType="view". Names are unique
+// across tables and views in a namespace.
+func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Request, filerClient FilerClient) error {
+	var req CreateViewRequest
+	if err := h.readRequestBody(r, &req); err != nil {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error())
 		return err
 	}
+
+	if req.MetadataLocation != "" && !catalogAssignedLocation(r.Context()) {
+		h.writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, ErrClientTableLocation.Error())
+		return ErrClientTableLocation
+	}
+
+	target, err := h.authorizeCreateView(w, r, filerClient, &req)
+	if err != nil {
+		return err
+	}
+	bucketName, namespaceName, viewName, auth := target.bucketName, target.namespaceName, target.viewName, target.auth
+	accountID := h.getAccountID(r)
 
 	viewPath := GetTablePath(bucketName, namespaceName, viewName)
 
@@ -175,7 +187,7 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		Format:           FormatIceberg,
 		CreatedAt:        now,
 		ModifiedAt:       now,
-		OwnerAccountID:   namespaceMetadata.OwnerAccountID,
+		OwnerAccountID:   target.ownerAccountID,
 		VersionToken:     versionToken,
 		MetadataVersion:  max(req.MetadataVersion, 1),
 		MetadataLocation: req.MetadataLocation,
@@ -200,7 +212,7 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		if err := h.claimCatalogEntryAt(r.Context(), client, bucketName, viewPath, root, attrs, viewPath); err != nil {
 			return err
 		}
-		return h.confirmParent(r.Context(), client, namespacePath, isNamespace, viewPath, attrs, viewPath)
+		return h.confirmParent(r.Context(), client, GetNamespacePath(bucketName, namespaceName), isNamespaceCreatedAt(target.namespaceCreatedAt), viewPath, attrs, viewPath)
 	})
 	if err != nil {
 		if errors.Is(err, ErrNameTaken) {
@@ -209,6 +221,10 @@ func (h *S3TablesHandler) handleCreateView(w http.ResponseWriter, r *http.Reques
 		}
 		if errors.Is(err, ErrLocationInUse) {
 			h.writeError(w, http.StatusConflict, ErrCodeConflict, err.Error())
+			return err
+		}
+		if errors.Is(err, ErrPublishedRecordChanged) {
+			h.writeError(w, http.StatusConflict, ErrCodeConflict, PublishedTableChangedMessage)
 			return err
 		}
 		if errors.Is(err, ErrConcurrentUpdate) {

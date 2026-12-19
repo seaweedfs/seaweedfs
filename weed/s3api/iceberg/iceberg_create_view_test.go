@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
@@ -38,6 +39,8 @@ type memFiler struct {
 	failFileCreate error
 	// onLookup, when set, runs at the start of every LookupDirectoryEntry.
 	onLookup func(p string)
+	// onDelete, when set, runs at the start of every DeleteEntry.
+	onDelete func(ctx context.Context, in *filer_pb.DeleteEntryRequest)
 }
 
 func newMemFiler() *memFiler {
@@ -74,7 +77,13 @@ func (m *memFiler) CreateEntry(_ context.Context, in *filer_pb.CreateEntryReques
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
-func (m *memFiler) DeleteEntry(_ context.Context, in *filer_pb.DeleteEntryRequest, _ ...grpc.CallOption) (*filer_pb.DeleteEntryResponse, error) {
+func (m *memFiler) DeleteEntry(ctx context.Context, in *filer_pb.DeleteEntryRequest, _ ...grpc.CallOption) (*filer_pb.DeleteEntryResponse, error) {
+	if hook := m.onDelete; hook != nil {
+		hook(ctx, in)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	prefix := path.Join(in.Directory, in.Name)
 	if entry, ok := m.entries[prefix]; ok {
 		for key, want := range in.ExpectedExtended {
@@ -187,6 +196,9 @@ func TestCreateViewMissingNamespaceReturns404(t *testing.T) {
 	if errResp.Error.Type != "NoSuchNamespaceException" {
 		t.Fatalf("error type = %q, want NoSuchNamespaceException", errResp.Error.Type)
 	}
+	if len(fc.entries) != 0 {
+		t.Fatalf("create in a missing namespace wrote %d entries", len(fc.entries))
+	}
 }
 
 func TestCreateViewTagsEntryAsView(t *testing.T) {
@@ -254,7 +266,7 @@ func TestCreateViewDuplicateDoesNotClobberMetadata(t *testing.T) {
 }
 
 // A view create that loses the race for its name answers with the view the
-// catalog registered and writes no metadata of its own.
+// catalog registered and leaves no metadata of its own.
 func TestCreateViewThatLosesTheRaceReturnsTheRegisteredView(t *testing.T) {
 	const bucket = "warehouse"
 	fc := newMemFiler()
@@ -273,12 +285,12 @@ func TestCreateViewThatLosesTheRaceReturnsTheRegisteredView(t *testing.T) {
 	}
 	for p, entry := range fc.entries {
 		if !entry.IsDirectory && strings.HasSuffix(p, ".metadata.json") && p != path.Join(s3tables.TablesPath, strings.TrimPrefix(won.MetadataLocation, "s3://")) {
-			t.Errorf("losing create wrote %s", p)
+			t.Errorf("losing create left %s", p)
 		}
 	}
 }
 
-func TestCreateViewRollsBackEntryWhenMetadataWriteFails(t *testing.T) {
+func TestCreateViewRegistersNothingWhenMetadataWriteFails(t *testing.T) {
 	const bucket = "warehouse"
 	fc := newMemFiler()
 	seedNamespace(fc, bucket, "ns", s3_constants.AccountAdminId)
@@ -291,9 +303,196 @@ func TestCreateViewRollsBackEntryWhenMetadataWriteFails(t *testing.T) {
 		t.Fatalf("status = %d, want %d (body: %s)", w.Code, http.StatusInternalServerError, w.Body.String())
 	}
 
-	// The registered view must be rolled back so it doesn't linger pointing at
-	// metadata that was never written.
 	if _, ok := fc.entries[s3tables.GetTablePath(bucket, "ns", "v")]; ok {
 		t.Fatalf("view entry left behind after metadata write failure")
+	}
+}
+
+// metadataWriteFiler runs onMetadataWrite before each metadata file it stores,
+// and fails the write with the error that returns.
+type metadataWriteFiler struct {
+	*memFiler
+	onMetadataWrite func() error
+}
+
+func (f *metadataWriteFiler) WithFilerClient(_ bool, fn func(client filer_pb.SeaweedFilerClient) error) error {
+	return fn(f)
+}
+
+func (f *metadataWriteFiler) CreateEntry(ctx context.Context, in *filer_pb.CreateEntryRequest, opts ...grpc.CallOption) (*filer_pb.CreateEntryResponse, error) {
+	if !in.Entry.IsDirectory {
+		if err := f.onMetadataWrite(); err != nil {
+			return nil, err
+		}
+	}
+	return f.memFiler.CreateEntry(ctx, in, opts...)
+}
+
+// A create that stops before its metadata file is stored must leave no view
+// behind: a retry would answer 200 with a metadata-location holding nothing.
+func TestCreateViewStoresTheMetadataFileBeforeTheViewIsVisible(t *testing.T) {
+	const bucket = "warehouse"
+	fc := newMemFiler()
+	seedNamespace(fc, bucket, "ns", s3_constants.AccountAdminId)
+	writes := 0
+	s := NewServer(&metadataWriteFiler{fc, func() error {
+		writes++
+		if _, ok := fc.entries[s3tables.GetTablePath(bucket, "ns", "v")]; ok {
+			t.Error("view registered before its metadata file was stored")
+		}
+		return nil
+	}}, nil)
+
+	w := httptest.NewRecorder()
+	s.handleCreateView(w, newCreateViewRequest(t, "ns", "v", "SELECT 1"))
+	created := decodeCreated(t, w)
+	if writes != 1 {
+		t.Fatalf("metadata writes = %d, want 1", writes)
+	}
+	if _, ok := fc.entries[path.Join(s3tables.TablesPath, strings.TrimPrefix(created.MetadataLocation, "s3://"))]; !ok {
+		t.Fatalf("no file at metadata-location %s", created.MetadataLocation)
+	}
+}
+
+// A failed create must not take down the view another request has under the name.
+func TestCreateViewThatFailsKeepsAnotherRequestsView(t *testing.T) {
+	const bucket = "warehouse"
+	fc := newMemFiler()
+	seedNamespace(fc, bucket, "ns", s3_constants.AccountAdminId)
+	viewPath := s3tables.GetTablePath(bucket, "ns", "v")
+	s := NewServer(&metadataWriteFiler{fc, func() error {
+		delete(fc.entries, viewPath)
+		other := httptest.NewRecorder()
+		NewServer(fc, nil).handleCreateView(other, newCreateViewRequest(t, "ns", "v", "SELECT 2"))
+		decodeCreated(t, other)
+		return errors.New("disk full")
+	}}, nil)
+
+	w := httptest.NewRecorder()
+	s.handleCreateView(w, newCreateViewRequest(t, "ns", "v", "SELECT 1"))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d (body: %s)", w.Code, http.StatusInternalServerError, w.Body.String())
+	}
+	if _, ok := fc.entries[viewPath]; !ok {
+		t.Fatal("the failed create removed another request's view")
+	}
+}
+
+func TestCreateViewRefusedCallerWritesNothing(t *testing.T) {
+	const bucket = "warehouse"
+	fc := newMemFiler()
+	seedNamespace(fc, bucket, "ns", "alice")
+	s := NewServer(&metadataWriteFiler{fc, func() error {
+		t.Error("metadata file written for a caller who may not create the view")
+		return nil
+	}}, nil)
+	before := len(fc.entries)
+
+	r := newCreateViewRequest(t, "ns", "v", "SELECT 1")
+	r = r.WithContext(s3_constants.SetIdentityNameInContext(r.Context(), "mallory"))
+	w := httptest.NewRecorder()
+	s.handleCreateView(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d (body: %s)", w.Code, http.StatusForbidden, w.Body.String())
+	}
+	if len(fc.entries) != before {
+		t.Fatalf("entries = %d, want %d", len(fc.entries), before)
+	}
+}
+
+// A losing create removes what it wrote even when its client is gone, and does
+// not wait on the filer for that without a limit.
+func TestCreateThatLosesTheRaceCleansUpAfterADisconnect(t *testing.T) {
+	const bucket = "warehouse"
+	for name, tc := range map[string]struct {
+		request func(comment string) *http.Request
+		create  func(*Server, http.ResponseWriter, *http.Request)
+	}{
+		"view": {
+			func(comment string) *http.Request {
+				return newCreateViewRequest(t, "ns", "entry", "SELECT '"+comment+"'")
+			},
+			(*Server).handleCreateView,
+		},
+		"table": {
+			func(comment string) *http.Request {
+				return newCreateTableRequest(t, bucket, "ns", `{"name":"entry","properties":{"comment":"`+comment+`"}}`, s3_constants.AccountAdminId)
+			},
+			(*Server).handleCreateTable,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fc := newMemFiler()
+			seedNamespace(fc, bucket, "ns", s3_constants.AccountAdminId)
+			r := tc.request("loser")
+			ctx, disconnect := context.WithCancel(r.Context())
+			var won createdResult
+			purged := false
+			s := NewServer(&metadataWriteFiler{fc, func() error {
+				first := httptest.NewRecorder()
+				tc.create(NewServer(fc, nil), first, tc.request("winner"))
+				won = decodeCreated(t, first)
+				disconnect()
+				fc.onDelete = func(ctx context.Context, in *filer_pb.DeleteEntryRequest) {
+					if _, bounded := ctx.Deadline(); !bounded {
+						t.Errorf("delete of %s/%s has no deadline", in.Directory, in.Name)
+					}
+					purged = purged || in.IsRecursive && ctx.Err() == nil
+				}
+				return nil
+			}}, nil)
+
+			tc.create(s, httptest.NewRecorder(), r.WithContext(ctx))
+			if !purged {
+				t.Error("losing create did not purge its directory")
+			}
+			for p := range fc.entries {
+				if strings.HasSuffix(p, ".metadata.json") && p != path.Join(s3tables.TablesPath, strings.TrimPrefix(won.MetadataLocation, "s3://")) {
+					t.Errorf("losing create left %s", p)
+				}
+			}
+		})
+	}
+}
+
+// Deleting a namespace takes the metadata file staged in it along, so a create
+// must not register that file in a namespace created again under the name.
+func TestCreateIsRefusedWhenItsNamespaceWasReplaced(t *testing.T) {
+	const bucket = "warehouse"
+	for name, create := range map[string]func(*Server, http.ResponseWriter){
+		"view": func(s *Server, w http.ResponseWriter) {
+			s.handleCreateView(w, newCreateViewRequest(t, "ns", "entry", "SELECT 1"))
+		},
+		"table": func(s *Server, w http.ResponseWriter) {
+			s.handleCreateTable(w, newCreateTableRequest(t, bucket, "ns", `{"name":"entry"}`, s3_constants.AccountAdminId))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fc := newMemFiler()
+			seedNamespace(fc, bucket, "ns", s3_constants.AccountAdminId)
+			staged := false
+			s := NewServer(&metadataWriteFiler{fc, func() error {
+				staged = true
+				namespacePath := s3tables.GetNamespacePath(bucket, "ns")
+				if _, err := fc.DeleteEntry(context.Background(), &filer_pb.DeleteEntryRequest{Directory: path.Dir(namespacePath), Name: path.Base(namespacePath)}); err != nil {
+					return err
+				}
+				meta, _ := json.Marshal(map[string]any{"namespace": []string{"ns"}, "ownerAccountId": s3_constants.AccountAdminId, "createdAt": time.Now()})
+				fc.seed(namespacePath, &filer_pb.Entry{Name: "ns", IsDirectory: true, Extended: map[string][]byte{s3tables.ExtendedKeyMetadata: meta}})
+				return nil
+			}}, nil)
+
+			w := httptest.NewRecorder()
+			create(s, w)
+			if !staged {
+				t.Fatal("no metadata file was staged")
+			}
+			if w.Code != http.StatusNotFound {
+				t.Errorf("status = %d, want %d (body: %s)", w.Code, http.StatusNotFound, w.Body.String())
+			}
+			if _, ok := fc.entries[s3tables.GetTablePath(bucket, "ns", "entry")]; ok {
+				t.Error("registered in the namespace that replaced the one the create was authorized in")
+			}
+		})
 	}
 }

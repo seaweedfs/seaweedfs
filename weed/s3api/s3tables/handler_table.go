@@ -2563,8 +2563,9 @@ func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Re
 		return nil, namespaceErr
 	}
 
+	namespaceCreatedAt := boundNamespace(r.Context(), nsMetadata.CreatedAt)
 	if namespaceExists {
-		if err := h.refuseClaimedNamespace(w, r, filerClient, namespacePath, namespaceName, isNamespaceCreatedAt(nsMetadata.CreatedAt)); err != nil {
+		if err := h.refuseClaimedNamespace(w, r, filerClient, namespacePath, namespaceName, isNamespaceCreatedAt(namespaceCreatedAt)); err != nil {
 			return nil, err
 		}
 	}
@@ -2575,7 +2576,7 @@ func (h *S3TablesHandler) authorizeCreateTable(w http.ResponseWriter, r *http.Re
 		tableName:          tableName,
 		bucketFormat:       bucketMetadata.Format,
 		ownerAccountID:     nsMetadata.OwnerAccountID,
-		namespaceCreatedAt: nsMetadata.CreatedAt,
+		namespaceCreatedAt: namespaceCreatedAt,
 	}, nil
 }
 

@@ -113,6 +113,25 @@ func WithTableStagedAt(ctx context.Context, stagedAt time.Time) context.Context 
 	return context.WithValue(ctx, tableStagedAtKey{}, stagedAt)
 }
 
+type namespaceCreatedAtKey struct{}
+
+// WithNamespaceCreatedAt binds a CreateTable or CreateView run through Execute
+// to the namespace created at createdAt. A delete of the namespace takes the
+// metadata file staged in it along, so the file is not registered in one
+// created again under its name. In-process only, like WithTableBucketCreatedAt.
+func WithNamespaceCreatedAt(ctx context.Context, createdAt time.Time) context.Context {
+	return context.WithValue(ctx, namespaceCreatedAtKey{}, createdAt)
+}
+
+// boundNamespace returns the creation time of the namespace ctx binds the
+// request to, or createdAt when it binds none.
+func boundNamespace(ctx context.Context, createdAt time.Time) time.Time {
+	if want, ok := ctx.Value(namespaceCreatedAtKey{}).(time.Time); ok {
+		return want
+	}
+	return createdAt
+}
+
 // boundTableBucket returns the bucket creation time ctx binds the request to.
 func boundTableBucket(ctx context.Context) (time.Time, bool) {
 	createdAt, ok := ctx.Value(tableBucketCreatedAtKey{}).(time.Time)
@@ -144,32 +163,33 @@ func (m *Manager) Execute(ctx context.Context, filerClient FilerClient, operatio
 // AuthorizeCreateTable checks that identity may create the table the request
 // describes, without creating anything. A deferred create (Iceberg
 // stage-create) writes into the table bucket long before it registers the
-// table, so it passes this gate first.
-func (m *Manager) AuthorizeCreateTable(ctx context.Context, filerClient FilerClient, req *CreateTableRequest, identity string) error {
+// table, so it passes this gate first. It returns the creation time of the
+// namespace it checked, for WithNamespaceCreatedAt.
+func (m *Manager) AuthorizeCreateTable(ctx context.Context, filerClient FilerClient, req *CreateTableRequest, identity string) (time.Time, error) {
 	httpReq, err := newManagerRequest(ctx, "CreateTable", nil, identity)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	recorder := httptest.NewRecorder()
 	target, authErr := m.handler.authorizeCreateTable(recorder, httpReq, filerClient, req.TableBucketARN, req.Namespace, req.Name, req.Tags, req.AllowMissingNamespace)
 	if authErr == nil {
 		if err := m.handler.checkVectorNamespaceWrite(ctx, filerClient, target.bucketName, req.Namespace); err != nil {
-			return err
+			return time.Time{}, err
 		}
 		if req.MetadataLocation == "" {
-			return nil
+			return target.namespaceCreatedAt, nil
 		}
 		tablePath := GetTablePath(target.bucketName, target.namespaceName, target.tableName)
 		if authErr = ValidateMetadataLocation(req.MetadataLocation, target.bucketName, target.namespaceName); authErr != nil {
 			m.handler.writeError(recorder, http.StatusBadRequest, ErrCodeInvalidRequest, authErr.Error())
 		} else if authErr = m.handler.refuseClaimedLocation(recorder, httpReq, filerClient, target.bucketName, tablePath, CatalogRecordRoot(target.bucketName, tablePath, req.MetadataLocation, "")); authErr == nil {
-			return nil
+			return target.namespaceCreatedAt, nil
 		}
 	}
 	if decoded := decodeS3TablesHTTPResponse(recorder, nil); decoded != nil {
-		return decoded
+		return time.Time{}, decoded
 	}
-	return authErr
+	return time.Time{}, authErr
 }
 
 // AuthorizeUpdateTable checks that identity may update the table the request
@@ -189,6 +209,30 @@ func (m *Manager) AuthorizeUpdateTable(ctx context.Context, filerClient FilerCli
 		return decoded
 	}
 	return authErr
+}
+
+// AuthorizeCreateView checks that identity may create the view the request
+// describes at its metadata location, without creating anything. It returns the
+// creation time of the namespace it checked, for WithNamespaceCreatedAt.
+func (m *Manager) AuthorizeCreateView(ctx context.Context, filerClient FilerClient, req *CreateViewRequest, identity string) (time.Time, error) {
+	httpReq, err := newManagerRequest(ctx, "CreateView", nil, identity)
+	if err != nil {
+		return time.Time{}, err
+	}
+	recorder := httptest.NewRecorder()
+	target, authErr := m.handler.authorizeCreateView(recorder, httpReq, filerClient, req)
+	if authErr == nil {
+		viewPath := GetTablePath(target.bucketName, target.namespaceName, target.viewName)
+		if authErr = ValidateMetadataLocation(req.MetadataLocation, target.bucketName, target.namespaceName); authErr != nil {
+			m.handler.writeError(recorder, http.StatusBadRequest, ErrCodeInvalidRequest, authErr.Error())
+		} else if authErr = m.handler.refuseClaimedLocation(recorder, httpReq, filerClient, target.bucketName, viewPath, CatalogRecordRoot(target.bucketName, viewPath, req.MetadataLocation, "")); authErr == nil {
+			return target.namespaceCreatedAt, nil
+		}
+	}
+	if decoded := decodeS3TablesHTTPResponse(recorder, nil); decoded != nil {
+		return time.Time{}, decoded
+	}
+	return time.Time{}, authErr
 }
 
 // AuthorizeUpdateView checks that identity may update the view the request
