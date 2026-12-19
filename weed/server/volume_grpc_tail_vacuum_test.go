@@ -64,6 +64,15 @@ func TestTailStopsWhenReceiverLeft(t *testing.T) {
 	if _, err := sendNeedlesSince(stream, v, latest, &storage.TailPosition{}); !errors.Is(err, context.Canceled) {
 		t.Errorf("a pass that skips every record: err %v, want canceled", err)
 	}
+
+	stream.ctx, cancel = context.WithCancel(context.Background())
+	stream.onSend = func() {
+		cancel()
+		vacuumTailTestVolume(t, v)
+	}
+	if _, err := sendNeedlesSince(stream, v, 0, &storage.TailPosition{}); !errors.Is(err, context.Canceled) {
+		t.Errorf("a pass cut short by a vacuum: err %v, want canceled", err)
+	}
 }
 
 func TestTailVacuumedDuringPass(t *testing.T) {

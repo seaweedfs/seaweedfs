@@ -90,7 +90,7 @@ func sendNeedlesSince(stream volume_server_pb.VolumeServer_VolumeTailSenderServe
 	})
 	if err != nil {
 		if v.IsReplaced(scan) {
-			return true, nil
+			return true, stream.Context().Err()
 		}
 		return sentAny, err
 	}
