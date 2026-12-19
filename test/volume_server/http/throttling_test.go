@@ -734,3 +734,99 @@ func TestDownloadLimitInvalidVidWhileOverLimitReturnsBadRequest(t *testing.T) {
 		t.Fatalf("invalid vid while over limit expected 400, got %d", invalidResp.StatusCode)
 	}
 }
+
+// Reads arriving together are admitted only while their sizes fit the
+// download limit: with room for two 12MB needles under 30MB, a burst of six
+// serves two and refuses four, instead of letting the whole burst pass a check
+// none of its reads was counted in yet.
+func TestDownloadLimitBurstIsAdmittedOnlyUpToTheLimit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	profile := matrix.P8()
+	profile.ConcurrentDownloadLimitMB = 30
+	profile.InflightDownloadTimeout = time.Second
+	clusterHarness := framework.StartVolumeCluster(t, profile)
+	conn, grpcClient := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress())
+	defer conn.Close()
+
+	const volumeID = uint32(116)
+	framework.AllocateVolume(t, grpcClient, volumeID, "")
+
+	largePayload := make([]byte, 12*1024*1024)
+	for i := range largePayload {
+		largePayload[i] = byte(i % 251)
+	}
+	fid := framework.NewFileID(volumeID, 881101, 0x8090A0B0)
+	uploadResp := framework.UploadBytes(t, framework.NewHTTPClient(), clusterHarness.VolumeAdminURL(), fid, largePayload)
+	_ = framework.ReadAllAndClose(t, uploadResp)
+	if uploadResp.StatusCode != http.StatusCreated {
+		t.Fatalf("large upload expected 201, got %d", uploadResp.StatusCode)
+	}
+
+	type readResult struct {
+		resp *http.Response
+		err  error
+	}
+	const burst = 6
+	start := make(chan struct{})
+	results := make(chan readResult, burst)
+	for i := 0; i < burst; i++ {
+		go func() {
+			req := mustNewRequest(t, http.MethodGet, clusterHarness.VolumeAdminURL()+"/"+fid)
+			<-start
+			// Each read on its own connection; a served body is left unread
+			// so the read keeps what it was admitted with.
+			client := &http.Client{Transport: &http.Transport{}}
+			resp, err := client.Do(req)
+			results <- readResult{resp: resp, err: err}
+		}()
+	}
+	close(start)
+
+	var served []*http.Response
+	defer func() {
+		for _, resp := range served {
+			_ = resp.Body.Close()
+		}
+	}()
+	refused := 0
+	for i := 0; i < burst; i++ {
+		select {
+		case result := <-results:
+			if result.err != nil {
+				t.Fatalf("burst GET failed: %v", result.err)
+			}
+			switch result.resp.StatusCode {
+			case http.StatusOK:
+				served = append(served, result.resp)
+			case http.StatusTooManyRequests:
+				_ = framework.ReadAllAndClose(t, result.resp)
+				refused++
+			default:
+				_ = framework.ReadAllAndClose(t, result.resp)
+				t.Fatalf("burst GET expected 200 or 429, got %d", result.resp.StatusCode)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for the burst: %d served, %d refused", len(served), refused)
+		}
+	}
+	if len(served) != 2 || refused != burst-2 {
+		t.Fatalf("burst of %d under a limit for two reads: %d served, %d refused; want 2 and %d", burst, len(served), refused, burst-2)
+	}
+
+	for _, resp := range served {
+		_ = resp.Body.Close()
+	}
+	served = nil
+
+	recoveryResp := framework.ReadBytes(t, framework.NewHTTPClient(), clusterHarness.VolumeAdminURL(), fid)
+	recoveryBody := framework.ReadAllAndClose(t, recoveryResp)
+	if recoveryResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET after the burst ended expected 200, got %d", recoveryResp.StatusCode)
+	}
+	if len(recoveryBody) != len(largePayload) {
+		t.Fatalf("GET after the burst body size mismatch: got %d want %d", len(recoveryBody), len(largePayload))
+	}
+}
