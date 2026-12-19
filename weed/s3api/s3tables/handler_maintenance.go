@@ -367,6 +367,7 @@ func (h *S3TablesHandler) authorizeMaintenanceBucket(r *http.Request, filerClien
 		TableBucketTags:  bucketTags,
 		ResourceTags:     bucketTags,
 		IdentityActions:  getIdentityActions(r),
+		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
@@ -431,6 +432,7 @@ func (h *S3TablesHandler) authorizeMaintenanceTable(r *http.Request, filerClient
 		TableBucketTags:  bucketTags,
 		ResourceTags:     tableTags,
 		IdentityActions:  getIdentityActions(r),
+		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}

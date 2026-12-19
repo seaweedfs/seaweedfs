@@ -103,6 +103,7 @@ func (h *S3TablesHandler) getTableBucket(w http.ResponseWriter, r *http.Request,
 		TableBucketTags:  bucketTags,
 		ResourceTags:     bucketTags,
 		IdentityActions:  identityActions,
+		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}) {
@@ -226,6 +227,7 @@ func (h *S3TablesHandler) handleListTableBuckets(w http.ResponseWriter, r *http.
 					TableBucketTags:  bucketTags,
 					ResourceTags:     bucketTags,
 					IdentityActions:  identityActions,
+					ActionBoundary:   h.actionBoundaryFor(r),
 					IdentityPolicy:   h.identityPolicyFor(r),
 					DefaultAllow:     h.defaultAllowFor(r),
 				}) {
@@ -365,6 +367,7 @@ func (h *S3TablesHandler) handleDeleteTableBucket(w http.ResponseWriter, r *http
 			TableBucketTags:  bucketTags,
 			ResourceTags:     bucketTags,
 			IdentityActions:  identityActions,
+			ActionBoundary:   h.actionBoundaryFor(r),
 			IdentityPolicy:   h.identityPolicyFor(r),
 			DefaultAllow:     h.defaultAllowFor(r),
 		}) {

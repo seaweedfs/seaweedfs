@@ -857,6 +857,7 @@ func (h *S3TablesHandler) authorizeViewOp(r *http.Request, operation, principal,
 		TableName:        viewName,
 		TableBucketTags:  bucketTags,
 		IdentityActions:  identityActions,
+		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}
