@@ -366,7 +366,12 @@ func (m *LevelDbNeedleMap) Delete(key NeedleId, offset Offset) error {
 	} else {
 		watermark = (m.recordCount / watermarkBatchSize) * watermarkBatchSize
 	}
-	return m.storeRow(key, oldNeedle.Offset, -oldNeedle.Size, watermark)
+	deletedSize := -oldNeedle.Size
+	if deletedSize == 0 {
+		// size=0 needles can't be marked deleted by negating, use tombstone
+		deletedSize = TombstoneFileSize
+	}
+	return m.storeRow(key, oldNeedle.Offset, deletedSize, watermark)
 }
 
 func (m *LevelDbNeedleMap) Close() {
