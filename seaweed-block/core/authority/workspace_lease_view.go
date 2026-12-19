@@ -374,6 +374,10 @@ func (p *Publisher) firstWorkspaceGrant(ctx context.Context, volume, holder stri
 	return WorkspaceLease{ReplicaID: holder, Epoch: epoch, ExpiresAtNS: grant.UnixNano(), MaxClockSkewNS: lease.MaxClockSkewNS}, nil
 }
 
+// ErrWorkspaceWriterBusy is an expired re-grant that could not take the
+// publisher lock. No lease was issued and the holder may retry.
+var ErrWorkspaceWriterBusy = errors.New("workspace lease: authority writer busy; retry")
+
 // INV-WS-LEASE-REGRANT-001: serialize an expired re-grant with move issue,
 // reusing the forced-move barrier so the old process's validity is past.
 // The live renewal path releases leaseMu before entering this writer.
@@ -382,7 +386,7 @@ func (p *Publisher) regrantWorkspaceLease(ctx context.Context, volume, holder st
 	// INV-WS-RENEW-NONBLOCKING-001: a held writer refuses this attempt;
 	// a returning process can retry after that writer has settled.
 	if !p.mu.TryLock() {
-		return WorkspaceLease{}, fmt.Errorf("workspace lease: authority writer busy; retry")
+		return WorkspaceLease{}, ErrWorkspaceWriterBusy
 	}
 	defer p.mu.Unlock()
 	if p.deleteReserved[volume] {

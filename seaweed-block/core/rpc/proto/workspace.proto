@@ -35,14 +35,16 @@ message WorkspaceLeaseFact {
 // The typed reason of a RenewWorkspaceLease refusal, carried as a gRPC status
 // detail (code and text unchanged). A refusal without it is OTHER. MOVED and
 // DELETED are set only on a permanent, known fact; every doubtful case is
-// OTHER. retry_after_ns (BARRIER only) is relative to the request's start.
+// OTHER. For BARRIER, retry_after_ns is relative to the request's start.
+// BUSY: an expired re-grant found the publisher writer lock held. No lease
+// was issued. retry_after_ns is an advisory retry delay, not a lease or barrier.
 // IDENTITY (also on a SubscribeAssignments refusal): the caller's server id is
 // not registered, or it calls from another host than the registered one;
 // identity names which ("unregistered" or "wrong_host").
 // FINAL: this holder's revocation ACK is recorded; restarting it cannot
 // restore its lease. The holder stops without automatic restart.
 message WorkspaceLeaseRefusal {
-  enum Kind { OTHER = 0; BARRIER = 1; MOVED = 2; DELETED = 3; IDENTITY = 4; FINAL = 5; }
+  enum Kind { OTHER = 0; BARRIER = 1; MOVED = 2; DELETED = 3; IDENTITY = 4; FINAL = 5; BUSY = 6; }
   Kind kind = 1;
   int64 retry_after_ns = 2;
   string identity = 3;
