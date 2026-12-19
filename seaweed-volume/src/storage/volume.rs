@@ -4137,23 +4137,14 @@ impl Volume {
     /// order as a durable write; the write guards are dropped for each flush
     /// as in write_synced_run, so reads do not wait on the fsync.
     pub fn delete_needle(&self, n: &mut Needle, fsync: bool) -> Result<Size, VolumeError> {
+        // A refused delete must not cancel a write that can still land.
+        self.check_deletable()?;
         self.cancel_pending_writes(n.id, n.cookie);
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let staged = {
             let _guard = self.data_file_access_control.write_lock();
             let mut io = self.io.write().unwrap();
-            if self.is_closed() {
-                // A detached handle has no index; without this check the tombstone
-                // would silently no-op as Ok(0) while the needle lives on the
-                // remounted volume.
-                return Err(VolumeError::NotFound);
-            }
-            if let Some(e) = self.unavailable_error() {
-                return Err(e);
-            }
-            if self.no_write_flags().0 || self.writes_stopped.load(Ordering::Acquire) {
-                return Err(VolumeError::ReadOnly(self.id));
-            }
+            self.check_deletable()?;
             if !fsync {
                 return self.do_delete_request(&mut io, n);
             }
@@ -4186,6 +4177,22 @@ impl Volume {
             self.check_read_write_error(None);
         }
         Ok(size)
+    }
+
+    fn check_deletable(&self) -> Result<(), VolumeError> {
+        if self.is_closed() {
+            // A detached handle has no index; without this check the tombstone
+            // would silently no-op as Ok(0) while the needle lives on the
+            // remounted volume.
+            return Err(VolumeError::NotFound);
+        }
+        if let Some(e) = self.unavailable_error() {
+            return Err(e);
+        }
+        if self.no_write_flags().0 || self.writes_stopped.load(Ordering::Acquire) {
+            return Err(VolumeError::ReadOnly(self.id));
+        }
+        Ok(())
     }
 
     fn do_delete_request(&self, io: &mut VolumeIo, n: &mut Needle) -> Result<Size, VolumeError> {
@@ -10095,6 +10102,25 @@ mod tests {
             )
             .unwrap();
             assert!(v.read_needle(&mut pending_needle(1, b"")).is_err());
+        }
+    }
+
+    #[test]
+    fn test_refused_delete_keeps_pending_write() {
+        for fsync in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+
+            let n = pending_needle(1, b"late write");
+            let pending = v.track_pending_write(&n);
+            v.stop_writes();
+            let err = v
+                .delete_needle(&mut pending_needle(1, b""), fsync)
+                .unwrap_err();
+            assert!(matches!(err, VolumeError::ReadOnly(_)));
+            v.resume_writes();
+            write_pending(&v, n, fsync, pending).unwrap();
+            v.read_needle(&mut pending_needle(1, b"")).unwrap();
         }
     }
 

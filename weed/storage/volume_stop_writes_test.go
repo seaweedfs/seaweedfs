@@ -107,6 +107,31 @@ func TestMarksAreRefusedWhileWritesAreStopped(t *testing.T) {
 	}
 }
 
+func TestRefusedDeleteKeepsPendingWrite(t *testing.T) {
+	for _, fsync := range []bool{false, true} {
+		v := newStopWritesTestVolume(t)
+		n := newRandomNeedle(1)
+		pending := v.trackPendingWrite(n)
+		del := func() error {
+			_, err := v.deleteNeedle2(&needle.Needle{Id: n.Id, Cookie: n.Cookie}, fsync)
+			return err
+		}
+
+		v.StopWrites()
+		if err := del(); err == nil {
+			t.Errorf("delete with fsync=%v went through", fsync)
+		}
+		if v.isCancelledWrite(n) {
+			t.Errorf("a refused delete with fsync=%v cancelled a write", fsync)
+		}
+		v.ResumeWrites()
+		if err := del(); err != nil || !v.isCancelledWrite(n) {
+			t.Errorf("delete with fsync=%v after the resume: %v", fsync, err)
+		}
+		v.untrackPendingWrite(pending)
+	}
+}
+
 // A commit reloads the index, which must stay writable for the resume.
 func TestResumeWritesAfterCompactionCommit(t *testing.T) {
 	v := newStopWritesTestVolume(t)
