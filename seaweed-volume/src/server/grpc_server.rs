@@ -7657,6 +7657,8 @@ impl VolumeCopyJob {
         }
         if let Some(v) = stopped {
             v.resume_writes();
+            // The mount was reported as read-only.
+            state.volume_state_notify.notify_one();
         }
 
         Ok(())
@@ -13637,6 +13639,9 @@ mod tests {
                     copied.set_read_only_persist(false, false),
                     write(&copied).is_err(),
                 );
+                // Drain the permit the mount left.
+                let notify = &service.state.volume_state_notify;
+                let _ = tokio::time::timeout(std::time::Duration::ZERO, notify.notified()).await;
                 if sent {
                     rx.recv().await.unwrap().unwrap();
                 } else {
@@ -13661,6 +13666,15 @@ mod tests {
                 drop(claim);
             }
 
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::ZERO,
+                    service.state.volume_state_notify.notified()
+                )
+                .await
+                .is_ok(),
+                "the heartbeat must hear that the volume takes writes again"
+            );
             let vol = find().expect("a replica must be mounted");
             assert_eq!(vol.file_count() == copied.file_count(), stays);
             write(&vol).unwrap();

@@ -408,7 +408,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 						// back.
 						if datSize, _, _ := copied.FileStat(); datSize > 0 {
 							keepFiles = true
-							copied.ResumeWrites()
+							vs.store.ResumeVolumeWrites(copied)
 						} else if unmountErr := vs.store.UnmountVolume(needle.VolumeId(req.VolumeId), copied); unmountErr != nil {
 							glog.Warningf("unmount volume %d after its failed delete: %v", req.VolumeId, unmountErr)
 						}
@@ -712,7 +712,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 	}); err != nil {
 		glog.Errorf("send response: %v", err)
 	} else if stopped != nil {
-		stopped.ResumeWrites()
+		vs.store.ResumeVolumeWrites(stopped)
 	}
 
 	return err

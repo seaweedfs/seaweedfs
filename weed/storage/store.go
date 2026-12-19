@@ -1242,24 +1242,35 @@ func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad bool,
 					return err
 				}
 			}
-			readOnly, readOnlyCanDelete := v.reportedReadOnly()
-			s.NewVolumesChan <- &master_pb.VolumeShortInformationMessage{
-				Id:                uint32(v.Id),
-				Collection:        v.Collection,
-				ReplicaPlacement:  uint32(v.ReplicaPlacement.Byte()),
-				Version:           uint32(v.Version()),
-				Ttl:               v.Ttl.ToUint32(),
-				DiskType:          string(v.location.DiskType),
-				DiskId:            uint32(diskId),
-				ReadOnly:          readOnly,
-				ReadOnlyCanDelete: readOnlyCanDelete,
-			}
+			s.announceVolume(v)
 			s.UpdateMaxVolumeIdSeen(i)
 			return nil
 		}
 	}
 
 	return fmt.Errorf("volume %d not found on disk", i)
+}
+
+func (s *Store) announceVolume(v *Volume) {
+	readOnly, readOnlyCanDelete := v.reportedReadOnly()
+	s.NewVolumesChan <- &master_pb.VolumeShortInformationMessage{
+		Id:                uint32(v.Id),
+		Collection:        v.Collection,
+		ReplicaPlacement:  uint32(v.ReplicaPlacement.Byte()),
+		Version:           uint32(v.Version()),
+		Ttl:               v.Ttl.ToUint32(),
+		DiskType:          string(v.location.DiskType),
+		DiskId:            v.diskId,
+		ReadOnly:          readOnly,
+		ReadOnlyCanDelete: readOnlyCanDelete,
+	}
+}
+
+// ResumeVolumeWrites resumes a volume that was mounted with its writes stopped,
+// and so announced as read-only.
+func (s *Store) ResumeVolumeWrites(v *Volume) {
+	v.ResumeWrites()
+	s.announceVolume(v)
 }
 
 // UnmountVolume unloads every copy of the volume, or only the given ones.

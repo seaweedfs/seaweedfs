@@ -504,6 +504,13 @@ func TestVolumeCopyRefusesMarksAndWritesUntilItsReplyIsSent(t *testing.T) {
 		if stays := targetStore.GetVolume(vid) == copied; stays != tc.stays {
 			t.Errorf("%s: copy still mounted = %v, want %v", tc.name, stays, tc.stays)
 		}
+		announcedReadOnly := true
+		for len(targetStore.NewVolumesChan) > 0 {
+			announcedReadOnly = (<-targetStore.NewVolumesChan).ReadOnly
+		}
+		if announcedReadOnly {
+			t.Errorf("%s: the master was last told the volume is read-only", tc.name)
+		}
 		if err := write(); err != nil {
 			t.Errorf("%s: write after the copy: %v", tc.name, err)
 		}
