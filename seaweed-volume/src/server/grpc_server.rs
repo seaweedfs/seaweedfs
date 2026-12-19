@@ -3194,15 +3194,12 @@ impl VolumeServer for VolumeGrpcService {
         let req = request.into_inner();
         let vid = VolumeId(req.volume_id);
 
-        let (version, sb_size) = {
+        let version = {
             let store = self.state.store.read().unwrap();
             let (_, vol) = store
                 .find_volume(vid)
                 .ok_or_else(|| Status::not_found(format!("not found volume id {}", vid)))?;
-            (
-                vol.version().0 as u32,
-                vol.super_block().block_size() as u64,
-            )
+            vol.version().0 as u32
         };
 
         let state = self.state.clone();
@@ -3211,7 +3208,6 @@ impl VolumeServer for VolumeGrpcService {
         tokio::spawn(async move {
             let since_ns = req.since_ns;
             let idle_timeout = req.idle_timeout_seconds;
-            let mut last_timestamp_ns = since_ns;
             let mut draining_seconds = idle_timeout as i64;
             let mut position = TailPosition::default();
 
@@ -3223,18 +3219,11 @@ impl VolumeServer for VolumeGrpcService {
                 // while the stream is idle.
                 let pass_state = state.clone();
                 let pass_tx = tx.clone();
+                let mut reached = position.clone();
                 let pass = tokio::task::spawn_blocking(move || {
-                    let mut position = position;
-                    let pass = tail_pass(
-                        &pass_state,
-                        vid,
-                        sb_size,
-                        version,
-                        last_timestamp_ns,
-                        &mut position,
-                        &pass_tx,
-                    );
-                    (pass, position)
+                    let pass =
+                        tail_pass(&pass_state, vid, version, since_ns, &mut reached, &pass_tx);
+                    (pass, reached)
                 })
                 .await
                 .map(|(pass, reached)| {
@@ -3242,13 +3231,8 @@ impl VolumeServer for VolumeGrpcService {
                     pass
                 });
 
-                let (last_processed_ns, sent_any) = match pass {
-                    Ok(TailPass::Scanned {
-                        last_processed_ns,
-                        sent_any,
-                    }) => (last_processed_ns, sent_any),
-                    // Caught up: heartbeat WITHOUT scanning, as Go does.
-                    Ok(TailPass::CaughtUp) => (last_timestamp_ns, false),
+                let sent_any = match pass {
+                    Ok(TailPass::Scanned { sent_any }) => sent_any,
                     Ok(TailPass::VolumeGone) => break,
                     Ok(TailPass::ClientGone) => return,
                     Ok(TailPass::Failed(msg)) => {
@@ -3283,16 +3267,14 @@ impl VolumeServer for VolumeGrpcService {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
                 if idle_timeout == 0 {
-                    last_timestamp_ns = last_processed_ns;
                     continue;
                 }
-                if last_processed_ns == last_timestamp_ns {
+                if !sent_any {
                     draining_seconds -= 1;
                     if draining_seconds <= 0 {
                         return; // EOF
                     }
                 } else {
-                    last_timestamp_ns = last_processed_ns;
                     draining_seconds = idle_timeout as i64;
                 }
             }
@@ -8102,83 +8084,50 @@ enum TailPass {
     ClientGone,
     /// The pass failed: the stream ends with this internal error.
     Failed(String),
-    /// Nothing is newer than the caller's timestamp, and nothing was scanned.
-    CaughtUp,
-    /// A scan ran. `last_processed_ns` is the newest timestamp shipped, or the
-    /// caller's own when nothing was.
-    Scanned {
-        last_processed_ns: u64,
-        sent_any: bool,
-    },
+    /// The pass ended. With nothing sent, the stream heartbeats.
+    Scanned { sent_any: bool },
 }
 
-/// One pass of `volume_tail_sender`, on a blocking thread: resolve where to
-/// start under one store guard, then stream every needle newer than
-/// `last_timestamp_ns` with the guard released.
+/// One pass of `volume_tail_sender`, on a blocking thread: resolve which
+/// records `position` has not covered under one store guard, then stream them
+/// with the guard released.
 fn tail_pass(
     state: &VolumeServerState,
     vid: VolumeId,
-    sb_size: u64,
     version: u32,
-    last_timestamp_ns: u64,
+    since_ns: u64,
     position: &mut TailPosition,
     tx: &tokio::sync::mpsc::Sender<Result<volume_server_pb::VolumeTailSenderResponse, Status>>,
 ) -> TailPass {
     const BUFFER_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 
-    // `is_last` means the client is already caught up: nothing in the
-    // volume is newer than last_timestamp_ns. Go answers that with a
-    // heartbeat and does NOT scan (volume_grpc_tail.go, `if isLastOne`).
-    // Dropping that flag here is expensive, not just untidy: the scan
-    // below reads every needle from its start offset to the end bound, and
-    // when the search yields offset 0 the start offset falls back to
-    // sb_size -- the whole volume. A volume being moved is marked
-    // read-only first, so it is ALWAYS caught up, and the tail loop
-    // would re-read and discard the entire volume every 2s until the
-    // idle timeout expired. Measured at ~2.17 GB re-read six times in
-    // 35s for a 2.15 GB volume, which OOM-kills the source under a
-    // per-process memory cap.
-    //
-    // The start offset, the .dat handle and the end bound are captured under
-    // ONE store read guard, and the guard is dropped before any needle is
-    // read. The handle pins the inode the offset was resolved against: a
-    // vacuum commit replaces .dat by rename, and unmount or destroy unlink it,
-    // so the offset stays meaningful after either (see DatScanPlan). Reading
-    // needles under the guard stalled the node: needle writes and the
-    // heartbeat take store.write(), and the lock prefers writers, so every
-    // reader queued behind them until the scan finished.
-    let passed = *position;
-    let (plan, from) = {
+    // The range, the .dat handle and the position are captured under ONE store
+    // read guard, and the guard is dropped before any needle is read. The
+    // handle pins the inode the range was resolved against: a vacuum commit
+    // replaces .dat by rename, and unmount or destroy unlink it, so the range
+    // stays meaningful after either (see DatScanPlan). Reading needles under
+    // the guard stalled the node: needle writes and the heartbeat take
+    // store.write(), and the lock prefers writers, so every reader queued
+    // behind them until the scan finished.
+    let plan = {
         let store = state.store.read().unwrap();
         let Some((_, vol)) = store.find_volume(vid) else {
             return TailPass::VolumeGone;
         };
-        let from = match vol.search_tail(last_timestamp_ns, position) {
-            Ok((_, true)) if last_timestamp_ns > 0 => return TailPass::CaughtUp,
-            // No timestamp yet: the caller wants everything.
-            Ok((offset, _)) if offset.is_zero() || last_timestamp_ns == 0 => sb_size,
-            Ok((offset, _)) => offset.to_actual_offset() as u64,
+        match vol.search_tail(since_ns, position) {
+            Ok(Some(plan)) => plan,
+            // Caught up: scanning here would re-read the volume every pass.
+            Ok(None) => return TailPass::Scanned { sent_any: false },
             Err(e) => {
-                tracing::warn!("fail to locate by appendAtNs {}: {}", last_timestamp_ns, e);
+                tracing::warn!("fail to locate by appendAtNs {}: {}", since_ns, e);
                 return TailPass::Failed(format!(
                     "fail to locate by appendAtNs {}: {}",
-                    last_timestamp_ns, e
-                ));
-            }
-        };
-        match vol.dat_scan_plan(from) {
-            Ok(plan) => (plan, from),
-            Err(e) => {
-                return TailPass::Failed(format!(
-                    "streamFollow: scan volume {} from offset {}: {}",
-                    vid, from, e
+                    since_ns, e
                 ));
             }
         }
     };
 
-    let continued = passed.continues_to(position);
-    let mut last_processed_ns = last_timestamp_ns;
     let mut sent_any = false;
     let mut client_gone = false;
     let mut unavailable: Option<String> = None;
@@ -8200,9 +8149,6 @@ fn tail_pass(
             client_gone = true;
             return ControlFlow::Break(());
         }
-        if needle.append_at_ns <= last_timestamp_ns && last_timestamp_ns > 0 && !continued {
-            return ControlFlow::Continue(());
-        }
         sent_any = true;
         // Send body in chunks of BUFFER_SIZE_LIMIT
         // Go sends needle_header on every chunk
@@ -8221,9 +8167,6 @@ fn tail_pass(
             }
             i = end;
         }
-        if needle.append_at_ns > last_processed_ns {
-            last_processed_ns = needle.append_at_ns;
-        }
         ControlFlow::Continue(())
     });
 
@@ -8234,18 +8177,12 @@ fn tail_pass(
         return TailPass::ClientGone;
     }
     match scanned {
-        Ok(()) => TailPass::Scanned {
-            last_processed_ns,
-            sent_any,
-        },
+        Ok(()) => TailPass::Scanned { sent_any },
         // Streaming makes a failed pass partial: some needles may already be
         // on the wire. Ending the stream cleanly would let the receiver
         // (volume.move) treat a truncated tail as complete, so report it, as
         // Go does (`streamFollow: %w`).
-        Err(e) => TailPass::Failed(format!(
-            "streamFollow: scan volume {} from offset {}: {}",
-            vid, from, e
-        )),
+        Err(e) => TailPass::Failed(format!("streamFollow: scan volume {}: {}", vid, e)),
     }
 }
 
