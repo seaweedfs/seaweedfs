@@ -226,7 +226,7 @@ func TestRestoreReplacedVolumeFilesReportsUnrestoredFile(t *testing.T) {
 
 // The next start finds a volume by its .idx or .vif and loads its .dat or
 // remote files. With a file missing it must not, even if a failed delete left
-// the others in place.
+// the others in place. A .vif that cannot be parsed may have remote files.
 func TestRestoreReplacedVolumeFilesKeepsAnIncompleteVolumeOffline(t *testing.T) {
 	const remoteVif = `{"files":[{"backendType":"s3"}]}`
 	for _, tc := range []struct {
@@ -236,6 +236,7 @@ func TestRestoreReplacedVolumeFilesKeepsAnIncompleteVolumeOffline(t *testing.T) 
 		{name: "mark", stuck: ".unavailable", vif: "{}", vifStays: true},
 		{name: "data", stuck: ".dat", vif: "{}", vifStays: true},
 		{name: "mark of a tiered volume", stuck: ".unavailable", vif: remoteVif},
+		{name: "mark beside a broken .vif", stuck: ".unavailable", vif: "{"},
 		{name: "lost data", lost: ".dat", vif: "{}", deleted: true, vifStays: true},
 		{name: "lost data beside an empty .vif", lost: ".dat", deleted: true, vifStays: true},
 		{name: "lost data of a tiered volume", lost: ".dat", vif: remoteVif, deleted: true},

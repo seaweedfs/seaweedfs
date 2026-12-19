@@ -839,13 +839,14 @@ func isSameFile(a, b string) bool {
 }
 
 // isLocalVif reports whether link backs up a .vif without remote files. No
-// volume loads from that alone, and an EC volume may share it.
+// volume loads from that alone, and an EC volume may share it. One that cannot
+// be read may have remote files.
 func isLocalVif(link, base string) bool {
 	if filepath.Ext(base) != ".vif" {
 		return false
 	}
-	_, hasRemoteFile, _, _ := volume_info.MaybeLoadVolumeInfo(link)
-	return !hasRemoteFile
+	_, hasRemoteFile, _, err := volume_info.MaybeLoadVolumeInfo(link)
+	return err == nil && !hasRemoteFile
 }
 
 // replacedBaseOf is the file a replaced_<name> or replaced_<name>.<n> link

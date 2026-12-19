@@ -6478,9 +6478,15 @@ fn restore_rank(path: &str) -> usize {
 }
 
 /// Whether `backup` is of a `.vif` without remote files. No volume loads from
-/// that alone, and an EC volume may share it.
+/// that alone, and an EC volume may share it. One that cannot be read may have
+/// remote files.
 fn is_local_vif(backup: &str, path: &str) -> bool {
-    path.ends_with(".vif") && !crate::storage::disk_location::vif_references_remote_file(backup)
+    path.ends_with(".vif")
+        && std::fs::read_to_string(backup).is_ok_and(|info| {
+            info.is_empty()
+                || serde_json::from_str::<crate::storage::volume::VifVolumeInfo>(&info)
+                    .is_ok_and(|vif| vif.files.is_empty())
+        })
 }
 
 fn with_unrestored_files(err: Status, kept: &[(String, String)], left: &[String]) -> Status {
@@ -14008,13 +14014,14 @@ mod tests {
     }
 
     // The .dat goes back last. Without it, the next start would still load a
-    // replica whose .vif names remote files.
+    // replica whose .vif names remote files, and an unreadable one may.
     #[test]
     fn test_restore_keeps_an_incomplete_replica_away() {
         for (vif, vif_goes_back) in [
             ("", true),
             ("{}", true),
             (r#"{"files":[{"backendType":"s3"}]}"#, false),
+            ("{", false),
         ] {
             let tmp = TempDir::new().unwrap();
             let copying = tmp.path().join("copying");
