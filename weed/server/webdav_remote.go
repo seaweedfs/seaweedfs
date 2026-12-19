@@ -25,6 +25,13 @@ func isDroppedLocalCopy(entry *filer_pb.Entry) bool {
 	return !filer.HasData(entry) && entry.IsInRemoteOnly() && entry.GetAttributes().GetFileSize() == uint64(entry.RemoteEntry.RemoteSize)
 }
 
+// remoteCacheError marks a failure downloading a remote-only file during Read
+// so a staged COPY can answer with remoteFailureStatus instead of a plain 500.
+type remoteCacheError struct{ err error }
+
+func (e remoteCacheError) Error() string { return e.err.Error() }
+func (e remoteCacheError) Unwrap() error { return e.err }
+
 // cacheRemoteContent has the filer copy content only a remote store holds
 // into the cluster, as a mount's and SFTP's reads do, and returns the cached
 // entry. Without it the entry has no chunks to read and reads as zeros.
@@ -37,10 +44,10 @@ func (fs *WebDavFileSystem) cacheRemoteContent(ctx context.Context, fullPath str
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("download %s from its remote store: %w", fullPath, err)
+		return nil, remoteCacheError{fmt.Errorf("download %s from its remote store: %w", fullPath, err)}
 	}
 	if cached == nil {
-		return nil, fmt.Errorf("content of %s is not readable", fullPath)
+		return nil, remoteCacheError{fmt.Errorf("content of %s is not readable", fullPath)}
 	}
 	// The filer returns the path's current entry, which S3 may have replaced
 	// with an encrypted object since the lookup.
@@ -48,12 +55,12 @@ func (fs *WebDavFileSystem) cacheRemoteContent(ctx context.Context, fullPath str
 		return nil, errEncryptedContent
 	}
 	if !filer.HasData(cached) {
-		return nil, fmt.Errorf("content of %s is not readable", fullPath)
+		return nil, remoteCacheError{fmt.Errorf("content of %s is not readable", fullPath)}
 	}
 	// A newer remote object can have replaced the one looked up; its bytes
 	// would not match the size and ETag already answered for this read.
 	if !sameRemoteObject(entry, cached) || filer.FileSize(cached) != filer.FileSize(entry) {
-		return nil, fmt.Errorf("%s changed while its content was downloaded", fullPath)
+		return nil, remoteCacheError{fmt.Errorf("%s changed while its content was downloaded", fullPath)}
 	}
 	return cached, nil
 }

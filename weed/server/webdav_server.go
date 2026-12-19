@@ -532,8 +532,13 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		// a COPY that will not overwrite an existing destination answers 412,
 		// and one with a Depth other than 0 or infinity 400, without reading
 		// the source
-		if d := r.Header.Get("Depth"); r.Method == "COPY" && (d == "" || d == "0" || d == "infinity") && !h.copyRefusedByOverwrite(r) && h.cacheRemoteSource(w, r, fi) {
-			return
+		if d := r.Header.Get("Depth"); r.Method == "COPY" && (d == "" || d == "0" || d == "infinity") {
+			if !h.copyRefusedByOverwrite(r) && h.cacheRemoteSource(w, r, fi) {
+				return
+			}
+			if !fi.IsDir() {
+				next = h.copyFileHandler(r)
+			}
 		}
 	}
 	next.ServeHTTP(w, r)
@@ -627,6 +632,7 @@ type WebDavFile struct {
 	saved      []*filer_pb.FileChunk // chunks this open uploaded
 	committing bool                  // Close got past its last flush
 	keptOver   *filer_pb.Entry       // the placeholder a cut-short upload is kept over
+	inCopy     bool                  // single-file COPY: defer commit to Close and discard on read/write error
 }
 
 func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
@@ -777,9 +783,21 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		if old != nil && !old.IsDirectory {
-			if err := fs.checkEntryProtected(ctx, fullFilePath, old); err != nil {
-				return nil, err
+		copySt, _ := ctx.Value(copyFileKey{}).(*copyFileState)
+		if old != nil {
+			if copySt != nil && !copySt.overwrite {
+				copySt.err = os.ErrExist
+				return nil, os.ErrExist
+			}
+			if !old.IsDirectory || copySt != nil {
+				if err := fs.checkEntryProtected(ctx, fullFilePath, old); err != nil {
+					return nil, err
+				}
+			}
+			if old.IsDirectory && copySt != nil {
+				if err := fs.checkSubtreeProtected(ctx, fullFilePath); err != nil {
+					return nil, err
+				}
 			}
 		}
 		entry := &filer_pb.Entry{
@@ -795,8 +813,8 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			},
 		}
 		// a file is replaced only when Close stores its successor, so an
-		// upload cut short leaves it as it was
-		if old != nil && !old.IsDirectory && flag&(os.O_TRUNC|os.O_EXCL) == os.O_TRUNC {
+		// upload cut short leaves it as it was; single-file COPY does the same
+		if copySt != nil || old != nil && !old.IsDirectory && flag&(os.O_TRUNC|os.O_EXCL) == os.O_TRUNC {
 			return &WebDavFile{
 				fs:        fs,
 				name:      fullFilePath,
@@ -804,6 +822,7 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 				bufWriter: buffered_writer.NewBufferedWriteCloser(fs.option.MaxMB * 1024 * 1024),
 				ctx:       ctx,
 				replacing: true,
+				inCopy:    copySt != nil,
 			}, nil
 		}
 
@@ -1211,17 +1230,25 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 						f.entry.Attributes.Inode = 0
 						f.entry.Attributes.Crtime = max(time.Now().Unix(), f.entry.Attributes.Crtime+1)
 					}
+					copySt, _ := f.requestContext().Value(copyFileKey{}).(*copyFileState)
 					// as the create at open would have: the filer decides
 					// under its path lock whether this replaced a file
 					resp, err := filer_pb.CreateEntryWithResponse(ctx, client, &filer_pb.CreateEntryRequest{
 						Directory:  dir,
 						Entry:      f.entry,
+						OExcl:      f.inCopy && copySt != nil && !copySt.overwrite,
 						Signatures: []int32{f.fs.signature},
 					})
 					if err != nil {
-						if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+						if f.inCopy && copySt != nil && copySt.overwrite && errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+							return errReplaceDirWithFile
+						}
+						if errors.Is(err, filer_pb.ErrExistingIsDirectory) || errors.Is(err, filer_pb.ErrEntryAlreadyExists) {
 							// refused before anything was stored
 							f.fs.deleteChunks(append(f.saved, manifests...))
+							if f.inCopy && copySt != nil && !copySt.overwrite {
+								return fmt.Errorf("create %s: %w", f.name, os.ErrExist)
+							}
 						}
 						return fmt.Errorf("create %s: %w", f.name, err)
 					}
@@ -1258,6 +1285,9 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 
 				return nil
 			})
+			if errors.Is(flushErr, errReplaceDirWithFile) {
+				return f.replaceDirectoryWithEntry(ctx, dir, append(f.saved, manifests...))
+			}
 			return flushErr
 		}
 	}
@@ -1287,6 +1317,16 @@ func (f *WebDavFile) Close() error {
 	if f.bufWriter == nil {
 		return nil
 	}
+	copySt, _ := f.requestContext().Value(copyFileKey{}).(*copyFileState)
+	if f.inCopy && (f.writeErr != nil || copySt != nil && copySt.readErr != nil) {
+		cause := f.writeErr
+		if cause == nil {
+			cause = copySt.readErr
+		}
+		glog.Warningf("webdav: COPY %s ended after %d bytes (%v): discarding partial copy", f.name, f.off, cause)
+		f.fs.deleteChunks(f.saved)
+		return cause
+	}
 	outcome, _ := f.requestContext().Value(putOutcomeKey{}).(*putOutcome)
 	if f.writeErr != nil || (f.created || f.replacing) && outcome != nil && outcome.bodyErr != nil {
 		return f.closeCutShort(outcome)
@@ -1299,6 +1339,9 @@ func (f *WebDavFile) Close() error {
 		}
 	}
 	err := f.closeUpload()
+	if err != nil && f.inCopy && copySt != nil && copySt.err == nil {
+		copySt.err = err
+	}
 
 	if f.entry != nil {
 		if outcome != nil && err == nil {
