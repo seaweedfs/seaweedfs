@@ -252,7 +252,7 @@ func vifIsEcVolume(vifPath string) bool {
 	return err == nil && vi.GetEcShardConfig() != nil
 }
 
-func (l *DiskLocation) loadExistingVolume(basename string, needleMapKind NeedleMapKind, skipIfEcVolumesExists bool, ldbTimeout int64, diskId uint32, ownLoad bool) bool {
+func (l *DiskLocation) loadExistingVolume(basename string, needleMapKind NeedleMapKind, skipIfEcVolumesExists bool, ldbTimeout int64, diskId uint32, ownLoad bool, prepare ...func(*Volume)) bool {
 	volumeName := getValidVolumeName(basename)
 	if volumeName == "" {
 		return false
@@ -336,6 +336,16 @@ func (l *DiskLocation) loadExistingVolume(basename string, needleMapKind NeedleM
 		return true
 	}
 
+	// A decided swap that is still pending would later replace the files this
+	// load takes writes on, so finish it first or refuse the load.
+	pending := &Volume{dir: l.Directory, dirIdx: l.IdxDirectory, Collection: collection, Id: vid}
+	if util.FileExists(pending.FileName(".cpc")) {
+		if err := pending.reconcileCompactState(); err != nil {
+			glog.Errorf("volume %d: not loading, its interrupted compaction cannot be finished: %v", vid, err)
+			return false
+		}
+	}
+
 	// Load existing data only; never let NewVolume create a phantom .dat. A
 	// lone .vif/.idx (e.g. an EC sidecar whose .ecx is on a sibling disk,
 	// which the same-disk hasEcxFile() guard misses) would otherwise get an
@@ -361,6 +371,9 @@ func (l *DiskLocation) loadExistingVolume(basename string, needleMapKind NeedleM
 	}
 
 	v.diskId = diskId // Set the disk ID for existing volumes
+	for _, p := range prepare {
+		p(v)
+	}
 	l.SetVolume(vid, v)
 
 	size, _, _ := v.FileStat()
@@ -591,17 +604,18 @@ func (l *DiskLocation) deleteVolumeById(vid needle.VolumeId, onlyEmpty bool, onl
 	return
 }
 
-func (l *DiskLocation) LoadVolume(diskId uint32, vid needle.VolumeId, needleMapKind NeedleMapKind, collection *string, ownLoad bool) bool {
+// LoadVolume runs prepare on a volume it loads before the volume can be found.
+func (l *DiskLocation) LoadVolume(diskId uint32, vid needle.VolumeId, needleMapKind NeedleMapKind, collection *string, ownLoad bool, prepare ...func(*Volume)) bool {
 	if collection != nil {
 		for _, ext := range []string{".vif", ".idx"} {
 			filename := VolumeFileName(l.Directory, *collection, int(vid)) + ext
 			if fi, err := os.Stat(filename); err == nil && !fi.IsDir() {
-				return l.loadExistingVolume(fi.Name(), needleMapKind, false, 0, diskId, ownLoad)
+				return l.loadExistingVolume(fi.Name(), needleMapKind, false, 0, diskId, ownLoad, prepare...)
 			}
 		}
 	}
 	if fileInfo, found := l.LocateVolume(vid); found {
-		return l.loadExistingVolume(fileInfo.Name(), needleMapKind, false, 0, diskId, ownLoad)
+		return l.loadExistingVolume(fileInfo.Name(), needleMapKind, false, 0, diskId, ownLoad, prepare...)
 	}
 	return false
 }

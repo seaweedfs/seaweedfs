@@ -38,7 +38,15 @@ func NewSortedFileNeedleMap(indexBaseFileName string, indexFile *os.File, versio
 	}
 	if !isSortedFileFresh(m.dbFileName, indexFile) {
 		glog.V(0).Infof("Start to Generate %s from %s", m.dbFileName, indexFile.Name())
-		erasure_coding.WriteSortedFileFromIdx(indexBaseFileName, ".sdx")
+		// Renamed in once complete: a partial .sdx looks fresh and hides needles.
+		tmpFileName := m.dbFileName + ".tmp"
+		if err = erasure_coding.WriteSortedFileFromIdx(indexBaseFileName, ".sdx.tmp"); err == nil {
+			err = os.Rename(tmpFileName, m.dbFileName)
+		}
+		if err != nil {
+			os.Remove(tmpFileName)
+			return nil, fmt.Errorf("generate %s: %w", m.dbFileName, err)
+		}
 		glog.V(0).Infof("Finished Generating %s from %s", m.dbFileName, indexFile.Name())
 	}
 

@@ -89,6 +89,9 @@ type VolumeServer struct {
 	// the claim and refuse. Entries are never removed: a guard handed out
 	// while one side waits must stay the same mutex.
 	volumeCopyGuards sync.Map
+	// replacedLock is held for reading by a collection delete, and for writing
+	// to change a volumeCopyGuard's replacedCollection.
+	replacedLock sync.RWMutex
 }
 
 func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,

@@ -361,3 +361,57 @@ func TestCommitFreeLocationSettlesAsBytesLand(t *testing.T) {
 		t.Fatalf("AvailableSpace after second pick = %d MiB; want 10", got/testMiB)
 	}
 }
+
+func TestReserveReplacedLocation(t *testing.T) {
+	const floor = 1000 * testMiB
+	const vid = needle.VolumeId(1)
+	s, loc, disk := newHeadroomStore(t, 2*floor, floor)
+	loc.MaxVolumeCount = 10
+	if err := s.AddVolume(vid, "", NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatal(err)
+	}
+	disk.free = 40 * testMiB
+
+	for _, tc := range []struct {
+		name     string
+		vid      needle.VolumeId
+		diskType types.DiskType
+		need     uint64
+		want     *DiskLocation
+	}{
+		{"more than the disk has", vid, types.HardDriveType, 50 * testMiB, nil},
+		{"no replica", vid + 1, types.HardDriveType, 30 * testMiB, nil},
+		{"other disk type", vid, types.SsdType, 30 * testMiB, nil},
+		{"under the floor", vid, types.HardDriveType, 30 * testMiB, loc},
+		{"already promised", vid, types.HardDriveType, 30 * testMiB, nil},
+	} {
+		if got := s.ReserveReplacedLocation(tc.vid, tc.diskType, tc.need); got != tc.want {
+			t.Errorf("%s: location = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if got := loc.ReservedSpace.Load(); got != 30*testMiB {
+		t.Errorf("ReservedSpace = %d MiB; want 30", got/testMiB)
+	}
+	s.ReleaseFreeLocation(loc, 30*testMiB)
+	if got := loc.ReservedSpace.Load(); got != 0 {
+		t.Errorf("ReservedSpace after the release = %d; want 0", got)
+	}
+
+	// The .idx lands in the index directory; the data disk only gets the .vif.
+	loc.IdxDirectory = t.TempDir()
+	disk.free = 2 * testMiB
+	diskStatusOf = func(dir string) *volume_server_pb.DiskStatus {
+		if dir == loc.IdxDirectory {
+			return &volume_server_pb.DiskStatus{All: disk.all, Free: 40 * testMiB}
+		}
+		return &volume_server_pb.DiskStatus{All: disk.all, Free: disk.free}
+	}
+	if got := s.ReserveReplacedLocation(vid, types.HardDriveType, 30*testMiB); got != loc {
+		t.Errorf("separate index disk: location = %v, want %v", got, loc)
+	}
+	s.ReleaseFreeLocation(loc, 30*testMiB)
+	disk.free = 0
+	if got := s.ReserveReplacedLocation(vid, types.HardDriveType, 30*testMiB); got != nil {
+		t.Errorf("no room for the .vif: location = %v, want none", got)
+	}
+}

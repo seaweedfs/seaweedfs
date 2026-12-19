@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -57,6 +58,11 @@ func TestVolumeDeleteRefusesAVolumeBeingCopied(t *testing.T) {
 	vs.volumeCopyGuard(17).copying = true
 
 	_, err := vs.VolumeDelete(context.Background(), &volume_server_pb.VolumeDeleteRequest{VolumeId: 17})
+	assert.Equal(t, codes.Unavailable, status.Code(err), err)
+}
+
+func TestMarksAreUnavailableWhileAVolumeIsReplaced(t *testing.T) {
+	err := volumeStatusError(fmt.Errorf("volume 17 is %w", storage.ErrVolumeBeingReplaced))
 	assert.Equal(t, codes.Unavailable, status.Code(err), err)
 }
 

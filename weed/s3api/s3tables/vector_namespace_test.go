@@ -257,7 +257,7 @@ func TestAuthorizeCreateTableRefusesVectorNamespace(t *testing.T) {
 
 	lanceFS := s3tablestest.Start(t)
 	seedVectorBucket(t, lanceFS, FormatLance)
-	err := untrustedManager().AuthorizeCreateTable(ctx, NewManagerClient(lanceFS.Client), req, "reader")
+	_, err := untrustedManager().AuthorizeCreateTable(ctx, NewManagerClient(lanceFS.Client), req, "reader")
 	var apiErr *S3TablesError
 	require.ErrorAs(t, err, &apiErr)
 	assert.Equal(t, ErrCodeAccessDenied, apiErr.Type)
@@ -265,7 +265,8 @@ func TestAuthorizeCreateTableRefusesVectorNamespace(t *testing.T) {
 
 	icebergFS := s3tablestest.Start(t)
 	seedVectorBucket(t, icebergFS, FormatIceberg)
-	assert.NoError(t, untrustedManager().AuthorizeCreateTable(ctx, NewManagerClient(icebergFS.Client), req, "reader"))
+	_, err = untrustedManager().AuthorizeCreateTable(ctx, NewManagerClient(icebergFS.Client), req, "reader")
+	assert.NoError(t, err)
 }
 
 // Behind the fence a rewrite that leaves the entry as stored, as an

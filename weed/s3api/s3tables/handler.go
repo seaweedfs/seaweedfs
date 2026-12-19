@@ -467,11 +467,15 @@ func normalizePrincipalID(id string) string {
 // getIdentityActions extracts the action list from the identity object in the request context.
 // Uses reflection to avoid import cycles with s3api package.
 func getIdentityActions(r *http.Request) []string {
+	return identityActionList(r, "Actions")
+}
+
+func identityActionList(r *http.Request, field string) []string {
 	val, ok := getIdentityStructValue(r)
 	if !ok {
 		return nil
 	}
-	actionsField := val.FieldByName("Actions")
+	actionsField := val.FieldByName(field)
 	if !actionsField.IsValid() || actionsField.Kind() != reflect.Slice {
 		return nil
 	}
@@ -629,6 +633,7 @@ func (h *S3TablesHandler) authorizeAbsentTarget(r *http.Request, filerClient Fil
 		TableName:        name,
 		TableBucketTags:  bucketTags,
 		IdentityActions:  getIdentityActions(r),
+		ActionBoundary:   h.actionBoundaryFor(r),
 		IdentityPolicy:   h.identityPolicyFor(r),
 		DefaultAllow:     h.defaultAllowFor(r),
 	}

@@ -480,6 +480,16 @@ func (v *Volume) publishWriteRequest(n *needle.Needle, offset uint64, fsync bool
 	return
 }
 
+func (v *Volume) checkDeletable() error {
+	if err := v.UnavailableError(); err != nil {
+		return err
+	}
+	if _, noWriteOrDelete, _, _ := v.ReadOnlyReasons(); noWriteOrDelete {
+		return fmt.Errorf("volume %d is read only", v.Id)
+	}
+	return nil
+}
+
 func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 	// glog.V(4).Infof("delete needle %s", needle.NewFileIdFromNeedle(v.Id, n).String())
 	v.dataFileSyncLock.Lock()
@@ -487,11 +497,8 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 	v.dataFileAccessLock.Lock()
 	defer v.dataFileAccessLock.Unlock()
 
-	if err := v.UnavailableError(); err != nil {
+	if err := v.checkDeletable(); err != nil {
 		return 0, err
-	}
-	if _, noWriteOrDelete, _, _ := v.ReadOnlyReasons(); noWriteOrDelete {
-		return 0, fmt.Errorf("volume %d is read only", v.Id)
 	}
 
 	if v.nm == nil {
@@ -544,6 +551,10 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 // deleteNeedle2 acknowledges a durable delete only once its tombstone and .idx
 // row are on disk, through the batch worker like a durable write.
 func (v *Volume) deleteNeedle2(n *needle.Needle, fsync bool) (Size, error) {
+	// A refused delete must not cancel a write that can still land.
+	if err := v.checkDeletable(); err != nil {
+		return 0, err
+	}
 	v.CancelPendingWrites(n.Id, n.Cookie)
 
 	if !fsync {
@@ -692,10 +703,8 @@ func (v *Volume) processBatchRun(run []*needle.AsyncRequest) {
 				run[i].UpdateResult(offset, uint64(size), isUnchanged, err)
 			}
 		} else {
-			if unavailableErr := v.UnavailableError(); unavailableErr != nil {
-				run[i].UpdateResult(0, 0, false, unavailableErr)
-			} else if _, noWriteOrDelete, _, _ := v.ReadOnlyReasons(); noWriteOrDelete {
-				run[i].UpdateResult(0, 0, false, fmt.Errorf("volume %d is read only", v.Id))
+			if refusedErr := v.checkDeletable(); refusedErr != nil {
+				run[i].UpdateResult(0, 0, false, refusedErr)
 			} else {
 				size, offset, tombstoned, err := v.appendDeleteRequest(run[i].N)
 				if err == nil {

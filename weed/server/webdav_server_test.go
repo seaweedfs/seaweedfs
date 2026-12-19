@@ -473,9 +473,20 @@ func TestWebDavFileSystem_CreateSetsMtime(t *testing.T) {
 
 type stampedEntryFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	storedTsNs int64
-	created    bool
-	deleted    bool
+	storedTsNs          int64
+	createTsNs          int64
+	created             bool
+	deleted             bool
+	unconditionalDelete bool
+	txns                []*filer_pb.ObjectTransactionRequest
+}
+
+func (f *stampedEntryFiler) storedEntry(name string) *filer_pb.Entry {
+	return &filer_pb.Entry{
+		Name:       name,
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644},
+		CommitTsNs: f.storedTsNs,
+	}
 }
 
 func (f *stampedEntryFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -485,38 +496,61 @@ func (f *stampedEntryFiler) LookupDirectoryEntry(_ context.Context, req *filer_p
 	if !f.created {
 		return nil, filer_pb.ErrNotFound
 	}
-	return &filer_pb.LookupDirectoryEntryResponse{Entry: &filer_pb.Entry{
-		Name:       req.Name,
-		Attributes: &filer_pb.FuseAttributes{FileMode: 0644},
-		CommitTsNs: f.storedTsNs,
-	}}, nil
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: f.storedEntry(req.Name)}, nil
 }
 
 func (f *stampedEntryFiler) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	f.created = true
+	ts := f.createTsNs
+	if ts == 0 && f.storedTsNs != 0 {
+		ts = 100
+	}
 	return &filer_pb.CreateEntryResponse{MetadataEvent: &filer_pb.SubscribeMetadataResponse{
-		EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: req.Entry.Name, CommitTsNs: 100}},
+		EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{
+			Name:       req.Entry.Name,
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644},
+			CommitTsNs: ts,
+		}},
 	}}, nil
 }
 
 func (f *stampedEntryFiler) DeleteEntry(_ context.Context, _ *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
-	f.deleted = true
+	f.unconditionalDelete = true
 	return &filer_pb.DeleteEntryResponse{}, nil
 }
 
+func (f *stampedEntryFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.txns = append(f.txns, req)
+	if !f.created {
+		return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	}
+	clauses := req.GetCondition().GetClauses()
+	if len(clauses) != 1 || clauses[0].GetKind() != filer_pb.WriteCondition_IF_ENTRY_EQUAL {
+		return &filer_pb.ObjectTransactionResponse{Error: "missing IF_ENTRY_EQUAL"}, nil
+	}
+	if !proto.Equal(clauses[0].GetExpectedEntry(), f.storedEntry("f.txt")) {
+		return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
+	}
+	f.deleted = true
+	return &filer_pb.ObjectTransactionResponse{}, nil
+}
+
 // A failed upload removes the entry its open created, but not a version
-// another writer stored over it before the first write.
+// another writer stored over it before the cleanup transaction runs.
 func TestWebDavFile_FailedUploadRemovesOnlyItsOwnEntry(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
+		createTsNs int64
 		storedTsNs int64
+		wantTxns   int
 		wantDelete bool
 	}{
-		{"own entry", 100, true},
-		{"replaced by another writer", 200, false},
+		{"own entry", 100, 100, 1, true},
+		{"replaced by another writer", 100, 200, 1, false},
+		{"no commit stamp", 0, 0, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			filer := &stampedEntryFiler{storedTsNs: tc.storedTsNs}
+			filer := &stampedEntryFiler{createTsNs: tc.createTsNs, storedTsNs: tc.storedTsNs}
 			fs := &WebDavFileSystem{option: &WebDavOption{
 				Filer:          startFakeWebDavFiler(t, filer),
 				GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -527,6 +561,19 @@ func TestWebDavFile_FailedUploadRemovesOnlyItsOwnEntry(t *testing.T) {
 			}
 			_, err = f.Write([]byte("data"))
 			assert.Error(t, err, "the fake filer assigns no volume")
+			assert.False(t, filer.unconditionalDelete, "cleanup must not send an unconditional DeleteEntry")
+			if assert.Len(t, filer.txns, tc.wantTxns) && tc.wantTxns == 1 {
+				txn := filer.txns[0]
+				assert.Equal(t, "/f.txt", txn.GetLockKey())
+				assert.Equal(t, s3_constants.ObjectWriteRouteKeyPrefix+"/f.txt", txn.GetRouteKey())
+				assert.Len(t, txn.GetCondition().GetClauses(), 1)
+				assert.Equal(t, filer_pb.WriteCondition_IF_ENTRY_EQUAL, txn.GetCondition().GetClauses()[0].GetKind())
+				if assert.Len(t, txn.GetMutations(), 1) {
+					assert.Equal(t, filer_pb.ObjectMutation_DELETE, txn.GetMutations()[0].GetType())
+					assert.Equal(t, "/", txn.GetMutations()[0].GetDirectory())
+					assert.Equal(t, "f.txt", txn.GetMutations()[0].GetName())
+				}
+			}
 			assert.Equal(t, tc.wantDelete, filer.deleted)
 		})
 	}
@@ -2023,18 +2070,19 @@ func TestPropfindDepth(t *testing.T) {
 // created, another writer stores the path at once.
 type racingPutFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	volume         string // host:port of the stand-in volume server
-	volumeGrpcPort uint32
-	failAt         int
-	deleteFails    bool // removing the PUT's entry fails, and no one stores the path
-	noEvent        bool // creates answer without the metadata event
-	unstamped      bool // creates answer with an entry without its commit stamp
-	mu             sync.Mutex
-	stored         *filer_pb.Entry
-	stamp          int64
-	assigns        int
-	creates        int
-	updates        int
+	volume              string // host:port of the stand-in volume server
+	volumeGrpcPort      uint32
+	failAt              int
+	deleteFails         bool // removing the PUT's entry fails, and no one stores the path
+	noEvent             bool // creates answer without the metadata event
+	unstamped           bool // creates answer with an entry without its commit stamp
+	mu                  sync.Mutex
+	stored              *filer_pb.Entry
+	stamp               int64
+	assigns             int
+	creates             int
+	updates             int
+	unconditionalDelete bool
 }
 
 func (f *racingPutFiler) LookupDirectoryEntry(_ context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
@@ -2107,13 +2155,27 @@ func (f *racingPutFiler) UpdateEntry(_ context.Context, req *filer_pb.UpdateEntr
 func (f *racingPutFiler) DeleteEntry(_ context.Context, _ *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.unconditionalDelete = true
+	return &filer_pb.DeleteEntryResponse{Error: "unexpected unconditional DeleteEntry"}, nil
+}
+
+func (f *racingPutFiler) ObjectTransaction(_ context.Context, req *filer_pb.ObjectTransactionRequest) (*filer_pb.ObjectTransactionResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.deleteFails {
-		return &filer_pb.DeleteEntryResponse{Error: "filer unavailable"}, nil
+		return &filer_pb.ObjectTransactionResponse{Error: "filer unavailable"}, nil
+	}
+	clauses := req.GetCondition().GetClauses()
+	if len(clauses) != 1 || clauses[0].GetKind() != filer_pb.WriteCondition_IF_ENTRY_EQUAL {
+		return &filer_pb.ObjectTransactionResponse{Error: "missing IF_ENTRY_EQUAL"}, nil
+	}
+	if f.stored == nil || !proto.Equal(clauses[0].GetExpectedEntry(), f.stored) {
+		return &filer_pb.ObjectTransactionResponse{Error: "precondition failed", ErrorCode: filer_pb.FilerError_PRECONDITION_FAILED}, nil
 	}
 	f.stored = nil
 	// the other writer's PUT lands between this removal and the Close
 	f.store(&filer_pb.Entry{Name: "f.txt", Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}, Content: []byte("other")})
-	return &filer_pb.DeleteEntryResponse{}, nil
+	return &filer_pb.ObjectTransactionResponse{}, nil
 }
 
 func (f *racingPutFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
@@ -2210,7 +2272,75 @@ func TestPutFailedUploadKeepsOtherWritersFile(t *testing.T) {
 			if got := string(filer.stored.GetContent()); !tc.deleteFails && got != "other" {
 				t.Errorf("stored /f.txt = %d chunks, %d bytes; want the other writer's file", len(filer.stored.GetChunks()), filer.stored.GetAttributes().GetFileSize())
 			}
+			assert.False(t, filer.unconditionalDelete, "cleanup must not send an unconditional DeleteEntry")
 			assert.ElementsMatch(t, tc.wantDeleted, volume.fileIds(), "chunks deleted")
+		})
+	}
+}
+
+type realFilerWithFailAssign struct {
+	*FilerServer
+	assignErr error
+}
+
+func (f *realFilerWithFailAssign) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return nil, f.assignErr
+}
+
+// Exercise placeholder cleanup against a real FilerServer so the entry
+// CreateEntry returns in its metadata event is verified to match FindEntry
+// under IF_ENTRY_EQUAL, and a concurrent replacement is preserved.
+func TestPutFailedUploadPlaceholderWithRealFiler(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		replace    bool
+		wantExists bool
+		wantData   string
+	}{
+		{"untouched placeholder removed", false, false, ""},
+		{"replaced file kept", true, true, "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store := newTxnTestServer(t, map[string]*filer.Entry{
+				"/": {Attr: filer.Attr{Mode: os.ModeDir | 0755}},
+			})
+			addr := startFakeWebDavFiler(t, &realFilerWithFailAssign{
+				FilerServer: server,
+				assignErr:   status.Error(codes.Unavailable, "volume down"),
+			})
+			fs := &WebDavFileSystem{option: &WebDavOption{
+				Filer:          addr,
+				GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+				MaxMB:          0,
+			}}
+			f, err := fs.OpenFile(context.Background(), "/f.txt", os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.replace {
+				resp, err := server.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{
+					Directory: "/",
+					Entry: &filer_pb.Entry{
+						Name:       "f.txt",
+						Content:    []byte("other"),
+						Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5},
+					},
+				})
+				if err != nil || resp.GetError() != "" {
+					t.Fatalf("concurrent create: %v %q", err, resp.GetError())
+				}
+			}
+			_, err = f.Write([]byte("data"))
+			assert.Error(t, err)
+
+			entry, findErr := store.FindEntry(context.Background(), "/f.txt")
+			if tc.wantExists {
+				if assert.NoError(t, findErr) {
+					assert.Equal(t, tc.wantData, string(entry.Content))
+				}
+			} else {
+				assert.ErrorIs(t, findErr, filer_pb.ErrNotFound)
+			}
 		})
 	}
 }

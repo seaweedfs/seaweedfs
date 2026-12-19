@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
@@ -280,6 +281,88 @@ func TestHeartbeatToLeaderPublishesItAndResendsFromSendLoop(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("heartbeat did not stop")
+	}
+}
+
+// Additions and removals are queued separately, so a volume can be removed while
+// its announcement waits. The master must not hear of it as new after that, nor
+// of a quarantined volume, which the full heartbeat leaves out.
+func TestHeartbeatDoesNotAnnounceARemovedOrQuarantinedVolume(t *testing.T) {
+	const removed, kept, quarantined = needle.VolumeId(71), needle.VolumeId(72), needle.VolumeId(74)
+	leader := &fakeHeartbeatMaster{heartbeats: make(chan *master_pb.Heartbeat, 8)}
+	leaderAddr := startFakeMasterServerForLeaderLookup(t, leader)
+
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.store.Locations[0].MaxVolumeCount = 10
+	vs.store.Locations[0].AvailableSpace.Store(^uint64(0))
+	for _, vid := range []needle.VolumeId{removed, quarantined, kept} {
+		if err := vs.store.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+			needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+			t.Fatalf("add volume %d: %v", vid, err)
+		}
+	}
+	if err := vs.store.DeleteVolume(removed, false, false, false); err != nil {
+		t.Fatalf("delete volume %d: %v", removed, err)
+	}
+	vs.store.GetVolume(quarantined).MarkUnavailable("failed recovery")
+	startHeartbeat(t, vs, leaderAddr)
+
+	var sawKept, sawRemoval bool
+	for !sawKept || !sawRemoval {
+		select {
+		case hb := <-leader.heartbeats:
+			for _, v := range hb.NewVolumes {
+				if v.Id == uint32(removed) || v.Id == uint32(quarantined) {
+					t.Fatalf("volume %d was announced", v.Id)
+				}
+				sawKept = sawKept || v.Id == uint32(kept)
+			}
+			for _, v := range hb.DeletedVolumes {
+				sawRemoval = sawRemoval || v.Id == uint32(removed)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("heard of kept volume: %v, of the removal: %v", sawKept, sawRemoval)
+		}
+	}
+}
+
+// With both queued, the order they are picked in is random, so several servers
+// are tried.
+func TestHeartbeatSendsARemovalBeforeTheReplacement(t *testing.T) {
+	const replaced = needle.VolumeId(73)
+	for i := 0; i < 10; i++ {
+		leader := &fakeHeartbeatMaster{heartbeats: make(chan *master_pb.Heartbeat, 8)}
+		leaderAddr := startFakeMasterServerForLeaderLookup(t, leader)
+
+		vs := newHeartbeatTestVolumeServer(t)
+		vs.store.Locations[0].MaxVolumeCount = 10
+		vs.store.Locations[0].AvailableSpace.Store(^uint64(0))
+		addVolume := func() {
+			if err := vs.store.AddVolume(replaced, "", storage.NeedleMapInMemory, "000", "", 0,
+				needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+				t.Fatalf("add volume %d: %v", replaced, err)
+			}
+		}
+		addVolume()
+		if err := vs.store.DeleteVolume(replaced, false, false, false); err != nil {
+			t.Fatalf("delete volume %d: %v", replaced, err)
+		}
+		addVolume()
+		startHeartbeat(t, vs, leaderAddr)
+
+		var sawRemoval, sawReplacement bool
+		for !sawReplacement {
+			select {
+			case hb := <-leader.heartbeats:
+				sawRemoval = sawRemoval || len(hb.DeletedVolumes) > 0
+				sawReplacement = len(hb.NewVolumes) > 0
+			case <-time.After(5 * time.Second):
+				t.Fatalf("replacement volume %d was not announced", replaced)
+			}
+		}
+		if !sawRemoval {
+			t.Fatalf("replacement volume %d was announced before the removal", replaced)
+		}
 	}
 }
 

@@ -35,6 +35,7 @@ type Volume struct {
 	needleMapKind      NeedleMapKind
 	noWriteOrDelete    bool // if readonly, either noWriteOrDelete or noWriteCanDelete
 	noWriteCanDelete   bool // if readonly, either noWriteOrDelete or noWriteCanDelete
+	writesStopped      bool // between StopWrites and ResumeWrites
 	ioUnavailable      bool
 	ioUnavailableError string
 	noWriteLock        sync.RWMutex
@@ -128,6 +129,13 @@ func (v *Volume) DataFileName() (fileName string) {
 
 func (v *Volume) IndexFileName() (fileName string) {
 	return VolumeFileName(v.dirIdx, v.Collection, int(v.Id))
+}
+
+// useIndexBesideData adjusts for existing volumes with .idx together with .dat files
+func (v *Volume) useIndexBesideData() {
+	if v.dirIdx != v.dir && util.FileExists(v.DataFileName()+".idx") {
+		v.dirIdx = v.dir
+	}
 }
 
 func (v *Volume) FileName(ext string) (fileName string) {
@@ -366,6 +374,10 @@ func (v *Volume) IndexFileSize() uint64 {
 
 func (v *Volume) DiskType() types.DiskType {
 	return v.location.DiskType
+}
+
+func (v *Volume) Location() *DiskLocation {
+	return v.location
 }
 
 func (v *Volume) SyncToDisk() {
@@ -684,7 +696,7 @@ func (v *Volume) CheckWritable() error {
 func (v *Volume) ReadOnlyReasons() (readOnly, noWriteOrDelete, noWriteCanDelete, diskSpaceLow bool) {
 	v.noWriteLock.RLock()
 	noWriteOrDelete, noWriteCanDelete = v.noWriteOrDelete, v.noWriteCanDelete
-	if v.ioUnavailable {
+	if v.ioUnavailable || v.writesStopped {
 		noWriteOrDelete = true
 	}
 	v.noWriteLock.RUnlock()
@@ -703,11 +715,56 @@ func (v *Volume) reportedReadOnly() (readOnly, readOnlyCanDelete bool) {
 
 var errVolumeUnavailable = errors.New("volume unavailable")
 
-func (v *Volume) UnavailableError() error {
+// UnavailableReason is why the volume refuses all I/O, if it does.
+func (v *Volume) UnavailableReason() (reason string, unavailable bool) {
 	v.noWriteLock.RLock()
-	unavailable := v.ioUnavailable
-	reason := v.ioUnavailableError
-	v.noWriteLock.RUnlock()
+	defer v.noWriteLock.RUnlock()
+	return v.ioUnavailableError, v.ioUnavailable
+}
+
+// ClaimCompaction keeps a compaction from swapping the volume's files until
+// release is called.
+func (v *Volume) ClaimCompaction() (release func(), err error) {
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return nil, v.compactingError()
+	}
+	return func() { v.isCompactionInProgress.Store(false) }, nil
+}
+
+// ErrVolumeBeingReplaced refuses a read-only or writable mark between
+// StopWrites and ResumeWrites.
+var ErrVolumeBeingReplaced = errors.New("being replaced by a copy")
+
+// StopWrites refuses writes and deletes until ResumeWrites, and returns what
+// the volume refused before. It waits for the write in flight: one whose fsync
+// fails can still make the volume unavailable. Marks are refused too: a copy
+// that fails mounts the volume again with the ones returned here.
+func (v *Volume) StopWrites() (noWriteOrDelete, noWriteCanDelete, unavailable bool, unavailableReason string) {
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
+	v.noWriteLock.Lock()
+	defer v.noWriteLock.Unlock()
+	v.writesStopped = true
+	return v.noWriteOrDelete || v.ioUnavailable, v.noWriteCanDelete, v.ioUnavailable, v.ioUnavailableError
+}
+
+// RestoreMarks sets the marks StopWrites returned on the volume mounted again.
+// A mark its files already hold stays.
+func (v *Volume) RestoreMarks(noWriteOrDelete, noWriteCanDelete bool) {
+	v.noWriteLock.Lock()
+	v.noWriteOrDelete = v.noWriteOrDelete || noWriteOrDelete
+	v.noWriteCanDelete = v.noWriteCanDelete || noWriteCanDelete
+	v.noWriteLock.Unlock()
+}
+
+func (v *Volume) ResumeWrites() {
+	v.noWriteLock.Lock()
+	v.writesStopped = false
+	v.noWriteLock.Unlock()
+}
+
+func (v *Volume) UnavailableError() error {
+	reason, unavailable := v.UnavailableReason()
 	if !unavailable {
 		return nil
 	}
@@ -715,6 +772,15 @@ func (v *Volume) UnavailableError() error {
 		return fmt.Errorf("volume %d is unavailable: %w", v.Id, errVolumeUnavailable)
 	}
 	return fmt.Errorf("volume %d is unavailable: %s: %w", v.Id, reason, errVolumeUnavailable)
+}
+
+// MarkUnavailable is markIoUnavailable for callers outside the volume's locks.
+func (v *Volume) MarkUnavailable(reason string) {
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
+	v.dataFileAccessLock.Lock()
+	defer v.dataFileAccessLock.Unlock()
+	v.markIoUnavailable(errors.New(reason))
 }
 
 func (v *Volume) markIoUnavailable(err error) {

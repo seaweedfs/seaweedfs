@@ -19,8 +19,8 @@ local filer_metadata = {
         local storages = require('vshard').router.routeall()
         -- on each storage
         for _, storage in pairs(storages) do
-            -- call local function
-            local result, err = storage:callrw('filer_metadata.delete_by_directory_idx', { directory })
+            -- call local function, the default timeout of 0.5s is too short for a large directory
+            local result, err = storage:callrw('filer_metadata.delete_by_directory_idx', { directory }, { timeout = 60 })
             -- check for error
             if err then
                 error("Failed to call function on storage: " .. tostring(err))
@@ -36,8 +36,8 @@ local filer_metadata = {
         local storages = require('vshard').router.routeall()
         -- on each storage
         for _, storage in pairs(storages) do
-            -- call local function
-            local result, err = storage:callro('filer_metadata.find_by_directory_idx_and_name', {
+            -- call local function on the leader, a replica can miss the latest writes
+            local result, err = storage:callrw('filer_metadata.find_by_directory_idx_and_name', {
                 dirPath,
                 startFileName,
                 includeStartFile,

@@ -74,6 +74,9 @@ pub enum VolumeError {
     #[error("volume is unavailable: {0}")]
     Unavailable(String),
 
+    #[error("volume {0} is being replaced by a copy")]
+    BeingReplaced(VolumeId),
+
     #[error("volume size limit exceeded: current {current}, limit {limit}")]
     SizeLimitExceeded { current: u64, limit: u64 },
 
@@ -1944,6 +1947,10 @@ pub struct Volume {
     /// allowed). Read via `no_write_flags`.
     no_write: AtomicU8,
 
+    /// Set between `stop_writes` and `resume_writes`. Mirrors Go's
+    /// writesStopped.
+    writes_stopped: AtomicBool,
+
     /// Set when a failed recovery leaves the .dat/index pair unverified: all
     /// I/O is refused and a `.unavailable` marker keeps the volume quarantined
     /// across restarts. Mirrors Go's ioUnavailable.
@@ -2119,6 +2126,7 @@ impl Volume {
                 ..SuperBlock::default()
             }),
             no_write: AtomicU8::new(0),
+            writes_stopped: AtomicBool::new(false),
             io_unavailable: Arc::default(),
             location_disk_space_low: Arc::new(AtomicBool::new(false)),
             last_modified_ts_seconds: AtomicU64::new(0),
@@ -2180,6 +2188,7 @@ impl Volume {
             pending_writes: Arc::default(),
             super_block: RwLock::new(SuperBlock::default()),
             no_write: AtomicU8::new(0),
+            writes_stopped: AtomicBool::new(false),
             io_unavailable: Arc::default(),
             location_disk_space_low: Arc::new(AtomicBool::new(false)),
             last_modified_ts_seconds: AtomicU64::new(0),
@@ -2277,6 +2286,17 @@ impl Volume {
 
     pub fn index_file_name(&self) -> String {
         volume_file_name(&self.dir_idx.read().unwrap(), &self.collection, self.id)
+    }
+
+    /// Adjust for existing volumes with .idx together with .dat files: an index
+    /// already beside the data keeps serving after --dir.idx named a different
+    /// directory.
+    fn use_index_beside_data(&self) {
+        if *self.dir_idx.read().unwrap() != self.dir
+            && Path::new(&format!("{}.idx", self.data_file_name())).exists()
+        {
+            *self.dir_idx.write().unwrap() = self.dir.clone();
+        }
     }
 
     pub fn file_name(&self, ext: &str) -> String {
@@ -2466,14 +2486,7 @@ impl Volume {
         }
 
         if also_load_index {
-            // Adjust for existing volumes with .idx together with .dat files:
-            // an index already beside the data keeps serving after --dir.idx
-            // named a different directory.
-            if *self.dir_idx.read().unwrap() != self.dir
-                && Path::new(&format!("{}.idx", self.data_file_name())).exists()
-            {
-                *self.dir_idx.write().unwrap() = self.dir.clone();
-            }
+            self.use_index_beside_data();
 
             // A changed --dir.idx leaves the new directory without an index.
             // The .dat still holds every row, so rebuild rather than mount the
@@ -4252,23 +4265,14 @@ impl Volume {
     /// order as a durable write; the write guards are dropped for each flush
     /// as in write_synced_run, so reads do not wait on the fsync.
     pub fn delete_needle(&self, n: &mut Needle, fsync: bool) -> Result<Size, VolumeError> {
+        // A refused delete must not cancel a write that can still land.
+        self.check_deletable()?;
         self.cancel_pending_writes(n.id, n.cookie);
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let staged = {
             let _guard = self.data_file_access_control.write_lock();
             let mut io = self.io.write().unwrap();
-            if self.is_closed() {
-                // A detached handle has no index; without this check the tombstone
-                // would silently no-op as Ok(0) while the needle lives on the
-                // remounted volume.
-                return Err(VolumeError::NotFound);
-            }
-            if let Some(e) = self.unavailable_error() {
-                return Err(e);
-            }
-            if self.no_write_flags().0 {
-                return Err(VolumeError::ReadOnly(self.id));
-            }
+            self.check_deletable()?;
             if !fsync {
                 return self.do_delete_request(&mut io, n);
             }
@@ -4301,6 +4305,22 @@ impl Volume {
             self.check_read_write_error(None);
         }
         Ok(size)
+    }
+
+    fn check_deletable(&self) -> Result<(), VolumeError> {
+        if self.is_closed() {
+            // A detached handle has no index; without this check the tombstone
+            // would silently no-op as Ok(0) while the needle lives on the
+            // remounted volume.
+            return Err(VolumeError::NotFound);
+        }
+        if let Some(e) = self.unavailable_error() {
+            return Err(e);
+        }
+        if self.no_write_flags().0 || self.writes_stopped.load(Ordering::Acquire) {
+            return Err(VolumeError::ReadOnly(self.id));
+        }
+        Ok(())
     }
 
     fn do_delete_request(&self, io: &mut VolumeIo, n: &mut Needle) -> Result<Size, VolumeError> {
@@ -4465,15 +4485,18 @@ impl Volume {
         let (no_write_or_delete, no_write_can_delete) = self.no_write_flags();
         no_write_or_delete
             || no_write_can_delete
+            || self.writes_stopped.load(Ordering::Acquire)
             || self.io_unavailable.is_set()
             || self.location_disk_space_low.load(Ordering::Relaxed)
     }
 
     /// Mirrors Go's ReadOnlyReasons: `no_write_or_delete` already covers the
-    /// io_unavailable quarantine.
+    /// io_unavailable quarantine and stopped writes.
     pub fn read_only_reasons(&self) -> (bool, bool, bool, bool) {
         let (flag_or_delete, no_write_can_delete) = self.no_write_flags();
-        let no_write_or_delete = flag_or_delete || self.io_unavailable.is_set();
+        let no_write_or_delete = flag_or_delete
+            || self.writes_stopped.load(Ordering::Acquire)
+            || self.io_unavailable.is_set();
         let disk_space_low = self.location_disk_space_low.load(Ordering::Relaxed);
         (
             no_write_or_delete || no_write_can_delete || disk_space_low,
@@ -4516,6 +4539,13 @@ impl Volume {
         );
     }
 
+    /// `mark_io_unavailable` for callers outside the volume's locks.
+    pub(crate) fn mark_unavailable(&self, reason: String) {
+        let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _guard = self.data_file_access_control.write_lock();
+        self.mark_io_unavailable(reason);
+    }
+
     fn persist_unavailable(&self, reason: &str) -> io::Result<()> {
         let marker = self.file_name(".unavailable");
         let mut f = OpenOptions::new()
@@ -4551,6 +4581,26 @@ impl Volume {
 
     pub fn set_no_write_or_delete(&self, value: bool) {
         self.set_no_write_flag(NO_WRITE_OR_DELETE, value);
+    }
+
+    /// Refuses writes, deletes and marks until `resume_writes`. Callers hold
+    /// the data file sync lock.
+    pub(crate) fn stop_writes(&self) {
+        self.writes_stopped.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn resume_writes(&self) {
+        self.writes_stopped.store(false, Ordering::Release);
+    }
+
+    /// A copy that fails mounts the volume again with the marks it had when its
+    /// writes were stopped, so one set later would be lost. Callers hold the
+    /// data file sync lock.
+    fn check_not_being_replaced(&self) -> Result<(), VolumeError> {
+        if self.writes_stopped.load(Ordering::Acquire) {
+            return Err(VolumeError::BeingReplaced(self.id));
+        }
+        Ok(())
     }
 
     pub fn is_no_write_can_delete(&self) -> bool {
@@ -5242,7 +5292,9 @@ impl Volume {
         self.check_plan_source(plan)?;
         let io = self.io.read().unwrap();
         let nv = self.nm_or_not_found(&io)?.get(key)?;
-        Ok(nv.is_some_and(|nv| nv.offset.to_actual_offset() == offset as i64))
+        Ok(nv.is_some_and(|nv| {
+            !nv.size.is_deleted() && nv.offset.to_actual_offset() == offset as i64
+        }))
     }
 
     /// A plan for the records appended since `plan` was taken, or `None` when
@@ -5294,6 +5346,7 @@ impl Volume {
         // racing mark-writable cannot interleave a save of half-applied state.
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _guard = self.data_file_access_control.write_lock();
+        self.check_not_being_replaced()?;
         self.set_read_only_persist_held(can_delete, persist)
     }
 
@@ -5387,6 +5440,7 @@ impl Volume {
         }
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _guard = self.data_file_access_control.write_lock();
+        self.check_not_being_replaced()?;
         let (was_no_write_or_delete, was_no_write_can_delete) = self.no_write_flags();
         if only_can_delete && was_no_write_or_delete {
             return Ok(false);
@@ -6674,6 +6728,13 @@ impl Volume {
         let _status_hold = self.hold_status_for_commit();
         // A duplicate commit must fail before it closes the live files.
         self.check_compact_files()?;
+        // The swap drops these too, but failing there leaves the volume closed.
+        // A live redb map still needs its .rdb.
+        let redb_live = matches!(self.io.read().unwrap().nm, Some(NeedleMap::Redb(_)));
+        if !redb_live {
+            ignore_not_found(fs::remove_file(self.file_name(".rdb")))?;
+        }
+        ignore_not_found(fs::remove_dir_all(self.file_name(".ldb")))?;
         if let Err(e) = self.makeup_diff() {
             warn!("makeup_diff failed: {}", e);
             // Match Go: clean up .cpd/.cpx on makeup_diff failure
@@ -6844,9 +6905,12 @@ impl Volume {
             if self.dir != *self.dir_idx.read().unwrap() {
                 fsync_dir_if_openable(&idx_path)?;
             }
-            let _ = fs::remove_dir_all(self.file_name(".ldb"));
-            let _ = fs::remove_file(self.file_name(".rdb"));
         }
+        // A crash can leave only the marker after both renames. The old derived
+        // indexes must still be removed before clearing that marker.
+        ignore_not_found(fs::remove_dir_all(self.file_name(".ldb")))?;
+        ignore_not_found(fs::remove_file(self.file_name(".rdb")))?;
+        fsync_dir_if_openable(&idx_path)?;
 
         // Clear the marker last and fsync the dir so a restart does not re-run a
         // completed swap.
@@ -6865,12 +6929,18 @@ impl Volume {
     /// when it is absent any leftover .cpd/.cpx are an abandoned generation, so
     /// roll BACK by deleting them (and any stale .ldb beside a healthy .idx).
     pub fn reconcile_compact_state(&self) -> Result<(), VolumeError> {
+        self.use_index_beside_data();
+        // Left by a Go volume server; the reload builds its map from .idx, so
+        // one that stays must not hold up a decided swap.
+        if let Err(e) = ignore_not_found(fs::remove_dir_all(self.file_name(".cpldb"))) {
+            warn!("remove {}: {}", self.file_name(".cpldb"), e);
+        }
         let cpc_path = self.file_name(".cpc");
         if Path::new(&cpc_path).exists() {
             // Marker present: the swap was decided. Finish whichever rename is
             // still pending -- a crash may have completed only the .dat rename,
             // so the lone remaining .cpx must still be applied, not abandoned.
-            // If neither temp file remains, finish_compact_swap clears the marker.
+            // If neither temp file remains, the stale derived indexes must still go.
             tracing::info!(
                 volume_id = self.id.0,
                 "rolling forward interrupted compaction commit"
@@ -7517,6 +7587,13 @@ pub(crate) fn fsync_dir(path: &str) -> io::Result<()> {
             _ => Path::new("."),
         };
         File::open(dir)?.sync_all()
+    }
+}
+
+fn ignore_not_found(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 
@@ -10390,6 +10467,25 @@ mod tests {
             )
             .unwrap();
             assert!(v.read_needle(&mut pending_needle(1, b"")).is_err());
+        }
+    }
+
+    #[test]
+    fn test_refused_delete_keeps_pending_write() {
+        for fsync in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let v = make_test_volume(tmp.path().to_str().unwrap());
+
+            let n = pending_needle(1, b"late write");
+            let pending = v.track_pending_write(&n);
+            v.stop_writes();
+            let err = v
+                .delete_needle(&mut pending_needle(1, b""), fsync)
+                .unwrap_err();
+            assert!(matches!(err, VolumeError::ReadOnly(_)));
+            v.resume_writes();
+            write_pending(&v, n, fsync, pending).unwrap();
+            v.read_needle(&mut pending_needle(1, b"")).unwrap();
         }
     }
 
@@ -15261,6 +15357,59 @@ mod tests {
         );
     }
 
+    /// A crash after both renames leaves only the marker; the previous
+    /// generation's .rdb/.ldb must still go before the marker does.
+    #[test]
+    fn test_reconcile_marker_after_both_renames_drops_stale_indexes() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        v.close();
+
+        fs::write(v.file_name(".rdb"), b"stale").unwrap();
+        for ext in [".ldb", ".cpldb"] {
+            fs::create_dir(v.file_name(ext)).unwrap();
+            fs::write(format!("{}/LOG", v.file_name(ext)), b"stale").unwrap();
+        }
+        fs::write(v.file_name(".cpc"), b"").unwrap();
+
+        v.reconcile_compact_state().unwrap();
+
+        for ext in [".cpc", ".rdb", ".ldb", ".cpldb"] {
+            assert!(!Path::new(&v.file_name(ext)).exists(), "{} kept", ext);
+        }
+        for ext in [".dat", ".idx"] {
+            assert!(Path::new(&v.file_name(ext)).exists(), "{} removed", ext);
+        }
+    }
+
+    #[test]
+    fn test_commit_compact_keeps_serving_when_stale_index_stays() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut v = make_test_volume(dir);
+        write_test_needle(&mut v, 1, b"data");
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        // a directory cannot be unlinked as a file
+        fs::create_dir(v.file_name(".rdb")).unwrap();
+
+        assert!(v.commit_compact().is_err());
+        assert!(!Path::new(&v.file_name(".cpc")).exists());
+        let read = |v: &Volume| {
+            let mut n = Needle {
+                id: NeedleId(1),
+                ..Needle::default()
+            };
+            v.read_needle(&mut n).unwrap();
+            n.data
+        };
+        assert_eq!(read(&v), b"data");
+
+        fs::remove_dir(v.file_name(".rdb")).unwrap();
+        v.commit_compact().unwrap();
+        assert_eq!(read(&v), b"data");
+    }
+
     /// With no .cpc marker, leftover .cpd/.cpx are an abandoned generation;
     /// reconcile must roll BACK by deleting them and leave the live .dat/.idx.
     #[test]
@@ -15288,9 +15437,12 @@ mod tests {
         assert!(Path::new(&cpd).exists());
         assert!(Path::new(&cpx).exists());
         // No .cpc marker exists.
+        let cpldb = v.file_name(".cpldb");
+        fs::create_dir(&cpldb).unwrap();
 
         v.reconcile_compact_state().unwrap();
 
+        assert!(!Path::new(&cpldb).exists(), ".cpldb rolled back");
         assert!(!Path::new(&cpd).exists(), ".cpd rolled back");
         assert!(!Path::new(&cpx).exists(), ".cpx rolled back");
         assert!(Path::new(&dat).exists(), "live .dat kept");

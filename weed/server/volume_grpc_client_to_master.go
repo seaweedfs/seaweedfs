@@ -596,6 +596,24 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 	rack := vs.store.GetRack()
 	ip := vs.store.Ip
 	port := uint32(vs.store.Port)
+	sendDeletedVolumes := func(first *master_pb.VolumeShortInformationMessage) error {
+		volumes := util.DrainChannel(vs.store.DeletedVolumesChan, first)
+		deltaBeat := &master_pb.Heartbeat{
+			Ip:             ip,
+			Port:           port,
+			DataCenter:     dataCenter,
+			Rack:           rack,
+			DeletedVolumes: volumes,
+		}
+		for _, v := range volumes {
+			glog.V(0).Infof("volume server %s:%d deletes volume %d", vs.store.Ip, vs.store.Port, v.Id)
+		}
+		if err := stream.Send(deltaBeat); err != nil {
+			glog.V(0).Infof("Volume Server Failed to update to master %s: %v", masterAddress, err)
+			return err
+		}
+		return nil
+	}
 	for {
 		select {
 		case stateMessage := <-vs.store.StateUpdateChan:
@@ -613,6 +631,19 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 			}
 		case first := <-vs.store.NewVolumesChan:
 			volumes := util.DrainChannel(vs.store.NewVolumesChan, first)
+			// The master removes by volume id, so the removal of a replaced volume,
+			// queued before its replacement, must not arrive after it.
+			select {
+			case deleted := <-vs.store.DeletedVolumesChan:
+				if err = sendDeletedVolumes(deleted); err != nil {
+					return "", err
+				}
+			default:
+			}
+			volumes = vs.store.DropUnreportedVolumes(volumes)
+			if len(volumes) == 0 {
+				continue
+			}
 			deltaBeat := &master_pb.Heartbeat{
 				Ip:         ip,
 				Port:       port,
@@ -645,19 +676,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 				return "", err
 			}
 		case first := <-vs.store.DeletedVolumesChan:
-			volumes := util.DrainChannel(vs.store.DeletedVolumesChan, first)
-			deltaBeat := &master_pb.Heartbeat{
-				Ip:             ip,
-				Port:           port,
-				DataCenter:     dataCenter,
-				Rack:           rack,
-				DeletedVolumes: volumes,
-			}
-			for _, v := range volumes {
-				glog.V(0).Infof("volume server %s:%d deletes volume %d", vs.store.Ip, vs.store.Port, v.Id)
-			}
-			if err = stream.Send(deltaBeat); err != nil {
-				glog.V(0).Infof("Volume Server Failed to update to master %s: %v", masterAddress, err)
+			if err = sendDeletedVolumes(first); err != nil {
 				return "", err
 			}
 		case first := <-vs.store.DeletedEcShardsChan:

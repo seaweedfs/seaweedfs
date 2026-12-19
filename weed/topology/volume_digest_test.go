@@ -427,12 +427,19 @@ func TestVolumeIndexDigestFollowsRemovedLookupEntry(t *testing.T) {
 	v := digestTestVolume(1)
 	topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{v}, old)
 
-	// fresh shares old's address, so unregistering through it removes old's
-	// lookup entry. The digest must come off the node that was actually removed.
+	// fresh shares old's address, but the lookup entry is old's to remove.
 	rp, _ := super_block.NewReplicaPlacementFromString("000")
 	vl := topo.GetVolumeLayout("c", rp, needle.EMPTY_TTL, types.HardDriveType)
-	vl.SetVolumeUnavailable(fresh, needle.VolumeId(1))
+	vl.UnRegisterVolume(&storage.VolumeInfo{Id: 1}, fresh)
 
+	if got := topo.Lookup("c", needle.VolumeId(1)); len(got) != 1 || got[0] != old {
+		t.Fatalf("expected the lookup entry to stay with the old node, got %v", got)
+	}
+	if !old.HasConsistentVolumeIndex() {
+		t.Error("the old node kept its lookup entry, so its index must read as consistent")
+	}
+
+	vl.UnRegisterVolume(&storage.VolumeInfo{Id: 1}, old)
 	if got := topo.Lookup("c", needle.VolumeId(1)); got != nil {
 		t.Fatalf("expected the lookup entry to be gone, got %v", got)
 	}
@@ -481,5 +488,27 @@ func TestMasterDigestMatchesWhatAVolumeServerReports(t *testing.T) {
 
 	if got := dn.VolumeDigest(); got != serverDigest {
 		t.Errorf("master digest %d does not match the reporting server's %d", got, serverDigest)
+	}
+}
+
+// A volume can register between a layout being found empty and its deletion.
+func TestDeleteLayoutKeepsARacingRegistration(t *testing.T) {
+	topo := NewTopology("topo", nil, 128, 3, false)
+	dn := topo.GetOrCreateDataCenter("dc1").GetOrCreateRack("rack1").GetOrCreateDataNode("127.0.0.1", 8080, 0, "127.0.0.1", "", nil)
+	rp, _ := super_block.NewReplicaPlacementFromString("000")
+	topo.GetVolumeLayout("c", rp, needle.EMPTY_TTL, types.HardDriveType)
+	topo.SyncDataNodeRegistration([]*master_pb.VolumeInformationMessage{digestTestVolume(1)}, dn)
+
+	topo.DeleteLayout("c", rp, needle.EMPTY_TTL, types.HardDriveType)
+	if got := topo.Lookup("c", needle.VolumeId(1)); len(got) != 1 || got[0] != dn {
+		t.Fatalf("expected the volume to stay reachable, got %v", got)
+	}
+	if !dn.HasConsistentVolumeIndex() {
+		t.Error("the node's lookup index must stay consistent")
+	}
+
+	topo.SyncDataNodeRegistration(nil, dn)
+	if _, found := topo.FindCollection("c"); found {
+		t.Error("expected the empty collection to be deleted")
 	}
 }
