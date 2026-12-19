@@ -625,6 +625,28 @@ func TestVolumeCopyPutsUnavailableReplicaBackWithoutServingARead(t *testing.T) {
 	}
 }
 
+// A first copy does not keep its collection from being deleted, and the master
+// must not hear of the copy again after that.
+func TestVolumeCopyDeletedBeforeItsReplyIsNotAnnounced(t *testing.T) {
+	const vid = needle.VolumeId(59)
+	port := serveEmptyVolume(t, vid)
+	targetStore := newVolumeCopyTestStore(t, t.TempDir())
+	if err := copyVolume(targetStore, vid, port, &fakeVolumeCopyStream{onSend: func() error {
+		for len(targetStore.NewVolumesChan) > 0 {
+			<-targetStore.NewVolumesChan
+		}
+		return targetStore.DeleteCollection("")
+	}}); err != nil {
+		t.Fatalf("copy: %v", err)
+	}
+	if targetStore.GetVolume(vid) != nil {
+		t.Fatal("the deleted copy is still mounted")
+	}
+	if announced := len(targetStore.NewVolumesChan); announced != 0 {
+		t.Errorf("a deleted copy was announced %d times", announced)
+	}
+}
+
 // A failed copy puts the replaced replica back, so its collection must not be
 // reported as deleted meanwhile.
 func TestDeleteCollectionRefusesWhileACopyReplacesAReplica(t *testing.T) {

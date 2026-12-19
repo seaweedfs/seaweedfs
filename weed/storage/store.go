@@ -1274,10 +1274,12 @@ func (s *Store) announceVolume(v *Volume) {
 }
 
 // ResumeVolumeWrites resumes a volume MountVolumeStopped mounted, and so
-// announced as read-only.
+// announced as read-only. One deleted since then is not announced again.
 func (s *Store) ResumeVolumeWrites(v *Volume) {
 	v.ResumeWrites()
-	s.announceVolume(v)
+	if mounted, _ := v.location.FindVolume(v.Id); mounted == v {
+		s.announceVolume(v)
+	}
 }
 
 // UnmountVolume unloads every copy of the volume, or only the given ones.
