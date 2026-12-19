@@ -1,0 +1,83 @@
+package weed_server
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
+)
+
+// newWormTreeServer serves /b/open.txt and /b/keep/sub/locked.txt, with a WORM
+// rule on /b/keep/ and locked.txt write-once since enforcedAt, if set.
+func newWormTreeServer(t *testing.T, enforcedAt time.Time, retentionSeconds uint64) (*FilerServer, *renameTestStore) {
+	t.Helper()
+	store := newRenameTestStore()
+	for i, dir := range []string{"/b", "/b/keep", "/b/keep/sub", "/out"} {
+		store.entries[dir] = newDirectoryEntry(dir, uint64(i+1))
+	}
+	for i, file := range []string{"/b/open.txt", "/b/keep/sub/locked.txt"} {
+		store.entries[file] = newFileEntry(file, uint64(i+10))
+		store.entries[file].Content = []byte("kept")
+	}
+	if !enforcedAt.IsZero() {
+		store.entries["/b/keep/sub/locked.txt"].WORMEnforcedAtTsNs = enforcedAt.UnixNano()
+	}
+	server := &FilerServer{
+		filer:          newRenameTestFiler(t, store),
+		option:         &FilerOption{},
+		entryLockTable: util.NewLockTable[util.FullPath](),
+	}
+	if err := server.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{
+		LocationPrefix:           "/b/keep/",
+		Worm:                     proto.Bool(true),
+		WormRetentionTimeSeconds: retentionSeconds,
+	}); err != nil {
+		t.Fatalf("AddLocationConf: %v", err)
+	}
+	return server, store
+}
+
+func TestRecursiveDeleteRefusesWriteOnceDescendants(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		target     string
+		option     bool
+		enforcedAt time.Time
+		retention  uint64
+		want       int
+	}{
+		{name: "above the rule", target: "/b?recursive=true", enforcedAt: time.Now(), want: http.StatusForbidden},
+		{name: "trailing slash", target: "/b/?recursive=true", enforcedAt: time.Now(), want: http.StatusForbidden},
+		{name: "inside the rule", target: "/b/keep/sub?recursive=true", enforcedAt: time.Now(), want: http.StatusForbidden},
+		{name: "ignoring errors", target: "/b?recursive=true&ignoreRecursiveError=true", enforcedAt: time.Now(), want: http.StatusForbidden},
+		{name: "recursive by default", target: "/b", option: true, enforcedAt: time.Now(), want: http.StatusForbidden},
+		{name: "within retention", target: "/b?recursive=true", enforcedAt: time.Now(), retention: 3600, want: http.StatusForbidden},
+		{name: "retention over", target: "/b?recursive=true", enforcedAt: time.Now().Add(-2 * time.Hour), retention: 3600, want: http.StatusNoContent},
+		{name: "never enforced", target: "/b?recursive=true", want: http.StatusNoContent},
+		{name: "unprotected file", target: "/b/open.txt?recursive=true", enforcedAt: time.Now(), want: http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store := newWormTreeServer(t, tc.enforcedAt, tc.retention)
+			server.option.recursiveDelete = tc.option
+
+			rec := httptest.NewRecorder()
+			server.DeleteHandler(rec, httptest.NewRequest(http.MethodDelete, tc.target, nil))
+			if rec.Code != tc.want {
+				t.Fatalf("delete = %d, want %d; body=%q", rec.Code, tc.want, rec.Body.String())
+			}
+			if tc.want != http.StatusForbidden {
+				return
+			}
+			for _, path := range []util.FullPath{"/b/open.txt", "/b/keep/sub/locked.txt"} {
+				if _, err := store.FindEntry(context.Background(), path); err != nil {
+					t.Errorf("%s after a refused delete: %v", path, err)
+				}
+			}
+		})
+	}
+}

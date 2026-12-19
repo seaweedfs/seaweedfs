@@ -269,6 +269,17 @@ func (fs *FilerServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	unlock, _ := fs.lockEntryWrite("DeleteHandler", fullPath)
 	defer unlock()
 
+	if isRecursive {
+		wormEnforced, err = fs.wormEnforcedUnder(r.Context(), fullPath)
+		if err != nil {
+			writeJsonError(w, r, http.StatusInternalServerError, err)
+			return
+		} else if wormEnforced {
+			writeJsonError(w, r, http.StatusForbidden, errors.New(constants.ErrMsgOperationNotPermitted))
+			return
+		}
+	}
+
 	err = fs.filer.DeleteEntryMetaAndData(context.Background(), fullPath, isRecursive, ignoreRecursiveError, !skipChunkDeletion, false, nil, time.Time{})
 	if err != nil && err != filer_pb.ErrNotFound {
 		glog.V(1).Infoln("deleting", objectPath, ":", err.Error())

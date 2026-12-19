@@ -266,6 +266,37 @@ func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string
 	return conf.WormEnforced(fullPath, entry.WORMEnforcedAtTsNs), nil
 }
 
+// wormEnforcedUnder reports whether any entry below dir is write-once. Only
+// directories a WORM rule can reach are listed.
+func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath) (bool, error) {
+	conf := fs.filer.FilerConf
+	if !conf.IntersectsWorm(string(dir)) {
+		return false, nil
+	}
+
+	lastFileName := ""
+	for {
+		entries, hasMore, err := fs.filer.ListDirectoryEntries(ctx, dir, lastFileName, false, filer.PaginationSize, "", "", "")
+		if err != nil {
+			return false, err
+		}
+		for _, entry := range entries {
+			lastFileName = entry.Name()
+			if conf.WormEnforced(string(entry.FullPath), entry.WORMEnforcedAtTsNs) {
+				return true, nil
+			}
+			if entry.IsDirectory() {
+				if enforced, err := fs.wormEnforcedUnder(ctx, entry.FullPath); err != nil || enforced {
+					return enforced, err
+				}
+			}
+		}
+		if !hasMore {
+			return false, nil
+		}
+	}
+}
+
 func (fs *FilerServer) fixFilePath(ctx context.Context, r *http.Request, fileName string) string {
 	// fix the path
 	fullPath := r.URL.Path
