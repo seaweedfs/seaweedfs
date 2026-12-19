@@ -455,13 +455,16 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 					// displaced; put the preserved files back. A surviving
 					// partial — like an incoming .vif kept for a coexisting
 					// EC volume — is dropped so the original comes back.
-					unrestored := restoreReplacedVolumeFiles(replacedLinks)
+					unrestored, inPlace := restoreReplacedVolumeFiles(replacedLinks)
 					replacedLinks = nil
 					// Only a replica the store deleted gets remounted; an
 					// unmounted one goes back to files on disk, as found. One
 					// with a file missing stays off.
-					if len(unrestored) > 0 {
+					if len(unrestored) > 0 || len(inPlace) > 0 {
 						copyErr = fmt.Errorf("%w; the replaced replica stays unmounted, its files are kept in %s", copyErr, strings.Join(unrestored, ", "))
+						if len(inPlace) > 0 {
+							copyErr = fmt.Errorf("%w; could not take off %s", copyErr, strings.Join(inPlace, ", "))
+						}
 					} else if replacedRemoved {
 						// A read-only or unavailable mark that was not
 						// persisted is not in the files, so it is set again
@@ -776,8 +779,8 @@ func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete 
 // surviving partials of the copy, so they come off first and the restored set
 // stays one generation. Once a file cannot go back, the others come off again
 // and stay away, or the next start would load the volume without it. Those
-// links are returned, and the base name of a file that could not come off.
-func restoreReplacedVolumeFiles(links []string) (unrestored []string) {
+// links are returned, and the base names where a file could not come off.
+func restoreReplacedVolumeFiles(links []string) (unrestored, inPlace []string) {
 	incomplete := false
 	for _, link := range links {
 		base := replacedBaseOf(link)
@@ -814,22 +817,20 @@ func restoreReplacedVolumeFiles(links []string) (unrestored []string) {
 			if err = os.Rename(base, link); err == nil {
 				unrestored = append(unrestored, link)
 			}
-		case isSameFile(link, base):
-			if !incomplete || isLocalVif(link, base) {
-				os.Remove(link)
-				continue
-			}
-			unrestored = append(unrestored, link)
-			err = os.Remove(base)
+		case isSameFile(link, base) && (!incomplete || isLocalVif(link, base)):
+			os.Remove(link)
 		default:
 			unrestored = append(unrestored, link)
+			if err = os.Remove(base); os.IsNotExist(err) {
+				err = nil
+			}
 		}
 		if err != nil {
 			glog.Warningf("take %s off, its volume is incomplete: %v", base, err)
-			unrestored = append(unrestored, base)
+			inPlace = append(inPlace, base)
 		}
 	}
-	return unrestored
+	return unrestored, inPlace
 }
 
 func isSameFile(a, b string) bool {

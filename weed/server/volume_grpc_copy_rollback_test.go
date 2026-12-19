@@ -3,6 +3,7 @@ package weed_server
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -170,7 +171,7 @@ func TestEarlierReplacedBackupStaysUntilACopyLands(t *testing.T) {
 	if err := os.Remove(dat); err != nil {
 		t.Fatal(err)
 	}
-	if unrestored := restoreReplacedVolumeFiles(links); len(unrestored) != 0 {
+	if unrestored, _ := restoreReplacedVolumeFiles(links); len(unrestored) != 0 {
 		t.Fatalf("unrestored links %v", unrestored)
 	}
 	checkContent(dat, "replica")
@@ -216,7 +217,7 @@ func TestRestoreReplacedVolumeFilesReportsUnrestoredFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if unrestored := restoreReplacedVolumeFiles(links); !slices.Equal(unrestored, links) {
+	if unrestored, _ := restoreReplacedVolumeFiles(links); !slices.Equal(unrestored, links) {
 		t.Fatalf("unrestored = %v, want %v", unrestored, links)
 	}
 	if got, err := os.ReadFile(links[0]); err != nil || string(got) != "replica" {
@@ -276,7 +277,14 @@ func TestRestoreReplacedVolumeFilesKeepsAnIncompleteVolumeOffline(t *testing.T) 
 				}
 			}
 
-			unrestored := restoreReplacedVolumeFiles(links)
+			unrestored, inPlace := restoreReplacedVolumeFiles(links)
+			var wantInPlace []string
+			if tc.stuck != "" {
+				wantInPlace = []string{base + tc.stuck}
+			}
+			if !slices.Equal(inPlace, wantInPlace) {
+				t.Errorf("in place = %v, want %v", inPlace, wantInPlace)
+			}
 			for i, link := range links {
 				ext := filepath.Ext(names[i])
 				stays := ext == ".vif" && tc.vifStays
@@ -303,8 +311,8 @@ func TestRestoreReplacedVolumeFilesKeepsAnIncompleteVolumeOffline(t *testing.T) 
 // The next start loads what cannot be taken off, so the copy error has to name
 // it.
 func TestRestoreReplacedVolumeFilesReportsAFileLeftInPlace(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root can change a read-only directory")
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("a read-only directory can be changed")
 	}
 	dir := t.TempDir()
 	mark, dat := filepath.Join(dir, "1.unavailable"), filepath.Join(dir, "1.dat")
@@ -325,7 +333,7 @@ func TestRestoreReplacedVolumeFilesReportsAFileLeftInPlace(t *testing.T) {
 	}
 	defer os.Chmod(dir, 0755)
 
-	if unrestored, want := restoreReplacedVolumeFiles(links), append(links, dat); !slices.Equal(unrestored, want) {
-		t.Fatalf("unrestored = %v, want %v", unrestored, want)
+	if unrestored, inPlace := restoreReplacedVolumeFiles(links); !slices.Equal(unrestored, links) || !slices.Equal(inPlace, []string{dat}) {
+		t.Fatalf("unrestored = %v, in place = %v, want %v and %s", unrestored, inPlace, links, dat)
 	}
 }

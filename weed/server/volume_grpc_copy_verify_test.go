@@ -500,6 +500,9 @@ func TestVolumeCopyKeepsDataAwayWithoutItsMarks(t *testing.T) {
 	err := copyVolume(targetStore, vid, serveEmptyVolume(t, vid), &fakeVolumeCopyStream{onSend: func() error {
 		return errors.Join(errors.New("caller left"), os.Remove(vif), os.MkdirAll(filepath.Join(stuck, "x"), 0755), os.Chmod(stuck, 0555))
 	}})
+	if err == nil || !strings.Contains(err.Error(), "could not take off "+vif) {
+		t.Errorf("the error must name %s, got: %v", vif, err)
+	}
 	for _, ext := range []string{".vif", ".dat"} {
 		backup := filepath.Join(dir, "copying", "replaced_60"+ext)
 		if err == nil || !strings.Contains(err.Error(), backup) {

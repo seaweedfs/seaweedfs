@@ -6448,10 +6448,11 @@ fn put_files_back(
         }
         let taken_off = if restored {
             std::fs::rename(path, backup)
-        } else if at_path {
-            std::fs::remove_file(path)
         } else {
-            Ok(())
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                removed => removed,
+            }
         };
         if let Err(e) = &taken_off {
             tracing::warn!("take {} off, its volume is incomplete: {}", path, e);
@@ -6490,16 +6491,16 @@ fn is_local_vif(backup: &str, path: &str) -> bool {
 }
 
 fn with_unrestored_files(err: Status, kept: &[(String, String)], left: &[String]) -> Status {
-    let backups = kept.iter().map(|(backup, _)| backup);
-    let files: Vec<&str> = backups.chain(left).map(String::as_str).collect();
-    Status::new(
-        err.code(),
-        format!(
-            "{}; the replaced replica stays unmounted, its files are kept in {}",
-            err.message(),
-            files.join(", ")
-        ),
-    )
+    let backups: Vec<&str> = kept.iter().map(|(backup, _)| backup.as_str()).collect();
+    let mut message = format!(
+        "{}; the replaced replica stays unmounted, its files are kept in {}",
+        err.message(),
+        backups.join(", ")
+    );
+    if !left.is_empty() {
+        message += &format!("; could not take off {}", left.join(", "));
+    }
+    Status::new(err.code(), message)
 }
 
 fn with_remount_error(err: Status, e: &crate::storage::volume::VolumeError) -> Status {
@@ -14251,6 +14252,8 @@ mod tests {
             .join("copying")
             .join(format!("replaced_1{stuck}"));
         assert!(err.message().contains(kept.to_str().unwrap()), "{err:?}");
+        let left = format!("could not take off {base}{stuck}");
+        assert!(err.message().ends_with(&left), "{err:?}");
         assert!(kept.exists());
         for ext in [".idx", ".dat"] {
             let path = format!("{base}{ext}");
