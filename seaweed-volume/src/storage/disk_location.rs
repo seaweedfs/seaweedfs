@@ -974,9 +974,9 @@ impl DiskLocation {
         ids
     }
 
-    /// Iterate over all volumes.
-    pub fn iter_volumes(&self) -> impl Iterator<Item = (&VolumeId, &Volume)> {
-        self.volumes.iter().map(|(k, v)| (k, v.as_ref()))
+    /// Iterate over all volumes, as the shared handles status reads take.
+    pub fn iter_volumes(&self) -> impl Iterator<Item = (&VolumeId, &Arc<Volume>)> {
+        self.volumes.iter()
     }
 
     /// Number of free volume slots.

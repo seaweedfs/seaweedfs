@@ -5171,6 +5171,69 @@ mod tests {
         assert!(store.has_volume(vid), "the volume was deleted mid-commit");
     }
 
+    // The heartbeat reads every writable volume in turn, twice per pulse:
+    // its footprint for the volume count, then its status. A write holding
+    // one volume for seconds must not hold up the pass past the master's
+    // timeout once that volume has been read before.
+    #[test]
+    fn test_heartbeat_does_not_wait_for_a_write_in_progress() {
+        use crate::storage::needle::needle::Needle;
+        use crate::storage::types::{Cookie, NeedleId};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        const LIMIT: u64 = 1 << 30;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir.path().to_str().unwrap();
+        let vid = VolumeId(1368);
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                dir,
+                dir,
+                8,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store.volume_size_limit.store(LIMIT, Ordering::Relaxed);
+        store
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        for id in 1..=3 {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(1),
+                data_size: 4,
+                data: b"live".to_vec(),
+                ..Needle::default()
+            };
+            store.write_volume_needle(vid, &mut n, true).unwrap();
+        }
+        let idle = store.locations[0].unused_space(LIMIT);
+        build_heartbeat(&test_config(), &mut store);
+
+        let (_, vol) = store.find_volume(vid).unwrap();
+        let (unused, volumes) = std::thread::scope(|scope| {
+            let write = vol.io_write_for_test();
+            let (reported, during) = channel();
+            let store = &store;
+            scope.spawn(move || {
+                let unused = store.locations[0].unused_space(LIMIT);
+                let (_, volumes, _) =
+                    build_heartbeat_with_ec_status(&test_config(), store, Vec::new(), true, false);
+                let _ = reported.send((unused, volumes));
+            });
+            let during = during.recv_timeout(Duration::from_secs(5));
+            drop(write);
+            during.expect("the heartbeat waited for the write in progress")
+        });
+        assert_eq!(unused, idle);
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].file_count, 3);
+    }
+
     // The vacuum-commit RPC takes the sync lock and then waits out leased
     // readers before it marks the volume compacting; an expiry deletion in
     // that window must not wait for it under the store write lock.

@@ -15,7 +15,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock, RwLockReadGuard, TryLockError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tracing::{debug, error, info, warn};
@@ -1173,19 +1173,29 @@ pub struct VolumeStatus {
     pub compaction_revision: u16,
 }
 
-/// What a compaction commit pins for status reads while it holds the volume.
+/// The status and disk footprint of a volume, read together.
 #[derive(Clone, Copy)]
-struct CommitStatus {
+struct StatusSnapshot {
     status: VolumeStatus,
     disk_footprint: u64,
 }
 
+/// What status reads report instead of reading the live volume: the status a
+/// compaction commit started from while it holds the volume, and the status
+/// last read, for while a write holds it.
+#[derive(Default)]
+struct StatusState {
+    commit: Option<StatusSnapshot>,
+    known: Option<StatusSnapshot>,
+    known_at: Option<Instant>,
+}
+
 /// Lets `collect_status` read the live volume again once a commit is done.
-struct CommitStatusHold<'a>(&'a Mutex<Option<CommitStatus>>);
+struct CommitStatusHold<'a>(&'a Mutex<StatusState>);
 
 impl Drop for CommitStatusHold<'_> {
     fn drop(&mut self) {
-        *self.0.lock().unwrap() = None;
+        self.0.lock().unwrap().commit = None;
     }
 }
 
@@ -1966,10 +1976,13 @@ pub struct Volume {
     /// Shared with an in-flight `CompactionJob`, which runs off the store lock.
     is_compacting: Arc<AtomicBool>,
 
-    /// Go's statusLock and commitStatus: while a compaction commit holds the
-    /// volume, `collect_status` answers with the status it started from
-    /// instead of waiting out the reload.
-    commit_status: Mutex<Option<CommitStatus>>,
+    /// Go's statusLock with commitStatus and known: while a compaction commit
+    /// holds the volume, `collect_status` answers with the status it started
+    /// from instead of waiting out the reload, and while a write holds `io`,
+    /// with the status last read.
+    status_state: Mutex<StatusState>,
+    /// A background read that replaces the last status read is under way.
+    refreshing_status: AtomicBool,
 
     /// Set by `close` under the write lease: the handle is detached from the
     /// store. An `Arc<Volume>` outliving its mount (unmount, delete, or a
@@ -2138,7 +2151,8 @@ impl Volume {
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
-            commit_status: Mutex::new(None),
+            status_state: Mutex::default(),
+            refreshing_status: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -2200,7 +2214,8 @@ impl Volume {
             last_modified_ts_seconds: AtomicU64::new(0),
             last_disk_check_ns: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             is_compacting: Arc::new(AtomicBool::new(false)),
-            commit_status: Mutex::new(None),
+            status_state: Mutex::default(),
+            refreshing_status: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             compaction_byte_per_second: AtomicI64::new(0),
             io_errors: Arc::default(),
@@ -6536,23 +6551,111 @@ impl Volume {
 
     /// What the heartbeat reports about the volume's files. Mirrors Go's
     /// collectStatus.
-    pub fn collect_status(&self) -> VolumeStatus {
-        let held = self.commit_status.lock().unwrap();
-        if let Some(pinned) = *held {
-            return pinned.status;
+    pub fn collect_status(self: &Arc<Self>) -> VolumeStatus {
+        self.status_snapshot().status
+    }
+
+    /// The .dat and .idx bytes `DiskLocation::unused_space` counts against
+    /// the volume, a preallocated .dat in full. While a commit holds the
+    /// volume it is the footprint the commit started from. Mirrors Go's
+    /// diskFootprint.
+    pub fn disk_footprint(self: &Arc<Self>) -> u64 {
+        self.status_snapshot().disk_footprint
+    }
+
+    /// What status reads report about the volume, without waiting for a write
+    /// in progress. A write holds `io` for its whole append, and under memory
+    /// pressure one append can take seconds. The heartbeat reads every
+    /// writable volume in turn, twice per pulse (`maybe_adjust_volume_max`,
+    /// then the heartbeat itself), so waiting on each write added up past the
+    /// master's timeout, and the master dropped the server with all its
+    /// volumes. While a write holds the volume, the last status read from it
+    /// is reported, and a read in the background replaces it once the write
+    /// is done. Only a volume not read yet, or closed, is waited for. Mirrors
+    /// Go's snapshot.
+    fn status_snapshot(self: &Arc<Self>) -> StatusSnapshot {
+        let (snapshot, earlier) = self.status_snapshot_or_earlier();
+        if earlier {
+            self.refresh_status_snapshot();
         }
-        let io = self.io.read().unwrap();
-        drop(held);
+        snapshot
+    }
+
+    /// The status snapshot, and whether it is the one last read rather than
+    /// the live volume's, which a write holds.
+    fn status_snapshot_or_earlier(&self) -> (StatusSnapshot, bool) {
+        let state = self.status_state.lock().unwrap();
+        if let Some(pinned) = state.commit {
+            return (pinned, false);
+        }
+        let io = match self.io.try_read() {
+            Ok(io) => io,
+            Err(TryLockError::WouldBlock) => {
+                if let Some(known) = state.known
+                    && !self.is_closed()
+                {
+                    return (known, true);
+                }
+                self.io.read().unwrap()
+            }
+            Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+        };
+        drop(state);
+        (self.read_status_snapshot(io), false)
+    }
+
+    /// Reads the volume once the write holding it is done, so the next status
+    /// read reports it as of then. One such read per volume at a time.
+    fn refresh_status_snapshot(self: &Arc<Self>) {
+        if self.refreshing_status.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let volume = self.clone();
+        // A plain thread, not spawn_blocking: it waits out a write that may
+        // take seconds, and runtime shutdown waits for blocking tasks.
+        let spawned = std::thread::Builder::new()
+            .name("volume-status".into())
+            .spawn(move || {
+                if let Ok(io) = volume.io.read() {
+                    volume.read_status_snapshot(io);
+                }
+                volume.refreshing_status.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.refreshing_status.store(false, Ordering::Release);
+        }
+    }
+
+    /// Reads the live volume under the `io` guard the caller took, releases
+    /// it, and keeps the result for status reads unless a later read was kept
+    /// already. A volume with no index or data file is read but not kept, so
+    /// it is never reported from an earlier read.
+    fn read_status_snapshot(&self, io: RwLockReadGuard<'_, VolumeIo>) -> StatusSnapshot {
+        let read_at = Instant::now();
         let nm = io.nm.as_ref();
-        VolumeStatus {
-            max_file_key: nm.map_or(NeedleId(0), |nm| nm.max_file_key()),
-            dat_file_size: self.current_dat_file_size_io(&io).unwrap_or(0),
-            dat_file_mod_time: Self::dat_file_mod_time_io(&io),
-            file_count: nm.map_or(0, |nm| nm.file_count()),
-            deleted_count: nm.map_or(0, |nm| nm.deleted_count()),
-            deleted_size: nm.map_or(0, |nm| nm.deleted_size()),
-            compaction_revision: self.super_block.read().unwrap().compaction_revision,
+        let dat_file_size = self.current_dat_file_size_io(&io).unwrap_or(0);
+        let snapshot = StatusSnapshot {
+            status: VolumeStatus {
+                max_file_key: nm.map_or(NeedleId(0), |nm| nm.max_file_key()),
+                dat_file_size,
+                dat_file_mod_time: Self::dat_file_mod_time_io(&io),
+                file_count: nm.map_or(0, |nm| nm.file_count()),
+                deleted_count: nm.map_or(0, |nm| nm.deleted_count()),
+                deleted_size: nm.map_or(0, |nm| nm.deleted_size()),
+                compaction_revision: self.super_block.read().unwrap().compaction_revision,
+            },
+            disk_footprint: dat_file_size.max(Self::dat_allocated_size_io(&io))
+                + nm.map_or(0, |nm| nm.index_file_size()),
+        };
+        let live = nm.is_some() && self.has_data_backend_io(&io);
+        drop(io);
+
+        let mut state = self.status_state.lock().unwrap();
+        if state.known_at.is_none_or(|known_at| known_at <= read_at) {
+            state.known_at = Some(read_at);
+            state.known = live.then_some(snapshot);
         }
+        snapshot
     }
 
     /// Pins what `collect_status` reports to the status a compaction commit
@@ -6562,31 +6665,11 @@ impl Volume {
     /// heartbeat reads every volume of the server in turn. Mirrors Go's
     /// holdStatusForCommit.
     fn hold_status_for_commit(&self) -> CommitStatusHold<'_> {
-        let status = self.collect_status();
-        let disk_footprint = self.disk_footprint();
-        *self.commit_status.lock().unwrap() = Some(CommitStatus {
-            status,
-            disk_footprint,
-        });
-        CommitStatusHold(&self.commit_status)
-    }
-
-    /// The .dat and .idx bytes `DiskLocation::unused_space` counts against
-    /// the volume, a preallocated .dat in full. While a commit holds the
-    /// volume it is the footprint the commit started from. Mirrors Go's
-    /// diskFootprint.
-    pub fn disk_footprint(&self) -> u64 {
-        let held = self.commit_status.lock().unwrap();
-        if let Some(pinned) = *held {
-            return pinned.disk_footprint;
-        }
-        let io = self.io.read().unwrap();
-        drop(held);
-        let dat_size = self
-            .current_dat_file_size_io(&io)
-            .unwrap_or(0)
-            .max(Self::dat_allocated_size_io(&io));
-        dat_size + io.nm.as_ref().map_or(0, |nm| nm.index_file_size())
+        // The commit holds the volume's sync lock and write lease, so no
+        // write holds `io` and this reads the live volume.
+        let (snapshot, _) = self.status_snapshot_or_earlier();
+        self.status_state.lock().unwrap().commit = Some(snapshot);
+        CommitStatusHold(&self.status_state)
     }
 
     fn dat_file_mod_time_io(io: &VolumeIo) -> u64 {
@@ -8179,6 +8262,131 @@ mod tests {
         writer.join().unwrap();
 
         assert!(acquired.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    fn status_test_needle(id: u64) -> Needle {
+        Needle {
+            id: NeedleId(id),
+            cookie: Cookie(0x12345678),
+            data: vec![b'x'; 1024],
+            data_size: 1024,
+            ..Needle::default()
+        }
+    }
+
+    /// What a status read on its own thread reports, once it does.
+    fn read_status_on_a_thread(v: &Arc<Volume>) -> std::sync::mpsc::Receiver<(VolumeStatus, u64)> {
+        let (reported, read) = std::sync::mpsc::channel();
+        let v = v.clone();
+        std::thread::spawn(move || {
+            let _ = reported.send((v.collect_status(), v.disk_footprint()));
+        });
+        read
+    }
+
+    /// The heartbeat reads every writable volume twice per pulse. A write
+    /// holds `io` for its whole append, which under memory pressure takes
+    /// seconds, so a heartbeat that waited for each write in turn went silent
+    /// past the master's timeout and the master dropped the server.
+    #[test]
+    fn test_status_reads_do_not_wait_for_a_write_in_progress() {
+        let tmp = TempDir::new().unwrap();
+        let v = Arc::new(make_test_volume(tmp.path().to_str().unwrap()));
+        for id in 1..=3 {
+            v.write_needle(&mut status_test_needle(id), true, false)
+                .unwrap();
+        }
+        let before = (v.collect_status(), v.disk_footprint());
+        assert_eq!(before.0.file_count, 3);
+
+        // A write in progress: the locks a write holds while it appends.
+        let sync_guard = v.sync_lock_for_test();
+        let lease = v.data_file_access_control.write_lock();
+        let mut io = v.io_write_for_test();
+        v.do_write_request(&mut io, &mut status_test_needle(4), true, false)
+            .unwrap();
+        let during = read_status_on_a_thread(&v)
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the status read waited for the write in progress");
+        assert_eq!(during, before, "not the volume as last read");
+        drop(io);
+        drop(lease);
+        drop(sync_guard);
+
+        // The read skipped during the write runs once the write is done, so a
+        // later write in progress reports the volume as that read found it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (status, footprint) = loop {
+            let io = v.io_write_for_test();
+            let during = read_status_on_a_thread(&v)
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the status read waited for the write in progress");
+            drop(io);
+            if during.0.file_count != 3 || Instant::now() > deadline {
+                break during;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(status.file_count, 4, "the write was never read");
+        assert!(status.dat_file_size > before.0.dat_file_size);
+        assert!(footprint > before.1);
+    }
+
+    /// A volume nothing has read yet has no status to report but its own, so
+    /// the first read waits for the write in progress.
+    #[test]
+    fn test_first_status_read_waits_for_the_volume() {
+        let tmp = TempDir::new().unwrap();
+        let v = Arc::new(make_test_volume(tmp.path().to_str().unwrap()));
+
+        let io = v.io_write_for_test();
+        let reported = read_status_on_a_thread(&v);
+        let waited = reported.recv_timeout(Duration::from_millis(100)).is_err();
+        drop(io);
+        assert!(waited, "the first status read did not wait");
+        let (status, footprint) = reported
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first status read never finished");
+        assert_eq!(status.file_count, 0);
+        assert!(status.dat_file_size >= SUPER_BLOCK_SIZE as u64);
+        assert!(footprint >= status.dat_file_size);
+    }
+
+    /// A closed volume is not reported from what was read before it closed.
+    #[test]
+    fn test_closed_volume_is_not_reported_from_an_earlier_read() {
+        let tmp = TempDir::new().unwrap();
+        let v = Arc::new(make_test_volume(tmp.path().to_str().unwrap()));
+        v.write_needle(&mut status_test_needle(1), true, false)
+            .unwrap();
+        assert_eq!(v.collect_status().file_count, 1);
+        v.close();
+
+        // Held, the closed volume is waited for, not reported as last read.
+        let io = v.io_write_for_test();
+        let reported = read_status_on_a_thread(&v);
+        let waited = reported.recv_timeout(Duration::from_millis(100)).is_err();
+        drop(io);
+        assert!(
+            waited,
+            "the closed volume was reported from an earlier read"
+        );
+        let (status, footprint) = reported
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the status read never finished");
+        assert_eq!(status, VolumeStatus::default());
+        assert_eq!(footprint, 0);
+
+        // Nor once that read found it closed.
+        let io = v.io_write_for_test();
+        let reported = read_status_on_a_thread(&v);
+        let waited = reported.recv_timeout(Duration::from_millis(100)).is_err();
+        drop(io);
+        assert!(
+            waited,
+            "the closed volume was reported from an earlier read"
+        );
+        assert!(reported.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 
     #[test]
