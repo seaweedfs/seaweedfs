@@ -3303,13 +3303,13 @@ impl VolumeServer for VolumeGrpcService {
                 })?;
         }
 
-        // Check volume exists
-        {
+        let instance = {
             let store = self.state.store.read().unwrap();
-            store.find_volume(vid).ok_or_else(|| {
+            let (_, vol) = store.find_volume(vid).ok_or_else(|| {
                 Status::not_found(format!("receiver not found volume id {}", vid))
             })?;
-        }
+            vol.instance()
+        };
 
         // Parse source address and connect
         let source = &req.source_volume_server;
@@ -3421,7 +3421,14 @@ impl VolumeServer for VolumeGrpcService {
                 let store = state.store.read().unwrap();
                 store.writable_volume(vid)
             };
-            vol.and_then(|vol| write_tailed_needle(&vol, &mut n, &mut empty_writes))
+            let vol = vol.map_err(|e| Status::internal(format!("write needle: {}", e)))?;
+            if !vol.is_instance(&instance) {
+                return Err(Status::internal(format!(
+                    "volume {} was replaced during the tail",
+                    vid
+                )));
+            }
+            write_tailed_needle(&vol, &mut n, &mut empty_writes)
                 .map_err(|e| Status::internal(format!("write needle: {}", e)))?;
         }
 
@@ -13197,6 +13204,56 @@ mod tests {
             };
             assert!(dest_vol.read_needle(&mut n).is_ok(), "key {id}");
         }
+    }
+
+    /// Go's TestTailFailsWhenTargetChanges.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tail_fails_when_the_target_is_replaced() {
+        let vid = VolumeId(1);
+        let volume_of = |state: &VolumeServerState| {
+            let store = state.store.read().unwrap();
+            store.find_volume(vid).unwrap().1
+        };
+        let (source_service, _source_tmp) = make_local_service_with_volume("", None);
+        let source_vol = volume_of(&source_service.state);
+        let write = |id: u64| {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(7),
+                ..Needle::default()
+            };
+            source_vol.write_needle(&mut n, true, false).unwrap();
+        };
+        write(1);
+        let (port, _shutdown) = serve_source(source_service).await;
+
+        let (dest_service, _dest_tmp) = make_local_service_with_volume("", None);
+        let replace = async {
+            let mut n = Needle {
+                id: NeedleId(1),
+                ..Needle::default()
+            };
+            while volume_of(&dest_service.state).read_needle(&mut n).is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            {
+                let mut store = dest_service.state.store.write().unwrap();
+                store.unmount_volume(vid).unwrap();
+                store.mount_volume(vid, "", DiskType::HardDrive).unwrap();
+            }
+            write(2);
+        };
+        let tail = dest_service.volume_tail_receiver(Request::new(
+            volume_server_pb::VolumeTailReceiverRequest {
+                volume_id: vid.0,
+                since_ns: 0,
+                idle_timeout_seconds: 3,
+                source_volume_server: format!("127.0.0.1:1.{}", port),
+            },
+        ));
+        let (tail, ()) = tokio::join!(tail, replace);
+        let err = tail.unwrap_err();
+        assert!(err.message().contains("was replaced"), "{err}");
     }
 
     // A pass that meets a vacuum's file swap has not looked at any record, so
