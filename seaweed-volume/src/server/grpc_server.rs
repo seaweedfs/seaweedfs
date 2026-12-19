@@ -6621,7 +6621,10 @@ impl CopyDestination {
             }
             let backup = replaced_backup_path(&path)?;
             if shared_vif.as_deref() == Some(path.as_str()) {
-                std::fs::copy(p, &backup)?;
+                if let Err(e) = std::fs::copy(p, &backup) {
+                    let _ = std::fs::remove_file(&backup);
+                    return Err(e);
+                }
             } else {
                 std::fs::rename(p, &backup)?;
             }
@@ -12263,6 +12266,45 @@ mod tests {
                 "the displaced {ext} was not restored"
             );
         }
+    }
+
+    // /proc/self/mem opens but cannot be read at offset 0, so the copy fails
+    // with the backup already created.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_failed_shared_vif_backup_leaves_no_partial() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("1").to_str().unwrap().to_string();
+        std::os::unix::fs::symlink("/proc/self/mem", format!("{base}.vif")).unwrap();
+        std::fs::write(format!("{base}.ecx"), b"ec-index").unwrap();
+        let copying = tmp.path().join("copying");
+        std::fs::create_dir(&copying).unwrap();
+        std::fs::write(copying.join("replaced_1.vif"), b"earlier").unwrap();
+
+        let mut dest = CopyDestination {
+            data_base_name: base.clone(),
+            idx_base_name: base.clone(),
+            disk_type: DiskType::HardDrive,
+            has_remote_dat: false,
+            loc_idx: 0,
+            reserved_space: std::sync::atomic::AtomicU64::new(0),
+            displaced_files: Vec::new(),
+            replaced_access: None,
+        };
+        dest.displace_existing_files().unwrap_err();
+        dest.restore_displaced_files();
+
+        let backups: Vec<_> = std::fs::read_dir(&copying)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(backups, ["replaced_1.vif"], "only the earlier backup stays");
+        assert!(
+            std::path::Path::new(&format!("{base}.vif"))
+                .symlink_metadata()
+                .is_ok(),
+            "the EC volume keeps its .vif"
+        );
     }
 
     // A .vif shared with a sealed .ecx stays in place for the EC volume, but
