@@ -143,7 +143,7 @@ func TestServiceAccountBoundaryIsNotAdmin(t *testing.T) {
 		for _, tc := range []struct {
 			boundary []string
 			allowed  bool
-		}{{nil, true}, {[]string{"Admin"}, true}, {[]string{"s3tables:ListNamespaces"}, false}} {
+		}{{nil, true}, {[]string{"Admin"}, true}, {[]string{"s3tables:ListNamespaces"}, false}, {[]string{"s3tables:*"}, false}} {
 			code, body := serveAs(t, fs, &serviceAccountIdentity{Name: "root", Account: admin, Actions: []string{"Admin"}, permissionBoundary: tc.boundary}, "ListNamespaces", request)
 			assert.Equal(t, tc.allowed, code == http.StatusOK, "%v: %d %s", tc.boundary, code, body)
 		}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -386,12 +387,13 @@ func identityPolicyDenies(operation, resourceARN string, ctx *PolicyContext) boo
 // transports carry no action list, while an identified caller always has one
 // — possibly empty — and holds the bypass only when the identity administers
 // the operation's service: a principal that merely normalizes to the admin
-// id does not bypass policy denies.
+// id does not bypass policy denies. A restricted key needs Admin itself in its
+// boundary; a service wildcard there only grants operations.
 func adminCaller(operation string, ctx *PolicyContext) bool {
 	if ctx == nil {
 		return true
 	}
-	if len(ctx.ActionBoundary) > 0 && !hasAdminActionFor(operation, ctx.ActionBoundary) {
+	if len(ctx.ActionBoundary) > 0 && !slices.Contains(ctx.ActionBoundary, s3_constants.ACTION_ADMIN) {
 		return false
 	}
 	return ctx.IdentityActions == nil || hasAdminActionFor(operation, ctx.IdentityActions)
