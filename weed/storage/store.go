@@ -1237,6 +1237,9 @@ func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad bool,
 		if found := location.LoadVolume(uint32(diskId), i, s.NeedleMapKind, collection, ownLoad, prepare...); found == true {
 			glog.V(0).Infof("mount volume %d", i)
 			v := s.findVolume(i)
+			if v == nil {
+				return fmt.Errorf("volume %d was deleted while it was being mounted", i)
+			}
 			v.diskId = uint32(diskId) // Set disk ID when mounting
 			for _, validator := range validators {
 				if validator == nil {
