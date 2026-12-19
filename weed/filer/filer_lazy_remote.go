@@ -41,7 +41,7 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 		return nil, nil
 	}
 
-	if f.RemoteStorage == nil {
+	if f.RemoteStorage == nil || f.DisableRemoteLazyFetch {
 		return nil, nil
 	}
 
@@ -179,7 +179,7 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 // FetchMissingRemoteParents fetches p's missing parents from the remote mount
 // holding p, if any.
 func (f *Filer) FetchMissingRemoteParents(ctx context.Context, p util.FullPath) {
-	if f.RemoteStorage == nil {
+	if f.RemoteStorage == nil || f.DisableRemoteLazyFetch {
 		return
 	}
 	if mountDir, remoteLoc := f.RemoteStorage.FindMountDirectory(p); remoteLoc != nil {

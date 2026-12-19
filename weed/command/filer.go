@@ -80,6 +80,9 @@ func filerPortsBesideS3() []int {
 // assignBatchUsage documents -assignBatch, shared by weed filer, server and mini.
 const assignBatchUsage = "hand out upload file ids from batches drawn from the master, so uploads continue through a master leader change; false asks the master for every upload"
 
+// remoteLazyFetchUsage documents the flag shared by filer, server and mini.
+const remoteLazyFetchUsage = "on a lookup that misses under a remote mount, stat the object on the remote and import it; every such miss costs one remote request. false also turns off a mount's lazy directory listing (-listingCacheTTL) and suits a filer that is the only writer of its remotes: do not use it with remote.mount -metadataStrategy=lazy or -listingCacheTTL, whose metadata arrives this way. Entries already known keep reading their content from the remote either way"
+
 // allowUntrustedRemoteEndpointsUsage documents the flag shared by the filer and
 // S3 gateway, whose remote-mount read paths dial the mounted endpoint directly.
 const allowUntrustedRemoteEndpointsUsage = "if true, a read of a remote-only entry accepts arbitrary remote S3 endpoints including loopback / link-local hosts. Default rejects internal / metadata endpoints."
@@ -156,6 +159,7 @@ type FilerOptions struct {
 	digest                    *string
 
 	allowUntrustedRemoteEndpoints *bool
+	remoteLazyFetch               *bool
 	remoteCacheEvictThreshold     *float64
 	assignBatch                   *bool
 	// shutdownCtx, when non-nil, tells startFiler to gracefully shut down its
@@ -214,6 +218,7 @@ func init() {
 	f.tusMaxSizeMB = cmdFiler.Flag.Int("tusMaxSizeMB", 5*1024, "maximum TUS upload size in MB")
 	f.tusSessionExpiry = cmdFiler.Flag.Duration("tusSessionExpiry", 24*time.Hour, "incomplete TUS upload sessions are cleaned up after this duration, e.g. \"48h\", \"7h30m\"")
 	f.allowUntrustedRemoteEndpoints = cmdFiler.Flag.Bool("allowUntrustedRemoteEndpoints", false, allowUntrustedRemoteEndpointsUsage)
+	f.remoteLazyFetch = cmdFiler.Flag.Bool("remoteLazyFetch", true, remoteLazyFetchUsage)
 	f.remoteCacheEvictThreshold = cmdFiler.Flag.Float64("remoteCacheEvictThreshold", 0.9, "evict remote-cached objects (oldest first) when any volume disk exceeds this usage fraction; 0 disables")
 	f.digest = cmdFiler.Flag.String("digest", "", filerDigestUsage)
 	f.assignBatch = cmdFiler.Flag.Bool("assignBatch", true, assignBatchUsage)
@@ -537,6 +542,7 @@ func (fo *FilerOptions) startFiler() {
 		CredentialManager:          credentialManager,
 
 		AllowUntrustedRemoteEndpoints: *fo.allowUntrustedRemoteEndpoints,
+		DisableRemoteLazyFetch:        !*fo.remoteLazyFetch,
 		RemoteCacheEvictThreshold:     *fo.remoteCacheEvictThreshold,
 		AssignBatch:                   *fo.assignBatch,
 	})
