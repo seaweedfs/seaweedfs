@@ -6384,7 +6384,7 @@ fn keep_existing_replica(
 ) -> Status {
     let Some(collection) = unmount_closed_replica(store, vid) else {
         for (link, _) in links {
-            let _ = std::fs::remove_file(link);
+            remove_replaced_backup(std::path::Path::new(link));
         }
         if let Some((_, vol)) = store.find_volume(vid) {
             vol.resume_writes();
@@ -6443,7 +6443,7 @@ fn put_files_back(
         let file = if restored { path } else { backup };
         if at_path && (!incomplete.contains(&volume_of(path)) || is_local_vif(file, path)) {
             if !restored {
-                let _ = std::fs::remove_file(backup);
+                remove_replaced_backup(std::path::Path::new(backup));
             }
             return false;
         }

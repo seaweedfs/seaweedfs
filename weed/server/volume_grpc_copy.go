@@ -483,14 +483,12 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 				}
 			}
 			for _, link := range replacedLinks {
-				os.Remove(link)
+				removeReplacedBackup(link)
 			}
 			vs.store.ReleaseFreeLocation(copyLocation, copyReservedSpace)
 		} else {
 			for _, link := range replacedLinks {
-				if rmErr := os.Remove(link); rmErr != nil {
-					glog.Warningf("remove backup %s: %v", link, rmErr)
-				}
+				removeReplacedBackup(link)
 			}
 			// Backups that earlier failed copies of this volume kept are
 			// obsolete too, on whichever disk they are.
@@ -597,7 +595,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 				// Refused before any file went: the replica stays open.
 				vs.store.ResumeVolumeWrites(replaced)
 				for _, link := range replacedLinks {
-					os.Remove(link)
+					removeReplacedBackup(link)
 				}
 				replacedLinks = nil
 				return err
@@ -775,11 +773,17 @@ func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete 
 	}
 	if !complete {
 		for _, link := range links {
-			os.Remove(link)
+			removeReplacedBackup(link)
 		}
 		return nil, false
 	}
 	return links, true
+}
+
+func removeReplacedBackup(link string) {
+	if err := os.Remove(link); err != nil {
+		glog.Warningf("remove backup %s: %v", link, err)
+	}
 }
 
 // restoreReplacedVolumeFiles puts linkReplacedVolumeFiles' links back at
@@ -826,7 +830,7 @@ func restoreReplacedVolumeFiles(links []string) (unrestored, inPlace []string) {
 				unrestored = append(unrestored, link)
 			}
 		case isSameFile(link, base) && (!incomplete || isLocalVif(link, base)):
-			os.Remove(link)
+			removeReplacedBackup(link)
 		default:
 			unrestored = append(unrestored, link)
 			if err = os.Remove(base); os.IsNotExist(err) {
