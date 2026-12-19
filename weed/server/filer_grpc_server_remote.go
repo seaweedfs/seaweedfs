@@ -154,6 +154,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	if maxChunkSize < chunkSize {
 		maxChunkSize = chunkSize
 	}
+	maxChunkSize = min(maxChunkSize, needle.MaxNeedleDataSize)
 	targetChunks := int64(32)
 	if entry.Remote.RemoteSize/targetChunks > chunkSize {
 		chunkSize = entry.Remote.RemoteSize / targetChunks
@@ -161,9 +162,10 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 			chunkSize = maxChunkSize
 		}
 	}
-	// final safety check: ensure no more than 1000 chunks
+	// final safety check: no more than 1000 chunks, unless a needle cannot hold
+	// a thousandth of the object
 	if (entry.Remote.RemoteSize+chunkSize-1)/chunkSize > 1000 {
-		chunkSize = (entry.Remote.RemoteSize + 999) / 1000
+		chunkSize = min((entry.Remote.RemoteSize+999)/1000, needle.MaxNeedleDataSize)
 	}
 
 	// Now that chunkSize is known, hint it to the master so per-chunk

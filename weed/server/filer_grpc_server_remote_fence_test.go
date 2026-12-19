@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -167,4 +169,59 @@ func TestCacheRemoteObjectFenceCoversReimport(t *testing.T) {
 	delivered := fs.filer.LocalMetaLogBuffer.LastTsNs.Load()
 	require.Greater(t, delivered, before, "re-import logged no event")
 	require.GreaterOrEqual(t, resp.LogTsNs, delivered, "fence below the re-import event it reflects")
+}
+
+// remoteCacheVolumeRanges records the ranges the filer asks for.
+type remoteCacheVolumeRanges struct {
+	remoteCacheVolume
+	mu    sync.Mutex
+	sizes map[int64]int64
+}
+
+func (v *remoteCacheVolumeRanges) FetchAndWriteNeedle(ctx context.Context, req *volume_server_pb.FetchAndWriteNeedleRequest) (*volume_server_pb.FetchAndWriteNeedleResponse, error) {
+	v.mu.Lock()
+	v.sizes[req.Offset] = req.Size
+	v.mu.Unlock()
+	return v.remoteCacheVolume.FetchAndWriteNeedle(ctx, req)
+}
+
+// Every chunk of a cached remote object must fit in a needle, however large
+// -maxMB or the object is.
+func TestCacheRemoteObjectChunksFitInANeedle(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		maxMB      int
+		remoteSize int64
+		chunks     int
+	}{
+		{name: "maxMB over the limit", maxMB: 2048, remoteSize: 32 * (needle.MaxNeedleDataSize + 1), chunks: 33},
+		{name: "a thousandth over the limit", maxMB: 4, remoteSize: 1000*needle.MaxNeedleDataSize + 1, chunks: 1001},
+		{name: "a thousandth at the limit", maxMB: 4, remoteSize: 1000 * needle.MaxNeedleDataSize, chunks: 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, store, _ := newRemoteMountTestServer(t)
+			fs.option.MaxMB = tc.maxMB
+			volume := &remoteCacheVolumeRanges{sizes: make(map[int64]int64)}
+			startRemoteCacheCluster(t, fs, volume)
+
+			obj := remoteOnlyFileEntry("/buckets/b/obj.bin")
+			obj.Remote.RemoteSize = tc.remoteSize
+			store.entries[string(obj.FullPath)] = obj
+
+			resp, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+				Directory: "/buckets/b", Name: "obj.bin",
+			})
+			require.NoError(t, err)
+			require.Len(t, resp.GetEntry().GetChunks(), tc.chunks)
+
+			var next int64
+			for _, chunk := range resp.GetEntry().GetChunks() {
+				require.Equal(t, next, chunk.Offset)
+				require.LessOrEqual(t, chunk.Size, uint64(needle.MaxNeedleDataSize))
+				require.Equal(t, int64(chunk.Size), volume.sizes[chunk.Offset])
+				next += int64(chunk.Size)
+			}
+			require.Equal(t, tc.remoteSize, next)
+		})
+	}
 }

@@ -1357,6 +1357,10 @@ func (vs *VolumeServer) VolumeEcShardsUnmount(ctx context.Context, req *volume_s
 
 func (vs *VolumeServer) VolumeEcShardRead(req *volume_server_pb.VolumeEcShardReadRequest, stream volume_server_pb.VolumeServer_VolumeEcShardReadServer) error {
 
+	if req.Size < 0 {
+		return status.Errorf(codes.InvalidArgument, "invalid read size %d", req.Size)
+	}
+
 	// Resolve the shard together with the EcVolume on the disk that owns it,
 	// rather than a first-match volume on a sibling disk: on a multi-disk server
 	// those can belong to different encode generations, and the guard must
