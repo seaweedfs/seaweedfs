@@ -141,6 +141,34 @@ func TestWebDavCopyCollectionReadFailureStoresNoPartialFile(t *testing.T) {
 	assert.NotContains(t, fake.entries, "/buckets/b/new/src.bin")
 }
 
+// competingWriterFiler has another client store a file in the collection new
+// as soon as it exists
+type competingWriterFiler struct{ storingCopyFiler }
+
+func (f competingWriterFiler) CreateEntry(ctx context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	resp, err := f.storingCopyFiler.CreateEntry(ctx, req)
+	if req.Entry.Name == "new" {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.entries["/buckets/b/new/src.bin"] = &filer_pb.Entry{Name: "src.bin", Content: []byte("other"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}}
+	}
+	return resp, err
+}
+
+// A file that turns up in the destination during a collection COPY is also
+// kept until the one replacing it has been read.
+func TestWebDavCopyCollectionReadFailureKeepsCompetingFile(t *testing.T) {
+	fs, fake := newCopyFS(t)
+	fake.entries["/buckets/b/dir"] = &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
+	fake.entries["/buckets/b/dir/src.bin"] = fake.entries["/buckets/b/src.bin"]
+	fs.option.Filer = startFakeWebDavFiler(t, competingWriterFiler{storingCopyFiler{storingFiler{fake}}})
+	rec := serveDav(davHandler(fs), "COPY", "/buckets/b/dir", map[string]string{"Destination": "http://x/buckets/b/new"})
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	deletes, _, creates := fake.counts()
+	assert.Zero(t, deletes, "competing file removed")
+	assert.Equal(t, 1, creates, "only the collection is created")
+}
+
 // The create at Close decides against what is at the path by then: it keeps a
 // COPY's "Overwrite: F", and refuses a file that came under Object Lock.
 func TestWebDavCopyCreateConditions(t *testing.T) {

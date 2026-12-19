@@ -240,16 +240,15 @@ type deferredDeleteFS struct {
 }
 
 func (f deferredDeleteFS) RemoveAll(ctx context.Context, name string) error {
-	if strings.TrimRight(name, "/") == strings.TrimRight(f.dst, "/") {
-		outcome, ok := ctx.Value(putOutcomeKey{}).(*putOutcome)
-		if !ok || !outcome.copying {
-			return nil
-		}
+	if outcome, ok := ctx.Value(putOutcomeKey{}).(*putOutcome); ok && outcome.copying {
+		// name is the destination, or a path under it in a collection COPY
 		if !outcome.sourceIsDir {
 			if fi, err := f.FileSystem.Stat(ctx, name); err != nil || !fi.IsDir() {
 				return err
 			}
 		}
+	} else if strings.TrimRight(name, "/") == strings.TrimRight(f.dst, "/") {
+		return nil
 	}
 	return f.FileSystem.RemoveAll(ctx, name)
 }
