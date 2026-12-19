@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"slices"
@@ -143,6 +144,37 @@ func TestSearchTail(t *testing.T) {
 	write(7)
 	expect("only what was there at the search", scan, 6)
 	expect("a write during the pass", search(since, &position), 7)
+}
+
+// A .dat cut at a record boundary reads like one that ends there.
+func TestTailScanFailsOnShortDat(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.Version3, 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	for id := uint64(1); id <= 2; id++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+			t.Fatalf("write needle %d: %v", id, err)
+		}
+	}
+	scan, err := v.SearchTail(0, &TailPosition{})
+	if err != nil {
+		t.Fatalf("search: %v", err)
+	}
+	nv, _ := v.nm.Get(2)
+	if err := os.Truncate(v.FileName(".dat"), nv.Offset.ToActualOffset()); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	visited := 0
+	err = scan.Visit(func() error { return nil }, func(*needle.Needle, []byte, []byte) error {
+		visited++
+		return nil
+	})
+	if visited != 1 || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("visited %d records, err %v, want 1 and an unexpected EOF", visited, err)
+	}
 }
 
 func isFileExist(path string) (bool, error) {

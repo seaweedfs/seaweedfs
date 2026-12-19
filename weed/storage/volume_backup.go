@@ -576,7 +576,14 @@ func (scan TailScan) Visit(proceed func() error, visit func(n *needle.Needle, ne
 	if scan.start >= scan.stop {
 		return nil
 	}
-	return ScanVolumeFileFrom(scan.version, scan.datBackend, scan.start, &tailScanner{TailScan: scan, proceed: proceed, visit: visit})
+	scanner := &tailScanner{TailScan: scan, proceed: proceed, visit: visit, end: scan.start}
+	if err := ScanVolumeFileFrom(scan.version, scan.datBackend, scan.start, scanner); err != nil {
+		return err
+	}
+	if scanner.end < scan.stop {
+		return fmt.Errorf("%s ends at offset %d before %d: %w", scan.datBackend.Name(), scanner.end, scan.stop, io.ErrUnexpectedEOF)
+	}
+	return nil
 }
 
 // IsReplaced tells whether the volume has another .dat open than scan reads. A
@@ -591,6 +598,7 @@ type tailScanner struct {
 	TailScan
 	proceed func() error
 	visit   func(n *needle.Needle, needleHeader, needleBody []byte) error
+	end     int64 // of the last record visited
 }
 
 func (scanner *tailScanner) VisitSuperBlock(super_block.SuperBlock) error {
@@ -605,6 +613,7 @@ func (scanner *tailScanner) VisitNeedle(n *needle.Needle, offset int64, needleHe
 	if offset >= scanner.stop {
 		return io.EOF
 	}
+	scanner.end = offset + NeedleHeaderSize + needle.NeedleBodyLength(n.Size, scanner.version)
 	if err := scanner.proceed(); err != nil {
 		return err
 	}
