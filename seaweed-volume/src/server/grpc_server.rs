@@ -14061,6 +14061,7 @@ mod tests {
 
     // The copy may pick a disk that keeps its index beside the data, unlike the
     // disk of the replica.
+    #[cfg(unix)]
     #[test]
     fn test_restore_keeps_a_replica_without_its_separate_index_away() {
         let vid = VolumeId(1);
