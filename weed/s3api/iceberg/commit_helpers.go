@@ -64,9 +64,10 @@ func (s *Server) stageOwnedMetadata(ctx context.Context, metadataBucket, metadat
 // path can be reused once this request's file is gone — the table dropped and
 // its directory purged, then a new create staging the same v1.metadata.json —
 // so the delete goes through only while the entry still carries this
-// request's token, and a replacement is left alone.
+// request's token, and a replacement is left alone. A client that disconnected
+// does not stop it.
 func (s *Server) discardStagedMetadata(ctx context.Context, metadataBucket, metadataPath, metadataFileName, metadataLocation, token string) {
-	err := s.deleteStagedMetadataFile(ctx, metadataBucket, metadataPath, metadataFileName, token)
+	err := s.deleteStagedMetadataFile(context.WithoutCancel(ctx), metadataBucket, metadataPath, metadataFileName, token)
 	if errors.Is(err, errStagedFileReplaced) {
 		glog.V(1).Infof("Iceberg: keeping metadata file %s, it is no longer the one this request staged: %v", metadataLocation, err)
 		return

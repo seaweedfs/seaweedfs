@@ -451,7 +451,7 @@ func (s *Server) registerCreateTable(ctx context.Context, plan *createTablePlan,
 			if strings.HasSuffix(metadataPath, plan.tablePath) {
 				// The name went to another table before this request wrote a
 				// record, so nothing names the directory the server picked.
-				if cleanupErr := s.cleanupStaleTableLocation(ctx, metadataBucket, metadataPath, nil); cleanupErr != nil {
+				if cleanupErr := s.cleanupStaleTableLocation(context.WithoutCancel(ctx), metadataBucket, metadataPath, nil); cleanupErr != nil {
 					glog.V(1).Infof("Iceberg: CreateTable cleanup %s: %v", metadataPath, cleanupErr)
 				}
 			}

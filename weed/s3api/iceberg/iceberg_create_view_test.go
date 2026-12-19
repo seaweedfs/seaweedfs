@@ -74,7 +74,10 @@ func (m *memFiler) CreateEntry(_ context.Context, in *filer_pb.CreateEntryReques
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
-func (m *memFiler) DeleteEntry(_ context.Context, in *filer_pb.DeleteEntryRequest, _ ...grpc.CallOption) (*filer_pb.DeleteEntryResponse, error) {
+func (m *memFiler) DeleteEntry(ctx context.Context, in *filer_pb.DeleteEntryRequest, _ ...grpc.CallOption) (*filer_pb.DeleteEntryResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	prefix := path.Join(in.Directory, in.Name)
 	if entry, ok := m.entries[prefix]; ok {
 		for key, want := range in.ExpectedExtended {
@@ -388,5 +391,29 @@ func TestCreateViewRefusedCallerWritesNothing(t *testing.T) {
 	}
 	if len(fc.entries) != before {
 		t.Fatalf("entries = %d, want %d", len(fc.entries), before)
+	}
+}
+
+// A losing create removes its metadata file even when its client is gone.
+func TestCreateViewThatLosesTheRaceCleansUpAfterADisconnect(t *testing.T) {
+	const bucket = "warehouse"
+	fc := newMemFiler()
+	seedNamespace(fc, bucket, "ns", s3_constants.AccountAdminId)
+	r := newCreateViewRequest(t, "ns", "v", "SELECT 1")
+	ctx, disconnect := context.WithCancel(r.Context())
+	var won createdResult
+	s := NewServer(&metadataWriteFiler{fc, func() error {
+		first := httptest.NewRecorder()
+		NewServer(fc, nil).handleCreateView(first, newCreateViewRequest(t, "ns", "v", "SELECT 2"))
+		won = decodeCreated(t, first)
+		disconnect()
+		return nil
+	}}, nil)
+
+	s.handleCreateView(httptest.NewRecorder(), r.WithContext(ctx))
+	for p := range fc.entries {
+		if strings.HasSuffix(p, ".metadata.json") && p != path.Join(s3tables.TablesPath, strings.TrimPrefix(won.MetadataLocation, "s3://")) {
+			t.Errorf("losing create left %s", p)
+		}
 	}
 }
