@@ -4392,6 +4392,13 @@ impl Volume {
         );
     }
 
+    /// `mark_io_unavailable` for callers outside the volume's locks.
+    pub(crate) fn mark_unavailable(&self, reason: String) {
+        let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _guard = self.data_file_access_control.write_lock();
+        self.mark_io_unavailable(reason);
+    }
+
     fn persist_unavailable(&self, reason: &str) -> io::Result<()> {
         let marker = self.file_name(".unavailable");
         let mut f = OpenOptions::new()

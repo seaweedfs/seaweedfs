@@ -257,6 +257,14 @@ func TestVolumeCopyPutsReplicaBackWhenItsDeleteFails(t *testing.T) {
 		{"unavailable", func(_ *storage.Store, v *storage.Volume) error {
 			return os.WriteFile(v.FileName(".unavailable"), []byte("unverified"), 0644)
 		}, true, false},
+		{"unavailable in memory", func(_ *storage.Store, v *storage.Volume) error {
+			dir := filepath.Dir(v.FileName(".unavailable"))
+			if err := os.Chmod(dir, 0555); err != nil {
+				return err
+			}
+			v.MarkUnavailable("unverified")
+			return os.Chmod(dir, 0755)
+		}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			idxDir := t.TempDir()
@@ -304,9 +312,9 @@ func TestVolumeCopyPutsReplicaBackWhenItsDeleteFails(t *testing.T) {
 			}
 			read := &needle.Needle{Id: 11, Cookie: 0x3344}
 			_, err = targetStore.ReadVolumeNeedle(vid, read, nil, nil)
-			if tc.name == "unavailable" {
-				if err == nil {
-					t.Error("the unavailable replica served a read")
+			if strings.HasPrefix(tc.name, "unavailable") {
+				if err == nil || !strings.Contains(err.Error(), "unavailable: unverified") {
+					t.Errorf("the replica must stay unavailable for its own reason, read got: %v", err)
 				}
 			} else if err != nil || string(read.Data) != "replica" {
 				t.Errorf("read %q from the replica: %v", read.Data, err)

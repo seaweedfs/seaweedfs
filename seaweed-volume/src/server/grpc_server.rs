@@ -6209,19 +6209,17 @@ fn delete_replica_keep_remote(
 /// on a transient source outage (and, on retry, can lose the volume
 /// entirely), so this takes the source's status as proof. The caller holds
 /// the store write lock so the delete is atomic with the destination pick.
-/// Returns the links and the no-write flags that put the replica back if the
-/// copy fails.
-#[allow(clippy::type_complexity)]
+/// Returns the links and the access that put the replica back if the copy fails.
 fn delete_existing_replica(
     store: &mut crate::storage::store::Store,
     vid: VolumeId,
     _source: &SourceVolumeStatus,
-) -> Result<(Vec<(String, String)>, (bool, bool)), Status> {
+) -> Result<(Vec<(String, String)>, ReplicaAccess), Status> {
     let mut links = Vec::new();
-    let mut no_write = (false, false);
+    let mut access = ReplicaAccess::default();
     let linked = match store.find_volume(vid) {
         Some((_, vol)) => {
-            no_write = (vol.is_no_write_or_delete(), vol.is_no_write_can_delete());
+            access = ReplicaAccess::of(&vol);
             link_replaced_volume_files(&vol, &mut links)
         }
         None => Ok(()),
@@ -6239,25 +6237,54 @@ fn delete_existing_replica(
             })
         });
     match deleted {
-        Ok(()) => Ok((links, no_write)),
-        Err(e) => Err(keep_existing_replica(store, vid, &links, no_write, e)),
+        Ok(()) => Ok((links, access)),
+        Err(e) => Err(keep_existing_replica(store, vid, &links, access, e)),
     }
 }
 
-/// Mounts a replica whose files went back. A read-only mark that was not
-/// persisted is not in them, so the no-write flags are set again.
+/// The marks on a replica that its files do not hold if they were not
+/// persisted.
+#[derive(Default)]
+struct ReplicaAccess {
+    no_write_or_delete: bool,
+    no_write_can_delete: bool,
+    unavailable: Option<String>,
+}
+
+impl ReplicaAccess {
+    fn of(vol: &crate::storage::volume::Volume) -> Self {
+        Self {
+            no_write_or_delete: vol.is_no_write_or_delete(),
+            no_write_can_delete: vol.is_no_write_can_delete(),
+            unavailable: match vol.unavailable_error() {
+                Some(crate::storage::volume::VolumeError::Unavailable(reason)) => Some(reason),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// Mounts a replica whose files went back, and sets its marks again.
 fn remount_replaced_replica(
     store: &mut crate::storage::store::Store,
     vid: VolumeId,
     collection: &str,
-    (no_write_or_delete, no_write_can_delete): (bool, bool),
+    access: ReplicaAccess,
 ) -> Result<(), crate::storage::volume::VolumeError> {
     store.mount_volume_by_id(vid, Some(collection))?;
-    if !no_write_or_delete && !no_write_can_delete {
-        return Ok(());
-    }
     let marked = match store.find_volume(vid) {
-        Some((_, vol)) => vol.set_read_only_persist(!no_write_or_delete, false),
+        Some((_, vol)) => {
+            if let Some(reason) = access.unavailable
+                && vol.unavailable_error().is_none()
+            {
+                vol.mark_unavailable(reason);
+            }
+            if access.no_write_or_delete || access.no_write_can_delete {
+                vol.set_read_only_persist(!access.no_write_or_delete, false)
+            } else {
+                Ok(())
+            }
+        }
         None => Err(crate::storage::volume::VolumeError::NotFound),
     };
     if marked.is_err() {
@@ -6289,7 +6316,7 @@ fn keep_existing_replica(
     store: &mut crate::storage::store::Store,
     vid: VolumeId,
     links: &[(String, String)],
-    no_write: (bool, bool),
+    access: ReplicaAccess,
     err: Status,
 ) -> Status {
     let Some(collection) = unmount_closed_replica(store, vid) else {
@@ -6316,7 +6343,7 @@ fn keep_existing_replica(
     if !unrestored.is_empty() {
         return with_unrestored_files(err, &unrestored);
     }
-    match remount_replaced_replica(store, vid, &collection, no_write) {
+    match remount_replaced_replica(store, vid, &collection, access) {
         Ok(()) => err,
         Err(e) => with_remount_error(err, &e),
     }
@@ -6492,9 +6519,9 @@ struct CopyDestination {
     /// `copying/replaced_<name>` siblings so a failed copy can put an
     /// replica back the way it found it (Go's swap rollback).
     displaced_files: Vec<(String, String)>,
-    /// The no-write flags of the displaced replica if it was mounted, so a
-    /// failed copy mounts it again the way it was.
-    replaced_no_write: Option<(bool, bool)>,
+    /// The access of the displaced replica if it was mounted, so a failed
+    /// copy mounts it again the way it was.
+    replaced_access: Option<ReplicaAccess>,
 }
 
 impl CopyDestination {
@@ -6629,11 +6656,11 @@ impl CopyDestination {
             let backups: Vec<&str> = self.displaced_files.iter().map(|f| f.0.as_str()).collect();
             return with_unrestored_files(err, &backups);
         }
-        let Some(no_write) = self.replaced_no_write.take() else {
+        let Some(access) = self.replaced_access.take() else {
             return err;
         };
         let mounted =
-            remount_replaced_replica(&mut state.store.write().unwrap(), vid, coll, no_write);
+            remount_replaced_replica(&mut state.store.write().unwrap(), vid, coll, access);
         match mounted {
             Ok(()) => {
                 state.volume_state_notify.notify_one();
@@ -7197,7 +7224,7 @@ impl VolumeGrpcService {
         }
 
         let mut displaced_files = Vec::new();
-        let mut replaced_no_write = None;
+        let mut replaced_access = None;
         // Find a free disk location using Go's Store.ReserveFreeLocation
         // semantics; the slot of the replica being replaced counts as free.
         let ((data_base, idx_base, selected_disk_type), loc_idx) = {
@@ -7227,9 +7254,9 @@ impl VolumeGrpcService {
             );
             if had_existing_volume {
                 match delete_existing_replica(&mut store, vid, vol_info) {
-                    Ok((links, no_write)) => {
+                    Ok((links, access)) => {
                         displaced_files = links;
-                        replaced_no_write = Some(no_write);
+                        replaced_access = Some(access);
                     }
                     Err(e) => {
                         store.release_free_location(loc_idx, needed_space);
@@ -7256,7 +7283,7 @@ impl VolumeGrpcService {
             has_remote_dat,
             loc_idx,
             reserved_space: std::sync::atomic::AtomicU64::new(needed_space),
-            replaced_no_write,
+            replaced_access,
             displaced_files,
         })
     }
@@ -11984,7 +12011,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
-            replaced_no_write: None,
+            replaced_access: None,
         };
         dest.remove_partial_files().unwrap();
 
@@ -12016,7 +12043,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
-            replaced_no_write: None,
+            replaced_access: None,
         };
         dest.remove_partial_files().unwrap();
 
@@ -12061,7 +12088,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
-            replaced_no_write: None,
+            replaced_access: None,
         };
         dest.remove_partial_files().unwrap();
 
@@ -12105,7 +12132,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
-            replaced_no_write: None,
+            replaced_access: None,
         };
         dest.displace_existing_files().unwrap();
 
@@ -12160,7 +12187,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
-            replaced_no_write: None,
+            replaced_access: None,
         };
         dest.displace_existing_files().unwrap();
 
@@ -12201,7 +12228,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
-            replaced_no_write: None,
+            replaced_access: None,
         };
         dest.displace_existing_files().unwrap();
 
@@ -12240,7 +12267,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
-            replaced_no_write: None,
+            replaced_access: None,
         };
         dest.displace_existing_files().unwrap();
 
@@ -13258,6 +13285,7 @@ mod tests {
             ("read-only", (true, false)),
             ("can delete", (false, true)),
             ("unavailable", (true, false)),
+            ("unavailable in memory", (true, false)),
         ] {
             let (dest_service, _tmp) = make_local_service_with_volume("", None);
             let (store, data_tmp, idx_tmp) = make_split_dir_store();
@@ -13266,6 +13294,11 @@ mod tests {
                 "read-only" => vol.set_read_only_persist(false, false).unwrap(),
                 "can delete" => vol.set_read_only_persist(true, false).unwrap(),
                 "unavailable" => std::fs::write(vol.file_name(".unavailable"), mark).unwrap(),
+                "unavailable in memory" => {
+                    set_mode(data_tmp.path(), 0o555);
+                    vol.mark_unavailable(mark.to_string());
+                    set_mode(data_tmp.path(), 0o755);
+                }
                 _ => {}
             }
             drop(vol);
@@ -13299,8 +13332,12 @@ mod tests {
                 cookie: Cookie(0x3344),
                 ..Needle::default()
             };
-            if mark == "unavailable" {
-                vol.read_needle(&mut read).expect_err(mark);
+            if mark.starts_with("unavailable") {
+                let err = vol.read_needle(&mut read).expect_err(mark);
+                assert!(
+                    matches!(&err, crate::storage::volume::VolumeError::Unavailable(reason) if reason == mark),
+                    "{err:?}"
+                );
             } else {
                 vol.read_needle(&mut read).unwrap();
                 assert_eq!(read.data, b"replica");
@@ -13338,7 +13375,7 @@ mod tests {
             &mut store,
             vid,
             &links,
-            (false, false),
+            ReplicaAccess::default(),
             Status::internal("not deleted"),
         );
         set_mode(&copying, 0o755);
@@ -13376,7 +13413,7 @@ mod tests {
                 .await
                 .unwrap();
             let source = SourceVolumeStatus::fetch(&mut client, 1).await.unwrap();
-            let (links, no_write) = delete_existing_replica(&mut store, vid, &source).unwrap();
+            let (links, access) = delete_existing_replica(&mut store, vid, &source).unwrap();
             store
                 .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
                 .unwrap();
@@ -13405,7 +13442,7 @@ mod tests {
                     loc_idx: 0,
                     reserved_space: std::sync::atomic::AtomicU64::new(0),
                     displaced_files: links,
-                    replaced_no_write: Some(no_write),
+                    replaced_access: Some(access),
                 },
                 preallocate_size: 0,
                 tx,
@@ -13465,7 +13502,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: links,
-            replaced_no_write: Some((false, false)),
+            replaced_access: Some(ReplicaAccess::default()),
         };
         let mut restore = || {
             dest.restore_replaced_replica(
@@ -13544,7 +13581,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
-            replaced_no_write: None,
+            replaced_access: None,
         };
         let earlier = || std::fs::read(copying.join("replaced_1.dat")).unwrap();
         dest.displace_existing_files().unwrap();
@@ -13579,7 +13616,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
-            replaced_no_write: None,
+            replaced_access: None,
         };
         dest.displace_existing_files().unwrap();
         let copying = tmp.path().join("copying");

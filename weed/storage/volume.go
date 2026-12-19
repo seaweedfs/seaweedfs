@@ -703,11 +703,15 @@ func (v *Volume) reportedReadOnly() (readOnly, readOnlyCanDelete bool) {
 
 var errVolumeUnavailable = errors.New("volume unavailable")
 
-func (v *Volume) UnavailableError() error {
+// UnavailableReason is why the volume refuses all I/O, if it does.
+func (v *Volume) UnavailableReason() (reason string, unavailable bool) {
 	v.noWriteLock.RLock()
-	unavailable := v.ioUnavailable
-	reason := v.ioUnavailableError
-	v.noWriteLock.RUnlock()
+	defer v.noWriteLock.RUnlock()
+	return v.ioUnavailableError, v.ioUnavailable
+}
+
+func (v *Volume) UnavailableError() error {
+	reason, unavailable := v.UnavailableReason()
 	if !unavailable {
 		return nil
 	}
@@ -715,6 +719,15 @@ func (v *Volume) UnavailableError() error {
 		return fmt.Errorf("volume %d is unavailable: %w", v.Id, errVolumeUnavailable)
 	}
 	return fmt.Errorf("volume %d is unavailable: %s: %w", v.Id, reason, errVolumeUnavailable)
+}
+
+// MarkUnavailable is markIoUnavailable for callers outside the volume's locks.
+func (v *Volume) MarkUnavailable(reason string) {
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
+	v.dataFileAccessLock.Lock()
+	defer v.dataFileAccessLock.Unlock()
+	v.markIoUnavailable(errors.New(reason))
 }
 
 func (v *Volume) markIoUnavailable(err error) {
