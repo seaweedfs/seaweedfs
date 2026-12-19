@@ -878,7 +878,7 @@ func (scanner *VolumeFileScanner4Vacuum) VisitNeedle(n *needle.Needle, offset in
 		scanner.dropped[offset] = true
 		return nil
 	}
-	if ok && nv.Offset.ToActualOffset() == offset && nv.Size > 0 && nv.Size.IsValid() {
+	if isLiveIndexEntry(nv.Offset, nv.Size) {
 		if err := scanner.nm.Set(n.Id, ToOffset(scanner.newOffset), n.Size); err != nil {
 			return fmt.Errorf("cannot put needle: %s", err)
 		}
@@ -968,7 +968,7 @@ func (v *Volume) liveRecordsNotReached(scanner *VolumeFileScanner4Vacuum) ([]nee
 	defer indexFile.Close()
 	var records []needle_map.NeedleValue
 	err = idx2.WalkIndexFile(indexFile, 0, func(key NeedleId, offset Offset, size Size) error {
-		if nv, ok := v.nm.Get(key); ok && nv.Offset == offset && nv.Size > 0 && nv.Size.IsValid() && !scanner.reached(key, offset.ToActualOffset()) {
+		if nv, ok := v.nm.Get(key); ok && nv.Offset == offset && isLiveIndexEntry(nv.Offset, nv.Size) && !scanner.reached(key, offset.ToActualOffset()) {
 			records = append(records, *nv)
 		}
 		return nil
