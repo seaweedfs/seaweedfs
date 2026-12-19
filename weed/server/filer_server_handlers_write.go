@@ -192,20 +192,6 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 		return
 	}
 
-	wormEnforced, err := fs.wormEnforcedForEntry(ctx, src)
-	if err == nil && !wormEnforced && srcEntry.IsDirectory() {
-		wormEnforced, err = fs.wormEnforcedUnder(ctx, srcPath)
-	}
-	if err != nil {
-		writeJsonError(w, r, http.StatusInternalServerError, err)
-		return
-	} else if wormEnforced {
-		// you cannot move a worm file or directory
-		err = fmt.Errorf("cannot move write-once entry from '%s' to '%s': %s", src, dst, constants.ErrMsgOperationNotPermitted)
-		writeJsonError(w, r, http.StatusForbidden, err)
-		return
-	}
-
 	oldDir, oldName := srcPath.DirAndName()
 	newDir, newName := dstPath.DirAndName()
 	newName = util.Nvl(newName, oldName)
@@ -223,25 +209,32 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 	}
 
 	newPath := util.FullPath(newDir).Child(newName)
-	wormEnforced, err = fs.wormEnforcedForEntry(ctx, string(newPath))
-	if err != nil {
-		writeJsonError(w, r, http.StatusInternalServerError, err)
-		return
-	} else if wormEnforced {
-		err = fmt.Errorf("cannot move '%s' over write-once entry '%s': %s", src, newPath, constants.ErrMsgOperationNotPermitted)
-		writeJsonError(w, r, http.StatusForbidden, err)
-		return
-	}
-
-	_, err = fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+	failedStatus := http.StatusBadRequest
+	_, err = fs.atomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
 		OldDirectory: oldDir,
 		OldName:      oldName,
 		NewDirectory: newDir,
 		NewName:      newName,
+	}, false, func(ctx context.Context, oldEntry *filer.Entry) error {
+		wormEnforced, err := fs.wormEnforcedForEntry(ctx, src)
+		if err == nil && !wormEnforced && oldEntry.IsDirectory() {
+			wormEnforced, err = fs.wormEnforcedUnder(ctx, srcPath)
+		}
+		if err == nil && !wormEnforced {
+			wormEnforced, err = fs.wormEnforcedForEntry(ctx, string(newPath))
+		}
+		if err != nil {
+			failedStatus = http.StatusInternalServerError
+			return err
+		} else if wormEnforced {
+			failedStatus = http.StatusForbidden
+			return errors.New(constants.ErrMsgOperationNotPermitted)
+		}
+		return nil
 	})
 	if err != nil {
 		err = fmt.Errorf("failed to move entry from '%s' to '%s', err: %s", src, dst, err)
-		writeJsonError(w, r, http.StatusBadRequest, err)
+		writeJsonError(w, r, failedStatus, err)
 		return
 	}
 

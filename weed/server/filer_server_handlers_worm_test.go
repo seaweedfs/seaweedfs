@@ -155,6 +155,9 @@ func TestWriteOnceCheckRunsUnderThePathLocks(t *testing.T) {
 	}{
 		{name: "delete file", method: http.MethodDelete, target: locked},
 		{name: "delete directory", method: http.MethodDelete, target: "/b/keep?recursive=true"},
+		{name: "move file", method: http.MethodPost, target: "/out/moved?mv.from=" + locked},
+		{name: "move directory", method: http.MethodPost, target: "/out/moved?mv.from=/b/keep"},
+		{name: "move over file", method: http.MethodPost, target: locked + "?mv.from=/b/open.txt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, store := newWormTreeServer(t, time.Time{}, 0)
