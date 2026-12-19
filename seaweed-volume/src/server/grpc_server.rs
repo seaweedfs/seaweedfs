@@ -1643,23 +1643,20 @@ impl VolumeServer for VolumeGrpcService {
             // The master only asks servers that list a volume of the collection,
             // so the backups go first: a failure leaves the volumes for a retry
             // to find. A copy in flight may still put its backups back.
-            let mut in_flight = Ok(());
-            let removed = remove_replaced_backups(&store, |name| {
+            remove_replaced_backups(&store, |name| {
                 match crate::storage::disk_location::parse_collection_volume_id_pub(name) {
                     Some((coll, vid)) if coll == *collection => {
-                        let idle = refuse_during_copy(&self.state, vid);
-                        let obsolete = idle.is_ok();
-                        in_flight = std::mem::replace(&mut in_flight, Ok(())).and(idle);
-                        obsolete
+                        match refuse_during_copy(&self.state, vid) {
+                            Ok(()) => Ok(true),
+                            Err(_) => {
+                                Err(crate::storage::volume::VolumeError::BeingReplaced(vid))
+                            }
+                        }
                     }
-                    _ => false,
+                    _ => Ok(false),
                 }
-            });
-            in_flight?;
-            match removed {
-                Ok(()) => store.delete_collection(collection),
-                Err(e) => Err(e.into()),
-            }
+            })
+            .and_then(|()| store.delete_collection(collection))
         };
         // The delta the notify path derives is the only thing that tells the
         // master these slots came free: a heartbeat carries the whole list only
@@ -6567,11 +6564,13 @@ fn remove_replaced_backup(backup: &std::path::Path) {
 }
 
 /// Removes every backup of the volumes `obsolete` accepts, numbered ones
-/// included, and returns the first error.
+/// included, and returns the first error. Removes none if `obsolete` fails for
+/// one of them.
 fn remove_replaced_backups(
     store: &crate::storage::store::Store,
-    mut obsolete: impl FnMut(&str) -> bool,
-) -> std::io::Result<()> {
+    obsolete: impl Fn(&str) -> Result<bool, crate::storage::volume::VolumeError>,
+) -> Result<(), crate::storage::volume::VolumeError> {
+    let mut backups = Vec::new();
     let mut first_error = None;
     let mut failed = |path: &std::path::Path, e: std::io::Error| {
         if e.kind() != std::io::ErrorKind::NotFound {
@@ -6612,14 +6611,19 @@ fn remove_replaced_backups(
             {
                 name = base;
             }
-            if name.rsplit_once('.').is_some_and(|(v, _)| obsolete(v))
-                && let Err(e) = std::fs::remove_file(entry.path())
+            if let Some((volume_name, _)) = name.rsplit_once('.')
+                && obsolete(volume_name)?
             {
-                failed(&entry.path(), e);
+                backups.push(entry.path());
             }
         }
     }
-    first_error.map_or(Ok(()), Err)
+    for backup in backups {
+        if let Err(e) = std::fs::remove_file(&backup) {
+            failed(&backup, e);
+        }
+    }
+    first_error.map_or(Ok(()), |e| Err(e.into()))
 }
 
 /// The source's record counts before and after the copy decide whether the
@@ -6871,7 +6875,7 @@ impl CopyDestination {
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
-        if let Err(e) = remove_replaced_backups(store, |name| name == volume_name) {
+        if let Err(e) = remove_replaced_backups(store, |name| Ok(name == volume_name)) {
             tracing::warn!("remove earlier backups of volume {}: {}", volume_name, e);
         }
     }
@@ -13704,7 +13708,7 @@ mod tests {
         let copying = tmp.path().join("copying");
         std::fs::create_dir_all(&copying).unwrap();
         let others = ["replaced_2.dat", "replaced_c_d_2.dat"];
-        for name in ["replaced_c_2.dat", "replaced_c_2.idx.2"]
+        for name in ["replaced_c_2.dat", "replaced_c_2.idx.2", "replaced_c_4.dat"]
             .iter()
             .chain(&others)
         {
@@ -13724,6 +13728,7 @@ mod tests {
         let err = delete().await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
         assert!(mounted());
+        assert!(copying.join("replaced_c_4.dat").exists());
         drop(claim);
 
         // A directory cannot be removed as a backup.

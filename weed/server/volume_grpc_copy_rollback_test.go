@@ -181,7 +181,7 @@ func TestEarlierReplacedBackupStaysUntilACopyLands(t *testing.T) {
 		t.Fatal("linking the replica again failed")
 	}
 	locations := []*storage.DiskLocation{{Directory: dir, IdxDirectory: dir}}
-	if err := removeReplacedBackups(locations, func(volumeName string) bool { return volumeName == "1" }); err != nil {
+	if err := removeReplacedBackups(locations, func(volumeName string) (bool, error) { return volumeName == "1", nil }); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(copying)

@@ -494,7 +494,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			// Backups that earlier failed copies of this volume kept are
 			// obsolete too, on whichever disk they are.
 			volumeName := filepath.Base(dataBaseFileName)
-			if rmErr := removeReplacedBackups(vs.store.Locations, func(name string) bool { return name == volumeName }); rmErr != nil {
+			if rmErr := removeReplacedBackups(vs.store.Locations, func(name string) (bool, error) { return name == volumeName, nil }); rmErr != nil {
 				glog.Warningf("remove earlier backups of volume %s: %v", volumeName, rmErr)
 			}
 			vs.store.CommitFreeLocation(copyLocation, copyReservedSpace)
@@ -862,9 +862,10 @@ func replacedBaseOf(link string) string {
 }
 
 // removeReplacedBackups removes every backup of the volumes obsolete accepts,
-// numbered ones included.
-func removeReplacedBackups(locations []*storage.DiskLocation, obsolete func(volumeName string) bool) error {
+// numbered ones included, or none if obsolete fails for one of them.
+func removeReplacedBackups(locations []*storage.DiskLocation, obsolete func(volumeName string) (bool, error)) error {
 	var errs []error
+	var links []string
 	for _, location := range locations {
 		for _, dir := range []string{location.Directory, location.IdxDirectory} {
 			copyingDir := filepath.Join(dir, "copying")
@@ -878,13 +879,19 @@ func removeReplacedBackups(locations []*storage.DiskLocation, obsolete func(volu
 				}
 				link := filepath.Join(copyingDir, entry.Name())
 				base := filepath.Base(replacedBaseOf(link))
-				if !obsolete(strings.TrimSuffix(base, filepath.Ext(base))) {
-					continue
+				remove, err := obsolete(strings.TrimSuffix(base, filepath.Ext(base)))
+				if err != nil {
+					return err
 				}
-				if err := os.Remove(link); err != nil && !os.IsNotExist(err) {
-					errs = append(errs, err)
+				if remove {
+					links = append(links, link)
 				}
 			}
+		}
+	}
+	for _, link := range links {
+		if err := os.Remove(link); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
@@ -894,24 +901,22 @@ func removeReplacedBackups(locations []*storage.DiskLocation, obsolete func(volu
 // collection's volumes. It fails if a copy in flight may still put some back.
 // Callers hold replacedLock, so none can start to replace a volume meanwhile.
 func (vs *VolumeServer) removeCollectionBackups(collection string) error {
-	var inFlight error
-	err := removeReplacedBackups(vs.store.Locations, func(volumeName string) bool {
+	return removeReplacedBackups(vs.store.Locations, func(volumeName string) (bool, error) {
 		volumeCollection, id := "", volumeName
 		if i := strings.LastIndex(volumeName, "_"); i > 0 {
 			volumeCollection, id = volumeName[:i], volumeName[i+1:]
 		}
 		vid, err := needle.NewVolumeId(id)
 		if err != nil || volumeCollection != collection {
-			return false
+			return false, nil
 		}
 		release, copying := vs.volumeLoadGuard(vid)
 		release()
 		if copying {
-			inFlight = fmt.Errorf("volume %d is %w", vid, storage.ErrVolumeBeingReplaced)
+			return false, fmt.Errorf("volume %d is %w", vid, storage.ErrVolumeBeingReplaced)
 		}
-		return !copying
+		return true, nil
 	})
-	return errors.Join(inFlight, err)
 }
 
 // removeStaleIndexFiles drops the needle-map files a mount would trust over

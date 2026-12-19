@@ -770,7 +770,7 @@ func TestDeleteCollectionRemovesKeptBackups(t *testing.T) {
 		if err := os.MkdirAll(copying, 0755); err != nil {
 			t.Fatal(err)
 		}
-		for _, name := range append([]string{"replaced_c_53.dat", "replaced_c_53.idx.2"}, others...) {
+		for _, name := range append([]string{"replaced_c_52.dat", "replaced_c_53.dat", "replaced_c_53.idx.2"}, others...) {
 			if err := os.WriteFile(filepath.Join(copying, name), []byte("kept"), 0644); err != nil {
 				t.Fatal(err)
 			}
@@ -791,6 +791,11 @@ func TestDeleteCollectionRemovesKeptBackups(t *testing.T) {
 	guard.copying = true
 	expectDelete(codes.Unavailable)
 	guard.copying = false
+	for _, dir := range dirs {
+		if _, err := os.Stat(filepath.Join(dir, "copying", "replaced_c_52.dat")); err != nil {
+			t.Errorf("a refused delete removed a backup: %v", err)
+		}
+	}
 
 	// a directory with a file in it cannot be removed as a backup
 	stuck := filepath.Join(dirs[0], "copying", "replaced_c_54.dat")
