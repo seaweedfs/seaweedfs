@@ -8018,7 +8018,8 @@ fn check_copy_file_size(path: &str, expected: u64) -> Result<(), Status> {
     }
 }
 
-/// Find the last append timestamp from copied .idx and .dat files.
+/// The newest append time among the records the copied .idx names. The last row
+/// need not have it: a vacuum writes records in key order.
 /// Go returns (0, nil) for versions < Version3 since timestamps only exist in V3.
 fn find_last_append_at_ns(idx_path: &str, dat_path: &str, version: u32) -> Option<u64> {
     // Only Version3 has the append timestamp in the needle tail
@@ -8029,50 +8030,34 @@ fn find_last_append_at_ns(idx_path: &str, dat_path: &str, version: u32) -> Optio
 
     let mut idx_file = std::fs::File::open(idx_path).ok()?;
     let idx_size = idx_file.metadata().ok()?.len();
-    if idx_size == 0 || idx_size % (NEEDLE_MAP_ENTRY_SIZE as u64) != 0 {
+    if idx_size % (NEEDLE_MAP_ENTRY_SIZE as u64) != 0 {
         return None;
     }
 
-    // Read the last index entry
-    let mut buf = [0u8; NEEDLE_MAP_ENTRY_SIZE];
-    idx_file
-        .seek(SeekFrom::End(-(NEEDLE_MAP_ENTRY_SIZE as i64)))
-        .ok()?;
-    idx_file.read_exact(&mut buf).ok()?;
-
-    let (_key, offset, _size) = idx_entry_from_bytes(&buf);
-    if offset.is_zero() {
-        return None;
-    }
-
-    // Read needle header from .dat to get the append timestamp
     let mut dat_file = std::fs::File::open(dat_path).ok()?;
-    let actual_offset = offset.to_actual_offset();
+    let mut newest = 0;
+    crate::storage::idx::walk_index_file(&mut idx_file, 0, |_key, offset, _size| {
+        if offset.is_zero() {
+            return Ok(());
+        }
+        let actual_offset = offset.to_actual_offset() as u64;
+        dat_file.seek(SeekFrom::Start(actual_offset))?;
+        let mut header = [0u8; NEEDLE_HEADER_SIZE];
+        dat_file.read_exact(&mut header)?;
+        let (_cookie, _id, size) = Needle::parse_header(&header);
+        if size.0 < 0 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
 
-    // Skip to the needle at the given offset, read header to get size
-    dat_file.seek(SeekFrom::Start(actual_offset as u64)).ok()?;
-
-    // Read cookie (4) + id (8) + size (4) = 16 bytes header
-    let mut header = [0u8; 16];
-    dat_file.read_exact(&mut header).ok()?;
-    let needle_size = i32::from_be_bytes([header[12], header[13], header[14], header[15]]);
-    if needle_size < 0 {
-        return None;
-    }
-
-    // Seek to tail: offset + 16 (header) + size -> checksum (4) + timestamp (8)
-    // For delete needles (size == 0), the tail is right after the header.
-    let tail_offset = actual_offset as u64 + 16 + needle_size as u64;
-    dat_file.seek(SeekFrom::Start(tail_offset)).ok()?;
-
-    let mut tail = [0u8; 12]; // 4 bytes checksum + 8 bytes timestamp
-    dat_file.read_exact(&mut tail).ok()?;
-
-    // Timestamp is the last 8 bytes, big-endian
-    let ts = u64::from_be_bytes([
-        tail[4], tail[5], tail[6], tail[7], tail[8], tail[9], tail[10], tail[11],
-    ]);
-    if ts > 0 { Some(ts) } else { None }
+        let tail_offset = actual_offset + (NEEDLE_HEADER_SIZE + NEEDLE_CHECKSUM_SIZE) as u64;
+        dat_file.seek(SeekFrom::Start(tail_offset + size.0 as u64))?;
+        let mut append_at_ns = [0u8; TIMESTAMP_SIZE];
+        dat_file.read_exact(&mut append_at_ns)?;
+        newest = newest.max(u64::from_be_bytes(append_at_ns));
+        Ok(())
+    })
+    .ok()?;
+    (newest > 0).then_some(newest)
 }
 
 /// What one `volume_tail_sender` pass did.
@@ -13100,6 +13085,76 @@ mod tests {
 
         write_tailed_needle(&vol, &mut record(fresh, b"")).unwrap();
         assert!(matches!(read(fresh), Err(VolumeError::Deleted)));
+    }
+
+    /// Go's TestTailAfterCopyOfVacuumedVolume, with the rows of a vacuumed
+    /// volume sorted by key, so that the oldest record is the last row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tail_after_copy_of_vacuumed_volume() {
+        let (source_service, _source_tmp) = make_local_service_with_volume("", None);
+        let source = source_service.state.clone();
+        let source_vol = source
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1;
+        let write = |id: u64, data: &[u8]| {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(7),
+                data: data.to_vec(),
+                data_size: data.len() as u32,
+                ..Needle::default()
+            };
+            source_vol.write_needle(&mut n, true, false).unwrap();
+            n.append_at_ns
+        };
+        source_vol.compact_by_index(0, 0, |_| true).unwrap();
+        source_vol.commit_compact().unwrap();
+        write(2, b"has");
+        write(3, b"");
+        let newest = write(1, b"");
+        let idx_path = source_vol.file_name(".idx");
+        let content = std::fs::read(&idx_path).unwrap();
+        let mut rows: Vec<&[u8]> = content.chunks(NEEDLE_MAP_ENTRY_SIZE).collect();
+        rows.sort_by_key(|row| idx_entry_from_bytes(row).0);
+        std::fs::write(&idx_path, rows.concat()).unwrap();
+        let (port, _shutdown) = serve_source(source_service).await;
+
+        let (dest_service, _dest_tmp) = make_local_service_with_volume("", None);
+        for loc in &dest_service.state.store.read().unwrap().locations {
+            loc.check_disk_space();
+        }
+        let copied = run_volume_copy(&dest_service, port).await.unwrap();
+        assert_eq!(copied.last_append_at_ns, newest);
+        write(4, b"");
+        dest_service
+            .volume_tail_receiver(Request::new(volume_server_pb::VolumeTailReceiverRequest {
+                volume_id: 1,
+                since_ns: copied.last_append_at_ns,
+                idle_timeout_seconds: 1,
+                source_volume_server: format!("127.0.0.1:1.{}", port),
+            }))
+            .await
+            .unwrap();
+
+        let dest_vol = dest_service
+            .state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1;
+        for id in 1..=4 {
+            let mut n = Needle {
+                id: NeedleId(id),
+                ..Needle::default()
+            };
+            assert!(dest_vol.read_needle(&mut n).is_ok(), "key {id}");
+        }
     }
 
     // volume_tail_sender streams each needle in 2MB chunks with the header on

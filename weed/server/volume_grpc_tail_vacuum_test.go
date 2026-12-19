@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
@@ -115,5 +116,53 @@ func TestTailVacuumedDuringPass(t *testing.T) {
 	}
 	if _, err := sendNeedlesSince(stream, v, since, &position); err == nil {
 		t.Error("a vacuum dropped a delete the pass had not sent, and the pass did not fail")
+	}
+}
+
+type copyTestStream struct {
+	fakeVolumeCopyStream
+	lastAppendAtNs uint64
+}
+
+func (s *copyTestStream) Send(resp *volume_server_pb.VolumeCopyResponse) error {
+	if resp.LastAppendAtNs > 0 {
+		s.lastAppendAtNs = resp.LastAppendAtNs
+	}
+	return nil
+}
+
+// A vacuum leaves the records in key order, so the last one copied is not the
+// newest. A tail that starts from it sends the newer ones again, and an empty
+// one sent again reads as a delete.
+func TestTailAfterCopyOfVacuumedVolume(t *testing.T) {
+	const vid = needle.VolumeId(64)
+	source := newTailTestStore(t, vid)
+	writeTailTestNeedle(t, source, vid, 2, 7, []byte("oldest"))
+	writeTailTestNeedle(t, source, vid, 3, 7, nil)
+	newest := writeTailTestNeedle(t, source, vid, 1, 7, nil).AppendAtNs
+	vacuumTailTestVolume(t, source.GetVolume(vid))
+
+	target := newVolumeCopyTestStore(t, t.TempDir())
+	vs := &VolumeServer{
+		store:                         target,
+		grpcDialOption:                grpc.WithTransportCredentials(insecure.NewCredentials()),
+		AllowUntrustedRemoteEndpoints: true,
+	}
+	address := serveTailSource(t, source)
+	copied := &copyTestStream{}
+	if err := vs.VolumeCopy(&volume_server_pb.VolumeCopyRequest{VolumeId: uint32(vid), SourceDataNode: string(address)}, copied); err != nil {
+		t.Fatalf("copy: %v", err)
+	}
+	if copied.lastAppendAtNs != newest {
+		t.Errorf("last append time of the copy = %d, want the newest, %d", copied.lastAppendAtNs, newest)
+	}
+	writeTailTestNeedle(t, source, vid, 4, 7, nil)
+	if err := runTailReceiver(t, target, address, vid, copied.lastAppendAtNs); err != nil {
+		t.Fatalf("tail: %v", err)
+	}
+	for k := uint64(1); k <= 4; k++ {
+		if _, err := target.ReadVolumeNeedle(vid, &needle.Needle{Id: types.Uint64ToNeedleId(k)}, nil, nil); err != nil {
+			t.Errorf("key %d after the copy and the tail: %v", k, err)
+		}
 	}
 }
