@@ -12,7 +12,8 @@ box.watch('box.status', function()
             { name = 'bucket_id', type = 'unsigned' },
             { name = 'value', type = 'string' }
         },
-        if_not_exists = true
+        if_not_exists = true,
+        is_sync = true
     })
 
     -- create key_value space indexes
@@ -30,7 +31,8 @@ box.watch('box.status', function()
             { name = 'expire_at', type = 'unsigned' },
             { name = 'data', type = 'string' }
         },
-        if_not_exists = true
+        if_not_exists = true,
+        is_sync = true
     })
 
     -- create filer_metadata space indexes
@@ -45,53 +47,45 @@ end)
 local filer_metadata = {
     delete_by_directory_idx = function(directory)
         local space = box.space.filer_metadata
-        local index = space.index.directory_idx
-        -- for each found directory
-        for _, tuple in index:pairs({ directory }, { iterator = 'EQ' }) do
-            space:delete({ tuple[1], tuple[3] })
+        -- delete in batches: every commit waits for the replicas
+        while true do
+            local tuples = space.index.directory_idx:select({ directory }, { limit = 1000 })
+            if #tuples == 0 then
+                return true
+            end
+            box.atomic(function()
+                for _, tuple in ipairs(tuples) do
+                    space:delete({ tuple[1], tuple[3] })
+                end
+            end)
         end
-        return true
     end,
     find_by_directory_idx_and_name = function(dirPath, startFileName, includeStartFile, limit)
-        local space = box.space.filer_metadata
-        local directory_idx = space.index.directory_idx
-        -- choose filter name function
-        local filter_filename_func
-        if includeStartFile then
-            filter_filename_func = function(value) return value >= startFileName end
-        else
-            filter_filename_func = function(value) return value > startFileName end
-        end
-        -- init results
+        local iterator = includeStartFile and 'GE' or 'GT'
         local results = {}
-        -- for each found directory
-        for _, tuple in directory_idx:pairs({ dirPath }, { iterator = 'EQ' }) do
-            -- filter by name
-            if filter_filename_func(tuple[3]) then
-                table.insert(results, tuple)
+        for _, tuple in box.space.filer_metadata.index.id:pairs({ dirPath, startFileName }, { iterator = iterator }) do
+            if tuple[1] ~= dirPath or #results >= limit then
+                break
             end
+            results[#results + 1] = tuple
         end
-        -- sort
-        table.sort(results, function(a, b) return a[3] < b[3] end)
-        -- apply limit
-        if #results > limit then
-            local limitedResults = {}
-            for i = 1, limit do
-                table.insert(limitedResults, results[i])
-            end
-            results = limitedResults
-        end
-        -- return
-        return results
+        return results   -- already sorted by name
     end,
     is_expired = function(args, tuple)
         return (tuple[4] > 0) and (require('fiber').time() > tuple[4])
     end
 }
 
--- register functions for filer_metadata space, set grants
+-- register functions for filer_metadata space
 rawset(_G, 'filer_metadata', filer_metadata)
-for name, _ in pairs(filer_metadata) do
-    box.schema.func.create('filer_metadata.' .. name, { setuid = true, if_not_exists = true })
-    box.schema.user.grant('storage', 'execute', 'function', 'filer_metadata.' .. name, { if_not_exists = true })
-end
+
+-- create functions and grants on the leader only, a follower gets them via replication
+box.watch('box.status', function()
+    if box.info.ro then
+        return
+    end
+    for name, _ in pairs(filer_metadata) do
+        box.schema.func.create('filer_metadata.' .. name, { setuid = true, if_not_exists = true })
+        box.schema.user.grant('storage', 'execute', 'function', 'filer_metadata.' .. name, { if_not_exists = true })
+    end
+end)
