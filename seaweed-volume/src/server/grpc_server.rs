@@ -8120,10 +8120,7 @@ fn tail_pass(
         Ok(None) => return TailPass::Scanned { sent_any: false },
         Err(e) => {
             tracing::warn!("fail to locate by appendAtNs {}: {}", since_ns, e);
-            return TailPass::Failed(format!(
-                "fail to locate by appendAtNs {}: {}",
-                since_ns, e
-            ));
+            return TailPass::Failed(format!("fail to locate by appendAtNs {}: {}", since_ns, e));
         }
     };
 
