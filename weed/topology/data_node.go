@@ -2,6 +2,7 @@ package topology
 
 import (
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,9 +21,12 @@ type DataNode struct {
 	Port          int
 	GrpcPort      int
 	PublicUrl     string
-	LastSeen      int64 // unix time in seconds
-	Counter       int   // in race condition, the previous dataNode was not dead
+	LastSeen      int64        // unix time in seconds
+	Counter       atomic.Int32 // active heartbeat streams sharing this node
 	IsTerminating bool
+	// ReportLock is held from applying a report until the clients are told, so
+	// that another stream of the node cannot get in between.
+	ReportLock sync.Mutex
 	// retiredFromWarmup is set, under Topology.warmupLock, as the node is
 	// unregistered: nothing reported through it counts for a warm-up from
 	// then on, since its volumes leave the topology.

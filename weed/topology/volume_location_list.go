@@ -132,12 +132,11 @@ func (dnll *VolumeLocationList) Set(loc *DataNode) (displaced *DataNode) {
 	return nil
 }
 
-// Remove drops the entry at loc's address and returns the node removed, or nil
-// if the volume was not reachable there. As with Set, the removed node is
-// matched by address and need not be loc.
+// Remove drops loc's entry and returns loc, or nil if it has none: the entry at
+// its address may name another node by now, which still serves the volume.
 func (dnll *VolumeLocationList) Remove(loc *DataNode) (removed *DataNode) {
 	for i, dnl := range dnll.list {
-		if loc.Ip == dnl.Ip && loc.Port == dnl.Port {
+		if dnl == loc {
 			dnll.list = append(dnll.list[:i], dnll.list[i+1:]...)
 			removeFlag(&dnll.readOnly, i)
 			removeFlag(&dnll.oversized, i)
