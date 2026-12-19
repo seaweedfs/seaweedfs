@@ -240,7 +240,7 @@ func TestMarkVolumeReadonlyCanDelete_CountsDeletesAfterRestart(t *testing.T) {
 }
 
 // A write accepted before the stop would be lost if the mount is undone.
-func TestMountVolumeStoppedRefusesWritesUntilResumed(t *testing.T) {
+func TestVolumeMountedStoppedRefusesWritesUntilResumed(t *testing.T) {
 	store := newSingleDirStore(t, t.TempDir())
 	const vid = needle.VolumeId(12)
 	require.NoError(t, store.AddVolume(vid, "", NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0))
@@ -256,7 +256,7 @@ func TestMountVolumeStoppedRefusesWritesUntilResumed(t *testing.T) {
 	require.True(t, prepared)
 	require.NoError(t, store.UnmountVolume(vid))
 
-	require.NoError(t, store.MountVolumeStopped(vid, nil))
+	require.NoError(t, store.MountVolumeAt(location, vid, nil, func(v *Volume) { v.StopWrites() }))
 	_, err := store.WriteVolumeNeedle(vid, newRandomNeedle(1), true, false)
 	require.Error(t, err)
 	store.ResumeVolumeWrites(store.GetVolume(vid))

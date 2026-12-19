@@ -723,49 +723,43 @@ impl Store {
         false
     }
 
-    /// Mount a volume from an existing .dat file.
+    /// Mount a volume from its files on one disk: another may hold older ones.
     pub fn mount_volume(
         &mut self,
         vid: VolumeId,
         collection: &str,
-        disk_type: DiskType,
+        loc_idx: usize,
     ) -> Result<(), VolumeError> {
         if self.find_volume(vid).is_some() {
             return Err(VolumeError::AlreadyExists);
         }
-        // Find the location where the .dat file exists
-        for loc in &mut self.locations {
-            if loc.disk_type != disk_type {
-                continue;
+        let loc = &mut self.locations[loc_idx];
+        let base = crate::storage::volume::volume_file_name(&loc.directory, collection, vid);
+        let dat_path = format!("{}.dat", base);
+        let vif_path = format!("{}.vif", base);
+        if std::path::Path::new(&dat_path).exists() || std::path::Path::new(&vif_path).exists() {
+            // A persisting .note means the copy that produced these files
+            // never completed; mounting it would expose a truncated volume.
+            // Fail the mount so the caller (VolumeCopy) treats it as an error.
+            let note_path = format!("{}.note", base);
+            if std::path::Path::new(&note_path).exists() {
+                return Err(VolumeError::Io(io::Error::other(format!(
+                    "volume {} copy incomplete: .note still present",
+                    vid
+                ))));
             }
-            let base = crate::storage::volume::volume_file_name(&loc.directory, collection, vid);
-            let dat_path = format!("{}.dat", base);
-            let vif_path = format!("{}.vif", base);
-            if std::path::Path::new(&dat_path).exists() || std::path::Path::new(&vif_path).exists()
-            {
-                // A persisting .note means the copy that produced these files
-                // never completed; mounting it would expose a truncated volume.
-                // Fail the mount so the caller (VolumeCopy) treats it as an error.
-                let note_path = format!("{}.note", base);
-                if std::path::Path::new(&note_path).exists() {
-                    return Err(VolumeError::Io(io::Error::other(format!(
-                        "volume {} copy incomplete: .note still present",
-                        vid
-                    ))));
-                }
-                let result = loc.create_volume(
-                    vid,
-                    self.needle_map_kind,
-                    &VolumeSpec {
-                        collection,
-                        ..Default::default()
-                    },
-                );
-                if result.is_ok() {
-                    self.stamp_allocated_vid(vid);
-                }
-                return result;
+            let result = loc.create_volume(
+                vid,
+                self.needle_map_kind,
+                &VolumeSpec {
+                    collection,
+                    ..Default::default()
+                },
+            );
+            if result.is_ok() {
+                self.stamp_allocated_vid(vid);
             }
+            return result;
         }
         Err(VolumeError::Io(io::Error::new(
             io::ErrorKind::NotFound,
@@ -3995,7 +3989,7 @@ mod tests {
         write_test_needle(&mut store, vid, 1, b"live needle");
         let (_, stale) = store.find_volume(vid).unwrap();
         assert!(store.unmount_volume(vid).unwrap());
-        store.mount_volume(vid, "", DiskType::HardDrive).unwrap();
+        store.mount_volume(vid, "", 0).unwrap();
 
         let mut stale = Some(stale);
         let mut plan = Store::plan_on_open_handle(

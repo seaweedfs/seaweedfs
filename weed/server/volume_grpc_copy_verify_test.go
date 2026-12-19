@@ -477,6 +477,43 @@ func TestVolumeCopyKeepsBackupsWhenDeletingTheCopyFails(t *testing.T) {
 	}
 }
 
+// An unmounted replica on another disk may be older than the files a copy or
+// its rollback puts in place.
+func TestVolumeCopyMountsFromTheDiskItUsed(t *testing.T) {
+	const vid = needle.VolumeId(61)
+	for _, sendErr := range []error{nil, errors.New("caller left")} {
+		dirs := []string{t.TempDir(), t.TempDir()}
+		for _, dir := range dirs {
+			store := newVolumeCopyTestStore(t, dir)
+			if err := store.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+				needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.UnmountVolume(vid); err != nil {
+				t.Fatal(err)
+			}
+		}
+		targetStore := newVolumeCopyTestStoreOnDisks(t, "", dirs...)
+		stale, found := targetStore.Locations[0].FindVolume(vid)
+		if !found {
+			t.Fatal("the first disk has no replica")
+		}
+		if err := targetStore.UnmountVolume(vid, stale); err != nil {
+			t.Fatal(err)
+		}
+		targetStore.Locations[0].AvailableSpace.Store(0)
+
+		err := copyVolume(targetStore, vid, serveEmptyVolume(t, vid), &fakeVolumeCopyStream{onSend: func() error { return sendErr }})
+		if !errors.Is(err, sendErr) {
+			t.Fatalf("VolumeCopy: %v, want %v", err, sendErr)
+		}
+		mounted := targetStore.GetVolume(vid)
+		if mounted == nil || mounted.Location() != targetStore.Locations[1] {
+			t.Errorf("reply error %v: the volume is not mounted from the second disk", sendErr)
+		}
+	}
+}
+
 // The .vif holds the read-only mark. While it cannot go back, the .dat must not
 // either: the next start would load it as writable.
 func TestVolumeCopyKeepsDataAwayWithoutItsMarks(t *testing.T) {

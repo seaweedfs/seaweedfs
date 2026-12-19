@@ -1648,9 +1648,7 @@ impl VolumeServer for VolumeGrpcService {
                     Some((coll, vid)) if coll == *collection => {
                         match refuse_during_copy(&self.state, vid) {
                             Ok(()) => Ok(true),
-                            Err(_) => {
-                                Err(crate::storage::volume::VolumeError::BeingReplaced(vid))
-                            }
+                            Err(_) => Err(crate::storage::volume::VolumeError::BeingReplaced(vid)),
                         }
                     }
                     _ => Ok(false),
@@ -6235,13 +6233,13 @@ fn delete_existing_replica(
     let mut links = Vec::new();
     let mut access = ReplicaAccess::default();
     let linked = match store.find_volume(vid) {
-        Some((_, vol)) => {
+        Some((loc_idx, vol)) => {
             // A commit between two of the links would back up a .dat and an
             // .idx that do not belong together.
             let claim = vol.claim_compaction().map_err(|e| {
                 Status::internal(format!("failed to delete existing volume {}: {}", vid, e))
             })?;
-            access = ReplicaAccess::stop_writes(&vol, &claim);
+            access = ReplicaAccess::stop_writes(loc_idx, &vol, &claim);
             access.replaced = Some(ReplacedCollection::record(store, vid, &vol.collection));
             link_replaced_volume_files(&vol, &mut links)
         }
@@ -6293,6 +6291,8 @@ impl Drop for ReplacedCollection {
 /// persisted.
 #[derive(Default)]
 struct ReplicaAccess {
+    /// The disk the replica was mounted from.
+    loc_idx: usize,
     no_write_or_delete: bool,
     no_write_can_delete: bool,
     unavailable: Option<String>,
@@ -6305,11 +6305,13 @@ impl ReplicaAccess {
     /// the volume unavailable. Callers hold the claim, so that is never a
     /// compaction commit.
     fn stop_writes(
+        loc_idx: usize,
         vol: &crate::storage::volume::Volume,
         _claim: &crate::storage::volume::CompactionClaim,
     ) -> Self {
         let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
         let access = Self {
+            loc_idx,
             no_write_or_delete: vol.is_no_write_or_delete(),
             no_write_can_delete: vol.is_no_write_can_delete(),
             unavailable: match vol.unavailable_error() {
@@ -6330,7 +6332,7 @@ fn remount_replaced_replica(
     collection: &str,
     access: ReplicaAccess,
 ) -> Result<(), crate::storage::volume::VolumeError> {
-    store.mount_volume_by_id(vid, Some(collection))?;
+    store.mount_volume(vid, collection, access.loc_idx)?;
     let marked = match store.find_volume(vid) {
         Some((_, vol)) => {
             if let Some(reason) = access.unavailable
@@ -6681,7 +6683,6 @@ async fn fetch_source_status_after(
 struct CopyDestination {
     data_base_name: String,
     idx_base_name: String,
-    disk_type: DiskType,
     /// A remote-backed volume only lands its .idx/.vif locally; the .dat stays in the tier.
     has_remote_dat: bool,
     /// The disk and headroom charge held by reserve_free_location; the copy
@@ -7414,7 +7415,7 @@ impl VolumeGrpcService {
         let mut replaced_access = None;
         // Find a free disk location using Go's Store.ReserveFreeLocation
         // semantics; the slot of the replica being replaced counts as free.
-        let ((data_base, idx_base, selected_disk_type), loc_idx) = {
+        let ((data_base, idx_base), loc_idx) = {
             let mut store = self.state.store.write().unwrap();
             let mut location = store.reserve_free_location(
                 needed_space,
@@ -7434,11 +7435,7 @@ impl VolumeGrpcService {
                 )));
             };
             let loc = &store.locations[loc_idx];
-            let selected = (
-                loc.directory.clone(),
-                loc.idx_directory.clone(),
-                loc.disk_type.clone(),
-            );
+            let selected = (loc.directory.clone(), loc.idx_directory.clone());
             if had_existing_volume {
                 match delete_existing_replica(&mut store, vid, vol_info) {
                     Ok((links, access)) => {
@@ -7466,7 +7463,6 @@ impl VolumeGrpcService {
         Ok(CopyDestination {
             data_base_name,
             idx_base_name,
-            disk_type: selected_disk_type,
             has_remote_dat,
             loc_idx,
             reserved_space: std::sync::atomic::AtomicU64::new(needed_space),
@@ -7710,7 +7706,6 @@ impl VolumeCopyJob {
         mounted: &mut bool,
     ) -> Result<(), Status> {
         let (state, vid, vol_info, tx) = (&self.state, self.vid, &self.source, &self.tx);
-        let selected_disk_type = self.dest.disk_type.clone();
         // An orphaned mount is how an abandoned copy does lasting
         // damage: the destination carries that volume's index cache for
         // the lifetime of the process, and under replication=000 the
@@ -7737,7 +7732,7 @@ impl VolumeCopyJob {
         let copied = {
             let mut store = state.store.write().unwrap();
             store
-                .mount_volume(vid, &vol_info.collection, selected_disk_type)
+                .mount_volume(vid, &vol_info.collection, self.dest.loc_idx)
                 .map_err(|e| {
                     Status::internal(format!("failed to mount or validate volume {}: {}", vid, e))
                 })?;
@@ -12209,7 +12204,6 @@ mod tests {
         let dest = CopyDestination {
             data_base_name: base.clone(),
             idx_base_name: base.clone(),
-            disk_type: DiskType::HardDrive,
             has_remote_dat: false,
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
@@ -12241,7 +12235,6 @@ mod tests {
         let dest = CopyDestination {
             data_base_name: base.clone(),
             idx_base_name: base.clone(),
-            disk_type: DiskType::HardDrive,
             has_remote_dat: false,
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
@@ -12286,7 +12279,6 @@ mod tests {
         let dest = CopyDestination {
             data_base_name: data.clone(),
             idx_base_name: idx.clone(),
-            disk_type: DiskType::HardDrive,
             has_remote_dat: false,
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
@@ -12330,7 +12322,6 @@ mod tests {
         let mut dest = CopyDestination {
             data_base_name: base.clone(),
             idx_base_name: base.clone(),
-            disk_type: DiskType::HardDrive,
             has_remote_dat: false,
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
@@ -12385,7 +12376,6 @@ mod tests {
         let mut dest = CopyDestination {
             data_base_name: base.clone(),
             idx_base_name: base.clone(),
-            disk_type: DiskType::HardDrive,
             has_remote_dat: false,
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
@@ -12426,7 +12416,6 @@ mod tests {
         let mut dest = CopyDestination {
             data_base_name: base.clone(),
             idx_base_name: base.clone(),
-            disk_type: DiskType::HardDrive,
             has_remote_dat: false,
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
@@ -12468,7 +12457,6 @@ mod tests {
         let mut dest = CopyDestination {
             data_base_name: base.clone(),
             idx_base_name: base.clone(),
-            disk_type: DiskType::HardDrive,
             has_remote_dat: false,
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
@@ -12504,7 +12492,6 @@ mod tests {
         let mut dest = CopyDestination {
             data_base_name: base.clone(),
             idx_base_name: base.clone(),
-            disk_type: DiskType::HardDrive,
             has_remote_dat: false,
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
@@ -13608,7 +13595,7 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             s.spawn(move || {
                 let claim = vol.claim_compaction().unwrap();
-                tx.send(ReplicaAccess::stop_writes(vol, &claim))
+                tx.send(ReplicaAccess::stop_writes(0, vol, &claim))
             });
             assert!(
                 rx.recv_timeout(std::time::Duration::from_millis(100))
@@ -14036,7 +14023,6 @@ mod tests {
             let mut dest = CopyDestination {
                 data_base_name: base.clone(),
                 idx_base_name: base.clone(),
-                disk_type: DiskType::HardDrive,
                 has_remote_dat: false,
                 loc_idx: 0,
                 reserved_space: std::sync::atomic::AtomicU64::new(0),
@@ -14156,7 +14142,6 @@ mod tests {
                 dest: CopyDestination {
                     data_base_name: data_tmp.path().join("1").to_str().unwrap().to_string(),
                     idx_base_name: idx_tmp.path().join("1").to_str().unwrap().to_string(),
-                    disk_type: DiskType::HardDrive,
                     has_remote_dat: false,
                     loc_idx: 0,
                     reserved_space: std::sync::atomic::AtomicU64::new(0),
@@ -14227,7 +14212,6 @@ mod tests {
         let mut dest = CopyDestination {
             data_base_name: base.clone(),
             idx_base_name: base.clone(),
-            disk_type: DiskType::HardDrive,
             has_remote_dat: false,
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
@@ -14290,6 +14274,58 @@ mod tests {
         store
     }
 
+    // An unmounted replica on another disk may be older than the files a copy
+    // or its rollback puts in place.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_volume_copy_mounts_from_the_disk_it_used() {
+        let vid = VolumeId(1);
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+        for fails in [false, true] {
+            let (service, _tmp) = make_local_service_with_volume("", None);
+            let (disk1, disk2) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let mut store = make_two_disk_store(&disk1, &disk2);
+            for loc in &mut store.locations {
+                loc.create_volume(vid, NeedleMapKind::InMemory, &VolumeSpec::default())
+                    .unwrap();
+                loc.check_disk_space();
+            }
+            store.locations[0].unload_volume(vid).unwrap();
+            store.locations[0]
+                .available_space
+                .store(0, Ordering::Relaxed);
+
+            if fails {
+                let mut client = service
+                    .connect_to_copy_source(vid, &format!("127.0.0.1:1.{port}"))
+                    .await
+                    .unwrap();
+                let source = SourceVolumeStatus::fetch(&mut client, 1).await.unwrap();
+                let (links, access) = delete_existing_replica(&mut store, vid, &source).unwrap();
+                *service.state.store.write().unwrap() = store;
+                let base = disk2.path().join("1").to_str().unwrap().to_string();
+                let mut dest = CopyDestination {
+                    data_base_name: base.clone(),
+                    idx_base_name: base,
+                    has_remote_dat: false,
+                    loc_idx: 1,
+                    reserved_space: std::sync::atomic::AtomicU64::new(0),
+                    displaced_files: links,
+                    replaced_access: Some(access),
+                };
+                let err = Status::unavailable("copy failed");
+                let err = dest.restore_replaced_replica(&service.state, vid, "", err);
+                assert_eq!(err.message(), "copy failed");
+            } else {
+                *service.state.store.write().unwrap() = store;
+                run_volume_copy(&service, port).await.unwrap();
+            }
+            let store = service.state.store.read().unwrap();
+            let (loc_idx, _) = store.find_volume(vid).expect("the volume must be mounted");
+            assert_eq!(loc_idx, 1, "fails: {fails}");
+        }
+    }
+
     // A backup that an earlier copy could not put back may be the only intact
     // file, so only a copy that landed may remove it.
     #[test]
@@ -14315,7 +14351,6 @@ mod tests {
         let mut dest = CopyDestination {
             data_base_name: base.clone(),
             idx_base_name: base.clone(),
-            disk_type: DiskType::HardDrive,
             has_remote_dat: false,
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
@@ -14350,7 +14385,6 @@ mod tests {
         let mut dest = CopyDestination {
             data_base_name: base.clone(),
             idx_base_name: base,
-            disk_type: DiskType::HardDrive,
             has_remote_dat: false,
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
@@ -19169,7 +19203,7 @@ mod tests {
         let all_shards: Vec<ShardId> = (0..14).collect();
         store.unmount_ec_shards(VolumeId(1), &all_shards);
         store
-            .mount_volume(VolumeId(1), "", DiskType::HardDrive)
+            .mount_volume(VolumeId(1), "", 0)
             .unwrap();
         let (_, v) = store.find_volume(VolumeId(1)).unwrap();
         assert_eq!((v.file_count(), v.deleted_count()), counts);

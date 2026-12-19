@@ -369,6 +369,10 @@ func (v *Volume) DiskType() types.DiskType {
 	return v.location.DiskType
 }
 
+func (v *Volume) Location() *DiskLocation {
+	return v.location
+}
+
 func (v *Volume) SyncToDisk() {
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()

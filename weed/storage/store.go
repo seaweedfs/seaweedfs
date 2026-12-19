@@ -1216,28 +1216,31 @@ func (s *Store) MarkVolumeWritable(i needle.VolumeId, onlyCanDelete bool) error 
 // succeed. A validator failure unloads the volume before returning the error,
 // so an invalid newly copied replica is never announced to the master.
 func (s *Store) MountVolume(i needle.VolumeId, collection *string, validators ...func(*Volume) error) error {
-	return s.mountVolume(i, collection, false, nil, validators...)
+	return s.mountVolume(s.Locations, i, collection, false, nil, validators...)
 }
 
 // MountVolumeClaimed mounts a volume whose copy guard the caller already
-// holds, so the load guard does not skip the owner's own load. It runs prepare
-// before the volume can be found.
-func (s *Store) MountVolumeClaimed(i needle.VolumeId, collection *string, prepare ...func(*Volume)) error {
-	return s.mountVolume(i, collection, true, prepare)
+// holds, so the load guard does not skip the owner's own load.
+func (s *Store) MountVolumeClaimed(i needle.VolumeId, collection *string, validators ...func(*Volume) error) error {
+	return s.mountVolume(s.Locations, i, collection, true, nil, validators...)
 }
 
-// MountVolumeStopped is MountVolumeClaimed for a volume that refuses writes and
-// marks from the moment it can be found until ResumeVolumeWrites.
-func (s *Store) MountVolumeStopped(i needle.VolumeId, collection *string, validators ...func(*Volume) error) error {
-	return s.mountVolume(i, collection, true, []func(*Volume){func(v *Volume) { v.StopWrites() }}, validators...)
+// MountVolumeAt is MountVolumeClaimed for the files on one disk: another may
+// hold older files of the volume. It runs prepare before the volume can be
+// found.
+func (s *Store) MountVolumeAt(location *DiskLocation, i needle.VolumeId, collection *string, prepare func(*Volume), validators ...func(*Volume) error) error {
+	return s.mountVolume([]*DiskLocation{location}, i, collection, true, []func(*Volume){prepare}, validators...)
 }
 
-func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad bool, prepare []func(*Volume), validators ...func(*Volume) error) error {
+func (s *Store) mountVolume(locations []*DiskLocation, i needle.VolumeId, collection *string, ownLoad bool, prepare []func(*Volume), validators ...func(*Volume) error) error {
 	for diskId, location := range s.Locations {
+		if !slices.Contains(locations, location) {
+			continue
+		}
 		if found := location.LoadVolume(uint32(diskId), i, s.NeedleMapKind, collection, ownLoad, prepare...); found == true {
 			glog.V(0).Infof("mount volume %d", i)
-			v := s.findVolume(i)
-			if v == nil {
+			v, mounted := location.FindVolume(i)
+			if !mounted {
 				return fmt.Errorf("volume %d was deleted while it was being mounted", i)
 			}
 			v.diskId = uint32(diskId) // Set disk ID when mounting
@@ -1276,8 +1279,8 @@ func (s *Store) announceVolume(v *Volume) {
 	}
 }
 
-// ResumeVolumeWrites resumes a volume MountVolumeStopped mounted, and so
-// announced as read-only. One deleted since then is not announced again.
+// ResumeVolumeWrites resumes a volume that was mounted with its writes stopped,
+// and so announced as read-only. One deleted since then is not announced again.
 func (s *Store) ResumeVolumeWrites(v *Volume) {
 	v.ResumeWrites()
 	if mounted, _ := v.location.FindVolume(v.Id); mounted == v {

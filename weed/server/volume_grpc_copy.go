@@ -147,6 +147,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 	var stagedIdxFileName, stagedDatFileName, stagedVifFileName string
 	var movedFiles []string
 	var replacedLinks []string
+	var replaced *storage.Volume
 	var replacedRemoved, mounted bool
 	var replacedNoWriteOrDelete, replacedNoWriteCanDelete, replacedUnavailable bool
 	var replacedUnavailableReason string
@@ -469,7 +470,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 						// A read-only or unavailable mark that was not
 						// persisted is not in the files, so it is set again
 						// before the replica can be found.
-						if remountErr := vs.store.MountVolumeClaimed(needle.VolumeId(req.VolumeId), &req.Collection, func(v *storage.Volume) {
+						if remountErr := vs.store.MountVolumeAt(replaced.Location(), needle.VolumeId(req.VolumeId), &req.Collection, func(v *storage.Volume) {
 							if _, unavailable := v.UnavailableReason(); replacedUnavailable && !unavailable {
 								v.MarkUnavailable(replacedUnavailableReason)
 							}
@@ -551,7 +552,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 
 	// A replica that mounted mid-copy must leave before the swap too, so check
 	// the store again rather than the stale pre-copy snapshot.
-	replaced := vs.replaceVolume(needle.VolumeId(req.VolumeId), guard)
+	replaced = vs.replaceVolume(needle.VolumeId(req.VolumeId), guard)
 	if needsReplica {
 		// A collection delete may have taken it during the copy.
 		if _, found := copyLocation.FindVolume(needle.VolumeId(req.VolumeId)); !found {
@@ -704,7 +705,8 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 	// routable. If the reply fails, the copy is deleted with every mark and
 	// write it took, so it takes none before.
 	var copied *storage.Volume
-	err = vs.store.MountVolumeStopped(needle.VolumeId(req.VolumeId), &req.Collection, func(targetVolume *storage.Volume) error {
+	stopWrites := func(v *storage.Volume) { v.StopWrites() }
+	err = vs.store.MountVolumeAt(copyLocation, needle.VolumeId(req.VolumeId), &req.Collection, stopWrites, func(targetVolume *storage.Volume) error {
 		copied = targetVolume
 		if !shouldValidateCopyCounts {
 			return nil
