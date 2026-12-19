@@ -4,7 +4,7 @@
 //! It coordinates volume placement, lookup, and lifecycle operations.
 //! Matches Go's storage/store.go.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -122,6 +122,9 @@ pub struct Store {
     /// The copy-claim set installed on every location by
     /// set_volume_load_guard, kept here so a later add_location gets it too.
     load_guard: Option<Arc<Mutex<HashSet<VolumeId>>>>,
+    /// The collection of each replica a VolumeCopy took out of the store and
+    /// can still put back. Mirrors Go's volumeCopyGuard.replacedCollection.
+    pub(crate) replaced_collections: Arc<Mutex<HashMap<VolumeId, String>>>,
     /// The data directory of every disk this server loads, set before the
     /// first `add_location` so a disk's EC mounts can see its siblings.
     pub store_dirs: Vec<String>,
@@ -150,6 +153,7 @@ impl Store {
             vid_stamp_dirty: std::sync::atomic::AtomicBool::new(false),
             disk_stats_of: super::disk_location::get_disk_stats,
             load_guard: None,
+            replaced_collections: Arc::default(),
             preallocate_supported: PREALLOCATE_SUPPORTED,
             store_dirs: Vec::new(),
         }
@@ -415,6 +419,11 @@ impl Store {
             },
             replace_vid,
         )?;
+        self.reserve_space(loc_idx, need);
+        Some(loc_idx)
+    }
+
+    fn reserve_space(&self, loc_idx: usize, need: u64) {
         let loc = &self.locations[loc_idx];
         let (all, free) = (self.disk_stats_of)(&loc.directory);
         loc.reserved_space.fetch_add(need, Ordering::Relaxed);
@@ -424,6 +433,30 @@ impl Store {
                 .saturating_sub(loc.reserved_space.load(Ordering::Relaxed)),
             Ordering::Relaxed,
         );
+    }
+
+    /// Mirrors Go's Store.ReserveReplacedLocation: reserves `need` on the
+    /// location where a remote-backed copy can replace the replica of `vid`
+    /// although reserve_free_location refuses the disk as low on space. One
+    /// .idx takes the place of another and a local .dat goes away, so the
+    /// index disk only has to hold `need` bytes until the swap, and the data
+    /// disk the .vif and the .note. The caller holds the store write lock, so
+    /// check and charge are one step.
+    pub fn reserve_replaced_location(
+        &self,
+        vid: VolumeId,
+        disk_type: &DiskType,
+        need: u64,
+    ) -> Option<usize> {
+        let loc_idx = self.locations.iter().position(|loc| {
+            loc.disk_type == *disk_type
+                && !loc.read_only_mount
+                && loc.find_volume(vid).is_some()
+                && (self.disk_stats_of)(&loc.directory).1 > VOLUME_CREATE_VIF_BYTES
+                && (self.disk_stats_of)(&loc.idx_directory).1
+                    > loc.reserved_space.load(Ordering::Relaxed) + need
+        })?;
+        self.reserve_space(loc_idx, need);
         Some(loc_idx)
     }
 
@@ -2360,6 +2393,11 @@ mod tests {
     static FAKE_FREE: AtomicU64 = AtomicU64::new(0);
     static FAKE_DISK_LOCK: Mutex<()> = Mutex::new(());
 
+    fn split_disk_stats(dir: &str) -> (u64, u64) {
+        let (all, free) = fake_disk_stats(dir);
+        (all, if dir.ends_with("idx") { 40 * MIB } else { free })
+    }
+
     fn fake_disk_stats(_: &str) -> (u64, u64) {
         (
             FAKE_ALL.load(Ordering::Relaxed),
@@ -2537,6 +2575,53 @@ mod tests {
 
         let pred = |loc: &DiskLocation| loc.disk_type == DiskType::HardDrive;
         assert_eq!(store.reserve_free_location(30 * MIB, pred, None), None);
+    }
+
+    // Mirrors Go's TestReserveReplacedLocation.
+    #[test]
+    fn test_reserve_replaced_location() {
+        let _g = FAKE_DISK_LOCK.lock().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let floor = 1000 * MIB;
+        let vid = VolumeId(1);
+        let mut store = headroom_store(dir, 2 * floor, floor);
+        store
+            .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        FAKE_FREE.store(40 * MIB, Ordering::Relaxed);
+
+        let hdd = DiskType::HardDrive;
+        for (name, vid, disk_type, need, want) in [
+            ("more than the disk has", vid, &hdd, 50 * MIB, None),
+            ("no replica", VolumeId(2), &hdd, 30 * MIB, None),
+            ("other disk type", vid, &DiskType::Ssd, 30 * MIB, None),
+            ("under the floor", vid, &hdd, 30 * MIB, Some(0)),
+            ("already promised", vid, &hdd, 30 * MIB, None),
+        ] {
+            assert_eq!(
+                store.reserve_replaced_location(vid, disk_type, need),
+                want,
+                "{name}"
+            );
+        }
+        let reserved = || store.locations[0].reserved_space.load(Ordering::Relaxed);
+        assert_eq!(reserved(), 30 * MIB);
+        store.release_free_location(0, 30 * MIB);
+        assert_eq!(reserved(), 0);
+
+        // The .idx lands in the index directory; the data disk only gets the .vif.
+        store.locations[0].idx_directory = format!("{dir}/idx");
+        store.disk_stats_of = split_disk_stats;
+        for (free, want) in [(2 * MIB, Some(0)), (0, None)] {
+            FAKE_FREE.store(free, Ordering::Relaxed);
+            assert_eq!(
+                store.reserve_replaced_location(vid, &hdd, 30 * MIB),
+                want,
+                "{free} bytes free on the data disk"
+            );
+            store.locations[0].reserved_space.store(0, Ordering::Relaxed);
+        }
     }
 
     // Mirrors Go's TestReleaseFreeLocationRestoresReservation: a failed copy

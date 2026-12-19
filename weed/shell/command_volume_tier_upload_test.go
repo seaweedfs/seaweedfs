@@ -2,7 +2,9 @@ package shell
 
 import (
 	"io"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
@@ -113,5 +115,62 @@ func TestTierUploadBackendNames(t *testing.T) {
 		if names[unwanted] {
 			t.Fatalf("backend name %q must not be accepted, got %v", unwanted, names)
 		}
+	}
+}
+
+func TestCollectVolumeIdsForTierUpload(t *testing.T) {
+	const limitMb = 100
+	const full = 99 << 20
+	now := time.Now().Unix()
+	day := int64(24 * 60 * 60)
+	volume := func(id uint32, age int64) *master_pb.VolumeInformationMessage {
+		return &master_pb.VolumeInformationMessage{Id: id, Size: full, ModifiedAtSecond: now - age}
+	}
+	disk := func(free int64, volumes ...*master_pb.VolumeInformationMessage) *master_pb.DiskInfo {
+		return &master_pb.DiskInfo{FreeVolumeCount: free, VolumeInfos: volumes}
+	}
+
+	small := volume(3, 9*day)
+	small.Size = 10 << 20
+	otherCollection := volume(4, 9*day)
+	otherCollection.Collection = "other"
+	tiered := volume(5, 9*day)
+	tiered.RemoteStorageName = "s3.default"
+	tieredReplica := volume(6, 4*day)
+	tieredReplica.RemoteStorageName = "s3.default"
+	ssd := volume(8, 5*day)
+	ssd.DiskType = "ssd"
+
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
+			// Below -minFreeSpace: max is reported as the used slots.
+			{Id: "full", DiskInfos: map[string]*master_pb.DiskInfo{
+				"":    disk(0, volume(1, 2*day), volume(2, 3*day), small, otherCollection, tiered, tieredReplica, volume(7, 9*day)),
+				"ssd": disk(0, ssd),
+			}},
+			{Id: "roomy", DiskInfos: map[string]*master_pb.DiskInfo{
+				"": disk(50, volume(2, 3*day), volume(6, 4*day), volume(7, 60)),
+			}},
+		}}},
+	}}}
+
+	for _, tc := range []struct {
+		name string
+		disk string
+		want []needle.VolumeId
+	}{
+		{"any disk", "", []needle.VolumeId{8, 6, 2, 1}},
+		{"hdd", "hdd", []needle.VolumeId{6, 2, 1}},
+		{"ssd", "ssd", []needle.VolumeId{8}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := collectVolumeIdsForTierUpload(topo, limitMb, tierUploadDiskType(tc.disk), "", 95, 24*time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("selected %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

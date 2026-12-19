@@ -561,7 +561,7 @@ impl VolumeGrpcService {
                 crate::storage::volume::VolumeError::NotFound => {
                     Status::not_found(format!("volume {} not found", vid))
                 }
-                _ => Status::internal(e.to_string()),
+                e => Status::from(e),
             })?;
         self.state.volume_state_notify.notify_one();
 
@@ -1097,6 +1097,24 @@ fn claim_volume_against_copy(
         .map_err(|_| Status::unavailable(format!("volume {} is being copied", vid)))
 }
 
+/// Refuses a handler while a copy of `vid` is in flight. Callers hold the store
+/// write lock, so this cannot lose to the copy's claim and its snapshot of the
+/// store.
+fn refuse_during_copy(state: &VolumeServerState, vid: VolumeId) -> Result<(), Status> {
+    if state
+        .volume_copies_in_flight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&vid)
+    {
+        return Err(Status::unavailable(format!(
+            "volume {} is being copied",
+            vid
+        )));
+    }
+    Ok(())
+}
+
 /// Whether `vid`'s .ecj appends must wait for the decode publishing tail.
 /// Only meaningful read under the volume's journal lock: a decode claims the
 /// tail before it takes that lock for its catch-up, so membership tested
@@ -1614,12 +1632,26 @@ impl VolumeServer for VolumeGrpcService {
     ) -> Result<Response<volume_server_pb::DeleteCollectionResponse>, Status> {
         self.check_grpc_admin_auth(&request)?;
         let collection = &request.into_inner().collection;
-        let deleted = self
-            .state
-            .store
-            .write()
-            .unwrap()
-            .delete_collection(collection);
+        let deleted = {
+            let mut store = self.state.store.write().unwrap();
+            // A failed copy would put the replica back after the delete.
+            for (vid, replaced) in store.replaced_collections.lock().unwrap().iter() {
+                if replaced == collection {
+                    refuse_during_copy(&self.state, *vid)?;
+                }
+            }
+            store.delete_collection(collection).and_then(|()| {
+                // A copy in flight still needs its backups.
+                remove_replaced_backups(&store, |name| {
+                    crate::storage::disk_location::parse_collection_volume_id_pub(name).is_some_and(
+                        |(coll, vid)| {
+                            coll == *collection && refuse_during_copy(&self.state, vid).is_ok()
+                        },
+                    )
+                })
+                .map_err(Into::into)
+            })
+        };
         // The delta the notify path derives is the only thing that tells the
         // master these slots came free: a heartbeat carries the whole list only
         // when the master asks, and a volume grown and destroyed between two of
@@ -2072,18 +2104,7 @@ impl VolumeServer for VolumeGrpcService {
         // source. A mount in that window loads files the copy is about to
         // delete. The check has to sit under this write lock: one taken
         // earlier still loses to the claim and the snapshot.
-        if self
-            .state
-            .volume_copies_in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&vid)
-        {
-            return Err(Status::unavailable(format!(
-                "volume {} is being copied",
-                req.volume_id
-            )));
-        }
+        refuse_during_copy(&self.state, vid)?;
         store
             .mount_volume_by_id(vid, req.collection.as_deref())
             .map_err(|e| Status::internal(e.to_string()))?;
@@ -2100,6 +2121,7 @@ impl VolumeServer for VolumeGrpcService {
         self.check_grpc_admin_auth(&request)?;
         let vid = VolumeId(request.into_inner().volume_id);
         let mut store = self.state.store.write().unwrap();
+        refuse_during_copy(&self.state, vid)?;
         // Go returns nil when volume is not found (idempotent unmount)
         let unmounted = store
             .unmount_volume(vid)
@@ -2137,6 +2159,9 @@ impl VolumeServer for VolumeGrpcService {
         let req = request.into_inner();
         let vid = VolumeId(req.volume_id);
         let mut store = self.state.store.write().unwrap();
+        // The copy announces its replica before its last message: deleting that
+        // replica would make a failed copy bring back the one it replaced.
+        refuse_during_copy(&self.state, vid)?;
         if req.only_empty || req.only_garbage {
             let (_, vol) = store.find_volume(vid).ok_or_else(|| {
                 Status::from(crate::storage::volume::VolumeError::VolumeNotFound(vid))
@@ -2208,10 +2233,7 @@ impl VolumeServer for VolumeGrpcService {
             let res = store
                 .find_volume(vid)
                 .ok_or_else(|| Status::not_found(format!("volume {} not found", vid)))
-                .and_then(|(_, vol)| {
-                    vol.set_writable(req.only_can_delete)
-                        .map_err(|e| Status::internal(e.to_string()))
-                });
+                .and_then(|(_, vol)| vol.set_writable(req.only_can_delete).map_err(Status::from));
             if res.is_ok() {
                 self.state.volume_state_notify.notify_one();
             }
@@ -2261,18 +2283,7 @@ impl VolumeServer for VolumeGrpcService {
         // it can load the replica whose files the copy is about to delete.
         // The check sits under this write lock so it cannot lose to the
         // claim and the snapshot.
-        if self
-            .state
-            .volume_copies_in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&vid)
-        {
-            return Err(Status::unavailable(format!(
-                "volume {} is being copied",
-                req.volume_id
-            )));
-        }
+        refuse_during_copy(&self.state, vid)?;
 
         // Unmount the volume (Go propagates unmount errors via resp.Error;
         // not-found falls through to configure_volume)
@@ -2455,33 +2466,35 @@ impl VolumeServer for VolumeGrpcService {
         // move both aside first so a failed copy can restore the state it
         // found, the same preserve-before-clear the Go swap does.
         if let Err(e) = dest.displace_existing_files() {
-            dest.restore_displaced_files();
-            dest.release_reservation(&self.state.store.read().unwrap());
-            return Err(Status::internal(format!(
+            let err = Status::internal(format!(
                 "preserve existing files before copying volume {}: {}",
                 vid, e
-            )));
+            ));
+            let err = dest.restore_replaced_replica(&self.state, vid, &source.collection, err);
+            dest.release_reservation(&self.state.store.read().unwrap());
+            return Err(err);
         }
         // A crashed copy, or one whose cleanup failed, can leave a stale
         // index next to the .idx that this mount would trust. Clear leftovers
         // before writing anything; a removal failure must abort rather than
         // risk a mount reusing a poisoned .rdb.
         if let Err(e) = dest.remove_partial_files() {
-            dest.restore_displaced_files();
-            dest.release_reservation(&self.state.store.read().unwrap());
-            return Err(Status::internal(format!(
+            let err = Status::internal(format!(
                 "clear leftover files before copying volume {}: {}",
                 vid, e
-            )));
+            ));
+            let err = dest.restore_replaced_replica(&self.state, vid, &source.collection, err);
+            dest.release_reservation(&self.state.store.read().unwrap());
+            return Err(err);
         }
         if let Err(e) = dest.write_note(vid, &req.source_data_node) {
             // A partially written marker must not outlive the restore: the
             // load scan would take the restored replica for an unfinished
             // copy and delete it.
             let _ = std::fs::remove_file(dest.note_path());
-            dest.restore_displaced_files();
+            let err = dest.restore_replaced_replica(&self.state, vid, &source.collection, e);
             dest.release_reservation(&self.state.store.read().unwrap());
-            return Err(e);
+            return Err(err);
         }
 
         let (tx, rx) =
@@ -2508,6 +2521,8 @@ impl VolumeServer for VolumeGrpcService {
             match job.run(&mut client, &mut mounted).await {
                 Ok(()) => {
                     job.dest.drop_displaced_files();
+                    job.dest
+                        .drop_earlier_backups(&job.state.store.read().unwrap());
                     job.dest
                         .commit_reservation(&job.state.store.read().unwrap());
                 }
@@ -6205,13 +6220,311 @@ fn delete_replica_keep_remote(
 /// on a transient source outage (and, on retry, can lose the volume
 /// entirely), so this takes the source's status as proof. The caller holds
 /// the store write lock so the delete is atomic with the destination pick.
+/// Returns the links and the access that put the replica back if the copy fails.
 fn delete_existing_replica(
     store: &mut crate::storage::store::Store,
     vid: VolumeId,
     _source: &SourceVolumeStatus,
-) -> Result<(), Status> {
-    delete_replica_keep_remote(store, vid)
-        .map_err(|e| Status::internal(format!("failed to delete existing volume {}: {}", vid, e)))
+) -> Result<(Vec<(String, String)>, ReplicaAccess), Status> {
+    let mut links = Vec::new();
+    let mut access = ReplicaAccess::default();
+    let linked = match store.find_volume(vid) {
+        Some((_, vol)) => {
+            // A commit between two of the links would back up a .dat and an
+            // .idx that do not belong together.
+            let claim = vol.claim_compaction().map_err(|e| {
+                Status::internal(format!("failed to delete existing volume {}: {}", vid, e))
+            })?;
+            access = ReplicaAccess::stop_writes(&vol, &claim);
+            access.replaced = Some(ReplacedCollection::record(store, vid, &vol.collection));
+            link_replaced_volume_files(&vol, &mut links)
+        }
+        None => Ok(()),
+    };
+    let deleted = linked
+        .map_err(|e| {
+            Status::internal(format!(
+                "preserve files of existing volume {} for rollback: {}",
+                vid, e
+            ))
+        })
+        .and_then(|()| {
+            delete_replica_keep_remote(store, vid).map_err(|e| {
+                Status::internal(format!("failed to delete existing volume {}: {}", vid, e))
+            })
+        });
+    match deleted {
+        Ok(()) => Ok((links, access)),
+        Err(e) => Err(keep_existing_replica(store, vid, &links, access, e)),
+    }
+}
+
+/// Keeps the collection of a replaced replica in `replaced_collections` until
+/// the copy has landed or put the replica back.
+struct ReplacedCollection {
+    records: Arc<std::sync::Mutex<std::collections::HashMap<VolumeId, String>>>,
+    vid: VolumeId,
+}
+
+impl ReplacedCollection {
+    fn record(store: &crate::storage::store::Store, vid: VolumeId, collection: &str) -> Self {
+        let records = store.replaced_collections.clone();
+        records.lock().unwrap().insert(vid, collection.to_string());
+        Self { records, vid }
+    }
+}
+
+impl Drop for ReplacedCollection {
+    fn drop(&mut self) {
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.vid);
+    }
+}
+
+/// The marks on a replica that its files do not hold if they were not
+/// persisted.
+#[derive(Default)]
+struct ReplicaAccess {
+    no_write_or_delete: bool,
+    no_write_can_delete: bool,
+    unavailable: Option<String>,
+    replaced: Option<ReplacedCollection>,
+}
+
+impl ReplicaAccess {
+    /// Stops writes and deletes, and returns what the volume refused before.
+    /// It waits for the write in flight: one whose fsync fails can still make
+    /// the volume unavailable. Callers hold the claim, so that is never a
+    /// compaction commit.
+    fn stop_writes(
+        vol: &crate::storage::volume::Volume,
+        _claim: &crate::storage::volume::CompactionClaim,
+    ) -> Self {
+        let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
+        let access = Self {
+            no_write_or_delete: vol.is_no_write_or_delete(),
+            no_write_can_delete: vol.is_no_write_can_delete(),
+            unavailable: match vol.unavailable_error() {
+                Some(crate::storage::volume::VolumeError::Unavailable(reason)) => Some(reason),
+                _ => None,
+            },
+            replaced: None,
+        };
+        vol.stop_writes();
+        access
+    }
+}
+
+/// Mounts a replica whose files went back, and sets its marks again.
+fn remount_replaced_replica(
+    store: &mut crate::storage::store::Store,
+    vid: VolumeId,
+    collection: &str,
+    access: ReplicaAccess,
+) -> Result<(), crate::storage::volume::VolumeError> {
+    store.mount_volume_by_id(vid, Some(collection))?;
+    let marked = match store.find_volume(vid) {
+        Some((_, vol)) => {
+            if let Some(reason) = access.unavailable
+                && vol.unavailable_error().is_none()
+            {
+                vol.mark_unavailable(reason);
+            }
+            if access.no_write_or_delete || access.no_write_can_delete {
+                vol.set_read_only_persist(!access.no_write_or_delete, false)
+            } else {
+                Ok(())
+            }
+        }
+        None => Err(crate::storage::volume::VolumeError::NotFound),
+    };
+    if marked.is_err() {
+        let _ = store.unmount_volume(vid);
+    }
+    marked
+}
+
+/// A delete that fails partway leaves the replica closed but registered. Takes
+/// such a replica out of the store and returns its collection; one that
+/// refused the delete is still open and stays.
+fn unmount_closed_replica(
+    store: &mut crate::storage::store::Store,
+    vid: VolumeId,
+) -> Option<String> {
+    let collection = store.find_volume(vid).and_then(|(_, vol)| {
+        (!vol.is_compacting() && !vol.has_data_backend()).then(|| vol.collection.clone())
+    })?;
+    if let Err(e) = store.unmount_volume(vid) {
+        tracing::warn!("unmount volume {} after its failed delete: {}", vid, e);
+    }
+    Some(collection)
+}
+
+/// A delete that fails has closed the replica, and may have removed some of
+/// its files: put those back and mount it again. A refused delete leaves the
+/// replica open, so only the links go and it takes writes again.
+fn keep_existing_replica(
+    store: &mut crate::storage::store::Store,
+    vid: VolumeId,
+    links: &[(String, String)],
+    access: ReplicaAccess,
+    err: Status,
+) -> Status {
+    let Some(collection) = unmount_closed_replica(store, vid) else {
+        for (link, _) in links {
+            let _ = std::fs::remove_file(link);
+        }
+        if let Some((_, vol)) = store.find_volume(vid) {
+            vol.resume_writes();
+        }
+        return err;
+    };
+    let mut unrestored = Vec::new();
+    for (link, path) in links {
+        // A file still there is the one the link was made from.
+        let put_back = if std::path::Path::new(path).exists() {
+            std::fs::remove_file(link)
+        } else {
+            std::fs::rename(link, path)
+        };
+        if let Err(e) = put_back {
+            tracing::warn!("restore file {} of volume {}: {}", path, vid, e);
+            if !std::path::Path::new(path).exists() {
+                unrestored.push(link.as_str());
+            }
+        }
+    }
+    if !unrestored.is_empty() {
+        return with_unrestored_files(err, &unrestored);
+    }
+    match remount_replaced_replica(store, vid, &collection, access) {
+        Ok(()) => err,
+        Err(e) => with_remount_error(err, &e),
+    }
+}
+
+fn with_unrestored_files(err: Status, backups: &[&str]) -> Status {
+    Status::new(
+        err.code(),
+        format!(
+            "{}; the replaced replica stays unmounted, its files are kept in {}",
+            err.message(),
+            backups.join(", ")
+        ),
+    )
+}
+
+fn with_remount_error(err: Status, e: &crate::storage::volume::VolumeError) -> Status {
+    Status::new(
+        err.code(),
+        format!("{}; remount replaced replica: {}", err.message(), e),
+    )
+}
+
+/// Mirrors Go's linkReplacedVolumeFiles: hard-links the replica's files into
+/// `copying/`, so the inodes survive its delete. The paths come from the
+/// mounted volume: it can sit on another disk, with its .idx beside the .dat.
+fn link_replaced_volume_files(
+    vol: &crate::storage::volume::Volume,
+    links: &mut Vec<(String, String)>,
+) -> std::io::Result<()> {
+    let mut paths = vec![
+        vol.file_name(".dat"),
+        vol.file_name(".vif"),
+        vol.file_name(".unavailable"),
+        vol.file_name(".idx"),
+        format!("{}.idx", vol.data_file_name()),
+    ];
+    paths.dedup();
+    for path in paths {
+        if !std::path::Path::new(&path).exists() {
+            continue;
+        }
+        let link = replaced_backup_path(&path)?;
+        std::fs::hard_link(&path, &link)?;
+        links.push((link, path));
+    }
+    Ok(())
+}
+
+/// A free `copying/replaced_<name>` path that backs up `path`. A backup an
+/// earlier copy could not put back may be the only intact file, so it stays
+/// and this one gets a numbered name.
+fn replaced_backup_path(path: &str) -> std::io::Result<String> {
+    let p = std::path::Path::new(path);
+    let dir = p
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("copying");
+    std::fs::create_dir_all(&dir)?;
+    let name = format!(
+        "replaced_{}",
+        p.file_name().unwrap_or_default().to_string_lossy()
+    );
+    let mut backup = dir.join(&name);
+    let mut n = 0;
+    while backup.symlink_metadata().is_ok() {
+        n += 1;
+        backup = dir.join(format!("{name}.{n}"));
+    }
+    Ok(backup.to_string_lossy().into_owned())
+}
+
+fn remove_replaced_backup(backup: &std::path::Path) {
+    if let Err(e) = std::fs::remove_file(backup) {
+        tracing::warn!("remove backup {}: {}", backup.display(), e);
+    }
+}
+
+/// Removes every backup of the volumes `obsolete` accepts, numbered ones
+/// included, and returns the first error.
+fn remove_replaced_backups(
+    store: &crate::storage::store::Store,
+    obsolete: impl Fn(&str) -> bool,
+) -> std::io::Result<()> {
+    let mut first_error = None;
+    let mut failed = |path: &std::path::Path, e: std::io::Error| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            first_error.get_or_insert(std::io::Error::new(
+                e.kind(),
+                format!("{}: {}", path.display(), e),
+            ));
+        }
+    };
+    for dir in store
+        .locations
+        .iter()
+        .flat_map(|loc| [&loc.directory, &loc.idx_directory])
+    {
+        let copying = std::path::Path::new(dir).join("copying");
+        let entries = match std::fs::read_dir(&copying) {
+            Ok(entries) => entries,
+            Err(e) => {
+                failed(&copying, e);
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(mut name) = file_name.to_str().and_then(|f| f.strip_prefix("replaced_"))
+            else {
+                continue;
+            };
+            if let Some((base, n)) = name.rsplit_once('.')
+                && n.parse::<u32>().is_ok()
+            {
+                name = base;
+            }
+            if name.rsplit_once('.').is_some_and(|(v, _)| obsolete(v))
+                && let Err(e) = std::fs::remove_file(entry.path())
+            {
+                failed(&entry.path(), e);
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// The source's record counts before and after the copy decide whether the
@@ -6279,8 +6592,11 @@ struct CopyDestination {
     reserved_space: std::sync::atomic::AtomicU64,
     /// Files the copy displaced from the final basenames, kept as
     /// `copying/replaced_<name>` siblings so a failed copy can put an
-    /// unmounted replica back the way it found it (Go's swap rollback).
+    /// replica back the way it found it (Go's swap rollback).
     displaced_files: Vec<(String, String)>,
+    /// The access of the displaced replica if it was mounted, so a failed
+    /// copy mounts it again the way it was.
+    replaced_access: Option<ReplicaAccess>,
 }
 
 impl CopyDestination {
@@ -6301,7 +6617,8 @@ impl CopyDestination {
     /// the `.rdb` next to it, so those index artifacts are cleared on both
     /// bases. `.dat` and `.note` come off the data base only: another
     /// location can use this index directory as its data directory, and
-    /// deleting `<idx base>.dat` would destroy that replica.
+    /// deleting `<idx base>.dat` would destroy that replica. A leftover
+    /// `.unavailable` would make the mount refuse I/O on the copy.
     ///
     /// A regular volume and an EC volume for the same id share `<base>.vif`.
     /// `Volume::destroy` keeps that file while a non-empty `.ecx` is present;
@@ -6314,6 +6631,7 @@ impl CopyDestination {
         let mut paths = vec![
             format!("{}.dat", self.data_base_name),
             format!("{}.note", self.data_base_name),
+            format!("{}.unavailable", self.data_base_name),
         ];
         if !self.shares_vif_with_ec() {
             paths.push(format!("{}.vif", self.data_base_name));
@@ -6354,22 +6672,22 @@ impl CopyDestination {
             if !p.exists() {
                 continue;
             }
-            let dir = p.parent().unwrap_or_else(|| std::path::Path::new(".")).join("copying");
-            std::fs::create_dir_all(&dir)?;
-            let backup = dir.join(format!(
-                "replaced_{}",
-                p.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            if backup.exists() {
-                std::fs::remove_file(&backup)?;
+            // A shared .vif outlives the replica's delete, so it may already
+            // be linked; the copy truncates that inode, so the link goes.
+            if let Some(i) = self.displaced_files.iter().position(|(_, b)| *b == path) {
+                std::fs::remove_file(&self.displaced_files[i].0)?;
+                self.displaced_files.remove(i);
             }
+            let backup = replaced_backup_path(&path)?;
             if shared_vif.as_deref() == Some(path.as_str()) {
-                std::fs::copy(p, &backup)?;
+                if let Err(e) = std::fs::copy(p, &backup) {
+                    let _ = std::fs::remove_file(&backup);
+                    return Err(e);
+                }
             } else {
                 std::fs::rename(p, &backup)?;
             }
-            self.displaced_files
-                .push((backup.to_string_lossy().into_owned(), path));
+            self.displaced_files.push((backup, path));
         }
         Ok(())
     }
@@ -6379,11 +6697,11 @@ impl CopyDestination {
     /// the restored set stays one generation. The backup is kept whenever it
     /// cannot go back: an existing path does not mean the copy's write
     /// succeeded, and dropping the old file under it would mix generations
-    /// into a corrupt replica.
+    /// into a corrupt replica. Those stay in `displaced_files`.
     fn restore_displaced_files(&mut self) {
-        for (backup, base) in std::mem::take(&mut self.displaced_files) {
-            if std::path::Path::new(&base).exists()
-                && let Err(e) = std::fs::remove_file(&base)
+        self.displaced_files.retain(|(backup, base)| {
+            if std::path::Path::new(base).exists()
+                && let Err(e) = std::fs::remove_file(base)
             {
                 tracing::warn!(
                     "restore displaced file {}: cannot remove leftover {}: {}",
@@ -6391,18 +6709,64 @@ impl CopyDestination {
                     base,
                     e
                 );
-                continue;
+                return true;
             }
-            if let Err(e) = std::fs::rename(&backup, &base) {
+            if let Err(e) = std::fs::rename(backup, base) {
                 tracing::warn!("restore displaced file {}: {}", backup, e);
+                return true;
+            }
+            false
+        });
+    }
+
+    /// Undo a failed copy: the displaced files go back, and a replica this
+    /// copy took out of the store is mounted again, unless a file is missing
+    /// from it. Returns the copy's error, with what could not be undone.
+    fn restore_replaced_replica(
+        &mut self,
+        state: &VolumeServerState,
+        vid: VolumeId,
+        coll: &str,
+        err: Status,
+    ) -> Status {
+        self.restore_displaced_files();
+        if !self.displaced_files.is_empty() {
+            let backups: Vec<&str> = self.displaced_files.iter().map(|f| f.0.as_str()).collect();
+            return with_unrestored_files(err, &backups);
+        }
+        let Some(access) = self.replaced_access.take() else {
+            return err;
+        };
+        let mounted =
+            remount_replaced_replica(&mut state.store.write().unwrap(), vid, coll, access);
+        match mounted {
+            Ok(()) => {
+                state.volume_state_notify.notify_one();
+                err
+            }
+            Err(e) => {
+                tracing::warn!("remount replaced replica of volume {}: {}", vid, e);
+                with_remount_error(err, &e)
             }
         }
     }
 
-    /// The copy landed: the displaced files it replaced are gone for good.
+    /// The copy stays: the files it replaced are gone for good.
     fn drop_displaced_files(&mut self) {
-        for (backup, _) in std::mem::take(&mut self.displaced_files) {
-            let _ = std::fs::remove_file(&backup);
+        for (backup, _) in self.displaced_files.drain(..) {
+            remove_replaced_backup(std::path::Path::new(&backup));
+        }
+    }
+
+    /// The copy landed, so the backups that earlier failed copies of this
+    /// volume kept are obsolete, on whichever disk they are.
+    fn drop_earlier_backups(&self, store: &crate::storage::store::Store) {
+        let volume_name = std::path::Path::new(&self.data_base_name)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        if let Err(e) = remove_replaced_backups(store, |name| name == volume_name) {
+            tracing::warn!("remove earlier backups of volume {}: {}", volume_name, e);
         }
     }
 
@@ -6936,18 +7300,24 @@ impl VolumeGrpcService {
             needed_space = preallocate_size as u64;
         }
 
+        let mut displaced_files = Vec::new();
+        let mut replaced_access = None;
         // Find a free disk location using Go's Store.ReserveFreeLocation
         // semantics; the slot of the replica being replaced counts as free.
         let ((data_base, idx_base, selected_disk_type), loc_idx) = {
             let mut store = self.state.store.write().unwrap();
-            let Some(loc_idx) = store.reserve_free_location(
+            let mut location = store.reserve_free_location(
                 needed_space,
                 |loc| {
                     loc.disk_type == requested_disk_type
                         && loc.available_space.load(Ordering::Relaxed) > needed_space
                 },
                 Some(vid),
-            ) else {
+            );
+            if location.is_none() && has_remote_dat {
+                location = store.reserve_replaced_location(vid, &requested_disk_type, needed_space);
+            }
+            let Some(loc_idx) = location else {
                 return Err(Status::internal(format!(
                     "no space left {}",
                     requested_disk_type.readable_string()
@@ -6960,9 +7330,16 @@ impl VolumeGrpcService {
                 loc.disk_type.clone(),
             );
             if had_existing_volume {
-                if let Err(e) = delete_existing_replica(&mut store, vid, vol_info) {
-                    store.release_free_location(loc_idx, needed_space);
-                    return Err(e);
+                match delete_existing_replica(&mut store, vid, vol_info) {
+                    Ok((links, access)) => {
+                        displaced_files = links;
+                        replaced_access = Some(access);
+                    }
+                    Err(e) => {
+                        store.release_free_location(loc_idx, needed_space);
+                        self.state.volume_state_notify.notify_one();
+                        return Err(e);
+                    }
                 }
             }
             (selected, loc_idx)
@@ -6983,7 +7360,8 @@ impl VolumeGrpcService {
             has_remote_dat,
             loc_idx,
             reserved_space: std::sync::atomic::AtomicU64::new(needed_space),
-            displaced_files: Vec::new(),
+            replaced_access,
+            displaced_files,
         })
     }
 }
@@ -7246,7 +7624,7 @@ impl VolumeCopyJob {
 
         // Mount and validate the volume under one store lock, so a replica that
         // fails validation is unloaded before the next heartbeat can announce it.
-        {
+        let copied = {
             let mut store = state.store.write().unwrap();
             store
                 .mount_volume(vid, &vol_info.collection, selected_disk_type)
@@ -7270,7 +7648,15 @@ impl VolumeCopyJob {
                 )));
             }
             *mounted = true;
-        }
+            // If the reply fails, the copy is deleted with every mark and write
+            // it took, so it takes none before.
+            let copied = store.find_volume(vid).map(|(_, v)| v);
+            if let Some(v) = &copied {
+                let _sync_guard = v.data_file_sync_lock().lock().unwrap();
+                v.stop_writes();
+            }
+            copied
+        };
         state.volume_state_notify.notify_one();
 
         // Send final response with last_append_at_ns. A failed send
@@ -7292,11 +7678,16 @@ impl VolumeCopyJob {
                 vid
             )));
         }
+        if let Some(v) = copied {
+            v.resume_writes();
+            // The mount was reported as read-only.
+            state.volume_state_notify.notify_one();
+        }
 
         Ok(())
     }
 
-    async fn cleanup_failed_copy(&mut self, e: Status, mounted: bool) {
+    async fn cleanup_failed_copy(&mut self, mut e: Status, mounted: bool) {
         let (state, req, vid, tx) = (&self.state, &self.req, self.vid, &self.tx);
         // An abandoned copy is otherwise invisible here: the error goes
         // to a channel nobody is reading. Logging it gives the operator
@@ -7325,9 +7716,7 @@ impl VolumeCopyJob {
         if mounted {
             let mut store = state.store.write().unwrap();
             match delete_replica_keep_remote(&mut store, vid) {
-                Ok(()) => {
-                    state.volume_state_notify.notify_one();
-                }
+                Ok(()) => {}
                 Err(e) => {
                     tracing::warn!(
                         "volume {} copy cleanup could not delete the mounted replica: {}",
@@ -7335,11 +7724,17 @@ impl VolumeCopyJob {
                         e
                     );
                     // A refused delete (e.g. the volume is compacting)
-                    // leaves it registered; unlinking its files now would
-                    // strand a live replica.
-                    keep_files = store.find_volume(vid).is_some();
+                    // leaves it open; unlinking its files now would strand
+                    // a live replica. One that failed partway broke the
+                    // copy, so the replaced replica goes back.
+                    unmount_closed_replica(&mut store, vid);
+                    if let Some((_, v)) = store.find_volume(vid) {
+                        v.resume_writes();
+                        keep_files = true;
+                    }
                 }
             }
+            state.volume_state_notify.notify_one();
         }
         if keep_files {
             // The mounted copy's files stay; the replica it displaced is
@@ -7353,7 +7748,9 @@ impl VolumeCopyJob {
                     e
                 );
             }
-            self.dest.restore_displaced_files();
+            e = self
+                .dest
+                .restore_replaced_replica(state, vid, &self.source.collection, e);
         }
         self.dest
             .release_reservation(&state.store.read().unwrap());
@@ -11707,6 +12104,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
+            replaced_access: None,
         };
         dest.remove_partial_files().unwrap();
 
@@ -11738,6 +12136,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
+            replaced_access: None,
         };
         dest.remove_partial_files().unwrap();
 
@@ -11782,6 +12181,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
+            replaced_access: None,
         };
         dest.remove_partial_files().unwrap();
 
@@ -11812,7 +12212,7 @@ mod tests {
     fn test_failed_copy_restores_displaced_files() {
         let tmp = TempDir::new().unwrap();
         let base = tmp.path().join("1").to_str().unwrap().to_string();
-        for ext in [".dat", ".idx", ".vif", ".rdb", ".sdx"] {
+        for ext in [".dat", ".idx", ".vif", ".rdb", ".sdx", ".unavailable"] {
             std::fs::write(format!("{base}{ext}"), b"replica").unwrap();
         }
         std::fs::write(format!("{base}.note"), b"stale marker").unwrap();
@@ -11825,10 +12225,11 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
+            replaced_access: None,
         };
         dest.displace_existing_files().unwrap();
 
-        for ext in [".dat", ".idx", ".vif", ".rdb", ".sdx", ".note"] {
+        for ext in [".dat", ".idx", ".vif", ".rdb", ".sdx", ".unavailable", ".note"] {
             assert!(
                 !std::path::Path::new(&format!("{base}{ext}")).exists(),
                 "displacement left {base}{ext} behind"
@@ -11839,7 +12240,7 @@ mod tests {
         dest.remove_partial_files().unwrap();
         dest.restore_displaced_files();
 
-        for ext in [".dat", ".idx", ".vif", ".rdb", ".sdx"] {
+        for ext in [".dat", ".idx", ".vif", ".rdb", ".sdx", ".unavailable"] {
             let path = format!("{base}{ext}");
             assert_eq!(
                 std::fs::read(&path).unwrap(),
@@ -11879,6 +12280,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
+            replaced_access: None,
         };
         dest.displace_existing_files().unwrap();
 
@@ -11919,6 +12321,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
+            replaced_access: None,
         };
         dest.displace_existing_files().unwrap();
 
@@ -11939,6 +12342,45 @@ mod tests {
         }
     }
 
+    // /proc/self/mem opens but cannot be read at offset 0, so the copy fails
+    // with the backup already created.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_failed_shared_vif_backup_leaves_no_partial() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("1").to_str().unwrap().to_string();
+        std::os::unix::fs::symlink("/proc/self/mem", format!("{base}.vif")).unwrap();
+        std::fs::write(format!("{base}.ecx"), b"ec-index").unwrap();
+        let copying = tmp.path().join("copying");
+        std::fs::create_dir(&copying).unwrap();
+        std::fs::write(copying.join("replaced_1.vif"), b"earlier").unwrap();
+
+        let mut dest = CopyDestination {
+            data_base_name: base.clone(),
+            idx_base_name: base.clone(),
+            disk_type: DiskType::HardDrive,
+            has_remote_dat: false,
+            loc_idx: 0,
+            reserved_space: std::sync::atomic::AtomicU64::new(0),
+            displaced_files: Vec::new(),
+            replaced_access: None,
+        };
+        dest.displace_existing_files().unwrap_err();
+        dest.restore_displaced_files();
+
+        let backups: Vec<_> = std::fs::read_dir(&copying)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(backups, ["replaced_1.vif"], "only the earlier backup stays");
+        assert!(
+            std::path::Path::new(&format!("{base}.vif"))
+                .symlink_metadata()
+                .is_ok(),
+            "the EC volume keeps its .vif"
+        );
+    }
+
     // A .vif shared with a sealed .ecx stays in place for the EC volume, but
     // the copy truncates it in place — so its content is still backed up and
     // a failed copy puts the original back.
@@ -11957,6 +12399,7 @@ mod tests {
             loc_idx: 0,
             reserved_space: std::sync::atomic::AtomicU64::new(0),
             displaced_files: Vec::new(),
+            replaced_access: None,
         };
         dest.displace_existing_files().unwrap();
 
@@ -12819,6 +13262,866 @@ mod tests {
             2,
             "the replica must hold the source's needles"
         );
+    }
+
+    // Tiering a replicated volume ends with a copy of the source's .idx and
+    // .vif onto each other replica. It must land on a disk under
+    // -minFreeSpace: that is what frees the replica's .dat there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_volume_copy_of_tiered_volume_replaces_replica_on_low_disk() {
+        let (source_service, _source_tmp, _s3_shutdown, _dat_bytes, _, _) =
+            make_remote_only_service("copy_to_low_disk");
+        let (port, _shutdown) = serve_source(source_service).await;
+
+        let (dest_service, dest_tmp) = make_local_service_with_volume("", None);
+        dest_service.state.store.write().unwrap().locations[0].min_free_space =
+            MinFreeSpace::Bytes(u64::MAX);
+        let dest_dat = format!("{}/1.dat", dest_tmp.path().to_str().unwrap());
+        assert!(std::path::Path::new(&dest_dat).exists());
+
+        run_volume_copy(&dest_service, port)
+            .await
+            .expect("the tiered copy must replace the replica");
+        {
+            let mut store = dest_service.state.store.write().unwrap();
+            let (_, vol) = store
+                .find_volume(VolumeId(1))
+                .expect("the tiered volume must be mounted");
+            assert!(vol.has_remote_file());
+            drop(vol);
+            assert!(
+                !std::path::Path::new(&dest_dat).exists(),
+                "the replaced .dat still takes space"
+            );
+            assert_eq!(store.locations[0].reserved_space.load(Ordering::Relaxed), 0);
+            store
+                .delete_volume(VolumeId(1), false, false, true)
+                .unwrap();
+        }
+
+        let err = run_volume_copy(&dest_service, port)
+            .await
+            .expect_err("without a replica to replace, a full disk must refuse the copy");
+        assert!(err.message().contains("no space left"), "{err:?}");
+    }
+
+    // On a disk under -minFreeSpace only an existing replica lets the copy in,
+    // so a failed copy that lost the replica could never be retried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_failed_volume_copy_puts_replaced_replica_back() {
+        for (shares_vif, read_only) in [(false, true), (true, false)] {
+            let (source_service, source_tmp, _s3_shutdown, _dat_bytes, _, _) =
+                make_remote_only_service("failed_copy_to_low_disk");
+            // The source still reports its status, but has no .idx to send.
+            std::fs::remove_file(source_tmp.path().join("1.idx")).unwrap();
+            let (port, _shutdown) = serve_source(source_service).await;
+
+            let (dest_service, dest_tmp) = make_local_service_with_volume("", None);
+            dest_service.state.store.write().unwrap().locations[0].min_free_space =
+                MinFreeSpace::Bytes(u64::MAX);
+            if shares_vif {
+                std::fs::write(dest_tmp.path().join("1.ecx"), b"ec-index").unwrap();
+            }
+            if read_only {
+                let store = dest_service.state.store.read().unwrap();
+                let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+                vol.set_read_only_persist(false, false).unwrap();
+            }
+            let vif = dest_tmp.path().join("1.vif");
+            let vif_before = std::fs::read(&vif).unwrap();
+
+            let err = run_volume_copy(&dest_service, port)
+                .await
+                .expect_err("a copy without the source's .idx must fail");
+            assert!(!err.message().contains("no space left"), "{err:?}");
+
+            let store = dest_service.state.store.read().unwrap();
+            let (_, vol) = store
+                .find_volume(VolumeId(1))
+                .expect("the replaced replica must be mounted again");
+            let mut needle = Needle {
+                id: NeedleId(11),
+                cookie: Cookie(0x3344),
+                ..Needle::default()
+            };
+            vol.read_needle(&mut needle).unwrap();
+            assert_eq!(needle.data, b"ec-generate");
+            assert_eq!(vol.is_no_write_or_delete(), read_only);
+            assert_eq!(std::fs::read(&vif).unwrap(), vif_before);
+            assert_eq!(store.locations[0].reserved_space.load(Ordering::Relaxed), 0);
+            assert!(
+                sorted_dir_names(dest_tmp.path().join("copying").to_str().unwrap()).is_empty(),
+                "no backups may survive the restore"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn is_root() -> bool {
+        // SAFETY: `geteuid` takes no arguments, reads no memory and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// A store with a data and an index directory, whose volume 1 holds needle 11.
+    #[cfg(unix)]
+    fn make_split_dir_store() -> (Store, TempDir, TempDir) {
+        let (data_tmp, idx_tmp) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                data_tmp.path().to_str().unwrap(),
+                idx_tmp.path().to_str().unwrap(),
+                10,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store
+            .add_volume(VolumeId(1), DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
+        let mut needle = Needle {
+            id: NeedleId(11),
+            cookie: Cookie(0x3344),
+            data: b"replica".to_vec(),
+            data_size: 7,
+            ..Needle::default()
+        };
+        let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+        vol.write_needle(&mut needle, true, false).unwrap();
+        drop(vol);
+        store.locations[0].check_disk_space();
+        std::fs::create_dir_all(idx_tmp.path().join("copying")).unwrap();
+        (store, data_tmp, idx_tmp)
+    }
+
+    // Deleting a replica takes its .dat before its .idx, so a disk that keeps
+    // the .idx leaves half a replica behind.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_volume_copy_puts_replica_back_when_its_delete_fails() {
+        if is_root() {
+            return;
+        }
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+
+        for (mark, no_write) in [
+            ("writable", (false, false)),
+            ("read-only", (true, false)),
+            ("can delete", (false, true)),
+            ("unavailable", (true, false)),
+            ("unavailable in memory", (true, false)),
+        ] {
+            let (dest_service, _tmp) = make_local_service_with_volume("", None);
+            let (store, data_tmp, idx_tmp) = make_split_dir_store();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            match mark {
+                "read-only" => vol.set_read_only_persist(false, false).unwrap(),
+                "can delete" => vol.set_read_only_persist(true, false).unwrap(),
+                "unavailable" => std::fs::write(vol.file_name(".unavailable"), mark).unwrap(),
+                "unavailable in memory" => {
+                    set_mode(data_tmp.path(), 0o555);
+                    vol.mark_unavailable(mark.to_string());
+                    set_mode(data_tmp.path(), 0o755);
+                }
+                _ => {}
+            }
+            drop(vol);
+            *dest_service.state.store.write().unwrap() = store;
+            set_mode(idx_tmp.path(), 0o555);
+            let result = run_volume_copy(&dest_service, port).await;
+            set_mode(idx_tmp.path(), 0o755);
+            let err = result.expect_err("a replica that cannot be deleted must refuse the copy");
+            assert!(
+                err.message().contains("failed to delete existing volume"),
+                "{err:?}"
+            );
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                dest_service.state.volume_state_notify.notified(),
+            )
+            .await
+            .expect("the heartbeat must hear of a replica that was unmounted");
+
+            let store = dest_service.state.store.read().unwrap();
+            let (_, vol) = store
+                .find_volume(VolumeId(1))
+                .expect("the replica must stay mounted");
+            assert_eq!(
+                (vol.is_no_write_or_delete(), vol.is_no_write_can_delete()),
+                no_write,
+                "{mark}"
+            );
+            let mut read = Needle {
+                id: NeedleId(11),
+                cookie: Cookie(0x3344),
+                ..Needle::default()
+            };
+            if mark.starts_with("unavailable") {
+                let err = vol.read_needle(&mut read).expect_err(mark);
+                assert!(
+                    matches!(&err, crate::storage::volume::VolumeError::Unavailable(reason) if reason == mark),
+                    "{err:?}"
+                );
+            } else {
+                vol.read_needle(&mut read).unwrap();
+                assert_eq!(read.data, b"replica");
+            }
+            assert!(data_tmp.path().join("1.dat").exists());
+            for dir in [&data_tmp, &idx_tmp] {
+                assert!(
+                    sorted_dir_names(dir.path().join("copying").to_str().unwrap()).is_empty(),
+                    "no backups may survive the restore"
+                );
+            }
+            assert_eq!(store.locations[0].reserved_space.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    // A write whose fsync fails can make the replica unavailable until the
+    // moment it lets go of the volume.
+    #[cfg(unix)]
+    #[test]
+    fn test_stop_writes_waits_for_the_write_in_flight() {
+        let (store, _data_tmp, _idx_tmp) = make_split_dir_store();
+        let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+        let vol = &vol;
+        std::thread::scope(|s| {
+            let sync_guard = vol.data_file_sync_lock().lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let claim = vol.claim_compaction().unwrap();
+                tx.send(ReplicaAccess::stop_writes(vol, &claim))
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(100))
+                    .is_err(),
+                "read while a write was in flight"
+            );
+            drop(sync_guard);
+            let access = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert!(!access.no_write_or_delete);
+        });
+        let mut late = Needle {
+            id: NeedleId(12),
+            data: b"late".to_vec(),
+            data_size: 4,
+            ..Needle::default()
+        };
+        assert!(
+            vol.write_needle(&mut late, true, true).is_err(),
+            "a write after the read can still make the volume unavailable"
+        );
+        assert!(
+            vol.delete_needle(&mut late, true).is_err(),
+            "a delete after the read can still make the volume unavailable"
+        );
+
+        use crate::storage::volume::VolumeError;
+        for marked in [
+            vol.set_read_only_persist(false, true),
+            vol.set_read_only_persist(true, false),
+            vol.set_writable(false).map(|_| ()),
+        ] {
+            assert!(
+                matches!(marked, Err(VolumeError::BeingReplaced(_))),
+                "a failed copy would lose the mark: {marked:?}"
+            );
+        }
+        vol.resume_writes();
+        vol.write_needle(&mut late, true, true).unwrap();
+        vol.set_read_only_persist(false, true).unwrap();
+        vol.set_writable(false).unwrap();
+    }
+
+    // A failed copy puts the replaced replica back, so its collection must not
+    // be reported as deleted meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_delete_collection_refuses_while_a_copy_replaces_a_replica() {
+        let vid = VolumeId(1);
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        for loc in &service.state.store.read().unwrap().locations {
+            loc.check_disk_space();
+        }
+        let delete = |collection: &str| {
+            service.delete_collection(Request::new(volume_server_pb::DeleteCollectionRequest {
+                collection: collection.to_string(),
+            }))
+        };
+        let mounted = || {
+            let store = service.state.store.read().unwrap();
+            store.find_volume(vid).is_some()
+        };
+
+        let mut client = service
+            .connect_to_copy_source(vid, &format!("127.0.0.1:1.{port}"))
+            .await
+            .unwrap();
+        let source = SourceVolumeStatus::fetch(&mut client, 1).await.unwrap();
+        let claim = VolumeCopyClaim::try_new(&service.state, vid).unwrap();
+        let req = volume_server_pb::VolumeCopyRequest {
+            volume_id: 1,
+            ..Default::default()
+        };
+        let mut dest = service
+            .plan_copy_destination(&req, vid, &source, true, 0)
+            .unwrap();
+        assert!(!mounted());
+        let err = delete("").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
+        delete("other").await.unwrap();
+
+        dest.restore_replaced_replica(&service.state, vid, "", Status::cancelled("caller left"));
+        drop(claim);
+        assert!(mounted());
+        // A later copy replaces nothing until it takes a replica itself.
+        let _later = VolumeCopyClaim::try_new(&service.state, vid).unwrap();
+        delete("").await.unwrap();
+        assert!(!mounted());
+    }
+
+    // Files a failed copy could not put back belong to no mounted volume, yet
+    // they hold the collection's data.
+    #[tokio::test]
+    async fn test_delete_collection_removes_kept_backups() {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let copying = tmp.path().join("copying");
+        std::fs::create_dir_all(&copying).unwrap();
+        let kept = ["replaced_2.dat", "replaced_c_3.dat", "replaced_c_d_2.dat"];
+        for name in ["replaced_c_2.dat", "replaced_c_2.idx.2"]
+            .iter()
+            .chain(&kept)
+        {
+            std::fs::write(copying.join(name), b"kept").unwrap();
+        }
+        let _in_flight = VolumeCopyClaim::try_new(&service.state, VolumeId(3)).unwrap();
+        let delete = || {
+            service.delete_collection(Request::new(volume_server_pb::DeleteCollectionRequest {
+                collection: "c".to_string(),
+            }))
+        };
+
+        delete().await.unwrap();
+        assert_eq!(sorted_dir_names(copying.to_str().unwrap()), kept);
+
+        // A directory cannot be removed as a backup.
+        std::fs::create_dir(copying.join("replaced_c_2.dat")).unwrap();
+        delete().await.unwrap_err();
+    }
+
+    // A copy whose reply fails is discarded with every mark and write it took,
+    // unless it refuses its delete and stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_copy_refuses_marks_and_writes_until_its_reply_is_sent() {
+        let vid = VolumeId(1);
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+        for (replaces, sent, stays) in [
+            (true, true, true),
+            (true, false, false),
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let (service, _tmp) = make_local_service_with_volume("", None);
+            if !replaces {
+                delete_replica_keep_remote(&mut service.state.store.write().unwrap(), vid).unwrap();
+            }
+            for loc in &service.state.store.read().unwrap().locations {
+                loc.check_disk_space();
+            }
+            let find = || {
+                let store = service.state.store.read().unwrap();
+                store.find_volume(vid).map(|(_, v)| v)
+            };
+            let write = |vol: &crate::storage::volume::Volume| {
+                let mut late = Needle {
+                    id: NeedleId(12),
+                    data: b"late".to_vec(),
+                    data_size: 4,
+                    ..Needle::default()
+                };
+                vol.write_needle(&mut late, true, false)
+            };
+
+            let mut client = service
+                .connect_to_copy_source(vid, &format!("127.0.0.1:1.{port}"))
+                .await
+                .unwrap();
+            let source = SourceVolumeStatus::fetch(&mut client, 1).await.unwrap();
+            let req = volume_server_pb::VolumeCopyRequest {
+                volume_id: 1,
+                ..Default::default()
+            };
+            let mut dest = service
+                .plan_copy_destination(&req, vid, &source, replaces, 0)
+                .unwrap();
+            dest.displace_existing_files().unwrap();
+            dest.remove_partial_files().unwrap();
+            // The reply waits until the message before it is read.
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            tx.send(Ok(volume_server_pb::VolumeCopyResponse::default()))
+                .await
+                .unwrap();
+            let mut job = VolumeCopyJob {
+                state: service.state.clone(),
+                req,
+                vid,
+                source,
+                source_status_before: None,
+                dest,
+                preallocate_size: 0,
+                tx,
+                _copy_claim: VolumeCopyClaim::try_new(&service.state, vid).unwrap(),
+            };
+
+            let mut mounted = false;
+            let caller = async {
+                let copied = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    loop {
+                        if let Some(vol) = find() {
+                            return vol;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the copy must mount");
+                let refused = (
+                    copied.set_read_only_persist(false, false),
+                    write(&copied).is_err(),
+                );
+                // Drain the permit the mount left.
+                let notify = &service.state.volume_state_notify;
+                let _ = tokio::time::timeout(std::time::Duration::ZERO, notify.notified()).await;
+                if sent {
+                    rx.recv().await.unwrap().unwrap();
+                } else {
+                    rx.close();
+                }
+                (copied, refused)
+            };
+            let (result, (copied, (marked, write_refused))) =
+                tokio::join!(job.run(&mut client, &mut mounted), caller);
+            assert!(
+                matches!(
+                    marked,
+                    Err(crate::storage::volume::VolumeError::BeingReplaced(_))
+                ),
+                "a mark was accepted before the reply: {marked:?}"
+            );
+            assert!(write_refused, "a write was accepted before the reply");
+            assert_eq!(result.is_ok(), sent, "{result:?}");
+            if let Err(e) = result {
+                let claim = stays.then(|| copied.claim_compaction().unwrap());
+                job.cleanup_failed_copy(e, mounted).await;
+                drop(claim);
+            }
+
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::ZERO,
+                    service.state.volume_state_notify.notified()
+                )
+                .await
+                .is_ok(),
+                "the heartbeat must hear that the volume takes writes again"
+            );
+            let vol = find();
+            if !replaces && !stays {
+                assert!(vol.is_none(), "a discarded copy is still mounted");
+                continue;
+            }
+            let vol = vol.expect("a replica must be mounted");
+            assert_eq!(vol.file_count() == copied.file_count(), stays);
+            write(&vol).unwrap();
+            vol.set_read_only_persist(false, false).unwrap();
+        }
+    }
+
+    // The copy waits for the write in flight under the store lock, so a commit
+    // must be refused there, not waited out.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_copy_refuses_a_replica_being_compacted() {
+        let vid = VolumeId(1);
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+        let (dest_service, _tmp) = make_local_service_with_volume("", None);
+        let (store, data_tmp, _idx_tmp) = make_split_dir_store();
+        let (_, vol) = store.find_volume(vid).unwrap();
+        *dest_service.state.store.write().unwrap() = store;
+
+        let claim = vol.claim_compaction().unwrap();
+        let err = run_volume_copy(&dest_service, port)
+            .await
+            .expect_err("a compacting replica must stay");
+        assert!(err.message().contains("compacting"), "{err:?}");
+        drop(claim);
+        assert!(!data_tmp.path().join("copying").exists());
+        let mut late = Needle {
+            id: NeedleId(12),
+            data: b"late".to_vec(),
+            data_size: 4,
+            ..Needle::default()
+        };
+        vol.write_needle(&mut late, true, false).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_delete_and_unmount_refuse_a_volume_being_copied() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let vid = VolumeId(1);
+        let claim = VolumeCopyClaim::try_new(&service.state, vid).unwrap();
+        let delete = || {
+            service.volume_delete(Request::new(volume_server_pb::VolumeDeleteRequest {
+                volume_id: vid.0,
+                ..Default::default()
+            }))
+        };
+
+        let deleted = delete().await.unwrap_err();
+        let unmounted = service
+            .volume_unmount(Request::new(volume_server_pb::VolumeUnmountRequest {
+                volume_id: vid.0,
+            }))
+            .await
+            .unwrap_err();
+        for err in [deleted, unmounted] {
+            assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
+            assert!(err.message().contains("is being copied"), "{err:?}");
+        }
+        let mounted = || {
+            let store = service.state.store.read().unwrap();
+            store.find_volume(vid).is_some()
+        };
+        assert!(mounted());
+
+        drop(claim);
+        delete().await.unwrap();
+        assert!(!mounted());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_replica_takes_writes_again_when_it_cannot_be_backed_up() {
+        if is_root() {
+            return;
+        }
+        let vid = VolumeId(1);
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+        for read_only in [false, true] {
+            let (dest_service, _tmp) = make_local_service_with_volume("", None);
+            let (store, data_tmp, _idx_tmp) = make_split_dir_store();
+            let copying = data_tmp.path().join("copying");
+            std::fs::create_dir_all(&copying).unwrap();
+            let (_, vol) = store.find_volume(vid).unwrap();
+            if read_only {
+                vol.set_read_only_persist(false, false).unwrap();
+            }
+            *dest_service.state.store.write().unwrap() = store;
+
+            set_mode(&copying, 0o555);
+            let result = run_volume_copy(&dest_service, port).await;
+            set_mode(&copying, 0o755);
+            let err = result.expect_err("a replica that cannot be backed up must stay");
+            assert!(err.message().contains("preserve files"), "{err:?}");
+            let mut late = Needle {
+                id: NeedleId(12),
+                data: b"late".to_vec(),
+                data_size: 4,
+                ..Needle::default()
+            };
+            assert_eq!(
+                vol.write_needle(&mut late, true, false).is_err(),
+                read_only,
+                "the replica must refuse what it refused before"
+            );
+        }
+    }
+
+    // A replica that a failed delete closed has no data behind it, so it must
+    // not stay registered when its files cannot go back.
+    #[cfg(unix)]
+    #[test]
+    fn test_closed_replica_leaves_the_store_when_its_files_stay_away() {
+        if is_root() {
+            return;
+        }
+        let vid = VolumeId(1);
+        let (mut store, data_tmp, idx_tmp) = make_split_dir_store();
+        let mut links = Vec::new();
+        let (_, vol) = store.find_volume(vid).unwrap();
+        link_replaced_volume_files(&vol, &mut links).unwrap();
+        drop(vol);
+        let copying = data_tmp.path().join("copying");
+        set_mode(idx_tmp.path(), 0o555);
+        let deleted = delete_replica_keep_remote(&mut store, vid);
+        set_mode(&copying, 0o555);
+        let err = keep_existing_replica(
+            &mut store,
+            vid,
+            &links,
+            ReplicaAccess::default(),
+            Status::internal("not deleted"),
+        );
+        set_mode(&copying, 0o755);
+        set_mode(idx_tmp.path(), 0o755);
+        deleted.expect_err("the .idx cannot be removed");
+        assert!(err.message().contains("replaced_1.dat"), "{err:?}");
+        assert!(store.find_volume(vid).is_none());
+    }
+
+    // A caller that leaves once the copy is mounted has it deleted again. A
+    // refused delete leaves a live copy; one that fails partway breaks it, and
+    // the backups are all that is left.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_failed_delete_of_a_mounted_copy_keeps_backups() {
+        if is_root() {
+            return;
+        }
+        let vid = VolumeId(1);
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+        let source_data_node = format!("127.0.0.1:1.{port}");
+
+        for refused in [false, true] {
+            let (service, _tmp) = make_local_service_with_volume("", None);
+            let (mut store, data_tmp, idx_tmp) = make_split_dir_store();
+            let data_copying = data_tmp.path().join("copying");
+            let idx_copying = idx_tmp.path().join("copying");
+            std::fs::create_dir_all(&data_copying).unwrap();
+            std::fs::write(data_copying.join("replaced_1.dat"), b"earlier").unwrap();
+            let replica_dat = std::fs::read(data_tmp.path().join("1.dat")).unwrap();
+
+            let mut client = service
+                .connect_to_copy_source(vid, &source_data_node)
+                .await
+                .unwrap();
+            let source = SourceVolumeStatus::fetch(&mut client, 1).await.unwrap();
+            let (links, access) = delete_existing_replica(&mut store, vid, &source).unwrap();
+            store
+                .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            let claim = refused.then(|| {
+                let (_, copied) = store.find_volume(vid).unwrap();
+                copied.claim_compaction().unwrap()
+            });
+            *service.state.store.write().unwrap() = store;
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let mut job = VolumeCopyJob {
+                state: service.state.clone(),
+                req: volume_server_pb::VolumeCopyRequest {
+                    volume_id: 1,
+                    source_data_node: source_data_node.clone(),
+                    ..Default::default()
+                },
+                vid,
+                source,
+                source_status_before: None,
+                dest: CopyDestination {
+                    data_base_name: data_tmp.path().join("1").to_str().unwrap().to_string(),
+                    idx_base_name: idx_tmp.path().join("1").to_str().unwrap().to_string(),
+                    disk_type: DiskType::HardDrive,
+                    has_remote_dat: false,
+                    loc_idx: 0,
+                    reserved_space: std::sync::atomic::AtomicU64::new(0),
+                    displaced_files: links,
+                    replaced_access: Some(access),
+                },
+                preallocate_size: 0,
+                tx,
+                _copy_claim: VolumeCopyClaim::try_new(&service.state, vid).unwrap(),
+            };
+            set_mode(idx_tmp.path(), 0o555);
+            job.cleanup_failed_copy(Status::cancelled("caller left"), true)
+                .await;
+            set_mode(idx_tmp.path(), 0o755);
+            drop(claim);
+
+            let err = rx.recv().await.unwrap().unwrap_err();
+            assert!(err.message().starts_with("caller left"), "{err:?}");
+            let store = service.state.store.read().unwrap();
+            assert_eq!(store.find_volume(vid).is_some(), refused);
+            let idx_backups = sorted_dir_names(idx_copying.to_str().unwrap());
+            if refused {
+                assert!(idx_backups.is_empty(), "{idx_backups:?}");
+            } else {
+                assert_eq!(idx_backups, ["replaced_1.idx"]);
+                assert!(err.message().contains("replaced_1.idx"), "{err:?}");
+                assert_eq!(
+                    std::fs::read(data_tmp.path().join("1.dat")).unwrap(),
+                    replica_dat
+                );
+            }
+            assert_eq!(
+                sorted_dir_names(data_copying.to_str().unwrap()),
+                ["replaced_1.dat"]
+            );
+            assert_eq!(
+                std::fs::read(data_copying.join("replaced_1.dat")).unwrap(),
+                b"earlier"
+            );
+        }
+    }
+
+    // A replica with a file missing must not be mounted: the next copy would
+    // take the rest for a replica. The error names the files that were kept.
+    #[tokio::test]
+    async fn test_replica_with_unrestored_file_stays_unmounted() {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let base = tmp.path().join("1").to_str().unwrap().to_string();
+        let mut links = Vec::new();
+        {
+            let mut store = service.state.store.write().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            link_replaced_volume_files(&vol, &mut links).unwrap();
+            drop(vol);
+            delete_replica_keep_remote(&mut store, VolumeId(1)).unwrap();
+        }
+        let mut dest = CopyDestination {
+            data_base_name: base.clone(),
+            idx_base_name: base.clone(),
+            disk_type: DiskType::HardDrive,
+            has_remote_dat: false,
+            loc_idx: 0,
+            reserved_space: std::sync::atomic::AtomicU64::new(0),
+            displaced_files: links,
+            replaced_access: Some(ReplicaAccess::default()),
+        };
+        let mut restore = || {
+            dest.restore_replaced_replica(
+                &service.state,
+                VolumeId(1),
+                "",
+                Status::unavailable("copy failed"),
+            )
+        };
+        let is_mounted = || {
+            let store = service.state.store.read().unwrap();
+            store.find_volume(VolumeId(1)).is_some()
+        };
+
+        // A directory cannot be removed as a leftover file.
+        std::fs::create_dir(format!("{base}.idx")).unwrap();
+        let err = restore();
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(err.message().starts_with("copy failed; "), "{err:?}");
+        let kept = tmp.path().join("copying").join("replaced_1.idx");
+        assert!(err.message().contains(kept.to_str().unwrap()), "{err:?}");
+        assert!(kept.exists());
+        assert!(!is_mounted());
+
+        std::fs::remove_dir(format!("{base}.idx")).unwrap();
+        assert_eq!(restore().message(), "copy failed");
+        assert!(!kept.exists());
+        assert!(is_mounted());
+    }
+
+    fn make_two_disk_store(disk1: &TempDir, disk2: &TempDir) -> Store {
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        for disk in [disk1, disk2] {
+            let dir = disk.path().to_str().unwrap();
+            store
+                .add_location(
+                    dir,
+                    dir,
+                    10,
+                    DiskType::HardDrive,
+                    MinFreeSpace::Percent(1.0),
+                    Vec::new(),
+                )
+                .unwrap();
+        }
+        store
+    }
+
+    // A backup that an earlier copy could not put back may be the only intact
+    // file, so only a copy that landed may remove it.
+    #[test]
+    fn test_earlier_replica_backup_stays_until_a_copy_lands() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("1").to_str().unwrap().to_string();
+        let other_disk = TempDir::new().unwrap();
+        let store = make_two_disk_store(&tmp, &other_disk);
+        let copying = tmp.path().join("copying");
+        std::fs::create_dir(&copying).unwrap();
+        std::fs::write(copying.join("replaced_1.dat"), b"earlier").unwrap();
+        let other_copying = other_disk.path().join("copying");
+        std::fs::create_dir(&other_copying).unwrap();
+        for name in ["replaced_1.dat", "replaced_1.idx.2"] {
+            std::fs::write(other_copying.join(name), b"earlier").unwrap();
+        }
+        let others = ["replaced_1.dat.bak", "replaced_11.dat", "replaced_c_1.dat"];
+        for name in others {
+            std::fs::write(copying.join(name), b"other").unwrap();
+        }
+        std::fs::write(format!("{base}.dat"), b"replica").unwrap();
+
+        let mut dest = CopyDestination {
+            data_base_name: base.clone(),
+            idx_base_name: base.clone(),
+            disk_type: DiskType::HardDrive,
+            has_remote_dat: false,
+            loc_idx: 0,
+            reserved_space: std::sync::atomic::AtomicU64::new(0),
+            displaced_files: Vec::new(),
+            replaced_access: None,
+        };
+        let earlier = || std::fs::read(copying.join("replaced_1.dat")).unwrap();
+        dest.displace_existing_files().unwrap();
+        assert_eq!(earlier(), b"earlier");
+        dest.restore_displaced_files();
+        assert_eq!(std::fs::read(format!("{base}.dat")).unwrap(), b"replica");
+        assert_eq!(earlier(), b"earlier");
+
+        dest.displace_existing_files().unwrap();
+        dest.drop_displaced_files();
+        dest.drop_earlier_backups(&store);
+        assert_eq!(sorted_dir_names(copying.to_str().unwrap()), others);
+        assert!(sorted_dir_names(other_copying.to_str().unwrap()).is_empty());
+    }
+
+    // A directory can allow removing a file by name but not listing it.
+    #[cfg(unix)]
+    #[test]
+    fn test_landed_copy_removes_its_backups_without_a_listing() {
+        if is_root() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let store = make_two_disk_store(&tmp, &TempDir::new().unwrap());
+        let base = tmp.path().join("1").to_str().unwrap().to_string();
+        std::fs::write(format!("{base}.dat"), b"replica").unwrap();
+        let mut dest = CopyDestination {
+            data_base_name: base.clone(),
+            idx_base_name: base,
+            disk_type: DiskType::HardDrive,
+            has_remote_dat: false,
+            loc_idx: 0,
+            reserved_space: std::sync::atomic::AtomicU64::new(0),
+            displaced_files: Vec::new(),
+            replaced_access: None,
+        };
+        dest.displace_existing_files().unwrap();
+        let copying = tmp.path().join("copying");
+        set_mode(&copying, 0o300);
+        dest.drop_displaced_files();
+        dest.drop_earlier_backups(&store);
+        set_mode(&copying, 0o755);
+        assert!(sorted_dir_names(copying.to_str().unwrap()).is_empty());
     }
 
     // A deleted-count difference alone is counter drift, not a bad copy: the

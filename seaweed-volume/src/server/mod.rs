@@ -32,6 +32,7 @@ impl From<VolumeError> for Status {
             }
             VolumeError::InsufficientSpace { .. } => Status::resource_exhausted(message),
             VolumeError::AlreadyExists => Status::already_exists(message),
+            VolumeError::BeingReplaced(_) => Status::unavailable(message),
             _ => Status::internal(message),
         }
     }
@@ -88,6 +89,10 @@ mod tests {
             Code::ResourceExhausted
         );
         assert_eq!(code(VolumeError::AlreadyExists), Code::AlreadyExists);
+        assert_eq!(
+            code(VolumeError::BeingReplaced(VolumeId(7))),
+            Code::Unavailable
+        );
         assert_eq!(code(VolumeError::NotInitialized), Code::Internal);
         assert_eq!(
             code(TierError::NotFound("gone".into()).into()),

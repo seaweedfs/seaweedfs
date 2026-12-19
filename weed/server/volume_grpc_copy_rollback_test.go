@@ -3,7 +3,10 @@ package weed_server
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 )
 
 func TestLinkReplacedVolumeFilesPreservesPresentFiles(t *testing.T) {
@@ -128,5 +131,95 @@ func TestRestoreReplacedVolumeFilesReplacesSurvivingPartial(t *testing.T) {
 	}
 	if _, err := os.Stat(links[0]); !os.IsNotExist(err) {
 		t.Fatalf("link %s should be consumed by the restore", links[0])
+	}
+}
+
+// A backup that an earlier copy could not put back may be the only intact
+// file, so only a copy that landed may remove it.
+func TestEarlierReplacedBackupStaysUntilACopyLands(t *testing.T) {
+	dir := t.TempDir()
+	dat := filepath.Join(dir, "1.dat")
+	copying := filepath.Join(dir, "copying")
+	if err := os.Mkdir(copying, 0755); err != nil {
+		t.Fatal(err)
+	}
+	earlier := filepath.Join(copying, "replaced_1.dat")
+	others := []string{"replaced_1.dat.bak", "replaced_11.dat", "replaced_c_1.dat"}
+	for name, content := range map[string]string{dat: "replica", earlier: "earlier"} {
+		if err := os.WriteFile(name, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range others {
+		if err := os.WriteFile(filepath.Join(copying, name), []byte("other"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkContent := func(name, want string) {
+		t.Helper()
+		if got, err := os.ReadFile(name); err != nil || string(got) != want {
+			t.Fatalf("%s = %q, %v; want %q", name, got, err, want)
+		}
+	}
+
+	links, complete := linkReplacedVolumeFiles(dat)
+	if !complete || len(links) != 1 {
+		t.Fatalf("link setup failed: links=%v complete=%v", links, complete)
+	}
+	checkContent(earlier, "earlier")
+	if err := os.Remove(dat); err != nil {
+		t.Fatal(err)
+	}
+	if unrestored := restoreReplacedVolumeFiles(links); len(unrestored) != 0 {
+		t.Fatalf("unrestored links %v", unrestored)
+	}
+	checkContent(dat, "replica")
+	checkContent(earlier, "earlier")
+
+	if _, complete = linkReplacedVolumeFiles(dat); !complete {
+		t.Fatal("linking the replica again failed")
+	}
+	locations := []*storage.DiskLocation{{Directory: dir, IdxDirectory: dir}}
+	if err := removeReplacedBackups(locations, func(volumeName string) bool { return volumeName == "1" }); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(copying)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var left []string
+	for _, entry := range entries {
+		left = append(left, entry.Name())
+	}
+	slices.Sort(left)
+	slices.Sort(others)
+	if !slices.Equal(left, others) {
+		t.Fatalf("copying/ holds %v, want %v", left, others)
+	}
+}
+
+func TestRestoreReplacedVolumeFilesReportsUnrestoredFile(t *testing.T) {
+	dir := t.TempDir()
+	dat := filepath.Join(dir, "1.dat")
+	if err := os.WriteFile(dat, []byte("replica"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	links, complete := linkReplacedVolumeFiles(dat)
+	if !complete || len(links) != 1 {
+		t.Fatalf("link setup failed: links=%v complete=%v", links, complete)
+	}
+	if err := os.Remove(dat); err != nil {
+		t.Fatal(err)
+	}
+	// a directory with a file in it cannot be removed as a leftover
+	if err := os.MkdirAll(filepath.Join(dat, "x"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if unrestored := restoreReplacedVolumeFiles(links); !slices.Equal(unrestored, links) {
+		t.Fatalf("unrestored = %v, want %v", unrestored, links)
+	}
+	if got, err := os.ReadFile(links[0]); err != nil || string(got) != "replica" {
+		t.Fatalf("the backup must stay: %q, %v", got, err)
 	}
 }

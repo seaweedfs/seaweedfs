@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -405,14 +406,44 @@ func (s *Store) ReserveFreeLocation(need uint64, filterFn func(location *DiskLoc
 	if location == nil {
 		return nil
 	}
-	status := diskStatusOf(location.Directory)
-	location.ReservedSpace.Add(need)
-	if available := location.MinFreeSpace.AvailableSpace(status.Free, status.All); available > location.ReservedSpace.Load() {
-		location.AvailableSpace.Store(available - location.ReservedSpace.Load())
-	} else {
-		location.AvailableSpace.Store(0)
-	}
+	location.reserveSpace(need)
 	return location
+}
+
+func (l *DiskLocation) reserveSpace(need uint64) {
+	status := diskStatusOf(l.Directory)
+	l.ReservedSpace.Add(need)
+	if available := l.MinFreeSpace.AvailableSpace(status.Free, status.All); available > l.ReservedSpace.Load() {
+		l.AvailableSpace.Store(available - l.ReservedSpace.Load())
+	} else {
+		l.AvailableSpace.Store(0)
+	}
+}
+
+// ReserveReplacedLocation reserves need on the location where a remote-backed
+// copy can replace the replica of vid although ReserveFreeLocation refuses the
+// disk as low on space: one .idx takes the place of another and a local .dat
+// goes away, so the index disk only has to hold need bytes until the swap, and
+// the data disk the .vif and the .note.
+func (s *Store) ReserveReplacedLocation(vid needle.VolumeId, diskType DiskType, need uint64) *DiskLocation {
+	s.volumeCreateLock.Lock()
+	defer s.volumeCreateLock.Unlock()
+	for _, location := range s.Locations {
+		if location.DiskType != diskType || location.readOnlyMount || location.isDiskUnavailable.Load() {
+			continue
+		}
+		if _, found := location.FindVolume(vid); !found {
+			continue
+		}
+		if diskStatusOf(location.Directory).Free <= volumeCreateVifBytes {
+			continue
+		}
+		if diskStatusOf(location.IdxDirectory).Free > location.ReservedSpace.Load()+need {
+			location.reserveSpace(need)
+			return location
+		}
+	}
+	return nil
 }
 
 // ReleaseFreeLocation returns space ReserveFreeLocation charged when the copy
@@ -1080,6 +1111,10 @@ func (s *Store) MarkVolumeReadonly(i needle.VolumeId, canDelete bool, persist bo
 		}
 	}
 	v.noWriteLock.Lock()
+	if v.writesStopped {
+		v.noWriteLock.Unlock()
+		return fmt.Errorf("volume %d is %w", i, ErrVolumeBeingReplaced)
+	}
 	if canDelete && !persist && v.noWriteOrDelete {
 		// a transient canDelete mark (the master's quarantine) must not
 		// relax a strict freeze, such as an encode's, that it raced
@@ -1137,6 +1172,10 @@ func (s *Store) MarkVolumeWritable(i needle.VolumeId, onlyCanDelete bool) error 
 		v.noWriteLock.Unlock()
 		return fmt.Errorf("volume %d cannot be marked writable: %w", i, v.UnavailableError())
 	}
+	if v.writesStopped {
+		v.noWriteLock.Unlock()
+		return fmt.Errorf("volume %d is %w", i, ErrVolumeBeingReplaced)
+	}
 	if onlyCanDelete && v.noWriteOrDelete {
 		v.noWriteLock.Unlock()
 		return ErrVolumeStrictReadOnly
@@ -1177,18 +1216,25 @@ func (s *Store) MarkVolumeWritable(i needle.VolumeId, onlyCanDelete bool) error 
 // succeed. A validator failure unloads the volume before returning the error,
 // so an invalid newly copied replica is never announced to the master.
 func (s *Store) MountVolume(i needle.VolumeId, collection *string, validators ...func(*Volume) error) error {
-	return s.mountVolume(i, collection, false, validators...)
+	return s.mountVolume(i, collection, false, nil, validators...)
 }
 
 // MountVolumeClaimed mounts a volume whose copy guard the caller already
-// holds, so the load guard does not skip the owner's own load.
-func (s *Store) MountVolumeClaimed(i needle.VolumeId, collection *string, validators ...func(*Volume) error) error {
-	return s.mountVolume(i, collection, true, validators...)
+// holds, so the load guard does not skip the owner's own load. It runs prepare
+// before the volume can be found.
+func (s *Store) MountVolumeClaimed(i needle.VolumeId, collection *string, prepare ...func(*Volume)) error {
+	return s.mountVolume(i, collection, true, prepare)
 }
 
-func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad bool, validators ...func(*Volume) error) error {
+// MountVolumeStopped is MountVolumeClaimed for a volume that refuses writes and
+// marks from the moment it can be found until ResumeVolumeWrites.
+func (s *Store) MountVolumeStopped(i needle.VolumeId, collection *string, validators ...func(*Volume) error) error {
+	return s.mountVolume(i, collection, true, []func(*Volume){func(v *Volume) { v.StopWrites() }}, validators...)
+}
+
+func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad bool, prepare []func(*Volume), validators ...func(*Volume) error) error {
 	for diskId, location := range s.Locations {
-		if found := location.LoadVolume(uint32(diskId), i, s.NeedleMapKind, collection, ownLoad); found == true {
+		if found := location.LoadVolume(uint32(diskId), i, s.NeedleMapKind, collection, ownLoad, prepare...); found == true {
 			glog.V(0).Infof("mount volume %d", i)
 			v := s.findVolume(i)
 			v.diskId = uint32(diskId) // Set disk ID when mounting
@@ -1203,18 +1249,7 @@ func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad bool,
 					return err
 				}
 			}
-			readOnly, readOnlyCanDelete := v.reportedReadOnly()
-			s.NewVolumesChan <- &master_pb.VolumeShortInformationMessage{
-				Id:                uint32(v.Id),
-				Collection:        v.Collection,
-				ReplicaPlacement:  uint32(v.ReplicaPlacement.Byte()),
-				Version:           uint32(v.Version()),
-				Ttl:               v.Ttl.ToUint32(),
-				DiskType:          string(v.location.DiskType),
-				DiskId:            uint32(diskId),
-				ReadOnly:          readOnly,
-				ReadOnlyCanDelete: readOnlyCanDelete,
-			}
+			s.announceVolume(v)
 			s.UpdateMaxVolumeIdSeen(i)
 			return nil
 		}
@@ -1223,7 +1258,42 @@ func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad bool,
 	return fmt.Errorf("volume %d not found on disk", i)
 }
 
-func (s *Store) UnmountVolume(i needle.VolumeId) error {
+func (s *Store) announceVolume(v *Volume) {
+	readOnly, readOnlyCanDelete := v.reportedReadOnly()
+	s.NewVolumesChan <- &master_pb.VolumeShortInformationMessage{
+		Id:                uint32(v.Id),
+		Collection:        v.Collection,
+		ReplicaPlacement:  uint32(v.ReplicaPlacement.Byte()),
+		Version:           uint32(v.Version()),
+		Ttl:               v.Ttl.ToUint32(),
+		DiskType:          string(v.location.DiskType),
+		DiskId:            v.diskId,
+		ReadOnly:          readOnly,
+		ReadOnlyCanDelete: readOnlyCanDelete,
+	}
+}
+
+// ResumeVolumeWrites resumes a volume MountVolumeStopped mounted, and so
+// announced as read-only. One deleted since then is not announced again.
+func (s *Store) ResumeVolumeWrites(v *Volume) {
+	v.ResumeWrites()
+	if mounted, _ := v.location.FindVolume(v.Id); mounted == v {
+		s.announceVolume(v)
+	}
+}
+
+// DropRemovedVolumes drops queued announcements of volumes removed since. A
+// removal is queued once the volume is gone, so the master hears of it after
+// the announcement of a volume that is still here.
+func (s *Store) DropRemovedVolumes(announced []*master_pb.VolumeShortInformationMessage) []*master_pb.VolumeShortInformationMessage {
+	return slices.DeleteFunc(announced, func(m *master_pb.VolumeShortInformationMessage) bool {
+		_, found := s.Locations[m.DiskId].FindVolume(needle.VolumeId(m.Id))
+		return !found
+	})
+}
+
+// UnmountVolume unloads every copy of the volume, or only the given ones.
+func (s *Store) UnmountVolume(i needle.VolumeId, only ...*Volume) error {
 	// A volume id can be mounted on more than one disk of this server (e.g. a stale
 	// twin re-attached after a disk repair, since NewStore has no cross-disk
 	// duplicate guard). Unmount every copy, not just the first match, so a stale
@@ -1232,7 +1302,7 @@ func (s *Store) UnmountVolume(i needle.VolumeId) error {
 	var errs []error
 	for _, location := range s.Locations {
 		v, found := location.FindVolume(i)
-		if !found {
+		if !found || (len(only) > 0 && !slices.Contains(only, v)) {
 			continue
 		}
 		readOnly, readOnlyCanDelete := v.reportedReadOnly()
