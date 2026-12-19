@@ -141,6 +141,66 @@ fn finalize_bytes_response(
     }
 }
 
+/// A read's size, reserved in the inflight download bytes when the read was
+/// admitted. Dropping it gives the bytes back and wakes the reads waiting for
+/// budget (Go's releaseDownload).
+struct DownloadReservation {
+    state: Arc<VolumeServerState>,
+    bytes: i64,
+}
+
+impl DownloadReservation {
+    /// Holds the reservation until the reply body is dropped. Axum sends the
+    /// body after the handler has returned, so the reservation must outlive
+    /// the handler for as long as the bytes are being sent.
+    fn hold_until_body_ends(self, response: Response) -> Response {
+        response.map(|body| {
+            Body::new(ReservedBody {
+                body,
+                _reservation: self,
+            })
+        })
+    }
+}
+
+impl Drop for DownloadReservation {
+    fn drop(&mut self) {
+        let new_val = self
+            .state
+            .inflight_download_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel)
+            - self.bytes;
+        metrics::INFLIGHT_DOWNLOAD_SIZE.set(new_val);
+        self.state.download_notify.notify_waiters();
+    }
+}
+
+/// A reply body that holds its read's download reservation until it is dropped.
+struct ReservedBody {
+    body: Body,
+    _reservation: DownloadReservation,
+}
+
+impl http_body::Body for ReservedBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
 // ============================================================================
 // Streaming Body for Large Files
 // ============================================================================
@@ -1362,6 +1422,23 @@ async fn get_or_head_handler_inner(
     query: ReadQueryParams,
     request: Request<Body>,
 ) -> Response {
+    let mut reservation = None;
+    let response = read_and_respond(state, headers, query, request, &mut reservation).await;
+    match reservation {
+        Some(reservation) => reservation.hold_until_body_ends(response),
+        None => response,
+    }
+}
+
+/// Answers a GET/HEAD. A read admitted by reserving its size leaves the
+/// reservation in `reservation`, for the caller to tie to the reply body.
+async fn read_and_respond(
+    state: Arc<VolumeServerState>,
+    headers: HeaderMap,
+    query: ReadQueryParams,
+    request: Request<Body>,
+    reservation: &mut Option<DownloadReservation>,
+) -> Response {
     let path = request.uri().path().to_string();
     let method = request.method().clone();
 
@@ -1390,18 +1467,43 @@ async fn get_or_head_handler_inner(
         .await;
     }
 
-    let track_download = match check_download_limit(
-        &state,
-        request.uri(),
-        request.headers(),
-        &path,
-        vid,
-        &method,
-    )
-    .await
-    {
-        ControlFlow::Continue(track_download) => track_download,
-        ControlFlow::Break(resp) => return resp,
+    let reserved = match download_size_to_reserve(&state, vid, needle_id, &method).await {
+        Some(size) => match reserve_download(
+            &state,
+            request.uri(),
+            request.headers(),
+            &path,
+            vid,
+            &method,
+            size,
+        )
+        .await
+        {
+            ControlFlow::Continue(admitted) => {
+                *reservation = Some(admitted);
+                true
+            }
+            ControlFlow::Break(resp) => return resp,
+        },
+        None => false,
+    };
+    // A reserved read is counted already, so its reply must not count it again.
+    let track_download = if reserved {
+        false
+    } else {
+        match check_download_limit(
+            &state,
+            request.uri(),
+            request.headers(),
+            &path,
+            vid,
+            &method,
+        )
+        .await
+        {
+            ControlFlow::Continue(track_download) => track_download,
+            ControlFlow::Break(resp) => return resp,
+        }
     };
 
     let read_deleted = query.read_deleted.as_deref() == Some("true");
@@ -1459,13 +1561,15 @@ async fn get_or_head_handler_inner(
     {
         // HEAD, and a Range the manifest path did not answer, apply to the assembled object.
         return match expanded {
+            // The assembled object is held in memory on top of the manifest
+            // needle a reservation covers, so it is counted either way.
             ControlFlow::Continue((data, response_headers)) => buffered_response(
                 &state,
                 range.as_deref(),
                 &method,
                 data,
                 response_headers,
-                track_download,
+                track_download || reserved,
             ),
             ControlFlow::Break(resp) => resp,
         };
@@ -1629,7 +1733,6 @@ async fn check_download_limit(
     }
     let timeout = state.inflight_download_data_timeout;
     let deadline = tokio::time::Instant::now() + timeout;
-    let query_string = uri.query().unwrap_or("").to_string();
 
     let current = state.inflight_download_bytes.load(Ordering::Relaxed);
     if current > state.concurrent_download_limit {
@@ -1639,20 +1742,10 @@ async fn check_download_limit(
 
         // Go tries proxy to replica once before the wait loop
         // (checkDownloadLimit); it does not retry on each wakeup.
-        let should_try_replica = state.read_mode != ReadMode::Local
-            && !is_proxied_query(&query_string)
-            && !state.current_master().await.is_empty()
-            && {
-                let store = state.store.read().unwrap();
-                store
-                    .find_volume(vid)
-                    .is_some_and(|(_, vol)| vol.super_block().replica_placement.has_replication())
-            };
-        if should_try_replica
-            && let Some(info) =
-                build_proxy_request_info(path, request_headers, &query_string, method)
+        if let Some(resp) =
+            proxy_read_to_replica(state, uri, request_headers, path, vid, method).await
         {
-            return ControlFlow::Break(proxy_or_redirect_to_target(state, info, vid).await);
+            return ControlFlow::Break(resp);
         }
 
         // Blocking wait loop (Go's waitForDownloadSlot)
@@ -1673,6 +1766,121 @@ async fn check_download_limit(
         }
     }
     ControlFlow::Continue(true)
+}
+
+/// Go's tryProxyToReplica: a read over the download limit is sent to a
+/// replica when the read mode allows it, the request was not proxied already
+/// and the volume is replicated. `None` when the read stays here.
+async fn proxy_read_to_replica(
+    state: &Arc<VolumeServerState>,
+    uri: &axum::http::Uri,
+    request_headers: &HeaderMap,
+    path: &str,
+    vid: VolumeId,
+    method: &Method,
+) -> Option<Response> {
+    let query_string = uri.query().unwrap_or("");
+    let should_try_replica = state.read_mode != ReadMode::Local
+        && !is_proxied_query(query_string)
+        && !state.current_master().await.is_empty()
+        && {
+            let store = state.store.read().unwrap();
+            store
+                .find_volume(vid)
+                .is_some_and(|(_, vol)| vol.super_block().replica_placement.has_replication())
+        };
+    if !should_try_replica {
+        return None;
+    }
+    let info = build_proxy_request_info(path, request_headers, query_string, method)?;
+    Some(proxy_or_redirect_to_target(state, info, vid).await)
+}
+
+/// Go's downloadSizeToReserve: the needle map size a GET will hold, when it
+/// is known before the read: a download limit is set and the needle is in a
+/// local volume. Everything else (HEAD, EC volumes, a volume this server does
+/// not hold, a missing or deleted needle) takes the unreserved path, which
+/// answers it as before.
+async fn download_size_to_reserve(
+    state: &Arc<VolumeServerState>,
+    vid: VolumeId,
+    needle_id: NeedleId,
+    method: &Method,
+) -> Option<i64> {
+    if state.concurrent_download_limit <= 0 || method != Method::GET {
+        return None;
+    }
+    let (_, volume) = state.store.read().unwrap().find_volume(vid)?;
+    // The lookup takes the data file's read lock, so like the read itself it
+    // runs off the async workers.
+    let size = tokio::task::spawn_blocking(move || volume.lookup_needle(needle_id))
+        .await
+        .ok()?
+        .ok()??;
+    (size.0 > 0).then_some(i64::from(size.0))
+}
+
+/// Go's reserveDownload: adds `size` to the inflight download bytes once the
+/// budget admits it (`upload_admits`), in the same atomic update that checks
+/// it, so reads arriving together cannot all pass a check none of them is
+/// counted in yet. Over budget the read is sent to a replica once when there
+/// is one, else it waits up to -inflightDownloadDataTimeout and is answered
+/// 429, as `check_download_limit` does.
+async fn reserve_download(
+    state: &Arc<VolumeServerState>,
+    uri: &axum::http::Uri,
+    request_headers: &HeaderMap,
+    path: &str,
+    vid: VolumeId,
+    method: &Method,
+    size: i64,
+) -> ControlFlow<Response, DownloadReservation> {
+    let limit = state.concurrent_download_limit;
+    let deadline = tokio::time::Instant::now() + state.inflight_download_data_timeout;
+    let mut waited = false;
+    loop {
+        // Created before the check, so a release in between still wakes it.
+        let notified = state.download_notify.notified();
+        let mut in_flight = state.inflight_download_bytes.load(Ordering::Acquire);
+        // upload_admits admits only a sum within the limit, or any size when
+        // nothing is in flight, so the addition cannot overflow.
+        while upload_admits(in_flight, size, limit) {
+            match state.inflight_download_bytes.compare_exchange_weak(
+                in_flight,
+                in_flight + size,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    metrics::INFLIGHT_DOWNLOAD_SIZE.set(in_flight + size);
+                    return ControlFlow::Continue(DownloadReservation {
+                        state: state.clone(),
+                        bytes: size,
+                    });
+                }
+                Err(actual) => in_flight = actual,
+            }
+        }
+        metrics::INFLIGHT_DOWNLOAD_SIZE.set(in_flight);
+        if !waited {
+            waited = true;
+            metrics::HANDLER_COUNTER
+                .with_label_values(&[metrics::DOWNLOAD_LIMIT_COND])
+                .inc();
+            if let Some(resp) =
+                proxy_read_to_replica(state, uri, request_headers, path, vid, method).await
+            {
+                return ControlFlow::Break(resp);
+            }
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return ControlFlow::Break(json_error_with_query(
+                StatusCode::TOO_MANY_REQUESTS,
+                "download limit exceeded",
+                uri.query(),
+            ));
+        }
+    }
 }
 
 /// The URL extension, and how the reply may be served.
@@ -7906,6 +8114,268 @@ pub(crate) mod tests {
             .expect("waiter missed the released download slot")
             .unwrap();
         assert!(matches!(flow, ControlFlow::Continue(true)));
+    }
+
+    /// The needle map size a GET of needle `id` in volume 1 reserves.
+    fn reserved_download_size(state: &VolumeServerState, id: u64) -> i64 {
+        let size = state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1
+            .lookup_needle(NeedleId(id))
+            .unwrap()
+            .unwrap();
+        i64::from(size.0)
+    }
+
+    /// A GET through the public router, its reply body left unread, so the
+    /// read stays in flight until the reply is dropped.
+    async fn start_get(state: &Arc<VolumeServerState>, path: &str) -> Response {
+        use tower::ServiceExt;
+        super::super::volume_server::build_public_router(state.clone())
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn set_download_limit(
+        state: &mut Arc<VolumeServerState>,
+        limit: i64,
+        timeout: std::time::Duration,
+    ) {
+        let s = Arc::get_mut(state).unwrap();
+        s.concurrent_download_limit = limit;
+        s.inflight_download_data_timeout = timeout;
+    }
+
+    /// Reads arriving together must not all pass an admission check that
+    /// none of them is counted in yet: with room for two needles, a burst of
+    /// eight serves two and refuses six.
+    #[tokio::test]
+    async fn download_burst_is_admitted_only_up_to_the_limit() {
+        const ID: u64 = 0x6e7b_0001;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'x'; 1000];
+        let path = put_test_needle(&state, ID, &data);
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(
+            &mut state,
+            2 * size + size / 2,
+            std::time::Duration::from_millis(100),
+        );
+
+        let burst: Vec<_> = (0..8)
+            .map(|_| {
+                let state = state.clone();
+                let path = path.clone();
+                tokio::spawn(async move { start_get(&state, &path).await })
+            })
+            .collect();
+        let mut served = Vec::new();
+        let mut refused = 0;
+        for get in burst {
+            let resp = get.await.unwrap();
+            match resp.status() {
+                StatusCode::OK => served.push(resp),
+                StatusCode::TOO_MANY_REQUESTS => refused += 1,
+                other => panic!("unexpected status {other}"),
+            }
+        }
+        assert_eq!(served.len(), 2, "reads served at once");
+        assert_eq!(refused, 6, "reads refused over the limit");
+        assert_eq!(
+            state.inflight_download_bytes.load(Ordering::Relaxed),
+            2 * size,
+            "in flight while two reads are held"
+        );
+
+        for resp in served {
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body, data);
+        }
+        assert_eq!(
+            state.inflight_download_bytes.load(Ordering::Relaxed),
+            0,
+            "in flight after every read ended"
+        );
+    }
+
+    /// A read waiting for budget is served as soon as a running read gives
+    /// its reservation back, which it does when its reply body is dropped.
+    #[tokio::test]
+    async fn download_waiting_for_budget_is_served_when_a_read_ends() {
+        const ID: u64 = 0x6e7b_0002;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'y'; 1000];
+        let path = put_test_needle(&state, ID, &data);
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, size, std::time::Duration::from_secs(5));
+
+        let first = start_get(&state, &path).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = tokio::spawn({
+            let state = state.clone();
+            let path = path.clone();
+            async move { send_read(&state, Method::GET, &path, None).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !second.is_finished(),
+            "the second read was answered while the budget was full"
+        );
+
+        drop(first);
+        let (status, _, body) = tokio::time::timeout(std::time::Duration::from_secs(3), second)
+            .await
+            .expect("the waiting read was not served after the first one ended")
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, data);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A streamed read counts what it reserved once, and holds it until its
+    /// body has been sent.
+    #[tokio::test]
+    async fn download_reservation_of_a_streamed_read_lasts_until_its_body_ends() {
+        const ID: u64 = 0x6e7b_0003;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data: Vec<u8> = (0..(STREAMING_THRESHOLD as usize + 4096))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let path = put_test_needle(&state, ID, &data);
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, 4 * size, std::time::Duration::from_secs(1));
+
+        let resp = start_get(&state, &path).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            state.inflight_download_bytes.load(Ordering::Relaxed),
+            size,
+            "a streamed read is counted once, at its reserved size"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body, data);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn download_size_to_reserve_covers_a_get_of_a_local_needle_only() {
+        const ID: u64 = 0x6e7b_0004;
+        const DELETED: u64 = 0x6e7b_0005;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        put_test_needle(&state, ID, b"reserved");
+        let deleted_path = put_test_needle(&state, DELETED, b"deleted");
+        assert_eq!(
+            send_delete(&state, &deleted_path).await,
+            StatusCode::ACCEPTED
+        );
+        let size = reserved_download_size(&state, ID);
+
+        assert_eq!(
+            download_size_to_reserve(&state, VolumeId(1), NeedleId(ID), &Method::GET).await,
+            None,
+            "no limit set"
+        );
+        set_download_limit(&mut state, 1 << 20, std::time::Duration::from_secs(1));
+        let cases = [
+            ("needle in a local volume", Method::GET, 1, ID, Some(size)),
+            ("head holds no data", Method::HEAD, 1, ID, None),
+            ("missing needle", Method::GET, 1, ID + 100, None),
+            ("deleted needle", Method::GET, 1, DELETED, None),
+            ("volume not on this server", Method::GET, 7, ID, None),
+        ];
+        for (name, method, vid, id, want) in cases {
+            assert_eq!(
+                download_size_to_reserve(&state, VolumeId(vid), NeedleId(id), &method).await,
+                want,
+                "{name}"
+            );
+        }
+    }
+
+    /// Over budget, a reserved read in local read mode does not go to a
+    /// replica: it waits for budget, then is refused without reserving.
+    #[tokio::test]
+    async fn download_reservation_over_budget_in_local_read_mode_waits_then_refuses() {
+        use crate::storage::super_block::ReplicaPlacement;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        set_download_limit(&mut state, 10, std::time::Duration::from_millis(50));
+        *state.current_master_url.write().await = "127.0.0.1:1".to_string();
+        state.inflight_download_bytes.store(1, Ordering::Relaxed);
+        state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1
+            .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
+            .unwrap();
+
+        let path = "/1,0123456789abcdef";
+        let uri: axum::http::Uri = path.parse().unwrap();
+        let started = std::time::Instant::now();
+        let flow = reserve_download(
+            &state,
+            &uri,
+            &HeaderMap::new(),
+            path,
+            VolumeId(1),
+            &Method::GET,
+            10,
+        )
+        .await;
+        match flow {
+            ControlFlow::Break(resp) => assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS),
+            ControlFlow::Continue(_) => panic!("a read over the budget must not be admitted"),
+        }
+        assert!(started.elapsed() >= std::time::Duration::from_millis(50));
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 1);
+    }
+
+    /// With no wait configured, a read over budget is refused at once, as
+    /// the unreserved check does.
+    #[tokio::test]
+    async fn download_reservation_with_no_wait_refuses_at_once() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        set_download_limit(&mut state, 10, std::time::Duration::ZERO);
+        state.inflight_download_bytes.store(1, Ordering::Relaxed);
+
+        let path = "/1,0123456789abcdef";
+        let uri: axum::http::Uri = path.parse().unwrap();
+        let flow = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reserve_download(
+                &state,
+                &uri,
+                &HeaderMap::new(),
+                path,
+                VolumeId(1),
+                &Method::GET,
+                10,
+            ),
+        )
+        .await
+        .expect("a read with no wait configured waited for budget");
+        match flow {
+            ControlFlow::Break(resp) => assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS),
+            ControlFlow::Continue(_) => panic!("a read over the budget must not be admitted"),
+        }
     }
 
     /// Write a needle to volume 1 and return its URL path.
