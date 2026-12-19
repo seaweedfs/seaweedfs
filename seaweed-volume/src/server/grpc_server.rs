@@ -6254,6 +6254,9 @@ fn keep_existing_replica(
         }
         return err;
     };
+    if let Err(e) = store.unmount_volume(vid) {
+        tracing::warn!("unmount volume {} after its failed delete: {}", vid, e);
+    }
     let mut unrestored = Vec::new();
     for (link, path) in links {
         // A file still there is the one the link was made from.
@@ -6272,10 +6275,7 @@ fn keep_existing_replica(
     if !unrestored.is_empty() {
         return with_unrestored_files(err, &unrestored);
     }
-    let remounted = store
-        .unmount_volume(vid)
-        .and_then(|_| store.mount_volume_by_id(vid, Some(&collection)));
-    match remounted {
+    match store.mount_volume_by_id(vid, Some(&collection)) {
         Ok(()) => err,
         Err(e) => with_remount_error(err, &e),
     }
@@ -7168,6 +7168,7 @@ impl VolumeGrpcService {
                     Ok(links) => displaced_files = links,
                     Err(e) => {
                         store.release_free_location(loc_idx, needed_space);
+                        self.state.volume_state_notify.notify_one();
                         return Err(e);
                     }
                 }
@@ -13124,21 +13125,36 @@ mod tests {
         }
     }
 
-    // Deleting a replica takes its .dat before its .idx, so a disk that keeps
-    // the .idx leaves half a replica behind.
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn test_volume_copy_puts_replica_back_when_its_delete_fails() {
+    fn set_mode(path: &std::path::Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
-        // SAFETY: `geteuid` takes no arguments, reads no memory and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
-        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
-        let (port, _shutdown) = serve_source(source_service).await;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
 
-        let (dest_service, _tmp) = make_local_service_with_volume("", None);
+    #[cfg(unix)]
+    fn is_root() -> bool {
+        // SAFETY: `geteuid` takes no arguments, reads no memory and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// A store with a data and an index directory, whose volume 1 holds needle 11.
+    #[cfg(unix)]
+    fn make_split_dir_store() -> (Store, TempDir, TempDir) {
         let (data_tmp, idx_tmp) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        store
+            .add_location(
+                data_tmp.path().to_str().unwrap(),
+                idx_tmp.path().to_str().unwrap(),
+                10,
+                DiskType::HardDrive,
+                MinFreeSpace::Percent(1.0),
+                Vec::new(),
+            )
+            .unwrap();
+        store
+            .add_volume(VolumeId(1), DiskType::HardDrive, &VolumeSpec::default())
+            .unwrap();
         let mut needle = Needle {
             id: NeedleId(11),
             cookie: Cookie(0x3344),
@@ -13146,39 +13162,42 @@ mod tests {
             data_size: 7,
             ..Needle::default()
         };
-        {
-            let mut store = Store::new(NeedleMapKind::InMemory);
-            store
-                .add_location(
-                    data_tmp.path().to_str().unwrap(),
-                    idx_tmp.path().to_str().unwrap(),
-                    10,
-                    DiskType::HardDrive,
-                    MinFreeSpace::Percent(1.0),
-                    Vec::new(),
-                )
-                .unwrap();
-            store
-                .add_volume(VolumeId(1), DiskType::HardDrive, &VolumeSpec::default())
-                .unwrap();
-            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
-            vol.write_needle(&mut needle, true, false).unwrap();
-            drop(vol);
-            store.locations[0].check_disk_space();
-            *dest_service.state.store.write().unwrap() = store;
-        }
+        let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+        vol.write_needle(&mut needle, true, false).unwrap();
+        drop(vol);
+        store.locations[0].check_disk_space();
         std::fs::create_dir_all(idx_tmp.path().join("copying")).unwrap();
-        let idx_mode = |mode| {
-            std::fs::set_permissions(idx_tmp.path(), std::fs::Permissions::from_mode(mode)).unwrap()
-        };
-        idx_mode(0o555);
+        (store, data_tmp, idx_tmp)
+    }
+
+    // Deleting a replica takes its .dat before its .idx, so a disk that keeps
+    // the .idx leaves half a replica behind.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_volume_copy_puts_replica_back_when_its_delete_fails() {
+        if is_root() {
+            return;
+        }
+        let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
+        let (port, _shutdown) = serve_source(source_service).await;
+
+        let (dest_service, _tmp) = make_local_service_with_volume("", None);
+        let (store, data_tmp, idx_tmp) = make_split_dir_store();
+        *dest_service.state.store.write().unwrap() = store;
+        set_mode(idx_tmp.path(), 0o555);
         let result = run_volume_copy(&dest_service, port).await;
-        idx_mode(0o755);
+        set_mode(idx_tmp.path(), 0o755);
         let err = result.expect_err("a replica that cannot be deleted must refuse the copy");
         assert!(
             err.message().contains("failed to delete existing volume"),
             "{err:?}"
         );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            dest_service.state.volume_state_notify.notified(),
+        )
+        .await
+        .expect("the heartbeat must hear of a replica that was unmounted");
 
         let store = dest_service.state.store.read().unwrap();
         let (_, vol) = store
@@ -13200,6 +13219,32 @@ mod tests {
             );
         }
         assert_eq!(store.locations[0].reserved_space.load(Ordering::Relaxed), 0);
+    }
+
+    // A replica that a failed delete closed has no data behind it, so it must
+    // not stay registered when its files cannot go back.
+    #[cfg(unix)]
+    #[test]
+    fn test_closed_replica_leaves_the_store_when_its_files_stay_away() {
+        if is_root() {
+            return;
+        }
+        let vid = VolumeId(1);
+        let (mut store, data_tmp, idx_tmp) = make_split_dir_store();
+        let mut links = Vec::new();
+        let (_, vol) = store.find_volume(vid).unwrap();
+        link_replaced_volume_files(&vol, &mut links).unwrap();
+        drop(vol);
+        let copying = data_tmp.path().join("copying");
+        set_mode(idx_tmp.path(), 0o555);
+        let deleted = delete_replica_keep_remote(&mut store, vid);
+        set_mode(&copying, 0o555);
+        let err = keep_existing_replica(&mut store, vid, &links, Status::internal("not deleted"));
+        set_mode(&copying, 0o755);
+        set_mode(idx_tmp.path(), 0o755);
+        deleted.expect_err("the .idx cannot be removed");
+        assert!(err.message().contains("replaced_1.dat"), "{err:?}");
+        assert!(store.find_volume(vid).is_none());
     }
 
     // A replica with a file missing must not be mounted: the next copy would

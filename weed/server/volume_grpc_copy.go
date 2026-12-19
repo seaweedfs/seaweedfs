@@ -521,8 +521,9 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 				return err
 			}
 			// The delete closed the replica and may have removed some of its
-			// files, so the rollback puts them back and mounts it again.
-			if unmountErr := vs.store.UnmountVolume(needle.VolumeId(req.VolumeId)); unmountErr != nil {
+			// files, so the rollback puts them back and mounts it again. A
+			// copy on another disk that refused the delete stays mounted.
+			if unmountErr := vs.store.UnmountVolume(needle.VolumeId(req.VolumeId), replaced); unmountErr != nil {
 				glog.Warningf("unmount volume %d after its failed delete: %v", req.VolumeId, unmountErr)
 			} else {
 				replacedRemoved = true

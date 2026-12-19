@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1253,7 +1254,8 @@ func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad bool,
 	return fmt.Errorf("volume %d not found on disk", i)
 }
 
-func (s *Store) UnmountVolume(i needle.VolumeId) error {
+// UnmountVolume unloads every copy of the volume, or only the given ones.
+func (s *Store) UnmountVolume(i needle.VolumeId, only ...*Volume) error {
 	// A volume id can be mounted on more than one disk of this server (e.g. a stale
 	// twin re-attached after a disk repair, since NewStore has no cross-disk
 	// duplicate guard). Unmount every copy, not just the first match, so a stale
@@ -1262,7 +1264,7 @@ func (s *Store) UnmountVolume(i needle.VolumeId) error {
 	var errs []error
 	for _, location := range s.Locations {
 		v, found := location.FindVolume(i)
-		if !found {
+		if !found || (len(only) > 0 && !slices.Contains(only, v)) {
 			continue
 		}
 		readOnly, readOnlyCanDelete := v.reportedReadOnly()
