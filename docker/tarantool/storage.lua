@@ -47,12 +47,18 @@ end)
 local filer_metadata = {
     delete_by_directory_idx = function(directory)
         local space = box.space.filer_metadata
-        local index = space.index.directory_idx
-        -- for each finded directories
-        for _, tuple in index:pairs({ directory }, { iterator = 'EQ' }) do
-            space:delete({ tuple[1], tuple[3] })
+        -- delete in batches: every commit waits for the replicas
+        while true do
+            local tuples = space.index.directory_idx:select({ directory }, { limit = 1000 })
+            if #tuples == 0 then
+                return true
+            end
+            box.atomic(function()
+                for _, tuple in ipairs(tuples) do
+                    space:delete({ tuple[1], tuple[3] })
+                end
+            end)
         end
-        return true
     end,
     find_by_directory_idx_and_name = function(dirPath, startFileName, includeStartFile, limit)
         local iterator = includeStartFile and 'GE' or 'GT'
