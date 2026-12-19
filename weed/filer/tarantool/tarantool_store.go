@@ -144,6 +144,11 @@ func (store *TarantoolStore) InsertEntry(ctx context.Context, entry *filer.Entry
 	var operations = []crud.Operation{
 		{
 			Operator: crud.Assign,
+			Field:    "expire_at",
+			Value:    ttl,
+		},
+		{
+			Operator: crud.Assign,
 			Field:    "data",
 			Value:    string(meta),
 		},
