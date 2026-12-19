@@ -2,11 +2,13 @@ package filersink
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/md5"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -642,8 +644,13 @@ func validateEncryptedRead(sourceChunk *filer_pb.FileChunk, data []byte) error {
 	}
 	size := uint64(len(plain))
 	if sourceChunk.IsCompressed {
-		n, err := util.GunzipStream(io.Discard, bytes.NewReader(plain))
-		if err != nil {
+		var n int64
+		gr, err := gzip.NewReader(bytes.NewReader(plain))
+		if err == nil {
+			// a chunk's logical size is a uint32, so decode no further
+			n, err = io.Copy(io.Discard, io.LimitReader(gr, math.MaxUint32+1))
+		}
+		if err != nil || n > math.MaxUint32 {
 			// err can read "unexpected EOF", which passes for a network failure
 			return fmt.Errorf("%w: invalid gzip data for %s", errChunkSizeMismatch, sourceChunk.GetFileIdString())
 		}
