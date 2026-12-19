@@ -21,6 +21,7 @@ use crate::storage::erasure_coding::ec_shard::{ShardId, shard_id_try_from};
 use crate::storage::erasure_coding::ecj_merge::EcjIdDecoder;
 use crate::storage::needle::needle::{self, Needle};
 use crate::storage::types::*;
+use crate::storage::volume::TailPosition;
 use crate::storage::volume::{
     PREALLOCATE_SUPPORTED, VolumeSpec, allocated_file_size, preallocate_file,
 };
@@ -3212,6 +3213,7 @@ impl VolumeServer for VolumeGrpcService {
             let idle_timeout = req.idle_timeout_seconds;
             let mut last_timestamp_ns = since_ns;
             let mut draining_seconds = idle_timeout as i64;
+            let mut position = TailPosition::default();
 
             loop {
                 // The search and the scan are blocking file (or S3) I/O, so
@@ -3222,16 +3224,23 @@ impl VolumeServer for VolumeGrpcService {
                 let pass_state = state.clone();
                 let pass_tx = tx.clone();
                 let pass = tokio::task::spawn_blocking(move || {
-                    tail_pass(
+                    let mut position = position;
+                    let pass = tail_pass(
                         &pass_state,
                         vid,
                         sb_size,
                         version,
                         last_timestamp_ns,
+                        &mut position,
                         &pass_tx,
-                    )
+                    );
+                    (pass, position)
                 })
-                .await;
+                .await
+                .map(|(pass, reached)| {
+                    position = reached;
+                    pass
+                });
 
                 let (last_processed_ns, sent_any) = match pass {
                     Ok(TailPass::Scanned {
@@ -8112,6 +8121,7 @@ fn tail_pass(
     sb_size: u64,
     version: u32,
     last_timestamp_ns: u64,
+    position: &mut TailPosition,
     tx: &tokio::sync::mpsc::Sender<Result<volume_server_pb::VolumeTailSenderResponse, Status>>,
 ) -> TailPass {
     const BUFFER_SIZE_LIMIT: usize = 2 * 1024 * 1024;
@@ -8137,32 +8147,24 @@ fn tail_pass(
     // needles under the guard stalled the node: needle writes and the
     // heartbeat take store.write(), and the lock prefers writers, so every
     // reader queued behind them until the scan finished.
+    let passed = *position;
     let (plan, from) = {
         let store = state.store.read().unwrap();
         let Some((_, vol)) = store.find_volume(vid) else {
             return TailPass::VolumeGone;
         };
-        let from = if last_timestamp_ns > 0 {
-            match vol.binary_search_by_append_at_ns(last_timestamp_ns) {
-                Ok((_, true)) => return TailPass::CaughtUp,
-                Ok((offset, false)) => {
-                    if offset.is_zero() {
-                        sb_size
-                    } else {
-                        offset.to_actual_offset() as u64
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("fail to locate by appendAtNs {}: {}", last_timestamp_ns, e);
-                    return TailPass::Failed(format!(
-                        "fail to locate by appendAtNs {}: {}",
-                        last_timestamp_ns, e
-                    ));
-                }
-            }
-        } else {
+        let from = match vol.search_tail(last_timestamp_ns, position) {
+            Ok((_, true)) if last_timestamp_ns > 0 => return TailPass::CaughtUp,
             // No timestamp yet: the caller wants everything.
-            sb_size
+            Ok((offset, _)) if offset.is_zero() || last_timestamp_ns == 0 => sb_size,
+            Ok((offset, _)) => offset.to_actual_offset() as u64,
+            Err(e) => {
+                tracing::warn!("fail to locate by appendAtNs {}: {}", last_timestamp_ns, e);
+                return TailPass::Failed(format!(
+                    "fail to locate by appendAtNs {}: {}",
+                    last_timestamp_ns, e
+                ));
+            }
         };
         match vol.dat_scan_plan(from) {
             Ok(plan) => (plan, from),
@@ -8175,6 +8177,7 @@ fn tail_pass(
         }
     };
 
+    let continued = passed.continues_to(position);
     let mut last_processed_ns = last_timestamp_ns;
     let mut sent_any = false;
     let mut client_gone = false;
@@ -8197,7 +8200,7 @@ fn tail_pass(
             client_gone = true;
             return ControlFlow::Break(());
         }
-        if needle.append_at_ns <= last_timestamp_ns && last_timestamp_ns > 0 {
+        if needle.append_at_ns <= last_timestamp_ns && last_timestamp_ns > 0 && !continued {
             return ControlFlow::Continue(());
         }
         sent_any = true;

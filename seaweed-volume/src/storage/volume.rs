@@ -1748,6 +1748,21 @@ fn read_remote_super_block(
 // Volume
 // ============================================================================
 
+/// How much of a volume a tail has sent: the index rows it had then, which
+/// count until a vacuum rewrites them. Mirrors Go's TailPosition.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TailPosition {
+    rows: i64,
+    revision: u16,
+}
+
+impl TailPosition {
+    /// Whether the rows of a tail that got here are still the first ones of end.
+    pub(crate) fn continues_to(&self, end: &TailPosition) -> bool {
+        self.rows > 0 && self.revision == end.revision && self.rows <= end.rows
+    }
+}
+
 /// The fields Go guards with `dataFileAccessLock`: the data and index file
 /// handles, the needle map, and the append/compaction cursors that must move
 /// with them. Taken briefly by read-plan resolution and held across an op by
@@ -5768,33 +5783,65 @@ impl Volume {
         }
     }
 
-    /// Walks back from the end of the index to the caller's last record, the
-    /// one appended at since_ns, and returns the record after it. An older
-    /// record does not end the walk: the index is not always in time order, so
-    /// the caller may lack newer records before it.
-    /// Matches Go's searchTailLocked in volume_backup.go.
-    fn search_tail(
+    /// Returns the first record a tail has not sent, and moves position to the
+    /// end of the index. Rows added after position are new whatever their
+    /// append time, which is not always in order. A tail without a position
+    /// searches for the first record after since_ns.
+    /// Matches Go's SearchTail in volume_backup.go.
+    pub(crate) fn search_tail(
+        &self,
+        since_ns: u64,
+        position: &mut TailPosition,
+    ) -> Result<(Offset, bool), VolumeError> {
+        let io = self.io.read().unwrap();
+        let Some(nm) = io.nm.as_ref() else {
+            // A vacuum is swapping the files: look again on the next pass.
+            return Ok((Offset::default(), true));
+        };
+        let end = TailPosition {
+            rows: nm.index_file_size() as i64 / NEEDLE_MAP_ENTRY_SIZE as i64,
+            revision: self.super_block.read().unwrap().compaction_revision,
+        };
+        let found = if position.rows == 0 {
+            self.binary_search_by_append_at_ns_in(&io, since_ns)?
+        } else if !position.continues_to(&end) {
+            self.search_every_row(&io, end.rows, since_ns)?
+        } else {
+            let mut offset = Offset::default();
+            for m in position.rows..end.rows {
+                offset = self.read_offset_from_index(m)?;
+                if !offset.is_zero() {
+                    break;
+                }
+            }
+            (offset, offset.is_zero())
+        };
+        *position = end;
+        Ok(found)
+    }
+
+    /// The first record in the .dat that was appended after since_ns. A vacuum
+    /// writes records in key order, so a binary search by append time can miss
+    /// it. Matches Go's searchEveryRowLocked in volume_backup.go.
+    fn search_every_row(
         &self,
         io: &VolumeIo,
-        entry_count: i64,
+        rows: i64,
         since_ns: u64,
-    ) -> Option<(Offset, bool)> {
-        const SEARCH_TAIL_ROWS: i64 = 32;
-        if since_ns == 0 {
-            return None;
-        }
-        let mut next = Offset::default();
-        for m in (0.max(entry_count - SEARCH_TAIL_ROWS)..entry_count).rev() {
-            let offset = self.read_offset_from_index(m).ok()?;
-            if offset.is_zero() {
+    ) -> Result<(Offset, bool), VolumeError> {
+        let mut first = Offset::default();
+        for m in 0..rows {
+            let offset = self.read_offset_from_index(m)?;
+            if offset.is_zero()
+                || !first.is_zero() && offset.to_actual_offset() >= first.to_actual_offset()
+            {
                 continue;
             }
-            if self.read_append_at_ns(io, offset).ok()? == since_ns {
-                return Some((next, next.is_zero()));
+            if self.read_append_at_ns(io, offset)? > since_ns {
+                first = offset;
             }
-            next = offset;
         }
-        None
+        Ok((first, first.is_zero()))
     }
 
     /// Binary search through the .idx file to find the first needle
@@ -5804,7 +5851,14 @@ impl Volume {
         &self,
         since_ns: u64,
     ) -> Result<(Offset, bool), VolumeError> {
-        let io = self.io.read().unwrap();
+        self.binary_search_by_append_at_ns_in(&self.io.read().unwrap(), since_ns)
+    }
+
+    fn binary_search_by_append_at_ns_in(
+        &self,
+        io: &VolumeIo,
+        since_ns: u64,
+    ) -> Result<(Offset, bool), VolumeError> {
         let file_size = io.nm.as_ref().map_or(0, |nm| nm.index_file_size()) as i64;
         if file_size % NEEDLE_MAP_ENTRY_SIZE as i64 != 0 {
             return Err(VolumeError::Io(io::Error::new(
@@ -5814,9 +5868,6 @@ impl Volume {
         }
 
         let entry_count = file_size / NEEDLE_MAP_ENTRY_SIZE as i64;
-        if let Some(found) = self.search_tail(&io, entry_count, since_ns) {
-            return Ok(found);
-        }
         let mut l: i64 = 0;
         let mut h: i64 = entry_count;
 
@@ -5830,9 +5881,9 @@ impl Volume {
             let offset = self.read_offset_from_index(m)?;
 
             if offset.is_zero() {
-                let (left_index, _left_offset, left_ns) = self.read_left_ns(&io, m)?;
+                let (left_index, _left_offset, left_ns) = self.read_left_ns(io, m)?;
                 let (right_index, right_offset, right_ns) =
-                    self.read_right_ns(&io, m, entry_count)?;
+                    self.read_right_ns(io, m, entry_count)?;
 
                 if right_ns <= since_ns {
                     l = right_index;
@@ -5849,7 +5900,7 @@ impl Volume {
                 return Ok((right_offset, false));
             }
 
-            let m_ns = self.read_append_at_ns(&io, offset)?;
+            let m_ns = self.read_append_at_ns(io, offset)?;
 
             if m_ns <= since_ns {
                 l = m + 1;
@@ -7989,50 +8040,53 @@ mod tests {
     }
 
     #[test]
-    fn binary_search_is_last_at_a_last_record_older_than_others() {
-        // A vacuum appends the records written while it ran in map order. A
-        // caller at such a last record must not be sent the ones before it.
+    fn search_tail_sends_each_record_after_the_position() {
+        // A vacuum writes records in key order, so the last one can be older
+        // than ones before it. Mirrors Go's TestSearchTail.
         let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().to_str().unwrap();
-        let v = make_test_volume(dir);
-        let write = |id: u64| {
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let write = |id: u64, fill: u8| {
             let mut n = Needle {
                 id: NeedleId(id),
                 cookie: Cookie(0x12345678),
-                data: vec![b'x'; 64],
+                data: vec![fill; 64],
                 data_size: 64,
                 flags: 0,
                 ..Needle::default()
             };
             let (offset, _, _) = v.write_needle(&mut n, true, false).unwrap();
-            (offset, n.size, n.append_at_ns)
+            (offset, n.append_at_ns)
         };
-        let (_, _, first) = write(1);
-        let (second, _, second_ns) = write(2);
-        let (third, _, _) = write(3);
-        let (last, size, _) = write(4);
-        let stamp_at = last + (NEEDLE_HEADER_SIZE + size.0 as usize + NEEDLE_CHECKSUM_SIZE) as u64;
-        let mut dat = OpenOptions::new()
-            .write(true)
-            .open(v.file_name(".dat"))
-            .unwrap();
-        dat.seek(SeekFrom::Start(stamp_at)).unwrap();
-        dat.write_all(&(first + 1).to_be_bytes()).unwrap();
-
-        let search = |since_ns: u64| {
-            let (offset, is_last) = v.binary_search_by_append_at_ns(since_ns).unwrap();
+        let vacuum = || {
+            v.compact_by_index(0, 0, |_| true).unwrap();
+            v.commit_compact().unwrap();
+        };
+        let locate = |id: u64| {
+            let io = v.io.read().unwrap();
+            let nv = io.nm.as_ref().unwrap().get(NeedleId(id)).unwrap().unwrap();
+            nv.offset.to_actual_offset() as u64
+        };
+        let mut position = TailPosition::default();
+        let mut search = |since_ns: u64| {
+            let (offset, is_last) = v.search_tail(since_ns, &mut position).unwrap();
             (offset.to_actual_offset() as u64, is_last)
         };
-        assert!(search(first + 1).1, "a caller at the last record");
-        assert_eq!(search(first), (second, false));
-        assert_eq!(
-            search(second_ns),
-            (third, false),
-            "a caller without the third record"
-        );
-        let (fifth, _, newest) = write(5);
-        assert_eq!(search(first + 1), (fifth, false), "only the new record");
-        assert!(search(newest).1, "a caller at the new record");
+
+        write(1, b'a');
+        write(2, b'a');
+        let (_, sent) = write(3, b'a');
+        write(2, b'b');
+        vacuum();
+        assert_eq!(search(sent), (locate(2), false), "an overwrite moved first");
+        assert!(search(sent).1, "nothing new");
+        let (added, _) = write(4, b'a');
+        assert_eq!(search(sent), (added, false), "a new record");
+        let (added, sent) = write(5, b'a');
+        assert_eq!(search(sent), (added, false), "another new record");
+        write(1, b'b');
+        vacuum();
+        assert_eq!(search(sent), (locate(1), false), "after a second vacuum");
+        assert!(search(sent).1, "nothing new after it");
     }
 
     #[test]
