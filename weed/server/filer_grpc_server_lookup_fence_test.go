@@ -132,6 +132,41 @@ func TestLookupsOfRemoteMissShareOneStat(t *testing.T) {
 	}
 }
 
+// A lookup that skips the remote fetch answers a miss under a remote mount
+// without a request to the remote, and still finds what the filer holds.
+func TestLookupSkipRemoteFetchNeverStatsTheRemote(t *testing.T) {
+	fs, store, _ := newRemoteMountTestServer(t)
+	client := &gatedMissingRemoteClient{release: make(chan struct{})}
+	close(client.release)
+	fs.filer.BuildGuardedRemoteClient = func(context.Context, *remote_pb.RemoteConf, bool) (remote_storage.RemoteStorageClient, error) {
+		return client, nil
+	}
+	held := remoteOnlyFileEntry("/buckets/b/held.bin")
+	store.entries[string(held.FullPath)] = held
+	for _, tc := range []struct {
+		name  string
+		skip  bool
+		stats int32
+		found bool
+	}{
+		{name: "held.bin", skip: true, found: true},
+		{name: "missing.bin", skip: true},
+		{name: "missing.bin", stats: 1},
+	} {
+		before := client.stats.Load()
+		resp, err := fs.LookupDirectoryEntry(context.Background(), &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/b", Name: tc.name, SkipRemoteFetch: tc.skip})
+		if tc.found && (err != nil || resp.GetEntry() == nil) {
+			t.Fatalf("%+v: entry %v, err %v, want it found", tc, resp.GetEntry(), err)
+		}
+		if !tc.found && !errors.Is(err, filer_pb.ErrNotFound) {
+			t.Fatalf("%+v: err %v, want not found", tc, err)
+		}
+		if got := client.stats.Load() - before; got != tc.stats {
+			t.Fatalf("%+v: %d remote stats", tc, got)
+		}
+	}
+}
+
 // waitForLazyFetchJoiners returns once n goroutines wait on a remote fetch
 // another goroutine has in flight.
 func waitForLazyFetchJoiners(t *testing.T, n int) {

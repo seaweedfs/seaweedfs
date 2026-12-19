@@ -1172,6 +1172,12 @@ func WithoutLookupWrites(ctx context.Context) context.Context {
 	return context.WithValue(ctx, lookupWritesContextKey{}, true)
 }
 
+// WithoutRemoteFetch makes FindEntry leave a missing entry absent instead of
+// looking for it on a remote mount.
+func WithoutRemoteFetch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lazyFetchContextKey{}, true)
+}
+
 // FindEntry looks up the entry at p, serving a path the store does not hold
 // from a remote mount when one covers it.
 func (f *Filer) FindEntry(ctx context.Context, p util.FullPath) (entry *Entry, err error) {
@@ -1238,7 +1244,7 @@ func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, f
 // FindEntryWithoutRemoteFetch applies the usual expiry checks but leaves a
 // missing filer entry absent, even when its remote object still exists.
 func (f *Filer) FindEntryWithoutRemoteFetch(ctx context.Context, p util.FullPath) (*Entry, error) {
-	return f.FindEntry(context.WithValue(ctx, lazyFetchContextKey{}, true), p)
+	return f.FindEntry(WithoutRemoteFetch(ctx), p)
 }
 
 // FindEntryForOverwrite also returns an expired S3 entry retained inside a
