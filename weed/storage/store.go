@@ -1286,13 +1286,19 @@ func (s *Store) ResumeVolumeWrites(v *Volume) {
 }
 
 // DropUnreportedVolumes drops queued announcements of volumes that the full
-// heartbeat leaves out: removed since, or quarantined. A removal is queued once
-// the volume is gone, so the master hears of it after the announcement of a
-// volume that is still here.
+// heartbeat leaves out: removed since, on an unavailable disk, closed or without
+// its .dat, expired, or quarantined. A removal is queued once the volume is
+// gone, so the master hears of it after the announcement of a volume that is
+// still here.
 func (s *Store) DropUnreportedVolumes(announced []*master_pb.VolumeShortInformationMessage) []*master_pb.VolumeShortInformationMessage {
 	return slices.DeleteFunc(announced, func(m *master_pb.VolumeShortInformationMessage) bool {
-		v, found := s.Locations[m.DiskId].FindVolume(needle.VolumeId(m.Id))
-		if !found {
+		location := s.Locations[m.DiskId]
+		v, found := location.FindVolume(needle.VolumeId(m.Id))
+		if !found || location.isDiskUnavailable.Load() {
+			return true
+		}
+		_, reported := v.ToVolumeInformationMessage(nil)
+		if reported == nil || v.expired(reported.Size, s.GetVolumeSizeLimit()) {
 			return true
 		}
 		ioErr, ioCount, quarantined := v.getIoErrorState()
