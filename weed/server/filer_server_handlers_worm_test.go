@@ -108,3 +108,38 @@ func TestMoveRefusesWriteOnceDescendants(t *testing.T) {
 		})
 	}
 }
+
+func TestMoveRefusesWriteOnceTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		source     string
+		target     string
+		enforcedAt time.Time
+		want       int
+	}{
+		{name: "file", source: "/out/sub/locked.txt", target: "/b/keep/sub/locked.txt", enforcedAt: time.Now(), want: http.StatusForbidden},
+		{name: "file into directory", source: "/out/sub/locked.txt", target: "/b/keep/sub/", enforcedAt: time.Now(), want: http.StatusForbidden},
+		{name: "never enforced", source: "/out/sub/locked.txt", target: "/b/keep/sub/locked.txt", want: http.StatusNoContent},
+		{name: "new name", source: "/out/sub/locked.txt", target: "/b/keep/sub/new.txt", enforcedAt: time.Now(), want: http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store := newWormTreeServer(t, tc.enforcedAt, 0)
+			store.entries["/out/sub"] = newDirectoryEntry("/out/sub", 20)
+			store.entries["/out/sub/locked.txt"] = newFileEntry("/out/sub/locked.txt", 21)
+			store.entries["/out/sub/locked.txt"].Content = []byte("replacement")
+
+			rec := httptest.NewRecorder()
+			server.PostHandler(rec, httptest.NewRequest(http.MethodPost, tc.target+"?mv.from="+tc.source, http.NoBody), 0)
+			if rec.Code != tc.want {
+				t.Errorf("move = %d, want %d; body=%q", rec.Code, tc.want, rec.Body.String())
+			}
+			entry, err := store.FindEntry(context.Background(), "/b/keep/sub/locked.txt")
+			if err != nil {
+				t.Fatalf("FindEntry: %v", err)
+			}
+			if !tc.enforcedAt.IsZero() && string(entry.Content) != "kept" {
+				t.Errorf("write-once target replaced: content %q", entry.Content)
+			}
+		})
+	}
+}

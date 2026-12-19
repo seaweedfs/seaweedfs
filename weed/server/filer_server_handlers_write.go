@@ -222,6 +222,17 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 		return
 	}
 
+	newPath := util.FullPath(newDir).Child(newName)
+	wormEnforced, err = fs.wormEnforcedForEntry(ctx, string(newPath))
+	if err != nil {
+		writeJsonError(w, r, http.StatusInternalServerError, err)
+		return
+	} else if wormEnforced {
+		err = fmt.Errorf("cannot move '%s' over write-once entry '%s': %s", src, newPath, constants.ErrMsgOperationNotPermitted)
+		writeJsonError(w, r, http.StatusForbidden, err)
+		return
+	}
+
 	_, err = fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
 		OldDirectory: oldDir,
 		OldName:      oldName,
