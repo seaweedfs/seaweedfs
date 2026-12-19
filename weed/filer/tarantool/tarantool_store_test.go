@@ -17,7 +17,7 @@ func TestStore(t *testing.T) {
 		t.Skip("Tarantool tests are disabled. Set RUN_TARANTOOL_TESTS=1 to enable.")
 	}
 	store := &TarantoolStore{}
-	addresses := []string{"127.0.1:3303"}
+	addresses := []string{"127.0.0.1:3303"}
 	store.initialize(addresses, "client", "client", 5*time.Second)
 	store_test.TestFilerStore(t, store)
 }
