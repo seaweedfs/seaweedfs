@@ -12,7 +12,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
-	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 )
 
 func (vs *VolumeServer) VolumeTailSender(req *volume_server_pb.VolumeTailSenderRequest, stream volume_server_pb.VolumeServer_VolumeTailSenderServer) error {
@@ -26,7 +25,6 @@ func (vs *VolumeServer) VolumeTailSender(req *volume_server_pb.VolumeTailSenderR
 
 	defer glog.V(1).Infof("tailing volume %d finished", v.Id)
 
-	lastTimestampNs := req.SinceNs
 	drainingSeconds := req.IdleTimeoutSeconds
 	var position storage.TailPosition
 
@@ -34,7 +32,7 @@ func (vs *VolumeServer) VolumeTailSender(req *volume_server_pb.VolumeTailSenderR
 		if err := v.UnavailableError(); err != nil {
 			return err
 		}
-		lastProcessedTimestampNs, err := sendNeedlesSince(stream, v, lastTimestampNs, &position)
+		sentAny, err := sendNeedlesSince(stream, v, req.SinceNs, &position)
 		if err != nil {
 			glog.Infof("sendNeedlesSince: %v", err)
 			return fmt.Errorf("streamFollow: %w", err)
@@ -42,17 +40,15 @@ func (vs *VolumeServer) VolumeTailSender(req *volume_server_pb.VolumeTailSenderR
 		time.Sleep(2 * time.Second)
 
 		if req.IdleTimeoutSeconds == 0 {
-			lastTimestampNs = lastProcessedTimestampNs
 			continue
 		}
-		if lastProcessedTimestampNs == lastTimestampNs {
+		if !sentAny {
 			drainingSeconds--
 			if drainingSeconds <= 0 {
 				return nil
 			}
 			glog.V(1).Infof("tailing volume %d drains requests with %d seconds remaining", v.Id, drainingSeconds)
 		} else {
-			lastTimestampNs = lastProcessedTimestampNs
 			drainingSeconds = req.IdleTimeoutSeconds
 			glog.V(1).Infof("tailing volume %d resets draining wait time to %d seconds", v.Id, drainingSeconds)
 		}
@@ -61,34 +57,43 @@ func (vs *VolumeServer) VolumeTailSender(req *volume_server_pb.VolumeTailSenderR
 
 }
 
-func sendNeedlesSince(stream volume_server_pb.VolumeServer_VolumeTailSenderServer, v *storage.Volume, lastTimestampNs uint64, position *storage.TailPosition) (lastProcessedTimestampNs uint64, err error) {
-
-	foundOffset, isLastOne, err := v.SearchTail(lastTimestampNs, position)
+// sendNeedlesSince sends the records after position, or a heartbeat when there
+// are none.
+func sendNeedlesSince(stream volume_server_pb.VolumeServer_VolumeTailSenderServer, v *storage.Volume, sinceNs uint64, position *storage.TailPosition) (sentAny bool, err error) {
+	scan, err := v.SearchTail(sinceNs, position)
 	if err != nil {
-		return 0, fmt.Errorf("fail to locate by appendAtNs %d: %s", lastTimestampNs, err)
+		return false, fmt.Errorf("fail to locate by appendAtNs %d: %s", sinceNs, err)
 	}
+	version := uint32(v.Version())
 
-	// log.Printf("reading ts %d offset %d isLast %v", lastTimestampNs, foundOffset, isLastOne)
-
-	if isLastOne {
+	err = scan.Visit(func(n *needle.Needle, needleHeader, needleBody []byte) error {
 		if err := v.UnavailableError(); err != nil {
-			return 0, err
+			return err
 		}
-		// need to heart beat to the client to ensure the connection health
-		sendErr := stream.Send(&volume_server_pb.VolumeTailSenderResponse{IsLastChunk: true, Version: uint32(v.Version())})
-		return lastTimestampNs, sendErr
+		sentAny = true
+		// need to send body by chunks
+		for i := 0; i < len(needleBody); i += BufferSizeLimit {
+			stopOffset := min(i+BufferSizeLimit, len(needleBody))
+			if sendErr := stream.Send(&volume_server_pb.VolumeTailSenderResponse{
+				NeedleHeader: needleHeader,
+				NeedleBody:   needleBody[i:stopOffset],
+				IsLastChunk:  stopOffset == len(needleBody),
+				Version:      version,
+			}); sendErr != nil {
+				return sendErr
+			}
+		}
+		return nil
+	})
+	if err != nil || sentAny {
+		return sentAny, err
 	}
 
-	scanner := &VolumeFileScanner4Tailing{
-		stream:  stream,
-		version: uint32(v.Version()),
-		v:       v,
+	if err := v.UnavailableError(); err != nil {
+		return false, err
 	}
-
-	err = storage.ScanVolumeFileFrom(v.Version(), v.DataBackend, foundOffset.ToActualOffset(), scanner)
-
-	return scanner.lastProcessedTimestampNs, err
-
+	// need to heart beat to the client to ensure the connection health
+	return false, stream.Send(&volume_server_pb.VolumeTailSenderResponse{IsLastChunk: true, Version: version})
 }
 
 func (vs *VolumeServer) VolumeTailReceiver(ctx context.Context, req *volume_server_pb.VolumeTailReceiverRequest) (*volume_server_pb.VolumeTailReceiverResponse, error) {
@@ -135,49 +140,4 @@ func writeTailedNeedle(store *storage.Store, vid needle.VolumeId, n *needle.Need
 	}
 	_, err := store.WriteVolumeNeedle(vid, n, false, false)
 	return err
-}
-
-// generate the volume idx
-type VolumeFileScanner4Tailing struct {
-	stream                   volume_server_pb.VolumeServer_VolumeTailSenderServer
-	lastProcessedTimestampNs uint64
-	version                  uint32
-	v                        *storage.Volume
-}
-
-func (scanner *VolumeFileScanner4Tailing) VisitSuperBlock(superBlock super_block.SuperBlock) error {
-	return nil
-
-}
-func (scanner *VolumeFileScanner4Tailing) ReadNeedleBody() bool {
-	return true
-}
-
-func (scanner *VolumeFileScanner4Tailing) VisitNeedle(n *needle.Needle, offset int64, needleHeader, needleBody []byte) error {
-	if err := scanner.v.UnavailableError(); err != nil {
-		return err
-	}
-	isLastChunk := false
-
-	// need to send body by chunks
-	for i := 0; i < len(needleBody); i += BufferSizeLimit {
-		stopOffset := i + BufferSizeLimit
-		if stopOffset >= len(needleBody) {
-			isLastChunk = true
-			stopOffset = len(needleBody)
-		}
-
-		sendErr := scanner.stream.Send(&volume_server_pb.VolumeTailSenderResponse{
-			NeedleHeader: needleHeader,
-			NeedleBody:   needleBody[i:stopOffset],
-			IsLastChunk:  isLastChunk,
-			Version:      scanner.version,
-		})
-		if sendErr != nil {
-			return sendErr
-		}
-	}
-
-	scanner.lastProcessedTimestampNs = n.AppendAtNs
-	return nil
 }

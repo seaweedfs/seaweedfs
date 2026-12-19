@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -65,9 +66,9 @@ func TestSearchVolumesWithDeletedNeedles(t *testing.T) {
 
 }
 
-// The last record can be older than ones before it: a vacuum writes records in
-// key order. A tail sends those once, then only what was added, and after a
-// vacuum still finds a write it has not sent.
+// Records are not always in the order of their append times: a vacuum writes
+// them in key order, and a repair copies them with their original time. A tail
+// sends each one it has not covered, and nothing again before a vacuum.
 func TestSearchTail(t *testing.T) {
 	dir := t.TempDir()
 	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.Version3, 0, 0)
@@ -75,21 +76,15 @@ func TestSearchTail(t *testing.T) {
 		t.Fatalf("volume creation: %v", err)
 	}
 	defer v.Close()
-	locate := func(id uint64) (types.Offset, uint64) {
-		nv, _ := v.nm.Get(types.NeedleId(id))
-		ts, err := v.readAppendAtNs(nv.Offset)
-		if err != nil {
-			t.Fatalf("append time of %d: %v", id, err)
-		}
-		return nv.Offset, ts
-	}
-	write := func(id uint64) (types.Offset, uint64) {
+	write := func(id uint64) uint64 {
+		t.Helper()
 		if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
 			t.Fatalf("write needle %d: %v", id, err)
 		}
-		return locate(id)
+		return v.lastAppendAtNs
 	}
 	vacuum := func() {
+		t.Helper()
 		if err := v.CompactByIndex(nil); err != nil {
 			t.Fatalf("compact: %v", err)
 		}
@@ -97,32 +92,57 @@ func TestSearchTail(t *testing.T) {
 			t.Fatalf("commit: %v", err)
 		}
 	}
-	var position TailPosition
-	expect := func(step string, sinceNs uint64, want types.Offset, wantLast bool) {
+	search := func(sinceNs uint64, position *TailPosition) TailScan {
 		t.Helper()
-		offset, isLast, err := v.SearchTail(sinceNs, &position)
-		if err != nil || isLast != wantLast || offset != want {
-			t.Errorf("%s: offset %v, last %v, err %v, want offset %v, last %v", step, offset, isLast, err, want, wantLast)
+		scan, err := v.SearchTail(sinceNs, position)
+		if err != nil {
+			t.Fatalf("search: %v", err)
+		}
+		return scan
+	}
+	expect := func(step string, scan TailScan, want ...types.NeedleId) {
+		t.Helper()
+		var got []types.NeedleId
+		if err := scan.Visit(func(n *needle.Needle, _, _ []byte) error {
+			got = append(got, n.Id)
+			return nil
+		}); err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s: sent %v, err %v, want %v", step, got, err, want)
 		}
 	}
 
+	var position TailPosition
 	write(1)
-	write(2)
-	_, sent := write(3)
-	write(2)
-	vacuum()
-	overwrite, _ := locate(2)
-	expect("an overwrite moved before the caller's record", sent, overwrite, false)
-	expect("nothing new", sent, types.Offset{}, true)
-	added, _ := write(4)
-	expect("a new record", sent, added, false)
-	added, sent = write(5)
-	expect("another new record", sent, added, false)
+	since := write(2)
+	write(3)
+	expect("append order", search(since, &position), 3)
+	expect("nothing new", search(since, &position))
+
+	since = write(2)
+	nv, _ := v.nm.Get(1)
+	oldRecord, err := v.ReadNeedleBlob(nv.Offset.ToActualOffset(), nv.Size)
+	if err != nil {
+		t.Fatalf("read the first record: %v", err)
+	}
 	write(1)
+	expect("overwrites", search(since, &position), 2, 1)
+	if err := v.WriteNeedleBlob(1, oldRecord, nv.Size); err != nil {
+		t.Fatalf("write the old record back: %v", err)
+	}
+	expect("a record with an old append time", search(since, &position), 1)
+
+	since = write(4)
+	write(2)
+	write(5)
 	vacuum()
-	overwrite, _ = locate(1)
-	expect("an overwrite before a second vacuum", sent, overwrite, false)
-	expect("nothing new after it", sent, types.Offset{}, true)
+	expect("the first pass after a vacuum", search(since, &TailPosition{}), 2, 5)
+	expect("a tail from before the vacuum", search(since, &position), 2, 5)
+	expect("nothing new after it", search(since, &position))
+	write(6)
+	scan := search(since, &position)
+	write(7)
+	expect("only what was there at the search", scan, 6)
+	expect("a write during the pass", search(since, &position), 7)
 }
 
 func isFileExist(path string) (bool, error) {
