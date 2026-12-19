@@ -33,10 +33,15 @@ type volumeCopyStatusServer struct {
 	failStatusCall int32
 	statusErr      error
 	statusCalls    atomic.Int32
+	onStatus       func(call int32)
 }
 
 func (s *volumeCopyStatusServer) VolumeStatus(ctx context.Context, req *volume_server_pb.VolumeStatusRequest) (*volume_server_pb.VolumeStatusResponse, error) {
-	if s.statusCalls.Add(1) == s.failStatusCall {
+	call := s.statusCalls.Add(1)
+	if s.onStatus != nil {
+		s.onStatus(call)
+	}
+	if call == s.failStatusCall {
 		return nil, s.statusErr
 	}
 	return s.delegate.VolumeStatus(ctx, req)
@@ -672,7 +677,7 @@ func TestVolumeCopyOfTieredVolumeReplacesReplicaOnLowDisk(t *testing.T) {
 		volume_server_pb.RegisterVolumeServerServer(server, source)
 	})
 
-	copyToLowDisk := func(t *testing.T, hasReplica bool) (*storage.Store, error) {
+	copyToLowDisk := func(t *testing.T, hasReplica, deletedMeanwhile bool) (*storage.Store, error) {
 		targetDir := t.TempDir()
 		if hasReplica {
 			// A low disk takes no new volume, so add it before the disk is low.
@@ -693,6 +698,15 @@ func TestVolumeCopyOfTieredVolumeReplacesReplicaOnLowDisk(t *testing.T) {
 			grpcDialOption:                grpc.WithTransportCredentials(insecure.NewCredentials()),
 			AllowUntrustedRemoteEndpoints: true,
 		}
+		source.statusCalls.Store(0)
+		source.onStatus = func(call int32) {
+			// The second status is read once the files are copied.
+			if deletedMeanwhile && call == 2 {
+				if _, err := target.DeleteCollection(context.Background(), &volume_server_pb.DeleteCollectionRequest{}); err != nil {
+					t.Errorf("delete the collection during the copy: %v", err)
+				}
+			}
+		}
 		err := target.VolumeCopy(&volume_server_pb.VolumeCopyRequest{
 			VolumeId:       uint32(vid),
 			SourceDataNode: fmt.Sprintf("127.0.0.1:%d.%d", port-10000, port),
@@ -704,7 +718,7 @@ func TestVolumeCopyOfTieredVolumeReplacesReplicaOnLowDisk(t *testing.T) {
 	}
 
 	t.Run("replica", func(t *testing.T) {
-		targetStore, err := copyToLowDisk(t, true)
+		targetStore, err := copyToLowDisk(t, true, false)
 		if err != nil {
 			t.Fatalf("VolumeCopy should replace the replica: %v", err)
 		}
@@ -718,8 +732,18 @@ func TestVolumeCopyOfTieredVolumeReplacesReplicaOnLowDisk(t *testing.T) {
 	})
 
 	t.Run("no replica", func(t *testing.T) {
-		if _, err := copyToLowDisk(t, false); err == nil || !strings.Contains(err.Error(), util.ErrVolumeNoSpaceLeft) {
+		if _, err := copyToLowDisk(t, false, false); err == nil || !strings.Contains(err.Error(), util.ErrVolumeNoSpaceLeft) {
 			t.Fatalf("VolumeCopy error = %v, want %q", err, util.ErrVolumeNoSpaceLeft)
+		}
+	})
+
+	t.Run("replica deleted during the copy", func(t *testing.T) {
+		targetStore, err := copyToLowDisk(t, true, true)
+		if err == nil || !strings.Contains(err.Error(), util.ErrVolumeNoSpaceLeft) {
+			t.Errorf("VolumeCopy error = %v, want %q", err, util.ErrVolumeNoSpaceLeft)
+		}
+		if targetStore.GetVolume(vid) != nil {
+			t.Error("the low disk took a volume that replaces nothing")
 		}
 	})
 }

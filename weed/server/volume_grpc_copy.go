@@ -151,6 +151,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 	var hasRemoteDatFile bool
 	var copyLocation *storage.DiskLocation
 	var copyReservedSpace uint64
+	var needsReplica bool // the disk is low on space and took the copy only to replace a replica
 	err := operation.WithVolumeServerClientOptions(true, pb.ServerAddress(req.SourceDataNode), func(client volume_server_pb.VolumeServerClient) (err error) {
 		sourceVolumeStatus, err = client.VolumeStatus(stream.Context(), &volume_server_pb.VolumeStatusRequest{
 			VolumeId: req.VolumeId,
@@ -206,6 +207,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		}, needle.VolumeId(req.VolumeId))
 		if location == nil && hasRemoteDatFile {
 			location = vs.store.ReserveReplacedLocation(needle.VolumeId(req.VolumeId), types.ToDiskType(diskType), neededSpace)
+			needsReplica = location != nil
 		}
 		if location == nil {
 			return fmt.Errorf("%s %s", util.ErrVolumeNoSpaceLeft, types.ToDiskType(diskType).ReadableString())
@@ -547,7 +549,15 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 
 	// A replica that mounted mid-copy must leave before the swap too, so check
 	// the store again rather than the stale pre-copy snapshot.
-	if replaced := vs.replaceVolume(needle.VolumeId(req.VolumeId), guard); replaced != nil {
+	replaced := vs.replaceVolume(needle.VolumeId(req.VolumeId), guard)
+	if needsReplica {
+		// A collection delete may have taken it during the copy.
+		if _, found := copyLocation.FindVolume(needle.VolumeId(req.VolumeId)); !found {
+			err = fmt.Errorf("%s %s", util.ErrVolumeNoSpaceLeft, copyLocation.DiskType.ReadableString())
+			return err
+		}
+	}
+	if replaced != nil {
 		glog.V(0).Infof("volume %d already exists. deleting before copying from %s...", req.VolumeId, req.SourceDataNode)
 		// A commit between two of the links would back up a .dat and an .idx
 		// that do not belong together.
