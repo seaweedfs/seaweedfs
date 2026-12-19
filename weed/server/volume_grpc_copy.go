@@ -580,7 +580,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		)
 		releaseCompaction()
 		if !backupComplete {
-			replaced.ResumeWrites()
+			vs.store.ResumeVolumeWrites(replaced)
 			err = fmt.Errorf("preserve files of existing volume %d for rollback", req.VolumeId)
 			return err
 		}
@@ -590,7 +590,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			err = fmt.Errorf("failed to delete existing volume %d: %v", req.VolumeId, delErr)
 			if datSize, _, _ := replaced.FileStat(); datSize > 0 {
 				// Refused before any file went: the replica stays open.
-				replaced.ResumeWrites()
+				vs.store.ResumeVolumeWrites(replaced)
 				for _, link := range replacedLinks {
 					os.Remove(link)
 				}

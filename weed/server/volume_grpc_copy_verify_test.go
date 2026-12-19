@@ -360,9 +360,18 @@ func TestVolumeCopyLetsReplicaTakeWritesAgainWhenItCannotBeBackedUp(t *testing.T
 			t.Fatal(err)
 		}
 
+		for len(targetStore.NewVolumesChan) > 0 {
+			<-targetStore.NewVolumesChan
+		}
 		err := copyVolume(targetStore, vid, port, &fakeVolumeCopyStream{})
 		if err == nil || !strings.Contains(err.Error(), "preserve files") {
 			t.Fatalf("a replica that cannot be backed up must stay, got: %v", err)
+		}
+		// A mark refused meanwhile had already told the master read-only.
+		if len(targetStore.NewVolumesChan) != 1 {
+			t.Errorf("announced %d times after the refused copy", len(targetStore.NewVolumesChan))
+		} else if announced := <-targetStore.NewVolumesChan; announced.ReadOnly != readOnly {
+			t.Errorf("announced as read-only = %v, want %v", announced.ReadOnly, readOnly)
 		}
 		written := &needle.Needle{Id: 11, Cookie: 0x3344, Data: []byte("late"), Checksum: needle.NewCRC([]byte("late"))}
 		if _, err := targetStore.WriteVolumeNeedle(vid, written, true, false); (err != nil) != readOnly {
