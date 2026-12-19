@@ -39,6 +39,8 @@ type memFiler struct {
 	failFileCreate error
 	// onLookup, when set, runs at the start of every LookupDirectoryEntry.
 	onLookup func(p string)
+	// onDelete, when set, runs at the start of every DeleteEntry.
+	onDelete func(ctx context.Context, in *filer_pb.DeleteEntryRequest)
 }
 
 func newMemFiler() *memFiler {
@@ -76,6 +78,9 @@ func (m *memFiler) CreateEntry(_ context.Context, in *filer_pb.CreateEntryReques
 }
 
 func (m *memFiler) DeleteEntry(ctx context.Context, in *filer_pb.DeleteEntryRequest, _ ...grpc.CallOption) (*filer_pb.DeleteEntryResponse, error) {
+	if hook := m.onDelete; hook != nil {
+		hook(ctx, in)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -395,27 +400,58 @@ func TestCreateViewRefusedCallerWritesNothing(t *testing.T) {
 	}
 }
 
-// A losing create removes its metadata file even when its client is gone.
-func TestCreateViewThatLosesTheRaceCleansUpAfterADisconnect(t *testing.T) {
+// A losing create removes what it wrote even when its client is gone, and does
+// not wait on the filer for that without a limit.
+func TestCreateThatLosesTheRaceCleansUpAfterADisconnect(t *testing.T) {
 	const bucket = "warehouse"
-	fc := newMemFiler()
-	seedNamespace(fc, bucket, "ns", s3_constants.AccountAdminId)
-	r := newCreateViewRequest(t, "ns", "v", "SELECT 1")
-	ctx, disconnect := context.WithCancel(r.Context())
-	var won createdResult
-	s := NewServer(&metadataWriteFiler{fc, func() error {
-		first := httptest.NewRecorder()
-		NewServer(fc, nil).handleCreateView(first, newCreateViewRequest(t, "ns", "v", "SELECT 2"))
-		won = decodeCreated(t, first)
-		disconnect()
-		return nil
-	}}, nil)
+	for name, tc := range map[string]struct {
+		request func(comment string) *http.Request
+		create  func(*Server, http.ResponseWriter, *http.Request)
+	}{
+		"view": {
+			func(comment string) *http.Request {
+				return newCreateViewRequest(t, "ns", "entry", "SELECT '"+comment+"'")
+			},
+			(*Server).handleCreateView,
+		},
+		"table": {
+			func(comment string) *http.Request {
+				return newCreateTableRequest(t, bucket, "ns", `{"name":"entry","properties":{"comment":"`+comment+`"}}`, s3_constants.AccountAdminId)
+			},
+			(*Server).handleCreateTable,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fc := newMemFiler()
+			seedNamespace(fc, bucket, "ns", s3_constants.AccountAdminId)
+			r := tc.request("loser")
+			ctx, disconnect := context.WithCancel(r.Context())
+			var won createdResult
+			purged := false
+			s := NewServer(&metadataWriteFiler{fc, func() error {
+				first := httptest.NewRecorder()
+				tc.create(NewServer(fc, nil), first, tc.request("winner"))
+				won = decodeCreated(t, first)
+				disconnect()
+				fc.onDelete = func(ctx context.Context, in *filer_pb.DeleteEntryRequest) {
+					if _, bounded := ctx.Deadline(); !bounded {
+						t.Errorf("delete of %s/%s has no deadline", in.Directory, in.Name)
+					}
+					purged = purged || in.IsRecursive && ctx.Err() == nil
+				}
+				return nil
+			}}, nil)
 
-	s.handleCreateView(httptest.NewRecorder(), r.WithContext(ctx))
-	for p := range fc.entries {
-		if strings.HasSuffix(p, ".metadata.json") && p != path.Join(s3tables.TablesPath, strings.TrimPrefix(won.MetadataLocation, "s3://")) {
-			t.Errorf("losing create left %s", p)
-		}
+			tc.create(s, httptest.NewRecorder(), r.WithContext(ctx))
+			if !purged {
+				t.Error("losing create did not purge its directory")
+			}
+			for p := range fc.entries {
+				if strings.HasSuffix(p, ".metadata.json") && p != path.Join(s3tables.TablesPath, strings.TrimPrefix(won.MetadataLocation, "s3://")) {
+					t.Errorf("losing create left %s", p)
+				}
+			}
+		})
 	}
 }
 

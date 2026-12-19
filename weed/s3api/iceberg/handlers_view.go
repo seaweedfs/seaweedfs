@@ -1,7 +1,6 @@
 package iceberg
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -196,9 +195,7 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 	createReq.MetadataLocation = metadataLocation
 	discardStaged := func() {
 		s.discardStagedMetadata(r.Context(), metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
-		if cleanupErr := s.cleanupStaleTableLocation(context.WithoutCancel(r.Context()), metadataBucket, metadataPath, nil); cleanupErr != nil {
-			glog.V(1).Infof("Iceberg: CreateView cleanup %s: %v", metadataPath, cleanupErr)
-		}
+		s.cleanupRefusedCreate(r.Context(), metadataBucket, metadataPath)
 	}
 
 	var createResp s3tables.CreateViewResponse

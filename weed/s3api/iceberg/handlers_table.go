@@ -459,9 +459,7 @@ func (s *Server) registerCreateTable(ctx context.Context, plan *createTablePlan,
 			if strings.HasSuffix(metadataPath, plan.tablePath) {
 				// The name went to another table before this request wrote a
 				// record, so nothing names the directory the server picked.
-				if cleanupErr := s.cleanupStaleTableLocation(context.WithoutCancel(ctx), metadataBucket, metadataPath, nil); cleanupErr != nil {
-					glog.V(1).Infof("Iceberg: CreateTable cleanup %s: %v", metadataPath, cleanupErr)
-				}
+				s.cleanupRefusedCreate(ctx, metadataBucket, metadataPath)
 			}
 			return tableAlreadyExists(namespace, tableName)
 		}
@@ -1152,6 +1150,16 @@ func (s *Server) cleanupStaleTableLocation(ctx context.Context, bucketName, tabl
 		}
 		return err
 	})
+}
+
+// cleanupRefusedCreate purges the directory of a create the catalog refused,
+// even when its client is gone.
+func (s *Server) cleanupRefusedCreate(ctx context.Context, bucketName, tablePath string) {
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := s.cleanupStaleTableLocation(opCtx, bucketName, tablePath, nil); err != nil {
+		glog.V(1).Infof("Iceberg: cleanup of refused create %s: %v", tablePath, err)
+	}
 }
 
 // newTableMetadata creates a new table.Metadata object with the given parameters.
