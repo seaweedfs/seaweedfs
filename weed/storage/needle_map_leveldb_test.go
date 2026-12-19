@@ -9,7 +9,10 @@ import (
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/opt"
+	ldb_util "github.com/syndtr/goleveldb/leveldb/util"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle_map"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -70,6 +73,213 @@ func TestGenerateLevelDbFileStaleWatermarkRebuilds(t *testing.T) {
 		if _, err := db.Get(keyBytes, nil); err != nil {
 			t.Fatalf("needle %d missing after rebuild (stale watermark poisoned the map): %v", i, err)
 		}
+	}
+}
+
+func TestGenerateLevelDbFileReplacesPreviousGeneration(t *testing.T) {
+	for _, watermark := range []uint64{0, 2 * watermarkBatchSize} {
+		t.Run(fmt.Sprint(watermark), func(t *testing.T) {
+			dir := t.TempDir()
+			indexFile, err := os.Create(filepath.Join(dir, "1.idx"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer indexFile.Close()
+			for i := uint64(1); i <= watermarkBatchSize+1; i++ {
+				if _, err := indexFile.Write(needle_map.ToBytes(types.NeedleId(i), types.ToOffset(int64(i*1024)), 512)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dbPath := filepath.Join(dir, "1.ldb")
+			db, err := leveldb.OpenFile(dbPath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const dropped = types.NeedleId(watermarkBatchSize + 100)
+			if err := levelDbWrite(db, 1, types.ToOffset(8192), 512, false, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := levelDbWrite(db, dropped, types.ToOffset(16384), 512, false, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := setWatermark(db, watermark); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := generateLevelDbFile(dbPath, indexFile); err != nil {
+				t.Fatal(err)
+			}
+			db, err = leveldb.OpenFile(dbPath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			m := &LevelDbNeedleMap{db: db}
+			if got, ok := m.Get(1); !ok || got.Offset != types.ToOffset(1024) {
+				t.Fatalf("first key retained its old offset: %v, found=%t", got, ok)
+			}
+			if got, ok := m.Get(dropped); ok {
+				t.Fatalf("dropped key survived rebuild: %v", got)
+			}
+		})
+	}
+}
+
+func TestGenerateLevelDbFileReplaysFromWatermark(t *testing.T) {
+	dir := t.TempDir()
+	indexFile, err := os.Create(filepath.Join(dir, "1.idx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexFile.Close()
+	for i := uint64(1); i <= watermarkBatchSize+1; i++ {
+		if _, err := indexFile.Write(needle_map.ToBytes(types.NeedleId(i), types.ToOffset(int64(i*1024)), 512)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dbPath := filepath.Join(dir, "1.ldb")
+	db, err := leveldb.OpenFile(dbPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// an offset the index does not have shows whether row 1 was replayed
+	if err := levelDbWrite(db, 1, types.ToOffset(8192), 512, true, watermarkBatchSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := generateLevelDbFile(dbPath, indexFile); err != nil {
+		t.Fatal(err)
+	}
+	if db, err = leveldb.OpenFile(dbPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	m := &LevelDbNeedleMap{db: db}
+	if got, ok := m.Get(1); !ok || got.Offset != types.ToOffset(8192) {
+		t.Fatalf("row below the watermark was replayed: %v, found=%t", got, ok)
+	}
+	if _, ok := m.Get(watermarkBatchSize + 1); !ok {
+		t.Fatal("row past the watermark was not replayed")
+	}
+}
+
+// Opening the database refreshes its LOG, so a replay cut short at any point
+// leaves one that looks newer than the .idx.
+func TestLevelDbNeedleMapRebuildsAfterInterruptedReplay(t *testing.T) {
+	const rows = watermarkBatchSize + 10
+	for name, replayed := range map[string]uint64{"from empty": 5, "before replaying": watermarkBatchSize, "from watermark": watermarkBatchSize + 5} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			indexFile, err := os.Create(filepath.Join(dir, "1.idx"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := uint64(1); i <= rows; i++ {
+				if _, err := indexFile.Write(needle_map.ToBytes(types.NeedleId(i), types.ToOffset(int64(i*1024)), 512)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			past := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(indexFile.Name(), past, past); err != nil {
+				t.Fatal(err)
+			}
+			dbPath := filepath.Join(dir, "1.ldb")
+			db, err := leveldb.OpenFile(dbPath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := uint64(1); i <= replayed; i++ {
+				if err := levelDbWrite(db, types.NeedleId(i), types.ToOffset(int64(i*1024)), 512, false, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if replayed >= watermarkBatchSize {
+				if err := setWatermark(db, watermarkBatchSize); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			m, err := NewLevelDbNeedleMap(dbPath, indexFile, nil, 0, needle.GetCurrentVersion())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			for i := uint64(1); i <= rows; i++ {
+				if _, ok := m.Get(types.NeedleId(i)); !ok {
+					t.Fatalf("needle %d missing after an interrupted replay", i)
+				}
+			}
+			if got := getWatermark(m.db); got != watermarkBatchSize {
+				t.Fatalf("watermark = %d, want %d", got, watermarkBatchSize)
+			}
+		})
+	}
+}
+
+func TestGenerateLevelDbFileKeepsDatabaseInUse(t *testing.T) {
+	dir := t.TempDir()
+	indexFile, err := os.Create(filepath.Join(dir, "1.idx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexFile.Close()
+	dbPath := filepath.Join(dir, "1.ldb")
+	db, err := leveldb.OpenFile(dbPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := generateLevelDbFile(dbPath, indexFile); err == nil {
+		t.Fatal("rebuilt a database that is open elsewhere")
+	}
+	if _, err := os.Stat(filepath.Join(dbPath, "CURRENT")); err != nil {
+		t.Fatalf("database in use was removed: %v", err)
+	}
+}
+
+func TestLevelDbOffsetLoadingClearsPreviousCompaction(t *testing.T) {
+	dir := t.TempDir()
+	v := &Volume{dir: dir, dirIdx: dir, Id: 1, volumeInfo: &volume_server_pb.VolumeInfo{Version: uint32(needle.GetCurrentVersion())}}
+	indexFile, err := os.Create(v.FileName(".cpx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexFile.Close()
+	if _, err := indexFile.Write(needle_map.ToBytes(1, types.ToOffset(1024), 512)); err != nil {
+		t.Fatal(err)
+	}
+	first := &LevelDbNeedleMap{}
+	if err := first.DoOffsetLoading(v, indexFile, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := indexFile.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := indexFile.WriteAt(needle_map.ToBytes(2, types.ToOffset(2048), 512), 0); err != nil {
+		t.Fatal(err)
+	}
+	second := &LevelDbNeedleMap{}
+	if err := second.DoOffsetLoading(v, indexFile, 0); err != nil {
+		t.Fatal(err)
+	}
+	db, err := leveldb.OpenFile(v.FileName(".cpldb"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	m := &LevelDbNeedleMap{db: db}
+	if _, ok := m.Get(1); ok {
+		t.Fatal("previous compaction key survived a fresh offset load")
+	}
+	if _, ok := m.Get(2); !ok {
+		t.Fatal("new compaction key missing")
 	}
 }
 
@@ -318,6 +528,299 @@ func TestLevelDbNeedleMapReopenUsesSavedCounters(t *testing.T) {
 	}
 	if _, err := m.db.Get(metricSnapshotKey, nil); err != leveldb.ErrNotFound {
 		t.Fatalf("saved counters still present after open: %v", err)
+	}
+}
+
+// Saved counters that cannot be dropped would still match the .idx after the
+// replay that follows was cut short.
+func TestLevelDbNeedleMapRefusesUndroppableCounters(t *testing.T) {
+	dir := t.TempDir()
+	m := openLevelDbMapForTest(t, dir)
+	writeMixForTest(t, m, 1)
+	m.Close()
+
+	indexFile, err := os.OpenFile(filepath.Join(dir, "snap.idx"), os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexFile.Close()
+	if _, err := NewLevelDbNeedleMap(filepath.Join(dir, "snap.ldb"), indexFile, &opt.Options{ReadOnly: true}, 0, needle.GetCurrentVersion()); err == nil {
+		t.Fatal("loaded an index whose saved counters could not be dropped")
+	}
+
+	m = openLevelDbMapForTest(t, dir)
+	defer m.Close()
+	if want := recountForTest(t, dir); m.mapMetric != want {
+		t.Fatalf("counters after the failed load = %+v, want %+v", m.mapMetric, want)
+	}
+}
+
+// a table replaced by a compaction may still be on disk, so damage them all
+func corruptLevelDbTablesForTest(t *testing.T, dbPath string) {
+	t.Helper()
+	tables, err := filepath.Glob(filepath.Join(dbPath, "*.ldb"))
+	if err != nil || len(tables) == 0 {
+		t.Fatalf("tables = %v, %v", tables, err)
+	}
+	for _, name := range tables {
+		table, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		table[4] ^= 0xff
+		if err := os.WriteFile(name, table, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Counters that cannot be read now may be readable on the next open, so they
+// have to go as well.
+func TestLevelDbNeedleMapDropsUnreadableCounters(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "1.ldb")
+	db, err := leveldb.OpenFile(dbPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put(metricSnapshotKey, make([]byte, metricSnapshotSize), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompactRange(ldb_util.Range{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	corruptLevelDbTablesForTest(t, dbPath)
+
+	if db, err = leveldb.OpenFile(dbPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Get(metricSnapshotKey, nil); err == nil || err == leveldb.ErrNotFound {
+		t.Fatalf("the saved counters should be unreadable, got %v", err)
+	}
+	stat, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := takeMetricSnapshot(db, stat); ok || err != nil {
+		t.Fatalf("takeMetricSnapshot = %t, %v, want a rebuild", ok, err)
+	}
+	if _, err := db.Get(metricSnapshotKey, nil); err != leveldb.ErrNotFound {
+		t.Fatalf("unreadable counters left behind: %v", err)
+	}
+}
+
+// A replayed delete leaves what Delete does: the old offset with a negated
+// size, which a readDeleted request needs.
+func TestLevelDbNeedleMapReplayKeepsDeletedLocator(t *testing.T) {
+	for name, before := range map[string]uint64{"from empty": 0, "from watermark": watermarkBatchSize} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			m := openLevelDbMapForTest(t, dir)
+			sized, empty := types.NeedleId(before+1), types.NeedleId(before+2)
+			for i := uint64(1); i <= before+1; i++ {
+				if err := m.Put(types.NeedleId(i), types.ToOffset(int64(i*1024)), 100); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Put(empty, types.ToOffset(int64(empty)*1024), 0); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []types.NeedleId{sized, empty} {
+				if err := m.Delete(key, types.ToOffset(int64(before+10)*1024)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want, ok := m.Get(sized)
+			if !ok || !want.Size.IsDeleted() {
+				t.Fatalf("after Delete: %v, found=%t", want, ok)
+			}
+			// no clean close: the next open replays
+			m.db.Close()
+			m.indexFile.Close()
+
+			m = openLevelDbMapForTest(t, dir)
+			defer m.Close()
+			if got, ok := m.Get(sized); !ok || *got != *want {
+				t.Fatalf("after the replay: %v, found=%t, want %v", got, ok, want)
+			}
+			if got, ok := m.Get(empty); ok && !got.Size.IsDeleted() {
+				t.Fatalf("deleted empty needle is back: %v", got)
+			}
+		})
+	}
+}
+
+// The .idx has every row, so a database the replay cannot read is rebuilt
+// rather than losing rows or failing every load.
+func TestGenerateLevelDbFileRebuildsUnreadableDatabase(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "1.ldb")
+	db, err := leveldb.OpenFile(dbPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, offset := types.NeedleId(1), types.ToOffset(1024)
+	if err := levelDbWrite(db, key, offset, 100, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CompactRange(ldb_util.Range{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	corruptLevelDbTablesForTest(t, dbPath)
+	if db, err = leveldb.OpenFile(dbPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := setWatermark(db, 1); err != nil {
+		t.Fatal(err)
+	}
+	keyBytes := make([]byte, types.NeedleIdSize)
+	types.NeedleIdToBytes(keyBytes, key)
+	if _, err := db.Get(keyBytes, nil); err == nil || err == leveldb.ErrNotFound {
+		t.Fatalf("the row should be unreadable, got %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	indexFile, err := os.Create(filepath.Join(dir, "1.idx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer indexFile.Close()
+	rows := append(needle_map.ToBytes(key, offset, 100), needle_map.ToBytes(key, types.ToOffset(2048), types.TombstoneFileSize)...)
+	if _, err := indexFile.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := generateLevelDbFile(dbPath, indexFile); err != nil {
+		t.Fatal(err)
+	}
+
+	if db, err = leveldb.OpenFile(dbPath, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	nv, ok := (&LevelDbNeedleMap{db: db}).getFromDb(key)
+	if !ok || nv.Offset != offset || nv.Size != -100 {
+		t.Fatalf("deleted row after the rebuild: %v, found=%t", nv, ok)
+	}
+}
+
+func TestGenerateLevelDbFileDiscardsFailedRebuild(t *testing.T) {
+	for _, watermark := range []uint64{0, 1} {
+		t.Run(fmt.Sprintf("watermark %d", watermark), func(t *testing.T) {
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "1.ldb")
+			db, err := leveldb.OpenFile(dbPath, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := setWatermark(db, watermark); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// write-only, so reading the rows fails
+			indexFile, err := os.OpenFile(filepath.Join(dir, "1.idx"), os.O_CREATE|os.O_WRONLY, 0644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer indexFile.Close()
+			if _, err := indexFile.Write(needle_map.ToBytes(1, types.ToOffset(1024), 100)); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := generateLevelDbFile(dbPath, indexFile); err == nil {
+				t.Fatal("rebuilt from an index it cannot read")
+			}
+			if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+				t.Fatalf("failed rebuild left behind: %v", err)
+			}
+		})
+	}
+}
+
+// A delete that cannot read the row must not report success without a tombstone.
+func TestLevelDbNeedleMapDeleteReportsReadError(t *testing.T) {
+	dir := t.TempDir()
+	m := openLevelDbMapForTest(t, dir)
+	if err := m.Put(1, types.ToOffset(1024), 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.db.CompactRange(ldb_util.Range{}); err != nil {
+		t.Fatal(err)
+	}
+	m.Close()
+	corruptLevelDbTablesForTest(t, filepath.Join(dir, "snap.ldb"))
+
+	m = openLevelDbMapForTest(t, dir)
+	defer m.Close()
+	if err := m.Delete(1, types.ToOffset(2048)); err == nil {
+		t.Fatal("Delete succeeded on a row it cannot read")
+	}
+}
+
+// A row the .idx has and the database missed must be replayed on the next open,
+// even after later writes succeeded and crossed a watermark.
+func TestLevelDbNeedleMapReplaysRowItFailedToStore(t *testing.T) {
+	for _, crash := range []bool{false, true} {
+		for _, deleted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("crash=%t deleted=%t", crash, deleted), func(t *testing.T) {
+				dir := t.TempDir()
+				m := openLevelDbMapForTest(t, dir)
+				if err := m.Put(1, types.ToOffset(1024), 100); err != nil {
+					t.Fatal(err)
+				}
+				reopen := func(opts *opt.Options) {
+					t.Helper()
+					if err := m.db.Close(); err != nil {
+						t.Fatal(err)
+					}
+					var err error
+					if m.db, err = leveldb.OpenFile(m.dbFileName, opts); err != nil {
+						t.Fatal(err)
+					}
+				}
+				reopen(&opt.Options{ReadOnly: true})
+				var err error
+				if deleted {
+					err = m.Delete(1, types.ToOffset(2048))
+				} else {
+					err = m.Put(1, types.ToOffset(2048), 100)
+				}
+				if err == nil {
+					t.Fatal("write to a read-only database succeeded")
+				}
+				reopen(nil)
+				for i := uint64(2); i <= watermarkBatchSize+1; i++ {
+					if err := m.Put(types.NeedleId(i), types.ToOffset(int64(i*4096)), 100); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if crash {
+					m.db.Close()
+					m.indexFile.Close()
+				} else {
+					m.Close()
+				}
+
+				m = openLevelDbMapForTest(t, dir)
+				defer m.Close()
+				got, ok := m.Get(1)
+				if deleted && ok && !got.Size.IsDeleted() {
+					t.Fatalf("deleted needle is back: %v", got)
+				}
+				if !deleted && (!ok || got.Offset != types.ToOffset(2048)) {
+					t.Fatalf("needle 1 = %v, found=%t, want the offset in the .idx", got, ok)
+				}
+			})
+		}
 	}
 }
 

@@ -2155,6 +2155,17 @@ impl Volume {
         volume_file_name(&self.dir_idx.read().unwrap(), &self.collection, self.id)
     }
 
+    /// Adjust for existing volumes with .idx together with .dat files: an index
+    /// already beside the data keeps serving after --dir.idx named a different
+    /// directory.
+    fn use_index_beside_data(&self) {
+        if *self.dir_idx.read().unwrap() != self.dir
+            && Path::new(&format!("{}.idx", self.data_file_name())).exists()
+        {
+            *self.dir_idx.write().unwrap() = self.dir.clone();
+        }
+    }
+
     pub fn file_name(&self, ext: &str) -> String {
         match ext {
             ".idx" | ".cpx" | ".ldb" | ".cpldb" | ".rdb" => {
@@ -2342,14 +2353,7 @@ impl Volume {
         }
 
         if also_load_index {
-            // Adjust for existing volumes with .idx together with .dat files:
-            // an index already beside the data keeps serving after --dir.idx
-            // named a different directory.
-            if *self.dir_idx.read().unwrap() != self.dir
-                && Path::new(&format!("{}.idx", self.data_file_name())).exists()
-            {
-                *self.dir_idx.write().unwrap() = self.dir.clone();
-            }
+            self.use_index_beside_data();
 
             // A changed --dir.idx leaves the new directory without an index.
             // The .dat still holds every row, so rebuild rather than mount the
@@ -5105,7 +5109,9 @@ impl Volume {
         self.check_plan_source(plan)?;
         let io = self.io.read().unwrap();
         let nv = self.nm_or_not_found(&io)?.get(key)?;
-        Ok(nv.is_some_and(|nv| nv.offset.to_actual_offset() == offset as i64))
+        Ok(nv.is_some_and(|nv| {
+            !nv.size.is_deleted() && nv.offset.to_actual_offset() == offset as i64
+        }))
     }
 
     /// A plan for the records appended since `plan` was taken, or `None` when
@@ -6497,6 +6503,13 @@ impl Volume {
         let _status_hold = self.hold_status_for_commit();
         // A duplicate commit must fail before it closes the live files.
         self.check_compact_files()?;
+        // The swap drops these too, but failing there leaves the volume closed.
+        // A live redb map still needs its .rdb.
+        let redb_live = matches!(self.io.read().unwrap().nm, Some(NeedleMap::Redb(_)));
+        if !redb_live {
+            ignore_not_found(fs::remove_file(self.file_name(".rdb")))?;
+        }
+        ignore_not_found(fs::remove_dir_all(self.file_name(".ldb")))?;
         if let Err(e) = self.makeup_diff() {
             warn!("makeup_diff failed: {}", e);
             // Match Go: clean up .cpd/.cpx on makeup_diff failure
@@ -6667,9 +6680,12 @@ impl Volume {
             if self.dir != *self.dir_idx.read().unwrap() {
                 fsync_dir_if_openable(&idx_path)?;
             }
-            let _ = fs::remove_dir_all(self.file_name(".ldb"));
-            let _ = fs::remove_file(self.file_name(".rdb"));
         }
+        // A crash can leave only the marker after both renames. The old derived
+        // indexes must still be removed before clearing that marker.
+        ignore_not_found(fs::remove_dir_all(self.file_name(".ldb")))?;
+        ignore_not_found(fs::remove_file(self.file_name(".rdb")))?;
+        fsync_dir_if_openable(&idx_path)?;
 
         // Clear the marker last and fsync the dir so a restart does not re-run a
         // completed swap.
@@ -6688,12 +6704,18 @@ impl Volume {
     /// when it is absent any leftover .cpd/.cpx are an abandoned generation, so
     /// roll BACK by deleting them (and any stale .ldb beside a healthy .idx).
     pub fn reconcile_compact_state(&self) -> Result<(), VolumeError> {
+        self.use_index_beside_data();
+        // Left by a Go volume server; the reload builds its map from .idx, so
+        // one that stays must not hold up a decided swap.
+        if let Err(e) = ignore_not_found(fs::remove_dir_all(self.file_name(".cpldb"))) {
+            warn!("remove {}: {}", self.file_name(".cpldb"), e);
+        }
         let cpc_path = self.file_name(".cpc");
         if Path::new(&cpc_path).exists() {
             // Marker present: the swap was decided. Finish whichever rename is
             // still pending -- a crash may have completed only the .dat rename,
             // so the lone remaining .cpx must still be applied, not abandoned.
-            // If neither temp file remains, finish_compact_swap clears the marker.
+            // If neither temp file remains, the stale derived indexes must still go.
             tracing::info!(
                 volume_id = self.id.0,
                 "rolling forward interrupted compaction commit"
@@ -7340,6 +7362,13 @@ pub(crate) fn fsync_dir(path: &str) -> io::Result<()> {
             _ => Path::new("."),
         };
         File::open(dir)?.sync_all()
+    }
+}
+
+fn ignore_not_found(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
     }
 }
 
@@ -14925,6 +14954,59 @@ mod tests {
         );
     }
 
+    /// A crash after both renames leaves only the marker; the previous
+    /// generation's .rdb/.ldb must still go before the marker does.
+    #[test]
+    fn test_reconcile_marker_after_both_renames_drops_stale_indexes() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        v.close();
+
+        fs::write(v.file_name(".rdb"), b"stale").unwrap();
+        for ext in [".ldb", ".cpldb"] {
+            fs::create_dir(v.file_name(ext)).unwrap();
+            fs::write(format!("{}/LOG", v.file_name(ext)), b"stale").unwrap();
+        }
+        fs::write(v.file_name(".cpc"), b"").unwrap();
+
+        v.reconcile_compact_state().unwrap();
+
+        for ext in [".cpc", ".rdb", ".ldb", ".cpldb"] {
+            assert!(!Path::new(&v.file_name(ext)).exists(), "{} kept", ext);
+        }
+        for ext in [".dat", ".idx"] {
+            assert!(Path::new(&v.file_name(ext)).exists(), "{} removed", ext);
+        }
+    }
+
+    #[test]
+    fn test_commit_compact_keeps_serving_when_stale_index_stays() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let mut v = make_test_volume(dir);
+        write_test_needle(&mut v, 1, b"data");
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        // a directory cannot be unlinked as a file
+        fs::create_dir(v.file_name(".rdb")).unwrap();
+
+        assert!(v.commit_compact().is_err());
+        assert!(!Path::new(&v.file_name(".cpc")).exists());
+        let read = |v: &Volume| {
+            let mut n = Needle {
+                id: NeedleId(1),
+                ..Needle::default()
+            };
+            v.read_needle(&mut n).unwrap();
+            n.data
+        };
+        assert_eq!(read(&v), b"data");
+
+        fs::remove_dir(v.file_name(".rdb")).unwrap();
+        v.commit_compact().unwrap();
+        assert_eq!(read(&v), b"data");
+    }
+
     /// With no .cpc marker, leftover .cpd/.cpx are an abandoned generation;
     /// reconcile must roll BACK by deleting them and leave the live .dat/.idx.
     #[test]
@@ -14952,9 +15034,12 @@ mod tests {
         assert!(Path::new(&cpd).exists());
         assert!(Path::new(&cpx).exists());
         // No .cpc marker exists.
+        let cpldb = v.file_name(".cpldb");
+        fs::create_dir(&cpldb).unwrap();
 
         v.reconcile_compact_state().unwrap();
 
+        assert!(!Path::new(&cpldb).exists(), ".cpldb rolled back");
         assert!(!Path::new(&cpd).exists(), ".cpd rolled back");
         assert!(!Path::new(&cpx).exists(), ".cpx rolled back");
         assert!(Path::new(&dat).exists(), "live .dat kept");

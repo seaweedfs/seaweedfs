@@ -336,6 +336,16 @@ func (l *DiskLocation) loadExistingVolume(basename string, needleMapKind NeedleM
 		return true
 	}
 
+	// A decided swap that is still pending would later replace the files this
+	// load takes writes on, so finish it first or refuse the load.
+	pending := &Volume{dir: l.Directory, dirIdx: l.IdxDirectory, Collection: collection, Id: vid}
+	if util.FileExists(pending.FileName(".cpc")) {
+		if err := pending.reconcileCompactState(); err != nil {
+			glog.Errorf("volume %d: not loading, its interrupted compaction cannot be finished: %v", vid, err)
+			return false
+		}
+	}
+
 	// Load existing data only; never let NewVolume create a phantom .dat. A
 	// lone .vif/.idx (e.g. an EC sidecar whose .ecx is on a sibling disk,
 	// which the same-disk hasEcxFile() guard misses) would otherwise get an

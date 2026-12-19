@@ -291,13 +291,30 @@ func (v *Volume) CommitCompact() error {
 	if err := v.checkCompactFiles(); err != nil {
 		return err
 	}
+	// The swap drops these too, but failing there leaves the volume closed. A
+	// live LevelDB map still needs its .ldb.
+	if _, live := v.nm.(*LevelDbNeedleMap); !live {
+		if err := os.RemoveAll(v.FileName(".ldb")); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(v.FileName(".rdb")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if compactErr := v.makeupDiff(v.FileName(".cpd"), v.FileName(".cpx"), v.FileName(".dat"), v.FileName(".idx")); compactErr != nil {
 		glog.V(0).Infof("makeupDiff in CommitCompact volume %d failed %v", v.Id, compactErr)
+		if v.tmpNm != nil {
+			v.tmpNm.Close()
+			v.tmpNm = nil
+		}
 		if e := os.Remove(v.FileName(".cpd")); e != nil && !os.IsNotExist(e) {
 			glog.V(0).Infof("remove %s: %v", v.FileName(".cpd"), e)
 		}
 		if e := os.Remove(v.FileName(".cpx")); e != nil && !os.IsNotExist(e) {
 			glog.V(0).Infof("remove %s: %v", v.FileName(".cpx"), e)
+		}
+		if e := os.RemoveAll(v.FileName(".cpldb")); e != nil {
+			glog.V(0).Infof("remove %s: %v", v.FileName(".cpldb"), e)
 		}
 		// Report the abandoned compaction rather than a cleanup failure that
 		// reconcile rolls back anyway, and never fall through to the reload.
@@ -483,10 +500,17 @@ func (v *Volume) finishCompactSwap() error {
 				return e
 			}
 		}
-		// A stale .ldb/.rdb mirrors the old .idx; remove it so it can never
-		// poison the needle map built from the freshly renamed .idx.
-		os.RemoveAll(v.FileName(".ldb"))
-		os.Remove(v.FileName(".rdb"))
+	}
+	// A crash can leave only the marker after both renames. The old derived
+	// indexes must still be removed before clearing that marker.
+	if e := os.RemoveAll(v.FileName(".ldb")); e != nil {
+		return e
+	}
+	if e := os.Remove(v.FileName(".rdb")); e != nil && !os.IsNotExist(e) {
+		return e
+	}
+	if e := fsyncDir(filepath.Dir(v.FileName(".idx"))); e != nil {
+		return e
 	}
 
 	// Clear the marker last and fsync the dir so a restart does not re-run a
@@ -504,12 +528,18 @@ func (v *Volume) finishCompactSwap() error {
 // healthy .idx). It is keyed only on .cpc/.cpd existence so a crash that left
 // just the marker, or an already-renamed .idx, is still handled.
 func (v *Volume) reconcileCompactState() error {
+	v.useIndexBesideData()
+	// The reload builds its map from .idx either way, so a .cpldb that stays
+	// must not hold up a decided swap.
+	if e := os.RemoveAll(v.FileName(".cpldb")); e != nil {
+		glog.Warningf("remove %s: %v", v.FileName(".cpldb"), e)
+	}
 	cpcPath := v.FileName(".cpc")
 	if util.FileExists(cpcPath) {
 		// Marker present: the swap was decided. Finish whichever rename is
 		// still pending -- a crash may have completed only the .dat rename, so
 		// the lone remaining .cpx must still be applied, not abandoned. If
-		// neither temp file remains, finishCompactSwap just clears the marker.
+		// neither temp file remains, the stale derived indexes must still go.
 		glog.V(0).Infof("volume %d: rolling forward interrupted compaction commit", v.Id)
 		return v.finishCompactSwap()
 	}
