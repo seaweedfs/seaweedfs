@@ -435,8 +435,9 @@ impl Store {
     /// location where a remote-backed copy can replace the replica of `vid`
     /// although reserve_free_location refuses the disk as low on space. One
     /// .idx takes the place of another and a local .dat goes away, so the
-    /// index disk only has to hold `need` bytes until the swap. The caller
-    /// holds the store write lock, so check and charge are one step.
+    /// index disk only has to hold `need` bytes until the swap, and the data
+    /// disk the .vif and the .note. The caller holds the store write lock, so
+    /// check and charge are one step.
     pub fn reserve_replaced_location(
         &self,
         vid: VolumeId,
@@ -447,6 +448,7 @@ impl Store {
             loc.disk_type == *disk_type
                 && !loc.read_only_mount
                 && loc.find_volume(vid).is_some()
+                && (self.disk_stats_of)(&loc.directory).1 > VOLUME_CREATE_VIF_BYTES
                 && (self.disk_stats_of)(&loc.idx_directory).1
                     > loc.reserved_space.load(Ordering::Relaxed) + need
         })?;
@@ -2387,9 +2389,9 @@ mod tests {
     static FAKE_FREE: AtomicU64 = AtomicU64::new(0);
     static FAKE_DISK_LOCK: Mutex<()> = Mutex::new(());
 
-    fn full_data_disk_stats(dir: &str) -> (u64, u64) {
-        let free = if dir.ends_with("idx") { 40 * MIB } else { MIB };
-        (10 * 1024 * MIB, free)
+    fn split_disk_stats(dir: &str) -> (u64, u64) {
+        let (all, free) = fake_disk_stats(dir);
+        (all, if dir.ends_with("idx") { 40 * MIB } else { free })
     }
 
     fn fake_disk_stats(_: &str) -> (u64, u64) {
@@ -2604,13 +2606,18 @@ mod tests {
         store.release_free_location(0, 30 * MIB);
         assert_eq!(reserved(), 0);
 
-        // The .idx lands in the index directory, whatever the data disk has left.
+        // The .idx lands in the index directory; the data disk only gets the .vif.
         store.locations[0].idx_directory = format!("{dir}/idx");
-        store.disk_stats_of = full_data_disk_stats;
-        assert_eq!(
-            store.reserve_replaced_location(vid, &hdd, 30 * MIB),
-            Some(0)
-        );
+        store.disk_stats_of = split_disk_stats;
+        for (free, want) in [(2 * MIB, Some(0)), (0, None)] {
+            FAKE_FREE.store(free, Ordering::Relaxed);
+            assert_eq!(
+                store.reserve_replaced_location(vid, &hdd, 30 * MIB),
+                want,
+                "{free} bytes free on the data disk"
+            );
+            store.locations[0].reserved_space.store(0, Ordering::Relaxed);
+        }
     }
 
     // Mirrors Go's TestReleaseFreeLocationRestoresReservation: a failed copy

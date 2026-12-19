@@ -422,7 +422,8 @@ func (l *DiskLocation) reserveSpace(need uint64) {
 // ReserveReplacedLocation reserves need on the location where a remote-backed
 // copy can replace the replica of vid although ReserveFreeLocation refuses the
 // disk as low on space: one .idx takes the place of another and a local .dat
-// goes away, so the index disk only has to hold need bytes until the swap.
+// goes away, so the index disk only has to hold need bytes until the swap, and
+// the data disk the .vif and the .note.
 func (s *Store) ReserveReplacedLocation(vid needle.VolumeId, diskType DiskType, need uint64) *DiskLocation {
 	s.volumeCreateLock.Lock()
 	defer s.volumeCreateLock.Unlock()
@@ -431,6 +432,9 @@ func (s *Store) ReserveReplacedLocation(vid needle.VolumeId, diskType DiskType, 
 			continue
 		}
 		if _, found := location.FindVolume(vid); !found {
+			continue
+		}
+		if diskStatusOf(location.Directory).Free <= volumeCreateVifBytes {
 			continue
 		}
 		if diskStatusOf(location.IdxDirectory).Free > location.ReservedSpace.Load()+need {
