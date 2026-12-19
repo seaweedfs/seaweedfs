@@ -106,4 +106,14 @@ func TestTailVacuumedDuringPass(t *testing.T) {
 	pass("a vacuum after the first record", true, 2)
 	pass("the pass after them", true, 2, 3, 4)
 	pass("nothing new", false)
+
+	writeTailTestNeedle(t, store, vid, 5, 7, []byte("lacks"))
+	deleteTailTestNeedle(t, store, vid, 3, 7)
+	stream.onSend = func() {
+		stream.onSend = nil
+		vacuumTailTestVolume(t, v)
+	}
+	if _, err := sendNeedlesSince(stream, v, since, &position); err == nil {
+		t.Error("a vacuum dropped a delete the pass had not sent, and the pass did not fail")
+	}
 }

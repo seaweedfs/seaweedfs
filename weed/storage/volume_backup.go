@@ -512,6 +512,7 @@ type TailScan struct {
 	version     needle.Version
 	start, stop int64
 	sinceNs     uint64 // records appended up to then are skipped, 0 skips none
+	hasDeletes  bool
 }
 
 // SearchTail returns the records a tail has not sent, and moves position to
@@ -548,7 +549,7 @@ func (v *Volume) SearchTail(sinceNs uint64, position *TailPosition) (scan TailSc
 			}
 		}
 	}
-	if scan.start, scan.stop, err = v.datRangeOfIndexRows(sent, end.rows); err != nil {
+	if scan.start, scan.stop, scan.hasDeletes, err = v.datRangeOfIndexRows(sent, end.rows); err != nil {
 		return scan, err
 	}
 	if !searched.IsZero() {
@@ -561,6 +562,12 @@ func (v *Volume) SearchTail(sinceNs uint64, position *TailPosition) (scan TailSc
 // Version is the version the records of the scan are written in.
 func (scan TailScan) Version() needle.Version {
 	return scan.version
+}
+
+// HasDeletes tells whether the index rows of the scan include a delete. A
+// vacuum drops those, so the .dat that replaces this one cannot supply them.
+func (scan TailScan) HasDeletes() bool {
+	return scan.hasDeletes
 }
 
 // Visit passes each record of the scan to visit, in .dat order. An error from
@@ -694,31 +701,32 @@ func (v *Volume) readOffsetFromIndexLocked(m int64) (Offset, error) {
 // they would reach the backup without their row and be appended again on the
 // next run.
 func (v *Volume) DatSizeCoveredByIndex(indexSize int64) (int64, error) {
-	_, stop, err := v.datRangeOfIndexRows(0, indexSize/NeedleMapEntrySize)
+	_, stop, _, err := v.datRangeOfIndexRows(0, indexSize/NeedleMapEntrySize)
 	return stop, err
 }
 
 // datRangeOfIndexRows returns where in the .dat the first record named by the
 // index rows [from, to) starts and where the last one ends, or the superblock
 // size for both when no row names a record.
-func (v *Volume) datRangeOfIndexRows(from, to int64) (start, stop int64, err error) {
+func (v *Volume) datRangeOfIndexRows(from, to int64) (start, stop int64, hasDeletes bool, err error) {
 	start = int64(v.SuperBlock.BlockSize())
 	if from >= to {
-		return start, start, nil
+		return start, start, false, nil
 	}
 	indexFile, err := os.OpenFile(v.FileName(".idx"), os.O_RDONLY, 0644)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	defer indexFile.Close()
 
 	row := from
 	minActualOffset, maxActualOffset := int64(-1), int64(-1)
-	err = idx.WalkIndexFile(indexFile, uint64(from), func(_ NeedleId, offset Offset, _ Size) error {
+	err = idx.WalkIndexFile(indexFile, uint64(from), func(_ NeedleId, offset Offset, size Size) error {
 		if row >= to {
 			return errStopIdxWalk
 		}
 		row++
+		hasDeletes = hasDeletes || size.IsDeleted()
 		if !offset.IsZero() {
 			actualOffset := offset.ToActualOffset()
 			if minActualOffset < 0 || actualOffset < minActualOffset {
@@ -729,16 +737,16 @@ func (v *Volume) datRangeOfIndexRows(from, to int64) (start, stop int64, err err
 		return nil
 	})
 	if err != nil && !errors.Is(err, errStopIdxWalk) {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	if maxActualOffset < 0 {
-		return start, start, nil
+		return start, start, hasDeletes, nil
 	}
 	_, _, bodyLength, err := needle.ReadNeedleHeader(v.DataBackend, v.SuperBlock.Version, maxActualOffset)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
-	return minActualOffset, maxActualOffset + NeedleHeaderSize + bodyLength, nil
+	return minActualOffset, maxActualOffset + NeedleHeaderSize + bodyLength, hasDeletes, nil
 }
 
 // generate the volume idx
