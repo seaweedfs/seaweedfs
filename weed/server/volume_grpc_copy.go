@@ -463,14 +463,12 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 					} else if replacedRemoved {
 						// A read-only or unavailable mark that was not
 						// persisted is not in the files, so it is set again
-						// before the replica takes a write or is announced.
-						if remountErr := vs.store.MountVolumeStopped(needle.VolumeId(req.VolumeId), &req.Collection, func(v *storage.Volume) error {
+						// before the replica can be found.
+						if remountErr := vs.store.MountVolumeClaimed(needle.VolumeId(req.VolumeId), &req.Collection, func(v *storage.Volume) {
 							if _, unavailable := v.UnavailableReason(); replacedUnavailable && !unavailable {
 								v.MarkUnavailable(replacedUnavailableReason)
 							}
 							v.RestoreMarks(replacedNoWriteOrDelete, replacedNoWriteCanDelete)
-							v.ResumeWrites()
-							return nil
 						}); remountErr != nil {
 							glog.Warningf("remount replaced replica of volume %d: %v", req.VolumeId, remountErr)
 							copyErr = fmt.Errorf("%w; remount replaced replica: %v", copyErr, remountErr)

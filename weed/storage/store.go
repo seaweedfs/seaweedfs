@@ -1216,29 +1216,25 @@ func (s *Store) MarkVolumeWritable(i needle.VolumeId, onlyCanDelete bool) error 
 // succeed. A validator failure unloads the volume before returning the error,
 // so an invalid newly copied replica is never announced to the master.
 func (s *Store) MountVolume(i needle.VolumeId, collection *string, validators ...func(*Volume) error) error {
-	return s.mountVolume(i, collection, false, false, validators...)
+	return s.mountVolume(i, collection, false, nil, validators...)
 }
 
 // MountVolumeClaimed mounts a volume whose copy guard the caller already
-// holds, so the load guard does not skip the owner's own load.
-func (s *Store) MountVolumeClaimed(i needle.VolumeId, collection *string, validators ...func(*Volume) error) error {
-	return s.mountVolume(i, collection, true, false, validators...)
+// holds, so the load guard does not skip the owner's own load. It runs prepare
+// before the volume can be found.
+func (s *Store) MountVolumeClaimed(i needle.VolumeId, collection *string, prepare ...func(*Volume)) error {
+	return s.mountVolume(i, collection, true, prepare)
 }
 
 // MountVolumeStopped is MountVolumeClaimed for a volume that refuses writes and
 // marks from the moment it can be found until ResumeVolumeWrites.
 func (s *Store) MountVolumeStopped(i needle.VolumeId, collection *string, validators ...func(*Volume) error) error {
-	return s.mountVolume(i, collection, true, true, validators...)
+	return s.mountVolume(i, collection, true, []func(*Volume){func(v *Volume) { v.StopWrites() }}, validators...)
 }
 
-func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad, stopWrites bool, validators ...func(*Volume) error) error {
-	prepare := func(v *Volume) {
-		if stopWrites {
-			v.StopWrites()
-		}
-	}
+func (s *Store) mountVolume(i needle.VolumeId, collection *string, ownLoad bool, prepare []func(*Volume), validators ...func(*Volume) error) error {
 	for diskId, location := range s.Locations {
-		if found := location.LoadVolume(uint32(diskId), i, s.NeedleMapKind, collection, ownLoad, prepare); found == true {
+		if found := location.LoadVolume(uint32(diskId), i, s.NeedleMapKind, collection, ownLoad, prepare...); found == true {
 			glog.V(0).Infof("mount volume %d", i)
 			v := s.findVolume(i)
 			v.diskId = uint32(diskId) // Set disk ID when mounting

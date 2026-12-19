@@ -575,6 +575,56 @@ func TestVolumeCopyPutsReadOnlyReplicaBackWithoutTakingAWrite(t *testing.T) {
 	}
 }
 
+// A quarantine whose marker was not persisted is not in the files a failed copy
+// puts back, so a read could slip in between the mount and the mark.
+func TestVolumeCopyPutsUnavailableReplicaBackWithoutServingARead(t *testing.T) {
+	const vid = needle.VolumeId(58)
+	port := serveEmptyVolume(t, vid)
+	callerLeft := errors.New("caller left")
+	for range 20 {
+		dir := t.TempDir()
+		targetStore := newVolumeCopyTestStore(t, dir)
+		if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+			needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+			t.Fatalf("add target volume: %v", err)
+		}
+		written := &needle.Needle{Id: 11, Cookie: 0x3344, Data: []byte("bad"), Checksum: needle.NewCRC([]byte("bad"))}
+		if _, err := targetStore.WriteVolumeNeedle(vid, written, true, false); err != nil {
+			t.Fatalf("write to the replica: %v", err)
+		}
+		targetStore.GetVolume(vid).MarkUnavailable("failed recovery")
+		if err := os.Remove(filepath.Join(dir, vid.String()+".unavailable")); err != nil {
+			t.Fatalf("drop the marker: %v", err)
+		}
+
+		var copyDone, served atomic.Bool
+		var reader sync.WaitGroup
+		reader.Go(func() {
+			for !copyDone.Load() {
+				if _, err := targetStore.ReadVolumeNeedle(vid, &needle.Needle{Id: 11, Cookie: 0x3344}, nil, nil); err == nil {
+					served.Store(true)
+				}
+			}
+		})
+		err := copyVolume(targetStore, vid, port, &fakeVolumeCopyStream{onSend: func() error { return callerLeft }})
+		copyDone.Store(true)
+		reader.Wait()
+		if !errors.Is(err, callerLeft) {
+			t.Fatalf("copy: %v, want %v", err, callerLeft)
+		}
+		replica := targetStore.GetVolume(vid)
+		if replica == nil {
+			t.Fatal("the replica must be mounted again")
+		}
+		if reason, unavailable := replica.UnavailableReason(); !unavailable || reason != "failed recovery" {
+			t.Fatalf("unavailable = %v (%q) after the copy", unavailable, reason)
+		}
+		if served.Load() {
+			t.Fatal("an unavailable replica served a read while a failed copy put it back")
+		}
+	}
+}
+
 // A failed copy puts the replaced replica back, so its collection must not be
 // reported as deleted meanwhile.
 func TestDeleteCollectionRefusesWhileACopyReplacesAReplica(t *testing.T) {
