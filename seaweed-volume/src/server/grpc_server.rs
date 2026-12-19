@@ -21,7 +21,7 @@ use crate::storage::erasure_coding::ec_shard::{ShardId, shard_id_try_from};
 use crate::storage::erasure_coding::ecj_merge::EcjIdDecoder;
 use crate::storage::needle::needle::{self, Needle};
 use crate::storage::types::*;
-use crate::storage::volume::TailPosition;
+use crate::storage::volume::{TailPosition, TailSearch};
 use crate::storage::volume::{
     PREALLOCATE_SUPPORTED, VolumeSpec, allocated_file_size, preallocate_file,
 };
@@ -8099,30 +8099,31 @@ fn tail_pass(
 ) -> TailPass {
     const BUFFER_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 
-    // The range, the .dat handle and the position are captured under ONE store
-    // read guard, and the guard is dropped before any needle is read. The
-    // handle pins the inode the range was resolved against: a vacuum commit
-    // replaces .dat by rename, and unmount or destroy unlink it, so the range
-    // stays meaningful after either (see DatScanPlan). Reading needles under
+    // The index rows, the file handles and the position are captured under ONE
+    // store read guard, and the guard is dropped before the rows or any needle
+    // are read. The handles pin the inodes the rows belong to: a vacuum commit
+    // replaces them by rename, and unmount or destroy unlink them, so the rows
+    // stay meaningful after either (see DatScanPlan). Reading needles under
     // the guard stalled the node: needle writes and the heartbeat take
     // store.write(), and the lock prefers writers, so every reader queued
     // behind them until the scan finished.
-    let plan = {
+    let search = {
         let store = state.store.read().unwrap();
         let Some((_, vol)) = store.find_volume(vid) else {
             return TailPass::VolumeGone;
         };
-        match vol.search_tail(since_ns, position) {
-            Ok(Some(plan)) => plan,
-            // Caught up: scanning here would re-read the volume every pass.
-            Ok(None) => return TailPass::Scanned { sent_any: false },
-            Err(e) => {
-                tracing::warn!("fail to locate by appendAtNs {}: {}", since_ns, e);
-                return TailPass::Failed(format!(
-                    "fail to locate by appendAtNs {}: {}",
-                    since_ns, e
-                ));
-            }
+        vol.search_tail(since_ns, position)
+    };
+    let plan = match search.and_then(|s| s.map_or(Ok(None), TailSearch::into_plan)) {
+        Ok(Some(plan)) => plan,
+        // Caught up: scanning here would re-read the volume every pass.
+        Ok(None) => return TailPass::Scanned { sent_any: false },
+        Err(e) => {
+            tracing::warn!("fail to locate by appendAtNs {}: {}", since_ns, e);
+            return TailPass::Failed(format!(
+                "fail to locate by appendAtNs {}: {}",
+                since_ns, e
+            ));
         }
     };
 
