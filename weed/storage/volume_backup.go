@@ -739,6 +739,9 @@ func (v *Volume) datRangeOfIndexRows(from, to int64) (start, stop int64, hasDele
 	if err != nil && !errors.Is(err, errStopIdxWalk) {
 		return 0, 0, false, err
 	}
+	if row < to {
+		return 0, 0, false, fmt.Errorf("%s ends at row %d of %d: %w", indexFile.Name(), row, to, io.ErrUnexpectedEOF)
+	}
 	if maxActualOffset < 0 {
 		return start, start, hasDeletes, nil
 	}

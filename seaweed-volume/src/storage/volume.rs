@@ -782,11 +782,7 @@ fn dat_range_of_index_rows(
     let mut range: Option<(u64, u64)> = None;
     let mut buf = [0u8; NEEDLE_MAP_ENTRY_SIZE];
     for _ in rows {
-        match reader.read_exact(&mut buf) {
-            Ok(()) => {}
-            Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e.into()),
-        }
+        reader.read_exact(&mut buf)?;
         let (_key, offset, _size) = idx_entry_from_bytes(&buf);
         if !offset.is_zero() {
             let at = offset.to_actual_offset() as u64;
@@ -8223,6 +8219,21 @@ mod tests {
         write_to(&replacement, 2, b'a');
         let found = replacement.search_tail(since, &mut position);
         assert_eq!(ids(plan_of(found)), [2], "a volume that took its place");
+    }
+
+    #[test]
+    fn tail_search_fails_on_a_short_index() {
+        let tmp = TempDir::new().unwrap();
+        let mut v = make_test_volume(tmp.path().to_str().unwrap());
+        write_test_needle(&mut v, 1, b"lacks");
+        write_test_needle(&mut v, 2, b"lacks");
+        let found = v.search_tail(0, &mut TailPosition::default());
+        let idx_file = OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".idx"))
+            .unwrap();
+        idx_file.set_len(NEEDLE_MAP_ENTRY_SIZE as u64).unwrap();
+        assert!(found.unwrap().unwrap().into_plan().is_err());
     }
 
     #[cfg(unix)]
