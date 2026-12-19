@@ -70,3 +70,36 @@ func TestTruncateWithOpenHandleIsStored(t *testing.T) {
 		})
 	}
 }
+
+// A truncate through an open handle shortens a copy of the chunk it cuts: the
+// handle's ChunkGroup holds the chunk the handle had, and an upload attaching
+// its chunk reads that one under the group's locks, which SetAttr does not take.
+func TestTruncateWithOpenHandleLeavesTheChunkItCuts(t *testing.T) {
+	wfs := newInvalidateTestWFS(t)
+	current := attributeAppendEntry(3)
+	fake := &attributeCASFiler{entry: proto.Clone(current).(*filer_pb.Entry)}
+	startFakeFiler(t, wfs, fake)
+	path := util.FullPath("/dir/file")
+	wfs.inodeToPath.Lookup(util.FullPath("/dir"), 1, true, false, 0, false)
+	wfs.inodeToPath.Lookup(path, 1, false, false, 42, true)
+	wfs.inodeToPath.MarkChildrenCached(util.FullPath("/dir"))
+	require.NoError(t, wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/dir", current), 1))
+	local := proto.Clone(current).(*filer_pb.Entry)
+	wfs.mapPbIdFromFilerToLocal(local)
+	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, 42, local, 0, 0)
+	fh.baseEntry.Store(proto.Clone(local).(*filer_pb.Entry))
+	fh.RememberPath(path)
+	t.Cleanup(fh.dirtyPages.Destroy)
+	held := local.Chunks[1] // [256, 512): the truncate below cuts it
+
+	in := &fuse.SetAttrIn{}
+	in.NodeId, in.Valid, in.Size = 42, fuse.FATTR_SIZE, 300
+	require.Equal(t, fuse.OK, wfs.SetAttr(nil, in, &fuse.AttrOut{}))
+	require.Equal(t, uint64(256), held.Size, "the truncate shortened the chunk the handle's ChunkGroup holds")
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	require.Len(t, fake.entry.Chunks, 2)
+	require.Equal(t, uint64(44), fake.entry.Chunks[1].Size)
+	require.Equal(t, uint64(300), fake.entry.Attributes.FileSize)
+}
