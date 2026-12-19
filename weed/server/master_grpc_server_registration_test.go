@@ -39,6 +39,10 @@ func startLiveRegistration(t *testing.T, ms *MasterServer, hb *master_pb.Heartbe
 	heartbeats <- hb
 	stream := &liveRegistrationStream{silentHeartbeatStream: &silentHeartbeatStream{ctx: ctx, heartbeats: heartbeats}, sent: make(chan *master_pb.HeartbeatResponse, 16)}
 	done := make(chan error, 1)
+	// The master would drop the idle stream of a test that runs longer.
+	saved := volumeHeartbeatTimeout
+	volumeHeartbeatTimeout = time.Hour
+	defer func() { volumeHeartbeatTimeout = saved }()
 	go func() { done <- ms.SendHeartbeat(stream) }()
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
