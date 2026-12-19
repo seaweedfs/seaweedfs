@@ -4417,6 +4417,12 @@ impl VolumeServer for VolumeGrpcService {
         request: Request<volume_server_pb::VolumeEcShardReadRequest>,
     ) -> Result<Response<Self::VolumeEcShardReadStream>, Status> {
         let req = request.into_inner();
+        if req.size < 0 {
+            return Err(Status::invalid_argument(format!(
+                "invalid read size {}",
+                req.size
+            )));
+        }
         let vid = VolumeId(req.volume_id);
         let shard_id = shard_id_try_from(req.shard_id).map_err(Status::invalid_argument)?;
 
