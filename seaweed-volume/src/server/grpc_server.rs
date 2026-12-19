@@ -6395,6 +6395,9 @@ fn keep_existing_replica(
         // A file still there is the one the link was made from.
         let put_back = if std::path::Path::new(path).exists() {
             std::fs::remove_file(link)
+        } else if !unrestored.is_empty() {
+            unrestored.push(link.as_str());
+            continue;
         } else {
             std::fs::rename(link, path)
         };
@@ -6412,6 +6415,17 @@ fn keep_existing_replica(
         Ok(()) => err,
         Err(e) => with_remount_error(err, &e),
     }
+}
+
+/// Files that limit how a replica may be used go back before its data. Without
+/// its `.vif` or `.unavailable`, the data would load with other access at the
+/// next start, so it stays away when one of them does.
+fn restore_rank(path: &str) -> usize {
+    let order = [".note", ".unavailable", ".vif", ".dat"];
+    order
+        .iter()
+        .position(|ext| path.ends_with(ext))
+        .unwrap_or(order.len())
 }
 
 fn with_unrestored_files(err: Status, backups: &[&str]) -> Status {
@@ -6435,14 +6449,15 @@ fn with_remount_error(err: Status, e: &crate::storage::volume::VolumeError) -> S
 /// Mirrors Go's linkReplacedVolumeFiles: hard-links the replica's files into
 /// `copying/`, so the inodes survive its delete. The paths come from the
 /// mounted volume: it can sit on another disk, with its .idx beside the .dat.
+/// They go back in this order, see `restore_rank`.
 fn link_replaced_volume_files(
     vol: &crate::storage::volume::Volume,
     links: &mut Vec<(String, String)>,
 ) -> std::io::Result<()> {
     let mut paths = vec![
-        vol.file_name(".dat"),
-        vol.file_name(".vif"),
         vol.file_name(".unavailable"),
+        vol.file_name(".vif"),
+        vol.file_name(".dat"),
         vol.file_name(".idx"),
         format!("{}.idx", vol.data_file_name()),
     ];
@@ -6713,9 +6728,14 @@ impl CopyDestination {
     /// the restored set stays one generation. The backup is kept whenever it
     /// cannot go back: an existing path does not mean the copy's write
     /// succeeded, and dropping the old file under it would mix generations
-    /// into a corrupt replica. Those stay in `displaced_files`.
+    /// into a corrupt replica. Those stay in `displaced_files`, with the later
+    /// ones of the same volume.
     fn restore_displaced_files(&mut self) {
+        self.displaced_files
+            .sort_by_key(|(_, base)| restore_rank(base));
+        let mut incomplete = std::collections::HashSet::new();
         self.displaced_files.retain(|(backup, base)| {
+            let volume = std::path::Path::new(base).with_extension("");
             if std::path::Path::new(base).exists()
                 && let Err(e) = std::fs::remove_file(base)
             {
@@ -6725,10 +6745,15 @@ impl CopyDestination {
                     base,
                     e
                 );
+                incomplete.insert(volume);
+                return true;
+            }
+            if incomplete.contains(&volume) {
                 return true;
             }
             if let Err(e) = std::fs::rename(backup, base) {
                 tracing::warn!("restore displaced file {}: {}", backup, e);
+                incomplete.insert(volume);
                 return true;
             }
             false
@@ -13889,27 +13914,35 @@ mod tests {
             return;
         }
         let vid = VolumeId(1);
-        let (mut store, data_tmp, idx_tmp) = make_split_dir_store();
-        let mut links = Vec::new();
-        let (_, vol) = store.find_volume(vid).unwrap();
-        link_replaced_volume_files(&vol, &mut links).unwrap();
-        drop(vol);
-        let copying = data_tmp.path().join("copying");
-        set_mode(idx_tmp.path(), 0o555);
-        let deleted = delete_replica_keep_remote(&mut store, vid);
-        set_mode(&copying, 0o555);
-        let err = keep_existing_replica(
-            &mut store,
-            vid,
-            &links,
-            ReplicaAccess::default(),
-            Status::internal("not deleted"),
-        );
-        set_mode(&copying, 0o755);
-        set_mode(idx_tmp.path(), 0o755);
-        deleted.expect_err("the .idx cannot be removed");
-        assert!(err.message().contains("replaced_1.dat"), "{err:?}");
-        assert!(store.find_volume(vid).is_none());
+        for only_marks in [false, true] {
+            let (mut store, data_tmp, idx_tmp) = make_split_dir_store();
+            let mut links = Vec::new();
+            let (_, vol) = store.find_volume(vid).unwrap();
+            vol.mark_unavailable("failed recovery".to_string());
+            link_replaced_volume_files(&vol, &mut links).unwrap();
+            drop(vol);
+            let copying = data_tmp.path().join("copying");
+            set_mode(idx_tmp.path(), 0o555);
+            let deleted = delete_replica_keep_remote(&mut store, vid);
+            if only_marks {
+                std::fs::remove_file(copying.join("replaced_1.unavailable")).unwrap();
+            } else {
+                set_mode(&copying, 0o555);
+            }
+            let err = keep_existing_replica(
+                &mut store,
+                vid,
+                &links,
+                ReplicaAccess::default(),
+                Status::internal("not deleted"),
+            );
+            set_mode(&copying, 0o755);
+            set_mode(idx_tmp.path(), 0o755);
+            deleted.expect_err("the .idx cannot be removed");
+            assert!(err.message().contains("replaced_1.dat"), "{err:?}");
+            assert!(!data_tmp.path().join("1.dat").exists());
+            assert!(store.find_volume(vid).is_none());
+        }
     }
 
     // A caller that leaves once the copy is mounted has it deleted again. A
@@ -14009,14 +14042,23 @@ mod tests {
 
     // A replica with a file missing must not be mounted: the next copy would
     // take the rest for a replica. The error names the files that were kept.
+    // The .vif holds the read-only mark, so the .dat waits for it: the next
+    // start would load it as writable.
     #[tokio::test]
     async fn test_replica_with_unrestored_file_stays_unmounted() {
+        for stuck in [".idx", ".vif"] {
+            check_replica_with_unrestored_file(stuck);
+        }
+    }
+
+    fn check_replica_with_unrestored_file(stuck: &str) {
         let (service, tmp) = make_local_service_with_volume("", None);
         let base = tmp.path().join("1").to_str().unwrap().to_string();
         let mut links = Vec::new();
         {
             let mut store = service.state.store.write().unwrap();
             let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            vol.set_read_only_persist(false, true).unwrap();
             link_replaced_volume_files(&vol, &mut links).unwrap();
             drop(vol);
             delete_replica_keep_remote(&mut store, VolumeId(1)).unwrap();
@@ -14045,16 +14087,23 @@ mod tests {
         };
 
         // A directory cannot be removed as a leftover file.
-        std::fs::create_dir(format!("{base}.idx")).unwrap();
+        std::fs::create_dir(format!("{base}{stuck}")).unwrap();
         let err = restore();
         assert_eq!(err.code(), tonic::Code::Unavailable);
         assert!(err.message().starts_with("copy failed; "), "{err:?}");
-        let kept = tmp.path().join("copying").join("replaced_1.idx");
+        let kept = tmp
+            .path()
+            .join("copying")
+            .join(format!("replaced_1{stuck}"));
         assert!(err.message().contains(kept.to_str().unwrap()), "{err:?}");
         assert!(kept.exists());
+        assert_eq!(
+            std::path::Path::new(&format!("{base}.dat")).exists(),
+            stuck == ".idx"
+        );
         assert!(!is_mounted());
 
-        std::fs::remove_dir(format!("{base}.idx")).unwrap();
+        std::fs::remove_dir(format!("{base}{stuck}")).unwrap();
         assert_eq!(restore().message(), "copy failed");
         assert!(!kept.exists());
         assert!(is_mounted());

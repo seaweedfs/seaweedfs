@@ -468,6 +468,43 @@ func TestVolumeCopyKeepsBackupsWhenDeletingTheCopyFails(t *testing.T) {
 	}
 }
 
+// The .vif holds the read-only mark. While it cannot go back, the .dat must not
+// either: the next start would load it as writable.
+func TestVolumeCopyKeepsDataAwayWithoutItsMarks(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	const vid = needle.VolumeId(60)
+	dir := t.TempDir()
+	targetStore := newVolumeCopyTestStore(t, dir)
+	if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+		needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatalf("add target volume: %v", err)
+	}
+	if err := targetStore.MarkVolumeReadonly(vid, false, true); err != nil {
+		t.Fatalf("mark the replica: %v", err)
+	}
+
+	vif := filepath.Join(dir, "60.vif")
+	stuck := filepath.Join(vif, "stuck")
+	t.Cleanup(func() { os.Chmod(stuck, 0755) })
+	err := copyVolume(targetStore, vid, serveEmptyVolume(t, vid), &fakeVolumeCopyStream{onSend: func() error {
+		return errors.Join(errors.New("caller left"), os.Remove(vif), os.MkdirAll(filepath.Join(stuck, "x"), 0755), os.Chmod(stuck, 0555))
+	}})
+	for _, ext := range []string{".vif", ".dat"} {
+		backup := filepath.Join(dir, "copying", "replaced_60"+ext)
+		if err == nil || !strings.Contains(err.Error(), backup) {
+			t.Errorf("the error must name %s, got: %v", backup, err)
+		}
+		if _, statErr := os.Stat(backup); statErr != nil {
+			t.Errorf("backup: %v", statErr)
+		}
+	}
+	if newVolumeCopyTestStore(t, dir).GetVolume(vid) != nil {
+		t.Error("a restart loads the replica without its read-only mark")
+	}
+}
+
 // A copy whose reply fails is discarded with every mark and write it took,
 // unless it refuses its delete and stays.
 func TestVolumeCopyRefusesMarksAndWritesUntilItsReplyIsSent(t *testing.T) {

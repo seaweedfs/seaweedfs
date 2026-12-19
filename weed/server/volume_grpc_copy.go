@@ -572,11 +572,11 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		// beside the .dat. A partial backup cannot restore the replica.
 		var backupComplete bool
 		replacedLinks, backupComplete = linkReplacedVolumeFiles(
+			replaced.FileName(".unavailable"),
+			replaced.DataFileName()+".vif",
 			replaced.DataFileName()+".dat",
 			replaced.IndexFileName()+".idx",
-			replaced.DataFileName()+".vif",
 			replaced.DataFileName()+".idx",
-			replaced.FileName(".unavailable"),
 		)
 		releaseCompaction()
 		if !backupComplete {
@@ -618,12 +618,12 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		// cannot be preserved.
 		var backupComplete bool
 		replacedLinks, backupComplete = linkReplacedVolumeFiles(
-			datFileName,
-			idxFileName,
-			vifFileName,
-			dataBaseFileName+".idx",
 			dataBaseFileName+".note",
 			dataBaseFileName+".unavailable",
+			vifFileName,
+			datFileName,
+			idxFileName,
+			dataBaseFileName+".idx",
 		)
 		if !backupComplete {
 			err = fmt.Errorf("preserve files of existing volume %d for rollback", req.VolumeId)
@@ -727,6 +727,8 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 // the inodes survive the replacement's delete and a failed swap can put the
 // previous replica's files back. The loader never scans copying/. A repeated
 // path links once: data and index can share a directory and so a basename.
+// Files that limit how the volume may be used come before its data, since
+// restoreReplacedVolumeFiles puts them back in this order.
 // It reports false when a file that exists could not be preserved — deleting
 // the replica then would leave nothing to roll back to.
 func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete bool) {
@@ -772,8 +774,9 @@ func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete 
 // their base names after a failed swap. A leftover at the basename is a
 // surviving partial of the copy — it comes off first so the restored set
 // stays one generation. The link is kept whenever it cannot go back: an
-// existing path does not mean the copy's write succeeded. Those links are
-// returned.
+// existing path does not mean the copy's write succeeded. The ones after it
+// stay too: without its .vif or .unavailable, the data would load with other
+// access at the next start. Those links are returned.
 func restoreReplacedVolumeFiles(links []string) (unrestored []string) {
 	for _, link := range links {
 		base := replacedBaseOf(link)
@@ -788,6 +791,10 @@ func restoreReplacedVolumeFiles(links []string) (unrestored []string) {
 				unrestored = append(unrestored, link)
 				continue
 			}
+		}
+		if len(unrestored) > 0 {
+			unrestored = append(unrestored, link)
+			continue
 		}
 		if err := os.Rename(link, base); err != nil {
 			glog.Warningf("restore replaced file %s: %v", link, err)
