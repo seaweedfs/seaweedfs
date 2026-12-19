@@ -8191,7 +8191,11 @@ mod tests {
         write(6, b'a');
         let found = v.search_tail(since, &mut position);
         write(7, b'a');
-        assert_eq!(ids(plan_of(found)), [6], "only what was there at the search");
+        assert_eq!(
+            ids(plan_of(found)),
+            [6],
+            "only what was there at the search"
+        );
         let found = v.search_tail(since, &mut position);
         assert_eq!(ids(plan_of(found)), [7], "a write during the pass");
 
