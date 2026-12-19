@@ -58,9 +58,10 @@ func (vs *VolumeServer) VolumeTailSender(req *volume_server_pb.VolumeTailSenderR
 }
 
 // sendNeedlesSince sends the records after position, or a heartbeat when there
-// are none.
+// are none. A pass that a vacuum cuts short leaves position for the next one.
 func sendNeedlesSince(stream volume_server_pb.VolumeServer_VolumeTailSenderServer, v *storage.Volume, sinceNs uint64, position *storage.TailPosition) (sentAny bool, err error) {
-	scan, err := v.SearchTail(sinceNs, position)
+	reached := *position
+	scan, err := v.SearchTail(sinceNs, &reached)
 	if err != nil {
 		return false, fmt.Errorf("fail to locate by appendAtNs %d: %s", sinceNs, err)
 	}
@@ -87,8 +88,15 @@ func sendNeedlesSince(stream volume_server_pb.VolumeServer_VolumeTailSenderServe
 		}
 		return nil
 	})
-	if err != nil || sentAny {
+	if err != nil {
+		if v.IsReplaced(scan) {
+			return true, nil
+		}
 		return sentAny, err
+	}
+	*position = reached
+	if sentAny {
+		return true, nil
 	}
 
 	if err := v.UnavailableError(); err != nil {

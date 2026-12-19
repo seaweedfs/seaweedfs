@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -57,4 +58,32 @@ func TestTailStopsWhenReceiverLeft(t *testing.T) {
 	if _, err := sendNeedlesSince(stream, v, latest, &storage.TailPosition{}); !errors.Is(err, context.Canceled) {
 		t.Errorf("a pass that skips every record: err %v, want canceled", err)
 	}
+}
+
+func TestTailVacuumedDuringPass(t *testing.T) {
+	const vid = needle.VolumeId(63)
+	store := newTailTestStore(t, vid)
+	v := store.GetVolume(vid)
+	since := writeTailTestNeedle(t, store, vid, 1, 7, []byte("has")).AppendAtNs
+	for k := uint64(2); k <= 4; k++ {
+		writeTailTestNeedle(t, store, vid, k, 7, []byte("lacks"))
+	}
+
+	stream := &tailTestStream{ctx: context.Background()}
+	stream.onSend = func() {
+		stream.onSend = nil
+		vacuumTailTestVolume(t, v)
+	}
+	var position storage.TailPosition
+	pass := func(step string, wantSentAny bool, want ...types.NeedleId) {
+		t.Helper()
+		stream.sent = nil
+		sentAny, err := sendNeedlesSince(stream, v, since, &position)
+		if err != nil || sentAny != wantSentAny || !slices.Equal(stream.sent, want) {
+			t.Fatalf("%s: sent %v, sentAny %v, err %v, want %v, %v", step, stream.sent, sentAny, err, want, wantSentAny)
+		}
+	}
+	pass("a pass cut short by a vacuum", true, 2)
+	pass("the pass after it", true, 2, 3, 4)
+	pass("nothing new", false)
 }

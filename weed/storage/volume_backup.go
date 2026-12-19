@@ -570,6 +570,14 @@ func (scan TailScan) Visit(proceed func() error, visit func(n *needle.Needle, ne
 	return ScanVolumeFileFrom(scan.version, scan.datBackend, scan.start, &tailScanner{TailScan: scan, proceed: proceed, visit: visit})
 }
 
+// IsReplaced tells whether the volume has another .dat open than scan reads. A
+// vacuum closes the one it replaces, which fails the scan.
+func (v *Volume) IsReplaced(scan TailScan) bool {
+	v.dataFileAccessLock.RLock()
+	defer v.dataFileAccessLock.RUnlock()
+	return v.DataBackend != nil && v.DataBackend != scan.datBackend
+}
+
 type tailScanner struct {
 	TailScan
 	proceed func() error
