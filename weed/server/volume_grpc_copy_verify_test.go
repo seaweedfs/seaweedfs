@@ -349,6 +349,62 @@ func copyVolume(targetStore *storage.Store, vid needle.VolumeId, port int) error
 	}, &fakeVolumeCopyStream{})
 }
 
+func TestVolumeCopyRemovesBackupsOnEveryDisk(t *testing.T) {
+	const vid = needle.VolumeId(49)
+	for _, canList := range []bool{true, false} {
+		t.Run(fmt.Sprintf("canList=%v", canList), func(t *testing.T) {
+			idxDir := t.TempDir()
+			dirs := []string{t.TempDir(), t.TempDir(), idxDir}
+			targetStore := newVolumeCopyTestStoreOnDisks(t, idxDir, dirs[:2]...)
+			if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+				needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+				t.Fatalf("add target volume: %v", err)
+			}
+			const other = "replaced_50.dat"
+			for _, dir := range dirs {
+				copying := filepath.Join(dir, "copying")
+				if err := os.MkdirAll(copying, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if !canList {
+					// The backups of this copy can be removed without a listing.
+					if err := os.Chmod(copying, 0300); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { os.Chmod(copying, 0755) })
+					continue
+				}
+				for _, name := range []string{"replaced_49.dat", "replaced_49.idx.2", other} {
+					if err := os.WriteFile(filepath.Join(copying, name), []byte("earlier"), 0644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			if err := copyVolume(targetStore, vid, serveEmptyVolume(t, vid)); err != nil {
+				t.Fatalf("VolumeCopy: %v", err)
+			}
+			for _, dir := range dirs {
+				copying := filepath.Join(dir, "copying")
+				if err := os.Chmod(copying, 0755); err != nil {
+					t.Fatal(err)
+				}
+				backups, err := filepath.Glob(filepath.Join(copying, "replaced_*"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var want []string
+				if canList {
+					want = []string{filepath.Join(copying, other)}
+				}
+				if !slices.Equal(backups, want) {
+					t.Errorf("backups = %v, want %v", backups, want)
+				}
+			}
+		})
+	}
+}
+
 // The marker belongs to the files it was written for, not to the copy that
 // replaces them.
 func TestVolumeCopyDropsUnavailableMarkerOfUnmountedReplica(t *testing.T) {

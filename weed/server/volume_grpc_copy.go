@@ -438,13 +438,17 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			}
 			vs.store.ReleaseFreeLocation(copyLocation, copyReservedSpace)
 		} else {
-			// Backups that earlier failed copies of this volume kept are
-			// obsolete too.
-			landed := []string{datFileName, idxFileName, vifFileName, dataBaseFileName + ".idx", dataBaseFileName + ".note"}
 			for _, link := range replacedLinks {
-				landed = append(landed, replacedBaseOf(link))
+				if rmErr := os.Remove(link); rmErr != nil {
+					glog.Warningf("remove backup %s: %v", link, rmErr)
+				}
 			}
-			removeReplacedBackups(landed...)
+			// Backups that earlier failed copies of this volume kept are
+			// obsolete too, on whichever disk they are.
+			for _, location := range vs.store.Locations {
+				removeReplacedBackups(location.Directory, filepath.Base(dataBaseFileName))
+				removeReplacedBackups(location.IdxDirectory, filepath.Base(dataBaseFileName))
+			}
 			vs.store.CommitFreeLocation(copyLocation, copyReservedSpace)
 		}
 		// copying/ is shared by copies of other volumes on the disk, so it
@@ -737,20 +741,28 @@ func replacedBaseOf(link string) string {
 	return filepath.Join(filepath.Dir(filepath.Dir(link)), name)
 }
 
-// removeReplacedBackups removes every backup of the files, numbered ones
-// included.
-func removeReplacedBackups(baseFileNames ...string) {
-	for _, base := range baseFileNames {
-		dir := filepath.Join(filepath.Dir(base), "copying")
-		entries, err := os.ReadDir(dir)
-		if err != nil {
+// removeReplacedBackups removes every backup in dir of the volume's files,
+// numbered ones included.
+func removeReplacedBackups(dir, volumeName string) {
+	copyingDir := filepath.Join(dir, "copying")
+	entries, err := os.ReadDir(copyingDir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			glog.Warningf("look for backups of volume %s: %v", volumeName, err)
+		}
+		return
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), "replaced_") {
 			continue
 		}
-		for _, entry := range entries {
-			link := filepath.Join(dir, entry.Name())
-			if strings.HasPrefix(entry.Name(), "replaced_") && replacedBaseOf(link) == base {
-				os.Remove(link)
-			}
+		link := filepath.Join(copyingDir, entry.Name())
+		base := filepath.Base(replacedBaseOf(link))
+		if strings.TrimSuffix(base, filepath.Ext(base)) != volumeName {
+			continue
+		}
+		if rmErr := os.Remove(link); rmErr != nil {
+			glog.Warningf("remove backup %s: %v", link, rmErr)
 		}
 	}
 }

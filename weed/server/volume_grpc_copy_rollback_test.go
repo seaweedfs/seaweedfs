@@ -177,7 +177,7 @@ func TestEarlierReplacedBackupStaysUntilACopyLands(t *testing.T) {
 	if _, complete = linkReplacedVolumeFiles(dat); !complete {
 		t.Fatal("linking the replica again failed")
 	}
-	removeReplacedBackups(dat)
+	removeReplacedBackups(dir, "1")
 	entries, err := os.ReadDir(copying)
 	if err != nil {
 		t.Fatal(err)
