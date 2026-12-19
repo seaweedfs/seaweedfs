@@ -228,13 +228,18 @@ func TestRestoreReplacedVolumeFilesReportsUnrestoredFile(t *testing.T) {
 // remote files. With a file missing it must not, even if a failed delete left
 // the others in place.
 func TestRestoreReplacedVolumeFilesKeepsAnIncompleteVolumeOffline(t *testing.T) {
+	const remoteVif = `{"files":[{"backendType":"s3"}]}`
 	for _, tc := range []struct {
-		name, stuck, vif string
-		vifStays         bool
+		name, stuck, lost, vif string
+		deleted, vifStays      bool
 	}{
-		{"mark", ".unavailable", "{}", true},
-		{"data", ".dat", "{}", true},
-		{"mark of a tiered volume", ".unavailable", `{"files":[{"backendType":"s3"}]}`, false},
+		{name: "mark", stuck: ".unavailable", vif: "{}", vifStays: true},
+		{name: "data", stuck: ".dat", vif: "{}", vifStays: true},
+		{name: "mark of a tiered volume", stuck: ".unavailable", vif: remoteVif},
+		{name: "lost data", lost: ".dat", vif: "{}", deleted: true, vifStays: true},
+		{name: "lost data beside an empty .vif", lost: ".dat", deleted: true, vifStays: true},
+		{name: "lost data of a tiered volume", lost: ".dat", vif: remoteVif, deleted: true},
+		{name: "lost data of a tiered volume left in place", lost: ".dat", vif: remoteVif},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := filepath.Join(t.TempDir(), "1")
@@ -250,12 +255,24 @@ func TestRestoreReplacedVolumeFilesKeepsAnIncompleteVolumeOffline(t *testing.T) 
 			if !complete || len(links) != len(names) {
 				t.Fatalf("link setup failed: links=%v complete=%v", links, complete)
 			}
-			// a directory with a file in it cannot be removed as a leftover
-			if err := os.Remove(base + tc.stuck); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(filepath.Join(base+tc.stuck, "x"), 0755); err != nil {
-				t.Fatal(err)
+			for i, name := range names {
+				ext := filepath.Ext(name)
+				if tc.deleted || ext == tc.stuck || ext == tc.lost {
+					if err := os.Remove(name); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if ext == tc.lost {
+					if err := os.Remove(links[i]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// a directory with a file in it cannot be removed as a leftover
+				if ext == tc.stuck {
+					if err := os.MkdirAll(filepath.Join(name, "x"), 0755); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 
 			unrestored := restoreReplacedVolumeFiles(links)
@@ -264,6 +281,9 @@ func TestRestoreReplacedVolumeFilesKeepsAnIncompleteVolumeOffline(t *testing.T) 
 				stays := ext == ".vif" && tc.vifStays
 				if slices.Contains(unrestored, link) == stays {
 					t.Errorf("unrestored = %v, has %s: %v", unrestored, link, !stays)
+				}
+				if ext == tc.lost {
+					continue
 				}
 				kept := link
 				if stays {
@@ -276,5 +296,35 @@ func TestRestoreReplacedVolumeFilesKeepsAnIncompleteVolumeOffline(t *testing.T) 
 				}
 			}
 		})
+	}
+}
+
+// The next start loads what cannot be taken off, so the copy error has to name
+// it.
+func TestRestoreReplacedVolumeFilesReportsAFileLeftInPlace(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can change a read-only directory")
+	}
+	dir := t.TempDir()
+	mark, dat := filepath.Join(dir, "1.unavailable"), filepath.Join(dir, "1.dat")
+	for _, name := range []string{mark, dat} {
+		if err := os.WriteFile(name, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	links, complete := linkReplacedVolumeFiles(mark, dat)
+	if !complete || len(links) != 2 {
+		t.Fatalf("link setup failed: links=%v complete=%v", links, complete)
+	}
+	if err := os.Remove(mark); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0755)
+
+	if unrestored, want := restoreReplacedVolumeFiles(links), append(links, dat); !slices.Equal(unrestored, want) {
+		t.Fatalf("unrestored = %v, want %v", unrestored, want)
 	}
 }

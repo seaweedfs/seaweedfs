@@ -774,8 +774,9 @@ func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete 
 // restoreReplacedVolumeFiles puts linkReplacedVolumeFiles' links back at
 // their base names after a failed swap. Leftovers at the base names are
 // surviving partials of the copy, so they come off first and the restored set
-// stays one generation. Once a file cannot go back, the rest stay away too, or
-// the next start would load the volume without it. Those links are returned.
+// stays one generation. Once a file cannot go back, the others come off again
+// and stay away, or the next start would load the volume without it. Those
+// links are returned, and the base name of a file that could not come off.
 func restoreReplacedVolumeFiles(links []string) (unrestored []string) {
 	incomplete := false
 	for _, link := range links {
@@ -788,27 +789,44 @@ func restoreReplacedVolumeFiles(links []string) (unrestored []string) {
 			incomplete = true
 		}
 	}
+	restored := make(map[string]bool)
 	for _, link := range links {
 		base := replacedBaseOf(link)
 		// A failed delete can leave the linked file itself in place.
-		inPlace := isSameFile(link, base)
-		if incomplete && !isLocalVif(link, base) {
-			if inPlace {
-				if err := os.Remove(base); err != nil {
-					glog.Warningf("take %s off, its volume is incomplete: %v", base, err)
-				}
-			}
-			unrestored = append(unrestored, link)
-			continue
-		}
-		if inPlace {
-			os.Remove(link)
+		if isSameFile(link, base) || incomplete && !isLocalVif(link, base) {
 			continue
 		}
 		if err := os.Rename(link, base); err != nil {
 			glog.Warningf("restore replaced file %s: %v", link, err)
-			unrestored = append(unrestored, link)
 			incomplete = true
+			continue
+		}
+		restored[link] = true
+	}
+	for _, link := range links {
+		base := replacedBaseOf(link)
+		var err error
+		switch {
+		case restored[link]:
+			if !incomplete || isLocalVif(base, base) {
+				continue
+			}
+			if err = os.Rename(base, link); err == nil {
+				unrestored = append(unrestored, link)
+			}
+		case isSameFile(link, base):
+			if !incomplete || isLocalVif(link, base) {
+				os.Remove(link)
+				continue
+			}
+			unrestored = append(unrestored, link)
+			err = os.Remove(base)
+		default:
+			unrestored = append(unrestored, link)
+		}
+		if err != nil {
+			glog.Warningf("take %s off, its volume is incomplete: %v", base, err)
+			unrestored = append(unrestored, base)
 		}
 	}
 	return unrestored
