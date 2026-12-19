@@ -2,6 +2,7 @@ package topology
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/storage"
@@ -294,5 +295,60 @@ func TestMarkDeletingKeepsVolumeUnwritableAcrossHeartbeats(t *testing.T) {
 	vl.UnmarkDeleting(1)
 	if writable, _ := vl.GetWritableVolumeCount(); writable != 1 {
 		t.Fatal("unmarked volume did not regain writability without a heartbeat")
+	}
+}
+
+// File ids a filer reserved and then dropped stay pending until they decay. A
+// drain must not sit out its whole timeout for them, only for actual writes.
+func TestDrainStopsWaitingForQuietVolume(t *testing.T) {
+	layout := `
+{
+  "dc1":{
+    "rack1":{
+      "server1":{
+        "volumes":[
+          {"id":1, "size":1000, "replication":"000"}
+        ],
+        "limit":10
+      }
+    }
+  }
+}
+`
+	drain := (*VolumeLayout).DrainAndRemoveFromWritable
+	for _, tc := range []struct {
+		name     string
+		drain    func(*VolumeLayout, needle.VolumeId)
+		reported []uint64 // sizes the heartbeats report, 5s apart
+		want     time.Duration
+	}{
+		{"no reports", drain, nil, 10 * time.Second},
+		{"unchanged size reported again", drain, []uint64{1000, 1000, 1000}, 10 * time.Second},
+		{"writes stop after two reports", drain, []uint64{2000, 3000}, 20 * time.Second},
+		{"writes keep arriving", drain, []uint64{2000, 3000, 4000, 5000, 6000, 7000, 8000}, maxDrainWait},
+		{"about to be deleted", (*VolumeLayout).MarkDeleting, nil, maxDrainWait},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, vl := setupPickTest(t, layout, 10000)
+			synctest.Test(t, func(t *testing.T) {
+				vl.RecordAssign(1, 1<<30)
+
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					for _, size := range tc.reported {
+						time.Sleep(5 * time.Second)
+						vl.UpdateVolumeSize(1, size, 0, true)
+					}
+				}()
+
+				start := time.Now()
+				tc.drain(vl, 1)
+				if elapsed := time.Since(start); elapsed < tc.want || elapsed > tc.want+time.Second {
+					t.Errorf("drain took %v, want about %v", elapsed, tc.want)
+				}
+				<-done
+			})
+		})
 	}
 }
