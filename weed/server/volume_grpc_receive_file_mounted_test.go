@@ -16,6 +16,7 @@ import (
 func TestReceiveFile_RefusesLiveFilesOfMountedVolume(t *testing.T) {
 	storeDir := t.TempDir()
 	vs := &VolumeServer{store: newTraversalTestStore(storeDir)}
+	t.Cleanup(vs.store.Close)
 	if err := vs.store.AddVolume(7, "", storage.NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
 		t.Fatal(err)
 	}
