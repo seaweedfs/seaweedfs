@@ -395,6 +395,10 @@ func (v *Volume) ResumeByLastEntry(entryCount uint64, key NeedleId, cookie uint3
 	return
 }
 
+// searchTailRows is how many rows BinarySearchByAppendAtNs walks back from the
+// end of the index before it searches all of it.
+const searchTailRows = 32
+
 // on server side. The read lock is held for the whole search: it takes the
 // index size once and then probes .idx rows and .dat records, so a vacuum
 // commit (which swaps both files under the write lock) must not land
@@ -413,6 +417,9 @@ func (v *Volume) BinarySearchByAppendAtNs(sinceNs uint64) (offset Offset, isLast
 	}
 
 	entryCount := fileSize / NeedleMapEntrySize
+	if offset, isLast, found := v.searchTailLocked(entryCount, sinceNs); found {
+		return offset, isLast, nil
+	}
 	l := int64(0)
 	h := entryCount
 
@@ -483,6 +490,34 @@ func (v *Volume) BinarySearchByAppendAtNs(sinceNs uint64) (offset Offset, isLast
 
 	return offset, false, err
 
+}
+
+// searchTailLocked walks back from the end of the index to the caller's last
+// record, the one appended at sinceNs, and returns the record after it. An
+// older record does not end the walk: the index is not always in time order,
+// so the caller may lack newer records before it.
+func (v *Volume) searchTailLocked(entryCount int64, sinceNs uint64) (next Offset, isLast, found bool) {
+	if sinceNs == 0 {
+		return Offset{}, false, false
+	}
+	for m := entryCount - 1; m >= max(0, entryCount-searchTailRows); m-- {
+		offset, err := v.readOffsetFromIndexLocked(m)
+		if err != nil {
+			return Offset{}, false, false
+		}
+		if offset.IsZero() {
+			continue
+		}
+		ts, err := v.readAppendAtNs(offset)
+		if err != nil {
+			return Offset{}, false, false
+		}
+		if ts == sinceNs {
+			return next, next.IsZero(), true
+		}
+		next = offset
+	}
+	return Offset{}, false, false
 }
 
 func (v *Volume) readRightNs(m, max int64) (index int64, offset Offset, ts uint64, err error) {

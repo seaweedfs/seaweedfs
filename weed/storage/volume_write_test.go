@@ -65,6 +65,63 @@ func TestSearchVolumesWithDeletedNeedles(t *testing.T) {
 
 }
 
+// The last record can be older than ones before it: a vacuum appends the records
+// written while it ran in map order. A caller at the last record is caught up.
+func TestSearchIsLastAtALastRecordOlderThanOthers(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.Version3, 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	write := func(id uint64) (types.Offset, uint64) {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(id), true, false, false); err != nil {
+			t.Fatalf("write needle %d: %v", id, err)
+		}
+		nv, _ := v.nm.Get(types.NeedleId(id))
+		ts, err := v.readAppendAtNs(nv.Offset)
+		if err != nil {
+			t.Fatalf("append time of %d: %v", id, err)
+		}
+		return nv.Offset, ts
+	}
+	search := func(sinceNs uint64) (types.Offset, bool) {
+		offset, isLast, err := v.BinarySearchByAppendAtNs(sinceNs)
+		if err != nil {
+			t.Fatalf("search %d: %v", sinceNs, err)
+		}
+		return offset, isLast
+	}
+
+	_, first := write(1)
+	second, secondNs := write(2)
+	third, _ := write(3)
+	last, _ := write(4)
+	nv, _ := v.nm.Get(types.NeedleId(4))
+	stamp := make([]byte, types.TimestampSize)
+	util.Uint64toBytes(stamp, first+1)
+	if _, err := v.DataBackend.WriteAt(stamp, last.ToActualOffset()+types.NeedleHeaderSize+int64(nv.Size)+needle.NeedleChecksumSize); err != nil {
+		t.Fatalf("restamp: %v", err)
+	}
+
+	if _, isLast := search(first + 1); !isLast {
+		t.Error("a caller at the last record is not caught up")
+	}
+	if offset, isLast := search(first); isLast || offset != second {
+		t.Errorf("a caller before the last record: offset %v, last %v, want the second record", offset, isLast)
+	}
+	if offset, isLast := search(secondNs); isLast || offset != third {
+		t.Errorf("a caller without the third record: offset %v, last %v, want the third record", offset, isLast)
+	}
+	fifth, newest := write(5)
+	if offset, isLast := search(first + 1); isLast || offset != fifth {
+		t.Errorf("a caller before a new record: offset %v, last %v, want only the new record", offset, isLast)
+	}
+	if _, isLast := search(newest); !isLast {
+		t.Error("a caller at the new record is not caught up")
+	}
+}
+
 func isFileExist(path string) (bool, error) {
 	if _, err := os.Stat(path); err == nil {
 		return true, nil

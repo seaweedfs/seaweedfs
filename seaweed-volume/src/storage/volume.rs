@@ -5768,6 +5768,35 @@ impl Volume {
         }
     }
 
+    /// Walks back from the end of the index to the caller's last record, the
+    /// one appended at since_ns, and returns the record after it. An older
+    /// record does not end the walk: the index is not always in time order, so
+    /// the caller may lack newer records before it.
+    /// Matches Go's searchTailLocked in volume_backup.go.
+    fn search_tail(
+        &self,
+        io: &VolumeIo,
+        entry_count: i64,
+        since_ns: u64,
+    ) -> Option<(Offset, bool)> {
+        const SEARCH_TAIL_ROWS: i64 = 32;
+        if since_ns == 0 {
+            return None;
+        }
+        let mut next = Offset::default();
+        for m in (0.max(entry_count - SEARCH_TAIL_ROWS)..entry_count).rev() {
+            let offset = self.read_offset_from_index(m).ok()?;
+            if offset.is_zero() {
+                continue;
+            }
+            if self.read_append_at_ns(io, offset).ok()? == since_ns {
+                return Some((next, next.is_zero()));
+            }
+            next = offset;
+        }
+        None
+    }
+
     /// Binary search through the .idx file to find the first needle
     /// with append_at_ns > since_ns. Returns (offset, is_last).
     /// Matches Go's BinarySearchByAppendAtNs in volume_backup.go.
@@ -5785,6 +5814,9 @@ impl Volume {
         }
 
         let entry_count = file_size / NEEDLE_MAP_ENTRY_SIZE as i64;
+        if let Some(found) = self.search_tail(&io, entry_count, since_ns) {
+            return Ok(found);
+        }
         let mut l: i64 = 0;
         let mut h: i64 = entry_count;
 
@@ -7954,6 +7986,53 @@ mod tests {
             is_last_future,
             "a caller ahead of the newest needle must be reported as caught up"
         );
+    }
+
+    #[test]
+    fn binary_search_is_last_at_a_last_record_older_than_others() {
+        // A vacuum appends the records written while it ran in map order. A
+        // caller at such a last record must not be sent the ones before it.
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        let write = |id: u64| {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x12345678),
+                data: vec![b'x'; 64],
+                data_size: 64,
+                flags: 0,
+                ..Needle::default()
+            };
+            let (offset, _, _) = v.write_needle(&mut n, true, false).unwrap();
+            (offset, n.size, n.append_at_ns)
+        };
+        let (_, _, first) = write(1);
+        let (second, _, second_ns) = write(2);
+        let (third, _, _) = write(3);
+        let (last, size, _) = write(4);
+        let stamp_at = last + (NEEDLE_HEADER_SIZE + size.0 as usize + NEEDLE_CHECKSUM_SIZE) as u64;
+        let mut dat = OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".dat"))
+            .unwrap();
+        dat.seek(SeekFrom::Start(stamp_at)).unwrap();
+        dat.write_all(&(first + 1).to_be_bytes()).unwrap();
+
+        let search = |since_ns: u64| {
+            let (offset, is_last) = v.binary_search_by_append_at_ns(since_ns).unwrap();
+            (offset.to_actual_offset() as u64, is_last)
+        };
+        assert!(search(first + 1).1, "a caller at the last record");
+        assert_eq!(search(first), (second, false));
+        assert_eq!(
+            search(second_ns),
+            (third, false),
+            "a caller without the third record"
+        );
+        let (fifth, _, newest) = write(5);
+        assert_eq!(search(first + 1), (fifth, false), "only the new record");
+        assert!(search(newest).1, "a caller at the new record");
     }
 
     #[test]
