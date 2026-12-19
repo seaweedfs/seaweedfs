@@ -7058,7 +7058,7 @@ impl VolumeCopyJob {
 
         let source_status_after =
             fetch_source_status_after(client, self.req.volume_id, vid, tx).await?;
-        let last_append_at_ns = self.finish_copied_files()?;
+        let last_append_at_ns = self.finish_copied_files().await?;
         self.mount_and_reply(last_append_at_ns, &source_status_after, mounted)
             .await
     }
@@ -7186,7 +7186,7 @@ impl VolumeCopyJob {
     }
 
     /// Clear the .note, verify the copied sizes and return last_append_at_ns.
-    fn finish_copied_files(&self) -> Result<u64, Status> {
+    async fn finish_copied_files(&self) -> Result<u64, Status> {
         let (vid, vol_info, note_path) = (self.vid, &self.source, self.dest.note_path());
         let (data_base_name, has_remote_dat) =
             (&self.dest.data_base_name, self.dest.has_remote_dat);
@@ -7213,16 +7213,16 @@ impl VolumeCopyJob {
 
         // Find last_append_at_ns from copied files
         let last_append_at_ns = if !has_remote_dat {
-            find_last_append_at_ns(
-                &idx_path,
-                &format!("{}.dat", data_base_name),
-                vol_info.version,
-            )
-            .unwrap_or(vol_info.dat_file_timestamp_seconds * 1_000_000_000)
+            let (dat_path, version) = (format!("{}.dat", data_base_name), vol_info.version);
+            tokio::task::spawn_blocking(move || {
+                find_last_append_at_ns(&idx_path, &dat_path, version)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("read append times of volume {}: {}", vid, e)))?
         } else {
-            vol_info.dat_file_timestamp_seconds * 1_000_000_000
+            None
         };
-        Ok(last_append_at_ns)
+        Ok(last_append_at_ns.unwrap_or(vol_info.dat_file_timestamp_seconds * 1_000_000_000))
     }
 
     async fn mount_and_reply(
