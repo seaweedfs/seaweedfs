@@ -734,6 +734,9 @@ pub(crate) struct DatScanPlan {
     pub(crate) version: Version,
     from: u64,
     end: u64,
+    /// `end` is where a record the index names ends, so a scan that stops
+    /// before it has missed some.
+    ends_at_record: bool,
     /// Records appended up to then are skipped, 0 skips none.
     since_ns: u64,
     /// The volume instance and revision the plan was taken from: after a
@@ -763,6 +766,7 @@ impl TailSearch {
         Ok(range.map(|(first, end)| {
             plan.from = self.from.unwrap_or(first);
             plan.end = end;
+            plan.ends_at_record = true;
             plan
         }))
     }
@@ -830,7 +834,8 @@ impl DatScanPlan {
     /// `ScanVolumeFileFrom` feeds a `VolumeFileScanner`: only the record being
     /// visited is in memory. Reads are positional and never touch the
     /// `Volume`. The pass ends `Ok` at the end of the data, at a record that
-    /// does not fit before `end`, or when `visit` breaks. A corrupt header
+    /// does not fit before `end` (unless the index names one that ends there),
+    /// or when `visit` breaks. A corrupt header
     /// fails the pass: ending early would let a truncated tail look complete.
     /// It also fails on any read error, including a short read below `end`:
     /// every byte below `end` existed when the plan was taken, so a short read
@@ -901,7 +906,7 @@ impl DatScanPlan {
             }
 
             if proceed().is_break() {
-                break;
+                return Ok(());
             }
             if self.since_ns > 0
                 && read_trailer_append_at_ns(offset, size, self.version, |buf, at| {
@@ -933,9 +938,18 @@ impl DatScanPlan {
                 version: self.version,
             };
             if visit(record)?.is_break() {
-                break;
+                return Ok(());
             }
             offset += total_size;
+        }
+        if self.ends_at_record && offset < self.end {
+            return Err(VolumeError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "no complete record at offset {offset}, before the snapshot end {}",
+                    self.end
+                ),
+            )));
         }
         Ok(())
     }
@@ -5193,6 +5207,7 @@ impl Volume {
             version: self.version(),
             from,
             end,
+            ends_at_record: false,
             since_ns,
             owner: self.data_file_access_control.clone(),
             compaction_revision: self.super_block.read().unwrap().compaction_revision,
@@ -8234,6 +8249,25 @@ mod tests {
             .unwrap();
         idx_file.set_len(NEEDLE_MAP_ENTRY_SIZE as u64).unwrap();
         assert!(found.unwrap().unwrap().into_plan().is_err());
+    }
+
+    #[test]
+    fn tail_scan_fails_on_a_record_that_passes_its_end() {
+        let tmp = TempDir::new().unwrap();
+        let mut v = make_test_volume(tmp.path().to_str().unwrap());
+        write_test_needle(&mut v, 1, b"lacks");
+        write_test_needle(&mut v, 2, b"lacks");
+        let found = v.search_tail(0, &mut TailPosition::default());
+        let plan = found.unwrap().unwrap().into_plan().unwrap().unwrap();
+        let mut dat_file = OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".dat"))
+            .unwrap();
+        let size_at = plan.from + (NEEDLE_HEADER_SIZE - SIZE_SIZE) as u64;
+        dat_file.seek(SeekFrom::Start(size_at)).unwrap();
+        dat_file.write_all(&i32::MAX.to_be_bytes()).unwrap();
+        let scanned = plan.scan(|| ControlFlow::Continue(()), |_| ControlFlow::Continue(()));
+        assert!(scanned.is_err());
     }
 
     #[cfg(unix)]
