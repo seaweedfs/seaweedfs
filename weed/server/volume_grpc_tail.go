@@ -66,10 +66,12 @@ func sendNeedlesSince(stream volume_server_pb.VolumeServer_VolumeTailSenderServe
 	}
 	version := uint32(scan.Version())
 
-	err = scan.Visit(func(n *needle.Needle, needleHeader, needleBody []byte) error {
-		if err := v.UnavailableError(); err != nil {
+	err = scan.Visit(func() error {
+		if err := stream.Context().Err(); err != nil {
 			return err
 		}
+		return v.UnavailableError()
+	}, func(n *needle.Needle, needleHeader, needleBody []byte) error {
 		sentAny = true
 		// need to send body by chunks
 		for i := 0; i < len(needleBody); i += BufferSizeLimit {

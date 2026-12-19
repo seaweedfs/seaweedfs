@@ -103,7 +103,7 @@ func TestSearchTail(t *testing.T) {
 	expect := func(step string, scan TailScan, want ...types.NeedleId) {
 		t.Helper()
 		var got []types.NeedleId
-		if err := scan.Visit(func(n *needle.Needle, _, _ []byte) error {
+		if err := scan.Visit(func() error { return nil }, func(n *needle.Needle, _, _ []byte) error {
 			got = append(got, n.Id)
 			return nil
 		}); err != nil || !slices.Equal(got, want) {

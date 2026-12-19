@@ -561,17 +561,19 @@ func (scan TailScan) Version() needle.Version {
 	return scan.version
 }
 
-// Visit passes each record of the scan to visit, in .dat order.
-func (scan TailScan) Visit(visit func(n *needle.Needle, needleHeader, needleBody []byte) error) error {
+// Visit passes each record of the scan to visit, in .dat order. An error from
+// proceed, which is also asked before a skipped record, ends the scan.
+func (scan TailScan) Visit(proceed func() error, visit func(n *needle.Needle, needleHeader, needleBody []byte) error) error {
 	if scan.start >= scan.stop {
 		return nil
 	}
-	return ScanVolumeFileFrom(scan.version, scan.datBackend, scan.start, &tailScanner{TailScan: scan, visit: visit})
+	return ScanVolumeFileFrom(scan.version, scan.datBackend, scan.start, &tailScanner{TailScan: scan, proceed: proceed, visit: visit})
 }
 
 type tailScanner struct {
 	TailScan
-	visit func(n *needle.Needle, needleHeader, needleBody []byte) error
+	proceed func() error
+	visit   func(n *needle.Needle, needleHeader, needleBody []byte) error
 }
 
 func (scanner *tailScanner) VisitSuperBlock(super_block.SuperBlock) error {
@@ -585,6 +587,9 @@ func (scanner *tailScanner) ReadNeedleBody() bool {
 func (scanner *tailScanner) VisitNeedle(n *needle.Needle, offset int64, needleHeader, _ []byte) error {
 	if offset >= scanner.stop {
 		return io.EOF
+	}
+	if err := scanner.proceed(); err != nil {
+		return err
 	}
 	if scanner.sinceNs > 0 {
 		if err := readNeedleTrailer(scanner.datBackend, scanner.version, n, offset); err != nil {
