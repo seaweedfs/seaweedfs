@@ -91,6 +91,9 @@ func (vs *VolumeServer) DeleteCollection(ctx context.Context, req *volume_server
 	}
 
 	err := vs.store.DeleteCollection(req.Collection)
+	if err == nil {
+		err = vs.removeCollectionBackups(req.Collection)
+	}
 
 	if err != nil {
 		glog.Errorf("delete collection %s: %v", req.Collection, err)

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 )
 
 func TestLinkReplacedVolumeFilesPreservesPresentFiles(t *testing.T) {
@@ -177,7 +179,10 @@ func TestEarlierReplacedBackupStaysUntilACopyLands(t *testing.T) {
 	if _, complete = linkReplacedVolumeFiles(dat); !complete {
 		t.Fatal("linking the replica again failed")
 	}
-	removeReplacedBackups(dir, "1")
+	locations := []*storage.DiskLocation{{Directory: dir, IdxDirectory: dir}}
+	if err := removeReplacedBackups(locations, func(volumeName string) bool { return volumeName == "1" }); err != nil {
+		t.Fatal(err)
+	}
 	entries, err := os.ReadDir(copying)
 	if err != nil {
 		t.Fatal(err)

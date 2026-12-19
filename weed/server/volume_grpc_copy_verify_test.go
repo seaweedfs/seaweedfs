@@ -694,6 +694,56 @@ func TestDeleteCollectionRefusesWhileACopyReplacesAReplica(t *testing.T) {
 	}
 }
 
+// Files a failed copy could not put back belong to no mounted volume, yet they
+// hold the collection's data.
+func TestDeleteCollectionRemovesKeptBackups(t *testing.T) {
+	idxDir := t.TempDir()
+	dirs := []string{t.TempDir(), t.TempDir(), idxDir}
+	target := &VolumeServer{store: newVolumeCopyTestStoreOnDisks(t, idxDir, dirs[:2]...)}
+	target.volumeCopyGuard(54).copying = true
+	kept := []string{"replaced_53.dat", "replaced_c_54.dat", "replaced_c_d_53.dat"}
+	for _, dir := range dirs {
+		copying := filepath.Join(dir, "copying")
+		if err := os.MkdirAll(copying, 0755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range append([]string{"replaced_c_53.dat", "replaced_c_53.idx.2"}, kept...) {
+			if err := os.WriteFile(filepath.Join(copying, name), []byte("kept"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	deleteCollection := func() error {
+		_, err := target.DeleteCollection(context.Background(), &volume_server_pb.DeleteCollectionRequest{Collection: "c"})
+		return err
+	}
+
+	if err := deleteCollection(); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(filepath.Join(dir, "copying"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var left []string
+		for _, entry := range entries {
+			left = append(left, entry.Name())
+		}
+		if !slices.Equal(left, kept) {
+			t.Errorf("%s/copying holds %v, want %v", dir, left, kept)
+		}
+	}
+
+	// a directory with a file in it cannot be removed as a backup
+	if err := os.MkdirAll(filepath.Join(dirs[0], "copying", "replaced_c_53.dat", "x"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := deleteCollection(); err == nil {
+		t.Error("the delete succeeded with a backup left")
+	}
+}
+
 func TestVolumeCopyRemovesBackupsOnEveryDisk(t *testing.T) {
 	const vid = needle.VolumeId(49)
 	for _, canList := range []bool{true, false} {

@@ -1640,7 +1640,17 @@ impl VolumeServer for VolumeGrpcService {
                     refuse_during_copy(&self.state, *vid)?;
                 }
             }
-            store.delete_collection(collection)
+            store.delete_collection(collection).and_then(|()| {
+                // A copy in flight still needs its backups.
+                remove_replaced_backups(&store, |name| {
+                    crate::storage::disk_location::parse_collection_volume_id_pub(name).is_some_and(
+                        |(coll, vid)| {
+                            coll == *collection && refuse_during_copy(&self.state, vid).is_ok()
+                        },
+                    )
+                })
+                .map_err(Into::into)
+            })
         };
         // The delta the notify path derives is the only thing that tells the
         // master these slots came free: a heartbeat carries the whole list only
@@ -6468,34 +6478,53 @@ fn remove_replaced_backup(backup: &std::path::Path) {
     }
 }
 
-/// Removes every backup in `dir` of the volume's files, numbered ones included.
-fn remove_replaced_backups(dir: &str, volume_name: &str) {
-    let entries = match std::fs::read_dir(std::path::Path::new(dir).join("copying")) {
-        Ok(entries) => entries,
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!("look for backups of volume {}: {}", volume_name, e);
-            }
-            return;
+/// Removes every backup of the volumes `obsolete` accepts, numbered ones
+/// included, and returns the first error.
+fn remove_replaced_backups(
+    store: &crate::storage::store::Store,
+    obsolete: impl Fn(&str) -> bool,
+) -> std::io::Result<()> {
+    let mut first_error = None;
+    let mut failed = |path: &std::path::Path, e: std::io::Error| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            first_error.get_or_insert(std::io::Error::new(
+                e.kind(),
+                format!("{}: {}", path.display(), e),
+            ));
         }
     };
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(mut name) = file_name
-            .to_str()
-            .and_then(|f| f.strip_prefix("replaced_"))
-        else {
-            continue;
+    for dir in store
+        .locations
+        .iter()
+        .flat_map(|loc| [&loc.directory, &loc.idx_directory])
+    {
+        let copying = std::path::Path::new(dir).join("copying");
+        let entries = match std::fs::read_dir(&copying) {
+            Ok(entries) => entries,
+            Err(e) => {
+                failed(&copying, e);
+                continue;
+            }
         };
-        if let Some((base, n)) = name.rsplit_once('.')
-            && n.parse::<u32>().is_ok()
-        {
-            name = base;
-        }
-        if name.rsplit_once('.').is_some_and(|(v, _)| v == volume_name) {
-            remove_replaced_backup(&entry.path());
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(mut name) = file_name.to_str().and_then(|f| f.strip_prefix("replaced_"))
+            else {
+                continue;
+            };
+            if let Some((base, n)) = name.rsplit_once('.')
+                && n.parse::<u32>().is_ok()
+            {
+                name = base;
+            }
+            if name.rsplit_once('.').is_some_and(|(v, _)| obsolete(v))
+                && let Err(e) = std::fs::remove_file(entry.path())
+            {
+                failed(&entry.path(), e);
+            }
         }
     }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// The source's record counts before and after the copy decide whether the
@@ -6736,9 +6765,8 @@ impl CopyDestination {
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
-        for loc in &store.locations {
-            remove_replaced_backups(&loc.directory, &volume_name);
-            remove_replaced_backups(&loc.idx_directory, &volume_name);
+        if let Err(e) = remove_replaced_backups(store, |name| name == volume_name) {
+            tracing::warn!("remove earlier backups of volume {}: {}", volume_name, e);
         }
     }
 
@@ -13559,6 +13587,35 @@ mod tests {
         let _later = VolumeCopyClaim::try_new(&service.state, vid).unwrap();
         delete("").await.unwrap();
         assert!(!mounted());
+    }
+
+    // Files a failed copy could not put back belong to no mounted volume, yet
+    // they hold the collection's data.
+    #[tokio::test]
+    async fn test_delete_collection_removes_kept_backups() {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let copying = tmp.path().join("copying");
+        std::fs::create_dir_all(&copying).unwrap();
+        let kept = ["replaced_2.dat", "replaced_c_3.dat", "replaced_c_d_2.dat"];
+        for name in ["replaced_c_2.dat", "replaced_c_2.idx.2"]
+            .iter()
+            .chain(&kept)
+        {
+            std::fs::write(copying.join(name), b"kept").unwrap();
+        }
+        let _in_flight = VolumeCopyClaim::try_new(&service.state, VolumeId(3)).unwrap();
+        let delete = || {
+            service.delete_collection(Request::new(volume_server_pb::DeleteCollectionRequest {
+                collection: "c".to_string(),
+            }))
+        };
+
+        delete().await.unwrap();
+        assert_eq!(sorted_dir_names(copying.to_str().unwrap()), kept);
+
+        // A directory cannot be removed as a backup.
+        std::fs::create_dir(copying.join("replaced_c_2.dat")).unwrap();
+        delete().await.unwrap_err();
     }
 
     // A copy whose reply fails is discarded with every mark and write it took,
