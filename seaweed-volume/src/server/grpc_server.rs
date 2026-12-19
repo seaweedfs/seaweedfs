@@ -7596,7 +7596,7 @@ impl VolumeCopyJob {
 
         // Mount and validate the volume under one store lock, so a replica that
         // fails validation is unloaded before the next heartbeat can announce it.
-        let stopped = {
+        let copied = {
             let mut store = state.store.write().unwrap();
             store
                 .mount_volume(vid, &vol_info.collection, selected_disk_type)
@@ -7620,19 +7620,14 @@ impl VolumeCopyJob {
                 )));
             }
             *mounted = true;
-            // If the reply fails, the replaced replica goes back without the
-            // marks and writes this one took.
-            let stopped = self
-                .dest
-                .replaced_access
-                .as_ref()
-                .and_then(|_| store.find_volume(vid))
-                .map(|(_, v)| v);
-            if let Some(v) = &stopped {
+            // If the reply fails, the copy is deleted with every mark and write
+            // it took, so it takes none before.
+            let copied = store.find_volume(vid).map(|(_, v)| v);
+            if let Some(v) = &copied {
                 let _sync_guard = v.data_file_sync_lock().lock().unwrap();
                 v.stop_writes();
             }
-            stopped
+            copied
         };
         state.volume_state_notify.notify_one();
 
@@ -7655,7 +7650,7 @@ impl VolumeCopyJob {
                 vid
             )));
         }
-        if let Some(v) = stopped {
+        if let Some(v) = copied {
             v.resume_writes();
             // The mount was reported as read-only.
             state.volume_state_notify.notify_one();
@@ -13573,8 +13568,17 @@ mod tests {
         let vid = VolumeId(1);
         let (source_service, _source_tmp, _dat_bytes) = make_local_service_with_large_volume();
         let (port, _shutdown) = serve_source(source_service).await;
-        for (sent, stays) in [(true, true), (false, false), (false, true)] {
+        for (replaces, sent, stays) in [
+            (true, true, true),
+            (true, false, false),
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
             let (service, _tmp) = make_local_service_with_volume("", None);
+            if !replaces {
+                delete_replica_keep_remote(&mut service.state.store.write().unwrap(), vid).unwrap();
+            }
             for loc in &service.state.store.read().unwrap().locations {
                 loc.check_disk_space();
             }
@@ -13602,7 +13606,7 @@ mod tests {
                 ..Default::default()
             };
             let mut dest = service
-                .plan_copy_destination(&req, vid, &source, true, 0)
+                .plan_copy_destination(&req, vid, &source, replaces, 0)
                 .unwrap();
             dest.displace_existing_files().unwrap();
             dest.remove_partial_files().unwrap();
@@ -13675,7 +13679,12 @@ mod tests {
                 .is_ok(),
                 "the heartbeat must hear that the volume takes writes again"
             );
-            let vol = find().expect("a replica must be mounted");
+            let vol = find();
+            if !replaces && !stays {
+                assert!(vol.is_none(), "a discarded copy is still mounted");
+                continue;
+            }
+            let vol = vol.expect("a replica must be mounted");
             assert_eq!(vol.file_count() == copied.file_count(), stays);
             write(&vol).unwrap();
             vol.set_read_only_persist(false, false).unwrap();

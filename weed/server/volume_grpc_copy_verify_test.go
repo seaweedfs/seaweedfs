@@ -466,18 +466,23 @@ func TestVolumeCopyRefusesMarksAndWritesUntilItsReplyIsSent(t *testing.T) {
 	port := serveEmptyVolume(t, vid)
 	callerLeft := errors.New("caller left")
 	for _, tc := range []struct {
-		name    string
-		sendErr error
-		stays   bool
+		name     string
+		replaces bool
+		sendErr  error
+		stays    bool
 	}{
-		{"reply sent", nil, true},
-		{"copy discarded", callerLeft, false},
-		{"copy refuses its delete", callerLeft, true},
+		{"reply sent", true, nil, true},
+		{"copy discarded", true, callerLeft, false},
+		{"copy refuses its delete", true, callerLeft, true},
+		{"first copy, reply sent", false, nil, true},
+		{"first copy discarded", false, callerLeft, false},
 	} {
 		targetStore := newVolumeCopyTestStore(t, t.TempDir())
-		if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
-			needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
-			t.Fatalf("add target volume: %v", err)
+		if tc.replaces {
+			if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+				needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+				t.Fatalf("add target volume: %v", err)
+			}
 		}
 		mark := func() error { return targetStore.MarkVolumeReadonly(vid, false, false) }
 		write := func() error {
@@ -509,6 +514,9 @@ func TestVolumeCopyRefusesMarksAndWritesUntilItsReplyIsSent(t *testing.T) {
 		}
 		if stays := targetStore.GetVolume(vid) == copied; stays != tc.stays {
 			t.Errorf("%s: copy still mounted = %v, want %v", tc.name, stays, tc.stays)
+		}
+		if !tc.replaces && !tc.stays {
+			continue
 		}
 		announcedReadOnly := true
 		for len(targetStore.NewVolumesChan) > 0 {

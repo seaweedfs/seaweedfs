@@ -698,18 +698,11 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 
 	// Load and validate the volume before announcing it to the master. A failed
 	// validation is unloaded by the store without ever making the replica
-	// routable.
-	var stopped *storage.Volume
-	mount := vs.store.MountVolumeClaimed
-	if replacedRemoved {
-		// If the reply fails, the replaced replica goes back without the marks
-		// and writes this one took.
-		mount = vs.store.MountVolumeStopped
-	}
-	err = mount(needle.VolumeId(req.VolumeId), &req.Collection, func(targetVolume *storage.Volume) error {
-		if replacedRemoved {
-			stopped = targetVolume
-		}
+	// routable. If the reply fails, the copy is deleted with every mark and
+	// write it took, so it takes none before.
+	var copied *storage.Volume
+	err = vs.store.MountVolumeStopped(needle.VolumeId(req.VolumeId), &req.Collection, func(targetVolume *storage.Volume) error {
+		copied = targetVolume
 		if !shouldValidateCopyCounts {
 			return nil
 		}
@@ -724,8 +717,8 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		LastAppendAtNs: lastAppendAtNs,
 	}); err != nil {
 		glog.Errorf("send response: %v", err)
-	} else if stopped != nil {
-		vs.store.ResumeVolumeWrites(stopped)
+	} else {
+		vs.store.ResumeVolumeWrites(copied)
 	}
 
 	return err
