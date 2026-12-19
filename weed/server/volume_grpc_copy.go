@@ -245,14 +245,6 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		// always clean up after itself.
 		stagedDataBaseFileName = filepath.Join(location.Directory, "copying", filepath.Base(dataBaseFileName))
 		stagedIndexBaseFileName = filepath.Join(location.IdxDirectory, "copying", filepath.Base(indexBaseFileName))
-		if mkErr := os.MkdirAll(filepath.Dir(stagedDataBaseFileName), 0755); mkErr != nil {
-			err = mkErr
-			return fmt.Errorf("create copying dir for volume %d: %w", req.VolumeId, mkErr)
-		}
-		if mkErr := os.MkdirAll(filepath.Dir(stagedIndexBaseFileName), 0755); mkErr != nil {
-			err = mkErr
-			return fmt.Errorf("create copying dir for volume %d: %w", req.VolumeId, mkErr)
-		}
 		stagedIdxFileName = stagedIndexBaseFileName + ".idx"
 		stagedDatFileName = stagedDataBaseFileName + ".dat"
 		stagedVifFileName = stagedDataBaseFileName + ".vif"
@@ -274,6 +266,15 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 				copyReservedSpace = 0
 			}
 		}()
+
+		if mkErr := os.MkdirAll(filepath.Dir(stagedDataBaseFileName), 0755); mkErr != nil {
+			err = mkErr
+			return fmt.Errorf("create copying dir for volume %d: %w", req.VolumeId, mkErr)
+		}
+		if mkErr := os.MkdirAll(filepath.Dir(stagedIndexBaseFileName), 0755); mkErr != nil {
+			err = mkErr
+			return fmt.Errorf("create copying dir for volume %d: %w", req.VolumeId, mkErr)
+		}
 
 		// The staging names are fixed per volume, so a crashed copy can
 		// leave files behind; an optional file the new source lacks (.vif,

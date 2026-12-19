@@ -640,6 +640,22 @@ func TestVolumeCopyDropsUnavailableMarkerOfUnmountedReplica(t *testing.T) {
 	}
 }
 
+func TestVolumeCopyReleasesItsReservationWithoutAStagingDir(t *testing.T) {
+	const vid = needle.VolumeId(54)
+	port := serveEmptyVolume(t, vid)
+	targetStore := newVolumeCopyTestStore(t, t.TempDir())
+	location := targetStore.Locations[0]
+	if err := os.WriteFile(location.Directory+"/copying", nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyVolume(targetStore, vid, port, &fakeVolumeCopyStream{}); err == nil {
+		t.Fatal("the copy must fail when its staging directory cannot be created")
+	}
+	if reserved := location.ReservedSpace.Load(); reserved != 0 {
+		t.Errorf("%d bytes still reserved after the copy", reserved)
+	}
+}
+
 // Tiering a replicated volume ends with a copy of the source's .idx and .vif
 // onto each other replica. It must land on a disk under -minFreeSpace: that
 // is what frees the replica's .dat there.
