@@ -14199,7 +14199,8 @@ mod tests {
 
     fn check_replica_with_unrestored_file(stuck: &str) {
         let (service, tmp) = make_local_service_with_volume("", None);
-        let base = tmp.path().join("1").to_str().unwrap().to_string();
+        let dir = tmp.path().to_str().unwrap();
+        let base = crate::storage::volume::volume_file_name(dir, "", VolumeId(1));
         let mut links = Vec::new();
         {
             let mut store = service.state.store.write().unwrap();
