@@ -60,7 +60,7 @@ func productProc() *fakeBundleProc {
 
 func TestReadBundleProcessReadsArgsAndEnvironmentSecrets(t *testing.T) {
 	productProc().install(t)
-	args, env, err := readBundleProcess(context.Background(), "4242")
+	args, env, _, err := readBundleProcess(context.Background(), "4242")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestReadBundleProcessRefusesAChangedProcess(t *testing.T) {
 				}
 			}
 			f.install(t)
-			if _, _, err := readBundleProcess(context.Background(), "4242"); !errors.Is(err, errBundleProcReplaced) {
+			if _, _, _, err := readBundleProcess(context.Background(), "4242"); !errors.Is(err, errBundleProcReplaced) {
 				t.Fatalf("err=%v, want errBundleProcReplaced", err)
 			}
 		})
@@ -97,14 +97,14 @@ func TestReadBundleProcessRefusesMissingSources(t *testing.T) {
 		f := productProc()
 		delete(f.files, path)
 		f.install(t)
-		if _, _, err := readBundleProcess(context.Background(), "4242"); err == nil {
+		if _, _, _, err := readBundleProcess(context.Background(), "4242"); err == nil {
 			t.Fatalf("%s missing: read accepted", path)
 		}
 	}
 	f := productProc()
 	f.exe = "" // exe link unreadable (a zombie, another user's process)
 	f.install(t)
-	if _, _, err := readBundleProcess(context.Background(), "4242"); err == nil {
+	if _, _, _, err := readBundleProcess(context.Background(), "4242"); err == nil {
 		t.Fatal("exe link missing: read accepted")
 	}
 }
@@ -120,12 +120,12 @@ func TestReadBundleProcessRefusesAfterTheBudget(t *testing.T) {
 		}
 	}
 	f.install(t)
-	if _, _, err := readBundleProcess(ctx, "4242"); !errors.Is(err, errBundleProcLate) {
+	if _, _, _, err := readBundleProcess(ctx, "4242"); !errors.Is(err, errBundleProcLate) {
 		t.Fatalf("budget spent during the read: err=%v, want errBundleProcLate", err)
 	}
 	g := productProc()
 	g.install(t)
-	if _, _, err := readBundleProcess(ctx, "4242"); !errors.Is(err, errBundleProcLate) || g.reads.Load() != 0 {
+	if _, _, _, err := readBundleProcess(ctx, "4242"); !errors.Is(err, errBundleProcLate) || g.reads.Load() != 0 {
 		t.Fatalf("spent budget: err=%v reads=%d, want errBundleProcLate and no read", err, g.reads.Load())
 	}
 }
@@ -136,7 +136,7 @@ func TestReadBundleProcessDiscoversEveryValueOfARepeatedName(t *testing.T) {
 	f := productProc()
 	f.files["/proc/4242/environ"] = "SW_BLOCK_ISCSI_CHAP_SECRET=first-planted\x00SW_BLOCK_ISCSI_CHAP_SECRET=second-planted\x00"
 	f.install(t)
-	_, env, err := readBundleProcess(context.Background(), "4242")
+	_, env, _, err := readBundleProcess(context.Background(), "4242")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestReadBundleProcessDiscoversValuesOfNonUTF8Names(t *testing.T) {
 	f := productProc()
 	f.files["/proc/4242/environ"] = "TOKEN_\xff=first-planted\x00TOKEN_\xfe=second-planted\x00"
 	f.install(t)
-	_, env, err := readBundleProcess(context.Background(), "4242")
+	_, env, _, err := readBundleProcess(context.Background(), "4242")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,5 +208,23 @@ func TestBundleUnescapeMatchesUnquote(t *testing.T) {
 		if ok != (werr == nil) || (ok && got != want) {
 			t.Fatalf("%q: bundleUnescape=%q,%v; Unquote=%q,%v", body, got, ok, want, werr)
 		}
+	}
+}
+
+// Only the names of entries whose credential cannot be masked are refused,
+// once each; a maskable value is discovered and its name is not refused.
+func TestBundleEnvSecretsRefusesNamesOfUnmaskableValues(t *testing.T) {
+	values, refused := bundleEnvSecrets([]byte("PATH=/bin\x00SW_BLOCK_TOKEN=Zq9planted7731value\x00SW_BLOCK_ISCSI_CHAP_SECRET=true\x00SW_BLOCK_ISCSI_CHAP_SECRET=86420\x00TOKEN_\xff=chap-\xff\x00"))
+	// The maskable values beside a refused one are still learned, so a
+	// refused name holding one of them is redacted on stderr.
+	if !strings.Contains(string(values), "Zq9planted7731value") || strings.Contains(string(values), "chap-") {
+		t.Fatalf("values beside a refused one: %s", values)
+	}
+	if got := strings.Join(refused, ","); got != "SW_BLOCK_ISCSI_CHAP_SECRET,TOKEN_\xff" {
+		t.Fatalf("refused %q", refused)
+	}
+	values, refused = bundleEnvSecrets([]byte("SW_BLOCK_TOKEN=Zq9planted7731value\x00"))
+	if refused != nil || !strings.Contains(string(values), "Zq9planted7731value") {
+		t.Fatalf("values=%s refused=%q", values, refused)
 	}
 }

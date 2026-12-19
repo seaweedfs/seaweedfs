@@ -17,7 +17,9 @@ files and the running process IDs. Each `-pid` reads that Linux process's
 startup arguments. Once they name a product program (`blockvolume`,
 `blockmaster`, `blockcsi` or `sw-block`), it also reads the values of the
 credential entries in its environment, only to mask them; no environment
-content reaches the bundle or manifest. It never reads the files named by its
+content reaches the bundle or manifest. A credential value that cannot be
+masked (a short number, a word such as `true`, not UTF-8) leaves only the manifest,
+and stderr names its entry, never the value. It never reads the files named by its
 arguments.
 The following uses mini's default ports; replace the sample PIDs with its printed
 blockmaster and blockvolume PIDs:
