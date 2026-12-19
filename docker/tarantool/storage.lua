@@ -78,15 +78,13 @@ local filer_metadata = {
 
 -- register functions for filer_metadata space
 rawset(_G, 'filer_metadata', filer_metadata)
-local filer_metadata_public = { 'delete_by_directory_idx', 'find_by_directory_idx_and_name', 'is_expired' }
 
--- create persistent functions, set grants. Writes to _func/_priv are allowed on the leader
--- only: a follower would fail with READONLY and abort the app, so it gets them via replication.
+-- create functions and grants on the leader only, a follower gets them via replication
 box.watch('box.status', function()
     if box.info.ro then
         return
     end
-    for _, name in ipairs(filer_metadata_public) do
+    for name, _ in pairs(filer_metadata) do
         box.schema.func.create('filer_metadata.' .. name, { setuid = true, if_not_exists = true })
         box.schema.user.grant('storage', 'execute', 'function', 'filer_metadata.' .. name, { if_not_exists = true })
     end
