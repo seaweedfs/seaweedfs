@@ -116,6 +116,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 	var movedFiles []string
 	var replacedLinks []string
 	var replacedRemoved, mounted bool
+	var replacedNoWriteOrDelete, replacedNoWriteCanDelete bool
 	var hasRemoteDatFile bool
 	var copyLocation *storage.DiskLocation
 	var copyReservedSpace uint64
@@ -417,7 +418,15 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 					if len(unrestored) > 0 {
 						copyErr = fmt.Errorf("%w; the replaced replica stays unmounted, its files are kept in %s", copyErr, strings.Join(unrestored, ", "))
 					} else if replacedRemoved {
-						if remountErr := vs.store.MountVolumeClaimed(needle.VolumeId(req.VolumeId), &req.Collection); remountErr != nil {
+						// A read-only mark that was not persisted is not in
+						// the files, so it is set again before the mount is
+						// announced.
+						if remountErr := vs.store.MountVolumeClaimed(needle.VolumeId(req.VolumeId), &req.Collection, func(v *storage.Volume) error {
+							if !replacedNoWriteOrDelete && !replacedNoWriteCanDelete {
+								return nil
+							}
+							return vs.store.MarkVolumeReadonly(v.Id, !replacedNoWriteOrDelete, false)
+						}); remountErr != nil {
 							glog.Warningf("remount replaced replica of volume %d: %v", req.VolumeId, remountErr)
 							copyErr = fmt.Errorf("%w; remount replaced replica: %v", copyErr, remountErr)
 						}
@@ -503,11 +512,13 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			replaced.IndexFileName()+".idx",
 			replaced.DataFileName()+".vif",
 			replaced.DataFileName()+".idx",
+			replaced.FileName(".unavailable"),
 		)
 		if !backupComplete {
 			err = fmt.Errorf("preserve files of existing volume %d for rollback", req.VolumeId)
 			return err
 		}
+		_, replacedNoWriteOrDelete, replacedNoWriteCanDelete, _ = replaced.ReadOnlyReasons()
 		// keep remote data: the inbound copy carries a .vif that may point at
 		// the same cloud-tier object the existing volume references.
 		if delErr := vs.store.DeleteVolume(needle.VolumeId(req.VolumeId), false, false, true); delErr != nil {
@@ -546,12 +557,13 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			vifFileName,
 			dataBaseFileName+".idx",
 			dataBaseFileName+".note",
+			dataBaseFileName+".unavailable",
 		)
 		if !backupComplete {
 			err = fmt.Errorf("preserve files of existing volume %d for rollback", req.VolumeId)
 			return err
 		}
-		for _, replacedFile := range []string{datFileName, idxFileName, dataBaseFileName + ".idx"} {
+		for _, replacedFile := range []string{datFileName, idxFileName, dataBaseFileName + ".idx", dataBaseFileName + ".unavailable"} {
 			os.Remove(replacedFile)
 		}
 		// The .vif may be shared with an EC volume for the same id: while a

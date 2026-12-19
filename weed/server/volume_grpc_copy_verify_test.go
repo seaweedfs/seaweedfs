@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -61,6 +62,23 @@ func newVolumeCopyTestStore(t *testing.T, dir string, minFreeSpace ...util.MinFr
 		0, stats.DefaultDiskIOProbeConfig(),
 	)
 	store.Locations[0].AvailableSpace.Store(^uint64(0))
+	t.Cleanup(store.Close)
+	return store
+}
+
+func newVolumeCopyTestStoreOnDisks(t *testing.T, idxDir string, dirs ...string) *storage.Store {
+	t.Helper()
+	store := storage.NewStore(
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		"127.0.0.1", 0, 0, "", "test-store",
+		dirs, slices.Repeat([]int32{10}, len(dirs)), make([]util.MinFreeSpace, len(dirs)),
+		idxDir, storage.NeedleMapInMemory,
+		slices.Repeat([]types.DiskType{types.HardDriveType}, len(dirs)), make([][]string, len(dirs)),
+		0, stats.DefaultDiskIOProbeConfig(),
+	)
+	for _, location := range store.Locations {
+		location.AvailableSpace.Store(^uint64(0))
+	}
 	t.Cleanup(store.Close)
 	return store
 }
@@ -222,71 +240,129 @@ func TestVolumeCopyPutsReplicaBackWhenItsDeleteFails(t *testing.T) {
 		t.Skip("root ignores directory permissions")
 	}
 	const vid = needle.VolumeId(47)
+	port := serveEmptyVolume(t, vid)
+
+	for _, tc := range []struct {
+		name                              string
+		mark                              func(*storage.Store, *storage.Volume) error
+		noWriteOrDelete, noWriteCanDelete bool
+	}{
+		{name: "writable"},
+		{"read-only", func(store *storage.Store, _ *storage.Volume) error {
+			return store.MarkVolumeReadonly(vid, false, false)
+		}, true, false},
+		{"can delete", func(store *storage.Store, _ *storage.Volume) error {
+			return store.MarkVolumeReadonly(vid, true, false)
+		}, false, true},
+		{"unavailable", func(_ *storage.Store, v *storage.Volume) error {
+			return os.WriteFile(v.FileName(".unavailable"), []byte("unverified"), 0644)
+		}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idxDir := t.TempDir()
+			targetStore := newVolumeCopyTestStoreOnDisks(t, idxDir, t.TempDir())
+			if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+				needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+				t.Fatalf("add target volume: %v", err)
+			}
+			written := &needle.Needle{Id: 11, Cookie: 0x3344, Data: []byte("replica"), Checksum: needle.NewCRC([]byte("replica"))}
+			if _, err := targetStore.WriteVolumeNeedle(vid, written, true, false); err != nil {
+				t.Fatalf("write to the replica: %v", err)
+			}
+			if tc.mark != nil {
+				if err := tc.mark(targetStore, targetStore.GetVolume(vid)); err != nil {
+					t.Fatalf("mark the replica: %v", err)
+				}
+			}
+
+			if err := os.MkdirAll(filepath.Join(idxDir, "copying"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(idxDir, 0555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(idxDir, 0755) })
+			err := copyVolume(targetStore, vid, port)
+			if err == nil || !strings.Contains(err.Error(), "failed to delete existing volume") {
+				t.Fatalf("a replica that cannot be deleted must refuse the copy, got: %v", err)
+			}
+
+			v := targetStore.GetVolume(vid)
+			if v == nil {
+				t.Fatal("the replica must stay mounted")
+			}
+			_, noWriteOrDelete, noWriteCanDelete, _ := v.ReadOnlyReasons()
+			if noWriteOrDelete != tc.noWriteOrDelete || noWriteCanDelete != tc.noWriteCanDelete {
+				t.Errorf("noWriteOrDelete = %v, noWriteCanDelete = %v", noWriteOrDelete, noWriteCanDelete)
+			}
+			var announcedReadOnly bool
+			for len(targetStore.NewVolumesChan) > 0 {
+				announcedReadOnly = (<-targetStore.NewVolumesChan).ReadOnly
+			}
+			if want := tc.noWriteOrDelete || tc.noWriteCanDelete; announcedReadOnly != want {
+				t.Errorf("announced as read-only = %v, want %v", announcedReadOnly, want)
+			}
+			read := &needle.Needle{Id: 11, Cookie: 0x3344}
+			_, err = targetStore.ReadVolumeNeedle(vid, read, nil, nil)
+			if tc.name == "unavailable" {
+				if err == nil {
+					t.Error("the unavailable replica served a read")
+				}
+			} else if err != nil || string(read.Data) != "replica" {
+				t.Errorf("read %q from the replica: %v", read.Data, err)
+			}
+			for _, dir := range []string{targetStore.Locations[0].Directory, idxDir} {
+				backups, err := filepath.Glob(filepath.Join(dir, "copying", "replaced_*"))
+				if err != nil || len(backups) != 0 {
+					t.Errorf("backups left in %s: %v, %v", dir, backups, err)
+				}
+			}
+			if reserved := targetStore.Locations[0].ReservedSpace.Load(); reserved != 0 {
+				t.Errorf("%d bytes still reserved after the copy", reserved)
+			}
+		})
+	}
+}
+
+// serveEmptyVolume serves a new volume to copy from and returns the port.
+func serveEmptyVolume(t *testing.T, vid needle.VolumeId) int {
+	t.Helper()
 	sourceStore := newVolumeCopyTestStore(t, t.TempDir())
 	if err := sourceStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
 		needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
 		t.Fatalf("add source volume: %v", err)
 	}
-	source := &volumeCopyStatusServer{delegate: &VolumeServer{store: sourceStore}}
-	port := serveGrpc(t, func(server *grpc.Server) {
-		volume_server_pb.RegisterVolumeServerServer(server, source)
+	return serveGrpc(t, func(server *grpc.Server) {
+		volume_server_pb.RegisterVolumeServerServer(server, &volumeCopyStatusServer{delegate: &VolumeServer{store: sourceStore}})
 	})
+}
 
-	dataDir, idxDir := t.TempDir(), t.TempDir()
-	targetStore := storage.NewStore(
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		"127.0.0.1", 0, 0, "", "test-store",
-		[]string{dataDir}, []int32{10}, []util.MinFreeSpace{{}},
-		idxDir, storage.NeedleMapInMemory,
-		[]types.DiskType{types.HardDriveType}, [][]string{nil},
-		0, stats.DefaultDiskIOProbeConfig(),
-	)
-	targetStore.Locations[0].AvailableSpace.Store(^uint64(0))
-	t.Cleanup(targetStore.Close)
-	if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
-		needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
-		t.Fatalf("add target volume: %v", err)
-	}
-	written := &needle.Needle{Id: 11, Cookie: 0x3344, Data: []byte("replica"), Checksum: needle.NewCRC([]byte("replica"))}
-	if _, err := targetStore.WriteVolumeNeedle(vid, written, true, false); err != nil {
-		t.Fatalf("write to the replica: %v", err)
-	}
-
-	if err := os.MkdirAll(filepath.Join(idxDir, "copying"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(idxDir, 0555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(idxDir, 0755) })
+func copyVolume(targetStore *storage.Store, vid needle.VolumeId, port int) error {
 	target := &VolumeServer{
 		store:                         targetStore,
 		grpcDialOption:                grpc.WithTransportCredentials(insecure.NewCredentials()),
 		AllowUntrustedRemoteEndpoints: true,
 	}
-	err := target.VolumeCopy(&volume_server_pb.VolumeCopyRequest{
+	return target.VolumeCopy(&volume_server_pb.VolumeCopyRequest{
 		VolumeId:       uint32(vid),
 		SourceDataNode: fmt.Sprintf("127.0.0.1:%d.%d", port-10000, port),
 	}, &fakeVolumeCopyStream{})
-	if err == nil || !strings.Contains(err.Error(), "failed to delete existing volume") {
-		t.Fatalf("a replica that cannot be deleted must refuse the copy, got: %v", err)
-	}
+}
 
-	read := &needle.Needle{Id: 11, Cookie: 0x3344}
-	if _, err := targetStore.ReadVolumeNeedle(vid, read, nil, nil); err != nil {
-		t.Fatalf("read from the replica: %v", err)
+// The marker belongs to the files it was written for, not to the copy that
+// replaces them.
+func TestVolumeCopyDropsUnavailableMarkerOfUnmountedReplica(t *testing.T) {
+	const vid = needle.VolumeId(48)
+	targetStore := newVolumeCopyTestStore(t, t.TempDir())
+	marker := storage.VolumeFileName(targetStore.Locations[0].Directory, "", int(vid)) + ".unavailable"
+	if err := os.WriteFile(marker, []byte("unverified"), 0644); err != nil {
+		t.Fatal(err)
 	}
-	if string(read.Data) != "replica" {
-		t.Errorf("read %q from the replica", read.Data)
+	if err := copyVolume(targetStore, vid, serveEmptyVolume(t, vid)); err != nil {
+		t.Fatalf("VolumeCopy: %v", err)
 	}
-	for _, dir := range []string{dataDir, idxDir} {
-		backups, err := filepath.Glob(filepath.Join(dir, "copying", "replaced_*"))
-		if err != nil || len(backups) != 0 {
-			t.Errorf("backups left in %s: %v, %v", dir, backups, err)
-		}
-	}
-	if reserved := targetStore.Locations[0].ReservedSpace.Load(); reserved != 0 {
-		t.Errorf("%d bytes still reserved after the copy", reserved)
+	if err := targetStore.GetVolume(vid).UnavailableError(); err != nil {
+		t.Fatalf("the copy took over the marker: %v", err)
 	}
 }
 
