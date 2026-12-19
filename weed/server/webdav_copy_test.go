@@ -167,3 +167,47 @@ func TestWebDavCopyCreateConditions(t *testing.T) {
 		})
 	}
 }
+
+// swappedSourceFiler has a file take the place of the collection src from its
+// swapAt-th lookup on
+type swappedSourceFiler struct {
+	copyFiler
+	swapAt  int32
+	lookups atomic.Int32
+}
+
+func (f *swappedSourceFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if (req.Name == "src" || req.Name == "" && req.Directory == "/buckets/b/src") && f.lookups.Add(1) >= f.swapAt {
+		req = &filer_pb.LookupDirectoryEntryRequest{Directory: "/buckets/b", Name: "src.bin"}
+	}
+	return f.copyFiler.LookupDirectoryEntry(ctx, req)
+}
+
+func (f *swappedSourceFiler) DeleteEntry(ctx context.Context, req *filer_pb.DeleteEntryRequest) (*filer_pb.DeleteEntryResponse, error) {
+	resp, err := f.copyFiler.DeleteEntry(ctx, req)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.entries, req.Directory+"/"+req.Name)
+	return resp, err
+}
+
+// A source that stops being a collection during the request is copied as a
+// file: the destination file is only removed to make way for a collection.
+func TestWebDavCopySourceSwappedKeepsDestination(t *testing.T) {
+	outcomes := map[int]bool{}
+	for swapAt := int32(1); swapAt <= 12; swapAt++ {
+		t.Run(strconv.Itoa(int(swapAt)), func(t *testing.T) {
+			fs, fake := newCopyFS(t)
+			fake.entries["/buckets/b/src"] = &filer_pb.Entry{Name: "src", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
+			fs.option.Filer = startFakeWebDavFiler(t, &swappedSourceFiler{copyFiler: copyFiler{fake}, swapAt: swapAt})
+			serveDav(davHandler(fs), "COPY", "/buckets/b/src", map[string]string{"Destination": "http://x/buckets/b/keep.txt"})
+			deletes, _, creates := fake.counts()
+			assert.Equal(t, creates, deletes)
+			for _, create := range fake.creates {
+				assert.True(t, create.Entry.IsDirectory)
+			}
+			outcomes[deletes] = true
+		})
+	}
+	assert.Len(t, outcomes, 2, "the swaps must land on both sides of the copy's own look at the source")
+}

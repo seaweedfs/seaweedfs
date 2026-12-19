@@ -142,6 +142,8 @@ type putOutcome struct {
 	copying bool
 	// noOverwrite is a COPY's "Overwrite: F", which binds the create at Close
 	noOverwrite bool
+	// sourceIsDir is what the COPY last found its source to be
+	sourceIsDir bool
 }
 
 // putBody records in its outcome a request body that ended early
@@ -231,7 +233,7 @@ type copyMoveGuardHandler struct {
 // target in one transaction, so the delete is skipped here; a file vs.
 // collection clash cannot merge in place and moves the target aside, which
 // the refused rename then restores. A file COPY replaces a file at Close, so
-// only a collection is removed before it.
+// the delete before a COPY only runs when either side is a collection.
 type deferredDeleteFS struct {
 	webdav.FileSystem
 	dst string
@@ -239,11 +241,14 @@ type deferredDeleteFS struct {
 
 func (f deferredDeleteFS) RemoveAll(ctx context.Context, name string) error {
 	if strings.TrimRight(name, "/") == strings.TrimRight(f.dst, "/") {
-		if outcome, ok := ctx.Value(putOutcomeKey{}).(*putOutcome); !ok || !outcome.copying {
+		outcome, ok := ctx.Value(putOutcomeKey{}).(*putOutcome)
+		if !ok || !outcome.copying {
 			return nil
 		}
-		if fi, err := f.FileSystem.Stat(ctx, name); err != nil || !fi.IsDir() {
-			return err
+		if !outcome.sourceIsDir {
+			if fi, err := f.FileSystem.Stat(ctx, name); err != nil || !fi.IsDir() {
+				return err
+			}
 		}
 	}
 	return f.FileSystem.RemoveAll(ctx, name)
@@ -333,8 +338,8 @@ func nonEmptyDir(ctx context.Context, fs webdav.FileSystem, name string) (bool, 
 	return len(entries) > 0, err
 }
 
-// moveHandler runs an overwriting MOVE, or a file COPY, against
-// deferredDeleteFS, so the target survives a refused or failed one.
+// moveHandler runs an overwriting MOVE or COPY against deferredDeleteFS, so
+// the target survives a refused or failed one.
 func (h copyMoveGuardHandler) moveHandler(r *http.Request) http.Handler {
 	next, ok := h.next.(*webdav.Handler)
 	if !ok || r.Header.Get("Overwrite") == "F" {
@@ -553,9 +558,7 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				copying:     true,
 				noOverwrite: r.Header.Get("Overwrite") == "F",
 			}))
-			if !fi.IsDir() {
-				next = h.moveHandler(r)
-			}
+			next = h.moveHandler(r)
 		}
 	}
 	next.ServeHTTP(w, r)
@@ -1601,7 +1604,11 @@ func (f *WebDavFile) Stat() (os.FileInfo, error) {
 		// what Close stores, whether or not the file it replaces is still there
 		return toFileInfo(util.FullPath(f.name), f.entry), nil
 	}
-	return f.fs.stat(f.requestContext(), f.name)
+	fi, err := f.fs.stat(f.requestContext(), f.name)
+	if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok && err == nil {
+		outcome.sourceIsDir = fi.IsDir()
+	}
+	return fi, err
 }
 
 // the context of the request that opened the file, or a bare one for files
