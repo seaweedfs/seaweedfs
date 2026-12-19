@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -521,6 +522,47 @@ func TestVolumeCopyRefusesMarksAndWritesUntilItsReplyIsSent(t *testing.T) {
 		}
 		if err := mark(); err != nil {
 			t.Errorf("%s: mark after the copy: %v", tc.name, err)
+		}
+	}
+}
+
+// A mark that was not persisted is not in the files a failed copy puts back, so
+// a write could slip in between the mount and the mark.
+func TestVolumeCopyPutsReadOnlyReplicaBackWithoutTakingAWrite(t *testing.T) {
+	const vid = needle.VolumeId(57)
+	port := serveEmptyVolume(t, vid)
+	callerLeft := errors.New("caller left")
+	for range 20 {
+		targetStore := newVolumeCopyTestStore(t, t.TempDir())
+		if err := targetStore.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+			needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+			t.Fatalf("add target volume: %v", err)
+		}
+		if err := targetStore.MarkVolumeReadonly(vid, false, false); err != nil {
+			t.Fatalf("mark the replica: %v", err)
+		}
+
+		var copyDone, accepted atomic.Bool
+		var writer sync.WaitGroup
+		writer.Go(func() {
+			for !copyDone.Load() {
+				written := &needle.Needle{Id: 11, Cookie: 0x3344, Data: []byte("late"), Checksum: needle.NewCRC([]byte("late"))}
+				if _, err := targetStore.WriteVolumeNeedle(vid, written, true, false); err == nil {
+					accepted.Store(true)
+				}
+			}
+		})
+		err := copyVolume(targetStore, vid, port, &fakeVolumeCopyStream{onSend: func() error { return callerLeft }})
+		copyDone.Store(true)
+		writer.Wait()
+		if !errors.Is(err, callerLeft) {
+			t.Fatalf("copy: %v, want %v", err, callerLeft)
+		}
+		if targetStore.GetVolume(vid) == nil {
+			t.Fatal("the replica must be mounted again")
+		}
+		if accepted.Load() {
+			t.Fatal("a read-only replica took a write while a failed copy put it back")
 		}
 	}
 }

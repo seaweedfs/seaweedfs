@@ -737,6 +737,15 @@ func (v *Volume) StopWrites() (noWriteOrDelete, noWriteCanDelete, unavailable bo
 	return v.noWriteOrDelete || v.ioUnavailable, v.noWriteCanDelete, v.ioUnavailable, v.ioUnavailableError
 }
 
+// RestoreMarks sets the marks StopWrites returned on the volume mounted again.
+// A mark its files already hold stays.
+func (v *Volume) RestoreMarks(noWriteOrDelete, noWriteCanDelete bool) {
+	v.noWriteLock.Lock()
+	v.noWriteOrDelete = v.noWriteOrDelete || noWriteOrDelete
+	v.noWriteCanDelete = v.noWriteCanDelete || noWriteCanDelete
+	v.noWriteLock.Unlock()
+}
+
 func (v *Volume) ResumeWrites() {
 	v.noWriteLock.Lock()
 	v.writesStopped = false
