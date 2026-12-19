@@ -149,23 +149,7 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	createReq := &s3tables.CreateViewRequest{
-		TableBucketARN: bucketARN,
-		Namespace:      namespace,
-		Name:           req.Name,
-		Metadata: &s3tables.TableMetadata{
-			Iceberg:      &s3tables.IcebergMetadata{TableUUID: metadata.ViewUUID().String()},
-			FullMetadata: metadataBytes,
-		},
-		MetadataLocation: metadataLocation,
-		MetadataVersion:  1,
-	}
-	var createResp s3tables.CreateViewResponse
-	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(r.Context()), mgrClient, "CreateView", createReq, &createResp, identityName)
-	})
-	if err != nil {
+	writeCreateError := func(err error) {
 		if isViewAlreadyExists(err) {
 			writeError(w, http.StatusConflict, "AlreadyExistsException", err.Error())
 			return
@@ -177,11 +161,59 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 		}
 		glog.V(1).Infof("Iceberg: CreateView error: %v", err)
 		writeManagerError(w, err)
+	}
+
+	createReq := &s3tables.CreateViewRequest{
+		TableBucketARN: bucketARN,
+		Namespace:      namespace,
+		Name:           req.Name,
+		Metadata: &s3tables.TableMetadata{
+			Iceberg:      &s3tables.IcebergMetadata{TableUUID: metadata.ViewUUID().String()},
+			FullMetadata: metadataBytes,
+		},
+		MetadataLocation: metadataLocation,
+		MetadataVersion:  1,
+	}
+	// Nothing is written for a caller who may not create the view.
+	if err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		return s.tablesManager.AuthorizeCreateView(r.Context(), s3tables.NewManagerClient(client), createReq, identityName)
+	}); err != nil {
+		writeCreateError(err)
+		return
+	}
+
+	// As for tables, the file is written before the catalog names it, so a
+	// registered view always has its metadata file.
+	metadataFileName, metadataLocation, stageToken, err := s.stageOwnedMetadata(r.Context(), metadataBucket, metadataPath, location, metadataFileName, metadataBytes)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save view metadata file: "+err.Error())
+		return
+	}
+	createReq.MetadataLocation = metadataLocation
+	discardStaged := func() {
+		s.discardStagedMetadata(r.Context(), metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
+		if cleanupErr := s.cleanupStaleTableLocation(r.Context(), metadataBucket, metadataPath, nil); cleanupErr != nil {
+			glog.V(1).Infof("Iceberg: CreateView cleanup %s: %v", metadataPath, cleanupErr)
+		}
+	}
+
+	var createResp s3tables.CreateViewResponse
+	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		mgrClient := s3tables.NewManagerClient(client)
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(r.Context()), mgrClient, "CreateView", createReq, &createResp, identityName)
+	})
+	if err != nil {
+		// After any other failure a record may still name the file.
+		if registrationRefused(err) {
+			discardStaged()
+		}
+		writeCreateError(err)
 		return
 	}
 
 	if createResp.MetadataLocation != metadataLocation {
 		// Another create registered the name first; answer with its view.
+		discardStaged()
 		existsResp, existsErr := s.getView(r, namespace, req.Name)
 		if existsErr != nil {
 			writeError(w, http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("View already exists: %s", req.Name))
@@ -193,18 +225,6 @@ func (s *Server) handleCreateView(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeLoadResult(w, http.StatusOK, result)
-		return
-	}
-
-	// Persist the metadata file only after the catalog registers the view, so a
-	// missing namespace or name collision fails before any bytes hit storage.
-	if err := s.saveMetadataFile(r.Context(), metadataBucket, metadataPath, metadataFileName, metadataBytes, false); err != nil {
-		// Roll back the registered view so it doesn't linger pointing at metadata
-		// that was never written.
-		if dropErr := s.dropView(r, namespace, req.Name, ""); dropErr != nil {
-			glog.V(1).Infof("Iceberg: failed to roll back view %s.%s after metadata write error: %v", flattenNamespacePath(namespace), req.Name, dropErr)
-		}
-		writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save view metadata file: "+err.Error())
 		return
 	}
 
