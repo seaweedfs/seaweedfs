@@ -6393,11 +6393,16 @@ fn keep_existing_replica(
     let mut unrestored = Vec::new();
     for (link, path) in links {
         // A file still there is the one the link was made from.
-        let put_back = if std::path::Path::new(path).exists() {
-            std::fs::remove_file(link)
-        } else if !unrestored.is_empty() {
+        let in_place = std::path::Path::new(path).exists();
+        if !unrestored.is_empty() && !is_local_vif(link, path) {
+            if in_place && let Err(e) = std::fs::remove_file(path) {
+                tracing::warn!("take {} off, its volume is incomplete: {}", path, e);
+            }
             unrestored.push(link.as_str());
             continue;
+        }
+        let put_back = if in_place {
+            std::fs::remove_file(link)
         } else {
             std::fs::rename(link, path)
         };
@@ -6417,15 +6422,25 @@ fn keep_existing_replica(
     }
 }
 
-/// Files that limit how a replica may be used go back before its data. Without
-/// its `.vif` or `.unavailable`, the data would load with other access at the
-/// next start, so it stays away when one of them does.
+/// The next start finds a volume by its `.dat`, or by a `.vif` that names remote
+/// files, so those go back last. They stay away when another file does, or the
+/// volume would load without it.
 fn restore_rank(path: &str) -> usize {
-    let order = [".note", ".unavailable", ".vif", ".dat"];
-    order
-        .iter()
-        .position(|ext| path.ends_with(ext))
-        .unwrap_or(order.len())
+    match std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+    {
+        Some("note" | "unavailable") => 0,
+        Some("vif") => 2,
+        Some("dat") => 3,
+        _ => 1,
+    }
+}
+
+/// Whether `backup` is of a `.vif` without remote files. No volume loads from
+/// that alone, and an EC volume may share it.
+fn is_local_vif(backup: &str, path: &str) -> bool {
+    path.ends_with(".vif") && !crate::storage::disk_location::vif_references_remote_file(backup)
 }
 
 fn with_unrestored_files(err: Status, backups: &[&str]) -> Status {
@@ -6456,10 +6471,10 @@ fn link_replaced_volume_files(
 ) -> std::io::Result<()> {
     let mut paths = vec![
         vol.file_name(".unavailable"),
-        vol.file_name(".vif"),
-        vol.file_name(".dat"),
         vol.file_name(".idx"),
         format!("{}.idx", vol.data_file_name()),
+        vol.file_name(".vif"),
+        vol.file_name(".dat"),
     ];
     paths.dedup();
     for path in paths {
@@ -6723,21 +6738,28 @@ impl CopyDestination {
         Ok(())
     }
 
-    /// Put displaced files back after a failed copy. A leftover at the
-    /// basename is a surviving partial of this copy — it comes off first so
-    /// the restored set stays one generation. The backup is kept whenever it
-    /// cannot go back: an existing path does not mean the copy's write
-    /// succeeded, and dropping the old file under it would mix generations
-    /// into a corrupt replica. Those stay in `displaced_files`, with the later
-    /// ones of the same volume.
+    /// Put displaced files back after a failed copy. Leftovers at the basenames
+    /// are surviving partials of this copy, so they come off first and the
+    /// restored set stays one generation. Once a file of a volume cannot go
+    /// back, the rest stay in `displaced_files` too, or the next start would
+    /// load the volume without it.
     fn restore_displaced_files(&mut self) {
         self.displaced_files
             .sort_by_key(|(_, base)| restore_rank(base));
+        // An .idx in a separate directory does not tell which disk its volume
+        // is on, so there a failure counts for all of them.
+        let separate_index = self.data_base_name != self.idx_base_name;
+        let volume_of = |base: &str| {
+            let path = std::path::Path::new(base).with_extension("");
+            match path.file_name() {
+                Some(name) if separate_index => std::path::PathBuf::from(name),
+                _ => path,
+            }
+        };
         let mut incomplete = std::collections::HashSet::new();
-        self.displaced_files.retain(|(backup, base)| {
-            let volume = std::path::Path::new(base).with_extension("");
-            if std::path::Path::new(base).exists()
-                && let Err(e) = std::fs::remove_file(base)
+        for (backup, base) in &self.displaced_files {
+            if let Err(e) = std::fs::remove_file(base)
+                && e.kind() != std::io::ErrorKind::NotFound
             {
                 tracing::warn!(
                     "restore displaced file {}: cannot remove leftover {}: {}",
@@ -6745,15 +6767,16 @@ impl CopyDestination {
                     base,
                     e
                 );
-                incomplete.insert(volume);
-                return true;
+                incomplete.insert(volume_of(base));
             }
-            if incomplete.contains(&volume) {
+        }
+        self.displaced_files.retain(|(backup, base)| {
+            if incomplete.contains(&volume_of(base)) && !is_local_vif(backup, base) {
                 return true;
             }
             if let Err(e) = std::fs::rename(backup, base) {
                 tracing::warn!("restore displaced file {}: {}", backup, e);
-                incomplete.insert(volume);
+                incomplete.insert(volume_of(base));
                 return true;
             }
             false
@@ -13926,6 +13949,9 @@ mod tests {
             let deleted = delete_replica_keep_remote(&mut store, vid);
             if only_marks {
                 std::fs::remove_file(copying.join("replaced_1.unavailable")).unwrap();
+                // A delete can fail to take the .dat as well.
+                let dat = data_tmp.path().join("1.dat");
+                std::fs::hard_link(copying.join("replaced_1.dat"), dat).unwrap();
             } else {
                 set_mode(&copying, 0o555);
             }
@@ -13941,6 +13967,7 @@ mod tests {
             deleted.expect_err("the .idx cannot be removed");
             assert!(err.message().contains("replaced_1.dat"), "{err:?}");
             assert!(!data_tmp.path().join("1.dat").exists());
+            assert!(copying.join("replaced_1.dat").exists());
             assert!(store.find_volume(vid).is_none());
         }
     }
@@ -14019,20 +14046,22 @@ mod tests {
             let store = service.state.store.read().unwrap();
             assert_eq!(store.find_volume(vid).is_some(), refused);
             let idx_backups = sorted_dir_names(idx_copying.to_str().unwrap());
+            let dat_backups = sorted_dir_names(data_copying.to_str().unwrap());
             if refused {
                 assert!(idx_backups.is_empty(), "{idx_backups:?}");
+                assert_eq!(dat_backups, ["replaced_1.dat"]);
             } else {
                 assert_eq!(idx_backups, ["replaced_1.idx"]);
-                assert!(err.message().contains("replaced_1.idx"), "{err:?}");
+                assert_eq!(dat_backups, ["replaced_1.dat", "replaced_1.dat.1"]);
+                for backup in ["replaced_1.idx", "replaced_1.dat.1"] {
+                    assert!(err.message().contains(backup), "{err:?}");
+                }
+                assert!(!data_tmp.path().join("1.dat").exists());
                 assert_eq!(
-                    std::fs::read(data_tmp.path().join("1.dat")).unwrap(),
+                    std::fs::read(data_copying.join("replaced_1.dat.1")).unwrap(),
                     replica_dat
                 );
             }
-            assert_eq!(
-                sorted_dir_names(data_copying.to_str().unwrap()),
-                ["replaced_1.dat"]
-            );
             assert_eq!(
                 std::fs::read(data_copying.join("replaced_1.dat")).unwrap(),
                 b"earlier"
@@ -14042,11 +14071,11 @@ mod tests {
 
     // A replica with a file missing must not be mounted: the next copy would
     // take the rest for a replica. The error names the files that were kept.
-    // The .vif holds the read-only mark, so the .dat waits for it: the next
-    // start would load it as writable.
+    // The .dat waits for the others: the next start would load it without its
+    // index, or as writable without the .vif.
     #[tokio::test]
     async fn test_replica_with_unrestored_file_stays_unmounted() {
-        for stuck in [".idx", ".vif"] {
+        for stuck in [".idx", ".vif", ".dat"] {
             check_replica_with_unrestored_file(stuck);
         }
     }
@@ -14097,10 +14126,10 @@ mod tests {
             .join(format!("replaced_1{stuck}"));
         assert!(err.message().contains(kept.to_str().unwrap()), "{err:?}");
         assert!(kept.exists());
-        assert_eq!(
-            std::path::Path::new(&format!("{base}.dat")).exists(),
-            stuck == ".idx"
-        );
+        for ext in [".idx", ".dat"] {
+            let path = format!("{base}{ext}");
+            assert!(!std::path::Path::new(&path).is_file(), "{path}, {stuck}");
+        }
         assert!(!is_mounted());
 
         std::fs::remove_dir(format!("{base}{stuck}")).unwrap();

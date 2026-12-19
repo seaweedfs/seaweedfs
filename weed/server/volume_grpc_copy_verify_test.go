@@ -448,14 +448,17 @@ func TestVolumeCopyKeepsBackupsWhenDeletingTheCopyFails(t *testing.T) {
 		return errors.Join(errors.New("caller left"), os.Chmod(idxDir, 0555))
 	}})
 	idxBackup := filepath.Join(idxDir, "copying", "replaced_50.idx")
-	if err == nil || !strings.Contains(err.Error(), "caller left") || !strings.Contains(err.Error(), idxBackup) {
-		t.Fatalf("the error must name the file that could not go back, got: %v", err)
+	datBackup := earlier + ".1"
+	for _, want := range []string{"caller left", idxBackup, datBackup} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("the error must name %q, got: %v", want, err)
+		}
 	}
 	if targetStore.GetVolume(vid) != nil {
 		t.Error("the broken copy is still mounted")
 	}
-	if readFile(filepath.Join(dataDir, "50.dat")) != dat {
-		t.Error("the replica's .dat did not go back")
+	if readFile(datBackup) != dat {
+		t.Error("the backup of the replica's .dat changed")
 	}
 	if readFile(idxBackup) != idx {
 		t.Error("the backup of the replica's .idx changed")
@@ -465,6 +468,12 @@ func TestVolumeCopyKeepsBackupsWhenDeletingTheCopyFails(t *testing.T) {
 	}
 	if reserved := targetStore.Locations[0].ReservedSpace.Load(); reserved != 0 {
 		t.Errorf("%d bytes still reserved after the copy", reserved)
+	}
+	if err := os.Chmod(idxDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if newVolumeCopyTestStoreOnDisks(t, idxDir, dataDir).GetVolume(vid) != nil {
+		t.Error("a restart loads the replica without its index")
 	}
 }
 

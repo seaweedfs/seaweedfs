@@ -29,6 +29,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/idx"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/storage/volume_info"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -573,10 +574,10 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		var backupComplete bool
 		replacedLinks, backupComplete = linkReplacedVolumeFiles(
 			replaced.FileName(".unavailable"),
-			replaced.DataFileName()+".vif",
-			replaced.DataFileName()+".dat",
 			replaced.IndexFileName()+".idx",
 			replaced.DataFileName()+".idx",
+			replaced.DataFileName()+".vif",
+			replaced.DataFileName()+".dat",
 		)
 		releaseCompaction()
 		if !backupComplete {
@@ -620,10 +621,10 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 		replacedLinks, backupComplete = linkReplacedVolumeFiles(
 			dataBaseFileName+".note",
 			dataBaseFileName+".unavailable",
-			vifFileName,
-			datFileName,
 			idxFileName,
 			dataBaseFileName+".idx",
+			vifFileName,
+			datFileName,
 		)
 		if !backupComplete {
 			err = fmt.Errorf("preserve files of existing volume %d for rollback", req.VolumeId)
@@ -727,8 +728,8 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 // the inodes survive the replacement's delete and a failed swap can put the
 // previous replica's files back. The loader never scans copying/. A repeated
 // path links once: data and index can share a directory and so a basename.
-// Files that limit how the volume may be used come before its data, since
-// restoreReplacedVolumeFiles puts them back in this order.
+// The .vif and the .dat come last, since restoreReplacedVolumeFiles puts the
+// files back in this order and the next start finds the volume by those two.
 // It reports false when a file that exists could not be preserved — deleting
 // the replica then would leave nothing to roll back to.
 func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete bool) {
@@ -771,37 +772,62 @@ func linkReplacedVolumeFiles(baseFileNames ...string) (links []string, complete 
 }
 
 // restoreReplacedVolumeFiles puts linkReplacedVolumeFiles' links back at
-// their base names after a failed swap. A leftover at the basename is a
-// surviving partial of the copy — it comes off first so the restored set
-// stays one generation. The link is kept whenever it cannot go back: an
-// existing path does not mean the copy's write succeeded. The ones after it
-// stay too: without its .vif or .unavailable, the data would load with other
-// access at the next start. Those links are returned.
+// their base names after a failed swap. Leftovers at the base names are
+// surviving partials of the copy, so they come off first and the restored set
+// stays one generation. Once a file cannot go back, the rest stay away too, or
+// the next start would load the volume without it. Those links are returned.
 func restoreReplacedVolumeFiles(links []string) (unrestored []string) {
+	incomplete := false
 	for _, link := range links {
 		base := replacedBaseOf(link)
-		if baseInfo, err := os.Stat(base); err == nil {
-			// A failed delete can leave the linked file itself in place.
-			if linkInfo, linkErr := os.Stat(link); linkErr == nil && os.SameFile(baseInfo, linkInfo) {
-				os.Remove(link)
-				continue
-			}
-			if rmErr := os.Remove(base); rmErr != nil {
-				glog.Warningf("restore replaced file %s: cannot remove leftover %s: %v", link, base, rmErr)
-				unrestored = append(unrestored, link)
-				continue
-			}
+		if isSameFile(link, base) {
+			continue
 		}
-		if len(unrestored) > 0 {
+		if err := os.Remove(base); err != nil && !os.IsNotExist(err) {
+			glog.Warningf("restore replaced file %s: cannot remove leftover %s: %v", link, base, err)
+			incomplete = true
+		}
+	}
+	for _, link := range links {
+		base := replacedBaseOf(link)
+		// A failed delete can leave the linked file itself in place.
+		inPlace := isSameFile(link, base)
+		if incomplete && !isLocalVif(link, base) {
+			if inPlace {
+				if err := os.Remove(base); err != nil {
+					glog.Warningf("take %s off, its volume is incomplete: %v", base, err)
+				}
+			}
 			unrestored = append(unrestored, link)
+			continue
+		}
+		if inPlace {
+			os.Remove(link)
 			continue
 		}
 		if err := os.Rename(link, base); err != nil {
 			glog.Warningf("restore replaced file %s: %v", link, err)
 			unrestored = append(unrestored, link)
+			incomplete = true
 		}
 	}
 	return unrestored
+}
+
+func isSameFile(a, b string) bool {
+	aInfo, aErr := os.Stat(a)
+	bInfo, bErr := os.Stat(b)
+	return aErr == nil && bErr == nil && os.SameFile(aInfo, bInfo)
+}
+
+// isLocalVif reports whether link backs up a .vif without remote files. No
+// volume loads from that alone, and an EC volume may share it.
+func isLocalVif(link, base string) bool {
+	if filepath.Ext(base) != ".vif" {
+		return false
+	}
+	_, hasRemoteFile, _, _ := volume_info.MaybeLoadVolumeInfo(link)
+	return !hasRemoteFile
 }
 
 // replacedBaseOf is the file a replaced_<name> or replaced_<name>.<n> link

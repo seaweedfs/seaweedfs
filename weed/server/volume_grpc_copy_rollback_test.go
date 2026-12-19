@@ -223,3 +223,58 @@ func TestRestoreReplacedVolumeFilesReportsUnrestoredFile(t *testing.T) {
 		t.Fatalf("the backup must stay: %q, %v", got, err)
 	}
 }
+
+// The next start finds a volume by its .idx or .vif and loads its .dat or
+// remote files. With a file missing it must not, even if a failed delete left
+// the others in place.
+func TestRestoreReplacedVolumeFilesKeepsAnIncompleteVolumeOffline(t *testing.T) {
+	for _, tc := range []struct {
+		name, stuck, vif string
+		vifStays         bool
+	}{
+		{"mark", ".unavailable", "{}", true},
+		{"data", ".dat", "{}", true},
+		{"mark of a tiered volume", ".unavailable", `{"files":[{"backendType":"s3"}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := filepath.Join(t.TempDir(), "1")
+			var names []string
+			content := map[string]string{".unavailable": "mark", ".idx": "index", ".vif": tc.vif, ".dat": "data"}
+			for _, ext := range []string{".unavailable", ".idx", ".vif", ".dat"} {
+				if err := os.WriteFile(base+ext, []byte(content[ext]), 0644); err != nil {
+					t.Fatal(err)
+				}
+				names = append(names, base+ext)
+			}
+			links, complete := linkReplacedVolumeFiles(names...)
+			if !complete || len(links) != len(names) {
+				t.Fatalf("link setup failed: links=%v complete=%v", links, complete)
+			}
+			// a directory with a file in it cannot be removed as a leftover
+			if err := os.Remove(base + tc.stuck); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(base+tc.stuck, "x"), 0755); err != nil {
+				t.Fatal(err)
+			}
+
+			unrestored := restoreReplacedVolumeFiles(links)
+			for i, link := range links {
+				ext := filepath.Ext(names[i])
+				stays := ext == ".vif" && tc.vifStays
+				if slices.Contains(unrestored, link) == stays {
+					t.Errorf("unrestored = %v, has %s: %v", unrestored, link, !stays)
+				}
+				kept := link
+				if stays {
+					kept = names[i]
+				} else if info, err := os.Stat(names[i]); err == nil && !info.IsDir() {
+					t.Errorf("%s is still in place", names[i])
+				}
+				if got, err := os.ReadFile(kept); err != nil || string(got) != content[ext] {
+					t.Errorf("%s = %q, %v", kept, got, err)
+				}
+			}
+		})
+	}
+}
