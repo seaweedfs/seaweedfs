@@ -21,10 +21,10 @@ use crate::storage::erasure_coding::ec_shard::{ShardId, shard_id_try_from};
 use crate::storage::erasure_coding::ecj_merge::EcjIdDecoder;
 use crate::storage::needle::needle::{self, Needle};
 use crate::storage::types::*;
-use crate::storage::volume::{TailPosition, TailSearch};
 use crate::storage::volume::{
     PREALLOCATE_SUPPORTED, VolumeSpec, allocated_file_size, preallocate_file,
 };
+use crate::storage::volume::{TailPosition, TailSearch, VolumeError};
 
 use super::grpc_client::{
     GrpcDialOptions, VolumeServerGrpcClient, connect_channel, connect_channel_guarded,
@@ -3230,8 +3230,9 @@ impl VolumeServer for VolumeGrpcService {
                     pass
                 });
 
-                let sent_any = match pass {
-                    Ok(TailPass::Scanned { sent_any }) => sent_any,
+                let (sent_any, caught_up) = match pass {
+                    Ok(TailPass::Scanned { sent_any }) => (sent_any, !sent_any),
+                    Ok(TailPass::Swapping) => (false, false),
                     Ok(TailPass::VolumeGone) => break,
                     Ok(TailPass::ClientGone) => return,
                     Ok(TailPass::Failed(msg)) => {
@@ -3268,12 +3269,12 @@ impl VolumeServer for VolumeGrpcService {
                 if idle_timeout == 0 {
                     continue;
                 }
-                if !sent_any {
+                if caught_up {
                     draining_seconds -= 1;
                     if draining_seconds <= 0 {
                         return; // EOF
                     }
-                } else {
+                } else if sent_any {
                     draining_seconds = idle_timeout as i64;
                 }
             }
@@ -8087,6 +8088,9 @@ enum TailPass {
     ClientGone,
     /// The pass failed: the stream ends with this internal error.
     Failed(String),
+    /// A vacuum is swapping the files. The stream heartbeats and looks again,
+    /// without counting the pass as idle.
+    Swapping,
     /// The pass ended. With nothing sent, the stream heartbeats.
     Scanned { sent_any: bool },
 }
@@ -8122,6 +8126,9 @@ fn tail_pass(
         Ok(Some(plan)) => plan,
         // Caught up: scanning here would re-read the volume every pass.
         Ok(None) => return TailPass::Scanned { sent_any: false },
+        Err(VolumeError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            return TailPass::Swapping;
+        }
         Err(e) => {
             tracing::warn!("fail to locate by appendAtNs {}: {}", since_ns, e);
             return TailPass::Failed(format!("fail to locate by appendAtNs {}: {}", since_ns, e));
@@ -13190,6 +13197,49 @@ mod tests {
             };
             assert!(dest_vol.read_needle(&mut n).is_ok(), "key {id}");
         }
+    }
+
+    // A pass that meets a vacuum's file swap has not looked at any record, so
+    // it must not count towards the idle timeout that ends the tail.
+    #[tokio::test]
+    async fn tail_pass_during_vacuum_swap_is_not_idle() {
+        let vid = VolumeId(5301);
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let state = service.state.clone();
+        let vol = {
+            let mut store = state.store.write().unwrap();
+            store
+                .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            store.find_volume(vid).unwrap().1
+        };
+        let mut n = Needle {
+            id: NeedleId(1),
+            data: b"lacks".to_vec(),
+            data_size: 5,
+            ..Needle::default()
+        };
+        vol.write_needle(&mut n, true, false).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+
+        let (passed, in_window) = std::sync::mpsc::channel();
+        let passed = std::sync::Mutex::new(passed);
+        let (hook_state, hook_tx) = (state.clone(), tx.clone());
+        let _hook = crate::storage::volume::commit_swap_hook::register(vid, move || {
+            let pass = tail_pass(&hook_state, vid, 0, &mut TailPosition::default(), &hook_tx);
+            passed.lock().unwrap().send(pass).unwrap();
+        });
+        vol.compact_by_index(0, 0, |_| true).unwrap();
+        vol.commit_compact().unwrap();
+        assert!(matches!(in_window.try_recv(), Ok(TailPass::Swapping)));
+
+        let after = std::thread::spawn(move || {
+            tail_pass(&state, vid, 0, &mut TailPosition::default(), &tx)
+        });
+        assert!(matches!(
+            after.join().unwrap(),
+            TailPass::Scanned { sent_any: true }
+        ));
     }
 
     // volume_tail_sender streams each needle in 2MB chunks with the header on

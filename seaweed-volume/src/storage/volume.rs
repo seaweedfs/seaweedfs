@@ -5885,7 +5885,8 @@ impl Volume {
     /// moves position to the end of the index. Rows added after position are new
     /// whatever their append time, which is not always in order. A tail without
     /// a position, or whose rows a vacuum has rewritten, starts again from the
-    /// records after since_ns.
+    /// records after since_ns. Fails with WouldBlock while a vacuum swaps the
+    /// files.
     /// Matches Go's SearchTail in volume_backup.go.
     pub(crate) fn search_tail(
         &self,
@@ -5897,8 +5898,16 @@ impl Volume {
         }
         let io = self.io.read().unwrap();
         let Some(nm) = io.nm.as_ref() else {
-            // A vacuum is swapping the files: look again on the next pass.
-            return Ok(None);
+            // The guard on io keeps a vacuum that cleared nm from finishing.
+            return Err(if self.is_compacting() {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "a vacuum is swapping the volume files",
+                )
+                .into()
+            } else {
+                VolumeError::NotInitialized
+            });
         };
         let end = TailPosition {
             rows: nm.index_file_size() / NEEDLE_MAP_ENTRY_SIZE as u64,
