@@ -727,11 +727,11 @@ impl NeedleStreamSource {
 /// therefore only mean the inode was truncated under the plan (an unmount
 /// followed by a `VolumeCopy` of the same id reopens `.dat` with
 /// `truncate(true)`), and the scan fails rather than ending as if the
-/// snapshot had been read. The fields are private so a plan can only come
-/// from `dat_scan_plan`.
+/// snapshot had been read. Most fields are private so a plan can only come
+/// from this module.
 pub(crate) struct DatScanPlan {
     source: NeedleStreamSource,
-    version: Version,
+    pub(crate) version: Version,
     from: u64,
     end: u64,
     /// Records appended up to then are skipped, 0 skips none.

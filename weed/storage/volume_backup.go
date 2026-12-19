@@ -556,6 +556,11 @@ func (v *Volume) SearchTail(sinceNs uint64, position *TailPosition) (scan TailSc
 	return scan, nil
 }
 
+// Version is the version the records of the scan are written in.
+func (scan TailScan) Version() needle.Version {
+	return scan.version
+}
+
 // Visit passes each record of the scan to visit, in .dat order.
 func (scan TailScan) Visit(visit func(n *needle.Needle, needleHeader, needleBody []byte) error) error {
 	if scan.start >= scan.stop {

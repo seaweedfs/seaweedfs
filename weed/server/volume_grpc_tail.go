@@ -64,7 +64,7 @@ func sendNeedlesSince(stream volume_server_pb.VolumeServer_VolumeTailSenderServe
 	if err != nil {
 		return false, fmt.Errorf("fail to locate by appendAtNs %d: %s", sinceNs, err)
 	}
-	version := uint32(v.Version())
+	version := uint32(scan.Version())
 
 	err = scan.Visit(func(n *needle.Needle, needleHeader, needleBody []byte) error {
 		if err := v.UnavailableError(); err != nil {

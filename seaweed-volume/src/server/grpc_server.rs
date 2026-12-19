@@ -3221,8 +3221,7 @@ impl VolumeServer for VolumeGrpcService {
                 let pass_tx = tx.clone();
                 let mut reached = position.clone();
                 let pass = tokio::task::spawn_blocking(move || {
-                    let pass =
-                        tail_pass(&pass_state, vid, version, since_ns, &mut reached, &pass_tx);
+                    let pass = tail_pass(&pass_state, vid, since_ns, &mut reached, &pass_tx);
                     (pass, reached)
                 })
                 .await
@@ -8094,7 +8093,6 @@ enum TailPass {
 fn tail_pass(
     state: &VolumeServerState,
     vid: VolumeId,
-    version: u32,
     since_ns: u64,
     position: &mut TailPosition,
     tx: &tokio::sync::mpsc::Sender<Result<volume_server_pb::VolumeTailSenderResponse, Status>>,
@@ -8128,6 +8126,7 @@ fn tail_pass(
         }
     };
 
+    let version = plan.version.0 as u32;
     let mut sent_any = false;
     let mut client_gone = false;
     let mut unavailable: Option<String> = None;
