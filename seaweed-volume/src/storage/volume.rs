@@ -5849,21 +5849,25 @@ impl Volume {
             && position.revision == end.revision
             && position.rows <= end.rows;
         let sent = if same_rows { position.rows } else { 0 };
-        let (mut start, stop) = self.dat_range_of_index_rows(&io, sent, end.rows)?;
         let mut skip_to_ns = 0;
-        if sent == 0 && since_ns > 0 && start < stop {
+        let mut searched = None;
+        if sent == 0 && since_ns > 0 {
             // A vacuum writes records in key order, so a binary search by append
             // time can miss some. A tiered volume takes no writes, and checking
             // each of its records would be a remote read.
             if end.revision > 0 && !self.has_remote_file() {
                 skip_to_ns = since_ns;
             } else {
-                start = match self.binary_search_by_append_at_ns_in(&io, since_ns)? {
-                    (_, true) => stop,
-                    (offset, false) => offset.to_actual_offset() as u64,
-                };
+                let (offset, is_last) = self.binary_search_by_append_at_ns_in(&io, since_ns)?;
+                if is_last {
+                    *position = end;
+                    return Ok(None);
+                }
+                searched = Some(offset.to_actual_offset() as u64);
             }
         }
+        let (first, stop) = self.dat_range_of_index_rows(&io, sent, end.rows)?;
+        let start = searched.unwrap_or(first);
         let plan = if start < stop {
             Some(self.dat_scan_plan_in(&io, start, stop, skip_to_ns)?)
         } else {
