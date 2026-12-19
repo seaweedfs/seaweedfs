@@ -58,7 +58,11 @@ func (fs *FilerServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.L
 
 	glog.V(4).InfofCtx(ctx, "LookupDirectoryEntry %s", filepath.Join(req.Directory, req.Name))
 
-	entry, logTsNs, err := fs.fencedFindEntry(ctx, util.JoinPath(req.Directory, req.Name))
+	findCtx := ctx
+	if req.SkipRemoteFetch {
+		findCtx = filer.WithoutRemoteFetch(ctx)
+	}
+	entry, logTsNs, err := fs.fencedFindEntry(findCtx, util.JoinPath(req.Directory, req.Name))
 
 	if err == filer_pb.ErrNotFound {
 		fs.filer.RemoveExpiredLeftover(ctx, util.JoinPath(req.Directory, req.Name))
