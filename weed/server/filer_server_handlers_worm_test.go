@@ -81,3 +81,30 @@ func TestRecursiveDeleteRefusesWriteOnceDescendants(t *testing.T) {
 		})
 	}
 }
+
+func TestMoveRefusesWriteOnceDescendants(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		source     string
+		enforcedAt time.Time
+		want       int
+	}{
+		{name: "above the rule", source: "/b", enforcedAt: time.Now(), want: http.StatusForbidden},
+		{name: "inside the rule", source: "/b/keep/sub", enforcedAt: time.Now(), want: http.StatusForbidden},
+		{name: "never enforced", source: "/b", want: http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store := newWormTreeServer(t, tc.enforcedAt, 0)
+
+			rec := httptest.NewRecorder()
+			server.PostHandler(rec, httptest.NewRequest(http.MethodPost, "/out/moved?mv.from="+tc.source, http.NoBody), 0)
+			if rec.Code != tc.want {
+				t.Fatalf("move = %d, want %d; body=%q", rec.Code, tc.want, rec.Body.String())
+			}
+			_, err := store.FindEntry(context.Background(), "/b/keep/sub/locked.txt")
+			if refused := tc.want == http.StatusForbidden; refused != (err == nil) {
+				t.Errorf("source after move = %d: %v", rec.Code, err)
+			}
+		})
+	}
+}

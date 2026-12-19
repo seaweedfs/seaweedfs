@@ -193,6 +193,9 @@ func (fs *FilerServer) move(ctx context.Context, w http.ResponseWriter, r *http.
 	}
 
 	wormEnforced, err := fs.wormEnforcedForEntry(ctx, src)
+	if err == nil && !wormEnforced && srcEntry.IsDirectory() {
+		wormEnforced, err = fs.wormEnforcedUnder(ctx, srcPath)
+	}
 	if err != nil {
 		writeJsonError(w, r, http.StatusInternalServerError, err)
 		return
