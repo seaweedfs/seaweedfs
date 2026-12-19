@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
@@ -280,6 +281,46 @@ func TestHeartbeatToLeaderPublishesItAndResendsFromSendLoop(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("heartbeat did not stop")
+	}
+}
+
+// Additions and removals are queued separately, so a volume can be removed while
+// its announcement waits. The master must not hear of it as new after that.
+func TestHeartbeatDoesNotAnnounceARemovedVolume(t *testing.T) {
+	const removed, kept = needle.VolumeId(71), needle.VolumeId(72)
+	leader := &fakeHeartbeatMaster{heartbeats: make(chan *master_pb.Heartbeat, 8)}
+	leaderAddr := startFakeMasterServerForLeaderLookup(t, leader)
+
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.store.Locations[0].MaxVolumeCount = 10
+	vs.store.Locations[0].AvailableSpace.Store(^uint64(0))
+	for _, vid := range []needle.VolumeId{removed, kept} {
+		if err := vs.store.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
+			needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+			t.Fatalf("add volume %d: %v", vid, err)
+		}
+	}
+	if err := vs.store.DeleteVolume(removed, false, false, false); err != nil {
+		t.Fatalf("delete volume %d: %v", removed, err)
+	}
+	startHeartbeat(t, vs, leaderAddr)
+
+	var sawKept, sawRemoval bool
+	for !sawKept || !sawRemoval {
+		select {
+		case hb := <-leader.heartbeats:
+			for _, v := range hb.NewVolumes {
+				if v.Id == uint32(removed) {
+					t.Fatalf("removed volume %d was announced", removed)
+				}
+				sawKept = sawKept || v.Id == uint32(kept)
+			}
+			for _, v := range hb.DeletedVolumes {
+				sawRemoval = sawRemoval || v.Id == uint32(removed)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("heard of kept volume: %v, of the removal: %v", sawKept, sawRemoval)
+		}
 	}
 }
 

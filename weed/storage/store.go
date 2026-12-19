@@ -1282,6 +1282,16 @@ func (s *Store) ResumeVolumeWrites(v *Volume) {
 	}
 }
 
+// DropRemovedVolumes drops queued announcements of volumes removed since. A
+// removal is queued once the volume is gone, so the master hears of it after
+// the announcement of a volume that is still here.
+func (s *Store) DropRemovedVolumes(announced []*master_pb.VolumeShortInformationMessage) []*master_pb.VolumeShortInformationMessage {
+	return slices.DeleteFunc(announced, func(m *master_pb.VolumeShortInformationMessage) bool {
+		_, found := s.Locations[m.DiskId].FindVolume(needle.VolumeId(m.Id))
+		return !found
+	})
+}
+
 // UnmountVolume unloads every copy of the volume, or only the given ones.
 func (s *Store) UnmountVolume(i needle.VolumeId, only ...*Volume) error {
 	// A volume id can be mounted on more than one disk of this server (e.g. a stale

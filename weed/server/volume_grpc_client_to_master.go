@@ -612,7 +612,10 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 				return "", err
 			}
 		case first := <-vs.store.NewVolumesChan:
-			volumes := util.DrainChannel(vs.store.NewVolumesChan, first)
+			volumes := vs.store.DropRemovedVolumes(util.DrainChannel(vs.store.NewVolumesChan, first))
+			if len(volumes) == 0 {
+				continue
+			}
 			deltaBeat := &master_pb.Heartbeat{
 				Ip:         ip,
 				Port:       port,
