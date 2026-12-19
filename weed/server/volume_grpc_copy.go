@@ -517,6 +517,7 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 	// the store again rather than the stale pre-copy snapshot.
 	if replaced := vs.store.GetVolume(needle.VolumeId(req.VolumeId)); replaced != nil {
 		glog.V(0).Infof("volume %d already exists. deleting before copying from %s...", req.VolumeId, req.SourceDataNode)
+		replacedNoWriteOrDelete, replacedNoWriteCanDelete, replacedUnavailable, replacedUnavailableReason = replaced.AccessMode()
 		// Hard-link the outgoing replica's files into copying/ first: the
 		// inodes survive the delete, so a failed swap can put the previous
 		// replica back instead of leaving the node with none. The paths come
@@ -534,8 +535,6 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 			err = fmt.Errorf("preserve files of existing volume %d for rollback", req.VolumeId)
 			return err
 		}
-		_, replacedNoWriteOrDelete, replacedNoWriteCanDelete, _ = replaced.ReadOnlyReasons()
-		replacedUnavailableReason, replacedUnavailable = replaced.UnavailableReason()
 		// keep remote data: the inbound copy carries a .vif that may point at
 		// the same cloud-tier object the existing volume references.
 		if delErr := vs.store.DeleteVolume(needle.VolumeId(req.VolumeId), false, false, true); delErr != nil {

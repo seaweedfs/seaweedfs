@@ -6219,7 +6219,9 @@ fn delete_existing_replica(
     let mut access = ReplicaAccess::default();
     let linked = match store.find_volume(vid) {
         Some((_, vol)) => {
-            access = ReplicaAccess::of(&vol);
+            access = ReplicaAccess::of(&vol).map_err(|e| {
+                Status::internal(format!("failed to delete existing volume {}: {}", vid, e))
+            })?;
             link_replaced_volume_files(&vol, &mut links)
         }
         None => Ok(()),
@@ -6252,15 +6254,23 @@ struct ReplicaAccess {
 }
 
 impl ReplicaAccess {
-    fn of(vol: &crate::storage::volume::Volume) -> Self {
-        Self {
+    /// Read once no write is in flight: one whose fsync fails can still make
+    /// the volume unavailable. The caller holds the store write lock, so this
+    /// claims the volume first, as destroy does, to refuse a compaction
+    /// commit instead of waiting it out.
+    fn of(
+        vol: &crate::storage::volume::Volume,
+    ) -> Result<Self, crate::storage::volume::VolumeError> {
+        let _claim = vol.claim_compaction()?;
+        let _sync_guard = vol.data_file_sync_lock().lock().unwrap();
+        Ok(Self {
             no_write_or_delete: vol.is_no_write_or_delete(),
             no_write_can_delete: vol.is_no_write_can_delete(),
             unavailable: match vol.unavailable_error() {
                 Some(crate::storage::volume::VolumeError::Unavailable(reason)) => Some(reason),
                 _ => None,
             },
-        }
+        })
     }
 }
 
@@ -13351,6 +13361,34 @@ mod tests {
             }
             assert_eq!(store.locations[0].reserved_space.load(Ordering::Relaxed), 0);
         }
+    }
+
+    // A write whose fsync fails can make the replica unavailable until the
+    // moment it lets go of the volume.
+    #[cfg(unix)]
+    #[test]
+    fn test_replica_access_waits_for_the_write_in_flight() {
+        let (store, _data_tmp, _idx_tmp) = make_split_dir_store();
+        let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+        let vol = &vol;
+        std::thread::scope(|s| {
+            let sync_guard = vol.data_file_sync_lock().lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.spawn(move || tx.send(ReplicaAccess::of(vol).is_ok()));
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(100))
+                    .is_err(),
+                "read while a write was in flight"
+            );
+            drop(sync_guard);
+            assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+        });
+
+        let _claim = vol.claim_compaction().unwrap();
+        assert!(
+            ReplicaAccess::of(vol).is_err(),
+            "a commit must be refused, not waited out"
+        );
     }
 
     // A replica that a failed delete closed has no data behind it, so it must
