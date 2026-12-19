@@ -701,11 +701,14 @@ func (vs *VolumeServer) VolumeCopy(req *volume_server_pb.VolumeCopyRequest, stre
 	// validation is unloaded by the store without ever making the replica
 	// routable.
 	var stopped *storage.Volume
-	err = vs.store.MountVolumeClaimed(needle.VolumeId(req.VolumeId), &req.Collection, func(targetVolume *storage.Volume) error {
+	mount := vs.store.MountVolumeClaimed
+	if replacedRemoved {
+		// If the reply fails, the replaced replica goes back without the marks
+		// and writes this one took.
+		mount = vs.store.MountVolumeStopped
+	}
+	err = mount(needle.VolumeId(req.VolumeId), &req.Collection, func(targetVolume *storage.Volume) error {
 		if replacedRemoved {
-			// If the reply fails, the replaced replica goes back without the
-			// marks and writes this one took.
-			targetVolume.StopWrites()
 			stopped = targetVolume
 		}
 		if !shouldValidateCopyCounts {
