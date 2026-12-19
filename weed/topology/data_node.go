@@ -55,6 +55,8 @@ type diskMeta struct {
 	tags           []string
 	diskType       types.DiskType
 	maxVolumeCount int64
+	totalBytes     uint64
+	freeBytes      uint64
 }
 
 func NewDataNode(id string) *DataNode {
@@ -522,6 +524,8 @@ func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo 
 		// sending all zeros leaves the map nil and falls back.
 		diskType := types.ToDiskType(diskInfo.Type)
 		maxByDisk := make(map[uint32]int64)
+		totalBytesByDisk := make(map[uint32]uint64)
+		freeBytesByDisk := make(map[uint32]uint64)
 		anyCapacity := false
 		for diskID, meta := range metas {
 			if meta.diskType != diskType {
@@ -531,9 +535,17 @@ func (dn *DataNode) ToDataNodeInfo(filter VolumeFilter) *master_pb.DataNodeInfo 
 				anyCapacity = true
 			}
 			maxByDisk[diskID] = meta.maxVolumeCount
+			if meta.totalBytes > 0 {
+				totalBytesByDisk[diskID] = meta.totalBytes
+				freeBytesByDisk[diskID] = meta.freeBytes
+			}
 		}
 		if anyCapacity {
 			diskInfo.MaxVolumeCountByDisk = maxByDisk
+		}
+		if len(totalBytesByDisk) > 0 {
+			diskInfo.DiskTotalBytesByDisk = totalBytesByDisk
+			diskInfo.DiskFreeBytesByDisk = freeBytesByDisk
 		}
 	}
 	return m
@@ -554,6 +566,8 @@ func (dn *DataNode) UpdateDiskTags(tags []*master_pb.DiskTag) {
 			tags:           append([]string(nil), tagInfo.Tags...),
 			diskType:       types.ToDiskType(tagInfo.Type),
 			maxVolumeCount: tagInfo.MaxVolumeCount,
+			totalBytes:     tagInfo.TotalBytes,
+			freeBytes:      tagInfo.FreeBytes,
 		}
 	}
 	dn.Lock()

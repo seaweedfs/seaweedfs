@@ -11,7 +11,8 @@ func (v *VolumeLocation) IsEmptyUrl() bool {
 // entry, so this rebuilds the per-disk view. MaxVolumeCountByDisk, when present,
 // is the authoritative set (empty disks included) and gives each disk its exact
 // max; otherwise the set is the DiskIds seen on records with aggregate Max/Free
-// split evenly.
+// split evenly. Disk bytes likewise come from DiskTotalBytesByDisk and
+// DiskFreeBytesByDisk when present, and are split evenly otherwise.
 func (d *DiskInfo) SplitByPhysicalDisk() []*DiskInfo {
 	if d == nil {
 		return nil
@@ -132,6 +133,12 @@ func (d *DiskInfo) SplitByPhysicalDisk() []*DiskInfo {
 				freeVolumeCount = 0
 			}
 		}
+		totalBytes := uint64(share(int64(d.DiskTotalBytes), i))
+		freeBytes := uint64(share(int64(d.DiskFreeBytes), i))
+		if len(d.DiskTotalBytesByDisk) > 0 {
+			totalBytes = d.DiskTotalBytesByDisk[diskID]
+			freeBytes = d.DiskFreeBytesByDisk[diskID]
+		}
 		result = append(result, &DiskInfo{
 			Type:              d.Type,
 			MaxVolumeCount:    maxVolumeCount,
@@ -143,8 +150,8 @@ func (d *DiskInfo) SplitByPhysicalDisk() []*DiskInfo {
 			EcShardInfos:      perDiskShards[diskID],
 			DiskId:            diskID,
 			Tags:              append([]string(nil), d.Tags...),
-			DiskTotalBytes:    uint64(share(int64(d.DiskTotalBytes), i)),
-			DiskFreeBytes:     uint64(share(int64(d.DiskFreeBytes), i)),
+			DiskTotalBytes:    totalBytes,
+			DiskFreeBytes:     freeBytes,
 		})
 	}
 	return result

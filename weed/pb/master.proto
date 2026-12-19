@@ -447,6 +447,10 @@ message DiskInfo {
   // physical disk capacity in bytes, from the underlying filesystem (0 if unknown)
   uint64 disk_total_bytes = 12;
   uint64 disk_free_bytes = 13;
+  // The same per physical disk of this type, keyed by disk id. Empty when the
+  // volume server only reports the sum; a disk of unknown capacity is left out.
+  map<uint32, uint64> disk_total_bytes_by_disk = 14;
+  map<uint32, uint64> disk_free_bytes_by_disk = 15;
 }
 message DataNodeInfo {
   string id = 1;

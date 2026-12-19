@@ -336,3 +336,32 @@ func TestDiskInfoSplitByPhysicalDisk_emptyDiskReturnsSelf(t *testing.T) {
 		t.Errorf("empty disk should be passed through unchanged; got %v", got)
 	}
 }
+
+// A full disk next to an empty one must not read as two half-full disks.
+func TestDiskInfoSplitByPhysicalDisk_reportsEachDisksOwnBytes(t *testing.T) {
+	d := &DiskInfo{
+		Type:           "hdd",
+		MaxVolumeCount: 300,
+		DiskTotalBytes: 2000,
+		DiskFreeBytes:  1010,
+		MaxVolumeCountByDisk: map[uint32]int64{
+			0: 100,
+			1: 200,
+			2: 0, // unavailable, capacity unknown
+		},
+		DiskTotalBytesByDisk: map[uint32]uint64{0: 1000, 1: 1000},
+		DiskFreeBytesByDisk:  map[uint32]uint64{0: 10, 1: 1000},
+	}
+
+	got := d.SplitByPhysicalDisk()
+	if len(got) != 3 {
+		t.Fatalf("want 3 physical disks, got %d", len(got))
+	}
+	want := []struct{ total, free uint64 }{{1000, 10}, {1000, 1000}, {0, 0}}
+	for i, di := range got {
+		if di.DiskTotalBytes != want[i].total || di.DiskFreeBytes != want[i].free {
+			t.Errorf("disk %d: want %d total / %d free, got %d / %d",
+				di.DiskId, want[i].total, want[i].free, di.DiskTotalBytes, di.DiskFreeBytes)
+		}
+	}
+}
