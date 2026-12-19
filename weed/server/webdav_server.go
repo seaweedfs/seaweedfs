@@ -140,6 +140,8 @@ type putOutcome struct {
 	// copying marks a COPY, whose files are written like a PUT: each is
 	// stored only at Close, and a failed read of the source is its bodyErr
 	copying bool
+	// noOverwrite is a COPY's "Overwrite: F", which binds the create at Close
+	noOverwrite bool
 }
 
 // putBody records in its outcome a request body that ended early
@@ -547,7 +549,10 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		// PUT replaces one, and an existing file destination stays until
 		// Close commits the copy
 		if r.Method == "COPY" {
-			r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, &putOutcome{copying: true}))
+			r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, &putOutcome{
+				copying:     true,
+				noOverwrite: r.Header.Get("Overwrite") == "F",
+			}))
 			if !fi.IsDir() {
 				next = h.moveHandler(r)
 			}
@@ -1232,11 +1237,17 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 					}
 					// as the create at open would have: the filer decides
 					// under its path lock whether this replaced a file
-					resp, err := filer_pb.CreateEntryWithResponse(ctx, client, &filer_pb.CreateEntryRequest{
+					outcome, _ := f.requestContext().Value(putOutcomeKey{}).(*putOutcome)
+					request := &filer_pb.CreateEntryRequest{
 						Directory:  dir,
 						Entry:      f.entry,
 						Signatures: []int32{f.fs.signature},
-					})
+					}
+					if outcome != nil && outcome.copying {
+						request.OExcl = outcome.noOverwrite
+						request.Condition = notLockedCondition()
+					}
+					resp, err := filer_pb.CreateEntryWithResponse(ctx, client, request)
 					if err != nil {
 						if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
 							// refused before anything was stored
@@ -1244,7 +1255,7 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 						}
 						return fmt.Errorf("create %s: %w", f.name, err)
 					}
-					if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok {
+					if outcome != nil {
 						// storing over this open's own placeholder replaces nothing
 						old := resp.GetMetadataEvent().GetEventNotification().GetOldEntry()
 						outcome.replaced = old != nil && !(f.created && old.GetCommitTsNs() == f.createdTsNs)

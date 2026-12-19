@@ -38,6 +38,15 @@ func (fs *WebDavFileSystem) checkWritable(ctx context.Context, p string) error {
 	return fs.checkEntryProtected(ctx, p, entry)
 }
 
+// notLockedCondition has the filer refuse a write over an entry that came
+// under Object Lock after checkWritable looked at it.
+func notLockedCondition() *filer_pb.WriteCondition {
+	return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{
+		{Kind: filer_pb.WriteCondition_IF_EXTENDED_NOT_EQUAL, ExtKey: s3_constants.ExtLegalHoldKey, ExtValue: s3_constants.LegalHoldOn},
+		{Kind: filer_pb.WriteCondition_IF_EXTENDED_TIME_ELAPSED, ExtKey: s3_constants.ExtRetentionUntilDateKey},
+	}}
+}
+
 // checkEntryProtected refuses to change an entry that the S3 API or the filer
 // HTTP API would refuse to change: one under an active Object Lock or WORM.
 func (fs *WebDavFileSystem) checkEntryProtected(ctx context.Context, p string, entry *filer_pb.Entry) error {

@@ -5,15 +5,19 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
@@ -135,4 +139,31 @@ func TestWebDavCopyCollectionReadFailureStoresNoPartialFile(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	assert.Contains(t, fake.entries, "/buckets/b/new")
 	assert.NotContains(t, fake.entries, "/buckets/b/new/src.bin")
+}
+
+// The create at Close decides against what is at the path by then: it keeps a
+// COPY's "Overwrite: F", and refuses a file that came under Object Lock.
+func TestWebDavCopyCreateConditions(t *testing.T) {
+	for overwrite, dst := range map[string]string{"F": "/buckets/b/new.txt", "T": "/buckets/b/keep.txt"} {
+		t.Run(overwrite, func(t *testing.T) {
+			fs, fake := newCopyFS(t)
+			serveDav(davHandler(fs), "COPY", "/buckets/b/empty.txt", map[string]string{"Destination": "http://x" + dst, "Overwrite": overwrite})
+			if !assert.Len(t, fake.creates, 1) {
+				return
+			}
+			assert.Equal(t, overwrite == "F", fake.creates[0].OExcl)
+			now := time.Now().Unix()
+			for _, tc := range []struct {
+				extended map[string][]byte
+				want     bool
+			}{
+				{nil, true},
+				{map[string][]byte{s3_constants.ExtLegalHoldKey: []byte(s3_constants.LegalHoldOn)}, false},
+				{map[string][]byte{s3_constants.ExtRetentionUntilDateKey: []byte(strconv.FormatInt(now+3600, 10))}, false},
+				{map[string][]byte{s3_constants.ExtRetentionUntilDateKey: []byte(strconv.FormatInt(now-3600, 10))}, true},
+			} {
+				assert.Equal(t, tc.want, writeConditionSatisfied(fake.creates[0].Condition, &filer.Entry{Extended: tc.extended}), "%s", tc.extended)
+			}
+		})
+	}
 }
