@@ -1285,13 +1285,18 @@ func (s *Store) ResumeVolumeWrites(v *Volume) {
 	}
 }
 
-// DropRemovedVolumes drops queued announcements of volumes removed since. A
-// removal is queued once the volume is gone, so the master hears of it after
-// the announcement of a volume that is still here.
-func (s *Store) DropRemovedVolumes(announced []*master_pb.VolumeShortInformationMessage) []*master_pb.VolumeShortInformationMessage {
+// DropUnreportedVolumes drops queued announcements of volumes that the full
+// heartbeat leaves out: removed since, or quarantined. A removal is queued once
+// the volume is gone, so the master hears of it after the announcement of a
+// volume that is still here.
+func (s *Store) DropUnreportedVolumes(announced []*master_pb.VolumeShortInformationMessage) []*master_pb.VolumeShortInformationMessage {
 	return slices.DeleteFunc(announced, func(m *master_pb.VolumeShortInformationMessage) bool {
-		_, found := s.Locations[m.DiskId].FindVolume(needle.VolumeId(m.Id))
-		return !found
+		v, found := s.Locations[m.DiskId].FindVolume(needle.VolumeId(m.Id))
+		if !found {
+			return true
+		}
+		ioErr, ioCount, quarantined := v.getIoErrorState()
+		return quarantined || (ioErr != nil && ioCount >= IoErrorTolerance)
 	})
 }
 

@@ -285,16 +285,17 @@ func TestHeartbeatToLeaderPublishesItAndResendsFromSendLoop(t *testing.T) {
 }
 
 // Additions and removals are queued separately, so a volume can be removed while
-// its announcement waits. The master must not hear of it as new after that.
-func TestHeartbeatDoesNotAnnounceARemovedVolume(t *testing.T) {
-	const removed, kept = needle.VolumeId(71), needle.VolumeId(72)
+// its announcement waits. The master must not hear of it as new after that, nor
+// of a quarantined volume, which the full heartbeat leaves out.
+func TestHeartbeatDoesNotAnnounceARemovedOrQuarantinedVolume(t *testing.T) {
+	const removed, kept, quarantined = needle.VolumeId(71), needle.VolumeId(72), needle.VolumeId(74)
 	leader := &fakeHeartbeatMaster{heartbeats: make(chan *master_pb.Heartbeat, 8)}
 	leaderAddr := startFakeMasterServerForLeaderLookup(t, leader)
 
 	vs := newHeartbeatTestVolumeServer(t)
 	vs.store.Locations[0].MaxVolumeCount = 10
 	vs.store.Locations[0].AvailableSpace.Store(^uint64(0))
-	for _, vid := range []needle.VolumeId{removed, kept} {
+	for _, vid := range []needle.VolumeId{removed, quarantined, kept} {
 		if err := vs.store.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0,
 			needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
 			t.Fatalf("add volume %d: %v", vid, err)
@@ -303,6 +304,7 @@ func TestHeartbeatDoesNotAnnounceARemovedVolume(t *testing.T) {
 	if err := vs.store.DeleteVolume(removed, false, false, false); err != nil {
 		t.Fatalf("delete volume %d: %v", removed, err)
 	}
+	vs.store.GetVolume(quarantined).MarkUnavailable("failed recovery")
 	startHeartbeat(t, vs, leaderAddr)
 
 	var sawKept, sawRemoval bool
@@ -310,8 +312,8 @@ func TestHeartbeatDoesNotAnnounceARemovedVolume(t *testing.T) {
 		select {
 		case hb := <-leader.heartbeats:
 			for _, v := range hb.NewVolumes {
-				if v.Id == uint32(removed) {
-					t.Fatalf("removed volume %d was announced", removed)
+				if v.Id == uint32(removed) || v.Id == uint32(quarantined) {
+					t.Fatalf("volume %d was announced", v.Id)
 				}
 				sawKept = sawKept || v.Id == uint32(kept)
 			}

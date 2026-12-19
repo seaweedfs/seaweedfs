@@ -640,7 +640,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 				}
 			default:
 			}
-			volumes = vs.store.DropRemovedVolumes(volumes)
+			volumes = vs.store.DropUnreportedVolumes(volumes)
 			if len(volumes) == 0 {
 				continue
 			}
