@@ -143,3 +143,28 @@ func TestMoveRefusesWriteOnceTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteOnceCheckKeepsExpiredEntries(t *testing.T) {
+	const dir = "/test-buckets/b/w"
+	server, store := newWormTreeServer(t, time.Time{}, 0)
+	for i, d := range []string{"/test-buckets", "/test-buckets/b", dir} {
+		store.entries[d] = newDirectoryEntry(d, uint64(i+30))
+	}
+	store.entries[dir+"/old.txt"] = newFileEntry(dir+"/old.txt", 40)
+	store.entries[dir+"/old.txt"].TtlSec = 1
+	if err := server.filer.FilerConf.AddLocationConf(&filer_pb.FilerConf_PathConf{
+		LocationPrefix: dir + "/locked/",
+		Worm:           proto.Bool(true),
+	}); err != nil {
+		t.Fatalf("AddLocationConf: %v", err)
+	}
+
+	if enforced, err := server.wormEnforcedUnder(context.Background(), dir); err != nil || enforced {
+		t.Fatalf("wormEnforcedUnder = %v, %v", enforced, err)
+	}
+	for _, path := range []util.FullPath{dir, dir + "/old.txt"} {
+		if _, err := store.FindEntry(context.Background(), path); err != nil {
+			t.Errorf("%s after the check: %v", path, err)
+		}
+	}
+}

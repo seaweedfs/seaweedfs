@@ -267,21 +267,27 @@ func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string
 }
 
 // wormEnforcedUnder reports whether any entry below dir is write-once. Only
-// directories a WORM rule can reach are listed.
+// directories a WORM rule can reach are listed, from the store itself: the
+// filer's listing deletes expired entries and the directories they leave empty.
 func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath) (bool, error) {
 	conf := fs.filer.FilerConf
 	if !conf.IntersectsWorm(string(dir)) {
 		return false, nil
 	}
 
-	lastFileName := ""
+	startFileName := ""
 	for {
-		entries, hasMore, err := fs.filer.ListDirectoryEntries(ctx, dir, lastFileName, false, filer.PaginationSize, "", "", "")
+		var entries []*filer.Entry
+		lastFileName, err := fs.filer.Store.ListDirectoryEntries(ctx, dir, startFileName, false, filer.PaginationSize, func(entry *filer.Entry) (bool, error) {
+			if expiresAt, ok := entry.ExpiresAt(); !ok || expiresAt.After(time.Now()) {
+				entries = append(entries, entry)
+			}
+			return true, ctx.Err()
+		})
 		if err != nil {
 			return false, err
 		}
 		for _, entry := range entries {
-			lastFileName = entry.Name()
 			if conf.WormEnforced(string(entry.FullPath), entry.WORMEnforcedAtTsNs) {
 				return true, nil
 			}
@@ -291,9 +297,10 @@ func (fs *FilerServer) wormEnforcedUnder(ctx context.Context, dir util.FullPath)
 				}
 			}
 		}
-		if !hasMore {
+		if lastFileName == "" {
 			return false, nil
 		}
+		startFileName = lastFileName
 	}
 }
 
