@@ -1097,6 +1097,24 @@ fn claim_volume_against_copy(
         .map_err(|_| Status::unavailable(format!("volume {} is being copied", vid)))
 }
 
+/// Refuses a handler while a copy of `vid` is in flight. Callers hold the store
+/// write lock, so this cannot lose to the copy's claim and its snapshot of the
+/// store.
+fn refuse_during_copy(state: &VolumeServerState, vid: VolumeId) -> Result<(), Status> {
+    if state
+        .volume_copies_in_flight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&vid)
+    {
+        return Err(Status::unavailable(format!(
+            "volume {} is being copied",
+            vid
+        )));
+    }
+    Ok(())
+}
+
 /// Whether `vid`'s .ecj appends must wait for the decode publishing tail.
 /// Only meaningful read under the volume's journal lock: a decode claims the
 /// tail before it takes that lock for its catch-up, so membership tested
@@ -2072,18 +2090,7 @@ impl VolumeServer for VolumeGrpcService {
         // source. A mount in that window loads files the copy is about to
         // delete. The check has to sit under this write lock: one taken
         // earlier still loses to the claim and the snapshot.
-        if self
-            .state
-            .volume_copies_in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&vid)
-        {
-            return Err(Status::unavailable(format!(
-                "volume {} is being copied",
-                req.volume_id
-            )));
-        }
+        refuse_during_copy(&self.state, vid)?;
         store
             .mount_volume_by_id(vid, req.collection.as_deref())
             .map_err(|e| Status::internal(e.to_string()))?;
@@ -2100,6 +2107,7 @@ impl VolumeServer for VolumeGrpcService {
         self.check_grpc_admin_auth(&request)?;
         let vid = VolumeId(request.into_inner().volume_id);
         let mut store = self.state.store.write().unwrap();
+        refuse_during_copy(&self.state, vid)?;
         // Go returns nil when volume is not found (idempotent unmount)
         let unmounted = store
             .unmount_volume(vid)
@@ -2137,6 +2145,9 @@ impl VolumeServer for VolumeGrpcService {
         let req = request.into_inner();
         let vid = VolumeId(req.volume_id);
         let mut store = self.state.store.write().unwrap();
+        // The copy announces its replica before its last message: deleting that
+        // replica would make a failed copy bring back the one it replaced.
+        refuse_during_copy(&self.state, vid)?;
         if req.only_empty || req.only_garbage {
             let (_, vol) = store.find_volume(vid).ok_or_else(|| {
                 Status::from(crate::storage::volume::VolumeError::VolumeNotFound(vid))
@@ -2261,18 +2272,7 @@ impl VolumeServer for VolumeGrpcService {
         // it can load the replica whose files the copy is about to delete.
         // The check sits under this write lock so it cannot lose to the
         // claim and the snapshot.
-        if self
-            .state
-            .volume_copies_in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&vid)
-        {
-            return Err(Status::unavailable(format!(
-                "volume {} is being copied",
-                req.volume_id
-            )));
-        }
+        refuse_during_copy(&self.state, vid)?;
 
         // Unmount the volume (Go propagates unmount errors via resp.Error;
         // not-found falls through to configure_volume)
@@ -13452,6 +13452,40 @@ mod tests {
             ReplicaAccess::stop_writes(vol).is_err(),
             "a commit must be refused, not waited out"
         );
+    }
+
+    #[tokio::test]
+    async fn test_delete_and_unmount_refuse_a_volume_being_copied() {
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let vid = VolumeId(1);
+        let claim = VolumeCopyClaim::try_new(&service.state, vid).unwrap();
+        let delete = || {
+            service.volume_delete(Request::new(volume_server_pb::VolumeDeleteRequest {
+                volume_id: vid.0,
+                ..Default::default()
+            }))
+        };
+
+        let deleted = delete().await.unwrap_err();
+        let unmounted = service
+            .volume_unmount(Request::new(volume_server_pb::VolumeUnmountRequest {
+                volume_id: vid.0,
+            }))
+            .await
+            .unwrap_err();
+        for err in [deleted, unmounted] {
+            assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
+            assert!(err.message().contains("is being copied"), "{err:?}");
+        }
+        let mounted = || {
+            let store = service.state.store.read().unwrap();
+            store.find_volume(vid).is_some()
+        };
+        assert!(mounted());
+
+        drop(claim);
+        delete().await.unwrap();
+        assert!(!mounted());
     }
 
     #[cfg(unix)]
