@@ -24,6 +24,9 @@ func (fs *FilerServer) ListEntriesRecursive(req *filer_pb.ListEntriesRecursiveRe
 		}
 		return true, nil
 	})
+	if errors.Is(err, filer.ErrStoreCannotListRecursively) {
+		return filer_pb.RecursiveListingNeverError(err.Error())
+	}
 	if errors.Is(err, filer.ErrUnsupportedRecursiveListing) {
 		return status.Error(codes.Unimplemented, err.Error())
 	}

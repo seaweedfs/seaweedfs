@@ -34,6 +34,9 @@ var errRecursiveListFallback = errors.New("listing needs the directory walk")
 // declined or the bucket holds what only the walk renders; the page is then
 // left to the walk.
 func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer_pb.SeaweedFilerClient, req listObjectsRequest) (response ListBucketResult, ok bool, err error) {
+	if time.Now().UnixNano() < s3a.recursiveListNotUntil.Load() {
+		return response, false, nil
+	}
 	if until, found := s3a.recursiveListDeclined.Load(req.bucket); found && time.Now().Before(until.(time.Time)) {
 		return response, false, nil
 	}
@@ -118,6 +121,12 @@ func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer
 		}
 		switch {
 		case errors.Is(listErr, errRecursiveListFallback):
+			return response, false, nil
+		case filer_pb.IsRecursiveListingNever(listErr):
+			// the filer's store can list nothing recursively, whatever the
+			// bucket: one ask per retry period for all of them, not one each.
+			// Not for good: the next filer this gateway reaches may differ.
+			s3a.recursiveListNotUntil.Store(time.Now().Add(recursiveListRetry).UnixNano())
 			return response, false, nil
 		case status.Code(listErr) == codes.Unimplemented, status.Code(listErr) == codes.PermissionDenied:
 			s3a.recursiveListDeclined.Store(req.bucket, time.Now().Add(recursiveListRetry))

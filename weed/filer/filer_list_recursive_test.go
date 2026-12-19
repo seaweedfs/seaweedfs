@@ -139,6 +139,7 @@ func TestStreamListRecursiveEntries(t *testing.T) {
 		f.RemoteStorage = rs
 		_, err := f.StreamListRecursiveEntries(ctx, "/buckets/b", "", "", 10, func(*Entry) (bool, error) { return true, nil })
 		require.ErrorIs(t, err, ErrUnsupportedRecursiveListing, "a remote mount below")
+		require.NotErrorIs(t, err, ErrStoreCannotListRecursively, "a remote mount declines one subtree only")
 		_, err = f.StreamListRecursiveEntries(ctx, "/buckets/b/d01/x", "", "", 10, func(*Entry) (bool, error) { return true, nil })
 		require.ErrorIs(t, err, ErrUnsupportedRecursiveListing, "inside a remote mount")
 		_, err = f.StreamListRecursiveEntries(ctx, "/buckets/b/", "", "", 10, func(*Entry) (bool, error) { return true, nil })
@@ -150,8 +151,8 @@ func TestStreamListRecursiveEntries(t *testing.T) {
 		wrapper := NewFilerStoreWrapper(store)
 		wrapper.AddPathSpecificStore("/other/", "other", newStubFilerStore())
 		_, err = (&Filer{Store: wrapper}).StreamListRecursiveEntries(ctx, "/buckets/b", "", "", 10, func(*Entry) (bool, error) { return true, nil })
-		require.ErrorIs(t, err, ErrUnsupportedRecursiveListing, "path-specific stores")
+		require.ErrorIs(t, err, ErrStoreCannotListRecursively, "path-specific stores")
 		_, err = (&Filer{Store: NewFilerStoreWrapper(newStubFilerStore())}).StreamListRecursiveEntries(ctx, "/buckets/b", "", "", 10, func(*Entry) (bool, error) { return true, nil })
-		require.ErrorIs(t, err, ErrUnsupportedRecursiveListing, "a store without the capability")
+		require.ErrorIs(t, err, ErrStoreCannotListRecursively, "a store without the capability")
 	})
 }
