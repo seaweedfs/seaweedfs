@@ -538,8 +538,9 @@ func (vs *VolumeServer) FetchAndWriteNeedle(ctx context.Context, req *volume_ser
 		return nil, fmt.Errorf("not found volume id %d", req.VolumeId)
 	}
 
-	// The remote clients allocate size bytes up front and index into the path.
-	if req.Offset < 0 || req.Size < 0 || req.Size > needle.MaxNeedleDataSize {
+	// The remote clients allocate size bytes up front, read the whole object for
+	// size 0, and index into the path.
+	if req.Offset < 0 || req.Size <= 0 || req.Size > needle.MaxNeedleDataSize {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid read range: offset %d size %d", req.Offset, req.Size)
 	}
 	remoteStorageLocation := req.RemoteLocation

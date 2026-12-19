@@ -5587,7 +5587,7 @@ impl VolumeServer for VolumeGrpcService {
         }
 
         if req.offset < 0
-            || req.size < 0
+            || req.size <= 0
             || req.size > crate::storage::needle::needle::MAX_NEEDLE_DATA_SIZE as i64
         {
             return Err(Status::invalid_argument(format!(

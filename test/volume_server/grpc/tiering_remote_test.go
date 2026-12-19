@@ -112,6 +112,7 @@ func TestFetchAndWriteNeedleInvalidReadRequest(t *testing.T) {
 		location *remote_pb.RemoteStorageLocation
 	}{
 		{name: "negative_size", size: -1, location: location},
+		{name: "zero_size", location: location},
 		{name: "oversized", size: 1 << 62, location: location},
 		{name: "over_needle_limit", size: needle.MaxNeedleDataSize + 1, location: location},
 		{name: "negative_offset", offset: -1, size: 1, location: location},
