@@ -504,11 +504,10 @@ impl CompactNeedleMap {
             .open(path)?;
 
         self.map.ascending_visit(|id, nv| {
-            if nv.size.is_valid() {
-                idx::write_index_entry(&mut file, id, nv.offset, nv.size)
-            } else {
-                Ok(())
+            if nv.offset.is_zero() || nv.size.is_deleted() {
+                return Ok(());
             }
+            idx::write_index_entry(&mut file, id, nv.offset, nv.size)
         })?;
         file.sync_all()?;
         Ok(())
@@ -1513,7 +1512,8 @@ impl RedbNeedleMap {
             let key_u64: u64 = key_guard.value();
             let bytes: &[u8] = val_guard.value();
             if let Some(nv) = packed_to_needle_value(bytes)
-                && nv.size.is_valid()
+                && !nv.offset.is_zero()
+                && !nv.size.is_deleted()
             {
                 idx::write_index_entry(&mut file, NeedleId(key_u64), nv.offset, nv.size)?;
             }
@@ -2469,6 +2469,44 @@ mod tests {
         assert!(loaded.get(NeedleId(1)).is_some());
         assert!(loaded.get(NeedleId(2)).is_none()); // deleted, not saved
         assert!(loaded.get(NeedleId(3)).is_some());
+    }
+
+    #[test]
+    fn test_save_to_idx_keeps_empty_needles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+
+        let mut source = CompactNeedleMap::new();
+        source.set_idx_file(Box::new(std::fs::File::create(path("1.idx")).unwrap()), 0);
+        let mut redb = RedbNeedleMap::new(&path("1.rdb"), redb_test_cache()).unwrap();
+        for (id, size) in [(1, 0), (2, 100), (3, 0), (4, 0)] {
+            let offset = Offset::from_actual_offset(id as i64 * 8);
+            source.put(NeedleId(id), offset, Size(size)).unwrap();
+            redb.put(NeedleId(id), offset, Size(size)).unwrap();
+        }
+        source
+            .delete(NeedleId(3), Offset::from_actual_offset(40))
+            .unwrap();
+        redb.delete(NeedleId(3), Offset::from_actual_offset(40))
+            .unwrap();
+        source.sync().unwrap();
+        let sorted = SortedFileNeedleMap::open(&path("1"), Version::current()).unwrap();
+
+        for (name, nm) in [
+            ("memory", NeedleMap::InMemory(source)),
+            ("redb", NeedleMap::Redb(redb)),
+            ("sorted", NeedleMap::SortedFile(sorted)),
+        ] {
+            nm.save_to_idx(&path(name)).unwrap();
+            let mut rows = Vec::new();
+            let mut saved = std::fs::File::open(path(name)).unwrap();
+            idx::walk_index_file(&mut saved, 0, |key, _, size| {
+                rows.push((key.0, size.0));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(rows, [(1, 0), (2, 100), (4, 0)], "{name}");
+        }
     }
 
     #[test]

@@ -12554,6 +12554,45 @@ mod tests {
         assert!(check(none, tally(2, 300), tally(2, 300), 8).is_err());
     }
 
+    /// Empty needles before and after one with data stay readable through a
+    /// vacuum, and a deleted one stays deleted.
+    #[test]
+    fn test_vacuum_keeps_empty_needles() {
+        for kind in [NeedleMapKind::InMemory, NeedleMapKind::Redb] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let open = || Volume::new(dir, dir, VolumeId(1), kind, &VolumeSpec::default()).unwrap();
+            let is_live = |v: &Volume, id: u64| {
+                v.lookup_needle(NeedleId(id))
+                    .unwrap()
+                    .is_some_and(|size| !size.is_deleted())
+            };
+
+            let mut v = open();
+            for (id, data) in [(1, ""), (2, ""), (3, "data"), (4, "")] {
+                write_test_needle(&mut v, id, data.as_bytes());
+            }
+            let mut deleted = Needle {
+                id: NeedleId(2),
+                cookie: Cookie(0x12345678),
+                ..Needle::default()
+            };
+            v.delete_needle(&mut deleted, false).unwrap();
+            assert!(!is_live(&v, 2), "{kind:?}: deleted needle is live");
+
+            v.compact_by_index(0, 0, |_| true).unwrap();
+            v.commit_compact().unwrap();
+            for reloaded in [false, true] {
+                if reloaded {
+                    drop(v);
+                    v = open();
+                }
+                let live: Vec<u64> = (1..=4).filter(|&id| is_live(&v, id)).collect();
+                assert_eq!(live, [1, 3, 4], "{kind:?}, reloaded: {reloaded}");
+            }
+        }
+    }
+
     #[test]
     fn test_commit_compact_keeps_empty_needle_written_during_compaction() {
         let tmp = TempDir::new().unwrap();
