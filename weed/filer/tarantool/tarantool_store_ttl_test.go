@@ -4,15 +4,16 @@ package tarantool
 
 import (
 	"context"
-	"errors"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/tarantool/go-option"
+	"github.com/tarantool/go-tarantool/v3/crud"
+	"github.com/tarantool/go-tarantool/v3/pool"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
-	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -33,12 +34,21 @@ func TestOverwriteReplacesTtl(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// FindEntry may read a lagging replica, so ask the leader
 	exists := func(name string) bool {
-		_, err := store.FindEntry(ctx, util.NewFullPath("/ttl", name))
-		if err != nil && !errors.Is(err, filer_pb.ErrNotFound) {
+		req := crud.NewGetRequest(tarantoolSpaceName).
+			Key([]interface{}{"/ttl", name}).
+			Opts(crud.GetOpts{Mode: option.SomeString("write")}).
+			Context(ctx)
+		resp := crud.Result{}
+		if err := store.pool.Do(req, pool.ModeRW).GetTyped(&resp); err != nil {
 			t.Fatal(err)
 		}
-		return err == nil
+		rows, ok := resp.Rows.([]interface{})
+		if !ok {
+			t.Fatalf("rows are %T, not a list", resp.Rows)
+		}
+		return len(rows) > 0
 	}
 
 	put("ttl removed", 1)
