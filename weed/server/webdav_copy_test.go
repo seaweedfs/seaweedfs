@@ -2,10 +2,15 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"os"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -70,4 +75,45 @@ func TestWebDavCopyFileCommitsAtClose(t *testing.T) {
 			}
 		})
 	}
+}
+
+// failingDstLookupFiler fails the failAt-th lookup of keep.txt
+type failingDstLookupFiler struct {
+	copyFiler
+	failAt  int32
+	lookups atomic.Int32
+}
+
+func (f *failingDstLookupFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if req.Name == "keep.txt" && f.lookups.Add(1) == f.failAt {
+		return nil, status.Error(codes.Internal, "store is down")
+	}
+	return f.copyFiler.LookupDirectoryEntry(ctx, req)
+}
+
+// No lookup of the destination that fails may bring back the delete before
+// the copy or the rename.
+func TestWebDavDestinationLookupFailureKeepsDestination(t *testing.T) {
+	for _, method := range []string{"COPY", "MOVE"} {
+		for failAt := int32(1); failAt <= 4; failAt++ {
+			t.Run(fmt.Sprintf("%s/%d", method, failAt), func(t *testing.T) {
+				fs, fake := newCopyFS(t)
+				fs.option.Filer = startFakeWebDavFiler(t, &failingDstLookupFiler{copyFiler: copyFiler{fake}, failAt: failAt})
+				serveDav(davHandler(fs), method, "/buckets/b/src.bin", map[string]string{"Destination": "http://x/buckets/b/keep.txt"})
+				deletes, _, creates := fake.counts()
+				assert.Zero(t, deletes, "destination removed")
+				assert.Zero(t, creates, "destination created")
+			})
+		}
+	}
+}
+
+// A collection cannot be replaced at Close, so a file copied over it still
+// removes it first.
+func TestWebDavCopyFileOverCollectionRemovesIt(t *testing.T) {
+	fs, fake := newCopyFS(t)
+	fake.entries["/buckets/b/dir"] = &filer_pb.Entry{Name: "dir", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{FileMode: uint32(os.ModeDir | 0755)}}
+	serveDav(davHandler(fs), "COPY", "/buckets/b/empty.txt", map[string]string{"Destination": "http://x/buckets/b/dir"})
+	deletes, _, _ := fake.counts()
+	assert.Equal(t, 1, deletes)
 }

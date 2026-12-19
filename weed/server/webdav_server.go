@@ -228,7 +228,8 @@ type copyMoveGuardHandler struct {
 // lost when the rename cannot complete. The filer's rename replaces the
 // target in one transaction, so the delete is skipped here; a file vs.
 // collection clash cannot merge in place and moves the target aside, which
-// the refused rename then restores.
+// the refused rename then restores. A file COPY replaces a file at Close, so
+// only a collection is removed before it.
 type deferredDeleteFS struct {
 	webdav.FileSystem
 	dst string
@@ -236,7 +237,12 @@ type deferredDeleteFS struct {
 
 func (f deferredDeleteFS) RemoveAll(ctx context.Context, name string) error {
 	if strings.TrimRight(name, "/") == strings.TrimRight(f.dst, "/") {
-		return nil
+		if outcome, ok := ctx.Value(putOutcomeKey{}).(*putOutcome); !ok || !outcome.copying {
+			return nil
+		}
+		if fi, err := f.FileSystem.Stat(ctx, name); err != nil || !fi.IsDir() {
+			return err
+		}
 	}
 	return f.FileSystem.RemoveAll(ctx, name)
 }
@@ -325,8 +331,8 @@ func nonEmptyDir(ctx context.Context, fs webdav.FileSystem, name string) (bool, 
 	return len(entries) > 0, err
 }
 
-// moveHandler runs an overwriting MOVE onto an existing destination against
-// deferredDeleteFS, so the target survives a refused or failed rename.
+// moveHandler runs an overwriting MOVE, or a file COPY, against
+// deferredDeleteFS, so the target survives a refused or failed one.
 func (h copyMoveGuardHandler) moveHandler(r *http.Request) http.Handler {
 	next, ok := h.next.(*webdav.Handler)
 	if !ok || r.Header.Get("Overwrite") == "F" {
@@ -334,9 +340,6 @@ func (h copyMoveGuardHandler) moveHandler(r *http.Request) http.Handler {
 	}
 	u, err := url.Parse(r.Header.Get("Destination"))
 	if err != nil || u.Host != "" && u.Host != r.Host {
-		return h.next
-	}
-	if _, err := h.fs.Stat(r.Context(), u.Path); err != nil {
 		return h.next
 	}
 	inner := *next
@@ -545,11 +548,7 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		// Close commits the copy
 		if r.Method == "COPY" && !fi.IsDir() {
 			r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, &putOutcome{copying: true}))
-			if u, err := url.Parse(r.Header.Get("Destination")); err == nil {
-				if dfi, err := h.fs.Stat(r.Context(), u.Path); err == nil && !dfi.IsDir() {
-					next = h.moveHandler(r)
-				}
-			}
+			next = h.moveHandler(r)
 		}
 	}
 	next.ServeHTTP(w, r)
