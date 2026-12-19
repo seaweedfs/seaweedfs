@@ -1245,6 +1245,20 @@ func checkVolumeFileExtension(ext string) error {
 	return nil
 }
 
+// isLiveVolumeFileExt reports whether a mounted volume owns <base><ext>: its
+// data, index, info and compaction files, the markers read when it loads, and
+// any EC file sharing its base name. Case is ignored for file systems that do.
+func isLiveVolumeFileExt(ext string) bool {
+	ext = strings.ToLower(ext)
+	switch ext {
+	case ".dat", ".idx", ".vif", ".sdx", ".ldb", ".rdb",
+		".cpd", ".cpx", ".cpc", ".cpldb",
+		".note", ".unavailable":
+		return true
+	}
+	return strings.HasPrefix(ext, ".ec")
+}
+
 // checkVolumeCollection guards the client-supplied Collection, which CopyFile
 // and ReceiveFile fold into a path component ("<collection>_<vid>"). An empty
 // collection is the default; any other value must be a single path element so a
@@ -1643,6 +1657,12 @@ func (vs *VolumeServer) ReceiveFile(stream volume_server_pb.VolumeServer_Receive
 					}
 					filePath = storage.VolumeFileName(loc.Directory, fileInfo.Collection, int(fileInfo.VolumeId)) + fileInfo.Ext + ".copying"
 				} else {
+					if isLiveVolumeFileExt(fileInfo.Ext) {
+						glog.Errorf("ReceiveFile: volume %d is mounted; refusing overwrite for %s", fileInfo.VolumeId, fileInfo.Ext)
+						return stream.SendAndClose(&volume_server_pb.ReceiveFileResponse{
+							Error: fmt.Sprintf("volume %d is mounted; unmount before ReceiveFile", fileInfo.VolumeId),
+						})
+					}
 					filePath = v.FileName(fileInfo.Ext)
 				}
 			}

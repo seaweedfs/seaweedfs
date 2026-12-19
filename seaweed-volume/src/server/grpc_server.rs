@@ -2857,6 +2857,13 @@ impl VolumeServer for VolumeGrpcService {
                                 .map(|(_, v)| v.file_name(&info.ext));
                             if let Some(p) = existing {
                                 drop(store);
+                                if is_live_volume_file_ext(&info.ext) {
+                                    resp_error = Some(format!(
+                                        "volume {} is mounted; unmount before ReceiveFile",
+                                        info.volume_id
+                                    ));
+                                    break;
+                                }
                                 p
                             } else if !info.disk_type.is_empty() {
                                 // Staged-new-volume mode (EC decode onto a clean peer):
@@ -8284,6 +8291,28 @@ fn check_volume_file_extension(ext: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Mirrors Go's isLiveVolumeFileExt: whether a mounted volume owns
+/// <base><ext>, be it a data, index, info or compaction file, a marker read
+/// when it loads, or an EC file sharing its base name.
+fn is_live_volume_file_ext(ext: &str) -> bool {
+    let ext = ext.to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        ".dat"
+            | ".idx"
+            | ".vif"
+            | ".sdx"
+            | ".ldb"
+            | ".rdb"
+            | ".cpd"
+            | ".cpx"
+            | ".cpc"
+            | ".cpldb"
+            | ".note"
+            | ".unavailable"
+    ) || ext.starts_with(".ec")
+}
+
 /// Mirrors Go's checkVolumeCollection: the client-supplied Collection that
 /// CopyFile and ReceiveFile fold into a path component ("<collection>_<vid>").
 /// Collection names may hold '.' or '-', so this rejects only separators and
@@ -13096,6 +13125,70 @@ mod tests {
                 assert!(!std::path::Path::new(&final_path).exists());
             }
         });
+    }
+
+    #[tokio::test]
+    async fn receive_file_refuses_live_files_of_a_mounted_volume() {
+        let (service, tmp) = make_local_service_with_volume("", None);
+        let dir = tmp.path().to_path_buf();
+        let (port, _shutdown) = serve_source(service).await;
+        let mut client = volume_server_pb::volume_server_client::VolumeServerClient::connect(
+            format!("http://127.0.0.1:{}", port),
+        )
+        .await
+        .unwrap();
+
+        for ext in [
+            ".dat",
+            ".idx",
+            ".vif",
+            ".sdx",
+            ".ldb",
+            ".rdb",
+            ".cpd",
+            ".cpx",
+            ".cpc",
+            ".cpldb",
+            ".note",
+            ".unavailable",
+            ".ecx",
+            ".ec00",
+            ".DAT",
+        ] {
+            let path = dir.join(format!("1{ext}"));
+            let before = std::fs::read(&path).ok();
+            // a disk_type asks for a staged new volume, which this one is not
+            for disk_type in ["", "hdd"] {
+                let messages = vec![
+                    volume_server_pb::ReceiveFileRequest {
+                        data: Some(volume_server_pb::receive_file_request::Data::Info(
+                            volume_server_pb::ReceiveFileInfo {
+                                volume_id: 1,
+                                ext: ext.to_string(),
+                                disk_type: disk_type.to_string(),
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                    volume_server_pb::ReceiveFileRequest {
+                        data: Some(volume_server_pb::receive_file_request::Data::FileContent(
+                            b"overwritten".to_vec(),
+                        )),
+                    },
+                ];
+                let response = client
+                    .receive_file(tokio_stream::iter(messages))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(
+                    response.error.contains("volume 1 is mounted"),
+                    "{ext} accepted: {response:?}"
+                );
+                assert_eq!(std::fs::read(&path).ok(), before, "{ext} changed on disk");
+            }
+        }
+        assert!(!std::fs::read(dir.join("1.dat")).unwrap().is_empty());
     }
 
     /// The `<final>.<seq>.copying` files receive_file staged for `final`.
