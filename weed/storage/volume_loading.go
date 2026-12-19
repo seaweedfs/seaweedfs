@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -62,7 +63,8 @@ func loadVolumeWithoutWorker(dirname string, dirIdx string, collection string, i
 // to false but leaves .idx opened O_RDONLY and v.nm as a SortedFileNeedleMap
 // whose Put returns os.ErrInvalid, so subsequent writes still fail.
 //
-// No-op when v.nm is already a writable form.
+// No-op when v.nm is already a writable form. An in-memory map loaded because
+// no .sdx could be built has its .idx closed, and is swapped the same way.
 func (v *Volume) reopenIdxForWrite() error {
 	v.dataFileSyncLock.Lock()
 	defer v.dataFileSyncLock.Unlock()
@@ -74,8 +76,14 @@ func (v *Volume) reopenIdxForWrite() error {
 // reopenIdxForWriteLocked is reopenIdxForWrite for callers already holding
 // dataFileAccessLock (MarkVolumeReadonly).
 func (v *Volume) reopenIdxForWriteLocked() error {
-	oldNm, isSorted := v.nm.(*SortedFileNeedleMap)
-	if !isSorted {
+	oldNm := v.nm
+	switch nm := oldNm.(type) {
+	case *SortedFileNeedleMap:
+	case *NeedleMap:
+		if _, err := nm.indexFile.Stat(); !errors.Is(err, os.ErrClosed) {
+			return nil
+		}
+	default:
 		return nil
 	}
 
@@ -86,8 +94,8 @@ func (v *Volume) reopenIdxForWriteLocked() error {
 
 	// Build the replacement first; only swap once we have a live writable
 	// map. A construction failure must leave v.nm pointing at the original
-	// SortedFileNeedleMap so the caller (MarkVolumeWritable) can roll back
-	// cleanly instead of stranding the volume with v.nm == nil.
+	// map so the caller (MarkVolumeWritable) can roll back cleanly instead of
+	// stranding the volume with v.nm == nil.
 	var newNm NeedleMapper
 	switch v.needleMapKind {
 	case NeedleMapInMemory:
@@ -348,20 +356,24 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 		// to v.nm yields a non-nil interface over a nil receiver. Clear v.nm
 		// and close indexFile so the defer cleanup keys off v.nm cleanly.
 		if v.noWriteOrDelete || v.noWriteCanDelete {
-			if util.IsReadOnlyMount(v.dirIdx) && !isSortedFileFresh(v.IndexFileName()+".sdx", indexFile) {
+			useSortedFile := !util.IsReadOnlyMount(v.dirIdx) || isSortedFileFresh(v.IndexFileName()+".sdx", indexFile)
+			if useSortedFile {
+				if v.nm, err = NewSortedFileNeedleMap(v.IndexFileName(), indexFile, v.Version()); err != nil {
+					glog.Warningf("volume %d: loading sorted db %s, indexing in memory instead: %v", v.Id, v.FileName(".sdx"), err)
+					useSortedFile = false
+				}
+			}
+			if !useSortedFile {
 				// No usable .sdx and none can be written: index .idx in memory.
-				// Writes and deletes stay blocked by noWriteOrDelete.
 				if v.nm, err = LoadCompactNeedleMap(indexFile, v.Version()); err != nil {
 					glog.V(0).Infof("loading index %s to memory error: %v", v.FileName(".idx"), err)
 					v.nm = nil
 				}
-				// The map keeps indexFile only for appends this volume
-				// refuses; release the descriptor like SortedFileNeedleMap.
-				indexFile.Close()
-			} else if v.nm, err = NewSortedFileNeedleMap(v.IndexFileName(), indexFile, v.Version()); err != nil {
-				glog.V(0).Infof("loading sorted db %s error: %v", v.FileName(".sdx"), err)
-				v.nm = nil
-				indexFile.Close()
+				// Without deletes the map has nothing to append, so release
+				// the descriptor like SortedFileNeedleMap.
+				if err != nil || v.noWriteOrDelete {
+					indexFile.Close()
+				}
 			}
 		} else {
 			switch needleMapKind {
