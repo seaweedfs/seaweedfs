@@ -24,6 +24,7 @@ type recursiveFakeFiler struct {
 	declined       bool
 	recursiveCalls atomic.Int32
 	directoryCalls atomic.Int32
+	lookupCalls    atomic.Int32
 }
 
 func (f *recursiveFakeFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -34,6 +35,7 @@ func (f *recursiveFakeFiler) ListEntries(req *filer_pb.ListEntriesRequest, strea
 // LookupDirectoryEntry resolves the joined path, as the filer does: an empty
 // name is the directory itself, and "." and ".." segments are cleaned.
 func (f *recursiveFakeFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	f.lookupCalls.Add(1)
 	dir, name := toDirAndName(string(util.JoinPath(req.Directory, req.Name)))
 	return f.fakeBucketDeleteFiler.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 }
@@ -163,6 +165,29 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("a page that finishes the tree resumes from its own last key without lookups", func(t *testing.T) {
+		// Iceberg file names carry many '-' and '.', each a marker candidate: the
+		// pass that confirms the tree is done looked every one of them up.
+		keys := []string{"ns/t1/data/00000-0-3f2a4b1c-9d8e-4f7a-8b6c-1d2e3f4a5b6c.parquet",
+			"ns/t1/data/00001-1-0c9d8e7f-6a5b-4c3d-2e1f-0a9b8c7d6e5f.parquet",
+			"ns/t1/metadata/snap-123-1-3f2a4b1c-9d8e-4f7a-8b6c-1d2e3f4a5b6c.avro", "ns/t1-x/a", "ns/t1.y/b", "ns/t10/c"}
+		filer.entriesByDir = filerTreeOf("/buckets/test", keys, nil)
+		defer func() { filer.entriesByDir = recursiveListingTree() }()
+		want, _ := listAll(t, true, "", 1000)
+		before := filer.lookupCalls.Load()
+		got, pages := listAll(t, false, "", 1000)
+		require.Equal(t, want, got)
+		require.Equal(t, 1, pages)
+		require.Equal(t, int32(0), filer.lookupCalls.Load()-before, "lookups on a one-page walk")
+		// a client's own marker still looks its candidates up
+		for _, marker := range []string{"ns/t1", "ns/t1/data/00000-0-3f2a4b1c-9d8e-4f7a-8b6c-1d2e3f4a5b6c.parquet"} {
+			require.Equal(t, list(t, true, "", marker, 1000), list(t, false, "", marker, 1000), "marker %q", marker)
+		}
+		before = filer.lookupCalls.Load()
+		list(t, false, "", "ns/t1", 1000)
+		require.Greater(t, filer.lookupCalls.Load()-before, int32(0), "a client's marker is looked up")
+	})
 
 	t.Run("a filer that declines is asked again only after a while", func(t *testing.T) {
 		filer.declined = true
