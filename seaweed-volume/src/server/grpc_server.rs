@@ -2373,38 +2373,40 @@ impl VolumeServer for VolumeGrpcService {
         self.check_grpc_admin_auth(&request)?;
         let req = request.into_inner();
 
-        if let Some(new_state) = &req.state {
-            // One update at a time, as under the lock of Go's State.Update.
-            static UPDATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _updating = UPDATING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(new_state) = req.state {
+            let state = self.state.clone();
+            // The save can wait on a slow disk, and the next update on the save.
+            tokio::task::spawn_blocking(move || {
+                // One update at a time, as under the lock of Go's State.Update.
+                static UPDATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _updating = UPDATING.lock().unwrap_or_else(|e| e.into_inner());
 
-            // Go's State.Update checks version: if incoming version != stored version → error.
-            let current_version = self.state.state_version.load(Ordering::Relaxed);
-            if new_state.version != current_version {
-                return Err(Status::failed_precondition(format!(
-                    "version mismatch for VolumeServerState (got {}, want {})",
-                    new_state.version, current_version
-                )));
-            }
+                // Go's State.Update checks version: if incoming version != stored version → error.
+                let current_version = state.state_version.load(Ordering::Relaxed);
+                if new_state.version != current_version {
+                    return Err(Status::failed_precondition(format!(
+                        "version mismatch for VolumeServerState (got {}, want {})",
+                        new_state.version, current_version
+                    )));
+                }
 
-            // Saved first: a heartbeat may tell the master the state at any time.
-            let pb = volume_server_pb::VolumeServerState {
-                maintenance: new_state.maintenance,
-                version: current_version.wrapping_add(1),
-            };
-            if let Err(e) = save_state_file(&self.state.state_file_path, &pb) {
-                return Err(Status::internal(format!("failed to save state: {}", e)));
-            }
-            self.state
-                .maintenance
-                .store(pb.maintenance, Ordering::Relaxed);
-            self.state
-                .state_version
-                .store(pb.version, Ordering::Relaxed);
+                // Saved first: a heartbeat may tell the master the state at any time.
+                let pb = volume_server_pb::VolumeServerState {
+                    maintenance: new_state.maintenance,
+                    version: current_version.wrapping_add(1),
+                };
+                if let Err(e) = save_state_file(&state.state_file_path, &pb) {
+                    return Err(Status::internal(format!("failed to save state: {}", e)));
+                }
+                state.maintenance.store(pb.maintenance, Ordering::Relaxed);
+                state.state_version.store(pb.version, Ordering::Relaxed);
 
-            Ok(Response::new(volume_server_pb::SetStateResponse {
-                state: Some(pb),
-            }))
+                Ok(Response::new(volume_server_pb::SetStateResponse {
+                    state: Some(pb),
+                }))
+            })
+            .await
+            .map_err(|e| Status::internal(format!("set state: {}", e)))?
         } else {
             // nil state = no-op, return current state
             Ok(Response::new(volume_server_pb::SetStateResponse {
@@ -17379,16 +17381,21 @@ mod tests {
         // Opening a FIFO to write waits for a reader, as a slow disk would.
         let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
-        let saving = std::thread::spawn(move || {
-            futures::executor::block_on(service.set_state(enter())).map(|r| r.into_inner())
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let disk = std::thread::spawn(move || {
+            let held = finished.recv_timeout(std::time::Duration::from_secs(10));
+            std::fs::read(&path).unwrap();
+            held.is_ok()
         });
         let mut published_early = false;
         for _ in 0..100 {
             published_early |= state.maintenance.load(Ordering::Relaxed);
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
-        std::fs::read(&path).unwrap();
-        let saved = saving.join().unwrap().unwrap().state.unwrap();
+        let saving = tokio::spawn(async move { service.set_state(enter()).await });
+        let _ = finish.send(());
+        let saved = saving.await.unwrap().unwrap().into_inner().state.unwrap();
+        assert!(disk.join().unwrap(), "the save held the runtime worker");
         assert!(
             !published_early,
             "in maintenance before the state was saved"
