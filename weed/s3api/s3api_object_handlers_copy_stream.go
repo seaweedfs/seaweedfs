@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -123,13 +124,34 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 	// full-chunk fetches it depends on whether the chunk is stored gzipped.
 	bodyIsGzipped := srcResp.Header.Get("Content-Encoding") == "gzip"
 
-	// io.Pipe gives us a synchronous handoff: the producer goroutine builds
+	// The multipart framing around the chunk is rendered up front, so the
+	// POST can announce its whole length when the source announced the
+	// chunk's. The part's bytes never go through mw: they are copied from
+	// the source between the part header and the closing boundary.
+	var framing bytes.Buffer
+	mw := multipart.NewWriter(&framing)
+	contentType := mw.FormDataContentType()
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Disposition", mime.FormatMediaType("form-data",
+		map[string]string{"name": "file", "filename": ""}))
+	h.Set("Idempotency-Key", dstUrl)
+	if bodyIsGzipped {
+		h.Set("Content-Encoding", "gzip")
+	}
+	if _, err := mw.CreatePart(h); err != nil {
+		return fmt.Errorf("multipart create part: %w", err)
+	}
+	headLen := framing.Len()
+	if err := mw.Close(); err != nil {
+		return fmt.Errorf("multipart close: %w", err)
+	}
+	head, tail := framing.Bytes()[:headLen], framing.Bytes()[headLen:]
+
+	// io.Pipe gives us a synchronous handoff: the producer goroutine writes
 	// the multipart body, the consumer (HTTP transport) reads it. Writes
 	// block until reads consume them, so the in-flight footprint is the
 	// pipe's hand-off buffer — not the chunk size.
 	pipeReader, pipeWriter := io.Pipe()
-	mw := multipart.NewWriter(pipeWriter)
-	contentType := mw.FormDataContentType()
 
 	// A failed POST says nothing of which leg broke; the source's own read
 	// error does. Only a destination failure is worth another volume.
@@ -145,35 +167,17 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 			pipeWriter.CloseWithError(producerErr)
 		}()
 
-		h := make(textproto.MIMEHeader)
-		h.Set("Content-Disposition", mime.FormatMediaType("form-data",
-			map[string]string{"name": "file", "filename": ""}))
-		h.Set("Idempotency-Key", dstUrl)
-		if bodyIsGzipped {
-			h.Set("Content-Encoding", "gzip")
-		}
-
-		fw, err := mw.CreatePart(h)
-		if err != nil {
-			producerErr = fmt.Errorf("multipart create part: %w", err)
-			return
-		}
-
 		src := io.Reader(srcBody)
 		if digestWriter != nil && !bodyIsGzipped {
 			src = io.TeeReader(srcBody, digestWriter)
 		}
-		if _, err := io.Copy(fw, src); err != nil {
+		body := io.MultiReader(bytes.NewReader(head), src, bytes.NewReader(tail))
+		if _, err := io.Copy(pipeWriter, body); err != nil {
 			if shouldLogStreamError(err) {
 				glog.V(2).Infof("stream copy %s offset=%d size=%d: %v",
 					srcUrl, offset, size, err)
 			}
 			producerErr = fmt.Errorf("stream copy: %w", err)
-			return
-		}
-
-		if err := mw.Close(); err != nil {
-			producerErr = fmt.Errorf("multipart close: %w", err)
 			return
 		}
 	}()
@@ -182,6 +186,15 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 	if err != nil {
 		pipeReader.CloseWithError(err)
 		return fmt.Errorf("create POST request: %w", err)
+	}
+	// A body of unknown length goes out chunked, and a volume server then
+	// has to charge its upload limit for the largest file it accepts, which
+	// is many times a chunk: a few copies would fill it. srcResp.ContentLength
+	// counts the bytes on the wire, which are the bytes forwarded, gzipped or
+	// not; it is -1 when the source sent no length. A source that ends short
+	// of its length fails its read, and the POST with it.
+	if srcResp.ContentLength >= 0 {
+		req.ContentLength = int64(len(head)) + srcResp.ContentLength + int64(len(tail))
 	}
 	req.Header.Set("Content-Type", contentType)
 	for k, v := range contentLocationPairMap(objectPath) {

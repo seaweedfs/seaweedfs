@@ -2,9 +2,14 @@ package s3api
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/md5"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -355,5 +360,176 @@ func TestStreamCopyChunkRange_ContentLocation(t *testing.T) {
 	}
 	if got != "/buckets/b/a%20b" {
 		t.Errorf("Seaweed-Content-Location = %q, want %q", got, "/buckets/b/a%20b")
+	}
+}
+
+// copyUpload is what a destination volume received for one streamed copy.
+type copyUpload struct {
+	contentLength    int64
+	transferEncoding []string
+	bodyLen          int
+	data             []byte
+	contentEncoding  string
+	err              error
+}
+
+// recordCopyUploads serves as a destination volume and reports each upload,
+// complete or not, on the returned channel.
+func recordCopyUploads(t *testing.T) (*httptest.Server, chan copyUpload) {
+	uploads := make(chan copyUpload, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := copyUpload{contentLength: r.ContentLength, transferEncoding: r.TransferEncoding}
+		raw, err := io.ReadAll(r.Body)
+		got.bodyLen = len(raw)
+		if err == nil {
+			got.err = func() error {
+				_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+				if err != nil {
+					return err
+				}
+				part, err := multipart.NewReader(bytes.NewReader(raw), params["boundary"]).NextRawPart()
+				if err != nil {
+					return err
+				}
+				got.contentEncoding = part.Header.Get("Content-Encoding")
+				got.data, err = io.ReadAll(part)
+				return err
+			}()
+		} else {
+			got.err = err
+		}
+		uploads <- got
+		if got.err != nil {
+			http.Error(w, got.err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = fmt.Fprintf(w, `{"size":%d}`, len(got.data))
+	}))
+	t.Cleanup(server.Close)
+	return server, uploads
+}
+
+// A copied chunk goes out with its exact length whenever the source sent one,
+// so the destination volume can charge its upload limit for the bytes that
+// are coming rather than for the largest file it accepts. Only a source of
+// unknown length leaves the upload chunked.
+func TestStreamCopyChunkRangeSendsLength(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	chunk := bytes.Repeat([]byte("0123456789abcdef"), 64<<10)
+	var gzipped bytes.Buffer
+	gw := gzip.NewWriter(&gzipped)
+	_, _ = gw.Write(chunk)
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/gzip":
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", fmt.Sprint(gzipped.Len()))
+			_, _ = w.Write(gzipped.Bytes())
+		case "/unknown":
+			// headers sent before any byte: the response is chunked
+			w.(http.Flusher).Flush()
+			_, _ = w.Write(chunk)
+		default:
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(chunk))
+		}
+	}))
+	defer source.Close()
+
+	for _, tc := range []struct {
+		name         string
+		path         string
+		offset, size int64
+		isFullChunk  bool
+		wantData     []byte
+		wantEncoding string
+		wantLength   bool
+	}{
+		{"whole chunk", "/", 0, int64(len(chunk)), true, chunk, "", true},
+		{"gzipped chunk", "/gzip", 0, int64(len(chunk)), true, gzipped.Bytes(), "gzip", true},
+		{"range of a chunk", "/", 1000, 300000, false, chunk[1000:301000], "", true},
+		{"source of unknown length", "/unknown", 0, int64(len(chunk)), true, chunk, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			destination, uploads := recordCopyUploads(t)
+			assign := &filer_pb.AssignVolumeResponse{
+				FileId:   "3,01",
+				Location: &filer_pb.Location{Url: strings.TrimPrefix(destination.URL, "http://")},
+			}
+			digest := md5.New()
+			if err := (&S3ApiServer{}).streamCopyChunkRange(context.Background(), []string{source.URL + tc.path},
+				"2,01", tc.offset, tc.size, tc.isFullChunk, assign, digest, "/buckets/b/k"); err != nil {
+				t.Fatalf("stream copy: %v", err)
+			}
+			got := <-uploads
+			if got.err != nil {
+				t.Fatalf("destination could not read the upload: %v", got.err)
+			}
+			if tc.wantLength {
+				if got.contentLength != int64(got.bodyLen) || len(got.transferEncoding) != 0 {
+					t.Errorf("upload Content-Length=%d Transfer-Encoding=%v for a %d-byte body, want the exact length and no chunking",
+						got.contentLength, got.transferEncoding, got.bodyLen)
+				}
+			} else if got.contentLength != -1 || len(got.transferEncoding) != 1 || got.transferEncoding[0] != "chunked" {
+				t.Errorf("upload Content-Length=%d Transfer-Encoding=%v, want chunked", got.contentLength, got.transferEncoding)
+			}
+			if !bytes.Equal(got.data, tc.wantData) {
+				t.Errorf("stored %d bytes that differ from the %d bytes copied", len(got.data), len(tc.wantData))
+			}
+			if got.contentEncoding != tc.wantEncoding {
+				t.Errorf("stored Content-Encoding %q, want %q", got.contentEncoding, tc.wantEncoding)
+			}
+			// gzipped bytes are not the content, so they never reach the digest
+			wantDigest := md5.Sum(tc.wantData)
+			if tc.wantEncoding != "" {
+				wantDigest = md5.Sum(nil)
+			}
+			if !bytes.Equal(digest.Sum(nil), wantDigest[:]) {
+				t.Errorf("digest does not match the copied content")
+			}
+		})
+	}
+}
+
+// A source that breaks off before the length it announced fails the copy as
+// a source failure, which another volume cannot cure, and the destination is
+// never handed a whole chunk to store.
+func TestStreamCopyChunkRangeShortSource(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	chunk := bytes.Repeat([]byte("0123456789abcdef"), 64<<10)
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(len(chunk)))
+		_, _ = w.Write(chunk[:len(chunk)/2])
+		w.(http.Flusher).Flush()
+		if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+			conn.Close()
+		}
+	}))
+	defer source.Close()
+	destination, uploads := recordCopyUploads(t)
+	assign := &filer_pb.AssignVolumeResponse{
+		FileId:   "3,01",
+		Location: &filer_pb.Location{Url: strings.TrimPrefix(destination.URL, "http://")},
+	}
+
+	err := (&S3ApiServer{}).streamCopyChunkRange(context.Background(), []string{source.URL},
+		"2,01", 0, int64(len(chunk)), true, assign, nil, "/buckets/b/k")
+	if err == nil || !strings.Contains(err.Error(), "read "+source.URL) {
+		t.Fatalf("stream copy error=%v, want a read error of the source", err)
+	}
+	var ue *copyUploadError
+	if errors.As(err, &ue) {
+		t.Fatalf("a short source was reported as a failed upload, which would be retried on another volume: %v", err)
+	}
+	// Close waits for the destination's handler, if the upload reached it.
+	destination.Close()
+	close(uploads)
+	for got := range uploads {
+		if got.err == nil {
+			t.Fatalf("destination received a complete upload of %d bytes", len(got.data))
+		}
 	}
 }
