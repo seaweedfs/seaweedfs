@@ -2245,7 +2245,6 @@ func (s3a *S3ApiServer) uploadTransformedChunkData(chunkData []byte, assignResul
 		MimeType:          "",
 		PairMap:           contentLocationPairMap(objectPath),
 		Jwt:               security.EncodedJwt(assignResult.Auth),
-		BytesBuffer:       bytes.NewBuffer(make([]byte, 0, len(chunkData))),
 	}
 	uploader, err := operation.NewUploader()
 	if err != nil {
@@ -2274,20 +2273,8 @@ func (s3a *S3ApiServer) decryptChunkVolumeCipher(data []byte, chunk *filer_pb.Fi
 	return decrypted, nil
 }
 
-// multipartFramingOverhead reserves space for the multipart wrapper
-// upload_content writes around chunkData (boundary + Content-Disposition +
-// optional Content-Type/Content-Encoding/Content-MD5 headers + trailing
-// boundary). Real-world overhead is a few hundred bytes; rounding to 1 KiB
-// avoids a single grow on the buffer we hand to the multipart writer.
-const multipartFramingOverhead = 1024
-
 // newChunkUploadOption builds the operation.UploadOption used by every
-// chunk-copy upload. It always sets BytesBuffer to a fresh, per-call buffer
-// so upload_content does not fall back to the package-global
-// valyala/bytebufferpool — that pool retains every high-water buffer for the
-// process's lifetime, and under concurrent UploadPartCopy load it hoarded
-// one chunk-sized buffer per concurrent upload (see #6541). The per-call
-// buffer is GC'd as soon as the upload returns.
+// chunk-copy upload.
 func newChunkUploadOption(chunkData []byte, assignResult *filer_pb.AssignVolumeResponse, isCompressed bool, objectPath string) *operation.UploadOption {
 	dstUrl := fmt.Sprintf("http://%s/%s", assignResult.Location.Url, assignResult.FileId)
 	if assignResult.Fsync {
@@ -2300,7 +2287,6 @@ func newChunkUploadOption(chunkData []byte, assignResult *filer_pb.AssignVolumeR
 		MimeType:          "",
 		PairMap:           contentLocationPairMap(objectPath),
 		Jwt:               security.EncodedJwt(assignResult.Auth),
-		BytesBuffer:       bytes.NewBuffer(make([]byte, 0, len(chunkData)+multipartFramingOverhead)),
 	}
 }
 
