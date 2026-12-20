@@ -193,6 +193,7 @@ type WFS struct {
 	// filerCaps is what the filer's GetFilerConfiguration advertised; nil
 	// until a read succeeds (see filerHasCapability).
 	filerCaps             atomic.Pointer[filerCapabilities]
+	filerStores           sync.Map // filer address -> *knownFilerStore (see filerStore)
 	option                *Option
 	metaCache             *meta_cache.MetaCache
 	stats                 statsCache
