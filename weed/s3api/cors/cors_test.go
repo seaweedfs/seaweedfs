@@ -232,6 +232,24 @@ func TestParseRequest(t *testing.T) {
 			},
 		},
 		{
+			name: "preflight request with repeated header fields",
+			req: &http.Request{
+				Method: "OPTIONS",
+				Header: http.Header{
+					"Origin":                         []string{"http://example.com"},
+					"Access-Control-Request-Method":  []string{"PUT"},
+					"Access-Control-Request-Headers": []string{"", "Content-Type", "x-amz-meta-a, x-amz-meta-b"},
+				},
+			},
+			want: &CORSRequest{
+				Origin:                      "http://example.com",
+				Method:                      "OPTIONS",
+				IsPreflightRequest:          true,
+				AccessControlRequestMethod:  "PUT",
+				AccessControlRequestHeaders: []string{"Content-Type", "x-amz-meta-a", "x-amz-meta-b"},
+			},
+		},
+		{
 			name: "request without origin",
 			req: &http.Request{
 				Method: "GET",

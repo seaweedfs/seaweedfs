@@ -77,7 +77,7 @@ func ParseRequest(r *http.Request) *CORSRequest {
 		corsReq.IsPreflightRequest = true
 		corsReq.AccessControlRequestMethod = r.Header.Get("Access-Control-Request-Method")
 
-		if headers := r.Header.Get("Access-Control-Request-Headers"); headers != "" {
+		for _, headers := range r.Header.Values("Access-Control-Request-Headers") {
 			for _, header := range strings.Split(headers, ",") {
 				if header = strings.TrimSpace(header); header != "" {
 					corsReq.AccessControlRequestHeaders = append(corsReq.AccessControlRequestHeaders, header)
