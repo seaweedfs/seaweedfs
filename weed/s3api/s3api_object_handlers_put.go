@@ -3124,12 +3124,8 @@ func ObjectETag(entry *filer_pb.Entry) string {
 func objectETag(entry *filer_pb.Entry) string {
 	// Try to get ETag from Extended attributes first
 	if etagBytes, hasETag := entry.Extended[s3_constants.ExtETagKey]; hasETag {
-		etag := string(etagBytes)
-		if len(etag) > 0 {
-			if !strings.HasPrefix(etag, "\"") {
-				return "\"" + etag + "\""
-			}
-			return etag
+		if len(etagBytes) > 0 {
+			return quoteETag(string(etagBytes))
 		}
 		// Empty stored ETag — fall through to Md5/chunk-based calculation
 	}
