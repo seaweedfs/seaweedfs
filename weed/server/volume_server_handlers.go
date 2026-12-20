@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
@@ -309,7 +310,14 @@ func (vs *VolumeServer) handleGetRequest(w http.ResponseWriter, r *http.Request)
 // waitForUploadSlot, hands the request to PostHandler, and releases the
 // charge when PostHandler returns. A request that gets no budget is answered
 // by waitForUploadSlot (503 on timeout, 499 on cancellation).
+//
+// The write is tracked before the wait, so a delete that comes while it has
+// no budget or its body is still being read cancels it.
 func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Request) {
+	pending := vs.trackUpload(r)
+	defer pending.Untrack()
+	r = r.WithContext(context.WithValue(r.Context(), pendingUploadKey{}, pending))
+
 	charged := vs.uploadCharge(r)
 	if !vs.waitForUploadSlot(w, r, charged) {
 		return
@@ -319,6 +327,25 @@ func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Reque
 	// processes uploads
 	stats.WriteRequest()
 	vs.guard.WhiteList(vs.PostHandler)(w, r)
+}
+
+// pendingUploadKey is the request context key of the write PostHandler binds.
+type pendingUploadKey struct{}
+
+// trackUpload returns nil for an upload with no local volume or no valid file
+// id; PostHandler answers those.
+func (vs *VolumeServer) trackUpload(r *http.Request) *storage.PendingWrite {
+	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
+	volumeId, err := needle.NewVolumeId(vid)
+	if err != nil {
+		return nil
+	}
+	n := new(needle.Needle)
+	v := vs.store.GetVolume(volumeId)
+	if v == nil || n.ParsePath(fid) != nil {
+		return nil
+	}
+	return v.TrackPendingWrite(n)
 }
 
 func (vs *VolumeServer) privateStoreHandler(w http.ResponseWriter, r *http.Request) {

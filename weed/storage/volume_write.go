@@ -338,7 +338,7 @@ func (v *Volume) writeNeedle2(n *needle.Needle, checkCookie bool, fsync bool, is
 		return 0, 0, false, err
 	}
 
-	defer v.untrackPendingWrite(v.trackPendingWrite(n))
+	defer v.TrackPendingWrite(n).Untrack()
 
 	if n.Ttl == needle.EMPTY_TTL && v.Ttl != needle.EMPTY_TTL {
 		n.SetHasTtl()
@@ -383,8 +383,8 @@ func (v *Volume) appendWriteRequest(n *needle.Needle, checkCookie bool, fsync bo
 	}
 	// A write cancelled before it got here must not append: its delete may
 	// already be durable, and an unsynced row could outlive its tombstone.
-	if v.isCancelledWrite(n) {
-		return 0, 0, false, fmt.Errorf("needle %s: %w", needle.NewFileIdFromNeedle(v.Id, n), ErrorDeleted)
+	if err := v.CheckCancelledWrite(n); err != nil {
+		return 0, 0, false, err
 	}
 	if v.isFileUnchanged(n) {
 		size = Size(n.DataSize)

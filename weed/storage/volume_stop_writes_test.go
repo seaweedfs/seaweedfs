@@ -111,7 +111,7 @@ func TestRefusedDeleteKeepsPendingWrite(t *testing.T) {
 	for _, fsync := range []bool{false, true} {
 		v := newStopWritesTestVolume(t)
 		n := newRandomNeedle(1)
-		pending := v.trackPendingWrite(n)
+		pending := v.TrackPendingWrite(n)
 		del := func() error {
 			_, err := v.deleteNeedle2(&needle.Needle{Id: n.Id, Cookie: n.Cookie}, fsync)
 			return err
@@ -121,14 +121,14 @@ func TestRefusedDeleteKeepsPendingWrite(t *testing.T) {
 		if err := del(); err == nil {
 			t.Errorf("delete with fsync=%v went through", fsync)
 		}
-		if v.isCancelledWrite(n) {
+		if v.CheckCancelledWrite(n) != nil {
 			t.Errorf("a refused delete with fsync=%v cancelled a write", fsync)
 		}
 		v.ResumeWrites()
-		if err := del(); err != nil || !v.isCancelledWrite(n) {
+		if err := del(); err != nil || v.CheckCancelledWrite(n) == nil {
 			t.Errorf("delete with fsync=%v after the resume: %v", fsync, err)
 		}
-		v.untrackPendingWrite(pending)
+		pending.Untrack()
 	}
 }
 

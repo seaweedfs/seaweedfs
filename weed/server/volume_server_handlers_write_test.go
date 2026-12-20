@@ -9,6 +9,7 @@ import (
 	"errors"
 	"image"
 	"image/jpeg"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -107,6 +109,103 @@ func TestDeleteHandlerCancelsAWriteInItsFsyncWindow(t *testing.T) {
 			require.Equal(t, http.StatusNotFound, resp.Code)
 			release()
 			requireTakenBack(t, store, written, !tc.live)
+		})
+	}
+}
+
+// heldBody hands out its data, then holds the end of the body until released.
+type heldBody struct {
+	io.Reader
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *heldBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err == io.EOF {
+		b.once.Do(func() { close(b.entered) })
+		<-b.release
+	}
+	return n, err
+}
+
+func (b *heldBody) Close() error { return nil }
+
+func startHeldUpload(vs *VolumeServer, fid string) (*heldBody, <-chan *httptest.ResponseRecorder) {
+	body := &heldBody{Reader: strings.NewReader("late"), entered: make(chan struct{}), release: make(chan struct{})}
+	r := httptest.NewRequest(http.MethodPost, "/"+fid, body)
+	r.ContentLength = 4
+	r.Header.Set("Content-Type", "application/octet-stream")
+	answered := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		resp := httptest.NewRecorder()
+		vs.handleUploadRequest(resp, r)
+		answered <- resp
+	}()
+	return body, answered
+}
+
+// A replica delete that arrives before the write it undoes has reached the
+// volume finds nothing to delete, yet the write must not be stored afterwards.
+func TestDeleteHandlerCancelsAnUploadStillComingIn(t *testing.T) {
+	const fid = "1,01637037d6"
+	for _, tc := range []struct {
+		name     string
+		noBudget bool
+		remount  bool
+		delete   string
+		code     int
+	}{
+		{"reading the body", false, false, fid, http.StatusInternalServerError},
+		{"waiting for upload budget", true, false, fid, http.StatusInternalServerError},
+		{"volume remounted", false, true, fid, http.StatusInternalServerError},
+		{"other cookie", false, false, "1,01637037d7", http.StatusCreated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := newUploadLimitVolumeServer(10, 0, 0)
+			vs.store = newTraversalTestStore(t.TempDir())
+			t.Cleanup(vs.store.Close)
+			_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+			require.NoError(t, err)
+			vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+			if tc.noBudget {
+				vs.inFlightUploadDataSize = 10
+			}
+			waits := stats.VolumeServerHandlerCounter.WithLabelValues(stats.UploadLimitCond)
+			waited := testutil.ToFloat64(waits)
+
+			body, answered := startHeldUpload(vs, fid)
+			if tc.noBudget {
+				require.Eventually(t, func() bool { return testutil.ToFloat64(waits) > waited }, 4*time.Second, time.Millisecond)
+			} else {
+				<-body.entered
+			}
+			if tc.remount {
+				require.NoError(t, vs.store.UnmountVolume(1))
+				require.NoError(t, vs.store.MountVolume(1, nil))
+			}
+			resp := httptest.NewRecorder()
+			vs.DeleteHandler(resp, httptest.NewRequest(http.MethodDelete, "/"+tc.delete+"?type=replicate", nil))
+			require.Equal(t, http.StatusNotFound, resp.Code)
+			if tc.noBudget {
+				vs.releaseUploadSlot(10)
+			}
+			close(body.release)
+
+			resp = <-answered
+			require.Equal(t, tc.code, resp.Code, resp.Body.String())
+			_, err = vs.store.ReadVolumeNeedle(1, &needle.Needle{Id: 1}, nil, nil)
+			if tc.code == http.StatusCreated {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, storage.ErrorNotFound)
+
+			body, answered = startHeldUpload(vs, fid)
+			close(body.release)
+			resp = <-answered
+			require.Equal(t, http.StatusCreated, resp.Code, "a write after the delete: %s", resp.Body.String())
 		})
 	}
 }

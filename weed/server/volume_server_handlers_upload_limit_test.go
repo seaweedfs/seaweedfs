@@ -19,11 +19,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/stretchr/testify/require"
 )
 
 func newUploadLimitVolumeServer(limit, inFlight int64, timeout time.Duration) *VolumeServer {
 	return &VolumeServer{
+		store:                       &storage.Store{},
 		concurrentUploadLimit:       limit,
 		inFlightUploadDataSize:      inFlight,
 		inflightUploadDataTimeout:   timeout,

@@ -193,8 +193,7 @@ func TestWriteAfterCancelledWriteStaysLive(t *testing.T) {
 	defer func() { syncBatchAfter = prevAfter }()
 
 	queue := func(n *needle.Needle) *needle.AsyncRequest {
-		w := v.trackPendingWrite(n)
-		t.Cleanup(func() { v.untrackPendingWrite(w) })
+		t.Cleanup(v.TrackPendingWrite(n).Untrack)
 		r := needle.NewAsyncRequest(n, true)
 		r.ActualSize = needle.GetActualSize(Size(len(n.Data)), v.Version())
 		require.True(t, v.asyncRequestAppend(r))
