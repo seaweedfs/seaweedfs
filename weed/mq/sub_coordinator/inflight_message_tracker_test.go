@@ -220,3 +220,22 @@ func TestAcksAfterBackwardSeek(t *testing.T) {
 		}
 	}
 }
+
+func TestLateAckOfReplacedMessage(t *testing.T) {
+	imt := NewInflightMessageTracker(4)
+	imt.EnflightMessage([]byte("k"), 10)
+	// the wait for k timed out, so the next message with the key went out too
+	imt.EnflightMessage([]byte("k"), 20)
+
+	imt.AcknowledgeMessage([]byte("k"), 10)
+	if !imt.IsInflight([]byte("k")) {
+		t.Fatal("the late ack released the newer message")
+	}
+	if got := imt.GetOldestAckedTimestamp(); got != 10 {
+		t.Fatalf("watermark after the late ack = %d, want 10", got)
+	}
+	imt.AcknowledgeMessage([]byte("k"), 20)
+	if got := imt.GetOldestAckedTimestamp(); got != 20 {
+		t.Fatalf("watermark = %d, want 20", got)
+	}
+}

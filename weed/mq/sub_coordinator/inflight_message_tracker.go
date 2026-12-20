@@ -41,6 +41,8 @@ func (imt *InflightMessageTracker) AcknowledgeMessage(key []byte, tsNs int64) bo
 	defer imt.mu.Unlock()
 	timestamp, exists := imt.messages[string(key)]
 	if !exists || timestamp != tsNs {
+		// A newer message with the key may have replaced this one after its wait timed out.
+		imt.timestamps.AckTimestamp(tsNs)
 		return false
 	}
 	delete(imt.messages, string(key))
