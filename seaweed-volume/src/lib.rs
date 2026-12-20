@@ -2,6 +2,7 @@ pub mod config;
 pub mod images;
 pub mod malloc_tuning;
 pub mod metrics;
+pub mod open_file_limit;
 pub mod remote_storage;
 pub mod security;
 pub mod server;
