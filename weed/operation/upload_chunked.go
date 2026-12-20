@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -478,25 +479,41 @@ const cleanupJwtLookupTimeout = 10 * time.Second
 // stalls must not hold the upload, or the cleanup of the other holders.
 var cleanupDeleteTimeout = 10 * time.Second
 
-// pendingChunkCleanups counts the cleanups cleanUpChunk started that are still
-// running.
-var pendingChunkCleanups sync.WaitGroup
+// Cleanups counts deletes that outlive the request that started them. A
+// sync.WaitGroup panics when one starts while a stopping process waits, as an
+// upload the shutdown cut off does.
+type Cleanups struct {
+	running atomic.Int64
+}
+
+// Go runs cleanup in the background.
+func (c *Cleanups) Go(cleanup func()) {
+	c.running.Add(1)
+	go func() {
+		defer c.running.Add(-1)
+		cleanup()
+	}()
+}
+
+// Wait waits up to limit for the running cleanups and reports whether they
+// finished.
+func (c *Cleanups) Wait(limit time.Duration) bool {
+	for deadline := time.Now().Add(limit); c.running.Load() > 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
+	return true
+}
+
+// pendingChunkCleanups are the cleanups cleanUpChunk started.
+var pendingChunkCleanups Cleanups
 
 // WaitForChunkCleanups waits up to limit for the failed attempts of finished
 // uploads to be deleted, for a process about to stop. It reports whether every
 // cleanup finished.
 func WaitForChunkCleanups(limit time.Duration) bool {
-	cleaned := make(chan struct{})
-	go func() {
-		pendingChunkCleanups.Wait()
-		close(cleaned)
-	}()
-	select {
-	case <-cleaned:
-		return true
-	case <-time.After(limit):
-		return false
-	}
+	return pendingChunkCleanups.Wait(limit)
 }
 
 // cleanUpChunk deletes a failed attempt's fid from its holders without making
@@ -505,11 +522,9 @@ func WaitForChunkCleanups(limit time.Duration) bool {
 // cleanupDeleteTimeout per holder that the caller's client would otherwise
 // spend waiting for an answer the cleanup cannot change.
 func cleanUpChunk(hosts []string, fid string, jwt security.EncodedJwt, opt *ChunkedUploadOption) {
-	pendingChunkCleanups.Add(1)
-	go func() {
-		defer pendingChunkCleanups.Done()
+	pendingChunkCleanups.Go(func() {
 		deleteChunkFromHolders(hosts, fid, jwt, opt)
-	}()
+	})
 }
 
 // deleteChunkFromHolders best-effort removes a needle from each holder it landed

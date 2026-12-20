@@ -143,7 +143,7 @@ func TestPutFallbackKeepsWriteCondition(t *testing.T) {
 	if len(winner.GetChunks()) != 1 {
 		t.Fatalf("stored entry %+v, want writer 2's one chunk", winner)
 	}
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	deleted := volume.deleted()
 	if len(deleted) != 1 || sameFileChunks([]*filer_pb.FileChunk{{FileId: deleted[0]}}, winner.GetChunks()) {
 		t.Fatalf("deleted chunks %v, want only the refused writer's one chunk, not the stored %s", deleted, winner.GetChunks()[0].GetFileIdString())
@@ -169,7 +169,7 @@ func TestPutFallbackLostConditionalCreateKeepsChunks(t *testing.T) {
 	if _, code, _ := s3a.putToFiler(r, "/buckets/b/k", strings.NewReader("hello"), "b", "k", 1, 0, nil, false, ""); code == s3err.ErrNone {
 		t.Fatal("putToFiler succeeded although the create's outcome is unknown")
 	}
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks of a create that may have committed were deleted: %v", deleted)
 	}
@@ -199,7 +199,7 @@ func TestPutFallbackNameRefusalReclaimsChunks(t *testing.T) {
 	if _, code, _ := s3a.putToFiler(r, "/buckets/b/k", strings.NewReader("hello"), "b", "k", 1, 0, nil, false, ""); code != s3err.ErrKeyTooLongError {
 		t.Fatalf("putToFiler = %v, want ErrKeyTooLongError", code)
 	}
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 1 {
 		t.Fatalf("deleted chunks %v, want the one uploaded chunk", deleted)
 	}

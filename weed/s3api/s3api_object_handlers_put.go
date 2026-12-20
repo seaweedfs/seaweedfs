@@ -3459,13 +3459,11 @@ func (s3a *S3ApiServer) deleteOrphanedChunksAfterAnswer(chunks []*filer_pb.FileC
 	if len(chunks) == 0 {
 		return
 	}
-	s3a.orphanCleanups.Add(1)
-	go func() {
-		defer s3a.orphanCleanups.Done()
+	s3a.orphanCleanups.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), orphanCleanupTimeout)
 		defer cancel()
 		s3a.deleteOrphanedChunks(ctx, chunks)
-	}()
+	})
 }
 
 // deleteOrphanedChunks attempts to delete chunks that were uploaded but whose entry creation failed

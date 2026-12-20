@@ -742,7 +742,7 @@ func TestPutToFilerAmbiguousCreateKeepsChunks(t *testing.T) {
 	if etag == "" {
 		t.Fatal("expected an etag")
 	}
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks under a live entry were deleted: %v", deleted)
 	}
@@ -770,7 +770,7 @@ func TestPutToFilerPostCommitErrorKeepsChunks(t *testing.T) {
 	if etag == "" {
 		t.Fatal("expected an etag")
 	}
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks under a live entry were deleted: %v", deleted)
 	}
@@ -802,7 +802,7 @@ func TestPutToFilerPostCommitErrorOnFailoverFilerKeepsChunks(t *testing.T) {
 	if etag == "" {
 		t.Fatal("expected an etag")
 	}
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks under a live entry were deleted: %v", deleted)
 	}
@@ -823,7 +823,7 @@ func TestPutToFilerConfirmedFailureDeletesOrphans(t *testing.T) {
 	if code == s3err.ErrNone {
 		t.Fatal("expected an error when the entry was not created")
 	}
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) == 0 {
 		t.Fatal("orphaned chunks were not deleted")
 	}
@@ -850,7 +850,7 @@ func TestPutToFilerAmbiguousCreateWithStaleEntryKeepsChunks(t *testing.T) {
 	if code == s3err.ErrNone {
 		t.Fatal("expected an error when the create outcome is unknown")
 	}
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks were deleted while the create outcome was unverifiable: %v", deleted)
 	}
@@ -876,7 +876,7 @@ func TestPutToFilerUnverifiableCreateKeepsChunks(t *testing.T) {
 	if code == s3err.ErrNone {
 		t.Fatal("expected an error when the create outcome is unknown")
 	}
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks were deleted while the create outcome was unverifiable: %v", deleted)
 	}
@@ -914,7 +914,7 @@ func TestPutToFilerRoutedAmbiguousKeepsNewerWrite(t *testing.T) {
 	if got := filerImpl.entries["/buckets/b/o"]; got == nil || len(got.Chunks) == 0 || got.Chunks[0].FileId != newer.Chunks[0].FileId {
 		t.Fatalf("the newer write's entry was clobbered: %+v", got)
 	}
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks were deleted during recovery: %v", deleted)
 	}
@@ -1101,7 +1101,7 @@ func TestPutToFilerRecoveryCreateNotReplayed(t *testing.T) {
 	if got := filerA.entries["/buckets/b/o"]; got == nil || len(got.Chunks) != 1 {
 		t.Fatalf("the committed entry is missing on the owner: %+v", got)
 	}
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks under a live entry were deleted: %v", deleted)
 	}
@@ -1176,7 +1176,7 @@ func TestPutToFilerRoutedRecoveryOwnerDownIsUncertain(t *testing.T) {
 	if filerB.stores != 0 || len(filerB.conds) != 0 {
 		t.Fatalf("the conditional create failed over to another filer: stores=%d conds=%d", filerB.stores, len(filerB.conds))
 	}
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks of a recovery create that may have committed were deleted: %v", deleted)
 	}
@@ -1282,7 +1282,7 @@ func TestPutToFilerRoutedNameTooLong(t *testing.T) {
 			if filerImpl.txnCount != 1 || filerImpl.stores != 0 {
 				t.Fatalf("refused PUT was retried: %d transactions, %d creates", filerImpl.txnCount, filerImpl.stores)
 			}
-			s3a.orphanCleanups.Wait()
+			s3a.orphanCleanups.Wait(time.Minute)
 			if body != "" && len(volume.deleted()) == 0 {
 				t.Fatal("the refused PUT's chunks were not deleted")
 			}
@@ -1714,7 +1714,7 @@ func TestPutToFilerAnswersBeforeOrphanCleanup(t *testing.T) {
 
 	// The cleanup still runs, and deletes the one chunk that landed.
 	close(release)
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	volume.mu.Lock()
 	landed := make([]string, 0, len(volume.stored))
 	for fid := range volume.stored {
@@ -1767,7 +1767,7 @@ func TestPutToFilerRefusedWriteAnswersBeforeOrphanCleanup(t *testing.T) {
 				t.Fatal("the answer waited for the orphaned chunks to be deleted")
 			}
 			close(release)
-			s3a.orphanCleanups.Wait()
+			s3a.orphanCleanups.Wait(time.Minute)
 			if deleted := volume.deleted(); len(deleted) != 1 {
 				t.Fatalf("orphan cleanup deleted %v, want the one chunk that landed", deleted)
 			}

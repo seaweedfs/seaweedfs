@@ -124,9 +124,9 @@ type S3ApiServer struct {
 	s3_pb.UnimplementedSeaweedS3IamCacheServer
 	s3_lifecycle_pb.UnimplementedSeaweedS3LifecycleInternalServer
 	option                *S3ApiServerOption
-	recursiveListDeclined sync.Map       // bucket -> time.Time until which its filer is not asked again
-	recursiveListNotUntil atomic.Int64   // unix nanos until which no filer is asked, for any bucket: one answered that its store lists nothing recursively
-	orphanCleanups        sync.WaitGroup // deletes of failed writes' chunks still running after the answer
+	recursiveListDeclined sync.Map           // bucket -> time.Time until which its filer is not asked again
+	recursiveListNotUntil atomic.Int64       // unix nanos until which no filer is asked, for any bucket: one answered that its store lists nothing recursively
+	orphanCleanups        operation.Cleanups // deletes of failed writes' chunks still running after the answer
 	iam                   *IdentityAccessManagement
 	iamIntegration        *S3IAMIntegration // Advanced IAM integration for JWT authentication
 	cb                    *CircuitBreaker
@@ -649,15 +649,8 @@ func (s3a *S3ApiServer) applyTrustedProxies(v util.Configuration) {
 const shutdownCleanupWait = 10 * time.Second
 
 func (s3a *S3ApiServer) Shutdown() {
-	cleaned := make(chan struct{})
-	go func() {
-		s3a.orphanCleanups.Wait()
-		operation.WaitForChunkCleanups(shutdownCleanupWait)
-		close(cleaned)
-	}()
-	select {
-	case <-cleaned:
-	case <-time.After(shutdownCleanupWait):
+	deadline := time.Now().Add(shutdownCleanupWait)
+	if !s3a.orphanCleanups.Wait(shutdownCleanupWait) || !operation.WaitForChunkCleanups(time.Until(deadline)) {
 		glog.Warningf("S3 shutdown: chunks of failed writes are still being deleted after %v", shutdownCleanupWait)
 	}
 	if s3a.versionsReconcilerStop != nil {

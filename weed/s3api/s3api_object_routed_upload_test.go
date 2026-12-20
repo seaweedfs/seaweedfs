@@ -123,7 +123,7 @@ func TestMultipartPartCreateErrorChecksUploadOwner(t *testing.T) {
 	etag, code, _ := s3a.putToFiler(r, "/buckets/b/.uploads/up1/0001_x.part", strings.NewReader("part data"), "b", "", 1, 0, nil, false, "/buckets/b/dir/object")
 	require.Equal(t, s3err.ErrNone, code)
 	require.NotEmpty(t, etag)
-	s3a.orphanCleanups.Wait()
+	s3a.orphanCleanups.Wait(time.Minute)
 	require.Empty(t, volume.deleted(), "chunks under the stored part must survive")
 }
 
