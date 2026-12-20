@@ -155,7 +155,7 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 			inFlightGauge.Inc()
 			defer inFlightGauge.Dec()
 
-			localIsUnchanged, localErr = s.WriteVolumeNeedle(volumeId, n, true, fsync)
+			localIsUnchanged, localErr = s.WriteNeedle(vol, n, true, fsync)
 			stats.VolumeServerRequestHistogram.WithLabelValues(stats.WriteToLocalDisk).Observe(time.Since(start).Seconds())
 			if localErr != nil {
 				stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorWriteToLocalDisk).Inc()

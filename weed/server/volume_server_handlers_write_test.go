@@ -266,6 +266,49 @@ func TestUploadIsRefusedWhenRemountedDuringReplicaLookup(t *testing.T) {
 	require.ErrorIs(t, err, storage.ErrorNotFound)
 }
 
+// lookupHookContext runs hook before each value lookup.
+type lookupHookContext struct {
+	context.Context
+	hook func()
+}
+
+func (c lookupHookContext) Value(key any) any {
+	c.hook()
+	return c.Context.Value(key)
+}
+
+// A volume remounted after the write was bound to it does not take the write:
+// a delete reaching the new one finds nothing to cancel.
+func TestUploadIsRefusedWhenRemountedAfterBinding(t *testing.T) {
+	const vid = needle.VolumeId(1)
+	for _, fsync := range []string{"false", "true"} {
+		vs := newUploadLimitVolumeServer(10, 0, 0)
+		vs.store = newTraversalTestStore(t.TempDir())
+		t.Cleanup(vs.store.Close)
+		_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: uint32(vid), Version: uint32(needle.GetCurrentVersion())})
+		require.NoError(t, err)
+		n := &needle.Needle{Id: 1, Cookie: 0x1234, Data: []byte("late")}
+		n.Checksum = needle.NewCRC(n.Data)
+		bound := vs.store.GetVolume(vid)
+		pending := bound.TrackPendingWrite(n)
+		defer pending.Untrack()
+
+		var remount sync.Once
+		ctx := lookupHookContext{storage.ContextWithPendingWrite(context.Background(), pending), func() {
+			remount.Do(func() {
+				require.NoError(t, vs.store.UnmountVolume(vid))
+				require.NoError(t, vs.store.MountVolume(vid, nil))
+			})
+		}}
+		r := httptest.NewRequest(http.MethodPost, "/"+needle.NewFileIdFromNeedle(vid, n).String()+"?fsync="+fsync, nil)
+		_, err = topology.ReplicatedWrite(ctx, vs.GetMaster, vs.grpcDialOption, vs.store, vid, n, r, nil, "", "")
+		require.ErrorContains(t, err, "is closed", "fsync=%s", fsync)
+		require.NotSame(t, bound, vs.store.GetVolume(vid))
+		_, err = vs.store.ReadVolumeNeedle(vid, &needle.Needle{Id: 1}, nil, nil)
+		require.ErrorIs(t, err, storage.ErrorNotFound, "fsync=%s", fsync)
+	}
+}
+
 // A write cancelled while its body came in is not forwarded: the replicas
 // would keep a needle this server refuses.
 func TestCancelledUploadIsNotForwarded(t *testing.T) {
