@@ -33,10 +33,10 @@ func init() {
 	}
 }
 
-// SetRequireKeyCommitment toggles strict-commitment enforcement at runtime.
-// Used by tests and by future config-reload code paths.
-func SetRequireKeyCommitment(require bool) {
-	requireKeyCommitment.Store(require)
+// SetRequireKeyCommitment toggles strict-commitment enforcement at runtime
+// and returns the previous setting.
+func SetRequireKeyCommitment(require bool) bool {
+	return requireKeyCommitment.Swap(require)
 }
 
 // ComputeKeyCommitment computes an HMAC-SHA256 key commitment over the

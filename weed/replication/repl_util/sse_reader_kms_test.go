@@ -236,8 +236,8 @@ func TestMaybeDecryptReader_SSEKMSSinglePart(t *testing.T) {
 
 func TestMaybeDecryptReader_SSEKMSRequireKeyCommitment(t *testing.T) {
 	keyID := setupLocalKMS(t)
-	s3api.SetRequireKeyCommitment(true)
-	t.Cleanup(func() { s3api.SetRequireKeyCommitment(false) })
+	prev := s3api.SetRequireKeyCommitment(true)
+	t.Cleanup(func() { s3api.SetRequireKeyCommitment(prev) })
 
 	stripChunkCommitments := func(chunks []*filer_pb.FileChunk) []*filer_pb.FileChunk {
 		stripped := make([]*filer_pb.FileChunk, len(chunks))
