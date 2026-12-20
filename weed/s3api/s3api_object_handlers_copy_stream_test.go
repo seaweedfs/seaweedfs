@@ -301,6 +301,9 @@ func TestBufferedCopyAnswersSlowDownWhenSourceRefused(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := s3a.downloadChunkData(tc.sources, "1,test", 0, 4096, nil)
+			if err == nil {
+				t.Fatal("the download succeeded, want it to fail")
+			}
 			err = fmt.Errorf("download chunk data: %w", err)
 			if got := s3a.mapCopyErrorToS3Error(err); got != tc.want {
 				t.Fatalf("copy error %v maps to %v, want %v", err, got, tc.want)
