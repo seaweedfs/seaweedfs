@@ -180,14 +180,16 @@ func TestCollectVolumeIdsForTierUpload(t *testing.T) {
 	}
 }
 
-func TestRunTierUploadsOnePerSourceServer(t *testing.T) {
+func TestRunTierUploadPlanOnePerSourceServer(t *testing.T) {
 	sources := map[needle.VolumeId]string{1: "a", 2: "a", 3: "b", 4: "c", 5: "a", 6: "b"}
 	vids := []needle.VolumeId{1, 2, 3, 4, 5, 6}
 	for _, maxParallelization := range []int{1, 2, 5} {
+		want := min(maxParallelization, 3)
 		var mu sync.Mutex
 		running := make(map[string]int)
 		total, peak := 0, 0
 		var started []needle.VolumeId
+		firstGroup := make(chan struct{})
 		err := runTierUploadPlan(vids, slices.Clone[[]needle.VolumeId], sources, maxParallelization, func(vid needle.VolumeId) error {
 			mu.Lock()
 			started = append(started, vid)
@@ -197,7 +199,15 @@ func TestRunTierUploadsOnePerSourceServer(t *testing.T) {
 			if running[sources[vid]] > 1 {
 				t.Errorf("two uploads from %s at once", sources[vid])
 			}
+			if len(started) == want {
+				close(firstGroup)
+			}
 			mu.Unlock()
+			select {
+			case <-firstGroup:
+			case <-time.After(5 * time.Second):
+				t.Errorf("parallel %d: volume %d waited for %d uploads to start", maxParallelization, vid, want)
+			}
 			time.Sleep(10 * time.Millisecond)
 			mu.Lock()
 			running[sources[vid]]--
@@ -214,7 +224,7 @@ func TestRunTierUploadsOnePerSourceServer(t *testing.T) {
 		if len(started) != len(vids) {
 			t.Errorf("parallel %d: started %v", maxParallelization, started)
 		}
-		if want := min(maxParallelization, 3); peak != want {
+		if peak != want {
 			t.Errorf("parallel %d: peak %d uploads at once, want %d", maxParallelization, peak, want)
 		}
 		if maxParallelization == 1 && !slices.Equal(started, vids) {
