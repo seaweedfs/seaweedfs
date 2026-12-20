@@ -89,3 +89,25 @@ func TestParseUploadRefusesABodyOverTheLimit(t *testing.T) {
 		t.Fatalf("a body at the limit was refused: %v", err)
 	}
 }
+
+// A size limit larger than a buffer can hold, as a limit of 2 GiB or more on a
+// 32-bit build: a body that fills the largest buffer is over the limit, not cut
+// to fit it.
+func TestReadUploadBodyRefusesABodyLargerThanTheBuffer(t *testing.T) {
+	const sizeLimit, maxBuffer = 4096, 1024
+	for _, tc := range []struct {
+		name string
+		body int
+		want int64
+	}{
+		{"fills the buffer", maxBuffer + 500, sizeLimit + 1},
+		{"fits the buffer", maxBuffer - 1, maxBuffer - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, err := readUploadBodyUpTo(new(bytes.Buffer), bytes.NewReader(make([]byte, tc.body)), sizeLimit, int64(tc.body), maxBuffer)
+			if err != nil || n != tc.want {
+				t.Fatalf("read %d, err %v, want %d", n, err, tc.want)
+			}
+		})
+	}
+}

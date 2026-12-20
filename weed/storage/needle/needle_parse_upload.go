@@ -52,7 +52,20 @@ func eagerPreGrow(bytesBuffer *bytes.Buffer, contentLength, sizeLimit int64) {
 // grew a buffer the body filled exactly to twice its size, so each write held
 // about twice what it was charged.
 func readUploadBody(bytesBuffer *bytes.Buffer, body io.Reader, sizeLimit, contentLength int64) (int64, error) {
-	return util.ReadUpTo(bytesBuffer, body, int(min(sizeLimit+1, math.MaxInt)), int(min(contentLength, math.MaxInt)))
+	return readUploadBodyUpTo(bytesBuffer, body, sizeLimit, contentLength, math.MaxInt)
+}
+
+// readUploadBodyUpTo is readUploadBody for a buffer that holds at most
+// maxBuffer bytes. When sizeLimit+1 is more than that, as for a limit of 2 GiB
+// or more on a 32-bit build, a body that fills the buffer is reported as
+// sizeLimit+1 bytes, over the limit, rather than taken whole when it was cut.
+func readUploadBodyUpTo(bytesBuffer *bytes.Buffer, body io.Reader, sizeLimit, contentLength, maxBuffer int64) (int64, error) {
+	limit := min(sizeLimit+1, maxBuffer)
+	n, err := util.ReadUpTo(bytesBuffer, body, int(limit), int(min(contentLength, maxBuffer)))
+	if n == limit && limit <= sizeLimit {
+		n = sizeLimit + 1
+	}
+	return n, err
 }
 
 type ParsedUpload struct {
