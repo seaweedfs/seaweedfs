@@ -6,8 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 )
@@ -90,6 +92,29 @@ func TestCollectHeartbeatCarriesState(t *testing.T) {
 	}
 	if !store.CollectHeartbeat().GetState().GetMaintenance() {
 		t.Error("heartbeat did not report maintenance mode after it was switched on")
+	}
+}
+
+func TestCollectHeartbeatReadsStateLast(t *testing.T) {
+	store := newTestStore(t, 1)
+	lastSet := stats.VolumeServerIoQuarantineGauge.WithLabelValues("ec_shard")
+	lastSet.Set(-1)
+
+	store.State.mu.Lock()
+	collected := make(chan struct{})
+	go func() {
+		defer close(collected)
+		store.CollectHeartbeat()
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for testutil.ToFloat64(lastSet) < 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	early := testutil.ToFloat64(lastSet) < 0
+	store.State.mu.Unlock()
+	<-collected
+	if early {
+		t.Error("the state was read before the ec volumes, whose locks can take long")
 	}
 }
 
