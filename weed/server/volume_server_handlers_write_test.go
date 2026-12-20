@@ -278,15 +278,12 @@ func (c lookupHookContext) Value(key any) any {
 }
 
 // A volume remounted after the write was bound to it does not take the write:
-// a delete reaching the new one finds nothing to cancel.
+// a delete reaching the new one finds nothing to cancel. The replicas do not
+// get it either, and a forwarded write is refused by the write itself.
 func TestUploadIsRefusedWhenRemountedAfterBinding(t *testing.T) {
-	const vid = needle.VolumeId(1)
-	for _, fsync := range []string{"false", "true"} {
-		vs := newUploadLimitVolumeServer(10, 0, 0)
-		vs.store = newTraversalTestStore(t.TempDir())
-		t.Cleanup(vs.store.Close)
-		_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: uint32(vid), Version: uint32(needle.GetCurrentVersion())})
-		require.NoError(t, err)
+	for i, query := range []string{"fsync=false", "fsync=true", "type=replicate&fsync=false", "type=replicate&fsync=true"} {
+		vid := needle.VolumeId(849300210 + i)
+		vs, forwards := newReplicatedUploadServer(t, vid)
 		n := &needle.Needle{Id: 1, Cookie: 0x1234, Data: []byte("late")}
 		n.Checksum = needle.NewCRC(n.Data)
 		bound := vs.store.GetVolume(vid)
@@ -300,12 +297,13 @@ func TestUploadIsRefusedWhenRemountedAfterBinding(t *testing.T) {
 				require.NoError(t, vs.store.MountVolume(vid, nil))
 			})
 		}}
-		r := httptest.NewRequest(http.MethodPost, "/"+needle.NewFileIdFromNeedle(vid, n).String()+"?fsync="+fsync, nil)
-		_, err = topology.ReplicatedWrite(ctx, vs.GetMaster, vs.grpcDialOption, vs.store, vid, n, r, nil, "", "")
-		require.ErrorContains(t, err, "is closed", "fsync=%s", fsync)
+		r := httptest.NewRequest(http.MethodPost, "/"+needle.NewFileIdFromNeedle(vid, n).String()+"?"+query, nil)
+		_, err := topology.ReplicatedWrite(ctx, vs.GetMaster, vs.grpcDialOption, vs.store, vid, n, r, nil, "", "")
+		require.ErrorContains(t, err, "is closed", query)
+		require.Zero(t, forwards.Load(), query)
 		require.NotSame(t, bound, vs.store.GetVolume(vid))
 		_, err = vs.store.ReadVolumeNeedle(vid, &needle.Needle{Id: 1}, nil, nil)
-		require.ErrorIs(t, err, storage.ErrorNotFound, "fsync=%s", fsync)
+		require.ErrorIs(t, err, storage.ErrorNotFound, query)
 	}
 }
 

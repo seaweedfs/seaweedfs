@@ -15,6 +15,7 @@ func TestVolumeCheckWritableMatchesWrite(t *testing.T) {
 		name     string
 		refuse   func(v *Volume)
 		readOnly bool
+		closed   bool
 	}{
 		{name: "writable", refuse: func(v *Volume) {}},
 		{name: "no write or delete", readOnly: true, refuse: func(v *Volume) {
@@ -36,6 +37,7 @@ func TestVolumeCheckWritableMatchesWrite(t *testing.T) {
 			v.ioUnavailable = true
 			v.noWriteLock.Unlock()
 		}},
+		{name: "closed", closed: true, refuse: func(v *Volume) { v.Close() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -50,6 +52,12 @@ func TestVolumeCheckWritableMatchesWrite(t *testing.T) {
 			s := &Store{Locations: []*DiskLocation{{volumes: map[needle.VolumeId]*Volume{v.Id: v}}}}
 			_, writeErr := s.WriteVolumeNeedle(v.Id, newRandomNeedle(1), true, false)
 
+			if tc.closed {
+				if checkErr == nil || writeErr == nil || writeErr.Error() != checkErr.Error() {
+					t.Fatalf("closed volume: CheckWritable = %v, WriteVolumeNeedle = %v", checkErr, writeErr)
+				}
+				return
+			}
 			if !tc.readOnly {
 				if checkErr != nil || writeErr != nil {
 					t.Fatalf("writable volume: CheckWritable = %v, WriteVolumeNeedle = %v", checkErr, writeErr)
