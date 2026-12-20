@@ -633,6 +633,11 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 			if !registered.Load() || redirected.Load() {
 				return nil
 			}
+			select {
+			case <-vs.stopChan: // leaving, so let the master drop the server
+				return nil
+			default:
+			}
 			return stream.Send(&master_pb.Heartbeat{
 				Ip:         ip,
 				Port:       port,

@@ -1413,7 +1413,8 @@ impl KeepAlive<'_> {
                         silent = true;
                         continue;
                     }
-                    if !self.registered.load(Ordering::Relaxed) {
+                    // A server told to leave lets the master drop it.
+                    if !self.registered.load(Ordering::Relaxed) || is_stopping(self.state) {
                         continue;
                     }
                     // A full queue is heartbeats the master has yet to read.
@@ -3765,6 +3766,31 @@ mod tests {
         let _ = release.send(());
         assert_eq!(pass.await, 7);
         assert!(rx.try_recv().is_err(), "nothing is sent past the limit");
+    }
+
+    // Mirrors Go's TestStuckVolumeKeepalivesStopOnLeave.
+    #[tokio::test]
+    async fn test_slow_pass_sends_no_keepalive_once_leaving() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
+        let period = Duration::from_millis(20);
+        let alive = KeepAlive {
+            config: &test_config(),
+            state: &state,
+            tx: &tx,
+            registered: &AtomicBool::new(true),
+            period,
+            limit: Duration::from_secs(60),
+        };
+        let mut pass = Box::pin(alive.during(std::future::pending::<()>()));
+        assert!(tokio::time::timeout(period * 5, &mut pass).await.is_err());
+        assert!(rx.try_recv().is_ok(), "no keepalive during a slow pass");
+
+        *state.is_stopping.write().unwrap() = true;
+        while rx.try_recv().is_ok() {}
+        assert!(tokio::time::timeout(period * 5, &mut pass).await.is_err());
+        assert!(rx.try_recv().is_err(), "a keepalive after the server left");
     }
 
     #[tokio::test]

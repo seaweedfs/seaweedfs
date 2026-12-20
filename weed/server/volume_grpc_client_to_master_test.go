@@ -1539,3 +1539,27 @@ func TestQueuedStateDoesNotUndoAKeepalive(t *testing.T) {
 		}
 	}
 }
+
+// A server told to leave while a heartbeat is held goes silent, so that the
+// master drops it.
+func TestStuckVolumeKeepalivesStopOnLeave(t *testing.T) {
+	const pulse = 300 * time.Millisecond
+	master := &fakeHeartbeatMaster{heartbeats: make(chan *master_pb.Heartbeat, 256)}
+	address := startFakeMasterServerForLeaderLookup(t, master)
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.store.SetVolumeSizeLimit(1 << 30)
+	disk := holdVolume(t, vs)
+	run := startHeartbeatWithPulse(t, vs, address, pulse)
+	defer close(disk.release)
+	holdHeartbeat(t, master, disk)
+	waitForCurrentMaster(t, vs, address)
+	if len(keepalivesWithin(master, 4*pulse)) == 0 {
+		t.Fatal("no keepalive while the volume was stuck")
+	}
+
+	run.stop()
+	keepalivesWithin(master, pulse/2) // those sent before
+	if sent := keepalivesWithin(master, 4*pulse); len(sent) > 0 {
+		t.Fatalf("%d keepalives after the server left", len(sent))
+	}
+}
