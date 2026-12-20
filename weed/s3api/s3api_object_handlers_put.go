@@ -946,13 +946,13 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			glog.Errorf("putToFiler: chunked upload failed: %v", err)
 		}
 
-		// CRITICAL: Cleanup orphaned chunks before returning error
-		// UploadReaderInChunks now returns partial results even on error,
-		// allowing us to cleanup any chunks that were successfully uploaded
-		// before the failure occurred
+		// UploadReaderInChunks returns the chunks that landed before the
+		// failure. Delete them after answering: under load the volumes take
+		// seconds per delete, and a client that waits for them as well as for
+		// the failed upload gives up before it is told to slow down.
 		if chunkResult != nil && len(chunkResult.FileChunks) > 0 {
-			glog.Warningf("putToFiler: Upload failed, attempting to cleanup %d orphaned chunks", len(chunkResult.FileChunks))
-			s3a.deleteOrphanedChunks(context.Background(), chunkResult.FileChunks)
+			glog.Warningf("putToFiler: Upload failed, cleaning up %d orphaned chunks after the answer", len(chunkResult.FileChunks))
+			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
 		}
 
 		return "", mapChunkedUploadErrorToS3Error(r.Context(), err), SSEResponseMetadata{}
@@ -3447,6 +3447,22 @@ func (s3a *S3ApiServer) lookupVolumeJwt(ctx context.Context, fileId string) secu
 		return ""
 	}
 	return operation.LookupJwt(ctx, s3a.masterClient.GetMaster(ctx), s3a.option.GrpcDialOption, fileId)
+}
+
+// orphanCleanupTimeout bounds a cleanup that runs after the answer, so one
+// stuck volume cannot keep its goroutines.
+const orphanCleanupTimeout = time.Minute
+
+// deleteOrphanedChunksAfterAnswer deletes chunks a failed write left behind
+// without holding the request; s3a.orphanCleanups counts the ones running.
+func (s3a *S3ApiServer) deleteOrphanedChunksAfterAnswer(chunks []*filer_pb.FileChunk) {
+	s3a.orphanCleanups.Add(1)
+	go func() {
+		defer s3a.orphanCleanups.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), orphanCleanupTimeout)
+		defer cancel()
+		s3a.deleteOrphanedChunks(ctx, chunks)
+	}()
 }
 
 // deleteOrphanedChunks attempts to delete chunks that were uploaded but whose entry creation failed

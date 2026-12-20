@@ -257,7 +257,7 @@ uploadLoop:
 				// failed write can still leave a copy behind. No chunk will name
 				// this fid whether we retry or give up here, and an unreferenced
 				// needle is not garbage vacuum can find, so drop it either way.
-				deleteChunkFromHolders(chunkHolders(assignResult), assignResult.Fid, jwt, opt)
+				cleanUpChunk(chunkHolders(assignResult), assignResult.Fid, jwt, opt)
 				if attempt == chunkAssignAttempts || !ShouldReassignUpload(uploadResultErr) || objectFailed() {
 					break
 				}
@@ -462,7 +462,7 @@ func uploadChunkToHolders(ctx context.Context, hosts []string, fid string, prepa
 		// did not answer (cancelled, the caller gone) may still commit what it
 		// already received; the chunk loop's cleanup in uploadReaderInChunks
 		// deletes the fid from every holder after any failed attempt.
-		deleteChunkFromHolders(succeeded, fid, jwt, opt)
+		cleanUpChunk(succeeded, fid, jwt, opt)
 		return nil, firstErr
 	}
 	return first, nil
@@ -477,6 +477,23 @@ const cleanupJwtLookupTimeout = 10 * time.Second
 // The holder asked is often the one that just failed the write, and one that
 // stalls must not hold the upload, or the cleanup of the other holders.
 var cleanupDeleteTimeout = 10 * time.Second
+
+// pendingChunkCleanups counts the cleanups cleanUpChunk started that are still
+// running, so a test can wait for them.
+var pendingChunkCleanups sync.WaitGroup
+
+// cleanUpChunk deletes a failed attempt's fid from its holders without making
+// the upload wait for it. The holder asked is often the one that just failed
+// the write, and a delete waits behind that holder's queued writes: up to
+// cleanupDeleteTimeout per holder that the caller's client would otherwise
+// spend waiting for an answer the cleanup cannot change.
+func cleanUpChunk(hosts []string, fid string, jwt security.EncodedJwt, opt *ChunkedUploadOption) {
+	pendingChunkCleanups.Add(1)
+	go func() {
+		defer pendingChunkCleanups.Done()
+		deleteChunkFromHolders(hosts, fid, jwt, opt)
+	}()
+}
 
 // deleteChunkFromHolders best-effort removes a needle from each holder it landed
 // on, using type=replicate so the volume drops only its local copy. A failed

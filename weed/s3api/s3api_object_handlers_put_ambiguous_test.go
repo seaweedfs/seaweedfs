@@ -52,6 +52,11 @@ type fakeVolumeServer struct {
 	// an over-budget volume server does; uploads counts the POSTs.
 	uploadStatus int
 	uploads      int
+	// storeFirst, with uploadStatus set, lets the first storeFirst uploads
+	// land before the refusals start.
+	storeFirst int
+	// holdBatchDelete, when set, makes BatchDelete wait until it is closed.
+	holdBatchDelete chan struct{}
 	// holdUploads makes an upload read its body, then wait for the request to
 	// be cancelled; uploadsHeld and uploadsCancelled count them. gotUpload is
 	// signalled (once per held upload) when the body has been read.
@@ -70,6 +75,12 @@ type fakeVolumeServer struct {
 }
 
 func (f *fakeVolumeServer) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
+	f.mu.Lock()
+	hold := f.holdBatchDelete
+	f.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	resp := &volume_server_pb.BatchDeleteResponse{}
@@ -144,6 +155,9 @@ func startFakeVolumeServer(t *testing.T) *fakeVolumeServer {
 		status := v.uploadStatus
 		if r.Method == http.MethodPost {
 			v.uploads++
+			if v.uploads <= v.storeFirst {
+				status = 0
+			}
 		} else {
 			status = 0
 		}
@@ -1652,6 +1666,54 @@ func TestPutToFilerVolumeOverloadAnswersSlowDown(t *testing.T) {
 	}
 }
 
+// A write that fails part way answers SlowDown without waiting for the chunks
+// that landed to be deleted: under load a volume takes seconds per delete, and
+// a client still waiting for them gives up and sends the PUT again.
+func TestPutToFilerAnswersBeforeOrphanCleanup(t *testing.T) {
+	volume := startFakeVolumeServer(t)
+	release := make(chan struct{})
+	volume.mu.Lock()
+	volume.uploadStatus = http.StatusServiceUnavailable
+	volume.storeFirst = 1
+	volume.holdBatchDelete = release
+	volume.mu.Unlock()
+	filerImpl := &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}, apply: true}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+	s3a.option.MaxMB = 1
+
+	r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+	done := make(chan s3err.ErrorCode, 1)
+	go func() {
+		_, code, _ := s3a.putToFiler(r, "/buckets/b/o", bytes.NewReader(make([]byte, 3<<20)), "b", "o", 1, 0, nil, false, "")
+		done <- code
+	}()
+	select {
+	case code := <-done:
+		if code != s3err.ErrTooManyRequest {
+			t.Fatalf("putToFiler returned %v, want ErrTooManyRequest (SlowDown)", code)
+		}
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("the answer waited for the orphaned chunks to be deleted")
+	}
+	if deleted := volume.deleted(); len(deleted) != 0 {
+		t.Fatalf("orphans deleted before the hold was released: %v", deleted)
+	}
+
+	// The cleanup still runs, and deletes the one chunk that landed.
+	close(release)
+	s3a.orphanCleanups.Wait()
+	volume.mu.Lock()
+	landed := make([]string, 0, len(volume.stored))
+	for fid := range volume.stored {
+		landed = append(landed, fid)
+	}
+	volume.mu.Unlock()
+	if deleted := volume.deleted(); len(landed) != 1 || len(deleted) != 1 || deleted[0] != landed[0] {
+		t.Fatalf("orphan cleanup deleted %v, want only the chunk that landed, %v", deleted, landed)
+	}
+}
+
 // The client going away must stop the chunk uploads: they follow the request
 // context instead of running on, holding buffers, until a volume times out.
 func TestPutToFilerClientGoneCancelsChunkUploads(t *testing.T) {
@@ -1708,11 +1770,14 @@ func TestPutToFilerClientGoneCancelsChunkUploads(t *testing.T) {
 
 	// The volume commits on a context that ignores the cancel, so a body it
 	// already holds may still land: the cancelled chunk's fid must be deleted
-	// rather than left as a needle nothing references.
+	// rather than left as a needle nothing references. The delete runs after
+	// the upload returned, so give it a moment.
 	filerImpl.mu.Lock()
 	assigned := fmt.Sprintf("3,%016x%08x", filerImpl.nextKey, uint32(filerImpl.nextKey))
 	filerImpl.mu.Unlock()
-	if deleted := volume.httpDeleted(); !slices.Contains(deleted, assigned) {
-		t.Fatalf("the cancelled chunk %s was not deleted, deletes=%v", assigned, deleted)
+	for deadline := time.Now().Add(5 * time.Second); !slices.Contains(volume.httpDeleted(), assigned); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the cancelled chunk %s was not deleted, deletes=%v", assigned, volume.httpDeleted())
+		}
 	}
 }

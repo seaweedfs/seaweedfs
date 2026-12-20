@@ -938,6 +938,8 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			if got := post(old, packed, wire); got.Code != http.StatusForbidden {
 				t.Fatalf("second range refusal: %d", got.Code)
 			}
+			// a failed upload's chunks are deleted after the answer
+			s3a.orphanCleanups.Wait()
 			removed := deletes.deleted()[before:]
 			fid := fmt.Sprintf("3,%08x01", first)
 			if len(vol.stored(fid)) != mb || len(removed) != 1 || removed[0] != fid {
