@@ -3045,7 +3045,7 @@ async fn read_upload_part(
 
 /// The failure to read the request body inside a multipart error, as opposed
 /// to a malformed form.
-fn multipart_body_error(e: multer::Error) -> Option<String> {
+fn multipart_body_error(e: &multer::Error) -> Option<String> {
     match e {
         multer::Error::StreamSizeExceeded { .. } => Some("length limit exceeded".to_string()),
         multer::Error::StreamReadFailed(e) => Some(e.to_string()),
@@ -3307,16 +3307,28 @@ pub async fn post_handler(
         let mut file_content_md5: Option<String> = None;
         let mut form_fields = std::collections::HashMap::new();
 
+        let form_error = |e: String| {
+            json_error_with_query(
+                StatusCode::BAD_REQUEST,
+                format!("read form: {e}"),
+                Some(&query),
+            )
+        };
         loop {
-            // A malformed form ends the parts; a body that could not be read
-            // fails the write, as it did when the body was read first.
-            let mut field = match multipart.next_field().await {
+            // A body that could not be read fails the write, as it did when the
+            // body was read first. A malformed form ends the parts, but as in
+            // Go it needs a first one.
+            let next = multipart.next_field().await;
+            if let Err(e) = &next
+                && let Some(e) = multipart_body_error(e)
+            {
+                return body_read_error(e);
+            }
+            let mut field = match next {
                 Ok(Some(field)) => field,
-                Ok(None) => break,
-                Err(e) => match multipart_body_error(e) {
-                    Some(e) => return body_read_error(e),
-                    None => break,
-                },
+                _ if seen_part => break,
+                Ok(None) => return form_error("no part".to_string()),
+                Err(e) => return form_error(e.to_string()),
             };
             let field_name = field.name().map(|s| s.to_string());
             let fname = part_file_name(&field).map(|name| clean_windows_path_base(&name));
@@ -3340,8 +3352,10 @@ pub async fn post_handler(
             let candidate = file_data.is_none() && (fname.is_some() || !seen_part);
             let data = match read_upload_part(&mut field, expect, candidate).await {
                 Ok(data) => data,
-                Err(e) => match multipart_body_error(e) {
+                Err(e) => match multipart_body_error(&e) {
                     Some(e) => return body_read_error(e),
+                    // The needle's data is cut short.
+                    None if candidate => return form_error(e.to_string()),
                     None => continue,
                 },
             };
@@ -10735,6 +10749,48 @@ Content-Type: application/octet-stream\r\n\r\n"
                 "multipart {multipart}: {body}"
             );
             assert!(stored_upload(&state, id).is_err(), "multipart {multipart}");
+        }
+    }
+
+    /// A form that ends inside its file part, or holds no part, stores nothing,
+    /// as in Go. One cut after the file part has the whole file.
+    #[tokio::test]
+    async fn http_upload_refuses_a_form_without_a_whole_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload = vec![5u8; 20_000];
+        let form = upload_form(&payload);
+        let mut trailing = form[..form.len() - 4].to_vec();
+        trailing.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\ncut");
+        for (id, name, body, stored) in [
+            (
+                0x6e7a_0d31u64,
+                "cut inside the file part",
+                form[..10_000].to_vec(),
+                false,
+            ),
+            (
+                0x6e7a_0d32,
+                "cut inside the part headers",
+                form[..20].to_vec(),
+                false,
+            ),
+            (0x6e7a_0d33, "no part", b"--b--\r\n".to_vec(), false),
+            (0x6e7a_0d34, "cut inside a later field", trailing, true),
+        ] {
+            let response = post_in_pieces(&state, id, true, body, true, false).await;
+            let want = if stored {
+                StatusCode::CREATED
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(response.status(), want, "{name}");
+            let found = stored_upload(&state, id);
+            if stored {
+                assert_eq!(found.as_deref(), Ok(&payload[..]), "{name}");
+            } else {
+                assert!(found.is_err(), "{name}");
+            }
         }
     }
 
