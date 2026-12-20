@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -106,4 +108,31 @@ func TestReadChunkRangeRemembersUnansweringHolder(t *testing.T) {
 		reader.Close()
 	}
 	assert.LessOrEqual(t, asked.Load(), int32(1))
+}
+
+// A holder can take most of a token's life to fail, so each one gets its own.
+func TestReadChunkRangeMintsTokenPerHolder(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	var minted atomic.Int32
+	security.SetVolumeReadTokenProvider(func(context.Context, string) string {
+		return fmt.Sprintf("token-%d", minted.Add(1))
+	})
+	defer security.SetVolumeReadTokenProvider(nil)
+
+	seen := make(chan string, 2)
+	var holders []string
+	for range 2 {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen <- r.Header.Get("Authorization")
+			http.Error(w, "refused", http.StatusServiceUnavailable)
+		}))
+		defer server.Close()
+		holders = append(holders, strings.TrimPrefix(server.URL, "http://"))
+	}
+
+	s3a := newPutTestServer(t, startFakeFiler(t, &holdersLookupFiler{holders: holders}))
+	_, err := s3a.readChunkRange(context.Background(), "1,0123456789ab", 2, 4, false)
+	require.Error(t, err)
+	assert.Equal(t, security.BearerPrefix+"token-1", <-seen)
+	assert.Equal(t, security.BearerPrefix+"token-2", <-seen)
 }

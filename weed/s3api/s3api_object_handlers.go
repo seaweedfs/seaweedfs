@@ -2366,9 +2366,6 @@ func (s3a *S3ApiServer) readChunkRange(ctx context.Context, fileId string, offse
 		return nil, fmt.Errorf("failed to lookup chunk %s: %w", fileId, err)
 	}
 
-	// Generate JWT for volume server authentication (uses config loaded once at startup)
-	jwt := filer.JwtForVolumeServer(fileId)
-
 	var errs []error
 	for _, urlString := range util_http.ReachableFirst(urlStrings) {
 		// The lookup returns http:// URLs; when [https.client] is configured the volume servers
@@ -2390,8 +2387,8 @@ func (s3a *S3ApiServer) readChunkRange(ctx context.Context, fileId string, offse
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+size-1))
 		}
 
-		// Set JWT for authentication
-		if jwt != "" {
+		// minted per holder: the one before may have used up most of a token's life
+		if jwt := filer.JwtForVolumeServer(fileId); jwt != "" {
 			req.Header.Set("Authorization", security.BearerPrefix+jwt)
 		}
 
