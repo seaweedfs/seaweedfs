@@ -22,7 +22,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/protobuf/proto"
 )
 
 func TestLookupRaftLeaderMasterDoesNotUpdateCurrentMaster(t *testing.T) {
@@ -1281,11 +1280,11 @@ func TestCollectKeptAliveSendsUntilCollected(t *testing.T) {
 	want := &master_pb.Heartbeat{Ip: "10.0.0.1"}
 	release := make(chan struct{})
 	sent := 0
-	got, err := collectKeptAlive(time.Millisecond, time.Minute, func() (*volume_server_pb.VolumeServerState, error) {
+	got, err := collectKeptAlive(time.Millisecond, time.Minute, nil, func() error {
 		if sent++; sent == 3 {
 			close(release)
 		}
-		return nil, nil
+		return nil
 	}, func() *master_pb.Heartbeat {
 		<-release
 		return want
@@ -1301,9 +1300,9 @@ func TestCollectKeptAliveGoesSilentPastTheLimit(t *testing.T) {
 	var last time.Time
 	start := time.Now()
 	time.AfterFunc(6*limit, func() { close(release) })
-	if _, err := collectKeptAlive(time.Millisecond, limit, func() (*volume_server_pb.VolumeServerState, error) {
+	if _, err := collectKeptAlive(time.Millisecond, limit, nil, func() error {
 		last = time.Now()
-		return nil, nil
+		return nil
 	}, func() *master_pb.Heartbeat {
 		<-release
 		return nil
@@ -1319,10 +1318,10 @@ func TestCollectKeptAliveStopsOnceTheStreamFails(t *testing.T) {
 	broken := errors.New("stream closed")
 	release := make(chan struct{})
 	sent := 0
-	_, err := collectKeptAlive(time.Millisecond, time.Minute, func() (*volume_server_pb.VolumeServerState, error) {
+	_, err := collectKeptAlive(time.Millisecond, time.Minute, nil, func() error {
 		sent++
 		time.AfterFunc(20*time.Millisecond, func() { close(release) })
-		return nil, broken
+		return broken
 	}, func() *master_pb.Heartbeat {
 		<-release
 		return nil
@@ -1333,30 +1332,27 @@ func TestCollectKeptAliveStopsOnceTheStreamFails(t *testing.T) {
 }
 
 func TestCollectKeptAliveReportsNoOlderState(t *testing.T) {
-	entered := &volume_server_pb.VolumeServerState{Maintenance: true, Version: 2}
-	for _, tc := range []struct {
-		collected, want *volume_server_pb.VolumeServerState
-	}{
-		{&volume_server_pb.VolumeServerState{Version: 1}, entered},
-		{&volume_server_pb.VolumeServerState{Version: 3}, &volume_server_pb.VolumeServerState{Version: 3}},
-		{nil, nil},
-	} {
-		release := make(chan struct{})
-		sent := 0
-		got, err := collectKeptAlive(time.Millisecond, time.Minute, func() (*volume_server_pb.VolumeServerState, error) {
-			if sent++; sent == 1 {
-				return entered, nil
-			} else if sent == 2 {
-				close(release)
-			}
-			return nil, nil
-		}, func() *master_pb.Heartbeat {
-			<-release
-			return &master_pb.Heartbeat{State: tc.collected}
-		})
-		if err != nil || !proto.Equal(got.State, tc.want) {
-			t.Fatalf("collected %v, reported %v, %v, want %v", tc.collected, got.GetState(), err, tc.want)
+	state, err := storage.NewState(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	collected, release := make(chan struct{}, 1), make(chan struct{})
+	got, err := collectKeptAlive(time.Millisecond, time.Minute, state, func() error {
+		select {
+		case <-collected:
+			defer close(release)
+			return state.Update(&volume_server_pb.VolumeServerState{Maintenance: true})
+		default:
+			return nil
 		}
+	}, func() *master_pb.Heartbeat {
+		heartbeat := &master_pb.Heartbeat{State: state.Proto()}
+		collected <- struct{}{}
+		<-release
+		return heartbeat
+	})
+	if err != nil || !got.GetState().GetMaintenance() {
+		t.Fatalf("reported %v, %v, want the maintenance mode a keepalive told", got.GetState(), err)
 	}
 }
 
@@ -1501,5 +1497,45 @@ func TestStuckVolumeKeepalivesTellTheStateUntilARedirect(t *testing.T) {
 	keepalivesWithin(master, pulse/2) // those sent before the redirect arrived
 	if sent := keepalivesWithin(master, 4*pulse); len(sent) > 0 {
 		t.Fatalf("%d keepalives to a master that named another leader", len(sent))
+	}
+}
+
+// A state queued for the master before a heartbeat was held must not undo what
+// the keepalives told of a later one.
+func TestQueuedStateDoesNotUndoAKeepalive(t *testing.T) {
+	const pulse = 300 * time.Millisecond
+	master := &fakeHeartbeatMaster{heartbeats: make(chan *master_pb.Heartbeat, 256)}
+	address := startFakeMasterServerForLeaderLookup(t, master)
+	vs := newHeartbeatTestVolumeServer(t)
+	vs.store.SetVolumeSizeLimit(1 << 30)
+	disk := holdVolume(t, vs)
+	startHeartbeatWithPulse(t, vs, address, pulse)
+	release := sync.OnceFunc(func() { close(disk.release) })
+	defer release()
+	holdHeartbeat(t, master, disk)
+	waitForCurrentMaster(t, vs, address)
+
+	vs.store.StateUpdateChan <- vs.store.State.Proto()
+	if err := vs.store.State.Update(&volume_server_pb.VolumeServerState{Maintenance: true}); err != nil {
+		t.Fatal(err)
+	}
+	kept := keepalivesWithin(master, 4*pulse)
+	if len(kept) == 0 || !kept[len(kept)-1].GetState().GetMaintenance() {
+		t.Fatalf("the keepalives %v do not tell the master of the maintenance mode", kept)
+	}
+
+	release()
+	for end := time.After(4 * pulse); ; {
+		select {
+		case hb := <-master.heartbeats:
+			if hb.State != nil && !hb.State.GetMaintenance() {
+				t.Fatalf("%v undoes the maintenance mode", hb)
+			}
+		case <-end:
+			if queued := len(vs.store.StateUpdateChan); queued > 0 {
+				t.Fatalf("%d states still queued", queued)
+			}
+			return
+		}
 	}
 }
