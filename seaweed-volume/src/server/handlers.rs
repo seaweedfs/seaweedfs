@@ -150,6 +150,24 @@ struct DownloadReservation {
 }
 
 impl DownloadReservation {
+    /// Grows the reservation to `bytes` when the read holds more than it
+    /// reserved: the needle was rewritten with the same cookie after its size
+    /// was looked up, or a gzip-stored payload is served decoded. Go's
+    /// onReadSizeFn grows a reservation to the record it reads the same way.
+    fn charge_up_to(&mut self, bytes: i64) {
+        let excess = bytes - self.bytes;
+        if excess <= 0 {
+            return;
+        }
+        let new_val = self
+            .state
+            .inflight_download_bytes
+            .fetch_add(excess, Ordering::AcqRel)
+            + excess;
+        metrics::INFLIGHT_DOWNLOAD_SIZE.set(new_val);
+        self.bytes = bytes;
+    }
+
     /// Holds the reservation until the reply body is dropped. Axum sends the
     /// body after the handler has returned, so the reservation must outlive
     /// the handler for as long as the bytes are being sent.
@@ -1542,6 +1560,11 @@ async fn read_and_respond(
         ControlFlow::Continue(plan) => plan,
         ControlFlow::Break(resp) => return resp,
     };
+    // The read serves the record it found, which is larger than the one
+    // reserved if the needle was rewritten while the read waited for budget.
+    if let Some(reservation) = reservation.as_mut() {
+        reservation.charge_up_to(i64::from(n.size.0));
+    }
     if has_volume && method == Method::GET {
         if let Some((_, vol)) = state.store.read().unwrap().find_volume(vid) {
             vol.note_client_read();
@@ -1632,6 +1655,11 @@ async fn read_and_respond(
         ControlFlow::Continue(data) => data,
         ControlFlow::Break(resp) => return resp,
     };
+    // A gzip-stored payload served decoded is held at its decoded length,
+    // which is what an unreserved reply counts.
+    if let Some(reservation) = reservation.as_mut() {
+        reservation.charge_up_to(data.len() as i64);
+    }
     buffered_response(
         &state,
         range.as_deref(),
@@ -8321,6 +8349,54 @@ pub(crate) mod tests {
                 .is_none()
         );
         drop(body);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A gzip-stored needle served decoded is counted at its decoded length,
+    /// far above the stored size it reserved, for as long as its reply holds it.
+    #[tokio::test]
+    async fn download_reservation_grows_to_a_decoded_payload() {
+        const ID: u64 = 0x6e7b_0007;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'z'; 256 * 1024];
+        let gz = try_gzip_data(&data).unwrap();
+        let path = put_test_needle_with(&state, ID, &gz, |n| n.set_is_compressed());
+        let size = reserved_download_size(&state, ID);
+        assert!(size < data.len() as i64);
+        set_download_limit(&mut state, 1 << 30, std::time::Duration::from_secs(1));
+
+        // No Accept-Encoding: gzip, so the reply is the decoded payload.
+        let resp = start_get(&state, &path).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            state.inflight_download_bytes.load(Ordering::Relaxed),
+            data.len() as i64,
+            "a decoded reply is counted at its decoded length"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body, data);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A reservation grows to what the read holds, never shrinks, and gives
+    /// back the grown total when dropped.
+    #[tokio::test]
+    async fn download_reservation_charges_only_what_it_does_not_hold_yet() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        state.inflight_download_bytes.store(10, Ordering::Relaxed);
+        let mut reservation = DownloadReservation {
+            state: state.clone(),
+            bytes: 10,
+        };
+        reservation.charge_up_to(4);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 10);
+        reservation.charge_up_to(25);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 25);
+        drop(reservation);
         assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
     }
 
