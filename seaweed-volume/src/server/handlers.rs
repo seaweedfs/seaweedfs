@@ -157,6 +157,7 @@ impl DownloadReservation {
         response.map(|body| {
             Body::new(ReservedBody {
                 body,
+                sent_data: false,
                 _reservation: self,
             })
         })
@@ -178,6 +179,8 @@ impl Drop for DownloadReservation {
 /// A reply body that holds its read's download reservation until it is dropped.
 struct ReservedBody {
     body: Body,
+    /// Whether a data frame has been handed to hyper.
+    sent_data: bool,
     _reservation: DownloadReservation,
 }
 
@@ -189,11 +192,23 @@ impl http_body::Body for ReservedBody {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        std::pin::Pin::new(&mut self.body).poll_frame(cx)
+        let frame = std::pin::Pin::new(&mut self.body).poll_frame(cx);
+        if let std::task::Poll::Ready(Some(Ok(f))) = &frame
+            && f.is_data()
+        {
+            self.sent_data = true;
+        }
+        frame
     }
 
+    /// Once data has been handed over, the end is reported only by the next
+    /// poll returning None. Hyper drops a body that reports its end with its
+    /// last frame before that frame is flushed, which would give the
+    /// reservation back while a buffered reply is still queued for the
+    /// client; polled again, it first flushes what it cannot buffer. An empty
+    /// reply still reports its end at once. TrackedBody defers it the same way.
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        !self.sent_data && self.body.is_end_stream()
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
@@ -8266,6 +8281,46 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(body, data);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A buffered reply keeps its read's reservation after handing over its
+    /// only frame, until a further poll ends it: hyper drops a body that
+    /// reports its end with its last frame before that frame is flushed.
+    #[tokio::test]
+    async fn download_reservation_of_a_buffered_read_lasts_until_its_body_ends() {
+        use http_body::Body as _;
+        const ID: u64 = 0x6e7b_0006;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'b'; 1000];
+        let path = put_test_needle(&state, ID, &data);
+        let size = reserved_download_size(&state, ID);
+        set_download_limit(&mut state, 4 * size, std::time::Duration::from_secs(1));
+
+        let resp = start_get(&state, &path).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body();
+        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
+            .await
+            .expect("a frame")
+            .unwrap();
+        assert_eq!(frame.into_data().unwrap(), data);
+        assert!(
+            !body.is_end_stream(),
+            "the end is reported with the last frame, before it is flushed"
+        );
+        assert_eq!(
+            state.inflight_download_bytes.load(Ordering::Relaxed),
+            size,
+            "the reservation is held while the frame may still be queued"
+        );
+        assert!(
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
+                .await
+                .is_none()
+        );
+        drop(body);
         assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
     }
 
