@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -79,4 +80,30 @@ func TestReadChunkRangeTriesEveryHolder(t *testing.T) {
 		assert.ErrorContains(t, err, address(refusing))
 		assert.ErrorContains(t, err, address(failing))
 	})
+}
+
+// A holder that gave no answer is asked last by the reads that follow.
+func TestReadChunkRangeRemembersUnansweringHolder(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	var asked atomic.Int32
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		panic(http.ErrAbortHandler)
+	}))
+	defer silent.Close()
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write([]byte("2345"))
+	}))
+	defer healthy.Close()
+
+	s3a := newPutTestServer(t, startFakeFiler(t, &holdersLookupFiler{holders: []string{
+		strings.TrimPrefix(silent.URL, "http://"), strings.TrimPrefix(healthy.URL, "http://"),
+	}}))
+	for range 20 {
+		reader, err := s3a.readChunkRange(context.Background(), "1,0123456789ab", 2, 4, false)
+		require.NoError(t, err)
+		reader.Close()
+	}
+	assert.LessOrEqual(t, asked.Load(), int32(1))
 }

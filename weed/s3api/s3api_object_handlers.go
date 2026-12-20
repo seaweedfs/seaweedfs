@@ -2397,7 +2397,7 @@ func (s3a *S3ApiServer) readChunkRange(ctx context.Context, fileId string, offse
 
 		// Use the global HTTP client: it carries the [https.client] TLS configuration (CA and client
 		// certificate) that HTTPS volume servers require; a bare http.Client cannot reach them.
-		resp, err := util_http.GetGlobalHttpClient().Do(req)
+		resp, err := util_http.DoRecordingReachability(req)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("failed to fetch chunk: %w", err))
 			if ctx.Err() != nil {
