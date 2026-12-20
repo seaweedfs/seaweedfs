@@ -14,6 +14,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	pluginworker "github.com/seaweedfs/seaweedfs/weed/plugin/worker"
 	_ "github.com/seaweedfs/seaweedfs/weed/plugin/worker/handlers" // register all handler subpackages
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -123,7 +124,12 @@ func runPluginWorkerWithOptions(options pluginWorkerRunOptions) bool {
 	}()
 
 	fmt.Printf("Starting plugin worker (admin=%s)\n", resolvedAdminServer)
-	if err := worker.Run(ctx); err != nil {
+	err = worker.Run(ctx)
+	// A job's chunked upload deletes its failed chunk attempts after it returns.
+	if !operation.WaitForChunkCleanupsWithin(10 * time.Second) {
+		glog.Warningf("plugin worker: chunks of failed uploads are still being deleted after 10s")
+	}
+	if err != nil {
 		glog.Errorf("Plugin worker stopped with error: %v", err)
 		return false
 	}

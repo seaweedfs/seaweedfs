@@ -488,6 +488,23 @@ func WaitForChunkCleanups() {
 	pendingChunkCleanups.Wait()
 }
 
+// WaitForChunkCleanupsWithin is WaitForChunkCleanups bounded by limit, for a
+// process that must still stop when a holder does not answer. It reports
+// whether every cleanup finished.
+func WaitForChunkCleanupsWithin(limit time.Duration) bool {
+	cleaned := make(chan struct{})
+	go func() {
+		pendingChunkCleanups.Wait()
+		close(cleaned)
+	}()
+	select {
+	case <-cleaned:
+		return true
+	case <-time.After(limit):
+		return false
+	}
+}
+
 // cleanUpChunk deletes a failed attempt's fid from its holders without making
 // the upload wait for it. The holder asked is often the one that just failed
 // the write, and a delete waits behind that holder's queued writes: up to

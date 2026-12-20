@@ -1259,3 +1259,28 @@ func TestFailedAttemptCleanupDoesNotHoldTheUpload(t *testing.T) {
 		t.Errorf("%d cleanup deletes for %d abandoned fids", got, want)
 	}
 }
+
+// A process stopping waits for running cleanups, but no longer than its limit.
+func TestWaitForChunkCleanupsWithin(t *testing.T) {
+	pendingChunkCleanups.Wait()
+	release := make(chan struct{})
+	var deletes atomic.Int32
+	holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		deletes.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer holder.Close()
+
+	cleanUpChunk([]string{strings.TrimPrefix(holder.URL, "http://")}, "3,0a0b0c0d", "", &ChunkedUploadOption{})
+	if WaitForChunkCleanupsWithin(100 * time.Millisecond) {
+		t.Fatal("reported the cleanups finished while a delete was still held")
+	}
+	close(release)
+	if !WaitForChunkCleanupsWithin(5 * time.Second) {
+		t.Fatal("the cleanup did not finish once its holder answered")
+	}
+	if got := deletes.Load(); got != 1 {
+		t.Fatalf("%d deletes reached the holder, want 1", got)
+	}
+}
