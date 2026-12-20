@@ -8,11 +8,8 @@ import (
 )
 
 // TestNewChunkUploadOption_SendsAsIs checks that a copied chunk is uploaded as
-// it was read: no second encryption, and no body buffer of the chunk's size.
-// operation.upload_content sends the data from the caller's slice, so a
-// chunk-sized buffer here would only be memory held for nothing while
-// concurrent UploadPartCopy calls are in flight (see
-// https://github.com/seaweedfs/seaweedfs/issues/6541).
+// it was read: no second encryption, and no body buffer of the chunk's size,
+// which concurrent UploadPartCopy calls would hold for nothing.
 func TestNewChunkUploadOption_SendsAsIs(t *testing.T) {
 	assign := &filer_pb.AssignVolumeResponse{
 		FileId:   "1,foo",

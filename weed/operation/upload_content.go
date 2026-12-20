@@ -690,11 +690,8 @@ func (uploader *Uploader) doUploadData(ctx context.Context, prepared *preparedUp
 }
 
 // upload_content POSTs data to option.UploadUrl as the one file of a
-// multipart/form-data body. Only the multipart framing (the part's headers and
-// the closing boundary, a few hundred bytes) is built in a buffer; data itself
-// is sent from the caller's slice. Copying it into a body buffer would hold a
-// second copy of every chunk in flight, one per holder a gateway fans out to,
-// and the shared buffer pool keeps such buffers after the upload ends.
+// multipart/form-data body. Only the framing is built in a buffer; data is sent
+// from the caller's slice, so an upload in flight holds no second copy of it.
 func (uploader *Uploader) upload_content(ctx context.Context, data []byte, option *UploadOption) (*UploadResult, error) {
 	originalDataSize := len(data)
 	var framing *bytes.Buffer
@@ -950,8 +947,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 			// The first attempt already consumed (or partially consumed) the
 			// body, so retrying with the same *http.Request would send 0 bytes
 			// and Go's transport would surface "ContentLength=N with Body
-			// length 0". http.NewRequestWithContext sets GetBody for
-			// *bytes.Reader bodies; use it to attach a fresh body for retry.
+			// length 0". GetBody attaches a fresh body for the retry.
 			// If we can't rewind, skip the inner retry and let the outer
 			// retriedUploadData loop reissue the request with a fresh body —
 			// retrying here with a consumed body would mask the original
