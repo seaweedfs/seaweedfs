@@ -665,7 +665,7 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			continue
 		}
 		var deleteVids []needle.VolumeId
-		effectiveMaxCount := location.MaxVolumeCount
+		effectiveMaxCount := atomic.LoadInt32(&location.MaxVolumeCount)
 		if location.isDiskSpaceLow.Load() || location.readOnlyMount {
 			usedSlots := int32(location.LocalVolumesLen())
 			usedSlots += int32(erasure_coding.VolumeSlots(int64(location.EcShardCount())))
