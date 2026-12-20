@@ -539,3 +539,44 @@ func TestDecryptKeepsAKeyARNTheCiphertextNames(t *testing.T) {
 		}
 	}
 }
+
+func TestDecryptRejectsMismatchedContextKeyWithEmptyValue(t *testing.T) {
+	p := newProvider(t, jsonConfig(t, `{"keys": [{"key_id": "a", "key_material": "KEY_A"}]}`))
+	ctx := context.Background()
+
+	encCtx := map[string]string{"tenant": ""}
+	resp, err := p.GenerateDataKey(ctx, &kms.GenerateDataKeyRequest{
+		KeyID:             "a",
+		KeySpec:           kms.KeySpecAES256,
+		EncryptionContext: encCtx,
+	})
+	if err != nil {
+		t.Fatalf("GenerateDataKey: %v", err)
+	}
+
+	// Exact context must decrypt.
+	out, err := p.Decrypt(ctx, &kms.DecryptRequest{
+		CiphertextBlob:    resp.CiphertextBlob,
+		EncryptionContext: map[string]string{"tenant": ""},
+	})
+	if err != nil {
+		t.Fatalf("Decrypt with matching context: %v", err)
+	}
+	if !bytes.Equal(out.Plaintext, resp.Plaintext) {
+		t.Fatal("Decrypt returned mismatched plaintext")
+	}
+
+	// Different keys with the same map length must be rejected even though the stored value is empty.
+	for _, wrongCtx := range []map[string]string{
+		{"other": "attacker"},
+		{"other": ""},
+	} {
+		_, err = p.Decrypt(ctx, &kms.DecryptRequest{
+			CiphertextBlob:    resp.CiphertextBlob,
+			EncryptionContext: wrongCtx,
+		})
+		if !hasCode(err, kms.ErrCodeInvalidCiphertext) {
+			t.Fatalf("Decrypt with mismatched context %v = %v, want InvalidCiphertextException", wrongCtx, err)
+		}
+	}
+}

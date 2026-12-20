@@ -109,47 +109,27 @@ func (s3a *S3ApiServer) handleSSEKMSEncryption(r *http.Request, dataReader io.Re
 	return encryptedReader, sseKey, sseKMSMetadata, s3err.ErrNone
 }
 
-// handleSSES3MultipartEncryption handles multipart upload logic for SSE-S3 encryption
-func (s3a *S3ApiServer) handleSSES3MultipartEncryption(r *http.Request, dataReader io.Reader, partOffset int64) (io.Reader, *SSES3Key, s3err.ErrorCode) {
-	keyDataHeader := r.Header.Get(s3_constants.SeaweedFSSSES3KeyDataHeader)
-	baseIVHeader := r.Header.Get(s3_constants.SeaweedFSSSES3BaseIVHeader)
-
-	glog.V(4).Infof("handleSSES3MultipartEncryption: using provided key and base IV for multipart part")
-
-	// Decode the key data
-	keyData, decodeErr := base64.StdEncoding.DecodeString(keyDataHeader)
+// handleSSES3MultipartEncryption encrypts one UploadPart attempt with the
+// upload's DEK and a fresh random IV. Every part and every retry of a part
+// starts its own AES-CTR stream at counter 0, so the IV must never repeat
+// under the same DEK: a repeated (DEK, IV) pair lets anyone who reads the
+// volumes recover the XOR of two parts' plaintexts. The IV is recorded on the
+// returned key, from which putToFiler derives each chunk's metadata.
+func (s3a *S3ApiServer) handleSSES3MultipartEncryption(r *http.Request, dataReader io.Reader) (io.Reader, *SSES3Key, s3err.ErrorCode) {
+	keyData, decodeErr := base64.StdEncoding.DecodeString(r.Header.Get(s3_constants.SeaweedFSSSES3KeyDataHeader))
 	if decodeErr != nil {
 		return nil, nil, s3err.ErrInternalError
 	}
-
-	// Deserialize the SSE-S3 key
-	keyManager := GetSSES3KeyManager()
-	key, deserializeErr := DeserializeSSES3Metadata(keyData, keyManager)
+	key, deserializeErr := DeserializeSSES3Metadata(keyData, GetSSES3KeyManager())
 	if deserializeErr != nil {
 		return nil, nil, s3err.ErrInternalError
 	}
 
-	// Decode the base IV
-	baseIV, decodeErr := base64.StdEncoding.DecodeString(baseIVHeader)
-	if decodeErr != nil || len(baseIV) != s3_constants.AESBlockSize {
-		return nil, nil, s3err.ErrInternalError
-	}
-
-	// Use the provided base IV with unique part offset for multipart upload consistency
-	// CRITICAL: Capture the derived IV returned by CreateSSES3EncryptedReaderWithBaseIV
-	// This function calculates adjustedIV = calculateIVWithOffset(baseIV, partOffset)
-	// We MUST store this derived IV in metadata, not the base IV, for decryption to work
-	encryptedReader, derivedIV, encErr := CreateSSES3EncryptedReaderWithBaseIV(dataReader, key, baseIV, partOffset)
+	encryptedReader, iv, encErr := CreateSSES3EncryptedReader(dataReader, key)
 	if encErr != nil {
 		return nil, nil, s3err.ErrInternalError
 	}
-
-	// Update the key with the derived IV so it gets serialized into chunk metadata
-	// This ensures decryption uses the correct offset-adjusted IV
-	key.IV = derivedIV
-
-	glog.V(4).Infof("handleSSES3MultipartEncryption: using base IV %x, derived IV %x for offset %d",
-		baseIV[:8], derivedIV[:8], partOffset)
+	key.IV = iv
 	return encryptedReader, key, s3err.ErrNone
 }
 
@@ -179,7 +159,7 @@ func (s3a *S3ApiServer) handleSSES3SinglePartEncryption(dataReader io.Reader) (i
 }
 
 // handleSSES3Encryption processes SSE-S3 encryption for the data reader
-func (s3a *S3ApiServer) handleSSES3Encryption(r *http.Request, dataReader io.Reader, partOffset int64) (io.Reader, *SSES3Key, []byte, s3err.ErrorCode) {
+func (s3a *S3ApiServer) handleSSES3Encryption(r *http.Request, dataReader io.Reader) (io.Reader, *SSES3Key, []byte, s3err.ErrorCode) {
 	if !IsSSES3RequestInternal(r) {
 		return dataReader, nil, nil, s3err.ErrNone
 	}
@@ -190,13 +170,9 @@ func (s3a *S3ApiServer) handleSSES3Encryption(r *http.Request, dataReader io.Rea
 	var sseS3Key *SSES3Key
 	var errCode s3err.ErrorCode
 
-	// Check if this is multipart upload (key data and base IV provided)
-	keyDataHeader := r.Header.Get(s3_constants.SeaweedFSSSES3KeyDataHeader)
-	baseIVHeader := r.Header.Get(s3_constants.SeaweedFSSSES3BaseIVHeader)
-
-	if keyDataHeader != "" && baseIVHeader != "" {
-		// Multipart upload: use provided key and base IV
-		encryptedReader, sseS3Key, errCode = s3a.handleSSES3MultipartEncryption(r, dataReader, partOffset)
+	// A multipart part carries the upload's key (set by handleSSES3MultipartHeaders)
+	if r.Header.Get(s3_constants.SeaweedFSSSES3KeyDataHeader) != "" {
+		encryptedReader, sseS3Key, errCode = s3a.handleSSES3MultipartEncryption(r, dataReader)
 	} else {
 		// Single-part upload: generate new key and IV
 		encryptedReader, sseS3Key, errCode = s3a.handleSSES3SinglePartEncryption(dataReader)
@@ -264,7 +240,7 @@ func (s3a *S3ApiServer) handleAllSSEEncryption(r *http.Request, dataReader io.Re
 	result.SSEKMSMetadata = sseKMSMetadata
 
 	// Handle SSE-S3 encryption
-	encryptedReader, sseS3Key, sseS3Metadata, errCode := s3a.handleSSES3Encryption(r, result.DataReader, partOffset)
+	encryptedReader, sseS3Key, sseS3Metadata, errCode := s3a.handleSSES3Encryption(r, result.DataReader)
 	if errCode != s3err.ErrNone {
 		return nil, errCode
 	}

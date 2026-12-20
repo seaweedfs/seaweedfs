@@ -236,6 +236,69 @@ func TestReadErrorsDecodeGzipBody(t *testing.T) {
 	}
 }
 
+// A volume server near its memory limit answers 503. The caller must be able
+// to tell that refusal from a failure, and may still try again.
+func TestReadRefusedWithServiceUnavailableIsMarked(t *testing.T) {
+	InitGlobalHttpClient()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte(`{"error":"refused: container memory is near its limit, retry later"}`))
+	}))
+	defer server.Close()
+
+	want := server.URL + ": 503 Service Unavailable: refused: container memory is near its limit, retry later"
+	retryable, err := ReadUrlAsStream(context.Background(), server.URL, "", nil, false, true, 0, 0, func(data []byte) {})
+	if err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %q", err, want)
+	}
+	if !errors.Is(err, ErrServiceUnavailable) {
+		t.Errorf("a 503 does not match ErrServiceUnavailable: %v", err)
+	}
+	if errors.Is(err, ErrTooManyRequests) || errors.Is(err, ErrNotFound) {
+		t.Errorf("a 503 matches another status: %v", err)
+	}
+	if !retryable {
+		t.Errorf("a 503 must stay retryable")
+	}
+}
+
+// StatusError marks a refusal itself, for callers that do their own GET.
+func TestStatusErrorMarksRefusals(t *testing.T) {
+	for status, want := range map[int]error{
+		http.StatusTooManyRequests:    ErrTooManyRequests,
+		http.StatusServiceUnavailable: ErrServiceUnavailable,
+	} {
+		recorder := httptest.NewRecorder()
+		recorder.WriteHeader(status)
+		recorder.WriteString(`{"error":"retry later"}`)
+		response := recorder.Result()
+		err := StatusError("http://volume/3,01", response)
+		if !errors.Is(err, want) {
+			t.Errorf("a %d does not match %v: %v", status, want, err)
+		}
+		if text := "http://volume/3,01: " + response.Status + ": retry later"; err.Error() != text {
+			t.Errorf("got %q, want %q", err, text)
+		}
+	}
+}
+
+// Other failures are not refusals.
+func TestReadFailureIsNotMarkedServiceUnavailable(t *testing.T) {
+	InitGlobalHttpClient()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	_, err := ReadUrlAsStream(context.Background(), server.URL, "", nil, false, true, 0, 0, func(data []byte) {})
+	if err == nil || errors.Is(err, ErrServiceUnavailable) {
+		t.Errorf("a 500 matches ErrServiceUnavailable: %v", err)
+	}
+}
+
 func TestReadErrorWithoutBodyIsTheStatus(t *testing.T) {
 	InitGlobalHttpClient()
 
