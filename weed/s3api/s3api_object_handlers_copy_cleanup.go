@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 
@@ -20,18 +21,23 @@ const chunkCopyConcurrency = 4
 // would write a needle after the request is over, with nothing to ever reference
 // it. When a copy fails, no further copy is started, and the chunks the others
 // wrote are deleted, since the failed request leaves no entry that holds them.
-func (s3a *S3ApiServer) copyChunksConcurrently(n int, copyOne func(i int) (*filer_pb.FileChunk, error)) ([]*filer_pb.FileChunk, error) {
+//
+// ctx is the copy request's: once its client is gone no further chunk copy is
+// started, the ones running are waited for, and the copy fails like any other
+// (its chunks are deleted). A copy nobody waits for would otherwise keep its
+// upload slot and move every remaining byte through the volumes.
+func (s3a *S3ApiServer) copyChunksConcurrently(ctx context.Context, n int, copyOne func(i int) (*filer_pb.FileChunk, error)) ([]*filer_pb.FileChunk, error) {
 	dstChunks := make([]*filer_pb.FileChunk, n)
 	executor := util.NewLimitedConcurrentExecutor(chunkCopyConcurrency)
 	errChan := make(chan error, n)
 	var failed atomic.Bool
 
 	started := 0
-	for i := 0; i < n && !failed.Load(); i++ {
+	for i := 0; i < n && !failed.Load() && ctx.Err() == nil; i++ {
 		chunkIndex := i
 		started++
 		executor.Execute(func() {
-			if failed.Load() {
+			if failed.Load() || ctx.Err() != nil {
 				errChan <- nil
 				return
 			}
@@ -54,11 +60,27 @@ func (s3a *S3ApiServer) copyChunksConcurrently(n int, copyOne func(i int) (*file
 			firstErr = err
 		}
 	}
+	if firstErr == nil {
+		firstErr = copyAbandoned(ctx)
+	}
 	if firstErr != nil {
 		s3a.deleteCopiedChunks(dstChunks)
 		return nil, firstErr
 	}
 	return dstChunks, nil
+}
+
+// errCopyAbandoned is why a copy stopped before its last chunk: the client
+// that asked for it is gone.
+var errCopyAbandoned = errors.New("copy abandoned by its client")
+
+// copyAbandoned returns errCopyAbandoned once ctx, a copy request's context,
+// has ended, and nil before. The chunk loops call it before each chunk.
+func copyAbandoned(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errCopyAbandoned, context.Cause(ctx))
+	}
+	return nil
 }
 
 // deleteCopiedChunks removes chunks a copy wrote for an entry that was never

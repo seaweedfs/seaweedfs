@@ -48,7 +48,7 @@ func keepAliveCopyServer(t *testing.T, delay time.Duration, dstVersioning string
 		}
 		return "0123456789abcdef0123456789abcdef", SSEResponseMetadata{ChecksumHeaderName: "X-Amz-Checksum-Crc32", ChecksumValue: "AAAAAA=="}, s3err.ErrNone
 	}
-	copyPartData = func(*S3ApiServer, *filer_pb.Entry, int64, int64, string) ([]*filer_pb.FileChunk, []byte, error) {
+	copyPartData = func(*S3ApiServer, context.Context, *filer_pb.Entry, int64, int64, string) ([]*filer_pb.FileChunk, []byte, error) {
 		calls.Add(1)
 		if err := work(); err != nil {
 			return nil, nil, err

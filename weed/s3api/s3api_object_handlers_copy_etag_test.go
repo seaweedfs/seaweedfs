@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"fmt"
@@ -242,7 +243,7 @@ func TestCopyChunksForRangeCopiedETags(t *testing.T) {
 
 	// A range spanning the first chunk fully plus 1 MiB of the second.
 	multiEnd := int64(chunkSize + 1<<20 - 1)
-	dstChunks, partMd5, err := s3a.copyChunksForRange(entry, 0, multiEnd, "/dst")
+	dstChunks, partMd5, err := s3a.copyChunksForRange(context.Background(), entry, 0, multiEnd, "/dst")
 	if err != nil {
 		t.Fatalf("copyChunksForRange: %v", err)
 	}
@@ -275,7 +276,7 @@ func TestCopyChunksForRangeCopiedETags(t *testing.T) {
 	}
 
 	// A range inside one chunk: the part's ETag is the MD5 of those bytes.
-	innerChunks, innerMd5, err := s3a.copyChunksForRange(entry, 100, 199, "/dst")
+	innerChunks, innerMd5, err := s3a.copyChunksForRange(context.Background(), entry, 100, 199, "/dst")
 	if err != nil {
 		t.Fatalf("copyChunksForRange inner range: %v", err)
 	}
@@ -313,7 +314,7 @@ func TestCopyChunksForRangeSparseETags(t *testing.T) {
 	}
 
 	// bytes 0-5 read as "\x00\x00\x00abc"; the part MD5 must cover the zeros too.
-	dstChunks, partMd5, err := s3a.copyChunksForRange(entry, 0, 5, "/dst")
+	dstChunks, partMd5, err := s3a.copyChunksForRange(context.Background(), entry, 0, 5, "/dst")
 	if err != nil {
 		t.Fatalf("copyChunksForRange sparse: %v", err)
 	}
@@ -326,7 +327,7 @@ func TestCopyChunksForRangeSparseETags(t *testing.T) {
 	}
 
 	// A range over a pure hole copies nothing but still reads as zeros.
-	holeChunks, holeMd5, err := s3a.copyChunksForRange(entry, 0, 2, "/dst")
+	holeChunks, holeMd5, err := s3a.copyChunksForRange(context.Background(), entry, 0, 2, "/dst")
 	if err != nil {
 		t.Fatalf("copyChunksForRange hole: %v", err)
 	}
@@ -367,7 +368,7 @@ func TestCopyChunksForRangePreservesSourcePrecedence(t *testing.T) {
 			{FileId: fidB, Offset: 2, Size: 4, ModifiedTsNs: 10, ETag: etagOf([]byte("bbbb"))},
 		},
 	}
-	dstChunks, partMd5, err := s3a.copyChunksForRange(entry, 0, 5, "/dst")
+	dstChunks, partMd5, err := s3a.copyChunksForRange(context.Background(), entry, 0, 5, "/dst")
 	if err != nil {
 		t.Fatalf("copyChunksForRange overlap: %v", err)
 	}
@@ -539,7 +540,7 @@ func TestCopyChunksForRangeMissingChunkETag(t *testing.T) {
 		},
 	}
 
-	dstChunks, partMd5, err := s3a.copyChunksForRange(entry, 0, 7, "/dst")
+	dstChunks, partMd5, err := s3a.copyChunksForRange(context.Background(), entry, 0, 7, "/dst")
 	if err != nil {
 		t.Fatalf("copyChunksForRange: %v", err)
 	}

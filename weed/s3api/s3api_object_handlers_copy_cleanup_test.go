@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -103,7 +104,7 @@ func TestCopyChunksFailureDeletesCopiedChunksAfterInFlightFinish(t *testing.T) {
 	f := newChunkCopyFixture(t)
 	release := f.holdCopiesUntilFailure(t)
 
-	dstChunks, err := f.s3a.copyChunks(f.entry, "/buckets/b/dst")
+	dstChunks, err := f.s3a.copyChunks(context.Background(), f.entry, "/buckets/b/dst")
 	if err == nil || !strings.Contains(err.Error(), "chunk 0") {
 		t.Fatalf("copyChunks = %v, %v; want the error of chunk 0", dstChunks, err)
 	}
@@ -122,7 +123,7 @@ func TestCopyChunksForRangeFailureDeletesCopiedChunksAfterInFlightFinish(t *test
 	f := newChunkCopyFixture(t)
 	release := f.holdCopiesUntilFailure(t)
 
-	dstChunks, partMd5, err := f.s3a.copyChunksForRange(f.entry, 0, 15, "/buckets/b/dst")
+	dstChunks, partMd5, err := f.s3a.copyChunksForRange(context.Background(), f.entry, 0, 15, "/buckets/b/dst")
 	if err == nil || !strings.Contains(err.Error(), "chunk 0") {
 		t.Fatalf("copyChunksForRange = %v, %x, %v; want the error of chunk 0", dstChunks, partMd5, err)
 	}
@@ -143,7 +144,7 @@ func TestCopyMultipartSSEKMSChunksFailureDeletesCopiedChunks(t *testing.T) {
 	// the failing chunk is last: reorder so chunks 1..3 are copied first
 	f.entry.Chunks = append(f.entry.Chunks[1:], f.entry.Chunks[0])
 
-	if chunks, _, err := f.s3a.copyMultipartSSEKMSChunks(f.entry, "", nil, false, "/buckets/b/dst", "b"); err == nil {
+	if chunks, _, err := f.s3a.copyMultipartSSEKMSChunks(context.Background(), f.entry, "", nil, false, "/buckets/b/dst", "b"); err == nil {
 		t.Fatalf("copyMultipartSSEKMSChunks = %v, want an error", chunks)
 	}
 	copied := f.copiedFids()
@@ -196,7 +197,7 @@ func copyLeakServer(t *testing.T, filerImpl *ambiguousPutFiler) (*S3ApiServer, *
 	copyObjectData = func(*S3ApiServer, *filer_pb.Entry, *http.Request, string, string, string, string) ([]*filer_pb.FileChunk, map[string][]byte, error) {
 		return copied, nil, nil
 	}
-	copyPartData = func(*S3ApiServer, *filer_pb.Entry, int64, int64, string) ([]*filer_pb.FileChunk, []byte, error) {
+	copyPartData = func(*S3ApiServer, context.Context, *filer_pb.Entry, int64, int64, string) ([]*filer_pb.FileChunk, []byte, error) {
 		return copied, []byte("0123456789abcdef"), nil
 	}
 
