@@ -74,6 +74,8 @@ func (imt *InflightMessageTracker) WaitUntilAcked(ctx context.Context, key []byt
 }
 
 func (imt *InflightMessageTracker) GetOldestAckedTimestamp() int64 {
+	imt.mu.Lock()
+	defer imt.mu.Unlock()
 	return imt.timestamps.OldestAckedTimestamp()
 }
 
@@ -113,6 +115,9 @@ type RingBuffer struct {
 
 // NewRingBuffer creates a new RingBuffer of the given capacity.
 func NewRingBuffer(capacity int) *RingBuffer {
+	if capacity <= 0 {
+		capacity = 1
+	}
 	return &RingBuffer{
 		buffer: newBuffer(capacity),
 	}
@@ -131,7 +136,11 @@ func (rb *RingBuffer) EnflightTimestamp(timestamp int64) {
 	if rb.size < len(rb.buffer) {
 		rb.size++
 	} else {
-		newBuf := newBuffer(2 * len(rb.buffer))
+		newCap := 2 * len(rb.buffer)
+		if newCap == 0 {
+			newCap = 1
+		}
+		newBuf := newBuffer(newCap)
 		for i := 0; i < rb.size; i++ {
 			newBuf[i] = rb.buffer[(rb.head+len(rb.buffer)-rb.size+i)%len(rb.buffer)]
 		}
@@ -150,22 +159,47 @@ func (rb *RingBuffer) EnflightTimestamp(timestamp int64) {
 
 // AckTimestamp removes the specified timestamp from the ring buffer.
 func (rb *RingBuffer) AckTimestamp(timestamp int64) {
-	// Perform binary search
+	if rb.size == 0 {
+		return
+	}
+	bufLen := len(rb.buffer)
+	startPos := (rb.head + bufLen - rb.size) % bufLen
+
+	// Perform binary search for the first slot with Timestamp >= timestamp.
 	index := sort.Search(rb.size, func(i int) bool {
-		return rb.buffer[(rb.head+len(rb.buffer)-rb.size+i)%len(rb.buffer)].Timestamp >= timestamp
+		return rb.buffer[(startPos+i)%bufLen].Timestamp >= timestamp
 	})
-	actualIndex := (rb.head + len(rb.buffer) - rb.size + index) % len(rb.buffer)
 
-	rb.buffer[actualIndex].Acked = true
+	// Mark the first unacknowledged slot matching timestamp.
+	found := false
+	for index < rb.size {
+		slot := rb.buffer[(startPos+index)%bufLen]
+		if slot.Timestamp != timestamp {
+			break
+		}
+		if !slot.Acked {
+			slot.Acked = true
+			found = true
+			break
+		}
+		index++
+	}
+	if !found {
+		return
+	}
 
-	// Remove all the continuously acknowledged timestamps from the buffer
-	startPos := (rb.head + len(rb.buffer) - rb.size) % len(rb.buffer)
-	for i := 0; i < len(rb.buffer) && rb.buffer[(startPos+i)%len(rb.buffer)].Acked; i++ {
-		t := rb.buffer[(startPos+i)%len(rb.buffer)]
-		if rb.maxAllAckedTs < t.Timestamp {
-			rb.size--
+	// Remove all the continuously acknowledged timestamps from the buffer.
+	for rb.size > 0 {
+		t := rb.buffer[startPos]
+		if !t.Acked {
+			break
+		}
+		if t.Timestamp > rb.maxAllAckedTs {
 			rb.maxAllAckedTs = t.Timestamp
 		}
+		t.Acked = false
+		rb.size--
+		startPos = (startPos + 1) % bufLen
 	}
 }
 
