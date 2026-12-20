@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -19,88 +20,77 @@ const (
 
 type State struct {
 	filePath string
-	pb       *volume_server_pb.VolumeServerState
+	pb       atomic.Pointer[volume_server_pb.VolumeServerState]
 
-	mu sync.Mutex
+	mu sync.Mutex // serializes changes, and is held while one is written
 }
 
 func NewState(dir string) (*State, error) {
 	state := &State{
 		filePath: filepath.Join(dir, StateFileName),
-		pb:       nil,
 	}
 
 	err := state.Load()
 	return state, err
 }
 
+// Proto returns the last state saved, without waiting for one being written,
+// which can take long on a slow disk.
 func (st *State) Proto() *volume_server_pb.VolumeServerState {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
-	return st.pb
-}
-
-// TryProto returns nil while the state is being written, which can take long on
-// a slow disk.
-func (st *State) TryProto() *volume_server_pb.VolumeServerState {
-	if !st.mu.TryLock() {
-		return nil
-	}
-	defer st.mu.Unlock()
-
-	return st.pb
+	return st.pb.Load()
 }
 
 func (st *State) Load() error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	st.pb = &volume_server_pb.VolumeServerState{}
+	state := &volume_server_pb.VolumeServerState{}
 
 	if !util.FileExists(st.filePath) {
+		st.pb.Store(state)
 		glog.V(1).Infof("No preexisting store state at %s", st.filePath)
 		return nil
 	}
 
 	binPb, err := os.ReadFile(st.filePath)
 	if err != nil {
-		st.pb = nil
+		st.pb.Store(nil)
 		return fmt.Errorf("failed to read store state from %s : %v", st.filePath, err)
 	}
-	if err := proto.Unmarshal(binPb, st.pb); err != nil {
-		st.pb = nil
+	if err := proto.Unmarshal(binPb, state); err != nil {
+		st.pb.Store(nil)
 		return fmt.Errorf("failed to parse store state from %s : %v", st.filePath, err)
 	}
 
-	glog.V(1).Infof("Got store state from %s: %v", st.filePath, st.pb)
+	st.pb.Store(state)
+	glog.V(1).Infof("Got store state from %s: %v", st.filePath, state)
 	return nil
 }
 
-func (st *State) save(locking bool) error {
-	if locking {
-		st.mu.Lock()
-		defer st.mu.Unlock()
-	}
-
-	if st.pb == nil {
-		st.pb = &volume_server_pb.VolumeServerState{}
-	}
-
-	binPb, err := proto.Marshal(st.pb)
+// save writes state, which takes effect once it is on disk.
+func (st *State) save(state *volume_server_pb.VolumeServerState) error {
+	binPb, err := proto.Marshal(state)
 	if err != nil {
-		return fmt.Errorf("failed to serialize store state %v: %s", st.pb, err)
+		return fmt.Errorf("failed to serialize store state %v: %s", state, err)
 	}
 	if err := util.WriteFile(st.filePath, binPb, StateFileMode); err != nil {
 		return fmt.Errorf("failed to write store state to %s : %v", st.filePath, err)
 	}
 
-	glog.V(1).Infof("Saved store state %v to %s", st.pb, st.filePath)
+	st.pb.Store(state)
+	glog.V(1).Infof("Saved store state %v to %s", state, st.filePath)
 	return nil
 }
 
 func (st *State) Save() error {
-	return st.save(true)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	state := st.pb.Load()
+	if state == nil {
+		state = &volume_server_pb.VolumeServerState{}
+	}
+	return st.save(state)
 }
 
 func (st *State) Update(state *volume_server_pb.VolumeServerState) error {
@@ -110,20 +100,13 @@ func (st *State) Update(state *volume_server_pb.VolumeServerState) error {
 	if state == nil {
 		return nil
 	}
-	if got, want := st.pb.GetVersion(), state.GetVersion(); got != want {
+	if got, want := st.Proto().GetVersion(), state.GetVersion(); got != want {
 		return fmt.Errorf("version mismatch for VolumeServerState (got %d, want %d)", got, want)
 	}
 
-	origState := st.pb
-	st.pb = &volume_server_pb.VolumeServerState{}
-	proto.Merge(st.pb, state)
-	st.pb.Version = st.pb.GetVersion() + 1
+	next := &volume_server_pb.VolumeServerState{}
+	proto.Merge(next, state)
+	next.Version = next.GetVersion() + 1
 
-	err := st.save(false)
-	if err != nil {
-		// restore the original state upon save failures, to avoid skew between in-memory and disk state protos.
-		st.pb = origState
-	}
-
-	return err
+	return st.save(next)
 }

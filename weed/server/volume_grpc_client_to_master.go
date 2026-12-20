@@ -637,7 +637,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 			if !registered.Load() || redirected.Load() {
 				return nil, nil
 			}
-			state := vs.store.State.TryProto()
+			state := vs.store.State.Proto()
 			return state, stream.Send(&master_pb.Heartbeat{
 				Ip:         ip,
 				Port:       port,

@@ -845,6 +845,14 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 		hasNoVolumes = false
 	}
 
+	// The state rides along on every heartbeat, not only when it changes: the
+	// first heartbeat to a master that just took the lead is how that master
+	// learns this server is in maintenance mode.
+	var state *volume_server_pb.VolumeServerState
+	if s.State != nil {
+		state = s.State.Proto()
+	}
+
 	quarantinedEcShards := 0
 	for _, location := range s.Locations {
 		location.ecVolumesLock.RLock()
@@ -857,15 +865,6 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 	}
 	stats.VolumeServerIoQuarantineGauge.WithLabelValues("volume").Set(float64(quarantinedVolumes))
 	stats.VolumeServerIoQuarantineGauge.WithLabelValues("ec_shard").Set(float64(quarantinedEcShards))
-
-	// The state rides along on every heartbeat, not only when it changes: the
-	// first heartbeat to a master that just took the lead is how that master
-	// learns this server is in maintenance mode. Read last, so that a keepalive
-	// sent meanwhile told nothing newer.
-	var state *volume_server_pb.VolumeServerState
-	if s.State != nil {
-		state = s.State.Proto()
-	}
 
 	return &master_pb.Heartbeat{
 		Ip:                 s.Ip,
