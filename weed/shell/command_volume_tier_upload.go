@@ -224,7 +224,6 @@ func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []ne
 		node, diskType string
 		diskId         uint32
 	}
-	mark := float64(maxDiskUsagePercent) / 100
 	bytesToFree := make(map[physicalDisk]float64)
 	replicaBytes := make(map[needle.VolumeId]map[physicalDisk]uint64)
 	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
@@ -233,13 +232,12 @@ func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []ne
 				if pd.DiskTotalBytes == 0 {
 					continue
 				}
-				total := float64(pd.DiskTotalBytes)
-				used := total - float64(min(pd.DiskFreeBytes, pd.DiskTotalBytes))
-				if used < total*mark {
+				used := pd.DiskTotalBytes - min(pd.DiskFreeBytes, pd.DiskTotalBytes)
+				if used*100 < pd.DiskTotalBytes*uint64(maxDiskUsagePercent) {
 					continue
 				}
 				disk := physicalDisk{dn.Id, diskType, pd.DiskId}
-				bytesToFree[disk] = used - total*mark*0.95
+				bytesToFree[disk] = float64(used) - float64(pd.DiskTotalBytes)*float64(maxDiskUsagePercent)/100*0.95
 				for _, v := range pd.VolumeInfos {
 					if v.RemoteStorageName != "" {
 						continue
