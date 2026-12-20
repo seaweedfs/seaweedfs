@@ -510,6 +510,7 @@ impl FilerClient {
         let req = LookupDirectoryEntryRequest {
             directory: directory.to_string(),
             name: name.to_string(),
+            ..Default::default()
         };
         match self.inner.lookup_directory_entry(req).await {
             Ok(resp) => {
@@ -564,6 +565,7 @@ impl FilerClient {
             .map(|(directory, name)| LookupDirectoryEntryRequest {
                 directory: directory.clone(),
                 name: name.clone(),
+                ..Default::default()
             })
             .collect();
         let response = match self
