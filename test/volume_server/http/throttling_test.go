@@ -3,6 +3,7 @@ package volume_server_http_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/test/volume_server/framework"
 	"github.com/seaweedfs/seaweedfs/test/volume_server/matrix"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
@@ -828,5 +830,66 @@ func TestDownloadLimitBurstIsAdmittedOnlyUpToTheLimit(t *testing.T) {
 	}
 	if len(recoveryBody) != len(largePayload) {
 		t.Fatalf("GET after the burst body size mismatch: got %d want %d", len(recoveryBody), len(largePayload))
+	}
+}
+
+// A chunk manifest read does not keep its own chunks waiting for budget: with
+// one server and a chunk larger than the download limit, the chunk is
+// admitted only when nothing else is in flight, so the manifest read must
+// not still hold its reservation while the chunk is read.
+func TestDownloadLimitChunkManifestIsServedWhenItsChunkFillsTheBudget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	profile := matrix.P8()
+	profile.InflightDownloadTimeout = time.Second
+	clusterHarness := framework.StartVolumeCluster(t, profile)
+	conn, grpcClient := framework.DialVolumeServer(t, clusterHarness.VolumeGRPCAddress())
+	defer conn.Close()
+
+	const volumeID = uint32(117)
+	framework.AllocateVolume(t, grpcClient, volumeID, "")
+	client := framework.NewHTTPClient()
+
+	chunkPayload := make([]byte, profile.ConcurrentDownloadLimitMB*1024*1024)
+	for i := range chunkPayload {
+		chunkPayload[i] = byte(i % 251)
+	}
+	chunkFID := framework.NewFileID(volumeID, 881201, 0x90A0B0C0)
+	chunkUploadResp := framework.UploadBytes(t, client, clusterHarness.VolumeAdminURL(), chunkFID, chunkPayload)
+	_ = framework.ReadAllAndClose(t, chunkUploadResp)
+	if chunkUploadResp.StatusCode != http.StatusCreated {
+		t.Fatalf("chunk upload expected 201, got %d", chunkUploadResp.StatusCode)
+	}
+
+	manifestBytes, err := json.Marshal(&operation.ChunkManifest{
+		Name:   "manifest-over-budget.bin",
+		Mime:   "application/octet-stream",
+		Size:   int64(len(chunkPayload)),
+		Chunks: []*operation.ChunkInfo{{Fid: chunkFID, Offset: 0, Size: int64(len(chunkPayload))}},
+	})
+	if err != nil {
+		t.Fatalf("marshal chunk manifest: %v", err)
+	}
+	manifestFID := framework.NewFileID(volumeID, 881202, 0xA0B0C0D0)
+	manifestUploadReq, err := http.NewRequest(http.MethodPost, clusterHarness.VolumeAdminURL()+"/"+manifestFID+"?cm=true", bytes.NewReader(manifestBytes))
+	if err != nil {
+		t.Fatalf("create manifest upload request: %v", err)
+	}
+	manifestUploadReq.Header.Set("Content-Type", "application/json")
+	manifestUploadResp := framework.DoRequest(t, client, manifestUploadReq)
+	_ = framework.ReadAllAndClose(t, manifestUploadResp)
+	if manifestUploadResp.StatusCode != http.StatusCreated {
+		t.Fatalf("manifest upload expected 201, got %d", manifestUploadResp.StatusCode)
+	}
+
+	readResp := framework.ReadBytes(t, client, clusterHarness.VolumeAdminURL(), manifestFID)
+	readBody := framework.ReadAllAndClose(t, readResp)
+	if readResp.StatusCode != http.StatusOK {
+		t.Fatalf("manifest read expected 200, got %d", readResp.StatusCode)
+	}
+	if !bytes.Equal(readBody, chunkPayload) {
+		t.Fatalf("manifest read body mismatch: got %d bytes want %d", len(readBody), len(chunkPayload))
 	}
 }
