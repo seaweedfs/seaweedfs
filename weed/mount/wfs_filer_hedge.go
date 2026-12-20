@@ -1,0 +1,214 @@
+package mount
+
+import (
+	"context"
+	"io"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/grpc"
+
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+)
+
+// A mount asks one filer until a call to it fails, and a filer that is slow
+// but answers, its store or its host's network overloaded, fails no call: the
+// mount waits on it while the other filers answer in milliseconds. A mount
+// with a cold cache that lists hundreds of directories, as importing a Python
+// package from it does, waits hundreds of times over. So a lookup or a listing
+// that the filer has not answered within filerReadAnswerDelay is asked of the
+// next filer address as well, and the first answer is taken; the filer that
+// gave it is asked first from then on. Both calls only read, and a listing
+// reaches its caller only once a filer has sent its first response, so asking
+// twice changes nothing and no entry is seen twice. The addresses a mount is
+// given are interchangeable already: the walk moves on to the next one when a
+// call fails. Tests shorten the delay.
+var filerReadAnswerDelay = 200 * time.Millisecond
+
+// maxFilerReadHedges caps the extra filers one read is asked of.
+const maxFilerReadHedges = 2
+
+// filerReadHedges keeps hedged reads below a tenth of the filer reads.
+var filerReadHedges = util_http.NewHedgeBudget()
+
+// hedgedReads is the client the walk hands its callback when the mount has
+// more than one filer address: a lookup or a listing may be asked of the next
+// filers as well, every other call goes to the walk's filer alone.
+type hedgedReads struct {
+	filer_pb.SeaweedFilerClient
+	wfs        *WFS
+	filer      int32        // the walk's filer, an index into FilerAddresses
+	answeredBy atomic.Int32 // the filer that answered the last read
+}
+
+func (wfs *WFS) hedgeReads(filer int32, client filer_pb.SeaweedFilerClient) *hedgedReads {
+	h := &hedgedReads{SeaweedFilerClient: client, wfs: wfs, filer: filer}
+	h.answeredBy.Store(filer)
+	return h
+}
+
+func (h *hedgedReads) LookupDirectoryEntry(ctx context.Context, in *filer_pb.LookupDirectoryEntryRequest, opts ...grpc.CallOption) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	resp, cancel, err := hedgeRead(ctx, h, func(ctx context.Context, client filer_pb.SeaweedFilerClient) (*filer_pb.LookupDirectoryEntryResponse, error) {
+		return client.LookupDirectoryEntry(ctx, in, opts...)
+	})
+	cancel()
+	return resp, err
+}
+
+// listingStart is a listing up to its first response, or to its failure.
+type listingStart struct {
+	stream grpc.ServerStreamingClient[filer_pb.ListEntriesResponse]
+	first  *filer_pb.ListEntriesResponse
+	err    error // the first Recv's error: io.EOF for an empty listing
+}
+
+func (h *hedgedReads) ListEntries(ctx context.Context, in *filer_pb.ListEntriesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[filer_pb.ListEntriesResponse], error) {
+	start, cancel, err := hedgeRead(ctx, h, func(ctx context.Context, client filer_pb.SeaweedFilerClient) (listingStart, error) {
+		stream, err := client.ListEntries(ctx, in, opts...)
+		if err != nil {
+			return listingStart{}, err
+		}
+		first, err := stream.Recv()
+		if err == io.EOF {
+			return listingStart{stream: stream, err: io.EOF}, nil // an empty listing is an answer
+		}
+		return listingStart{stream: stream, first: first, err: err}, err
+	})
+	if start.stream == nil {
+		cancel()
+		return nil, err
+	}
+	return &startedListing{ServerStreamingClient: start.stream, start: start, cancel: cancel}, nil
+}
+
+// startedListing hands out the response that settled which filer lists, then
+// reads on from that filer.
+type startedListing struct {
+	grpc.ServerStreamingClient[filer_pb.ListEntriesResponse]
+	start  listingStart
+	handed bool
+	cancel context.CancelFunc
+}
+
+func (s *startedListing) Recv() (*filer_pb.ListEntriesResponse, error) {
+	if !s.handed {
+		s.handed = true
+		if s.start.err == nil {
+			return s.start.first, nil
+		}
+		if s.start.err != io.EOF {
+			s.cancel()
+		}
+		return nil, s.start.err
+	}
+	resp, err := s.ServerStreamingClient.Recv()
+	// The trailer of a finished listing is still read after io.EOF; the
+	// caller's own context ends the call then.
+	if err != nil && err != io.EOF {
+		s.cancel()
+	}
+	return resp, err
+}
+
+// readAttempt is what one filer came back with.
+type readAttempt[T any] struct {
+	index    int // the order it was asked in
+	filer    int32
+	value    T
+	err      error
+	answered bool // the filer answered, even if with an error such as not found
+	cancel   context.CancelFunc
+}
+
+// hedgeRead asks the walk's filer, and the next filers too, one more each time
+// filerReadAnswerDelay passes without an answer, while the budget allows. It
+// returns the first answer with the cancel of the context its call runs
+// under, which stays live for a listing to read on; the other calls are
+// cancelled. When no filer answered, it returns the walk filer's failure, so
+// that the walk decides what comes next as it did before.
+func hedgeRead[T any](ctx context.Context, h *hedgedReads, read func(ctx context.Context, client filer_pb.SeaweedFilerClient) (T, error)) (T, context.CancelFunc, error) {
+	filerReadHedges.Earn()
+	addresses := h.wfs.option.FilerAddresses
+	n := int32(len(addresses))
+	attempts := make(chan readAttempt[T], 1+maxFilerReadHedges)
+	var cancels []context.CancelFunc
+	cancelAll := func() {
+		for _, cancel := range cancels {
+			cancel()
+		}
+	}
+
+	ask := func(filer int32) {
+		var attemptCtx context.Context
+		var cancel context.CancelFunc
+		if filer == h.filer {
+			// The walk bounds its own filer's call.
+			attemptCtx, cancel = context.WithCancel(ctx)
+		} else {
+			// A hedge is bounded like a walk attempt, so that a filer that does
+			// not answer either cannot hold the read once the walk's filer failed.
+			attemptCtx, cancel = context.WithTimeout(ctx, h.wfs.filerRPCWait())
+		}
+		index := len(cancels)
+		cancels = append(cancels, cancel)
+		go func() {
+			var value T
+			var err error
+			if filer == h.filer {
+				value, err = read(attemptCtx, h.SeaweedFilerClient)
+			} else {
+				err = pb.WithGrpcClient(attemptCtx, false, h.wfs.signature, func(conn *grpc.ClientConn) error {
+					var readErr error
+					value, readErr = read(attemptCtx, h.wfs.newFilerClient(conn))
+					return readErr
+				}, addresses[filer].ToGrpcAddress(), false, h.wfs.option.GrpcDialOption)
+			}
+			answered := err == nil || (attemptCtx.Err() == nil && !util.IsTransientError(err))
+			attempts <- readAttempt[T]{index: index, filer: filer, value: value, err: err, answered: answered, cancel: cancel}
+		}()
+	}
+
+	ask(h.filer)
+	pending, hedges, next := 1, 0, h.filer
+	timer := time.NewTimer(filerReadAnswerDelay)
+	defer timer.Stop()
+	var failure *readAttempt[T]
+	for {
+		select {
+		case a := <-attempts:
+			pending--
+			if a.answered {
+				for i, cancel := range cancels {
+					if i != a.index {
+						cancel()
+					}
+				}
+				if a.filer != h.filer {
+					glog.V(1).Infof("filer %s answered a read before %s", addresses[a.filer], addresses[h.filer])
+				}
+				h.answeredBy.Store(a.filer)
+				return a.value, a.cancel, a.err
+			}
+			if failure == nil || a.filer == h.filer {
+				failure = &a
+			}
+			if pending == 0 {
+				cancelAll()
+				return failure.value, func() {}, failure.err
+			}
+		case <-timer.C:
+			if hedges < maxFilerReadHedges && int32(hedges) < n-1 && filerReadHedges.Spend() {
+				hedges++
+				next = (next + 1) % n
+				glog.V(1).Infof("filer %s has not answered a read in %v, asking %s as well", addresses[h.filer], time.Duration(hedges)*filerReadAnswerDelay, addresses[next])
+				ask(next)
+				pending++
+				timer.Reset(filerReadAnswerDelay)
+			}
+		}
+	}
+}

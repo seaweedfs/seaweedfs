@@ -56,7 +56,20 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 		for x := 0; x < n; x++ {
 
 			filerGrpcAddress := wfs.option.FilerAddresses[i].ToGrpcAddress()
-			err = wfs.callFiler(ctx, streamingMode, callWait, filerGrpcAddress, fn)
+			call, reads := fn, (*hedgedReads)(nil)
+			if !streamingMode && n > 1 {
+				filer := i
+				call = func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+					reads = wfs.hedgeReads(filer, client)
+					return fn(ctx, reads)
+				}
+			}
+			err = wfs.callFiler(ctx, streamingMode, callWait, filerGrpcAddress, call)
+			// the filer to ask first from now on: the one that answered
+			answered := i
+			if reads != nil {
+				answered = reads.answeredBy.Load()
+			}
 
 			if err != nil {
 				// glog.V(0).Infof("WithFilerClient %d %v: %v", x, filerGrpcAddress, err)
@@ -66,11 +79,11 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 				// into a retry. A consumer that stopped following, or asked to
 				// resubscribe, is done with this attempt on every filer.
 				if filer_pb.IsFilerVerdict(err) || errors.Is(err, filer_pb.ErrNotFound) || endsFollowAttempt(err) {
-					atomic.StoreInt32(&wfs.option.filerIndex, i)
+					atomic.StoreInt32(&wfs.option.filerIndex, answered)
 					return err
 				}
 			} else {
-				atomic.StoreInt32(&wfs.option.filerIndex, i)
+				atomic.StoreInt32(&wfs.option.filerIndex, answered)
 				return nil
 			}
 
