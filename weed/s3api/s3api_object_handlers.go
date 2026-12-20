@@ -1431,9 +1431,14 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				return nil
 			}
 		}
-		// Write S3-compliant XML error response
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-		return newStreamErrorWithResponse(fmt.Errorf("failed to resolve chunks: %v", err))
+		// a manifest chunk refused by its volume server is answered as a
+		// refused first read is
+		errCode := s3err.ErrInternalError
+		if isVolumeReadRefused(err) {
+			errCode = s3err.ErrRequestBytesExceed
+		}
+		s3err.WriteErrorResponse(w, r, errCode)
+		return newStreamErrorWithResponse(fmt.Errorf("failed to resolve chunks: %w", err))
 	}
 
 	// Build a ChunkReadAt backed by the server-wide ReaderCache. This mirrors

@@ -67,6 +67,9 @@ type fakeVolumeServer struct {
 	// test order or hold the legs of a concurrent copy. Set before use.
 	beforeRead  func(fid string)
 	beforeStore func(fid string)
+	// readStatus, when set, answers every chunk GET with that status the way
+	// a volume server refusing reads for load does. Set before use.
+	readStatus int
 }
 
 func (f *fakeVolumeServer) BatchDelete(_ context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
@@ -108,6 +111,10 @@ func startFakeVolumeServer(t *testing.T) *fakeVolumeServer {
 		if r.Method == http.MethodGet {
 			if v.beforeRead != nil {
 				v.beforeRead(fid)
+			}
+			if v.readStatus != 0 {
+				w.WriteHeader(v.readStatus)
+				return
 			}
 			v.mu.Lock()
 			data, ok := v.stored[fid]
