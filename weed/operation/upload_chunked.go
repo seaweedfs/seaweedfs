@@ -482,16 +482,10 @@ var cleanupDeleteTimeout = 10 * time.Second
 // running.
 var pendingChunkCleanups sync.WaitGroup
 
-// WaitForChunkCleanups returns once the failed attempts of finished uploads
-// are deleted, for a process about to stop.
-func WaitForChunkCleanups() {
-	pendingChunkCleanups.Wait()
-}
-
-// WaitForChunkCleanupsWithin is WaitForChunkCleanups bounded by limit, for a
-// process that must still stop when a holder does not answer. It reports
-// whether every cleanup finished.
-func WaitForChunkCleanupsWithin(limit time.Duration) bool {
+// WaitForChunkCleanups waits up to limit for the failed attempts of finished
+// uploads to be deleted, for a process about to stop. It reports whether every
+// cleanup finished.
+func WaitForChunkCleanups(limit time.Duration) bool {
 	cleaned := make(chan struct{})
 	go func() {
 		pendingChunkCleanups.Wait()

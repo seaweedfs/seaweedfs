@@ -652,7 +652,7 @@ func (s3a *S3ApiServer) Shutdown() {
 	cleaned := make(chan struct{})
 	go func() {
 		s3a.orphanCleanups.Wait()
-		operation.WaitForChunkCleanups()
+		operation.WaitForChunkCleanups(shutdownCleanupWait)
 		close(cleaned)
 	}()
 	select {

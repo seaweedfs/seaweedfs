@@ -700,7 +700,7 @@ func startAdminServer(ctx context.Context, options AdminOptions, enableUI bool, 
 	// A file-browser upload deletes its failed chunk attempts after answering;
 	// wait for them however the HTTP shutdown ends.
 	defer func() {
-		if !operation.WaitForChunkCleanupsWithin(10 * time.Second) {
+		if !operation.WaitForChunkCleanups(10 * time.Second) {
 			glog.Warningf("admin shutdown: chunks of failed uploads are still being deleted after 10s")
 		}
 	}()

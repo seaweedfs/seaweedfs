@@ -126,7 +126,7 @@ func runPluginWorkerWithOptions(options pluginWorkerRunOptions) bool {
 	fmt.Printf("Starting plugin worker (admin=%s)\n", resolvedAdminServer)
 	err = worker.Run(ctx)
 	// A job's chunked upload deletes its failed chunk attempts after it returns.
-	if !operation.WaitForChunkCleanupsWithin(10 * time.Second) {
+	if !operation.WaitForChunkCleanups(10 * time.Second) {
 		glog.Warningf("plugin worker: chunks of failed uploads are still being deleted after 10s")
 	}
 	if err != nil {
