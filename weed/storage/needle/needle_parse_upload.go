@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"path"
@@ -28,8 +29,8 @@ import (
 const maxEagerPreGrow = 4 * 1024 * 1024
 
 // eagerPreGrow ensures bytesBuffer has at least min(contentLength, sizeLimit,
-// maxEagerPreGrow) bytes of capacity, so the bytes.Buffer.ReadFrom pumps
-// inside parseUpload below skip the first round(s) of geometric grow on the
+// maxEagerPreGrow) bytes of capacity, so the reads inside parseUpload below
+// skip the first round(s) of geometric grow on the
 // common upload sizes — see #6541. The cap policy is the load-bearing piece
 // here; it's extracted so unit tests can exercise the policy directly
 // without spinning a real http upload.
@@ -42,6 +43,16 @@ func eagerPreGrow(bytesBuffer *bytes.Buffer, contentLength, sizeLimit int64) {
 		grow = maxEagerPreGrow
 	}
 	bytesBuffer.Grow(int(grow))
+}
+
+// readUploadBody reads an upload's data into bytesBuffer: at most sizeLimit+1
+// bytes, so a caller sees a body over the limit, in a buffer that grows to
+// the request's Content-Length but not past it. The volume server charges a
+// write its Content-Length against the upload limit; bytes.Buffer.ReadFrom
+// grew a buffer the body filled exactly to twice its size, so each write held
+// about twice what it was charged.
+func readUploadBody(bytesBuffer *bytes.Buffer, body io.Reader, sizeLimit, contentLength int64) (int64, error) {
+	return util.ReadUpTo(bytesBuffer, body, int(min(sizeLimit+1, math.MaxInt)), int(min(contentLength, math.MaxInt)))
 }
 
 type ParsedUpload struct {
@@ -222,7 +233,7 @@ func parseUpload(r *http.Request, sizeLimit int64, pu *ParsedUpload) (e error) {
 			pu.FileName = util.CleanWindowsPathBase(pu.FileName)
 		}
 
-		dataSize, e = pu.bytesBuffer.ReadFrom(io.LimitReader(part, sizeLimit+1))
+		dataSize, e = readUploadBody(pu.bytesBuffer, part, sizeLimit, r.ContentLength)
 		if e != nil {
 			glog.V(0).Infoln("Reading Content [ERROR]", e)
 			return
@@ -251,8 +262,7 @@ func parseUpload(r *http.Request, sizeLimit int64, pu *ParsedUpload) (e error) {
 
 			// found the first <file type> multi-part has filename
 			if pu.FileName == "" && fName != "" {
-				pu.bytesBuffer.Reset()
-				dataSize2, fe2 := pu.bytesBuffer.ReadFrom(io.LimitReader(part2, sizeLimit+1))
+				dataSize2, fe2 := readUploadBody(pu.bytesBuffer, part2, sizeLimit, r.ContentLength)
 				if fe2 != nil {
 					glog.V(0).Infoln("Reading Content [ERROR]", fe2)
 					e = fe2
@@ -316,7 +326,7 @@ func parseUpload(r *http.Request, sizeLimit int64, pu *ParsedUpload) (e error) {
 			pu.FileName = path.Base(r.URL.Path)
 		}
 
-		dataSize, e = pu.bytesBuffer.ReadFrom(io.LimitReader(r.Body, sizeLimit+1))
+		dataSize, e = readUploadBody(pu.bytesBuffer, r.Body, sizeLimit, r.ContentLength)
 
 		if e != nil {
 			glog.V(0).Infoln("Reading Content [ERROR]", e)

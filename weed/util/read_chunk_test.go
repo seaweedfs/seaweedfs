@@ -98,3 +98,44 @@ func (zeroReader) Read(p []byte) (int, error) {
 	clear(p)
 	return len(p), nil
 }
+
+func TestReadUpToFollowsTheAnnouncedLength(t *testing.T) {
+	const limit = 64 << 20
+	for _, tc := range []struct {
+		name    string
+		body    int
+		expect  int
+		wantCap int
+	}{
+		// The body is as long as announced: one buffer of that size.
+		{"as announced", 3<<20 + 17, 3<<20 + 17, 3<<20 + 17},
+		// Announced a little longer, as a multipart part inside its request.
+		{"part of the announced length", 3 << 20, 3<<20 + 200, 3<<20 + 200},
+		// Announced too short: the rest is still read, the buffer doubling.
+		{"longer than announced", 3 << 20, 1 << 20, 4 << 20},
+		// No length announced: doubling, but a body filling the buffer
+		// exactly does not grow it.
+		{"no announced length", 4 << 20, 0, 4 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			n, err := ReadUpTo(&buf, iotest.HalfReader(io.LimitReader(zeroReader{}, int64(tc.body))), limit, tc.expect)
+			if err != nil || n != int64(tc.body) || buf.Len() != tc.body {
+				t.Fatalf("read %d (buffer %d), err %v, want %d", n, buf.Len(), err, tc.body)
+			}
+			if buf.Cap() != tc.wantCap {
+				t.Fatalf("cap %d, want %d", buf.Cap(), tc.wantCap)
+			}
+		})
+	}
+}
+
+// A body over the limit is cut at limit bytes, so a caller reading limit+1
+// sees that it was too large.
+func TestReadUpToStopsAtTheLimit(t *testing.T) {
+	var buf bytes.Buffer
+	n, err := ReadUpTo(&buf, io.LimitReader(zeroReader{}, 10000), 1025, 10000)
+	if err != nil || n != 1025 || buf.Cap() != 1025 {
+		t.Fatalf("read %d cap %d err %v, want 1025 bytes in a 1025 byte buffer", n, buf.Cap(), err)
+	}
+}
