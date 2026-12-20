@@ -7395,6 +7395,49 @@ impl Volume {
         let _sync_guard = self.data_file_sync_lock.lock().unwrap();
         let _guard = self.data_file_access_control.write_lock();
         drop(claim);
+        self.destroy_locked(only_empty, only_garbage, keep_remote_data)
+    }
+
+    /// `destroy` for a TTL volume the heartbeat found expired and past its
+    /// removal delay. The heartbeat decides from the status last read, which
+    /// does not wait for a write in progress, and from the modified time,
+    /// which that write renews only in `finish_write`. So the volume is
+    /// checked again here, under the sync lock a write holds until it is
+    /// done: a write that landed first keeps the volume, and none can land
+    /// after. Ok(false) when the volume is kept. Mirrors Go's
+    /// destroyIfExpired.
+    pub fn destroy_if_expired(
+        &self,
+        volume_size_limit: u64,
+        max_delay_minutes: u32,
+    ) -> Result<bool, VolumeError> {
+        // Claimed and locked as `destroy` does.
+        let claim = self.claim_compaction()?;
+        let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _guard = self.data_file_access_control.write_lock();
+        drop(claim);
+        // The live size: a status read reports the one read before while
+        // `io` is busy, and no write can hold `io` behind the sync lock.
+        let dat_file_size = self.current_dat_file_size().unwrap_or(0);
+        if !self.is_expired(dat_file_size, volume_size_limit)
+            || !self.is_expired_long_enough(max_delay_minutes)
+        {
+            info!(
+                "volume {} was written since it expired, keeping it",
+                self.id
+            );
+            return Ok(false);
+        }
+        self.destroy_locked(false, false, false).map(|()| true)
+    }
+
+    /// `destroy` for callers holding the sync lock and the write lease.
+    fn destroy_locked(
+        &self,
+        only_empty: bool,
+        only_garbage: bool,
+        keep_remote_data: bool,
+    ) -> Result<(), VolumeError> {
         // Either enabled check may pass: a volume with no live data qualifies
         // whether it reads empty or as all garbage. Byte counters, not counts:
         // index rows and live tallies drift apart on reload.
