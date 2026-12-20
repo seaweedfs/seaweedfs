@@ -267,8 +267,8 @@ func requireDistinctKeystreams(t *testing.T, what string, ct1, pt1, ct2, pt2 []b
 		"%s: ct1 XOR ct2 == pt1 XOR pt2, both were encrypted with the same (DEK, IV) keystream", what)
 }
 
-// Issue denMaier/seaweedfs#92: every part of an SSE-S3 multipart upload, and
-// every retry of a part, must be encrypted with its own keystream. Reusing
+// Every part of an SSE-S3 multipart upload, and every retry of a part, must
+// be encrypted with its own keystream. Reusing
 // the upload's (DEK, base IV) for each part lets anyone who can read the
 // volume recover pt1 XOR pt2 from the stored ciphertexts.
 func TestSSES3MultipartPartsUseDistinctKeystreams(t *testing.T) {
