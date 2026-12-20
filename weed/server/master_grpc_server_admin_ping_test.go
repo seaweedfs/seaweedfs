@@ -54,6 +54,8 @@ func TestMasterIsKnownPingTarget(t *testing.T) {
 		{"known volume server", "10.0.0.10:8080.18080", cluster.VolumeServerType, true},
 		{"known volume server http addr", "10.0.0.10:8080", cluster.VolumeServerType, true},
 		{"known self master", "10.0.0.1:9333", cluster.MasterType, true},
+		{"known self master grpc addr", "10.0.0.1:9333.19333", cluster.MasterType, true},
+		{"known self master with another grpc port", "10.0.0.1:9333.22", cluster.MasterType, false},
 		{"unknown localhost low port", "127.0.0.1:1", cluster.VolumeServerType, false},
 		{"unknown localhost high port", "127.0.0.1:65000", cluster.FilerType, false},
 		{"unrelated host", "example.com:443", cluster.MasterType, false},
