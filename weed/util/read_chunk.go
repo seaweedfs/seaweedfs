@@ -3,6 +3,7 @@ package util
 import (
 	"bytes"
 	"io"
+	"math"
 )
 
 // minChunkRead is the first allocation ReadUpTo makes for an empty buffer,
@@ -52,7 +53,11 @@ func ReadUpTo(buf *bytes.Buffer, r io.Reader, limit, expect int) (int64, error) 
 				continue
 			}
 		}
-		grownCap := doubledCap(cap(data), limit)
+		grownCap, tooLarge := doubledCap(cap(data))
+		if tooLarge != nil {
+			err = tooLarge
+			break
+		}
 		if expect > len(data) {
 			grownCap = min(grownCap, expect)
 		}
@@ -70,13 +75,13 @@ func ReadUpTo(buf *bytes.Buffer, r io.Reader, limit, expect int) (int64, error) 
 	return int64(len(data)), err
 }
 
-// doubledCap is twice capacity, at least minChunkRead, and at most limit,
-// without overflowing int: a buffer past half of math.MaxInt, which a 32-bit
-// build reaches at 1 GiB, would otherwise double to a negative size and grow
-// by the few bytes of each read, copying everything read so far every time.
-func doubledCap(capacity, limit int) int {
-	if capacity >= limit-capacity {
-		return limit
+// doubledCap is twice capacity, at least minChunkRead. Like bytes.Buffer, it
+// refuses with bytes.ErrTooLarge a buffer that cannot double within an int,
+// which a 32-bit build reaches at 1 GiB: the read then fails with that error
+// instead of allocating a replacement that may not fit beside the buffer.
+func doubledCap(capacity int) (int, error) {
+	if capacity > math.MaxInt/2 {
+		return 0, bytes.ErrTooLarge
 	}
-	return max(2*capacity, minChunkRead)
+	return max(2*capacity, minChunkRead), nil
 }

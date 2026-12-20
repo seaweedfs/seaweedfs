@@ -141,22 +141,24 @@ func TestReadUpToStopsAtTheLimit(t *testing.T) {
 	}
 }
 
-// Doubling a buffer past half of math.MaxInt, as a 32-bit build does at 1 GiB,
-// goes to the limit instead of overflowing.
-func TestDoubledCapDoesNotOverflow(t *testing.T) {
+// A buffer past half of math.MaxInt, as a 32-bit build has at 1 GiB, is not
+// doubled: like bytes.Buffer, the read fails with bytes.ErrTooLarge.
+func TestDoubledCapRefusesABufferThatCannotDouble(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		capacity, limit int
-		want            int
+		name     string
+		capacity int
+		want     int
+		wantErr  error
 	}{
-		{"empty", 0, 1 << 20, minChunkRead},
-		{"doubles", 4 << 10, 1 << 20, 8 << 10},
-		{"stops at the limit", 600 << 10, 1 << 20, 1 << 20},
-		{"past half of MaxInt", math.MaxInt/2 + 1, math.MaxInt, math.MaxInt},
+		{"empty", 0, minChunkRead, nil},
+		{"doubles", 4 << 10, 8 << 10, nil},
+		{"half of MaxInt", math.MaxInt / 2, math.MaxInt - 1, nil},
+		{"past half of MaxInt", math.MaxInt/2 + 1, 0, bytes.ErrTooLarge},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := doubledCap(tc.capacity, tc.limit); got != tc.want {
-				t.Fatalf("doubledCap(%d, %d) = %d, want %d", tc.capacity, tc.limit, got, tc.want)
+			got, err := doubledCap(tc.capacity)
+			if got != tc.want || err != tc.wantErr {
+				t.Fatalf("doubledCap(%d) = %d, %v, want %d, %v", tc.capacity, got, err, tc.want, tc.wantErr)
 			}
 		})
 	}
