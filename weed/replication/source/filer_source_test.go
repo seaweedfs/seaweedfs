@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
@@ -331,7 +332,7 @@ func startLookupFilerServer(t *testing.T, lookupServer *lookupFilerServer) *File
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, lookupServer)
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 
 	address := listener.Addr().String()
 	filerSource := &FilerSource{}

@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 )
@@ -45,7 +46,7 @@ func startChunkSource(t *testing.T, chunks map[string]string) *source.FilerSourc
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, &chunkLookupFiler{volumeServer: volumeServer.Listener.Addr().String()})
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 
 	address := listener.Addr().String()
 	filerSource := &source.FilerSource{}
