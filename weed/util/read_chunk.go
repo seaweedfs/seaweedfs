@@ -13,14 +13,17 @@ const minChunkRead = 512
 
 // ReadChunk replaces buf's contents with the next size bytes of r, or with
 // what is left when r ends first; the end of r is not an error. On an error
-// buf holds the bytes read before it. buf never grows past size bytes.
+// buf holds the bytes read before it, as ReadUpTo says. buf never grows past
+// size bytes.
 func ReadChunk(buf *bytes.Buffer, r io.Reader, size int) (int64, error) {
 	return ReadUpTo(buf, r, size, 0)
 }
 
 // ReadUpTo replaces buf's contents with the bytes of r, at most limit of them:
 // fewer when r ends first, which is not an error. On an error buf holds the
-// bytes read before it. expect, when positive, is how long r is announced to
+// bytes read before it, except with bytes.ErrTooLarge: then it holds the bytes
+// that fit before the buffer could not grow, and up to minChunkRead bytes read
+// past them are dropped. expect, when positive, is how long r is announced to
 // be, such as a request's Content-Length.
 //
 // buf grows by doubling as the data arrives, but never past limit, and not
