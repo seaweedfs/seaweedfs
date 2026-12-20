@@ -35,11 +35,15 @@ func startLiveRegistration(t *testing.T, ms *MasterServer, hb *master_pb.Heartbe
 	t.Cleanup(cancel)
 	mismatch := uint64(1)
 	hb.VolumeDigest = &mismatch
-	heartbeats := make(chan *master_pb.Heartbeat, 1)
-	heartbeats <- hb
+	heartbeats := make(chan *master_pb.Heartbeat)
 	stream := &liveRegistrationStream{silentHeartbeatStream: &silentHeartbeatStream{ctx: ctx, heartbeats: heartbeats}, sent: make(chan *master_pb.HeartbeatResponse, 16)}
 	done := make(chan error, 1)
+	// The master would drop the idle stream of a test that runs longer.
+	saved := volumeHeartbeatTimeout
+	volumeHeartbeatTimeout = time.Hour
 	go func() { done <- ms.SendHeartbeat(stream) }()
+	heartbeats <- hb // received after SendHeartbeat has read the timeout
+	volumeHeartbeatTimeout = saved
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	// The digest response follows application of the heartbeat, so the
