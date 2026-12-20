@@ -5100,7 +5100,23 @@ impl VolumeServer for VolumeGrpcService {
                             )))
                         }
                         Some(v) => match v.dat_file_size() {
-                            Ok(dat_size) if dat_size == size => None,
+                            Ok(dat_size) if dat_size == size => v
+                                .attach_remote_file_held(volume_server_pb::RemoteFile {
+                                    backend_type: backend_type.clone(),
+                                    backend_id: backend_id.clone(),
+                                    key: key.clone(),
+                                    offset: 0,
+                                    file_size: size,
+                                    modified_time: dat_modified_secs,
+                                    extension: ".dat".to_string(),
+                                })
+                                .err()
+                                .map(|e| {
+                                    Status::internal(format!(
+                                        "volume {} failed to save remote file info: {}",
+                                        vid, e
+                                    ))
+                                }),
                             Ok(dat_size) => Some(Status::failed_precondition(format!(
                                 "volume {} data file is {} bytes, the copy holds {}: written during the copy",
                                 vid, dat_size, size
@@ -5111,25 +5127,6 @@ impl VolumeServer for VolumeGrpcService {
                             ))),
                         },
                     };
-                    let abort = abort.or_else(|| {
-                        vol.as_ref()?
-                            .attach_remote_file_held(volume_server_pb::RemoteFile {
-                                backend_type: backend_type.clone(),
-                                backend_id: backend_id.clone(),
-                                key: key.clone(),
-                                offset: 0,
-                                file_size: size,
-                                modified_time: dat_modified_secs,
-                                extension: ".dat".to_string(),
-                            })
-                            .err()
-                            .map(|e| {
-                                Status::internal(format!(
-                                    "volume {} failed to save remote file info: {}",
-                                    vid, e
-                                ))
-                            })
-                    });
                     if abort.is_none()
                         && let Some(vol) = &vol
                     {
