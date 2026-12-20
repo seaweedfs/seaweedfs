@@ -14,6 +14,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -336,6 +338,46 @@ func TestUploadIsRefusedWhenRemountedAfterBinding(t *testing.T) {
 		require.NotSame(t, bound, vs.store.GetVolume(vid))
 		_, err = vs.store.ReadVolumeNeedle(vid, &needle.Needle{Id: 1}, nil, nil)
 		require.ErrorIs(t, err, storage.ErrorNotFound, query)
+	}
+}
+
+// A copy mounted on another disk after the write was bound can be found first.
+// The write is not stored on the copy that reads and deletes no longer reach.
+func TestUploadIsRefusedWhenAnotherDiskTakesOver(t *testing.T) {
+	const vid = needle.VolumeId(1)
+	for _, query := range []string{"type=replicate&fsync=false", "type=replicate&fsync=true"} {
+		first, second := t.TempDir(), t.TempDir()
+		vs := &VolumeServer{store: newTraversalTestStore(second)}
+		_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: uint32(vid), Version: uint32(needle.GetCurrentVersion())})
+		require.NoError(t, err)
+		vs.store.Close()
+		vs.store = newTraversalTestStore(first, second)
+		t.Cleanup(vs.store.Close)
+
+		n := &needle.Needle{Id: 1, Cookie: 0x1234, Data: []byte("late")}
+		n.Checksum = needle.NewCRC(n.Data)
+		bound := vs.store.GetVolume(vid)
+		require.Same(t, vs.store.Locations[1], bound.Location())
+		pending := bound.TrackPendingWrite(n)
+		defer pending.Untrack()
+
+		var mount sync.Once
+		ctx := lookupHookContext{storage.ContextWithPendingWrite(context.Background(), pending), func() {
+			mount.Do(func() {
+				for _, ext := range []string{".dat", ".idx", ".vif"} {
+					data, err := os.ReadFile(filepath.Join(second, "1"+ext))
+					require.NoError(t, err)
+					require.NoError(t, os.WriteFile(filepath.Join(first, "1"+ext), data, 0o644))
+				}
+				collection := ""
+				require.NoError(t, vs.store.MountVolumeAt(vs.store.Locations[0], vid, &collection, func(*storage.Volume) {}))
+			})
+		}}
+		r := httptest.NewRequest(http.MethodPost, "/"+needle.NewFileIdFromNeedle(vid, n).String()+"?"+query, nil)
+		_, err = topology.ReplicatedWrite(ctx, vs.GetMaster, vs.grpcDialOption, vs.store, vid, n, r, nil, "", "")
+		require.NotSame(t, bound, vs.store.GetVolume(vid), query)
+		require.ErrorContains(t, err, "was replaced", query)
+		require.Zero(t, bound.FileCount(), query)
 	}
 }
 

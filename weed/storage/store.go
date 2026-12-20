@@ -1051,11 +1051,14 @@ func (s *Store) WriteVolumeNeedle(i needle.VolumeId, n *needle.Needle, checkCook
 	return
 }
 
-// WriteNeedle writes to v itself, and fails if v has been unmounted, even when
-// its id is mounted again.
+// WriteNeedle writes to v itself, and fails if v no longer serves its id: it
+// was unmounted, or a copy on another disk is now found first.
 func (s *Store) WriteNeedle(v *Volume, n *needle.Needle, checkCookie bool, fsync bool) (isUnchanged bool, err error) {
 	if err = v.CheckWritable(); err != nil {
 		return
+	}
+	if s.findVolume(v.Id) != v {
+		return false, fmt.Errorf("volume %d was replaced during the write", v.Id)
 	}
 	_, _, isUnchanged, err = v.writeNeedle2(n, checkCookie, fsync, s.isStopping.Load())
 	return
