@@ -11,7 +11,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
@@ -120,7 +119,7 @@ type readAttempt[T any] struct {
 	filer    int32
 	value    T
 	err      error
-	answered bool // the filer answered, even if with an error such as not found
+	answered bool // the filer has the answer: a value, or that nothing is there
 	cancel   context.CancelFunc
 }
 
@@ -128,8 +127,9 @@ type readAttempt[T any] struct {
 // filerReadAnswerDelay passes without an answer, while the budget allows. It
 // returns the first answer with the cancel of the context its call runs
 // under, which stays live for a listing to read on; the other calls are
-// cancelled. When no filer answered, it returns the walk filer's failure, so
-// that the walk decides what comes next as it did before.
+// cancelled. A filer that fails the read, its store down for one, leaves it to
+// the others asked. When no filer answered, it returns the walk filer's
+// failure, so that the walk decides what comes next as it did before.
 func hedgeRead[T any](ctx context.Context, h *hedgedReads, read func(ctx context.Context, client filer_pb.SeaweedFilerClient) (T, error)) (T, context.CancelFunc, error) {
 	filerReadHedges.Earn()
 	addresses := h.wfs.option.FilerAddresses
@@ -167,7 +167,7 @@ func hedgeRead[T any](ctx context.Context, h *hedgedReads, read func(ctx context
 					return readErr
 				}, addresses[filer].ToGrpcAddress(), false, h.wfs.option.GrpcDialOption)
 			}
-			answered := err == nil || (attemptCtx.Err() == nil && !util.IsTransientError(err))
+			answered := err == nil || filer_pb.IsLookupMiss(err)
 			attempts <- readAttempt[T]{index: index, filer: filer, value: value, err: err, answered: answered, cancel: cancel}
 		}()
 	}
@@ -198,6 +198,7 @@ func hedgeRead[T any](ctx context.Context, h *hedgedReads, read func(ctx context
 			}
 			if pending == 0 {
 				cancelAll()
+				h.answeredBy.Store(h.filer)
 				return failure.value, func() {}, failure.err
 			}
 		case <-timer.C:

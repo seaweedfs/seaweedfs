@@ -290,3 +290,53 @@ func TestFilerReadFailureStillGoesToTheWalk(t *testing.T) {
 		t.Fatalf("filer index %d, want 1", got)
 	}
 }
+
+// failingFiler fails every read with err, a listing after its first entry when
+// midListing is set.
+type failingFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	err        error
+	midListing bool
+}
+
+func (f *failingFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	return nil, f.err
+}
+
+func (f *failingFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	if f.midListing {
+		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: &filer_pb.Entry{Name: "partial"}, SnapshotTsNs: 1}); err != nil {
+			return err
+		}
+	}
+	return f.err
+}
+
+// A filer that fails the read it was asked as a hedge does not end it: the slow
+// filer's answer is still waited for.
+func TestFilerReadHedgeFailureLeavesTheReadToTheSlowFiler(t *testing.T) {
+	for name, failure := range map[string]error{
+		"stream reset": status.Error(codes.Internal, "stream terminated by RST_STREAM with code 2"),
+		"store down":   status.Error(codes.Unknown, "find entry: database is down"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			shortFilerReadDelay(t, 50*time.Millisecond)
+			slow := newReadFiler(300 * time.Millisecond)
+			slow.size, slow.entries = 1, []string{"a"}
+			wfs := hedgeTestWFS(t, slow)
+			wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, listenFiler(t, &failingFiler{err: failure}))
+
+			if entry, err := lookupThroughWalk(wfs); err != nil || entry.GetAttributes().GetFileSize() != 1 {
+				t.Errorf("lookup got %v, %v; want the slow filer's entry", entry, err)
+			}
+			var names []string
+			err := filer_pb.ReadDirAllEntries(context.Background(), wfs, util.FullPath("/dir"), "", func(entry *filer_pb.Entry, _ bool) error {
+				names = append(names, entry.Name)
+				return nil
+			})
+			if err != nil || len(names) != 1 || names[0] != "a" {
+				t.Errorf("listed %v, %v; want [a] from the slow filer", names, err)
+			}
+		})
+	}
+}
