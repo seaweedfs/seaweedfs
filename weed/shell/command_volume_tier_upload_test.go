@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -176,6 +177,64 @@ func TestCollectVolumeIdsForTierUpload(t *testing.T) {
 				t.Fatalf("selected %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRunTierUploadsOnePerSourceServer(t *testing.T) {
+	sources := map[needle.VolumeId]string{1: "a", 2: "a", 3: "b", 4: "c", 5: "a", 6: "b"}
+	vids := []needle.VolumeId{1, 2, 3, 4, 5, 6}
+	for _, maxParallelization := range []int{1, 2, 5} {
+		var mu sync.Mutex
+		running := make(map[string]int)
+		total, peak := 0, 0
+		var started []needle.VolumeId
+		err := runTierUploadPlan(vids, slices.Clone[[]needle.VolumeId], sources, maxParallelization, func(vid needle.VolumeId) error {
+			mu.Lock()
+			started = append(started, vid)
+			running[sources[vid]]++
+			total++
+			peak = max(peak, total)
+			if running[sources[vid]] > 1 {
+				t.Errorf("two uploads from %s at once", sources[vid])
+			}
+			mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+			mu.Lock()
+			running[sources[vid]]--
+			total--
+			mu.Unlock()
+			if vid == 4 {
+				return io.ErrUnexpectedEOF
+			}
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "volume 4") {
+			t.Errorf("parallel %d: want the volume 4 error, got %v", maxParallelization, err)
+		}
+		if len(started) != len(vids) {
+			t.Errorf("parallel %d: started %v", maxParallelization, started)
+		}
+		if want := min(maxParallelization, 3); peak != want {
+			t.Errorf("parallel %d: peak %d uploads at once, want %d", maxParallelization, peak, want)
+		}
+		if maxParallelization == 1 && !slices.Equal(started, vids) {
+			t.Errorf("sequential order %v, want %v", started, vids)
+		}
+	}
+}
+
+func TestTierUploadSourcesPrefersTieredReplica(t *testing.T) {
+	topo := tierUploadTopo(map[string]*master_pb.VolumeInformationMessage{
+		"n1": {Id: 1},
+		"n2": {Id: 1, RemoteStorageName: "s3.default"},
+		"n3": {Id: 1, RemoteStorageName: "s3.default"},
+	})
+	if got := tierUploadSources(topo)[1]; got != "n2" {
+		t.Fatalf("source %q, want n2", got)
+	}
+	topo = tierUploadTopo(map[string]*master_pb.VolumeInformationMessage{"n2": {Id: 1}, "n3": {Id: 1}})
+	if got := tierUploadSources(topo)[1]; got != "n2" {
+		t.Fatalf("source %q, want n2", got)
 	}
 }
 
@@ -414,7 +473,7 @@ func TestRunTierUploadPlanReplansAfterAFailure(t *testing.T) {
 		return filterTierUploadByDiskUsage(topo, vids, 90)
 	}
 	var uploaded []needle.VolumeId
-	err := runTierUploadPlan([]needle.VolumeId{1, 2, 3}, plan, func(vid needle.VolumeId) error {
+	err := runTierUploadPlan([]needle.VolumeId{1, 2, 3}, plan, nil, 1, func(vid needle.VolumeId) error {
 		uploaded = append(uploaded, vid)
 		if vid == 3 {
 			return errors.New("copy failed")
