@@ -2252,9 +2252,9 @@ func (s3a *S3ApiServer) decryptSSES3ChunkView(ctx context.Context, fileChunk *fi
 		}
 
 		// IMPORTANT: Use the stored IV directly - it's already block-aligned
-		// During encryption, CreateSSES3EncryptedReaderWithBaseIV called:
-		//   adjustedIV, skip := calculateIVWithOffset(baseIV, partOffset)
-		// and stored the adjustedIV in metadata. We use it as-is for decryption.
+		// putToFiler stored calculateIVWithOffset(partIV, chunk.Offset) for
+		// this chunk, where partIV started the part's (or object's) CTR stream.
+		// We use it as-is for decryption.
 		// No need to call calculateIVWithOffset again (unlike SSE-KMS which stores base IV).
 		iv := chunkSSES3Metadata.IV
 
