@@ -47,6 +47,10 @@ fn main() {
     // upward on our large EC buffers and turning them into heap it never
     // returns. See seaweed_volume::malloc_tuning for the measurements.
     let malloc_tuning = seaweed_volume::malloc_tuning::pin_mmap_threshold();
+    // As the Go runtime does for the Go server: every connection holds a file
+    // descriptor, and the soft limit a container starts with is far below what
+    // a loaded volume server holds.
+    let open_file_limit = seaweed_volume::open_file_limit::raise_to_hard_limit();
 
     // Initialize tracing
     tracing_subscriber::fmt()
@@ -86,6 +90,16 @@ fn main() {
             warn!("mallopt(M_MMAP_THRESHOLD) failed; large freed buffers may stay resident")
         }
         seaweed_volume::malloc_tuning::MallocTuning::NotApplicable => {}
+    }
+    match open_file_limit {
+        seaweed_volume::open_file_limit::OpenFileLimit::Raised(from, to) => {
+            info!("raised the open file limit from {} to {}", from, to)
+        }
+        seaweed_volume::open_file_limit::OpenFileLimit::Failed(e) => {
+            warn!("could not raise the open file limit: {}", e)
+        }
+        seaweed_volume::open_file_limit::OpenFileLimit::AlreadyAtHardLimit(_)
+        | seaweed_volume::open_file_limit::OpenFileLimit::NotApplicable => {}
     }
 
     // Register Prometheus metrics
