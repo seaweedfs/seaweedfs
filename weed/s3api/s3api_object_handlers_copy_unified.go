@@ -90,6 +90,13 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 	if operation.IsUploadOverloaded(err) || errors.Is(err, operation.ErrUploadStalled) || errors.As(err, &copyErr) && copyErr.overloaded() {
 		return s3err.ErrTooManyRequest
 	}
+	if errors.Is(err, errCopySourceOverloaded) {
+		return s3err.ErrTooManyRequest
+	}
+	// So is a cluster with no writable volume to offer the copy in time.
+	if isAssignOutOfCapacity(err) {
+		return s3err.ErrTooManyRequest
+	}
 
 	var kmsErr *kms.KMSError
 	if errors.As(err, &kmsErr) {

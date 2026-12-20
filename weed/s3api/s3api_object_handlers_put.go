@@ -2189,10 +2189,36 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		// The volumes are short of upload budget, or a stalled write used up
 		// its retries: load the client should back off from, not a fault.
 		return s3err.ErrTooManyRequest
+	case isAssignOutOfCapacity(err):
+		// The master had no writable volume for the whole assign wait: writes
+		// are filling volumes faster than new ones are created. Like a volume
+		// short of upload budget, that is load to back off from.
+		return s3err.ErrTooManyRequest
 	default:
 		// A part copy's source can fail to decrypt mid-stream.
 		return MapKMSErrorToS3Error(err)
 	}
+}
+
+// isAssignOutOfCapacity reports whether a volume assign failed because the
+// cluster had no writable volume to offer in time: the master's own verdict
+// (ResourceExhausted, "no writable volumes ... volume growth in progress"),
+// or the assign deadline passing while the filer was still retrying it.
+func isAssignOutOfCapacity(err error) bool {
+	if err == nil || !strings.Contains(err.Error(), "assign volume") {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.ResourceExhausted, codes.DeadlineExceeded:
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// A filer reports its own assign failure as text in the response, so the
+	// master's verdict and the filer's deadline arrive without a type.
+	text := err.Error()
+	return strings.Contains(text, "no writable volumes") || strings.Contains(text, context.DeadlineExceeded.Error())
 }
 
 // setObjectOwnerFromRequest sets the object owner metadata based on the bucket ownership policy.

@@ -297,6 +297,14 @@ func streamCanceled(ctx context.Context, err error) bool {
 	return isCanceledStreamingError(err) || ctx.Err() == context.Canceled
 }
 
+// isVolumeReadRefused reports whether a read failed because the volume servers
+// holding the data refused it for now: over their download budget (429) or
+// near their memory limit (503). The client is told to slow down and retry,
+// not that the gateway failed.
+func isVolumeReadRefused(err error) bool {
+	return errors.Is(err, util_http.ErrTooManyRequests) || errors.Is(err, util_http.ErrServiceUnavailable)
+}
+
 // writeStreamErrorResponse answers a stream failure unless the stream already
 // wrote a response. A canceled error is answered too: the idle timeout and a
 // shared lookup canceled by another request both cancel it while the client is
@@ -309,7 +317,7 @@ func writeStreamErrorResponse(w http.ResponseWriter, r *http.Request, err error)
 	if errors.As(err, &streamErr) && streamErr.ResponseWritten {
 		return
 	}
-	if errors.Is(err, util_http.ErrTooManyRequests) {
+	if isVolumeReadRefused(err) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrRequestBytesExceed)
 		return
 	}
@@ -1506,6 +1514,11 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 			if isCanceledStreamingError(err) {
 				glog.V(3).Infof("streamFromVolumeServers: request canceled before first byte of %s/%s: %v", bucket, object, err)
 				return err
+			}
+			if isVolumeReadRefused(err) {
+				glog.V(1).Infof("streamFromVolumeServers: first read of %s/%s refused: %v", bucket, object, err)
+				s3err.WriteErrorResponse(w, r, s3err.ErrRequestBytesExceed)
+				return newStreamErrorWithResponse(err)
 			}
 			glog.Errorf("streamFromVolumeServers: first read of %s/%s failed: %v", bucket, object, err)
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)

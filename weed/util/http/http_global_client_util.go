@@ -452,7 +452,7 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 			return false, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests)
 		}
 		retryable = r.StatusCode >= 499
-		return retryable, StatusError(fileUrl, r)
+		return retryable, statusErrorOf(fileUrl, r)
 	}
 
 	var raw io.Reader = r.Body
@@ -596,6 +596,28 @@ func NotFoundEverywhere(last, other error) error {
 type notFoundError struct{ error }
 
 func (e notFoundError) Unwrap() []error { return []error{e.error, ErrNotFound} }
+
+// ErrServiceUnavailable marks a 503: the server is up and refused the request
+// for now, as a volume server near its memory limit does.
+var ErrServiceUnavailable = fmt.Errorf("service unavailable")
+
+// unavailableError is a 503's StatusError that also matches
+// ErrServiceUnavailable, keeping the status line and the server's message as
+// its text.
+type unavailableError struct{ error }
+
+func (e unavailableError) Unwrap() []error { return []error{e.error, ErrServiceUnavailable} }
+
+// statusErrorOf is StatusError, marked for the caller when the status is 503.
+// A 503 stays retryable: another location, or the same one a moment later,
+// may serve the read.
+func statusErrorOf(fileUrl string, r *http.Response) error {
+	err := StatusError(fileUrl, r)
+	if r.StatusCode == http.StatusServiceUnavailable {
+		return unavailableError{err}
+	}
+	return err
+}
 
 // StatusError adds the message a server writes into the body of a failed
 // request, such as a volume server CRC mismatch, to the status line. It waits
@@ -912,7 +934,7 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 			return 0, false, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests)
 		}
 		retryable = r.StatusCode >= 499
-		return 0, retryable, StatusError(fileUrl, r)
+		return 0, retryable, statusErrorOf(fileUrl, r)
 	}
 
 	// Read directly into the buffer without intermediate copying

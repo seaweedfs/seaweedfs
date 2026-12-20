@@ -11,6 +11,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestMapChunkedUploadErrorToS3Error(t *testing.T) {
@@ -53,6 +55,29 @@ func TestMapChunkedUploadErrorToS3Error(t *testing.T) {
 		{
 			name: "other errors map to InternalError",
 			err:  errors.New("assign volume: no free volumes"),
+			want: s3err.ErrInternalError,
+		},
+		{
+			// An upload flood fills volumes faster than the master grows new
+			// ones: the filer retries the assign until its deadline passes.
+			name: "assign deadline with no writable volume maps to SlowDown",
+			err:  fmt.Errorf("assign volume: %w", fmt.Errorf("assign volume: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded"))),
+			want: s3err.ErrTooManyRequest,
+		},
+		{
+			name: "master out of writable volumes maps to SlowDown",
+			err:  fmt.Errorf("assign volume: %w", status.Error(codes.ResourceExhausted, "no writable volumes for {}, volume growth in progress")),
+			want: s3err.ErrTooManyRequest,
+		},
+		{
+			name: "assign cut by its local deadline maps to SlowDown",
+			err:  fmt.Errorf("assign volume: %w", context.DeadlineExceeded),
+			want: s3err.ErrTooManyRequest,
+		},
+		{
+			// A deadline elsewhere in the upload is not a capacity verdict.
+			name: "deadline outside the assign stays InternalError",
+			err:  fmt.Errorf("upload chunk: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded")),
 			want: s3err.ErrInternalError,
 		},
 		{

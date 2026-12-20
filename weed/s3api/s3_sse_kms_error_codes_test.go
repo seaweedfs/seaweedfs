@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,8 @@ import (
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // setupKMSWithoutOnDemandKeys loads a local KMS that refuses key IDs it doesn't hold.
@@ -142,6 +145,13 @@ func TestMapCopyErrorMapsKMSAndSSECErrors(t *testing.T) {
 		{ErrSSECustomerKeyMissing, s3err.ErrSSECustomerKeyMissing},
 		{fmt.Errorf("failed to parse destination SSE-C headers: %w", ErrInvalidEncryptionKey), s3err.ErrInvalidEncryptionKey},
 		{fmt.Errorf("copy chunk: failed"), s3err.ErrInternalError},
+		{fmt.Errorf("assign volume: %w", fmt.Errorf("assign volume: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded"))), s3err.ErrTooManyRequest},
+		{fmt.Errorf("assign volume: %w", status.Error(codes.ResourceExhausted, "no writable volumes")), s3err.ErrTooManyRequest},
+		// the filer's own verdict arrives as text in its response
+		{fmt.Errorf("chunk 2: assign volume: %w", errors.New("assign volume: assign volume: context deadline exceeded")), s3err.ErrTooManyRequest},
+		{fmt.Errorf("chunk 2: assign volume: %w", errors.New("assign volume: rpc error: code = ResourceExhausted desc = no writable volumes for {}, volume growth in progress")), s3err.ErrTooManyRequest},
+		// every holder of the source chunk refused the read for load
+		{fmt.Errorf("stream chunk: %w", errors.Join(fmt.Errorf("source GET http://volume:8080/3,01: 503 Service Unavailable: %w", errCopySourceOverloaded))), s3err.ErrTooManyRequest},
 	} {
 		require.Equal(t, tt.want, s3a.mapCopyErrorToS3Error(tt.err), tt.err.Error())
 	}
