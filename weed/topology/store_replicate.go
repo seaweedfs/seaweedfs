@@ -75,10 +75,15 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 	// A local volume that already refuses writes would fail the local leg while
 	// the replicas, running concurrently, kept a needle nothing references. Refuse
 	// before the fan-out starts. A replicate request is the primary's forward and
-	// goes on to the write, which refuses the same way.
+	// goes on to the write, which refuses the same way. A write whose needle was
+	// deleted while its body came in is refused here for the same reason.
 	if vol != nil && r.FormValue("type") != "replicate" {
 		start := time.Now()
-		if refusal := vol.CheckWritable(); refusal != nil {
+		refusal := vol.CheckWritable()
+		if refusal == nil {
+			refusal = vol.CheckCancelledWrite(n)
+		}
+		if refusal != nil {
 			// Counted like the local write it replaces, which observed the
 			// refusal in the request histogram and the error counter.
 			stats.VolumeServerRequestHistogram.WithLabelValues(stats.WriteToLocalDisk).Observe(time.Since(start).Seconds())

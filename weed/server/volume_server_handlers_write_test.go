@@ -210,6 +210,45 @@ func TestDeleteHandlerCancelsAnUploadStillComingIn(t *testing.T) {
 	}
 }
 
+// A write cancelled while its body came in is not forwarded: the replicas
+// would keep a needle this server refuses.
+func TestCancelledUploadIsNotForwarded(t *testing.T) {
+	vid := needle.VolumeId(849300202)
+	var forwards atomic.Int32
+	replica := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwards.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("{}"))
+	}))
+	primary := &master_pb.Location{}
+	vs := newProxyTestVolumeServer(t, vid.String(), []*master_pb.Location{primary, {Url: strings.TrimPrefix(replica.URL, "http://")}}, nil)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: uint32(vid), Replication: "001", Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	primary.Url = util.JoinHostPort(vs.store.Ip, vs.store.Port)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+	vs.fileSizeLimitBytes = 1 << 20
+
+	fid := needle.NewFileId(vid, 1, 0x1234).String()
+	for _, cancel := range []bool{true, false} {
+		body, answered := startHeldUpload(vs, fid)
+		<-body.entered
+		if cancel {
+			vs.DeleteHandler(httptest.NewRecorder(), httptest.NewRequest(http.MethodDelete, "/"+fid+"?type=replicate", nil))
+		}
+		close(body.release)
+		resp := <-answered
+		if cancel {
+			require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+			require.Zero(t, forwards.Load())
+		} else {
+			require.Equal(t, http.StatusCreated, resp.Code, resp.Body.String())
+			require.EqualValues(t, 1, forwards.Load())
+		}
+	}
+}
+
 // failingReadBackend fails every read while fail is set.
 type failingReadBackend struct {
 	backend.BackendStorageFile
