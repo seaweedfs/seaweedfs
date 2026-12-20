@@ -197,6 +197,41 @@ func TestParseRequest(t *testing.T) {
 			},
 		},
 		{
+			name: "preflight request with empty header names",
+			req: &http.Request{
+				Method: "OPTIONS",
+				Header: http.Header{
+					"Origin":                         []string{"http://example.com"},
+					"Access-Control-Request-Method":  []string{"PUT"},
+					"Access-Control-Request-Headers": []string{" , Content-Type,, "},
+				},
+			},
+			want: &CORSRequest{
+				Origin:                      "http://example.com",
+				Method:                      "OPTIONS",
+				IsPreflightRequest:          true,
+				AccessControlRequestMethod:  "PUT",
+				AccessControlRequestHeaders: []string{"Content-Type"},
+			},
+		},
+		{
+			name: "preflight request with only empty header names",
+			req: &http.Request{
+				Method: "OPTIONS",
+				Header: http.Header{
+					"Origin":                         []string{"http://example.com"},
+					"Access-Control-Request-Method":  []string{"PUT"},
+					"Access-Control-Request-Headers": []string{","},
+				},
+			},
+			want: &CORSRequest{
+				Origin:                     "http://example.com",
+				Method:                     "OPTIONS",
+				IsPreflightRequest:         true,
+				AccessControlRequestMethod: "PUT",
+			},
+		},
+		{
 			name: "request without origin",
 			req: &http.Request{
 				Method: "GET",
