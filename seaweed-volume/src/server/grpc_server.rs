@@ -5111,11 +5111,9 @@ impl VolumeServer for VolumeGrpcService {
                             ))),
                         },
                     };
-                    if abort.is_none()
-                        && let Some(vol) = &vol
-                    {
-                        vol.update_remote_files_held(|files| {
-                            files.push(volume_server_pb::RemoteFile {
+                    let abort = abort.or_else(|| {
+                        vol.as_ref()?
+                            .attach_remote_file_held(volume_server_pb::RemoteFile {
                                 backend_type: backend_type.clone(),
                                 backend_id: backend_id.clone(),
                                 key: key.clone(),
@@ -5124,21 +5122,17 @@ impl VolumeServer for VolumeGrpcService {
                                 modified_time: dat_modified_secs,
                                 extension: ".dat".to_string(),
                             })
-                        })
-                        .map_err(|e| {
-                            Status::internal(format!(
-                                "volume {} failed to refresh write mode: {}",
-                                vid, e
-                            ))
-                        })?;
-
-                        if let Err(e) = vol.save_volume_info() {
-                            return Err(Status::internal(format!(
-                                "volume {} failed to save remote file info: {}",
-                                vid, e
-                            )));
-                        }
-
+                            .err()
+                            .map(|e| {
+                                Status::internal(format!(
+                                    "volume {} failed to save remote file info: {}",
+                                    vid, e
+                                ))
+                            })
+                    });
+                    if abort.is_none()
+                        && let Some(vol) = &vol
+                    {
                         // Switch the data backend from the local .dat to the remote
                         // object so reads keep working after upload (matches Go's
                         // LoadRemoteFile).
@@ -11053,6 +11047,67 @@ mod tests {
             .expect("the acknowledged write must stay readable");
         assert_eq!(n.data, data);
         let _ = s3.shutdown.send(());
+    }
+
+    // The old .vif still stands, so the volume goes on as it was: local, and
+    // with the write mode it had.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_tier_move_to_remote_rolls_back_when_the_vif_save_fails() {
+        for frozen in [false, true] {
+            let (service, tmp) = make_local_service_with_volume("", None);
+            seed_compactable_volume(&service);
+            let vif = tmp.path().join("1.vif");
+            {
+                let store = service.state.store.read().unwrap();
+                let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+                if frozen {
+                    vol.set_read_only().unwrap();
+                }
+                vol.save_volume_info().unwrap();
+            }
+            let before = std::fs::read(&vif).unwrap();
+            let mut s3 = spawn_multipart_s3_server();
+            register_tier_backend("s3.tier_up_unsaved", s3.endpoint.clone());
+
+            let stream =
+                start_parked_tier_move(&service, &mut s3, "s3.tier_up_unsaved", false).await;
+            let mut perms = std::fs::metadata(&vif).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&vif, perms).unwrap();
+            s3.release.add_permits(1);
+            let terminal = tier_move_error(stream).await;
+            global_s3_tier_registry()
+                .write()
+                .unwrap()
+                .remove("s3.tier_up_unsaved");
+
+            let err = terminal.expect("the tier move must fail when the .vif is not saved");
+            assert_eq!(err.code(), tonic::Code::Internal, "{err:?}");
+            assert_eq!(
+                s3.delete_count.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the unreferenced object must be deleted"
+            );
+            assert_eq!(std::fs::read(&vif).unwrap(), before);
+            assert!(tmp.path().join("1.dat").exists());
+            assert_eq!(read_surviving_needle(&service).unwrap(), b"needle-2");
+
+            let store = service.state.store.read().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            assert!(!vol.has_remote_file());
+            assert_eq!(vol.is_no_write_or_delete(), frozen);
+            assert!(!vol.is_no_write_can_delete());
+            let mut n = Needle {
+                id: NeedleId(3),
+                cookie: Cookie(3),
+                data_size: 4,
+                data: b"late".to_vec(),
+                ..Needle::default()
+            };
+            let written = store.write_volume_needle(VolumeId(1), &mut n, true);
+            assert_eq!(written.is_err(), frozen, "frozen={frozen}: {written:?}");
+            let _ = s3.shutdown.send(());
+        }
     }
 
     // Go fails here too: unmounting closes the descriptor its copy reads.

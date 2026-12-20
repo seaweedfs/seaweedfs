@@ -5428,6 +5428,33 @@ impl Volume {
         self.refresh_remote_write_mode(&mut io, true)
     }
 
+    /// Record an uploaded copy of the .dat and save the .vif. On an error the
+    /// old .vif still stands, so the reference list and the write mode go back
+    /// to what they were, as in Go's AttachRemoteDatFile. Callers hold the
+    /// write lease.
+    pub(crate) fn attach_remote_file_held(
+        &self,
+        remote_file: PbRemoteFile,
+    ) -> Result<(), VolumeError> {
+        let files = self.volume_info().files;
+        let (was_no_write_or_delete, was_no_write_can_delete) = self.no_write_flags();
+        let attached = self
+            .update_remote_files_held(|files| files.push(remote_file))
+            .and_then(|()| self.save_volume_info());
+        if attached.is_err() {
+            self.volume_info.write().unwrap().files = files;
+            if was_no_write_or_delete {
+                self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
+            }
+            self.set_no_write_flag(NO_WRITE_CAN_DELETE, was_no_write_can_delete);
+            if let Err(e) = self.reconcile_index_mode(&mut self.io.write().unwrap()) {
+                self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
+                warn!(volume_id = self.id.0, error = %e, "volume stays read-only after a failed tier-up");
+            }
+        }
+        attached
+    }
+
     /// Go's MarkTieredDeletable: a live tier-up lifts the upload-time
     /// read-only mark, except on a replicated volume — the shell copies the
     /// uploaded replica's .idx and .vif to the other replicas after the
