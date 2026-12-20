@@ -151,3 +151,51 @@ func TestClosedVolumeIsNotReportedFromAnEarlierRead(t *testing.T) {
 		t.Fatalf("closed volume keeps %+v to report", known.status)
 	}
 }
+
+// A volume being closed holds dataFileAccessLock while it syncs its files,
+// with closed already set. A status read in that window, as when unloading
+// races the heartbeat's DropUnreportedVolumes, waits for the close instead of
+// reporting the volume as read before.
+func TestClosingVolumeIsNotReportedFromAnEarlierRead(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	v.location = &DiskLocation{}
+	if _, _, _, err := v.writeNeedle2(newRandomNeedle(1), true, false, false); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, m := v.ToVolumeInformationMessage(nil); m == nil {
+		t.Fatal("open volume not reported")
+	}
+
+	// What doClose holds, and has set, while it syncs the files.
+	v.dataFileAccessLock.Lock()
+	v.closed.Store(true)
+	reported := make(chan *master_pb.VolumeInformationMessage, 1)
+	go func() {
+		_, m := v.ToVolumeInformationMessage(nil)
+		reported <- m
+	}()
+	select {
+	case m := <-reported:
+		v.dataFileAccessLock.Unlock()
+		t.Fatalf("status read during the close reported %+v from an earlier read", m)
+	case <-time.After(100 * time.Millisecond):
+	}
+	// The close finishes: the files are gone.
+	nm, backend := v.nm, v.DataBackend
+	v.nm, v.DataBackend = nil, nil
+	v.dataFileAccessLock.Unlock()
+	select {
+	case m := <-reported:
+		if m != nil {
+			t.Fatalf("closed volume reported as %+v", m)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("status read during the close never finished")
+	}
+	nm.Close()
+	backend.Close()
+}

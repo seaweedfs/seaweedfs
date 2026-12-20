@@ -555,7 +555,7 @@ type statusSnapshot struct {
 // timeout, and the master dropped the server with all its volumes. While a
 // write holds the volume, the last status read from it is reported, and a read
 // in the background replaces it once the write is done. Only a volume not read
-// yet is waited for.
+// yet, or one being closed, is waited for.
 func (v *Volume) snapshot() (statusSnapshot, bool) {
 	v.statusLock.Lock()
 	if pinned := v.commitStatus; pinned != nil {
@@ -564,7 +564,10 @@ func (v *Volume) snapshot() (statusSnapshot, bool) {
 		return snap, true
 	}
 	if !v.dataFileAccessLock.TryRLock() {
-		if known := v.known; known != nil {
+		// A volume being closed holds the lock while it syncs its files, with
+		// closed already set: wait for the close rather than report the
+		// volume as it was before.
+		if known := v.known; known != nil && !v.closed.Load() {
 			v.statusLock.Unlock()
 			v.refreshSnapshot()
 			return *known, true
