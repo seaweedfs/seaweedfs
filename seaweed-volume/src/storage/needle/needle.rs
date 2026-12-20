@@ -505,6 +505,7 @@ impl Needle {
     /// `buf.len()` bytes of the data at a time. It also returns the stored
     /// header (cookie, id and size) for the write's cookie check and, when
     /// the record could be read to its end, its flags (whether it has a TTL).
+    /// A record with another cookie is not the same, and its data is not read.
     ///
     /// A record that fails `read_bytes`' checks (sizes out of range, a CRC
     /// that does not match its data) is reported as not the same, as
@@ -525,6 +526,9 @@ impl Needle {
         let mut head = [0u8; NEEDLE_HEADER_SIZE + DATA_SIZE_SIZE];
         read_at(&mut head, offset).map_err(|_| NotComparable)?;
         let mut stored = self.parse_stored_header(&head, size)?;
+        if stored.cookie != self.cookie {
+            return Ok((stored, false));
+        }
         let data_size = u32::from_be_bytes([
             head[NEEDLE_HEADER_SIZE],
             head[NEEDLE_HEADER_SIZE + 1],
@@ -1580,5 +1584,33 @@ mod tests {
             (stored.cookie, stored.id, size),
             "the record's header"
         );
+    }
+
+    /// A write with another cookie is refused under the locks whatever the
+    /// record holds, so only the record's header is read for it.
+    #[test]
+    fn test_compare_stored_reads_only_the_header_for_another_cookie() {
+        let mut rnd = Lcg(3);
+        let mut stored = stored_needle(&mut rnd, 9, 4096);
+        let mut file = vec![0u8; 8];
+        file.extend_from_slice(&stored.write_bytes(VERSION_3));
+        let n = arriving_needle(&mut rnd, &stored, 1);
+        let mut reads = 0;
+        let mut read = read_from(&file);
+        let (header, same) = n
+            .compare_stored(
+                |buf: &mut [u8], at| {
+                    reads += 1;
+                    read(buf, at)
+                },
+                8,
+                stored.size,
+                VERSION_3,
+                &mut [0u8; 1024],
+            )
+            .unwrap();
+        assert!(!same);
+        assert_eq!(header.cookie, stored.cookie);
+        assert_eq!(reads, 1, "reads of a record with another cookie");
     }
 }
