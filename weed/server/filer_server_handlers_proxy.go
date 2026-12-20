@@ -143,6 +143,9 @@ func (fs *FilerServer) proxyToVolumeServerURL(w http.ResponseWriter, r *http.Req
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
+	// Without it the upload goes out chunked, and the volume server charges its
+	// upload limit for the largest file it accepts.
+	proxyReq.ContentLength = r.ContentLength
 
 	// Limit concurrent reads per volume server to prevent overload. Writes are
 	// deliberately exempt: the bursts this exists to contain are replication
