@@ -98,9 +98,9 @@ func TestVolumeServerIsKnownPingTarget(t *testing.T) {
 	seed := pb.ServerAddress("10.0.0.1:9333")
 	vs := &VolumeServer{
 		SeedMasterNodes: []pb.ServerAddress{seed},
-		seedMasterSet:   map[string]struct{}{seed.ToHttpAddress(): {}},
+		seedMasterSet:   map[string]struct{}{seed.ToGrpcAddress(): {}},
 	}
-	vs.setCurrentMaster(pb.ServerAddress("10.0.0.2:9333"))
+	vs.setCurrentMaster(pb.ServerAddress("10.0.0.2:9333.29333"))
 
 	cases := []struct {
 		name       string
@@ -109,7 +109,12 @@ func TestVolumeServerIsKnownPingTarget(t *testing.T) {
 		want       bool
 	}{
 		{"seed master", string(seed), cluster.MasterType, true},
-		{"current master", "10.0.0.2:9333", cluster.MasterType, true},
+		{"seed master grpc addr", "10.0.0.1:9333.19333", cluster.MasterType, true},
+		{"seed master with another grpc port", "10.0.0.1:9333.22", cluster.MasterType, false},
+		{"current master", "10.0.0.2:9333.29333", cluster.MasterType, true},
+		{"current master with another grpc port", "10.0.0.2:9333.22", cluster.MasterType, false},
+		{"current master on the default grpc port", "10.0.0.2:9333", cluster.MasterType, false},
+		{"malformed port", "10.0.0.1:abc", cluster.MasterType, false},
 		{"other volume server", "10.0.0.5:8080", cluster.VolumeServerType, false},
 		{"random filer", "10.0.0.6:8888", cluster.FilerType, false},
 		{"unknown low port", "127.0.0.1:1", cluster.MasterType, false},
