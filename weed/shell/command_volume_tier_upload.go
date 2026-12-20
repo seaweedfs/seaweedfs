@@ -228,6 +228,10 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 		return fmt.Errorf("read volume %d status on %s: %v", vid, existingLocations[0].Url, err)
 	}
 
+	// The upload itself lifts the freeze on a single copy, but not when there is
+	// nothing left to upload.
+	liftFreeze := copies > 1 || tierUploadSourceAttached(commandEnv, vid, source)
+
 	// Deletes stay refused until the .idx reaches every replica: a tombstone
 	// appended to the source .dat during the copy fails the attach, and one
 	// landing after a replica's .idx copy is lost on that replica.
@@ -275,8 +279,8 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 
 	// Every replica now holds the source's .idx and loaded as a tiered volume
 	// that accepts deletes; let the source accept them too, or every delete
-	// fails until it is reloaded. A single-copy volume already does.
-	if copies > 1 {
+	// fails until it is reloaded.
+	if liftFreeze {
 		if err = liftTierUploadFreeze(commandEnv, vid, source, savedReadOnly); err != nil {
 			return fmt.Errorf("allow deletes on volume %d at %s: %v", vid, existingLocations[0].Url, err)
 		}

@@ -183,12 +183,18 @@ type tierUploadVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
 	mu                             sync.Mutex
 	frozen, savedReadOnly, offline bool
+	copies                         int
+	tiered                         bool
 }
 
 func (s *tierUploadVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeInfo: &volume_server_pb.VolumeInfo{ReadOnly: s.savedReadOnly}}, nil
+	info := &volume_server_pb.VolumeInfo{ReadOnly: s.savedReadOnly}
+	if s.tiered {
+		info.Files = []*volume_server_pb.RemoteFile{{Key: "object"}}
+	}
+	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeInfo: info}, nil
 }
 
 func (s *tierUploadVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
@@ -223,7 +229,14 @@ func (s *tierUploadVolumeServer) VolumeMount(context.Context, *volume_server_pb.
 	return &volume_server_pb.VolumeMountResponse{}, nil
 }
 
+// VolumeTierMoveDatToRemote thaws only a single copy, and only when it uploads.
 func (s *tierUploadVolumeServer) VolumeTierMoveDatToRemote(*volume_server_pb.VolumeTierMoveDatToRemoteRequest, volume_server_pb.VolumeServer_VolumeTierMoveDatToRemoteServer) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.tiered && s.copies == 1 {
+		s.frozen = false
+	}
+	s.tiered = true
 	return nil
 }
 
@@ -238,19 +251,23 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		replicas      int
+		placement     uint32
+		tiered        bool
 		savedReadOnly bool
 	}{
-		{"two replicas", 2, false},
-		{"one replica is missing", 1, false},
-		{"a saved read-only mark is kept", 2, true},
+		{"two replicas", 2, 10, false, false},
+		{"one replica is missing", 1, 10, false, false},
+		{"a saved read-only mark is kept", 2, 10, false, true},
+		{"a single copy", 1, 0, false, false},
+		{"a single copy that is already tiered", 1, 0, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var servers []*tierUploadVolumeServer
 			var nodes []*master_pb.DataNodeInfo
 			for range tc.replicas {
-				server := &tierUploadVolumeServer{frozen: tc.savedReadOnly, savedReadOnly: tc.savedReadOnly}
+				server := &tierUploadVolumeServer{frozen: tc.savedReadOnly, savedReadOnly: tc.savedReadOnly, tiered: tc.tiered, copies: 1 + int(tc.placement/10)}
 				node := startConfigureReplicationTestVolumeServer(t, server, 7)
-				node.DiskInfos[""].VolumeInfos[0].ReplicaPlacement = 10
+				node.DiskInfos[""].VolumeInfos[0].ReplicaPlacement = tc.placement
 				servers, nodes = append(servers, server), append(nodes, node)
 			}
 			_, topology := configureReplicationTestEnv(nodes...)
