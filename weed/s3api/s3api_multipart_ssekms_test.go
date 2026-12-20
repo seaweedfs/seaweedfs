@@ -70,7 +70,7 @@ func TestBuildMultipartSSEKMSReader_RejectsBadIVBeforeAnyFetch(t *testing.T) {
 				},
 			}
 
-			_, err := buildMultipartSSEKMSReader(chunks, fetch)
+			_, err := buildMultipartSSEKMSReader(chunks, nil, fetch)
 			if err == nil {
 				t.Fatal("expected error for invalid SSE-KMS IV, got nil")
 			}
@@ -131,7 +131,7 @@ func TestBuildMultipartSSEKMSReader_RejectsMissingMetadataBeforeAnyFetch(t *test
 		},
 	}
 
-	_, err = buildMultipartSSEKMSReader(chunks, fetch)
+	_, err = buildMultipartSSEKMSReader(chunks, nil, fetch)
 	if err == nil {
 		t.Fatal("expected error from missing chunk metadata, got nil")
 	}
@@ -164,7 +164,7 @@ func TestBuildMultipartSSEKMSReader_RejectsUnparseableMetadataBeforeAnyFetch(t *
 		},
 	}
 
-	_, err := buildMultipartSSEKMSReader(chunks, fetch)
+	_, err := buildMultipartSSEKMSReader(chunks, nil, fetch)
 	if err == nil {
 		t.Fatal("expected error from unparseable SSE-KMS metadata, got nil")
 	}
@@ -220,7 +220,7 @@ func TestBuildMultipartSSEKMSReader_SortsByOffset(t *testing.T) {
 		return nil, fmt.Errorf("fetch must not be called: ordering is checked via prepared chunks")
 	}
 
-	reader, err := buildMultipartSSEKMSReader(chunks, fetch)
+	reader, err := buildMultipartSSEKMSReader(chunks, nil, fetch)
 	if err != nil {
 		t.Fatalf("buildMultipartSSEKMSReader: %v", err)
 	}

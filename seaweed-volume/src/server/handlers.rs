@@ -2983,6 +2983,93 @@ fn upload_limit_exceeded(
     response
 }
 
+/// Go's maxEagerPreGrow: the most of an upload's announced length reserved
+/// before any of its data has arrived.
+const MAX_EAGER_UPLOAD_PREALLOC: usize = 4 * 1024 * 1024;
+
+/// An empty buffer for upload data announced to be `expect` bytes long (0 when
+/// it is not known), reserving up front what Go's eagerPreGrow does.
+fn upload_buffer(expect: usize) -> Vec<u8> {
+    Vec::with_capacity(expect.min(MAX_EAGER_UPLOAD_PREALLOC))
+}
+
+/// Appends `chunk` to upload data, growing the buffer as Go's util.ReadUpTo
+/// does: by doubling, but not past `expect` while the data is within it, so
+/// data as long as announced ends in a buffer of that length.
+fn extend_upload_data(data: &mut Vec<u8>, chunk: &[u8], expect: usize) {
+    let needed = data.len() + chunk.len();
+    if needed > data.capacity() {
+        let mut capacity = needed.max(data.capacity().saturating_mul(2));
+        if expect >= needed {
+            capacity = capacity.min(expect);
+        }
+        data.reserve_exact(capacity - data.len());
+    }
+    data.extend_from_slice(chunk);
+}
+
+/// Reads a write's body as it arrives into one buffer of its announced length,
+/// refusing a body over `limit` bytes. axum's to_bytes held every piece of the
+/// body until the last one came and then copied them all into a new buffer.
+async fn read_upload_body(body: Body, limit: usize, expect: usize) -> Result<Vec<u8>, String> {
+    use futures::StreamExt;
+    let mut data = upload_buffer(expect);
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        if chunk.len() > limit - data.len() {
+            return Err("length limit exceeded".to_string());
+        }
+        extend_upload_data(&mut data, &chunk, expect);
+    }
+    Ok(data)
+}
+
+/// Reads the rest of a write's body without keeping it, refusing more than
+/// `limit` bytes.
+async fn discard_upload_body<S>(stream: &mut S, mut limit: usize) -> Result<(), String>
+where
+    S: futures::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin,
+{
+    use futures::StreamExt;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        if chunk.len() > limit {
+            return Err("length limit exceeded".to_string());
+        }
+        limit -= chunk.len();
+    }
+    Ok(())
+}
+
+/// Reads one multipart part's data as it arrives, into Go's eager buffer when
+/// the part can become the needle's data.
+async fn read_upload_part(
+    field: &mut multer::Field<'_>,
+    expect: usize,
+    eager: bool,
+) -> Result<Vec<u8>, multer::Error> {
+    let mut data = if eager {
+        upload_buffer(expect)
+    } else {
+        Vec::new()
+    };
+    while let Some(chunk) = field.chunk().await? {
+        extend_upload_data(&mut data, &chunk, expect);
+    }
+    Ok(data)
+}
+
+/// The failure to read the request body inside a multipart error, as opposed
+/// to a malformed form.
+fn multipart_body_error(e: &multer::Error) -> Option<String> {
+    match e {
+        multer::Error::StreamSizeExceeded { .. } => Some("length limit exceeded".to_string()),
+        multer::Error::StreamReadFailed(e) => Some(e.to_string()),
+        _ => None,
+    }
+}
+
 /// Store an uploaded needle on the local volume — durable (fsync) uploads
 /// through the per-volume write queue, the rest synchronously — and then
 /// replicate it if the volume's placement calls for more copies.
@@ -3176,22 +3263,26 @@ pub async fn post_handler(
     } else {
         usize::MAX
     };
-    let body = match axum::body::to_bytes(request.into_body(), body_limit).await {
-        Ok(b) => b,
-        Err(e) => {
-            // With a limit configured, an error here means the body exceeded it
-            // before we buffered the whole thing; report it like the size check.
-            let msg = if state.file_size_limit_bytes > 0 {
-                format!(
-                    "file over the limited {} bytes",
-                    state.file_size_limit_bytes
-                )
-            } else {
-                format!("read body: {}", e)
-            };
-            return json_error_with_query(StatusCode::BAD_REQUEST, msg, Some(&query));
-        }
+    let body_read_error = |e: String| {
+        // With a limit configured, an error here means the body exceeded it
+        // before we buffered the whole thing; report it like the size check.
+        let msg = if state.file_size_limit_bytes > 0 {
+            format!(
+                "file over the limited {} bytes",
+                state.file_size_limit_bytes
+            )
+        } else {
+            format!("read body: {}", e)
+        };
+        json_error_with_query(StatusCode::BAD_REQUEST, msg, Some(&query))
     };
+    // The data is read into a buffer that grows to the announced length but
+    // not past it, as the upload limit charges the write that length.
+    let expect = declared_length
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0)
+        .min(body_limit);
+    let body = request.into_body();
 
     // H5: Multipart form-data parsing
     let (
@@ -3212,21 +3303,79 @@ pub async fn post_handler(
             })
             .unwrap_or_default();
 
-        let mut multipart = multer::Multipart::new(
-            futures::stream::once(async { Ok::<_, std::io::Error>(body.clone()) }),
+        // The parts are read off the request as it arrives, so the only copy
+        // of the file data is the buffer it is read into. How much of the body
+        // they took is counted for the rest of it.
+        use futures::StreamExt;
+        let mut read = 0usize;
+        let mut stream = body.into_data_stream().fuse();
+        // multer 3.1.0 refuses a form whose first boundary comes in the same
+        // poll as the end of the body, so the end comes a poll later.
+        let end = futures::stream::once(tokio::task::yield_now())
+            .filter_map(|()| futures::future::ready(None));
+        let mut multipart = multer::Multipart::with_constraints(
+            (&mut stream)
+                .inspect(|chunk| {
+                    if let Ok(chunk) = chunk {
+                        read += chunk.len();
+                    }
+                })
+                .chain(end),
             boundary,
+            multer::Constraints::new().size_limit(
+                multer::SizeLimit::new()
+                    .whole_stream(u64::try_from(body_limit).unwrap_or(u64::MAX)),
+            ),
         );
 
         let mut file_data: Option<Vec<u8>> = None;
         let mut first_part: Option<(Vec<u8>, Option<String>, Option<String>, Option<String>)> =
             None;
+        let mut seen_part = false;
+        // Whether the last part read is the needle's data as it stands.
+        let mut last_candidate = false;
         let mut file_name: Option<String> = None;
         let mut file_content_type: Option<String> = None;
         let mut file_content_encoding: Option<String> = None;
         let mut file_content_md5: Option<String> = None;
         let mut form_fields = std::collections::HashMap::new();
 
-        while let Ok(Some(field)) = multipart.next_field().await {
+        let form_error = |e: String| {
+            json_error_with_query(
+                StatusCode::BAD_REQUEST,
+                format!("read form: {e}"),
+                Some(&query),
+            )
+        };
+        loop {
+            // A body that could not be read fails the write, as it did when the
+            // body was read first. A malformed form ends the parts, but as in
+            // Go it needs a first one.
+            let next = multipart.next_field().await;
+            if let Err(e) = &next
+                && let Some(e) = multipart_body_error(e)
+            {
+                return body_read_error(e);
+            }
+            let mut field = match next {
+                Ok(Some(field)) => field,
+                // multer ends a part at "\r\n--boundary" whatever follows it,
+                // and reports a delimiter line it cannot read on as an
+                // incomplete stream. Go takes the delimiter only before "--",
+                // white space or the end of the body, and else reads the part
+                // on: to the end of the body, where it fails, or to a later
+                // delimiter, its data then holding the bytes between. Right
+                // after the needle's data the write is refused, as the data
+                // may be cut short; Go stores it when the body ends at the
+                // delimiter or in the next part's headers. Other malformed
+                // parts end the parts, as in Go.
+                Err(e @ multer::Error::IncompleteStream) if last_candidate => {
+                    return form_error(e.to_string());
+                }
+                _ if seen_part => break,
+                Ok(None) => return form_error("no part".to_string()),
+                Err(e) => return form_error(e.to_string()),
+            };
             let field_name = field.name().map(|s| s.to_string());
             let fname = part_file_name(&field).map(|name| clean_windows_path_base(&name));
             let field_headers = field.headers().clone();
@@ -3244,26 +3393,51 @@ pub async fn post_handler(
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string());
 
-            if let Ok(data) = field.bytes().await {
-                // Go reads the first part's data unconditionally, then looks for
-                // a part with a filename. If no part has a filename, Go uses the
-                // first part's data (with empty filename) and headers.
-                if first_part.is_none() {
-                    first_part = Some((data.to_vec(), fct.clone(), fce.clone(), fmd5.clone()));
-                }
-                if file_data.is_none() && fname.is_some() {
-                    // Found a file field — use this part's data
-                    file_data = Some(data.to_vec());
-                    file_name = fname;
-                    file_content_type = fct;
-                    file_content_encoding = fce;
-                    file_content_md5 = fmd5;
-                } else if let Some(name) = field_name {
+            // Only a file part is given Go's eager buffer: a form field read
+            // before it would hold a second one.
+            let candidate = file_data.is_none() && (fname.is_some() || !seen_part);
+            last_candidate = candidate;
+            let eager = file_data.is_none() && fname.is_some();
+            let data = match read_upload_part(&mut field, expect, eager).await {
+                Ok(data) => data,
+                Err(e) => match multipart_body_error(&e) {
+                    Some(e) => return body_read_error(e),
+                    // The needle's data is cut short.
+                    None if candidate => return form_error(e.to_string()),
+                    None => continue,
+                },
+            };
+            // Go reads the first part's data unconditionally, then looks for
+            // a part with a filename. If no part has a filename, Go uses the
+            // first part's data (with empty filename) and headers.
+            if file_data.is_none() && fname.is_some() {
+                // Found a file field — use this part's data
+                first_part = None;
+                file_data = Some(data);
+                file_name = fname;
+                file_content_type = fct;
+                file_content_encoding = fce;
+                file_content_md5 = fmd5;
+            } else {
+                if let Some(name) = field_name {
                     form_fields
                         .entry(name)
                         .or_insert_with(|| String::from_utf8_lossy(&data).to_string());
                 }
+                if !seen_part {
+                    first_part = Some((data, fct, fce, fmd5));
+                }
             }
+            seen_part = true;
+        }
+        // The rest of the body, past the parts, is read without keeping or
+        // parsing it, so a body that cannot be read or runs past the limit
+        // fails the write, as it did when the body was read first. Go does not
+        // read past the parts: it stores the write and leaves the rest to the
+        // connection.
+        drop(multipart);
+        if let Err(e) = discard_upload_body(&mut stream, body_limit.saturating_sub(read)).await {
+            return body_read_error(e);
         }
 
         if let Some(data) = file_data {
@@ -3290,14 +3464,17 @@ pub async fn post_handler(
             (Vec::new(), String::new(), None, None, None, form_fields)
         }
     } else {
-        (
-            body.to_vec(),
-            String::new(),
-            None,
-            None,
-            None,
-            std::collections::HashMap::new(),
-        )
+        match read_upload_body(body, body_limit, expect).await {
+            Ok(data) => (
+                data,
+                String::new(),
+                None,
+                None,
+                None,
+                std::collections::HashMap::new(),
+            ),
+            Err(e) => return body_read_error(e),
+        }
     };
 
     let form_value = |name: &str| {
@@ -3339,9 +3516,11 @@ pub async fn post_handler(
             .unwrap_or(false)
     };
 
-    let uncompressed_data = if is_gzipped {
+    // The uncompressed bytes are only measured and checked: the data is read
+    // in place, and a gunzipped copy is dropped before the needle is written.
+    let gunzipped = if is_gzipped {
         match maybe_decompress_gzip(&body_data_raw) {
-            Ok(d) => d,
+            Ok(d) => Some(d),
             Err(GunzipError::TooLarge) => {
                 return json_error_with_query(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -3349,11 +3528,12 @@ pub async fn post_handler(
                     Some(&query),
                 );
             }
-            Err(GunzipError::Decode) => body_data_raw.clone(),
+            Err(GunzipError::Decode) => None,
         }
     } else {
-        body_data_raw.clone()
+        None
     };
+    let uncompressed_data = gunzipped.as_deref().unwrap_or(&body_data_raw);
     let original_data_size = uncompressed_data.len() as u32;
 
     // Only compute and validate Content-MD5 when the client provided one
@@ -3363,7 +3543,7 @@ pub async fn post_handler(
     let content_md5 = content_md5.or(parsed_content_md5);
     let original_content_md5 = match &content_md5 {
         Some(expected) if strict_fips_mode() => Some(expected.clone()),
-        Some(_) => Some(compute_md5_base64(&uncompressed_data)),
+        Some(_) => Some(compute_md5_base64(uncompressed_data)),
         None => None,
     };
     if let (Some(expected_md5), Some(actual_md5)) = (&content_md5, &original_content_md5)
@@ -3380,10 +3560,11 @@ pub async fn post_handler(
     }
     // Go checks the CRC32C after Content-MD5, over the same bytes.
     if let Some(expected_crc32c) = &content_crc32c
-        && let Err(msg) = check_content_crc32c(expected_crc32c, &uncompressed_data)
+        && let Err(msg) = check_content_crc32c(expected_crc32c, uncompressed_data)
     {
         return json_error_with_query(StatusCode::BAD_REQUEST, msg, Some(&query));
     }
+    drop(gunzipped);
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -10464,6 +10645,420 @@ Content-Encoding: gzip\r\n\r\n"
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    /// Upload data grows to the length the request announced and no further,
+    /// as Go's util.ReadUpTo grows its buffer.
+    #[test]
+    fn test_extend_upload_data_follows_the_announced_length() {
+        const MIB: usize = 1 << 20;
+        // (case, body length, announced length or 0, capacity it ends in)
+        for (name, body, expect, want) in [
+            ("as announced", 3 * MIB + 17, 3 * MIB + 17, 3 * MIB + 17),
+            (
+                "past the eager buffer",
+                8 * MIB + 5,
+                8 * MIB + 5,
+                8 * MIB + 5,
+            ),
+            // A multipart part inside its request.
+            (
+                "part of the announced length",
+                3 * MIB,
+                3 * MIB + 200,
+                3 * MIB + 200,
+            ),
+            // Announced too short: the rest is still read, the buffer doubling.
+            ("longer than announced", 3 * MIB, MIB, 4 * MIB),
+            ("no announced length", 4 * MIB, 0, 4 * MIB),
+        ] {
+            let source = vec![7u8; body];
+            let mut data = upload_buffer(expect);
+            for piece in source.chunks(64 << 10) {
+                extend_upload_data(&mut data, piece, expect);
+            }
+            assert_eq!(data, source, "{name}");
+            assert_eq!(data.capacity(), want, "{name}");
+        }
+    }
+
+    fn stored_upload(state: &Arc<VolumeServerState>, id: u64) -> Result<Vec<u8>, String> {
+        let store = state.store.read().unwrap();
+        let (_, volume) = store.find_volume(VolumeId(1)).unwrap();
+        let mut stored = Needle {
+            id: NeedleId(id),
+            cookie: Cookie(TEST_COOKIE),
+            ..Needle::default()
+        };
+        volume
+            .read_needle(&mut stored)
+            .map(|_| stored.data)
+            .map_err(|e| e.to_string())
+    }
+
+    fn upload_form(data: &[u8]) -> Vec<u8> {
+        let mut body =
+            b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"chunk.bin\"\r\n\
+Content-Type: application/octet-stream\r\n\r\n"
+                .to_vec();
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\r\n--b--\r\n");
+        body
+    }
+
+    /// Posts `body` in 7 KiB pieces, announcing its length when `announced`,
+    /// and with an error in place of the last piece when `broken`.
+    async fn post_in_pieces(
+        state: &Arc<VolumeServerState>,
+        id: u64,
+        multipart: bool,
+        body: Vec<u8>,
+        announced: bool,
+        broken: bool,
+    ) -> Response {
+        use tower::ServiceExt;
+        let length = body.len();
+        let mut pieces: Vec<Result<Vec<u8>, std::io::Error>> = body
+            .chunks(7 << 10)
+            .map(|piece| Ok(piece.to_vec()))
+            .collect();
+        if broken {
+            *pieces.last_mut().unwrap() = Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "client went away",
+            ));
+        }
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+            .header(
+                header::CONTENT_TYPE,
+                if multipart {
+                    "multipart/form-data; boundary=b"
+                } else {
+                    "application/octet-stream"
+                },
+            );
+        if announced {
+            request = request.header(header::CONTENT_LENGTH, length);
+        }
+        let request = request
+            .body(Body::from_stream(futures::stream::iter(pieces)))
+            .unwrap();
+        super::super::volume_server::build_admin_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+    }
+
+    /// A body that arrives in pieces, with or without a length, is stored whole.
+    #[tokio::test]
+    async fn http_upload_reads_a_body_that_arrives_in_pieces() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut id = 0x6e7a_0d00u64;
+        for multipart in [false, true] {
+            for announced in [true, false] {
+                id += 1;
+                let body = if multipart {
+                    upload_form(&payload)
+                } else {
+                    payload.clone()
+                };
+                let response = post_in_pieces(&state, id, multipart, body, announced, false).await;
+                let case = format!("multipart {multipart}, length announced {announced}");
+                assert_eq!(response.status(), StatusCode::CREATED, "{case}");
+                assert_eq!(
+                    stored_upload(&state, id).as_deref(),
+                    Ok(&payload[..]),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A body the client stops sending fails the write, and nothing is stored,
+    /// in a multipart form too, where the parts are read as the body arrives.
+    #[tokio::test]
+    async fn http_upload_fails_when_the_body_cannot_be_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload = vec![9u8; 100_000];
+        for (id, multipart) in [(0x6e7a_0d11u64, false), (0x6e7a_0d12, true)] {
+            let body = if multipart {
+                upload_form(&payload)
+            } else {
+                payload.clone()
+            };
+            let response = post_in_pieces(&state, id, multipart, body, true, true).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "multipart {multipart}"
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                body.contains("read body:") && body.contains("client went away"),
+                "multipart {multipart}: {body}"
+            );
+            assert!(stored_upload(&state, id).is_err(), "multipart {multipart}");
+        }
+    }
+
+    /// A form that ends inside its file part, or holds no part, stores nothing,
+    /// as in Go. One cut after the file part has the whole file.
+    #[tokio::test]
+    async fn http_upload_refuses_a_form_without_a_whole_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload = vec![5u8; 20_000];
+        let form = upload_form(&payload);
+        let mut trailing = form[..form.len() - 4].to_vec();
+        trailing.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\ncut");
+        for (id, name, body, stored) in [
+            (
+                0x6e7a_0d31u64,
+                "cut inside the file part",
+                form[..10_000].to_vec(),
+                false,
+            ),
+            (
+                0x6e7a_0d32,
+                "cut inside the part headers",
+                form[..20].to_vec(),
+                false,
+            ),
+            (0x6e7a_0d33, "no part", b"--b--\r\n".to_vec(), false),
+            (0x6e7a_0d34, "cut inside a later field", trailing, true),
+        ] {
+            let response = post_in_pieces(&state, id, true, body, true, false).await;
+            let want = if stored {
+                StatusCode::CREATED
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(response.status(), want, "{name}");
+            let found = stored_upload(&state, id);
+            if stored {
+                assert_eq!(found.as_deref(), Ok(&payload[..]), "{name}");
+            } else {
+                assert!(found.is_err(), "{name}");
+            }
+        }
+    }
+
+    /// Posts a multipart `body` in pieces of `piece` bytes that each arrive
+    /// after a wait, with an error after the last piece when `broken`, and
+    /// returns the response's status and text.
+    async fn post_form_paced(
+        state: &Arc<VolumeServerState>,
+        id: u64,
+        body: &[u8],
+        piece: usize,
+        broken: bool,
+    ) -> (StatusCode, String) {
+        use futures::StreamExt;
+        use tower::ServiceExt;
+        let mut pieces: Vec<Result<Vec<u8>, std::io::Error>> =
+            body.chunks(piece).map(|piece| Ok(piece.to_vec())).collect();
+        if broken {
+            pieces.push(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "client went away",
+            )));
+        }
+        let pieces = futures::stream::iter(pieces).then(|piece| async move {
+            tokio::task::yield_now().await;
+            piece
+        });
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+            .body(Body::from_stream(pieces))
+            .unwrap();
+        let response = super::super::volume_server::build_admin_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&text).into_owned())
+    }
+
+    /// A delimiter line after the needle's data that multer cannot read on
+    /// refuses the write: Go takes some for no delimiter at all. A malformed
+    /// part after a whole delimiter line ends the parts, as in Go. Delivered
+    /// whole, and in pieces that split the delimiters.
+    #[tokio::test]
+    async fn http_upload_refuses_a_delimiter_line_after_the_data() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let form = upload_form(&payload);
+        let data_end = form.len() - b"\r\n--b--\r\n".len();
+        let first_part = |part: &[u8]| {
+            [
+                &b"--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n"[..],
+                part,
+            ]
+            .concat()
+        };
+        let mut id = 0x6e7a_0d40u64;
+        for piece in [7 << 10, 3] {
+            // (case, the needle's data part, what follows it, stored)
+            for (name, part, rest, stored) in [
+                ("closed", &form[..data_end], &b"\r\n--b--\r\n"[..], true),
+                (
+                    "not a delimiter",
+                    &form[..data_end],
+                    &b"\r\n--b!!"[..],
+                    false,
+                ),
+                (
+                    "not a delimiter, a later one",
+                    &form[..data_end],
+                    &b"\r\n--b!!more\r\n--b--\r\n"[..],
+                    false,
+                ),
+                (
+                    "body ends at the delimiter",
+                    &form[..data_end],
+                    &b"\r\n--b"[..],
+                    false,
+                ),
+                (
+                    "body ends in the next headers",
+                    &form[..data_end],
+                    &b"\r\n--b\r\nContent-Dispo"[..],
+                    false,
+                ),
+                (
+                    "malformed next headers",
+                    &form[..data_end],
+                    &b"\r\n--b\r\nno colon here\r\n\r\nmore"[..],
+                    true,
+                ),
+                // The first part's data stands when no part has a filename.
+                (
+                    "first part, not a delimiter",
+                    &first_part(&payload),
+                    &b"\r\n--b!!"[..],
+                    false,
+                ),
+                (
+                    "first part, closed",
+                    &first_part(&payload),
+                    &b"\r\n--b--\r\n"[..],
+                    true,
+                ),
+            ] {
+                id += 1;
+                let body = [part, rest].concat();
+                let (status, text) = post_form_paced(&state, id, &body, piece, false).await;
+                let case = format!("{name}, in pieces of {piece}: {text}");
+                let found = stored_upload(&state, id);
+                if stored {
+                    assert_eq!(status, StatusCode::CREATED, "{case}");
+                    assert_eq!(found.as_deref(), Ok(&payload[..]), "{case}");
+                } else {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+                    assert!(found.is_err(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The body past the parts is read without keeping it: one that then
+    /// fails or runs past the limit fails the write, after a closed form or a
+    /// malformed part alike; one that ends well stores the file.
+    #[tokio::test]
+    async fn http_upload_reads_the_body_past_the_parts() {
+        let payload = vec![5u8; 100];
+        let form = upload_form(&payload);
+        let malformed = [
+            &form[..form.len() - b"--\r\n".len()],
+            &b"\r\nno colon here\r\n\r\n"[..],
+        ]
+        .concat();
+        // (case, file size limit, length of the body past the form, whether
+        // the body fails at its end, the message of a refusal)
+        let cases = [
+            ("body fails", 0, 64 << 10, true, Some("client went away")),
+            (
+                "body past the limit",
+                1024,
+                1024 + UPLOAD_BODY_OVERHEAD + 1,
+                false,
+                Some("file over the limited 1024 bytes"),
+            ),
+            ("body ends well", 0, 64 << 10, false, None),
+        ];
+        let mut id = 0x6e7a_0d50u64;
+        for (form_case, form) in [("closed form", &form), ("malformed part", &malformed)] {
+            for (name, limit, tail, broken, refusal) in cases {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let mut state = volume_test_state(&tmp);
+                Arc::get_mut(&mut state).unwrap().file_size_limit_bytes = limit;
+                id += 1;
+                let mut body = form.clone();
+                body.resize(body.len() + tail, b'x');
+                let (status, text) = post_form_paced(&state, id, &body, 7 << 10, broken).await;
+                let case = format!("{form_case}, {name}: {text}");
+                match refusal {
+                    Some(refusal) => {
+                        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+                        assert!(text.contains(refusal), "{case}");
+                        assert!(stored_upload(&state, id).is_err(), "{case}");
+                    }
+                    None => {
+                        assert_eq!(status, StatusCode::CREATED, "{case}");
+                        assert_eq!(
+                            stored_upload(&state, id).as_deref(),
+                            Ok(&payload[..]),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A body past the file size limit and the allowance for multipart framing
+    /// is refused while it is read.
+    #[tokio::test]
+    async fn http_upload_over_the_body_limit_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        Arc::get_mut(&mut state).unwrap().file_size_limit_bytes = 1024;
+        let payload = vec![3u8; 1024 + UPLOAD_BODY_OVERHEAD + 1];
+        for (id, multipart) in [(0x6e7a_0d21u64, false), (0x6e7a_0d22, true)] {
+            let body = if multipart {
+                upload_form(&payload)
+            } else {
+                payload.clone()
+            };
+            let response = post_in_pieces(&state, id, multipart, body, false, false).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "multipart {multipart}"
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&body).contains("file over the limited 1024 bytes"),
+                "multipart {multipart}"
+            );
+            assert!(stored_upload(&state, id).is_err(), "multipart {multipart}");
+        }
     }
 
     /// The primary forwards the client's CRC32C so the replica checks it too.

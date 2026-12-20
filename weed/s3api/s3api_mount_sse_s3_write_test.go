@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
@@ -918,10 +919,13 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			first := fakeFiler.nextKey + 1
 			fakeFiler.wrongCollectionAt = first + 1
 			fakeFiler.mu.Unlock()
+			s3a.orphanCleanups.Wait(time.Minute)
 			before := len(deletes.deleted())
 			if got := post(old, packed, wire); got.Code != http.StatusForbidden {
 				t.Fatalf("second range refusal: %d", got.Code)
 			}
+			// a failed upload's chunks are deleted after the answer
+			s3a.orphanCleanups.Wait(time.Minute)
 			removed := deletes.deleted()[before:]
 			fid := fmt.Sprintf("3,%08x01", first)
 			if len(vol.stored(fid)) != mb || len(removed) != 1 || removed[0] != fid {
@@ -1037,12 +1041,14 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 		})
 		fakeFiler.mu.Lock()
 		firstRejected := fakeFiler.nextKey + 1
+		s3a.orphanCleanups.Wait(time.Minute)
 		beforeDeletes := len(deletes.deleted())
 		fakeFiler.beforeCommit = func(e *filer_pb.Entry) { e.CommitTsNs++; e.Attributes.Ctime++ }
 		fakeFiler.mu.Unlock()
 		if conflict := post(appended, packed, wire); conflict.Code != 412 {
 			t.Fatalf("CAS conflict: %d", conflict.Code)
 		}
+		s3a.orphanCleanups.Wait(time.Minute)
 		reclaimed := deletes.deleted()[beforeDeletes:]
 		if len(reclaimed) != 2 {
 			t.Fatalf("got %d orphan deletes, want 2", len(reclaimed))
@@ -1094,11 +1100,13 @@ func TestMountSSES3UploadDownloadRoundTrip(t *testing.T) {
 			fakeFiler.ttlAtCommit = atCommit
 			fresh := fmt.Sprintf("3,%08x01", fakeFiler.nextKey+1)
 			fakeFiler.mu.Unlock()
+			s3a.orphanCleanups.Wait(time.Minute)
 			beforeDeletes := len(deletes.deleted())
 			rec := post(base, data[:1<<20], fmt.Sprintf("0-%d", 1<<20))
 			if rec.Code != http.StatusPreconditionFailed || !bytes.Contains(rec.Body.Bytes(), []byte("<Code>MountFullUploadRequired</Code>")) {
 				t.Errorf("TTL at commit=%t: expected a definite full-upload refusal, got HTTP %d", atCommit, rec.Code)
 			}
+			s3a.orphanCleanups.Wait(time.Minute)
 			got := deletes.deleted()[beforeDeletes:]
 			if atCommit {
 				if len(got) != 1 || got[0] != fresh {

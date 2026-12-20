@@ -297,6 +297,14 @@ func streamCanceled(ctx context.Context, err error) bool {
 	return isCanceledStreamingError(err) || ctx.Err() == context.Canceled
 }
 
+// isVolumeReadRefused reports whether a read failed because the volume servers
+// holding the data refused it for now: over their download budget (429) or
+// near their memory limit (503). The client is told to slow down and retry,
+// not that the gateway failed.
+func isVolumeReadRefused(err error) bool {
+	return errors.Is(err, util_http.ErrTooManyRequests) || errors.Is(err, util_http.ErrServiceUnavailable)
+}
+
 // writeStreamErrorResponse answers a stream failure unless the stream already
 // wrote a response. A canceled error is answered too: the idle timeout and a
 // shared lookup canceled by another request both cancel it while the client is
@@ -309,7 +317,7 @@ func writeStreamErrorResponse(w http.ResponseWriter, r *http.Request, err error)
 	if errors.As(err, &streamErr) && streamErr.ResponseWritten {
 		return
 	}
-	if errors.Is(err, util_http.ErrTooManyRequests) {
+	if isVolumeReadRefused(err) {
 		s3err.WriteErrorResponse(w, r, s3err.ErrRequestBytesExceed)
 		return
 	}
@@ -1423,9 +1431,14 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				return nil
 			}
 		}
-		// Write S3-compliant XML error response
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-		return newStreamErrorWithResponse(fmt.Errorf("failed to resolve chunks: %v", err))
+		// a manifest chunk refused by its volume server is answered as a
+		// refused first read is
+		errCode := s3err.ErrInternalError
+		if isVolumeReadRefused(err) {
+			errCode = s3err.ErrRequestBytesExceed
+		}
+		s3err.WriteErrorResponse(w, r, errCode)
+		return newStreamErrorWithResponse(fmt.Errorf("failed to resolve chunks: %w", err))
 	}
 
 	// Build a ChunkReadAt backed by the server-wide ReaderCache. This mirrors
@@ -1464,8 +1477,16 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				return nil
 			}
 			glog.Errorf("streamFromVolumeServers: local read of %s/%s failed and remote mount unavailable: %v", bucket, object, probeErr)
-			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
-			return newStreamErrorWithResponse(probeErr)
+			// a probe cut by its own timeout has no verdict: the download goes on,
+			// and the stream below answers its outcome
+			if !errors.Is(probeErr, context.DeadlineExceeded) || ctx.Err() != nil {
+				errCode := s3err.ErrInternalError
+				if isVolumeReadRefused(probeErr) {
+					errCode = s3err.ErrRequestBytesExceed
+				}
+				s3err.WriteErrorResponse(w, r, errCode)
+				return newStreamErrorWithResponse(probeErr)
+			}
 		}
 	}
 
@@ -1506,6 +1527,11 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 			if isCanceledStreamingError(err) {
 				glog.V(3).Infof("streamFromVolumeServers: request canceled before first byte of %s/%s: %v", bucket, object, err)
 				return err
+			}
+			if isVolumeReadRefused(err) {
+				glog.V(1).Infof("streamFromVolumeServers: first read of %s/%s refused: %v", bucket, object, err)
+				s3err.WriteErrorResponse(w, r, s3err.ErrRequestBytesExceed)
+				return newStreamErrorWithResponse(err)
 			}
 			glog.Errorf("streamFromVolumeServers: first read of %s/%s failed: %v", bucket, object, err)
 			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -2016,7 +2042,7 @@ func (s3a *S3ApiServer) streamDecryptedRangeFromChunks(ctx context.Context, w io
 		case s3_constants.SSETypeC:
 			decryptedChunkReader, err = s3a.decryptSSECChunkView(ctx, fileChunk, chunkView, decryptionKey.(*SSECustomerKey))
 		case s3_constants.SSETypeKMS:
-			decryptedChunkReader, err = s3a.decryptSSEKMSChunkView(ctx, fileChunk, chunkView)
+			decryptedChunkReader, err = s3a.decryptSSEKMSChunkView(ctx, fileChunk, chunkView, decryptionKey.(*SSEKMSKey))
 		case s3_constants.SSETypeS3:
 			decryptedChunkReader, err = s3a.decryptSSES3ChunkView(ctx, fileChunk, chunkView, entry)
 		default:
@@ -2173,9 +2199,9 @@ func (s3a *S3ApiServer) decryptSSECChunkView(ctx context.Context, fileChunk *fil
 //   - This ensures decryption uses the same CTR counter sequence as encryption
 //
 // This contrasts with SSE-C which uses random IVs without offset calculation.
-func (s3a *S3ApiServer) decryptSSEKMSChunkView(ctx context.Context, fileChunk *filer_pb.FileChunk, chunkView *filer.ChunkView) (io.Reader, error) {
+func (s3a *S3ApiServer) decryptSSEKMSChunkView(ctx context.Context, fileChunk *filer_pb.FileChunk, chunkView *filer.ChunkView, entryKey *SSEKMSKey) (io.Reader, error) {
 	if fileChunk.GetSseType() == filer_pb.SSEType_SSE_KMS && len(fileChunk.GetSseMetadata()) > 0 {
-		sseKMSKey, err := DeserializeSSEKMSMetadata(fileChunk.GetSseMetadata())
+		sseKMSKey, err := resolveChunkSSEKMSKey(fileChunk, entryKey)
 		if err != nil {
 			return nil, fmt.Errorf("failed to deserialize SSE-KMS metadata: %w", err)
 		}
@@ -3216,7 +3242,7 @@ func (s3a *S3ApiServer) createMultipartSSEKMSDecryptedReaderDirect(ctx context.C
 		defer encryptedStream.Close()
 	}
 
-	return buildMultipartSSEKMSReader(entry.GetChunks(), func(chunk *filer_pb.FileChunk) (io.ReadCloser, error) {
+	return buildMultipartSSEKMSReader(entry.GetChunks(), deserializeEntrySSEKMSKey(entry.Extended), func(chunk *filer_pb.FileChunk) (io.ReadCloser, error) {
 		return s3a.createEncryptedChunkReader(ctx, chunk)
 	})
 }
@@ -3228,7 +3254,7 @@ func (s3a *S3ApiServer) createMultipartSSEKMSDecryptedReaderDirect(ctx context.C
 // volume-server HTTP body is live at a time. Exposed as a free function so
 // tests can inject a mock chunk fetcher and pin the "no fetch on bad
 // metadata" contract without spinning up an S3ApiServer.
-func buildMultipartSSEKMSReader(chunks []*filer_pb.FileChunk, fetchChunk func(*filer_pb.FileChunk) (io.ReadCloser, error)) (io.Reader, error) {
+func buildMultipartSSEKMSReader(chunks []*filer_pb.FileChunk, entryKey *SSEKMSKey, fetchChunk func(*filer_pb.FileChunk) (io.ReadCloser, error)) (io.Reader, error) {
 	sortedChunks := make([]*filer_pb.FileChunk, len(chunks))
 	copy(sortedChunks, chunks)
 	sort.Slice(sortedChunks, func(i, j int) bool {
@@ -3244,7 +3270,7 @@ func buildMultipartSSEKMSReader(chunks []*filer_pb.FileChunk, fetchChunk func(*f
 		if len(chunk.GetSseMetadata()) == 0 {
 			return nil, fmt.Errorf("SSE-KMS chunk %s missing per-chunk metadata", chunk.GetFileIdString())
 		}
-		kmsKey, err := DeserializeSSEKMSMetadata(chunk.GetSseMetadata())
+		kmsKey, err := resolveChunkSSEKMSKey(chunk, entryKey)
 		if err != nil {
 			return nil, fmt.Errorf("failed to deserialize SSE-KMS metadata for chunk %s: %v", chunk.GetFileIdString(), err)
 		}
@@ -3405,7 +3431,7 @@ func (l *lazyMultipartChunkReader) Read(p []byte) (int, error) {
 			chunkReader, err := l.fetch(pc.chunk)
 			if err != nil {
 				l.finished = true
-				return 0, fmt.Errorf("failed to create chunk reader: %v", err)
+				return 0, fmt.Errorf("failed to create chunk reader: %w", err)
 			}
 			if pc.wrap == nil {
 				// Non-SSE chunk in an otherwise SSE-multipart object: stream

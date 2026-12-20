@@ -948,13 +948,13 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			glog.Errorf("putToFiler: chunked upload failed: %v", err)
 		}
 
-		// CRITICAL: Cleanup orphaned chunks before returning error
-		// UploadReaderInChunks now returns partial results even on error,
-		// allowing us to cleanup any chunks that were successfully uploaded
-		// before the failure occurred
+		// UploadReaderInChunks returns the chunks that landed before the
+		// failure. Delete them after answering: under load the volumes take
+		// seconds per delete, and a client that waits for them as well as for
+		// the failed upload gives up before it is told to slow down.
 		if chunkResult != nil && len(chunkResult.FileChunks) > 0 {
-			glog.Warningf("putToFiler: Upload failed, attempting to cleanup %d orphaned chunks", len(chunkResult.FileChunks))
-			s3a.deleteOrphanedChunks(context.Background(), chunkResult.FileChunks)
+			glog.Warningf("putToFiler: Upload failed, cleaning up %d orphaned chunks after the answer", len(chunkResult.FileChunks))
+			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
 		}
 
 		return "", mapChunkedUploadErrorToS3Error(r.Context(), err), SSEResponseMetadata{}
@@ -980,12 +980,12 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		expectedMd5, err := base64.StdEncoding.DecodeString(contentMd5)
 		if err != nil {
 			glog.Errorf("putToFiler: Invalid Content-Md5 header: %v, attempting to cleanup %d orphaned chunks", err, len(chunkResult.FileChunks))
-			s3a.deleteOrphanedChunks(context.Background(), chunkResult.FileChunks)
+			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
 			return "", s3err.ErrInvalidDigest, SSEResponseMetadata{}
 		}
 		if !contentMd5Matches(util.BodyMd5(md5Sum, contentMd5Hash), expectedMd5) {
 			glog.Warningf("putToFiler: Checksum verification failed, attempting to cleanup %d orphaned chunks", len(chunkResult.FileChunks))
-			s3a.deleteOrphanedChunks(context.Background(), chunkResult.FileChunks)
+			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
 			return "", s3err.ErrBadDigest, SSEResponseMetadata{}
 		}
 	}
@@ -1090,7 +1090,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if ranges != nil {
 		merged, ok := spliceMountChunks(mountBase.Chunks, chunkResult.FileChunks, ranges)
 		if !ok {
-			s3a.deleteOrphanedChunks(context.Background(), chunkResult.FileChunks)
+			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
 			return "", s3err.ErrInternalError, SSEResponseMetadata{}
 		}
 		entry.Chunks = merged
@@ -1123,7 +1123,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		if expectedChecksum := lookupHeaderOrQuery(r, requestQuery, checksumHeaderName); expectedChecksum != "" {
 			if expectedChecksum != checksumBase64 {
 				glog.Warningf("putToFiler: checksum mismatch for %s: expected %s, got %s", checksumHeaderName, expectedChecksum, checksumBase64)
-				s3a.deleteOrphanedChunks(context.Background(), chunkResult.FileChunks)
+				s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
 				return "", s3err.ErrBadDigest, SSEResponseMetadata{}
 			}
 		}
@@ -1148,7 +1148,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	if versionIdHeader := r.Header.Get(s3_constants.ExtVersionIdKey); versionIdHeader != "" {
 		if !isValidVersionID(versionIdHeader) {
 			glog.Warningf("putToFiler: rejecting invalid version ID %q for object %s", versionIdHeader, filePath)
-			s3a.deleteOrphanedChunks(context.Background(), chunkResult.FileChunks)
+			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
 			return "", s3err.ErrInvalidRequest, SSEResponseMetadata{}
 		}
 		entry.Extended[s3_constants.ExtVersionIdKey] = []byte(versionIdHeader)
@@ -1416,7 +1416,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		if !entryCreated && expectedCollection != "" && !createSubmitted {
 			// A peer may already occupy the name. No metadata RPC could
 			// have referenced these freshly assigned file IDs.
-			s3a.deleteOrphanedChunks(context.Background(), chunkResult.FileChunks)
+			s3a.deleteOrphanedChunksAfterAnswer(chunkResult.FileChunks)
 		} else if !entryCreated {
 			// A failed create does not prove the entry is absent: a lost response
 			// can hide a commit (issue #11366) and the filer can fail after
@@ -1447,7 +1447,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				}
 				if len(orphaned) > 0 {
 					glog.Warningf("putToFiler: finalization failed, attempting to cleanup %d orphaned chunks", len(orphaned))
-					s3a.deleteOrphanedChunks(context.Background(), orphaned)
+					s3a.deleteOrphanedChunksAfterAnswer(orphaned)
 				}
 			}
 		}
@@ -2122,10 +2122,10 @@ func (s3a *S3ApiServer) assignUploadVolume(ctx context.Context, req *filer_pb.As
 	err := s3a.withFilerClient(assignCtx, false, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.AssignVolume(assignCtx, req)
 		if err != nil {
-			return fmt.Errorf("assign volume: %w", err)
+			return assignVolumeError(err)
 		}
 		if err := filer_pb.AssignVolumeResponseError(resp); err != nil {
-			return fmt.Errorf("assign volume: %w", err)
+			return assignVolumeError(err)
 		}
 		assignResult = resp
 		return nil
@@ -2178,10 +2178,64 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		// The volumes are short of upload budget, or a stalled write used up
 		// its retries: load the client should back off from, not a fault.
 		return s3err.ErrTooManyRequest
+	case isVolumeReadRefused(err):
+		// A part copy's source volumes refused the read for load.
+		return s3err.ErrTooManyRequest
+	case isAssignOutOfCapacity(err):
+		// The master had no writable volume for the whole assign wait: writes
+		// are filling volumes faster than new ones are created. Like a volume
+		// short of upload budget, that is load to back off from.
+		return s3err.ErrTooManyRequest
 	default:
 		// A part copy's source can fail to decrypt mid-stream.
 		return MapKMSErrorToS3Error(err)
 	}
+}
+
+// errAssignOutOfCapacity marks a volume assign that failed because the
+// cluster had no writable volume to offer in time.
+var errAssignOutOfCapacity = errors.New("no writable volume in time")
+
+// assignCapacityError is an assign failure that also matches
+// errAssignOutOfCapacity, keeping the failure's own text.
+type assignCapacityError struct{ error }
+
+func (e assignCapacityError) Unwrap() []error { return []error{e.error, errAssignOutOfCapacity} }
+
+// assignVolumeError wraps the failure of one AssignVolume call, marked when
+// the cluster had no writable volume to offer in time. Only the assign's own
+// failure is judged here: an upload error it is later joined with, such as
+// the deadline of the write that led to a reassign, must not count.
+func assignVolumeError(err error) error {
+	wrapped := fmt.Errorf("assign volume: %w", err)
+	if assignOutOfCapacity(err) {
+		return assignCapacityError{wrapped}
+	}
+	return wrapped
+}
+
+// assignOutOfCapacity reports whether an assign failed for lack of a writable
+// volume: the master's own verdict (ResourceExhausted, "no writable volumes
+// ... volume growth in progress"), or the assign deadline passing while the
+// filer was still retrying it.
+func assignOutOfCapacity(err error) bool {
+	switch status.Code(err) {
+	case codes.ResourceExhausted, codes.DeadlineExceeded:
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// A filer reports its own assign failure as text in the response, so the
+	// master's verdict and the filer's deadline arrive without a type.
+	text := err.Error()
+	return strings.Contains(text, "no writable volumes") || strings.Contains(text, context.DeadlineExceeded.Error())
+}
+
+// isAssignOutOfCapacity reports whether err carries an assign that failed for
+// lack of a writable volume, as assignVolumeError marked it.
+func isAssignOutOfCapacity(err error) bool {
+	return errors.Is(err, errAssignOutOfCapacity)
 }
 
 // setObjectOwnerFromRequest sets the object owner metadata based on the bucket ownership policy.
@@ -3432,6 +3486,23 @@ func (s3a *S3ApiServer) lookupVolumeJwt(ctx context.Context, fileId string) secu
 		return ""
 	}
 	return operation.LookupJwt(ctx, s3a.masterClient.GetMaster(ctx), s3a.option.GrpcDialOption, fileId)
+}
+
+// orphanCleanupTimeout bounds a cleanup that runs after the answer, so one
+// stuck volume cannot keep its goroutines.
+const orphanCleanupTimeout = time.Minute
+
+// deleteOrphanedChunksAfterAnswer deletes chunks a failed write left behind
+// without holding the request; s3a.orphanCleanups counts the ones running.
+func (s3a *S3ApiServer) deleteOrphanedChunksAfterAnswer(chunks []*filer_pb.FileChunk) {
+	if len(chunks) == 0 {
+		return
+	}
+	s3a.orphanCleanups.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), orphanCleanupTimeout)
+		defer cancel()
+		s3a.deleteOrphanedChunks(ctx, chunks)
+	})
 }
 
 // deleteOrphanedChunks attempts to delete chunks that were uploaded but whose entry creation failed

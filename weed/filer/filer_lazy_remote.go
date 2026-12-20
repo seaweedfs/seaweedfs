@@ -22,6 +22,10 @@ type lazyFetchContextKey struct{}
 // parents: that fetch's own parent walk would only re-stat the same gaps.
 type lazyParentsContextKey struct{}
 
+// errLazyImportLost reports an import refused by an entry that is no answer
+// either. The store may still hold it, so its earlier miss is out of date.
+var errLazyImportLost = errors.New("lazy import lost to another entry")
+
 // maybeLazyFetchFromRemote is called by FindEntry when the store returns no
 // entry for p. If p is under a remote-storage mount, it stats the remote
 // object, builds a filer Entry from the result, and persists it via
@@ -143,7 +147,21 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 		if ctx.Value(lazyParentsContextKey{}) == nil {
 			f.fetchMissingRemoteParents(persistBaseCtx, mountDir, p)
 		}
-		saveErr := f.CreateEntry(persistCtx, entry, nil, false, false, nil, false, f.MaxFilenameLength)
+		// Exclusive: an entry another filer stored during the remote stat is
+		// newer than this import, which would replace it and drop its chunks.
+		saveErr := f.CreateEntry(persistCtx, entry, nil, true, false, nil, false, f.MaxFilenameLength)
+		if errors.Is(saveErr, filer_pb.ErrEntryAlreadyExists) || errors.Is(saveErr, filer_pb.ErrLockNotHeld) {
+			// From the store: a lookup that expires it could delete a newer entry.
+			stored, findErr := f.Store.FindEntry(persistCtx, p)
+			if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
+				f.lazyFetchGroup.Forget(key)
+				return nil, findErr
+			}
+			if findErr != nil || stored == nil || listingExpired(stored) {
+				return nil, errLazyImportLost // deleted again since, or expired
+			}
+			return lazyFetchResult{entry: stored}, nil
+		}
 		if saveErr != nil {
 			glog.Warningf("maybeLazyFetchFromRemote: failed to persist filer entry for %s: %v", p, saveErr)
 			f.lazyFetchGroup.Forget(key)
