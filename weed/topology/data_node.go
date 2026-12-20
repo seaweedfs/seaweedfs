@@ -378,6 +378,9 @@ func (dn *DataNode) GetRackId() string {
 }
 
 func (dn *DataNode) matchesLocation(option *VolumeGrowOption) bool {
+	if dn.Parent() == nil {
+		return false
+	}
 	if option.DataCenter != "" && dn.GetDataCenterId() != option.DataCenter {
 		return false
 	}

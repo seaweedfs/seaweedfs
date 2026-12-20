@@ -53,6 +53,7 @@ func TestLayoutSkipsDetachedServer(t *testing.T) {
 	for name, option := range map[string]*VolumeGrowOption{
 		"data center": {DataCenter: "dc1"},
 		"rack":        {Rack: "rack1"},
+		"data node":   {DataNode: "server1"},
 	} {
 		noPanic("growth within "+name, func(t *testing.T) {
 			if !vl.ShouldGrowVolumesWithinLocation(option) {
