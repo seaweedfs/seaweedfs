@@ -473,8 +473,6 @@ impl Needle {
 
     /// Serialize the needle to bytes for writing to a .dat file (Version 2/3).
     pub fn write_bytes(&mut self, version: Version) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(256);
-
         // Compute sizes (matching Go writeNeedleCommon)
         if self.name.len() >= 255 {
             self.name_size = 255;
@@ -506,6 +504,10 @@ impl Needle {
         } else {
             self.size = Size(0);
         }
+
+        // The record is built in a buffer of its own length: one that grew as
+        // the fields were appended doubled once the data had filled it.
+        let mut buf = Vec::with_capacity(get_actual_size(self.size, version) as usize);
 
         // Header: Cookie(4) + NeedleId(8) + Size(4) = 16 bytes
         let mut header = [0u8; NEEDLE_HEADER_SIZE];
@@ -993,6 +995,31 @@ mod tests {
 
         assert_eq!(n2.data, n.data);
         assert_eq!(n2.checksum, n.checksum);
+    }
+
+    #[test]
+    fn test_write_bytes_buffer_is_the_record_length() {
+        for version in [VERSION_2, VERSION_3] {
+            let mut n = Needle {
+                cookie: Cookie(1),
+                id: NeedleId(2),
+                data: vec![7u8; 1 << 20],
+                ..Needle::default()
+            };
+            n.set_has_name();
+            n.name = b"chunk.bin".to_vec();
+            n.set_has_last_modified_date();
+
+            let bytes = n.write_bytes(version);
+            assert_eq!(bytes.len() as i64, get_actual_size(n.size, version));
+            assert_eq!(
+                bytes.capacity(),
+                bytes.len(),
+                "a {} byte record in a buffer of {} bytes",
+                bytes.len(),
+                bytes.capacity()
+            );
+        }
     }
 
     #[test]
