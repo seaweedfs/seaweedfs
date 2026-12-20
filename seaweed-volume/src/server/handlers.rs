@@ -3347,10 +3347,11 @@ pub async fn post_handler(
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string());
 
-            // Only a part that can become the needle's data is given Go's
-            // eager buffer.
+            // Only a file part is given Go's eager buffer: a form field read
+            // before it would hold a second one.
             let candidate = file_data.is_none() && (fname.is_some() || !seen_part);
-            let data = match read_upload_part(&mut field, expect, candidate).await {
+            let eager = file_data.is_none() && fname.is_some();
+            let data = match read_upload_part(&mut field, expect, eager).await {
                 Ok(data) => data,
                 Err(e) => match multipart_body_error(&e) {
                     Some(e) => return body_read_error(e),

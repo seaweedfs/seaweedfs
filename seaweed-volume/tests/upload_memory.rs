@@ -297,6 +297,21 @@ async fn a_write_holds_its_body_and_the_record_it_writes() {
             multipart(boundary, "notes.txt", &text),
             SIZE,
         ),
+        // A form field before the file holds no more than its own bytes.
+        (
+            "multipart compressible after a field",
+            "/1,16637037d6",
+            vec![("Content-Type", form.as_str())],
+            [
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n"
+                )
+                .as_bytes(),
+                &multipart(boundary, "notes.txt", &text),
+            ]
+            .concat(),
+            SIZE,
+        ),
     ];
 
     let mut over = Vec::new();
