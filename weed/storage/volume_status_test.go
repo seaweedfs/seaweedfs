@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -33,9 +34,15 @@ func TestStatusReadsDoNotWaitForAWriteInProgress(t *testing.T) {
 		t.Fatalf("status before the write = %+v, want 3 files", m)
 	}
 
-	// A write in progress: the locks syncWrite holds while it appends.
+	// A write in progress: the locks syncWrite holds while it appends. Released
+	// on every exit, so a failing check does not leave v.Close waiting.
 	v.dataFileSyncLock.Lock()
 	v.dataFileAccessLock.Lock()
+	endWrite := sync.OnceFunc(func() {
+		v.dataFileAccessLock.Unlock()
+		v.dataFileSyncLock.Unlock()
+	})
+	defer endWrite()
 	if _, _, _, err := v.doWriteRequest(newRandomNeedle(4), true, false); err != nil {
 		t.Fatalf("write 4: %v", err)
 	}
@@ -54,8 +61,7 @@ func TestStatusReadsDoNotWaitForAWriteInProgress(t *testing.T) {
 	select {
 	case during = <-reported:
 	case <-time.After(5 * time.Second):
-		v.dataFileAccessLock.Unlock()
-		v.dataFileSyncLock.Unlock()
+		endWrite()
 		t.Fatal("status read waited for the write in progress")
 	}
 	if m := during.message; m == nil || m.FileCount != 3 {
@@ -65,8 +71,7 @@ func TestStatusReadsDoNotWaitForAWriteInProgress(t *testing.T) {
 		t.Fatalf("unused space during the write = %d, want %d as last read", during.unused, idle)
 	}
 
-	v.dataFileAccessLock.Unlock()
-	v.dataFileSyncLock.Unlock()
+	endWrite()
 	// The read skipped during the write runs once the write is done.
 	deadline := time.Now().Add(5 * time.Second)
 	for v.refreshing.Load() {
