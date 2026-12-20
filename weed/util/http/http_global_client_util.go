@@ -452,7 +452,7 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 			return false, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests)
 		}
 		retryable = r.StatusCode >= 499
-		return retryable, statusErrorOf(fileUrl, r)
+		return retryable, StatusError(fileUrl, r)
 	}
 
 	var raw io.Reader = r.Body
@@ -601,29 +601,32 @@ func (e notFoundError) Unwrap() []error { return []error{e.error, ErrNotFound} }
 // for now, as a volume server near its memory limit does.
 var ErrServiceUnavailable = fmt.Errorf("service unavailable")
 
-// unavailableError is a 503's StatusError that also matches
-// ErrServiceUnavailable, keeping the status line and the server's message as
-// its text.
-type unavailableError struct{ error }
-
-func (e unavailableError) Unwrap() []error { return []error{e.error, ErrServiceUnavailable} }
-
-// statusErrorOf is StatusError, marked for the caller when the status is 503.
-// A 503 stays retryable: another location, or the same one a moment later,
-// may serve the read.
-func statusErrorOf(fileUrl string, r *http.Response) error {
-	err := StatusError(fileUrl, r)
-	if r.StatusCode == http.StatusServiceUnavailable {
-		return unavailableError{err}
-	}
-	return err
+// refusedError is the StatusError of a 429 or 503 that also matches
+// ErrTooManyRequests or ErrServiceUnavailable, keeping the status line and the
+// server's message as its text.
+type refusedError struct {
+	error
+	refusal error
 }
+
+func (e refusedError) Unwrap() []error { return []error{e.error, e.refusal} }
 
 // StatusError adds the message a server writes into the body of a failed
 // request, such as a volume server CRC mismatch, to the status line. It waits
 // at most unwantedBodyTimeout for that message and otherwise returns the
-// status alone.
+// status alone. A 429 or 503 is marked as a refusal.
 func StatusError(fileUrl string, r *http.Response) error {
+	err := statusText(fileUrl, r)
+	switch r.StatusCode {
+	case http.StatusTooManyRequests:
+		return refusedError{err, ErrTooManyRequests}
+	case http.StatusServiceUnavailable:
+		return refusedError{err, ErrServiceUnavailable}
+	}
+	return err
+}
+
+func statusText(fileUrl string, r *http.Response) error {
 	var body []byte
 	read := func() {
 		var reader io.Reader = r.Body
@@ -934,7 +937,7 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 			return 0, false, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrTooManyRequests)
 		}
 		retryable = r.StatusCode >= 499
-		return 0, retryable, statusErrorOf(fileUrl, r)
+		return 0, retryable, StatusError(fileUrl, r)
 	}
 
 	// Read directly into the buffer without intermediate copying

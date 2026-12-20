@@ -264,6 +264,26 @@ func TestReadRefusedWithServiceUnavailableIsMarked(t *testing.T) {
 	}
 }
 
+// StatusError marks a refusal itself, for callers that do their own GET.
+func TestStatusErrorMarksRefusals(t *testing.T) {
+	for status, want := range map[int]error{
+		http.StatusTooManyRequests:    ErrTooManyRequests,
+		http.StatusServiceUnavailable: ErrServiceUnavailable,
+	} {
+		recorder := httptest.NewRecorder()
+		recorder.WriteHeader(status)
+		recorder.WriteString(`{"error":"retry later"}`)
+		response := recorder.Result()
+		err := StatusError("http://volume/3,01", response)
+		if !errors.Is(err, want) {
+			t.Errorf("a %d does not match %v: %v", status, want, err)
+		}
+		if text := "http://volume/3,01: " + response.Status + ": retry later"; err.Error() != text {
+			t.Errorf("got %q, want %q", err, text)
+		}
+	}
+}
+
 // Other failures are not refusals.
 func TestReadFailureIsNotMarkedServiceUnavailable(t *testing.T) {
 	InitGlobalHttpClient()
