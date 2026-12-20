@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -62,8 +63,51 @@ func downloadReserveServer(t *testing.T, limit int64, timeout time.Duration) (vs
 		guard:                         security.NewGuard(nil, "", 0, "", 0, "", ""),
 		concurrentDownloadLimit:       limit,
 		inflightDownloadDataTimeout:   timeout,
-		inFlightDownloadDataLimitCond: sync.NewCond(new(sync.Mutex)),
+		inFlightDownloadDataLimitCond: sync.NewCond(&parkedLocker{parked: make(chan struct{}, 16)}),
 	}, int64(size)
+}
+
+// parkedLocker is the download condition's lock, reporting each time a read
+// parks in the condition's Wait. sync.Cond.Wait puts the waiter on the
+// condition's notify list before it unlocks, so once a park is reported, a
+// Broadcast is sure to wake that read.
+type parkedLocker struct {
+	sync.Mutex
+	parked chan struct{}
+}
+
+func (l *parkedLocker) Unlock() {
+	if calledFromCondWait() {
+		select {
+		case l.parked <- struct{}{}:
+		default:
+		}
+	}
+	l.Mutex.Unlock()
+}
+
+func calledFromCondWait() bool {
+	pcs := make([]uintptr, 8)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	for {
+		frame, more := frames.Next()
+		if frame.Function == "sync.(*Cond).Wait" {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+// waitForParkedRead returns once a read is waiting for download budget.
+func waitForParkedRead(t *testing.T, vs *VolumeServer) {
+	t.Helper()
+	select {
+	case <-vs.inFlightDownloadDataLimitCond.L.(*parkedLocker).parked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no read is waiting for download budget")
+	}
 }
 
 // heldResponse blocks the first body write of a served read until release is
@@ -168,10 +212,13 @@ func TestDownloadWaitingForBudgetIsServedWhenAReadEnds(t *testing.T) {
 		vs.handleGetRequest(second, httptest.NewRequest(http.MethodGet, "/1,0100001234", nil))
 		close(secondDone)
 	}()
+	// The second read must be waiting before the first gives its budget
+	// back, so that only the release's broadcast can get it served.
+	waitForParkedRead(t, vs)
 	select {
 	case <-secondDone:
 		t.Fatalf("the second read was answered %d while the budget was full", second.Code)
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 
 	close(release)
