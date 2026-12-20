@@ -74,6 +74,23 @@ func (vs *VolumeServer) replicaJwt(r *http.Request, vid, fid string, signingKey 
 	}
 }
 
+// checkUploadJwt answers 401 and returns false when the upload carries no JWT
+// for fid.
+func (vs *VolumeServer) checkUploadJwt(w http.ResponseWriter, r *http.Request, vid, fid string, signingKey, previousSigningKey security.SigningKey) bool {
+	if vs.checkJwtAuthorizationWithKey(r, vid, fid, signingKey, previousSigningKey) {
+		return true
+	}
+	// ParseForm does not read multipart bodies, so only they get the retry marker.
+	contentType, _, typeErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if typeErr == nil && contentType == "multipart/form-data" {
+		if security.IsExpiredVolumeJwt(signingKey, security.GetJwt(r), vid+","+baseFid(fid), previousSigningKey) {
+			w.Header().Set(util_http.WriteOutcomeHeader, util_http.WriteOutcomeExpiredJwtBeforeAppend)
+		}
+	}
+	writeJsonError(w, r, http.StatusUnauthorized, errors.New("wrong jwt"))
+	return false
+}
+
 func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if e := r.ParseForm(); e != nil {
@@ -94,16 +111,7 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 	// Snapshot the write signing keys once, so the authorization check and the
 	// expired-JWT classification below read the same keys even if they rotate.
 	writeSigningKey, previousWriteSigningKey := vs.guard.VerificationKeys(true)
-	if !vs.checkJwtAuthorizationWithKey(r, vid, fid, writeSigningKey, previousWriteSigningKey) {
-		// ParseForm does not read multipart bodies. Preserve its existing placement
-		// and status precedence for other content types, which get no retry marker.
-		contentType, _, typeErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if typeErr == nil && contentType == "multipart/form-data" {
-			if security.IsExpiredVolumeJwt(writeSigningKey, security.GetJwt(r), vid+","+baseFid(fid), previousWriteSigningKey) {
-				w.Header().Set(util_http.WriteOutcomeHeader, util_http.WriteOutcomeExpiredJwtBeforeAppend)
-			}
-		}
-		writeJsonError(w, r, http.StatusUnauthorized, errors.New("wrong jwt"))
+	if !vs.checkUploadJwt(w, r, vid, fid, writeSigningKey, previousWriteSigningKey) {
 		return
 	}
 

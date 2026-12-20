@@ -307,6 +307,7 @@ func TestUploadLimitClientWaitIsCapped(t *testing.T) {
 
 func TestUploadLimit503ReachesGoClientForLargeBody(t *testing.T) {
 	vs := newUploadLimitVolumeServer(10, 10, 50*time.Millisecond)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
 	srv := httptest.NewServer(http.HandlerFunc(vs.handleUploadRequest))
 	defer srv.Close()
 

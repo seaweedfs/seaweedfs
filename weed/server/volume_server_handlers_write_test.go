@@ -221,15 +221,10 @@ func TestDeleteHandlerCancelsAnUploadStillComingIn(t *testing.T) {
 	}
 }
 
-// An upload that will be refused as unauthorized is not tracked on the volume
-// while it waits for budget.
-func TestUnauthorizedUploadIsNotTracked(t *testing.T) {
+// An unauthorized upload is refused at once, not after a wait for budget.
+func TestUnauthorizedUploadDoesNotWaitForBudget(t *testing.T) {
 	const fid, key = "1,01637037d6", "write-key"
-	vs := &VolumeServer{store: newTraversalTestStore(t.TempDir())}
-	t.Cleanup(vs.store.Close)
-	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
-	require.NoError(t, err)
-
+	vs := newUploadLimitVolumeServer(10, 10, 50*time.Millisecond)
 	jwt := func(fid string) string {
 		return string(security.GenJwtForVolumeServer(security.SigningKey(key), 60, fid))
 	}
@@ -237,18 +232,19 @@ func TestUnauthorizedUploadIsNotTracked(t *testing.T) {
 		name      string
 		whiteList []string
 		jwt       string
-		tracked   bool
+		code      int
 	}{
-		{"allowed", []string{"192.0.2.1"}, jwt(fid), true},
-		{"address not allowed", []string{"192.0.2.2"}, jwt(fid), false},
-		{"no token", nil, "", false},
-		{"token of another file", nil, jwt("1,02637037d6"), false},
+		{"allowed", []string{"192.0.2.1"}, jwt(fid), http.StatusServiceUnavailable},
+		{"address not allowed", []string{"192.0.2.2"}, jwt(fid), http.StatusUnauthorized},
+		{"no token", nil, "", http.StatusUnauthorized},
+		{"token of another file", nil, jwt("1,02637037d6"), http.StatusUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vs.guard = security.NewGuard(tc.whiteList, key, 60, "", 0, "", "")
-			pending := vs.trackUpload(httptest.NewRequest(http.MethodPost, "/"+fid+"?jwt="+tc.jwt, nil))
-			defer pending.Untrack()
-			require.Equal(t, tc.tracked, *pending != storage.PendingWrite{})
+			resp := httptest.NewRecorder()
+			vs.privateStoreHandler(resp, httptest.NewRequest(http.MethodPost, "/"+fid+"?jwt="+tc.jwt, strings.NewReader("data")))
+			require.Equal(t, tc.code, resp.Code, resp.Body.String())
+			require.EqualValues(t, 10, atomic.LoadInt64(&vs.inFlightUploadDataSize))
 		})
 	}
 }

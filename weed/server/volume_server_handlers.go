@@ -314,9 +314,17 @@ func (vs *VolumeServer) handleGetRequest(w http.ResponseWriter, r *http.Request)
 // The write is tracked before the wait, so a delete that comes while it has
 // no budget or its body is still being read cancels it.
 func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Request) {
-	pending := vs.trackUpload(r)
-	defer pending.Untrack()
-	r = r.WithContext(storage.ContextWithPendingWrite(r.Context(), pending))
+	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
+	// An invalid volume id is left to PostHandler, which answers 400.
+	if volumeId, err := needle.NewVolumeId(vid); err == nil {
+		signingKey, previousSigningKey := vs.guard.VerificationKeys(true)
+		if !vs.checkUploadJwt(w, r, vid, fid, signingKey, previousSigningKey) {
+			return
+		}
+		pending := vs.trackUpload(volumeId, fid)
+		defer pending.Untrack()
+		r = r.WithContext(storage.ContextWithPendingWrite(r.Context(), pending))
+	}
 
 	charged := vs.uploadCharge(r)
 	if !vs.waitForUploadSlot(w, r, charged) {
@@ -326,23 +334,18 @@ func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Reque
 
 	// processes uploads
 	stats.WriteRequest()
-	vs.guard.WhiteList(vs.PostHandler)(w, r)
+	vs.PostHandler(w, r)
 }
 
 // trackUpload returns nil for an upload with no valid file id, which
-// PostHandler refuses. An unauthorized one, refused there too, is not tracked.
-func (vs *VolumeServer) trackUpload(r *http.Request) *storage.PendingWrite {
-	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
-	volumeId, err := needle.NewVolumeId(vid)
-	if err != nil {
-		return nil
-	}
+// PostHandler refuses.
+func (vs *VolumeServer) trackUpload(volumeId needle.VolumeId, fid string) *storage.PendingWrite {
 	n := new(needle.Needle)
 	if n.ParsePath(fid) != nil {
 		return nil
 	}
 	v := vs.store.GetVolume(volumeId)
-	if v == nil || !vs.guard.IsWhiteListed(security.GetActualRemoteHost(r)) || !vs.maybeCheckJwtAuthorization(r, vid, fid, true) {
+	if v == nil {
 		return new(storage.PendingWrite)
 	}
 	return v.TrackPendingWrite(n)
@@ -375,7 +378,7 @@ func (vs *VolumeServer) privateStoreHandler(w http.ResponseWriter, r *http.Reque
 		stats.DeleteRequest()
 		vs.guard.WhiteList(vs.DeleteHandler)(w, r)
 	case http.MethodPut, http.MethodPost:
-		vs.handleUploadRequest(w, r)
+		vs.guard.WhiteList(vs.handleUploadRequest)(w, r)
 	case http.MethodOptions:
 		stats.ReadRequest()
 		w.Header().Add("Access-Control-Allow-Methods", "PUT, POST, GET, DELETE, OPTIONS")
