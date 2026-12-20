@@ -303,8 +303,9 @@ func (vs *VolumeServer) handleGetRequest(w http.ResponseWriter, r *http.Request)
 		if !vs.reserveDownload(w, r, size) {
 			return
 		}
-		defer vs.releaseDownload(size)
-		vs.GetOrHeadHandler(w, r.WithContext(withDownloadReserved(r.Context())))
+		reservation := &downloadReservation{size: size}
+		defer vs.releaseReservedRead(reservation)
+		vs.GetOrHeadHandler(w, r.WithContext(withDownloadReservation(r.Context(), reservation)))
 		return
 	}
 	if vs.checkDownloadLimit(w, r) {

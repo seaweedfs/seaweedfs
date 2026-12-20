@@ -233,6 +233,58 @@ func TestDownloadWaitingForBudgetIsServedWhenAReadEnds(t *testing.T) {
 	require.Zero(t, atomic.LoadInt64(&vs.inFlightDownloadDataSize))
 }
 
+// A needle rewritten with the same cookie while a read waits for budget is
+// served from its new record, and the read is counted at that record's size
+// rather than at the smaller one it reserved.
+func TestDownloadReservationGrowsToTheRecordRead(t *testing.T) {
+	vs, needleSize := downloadReserveServer(t, 0, 5*time.Second)
+	vs.concurrentDownloadLimit = needleSize
+
+	writing := make(chan struct{}, 2)
+	releaseFirst := make(chan struct{})
+	first := newHeldResponse(writing, releaseFirst)
+	firstDone := make(chan struct{})
+	go func() {
+		vs.handleGetRequest(first, httptest.NewRequest(http.MethodGet, "/1,0100001234", nil))
+		close(firstDone)
+	}()
+	<-writing
+
+	releaseSecond := make(chan struct{})
+	second := newHeldResponse(writing, releaseSecond)
+	secondDone := make(chan struct{})
+	go func() {
+		vs.handleGetRequest(second, httptest.NewRequest(http.MethodGet, "/1,0100001234", nil))
+		close(secondDone)
+	}()
+	// The second read has looked the needle up and reserved nothing yet.
+	waitForParkedRead(t, vs)
+
+	rewritten := &needle.Needle{Id: 1, Cookie: 0x1234, Data: bytes.Repeat([]byte("y"), 3*reserveTestNeedleData)}
+	rewritten.Checksum = needle.NewCRC(rewritten.Data)
+	_, err := vs.store.WriteVolumeNeedle(1, rewritten, true, false)
+	require.NoError(t, err)
+	rewrittenSize, found, err := vs.store.GetVolume(1).LookupNeedle(1)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Greater(t, int64(rewrittenSize), needleSize)
+
+	close(releaseFirst)
+	<-firstDone
+	select {
+	case <-writing:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the waiting read was not served after the first one ended")
+	}
+	require.Equal(t, int64(rewrittenSize), atomic.LoadInt64(&vs.inFlightDownloadDataSize), "in flight while the rewritten record is served")
+
+	close(releaseSecond)
+	<-secondDone
+	require.Equal(t, http.StatusOK, second.rec.Code)
+	require.Equal(t, 3*reserveTestNeedleData, second.rec.Body.Len())
+	require.Zero(t, atomic.LoadInt64(&vs.inFlightDownloadDataSize), "in flight after every read ended")
+}
+
 func TestDownloadSizeToReserve(t *testing.T) {
 	vs, needleSize := downloadReserveServer(t, 1<<20, time.Second)
 	tests := []struct {

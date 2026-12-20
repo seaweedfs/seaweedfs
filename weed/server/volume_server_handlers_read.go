@@ -252,9 +252,12 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 	var count int
 	var memoryCost types.Size
 	readOption.AttemptMetaOnly, readOption.MustMetaOnly, readOption.HasRange = shouldAttemptStreamWrite(hasVolume, ext, r)
+	reservation := downloadReservationOf(r.Context())
 	onReadSizeFn := func(size types.Size) {
-		if isDownloadReserved(r.Context()) {
-			return // handleGetRequest reserved this read's size before it started
+		if reservation != nil {
+			// handleGetRequest reserved this read's size before it started.
+			vs.chargeReservedRead(reservation, int64(size))
+			return
 		}
 		memoryCost = size
 		atomic.AddInt64(&vs.inFlightDownloadDataSize, int64(memoryCost))
