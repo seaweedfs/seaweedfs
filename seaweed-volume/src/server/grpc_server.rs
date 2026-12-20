@@ -5652,13 +5652,16 @@ impl VolumeServer for VolumeGrpcService {
         // One client per configuration: a client built per request kept its
         // connector's idle connections and never reused them. Mirrors the Go
         // volume server.
-        let client =
-            crate::remote_storage::get_remote_storage_client(remote_conf).map_err(|e| {
-                Status::internal(format!(
-                    "get remote client: make remote storage client {}: {}",
-                    remote_conf.name, e,
-                ))
-            })?;
+        let client = crate::remote_storage::get_remote_storage_client(
+            remote_conf,
+            self.state.allow_untrusted_remote_endpoints,
+        )
+        .map_err(|e| {
+            Status::internal(format!(
+                "get remote client: make remote storage client {}: {}",
+                remote_conf.name, e,
+            ))
+        })?;
 
         // Read data from remote storage
         let data = client

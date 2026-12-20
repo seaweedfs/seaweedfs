@@ -9,15 +9,20 @@
 //! that legitimately fetch from private hosts opt out with
 //! `-volume.allowUntrustedRemoteEndpoints`.
 //!
-//! NOTE: the Go server additionally pins the validated endpoint against DNS
-//! rebinding with a custom dialer that re-checks the resolved IP at TCP connect
-//! time (`guardedDialer`). The `aws-sdk-s3` client used here builds its own
-//! connector, so that connect-time re-validation is not yet ported; the
-//! up-front resolve-and-check below still blocks the common SSRF vectors. A
-//! narrow TOCTOU window (a hostname that resolves to a public IP here and then
-//! flips to a blocked one when the SDK dials) remains as a follow-up.
+//! The same rules apply again when a connection is made, so neither a DNS
+//! answer that changes after the check nor a host the request derives from the
+//! endpoint reaches a blocked address.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use aws_sdk_s3::config::http::HttpRequest;
+use aws_sdk_s3::config::{HttpClient, RuntimeComponents, SharedHttpClient};
+use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
+use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, ResolveDnsError};
+use aws_smithy_runtime_api::client::http::{
+    HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector,
+};
+use aws_smithy_runtime_api::client::result::ConnectorError;
 
 /// AWS/Azure/GCP IPv4 instance-metadata-service (IMDS) address. It is
 /// link-local and thus already covered by [`is_link_local`], but is named
@@ -368,16 +373,14 @@ pub async fn validate_replica_target(target: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolve `host`, re-apply the replica deny list (private peers allowed) to
-/// every resolved address, and connect to the first one that passes -- the
-/// connect-time twin of [`validate_replica_target`], so a hostname whose DNS
-/// answer flips to a blocked address after the up-front check is still refused.
-/// Mirrors Go's `guardedDialerPolicy` with allowPrivate=true.
-pub async fn guarded_tcp_connect(
+/// Resolve `host` and keep the addresses [`check_blocked_ip_policy`] accepts.
+/// It is an error when none is left, so a caller that dials only these never
+/// reaches a blocked address.
+async fn guarded_lookup(
     host: &str,
-    port: u16,
     endpoint: &str,
-) -> std::io::Result<tokio::net::TcpStream> {
+    allow_private: bool,
+) -> std::io::Result<Vec<IpAddr>> {
     use std::io::{Error, ErrorKind};
 
     let denied = |e: String| Error::new(ErrorKind::PermissionDenied, e);
@@ -388,12 +391,12 @@ pub async fn guarded_tcp_connect(
             endpoint
         )));
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        check_blocked_ip_policy(endpoint, ip, true).map_err(denied)?;
-        return tokio::net::TcpStream::connect((ip, port)).await;
+    if let Some(ip) = literal_ip(host) {
+        check_blocked_ip_policy(endpoint, ip, allow_private).map_err(denied)?;
+        return Ok(vec![ip]);
     }
 
-    let lookup = tokio::net::lookup_host((host.to_string(), port));
+    let lookup = tokio::net::lookup_host((host, 0u16));
     let addrs = tokio::time::timeout(std::time::Duration::from_secs(2), lookup)
         .await
         .map_err(|_| {
@@ -402,20 +405,121 @@ pub async fn guarded_tcp_connect(
                 format!("resolve remote endpoint host {:?}: timed out", host),
             )
         })??;
+    allowed_addrs(addrs.map(|addr| addr.ip()), host, endpoint, allow_private).map_err(denied)
+}
 
+/// The IP address `host` spells out, with or without IPv6 brackets.
+fn literal_ip(host: &str) -> Option<IpAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse().ok()
+}
+
+fn allowed_addrs(
+    addrs: impl Iterator<Item = IpAddr>,
+    host: &str,
+    endpoint: &str,
+    allow_private: bool,
+) -> Result<Vec<IpAddr>, String> {
     let mut first_block_err: Option<String> = None;
-    for addr in addrs {
-        if let Err(e) = check_blocked_ip_policy(endpoint, addr.ip(), true) {
-            if first_block_err.is_none() {
-                first_block_err = Some(e);
+    let mut allowed = Vec::new();
+    for ip in addrs {
+        match check_blocked_ip_policy(endpoint, ip, allow_private) {
+            Ok(()) => allowed.push(ip),
+            Err(e) => {
+                first_block_err.get_or_insert(e);
             }
-            continue;
         }
-        return tokio::net::TcpStream::connect(addr).await;
     }
-    Err(denied(first_block_err.unwrap_or_else(|| {
-        format!("resolve remote endpoint host {:?}: no addresses", host)
-    })))
+    if allowed.is_empty() {
+        return Err(first_block_err
+            .unwrap_or_else(|| format!("resolve remote endpoint host {:?}: no addresses", host)));
+    }
+    Ok(allowed)
+}
+
+/// Resolve `host`, re-apply the replica deny list (private peers allowed) to
+/// every resolved address, and connect to the first one that passes -- the
+/// connect-time twin of [`validate_replica_target`], so a hostname whose DNS
+/// answer flips to a blocked address after the up-front check is still refused.
+/// Mirrors Go's `guardedDialerPolicy` with allowPrivate=true.
+pub async fn guarded_tcp_connect(
+    host: &str,
+    port: u16,
+    endpoint: &str,
+) -> std::io::Result<tokio::net::TcpStream> {
+    let addrs = guarded_lookup(host, endpoint, true).await?;
+    tokio::net::TcpStream::connect((addrs[0], port)).await
+}
+
+/// HTTP client for the S3 SDK that refuses, at connect time, every address
+/// [`check_blocked_ip`] rejects. It uses no proxy, which would resolve the
+/// endpoint's host itself. Mirrors Go's `newGuardedHTTPClient`.
+pub fn guarded_http_client(endpoint: &str) -> SharedHttpClient {
+    SharedHttpClient::new(GuardedHttpClient {
+        endpoint: endpoint.to_string(),
+        inner: aws_smithy_http_client::Builder::new()
+            .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
+            .build_with_resolver(GuardedResolver {
+                endpoint: endpoint.to_string(),
+            }),
+    })
+}
+
+#[derive(Debug, Clone)]
+struct GuardedResolver {
+    endpoint: String,
+}
+
+impl ResolveDns for GuardedResolver {
+    fn resolve_dns<'a>(&'a self, name: &'a str) -> DnsFuture<'a> {
+        DnsFuture::new(async move {
+            guarded_lookup(name, &self.endpoint, false)
+                .await
+                .map_err(ResolveDnsError::new)
+        })
+    }
+}
+
+/// Checks a host that is an IP literal, which the connector dials without
+/// asking the resolver. The SDK puts the bucket in front of the endpoint's
+/// host, so the two together can spell an address neither one does.
+#[derive(Debug)]
+struct GuardedHttpClient<T> {
+    endpoint: String,
+    inner: T,
+}
+
+impl HttpClient for GuardedHttpClient<SharedHttpClient> {
+    fn http_connector(
+        &self,
+        settings: &HttpConnectorSettings,
+        components: &RuntimeComponents,
+    ) -> SharedHttpConnector {
+        SharedHttpConnector::new(GuardedHttpClient {
+            endpoint: self.endpoint.clone(),
+            inner: self.inner.http_connector(settings, components),
+        })
+    }
+}
+
+impl HttpConnector for GuardedHttpClient<SharedHttpConnector> {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let checked = request
+            .uri()
+            .parse::<axum::http::Uri>()
+            .map_err(|e| e.to_string())
+            .and_then(|uri| match uri.host().and_then(literal_ip) {
+                Some(ip) => check_blocked_ip(&self.endpoint, ip),
+                None => Ok(()),
+            });
+        match checked {
+            Ok(()) => self.inner.call(request),
+            Err(e) => HttpConnectorFuture::ready(Err(ConnectorError::user(e.into()))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -443,6 +547,33 @@ mod tests {
             let err = precheck_endpoint(endpoint).expect_err(endpoint);
             assert!(err.contains(want), "{endpoint}: {err:?} missing {want:?}");
         }
+    }
+
+    #[test]
+    fn keeps_only_allowed_addresses() {
+        let resolved = ["127.0.0.1", "52.216.10.10", "10.0.0.1", "2600:1f18::1"].map(ip);
+        let allowed = |allow_private| {
+            allowed_addrs(resolved.into_iter(), "h", "http://h", allow_private).unwrap()
+        };
+        assert_eq!(allowed(false), ["52.216.10.10", "2600:1f18::1"].map(ip));
+        assert_eq!(
+            allowed(true),
+            ["52.216.10.10", "10.0.0.1", "2600:1f18::1"].map(ip)
+        );
+
+        let refused = |addrs: &[IpAddr]| {
+            allowed_addrs(addrs.iter().copied(), "h", "http://h", false).unwrap_err()
+        };
+        assert!(refused(&[ip("10.0.0.1"), ip("127.0.0.1")]).contains("private"));
+        assert!(refused(&[]).contains("no addresses"));
+    }
+
+    #[test]
+    fn literal_ip_accepts_bracketed_ipv6() {
+        assert_eq!(literal_ip("[::1]"), Some(ip("::1")));
+        assert_eq!(literal_ip("::1"), Some(ip("::1")));
+        assert_eq!(literal_ip("10.0.0.1"), Some(ip("10.0.0.1")));
+        assert_eq!(literal_ip("localhost"), None);
     }
 
     #[test]

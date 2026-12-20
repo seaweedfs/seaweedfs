@@ -148,6 +148,10 @@ aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-s3 = { version = "1.125.0", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
 aws-credential-types = "1"
 aws-types = "1"
+# Already in the tree through aws-sdk-s3; needed directly to guard the
+# addresses its HTTP client dials.
+aws-smithy-http-client = { version = "1", features = ["rustls-aws-lc"] }
+aws-smithy-runtime-api = "1"
 
 # pprof is Unix-only (requires libc/nix APIs not available on Windows)
 [target.'cfg(unix)'.dependencies]
@@ -162,9 +166,6 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 tempfile = "3"
 # Paused-time tests drive the write-queue batch window deterministically.
 tokio = { version = "1", features = ["full", "test-util"] }
-# Already a transitive dependency of aws-sdk-s3 at a single locked version;
-# needed directly only for the canned HttpClient in remote_storage::s3 tests.
-aws-smithy-runtime-api = "1"
 
 [build-dependencies]
 tonic-prost-build = "0.14"
