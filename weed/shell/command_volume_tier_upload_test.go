@@ -238,6 +238,24 @@ func TestTierUploadSourcesPrefersTieredReplica(t *testing.T) {
 	}
 }
 
+func TestTierUploadSourceIgnoresListingOrder(t *testing.T) {
+	for _, order := range [][]string{{"n1", "n2", "n3"}, {"n3", "n2", "n1"}, {"n2", "n3", "n1"}} {
+		var dns []*master_pb.DataNodeInfo
+		for _, id := range order {
+			vi := &master_pb.VolumeInformationMessage{Id: 1}
+			if id != "n1" {
+				vi.RemoteStorageName = "s3.default"
+			}
+			dns = append(dns, &master_pb.DataNodeInfo{Id: id, DiskInfos: map[string]*master_pb.DiskInfo{"": {VolumeInfos: []*master_pb.VolumeInformationMessage{vi}}}})
+		}
+		topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{RackInfos: []*master_pb.RackInfo{{DataNodeInfos: dns}}}}}
+		locations, _, _ := collectVolumeTierUploadLocations(topo, 1, "", io.Discard)
+		if got := tierUploadSources(topo)[1]; got != "n2" || locations[0].Url != got {
+			t.Fatalf("listing %v: planned %q, uploads from %q, want n2", order, got, locations[0].Url)
+		}
+	}
+}
+
 // tierUploadVolumeServer keeps the marks of one replica the way Store does.
 type tierUploadVolumeServer struct {
 	volume_server_pb.UnimplementedVolumeServerServer
@@ -334,10 +352,15 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 			var nodes []*master_pb.DataNodeInfo
 			for range tc.replicas {
 				server := &tierUploadVolumeServer{frozen: tc.savedReadOnly, savedReadOnly: tc.savedReadOnly, tiered: tc.tiered, copies: 1 + int(tc.placement/10)}
-				server.markDuringUpload = tc.markedLater && len(servers) == 0
 				node := startConfigureReplicationTestVolumeServer(t, server, 7)
 				node.DiskInfos[""].VolumeInfos[0].ReplicaPlacement = tc.placement
 				servers, nodes = append(servers, server), append(nodes, node)
+			}
+			if tc.markedLater {
+				source := slices.IndexFunc(nodes, func(n *master_pb.DataNodeInfo) bool {
+					return !slices.ContainsFunc(nodes, func(o *master_pb.DataNodeInfo) bool { return o.Id < n.Id })
+				})
+				servers[source].markDuringUpload = true
 			}
 			_, topology := configureReplicationTestEnv(nodes...)
 			master := &fsckIndexMaster{topology: topology}
@@ -345,7 +368,7 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 			env, cancel := discoveryEnv(master.leader, 3*time.Second)
 			defer cancel()
 
-			if err := doVolumeTierUpload(env, io.Discard, "", 7, "s3.default", false, 0); err != nil {
+			if err := doVolumeTierUpload(env, io.Discard, "", 7, "", "s3.default", false, 0); err != nil {
 				t.Fatal(err)
 			}
 			for i, server := range servers {
@@ -512,5 +535,22 @@ func TestTierUploadRefusesDiskUsageCombinations(t *testing.T) {
 		if err := (&commandVolumeTierUpload{}).Do(args, nil, io.Discard); err == nil {
 			t.Errorf("%v: want an error", args)
 		}
+	}
+}
+
+func TestTierUploadRefusesAnotherSourceThanPlanned(t *testing.T) {
+	server := &tierUploadVolumeServer{copies: 1}
+	node := startConfigureReplicationTestVolumeServer(t, server, 7)
+	_, topology := configureReplicationTestEnv(node)
+	master := &fsckIndexMaster{topology: topology}
+	master.leader = startFakeDiscoveryMaster(t, master)
+	env, cancel := discoveryEnv(master.leader, 3*time.Second)
+	defer cancel()
+
+	if err := doVolumeTierUpload(env, io.Discard, "", 7, "elsewhere:8080", "s3.default", false, 0); err == nil {
+		t.Fatal("want an error when the volume no longer uploads from the planned server")
+	}
+	if server.tiered || server.frozen {
+		t.Fatalf("tiered %v, frozen %v: nothing should change", server.tiered, server.frozen)
 	}
 }
