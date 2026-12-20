@@ -340,3 +340,37 @@ func TestFilerReadHedgeFailureLeavesTheReadToTheSlowFiler(t *testing.T) {
 		})
 	}
 }
+
+// A filer that wins a listing and then fails it leaves the slow filer's
+// connection, and the calls in flight on it, alone; the slow filer then lists.
+func TestFilerListingHedgeFailureKeepsTheSlowFilersConnection(t *testing.T) {
+	shortFilerReadDelay(t, 50*time.Millisecond)
+	slow := newReadFiler(500 * time.Millisecond)
+	slow.entries = []string{"a"}
+	wfs := hedgeTestWFS(t, slow)
+	failing := &failingFiler{err: status.Error(codes.Internal, "boom"), midListing: true}
+	wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, listenFiler(t, failing))
+
+	bystander := make(chan error, 1)
+	go func() {
+		bystander <- wfs.callFiler(context.Background(), false, 10*time.Second, wfs.option.FilerAddresses[0].ToGrpcAddress(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			_, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: "/", Name: "x"})
+			return err
+		})
+	}()
+	for slow.lookups.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+
+	last := ""
+	err := filer_pb.ReadDirAllEntries(context.Background(), wfs, util.FullPath("/dir"), "", func(entry *filer_pb.Entry, _ bool) error {
+		last = entry.Name
+		return nil
+	})
+	if err != nil || last != "a" {
+		t.Errorf("listing ended on %q, %v; want the slow filer's entry", last, err)
+	}
+	if err := <-bystander; err != nil {
+		t.Errorf("a call in flight on the slow filer failed: %v", err)
+	}
+}

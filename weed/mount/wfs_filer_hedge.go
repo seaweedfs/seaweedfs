@@ -44,6 +44,13 @@ type hedgedReads struct {
 	answeredBy atomic.Int32 // the filer that answered the last read
 }
 
+// hedgeFilerError carries the failure of a filer other than the walk's out of
+// the walk filer's call. It does not unwrap, so that the cached connection to
+// the walk's filer is not closed over it.
+type hedgeFilerError struct{ err error }
+
+func (e *hedgeFilerError) Error() string { return "a read asked of another filer failed" }
+
 func (wfs *WFS) hedgeReads(filer int32, client filer_pb.SeaweedFilerClient) *hedgedReads {
 	h := &hedgedReads{SeaweedFilerClient: client, wfs: wfs, filer: filer}
 	h.answeredBy.Store(filer)

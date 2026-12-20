@@ -53,18 +53,27 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 
 		i := atomic.LoadInt32(&wfs.option.filerIndex)
 		n := len(wfs.option.FilerAddresses)
+		hedge := !streamingMode && n > 1
 		for x := 0; x < n; x++ {
 
 			filerGrpcAddress := wfs.option.FilerAddresses[i].ToGrpcAddress()
 			call, reads := fn, (*hedgedReads)(nil)
-			if !streamingMode && n > 1 {
+			if hedge {
 				filer := i
 				call = func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
 					reads = wfs.hedgeReads(filer, client)
-					return fn(ctx, reads)
+					err := fn(ctx, reads)
+					if err != nil && reads.answeredBy.Load() != filer {
+						return &hedgeFilerError{err}
+					}
+					return err
 				}
 			}
 			err = wfs.callFiler(ctx, streamingMode, callWait, filerGrpcAddress, call)
+			var hedgeErr *hedgeFilerError
+			if errors.As(err, &hedgeErr) {
+				err = hedgeErr.err
+			}
 			// the filer to ask first from now on: the one that answered
 			answered := i
 			if reads != nil {
@@ -85,6 +94,14 @@ func (wfs *WFS) withFilerClient(ctx context.Context, streamingMode bool, callWai
 			} else {
 				atomic.StoreInt32(&wfs.option.filerIndex, answered)
 				return nil
+			}
+
+			if hedgeErr != nil {
+				// Another filer took the read and failed it: the walk's own
+				// filer is still to be asked, alone this time.
+				hedge = false
+				x--
+				continue
 			}
 
 			i++
