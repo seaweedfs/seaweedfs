@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"testing"
 	"testing/iotest"
 )
@@ -137,5 +138,26 @@ func TestReadUpToStopsAtTheLimit(t *testing.T) {
 	n, err := ReadUpTo(&buf, io.LimitReader(zeroReader{}, 10000), 1025, 10000)
 	if err != nil || n != 1025 || buf.Cap() != 1025 {
 		t.Fatalf("read %d cap %d err %v, want 1025 bytes in a 1025 byte buffer", n, buf.Cap(), err)
+	}
+}
+
+// Doubling a buffer past half of math.MaxInt, as a 32-bit build does at 1 GiB,
+// goes to the limit instead of overflowing.
+func TestDoubledCapDoesNotOverflow(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		capacity, limit int
+		want            int
+	}{
+		{"empty", 0, 1 << 20, minChunkRead},
+		{"doubles", 4 << 10, 1 << 20, 8 << 10},
+		{"stops at the limit", 600 << 10, 1 << 20, 1 << 20},
+		{"past half of MaxInt", math.MaxInt/2 + 1, math.MaxInt, math.MaxInt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := doubledCap(tc.capacity, tc.limit); got != tc.want {
+				t.Fatalf("doubledCap(%d, %d) = %d, want %d", tc.capacity, tc.limit, got, tc.want)
+			}
+		})
 	}
 }

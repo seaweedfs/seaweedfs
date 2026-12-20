@@ -52,7 +52,7 @@ func ReadUpTo(buf *bytes.Buffer, r io.Reader, limit, expect int) (int64, error) 
 				continue
 			}
 		}
-		grownCap := max(2*cap(data), minChunkRead)
+		grownCap := doubledCap(cap(data), limit)
 		if expect > len(data) {
 			grownCap = min(grownCap, expect)
 		}
@@ -68,4 +68,15 @@ func ReadUpTo(buf *bytes.Buffer, r io.Reader, limit, expect int) (int64, error) 
 		err = nil
 	}
 	return int64(len(data)), err
+}
+
+// doubledCap is twice capacity, at least minChunkRead, and at most limit,
+// without overflowing int: a buffer past half of math.MaxInt, which a 32-bit
+// build reaches at 1 GiB, would otherwise double to a negative size and grow
+// by the few bytes of each read, copying everything read so far every time.
+func doubledCap(capacity, limit int) int {
+	if capacity >= limit-capacity {
+		return limit
+	}
+	return max(2*capacity, minChunkRead)
 }
