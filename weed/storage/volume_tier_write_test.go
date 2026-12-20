@@ -49,3 +49,44 @@ func TestAttachRemoteDatFileRefusesLaterWrites(t *testing.T) {
 		require.Equal(t, tc.frozen, noWriteOrDelete, "%+v: attaching must not change whether deletes are refused", tc)
 	}
 }
+
+// markWritableBackend marks the volume writable while the remote file is being
+// opened, like a MarkVolumeWritable that reopened the index before the attach.
+type markWritableBackend struct {
+	*localDirBackend
+	v *Volume
+}
+
+func (b *markWritableBackend) NewStorageFile(key string, tierInfo *volume_server_pb.VolumeInfo) backend.BackendStorageFile {
+	b.v.noWriteLock.Lock()
+	b.v.noWriteOrDelete = false
+	b.v.noWriteCanDelete = b.v.HasRemoteFile()
+	b.v.noWriteLock.Unlock()
+	return b.localDirBackend.NewStorageFile(key, tierInfo)
+}
+
+func TestAttachRemoteDatFileRefusesWritesAfterARacingWritableMark(t *testing.T) {
+	rp, err := super_block.NewReplicaPlacementFromString("010")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 92, NeedleMapInMemory, rp, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	require.NoError(t, err)
+	defer v.Close()
+	_, _, _, err = v.writeNeedle2(newRandomNeedle(1), true, false, false)
+	require.NoError(t, err)
+
+	b := &markWritableBackend{newLocalDirBackend(t), v}
+	registerTestBackend(t, b.localDirBackend)
+	backend.BackendStorages[testBackendName] = b
+	diskFile := v.DataBackend.(*backend.DiskFile)
+	key, size, err := b.CopyFile(diskFile.File, nil, 0)
+	require.NoError(t, err)
+	bType, bId := backend.BackendNameToTypeId(testBackendName)
+	require.NoError(t, v.AttachRemoteDatFile(diskFile, &volume_server_pb.RemoteFile{
+		BackendType: bType, BackendId: bId, Key: key, FileSize: uint64(size),
+		ModifiedTime: uint64(time.Now().Unix()), Extension: ".dat",
+	}))
+
+	_, _, _, err = v.writeNeedle2(newRandomNeedle(2), true, false, false)
+	require.ErrorIs(t, err, ErrorReadOnly)
+}

@@ -139,14 +139,16 @@ func (v *Volume) loadRemoteFileLocked() error {
 	if !found {
 		return fmt.Errorf("backend storage %s not found", tierFile.BackendName())
 	}
+	v.swapDataBackendLocked(backendStorage.NewStorageFile(tierFile.Key, v.volumeInfo), true)
 	// The remote file takes no appends. Refuse them before the data-file locks
-	// are released to a waiting write; a mark that refuses deletes too stays.
+	// are released to a waiting write, and after the swap: MarkVolumeWritable
+	// clears the flag while HasRemoteFile is false. A mark that refuses deletes
+	// too stays.
 	v.noWriteLock.Lock()
 	if !v.noWriteOrDelete {
 		v.noWriteCanDelete = true
 	}
 	v.noWriteLock.Unlock()
-	v.swapDataBackendLocked(backendStorage.NewStorageFile(tierFile.Key, v.volumeInfo), true)
 	return nil
 }
 
