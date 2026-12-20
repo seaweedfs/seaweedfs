@@ -72,7 +72,19 @@ func (v *Volume) checkRewrite(n *needle.Needle, w *PendingWrite) *rewriteCheck {
 	}
 	check := &rewriteCheck{offset: nv.Offset, size: nv.Size, revision: v.SuperBlock.CompactionRevision}
 	version := v.Version()
+	// isFileUnchanged's rule: a needle with a TTL is always rewritten, so its
+	// data need not be compared; the cookie check still needs the header.
+	alwaysRewritten := v.Ttl.String() != "" || n.HasTtl()
 	v.dataFileAccessLock.RUnlock()
+
+	if alwaysRewritten {
+		header, err := n.StoredHeader(rewriteRecordReader(f), nv.Offset.ToActualOffset(), nv.Size)
+		if err != nil {
+			return nil
+		}
+		check.header = header
+		return check
+	}
 
 	chunk := rewriteCompareChunk
 	if len(n.Data) < chunk {

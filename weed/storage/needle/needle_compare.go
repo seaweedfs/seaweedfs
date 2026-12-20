@@ -29,13 +29,9 @@ func (n *Needle) CompareStored(r io.ReaderAt, offset int64, size Size, version V
 		return nil, false, ErrNotComparable
 	}
 	head := make([]byte, NeedleHeaderSize+DataSizeSize)
-	if err := readAtFull(r, head, offset); err != nil {
-		return nil, false, ErrNotComparable
-	}
-	stored = new(Needle)
-	stored.ParseNeedleHeader(head)
-	if stored.Id != n.Id || stored.Size != size {
-		return nil, false, ErrNotComparable
+	stored, err = n.readStoredHeader(r, offset, size, head)
+	if err != nil {
+		return nil, false, err
 	}
 	dataSize := util.BytesToUint32(head[NeedleHeaderSize:])
 	if uint64(dataSize)+DataSizeSize > uint64(size) || int(dataSize) != len(n.Data) {
@@ -80,6 +76,30 @@ func (n *Needle) CompareStored(r io.ReaderAt, offset int64, size Size, version V
 		checksum = crc
 	}
 	return stored, stored.Cookie == n.Cookie && checksum == n.Checksum, nil
+}
+
+// StoredHeader reads only the header (cookie, id and size) of the record of
+// the given size at offset, for a write that must be appended whatever the
+// record holds but still checks its cookie against it. It returns
+// ErrNotComparable as CompareStored does when the offset holds another record
+// or the read fails.
+func (n *Needle) StoredHeader(r io.ReaderAt, offset int64, size Size) (*Needle, error) {
+	return n.readStoredHeader(r, offset, size, make([]byte, NeedleHeaderSize))
+}
+
+// readStoredHeader reads head (the header, and the data size when head has
+// room for it) at offset and parses the header, which must be this needle's
+// record of the given size.
+func (n *Needle) readStoredHeader(r io.ReaderAt, offset int64, size Size, head []byte) (*Needle, error) {
+	if err := readAtFull(r, head, offset); err != nil {
+		return nil, ErrNotComparable
+	}
+	stored := new(Needle)
+	stored.ParseNeedleHeader(head)
+	if stored.Id != n.Id || stored.Size != size {
+		return nil, ErrNotComparable
+	}
+	return stored, nil
 }
 
 func readAtFull(r io.ReaderAt, p []byte, offset int64) error {

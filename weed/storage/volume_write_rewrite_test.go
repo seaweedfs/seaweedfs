@@ -409,3 +409,101 @@ func TestVolumeWriteKeepsOnlyTheLatestEarlierWrite(t *testing.T) {
 		t.Fatal("a write behind an upload still coming in does not wait for the latest write that entered")
 	}
 }
+
+// A needle with a TTL is always rewritten (isFileUnchanged's rule), so the
+// comparison before the locks reads only the stored header, for the cookie
+// check, not the whole record: an identical resend with a TTL, incoming or
+// from the volume, appends after one header read, and another cookie is
+// still refused.
+func TestTtlRewriteReadsOnlyTheStoredHeader(t *testing.T) {
+	ttl, err := needle.ReadTTL("1m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withTtl := func(n *needle.Needle) *needle.Needle {
+		n.Ttl = ttl
+		n.SetHasTtl()
+		return n
+	}
+	for _, tc := range []struct {
+		name      string
+		volumeTtl *needle.TTL
+		needle    func() *needle.Needle
+	}{
+		{"incoming ttl", &needle.TTL{}, func() *needle.Needle { return withTtl(filledNeedle(1, 600*1024, 'a')) }},
+		{"volume ttl", ttl, func() *needle.Needle { return filledNeedle(1, 600*1024, 'a') }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, tc.volumeTtl, 0, needle.GetCurrentVersion(), 0, 0)
+			if err != nil {
+				t.Fatalf("volume creation: %v", err)
+			}
+			t.Cleanup(func() { v.Close() })
+			if _, _, _, err := v.writeNeedle2(tc.needle(), true, false, false); err != nil {
+				t.Fatalf("first write: %v", err)
+			}
+			reads := readRewritesThrough(t, readFile)
+
+			before := datSize(t, v)
+			if _, _, unchanged, err := v.writeNeedle2(tc.needle(), true, false, false); err != nil || unchanged {
+				t.Fatalf("resend: unchanged=%v err=%v, want appended", unchanged, err)
+			}
+			if datSize(t, v) <= before {
+				t.Fatal("the resend with a TTL did not append")
+			}
+			if got := reads(); got != 1 {
+				t.Fatalf("%d reads of the stored record, want only its header", got)
+			}
+
+			stranger := tc.needle()
+			stranger.Cookie = 8
+			if _, _, _, err := v.writeNeedle2(stranger, true, false, false); err == nil || !strings.Contains(err.Error(), "mismatching cookie") {
+				t.Fatalf("wrong cookie: %v, want a cookie mismatch", err)
+			}
+			if got := reads(); got != 2 {
+				t.Fatalf("%d reads after the refused write, want one header read each", got)
+			}
+			if got := readBack(t, v, 1); len(got) != 600*1024 {
+				t.Fatalf("read %d bytes after the resend", len(got))
+			}
+		})
+	}
+}
+
+// An upload is tracked before its body is read (#14117), and may wait to enter
+// the volume behind a write of the same id. A write entering the volume waits
+// only for the writes that entered before it, never for such an upload, and
+// finds its own comparison although the upload's entry names the same needle.
+func TestWriteDoesNotWaitForAnUploadStillComingIn(t *testing.T) {
+	v := newRewriteVolume(t)
+	if _, _, _, err := v.writeNeedle2(fixedNeedle(1, "payload"), true, false, false); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	reads := readRewritesThrough(t, readFile)
+
+	resent := fixedNeedle(1, "payload")
+	upload := v.TrackPendingWrite(resent) // as the handler does, bound to the parsed needle
+	defer upload.Untrack()
+
+	type result struct {
+		unchanged bool
+		err       error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, _, unchanged, err := v.writeNeedle2(resent, true, false, false)
+		done <- result{unchanged, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil || !r.unchanged {
+			t.Fatalf("write: unchanged=%v err=%v, want unchanged", r.unchanged, r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the write waited for an upload still tracked before its body was read")
+	}
+	if got := reads(); got == 0 {
+		t.Fatal("the write did not compare itself with the stored record before the locks")
+	}
+}

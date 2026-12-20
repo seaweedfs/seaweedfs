@@ -187,6 +187,24 @@ func TestCompareStoredRefusesWhatItCannotCompare(t *testing.T) {
 		t.Fatalf("the record itself: same %v err %v", same, err)
 	}
 
+	// StoredHeader, for a write that is appended whatever the record holds,
+	// refuses the same records and reads only the header of this one.
+	headers := map[string]func() (*Needle, error){
+		"another id":    func() (*Needle, error) { return other.StoredHeader(f, int64(offset), size) },
+		"another size":  func() (*Needle, error) { return n.StoredHeader(f, int64(offset), size+1) },
+		"past the end":  func() (*Needle, error) { return n.StoredHeader(f, int64(offset)+1<<20, size) },
+		"a closed file": func() (*Needle, error) { return n.StoredHeader(closedFile(t), int64(offset), size) },
+	}
+	for name, read := range headers {
+		if header, err := read(); !errors.Is(err, ErrNotComparable) || header != nil {
+			t.Errorf("%s header: %v err %v, want ErrNotComparable", name, header, err)
+		}
+	}
+	if header, err := n.StoredHeader(f, int64(offset), size); err != nil ||
+		header.Cookie != stored.Cookie || header.Id != stored.Id || header.Size != size {
+		t.Fatalf("the record's header: %+v err %v", header, err)
+	}
+
 	// A record whose last bytes (timestamp, padding) are missing cannot be
 	// read by ReadData, so it is not the same, however its data compares.
 	if err := f.Truncate(int64(offset) + GetActualSize(size, Version3) - 1); err != nil {
