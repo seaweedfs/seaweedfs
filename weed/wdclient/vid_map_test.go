@@ -135,6 +135,9 @@ func TestHasVolumeServer(t *testing.T) {
 	if !mc.HasVolumeServer(addr("10.0.0.1:8080.18080")) {
 		t.Fatalf("regular volume server must be known by grpc-suffix address")
 	}
+	if mc.HasVolumeServer(addr("10.0.0.1:8080.22")) {
+		t.Fatalf("known volume server must not be known by another grpc port")
+	}
 	if !mc.HasVolumeServer(addr("10.0.0.2:8080")) {
 		t.Fatalf("ec-only volume server must be known")
 	}
@@ -162,5 +165,22 @@ func TestHasVolumeServer(t *testing.T) {
 	mc.InvalidateCache("11,abc")
 	if mc.HasVolumeServer(addr("10.0.0.1:8080")) {
 		t.Fatalf("server should be evicted after InvalidateCache")
+	}
+}
+
+// A volume server that comes back on another grpc port is known by the new
+// port only, and leaves no reference behind once it is gone.
+func TestHasVolumeServerFollowsGrpcPort(t *testing.T) {
+	mc := NewMasterClient(grpc.EmptyDialOption{}, "", "", "", "", "", pb.ServerDiscovery{})
+	moved := Location{Url: "10.0.0.1:8080", GrpcPort: 28080}
+
+	mc.addLocation(7, Location{Url: "10.0.0.1:8080", GrpcPort: 18080})
+	mc.addLocation(7, moved)
+	if mc.HasVolumeServer("10.0.0.1:8080.18080") || !mc.HasVolumeServer("10.0.0.1:8080.28080") {
+		t.Fatalf("server must be known by its new grpc port only: %v", mc.vidMap.serverRefCount)
+	}
+	mc.deleteLocation(7, moved)
+	if len(mc.vidMap.serverRefCount) != 0 {
+		t.Fatalf("server refcounts leaked: %v", mc.vidMap.serverRefCount)
 	}
 }
