@@ -82,8 +82,9 @@ func (c *commandVolumeTierUpload) Help() string {
 
 	With -maxDiskUsagePercent, only volumes with a local replica on a physical disk
 	used at or above that percentage are uploaded, least recently written first,
-	until each such disk is projected below 95% of the mark. Servers that do not
-	report disk bytes are skipped. Several -dir on one filesystem each report the
+	until each such disk is projected below 95% of the mark. Volumes whose upload
+	reached only some replicas are uploaded too. Servers that do not report disk
+	bytes are skipped. Several -dir on one filesystem each report the
 	whole filesystem, so more volumes may be uploaded than needed there.
 
 	Each replica keeps its own local index pointing at the same remote object,
@@ -218,7 +219,8 @@ func collectVolumeIdsForTierUpload(topologyInfo *master_pb.TopologyInfo, volumeS
 
 // filterTierUploadByDiskUsage keeps, in order, the volumes with a local replica
 // on a physical disk used at or above maxDiskUsagePercent, until uploading them
-// is projected to bring every such disk below 95% of that mark.
+// is projected to bring every such disk below 95% of that mark. Volumes already
+// on the remote tier on some replica are kept so an earlier upload finishes.
 func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []needle.VolumeId, maxDiskUsagePercent int) (selected []needle.VolumeId) {
 	type physicalDisk struct {
 		node, diskType string
@@ -226,8 +228,14 @@ func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []ne
 	}
 	bytesToFree := make(map[physicalDisk]float64)
 	replicaBytes := make(map[needle.VolumeId]map[physicalDisk]uint64)
+	unfinished := make(map[needle.VolumeId]bool)
 	eachDataNode(topologyInfo, func(dc DataCenterId, rack RackId, dn *master_pb.DataNodeInfo) {
 		for diskType, diskInfo := range dn.DiskInfos {
+			for _, v := range diskInfo.VolumeInfos {
+				if v.RemoteStorageName != "" {
+					unfinished[needle.VolumeId(v.Id)] = true
+				}
+			}
 			for _, pd := range diskInfo.SplitByPhysicalDisk() {
 				if pd.DiskTotalBytes == 0 {
 					continue
@@ -253,16 +261,13 @@ func filterTierUploadByDiskUsage(topologyInfo *master_pb.TopologyInfo, vids []ne
 	})
 
 	for _, vid := range vids {
-		if len(bytesToFree) == 0 {
-			break
-		}
 		frees := false
 		for disk := range replicaBytes[vid] {
 			if _, pressured := bytesToFree[disk]; pressured {
 				frees = true
 			}
 		}
-		if !frees {
+		if !frees && !unfinished[vid] {
 			continue
 		}
 		selected = append(selected, vid)
