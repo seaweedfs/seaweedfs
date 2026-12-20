@@ -21,17 +21,46 @@ import (
 // needle map first and reserved in the same critical section that admits it,
 // as waitForUploadSlot does for writes.
 
-type downloadReservedKey struct{}
-
-func withDownloadReserved(ctx context.Context) context.Context {
-	return context.WithValue(ctx, downloadReservedKey{}, true)
+// downloadReservation is what a reserved read holds in
+// inFlightDownloadDataSize. Only the goroutine serving the read uses it.
+type downloadReservation struct {
+	size int64
 }
 
-// isDownloadReserved reports whether the read's size is already in
-// inFlightDownloadDataSize, so GetOrHeadHandler must not count it again.
-func isDownloadReserved(ctx context.Context) bool {
-	reserved, _ := ctx.Value(downloadReservedKey{}).(bool)
-	return reserved
+type downloadReservationKey struct{}
+
+func withDownloadReservation(ctx context.Context, reservation *downloadReservation) context.Context {
+	return context.WithValue(ctx, downloadReservationKey{}, reservation)
+}
+
+// downloadReservationOf returns the reservation of a read whose size is
+// already in inFlightDownloadDataSize, so GetOrHeadHandler must not count it
+// again, or nil when the read reserved nothing.
+func downloadReservationOf(ctx context.Context) *downloadReservation {
+	reservation, _ := ctx.Value(downloadReservationKey{}).(*downloadReservation)
+	return reservation
+}
+
+// chargeReservedRead grows a reservation to size, the needle map size of the
+// record the read found. It is larger than what was reserved when the needle
+// was rewritten with the same cookie after downloadSizeToReserve looked it
+// up; the read serves the record it found, so it is counted at that size.
+func (vs *VolumeServer) chargeReservedRead(reservation *downloadReservation, size int64) {
+	if size <= reservation.size {
+		return
+	}
+	inFlight := atomic.AddInt64(&vs.inFlightDownloadDataSize, size-reservation.size)
+	reservation.size = size
+	stats.VolumeServerInFlightDownloadSize.Set(float64(inFlight))
+}
+
+// releaseReservedRead gives back what the reservation holds, once.
+func (vs *VolumeServer) releaseReservedRead(reservation *downloadReservation) {
+	if reservation.size == 0 {
+		return
+	}
+	vs.releaseDownload(reservation.size)
+	reservation.size = 0
 }
 
 // downloadSizeToReserve returns the needle size a GET will hold, when it can
