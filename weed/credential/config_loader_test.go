@@ -67,7 +67,7 @@ enabled = true
 	})
 
 	t.Run("returns error when credential.toml cannot be parsed", func(t *testing.T) {
-		writeCredentialTOML(t, "[credential.memory]\nenabled = tru\n")
+		writeCredentialTOML(t, "[credential.memory]\nenabled = [\n")
 		cm, err := NewCredentialManagerWithDefaults("")
 		if err == nil {
 			cm.Shutdown()
