@@ -72,14 +72,18 @@ func (d *DiskInfo) SplitByPhysicalDisk() []*DiskInfo {
 	for diskID := range d.MaxVolumeCountByDisk {
 		diskIDs[diskID] = struct{}{}
 	}
+	exactBytes := len(d.DiskTotalBytesByDisk) > 0
+	for diskID := range d.DiskTotalBytesByDisk {
+		diskIDs[diskID] = struct{}{}
+	}
 
 	if len(diskIDs) == 0 {
 		diskIDs[d.DiskId] = struct{}{}
 	}
 
-	// A lone disk equal to the aggregate needs no reconstruction; exactMax disks
-	// always reconstruct so they report their own max.
-	if !exactMax && len(diskIDs) == 1 {
+	// A lone disk equal to the aggregate needs no reconstruction; exactMax and
+	// exactBytes disks always reconstruct so they report their own numbers.
+	if !exactMax && !exactBytes && len(diskIDs) == 1 {
 		for diskID := range diskIDs {
 			if diskID == d.DiskId {
 				return []*DiskInfo{d}
@@ -135,7 +139,7 @@ func (d *DiskInfo) SplitByPhysicalDisk() []*DiskInfo {
 		}
 		totalBytes := uint64(share(int64(d.DiskTotalBytes), i))
 		freeBytes := uint64(share(int64(d.DiskFreeBytes), i))
-		if len(d.DiskTotalBytesByDisk) > 0 {
+		if exactBytes {
 			totalBytes = d.DiskTotalBytesByDisk[diskID]
 			freeBytes = d.DiskFreeBytesByDisk[diskID]
 		}

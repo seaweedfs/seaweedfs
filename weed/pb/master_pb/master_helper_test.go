@@ -365,3 +365,21 @@ func TestDiskInfoSplitByPhysicalDisk_reportsEachDisksOwnBytes(t *testing.T) {
 		}
 	}
 }
+
+// Two empty disks that take no volumes have neither records nor a max, only bytes.
+func TestDiskInfoSplitByPhysicalDisk_findsDisksByTheirBytes(t *testing.T) {
+	d := &DiskInfo{
+		Type:                 "hdd",
+		DiskTotalBytes:       2000,
+		DiskFreeBytes:        1010,
+		DiskTotalBytesByDisk: map[uint32]uint64{0: 1000, 1: 1000},
+		DiskFreeBytesByDisk:  map[uint32]uint64{0: 10, 1: 1000},
+	}
+	got := d.SplitByPhysicalDisk()
+	if len(got) != 2 {
+		t.Fatalf("want 2 physical disks, got %d", len(got))
+	}
+	if got[0].DiskFreeBytes != 10 || got[1].DiskFreeBytes != 1000 {
+		t.Errorf("want 10 and 1000 bytes free, got %d and %d", got[0].DiskFreeBytes, got[1].DiskFreeBytes)
+	}
+}
