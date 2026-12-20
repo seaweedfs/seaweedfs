@@ -341,6 +341,12 @@ func TestCORSHeaderMatching(t *testing.T) {
 			requestHeaders: "Authorization",
 			shouldAllow:    false,
 		},
+		{
+			name:           "no allowed headers",
+			allowedHeaders: nil,
+			requestHeaders: "Content-Type",
+			shouldAllow:    false,
+		},
 	}
 
 	for _, tc := range testCases {

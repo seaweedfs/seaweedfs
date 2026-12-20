@@ -359,11 +359,6 @@ func matchWildcard(pattern, text string) bool {
 
 // matchesHeader checks if a header is allowed
 func matchesHeader(allowedHeaders []string, header string) bool {
-	// If no headers are specified, all headers are allowed
-	if len(allowedHeaders) == 0 {
-		return true
-	}
-
 	// Header matching is case-insensitive
 	header = strings.ToLower(header)
 

@@ -329,7 +329,7 @@ func TestMatchesHeader(t *testing.T) {
 			name:           "empty allowed headers",
 			allowedHeaders: []string{},
 			header:         "Content-Type",
-			want:           true,
+			want:           false,
 		},
 		{
 			name:           "wildcard match",
