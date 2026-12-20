@@ -1472,12 +1472,16 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				return nil
 			}
 			glog.Errorf("streamFromVolumeServers: local read of %s/%s failed and remote mount unavailable: %v", bucket, object, probeErr)
-			errCode := s3err.ErrInternalError
-			if isVolumeReadRefused(probeErr) {
-				errCode = s3err.ErrRequestBytesExceed
+			// a probe cut by its own timeout has no verdict: the download goes on,
+			// and the stream below answers its outcome
+			if !errors.Is(probeErr, context.DeadlineExceeded) || ctx.Err() != nil {
+				errCode := s3err.ErrInternalError
+				if isVolumeReadRefused(probeErr) {
+					errCode = s3err.ErrRequestBytesExceed
+				}
+				s3err.WriteErrorResponse(w, r, errCode)
+				return newStreamErrorWithResponse(probeErr)
 			}
-			s3err.WriteErrorResponse(w, r, errCode)
-			return newStreamErrorWithResponse(probeErr)
 		}
 	}
 

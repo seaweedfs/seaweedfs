@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
@@ -160,5 +162,47 @@ func TestPartCopyAnswersSlowDownWhenVolumeServersRefuseTheRead(t *testing.T) {
 		require.Error(t, err)
 		err = fmt.Errorf("read chunk at offset 0 (got 0 bytes): %w", err)
 		assert.Equal(t, want, mapChunkedUploadErrorToS3Error(context.Background(), err), "volume status %d", status)
+	}
+}
+
+// The probe ahead of the remote fallback gives up before a slow or refused read
+// does. With no remote to serve the object, the read's own outcome is the answer.
+func TestRemoteMountedGetAnswersTheReadOutcomeWhenTheRemoteIsUnavailable(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	content := []byte("0123456789")
+	remote_storage.RemoteStorageClientMakers["faketest"] = &fakeStreamRemoteMaker{client: &fakeStreamRemoteClient{openErr: errors.New("remote is down")}}
+	for _, tt := range []struct {
+		name         string
+		volumeStatus int
+		delay        time.Duration
+		wantStatus   int
+		wantBody     string
+	}{
+		{"near its memory limit", http.StatusServiceUnavailable, 0, http.StatusServiceUnavailable, "<Code>SlowDown</Code>"},
+		{"a failure stays a failure", http.StatusInternalServerError, 0, http.StatusInternalServerError, "<Code>InternalError</Code>"},
+		{"slower than the probe", http.StatusOK, localReadProbeTimeout + 500*time.Millisecond, http.StatusOK, string(content)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			volume := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				time.Sleep(tt.delay)
+				w.WriteHeader(tt.volumeStatus)
+				w.Write(content)
+			}))
+			defer volume.Close()
+
+			s3a := newLocalReadFallbackServer(t, startStreamThroughFiler(t, "faketest-probe-"+strings.ReplaceAll(tt.name, " ", "-"), nil))
+			lookup := func(ctx context.Context, fileId string) ([]string, error) {
+				return []string{volume.URL + "/" + fileId}, nil
+			}
+			s3a.readerCache = filer.NewReaderCache(8, (*chunk_cache.TieredChunkCache)(nil), lookup, s3a.filerClient)
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "/mybucket/dir/obj.bin", nil)
+
+			s3a.streamFromVolumeServers(w, r, cachedEntry(content), "", "mybucket", "dir/obj.bin", "")
+
+			assert.Equal(t, tt.wantStatus, w.Code)
+			assert.Contains(t, w.Body.String(), tt.wantBody)
+		})
 	}
 }
