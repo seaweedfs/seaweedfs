@@ -380,14 +380,11 @@ func completedMultipartChunk(chunk *filer_pb.FileChunk, offset int64, sses3Info 
 		return finalChunk, nil
 	}
 
-	// IV uses the chunk's offset within its part, with no partNumber term.
-	// This mirrors the encryption side: putToFiler hardcodes partOffset=0 when
-	// it calls handleSSES3MultipartEncryption for every part, so each part's
-	// encrypted stream begins at IV = calculateIVWithOffset(baseIV, 0) = baseIV.
-	// Each chunk within that stream is then at IV =
-	// calculateIVWithOffset(baseIV, chunk.Offset_part_local). Any deviation
-	// (e.g. adding (partNumber-1)*PartOffsetMultiplier) would produce IVs that
-	// do not match the actual encryption and would corrupt decryption.
+	// Only parts written before each part got its own random IV can lack the
+	// metadata. Those were encrypted from offset 0 at the upload's base IV, so
+	// a chunk's IV is CalculateIVWithOffset(baseIV, chunk.Offset_part_local),
+	// with no partNumber term. Parts written since always carry per-chunk
+	// metadata (putToFiler's chunk loop) and return above.
 	chunkKey := s3_sse.SSES3ChunkKey(sses3Info.key, sses3Info.baseIV, chunk.GetOffset())
 	if err := s3_sse.StampChunkSSES3(finalChunk, chunkKey); err != nil {
 		return nil, fmt.Errorf("serialize SSE-S3 chunk metadata for %s: %w", chunk.GetFileIdString(), err)

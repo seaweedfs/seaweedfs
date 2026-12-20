@@ -760,8 +760,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	// NEW OPTIMIZATION: Write directly to volume servers, bypassing filer proxy
 	// This eliminates the filer proxy overhead for PUT operations
 	// Note: filePath is now passed directly instead of URL (no parsing needed)
-	// For SSE, encrypt with offset=0 for all parts
-	// Each part is encrypted independently, then decrypted using metadata during GET
+	// Each part is encrypted independently from offset 0 and decrypted from its
+	// per-chunk metadata on GET. SSE-KMS gives every part its own DEK and SSE-S3
+	// its own random IV, so no two parts share a CTR keystream.
 	partOffset := int64(0)
 
 	plaintextHash := util.NewMd5()
@@ -1036,6 +1037,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				BucketKeyEnabled:  sseKMSKey.BucketKeyEnabled,
 				IV:                sseKMSKey.IV,
 				ChunkOffset:       chunk.Offset, // Set chunk-specific offset for IV calculation
+				KeyCommitment:     sseKMSKey.KeyCommitment,
 			}
 
 			// Serialize per-chunk metadata
@@ -1047,9 +1049,12 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 			// Each chunk needs its own IV calculated from the base IV + chunk offset
 			chunkSSEKey := s3_sse.SSES3ChunkKey(sseS3Key, sseS3Key.IV, chunk.Offset)
 
-			// Serialize per-chunk metadata
+			// Only this metadata records the part's random IV, so a chunk
+			// stored without it could not be decrypted.
 			if serErr := s3_sse.StampChunkSSES3(chunk, chunkSSEKey); serErr != nil {
 				glog.Errorf("Failed to serialize SSE-S3 metadata for chunk at offset %d: %v", chunk.Offset, serErr)
+				s3a.deleteOrphanedChunks(context.Background(), chunkResult.FileChunks)
+				return "", s3err.ErrInternalError, SSEResponseMetadata{}
 			}
 		}
 	}

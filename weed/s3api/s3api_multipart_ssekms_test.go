@@ -5,11 +5,14 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
 // TestBuildMultipartSSEKMSReader_RejectsBadIVBeforeAnyFetch pins the contract
@@ -242,6 +245,44 @@ func TestBuildMultipartSSEKMSReader_SortsByOffset(t *testing.T) {
 		if gotOrder[i] != want {
 			t.Errorf("prepared chunks not in offset order: got %v, want %v", gotOrder, wantOrder)
 			break
+		}
+	}
+}
+
+// Multi-chunk reads verify each chunk against its own metadata, so every chunk
+// a PUT writes has to carry the key commitment.
+func TestPutToFilerSSEKMSChunksCarryKeyCommitment(t *testing.T) {
+	kmsKey := SetupTestKMS(t)
+	defer kmsKey.Cleanup()
+	SetRequireKeyCommitment(true)
+	t.Cleanup(func() { SetRequireKeyCommitment(false) })
+
+	filerImpl := &ambiguousPutFiler{
+		volume:  startFakeVolumeServer(t),
+		entries: map[string]*filer_pb.Entry{},
+		apply:   true,
+	}
+	s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+
+	r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+	r.Header.Set(s3_constants.AmzServerSideEncryption, s3_constants.SSEAlgorithmKMS)
+	r.Header.Set(s3_constants.AmzServerSideEncryptionAwsKmsKeyId, kmsKey.KeyID)
+	body := bytes.NewReader(make([]byte, int(s3a.uploadChunkSize())+1))
+	if _, code, _ := s3a.putToFiler(r, "/buckets/b/o", body, "b", "o", 1, 0, nil, false, ""); code != s3err.ErrNone {
+		t.Fatalf("putToFiler = %v", code)
+	}
+
+	chunks := filerImpl.entries["/buckets/b/o"].GetChunks()
+	if len(chunks) != 2 {
+		t.Fatalf("got %d chunks, want 2", len(chunks))
+	}
+	for _, chunk := range chunks {
+		key, err := DeserializeSSEKMSMetadata(chunk.GetSseMetadata())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CreateSSEKMSDecryptedReader(bytes.NewReader(nil), key); err != nil {
+			t.Errorf("chunk at offset %d: %v", chunk.GetOffset(), err)
 		}
 	}
 }

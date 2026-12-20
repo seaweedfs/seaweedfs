@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 
@@ -40,7 +41,7 @@ func MaybeDecryptReader(reader io.Reader, entry *filer_pb.Entry, lookupFileId wd
 	case filer_pb.SSEType_SSE_S3:
 		return decryptSSES3(reader, entry, lookupFileId)
 	case filer_pb.SSEType_SSE_KMS:
-		return decryptSSEKMS(reader, entry)
+		return decryptSSEKMS(reader, entry, lookupFileId)
 	case filer_pb.SSEType_SSE_C:
 		return nil, ErrSSECNotDecryptable
 	}
@@ -121,16 +122,25 @@ func DetectSSEType(entry *filer_pb.Entry) (filer_pb.SSEType, error) {
 	return filer_pb.SSEType_NONE, nil
 }
 
+// resolveSSEChunks expands chunk manifests so per-chunk SSE metadata is visible.
+func resolveSSEChunks(chunks []*filer_pb.FileChunk, lookupFileId wdclient.LookupFileIdFunctionType, sse string) ([]*filer_pb.FileChunk, error) {
+	if !filer.HasChunkManifest(chunks) {
+		return chunks, nil
+	}
+	if lookupFileId == nil {
+		return nil, fmt.Errorf("%s entry has chunk manifests but no lookup to resolve them", sse)
+	}
+	chunks, _, err := filer.ResolveChunkManifest(context.Background(), lookupFileId, chunks, 0, math.MaxInt64, nil, true)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %s chunk manifests: %w", sse, err)
+	}
+	return chunks, nil
+}
+
 func decryptSSES3(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient.LookupFileIdFunctionType) (io.Reader, error) {
-	chunks := entry.GetChunks()
-	if filer.HasChunkManifest(chunks) {
-		if lookupFileId == nil {
-			return nil, fmt.Errorf("SSE-S3 entry has chunk manifests but no lookup to resolve them")
-		}
-		var err error
-		if chunks, _, err = filer.ResolveChunkManifest(context.Background(), lookupFileId, chunks, 0, math.MaxInt64, nil, true); err != nil {
-			return nil, fmt.Errorf("resolve SSE-S3 chunk manifests: %w", err)
-		}
+	chunks, err := resolveSSEChunks(entry.GetChunks(), lookupFileId, "SSE-S3")
+	if err != nil {
+		return nil, err
 	}
 	tracked := len(entry.Extended[s3_constants.MountSSES3LayoutKey]) > 0
 	sses3Chunks := 0
@@ -142,7 +152,14 @@ func decryptSSES3(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient
 		}
 	}
 	if sses3Chunks > 1 {
-		return decryptSSES3Chunks(reader, chunks)
+		keyManager := GetSSES3KeyManager()
+		return decryptSSEChunks(reader, chunks, filer_pb.SSEType_SSE_S3, "SSE-S3", func(part io.Reader, chunk *filer_pb.FileChunk) (io.Reader, error) {
+			key, err := DeserializeSSES3Metadata(chunk.GetSseMetadata(), keyManager)
+			if err != nil {
+				return nil, err
+			}
+			return CreateSSES3DecryptedReader(part, key, key.IV)
+		})
 	}
 
 	if entry.Extended == nil {
@@ -180,42 +197,105 @@ func (r *sseChunkReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// lazyKMSChunkReader starts decrypting a chunk when the copy reaches it, so an
+// SSE-KMS object asks KMS for one data key at a time, as GET does.
+type lazyKMSChunkReader struct {
+	part   io.Reader
+	key    *SSEKMSKey
+	fileId string
+	r      io.Reader
+}
+
+func (l *lazyKMSChunkReader) Read(p []byte) (int, error) {
+	if l.r == nil {
+		r, err := CreateSSEKMSDecryptedReader(l.part, l.key)
+		if err != nil {
+			return 0, fmt.Errorf("decrypt SSE-KMS chunk %s: %w", l.fileId, err)
+		}
+		l.r = r
+	}
+	return l.r.Read(p)
+}
+
 // Multipart parts and mount range writes each start their own encryption
 // stream, so every chunk is decrypted with its own key and IV, as on GET.
-func decryptSSES3Chunks(reader io.Reader, chunks []*filer_pb.FileChunk) (io.Reader, error) {
+// Chunk metadata is checked before any data is read.
+func decryptSSEChunks(reader io.Reader, chunks []*filer_pb.FileChunk, sseType filer_pb.SSEType, sse string, wrap func(part io.Reader, chunk *filer_pb.FileChunk) (io.Reader, error)) (io.Reader, error) {
 	chunks = slices.SortedFunc(slices.Values(chunks), func(a, b *filer_pb.FileChunk) int {
 		return cmp.Compare(a.GetOffset(), b.GetOffset())
 	})
-	keyManager := GetSSES3KeyManager()
 	readers := make([]io.Reader, 0, len(chunks))
 	var offset int64
 	for _, chunk := range chunks {
 		if chunk.GetOffset() != offset {
-			return nil, fmt.Errorf("SSE-S3 chunk %s at offset %d, expected %d", chunk.GetFileIdString(), chunk.GetOffset(), offset)
+			return nil, fmt.Errorf("%s chunk %s at offset %d, expected %d", sse, chunk.GetFileIdString(), chunk.GetOffset(), offset)
 		}
 		offset += int64(chunk.GetSize())
 		part := &sseChunkReader{io.LimitedReader{R: reader, N: int64(chunk.GetSize())}}
-		if chunk.GetSseType() != filer_pb.SSEType_SSE_S3 {
+		if chunk.GetSseType() != sseType {
 			readers = append(readers, part)
 			continue
 		}
 		if len(chunk.GetSseMetadata()) == 0 {
-			return nil, fmt.Errorf("SSE-S3 chunk %s missing per-chunk metadata", chunk.GetFileIdString())
+			return nil, fmt.Errorf("%s chunk %s missing per-chunk metadata", sse, chunk.GetFileIdString())
 		}
-		key, err := DeserializeSSES3Metadata(chunk.GetSseMetadata(), keyManager)
+		decrypted, err := wrap(part, chunk)
 		if err != nil {
-			return nil, fmt.Errorf("deserialize SSE-S3 metadata for chunk %s: %w", chunk.GetFileIdString(), err)
-		}
-		decrypted, err := CreateSSES3DecryptedReader(part, key, key.IV)
-		if err != nil {
-			return nil, fmt.Errorf("decrypt SSE-S3 chunk %s: %w", chunk.GetFileIdString(), err)
+			return nil, fmt.Errorf("decrypt %s chunk %s: %w", sse, chunk.GetFileIdString(), err)
 		}
 		readers = append(readers, decrypted)
 	}
 	return io.MultiReader(readers...), nil
 }
 
-func decryptSSEKMS(reader io.Reader, entry *filer_pb.Entry) (io.Reader, error) {
+// sameSSEKMSStream reports whether a and b describe the same SSE-KMS key and
+// base IV, so an entry-level key commitment covers the chunk's stream.
+func sameSSEKMSStream(a, b *SSEKMSKey) bool {
+	return a.KeyID == b.KeyID &&
+		bytes.Equal(a.EncryptedDataKey, b.EncryptedDataKey) &&
+		bytes.Equal(a.IV, b.IV) &&
+		maps.Equal(a.EncryptionContext, b.EncryptionContext)
+}
+
+// decryptSSEKMS decrypts an SSE-KMS object. Every multipart part has its own
+// data key and the entry keeps only the first part's, so an object with more
+// than one keyed chunk is decrypted chunk by chunk. Each chunk's metadata
+// holds its stream's base IV and its offset in that stream, which
+// CreateSSEKMSDecryptedReader applies, as decryptSSEKMSChunkView does on GET.
+func decryptSSEKMS(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclient.LookupFileIdFunctionType) (io.Reader, error) {
+	chunks, err := resolveSSEChunks(entry.GetChunks(), lookupFileId, "SSE-KMS")
+	if err != nil {
+		return nil, err
+	}
+	ssekmsChunks := 0
+	for _, chunk := range chunks {
+		if chunk.GetSseType() == filer_pb.SSEType_SSE_KMS && len(chunk.GetSseMetadata()) > 0 {
+			ssekmsChunks++
+		}
+	}
+	if ssekmsChunks > 1 {
+		var entryKey *SSEKMSKey
+		if kmsMetadata := entry.Extended[s3_constants.SeaweedFSSSEKMSKey]; len(kmsMetadata) > 0 {
+			if k, err := DeserializeSSEKMSMetadata(kmsMetadata); err == nil && len(k.KeyCommitment) > 0 {
+				entryKey = k
+			}
+		}
+		return decryptSSEChunks(reader, chunks, filer_pb.SSEType_SSE_KMS, "SSE-KMS", func(part io.Reader, chunk *filer_pb.FileChunk) (io.Reader, error) {
+			key, err := DeserializeSSEKMSMetadata(chunk.GetSseMetadata())
+			if err != nil {
+				return nil, err
+			}
+			if err := ValidateIV(key.IV, "SSE-KMS chunk IV"); err != nil {
+				return nil, err
+			}
+			// Existing single-part PUTs stored KeyCommitment only on the entry.
+			if len(key.KeyCommitment) == 0 && entryKey != nil && sameSSEKMSStream(key, entryKey) {
+				key.KeyCommitment = entryKey.KeyCommitment
+			}
+			return &lazyKMSChunkReader{part: part, key: key, fileId: chunk.GetFileIdString()}, nil
+		})
+	}
+
 	if entry.Extended == nil {
 		return nil, fmt.Errorf("SSE-KMS encrypted entry has no extended metadata")
 	}
