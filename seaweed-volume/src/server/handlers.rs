@@ -3616,10 +3616,8 @@ pub async fn post_handler(
             v.check_writable()?;
             match &pending {
                 Some(p) if p.is_cancelled() => Err(crate::storage::volume::VolumeError::Deleted),
-                Some(p) if !v.tracks_pending_write(p) => {
-                    Err(crate::storage::volume::VolumeError::NotFound)
-                }
-                _ => Ok(()),
+                Some(p) if v.tracks_pending_write(p) => Ok(()),
+                _ => Err(crate::storage::volume::VolumeError::NotFound),
             }
         })
         .err()
@@ -3795,7 +3793,9 @@ pub async fn post_handler(
 }
 
 /// Durable uploads use the batching worker unless the server is stopping.
-/// Only an inner error proves refusal before append.
+/// Only an inner error proves refusal before append. `pending` is None when no
+/// volume was mounted as the upload came in: a delete reaching one mounted
+/// since could not cancel it.
 async fn write_upload_needle(
     state: &Arc<VolumeServerState>,
     vid: VolumeId,
@@ -3806,9 +3806,12 @@ async fn write_upload_needle(
     Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
     crate::storage::volume::VolumeError,
 > {
+    let Some(pending) = pending else {
+        return Ok(Err(crate::storage::volume::VolumeError::NotFound));
+    };
     let queued = fsync && !*state.is_stopping.read().unwrap();
     if queued && let Some(wq) = state.write_queue.get() {
-        return wq.submit(vid, n, fsync, pending).await.map(Ok);
+        return wq.submit(vid, n, fsync, Some(pending)).await.map(Ok);
     }
     let vol = {
         let store = state.store.read().unwrap();
@@ -3818,7 +3821,6 @@ async fn write_upload_needle(
         Ok(vol) => vol,
         Err(refused) => return Ok(Err(refused)),
     };
-    let pending = pending.unwrap_or_else(|| vol.track_pending_write(&n));
     // A delete reaching a remounted volume cannot cancel a write tracked on
     // the old one.
     if !vol.tracks_pending_write(&pending) {
@@ -7428,6 +7430,24 @@ pub(crate) mod tests {
         assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 0);
     }
 
+    /// write_upload_needle for a write tracked on volume 1, as post_handler
+    /// tracks it.
+    async fn write_tracked_needle(
+        state: &Arc<VolumeServerState>,
+        n: Needle,
+        fsync: bool,
+    ) -> Result<
+        Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
+        crate::storage::volume::VolumeError,
+    > {
+        let pending = {
+            let store = state.store.read().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            vol.track_pending_write(&n)
+        };
+        write_upload_needle(state, VolumeId(1), n, fsync, Some(pending)).await
+    }
+
     /// Starts an upload whose body has been sent but not ended. The first
     /// channel fires once the handler has read the data; dropping the second
     /// ends the body.
@@ -7468,14 +7488,18 @@ pub(crate) mod tests {
         use std::time::{Duration, Instant};
 
         let id = 0x6e7a_0c08u64;
-        for (name, fsync, no_budget, remount, del_cookie, status) in [
-            ("reading the body", false, false, false, TEST_COOKIE, 500),
-            ("durable write", true, false, false, TEST_COOKIE, 500),
-            ("waiting for budget", false, true, false, TEST_COOKIE, 500),
-            ("volume remounted", false, false, true, TEST_COOKIE, 500),
-            ("durable, remounted", true, false, true, TEST_COOKIE, 500),
-            ("other cookie", false, false, false, TEST_COOKIE + 1, 201),
+        for (name, fsync, no_budget, del_cookie, status) in [
+            ("reading the body", false, false, TEST_COOKIE, 500),
+            ("durable write", true, false, TEST_COOKIE, 500),
+            ("waiting for budget", false, true, TEST_COOKIE, 500),
+            ("volume remounted", false, false, TEST_COOKIE, 500),
+            ("durable, remounted", true, false, TEST_COOKIE, 500),
+            ("volume mounted late", false, false, TEST_COOKIE, 500),
+            ("durable, mounted late", true, false, TEST_COOKIE, 500),
+            ("other cookie", false, false, TEST_COOKIE + 1, 201),
         ] {
+            let mounted_late = name.ends_with("mounted late");
+            let remount = mounted_late || name.ends_with("remounted");
             let tmp = tempfile::TempDir::new().unwrap();
             let mut state = volume_test_state(&tmp);
             if no_budget {
@@ -7500,6 +7524,13 @@ pub(crate) mod tests {
             };
             let path = format!("/1,{id:x}{TEST_COOKIE:08x}?fsync={fsync}");
 
+            let unmount = || {
+                let mut store = state.store.write().unwrap();
+                assert!(store.unmount_volume(VolumeId(1)).unwrap());
+            };
+            if mounted_late {
+                unmount();
+            }
             let (read, release, upload) = start_held_upload(&state, path.clone());
             if no_budget {
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -7511,8 +7542,10 @@ pub(crate) mod tests {
                 read.await.unwrap();
             }
             if remount {
+                if !mounted_late {
+                    unmount();
+                }
                 let mut store = state.store.write().unwrap();
-                assert!(store.unmount_volume(VolumeId(1)).unwrap());
                 store.mount_volume_by_id(VolumeId(1), None).unwrap();
             }
             let delete = format!("/1,{id:x}{del_cookie:08x}?type=replicate");
@@ -11011,7 +11044,7 @@ Content-Encoding: gzip\r\n\r\n"
             n.checksum = CRC::new(&n.data);
             let write = tokio::spawn({
                 let state = state.clone();
-                async move { write_upload_needle(&state, VolumeId(1), n, fsync, None).await }
+                async move { write_tracked_needle(&state, n, fsync).await }
             });
             let deadline = Instant::now() + Duration::from_secs(10);
             while vol.pending_writes_for_test(NeedleId(id)) == 0 {
@@ -11083,20 +11116,20 @@ Content-Encoding: gzip\r\n\r\n"
             n
         };
 
-        write_upload_needle(&state, VolumeId(1), needle(0x6e7a_0b01), true, None)
+        write_tracked_needle(&state, needle(0x6e7a_0b01), true)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(queue.submits_for_test(), 1);
 
-        write_upload_needle(&state, VolumeId(1), needle(0x6e7a_0b02), false, None)
+        write_tracked_needle(&state, needle(0x6e7a_0b02), false)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(queue.submits_for_test(), 1);
 
         *state.is_stopping.write().unwrap() = true;
-        write_upload_needle(&state, VolumeId(1), needle(0x6e7a_0b03), true, None)
+        write_tracked_needle(&state, needle(0x6e7a_0b03), true)
             .await
             .unwrap()
             .unwrap();
