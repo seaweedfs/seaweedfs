@@ -740,6 +740,7 @@ func TestPutToFilerAmbiguousCreateKeepsChunks(t *testing.T) {
 	if etag == "" {
 		t.Fatal("expected an etag")
 	}
+	s3a.orphanCleanups.Wait()
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks under a live entry were deleted: %v", deleted)
 	}
@@ -767,6 +768,7 @@ func TestPutToFilerPostCommitErrorKeepsChunks(t *testing.T) {
 	if etag == "" {
 		t.Fatal("expected an etag")
 	}
+	s3a.orphanCleanups.Wait()
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks under a live entry were deleted: %v", deleted)
 	}
@@ -798,6 +800,7 @@ func TestPutToFilerPostCommitErrorOnFailoverFilerKeepsChunks(t *testing.T) {
 	if etag == "" {
 		t.Fatal("expected an etag")
 	}
+	s3a.orphanCleanups.Wait()
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks under a live entry were deleted: %v", deleted)
 	}
@@ -818,6 +821,7 @@ func TestPutToFilerConfirmedFailureDeletesOrphans(t *testing.T) {
 	if code == s3err.ErrNone {
 		t.Fatal("expected an error when the entry was not created")
 	}
+	s3a.orphanCleanups.Wait()
 	if deleted := volume.deleted(); len(deleted) == 0 {
 		t.Fatal("orphaned chunks were not deleted")
 	}
@@ -844,6 +848,7 @@ func TestPutToFilerAmbiguousCreateWithStaleEntryKeepsChunks(t *testing.T) {
 	if code == s3err.ErrNone {
 		t.Fatal("expected an error when the create outcome is unknown")
 	}
+	s3a.orphanCleanups.Wait()
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks were deleted while the create outcome was unverifiable: %v", deleted)
 	}
@@ -869,6 +874,7 @@ func TestPutToFilerUnverifiableCreateKeepsChunks(t *testing.T) {
 	if code == s3err.ErrNone {
 		t.Fatal("expected an error when the create outcome is unknown")
 	}
+	s3a.orphanCleanups.Wait()
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks were deleted while the create outcome was unverifiable: %v", deleted)
 	}
@@ -906,6 +912,7 @@ func TestPutToFilerRoutedAmbiguousKeepsNewerWrite(t *testing.T) {
 	if got := filerImpl.entries["/buckets/b/o"]; got == nil || len(got.Chunks) == 0 || got.Chunks[0].FileId != newer.Chunks[0].FileId {
 		t.Fatalf("the newer write's entry was clobbered: %+v", got)
 	}
+	s3a.orphanCleanups.Wait()
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks were deleted during recovery: %v", deleted)
 	}
@@ -1092,6 +1099,7 @@ func TestPutToFilerRecoveryCreateNotReplayed(t *testing.T) {
 	if got := filerA.entries["/buckets/b/o"]; got == nil || len(got.Chunks) != 1 {
 		t.Fatalf("the committed entry is missing on the owner: %+v", got)
 	}
+	s3a.orphanCleanups.Wait()
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks under a live entry were deleted: %v", deleted)
 	}
@@ -1166,6 +1174,7 @@ func TestPutToFilerRoutedRecoveryOwnerDownIsUncertain(t *testing.T) {
 	if filerB.stores != 0 || len(filerB.conds) != 0 {
 		t.Fatalf("the conditional create failed over to another filer: stores=%d conds=%d", filerB.stores, len(filerB.conds))
 	}
+	s3a.orphanCleanups.Wait()
 	if deleted := volume.deleted(); len(deleted) != 0 {
 		t.Fatalf("chunks of a recovery create that may have committed were deleted: %v", deleted)
 	}
@@ -1271,6 +1280,7 @@ func TestPutToFilerRoutedNameTooLong(t *testing.T) {
 			if filerImpl.txnCount != 1 || filerImpl.stores != 0 {
 				t.Fatalf("refused PUT was retried: %d transactions, %d creates", filerImpl.txnCount, filerImpl.stores)
 			}
+			s3a.orphanCleanups.Wait()
 			if body != "" && len(volume.deleted()) == 0 {
 				t.Fatal("the refused PUT's chunks were not deleted")
 			}
@@ -1711,6 +1721,53 @@ func TestPutToFilerAnswersBeforeOrphanCleanup(t *testing.T) {
 	volume.mu.Unlock()
 	if deleted := volume.deleted(); len(landed) != 1 || len(deleted) != 1 || deleted[0] != landed[0] {
 		t.Fatalf("orphan cleanup deleted %v, want only the chunk that landed, %v", deleted, landed)
+	}
+}
+
+// A body that fails its digest, and a create the filer refused, leave chunks
+// behind too, and answer without waiting for them.
+func TestPutToFilerRefusedWriteAnswersBeforeOrphanCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		md5       string
+		createErr error
+	}{
+		{name: "digest mismatch", md5: "1B2M2Y8AsgTpgAmY7PhCfg=="},
+		{name: "create refused", createErr: status.Error(codes.Internal, "store is down")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			volume := startFakeVolumeServer(t)
+			release := make(chan struct{})
+			volume.mu.Lock()
+			volume.holdBatchDelete = release
+			volume.mu.Unlock()
+			filerImpl := &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}, createErr: tc.createErr}
+			s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
+
+			r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
+			if tc.md5 != "" {
+				r.Header.Set("Content-Md5", tc.md5)
+			}
+			done := make(chan s3err.ErrorCode, 1)
+			go func() {
+				_, code, _ := s3a.putToFiler(r, "/buckets/b/o", strings.NewReader("hello world"), "b", "o", 1, 0, nil, false, "")
+				done <- code
+			}()
+			select {
+			case code := <-done:
+				if code == s3err.ErrNone {
+					t.Fatal("the refused write was reported as stored")
+				}
+			case <-time.After(10 * time.Second):
+				close(release)
+				t.Fatal("the answer waited for the orphaned chunks to be deleted")
+			}
+			close(release)
+			s3a.orphanCleanups.Wait()
+			if deleted := volume.deleted(); len(deleted) != 1 {
+				t.Fatalf("orphan cleanup deleted %v, want the one chunk that landed", deleted)
+			}
+		})
 	}
 }
 
