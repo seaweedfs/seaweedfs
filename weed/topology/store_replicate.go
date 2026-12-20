@@ -163,7 +163,10 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 			inFlightGauge.Inc()
 			defer inFlightGauge.Dec()
 
+			var forwards sync.WaitGroup
+			forwards.Add(replicaCount)
 			remoteErr = DistributedOperation(ctx, remoteLocations, func(ctx context.Context, location operation.Location) error {
+				defer forwards.Done()
 				u := url.URL{
 					Scheme: "http",
 					Host:   location.Url,
@@ -219,6 +222,10 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 				}
 				return uploadErr
 			})
+			// The first failure cancels the other forwards without waiting for
+			// them, and each sends n.Data, which the caller reuses after the
+			// write, until it returns.
+			forwards.Wait()
 			stats.VolumeServerRequestHistogram.WithLabelValues(stats.WriteToReplicas).Observe(time.Since(start).Seconds())
 			if remoteErr != nil {
 				stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorWriteToReplicas).Inc()
