@@ -366,3 +366,29 @@ func TestDownloadOverBudgetWithNoWaitIsRefusedAtOnce(t *testing.T) {
 	}
 	require.Equal(t, http.StatusTooManyRequests, second.Code)
 }
+
+// With read JWTs required, a request without one is answered 401 before it
+// is admitted: a full download budget must not answer it 429 and so tell it
+// that the needle exists.
+func TestDownloadWithoutReadJwtIsRefusedBeforeAdmission(t *testing.T) {
+	vs, needleSize := downloadReserveServer(t, 0, 0)
+	vs.concurrentDownloadLimit = needleSize
+	const readKey = "read-signing-key"
+	vs.guard = security.NewGuard(nil, "", 0, readKey, 60, "", "")
+	atomic.StoreInt64(&vs.inFlightDownloadDataSize, needleSize)
+
+	for _, path := range []string{"/1,0100001234", "/1,0200001234"} {
+		w := httptest.NewRecorder()
+		vs.handleGetRequest(w, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusUnauthorized, w.Code, path)
+	}
+
+	// With a valid read JWT the read is admitted as before, and refused for
+	// the full budget.
+	r := httptest.NewRequest(http.MethodGet, "/1,0100001234", nil)
+	r.Header.Set("Authorization", "Bearer "+string(security.GenJwtForVolumeServer(security.SigningKey(readKey), 60, "1,0100001234")))
+	w := httptest.NewRecorder()
+	vs.handleGetRequest(w, r)
+	require.Equal(t, http.StatusTooManyRequests, w.Code)
+	require.Equal(t, needleSize, atomic.LoadInt64(&vs.inFlightDownloadDataSize))
+}
