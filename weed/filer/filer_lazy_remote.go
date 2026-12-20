@@ -146,7 +146,7 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 		// Exclusive: an entry another filer stored during the remote stat is
 		// newer than this import, which would replace it and drop its chunks.
 		saveErr := f.CreateEntry(persistCtx, entry, nil, true, false, nil, false, f.MaxFilenameLength)
-		if errors.Is(saveErr, filer_pb.ErrEntryAlreadyExists) {
+		if errors.Is(saveErr, filer_pb.ErrEntryAlreadyExists) || errors.Is(saveErr, filer_pb.ErrLockNotHeld) {
 			stored, findErr := f.FindEntry(persistCtx, p)
 			if errors.Is(findErr, filer_pb.ErrNotFound) {
 				return lazyFetchResult{}, nil // deleted again since

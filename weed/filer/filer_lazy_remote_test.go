@@ -453,6 +453,14 @@ func (c *writeDuringStatClient) StatFile(*remote_pb.RemoteStorageLocation) (*fil
 // An entry another filer stored while the remote was asked is newer than the
 // import: it stays, with its chunks, and answers the lookup.
 func TestMaybeLazyFetchFromRemote_KeepsEntryWrittenDuringStat(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { keepsEntryWrittenDuringStat(t, nil) })
+	t.Run("lock marked", func(t *testing.T) {
+		keepsEntryWrittenDuringStat(t, map[string][]byte{filer_pb.ExtLockRequiredKey: []byte("lock")})
+	})
+}
+
+func keepsEntryWrittenDuringStat(t *testing.T, extended map[string][]byte) {
+	t.Helper()
 	client := &writeDuringStatClient{stubRemoteClient: stubRemoteClient{
 		statResult: &filer_pb.RemoteEntry{RemoteMtime: 1700000000, RemoteSize: 1234},
 	}}
@@ -465,6 +473,7 @@ func TestMaybeLazyFetchFromRemote_KeepsEntryWrittenDuringStat(t *testing.T) {
 		defer store.mu.Unlock()
 		store.entries[path] = &Entry{
 			FullPath: path,
+			Extended: extended,
 			Attr:     Attr{Mtime: time.Unix(1800000000, 0), Crtime: time.Unix(1800000000, 0), Mode: 0644, FileSize: 5},
 			Chunks:   []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 5}},
 		}
@@ -508,7 +517,7 @@ func TestMaybeLazyFetchFromRemote_LostImportIsNoAnswer(t *testing.T) {
 	const path = util.FullPath("/buckets/mybucket/file.txt")
 	storeDown := errors.New("store down")
 	for name, tc := range map[string]struct{ then, want error }{
-		"deleted again": {then: filer_pb.ErrNotFound},
+		"deleted again": {then: filer_pb.ErrNotFound, want: filer_pb.ErrNotFound},
 		"store fails":   {then: storeDown, want: storeDown},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -522,7 +531,7 @@ func TestMaybeLazyFetchFromRemote_LostImportIsNoAnswer(t *testing.T) {
 			f.Store = NewFilerStoreWrapper(store)
 			client.write = func() { store.armed = true }
 
-			entry, err := f.maybeLazyFetchFromRemote(context.Background(), path)
+			entry, err := f.FindEntry(context.Background(), path)
 			assert.ErrorIs(t, err, tc.want)
 			assert.Nil(t, entry)
 		})
