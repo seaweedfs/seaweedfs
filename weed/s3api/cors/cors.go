@@ -170,17 +170,12 @@ func EvaluateRequest(config *CORSConfiguration, corsReq *CORSRequest) (*CORSResp
 	}
 
 	// Find the first rule that matches the request
-	var fallbackPreflight *CORSResponse
 	for _, rule := range config.CORSRules {
 		if matchesOrigin(rule.AllowedOrigins, corsReq.Origin) {
 			// For preflight requests, check method and requested headers before selecting a rule
 			if corsReq.IsPreflightRequest {
-				resp, allowed := buildPreflightResponse(&rule, corsReq)
-				if allowed {
+				if resp, allowed := buildPreflightResponse(&rule, corsReq); allowed {
 					return resp, nil
-				}
-				if fallbackPreflight == nil {
-					fallbackPreflight = resp
 				}
 			} else {
 				// For actual requests, check method
@@ -189,10 +184,6 @@ func EvaluateRequest(config *CORSConfiguration, corsReq *CORSRequest) (*CORSResp
 				}
 			}
 		}
-	}
-
-	if fallbackPreflight != nil {
-		return fallbackPreflight, nil
 	}
 
 	return nil, fmt.Errorf("no matching CORS rule found")

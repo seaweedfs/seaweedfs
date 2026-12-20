@@ -468,11 +468,8 @@ func TestEvaluateRequest(t *testing.T) {
 				AccessControlRequestMethod:  "POST",
 				AccessControlRequestHeaders: []string{"Authorization"},
 			},
-			want: &CORSResponse{
-				AllowOrigin: "http://example.com",
-				// No AllowMethods, AllowHeaders, or AllowCredentials because the requested header is forbidden
-			},
-			wantErr: false,
+			want:    nil,
+			wantErr: true,
 		},
 		{
 			name:   "preflight request falls through to later rule matching method",

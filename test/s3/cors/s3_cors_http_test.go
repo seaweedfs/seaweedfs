@@ -388,11 +388,8 @@ func TestCORSHeaderMatching(t *testing.T) {
 					assert.Contains(t, allowedHeaders, header, "Should allow header: %s", header)
 				}
 			} else {
-				// Even if headers are not allowed, the origin should still be in the response
-				// but the headers should not be echoed back
-				assert.Equal(t, "https://example.com", resp.Header.Get("Access-Control-Allow-Origin"), "Should have correct Allow-Origin header")
-				allowedHeaders := resp.Header.Get("Access-Control-Allow-Headers")
-				assert.NotContains(t, allowedHeaders, "Authorization", "Should not allow Authorization header")
+				assert.Equal(t, http.StatusForbidden, resp.StatusCode, "Should reject the preflight")
+				assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"), "Should not have Allow-Origin header")
 			}
 		})
 	}
@@ -483,11 +480,8 @@ func TestCORSMethodMatching(t *testing.T) {
 				assert.Equal(t, "https://example.com", resp.Header.Get("Access-Control-Allow-Origin"), "Should have correct Allow-Origin header")
 				assert.Contains(t, resp.Header.Get("Access-Control-Allow-Methods"), tc.method, "Should allow method: %s", tc.method)
 			} else {
-				// Even if method is not allowed, the origin should still be in the response
-				// but the method should not be in the allowed methods
-				assert.Equal(t, "https://example.com", resp.Header.Get("Access-Control-Allow-Origin"), "Should have correct Allow-Origin header")
-				allowedMethods := resp.Header.Get("Access-Control-Allow-Methods")
-				assert.NotContains(t, allowedMethods, tc.method, "Should not allow method: %s", tc.method)
+				assert.Equal(t, http.StatusForbidden, resp.StatusCode, "Should reject method: %s", tc.method)
+				assert.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"), "Should not have Allow-Origin header")
 			}
 		})
 	}
@@ -515,6 +509,12 @@ func TestCORSMultipleRulesMatching(t *testing.T) {
 				AllowedOrigins: []string{"https://api.example.com"},
 				ExposeHeaders:  []string{"Content-Length"},
 				MaxAgeSeconds:  aws.Int32(7200),
+			},
+			{
+				AllowedHeaders: []string{"Content-Type"},
+				AllowedMethods: []string{"PUT"},
+				AllowedOrigins: []string{"*"},
+				MaxAgeSeconds:  aws.Int32(600),
 			},
 		},
 	}
@@ -563,6 +563,22 @@ func TestCORSMultipleRulesMatching(t *testing.T) {
 	assert.Contains(t, resp2.Header.Get("Access-Control-Allow-Methods"), "POST", "Should allow POST method")
 	assert.Contains(t, resp2.Header.Get("Access-Control-Allow-Headers"), "Authorization", "Should allow Authorization header")
 	assert.Equal(t, "7200", resp2.Header.Get("Access-Control-Max-Age"), "Should have second rule's max age")
+
+	// The first rule matches this origin but not PUT, so the third rule answers
+	req3, err := http.NewRequest("OPTIONS", fmt.Sprintf("%s/%s/test-object", getDefaultConfig().Endpoint, bucketName), nil)
+	require.NoError(t, err, "Should be able to create OPTIONS request")
+
+	req3.Header.Set("Origin", "https://example.com")
+	req3.Header.Set("Access-Control-Request-Method", "PUT")
+	req3.Header.Set("Access-Control-Request-Headers", "Content-Type")
+
+	resp3, err := httpClient.Do(req3)
+	require.NoError(t, err, "Should be able to send OPTIONS request")
+	defer resp3.Body.Close()
+
+	assert.Equal(t, http.StatusOK, resp3.StatusCode, "Should allow the preflight")
+	assert.Equal(t, "PUT", resp3.Header.Get("Access-Control-Allow-Methods"), "Should have third rule's methods")
+	assert.Equal(t, "600", resp3.Header.Get("Access-Control-Max-Age"), "Should have third rule's max age")
 }
 
 // TestServiceLevelCORS tests that service-level endpoints (like /status) get proper CORS headers
