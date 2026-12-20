@@ -2064,6 +2064,34 @@ struct TrackedWrite {
     /// that entered are waited for, since an upload still coming in may itself
     /// be about to wait for this one.
     entered: AtomicBool,
+    /// The write of the same id this one still has to wait for: the latest
+    /// that had entered when this one did, and None once the wait is over.
+    /// Each write waits for its predecessor before it returns, so the chain
+    /// orders every write of the id while each holds one link, however many
+    /// are queued. A write that returns before its wait is over (an upload
+    /// whose client went away) leaves its link here, and its successor
+    /// waits for that write instead, as it would have. Mirrors Go's
+    /// PendingWrite.earlier, whose writes cannot leave mid-wait.
+    waits_for: Mutex<Option<Arc<TrackedWrite>>>,
+}
+
+impl PendingWrites {
+    /// Sets `flag` as the latest write of its id to enter the volume and
+    /// links it to the one that entered before it. `writes` keeps the writes
+    /// that entered in the order they did, after the uploads still coming in
+    /// that were tracked before them.
+    fn enter(writes: &mut Vec<Arc<TrackedWrite>>, flag: &Arc<TrackedWrite>) {
+        if let Some(at) = writes.iter().position(|w| Arc::ptr_eq(w, flag)) {
+            writes.remove(at);
+        }
+        *flag.waits_for.lock().unwrap() = writes
+            .iter()
+            .rev()
+            .find(|w| w.entered.load(Ordering::Acquire))
+            .cloned();
+        flag.entered.store(true, Ordering::Release);
+        writes.push(flag.clone());
+    }
 }
 
 /// A write that has not returned yet, an upload from before its body is read.
@@ -2074,8 +2102,6 @@ pub struct PendingWrite {
     writes: Arc<PendingWrites>,
     id: NeedleId,
     flag: Arc<TrackedWrite>,
-    /// The writes of the same id that were pending when this one entered.
-    earlier: Vec<tokio::sync::watch::Receiver<bool>>,
     /// What the write learned, before the volume locks, about the record of
     /// its id it replaces; see `Volume::check_rewrite`.
     rewrite: Option<RewriteCheck>,
@@ -2083,20 +2109,13 @@ pub struct PendingWrite {
 
 impl PendingWrite {
     /// Marks an upload tracked before its body was read as entering the
-    /// volume, and takes as earlier writes those of its id that had entered.
+    /// volume, behind the latest write of its id that had entered.
     fn enter(&mut self) {
         if self.flag.entered.load(Ordering::Acquire) {
             return;
         }
-        let by_id = self.writes.0.lock().unwrap();
-        if let Some(writes) = by_id.get(&self.id) {
-            self.earlier = writes
-                .iter()
-                .filter(|w| !Arc::ptr_eq(w, &self.flag) && w.entered.load(Ordering::Acquire))
-                .map(|w| w.returned.subscribe())
-                .collect();
-        }
-        self.flag.entered.store(true, Ordering::Release);
+        let mut by_id = self.writes.0.lock().unwrap();
+        PendingWrites::enter(by_id.entry(self.id).or_default(), &self.flag);
     }
 
     /// Waits for the writes of the same id that were pending when this one
@@ -2108,9 +2127,18 @@ impl PendingWrite {
     /// thread that the earlier write may need to finish.
     pub async fn wait_for_earlier_writes(&mut self) {
         self.enter();
-        for mut returned in std::mem::take(&mut self.earlier) {
-            // An error means the write is gone, which is what was awaited.
-            let _ = returned.wait_for(|returned| *returned).await;
+        loop {
+            let earlier = self.flag.waits_for.lock().unwrap().clone();
+            let Some(earlier) = earlier else {
+                return;
+            };
+            // The sender lives as long as `earlier`, so this ends only when
+            // that write has returned.
+            let _ = earlier.returned.subscribe().wait_for(|r| *r).await;
+            // Whatever it still had to wait for when it returned, this one
+            // waits for in its place.
+            let rest = earlier.waits_for.lock().unwrap().clone();
+            *self.flag.waits_for.lock().unwrap() = rest;
         }
     }
 }
@@ -4448,25 +4476,20 @@ impl Volume {
             cookie: n.cookie,
             cancelled: AtomicBool::new(false),
             returned: tokio::sync::watch::Sender::new(false),
-            entered: AtomicBool::new(entered),
+            entered: AtomicBool::new(false),
+            waits_for: Mutex::new(None),
         });
         let mut by_id = self.pending_writes.0.lock().unwrap();
         let writes = by_id.entry(n.id).or_default();
-        let earlier = if entered {
-            writes
-                .iter()
-                .filter(|w| w.entered.load(Ordering::Acquire))
-                .map(|w| w.returned.subscribe())
-                .collect()
+        if entered {
+            PendingWrites::enter(writes, &flag);
         } else {
-            Vec::new()
-        };
-        writes.push(flag.clone());
+            writes.push(flag.clone());
+        }
         PendingWrite {
             writes: self.pending_writes.clone(),
             id: n.id,
             flag,
-            earlier,
             rewrite: None,
         }
     }
@@ -10909,19 +10932,68 @@ mod tests {
         let mut incoming = v.track_incoming_write(&pending_needle(1, b""));
         let mut entered = v.track_pending_write(&pending_needle(1, b"payload"));
         assert!(
-            entered.earlier.is_empty(),
+            waits_for(&entered).is_none(),
             "a write entering the volume waits for an upload still coming in"
         );
         futures::executor::block_on(entered.wait_for_earlier_writes());
 
         incoming.enter();
-        assert_eq!(
-            incoming.earlier.len(),
-            1,
+        assert!(
+            links(waits_for(&incoming), &entered),
             "an upload entering the volume does not wait for the write that entered before it"
         );
         drop(entered);
         futures::executor::block_on(incoming.wait_for_earlier_writes());
+    }
+
+    /// The write a pending write still has to wait for.
+    fn waits_for(w: &PendingWrite) -> Option<Arc<TrackedWrite>> {
+        w.flag.waits_for.lock().unwrap().clone()
+    }
+
+    fn links(link: Option<Arc<TrackedWrite>>, to: &PendingWrite) -> bool {
+        link.is_some_and(|link| Arc::ptr_eq(&link, &to.flag))
+    }
+
+    /// A write entering the volume keeps one link, to the latest write of
+    /// its id that entered before it, so however many rewrites of an id are
+    /// queued each holds one; an upload still coming in is skipped, and goes
+    /// behind the latest once it enters. A write that returns before its own
+    /// wait is over (its client went away) leaves what it still waited for to
+    /// the write behind it.
+    #[test]
+    fn test_writes_of_an_id_wait_in_a_chain() {
+        use futures::FutureExt;
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let n = || pending_needle(1, b"payload");
+
+        let mut incoming = v.track_incoming_write(&n());
+        let first = v.track_pending_write(&n());
+        let mut second = v.track_pending_write(&n());
+        let mut third = v.track_pending_write(&n());
+        assert!(waits_for(&first).is_none());
+        assert!(links(waits_for(&second), &first));
+        assert!(links(waits_for(&third), &second));
+        incoming.enter();
+        assert!(
+            links(waits_for(&incoming), &third),
+            "an upload entering the volume goes behind the latest write that entered"
+        );
+
+        assert!(second.wait_for_earlier_writes().now_or_never().is_none());
+        drop(second);
+        assert!(
+            third.wait_for_earlier_writes().now_or_never().is_none(),
+            "a write behind one that left mid-wait went ahead of the write before that"
+        );
+        assert!(links(waits_for(&third), &first));
+        drop(first);
+        futures::executor::block_on(third.wait_for_earlier_writes());
+        assert!(waits_for(&third).is_none());
+        drop(third);
+        futures::executor::block_on(incoming.wait_for_earlier_writes());
+        assert!(waits_for(&incoming).is_none());
     }
 
     /// A durable write taken back appends its tombstone after the .dat sync;
