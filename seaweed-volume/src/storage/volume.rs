@@ -2014,10 +2014,10 @@ struct CancelFlag {
     cancelled: AtomicBool,
 }
 
-/// A write that has entered the volume but not returned yet. A delete of its
-/// needle in that window cancels it: the write may still be queued behind the
-/// volume locks, and landing after the delete would revive the needle on this
-/// copy alone. Dropping it untracks the write.
+/// A write that has not returned yet, an upload from before its body is read.
+/// A delete of its needle in that window cancels it: the write may still be
+/// parsed or queued behind the volume locks, and landing after the delete would
+/// revive the needle on this copy alone. Dropping it untracks the write.
 pub struct PendingWrite {
     writes: Arc<PendingWrites>,
     id: NeedleId,
@@ -2027,7 +2027,13 @@ pub struct PendingWrite {
 /// A write cancelled before it appends is refused: its delete may already be
 /// durable, and an unsynced row could outlive its tombstone.
 fn is_cancelled_write(pending: Option<&PendingWrite>) -> bool {
-    pending.is_some_and(|p| p.flag.cancelled.load(Ordering::Acquire))
+    pending.is_some_and(PendingWrite::is_cancelled)
+}
+
+impl PendingWrite {
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.cancelled.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for PendingWrite {
@@ -4237,7 +4243,7 @@ impl Volume {
         written: &(u64, Size, bool),
     ) -> Result<(), VolumeError> {
         let (offset, _, unchanged) = *written;
-        if unchanged || !pending.is_some_and(|p| p.flag.cancelled.load(Ordering::Acquire)) {
+        if unchanged || !is_cancelled_write(pending) {
             return Ok(());
         }
         let live = match io.nm.as_ref() {

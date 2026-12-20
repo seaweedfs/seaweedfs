@@ -28,6 +28,7 @@ use crate::pb::{master_pb, volume_server_pb};
 use crate::storage::needle::CRC;
 use crate::storage::needle::needle::Needle;
 use crate::storage::types::*;
+use crate::storage::volume::PendingWrite;
 
 /// Slack added over the configured file-size limit when bounding the raw
 /// request body, to allow for multipart/form-data framing overhead. The exact
@@ -3055,6 +3056,19 @@ pub async fn post_handler(
         return response;
     }
 
+    // Tracked before the upload waits for budget or its body is read, so a
+    // delete that comes in between cancels it.
+    let pending = {
+        let store = state.store.read().unwrap();
+        store.find_volume(vid).map(|(_, vol)| {
+            vol.track_pending_write(&Needle {
+                id: needle_id,
+                cookie,
+                ..Needle::default()
+            })
+        })
+    };
+
     // Upload throttling: check inflight bytes against limit
     let is_replicate = query_fields
         .iter()
@@ -3594,10 +3608,21 @@ pub async fn post_handler(
     };
 
     // A local volume that already refuses writes is refused before the
-    // fan-out, so no replica keeps a needle nothing references.
+    // fan-out, so no replica keeps a needle nothing references. So is a write
+    // whose needle was deleted while its body came in.
     let local_refusal = if needs_replication {
         let vol = state.store.read().unwrap().writable_volume(vid);
-        vol.and_then(|v| v.check_writable()).err()
+        vol.and_then(|v| {
+            v.check_writable()?;
+            match &pending {
+                Some(p) if p.is_cancelled() => Err(crate::storage::volume::VolumeError::Deleted),
+                Some(p) if !v.tracks_pending_write(p) => {
+                    Err(crate::storage::volume::VolumeError::NotFound)
+                }
+                _ => Ok(()),
+            }
+        })
+        .err()
     } else {
         None
     };
@@ -3680,7 +3705,7 @@ pub async fn post_handler(
 
     let (write_result, refused_before_append) = match local_refusal {
         Some(refused) => (Err(refused), true),
-        None => match write_upload_needle(&state, vid, n, fsync).await {
+        None => match write_upload_needle(&state, vid, n, fsync, pending).await {
             Ok(Ok(written)) => (Ok(written), false),
             Ok(Err(refused)) => (Err(refused), true),
             Err(error) => (Err(error), false),
@@ -3776,13 +3801,14 @@ async fn write_upload_needle(
     vid: VolumeId,
     mut n: Needle,
     fsync: bool,
+    pending: Option<PendingWrite>,
 ) -> Result<
     Result<(u64, Size, bool), crate::storage::volume::VolumeError>,
     crate::storage::volume::VolumeError,
 > {
     let queued = fsync && !*state.is_stopping.read().unwrap();
     if queued && let Some(wq) = state.write_queue.get() {
-        return wq.submit(vid, n, fsync).await.map(Ok);
+        return wq.submit(vid, n, fsync, pending).await.map(Ok);
     }
     let vol = {
         let store = state.store.read().unwrap();
@@ -3792,7 +3818,12 @@ async fn write_upload_needle(
         Ok(vol) => vol,
         Err(refused) => return Ok(Err(refused)),
     };
-    let pending = vol.track_pending_write(&n);
+    let pending = pending.unwrap_or_else(|| vol.track_pending_write(&n));
+    // A delete reaching a remounted volume cannot cancel a write tracked on
+    // the old one.
+    if !vol.tracks_pending_write(&pending) {
+        return Ok(Err(crate::storage::volume::VolumeError::NotFound));
+    }
     if fsync {
         vol.write_pending_needles(&mut [(n, true)], &[Some(pending)])
             .pop()
@@ -7397,6 +7428,173 @@ pub(crate) mod tests {
         assert_eq!(state.inflight_upload_bytes.load(Ordering::Relaxed), 0);
     }
 
+    /// Starts an upload whose body has been sent but not ended. The first
+    /// channel fires once the handler has read the data; dropping the second
+    /// ends the body.
+    fn start_held_upload(
+        state: &Arc<VolumeServerState>,
+        uri: String,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<Response>,
+    ) {
+        use futures::StreamExt;
+        let (read_tx, read) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let body = futures::stream::once(async { Ok::<_, std::io::Error>("late") }).chain(
+            futures::stream::once(async move {
+                let _ = read_tx.send(());
+                let _ = released.await;
+                Ok("")
+            }),
+        );
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_LENGTH, "4")
+            .body(Body::from_stream(body))
+            .unwrap();
+        let upload = tokio::spawn(post_handler(State(state.clone()), request));
+        (read, release, upload)
+    }
+
+    /// A replicate delete that arrives before the write it undoes has reached
+    /// the volume finds nothing to delete, yet the write must not be stored
+    /// afterwards. Mirrors Go's TestDeleteHandlerCancelsAnUploadStillComingIn.
+    #[tokio::test]
+    async fn test_replicate_delete_cancels_an_upload_still_coming_in() {
+        use crate::server::write_queue::{SyncBatchOption, WriteQueue};
+        use std::time::{Duration, Instant};
+
+        let id = 0x6e7a_0c08u64;
+        for (name, fsync, no_budget, remount, del_cookie, status) in [
+            ("reading the body", false, false, false, TEST_COOKIE, 500),
+            ("durable write", true, false, false, TEST_COOKIE, 500),
+            ("waiting for budget", false, true, false, TEST_COOKIE, 500),
+            ("volume remounted", false, false, true, TEST_COOKIE, 500),
+            ("durable, remounted", true, false, true, TEST_COOKIE, 500),
+            ("other cookie", false, false, false, TEST_COOKIE + 1, 201),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut state = volume_test_state(&tmp);
+            if no_budget {
+                let s = Arc::get_mut(&mut state).unwrap();
+                s.concurrent_upload_limit = 10;
+                s.inflight_upload_data_timeout = Duration::from_secs(4);
+                state.inflight_upload_bytes.store(10, Ordering::Relaxed);
+            }
+            assert!(
+                state
+                    .write_queue
+                    .set(WriteQueue::new(
+                        state.clone(),
+                        128,
+                        SyncBatchOption::default()
+                    ))
+                    .is_ok()
+            );
+            let volume = || {
+                let store = state.store.read().unwrap();
+                store.find_volume(VolumeId(1)).unwrap().1
+            };
+            let path = format!("/1,{id:x}{TEST_COOKIE:08x}?fsync={fsync}");
+
+            let (read, release, upload) = start_held_upload(&state, path.clone());
+            if no_budget {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while volume().pending_writes_for_test(NeedleId(id)) == 0 {
+                    assert!(Instant::now() < deadline, "the upload never registered");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            } else {
+                read.await.unwrap();
+            }
+            if remount {
+                let mut store = state.store.write().unwrap();
+                assert!(store.unmount_volume(VolumeId(1)).unwrap());
+                store.mount_volume_by_id(VolumeId(1), None).unwrap();
+            }
+            let delete = format!("/1,{id:x}{del_cookie:08x}?type=replicate");
+            assert_eq!(send_delete(&state, &delete).await, StatusCode::NOT_FOUND);
+            if no_budget {
+                state.inflight_upload_bytes.store(0, Ordering::Relaxed);
+                state.upload_notify.notify_waiters();
+            }
+            drop(release);
+
+            assert_eq!(upload.await.unwrap().status().as_u16(), status, "{name}");
+            assert_eq!(volume().pending_writes_for_test(NeedleId(id)), 0, "{name}");
+            let live = || {
+                volume()
+                    .read_needle(&mut Needle {
+                        id: NeedleId(id),
+                        ..Needle::default()
+                    })
+                    .is_ok()
+            };
+            assert_eq!(live(), status == 201, "{name}");
+
+            if status != 201 {
+                let (_, release, upload) = start_held_upload(&state, path);
+                drop(release);
+                let again = upload.await.unwrap().status();
+                assert_eq!(again, StatusCode::CREATED, "{name}: write after the delete");
+                assert!(live(), "{name}");
+            }
+        }
+    }
+
+    /// A write cancelled while its body came in is not forwarded: the replica
+    /// would keep a needle this server refuses.
+    #[tokio::test]
+    async fn test_cancelled_upload_is_not_forwarded() {
+        use crate::storage::super_block::ReplicaPlacement;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        Arc::get_mut(&mut state).unwrap().self_url = "127.0.0.1:8080".to_string();
+        let peer_tmp = tempfile::TempDir::new().unwrap();
+        let peer = volume_test_state(&peer_tmp);
+        let volume_of = |state: &Arc<VolumeServerState>| {
+            let store = state.store.read().unwrap();
+            store.find_volume(VolumeId(1)).unwrap().1
+        };
+        for s in [&state, &peer] {
+            volume_of(s)
+                .set_replica_placement(ReplicaPlacement::from_string("001").unwrap())
+                .unwrap();
+        }
+        let peer_volume = volume_of(&peer);
+        let before = peer_volume.dat_file_size().unwrap();
+        let app = super::super::volume_server::build_admin_router(peer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let peer_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        *state.current_master_url.write().await = spawn_replica_master(peer_addr).await;
+
+        let path = format!("/1,{:x}{TEST_COOKIE:08x}", 0x6e7a_0c09u64);
+        for cancel in [true, false] {
+            let (read, release, upload) = start_held_upload(&state, path.clone());
+            read.await.unwrap();
+            if cancel {
+                let delete = format!("{path}?type=replicate");
+                assert_eq!(send_delete(&state, &delete).await, StatusCode::NOT_FOUND);
+            }
+            drop(release);
+            let status = upload.await.unwrap().status();
+            let after = peer_volume.dat_file_size().unwrap();
+            if cancel {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(after, before);
+            } else {
+                assert_eq!(status, StatusCode::CREATED);
+                assert!(after > before);
+            }
+        }
+        peer_server.abort();
+    }
+
     #[test]
     fn client_upload_wait_is_capped() {
         use std::time::Duration;
@@ -10813,7 +11011,7 @@ Content-Encoding: gzip\r\n\r\n"
             n.checksum = CRC::new(&n.data);
             let write = tokio::spawn({
                 let state = state.clone();
-                async move { write_upload_needle(&state, VolumeId(1), n, fsync).await }
+                async move { write_upload_needle(&state, VolumeId(1), n, fsync, None).await }
             });
             let deadline = Instant::now() + Duration::from_secs(10);
             while vol.pending_writes_for_test(NeedleId(id)) == 0 {
@@ -10885,20 +11083,20 @@ Content-Encoding: gzip\r\n\r\n"
             n
         };
 
-        write_upload_needle(&state, VolumeId(1), needle(0x6e7a_0b01), true)
+        write_upload_needle(&state, VolumeId(1), needle(0x6e7a_0b01), true, None)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(queue.submits_for_test(), 1);
 
-        write_upload_needle(&state, VolumeId(1), needle(0x6e7a_0b02), false)
+        write_upload_needle(&state, VolumeId(1), needle(0x6e7a_0b02), false, None)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(queue.submits_for_test(), 1);
 
         *state.is_stopping.write().unwrap() = true;
-        write_upload_needle(&state, VolumeId(1), needle(0x6e7a_0b03), true)
+        write_upload_needle(&state, VolumeId(1), needle(0x6e7a_0b03), true, None)
             .await
             .unwrap()
             .unwrap();
