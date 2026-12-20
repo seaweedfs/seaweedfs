@@ -8,6 +8,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
 // saveManifestChunk stores manifest blobs, assigning volumes against the
@@ -40,6 +41,16 @@ func (s3a *S3ApiServer) manifestizeChunks(filePath string, bucket string, ttlSec
 		glog.V(0).Infof("MaybeManifestize %s: %v", filePath, err)
 	}
 	return folded
+}
+
+// manifestResolveErrorCode answers a failure to read manifest chunks: SlowDown
+// when their volume servers refused the read for load, as CopyObject answers
+// a refused source read, and InternalError otherwise.
+func manifestResolveErrorCode(err error) s3err.ErrorCode {
+	if isVolumeReadRefused(err) {
+		return s3err.ErrTooManyRequest
+	}
+	return s3err.ErrInternalError
 }
 
 // flattenManifestChunks resolves manifest chunks into flat data chunks, cut to

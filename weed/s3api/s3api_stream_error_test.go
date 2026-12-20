@@ -38,6 +38,7 @@ func TestWriteStreamErrorResponse(t *testing.T) {
 		{"deadline exceeded", context.DeadlineExceeded, http.StatusInternalServerError},
 		{"unwritten stream error", &StreamError{Err: context.Canceled}, http.StatusInternalServerError},
 		{"too many requests", util_http.ErrTooManyRequests, http.StatusServiceUnavailable},
+		{"volume server near its memory limit", fmt.Errorf("http://volume:8080/3,01: 503 Service Unavailable: %w", util_http.ErrServiceUnavailable), http.StatusServiceUnavailable},
 		// the recorder's default code stands for "nothing written"
 		{"response already written", newStreamErrorWithResponse(context.Canceled), http.StatusOK},
 	}

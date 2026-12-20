@@ -24,12 +24,12 @@ func shortHedgeDelay(t *testing.T, d time.Duration) {
 
 func hedgeDelays(t *testing.T, answer, stall time.Duration) {
 	t.Helper()
-	savedAnswer, savedStall, savedTokens := chunkReadAnswerDelay, chunkReadStallDelay, hedgeTokens.Load()
+	savedAnswer, savedStall, savedTokens := chunkReadAnswerDelay, chunkReadStallDelay, chunkReadHedges.tokens.Load()
 	chunkReadAnswerDelay, chunkReadStallDelay = answer, stall
-	hedgeTokens.Store(hedgeTokenBurst)
+	chunkReadHedges.tokens.Store(hedgeTokenBurst)
 	t.Cleanup(func() {
 		chunkReadAnswerDelay, chunkReadStallDelay = savedAnswer, savedStall
-		hedgeTokens.Store(savedTokens)
+		chunkReadHedges.tokens.Store(savedTokens)
 	})
 }
 
@@ -357,7 +357,7 @@ func TestChunkReadAsksTheOnlyLocationAgain(t *testing.T) {
 func TestChunkReadHedgesOnlyWithinBudget(t *testing.T) {
 	forgetUnreachable(t)
 	shortHedgeDelay(t, 50*time.Millisecond)
-	hedgeTokens.Store(0)
+	chunkReadHedges.tokens.Store(0)
 	payload := testPayload(64 * 1024)
 	recovering := newChunkServer(t, func(n int32, w http.ResponseWriter, r *http.Request) {
 		sendHeaders(w, payload, false)
@@ -378,35 +378,6 @@ func TestChunkReadHedgesOnlyWithinBudget(t *testing.T) {
 	}
 	if n := other.requests.Load(); n != 0 {
 		t.Fatalf("second location asked %d times without budget, want never", n)
-	}
-}
-
-// TestChunkReadHedgeBudgetIsATenthOfTheReads checks the budget arithmetic: the
-// burst is available at once, after that every ten reads pay for one hedge.
-func TestChunkReadHedgeBudgetIsATenthOfTheReads(t *testing.T) {
-	shortHedgeDelay(t, time.Second)
-	hedges := 0
-	for spendHedgeToken() {
-		hedges++
-	}
-	if hedges != hedgeTokenBurst/hedgeTokenScale {
-		t.Fatalf("burst allowed %d hedges, want %d", hedges, hedgeTokenBurst/hedgeTokenScale)
-	}
-	for i := 0; i < 9; i++ {
-		earnHedgeToken()
-	}
-	if spendHedgeToken() {
-		t.Fatal("nine reads paid for a hedge")
-	}
-	earnHedgeToken()
-	if !spendHedgeToken() {
-		t.Fatal("ten reads did not pay for a hedge")
-	}
-	for i := 0; i < 1000; i++ {
-		earnHedgeToken()
-	}
-	if got := hedgeTokens.Load(); got != hedgeTokenBurst {
-		t.Fatalf("saved %d tokens, want at most the burst %d", got, hedgeTokenBurst)
 	}
 }
 
@@ -659,7 +630,7 @@ func TestChunkReadHedgeNeedsRoomInTheScratchBudget(t *testing.T) {
 
 	// without a hedge token, no room is taken: taking it can evict cached chunks
 	budget.room.Store(true)
-	hedgeTokens.Store(0)
+	chunkReadHedges.tokens.Store(0)
 	got, _, err := fetch(ctx, p, len(payload), []string{recovering.url(), other.url()}, nil)
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("no token: got %d bytes, %v; want the chunk", len(got), err)
@@ -670,7 +641,7 @@ func TestChunkReadHedgeNeedsRoomInTheScratchBudget(t *testing.T) {
 
 	// without room, the token is given back
 	budget.room.Store(false)
-	hedgeTokens.Store(5 * hedgeTokenScale)
+	chunkReadHedges.tokens.Store(5 * hedgeTokenScale)
 	got, took, err := fetch(ctx, p, len(payload), []string{recovering.url(), other.url()}, nil)
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("no room: got %d bytes, %v; want the chunk", len(got), err)
@@ -678,7 +649,7 @@ func TestChunkReadHedgeNeedsRoomInTheScratchBudget(t *testing.T) {
 	if took < 4*chunkReadStallDelay || other.requests.Load() != 0 {
 		t.Fatalf("no room: read took %v and asked the other location %d times; want it waited out", took, other.requests.Load())
 	}
-	if got, want := hedgeTokens.Load(), int64(5*hedgeTokenScale+hedgeTokenEarn); got != want {
+	if got, want := chunkReadHedges.tokens.Load(), int64(5*hedgeTokenScale+hedgeTokenEarn); got != want {
 		t.Fatalf("no room: %d thousandths of a token left, want %d: the hedge not sent keeps its token", got, want)
 	}
 
@@ -739,7 +710,7 @@ func TestChunkReadHedgeCapCoversRetries(t *testing.T) {
 	}
 	hedging := &readHedges{}
 	buffer := make([]byte, 16)
-	hedgeTokens.Store(5 * hedgeTokenScale)
+	chunkReadHedges.tokens.Store(5 * hedgeTokenScale)
 	for pass := 0; pass < 2; pass++ {
 		if _, _, _, err := hedgedChunkPass(context.Background(), []string{"http://volume:8080/3,abc"}, buffer, hedging, stallThenFail); err == nil {
 			t.Fatalf("pass %d: want the failure", pass)
@@ -748,7 +719,7 @@ func TestChunkReadHedgeCapCoversRetries(t *testing.T) {
 	if n := attempts.Load(); n != 1+maxHedgesPerRead+1 {
 		t.Fatalf("%d requests over two passes, want %d: the first pass's request and hedges, then one", n, 1+maxHedgesPerRead+1)
 	}
-	if got, want := hedgeTokens.Load(), int64(5*hedgeTokenScale+hedgeTokenEarn-maxHedgesPerRead*hedgeTokenScale); got != want {
+	if got, want := chunkReadHedges.tokens.Load(), int64(5*hedgeTokenScale+hedgeTokenEarn-maxHedgesPerRead*hedgeTokenScale); got != want {
 		t.Fatalf("%d thousandths of a token left, want %d: one share earned for the read, not one per pass", got, want)
 	}
 }

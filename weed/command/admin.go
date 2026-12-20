@@ -29,6 +29,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/admin/handlers"
 	_ "github.com/seaweedfs/seaweedfs/weed/credential/filer_etc" // Register filer_etc credential store
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
@@ -696,6 +697,13 @@ func startAdminServer(ctx context.Context, options AdminOptions, enableUI bool, 
 	glog.Infof("Shutting down admin server...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	// A file-browser upload deletes its failed chunk attempts after answering;
+	// wait for them however the HTTP shutdown ends.
+	defer func() {
+		if !operation.WaitForChunkCleanups(10 * time.Second) {
+			glog.Warningf("admin shutdown: chunks of failed uploads are still being deleted after 10s")
+		}
+	}()
 
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("admin server forced to shutdown: %w", err)

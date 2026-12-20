@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
@@ -264,6 +265,48 @@ func TestDownloadChunkDataSkipsUndecryptableReplica(t *testing.T) {
 			}
 			if !bytes.Equal(data, ciphertext) {
 				t.Fatalf("downloaded %d bytes that differ from the %d-byte ciphertext", len(data), len(ciphertext))
+			}
+		})
+	}
+}
+
+// A buffered copy (encrypted or rewritten chunks) whose source the volume
+// servers refused for load is told to slow down, as a streamed copy is; a
+// source that only failed is an InternalError.
+func TestBufferedCopyAnswersSlowDownWhenSourceRefused(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	answer := func(status int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, http.StatusText(status), status)
+		}))
+	}
+	busy := answer(http.StatusTooManyRequests)
+	defer busy.Close()
+	lowOnMemory := answer(http.StatusServiceUnavailable)
+	defer lowOnMemory.Close()
+	failing := answer(http.StatusInternalServerError)
+	defer failing.Close()
+
+	s3a := &S3ApiServer{}
+	for _, tc := range []struct {
+		name    string
+		sources []string
+		want    s3err.ErrorCode
+	}{
+		{"every replica refused", []string{busy.URL, lowOnMemory.URL}, s3err.ErrTooManyRequest},
+		{"the only replica is low on memory", []string{lowOnMemory.URL}, s3err.ErrTooManyRequest},
+		// the refusing replica may serve the chunk on a retry
+		{"one replica refused and another failed", []string{failing.URL, busy.URL}, s3err.ErrTooManyRequest},
+		{"every replica failed", []string{failing.URL, failing.URL}, s3err.ErrInternalError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := s3a.downloadChunkData(tc.sources, "1,test", 0, 4096, nil)
+			if err == nil {
+				t.Fatal("the download succeeded, want it to fail")
+			}
+			err = fmt.Errorf("download chunk data: %w", err)
+			if got := s3a.mapCopyErrorToS3Error(err); got != tc.want {
+				t.Fatalf("copy error %v maps to %v, want %v", err, got, tc.want)
 			}
 		})
 	}

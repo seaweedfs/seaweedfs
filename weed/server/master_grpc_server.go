@@ -424,7 +424,11 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 		if dn != nil {
 			reporter = dn.Url()
 		}
-		ms.Topo.ReportMaxFileKey(reporter, heartbeat.MaxFileKey)
+		// Only a volume report tells the largest needle id. A delta, an EC list
+		// or a bare address must not count as the server's first report of it.
+		if heartbeat.MaxFileKey > 0 || heartbeat.VolumeDigest != nil || len(heartbeat.Volumes) > 0 || heartbeat.HasNoVolumes {
+			ms.Topo.ReportMaxFileKey(reporter, heartbeat.MaxFileKey)
+		}
 		ms.Topo.UpAdjustMaxVolumeId(needle.VolumeId(heartbeat.MaxVolumeIdSeen))
 		// A HasNoVolumes report still carries the reporter's LastSeenTopologyId;
 		// skipping it would let an EC-only veteran's stale id miss the mismatch
