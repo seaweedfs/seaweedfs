@@ -275,8 +275,9 @@ func openCopySource(ctx context.Context, srcUrls []string, srcJwt string, offset
 	return nil, "", errors.Join(errs...)
 }
 
-// errCopySourceOverloaded marks a source chunk no holder would serve because
-// it was refusing reads for load (429 or 503). The client is told to slow down.
+// errCopySourceOverloaded marks a source chunk no holder served when at least
+// one of them refused the read for load (429 or 503). That holder may serve
+// it on a retry, so the client is told to slow down.
 var errCopySourceOverloaded = errors.New("copy source overloaded")
 
 func shouldLogStreamError(err error) bool {
