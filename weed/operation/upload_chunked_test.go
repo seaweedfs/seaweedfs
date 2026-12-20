@@ -856,6 +856,8 @@ func TestDeleteChunkFromHoldersRenewsPerHolder(t *testing.T) {
 // then stalls the body holds the cleanup for cleanupDeleteTimeout only, and
 // the holders after it are still asked.
 func TestDeleteChunkFromHoldersDoesNotWaitOnAStalledHolder(t *testing.T) {
+	// A cleanup an earlier test left running reads the timeout.
+	pendingChunkCleanups.Wait()
 	defer func(d time.Duration) { cleanupDeleteTimeout = d }(cleanupDeleteTimeout)
 	cleanupDeleteTimeout = 200 * time.Millisecond
 
