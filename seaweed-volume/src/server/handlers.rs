@@ -3309,12 +3309,18 @@ pub async fn post_handler(
         use futures::StreamExt;
         let mut read = 0usize;
         let mut stream = body.into_data_stream().fuse();
+        // multer 3.1.0 refuses a form whose first boundary comes in the same
+        // poll as the end of the body, so the end comes a poll later.
+        let end = futures::stream::once(tokio::task::yield_now())
+            .filter_map(|()| futures::future::ready(None));
         let mut multipart = multer::Multipart::with_constraints(
-            (&mut stream).inspect(|chunk| {
-                if let Ok(chunk) = chunk {
-                    read += chunk.len();
-                }
-            }),
+            (&mut stream)
+                .inspect(|chunk| {
+                    if let Ok(chunk) = chunk {
+                        read += chunk.len();
+                    }
+                })
+                .chain(end),
             boundary,
             multer::Constraints::new().size_limit(
                 multer::SizeLimit::new()
@@ -10845,9 +10851,9 @@ Content-Type: application/octet-stream\r\n\r\n"
         }
     }
 
-    /// Posts a multipart `body` in pieces of `piece` bytes that arrive one at
-    /// a time, with an error after the last piece when `broken`, and returns
-    /// the response's status and text.
+    /// Posts a multipart `body` in pieces of `piece` bytes that each arrive
+    /// after a wait, with an error after the last piece when `broken`, and
+    /// returns the response's status and text.
     async fn post_form_paced(
         state: &Arc<VolumeServerState>,
         id: u64,
@@ -10865,15 +10871,10 @@ Content-Type: application/octet-stream\r\n\r\n"
                 "client went away",
             )));
         }
-        // The first piece is there at once: multer 3.1.0 refuses a form whose
-        // first boundary comes with the end of the body after a wait.
-        let pieces =
-            futures::stream::iter(pieces.into_iter().enumerate()).then(|(i, piece)| async move {
-                if i > 0 {
-                    tokio::task::yield_now().await;
-                }
-                piece
-            });
+        let pieces = futures::stream::iter(pieces).then(|piece| async move {
+            tokio::task::yield_now().await;
+            piece
+        });
         let request = Request::builder()
             .method(Method::POST)
             .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
