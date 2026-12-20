@@ -4948,7 +4948,14 @@ impl VolumeServer for VolumeGrpcService {
             // Match Go's DiskFile check: the backend in use decides, not a .dat
             // that a tier-up left on disk.
             if volume_is_remote_only(&vol) {
-                // Already on remote -- return empty stream (matches Go: returns nil)
+                // Already on the remote tier. An earlier call may have failed only
+                // to sync the .vif rename, and success means it is durable.
+                crate::storage::volume::fsync_dir(&dat_path).map_err(|e| {
+                    Status::internal(format!(
+                        "volume {} is tiered, fsync dir of its .vif: {}",
+                        vid, e
+                    ))
+                })?;
                 let stream = tokio_stream::empty();
                 return Ok(Response::new(
                     Box::pin(stream) as Self::VolumeTierMoveDatToRemoteStream
@@ -11187,11 +11194,15 @@ mod tests {
         set_mode(0o300);
         s3.release.add_permits(1);
         let terminal = tier_move_error(stream).await;
+        let retry = async || {
+            service
+                .volume_tier_move_dat_to_remote(tier_up_request("s3.tier_up_unsynced", false))
+                .await
+                .map(|_| ())
+        };
+        let retried_unsynced = retry().await;
         set_mode(0o755);
-        let retried = service
-            .volume_tier_move_dat_to_remote(tier_up_request("s3.tier_up_unsynced", false))
-            .await
-            .map(|_| ());
+        let retried = retry().await;
         global_s3_tier_registry()
             .write()
             .unwrap()
@@ -11207,6 +11218,8 @@ mod tests {
         );
         let vif = std::fs::read_to_string(tmp.path().join("1.vif")).unwrap();
         assert!(vif.contains("tier_up_unsynced"), "{vif}");
+        let err = retried_unsynced.expect_err("a retry must not hide that the .vif is not durable");
+        assert_eq!(err.code(), tonic::Code::Internal, "{err:?}");
         retried.expect("the volume already serves from the remote copy, as in Go");
         let _ = s3.shutdown.send(());
     }
