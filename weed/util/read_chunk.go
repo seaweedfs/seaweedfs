@@ -13,9 +13,14 @@ const minChunkRead = 512
 
 // ReadChunk replaces buf's contents with the next size bytes of r, or with
 // what is left when r ends first; the end of r is not an error. On an error
-// buf holds the bytes read before it, as ReadUpTo says. buf never grows past
-// size bytes.
+// buf holds the bytes read before it, as ReadUpTo says. buf never holds more
+// than size bytes: a larger buffer, such as one a pool kept from an upload
+// with a bigger chunk size, gives up its storage first, or a small chunk
+// would hold all of it while charged for its own size.
 func ReadChunk(buf *bytes.Buffer, r io.Reader, size int) (int64, error) {
+	if buf.Cap() > size {
+		*buf = bytes.Buffer{}
+	}
 	return ReadUpTo(buf, r, size, 0)
 }
 
