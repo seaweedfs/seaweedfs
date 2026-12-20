@@ -176,7 +176,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 		altRequest.ExpectedDataSize = uint64(chunkSize)
 	}
 
-	var chunks []*filer_pb.FileChunk
+	var chunks, failedChunks []*filer_pb.FileChunk
 	var chunksMu sync.Mutex
 	var fetchAndWriteErr error
 	var wg sync.WaitGroup
@@ -271,6 +271,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 				if fetchAndWriteErr == nil {
 					fetchAndWriteErr = err
 				}
+				failedChunks = append(failedChunks, &filer_pb.FileChunk{FileId: assignResult.Fid})
 				chunksMu.Unlock()
 				return
 			}
@@ -303,12 +304,15 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	})
 	chunksMu.Unlock()
 	if err != nil {
-		// Clean up any chunks that were successfully written before the error.
-		// Without this, partial downloads leave orphaned needles in volume servers
-		// that accumulate across retry cycles and cannot be reclaimed by vacuum.
-		if len(chunks) > 0 {
-			fs.filer.DeleteUncommittedChunks(ctx, chunks)
+		// Clean up every chunk sent to a volume server: a failed write can still
+		// have stored some of its copies. Without this, partial downloads leave
+		// orphaned needles in volume servers that accumulate across retry cycles
+		// and cannot be reclaimed by vacuum.
+		if attempted := append(failedChunks, chunks...); len(attempted) > 0 {
+			fs.filer.DeleteUncommittedChunks(ctx, attempted)
 		}
+		// Compact only for chunks known to be stored: the master compacts a
+		// requested volume even when it has no garbage.
 		if fs.option.RemoteCacheEvictThreshold > 0 && isRemoteCacheCapacityError(err) {
 			fileIds := make([]string, 0, len(chunks))
 			for _, chunk := range chunks {
