@@ -1062,12 +1062,15 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				IV:        chunkIV, // Use chunk-specific IV
 			}
 
-			// Serialize per-chunk metadata
-			if chunkMetadata, serErr := SerializeSSES3Metadata(chunkSSEKey); serErr == nil {
-				chunk.SseMetadata = chunkMetadata
-			} else {
+			// Only this metadata records the part's random IV, so a chunk
+			// stored without it could not be decrypted.
+			chunkMetadata, serErr := SerializeSSES3Metadata(chunkSSEKey)
+			if serErr != nil {
 				glog.Errorf("Failed to serialize SSE-S3 metadata for chunk at offset %d: %v", chunk.Offset, serErr)
+				s3a.deleteOrphanedChunks(context.Background(), chunkResult.FileChunks)
+				return "", s3err.ErrInternalError, SSEResponseMetadata{}
 			}
+			chunk.SseMetadata = chunkMetadata
 		}
 	}
 

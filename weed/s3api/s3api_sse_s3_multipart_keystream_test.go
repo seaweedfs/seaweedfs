@@ -363,3 +363,48 @@ func TestSSES3MultipartLayoutsReadAndCopy(t *testing.T) {
 		})
 	}
 }
+
+// dropKeyAtEOF takes the SSE-S3 master key away once the body has been read,
+// so encryption succeeds and recording the chunk's IV does not.
+type dropKeyAtEOF struct {
+	io.Reader
+	keyManager *SSES3KeyManager
+}
+
+func (d *dropKeyAtEOF) Read(p []byte) (int, error) {
+	n, err := d.Reader.Read(p)
+	if err == io.EOF {
+		d.keyManager.mu.Lock()
+		d.keyManager.superKey = nil
+		d.keyManager.mu.Unlock()
+	}
+	return n, err
+}
+
+// A part whose IV cannot be recorded must fail. Stored without it, completion
+// would take the part for a legacy one at the upload's base IV, and the object
+// would read back as garbage.
+func TestSSES3MultipartPartFailsWithoutChunkMetadata(t *testing.T) {
+	m := newSSES3MultipartTest(t)
+	uploadID := m.initiate("obj")
+
+	body := &dropKeyAtEOF{Reader: bytes.NewReader(makeRandomPlaintext(t, 4096)), keyManager: GetSSES3KeyManager()}
+	r := httptest.NewRequest(http.MethodPut, "/b/obj?partNumber=1&uploadId="+uploadID, body)
+	r.ContentLength = 4096
+	r = mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "obj"})
+	w := httptest.NewRecorder()
+	m.s3a.PutObjectPartHandler(w, r)
+	require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+
+	m.volume.mu.Lock()
+	uploads, deleted := m.volume.uploads, len(m.volume.deletedFids)
+	m.volume.mu.Unlock()
+	require.Equal(t, 1, uploads, "the body must have reached the volume server")
+	require.Equal(t, 1, deleted, "the stored chunk must be cleaned up")
+
+	m.filer.mu.Lock()
+	defer m.filer.mu.Unlock()
+	for path := range m.filer.entries {
+		require.False(t, strings.HasSuffix(path, ".part"), "a failed part was stored at %s", path)
+	}
+}
