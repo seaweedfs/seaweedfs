@@ -6,7 +6,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/kms"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/s3api"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -33,7 +33,7 @@ func InitializeSSEForReplication(filerSource filer_pb.FilerClient) error {
 	}
 
 	// Initialize SSE-S3 key manager from filer
-	if err := s3api.GetSSES3KeyManager().InitializeWithFiler(filerSource); err != nil {
+	if err := s3_sse.GetSSES3KeyManager().InitializeWithFiler(filerSource); err != nil {
 		return err
 	}
 

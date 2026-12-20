@@ -21,17 +21,7 @@ import (
 // This test would have caught the IV retrieval bug for inline files
 func TestSSES3EndToEndSmallFile(t *testing.T) {
 	// Initialize global SSE-S3 key manager
-	globalSSES3KeyManager = NewSSES3KeyManager()
-	defer func() {
-		globalSSES3KeyManager = NewSSES3KeyManager()
-	}()
-
-	// Set up the key manager with a super key for testing
-	keyManager := GetSSES3KeyManager()
-	keyManager.superKey = make([]byte, 32)
-	for i := range keyManager.superKey {
-		keyManager.superKey[i] = byte(i)
-	}
+	keyManager := initSSES3KeyManagerForTest(t)
 
 	testCases := []struct {
 		name string
@@ -127,16 +117,7 @@ func TestSSES3EndToEndSmallFile(t *testing.T) {
 // TestSSES3EndToEndChunkedFile tests the complete flow for chunked files
 func TestSSES3EndToEndChunkedFile(t *testing.T) {
 	// Initialize global SSE-S3 key manager
-	globalSSES3KeyManager = NewSSES3KeyManager()
-	defer func() {
-		globalSSES3KeyManager = NewSSES3KeyManager()
-	}()
-
-	keyManager := GetSSES3KeyManager()
-	keyManager.superKey = make([]byte, 32)
-	for i := range keyManager.superKey {
-		keyManager.superKey[i] = byte(i)
-	}
+	keyManager := initSSES3KeyManagerForTest(t)
 
 	// Generate SSE-S3 key
 	sseS3Key, err := GenerateSSES3Key()
@@ -333,14 +314,7 @@ func TestSSES3EndToEndWithDetectPrimaryType(t *testing.T) {
 // inside tests. Returns the freshly initialized manager.
 func initSSES3KeyManagerForTest(t *testing.T) *SSES3KeyManager {
 	t.Helper()
-	globalSSES3KeyManager = NewSSES3KeyManager()
-	t.Cleanup(func() { globalSSES3KeyManager = NewSSES3KeyManager() })
-	km := GetSSES3KeyManager()
-	km.superKey = make([]byte, 32)
-	for i := range km.superKey {
-		km.superKey[i] = byte(i)
-	}
-	return km
+	return useSSES3KeyManagerForTest(t, testSuperKey(0))
 }
 
 // encryptSSES3Part encrypts data with a freshly generated DEK and returns the
@@ -454,20 +428,19 @@ func TestBuildMultipartSSES3Reader_PerChunkKeys(t *testing.T) {
 func TestBuildMultipartSSES3Reader_InvalidIVLength(t *testing.T) {
 	keyManager := initSSES3KeyManagerForTest(t)
 
-	// Pre-encrypt the DEK with the current super key so Deserialize can unwrap
-	// it successfully and we reach the IV-length check.
+	// Wrap the DEK with the current super key so Deserialize can unwrap it
+	// successfully and we reach the IV-length check. Without an IV, the
+	// serialized metadata carries no "iv" (and no key commitment).
 	dek := bytes.Repeat([]byte{0x42}, s3_constants.AESKeySize)
-	encryptedDEK, nonce, err := keyManager.encryptKeyWithSuperKey(dek)
+	wrapped, err := SerializeSSES3Metadata(&SSES3Key{Key: dek, KeyID: "test-key", Algorithm: s3_constants.SSEAlgorithmAES256})
 	if err != nil {
-		t.Fatalf("encryptKeyWithSuperKey: %v", err)
+		t.Fatalf("SerializeSSES3Metadata: %v", err)
 	}
 
 	makeMetadata := func(iv []byte) []byte {
-		meta := map[string]string{
-			"algorithm":    s3_constants.SSEAlgorithmAES256,
-			"keyId":        "test-key",
-			"encryptedDEK": base64.StdEncoding.EncodeToString(encryptedDEK),
-			"nonce":        base64.StdEncoding.EncodeToString(nonce),
+		var meta map[string]string
+		if err := json.Unmarshal(wrapped, &meta); err != nil {
+			t.Fatalf("unmarshal metadata: %v", err)
 		}
 		if iv != nil {
 			meta["iv"] = base64.StdEncoding.EncodeToString(iv)

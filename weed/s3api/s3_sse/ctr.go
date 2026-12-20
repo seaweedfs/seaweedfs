@@ -1,13 +1,17 @@
-package s3api
+package s3_sse
 
-import "github.com/seaweedfs/seaweedfs/weed/glog"
+import (
+	"io"
 
-// calculateIVWithOffset calculates a unique IV by combining a base IV with an offset.
+	"github.com/seaweedfs/seaweedfs/weed/glog"
+)
+
+// CalculateIVWithOffset calculates a unique IV by combining a base IV with an offset.
 // This ensures each chunk/part uses a unique IV, preventing CTR mode IV reuse vulnerabilities.
 // Returns the adjusted IV and the number of bytes to skip from the decrypted stream.
 // The skip is needed because CTR mode operates on 16-byte blocks, but the offset may not be block-aligned.
 // This function is shared between SSE-KMS and SSE-S3 implementations for consistency.
-func calculateIVWithOffset(baseIV []byte, offset int64) ([]byte, int) {
+func CalculateIVWithOffset(baseIV []byte, offset int64) ([]byte, int) {
 	if len(baseIV) != 16 {
 		glog.Errorf("Invalid base IV length: expected 16, got %d", len(baseIV))
 		return baseIV, 0 // Return original IV as fallback
@@ -39,7 +43,21 @@ func calculateIVWithOffset(baseIV []byte, offset int64) ([]byte, int) {
 	}
 
 	// Single consolidated debug log to avoid performance impact in high-throughput scenarios
-	glog.V(4).Infof("calculateIVWithOffset: baseIV=%x, offset=%d, blockOffset=%d, skip=%d, derivedIV=%x",
+	glog.V(4).Infof("CalculateIVWithOffset: baseIV=%x, offset=%d, blockOffset=%d, skip=%d, derivedIV=%x",
 		baseIV, offset, originalBlockOffset, skip, iv)
 	return iv, skip
+}
+
+// decryptReaderCloser wraps a cipher.StreamReader with proper Close() support
+// This ensures the underlying io.ReadCloser (like http.Response.Body) is properly closed
+type decryptReaderCloser struct {
+	io.Reader
+	underlyingCloser io.Closer
+}
+
+func (d *decryptReaderCloser) Close() error {
+	if d.underlyingCloser != nil {
+		return d.underlyingCloser.Close()
+	}
+	return nil
 }

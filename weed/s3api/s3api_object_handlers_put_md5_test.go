@@ -25,10 +25,7 @@ func TestPutToFilerETagAndContentMd5(t *testing.T) {
 	if util.DigestIsSha256() {
 		t.Skip("the ETag is not an MD5 under digest sha256")
 	}
-	km := GetSSES3KeyManager()
-	oldSuperKey := km.superKey
-	km.superKey = bytes.Repeat([]byte{7}, 32)
-	t.Cleanup(func() { km.superKey = oldSuperKey })
+	setSSES3SuperKeyForTest(t, bytes.Repeat([]byte{7}, 32))
 
 	// Three chunks at the 1 MB chunk size set below.
 	body := make([]byte, 2*1024*1024+4321)

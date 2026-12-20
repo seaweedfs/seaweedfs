@@ -19,13 +19,7 @@ import (
 
 func newMultipartInitiateSSETestServer(t *testing.T, bucketEncryption *s3_pb.EncryptionConfiguration) (*S3ApiServer, *ambiguousPutFiler) {
 	t.Helper()
-	km := GetSSES3KeyManager()
-	oldSuperKey := km.superKey
-	km.superKey = make([]byte, 32)
-	for i := range km.superKey {
-		km.superKey[i] = byte(i + 1)
-	}
-	t.Cleanup(func() { km.superKey = oldSuperKey })
+	setSSES3SuperKeyForTest(t, testSuperKey(1))
 
 	f := &ambiguousPutFiler{volume: startFakeVolumeServer(t), apply: true, entries: map[string]*filer_pb.Entry{}}
 	f.entries["/buckets/b"] = &filer_pb.Entry{Name: "b", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{}}

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 
@@ -387,20 +388,10 @@ func completedMultipartChunk(chunk *filer_pb.FileChunk, offset int64, sses3Info 
 	// calculateIVWithOffset(baseIV, chunk.Offset_part_local). Any deviation
 	// (e.g. adding (partNumber-1)*PartOffsetMultiplier) would produce IVs that
 	// do not match the actual encryption and would corrupt decryption.
-	chunkIV, _ := calculateIVWithOffset(sses3Info.baseIV, chunk.GetOffset())
-	chunkKey := &SSES3Key{
-		Key:       sses3Info.key.Key,
-		KeyID:     sses3Info.key.KeyID,
-		Algorithm: sses3Info.key.Algorithm,
-		IV:        chunkIV,
-	}
-	chunkMetadata, err := SerializeSSES3Metadata(chunkKey)
-	if err != nil {
+	chunkKey := s3_sse.SSES3ChunkKey(sses3Info.key, sses3Info.baseIV, chunk.GetOffset())
+	if err := s3_sse.StampChunkSSES3(finalChunk, chunkKey); err != nil {
 		return nil, fmt.Errorf("serialize SSE-S3 chunk metadata for %s: %w", chunk.GetFileIdString(), err)
 	}
-
-	finalChunk.SseType = filer_pb.SSEType_SSE_S3
-	finalChunk.SseMetadata = chunkMetadata
 	return finalChunk, nil
 }
 

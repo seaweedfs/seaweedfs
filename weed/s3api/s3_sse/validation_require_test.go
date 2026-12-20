@@ -1,4 +1,4 @@
-package s3api
+package s3_sse
 
 import "testing"
 

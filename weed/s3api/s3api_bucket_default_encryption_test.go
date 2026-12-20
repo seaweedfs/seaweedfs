@@ -20,15 +20,7 @@ import (
 // -s3.encryptVolumeData (s3a.cipher) is enabled, matching explicit SSE headers.
 func TestPutObjectAppliesBucketDefaultEncryptionWithVolumeCipher(t *testing.T) {
 	// Configure test key manager with a super key for SSE-S3 encryption.
-	km := GetSSES3KeyManager()
-	oldSuperKey := km.superKey
-	km.superKey = make([]byte, 32)
-	for i := range km.superKey {
-		km.superKey[i] = byte(i + 1)
-	}
-	t.Cleanup(func() {
-		km.superKey = oldSuperKey
-	})
+	setSSES3SuperKeyForTest(t, testSuperKey(1))
 
 	testCases := []struct {
 		name         string
@@ -169,15 +161,7 @@ func TestPutObjectPartSkipsBucketDefaultEncryption(t *testing.T) {
 // bucket's default encryption; only calls explicitly marked as part writes
 // skip it.
 func TestPutObjectUnderUploadsFolderKeepsBucketDefaultEncryption(t *testing.T) {
-	km := GetSSES3KeyManager()
-	oldSuperKey := km.superKey
-	km.superKey = make([]byte, 32)
-	for i := range km.superKey {
-		km.superKey[i] = byte(i + 1)
-	}
-	t.Cleanup(func() {
-		km.superKey = oldSuperKey
-	})
+	setSSES3SuperKeyForTest(t, testSuperKey(1))
 
 	volume := startFakeVolumeServer(t)
 	filerImpl := &ambiguousPutFiler{
@@ -225,15 +209,7 @@ func TestPutObjectUnderUploadsFolderKeepsBucketDefaultEncryption(t *testing.T) {
 // the bucket's default encryption. An ICEBERG bucket's declaration is not
 // applied, because its catalog reads client manifests straight from the filer.
 func TestPutObjectAppliesTableBucketDeclaredEncryption(t *testing.T) {
-	km := GetSSES3KeyManager()
-	oldSuperKey := km.superKey
-	km.superKey = make([]byte, 32)
-	for i := range km.superKey {
-		km.superKey[i] = byte(i + 1)
-	}
-	t.Cleanup(func() {
-		km.superKey = oldSuperKey
-	})
+	setSSES3SuperKeyForTest(t, testSuperKey(1))
 
 	volume := startFakeVolumeServer(t)
 	filerImpl := &ambiguousPutFiler{

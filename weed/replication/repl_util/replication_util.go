@@ -9,6 +9,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
@@ -34,7 +35,7 @@ func CopyInlineContent(entry *filer_pb.Entry, writeFunc func([]byte) error) erro
 // If entry has SSE-encrypted chunks, data is decrypted before writing.
 func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerSource *source.FilerSource, writeFunc func(data []byte) error, entry *filer_pb.Entry) error {
 	if entry != nil {
-		sseType, err := detectSSEType(entry)
+		sseType, err := s3_sse.DetectSSEType(entry)
 		if err != nil {
 			return err
 		}
@@ -56,12 +57,12 @@ func SkipRemoteOnly(key string, entry *filer_pb.Entry) (bool, error) {
 	if len(entry.GetContent()) > 0 || !entry.IsInRemoteOnly() {
 		return false, nil
 	}
-	sseType, err := detectSSEType(entry)
+	sseType, err := s3_sse.DetectSSEType(entry)
 	if err != nil {
 		return false, err
 	}
 	if sseType == filer_pb.SSEType_SSE_C {
-		return false, errSSECNotDecryptable
+		return false, s3_sse.ErrSSECNotDecryptable
 	}
 	glog.Warningf("skip copying remote-only file %q: its data is not cached locally", key)
 	return true, nil
