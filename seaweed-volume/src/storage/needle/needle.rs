@@ -471,6 +471,33 @@ impl Needle {
 
     // ---- Comparison with a stored record ----
 
+    /// Reads only the header (cookie, id and size) of the record of `size`
+    /// at `offset`, for a write that is appended whatever the record holds
+    /// but still checks its cookie against it. `NotComparable`, as from
+    /// `compare_stored`, when the offset holds another record or the read
+    /// fails. Mirrors Go's Needle.StoredHeader.
+    pub fn stored_header(
+        &self,
+        mut read_at: impl FnMut(&mut [u8], u64) -> std::io::Result<()>,
+        offset: u64,
+        size: Size,
+    ) -> Result<Needle, NotComparable> {
+        let mut head = [0u8; NEEDLE_HEADER_SIZE];
+        read_at(&mut head, offset).map_err(|_| NotComparable)?;
+        self.parse_stored_header(&head, size)
+    }
+
+    /// The header at the start of `head`, which must be this needle's record
+    /// of `size`.
+    fn parse_stored_header(&self, head: &[u8], size: Size) -> Result<Needle, NotComparable> {
+        let mut stored = Needle::default();
+        stored.read_header(head);
+        if stored.id != self.id || stored.size != size {
+            return Err(NotComparable);
+        }
+        Ok(stored)
+    }
+
     /// Reports whether the record of `size` at `offset`, read through
     /// `read_at`, holds this needle's cookie, checksum and data: the answer
     /// of reading it with `read_bytes` and comparing cookie, checksum and
@@ -497,11 +524,7 @@ impl Needle {
         }
         let mut head = [0u8; NEEDLE_HEADER_SIZE + DATA_SIZE_SIZE];
         read_at(&mut head, offset).map_err(|_| NotComparable)?;
-        let mut stored = Needle::default();
-        stored.read_header(&head);
-        if stored.id != self.id || stored.size != size {
-            return Err(NotComparable);
-        }
+        let mut stored = self.parse_stored_header(&head, size)?;
         let data_size = u32::from_be_bytes([
             head[NEEDLE_HEADER_SIZE],
             head[NEEDLE_HEADER_SIZE + 1],
@@ -1522,5 +1545,40 @@ mod tests {
             .compare_stored(read_from(&file), offset, size, VERSION_3, &mut buf)
             .unwrap();
         assert!(same, "the record itself");
+
+        // stored_header, for a write that is appended whatever the record
+        // holds, refuses the same records and reads only the header of this
+        // one.
+        let headers = [
+            (
+                "another id",
+                other.stored_header(read_from(&file), offset, size),
+            ),
+            (
+                "another size",
+                n.stored_header(read_from(&file), offset, Size(size.0 + 1)),
+            ),
+            (
+                "past the end",
+                n.stored_header(read_from(&file), offset + (1 << 20), size),
+            ),
+            (
+                "a failing read",
+                n.stored_header(
+                    |_: &mut [u8], _| Err(std::io::Error::other("closed")),
+                    offset,
+                    size,
+                ),
+            ),
+        ];
+        for (name, got) in headers {
+            assert_eq!(got.err(), Some(NotComparable), "{name} header");
+        }
+        let header = n.stored_header(read_from(&file), offset, size).unwrap();
+        assert_eq!(
+            (header.cookie, header.id, header.size),
+            (stored.cookie, stored.id, size),
+            "the record's header"
+        );
     }
 }

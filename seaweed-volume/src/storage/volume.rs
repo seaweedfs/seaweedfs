@@ -4296,7 +4296,7 @@ impl Volume {
             // prepare_write computes a missing checksum under the locks.
             return;
         }
-        let (source, nv, compaction_revision, load_generation, version) = {
+        let (source, nv, compaction_revision, load_generation, version, always_rewritten) = {
             let _guard = self.data_file_access_control.read_lock();
             if self.unavailable_error().is_some() {
                 return;
@@ -4312,16 +4312,24 @@ impl Volume {
                 Ok(NeedleStreamSource::Remote(_)) | Err(_) => return,
                 Ok(source) => source,
             };
+            let version = self.version();
+            let (compaction_revision, volume_ttl) = {
+                let super_block = self.super_block.read().unwrap();
+                (super_block.compaction_revision, super_block.ttl)
+            };
             (
                 source,
                 nv,
-                self.super_block.read().unwrap().compaction_revision,
+                compaction_revision,
                 self.load_generation.load(Ordering::Relaxed),
-                self.version(),
+                version,
+                // is_file_unchanged's rule: a needle with a TTL is always
+                // rewritten, so its data need not be compared; the cookie
+                // check still needs the header.
+                volume_ttl != crate::storage::needle::ttl::TTL::EMPTY || n.has_ttl(),
             )
         };
 
-        let mut buf = vec![0u8; n.data.len().clamp(1, REWRITE_COMPARE_CHUNK)];
         #[cfg(test)]
         let hook = rewrite_read_hook::find(&self.data_file_access_control);
         let read_at = |buf: &mut [u8], at: u64| {
@@ -4336,7 +4344,14 @@ impl Volume {
             source.read_exact_at(buf, at)
         };
         let offset = nv.offset.to_actual_offset() as u64;
-        if let Ok((stored, same)) = n.compare_stored(read_at, offset, nv.size, version, &mut buf) {
+        let compared = if always_rewritten {
+            n.stored_header(read_at, offset, nv.size)
+                .map(|stored| (stored, false))
+        } else {
+            let mut buf = vec![0u8; n.data.len().clamp(1, REWRITE_COMPARE_CHUNK)];
+            n.compare_stored(read_at, offset, nv.size, version, &mut buf)
+        };
+        if let Ok((stored, same)) = compared {
             pending.rewrite = Some(RewriteCheck {
                 offset: nv.offset,
                 size: nv.size,
@@ -11373,15 +11388,83 @@ mod tests {
             let reads_before = reads.load(Ordering::SeqCst);
             let dat_before = dat_len(&v);
             let (_, _, unchanged) = write_compared(&v, ttl_needle(id, second), false).unwrap();
-            assert!(
-                reads.load(Ordering::SeqCst) > reads_before,
-                "{name}: no comparison"
+            // an arriving TTL is known before the read: the header alone, for
+            // the cookie check; otherwise the header, the data and the tail
+            let want_reads = if second { 1 } else { 3 };
+            assert_eq!(
+                reads.load(Ordering::SeqCst) - reads_before,
+                want_reads,
+                "{name}: reads of the stored record"
             );
             assert_eq!(unchanged, want_unchanged, "{name}");
             assert_eq!(dat_len(&v) > dat_before, !want_unchanged, "{name}: append");
             let mut got = batch_needle(id, 0x1234, b"");
             v.read_needle(&mut got).unwrap();
             assert_eq!(got.has_ttl(), second, "{name}: stored ttl flag");
+        }
+    }
+
+    /// A needle with a TTL is always rewritten, so the comparison before the
+    /// locks reads only the stored header, for the cookie check, not the
+    /// whole record: an identical resend with a TTL, arriving or from the
+    /// volume, appends after one header read, and another cookie is still
+    /// refused. Mirrors Go's TestTtlRewriteReadsOnlyTheStoredHeader.
+    #[test]
+    fn test_ttl_rewrite_reads_only_the_stored_header() {
+        use crate::storage::needle::ttl::TTL;
+        let ttl = TTL::read("1m").unwrap();
+        let payload = vec![b'a'; 600 * 1024];
+        for (name, volume_ttl, needle_ttl) in [
+            ("arriving ttl", None, true),
+            ("volume ttl", Some(ttl), false),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().to_str().unwrap();
+            let v = Volume::new(
+                dir,
+                dir,
+                VolumeId(1),
+                NeedleMapKind::InMemory,
+                &VolumeSpec {
+                    ttl: volume_ttl,
+                    ..VolumeSpec::default()
+                },
+            )
+            .unwrap();
+            let needle = |cookie: u32| {
+                let mut n = rewrite_needle(1, cookie, &payload);
+                if needle_ttl {
+                    n.ttl = Some(ttl);
+                    n.set_has_ttl();
+                }
+                n
+            };
+            write_compared(&v, needle(0xaa), false).unwrap();
+            let (_hook, reads) = read_rewrites_through(&v, |read, buf, at| read(buf, at));
+
+            let before = dat_len(&v);
+            let (_, _, unchanged) = write_compared(&v, needle(0xaa), false).unwrap();
+            assert!(!unchanged, "{name}: the resend was not appended");
+            assert!(dat_len(&v) > before, "{name}: the resend did not append");
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                1,
+                "{name}: reads of the stored record"
+            );
+
+            let err = write_compared(&v, needle(0xbb), false).unwrap_err();
+            assert!(
+                matches!(err, VolumeError::CookieMismatch(0xbb)),
+                "{name}: {err}"
+            );
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                2,
+                "{name}: reads after the refused write"
+            );
+            let mut got = batch_needle(1, 0xaa, b"");
+            v.read_needle(&mut got).unwrap();
+            assert_eq!(got.data.len(), payload.len(), "{name}");
         }
     }
 
