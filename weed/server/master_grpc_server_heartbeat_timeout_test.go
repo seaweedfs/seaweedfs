@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -145,4 +146,42 @@ func TestSendHeartbeatKeepsAServerSendingOnlyItsAddress(t *testing.T) {
 	}
 	require.True(t, ms.Topo.DataNodeExists("", "", "10.0.0.1:8080"))
 	assert.Len(t, ms.Topo.Lookup("", 7), 1)
+}
+
+// A server's first volume report since the leader changed starts the file ids a
+// margin past an id this master may not have handed out, also when the server
+// sent only its address before.
+func TestSendHeartbeatAddressIsNotAFileKeyReport(t *testing.T) {
+	ms := newLeaderMaster()
+	ms.clientChans = make(map[string]chan *master_pb.KeepConnectedResponse)
+	ended := make(chan struct{})
+	t.Cleanup(func() { <-ended }) // once the stream's own cleanup has ended it
+	holder := newSilentHeartbeatStream(t, &master_pb.Heartbeat{
+		Ip:              "10.0.0.1",
+		Port:            8080,
+		MaxVolumeCounts: map[string]uint32{"": 10},
+		Volumes:         []*master_pb.VolumeInformationMessage{{Id: 7, Version: 3}},
+	})
+	go func() {
+		defer close(ended)
+		ms.SendHeartbeat(holder)
+	}()
+	require.Eventually(t, func() bool { return len(ms.Topo.Lookup("", 7)) == 1 }, 5*time.Second, 10*time.Millisecond)
+	assign := func() uint64 {
+		resp, err := ms.Assign(context.Background(), &master_pb.AssignRequest{Count: 1, ExpectedDataSize: 1})
+		require.NoError(t, err)
+		fid, err := needle.ParseFileIdFromString(resp.Fid)
+		require.NoError(t, err)
+		return uint64(fid.Key)
+	}
+
+	late := assign() + 10
+	require.Less(t, late, ms.Topo.FileIdCeiling())
+	for _, heartbeat := range []*master_pb.Heartbeat{
+		{Ip: "10.0.0.2", Port: 8080},
+		{Ip: "10.0.0.2", Port: 8080, MaxFileKey: late, HasNoVolumes: true},
+	} {
+		require.ErrorIs(t, ms.SendHeartbeat(&fakeHeartbeatStream{heartbeats: []*master_pb.Heartbeat{heartbeat}}), io.EOF)
+	}
+	assert.Greater(t, assign(), late+1<<20)
 }
