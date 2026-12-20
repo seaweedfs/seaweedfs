@@ -5486,8 +5486,10 @@ impl Volume {
             // remote-tiered: no writes, deletes allowed
             if !live {
                 self.no_write.store(NO_WRITE_CAN_DELETE, Ordering::Release);
-            } else {
-                self.mark_tiered_deletable();
+            } else if !self.mark_tiered_deletable() && !self.is_no_write_or_delete() {
+                // the remote file takes no appends, also when nothing froze
+                // the volume before the upload
+                self.set_no_write_flag(NO_WRITE_CAN_DELETE, true);
             }
         } else if !self.volume_info.read().unwrap().read_only_can_delete {
             // only clear the remoteness-derived flag, not an operator mark
@@ -13162,6 +13164,36 @@ mod tests {
             "a replicated volume keeps refusing deletes until its next load"
         );
         assert!(!v.is_no_write_can_delete());
+    }
+
+    /// The remote file takes no appends, so a replicated volume that was not
+    /// frozen before the upload refuses writes too, and still accepts deletes.
+    #[test]
+    fn test_update_remote_files_refuses_writes_on_an_unfrozen_replicated_volume() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let v = make_test_volume(dir);
+        v.super_block.write().unwrap().replica_placement =
+            crate::storage::super_block::ReplicaPlacement::from_string("001").unwrap();
+
+        v.update_remote_files(|files| files.push(Default::default()))
+            .unwrap();
+
+        let mut n = Needle {
+            id: NeedleId(7),
+            cookie: Cookie(0x1234),
+            data: b"late".to_vec(),
+            data_size: 4,
+            ..Needle::default()
+        };
+        for fsync in [false, true] {
+            let written = v.write_needle(&mut n, true, fsync);
+            assert!(
+                matches!(written, Err(VolumeError::ReadOnly(_))),
+                "fsync={fsync}: {written:?}"
+            );
+        }
+        assert!(!v.is_no_write_or_delete());
     }
 
     /// An I/O quarantine is not the tier upload's to lift: a live tier-up
