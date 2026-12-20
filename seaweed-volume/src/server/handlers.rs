@@ -3025,6 +3025,23 @@ async fn read_upload_body(body: Body, limit: usize, expect: usize) -> Result<Vec
     Ok(data)
 }
 
+/// Reads the rest of a write's body without keeping it, refusing more than
+/// `limit` bytes.
+async fn discard_upload_body<S>(stream: &mut S, mut limit: usize) -> Result<(), String>
+where
+    S: futures::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin,
+{
+    use futures::StreamExt;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        if chunk.len() > limit {
+            return Err("length limit exceeded".to_string());
+        }
+        limit -= chunk.len();
+    }
+    Ok(())
+}
+
 /// Reads one multipart part's data as it arrives, into Go's eager buffer when
 /// the part can become the needle's data.
 async fn read_upload_part(
@@ -3287,9 +3304,17 @@ pub async fn post_handler(
             .unwrap_or_default();
 
         // The parts are read off the request as it arrives, so the only copy
-        // of the file data is the buffer it is read into.
+        // of the file data is the buffer it is read into. How much of the body
+        // they took is counted for the rest of it.
+        use futures::StreamExt;
+        let mut read = 0usize;
+        let mut stream = body.into_data_stream().fuse();
         let mut multipart = multer::Multipart::with_constraints(
-            body.into_data_stream(),
+            (&mut stream).inspect(|chunk| {
+                if let Ok(chunk) = chunk {
+                    read += chunk.len();
+                }
+            }),
             boundary,
             multer::Constraints::new().size_limit(
                 multer::SizeLimit::new()
@@ -3398,6 +3423,15 @@ pub async fn post_handler(
                 }
             }
             seen_part = true;
+        }
+        // The rest of the body, past the parts, is read without keeping or
+        // parsing it, so a body that cannot be read or runs past the limit
+        // fails the write, as it did when the body was read first. Go does not
+        // read past the parts: it stores the write and leaves the rest to the
+        // connection.
+        drop(multipart);
+        if let Err(e) = discard_upload_body(&mut stream, body_limit.saturating_sub(read)).await {
+            return body_read_error(e);
         }
 
         if let Some(data) = file_data {
@@ -10935,6 +10969,61 @@ Content-Type: application/octet-stream\r\n\r\n"
                 } else {
                     assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
                     assert!(found.is_err(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// The body past the parts is read without keeping it: one that then
+    /// fails or runs past the limit fails the write, after a closed form or a
+    /// malformed part alike; one that ends well stores the file.
+    #[tokio::test]
+    async fn http_upload_reads_the_body_past_the_parts() {
+        let payload = vec![5u8; 100];
+        let form = upload_form(&payload);
+        let malformed = [
+            &form[..form.len() - b"--\r\n".len()],
+            &b"\r\nno colon here\r\n\r\n"[..],
+        ]
+        .concat();
+        // (case, file size limit, length of the body past the form, whether
+        // the body fails at its end, the message of a refusal)
+        let cases = [
+            ("body fails", 0, 64 << 10, true, Some("client went away")),
+            (
+                "body past the limit",
+                1024,
+                1024 + UPLOAD_BODY_OVERHEAD + 1,
+                false,
+                Some("file over the limited 1024 bytes"),
+            ),
+            ("body ends well", 0, 64 << 10, false, None),
+        ];
+        let mut id = 0x6e7a_0d50u64;
+        for (form_case, form) in [("closed form", &form), ("malformed part", &malformed)] {
+            for (name, limit, tail, broken, refusal) in cases {
+                let tmp = tempfile::TempDir::new().unwrap();
+                let mut state = volume_test_state(&tmp);
+                Arc::get_mut(&mut state).unwrap().file_size_limit_bytes = limit;
+                id += 1;
+                let mut body = form.clone();
+                body.resize(body.len() + tail, b'x');
+                let (status, text) = post_form_paced(&state, id, &body, 7 << 10, broken).await;
+                let case = format!("{form_case}, {name}: {text}");
+                match refusal {
+                    Some(refusal) => {
+                        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+                        assert!(text.contains(refusal), "{case}");
+                        assert!(stored_upload(&state, id).is_err(), "{case}");
+                    }
+                    None => {
+                        assert_eq!(status, StatusCode::CREATED, "{case}");
+                        assert_eq!(
+                            stored_upload(&state, id).as_deref(),
+                            Ok(&payload[..]),
+                            "{case}"
+                        );
+                    }
                 }
             }
         }
