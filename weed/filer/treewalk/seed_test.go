@@ -356,6 +356,87 @@ func TestSeedLeavesOutADirectoryRenamedAwayBeforeItsParentWasListed(t *testing.T
 	}
 }
 
+// beforeListClient calls before ahead of each listing it sends, with how many
+// it sent so far.
+type beforeListClient struct {
+	filer_pb.FilerClient
+	lists  atomic.Int32
+	before func(sent int32)
+}
+
+func (c *beforeListClient) WithFilerClient(streaming bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	if !streaming {
+		c.before(c.lists.Add(1) - 1)
+	}
+	return c.FilerClient.WithFilerClient(streaming, fn)
+}
+
+// TestSeedLeavesOutADirectoryAFileReplaced has a file take the place of a
+// directory just before its parent's listing reads it. The listing shows the
+// file, so what was in the directory was never counted, and the events that
+// take it away must not change the count.
+func TestSeedLeavesOutADirectoryAFileReplaced(t *testing.T) {
+	remove := func(f *treewalktest.Filer) {
+		f.Remove("/r/e")
+		f.Put("/r/e", 5, 1)
+	}
+	rename := func(f *treewalktest.Filer) {
+		f.Rename("/r/e", "/o/e")
+		f.Put("/r/e", 5, 1)
+	}
+	// made a directory again, its entries are counted from their events
+	again := func(f *treewalktest.Filer) {
+		remove(f)
+		time.AfterFunc(50*time.Millisecond, func() {
+			f.Remove("/r/e")
+			f.Put("/r/e/b", 7, 1)
+			f.Put("/r/e/c", 9, 1)
+			f.Remove("/r/e/b")
+		})
+	}
+	for _, tc := range []struct {
+		name          string
+		replace       func(f *treewalktest.Filer)
+		afterSnapshot bool
+	}{
+		{"removed before the snapshot", remove, false},
+		{"removed after the snapshot", remove, true},
+		{"renamed before the snapshot", rename, false},
+		{"renamed after the snapshot", rename, true},
+		{"made again, before the snapshot", again, false},
+		{"made again, after the snapshot", again, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := treewalktest.NewFiler()
+			f.Mkdir("/o")
+			f.Put("/r/e/a", 476, 1)
+			f.Put("/r/e/x/y", 20, 1)
+			client := &beforeListClient{FilerClient: treewalktest.Serve(t, f), before: func(int32) {}}
+			// the seed lists /r once for its starting snapshot before the walk does
+			if tc.afterSnapshot {
+				var listings atomic.Int32
+				f.BeforeList = func(dir string) {
+					if dir == "/r" && listings.Add(1) == 2 {
+						tc.replace(f)
+					}
+				}
+			} else {
+				client.before = func(sent int32) {
+					if sent == 1 {
+						tc.replace(f)
+					}
+				}
+			}
+			seed, counted := newSeedForTest(t, client, 1, 10)
+			atNs, err := seed.Run(context.Background(), "/r")
+			if err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			counted.compare(f.At(atNs), "/r", "")
+		})
+	}
+}
+
 // TestSeedRecognizesAMoveListedBeforeItsEvents moves a directory into the tree
 // before the walk lists its new parent, and logs the move a while after that
 // listing ended. The listing already counted what the events report.

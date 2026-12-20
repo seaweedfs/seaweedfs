@@ -87,6 +87,8 @@ type seedPage[V any] struct {
 	snapshot int64
 	endNs    int64
 	values   map[string]*V // nil once the page expired
+	// made are the names an event made a directory after the snapshot
+	made map[string]bool
 }
 
 func (p *seedPage[V]) covers(name string) bool {
@@ -101,8 +103,9 @@ type seedDir[V any] struct {
 	parent   *seedDir[V]
 	pages    []*seedPage[V] // in name order
 	children map[string]*seedDir[V]
-	// gone are subdirectories missing from the listing that went away after
-	// it; what was below them was never counted, so their events are left out
+	// gone are subdirectories the walk did not go into that went away after
+	// the listing; what was below them was never counted, so their events are
+	// left out
 	gone map[string]bool
 	// held counts what keeps the directory: one until it is done, each page
 	// not expired and each child kept
@@ -488,7 +491,7 @@ func (r *seedRun[V]) advance(position int64) {
 			break
 		}
 		r.held -= len(p.values)
-		p.values = nil
+		p.values, p.made = nil, nil
 		r.release(p.dir)
 		expired++
 	}
@@ -535,13 +538,14 @@ func (r *seedRun[V]) applySide(dir util.FullPath, name string, tsNs int64, from,
 			d = child
 			continue
 		}
-		if _, listed := p.values[part]; p.values == nil || listed {
+		if p.values == nil || p.made[part] {
 			// the directory was walked and is no longer kept, or was created
 			// after its page: its entries change by the event
 			r.seed.Change(dir, name, r.value(from), r.value(to))
 			return
 		}
-		// missing from the walk and not created since: never counted
+		// missing from the page or a file in it, and not made a directory
+		// since: never counted
 		return
 	}
 
@@ -559,7 +563,13 @@ func (r *seedRun[V]) applySide(dir util.FullPath, name string, tsNs int64, from,
 		}
 		p.values[name] = toValue
 		r.seed.Change(dir, name, counted, toValue)
-		if to == nil && from != nil && from.IsDirectory && counted == nil && d.children[name] == nil {
+		if to != nil && to.IsDirectory {
+			if p.made == nil {
+				p.made = make(map[string]bool)
+			}
+			p.made[name] = true
+		}
+		if to == nil && from != nil && from.IsDirectory && !p.made[name] && d.children[name] == nil {
 			if d.gone == nil {
 				d.gone = make(map[string]bool)
 			}
