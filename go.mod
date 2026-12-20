@@ -104,7 +104,6 @@ require (
 	github.com/twmb/avro v1.11.0
 	github.com/twpayne/go-geom v1.6.1
 	github.com/tylertreat/BoomFilters v0.0.0-20210315201527-1a82519a3e43
-	github.com/valyala/bytebufferpool v1.0.0
 	github.com/viant/ptrie v1.0.1
 	github.com/winfsp/cgofuse v1.6.1-0.20260531120352-2fa812d1bdc7
 	github.com/xdg-go/scram v1.2.0

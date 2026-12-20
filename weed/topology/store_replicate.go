@@ -20,7 +20,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"github.com/seaweedfs/seaweedfs/weed/util/buffer_pool"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"google.golang.org/grpc"
 )
@@ -163,7 +162,10 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 			inFlightGauge.Inc()
 			defer inFlightGauge.Dec()
 
+			var forwards sync.WaitGroup
+			forwards.Add(replicaCount)
 			remoteErr = DistributedOperation(ctx, remoteLocations, func(ctx context.Context, location operation.Location) error {
+				defer forwards.Done()
 				u := url.URL{
 					Scheme: "http",
 					Host:   location.Url,
@@ -184,9 +186,6 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 				}
 				u.RawQuery = q.Encode()
 
-				bytesBuffer := buffer_pool.SyncPoolGetBuffer()
-				defer buffer_pool.SyncPoolPutBuffer(bytesBuffer)
-
 				var jwt security.EncodedJwt
 				if replicaJwt != nil {
 					jwt = replicaJwt()
@@ -204,7 +203,6 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 					Jwt:               jwt,
 					Md5:               contentMd5,
 					ContentCrc32c:     contentCrc32c,
-					BytesBuffer:       bytesBuffer,
 					MaxAttempts:       1, // fail fast on a dead replica; the client write retries
 				}
 
@@ -219,6 +217,10 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 				}
 				return uploadErr
 			})
+			// The first failure cancels the other forwards without waiting for
+			// them, and each sends n.Data, which the caller reuses after the
+			// write, until it returns.
+			forwards.Wait()
 			stats.VolumeServerRequestHistogram.WithLabelValues(stats.WriteToReplicas).Observe(time.Since(start).Seconds())
 			if remoteErr != nil {
 				stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorWriteToReplicas).Inc()
