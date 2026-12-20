@@ -77,10 +77,11 @@ func ParseRequest(r *http.Request) *CORSRequest {
 		corsReq.IsPreflightRequest = true
 		corsReq.AccessControlRequestMethod = r.Header.Get("Access-Control-Request-Method")
 
-		if headers := r.Header.Get("Access-Control-Request-Headers"); headers != "" {
-			corsReq.AccessControlRequestHeaders = strings.Split(headers, ",")
-			for i := range corsReq.AccessControlRequestHeaders {
-				corsReq.AccessControlRequestHeaders[i] = strings.TrimSpace(corsReq.AccessControlRequestHeaders[i])
+		for _, headers := range r.Header.Values("Access-Control-Request-Headers") {
+			for _, header := range strings.Split(headers, ",") {
+				if header = strings.TrimSpace(header); header != "" {
+					corsReq.AccessControlRequestHeaders = append(corsReq.AccessControlRequestHeaders, header)
+				}
 			}
 		}
 	}
@@ -170,17 +171,12 @@ func EvaluateRequest(config *CORSConfiguration, corsReq *CORSRequest) (*CORSResp
 	}
 
 	// Find the first rule that matches the request
-	var fallbackPreflight *CORSResponse
 	for _, rule := range config.CORSRules {
 		if matchesOrigin(rule.AllowedOrigins, corsReq.Origin) {
 			// For preflight requests, check method and requested headers before selecting a rule
 			if corsReq.IsPreflightRequest {
-				resp, allowed := buildPreflightResponse(&rule, corsReq)
-				if allowed {
+				if resp, allowed := buildPreflightResponse(&rule, corsReq); allowed {
 					return resp, nil
-				}
-				if fallbackPreflight == nil {
-					fallbackPreflight = resp
 				}
 			} else {
 				// For actual requests, check method
@@ -189,10 +185,6 @@ func EvaluateRequest(config *CORSConfiguration, corsReq *CORSRequest) (*CORSResp
 				}
 			}
 		}
-	}
-
-	if fallbackPreflight != nil {
-		return fallbackPreflight, nil
 	}
 
 	return nil, fmt.Errorf("no matching CORS rule found")
@@ -368,11 +360,6 @@ func matchWildcard(pattern, text string) bool {
 
 // matchesHeader checks if a header is allowed
 func matchesHeader(allowedHeaders []string, header string) bool {
-	// If no headers are specified, all headers are allowed
-	if len(allowedHeaders) == 0 {
-		return true
-	}
-
 	// Header matching is case-insensitive
 	header = strings.ToLower(header)
 
