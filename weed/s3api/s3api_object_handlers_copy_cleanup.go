@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -25,7 +26,9 @@ const chunkCopyConcurrency = 4
 // ctx is the copy request's: once its client is gone no further chunk copy is
 // started, the ones running are waited for, and the copy fails like any other
 // (its chunks are deleted). A copy nobody waits for would otherwise keep its
-// upload slot and move every remaining byte through the volumes.
+// upload slot and move every remaining byte through the volumes. A copy whose
+// every chunk was copied is finished and returned, even if its client left
+// after the last chunk started.
 func (s3a *S3ApiServer) copyChunksConcurrently(ctx context.Context, n int, copyOne func(i int) (*filer_pb.FileChunk, error)) ([]*filer_pb.FileChunk, error) {
 	dstChunks := make([]*filer_pb.FileChunk, n)
 	executor := util.NewLimitedConcurrentExecutor(chunkCopyConcurrency)
@@ -60,7 +63,9 @@ func (s3a *S3ApiServer) copyChunksConcurrently(ctx context.Context, n int, copyO
 			firstErr = err
 		}
 	}
-	if firstErr == nil {
+	// Without a failure, a chunk is left uncopied only because the client left
+	// before its copy started.
+	if firstErr == nil && slices.Contains(dstChunks, nil) {
 		firstErr = copyAbandoned(ctx)
 	}
 	if firstErr != nil {

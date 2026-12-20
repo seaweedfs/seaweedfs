@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -88,6 +89,56 @@ func TestCopyChunksWithALiveClientCopiesEveryChunk(t *testing.T) {
 	}
 	if deleted := f.deletedFids(); len(deleted) != 0 {
 		t.Fatalf("a finished copy deleted %v", deleted)
+	}
+}
+
+// A client that leaves once the last chunk copy has started does not undo a
+// copy whose every chunk then completes: it is returned and nothing is deleted,
+// in every chunk loop.
+func TestCopyWhoseChunksAllCompletedIsKeptWhenItsClientLeavesAfterTheLast(t *testing.T) {
+	cases := []struct {
+		name string
+		copy func(f *chunkCopyFixture, ctx context.Context) ([]*filer_pb.FileChunk, error)
+	}{
+		{"copyChunks", func(f *chunkCopyFixture, ctx context.Context) ([]*filer_pb.FileChunk, error) {
+			return f.s3a.copyChunks(ctx, f.entry, "/buckets/b/dst")
+		}},
+		{"copyChunksForRange", func(f *chunkCopyFixture, ctx context.Context) ([]*filer_pb.FileChunk, error) {
+			chunks, _, err := f.s3a.copyChunksForRange(ctx, f.entry, 0, 47, "/buckets/b/dst")
+			return chunks, err
+		}},
+		{"copyMultipartSSEKMSChunks", func(f *chunkCopyFixture, ctx context.Context) ([]*filer_pb.FileChunk, error) {
+			chunks, _, err := f.s3a.copyMultipartSSEKMSChunks(ctx, f.entry, "", nil, false, "/buckets/b/dst", "b")
+			return chunks, err
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, _ := abandonFixture(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			// the client leaves as the last of the 12 chunks reaches its volume
+			var stores atomic.Int32
+			f.volume.beforeStore = func(string) {
+				if stores.Add(1) == 12 {
+					cancel()
+				}
+			}
+
+			dstChunks, err := c.copy(f, ctx)
+			if ctx.Err() == nil {
+				t.Fatal("the client never left; the test proves nothing")
+			}
+			if err != nil || len(dstChunks) != 12 {
+				t.Fatalf("%s = %d chunks, %v; want 12, nil", c.name, len(dstChunks), err)
+			}
+			if copied := f.copiedFids(); len(copied) != 12 {
+				t.Fatalf("%d of 12 chunks were copied", len(copied))
+			}
+			if deleted := f.deletedFids(); len(deleted) != 0 {
+				t.Fatalf("a completed copy deleted %v", deleted)
+			}
+		})
 	}
 }
 
