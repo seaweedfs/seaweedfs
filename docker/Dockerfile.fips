@@ -1,0 +1,101 @@
+# FIPS 140-3 image: weed built on the Go Cryptographic Module v1.0.0
+# (GOFIPS140), and the Rust binaries linked against the AWS-LC 4 Cryptographic
+# Module (static), CMVP #5596, built from its validated source as section 11.1
+# of its Security Policy prescribes, on its tested operating system, Amazon
+# Linux 2023. Build natively on amd64 or arm64.
+FROM golang:1.27-alpine AS builder
+RUN apk add git
+ARG BRANCH=${BRANCH:-master}
+RUN git clone --no-single-branch --tags https://github.com/seaweedfs/seaweedfs /go/src/github.com/seaweedfs/seaweedfs
+RUN cd /go/src/github.com/seaweedfs/seaweedfs && \
+    (git checkout $BRANCH || \
+     (git fetch --all --tags --prune && git checkout $BRANCH))
+ARG TAGS
+RUN cd /go/src/github.com/seaweedfs/seaweedfs/weed \
+  && export LDFLAGS="-X github.com/seaweedfs/seaweedfs/weed/util/version.COMMIT=$(git rev-parse --short HEAD)" \
+  && CGO_ENABLED=0 GOFIPS140=v1.0.0 go build -tags "$TAGS" -ldflags "-extldflags -static ${LDFLAGS}" -o /go/bin/weed . \
+  && go version -m /go/bin/weed | grep -q 'GOFIPS140=v1.0.0'
+
+FROM amazonlinux:2023 AS aws_lc
+ARG AWS_LC_COMMIT=1276fc7d9cd0f509000294e9657914c3a23e65d2
+ARG AWS_LC_SHA256=33b5443d2213bfca45071b300daeb45decf13e3b46f726890b48d6267968f049
+RUN dnf -y groupinstall "Development Tools" \
+ && dnf -y install cmake3 golang unzip clang-devel \
+ && dnf clean all
+RUN mkdir /src && cd /src \
+ && curl -fsSL -o aws-lc-${AWS_LC_COMMIT}.zip https://github.com/aws/aws-lc/archive/${AWS_LC_COMMIT}.zip \
+ && echo "${AWS_LC_SHA256}  aws-lc-${AWS_LC_COMMIT}.zip" | sha256sum -c - \
+ && unzip -q aws-lc-${AWS_LC_COMMIT}.zip \
+ && mkdir aws-lc-${AWS_LC_COMMIT}/build && cd aws-lc-${AWS_LC_COMMIT}/build \
+ && cmake3 -DFIPS=1 -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_PREFIX=/opt/aws-lc-fips .. \
+ && make -j"$(nproc)" \
+ && test "$(./tool/bssl isfips)" = 1 \
+ && make install \
+ && cd / && rm -rf /src
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+ENV PATH=/root/.cargo/bin:$PATH
+RUN cargo install --locked bindgen-cli@0.73.2
+COPY --chmod=0755 aws-lc-rust-bindings.sh /usr/local/bin/
+RUN aws-lc-rust-bindings.sh /opt/aws-lc-fips
+
+FROM aws_lc AS rust_builder
+ARG TAGS
+COPY --from=builder /go/src/github.com/seaweedfs/seaweedfs/seaweed-volume /build/seaweed-volume
+COPY --from=builder /go/src/github.com/seaweedfs/seaweedfs/seaweed-common /build/seaweed-common
+COPY --from=builder /go/src/github.com/seaweedfs/seaweedfs/seaweed-worker /build/seaweed-worker
+COPY --from=builder /go/src/github.com/seaweedfs/seaweedfs/seaweed-vector /build/seaweed-vector
+COPY --from=builder /go/src/github.com/seaweedfs/seaweedfs/weed /build/weed
+ENV AWS_LC_FIPS_SYS_SYSTEM_DIR=/opt/aws-lc-fips
+RUN cd /build/seaweed-volume \
+ && case ",$TAGS," in *,5BytesOffset,*) features= ;; *) features=--no-default-features ;; esac \
+ && cargo build --release $features --features fips \
+ && cp target/release/weed-volume /weed-volume
+# lance's build scripts look for a protoc; use the one protoc-bin-vendored ships.
+RUN cd /build/seaweed-worker \
+ && cargo fetch \
+ && case "$(uname -m)" in aarch64) host=linux-aarch_64 ;; *) host=linux-$(uname -m) ;; esac \
+ && version=$(awk "/^name = \"protoc-bin-vendored-$host\"\$/{found=1; next} found && /^version = /{gsub(/\"/,\"\",\$3); print \$3; exit}" Cargo.lock) \
+ && export PROTOC=$(find /root/.cargo/registry/src -path "*protoc-bin-vendored-$host-$version/bin/protoc" | head -1) \
+ && test -x "$PROTOC" \
+ && cargo build --release -p weed-lance-worker --features weed-lance-worker/fips \
+ && cp target/release/weed-worker /weed-worker \
+ && cd /build/seaweed-vector \
+ && cargo build --release -p weed-vector-server --features fips \
+ && cp target/release/weed-vector /weed-vector
+# Each binary carries the validated module, statically linked, and no other.
+RUN for b in /weed-volume /weed-worker /weed-vector; do \
+      nm "$b" | grep -q ' T awslc_version_string$' \
+      && test "$(strings "$b" | grep -E '^AWS-LC FIPS [0-9]' | sort -u)" = "AWS-LC FIPS 4.0.0" \
+      || { echo "$b is not linked against AWS-LC FIPS 4.0.0" >&2; exit 1; }; \
+    done
+
+FROM amazonlinux:2023 AS final
+LABEL author="Chris Lu"
+RUN dnf -y upgrade \
+ && dnf -y install fuse shadow-utils util-linux \
+ && dnf clean all \
+ && groupadd -g 1000 seaweed \
+ && useradd -u 1000 -g seaweed -m -s /sbin/nologin seaweed \
+ && printf '#!/bin/sh\nu=$1\nshift\nHOME=$(getent passwd "$u" | cut -d: -f6) exec setpriv --reuid="$u" --regid="$u" --init-groups "$@"\n' > /usr/sbin/su-exec \
+ && chmod 0755 /usr/sbin/su-exec
+COPY --from=builder /go/bin/weed /usr/bin/
+COPY --from=rust_builder /weed-volume /weed-worker /weed-vector /usr/bin/
+RUN mkdir -p /etc/seaweedfs
+COPY --from=builder /go/src/github.com/seaweedfs/seaweedfs/docker/filer.toml /etc/seaweedfs/filer.toml
+COPY --from=builder /go/src/github.com/seaweedfs/seaweedfs/docker/entrypoint.sh /entrypoint.sh
+
+# FIPS 140-3 mode is on by default for every process (entrypoint.sh)
+# To disable: docker run -e WEED_FIPS_MODE=off ...
+
+EXPOSE 18080 8080 18888 8888 19333 9333 8333 7333
+
+RUN mkdir -p /data/filerldb2 && \
+    chown -R seaweed:seaweed /data && \
+    chown -R seaweed:seaweed /etc/seaweedfs && \
+    chmod 755 /entrypoint.sh
+
+VOLUME /data
+WORKDIR /data
+
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["mini", "-dir=/data"]
