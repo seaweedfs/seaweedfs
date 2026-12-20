@@ -20,10 +20,10 @@ pub type Limit = u64;
 /// What [`raise_to_hard_limit`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpenFileLimit {
-    /// The soft limit was raised from the first value to the second, the hard
-    /// limit.
+    /// The soft limit was raised from the first value to the second: the hard
+    /// limit, or on macOS the per-process maximum when that is lower.
     Raised(Limit, Limit),
-    /// The soft limit already was the hard limit.
+    /// The soft limit already was as high as it can be raised.
     AlreadyAtHardLimit(Limit),
     /// The limit could not be read or set; the message says which call failed.
     Failed(String),
@@ -35,6 +35,35 @@ pub enum OpenFileLimit {
 /// at the start of every Go program. Call it once, early in `main`.
 pub fn raise_to_hard_limit() -> OpenFileLimit {
     raise_to_hard_limit_inner()
+}
+
+/// macOS refuses a soft limit above `kern.maxfilesperproc`, and its hard limit
+/// is often unlimited, so the Go runtime caps the value there too.
+#[cfg(target_os = "macos")]
+fn highest_soft_limit(hard: Limit) -> Limit {
+    let mut per_process: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&per_process);
+    // SAFETY: the name is NUL-terminated, and `sysctlbyname` writes at most
+    // `size` bytes into `per_process`.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&raw mut per_process).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && per_process > 0 {
+        hard.min(per_process as Limit)
+    } else {
+        hard
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn highest_soft_limit(hard: Limit) -> Limit {
+    hard
 }
 
 #[cfg(unix)]
@@ -52,21 +81,20 @@ fn raise_to_hard_limit_inner() -> OpenFileLimit {
         ));
     }
     let soft = limit.rlim_cur;
-    let hard = limit.rlim_max;
-    if soft >= hard {
+    let highest = highest_soft_limit(limit.rlim_max);
+    if soft >= highest {
         return OpenFileLimit::AlreadyAtHardLimit(soft);
     }
-    limit.rlim_cur = hard;
-    // SAFETY: `setrlimit` only reads the struct it is given; a soft limit equal
-    // to the hard limit is always allowed for an unprivileged process.
+    limit.rlim_cur = highest;
+    // SAFETY: `setrlimit` only reads the struct it is given.
     if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
         return OpenFileLimit::Failed(format!(
             "setrlimit(RLIMIT_NOFILE, {}): {}",
-            hard,
+            highest,
             std::io::Error::last_os_error()
         ));
     }
-    OpenFileLimit::Raised(soft, hard)
+    OpenFileLimit::Raised(soft, highest)
 }
 
 #[cfg(not(unix))]

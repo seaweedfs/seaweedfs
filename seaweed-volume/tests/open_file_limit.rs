@@ -54,20 +54,19 @@ fn soft_limit_is_raised_to_the_hard_limit_and_more_files_open() {
     assert_eq!(refused.raw_os_error(), Some(libc::EMFILE), "{refused}");
 
     let raised = raise_to_hard_limit();
-    if cfg!(target_os = "macos") && hard == libc::RLIM_INFINITY {
-        // macOS refuses an unlimited soft limit: the call reports the failure
-        // and leaves the limit as it was.
-        assert!(matches!(raised, OpenFileLimit::Failed(_)), "{raised:?}");
-        assert_eq!(current(), (low, hard));
-        return;
+    let (soft, _) = current();
+    assert_eq!(raised, OpenFileLimit::Raised(low, soft));
+    if cfg!(target_os = "macos") {
+        // kern.maxfilesperproc can be below the hard limit.
+        assert!(soft > low && soft <= hard, "{soft} of {hard}");
+    } else {
+        assert_eq!(soft, hard);
     }
-    assert_eq!(raised, OpenFileLimit::Raised(low, hard));
-    assert_eq!(current(), (hard, hard));
     std::fs::File::open("/dev/null").expect("a file opens once the limit is raised");
 
     // A second call finds nothing to do.
     assert_eq!(
         raise_to_hard_limit(),
-        OpenFileLimit::AlreadyAtHardLimit(hard)
+        OpenFileLimit::AlreadyAtHardLimit(soft)
     );
 }
