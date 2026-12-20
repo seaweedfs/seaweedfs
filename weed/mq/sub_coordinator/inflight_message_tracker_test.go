@@ -197,3 +197,26 @@ func TestRingBufferDuplicateAndUnknownTimestamps(t *testing.T) {
 		}
 	})
 }
+
+func TestAcksAfterBackwardSeek(t *testing.T) {
+	for _, capacity := range []int{1, 2, 8} {
+		imt := NewInflightMessageTracker(capacity)
+		imt.EnflightMessage([]byte("a"), 30)
+		// a seek back resends older messages while a is still in flight
+		imt.EnflightMessage([]byte("b"), 10)
+		imt.EnflightMessage([]byte("c"), 20)
+
+		imt.AcknowledgeMessage([]byte("c"), 20)
+		imt.AcknowledgeMessage([]byte("b"), 10)
+		if got := imt.GetOldestAckedTimestamp(); got != 0 {
+			t.Fatalf("capacity %d: watermark = %d before the first message was acked, want 0", capacity, got)
+		}
+		imt.AcknowledgeMessage([]byte("a"), 30)
+		if got := imt.GetOldestAckedTimestamp(); got != 30 {
+			t.Fatalf("capacity %d: watermark = %d, want 30", capacity, got)
+		}
+		if size := imt.timestamps.size; size != 0 {
+			t.Fatalf("capacity %d: size = %d after every ack, want 0", capacity, size)
+		}
+	}
+}

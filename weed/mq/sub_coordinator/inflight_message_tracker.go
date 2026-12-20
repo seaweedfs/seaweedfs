@@ -165,28 +165,11 @@ func (rb *RingBuffer) AckTimestamp(timestamp int64) {
 	bufLen := len(rb.buffer)
 	startPos := (rb.head + bufLen - rb.size) % bufLen
 
-	// Perform binary search for the first slot with Timestamp >= timestamp.
-	index := sort.Search(rb.size, func(i int) bool {
-		return rb.buffer[(startPos+i)%bufLen].Timestamp >= timestamp
-	})
-
-	// Mark the first unacknowledged slot matching timestamp.
-	found := false
-	for index < rb.size {
-		slot := rb.buffer[(startPos+index)%bufLen]
-		if slot.Timestamp != timestamp {
-			break
-		}
-		if !slot.Acked {
-			slot.Acked = true
-			found = true
-			break
-		}
-		index++
-	}
-	if !found {
+	slot := rb.findUnacked(startPos, timestamp)
+	if slot == nil {
 		return
 	}
+	slot.Acked = true
 
 	// Remove all the continuously acknowledged timestamps from the buffer.
 	for rb.size > 0 {
@@ -201,6 +184,28 @@ func (rb *RingBuffer) AckTimestamp(timestamp int64) {
 		rb.size--
 		startPos = (startPos + 1) % bufLen
 	}
+}
+
+// findUnacked returns the first unacknowledged slot holding timestamp, or nil.
+func (rb *RingBuffer) findUnacked(startPos int, timestamp int64) *TimestampStatus {
+	at := func(i int) *TimestampStatus {
+		return rb.buffer[(startPos+i)%len(rb.buffer)]
+	}
+	index := sort.Search(rb.size, func(i int) bool {
+		return at(i).Timestamp >= timestamp
+	})
+	for ; index < rb.size && at(index).Timestamp == timestamp; index++ {
+		if slot := at(index); !slot.Acked {
+			return slot
+		}
+	}
+	// A backward seek leaves the buffer out of timestamp order.
+	for i := 0; i < rb.size; i++ {
+		if slot := at(i); !slot.Acked && slot.Timestamp == timestamp {
+			return slot
+		}
+	}
+	return nil
 }
 
 // OldestAckedTimestamp returns the oldest that is already acked timestamp in the ring buffer.
