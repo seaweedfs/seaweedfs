@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -172,6 +173,51 @@ func TestAssignFailureMarkedOutOfCapacityAtItsSource(t *testing.T) {
 				if got := isAssignOutOfCapacity(err); got != tc.want {
 					t.Errorf("%s assign error %v out of capacity = %v, want %v", path, err, got, tc.want)
 				}
+			}
+		})
+	}
+}
+
+// A chunk whose write hits a deadline is reassigned. When that reassign fails,
+// the upload's error names both failures; only the assign's own verdict
+// decides whether the client is told to slow down.
+func TestReassignAfterUploadDeadlineJudgedByTheAssign(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		answer string
+		want   s3err.ErrorCode
+	}{
+		{"reassign refused for no free volumes", "assign volume: no free volumes", s3err.ErrInternalError},
+		{"filer reports the reassign deadline", "assign volume: context deadline exceeded", s3err.ErrTooManyRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a := newPutTestServer(t, startFakeFiler(t, &assignAnswerFiler{resp: &filer_pb.AssignVolumeResponse{Error: tc.answer}}))
+			assigns := 0
+			assignFunc := func(ctx context.Context, count int, expectedDataSize uint64) (*operation.VolumeAssignRequest, *operation.AssignResult, error) {
+				assigns++
+				if assigns == 1 {
+					return nil, &operation.AssignResult{Fid: "3,01637037d6", Url: "127.0.0.1:1", PublicUrl: "127.0.0.1:1", Count: 1}, nil
+				}
+				_, err := s3a.assignUploadVolume(ctx, &filer_pb.AssignVolumeRequest{Count: 1})
+				return nil, nil, err
+			}
+			uploadFunc := func(ctx context.Context, data []byte, option *operation.UploadOption) (*operation.UploadResult, error) {
+				return nil, fmt.Errorf("upload data to %s: transport: %w", option.UploadUrl, context.DeadlineExceeded)
+			}
+			_, err := operation.UploadReaderInChunks(context.Background(), bytes.NewReader(make([]byte, 1024)), &operation.ChunkedUploadOption{
+				ChunkSize:      8 * 1024,
+				SmallFileLimit: 256,
+				AssignFunc:     assignFunc,
+				UploadFunc:     uploadFunc,
+			})
+			if err == nil {
+				t.Fatal("upload succeeded, want it to fail")
+			}
+			if assigns != 2 {
+				t.Fatalf("assigns = %d, want the chunk reassigned once", assigns)
+			}
+			if got := mapChunkedUploadErrorToS3Error(context.Background(), err); got != tc.want {
+				t.Errorf("mapChunkedUploadErrorToS3Error(%v) = %v, want %v", err, got, tc.want)
 			}
 		})
 	}
