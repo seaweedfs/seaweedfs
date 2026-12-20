@@ -649,8 +649,11 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 	var quarantinedVolumes int
 	sendFullList, reportGeneration, reportPass := s.volumeReport.begin()
 	maxVolumeCounts := make(map[string]uint32)
-	// Per-disk effective max for DiskTag, captured alongside the per-type sum.
+	// Per-disk effective max and capacity for DiskTag, captured alongside the
+	// per-type sums.
 	diskMaxByID := make(map[int]int32)
+	diskTotalBytesByID := make(map[int]uint64)
+	diskFreeBytesByID := make(map[int]uint64)
 	diskTotalBytes := make(map[string]uint64)
 	diskFreeBytes := make(map[string]uint64)
 	var maxFileKey NeedleId
@@ -675,13 +678,13 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			effectiveMaxCount = 0
 		}
 		maxVolumeCounts[string(location.DiskType)] += uint32(effectiveMaxCount)
+		diskTotalBytesByID[diskID] = location.diskTotalBytes.Load()
+		diskFreeBytesByID[diskID] = location.diskFreeBytes.Load()
 		diskMaxByID[diskID] = effectiveMaxCount
 		// Sum physical capacity per disk type. This assumes one location per
 		// filesystem; if several -dir on one mount share a disk type, its total and
 		// free are both counted once per location, so the used ratio the balance
 		// gate relies on stays correct, but absolute capacity is over-reported.
-		// Reporting per physical disk (mirroring max_volume_count_by_disk) is the
-		// exact fix.
 		diskTotalBytes[string(location.DiskType)] += location.diskTotalBytes.Load()
 		diskFreeBytes[string(location.DiskType)] += location.diskFreeBytes.Load()
 		location.volumesLock.RLock()
@@ -802,6 +805,8 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			DiskId:         uint32(diskID),
 			Tags:           append([]string(nil), loc.Tags...),
 			Type:           string(loc.DiskType),
+			TotalBytes:     diskTotalBytesByID[diskID],
+			FreeBytes:      diskFreeBytesByID[diskID],
 			MaxVolumeCount: int64(diskMaxByID[diskID]),
 		})
 	}

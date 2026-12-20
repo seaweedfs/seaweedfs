@@ -1613,6 +1613,8 @@ fn collect_location_metadata(
                 tags: loc.tags.clone(),
                 r#type: loc.disk_type.to_string(),
                 max_volume_count: max_volume_count as i64,
+                total_bytes: loc.disk_total_bytes.load(Ordering::Relaxed),
+                free_bytes: loc.disk_free_bytes.load(Ordering::Relaxed),
             }
         })
         .collect();
@@ -2666,6 +2668,42 @@ mod tests {
             heartbeat.disk_free_bytes.contains_key(&disk_type),
             "expected a disk_free_bytes entry for the disk type"
         );
+    }
+
+    #[test]
+    fn test_build_heartbeat_reports_bytes_per_disk() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut store = Store::new(NeedleMapKind::InMemory);
+        for (name, free) in [("full", 10), ("empty", 1000)] {
+            let dir = temp_dir.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let dir = dir.to_str().unwrap();
+            store
+                .add_location(
+                    dir,
+                    dir,
+                    8,
+                    DiskType::HardDrive,
+                    MinFreeSpace::Percent(1.0),
+                    Vec::new(),
+                )
+                .unwrap();
+            let loc = store.locations.last().unwrap();
+            loc.disk_total_bytes.store(1000, Ordering::Relaxed);
+            loc.disk_free_bytes.store(free, Ordering::Relaxed);
+        }
+
+        let heartbeat = build_heartbeat(&test_config(), &mut store);
+        let bytes: Vec<_> = heartbeat
+            .disk_tags
+            .iter()
+            .map(|tag| (tag.disk_id, tag.total_bytes, tag.free_bytes))
+            .collect();
+        assert_eq!(bytes, vec![(0, 1000, 10), (1, 1000, 1000)]);
+
+        let disk_type = DiskType::HardDrive.to_string();
+        assert_eq!(heartbeat.disk_total_bytes[&disk_type], 2000);
+        assert_eq!(heartbeat.disk_free_bytes[&disk_type], 1010);
     }
 
     #[test]

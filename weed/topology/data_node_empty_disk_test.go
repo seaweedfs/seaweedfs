@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -84,5 +85,41 @@ func TestToDataNodeInfoFallsBackWhenNoCapacityReported(t *testing.T) {
 	di := dn.ToDataNodeInfo(VolumeFilter{}).DiskInfos[""]
 	if len(di.MaxVolumeCountByDisk) != 0 {
 		t.Fatalf("want no per-disk max (fallback), got %d", len(di.MaxVolumeCountByDisk))
+	}
+}
+
+func TestToDataNodeInfoReportsBytesPerPhysicalDisk(t *testing.T) {
+	topo := NewTopology("weedfs", sequence.NewMemorySequencer(), 32*1024, 5, false)
+	dc := topo.GetOrCreateDataCenter("dc1")
+	rack := dc.GetOrCreateRack("rack1")
+	dn := rack.GetOrCreateDataNode("127.0.0.1", 34534, 0, "127.0.0.1", "", map[string]uint32{"": 200, "ssd": 10})
+	dn.AdjustMaxVolumeCounts(map[string]uint32{"": 200, "ssd": 10})
+	dn.AdjustDiskUsageBytes(map[string]uint64{"": 2000, "ssd": 500}, map[string]uint64{"": 1010, "ssd": 400})
+
+	dn.UpdateDiskTags([]*master_pb.DiskTag{
+		{DiskId: 0, MaxVolumeCount: 100, TotalBytes: 1000, FreeBytes: 10},
+		{DiskId: 1, MaxVolumeCount: 100, TotalBytes: 1000, FreeBytes: 1000},
+		{DiskId: 2, Type: "ssd", MaxVolumeCount: 10, TotalBytes: 500, FreeBytes: 400},
+	})
+
+	free := map[uint32]uint64{}
+	for _, diskInfo := range dn.ToDataNodeInfo(VolumeFilter{}).DiskInfos {
+		for _, disk := range diskInfo.SplitByPhysicalDisk() {
+			free[disk.DiskId] = disk.DiskFreeBytes
+		}
+	}
+	if want := map[uint32]uint64{0: 10, 1: 1000, 2: 400}; !maps.Equal(free, want) {
+		t.Errorf("free bytes by disk: got %v, want %v", free, want)
+	}
+
+	// An older server reports only the sum, which is split evenly.
+	dn.UpdateDiskTags([]*master_pb.DiskTag{
+		{DiskId: 0, MaxVolumeCount: 100},
+		{DiskId: 1, MaxVolumeCount: 100},
+	})
+	for _, disk := range dn.ToDataNodeInfo(VolumeFilter{}).DiskInfos[""].SplitByPhysicalDisk() {
+		if disk.DiskTotalBytes != 1000 || disk.DiskFreeBytes != 505 {
+			t.Errorf("disk %d: want 1000 total / 505 free, got %d / %d", disk.DiskId, disk.DiskTotalBytes, disk.DiskFreeBytes)
+		}
 	}
 }

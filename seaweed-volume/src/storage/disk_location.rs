@@ -1031,6 +1031,8 @@ impl DiskLocation {
     /// Check disk space against min_free_space and update is_disk_space_low.
     pub fn check_disk_space(&self) {
         let (total, free) = get_disk_stats(&self.directory);
+        self.disk_total_bytes.store(total, Ordering::Relaxed);
+        self.disk_free_bytes.store(free, Ordering::Relaxed);
         if total == 0 {
             return;
         }
@@ -1044,8 +1046,6 @@ impl DiskLocation {
                 .saturating_sub(self.reserved_space.load(Ordering::Relaxed)),
             Ordering::Relaxed,
         );
-        self.disk_total_bytes.store(total, Ordering::Relaxed);
-        self.disk_free_bytes.store(free, Ordering::Relaxed);
 
         // Update resource gauges
         crate::metrics::RESOURCE_GAUGE
@@ -2032,6 +2032,29 @@ mod tests {
         .unwrap();
         loc.check_disk_space();
         assert_eq!(loc.available_space.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_check_disk_space_reports_no_bytes_after_a_failed_stat() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("data");
+        let dir = dir.to_str().unwrap();
+        let loc = DiskLocation::new(
+            dir,
+            dir,
+            0,
+            DiskType::HardDrive,
+            MinFreeSpace::Percent(1.0),
+            Vec::new(),
+        )
+        .unwrap();
+        loc.check_disk_space();
+        assert!(loc.disk_total_bytes.load(Ordering::Relaxed) > 0);
+
+        std::fs::remove_dir_all(dir).unwrap();
+        loc.check_disk_space();
+        assert_eq!(loc.disk_total_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(loc.disk_free_bytes.load(Ordering::Relaxed), 0);
     }
 
     // Mirrors Go's TestDiskSpaceLowStaysUntilFreeSpaceIsClearlyBack: a
