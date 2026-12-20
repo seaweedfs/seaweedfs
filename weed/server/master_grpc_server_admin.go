@@ -248,9 +248,17 @@ func (ms *MasterServer) Ping(ctx context.Context, req *master_pb.PingRequest) (r
 		StartTimeNs: time.Now().UnixNano(),
 	}
 	// Empty target is a self-liveness probe and stays unauthenticated.
-	if req.Target != "" && !ms.isKnownPingTarget(ctx, req.Target, req.TargetType) {
-		resp.StopTimeNs = time.Now().UnixNano()
-		return resp, status.Errorf(codes.InvalidArgument, "unknown ping target %s of type %s", req.Target, req.TargetType)
+	if req.Target != "" {
+		// Master targets are configured; the others register their own address.
+		if req.TargetType != cluster.MasterType {
+			if err := ms.checkGrpcAdminAuth(ctx); err != nil {
+				return nil, err
+			}
+		}
+		if !ms.isKnownPingTarget(ctx, req.Target, req.TargetType) {
+			resp.StopTimeNs = time.Now().UnixNano()
+			return resp, status.Errorf(codes.InvalidArgument, "unknown ping target %s of type %s", req.Target, req.TargetType)
+		}
 	}
 	if req.TargetType == cluster.FilerType {
 		pingErr = pb.WithFilerClient(false, 0, pb.ServerAddress(req.Target), ms.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
