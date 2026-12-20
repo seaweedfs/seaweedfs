@@ -74,6 +74,10 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 		return s3err.ErrNone
 	}
 
+	if errors.Is(err, errCopyAbandoned) {
+		return s3err.ErrClientDisconnected
+	}
+
 	// Check for read-only errors (quota enforcement)
 	// Uses errors.Is() to properly detect wrapped errors
 	if errors.Is(err, weed_server.ErrReadOnly) {

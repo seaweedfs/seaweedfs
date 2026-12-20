@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 )
 
 // abandonFixture is a source object of 12 readable chunks whose copy is
@@ -101,5 +102,14 @@ func TestCopyChunksOfAnAlreadyAbandonedRequestStartsNothing(t *testing.T) {
 	}
 	if copied := f.copiedFids(); len(copied) != 0 {
 		t.Fatalf("an already abandoned copy wrote %v", copied)
+	}
+}
+
+// An abandoned copy is the client's doing: it must not count as a 5xx.
+func TestAbandonedCopyIsAClientDisconnect(t *testing.T) {
+	f, ctx := abandonFixture(t)
+	_, err := f.s3a.copyChunks(ctx, f.entry, "/buckets/b/dst")
+	if got := f.s3a.mapCopyErrorToS3Error(err); got != s3err.ErrClientDisconnected {
+		t.Fatalf("mapCopyErrorToS3Error(%v) = %v, want ErrClientDisconnected", err, got)
 	}
 }

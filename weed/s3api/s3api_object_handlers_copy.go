@@ -683,7 +683,11 @@ func (s3a *S3ApiServer) CopyObjectHandler(w http.ResponseWriter, r *http.Request
 		// Use unified copy strategy approach
 		dstChunks, dstMetadata, copyErr := copyObjectData(s3a, entry, r, srcBucket, dstBucket, srcObject, dstObject)
 		if copyErr != nil {
-			glog.Errorf("CopyObjectHandler unified copy error: %v", copyErr)
+			if errors.Is(copyErr, errCopyAbandoned) {
+				glog.V(1).Infof("CopyObjectHandler: copy stopped, client gone: %v", copyErr)
+			} else {
+				glog.Errorf("CopyObjectHandler unified copy error: %v", copyErr)
+			}
 			// Map errors to appropriate S3 errors
 			errCode := s3a.mapCopyErrorToS3Error(copyErr)
 			keepAlive.writeError(errCode)
@@ -1461,7 +1465,11 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		// Copy chunks that overlap with the range
 		dstChunks, partMd5, err := copyPartData(s3a, r.Context(), entry, startOffset, endOffset, dstAssignPath)
 		if err != nil {
-			glog.Errorf("CopyObjectPartHandler copy chunks error: %v", err)
+			if errors.Is(err, errCopyAbandoned) {
+				glog.V(1).Infof("CopyObjectPartHandler: copy stopped, client gone: %v", err)
+			} else {
+				glog.Errorf("CopyObjectPartHandler copy chunks error: %v", err)
+			}
 			keepAlive.writeError(s3a.mapCopyErrorToS3Error(err))
 			return
 		}
