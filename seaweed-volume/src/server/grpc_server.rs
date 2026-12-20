@@ -33,8 +33,8 @@ use super::volume_server::VolumeServerState;
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
-fn volume_is_remote_only(dat_path: &str, has_remote_file: bool) -> bool {
-    has_remote_file && !std::path::Path::new(dat_path).exists()
+fn volume_is_remote_only(vol: &crate::storage::volume::Volume) -> bool {
+    vol.remote_dat_file().is_some()
 }
 
 /// Map a numeric `VolumeScrubMode` to its proto enum name, matching Go's
@@ -4945,9 +4945,9 @@ impl VolumeServer for VolumeGrpcService {
 
             let dat_path = vol.dat_path();
 
-            // Match Go's DiskFile check: if the .dat file is still local, we can
-            // keep tiering it even when remote file entries already exist.
-            if volume_is_remote_only(&dat_path, vol.has_remote_file()) {
+            // Match Go's DiskFile check: the backend in use decides, not a .dat
+            // that a tier-up left on disk.
+            if volume_is_remote_only(&vol) {
                 // Already on remote -- return empty stream (matches Go: returns nil)
                 let stream = tokio_stream::empty();
                 return Ok(Response::new(
@@ -9470,18 +9470,32 @@ mod tests {
     }
 
     #[test]
-    fn test_volume_is_remote_only_requires_missing_local_dat_file() {
-        let temp_dir = tempfile::tempdir().unwrap();
+    fn test_volume_is_remote_only_ignores_a_leftover_local_dat_file() {
+        let (service, temp_dir) = make_local_service_with_volume("", None);
         let dat_path = temp_dir.path().join("1.dat");
-        std::fs::write(&dat_path, b"dat").unwrap();
+        register_tier_backend("s3.remote_only", "http://127.0.0.1:1".to_string());
+        let store = service.state.store.read().unwrap();
+        let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
 
-        assert!(!volume_is_remote_only(dat_path.to_str().unwrap(), true));
-        assert!(!volume_is_remote_only(dat_path.to_str().unwrap(), false));
+        vol.update_remote_files(|files| {
+            files.push(volume_server_pb::RemoteFile {
+                backend_type: "s3".to_string(),
+                backend_id: "remote_only".to_string(),
+                key: "1.dat".to_string(),
+                file_size: 8,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert!(!volume_is_remote_only(&vol));
 
-        std::fs::remove_file(&dat_path).unwrap();
-
-        assert!(volume_is_remote_only(dat_path.to_str().unwrap(), true));
-        assert!(!volume_is_remote_only(dat_path.to_str().unwrap(), false));
+        vol.load_remote_dat_file().unwrap();
+        assert!(dat_path.exists());
+        assert!(volume_is_remote_only(&vol));
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.remote_only");
     }
 
     fn spawn_fake_s3_server(
@@ -11174,6 +11188,10 @@ mod tests {
         s3.release.add_permits(1);
         let terminal = tier_move_error(stream).await;
         set_mode(0o755);
+        let retried = service
+            .volume_tier_move_dat_to_remote(tier_up_request("s3.tier_up_unsynced", false))
+            .await
+            .map(|_| ());
         global_s3_tier_registry()
             .write()
             .unwrap()
@@ -11189,6 +11207,7 @@ mod tests {
         );
         let vif = std::fs::read_to_string(tmp.path().join("1.vif")).unwrap();
         assert!(vif.contains("tier_up_unsynced"), "{vif}");
+        retried.expect("the volume already serves from the remote copy, as in Go");
         let _ = s3.shutdown.send(());
     }
 
