@@ -491,13 +491,22 @@ func keepsEntryWrittenDuringStat(t *testing.T, extended map[string][]byte) {
 }
 
 // conflictThenStore has an entry at path for the create's lookup, and answers
-// the lookups after that with then.
+// the lookups after that with thenEntry and then.
 type conflictThenStore struct {
 	*stubFilerStore
-	path  util.FullPath
-	armed bool
-	then  error
-	seen  bool
+	path      util.FullPath
+	armed     bool
+	thenEntry *Entry
+	then      error
+	seen      bool
+	deletes   int
+}
+
+func (s *conflictThenStore) DeleteEntry(ctx context.Context, p util.FullPath) error {
+	if p == s.path {
+		s.deletes++
+	}
+	return s.stubFilerStore.DeleteEntry(ctx, p)
 }
 
 func (s *conflictThenStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
@@ -505,18 +514,28 @@ func (s *conflictThenStore) FindEntry(ctx context.Context, p util.FullPath) (*En
 		return s.stubFilerStore.FindEntry(ctx, p)
 	}
 	if s.seen {
-		return nil, s.then
+		return s.thenEntry, s.then
 	}
 	s.seen = true
 	return &Entry{FullPath: p, Attr: Attr{Mode: 0644}}, nil
 }
 
 // The import that lost to another filer's entry is no answer, even when that
-// entry cannot be read back.
+// entry cannot be read back. Reading it back deletes nothing: what is expired
+// then may be a newer entry by the time it is deleted.
 func TestMaybeLazyFetchFromRemote_LostImportIsNoAnswer(t *testing.T) {
 	const path = util.FullPath("/buckets/mybucket/file.txt")
 	storeDown := errors.New("store down")
-	for name, tc := range map[string]struct{ then, want error }{
+	expired := &Entry{
+		FullPath: path,
+		Attr:     Attr{Mtime: time.Unix(1700000000, 0), Crtime: time.Unix(1700000000, 0), Mode: 0644, TtlSec: 1},
+		Extended: map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")},
+	}
+	for name, tc := range map[string]struct {
+		thenEntry  *Entry
+		then, want error
+	}{
+		"expired since": {thenEntry: expired, want: filer_pb.ErrNotFound},
 		"deleted again": {then: filer_pb.ErrNotFound, want: filer_pb.ErrNotFound},
 		"store fails":   {then: storeDown, want: storeDown},
 	} {
@@ -527,13 +546,14 @@ func TestMaybeLazyFetchFromRemote_LostImportIsNoAnswer(t *testing.T) {
 			f, stub := newPathStatFiler(t, "stub_lazy_lost_import", client)
 			putDirEntry(stub, "/buckets")
 			putDirEntry(stub, "/buckets/mybucket")
-			store := &conflictThenStore{stubFilerStore: stub, path: path, then: tc.then}
+			store := &conflictThenStore{stubFilerStore: stub, path: path, thenEntry: tc.thenEntry, then: tc.then}
 			f.Store = NewFilerStoreWrapper(store)
 			client.write = func() { store.armed = true }
 
 			entry, err := f.FindEntry(context.Background(), path)
 			assert.ErrorIs(t, err, tc.want)
 			assert.Nil(t, entry)
+			assert.Zero(t, store.deletes)
 		})
 	}
 }
