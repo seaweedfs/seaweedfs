@@ -176,7 +176,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 		altRequest.ExpectedDataSize = uint64(chunkSize)
 	}
 
-	var chunks []*filer_pb.FileChunk
+	var chunks, failedChunks []*filer_pb.FileChunk
 	var chunksMu sync.Mutex
 	var fetchAndWriteErr error
 	var wg sync.WaitGroup
@@ -271,6 +271,7 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 				if fetchAndWriteErr == nil {
 					fetchAndWriteErr = err
 				}
+				failedChunks = append(failedChunks, &filer_pb.FileChunk{FileId: assignResult.Fid})
 				chunksMu.Unlock()
 				return
 			}
@@ -303,9 +304,11 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 	})
 	chunksMu.Unlock()
 	if err != nil {
-		// Clean up any chunks that were successfully written before the error.
-		// Without this, partial downloads leave orphaned needles in volume servers
-		// that accumulate across retry cycles and cannot be reclaimed by vacuum.
+		// Clean up every chunk sent to a volume server: a failed write can still
+		// have stored some of its copies. Without this, partial downloads leave
+		// orphaned needles in volume servers that accumulate across retry cycles
+		// and cannot be reclaimed by vacuum.
+		chunks = append(chunks, failedChunks...)
 		if len(chunks) > 0 {
 			fs.filer.DeleteUncommittedChunks(ctx, chunks)
 		}

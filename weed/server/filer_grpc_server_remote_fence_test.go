@@ -2,6 +2,7 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -222,6 +223,55 @@ func TestCacheRemoteObjectChunksFitInANeedle(t *testing.T) {
 				next += int64(chunk.Size)
 			}
 			require.Equal(t, tc.remoteSize, next)
+		})
+	}
+}
+
+// remoteCacheVolumeFailing refuses the chunk at failOffset and accepts the rest.
+type remoteCacheVolumeFailing struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	failOffset int64
+	mu         sync.Mutex
+	sent       []string
+}
+
+func (v *remoteCacheVolumeFailing) FetchAndWriteNeedle(_ context.Context, req *volume_server_pb.FetchAndWriteNeedleRequest) (*volume_server_pb.FetchAndWriteNeedleResponse, error) {
+	v.mu.Lock()
+	v.sent = append(v.sent, fmt.Sprintf("%d,%x%08x", req.VolumeId, req.NeedleId, req.Cookie))
+	v.mu.Unlock()
+	if req.Offset == v.failOffset {
+		return nil, errors.New("remote write needle: connection refused")
+	}
+	return &volume_server_pb.FetchAndWriteNeedleResponse{ETag: "etag"}, nil
+}
+
+// A failed chunk write may have stored some of its copies, so its file id is
+// cleaned up along with those of the chunks that succeeded.
+func TestCacheRemoteObjectCleansUpFailedChunks(t *testing.T) {
+	const chunkSize = 5 * 1024 * 1024
+	for _, tc := range []struct {
+		name       string
+		remoteSize int64
+		chunks     int
+	}{
+		{name: "only chunk", remoteSize: 10, chunks: 1},
+		{name: "one of three chunks", remoteSize: 3 * chunkSize, chunks: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, store, _ := newRemoteMountTestServer(t)
+			volume := &remoteCacheVolumeFailing{}
+			startRemoteCacheCluster(t, fs, volume)
+
+			obj := remoteOnlyFileEntry("/buckets/b/obj.bin")
+			obj.Remote.RemoteSize = tc.remoteSize
+			store.entries[string(obj.FullPath)] = obj
+
+			_, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
+				Directory: "/buckets/b", Name: "obj.bin",
+			})
+			require.ErrorContains(t, err, "connection refused")
+			require.Len(t, volume.sent, tc.chunks)
+			require.ElementsMatch(t, volume.sent, queuedDeletions(fs.filer))
 		})
 	}
 }
