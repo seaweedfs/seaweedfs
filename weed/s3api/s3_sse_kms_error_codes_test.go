@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -145,11 +146,13 @@ func TestMapCopyErrorMapsKMSAndSSECErrors(t *testing.T) {
 		{ErrSSECustomerKeyMissing, s3err.ErrSSECustomerKeyMissing},
 		{fmt.Errorf("failed to parse destination SSE-C headers: %w", ErrInvalidEncryptionKey), s3err.ErrInvalidEncryptionKey},
 		{fmt.Errorf("copy chunk: failed"), s3err.ErrInternalError},
-		{fmt.Errorf("assign volume: %w", fmt.Errorf("assign volume: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded"))), s3err.ErrTooManyRequest},
-		{fmt.Errorf("assign volume: %w", status.Error(codes.ResourceExhausted, "no writable volumes")), s3err.ErrTooManyRequest},
+		{fmt.Errorf("assign volume: %w", assignVolumeError(status.Error(codes.DeadlineExceeded, "context deadline exceeded"))), s3err.ErrTooManyRequest},
+		{fmt.Errorf("assign volume: %w", assignVolumeError(status.Error(codes.ResourceExhausted, "no writable volumes"))), s3err.ErrTooManyRequest},
 		// the filer's own verdict arrives as text in its response
-		{fmt.Errorf("chunk 2: assign volume: %w", errors.New("assign volume: assign volume: context deadline exceeded")), s3err.ErrTooManyRequest},
-		{fmt.Errorf("chunk 2: assign volume: %w", errors.New("assign volume: rpc error: code = ResourceExhausted desc = no writable volumes for {}, volume growth in progress")), s3err.ErrTooManyRequest},
+		{fmt.Errorf("chunk 2: assign volume: %w", assignVolumeError(errors.New("assign volume: context deadline exceeded"))), s3err.ErrTooManyRequest},
+		{fmt.Errorf("chunk 2: assign volume: %w", assignVolumeError(errors.New("assign volume: rpc error: code = ResourceExhausted desc = no writable volumes for {}, volume growth in progress"))), s3err.ErrTooManyRequest},
+		// a copied chunk's write cut by its deadline, then a reassign failing for another reason
+		{fmt.Errorf("chunk 2: %w", fmt.Errorf("reassign volume after %w: %w", &copyUploadError{err: fmt.Errorf("POST: %w", context.DeadlineExceeded)}, assignVolumeError(errors.New("assign volume: filer store unavailable")))), s3err.ErrInternalError},
 		// every holder of the source chunk refused the read for load
 		{fmt.Errorf("stream chunk: %w", errors.Join(fmt.Errorf("source GET http://volume:8080/3,01: 503 Service Unavailable: %w", errCopySourceOverloaded))), s3err.ErrTooManyRequest},
 	} {
