@@ -475,6 +475,55 @@ func TestEvaluateRequest(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:   "preflight request falls through to later rule matching method",
+			config: config,
+			corsReq: &CORSRequest{
+				Origin:                     "http://example.com",
+				Method:                     "OPTIONS",
+				IsPreflightRequest:         true,
+				AccessControlRequestMethod: "PUT",
+			},
+			want: &CORSResponse{
+				AllowOrigin:      "http://example.com",
+				AllowMethods:     "PUT",
+				AllowCredentials: true,
+			},
+			wantErr: false,
+		},
+		{
+			name: "preflight request falls through to later rule matching requested headers",
+			config: &CORSConfiguration{
+				CORSRules: []CORSRule{
+					{
+						AllowedOrigins: []string{"http://example.com"},
+						AllowedMethods: []string{"POST"},
+						AllowedHeaders: []string{"Content-Type"},
+					},
+					{
+						AllowedOrigins: []string{"*"},
+						AllowedMethods: []string{"POST"},
+						AllowedHeaders: []string{"Authorization"},
+						MaxAgeSeconds:  intPtr(600),
+					},
+				},
+			},
+			corsReq: &CORSRequest{
+				Origin:                      "http://example.com",
+				Method:                      "OPTIONS",
+				IsPreflightRequest:          true,
+				AccessControlRequestMethod:  "POST",
+				AccessControlRequestHeaders: []string{"Authorization"},
+			},
+			want: &CORSResponse{
+				AllowOrigin:      "http://example.com",
+				AllowMethods:     "POST",
+				AllowHeaders:     "Authorization",
+				MaxAge:           "600",
+				AllowCredentials: true,
+			},
+			wantErr: false,
+		},
+		{
 			name: "wildcard expose headers expands for credentialed responses",
 			config: &CORSConfiguration{
 				CORSRules: []CORSRule{

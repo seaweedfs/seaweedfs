@@ -169,12 +169,19 @@ func EvaluateRequest(config *CORSConfiguration, corsReq *CORSRequest) (*CORSResp
 		return nil, fmt.Errorf("origin header is required for CORS requests")
 	}
 
-	// Find the first rule that matches the origin
+	// Find the first rule that matches the request
+	var fallbackPreflight *CORSResponse
 	for _, rule := range config.CORSRules {
 		if matchesOrigin(rule.AllowedOrigins, corsReq.Origin) {
-			// For preflight requests, we need more detailed validation
+			// For preflight requests, check method and requested headers before selecting a rule
 			if corsReq.IsPreflightRequest {
-				return buildPreflightResponse(&rule, corsReq), nil
+				resp, allowed := buildPreflightResponse(&rule, corsReq)
+				if allowed {
+					return resp, nil
+				}
+				if fallbackPreflight == nil {
+					fallbackPreflight = resp
+				}
 			} else {
 				// For actual requests, check method
 				if containsString(rule.AllowedMethods, corsReq.Method) {
@@ -184,11 +191,16 @@ func EvaluateRequest(config *CORSConfiguration, corsReq *CORSRequest) (*CORSResp
 		}
 	}
 
+	if fallbackPreflight != nil {
+		return fallbackPreflight, nil
+	}
+
 	return nil, fmt.Errorf("no matching CORS rule found")
 }
 
-// buildPreflightResponse builds a CORS response for preflight requests
-func buildPreflightResponse(rule *CORSRule, corsReq *CORSRequest) *CORSResponse {
+// buildPreflightResponse builds a CORS response for preflight requests and reports
+// whether the rule allows both the requested method and all requested headers.
+func buildPreflightResponse(rule *CORSRule, corsReq *CORSRequest) (*CORSResponse, bool) {
 	response := &CORSResponse{
 		AllowOrigin: corsReq.Origin,
 	}
@@ -226,7 +238,8 @@ func buildPreflightResponse(rule *CORSRule, corsReq *CORSRequest) *CORSResponse 
 	}
 
 	// Only set method and header info if both method and ALL headers are allowed
-	if methodAllowed && allHeadersAllowed {
+	allowed := methodAllowed && allHeadersAllowed
+	if allowed {
 		response.AllowMethods = strings.Join(rule.AllowedMethods, ", ")
 
 		if len(allowedRequestHeaders) > 0 {
@@ -246,7 +259,7 @@ func buildPreflightResponse(rule *CORSRule, corsReq *CORSRequest) *CORSResponse 
 		response.AllowCredentials = true
 	}
 
-	return response
+	return response, allowed
 }
 
 // buildResponse builds a CORS response from a matching rule
