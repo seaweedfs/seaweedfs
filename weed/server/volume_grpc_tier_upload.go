@@ -3,12 +3,14 @@ package weed_server
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // clampTierConcurrency bounds a per-request transfer concurrency so a direct
@@ -48,7 +50,12 @@ func (vs *VolumeServer) VolumeTierMoveDatToRemote(req *volume_server_pb.VolumeTi
 	// locate the disk file
 	diskFile, ok := v.DataBackend.(*backend.DiskFile)
 	if !ok {
-		return nil // already copied to remove. fmt.Errorf("volume %d is not on local disk", req.VolumeId)
+		// Already on the remote tier. An earlier call may have failed only to
+		// sync the .vif rename, and success means it is durable.
+		if err := util.FsyncDir(filepath.Dir(v.FileName(".vif"))); err != nil {
+			return fmt.Errorf("volume %d is tiered, fsync dir of its .vif: %w", req.VolumeId, err)
+		}
+		return nil
 	}
 	_, modTime, err := diskFile.GetStat()
 	if err != nil {

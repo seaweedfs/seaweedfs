@@ -33,8 +33,8 @@ use super::volume_server::VolumeServerState;
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
 
-fn volume_is_remote_only(dat_path: &str, has_remote_file: bool) -> bool {
-    has_remote_file && !std::path::Path::new(dat_path).exists()
+fn volume_is_remote_only(vol: &crate::storage::volume::Volume) -> bool {
+    vol.remote_dat_file().is_some()
 }
 
 /// Map a numeric `VolumeScrubMode` to its proto enum name, matching Go's
@@ -4945,10 +4945,17 @@ impl VolumeServer for VolumeGrpcService {
 
             let dat_path = vol.dat_path();
 
-            // Match Go's DiskFile check: if the .dat file is still local, we can
-            // keep tiering it even when remote file entries already exist.
-            if volume_is_remote_only(&dat_path, vol.has_remote_file()) {
-                // Already on remote -- return empty stream (matches Go: returns nil)
+            // Match Go's DiskFile check: the backend in use decides, not a .dat
+            // that a tier-up left on disk.
+            if volume_is_remote_only(&vol) {
+                // Already on the remote tier. An earlier call may have failed only
+                // to sync the .vif rename, and success means it is durable.
+                crate::storage::volume::fsync_dir(&dat_path).map_err(|e| {
+                    Status::internal(format!(
+                        "volume {} is tiered, fsync dir of its .vif: {}",
+                        vid, e
+                    ))
+                })?;
                 let stream = tokio_stream::empty();
                 return Ok(Response::new(
                     Box::pin(stream) as Self::VolumeTierMoveDatToRemoteStream
@@ -5100,7 +5107,23 @@ impl VolumeServer for VolumeGrpcService {
                             )))
                         }
                         Some(v) => match v.dat_file_size() {
-                            Ok(dat_size) if dat_size == size => None,
+                            Ok(dat_size) if dat_size == size => v
+                                .attach_remote_file_held(volume_server_pb::RemoteFile {
+                                    backend_type: backend_type.clone(),
+                                    backend_id: backend_id.clone(),
+                                    key: key.clone(),
+                                    offset: 0,
+                                    file_size: size,
+                                    modified_time: dat_modified_secs,
+                                    extension: ".dat".to_string(),
+                                })
+                                .err()
+                                .map(|e| {
+                                    Status::internal(format!(
+                                        "volume {} failed to save remote file info: {}",
+                                        vid, e
+                                    ))
+                                }),
                             Ok(dat_size) => Some(Status::failed_precondition(format!(
                                 "volume {} data file is {} bytes, the copy holds {}: written during the copy",
                                 vid, dat_size, size
@@ -5114,31 +5137,6 @@ impl VolumeServer for VolumeGrpcService {
                     if abort.is_none()
                         && let Some(vol) = &vol
                     {
-                        vol.update_remote_files_held(|files| {
-                            files.push(volume_server_pb::RemoteFile {
-                                backend_type: backend_type.clone(),
-                                backend_id: backend_id.clone(),
-                                key: key.clone(),
-                                offset: 0,
-                                file_size: size,
-                                modified_time: dat_modified_secs,
-                                extension: ".dat".to_string(),
-                            })
-                        })
-                        .map_err(|e| {
-                            Status::internal(format!(
-                                "volume {} failed to refresh write mode: {}",
-                                vid, e
-                            ))
-                        })?;
-
-                        if let Err(e) = vol.save_volume_info() {
-                            return Err(Status::internal(format!(
-                                "volume {} failed to save remote file info: {}",
-                                vid, e
-                            )));
-                        }
-
                         // Switch the data backend from the local .dat to the remote
                         // object so reads keep working after upload (matches Go's
                         // LoadRemoteFile).
@@ -9479,18 +9477,32 @@ mod tests {
     }
 
     #[test]
-    fn test_volume_is_remote_only_requires_missing_local_dat_file() {
-        let temp_dir = tempfile::tempdir().unwrap();
+    fn test_volume_is_remote_only_ignores_a_leftover_local_dat_file() {
+        let (service, temp_dir) = make_local_service_with_volume("", None);
         let dat_path = temp_dir.path().join("1.dat");
-        std::fs::write(&dat_path, b"dat").unwrap();
+        register_tier_backend("s3.remote_only", "http://127.0.0.1:1".to_string());
+        let store = service.state.store.read().unwrap();
+        let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
 
-        assert!(!volume_is_remote_only(dat_path.to_str().unwrap(), true));
-        assert!(!volume_is_remote_only(dat_path.to_str().unwrap(), false));
+        vol.update_remote_files(|files| {
+            files.push(volume_server_pb::RemoteFile {
+                backend_type: "s3".to_string(),
+                backend_id: "remote_only".to_string(),
+                key: "1.dat".to_string(),
+                file_size: 8,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert!(!volume_is_remote_only(&vol));
 
-        std::fs::remove_file(&dat_path).unwrap();
-
-        assert!(volume_is_remote_only(dat_path.to_str().unwrap(), true));
-        assert!(!volume_is_remote_only(dat_path.to_str().unwrap(), false));
+        vol.load_remote_dat_file().unwrap();
+        assert!(dat_path.exists());
+        assert!(volume_is_remote_only(&vol));
+        global_s3_tier_registry()
+            .write()
+            .unwrap()
+            .remove("s3.remote_only");
     }
 
     fn spawn_fake_s3_server(
@@ -11055,6 +11067,71 @@ mod tests {
         let _ = s3.shutdown.send(());
     }
 
+    // The old .vif still stands, so the volume goes on as it was: local, and
+    // with the write mode it had.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_tier_move_to_remote_rolls_back_when_the_vif_save_fails() {
+        for frozen in [false, true] {
+            let (service, tmp) = make_local_service_with_volume("", None);
+            seed_compactable_volume(&service);
+            let vif = tmp.path().join("1.vif");
+            {
+                let store = service.state.store.read().unwrap();
+                let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+                if frozen {
+                    vol.set_read_only().unwrap();
+                }
+                vol.save_volume_info().unwrap();
+            }
+            let before = std::fs::read(&vif).unwrap();
+            let info_before = {
+                let store = service.state.store.read().unwrap();
+                store.find_volume(VolumeId(1)).unwrap().1.volume_info()
+            };
+            let mut s3 = spawn_multipart_s3_server();
+            register_tier_backend("s3.tier_up_unsaved", s3.endpoint.clone());
+
+            let stream =
+                start_parked_tier_move(&service, &mut s3, "s3.tier_up_unsaved", false).await;
+            let mut perms = std::fs::metadata(&vif).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&vif, perms).unwrap();
+            s3.release.add_permits(1);
+            let terminal = tier_move_error(stream).await;
+            global_s3_tier_registry()
+                .write()
+                .unwrap()
+                .remove("s3.tier_up_unsaved");
+
+            let err = terminal.expect("the tier move must fail when the .vif is not saved");
+            assert_eq!(err.code(), tonic::Code::Internal, "{err:?}");
+            assert_eq!(
+                s3.delete_count.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the unreferenced object must be deleted"
+            );
+            assert_eq!(std::fs::read(&vif).unwrap(), before);
+            assert!(tmp.path().join("1.dat").exists());
+            assert_eq!(read_surviving_needle(&service).unwrap(), b"needle-2");
+
+            let store = service.state.store.read().unwrap();
+            let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
+            assert_eq!(vol.volume_info(), info_before);
+            assert_eq!(vol.is_no_write_or_delete(), frozen);
+            assert!(!vol.is_no_write_can_delete());
+            let mut n = Needle {
+                id: NeedleId(3),
+                cookie: Cookie(3),
+                data_size: 4,
+                data: b"late".to_vec(),
+                ..Needle::default()
+            };
+            let written = store.write_volume_needle(VolumeId(1), &mut n, true);
+            assert_eq!(written.is_err(), frozen, "frozen={frozen}: {written:?}");
+            let _ = s3.shutdown.send(());
+        }
+    }
+
     // Go fails here too: unmounting closes the descriptor its copy reads.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_tier_move_to_remote_fails_when_volume_is_unmounted_mid_upload() {
@@ -11117,7 +11194,15 @@ mod tests {
         set_mode(0o300);
         s3.release.add_permits(1);
         let terminal = tier_move_error(stream).await;
+        let retry = async || {
+            service
+                .volume_tier_move_dat_to_remote(tier_up_request("s3.tier_up_unsynced", false))
+                .await
+                .map(|_| ())
+        };
+        let retried_unsynced = retry().await;
         set_mode(0o755);
+        let retried = retry().await;
         global_s3_tier_registry()
             .write()
             .unwrap()
@@ -11133,6 +11218,9 @@ mod tests {
         );
         let vif = std::fs::read_to_string(tmp.path().join("1.vif")).unwrap();
         assert!(vif.contains("tier_up_unsynced"), "{vif}");
+        let err = retried_unsynced.expect_err("a retry must not hide that the .vif is not durable");
+        assert_eq!(err.code(), tonic::Code::Internal, "{err:?}");
+        retried.expect("the volume already serves from the remote copy, as in Go");
         let _ = s3.shutdown.send(());
     }
 
