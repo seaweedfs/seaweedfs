@@ -11063,6 +11063,10 @@ mod tests {
                 vol.save_volume_info().unwrap();
             }
             let before = std::fs::read(&vif).unwrap();
+            let info_before = {
+                let store = service.state.store.read().unwrap();
+                store.find_volume(VolumeId(1)).unwrap().1.volume_info()
+            };
             let mut s3 = spawn_multipart_s3_server();
             register_tier_backend("s3.tier_up_unsaved", s3.endpoint.clone());
 
@@ -11091,7 +11095,7 @@ mod tests {
 
             let store = service.state.store.read().unwrap();
             let (_, vol) = store.find_volume(VolumeId(1)).unwrap();
-            assert!(!vol.has_remote_file());
+            assert_eq!(vol.volume_info(), info_before);
             assert_eq!(vol.is_no_write_or_delete(), frozen);
             assert!(!vol.is_no_write_can_delete());
             let mut n = Needle {

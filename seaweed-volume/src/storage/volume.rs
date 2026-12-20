@@ -5429,20 +5429,20 @@ impl Volume {
     }
 
     /// Record an uploaded copy of the .dat and save the .vif. On an error the
-    /// old .vif still stands, so the reference list and the write mode go back
-    /// to what they were, as in Go's AttachRemoteDatFile. Callers hold the
-    /// write lease.
+    /// old .vif still stands, so the volume info and the write mode go back to
+    /// what they were, as in Go's AttachRemoteDatFile. Callers hold the write
+    /// lease.
     pub(crate) fn attach_remote_file_held(
         &self,
         remote_file: PbRemoteFile,
     ) -> Result<(), VolumeError> {
-        let files = self.volume_info().files;
+        let volume_info = self.volume_info();
         let (was_no_write_or_delete, was_no_write_can_delete) = self.no_write_flags();
         let attached = self
             .update_remote_files_held(|files| files.push(remote_file))
             .and_then(|()| self.save_volume_info());
         if attached.is_err() {
-            self.volume_info.write().unwrap().files = files;
+            *self.volume_info.write().unwrap() = volume_info;
             if was_no_write_or_delete {
                 self.set_no_write_flag(NO_WRITE_OR_DELETE, true);
             }
