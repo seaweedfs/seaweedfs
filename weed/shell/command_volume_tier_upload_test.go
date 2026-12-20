@@ -306,3 +306,51 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 		})
 	}
 }
+
+func TestFilterTierUploadByDiskUsage(t *testing.T) {
+	volume := func(id uint32, diskId uint32, size uint64) *master_pb.VolumeInformationMessage {
+		return &master_pb.VolumeInformationMessage{Id: id, DiskId: diskId, Size: size}
+	}
+	tiered := volume(7, 0, 500)
+	tiered.RemoteStorageName = "s3.default"
+	topo := &master_pb.TopologyInfo{DataCenterInfos: []*master_pb.DataCenterInfo{{
+		RackInfos: []*master_pb.RackInfo{{DataNodeInfos: []*master_pb.DataNodeInfo{
+			// disk 0 needs 95 bytes freed to get below 855; disk 1 is roomy
+			{Id: "a", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:          []*master_pb.VolumeInformationMessage{volume(1, 0, 100), volume(2, 0, 100), volume(3, 0, 100), volume(4, 1, 100)},
+				DiskTotalBytesByDisk: map[uint32]uint64{0: 1000, 1: 1000},
+				DiskFreeBytesByDisk:  map[uint32]uint64{0: 50, 1: 900},
+			}}},
+			// needs 145 bytes freed; the tiered replica frees nothing
+			{Id: "c", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos:    []*master_pb.VolumeInformationMessage{volume(2, 0, 100), volume(6, 0, 100), tiered},
+				DiskTotalBytes: 1000,
+			}}},
+			// reports no disk bytes
+			{Id: "old", DiskInfos: map[string]*master_pb.DiskInfo{"": {
+				VolumeInfos: []*master_pb.VolumeInformationMessage{volume(5, 0, 100)},
+			}}},
+		}}},
+	}}}
+
+	got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{4, 7, 1, 2, 3, 6, 5}, 90)
+	if want := []needle.VolumeId{1, 2, 6}; !slices.Equal(got, want) {
+		t.Fatalf("selected %v, want %v", got, want)
+	}
+	if got := filterTierUploadByDiskUsage(topo, []needle.VolumeId{4, 7, 1, 2, 3, 6, 5}, 99); !slices.Equal(got, []needle.VolumeId{2}) {
+		t.Fatalf("at 99%%: selected %v, want [2]", got)
+	}
+}
+
+func TestTierUploadRefusesDiskUsageCombinations(t *testing.T) {
+	for _, args := range [][]string{
+		{"-maxDiskUsagePercent=101"},
+		{"-maxDiskUsagePercent=-1"},
+		{"-maxDiskUsagePercent=90", "-volumeId=3"},
+		{"-maxDiskUsagePercent=90", "-keepLocalDatFile"},
+	} {
+		if err := (&commandVolumeTierUpload{}).Do(args, nil, io.Discard); err == nil {
+			t.Errorf("%v: want an error", args)
+		}
+	}
+}
