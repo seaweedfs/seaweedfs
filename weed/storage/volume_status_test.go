@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -203,4 +204,94 @@ func TestClosingVolumeIsNotReportedFromAnEarlierRead(t *testing.T) {
 	}
 	nm.Close()
 	backend.Close()
+}
+
+// The heartbeat picks the volumes it deletes for expiry from the status last
+// read, which does not wait for a write in progress, and from the modified
+// time, which that write renews only once it is done. A volume it finds
+// expired while a write holds it must survive when the write lands before
+// the delete takes the volume: the client was told the write succeeded.
+func TestExpiredVolumeWrittenDuringTheHeartbeatIsKept(t *testing.T) {
+	const sizeLimit = 30 << 30
+	store := newTestStore(t, 1)
+	store.SetVolumeSizeLimit(sizeLimit)
+	location := store.Locations[0]
+	v := mountTestVolume(t, location, 1, "")
+	v.Ttl = &needle.TTL{Count: 1, Unit: needle.Minute}
+	fillTestVolume(t, v)
+	if _, m := v.ToVolumeInformationMessage(nil); m == nil {
+		t.Fatal("volume not reported")
+	}
+	v.lastModifiedTsSeconds = uint64(time.Now().Add(-time.Hour).Unix())
+
+	// A write in progress: the locks syncWrite holds while it appends.
+	v.dataFileSyncLock.Lock()
+	v.dataFileAccessLock.Lock()
+	endWrite := sync.OnceFunc(func() {
+		v.dataFileAccessLock.Unlock()
+		v.dataFileSyncLock.Unlock()
+	})
+	defer endWrite()
+
+	// What CollectHeartbeat decides from while the write holds the volume.
+	_, m := v.ToVolumeInformationMessage(nil)
+	if m == nil || !v.expired(m.Size, sizeLimit) || !v.expiredLongEnough(MAX_TTL_VOLUME_REMOVAL_DELAY) {
+		t.Fatalf("the heartbeat would not delete the volume, reported as %+v", m)
+	}
+	type result struct {
+		deleted bool
+		err     error
+	}
+	deleting := make(chan result, 1)
+	go func() {
+		location.volumesLock.Lock()
+		defer location.volumesLock.Unlock()
+		deleted, err := location.deleteExpiredVolumeById(v.Id, sizeLimit)
+		deleting <- result{deleted, err}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for location.volumesLock.TryRLock() {
+		location.volumesLock.RUnlock()
+		select {
+		case r := <-deleting:
+			t.Fatalf("the delete did not wait for the write in progress: %+v", r)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the delete never took the volumes lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case r := <-deleting:
+		t.Fatalf("the delete did not wait for the write in progress: %+v", r)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// The write lands, renewing the volume's TTL, before the delete gets in.
+	n := newRandomNeedle(2)
+	n.LastModified = uint64(time.Now().Unix())
+	if _, _, _, err := v.doWriteRequest(n, true, false); err != nil {
+		t.Fatalf("write 2: %v", err)
+	}
+	endWrite()
+
+	var r result
+	select {
+	case r = <-deleting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the delete never finished")
+	}
+	if r.deleted || r.err != nil {
+		t.Fatalf("delete after the write = %+v, want the volume kept", r)
+	}
+	if found, ok := location.FindVolume(v.Id); !ok || found != v {
+		t.Fatal("the written volume was unmounted")
+	}
+	if v.closed.Load() {
+		t.Fatal("the written volume was closed")
+	}
+	if _, err := os.Stat(v.FileName(".dat")); err != nil {
+		t.Fatalf("the written volume's .dat: %v", err)
+	}
 }

@@ -779,9 +779,9 @@ func (s *Store) CollectHeartbeat() *master_pb.Heartbeat {
 			// delete expired volumes.
 			location.volumesLock.Lock()
 			for _, vid := range deleteVids {
-				found, err := location.deleteVolumeById(vid, false, false, false)
+				deleted, err := location.deleteExpiredVolumeById(vid, s.GetVolumeSizeLimit())
 				if err == nil {
-					if found {
+					if deleted {
 						glog.V(0).Infof("volume %d is deleted", vid)
 					}
 				} else {

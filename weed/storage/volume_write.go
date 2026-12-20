@@ -63,6 +63,42 @@ func (v *Volume) Destroy(onlyEmpty bool, onlyGarbage bool, keepRemoteData bool) 
 	return v.destroyLocked(onlyEmpty, onlyGarbage, keepRemoteData)
 }
 
+// destroyIfExpired is Destroy for a TTL volume the heartbeat found expired and
+// past its removal delay. The heartbeat decides from the status last read,
+// which does not wait for a write in progress, and from the modified time,
+// which that write renews only once it is done. So the volume is checked
+// again here, under the locks a write holds until it is done: a write that
+// landed first keeps the volume, and none can land after. destroyed is false
+// when the volume is kept.
+func (v *Volume) destroyIfExpired(volumeSizeLimit uint64) (destroyed bool, err error) {
+	// Claimed and locked as Destroy does.
+	if !v.isCompactionInProgress.CompareAndSwap(false, true) {
+		return false, v.compactingError()
+	}
+	v.dataFileSyncLock.Lock()
+	defer v.dataFileSyncLock.Unlock()
+	v.dataFileAccessLock.Lock()
+	defer v.dataFileAccessLock.Unlock()
+	v.isCompactionInProgress.Store(false)
+
+	// The live size, read directly: a status read would wait on the lock
+	// held here, or report the status read before.
+	var contentSize uint64
+	if v.DataBackend != nil {
+		if datFileSize, _, e := v.DataBackend.GetStat(); e == nil {
+			contentSize = uint64(datFileSize)
+		}
+	}
+	if !v.expired(contentSize, volumeSizeLimit) || !v.expiredLongEnough(MAX_TTL_VOLUME_REMOVAL_DELAY) {
+		glog.V(0).Infof("volume %d was written since it expired, keeping it", v.Id)
+		return false, nil
+	}
+	if err = v.destroyLocked(false, false, false); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // destroyLocked is Destroy for callers already holding dataFileAccessLock,
 // e.g. a guarded multi-copy delete that pins every copy under one lock span
 // so validation and removal cannot be split by a write.
