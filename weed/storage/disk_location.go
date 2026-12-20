@@ -71,6 +71,9 @@ type DiskLocation struct {
 	// the guard already serializes it, and consulting the hook would skip it.
 	loadGuard func(vid needle.VolumeId) (release func(), skip bool)
 
+	// newDiskStatus is the probe CheckDiskSpace runs; a test can replace it.
+	newDiskStatus func(path string, config stats.DiskIOProbeConfig) *volume_server_pb.DiskStatus
+
 	isDiskSpaceLow atomic.Bool
 	// lowVerdict: last verdict from a reading with space values.
 	lowVerdict        atomic.Bool
@@ -160,6 +163,7 @@ func NewDiskLocation(dir string, maxVolumeCount int32, minFreeSpace util.MinFree
 		MinFreeSpace:           minFreeSpace,
 		readOnlyMount:          readOnlyMount,
 		syncBatch:              DefaultSyncBatchOption,
+		newDiskStatus:          stats.NewDiskStatusOnStart,
 	}
 	location.volumes = make(map[needle.VolumeId]*Volume)
 	location.ecVolumes = make(map[needle.VolumeId]*erasure_coding.EcVolume)
@@ -836,13 +840,10 @@ func (l *DiskLocation) updateDiskSpaceLow(s *volume_server_pb.DiskStatus) (isLow
 	return isLow, desc
 }
 
-// newDiskStatus is a seam letting a test observe the config CheckDiskSpace probes with.
-var newDiskStatus = stats.NewDiskStatusOnStart
-
 func (l *DiskLocation) CheckDiskSpace(config stats.DiskIOProbeConfig) {
 	config.SlowLatency = config.SlowLatencyFor(l.DiskType.ReadableString())
 	if dir, e := filepath.Abs(l.Directory); e == nil {
-		s := newDiskStatus(dir, config)
+		s := l.newDiskStatus(dir, config)
 		if len(s.Error) != 0 {
 			l.isDiskUnavailable.Store(true)
 			stats.VolumeServerDiskErrorGauge.WithLabelValues(l.Directory, "error").Set(1)

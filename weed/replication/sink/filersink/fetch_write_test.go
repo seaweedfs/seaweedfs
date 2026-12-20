@@ -23,6 +23,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -611,7 +612,7 @@ func startSourceFiler(t *testing.T, mtime int64, volumeUrl string, resolvable ..
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, &sourceFilerServer{mtime: mtime, volumeUrl: volumeUrl, resolvable: resolvable})
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 
 	address := listener.Addr().String()
 	filerSrc := &source.FilerSource{}
@@ -636,7 +637,7 @@ func startSourceFilerServer(t *testing.T, impl *sourceFilerServer) *source.Filer
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, impl)
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 
 	address := listener.Addr().String()
 	filerSrc := &source.FilerSource{}
@@ -693,7 +694,7 @@ func startRecordingFiler(t *testing.T, existing *filer_pb.Entry) (*recordingFile
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, impl)
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 	return impl, listener.Addr().String()
 }
 
@@ -2148,7 +2149,7 @@ func TestUpdateEntryResolvesManifestThroughSourceFiler(t *testing.T) {
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, &sourceFilerServer{entry: after, volumeUrl: "127.0.0.1:1", resolvable: []string{"6"}})
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 	filerSrc := &source.FilerSource{}
 	if err := filerSrc.DoInitialize(strings.TrimPrefix(sourceHttp.URL, "http://"), listener.Addr().String(), "/src", true); err != nil {
 		t.Fatal(err)
@@ -2228,7 +2229,7 @@ func testUpdateEntryWithMissingOldManifest(t *testing.T, resolvableVolumeIDs []s
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, &sourceFilerServer{entry: after, volumeUrl: "127.0.0.1:1", resolvable: resolvableVolumeIDs})
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 	filerSrc := &source.FilerSource{}
 	if err := filerSrc.DoInitialize(strings.TrimPrefix(sourceHttp.URL, "http://"), listener.Addr().String(), "/src", true); err != nil {
 		t.Fatal(err)

@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
@@ -50,7 +51,8 @@ func startLiveSourceFiler(t *testing.T, impl *liveSourceFiler) *source.FilerSour
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, impl)
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
+	// A later filer can get the same port, and must not be asked over this one's connection.
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(listener.Addr().String()) })
 
 	address := listener.Addr().String()
 	filerSource := &source.FilerSource{}

@@ -353,6 +353,7 @@ func TestLevelDbNeedleMap_Concurrency(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
+	var writeLock sync.Mutex // a volume writes one needle at a time
 	startCh := make(chan struct{})
 	errCh := make(chan error, 100)
 
@@ -376,7 +377,9 @@ func TestLevelDbNeedleMap_Concurrency(t *testing.T) {
 				}
 
 				// Also try Put concurrently
+				writeLock.Lock()
 				err := m.Put(types.NeedleId(2+id), types.ToOffset(100), types.Size(200))
+				writeLock.Unlock()
 				if err != nil {
 					errCh <- fmt.Errorf("routine %d iter %d: Put failed: %v", id, j, err)
 				}

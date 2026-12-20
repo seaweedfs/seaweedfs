@@ -253,7 +253,7 @@ func mountEcShards(loc *DiskLocation, collection string, vid needle.VolumeId, sh
 // store_load_balancing_test.go: it spins up an in-memory Store with N
 // HDD disk locations under a single t.TempDir and consumes any heartbeat
 // channel traffic so the placement helpers can be exercised directly.
-func newEcTargetTestStore(t *testing.T, numDirs int) *Store {
+func newEcTargetTestStore(t *testing.T, numDirs int, dirDiskTypes ...types.DiskType) *Store {
 	t.Helper()
 	tempDir := t.TempDir()
 	dirs := make([]string, 0, numDirs)
@@ -270,6 +270,7 @@ func newEcTargetTestStore(t *testing.T, numDirs int) *Store {
 		minFreeSpaces = append(minFreeSpaces, util.MinFreeSpace{})
 		diskTypes = append(diskTypes, types.HardDriveType)
 	}
+	copy(diskTypes, dirDiskTypes)
 	diskIOProbeConfig := stats.DefaultDiskIOProbeConfig()
 	store := NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
 		dirs, maxCounts, minFreeSpaces, "", NeedleMapInMemory, diskTypes, nil, 3, diskIOProbeConfig,
@@ -300,9 +301,7 @@ func newEcTargetTestStore(t *testing.T, numDirs int) *Store {
 // the EC volume mounted, and refuses rather than split a shard another medium
 // already owns.
 func TestFindEcShardTargetLocation_RequiredDiskType(t *testing.T) {
-	store := newEcTargetTestStore(t, 2)
-	store.Locations[0].DiskType = types.SsdType
-	store.Locations[1].DiskType = types.ToDiskType("hdd_ht")
+	store := newEcTargetTestStore(t, 2, types.SsdType, types.ToDiskType("hdd_ht"))
 	collection := "grafana-loki"
 	vid := needle.VolumeId(5555)
 	mountEcShards(store.Locations[0], collection, vid, 0, 1)
