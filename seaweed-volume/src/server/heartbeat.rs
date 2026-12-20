@@ -316,6 +316,11 @@ async fn heartbeat_once(
 /// Mirrors Go's silentMasterSkip.
 const SILENT_MASTER_SKIP: Duration = Duration::from_secs(15);
 
+/// How long a heartbeat pass held up by a slow disk still counts as a live
+/// server. Past it the server goes silent, so the master drops one whose disk
+/// answers nothing.
+const HEARTBEAT_COLLECT_LIMIT: Duration = Duration::from_secs(120);
+
 /// The masters heartbeat streams left because they stopped answering, which
 /// `heartbeat_once` asks the other masters about instead of dialing, each
 /// for `skip`. Mirrors Go's silentMasters.
@@ -817,11 +822,21 @@ async fn do_heartbeat(
     volume_tick.tick().await;
     ec_tick.tick().await;
 
+    let registered = Arc::new(AtomicBool::new(false));
+    let alive = KeepAlive {
+        config,
+        tx: &tx,
+        registered: &registered,
+        period: pulse,
+        limit: HEARTBEAT_COLLECT_LIMIT,
+    };
+
     let (answers_tx, mut answers) = tokio::sync::mpsc::unbounded_channel();
     let (silenced_tx, mut silenced) = tokio::sync::watch::channel(None);
     let _reader = AbortOnDrop(tokio::spawn(read_answers(
         response_stream,
         (first_answer_by, first_answer),
+        registered.clone(),
         answers_tx,
         silenced_tx,
     )));
@@ -877,18 +892,27 @@ async fn do_heartbeat(
                         }
                         let echo_max_volume_id = hb_resp.max_volume_id;
                         let echo_topology_id = hb_resp.topology_id.clone();
-                        off_runtime(config, state, move |_, state| {
-                            let store = state.store.read().unwrap();
-                            store.update_max_volume_id_seen(echo_max_volume_id);
-                            store.update_last_seen_topology_id(&echo_topology_id);
-                        })
-                        .await?;
-                        let options_changed =
-                            volume_options_pass(config, state, &hb_resp).await?;
-                        if options_changed && maybe_adjust_volume_max(config, state).await? {
-                            let (adjusted_hb, adjusted_volumes) =
+                        // One `during` for all the passes: each starts its own
+                        // clock, and several short ones add up to a silence.
+                        let adjusted = alive
+                            .during(async {
+                                off_runtime(config, state, move |_, state| {
+                                    let store = state.store.read().unwrap();
+                                    store.update_max_volume_id_seen(echo_max_volume_id);
+                                    store.update_last_seen_topology_id(&echo_topology_id);
+                                })
+                                .await?;
+                                if !volume_options_pass(config, state, &hb_resp).await?
+                                    || !maybe_adjust_volume_max(config, state).await?
+                                {
+                                    return Ok(None);
+                                }
                                 off_runtime(config, state, collect_heartbeat_with_snapshot)
-                                    .await?;
+                                    .await
+                                    .map(Some)
+                            })
+                            .await?;
+                        if let Some((adjusted_hb, adjusted_volumes)) = adjusted {
                             last_volumes = volume_identities(&adjusted_volumes);
                             forget_reported_ec_deletions(&mut last_ec_shards, &adjusted_hb);
                             if let Some(ended) =
@@ -907,9 +931,12 @@ async fn do_heartbeat(
             }
 
             _ = volume_tick.tick() => {
-                maybe_adjust_volume_max(config, state).await?;
-                let (current_hb, current_volumes) =
-                    off_runtime(config, state, collect_heartbeat_with_snapshot).await?;
+                let (current_hb, current_volumes) = alive
+                    .during(async {
+                        maybe_adjust_volume_max(config, state).await?;
+                        off_runtime(config, state, collect_heartbeat_with_snapshot).await
+                    })
+                    .await?;
                 last_volumes = volume_identities(&current_volumes);
                 forget_reported_ec_deletions(&mut last_ec_shards, &current_hb);
                 if let Some(ended) =
@@ -920,7 +947,8 @@ async fn do_heartbeat(
             }
 
             _ = ec_tick.tick() => {
-                let (current_ec_hb, current_ec_shards) = ec_tick_pass(config, state).await?;
+                let (current_ec_hb, current_ec_shards) =
+                    alive.during(ec_tick_pass(config, state)).await?;
                 last_ec_shards = current_ec_shards;
                 if let Some(ended) =
                     queue_heartbeat(&tx, current_ec_hb, &mut silenced, current_master).await
@@ -936,7 +964,8 @@ async fn do_heartbeat(
                     info!("Heartbeat stopping");
                     return Ok(None);
                 }
-                let (held_volumes, current_ec_shards) = notify_pass(config, state).await?;
+                let (held_volumes, current_ec_shards) =
+                    alive.during(notify_pass(config, state)).await?;
                 let current_volumes = volume_identities(&held_volumes);
 
                 let mut new_vols = Vec::new();
@@ -1051,6 +1080,7 @@ enum Answer {
 async fn read_answers(
     mut stream: tonic::Streaming<master_pb::HeartbeatResponse>,
     first_answer: (tokio::time::Instant, Duration),
+    registered: Arc<AtomicBool>,
     answers: tokio::sync::mpsc::UnboundedSender<Answer>,
     silenced: tokio::sync::watch::Sender<Option<Duration>>,
 ) {
@@ -1077,6 +1107,9 @@ async fn read_answers(
             Ok(Some(resp)) => {
                 if resp.pulse_period_ms > 0 {
                     pulsed = Some(Duration::from_millis(u64::from(resp.pulse_period_ms)) * 3);
+                }
+                if resp.leader.is_empty() {
+                    registered.store(true, Ordering::Relaxed);
                 }
                 Answer::Response(resp)
             }
@@ -1335,6 +1368,57 @@ async fn off_runtime<T: Send + 'static>(
 ) -> Result<T, tokio::task::JoinError> {
     let (config, state) = (config.clone(), state.clone());
     tokio::task::spawn_blocking(move || pass(&config, &state)).await
+}
+
+/// Keeps the server known to the master while a store pass waits on volume and
+/// disk locks: the master drops a server it has not heard from for three
+/// pulses. Mirrors Go's collectKeptAlive.
+struct KeepAlive<'a> {
+    config: &'a HeartbeatConfig,
+    tx: &'a tokio::sync::mpsc::Sender<master_pb::Heartbeat>,
+    /// Whether the master answered without naming another leader. One that did
+    /// can win the election next, and must not register the server from a
+    /// heartbeat without its id or gRPC port.
+    registered: &'a AtomicBool,
+    period: Duration,
+    limit: Duration,
+}
+
+impl KeepAlive<'_> {
+    /// Waits for `pass`, queueing a heartbeat with only the server's address
+    /// every `period` until it ends or `limit` has passed.
+    async fn during<T>(&self, pass: impl Future<Output = T>) -> T {
+        let started = tokio::time::Instant::now();
+        let mut ticks = tokio::time::interval_at(started + self.period, self.period);
+        let mut silent = false;
+        tokio::pin!(pass);
+        loop {
+            tokio::select! {
+                done = &mut pass => return done,
+                _ = ticks.tick(), if !silent => {
+                    if started.elapsed() >= self.limit {
+                        warn!(
+                            "heartbeat pass still running after {:?}, going silent until it ends",
+                            self.limit
+                        );
+                        silent = true;
+                        continue;
+                    }
+                    if !self.registered.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    // A full queue is heartbeats the master has yet to read.
+                    let _ = self.tx.try_send(master_pb::Heartbeat {
+                        ip: self.config.ip.clone(),
+                        port: self.config.port as u32,
+                        data_center: self.config.data_center.clone(),
+                        rack: self.config.rack.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Applies the master's volume options; whether they changed.
@@ -3623,6 +3707,103 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_slow_pass_keeps_the_server_alive_until_the_limit() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let config = test_config();
+        let period = Duration::from_millis(20);
+        let alive = KeepAlive {
+            config: &config,
+            tx: &tx,
+            registered: &AtomicBool::new(true),
+            period,
+            limit: period * 5,
+        };
+        let mut pass = Box::pin(alive.during(async {
+            let _ = released.await;
+            7
+        }));
+
+        assert!(
+            tokio::time::timeout(period * 20, &mut pass).await.is_err(),
+            "the pass is still held"
+        );
+        let mut sent = 0;
+        while let Ok(heartbeat) = rx.try_recv() {
+            assert_eq!(heartbeat.ip, config.ip);
+            assert!(heartbeat.volume_digest.is_none() && !heartbeat.has_no_volumes);
+            assert!(!heartbeat.has_no_ec_shards);
+            sent += 1;
+        }
+        assert!((1..=5).contains(&sent), "sent {sent} in five periods");
+
+        let _ = release.send(());
+        assert_eq!(pass.await, 7);
+        assert!(rx.try_recv().is_err(), "nothing is sent past the limit");
+    }
+
+    #[tokio::test]
+    async fn test_quick_pass_sends_no_keepalive() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let alive = KeepAlive {
+            config: &test_config(),
+            tx: &tx,
+            registered: &AtomicBool::new(true),
+            period: Duration::from_secs(60),
+            limit: Duration::from_secs(60),
+        };
+        assert_eq!(alive.during(async { 7 }).await, 7);
+        assert!(rx.try_recv().is_err());
+    }
+
+    // A master that named the leader gets no heartbeat it could register the
+    // server from. Mirrors Go's
+    // TestStuckVolumeKeepsHeartbeatAliveOnlyWhereRegistered.
+    #[tokio::test]
+    async fn test_slow_pass_keeps_alive_only_where_registered() {
+        for (leader, registers) in [("", true), ("leader.example.com:9333.19333", false)] {
+            let (master, _) = start_naming_follower(leader).await;
+            let channel = connect_channel(&to_grpc_address(&master), None, GrpcDialOptions::long())
+                .await
+                .unwrap();
+            let (stream_tx, stream_rx) = tokio::sync::mpsc::channel(1);
+            stream_tx
+                .send(master_pb::Heartbeat::default())
+                .await
+                .unwrap();
+            let stream = master_client(channel)
+                .send_heartbeat(tokio_stream::wrappers::ReceiverStream::new(stream_rx))
+                .await
+                .unwrap()
+                .into_inner();
+            let registered = Arc::new(AtomicBool::new(false));
+            let (answers_tx, mut answers) = tokio::sync::mpsc::unbounded_channel();
+            let (silenced_tx, _silenced) = tokio::sync::watch::channel(None);
+            let first_answer = Duration::from_secs(5);
+            let _reader = AbortOnDrop(tokio::spawn(read_answers(
+                stream,
+                (tokio::time::Instant::now() + first_answer, first_answer),
+                registered.clone(),
+                answers_tx,
+                silenced_tx,
+            )));
+            assert!(matches!(answers.recv().await, Some(Answer::Response(_))));
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+            let period = Duration::from_millis(20);
+            let alive = KeepAlive {
+                config: &test_config(),
+                tx: &tx,
+                registered: &registered,
+                period,
+                limit: period * 100,
+            };
+            alive.during(tokio::time::sleep(period * 10)).await;
+            assert_eq!(rx.try_recv().is_ok(), registers, "leader {leader:?}");
+        }
+    }
+
     // A heartbeat that cannot be queued, the stream to a silent master stalled,
     // does not hold the attempt once the master is found silent.
     #[tokio::test]
@@ -4125,6 +4306,7 @@ mod tests {
         let _reader = AbortOnDrop(tokio::spawn(read_answers(
             stream,
             (tokio::time::Instant::now() + first_answer, first_answer),
+            Arc::new(AtomicBool::new(false)),
             answers_tx,
             silenced_tx,
         )));
@@ -4244,6 +4426,7 @@ mod tests {
         let _reader = AbortOnDrop(tokio::spawn(read_answers(
             stream,
             (tokio::time::Instant::now() + first_answer, first_answer),
+            Arc::new(AtomicBool::new(false)),
             answers_tx,
             silenced_tx,
         )));

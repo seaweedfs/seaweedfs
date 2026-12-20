@@ -119,3 +119,30 @@ func TestSendHeartbeatUnregistersSilentVolumeServer(t *testing.T) {
 		}
 	}
 }
+
+func TestSendHeartbeatKeepsAServerSendingOnlyItsAddress(t *testing.T) {
+	saved := volumeHeartbeatTimeout
+	volumeHeartbeatTimeout = 500 * time.Millisecond
+	defer func() { volumeHeartbeatTimeout = saved }()
+
+	ms := newLeaderMaster()
+	ms.clientChans = make(map[string]chan *master_pb.KeepConnectedResponse)
+	stream := newSilentHeartbeatStream(t, &master_pb.Heartbeat{
+		Ip:              "10.0.0.1",
+		Port:            8080,
+		MaxVolumeCounts: map[string]uint32{"": 10},
+		Volumes:         []*master_pb.VolumeInformationMessage{{Id: 7, Version: 3}},
+	})
+	errc := make(chan error, 1)
+	go func() { errc <- ms.SendHeartbeat(stream) }()
+	for range 20 {
+		select {
+		case stream.heartbeats <- &master_pb.Heartbeat{Ip: "10.0.0.1", Port: 8080}:
+		case err := <-errc:
+			t.Fatalf("server dropped while it sends its address: %v", err)
+		}
+		time.Sleep(volumeHeartbeatTimeout / 10)
+	}
+	require.True(t, ms.Topo.DataNodeExists("", "", "10.0.0.1:8080"))
+	assert.Len(t, ms.Topo.Lookup("", 7), 1)
+}

@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -1262,5 +1263,150 @@ func TestHeartbeatAsksPastAMasterThatNeverAnswersTheLookup(t *testing.T) {
 
 	if named := vs.askAboutSilentMaster(); !named.Equals(successor) {
 		t.Fatalf("asking about the silent master named %q, want the successor %q the last master names", named, successor)
+	}
+}
+
+func TestCollectKeptAliveSendsUntilCollected(t *testing.T) {
+	want := &master_pb.Heartbeat{Ip: "10.0.0.1"}
+	release := make(chan struct{})
+	sent := 0
+	got, err := collectKeptAlive(time.Millisecond, time.Minute, func() error {
+		if sent++; sent == 3 {
+			close(release)
+		}
+		return nil
+	}, func() *master_pb.Heartbeat {
+		<-release
+		return want
+	})
+	if err != nil || got != want || sent < 3 {
+		t.Fatalf("got %v, %v after %d keepalives", got, err, sent)
+	}
+}
+
+func TestCollectKeptAliveGoesSilentPastTheLimit(t *testing.T) {
+	release := make(chan struct{})
+	const limit = 50 * time.Millisecond
+	var last time.Time
+	start := time.Now()
+	time.AfterFunc(6*limit, func() { close(release) })
+	if _, err := collectKeptAlive(time.Millisecond, limit, func() error {
+		last = time.Now()
+		return nil
+	}, func() *master_pb.Heartbeat {
+		<-release
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if last.IsZero() || last.Sub(start) > 4*limit {
+		t.Fatalf("last keepalive %v after the start, limit %v", last.Sub(start), limit)
+	}
+}
+
+func TestCollectKeptAliveStopsOnceTheStreamFails(t *testing.T) {
+	broken := errors.New("stream closed")
+	release := make(chan struct{})
+	sent := 0
+	_, err := collectKeptAlive(time.Millisecond, time.Minute, func() error {
+		sent++
+		time.AfterFunc(20*time.Millisecond, func() { close(release) })
+		return broken
+	}, func() *master_pb.Heartbeat {
+		<-release
+		return nil
+	})
+	if !errors.Is(err, broken) || sent != 1 {
+		t.Fatalf("err %v after %d keepalives", err, sent)
+	}
+}
+
+// stuckBackend is a volume's .dat whose stat waits, as on a stuck disk, once
+// stuck is set.
+type stuckBackend struct {
+	backend.BackendStorageFile
+	stuck   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *stuckBackend) GetStat() (int64, time.Time, error) {
+	if b.stuck.Load() {
+		select {
+		case b.entered <- struct{}{}:
+		default:
+		}
+		<-b.release
+	}
+	return b.BackendStorageFile.GetStat()
+}
+
+// A stuck volume keeps the server known to the master that registered it, and
+// only to that one: a follower that named the leader can win the election next,
+// and would register the server from a heartbeat without its id or gRPC port.
+func TestStuckVolumeKeepsHeartbeatAliveOnlyWhereRegistered(t *testing.T) {
+	const pulse = 300 * time.Millisecond
+	const leader = pb.ServerAddress("leader.example.com:9333.19333")
+	for name, named := range map[string]pb.ServerAddress{"leader": "", "follower": leader} {
+		t.Run(name, func(t *testing.T) {
+			master := &fakeHeartbeatMaster{
+				leader:     string(named),
+				release:    make(chan struct{}),
+				heartbeats: make(chan *master_pb.Heartbeat, 256),
+			}
+			address := startFakeMasterServerForLeaderLookup(t, master)
+			answer := sync.OnceFunc(func() { close(master.release) })
+			t.Cleanup(answer)
+
+			vs := newHeartbeatTestVolumeServer(t)
+			const vid = needle.VolumeId(7)
+			if err := vs.store.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+				t.Fatal(err)
+			}
+			<-vs.store.NewVolumesChan
+			volume := vs.store.GetVolume(vid)
+			disk := &stuckBackend{
+				BackendStorageFile: volume.DataBackend,
+				entered:            make(chan struct{}, 1),
+				release:            make(chan struct{}),
+			}
+			volume.DataBackend = disk
+			startHeartbeatWithPulse(t, vs, address, pulse)
+			defer close(disk.release)
+
+			select {
+			case <-master.heartbeats:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no first heartbeat")
+			}
+			disk.stuck.Store(true)
+			select {
+			case <-disk.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no heartbeat waits on the stuck volume")
+			}
+			answer()
+			answeredBy := address
+			if named != "" {
+				answeredBy = named
+			}
+			waitForCurrentMaster(t, vs, answeredBy)
+
+			held := time.After(4 * pulse)
+			keepalives := 0
+			for waiting := true; waiting; {
+				select {
+				case hb := <-master.heartbeats:
+					if hb.Ip != "" && len(hb.MaxVolumeCounts) == 0 {
+						keepalives++
+					}
+				case <-held:
+					waiting = false
+				}
+			}
+			if registered := named == ""; (keepalives > 0) != registered {
+				t.Fatalf("%d keepalives while the volume was stuck, registered %v", keepalives, registered)
+			}
+		})
 	}
 }
