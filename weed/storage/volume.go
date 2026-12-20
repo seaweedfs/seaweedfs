@@ -40,6 +40,7 @@ type Volume struct {
 	ioUnavailableError string
 	noWriteLock        sync.RWMutex
 	hasRemoteFile      atomic.Bool // if the volume is tiered: data lives in a remote backend
+	closed             atomic.Bool // set by doClose, after which this volume is never loaded again
 	MemoryMapMaxSizeMb uint32
 
 	super_block.SuperBlock
@@ -458,6 +459,7 @@ func (v *Volume) useDatReadMode() {
 }
 
 func (v *Volume) doClose() {
+	v.closed.Store(true)
 	if v.nm != nil {
 		if err := v.nm.Sync(); err != nil {
 			glog.Warningf("Volume Close fail to sync volume idx %d", v.Id)
@@ -680,13 +682,17 @@ func (v *Volume) IsReadOnly() bool {
 
 // CheckWritable is the up-front refusal WriteVolumeNeedle applies before it
 // touches the volume: it returns an error wrapping ErrorReadOnly when the volume
-// refuses writes (read-only flags, unavailable I/O or a low disk), nil otherwise.
+// refuses writes (read-only flags, unavailable I/O or a low disk), another error
+// when it is closed, nil otherwise.
 // Callers that act before the write, such as a replica fan-out, use it to refuse
 // a write the local volume is bound to reject. The volume can still turn
-// read-only after this returns, so the write itself re-checks.
+// read-only or close after this returns, so the write itself re-checks.
 func (v *Volume) CheckWritable() error {
 	if v.IsReadOnly() {
 		return fmt.Errorf("volume %d is %w", v.Id, ErrorReadOnly)
+	}
+	if v.closed.Load() {
+		return fmt.Errorf("volume %d is closed", v.Id)
 	}
 	return nil
 }

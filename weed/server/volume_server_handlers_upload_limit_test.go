@@ -19,11 +19,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/stretchr/testify/require"
 )
 
 func newUploadLimitVolumeServer(limit, inFlight int64, timeout time.Duration) *VolumeServer {
 	return &VolumeServer{
+		store:                       &storage.Store{},
 		concurrentUploadLimit:       limit,
 		inFlightUploadDataSize:      inFlight,
 		inflightUploadDataTimeout:   timeout,
@@ -305,6 +307,7 @@ func TestUploadLimitClientWaitIsCapped(t *testing.T) {
 
 func TestUploadLimit503ReachesGoClientForLargeBody(t *testing.T) {
 	vs := newUploadLimitVolumeServer(10, 10, 50*time.Millisecond)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
 	srv := httptest.NewServer(http.HandlerFunc(vs.handleUploadRequest))
 	defer srv.Close()
 

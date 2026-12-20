@@ -9,10 +9,13 @@ import (
 	"errors"
 	"image"
 	"image/jpeg"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -20,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -28,6 +33,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
 )
@@ -108,6 +114,291 @@ func TestDeleteHandlerCancelsAWriteInItsFsyncWindow(t *testing.T) {
 			release()
 			requireTakenBack(t, store, written, !tc.live)
 		})
+	}
+}
+
+// heldBody hands out its data, then holds the end of the body until released.
+type heldBody struct {
+	io.Reader
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *heldBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err == io.EOF {
+		b.once.Do(func() { close(b.entered) })
+		<-b.release
+	}
+	return n, err
+}
+
+func (b *heldBody) Close() error { return nil }
+
+func startHeldUpload(vs *VolumeServer, fid string) (*heldBody, <-chan *httptest.ResponseRecorder) {
+	body := &heldBody{Reader: strings.NewReader("late"), entered: make(chan struct{}), release: make(chan struct{})}
+	r := httptest.NewRequest(http.MethodPost, "/"+fid, body)
+	r.ContentLength = 4
+	r.Header.Set("Content-Type", "application/octet-stream")
+	answered := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		resp := httptest.NewRecorder()
+		vs.handleUploadRequest(resp, r)
+		answered <- resp
+	}()
+	return body, answered
+}
+
+// A replica delete that arrives before the write it undoes has reached the
+// volume finds nothing to delete, yet the write must not be stored afterwards.
+func TestDeleteHandlerCancelsAnUploadStillComingIn(t *testing.T) {
+	const fid = "1,01637037d6"
+	for _, tc := range []struct {
+		name     string
+		noBudget bool
+		unmount  bool // before the upload
+		remount  bool
+		delete   string
+		code     int
+	}{
+		{"reading the body", false, false, false, fid, http.StatusInternalServerError},
+		{"waiting for upload budget", true, false, false, fid, http.StatusInternalServerError},
+		{"volume remounted", false, false, true, fid, http.StatusInternalServerError},
+		{"volume mounted late", false, true, true, fid, http.StatusInternalServerError},
+		{"other cookie", false, false, false, "1,01637037d7", http.StatusCreated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := newUploadLimitVolumeServer(10, 0, 0)
+			vs.store = newTraversalTestStore(t.TempDir())
+			t.Cleanup(vs.store.Close)
+			_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+			require.NoError(t, err)
+			vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+			if tc.noBudget {
+				vs.inFlightUploadDataSize = 10
+			}
+			waits := stats.VolumeServerHandlerCounter.WithLabelValues(stats.UploadLimitCond)
+			waited := testutil.ToFloat64(waits)
+
+			if tc.unmount {
+				require.NoError(t, vs.store.UnmountVolume(1))
+			}
+			body, answered := startHeldUpload(vs, fid)
+			if tc.noBudget {
+				require.Eventually(t, func() bool { return testutil.ToFloat64(waits) > waited }, 4*time.Second, time.Millisecond)
+			} else {
+				<-body.entered
+			}
+			if tc.remount {
+				if !tc.unmount {
+					require.NoError(t, vs.store.UnmountVolume(1))
+				}
+				require.NoError(t, vs.store.MountVolume(1, nil))
+			}
+			resp := httptest.NewRecorder()
+			vs.DeleteHandler(resp, httptest.NewRequest(http.MethodDelete, "/"+tc.delete+"?type=replicate", nil))
+			require.Equal(t, http.StatusNotFound, resp.Code)
+			if tc.noBudget {
+				vs.releaseUploadSlot(10)
+			}
+			close(body.release)
+
+			resp = <-answered
+			require.Equal(t, tc.code, resp.Code, resp.Body.String())
+			_, err = vs.store.ReadVolumeNeedle(1, &needle.Needle{Id: 1}, nil, nil)
+			if tc.code == http.StatusCreated {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, storage.ErrorNotFound)
+
+			body, answered = startHeldUpload(vs, fid)
+			close(body.release)
+			resp = <-answered
+			require.Equal(t, http.StatusCreated, resp.Code, "a write after the delete: %s", resp.Body.String())
+		})
+	}
+}
+
+// An unauthorized upload is refused at once, not after a wait for budget.
+func TestUnauthorizedUploadDoesNotWaitForBudget(t *testing.T) {
+	const fid, key = "1,01637037d6", "write-key"
+	vs := newUploadLimitVolumeServer(10, 10, 50*time.Millisecond)
+	jwt := func(fid string) string {
+		return string(security.GenJwtForVolumeServer(security.SigningKey(key), 60, fid))
+	}
+	for _, tc := range []struct {
+		name      string
+		whiteList []string
+		jwt       string
+		code      int
+	}{
+		{"allowed", []string{"192.0.2.1"}, jwt(fid), http.StatusServiceUnavailable},
+		{"address not allowed", []string{"192.0.2.2"}, jwt(fid), http.StatusUnauthorized},
+		{"no token", nil, "", http.StatusUnauthorized},
+		{"token of another file", nil, jwt("1,02637037d6"), http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs.guard = security.NewGuard(tc.whiteList, key, 60, "", 0, "", "")
+			resp := httptest.NewRecorder()
+			vs.privateStoreHandler(resp, httptest.NewRequest(http.MethodPost, "/"+fid+"?jwt="+tc.jwt, strings.NewReader("data")))
+			require.Equal(t, tc.code, resp.Code, resp.Body.String())
+			require.EqualValues(t, 10, atomic.LoadInt64(&vs.inFlightUploadDataSize))
+		})
+	}
+}
+
+// newReplicatedUploadServer returns a volume server holding vid and the number
+// of writes it has forwarded to the volume's other replica.
+func newReplicatedUploadServer(t *testing.T, vid needle.VolumeId) (*VolumeServer, *atomic.Int32) {
+	var forwards atomic.Int32
+	replica := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwards.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte("{}"))
+	}))
+	primary := &master_pb.Location{}
+	vs := newProxyTestVolumeServer(t, vid.String(), []*master_pb.Location{primary, {Url: strings.TrimPrefix(replica.URL, "http://")}}, nil)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: uint32(vid), Replication: "001", Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	primary.Url = util.JoinHostPort(vs.store.Ip, vs.store.Port)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+	vs.fileSizeLimitBytes = 1 << 20
+	return vs, &forwards
+}
+
+// A volume remounted while the replicas are looked up, after the body was
+// read, does not take the write either.
+func TestUploadIsRefusedWhenRemountedDuringReplicaLookup(t *testing.T) {
+	vid := needle.VolumeId(849300203)
+	vs, forwards := newReplicatedUploadServer(t, vid)
+	n := &needle.Needle{Id: 1, Cookie: 0x1234, Data: []byte("late")}
+	n.Checksum = needle.NewCRC(n.Data)
+	pending := vs.store.GetVolume(vid).TrackPendingWrite(n)
+	defer pending.Untrack()
+
+	var remount sync.Once
+	masterFn := func(ctx context.Context) pb.ServerAddress {
+		remount.Do(func() {
+			require.NoError(t, vs.store.UnmountVolume(vid))
+			require.NoError(t, vs.store.MountVolume(vid, nil))
+		})
+		return vs.GetMaster(ctx)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/"+needle.NewFileIdFromNeedle(vid, n).String(), nil)
+	_, err := topology.ReplicatedWrite(storage.ContextWithPendingWrite(context.Background(), pending), masterFn, vs.grpcDialOption, vs.store, vid, n, r, nil, "", "")
+	require.ErrorContains(t, err, "during the write")
+	require.Zero(t, forwards.Load())
+	_, err = vs.store.ReadVolumeNeedle(vid, &needle.Needle{Id: 1}, nil, nil)
+	require.ErrorIs(t, err, storage.ErrorNotFound)
+}
+
+// lookupHookContext runs hook before each value lookup.
+type lookupHookContext struct {
+	context.Context
+	hook func()
+}
+
+func (c lookupHookContext) Value(key any) any {
+	c.hook()
+	return c.Context.Value(key)
+}
+
+// A volume remounted after the write was bound to it does not take the write:
+// a delete reaching the new one finds nothing to cancel. The replicas do not
+// get it either, and a forwarded write is refused by the write itself.
+func TestUploadIsRefusedWhenRemountedAfterBinding(t *testing.T) {
+	for i, query := range []string{"fsync=false", "fsync=true", "type=replicate&fsync=false", "type=replicate&fsync=true"} {
+		vid := needle.VolumeId(849300210 + i)
+		vs, forwards := newReplicatedUploadServer(t, vid)
+		n := &needle.Needle{Id: 1, Cookie: 0x1234, Data: []byte("late")}
+		n.Checksum = needle.NewCRC(n.Data)
+		bound := vs.store.GetVolume(vid)
+		pending := bound.TrackPendingWrite(n)
+		defer pending.Untrack()
+
+		var remount sync.Once
+		ctx := lookupHookContext{storage.ContextWithPendingWrite(context.Background(), pending), func() {
+			remount.Do(func() {
+				require.NoError(t, vs.store.UnmountVolume(vid))
+				require.NoError(t, vs.store.MountVolume(vid, nil))
+			})
+		}}
+		r := httptest.NewRequest(http.MethodPost, "/"+needle.NewFileIdFromNeedle(vid, n).String()+"?"+query, nil)
+		_, err := topology.ReplicatedWrite(ctx, vs.GetMaster, vs.grpcDialOption, vs.store, vid, n, r, nil, "", "")
+		require.ErrorContains(t, err, "is closed", query)
+		require.Zero(t, forwards.Load(), query)
+		require.NotSame(t, bound, vs.store.GetVolume(vid))
+		_, err = vs.store.ReadVolumeNeedle(vid, &needle.Needle{Id: 1}, nil, nil)
+		require.ErrorIs(t, err, storage.ErrorNotFound, query)
+	}
+}
+
+// A copy mounted on another disk after the write was bound can be found first.
+// The write is not stored on the copy that reads and deletes no longer reach.
+func TestUploadIsRefusedWhenAnotherDiskTakesOver(t *testing.T) {
+	const vid = needle.VolumeId(1)
+	for _, query := range []string{"type=replicate&fsync=false", "type=replicate&fsync=true"} {
+		first, second := t.TempDir(), t.TempDir()
+		vs := &VolumeServer{store: newTraversalTestStore(second)}
+		_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: uint32(vid), Version: uint32(needle.GetCurrentVersion())})
+		require.NoError(t, err)
+		vs.store.Close()
+		vs.store = newTraversalTestStore(first, second)
+		t.Cleanup(vs.store.Close)
+
+		n := &needle.Needle{Id: 1, Cookie: 0x1234, Data: []byte("late")}
+		n.Checksum = needle.NewCRC(n.Data)
+		bound := vs.store.GetVolume(vid)
+		require.Same(t, vs.store.Locations[1], bound.Location())
+		pending := bound.TrackPendingWrite(n)
+		defer pending.Untrack()
+
+		var mount sync.Once
+		ctx := lookupHookContext{storage.ContextWithPendingWrite(context.Background(), pending), func() {
+			mount.Do(func() {
+				for _, ext := range []string{".dat", ".idx", ".vif"} {
+					data, err := os.ReadFile(filepath.Join(second, "1"+ext))
+					require.NoError(t, err)
+					require.NoError(t, os.WriteFile(filepath.Join(first, "1"+ext), data, 0o644))
+				}
+				collection := ""
+				require.NoError(t, vs.store.MountVolumeAt(vs.store.Locations[0], vid, &collection, func(*storage.Volume) {}))
+			})
+		}}
+		r := httptest.NewRequest(http.MethodPost, "/"+needle.NewFileIdFromNeedle(vid, n).String()+"?"+query, nil)
+		_, err = topology.ReplicatedWrite(ctx, vs.GetMaster, vs.grpcDialOption, vs.store, vid, n, r, nil, "", "")
+		require.NotSame(t, bound, vs.store.GetVolume(vid), query)
+		require.ErrorContains(t, err, "was replaced", query)
+		require.Zero(t, bound.FileCount(), query)
+	}
+}
+
+// A write cancelled while its body came in is not forwarded: the replicas
+// would keep a needle this server refuses.
+func TestCancelledUploadIsNotForwarded(t *testing.T) {
+	vid := needle.VolumeId(849300202)
+	vs, forwards := newReplicatedUploadServer(t, vid)
+
+	fid := needle.NewFileId(vid, 1, 0x1234).String()
+	for _, cancel := range []bool{true, false} {
+		body, answered := startHeldUpload(vs, fid)
+		<-body.entered
+		if cancel {
+			vs.DeleteHandler(httptest.NewRecorder(), httptest.NewRequest(http.MethodDelete, "/"+fid+"?type=replicate", nil))
+		}
+		close(body.release)
+		resp := <-answered
+		if cancel {
+			require.Equal(t, http.StatusInternalServerError, resp.Code, resp.Body.String())
+			require.Zero(t, forwards.Load())
+		} else {
+			require.Equal(t, http.StatusCreated, resp.Code, resp.Body.String())
+			require.EqualValues(t, 1, forwards.Load())
+		}
 	}
 }
 
@@ -334,4 +625,33 @@ func TestPostHandlerForwardsAContentMd5TheReplicaAccepts(t *testing.T) {
 			require.Equal(t, needle.ContentCrc32c(replicaData), forwardedCrc32c)
 		})
 	}
+}
+
+// The needle stored is the one the path was checked and tracked as.
+func TestUploadIsRefusedWhenItsPathNamesTwoFileIds(t *testing.T) {
+	vs := newUploadLimitVolumeServer(10, 0, 0)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+
+	for _, tc := range []struct {
+		fid  string
+		code int
+	}{
+		{"1/01637037d6/name,02637037d6.bin", http.StatusBadRequest},
+		{"1/01637037d6/name,01637037d7.bin", http.StatusBadRequest},
+		{"1,01637037d6.bin", http.StatusCreated},
+		{"1,01637037d6_3", http.StatusCreated},
+	} {
+		body, answered := startHeldUpload(vs, tc.fid)
+		close(body.release)
+		resp := <-answered
+		require.Equal(t, tc.code, resp.Code, "%s: %s", tc.fid, resp.Body.String())
+	}
+	_, err = vs.store.ReadVolumeNeedle(1, &needle.Needle{Id: 2}, nil, nil)
+	require.ErrorIs(t, err, storage.ErrorNotFound)
+	_, err = vs.store.ReadVolumeNeedle(1, &needle.Needle{Id: 4}, nil, nil)
+	require.NoError(t, err)
 }

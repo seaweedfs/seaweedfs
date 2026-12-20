@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -9,36 +10,69 @@ import (
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
 
-// pendingWrite is a write that has entered the volume but not returned yet.
-// A delete of its needle in that window cancels it: the write may still be
-// queued behind the volume locks, and landing after the delete would revive
-// the needle on this copy alone.
-type pendingWrite struct {
+// PendingWrite is a write that has not returned yet, an upload from before its
+// body is read. A delete of its needle in that window cancels it: the write may
+// still be parsed or queued behind the volume locks, and landing after the
+// delete would revive the needle on this copy alone.
+type PendingWrite struct {
+	v         *Volume
 	n         *needle.Needle
+	id        NeedleId
 	cookie    Cookie
 	cancelled bool
 }
 
 type pendingWrites struct {
 	sync.Mutex
-	byId map[NeedleId][]*pendingWrite
+	byId map[NeedleId][]*PendingWrite
 }
 
-func (v *Volume) trackPendingWrite(n *needle.Needle) *pendingWrite {
-	w := &pendingWrite{n: n, cookie: n.Cookie}
+func (v *Volume) TrackPendingWrite(n *needle.Needle) *PendingWrite {
+	w := &PendingWrite{v: v, n: n, id: n.Id, cookie: n.Cookie}
 	v.pendingWrites.Lock()
 	defer v.pendingWrites.Unlock()
 	if v.pendingWrites.byId == nil {
-		v.pendingWrites.byId = make(map[NeedleId][]*pendingWrite)
+		v.pendingWrites.byId = make(map[NeedleId][]*PendingWrite)
 	}
 	v.pendingWrites.byId[n.Id] = append(v.pendingWrites.byId[n.Id], w)
 	return w
 }
 
-func (v *Volume) untrackPendingWrite(w *pendingWrite) {
+type pendingWriteKey struct{}
+
+// ContextWithPendingWrite returns ctx carrying an upload tracked before its
+// body is read. A zero w stands for an upload that found no volume mounted.
+func ContextWithPendingWrite(ctx context.Context, w *PendingWrite) context.Context {
+	return context.WithValue(ctx, pendingWriteKey{}, w)
+}
+
+// BindPendingWrite ties the upload ctx carries, if any, to the needle parsed
+// from its body. It reports false when v is not the volume that was mounted
+// when the upload came in: a delete reaching v could not cancel it.
+func BindPendingWrite(ctx context.Context, v *Volume, n *needle.Needle) bool {
+	w, _ := ctx.Value(pendingWriteKey{}).(*PendingWrite)
+	if w == nil {
+		return true
+	}
+	if w.v != v {
+		return false
+	}
+	if v == nil {
+		return true
+	}
 	v.pendingWrites.Lock()
 	defer v.pendingWrites.Unlock()
-	id := w.n.Id
+	w.n = n
+	return true
+}
+
+func (w *PendingWrite) Untrack() {
+	if w == nil || w.v == nil {
+		return
+	}
+	v, id := w.v, w.id
+	v.pendingWrites.Lock()
+	defer v.pendingWrites.Unlock()
 	writes := v.pendingWrites.byId[id]
 	for i, x := range writes {
 		if x == w {
@@ -66,22 +100,24 @@ func (v *Volume) CancelPendingWrites(id NeedleId, cookie Cookie) {
 	}
 }
 
-func (v *Volume) isCancelledWrite(n *needle.Needle) bool {
+// CheckCancelledWrite returns ErrorDeleted for a write a delete has cancelled.
+func (v *Volume) CheckCancelledWrite(n *needle.Needle) error {
 	v.pendingWrites.Lock()
 	defer v.pendingWrites.Unlock()
 	for _, w := range v.pendingWrites.byId[n.Id] {
-		if w.n == n {
-			return w.cancelled
+		if w.n == n && w.cancelled {
+			return fmt.Errorf("needle %s: %w", needle.NewFileIdFromNeedle(v.Id, n), ErrorDeleted)
 		}
 	}
-	return false
+	return nil
 }
 
 // dropCancelledWrite tombstones a cancelled write right after it is published,
 // under the same dataFileSyncLock and dataFileAccessLock hold, so no reader,
 // later write or compaction sees it live in between.
 func (v *Volume) dropCancelledWrite(n *needle.Needle, offset uint64) error {
-	if !v.isCancelledWrite(n) {
+	cancelled := v.CheckCancelledWrite(n)
+	if cancelled == nil {
 		return nil
 	}
 	if nv, ok := v.nm.Get(n.Id); !ok || nv.Size.IsDeleted() || nv.Offset != ToOffset(int64(offset)) {
@@ -91,5 +127,5 @@ func (v *Volume) dropCancelledWrite(n *needle.Needle, offset uint64) error {
 	if _, err := v.doDeleteRequest(tombstone); err != nil {
 		return err
 	}
-	return fmt.Errorf("needle %s: %w", needle.NewFileIdFromNeedle(v.Id, n), ErrorDeleted)
+	return cancelled
 }
