@@ -66,6 +66,7 @@ services:
     volumes:
       - .:/workspace
       - ./.m2:/root/.m2
+      - ../../../.github/maven-settings.xml:/etc/maven-settings.xml:ro
     working_dir: /workspace
     environment:
       - SEAWEEDFS_TEST_ENABLED=true
@@ -75,6 +76,7 @@ services:
       - HADOOP_HOME=/tmp
       # Disable Java DNS caching to ensure fresh DNS lookups
       - MAVEN_OPTS=-Dsun.net.inetaddr.ttl=0 -Dnetworkaddress.cache.ttl=0
+      - MAVEN_ARGS=-ntp -s /etc/maven-settings.xml
       - SPARK_SUBMIT_OPTS=-Dfs.seaweedfs.impl.disable.cache=true
     command: sh -c "sleep 30 && mvn clean test"
     depends_on:

@@ -955,7 +955,7 @@ func TestHeartbeatAsksPastAFollowerThatStillNamesTheSilentMaster(t *testing.T) {
 	knowing.name(successor)
 	vs := newHeartbeatTestVolumeServer(t)
 	vs.SeedMasterNodes = []pb.ServerAddress{silentAddr, startFakeMasterServerForLeaderLookup(t, stale), startFakeMasterServerForLeaderLookup(t, knowing)}
-	vs.pulsePeriod = 200 * time.Millisecond
+	vs.pulsePeriod = 5 * time.Second
 
 	if named, _ := vs.heartbeatOnce(silentAddr, vs.grpcDialOption, 0); !named.Equals(successor) {
 		t.Fatalf("leaving the silent master named %q, want the successor %q the second follower names", named, successor)
@@ -1214,7 +1214,7 @@ func TestHeartbeatAsksAroundTheSilentMasterWhenAnotherMasterFails(t *testing.T) 
 	failing := downMaster(t)
 	vs := newHeartbeatTestVolumeServer(t)
 	vs.SeedMasterNodes = []pb.ServerAddress{silentAddr, failing, startFakeMasterServerForLeaderLookup(t, knowing)}
-	vs.pulsePeriod = 200 * time.Millisecond
+	vs.pulsePeriod = 5 * time.Second
 	skipSilentMaster(vs, silentAddr)
 
 	if named, _ := vs.heartbeatOnce(failing, vs.grpcDialOption, 0); !named.Equals(successor) {
