@@ -515,3 +515,32 @@ func TestPostHandlerForwardsAContentMd5TheReplicaAccepts(t *testing.T) {
 		})
 	}
 }
+
+// The needle stored is the one the path was checked and tracked as.
+func TestUploadIsRefusedWhenItsPathNamesTwoFileIds(t *testing.T) {
+	vs := newUploadLimitVolumeServer(10, 0, 0)
+	vs.store = newTraversalTestStore(t.TempDir())
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
+
+	for _, tc := range []struct {
+		fid  string
+		code int
+	}{
+		{"1/01637037d6/name,02637037d6.bin", http.StatusBadRequest},
+		{"1/01637037d6/name,01637037d7.bin", http.StatusBadRequest},
+		{"1,01637037d6.bin", http.StatusCreated},
+		{"1,01637037d6_3", http.StatusCreated},
+	} {
+		body, answered := startHeldUpload(vs, tc.fid)
+		close(body.release)
+		resp := <-answered
+		require.Equal(t, tc.code, resp.Code, "%s: %s", tc.fid, resp.Body.String())
+	}
+	_, err = vs.store.ReadVolumeNeedle(1, &needle.Needle{Id: 2}, nil, nil)
+	require.ErrorIs(t, err, storage.ErrorNotFound)
+	_, err = vs.store.ReadVolumeNeedle(1, &needle.Needle{Id: 4}, nil, nil)
+	require.NoError(t, err)
+}

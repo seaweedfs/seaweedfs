@@ -116,6 +116,13 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 		writeJsonError(w, r, http.StatusBadRequest, ne)
 		return
 	}
+	// fid is what the request was checked and tracked as.
+	checked := new(needle.Needle)
+	if e := checked.ParsePath(fid); e != nil || checked.Id != reqNeedle.Id || checked.Cookie != reqNeedle.Cookie {
+		stats.VolumeServerFileWriteFailures.Inc()
+		writeJsonError(w, r, http.StatusBadRequest, fmt.Errorf("ambiguous file id in path %s", r.URL.Path))
+		return
+	}
 
 	ret := operation.UploadResult{}
 	// use context.WithoutCancel to avoid context cancellation when the client connection is closed
