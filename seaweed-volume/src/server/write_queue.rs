@@ -181,13 +181,26 @@ impl WriteQueue {
         #[cfg(test)]
         self.submits
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pending = {
+        let (vol, mut pending) = {
             let store = self.state.store.read().unwrap();
             match store.find_volume(volume_id) {
-                Some((_, vol)) => pending.unwrap_or_else(|| vol.track_pending_write(&needle)),
+                Some((_, vol)) => {
+                    let pending = pending.unwrap_or_else(|| vol.track_pending_write(&needle));
+                    (vol, pending)
+                }
                 None => return Err(VolumeError::NotFound),
             }
         };
+        // Compare a rewrite with the record it replaces before the worker
+        // takes the volume locks for it, off the async threads: the read
+        // waits for the disk.
+        pending.wait_for_earlier_writes().await;
+        let (needle, pending) = tokio::task::spawn_blocking(move || {
+            vol.check_rewrite(&needle, &mut pending);
+            (needle, pending)
+        })
+        .await
+        .map_err(|_| broken_pipe("write queue rewrite check failed"))?;
         // The permit travels inside the request, so the global queued bound
         // covers the request until the worker drops it — including after a
         // canceled submit.
@@ -929,5 +942,98 @@ mod tests {
         // back-to-back windows would keep the third out to ~90s.
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::from_secs(60) && elapsed < Duration::from_secs(90));
+    }
+
+    /// A durable rewrite compares itself with the record it replaces before
+    /// the volume's worker takes the volume locks for it: while that read
+    /// waits for the disk, the worker writes the volume's other needles, and
+    /// the rewrite then finds itself unchanged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_write_queue_compares_a_rewrite_before_the_worker() {
+        use crate::config::MinFreeSpace;
+        use crate::storage::needle::crc::CRC;
+        use crate::storage::types::{Cookie, DiskType, NeedleId};
+        use crate::storage::volume::{VolumeSpec, rewrite_read_hook};
+        use std::time::Duration;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let state = make_test_state();
+        {
+            let mut store = state.store.write().unwrap();
+            store
+                .add_location(
+                    dir,
+                    dir,
+                    10,
+                    DiskType::HardDrive,
+                    MinFreeSpace::Percent(1.0),
+                    Vec::new(),
+                )
+                .unwrap();
+            store
+                .add_volume(VolumeId(1), DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+        }
+        let queue = WriteQueue::new(state.clone(), MAX_BATCH_SIZE, SyncBatchOption::default());
+        let needle = |id: u64, data: &[u8]| {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x4444),
+                data: data.to_vec(),
+                data_size: data.len() as u32,
+                ..Needle::default()
+            };
+            n.checksum = CRC::new(&n.data);
+            n
+        };
+        let (_, _, unchanged) = queue
+            .submit(VolumeId(1), needle(1, b"payload"), true, None)
+            .await
+            .unwrap();
+        assert!(!unchanged);
+
+        let (_, vol) = state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap();
+        // The first read of the record parks until released; every wait is
+        // bounded, so a failure cannot leave a blocking thread parked forever.
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let parking = Mutex::new(Some((reached_tx, release_rx)));
+        let _hook = rewrite_read_hook::register(&vol, move |read, buf, at| {
+            if let Some((reached, release)) = parking.lock().unwrap().take() {
+                let _ = reached.send(());
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+            read(buf, at)
+        });
+
+        let rewrite = tokio::spawn({
+            let queue = queue.clone();
+            let n = needle(1, b"payload");
+            async move { queue.submit(VolumeId(1), n, true, None).await }
+        });
+        tokio::task::spawn_blocking(move || reached_rx.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("the rewrite never read the record it replaces");
+
+        // The worker is free: another write of the volume lands meanwhile.
+        let other = tokio::time::timeout(
+            Duration::from_secs(5),
+            queue.submit(VolumeId(1), needle(2, b"another file"), true, None),
+        )
+        .await;
+        let _ = release_tx.send(());
+        other
+            .expect("another write of the volume waited for the rewrite's disk read")
+            .unwrap();
+
+        let (_, _, unchanged) = rewrite.await.unwrap().unwrap();
+        assert!(unchanged, "the rewrite was not found unchanged");
     }
 }

@@ -3148,7 +3148,7 @@ pub async fn post_handler(
     let pending = {
         let store = state.store.read().unwrap();
         store.find_volume(vid).map(|(_, vol)| {
-            vol.track_pending_write(&Needle {
+            vol.track_incoming_write(&Needle {
                 id: needle_id,
                 cookie,
                 ..Needle::default()
@@ -4007,6 +4007,10 @@ async fn write_upload_needle(
     if !vol.tracks_pending_write(&pending) {
         return Ok(Err(crate::storage::volume::VolumeError::NotFound));
     }
+    let mut pending = pending;
+    pending.wait_for_earlier_writes().await;
+    // Inline, as the write below is: compared before the locks either way.
+    vol.check_rewrite(&n, &mut pending);
     if fsync {
         vol.write_pending_needles(&mut [(n, true)], &[Some(pending)])
             .pop()
