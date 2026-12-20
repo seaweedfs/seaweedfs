@@ -531,13 +531,15 @@ func TestMaybeLazyFetchFromRemote_LostImportIsNoAnswer(t *testing.T) {
 		Attr:     Attr{Mtime: time.Unix(1700000000, 0), Crtime: time.Unix(1700000000, 0), Mode: 0644, TtlSec: 1},
 		Extended: map[string][]byte{s3_constants.SeaweedFSExpiresS3: []byte("true")},
 	}
+	ttlPassed := &Entry{FullPath: path, Attr: expired.Attr}
 	for name, tc := range map[string]struct {
 		thenEntry  *Entry
 		then, want error
 	}{
-		"expired since": {thenEntry: expired, want: filer_pb.ErrNotFound},
-		"deleted again": {then: filer_pb.ErrNotFound, want: filer_pb.ErrNotFound},
-		"store fails":   {then: storeDown, want: storeDown},
+		"expired since":    {thenEntry: expired, want: filer_pb.ErrNotFound},
+		"ttl passed since": {thenEntry: ttlPassed, want: filer_pb.ErrNotFound},
+		"deleted again":    {then: filer_pb.ErrNotFound, want: filer_pb.ErrNotFound},
+		"store fails":      {then: storeDown, want: storeDown},
 	} {
 		t.Run(name, func(t *testing.T) {
 			client := &writeDuringStatClient{stubRemoteClient: stubRemoteClient{

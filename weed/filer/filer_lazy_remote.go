@@ -147,14 +147,14 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 		// newer than this import, which would replace it and drop its chunks.
 		saveErr := f.CreateEntry(persistCtx, entry, nil, true, false, nil, false, f.MaxFilenameLength)
 		if errors.Is(saveErr, filer_pb.ErrEntryAlreadyExists) || errors.Is(saveErr, filer_pb.ErrLockNotHeld) {
-			// Without writes: expiring what it finds could delete a newer entry.
-			stored, findErr := f.FindEntry(WithoutLookupWrites(persistCtx), p)
-			if errors.Is(findErr, filer_pb.ErrNotFound) || errors.Is(findErr, ErrLookupNeedsWrite) {
-				return lazyFetchResult{}, nil // deleted again since, or expired
-			}
-			if findErr != nil {
+			// From the store: a lookup that expires it could delete a newer entry.
+			stored, findErr := f.Store.FindEntry(persistCtx, p)
+			if findErr != nil && !errors.Is(findErr, filer_pb.ErrNotFound) {
 				f.lazyFetchGroup.Forget(key)
 				return nil, findErr
+			}
+			if findErr != nil || stored == nil || listingExpired(stored) {
+				return lazyFetchResult{}, nil // deleted again since, or expired
 			}
 			return lazyFetchResult{entry: stored}, nil
 		}
