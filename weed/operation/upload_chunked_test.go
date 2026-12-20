@@ -291,6 +291,7 @@ func TestUploadChunkToHoldersRollsBackOnPartialFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error from a partial fan-out")
 	}
+	pendingChunkCleanups.Wait(time.Minute)
 	if got := atomic.LoadInt32(&goodDeletes); got != 1 {
 		t.Errorf("expected the succeeded holder to receive 1 cleanup DELETE, got %d", got)
 	}
@@ -663,6 +664,7 @@ func TestUploadReaderInChunksReassignsAcrossHolders(t *testing.T) {
 	}
 	// The copy that landed on the healthy holder before its peer reported full
 	// is referenced by nothing, so it has to be rolled back.
+	pendingChunkCleanups.Wait(time.Minute)
 	if atomic.LoadInt32(&primaryDeletes) == 0 {
 		t.Error("expected the copy that landed to be rolled back")
 	}
@@ -717,6 +719,7 @@ func TestUploadReaderInChunksDoesNotMultiplyRelayAttempts(t *testing.T) {
 	}
 	// Including the last one: giving up does not make the needle it may have
 	// committed anyone else's to find, and no chunk will ever name that fid.
+	pendingChunkCleanups.Wait(time.Minute)
 	if got := atomic.LoadInt32(&deletes); got != 3 {
 		t.Errorf("expected every abandoned fid to be rolled back, got %d deletes", got)
 	}
@@ -853,6 +856,8 @@ func TestDeleteChunkFromHoldersRenewsPerHolder(t *testing.T) {
 // then stalls the body holds the cleanup for cleanupDeleteTimeout only, and
 // the holders after it are still asked.
 func TestDeleteChunkFromHoldersDoesNotWaitOnAStalledHolder(t *testing.T) {
+	// A cleanup an earlier test left running reads the timeout.
+	pendingChunkCleanups.Wait(time.Minute)
 	defer func(d time.Duration) { cleanupDeleteTimeout = d }(cleanupDeleteTimeout)
 	cleanupDeleteTimeout = 200 * time.Millisecond
 
@@ -1202,6 +1207,7 @@ func TestUploadReaderInChunksDeletesChunkOnCallerCancel(t *testing.T) {
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("expected the caller's cancel to end the upload, got %v", err)
 			}
+			pendingChunkCleanups.Wait(time.Minute)
 			mu.Lock()
 			defer mu.Unlock()
 			for _, h := range hosts {
@@ -1210,5 +1216,99 @@ func TestUploadReaderInChunksDeletesChunkOnCallerCancel(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A failed attempt's fid is deleted from its holder without the upload waiting
+// for it: a holder that refused the write for lack of budget is slow to delete
+// too, and the caller's client would spend that time waiting for an answer the
+// cleanup does not change.
+func TestFailedAttemptCleanupDoesNotHoldTheUpload(t *testing.T) {
+	const deleteTakes = time.Second
+	var deletes atomic.Int32
+	holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			time.Sleep(deleteTakes)
+			deletes.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer holder.Close()
+
+	var assigns atomic.Int32
+	start := time.Now()
+	_, err := UploadReaderInChunks(context.Background(), bytes.NewReader(make([]byte, 4096)), &ChunkedUploadOption{
+		ChunkSize: 8 * 1024,
+		AssignFunc: func(ctx context.Context, count int, expectedDataSize uint64) (*VolumeAssignRequest, *AssignResult, error) {
+			n := assigns.Add(1)
+			return nil, &AssignResult{Fid: fmt.Sprintf("%d,0a0b0c0d", n), Url: strings.TrimPrefix(holder.URL, "http://"), Count: 1}, nil
+		},
+	})
+	elapsed := time.Since(start)
+
+	if !IsUploadOverloaded(err) {
+		t.Fatalf("got %v, want the holder's refusal", err)
+	}
+	if elapsed >= deleteTakes {
+		t.Errorf("upload answered after %v, after its cleanup deletes (%v each)", elapsed, deleteTakes)
+	}
+	pendingChunkCleanups.Wait(time.Minute)
+	if got, want := deletes.Load(), assigns.Load(); got != want {
+		t.Errorf("%d cleanup deletes for %d abandoned fids", got, want)
+	}
+}
+
+// A process stopping waits for running cleanups, but no longer than its limit.
+func TestWaitForChunkCleanups(t *testing.T) {
+	pendingChunkCleanups.Wait(time.Minute)
+	release := make(chan struct{})
+	var deletes atomic.Int32
+	holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		deletes.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer holder.Close()
+
+	cleanUpChunk([]string{strings.TrimPrefix(holder.URL, "http://")}, "3,0a0b0c0d", "", &ChunkedUploadOption{})
+	if WaitForChunkCleanups(100 * time.Millisecond) {
+		t.Fatal("reported the cleanups finished while a delete was still held")
+	}
+	close(release)
+	if !WaitForChunkCleanups(5 * time.Second) {
+		t.Fatal("the cleanup did not finish once its holder answered")
+	}
+	if got := deletes.Load(); got != 1 {
+		t.Fatalf("%d deletes reached the holder, want 1", got)
+	}
+}
+
+// Jobs and requests a shutdown cuts off start cleanups while it already waits.
+func TestCleanupsStartWhileWaiting(t *testing.T) {
+	var cleanups Cleanups
+	stop := make(chan struct{})
+	var starters sync.WaitGroup
+	for range 2 {
+		starters.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					cleanups.Go(func() { time.Sleep(100 * time.Microsecond) })
+					time.Sleep(200 * time.Microsecond)
+				}
+			}
+		})
+	}
+	for range 50 {
+		cleanups.Wait(10 * time.Millisecond)
+	}
+	close(stop)
+	starters.Wait()
+	if !cleanups.Wait(time.Minute) {
+		t.Fatal("the cleanups did not finish")
 	}
 }

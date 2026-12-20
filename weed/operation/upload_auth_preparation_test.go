@@ -352,6 +352,7 @@ func TestUploadChunksReassignReusesPreparedPayload(t *testing.T) {
 			if len(bodies) != 2 || !bytes.Equal(bodies[0], bodies[1]) || postedFids[0] != fids[0] || postedFids[1] != fids[1] {
 				t.Fatalf("posted fids %v; want the same prepared bytes on both assignments", postedFids)
 			}
+			pendingChunkCleanups.Wait(time.Minute)
 			if len(deletedFids) != 1 || deletedFids[0] != fids[0] {
 				t.Fatalf("deleted fids %v, want only the failed %s", deletedFids, fids[0])
 			}

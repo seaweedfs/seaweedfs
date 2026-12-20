@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -255,7 +256,7 @@ uploadLoop:
 				// failed write can still leave a copy behind. No chunk will name
 				// this fid whether we retry or give up here, and an unreferenced
 				// needle is not garbage vacuum can find, so drop it either way.
-				deleteChunkFromHolders(chunkHolders(assignResult), assignResult.Fid, jwt, opt)
+				cleanUpChunk(chunkHolders(assignResult), assignResult.Fid, jwt, opt)
 				if attempt == chunkAssignAttempts || !ShouldReassignUpload(uploadResultErr) || objectFailed() {
 					break
 				}
@@ -460,7 +461,7 @@ func uploadChunkToHolders(ctx context.Context, hosts []string, fid string, prepa
 		// did not answer (cancelled, the caller gone) may still commit what it
 		// already received; the chunk loop's cleanup in uploadReaderInChunks
 		// deletes the fid from every holder after any failed attempt.
-		deleteChunkFromHolders(succeeded, fid, jwt, opt)
+		cleanUpChunk(succeeded, fid, jwt, opt)
 		return nil, firstErr
 	}
 	return first, nil
@@ -475,6 +476,54 @@ const cleanupJwtLookupTimeout = 10 * time.Second
 // The holder asked is often the one that just failed the write, and one that
 // stalls must not hold the upload, or the cleanup of the other holders.
 var cleanupDeleteTimeout = 10 * time.Second
+
+// Cleanups counts deletes that outlive the request that started them. A
+// sync.WaitGroup panics when one starts while a stopping process waits, as an
+// upload the shutdown cut off does.
+type Cleanups struct {
+	running atomic.Int64
+}
+
+// Go runs cleanup in the background.
+func (c *Cleanups) Go(cleanup func()) {
+	c.running.Add(1)
+	go func() {
+		defer c.running.Add(-1)
+		cleanup()
+	}()
+}
+
+// Wait waits up to limit for the running cleanups and reports whether they
+// finished.
+func (c *Cleanups) Wait(limit time.Duration) bool {
+	for deadline := time.Now().Add(limit); c.running.Load() > 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
+	return true
+}
+
+// pendingChunkCleanups are the cleanups cleanUpChunk started.
+var pendingChunkCleanups Cleanups
+
+// WaitForChunkCleanups waits up to limit for the failed attempts of finished
+// uploads to be deleted, for a process about to stop. It reports whether every
+// cleanup finished.
+func WaitForChunkCleanups(limit time.Duration) bool {
+	return pendingChunkCleanups.Wait(limit)
+}
+
+// cleanUpChunk deletes a failed attempt's fid from its holders without making
+// the upload wait for it. The holder asked is often the one that just failed
+// the write, and a delete waits behind that holder's queued writes: up to
+// cleanupDeleteTimeout per holder that the caller's client would otherwise
+// spend waiting for an answer the cleanup cannot change.
+func cleanUpChunk(hosts []string, fid string, jwt security.EncodedJwt, opt *ChunkedUploadOption) {
+	pendingChunkCleanups.Go(func() {
+		deleteChunkFromHolders(hosts, fid, jwt, opt)
+	})
+}
 
 // deleteChunkFromHolders best-effort removes a needle from each holder it landed
 // on, using type=replicate so the volume drops only its local copy. A failed

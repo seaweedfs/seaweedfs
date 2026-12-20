@@ -29,6 +29,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -123,8 +124,9 @@ type S3ApiServer struct {
 	s3_pb.UnimplementedSeaweedS3IamCacheServer
 	s3_lifecycle_pb.UnimplementedSeaweedS3LifecycleInternalServer
 	option                *S3ApiServerOption
-	recursiveListDeclined sync.Map     // bucket -> time.Time until which its filer is not asked again
-	recursiveListNotUntil atomic.Int64 // unix nanos until which no filer is asked, for any bucket: one answered that its store lists nothing recursively
+	recursiveListDeclined sync.Map           // bucket -> time.Time until which its filer is not asked again
+	recursiveListNotUntil atomic.Int64       // unix nanos until which no filer is asked, for any bucket: one answered that its store lists nothing recursively
+	orphanCleanups        operation.Cleanups // deletes of failed writes' chunks still running after the answer
 	iam                   *IdentityAccessManagement
 	iamIntegration        *S3IAMIntegration // Advanced IAM integration for JWT authentication
 	cb                    *CircuitBreaker
@@ -642,7 +644,15 @@ func (s3a *S3ApiServer) applyTrustedProxies(v util.Configuration) {
 	}
 }
 
+// shutdownCleanupWait bounds how long Shutdown waits for failed writes' chunks
+// to be deleted.
+const shutdownCleanupWait = 10 * time.Second
+
 func (s3a *S3ApiServer) Shutdown() {
+	deadline := time.Now().Add(shutdownCleanupWait)
+	if !s3a.orphanCleanups.Wait(shutdownCleanupWait) || !operation.WaitForChunkCleanups(time.Until(deadline)) {
+		glog.Warningf("S3 shutdown: chunks of failed writes are still being deleted after %v", shutdownCleanupWait)
+	}
 	if s3a.versionsReconcilerStop != nil {
 		s3a.versionsReconcilerStop()
 	}
