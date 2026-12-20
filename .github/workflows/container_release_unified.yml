@@ -18,6 +18,7 @@ on:
           - full
           - large_disk_full
           - rocksdb
+          - fips
       release_tag:
         description: 'Release tag to publish (e.g. 3.93)'
         required: true
@@ -164,6 +165,10 @@ jobs:
           - { variant: large_disk_full, tag_suffix: _large_disk_full, dockerfile: ./docker/Dockerfile.go_build, build_args: "TAGS=5BytesOffset,elastic,gocdk,rclone,sqlite,tarantool,tikv,ydb", rust_variant: large-disk, platform: linux/amd64, arch: amd64, runner: ubuntu-latest,    qemu: false }
           - { variant: large_disk_full, tag_suffix: _large_disk_full, dockerfile: ./docker/Dockerfile.go_build, build_args: "TAGS=5BytesOffset,elastic,gocdk,rclone,sqlite,tarantool,tikv,ydb", rust_variant: large-disk, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm, qemu: false }
 
+          # FIPS 140-3 - amd64 and arm64, built natively: the AWS-LC module is compiled in the image
+          - { variant: fips, tag_suffix: _fips, dockerfile: ./docker/Dockerfile.fips, build_args: "", rust_variant: normal, platform: linux/amd64, arch: amd64, runner: ubuntu-latest,    qemu: false }
+          - { variant: fips, tag_suffix: _fips, dockerfile: ./docker/Dockerfile.fips, build_args: "", rust_variant: normal, platform: linux/arm64, arch: arm64, runner: ubuntu-24.04-arm, qemu: false }
+
           # RocksDB large disk - amd64 only
           - { variant: rocksdb, tag_suffix: _large_disk_rocksdb, dockerfile: ./docker/Dockerfile.rocksdb_large, build_args: "", rust_variant: large-disk, platform: linux/amd64, arch: amd64, runner: ubuntu-latest, qemu: false }
     steps:
@@ -286,9 +291,10 @@ jobs:
           sbom: true
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.variant }}-${{ matrix.arch }}
-          # max only for rocksdb: its RocksDB compile is sha-independent and worth
-          # keeping; go-build layers are sha-busted every release, so min elsewhere.
-          cache-to: type=gha,mode=${{ matrix.variant == 'rocksdb' && 'max' || 'min' }},scope=${{ matrix.variant }}-${{ matrix.arch }}
+          # max only for rocksdb and fips: their RocksDB and AWS-LC compiles are
+          # sha-independent and worth keeping; go-build layers are sha-busted
+          # every release, so min elsewhere.
+          cache-to: type=gha,mode=${{ (matrix.variant == 'rocksdb' || matrix.variant == 'fips') && 'max' || 'min' }},scope=${{ matrix.variant }}-${{ matrix.arch }}
           build-args: |
             ${{ matrix.build_args }}
             BUILDKIT_INLINE_CACHE=1
@@ -330,6 +336,7 @@ jobs:
           - { variant: full,            tag_suffix: _full }
           - { variant: large_disk_full, tag_suffix: _large_disk_full }
           - { variant: rocksdb,         tag_suffix: _large_disk_rocksdb }
+          - { variant: fips,            tag_suffix: _fips }
     steps:
       - name: Checkout the signing action
         if: github.event_name != 'workflow_dispatch' || github.event.inputs.variant == 'all' || github.event.inputs.variant == matrix.variant
