@@ -67,6 +67,10 @@ type SFTPServiceOptions struct {
 	FilerSigningExpiresAfter int    // JWT token expiration time in seconds
 
 	BucketsDir string // S3 buckets folder on the filer
+
+	// SSE serves the plaintext of SSE-S3 objects. The caller has set up the
+	// KEK with s3_sse.Initialize; SSE-KMS and SSE-C objects stay refused.
+	SSE bool
 }
 
 // NewSFTPService creates a new service instance.
@@ -230,6 +234,7 @@ func (s *SFTPService) handleSSHConnection(conn net.Conn, config *ssh.ServerConfi
 		s.options.BucketsDir,
 	)
 	userFs.downloads = s.downloads
+	userFs.sseEnabled = s.options.SSE
 
 	// Ensure home directory exists with proper permissions
 	if err := userFs.EnsureHomeDirectory(); err != nil {

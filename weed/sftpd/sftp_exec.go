@@ -163,18 +163,21 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 	if entry.IsDirectory {
 		return "", errors.New("is a directory")
 	}
-	// before the stored MD5, so an encrypted object reports no hash at all
-	if entry.SSEType() != filer_pb.SSEType_NONE {
-		return "", errEncryptedContent
+	// before the stored MD5, so an object that cannot be read reports no
+	// hash at all
+	if err := fs.checkReadable(entry); err != nil {
+		return "", err
 	}
+	encrypted := entry.SSEType() != filer_pb.SSEType_NONE
 	// the filer keeps the MD5 of files uploaded in one piece, and writers
 	// clear it when they change the content; it is the same MD5 the S3 and
-	// WebDAV ETags report
+	// WebDAV ETags report. An encrypted object is hashed from its plaintext:
+	// nothing here can tell whether its stored MD5 is of the plaintext.
 	size := filer.FileSize(entry)
 	if size > math.MaxInt64 {
 		return "", fmt.Errorf("size %d is out of range", size)
 	}
-	if kind == "md5" && entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
+	if kind == "md5" && !encrypted && entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
 		return hex.EncodeToString(entry.Attributes.Md5), nil
 	}
 	if fs.downloads == nil {
@@ -186,10 +189,29 @@ func (fs *SftpServer) fileHash(ctx context.Context, kind, userPath string) (stri
 	}
 	defer release()
 	h := newHash(kind)
-	if err := fs.writeContent(ctx, absPath, entry, int64(size), ctxWriter{ctx, h}); err != nil {
+	if encrypted {
+		err = fs.hashDecrypted(ctx, absPath, entry, int64(size), ctxWriter{ctx, h})
+	} else {
+		err = fs.writeContent(ctx, absPath, entry, int64(size), ctxWriter{ctx, h})
+	}
+	if err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// hashDecrypted writes the plaintext of an encrypted object to dst, as a
+// download reads it.
+func (fs *SftpServer) hashDecrypted(ctx context.Context, absPath string, entry *filer_pb.Entry, size int64, dst io.Writer) error {
+	ra, err := fs.newFileReaderAt(ctx, absPath, entry)
+	if err != nil {
+		return err
+	}
+	if c, ok := ra.(io.Closer); ok {
+		defer c.Close()
+	}
+	_, err = io.CopyBuffer(dst, io.NewSectionReader(ra, 0, size), make([]byte, 1<<20))
+	return err
 }
 
 // df prints the filer's volume capacity in df -k format; the path has to

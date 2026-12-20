@@ -10,24 +10,42 @@ import (
 	"golang.org/x/net/webdav"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 // errEncryptedContent refuses the content of an object S3 stored with
-// server-side encryption: only the S3 gateway holds the keys, so the filer
-// would hand out ciphertext. A mount and SFTP refuse these reads too.
-// HEAD is refused with GET, as it answers what GET would. PROPFIND, MOVE,
-// DELETE and a PUT that replaces the object stay allowed.
+// server-side encryption, as the filer would hand out ciphertext. When [s3.sse]
+// is configured, WebDAV decrypts SSE-S3 objects for GET and HEAD; SSE-KMS and
+// SSE-C objects stay refused, and so does a COPY of any encrypted object:
+// WebDAV does not encrypt what it writes yet, so the copy would be stored as
+// plaintext. A mount and SFTP refuse these reads too. HEAD is refused with
+// GET, as it answers what GET would. PROPFIND, MOVE, DELETE and a PUT that
+// replaces the object stay allowed.
 var errEncryptedContent = errors.New("S3 server-side encrypted object: only S3 can access its content")
+
+// sseTypeOf is how S3 encrypted the file; a directory has no content.
+func sseTypeOf(entry *filer_pb.Entry) filer_pb.SSEType {
+	if entry.IsDirectory {
+		return filer_pb.SSEType_NONE
+	}
+	return entry.SSEType()
+}
+
+// sseReadable reports whether a read may serve a file S3 encrypted with t:
+// a plain file, or with sse (WebDavOption.SSE, set from [s3.sse]) an SSE-S3 one.
+func sseReadable(t filer_pb.SSEType, sse bool) bool {
+	return t == filer_pb.SSEType_NONE || t == filer_pb.SSEType_SSE_S3 && sse
+}
 
 func isEncrypted(fi os.FileInfo) bool {
 	info, ok := fi.(*FileInfo)
-	return ok && info.encrypted
+	return ok && info.sseType != filer_pb.SSEType_NONE
 }
 
 // refuseEncryptedRead answers 403 to a GET, HEAD or POST of an encrypted
-// file. webdav.Handler only reads once http.ServeContent has sent 200, so a
-// read error there would cut the body instead of failing the request. A
-// failed lookup is a 500: the file may be encrypted.
+// file it may not decrypt. webdav.Handler only reads once http.ServeContent
+// has sent 200, so a read error there would cut the body instead of failing
+// the request. A failed lookup is a 500: the file may be encrypted.
 func (h copyMoveGuardHandler) refuseEncryptedRead(w http.ResponseWriter, r *http.Request) bool {
 	fi, err := h.fs.Stat(r.Context(), r.URL.Path)
 	if os.IsNotExist(err) {
@@ -38,7 +56,7 @@ func (h copyMoveGuardHandler) refuseEncryptedRead(w http.ResponseWriter, r *http
 		w.WriteHeader(http.StatusInternalServerError)
 		return true
 	}
-	if !isEncrypted(fi) {
+	if info, ok := fi.(*FileInfo); !ok || sseReadable(info.sseType, h.sse) {
 		return false
 	}
 	http.Error(w, errEncryptedContent.Error(), http.StatusForbidden)
@@ -120,4 +138,9 @@ func walkFiles(ctx context.Context, fs webdav.FileSystem, name string, depth int
 		}
 	}
 	return false, nil
+}
+
+// sseEnabled is WebDavOption.SSE; a file system without options decrypts nothing.
+func (fs *WebDavFileSystem) sseEnabled() bool {
+	return fs.option != nil && fs.option.SSE
 }

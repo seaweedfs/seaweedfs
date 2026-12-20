@@ -34,6 +34,11 @@ type SftpServer struct {
 
 	downloads *downloads // shared by all sessions
 
+	// sseEnabled serves the plaintext of SSE-S3 objects (set when [s3.sse] is
+	// configured). It, not whether a KEK is loaded, decides: S3 in the same
+	// process may have loaded one that this gateway was not given.
+	sseEnabled bool
+
 	uploadsMu sync.Mutex
 	uploads   map[string][]*SeaweedSftpFileWriter
 }

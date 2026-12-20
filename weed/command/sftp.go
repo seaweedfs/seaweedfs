@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	filer_pb "github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
@@ -66,6 +67,13 @@ sshd authenticates, and the session belongs to the logged-in OS user. With
 -userStoreFile that user must be in the store, which the user must be able to
 read (keep passwords and keys out of it), and its home and permissions apply;
 without a store the session can reach the whole filer.
+
+When [s3.sse] (s3.sse.kek or s3.sse.key) is set in security.toml (or
+WEED_S3_SSE_KEK / WEED_S3_SSE_KEY), SFTP decrypts objects S3 stored with
+SSE-S3. The legacy filer KEK file (/etc/s3/sse_kek) is not used; copy it into
+security.toml first. As the sftp Subsystem the logged-in OS user must be able
+to read that key, so keep security.toml unreadable to users who can run their
+own commands.
 	`,
 }
 
@@ -141,6 +149,24 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 	filerAddress := pb.ServerAddress(*sftpOpt.filer)
 	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.client")
 
+	// SSE-S3 turns on automatically when s3.sse.kek or s3.sse.key is set in
+	// security.toml (or WEED_S3_SSE_KEK / WEED_S3_SSE_KEY). The legacy
+	// /etc/s3/sse_kek file is never read here, even if S3 in this process
+	// loaded it.
+	sseInit, err := s3_sse.Initialize(s3_sse.InitOptions{})
+	if err != nil {
+		if sftpOpt.stdio {
+			glog.Errorf("sftp subsystem: SSE-S3: %v", err)
+			SetCommandExitStatus(1)
+			return true
+		}
+		glog.Fatalf("SFTP SSE-S3: %v", err)
+	}
+	if sseInit.SSES3 {
+		glog.V(0).Infof("SFTP SSE-S3 decryption enabled from configuration")
+	}
+	sse := sseInit.SSES3
+
 	// Load JWT configuration for filer signing
 	v := util.GetViper()
 	filerSigningKey := v.GetString("jwt.filer_signing.key")
@@ -201,6 +227,7 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 			FilerSigningKey:          []byte(filerSigningKey),
 			FilerSigningExpiresAfter: filerSigningExpiresAfter,
 			BucketsDir:               bucketsDir,
+			SSE:                      sse,
 		}); err != nil {
 			glog.Errorf("sftp subsystem: %v", err)
 			SetCommandExitStatus(1)
@@ -235,6 +262,7 @@ func (sftpOpt *SftpOptions) startSftpServer() bool {
 		FilerSigningKey:          []byte(filerSigningKey),
 		FilerSigningExpiresAfter: filerSigningExpiresAfter,
 		BucketsDir:               bucketsDir,
+		SSE:                      sse,
 	})
 
 	// Register reload hook for HUP signal

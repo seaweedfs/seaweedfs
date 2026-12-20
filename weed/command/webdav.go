@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -66,6 +67,11 @@ var cmdWebDav = &Command{
 	Short:     "start a webdav server that is backed by a filer",
 	Long: `start a webdav server that is backed by a filer.
 
+When [s3.sse] (s3.sse.kek or s3.sse.key) is set in security.toml (or
+WEED_S3_SSE_KEK / WEED_S3_SSE_KEY), WebDAV decrypts SSE-S3 objects for GET
+and HEAD. The legacy filer KEK file (/etc/s3/sse_kek) is not used; copy it
+into security.toml first. SSE-KMS and SSE-C objects, and COPY of encrypted
+objects, stay refused.
 `,
 }
 
@@ -92,6 +98,19 @@ func (wo *WebDavOption) resolvePaths() {
 func (wo *WebDavOption) startWebDav() bool {
 
 	util.SetOutboundLocalIP(*wo.ipBind)
+
+	// SSE-S3 turns on automatically when s3.sse.kek or s3.sse.key is set in
+	// security.toml (or WEED_S3_SSE_KEK / WEED_S3_SSE_KEY). The legacy
+	// /etc/s3/sse_kek file is never read here, even if S3 in this process
+	// loaded it.
+	sseInit, err := s3_sse.Initialize(s3_sse.InitOptions{})
+	if err != nil {
+		glog.Fatalf("WebDAV SSE-S3: %v", err)
+	}
+	if sseInit.SSES3 {
+		glog.V(0).Infof("WebDAV SSE-S3 decryption enabled from configuration")
+	}
+	sse := sseInit.SSES3
 
 	basicAuth := webDavBasicAuth()
 	if basicAuth == nil && !isLoopbackIp(*wo.ipBind) {
@@ -151,6 +170,7 @@ func (wo *WebDavOption) startWebDav() bool {
 		CacheSizeMB:    *wo.cacheSizeMB,
 		MaxMB:          *wo.maxMB,
 		BasicAuth:      basicAuth,
+		SSE:            sse,
 	})
 	if webdavServer_err != nil {
 		glog.Fatalf("WebDav Server startup error: %v", webdavServer_err)
