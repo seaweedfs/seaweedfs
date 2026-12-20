@@ -281,7 +281,7 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	// that accepts deletes; let the source accept them too, or every delete
 	// fails until it is reloaded.
 	if liftFreeze {
-		if err = liftTierUploadFreeze(commandEnv, vid, source, savedReadOnly); err != nil {
+		if err = liftTierUploadFreeze(commandEnv, vid, source, copies, savedReadOnly); err != nil {
 			return fmt.Errorf("allow deletes on volume %d at %s: %v", vid, existingLocations[0].Url, err)
 		}
 	}
@@ -293,7 +293,7 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 // tiered, it keeps refusing writes. A transient can-delete mark does not lift a
 // freeze, and a writable mark clears a saved read-only mark, so a replica
 // holding one is reloaded instead.
-func liftTierUploadFreeze(commandEnv *CommandEnv, volumeId needle.VolumeId, source pb.ServerAddress, savedReadOnly bool) error {
+func liftTierUploadFreeze(commandEnv *CommandEnv, volumeId needle.VolumeId, source pb.ServerAddress, copies int, savedReadOnly bool) error {
 	if savedReadOnly {
 		return operation.WithVolumeServerClient(false, source, commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 			return remountVolume(client, volumeId)
@@ -301,7 +301,13 @@ func liftTierUploadFreeze(commandEnv *CommandEnv, volumeId needle.VolumeId, sour
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, source, true, false, false)
+	err := markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, source, true, false, false)
+	if err != nil || copies > 1 {
+		return err
+	}
+	// Until the next heartbeat the master would hand out a single copy for
+	// writes. With more copies this mark would fail deletes for that long.
+	return markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, source, false, true, false)
 }
 
 // restoreTierUploadReplicasWritable reopens the replicas a failed upload

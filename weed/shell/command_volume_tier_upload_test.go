@@ -185,6 +185,8 @@ type tierUploadVolumeServer struct {
 	frozen, savedReadOnly, offline bool
 	copies                         int
 	tiered                         bool
+	// what the master lists until the next heartbeat
+	listedWritable, listedFrozen bool
 }
 
 func (s *tierUploadVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
@@ -204,6 +206,7 @@ func (s *tierUploadVolumeServer) VolumeMarkReadonly(_ context.Context, req *volu
 		s.frozen = !req.CanDelete
 	}
 	s.savedReadOnly = s.savedReadOnly || req.Persist
+	s.listedWritable, s.listedFrozen = false, true // even for a can-delete mark
 	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
 }
 
@@ -211,6 +214,7 @@ func (s *tierUploadVolumeServer) VolumeMarkWritable(context.Context, *volume_ser
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.frozen, s.savedReadOnly = false, false
+	s.listedWritable, s.listedFrozen = true, false
 	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
 }
 
@@ -225,7 +229,7 @@ func (s *tierUploadVolumeServer) VolumeUnmount(context.Context, *volume_server_p
 func (s *tierUploadVolumeServer) VolumeMount(context.Context, *volume_server_pb.VolumeMountRequest) (*volume_server_pb.VolumeMountResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.offline, s.frozen = false, false
+	s.offline, s.frozen, s.listedFrozen = false, false, false
 	return &volume_server_pb.VolumeMountResponse{}, nil
 }
 
@@ -243,7 +247,7 @@ func (s *tierUploadVolumeServer) VolumeTierMoveDatToRemote(*volume_server_pb.Vol
 func (s *tierUploadVolumeServer) VolumeCopy(*volume_server_pb.VolumeCopyRequest, volume_server_pb.VolumeServer_VolumeCopyServer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.frozen = false
+	s.frozen, s.listedFrozen = false, false
 	return nil
 }
 
@@ -282,6 +286,12 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 			for i, server := range servers {
 				if server.frozen || server.offline {
 					t.Errorf("replica %d: refuses deletes %v, offline %v", i, server.frozen, server.offline)
+				}
+				if server.copies == 1 && server.listedWritable {
+					t.Errorf("replica %d: the master hands out a tiered volume for writes", i)
+				}
+				if server.copies > 1 && server.listedFrozen {
+					t.Errorf("replica %d: the master lists it as refusing deletes", i)
 				}
 				if server.savedReadOnly != tc.savedReadOnly {
 					t.Errorf("replica %d: saved read-only mark %v, want %v", i, server.savedReadOnly, tc.savedReadOnly)
