@@ -641,16 +641,17 @@ func (ma *MetaAggregator) noteRemotePeerArrivalLocked() {
 }
 
 // HasPeer reports whether address is currently a tracked filer peer (or this
-// filer's own address). Callers use this to gate operations on known cluster
-// members.
+// filer's own address), compared by gRPC endpoint. Callers use this to gate
+// operations on known cluster members.
 func (ma *MetaAggregator) HasPeer(address pb.ServerAddress) bool {
-	if address == ma.self || address.Equals(ma.self) {
+	grpcAddress := address.ToGrpcAddress()
+	if ma.self.ToGrpcAddress() == grpcAddress {
 		return true
 	}
 	ma.peerChansLock.Lock()
 	defer ma.peerChansLock.Unlock()
 	for peer := range ma.peerChans {
-		if peer == address || peer.Equals(address) {
+		if peer.ToGrpcAddress() == grpcAddress {
 			return true
 		}
 	}
