@@ -1550,7 +1550,7 @@ fn collect_heartbeat_with_snapshot(
         let store_id = state.store.read().unwrap().id.clone();
         read_phase_hook::park(read_phase_hook::Point::BeforeVolumePass, &store_id);
     }
-    let (heartbeat, volumes, actions) = {
+    let (mut heartbeat, volumes, actions) = {
         let store = state.store.read().unwrap();
         #[cfg(test)]
         read_phase_hook::park(read_phase_hook::Point::VolumePass, &store.id);
@@ -1560,6 +1560,9 @@ fn collect_heartbeat_with_snapshot(
         build_heartbeat_with_ec_status(config, &store, deleted_ec_shards, has_no_ec_shards, true)
     };
     apply_volume_actions(state, actions);
+    // On every report, so that a master that just took the lead learns of it,
+    // and read last, so that a keepalive sent meanwhile told nothing newer.
+    heartbeat.state = Some(server_state(state));
     (heartbeat, volumes)
 }
 
@@ -3758,6 +3761,30 @@ mod tests {
         let _ = release.send(());
         assert_eq!(pass.await, 7);
         assert!(rx.try_recv().is_err(), "nothing is sent past the limit");
+    }
+
+    #[tokio::test]
+    async fn test_report_carries_the_state_set_during_its_pass() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut store = reporting_store(temp_dir.path().to_str().unwrap(), 1);
+        store.id = "state-set-during-pass".to_string();
+        let store_id = store.id.clone();
+        let state = test_state_with_store(store);
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        read_phase_hook::arm(
+            read_phase_hook::Point::VolumePass,
+            &store_id,
+            entered_tx,
+            release_rx,
+        );
+        let pass_state = state.clone();
+        let pass =
+            tokio::task::spawn_blocking(move || collect_heartbeat(&test_config(), &pass_state));
+        entered.await.unwrap();
+        state.maintenance.store(true, Ordering::Relaxed);
+        drop(release);
+        assert!(pass.await.unwrap().state.unwrap().maintenance);
     }
 
     #[tokio::test]
