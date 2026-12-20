@@ -27,13 +27,14 @@ type readFiler struct {
 	entries   []string // the names a listing sends
 	snapshot  int64    // the listing's snapshot; sent in the trailer when empty
 	notFound  bool     // lookups answer that nothing is there
+	store     int32    // the signature kept in the filer's store
 	lookups   atomic.Int32
 	listings  atomic.Int32
 	abandoned chan struct{} // gets a value when a call is cancelled before it answered
 }
 
 func newReadFiler(delay time.Duration) *readFiler {
-	return &readFiler{delay: delay, abandoned: make(chan struct{}, 16)}
+	return &readFiler{delay: delay, store: 1, abandoned: make(chan struct{}, 16)}
 }
 
 func (f *readFiler) wait(ctx context.Context) error {
@@ -72,6 +73,10 @@ func (f *readFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_p
 		}
 	}
 	return nil
+}
+
+func (f *readFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{Signature: f.store}, nil
 }
 
 func shortFilerReadDelay(t *testing.T, d time.Duration) {
@@ -299,6 +304,10 @@ type failingFiler struct {
 	midListing bool
 }
 
+func (f *failingFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{Signature: 1}, nil
+}
+
 func (f *failingFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	return nil, f.err
 }
@@ -372,5 +381,28 @@ func TestFilerListingHedgeFailureKeepsTheSlowFilersConnection(t *testing.T) {
 	}
 	if err := <-bystander; err != nil {
 		t.Errorf("a call in flight on the slow filer failed: %v", err)
+	}
+}
+
+// A filer with a store of its own may not have this mount's last writes yet, so
+// it is not asked, while one further on that shares the slow filer's store is.
+func TestFilerReadHedgesOnlyToFilersOnTheSameStore(t *testing.T) {
+	shortFilerReadDelay(t, 50*time.Millisecond)
+	slow, lagging := newReadFiler(400*time.Millisecond), newReadFiler(0)
+	slow.size = 1
+	lagging.store, lagging.notFound = 2, true
+
+	if entry, err := lookupThroughWalk(hedgeTestWFS(t, slow, lagging)); err != nil || entry.GetAttributes().GetFileSize() != 1 {
+		t.Fatalf("lookup got %v, %v; want the slow filer's entry", entry, err)
+	}
+
+	sharing := newReadFiler(0)
+	sharing.size = 3
+	slow.delay = 10 * time.Second
+	if entry, err := lookupThroughWalk(hedgeTestWFS(t, slow, lagging, sharing)); err != nil || entry.GetAttributes().GetFileSize() != 3 {
+		t.Fatalf("lookup got %v, %v; want the entry of the filer on the same store", entry, err)
+	}
+	if n := lagging.lookups.Load(); n != 0 {
+		t.Fatalf("the filer with its own store was asked %d times, want never", n)
 	}
 }

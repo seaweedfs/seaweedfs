@@ -3,6 +3,7 @@ package mount
 import (
 	"context"
 	"io"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -23,9 +24,10 @@ import (
 // next filer address as well, and the first answer is taken; the filer that
 // gave it is asked first from then on. Both calls only read, and a listing
 // reaches its caller only once a filer has sent its first response, so asking
-// twice changes nothing and no entry is seen twice. The addresses a mount is
-// given are interchangeable already: the walk moves on to the next one when a
-// call fails. Tests shorten the delay.
+// twice changes nothing and no entry is seen twice. Only a filer on the same
+// store is asked: one with a store of its own learns of changes from the other
+// filers' logs, and can miss what this mount just wrote. Tests shorten the
+// delay.
 var filerReadAnswerDelay = 200 * time.Millisecond
 
 // maxFilerReadHedges caps the extra filers one read is asked of.
@@ -130,6 +132,46 @@ type readAttempt[T any] struct {
 	cancel   context.CancelFunc
 }
 
+// filerStore returns the signature a filer keeps in its store, which the
+// filers sharing the store have in common, or 0 while it is not known. The
+// first call asks the filer in the background.
+func (wfs *WFS) filerStore(address pb.ServerAddress) int32 {
+	if known, asked := wfs.filerStores.LoadOrStore(address, int32(0)); asked {
+		return known.(int32)
+	}
+	go func() {
+		var signature int32
+		err := wfs.callFiler(context.Background(), false, wfs.filerRPCWait(), address.ToGrpcAddress(), func(ctx context.Context, client filer_pb.SeaweedFilerClient) error {
+			resp, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+			signature = resp.GetSignature()
+			return err
+		})
+		if err != nil || signature == 0 {
+			wfs.filerStores.Delete(address) // asked again by the next slow read
+			return
+		}
+		wfs.filerStores.Store(address, signature)
+	}()
+	return 0
+}
+
+// nextHedge picks the filer to ask next: the first one after the walk's filer
+// that shares its store and was not asked yet.
+func (h *hedgedReads) nextHedge(asked []int32) (filer int32, found bool) {
+	addresses := h.wfs.option.FilerAddresses
+	store := h.wfs.filerStore(addresses[h.filer])
+	for step := 1; step < len(addresses); step++ {
+		filer = (h.filer + int32(step)) % int32(len(addresses))
+		if slices.Contains(asked, filer) {
+			continue
+		}
+		if other := h.wfs.filerStore(addresses[filer]); other != 0 && other == store {
+			return filer, true
+		}
+	}
+	return 0, false
+}
+
 // hedgeRead asks the walk's filer, and the next filers too, one more each time
 // filerReadAnswerDelay passes without an answer, while the budget allows. It
 // returns the first answer with the cancel of the context its call runs
@@ -140,7 +182,6 @@ type readAttempt[T any] struct {
 func hedgeRead[T any](ctx context.Context, h *hedgedReads, read func(ctx context.Context, client filer_pb.SeaweedFilerClient) (T, error)) (T, context.CancelFunc, error) {
 	filerReadHedges.Earn()
 	addresses := h.wfs.option.FilerAddresses
-	n := int32(len(addresses))
 	attempts := make(chan readAttempt[T], 1+maxFilerReadHedges)
 	var cancels []context.CancelFunc
 	cancelAll := func() {
@@ -180,7 +221,7 @@ func hedgeRead[T any](ctx context.Context, h *hedgedReads, read func(ctx context
 	}
 
 	ask(h.filer)
-	pending, hedges, next := 1, 0, h.filer
+	pending, asked := 1, []int32{h.filer}
 	timer := time.NewTimer(filerReadAnswerDelay)
 	defer timer.Stop()
 	var failure *readAttempt[T]
@@ -209,14 +250,16 @@ func hedgeRead[T any](ctx context.Context, h *hedgedReads, read func(ctx context
 				return failure.value, func() {}, failure.err
 			}
 		case <-timer.C:
-			if hedges < maxFilerReadHedges && int32(hedges) < n-1 && filerReadHedges.Spend() {
-				hedges++
-				next = (next + 1) % n
-				glog.V(1).Infof("filer %s has not answered a read in %v, asking %s as well", addresses[h.filer], time.Duration(hedges)*filerReadAnswerDelay, addresses[next])
+			if len(asked) > maxFilerReadHedges {
+				continue
+			}
+			if next, found := h.nextHedge(asked); found && filerReadHedges.Spend() {
+				glog.V(1).Infof("filer %s is slow to answer a read, asking %s as well", addresses[h.filer], addresses[next])
+				asked = append(asked, next)
 				ask(next)
 				pending++
-				timer.Reset(filerReadAnswerDelay)
 			}
+			timer.Reset(filerReadAnswerDelay)
 		}
 	}
 }
