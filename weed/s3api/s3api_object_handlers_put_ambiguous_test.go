@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 )
 
@@ -1768,6 +1770,75 @@ func TestPutToFilerRefusedWriteAnswersBeforeOrphanCleanup(t *testing.T) {
 				t.Fatalf("orphan cleanup deleted %v, want the one chunk that landed", deleted)
 			}
 		})
+	}
+}
+
+// A stopping gateway waits for the cleanups its answered requests left running:
+// the HTTP drain no longer does, and nothing else deletes those chunks.
+func TestShutdownWaitsForOrphanCleanups(t *testing.T) {
+	volume := startFakeVolumeServer(t)
+	release := make(chan struct{})
+	volume.mu.Lock()
+	volume.holdBatchDelete = release
+	volume.mu.Unlock()
+	s3a := newPutTestServer(t, startFakeFiler(t, &ambiguousPutFiler{volume: volume, entries: map[string]*filer_pb.Entry{}}))
+	s3a.deleteOrphanedChunksAfterAnswer([]*filer_pb.FileChunk{{FileId: "3,0100000001"}})
+
+	stopped := make(chan struct{})
+	go func() {
+		s3a.Shutdown()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Error("the gateway stopped with a cleanup still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	if deleted := volume.deleted(); len(deleted) != 1 {
+		t.Fatalf("deleted %v, want the orphaned chunk", deleted)
+	}
+}
+
+// The same holds for the deletes of a failed chunk attempt.
+func TestShutdownWaitsForChunkCleanups(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	release := make(chan struct{})
+	var deletes atomic.Int32
+	holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			<-release
+			deletes.Add(1)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer holder.Close()
+	_, err := operation.UploadReaderInChunks(context.Background(), strings.NewReader("hello"), &operation.ChunkedUploadOption{
+		ChunkSize: 1024,
+		AssignFunc: func(context.Context, int, uint64) (*operation.VolumeAssignRequest, *operation.AssignResult, error) {
+			return nil, &operation.AssignResult{Fid: "3,0100000001", Url: strings.TrimPrefix(holder.URL, "http://"), Count: 1}, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("the refused chunk was reported as stored")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		(&S3ApiServer{}).Shutdown()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Error("the gateway stopped with a cleanup still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	if got := deletes.Load(); got != 1 {
+		t.Fatalf("%d deletes of the abandoned chunk, want 1", got)
 	}
 }
 

@@ -29,6 +29,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/iam/integration"
 	"github.com/seaweedfs/seaweedfs/weed/iam/policy"
 	"github.com/seaweedfs/seaweedfs/weed/iam/sts"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
@@ -643,7 +644,22 @@ func (s3a *S3ApiServer) applyTrustedProxies(v util.Configuration) {
 	}
 }
 
+// shutdownCleanupWait bounds how long Shutdown waits for failed writes' chunks
+// to be deleted.
+const shutdownCleanupWait = 10 * time.Second
+
 func (s3a *S3ApiServer) Shutdown() {
+	cleaned := make(chan struct{})
+	go func() {
+		s3a.orphanCleanups.Wait()
+		operation.WaitForChunkCleanups()
+		close(cleaned)
+	}()
+	select {
+	case <-cleaned:
+	case <-time.After(shutdownCleanupWait):
+		glog.Warningf("S3 shutdown: chunks of failed writes are still being deleted after %v", shutdownCleanupWait)
+	}
 	if s3a.versionsReconcilerStop != nil {
 		s3a.versionsReconcilerStop()
 	}

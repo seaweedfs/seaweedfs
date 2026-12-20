@@ -479,8 +479,14 @@ const cleanupJwtLookupTimeout = 10 * time.Second
 var cleanupDeleteTimeout = 10 * time.Second
 
 // pendingChunkCleanups counts the cleanups cleanUpChunk started that are still
-// running, so a test can wait for them.
+// running.
 var pendingChunkCleanups sync.WaitGroup
+
+// WaitForChunkCleanups returns once the failed attempts of finished uploads
+// are deleted, for a process about to stop.
+func WaitForChunkCleanups() {
+	pendingChunkCleanups.Wait()
+}
 
 // cleanUpChunk deletes a failed attempt's fid from its holders without making
 // the upload wait for it. The holder asked is often the one that just failed
