@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -464,6 +466,51 @@ func TestReplicatedWriteFailsWhenEitherLegFails(t *testing.T) {
 			}
 			if errors.Is(err, ErrorWriteRefused) {
 				t.Fatalf("replicated write incorrectly proves no append: %v", err)
+			}
+		})
+	}
+}
+
+// exitingBackend ends the writing goroutine inside the append. Like a panic,
+// that runs the deferred calls without returning from the write.
+type exitingBackend struct {
+	backend.BackendStorageFile
+}
+
+func (exitingBackend) WriteAt([]byte, int64) (int, error) {
+	runtime.Goexit()
+	return 0, nil
+}
+
+// TestReplicatedWriteFailsWhenTheLocalWriteNeverReturns checks that a local
+// write that died is not acknowledged, neither to the client nor to the
+// primary that forwarded it.
+func TestReplicatedWriteFailsWhenTheLocalWriteNeverReturns(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		volumeId needle.VolumeId
+		query    string
+	}{
+		{name: "client write", volumeId: 26},
+		{name: "forwarded write", volumeId: 27, query: "?type=replicate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newReplicateTestStore(t, t.TempDir())
+			if err := store.AddVolume(tc.volumeId, "", storage.NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+				t.Fatal(err)
+			}
+			v := store.GetVolume(tc.volumeId)
+			v.DataBackend = exitingBackend{v.DataBackend}
+
+			data := []byte("write data")
+			n := &needle.Needle{Id: 1, Data: data, Checksum: needle.NewCRC(data), Ttl: needle.EMPTY_TTL}
+			r := httptest.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:8080/%d,01637037d6%s", tc.volumeId, tc.query), nil)
+			if err := r.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := ReplicatedWrite(context.Background(), nil, nil, store, tc.volumeId, n, r, nil, "", ""); err == nil {
+				t.Fatal("acknowledged a write that never finished")
 			}
 		})
 	}

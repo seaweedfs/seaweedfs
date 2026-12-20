@@ -133,6 +133,9 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 	var localIsUnchanged bool
 
 	if vol != nil {
+		// Stands until the write returns: a panic in it still runs wg.Done, and
+		// the answer can go out before the process dies.
+		localErr = errors.New("local write did not finish")
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
