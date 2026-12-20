@@ -49,8 +49,8 @@ type rewriteCheck struct {
 // Nil when n's id is new, the volume is not on a local disk, or the record
 // could not be compared; the write then checks under the locks as before.
 func (v *Volume) checkRewrite(n *needle.Needle, w *PendingWrite) *rewriteCheck {
-	for _, done := range w.earlier {
-		<-done
+	if w.earlier != nil {
+		<-w.earlier
 	}
 	v.dataFileAccessLock.RLock()
 	if v.nm == nil || v.DataBackend == nil {

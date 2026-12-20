@@ -25,10 +25,12 @@ type PendingWrite struct {
 	// see checkRewrite.
 	rewrite *rewriteCheck
 	// done is closed when a write that entered the volume returns (nil for an
-	// upload tracked before its body is read); earlier holds done of the writes
-	// of the same id that had entered the volume when this one did.
+	// upload tracked before its body is read); earlier is done of the latest
+	// write of the same id that had entered the volume when this one did. That
+	// write waited for its own latest predecessor before returning, so waiting
+	// for it alone waits for every write of the id that entered before.
 	done    chan struct{}
-	earlier []chan struct{}
+	earlier chan struct{}
 }
 
 type pendingWrites struct {
@@ -57,9 +59,11 @@ func (v *Volume) trackVolumeWrite(n *needle.Needle) *PendingWrite {
 	if v.pendingWrites.byId == nil {
 		v.pendingWrites.byId = make(map[NeedleId][]*PendingWrite)
 	}
-	for _, x := range v.pendingWrites.byId[n.Id] {
-		if x.done != nil {
-			w.earlier = append(w.earlier, x.done)
+	writes := v.pendingWrites.byId[n.Id]
+	for i := len(writes) - 1; i >= 0; i-- {
+		if writes[i].done != nil {
+			w.earlier = writes[i].done
+			break
 		}
 	}
 	v.pendingWrites.byId[n.Id] = append(v.pendingWrites.byId[n.Id], w)

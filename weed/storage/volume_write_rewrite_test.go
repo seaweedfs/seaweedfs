@@ -335,77 +335,77 @@ func TestRewriteComparisonKeepsTheCookieCheck(t *testing.T) {
 // A write sent again while its first copy still waits for the volume locks
 // (a replica forward whose primary gave up) compares itself with the first
 // copy once that has landed, instead of finding no record and comparing under
-// the locks afterwards.
+// the locks afterwards. A second resend waits only for the first resend,
+// which itself waits for the first copy.
 func TestResentWriteComparesWithTheCopyStillQueued(t *testing.T) {
 	v := newRewriteVolume(t)
 	reads := readRewritesThrough(t, readFile)
 
 	v.dataFileSyncLock.Lock() // the first copy queues for the locks
+	// A failure below must not leave the lock held: the volume's cleanup
+	// takes it to close the volume.
+	unlock := sync.OnceFunc(v.dataFileSyncLock.Unlock)
+	defer unlock()
 	type result struct {
 		unchanged bool
 		err       error
 	}
-	first, resent := make(chan result, 1), make(chan result, 1)
-	go func() {
-		_, _, unchanged, err := v.writeNeedle2(fixedNeedle(1, "payload"), true, false, false)
-		first <- result{unchanged, err}
-	}()
-	waitForPendingWrites(t, v, Uint64ToNeedleId(1), 1)
-	go func() {
-		_, _, unchanged, err := v.writeNeedle2(fixedNeedle(1, "payload"), true, false, false)
-		resent <- result{unchanged, err}
-	}()
-	waitForPendingWrites(t, v, Uint64ToNeedleId(1), 2)
+	copies := make([]chan result, 3)
+	for i := range copies {
+		copies[i] = make(chan result, 1)
+		go func() {
+			_, _, unchanged, err := v.writeNeedle2(fixedNeedle(1, "payload"), true, false, false)
+			copies[i] <- result{unchanged, err}
+		}()
+		waitForPendingWrites(t, v, Uint64ToNeedleId(1), i+1)
+	}
 	time.Sleep(100 * time.Millisecond)
 	if got := reads(); got != 0 {
-		t.Fatalf("the resent write compared %d times before the first copy landed", got)
+		t.Fatalf("the resent writes compared %d times before the first copy landed", got)
 	}
-	v.dataFileSyncLock.Unlock()
+	unlock()
 
-	if r := <-first; r.err != nil || r.unchanged {
+	if r := <-copies[0]; r.err != nil || r.unchanged {
 		t.Fatalf("first copy: unchanged=%v err=%v", r.unchanged, r.err)
 	}
-	if r := <-resent; r.err != nil || !r.unchanged {
-		t.Fatalf("resent copy: unchanged=%v err=%v, want unchanged", r.unchanged, r.err)
+	for i, c := range copies[1:] {
+		if r := <-c; r.err != nil || !r.unchanged {
+			t.Fatalf("resent copy %d: unchanged=%v err=%v, want unchanged", i+1, r.unchanged, r.err)
+		}
 	}
-	if got := reads(); got == 0 {
-		t.Fatal("the resent write did not compare itself with the first copy before the locks")
+	if got := reads(); got < 2 {
+		t.Fatalf("%d comparison reads: the resent writes did not compare themselves with the first copy before the locks", got)
 	}
 }
 
-// An upload is tracked before its body is read (#14117), and may wait to enter
-// the volume behind a write of the same id. A write entering the volume waits
-// only for the writes that entered before it, never for such an upload, and
-// finds its own comparison although the upload's entry names the same needle.
-func TestWriteDoesNotWaitForAnUploadStillComingIn(t *testing.T) {
+// A write entering the volume keeps only the latest write of its id that
+// entered before it, skipping uploads tracked before their body is read:
+// that write waits for its own predecessor before it returns, so the chain
+// orders them all while each write holds one channel, however many rewrites
+// of the id are queued.
+func TestVolumeWriteKeepsOnlyTheLatestEarlierWrite(t *testing.T) {
 	v := newRewriteVolume(t)
-	if _, _, _, err := v.writeNeedle2(fixedNeedle(1, "payload"), true, false, false); err != nil {
-		t.Fatalf("first write: %v", err)
+	var writes []*PendingWrite
+	for range 3 {
+		writes = append(writes, v.trackVolumeWrite(fixedNeedle(1, "payload")))
 	}
-	reads := readRewritesThrough(t, readFile)
-
-	resent := fixedNeedle(1, "payload")
-	upload := v.TrackPendingWrite(resent) // as the handler does, bound to the parsed needle
-	defer upload.Untrack()
-
-	type result struct {
-		unchanged bool
-		err       error
-	}
-	done := make(chan result, 1)
-	go func() {
-		_, _, unchanged, err := v.writeNeedle2(resent, true, false, false)
-		done <- result{unchanged, err}
-	}()
-	select {
-	case r := <-done:
-		if r.err != nil || !r.unchanged {
-			t.Fatalf("write: unchanged=%v err=%v, want unchanged", r.unchanged, r.err)
+	upload := v.TrackPendingWrite(fixedNeedle(1, "payload"))
+	last := v.trackVolumeWrite(fixedNeedle(1, "payload"))
+	defer func() {
+		for _, w := range append(writes, upload, last) {
+			w.Untrack()
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the write waited for an upload still tracked before its body was read")
+	}()
+
+	if writes[0].earlier != nil {
+		t.Fatal("the first write waits for an earlier one")
 	}
-	if got := reads(); got == 0 {
-		t.Fatal("the write did not compare itself with the stored record before the locks")
+	for i := 1; i < len(writes); i++ {
+		if writes[i].earlier != writes[i-1].done {
+			t.Fatalf("write %d does not wait for write %d", i, i-1)
+		}
+	}
+	if last.earlier != writes[2].done {
+		t.Fatal("a write behind an upload still coming in does not wait for the latest write that entered")
 	}
 }
