@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
@@ -50,9 +51,10 @@ func startLiveSourceFiler(t *testing.T, impl *liveSourceFiler) *source.FilerSour
 	server := grpc.NewServer()
 	filer_pb.RegisterSeaweedFilerServer(server, impl)
 	go server.Serve(listener)
-	t.Cleanup(server.Stop)
 
 	address := listener.Addr().String()
+	// A later server can get this port, so do not leave a dead connection cached for it.
+	t.Cleanup(func() { server.Stop(); pb.InvalidateGrpcConnection(address) })
 	filerSource := &source.FilerSource{}
 	if err := filerSource.DoInitialize(address, address, "/src", false); err != nil {
 		t.Fatalf("DoInitialize: %v", err)
