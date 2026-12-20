@@ -3301,6 +3301,8 @@ pub async fn post_handler(
         let mut first_part: Option<(Vec<u8>, Option<String>, Option<String>, Option<String>)> =
             None;
         let mut seen_part = false;
+        // Whether the last part read is the needle's data as it stands.
+        let mut last_candidate = false;
         let mut file_name: Option<String> = None;
         let mut file_content_type: Option<String> = None;
         let mut file_content_encoding: Option<String> = None;
@@ -3326,6 +3328,19 @@ pub async fn post_handler(
             }
             let mut field = match next {
                 Ok(Some(field)) => field,
+                // multer ends a part at "\r\n--boundary" whatever follows it,
+                // and reports a delimiter line it cannot read on as an
+                // incomplete stream. Go takes the delimiter only before "--",
+                // white space or the end of the body, and else reads the part
+                // on: to the end of the body, where it fails, or to a later
+                // delimiter, its data then holding the bytes between. Right
+                // after the needle's data the write is refused, as the data
+                // may be cut short; Go stores it when the body ends at the
+                // delimiter or in the next part's headers. Other malformed
+                // parts end the parts, as in Go.
+                Err(e @ multer::Error::IncompleteStream) if last_candidate => {
+                    return form_error(e.to_string());
+                }
                 _ if seen_part => break,
                 Ok(None) => return form_error("no part".to_string()),
                 Err(e) => return form_error(e.to_string()),
@@ -3350,6 +3365,7 @@ pub async fn post_handler(
             // Only a file part is given Go's eager buffer: a form field read
             // before it would hold a second one.
             let candidate = file_data.is_none() && (fname.is_some() || !seen_part);
+            last_candidate = candidate;
             let eager = file_data.is_none() && fname.is_some();
             let data = match read_upload_part(&mut field, expect, eager).await {
                 Ok(data) => data,
@@ -10791,6 +10807,135 @@ Content-Type: application/octet-stream\r\n\r\n"
                 assert_eq!(found.as_deref(), Ok(&payload[..]), "{name}");
             } else {
                 assert!(found.is_err(), "{name}");
+            }
+        }
+    }
+
+    /// Posts a multipart `body` in pieces of `piece` bytes that arrive one at
+    /// a time, with an error after the last piece when `broken`, and returns
+    /// the response's status and text.
+    async fn post_form_paced(
+        state: &Arc<VolumeServerState>,
+        id: u64,
+        body: &[u8],
+        piece: usize,
+        broken: bool,
+    ) -> (StatusCode, String) {
+        use futures::StreamExt;
+        use tower::ServiceExt;
+        let mut pieces: Vec<Result<Vec<u8>, std::io::Error>> =
+            body.chunks(piece).map(|piece| Ok(piece.to_vec())).collect();
+        if broken {
+            pieces.push(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "client went away",
+            )));
+        }
+        // The first piece is there at once: multer 3.1.0 refuses a form whose
+        // first boundary comes with the end of the body after a wait.
+        let pieces =
+            futures::stream::iter(pieces.into_iter().enumerate()).then(|(i, piece)| async move {
+                if i > 0 {
+                    tokio::task::yield_now().await;
+                }
+                piece
+            });
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/1,{id:x}{TEST_COOKIE:08x}"))
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+            .body(Body::from_stream(pieces))
+            .unwrap();
+        let response = super::super::volume_server::build_admin_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&text).into_owned())
+    }
+
+    /// A delimiter line after the needle's data that multer cannot read on
+    /// refuses the write: Go takes some for no delimiter at all. A malformed
+    /// part after a whole delimiter line ends the parts, as in Go. Delivered
+    /// whole, and in pieces that split the delimiters.
+    #[tokio::test]
+    async fn http_upload_refuses_a_delimiter_line_after_the_data() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = volume_test_state(&tmp);
+        let payload: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let form = upload_form(&payload);
+        let data_end = form.len() - b"\r\n--b--\r\n".len();
+        let first_part = |part: &[u8]| {
+            [
+                &b"--b\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n"[..],
+                part,
+            ]
+            .concat()
+        };
+        let mut id = 0x6e7a_0d40u64;
+        for piece in [7 << 10, 3] {
+            // (case, the needle's data part, what follows it, stored)
+            for (name, part, rest, stored) in [
+                ("closed", &form[..data_end], &b"\r\n--b--\r\n"[..], true),
+                (
+                    "not a delimiter",
+                    &form[..data_end],
+                    &b"\r\n--b!!"[..],
+                    false,
+                ),
+                (
+                    "not a delimiter, a later one",
+                    &form[..data_end],
+                    &b"\r\n--b!!more\r\n--b--\r\n"[..],
+                    false,
+                ),
+                (
+                    "body ends at the delimiter",
+                    &form[..data_end],
+                    &b"\r\n--b"[..],
+                    false,
+                ),
+                (
+                    "body ends in the next headers",
+                    &form[..data_end],
+                    &b"\r\n--b\r\nContent-Dispo"[..],
+                    false,
+                ),
+                (
+                    "malformed next headers",
+                    &form[..data_end],
+                    &b"\r\n--b\r\nno colon here\r\n\r\nmore"[..],
+                    true,
+                ),
+                // The first part's data stands when no part has a filename.
+                (
+                    "first part, not a delimiter",
+                    &first_part(&payload),
+                    &b"\r\n--b!!"[..],
+                    false,
+                ),
+                (
+                    "first part, closed",
+                    &first_part(&payload),
+                    &b"\r\n--b--\r\n"[..],
+                    true,
+                ),
+            ] {
+                id += 1;
+                let body = [part, rest].concat();
+                let (status, text) = post_form_paced(&state, id, &body, piece, false).await;
+                let case = format!("{name}, in pieces of {piece}: {text}");
+                let found = stored_upload(&state, id);
+                if stored {
+                    assert_eq!(status, StatusCode::CREATED, "{case}");
+                    assert_eq!(found.as_deref(), Ok(&payload[..]), "{case}");
+                } else {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+                    assert!(found.is_err(), "{case}");
+                }
             }
         }
     }
