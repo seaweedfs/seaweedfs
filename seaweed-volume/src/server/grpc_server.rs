@@ -2374,6 +2374,10 @@ impl VolumeServer for VolumeGrpcService {
         let req = request.into_inner();
 
         if let Some(new_state) = &req.state {
+            // One update at a time, as under the lock of Go's State.Update.
+            static UPDATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _updating = UPDATING.lock().unwrap_or_else(|e| e.into_inner());
+
             // Go's State.Update checks version: if incoming version != stored version → error.
             let current_version = self.state.state_version.load(Ordering::Relaxed);
             if new_state.version != current_version {
@@ -2383,30 +2387,20 @@ impl VolumeServer for VolumeGrpcService {
                 )));
             }
 
-            // Save previous state for rollback on persistence failure (matches Go)
-            let prev_maintenance = self.state.maintenance.load(Ordering::Relaxed);
-            let prev_version = current_version;
-
-            self.state
-                .maintenance
-                .store(new_state.maintenance, Ordering::Relaxed);
-            let new_version = self.state.state_version.fetch_add(1, Ordering::Relaxed) + 1;
-
-            // Persist to disk (matches Go's State.save)
+            // Saved first: a heartbeat may tell the master the state at any time.
             let pb = volume_server_pb::VolumeServerState {
                 maintenance: new_state.maintenance,
-                version: new_version,
+                version: current_version.wrapping_add(1),
             };
             if let Err(e) = save_state_file(&self.state.state_file_path, &pb) {
-                // Rollback in-memory state on save failure (matches Go)
-                self.state
-                    .maintenance
-                    .store(prev_maintenance, Ordering::Relaxed);
-                self.state
-                    .state_version
-                    .store(prev_version, Ordering::Relaxed);
                 return Err(Status::internal(format!("failed to save state: {}", e)));
             }
+            self.state
+                .maintenance
+                .store(pb.maintenance, Ordering::Relaxed);
+            self.state
+                .state_version
+                .store(pb.version, Ordering::Relaxed);
 
             Ok(Response::new(volume_server_pb::SetStateResponse {
                 state: Some(pb),
@@ -17357,6 +17351,50 @@ mod tests {
             mounted.err()
         );
         assert_eq!(mounted.is_ok(), healthy_holds);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_set_state_takes_effect_only_once_saved() {
+        let (mut service, tmp) = make_local_service_with_volume("", None);
+        let path = tmp.path().join("state.pb");
+        Arc::get_mut(&mut service.state).unwrap().state_file_path =
+            path.to_str().unwrap().to_string();
+        let enter = || {
+            Request::new(volume_server_pb::SetStateRequest {
+                state: Some(volume_server_pb::VolumeServerState {
+                    maintenance: true,
+                    version: 0,
+                }),
+            })
+        };
+        let state = service.state.clone();
+
+        std::fs::create_dir(&path).unwrap();
+        service.set_state(enter()).await.unwrap_err();
+        assert!(!state.maintenance.load(Ordering::Relaxed));
+        assert_eq!(state.state_version.load(Ordering::Relaxed), 0);
+        std::fs::remove_dir(&path).unwrap();
+
+        // Opening a FIFO to write waits for a reader, as a slow disk would.
+        let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let saving = std::thread::spawn(move || {
+            futures::executor::block_on(service.set_state(enter())).map(|r| r.into_inner())
+        });
+        let mut published_early = false;
+        for _ in 0..100 {
+            published_early |= state.maintenance.load(Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::fs::read(&path).unwrap();
+        let saved = saving.join().unwrap().unwrap().state.unwrap();
+        assert!(
+            !published_early,
+            "in maintenance before the state was saved"
+        );
+        assert!(saved.maintenance && state.maintenance.load(Ordering::Relaxed));
+        assert_eq!(state.state_version.load(Ordering::Relaxed), 1);
     }
 
     /// A shard that fails to mount stops the batch, but the shards mounted
