@@ -256,11 +256,9 @@ func TestReleaseFreeLocationAfterProbeRefundsOnlyOwnCharge(t *testing.T) {
 	loc.MaxVolumeCount = 10
 	loc.AvailableSpace.Store(40 * testMiB)
 
-	orig := newDiskStatus
-	newDiskStatus = func(string, stats.DiskIOProbeConfig) *volume_server_pb.DiskStatus {
+	loc.newDiskStatus = func(string, stats.DiskIOProbeConfig) *volume_server_pb.DiskStatus {
 		return &volume_server_pb.DiskStatus{All: disk.all, Free: disk.free}
 	}
-	t.Cleanup(func() { newDiskStatus = orig })
 
 	hdd := func(location *DiskLocation) bool { return location.DiskType == types.HardDriveType }
 	if pick := s.ReserveFreeLocation(need, hdd); pick == nil {
@@ -302,11 +300,9 @@ func TestCommitFreeLocationSettlesLandedReservation(t *testing.T) {
 	loc.MaxVolumeCount = 10
 	loc.AvailableSpace.Store(40 * testMiB)
 
-	orig := newDiskStatus
-	newDiskStatus = func(string, stats.DiskIOProbeConfig) *volume_server_pb.DiskStatus {
+	loc.newDiskStatus = func(string, stats.DiskIOProbeConfig) *volume_server_pb.DiskStatus {
 		return &volume_server_pb.DiskStatus{All: disk.all, Free: disk.free}
 	}
-	t.Cleanup(func() { newDiskStatus = orig })
 
 	pick := s.ReserveFreeLocation(need, func(location *DiskLocation) bool {
 		return location.DiskType == types.HardDriveType
