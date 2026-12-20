@@ -98,6 +98,9 @@ func (s *Server) arnParts(v *vectorBucketARNs, name, arn string) error {
 	}
 	v.bucket, v.index = parts[1], ""
 	if len(parts) == 4 {
+		if _, err := s3tables.ValidateTableName(parts[3]); err != nil {
+			return fmt.Errorf("invalid index name in ARN: %w", err)
+		}
 		v.index = parts[3]
 	}
 	return nil
@@ -156,6 +159,9 @@ func (s *Server) resolveIndexARNs(bucketName, bucketArn, indexName, indexArn str
 	}
 	if v.bucket == "" || v.index == "" {
 		return v, fmt.Errorf("vectorBucketName and indexName (or indexArn) are required")
+	}
+	if _, err := s3tables.ValidateTableName(v.index); err != nil {
+		return v, fmt.Errorf("invalid indexName: %w", err)
 	}
 	return v, nil
 }
