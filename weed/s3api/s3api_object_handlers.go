@@ -1472,7 +1472,11 @@ func (s3a *S3ApiServer) streamFromVolumeServers(w http.ResponseWriter, r *http.R
 				return nil
 			}
 			glog.Errorf("streamFromVolumeServers: local read of %s/%s failed and remote mount unavailable: %v", bucket, object, probeErr)
-			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			errCode := s3err.ErrInternalError
+			if isVolumeReadRefused(probeErr) {
+				errCode = s3err.ErrRequestBytesExceed
+			}
+			s3err.WriteErrorResponse(w, r, errCode)
 			return newStreamErrorWithResponse(probeErr)
 		}
 	}
@@ -3418,7 +3422,7 @@ func (l *lazyMultipartChunkReader) Read(p []byte) (int, error) {
 			chunkReader, err := l.fetch(pc.chunk)
 			if err != nil {
 				l.finished = true
-				return 0, fmt.Errorf("failed to create chunk reader: %v", err)
+				return 0, fmt.Errorf("failed to create chunk reader: %w", err)
 			}
 			if pc.wrap == nil {
 				// Non-SSE chunk in an otherwise SSE-multipart object: stream
