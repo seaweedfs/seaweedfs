@@ -223,11 +223,6 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	}
 
 	source := existingLocations[0].ServerAddress()
-	savedReadOnly, err := volumeSavedReadOnly(commandEnv, vid, source)
-	if err != nil {
-		return fmt.Errorf("read volume %d status on %s: %v", vid, existingLocations[0].Url, err)
-	}
-
 	// The upload itself lifts the freeze on a single copy, but not when there is
 	// nothing left to upload.
 	liftFreeze := copies > 1 || tierUploadSourceAttached(commandEnv, vid, source)
@@ -281,7 +276,7 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 	// that accepts deletes; let the source accept them too, or every delete
 	// fails until it is reloaded.
 	if liftFreeze {
-		if err = liftTierUploadFreeze(commandEnv, vid, source, copies, savedReadOnly); err != nil {
+		if err = liftTierUploadFreeze(commandEnv, vid, source, copies); err != nil {
 			return fmt.Errorf("allow deletes on volume %d at %s: %v", vid, existingLocations[0].Url, err)
 		}
 	}
@@ -293,7 +288,12 @@ func doVolumeTierUpload(commandEnv *CommandEnv, writer io.Writer, collectionPatt
 // tiered, it keeps refusing writes. A transient can-delete mark does not lift a
 // freeze, and a writable mark clears a saved read-only mark, so a replica
 // holding one is reloaded instead.
-func liftTierUploadFreeze(commandEnv *CommandEnv, volumeId needle.VolumeId, source pb.ServerAddress, copies int, savedReadOnly bool) error {
+func liftTierUploadFreeze(commandEnv *CommandEnv, volumeId needle.VolumeId, source pb.ServerAddress, copies int) error {
+	// The freeze itself is never saved, so a mark found now is an operator's.
+	savedReadOnly, err := volumeSavedReadOnly(commandEnv, volumeId, source)
+	if err != nil {
+		return fmt.Errorf("read volume status: %w", err)
+	}
 	if savedReadOnly {
 		return operation.WithVolumeServerClient(false, source, commandEnv.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
 			return remountVolume(client, volumeId)
@@ -301,7 +301,7 @@ func liftTierUploadFreeze(commandEnv *CommandEnv, volumeId needle.VolumeId, sour
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	err := markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, source, true, false, false)
+	err = markVolumeState(ctx, commandEnv.option.GrpcDialOption, volumeId, source, true, false, false)
 	if err != nil || copies > 1 {
 		return err
 	}

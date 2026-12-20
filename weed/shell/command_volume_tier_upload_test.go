@@ -184,6 +184,7 @@ type tierUploadVolumeServer struct {
 	mu                             sync.Mutex
 	frozen, savedReadOnly, offline bool
 	copies                         int
+	markDuringUpload               bool
 	tiered                         bool
 	// what the master lists until the next heartbeat
 	listedWritable, listedFrozen bool
@@ -241,6 +242,7 @@ func (s *tierUploadVolumeServer) VolumeTierMoveDatToRemote(*volume_server_pb.Vol
 		s.frozen = false
 	}
 	s.tiered = true
+	s.savedReadOnly = s.savedReadOnly || s.markDuringUpload
 	return nil
 }
 
@@ -258,18 +260,21 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 		placement     uint32
 		tiered        bool
 		savedReadOnly bool
+		markedLater   bool
 	}{
-		{"two replicas", 2, 10, false, false},
-		{"one replica is missing", 1, 10, false, false},
-		{"a saved read-only mark is kept", 2, 10, false, true},
-		{"a single copy", 1, 0, false, false},
-		{"a single copy that is already tiered", 1, 0, true, false},
+		{"two replicas", 2, 10, false, false, false},
+		{"one replica is missing", 1, 10, false, false, false},
+		{"a saved read-only mark is kept", 2, 10, false, true, false},
+		{"a read-only mark saved during the upload is kept", 2, 10, false, false, true},
+		{"a single copy", 1, 0, false, false, false},
+		{"a single copy that is already tiered", 1, 0, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var servers []*tierUploadVolumeServer
 			var nodes []*master_pb.DataNodeInfo
 			for range tc.replicas {
 				server := &tierUploadVolumeServer{frozen: tc.savedReadOnly, savedReadOnly: tc.savedReadOnly, tiered: tc.tiered, copies: 1 + int(tc.placement/10)}
+				server.markDuringUpload = tc.markedLater && len(servers) == 0
 				node := startConfigureReplicationTestVolumeServer(t, server, 7)
 				node.DiskInfos[""].VolumeInfos[0].ReplicaPlacement = tc.placement
 				servers, nodes = append(servers, server), append(nodes, node)
@@ -293,8 +298,9 @@ func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
 				if server.copies > 1 && server.listedFrozen {
 					t.Errorf("replica %d: the master lists it as refusing deletes", i)
 				}
-				if server.savedReadOnly != tc.savedReadOnly {
-					t.Errorf("replica %d: saved read-only mark %v, want %v", i, server.savedReadOnly, tc.savedReadOnly)
+				want := tc.savedReadOnly || server.markDuringUpload
+				if server.savedReadOnly != want {
+					t.Errorf("replica %d: saved read-only mark %v, want %v", i, server.savedReadOnly, want)
 				}
 			}
 		})
