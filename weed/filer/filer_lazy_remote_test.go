@@ -438,6 +438,49 @@ func TestMaybeLazyFetchFromRemote_HitsRemoteAndPersists(t *testing.T) {
 	assert.Equal(t, []byte("zstd"), stored.Extended["Content-Encoding"])
 }
 
+// writeDuringStatClient stores an entry at the path while the remote is asked,
+// as another filer on the same store does.
+type writeDuringStatClient struct {
+	stubRemoteClient
+	write func()
+}
+
+func (c *writeDuringStatClient) StatFile(*remote_pb.RemoteStorageLocation) (*filer_pb.RemoteEntry, error) {
+	c.write()
+	return c.statResult, nil
+}
+
+// An entry another filer stored while the remote was asked is newer than the
+// import: it stays, with its chunks, and answers the lookup.
+func TestMaybeLazyFetchFromRemote_KeepsEntryWrittenDuringStat(t *testing.T) {
+	client := &writeDuringStatClient{stubRemoteClient: stubRemoteClient{
+		statResult: &filer_pb.RemoteEntry{RemoteMtime: 1700000000, RemoteSize: 1234},
+	}}
+	f, store := newPathStatFiler(t, "stub_lazy_written_during_stat", client)
+	putDirEntry(store, "/buckets")
+	putDirEntry(store, "/buckets/mybucket")
+	const path = "/buckets/mybucket/file.txt"
+	client.write = func() {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		store.entries[path] = &Entry{
+			FullPath: path,
+			Attr:     Attr{Mtime: time.Unix(1800000000, 0), Crtime: time.Unix(1800000000, 0), Mode: 0644, FileSize: 5},
+			Chunks:   []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 5}},
+		}
+	}
+
+	entry, err := f.maybeLazyFetchFromRemote(context.Background(), path)
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	assert.Len(t, entry.GetChunks(), 1, "the lookup answers with the newer entry")
+
+	stored, err := store.FindEntry(context.Background(), path)
+	require.NoError(t, err)
+	assert.Len(t, stored.GetChunks(), 1, "the import replaced the newer entry")
+	assert.Equal(t, uint64(5), stored.FileSize)
+}
+
 // pathStatRemoteClient stats only the objects it holds, keyed by remote path.
 type pathStatRemoteClient struct {
 	stubRemoteClient
