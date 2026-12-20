@@ -3459,12 +3459,13 @@ mod tests {
     }
 
     /// Runs one heartbeat stream against a master that goes silent, and
-    /// returns how it ended, or `None` while it is still open after `within`.
+    /// returns how it ended, or `None` while it is still open after `within`,
+    /// and when: deleting the store's directory can take seconds on a busy disk.
     async fn heartbeat_to_silent_master(
         silent: Silent,
         pulse: Duration,
         within: Duration,
-    ) -> Option<Result<Option<String>, String>> {
+    ) -> (Option<Result<Option<String>, String>>, tokio::time::Instant) {
         let master = start_silent_master(silent).await;
         let mut config = test_config();
         config.master_addresses = vec![master.clone()];
@@ -3484,10 +3485,11 @@ mod tests {
             &mut confirmed_leader,
             &no_skip,
         );
-        tokio::time::timeout(within, heartbeat)
+        let ended = tokio::time::timeout(within, heartbeat)
             .await
             .ok()
-            .map(|ended| ended.map_err(|e| e.to_string()))
+            .map(|ended| ended.map_err(|e| e.to_string()));
+        (ended, tokio::time::Instant::now())
     }
 
     // A master that pulses and then stops, without closing the connection (a
@@ -3495,7 +3497,7 @@ mod tests {
     // pass in silence. Mirrors Go's TestHeartbeatLeavesAMasterThatStopsPulsing.
     #[tokio::test]
     async fn test_heartbeat_leaves_a_master_that_stops_pulsing() {
-        let ended = heartbeat_to_silent_master(
+        let (ended, _) = heartbeat_to_silent_master(
             Silent::Pulses {
                 period_ms: 100,
                 pulses: Some(3),
@@ -3515,7 +3517,7 @@ mod tests {
     // TestHeartbeatKeepsAMasterThatPulses.
     #[tokio::test]
     async fn test_heartbeat_keeps_a_master_that_pulses() {
-        let ended = heartbeat_to_silent_master(
+        let (ended, _) = heartbeat_to_silent_master(
             Silent::Pulses {
                 period_ms: 500,
                 pulses: None,
@@ -3536,7 +3538,7 @@ mod tests {
     // TestHeartbeatKeepsAMasterThatDoesNotPulse.
     #[tokio::test]
     async fn test_heartbeat_keeps_a_master_that_does_not_pulse() {
-        let ended = heartbeat_to_silent_master(
+        let (ended, _) = heartbeat_to_silent_master(
             Silent::Pulses {
                 period_ms: 0,
                 pulses: None,
@@ -3847,7 +3849,7 @@ mod tests {
     #[tokio::test]
     async fn test_heartbeat_times_the_headers_and_the_first_answer_together() {
         static TAKEN: std::sync::OnceLock<tokio::time::Instant> = std::sync::OnceLock::new();
-        let ended = heartbeat_to_silent_master(
+        let (ended, left) = heartbeat_to_silent_master(
             Silent::HeadersOnly {
                 after_ms: 500,
                 taken: &TAKEN,
@@ -3856,7 +3858,6 @@ mod tests {
             Duration::from_secs(5),
         )
         .await;
-        let left = tokio::time::Instant::now();
         match ended {
             Some(Err(e)) => assert!(e.contains(MASTER_SILENT_MESSAGE), "{}", e),
             other => panic!("want a silent master, the stream ended with {:?}", other),
@@ -4461,7 +4462,7 @@ mod tests {
     // TestHeartbeatLeavesAMasterThatNeverAnswers.
     #[tokio::test]
     async fn test_heartbeat_leaves_a_master_that_never_answers() {
-        let ended = heartbeat_to_silent_master(
+        let (ended, _) = heartbeat_to_silent_master(
             Silent::Mute,
             Duration::from_millis(100),
             Duration::from_secs(5),
