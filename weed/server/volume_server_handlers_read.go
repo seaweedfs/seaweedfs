@@ -432,6 +432,13 @@ func (vs *VolumeServer) tryHandleChunkedFile(n *needle.Needle, fileName string, 
 		glog.V(0).Infof("load chunked manifest (%s) error: %v", r.URL.Path, e)
 		return false
 	}
+	// The chunks are read with GETs that may come back to this server and
+	// reserve their own sizes. Were the manifest's reservation held while
+	// they wait for budget, a manifest could keep its own chunks waiting until
+	// they time out, so it is given back now that the manifest is read.
+	if reservation := downloadReservationOf(r.Context()); reservation != nil {
+		vs.releaseReservedRead(reservation)
+	}
 	if fileName == "" && chunkManifest.Name != "" {
 		fileName = chunkManifest.Name
 	}
