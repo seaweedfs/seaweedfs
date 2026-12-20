@@ -22,6 +22,10 @@ type lazyFetchContextKey struct{}
 // parents: that fetch's own parent walk would only re-stat the same gaps.
 type lazyParentsContextKey struct{}
 
+// errLazyImportLost reports an import refused by an entry that is no answer
+// either. The store may still hold it, so its earlier miss is out of date.
+var errLazyImportLost = errors.New("lazy import lost to another entry")
+
 // maybeLazyFetchFromRemote is called by FindEntry when the store returns no
 // entry for p. If p is under a remote-storage mount, it stats the remote
 // object, builds a filer Entry from the result, and persists it via
@@ -154,7 +158,7 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 				return nil, findErr
 			}
 			if findErr != nil || stored == nil || listingExpired(stored) {
-				return lazyFetchResult{}, nil // deleted again since, or expired
+				return nil, errLazyImportLost // deleted again since, or expired
 			}
 			return lazyFetchResult{entry: stored}, nil
 		}

@@ -552,9 +552,10 @@ func TestMaybeLazyFetchFromRemote_LostImportIsNoAnswer(t *testing.T) {
 			f.Store = NewFilerStoreWrapper(store)
 			client.write = func() { store.armed = true }
 
-			entry, err := f.FindEntry(context.Background(), path)
+			entry, fromStore, err := f.findEntry(context.Background(), path)
 			assert.ErrorIs(t, err, tc.want)
 			assert.Nil(t, entry)
+			assert.False(t, fromStore, "a create would skip reading the hard link it replaces")
 			assert.Zero(t, store.deletes)
 		})
 	}

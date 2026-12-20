@@ -1230,7 +1230,9 @@ func (f *Filer) findEntry(ctx context.Context, p util.FullPath) (entry *Entry, f
 	}
 
 	if entry == nil && (err == nil || errors.Is(err, filer_pb.ErrNotFound)) {
-		if lazy, lazyErr := f.maybeLazyFetchFromRemote(ctx, p); lazyErr != nil {
+		if lazy, lazyErr := f.maybeLazyFetchFromRemote(ctx, p); errors.Is(lazyErr, errLazyImportLost) {
+			return nil, false, filer_pb.ErrNotFound
+		} else if lazyErr != nil {
 			return nil, false, lazyErr // a failed read, not a miss
 		} else if lazy != nil {
 			return lazy, false, nil
