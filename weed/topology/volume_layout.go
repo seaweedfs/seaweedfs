@@ -1002,10 +1002,10 @@ func (vl *VolumeLayout) ShouldGrowVolumesByDcAndRack(writables *[]needle.VolumeI
 	checkDcOnly := vl.rp.DiffRackCount > 0
 	for _, v := range *writables {
 		for _, dn := range vl.Lookup(v) {
-			if dn.GetDataCenter().Id() != dcId {
+			if dn.GetDataCenterId() != string(dcId) {
 				continue
 			}
-			if !checkDcOnly && dn.GetRack().Id() != rackId {
+			if !checkDcOnly && dn.GetRackId() != string(rackId) {
 				continue
 			}
 			if _, err := dn.GetVolumesById(v); err == nil {

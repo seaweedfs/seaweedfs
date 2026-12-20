@@ -363,14 +363,25 @@ func (dn *DataNode) GetDataCenterId() string {
 }
 
 func (dn *DataNode) GetRack() *Rack {
-	return dn.Parent().(*NodeImpl).value.(*Rack)
+	rack := dn.Parent()
+	if rack == nil {
+		return nil
+	}
+	return rack.GetValue().(*Rack)
+}
+
+func (dn *DataNode) GetRackId() string {
+	if rack := dn.GetRack(); rack != nil {
+		return string(rack.Id())
+	}
+	return ""
 }
 
 func (dn *DataNode) matchesLocation(option *VolumeGrowOption) bool {
-	if option.DataCenter != "" && dn.GetDataCenter().Id() != NodeId(option.DataCenter) {
+	if option.DataCenter != "" && dn.GetDataCenterId() != option.DataCenter {
 		return false
 	}
-	if option.Rack != "" && dn.GetRack().Id() != NodeId(option.Rack) {
+	if option.Rack != "" && dn.GetRackId() != option.Rack {
 		return false
 	}
 	if option.DataNode != "" && dn.Id() != NodeId(option.DataNode) {
