@@ -135,11 +135,9 @@ uploadLoop:
 
 		// Get buffer from pool
 		bytesBuffer := chunkBufferPool.Get().(*bytes.Buffer)
-		limitedReader := io.LimitReader(partReader, int64(opt.ChunkSize))
-		bytesBuffer.Reset()
 
 		// Read one chunk
-		dataSize, err := bytesBuffer.ReadFrom(limitedReader)
+		dataSize, err := util.ReadChunk(bytesBuffer, partReader, int(opt.ChunkSize))
 		if err != nil {
 			// Attach offset + bytes-read to distinguish client disconnect
 			// before any data (offset=0,got=0) from mid-stream truncation.

@@ -126,13 +126,7 @@ func (fs *FilerServer) uploadReaderToChunks(ctx context.Context, r *http.Request
 
 		bytesBuffer := bufPool.Get().(*bytes.Buffer)
 
-		limitedReader := io.LimitReader(partReader, int64(chunkSize))
-
-		bytesBuffer.Reset()
-
-		dataSize, err := bytesBuffer.ReadFrom(limitedReader)
-
-		// data, err := io.ReadAll(limitedReader)
+		dataSize, err := util.ReadChunk(bytesBuffer, partReader, int(chunkSize))
 		if err != nil || dataSize == 0 {
 			bufPool.Put(bytesBuffer)
 			<-bytesBufferLimitChan
