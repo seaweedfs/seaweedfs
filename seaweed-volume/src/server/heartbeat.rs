@@ -3903,8 +3903,6 @@ mod tests {
         }
     }
 
-    // A reader that ends without finding the master silent leaves queuing to
-    // the send.
     // Mirrors Go's TestCollectKeptAliveReportsNoOlderState.
     #[tokio::test]
     async fn test_queue_heartbeat_sends_the_state_set_after_the_report() {
@@ -3929,6 +3927,8 @@ mod tests {
         assert!(rx.try_recv().unwrap().state.is_none());
     }
 
+    // A reader that ends without finding the master silent leaves queuing to
+    // the send.
     #[tokio::test]
     async fn test_queue_heartbeat_queues_once_the_reader_is_gone() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);

@@ -17387,12 +17387,12 @@ mod tests {
             std::fs::read(&path).unwrap();
             held.is_ok()
         });
+        let saving = tokio::spawn(async move { service.set_state(enter()).await });
         let mut published_early = false;
         for _ in 0..100 {
             published_early |= state.maintenance.load(Ordering::Relaxed);
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
-        let saving = tokio::spawn(async move { service.set_state(enter()).await });
         let _ = finish.send(());
         let saved = saving.await.unwrap().unwrap().into_inner().state.unwrap();
         assert!(disk.join().unwrap(), "the save held the runtime worker");
