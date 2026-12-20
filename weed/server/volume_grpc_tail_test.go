@@ -19,12 +19,13 @@ func TestWriteTailedNeedleSizeZeroRecords(t *testing.T) {
 	if err := store.AddVolume(1, "", storage.NeedleMapInMemory, "000", "", 0, needle.Version3, 0, types.HardDriveType, 0); err != nil {
 		t.Fatalf("add volume: %v", err)
 	}
+	emptyWrites := make(map[types.NeedleId]uint64)
 	const live, deleted, fresh = types.NeedleId(1), types.NeedleId(2), types.NeedleId(3)
 	for _, n := range []*needle.Needle{
 		{Id: live, Cookie: 7, Data: []byte("live")},
 		{Id: deleted, Cookie: 7, Data: []byte("deleted")},
 	} {
-		if err := writeTailedNeedle(store, 1, n); err != nil {
+		if err := writeTailedNeedle(store, 1, n, emptyWrites); err != nil {
 			t.Fatalf("write %d: %v", n.Id, err)
 		}
 	}
@@ -35,7 +36,7 @@ func TestWriteTailedNeedleSizeZeroRecords(t *testing.T) {
 	fileCount, deletedCount := v.FileCount(), v.DeletedCount()
 
 	for _, id := range []types.NeedleId{live, deleted, fresh} {
-		if err := writeTailedNeedle(store, 1, &needle.Needle{Id: id, Cookie: 7}); err != nil {
+		if err := writeTailedNeedle(store, 1, &needle.Needle{Id: id, Cookie: 7}, emptyWrites); err != nil {
 			t.Fatalf("tail size-0 record for %d: %v", id, err)
 		}
 	}
@@ -59,7 +60,7 @@ func TestWriteTailedNeedleSizeZeroRecords(t *testing.T) {
 		t.Errorf("deleted count = %d, want %d", got, want)
 	}
 
-	if err := writeTailedNeedle(store, 1, &needle.Needle{Id: fresh, Cookie: 7}); err != nil {
+	if err := writeTailedNeedle(store, 1, &needle.Needle{Id: fresh, Cookie: 7}, emptyWrites); err != nil {
 		t.Fatalf("second size-0 record for %d: %v", fresh, err)
 	}
 	if _, err := read(fresh); !errors.Is(err, storage.ErrorDeleted) {

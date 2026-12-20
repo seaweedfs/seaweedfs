@@ -24,6 +24,7 @@ use crate::storage::types::*;
 use crate::storage::volume::{
     PREALLOCATE_SUPPORTED, VolumeSpec, allocated_file_size, preallocate_file,
 };
+use crate::storage::volume::{TailPosition, TailSearch, VolumeError};
 
 use super::grpc_client::{
     GrpcDialOptions, VolumeServerGrpcClient, connect_channel, connect_channel_guarded,
@@ -3219,15 +3220,12 @@ impl VolumeServer for VolumeGrpcService {
         let req = request.into_inner();
         let vid = VolumeId(req.volume_id);
 
-        let (version, sb_size) = {
+        let version = {
             let store = self.state.store.read().unwrap();
             let (_, vol) = store
                 .find_volume(vid)
                 .ok_or_else(|| Status::not_found(format!("not found volume id {}", vid)))?;
-            (
-                vol.version().0 as u32,
-                vol.super_block().block_size() as u64,
-            )
+            vol.version().0 as u32
         };
 
         let state = self.state.clone();
@@ -3236,8 +3234,8 @@ impl VolumeServer for VolumeGrpcService {
         tokio::spawn(async move {
             let since_ns = req.since_ns;
             let idle_timeout = req.idle_timeout_seconds;
-            let mut last_timestamp_ns = since_ns;
             let mut draining_seconds = idle_timeout as i64;
+            let mut position = TailPosition::default();
 
             loop {
                 // The search and the scan are blocking file (or S3) I/O, so
@@ -3247,25 +3245,20 @@ impl VolumeServer for VolumeGrpcService {
                 // while the stream is idle.
                 let pass_state = state.clone();
                 let pass_tx = tx.clone();
+                let mut reached = position.clone();
                 let pass = tokio::task::spawn_blocking(move || {
-                    tail_pass(
-                        &pass_state,
-                        vid,
-                        sb_size,
-                        version,
-                        last_timestamp_ns,
-                        &pass_tx,
-                    )
+                    let pass = tail_pass(&pass_state, vid, since_ns, &mut reached, &pass_tx);
+                    (pass, reached)
                 })
-                .await;
+                .await
+                .map(|(pass, reached)| {
+                    position = reached;
+                    pass
+                });
 
-                let (last_processed_ns, sent_any) = match pass {
-                    Ok(TailPass::Scanned {
-                        last_processed_ns,
-                        sent_any,
-                    }) => (last_processed_ns, sent_any),
-                    // Caught up: heartbeat WITHOUT scanning, as Go does.
-                    Ok(TailPass::CaughtUp) => (last_timestamp_ns, false),
+                let (sent_any, caught_up) = match pass {
+                    Ok(TailPass::Scanned { sent_any }) => (sent_any, !sent_any),
+                    Ok(TailPass::Swapping) => (false, false),
                     Ok(TailPass::VolumeGone) => break,
                     Ok(TailPass::ClientGone) => return,
                     Ok(TailPass::Failed(msg)) => {
@@ -3300,16 +3293,14 @@ impl VolumeServer for VolumeGrpcService {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
                 if idle_timeout == 0 {
-                    last_timestamp_ns = last_processed_ns;
                     continue;
                 }
-                if last_processed_ns == last_timestamp_ns {
+                if caught_up {
                     draining_seconds -= 1;
                     if draining_seconds <= 0 {
                         return; // EOF
                     }
-                } else {
-                    last_timestamp_ns = last_processed_ns;
+                } else if sent_any {
                     draining_seconds = idle_timeout as i64;
                 }
             }
@@ -3338,13 +3329,13 @@ impl VolumeServer for VolumeGrpcService {
                 })?;
         }
 
-        // Check volume exists
-        {
+        let instance = {
             let store = self.state.store.read().unwrap();
-            store.find_volume(vid).ok_or_else(|| {
+            let (_, vol) = store.find_volume(vid).ok_or_else(|| {
                 Status::not_found(format!("receiver not found volume id {}", vid))
             })?;
-        }
+            vol.instance()
+        };
 
         // Parse source address and connect
         let source = &req.source_volume_server;
@@ -3375,6 +3366,7 @@ impl VolumeServer for VolumeGrpcService {
             .into_inner();
 
         let state = self.state.clone();
+        let mut empty_writes = std::collections::HashMap::new();
 
         // Receive needles from source and write locally
         while let Some(resp) = stream
@@ -3441,6 +3433,13 @@ impl VolumeServer for VolumeGrpcService {
                         resp_version
                     )));
                 }
+                if version >= VERSION_3 {
+                    n.append_at_ns = u64::from_be_bytes(
+                        needle_body[NEEDLE_CHECKSUM_SIZE..min_footer]
+                            .try_into()
+                            .unwrap(),
+                    );
+                }
             }
 
             // Write needle to local volume
@@ -3448,7 +3447,14 @@ impl VolumeServer for VolumeGrpcService {
                 let store = state.store.read().unwrap();
                 store.writable_volume(vid)
             };
-            vol.and_then(|vol| write_tailed_needle(&vol, &mut n))
+            let vol = vol.map_err(|e| Status::internal(format!("write needle: {}", e)))?;
+            if !vol.is_instance(&instance) {
+                return Err(Status::internal(format!(
+                    "volume {} was replaced during the tail",
+                    vid
+                )));
+            }
+            write_tailed_needle(&vol, &mut n, &mut empty_writes)
                 .map_err(|e| Status::internal(format!("write needle: {}", e)))?;
         }
 
@@ -6218,12 +6224,19 @@ use copy_source::SourceVolumeStatus;
 
 /// Go's writeTailedNeedle: a delete and an empty write both arrive as a
 /// size-0 record; it is a delete when the key already has a record here,
-/// and an empty write otherwise.
+/// and an empty write otherwise. A sender that starts again after a vacuum
+/// repeats records, so `empty_writes` keeps the append time at the source of
+/// each empty write applied.
 fn write_tailed_needle(
     vol: &crate::storage::volume::Volume,
     n: &mut Needle,
+    empty_writes: &mut std::collections::HashMap<NeedleId, u64>,
 ) -> Result<(), crate::storage::volume::VolumeError> {
-    if n.size.0 == 0 {
+    let (is_empty, append_at_ns) = (n.size.0 == 0, n.append_at_ns);
+    if is_empty {
+        if append_at_ns > 0 && empty_writes.get(&n.id) == Some(&append_at_ns) {
+            return Ok(());
+        }
         if let Some(size) = vol.lookup_needle(n.id)? {
             if !size.is_deleted() {
                 vol.delete_needle(n, false)?;
@@ -6231,7 +6244,11 @@ fn write_tailed_needle(
             return Ok(());
         }
     }
-    vol.write_needle(n, true, false).map(|_| ())
+    vol.write_needle(n, true, false)?;
+    if is_empty {
+        empty_writes.insert(n.id, append_at_ns);
+    }
+    Ok(())
 }
 
 /// Deletes a VolumeCopy destination replica but keeps its remote data: its
@@ -7564,7 +7581,7 @@ impl VolumeCopyJob {
 
         let source_status_after =
             fetch_source_status_after(client, self.req.volume_id, vid, tx).await?;
-        let last_append_at_ns = self.finish_copied_files()?;
+        let last_append_at_ns = self.finish_copied_files().await?;
         self.mount_and_reply(last_append_at_ns, &source_status_after, mounted)
             .await
     }
@@ -7692,8 +7709,8 @@ impl VolumeCopyJob {
     }
 
     /// Verify the copied sizes and return last_append_at_ns.
-    fn finish_copied_files(&self) -> Result<u64, Status> {
-        let vol_info = &self.source;
+    async fn finish_copied_files(&self) -> Result<u64, Status> {
+        let (vid, vol_info) = (self.vid, &self.source);
         let (data_base_name, has_remote_dat) =
             (&self.dest.data_base_name, self.dest.has_remote_dat);
         let idx_path = format!("{}.idx", self.dest.idx_base_name);
@@ -7709,16 +7726,16 @@ impl VolumeCopyJob {
 
         // Find last_append_at_ns from copied files
         let last_append_at_ns = if !has_remote_dat {
-            find_last_append_at_ns(
-                &idx_path,
-                &format!("{}.dat", data_base_name),
-                vol_info.version,
-            )
-            .unwrap_or(vol_info.dat_file_timestamp_seconds * 1_000_000_000)
+            let (dat_path, version) = (format!("{}.dat", data_base_name), vol_info.version);
+            tokio::task::spawn_blocking(move || {
+                find_last_append_at_ns(&idx_path, &dat_path, version)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("read append times of volume {}: {}", vid, e)))?
         } else {
-            vol_info.dat_file_timestamp_seconds * 1_000_000_000
+            None
         };
-        Ok(last_append_at_ns)
+        Ok(last_append_at_ns.unwrap_or(vol_info.dat_file_timestamp_seconds * 1_000_000_000))
     }
 
     async fn mount_and_reply(
@@ -8586,7 +8603,8 @@ fn check_copy_file_size(path: &str, expected: u64) -> Result<(), Status> {
     }
 }
 
-/// Find the last append timestamp from copied .idx and .dat files.
+/// The newest append time among the records the copied .idx names. The last row
+/// need not have it: a vacuum writes records in key order.
 /// Go returns (0, nil) for versions < Version3 since timestamps only exist in V3.
 fn find_last_append_at_ns(idx_path: &str, dat_path: &str, version: u32) -> Option<u64> {
     // Only Version3 has the append timestamp in the needle tail
@@ -8597,50 +8615,34 @@ fn find_last_append_at_ns(idx_path: &str, dat_path: &str, version: u32) -> Optio
 
     let mut idx_file = std::fs::File::open(idx_path).ok()?;
     let idx_size = idx_file.metadata().ok()?.len();
-    if idx_size == 0 || idx_size % (NEEDLE_MAP_ENTRY_SIZE as u64) != 0 {
+    if idx_size % (NEEDLE_MAP_ENTRY_SIZE as u64) != 0 {
         return None;
     }
 
-    // Read the last index entry
-    let mut buf = [0u8; NEEDLE_MAP_ENTRY_SIZE];
-    idx_file
-        .seek(SeekFrom::End(-(NEEDLE_MAP_ENTRY_SIZE as i64)))
-        .ok()?;
-    idx_file.read_exact(&mut buf).ok()?;
-
-    let (_key, offset, _size) = idx_entry_from_bytes(&buf);
-    if offset.is_zero() {
-        return None;
-    }
-
-    // Read needle header from .dat to get the append timestamp
     let mut dat_file = std::fs::File::open(dat_path).ok()?;
-    let actual_offset = offset.to_actual_offset();
+    let mut newest = 0;
+    crate::storage::idx::walk_index_file(&mut idx_file, 0, |_key, offset, _size| {
+        if offset.is_zero() {
+            return Ok(());
+        }
+        let actual_offset = offset.to_actual_offset() as u64;
+        dat_file.seek(SeekFrom::Start(actual_offset))?;
+        let mut header = [0u8; NEEDLE_HEADER_SIZE];
+        dat_file.read_exact(&mut header)?;
+        let (_cookie, _id, size) = Needle::parse_header(&header);
+        if size.0 < 0 {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
 
-    // Skip to the needle at the given offset, read header to get size
-    dat_file.seek(SeekFrom::Start(actual_offset as u64)).ok()?;
-
-    // Read cookie (4) + id (8) + size (4) = 16 bytes header
-    let mut header = [0u8; 16];
-    dat_file.read_exact(&mut header).ok()?;
-    let needle_size = i32::from_be_bytes([header[12], header[13], header[14], header[15]]);
-    if needle_size < 0 {
-        return None;
-    }
-
-    // Seek to tail: offset + 16 (header) + size -> checksum (4) + timestamp (8)
-    // For delete needles (size == 0), the tail is right after the header.
-    let tail_offset = actual_offset as u64 + 16 + needle_size as u64;
-    dat_file.seek(SeekFrom::Start(tail_offset)).ok()?;
-
-    let mut tail = [0u8; 12]; // 4 bytes checksum + 8 bytes timestamp
-    dat_file.read_exact(&mut tail).ok()?;
-
-    // Timestamp is the last 8 bytes, big-endian
-    let ts = u64::from_be_bytes([
-        tail[4], tail[5], tail[6], tail[7], tail[8], tail[9], tail[10], tail[11],
-    ]);
-    if ts > 0 { Some(ts) } else { None }
+        let tail_offset = actual_offset + (NEEDLE_HEADER_SIZE + NEEDLE_CHECKSUM_SIZE) as u64;
+        dat_file.seek(SeekFrom::Start(tail_offset + size.0 as u64))?;
+        let mut append_at_ns = [0u8; TIMESTAMP_SIZE];
+        dat_file.read_exact(&mut append_at_ns)?;
+        newest = newest.max(u64::from_be_bytes(append_at_ns));
+        Ok(())
+    })
+    .ok()?;
+    (newest > 0).then_some(newest)
 }
 
 /// What one `volume_tail_sender` pass did.
@@ -8651,93 +8653,57 @@ enum TailPass {
     ClientGone,
     /// The pass failed: the stream ends with this internal error.
     Failed(String),
-    /// Nothing is newer than the caller's timestamp, and nothing was scanned.
-    CaughtUp,
-    /// A scan ran. `last_processed_ns` is the newest timestamp shipped, or the
-    /// caller's own when nothing was.
-    Scanned {
-        last_processed_ns: u64,
-        sent_any: bool,
-    },
+    /// A vacuum is swapping the files. The stream heartbeats and looks again,
+    /// without counting the pass as idle.
+    Swapping,
+    /// The pass ended. With nothing sent, the stream heartbeats.
+    Scanned { sent_any: bool },
 }
 
-/// One pass of `volume_tail_sender`, on a blocking thread: resolve where to
-/// start under one store guard, then stream every needle newer than
-/// `last_timestamp_ns` with the guard released.
+/// One pass of `volume_tail_sender`, on a blocking thread: resolve which
+/// records `position` has not covered under one store guard, then stream them
+/// with the guard released.
 fn tail_pass(
     state: &VolumeServerState,
     vid: VolumeId,
-    sb_size: u64,
-    version: u32,
-    last_timestamp_ns: u64,
+    since_ns: u64,
+    position: &mut TailPosition,
     tx: &tokio::sync::mpsc::Sender<Result<volume_server_pb::VolumeTailSenderResponse, Status>>,
 ) -> TailPass {
     const BUFFER_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 
-    // `is_last` means the client is already caught up: nothing in the
-    // volume is newer than last_timestamp_ns. Go answers that with a
-    // heartbeat and does NOT scan (volume_grpc_tail.go, `if isLastOne`).
-    // Dropping that flag here is expensive, not just untidy: the scan
-    // below reads every needle from its start offset to the end bound, and
-    // when the search yields offset 0 the start offset falls back to
-    // sb_size -- the whole volume. A volume being moved is marked
-    // read-only first, so it is ALWAYS caught up, and the tail loop
-    // would re-read and discard the entire volume every 2s until the
-    // idle timeout expired. Measured at ~2.17 GB re-read six times in
-    // 35s for a 2.15 GB volume, which OOM-kills the source under a
-    // per-process memory cap.
-    //
-    // The start offset, the .dat handle and the end bound are captured under
-    // ONE store read guard, and the guard is dropped before any needle is
-    // read. The handle pins the inode the offset was resolved against: a
-    // vacuum commit replaces .dat by rename, and unmount or destroy unlink it,
-    // so the offset stays meaningful after either (see DatScanPlan). Reading
-    // needles under the guard stalled the node: needle writes and the
-    // heartbeat take store.write(), and the lock prefers writers, so every
-    // reader queued behind them until the scan finished.
-    let (plan, from) = {
+    // The index rows, the file handles and the position are captured under ONE
+    // store read guard, and the guard is dropped before the rows or any needle
+    // are read. The handles pin the inodes the rows belong to: a vacuum commit
+    // replaces them by rename, and unmount or destroy unlink them, so the rows
+    // stay meaningful after either (see DatScanPlan). Reading needles under
+    // the guard stalled the node: needle writes and the heartbeat take
+    // store.write(), and the lock prefers writers, so every reader queued
+    // behind them until the scan finished.
+    let search = {
         let store = state.store.read().unwrap();
         let Some((_, vol)) = store.find_volume(vid) else {
             return TailPass::VolumeGone;
         };
-        let from = if last_timestamp_ns > 0 {
-            match vol.binary_search_by_append_at_ns(last_timestamp_ns) {
-                Ok((_, true)) => return TailPass::CaughtUp,
-                Ok((offset, false)) => {
-                    if offset.is_zero() {
-                        sb_size
-                    } else {
-                        offset.to_actual_offset() as u64
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("fail to locate by appendAtNs {}: {}", last_timestamp_ns, e);
-                    return TailPass::Failed(format!(
-                        "fail to locate by appendAtNs {}: {}",
-                        last_timestamp_ns, e
-                    ));
-                }
-            }
-        } else {
-            // No timestamp yet: the caller wants everything.
-            sb_size
-        };
-        match vol.dat_scan_plan(from) {
-            Ok(plan) => (plan, from),
-            Err(e) => {
-                return TailPass::Failed(format!(
-                    "streamFollow: scan volume {} from offset {}: {}",
-                    vid, from, e
-                ));
-            }
+        vol.search_tail(since_ns, position)
+    };
+    let plan = match search.and_then(|s| s.map_or(Ok(None), TailSearch::into_plan)) {
+        Ok(Some(plan)) => plan,
+        // Caught up: scanning here would re-read the volume every pass.
+        Ok(None) => return TailPass::Scanned { sent_any: false },
+        Err(VolumeError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            return TailPass::Swapping;
+        }
+        Err(e) => {
+            tracing::warn!("fail to locate by appendAtNs {}: {}", since_ns, e);
+            return TailPass::Failed(format!("fail to locate by appendAtNs {}: {}", since_ns, e));
         }
     };
 
-    let mut last_processed_ns = last_timestamp_ns;
+    let version = plan.version.0 as u32;
     let mut sent_any = false;
-    let mut client_gone = false;
     let mut unavailable: Option<String> = None;
-    let scanned = plan.scan(|needle| {
+    let proceed = || {
         // The plan is detached from the volume, so a failed recovery marking
         // it unavailable mid-scan would otherwise keep streaming.
         {
@@ -8752,12 +8718,11 @@ fn tail_pass(
         // Notice a receiver that hung up between sends too, so a pass over
         // needles it already has does not read on for nobody.
         if tx.is_closed() {
-            client_gone = true;
             return ControlFlow::Break(());
         }
-        if needle.append_at_ns <= last_timestamp_ns && last_timestamp_ns > 0 {
-            return ControlFlow::Continue(());
-        }
+        ControlFlow::Continue(())
+    };
+    let scanned = plan.scan(proceed, |needle| {
         sent_any = true;
         // Send body in chunks of BUFFER_SIZE_LIMIT
         // Go sends needle_header on every chunk
@@ -8771,13 +8736,9 @@ fn tail_pass(
                 version,
             };
             if tx.blocking_send(Ok(msg)).is_err() {
-                client_gone = true;
                 return ControlFlow::Break(());
             }
             i = end;
-        }
-        if needle.append_at_ns > last_processed_ns {
-            last_processed_ns = needle.append_at_ns;
         }
         ControlFlow::Continue(())
     });
@@ -8785,22 +8746,16 @@ fn tail_pass(
     if let Some(reason) = unavailable {
         return TailPass::Failed(format!("volume {} is unavailable: {}", vid, reason));
     }
-    if client_gone {
+    if tx.is_closed() {
         return TailPass::ClientGone;
     }
     match scanned {
-        Ok(()) => TailPass::Scanned {
-            last_processed_ns,
-            sent_any,
-        },
+        Ok(()) => TailPass::Scanned { sent_any },
         // Streaming makes a failed pass partial: some needles may already be
         // on the wire. Ending the stream cleanly would let the receiver
         // (volume.move) treat a truncated tail as complete, so report it, as
         // Go does (`streamFollow: %w`).
-        Err(e) => TailPass::Failed(format!(
-            "streamFollow: scan volume {} from offset {}: {}",
-            vid, from, e
-        )),
+        Err(e) => TailPass::Failed(format!("streamFollow: scan volume {}: {}", vid, e)),
     }
 }
 
@@ -8824,12 +8779,11 @@ fn read_all_needles_of_volume(
     loop {
         let mut next = None;
         let mut failed = None;
-        let mut client_gone = false;
-        let scanned = plan.scan_records(|record| {
-            if tx.is_closed() {
-                client_gone = true;
-                return Ok(ControlFlow::Break(()));
-            }
+        let proceed = || match tx.is_closed() {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        };
+        let scanned = plan.scan_records(proceed, |record| {
             next = Some(record.offset + record.bytes.len() as u64);
             if record.size.0 <= 0 {
                 return Ok(ControlFlow::Continue(()));
@@ -8839,7 +8793,6 @@ fn read_all_needles_of_volume(
             // Wait for channel space before the liveness check, then enqueue
             // under the guard, so no overwrite can land between the two.
             let Ok(permit) = futures::executor::block_on(tx.reserve()) else {
-                client_gone = true;
                 return Ok(ControlFlow::Break(()));
             };
             let store = state.store.read().unwrap();
@@ -8873,7 +8826,7 @@ fn read_all_needles_of_volume(
             permit.send(Ok(msg));
             Ok(ControlFlow::Continue(()))
         });
-        if client_gone {
+        if tx.is_closed() {
             return Err(None);
         }
         if failed.is_some() {
@@ -14336,10 +14289,10 @@ mod tests {
         };
         job.dest.write_note(vid, "source").unwrap();
 
-        job.finish_copied_files().unwrap();
+        job.finish_copied_files().await.unwrap();
         assert!(disk.path().join("1.note").exists());
         std::fs::write(disk.path().join("1.dat"), b"short").unwrap();
-        job.finish_copied_files().unwrap_err();
+        job.finish_copied_files().await.unwrap_err();
         assert!(disk.path().join("1.note").exists());
     }
 
@@ -15011,6 +14964,7 @@ mod tests {
             .find_volume(VolumeId(1))
             .unwrap()
             .1;
+        let mut empty_writes = std::collections::HashMap::new();
         let (live, deleted, fresh) = (NeedleId(1), NeedleId(2), NeedleId(3));
         let record = |id: NeedleId, data: &[u8]| Needle {
             id,
@@ -15019,13 +14973,13 @@ mod tests {
             data_size: data.len() as u32,
             ..Needle::default()
         };
-        write_tailed_needle(&vol, &mut record(live, b"live")).unwrap();
-        write_tailed_needle(&vol, &mut record(deleted, b"deleted")).unwrap();
+        write_tailed_needle(&vol, &mut record(live, b"live"), &mut empty_writes).unwrap();
+        write_tailed_needle(&vol, &mut record(deleted, b"deleted"), &mut empty_writes).unwrap();
         vol.delete_needle(&mut record(deleted, b""), false).unwrap();
         let (file_count, deleted_count) = (vol.file_count(), vol.deleted_count());
 
         for id in [live, deleted, fresh] {
-            write_tailed_needle(&vol, &mut record(id, b"")).unwrap();
+            write_tailed_needle(&vol, &mut record(id, b""), &mut empty_writes).unwrap();
         }
 
         let read = |id: NeedleId| vol.read_needle(&mut record(id, b""));
@@ -15035,8 +14989,186 @@ mod tests {
         assert_eq!(vol.file_count(), file_count + 1);
         assert_eq!(vol.deleted_count(), deleted_count + 1);
 
-        write_tailed_needle(&vol, &mut record(fresh, b"")).unwrap();
+        write_tailed_needle(&vol, &mut record(fresh, b""), &mut empty_writes).unwrap();
         assert!(matches!(read(fresh), Err(VolumeError::Deleted)));
+
+        let repeated = NeedleId(4);
+        let mut tail_at = |append_at_ns: u64| {
+            let mut n = record(repeated, b"");
+            n.append_at_ns = append_at_ns;
+            write_tailed_needle(&vol, &mut n, &mut empty_writes).unwrap();
+        };
+        tail_at(100);
+        tail_at(100);
+        assert!(matches!(read(repeated), Ok(0)), "an empty write sent twice");
+        tail_at(200);
+        assert!(
+            matches!(read(repeated), Err(VolumeError::Deleted)),
+            "its delete"
+        );
+    }
+
+    /// Go's TestTailAfterCopyOfVacuumedVolume, with the rows of a vacuumed
+    /// volume sorted by key, so that the oldest record is the last row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tail_after_copy_of_vacuumed_volume() {
+        let (source_service, _source_tmp) = make_local_service_with_volume("", None);
+        let source = source_service.state.clone();
+        let source_vol = source
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1;
+        let write = |id: u64, data: &[u8]| {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(7),
+                data: data.to_vec(),
+                data_size: data.len() as u32,
+                ..Needle::default()
+            };
+            source_vol.write_needle(&mut n, true, false).unwrap();
+            n.append_at_ns
+        };
+        source_vol.compact_by_index(0, 0, |_| true).unwrap();
+        source_vol.commit_compact().unwrap();
+        write(2, b"has");
+        write(3, b"");
+        let newest = write(1, b"");
+        let idx_path = source_vol.file_name(".idx");
+        let content = std::fs::read(&idx_path).unwrap();
+        let mut rows: Vec<&[u8]> = content.chunks(NEEDLE_MAP_ENTRY_SIZE).collect();
+        rows.sort_by_key(|row| idx_entry_from_bytes(row).0);
+        std::fs::write(&idx_path, rows.concat()).unwrap();
+        let (port, _shutdown) = serve_source(source_service).await;
+
+        let (dest_service, _dest_tmp) = make_local_service_with_volume("", None);
+        for loc in &dest_service.state.store.read().unwrap().locations {
+            loc.check_disk_space();
+        }
+        let copied = run_volume_copy(&dest_service, port).await.unwrap();
+        assert_eq!(copied.last_append_at_ns, newest);
+        write(4, b"");
+        dest_service
+            .volume_tail_receiver(Request::new(volume_server_pb::VolumeTailReceiverRequest {
+                volume_id: 1,
+                since_ns: copied.last_append_at_ns,
+                idle_timeout_seconds: 1,
+                source_volume_server: format!("127.0.0.1:1.{}", port),
+            }))
+            .await
+            .unwrap();
+
+        let dest_vol = dest_service
+            .state
+            .store
+            .read()
+            .unwrap()
+            .find_volume(VolumeId(1))
+            .unwrap()
+            .1;
+        for id in 1..=4 {
+            let mut n = Needle {
+                id: NeedleId(id),
+                ..Needle::default()
+            };
+            assert!(dest_vol.read_needle(&mut n).is_ok(), "key {id}");
+        }
+    }
+
+    /// Go's TestTailFailsWhenTargetChanges.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tail_fails_when_the_target_is_replaced() {
+        let vid = VolumeId(1);
+        let volume_of = |state: &VolumeServerState| {
+            let store = state.store.read().unwrap();
+            store.find_volume(vid).unwrap().1
+        };
+        let (source_service, _source_tmp) = make_local_service_with_volume("", None);
+        let source_vol = volume_of(&source_service.state);
+        let write = |id: u64| {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(7),
+                ..Needle::default()
+            };
+            source_vol.write_needle(&mut n, true, false).unwrap();
+        };
+        write(1);
+        let (port, _shutdown) = serve_source(source_service).await;
+
+        let (dest_service, _dest_tmp) = make_local_service_with_volume("", None);
+        let replace = async {
+            let mut n = Needle {
+                id: NeedleId(1),
+                ..Needle::default()
+            };
+            while volume_of(&dest_service.state).read_needle(&mut n).is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            {
+                let mut store = dest_service.state.store.write().unwrap();
+                store.unmount_volume(vid).unwrap();
+                store.mount_volume_by_id(vid, None).unwrap();
+            }
+            write(2);
+        };
+        let tail = dest_service.volume_tail_receiver(Request::new(
+            volume_server_pb::VolumeTailReceiverRequest {
+                volume_id: vid.0,
+                since_ns: 0,
+                idle_timeout_seconds: 3,
+                source_volume_server: format!("127.0.0.1:1.{}", port),
+            },
+        ));
+        let (tail, ()) = tokio::join!(tail, replace);
+        let err = tail.unwrap_err();
+        assert!(err.message().contains("was replaced"), "{err}");
+    }
+
+    // A pass that meets a vacuum's file swap has not looked at any record, so
+    // it must not count towards the idle timeout that ends the tail.
+    #[tokio::test]
+    async fn tail_pass_during_vacuum_swap_is_not_idle() {
+        let vid = VolumeId(5301);
+        let (service, _tmp) = make_local_service_with_volume("", None);
+        let state = service.state.clone();
+        let vol = {
+            let mut store = state.store.write().unwrap();
+            store
+                .add_volume(vid, DiskType::HardDrive, &VolumeSpec::default())
+                .unwrap();
+            store.find_volume(vid).unwrap().1
+        };
+        let mut n = Needle {
+            id: NeedleId(1),
+            data: b"lacks".to_vec(),
+            data_size: 5,
+            ..Needle::default()
+        };
+        vol.write_needle(&mut n, true, false).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+
+        let (passed, in_window) = std::sync::mpsc::channel();
+        let passed = std::sync::Mutex::new(passed);
+        let (hook_state, hook_tx) = (state.clone(), tx.clone());
+        let _hook = crate::storage::volume::commit_swap_hook::register(vid, move || {
+            let pass = tail_pass(&hook_state, vid, 0, &mut TailPosition::default(), &hook_tx);
+            passed.lock().unwrap().send(pass).unwrap();
+        });
+        vol.compact_by_index(0, 0, |_| true).unwrap();
+        vol.commit_compact().unwrap();
+        assert!(matches!(in_window.try_recv(), Ok(TailPass::Swapping)));
+
+        let after = std::thread::spawn(move || {
+            tail_pass(&state, vid, 0, &mut TailPosition::default(), &tx)
+        });
+        assert!(matches!(
+            after.join().unwrap(),
+            TailPass::Scanned { sent_any: true }
+        ));
     }
 
     // volume_tail_sender streams each needle in 2MB chunks with the header on

@@ -730,17 +730,79 @@ impl NeedleStreamSource {
 /// therefore only mean the inode was truncated under the plan (an unmount
 /// followed by a `VolumeCopy` of the same id reopens `.dat` with
 /// `truncate(true)`), and the scan fails rather than ending as if the
-/// snapshot had been read. The fields are private so a plan can only come
-/// from `dat_scan_plan`.
+/// snapshot had been read. Most fields are private so a plan can only come
+/// from this module.
 pub(crate) struct DatScanPlan {
     source: NeedleStreamSource,
-    version: Version,
+    pub(crate) version: Version,
     from: u64,
     end: u64,
+    /// `end` is where a record the index names ends, so a scan that stops
+    /// before it has missed some.
+    ends_at_record: bool,
+    /// Records appended up to then are skipped, 0 skips none.
+    since_ns: u64,
     /// The volume instance and revision the plan was taken from: after a
     /// vacuum or a re-create, the needle map's offsets name another file.
     owner: Arc<DataFileAccessControl>,
     compaction_revision: u16,
+}
+
+/// What a tail pass has to send, found by `Volume::search_tail` under a store
+/// guard. The index rows are read after it is released: the files only grow,
+/// and the handles pin them.
+pub(crate) struct TailSearch {
+    plan: DatScanPlan,
+    idx_file: File,
+    rows: std::ops::Range<u64>,
+    /// Where the scan starts, if not at the first record of the rows.
+    from: Option<u64>,
+}
+
+impl TailSearch {
+    /// The scan of the records the rows name, or None when they name none.
+    pub(crate) fn into_plan(self) -> Result<Option<DatScanPlan>, VolumeError> {
+        let mut plan = self.plan;
+        let range = dat_range_of_index_rows(self.idx_file, self.rows, plan.version, |buf, at| {
+            Ok(plan.source.read_exact_at(buf, at)?)
+        })?;
+        Ok(range.map(|(first, end)| {
+            plan.from = self.from.unwrap_or(first);
+            plan.end = end;
+            plan.ends_at_record = true;
+            plan
+        }))
+    }
+}
+
+/// Where in the .dat the first record named by the index rows starts and where
+/// the last one ends, or None when no row names a record. Mirrors Go's
+/// datRangeOfIndexRows.
+fn dat_range_of_index_rows(
+    mut idx_file: File,
+    rows: std::ops::Range<u64>,
+    version: Version,
+    read_dat: impl Fn(&mut [u8], u64) -> Result<(), VolumeError>,
+) -> Result<Option<(u64, u64)>, VolumeError> {
+    idx_file.seek(SeekFrom::Start(rows.start * NEEDLE_MAP_ENTRY_SIZE as u64))?;
+    let mut reader = io::BufReader::new(idx_file);
+    let mut range: Option<(u64, u64)> = None;
+    let mut buf = [0u8; NEEDLE_MAP_ENTRY_SIZE];
+    for _ in rows {
+        reader.read_exact(&mut buf)?;
+        let (_key, offset, _size) = idx_entry_from_bytes(&buf);
+        if !offset.is_zero() {
+            let at = offset.to_actual_offset() as u64;
+            range = Some(range.map_or((at, at), |(lo, hi)| (lo.min(at), hi.max(at))));
+        }
+    }
+    let Some((start, last)) = range else {
+        return Ok(None);
+    };
+    let mut header = [0u8; NEEDLE_HEADER_SIZE];
+    read_dat(&mut header, last)?;
+    let (_cookie, _id, size) = Needle::parse_header(&header);
+    Ok(Some((start, last + get_actual_size(size, version) as u64)))
 }
 
 /// One record visited by `DatScanPlan::scan`: the raw on-disk bytes and the
@@ -748,6 +810,7 @@ pub(crate) struct DatScanPlan {
 pub(crate) struct RawNeedle<'a> {
     pub header: &'a [u8],
     pub body: &'a [u8],
+    #[cfg_attr(not(test), allow(dead_code))]
     pub append_at_ns: u64,
 }
 
@@ -774,16 +837,20 @@ impl DatScanPlan {
     /// `ScanVolumeFileFrom` feeds a `VolumeFileScanner`: only the record being
     /// visited is in memory. Reads are positional and never touch the
     /// `Volume`. The pass ends `Ok` at the end of the data, at a record that
-    /// does not fit before `end`, or when `visit` breaks. A corrupt header
+    /// does not fit before `end` (unless the index names one that ends there),
+    /// or when `visit` breaks. A corrupt header
     /// fails the pass: ending early would let a truncated tail look complete.
     /// It also fails on any read error, including a short read below `end`:
     /// every byte below `end` existed when the plan was taken, so a short read
     /// means the file was truncated under the plan and the pass is incomplete.
+    /// A break from `proceed`, which is also asked before a skipped record,
+    /// ends the pass `Ok` too.
     pub(crate) fn scan(
         &self,
+        proceed: impl FnMut() -> ControlFlow<()>,
         mut visit: impl FnMut(RawNeedle<'_>) -> ControlFlow<()>,
     ) -> Result<(), VolumeError> {
-        self.scan_records(|record| {
+        self.scan_records(proceed, |record| {
             let append_at_ns = record.parse()?.append_at_ns;
             Ok(visit(RawNeedle {
                 header: &record.bytes[..NEEDLE_HEADER_SIZE],
@@ -797,6 +864,7 @@ impl DatScanPlan {
     /// a body it did not need.
     pub(crate) fn scan_records(
         &self,
+        mut proceed: impl FnMut() -> ControlFlow<()>,
         mut visit: impl FnMut(DatRecord<'_>) -> Result<ControlFlow<()>, VolumeError>,
     ) -> Result<(), VolumeError> {
         let mut offset = self.from;
@@ -840,6 +908,20 @@ impl DatScanPlan {
                 break;
             }
 
+            if proceed().is_break() {
+                return Ok(());
+            }
+            if self.since_ns > 0
+                && read_trailer_append_at_ns(offset, size, self.version, |buf, at| {
+                    self.source
+                        .read_exact_at(buf, at)
+                        .map_err(|e| self.read_error(e, at))
+                })? <= self.since_ns
+            {
+                offset += total_size;
+                continue;
+            }
+
             // Match Go's ScanVolumeFileFrom: visit ALL needles including deleted ones.
             // This is critical for incremental copy where tombstones must be propagated.
             let mut record = vec![0u8; total_size as usize];
@@ -859,9 +941,18 @@ impl DatScanPlan {
                 version: self.version,
             };
             if visit(record)?.is_break() {
-                break;
+                return Ok(());
             }
             offset += total_size;
+        }
+        if self.ends_at_record && offset < self.end {
+            return Err(VolumeError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "no complete record at offset {offset}, before the snapshot end {}",
+                    self.end
+                ),
+            )));
         }
         Ok(())
     }
@@ -1750,6 +1841,39 @@ fn read_remote_super_block(
 // ============================================================================
 // Volume
 // ============================================================================
+
+/// How much of a volume a tail has sent: the index rows it had then, which
+/// count until a vacuum rewrites them or the volume is replaced. Mirrors Go's
+/// TailPosition.
+#[derive(Clone, Default)]
+pub(crate) struct TailPosition {
+    rows: u64,
+    revision: u16,
+    owner: Option<Arc<DataFileAccessControl>>,
+}
+
+/// The append time in the trailer of the record at `offset`, or 0 in a version
+/// that has none.
+fn read_trailer_append_at_ns(
+    offset: u64,
+    size: Size,
+    version: Version,
+    read_exact_at: impl FnOnce(&mut [u8], u64) -> Result<(), VolumeError>,
+) -> Result<u64, VolumeError> {
+    if size.0 < 0 {
+        return Err(VolumeError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("needle at offset {offset} has size {}", size.0),
+        )));
+    }
+    if version == VERSION_1 || version == VERSION_2 {
+        return Ok(0);
+    }
+    let mut buf = [0u8; TIMESTAMP_SIZE];
+    let at = offset + (NEEDLE_HEADER_SIZE + NEEDLE_CHECKSUM_SIZE) as u64 + size.0 as u64;
+    read_exact_at(&mut buf, at)?;
+    Ok(u64::from_be_bytes(buf))
+}
 
 /// The fields Go guards with `dataFileAccessLock`: the data and index file
 /// handles, the needle map, and the append/compaction cursors that must move
@@ -5117,11 +5241,24 @@ impl Volume {
             return Err(e);
         }
         let io = self.io.read().unwrap();
+        let end = self.current_dat_file_size_io(&io)?;
+        self.dat_scan_plan_in(&io, from_offset, end, 0)
+    }
+
+    fn dat_scan_plan_in(
+        &self,
+        io: &VolumeIo,
+        from: u64,
+        end: u64,
+        since_ns: u64,
+    ) -> Result<DatScanPlan, VolumeError> {
         Ok(DatScanPlan {
-            source: self.read_source(&io)?,
+            source: self.read_source(io)?,
             version: self.version(),
-            from: from_offset,
-            end: self.current_dat_file_size_io(&io)?,
+            from,
+            end,
+            ends_at_record: false,
+            since_ns,
             owner: self.data_file_access_control.clone(),
             compaction_revision: self.super_block.read().unwrap().compaction_revision,
         })
@@ -5789,29 +5926,16 @@ impl Volume {
         Ok(offset)
     }
 
-    /// Read the append_at_ns timestamp from a needle at the given offset in the .dat file.
-    /// Go reads the full needle body for ALL entries including tombstones to get the
-    /// actual AppendAtNs timestamp, which is needed for correct binary search during
-    /// incremental copy.
+    /// Read the append time of the record at the given offset in the .dat file,
+    /// tombstones included, without its data. Matches Go's readAppendAtNs.
     fn read_append_at_ns(&self, io: &VolumeIo, offset: Offset) -> Result<u64, VolumeError> {
         let actual_offset = offset.to_actual_offset() as u64;
-        let version = self.version();
-
-        let mut header_buf = [0u8; NEEDLE_HEADER_SIZE];
-        self.read_exact_at_backend(io, &mut header_buf, actual_offset)?;
-
-        let (_cookie, _id, size) = Needle::parse_header(&header_buf);
-
-        let actual_size = get_actual_size(size, version);
-        if actual_size <= 0 {
-            return Ok(0);
-        }
-        let mut buf = vec![0u8; actual_size as usize];
-        self.read_exact_at_backend(io, &mut buf, actual_offset)?;
-
-        let mut n = Needle::default();
-        n.read_bytes_meta_only(&buf, offset.to_actual_offset(), size, version)?;
-        Ok(n.append_at_ns)
+        let mut header = [0u8; NEEDLE_HEADER_SIZE];
+        self.read_exact_at_backend(io, &mut header, actual_offset)?;
+        let (_cookie, _id, size) = Needle::parse_header(&header);
+        read_trailer_append_at_ns(actual_offset, size, self.version(), |buf, at| {
+            self.read_exact_at_backend(io, buf, at)
+        })
     }
 
     /// Search right from position m to find the first non-deleted entry.
@@ -5851,6 +5975,74 @@ impl Volume {
         }
     }
 
+    /// Returns the records a tail has not sent, or None when there are none, and
+    /// moves position to the end of the index. Rows added after position are new
+    /// whatever their append time, which is not always in order. A tail without
+    /// a position, or whose rows a vacuum has rewritten, starts again from the
+    /// records after since_ns. Fails with WouldBlock while a vacuum swaps the
+    /// files.
+    /// Matches Go's SearchTail in volume_backup.go.
+    pub(crate) fn search_tail(
+        &self,
+        since_ns: u64,
+        position: &mut TailPosition,
+    ) -> Result<Option<TailSearch>, VolumeError> {
+        if let Some(e) = self.unavailable_error() {
+            return Err(e);
+        }
+        let io = self.io.read().unwrap();
+        let Some(nm) = io.nm.as_ref() else {
+            // The guard on io keeps a vacuum that cleared nm from finishing.
+            return Err(if self.is_compacting() {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "a vacuum is swapping the volume files",
+                )
+                .into()
+            } else {
+                VolumeError::NotInitialized
+            });
+        };
+        let end = TailPosition {
+            rows: nm.index_file_size() / NEEDLE_MAP_ENTRY_SIZE as u64,
+            revision: self.super_block.read().unwrap().compaction_revision,
+            owner: Some(self.instance()),
+        };
+        let same_rows = position.owner.as_ref().is_some_and(|o| self.is_instance(o))
+            && position.revision == end.revision
+            && position.rows <= end.rows;
+        let sent = if same_rows { position.rows } else { 0 };
+        if sent == end.rows {
+            *position = end;
+            return Ok(None);
+        }
+        let mut skip_to_ns = 0;
+        let mut from = None;
+        if sent == 0 && since_ns > 0 {
+            // A vacuum writes records in key order, so a binary search by append
+            // time can miss some. A tiered volume takes no writes, and checking
+            // each of its records would be a remote read.
+            if end.revision > 0 && !self.has_remote_file() {
+                skip_to_ns = since_ns;
+            } else {
+                let (offset, is_last) = self.binary_search_by_append_at_ns_in(&io, since_ns)?;
+                if is_last {
+                    *position = end;
+                    return Ok(None);
+                }
+                from = Some(offset.to_actual_offset() as u64);
+            }
+        }
+        let search = TailSearch {
+            plan: self.dat_scan_plan_in(&io, 0, 0, skip_to_ns)?,
+            idx_file: File::open(self.file_name(".idx"))?,
+            rows: sent..end.rows,
+            from,
+        };
+        *position = end;
+        Ok(Some(search))
+    }
+
     /// Binary search through the .idx file to find the first needle
     /// with append_at_ns > since_ns. Returns (offset, is_last).
     /// Matches Go's BinarySearchByAppendAtNs in volume_backup.go.
@@ -5858,7 +6050,14 @@ impl Volume {
         &self,
         since_ns: u64,
     ) -> Result<(Offset, bool), VolumeError> {
-        let io = self.io.read().unwrap();
+        self.binary_search_by_append_at_ns_in(&self.io.read().unwrap(), since_ns)
+    }
+
+    fn binary_search_by_append_at_ns_in(
+        &self,
+        io: &VolumeIo,
+        since_ns: u64,
+    ) -> Result<(Offset, bool), VolumeError> {
         let file_size = io.nm.as_ref().map_or(0, |nm| nm.index_file_size()) as i64;
         if file_size % NEEDLE_MAP_ENTRY_SIZE as i64 != 0 {
             return Err(VolumeError::Io(io::Error::new(
@@ -5881,9 +6080,9 @@ impl Volume {
             let offset = self.read_offset_from_index(m)?;
 
             if offset.is_zero() {
-                let (left_index, _left_offset, left_ns) = self.read_left_ns(&io, m)?;
+                let (left_index, _left_offset, left_ns) = self.read_left_ns(io, m)?;
                 let (right_index, right_offset, right_ns) =
-                    self.read_right_ns(&io, m, entry_count)?;
+                    self.read_right_ns(io, m, entry_count)?;
 
                 if right_ns <= since_ns {
                     l = right_index;
@@ -5900,7 +6099,7 @@ impl Volume {
                 return Ok((right_offset, false));
             }
 
-            let m_ns = self.read_append_at_ns(&io, offset)?;
+            let m_ns = self.read_append_at_ns(io, offset)?;
 
             if m_ns <= since_ns {
                 l = m + 1;
@@ -6293,34 +6492,12 @@ impl Volume {
     /// are not published yet — lie past it, so a copy must not stream them.
     /// Mirrors Go's DatSizeCoveredByIndex in weed/storage/volume_backup.go.
     pub(crate) fn dat_size_covered_by_index(&self, index_size: u64) -> Result<u64, VolumeError> {
-        let bound_rows = index_size / NEEDLE_MAP_ENTRY_SIZE as u64;
-        let idx_path = self.file_name(".idx");
-        let idx_file = File::open(&idx_path)?;
-        let mut max_actual_offset: i64 = -1;
-        let mut buf = [0u8; NEEDLE_MAP_ENTRY_SIZE];
-        let mut reader = io::BufReader::new(idx_file);
-        for _ in 0..bound_rows {
-            match reader.read_exact(&mut buf) {
-                Ok(()) => {}
-                Err(ref e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(e.into()),
-            }
-            let (_key, offset, _size) = idx_entry_from_bytes(&buf);
-            if !offset.is_zero() {
-                let actual_offset = offset.to_actual_offset();
-                if actual_offset > max_actual_offset {
-                    max_actual_offset = actual_offset;
-                }
-            }
-        }
-        if max_actual_offset < 0 {
-            return Ok(self.super_block().block_size() as u64);
-        }
-        let io = self.io.read().unwrap();
-        let mut header = [0u8; NEEDLE_HEADER_SIZE];
-        self.read_exact_at_backend(&io, &mut header, max_actual_offset as u64)?;
-        let (_cookie, _id, size) = Needle::parse_header(&header);
-        Ok(max_actual_offset as u64 + get_actual_size(size, self.version()) as u64)
+        let rows = index_size / NEEDLE_MAP_ENTRY_SIZE as u64;
+        let idx_file = File::open(self.file_name(".idx"))?;
+        let range = dat_range_of_index_rows(idx_file, 0..rows, self.version(), |buf, at| {
+            self.read_exact_at_backend(&self.io.read().unwrap(), buf, at)
+        })?;
+        Ok(range.map_or(self.super_block().block_size() as u64, |(_, end)| end))
     }
 
     /// Disk space held by the local .dat file, or 0 when it is unknown. It
@@ -7964,7 +8141,7 @@ mod tests {
     /// Run a plan to completion, keeping owned copies of every record.
     fn scan_all(plan: &DatScanPlan) -> Vec<(Vec<u8>, Vec<u8>, u64)> {
         let mut records = Vec::new();
-        plan.scan(|needle| {
+        plan.scan(|| ControlFlow::Continue(()), |needle| {
             records.push((
                 needle.header.to_vec(),
                 needle.body.to_vec(),
@@ -8060,6 +8237,165 @@ mod tests {
             is_last_future,
             "a caller ahead of the newest needle must be reported as caught up"
         );
+    }
+
+    #[test]
+    fn search_tail_sends_each_record_after_the_position() {
+        // Records are not always in the order of their append times: a vacuum
+        // writes them in key order, and a repair copies them with their
+        // original time. Mirrors Go's TestSearchTail.
+        let tmp = TempDir::new().unwrap();
+        let v = make_test_volume(tmp.path().to_str().unwrap());
+        let write_to = |v: &Volume, id: u64, fill: u8| {
+            let mut n = Needle {
+                id: NeedleId(id),
+                cookie: Cookie(0x12345678),
+                data: vec![fill; 64],
+                data_size: 64,
+                flags: 0,
+                ..Needle::default()
+            };
+            v.write_needle(&mut n, true, false).unwrap();
+            n.append_at_ns
+        };
+        let write = |id: u64, fill: u8| write_to(&v, id, fill);
+        let vacuum = || {
+            v.compact_by_index(0, 0, |_| true).unwrap();
+            v.commit_compact().unwrap();
+        };
+        let ids = |plan: Option<DatScanPlan>| -> Vec<u64> {
+            plan.iter()
+                .flat_map(scan_all)
+                .map(|(header, _, _)| Needle::parse_header(&header).1.0)
+                .collect()
+        };
+        let plan_of = |search: Result<Option<TailSearch>, VolumeError>| {
+            search.unwrap().and_then(|s| s.into_plan().unwrap())
+        };
+        let mut position = TailPosition::default();
+        let mut search = |since_ns: u64| plan_of(v.search_tail(since_ns, &mut position));
+
+        write(1, b'a');
+        let since = write(2, b'a');
+        write(3, b'a');
+        assert_eq!(ids(search(since)), [3], "append order");
+        assert!(search(since).is_none(), "nothing new");
+
+        let since = write(2, b'b');
+        let nv = {
+            let io = v.io.read().unwrap();
+            io.nm.as_ref().unwrap().get(NeedleId(1)).unwrap().unwrap()
+        };
+        let old_record = v
+            .read_needle_blob(nv.offset.to_actual_offset(), nv.size)
+            .unwrap();
+        write(1, b'b');
+        assert_eq!(ids(search(since)), [2, 1], "overwrites");
+        v.write_needle_blob_and_index(NeedleId(1), &old_record, nv.size)
+            .unwrap();
+        assert_eq!(ids(search(since)), [1], "a record with an old append time");
+
+        let since = write(4, b'a');
+        write(2, b'c');
+        write(5, b'a');
+        vacuum();
+        let first = v.search_tail(since, &mut TailPosition::default());
+        assert_eq!(ids(plan_of(first)), [2, 5], "the first pass after a vacuum");
+        assert_eq!(ids(search(since)), [2, 5], "a tail from before the vacuum");
+        assert!(search(since).is_none(), "nothing new after it");
+        let latest = write(5, b'b');
+        let skips_all = v.search_tail(latest, &mut TailPosition::default());
+        let mut asked = 0;
+        let proceed = || {
+            asked += 1;
+            ControlFlow::Break(())
+        };
+        let visit = |_: RawNeedle<'_>| panic!("a record the caller has");
+        plan_of(skips_all).unwrap().scan(proceed, visit).unwrap();
+        assert_eq!(asked, 1, "a scan ends before a record it skips");
+        assert_eq!(ids(search(since)), [5], "the overwrite");
+        write(6, b'a');
+        let found = v.search_tail(since, &mut position);
+        write(7, b'a');
+        assert_eq!(
+            ids(plan_of(found)),
+            [6],
+            "only what was there at the search"
+        );
+        let found = v.search_tail(since, &mut position);
+        assert_eq!(ids(plan_of(found)), [7], "a write during the pass");
+
+        let tmp = TempDir::new().unwrap();
+        let replaced = make_test_volume(tmp.path().to_str().unwrap());
+        let mut position = TailPosition::default();
+        let since = write_to(&replaced, 1, b'a');
+        assert!(
+            replaced
+                .search_tail(since, &mut position)
+                .unwrap()
+                .is_none()
+        );
+        let tmp = TempDir::new().unwrap();
+        let replacement = make_test_volume(tmp.path().to_str().unwrap());
+        write_to(&replacement, 2, b'a');
+        let found = replacement.search_tail(since, &mut position);
+        assert_eq!(ids(plan_of(found)), [2], "a volume that took its place");
+    }
+
+    #[test]
+    fn tail_search_fails_on_a_short_index() {
+        let tmp = TempDir::new().unwrap();
+        let mut v = make_test_volume(tmp.path().to_str().unwrap());
+        write_test_needle(&mut v, 1, b"lacks");
+        write_test_needle(&mut v, 2, b"lacks");
+        let found = v.search_tail(0, &mut TailPosition::default());
+        let idx_file = OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".idx"))
+            .unwrap();
+        idx_file.set_len(NEEDLE_MAP_ENTRY_SIZE as u64).unwrap();
+        assert!(found.unwrap().unwrap().into_plan().is_err());
+    }
+
+    #[test]
+    fn tail_scan_fails_on_a_record_that_passes_its_end() {
+        let tmp = TempDir::new().unwrap();
+        let mut v = make_test_volume(tmp.path().to_str().unwrap());
+        write_test_needle(&mut v, 1, b"lacks");
+        write_test_needle(&mut v, 2, b"lacks");
+        let found = v.search_tail(0, &mut TailPosition::default());
+        let plan = found.unwrap().unwrap().into_plan().unwrap().unwrap();
+        let mut dat_file = OpenOptions::new()
+            .write(true)
+            .open(v.file_name(".dat"))
+            .unwrap();
+        let size_at = plan.from + (NEEDLE_HEADER_SIZE - SIZE_SIZE) as u64;
+        dat_file.seek(SeekFrom::Start(size_at)).unwrap();
+        dat_file.write_all(&i32::MAX.to_be_bytes()).unwrap();
+        let scanned = plan.scan(|| ControlFlow::Continue(()), |_| ControlFlow::Continue(()));
+        assert!(scanned.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tail_search_outlives_a_vacuum_commit() {
+        // The index rows are read with the store guard released, so a vacuum
+        // commit can land first. They must come from the index that was searched.
+        let tmp = TempDir::new().unwrap();
+        let mut v = make_test_volume(tmp.path().to_str().unwrap());
+        let since = write_test_needle(&mut v, 1, b"has");
+        write_test_needle(&mut v, 2, b"lacks");
+        write_test_needle(&mut v, 2, b"lacks, overwritten");
+        let found = v.search_tail(since, &mut TailPosition::default());
+        v.compact_by_index(0, 0, |_| true).unwrap();
+        v.commit_compact().unwrap();
+
+        let plan = found.unwrap().unwrap().into_plan().unwrap().unwrap();
+        let ids: Vec<NeedleId> = scan_all(&plan)
+            .iter()
+            .map(|(header, _, _)| Needle::parse_header(header).1)
+            .collect();
+        assert_eq!(ids, [NeedleId(2), NeedleId(2)]);
     }
 
     #[test]
@@ -8584,7 +8920,7 @@ mod tests {
 
         let mut visited = Vec::new();
         let err = plan
-            .scan(|n| {
+            .scan(|| ControlFlow::Continue(()), |n| {
                 visited.push(n.append_at_ns);
                 ControlFlow::Continue(())
             })
@@ -8631,7 +8967,7 @@ mod tests {
         let mut visited = 0;
         v.dat_scan_plan(v.super_block().block_size() as u64)
             .unwrap()
-            .scan(|_| {
+            .scan(|| ControlFlow::Continue(()), |_| {
                 visited += 1;
                 ControlFlow::Break(())
             })
@@ -8668,7 +9004,7 @@ mod tests {
                 .unwrap();
 
             let mut visited = 0;
-            let result = v.dat_scan_plan(sb_size).unwrap().scan(|_| {
+            let result = v.dat_scan_plan(sb_size).unwrap().scan(|| ControlFlow::Continue(()), |_| {
                 visited += 1;
                 ControlFlow::Continue(())
             });
@@ -8709,7 +9045,7 @@ mod tests {
 
         let mut visited = 0;
         let err = plan
-            .scan(|_| {
+            .scan(|| ControlFlow::Continue(()), |_| {
                 visited += 1;
                 ControlFlow::Continue(())
             })
@@ -8749,7 +9085,7 @@ mod tests {
             .unwrap();
         let mut visited = 0;
         let err = plan
-            .scan(|_| {
+            .scan(|| ControlFlow::Continue(()), |_| {
                 visited += 1;
                 ControlFlow::Continue(())
             })

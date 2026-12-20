@@ -1034,6 +1034,9 @@ func copyCountsStable(before, after *volume_server_pb.VolumeStatusResponse) bool
 		before.FileCount == after.FileCount
 }
 
+// findLastAppendAtNsFromCopiedFiles returns the newest append time among the
+// records the copied index names. The last row need not have it: a vacuum
+// writes records in key order.
 func findLastAppendAtNsFromCopiedFiles(idxFileName, datFileName string, version needle.Version) (uint64, error) {
 	if version < needle.Version3 {
 		return 0, nil
@@ -1049,20 +1052,8 @@ func findLastAppendAtNsFromCopiedFiles(idxFileName, datFileName string, version 
 	if err != nil {
 		return 0, fmt.Errorf("stat idx file %s: %w", idxFileName, err)
 	}
-	if fi.Size() == 0 {
-		return 0, nil
-	}
 	if fi.Size()%int64(types.NeedleMapEntrySize) != 0 {
 		return 0, fmt.Errorf("unexpected idx file %s size: %d", idxFileName, fi.Size())
-	}
-
-	buf := make([]byte, types.NeedleMapEntrySize)
-	if _, err := idxFile.ReadAt(buf, fi.Size()-int64(types.NeedleMapEntrySize)); err != nil {
-		return 0, fmt.Errorf("read idx file %s: %w", idxFileName, err)
-	}
-	_, offset, _ := idx.IdxFileEntry(buf)
-	if offset.IsZero() {
-		return 0, nil
 	}
 
 	datFile, err := os.Open(datFileName)
@@ -1072,22 +1063,30 @@ func findLastAppendAtNsFromCopiedFiles(idxFileName, datFileName string, version 
 	defer datFile.Close()
 
 	datBackend := backend.NewDiskFile(datFile)
-	n, _, _, err := needle.ReadNeedleHeader(datBackend, version, offset.ToActualOffset())
-	if err != nil {
-		return 0, fmt.Errorf("read needle header %s offset %d: %w", datFileName, offset.ToActualOffset(), err)
-	}
-
-	tailOffset := offset.ToActualOffset() + int64(types.NeedleHeaderSize) + int64(n.Size)
 	tail := make([]byte, needle.NeedleChecksumSize+types.TimestampSize)
-	readCount, readErr := datBackend.ReadAt(tail, tailOffset)
-	if readErr == io.EOF && readCount == len(tail) {
-		readErr = nil
+	lastAppendAtNs := uint64(0)
+	err = idx.WalkIndexFile(idxFile, 0, func(_ types.NeedleId, offset types.Offset, _ types.Size) error {
+		if offset.IsZero() {
+			return nil
+		}
+		n, _, _, err := needle.ReadNeedleHeader(datBackend, version, offset.ToActualOffset())
+		if err != nil {
+			return fmt.Errorf("read needle header %s offset %d: %w", datFileName, offset.ToActualOffset(), err)
+		}
+		tailOffset := offset.ToActualOffset() + int64(types.NeedleHeaderSize) + int64(n.Size)
+		readCount, readErr := datBackend.ReadAt(tail, tailOffset)
+		if readErr != nil && (readErr != io.EOF || readCount < len(tail)) {
+			return fmt.Errorf("read needle tail %s offset %d: %w", datFileName, tailOffset, readErr)
+		}
+		if appendAtNs := util.BytesToUint64(tail[needle.NeedleChecksumSize:]); appendAtNs > lastAppendAtNs {
+			lastAppendAtNs = appendAtNs
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
-	if readErr != nil {
-		return 0, fmt.Errorf("read needle tail %s offset %d: %w", datFileName, tailOffset, readErr)
-	}
-
-	return util.BytesToUint64(tail[needle.NeedleChecksumSize : needle.NeedleChecksumSize+types.TimestampSize]), nil
+	return lastAppendAtNs, nil
 }
 
 func writeToFile(client volume_server_pb.VolumeServer_CopyFileClient, fileName string, wt *util.WriteThrottler, isAppend, ignoreSourceFileNotFound bool, progressFn storage.ProgressFunc) (modifiedTsNs int64, err error) {
