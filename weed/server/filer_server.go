@@ -113,6 +113,10 @@ type FilerOption struct {
 	// AllowUntrustedRemoteEndpoints lets a read of a remote-only entry dial a
 	// mounted endpoint that resolves to a loopback / private / metadata host.
 	AllowUntrustedRemoteEndpoints bool
+	// DisableRemoteLazyFetch stops a lookup that misses under a remote mount
+	// from asking the remote for the object, and a mount's lazy directory
+	// listing (-remoteLazyFetch=false).
+	DisableRemoteLazyFetch bool
 	// RemoteCacheEvictThreshold is the disk usage fraction at which the filer
 	// evicts remote-mounted cached chunks; 0 disables eviction.
 	RemoteCacheEvictThreshold float64
@@ -336,6 +340,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	fs.filer.DefaultDiskType = option.DiskType
 	fs.filer.BuildGuardedRemoteClient = BuildGuardedRemoteStorageClient
 	fs.filer.AllowUntrustedRemoteEndpoints = option.AllowUntrustedRemoteEndpoints
+	fs.filer.DisableRemoteLazyFetch = option.DisableRemoteLazyFetch
 	fs.filer.RemoteStorage.SetConfValidator(func(ctx context.Context, conf *remote_pb.RemoteConf) error {
 		return ValidateRemoteConfForLoad(ctx, conf, option.AllowUntrustedRemoteEndpoints)
 	})

@@ -1374,6 +1374,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 	// Look up candidate directory prefixes that could have their "<name>/" block
 	// sort past the marker or contain the marker, and queue them into pendingDirs.
 	// Only direct children belong here; recursion handles the rest of the marker.
+	// A remote mount has nothing to add: what it holds at a name is a file.
 	if marker != "" && !cursor.resumesOwnPass {
 		markerName, _, _ := strings.Cut(marker, "/")
 		for i := 1; i <= len(markerName); i++ {
@@ -1381,7 +1382,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 				candidate := markerName[:i]
 				blockKey := candidate + "/"
 				if strings.HasPrefix(candidate, prefix) && (blockKey > marker || strings.HasPrefix(marker, blockKey)) && !util.FullPath(candidate).HasDotSegment() {
-					resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: candidate})
+					resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: candidate, SkipRemoteFetch: true})
 					if errors.Is(lookupErr, filer_pb.ErrNotFound) {
 						continue
 					}
@@ -1418,7 +1419,7 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 		// listing every sibling it prefixes, which a SQL store answers by scanning
 		// the rest of the directory.
 		if cursor.prefixEndsOnDelimiter && prefix != "" && startName == "" {
-			if resp, lookupErr := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: prefix}); lookupErr == nil && resp.GetEntry() != nil {
+			if resp, lookupErr := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: prefix, SkipRemoteFetch: true}); lookupErr == nil && resp.GetEntry() != nil {
 				stream = &listWindow{entries: []*filer_pb.Entry{resp.Entry}}
 			}
 		}

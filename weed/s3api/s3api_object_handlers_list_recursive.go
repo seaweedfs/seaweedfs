@@ -59,7 +59,7 @@ func (s3a *S3ApiServer) listRecursiveFromStore(ctx context.Context, client filer
 		if dir != "" {
 			parent = bucketDir + "/" + dir
 		}
-		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: parent, Name: name})
+		resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: parent, Name: name, SkipRemoteFetch: true})
 		if errors.Is(lookupErr, filer_pb.ErrNotFound) {
 			continue
 		}

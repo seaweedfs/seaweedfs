@@ -125,6 +125,9 @@ service SeaweedFiler {
 message LookupDirectoryEntryRequest {
     string directory = 1;
     string name = 2;
+    // answer from the filer's own metadata: a miss under a remote mount does
+    // not ask the remote for the object
+    bool skip_remote_fetch = 3;
 }
 
 message LookupDirectoryEntryResponse {

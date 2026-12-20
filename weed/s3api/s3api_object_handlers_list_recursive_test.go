@@ -25,6 +25,8 @@ type recursiveFakeFiler struct {
 	recursiveCalls atomic.Int32
 	directoryCalls atomic.Int32
 	lookupCalls    atomic.Int32
+	// lookups that let a remote mount answer a miss
+	remoteLookups atomic.Int32
 }
 
 func (f *recursiveFakeFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
@@ -36,6 +38,9 @@ func (f *recursiveFakeFiler) ListEntries(req *filer_pb.ListEntriesRequest, strea
 // name is the directory itself, and "." and ".." segments are cleaned.
 func (f *recursiveFakeFiler) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
 	f.lookupCalls.Add(1)
+	if !req.SkipRemoteFetch {
+		f.remoteLookups.Add(1)
+	}
 	dir, name := toDirAndName(string(util.JoinPath(req.Directory, req.Name)))
 	return f.fakeBucketDeleteFiler.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: name})
 }
@@ -187,6 +192,21 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 		before = filer.lookupCalls.Load()
 		list(t, false, "", "ns/t1", 1000)
 		require.Greater(t, filer.lookupCalls.Load()-before, int32(0), "a client's marker is looked up")
+	})
+
+	t.Run("marker and prefix lookups never ask a remote mount", func(t *testing.T) {
+		filer.declined = true
+		defer func() { filer.declined = false }()
+		for _, tc := range []struct{ prefix, marker string }{
+			{"", "a-b/x"}, {"", "00000-0-3f2a4b1c-9d8e.parquet"}, {"a/", ""}, {"a/", "a/y/z"},
+		} {
+			s3a.recursiveListDeclined.Delete("test")
+			lookups, remote := filer.lookupCalls.Load(), filer.remoteLookups.Load()
+			list(t, true, tc.prefix, tc.marker, 1000)
+			require.Greater(t, filer.lookupCalls.Load(), lookups, "prefix %q marker %q", tc.prefix, tc.marker)
+			require.Equal(t, remote, filer.remoteLookups.Load(), "prefix %q marker %q", tc.prefix, tc.marker)
+		}
+		s3a.recursiveListDeclined.Delete("test")
 	})
 
 	t.Run("a filer that declines is asked again only after a while", func(t *testing.T) {

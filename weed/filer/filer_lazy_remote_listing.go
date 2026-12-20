@@ -41,7 +41,7 @@ func (f *Filer) maybeLazyListFromRemote(ctx context.Context, p util.FullPath) {
 		return
 	}
 
-	if f.RemoteStorage == nil {
+	if f.RemoteStorage == nil || f.DisableRemoteLazyFetch {
 		return
 	}
 

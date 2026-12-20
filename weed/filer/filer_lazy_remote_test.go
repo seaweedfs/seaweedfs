@@ -766,6 +766,47 @@ func TestMaybeLazyFetchFromRemote_ContextGuardPreventsRecursion(t *testing.T) {
 	assert.Equal(t, 0, countingStub.statCalls, "guard should prevent StatFile from being called")
 }
 
+func TestFindEntry_DisableRemoteLazyFetchNeverAsksTheRemote(t *testing.T) {
+	const storageType = "stub_lazy_disabled"
+	countingStub := &countingRemoteClient{
+		stubRemoteClient: stubRemoteClient{
+			statResult: &filer_pb.RemoteEntry{RemoteMtime: 1, RemoteSize: 1},
+		},
+	}
+	defer registerStubMaker(t, storageType, countingStub)()
+
+	conf := &remote_pb.RemoteConf{Name: "solestore", Type: storageType}
+	rs := NewFilerRemoteStorage()
+	rs.storageNameToConf[conf.Name] = conf
+	rs.mapDirectoryToRemoteStorage("/buckets/mybucket", &remote_pb.RemoteStorageLocation{
+		Name:   "solestore",
+		Bucket: "mybucket",
+		Path:   "/",
+	})
+
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, rs)
+
+	// Control: with the default, the same miss is answered from the remote.
+	entry, err := f.FindEntry(context.Background(), "/buckets/mybucket/known.txt")
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	require.NotZero(t, countingStub.statCalls)
+	asked := countingStub.statCalls
+
+	f.DisableRemoteLazyFetch = true
+	entry, err = f.FindEntry(context.Background(), "/buckets/mybucket/file.txt")
+	assert.ErrorIs(t, err, filer_pb.ErrNotFound)
+	assert.Nil(t, entry)
+	assert.Equal(t, asked, countingStub.statCalls, "a lookup that misses must not reach the remote")
+
+	// An entry the filer already holds is still found.
+	entry, err = f.FindEntry(context.Background(), "/buckets/mybucket/known.txt")
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	assert.Equal(t, asked, countingStub.statCalls)
+}
+
 func TestCreateEntry_SkipsTheLazyFetchInsideAStoreTransaction(t *testing.T) {
 	const storageType = "stub_lazy_tx"
 	countingStub := &countingRemoteClient{
@@ -1441,6 +1482,42 @@ func TestMaybeLazyListFromRemote_DisabledWhenTTLZero(t *testing.T) {
 
 	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
 	assert.Equal(t, 0, stub.listDirCalls, "should not call remote when TTL is 0")
+}
+
+func TestMaybeLazyListFromRemote_DisabledWithRemoteLazyFetchOff(t *testing.T) {
+	const storageType = "stub_lazy_list_fetch_off"
+	stub := &stubRemoteClient{
+		listDirFn: func(loc *remote_pb.RemoteStorageLocation, visitFn remote_storage.VisitFunc) error {
+			return visitFn("/", "file.txt", false, &filer_pb.RemoteEntry{
+				RemoteMtime: 1700000000, RemoteSize: 10,
+			})
+		},
+	}
+	defer registerStubMaker(t, storageType, stub)()
+
+	conf := &remote_pb.RemoteConf{Name: "fetchoffstore", Type: storageType}
+	rs := NewFilerRemoteStorage()
+	rs.storageNameToConf[conf.Name] = conf
+	rs.mapDirectoryToRemoteStorage("/buckets/mybucket", &remote_pb.RemoteStorageLocation{
+		Name:                   "fetchoffstore",
+		Bucket:                 "mybucket",
+		Path:                   "/",
+		ListingCacheTtlSeconds: 300,
+	})
+
+	store := newStubFilerStore()
+	f := newTestFiler(t, store, rs)
+
+	f.DisableRemoteLazyFetch = true
+	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+	assert.Equal(t, 0, stub.listDirCalls, "should not list the remote with the lazy fetch off")
+	assert.Nil(t, store.getEntry("/buckets/mybucket/file.txt"))
+
+	// Control: the same mount lists the remote with the default.
+	f.DisableRemoteLazyFetch = false
+	f.maybeLazyListFromRemote(context.Background(), util.FullPath("/buckets/mybucket"))
+	assert.Equal(t, 1, stub.listDirCalls)
+	assert.NotNil(t, store.getEntry("/buckets/mybucket/file.txt"))
 }
 
 func TestMaybeLazyListFromRemote_TTLCachePreventsSecondCall(t *testing.T) {
