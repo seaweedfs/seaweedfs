@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/kms"
@@ -96,6 +97,7 @@ func (u *kmsUpload) addPart(t *testing.T, plaintext []byte, multipart bool) {
 			BucketKeyEnabled:  key.BucketKeyEnabled,
 			IV:                key.IV,
 			ChunkOffset:       offset,
+			KeyCommitment:     key.KeyCommitment,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -229,6 +231,113 @@ func TestMaybeDecryptReader_SSEKMSSinglePart(t *testing.T) {
 		if err != nil || !bytes.Equal(got, plaintext) {
 			t.Errorf("inline: %v, plaintext differs from byte %d", err, firstDifference(got, plaintext))
 		}
+	}
+}
+
+func TestMaybeDecryptReader_SSEKMSRequireKeyCommitment(t *testing.T) {
+	keyID := setupLocalKMS(t)
+	s3api.SetRequireKeyCommitment(true)
+	t.Cleanup(func() { s3api.SetRequireKeyCommitment(false) })
+
+	stripChunkCommitments := func(chunks []*filer_pb.FileChunk) []*filer_pb.FileChunk {
+		stripped := make([]*filer_pb.FileChunk, len(chunks))
+		for i, c := range chunks {
+			clone := proto.Clone(c).(*filer_pb.FileChunk)
+			k, err := s3api.DeserializeSSEKMSMetadata(clone.SseMetadata)
+			if err != nil {
+				t.Fatal(err)
+			}
+			k.KeyCommitment = nil
+			clone.SseMetadata, err = s3api.SerializeSSEKMSMetadata(k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stripped[i] = clone
+		}
+		return stripped
+	}
+
+	// New multipart upload with per-chunk key commitments succeeds in strict mode.
+	mp := newKMSUpload(t, keyID)
+	part1, part2 := randomPlaintext(t, 2*kmsTestChunkSize+5), randomPlaintext(t, kmsTestChunkSize+7)
+	mp.addPart(t, part1, true)
+	part1Chunks := len(mp.chunks)
+	mp.addPart(t, part2, true)
+	wantMP := append(bytes.Clone(part1), part2...)
+	if got := decryptAll(t, mp.ciphertext, mp.entry(), nil); !bytes.Equal(got, wantMP) {
+		t.Fatalf("strict multipart: plaintext differs from byte %d", firstDifference(got, wantMP))
+	}
+
+	// Existing multi-chunk single-part upload whose commitment lives only on the
+	// entry still succeeds in strict mode.
+	sp := newKMSUpload(t, keyID)
+	wantSP := randomPlaintext(t, 3*kmsTestChunkSize+11)
+	sp.addPart(t, wantSP, false)
+	entryOnly := &filer_pb.Entry{
+		Chunks:   stripChunkCommitments(sp.chunks),
+		Extended: map[string][]byte{s3_constants.SeaweedFSSSEKMSKey: sp.entryKey},
+	}
+	if got := decryptAll(t, sp.ciphertext, entryOnly, nil); !bytes.Equal(got, wantSP) {
+		t.Fatalf("strict single-part entry-level commitment: plaintext differs from byte %d", firstDifference(got, wantSP))
+	}
+
+	// Missing commitment on both entry and chunks must still be rejected.
+	entryKey, err := s3api.DeserializeSSEKMSMetadata(sp.entryKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryKey.KeyCommitment = nil
+	noCommitmentEntryKey, err := s3api.SerializeSSEKMSMetadata(entryKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noCommitment := &filer_pb.Entry{
+		Chunks:   entryOnly.Chunks,
+		Extended: map[string][]byte{s3_constants.SeaweedFSSSEKMSKey: noCommitmentEntryKey},
+	}
+	r, err := MaybeDecryptReader(bytes.NewReader(sp.ciphertext), noCommitment, nil)
+	if err == nil {
+		_, err = io.ReadAll(r)
+	}
+	if err == nil {
+		t.Error("strict mode accepted multi-chunk object with no key commitment")
+	}
+
+	// Entry commitment belongs to part 1's key and must not satisfy part 2 when
+	// part 2's chunks omit KeyCommitment.
+	mpMissingPart2 := &filer_pb.Entry{
+		Chunks:   append(slices.Clone(mp.chunks[:part1Chunks]), stripChunkCommitments(mp.chunks[part1Chunks:])...),
+		Extended: map[string][]byte{s3_constants.SeaweedFSSSEKMSKey: mp.entryKey},
+	}
+	r, err = MaybeDecryptReader(bytes.NewReader(mp.ciphertext), mpMissingPart2, nil)
+	if err == nil {
+		_, err = io.ReadAll(r)
+	}
+	if err == nil {
+		t.Error("strict mode accepted multipart part 2 without key commitment")
+	}
+
+	// A tampered per-chunk commitment must not be replaced by the entry's.
+	tampered := proto.Clone(sp.chunks[1]).(*filer_pb.FileChunk)
+	tk, err := s3api.DeserializeSSEKMSMetadata(tampered.SseMetadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk.KeyCommitment[0] ^= 0xff
+	tampered.SseMetadata, err = s3api.SerializeSSEKMSMetadata(tk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamperedEntry := &filer_pb.Entry{
+		Chunks:   []*filer_pb.FileChunk{sp.chunks[0], tampered, sp.chunks[2], sp.chunks[3]},
+		Extended: map[string][]byte{s3_constants.SeaweedFSSSEKMSKey: sp.entryKey},
+	}
+	r, err = MaybeDecryptReader(bytes.NewReader(sp.ciphertext), tamperedEntry, nil)
+	if err == nil {
+		_, err = io.ReadAll(r)
+	}
+	if err == nil {
+		t.Error("strict mode accepted a tampered per-chunk key commitment")
 	}
 }
 

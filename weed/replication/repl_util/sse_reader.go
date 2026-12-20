@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 
@@ -243,6 +244,15 @@ func decryptSSEChunks(reader io.Reader, chunks []*filer_pb.FileChunk, sseType fi
 	return io.MultiReader(readers...), nil
 }
 
+// sameSSEKMSStream reports whether a and b describe the same SSE-KMS key and
+// base IV, so an entry-level key commitment covers the chunk's stream.
+func sameSSEKMSStream(a, b *s3api.SSEKMSKey) bool {
+	return a.KeyID == b.KeyID &&
+		bytes.Equal(a.EncryptedDataKey, b.EncryptedDataKey) &&
+		bytes.Equal(a.IV, b.IV) &&
+		maps.Equal(a.EncryptionContext, b.EncryptionContext)
+}
+
 // decryptSSEKMS decrypts an SSE-KMS object. Every multipart part has its own
 // data key and the entry keeps only the first part's, so an object with more
 // than one keyed chunk is decrypted chunk by chunk. Each chunk's metadata
@@ -260,6 +270,12 @@ func decryptSSEKMS(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclien
 		}
 	}
 	if ssekmsChunks > 1 {
+		var entryKey *s3api.SSEKMSKey
+		if kmsMetadata := entry.Extended[s3_constants.SeaweedFSSSEKMSKey]; len(kmsMetadata) > 0 {
+			if k, err := s3api.DeserializeSSEKMSMetadata(kmsMetadata); err == nil && len(k.KeyCommitment) > 0 {
+				entryKey = k
+			}
+		}
 		return decryptSSEChunks(reader, chunks, filer_pb.SSEType_SSE_KMS, "SSE-KMS", func(part io.Reader, chunk *filer_pb.FileChunk) (io.Reader, error) {
 			key, err := s3api.DeserializeSSEKMSMetadata(chunk.GetSseMetadata())
 			if err != nil {
@@ -267,6 +283,10 @@ func decryptSSEKMS(reader io.Reader, entry *filer_pb.Entry, lookupFileId wdclien
 			}
 			if err := s3api.ValidateIV(key.IV, "SSE-KMS chunk IV"); err != nil {
 				return nil, err
+			}
+			// Existing single-part PUTs stored KeyCommitment only on the entry.
+			if len(key.KeyCommitment) == 0 && entryKey != nil && sameSSEKMSStream(key, entryKey) {
+				key.KeyCommitment = entryKey.KeyCommitment
 			}
 			return &lazyKMSChunkReader{part: part, key: key, fileId: chunk.GetFileIdString()}, nil
 		})
