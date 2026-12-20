@@ -10,7 +10,8 @@ pub mod s3_tier;
 
 pub use client_cache::get_remote_storage_client;
 pub use endpoint_guard::{
-    guarded_http_client, guarded_tcp_connect, validate_remote_endpoint, validate_replica_target,
+    GuardedPeerResolver, check_peer_redirect, guarded_http_client, guarded_tcp_connect,
+    validate_remote_endpoint, validate_replica_target,
 };
 
 use crate::pb::remote_pb::{RemoteConf, RemoteStorageLocation};

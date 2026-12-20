@@ -5699,9 +5699,7 @@ impl VolumeServer for VolumeGrpcService {
 
         // Validate every replica target before writing anything, so a malformed
         // or internal target fails the request instead of leaving a local write
-        // behind. Mirrors the Go volume server. NOTE: like the Rust S3 endpoint
-        // guard, this validates the up-front DNS answer but does not yet re-check
-        // at connect time, so a rebinding hostname remains a follow-up.
+        // behind. Mirrors the Go volume server.
         if !self.state.allow_untrusted_remote_endpoints {
             for replica in &req.replicas {
                 crate::remote_storage::validate_replica_target(&replica.url)
@@ -5733,7 +5731,11 @@ impl VolumeServer for VolumeGrpcService {
         // Spawn replica writes concurrently
         if !req.replicas.is_empty() {
             let file_id = format!("{},{:x}{:08x}", vid, req.needle_id, req.cookie);
-            let http_client = self.state.http_client.clone();
+            let http_client = if self.state.allow_untrusted_remote_endpoints {
+                self.state.http_client.clone()
+            } else {
+                self.state.guarded_peer_http_client.clone()
+            };
             let scheme = self.state.outgoing_http_scheme.clone();
             for replica in &req.replicas {
                 let raw_target = format!("{}/{}?type=replicate", replica.url, file_id);
@@ -9728,6 +9730,7 @@ mod tests {
             current_master_url: tokio::sync::RwLock::new(String::new()),
             self_url: String::new(),
             http_client: reqwest::Client::new(),
+            guarded_peer_http_client: reqwest::Client::new(),
             outgoing_http_scheme: "http".to_string(),
             outgoing_grpc_tls: None,
             metrics_runtime: std::sync::RwLock::new(
@@ -9908,6 +9911,7 @@ mod tests {
             current_master_url: tokio::sync::RwLock::new(String::new()),
             self_url: String::new(),
             http_client: reqwest::Client::new(),
+            guarded_peer_http_client: reqwest::Client::new(),
             outgoing_http_scheme: "http".to_string(),
             outgoing_grpc_tls: None,
             metrics_runtime: std::sync::RwLock::new(
@@ -15439,6 +15443,7 @@ mod tests {
             current_master_url: tokio::sync::RwLock::new(String::new()),
             self_url: String::new(),
             http_client: reqwest::Client::new(),
+            guarded_peer_http_client: reqwest::Client::new(),
             outgoing_http_scheme: "http".to_string(),
             outgoing_grpc_tls: None,
             metrics_runtime: std::sync::RwLock::new(
@@ -18194,6 +18199,7 @@ mod tests {
             current_master_url: tokio::sync::RwLock::new(String::new()),
             self_url: String::new(),
             http_client: reqwest::Client::new(),
+            guarded_peer_http_client: reqwest::Client::new(),
             outgoing_http_scheme: "http".to_string(),
             outgoing_grpc_tls: None,
             metrics_runtime: std::sync::RwLock::new(

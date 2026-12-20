@@ -127,6 +127,7 @@ fn build_test_state(
         current_master_url: tokio::sync::RwLock::new(String::new()),
         self_url: String::new(),
         http_client: reqwest::Client::new(),
+        guarded_peer_http_client: reqwest::Client::new(),
         outgoing_http_scheme: "http".to_string(),
         outgoing_grpc_tls: None,
         metrics_runtime: std::sync::RwLock::new(

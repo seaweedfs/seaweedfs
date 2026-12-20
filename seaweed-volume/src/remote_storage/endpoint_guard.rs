@@ -468,6 +468,30 @@ pub fn guarded_http_client(endpoint: &str) -> SharedHttpClient {
     })
 }
 
+/// Resolver for uploads to peer volume servers: only addresses the replica deny
+/// list accepts (private peers allowed) are dialed.
+pub struct GuardedPeerResolver;
+
+impl reqwest::dns::Resolve for GuardedPeerResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addrs = guarded_lookup(name.as_str(), name.as_str(), true).await?;
+            let addrs: reqwest::dns::Addrs =
+                Box::new(addrs.into_iter().map(|ip| std::net::SocketAddr::new(ip, 0)));
+            Ok(addrs)
+        })
+    }
+}
+
+/// Whether a redirect of a replica upload names a blocked address outright,
+/// which the client dials without asking [`GuardedPeerResolver`].
+pub fn check_peer_redirect(url: &reqwest::Url) -> Result<(), String> {
+    match url.host_str().and_then(literal_ip) {
+        Some(ip) => check_blocked_ip_policy(url.as_str(), ip, true),
+        None => Ok(()),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct GuardedResolver {
     endpoint: String,
@@ -566,6 +590,21 @@ mod tests {
         };
         assert!(refused(&[ip("10.0.0.1"), ip("127.0.0.1")]).contains("private"));
         assert!(refused(&[]).contains("no addresses"));
+    }
+
+    #[test]
+    fn peer_redirect_refuses_blocked_literals() {
+        let check = |url: &str| check_peer_redirect(&url.parse().unwrap());
+        for url in [
+            "http://127.0.0.1:80/",
+            "http://[::1]/",
+            "http://169.254.169.254/",
+        ] {
+            assert!(check(url).is_err(), "{url}");
+        }
+        for url in ["http://10.0.0.1:8080/", "http://volume-2:8080/"] {
+            assert!(check(url).is_ok(), "{url}");
+        }
     }
 
     #[test]

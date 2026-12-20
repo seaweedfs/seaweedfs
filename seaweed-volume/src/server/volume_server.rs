@@ -107,6 +107,9 @@ pub struct VolumeServerState {
     pub self_url: String,
     /// HTTP client for proxy requests and master lookups.
     pub http_client: reqwest::Client,
+    /// `http_client` for caller-supplied replica targets: it refuses to connect
+    /// to a blocked address. Mirrors Go's `newGuardedPeerHTTPClient`.
+    pub guarded_peer_http_client: reqwest::Client,
     /// Scheme used for outgoing master and peer HTTP requests ("http" or "https").
     pub outgoing_http_scheme: String,
     /// Optional client TLS material for outgoing gRPC connections.
