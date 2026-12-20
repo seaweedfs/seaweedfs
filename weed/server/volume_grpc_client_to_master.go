@@ -490,7 +490,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 	// since a gRPC stream allows only one sender at a time.
 	resendChan := make(chan struct{}, 1)
 
-	var registered atomic.Bool
+	var registered, redirected atomic.Bool
 	recvDone := make(chan struct{})
 	defer func() {
 		cancel(nil)
@@ -527,6 +527,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 				// reconnects.
 				leader := pb.ServerAddress(in.GetLeader())
 				if !masterAddress.Equals(leader) {
+					redirected.Store(true)
 					glog.V(0).Infof("Volume Server found a new master newLeader: %v instead of %v", leader, masterAddress)
 					// A follower that has not seen the election yet can still
 					// name the master just left for silence; the loop asks
@@ -624,7 +625,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 			// A master that named another leader can win the election next, and
 			// must not register the server from a heartbeat without its id or
 			// gRPC port.
-			if !registered.Load() {
+			if !registered.Load() || redirected.Load() {
 				return nil
 			}
 			return stream.Send(&master_pb.Heartbeat{

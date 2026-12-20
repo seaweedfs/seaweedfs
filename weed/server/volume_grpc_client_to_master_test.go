@@ -88,6 +88,7 @@ type fakeHeartbeatMaster struct {
 	master_pb.UnimplementedSeaweedServer
 	leader     string        // set on a follower
 	release    chan struct{} // a follower waits on it before answering
+	leads      chan struct{} // a follower leads until it is closed
 	heartbeats chan *master_pb.Heartbeat
 }
 
@@ -101,7 +102,15 @@ func (m *fakeHeartbeatMaster) SendHeartbeat(stream master_pb.Seaweed_SendHeartbe
 		if m.heartbeats != nil {
 			m.heartbeats <- hb
 		}
-		if m.leader != "" {
+		leading := m.leader == ""
+		if m.leads != nil {
+			select {
+			case <-m.leads:
+			default:
+				leading = true
+			}
+		}
+		if !leading {
 			if m.release != nil {
 				<-m.release
 			}
@@ -1341,6 +1350,56 @@ func (b *stuckBackend) GetStat() (int64, time.Time, error) {
 	return b.BackendStorageFile.GetStat()
 }
 
+// holdVolume adds a volume to vs whose .dat can be made to hold a heartbeat.
+func holdVolume(t *testing.T, vs *VolumeServer) *stuckBackend {
+	t.Helper()
+	const vid = needle.VolumeId(7)
+	if err := vs.store.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
+		t.Fatal(err)
+	}
+	<-vs.store.NewVolumesChan
+	volume := vs.store.GetVolume(vid)
+	disk := &stuckBackend{
+		BackendStorageFile: volume.DataBackend,
+		entered:            make(chan struct{}, 1),
+		release:            make(chan struct{}),
+	}
+	volume.DataBackend = disk
+	return disk
+}
+
+// holdHeartbeat waits for the first heartbeat, and then for one held by disk.
+func holdHeartbeat(t *testing.T, master *fakeHeartbeatMaster, disk *stuckBackend) {
+	t.Helper()
+	select {
+	case <-master.heartbeats:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no first heartbeat")
+	}
+	disk.stuck.Store(true)
+	select {
+	case <-disk.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no heartbeat waits on the stuck volume")
+	}
+}
+
+// keepalivesWithin returns the heartbeats with only the server's address that
+// master receives within d.
+func keepalivesWithin(master *fakeHeartbeatMaster, d time.Duration) (keepalives []*master_pb.Heartbeat) {
+	end := time.After(d)
+	for {
+		select {
+		case hb := <-master.heartbeats:
+			if hb.Ip != "" && len(hb.MaxVolumeCounts) == 0 {
+				keepalives = append(keepalives, hb)
+			}
+		case <-end:
+			return keepalives
+		}
+	}
+}
+
 // A stuck volume keeps the server known to the master that registered it, and
 // only to that one: a follower that named the leader can win the election next,
 // and would register the server from a heartbeat without its id or gRPC port.
@@ -1359,32 +1418,10 @@ func TestStuckVolumeKeepsHeartbeatAliveOnlyWhereRegistered(t *testing.T) {
 			t.Cleanup(answer)
 
 			vs := newHeartbeatTestVolumeServer(t)
-			const vid = needle.VolumeId(7)
-			if err := vs.store.AddVolume(vid, "", storage.NeedleMapInMemory, "000", "", 0, needle.GetCurrentVersion(), 0, types.HardDriveType, 0); err != nil {
-				t.Fatal(err)
-			}
-			<-vs.store.NewVolumesChan
-			volume := vs.store.GetVolume(vid)
-			disk := &stuckBackend{
-				BackendStorageFile: volume.DataBackend,
-				entered:            make(chan struct{}, 1),
-				release:            make(chan struct{}),
-			}
-			volume.DataBackend = disk
+			disk := holdVolume(t, vs)
 			startHeartbeatWithPulse(t, vs, address, pulse)
 			defer close(disk.release)
-
-			select {
-			case <-master.heartbeats:
-			case <-time.After(5 * time.Second):
-				t.Fatal("no first heartbeat")
-			}
-			disk.stuck.Store(true)
-			select {
-			case <-disk.entered:
-			case <-time.After(5 * time.Second):
-				t.Fatal("no heartbeat waits on the stuck volume")
-			}
+			holdHeartbeat(t, master, disk)
 			answer()
 			answeredBy := address
 			if named != "" {
@@ -1392,21 +1429,38 @@ func TestStuckVolumeKeepsHeartbeatAliveOnlyWhereRegistered(t *testing.T) {
 			}
 			waitForCurrentMaster(t, vs, answeredBy)
 
-			held := time.After(4 * pulse)
-			keepalives := 0
-			for waiting := true; waiting; {
-				select {
-				case hb := <-master.heartbeats:
-					if hb.Ip != "" && len(hb.MaxVolumeCounts) == 0 {
-						keepalives++
-					}
-				case <-held:
-					waiting = false
-				}
-			}
+			keepalives := len(keepalivesWithin(master, 4*pulse))
 			if registered := named == ""; (keepalives > 0) != registered {
 				t.Fatalf("%d keepalives while the volume was stuck, registered %v", keepalives, registered)
 			}
 		})
+	}
+}
+
+// A master that registered the server and then names another leader is left
+// only once the held heartbeat ends, and gets no more keepalives until then.
+func TestStuckVolumeSendsNoKeepaliveAfterARedirect(t *testing.T) {
+	const pulse = 300 * time.Millisecond
+	const leader = pb.ServerAddress("leader.example.com:9333.19333")
+	master := &fakeHeartbeatMaster{
+		leader:     string(leader),
+		leads:      make(chan struct{}),
+		heartbeats: make(chan *master_pb.Heartbeat, 256),
+	}
+	address := startFakeMasterServerForLeaderLookup(t, master)
+	vs := newHeartbeatTestVolumeServer(t)
+	// the limit the master names, so that its answer leaves the volume alone
+	vs.store.SetVolumeSizeLimit(1 << 30)
+	disk := holdVolume(t, vs)
+	startHeartbeatWithPulse(t, vs, address, pulse)
+	defer close(disk.release)
+	holdHeartbeat(t, master, disk)
+	waitForCurrentMaster(t, vs, address)
+
+	close(master.leads)
+	waitForCurrentMaster(t, vs, leader)
+	keepalivesWithin(master, pulse/2) // those sent before the redirect arrived
+	if sent := keepalivesWithin(master, 4*pulse); len(sent) > 0 {
+		t.Fatalf("%d keepalives to a master that named another leader", len(sent))
 	}
 }

@@ -1108,9 +1108,7 @@ async fn read_answers(
                 if resp.pulse_period_ms > 0 {
                     pulsed = Some(Duration::from_millis(u64::from(resp.pulse_period_ms)) * 3);
                 }
-                if resp.leader.is_empty() {
-                    registered.store(true, Ordering::Relaxed);
-                }
+                registered.store(resp.leader.is_empty(), Ordering::Relaxed);
                 Answer::Response(resp)
             }
             Ok(None) => Answer::Closed,
@@ -1376,8 +1374,8 @@ async fn off_runtime<T: Send + 'static>(
 struct KeepAlive<'a> {
     config: &'a HeartbeatConfig,
     tx: &'a tokio::sync::mpsc::Sender<master_pb::Heartbeat>,
-    /// Whether the master answered without naming another leader. One that did
-    /// can win the election next, and must not register the server from a
+    /// Whether the master last answered without naming another leader. One that
+    /// did can win the election next, and must not register the server from a
     /// heartbeat without its id or gRPC port.
     registered: &'a AtomicBool,
     period: Duration,
@@ -3341,7 +3339,8 @@ mod tests {
         }
 
         fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
-            let leader = self.0.lock().unwrap().clone();
+            let named = self.0.clone();
+            let leader = named.lock().unwrap().clone();
             let (delay, gate) = (self.1, self.2.clone());
             Box::pin(async move {
                 match req.uri().path() {
@@ -3353,7 +3352,7 @@ mod tests {
                     }
                     "/master_pb.Seaweed/SendHeartbeat" => {
                         let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
-                        Ok(grpc.streaming(NameOnHeartbeat(leader, delay), req).await)
+                        Ok(grpc.streaming(NameOnHeartbeat(named, delay), req).await)
                     }
                     _ => Ok(tonic::Status::unimplemented("").into_http()),
                 }
@@ -3389,8 +3388,8 @@ mod tests {
         }
     }
 
-    /// Names the leader on a heartbeat stream after a delay.
-    struct NameOnHeartbeat(String, Duration);
+    /// Names the leader in answer to each heartbeat of a stream, after a delay.
+    struct NameOnHeartbeat(Arc<std::sync::Mutex<String>>, Duration);
 
     impl tonic::server::StreamingService<master_pb::Heartbeat> for NameOnHeartbeat {
         type Response = master_pb::HeartbeatResponse;
@@ -3402,19 +3401,23 @@ mod tests {
             &mut self,
             request: tonic::Request<tonic::Streaming<master_pb::Heartbeat>>,
         ) -> Self::Future {
-            let (leader, delay) = (self.0.clone(), self.1);
+            let (named, delay) = (self.0.clone(), self.1);
             Box::pin(async move {
                 tokio::time::sleep(delay).await;
                 let mut heartbeats = request.into_inner();
-                tokio::spawn(async move { while let Ok(Some(_)) = heartbeats.message().await {} });
-                let hint = master_pb::HeartbeatResponse {
-                    leader,
-                    ..Default::default()
-                };
-                let answers: HeartbeatAnswers = Box::pin(tokio_stream::StreamExt::chain(
-                    tokio_stream::iter(vec![Ok(hint)]),
-                    tokio_stream::pending(),
-                ));
+                let (answers, answered) = tokio::sync::mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    while let Ok(Some(_)) = heartbeats.message().await {
+                        let leader = named.lock().unwrap().clone();
+                        let _ = answers.send(Ok(master_pb::HeartbeatResponse {
+                            leader,
+                            ..Default::default()
+                        }));
+                    }
+                });
+                let answers: HeartbeatAnswers = Box::pin(
+                    tokio_stream::wrappers::UnboundedReceiverStream::new(answered),
+                );
                 Ok(tonic::Response::new(answers))
             })
         }
@@ -3759,13 +3762,19 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    // A master that named the leader gets no heartbeat it could register the
-    // server from. Mirrors Go's
-    // TestStuckVolumeKeepsHeartbeatAliveOnlyWhereRegistered.
+    // A master that named the leader, at once or after it registered the server,
+    // gets no heartbeat it could register the server from. Mirrors Go's
+    // TestStuckVolumeKeepsHeartbeatAliveOnlyWhereRegistered and
+    // TestStuckVolumeSendsNoKeepaliveAfterARedirect.
     #[tokio::test]
     async fn test_slow_pass_keeps_alive_only_where_registered() {
-        for (leader, registers) in [("", true), ("leader.example.com:9333.19333", false)] {
-            let (master, _) = start_naming_follower(leader).await;
+        let leader = "leader.example.com:9333.19333";
+        for (answered, registers) in [
+            (vec![""], true),
+            (vec![leader], false),
+            (vec!["", leader], false),
+        ] {
+            let (master, named) = start_naming_follower(answered[0]).await;
             let channel = connect_channel(&to_grpc_address(&master), None, GrpcDialOptions::long())
                 .await
                 .unwrap();
@@ -3791,6 +3800,14 @@ mod tests {
                 silenced_tx,
             )));
             assert!(matches!(answers.recv().await, Some(Answer::Response(_))));
+            for leader in &answered[1..] {
+                *named.lock().unwrap() = leader.to_string();
+                stream_tx
+                    .send(master_pb::Heartbeat::default())
+                    .await
+                    .unwrap();
+                assert!(matches!(answers.recv().await, Some(Answer::Response(_))));
+            }
 
             let (tx, mut rx) = tokio::sync::mpsc::channel(32);
             let period = Duration::from_millis(20);
@@ -3802,7 +3819,7 @@ mod tests {
                 limit: period * 100,
             };
             alive.during(tokio::time::sleep(period * 10)).await;
-            assert_eq!(rx.try_recv().is_ok(), registers, "leader {leader:?}");
+            assert_eq!(rx.try_recv().is_ok(), registers, "answered {answered:?}");
         }
     }
 
