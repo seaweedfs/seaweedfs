@@ -135,6 +135,15 @@ func newBuffer(capacity int) []*TimestampStatus {
 
 // EnflightTimestamp adds a new timestamp to the ring buffer.
 func (rb *RingBuffer) EnflightTimestamp(timestamp int64) {
+	// Only a backward seek rewinds the timestamps, and it sends the later messages again.
+	for rb.size > 0 {
+		last := (rb.head + len(rb.buffer) - 1) % len(rb.buffer)
+		if rb.buffer[last].Timestamp <= timestamp {
+			break
+		}
+		rb.head = last
+		rb.size--
+	}
 	if rb.size < len(rb.buffer) {
 		rb.size++
 	} else {
@@ -198,12 +207,6 @@ func (rb *RingBuffer) findUnacked(startPos int, timestamp int64) *TimestampStatu
 	})
 	for ; index < rb.size && at(index).Timestamp == timestamp; index++ {
 		if slot := at(index); !slot.Acked {
-			return slot
-		}
-	}
-	// A backward seek leaves the buffer out of timestamp order.
-	for i := 0; i < rb.size; i++ {
-		if slot := at(i); !slot.Acked && slot.Timestamp == timestamp {
 			return slot
 		}
 	}

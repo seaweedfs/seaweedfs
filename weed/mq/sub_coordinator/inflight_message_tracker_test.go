@@ -199,24 +199,59 @@ func TestRingBufferDuplicateAndUnknownTimestamps(t *testing.T) {
 }
 
 func TestAcksAfterBackwardSeek(t *testing.T) {
-	for _, capacity := range []int{1, 2, 8} {
-		imt := NewInflightMessageTracker(capacity)
-		imt.EnflightMessage([]byte("a"), 30)
-		// a seek back resends older messages while a is still in flight
-		imt.EnflightMessage([]byte("b"), 10)
-		imt.EnflightMessage([]byte("c"), 20)
-
-		imt.AcknowledgeMessage([]byte("c"), 20)
-		imt.AcknowledgeMessage([]byte("b"), 10)
-		if got := imt.GetOldestAckedTimestamp(); got != 0 {
-			t.Fatalf("capacity %d: watermark = %d before the first message was acked, want 0", capacity, got)
-		}
-		imt.AcknowledgeMessage([]byte("a"), 30)
-		if got := imt.GetOldestAckedTimestamp(); got != 30 {
-			t.Fatalf("capacity %d: watermark = %d, want 30", capacity, got)
-		}
-		if size := imt.timestamps.size; size != 0 {
-			t.Fatalf("capacity %d: size = %d after every ack, want 0", capacity, size)
+	type step struct {
+		send      bool
+		key       string
+		ts        int64
+		watermark int64
+	}
+	for name, steps := range map[string][]step{
+		"the watermark follows the messages sent again": {
+			{true, "a", 30, 0},
+			{true, "b", 10, 0},
+			{false, "a", 30, 0}, // 10 is not acked and 20 is not sent yet
+			{false, "b", 10, 10},
+			{true, "c", 20, 10},
+			{true, "a", 30, 10},
+			{false, "a", 30, 10},
+			{false, "c", 20, 30},
+		},
+		"a message from before the seek target still holds the watermark": {
+			{true, "x", 5, 0},
+			{true, "a", 30, 0},
+			{true, "b", 10, 0},
+			{false, "b", 10, 0},
+			{false, "x", 5, 10},
+		},
+		"one ack is enough for a message sent twice": {
+			{true, "a", 10, 0},
+			{true, "b", 5, 0},
+			{true, "a", 10, 0},
+			{false, "a", 10, 0},
+			{false, "b", 5, 10},
+		},
+		"the watermark does not go back": {
+			{true, "a", 30, 0},
+			{false, "a", 30, 30},
+			{true, "b", 10, 30},
+			{false, "b", 10, 30},
+		},
+	} {
+		for _, capacity := range []int{1, 2, 3, 8} {
+			imt := NewInflightMessageTracker(capacity)
+			for i, s := range steps {
+				if s.send {
+					imt.EnflightMessage([]byte(s.key), s.ts)
+				} else {
+					imt.AcknowledgeMessage([]byte(s.key), s.ts)
+				}
+				if got := imt.GetOldestAckedTimestamp(); got != s.watermark {
+					t.Fatalf("%s: capacity %d step %d: watermark = %d, want %d", name, capacity, i, got, s.watermark)
+				}
+			}
+			if size := imt.timestamps.size; size != 0 {
+				t.Fatalf("%s: capacity %d: size = %d after every ack, want 0", name, capacity, size)
+			}
 		}
 	}
 }
