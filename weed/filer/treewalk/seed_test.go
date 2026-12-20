@@ -384,6 +384,18 @@ func TestSeedLeavesOutADirectoryAFileReplaced(t *testing.T) {
 		f.Rename("/r/e", "/o/e")
 		f.Put("/r/e", 5, 1)
 	}
+	// a mount saves a directory's times after it removes an entry of it
+	emptied := func(f *treewalktest.Filer) {
+		f.Remove("/r/e/a")
+		f.CreateEntry(context.Background(), &filer_pb.CreateEntryRequest{Directory: "/r", Entry: &filer_pb.Entry{
+			Name: "e", IsDirectory: true, Attributes: &filer_pb.FuseAttributes{Mtime: 1},
+		}})
+		f.Remove("/r/e")
+	}
+	touched := func(f *treewalktest.Filer) {
+		emptied(f)
+		f.Put("/r/e", 5, 1)
+	}
 	// made a directory again, its entries are counted from their events
 	again := func(f *treewalktest.Filer) {
 		remove(f)
@@ -403,6 +415,9 @@ func TestSeedLeavesOutADirectoryAFileReplaced(t *testing.T) {
 		{"removed after the snapshot", remove, true},
 		{"renamed before the snapshot", rename, false},
 		{"renamed after the snapshot", rename, true},
+		{"touched and removed before the snapshot", touched, false},
+		{"touched and removed after the snapshot", touched, true},
+		{"touched and removed after the snapshot, with no file", emptied, true},
 		{"made again, before the snapshot", again, false},
 		{"made again, after the snapshot", again, true},
 	} {

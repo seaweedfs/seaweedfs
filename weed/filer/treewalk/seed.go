@@ -563,7 +563,9 @@ func (r *seedRun[V]) applySide(dir util.FullPath, name string, tsNs int64, from,
 		}
 		p.values[name] = toValue
 		r.seed.Change(dir, name, counted, toValue)
-		if to != nil && to.IsDirectory {
+		// an update of a directory, as of its times, does not make it one: the
+		// page may have been read after it went away
+		if to != nil && to.IsDirectory && (from == nil || !from.IsDirectory) {
 			if p.made == nil {
 				p.made = make(map[string]bool)
 			}
