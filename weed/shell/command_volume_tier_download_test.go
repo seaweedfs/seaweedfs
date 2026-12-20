@@ -2,6 +2,7 @@ package shell
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -427,4 +429,38 @@ func TestTierDownloadReportsSourceRestoreFailure(t *testing.T) {
 		t.Fatalf("tier download should report the failed source restore, got %v", err)
 	}
 	c.assertAllLocal(t)
+}
+
+type remountTestServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	unmountErr, mountErr error
+	mounted              bool
+}
+
+func (s *remountTestServer) VolumeUnmount(context.Context, *volume_server_pb.VolumeUnmountRequest) (*volume_server_pb.VolumeUnmountResponse, error) {
+	s.mounted = false
+	return &volume_server_pb.VolumeUnmountResponse{}, s.unmountErr
+}
+
+func (s *remountTestServer) VolumeMount(context.Context, *volume_server_pb.VolumeMountRequest) (*volume_server_pb.VolumeMountResponse, error) {
+	s.mounted = s.mountErr == nil
+	return &volume_server_pb.VolumeMountResponse{}, s.mountErr
+}
+
+func TestRemountVolumeDoesNotLeaveItUnmountedSilently(t *testing.T) {
+	remount := func(server *remountTestServer) error {
+		node := startConfigureReplicationTestVolumeServer(t, server, 7)
+		env, _ := configureReplicationTestEnv(node)
+		return operation.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(node), env.option.GrpcDialOption, func(client volume_server_pb.VolumeServerClient) error {
+			return remountVolume(client, 7)
+		})
+	}
+
+	lostReply := &remountTestServer{unmountErr: errors.New("reply lost")}
+	if err := remount(lostReply); err == nil || !lostReply.mounted {
+		t.Errorf("unmount reply lost: err %v, mounted %v", err, lostReply.mounted)
+	}
+	if err := remount(&remountTestServer{mountErr: errors.New("disk error")}); err == nil || !strings.Contains(err.Error(), "volume.mount") {
+		t.Errorf("mount failed: want the recovery command, got %v", err)
+	}
 }
