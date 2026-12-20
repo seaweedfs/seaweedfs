@@ -92,10 +92,10 @@ func TestGetOldestAckedTimestampConcurrent(t *testing.T) {
 func TestRingBufferZeroCapacityDoesNotPanic(t *testing.T) {
 	for _, cap := range []int{0, -5} {
 		rb := NewRingBuffer(cap)
-		rb.EnflightTimestamp(10)
-		rb.EnflightTimestamp(20)
-		rb.AckTimestamp(10)
-		rb.AckTimestamp(20)
+		rb.EnflightTimestamp("k", 10)
+		rb.EnflightTimestamp("k", 20)
+		rb.AckTimestamp("k", 10)
+		rb.AckTimestamp("k", 20)
 		if got := rb.OldestAckedTimestamp(); got != 20 {
 			t.Fatalf("NewRingBuffer(%d): OldestAckedTimestamp() = %d, want 20", cap, got)
 		}
@@ -108,13 +108,13 @@ func TestRingBufferZeroCapacityDoesNotPanic(t *testing.T) {
 func TestRingBufferDuplicateAndUnknownTimestamps(t *testing.T) {
 	t.Run("duplicate timestamps drained consecutively", func(t *testing.T) {
 		rb := NewRingBuffer(4)
-		rb.EnflightTimestamp(100)
-		rb.EnflightTimestamp(100)
-		rb.AckTimestamp(100)
+		rb.EnflightTimestamp("k", 100)
+		rb.EnflightTimestamp("k", 100)
+		rb.AckTimestamp("k", 100)
 		if rb.size != 1 {
 			t.Fatalf("size after first ack = %d, want 1", rb.size)
 		}
-		rb.AckTimestamp(100)
+		rb.AckTimestamp("k", 100)
 		if rb.size != 0 {
 			t.Fatalf("size after second ack = %d, want 0", rb.size)
 		}
@@ -125,19 +125,19 @@ func TestRingBufferDuplicateAndUnknownTimestamps(t *testing.T) {
 
 	t.Run("out-of-order acks with duplicate timestamps", func(t *testing.T) {
 		rb := NewRingBuffer(4)
-		rb.EnflightTimestamp(50)
-		rb.EnflightTimestamp(100)
-		rb.EnflightTimestamp(100)
-		rb.EnflightTimestamp(200)
+		rb.EnflightTimestamp("k", 50)
+		rb.EnflightTimestamp("k", 100)
+		rb.EnflightTimestamp("k", 100)
+		rb.EnflightTimestamp("k", 200)
 
-		rb.AckTimestamp(100)
-		rb.AckTimestamp(100)
-		rb.AckTimestamp(200)
+		rb.AckTimestamp("k", 100)
+		rb.AckTimestamp("k", 100)
+		rb.AckTimestamp("k", 200)
 		if got := rb.OldestAckedTimestamp(); got != 0 {
 			t.Fatalf("OldestAckedTimestamp() before head ack = %d, want 0", got)
 		}
 
-		rb.AckTimestamp(50)
+		rb.AckTimestamp("k", 50)
 		if got := rb.OldestAckedTimestamp(); got != 200 {
 			t.Fatalf("OldestAckedTimestamp() after head ack = %d, want 200", got)
 		}
@@ -148,28 +148,28 @@ func TestRingBufferDuplicateAndUnknownTimestamps(t *testing.T) {
 
 	t.Run("unknown timestamps do not corrupt inflight slots", func(t *testing.T) {
 		rb := NewRingBuffer(2)
-		rb.AckTimestamp(42) // empty buffer must be a no-op
+		rb.AckTimestamp("k", 42) // empty buffer must be a no-op
 		if rb.size != 0 || rb.OldestAckedTimestamp() != 0 {
 			t.Fatalf("empty ack mutated buffer: size=%d oldest=%d", rb.size, rb.OldestAckedTimestamp())
 		}
 
-		rb.EnflightTimestamp(10)
-		rb.EnflightTimestamp(30)
-		rb.AckTimestamp(5)  // smaller than all
-		rb.AckTimestamp(20) // between existing entries
-		rb.AckTimestamp(40) // larger than all
+		rb.EnflightTimestamp("k", 10)
+		rb.EnflightTimestamp("k", 30)
+		rb.AckTimestamp("k", 5)  // smaller than all
+		rb.AckTimestamp("k", 20) // between existing entries
+		rb.AckTimestamp("k", 40) // larger than all
 		if rb.size != 2 || rb.OldestAckedTimestamp() != 0 {
 			t.Fatalf("unknown acks mutated buffer: size=%d oldest=%d", rb.size, rb.OldestAckedTimestamp())
 		}
 
-		rb.AckTimestamp(10)
+		rb.AckTimestamp("k", 10)
 		if got := rb.OldestAckedTimestamp(); got != 10 {
 			t.Fatalf("OldestAckedTimestamp() = %d, want 10", got)
 		}
 		if rb.size != 1 {
 			t.Fatalf("size = %d, want 1", rb.size)
 		}
-		rb.AckTimestamp(30)
+		rb.AckTimestamp("k", 30)
 		if got := rb.OldestAckedTimestamp(); got != 30 {
 			t.Fatalf("OldestAckedTimestamp() = %d, want 30", got)
 		}
@@ -181,8 +181,8 @@ func TestRingBufferDuplicateAndUnknownTimestamps(t *testing.T) {
 	t.Run("wrap-around resets drained ack flags", func(t *testing.T) {
 		rb := NewRingBuffer(2)
 		for i := int64(1); i <= 10; i++ {
-			rb.EnflightTimestamp(i * 10)
-			rb.AckTimestamp(i * 10)
+			rb.EnflightTimestamp("k", i*10)
+			rb.AckTimestamp("k", i*10)
 			if rb.size != 0 {
 				t.Fatalf("step %d: size = %d, want 0", i, rb.size)
 			}
@@ -272,5 +272,28 @@ func TestLateAckOfReplacedMessage(t *testing.T) {
 	imt.AcknowledgeMessage([]byte("k"), 20)
 	if got := imt.GetOldestAckedTimestamp(); got != 20 {
 		t.Fatalf("watermark = %d, want 20", got)
+	}
+}
+
+func TestAckOfAnotherMessage(t *testing.T) {
+	imt := NewInflightMessageTracker(4)
+	imt.EnflightMessage([]byte("a"), 10)
+
+	imt.AcknowledgeMessage([]byte("b"), 10)
+	if got := imt.GetOldestAckedTimestamp(); got != 0 {
+		t.Fatalf("watermark after an ack for another key = %d, want 0", got)
+	}
+
+	imt.EnflightMessage([]byte("b"), 10)
+	imt.AcknowledgeMessage([]byte("b"), 10)
+	if got := imt.GetOldestAckedTimestamp(); got != 0 {
+		t.Fatalf("watermark = %d while a is in flight, want 0", got)
+	}
+	imt.AcknowledgeMessage([]byte("a"), 10)
+	if got := imt.GetOldestAckedTimestamp(); got != 10 {
+		t.Fatalf("watermark = %d, want 10", got)
+	}
+	if size := imt.timestamps.size; size != 0 {
+		t.Fatalf("size = %d after every ack, want 0", size)
 	}
 }

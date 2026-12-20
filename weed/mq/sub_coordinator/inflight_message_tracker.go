@@ -30,8 +30,9 @@ func (imt *InflightMessageTracker) EnflightMessage(key []byte, tsNs int64) {
 	// fmt.Printf("EnflightMessage(%s,%d)\n", string(key), tsNs)
 	imt.mu.Lock()
 	defer imt.mu.Unlock()
-	imt.messages[string(key)] = tsNs
-	imt.timestamps.EnflightTimestamp(tsNs)
+	k := string(key)
+	imt.messages[k] = tsNs
+	imt.timestamps.EnflightTimestamp(k, tsNs)
 }
 
 // AcknowledgeMessage acknowledges the message with the key and timestamp.
@@ -39,15 +40,14 @@ func (imt *InflightMessageTracker) AcknowledgeMessage(key []byte, tsNs int64) bo
 	// fmt.Printf("AcknowledgeMessage(%s,%d)\n", string(key), tsNs)
 	imt.mu.Lock()
 	defer imt.mu.Unlock()
-	timestamp, exists := imt.messages[string(key)]
+	k := string(key)
+	// A newer message with the key may have replaced this one after its wait timed out.
+	imt.timestamps.AckTimestamp(k, tsNs)
+	timestamp, exists := imt.messages[k]
 	if !exists || timestamp != tsNs {
-		// A newer message with the key may have replaced this one after its wait timed out.
-		imt.timestamps.AckTimestamp(tsNs)
 		return false
 	}
-	delete(imt.messages, string(key))
-	// Remove the specific timestamp from the ring buffer.
-	imt.timestamps.AckTimestamp(tsNs)
+	delete(imt.messages, k)
 	imt.acked.Broadcast()
 	return true
 }
@@ -102,6 +102,7 @@ func (imt *InflightMessageTracker) Cleanup() int {
 }
 
 type TimestampStatus struct {
+	Key       string
 	Timestamp int64
 	Acked     bool
 }
@@ -134,7 +135,7 @@ func newBuffer(capacity int) []*TimestampStatus {
 }
 
 // EnflightTimestamp adds a new timestamp to the ring buffer.
-func (rb *RingBuffer) EnflightTimestamp(timestamp int64) {
+func (rb *RingBuffer) EnflightTimestamp(key string, timestamp int64) {
 	// Only a backward seek rewinds the timestamps, and it sends the later messages again.
 	for rb.size > 0 {
 		last := (rb.head + len(rb.buffer) - 1) % len(rb.buffer)
@@ -160,6 +161,7 @@ func (rb *RingBuffer) EnflightTimestamp(timestamp int64) {
 		rb.size++
 	}
 	head := rb.buffer[rb.head]
+	head.Key = key
 	head.Timestamp = timestamp
 	head.Acked = false
 	rb.head = (rb.head + 1) % len(rb.buffer)
@@ -168,15 +170,15 @@ func (rb *RingBuffer) EnflightTimestamp(timestamp int64) {
 	}
 }
 
-// AckTimestamp removes the specified timestamp from the ring buffer.
-func (rb *RingBuffer) AckTimestamp(timestamp int64) {
+// AckTimestamp removes the message with the key and timestamp from the ring buffer.
+func (rb *RingBuffer) AckTimestamp(key string, timestamp int64) {
 	if rb.size == 0 {
 		return
 	}
 	bufLen := len(rb.buffer)
 	startPos := (rb.head + bufLen - rb.size) % bufLen
 
-	slot := rb.findUnacked(startPos, timestamp)
+	slot := rb.findUnacked(startPos, key, timestamp)
 	if slot == nil {
 		return
 	}
@@ -197,8 +199,8 @@ func (rb *RingBuffer) AckTimestamp(timestamp int64) {
 	}
 }
 
-// findUnacked returns the first unacknowledged slot holding timestamp, or nil.
-func (rb *RingBuffer) findUnacked(startPos int, timestamp int64) *TimestampStatus {
+// findUnacked returns the first unacknowledged slot holding the message, or nil.
+func (rb *RingBuffer) findUnacked(startPos int, key string, timestamp int64) *TimestampStatus {
 	at := func(i int) *TimestampStatus {
 		return rb.buffer[(startPos+i)%len(rb.buffer)]
 	}
@@ -206,7 +208,7 @@ func (rb *RingBuffer) findUnacked(startPos int, timestamp int64) *TimestampStatu
 		return at(i).Timestamp >= timestamp
 	})
 	for ; index < rb.size && at(index).Timestamp == timestamp; index++ {
-		if slot := at(index); !slot.Acked {
+		if slot := at(index); !slot.Acked && slot.Key == key {
 			return slot
 		}
 	}
