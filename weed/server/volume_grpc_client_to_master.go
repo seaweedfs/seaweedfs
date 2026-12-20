@@ -633,6 +633,7 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 				Port:       port,
 				DataCenter: dataCenter,
 				Rack:       rack,
+				State:      vs.store.State.TryProto(),
 			})
 		}, collect)
 		if err != nil {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
@@ -1437,9 +1438,10 @@ func TestStuckVolumeKeepsHeartbeatAliveOnlyWhereRegistered(t *testing.T) {
 	}
 }
 
-// A master that registered the server and then names another leader is left
-// only once the held heartbeat ends, and gets no more keepalives until then.
-func TestStuckVolumeSendsNoKeepaliveAfterARedirect(t *testing.T) {
+// The master that registered the server learns of its maintenance mode while a
+// heartbeat is held. Once it names another leader it gets no more keepalives,
+// though it is left only when that heartbeat ends.
+func TestStuckVolumeKeepalivesTellTheStateUntilARedirect(t *testing.T) {
 	const pulse = 300 * time.Millisecond
 	const leader = pb.ServerAddress("leader.example.com:9333.19333")
 	master := &fakeHeartbeatMaster{
@@ -1456,6 +1458,14 @@ func TestStuckVolumeSendsNoKeepaliveAfterARedirect(t *testing.T) {
 	defer close(disk.release)
 	holdHeartbeat(t, master, disk)
 	waitForCurrentMaster(t, vs, address)
+
+	if err := vs.store.State.Update(&volume_server_pb.VolumeServerState{Maintenance: true}); err != nil {
+		t.Fatal(err)
+	}
+	kept := keepalivesWithin(master, 4*pulse)
+	if len(kept) == 0 || !kept[len(kept)-1].GetState().GetMaintenance() {
+		t.Fatalf("the keepalives %v do not tell the master of the maintenance mode", kept)
+	}
 
 	close(master.leads)
 	waitForCurrentMaster(t, vs, leader)

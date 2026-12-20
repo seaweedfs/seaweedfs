@@ -825,6 +825,7 @@ async fn do_heartbeat(
     let registered = Arc::new(AtomicBool::new(false));
     let alive = KeepAlive {
         config,
+        state,
         tx: &tx,
         registered: &registered,
         period: pulse,
@@ -993,10 +994,7 @@ async fn do_heartbeat(
 
                 // Collect current state for state-only or combined delta heartbeats.
                 // Mirrors Go's StateUpdateChan case which sends state changes immediately.
-                let current_state = Some(volume_server_pb::VolumeServerState {
-                    maintenance: state.maintenance.load(Ordering::Relaxed),
-                    version: state.state_version.load(Ordering::Relaxed),
-                });
+                let current_state = Some(server_state(state));
 
                 if !new_vols.is_empty()
                     || !del_vols.is_empty()
@@ -1368,11 +1366,19 @@ async fn off_runtime<T: Send + 'static>(
     tokio::task::spawn_blocking(move || pass(&config, &state)).await
 }
 
+fn server_state(state: &VolumeServerState) -> volume_server_pb::VolumeServerState {
+    volume_server_pb::VolumeServerState {
+        maintenance: state.maintenance.load(Ordering::Relaxed),
+        version: state.state_version.load(Ordering::Relaxed),
+    }
+}
+
 /// Keeps the server known to the master while a store pass waits on volume and
 /// disk locks: the master drops a server it has not heard from for three
 /// pulses. Mirrors Go's collectKeptAlive.
 struct KeepAlive<'a> {
     config: &'a HeartbeatConfig,
+    state: &'a VolumeServerState,
     tx: &'a tokio::sync::mpsc::Sender<master_pb::Heartbeat>,
     /// Whether the master last answered without naming another leader. One that
     /// did can win the election next, and must not register the server from a
@@ -1411,6 +1417,7 @@ impl KeepAlive<'_> {
                         port: self.config.port as u32,
                         data_center: self.config.data_center.clone(),
                         rack: self.config.rack.clone(),
+                        state: Some(server_state(self.state)),
                         ..Default::default()
                     });
                 }
@@ -3717,9 +3724,13 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let config = test_config();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
+        state.maintenance.store(true, Ordering::Relaxed);
         let period = Duration::from_millis(20);
         let alive = KeepAlive {
             config: &config,
+            state: &state,
             tx: &tx,
             registered: &AtomicBool::new(true),
             period,
@@ -3739,6 +3750,7 @@ mod tests {
             assert_eq!(heartbeat.ip, config.ip);
             assert!(heartbeat.volume_digest.is_none() && !heartbeat.has_no_volumes);
             assert!(!heartbeat.has_no_ec_shards);
+            assert!(heartbeat.state.unwrap().maintenance);
             sent += 1;
         }
         assert!((1..=5).contains(&sent), "sent {sent} in five periods");
@@ -3751,8 +3763,11 @@ mod tests {
     #[tokio::test]
     async fn test_quick_pass_sends_no_keepalive() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
         let alive = KeepAlive {
             config: &test_config(),
+            state: &state,
             tx: &tx,
             registered: &AtomicBool::new(true),
             period: Duration::from_secs(60),
@@ -3765,9 +3780,11 @@ mod tests {
     // A master that named the leader, at once or after it registered the server,
     // gets no heartbeat it could register the server from. Mirrors Go's
     // TestStuckVolumeKeepsHeartbeatAliveOnlyWhereRegistered and
-    // TestStuckVolumeSendsNoKeepaliveAfterARedirect.
+    // TestStuckVolumeKeepalivesTellTheStateUntilARedirect.
     #[tokio::test]
     async fn test_slow_pass_keeps_alive_only_where_registered() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
         let leader = "leader.example.com:9333.19333";
         for (answered, registers) in [
             (vec![""], true),
@@ -3813,6 +3830,7 @@ mod tests {
             let period = Duration::from_millis(20);
             let alive = KeepAlive {
                 config: &test_config(),
+                state: &state,
                 tx: &tx,
                 registered: &registered,
                 period,

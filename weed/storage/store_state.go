@@ -41,6 +41,17 @@ func (st *State) Proto() *volume_server_pb.VolumeServerState {
 	return st.pb
 }
 
+// TryProto returns nil while the state is being written, which can take long on
+// a slow disk.
+func (st *State) TryProto() *volume_server_pb.VolumeServerState {
+	if !st.mu.TryLock() {
+		return nil
+	}
+	defer st.mu.Unlock()
+
+	return st.pb
+}
+
 func (st *State) Load() error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
