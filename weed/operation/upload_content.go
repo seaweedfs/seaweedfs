@@ -736,8 +736,10 @@ func (uploader *Uploader) upload_content(ctx context.Context, data []byte, optio
 	// framing now holds the part's headers, then the closing boundary that
 	// follows the data.
 	head, tail := framing.Bytes()[:headLen], framing.Bytes()[headLen:]
+	gate := &bodyGate{}
+	defer gate.close()
 	newBody := func() io.Reader {
-		return io.MultiReader(bytes.NewReader(head), bytes.NewReader(data), bytes.NewReader(tail))
+		return &gatedBody{Reader: io.MultiReader(bytes.NewReader(head), bytes.NewReader(data), bytes.NewReader(tail)), gate: gate}
 	}
 
 	// bodySize is what the conn must move: originalDataSize counts bytes
@@ -1139,6 +1141,34 @@ var uploadClock = time.Now()
 // stands for no progress yet.
 func uploadClockNow() int64 {
 	return int64(time.Since(uploadClock)) + 1
+}
+
+// bodyGate stops the transport's reads of the caller's data once the upload
+// returns: Do can return while the body is still being sent, as when the
+// server answers early, and the caller may reuse its slice by then.
+type bodyGate struct {
+	sync.Mutex
+	closed bool
+}
+
+func (g *bodyGate) close() {
+	g.Lock()
+	g.closed = true
+	g.Unlock()
+}
+
+type gatedBody struct {
+	io.Reader
+	gate *bodyGate
+}
+
+func (b *gatedBody) Read(p []byte) (int, error) {
+	b.gate.Lock()
+	defer b.gate.Unlock()
+	if b.gate.closed {
+		return 0, io.ErrClosedPipe
+	}
+	return b.Reader.Read(p)
 }
 
 // watchdogBody records when the transport drains the request body: before that

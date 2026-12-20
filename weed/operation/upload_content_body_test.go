@@ -85,3 +85,42 @@ func TestUploadSendsDataWithoutCopyingIt(t *testing.T) {
 	}
 	runtime.KeepAlive(payload)
 }
+
+// earlyAnswerClient answers an upload before taking its whole body, as a server
+// that refuses a write does, and keeps the request the transport still sends.
+type earlyAnswerClient struct{ req *http.Request }
+
+func (c *earlyAnswerClient) Do(req *http.Request) (*http.Response, error) {
+	c.req = req
+	if _, err := io.CopyN(io.Discard, req.Body, 1024); err != nil {
+		return nil, err
+	}
+	return &http.Response{
+		StatusCode: http.StatusInternalServerError,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(`{"error":"refused"}`)),
+	}, nil
+}
+
+// The caller may reuse its slice once the upload returns, so nothing of it may
+// be sent after that, by the body in flight or by a copy made for a resend.
+func TestUploadStopsReadingDataOnceItReturns(t *testing.T) {
+	client := &earlyAnswerClient{}
+	_, err := newUploader(client).UploadData(context.Background(), make([]byte, 1<<20), &UploadOption{
+		UploadUrl:     "http://volume/3,01637037d6?type=replicate",
+		IsReplication: true,
+		MaxAttempts:   1,
+	})
+	if err == nil {
+		t.Fatal("upload succeeded, want the server's refusal")
+	}
+	resend, err := client.req.GetBody()
+	if err != nil {
+		t.Fatalf("get body: %v", err)
+	}
+	for name, body := range map[string]io.Reader{"in flight": client.req.Body, "resend": resend} {
+		if n, err := body.Read(make([]byte, 4096)); n != 0 || err == nil {
+			t.Errorf("%s body: read %d bytes, err %v after the upload returned, want none and an error", name, n, err)
+		}
+	}
+}
