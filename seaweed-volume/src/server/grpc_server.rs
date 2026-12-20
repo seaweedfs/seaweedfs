@@ -15565,8 +15565,8 @@ mod tests {
     #[tokio::test]
     async fn test_ping_target_with_grpc_port_suffix_is_normalised() {
         // Seed masters in pb.ServerAddress form (`host:port.grpcPort`) must
-        // match a Ping target sent in plain `host:port` form, since the gate
-        // normalises both sides through to_http_address.
+        // match a Ping target sent in plain `host:port` form, since both name
+        // the same gRPC endpoint.
         let (service, _tmp) = make_service_with_seed_masters(&["localhost:9333.19333"]);
         let result = service
             .ping(Request::new(volume_server_pb::PingRequest {
@@ -15576,6 +15576,28 @@ mod tests {
             .await;
         if let Err(err) = result {
             assert_ne!(err.code(), tonic::Code::InvalidArgument, "got {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ping_known_master_matched_by_grpc_port() {
+        let (service, _tmp) = make_service_with_seed_masters(&["localhost:9333"]);
+        *service.state.current_master_url.write().await = "127.0.0.1:9333.29333".to_string();
+        for (target, known) in [
+            ("localhost:9333", true),
+            ("localhost:9333.19333", true),
+            ("localhost:9333.22", false),
+            ("127.0.0.1:9333.29333", true),
+            ("127.0.0.1:9333.22", false),
+            ("127.0.0.1:9333", false),
+            ("localhost:abc", false),
+            ("localhost:60000", false),
+        ] {
+            assert_eq!(
+                service.state.is_known_ping_target(target, "master").await,
+                known,
+                "{target}"
+            );
         }
     }
 
