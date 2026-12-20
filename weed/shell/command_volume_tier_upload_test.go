@@ -1,12 +1,15 @@
 package shell
 
 import (
+	"context"
 	"io"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
@@ -39,7 +42,7 @@ func TestCollectVolumeTierUploadLocationsPrefersTieredReplica(t *testing.T) {
 		"n2": {Id: 1, Collection: "c", RemoteStorageName: "s3.default", RemoteStorageKey: "some-key"},
 		"n3": {Id: 1, Collection: "c"},
 	})
-	locations, _ := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard)
+	locations, _, _ := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard)
 	if len(locations) != 3 {
 		t.Fatalf("want 3 locations, got %d", len(locations))
 	}
@@ -53,7 +56,7 @@ func TestCollectVolumeTierUploadLocationsFiltersCollection(t *testing.T) {
 		"n1": {Id: 1, Collection: "c"},
 		"n2": {Id: 1, Collection: "other"},
 	})
-	if locations, _ := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard); len(locations) != 1 || locations[0].Url != "n1" {
+	if locations, _, _ := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard); len(locations) != 1 || locations[0].Url != "n1" {
 		t.Fatalf("want only n1, got %+v", locations)
 	}
 }
@@ -64,7 +67,7 @@ func TestCollectVolumeTierUploadLocationsReportsReadOnly(t *testing.T) {
 		"n1": {Id: 1, Collection: "c"},
 		"n2": {Id: 1, Collection: "c", ReadOnly: true},
 	})
-	locations, readOnly := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard)
+	locations, readOnly, _ := collectVolumeTierUploadLocations(topo, needle.VolumeId(1), "c", io.Discard)
 	if len(locations) != 2 {
 		t.Fatalf("want 2 locations, got %d", len(locations))
 	}
@@ -170,6 +173,135 @@ func TestCollectVolumeIdsForTierUpload(t *testing.T) {
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("selected %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// tierUploadVolumeServer keeps the marks of one replica the way Store does.
+type tierUploadVolumeServer struct {
+	volume_server_pb.UnimplementedVolumeServerServer
+	mu                             sync.Mutex
+	frozen, savedReadOnly, offline bool
+	copies                         int
+	markDuringUpload               bool
+	tiered                         bool
+	// what the master lists until the next heartbeat
+	listedWritable, listedFrozen bool
+}
+
+func (s *tierUploadVolumeServer) ReadVolumeFileStatus(context.Context, *volume_server_pb.ReadVolumeFileStatusRequest) (*volume_server_pb.ReadVolumeFileStatusResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info := &volume_server_pb.VolumeInfo{ReadOnly: s.savedReadOnly}
+	if s.tiered {
+		info.Files = []*volume_server_pb.RemoteFile{{Key: "object"}}
+	}
+	return &volume_server_pb.ReadVolumeFileStatusResponse{VolumeInfo: info}, nil
+}
+
+func (s *tierUploadVolumeServer) VolumeMarkReadonly(_ context.Context, req *volume_server_pb.VolumeMarkReadonlyRequest) (*volume_server_pb.VolumeMarkReadonlyResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !req.CanDelete || req.Persist {
+		s.frozen = !req.CanDelete
+	}
+	s.savedReadOnly = s.savedReadOnly || req.Persist
+	s.listedWritable, s.listedFrozen = false, true // even for a can-delete mark
+	return &volume_server_pb.VolumeMarkReadonlyResponse{}, nil
+}
+
+func (s *tierUploadVolumeServer) VolumeMarkWritable(context.Context, *volume_server_pb.VolumeMarkWritableRequest) (*volume_server_pb.VolumeMarkWritableResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.frozen, s.savedReadOnly = false, false
+	s.listedWritable, s.listedFrozen = true, false
+	return &volume_server_pb.VolumeMarkWritableResponse{}, nil
+}
+
+func (s *tierUploadVolumeServer) VolumeUnmount(context.Context, *volume_server_pb.VolumeUnmountRequest) (*volume_server_pb.VolumeUnmountResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.offline = true
+	return &volume_server_pb.VolumeUnmountResponse{}, nil
+}
+
+// VolumeMount loads a tiered volume, which accepts deletes whatever is saved.
+func (s *tierUploadVolumeServer) VolumeMount(context.Context, *volume_server_pb.VolumeMountRequest) (*volume_server_pb.VolumeMountResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.offline, s.frozen, s.listedFrozen = false, false, false
+	return &volume_server_pb.VolumeMountResponse{}, nil
+}
+
+// VolumeTierMoveDatToRemote thaws only a single copy, and only when it uploads.
+func (s *tierUploadVolumeServer) VolumeTierMoveDatToRemote(*volume_server_pb.VolumeTierMoveDatToRemoteRequest, volume_server_pb.VolumeServer_VolumeTierMoveDatToRemoteServer) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.tiered && s.copies == 1 {
+		s.frozen = false
+	}
+	s.tiered = true
+	s.savedReadOnly = s.savedReadOnly || s.markDuringUpload
+	return nil
+}
+
+func (s *tierUploadVolumeServer) VolumeCopy(*volume_server_pb.VolumeCopyRequest, volume_server_pb.VolumeServer_VolumeCopyServer) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.frozen, s.listedFrozen = false, false
+	return nil
+}
+
+func TestTierUploadLetsEveryReplicaAcceptDeletes(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		replicas      int
+		placement     uint32
+		tiered        bool
+		savedReadOnly bool
+		markedLater   bool
+	}{
+		{"two replicas", 2, 10, false, false, false},
+		{"one replica is missing", 1, 10, false, false, false},
+		{"a saved read-only mark is kept", 2, 10, false, true, false},
+		{"a read-only mark saved during the upload is kept", 2, 10, false, false, true},
+		{"a single copy", 1, 0, false, false, false},
+		{"a single copy that is already tiered", 1, 0, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var servers []*tierUploadVolumeServer
+			var nodes []*master_pb.DataNodeInfo
+			for range tc.replicas {
+				server := &tierUploadVolumeServer{frozen: tc.savedReadOnly, savedReadOnly: tc.savedReadOnly, tiered: tc.tiered, copies: 1 + int(tc.placement/10)}
+				server.markDuringUpload = tc.markedLater && len(servers) == 0
+				node := startConfigureReplicationTestVolumeServer(t, server, 7)
+				node.DiskInfos[""].VolumeInfos[0].ReplicaPlacement = tc.placement
+				servers, nodes = append(servers, server), append(nodes, node)
+			}
+			_, topology := configureReplicationTestEnv(nodes...)
+			master := &fsckIndexMaster{topology: topology}
+			master.leader = startFakeDiscoveryMaster(t, master)
+			env, cancel := discoveryEnv(master.leader, 3*time.Second)
+			defer cancel()
+
+			if err := doVolumeTierUpload(env, io.Discard, "", 7, "s3.default", false, 0); err != nil {
+				t.Fatal(err)
+			}
+			for i, server := range servers {
+				if server.frozen || server.offline {
+					t.Errorf("replica %d: refuses deletes %v, offline %v", i, server.frozen, server.offline)
+				}
+				if server.copies == 1 && server.listedWritable {
+					t.Errorf("replica %d: the master hands out a tiered volume for writes", i)
+				}
+				if server.copies > 1 && server.listedFrozen {
+					t.Errorf("replica %d: the master lists it as refusing deletes", i)
+				}
+				want := tc.savedReadOnly || server.markDuringUpload
+				if server.savedReadOnly != want {
+					t.Errorf("replica %d: saved read-only mark %v, want %v", i, server.savedReadOnly, want)
+				}
 			}
 		})
 	}

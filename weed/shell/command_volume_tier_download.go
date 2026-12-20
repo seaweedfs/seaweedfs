@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 
@@ -280,12 +281,20 @@ func freezeTierDownloadSource(grpcDialOption grpc.DialOption, vid needle.VolumeI
 	return
 }
 
+// remountVolume reloads a volume from its saved state. The mount is tried even
+// after a failed unmount, which may have been applied.
 func remountVolume(client volume_server_pb.VolumeServerClient, vid needle.VolumeId) error {
-	if _, err := client.VolumeUnmount(context.Background(), &volume_server_pb.VolumeUnmountRequest{VolumeId: uint32(vid)}); err != nil {
-		return err
+	const timeout = 5 * time.Minute // loading a large index takes a while
+	unmountCtx, cancelUnmount := context.WithTimeout(context.Background(), timeout)
+	defer cancelUnmount()
+	_, unmountErr := client.VolumeUnmount(unmountCtx, &volume_server_pb.VolumeUnmountRequest{VolumeId: uint32(vid)})
+
+	mountCtx, cancelMount := context.WithTimeout(context.Background(), timeout)
+	defer cancelMount()
+	if _, err := client.VolumeMount(mountCtx, &volume_server_pb.VolumeMountRequest{VolumeId: uint32(vid)}); err != nil {
+		return errors.Join(unmountErr, fmt.Errorf("mount volume %d: %w; if it stays unmounted, run volume.mount", vid, err))
 	}
-	_, err := client.VolumeMount(context.Background(), &volume_server_pb.VolumeMountRequest{VolumeId: uint32(vid)})
-	return err
+	return unmountErr
 }
 
 func replicateTierDownloadedVolume(grpcDialOption grpc.DialOption, writer io.Writer, vid needle.VolumeId, source pb.ServerAddress, target tierDownloadReplica) error {
