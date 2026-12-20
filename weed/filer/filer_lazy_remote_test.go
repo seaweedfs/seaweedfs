@@ -481,6 +481,54 @@ func TestMaybeLazyFetchFromRemote_KeepsEntryWrittenDuringStat(t *testing.T) {
 	assert.Equal(t, uint64(5), stored.FileSize)
 }
 
+// conflictThenStore has an entry at path for the create's lookup, and answers
+// the lookups after that with then.
+type conflictThenStore struct {
+	*stubFilerStore
+	path  util.FullPath
+	armed bool
+	then  error
+	seen  bool
+}
+
+func (s *conflictThenStore) FindEntry(ctx context.Context, p util.FullPath) (*Entry, error) {
+	if p != s.path || !s.armed {
+		return s.stubFilerStore.FindEntry(ctx, p)
+	}
+	if s.seen {
+		return nil, s.then
+	}
+	s.seen = true
+	return &Entry{FullPath: p, Attr: Attr{Mode: 0644}}, nil
+}
+
+// The import that lost to another filer's entry is no answer, even when that
+// entry cannot be read back.
+func TestMaybeLazyFetchFromRemote_LostImportIsNoAnswer(t *testing.T) {
+	const path = util.FullPath("/buckets/mybucket/file.txt")
+	storeDown := errors.New("store down")
+	for name, tc := range map[string]struct{ then, want error }{
+		"deleted again": {then: filer_pb.ErrNotFound},
+		"store fails":   {then: storeDown, want: storeDown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := &writeDuringStatClient{stubRemoteClient: stubRemoteClient{
+				statResult: &filer_pb.RemoteEntry{RemoteMtime: 1700000000, RemoteSize: 1234},
+			}}
+			f, stub := newPathStatFiler(t, "stub_lazy_lost_import", client)
+			putDirEntry(stub, "/buckets")
+			putDirEntry(stub, "/buckets/mybucket")
+			store := &conflictThenStore{stubFilerStore: stub, path: path, then: tc.then}
+			f.Store = NewFilerStoreWrapper(store)
+			client.write = func() { store.armed = true }
+
+			entry, err := f.maybeLazyFetchFromRemote(context.Background(), path)
+			assert.ErrorIs(t, err, tc.want)
+			assert.Nil(t, entry)
+		})
+	}
+}
+
 // pathStatRemoteClient stats only the objects it holds, keyed by remote path.
 type pathStatRemoteClient struct {
 	stubRemoteClient

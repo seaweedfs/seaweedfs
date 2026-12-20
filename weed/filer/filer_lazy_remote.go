@@ -147,9 +147,15 @@ func (f *Filer) maybeLazyFetchFromRemote(ctx context.Context, p util.FullPath) (
 		// newer than this import, which would replace it and drop its chunks.
 		saveErr := f.CreateEntry(persistCtx, entry, nil, true, false, nil, false, f.MaxFilenameLength)
 		if errors.Is(saveErr, filer_pb.ErrEntryAlreadyExists) {
-			if stored, findErr := f.FindEntry(persistCtx, p); findErr == nil {
-				return lazyFetchResult{entry: stored}, nil
+			stored, findErr := f.FindEntry(persistCtx, p)
+			if errors.Is(findErr, filer_pb.ErrNotFound) {
+				return lazyFetchResult{}, nil // deleted again since
 			}
+			if findErr != nil {
+				f.lazyFetchGroup.Forget(key)
+				return nil, findErr
+			}
+			return lazyFetchResult{entry: stored}, nil
 		}
 		if saveErr != nil {
 			glog.Warningf("maybeLazyFetchFromRemote: failed to persist filer entry for %s: %v", p, saveErr)
