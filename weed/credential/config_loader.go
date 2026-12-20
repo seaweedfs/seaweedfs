@@ -73,7 +73,11 @@ func NewCredentialManagerWithDefaults(explicitStore CredentialStoreTypeName) (*C
 		glog.V(0).Infof("Using explicit credential store: %s", storeName)
 	} else {
 		// Try to load from credential.toml first
-		if credConfig, err := LoadCredentialConfiguration(); err == nil && credConfig != nil {
+		credConfig, err := LoadCredentialConfiguration()
+		if err != nil {
+			return nil, fmt.Errorf("failed to load credential configuration: %w", err)
+		}
+		if credConfig != nil {
 			storeName = CredentialStoreTypeName(credConfig.Store)
 			config = credConfig.Config
 			prefix = credConfig.Prefix
