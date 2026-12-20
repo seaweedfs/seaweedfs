@@ -1038,6 +1038,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				BucketKeyEnabled:  sseKMSKey.BucketKeyEnabled,
 				IV:                sseKMSKey.IV,
 				ChunkOffset:       chunk.Offset, // Set chunk-specific offset for IV calculation
+				KeyCommitment:     sseKMSKey.KeyCommitment,
 			}
 
 			// Serialize per-chunk metadata
