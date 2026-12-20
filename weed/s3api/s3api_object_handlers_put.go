@@ -2138,10 +2138,10 @@ func (s3a *S3ApiServer) assignUploadVolume(ctx context.Context, req *filer_pb.As
 	err := s3a.withFilerClient(assignCtx, false, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := client.AssignVolume(assignCtx, req)
 		if err != nil {
-			return fmt.Errorf("assign volume: %w", err)
+			return assignVolumeError(err)
 		}
 		if err := filer_pb.AssignVolumeResponseError(resp); err != nil {
-			return fmt.Errorf("assign volume: %w", err)
+			return assignVolumeError(err)
 		}
 		assignResult = resp
 		return nil
@@ -2194,10 +2194,64 @@ func mapChunkedUploadErrorToS3Error(reqCtx context.Context, err error) s3err.Err
 		// The volumes are short of upload budget, or a stalled write used up
 		// its retries: load the client should back off from, not a fault.
 		return s3err.ErrTooManyRequest
+	case isVolumeReadRefused(err):
+		// A part copy's source volumes refused the read for load.
+		return s3err.ErrTooManyRequest
+	case isAssignOutOfCapacity(err):
+		// The master had no writable volume for the whole assign wait: writes
+		// are filling volumes faster than new ones are created. Like a volume
+		// short of upload budget, that is load to back off from.
+		return s3err.ErrTooManyRequest
 	default:
 		// A part copy's source can fail to decrypt mid-stream.
 		return MapKMSErrorToS3Error(err)
 	}
+}
+
+// errAssignOutOfCapacity marks a volume assign that failed because the
+// cluster had no writable volume to offer in time.
+var errAssignOutOfCapacity = errors.New("no writable volume in time")
+
+// assignCapacityError is an assign failure that also matches
+// errAssignOutOfCapacity, keeping the failure's own text.
+type assignCapacityError struct{ error }
+
+func (e assignCapacityError) Unwrap() []error { return []error{e.error, errAssignOutOfCapacity} }
+
+// assignVolumeError wraps the failure of one AssignVolume call, marked when
+// the cluster had no writable volume to offer in time. Only the assign's own
+// failure is judged here: an upload error it is later joined with, such as
+// the deadline of the write that led to a reassign, must not count.
+func assignVolumeError(err error) error {
+	wrapped := fmt.Errorf("assign volume: %w", err)
+	if assignOutOfCapacity(err) {
+		return assignCapacityError{wrapped}
+	}
+	return wrapped
+}
+
+// assignOutOfCapacity reports whether an assign failed for lack of a writable
+// volume: the master's own verdict (ResourceExhausted, "no writable volumes
+// ... volume growth in progress"), or the assign deadline passing while the
+// filer was still retrying it.
+func assignOutOfCapacity(err error) bool {
+	switch status.Code(err) {
+	case codes.ResourceExhausted, codes.DeadlineExceeded:
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// A filer reports its own assign failure as text in the response, so the
+	// master's verdict and the filer's deadline arrive without a type.
+	text := err.Error()
+	return strings.Contains(text, "no writable volumes") || strings.Contains(text, context.DeadlineExceeded.Error())
+}
+
+// isAssignOutOfCapacity reports whether err carries an assign that failed for
+// lack of a writable volume, as assignVolumeError marked it.
+func isAssignOutOfCapacity(err error) bool {
+	return errors.Is(err, errAssignOutOfCapacity)
 }
 
 // setObjectOwnerFromRequest sets the object owner metadata based on the bucket ownership policy.

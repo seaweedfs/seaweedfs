@@ -254,6 +254,12 @@ func openCopySource(ctx context.Context, srcUrls []string, srcJwt string, offset
 			}
 			continue
 		}
+		if srcResp.StatusCode == http.StatusTooManyRequests || srcResp.StatusCode == http.StatusServiceUnavailable {
+			// the holder is short of download budget or memory, not faulty
+			util_http.CloseResponse(srcResp)
+			errs = append(errs, fmt.Errorf("source GET %s: %s: %w", srcUrl, srcResp.Status, errCopySourceOverloaded))
+			continue
+		}
 		if srcResp.StatusCode >= 400 {
 			util_http.CloseResponse(srcResp)
 			errs = append(errs, fmt.Errorf("source GET %s: %s", srcUrl, srcResp.Status))
@@ -268,6 +274,11 @@ func openCopySource(ctx context.Context, srcUrls []string, srcJwt string, offset
 	}
 	return nil, "", errors.Join(errs...)
 }
+
+// errCopySourceOverloaded marks a source chunk no holder served when at least
+// one of them refused the read for load (429 or 503). That holder may serve
+// it on a retry, so the client is told to slow down.
+var errCopySourceOverloaded = errors.New("copy source overloaded")
 
 func shouldLogStreamError(err error) bool {
 	// io.ErrClosedPipe shows up when the HTTP transport closed pipeReader

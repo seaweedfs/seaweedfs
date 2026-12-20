@@ -459,6 +459,9 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 		if errors.Is(err, errCopySourceSSEUnsupported) {
 			return "", SSEResponseMetadata{}, s3err.ErrNotImplemented
 		}
+		if isVolumeReadRefused(err) {
+			return "", SSEResponseMetadata{}, s3err.ErrTooManyRequest
+		}
 		return "", SSEResponseMetadata{}, MapKMSErrorToS3Error(err)
 	}
 	defer srcReader.Close()

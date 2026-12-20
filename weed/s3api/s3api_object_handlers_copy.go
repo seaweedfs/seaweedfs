@@ -1285,7 +1285,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		// per-chunk part-copy needs a flat source; resolved manifests stay with the source
 		if _, err := s3a.flattenManifestChunks(r.Context(), entry); err != nil {
 			glog.Errorf("CopyObjectPartHandler: resolve source manifest chunks %s/%s: %v", srcBucket, srcObject, err)
-			s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+			s3err.WriteErrorResponse(w, r, manifestResolveErrorCode(err))
 			return
 		}
 
@@ -1367,7 +1367,7 @@ func (s3a *S3ApiServer) CopyObjectPartHandler(w http.ResponseWriter, r *http.Req
 		entry = cachedEntry
 		if _, err := s3a.flattenManifestChunks(r.Context(), entry); err != nil {
 			glog.Errorf("CopyObjectPartHandler: resolve source manifest chunks %s/%s: %v", srcBucket, srcObject, err)
-			keepAlive.writeError(s3err.ErrInternalError)
+			keepAlive.writeError(manifestResolveErrorCode(err))
 			return
 		}
 		if err := s3a.validateConditionalCopyHeaders(r, entry); err != s3err.ErrNone {
@@ -1835,10 +1835,10 @@ func (s3a *S3ApiServer) assignNewVolume(dstPath string, expectedDataSize uint64)
 			ExpectedDataSize: expectedDataSize,
 		})
 		if err != nil {
-			return fmt.Errorf("assign volume: %w", err)
+			return assignVolumeError(err)
 		}
 		if err := filer_pb.AssignVolumeResponseError(resp); err != nil {
-			return fmt.Errorf("assign volume: %w", err)
+			return assignVolumeError(err)
 		}
 		assignResult = resp
 		return nil

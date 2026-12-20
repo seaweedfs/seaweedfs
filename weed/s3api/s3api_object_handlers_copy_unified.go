@@ -90,6 +90,16 @@ func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 	if operation.IsUploadOverloaded(err) || errors.Is(err, operation.ErrUploadStalled) || errors.As(err, &copyErr) && copyErr.overloaded() {
 		return s3err.ErrTooManyRequest
 	}
+	// So is a source the volume servers refused to read for load: a streamed
+	// copy marks it itself, a buffered one (encrypted or rewritten chunks)
+	// carries the volume servers' 429 or 503.
+	if errors.Is(err, errCopySourceOverloaded) || isVolumeReadRefused(err) {
+		return s3err.ErrTooManyRequest
+	}
+	// So is a cluster with no writable volume to offer the copy in time.
+	if isAssignOutOfCapacity(err) {
+		return s3err.ErrTooManyRequest
+	}
 
 	var kmsErr *kms.KMSError
 	if errors.As(err, &kmsErr) {

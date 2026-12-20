@@ -656,7 +656,7 @@ func (s3a *S3ApiServer) prepareMultipartCompletionState(r *http.Request, input *
 			removedManifests, flattenErr := s3a.flattenManifestChunks(r.Context(), entry)
 			if flattenErr != nil {
 				glog.Errorf("completeMultipartUpload %s %s part %d resolve manifest chunks: %v", *input.Bucket, *input.UploadId, partNumber, flattenErr)
-				return nil, nil, s3err.ErrInternalError
+				return nil, nil, manifestResolveErrorCode(flattenErr)
 			}
 			supersededPartManifests = append(supersededPartManifests, removedManifests...)
 

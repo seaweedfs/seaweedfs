@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -713,11 +714,13 @@ func TestS3VersionedReadRejectsStaleCacheFill(t *testing.T) {
 
 // fakeStreamRemoteClient records the ReadFileAsStream call and serves from an
 // in-memory byte slice. The embedded nil interface panics on any other call.
+// Parallel tests may share one client: mu guards the recorded call.
 type fakeStreamRemoteClient struct {
 	remote_storage.RemoteStorageClient
 	data      []byte
 	stat      *filer_pb.RemoteEntry // what the remote reports now; defaults to matching data
 	openErr   error
+	mu        sync.Mutex
 	gotLoc    *remote_pb.RemoteStorageLocation
 	gotOffset int64
 	gotSize   int64
@@ -731,7 +734,9 @@ func (c *fakeStreamRemoteClient) StatFile(loc *remote_pb.RemoteStorageLocation) 
 }
 
 func (c *fakeStreamRemoteClient) ReadFileAsStream(ctx context.Context, loc *remote_pb.RemoteStorageLocation, offset int64, size int64) (io.ReadCloser, error) {
+	c.mu.Lock()
 	c.gotLoc, c.gotOffset, c.gotSize = loc, offset, size
+	c.mu.Unlock()
 	if c.openErr != nil {
 		return nil, c.openErr
 	}
