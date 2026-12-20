@@ -2392,46 +2392,53 @@ func (s3a *S3ApiServer) readChunkRange(ctx context.Context, fileId string, offse
 		return nil, fmt.Errorf("failed to lookup chunk %s: %w", fileId, err)
 	}
 
-	// Use the first URL (already contains complete URL with fileId). The lookup returns http:// URLs; when
-	// [https.client] is configured the volume servers only speak TLS, so take the global client's scheme.
-	chunkUrl, err := util_http.NormalizeUrl(urlStrings[0])
-	if err != nil {
-		return nil, fmt.Errorf("failed to normalize chunk URL %s: %w", fileId, err)
+	var errs []error
+	for _, urlString := range util_http.ReachableFirst(urlStrings) {
+		// The lookup returns http:// URLs; when [https.client] is configured the volume servers
+		// only speak TLS, so take the global client's scheme.
+		chunkUrl, err := util_http.NormalizeUrl(urlString)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to normalize chunk URL %s: %w", fileId, err))
+			continue
+		}
+
+		req, err := http.NewRequestWithContext(ctx, "GET", chunkUrl, nil)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to create request: %w", err))
+			continue
+		}
+
+		// Set Range header to fetch only the needed portion of the chunk
+		if !isFullChunk {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+size-1))
+		}
+
+		// minted per holder: the one before may have used up most of a token's life
+		if jwt := filer.JwtForVolumeServer(fileId); jwt != "" {
+			req.Header.Set("Authorization", security.BearerPrefix+jwt)
+		}
+
+		// Use the global HTTP client: it carries the [https.client] TLS configuration (CA and client
+		// certificate) that HTTPS volume servers require; a bare http.Client cannot reach them.
+		resp, err := util_http.DoRecordingReachability(req)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to fetch chunk: %w", err))
+			if ctx.Err() != nil {
+				// the read itself was cancelled; another holder cannot help
+				break
+			}
+			continue
+		}
+
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+			errs = append(errs, util_http.StatusError(chunkUrl, resp))
+			resp.Body.Close()
+			continue
+		}
+
+		return &rc{Reader: io.LimitReader(resp.Body, size), Closer: resp.Body}, nil
 	}
-
-	// Generate JWT for volume server authentication (uses config loaded once at startup)
-	jwt := filer.JwtForVolumeServer(fileId)
-
-	// Create request with Range header for the chunk view
-	req, err := http.NewRequestWithContext(ctx, "GET", chunkUrl, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	// Set Range header to fetch only the needed portion of the chunk
-	if !isFullChunk {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+size-1))
-	}
-
-	// Set JWT for authentication
-	if jwt != "" {
-		req.Header.Set("Authorization", security.BearerPrefix+jwt)
-	}
-
-	// Use the global HTTP client: it carries the [https.client] TLS configuration (CA and client
-	// certificate) that HTTPS volume servers require; a bare http.Client cannot reach them.
-	resp, err := util_http.GetGlobalHttpClient().Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch chunk: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		err = util_http.StatusError(chunkUrl, resp)
-		resp.Body.Close()
-		return nil, err
-	}
-
-	return &rc{Reader: io.LimitReader(resp.Body, size), Closer: resp.Body}, nil
+	return nil, errors.Join(errs...)
 }
 
 // getEncryptedStreamFromVolumes gets a raw encrypted data stream from volume

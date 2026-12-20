@@ -54,6 +54,20 @@ func recordReachable(host string) {
 	unreachable.Delete(machineOf(host))
 }
 
+// DoRecordingReachability sends a read and records whether its host answered,
+// for ReachableFirst. A read cut by its own context says nothing about the host.
+func DoRecordingReachability(req *http.Request) (*http.Response, error) {
+	resp, err := GetGlobalHttpClient().Do(req)
+	if err != nil {
+		if req.Context().Err() == nil {
+			recordUnreachable(req.URL.Host, err)
+		}
+		return nil, err
+	}
+	recordReachable(req.URL.Host)
+	return resp, nil
+}
+
 // hostDown reports whether a dial got no answer from the machine at all, unlike
 // a refused connection, which shows the machine is up.
 func hostDown(err error) bool {

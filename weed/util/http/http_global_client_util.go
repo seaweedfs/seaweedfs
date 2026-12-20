@@ -122,14 +122,10 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 	maybeAddAuth(request, jwt)
 	request.Header.Add("Accept-Encoding", "gzip")
 
-	response, err := GetGlobalHttpClient().Do(request)
+	response, err := DoRecordingReachability(request)
 	if err != nil {
-		if ctx.Err() == nil {
-			recordUnreachable(request.URL.Host, err)
-		}
 		return nil, true, err
 	}
-	recordReachable(request.URL.Host)
 	defer CloseResponse(response)
 	progress.answer()
 
@@ -434,14 +430,10 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	}
 	request_id.InjectToRequest(ctx, req)
 
-	r, err := GetGlobalHttpClient().Do(req)
+	r, err := DoRecordingReachability(req)
 	if err != nil {
-		if ctx.Err() == nil {
-			recordUnreachable(req.URL.Host, err)
-		}
 		return true, err
 	}
-	recordReachable(req.URL.Host)
 	defer CloseResponse(r)
 	progress.answer()
 	if r.StatusCode >= 400 {
@@ -918,14 +910,10 @@ func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []by
 	maybeAddAuth(req, jwt)
 	request_id.InjectToRequest(ctx, req)
 
-	r, err := GetGlobalHttpClient().Do(req)
+	r, err := DoRecordingReachability(req)
 	if err != nil {
-		if ctx.Err() == nil {
-			recordUnreachable(req.URL.Host, err)
-		}
 		return 0, true, err
 	}
-	recordReachable(req.URL.Host)
 	defer CloseResponse(r)
 	progress.answer()
 
