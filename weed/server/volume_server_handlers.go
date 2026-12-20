@@ -330,7 +330,7 @@ func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Reque
 }
 
 // trackUpload returns nil for an upload with no valid file id, which
-// PostHandler refuses.
+// PostHandler refuses. An unauthorized one, refused there too, is not tracked.
 func (vs *VolumeServer) trackUpload(r *http.Request) *storage.PendingWrite {
 	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
 	volumeId, err := needle.NewVolumeId(vid)
@@ -342,7 +342,7 @@ func (vs *VolumeServer) trackUpload(r *http.Request) *storage.PendingWrite {
 		return nil
 	}
 	v := vs.store.GetVolume(volumeId)
-	if v == nil {
+	if v == nil || !vs.guard.IsWhiteListed(security.GetActualRemoteHost(r)) || !vs.maybeCheckJwtAuthorization(r, vid, fid, true) {
 		return new(storage.PendingWrite)
 	}
 	return v.TrackPendingWrite(n)

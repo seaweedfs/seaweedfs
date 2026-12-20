@@ -219,6 +219,38 @@ func TestDeleteHandlerCancelsAnUploadStillComingIn(t *testing.T) {
 	}
 }
 
+// An upload that will be refused as unauthorized is not tracked on the volume
+// while it waits for budget.
+func TestUnauthorizedUploadIsNotTracked(t *testing.T) {
+	const fid, key = "1,01637037d6", "write-key"
+	vs := &VolumeServer{store: newTraversalTestStore(t.TempDir())}
+	t.Cleanup(vs.store.Close)
+	_, err := vs.AllocateVolume(context.Background(), &volume_server_pb.AllocateVolumeRequest{VolumeId: 1, Version: uint32(needle.GetCurrentVersion())})
+	require.NoError(t, err)
+
+	jwt := func(fid string) string {
+		return string(security.GenJwtForVolumeServer(security.SigningKey(key), 60, fid))
+	}
+	for _, tc := range []struct {
+		name      string
+		whiteList []string
+		jwt       string
+		tracked   bool
+	}{
+		{"allowed", []string{"192.0.2.1"}, jwt(fid), true},
+		{"address not allowed", []string{"192.0.2.2"}, jwt(fid), false},
+		{"no token", nil, "", false},
+		{"token of another file", nil, jwt("1,02637037d6"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs.guard = security.NewGuard(tc.whiteList, key, 60, "", 0, "", "")
+			pending := vs.trackUpload(httptest.NewRequest(http.MethodPost, "/"+fid+"?jwt="+tc.jwt, nil))
+			defer pending.Untrack()
+			require.Equal(t, tc.tracked, *pending != storage.PendingWrite{})
+		})
+	}
+}
+
 // newReplicatedUploadServer returns a volume server holding vid and the number
 // of writes it has forwarded to the volume's other replica.
 func newReplicatedUploadServer(t *testing.T, vid needle.VolumeId) (*VolumeServer, *atomic.Int32) {
