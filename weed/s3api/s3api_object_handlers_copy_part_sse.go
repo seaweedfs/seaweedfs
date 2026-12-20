@@ -258,7 +258,7 @@ func (s3a *S3ApiServer) openSSEKMSSourcePlaintextReader(
 		}) {
 			return nil, fmt.Errorf("SSE-KMS source holds chunks under another SSE type")
 		}
-		decReader, err := buildMultipartSSEKMSReader(chunks, func(c *filer_pb.FileChunk) (io.ReadCloser, error) {
+		decReader, err := buildMultipartSSEKMSReader(chunks, deserializeEntrySSEKMSKey(srcEntry.Extended), func(c *filer_pb.FileChunk) (io.ReadCloser, error) {
 			return s3a.createEncryptedChunkReader(ctx, c)
 		})
 		if err != nil {
