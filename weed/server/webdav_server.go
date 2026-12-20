@@ -120,7 +120,8 @@ func (h basicAuthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.next.ServeHTTP(w, r)
 }
 
-// putOutcomeKey carries the putOutcome a PUT's WebDavFileSystem calls fill
+// putOutcomeKey carries the putOutcome the WebDavFileSystem calls of a PUT,
+// or of a COPY, fill
 type putOutcomeKey struct{}
 
 // putOutcome records whether the PUT replaced an existing entry (decided by
@@ -138,6 +139,13 @@ type putOutcome struct {
 	// bodyErr is what cut the request body short: webdav.Handler closes the
 	// file even then, and Close must not take the upload for a finished one
 	bodyErr error
+	// copying marks a COPY, whose files are written like a PUT: each is
+	// stored only at Close, and a failed read of the source is its bodyErr
+	copying bool
+	// noOverwrite is a COPY's "Overwrite: F", which binds the create at Close
+	noOverwrite bool
+	// sourceIsDir is what the COPY last found its source to be
+	sourceIsDir bool
 }
 
 // putBody records in its outcome a request body that ended early
@@ -226,14 +234,22 @@ type copyMoveGuardHandler struct {
 // lost when the rename cannot complete. The filer's rename replaces the
 // target in one transaction, so the delete is skipped here; a file vs.
 // collection clash cannot merge in place and moves the target aside, which
-// the refused rename then restores.
+// the refused rename then restores. A file COPY replaces a file at Close, so
+// the delete before a COPY only runs when either side is a collection.
 type deferredDeleteFS struct {
 	webdav.FileSystem
 	dst string
 }
 
 func (f deferredDeleteFS) RemoveAll(ctx context.Context, name string) error {
-	if strings.TrimRight(name, "/") == strings.TrimRight(f.dst, "/") {
+	if outcome, ok := ctx.Value(putOutcomeKey{}).(*putOutcome); ok && outcome.copying {
+		// name is the destination, or a path under it in a collection COPY
+		if !outcome.sourceIsDir {
+			if fi, err := f.FileSystem.Stat(ctx, name); err != nil || !fi.IsDir() {
+				return err
+			}
+		}
+	} else if strings.TrimRight(name, "/") == strings.TrimRight(f.dst, "/") {
 		return nil
 	}
 	return f.FileSystem.RemoveAll(ctx, name)
@@ -323,8 +339,8 @@ func nonEmptyDir(ctx context.Context, fs webdav.FileSystem, name string) (bool, 
 	return len(entries) > 0, err
 }
 
-// moveHandler runs an overwriting MOVE onto an existing destination against
-// deferredDeleteFS, so the target survives a refused or failed rename.
+// moveHandler runs an overwriting MOVE or COPY against deferredDeleteFS, so
+// the target survives a refused or failed one.
 func (h copyMoveGuardHandler) moveHandler(r *http.Request) http.Handler {
 	next, ok := h.next.(*webdav.Handler)
 	if !ok || r.Header.Get("Overwrite") == "F" {
@@ -332,9 +348,6 @@ func (h copyMoveGuardHandler) moveHandler(r *http.Request) http.Handler {
 	}
 	u, err := url.Parse(r.Header.Get("Destination"))
 	if err != nil || u.Host != "" && u.Host != r.Host {
-		return h.next
-	}
-	if _, err := h.fs.Stat(r.Context(), u.Path); err != nil {
 		return h.next
 	}
 	inner := *next
@@ -536,6 +549,17 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		// the source
 		if d := r.Header.Get("Depth"); r.Method == "COPY" && (d == "" || d == "0" || d == "infinity") && !h.copyRefusedByOverwrite(r) && h.cacheRemoteSource(w, r, fi) {
 			return
+		}
+		// webdav.Handler removes an existing destination before it reads
+		// the source, so a failed read would lose it: a file is copied as a
+		// PUT replaces one, and an existing file destination stays until
+		// Close commits the copy
+		if r.Method == "COPY" {
+			r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, &putOutcome{
+				copying:     true,
+				noOverwrite: r.Header.Get("Overwrite") == "F",
+			}))
+			next = h.moveHandler(r)
 		}
 	}
 	next.ServeHTTP(w, r)
@@ -798,8 +822,10 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			},
 		}
 		// a file is replaced only when Close stores its successor, so an
-		// upload cut short leaves it as it was
-		if old != nil && !old.IsDirectory && flag&(os.O_TRUNC|os.O_EXCL) == os.O_TRUNC {
+		// upload cut short leaves it as it was; a copy also creates a new
+		// file only then, so a failed one leaves nothing behind
+		outcome, _ := ctx.Value(putOutcomeKey{}).(*putOutcome)
+		if old != nil && !old.IsDirectory && flag&(os.O_TRUNC|os.O_EXCL) == os.O_TRUNC || old == nil && outcome != nil && outcome.copying {
 			return &WebDavFile{
 				fs:        fs,
 				name:      fullFilePath,
@@ -1262,19 +1288,25 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 					}
 					// as the create at open would have: the filer decides
 					// under its path lock whether this replaced a file
-					resp, err := filer_pb.CreateEntryWithResponse(ctx, client, &filer_pb.CreateEntryRequest{
+					outcome, _ := f.requestContext().Value(putOutcomeKey{}).(*putOutcome)
+					request := &filer_pb.CreateEntryRequest{
 						Directory:  dir,
 						Entry:      f.entry,
 						Signatures: []int32{f.fs.signature},
-					})
+					}
+					if outcome != nil && outcome.copying {
+						request.OExcl = outcome.noOverwrite
+						request.Condition = notLockedCondition()
+					}
+					resp, err := filer_pb.CreateEntryWithResponse(ctx, client, request)
 					if err != nil {
-						if errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+						if filer_pb.IsFilerVerdict(err) {
 							// refused before anything was stored
 							f.fs.deleteChunks(append(f.saved, manifests...))
 						}
 						return fmt.Errorf("create %s: %w", f.name, err)
 					}
-					if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok {
+					if outcome != nil {
 						// storing over this open's own placeholder replaces nothing
 						old := resp.GetMetadataEvent().GetEventNotification().GetOldEntry()
 						outcome.replaced = old != nil && !(f.created && old.GetCommitTsNs() == f.createdTsNs)
@@ -1375,7 +1407,11 @@ func (f *WebDavFile) closeCutShort(outcome *putOutcome) error {
 		cause = outcome.bodyErr
 	}
 	if f.replacing {
-		glog.Warningf("webdav: PUT %s ended after %d bytes (%v): keeping the old file", f.name, f.off, cause)
+		method := "PUT"
+		if outcome != nil && outcome.copying {
+			method = "COPY"
+		}
+		glog.Warningf("webdav: %s %s ended after %d bytes (%v): leaving the path as it was", method, f.name, f.off, cause)
 		f.fs.deleteChunks(f.saved)
 		return cause
 	}
@@ -1459,6 +1495,12 @@ func (fs *WebDavFileSystem) deleteChunks(chunks []*filer_pb.FileChunk) {
 func (f *WebDavFile) Read(p []byte) (readSize int, err error) {
 
 	glog.V(2).Infof("WebDavFileSystem.Read %v", f.name)
+	defer func() {
+		// a COPY whose source read fails is cut short like a PUT's body
+		if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok && outcome.copying && err != nil && err != io.EOF {
+			outcome.bodyErr = err
+		}
+	}()
 
 	if err = f.loadEntry(); err != nil {
 		return 0, err
@@ -1610,7 +1652,11 @@ func (f *WebDavFile) Stat() (os.FileInfo, error) {
 		// what Close stores, whether or not the file it replaces is still there
 		return toFileInfo(util.FullPath(f.name), f.entry), nil
 	}
-	return f.fs.stat(f.requestContext(), f.name)
+	fi, err := f.fs.stat(f.requestContext(), f.name)
+	if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok && err == nil {
+		outcome.sourceIsDir = fi.IsDir()
+	}
+	return fi, err
 }
 
 // the context of the request that opened the file, or a bare one for files
