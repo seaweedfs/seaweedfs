@@ -9,7 +9,10 @@ pub mod s3;
 pub mod s3_tier;
 
 pub use client_cache::get_remote_storage_client;
-pub use endpoint_guard::{guarded_tcp_connect, validate_remote_endpoint, validate_replica_target};
+pub use endpoint_guard::{
+    GuardedPeerResolver, check_peer_redirect, guarded_http_client, guarded_tcp_connect,
+    validate_remote_endpoint, validate_replica_target,
+};
 
 use crate::pb::remote_pb::{RemoteConf, RemoteStorageLocation};
 
@@ -69,15 +72,20 @@ pub trait RemoteStorageClient: Send + Sync {
     fn remote_conf(&self) -> &RemoteConf;
 }
 
-/// Create a new remote storage client from a RemoteConf.
+/// Create a new remote storage client from a RemoteConf. Unless
+/// `allow_untrusted` is set, a client with a configured endpoint refuses to
+/// connect to a blocked address. Mirrors Go's `BuildGuardedRemoteStorageClient`.
 pub fn make_remote_storage_client(
     conf: &RemoteConf,
+    allow_untrusted: bool,
 ) -> Result<Box<dyn RemoteStorageClient>, RemoteStorageError> {
     match conf.r#type.as_str() {
         // All S3-compatible backends use the same client with different credentials
         "s3" | "wasabi" | "backblaze" | "aliyun" | "tencent" | "baidu" | "filebase" | "storj"
         | "contabo" => {
             let (access_key, secret_key, endpoint, region) = extract_s3_credentials(conf);
+            let http_client =
+                (!allow_untrusted && !endpoint.is_empty()).then(|| guarded_http_client(&endpoint));
             Ok(Box::new(s3::S3RemoteStorageClient::new(
                 conf.clone(),
                 &access_key,
@@ -85,6 +93,7 @@ pub fn make_remote_storage_client(
                 &region,
                 &endpoint,
                 conf.s3_force_path_style,
+                http_client,
             )))
         }
         other => Err(RemoteStorageError::TypeNotFound(other.to_string())),
@@ -226,7 +235,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s3_compatible_endpoint(&azure), None);
-        assert!(make_remote_storage_client(&azure).is_err());
+        assert!(make_remote_storage_client(&azure, false).is_err());
     }
 
     #[test]
@@ -243,6 +252,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s3_compatible_endpoint(&gcs), None);
-        assert!(make_remote_storage_client(&gcs).is_err());
+        assert!(make_remote_storage_client(&gcs, false).is_err());
     }
 }

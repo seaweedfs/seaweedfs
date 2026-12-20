@@ -172,6 +172,13 @@ fn reject_https_downgrade(attempt: reqwest::redirect::Attempt) -> reqwest::redir
     }
 }
 
+fn reject_blocked_peer(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
+    match seaweed_volume::remote_storage::check_peer_redirect(attempt.url()) {
+        Ok(()) => reject_https_downgrade(attempt),
+        Err(e) => attempt.error(e),
+    }
+}
+
 /// A peer that never answers a SYN (silent partition) must not stall new
 /// outgoing connections; requests set their own overall bounds as needed.
 const OUTGOING_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -183,20 +190,33 @@ fn outgoing_client_builder(redirect_policy: reqwest::redirect::Policy) -> reqwes
         .connect_timeout(OUTGOING_CONNECT_TIMEOUT)
 }
 
+/// Base of the client for caller-supplied replica targets: it refuses to
+/// connect to an address the replica deny list blocks, and uses no proxy, which
+/// would resolve the target itself.
+fn guarded_peer_client_builder() -> reqwest::ClientBuilder {
+    outgoing_client_builder(reqwest::redirect::Policy::custom(reject_blocked_peer))
+        .dns_resolver(Arc::new(
+            seaweed_volume::remote_storage::GuardedPeerResolver,
+        ))
+        .no_proxy()
+}
+
 fn build_outgoing_http_client(
     config: &VolumeServerConfig,
+    guarded: bool,
 ) -> Result<(reqwest::Client, String), Box<dyn std::error::Error>> {
     let scheme = if config.https_client_enabled {
         "https"
     } else {
         "http"
     };
-    let redirect_policy = reqwest::redirect::Policy::custom(reject_https_downgrade);
+    let mut builder = if guarded {
+        guarded_peer_client_builder()
+    } else {
+        outgoing_client_builder(reqwest::redirect::Policy::custom(reject_https_downgrade))
+    };
     if !config.https_client_enabled {
-        return Ok((
-            outgoing_client_builder(redirect_policy).build()?,
-            scheme.to_string(),
-        ));
+        return Ok((builder.build()?, scheme.to_string()));
     }
 
     let ca_pem = if config.https_client_ca_file.is_empty() {
@@ -239,7 +259,6 @@ fn build_outgoing_http_client(
         }
     };
 
-    let mut builder = outgoing_client_builder(redirect_policy);
     if seaweed_common::fips::process_mode().is_fips() {
         let tls = fips_outgoing_tls_config(
             ca_pem.as_deref(),
@@ -498,7 +517,8 @@ async fn run(
     let master_urls: Vec<String> = config.masters.clone();
     let seed_master_set = VolumeServerState::build_seed_master_set(&master_urls);
     let self_url = format!("{}:{}", config.ip, config.port);
-    let (http_client, outgoing_http_scheme) = build_outgoing_http_client(&config)?;
+    let (http_client, outgoing_http_scheme) = build_outgoing_http_client(&config, false)?;
+    let (guarded_peer_http_client, _) = build_outgoing_http_client(&config, true)?;
     let outgoing_grpc_tls = load_outgoing_grpc_tls(&config)?;
 
     let security_file = config.security_file.clone();
@@ -546,6 +566,7 @@ async fn run(
         current_master_url: tokio::sync::RwLock::new(String::new()),
         self_url,
         http_client,
+        guarded_peer_http_client,
         outgoing_http_scheme,
         outgoing_grpc_tls,
         metrics_runtime: std::sync::RwLock::new(RuntimeMetricsConfig::default()),
@@ -1370,6 +1391,29 @@ mod tests {
         .expect("a stalled connect must not outlive its bound");
         assert!(sent.is_err(), "a stalled connect cannot answer");
         assert_eq!(started.elapsed(), super::OUTGOING_CONNECT_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn guarded_peer_client_refuses_a_name_resolving_to_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://localhost:{}/",
+            listener.local_addr().unwrap().port()
+        );
+        let http = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async { "ok" });
+            axum::serve(listener, app).await.unwrap();
+        });
+        let plain = super::outgoing_client_builder(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        assert!(plain.get(&url).send().await.unwrap().status().is_success());
+
+        let guarded = super::guarded_peer_client_builder().build().unwrap();
+        let err = guarded.get(&url).send().await.unwrap_err();
+        assert!(format!("{err:?}").contains("loopback"), "{err:?}");
+        http.abort();
     }
 
     #[test]

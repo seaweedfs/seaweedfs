@@ -3,7 +3,7 @@
 //! Works with AWS S3, MinIO, SeaweedFS S3, and all S3-compatible providers.
 
 use aws_sdk_s3::Client;
-use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, SharedHttpClient};
 use aws_sdk_s3::error::{DisplayErrorContext, SdkError};
 use aws_sdk_s3::primitives::ByteStream;
 
@@ -18,6 +18,7 @@ pub struct S3RemoteStorageClient {
 
 impl S3RemoteStorageClient {
     /// Create a new S3 client from credentials and endpoint configuration.
+    /// `http_client` replaces the SDK's default one.
     pub fn new(
         conf: RemoteConf,
         access_key: &str,
@@ -25,11 +26,12 @@ impl S3RemoteStorageClient {
         region: &str,
         endpoint: &str,
         force_path_style: bool,
+        http_client: Option<SharedHttpClient>,
     ) -> Self {
-        let client = Client::from_conf(
-            Self::config_builder(access_key, secret_key, region, endpoint, force_path_style)
-                .build(),
-        );
+        let mut config =
+            Self::config_builder(access_key, secret_key, region, endpoint, force_path_style);
+        config.set_http_client(http_client);
+        let client = Client::from_conf(config.build());
 
         S3RemoteStorageClient { client, conf }
     }
@@ -280,6 +282,64 @@ pub(crate) mod tests {
 
     const ACCESS_DENIED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"#;
+
+    fn s3_conf(endpoint: String) -> RemoteConf {
+        RemoteConf {
+            r#type: "s3".to_string(),
+            s3_endpoint: endpoint,
+            s3_access_key: "fixture".to_string(),
+            s3_secret_key: "fixture".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_client_refuses_a_name_resolving_to_loopback() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let served = hits.clone();
+        let http = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move || {
+                served.fetch_add(1, Ordering::SeqCst);
+                async { "payload" }
+            });
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut conf = s3_conf(format!("http://localhost:{port}"));
+        conf.s3_force_path_style = true;
+        let client = super::super::make_remote_storage_client(&conf, true).unwrap();
+        assert_eq!(
+            client.read_file(&location(), 0, 7).await.unwrap(),
+            b"payload"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let client = super::super::make_remote_storage_client(&conf, false).unwrap();
+        let err = client.read_file(&location(), 0, 7).await.unwrap_err();
+        assert!(err.to_string().contains("loopback"), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        http.abort();
+    }
+
+    #[tokio::test]
+    async fn guarded_client_refuses_an_address_spelled_by_bucket_and_endpoint() {
+        let client =
+            super::super::make_remote_storage_client(&s3_conf("http://254".to_string()), false)
+                .unwrap();
+        let mut loc = location();
+        loc.bucket = "169.254.169".to_string();
+        let err = client.read_file(&loc, 0, 7).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("targets instance metadata service 169.254.169.254"),
+            "{err}"
+        );
+    }
 
     #[tokio::test]
     async fn get_no_such_key_is_object_not_found() {
