@@ -116,12 +116,6 @@ func (vs *VolumeServer) PostHandler(w http.ResponseWriter, r *http.Request) {
 		writeJsonError(w, r, http.StatusBadRequest, ne)
 		return
 	}
-	pending, _ := ctx.Value(pendingUploadKey{}).(*storage.PendingWrite)
-	if !pending.Bind(vs.store.GetVolume(volumeId), reqNeedle) {
-		stats.VolumeServerFileWriteFailures.Inc()
-		writeJsonError(w, r, http.StatusInternalServerError, fmt.Errorf("volume %d was unmounted during the write", volumeId))
-		return
-	}
 
 	ret := operation.UploadResult{}
 	// use context.WithoutCancel to avoid context cancellation when the client connection is closed

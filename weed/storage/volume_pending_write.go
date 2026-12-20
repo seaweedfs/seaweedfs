@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -37,15 +38,27 @@ func (v *Volume) TrackPendingWrite(n *needle.Needle) *PendingWrite {
 	return w
 }
 
-// Bind ties an upload to the needle parsed from its body. It reports false when
-// v is no longer the volume the upload was tracked on: a delete reaching a
-// remounted volume could not cancel it.
-func (w *PendingWrite) Bind(v *Volume, n *needle.Needle) bool {
+type pendingWriteKey struct{}
+
+// ContextWithPendingWrite returns ctx carrying an upload tracked before its
+// body is read. A zero w stands for an upload that found no volume mounted.
+func ContextWithPendingWrite(ctx context.Context, w *PendingWrite) context.Context {
+	return context.WithValue(ctx, pendingWriteKey{}, w)
+}
+
+// BindPendingWrite ties the upload ctx carries, if any, to the needle parsed
+// from its body. It reports false when v is not the volume that was mounted
+// when the upload came in: a delete reaching v could not cancel it.
+func BindPendingWrite(ctx context.Context, v *Volume, n *needle.Needle) bool {
+	w, _ := ctx.Value(pendingWriteKey{}).(*PendingWrite)
 	if w == nil {
 		return true
 	}
 	if w.v != v {
 		return false
+	}
+	if v == nil {
+		return true
 	}
 	v.pendingWrites.Lock()
 	defer v.pendingWrites.Unlock()
@@ -54,7 +67,7 @@ func (w *PendingWrite) Bind(v *Volume, n *needle.Needle) bool {
 }
 
 func (w *PendingWrite) Untrack() {
-	if w == nil {
+	if w == nil || w.v == nil {
 		return
 	}
 	v, id := w.v, w.id

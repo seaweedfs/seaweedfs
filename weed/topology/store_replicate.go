@@ -57,6 +57,12 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 		return
 	}
 
+	if !storage.BindPendingWrite(ctx, vol, n) {
+		err = fmt.Errorf("volume %d was mounted or unmounted during the write", volumeId)
+		glog.V(0).Infoln(err)
+		return
+	}
+
 	// read fsync value
 	fsync := false
 	if r.FormValue("fsync") == "true" {

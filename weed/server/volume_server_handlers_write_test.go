@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -30,6 +31,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/stretchr/testify/require"
 )
@@ -153,14 +155,16 @@ func TestDeleteHandlerCancelsAnUploadStillComingIn(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		noBudget bool
+		unmount  bool // before the upload
 		remount  bool
 		delete   string
 		code     int
 	}{
-		{"reading the body", false, false, fid, http.StatusInternalServerError},
-		{"waiting for upload budget", true, false, fid, http.StatusInternalServerError},
-		{"volume remounted", false, true, fid, http.StatusInternalServerError},
-		{"other cookie", false, false, "1,01637037d7", http.StatusCreated},
+		{"reading the body", false, false, false, fid, http.StatusInternalServerError},
+		{"waiting for upload budget", true, false, false, fid, http.StatusInternalServerError},
+		{"volume remounted", false, false, true, fid, http.StatusInternalServerError},
+		{"volume mounted late", false, true, true, fid, http.StatusInternalServerError},
+		{"other cookie", false, false, false, "1,01637037d7", http.StatusCreated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vs := newUploadLimitVolumeServer(10, 0, 0)
@@ -175,6 +179,9 @@ func TestDeleteHandlerCancelsAnUploadStillComingIn(t *testing.T) {
 			waits := stats.VolumeServerHandlerCounter.WithLabelValues(stats.UploadLimitCond)
 			waited := testutil.ToFloat64(waits)
 
+			if tc.unmount {
+				require.NoError(t, vs.store.UnmountVolume(1))
+			}
 			body, answered := startHeldUpload(vs, fid)
 			if tc.noBudget {
 				require.Eventually(t, func() bool { return testutil.ToFloat64(waits) > waited }, 4*time.Second, time.Millisecond)
@@ -182,7 +189,9 @@ func TestDeleteHandlerCancelsAnUploadStillComingIn(t *testing.T) {
 				<-body.entered
 			}
 			if tc.remount {
-				require.NoError(t, vs.store.UnmountVolume(1))
+				if !tc.unmount {
+					require.NoError(t, vs.store.UnmountVolume(1))
+				}
 				require.NoError(t, vs.store.MountVolume(1, nil))
 			}
 			resp := httptest.NewRecorder()
@@ -210,10 +219,9 @@ func TestDeleteHandlerCancelsAnUploadStillComingIn(t *testing.T) {
 	}
 }
 
-// A write cancelled while its body came in is not forwarded: the replicas
-// would keep a needle this server refuses.
-func TestCancelledUploadIsNotForwarded(t *testing.T) {
-	vid := needle.VolumeId(849300202)
+// newReplicatedUploadServer returns a volume server holding vid and the number
+// of writes it has forwarded to the volume's other replica.
+func newReplicatedUploadServer(t *testing.T, vid needle.VolumeId) (*VolumeServer, *atomic.Int32) {
 	var forwards atomic.Int32
 	replica := newProxyTestHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		forwards.Add(1)
@@ -229,6 +237,40 @@ func TestCancelledUploadIsNotForwarded(t *testing.T) {
 	primary.Url = util.JoinHostPort(vs.store.Ip, vs.store.Port)
 	vs.guard = security.NewGuard(nil, "", 0, "", 0, "", "")
 	vs.fileSizeLimitBytes = 1 << 20
+	return vs, &forwards
+}
+
+// A volume remounted while the replicas are looked up, after the body was
+// read, does not take the write either.
+func TestUploadIsRefusedWhenRemountedDuringReplicaLookup(t *testing.T) {
+	vid := needle.VolumeId(849300203)
+	vs, forwards := newReplicatedUploadServer(t, vid)
+	n := &needle.Needle{Id: 1, Cookie: 0x1234, Data: []byte("late")}
+	n.Checksum = needle.NewCRC(n.Data)
+	pending := vs.store.GetVolume(vid).TrackPendingWrite(n)
+	defer pending.Untrack()
+
+	var remount sync.Once
+	masterFn := func(ctx context.Context) pb.ServerAddress {
+		remount.Do(func() {
+			require.NoError(t, vs.store.UnmountVolume(vid))
+			require.NoError(t, vs.store.MountVolume(vid, nil))
+		})
+		return vs.GetMaster(ctx)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/"+needle.NewFileIdFromNeedle(vid, n).String(), nil)
+	_, err := topology.ReplicatedWrite(storage.ContextWithPendingWrite(context.Background(), pending), masterFn, vs.grpcDialOption, vs.store, vid, n, r, nil, "", "")
+	require.ErrorContains(t, err, "during the write")
+	require.Zero(t, forwards.Load())
+	_, err = vs.store.ReadVolumeNeedle(vid, &needle.Needle{Id: 1}, nil, nil)
+	require.ErrorIs(t, err, storage.ErrorNotFound)
+}
+
+// A write cancelled while its body came in is not forwarded: the replicas
+// would keep a needle this server refuses.
+func TestCancelledUploadIsNotForwarded(t *testing.T) {
+	vid := needle.VolumeId(849300202)
+	vs, forwards := newReplicatedUploadServer(t, vid)
 
 	fid := needle.NewFileId(vid, 1, 0x1234).String()
 	for _, cancel := range []bool{true, false} {

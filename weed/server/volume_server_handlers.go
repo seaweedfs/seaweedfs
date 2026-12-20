@@ -316,7 +316,7 @@ func (vs *VolumeServer) handleGetRequest(w http.ResponseWriter, r *http.Request)
 func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Request) {
 	pending := vs.trackUpload(r)
 	defer pending.Untrack()
-	r = r.WithContext(context.WithValue(r.Context(), pendingUploadKey{}, pending))
+	r = r.WithContext(storage.ContextWithPendingWrite(r.Context(), pending))
 
 	charged := vs.uploadCharge(r)
 	if !vs.waitForUploadSlot(w, r, charged) {
@@ -329,11 +329,8 @@ func (vs *VolumeServer) handleUploadRequest(w http.ResponseWriter, r *http.Reque
 	vs.guard.WhiteList(vs.PostHandler)(w, r)
 }
 
-// pendingUploadKey is the request context key of the write PostHandler binds.
-type pendingUploadKey struct{}
-
-// trackUpload returns nil for an upload with no local volume or no valid file
-// id; PostHandler answers those.
+// trackUpload returns nil for an upload with no valid file id, which
+// PostHandler refuses.
 func (vs *VolumeServer) trackUpload(r *http.Request) *storage.PendingWrite {
 	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
 	volumeId, err := needle.NewVolumeId(vid)
@@ -341,9 +338,12 @@ func (vs *VolumeServer) trackUpload(r *http.Request) *storage.PendingWrite {
 		return nil
 	}
 	n := new(needle.Needle)
-	v := vs.store.GetVolume(volumeId)
-	if v == nil || n.ParsePath(fid) != nil {
+	if n.ParsePath(fid) != nil {
 		return nil
+	}
+	v := vs.store.GetVolume(volumeId)
+	if v == nil {
+		return new(storage.PendingWrite)
 	}
 	return v.TrackPendingWrite(n)
 }
