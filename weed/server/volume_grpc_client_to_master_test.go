@@ -22,6 +22,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestLookupRaftLeaderMasterDoesNotUpdateCurrentMaster(t *testing.T) {
@@ -1280,11 +1281,11 @@ func TestCollectKeptAliveSendsUntilCollected(t *testing.T) {
 	want := &master_pb.Heartbeat{Ip: "10.0.0.1"}
 	release := make(chan struct{})
 	sent := 0
-	got, err := collectKeptAlive(time.Millisecond, time.Minute, func() error {
+	got, err := collectKeptAlive(time.Millisecond, time.Minute, func() (*volume_server_pb.VolumeServerState, error) {
 		if sent++; sent == 3 {
 			close(release)
 		}
-		return nil
+		return nil, nil
 	}, func() *master_pb.Heartbeat {
 		<-release
 		return want
@@ -1300,9 +1301,9 @@ func TestCollectKeptAliveGoesSilentPastTheLimit(t *testing.T) {
 	var last time.Time
 	start := time.Now()
 	time.AfterFunc(6*limit, func() { close(release) })
-	if _, err := collectKeptAlive(time.Millisecond, limit, func() error {
+	if _, err := collectKeptAlive(time.Millisecond, limit, func() (*volume_server_pb.VolumeServerState, error) {
 		last = time.Now()
-		return nil
+		return nil, nil
 	}, func() *master_pb.Heartbeat {
 		<-release
 		return nil
@@ -1318,16 +1319,44 @@ func TestCollectKeptAliveStopsOnceTheStreamFails(t *testing.T) {
 	broken := errors.New("stream closed")
 	release := make(chan struct{})
 	sent := 0
-	_, err := collectKeptAlive(time.Millisecond, time.Minute, func() error {
+	_, err := collectKeptAlive(time.Millisecond, time.Minute, func() (*volume_server_pb.VolumeServerState, error) {
 		sent++
 		time.AfterFunc(20*time.Millisecond, func() { close(release) })
-		return broken
+		return nil, broken
 	}, func() *master_pb.Heartbeat {
 		<-release
 		return nil
 	})
 	if !errors.Is(err, broken) || sent != 1 {
 		t.Fatalf("err %v after %d keepalives", err, sent)
+	}
+}
+
+func TestCollectKeptAliveReportsNoOlderState(t *testing.T) {
+	entered := &volume_server_pb.VolumeServerState{Maintenance: true, Version: 2}
+	for _, tc := range []struct {
+		collected, want *volume_server_pb.VolumeServerState
+	}{
+		{&volume_server_pb.VolumeServerState{Version: 1}, entered},
+		{&volume_server_pb.VolumeServerState{Version: 3}, &volume_server_pb.VolumeServerState{Version: 3}},
+		{nil, nil},
+	} {
+		release := make(chan struct{})
+		sent := 0
+		got, err := collectKeptAlive(time.Millisecond, time.Minute, func() (*volume_server_pb.VolumeServerState, error) {
+			if sent++; sent == 1 {
+				return entered, nil
+			} else if sent == 2 {
+				close(release)
+			}
+			return nil, nil
+		}, func() *master_pb.Heartbeat {
+			<-release
+			return &master_pb.Heartbeat{State: tc.collected}
+		})
+		if err != nil || !proto.Equal(got.State, tc.want) {
+			t.Fatalf("collected %v, reported %v, %v, want %v", tc.collected, got.GetState(), err, tc.want)
+		}
 	}
 }
 

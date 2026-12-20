@@ -26,6 +26,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -419,8 +420,9 @@ const heartbeatCollectLimit = 2 * time.Minute
 
 // collectKeptAlive runs collect, which waits on volume and disk locks, and
 // calls keepalive every period until it returns or limit has passed: the
-// master drops a server it has not heard from for three pulses.
-func collectKeptAlive(period, limit time.Duration, keepalive func() error, collect func() *master_pb.Heartbeat) (*master_pb.Heartbeat, error) {
+// master drops a server it has not heard from for three pulses. A keepalive
+// returns the state it told, and the heartbeat carries none older.
+func collectKeptAlive(period, limit time.Duration, keepalive func() (*volume_server_pb.VolumeServerState, error), collect func() *master_pb.Heartbeat) (*master_pb.Heartbeat, error) {
 	collected := make(chan *master_pb.Heartbeat, 1)
 	go func() { collected <- collect() }()
 	ticker := time.NewTicker(period)
@@ -428,14 +430,21 @@ func collectKeptAlive(period, limit time.Duration, keepalive func() error, colle
 	expired := time.NewTimer(limit)
 	defer expired.Stop()
 	ticks := ticker.C
+	var told *volume_server_pb.VolumeServerState
 	var err error
 	for {
 		select {
 		case heartbeat := <-collected:
+			if state := heartbeat.GetState(); state != nil && told.GetVersion() > state.GetVersion() {
+				heartbeat.State = told
+			}
 			return heartbeat, err
 		case <-ticks:
-			if err = keepalive(); err != nil {
+			var state *volume_server_pb.VolumeServerState
+			if state, err = keepalive(); err != nil {
 				ticks = nil
+			} else if state != nil {
+				told = state
 			}
 		case <-expired.C:
 			glog.Warningf("heartbeat still being collected after %v, going silent until it is", limit)
@@ -621,19 +630,20 @@ func (vs *VolumeServer) doHeartbeatWithRetry(masterAddress pb.ServerAddress, grp
 	ip := vs.store.Ip
 	port := uint32(vs.store.Port)
 	sendCollected := func(collect func() *master_pb.Heartbeat) error {
-		heartbeat, err := collectKeptAlive(sleepInterval, heartbeatCollectLimit, func() error {
+		heartbeat, err := collectKeptAlive(sleepInterval, heartbeatCollectLimit, func() (*volume_server_pb.VolumeServerState, error) {
 			// A master that named another leader can win the election next, and
 			// must not register the server from a heartbeat without its id or
 			// gRPC port.
 			if !registered.Load() || redirected.Load() {
-				return nil
+				return nil, nil
 			}
-			return stream.Send(&master_pb.Heartbeat{
+			state := vs.store.State.TryProto()
+			return state, stream.Send(&master_pb.Heartbeat{
 				Ip:         ip,
 				Port:       port,
 				DataCenter: dataCenter,
 				Rack:       rack,
-				State:      vs.store.State.TryProto(),
+				State:      state,
 			})
 		}, collect)
 		if err != nil {

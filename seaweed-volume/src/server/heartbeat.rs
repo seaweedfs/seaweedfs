@@ -917,7 +917,7 @@ async fn do_heartbeat(
                             last_volumes = volume_identities(&adjusted_volumes);
                             forget_reported_ec_deletions(&mut last_ec_shards, &adjusted_hb);
                             if let Some(ended) =
-                                queue_heartbeat(&tx, adjusted_hb, &mut silenced, current_master).await
+                                queue_heartbeat(&tx, adjusted_hb, state, &mut silenced, current_master).await
                             {
                                 return ended;
                             }
@@ -941,7 +941,7 @@ async fn do_heartbeat(
                 last_volumes = volume_identities(&current_volumes);
                 forget_reported_ec_deletions(&mut last_ec_shards, &current_hb);
                 if let Some(ended) =
-                    queue_heartbeat(&tx, current_hb, &mut silenced, current_master).await
+                    queue_heartbeat(&tx, current_hb, state, &mut silenced, current_master).await
                 {
                     return ended;
                 }
@@ -952,7 +952,7 @@ async fn do_heartbeat(
                     alive.during(ec_tick_pass(config, state)).await?;
                 last_ec_shards = current_ec_shards;
                 if let Some(ended) =
-                    queue_heartbeat(&tx, current_ec_hb, &mut silenced, current_master).await
+                    queue_heartbeat(&tx, current_ec_hb, state, &mut silenced, current_master).await
                 {
                     return ended;
                 }
@@ -1016,7 +1016,7 @@ async fn do_heartbeat(
                         ..Default::default()
                     };
                     if let Some(ended) =
-                        queue_heartbeat(&tx, delta_hb, &mut silenced, current_master).await
+                        queue_heartbeat(&tx, delta_hb, state, &mut silenced, current_master).await
                     {
                         return ended;
                     }
@@ -1035,7 +1035,7 @@ async fn do_heartbeat(
                         ..Default::default()
                     };
                     if let Some(ended) =
-                        queue_heartbeat(&tx, state_hb, &mut silenced, current_master).await
+                        queue_heartbeat(&tx, state_hb, state, &mut silenced, current_master).await
                     {
                         return ended;
                     }
@@ -1125,7 +1125,8 @@ async fn read_answers(
 /// attempt ends, when it does.
 async fn queue_heartbeat(
     tx: &tokio::sync::mpsc::Sender<master_pb::Heartbeat>,
-    heartbeat: master_pb::Heartbeat,
+    mut heartbeat: master_pb::Heartbeat,
+    state: &VolumeServerState,
     silenced: &mut tokio::sync::watch::Receiver<Option<Duration>>,
     current_master: &str,
 ) -> Option<Result<Option<String>, Box<dyn std::error::Error>>> {
@@ -1144,6 +1145,10 @@ async fn queue_heartbeat(
     match (room, silent_for) {
         (_, Some(after)) => Some(Err(master_silent(current_master, after))),
         (Some(room), None) => {
+            // Read again, so as not to undo what a keepalive told meanwhile.
+            if heartbeat.state.is_some() {
+                heartbeat.state = Some(server_state(state));
+            }
             room.send(heartbeat);
             None
         }
@@ -1560,8 +1565,7 @@ fn collect_heartbeat_with_snapshot(
         build_heartbeat_with_ec_status(config, &store, deleted_ec_shards, has_no_ec_shards, true)
     };
     apply_volume_actions(state, actions);
-    // On every report, so that a master that just took the lead learns of it,
-    // and read last, so that a keepalive sent meanwhile told nothing newer.
+    // On every report, so that a master that just took the lead learns of it.
     heartbeat.state = Some(server_state(state));
     (heartbeat, volumes)
 }
@@ -3874,6 +3878,8 @@ mod tests {
     async fn test_queue_heartbeat_gives_up_on_a_silent_master() {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         tx.send(master_pb::Heartbeat::default()).await.unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
         let (silenced_tx, mut silenced) = tokio::sync::watch::channel(None);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3881,7 +3887,13 @@ mod tests {
         });
         let queued = tokio::time::timeout(
             Duration::from_secs(5),
-            queue_heartbeat(&tx, master_pb::Heartbeat::default(), &mut silenced, "m"),
+            queue_heartbeat(
+                &tx,
+                master_pb::Heartbeat::default(),
+                &state,
+                &mut silenced,
+                "m",
+            ),
         )
         .await
         .expect("queuing the heartbeat waited past the silence");
@@ -3893,13 +3905,45 @@ mod tests {
 
     // A reader that ends without finding the master silent leaves queuing to
     // the send.
+    // Mirrors Go's TestCollectKeptAliveReportsNoOlderState.
+    #[tokio::test]
+    async fn test_queue_heartbeat_sends_the_state_set_after_the_report() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let (_silenced_tx, mut silenced) = tokio::sync::watch::channel(None);
+        let report = collect_heartbeat(&test_config(), &state);
+        assert!(!report.state.as_ref().unwrap().maintenance);
+        state.maintenance.store(true, Ordering::Relaxed);
+
+        queue_heartbeat(&tx, report, &state, &mut silenced, "m").await;
+        queue_heartbeat(
+            &tx,
+            master_pb::Heartbeat::default(),
+            &state,
+            &mut silenced,
+            "m",
+        )
+        .await;
+        assert!(rx.try_recv().unwrap().state.unwrap().maintenance);
+        assert!(rx.try_recv().unwrap().state.is_none());
+    }
+
     #[tokio::test]
     async fn test_queue_heartbeat_queues_once_the_reader_is_gone() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let (silenced_tx, mut silenced) = tokio::sync::watch::channel(None);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
         drop(silenced_tx);
-        let queued =
-            queue_heartbeat(&tx, master_pb::Heartbeat::default(), &mut silenced, "m").await;
+        let queued = queue_heartbeat(
+            &tx,
+            master_pb::Heartbeat::default(),
+            &state,
+            &mut silenced,
+            "m",
+        )
+        .await;
         assert!(queued.is_none(), "queuing ended the attempt: {:?}", queued);
         assert!(rx.try_recv().is_ok(), "the heartbeat was not queued");
     }
@@ -4392,6 +4436,8 @@ mod tests {
     // master closed, whichever of the two the select sees first.
     #[tokio::test]
     async fn test_queue_heartbeat_reports_the_silence_when_the_queue_closes_with_it() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
         let (silenced_tx, mut silenced) = tokio::sync::watch::channel(None);
         silenced_tx.send(Some(Duration::from_millis(300))).unwrap();
         for _ in 0..64 {
@@ -4400,6 +4446,7 @@ mod tests {
             match queue_heartbeat(
                 &tx,
                 master_pb::Heartbeat::default(),
+                &state,
                 &mut silenced,
                 "master:9333",
             )
@@ -4419,6 +4466,8 @@ mod tests {
     // first.
     #[tokio::test]
     async fn test_queue_heartbeat_queues_nothing_once_the_silence_is_recorded() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
         let (silenced_tx, mut silenced) = tokio::sync::watch::channel(None);
         silenced_tx.send(Some(Duration::from_millis(300))).unwrap();
         for _ in 0..64 {
@@ -4426,6 +4475,7 @@ mod tests {
             match queue_heartbeat(
                 &tx,
                 master_pb::Heartbeat::default(),
+                &state,
                 &mut silenced,
                 "master:9333",
             )
@@ -4493,6 +4543,8 @@ mod tests {
             answers_tx,
             silenced_tx,
         )));
+        let temp_dir = tempfile::tempdir().unwrap();
+        let state = test_state_with_store(reporting_store(temp_dir.path().to_str().unwrap(), 0));
         let (full, _queued) = tokio::sync::mpsc::channel(1);
         full.send(master_pb::Heartbeat::default()).await.unwrap();
 
@@ -4501,6 +4553,7 @@ mod tests {
             queue_heartbeat(
                 &full,
                 master_pb::Heartbeat::default(),
+                &state,
                 &mut silenced,
                 &master,
             ),
