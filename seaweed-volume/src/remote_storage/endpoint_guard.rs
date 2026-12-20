@@ -24,10 +24,15 @@ use aws_smithy_runtime_api::client::http::{
 };
 use aws_smithy_runtime_api::client::result::ConnectorError;
 
-/// AWS/Azure/GCP IPv4 instance-metadata-service (IMDS) address. It is
-/// link-local and thus already covered by [`is_link_local`], but is named
-/// explicitly so the rejection reason is unambiguous in logs.
-const IMDS_IPV4: IpAddr = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
+/// Instance metadata service (IMDS) addresses. 169.254.169.254 is link-local
+/// and already refused, but is named so the log is unambiguous. AWS's IPv6
+/// fd00:ec2::254 is unique-local and Alibaba's 100.100.100.200 is in the CGNAT
+/// range, so the peer policy would otherwise allow them.
+const IMDS_IPS: [IpAddr; 3] = [
+    IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
+    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+];
 
 /// Hostnames that target cloud instance metadata services, blocked regardless
 /// of how they resolve because some environments alias the IMDS address under
@@ -140,7 +145,7 @@ pub fn check_blocked_ip_policy(
         },
         other => other,
     };
-    if ip == IMDS_IPV4 {
+    if IMDS_IPS.contains(&ip) {
         return Err(format!(
             "remote endpoint {:?} targets instance metadata service {}",
             endpoint, ip
@@ -604,6 +609,21 @@ mod tests {
         }
         for url in ["http://10.0.0.1:8080/", "http://volume-2:8080/"] {
             assert!(check(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn metadata_addresses_are_refused_for_peers_too() {
+        for addr in [
+            "169.254.169.254",
+            "fd00:ec2::254",
+            "100.100.100.200",
+            "::ffff:100.100.100.200",
+        ] {
+            for allow_private in [false, true] {
+                let err = check_blocked_ip_policy("h", ip(addr), allow_private).unwrap_err();
+                assert!(err.contains("metadata service"), "{addr}: {err}");
+            }
         }
     }
 
