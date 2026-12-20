@@ -589,7 +589,9 @@ func (vs *VolumeServer) FetchAndWriteNeedle(ctx context.Context, req *volume_ser
 	}
 
 	var wg sync.WaitGroup
-	var localErr error
+	// Stands until the local write returns: a panic in it still runs wg.Done,
+	// and the answer can go out before the process dies.
+	localErr := fmt.Errorf("local write needle %d size %d did not finish", req.NeedleId, req.Size)
 	replicaErrs := make([]error, len(req.Replicas))
 	wg.Add(1)
 	go func() {
@@ -607,6 +609,7 @@ func (vs *VolumeServer) FetchAndWriteNeedle(ctx context.Context, req *volume_ser
 			localErr = fmt.Errorf("local write needle %d size %d: %v", req.NeedleId, req.Size, localWriteErr)
 		} else {
 			resp.ETag = n.Etag()
+			localErr = nil
 		}
 	}()
 	if len(req.Replicas) > 0 {
