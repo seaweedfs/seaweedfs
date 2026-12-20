@@ -338,7 +338,9 @@ func (v *Volume) writeNeedle2(n *needle.Needle, checkCookie bool, fsync bool, is
 		return 0, 0, false, err
 	}
 
-	defer v.TrackPendingWrite(n).Untrack()
+	pending := v.trackVolumeWrite(n)
+	defer pending.Untrack()
+	v.noteRewrite(pending, v.checkRewrite(n, pending))
 
 	if n.Ttl == needle.EMPTY_TTL && v.Ttl != needle.EMPTY_TTL {
 		n.SetHasTtl()
@@ -386,19 +388,32 @@ func (v *Volume) appendWriteRequest(n *needle.Needle, checkCookie bool, fsync bo
 	if err := v.CheckCancelledWrite(n); err != nil {
 		return 0, 0, false, err
 	}
-	if v.isFileUnchanged(n) {
+	nv, ok := v.nm.Get(n.Id)
+	rewrite := v.rewriteFor(n, nv, ok)
+	if rewrite != nil {
+		// isFileUnchanged's rule: a needle with a TTL is always rewritten.
+		if rewrite.same && v.Ttl.String() == "" && !n.HasTtl() && !rewrite.header.HasTtl() {
+			n.DataSize = uint32(len(n.Data))
+			size = Size(n.DataSize)
+			isUnchanged = true
+			return
+		}
+	} else if v.isFileUnchanged(n) {
 		size = Size(n.DataSize)
 		isUnchanged = true
 		return
 	}
 
 	// check whether existing needle cookie matches
-	nv, ok := v.nm.Get(n.Id)
 	if ok && !nv.Offset.IsZero() {
-		existingNeedle, _, _, existingNeedleReadErr := needle.ReadNeedleHeader(v.DataBackend, v.Version(), nv.Offset.ToActualOffset())
-		if existingNeedleReadErr != nil {
-			err = fmt.Errorf("reading existing needle: %w", existingNeedleReadErr)
-			return
+		existingNeedle := rewrite.storedHeader()
+		if existingNeedle == nil {
+			var existingNeedleReadErr error
+			existingNeedle, _, _, existingNeedleReadErr = needle.ReadNeedleHeader(v.DataBackend, v.Version(), nv.Offset.ToActualOffset())
+			if existingNeedleReadErr != nil {
+				err = fmt.Errorf("reading existing needle: %w", existingNeedleReadErr)
+				return
+			}
 		}
 		if existingNeedle.Id != n.Id && existingNeedle.Size != nv.Size &&
 			OffsetSize == 4 && nv.Offset.ToActualOffset() < int64(MaxPossibleVolumeSize) {

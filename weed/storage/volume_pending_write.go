@@ -20,6 +20,15 @@ type PendingWrite struct {
 	id        NeedleId
 	cookie    Cookie
 	cancelled bool
+	// rewrite is what a write that entered the volume learned, before the
+	// volume locks, about the record of its id it replaces (nil for a new id);
+	// see checkRewrite.
+	rewrite *rewriteCheck
+	// done is closed when a write that entered the volume returns (nil for an
+	// upload tracked before its body is read); earlier holds done of the writes
+	// of the same id that had entered the volume when this one did.
+	done    chan struct{}
+	earlier []chan struct{}
 }
 
 type pendingWrites struct {
@@ -33,6 +42,25 @@ func (v *Volume) TrackPendingWrite(n *needle.Needle) *PendingWrite {
 	defer v.pendingWrites.Unlock()
 	if v.pendingWrites.byId == nil {
 		v.pendingWrites.byId = make(map[NeedleId][]*PendingWrite)
+	}
+	v.pendingWrites.byId[n.Id] = append(v.pendingWrites.byId[n.Id], w)
+	return w
+}
+
+// trackVolumeWrite tracks a write as it enters the volume. Only such writes
+// are waited for by a later write of the same id: an upload tracked before its
+// body is read may itself be waiting to enter, behind this one.
+func (v *Volume) trackVolumeWrite(n *needle.Needle) *PendingWrite {
+	w := &PendingWrite{v: v, n: n, id: n.Id, cookie: n.Cookie, done: make(chan struct{})}
+	v.pendingWrites.Lock()
+	defer v.pendingWrites.Unlock()
+	if v.pendingWrites.byId == nil {
+		v.pendingWrites.byId = make(map[NeedleId][]*PendingWrite)
+	}
+	for _, x := range v.pendingWrites.byId[n.Id] {
+		if x.done != nil {
+			w.earlier = append(w.earlier, x.done)
+		}
 	}
 	v.pendingWrites.byId[n.Id] = append(v.pendingWrites.byId[n.Id], w)
 	return w
@@ -73,6 +101,9 @@ func (w *PendingWrite) Untrack() {
 	v, id := w.v, w.id
 	v.pendingWrites.Lock()
 	defer v.pendingWrites.Unlock()
+	if w.done != nil {
+		close(w.done)
+	}
 	writes := v.pendingWrites.byId[id]
 	for i, x := range writes {
 		if x == w {
