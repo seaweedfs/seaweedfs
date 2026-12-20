@@ -418,3 +418,29 @@ func TestFilerReadHedgesOnlyToFilersOnTheSameStore(t *testing.T) {
 		t.Fatalf("the filer with its own store was asked %d times, want never", n)
 	}
 }
+
+// A filer can come back at its address with another store: an old signature is
+// not relied on while the filer is asked again.
+func TestFilerStoreIsAskedAgain(t *testing.T) {
+	filer := newReadFiler(0)
+	wfs := hedgeTestWFS(t, filer)
+	address := wfs.option.FilerAddresses[0]
+	waitForStore := func(want int32) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); wfs.filerStore(address) != want; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("store %d, want %d", wfs.filerStore(address), want)
+			}
+		}
+	}
+	waitForStore(1)
+	atomic.StoreInt32(&filer.store, 2)
+	if got := wfs.filerStore(address); got != 1 {
+		t.Fatalf("store %d while the answer is fresh, want 1", got)
+	}
+	wfs.filerStores.Store(address, &knownFilerStore{signature: 1, asked: time.Now().Add(-filerStoreKnownFor)})
+	if got := wfs.filerStore(address); got != 0 {
+		t.Fatalf("an old answer was relied on: store %d", got)
+	}
+	waitForStore(2)
+}

@@ -132,12 +132,28 @@ type readAttempt[T any] struct {
 	cancel   context.CancelFunc
 }
 
+// filerStoreKnownFor is how long a filer's store signature is relied on: a
+// filer can come back at its address with another store. Tests shorten it.
+var filerStoreKnownFor = time.Minute
+
+type knownFilerStore struct {
+	signature int32 // 0 while the filer is asked
+	asked     time.Time
+}
+
 // filerStore returns the signature a filer keeps in its store, which the
 // filers sharing the store have in common, or 0 while it is not known. The
-// first call asks the filer in the background.
+// first call, and one that finds the answer too old, asks in the background.
 func (wfs *WFS) filerStore(address pb.ServerAddress) int32 {
-	if known, asked := wfs.filerStores.LoadOrStore(address, int32(0)); asked {
-		return known.(int32)
+	asking := &knownFilerStore{asked: time.Now()}
+	if found, loaded := wfs.filerStores.LoadOrStore(address, asking); loaded {
+		known := found.(*knownFilerStore)
+		if time.Since(known.asked) < filerStoreKnownFor {
+			return known.signature
+		}
+		if !wfs.filerStores.CompareAndSwap(address, known, asking) {
+			return 0
+		}
 	}
 	go func() {
 		var signature int32
@@ -147,10 +163,10 @@ func (wfs *WFS) filerStore(address pb.ServerAddress) int32 {
 			return err
 		})
 		if err != nil || signature == 0 {
-			wfs.filerStores.Delete(address) // asked again by the next slow read
+			wfs.filerStores.CompareAndDelete(address, asking) // asked again by the next slow read
 			return
 		}
-		wfs.filerStores.Store(address, signature)
+		wfs.filerStores.CompareAndSwap(address, asking, &knownFilerStore{signature: signature, asked: asking.asked})
 	}()
 	return 0
 }
