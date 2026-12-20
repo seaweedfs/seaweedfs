@@ -22,6 +22,7 @@ import (
 type recursiveFakeFiler struct {
 	*fakeBucketDeleteFiler
 	declined       bool
+	never          bool
 	recursiveCalls atomic.Int32
 	directoryCalls atomic.Int32
 	lookupCalls    atomic.Int32
@@ -47,6 +48,9 @@ func (f *recursiveFakeFiler) LookupDirectoryEntry(ctx context.Context, req *file
 
 func (f *recursiveFakeFiler) ListEntriesRecursive(req *filer_pb.ListEntriesRecursiveRequest, stream filer_pb.SeaweedFiler_ListEntriesRecursiveServer) error {
 	f.recursiveCalls.Add(1)
+	if f.never {
+		return filer_pb.RecursiveListingNeverError("not any directory")
+	}
 	if f.declined {
 		return status.Error(codes.Unimplemented, "not this store")
 	}
@@ -220,7 +224,30 @@ func TestRecursiveListingMatchesTheWalk(t *testing.T) {
 		require.Equal(t, want, got)
 		require.Equal(t, want, got2)
 		require.Equal(t, int32(1), filer.recursiveCalls.Load()-before)
+		require.Zero(t, s3a.recursiveListNotUntil.Load(), "a decline without the reason is this bucket's only")
 		s3a.recursiveListDeclined.Delete("test")
+	})
+
+	t.Run("a filer whose store can list nothing recursively is asked once per retry period, whatever the bucket", func(t *testing.T) {
+		filer.never = true
+		defer func() { filer.never = false; s3a.recursiveListNotUntil.Store(0) }()
+		s3a.recursiveListDeclined.Delete("test")
+		want, _ := listAll(t, false, "", 1000)
+		before := filer.recursiveCalls.Load()
+		got, _ := listAll(t, true, "", 1000)
+		require.Equal(t, want, got)
+		require.Equal(t, int32(1), filer.recursiveCalls.Load()-before)
+		// not the per-bucket memory: without it, still no second ask
+		s3a.recursiveListDeclined.Delete("test")
+		got2, _ := listAll(t, true, "", 1000)
+		require.Equal(t, want, got2)
+		require.Equal(t, int32(1), filer.recursiveCalls.Load()-before)
+		// not for good: once the period is over the filer is asked again,
+		// as a filer restarted on another store, or another filer, may answer
+		s3a.recursiveListNotUntil.Store(time.Now().Add(-time.Second).UnixNano())
+		got3, _ := listAll(t, true, "", 1000)
+		require.Equal(t, want, got3)
+		require.Equal(t, int32(2), filer.recursiveCalls.Load()-before)
 	})
 
 	t.Run("a deleted bucket's decline is dropped", func(t *testing.T) {

@@ -16,7 +16,7 @@ import (
 func (f *Filer) StreamListRecursiveEntries(ctx context.Context, p, startPath util.FullPath, prefix string, limit int64, eachEntryFunc ListEachEntryFunc) (lastPath util.FullPath, err error) {
 	lister, ok := f.Store.(RecursiveLister)
 	if !ok {
-		return "", ErrUnsupportedRecursiveListing
+		return "", ErrStoreCannotListRecursively
 	}
 	if p = util.FullPath(strings.TrimSuffix(string(p), "/")); p == "" {
 		p = "/"

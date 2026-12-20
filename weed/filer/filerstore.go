@@ -3,6 +3,7 @@ package filer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 
@@ -121,6 +122,13 @@ type EntryScanner interface {
 // ErrUnsupportedRecursiveListing is returned by RecursiveLister, before any
 // entry is listed, when the store cannot list below dirPath in path order.
 var ErrUnsupportedRecursiveListing = errors.New("recursive listing not supported by this filer store")
+
+// ErrStoreCannotListRecursively is the ErrUnsupportedRecursiveListing of a
+// filer whose store configuration can list no subtree recursively at all: the
+// store lacks the capability (or its SQL dialect does), or path-specific stores
+// split the namespace. It holds for the life of the filer process, unlike a
+// decline for one subtree (a remote mount, a range spanning bucket tables).
+var ErrStoreCannotListRecursively = fmt.Errorf("%w: not for any directory", ErrUnsupportedRecursiveListing)
 
 // RecursiveLister is an optional FilerStore capability: list the entries below
 // dirPath, directories included, in byte order of their full paths. Only

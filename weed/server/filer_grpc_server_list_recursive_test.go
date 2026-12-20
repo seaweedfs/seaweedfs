@@ -69,4 +69,5 @@ func TestListEntriesRecursive(t *testing.T) {
 	plain := &FilerServer{filer: newRenameTestFiler(t, store)}
 	err := plain.ListEntriesRecursive(&filer_pb.ListEntriesRecursiveRequest{Directory: "/buckets/b", Limit: 1}, &captureRecursiveStream{})
 	require.Equal(t, codes.Unimplemented, status.Code(err))
+	require.True(t, filer_pb.IsRecursiveListingNever(err), "a store without the capability says it is so for every directory")
 }

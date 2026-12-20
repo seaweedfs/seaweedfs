@@ -24,7 +24,8 @@ type RecursiveListSqlGenerator interface {
 func (store *AbstractSqlStore) ListRecursivePrefixedEntries(ctx context.Context, dirPath, startPath util.FullPath, prefix string, limit int64, eachEntryFunc filer.ListEachEntryFunc) (lastPath util.FullPath, err error) {
 	gen, ok := store.SqlGenerator.(RecursiveListSqlGenerator)
 	if !ok {
-		return "", filer.ErrUnsupportedRecursiveListing
+		// the generator is set once, when the store is initialized
+		return "", filer.ErrStoreCannotListRecursively
 	}
 	if store.SupportBucketTable && (dirPath == "/" || string(dirPath) == bucketsRoot) {
 		return "", fmt.Errorf("%w: %s spans the bucket tables", filer.ErrUnsupportedRecursiveListing, dirPath)
