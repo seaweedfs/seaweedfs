@@ -51,7 +51,7 @@ func (s3a *S3ApiServer) executeUnifiedCopyStrategy(entry *filer_pb.Entry, r *htt
 	// Execute strategy
 	switch strategy {
 	case CopyStrategyDirect:
-		chunks, err := s3a.copyChunks(entry, dstPath)
+		chunks, err := s3a.copyChunks(r.Context(), entry, dstPath)
 		return chunks, nil, err
 
 	case CopyStrategyKeyRotation, CopyStrategyReencrypt:
@@ -72,6 +72,10 @@ func (s3a *S3ApiServer) executeUnifiedCopyStrategy(entry *filer_pb.Entry, r *htt
 func (s3a *S3ApiServer) mapCopyErrorToS3Error(err error) s3err.ErrorCode {
 	if err == nil {
 		return s3err.ErrNone
+	}
+
+	if errors.Is(err, errCopyAbandoned) {
+		return s3err.ErrClientDisconnected
 	}
 
 	// Check for read-only errors (quota enforcement)
