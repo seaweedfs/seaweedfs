@@ -240,25 +240,29 @@ func (v *remoteCacheVolumeFailing) FetchAndWriteNeedle(_ context.Context, req *v
 	v.sent = append(v.sent, fmt.Sprintf("%d,%x%08x", req.VolumeId, req.NeedleId, req.Cookie))
 	v.mu.Unlock()
 	if req.Offset == v.failOffset {
-		return nil, errors.New("remote write needle: connection refused")
+		return nil, errors.New("write needle: no space left on device")
 	}
 	return &volume_server_pb.FetchAndWriteNeedleResponse{ETag: "etag"}, nil
 }
 
 // A failed chunk write may have stored some of its copies, so its file id is
-// cleaned up along with those of the chunks that succeeded.
+// cleaned up along with those of the chunks that succeeded. Only a chunk known
+// to be stored gets its volume compacted.
 func TestCacheRemoteObjectCleansUpFailedChunks(t *testing.T) {
 	const chunkSize = 5 * 1024 * 1024
 	for _, tc := range []struct {
-		name       string
-		remoteSize int64
-		chunks     int
+		name        string
+		remoteSize  int64
+		chunks      int
+		compactions int
 	}{
-		{name: "only chunk", remoteSize: 10, chunks: 1},
-		{name: "one of three chunks", remoteSize: 3 * chunkSize, chunks: 3},
+		{name: "only chunk", remoteSize: 10, chunks: 1, compactions: 0},
+		{name: "one of three chunks", remoteSize: 3 * chunkSize, chunks: 3, compactions: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs, store, _ := newRemoteMountTestServer(t)
+			fs.option.RemoteCacheEvictThreshold = 0.9
+			fs.remoteCacheEvictMu.Lock() // keeps the reclaim pass from draining the queues
 			volume := &remoteCacheVolumeFailing{}
 			startRemoteCacheCluster(t, fs, volume)
 
@@ -269,9 +273,10 @@ func TestCacheRemoteObjectCleansUpFailedChunks(t *testing.T) {
 			_, err := fs.CacheRemoteObjectToLocalCluster(context.Background(), &filer_pb.CacheRemoteObjectToLocalClusterRequest{
 				Directory: "/buckets/b", Name: "obj.bin",
 			})
-			require.ErrorContains(t, err, "connection refused")
+			require.ErrorContains(t, err, "no space left")
 			require.Len(t, volume.sent, tc.chunks)
 			require.ElementsMatch(t, volume.sent, queuedDeletions(fs.filer))
+			require.Len(t, fs.pendingRemoteCacheVids(), tc.compactions)
 		})
 	}
 }

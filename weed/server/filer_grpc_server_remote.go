@@ -308,10 +308,11 @@ func (fs *FilerServer) doCacheRemoteObjectToLocalCluster(ctx context.Context, re
 		// have stored some of its copies. Without this, partial downloads leave
 		// orphaned needles in volume servers that accumulate across retry cycles
 		// and cannot be reclaimed by vacuum.
-		chunks = append(chunks, failedChunks...)
-		if len(chunks) > 0 {
-			fs.filer.DeleteUncommittedChunks(ctx, chunks)
+		if attempted := append(failedChunks, chunks...); len(attempted) > 0 {
+			fs.filer.DeleteUncommittedChunks(ctx, attempted)
 		}
+		// Compact only for chunks known to be stored: the master compacts a
+		// requested volume even when it has no garbage.
 		if fs.option.RemoteCacheEvictThreshold > 0 && isRemoteCacheCapacityError(err) {
 			fileIds := make([]string, 0, len(chunks))
 			for _, chunk := range chunks {
