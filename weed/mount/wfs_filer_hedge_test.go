@@ -3,6 +3,7 @@ package mount
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -68,6 +69,9 @@ func (f *readFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_p
 		return nil
 	}
 	for _, name := range f.entries {
+		if name <= req.StartFromFileName {
+			continue
+		}
 		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: &filer_pb.Entry{Name: name}, SnapshotTsNs: f.snapshot}); err != nil {
 			return err
 		}
@@ -76,7 +80,7 @@ func (f *readFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_p
 }
 
 func (f *readFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
-	return &filer_pb.GetFilerConfigurationResponse{Signature: f.store}, nil
+	return &filer_pb.GetFilerConfigurationResponse{Signature: atomic.LoadInt32(&f.store)}, nil
 }
 
 func shortFilerReadDelay(t *testing.T, d time.Duration) {
@@ -296,12 +300,12 @@ func TestFilerReadFailureStillGoesToTheWalk(t *testing.T) {
 	}
 }
 
-// failingFiler fails every read with err, a listing after its first entry when
-// midListing is set.
+// failingFiler fails every read with err, a listing after the entries in
+// partial.
 type failingFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	err        error
-	midListing bool
+	err     error
+	partial []string
 }
 
 func (f *failingFiler) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
@@ -313,8 +317,8 @@ func (f *failingFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDir
 }
 
 func (f *failingFiler) ListEntries(_ *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
-	if f.midListing {
-		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: &filer_pb.Entry{Name: "partial"}, SnapshotTsNs: 1}); err != nil {
+	for _, name := range f.partial {
+		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: &filer_pb.Entry{Name: name, WormEnforcedAtTsNs: 1}, SnapshotTsNs: 1}); err != nil {
 			return err
 		}
 	}
@@ -351,13 +355,14 @@ func TestFilerReadHedgeFailureLeavesTheReadToTheSlowFiler(t *testing.T) {
 }
 
 // A filer that wins a listing and then fails it leaves the slow filer's
-// connection, and the calls in flight on it, alone; the slow filer then lists.
+// connection, and the calls in flight on it, alone; the slow filer then lists
+// the rest, and no entry is seen twice.
 func TestFilerListingHedgeFailureKeepsTheSlowFilersConnection(t *testing.T) {
 	shortFilerReadDelay(t, 50*time.Millisecond)
 	slow := newReadFiler(500 * time.Millisecond)
-	slow.entries = []string{"a"}
+	slow.entries = []string{"a", "b", "c"}
 	wfs := hedgeTestWFS(t, slow)
-	failing := &failingFiler{err: status.Error(codes.Internal, "boom"), midListing: true}
+	failing := &failingFiler{err: status.Error(codes.Internal, "boom"), partial: []string{"a", "b"}}
 	wfs.option.FilerAddresses = append(wfs.option.FilerAddresses, listenFiler(t, failing))
 
 	bystander := make(chan error, 1)
@@ -371,13 +376,20 @@ func TestFilerListingHedgeFailureKeepsTheSlowFilersConnection(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	last := ""
+	var names []string
+	var fromFailing int
 	err := filer_pb.ReadDirAllEntries(context.Background(), wfs, util.FullPath("/dir"), "", func(entry *filer_pb.Entry, _ bool) error {
-		last = entry.Name
+		names = append(names, entry.Name)
+		if entry.WormEnforcedAtTsNs != 0 {
+			fromFailing++
+		}
 		return nil
 	})
-	if err != nil || last != "a" {
-		t.Errorf("listing ended on %q, %v; want the slow filer's entry", last, err)
+	if err != nil || !slices.Equal(names, []string{"a", "b", "c"}) {
+		t.Errorf("listed %v, %v; want [a b c]", names, err)
+	}
+	if fromFailing == 0 {
+		t.Error("the failing filer did not win the listing")
 	}
 	if err := <-bystander; err != nil {
 		t.Errorf("a call in flight on the slow filer failed: %v", err)
