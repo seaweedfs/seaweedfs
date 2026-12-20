@@ -66,6 +66,15 @@ enabled = true
 		}
 	})
 
+	t.Run("returns error when credential.toml cannot be parsed", func(t *testing.T) {
+		writeCredentialTOML(t, "[credential.memory]\nenabled = tru\n")
+		cm, err := NewCredentialManagerWithDefaults("")
+		if err == nil {
+			cm.Shutdown()
+			t.Fatalf("expected error for a malformed credential.toml, got store %q", cm.GetStore().GetName())
+		}
+	})
+
 	t.Run("uses configured single store", func(t *testing.T) {
 		writeCredentialTOML(t, `
 [credential.filer_etc]

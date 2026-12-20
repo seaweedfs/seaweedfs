@@ -18,7 +18,10 @@ type CredentialConfig struct {
 // Returns the store type, configuration, and prefix for credential management
 func LoadCredentialConfiguration() (*CredentialConfig, error) {
 	// Try to load credential.toml configuration
-	loaded := util.LoadConfiguration("credential", false)
+	loaded, err := util.LoadConfigurationOrError("credential")
+	if err != nil {
+		return nil, err
+	}
 	if !loaded {
 		glog.V(1).Info("No credential.toml found, credential store disabled")
 		return nil, nil
