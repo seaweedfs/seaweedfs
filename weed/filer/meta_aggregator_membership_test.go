@@ -40,6 +40,23 @@ func isClosed(ch chan struct{}) bool {
 	}
 }
 
+func TestHasPeerComparesGrpcPort(t *testing.T) {
+	ma, self, peer, _ := newMembershipTestAggregator(t)
+	for address, want := range map[pb.ServerAddress]bool{
+		self:              true,
+		"filer-a:8888":    true,
+		"filer-a:8888.22": false,
+		peer:              true,
+		"filer-b:8888":    true,
+		"filer-b:8888.22": false,
+		"filer-c:8888":    false,
+	} {
+		if got := ma.HasPeer(address); got != want {
+			t.Errorf("HasPeer(%q) = %v, want %v", string(address), got, want)
+		}
+	}
+}
+
 // A peer whose removal was lost (it died with the master leader) and that the
 // current leader no longer lists is dropped once it has been unreachable for
 // the bound, just as a removal from the master would drop it.

@@ -614,7 +614,8 @@ func (vs *VolumeServer) VolumeNeedleStatus(ctx context.Context, req *volume_serv
 
 // isKnownPingTarget reports whether target is a master this volume server
 // already knows about. Volume servers do not maintain a peer-volume or
-// peer-filer list, so Ping is scoped to the masters they heartbeat with.
+// peer-filer list, so Ping is scoped to the masters they heartbeat with,
+// compared by gRPC endpoint since that is what Ping dials.
 // The current-master read is taken under a lock to avoid racing with the
 // heartbeat goroutine that rewrites it on leader changes, and the seed
 // list is consulted via a pre-built set so the check stays O(1).
@@ -622,12 +623,11 @@ func (vs *VolumeServer) isKnownPingTarget(target string, targetType string) bool
 	if targetType != cluster.MasterType {
 		return false
 	}
-	addr := pb.ServerAddress(target)
-	key := addr.ToHttpAddress()
+	key := pb.ServerAddress(target).ToGrpcAddress()
 	if key == "" {
 		return false
 	}
-	if current := vs.getCurrentMaster(); current != "" && current.ToHttpAddress() == key {
+	if current := vs.getCurrentMaster(); current != "" && current.ToGrpcAddress() == key {
 		return true
 	}
 	_, ok := vs.seedMasterSet[key]

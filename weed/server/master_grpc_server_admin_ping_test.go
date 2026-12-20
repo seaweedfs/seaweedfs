@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/cluster"
+	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -181,9 +182,9 @@ func TestVolumeServerIsKnownPingTarget(t *testing.T) {
 	seed := pb.ServerAddress("10.0.0.1:9333")
 	vs := &VolumeServer{
 		SeedMasterNodes: []pb.ServerAddress{seed},
-		seedMasterSet:   map[string]struct{}{seed.ToHttpAddress(): {}},
+		seedMasterSet:   map[string]struct{}{seed.ToGrpcAddress(): {}},
 	}
-	vs.setCurrentMaster(pb.ServerAddress("10.0.0.2:9333"))
+	vs.setCurrentMaster(pb.ServerAddress("10.0.0.2:9333.29333"))
 
 	cases := []struct {
 		name       string
@@ -192,7 +193,12 @@ func TestVolumeServerIsKnownPingTarget(t *testing.T) {
 		want       bool
 	}{
 		{"seed master", string(seed), cluster.MasterType, true},
-		{"current master", "10.0.0.2:9333", cluster.MasterType, true},
+		{"seed master grpc addr", "10.0.0.1:9333.19333", cluster.MasterType, true},
+		{"seed master with another grpc port", "10.0.0.1:9333.22", cluster.MasterType, false},
+		{"current master", "10.0.0.2:9333.29333", cluster.MasterType, true},
+		{"current master with another grpc port", "10.0.0.2:9333.22", cluster.MasterType, false},
+		{"current master on the default grpc port", "10.0.0.2:9333", cluster.MasterType, false},
+		{"malformed port", "10.0.0.1:abc", cluster.MasterType, false},
 		{"other volume server", "10.0.0.5:8080", cluster.VolumeServerType, false},
 		{"random filer", "10.0.0.6:8888", cluster.FilerType, false},
 		{"unknown low port", "127.0.0.1:1", cluster.MasterType, false},
@@ -205,6 +211,43 @@ func TestVolumeServerIsKnownPingTarget(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := vs.isKnownPingTarget(tc.target, tc.targetType)
 			if got != tc.want {
+				t.Fatalf("isKnownPingTarget(%q,%q) = %v, want %v", tc.target, tc.targetType, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFilerIsKnownPingTarget(t *testing.T) {
+	masters := pb.ServerAddresses("10.0.0.1:9333,10.0.0.2:9333.29333").ToServiceDiscovery()
+	fs := &FilerServer{
+		option: &FilerOption{Masters: masters},
+		filer: &filer.Filer{
+			MasterClient:   wdclient.NewMasterClient(grpc.EmptyDialOption{}, "", cluster.FilerType, "", "", "", *pb.ServerAddresses("10.0.0.3:9333").ToServiceDiscovery()),
+			MetaAggregator: filer.NewMetaAggregator(nil, "10.0.0.20:8888.18888", nil),
+		},
+	}
+	t.Cleanup(fs.filer.MetaAggregator.Shutdown)
+
+	for _, tc := range []struct {
+		name       string
+		target     string
+		targetType string
+		want       bool
+	}{
+		{"configured master", "10.0.0.1:9333", cluster.MasterType, true},
+		{"configured master grpc addr", "10.0.0.1:9333.19333", cluster.MasterType, true},
+		{"configured master with another grpc port", "10.0.0.1:9333.22", cluster.MasterType, false},
+		{"configured master with a custom grpc port", "10.0.0.2:9333.29333", cluster.MasterType, true},
+		{"custom grpc port left out", "10.0.0.2:9333", cluster.MasterType, false},
+		{"master client's master", "10.0.0.3:9333.19333", cluster.MasterType, true},
+		{"master client's master with another grpc port", "10.0.0.3:9333.22", cluster.MasterType, false},
+		{"unrelated host", "example.com:443", cluster.MasterType, false},
+		{"self", "10.0.0.20:8888", cluster.FilerType, true},
+		{"self with another grpc port", "10.0.0.20:8888.22", cluster.FilerType, false},
+		{"unknown volume server", "10.0.0.5:8080", cluster.VolumeServerType, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := fs.isKnownPingTarget(context.Background(), tc.target, tc.targetType); got != tc.want {
 				t.Fatalf("isKnownPingTarget(%q,%q) = %v, want %v", tc.target, tc.targetType, got, tc.want)
 			}
 		})
