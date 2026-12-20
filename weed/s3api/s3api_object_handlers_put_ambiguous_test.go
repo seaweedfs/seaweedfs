@@ -1731,10 +1731,12 @@ func TestPutToFilerAnswersBeforeOrphanCleanup(t *testing.T) {
 func TestPutToFilerRefusedWriteAnswersBeforeOrphanCleanup(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
-		md5       string
+		sha256    string
 		createErr error
 	}{
-		{name: "digest mismatch", md5: "1B2M2Y8AsgTpgAmY7PhCfg=="},
+		// SHA-256, not Content-Md5: under fips140=only no MD5 is computed, so a
+		// Content-Md5 mismatch would not refuse the write.
+		{name: "digest mismatch", sha256: "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="},
 		{name: "create refused", createErr: status.Error(codes.Internal, "store is down")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1747,8 +1749,8 @@ func TestPutToFilerRefusedWriteAnswersBeforeOrphanCleanup(t *testing.T) {
 			s3a := newPutTestServer(t, startFakeFiler(t, filerImpl))
 
 			r := httptest.NewRequest(http.MethodPut, "/b/o", nil)
-			if tc.md5 != "" {
-				r.Header.Set("Content-Md5", tc.md5)
+			if tc.sha256 != "" {
+				r.Header.Set(s3_constants.AmzChecksumSHA256, tc.sha256)
 			}
 			done := make(chan s3err.ErrorCode, 1)
 			go func() {
