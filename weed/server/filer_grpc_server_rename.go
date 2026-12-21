@@ -45,16 +45,26 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 }
 
 // atomicRenameEntry renames on this filer. A routed rename may be forwarded
-// to, or have been forwarded from, its source's write owner. check, if any, may
-// refuse the rename under its path locks; a forwarded rename does not run it.
+// to, or have been forwarded from, the write owner of its source or of its
+// target (renameRoutePath). check, if any, may refuse the rename under its path
+// locks; a forwarded rename does not run it.
 func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.AtomicRenameEntryRequest, routed bool, check func(ctx context.Context, oldEntry *filer.Entry) error) (*filer_pb.AtomicRenameEntryResponse, error) {
 	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
 
 	oldPath := oldParent.Child(req.OldName)
-	if routed && req.IsMoved {
-		if err := fs.checkForwardedWrite(ctx, entryRouteKey(oldPath)); err != nil {
-			return nil, err
+	if routed {
+		routePath, byTarget := fs.renameRoutePath(ctx, req.FailIfTargetExists, oldPath, newParent.Child(req.NewName))
+		if req.IsMoved {
+			if err := fs.checkForwardedWrite(ctx, entryRouteKey(routePath)); err != nil {
+				return nil, err
+			}
+		} else if byTarget && !fs.ownerKeepsOwnStore(entryRouteKey(routePath)) {
+			// An owner not known to run on this filer's store may not have the
+			// source: the rename stays here.
+			if resp, handled, forwardErr := fs.forwardAtomicRenameEntry(ctx, req, routePath); handled {
+				return resp, forwardErr
+			}
 		}
 	}
 	if err := fs.filer.CanRename(ctx, oldParent, newParent, req.OldName); err != nil {
@@ -102,6 +112,7 @@ func (fs *FilerServer) atomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 
 		// The check runs under the rename path locks, which CreateEntry on the same
 		// filer also takes, so a target created concurrently cannot slip through.
+		// Across filers on one store, renameRoutePath has them meet on one.
 		if req.FailIfTargetExists && newParent.Child(req.NewName) != oldParent.Child(req.OldName) {
 			if _, findErr := fs.filer.FindEntry(ctx, newParent.Child(req.NewName)); findErr == nil {
 				return false, fmt.Errorf("%s/%s: %w", req.NewDirectory, req.NewName, filer_pb.ErrEntryAlreadyExists)
@@ -143,9 +154,17 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
 
 	oldPath := oldParent.Child(req.OldName)
-	if routed && req.IsMoved {
-		if err := fs.checkForwardedWrite(ctx, entryRouteKey(oldPath)); err != nil {
-			return err
+	if routed {
+		routePath, byTarget := fs.renameRoutePath(ctx, req.FailIfTargetExists, oldPath, newParent.Child(req.NewName))
+		if req.IsMoved {
+			if err := fs.checkForwardedWrite(ctx, entryRouteKey(routePath)); err != nil {
+				return err
+			}
+		} else if byTarget && !fs.ownerKeepsOwnStore(entryRouteKey(routePath)) {
+			// as in atomicRenameEntry
+			if handled, forwardErr := fs.forwardStreamRenameEntry(req, stream, routePath); handled {
+				return forwardErr
+			}
 		}
 	}
 	if err := fs.filer.CanRename(ctx, oldParent, newParent, req.OldName); err != nil {
@@ -189,7 +208,8 @@ func (fs *FilerServer) streamRenameEntry(ctx context.Context, req *filer_pb.Stre
 		if req.FailIfTargetExists {
 			// Under the rename's path locks and inside its transaction, so no
 			// create of the target on this filer lands between the check and
-			// the move.
+			// the move. Across filers on one store, renameRoutePath has them
+			// meet on one.
 			target := newParent.Child(req.NewName)
 			if _, err := fs.filer.FindEntry(ctx, target); err == nil {
 				return false, status.Errorf(codes.AlreadyExists, "%s: %v", target, filer_pb.ErrEntryAlreadyExists)
