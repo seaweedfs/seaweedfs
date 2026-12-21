@@ -7,8 +7,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	"github.com/syndtr/goleveldb/leveldb/storage"
+	leveldb_util "github.com/syndtr/goleveldb/leveldb/util"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb_handle"
@@ -132,6 +134,40 @@ func TestDirectoryScanStopsAtDirectoryEnd(t *testing.T) {
 
 	// A start name past the prefix leaves nothing to list.
 	if _, err := store.ListDirectoryPrefixedEntries(ctx, util.FullPath(upper), "zzz", false, 10, "file", func(entry *filer.Entry) (bool, error) {
+		t.Fatalf("listed %s", entry.FullPath)
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A start name past the prefix's range must list nothing, even when whole
+// tables of a lower level lie between that range and the start name.
+func TestListStartPastPrefix(t *testing.T) {
+	stor := storage.NewMemStorage()
+	opts := &opt.Options{CompactionTableSize: 4 << 10}
+	db, err := leveldb.Open(stor, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2000; i++ {
+		key, _ := genKey("/b", fmt.Sprintf("hello%04d", i), 1)
+		if err := db.Put(key, []byte("x"), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.CompactRange(leveldb_util.Range{}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	h, err := leveldb_handle.Open(stor, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	store := &LevelDB2Store{dbs: []*leveldb_handle.DB{h}, dbCount: 1}
+	if _, err := store.ListDirectoryPrefixedEntries(context.Background(), "/b", "zzz", false, 10, "file", func(entry *filer.Entry) (bool, error) {
 		t.Fatalf("listed %s", entry.FullPath)
 		return false, nil
 	}); err != nil {

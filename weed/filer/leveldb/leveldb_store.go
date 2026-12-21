@@ -245,9 +245,11 @@ func (store *LevelDBStore) ListDirectoryPrefixedEntries(ctx context.Context, dir
 		lastFileStart = genDirectoryKeyPrefix(dirPath, startFileName)
 	}
 
-	// Bounded for the same reason as DeleteFolderChildren: past the last child
-	// the iterator would otherwise walk deleted keys until the next live one.
-	iter := store.db.NewIterator(&leveldb_util.Range{Start: lastFileStart, Limit: leveldb_util.BytesPrefix(directoryPrefix).Limit}, nil)
+	end := leveldb_util.BytesPrefix(directoryPrefix).Limit
+	if end != nil && bytes.Compare(lastFileStart, end) >= 0 {
+		return lastFileName, nil
+	}
+	iter := store.db.NewIterator(&leveldb_util.Range{Start: lastFileStart, Limit: end}, nil)
 	for iter.Next() {
 		key := iter.Key()
 		if !bytes.HasPrefix(key, directoryPrefix) {
