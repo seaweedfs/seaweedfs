@@ -531,6 +531,47 @@ func TestAssignFailsFastWhenFullVolumesMissACopy(t *testing.T) {
 	}
 }
 
+// A filer's default data center comes with a fallback request without it,
+// and both share one retry budget. While another data center can take the
+// write, the volumes waiting for a copy in the preferred one must not turn
+// its refusal retryable: the retries would use up the budget of the fallback.
+func TestAssignFailsFastForALocationWhileAnotherCanServe(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		volumes []*master_pb.VolumeInformationMessage
+		slots   uint32
+	}{
+		{name: "writable volume", volumes: []*master_pb.VolumeInformationMessage{{Id: 4, Size: 1 << 20}}, slots: 1},
+		{name: "free slots", slots: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newFullSlotCluster(t,
+				&master_pb.VolumeInformationMessage{Id: 1, Size: 1 << 20},
+				&master_pb.VolumeInformationMessage{Id: 2, Size: 1 << 20},
+			)
+			rp, err := super_block.NewReplicaPlacementFromString("010")
+			require.NoError(t, err)
+			for _, v := range tc.volumes {
+				v.Collection, v.ReplicaPlacement, v.Version = "c", uint32(rp.Byte()), uint32(needle.GetCurrentVersion())
+			}
+			for rack := 0; rack < 2; rack++ {
+				dn := c.ms.Topo.GetOrCreateDataCenter("dc2").GetOrCreateRack(fmt.Sprintf("rack%d", rack)).
+					GetOrCreateDataNode("127.0.0.2", 8080+rack, 18080+rack, "127.0.0.2", fmt.Sprintf("dc2dn%d", rack), map[string]uint32{"": tc.slots})
+				c.ms.Topo.SyncDataNodeRegistration(tc.volumes, dn)
+			}
+			c.stop(1)
+
+			resp, elapsed, err := c.assign("dc1", "")
+			require.Error(t, err)
+			require.Nil(t, resp)
+			if st, ok := status.FromError(err); ok {
+				assert.NotEqual(t, codes.ResourceExhausted, st.Code(), st.Message())
+			}
+			assert.Less(t, elapsed, 2*time.Second)
+		})
+	}
+}
+
 // A topology with no registered capacity is a cluster whose volume servers have
 // not heartbeated yet, not one that is full: the first write to a fresh bucket
 // races the volume server registration at startup, so Assign must shed with a

@@ -156,7 +156,7 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 					}
 					// No growth can help, but none is needed for a volume in
 					// this location that only waits for a missing copy.
-					if waiting := waitingForCopyMessage(vl, option); waiting != "" {
+					if waiting := ms.waitingForCopyMessage(vl, option); waiting != "" {
 						return nil, ms.warmingUpOr(status.Error(codes.ResourceExhausted, waiting))
 					}
 					// The blocker's slot counts can predate an in-flight grow's
@@ -196,7 +196,7 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 							lastErr = unserved
 							assignUnservedLayoutWarning.Do(option.String(), lastErr)
 							unservedLayoutLogged = true
-						} else if waiting := waitingForCopyMessage(vl, option); waiting != "" {
+						} else if waiting := ms.waitingForCopyMessage(vl, option); waiting != "" {
 							return nil, ms.warmingUpOr(status.Error(codes.ResourceExhausted, waiting))
 						}
 						break // surface the real error, not a retryable shed (but see warmingUpOr)
@@ -280,7 +280,17 @@ func (ms *MasterServer) warmingUpOr(err error) error {
 // over HTTP) and clients retry within their own deadline, as they do while a
 // volume grows. Empty when no volume is in that state. The layout is walked
 // only here, once nothing is writable and nothing can grow.
-func waitingForCopyMessage(vl *topology.VolumeLayout, option *topology.VolumeGrowOption) string {
+//
+// Also empty for an assign bound to a location while the layout can still
+// take the write elsewhere: a filer's default data center is sent with a
+// fallback without it, and retrying the bound request would spend the retry
+// budget the two share.
+func (ms *MasterServer) waitingForCopyMessage(vl *topology.VolumeLayout, option *topology.VolumeGrowOption) string {
+	if option.DataCenter != "" || option.Rack != "" || option.DataNode != "" {
+		if writable, _ := vl.GetWritableVolumeCount(); writable > 0 || ms.Topo.AvailableSpaceFor(option) > 0 {
+			return ""
+		}
+	}
 	waiting := vl.CountVolumesMissingCopies(option)
 	if waiting == 0 {
 		return ""
