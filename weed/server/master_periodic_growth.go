@@ -57,3 +57,15 @@ func parsePeriodicGrowthConfig(v *util.ViperProxy) periodicGrowthConfig {
 func (cfg periodicGrowthConfig) nextDelay() time.Duration {
 	return cfg.interval + rand.N(min(cfg.interval/10, maxPeriodicJitter))
 }
+
+// fitGrowCount trims a periodic grow to the volumes that fit in free slots. A
+// refill grows only when all of it fits; a proactive batch grows what fits.
+func fitGrowCount(count uint32, mustGrow bool, fits int64) uint32 {
+	if int64(count) <= fits {
+		return count
+	}
+	if mustGrow || fits <= 0 {
+		return 0
+	}
+	return uint32(fits)
+}

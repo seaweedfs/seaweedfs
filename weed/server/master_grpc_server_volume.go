@@ -146,20 +146,15 @@ func (ms *MasterServer) ProcessGrowRequest() {
 				stats.MasterVolumeLayoutCrowded.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(crowded))
 				stats.MasterUnderReplicatedVolumes.WithLabelValues(vlc.Collection, vgr.DiskType, vgr.Replication, vgr.Ttl).Set(float64(underReplicated))
 
-				growCount, mustGrow := ms.periodicGrowth.growCount(lastGrowCount, writable, crowded)
-				switch {
-				case mustGrow:
+				if growCount, mustGrow := ms.periodicGrowth.growCount(lastGrowCount, writable, crowded); growCount > 0 {
 					if rp, rpErr := super_block.NewReplicaPlacementFromString(vgr.Replication); rpErr != nil {
 						glog.V(0).Infof("failed to parse replica placement %s: %v", vgr.Replication, rpErr)
 					} else {
-						vgr.WritableVolumeCount = growCount
-						if ms.Topo.AvailableSpaceFor(&topology.VolumeGrowOption{DiskType: types.ToDiskType(vgr.DiskType)}) >= int64(vgr.WritableVolumeCount)*int64(rp.GetCopyCount()) {
+						fits := ms.Topo.AvailableSpaceFor(&topology.VolumeGrowOption{DiskType: types.ToDiskType(vgr.DiskType)}) / int64(rp.GetCopyCount())
+						if vgr.WritableVolumeCount = fitGrowCount(growCount, mustGrow, fits); vgr.WritableVolumeCount > 0 {
 							_, err = ms.VolumeGrow(ctx, vgr)
 						}
 					}
-				case growCount > 0:
-					vgr.WritableVolumeCount = growCount
-					_, err = ms.VolumeGrow(ctx, vgr)
 				}
 				if err != nil {
 					glog.V(0).Infof("volume grow request failed: %+v", err)

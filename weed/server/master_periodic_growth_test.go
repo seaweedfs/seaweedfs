@@ -126,3 +126,23 @@ func TestPeriodicGrowthReplicaCapacity(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "not enough for 4294967296")
 }
+
+func TestPeriodicGrowthFitsFreeSlots(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		count    uint32
+		mustGrow bool
+		fits     int64
+		want     uint32
+	}{
+		{"batch fits", 8, false, 8, 8},
+		{"batch trimmed to free slots", 8, false, 3, 3},
+		{"no free slots", 8, false, 0, 0},
+		{"refill fits", 10, true, 10, 10},
+		{"refill needs all of it", 10, true, 9, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, fitGrowCount(tt.count, tt.mustGrow, tt.fits))
+		})
+	}
+}
