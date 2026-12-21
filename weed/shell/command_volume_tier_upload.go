@@ -188,7 +188,7 @@ func (c *commandVolumeTierUpload) Do(args []string, commandEnv *CommandEnv, writ
 	})
 }
 
-// runTierUploadPlan starts the planned volumes in order, up to
+// runTierUploadPlan hands the planned volumes out in order, up to
 // maxParallelization at a time and at most one per source server. A volume
 // whose upload fails is dropped from the candidates and the rest is planned
 // again, so the disk space it was counted to free goes to the remaining volumes.
