@@ -72,7 +72,7 @@ func (c *ChunkCacheInMemory) readChunkAt(buffer []byte, fileId string, offset ui
 }
 
 func (c *ChunkCacheInMemory) SetChunk(fileId string, data []byte) {
-	if int64(len(data)) > c.maxBytes {
+	if memChunkCost(fileId, data) > c.maxBytes {
 		return
 	}
 	localCopy := make([]byte, len(data))
@@ -87,13 +87,22 @@ func (c *ChunkCacheInMemory) SetChunk(fileId string, data []byte) {
 		c.order.MoveToFront(element)
 	} else {
 		c.entries[fileId] = c.order.PushFront(&memChunk{fileId: fileId, data: localCopy})
-		c.size += int64(len(localCopy))
+		c.size += memChunkCost(fileId, localCopy)
 	}
 	for c.size > c.maxBytes {
 		oldest := c.order.Back()
 		chunk := oldest.Value.(*memChunk)
 		c.order.Remove(oldest)
 		delete(c.entries, chunk.fileId)
-		c.size -= int64(len(chunk.data))
+		c.size -= memChunkCost(chunk.fileId, chunk.data)
 	}
+}
+
+// memChunkOverhead approximates an entry's list element, map slot and memChunk.
+const memChunkOverhead = 128
+
+// memChunkCost charges an entry for its key and bookkeeping as well as its
+// data, so many tiny or empty chunks cannot outgrow the budget.
+func memChunkCost(fileId string, data []byte) int64 {
+	return int64(len(fileId)+len(data)) + memChunkOverhead
 }
