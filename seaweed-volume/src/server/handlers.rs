@@ -4544,9 +4544,10 @@ async fn store_upload(
 
     // A replica that reported being behind would hold this write past the
     // client's own deadline: refuse it before anything is appended, like Go's
-    // replicaQueues. The fan-out looks its replicas up concurrently with the
-    // local write, so they are looked up ahead of it only while a replica is
-    // behind.
+    // replicaQueues, whatever this server's own -uploadQueueTime (a replica
+    // reports only when its own is set, and never refuses a forward). The
+    // fan-out looks its replicas up concurrently with the local write, so they
+    // are looked up ahead of it only while a replica is behind.
     if needs_replication
         && local_refusal.is_none()
         && upload_pace::replicas_behind(std::time::Instant::now())

@@ -221,9 +221,11 @@ pub struct Cli {
     /// wait of -inflightUploadDataTimeout, or at once when the wait cannot bring
     /// it within the limit) while the uploads this server holds, replica
     /// forwards included, would take longer than this to finish at the rate the
-    /// server has shown with a backlog; a primary also refuses client writes for
-    /// volumes whose replica reports being beyond its own limit. Keep it well
-    /// below the 30s a SeaweedFS client waits for an answer; 0 disables.
+    /// server has shown with a backlog; answers to replica forwards say how far
+    /// beyond it this server is, and the primary, whatever its own setting,
+    /// then refuses client writes for volumes replicated here until that has
+    /// passed. Keep it well below the 30s a SeaweedFS client waits for an
+    /// answer; 0 disables the limit and the reports.
     /// Go `time.Duration` syntax.
     #[arg(
         long = "uploadQueueTime",
