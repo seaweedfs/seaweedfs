@@ -137,6 +137,8 @@ jobs:
   build:
     needs: [build-rust-binaries]
     runs-on: ${{ matrix.runner }}
+    # A failed FIPS build holds back only the _fips tag.
+    continue-on-error: ${{ matrix.variant == 'fips' }}
     strategy:
       fail-fast: false
       matrix:
@@ -322,6 +324,7 @@ jobs:
   merge:
     needs: [build]
     runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.variant == 'fips' }}
     permissions:
       contents: read
       id-token: write
@@ -336,7 +339,7 @@ jobs:
           - { variant: full,            tag_suffix: _full }
           - { variant: large_disk_full, tag_suffix: _large_disk_full }
           - { variant: rocksdb,         tag_suffix: _large_disk_rocksdb }
-          - { variant: fips,            tag_suffix: _fips }
+          - { variant: fips,            tag_suffix: _fips, platforms: 2 }
     steps:
       - name: Checkout the signing action
         if: github.event_name != 'workflow_dispatch' || github.event.inputs.variant == 'all' || github.event.inputs.variant == matrix.variant
@@ -370,6 +373,10 @@ jobs:
         id: manifest
         working-directory: /tmp/digests
         run: |
+          if [ -n "${{ matrix.platforms }}" ] && [ "$(ls | wc -l)" -ne "${{ matrix.platforms }}" ]; then
+            echo "only $(ls | wc -l) of the ${{ matrix.platforms }} ${{ matrix.variant }} platform images were built" >&2
+            exit 1
+          fi
           docker buildx imagetools create \
             -t ${{ env.IMAGE }}:${{ env.RELEASE_TAG }}${{ matrix.tag_suffix }} \
             --metadata-file /tmp/manifest.json \
