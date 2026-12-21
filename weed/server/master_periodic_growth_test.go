@@ -138,6 +138,8 @@ func TestPeriodicGrowthFitsFreeSlots(t *testing.T) {
 		{"batch fits", 8, false, 8, 8},
 		{"batch trimmed to free slots", 8, false, 3, 3},
 		{"no free slots", 8, false, 0, 0},
+		{"default step needs all of it", 2, false, 1, 0},
+		{"not trimmed below the default step", 8, false, 1, 0},
 		{"refill fits", 10, true, 10, 10},
 		{"refill needs all of it", 10, true, 9, 0},
 	} {
