@@ -7460,16 +7460,28 @@ impl Volume {
     /// which that write renews only in `finish_write`. So the volume is
     /// checked again here, under the sync lock a write holds until it is
     /// done: a write that landed first keeps the volume, and none can land
-    /// after. Ok(false) when the volume is kept. Mirrors Go's
-    /// destroyIfExpired.
+    /// after. A write still in progress keeps the volume for this heartbeat
+    /// instead of being waited for, since the caller holds the store's write
+    /// lock; the next heartbeat decides with the time that write renews.
+    /// Ok(false) when the volume is kept. Mirrors Go's destroyIfExpired.
     pub fn destroy_if_expired(
         &self,
         volume_size_limit: u64,
         max_delay_minutes: u32,
     ) -> Result<bool, VolumeError> {
-        // Claimed and locked as `destroy` does.
+        // Claimed and locked as `destroy` does, the claim released on return.
         let claim = self.claim_compaction()?;
-        let _sync_guard = self.data_file_sync_lock.lock().unwrap();
+        let _sync_guard = match self.data_file_sync_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => {
+                info!(
+                    "volume {} is expired but being written, keeping it for now",
+                    self.id
+                );
+                return Ok(false);
+            }
+            Err(TryLockError::Poisoned(e)) => panic!("{e}"),
+        };
         let _guard = self.data_file_access_control.write_lock();
         drop(claim);
         // The live size: a status read reports the one read before while

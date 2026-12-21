@@ -5323,8 +5323,10 @@ mod tests {
     // The read pass picks the volumes it deletes for expiry from the status
     // last read, which does not wait for a write in progress, and that write
     // renews the volume's TTL only once it is done. A volume picked while a
-    // write holds it must survive when the write lands before the delete
-    // takes the volume: the client was told the write succeeded.
+    // write holds it is kept for that pulse, without the delete waiting for
+    // the write under the store's write lock, and a write that lands before
+    // the next delete keeps it for good: the client was told the write
+    // succeeded.
     #[test]
     fn test_expired_volume_written_during_the_heartbeat_is_kept() {
         use crate::storage::needle::needle::Needle;
@@ -5391,14 +5393,26 @@ mod tests {
             let _ = applied.send(());
             store
         });
-        let waited = done.recv_timeout(Duration::from_millis(200)).is_err();
+        let waited = done.recv_timeout(Duration::from_secs(5)).is_err();
         // The write lands, renewing the volume's TTL as finish_write does,
-        // before the delete gets in.
+        // before the next pulse.
         vol.set_last_modified_ts_for_test(now);
         drop(write);
         drop(sync);
-        let store = delete.join().unwrap();
-        assert!(waited, "the delete did not wait for the write in progress");
+        let mut store = delete.join().unwrap();
+        assert!(!waited, "the delete waited for the write in progress");
+        assert!(store.has_volume(vid), "the volume was deleted mid-write");
+        assert!(!vol.is_compacting(), "the delete kept the volume claimed");
+
+        // A delete that still goes by the earlier status checks the volume
+        // live.
+        apply_volume_actions_to(
+            &mut store,
+            VolumeActions {
+                delete_expired: vec![(0, vid)],
+                ..Default::default()
+            },
+        );
         assert!(store.has_volume(vid), "the written volume was deleted");
         assert!(!vol.is_closed(), "the written volume was closed");
         assert!(
