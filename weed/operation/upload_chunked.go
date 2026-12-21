@@ -239,9 +239,10 @@ uploadLoop:
 			// Assign volume for this chunk
 			_, assignResult, assignErr := opt.AssignFunc(chunkCtx, 1, uint64(size))
 			if assignErr != nil {
+				assignErr = tagChunkTimeout(fmt.Errorf("assign volume: %w", assignErr), chunkTimedOut(ctx, chunkCtx))
 				uploadErrLock.Lock()
 				if uploadErr == nil {
-					uploadErr = chunkTimeoutError(ctx, chunkCtx, fmt.Errorf("assign volume: %w", assignErr))
+					uploadErr = assignErr
 				}
 				uploadErrLock.Unlock()
 				return
@@ -265,11 +266,16 @@ uploadLoop:
 			// or link rate is not helped by being asked again while this chunk
 			// holds its buffer, and the client is told to slow down instead.
 			backpressureReassigned := false
+			// timedOut is read as soon as the step that failed returns, so a
+			// deadline that passes while that failure is handled does not
+			// relabel it as the chunk running out of time.
+			timedOut := false
 			for attempt := 1; ; attempt++ {
 				uploadResult, uploadResultErr = uploadChunk(chunkCtx, assignResult, buf.Bytes(), prepared, jwt, chunkMd5B64, opt)
 				if uploadResultErr == nil {
 					break
 				}
+				timedOut = chunkTimedOut(ctx, chunkCtx)
 				// The volume server commits the needle before replicating, so a
 				// failed write can still leave a copy behind. No chunk will name
 				// this fid whether we retry or give up here, and an unreferenced
@@ -287,6 +293,7 @@ uploadLoop:
 				glog.V(2).Infof("re-assigning chunk at offset %d after attempt %d/%d: %v", offset, attempt, chunkAssignAttempts, uploadResultErr)
 				_, assignResult, assignErr = opt.AssignFunc(chunkCtx, 1, uint64(size))
 				if assignErr != nil {
+					timedOut = chunkTimedOut(ctx, chunkCtx)
 					uploadResultErr = fmt.Errorf("reassign volume after %w: %w", uploadResultErr, assignErr)
 					break
 				}
@@ -297,9 +304,10 @@ uploadLoop:
 			}
 
 			if uploadResultErr != nil {
+				uploadResultErr = tagChunkTimeout(fmt.Errorf("upload chunk: %w", uploadResultErr), timedOut)
 				uploadErrLock.Lock()
 				if uploadErr == nil {
-					uploadErr = chunkTimeoutError(ctx, chunkCtx, fmt.Errorf("upload chunk: %w", uploadResultErr))
+					uploadErr = uploadResultErr
 				}
 				uploadErrLock.Unlock()
 				return
@@ -372,10 +380,16 @@ func chunkDeadline(timeout time.Duration, size int64) time.Duration {
 	return max(timeout, uploadBodyDeadline(size))
 }
 
-// chunkTimeoutError tags err with ErrChunkTimedOut when the chunk's own
-// deadline ended it, not the caller's context.
-func chunkTimeoutError(ctx, chunkCtx context.Context, err error) error {
-	if ctx.Err() == nil && errors.Is(chunkCtx.Err(), context.DeadlineExceeded) {
+// chunkTimedOut reports whether the chunk's own deadline has passed, as
+// opposed to the caller's context ending.
+func chunkTimedOut(ctx, chunkCtx context.Context) bool {
+	return ctx.Err() == nil && errors.Is(chunkCtx.Err(), context.DeadlineExceeded)
+}
+
+// tagChunkTimeout tags err with ErrChunkTimedOut when the chunk had run out
+// of time by the moment the step that ended it returned.
+func tagChunkTimeout(err error, timedOut bool) error {
+	if timedOut {
 		return fmt.Errorf("%w: %w", ErrChunkTimedOut, err)
 	}
 	return err
