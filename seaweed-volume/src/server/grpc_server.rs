@@ -13931,28 +13931,36 @@ mod tests {
             _copy_claim: VolumeCopyClaim::try_new(&service.state, vid).unwrap(),
         };
 
-        // With the claim set locked, the claim's release blocks inside the
-        // job's drop: the stream must not close before it.
-        let in_flight = service.state.volume_copies_in_flight.clone();
-        let held = in_flight.lock().unwrap();
-        let dropper = std::thread::spawn(move || drop(job));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        while std::time::Instant::now() < deadline {
-            assert!(
-                !matches!(
-                    rx.try_recv(),
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
-                ),
-                "the stream closed while the copy still held its claim"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        // The sender's drop wakes the receiver synchronously, so the waker
+        // sees the claim as it stands the moment the stream closes.
+        struct ClaimAtClose {
+            in_flight: Arc<std::sync::Mutex<std::collections::HashSet<VolumeId>>>,
+            vid: VolumeId,
+            held: std::sync::Mutex<Option<bool>>,
         }
-        drop(held);
-        dropper.join().unwrap();
-        assert!(matches!(
-            rx.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
-        ));
+        impl std::task::Wake for ClaimAtClose {
+            fn wake(self: Arc<Self>) {
+                let held = self.in_flight.lock().unwrap().contains(&self.vid);
+                *self.held.lock().unwrap() = Some(held);
+            }
+        }
+        let in_flight = service.state.volume_copies_in_flight.clone();
+        let probe = Arc::new(ClaimAtClose {
+            in_flight: in_flight.clone(),
+            vid,
+            held: std::sync::Mutex::new(None),
+        });
+        let waker = std::task::Waker::from(probe.clone());
+        assert!(
+            rx.poll_recv(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(job);
+        assert_eq!(
+            *probe.held.lock().unwrap(),
+            Some(false),
+            "the stream closed while the copy still held its claim"
+        );
         assert!(!in_flight.lock().unwrap().contains(&vid));
     }
 
