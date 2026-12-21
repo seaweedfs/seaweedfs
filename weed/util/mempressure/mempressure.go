@@ -185,6 +185,12 @@ func Start(refusePercent int) {
 	}()
 }
 
+// Enabled reports whether the process-wide monitor is running, so that
+// refusals can start at any moment. It is false until Start has succeeded.
+func Enabled() bool {
+	return global.Load() != nil
+}
+
 // Refusing reports whether the process-wide monitor is refusing. It is false
 // until Start has succeeded.
 func Refusing() bool {

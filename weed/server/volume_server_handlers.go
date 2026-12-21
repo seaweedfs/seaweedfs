@@ -305,13 +305,15 @@ func (vs *VolumeServer) releaseUploadSlot(charged int64) {
 // timeout, or error), in which case normal file serving is skipped.
 func (vs *VolumeServer) handleGetRequest(w http.ResponseWriter, r *http.Request) {
 	stats.ReadRequest()
-	if vs.concurrentDownloadLimit != 0 || mempressure.Refusing() {
+	if vs.concurrentDownloadLimit != 0 || mempressure.Enabled() {
 		// Admission looks the needle up and may refuse the read, and memory
 		// pressure may hold it and refuse it, so the read JWT is checked
 		// before either: a request without a valid one gets the 401
 		// GetOrHeadHandler would give it, at once, and learns nothing about
-		// the needle or the download budget. GetOrHeadHandler checks it
-		// again, as it does for HEAD and for a server without a limit.
+		// the needle or the download budget. It is checked whenever the
+		// memory monitor runs, not only while it refuses: refusals can start
+		// between this check and the one below. GetOrHeadHandler checks it
+		// again, as it does for HEAD and for a server without either.
 		vid, fid, _, _, _ := parseURLPath(r.URL.Path)
 		if !vs.maybeCheckJwtAuthorization(r, vid, fid, false) {
 			writeJsonError(w, r, http.StatusUnauthorized, errors.New("wrong jwt"))

@@ -176,6 +176,23 @@ func TestVolumeServerHandlersAnswerUnderMemoryPressureBeforeTouchingTheStore(t *
 func TestVolumeServerAnswersAReadWithoutAValidJwtWith401UnderMemoryPressure(t *testing.T) {
 	shortReadWait(t, 30*time.Second)
 	underMemoryPressure(t)
+	answersAReadWithoutAValidJwtWith401(t)
+}
+
+// The early check runs whenever the monitor runs, not only while it refuses:
+// a check made only while refusing leaves a gap for refusals that start
+// between it and the admission, and a read caught there would wait and get
+// a 503. Here the monitor runs but does not refuse.
+func TestVolumeServerChecksTheReadJwtWheneverTheMonitorRuns(t *testing.T) {
+	shortReadWait(t, 30*time.Second)
+	lift := underMemoryPressure(t)
+	lift()
+	require.True(t, mempressure.Enabled())
+	answersAReadWithoutAValidJwtWith401(t)
+}
+
+func answersAReadWithoutAValidJwtWith401(t *testing.T) {
+	t.Helper()
 	for _, downloadLimit := range []int64{0, 64 << 20} {
 		vs := &VolumeServer{
 			guard:                   security.NewGuard(nil, "", 0, "read-key", 0, "", ""),

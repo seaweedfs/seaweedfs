@@ -196,7 +196,7 @@ func TestMonitorRejectsMarksItCannotHonour(t *testing.T) {
 
 func TestNilMonitorAndUnstartedProcessNeverRefuse(t *testing.T) {
 	var m *Monitor
-	if m.Refusing() || Refusing() {
+	if m.Refusing() || Refusing() || Enabled() {
 		t.Fatal("refusing without a monitor")
 	}
 	Start(0) // off
