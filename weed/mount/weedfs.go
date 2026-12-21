@@ -448,7 +448,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 	wfs.option.filerIndex = int32(rand.IntN(len(option.FilerAddresses)))
 	wfs.option.setupUniqueCacheDirectory()
 	if option.CacheSizeMBForRead > 0 {
-		wfs.chunkCache = chunk_cache.NewTieredChunkCache(256<<20, option.getUniqueCacheDirForRead(), option.CacheSizeMBForRead, 1024*1024, option.CacheMinFreeSpace)
+		wfs.chunkCache = chunk_cache.NewTieredChunkCache(memoryChunkCacheSize, option.getUniqueCacheDirForRead(), option.CacheSizeMBForRead, 1024*1024, option.CacheMinFreeSpace)
 	}
 	if option.WriteBufferSizeMB > 0 {
 		wfs.writeBufferAccountant = page_writer.NewWriteBufferAccountant(option.WriteBufferSizeMB * 1024 * 1024)
@@ -1813,6 +1813,10 @@ func (option *Option) removeStaleTakeoverCacheDirs(id string) {
 func (option *Option) getUniqueCacheDirForWrite() string {
 	return option.uniqueCacheDirForWrite
 }
+
+// memoryChunkCacheSize bounds the chunks a mount keeps in its heap; the kernel
+// page cache and the disk tier already hold hot data.
+const memoryChunkCacheSize = 32 << 20
 
 func (option *Option) getUniqueCacheDirForRead() string {
 	return option.uniqueCacheDirForRead
