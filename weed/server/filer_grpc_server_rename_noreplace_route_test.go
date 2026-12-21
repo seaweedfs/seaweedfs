@@ -280,6 +280,9 @@ func TestNoReplaceRenameIsMadeByTheTargetsOwner(t *testing.T) {
 						unlock()
 					}
 				}()
+				forwarded := make(chan struct{})
+				var once sync.Once
+				c.callsB.onRename(func() { once.Do(func() { close(forwarded) }) })
 				done := make(chan error, 1)
 				go func() {
 					if tc.noReplace {
@@ -289,16 +292,23 @@ func TestNoReplaceRenameIsMadeByTheTargetsOwner(t *testing.T) {
 					}
 				}()
 				if tc.onOwner {
+					// B holds the target's path lock, so once B has the rename
+					// nothing writes the target until the lock is released
+					select {
+					case <-forwarded:
+					case err := <-done:
+						t.Fatalf("renamed without the target's owner: %v", err)
+					case <-time.After(10 * time.Second):
+						t.Fatal("the rename never reached the target's owner")
+					}
 					select {
 					case err := <-done:
 						t.Fatalf("renamed while the target's owner held the target's path lock: %v", err)
-					case <-time.After(300 * time.Millisecond):
+					default:
 					}
 					if c.exists(target) {
 						t.Fatalf("%s was written while its owner held its path lock", target)
 					}
-				}
-				if tc.onOwner {
 					unlock()
 					released = true
 				}
@@ -315,6 +325,13 @@ func TestNoReplaceRenameIsMadeByTheTargetsOwner(t *testing.T) {
 				}
 				if c.exists(source) {
 					t.Fatalf("%s is still there after the rename", source)
+				}
+				select {
+				case <-forwarded:
+					if !tc.onOwner {
+						t.Fatalf("the rename was sent to the target's owner")
+					}
+				default:
 				}
 			})
 		}
