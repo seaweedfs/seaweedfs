@@ -13,6 +13,7 @@ import (
 	"github.com/pkg/sftp"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/auth"
 	"github.com/seaweedfs/seaweedfs/weed/sftpd/user"
 	"golang.org/x/crypto/ssh"
@@ -67,6 +68,10 @@ type SFTPServiceOptions struct {
 	FilerSigningExpiresAfter int    // JWT token expiration time in seconds
 
 	BucketsDir string // S3 buckets folder on the filer
+
+	// SSEKeyManager serves the plaintext of SSE-S3 objects when non-nil and
+	// configured. It is private to this gateway; SSE-KMS and SSE-C stay refused.
+	SSEKeyManager *s3_sse.SSES3KeyManager
 }
 
 // NewSFTPService creates a new service instance.
@@ -230,6 +235,7 @@ func (s *SFTPService) handleSSHConnection(conn net.Conn, config *ssh.ServerConfi
 		s.options.BucketsDir,
 	)
 	userFs.downloads = s.downloads
+	userFs.sseKeyManager = s.options.SSEKeyManager
 
 	// Ensure home directory exists with proper permissions
 	if err := userFs.EnsureHomeDirectory(); err != nil {

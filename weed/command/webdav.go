@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_sse"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	weed_server "github.com/seaweedfs/seaweedfs/weed/server"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -42,6 +43,9 @@ type WebDavOption struct {
 	// HTTP server once the ctx is cancelled. Used by weed mini; nil for
 	// standalone weed webdav.
 	shutdownCtx context.Context
+	// skipAutoSSE keeps WebDAV from activating SSE-S3 from a synthetic dev KEK
+	// seeded by weed mini when the operator did not configure [s3.sse].
+	skipAutoSSE bool
 }
 
 func init() {
@@ -66,6 +70,11 @@ var cmdWebDav = &Command{
 	Short:     "start a webdav server that is backed by a filer",
 	Long: `start a webdav server that is backed by a filer.
 
+When [s3.sse] (s3.sse.kek or s3.sse.key) is set in security.toml (or
+WEED_S3_SSE_KEK / WEED_S3_SSE_KEY), WebDAV decrypts SSE-S3 objects for GET
+and HEAD. The legacy filer KEK file (/etc/s3/sse_kek) is not used; copy it
+into security.toml first. SSE-KMS and SSE-C objects, and COPY of encrypted
+objects, stay refused.
 `,
 }
 
@@ -92,6 +101,22 @@ func (wo *WebDavOption) resolvePaths() {
 func (wo *WebDavOption) startWebDav() bool {
 
 	util.SetOutboundLocalIP(*wo.ipBind)
+
+	// SSE-S3 turns on automatically when s3.sse.kek or s3.sse.key is set in
+	// security.toml (or WEED_S3_SSE_KEK / WEED_S3_SSE_KEY). WebDAV gets its own
+	// key manager so it never reads /etc/s3/sse_kek or activates a key S3
+	// rejected. On config error, log and leave SSE-S3 disabled (fail-closed)
+	// rather than killing co-hosted services in weed filer/server/mini.
+	var sseKM *s3_sse.SSES3KeyManager
+	if !wo.skipAutoSSE {
+		var err error
+		sseKM, err = s3_sse.NewSSES3KeyManagerFromConfig(util.GetViper())
+		if err != nil {
+			glog.Errorf("WebDAV SSE-S3 disabled: %v", err)
+		} else if sseKM != nil {
+			glog.V(0).Infof("WebDAV SSE-S3 decryption enabled from configuration")
+		}
+	}
 
 	basicAuth := webDavBasicAuth()
 	if basicAuth == nil && !isLoopbackIp(*wo.ipBind) {
@@ -151,6 +176,7 @@ func (wo *WebDavOption) startWebDav() bool {
 		CacheSizeMB:    *wo.cacheSizeMB,
 		MaxMB:          *wo.maxMB,
 		BasicAuth:      basicAuth,
+		SSEKeyManager:  sseKM,
 	})
 	if webdavServer_err != nil {
 		glog.Fatalf("WebDav Server startup error: %v", webdavServer_err)
