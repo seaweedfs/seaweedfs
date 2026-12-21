@@ -13,6 +13,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -378,6 +379,48 @@ func TestDownloadWithAWrongCookieIsNotFoundWhetherOrNotItFits(t *testing.T) {
 		vs.handleGetRequest(w, httptest.NewRequest(http.MethodGet, "/1,01deadbeef", nil))
 		require.Equal(t, http.StatusNotFound, w.Code, "in flight %d", inFlight)
 		require.Equal(t, inFlight, atomic.LoadInt64(&vs.inFlightDownloadDataSize))
+	}
+}
+
+type readCountingBackend struct {
+	backend.BackendStorageFile
+	read atomic.Int64
+}
+
+func (b *readCountingBackend) ReadAt(p []byte, off int64) (int, error) {
+	n, err := b.BackendStorageFile.ReadAt(p, off)
+	b.read.Add(int64(n))
+	return n, err
+}
+
+// A read the budget refuses checks its cookie from the needle header alone,
+// also for a compressed needle, whose metadata read would load it whole: the
+// payload has no room in the budget.
+func TestDownloadRefusedReadsOnlyTheNeedleHeader(t *testing.T) {
+	vs, _ := downloadReserveServer(t, 0, 0)
+	n := &needle.Needle{Id: 2, Cookie: 0x1234, Data: bytes.Repeat([]byte("y"), 1<<20)}
+	n.SetIsCompressed()
+	n.Checksum = needle.NewCRC(n.Data)
+	_, err := vs.store.WriteVolumeNeedle(1, n, true, false)
+	require.NoError(t, err)
+	v := vs.store.GetVolume(1)
+	size, _, err := v.LookupNeedle(2)
+	require.NoError(t, err)
+	vs.concurrentDownloadLimit = int64(size)
+	atomic.StoreInt64(&vs.inFlightDownloadDataSize, 1)
+
+	counting := &readCountingBackend{BackendStorageFile: v.DataBackend}
+	v.DataBackend = counting
+	defer func() { v.DataBackend = counting.BackendStorageFile }()
+	for path, code := range map[string]int{
+		"/1,02deadbeef": http.StatusNotFound,
+		"/1,0200001234": http.StatusTooManyRequests,
+	} {
+		counting.read.Store(0)
+		w := httptest.NewRecorder()
+		vs.handleGetRequest(w, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, code, w.Code, path)
+		require.Equal(t, int64(types.NeedleHeaderSize), counting.read.Load(), path)
 	}
 }
 
