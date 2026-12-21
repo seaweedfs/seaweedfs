@@ -449,7 +449,7 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 
 			// The entry at the key's path may be the marker of "<object>/", which
 			// this delete leaves as it is.
-			if _, err := s3a.deleteObjectKeyOnOwner(r.Context(), s3a.routableWriteOwner(bucket, object), nil, bucket, object, nil); err != nil {
+			if _, err := s3a.deleteObjectKeyOnOwner(r.Context(), s3a.routableWriteOwner(bucket, object), nil, bucket, object, nil, true); err != nil {
 				glog.Errorf("DeleteObjectHandler: failed to delete %s/%s: %v", bucket, object, err)
 				return s3err.ErrInternalError
 			}
@@ -653,7 +653,7 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 
 				// The entry at the key's path may be the marker of "<key>/", which
 				// this delete leaves as it is.
-				if _, err := s3a.deleteObjectKeyOnOwner(r.Context(), s3a.routableWriteOwner(bucket, key), client, bucket, key, nil); err != nil {
+				if _, err := s3a.deleteObjectKeyOnOwner(r.Context(), s3a.routableWriteOwner(bucket, key), client, bucket, key, nil, true); err != nil {
 					glog.Errorf("DeleteMultipleObjectsHandler: failed to delete %s/%s: %v", bucket, key, err)
 					return s3err.ErrInternalError
 				}

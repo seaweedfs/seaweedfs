@@ -354,9 +354,11 @@ func (s3a *S3ApiServer) routedUploadRemoval(owner pb.ServerAddress, uploadDirect
 // unversioned bucket on its owner filer, under the per-path lock there. The
 // entry at its path may instead be the marker of "<object>/", which is left as
 // it is (see deleteObjectKey). cond is the delete's If-Match, answered with
-// errObjectPrecondition when it fails. It returns the commit's filer stamp.
+// errObjectPrecondition when it fails. It returns the commit's filer stamp. A
+// filer without transactions answers errNoObjectTransaction, for the delete
+// under the object write lock.
 func (s3a *S3ApiServer) routedDelete(ctx context.Context, owner pb.ServerAddress, bucket, object string, cond *filer_pb.WriteCondition) (int64, error) {
-	return s3a.deleteObjectKeyOnOwner(ctx, owner, nil, bucket, object, cond)
+	return s3a.deleteObjectKeyOnOwner(ctx, owner, nil, bucket, object, cond, false)
 }
 
 // routedSelfCopy updates metadata and attributes together, guarded by the raw

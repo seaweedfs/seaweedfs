@@ -15,6 +15,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // The ways an unversioned bucket deletes the key "p": DeleteObject under the
@@ -253,4 +255,30 @@ func TestDeleteObjectKeepsOnlyADirectoryMarkerTheOwnerHolds(t *testing.T) {
 			require.Nil(t, filer.entries["/buckets/b/p"], "the object p the owner holds was not deleted")
 		})
 	}
+}
+
+// A filer without ObjectTransaction commits every write under the object write
+// lock, so the routed delete leaves the plain delete to the locked path.
+func TestRoutedDeleteTakesTheWriteLockOnAFilerWithoutTransactions(t *testing.T) {
+	s3a, filer := newDeleteKeyPServer(t, true)
+	locked, unlockedDelete := false, false
+	s3a.newObjectWriteLock = func(bucket, object string) (objectWriteLock, error) {
+		filer.mu.Lock()
+		locked = true
+		filer.mu.Unlock()
+		return noopObjectWriteLock{}, nil
+	}
+	filer.mu.Lock()
+	filer.entries["/buckets/b/p"] = &filer_pb.Entry{Name: "p", Content: []byte("object p"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 8}}
+	filer.txnNoApply = true
+	filer.txnErr = status.Error(codes.Unimplemented, "ObjectTransaction")
+	filer.beforeDelete = func() { unlockedDelete = unlockedDelete || !locked }
+	filer.mu.Unlock()
+
+	deleteKeyP(t, s3a)
+
+	filer.mu.Lock()
+	defer filer.mu.Unlock()
+	require.False(t, unlockedDelete, "the plain delete ran without the object write lock")
+	require.Nil(t, filer.entries["/buckets/b/p"], "p was not deleted")
 }

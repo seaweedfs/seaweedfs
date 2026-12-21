@@ -298,9 +298,12 @@ func isDirectoryMarkerOnly(entry *filer_pb.Entry) bool {
 // object was gone, the next read decides again. A directory other keys are
 // nested under loses the object it holds and stays, under the same condition.
 // ifMatch, the delete's If-Match if any, is checked with it, and answered with
-// errObjectPrecondition when it fails or the key holds nothing. It returns the
-// commit's filer stamp, or 0 when the filer gave none.
-func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.SeaweedFilerClient, routeKey, bucket, object string, ifMatch *filer_pb.WriteCondition) (int64, error) {
+// errObjectPrecondition when it fails or the key holds nothing. locked tells
+// that the caller holds the object write lock, which a filer without
+// transactions needs for the plain delete; otherwise such a filer answers
+// errNoObjectTransaction. It returns the commit's filer stamp, or 0 when the
+// filer gave none.
+func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.SeaweedFilerClient, routeKey, bucket, object string, ifMatch *filer_pb.WriteCondition, locked bool) (int64, error) {
 	if !s3_constants.IsValidBucketName(bucket) || !s3_constants.IsValidObjectKey(object) {
 		return 0, errors.New("invalid bucket or object path")
 	}
@@ -349,6 +352,8 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 			Mutations: mutations,
 		})
 		switch {
+		case errors.Is(err, errNoObjectTransaction) && !locked:
+			return 0, err
 		case errors.Is(err, errNoObjectTransaction) && markerOnly:
 			return 0, nil
 		case errors.Is(err, errNoObjectTransaction) && ifMatch == nil:
@@ -391,7 +396,7 @@ func (s3a *S3ApiServer) deleteObjectKey(ctx context.Context, client filer_pb.Sea
 // deleteObjectKeyOnOwner runs deleteObjectKey where the key's writes commit: on
 // owner, its write owner, or with none on batch, the client a caller already
 // holds for several keys, or else on the default filer.
-func (s3a *S3ApiServer) deleteObjectKeyOnOwner(ctx context.Context, owner pb.ServerAddress, batch filer_pb.SeaweedFilerClient, bucket, object string, ifMatch *filer_pb.WriteCondition) (int64, error) {
+func (s3a *S3ApiServer) deleteObjectKeyOnOwner(ctx context.Context, owner pb.ServerAddress, batch filer_pb.SeaweedFilerClient, bucket, object string, ifMatch *filer_pb.WriteCondition, locked bool) (int64, error) {
 	routeKey := ""
 	if owner != "" {
 		routeKey = s3a.objectRouteKey(bucket, object)
@@ -400,7 +405,7 @@ func (s3a *S3ApiServer) deleteObjectKeyOnOwner(ctx context.Context, owner pb.Ser
 	var answer error
 	run := func(client filer_pb.SeaweedFilerClient) error {
 		var err error
-		if logTsNs, err = s3a.deleteObjectKey(ctx, client, routeKey, bucket, object, ifMatch); errors.Is(err, errObjectPrecondition) || errors.Is(err, errDirectoryMarkerChanged) {
+		if logTsNs, err = s3a.deleteObjectKey(ctx, client, routeKey, bucket, object, ifMatch, locked); errors.Is(err, errObjectPrecondition) || errors.Is(err, errDirectoryMarkerChanged) {
 			// The filer's answer about the key, not a failure of the filer.
 			answer, err = err, nil
 		}
