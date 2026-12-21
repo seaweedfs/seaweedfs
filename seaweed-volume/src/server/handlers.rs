@@ -4007,18 +4007,30 @@ async fn write_upload_needle(
     if !vol.tracks_pending_write(&pending) {
         return Ok(Err(crate::storage::volume::VolumeError::NotFound));
     }
+    // The wait for earlier writes, the comparison and the write run in a
+    // task of their own: a handler dropped during the wait (a client that
+    // disconnected while its replicas are being written) still has its write
+    // land, as it did when nothing came before the write.
     let mut pending = pending;
-    pending.wait_for_earlier_writes().await;
-    // Inline, as the write below is: compared before the locks either way.
-    vol.check_rewrite(&n, &mut pending);
-    if fsync {
-        vol.write_pending_needles(&mut [(n, true)], &[Some(pending)])
-            .pop()
-            .unwrap_or(Err(crate::storage::volume::VolumeError::NotFound))
-            .map(Ok)
-    } else {
-        vol.write_pending_needle_unsynced(&mut n, Some(&pending))
-    }
+    tokio::spawn(async move {
+        pending.wait_for_earlier_writes().await;
+        // Inline, as the write below is: compared before the locks either way.
+        vol.check_rewrite(&n, &mut pending);
+        if fsync {
+            vol.write_pending_needles(&mut [(n, true)], &[Some(pending)])
+                .pop()
+                .unwrap_or(Err(crate::storage::volume::VolumeError::NotFound))
+                .map(Ok)
+        } else {
+            vol.write_pending_needle_unsynced(&mut n, Some(&pending))
+        }
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(crate::storage::volume::VolumeError::Io(
+            std::io::Error::other(format!("upload write task failed: {e}")),
+        ))
+    })
 }
 
 // ============================================================================
@@ -11679,6 +11691,87 @@ Content-Type: application/octet-stream\r\n\r\n"
                 assert!(read.is_err(), "{id:x}: the cancelled write is live");
             } else {
                 assert!(read.is_ok(), "{id:x}: {read:?}");
+            }
+        }
+    }
+
+    /// An upload whose handler is dropped while it waits for an earlier write
+    /// of its id (a client that disconnected while its replicas are being
+    /// written) still lands once that write returns, inline and through the
+    /// write queue, and its tracking ends with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_upload_dropped_while_waiting_for_an_earlier_write_still_lands() {
+        use crate::server::write_queue::{SyncBatchOption, WriteQueue};
+        use std::time::{Duration, Instant};
+
+        for fsync in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let state = volume_test_state(&tmp);
+            assert!(
+                state
+                    .write_queue
+                    .set(WriteQueue::new(
+                        state.clone(),
+                        128,
+                        SyncBatchOption::default()
+                    ))
+                    .is_ok()
+            );
+            let vol = state
+                .store
+                .read()
+                .unwrap()
+                .find_volume(VolumeId(1))
+                .unwrap()
+                .1;
+            let id = NeedleId(0x6e7a_0d01);
+            let mut n = Needle {
+                id,
+                cookie: Cookie(TEST_COOKIE),
+                data: b"after the drop".to_vec(),
+                data_size: 14,
+                ..Needle::default()
+            };
+            n.checksum = CRC::new(&n.data);
+            let earlier = vol.track_pending_write(&n);
+
+            let write = tokio::spawn({
+                let state = state.clone();
+                async move { write_tracked_needle(&state, n, fsync).await }
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while vol.pending_writes_for_test(id) < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "fsync={fsync}: the write never registered"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                !write.is_finished(),
+                "fsync={fsync}: the write did not wait"
+            );
+            write.abort();
+            assert!(write.await.unwrap_err().is_cancelled());
+            drop(earlier);
+
+            loop {
+                let mut got = Needle {
+                    id,
+                    ..Needle::default()
+                };
+                let read = vol.read_needle(&mut got);
+                if read.is_ok() && vol.pending_writes_for_test(id) == 0 {
+                    assert_eq!(got.data, b"after the drop", "fsync={fsync}");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "fsync={fsync}: the dropped upload never landed: {read:?}, {} pending",
+                    vol.pending_writes_for_test(id)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
     }
