@@ -154,11 +154,6 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 						assignUnservedLayoutWarning.Do(option.String(), unserved)
 						return nil, ms.warmingUpOr(unserved)
 					}
-					// No growth can help, but none is needed for a volume in
-					// this location that only waits for a missing copy.
-					if waiting := ms.waitingForCopyMessage(vl, option); waiting != "" {
-						return nil, ms.warmingUpOr(status.Error(codes.ResourceExhausted, waiting))
-					}
 					// The blocker's slot counts can predate an in-flight grow's
 					// delivery by a heartbeat: a volume minted on the last slot
 					// still registers writable a moment later. Give a pending
@@ -171,6 +166,11 @@ func (ms *MasterServer) Assign(ctx context.Context, req *master_pb.AssignRequest
 						case <-time.After(200 * time.Millisecond):
 						}
 						continue
+					}
+					// No growth can help, but none is needed for a volume in
+					// this location that only waits for a missing copy.
+					if waiting := ms.waitingForCopyMessage(vl, option); waiting != "" {
+						return nil, ms.warmingUpOr(status.Error(codes.ResourceExhausted, waiting))
 					}
 					glog.V(0).Infof("assign %v %v: %v", req, option.String(), err)
 					return nil, ms.warmingUpOr(growBlocker)
