@@ -662,8 +662,13 @@ func (v *Volume) forgetStatus() {
 
 // beingWritten reports whether a write holds the volume, which status reads
 // do not wait for. Such a write renews a TTL volume's modified time only once
-// it is done, so the volume is not taken for expired meanwhile.
+// it is done, so the volume is not taken for expired meanwhile. A durable
+// write keeps only dataFileSyncLock while it fsyncs.
 func (v *Volume) beingWritten() bool {
+	if !v.dataFileSyncLock.TryLock() {
+		return true
+	}
+	defer v.dataFileSyncLock.Unlock()
 	if !v.dataFileAccessLock.TryRLock() {
 		return true
 	}

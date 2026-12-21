@@ -343,47 +343,54 @@ func TestExpiredVolumeBeingWrittenIsReported(t *testing.T) {
 		"within the removal delay": 2 * time.Minute,
 		"past the removal delay":   time.Hour,
 	} {
-		t.Run(name, func(t *testing.T) {
-			store := newTestStore(t, 1)
-			store.SetVolumeSizeLimit(sizeLimit)
-			location := store.Locations[0]
-			v := mountTestVolume(t, location, 1, "")
-			v.Ttl = &needle.TTL{Count: 1, Unit: needle.Hour}
-			fillTestVolume(t, v)
-			if _, m := v.ToVolumeInformationMessage(nil); m == nil {
-				t.Fatal("volume not reported")
-			}
-			v.lastModifiedTsSeconds = uint64(time.Now().Add(-time.Hour - expiredFor).Unix())
+		for phase, inFsync := range map[string]bool{"appending": false, "in fsync": true} {
+			t.Run(name+" "+phase, func(t *testing.T) {
+				store := newTestStore(t, 1)
+				store.SetVolumeSizeLimit(sizeLimit)
+				location := store.Locations[0]
+				v := mountTestVolume(t, location, 1, "")
+				v.Ttl = &needle.TTL{Count: 1, Unit: needle.Hour}
+				fillTestVolume(t, v)
+				if _, m := v.ToVolumeInformationMessage(nil); m == nil {
+					t.Fatal("volume not reported")
+				}
+				v.lastModifiedTsSeconds = uint64(time.Now().Add(-time.Hour - expiredFor).Unix())
 
-			// A write in progress: the locks syncWrite holds while it appends.
-			v.dataFileSyncLock.Lock()
-			v.dataFileAccessLock.Lock()
-			endWrite := sync.OnceFunc(func() {
-				v.dataFileAccessLock.Unlock()
-				v.dataFileSyncLock.Unlock()
-			})
-			defer endWrite()
+				// A write in progress: the locks syncWrite holds while it appends,
+				// and the one it keeps while it fsyncs.
+				v.dataFileSyncLock.Lock()
+				if !inFsync {
+					v.dataFileAccessLock.Lock()
+				}
+				endWrite := sync.OnceFunc(func() {
+					if !inFsync {
+						v.dataFileAccessLock.Unlock()
+					}
+					v.dataFileSyncLock.Unlock()
+				})
+				defer endWrite()
 
-			collected := make(chan *master_pb.Heartbeat, 1)
-			go func() { collected <- store.CollectHeartbeat() }()
-			var heartbeat *master_pb.Heartbeat
-			select {
-			case heartbeat = <-collected:
-			case <-time.After(5 * time.Second):
+				collected := make(chan *master_pb.Heartbeat, 1)
+				go func() { collected <- store.CollectHeartbeat() }()
+				var heartbeat *master_pb.Heartbeat
+				select {
+				case heartbeat = <-collected:
+				case <-time.After(5 * time.Second):
+					endWrite()
+					t.Fatal("the heartbeat waited for the write in progress")
+				}
 				endWrite()
-				t.Fatal("the heartbeat waited for the write in progress")
-			}
-			endWrite()
 
-			if !slices.ContainsFunc(heartbeat.Volumes, func(m *master_pb.VolumeInformationMessage) bool {
-				return m.Id == uint32(v.Id)
-			}) {
-				t.Fatal("volume being written not reported")
-			}
-			if _, ok := location.FindVolume(v.Id); !ok {
-				t.Fatal("volume being written unmounted")
-			}
-		})
+				if !slices.ContainsFunc(heartbeat.Volumes, func(m *master_pb.VolumeInformationMessage) bool {
+					return m.Id == uint32(v.Id)
+				}) {
+					t.Fatal("volume being written not reported")
+				}
+				if _, ok := location.FindVolume(v.Id); !ok {
+					t.Fatal("volume being written unmounted")
+				}
+			})
+		}
 	}
 }
 
