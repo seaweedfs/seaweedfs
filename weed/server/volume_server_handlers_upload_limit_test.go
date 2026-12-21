@@ -297,6 +297,27 @@ func TestUploadLimitHoldsASecondForwardedWriteBack(t *testing.T) {
 	require.Zero(t, atomic.LoadInt64(&vs.inFlightUploadDataSize))
 }
 
+// A client write whose copy-scaled length would pass the limit is charged
+// the limit, not more: it is admitted on an idle server either way, and a
+// replica forward that comes while it is held is still counted, not refused.
+func TestUploadLimitKeepsRoomForForwardsUnderAnOversizedWrite(t *testing.T) {
+	const size = 4 << 10
+	vs := newCopyChargeVolumeServer(t, 3*size, 50*time.Millisecond)
+	huge, _ := uploadRequest(context.Background(), "/1,0123456789abcdef", math.MaxInt64/2+1)
+	ok, hugeCharge := admitUpload(vs, httptest.NewRecorder(), huge)
+	require.True(t, ok)
+	require.Equal(t, int64(math.MaxInt64/2+1), hugeCharge)
+
+	forward, _ := uploadRequest(context.Background(), "/2,0123456789abcdef?type=replicate", size)
+	ok, forwardCharge := admitUpload(vs, httptest.NewRecorder(), forward)
+	require.True(t, ok)
+	require.Equal(t, int64(size), forwardCharge)
+
+	vs.releaseUploadSlot(forwardCharge)
+	vs.releaseUploadSlot(hugeCharge)
+	require.Zero(t, atomic.LoadInt64(&vs.inFlightUploadDataSize))
+}
+
 func TestUploadLimitChargesUnknownLength(t *testing.T) {
 	vs := newUploadLimitVolumeServer(1<<30, 0, 50*time.Millisecond)
 	vs.fileSizeLimitBytes = 64

@@ -1,7 +1,5 @@
 package util
 
-import "math"
-
 // UploadAdmits reports whether a request of size bytes may start while
 // inFlight bytes of uploads are already admitted under limit.
 //
@@ -28,15 +26,19 @@ func CountedUploadSize(contentLength, unknownCharge int64) int64 {
 	return unknownCharge
 }
 
-// UploadSizeForCopies returns size charged once for each of copies. Fewer
-// than two copies charge size. The product is capped at math.MaxInt64, so a
-// large size cannot wrap negative and let later uploads past admission.
-func UploadSizeForCopies(size int64, copies int) int64 {
+// UploadSizeForCopies returns size charged once for each of copies, but no
+// more than the larger of size and limit. A charge at or above limit is
+// admitted only when nothing else is in flight and holds every other client
+// write back while it runs, so more would only take the room the in-flight
+// counter keeps for replica forwards. Fewer than two copies, or no limit,
+// charge size.
+func UploadSizeForCopies(size int64, copies int, limit int64) int64 {
 	if copies <= 1 || size <= 0 {
 		return size
 	}
-	if size > math.MaxInt64/int64(copies) {
-		return math.MaxInt64
+	ceiling := max(size, limit)
+	if size > ceiling/int64(copies) {
+		return ceiling
 	}
 	return size * int64(copies)
 }

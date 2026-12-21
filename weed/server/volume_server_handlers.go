@@ -182,7 +182,7 @@ var errUploadUncountable = errors.New("upload size overflows the in-flight uploa
 // admit, and a burst of copied chunks can hold well over its budget.
 func (vs *VolumeServer) uploadCharge(r *http.Request) int64 {
 	if r.ContentLength >= 0 {
-		return util.UploadSizeForCopies(r.ContentLength, vs.uploadCopies(r))
+		return util.UploadSizeForCopies(r.ContentLength, vs.uploadCopies(r), vs.concurrentUploadLimit)
 	}
 	unknownCharge := vs.fileSizeLimitBytes
 	if vs.concurrentUploadLimit > 0 {
