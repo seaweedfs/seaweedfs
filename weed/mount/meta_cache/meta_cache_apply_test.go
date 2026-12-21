@@ -448,6 +448,9 @@ func TestCollectEntryInvalidationsCarryAuthoritativeEntries(t *testing.T) {
 		got[1].Path != "/dst/file.txt" || got[1].Entry != newEntry || got[1].TsNs != 78 {
 		t.Fatalf("rename invalidations = %+v, want [{/src/file.tmp nil} {/dst/file.txt NewEntry}]", got)
 	}
+	if got[0].RenamedFrom != "" || got[1].RenamedFrom != "/src/file.tmp" {
+		t.Fatalf("rename invalidations name sources %q and %q, want only the destination to name /src/file.tmp", got[0].RenamedFrom, got[1].RenamedFrom)
+	}
 
 	create := &filer_pb.SubscribeMetadataResponse{
 		Directory: "/dir",
