@@ -155,9 +155,9 @@ func (vs *VolumeServer) reserveDownload(w http.ResponseWriter, r *http.Request, 
 // readCookieMatches reads the needle's header and reports whether r names it
 // with its cookie. A read the budget refuses checks this first, so a request
 // without the cookie is answered 404 as an admitted one is, and its status
-// does not tell it that the needle exists or whether its size fits. Only the
-// header is read, since the payload has no room in the budget. It reports
-// false for a missing needle, also a 404, and true for a request it cannot
+// does not tell it that the needle exists or whether its size fits. The
+// payload is not read, since it has no room in the budget. It reports false
+// for a missing or expired needle, also a 404, and true for a request it cannot
 // tell, a malformed path or a volume this server does not hold.
 func (vs *VolumeServer) readCookieMatches(r *http.Request) bool {
 	vid, fid, _, _, _ := parseURLPath(r.URL.Path)
