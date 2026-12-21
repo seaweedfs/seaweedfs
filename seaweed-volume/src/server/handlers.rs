@@ -171,7 +171,12 @@ impl DownloadReservation {
     /// Holds the reservation until the reply body is dropped. Axum sends the
     /// body after the handler has returned, so the reservation must outlive
     /// the handler for as long as the bytes are being sent.
-    fn hold_until_body_ends(self, response: Response) -> Response {
+    fn hold_until_body_ends(mut self, response: Response) -> Response {
+        // A buffered reply can be larger than the record: a multipart range
+        // carries headers for every part.
+        if let Some(len) = http_body::Body::size_hint(response.body()).exact() {
+            self.charge_up_to(len as i64);
+        }
         response.map(|body| {
             Body::new(ReservedBody {
                 body,
@@ -8412,6 +8417,38 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(body, data);
+        assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    /// A multipart range reply is counted at the buffer it holds, which its
+    /// part headers make larger than the needle.
+    #[tokio::test]
+    async fn download_reservation_grows_to_a_multipart_range_reply() {
+        const ID: u64 = 0x6e7b_000a;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut state = volume_test_state(&tmp);
+        let data = vec![b'm'; 1000];
+        let path = put_test_needle(&state, ID, &data);
+        set_download_limit(&mut state, 1 << 30, std::time::Duration::from_secs(1));
+        let range = format!("bytes={}", vec!["0-0"; 300].join(","));
+
+        use tower::ServiceExt;
+        let resp = super::super::volume_server::build_public_router(state.clone())
+            .oneshot(
+                Request::get(path.as_str())
+                    .header(header::RANGE, range)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        let held = state.inflight_download_bytes.load(Ordering::Relaxed);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body.len() > data.len());
+        assert_eq!(held, body.len() as i64, "counted at the reply it holds");
         assert_eq!(state.inflight_download_bytes.load(Ordering::Relaxed), 0);
     }
 
