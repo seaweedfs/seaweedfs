@@ -284,35 +284,59 @@ func TestRoutedDeleteTakesTheWriteLockOnAFilerWithoutTransactions(t *testing.T) 
 	require.Nil(t, filer.entries["/buckets/b/p"], "p was not deleted")
 }
 
-// The locked DeleteObject checks If-Match before it reads the entry, and a
-// routed write does not take its lock, so the condition rides the commit too.
-func TestLockedDeleteObjectCommitsUnderIfMatch(t *testing.T) {
-	s3a, filer := newDeleteKeyPServer(t, false)
-	filer.mu.Lock()
-	filer.entries["/buckets/b/p"] = &filer_pb.Entry{Name: "p", Content: []byte("object p"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 8},
-		Extended: map[string][]byte{s3_constants.ExtETagKey: []byte(`"abc123"`)}}
-	var deletes []*filer_pb.ObjectTransactionRequest
-	filer.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
-		if len(req.Mutations) == 1 && req.Mutations[0].Type == filer_pb.ObjectMutation_DELETE {
-			deletes = append(deletes, req)
-		}
-	}
-	filer.mu.Unlock()
+// The locked DeleteObject and DeleteObjects check the ETag before they read the
+// entry, and a routed write does not take their lock, so the condition rides
+// the commit too.
+func TestLockedDeleteCommitsUnderIfMatch(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		delete func(t *testing.T, s3a *S3ApiServer)
+	}{
+		{name: "DeleteObject", delete: func(t *testing.T, s3a *S3ApiServer) {
+			r := httptest.NewRequest(http.MethodDelete, "/b/p", nil)
+			r.Header.Set(s3_constants.IfMatch, `"abc123"`)
+			w := httptest.NewRecorder()
+			s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "p"}))
+			require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+		}},
+		{name: "DeleteObjects", delete: func(t *testing.T, s3a *S3ApiServer) {
+			body := `<Delete><Object><Key>p</Key><ETag>"abc123"</ETag></Object></Delete>`
+			r := httptest.NewRequest(http.MethodPost, "/b?delete", strings.NewReader(body))
+			sum := md5.Sum([]byte(body))
+			r.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(sum[:]))
+			w := httptest.NewRecorder()
+			s3a.DeleteMultipleObjectsHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b"}))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var result DeleteObjectsResponse
+			require.NoError(t, xml.Unmarshal(w.Body.Bytes(), &result))
+			require.Empty(t, result.Errors)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3a, filer := newDeleteKeyPServer(t, false)
+			filer.mu.Lock()
+			filer.entries["/buckets/b/p"] = &filer_pb.Entry{Name: "p", Content: []byte("object p"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 8},
+				Extended: map[string][]byte{s3_constants.ExtETagKey: []byte(`"abc123"`)}}
+			var deletes []*filer_pb.ObjectTransactionRequest
+			filer.txnCheck = func(req *filer_pb.ObjectTransactionRequest) {
+				if len(req.Mutations) == 1 && req.Mutations[0].Type == filer_pb.ObjectMutation_DELETE {
+					deletes = append(deletes, req)
+				}
+			}
+			filer.mu.Unlock()
 
-	r := httptest.NewRequest(http.MethodDelete, "/b/p", nil)
-	r.Header.Set(s3_constants.IfMatch, `"abc123"`)
-	w := httptest.NewRecorder()
-	s3a.DeleteObjectHandler(w, mux.SetURLVars(r, map[string]string{"bucket": "b", "object": "p"}))
-	require.Equal(t, http.StatusNoContent, w.Code, w.Body.String())
+			tc.delete(t, s3a)
 
-	filer.mu.Lock()
-	defer filer.mu.Unlock()
-	require.Len(t, deletes, 1)
-	var kinds []filer_pb.WriteCondition_Kind
-	for _, clause := range deletes[0].GetCondition().GetClauses() {
-		kinds = append(kinds, clause.GetKind())
+			filer.mu.Lock()
+			defer filer.mu.Unlock()
+			require.Len(t, deletes, 1)
+			var kinds []filer_pb.WriteCondition_Kind
+			for _, clause := range deletes[0].GetCondition().GetClauses() {
+				kinds = append(kinds, clause.GetKind())
+			}
+			require.Subset(t, kinds, []filer_pb.WriteCondition_Kind{filer_pb.WriteCondition_IF_ENTRY_EQUAL})
+			require.Greater(t, len(kinds), 1, "the commit does not carry the ETag: %v", kinds)
+			require.Nil(t, filer.entries["/buckets/b/p"])
+		})
 	}
-	require.Subset(t, kinds, []filer_pb.WriteCondition_Kind{filer_pb.WriteCondition_IF_ENTRY_EQUAL})
-	require.Greater(t, len(kinds), 1, "the commit does not carry If-Match: %v", kinds)
-	require.Nil(t, filer.entries["/buckets/b/p"])
 }

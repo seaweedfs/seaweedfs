@@ -658,9 +658,13 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 				}
 
 				// The entry at the key's path may be the marker of "<key>/", which
-				// this delete leaves as it is.
-				logTsNs, err := s3a.deleteObjectKeyOnOwner(r.Context(), s3a.routableWriteOwner(bucket, key), client, bucket, key, nil, true)
-				if err != nil {
+				// this delete leaves as it is. The ETag rides the commit, as a
+				// routed write does not take this lock.
+				logTsNs, err := s3a.deleteObjectKeyOnOwner(r.Context(), s3a.routableWriteOwner(bucket, key), client, bucket, key, buildDeleteCondition(object.ETag), true)
+				switch {
+				case errors.Is(err, errObjectPrecondition):
+					return s3err.ErrPreconditionFailed
+				case err != nil:
 					glog.Errorf("DeleteMultipleObjectsHandler: failed to delete %s/%s: %v", bucket, key, err)
 					return s3err.ErrInternalError
 				}
