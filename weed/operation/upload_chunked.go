@@ -74,8 +74,8 @@ type ChunkedUploadOption struct {
 	// deadline. A caller whose client waits for the answer sets it, so the
 	// waits of one chunk (an assign, a refused write, a second assign) cannot
 	// add up past what that client will wait. A chunk too large for its write
-	// to fit at the slowest rate the body deadline allows gets that longer
-	// bound instead (chunkDeadline). Zero means no bound.
+	// to fit at the slowest rate the body deadline allows is not bounded
+	// (chunkBounded). Zero means no bound.
 	ChunkTimeout time.Duration
 }
 
@@ -214,8 +214,8 @@ uploadLoop:
 			}()
 
 			chunkCtx, cancelChunk := ctx, context.CancelFunc(func() {})
-			if opt.ChunkTimeout > 0 {
-				chunkCtx, cancelChunk = context.WithTimeout(ctx, chunkDeadline(opt.ChunkTimeout, size))
+			if chunkBounded(opt.ChunkTimeout, size) {
+				chunkCtx, cancelChunk = context.WithTimeout(ctx, opt.ChunkTimeout)
 			}
 			defer cancelChunk()
 
@@ -371,13 +371,14 @@ uploadLoop:
 	}, nil
 }
 
-// chunkDeadline is the bound on one chunk of size bytes under a ChunkTimeout
-// of timeout. It is never shorter than the body deadline of the chunk's own
-// write (uploadBodyDeadline): the bound is there to stop one chunk's waits
-// adding up, not to cut a write the body deadline still allows, which for a
-// large chunk can alone take longer than timeout.
-func chunkDeadline(timeout time.Duration, size int64) time.Duration {
-	return max(timeout, uploadBodyDeadline(size))
+// chunkBounded reports whether a chunk of size bytes runs under a
+// ChunkTimeout of timeout. A chunk whose write alone may take that long at the
+// slowest rate the body deadline allows (uploadBodyDeadline) cannot be answered
+// within it anyway, so it keeps only the bounds of its own steps, as without a
+// ChunkTimeout: a chunk-wide bound would cut such a write after a slow assign
+// even though its body deadline still allows it.
+func chunkBounded(timeout time.Duration, size int64) bool {
+	return timeout > 0 && uploadBodyDeadline(size) < timeout
 }
 
 // chunkTimedOut reports whether the chunk's own deadline has passed, as

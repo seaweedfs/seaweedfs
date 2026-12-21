@@ -2123,8 +2123,8 @@ const s3AssignVolumeTimeout = 30 * time.Second
 // SlowDown, which those clients retry with backoff, instead of a request the
 // client gives up on and sends again while the first one is still writing.
 // With a filer -maxMB of 16 or more one chunk's write alone may take longer at
-// the slowest rate the body deadline allows; such a chunk keeps that longer
-// bound (see operation.ChunkedUploadOption.ChunkTimeout).
+// the slowest rate the body deadline allows; such a chunk keeps only the
+// bounds of its own steps, as before (see operation.ChunkedUploadOption.ChunkTimeout).
 //
 // Only PutObject and UploadPart set it (withPutChunkTimeout): their clients
 // stream the body, wait for the headers and retry SlowDown. The other writes

@@ -105,18 +105,27 @@ func TestChunkTimeoutLeavesALargeChunkItsBodyDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		size         int
+		assignTakes  time.Duration
 		wantTimedOut bool
 	}{
 		// 512 KiB at 1 MiB/s: a 500ms body deadline, past the write.
-		{"write needs longer than the bound", 512 * 1024, false},
+		{"write needs longer than the bound", 512 * 1024, 0, false},
+		// The assign and the write together take longer than the body
+		// deadline, which bounds the write alone.
+		{"slow assign before such a write", 512 * 1024, 400 * time.Millisecond, false},
 		// 4 KiB: a 3ms body deadline, so ChunkTimeout stays the bound.
-		{"write fits the bound", 4 * 1024, true},
+		{"write fits the bound", 4 * 1024, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if bodyDeadline := uploadBodyDeadline(int64(tc.size)); (bodyDeadline > writeTakes) == tc.wantTimedOut {
 				t.Fatalf("body deadline of %d bytes is %v; the case needs it on the other side of %v", tc.size, bodyDeadline, writeTakes)
 			}
 			assign := func(ctx context.Context, count int, expectedDataSize uint64) (*VolumeAssignRequest, *AssignResult, error) {
+				select {
+				case <-time.After(tc.assignTakes):
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
 				return nil, &AssignResult{Fid: "1,0a0b0c0d", Url: "127.0.0.1:1", Count: 1}, nil
 			}
 			write := func(ctx context.Context, data []byte, option *UploadOption) (*UploadResult, error) {
