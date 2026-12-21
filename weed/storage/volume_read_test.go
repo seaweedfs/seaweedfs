@@ -863,3 +863,46 @@ func TestReadVersion2NeedleWithOwnTtl(t *testing.T) {
 		t.Errorf("expired needle on a version 2 volume: err = %v, want not found", err)
 	}
 }
+
+type wrappedOffsetEIOBackend struct{ backend.BackendStorageFile }
+
+func (b wrappedOffsetEIOBackend) ReadAt(p []byte, off int64) (int, error) {
+	if off >= int64(types.MaxPossibleVolumeSize) {
+		return 0, syscall.EIO
+	}
+	return b.BackendStorageFile.ReadAt(p, off)
+}
+
+func TestReadNeedleHeaderReportsTheWrappedReadError(t *testing.T) {
+	if types.OffsetSize != 4 {
+		t.Skip("offsets wrap only with 4-byte offsets")
+	}
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	small, large := newRandomNeedle(1), newRandomNeedle(2)
+	small.Data, large.Data = []byte("small"), bytes.Repeat([]byte("l"), 64)
+	for _, n := range []*needle.Needle{small, large} {
+		if _, _, _, err := v.writeNeedle2(n, true, false, false); err != nil {
+			t.Fatalf("write needle %d: %v", n.Id, err)
+		}
+	}
+	smallValue, _ := v.nm.Get(1)
+	largeValue, _ := v.nm.Get(2)
+	if err := v.nm.Put(1, largeValue.Offset, smallValue.Size); err != nil {
+		t.Fatal(err)
+	}
+	dataBackend := v.DataBackend
+	v.DataBackend = wrappedOffsetEIOBackend{dataBackend}
+	defer func() { v.DataBackend = dataBackend }()
+
+	if _, err := v.ReadNeedleHeader(1, false); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("err = %v, want the wrapped read's EIO", err)
+	}
+	if _, count, _ := v.getIoErrorState(); count != 1 {
+		t.Fatalf("EIO streak = %d, want 1", count)
+	}
+}
